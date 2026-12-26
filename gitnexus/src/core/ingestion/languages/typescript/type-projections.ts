@@ -28,6 +28,7 @@ import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import {
   canonicalTypeScriptName,
   literalMethodName,
+  hasParameterPropertyModifier,
   primitiveInitializerType,
   qualifiedHeritageName,
   staticGetterKey,
@@ -161,15 +162,7 @@ function recordParameterProperty(shape: ProjectionShape, parameter: SyntaxNode) 
   const key = parameter.childForFieldName('pattern');
   if (key?.type !== 'identifier') return;
   const tokens = parameter.children;
-  if (
-    !tokens.some(
-      (token) =>
-        token.type === 'accessibility_modifier' ||
-        token.type === 'readonly' ||
-        token.type === 'override_modifier',
-    )
-  )
-    return;
+  if (!hasParameterPropertyModifier(tokens)) return;
   recordReadonlyProperty(shape, parameter, tokens);
   if (parameter.type === 'optional_parameter') return;
   const type = parameter.childForFieldName('type')?.lastNamedChild;
@@ -450,6 +443,7 @@ function projectionForParameter(type: SyntaxNode, parameter: string): Projection
 
 function projection(type: SyntaxNode, parameter?: string): Projection | undefined {
   if (type.hasError) return;
+  if (type.type === 'member_expression') return importTypeAlias(type);
   if (parameter) return projectionForParameter(type, parameter);
   const alias = name(type);
   if (alias) return { kind: 'alias', type: alias };
@@ -488,7 +482,6 @@ function importTypeAlias(type: SyntaxNode): TypeAliasProjection | undefined {
 }
 
 function typeAliasApplication(type: SyntaxNode): Projection | undefined {
-  if (type.type === 'member_expression') return importTypeAlias(type);
   if (type.type === 'union_type') return primitiveUnionProjection(type);
   if (
     type.type === 'literal_type' ||

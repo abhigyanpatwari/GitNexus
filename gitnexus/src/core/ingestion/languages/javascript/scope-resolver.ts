@@ -105,6 +105,7 @@ import {
 import {
   isJsSelfBoundCallableFallbackPlausible,
   jsScriptVisible,
+  visibleScriptBase,
   indexJsScriptVisibility,
   rememberJsProjects,
 } from './callable-visibility.js';
@@ -125,6 +126,7 @@ import { suppressDestructuredReceiver } from '../typescript/destructured-receive
 import {
   blockDynamicCalls,
   emitReturnedCalls,
+  resolveCommonJsMember,
   returnedCallBindingSites,
 } from '../typescript/returned-callables.js';
 
@@ -263,6 +265,7 @@ const javascriptScopeResolver: ScopeResolver = {
   populateOwners: (parsed: ParsedFile) => populateClassOwnedMembers(parsed),
 
   refineImportedReferences: refineLiteralConstructions,
+  resolveImplicitInheritanceBase: visibleScriptBase,
   populateImportNamespaces(files, indexes) {
     bindFunctionExpressionNames(files, indexes);
     indexJsScriptVisibility(files, indexes);
@@ -293,6 +296,7 @@ const javascriptScopeResolver: ScopeResolver = {
   invocationRejection: rejectInstanceFieldInvocation,
 
   createReceiverNamespaceResolver: createCommonJsReceiverNamespaceResolver,
+  resolveExternalReceiverMember: resolveCommonJsMember,
   isModuleExportAssignment: isCommonJsExportAssignment,
 
   // JavaScript is dynamically typed — enable the field-fallback heuristic

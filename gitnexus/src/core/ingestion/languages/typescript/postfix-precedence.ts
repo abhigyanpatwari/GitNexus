@@ -185,6 +185,8 @@ function nonNullBounds(call: Parser.SyntaxNode) {
   if (call.lastChild?.isMissing) return;
   const operand = call.firstNamedChild;
   const head = operand && genericCallHead(operand);
+  // With no argument list, the assertion belongs to the constructor operand.
+  if (head?.type === 'new_expression' && !head.childForFieldName('arguments')) return;
   if (head && operand && head.id !== operand.id) return { head, call };
 }
 

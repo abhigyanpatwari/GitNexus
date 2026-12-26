@@ -96,6 +96,7 @@ import { resolveIndexedInvocation } from './indexed-invocations.js';
 import {
   blockDynamicCalls,
   emitReturnedCalls,
+  resolveCommonJsMember,
   returnedCallBindingSites,
 } from './returned-callables.js';
 import { indexTsSignatures } from './index-signatures.js';
@@ -294,6 +295,7 @@ const typescriptScopeResolver: ScopeResolver = {
       : rejectInstanceFieldInvocation?.(def, site, file, indexes),
 
   createReceiverNamespaceResolver: createCommonJsReceiverNamespaceResolver,
+  resolveExternalReceiverMember: resolveCommonJsMember,
   isModuleExportAssignment: isCommonJsExportAssignment,
 
   // TypeScript is statically typed — field-fallback heuristic off

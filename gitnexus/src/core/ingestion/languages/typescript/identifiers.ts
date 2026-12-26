@@ -3,6 +3,21 @@ import { opaqueSpans } from '../../utils/type-parameters.js';
 import { legacyNumericPropertyValue } from '../javascript/numeric-properties.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 
+/** Skip only whitespace and comments recognized by the grammar. */
+export function afterTrivia(root: SyntaxNode, source: string, at: number) {
+  while (at < source.length) {
+    if (/\s/u.test(source[at])) {
+      at++;
+      continue;
+    }
+    if (source[at] !== '/') break;
+    const node = root.descendantForIndex(at);
+    if (node.type !== 'comment' || node.startIndex !== at || node.endIndex <= at) break;
+    at = node.endIndex;
+  }
+  return at;
+}
+
 /** Decode ECMAScript identifier escapes without changing written graph identities. */
 export const canonicalTypeScriptName = (name: string): string => decodeIdentifierEscapes(name);
 
@@ -11,6 +26,16 @@ export function isValueIdentifier(
   node: SyntaxNode | null | undefined,
 ): node is SyntaxNode & { type: 'identifier' | 'undefined' } {
   return node?.type === 'identifier' || node?.type === 'undefined';
+}
+
+/** Only modifiers written on constructor parameters introduce instance keys. */
+export function hasParameterPropertyModifier(tokens: readonly SyntaxNode[]) {
+  return tokens.some(
+    (token) =>
+      token.type === 'accessibility_modifier' ||
+      token.type === 'readonly' ||
+      token.type === 'override_modifier',
+  );
 }
 
 /** A property read uses its getter's result. Calling the property invokes the returned value. */
@@ -58,6 +83,7 @@ export function qualifiedHeritageName(node: SyntaxNode): string | undefined {
       return undefined;
     parts.push(canonicalTypeScriptName(member.text));
     current = current.childForFieldName('object') ?? current.childForFieldName('module');
+    if (current?.type === 'parenthesized_expression') current = unwrapLiteral(current);
   }
   if (!current || !['identifier', 'type_identifier'].includes(current.type)) return undefined;
   parts.push(canonicalTypeScriptName(current.text));

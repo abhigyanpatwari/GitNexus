@@ -63,7 +63,7 @@
 
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
 import type Parser from 'tree-sitter';
-import { isModuleBinding, literalMethodName, unwrapLiteral } from './identifiers.js';
+import { afterTrivia, isModuleBinding, literalMethodName, unwrapLiteral } from './identifiers.js';
 import type { Change } from './syntax-recovery.js';
 import {
   findChild,
@@ -842,6 +842,7 @@ function importTypeMember(call: SyntaxNode): boolean {
     parent = parent.parent;
   }
   if (!parent) return false;
+  if (parent.type === 'instantiation_expression') return parent.parent?.type === 'type_query';
   const { type } = parent;
   // An assertion has a runtime operand and a type operand. Both can use import().
   if (type === 'as_expression' || type === 'satisfies_expression')
@@ -857,6 +858,108 @@ function importTypeMember(call: SyntaxNode): boolean {
     type === 'index_signature' ||
     type === 'mapped_type_clause'
   );
+}
+
+function validImportTypeArguments(call: SyntaxNode): boolean {
+  const args = call.childForFieldName('arguments');
+  if (!args || args.hasError) return false;
+  const tokens = args.children.filter((node) => node.type !== 'comment');
+  const first = tokens[1];
+  if (first?.type !== 'string') return false;
+  if (tokens.length === 3) return true;
+  const options = tokens[3];
+  return (
+    tokens.length === 5 &&
+    tokens[2].type === ',' &&
+    options.type === 'object' &&
+    options.namedChildren.filter((node) => node.type !== 'comment').length === 1 &&
+    typeImportOptions(first) !== null
+  );
+}
+
+function importTypeSuffix(node: SyntaxNode, source: string): boolean {
+  const at = afterTrivia(node.tree.rootNode, source, node.endIndex);
+  return (
+    (source[at] === '[' || source[at] === '<') &&
+    !/[\r\n\u2028\u2029]/u.test(source.slice(node.endIndex, at))
+  );
+}
+
+// The grammar splits an import type from its suffix, sometimes inserting
+// a semicolon after the member. Its type_query production keeps both the
+// original import call and the qualifier under an array, lookup or generic.
+export function importTypeChanges(root: SyntaxNode, source: string): Change[] {
+  // The grammar can silently parse A | import('m').B[] as (A | import('m').B)[].
+  if (
+    (!source.includes('[') && !source.includes('<')) ||
+    !/\bimport\s*[(/]/u.test(source) ||
+    !isTypedGrammar(root)
+  )
+    return [];
+  const changes: Change[] = [];
+  for (const keyword of root.descendantsOfType('import')) {
+    const call = keyword.parent;
+    if (call?.type !== 'call_expression' || call.parent?.type !== 'member_expression') continue;
+    let member = call.parent;
+    while (member.parent?.type === 'member_expression') member = member.parent;
+    const owner = member.parent;
+    if (
+      member.hasError ||
+      owner?.type === 'type_query' ||
+      owner?.type === 'instantiation_expression' ||
+      (!owner?.hasError && !importTypeMember(member)) ||
+      !importTypeSuffix(member, source) ||
+      !validImportTypeArguments(call)
+    )
+      continue;
+    const at = call.startIndex;
+    changes.push({ at, end: at, token: 'typeof ' });
+  }
+  return changes;
+}
+
+// The grammar also permits a second leading operator where TypeScript
+// requires the right-hand type, and postfix operations on an ungrouped cast.
+function validImportTypeBoundary(query: SyntaxNode): boolean {
+  let type = query;
+  while (
+    type.parent?.type === 'array_type' ||
+    type.parent?.type === 'lookup_type' ||
+    (type.parent?.endIndex === type.endIndex && type.parent.type.endsWith('_type'))
+  )
+    type = type.parent;
+  const owner = type.parent;
+  if (owner?.type === 'as_expression' || owner?.type === 'satisfies_expression') {
+    const user = owner.parent?.type;
+    return (
+      user !== 'member_expression' &&
+      user !== 'call_expression' &&
+      user !== 'instantiation_expression'
+    );
+  }
+  if (owner?.type !== 'union_type' && owner?.type !== 'intersection_type') return true;
+  const op = nextImportToken(type);
+  const first = op && nextImportToken(op)?.firstChild?.type;
+  return first !== '|' && (first !== '&' || op?.type === '|');
+}
+
+// Reject unary expressions and require the synthetic marker to disappear
+// completely when the parser's offsets are restored.
+export function validImportTypeChanges(root: SyntaxNode, changes: readonly Change[]): boolean {
+  return changes.every(({ at }) => {
+    const marker = root.descendantForIndex(at);
+    const query = marker.parent;
+    return (
+      marker.type === 'typeof' &&
+      marker.endIndex === at &&
+      query?.type === 'type_query' &&
+      query.firstNamedChild?.startIndex === at &&
+      (query.firstNamedChild.type === 'instantiation_expression' ||
+        query.parent?.type === 'array_type' ||
+        query.parent?.type === 'lookup_type') &&
+      validImportTypeBoundary(query)
+    );
+  });
 }
 
 function typeImportOptions(first: SyntaxNode): Capture | null | undefined {

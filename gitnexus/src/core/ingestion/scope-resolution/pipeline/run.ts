@@ -537,6 +537,18 @@ function explicitInheritanceBase(
 ): SymbolDefinition | undefined {
   const start = site.lookupScope ?? site.inScope;
   const options = { position: site.atRange, purpose: site.lookupPurpose ?? 'type' } as const;
+  // Where the provider has complete lexical claims and selected an explicit
+  // namespace, a unique project-wide spelling is not a binding. A visible
+  // implicit base can still be supplied by the provider after this lookup.
+  if (
+    (!site.rawQualifiedName || site.lookupScope !== undefined) &&
+    site.lookupPurpose &&
+    scopes.scopeTree.getScope(start)?.lookupPolicy?.nameClaimsComplete
+  )
+    return findClassBindingInScope(start, site.name, scopes, undefined, {
+      ...options,
+      uniqueQualifiedNameFallback: false,
+    });
   if (site.rawQualifiedName !== site.name || !site.name.includes('.')) {
     return resolveInheritanceBaseInScope(
       start,

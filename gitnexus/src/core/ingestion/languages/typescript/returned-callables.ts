@@ -22,9 +22,13 @@ import { directFactoryReturn, factoryResultUse } from './default-factory.js';
 
 import { declarationScope } from './module-kind.js';
 import { beforeEval } from './script-scope.js';
+import { hasCommonJsWrapper } from './module-exports.js';
 
 /** Store source spans only. The inner call and the returned closure can live in different files. */
 export interface ReturnedCallables {
+  /** Module-body calls by property range, including wrapped callees.
+   * A null value withholds dispatch when the property had no proven callable. */
+  commonJsCalls?: Record<string, { key: string; range: Range; local?: string } | null>;
   /** Returned expression to its immutable factory. */
   factories?: Record<string, string>;
   /** Inner call to the full invocation or the name range of an immutable result. */
@@ -225,6 +229,58 @@ function dynamicAlias(
   return hidden;
 }
 
+const installed = new WeakMap<ScopeResolutionIndexes, WeakMap<ReferenceSite, SymbolDefinition>>();
+
+export const resolveCommonJsMember: NonNullable<ScopeResolver['resolveExternalReceiverMember']> = (
+  site,
+  scopes,
+) => installed.get(scopes)?.get(site);
+
+/** A repeated direct assignment can produce a single graph node. Withhold it
+ * when its declaration cannot be distinguished from another initializer. */
+function commonJsInitializers(file: ParsedFile) {
+  const values = new Map<string, SymbolDefinition | null>();
+  for (const def of file.localDefs) {
+    if (def.type !== 'Function' && def.type !== 'Method') continue;
+    const name = def.qualifiedName;
+    values.set(name, values.has(name) ? null : def);
+  }
+  return values;
+}
+
+/** Resolve a CommonJS property where the module body reads it. The final
+ * exported declaration can belong to a later assignment or a new object. */
+function uninitializedCommonJsCalls(file: ParsedFile, scopes: ScopeResolutionIndexes) {
+  const calls = declarationScope(file.captureSideChannel)?.returnedCallables?.commonJsCalls;
+  if (!calls || !hasCommonJsWrapper(file)) return;
+  let values: ReturnType<typeof commonJsInitializers> | undefined;
+  return (site: ReferenceSite) => {
+    if (!site.nameRange) return false;
+    const stored = calls[sourceRangeKey(site.nameRange)];
+    if (stored === undefined) return false;
+    if (!stored) return true;
+    let def: SymbolDefinition | undefined;
+    if (stored.local) {
+      const read = { inScope: file.moduleScope, name: stored.local, atRange: stored.range };
+      const local = savedDeclaration(read, file, scopes, true);
+      if (local?.type === 'Function') def = local;
+    } else {
+      values ??= commonJsInitializers(file);
+      const direct = values.get(site.name);
+      if (direct?.declarationRange && rangesEqual(direct.declarationRange, stored.range))
+        def = direct;
+    }
+    if (!def) return true;
+    let targets = installed.get(scopes);
+    if (!targets) {
+      targets = new WeakMap();
+      installed.set(scopes, targets);
+    }
+    targets.set(site, def);
+    return false;
+  };
+}
+
 /** Preserve cached sites and withhold uncertain calls from both resolution paths. */
 export const blockDynamicCalls: NonNullable<ScopeResolver['resolveDependentReferences']> = (
   files,
@@ -233,29 +289,45 @@ export const blockDynamicCalls: NonNullable<ScopeResolver['resolveDependentRefer
   const replacements = new Map<string, readonly ReferenceSite[]>();
   for (const file of files) {
     const lookup = dynamicScopesAt(file);
-    if (!lookup) continue;
+    const pending = uninitializedCommonJsCalls(file, indexes);
+    if (!lookup && !pending) continue;
     const remaining = file.referenceSites.filter(
-      (site) => site.kind !== 'call' || !dynamicLookup(lookup, file, site, indexes),
+      (site) =>
+        site.kind !== 'call' ||
+        (!pending?.(site) && !(lookup && dynamicLookup(lookup, file, site, indexes))),
     );
     if (remaining.length !== file.referenceSites.length) replacements.set(file.filePath, remaining);
   }
   return replacements;
 };
 
-function savedDeclaration(site: ReferenceSite, file: ParsedFile, indexes: ScopeResolutionIndexes) {
+function savedDeclaration(
+  site: Pick<ReferenceSite, 'inScope' | 'name' | 'atRange'>,
+  file: ParsedFile,
+  indexes: ScopeResolutionIndexes,
+  callable = false,
+) {
+  // A function-valued variable can have both a variable and a callable capture.
+  function select(source: ReturnType<typeof lookupNameClaim>) {
+    // A synthetic CommonJS export is not a lexical declaration of its key.
+    if (callable && !source.claims.length && !source.imports.length) return;
+    const single = soleBindingDefinition(source.bindings);
+    if (single || !callable) return single;
+    return soleBindingDefinition(source.bindings.filter(({ def }) => def.type === 'Function'));
+  }
   const claim = lookupNameClaim(site.inScope, site.name, indexes, {
     purpose: 'value',
     position: site.atRange,
   });
   if (claim.status !== 'resolved' || claim.scope?.filePath !== file.filePath) return;
-  const declared = soleBindingDefinition(claim.bindings);
+  const declared = select(claim);
   if (!declared) return;
   const at = claim.typeBinding?.bindingRange;
   const aliases = at && declarationScope(file.captureSideChannel)?.valueAliases;
   if (!at || !aliases?.[sourceRangeKey(at)]) return declared;
   const original = immutableAliasTarget(claim.scope.id, at, indexes, file.filePath, aliases);
   if (original && !('qualified' in original) && original.status === 'resolved')
-    return soleBindingDefinition(original.bindings);
+    return select(original);
 }
 
 /** A closure can capture the constant, while a nearer binding can hide it. */

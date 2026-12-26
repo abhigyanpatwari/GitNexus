@@ -469,6 +469,148 @@ export function unsafe() {
   assert.deepEqual([...graph.iterRelationshipsByType('CALLS')], []);
 });
 
+test('rejects erased tags and JSX components at exact call ranges in TypeScript and checkJs', async (t) => {
+  const project = mkdtempSync(path.join(tmpdir(), 'gitnexus-erased-tags-'));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  writeFileSync(
+    path.join(project, 'tsconfig.json'),
+    JSON.stringify({
+      compilerOptions: {
+        strict: true,
+        target: 'esnext',
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        jsx: 'preserve',
+        allowJs: true,
+        checkJs: true,
+        noEmit: true,
+        types: [],
+      },
+    }),
+  );
+  writeFileSync(
+    path.join(project, 'lib.ts'),
+    [
+      'export function tag(parts: TemplateStringsArray, ...values: unknown[]) { return parts[0]; }',
+      'export function View() { return null; }',
+      'export class Box {',
+      '  render(parts: TemplateStringsArray) { return parts[0]; }',
+      '  static format(parts: TemplateStringsArray) { return parts[0]; }',
+      '}',
+      'export const plain = 0;',
+      'export type { tag as erasedExport };',
+    ].join('\n'),
+  );
+  writeFileSync(
+    path.join(project, 'app.tsx'),
+    [
+      'import type { tag as erased } from "./lib.js";',
+      'import { type tag as only, tag as live, type View as Hidden, View } from "./lib.js";',
+      'import type * as NS from "./lib.js";',
+      'import { plain, erasedExport } from "./lib.js";',
+      'export function clause() { return erased`bad`; }',
+      'export function specifier() { return (only)`bad`; }',
+      'export function nested() { return live`${only`bad`}`; }',
+      'export function hidden() { return <Hidden />; }',
+      'export function visible() { return <View />; }',
+      'export type Signature = typeof erased;',
+      'export function element() { return (NS)["tag"]`bad`; }',
+      'export function constructed() { return new NS.Box().render`bad`; }',
+      'export function nonCallable() { return plain`bad`; }',
+      'export function forwarded() { return erasedExport`bad`; }',
+      'export function missing() { return View.missing`bad`; }',
+      'export function stored() { const box = (new NS.Box()); return box.render`bad`; }',
+      'export function nestedReceiver() { return (NS).Box.format`bad`; }',
+    ].join('\n'),
+  );
+  writeFileSync(
+    path.join(project, 'checked.js'),
+    [
+      '/** @import { tag as checked } from "./lib.js" */',
+      'import { tag as real } from "./lib.js";',
+      'export function hidden() { return checked`bad`; }',
+      'export function visible() { return real`ok`; }',
+    ].join('\n'),
+  );
+  const { counts } = await compareProject(project, {}, [
+    'app.tsx:5:34 TS1361',
+    'app.tsx:6:38 TS1361',
+    'app.tsx:7:41 TS1361',
+    'app.tsx:8:35 TS1361',
+    'app.tsx:11:36 TS1361',
+    'app.tsx:12:43 TS1361',
+    'app.tsx:13:39 TS2349',
+    'app.tsx:14:37 TS1362',
+    'app.tsx:15:40 TS2339',
+    'app.tsx:16:44 TS1361',
+    'app.tsx:17:43 TS1361',
+    'checked.js:3:34 TS1361',
+  ]);
+  // Both the construction and its tag are blocked. The outer tag in nested() stays live.
+  assert.equal(counts.REJECTED_CALLS, 14);
+  assert.equal(counts.CALLS, 3);
+});
+
+test('grouped constructors preserve their owners in TypeScript and checkJs', async (t) => {
+  const project = mkdtempSync(path.join(tmpdir(), 'gitnexus-grouped-constructors-'));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  writeFileSync(
+    path.join(project, 'tsconfig.json'),
+    JSON.stringify({
+      compilerOptions: {
+        strict: true,
+        target: 'esnext',
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        allowJs: true,
+        checkJs: true,
+        noEmit: true,
+        types: [],
+      },
+    }),
+  );
+  writeFileSync(
+    path.join(project, 'lib.ts'),
+    `export class Box<T> {
+  read() { return 1; }
+  static info() { return 2; }
+}
+`,
+  );
+  const examples = `import { Box as Service } from "./lib.js";
+import * as API from "./lib.js";
+class Box { read() { return 0; } }
+export function direct() { return new ((/* name */ Service)) /* args */ ().read(); }
+export function qualified() { return new (API.Box)().read(); }
+export function grouped() { return new (API).Box().read(); }
+export function saved() { const box = new (Service)(); return box.read(); }
+export function stored() { const box = (new (API.Box)()); return box.read(); }
+export function metadata() { return (API).Box.info(); }
+export function implicit() { return (new (Service)).read(); }
+export function escaped() { return new (API.B\\u006fx)().read(); }
+`;
+  writeFileSync(path.join(project, 'checked.js'), examples);
+  writeFileSync(
+    path.join(project, 'app.ts'),
+    examples +
+      `import type { Box as Erased } from "./lib.js";
+import type * as Missing from "./lib.js";
+export function erased() { return new (Erased)().read(); }
+export function hidden() { return new (Missing.Box)().read(); }
+function factory(): any { return Service; }
+export function dynamic() { return new (factory())(); }
+export function applied() { return new (API.Box<number>)().read(); }
+`,
+  );
+  const { counts } = await compareProject(project, {}, [
+    'app.ts:14:39 TS1361',
+    'app.ts:15:39 TS1361',
+  ]);
+  // The grouped factory result has no constructor identity. Only factory() is called by name.
+  assert.equal(counts.CALLS, 33);
+  assert.equal(counts.REJECTED_CALLS, 4);
+});
+
 test('namespace tags and components publish spans while constructors aggregate', async (t) => {
   const project = mkdtempSync(path.join(tmpdir(), 'gitnexus-tsx-members-'));
   t.after(() => rmSync(project, { recursive: true, force: true }));
@@ -1541,4 +1683,138 @@ test('comparison preserves the raw call sites and declaration identities retaine
   assert.equal(retained.CALLS.edges.length, 1);
   assert.deepEqual(retained.CALLS.edges[0].site, site);
   assert.equal(retained.CALLS.edges[0].declaration, declaration);
+});
+
+test('heritage respects lexical and script visibility in TypeScript and checkJs', async (t) => {
+  for (const ext of ['ts', 'js']) {
+    const project = mkdtempSync(path.join(tmpdir(), 'gitnexus-heritage-'));
+    t.after(() => rmSync(project, { recursive: true, force: true }));
+    writeFileSync(
+      path.join(project, 'tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: {
+          target: 'ES2022',
+          module: 'ESNext',
+          moduleResolution: 'Bundler',
+          moduleDetection: 'legacy',
+          types: [],
+          strict: true,
+          allowJs: true,
+          checkJs: true,
+          noEmit: true,
+        },
+      }),
+    );
+    writeFileSync(
+      path.join(project, 'published.' + ext),
+      `export class Base { run() { return 1; } }
+export class Array {}
+export class Other { hidden() {} }
+`,
+    );
+    writeFileSync(
+      path.join(project, 'consumer.' + ext),
+      `import * as published from './published.js';
+class Base { run() { return 2; } }
+export class Qualified extends published.Base {
+  use() { return super.run(); }
+}
+export class Local extends Base {
+  use() { return super.run(); }
+}
+export class Native extends Array${ext === 'ts' ? '<number>' : ''} {}
+export class GroupedNamespace extends (/* owner */ published).Base {
+  use() { return super.run(); }
+}
+export class GroupedBase extends (published.Base) {
+  use() { return super.run(); }
+}
+const saved = published;
+export function local() {
+  const published = { Base };
+  class Saved extends saved.Base {
+    use() { return super.run(); }
+  }
+  class Literal extends published.Base {
+    use() { return super.run(); }
+  }
+  return [Saved, Literal];
+}
+`,
+    );
+    writeFileSync(
+      path.join(project, 'named.' + ext),
+      `import { Array as Imported } from './published.js';
+export class Chosen extends Imported {}
+`,
+    );
+    writeFileSync(
+      path.join(project, 'global.' + ext),
+      `class ScriptBase { run() { return 3; } }
+`,
+    );
+    writeFileSync(
+      path.join(project, 'script.' + ext),
+      `class ScriptChild extends ScriptBase {
+  use() { return super.run(); }
+}
+`,
+    );
+    writeFileSync(
+      path.join(project, 'implement.' + ext),
+      ext === 'js'
+        ? '/** @implements {ScriptBase} */\nclass Implementation { run() { return 4; } }\n'
+        : 'class Implementation implements ScriptBase { run() { return 4; } }\n',
+    );
+    await compareProject(project, {}, [], ({ reference }) => {
+      const edges = reference.EXTENDS.edges;
+      assert.equal(edges.length, 8);
+      assert.deepEqual(
+        new Set(edges.map(({ from, to }) => from + ' -> ' + to)),
+        new Set([
+          `consumer.${ext}#3:7 -> published.${ext}#1:7`,
+          `consumer.${ext}#6:7 -> consumer.${ext}#2:0`,
+          `consumer.${ext}#10:7 -> published.${ext}#1:7`,
+          `consumer.${ext}#13:7 -> published.${ext}#1:7`,
+          `consumer.${ext}#19:2 -> published.${ext}#1:7`,
+          `consumer.${ext}#22:2 -> consumer.${ext}#2:0`,
+          `named.${ext}#2:7 -> published.${ext}#2:7`,
+          `script.${ext}#1:0 -> global.${ext}#1:0`,
+        ]),
+      );
+      assert.equal(reference.CALLS.sites.length, 7);
+      assert.deepEqual(reference.IMPLEMENTS.edges, [
+        { from: ext === 'js' ? 'implement.js#2:0' : 'implement.ts#1:0', to: `global.${ext}#1:0` },
+      ]);
+      assert.equal(reference.METHOD_IMPLEMENTS.edges.length, 1);
+    });
+    // An assignment or escape can replace a constructor with a structurally
+    // compatible class. The declared property type then identifies the old value.
+    const updated = 'updated.' + ext;
+    writeFileSync(
+      path.join(project, updated),
+      `import * as published from './published.js';
+class Base { run() { return 2; } }
+const stable = { Base };
+const changed = { Base };
+const escaped = { Base };
+changed.Base = published.Base;
+Reflect.set(escaped, 'Base', published.Base);
+export class Stable extends stable.Base { use() { return super.run(); } }
+export class Changed extends changed.Base { use() { return super.run(); } }
+export class Escaped extends escaped.Base { use() { return super.run(); } }
+`,
+    );
+    compilerReport(project);
+    const { graph } = await runPipelineFromRepo(project, () => {});
+    for (const [kind, target, source] of [
+      ['EXTENDS', `Class:${updated}:Base`, `Class:${updated}:Stable`],
+      ['CALLS', `Method:${updated}:Base.run#0`, `Method:${updated}:Stable.use#0`],
+    ]) {
+      const sources = [...graph.iterRelationshipsByType(kind)]
+        .filter(({ targetId }) => targetId === target)
+        .map(({ sourceId }) => sourceId);
+      assert.deepEqual(sources, [source]);
+    }
+  }
 });

@@ -376,8 +376,17 @@ function namespaceMemberCandidates(
     seen?.add(bodies);
     if (collectNamespaceMembers(bodies, name, scopes, purpose, candidates)) known = true;
   }
-  if (candidates.size) return candidates;
-  return known ? null : undefined;
+  if (!candidates.size) return known ? null : undefined;
+  if (purpose !== 'value' || candidates.size === 1) return candidates;
+
+  // Provider-registered augmentations share a value with their owner. Keep
+  // its overloads for dispatch and leave unrelated publications ambiguous.
+  const owner = namespaceFamilyOwner(candidates.values(), scopes);
+  if (!owner || owner.type === 'Namespace') return candidates;
+  for (const [id, { def }] of candidates) {
+    if (def.type === 'Namespace') candidates.delete(id);
+  }
+  return candidates;
 }
 
 function namespaceCandidates(

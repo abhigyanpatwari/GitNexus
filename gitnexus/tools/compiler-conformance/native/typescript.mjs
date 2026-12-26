@@ -20,6 +20,19 @@ export function unwrapExpression(value) {
   return value;
 }
 
+// TS1361 and TS1362 point to the erased identifier, including through grouped
+// namespace accesses and constructions. Never descend into arguments or keys.
+export function invocationBase(expression) {
+  let value = unwrapExpression(expression);
+  while (
+    value.kind === SyntaxKind.PropertyAccessExpression ||
+    value.kind === SyntaxKind.ElementAccessExpression ||
+    value.kind === SyntaxKind.NewExpression
+  )
+    value = unwrapExpression(value.expression);
+  return value;
+}
+
 // A member invocation has its own graph span. A bare invocation can instead
 // contribute a site to a caller/target aggregate, even for the same export.
 export function isMemberInvocation(node, callee) {

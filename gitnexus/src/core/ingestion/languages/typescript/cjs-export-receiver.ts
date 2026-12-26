@@ -1,9 +1,11 @@
-import type { ParsedFile, ReferenceSite } from 'gitnexus-shared';
+import { nameClaimsFor, rangesOverlap, type ParsedFile, type ReferenceSite } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { findExportedDef, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
+import { canonicalTypeScriptName } from './identifiers.js';
 import { hasCommonJsWrapper } from './module-exports.js';
+import { resolveCommonJsMember } from './returned-callables.js';
 
 /**
  * True when `site` writes a member of `module.exports` and `module` is the
@@ -38,9 +40,22 @@ export const createCommonJsReceiverNamespaceResolver: NonNullable<
   if (site.kind !== 'call') return;
   const name = site.explicitReceiver?.name;
   if (name !== 'exports' && name !== 'module.exports') return;
-  if (!hasCommonJsWrapper(parsed)) return;
+  if (!hasCommonJsWrapper(parsed) || resolveCommonJsMember(site, scopes)) return;
   const target = findExportedDef(parsed.filePath, site.name, index);
   if (target?.type !== 'Function' || !target.namedExports?.includes(site.name)) return;
+  // Direct property assignments have no lexical declaration. A local
+  // published by an object replacement cannot be read through the old alias.
+  const at = target.nameRange;
+  if (name === 'exports' && at) {
+    const scope = scopes.scopeTree.getScope(parsed.moduleScope);
+    if (
+      !scope ||
+      nameClaimsFor(scope, canonicalTypeScriptName(target.qualifiedName)).some((claim) =>
+        rangesOverlap(claim.range, at),
+      )
+    )
+      return;
+  }
   const root = name === 'exports' ? name : 'module';
   const claim = lookupNameClaim(site.inScope, root, scopes, {
     position: site.atRange,

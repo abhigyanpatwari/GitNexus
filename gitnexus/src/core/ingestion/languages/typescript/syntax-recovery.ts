@@ -1,4 +1,5 @@
 import Parser from 'tree-sitter';
+import { nestedNewChanges, validNestedNewChanges } from './nested-construction.js';
 import { genericCallChanges, validGenericCalls } from './postfix-precedence.js';
 import {
   htmlCommentChanges,
@@ -7,6 +8,7 @@ import {
 } from '../javascript/legacy-script-syntax.js';
 import { anonymousDefaultChange, validAnonymousDefaultChange } from './anonymous-default.js';
 import { classFieldChanges, validClassFieldChanges } from './class-field-asi.js';
+import { inferChanges, validInferChanges } from './conditional-inference.js';
 import {
   exportAttributeChanges,
   importAttributeChanges,
@@ -15,10 +17,12 @@ import {
 } from './import-attribute-asi.js';
 import {
   deferredImportChanges,
+  importTypeChanges,
   rememberExportLoaders,
   rememberTypeStars,
   typeStarChanges,
   validDeferredImports,
+  validImportTypeChanges,
 } from './import-decomposer.js';
 import { moduleExportNameChanges, validModuleExportNameChanges } from './module-export-names.js';
 import { resourceChanges, validResourceChanges } from './resource-declarations.js';
@@ -174,14 +178,17 @@ export function recoverJsTsSyntax(tree: Parser.Tree, source: string): Parser.Tre
   const root = input.rootNode;
   const declaration = anonymousDefaultChange(root, source);
   const fields = classFieldChanges(root, source);
+  const inferences = inferChanges(root, source);
   const attributes = importAttributeChanges(root, source);
   const names = moduleExportNameChanges(root, source);
   const stars = typeStarChanges(root, source);
   const deferred = deferredImportChanges(root, source);
+  const typeImports = importTypeChanges(root, source);
   // A multiline comment before 'with' belongs to the gap being projected.
   let lines = mergeAttributeChanges(lineTerminatorChanges(root, source), attributes);
   let resources = resourceChanges(root, source);
   let keywords = keywordChanges(root, source);
+  const constructors = nestedNewChanges(root, source, reparseWithGrammar);
   const genericCalls = genericCallChanges(root, source);
   const escapes = taggedEscapeChanges(root, source);
   const legacyScript = legacyScriptChanges(input, source);
@@ -190,13 +197,16 @@ export function recoverJsTsSyntax(tree: Parser.Tree, source: string): Parser.Tre
     !checkExports &&
     !declaration &&
     !fields.length &&
+    !inferences.length &&
     !attributes.length &&
     !names.length &&
     !stars.length &&
     !deferred.length &&
+    !typeImports.length &&
     !lines.length &&
     !resources.length &&
     !keywords.length &&
+    !constructors &&
     !genericCalls.length &&
     !escapes.length &&
     !legacyScript.length
@@ -207,13 +217,16 @@ export function recoverJsTsSyntax(tree: Parser.Tree, source: string): Parser.Tre
       ...headers,
       ...(declaration ? [declaration] : []),
       ...fields,
+      ...inferences,
       ...attributes,
       ...names,
       ...stars,
       ...deferred,
+      ...typeImports,
       ...lines,
       ...resources,
       ...keywords,
+      ...(constructors?.edits ?? []),
       ...genericCalls,
       ...escapes,
       ...legacyScript,
@@ -233,7 +246,10 @@ export function recoverJsTsSyntax(tree: Parser.Tree, source: string): Parser.Tre
     !candidate ||
     !validAnonymousDefaultChange(candidate.rootNode, declaration) ||
     !validClassFieldChanges(candidate.rootNode, fields) ||
+    !validInferChanges(candidate.rootNode, inferences) ||
+    !validNestedNewChanges(candidate.rootNode, constructors) ||
     !validDeferredImports(candidate.rootNode, deferred) ||
+    !validImportTypeChanges(candidate.rootNode, typeImports) ||
     ((attributes.length || clauses.length || deferred.length) &&
       !validImportAttributeChanges(candidate.rootNode, attributes)) ||
     !validModuleExportNameChanges(candidate.rootNode, names) ||

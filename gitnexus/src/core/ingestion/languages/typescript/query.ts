@@ -95,6 +95,25 @@ const namedTypeReference = `[
   (nested_type_identifier name: (type_identifier) @reference.name) @reference.qualified-name
 ] @reference.type_reference`;
 
+// Keep the full import for the projection. Its terminal name is a type,
+// while the dotted expression would be interpreted as a receiver chain.
+const projectedImportType = `(member_expression
+  object: (call_expression function: (import))
+  property: (property_identifier) @type-binding.type) @type.projection`;
+
+// An import type restored under a type_query has a zero-width marker.
+// A written typeof describes the constructor value instead.
+const projectedAnnotation = `[
+  (generic_type) @type-binding.type
+  (lookup_type) @type-binding.type
+  (intersection_type) @type-binding.type
+  ${projectedImportType}
+  ((type_query
+    "typeof" @_import.marker
+    (instantiation_expression function: ${projectedImportType}))
+    (#eq? @_import.marker ""))
+]`;
+
 // A required inline property belongs to the variable or parameter declaring
 // the object. Its type is looked up in that declaration's lexical scope.
 const inlineIterableMember = `(object_type
@@ -114,6 +133,7 @@ const typeReferencePatterns = [
   'index_type_query',
   'lookup_type',
   'conditional_type',
+  'infer_type "extends"',
   'mapped_type_clause type:',
   'mapped_type_clause alias:',
   'tuple_type',
@@ -140,6 +160,21 @@ const methodNamePatterns = `(property_identifier) (string) (number)
   (computed_property_name ${methodPropertyKeyQuery})`;
 const returnTypePatterns = `(type_identifier) (nested_type_identifier) (generic_type)
   (array_type) (readonly_type) (union_type)`;
+
+// The constructor parameter and its field share a name but bind in
+// different scopes. A modifier is required even for an optional field.
+const parameterProperties = ['required_parameter', 'optional_parameter']
+  .map((kind) => {
+    const pattern = `(${kind}
+  [(accessibility_modifier) (override_modifier) "readonly"]
+  pattern: [(identifier) (undefined)]`;
+    return `${pattern} @declaration.name) @declaration.property
+
+${pattern} @type-binding.name
+  type: (type_annotation
+    [${returnTypePatterns} (predefined_type)] @type-binding.type)) @type-binding.parameter-property`;
+  })
+  .join('\n');
 
 const wrappedDeclarations = wrappedCallableDeclarationQueries(TS_INITIALIZER_WRAPPERS, {
   name: '@declaration.name',
@@ -229,7 +264,7 @@ ${unboundCallableQuery('declaration.function')}
   (index_signature
     (mapped_type_clause name: (type_identifier) @scope.type-parameters))) @scope.block
 ;; Capture the declaration site. Only the true branch can reference an inferred name.
-(infer_type . (type_identifier) @scope.type-parameters) @scope.block
+(infer_type . (comment)* . (type_identifier) @scope.type-parameters) @scope.block
 
 ;; Declarations — types
 ;; The type-parameter list is captured with \`?\` rather than as a second
@@ -717,13 +752,7 @@ ${callableFieldQuery('public_field_definition', 'scope')}
 (enum_assignment
   name: (_) @declaration.name) @declaration.property @enum.member
 
-;; Declarations — parameter properties: \`constructor(public name: string)\`.
-;; The accessibility_modifier presence distinguishes these from regular
-;; parameters. The identifier is also bound as a parameter in the
-;; constructor's scope via @type-binding.parameter below (dual binding).
-(required_parameter
-  (accessibility_modifier)
-  pattern: (identifier) @declaration.name) @declaration.property
+${parameterProperties}
 
 ;; Declarations — variables (let / const / var)
 (lexical_declaration
@@ -784,8 +813,7 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
 
 (required_parameter
   pattern: (identifier) @type-binding.name
-  type: (type_annotation
-    [(generic_type) (lookup_type) (intersection_type)] @type-binding.type)) @type-binding.parameter
+  type: (type_annotation ${projectedAnnotation})) @type-binding.parameter
 
 ;; In a parameter binding the TypeScript grammar names the legal spelling undefined separately.
 (required_parameter
@@ -811,49 +839,6 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
   type: (type_annotation
     (readonly_type) @type-binding.type)) @type-binding.parameter
 
-;; Type bindings — parameter properties:
-;;   \`constructor(public address: Address)\` — each parameter with an
-;;   accessibility modifier is ALSO a class field. We emit a second
-;;   capture so \`tsBindingScopeFor\` can hoist these to the Class scope,
-;;   enabling \`user.address\` field access resolution. The regular
-;;   @type-binding.parameter above still fires for the constructor
-;;   scope binding — both bindings coexist, which is correct.
-(required_parameter
-  (accessibility_modifier)
-  pattern: (identifier) @type-binding.name
-  type: (type_annotation
-    [(type_identifier) (nested_type_identifier)] @type-binding.type)) @type-binding.parameter-property
-
-(required_parameter
-  (accessibility_modifier)
-  pattern: (identifier) @type-binding.name
-  type: (type_annotation
-    (generic_type) @type-binding.type)) @type-binding.parameter-property
-
-(required_parameter
-  (accessibility_modifier)
-  pattern: [(identifier) (undefined)] @type-binding.name
-  type: (type_annotation
-    (predefined_type) @type-binding.type)) @type-binding.parameter-property
-
-(required_parameter
-  (accessibility_modifier)
-  pattern: (identifier) @type-binding.name
-  type: (type_annotation
-    (union_type) @type-binding.type)) @type-binding.parameter-property
-
-(required_parameter
-  (accessibility_modifier)
-  pattern: (identifier) @type-binding.name
-  type: (type_annotation
-    (array_type) @type-binding.type)) @type-binding.parameter-property
-
-(required_parameter
-  (accessibility_modifier)
-  pattern: (identifier) @type-binding.name
-  type: (type_annotation
-    (readonly_type) @type-binding.type)) @type-binding.parameter-property
-
 (optional_parameter
   pattern: (identifier) @type-binding.name
   type: (type_annotation
@@ -861,8 +846,7 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
 
 (optional_parameter
   pattern: (identifier) @type-binding.name
-  type: (type_annotation
-    [(generic_type) (lookup_type) (intersection_type)] @type-binding.type)) @type-binding.parameter
+  type: (type_annotation ${projectedAnnotation})) @type-binding.parameter
 
 ;; A parameter named undefined can itself be omitted. Its bare annotation does
 ;; not establish the type at a use of that identifier.
@@ -894,8 +878,7 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
 
 (variable_declarator
   name: (identifier) @type-binding.name
-  type: (type_annotation
-    [(generic_type) (lookup_type) (intersection_type)] @type-binding.type)) @type-binding.annotation
+  type: (type_annotation ${projectedAnnotation})) @type-binding.annotation
 
 (variable_declarator
   name: (identifier) @type-binding.name
@@ -966,7 +949,7 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
 (variable_declarator
   name: (identifier) @type-binding.name
   value: (new_expression
-    constructor: (member_expression) @type-binding.type)) @type-binding.constructor
+    constructor: [(member_expression) (parenthesized_expression)] @type-binding.type)) @type-binding.constructor
 
 ;; Cast-wrapped constructor: \`const u = new User() as any\` /
 ;; \`const u = new User()!\`. The \`as T\` pattern also captures T itself
@@ -1334,7 +1317,7 @@ ${forOfQuery}
 
 ;; References — constructor calls: \`new User()\` / \`new ns.User()\`.
 (new_expression
-  constructor: (identifier) @reference.name) @reference.call.constructor
+  constructor: [(identifier) (parenthesized_expression)] @reference.name) @reference.call.constructor
 
 (new_expression
   constructor: (member_expression

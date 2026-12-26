@@ -15,6 +15,7 @@ import {
   computedLiteralName,
   declarationKey,
   diagnosticKey,
+  invocationBase,
   isMemberInvocation,
   position,
   programDiagnostics,
@@ -55,6 +56,17 @@ function collect(project, { root, files, names }) {
         : (key.text ?? key.getText());
     if (!names.has(name)) return;
     const { file, start, end } = sourceRange(root, node);
+    // A JSDoc @import is erased. checkJs can still return its signature after TS1361.
+    if (diagnostics.length) {
+      const erased = diagnosticKey(root, node.getSourceFile(), {
+        pos: invocationBase(callee).getStart(),
+        code: 1361,
+      });
+      if (diagnostics.includes(erased)) {
+        rejected.push({ file, start, end, name, status: 'rejected' });
+        return;
+      }
+    }
     const target = checker.getResolvedSignature(node)?.declaration?.resolve(project);
     if (target) {
       const member = isMemberInvocation(node, callee);

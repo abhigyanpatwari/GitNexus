@@ -1,6 +1,5 @@
 import {
   bindsTypeParameter,
-  findClassBindingInScope,
   lookupNameClaim,
   typeParameterAt,
 } from '../../scope-resolution/scope/walkers.js';
@@ -15,10 +14,12 @@ import { tsAwaitedType } from './awaited.js';
 import { outerParenthesizedExpression, type SyntaxNode } from '../../utils/ast-helpers.js';
 import {
   canonicalTypeScriptName,
+  constAssertionOperand,
   isArrayElementIndex,
   literalMethodName,
   numericLiteralValue,
   signedNumericLiteral,
+  unwrapLiteral,
 } from './identifiers.js';
 import {
   outerTsIndexParameter,
@@ -40,9 +41,10 @@ import {
   signatureElement,
   signatureTuple,
   tupleIndex,
-  uniqueDeclaration,
+  declaredIndexResult,
   type IndexKeyType,
   type IndexSignature,
+  indexedOwners,
   type IndexProperty,
 } from './index-signatures.js';
 
@@ -67,10 +69,10 @@ const INVALID_INDEX_TYPE_NAMES = new Set([
 ]);
 
 type IndexRoute = Extract<ElementAccessRoute, { kind: 'index' }>;
-type StatementEvidence = Map<string, Map<number, boolean>>;
+type StatementEvidence<T = boolean> = Map<string, Map<number, T>>;
 interface BindingEvidence extends TsIndexValueFacts {
   parameters: StatementEvidence;
-  bindings: StatementEvidence;
+  bindings: StatementEvidence<boolean | string>;
 }
 
 function parameterNamed(owner: SyntaxNode | null, name: string): SyntaxNode | undefined {
@@ -99,16 +101,20 @@ function simpleReceiver(node: SyntaxNode | null): boolean {
   return node !== null;
 }
 
+const INDEX_IDENTIFIERS = ['identifier', 'shorthand_property_identifier_pattern'];
+
 function preservesIndexType(statement: SyntaxNode, name: string): boolean {
   if (statement.type === 'comment') return true;
   if (
+    statement.parent?.type !== 'array' &&
     statement.type !== 'expression_statement' &&
     statement.type !== 'lexical_declaration' &&
+    statement.type !== 'variable_declarator' &&
     statement.type !== 'variable_declaration'
   )
     return false;
   return !statement
-    .descendantsOfType('identifier')
+    .descendantsOfType(INDEX_IDENTIFIERS)
     .some(
       (id) =>
         canonicalTypeScriptName(id.text) === name &&
@@ -118,13 +124,13 @@ function preservesIndexType(statement: SyntaxNode, name: string): boolean {
 
 /** Each statement's result for a name is fixed within this parse. Share it
  * across uses, including sites visited in a different order by the query. */
-function evidenceBefore(
+function evidenceBefore<T>(
   statement: SyntaxNode,
   name: string,
-  cache: StatementEvidence,
-  initial: boolean,
-  changed: (previous: SyntaxNode) => boolean | undefined,
-): boolean {
+  cache: StatementEvidence<T>,
+  initial: T,
+  changed: (previous: SyntaxNode) => T | undefined,
+): T {
   let facts = cache.get(name);
   if (!facts) {
     facts = new Map();
@@ -153,6 +159,12 @@ function evidenceBefore(
   return result;
 }
 
+function stableIndexBefore(statement: SyntaxNode, name: string, evidence: BindingEvidence) {
+  return evidenceBefore(statement, name, evidence.parameters, true, (previous) => {
+    if (!preservesIndexType(previous, name)) return false;
+  });
+}
+
 function initialParameter(
   statement: SyntaxNode,
   owner: SyntaxNode | null,
@@ -161,31 +173,89 @@ function initialParameter(
 ): boolean {
   if (parameterNamed(owner, name)?.childForFieldName('type')?.lastNamedChild?.text !== 'string')
     return false;
-  return evidenceBefore(statement, name, evidence.parameters, true, (previous) => {
-    if (!preservesIndexType(previous, name)) return false;
-  });
+  return stableIndexBefore(statement, name, evidence);
+}
+
+// A mutable string initializer widens to the string index, even when the
+// value started as a numeric-looking string. Keep computed templates separate.
+const WIDENED_STRING = 'widened-string';
+
+function indexInitializer(value: SyntaxNode | null) {
+  let exact = false;
+  for (let node = unwrapLiteral(value); node; ) {
+    const asserted = constAssertionOperand(node);
+    if (asserted) exact = true;
+    else if (node.type !== 'satisfies_expression') return { node, exact };
+    node = unwrapLiteral(asserted ?? node.firstNamedChild);
+  }
+}
+
+// A primitive in the same domain subsumes a literal. Unknown constituents
+// can change the result, so require a closed set of directly written types.
+function literalUnionKey(type: SyntaxNode, value: SyntaxNode): string | undefined {
+  const key = literalIndexType(value);
+  if (!key || (key !== 'number' && !/^[nhp]:/u.test(key))) return;
+  const isText = value.type === 'string' || value.type === 'template_string';
+  const domain = isText ? 'string' : 'number';
+  const pending = [type];
+  let exact = false;
+  let broad = false;
+  while (pending.length) {
+    const part = pending.pop()!;
+    if (part.type === 'union_type' || part.type === 'parenthesized_type')
+      pending.push(...part.namedChildren);
+    else if (part.type === 'literal_type') {
+      const literal = part.firstNamedChild;
+      exact ||=
+        !!literal && (literal.type === 'string') === isText && literalIndexType(literal) === key;
+    } else if (part.type === 'predefined_type' && /^(?:string|number)$/u.test(part.text))
+      broad ||= part.text === domain;
+    else if (!part.isExtra) return;
+  }
+  if (broad) return isText ? WIDENED_STRING : 'number';
+  if (exact) return key;
+}
+
+function inferredIndexType(value: SyntaxNode, exact: boolean) {
+  if (value.type === 'as_expression') {
+    const type = value.lastNamedChild;
+    const operand = unwrapLiteral(value.firstNamedChild);
+    if (operand && (type?.type === 'literal_type' || type?.type === 'predefined_type'))
+      return literalUnionKey(type, operand);
+    return;
+  }
+  const key = literalIndexType(value);
+  if (exact || !key || key === 'string') return key;
+  if (value.type === 'string' || value.type === 'template_string') return WIDENED_STRING;
+  return key.startsWith('n:') ? 'number' : key;
 }
 
 function localIndexType(
   declaration: SyntaxNode,
   owner: SyntaxNode | null,
   evidence: BindingEvidence,
-): boolean {
+): boolean | string {
   const type = declaration.childForFieldName('type')?.lastNamedChild;
-  if (!type) return false;
+  if (type?.type === 'literal_type' && type.firstNamedChild)
+    return literalIndexType(type.firstNamedChild) ?? true;
+  const initial = indexInitializer(declaration.childForFieldName('value'));
+  if (!initial) return !!type;
+  const { node, exact } = initial;
+  if (!type) {
+    const fixed = exact || declaration.parent?.firstChild?.type === 'const';
+    return inferredIndexType(node, fixed) ?? false;
+  }
+  if (type.type === 'union_type' || type.type === 'parenthesized_type')
+    return literalUnionKey(type, node) ?? false;
   if (type.text !== 'string') return true;
-  const value = declaration.childForFieldName('value');
-  if (!value) return true;
-  if (value.type === 'identifier')
+  if (node.type === 'identifier')
     return initialParameter(
       declaration.parent,
       owner,
-      canonicalTypeScriptName(value.text),
+      canonicalTypeScriptName(node.text),
       evidence,
     );
-  // An explicitly annotated string initialized by a literal retains its broad
-  // type here. A test or assertion between the declaration and use can narrow it.
-  return literalMethodName(value) !== undefined;
+  return literalMethodName(node) !== undefined;
 }
 
 /** A test, assignment or assertion can narrow an annotation to a numeric key. */
@@ -194,38 +264,59 @@ function unchangedBinding(
   owner: SyntaxNode | null,
   name: string,
   evidence: BindingEvidence,
-): boolean {
-  const parameter = parameterNamed(owner, name) !== undefined;
+): boolean | string {
+  const parameter = indexParameterValue(parameterNamed(owner, name));
   return evidenceBefore(statement, name, evidence.bindings, parameter, (previous) => {
     const local = previous.namedChildren.find(
       (child) =>
         child.type === 'variable_declarator' &&
         canonicalTypeScriptName(child.childForFieldName('name')?.text ?? '') === name,
     );
+    // A subsequent declarator can assign to this key in the same statement.
+    for (let next = local?.nextNamedSibling; next; next = next.nextNamedSibling)
+      if (!preservesIndexType(next, name)) return false;
     if (local) return localIndexType(local, owner, evidence);
     if (!preservesIndexType(previous, name)) return false;
   });
 }
 
-function isDeclaredIndexType(
+function indexParameterValue(parameter: SyntaxNode | undefined) {
+  if (!parameter) return false;
+  const type = parameter.childForFieldName('type')?.lastNamedChild;
+  if (
+    parameter.type === 'required_parameter' &&
+    type?.type === 'literal_type' &&
+    type.firstNamedChild
+  )
+    return literalIndexType(type.firstNamedChild) ?? true;
+  return true;
+}
+
+// Only follow an operand up to its first execution scope. A condition or
+// another expression evaluated first can narrow or replace the binding.
+function indexOperandFromName(
   subscript: SyntaxNode,
   name: string,
   evidence: BindingEvidence,
-): boolean {
-  if (!simpleReceiver(subscript.childForFieldName('object'))) return false;
-  let node = subscript;
-  for (let parent = node.parent; parent; parent = node.parent) {
-    if (parent.type === 'arrow_function') return parameterNamed(parent, name) !== undefined;
-    if (parent.type === 'statement_block') {
-      const owner = parent.parent;
-      return unchangedBinding(node, owner, name, evidence);
+): IndexOperand | undefined {
+  if (!simpleReceiver(subscript.childForFieldName('object'))) return;
+  let value: boolean | string = false;
+  for (let node = subscript; node.parent; node = node.parent) {
+    const parent = node.parent;
+    if (parent.type === 'arrow_function') {
+      value = indexParameterValue(parameterNamed(parent, name));
+      break;
     }
-    // Do not cross a condition, an argument evaluated after another expression,
-    // or the right operand of a short-circuit expression.
-    if (parent.firstNamedChild?.id !== node.id || !RECEIVER_PATH.has(parent.type)) return false;
-    node = parent;
+    if (parent.type === 'statement_block') {
+      value = unchangedBinding(node, parent.parent, name, evidence);
+      break;
+    }
+    if (parent.type === 'array') {
+      if (!stableIndexBefore(node, name, evidence)) return;
+    } else if (parent.firstNamedChild?.id !== node.id || !RECEIVER_PATH.has(parent.type)) break;
   }
-  return false;
+  if (typeof value === 'string') return literalIndexBinding(subscript, value);
+  if (value || outerTsIndexParameter(subscript, name)) return { kind: 'binding', value: name };
 }
 
 const RECEIVER_PATH = new Set([
@@ -243,7 +334,19 @@ function stringKey(value: string | undefined): 'string' | 'numeric-string' | und
 }
 
 const mapProperties = new Set(Object.getOwnPropertyNames(Map.prototype).map(propertyToken));
-const objectProperties = new Set(Object.getOwnPropertyNames(Object.prototype).map(propertyToken));
+// The Object interface in lib.es5.d.ts takes precedence over a string
+// index. Legacy accessors on the host prototype need not be in that type.
+const objectProperties = new Set(
+  [
+    'constructor',
+    'toString',
+    'toLocaleString',
+    'valueOf',
+    'hasOwnProperty',
+    'isPrototypeOf',
+    'propertyIsEnumerable',
+  ].map(propertyToken),
+);
 const constructorProperties = new Set(
   [...Object.getOwnPropertyNames(Function.prototype), 'prototype'].map(propertyToken),
 );
@@ -269,6 +372,29 @@ function templateIndex(node: SyntaxNode): string | undefined {
     return 'string';
 }
 
+function widenedNumericOperand(node: SyntaxNode) {
+  while (node.type === 'unary_expression') {
+    const operator = node.childForFieldName('operator')?.text;
+    if (operator !== '+' && operator !== '-') return;
+    const operand = unwrapLiteral(node.childForFieldName('argument'));
+    if (!operand) return;
+    node = operand;
+  }
+  if (node.type === 'number') return node.text;
+}
+
+// TypeScript retains a sign applied directly to a literal, even in (+0).
+// A grouped operand (+(0)) or a second sign widens the entire key to number.
+function numericIndexType(node: SyntaxNode): string | undefined {
+  const spelling = node.type === 'number' ? node.text : signedNumericLiteral(node);
+  const literal = spelling ?? widenedNumericOperand(node);
+  if (literal === undefined) return;
+  const value = numericLiteralValue(literal);
+  if (typeof value === 'number')
+    return spelling === undefined ? 'number' : 'n:' + propertyToken(String(value));
+  if (typeof value === 'bigint') return 'bigint';
+}
+
 function literalIndexType(node: SyntaxNode): string | undefined {
   switch (node.type) {
     case 'true':
@@ -287,15 +413,8 @@ function literalIndexType(node: SyntaxNode): string | undefined {
     case 'template_string':
       return templateIndex(node);
     case 'number':
-    case 'unary_expression': {
-      const spelling =
-        node.type === 'number' ? node.text : signedNumericLiteral(node, 'property-key');
-      if (spelling !== undefined) {
-        const value = numericLiteralValue(spelling);
-        if (typeof value === 'number') return 'n:' + propertyToken(String(value));
-        if (typeof value === 'bigint') return 'bigint';
-      }
-    }
+    case 'unary_expression':
+      return numericIndexType(node);
   }
 }
 
@@ -336,6 +455,17 @@ function guardedElement(subscript: SyntaxNode) {
   return !access;
 }
 
+function literalIndexBinding(
+  subscript: SyntaxNode,
+  value: string | undefined,
+): IndexOperand | undefined {
+  // The guard belongs to the access after this subscript. An optional
+  // subscript on the container does not guard the selected element.
+  if ((value?.startsWith('n:p:') || value?.startsWith('<enum>.')) && guardedElement(subscript))
+    return { kind: 'literal', value: optionalOperand(value) };
+  if (value) return { kind: 'literal', value };
+}
+
 function tsIndexOperand(
   subscript: SyntaxNode,
   evidence: BindingEvidence,
@@ -348,21 +478,13 @@ function tsIndexOperand(
   if (node.type === 'undefined') return { kind: 'literal', value: '<global>.undefined' };
   if (node.type === 'identifier') {
     const name = canonicalTypeScriptName(node.text);
-    if (
-      isDeclaredIndexType(subscript, name, evidence) ||
-      (simpleReceiver(subscript.childForFieldName('object')) &&
-        outerTsIndexParameter(subscript, name))
-    )
-      return { kind: 'binding', value: name };
+    const declared = indexOperandFromName(subscript, name, evidence);
+    if (declared) return declared;
     if (name === 'undefined') return { kind: 'literal', value: '<global>.undefined' };
   }
   const value =
     literalIndexType(node) ?? tsDeclaredIndexValue(node, subscript, evidence, literalStringKey);
-  // The guard belongs to the access after this subscript. An optional
-  // subscript on the container does not guard the selected element.
-  if ((value?.startsWith('n:p:') || value?.startsWith('<enum>.')) && guardedElement(subscript))
-    return { kind: 'literal', value: optionalOperand(value) };
-  if (value) return { kind: 'literal', value };
+  return literalIndexBinding(subscript, value);
 }
 
 function builtinArray(type: string, name: string, via: IndexRoute): boolean {
@@ -383,7 +505,8 @@ type OperandType = IndexKeyType | 'numeric-string' | 'property-key' | 'invalid';
 function operandType(spelling: string): OperandType | undefined {
   if (INVALID_INDEX_TYPE_NAMES.has(spelling)) return 'invalid';
   if (spelling === 'numeric-string' || spelling.startsWith('n:')) return 'numeric-string';
-  if (spelling.startsWith('p:') || spelling.startsWith('h:')) return 'string';
+  if (spelling === WIDENED_STRING || spelling.startsWith('p:') || spelling.startsWith('h:'))
+    return 'string';
   const named = indexKeyType(spelling);
   if (named) return named;
   return stringKey(decodeStringLiteral(spelling) ?? undefined);
@@ -430,23 +553,6 @@ function matchesIndex(key: IndexKeyType, operand: OperandType): boolean {
   return operand === key;
 }
 
-// Class.prototype has no type arguments. A type parameter from an
-// enclosing function can still constrain an ordinary static field.
-function declaredIndexResult(
-  name: string,
-  context: Parameters<typeof uniqueDeclaration>[1],
-  prototype = false,
-) {
-  const { scope, indexes, position } = context;
-  if (!bindsTypeParameter(scope, name, indexes)) return uniqueDeclaration(name, context);
-  if (!prototype)
-    return findClassBindingInScope(scope, name, indexes, undefined, {
-      purpose: 'type',
-      position,
-      uniqueQualifiedNameFallback: false,
-    });
-}
-
 export function namespaceFieldOwner(
   site: ReferenceSite,
   indexes: ScopeResolutionIndexes,
@@ -479,6 +585,37 @@ function namespaceElement(member: NamespaceMember, indexes: ScopeResolutionIndex
     return { def, declaredSpelling: rawName };
 }
 
+function indexedResult(signature: IndexSignature, kind: OperandType) {
+  return signature.numericValue && matchesIndex('number', kind)
+    ? signature.numericValue
+    : signature.value;
+}
+
+function constructedIndexOwner(
+  signature: NonNullable<ReturnType<typeof boundIndexSignature>>,
+  name: string,
+  indexes: ScopeResolutionIndexes,
+) {
+  const def = classValue(signature.scope, name, indexes, signature.def.declarationRange);
+  if (def?.type === 'Class') return { def, declaredSpelling: name };
+}
+
+function prototypeElement(
+  signature: IndexSignature,
+  operand: string,
+  token: string,
+  kind: OperandType,
+) {
+  const member = mayNameProperty(
+    signature.namedProperties,
+    { kind: 'literal', value: operand },
+    token,
+  );
+  if (member === 'unknown') return;
+  if (member) return member.value;
+  if (signature.key && matchesIndex(signature.key, kind)) return indexedResult(signature, kind);
+}
+
 function staticElement(signature: IndexSignature, token: string, kind: OperandType) {
   const fields = signature.staticIndex;
   if (!fields) return;
@@ -499,7 +636,13 @@ export function staticIndexOwner(
 ) {
   if (operand?.kind !== 'literal') return;
   const token = exactProperty({ kind: operand.kind, value: operand.value });
-  if (!token || !/^[hp]:/u.test(token) || (prototype && objectProperties.has(token))) return;
+  // A widened numeric operand selects the index signature without naming a field.
+  if (
+    !token ||
+    (token !== 'number' && !/^[hp]:/u.test(token)) ||
+    (prototype && objectProperties.has(token))
+  )
+    return;
   const owner = boundStaticIndex(base, token, {
     scope: site.inScope,
     position: site.atRange,
@@ -511,9 +654,13 @@ export function staticIndexOwner(
   if (!kind) return;
   const { signature } = owner;
   const value = prototype
-    ? signature.key && matchesIndex(signature.key, kind) && signature.value
+    ? prototypeElement(signature, operand.value, token, kind)
     : staticElement(signature, token, kind);
   if (!value) return;
+  if (typeof value !== 'string')
+    return constructedIndexOwner(signature, value.constructed, indexes);
+  if (prototype && signature.def.typeParameters?.some((parameter) => parameter.name === value))
+    return;
   const def = declaredIndexResult(
     value,
     {
@@ -737,6 +884,20 @@ function constrainedTuple(name: string, context: NonNullable<IndexRoute['declara
   return tupleElements(owner.parameter.bound);
 }
 
+function indexMemberElement(
+  signature: NonNullable<ReturnType<typeof boundIndexSignature>>,
+  member: IndexProperty,
+  container: string,
+  via: IndexRoute,
+  context: NonNullable<IndexRoute['declarationContext']>,
+) {
+  if (typeof member.value !== 'object')
+    return signatureElement(signature, container, context, member.value, via.selectedMember);
+  const owner = constructedIndexOwner(signature, member.value.constructed, context.indexes);
+  if (owner && via.selectedMember && context.useSite.atRange)
+    indexedOwners.set(context.useSite.atRange, owner);
+}
+
 function selectedTsElement(
   container: string,
   via: IndexRoute,
@@ -746,15 +907,10 @@ function selectedTsElement(
 ): string | undefined {
   if (!via.operand) return previous;
   const name = container.split('<', 1)[0].trim();
-  const signature = boundIndexSignature(name, context);
   const parameter = name === container && bindsTypeParameter(context.scope, name, context.indexes);
+  const signature = parameter ? undefined : boundIndexSignature(name, context);
   const tuple = parameter ? constrainedTuple(name, context) : signature?.tuple;
-  if (tuple)
-    return (
-      indexedTupleElement(tuple, via, container, parameter ? undefined : signature) ??
-      via.rejectOperand?.()
-    );
-  if (signature?.tuple) return via.rejectOperand?.();
+  if (tuple) return indexedTupleElement(tuple, via, container, signature) ?? via.rejectOperand?.();
   const mapped =
     signature?.mappedKey && signatureElement(signature, container, context, signature.mappedKey);
   const key = signature?.key ?? indexKeyType(mapped) ?? builtinKey(container, name, via);
@@ -763,12 +919,17 @@ function selectedTsElement(
     return namedElement(container, name, via, token, previous);
   const member = mayNameProperty(signature?.namedProperties, via.operand, token);
   if (member === 'unknown') return previous;
-  if (member && signature)
-    return signatureElement(signature, container, context, member.value, via.selectedMember);
+  if (member && signature) return indexMemberElement(signature, member, container, via, context);
   if (!key) return unresolvedIndexDomain(container, via, previous, signature, mapped, token);
   if (!matchesIndex(key, operand)) return namedElement(container, name, via, token, previous);
-  if (!signature?.value) return previous;
-  return signatureElement(signature, container, context, signature.value, via.selectedMember);
+  if (!signature?.value || (token && objectProperties.has(token))) return previous;
+  return signatureElement(
+    signature,
+    container,
+    context,
+    indexedResult(signature, operand),
+    via.selectedMember,
+  );
 }
 
 export function tsElementType(container: string, via: ElementAccessRoute): string | undefined {

@@ -14,6 +14,7 @@ import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-r
 import {
   bindsTypeParameter,
   claimedClassValue,
+  findClassBindingInScope,
   lookupNameClaim,
 } from '../../scope-resolution/scope/walkers.js';
 import {
@@ -21,16 +22,20 @@ import {
   publishedNamespaceMember,
   publishedTypeMember,
 } from '../../scope-resolution/scope/published-namespace-member.js';
-import { isStaticField } from './callable-fields.js';
+import { hasMethodModifier, isStaticField } from './callable-fields.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { MAX_CHAIN_DEPTH } from '../../utils/call-analysis.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import {
   canonicalTypeScriptName,
   canonicalTypeSpelling,
+  hasParameterPropertyModifier,
   literalMethodName,
   isArrayElementIndex,
+  isValueIdentifier,
 } from './identifiers.js';
+import { projectAugmentsArray } from './global-declarations.js';
+import { newExprConstructorName } from './param-destructuring.js';
 import { enumArgument } from './enum-arguments.js';
 import { resolveTsTarget } from './import-target.js';
 import { indexedInvocationFiles, registerIndexedInvocations } from './indexed-invocations.js';
@@ -46,12 +51,17 @@ const DECLARATION_WRAPPERS = new Set([
 ]);
 
 export type IndexKeyType = 'number' | 'string' | 'symbol';
+type IndexValue = string | { constructed: string };
 export interface IndexProperty {
   name: string;
-  value?: string;
+  value?: IndexValue;
 }
 export interface IndexSignature {
-  staticIndex?: { string?: string; number?: string; properties?: Record<string, string | null> };
+  staticIndex?: {
+    string?: string;
+    number?: string;
+    properties?: Record<string, IndexValue | null>;
+  };
   tuple?: readonly string[];
   /** Array aliases expose their element under numeric keys. A named array can be shadowed. */
   array?: true | 'Array' | 'ReadonlyArray';
@@ -60,6 +70,7 @@ export interface IndexSignature {
   mappedKey?: string;
   base?: string;
   value?: string;
+  numericValue?: string;
   namedProperties?: IndexProperty[];
   /** Declarations in separately written module or namespace bodies may merge. */
   mergeRegion?: string;
@@ -104,7 +115,7 @@ function arrayAlias(value: SyntaxNode): IndexSignature | undefined {
   }
 }
 
-/** Inherited members or a second call/index signature may change the result. */
+/** Index choices depend on declaration ownership and inherited members. */
 function soleIndexSignature(declaration: SyntaxNode): IndexSignature | undefined {
   const body = declaration.childForFieldName('body') ?? declaration.childForFieldName('value');
   if (body?.type === 'tuple_type' || body?.type === 'readonly_type') {
@@ -116,7 +127,11 @@ function soleIndexSignature(declaration: SyntaxNode): IndexSignature | undefined
   const heritage = declaration.namedChildren.find(
     (n) => n.type === 'extends_type_clause' || n.type === 'class_heritage',
   );
-  if (body.type === 'class_body') return classIndices(body.namedChildren, !!heritage);
+  if (body.type === 'class_body')
+    return classIndices(
+      body.namedChildren,
+      heritage?.namedChildren.find((child) => child.type === 'extends_clause'),
+    );
   if (heritage) return inheritedIndexSignature(declaration, heritage, body);
   const mapped = mappedIndexSignature(body);
   if (mapped) return mapped;
@@ -177,39 +192,56 @@ function memberName(node: SyntaxNode): string | undefined {
   return literalMethodName(name);
 }
 
-function isNamedProperty(node: SyntaxNode): boolean {
-  if (node.type !== 'property_signature' && node.type !== 'method_signature') return false;
-  return memberName(node) !== undefined;
-}
-
-function resultSpelling(member: SyntaxNode): string | undefined {
-  const value = member.childForFieldName('type')?.lastNamedChild;
+function resultSpelling(member: SyntaxNode, field = 'type'): string | undefined {
+  const value = member.childForFieldName(field)?.lastNamedChild;
   if (value?.type === 'type_identifier' || value?.type === 'predefined_type')
     return canonicalTypeScriptName(value.text);
 }
 
+function recordNamedProperty(fact: IndexSignature, name: string, value?: IndexValue) {
+  fact.namedProperties ??= [];
+  fact.namedProperties.push({ name, value });
+}
+
+// A numeric property can stand alone. Avoid retaining member lists for
+// ordinary object shapes that do not describe an index.
+function isIndexCandidate(member: SyntaxNode) {
+  if (member.type === 'index_signature') return true;
+  const name = memberName(member);
+  return name !== undefined && String(Number(name)) === name;
+}
+
+// TypeScript selects the getter on reads regardless of declaration order.
+// Visit setters last so a setter alone still hides an index at its own key.
+function* readableIndexMembers(members: readonly SyntaxNode[]) {
+  let setters: SyntaxNode[] | undefined;
+  for (const member of members) {
+    if (
+      (member.type === 'method_definition' || member.type === 'method_signature') &&
+      hasMethodModifier(member, 'set')
+    ) {
+      setters ??= [];
+      setters.push(member);
+    } else yield member;
+  }
+  if (setters) yield* setters;
+}
+
 function signatureFromMembers(body: SyntaxNode): IndexSignature | undefined {
-  const members = body.namedChildren.filter((child) => child.type !== 'comment');
-  const signature = members.find((child) => child.type === 'index_signature');
-  const properties = members.filter((member) => member !== signature);
-  if (properties.some((member) => !isNamedProperty(member))) return;
-  const key = indexKeyType(signature?.childForFieldName('index_type')?.text);
-  if (signature && !key) return;
-  // A numeric property can be declared on its own, without an index signature.
-  if (
-    !signature &&
-    !properties.some((member) => {
-      const name = memberName(member);
-      return name !== undefined && String(Number(name)) === name;
-    })
-  )
-    return;
-  const fact: IndexSignature = signature ? { key, value: resultSpelling(signature) } : {};
-  if (properties.length) {
-    fact.namedProperties = properties.map((member) => ({
-      name: memberName(member),
-      value: member.type === 'property_signature' ? resultSpelling(member) : undefined,
-    }));
+  const members = body.namedChildren;
+  if (!members.some(isIndexCandidate)) return;
+  const fact: IndexSignature = {};
+  for (const member of readableIndexMembers(members)) {
+    if (member.isExtra) continue;
+    if (member.type === 'index_signature') {
+      const key = indexKeyType(member.childForFieldName('index_type')?.text);
+      if (!key || !addIndexDomain(fact, key, resultSpelling(member))) return;
+      continue;
+    }
+    if (member.type !== 'property_signature' && member.type !== 'method_signature') return;
+    const name = memberName(member);
+    if (name === undefined) return;
+    recordNamedProperty(fact, name, indexPropertyValue(member));
   }
   return fact;
 }
@@ -220,27 +252,98 @@ export function propertyToken(name: string): string {
   return 'h:' + createHash('sha256').update(name, 'utf16le').digest('hex');
 }
 
-// An explicit field can override an inherited member. A wildcard signature
-// cannot establish the result if an inherited or unmodelled member may match.
+// A local value or global augmentation can replace the built-in Array.
+// Confirm that binding when scope indexes are available.
+function arrayClassIndex(heritage: SyntaxNode): IndexSignature | undefined {
+  const parent = heritage.childForFieldName('value');
+  if (parent?.type !== 'identifier' || canonicalTypeScriptName(parent.text) !== 'Array') return;
+  const args = heritage
+    .childForFieldName('type_arguments')
+    ?.namedChildren.filter((n) => !n.isExtra);
+  if (args?.length === 1 && args[0].type === 'type_identifier')
+    return { base: 'Array', key: 'number', value: canonicalTypeScriptName(args[0].text) };
+}
+
+// Inherited fields may refine an index. Until the base is known, only
+// explicit fields of the derived class have an unambiguous type.
 function classIndices(
   members: readonly SyntaxNode[],
-  inherited: boolean,
+  parent?: SyntaxNode,
 ): IndexSignature | undefined {
-  let fact: IndexSignature | undefined;
-  let other = false;
-  for (const member of members) {
-    if (member.isExtra) continue;
-    const index = member.type === 'index_signature' && !inherited;
-    if (!index && (member.type !== 'public_field_definition' || !isStaticField(member))) {
-      other = true;
-      continue;
-    }
-    fact ??= {};
-    const recorded = index ? addClassIndex(fact, member) : recordStaticField(fact, member);
-    if (!recorded) return;
+  const fact: IndexSignature = (parent && arrayClassIndex(parent)) ?? {};
+  const indexed = !!fact.key || (!parent && members.some((m) => m.type === 'index_signature'));
+  let instanceKnown = true;
+  let staticKnown = true;
+  for (const member of indexed ? readableIndexMembers(members) : members) {
+    if (member.isExtra || member.type === 'class_static_block') continue;
+    // A computed key on one side cannot replace a field on the other.
+    if (recordClassMember(fact, member, indexed)) continue;
+    if (isStaticField(member)) staticKnown = false;
+    else instanceKnown = false;
   }
-  if (other && (fact?.key || fact?.staticIndex?.number || fact?.staticIndex?.string)) return;
-  return fact;
+  if (!staticKnown) delete fact.staticIndex;
+  if (!instanceKnown) return fact.staticIndex && { staticIndex: fact.staticIndex };
+  if (fact.key || fact.staticIndex || fact.namedProperties) return fact;
+}
+
+function recordClassMember(fact: IndexSignature, member: SyntaxNode, indexed: boolean) {
+  if (member.type === 'index_signature') return !indexed || addClassIndex(fact, member);
+  const field = member.type === 'public_field_definition';
+  if (!indexed && !field && member.type !== 'method_definition') return true;
+  const node = member.childForFieldName('name');
+  if (node?.type === 'private_property_identifier') return true;
+  if (!indexed && !field && node?.text !== 'constructor' && !hasMethodModifier(member, 'get'))
+    return true;
+  if (isStaticField(member)) return recordStaticField(fact, member);
+  const name = memberName(member);
+  if (name === undefined) return false;
+  const value = indexPropertyValue(member);
+  // An untyped method still hides an index at this exact key.
+  if (indexed || value) recordNamedProperty(fact, name, value);
+  if (name === 'constructor' && node?.type !== 'computed_property_name')
+    recordParameterKeys(fact, member);
+  return true;
+}
+
+// A parameter initializer sees the constructor's parameters, including
+// later bindings. Do not resolve their names in the enclosing class.
+function constructorBindingNames(parameters: readonly SyntaxNode[]) {
+  const names = new Set<string>();
+  for (const parameter of parameters) {
+    if (parameter.isExtra) continue;
+    const key = parameter.childForFieldName('pattern');
+    if (!isValueIdentifier(key)) return null;
+    names.add(canonicalTypeScriptName(key.text));
+  }
+  return names;
+}
+
+function recordParameterKeys(fact: IndexSignature, member: SyntaxNode) {
+  const parameters = member.childForFieldName('parameters')?.namedChildren ?? [];
+  let bindings: Set<string> | null | undefined;
+  for (const parameter of parameters) {
+    const key = parameter.childForFieldName('pattern');
+    if (!isValueIdentifier(key) || !hasParameterPropertyModifier(parameter.children)) continue;
+    let value = indexPropertyValue(parameter);
+    if (typeof value === 'object') {
+      if (bindings === undefined) bindings = constructorBindingNames(parameters);
+      if (!bindings || bindings.has(value.constructed.split('.', 1)[0])) value = undefined;
+    }
+    recordNamedProperty(fact, canonicalTypeScriptName(key.text), value);
+  }
+}
+
+function indexPropertyValue(member: SyntaxNode): IndexValue | undefined {
+  if (member.type === 'property_signature') return resultSpelling(member);
+  if (
+    member.type === 'public_field_definition' ||
+    member.type === 'required_parameter' ||
+    member.type === 'optional_parameter'
+  ) {
+    if (member.childForFieldName('type')) return resultSpelling(member);
+    const constructed = newExprConstructorName(member.childForFieldName('value'));
+    if (constructed) return { constructed };
+  } else if (hasMethodModifier(member, 'get')) return resultSpelling(member, 'return_type');
 }
 
 function recordStaticField(fact: IndexSignature, member: SyntaxNode) {
@@ -249,8 +352,8 @@ function recordStaticField(fact: IndexSignature, member: SyntaxNode) {
   const token = propertyToken(name);
   const fields = (fact.staticIndex ??= {});
   const properties = (fields.properties ??= {});
-  if (token in properties) return false;
-  properties[token] = resultSpelling(member) ?? null;
+  if (token in properties) return hasMethodModifier(member, 'set');
+  properties[token] = indexPropertyValue(member) ?? null;
   return true;
 }
 
@@ -262,11 +365,31 @@ function addClassIndex(fact: IndexSignature, member: SyntaxNode) {
     fact.staticIndex ??= {};
     if (key === 'symbol' || fact.staticIndex[key]) return false;
     fact.staticIndex[key] = value;
-  } else {
-    if (fact.key) return false;
+  } else if (!addIndexDomain(fact, key, value)) return false;
+  return true;
+}
+
+// Numeric keys, including canonical numeric strings, take the more specific
+// number signature. Declaration order has no bearing on this choice.
+function addIndexDomain(fact: IndexSignature, key: IndexKeyType, value: string | undefined) {
+  if (!fact.key) {
     fact.key = key;
     fact.value = value;
+    return true;
   }
+  if (
+    !value ||
+    !fact.value ||
+    key === fact.key ||
+    key === 'symbol' ||
+    fact.key === 'symbol' ||
+    fact.numericValue
+  )
+    return false;
+  fact.numericValue = key === 'number' ? value : fact.value;
+  if (key === 'string') fact.value = value;
+  fact.key = 'string';
+
   return true;
 }
 
@@ -475,10 +598,30 @@ export function uniqueDeclaration(
   return publishedTypeMember(claim, name.slice(dot + 1).split('.'), indexes);
 }
 
+// Class.prototype has no type arguments. A type parameter from an
+// enclosing function can still constrain an ordinary static field.
+export function declaredIndexResult(name: string, context: DeclarationContext, prototype = false) {
+  const { scope, indexes, position } = context;
+  if (!bindsTypeParameter(scope, name, indexes)) return uniqueDeclaration(name, context);
+  if (!prototype)
+    return findClassBindingInScope(scope, name, indexes, undefined, {
+      purpose: 'type',
+      position,
+      uniqueQualifiedNameFallback: false,
+    });
+}
+
 /** A named array alias may instead forward to a local class of that name.
  * Follow it only if the element parameter passes through unchanged. */
 function signatureBase(signature: DeclaredSignature, indexes: ScopeResolutionIndexes) {
   const { array, scope, def } = signature;
+  if (def.type === 'Class' && signature.base === 'Array') {
+    const claim = lookupNameClaim(scope, 'Array', indexes, {
+      purpose: 'value',
+      position: def.declarationRange,
+    });
+    return claim.status === 'absent' && !projectAugmentsArray(scope, indexes) ? undefined : null;
+  }
   if (!array || array === true) return signature.base;
   if (bindsTypeParameter(scope, array, indexes)) return null;
   const claim = lookupNameClaim(scope, array, indexes, {
@@ -488,6 +631,19 @@ function signatureBase(signature: DeclaredSignature, indexes: ScopeResolutionInd
   if (claim.status === 'absent') return;
   const parameters = def.typeParameters;
   return parameters?.length === 1 && parameters[0].name === signature.value ? array : null;
+}
+
+// A shadowed Array does not supply the built-in number index. The
+// derived class's own declarations still describe their exact keys.
+function explicitClassProperties(signature: DeclaredSignature): DeclaredSignature | undefined {
+  const { def, scope, staticIndex, namedProperties } = signature;
+  if (def.type !== 'Class' || (!namedProperties && !staticIndex?.properties)) return;
+  return {
+    def,
+    scope,
+    namedProperties,
+    staticIndex: staticIndex?.properties && { properties: staticIndex.properties },
+  };
 }
 
 export function boundStaticIndex(
@@ -504,7 +660,9 @@ export function boundStaticIndex(
   const family = namespaceFamilyOwner(bindings, indexes);
   const owner = family ?? claimedClassValue(claim, name, indexes);
   if (owner?.type !== 'Class') return;
-  const signature = signatures.get(owner.nodeId);
+  const entry = signatures.get(owner.nodeId);
+  const signature =
+    entry?.base && signatureBase(entry, indexes) === null ? explicitClassProperties(entry) : entry;
   if (!signature) return;
   if (!family) return { signature };
   // A namespace export can refine the class's index. A hashed spelling
@@ -527,9 +685,10 @@ export function boundIndexSignature(
     const signature = signatures.get(declaration.nodeId);
     // Constructor metadata says nothing about whether an instance accepts
     // this key. Keep it out of the instance validation pass for class aliases.
-    if (!signature || (signature.staticIndex && !signature.key)) return;
+    if (!signature || (signature.staticIndex && !signature.key && !signature.namedProperties))
+      return;
     const extended = signatureBase(signature, context.indexes);
-    if (extended === null) return;
+    if (extended === null) return explicitClassProperties(signature);
     if (!extended) return signature;
     const base = uniqueDeclaration(extended, {
       ...context,
@@ -903,7 +1062,7 @@ export function signatureElement(
   // The shared field walk will resolve this spelling at the container declaration. A
   // concrete result type from another declaration must denote the same symbol there.
   const head = tsAppliedName(value);
-  const result = uniqueDeclaration(head ?? value, {
+  const result = declaredIndexResult(head ?? value, {
     ...context,
     scope: signature.scope,
     position: def.declarationRange,
@@ -917,7 +1076,7 @@ export function signatureElement(
     indexedOwners.set(context.useSite.atRange, { def: result, declaredSpelling: value });
   const spellings = head ? [value] : [value, ...(typeApplicationArguments(container) ?? [])];
   const local = spellings.find(
-    (name) => uniqueDeclaration(tsAppliedName(name) ?? name, context)?.nodeId === result.nodeId,
+    (name) => declaredIndexResult(tsAppliedName(name) ?? name, context)?.nodeId === result.nodeId,
   );
   if (!local) context.onPrivateType?.();
   if (!local || !head) return local;

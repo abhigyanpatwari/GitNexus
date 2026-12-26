@@ -354,7 +354,7 @@ export function recordIndexedInvocationFacts(filePath: string, facts: IndexedInv
 }
 
 export function recordReturnedCallables(filePath: string, facts: ReturnedCallables): void {
-  if (!facts.factories && !facts.calls && !facts.dynamicScopes) return;
+  if (!facts.factories && !facts.calls && !facts.dynamicScopes && !facts.commonJsCalls) return;
   const scope = pendingDeclarations(filePath);
   if (scope) scope.returnedCallables = facts;
 }

@@ -60,6 +60,7 @@ import {
   type CallEvidence,
 } from './argument-evidence.js';
 import { declarationScope } from './module-kind.js';
+import { immutableAliasTarget } from './callable-aliases.js';
 import { staticGetterKey } from './identifiers.js';
 import { assignmentAt } from './receiver-guards.js';
 import { syntaxOffsets, withoutTypeComments } from '../../utils/type-parameters.js';
@@ -1061,6 +1062,50 @@ function splitResultOwners(files: readonly ParsedFile[], indexes: ScopeResolutio
   return { owners, self };
 }
 
+/** Resolve copied bases where the initializer was written. Keep the original
+ * qualified path and spans even when a nearer declaration shadows its source. */
+function inheritedClassAlias(
+  site: ReferenceSite,
+  file: ParsedFile,
+  indexes: ScopeResolutionIndexes,
+) {
+  const path = site.rawQualifiedName;
+  if (!path || site.lookupPurpose !== 'value') return;
+  const dot = path.indexOf('.');
+  if (dot <= 0) return;
+  const options = { purpose: 'value', position: site.atRange } as const;
+  const root = lookupNameClaim(site.inScope, path.slice(0, dot), indexes, options);
+  if (root.status !== 'resolved' || root.scope?.filePath !== file.filePath) return;
+  const range = root.typeBinding?.bindingRange;
+  const aliases = declarationScope(file.captureSideChannel)?.valueAliases;
+  if (aliases && range && root.typeBinding?.source === 'assignment-inferred') {
+    const source = immutableAliasTarget(root.scope.id, range, indexes, file.filePath, aliases);
+    if (!source || 'qualified' in source || !source.scope || source.imports.length !== 1) return;
+    const edge = source.imports[0];
+    if (edge.kind !== 'namespace' || edge.typeOnly || !edge.localName) return;
+    return { ...site, name: edge.localName + path.slice(dot), lookupScope: source.scope.id };
+  }
+  const owner = literalConstructorOwner(path, site.inScope, indexes, site.atRange, file, root);
+  const name = owner && simpleQualifiedName(owner);
+  if (!name) return;
+  const selected = lookupNameClaim(root.scope.id, name, indexes, options);
+  if (soleBindingDefinition(selected.bindings)?.nodeId === owner.nodeId)
+    return { ...site, name, lookupScope: root.scope.id };
+}
+
+function collectInheritedAliases(
+  file: ParsedFile,
+  indexes: ScopeResolutionIndexes,
+  replacements: Map<ReferenceSite, ReferenceSite>,
+) {
+  if (!file.localDefs.some((def) => def.type === 'Class')) return;
+  for (const site of file.referenceSites) {
+    if (site.kind !== 'inherits') continue;
+    const replacement = inheritedClassAlias(site, file, indexes);
+    if (replacement) replacements.set(site, replacement);
+  }
+}
+
 /** Attach the receiver selected by a literal method or construction.
  * A copied class value remains distinct from a constructed instance. */
 export function refineLiteralConstructions(
@@ -1072,6 +1117,8 @@ export function refineLiteralConstructions(
   const end = (r: Range) => r.endLine + ':' + r.endCol;
   for (const file of files) {
     const facts = declarationScope(file.captureSideChannel);
+    if (facts?.valueAliases || facts?.literalValues)
+      collectInheritedAliases(file, indexes, replacements);
     if (!facts?.literalValues && !facts?.nestedLiterals) continue;
     const constructors = constructorCalls(file);
     if (!constructors.size && !facts.nestedLiterals) continue;

@@ -7,6 +7,7 @@ import {
 } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
+import { qualifiedNameFallbackIds } from '../../scope-resolution/scope/walkers.js';
 import { simpleQualifiedName } from '../../scope-resolution/graph-bridge/ids.js';
 import { declarationPrograms, visiblePrograms } from '../typescript/global-declarations.js';
 import {
@@ -78,6 +79,26 @@ export function jsScriptVisible(
 ): boolean {
   return lookups.get(indexes.scopeTree)?.(caller, candidate) ?? false;
 }
+
+/** A classic script can share a class with other scripts in its program.
+ * A module's unimported exports never supply the base of a derived class. */
+export const visibleScriptBase: NonNullable<ScopeResolver['resolveImplicitInheritanceBase']> = (
+  name,
+  owner,
+  scopes,
+  site,
+) => {
+  if (!site) return;
+  let result: SymbolDefinition | undefined;
+  for (const id of qualifiedNameFallbackIds(name, site.inScope, scopes)) {
+    const candidate = scopes.defs.get(id);
+    if (candidate?.type !== 'Class' || candidate.filePath === owner.filePath) continue;
+    if (!jsScriptVisible(site.inScope, candidate, scopes)) continue;
+    if (result) return;
+    result = candidate;
+  }
+  return result;
+};
 
 /** A named expression or nested declaration is callable only from its lexical scope.
  * Cross-file fallback requires a real global binding in a shared classic script. */

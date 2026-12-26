@@ -154,3 +154,44 @@ export function invalid(T: unknown) {
     ],
   );
 });
+
+it('keeps the class and function augmented by a nested namespace on replay', async () => {
+  await assertCachedCalls(
+    {
+      'library.cts': `export namespace State {
+  export class Task { run() {} }
+  export namespace Task { export const tag = 1; }
+  export function start() {}
+  export namespace start { export const tag = 2; }
+}
+export function local() { new State.Task().run(); State.start(); }`,
+      'page.cts': `import { State as Alias } from './library.cjs';
+import type { State as Erased } from './library.cjs';
+class Task { run() {} }
+function start() {}
+namespace Conflict {
+  export class Task {}
+  export class Task {}
+  export namespace Task { export const tag = 3; }
+}
+const Copy = Alias.Task;
+export function imported() { new Alias.Task().run(); Alias.start(); }
+export function copied() { new Copy().run(); }
+export function invalid(Alias: unknown) {
+  new Alias.Task().run(); Alias.start();
+  new Erased.Task().run(); Erased.start();
+  new Conflict.Task();
+}`,
+    },
+    [
+      'Function:library.cts:local -> Class:library.cts:State.Task',
+      'Function:library.cts:local -> Method:library.cts:State.Task.run#0',
+      'Function:library.cts:local -> Function:library.cts:State.start',
+      'Function:page.cts:imported -> Class:library.cts:State.Task',
+      'Function:page.cts:imported -> Method:library.cts:State.Task.run#0',
+      'Function:page.cts:imported -> Function:library.cts:State.start',
+      'Function:page.cts:copied -> Class:library.cts:State.Task',
+      'Function:page.cts:copied -> Method:library.cts:State.Task.run#0',
+    ],
+  );
+});

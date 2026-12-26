@@ -78,12 +78,13 @@ import {
 } from '../typescript/param-destructuring.js';
 import {
   canonicalTypeScriptName,
+  qualifiedHeritageName,
   isSymbolShadowed,
   methodPropertyName,
   isArrayElementIndex,
   numericLiteralValue,
 } from '../typescript/identifiers.js';
-import { jsDocArrayTypeCaptures, jsDocTypeShadows } from './jsdoc-arrays.js';
+import { jsDocArrayTypeCaptures, jsDocImportNames, jsDocTypeShadows } from './jsdoc-arrays.js';
 import { captureIteration } from '../typescript/iteration.js';
 import { callableFlowName, unboundCallableName } from '../typescript/unbound-callables.js';
 import { isArrayMethodCallbackArrow } from '../typescript/array-callback.js';
@@ -1472,14 +1473,6 @@ function synthesizeConstructorFieldBindings(root: SyntaxNode, out: CaptureMatch[
 
 // ─── Inheritance references (EXTENDS and IMPLEMENTS) ──────────────────────
 
-/** Match the full base spelling so `ns.Base<T>` cannot annotate a different `Base`. */
-function es6HeritageBaseSpelling(node: SyntaxNode): string {
-  if (node.type !== 'member_expression') return node.text;
-  const obj = node.childForFieldName('object');
-  const prop = node.childForFieldName('property');
-  return obj !== null && prop !== null ? `${es6HeritageBaseSpelling(obj)}.${prop.text}` : node.text;
-}
-
 function matchingJsDocTypeArguments(
   entries: readonly JsDocHeritageEntry[],
   baseSpelling: string,
@@ -1503,7 +1496,8 @@ function emitJsDocImplements(
     if (entry.heritageKind !== 'IMPLEMENTS' || seen.has(entry.emitName)) continue;
     seen.add(entry.emitName);
     out.push({
-      '@reference.inherits': nodeToCapture('@reference.inherits', node),
+      // Both anchors must agree for a bare tag to see a classic-script global.
+      '@reference.inherits': nodeToCapture('@reference.inherits', nameAnchor),
       // Matches emitTsInheritanceBase so qualified bases resolve via namespace imports.
       '@reference.name': syntheticCapture('@reference.name', nameAnchor, entry.emitName),
       ...(entry.emitName.includes('.') && {
@@ -1533,18 +1527,22 @@ function emitClassHeritageReferences(
   if (heritage === null) return;
   // Emit for `(identifier)` and `(member_expression)` bases — matching the
   // legacy heritage shape descriptor (`call_expression` HOC bases excluded).
-  for (const base of heritage.namedChildren) {
-    if (base === null) continue;
-    const nameNode = terminalJsHeritageNameNode(base);
-    if (nameNode === null) continue;
-    let typeArgs = '';
-    if (entries.length > 0) {
-      const spelling = es6HeritageBaseSpelling(base);
-      typeArgs = matchingJsDocTypeArguments(entries, spelling);
-    }
+  for (const child of heritage.namedChildren) {
+    if (child === null) continue;
+    const base = unwrapTransparentReceiver(child);
+    const qualified = qualifiedHeritageName(base);
+    if (base.type !== 'identifier' && !qualified) continue;
+    const nameNode = qualified ? base.childForFieldName('property') : base;
+    if (!nameNode) continue;
+    const spelling = qualified ?? canonicalTypeScriptName(nameNode.text);
+    const typeArgs = matchingJsDocTypeArguments(entries, spelling);
     out.push({
       '@reference.inherits': nodeToCapture('@reference.inherits', base),
-      '@reference.name': nodeToCapture('@reference.name', nameNode),
+      '@reference.name': syntheticCapture('@reference.name', nameNode, spelling),
+      '@reference.lookup-purpose': syntheticCapture('@reference.lookup-purpose', base, 'value'),
+      ...(qualified && {
+        '@reference.qualified-name': syntheticCapture('@reference.qualified-name', base, qualified),
+      }),
       ...(typeArgs !== '' && {
         '@reference.type-arguments': syntheticCapture('@reference.type-arguments', base, typeArgs),
       }),
@@ -1578,30 +1576,6 @@ function synthesizeJsInheritanceReferences(root: SyntaxNode, out: CaptureMatch[]
     emitClassHeritageReferences(node, entries, out);
 
     if (entries.length > 0) emitJsDocImplements(node, entries, out);
-  }
-}
-
-/** Resolve a JavaScript heritage base node to its bare simple-identifier node.
- *  `Base` (identifier) → `Base`, `ns.Base` / `a.b.Base` (member_expression) →
- *  the trailing `property_identifier` `Base`. Mirrors the TypeScript
- *  `terminalTsTypeNameNode` member_expression arm. Returns null for any other
- *  shape (e.g. `call_expression` HOC bases), which is then skipped — keeping
- *  parity with the legacy `javascriptHeritageShapes` descriptor and
- *  `normalizeSupertypeName`'s reduction of each shape. */
-function terminalJsHeritageNameNode(node: SyntaxNode): SyntaxNode | null {
-  switch (node.type) {
-    case 'identifier':
-    // `extends ns.Base` parses as a member_expression whose tail is a
-    // `property_identifier` (not an identifier) — treat it as a leaf name.
-    case 'property_identifier':
-      return node;
-    case 'member_expression': {
-      // Qualified `ns.Base` / `a.b.Base` → tail identifier `Base`.
-      const tail = node.lastNamedChild;
-      return tail === null ? null : terminalJsHeritageNameNode(tail);
-    }
-    default:
-      return null;
   }
 }
 
@@ -2025,6 +1999,7 @@ export function emitJsScopeCaptures(
   const localImports = synthesizeTsLocalImports(namedTree, filePath, out, {
     cachedTree,
     receiverGuards: guards,
+    typeOnlyImports: sourceText.includes('@import') ? jsDocImportNames : undefined,
     hasDeclaredType: (declaration) => {
       if (
         declaration.type !== 'function_declaration' &&

@@ -16,7 +16,7 @@
  * Pure given the input nodes. No I/O, no globals.
  */
 
-import { rangesEqual, type CaptureMatch, type NameClaim } from 'gitnexus-shared';
+import { rangesEqual, type Capture, type CaptureMatch, type NameClaim } from 'gitnexus-shared';
 import type { NamedTree } from '../../utils/named-tree.js';
 import {
   FUNCTION_NODE_TYPES,
@@ -711,20 +711,104 @@ function publishCjsCallable(capture: CaptureMatch, slots: ReadonlyMap<string, Sy
   return rangesEqual(fn.range, marker.range) ? { ...capture, [tag]: marker } : capture;
 }
 
+type ObjectStore = { owner: Capture; key: string; value: SyntaxNode };
+type ObjectPublication = { names: string[]; at: number };
+
+/** An object literal installs the value read at each field. A replaced or
+ * overwritten field still reads its local but no longer publishes it. */
+function objectPublications(
+  stores: ReadonlyMap<string, ObjectStore>,
+  slots: ReadonlyMap<string, SyntaxNode | null>,
+  written: LocalImportFacts['writtenModuleBindings'],
+) {
+  const locals = new Map<string, ObjectPublication>();
+  for (const { key, value } of stores.values()) {
+    const name = canonicalTypeScriptName(value.text);
+    let publication = locals.get(name);
+    if (!publication) {
+      publication = { names: [], at: value.startIndex };
+      locals.set(name, publication);
+    }
+    if (slots.get(key)?.id !== value.id || (written?.get(name) ?? Infinity) <= value.startIndex)
+      continue;
+    publication.names.push(key);
+    publication.at = value.startIndex;
+  }
+  return locals;
+}
+
+/** Only module declarations supply a top-level object literal. A nested
+ * function can bind the same name. Variable initializers run in source order. */
+function storedNames(root: SyntaxNode, name: Capture, publication: ObjectPublication) {
+  const id = root.namedDescendantForPosition({
+    row: name.range.startLine - 1,
+    column: name.range.startCol,
+  });
+  const declaration = id.parent;
+  if (!declaration || declaration.childForFieldName('name')?.id !== id.id) return;
+  if (declaration.type === 'variable_declarator' && declaration.parent?.parent?.id === root.id)
+    return declaration.endIndex <= publication.at ? publication.names : [];
+  if (
+    declaration.parent?.id === root.id &&
+    (declaration.type === 'function_declaration' ||
+      declaration.type === 'generator_function_declaration')
+  )
+    return publication.names;
+}
+
+function withCjsNames(capture: CaptureMatch, name: Capture, names: readonly string[]) {
+  return {
+    ...capture,
+    '@declaration.is-exported': {
+      ...name,
+      name: '@declaration.is-exported',
+      text: String(names.length > 0),
+    },
+    ...(names.length > 0 && {
+      '@declaration.named-exports': {
+        ...name,
+        name: '@declaration.named-exports',
+        text: JSON.stringify(names),
+      },
+    }),
+  };
+}
+
+/** A later function declaration may have executed before any immediate call.
+ * Recheck earlier reads once all deferred writes and escapes are known. */
+function invalidateCommonJsCalls(
+  calls: LocalImportFacts['commonJsCalls'],
+  complete: boolean,
+  blocked: ReadonlySet<string>,
+) {
+  if (!calls || (complete && !blocked.size)) return;
+  for (const site in calls) {
+    const stored = calls[site];
+    if (stored && (!complete || blocked.has(stored.key))) calls[site] = null;
+  }
+}
+
 /** Classes and functions share the same live CommonJS object. Class
  * expressions keep their inner name private, anchored at its original range. */
 function publishCjsClassExpressions(
   tree: NamedTree,
   out: CaptureMatch[],
   aliases: ReadonlySet<string>,
+  facts: LocalImportFacts,
 ) {
-  // A null entry blocks a duplicate. A deferred write can execute on
-  // either side of an object replacement, so it blocks its key throughout.
-  const slots = new Map<string, SyntaxNode | null>();
+  const { writtenModuleBindings: written, commonJsCalls: calls } = facts;
+  // Keep the current value until every immediate call has been visited.
+  // A deferred write can execute on either side of an object replacement,
+  // so it blocks its key throughout.
+  let slots = new Map<string, SyntaxNode | null>();
+  let initial = calls ? slots : undefined;
+  let replacing: { end: number; previous: typeof slots } | undefined;
+  let duplicates: Set<string> | undefined;
   const blocked = new Set<string>();
   // Alias uses in hoisted functions may precede their initializers.
   const reads = new Map<string, string>();
   const unsafe = new Set<string>();
+  let objectStores: Map<string, ObjectStore> | undefined;
   let detached = false;
 
   // Replacing exports only detaches the alias. Replacing module.exports
@@ -732,12 +816,30 @@ function publishCjsClassExpressions(
   function replace(owner: SyntaxNode, value: SyntaxNode | null) {
     if (value?.type !== 'object') return false;
     detached = true;
-    if (owner.type === 'identifier') return true;
+    if (owner.type === 'identifier') {
+      initial = undefined;
+      return true;
+    }
     const fields = literalBindings(value);
     if (!fields) return false;
-    slots.clear();
-    for (const [key, field] of fields)
-      slots.set(key, ungroup(field.childForFieldName('value') ?? field));
+    if (calls) {
+      replacing = { end: value.endIndex, previous: slots };
+      slots = new Map();
+    } else slots.clear();
+    duplicates?.clear();
+    const marker = syntheticCapture('@reference.property-owner', owner, '');
+    for (const [key, field] of fields) {
+      const stored = ungroup(field.childForFieldName('value') ?? field);
+      slots.set(key, stored);
+      if (stored?.type === 'identifier' || stored?.type === 'shorthand_property_identifier') {
+        objectStores ??= new Map();
+        objectStores.set(sourceRangeKey(nodeToCapture('@reference.value-ref', stored).range), {
+          owner: marker,
+          key,
+          value: stored,
+        });
+      }
+    }
     return true;
   }
   function directValue(node: SyntaxNode) {
@@ -752,12 +854,58 @@ function publishCjsClassExpressions(
     return ungroup(assignment.childForFieldName('right'));
   }
 
+  function storedCommonJsMember(owner: SyntaxNode, key: string) {
+    if (owner.type === 'identifier') return initial?.get(key);
+    // The assignment happens only after all object fields have been evaluated.
+    if (replacing && owner.startIndex < replacing.end) return replacing.previous.get(key);
+    return slots.get(key);
+  }
+
+  function snapshot(owner: SyntaxNode, member: SyntaxNode) {
+    const property = member.childForFieldName('property');
+    const name = property ?? member.childForFieldName('index');
+    if (!calls || !name) return false;
+    const site = sourceRangeKey(syntheticCapture('@reference.call.member', name, '').range);
+    if (!Object.hasOwn(calls, site)) return false;
+    const key = property ? canonicalTypeScriptName(property.text) : literalMethodName(name);
+    if (!key || blocked.has(key)) return true;
+    const value = storedCommonJsMember(owner, key);
+    if (!value || value.endIndex > member.startIndex) return true;
+    const range = syntheticCapture('@reference.value-ref', value, '').range;
+    if (value.type === 'identifier' || value.type === 'shorthand_property_identifier') {
+      const local = canonicalTypeScriptName(value.text);
+      if ((written?.get(local) ?? Infinity) > value.startIndex) calls[site] = { key, range, local };
+    } else if (
+      (FUNCTION_NODE_TYPES.has(value.type) || value.type === 'generator_function') &&
+      !(
+        value.type === 'method_definition' &&
+        value.children.some((c) => c.type === 'get' || c.type === 'set')
+      )
+    ) {
+      calls[site] = { key, range };
+    }
+    return true;
+  }
+
+  function storeCommonJsProperty(owner: SyntaxNode, key: string, value: SyntaxNode | null) {
+    if (!value) blocked.add(key);
+    else if (detached && owner.type === 'identifier') initial?.set(key, value);
+    else if (!calls) slots.set(key, slots.has(key) ? null : value);
+    else {
+      if (slots.has(key)) {
+        duplicates ??= new Set();
+        duplicates.add(key);
+      }
+      slots.set(key, value);
+    }
+  }
+
   function observe(owner: SyntaxNode | null) {
     if (!owner || !isExportsObject(owner)) return false;
     const member = owner.parent;
     if (member?.type === 'assignment_expression') return replace(owner, directValue(owner));
     if (!member || member.childForFieldName('object')?.id !== owner.id) return false;
-    if (isCjsPropertyRead(member)) return true;
+    if ((calls && snapshot(owner, member)) || isCjsPropertyRead(member)) return true;
     const property = member.childForFieldName('property');
     const key = property
       ? canonicalTypeScriptName(property.text)
@@ -770,10 +918,7 @@ function publishCjsClassExpressions(
       reads.set(alias, key);
       return true;
     }
-    const value = directValue(member);
-    if (!value) blocked.add(key);
-    else if (!detached || owner.type !== 'identifier')
-      slots.set(key, slots.has(key) ? null : value);
+    storeCommonJsProperty(owner, key, directValue(member));
     return true;
   }
   function intact(node: SyntaxNode) {
@@ -818,15 +963,27 @@ function publishCjsClassExpressions(
     }
   }
 
-  if (!tree.nodes.every(intact)) slots.clear();
+  const complete = tree.nodes.every(intact);
+  if (!complete) slots.clear();
+  if (duplicates) for (const key of duplicates) slots.delete(key);
   for (const [alias, key] of reads) if (unsafe.has(alias)) blocked.add(key);
+  invalidateCommonJsCalls(calls, complete, blocked);
   for (const key of blocked) slots.delete(key);
   const expressions = new Map<string, string>();
   for (const [key, value] of slots) {
     const name = value?.type === 'class' && value.childForFieldName('name');
     if (name) expressions.set(sourceRangeKey(nodeToCapture('@declaration.name', name).range), key);
   }
+  const publications = objectStores && objectPublications(objectStores, slots, written);
   out.forEach((capture, i) => {
+    // Retain the USES edge. This registration belongs to one module and
+    // cannot provide a candidate for arbitrary receivers in other files.
+    const ref = capture['@reference.value-ref'];
+    const owner = ref && objectStores?.get(sourceRangeKey(ref.range))?.owner;
+    if (owner) {
+      out[i] = { ...capture, '@reference.property-owner': owner };
+      return;
+    }
     if (!detached && cjsExportAssignment(capture)) {
       out[i] = publishCjsCallable(capture, slots);
       return;
@@ -836,6 +993,14 @@ function publishCjsClassExpressions(
     const key = capture['@class.expression'] && expressions.get(sourceRangeKey(name.range));
     const local = canonicalTypeScriptName(name.text);
     const value = slots.get(local);
+    // Function-valued variables have a lexical capture and a callable capture.
+    // They must agree, including when the value has been replaced.
+    const publication = publications?.get(local);
+    const names = publication && storedNames(tree.root, name, publication);
+    if (names) {
+      out[i] = withCjsNames(capture, name, names);
+      return;
+    }
     if (!key && !capture['@declaration.class'] && value?.type !== 'class') return;
     // Preserve the existing name lookup only for a proven direct local store.
     if (
@@ -845,22 +1010,16 @@ function publishCjsClassExpressions(
       canonicalTypeScriptName(value.text) === local
     )
       return;
-    out[i] = {
-      ...capture,
-      '@declaration.is-exported': {
-        ...name,
-        name: '@declaration.is-exported',
-        text: String(!!key),
-      },
-      ...(key && {
-        '@declaration.named-exports': {
-          ...name,
-          name: '@declaration.named-exports',
-          text: JSON.stringify([key]),
-        },
-      }),
-    };
+    out[i] = withCjsNames(capture, name, key ? [key] : []);
   });
+}
+
+function hasCjsStore(capture: CaptureMatch) {
+  return (
+    cjsExportAssignment(capture) ||
+    (capture['@reference.property-key']?.text === 'exports' &&
+      capture['@reference.property-owner']?.text === 'module')
+  );
 }
 
 /** Run every CommonJS export-capture synthesis pass for one file. */
@@ -875,7 +1034,7 @@ export function synthesizeCjsModuleExports(
   let hasClass = false;
   let hasCallableExport = false;
   for (const capture of out) {
-    if (cjsExportAssignment(capture)) hasCallableExport = true;
+    if (hasCjsStore(capture)) hasCallableExport = true;
     if (capture['@declaration.class'] && !capture['@declaration.is-exported']) {
       hasClass = true;
       const local = capture['@declaration.name'];
@@ -884,8 +1043,8 @@ export function synthesizeCjsModuleExports(
     const alias = capture['@type-binding.member-alias'] && capture['@type-binding.name'];
     if (alias) aliases.add(canonicalTypeScriptName(alias.text));
   }
-  if ((hasClass || hasCallableExport) && isCommonJsModule(root, filePath))
-    publishCjsClassExpressions(tree, out, aliases);
+  if ((hasClass || hasCallableExport || facts.commonJsCalls) && isCommonJsModule(root, filePath))
+    publishCjsClassExpressions(tree, out, aliases, facts);
   synthesizeCjsReExports(root, out, facts.validRequireCalls);
   synthesizeCjsDefaultExport(root, filePath, out, facts.wrapperWrites);
 }

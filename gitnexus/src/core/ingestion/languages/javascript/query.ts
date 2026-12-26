@@ -675,7 +675,13 @@ ${wrappedCallableDeclarationQueries(JS_INITIALIZER_WRAPPERS, { name: '@declarati
 (variable_declarator
   name: (identifier) @type-binding.name
   value: (new_expression
-    constructor: (member_expression) @type-binding.type)) @type-binding.constructor
+    constructor: [(member_expression) (parenthesized_expression)] @type-binding.type)) @type-binding.constructor
+
+;; A grouped initializer can wrap the allocation instead of its callee.
+(variable_declarator
+  name: (identifier) @type-binding.name
+  value: (parenthesized_expression
+    [(new_expression) (parenthesized_expression)]) @type-binding.type) @type-binding.constructor
 
 ;; Class field initializer: \`class C { p = new Outer(); }\` (#2807).
 ;; JavaScript has no field annotations at all, so a class field's type can only
@@ -774,7 +780,7 @@ ${forOfQuery}
 
 ;; Constructor calls: new User() / new ns.User()
 (new_expression
-  constructor: (identifier) @reference.name) @reference.call.constructor
+  constructor: [(identifier) (parenthesized_expression)] @reference.name) @reference.call.constructor
 
 (new_expression
   constructor: (member_expression

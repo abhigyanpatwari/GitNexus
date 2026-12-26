@@ -7,6 +7,8 @@ import { runtimeParseIdentity } from '../../../bundled-worker.mjs';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 import { loadParseCache, saveParseCache } from '../../../../../dist/storage/parse-cache.js';
 import { compareProject } from '../../check.mjs';
+import { createParserForLanguage } from '../../../../../dist/core/tree-sitter/parser-loader.js';
+import { typescriptProvider } from '../../../../../dist/core/ingestion/languages/typescript.js';
 
 test('projected receiver calls and type references match the compiler after cache replay', async (t) => {
   const root = path.resolve(
@@ -60,7 +62,7 @@ function unknown<T>(v: Decide<T>) { v.run(); }`,
 test('import types select only published declarations and introduce no local values', async () => {
   await assertCachedCalls(
     {
-      'library.ts': `export class Item { payload: any; read() {} }
+      'library.ts': `export class Item { payload: any; read() {} push() {} }
 class Hidden { read() {} }`,
       'decoy.ts': 'export class Item { read() {} }',
       'barrel.ts': "export type { Item as Visible } from './library.js';",
@@ -82,18 +84,45 @@ function shadowed<Public>(x: Public) { x.read(); }
 function unknown(x: Missing) { x.read(); }
 function hidden(x: Private) { x.read(); }
 function ambiguous(x: Ambiguous) { x.read(); }
+function direct(Item: import('./library.js').Item, other?: import('./decoy.js').Item) {
+  Item.read();
+  other?.read();
+}
+function masked(v: import('./library.js').Item, other: Item) {
+  { const v = other; v.read(); }
+  v.read();
+}
+function absent(x: import('./missing.js').Item) { x.read(); }
+function privateType(x: import('./library.js').Hidden) { x.read(); }
+function conflict(x: import('./ambiguous.js').Item) { x.read(); }
+function indexed(x: import('./library.js').Item['payload']) { x.read(); }
+function array(values: any) { const xs: import('./library.js').Item[] = values; xs.push(); }
 function erased() { new Public().read(); }`,
     },
     [
       'Function:app.ts:selected -> Method:library.ts:Item.read#0',
       'Function:app.ts:other -> Method:decoy.ts:Item.read#0',
       'Function:app.ts:local -> Method:app.ts:Item.read#0',
+      'Function:app.ts:direct -> Method:library.ts:Item.read#0',
+      'Function:app.ts:direct -> Method:decoy.ts:Item.read#0',
+      'Function:app.ts:masked -> Method:app.ts:Item.read#0',
+      'Function:app.ts:masked -> Method:library.ts:Item.read#0',
     ],
   );
 });
 
 test('resolves direct methods through imported applications in each alias scope', async () => {
-  const foreign = ['chosen', 'forward', 'nested', 'relayed', 'qualified', 'rebound'];
+  const foreign = [
+    'chosen',
+    'forward',
+    'nested',
+    'relayed',
+    'qualified',
+    'rebound',
+    'direct',
+    'optional',
+    'saved',
+  ];
   await assertCachedCalls(
     {
       'actual.ts': `export class Factory<T> { check() {} }
@@ -119,6 +148,13 @@ export function nested(x: Nested) { x.check(); }
 export function relayed(x: Relayed) { x.check(); }
 export function qualified(x: Qualified) { x.check(); }
 export function rebound(x: Alias<T>) { x.check(); }
+export function direct(x: import('./actual.js').Factory<number>) { x.check(); }
+export function optional(x?: import('./actual.js').Factory<string>) { x?.check(); }
+export function saved(x: import('./actual.js').Factory<string>) {
+  const value: import('./actual.js').Factory<string> = x;
+  value.check();
+}
+export function constructorValue(x: typeof import('./actual.js').Factory<string>) { x.check(); }
 export function bare(x: Bare) { x.check(); }
 export function local(x: Here) { x.check(); }
 export function dynamic(x: Dynamic<Here>) { x.check(); }`,
@@ -598,3 +634,161 @@ export function optional(x:Optional) { if (x instanceof Textual) x.check(); }`,
     ],
   );
 });
+
+for (const file of ['types.ts', 'types.tsx']) {
+  test(
+    'keeps import type suffixes and runtime import expressions distinct in ' + file,
+    async () => {
+      const parser = await createParserForLanguage(typescriptProvider.id, file);
+      const source = [
+        "let entries: import('fs').Dirent[];",
+        "function f(items: readonly import('./m').Item<string>[], value: import('./m').Item['key']) {}",
+        "type Options = import('./m', { with: { 'resolution-mode': 'require' } }).Item[];",
+        "type Part = `${import('./m').Item['key']}`;",
+        "void import('./m').then(mod => mod.Item);",
+        "void import('./m').then['name'];",
+        "type Factory = typeof import('./m').Item<string>;",
+      ].join('\n');
+      const raw = parser.parse(source);
+      const tree = typescriptProvider.recoverParseTree?.(raw, source) ?? raw;
+      assert.equal(tree.rootNode.hasError, false);
+      const groups = typescriptProvider.emitScopeCaptures?.(source, file, tree) ?? [];
+      assert.deepEqual(
+        groups
+          .filter((group) => group['@type-binding.type'])
+          .map((group) => [group['@type-binding.name'].text, group['@type-binding.type'].text]),
+        [
+          ['entries', "import('fs').Dirent[]"],
+          ['items', "readonly import('./m').Item<string>[]"],
+          ['value', "import('./m').Item['key']"],
+        ],
+      );
+      assert.deepEqual(
+        groups
+          .filter((group) => group['@import.statement'])
+          .map((group) => [
+            group['@import.statement'].range.startLine,
+            !!group['@import.type-only'],
+            group['@import.loader']?.text,
+          ]),
+        [
+          [1, true, undefined],
+          [2, true, undefined],
+          [2, true, undefined],
+          [3, true, 'require'],
+          [4, true, undefined],
+          [5, false, undefined],
+          [6, false, undefined],
+          [7, true, undefined],
+        ],
+      );
+      for (const invalid of [
+        "function f(items: import('./m').Item\n[]) {}",
+        "let value: import('./m', options).Item[];",
+        "let value: import('./m',).Item[];",
+        "let value: import('./m')?.Item[];",
+        "const value = import('./m').Item[];",
+        "type Broken = import('./m').Item<number> && Other;",
+        "const broken = value as import('./m').Item[].field;",
+      ]) {
+        const input = parser.parse(invalid);
+        assert.ok(
+          (typescriptProvider.recoverParseTree?.(input, invalid) ?? input).rootNode.hasError,
+        );
+      }
+    },
+  );
+
+  test('binds an imported array suffix before a union or intersection in ' + file, async () => {
+    const parser = await createParserForLanguage(typescriptProvider.id, file);
+    for (const [operator, type] of [
+      ['|', 'union_type'],
+      ['&', 'intersection_type'],
+    ]) {
+      const source = `type R𝒯 = Other ${operator} import('./m').Item /* comment */ [];`;
+      const raw = parser.parse(source);
+      const tree = typescriptProvider.recoverParseTree?.(raw, source) ?? raw;
+      assert.equal(tree.rootNode.hasError, false);
+      const array = tree.rootNode.descendantsOfType('array_type')[0];
+      assert.equal(array?.text, "import('./m').Item /* comment */ []");
+      assert.equal(array?.parent?.type, type);
+      assert.equal(array?.startIndex, source.indexOf('import('));
+    }
+    const cast = "const result = value as import('./m').Item['key'];";
+    const rawCast = parser.parse(cast);
+    const tree = typescriptProvider.recoverParseTree?.(rawCast, cast) ?? rawCast;
+    assert.equal(tree.rootNode.hasError, false);
+    const lookup = tree.rootNode.descendantsOfType('lookup_type')[0];
+    assert.equal(lookup?.text, "import('./m').Item['key']");
+    assert.equal(lookup?.parent?.type, 'as_expression');
+  });
+
+  test('preserves conditional infer boundaries in ' + file, async () => {
+    const parser = await createParserForLanguage(typescriptProvider.id, file);
+    const valid = [
+      '(infer U extends string ? 1 : 0)',
+      '{ [P in infer U extends keyof T ? 1 : 0]: T }',
+      '{ [P in keyof T as infer U extends P ? 1 : 0]: T }',
+      '[infer U extends string ? 1 : 0]',
+      '{ value: infer U extends string ? 1 : 0 }',
+      'Promise<infer U extends string ? 1 : 0>',
+      '() => infer U extends string ? 1 : 0',
+      'new () => (infer U extends string ? 1 : 0)',
+      'new () => infer U extends string ? 1 : 0',
+      '(new () => infer U extends string ? 1 : 0)',
+      '((new () => infer U extends string ? 1 : 0))',
+      'abstract new () => infer U extends string ? 1 : 0 /* gap */',
+      'T[infer U extends string ? keyof T : never]',
+      '((a: infer U extends string ? 1 : 0) => void)',
+      'keyof infer U extends string',
+      'infer U extends string',
+    ];
+    // The grammar accepts this index key. The checker rejects generic index keys (TS1337).
+    const syntaxOnly = ['{ [key: infer U extends string ? string : number]: T }'];
+    for (const operand of [...valid, ...syntaxOnly]) {
+      const source = 'type Picked𝒯<T> = T extends ' + operand + ' ? U : never';
+      const raw = parser.parse(source);
+      const tree = typescriptProvider.recoverParseTree?.(raw, source) ?? raw;
+      assert.equal(tree.rootNode.hasError, false, operand);
+      if (operand.includes('new () => infer U')) {
+        const [signature] = tree.rootNode.descendantsOfType('constructor_type');
+        assert.equal(
+          signature?.childForFieldName('type')?.text,
+          'infer U extends string ? 1 : 0',
+          operand,
+        );
+      }
+      const expected = operand.includes('?') ? 'infer U' : 'infer U extends string';
+      assert.deepEqual(
+        tree.rootNode.descendantsOfType('infer_type').map((node) => [node.startIndex, node.text]),
+        [[source.indexOf('infer U'), expected]],
+        operand,
+      );
+    }
+    for (const result of [
+      '(infer U)',
+      '(infer U) extends string ? 1 : 0',
+      '((infer U)) /* gap */ extends string ? 1 : 0',
+      'new () => (infer U) extends string ? 1 : 0',
+      '((infer U) extends string ? 1 : 0)',
+    ]) {
+      const source = 'type A<T> = T extends new () => ' + result + ' ? U : never';
+      const raw = parser.parse(source);
+      const tree = typescriptProvider.recoverParseTree?.(raw, source) ?? raw;
+      assert.equal(tree.rootNode.hasError, false, result);
+      const [signature] = tree.rootNode.descendantsOfType('constructor_type');
+      assert.equal(signature?.childForFieldName('type')?.text, result);
+    }
+    for (const operand of [
+      '(infer U\nextends string ? 1 : 0)',
+      '(a: infer U extends string ? 1 : 0) => void',
+      'new () => infer U\nextends string ? 1 : 0',
+      'new (a: infer U extends string ? 1 : 0) => void',
+      'new () => (infer U) extends string ? 1 :',
+    ]) {
+      const invalid = 'type A<T> = T extends ' + operand + ' ? U : never';
+      const raw = parser.parse(invalid);
+      assert.ok((typescriptProvider.recoverParseTree?.(raw, invalid) ?? raw).rootNode.hasError);
+    }
+  });
+}

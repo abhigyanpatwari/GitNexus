@@ -19,6 +19,8 @@ export namespace Other {
   export const badge = () => 2;
   export const entries = function* () { yield 2; };
   export function start(): Item { return new Item(); }
+  export namespace Item { export const id = 1; }
+  export namespace start { export const id = 2; }
 }
 
 export function pair() {
@@ -38,6 +40,7 @@ export namespace Tools {
   export function open(key: number | string): First | Second {
     return typeof key === 'number' ? new First() : new Second();
   }
+  export namespace open { export const id = 3; }
 }
 
 export function overloaded() {

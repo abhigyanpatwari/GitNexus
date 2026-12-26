@@ -262,6 +262,8 @@ export function literalValueKey(owner: Range, key: string) {
 function literalDataRead(parent: SyntaxNode | null) {
   return (
     parent?.type === 'type_query' ||
+    parent?.type === 'class_heritage' ||
+    parent?.type === 'extends_clause' ||
     parent?.type === 'variable_declarator' ||
     parent?.type === 'new_expression' ||
     parent?.type === 'arguments' ||

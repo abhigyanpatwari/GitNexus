@@ -178,7 +178,11 @@
           "cases": [
             "preserves the callee, type arguments and spans in binary expressions in calls.ts",
             "preserves the callee, type arguments and spans in binary expressions in calls.tsx",
-            "keeps JavaScript comparisons as comparisons"
+            "keeps JavaScript comparisons as comparisons",
+            "keeps the arguments of nested constructors with their owners in calls.ts",
+            "keeps the arguments of nested constructors with their owners in calls.tsx",
+            "preserves statement boundaries around optional constructor results in calls.ts",
+            "preserves statement boundaries around optional constructor results in calls.tsx"
           ]
         },
         {
@@ -282,7 +286,17 @@
             "keeps unassigned local classes private while retaining real CommonJS stores"
           ]
         },
-        "javascript/test/resolution/cjs-exports-assignment.test.ts",
+        {
+          "test": "javascript/test/resolution/cjs-exports-assignment.test.ts",
+          "cases": [
+            "keeps live CommonJS assignments with their module across closures and cache replay",
+            "keeps CommonJS object exports with their actual importers on replay",
+            "keeps CommonJS export keys out of bare value references on replay",
+            "keeps CommonJS export keys out of bare calls and callbacks on replay",
+            "waits for CommonJS member initialization in the module body on replay",
+            "distinguishes immediate CommonJS calls on both sides of a replacement"
+          ]
+        },
         "typescript/test/resolution/cjs-exports-assignment.test.ts",
         "javascript/test/resolution/javascript-property-package-format.test.ts",
         "typescript/test/resolution/javascript-module-ownership.test.ts"
@@ -599,6 +613,12 @@
           "cases": [
             "projected receiver calls and type references match the compiler after cache replay",
             "import types select only published declarations and introduce no local values",
+            "keeps import type suffixes and runtime import expressions distinct in types.ts",
+            "keeps import type suffixes and runtime import expressions distinct in types.tsx",
+            "binds an imported array suffix before a union or intersection in types.ts",
+            "binds an imported array suffix before a union or intersection in types.tsx",
+            "preserves conditional infer boundaries in types.ts",
+            "preserves conditional infer boundaries in types.tsx",
             "projected owners require an exact key, declaration and non-overlapping field"
           ]
         },
@@ -606,7 +626,9 @@
           "test": "typescript/test/resolution/tuple-bindings.test.ts",
           "cases": [
             "keeps indexed and saved elements anchored to their original declarations on replay",
-            "keeps constructor indexes separate from instance indexes and follows guarded fields on replay"
+            "keeps constructor indexes separate from instance indexes and follows guarded fields on replay",
+            "selects named fields and numeric and string indexes by declaration on cold and replayed graphs",
+            "keeps unproved instance and static keys out of wildcard dispatch on replay"
           ]
         },
         "typescript/test/resolution/typed-indexed-invocations.test.ts",
@@ -628,6 +650,7 @@
             "binds aliases to namespaces exported directly from a module",
             "keeps imported class and function aliases with their merged namespace",
             "binds merged namespace aliases to one family and preserves the augmented value",
+            "keeps the class and function augmented by a nested namespace on replay",
             "retains namespace owners on replay and rejects hidden, shadowed and uncalled factories"
           ]
         },
@@ -640,7 +663,13 @@
           ]
         },
         "typescript/test/resolution/ambient-namespace-owners.test.ts",
-        "typescript/test/resolution/typescript-index-value-scopes.test.ts"
+        {
+          "test": "typescript/test/resolution/typescript-index-value-scopes.test.ts",
+          "cases": [
+            "resolves constant keys through ordinary lexical scopes and checks enum records",
+            "does not reuse the initializer after a local key changes"
+          ]
+        }
       ]
     },
     {
@@ -836,9 +865,16 @@
           ]
         },
         {
+          "test": "javascript/controls.test.mjs",
+          "cases": ["checkJs rejects erased JSDoc imports before accepting recovery signatures"]
+        },
+        {
           "test": "typescript/controls.test.mjs",
           "cases": [
             "published calls retain the compiler target at each stored call range",
+            "rejects erased tags and JSX components at exact call ranges in TypeScript and checkJs",
+            "grouped constructors preserve their owners in TypeScript and checkJs",
+            "heritage respects lexical and script visibility in TypeScript and checkJs",
             "a free alias and a namespace member need disjoint publication evidence"
           ]
         },
@@ -1631,7 +1667,7 @@
     "compiler-conformance/typescript-type-projections": {
       "reference": "projection",
       "checks": ["CALLS", "USES", "IMPORTS", "TYPE_PARAMETER_USES", "CLASS_TYPE_PARAMETERS"],
-      "contract": "Preserve type identities through indexed access, intersections, Pick, mapped and conditional aliases. Respect local Pick and infer bindings."
+      "contract": "Preserve type identities through indexed access, intersections, Pick, mapped and conditional aliases. Respect local Pick and infer bindings. Attribute anonymous signature type uses to the alias and named method uses to the method."
     },
     "compiler-conformance/javascript-jsx-components": {
       "reference": "jsx",
@@ -1731,7 +1767,7 @@
     "compiler-conformance/typescript-indexed-owners": {
       "reference": "object",
       "checks": ["CALLS", "USES", "IMPORTS"],
-      "contract": "Read index signatures and array aliases at their declarations. Select named members before numeric and string indexes, including namespace exports. Distinguish the constructor, prototype and instance, qualified and saved elements, and the caller's same-named class."
+      "contract": "Read index signatures and array aliases at their declarations. Select named members before numeric and string indexes, including namespace exports. Distinguish the constructor, prototype and instance, qualified and saved elements, and the caller's same-named class. Resolve reads through getters and preserve the declared width of stable local keys."
     },
     "compiler-conformance/typescript-tuple-bindings": {
       "reference": "object",

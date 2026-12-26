@@ -15,6 +15,12 @@ export function wrongEnumText(xs: Record<Flag,User>) { return xs["str"].save(); 
 export function goodEnumKey(xs: Record<Flag,User>) { return xs[3].save(); }
 export function goodEnumMember(xs: Record<Flag,User>) { return xs[Flag.A].save(); }
 export function wrongMapEnum(xs: Map<string,User>) { return xs[Flag.A].save(); }
+export class AtZero { save() { return 3; } }
+interface IndexSlots { [name: string]: User; [slot: number]: Other; 0: AtZero }
+export function stableIndex(xs:IndexSlots) { let k:'0'|'1'='0', j=1; return xs[k].save(); }
+export function assignAfter(xs:IndexSlots) { let k:'0'|'1'='0'; k='1'; return xs[k].save(); }
+export function writeLater(xs:IndexSlots) { let k:'0'|'1'='0', j=(k='1'); return xs[k].save(); }
+export function assignPattern(xs:IndexSlots) { let k:'0'|'1'='0'; ({k}={k:'1'}); return xs[k].save(); }
 `;
 const result = useFixture(
   'ts-index-value-scopes',
@@ -53,4 +59,21 @@ it('resolves constant keys through ordinary lexical scopes and checks enum recor
       ),
       name,
     ).toBe(true);
+});
+
+it('does not reuse the initializer after a local key changes', () => {
+  const calls = getRelationships(result(), 'CALLS').filter((edge) => edge.target === 'save');
+  expect(
+    calls.filter((edge) => edge.source === 'stableIndex').map((edge) => edge.rel.targetId),
+  ).toEqual(['Method:app.ts:AtZero.save#0']);
+  // A later analysis can resolve the new value. Neither the stale property nor
+  // the broader string signature is a valid target after these writes.
+  for (const name of ['assignAfter', 'writeLater', 'assignPattern']) {
+    expect(
+      calls.filter(
+        (edge) => edge.source === name && edge.rel.targetId !== 'Method:app.ts:Other.save#0',
+      ),
+      name,
+    ).toEqual([]);
+  }
 });

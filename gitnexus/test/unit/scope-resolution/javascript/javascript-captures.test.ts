@@ -289,8 +289,8 @@ describe('emitJsScopeCaptures — JSDoc @extends / @implements (#1646)', () => {
 
     expect(jsDocInherits(matchedExtends)).toEqual([
       {
-        name: 'Base',
-        qualifiedName: undefined,
+        name: 'ns.Base',
+        qualifiedName: 'ns.Base',
         kind: undefined,
         typeArguments: '<Map<string, number>>',
       },
@@ -538,4 +538,21 @@ it('shadows only the local names from a multiline JSDoc import', () => {
   );
   const refs = matches.filter((m) => m['@reference.type_reference']);
   expect(refs.map((m) => m['@reference.name']?.text)).toEqual(['User']);
+});
+
+it('leaves only erased JSDoc receivers and their copies without a property owner', () => {
+  const members = matchesFor(`/** @import * as api from './api.js' */
+import { tags } from './values.js';
+function erased() { return api.tag(); }
+function parameter(api) { return api.tag(); }
+function local() { const api = tags; return (api).tag(); }
+function alias() { const copy = api; return copy.tag(); }
+function hoisted() { if (true) { var api = tags; } return api.tag(); }`).filter(
+    (match) => match['@reference.call.member'],
+  );
+  expect(
+    members.map(
+      (match) => (match['@reference.property-owner'] ?? match['@reference.receiver']).text,
+    ),
+  ).toEqual(['', 'api', 'api', '', 'api']);
 });

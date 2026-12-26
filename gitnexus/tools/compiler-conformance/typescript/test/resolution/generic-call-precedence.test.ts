@@ -167,6 +167,107 @@ for (const file of ['calls.ts', 'calls.tsx']) {
 }
 
 for (const file of ['calls.ts', 'calls.tsx']) {
+  test('keeps the arguments of nested constructors with their owners in ' + file, async () => {
+    const parser = await createParserForLanguage(typescriptProvider.id, file);
+    // The compiler distinguishes every NewExpression from a call on its result.
+    for (const [expression, constructors, calls] of [
+      ['new new F', ['new new F', 'new F'], []],
+      ['new new F()().run()', ['new new F()()', 'new F()'], ['new new F()().run()']],
+      ['new new F!()()', ['new new F!()()', 'new F!()'], []],
+      ['new new F<T>()', ['new new F<T>()', 'new F<T>()'], []],
+      ['new F!()', ['new F!()'], []],
+      ['a + new F!()', ['new F!()'], []],
+      ['new F! < other > x', ['new F!'], []],
+      ['new new F<A, B>(x)!(y)', ['new new F<A, B>(x)!(y)', 'new F<A, B>(x)'], []],
+      ['new F()?.(1)', ['new F()'], ['new F()?.(1)']],
+      ['new F!()?.<T>()', ['new F!()'], ['new F!()?.<T>()']],
+      [
+        'new new F<A, B>(x)(y)?.(z)',
+        ['new new F<A, B>(x)(y)', 'new F<A, B>(x)'],
+        ['new new F<A, B>(x)(y)?.(z)'],
+      ],
+      [
+        'use(new new F<A, B>(x)(y).run())',
+        ['new new F<A, B>(x)(y)', 'new F<A, B>(x)'],
+        ['use(new new F<A, B>(x)(y).run())', 'new new F<A, B>(x)(y).run()'],
+      ],
+      ['new new F<T>(x)(y)(z)', ['new new F<T>(x)(y)', 'new F<T>(x)'], ['new new F<T>(x)(y)(z)']],
+      ['new new F()[key()]()', ['new new F()[key()]()', 'new F()'], ['key()']],
+      ['new new F().C()', ['new new F().C()', 'new F()'], []],
+      ['new /* gap */ new F()()', ['new /* gap */ new F()()', 'new F()'], []],
+      ['new new new X(1)(2)(3)', ['new new new X(1)(2)(3)', 'new new X(1)(2)', 'new X(1)'], []],
+      ['new (new F()())', ['new (new F()())', 'new F()'], ['new F()()']],
+      ['new new.target()', ['new new.target()'], []],
+      ['obj.new.new()', [], ['obj.new.new()']],
+    ] as const) {
+      const source = "function f() { const π = '𐐀'; return " + expression + '; }';
+      const raw = parser.parse(source);
+      const tree = typescriptProvider.recoverParseTree?.(raw, source) ?? raw;
+      assert.equal(tree.rootNode.hasError, false, expression);
+      for (const [kind, expected] of [
+        ['new_expression', constructors],
+        ['call_expression', calls],
+      ] as const)
+        assert.deepEqual(
+          tree.rootNode
+            .descendantsOfType(kind)
+            .map((node) => [node.startIndex, node.endIndex, node.text]),
+          expected.map((text) => [source.indexOf(text), source.indexOf(text) + text.length, text]),
+          expression,
+        );
+    }
+    const separate = 'obj.new\nnew new F()()';
+    const parsed = parser.parse(separate);
+    const recovered = typescriptProvider.recoverParseTree?.(parsed, separate) ?? parsed;
+    assert.equal(recovered.rootNode.namedChildCount, 2);
+    assert.equal(recovered.rootNode.descendantsOfType('call_expression').length, 0);
+    for (const expression of [
+      'new new F(',
+      'new new Foo?.()',
+      'new new F(..)()',
+      'new F!() + new new Missing(,)',
+    ]) {
+      const raw = parser.parse(expression);
+      assert.ok(raw.rootNode.hasError, expression);
+      assert.equal(typescriptProvider.recoverParseTree?.(raw, expression), raw, expression);
+    }
+  });
+
+  test(
+    'preserves statement boundaries around optional constructor results in ' + file,
+    async () => {
+      const parser = await createParserForLanguage(typescriptProvider.id, file);
+      for (const prefix of [
+        'previous()\n',
+        'if (ready) previous()\r\n/* comment */ ',
+        'outer: ',
+        'if (ready) inner: ',
+        'switch (key) { case 1: ',
+      ]) {
+        const source = prefix + 'new F()?.(1);' + (prefix.startsWith('switch') ? ' }' : '');
+        const raw = parser.parse(source);
+        const root = (typescriptProvider.recoverParseTree?.(raw, source) ?? raw).rootNode;
+        assert.equal(root.hasError, false, source);
+        const calls = root.descendantsOfType('call_expression');
+        assert.deepEqual(
+          calls.map((node) => node.text),
+          prefix.includes('previous') ? ['previous()', 'new F()?.(1)'] : ['new F()?.(1)'],
+          source,
+        );
+        const target = calls.at(-1)?.childForFieldName('function');
+        assert.equal(target?.text, 'new F()');
+        assert.equal(target?.startIndex, prefix.length);
+        assert.equal(target?.endIndex, prefix.length + 7);
+      }
+      const separate = 'new F /*\n*/ !(x)';
+      const tree = parser.parse(separate);
+      const root = (typescriptProvider.recoverParseTree?.(tree, separate) ?? tree).rootNode;
+      assert.equal(root.hasError, false);
+      assert.equal(root.descendantsOfType('call_expression').length, 0);
+      assert.equal(root.descendantsOfType('new_expression')[0].text, 'new F');
+    },
+  );
+
   test('keeps specialized tags distinct from comparisons in ' + file, async () => {
     const parser = await createParserForLanguage(typescriptProvider.id, file);
     for (const text of [

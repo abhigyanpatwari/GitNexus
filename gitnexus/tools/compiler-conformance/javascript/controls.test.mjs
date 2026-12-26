@@ -190,3 +190,73 @@ export function annotated() {
       /Unexpected published CALLS/.test(error.errors[0].cause.message),
   );
 });
+
+test('checkJs rejects erased JSDoc imports before accepting recovery signatures', async (t) => {
+  const root = mkdtempSync(path.join(tmpdir(), 'gitnexus-js-import-types-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(
+    path.join(root, 'lib.js'),
+    [
+      '/** @param {TemplateStringsArray} parts */',
+      'export function tag(parts) { return parts[0]; }',
+      '/** @param {TemplateStringsArray} parts */',
+      'export function live(parts) { return parts[0]; }',
+      'export function Widget() { return null; }',
+      'export class Holder { static render() { return null; } }',
+      'export const tags = { tag };',
+    ].join('\n'),
+  );
+  writeFileSync(
+    path.join(root, 'app.jsx'),
+    [
+      '/** @import { tag, tag as once, Widget, tags as Alias } from "./lib.js" */',
+      '/** @import * as NS from "./lib.js" */',
+      'import { live } from "./lib.js";',
+      'export function hidden() { return tag`bad`; }',
+      'export function visible() { return live`good`; }',
+      'export function grouped() { return (once)`bad`; }',
+      'export function qualified() { return NS.tag`wrong`; }',
+      'export function groupedReceiver() { return (NS)["tag"]`wrong`; }',
+      'export function component() { return <Widget />; }',
+      'export function ordinary() { return Widget(); }',
+      'export function deep() { return (NS).Holder.render(); }',
+      'export function throughAlias() { return Alias.tag`erased`; }',
+      'class Tags {',
+      '  /** @param {TemplateStringsArray} parts */',
+      '  tag(parts) { return parts[0]; }',
+      '}',
+      'export function local() { const NS = new Tags(); return NS.tag`live`; }',
+      '/** @param {Tags} Alias */',
+      'export function localAlias(Alias) { return Alias.tag`live`; }',
+      'export function groupedTag() { return (NS.tag)`bad`; }',
+    ].join('\n'),
+  );
+  const files = ['app.jsx', 'lib.js'];
+  const names = new Set(['tag', 'once', 'live', 'Widget', 'render']);
+  const fixture = {
+    project: 'erased-jsdoc-imports',
+    root,
+    files,
+    names,
+    sites: 12,
+    edges: 3,
+    diagnostics: [
+      'app.jsx:4:34 TS1361',
+      'app.jsx:6:36 TS1361',
+      'app.jsx:7:37 TS1361',
+      'app.jsx:8:44 TS1361',
+      'app.jsx:9:38 TS1361',
+      'app.jsx:10:36 TS1361',
+      'app.jsx:11:33 TS1361',
+      'app.jsx:12:40 TS1361',
+      'app.jsx:20:39 TS1361',
+    ],
+  };
+  const expected = javascriptReport(fixture);
+  const observed = await javascriptGraphReport(root, names, files);
+  checkReports(fixture, expected, observed);
+  checkJavaScriptPublications(expected, observed);
+  assert.deepEqual(observed.freeCallSites, [
+    { file: 'app.jsx', start: '5:35', end: '5:45', caller: 'app.jsx#5:7', target: 'lib.js#4:7' },
+  ]);
+});

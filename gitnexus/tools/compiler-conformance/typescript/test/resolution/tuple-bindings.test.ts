@@ -13,23 +13,74 @@ import { decodeReceiverChain } from '../../../../../dist/core/ingestion/utils/re
 import { loadParseCache, saveParseCache } from '../../../../../dist/storage/parse-cache.js';
 import { compareProject } from '../../check.mjs';
 
-it('matches tuple receivers by caller, site, declaration and owner on cold and replayed graphs', async (t) => {
-  const root = path.resolve(
-    import.meta.dirname,
-    '../../../../../test/fixtures/compiler-conformance/typescript-tuple-bindings',
+for (const [project, files, title] of [
+  [
+    'typescript-tuple-bindings',
+    3,
+    'matches tuple receivers by caller, site, declaration and owner on cold and replayed graphs',
+  ],
+  [
+    'typescript-indexed-owners',
+    6,
+    'selects named fields and numeric and string indexes by declaration on cold and replayed graphs',
+  ],
+] as const) {
+  it(title, async (t) => {
+    const root = path.resolve(
+      import.meta.dirname,
+      '../../../../../test/fixtures/compiler-conformance',
+      project,
+    );
+    const storage = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-tuple-bindings-'));
+    t.after(() => fs.rmSync(storage, { recursive: true, force: true }));
+    const identity = await runtimeParseIdentity();
+    const cache = await loadParseCache(storage, identity, storage);
+    const cold = await compareProject(root, { parseCache: cache, workerPoolSize: 1 });
+    assert.equal(cold.pipeline.usedWorkerPool, true);
+    await saveParseCache(storage, cache);
+    const replay = await loadParseCache(storage, identity, storage);
+    const warm = await compareProject(root, { parseCache: replay, workerPoolSize: 1 });
+    assert.equal(warm.pipeline.usedWorkerPool, false);
+    assert.equal(warm.pipeline.parseCacheHitFileCount, files);
+    assert.deepEqual(warm.counts, cold.counts);
+  });
+}
+
+it('keeps unproved instance and static keys out of wildcard dispatch on replay', async () => {
+  await assertCachedCalls(
+    {
+      'rows.ts': `export {};
+class Entry { save() {} }
+class Known {
+  [slot: number]: Entry;
+  1!: any;
+  static [slot: number]: Entry;
+  static 2: any;
+  clear() {}
+}
+function live(rows: Known) { rows[2].save(); }
+function otherSide() { Known[1].save(); }
+function opaque(rows: Known) { rows[1].save(); Known[2].save(); }
+const computed = 3;
+class Uncertain {
+  [slot: number]: Entry;
+  [computed]!: any;
+}
+function unproved(rows: Uncertain) { rows[3].save(); }
+function shadow<Known>(rows: Known) { rows[2].save(); }
+class Redirected {
+  constructor(Entry: any, readonly nested = new Entry()) {}
+}
+function owner(rows: Redirected) { rows['nested'].save(); }
+class Array<T> { [slot: number]: any }
+class Local extends Array<Entry> {}
+function implicit(rows: Local) { rows[1].save(); Local.prototype[1].save(); }`,
+    },
+    [
+      'Function:rows.ts:live -> Method:rows.ts:Entry.save#0',
+      'Function:rows.ts:otherSide -> Method:rows.ts:Entry.save#0',
+    ],
   );
-  const storage = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-tuple-bindings-'));
-  t.after(() => fs.rmSync(storage, { recursive: true, force: true }));
-  const identity = await runtimeParseIdentity();
-  const cache = await loadParseCache(storage, identity, storage);
-  const cold = await compareProject(root, { parseCache: cache, workerPoolSize: 1 });
-  assert.equal(cold.pipeline.usedWorkerPool, true);
-  await saveParseCache(storage, cache);
-  const replay = await loadParseCache(storage, identity, storage);
-  const warm = await compareProject(root, { parseCache: replay, workerPoolSize: 1 });
-  assert.equal(warm.pipeline.usedWorkerPool, false);
-  assert.equal(warm.pipeline.parseCacheHitFileCount, 3);
-  assert.deepEqual(warm.counts, cold.counts);
 });
 
 it('captures each typed local once without copying the whole annotation to every binding', () => {

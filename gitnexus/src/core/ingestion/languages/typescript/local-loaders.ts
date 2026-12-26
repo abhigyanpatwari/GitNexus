@@ -19,7 +19,9 @@ import {
 import { indexNamedTree, type NamedTree } from '../../utils/named-tree.js';
 import type { ReceiverFacts } from './awaited.js';
 import type { ReturnedCallables } from './returned-callables.js';
+import { deriveDefaultExportHocName } from '../../ts-js-hoc-utils.js';
 import { scriptScopeCapture } from './script-scope.js';
+import { cjsExportedName, isCommonJsModule, isExportsObject } from './cjs-export-assignment.js';
 import {
   type ArgumentPaths,
   adjacentBranches,
@@ -2948,9 +2950,12 @@ function recordMutableObjectWrite(
 }
 
 export interface LocalImportFacts {
+  readonly commonJsCalls?: ReturnedCallables['commonJsCalls'];
   /** Scope nodes declaring a type that shadows a standard promise wrapper. */
   readonly promiseShadows?: ReadonlyMap<number, ReadonlySet<string>>;
   readonly validRequireCalls: ReadonlyMap<number, ReadonlySet<string>>;
+  /** First possible write to each module binding. A deferred write may run before any store. */
+  readonly writtenModuleBindings?: ReadonlyMap<string, number>;
   readonly wrapperWrites: readonly {
     node: SyntaxNode;
     savedAt?: number;
@@ -2978,14 +2983,22 @@ function markDynamicReceiverUses(
   out: CaptureMatch[],
   escaped: ReturnType<typeof indexEscapedNames> | undefined,
   parameters: Map<LexicalScope, Set<string>>,
+  erased: Map<string, Set<LexicalScope>> | undefined,
 ) {
   const sources = new Map<string, Map<LexicalScope, number>>();
   function isDynamic(node: SyntaxNode, scope: LexicalScope) {
     const name = canonicalTypeScriptName(node.text);
     const owners = sources.get(name);
-    if (!owners) return false;
+    const imports = erased?.get(name);
+    if (!owners && !imports) return false;
     const owner = bindingOwner(scope, name, escaped);
-    const start = owner && owners.get(owner);
+    // A type-only import supplies no runtime object. A same-named local
+    // still owns its value and can dispatch through a registered property.
+    if (!owner && imports) {
+      for (let at: LexicalScope | undefined = scope; at; at = at.parent)
+        if (imports.has(at)) return true;
+    }
+    const start = owner && owners?.get(owner);
     return start !== undefined && (owner !== scope || start <= node.startIndex);
   }
   function dynamicCallee(fn: SyntaxNode | null, scope: LexicalScope) {
@@ -3060,10 +3073,10 @@ function markDynamicReceiverUses(
       record(name.text, scope, node.endIndex);
   }
   recordWrites(Infinity);
-  if (!sources.size) return;
+  if (!sources.size && !erased) return;
   const affected = new Set<string>();
   for (const { node, scope } of calls) {
-    const fn = node.childForFieldName('function');
+    const fn = propertyValueNode(node.childForFieldName('function') ?? undefined);
     const receiver = propertyValueNode(fn?.childForFieldName('object') ?? undefined);
     if (receiver?.type === 'identifier' && isDynamic(receiver, scope))
       affected.add(rangeKey(rangeOf(node)));
@@ -3470,6 +3483,7 @@ function bindAssignedResults(locals: PendingLocals, out: CaptureMatch[]) {
 interface LocalImportOptions {
   /** The emitter also supplies constructor facts for wrapped initializers. */
   wrappedConstructors?: true;
+  typeOnlyImports?: (comment: string) => Iterable<string>;
   onModuleBindingWrite?: (name: string, write: SyntaxNode) => void;
   cachedTree?: unknown;
   receiverGuards?: ReceiverGuards;
@@ -3535,6 +3549,7 @@ export function synthesizeTsLocalImports(
   let argumentConstants: Map<string, Map<LexicalScope, ArgumentConstant>> | undefined;
   const writes: WriteSite[] = [];
   const bindingWrites: Array<LocatedNode & { readonly name: string }> = [];
+  let writtenModuleBindings: Map<string, number> | undefined;
   const text = root.text;
   const captureScriptScope = scriptScopeCapture(options.returnedCallables, root, text, filePath);
   const hasTemplates = !!argumentNames && text.includes('${');
@@ -3586,10 +3601,23 @@ export function synthesizeTsLocalImports(
       : undefined;
   type StaticAssignment = LocatedNode & { target: SyntaxNode };
   let staticAssignments: StaticAssignment[] | undefined;
+  let wrapperProperties: Array<LocatedNode & { name: string }> | undefined;
   const memberWrites: SyntaxNode[] = [];
   const guardClasses = narrowing && text.includes('instanceof');
   const guardedMembers = resultCalls || (receiverGuards && guardClasses);
+  function recordCommonJsProperty(node: SyntaxNode, scope: LexicalScope, target: SyntaxNode) {
+    if (node.type !== 'assignment_expression') return;
+    const value = node.childForFieldName('right');
+    if (!value || !FUNCTION_TYPES.has(value.type)) return;
+    const name =
+      cjsExportedName(value, root) ??
+      (isExportsObject(target) ? deriveDefaultExportHocName(filePath) : undefined);
+    if (!name) return;
+    wrapperProperties ??= [];
+    wrapperProperties.push({ node: value, scope, name: canonicalTypeScriptName(name) });
+  }
   const recordWrite = (node: SyntaxNode, scope: LexicalScope, target: SyntaxNode | null) => {
+    if (target?.type === 'member_expression') recordCommonJsProperty(node, scope, target);
     if (
       receiverFacts &&
       target &&
@@ -4051,9 +4079,22 @@ export function synthesizeTsLocalImports(
     }
   }
 
+  let erased: Map<string, Set<LexicalScope>> | undefined;
+  function recordErasedImports(node: SyntaxNode, current: LexicalScope) {
+    if (!options.typeOnlyImports) return;
+    for (const name of options.typeOnlyImports(node.text)) {
+      erased ??= new Map();
+      const owners = erased.get(name);
+      if (owners) owners.add(current);
+      else erased.set(name, new Set([current]));
+    }
+  }
+
   function recordNode(node: SyntaxNode, current: LexicalScope, parent: LexicalScope) {
     if (FUNCTION_TYPES.has(node.type)) return registerFunction(node, current, parent);
     switch (node.type) {
+      case 'comment':
+        return recordErasedImports(node, current);
       case 'computed_property_name': {
         const field = node.parent;
         if (field && isClassField(field) && isStaticField(field)) recordStaticMember(node, current);
@@ -4220,6 +4261,12 @@ export function synthesizeTsLocalImports(
   // All lexical declarations and static imports are known. A name's identity
   // must not depend on whether an unrelated write or loader was observed.
   const escaped = text.includes('\\') ? indexEscapedNames(scopes.values()) : undefined;
+  // Exported properties are published for qualified lookups. A bare spelling
+  // still needs a lexical declaration, which may appear later in the file.
+  wrapperProperties?.forEach(({ node, scope, name }) => {
+    if (!bindingOwner(scope, name, escaped))
+      scope.claims.push({ name, range: rangeOf(node), kind: 'blocked', purpose: 'value' });
+  });
   function recordWrapperWrite(node: SyntaxNode, scope: LexicalScope) {
     const rhs = unwrapWriteTarget(
       node.childForFieldName(node.type === 'variable_declarator' ? 'value' : 'right'),
@@ -4278,6 +4325,14 @@ export function synthesizeTsLocalImports(
     if (canonical === 'require' && !owner) ambientLoaderWritten = true;
     if (!owner) return;
     bindingWrites.push({ node, scope: owner, name: canonical });
+    if (owner === module) {
+      writtenModuleBindings ??= new Map();
+      const at = functionOwner(scope) === module ? node.startIndex : 0;
+      writtenModuleBindings.set(
+        canonical,
+        Math.min(at, writtenModuleBindings.get(canonical) ?? Infinity),
+      );
+    }
     if (hasBind || literals || valueAliases) {
       aliasWrites ??= [];
       aliasWrites.push({
@@ -4306,7 +4361,7 @@ export function synthesizeTsLocalImports(
     }
     narrowing?.emit(out, localClasses, escaped);
     if (calls.length)
-      markDynamicReceiverUses(declarations, writes, calls, out, escaped, parameterNames);
+      markDynamicReceiverUses(declarations, writes, calls, out, escaped, parameterNames, erased);
   }
   resolveWrites();
   // Function declarations can be reassigned, including from a nested scope.
@@ -5154,6 +5209,35 @@ export function synthesizeTsLocalImports(
   }
   staticAssignments?.forEach(staticWrite);
   let indexedCalls: Set<string> | undefined;
+  // Object fields and class static initializers run with the module body.
+  // Instance initializers and closures can run after the module finishes.
+  function isImmediateCommonJsCall(callee: SyntaxNode) {
+    for (let node = callee.parent; node; node = node.parent) {
+      if (node.type === 'class_static_block') continue;
+      if (FUNCTION_TYPES.has(node.type) || node.type === 'internal_module') return false;
+      if (isClassField(node) && !isStaticField(node)) {
+        const value = node.childForFieldName('value');
+        if (value && containsNode(value, callee)) return false;
+      }
+    }
+    return true;
+  }
+  function captureCommonJsMembers(callee: SyntaxNode | undefined, scope: LexicalScope) {
+    if (
+      !options.returnedCallables ||
+      (callee?.type !== 'member_expression' && callee?.type !== 'subscript_expression')
+    )
+      return;
+    const receiver = callee.childForFieldName('object');
+    if (!isExportsObject(receiver) || !isImmediateCommonJsCall(callee)) return;
+    const rootName = receiver?.type === 'identifier' ? 'exports' : 'module';
+    if (bindingOwner(scope, rootName, escaped) || !isCommonJsModule(root, filePath)) return;
+    const key = callee.childForFieldName('property') ?? callee.childForFieldName('index');
+    if (!key) return;
+    options.returnedCallables.commonJsCalls ??= {};
+    options.returnedCallables.commonJsCalls[rangeKey(rangeOf(key))] = null;
+    return true;
+  }
   function resolveCall({ node, scope }: LocatedNode) {
     const fn = node.childForFieldName('function');
     if (importedNamespaces) captureNamespaceResult(node, scope, fn, importedNamespaces);
@@ -5162,6 +5246,7 @@ export function synthesizeTsLocalImports(
     const replacedMember =
       body && replaced?.get(body)?.has(staticWriteKey(callee ?? null, scope, body) ?? '');
     if (
+      captureCommonJsMembers(callee, scope) ||
       replacedMember ||
       callee?.type === 'subscript_expression' ||
       callsDeclaredFunction(callee, scope)
@@ -5488,6 +5573,7 @@ export function synthesizeTsLocalImports(
       : undefined;
   return {
     validRequireCalls,
+    writtenModuleBindings,
     wrapperWrites,
     parameterRedeclarations,
     opaqueParameterWrites,
@@ -5495,6 +5581,7 @@ export function synthesizeTsLocalImports(
     promiseShadows,
     callableAliases,
     indexedCalls,
+    commonJsCalls: options.returnedCallables?.commonJsCalls,
   };
 }
 

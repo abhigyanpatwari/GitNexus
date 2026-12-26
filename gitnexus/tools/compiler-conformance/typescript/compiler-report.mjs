@@ -8,6 +8,7 @@ import {
   callableFieldBody,
   declarationKey,
   diagnosticKey,
+  invocationBase,
   isConstVariable,
   isMemberInvocation,
   position,
@@ -15,6 +16,7 @@ import {
   relative,
   sourceRange,
   startOfDeclaration,
+  unwrapExpression,
 } from '../native/typescript.mjs';
 import { compilerImportTrace } from './import-trace.mjs';
 import { withWorkspacePackages } from './workspace.mjs';
@@ -517,17 +519,15 @@ function reportProject(
     }
 
     function rejectedConstruction(expression) {
-      return (
-        expression?.kind === SyntaxKind.NewExpression && isErasedValueUse(expression.expression)
-      );
+      const value = unwrapExpression(expression);
+      return value?.kind === SyntaxKind.NewExpression && isErasedValueUse(invocationBase(value));
     }
 
     // The checker continues type-checking after an illegal value use and can
     // return recovery signatures for a receiver initialized by that expression.
     function rejectedCall(node) {
-      if (isErasedValueUse(node.expression)) return true;
-      if (node.expression.kind !== SyntaxKind.PropertyAccessExpression) return false;
-      const receiver = node.expression.expression;
+      const receiver = invocationBase(node);
+      if (isErasedValueUse(receiver)) return true;
       if (receiver.kind !== SyntaxKind.Identifier) return false;
       const declaration = symbolDeclaration(checker.getSymbolAtLocation(receiver), project);
       return (
@@ -720,9 +720,12 @@ function reportProject(
     }
 
     function recordCall(node) {
+      // An erased tag or component can still have a recovery signature.
+      // Check its callee so a nested diagnostic cannot reject the outer call.
+      const callee = node.tagName ?? node.tag ?? node.expression;
       const rejected =
-        (erasedValueUses.size > 0 && rejectedCall(node)) ||
-        hasDiagnostic(nonCallableExpressions, node.expression);
+        (erasedValueUses.size > 0 && rejectedCall(callee)) ||
+        hasDiagnostic(nonCallableExpressions, callee);
       if (rejected) {
         result.REJECTED_CALLS.sites.push({
           ...sourceRange(root, node),
@@ -735,21 +738,21 @@ function reportProject(
         edge('CALLS', enclosingCaller(node), symbolDeclaration(type?.getSymbol(), project), node);
         return;
       }
-      const callee = node.expression;
       const deferred =
         callee.kind === SyntaxKind.MetaProperty &&
         callee.keywordToken === SyntaxKind.ImportKeyword &&
         callee.name.text === 'defer';
-      if ((callee.kind === SyntaxKind.ImportKeyword || deferred) && node.arguments.length) {
+      if ((callee.kind === SyntaxKind.ImportKeyword || deferred) && node.arguments?.length) {
         edge('IMPORTS', node.getSourceFile(), importedDeclaration(node.arguments[0]));
       }
-      const selected = call(node, node.expression);
-      if (!selected && node.expression.kind === SyntaxKind.PropertyAccessExpression) {
+      const selected = call(node, callee);
+      if (!selected && callee.kind === SyntaxKind.PropertyAccessExpression) {
         const site = sourceRange(root, node);
-        const constructedTarget = constructedMember(node.expression);
+        const constructedTarget =
+          node.kind === SyntaxKind.CallExpression ? constructedMember(callee) : undefined;
         // A missing or non-callable member diagnostic can cover just the final name.
         // Keep independently proved constructor targets under their existing check.
-        if (!constructedTarget && hasDiagnostic(rejectedMemberNames, node.expression.name)) {
+        if (!constructedTarget && hasDiagnostic(rejectedMemberNames, callee.name)) {
           result.REJECTED_CALLS.sites.push({ ...site, status: 'unresolved' });
         } else {
           result.uncheckedMemberSites.push({ ...site, constructedTarget });
@@ -818,14 +821,10 @@ function reportProject(
           break;
         case SyntaxKind.NewExpression:
         case SyntaxKind.CallExpression:
-          recordCall(node);
-          break;
         case SyntaxKind.TaggedTemplateExpression:
-          call(node, node.tag);
-          break;
         case SyntaxKind.JsxOpeningElement:
         case SyntaxKind.JsxSelfClosingElement:
-          call(node, node.tagName);
+          recordCall(node);
           break;
         case SyntaxKind.TypeReference:
           recordTypeReference(node);
