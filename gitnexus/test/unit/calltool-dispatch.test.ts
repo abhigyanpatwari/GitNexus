@@ -2220,6 +2220,42 @@ describe('LocalBackend.callTool', () => {
     expect(result.target).toBeDefined();
   });
 
+  it('impact defaults an omitted direction to upstream (#4769)', async () => {
+    // An omitted direction used to reach the traversal as `undefined`, which
+    // branches on `direction === 'upstream'` and so ran the downstream walk: a
+    // leaf function came back with impactedCount 0 and risk LOW, a false
+    // all-clear for "what breaks if I change this?". The CLI already defaults to
+    // upstream; the MCP path now does too.
+    (executeParameterized as any).mockImplementation((_repoId: string, cypher: string) => {
+      if (cypher.includes('$frontierIds')) {
+        return Promise.resolve([
+          {
+            id: 'func:caller',
+            name: 'caller',
+            type: 'Function',
+            filePath: 'src/uses-main.ts',
+            relType: 'CALLS',
+            confidence: 0.9,
+          },
+        ]);
+      }
+      return Promise.resolve(
+        cypher.includes('$symName')
+          ? [{ id: 'func:main', name: 'main', type: 'Function', filePath: 'src/index.ts' }]
+          : [],
+      );
+    });
+    (executeQuery as any).mockResolvedValue([]);
+
+    const omitted = await backend.callTool('impact', { target: 'main' });
+    expect(omitted.error).toBeUndefined();
+    expect(omitted.direction).toBe('upstream');
+
+    // An explicit direction still wins, in both directions.
+    const downstream = await backend.callTool('impact', { target: 'main', direction: 'downstream' });
+    expect(downstream.direction).toBe('downstream');
+  });
+
   it('impact byDepth items include a processes field (default empty when no processes)', async () => {
     // Resolver returns target; BFS returns one frontier caller; no STEP_IN_PROCESS rows.
     (executeParameterized as any).mockImplementation((_repoId: string, cypher: string) => {
