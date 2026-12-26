@@ -49,6 +49,7 @@ import {
   callClaudeLLM,
   callCodexLLM,
   callOpenCodeLLM,
+  callCopilotLLM,
   resolveLocalCLIConfig,
 } from './local-cli-client.js';
 
@@ -377,7 +378,8 @@ export class WikiGenerator {
     if (
       this.llmConfig.provider === 'claude' ||
       this.llmConfig.provider === 'codex' ||
-      this.llmConfig.provider === 'opencode'
+      this.llmConfig.provider === 'opencode' ||
+      this.llmConfig.provider === 'copilot'
     ) {
       const localConfig = resolveLocalCLIConfig({
         model: this.llmConfig.model,
@@ -393,6 +395,7 @@ export class WikiGenerator {
       if (this.llmConfig.provider === 'opencode') {
         return callOpenCodeLLM(prompt, localConfig, systemPrompt, options);
       }
+      return callCopilotLLM(prompt, localConfig, systemPrompt, options);
     }
     return callLLM(prompt, this.llmConfig, systemPrompt, options);
   }
