@@ -54,6 +54,46 @@ describe('scanGrepFiles', () => {
     });
     expect(out.results.map((r) => r.line)).toEqual([1, 2]);
   });
+
+  it('matches $-anchored patterns on CRLF-encoded files', async () => {
+    const dir = await mkTempDir('grep-crlf-');
+    const crlf = 'import path from "path";\r\nexport function f() {\r\n  return null;\r\n}\r\n';
+    await fs.writeFile(path.join(dir, 'win.ts'), crlf, 'utf-8');
+
+    const importHits = await scanGrepFiles({
+      repoRoot: dir,
+      filePaths: ['win.ts'],
+      pattern: '^import .*$',
+      flags: '',
+      limit: 10,
+      deadlineMs: Date.now() + 5_000,
+    });
+    expect(importHits.results).toEqual([
+      { filePath: 'win.ts', line: 1, text: 'import path from "path";' },
+    ]);
+
+    const returnHits = await scanGrepFiles({
+      repoRoot: dir,
+      filePaths: ['win.ts'],
+      pattern: 'return null;$',
+      flags: '',
+      limit: 10,
+      deadlineMs: Date.now() + 5_000,
+    });
+    expect(returnHits.results).toEqual([
+      { filePath: 'win.ts', line: 3, text: 'return null;' },
+    ]);
+
+    const braceHits = await scanGrepFiles({
+      repoRoot: dir,
+      filePaths: ['win.ts'],
+      pattern: '^}$',
+      flags: '',
+      limit: 10,
+      deadlineMs: Date.now() + 5_000,
+    });
+    expect(braceHits.results).toEqual([{ filePath: 'win.ts', line: 4, text: '}' }]);
+  });
 });
 
 describe('runGrepScanInWorker', () => {
