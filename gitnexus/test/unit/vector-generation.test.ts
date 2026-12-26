@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   assertOwnedVectorGeneration,
   embeddingGenerationDirectory,
+  metadataMatchesGraph,
   selectVectorGeneration,
 } from '../../src/storage/vector-generation.js';
 import type { RepoMeta } from '../../src/storage/repo-meta.js';
@@ -92,6 +93,30 @@ describe('artifact identity and pending-job routing', () => {
 });
 
 describe('vector generation routing', () => {
+  it('matches a graph recorded through a symlinked store path', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-vector-realpath-'));
+    directories.push(root);
+    const realStore = path.join(root, 'real-store');
+    const linkedStore = path.join(root, 'linked-store');
+    await fs.mkdir(realStore);
+    await fs.symlink(realStore, linkedStore, process.platform === 'win32' ? 'junction' : 'dir');
+    const graphPath = path.join(realStore, 'lbug');
+    await fs.writeFile(graphPath, 'graph');
+
+    expect(
+      metadataMatchesGraph(
+        realStore,
+        {
+          repoPath: '/repo',
+          lastCommit: '',
+          indexedAt: '',
+          graphPath: path.join(linkedStore, 'lbug'),
+        },
+        graphPath,
+      ),
+    ).toBe(true);
+  });
+
   it.each([undefined, 'interrupted', 'partial', 'unverified-count'] as const)(
     'gates legacy checkpoint %s reads and capability receipts independently',
     async (kind) => {

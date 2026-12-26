@@ -9,7 +9,7 @@ import type { EmbeddableNode } from '../../src/core/embeddings/types.js';
 import { VectorStore } from '../../src/core/lbug/vector-store.js';
 import { resolveAnalysisResourceBudget } from '../../src/core/analysis-resource-budget.js';
 import { EmbeddingJobJournal } from '../../src/storage/embedding-job-journal.js';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
@@ -928,6 +928,103 @@ describe('published graph embedding job controller', () => {
       f.options().resources.graphPoolBytes,
       f.options().resources.nativeThreads,
     );
+  });
+
+  it('embeds aliased published graph paths across generations (#4808)', async () => {
+    const f = await fixture(1);
+    const marker = 'issue-4808-new-content';
+    const repo = path.join(f.root, 'repo');
+    const worktree = path.join(f.root, 'worktree');
+    await fs.mkdir(repo);
+    const git = (...args: string[]) =>
+      execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: 'pipe' }).trim();
+    git('init', '-q', '-b', 'main');
+    git('config', 'core.autocrlf', 'false');
+    await fs.writeFile(path.join(repo, 'source.ts'), 'export const original = 1;\n');
+    git('add', '-A');
+    git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'fixture');
+    git('worktree', 'add', worktree, 'HEAD');
+    const initialCommit = git('rev-parse', 'HEAD');
+    expect(
+      execFileSync('git', ['rev-parse', 'HEAD'], { cwd: worktree, encoding: 'utf8' }).trim(),
+    ).toBe(initialCommit);
+    const alias = path.join(f.root, 'alias');
+    await fs.symlink(
+      path.dirname(f.root),
+      alias,
+      process.platform === 'win32' ? 'junction' : 'dir',
+    );
+
+    const firstGraph = f.options().graphPath;
+    await fs.writeFile(firstGraph, 'graph');
+    const firstMeta = await loadMeta(f.root);
+    if (!firstMeta) throw new Error('Missing fixture metadata');
+    await saveMeta(f.root, {
+      ...firstMeta,
+      repoPath: repo,
+      graphPath: path.join(alias, path.basename(f.root), path.basename(firstGraph)),
+    });
+    expect((await f.run({ graphPath: firstGraph })).phase).toBe('ready');
+
+    const linkedMeta = await loadMeta(f.root);
+    if (!linkedMeta) throw new Error('Missing linked-worktree metadata');
+    await saveMeta(f.root, {
+      ...linkedMeta,
+      repoPath: worktree,
+      graphPath: path.join(alias, path.basename(f.root), path.basename(firstGraph)),
+    });
+    await fs.writeFile(firstGraph, 'graph');
+    f.provider.mockClear();
+    expect((await f.run({ graphPath: firstGraph })).alreadyComplete).toBe(true);
+    expect(f.provider).not.toHaveBeenCalled();
+
+    await fs.writeFile(path.join(worktree, 'source.ts'), `export const changed = '${marker}';\n`);
+    execFileSync('git', ['add', '-A'], { cwd: worktree, stdio: 'pipe' });
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'change'], {
+      cwd: worktree,
+      stdio: 'pipe',
+    });
+    await f.nextGeneration();
+    const secondGraph = f.options().graphPath;
+    await fs.writeFile(secondGraph, 'graph');
+    const secondMeta = await loadMeta(f.root);
+    if (!secondMeta) throw new Error('Missing fixture metadata');
+    await saveMeta(f.root, {
+      ...secondMeta,
+      repoPath: worktree,
+      graphGeneration: {
+        ...secondMeta.graphGeneration!,
+        coveredContent: 'b'.repeat(64),
+      },
+      graphPath: path.join(alias, path.basename(f.root), path.basename(secondGraph)),
+    });
+    const originalFetch = f.fetch.getMockImplementation();
+    if (!originalFetch) throw new Error('Missing fixture fetch');
+    f.fetch.mockImplementation(async (label, ids) =>
+      (await originalFetch(label, ids)).map((node) => ({
+        ...node,
+        content: marker,
+      })),
+    );
+    f.scan.mockImplementation(async function* (label) {
+      if (label === 'Const')
+        yield {
+          id: 'Const:a.ts:n00000',
+          contentBytes: Buffer.byteLength(marker),
+          metadataBytes: 1024,
+        };
+    });
+    f.dependencies.identity.mockReturnValue({
+      provider: 'local',
+      model: 'test-next',
+      dimensions: 4,
+    });
+    f.provider.mockClear();
+
+    expect((await f.run({ graphPath: secondGraph })).phase).toBe('ready');
+    expect(
+      f.provider.mock.calls.flatMap(([texts]) => texts).some((text) => text.includes(marker)),
+    ).toBe(true);
   });
 
   it('refuses a symlink job root before writing metadata or requesting vectors', async () => {
