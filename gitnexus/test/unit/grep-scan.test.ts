@@ -80,9 +80,7 @@ describe('scanGrepFiles', () => {
       limit: 10,
       deadlineMs: Date.now() + 5_000,
     });
-    expect(returnHits.results).toEqual([
-      { filePath: 'win.ts', line: 3, text: 'return null;' },
-    ]);
+    expect(returnHits.results).toEqual([{ filePath: 'win.ts', line: 3, text: 'return null;' }]);
 
     const braceHits = await scanGrepFiles({
       repoRoot: dir,
