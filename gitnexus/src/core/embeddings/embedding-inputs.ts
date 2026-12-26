@@ -1,7 +1,7 @@
 /** Shared streaming input layout for generation and historical-vector validation. */
 import { isNotebookPath } from '../ingestion/ipynb-extractor.js';
 import { ensureAndParse } from './ast-utils.js';
-import { iterateNodeChunks, type EmbeddingChunk } from './chunker.js';
+import { iterateNodeChunks, sliceUtf16Overlap, type EmbeddingChunk } from './chunker.js';
 import { extractStructuralNames } from './structural-extractor.js';
 import {
   generateEmbeddingText,
@@ -120,7 +120,7 @@ export async function* iterateEmbeddingInputs(
           endLine: conservativeRange ? endLine : chunk.endLine,
         };
       }
-      prevTail = config.overlap > 0 ? chunk.text.slice(-config.overlap) : '';
+      prevTail = sliceUtf16Overlap(chunk.text, config.overlap);
       previousEndOffset = chunk.endOffset;
     }
   } finally {

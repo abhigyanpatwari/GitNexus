@@ -32,6 +32,9 @@ const HTTP_BREAKER_KEY = 'embeddings-http';
 
 const HTTP_TIMEOUT_ENV = 'GITNEXUS_EMBEDDING_HTTP_TIMEOUT_MS';
 
+const toWellFormedUtf16 = (text: string): string =>
+  (text as string & { toWellFormed(): string }).toWellFormed();
+
 interface HttpConfig {
   baseUrl: string;
   model: string;
@@ -530,7 +533,7 @@ const httpEmbedBatch = async (
     dimensions?: number;
     output_dimension?: number;
   } = {
-    input: batch,
+    input: batch.map(toWellFormedUtf16),
     model,
   };
   if (dimensions !== undefined) {
