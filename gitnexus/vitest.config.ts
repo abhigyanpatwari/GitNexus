@@ -105,6 +105,8 @@ const LBUG_DB_TESTS = [
   'test/integration/group/http-route-resolve-symbol.test.ts',
   'test/integration/group/sync-extraction-lease.test.ts',
   'test/integration/group/graphql-resolve-symbol.test.ts',
+  'test/integration/group/laravel-queue-sync.test.ts',
+  'test/integration/laravel-destinations-analyze.test.ts',
   'test/integration/fts-stemmer-sweep.test.ts',
   'test/integration/lbug-multiwriter-deadlock.test.ts',
   'test/integration/extension-binary-real.test.ts',
