@@ -33,7 +33,11 @@ import { definitionIdPosition } from '../../scope-resolution/utils/definition-id
 import { positionQualifiedCallableName } from '../../workers/callable-id.js';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import { canonicalTypeScriptName, keywordNames } from './identifiers.js';
-import { closureFieldInitializer, hasMethodModifier } from './callable-fields.js';
+import {
+  closureFieldInitializer,
+  hasMethodModifier,
+  isCallableFieldDefinition,
+} from './callable-fields.js';
 import { typescriptMethodConfig } from '../../method-extractors/configs/typescript-javascript.js';
 import { canonicalizeEcmaBindings } from './canonicalize-bindings.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
@@ -855,16 +859,26 @@ function memberColumn({ id, label, properties }: GraphNode): Parser.Point | unde
 
 const methodLocations = new WeakMap<RenameSource, ReadonlyMap<string, SymbolDefinition | null>>();
 
+function plainMethodId(def: SymbolDefinition) {
+  if (def.type !== 'Method' || !def.qualifiedName) return;
+  // A callable field is anchored to its initializer, outside the name.
+  // It omits arity even when the arrow's parameters are known.
+  const field = isCallableFieldDefinition(def);
+  if (!field && def.parameterCount === undefined) return;
+  const suffix = field ? '' : '#' + def.parameterCount;
+  return `Method:${def.filePath}:${def.qualifiedName}${suffix}`;
+}
+
 /** A local function can make line/name lookup ambiguous for two classes
  * on the same line. Use a unique owner and arity, never source order. */
 function plainMethodPosition(node: GraphNode, source: RenameSource): Parser.Point | undefined {
-  if (node.label !== 'Method' || !/#\d+$/.test(node.id)) return;
+  if (node.label !== 'Method') return;
   let locations = methodLocations.get(source);
   if (!locations) {
     const byId = new Map<string, SymbolDefinition | null>();
     for (const def of source.parsed.localDefs) {
-      if (def.type !== 'Method' || !def.qualifiedName || def.parameterCount === undefined) continue;
-      const id = `Method:${def.filePath}:${def.qualifiedName}#${def.parameterCount}`;
+      const id = plainMethodId(def);
+      if (!id) continue;
       byId.set(id, byId.has(id) ? null : def);
     }
     locations = byId;
@@ -874,6 +888,17 @@ function plainMethodPosition(node: GraphNode, source: RenameSource): Parser.Poin
   const at = match && definitionIdPosition(match.nodeId, match.filePath);
   if (at && at.line - 1 === node.properties.startLine)
     return { row: at.line - 1, column: at.column };
+}
+
+// Plain IDs encode neither the receiver side nor the field wrapper. Require
+// the same initializer or method position before restoring a static member.
+function staticMethodAt(at: Parser.Point, source: RenameSource): boolean {
+  const declaration = source.tree?.rootNode
+    .descendantForPosition(at)
+    .closest(['method_definition', 'field_definition', 'public_field_definition']);
+  if (!declaration || !hasMethodModifier(declaration, 'static')) return false;
+  const anchor = closureFieldInitializer(declaration) ?? declaration;
+  return anchor.startPosition.row === at.row && anchor.startPosition.column === at.column;
 }
 
 function memberDeclaration(files: RenameSemanticContext['files'], def: SymbolDefinition) {
@@ -887,13 +912,29 @@ export const typescriptRenameProvider: RenameProvider = {
     [SupportedLanguages.TypeScript, SupportedLanguages.JavaScript, SupportedLanguages.Vue].includes(
       provider.id,
     ),
-  canonicalName: canonicalTypeScriptName,
+  canonicalName(name, context) {
+    // A local type keeps its position in the graph ID. The spelling compared
+    // with the source has no position suffix. Preserve literal property keys.
+    const def = context?.definition;
+    if (
+      def &&
+      (def.type === 'TypeAlias' ||
+        def.type === 'Class' ||
+        def.type === 'Interface' ||
+        def.type === 'Enum') &&
+      name.includes('@')
+    )
+      return canonicalTypeScriptName(name.replace(/@\d+:\d+$/u, ''));
+    return canonicalTypeScriptName(name);
+  },
   graphMember(node, source) {
     if ('startColumn' in node.properties && node.properties.isStatic !== undefined) return;
     const at = memberColumn(node);
     if (!at) {
       const position = plainMethodPosition(node, source);
-      return position && { startColumn: position.column };
+      if (!position) return;
+      const startColumn = position.column;
+      return staticMethodAt(position, source) ? { startColumn, isStatic: true } : { startColumn };
     }
     if (!source.tree) return;
     for (

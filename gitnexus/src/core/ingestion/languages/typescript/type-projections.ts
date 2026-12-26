@@ -674,8 +674,8 @@ function contextualType(fn: SyntaxNode) {
   const nonNullable =
     type.type === 'generic_type' && name(type.childForFieldName('name')) === 'NonNullable';
   const args = nonNullable ? type.childForFieldName('type_arguments') : null;
-  const indexed = nonNullable ? args?.namedChildCount === 1 && args.firstNamedChild : type;
-  if (!indexed || indexed.type !== 'lookup_type') return;
+  const indexed = args?.namedChildCount === 1 ? args.firstNamedChild : type;
+  if (indexed?.type !== 'lookup_type') return;
   const selected = projection(indexed);
   if (selected?.kind === 'index') return { base: selected.base, key: selected.key, nonNullable };
 }

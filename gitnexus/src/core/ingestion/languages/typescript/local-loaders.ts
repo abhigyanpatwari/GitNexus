@@ -1095,7 +1095,7 @@ function guardApplicability(
   )
     return false;
   const { deferred, name } = guard;
-  if (!deferred || deferred.test.kind !== 'tag') return true;
+  if (deferred?.test.kind !== 'tag') return true;
   const tuple = deferred.test.tuple;
   if (tuple) return !writesByOwner.get(owner)?.has(tuple.name);
   return name.includes('.') || guardAnnotation(bindingAnnotation(owner, name), unions);

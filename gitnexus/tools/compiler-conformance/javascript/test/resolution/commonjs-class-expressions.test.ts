@@ -135,3 +135,49 @@ function restored() { E.run(); }`,
     ],
   );
 });
+
+it('preserves an exported object through a CommonJS entry point check', async () => {
+  await assertCachedCalls(
+    {
+      'lib.js': `class Service { static run() {} }
+function helper() {}
+module.exports = { Service, helper };
+if (require.main === module) helper();`,
+      'entry.js': `const { Service, helper } = require('./lib.js');
+function call() { helper(); Service.run() }`,
+    },
+    [
+      'File:lib.js -> Function:lib.js:helper',
+      'Function:entry.js:call -> Function:lib.js:helper',
+      'Function:entry.js:call -> Method:lib.js:Service.run#0',
+    ],
+  );
+});
+
+it('distinguishes a shadowing parameter from writes and escapes of CommonJS exports', async () => {
+  const publish = 'function run() {} module.exports = { go: run }; ';
+  const read = ' module.exports.go();';
+  await assertCachedCalls(
+    {
+      'shadow.js': publish + 'function change(exports) { exports.go = undefined }' + read,
+      'nested.js':
+        publish +
+        'function change(module) { return () => { module.exports.go = undefined } }' +
+        read,
+      'changed.js': publish + 'module.exports.go = undefined;' + read,
+      'parameter.js':
+        publish +
+        'function change(box = module) { var module; box.exports.go = undefined } change();' +
+        read,
+      'runtime.js': 'function run() {} module.exports = { count: 1, go: run };' + read,
+      'escape.js': publish + 'consume(module.exports);' + read,
+      'global.js': publish + 'function change(box) { module.exports.go = undefined }' + read,
+    },
+    [
+      'File:shadow.js -> Function:shadow.js:run',
+      'File:nested.js -> Function:nested.js:run',
+      'File:parameter.js -> Function:parameter.js:change',
+      'File:runtime.js -> Function:runtime.js:run',
+    ],
+  );
+});

@@ -89,3 +89,43 @@ export function only() { type Key = string; interface Solo { id: Key; } }`;
       );
   });
 });
+
+test('keeps module owners once and qualifies exported namespace functions', async () => {
+  await assertCachedCalls(
+    {
+      'pkg.d.ts': `declare module 'pkg' {
+  export function f(): void;
+  export namespace Inner { export function f(): void }
+}
+declare module 'other' { export function f(): void }`,
+      'app.ts': 'namespace Foo { export function f() {} } function read() { Foo.f() }',
+    },
+    ['Function:app.ts:read -> Function:app.ts:Foo.f'],
+    ({ graph }) => {
+      const ids = [...graph.iterNodes()]
+        .filter((node) => node.label === 'Function')
+        .map((node) => node.id);
+      assert.deepEqual(ids.sort(), [
+        'Function:app.ts:Foo.f',
+        'Function:app.ts:read',
+        "Function:pkg.d.ts:'other'.f#0",
+        "Function:pkg.d.ts:'pkg'.Inner.f#0",
+        "Function:pkg.d.ts:'pkg'.f#0",
+      ]);
+    },
+  );
+});
+
+test('keeps private signatures distinct across reopened ambient namespace blocks', async () => {
+  const source = `declare namespace N { function f(): void; export { f as a }; }
+declare namespace N { function f(): void; export { f as b }; }
+declare namespace N { function g(): void }
+function left() { N.a() }
+function right() { N.b() }
+function shared() { N.g() }`;
+  await assertCachedCalls({ 'block.ts': source }, [
+    'Function:block.ts:left -> Function:block.ts:N.f@0:20',
+    'Function:block.ts:right -> Function:block.ts:N.f@1:20',
+    'Function:block.ts:shared -> Function:block.ts:N.g',
+  ]);
+});

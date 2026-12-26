@@ -13,6 +13,29 @@ import {
 } from '../../../support/fixtures.js';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 
+it('keeps example imports out of JSDoc array receiver scope', async () => {
+  const parameter = '/** @param {User[]} users */';
+  const sources = {
+    'inline.js': "/** Example `@import { User } from './types.js'` */\n" + parameter,
+    'fenced.js':
+      "/** Example\n * ```js\n * @import { Other as User } from './types.js'\n * ```\n */\n" +
+      parameter,
+    'alias.js': '/** Example `@typedef {string} User in a snippet` */\n' + parameter,
+    'template.js': '/** @param {User[]} users Example `@template User` */',
+  };
+  const files: Record<string, string> = {
+    'types.js': 'export class User { save() {} } export { User as Other }',
+  };
+  const calls: string[] = [];
+  for (const [file, comment] of Object.entries(sources)) {
+    files[file] = `class User { save() {} }
+${comment}
+export function read(users) { users[0].save() }`;
+    calls.push('Function:' + file + ':read -> Method:' + file + ':User.save#0');
+  }
+  await assertCachedCalls(files, calls);
+});
+
 it('keeps TypeScript JSDoc backtick state and declines duplicate return tags', async () => {
   const fn = 'Function:doc.js:';
   const good = 'Method:doc.js:Good.run#0';

@@ -795,6 +795,119 @@ describe('JS/TS HTTP consumer resolution', () => {
     ]);
   });
 
+  it('follows explicit CommonJS constant exports without exposing private or overwritten names', async () => {
+    const detections = await scanRepo(
+      {
+        'src/lib.cjs': `const BASE_URL = '/api';
+const SECRET = '/private';
+module.exports = { BASE_URL };`,
+        'src/named.cjs': "const root = '/aliased'; module.exports = { BASE_URL: root };",
+        'src/property.cjs': "const root = '/property'; exports.BASE_URL = root;",
+        'src/changed.cjs':
+          "const BASE_URL = '/old'; module.exports = { BASE_URL }; module.exports = {};",
+        'src/leaked.cjs':
+          "const BASE_URL = '/old'; module.exports = { BASE_URL }; mutate(module.exports);",
+        'src/shadow.cjs':
+          "const BASE_URL = '/local'; function f(module) { module.exports = { BASE_URL }; }",
+        'src/entry.js': `import { BASE_URL, SECRET } from './lib.cjs';
+import { BASE_URL as other } from './named.cjs';
+import { BASE_URL as direct } from './property.cjs';
+import { BASE_URL as replaced } from './changed.cjs';
+import { BASE_URL as escaped } from './leaked.cjs';
+import { BASE_URL as shadow } from './shadow.cjs';
+axios.get(BASE_URL + '/users');
+axios.post(other + '/create');
+axios.put(direct + '/modify');
+axios.get(SECRET + '/users');
+axios.get(replaced + '/stale');
+axios.get(escaped + '/stale');
+axios.get(shadow + '/private');`,
+      },
+      'src/entry.js',
+    );
+    expect(consumers(detections).map(({ method, path }) => [method, path])).toEqual([
+      ['GET', '/api/users'],
+      ['POST', '/aliased/create'],
+      ['PUT', '/property/modify'],
+    ]);
+  });
+
+  it('limits Node named imports to the visible object prefix and preserves parameter initializers', async () => {
+    const base = "const BASE_URL = '/private'; ";
+    const detections = await scanRepo(
+      {
+        'a.cjs': base + "const FIRST = '/live'; module.exports = { FIRST, x: 1, BASE_URL };",
+        'b.cjs': base + 'module.exports = { f() {}, BASE_URL };',
+        'c.cjs': base + "module.exports = { ['key']: BASE_URL, BASE_URL };",
+        'd.cjs': base + 'module.exports = { f: () => {}, BASE_URL };',
+        'e.cjs':
+          base +
+          `module.exports = { BASE_URL };
+function change(box = module) { var module; box.exports.BASE_URL = '/changed' }
+change();`,
+        'f.cjs': base + "module['exports'] = { BASE_URL };",
+        'g.cjs': base + 'module.exports = ({ BASE_URL });',
+        'h.cjs': base + 'module.exports = { BASE_URL: (BASE_URL) };',
+        'i.cjs': base + 'module.exports = { default: BASE_URL };',
+        'j.mjs': base + 'module.exports = { BASE_URL };',
+        'entry.js': `import { FIRST, BASE_URL as a } from './a.cjs';
+import { BASE_URL as b } from './b.cjs';
+import { BASE_URL as c } from './c.cjs';
+import { BASE_URL as d } from './d.cjs';
+import { BASE_URL as e } from './e.cjs';
+import { BASE_URL as f } from './f.cjs';
+import { BASE_URL as g } from './g.cjs';
+import { BASE_URL as h } from './h.cjs';
+import i from './i.cjs';
+import { BASE_URL as j } from './j.mjs';
+axios.get(FIRST + '/ok');
+axios.get(a + '/a'); axios.get(b + '/b'); axios.get(c + '/c');
+axios.get(d + '/d'); axios.get(e + '/e'); axios.get(f + '/f');
+axios.get(g + '/g'); axios.get(h + '/h'); axios.get(i + '/i');
+axios.get(j + '/j');`,
+      },
+      'entry.js',
+    );
+    expect(consumers(detections).map(({ path }) => path)).toEqual(['/live/ok']);
+  });
+
+  it('follows Node named exports through comments and quoted keys only where the name is visible', async () => {
+    const base = "const v = '/live', BASE_URL = '/api'; ";
+    const detections = await scanRepo(
+      {
+        'after.cjs': base + 'module.exports = { first: v /* comment */, BASE_URL };',
+        'line.cjs': base + 'module.exports = { x: v // comment\n, BASE_URL };',
+        'key.cjs': base + 'module.exports = { B\\u0041SE_URL: v };',
+        'dot.cjs': base + 'module.exports.B\\u0041SE_URL = v;',
+        'short.cjs': base + 'module.exports = { v /* comment */, BASE_URL };',
+        'quoted.cjs': base + "module.exports = { 'B\\u0041SE_URL': v };",
+        'extra.cjs': base + 'module.exports = { x: undefined, BASE_URL };',
+        'entry.js': `import { first, BASE_URL as after } from './after.cjs';
+import { BASE_URL as line } from './line.cjs';
+import { BASE_URL as key } from './key.cjs';
+import { BASE_URL as dot } from './dot.cjs';
+import { BASE_URL as short } from './short.cjs';
+import { BASE_URL as quoted } from './quoted.cjs';
+import { BASE_URL as extra } from './extra.cjs';
+axios.get(first + '/first');
+axios.get(after + '/after');
+axios.get(line + '/line');
+axios.get(key + '/key');
+axios.get(dot + '/dot');
+axios.get(short + '/short');
+axios.get(quoted + '/quoted');
+axios.get(extra + '/extra');`,
+      },
+      'entry.js',
+    );
+    expect(consumers(detections).map(({ path }) => path)).toEqual([
+      '/live/first',
+      '/api/short',
+      '/live/quoted',
+      '/api/extra',
+    ]);
+  });
+
   it('resolves exported value aliases without reading private or erased clients and paths', async () => {
     const detections = await scanRepo(
       {

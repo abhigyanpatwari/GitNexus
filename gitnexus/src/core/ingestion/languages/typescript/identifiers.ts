@@ -491,6 +491,8 @@ export function isSymbolShadowed(
     if (scope.type === 'method_definition' && child.id === scope.childForFieldName('name')?.id)
       continue;
     if (scopeBindsSymbol(scope, child, name)) return true;
+    // Defaults see parameter bindings but cannot see var declarations in the body.
+    if (child.type === 'formal_parameters') continue;
     if (VAR_HOIST_BOUNDARIES.has(scope.type) && hasHoistedVar(scope, name)) return true;
   }
   return false;

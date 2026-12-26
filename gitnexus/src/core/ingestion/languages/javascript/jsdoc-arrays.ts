@@ -89,13 +89,35 @@ const IMPORTED_TYPE_NAME = new RegExp(
   'gu',
 );
 
+// A backtick hides tags until the end of the line. Fenced code can span
+// multiple lines. Replace just the tag marker to preserve original offsets.
+export function jsDocTagText(text: string): string {
+  if (!text.includes('`') || !text.includes('@')) return text;
+  let inline = false;
+  let fenced = false;
+  return text.replace(/`+|@|[\r\n\u2028\u2029]/gu, (token) => {
+    if (token === '@') return inline || fenced ? ' ' : token;
+    if (!token.startsWith('`')) inline = false;
+    else {
+      // The compiler toggles inline state once per tick, even inside a run.
+      if (token.length >= 3) fenced = !fenced;
+      if (token.length % 2 !== 0) inline = !inline;
+    }
+    return token;
+  });
+}
+
 function* jsDocArrayNames(text: string): Iterable<string> {
-  for (const [, name] of text.matchAll(JSDOC_ALIAS)) yield name;
-  if (text.includes('@import')) yield* jsDocImportNames(text);
+  const tags = jsDocTagText(text);
+  for (const [, name] of tags.matchAll(JSDOC_ALIAS)) yield name;
+  if (tags.includes('@import')) yield* importNamesInTags(tags);
 }
 
 export function* jsDocImportNames(text: string): Iterable<string> {
-  if (!text.startsWith('/**')) return;
+  if (text.startsWith('/**')) yield* importNamesInTags(jsDocTagText(text));
+}
+
+function* importNamesInTags(text: string): Iterable<string> {
   // @import introduces the local name after "as", or the original name if unaliased.
   for (const bindings of jsDocImportBindings(joinJsDocLines(text))) {
     for (const [, name] of bindings.matchAll(IMPORTED_TYPE_NAME)) {
@@ -160,7 +182,7 @@ function hasTemplateParameter(node: SyntaxNode, typeNames: ReadonlySet<string>):
   if (doc?.type !== 'comment' || !doc.text.startsWith('/**') || !doc.text.includes('@template')) {
     return false;
   }
-  const text = joinJsDocLines(doc.text);
+  const text = joinJsDocLines(jsDocTagText(doc.text));
   for (const [, params] of text.matchAll(TEMPLATE_PARAMETERS)) {
     if (splitCommaList(params).some((name) => typeNames.has(name))) return true;
   }

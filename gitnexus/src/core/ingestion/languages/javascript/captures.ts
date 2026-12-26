@@ -85,7 +85,12 @@ import {
   isArrayElementIndex,
   numericLiteralValue,
 } from '../typescript/identifiers.js';
-import { jsDocArrayTypeCaptures, jsDocImportNames, jsDocTypeShadows } from './jsdoc-arrays.js';
+import {
+  jsDocArrayTypeCaptures,
+  jsDocImportNames,
+  jsDocTagText,
+  jsDocTypeShadows,
+} from './jsdoc-arrays.js';
 import { captureIteration } from '../typescript/iteration.js';
 import { callableFlowName, unboundCallableName } from '../typescript/unbound-callables.js';
 import { isArrayMethodCallbackArrow } from '../typescript/array-callback.js';
@@ -1069,24 +1074,6 @@ function captureJsDocCallCast(grouped: Record<string, Capture>, nodes: Record<st
     );
   }
   return true;
-}
-
-// A backtick hides tags until the end of the line. Fenced code can span
-// multiple lines. Replace just the tag marker to preserve original offsets.
-function jsDocTagText(text: string): string {
-  if (!text.includes('`') || !text.includes('@')) return text;
-  let inline = false;
-  let fenced = false;
-  return text.replace(/`+|@|[\r\n\u2028\u2029]/gu, (token) => {
-    if (token === '@') return inline || fenced ? ' ' : token;
-    if (!token.startsWith('`')) inline = false;
-    else {
-      // The compiler toggles inline state once per tick, even inside a run.
-      if (token.length >= 3) fenced = !fenced;
-      if (token.length % 2 !== 0) inline = !inline;
-    }
-    return token;
-  });
 }
 
 function precedingJsDoc(node: SyntaxNode): string | undefined {

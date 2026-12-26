@@ -328,12 +328,19 @@ export async function planGraphRename(
   const resolutionConfig = await refresh();
   const resolution = renameResolutionVersion(resolutionConfig, refresh);
   const before = resolveSources(files, graphNodes, resolver, resolutionConfig);
-  // Two declarations can swap receiver sides in place. Verify the exact
-  // source the provider used to restore a missing static/instance flag.
+  // An unchanged owner and arity can move from the static to the instance
+  // side. Verify restored positions when a snapshot is available. A restored
+  // receiver side always requires the snapshot, even for offline callers.
+  const restored = provider.graphMember && before.graph.getNode(targetNode.id)?.properties;
+  const restoredSide =
+    targetNode.properties.isStatic === undefined && restored?.isStatic !== undefined;
+  const restoredColumn =
+    options.matchesIndexedSource &&
+    !('startColumn' in targetNode.properties) &&
+    restored &&
+    'startColumn' in restored;
   if (
-    provider.graphMember &&
-    targetNode.properties.isStatic === undefined &&
-    before.graph.getNode(targetNode.id)?.properties.isStatic !== undefined &&
+    (restoredSide || restoredColumn) &&
     !(await options.matchesIndexedSource?.(symbol.filePath, targetContent))
   ) {
     throw new RenameFailure('stale_graph', 'The indexed member needs a fresh source snapshot.');

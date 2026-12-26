@@ -489,7 +489,7 @@ async function buildNodeRepoContext(args: {
         if (!tree) return;
         // The context outlives this file; the clone copies the strings sliced
         // from its source, so they do not keep the whole source alive.
-        byFile.set(normalizeRel(rel), structuredClone(extractJsModuleFacts(tree)));
+        byFile.set(normalizeRel(rel), structuredClone(extractJsModuleFacts(tree, rel)));
       } catch {
         // One malformed file must never abort the pre-pass — it simply stays
         // unresolved, exactly as it is without this pass at all.

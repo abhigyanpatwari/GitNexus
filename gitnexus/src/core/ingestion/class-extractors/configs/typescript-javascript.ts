@@ -263,9 +263,16 @@ export function namespaceCallableName(node: SyntaxNode, name: string): string | 
   if (parent?.type !== 'statement_block') return;
   const owner = parent.parent?.type;
   if (owner !== 'internal_module' && owner !== 'module') return;
-  const qualified = ownerExtractor.qualifyScopeName?.(node, name);
-  // Implementations can repeat privately across declarations of the same namespace.
-  if (!qualified || exported || node.type === 'function_signature') return qualified;
+  const fullName = ownerExtractor.qualifyScopeName?.(node, name);
+  if (!fullName) return;
+  // The worker already prefixes a module owner. Keep nested namespace
+  // segments in the callable's own name.
+  const moduleName = parent.closest('module')?.childForFieldName('name')?.text;
+  const qualified =
+    moduleName && fullName.startsWith(moduleName + '.')
+      ? fullName.slice(moduleName.length + 1)
+      : fullName;
+  if (exported || namespacePublications(parent).implicit) return qualified;
   return positionQualifiedCallableName(qualified, parent.startPosition);
 }
 

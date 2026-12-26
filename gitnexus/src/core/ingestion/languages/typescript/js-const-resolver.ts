@@ -36,6 +36,8 @@
 
 import type Parser from 'tree-sitter';
 import { isSymbolShadowed, templatePieceText } from './identifiers.js';
+import { isCommonJsModule, isExportsObject } from './cjs-export-assignment.js';
+import { commonJsExportValues, isStoredIdentifier } from './cjs-module-exports.js';
 import { isDataModuleRequest, typeOnlyModuleElement } from './import-decomposer.js';
 import { recoverJsTsSyntax } from './syntax-recovery.js';
 import { decodeIdentifierEscapes, decodeStringLiteral } from '../../utils/ecmascript-literals.js';
@@ -678,23 +680,49 @@ function recordBinding(
   if (operands !== null) exprs.set(name, operands);
 }
 
+/** A CommonJS object captures the value at the store. Only publish
+ * initialized, immutable strings with a proven local binding. */
+function recordCommonJsExports(
+  root: Parser.SyntaxNode,
+  store: Parser.SyntaxNode,
+  constants: ReadonlyMap<string, number>,
+  exports: Map<string, string>,
+) {
+  if (isSymbolShadowed(store, 'module') || isSymbolShadowed(store, 'exports')) return;
+  for (const [key, value] of commonJsExportValues(root)) {
+    // The default import denotes the exported object itself.
+    if (key === 'default') continue;
+    if (!isStoredIdentifier(value)) continue;
+    const at = constants.get(value.text);
+    if (at !== undefined && at <= value.startIndex) exports.set(key, value.text);
+  }
+}
+
 /** Record every `variable_declarator` in a declaration node. */
 function recordDeclaration(
   decl: Parser.SyntaxNode,
-  literals: Map<string, string>,
-  exprs: Map<string, readonly Operand[]>,
-  clients: Set<string>,
-  imports: ReadonlyMap<string, { module: string; originalName: string }>,
-  axiosShadowed: boolean,
-  exports: Map<string, string> | null,
+  facts: JsModuleFacts,
+  exported: boolean,
+  constants?: Map<string, number>,
 ): void {
+  const {
+    clients,
+    axiosShadowed,
+    constants: { imports, exprs, literals },
+  } = facts;
   for (const declarator of decl.namedChildren) {
     if (declarator.type !== 'variable_declarator') continue;
     const nameNode = declarator.childForFieldName('name');
     const valueNode = declarator.childForFieldName('value');
     if (!nameNode || nameNode.type !== 'identifier' || !valueNode) continue;
     recordBinding(nameNode.text, valueNode, literals, exprs, clients, imports, axiosShadowed);
-    exports?.set(nameNode.text, nameNode.text);
+    if (exported) facts.exports.set(nameNode.text, nameNode.text);
+    if (
+      constants &&
+      literals.has(nameNode.text) &&
+      decl.childForFieldName('kind')?.type === 'const'
+    )
+      constants.set(nameNode.text, declarator.endIndex);
   }
 }
 
@@ -738,31 +766,36 @@ function recordImportStatement(
   return shadowsAxios;
 }
 
-/**
- * Extract one file's {@link JsModuleFacts} from its parsed tree.
- *
- * Only TOP-LEVEL declarations are collected. A route table or an API client
- * defined inside a function body is not a module constant, and treating it as
- * one would let an unrelated same-named local shadow the real export.
- */
-export function extractJsModuleFacts(tree: Parser.Tree): JsModuleFacts {
-  // The HTTP pre-pass can supply the raw tree. Recover contextual type
-  // names with the same grammar and source as normal ingestion.
-  let root = tree.rootNode;
-  if (root.hasError) {
-    const source = (tree as Parser.Tree & { input?: unknown }).input;
-    if (typeof source === 'string' && (source.includes('type') || source.includes('with')))
-      root = recoverJsTsSyntax(tree, source).rootNode;
-  }
-  const statements = root.namedChildren;
-  const literals = new Map<string, string>();
-  const exprs = new Map<string, readonly Operand[]>();
-  const imports = new Map<string, { module: string; originalName: string }>();
-  const exports = new Map<string, string>();
-  let defaultExpression: string | undefined;
-  const starExports: string[] = [];
-  const clients = new Set<string>();
+function commonJsStore(statement: Parser.SyntaxNode) {
+  if (statement.type !== 'expression_statement') return;
+  const expression = statement.firstNamedChild;
+  if (expression?.type !== 'assignment_expression') return;
+  const target = expression.childForFieldName('left');
+  if (isExportsObject(target) || isExportsObject(target?.childForFieldName('object') ?? null))
+    return statement;
+}
 
+function recordRequireBindings(
+  decl: Parser.SyntaxNode,
+  imports: ModuleConstants['imports'],
+  requireIsShadowed: () => boolean,
+) {
+  let axiosShadowed = false;
+  for (const declarator of decl.namedChildren) {
+    if (declarator.type !== 'variable_declarator') continue;
+    const name = declarator.childForFieldName('name');
+    if (name?.type !== 'identifier') continue;
+    const value = declarator.childForFieldName('value');
+    let required = value ? requireSpecifierOf(value) : null;
+    if (required !== null && requireIsShadowed()) required = null;
+    if (required !== null) imports.set(name.text, { module: required, originalName: 'default' });
+    if (name.text === 'axios' && required !== 'axios') axiosShadowed = true;
+  }
+  return axiosShadowed;
+}
+
+function moduleImports(statements: readonly Parser.SyntaxNode[]) {
+  const imports: ModuleConstants['imports'] = new Map();
   // Imports first. ES module bindings are hoisted — `const c = ax.create(…)`
   // above `import ax from 'axios'` is legal and binds the same `ax` — but
   // `bindsAxiosClient` consults `imports` as each declaration is recorded, so
@@ -777,118 +810,130 @@ export function extractJsModuleFacts(tree: Parser.Tree): JsModuleFacts {
   // All candidates here are module-level initializers. Check their shared
   // binding once, including imports or hoisted declarations that appear later.
   let requireShadowed: boolean | undefined;
+  const requireIsShadowed = () => (requireShadowed ??= isSymbolShadowed(statements[0], 'require'));
+  let store: Parser.SyntaxNode | undefined;
   for (const stmt of statements) {
+    store ??= commonJsStore(stmt);
     if (stmt.type === 'import_statement') {
       if (recordImportStatement(stmt, imports)) axiosShadowed = true;
       continue;
     }
     const decl = stmt.type === 'export_statement' ? stmt.childForFieldName('declaration') : stmt;
-    if (
-      decl === null ||
-      (decl.type !== 'lexical_declaration' && decl.type !== 'variable_declaration')
-    ) {
-      continue;
-    }
-    for (const declarator of decl.namedChildren) {
-      if (declarator.type !== 'variable_declarator') continue;
-      const nameNode = declarator.childForFieldName('name');
-      const valueNode = declarator.childForFieldName('value');
-      if (!nameNode || nameNode.type !== 'identifier') continue;
-      let required = valueNode === null ? null : requireSpecifierOf(valueNode);
-      if (required !== null) {
-        requireShadowed ??= isSymbolShadowed(declarator, 'require');
-        if (requireShadowed) required = null;
-        else imports.set(nameNode.text, { module: required, originalName: 'default' });
-      }
-      if (nameNode.text === 'axios' && required !== 'axios') axiosShadowed = true;
-    }
+    if (decl?.type !== 'lexical_declaration' && decl?.type !== 'variable_declaration') continue;
+    if (recordRequireBindings(decl, imports, requireIsShadowed)) axiosShadowed = true;
   }
+  return { imports, axiosShadowed, store };
+}
 
-  for (const stmt of statements) {
-    if (stmt.type === 'lexical_declaration' || stmt.type === 'variable_declaration') {
-      recordDeclaration(stmt, literals, exprs, clients, imports, axiosShadowed, null);
-      continue;
-    }
-
-    if (stmt.type === 'import_statement') continue; // hoisted above
-
-    if (stmt.type !== 'export_statement') continue;
-
-    const source = stmt.childForFieldName('source');
-    const reexportFrom = source ? literalStringOf(source) : null;
-    const declaration = stmt.childForFieldName('declaration');
-    const value = stmt.childForFieldName('value');
-
-    // `export const X = …` / `export default <expr>`
-    if (declaration) {
-      if (
-        declaration.type === 'lexical_declaration' ||
-        declaration.type === 'variable_declaration'
-      ) {
-        recordDeclaration(declaration, literals, exprs, clients, imports, axiosShadowed, exports);
-      }
-      continue;
-    }
-
-    if (value) {
-      // The default expression owns a separate binding even when its
-      // value is an imported name. Dereference it only after ResolveExport.
-      const expression = unwrapTsExpression(value);
-      if (expression.type === 'identifier') defaultExpression = expression.text;
-      else
-        recordBinding(DEFAULT_LOCAL, expression, literals, exprs, clients, imports, axiosShadowed);
-      exports.set('default', DEFAULT_LOCAL);
-      continue;
-    }
-
-    if (typeOnlyModuleElement(stmt)) continue;
-    // Reserve explicit data exports against wildcard names without importing
-    // constants from the underlying JavaScript source.
-    const data = isDataModuleRequest(stmt);
-
-    // `export * from './m'` / `export * as NS from './m'`. Neither has an
-    // export_clause. A re-export introduces no local binding. Keep its
-    // forwarding key distinct from any same-named private declaration.
-    if (reexportFrom !== null && !stmt.namedChildren.some((c) => c.type === 'export_clause')) {
-      const namespaceAlias = stmt.namedChildren.find((c) => c.type === 'namespace_export');
-      const alias = namespaceAlias?.namedChild(0)?.text;
-      if (alias !== undefined) {
-        if (!data) imports.set('*' + alias, { module: reexportFrom, originalName: '*' });
-        exports.set(alias, '*' + alias);
-      } else if (!data) {
-        starExports.push(reexportFrom);
-      }
-      continue;
-    }
-
-    // `export { a, b as c }` and `export { a } from './m'`
-    for (const clause of stmt.namedChildren) {
-      if (clause.type !== 'export_clause') continue;
-      for (const spec of clause.namedChildren) {
-        if (spec.type !== 'export_specifier' || typeOnlyModuleElement(spec)) continue;
-        const nameNode = spec.childForFieldName('name');
-        const aliasNode = spec.childForFieldName('alias');
-        if (!nameNode) continue;
-        const exported = (aliasNode ?? nameNode).text;
-        if (reexportFrom !== null) {
-          if (!data)
-            imports.set('*' + exported, { module: reexportFrom, originalName: nameNode.text });
-          exports.set(exported, '*' + exported);
-        } else {
-          exports.set(exported, nameNode.text);
-        }
-      }
-    }
-  }
-
-  return {
-    constants: { literals, exprs, imports },
+function recordNamedExports(stmt: Parser.SyntaxNode, facts: JsModuleFacts) {
+  if (typeOnlyModuleElement(stmt)) return;
+  const {
     exports,
-    defaultExpression,
     starExports,
+    constants: { imports },
+  } = facts;
+  const source = stmt.childForFieldName('source');
+  const reexportFrom = source ? literalStringOf(source) : null;
+  // Reserve explicit data exports against wildcard names without importing
+  // constants from the underlying JavaScript source.
+  const data = isDataModuleRequest(stmt);
+  const clause = stmt.namedChildren.find((c) => c.type === 'export_clause');
+  if (clause) return recordExportClause(clause, facts, reexportFrom, data);
+  if (reexportFrom === null) return;
+  // An indirect export has no local binding. Keep the forwarding key
+  // distinct from any same-named private declaration.
+  const namespace = stmt.namedChildren.find((c) => c.type === 'namespace_export');
+  const alias = namespace?.namedChild(0)?.text;
+  if (alias !== undefined) {
+    if (!data) imports.set('*' + alias, { module: reexportFrom, originalName: '*' });
+    exports.set(alias, '*' + alias);
+  } else if (!data) starExports.push(reexportFrom);
+}
+
+function recordExportClause(
+  clause: Parser.SyntaxNode,
+  { exports, constants: { imports } }: JsModuleFacts,
+  reexportFrom: string | null,
+  data: boolean,
+) {
+  for (const spec of clause.namedChildren) {
+    if (spec.type !== 'export_specifier' || typeOnlyModuleElement(spec)) continue;
+    const name = spec.childForFieldName('name');
+    if (!name) continue;
+    const exported = (spec.childForFieldName('alias') ?? name).text;
+    if (reexportFrom === null) exports.set(exported, name.text);
+    else {
+      if (!data) imports.set('*' + exported, { module: reexportFrom, originalName: name.text });
+      exports.set(exported, '*' + exported);
+    }
+  }
+}
+
+function recordModuleExport(stmt: Parser.SyntaxNode, facts: JsModuleFacts) {
+  const {
+    exports,
+    clients,
+    axiosShadowed,
+    constants: { imports, exprs, literals },
+  } = facts;
+  const declaration = stmt.childForFieldName('declaration');
+  if (declaration) {
+    if (declaration.type === 'lexical_declaration' || declaration.type === 'variable_declaration')
+      recordDeclaration(declaration, facts, true);
+    return;
+  }
+  const value = stmt.childForFieldName('value');
+  if (!value) {
+    recordNamedExports(stmt, facts);
+    return;
+  }
+  // A default expression owns a separate binding. Dereference an imported
+  // identifier only after ResolveExport.
+  const expression = unwrapTsExpression(value);
+  exports.set('default', DEFAULT_LOCAL);
+  if (expression.type === 'identifier') return expression.text;
+  recordBinding(DEFAULT_LOCAL, expression, literals, exprs, clients, imports, axiosShadowed);
+}
+
+/**
+ * Extract one file's {@link JsModuleFacts} from its parsed tree.
+ *
+ * Only TOP-LEVEL declarations are collected. A route table or an API client
+ * defined inside a function body is not a module constant, and treating it as
+ * one would let an unrelated same-named local shadow the real export.
+ */
+export function extractJsModuleFacts(tree: Parser.Tree, filePath?: string): JsModuleFacts {
+  // The HTTP pre-pass can supply the raw tree. Recover contextual type
+  // names with the same grammar and source as normal ingestion.
+  let root = tree.rootNode;
+  if (root.hasError) {
+    const source = (tree as Parser.Tree & { input?: unknown }).input;
+    if (typeof source === 'string' && (source.includes('type') || source.includes('with')))
+      root = recoverJsTsSyntax(tree, source).rootNode;
+  }
+  const statements = root.namedChildren;
+  const { imports, axiosShadowed, store } = moduleImports(statements);
+  const literals = new Map<string, string>();
+  const exprs = new Map<string, readonly Operand[]>();
+  const clients = new Set<string>();
+  const facts = {
+    constants: { literals, exprs, imports },
+    exports: new Map<string, string>(),
+    defaultExpression: undefined as string | undefined,
+    starExports: [],
     clients,
     axiosShadowed,
   };
+  const constants = store ? new Map<string, number>() : undefined;
+  for (const stmt of statements) {
+    if (stmt.type === 'lexical_declaration' || stmt.type === 'variable_declaration')
+      recordDeclaration(stmt, facts, false, constants);
+    else if (stmt.type === 'export_statement')
+      facts.defaultExpression = recordModuleExport(stmt, facts) ?? facts.defaultExpression;
+  }
+  if (constants?.size && store && isCommonJsModule(root, filePath))
+    recordCommonJsExports(root, store, constants, facts.exports);
+  return facts;
 }
 
 /**

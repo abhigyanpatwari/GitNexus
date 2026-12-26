@@ -33,7 +33,13 @@ import {
   isExportsObject,
 } from './cjs-export-assignment.js';
 import { decodeStringLiteral } from '../../utils/ecmascript-literals.js';
-import { canonicalTypeScriptName, literalMethodName, numericLiteralValue } from './identifiers.js';
+import {
+  canonicalTypeScriptName,
+  isSymbolShadowed,
+  isValueIdentifier,
+  literalMethodName,
+  numericLiteralValue,
+} from './identifiers.js';
 import { literalBindings } from './callable-aliases.js';
 import { isClassField } from './callable-fields.js';
 import type { LocalImportFacts } from './local-loaders.js';
@@ -712,6 +718,12 @@ function publishCjsCallable(capture: CaptureMatch, slots: ReadonlyMap<string, Sy
 }
 
 type ObjectStore = { owner: Capture; key: string; value: SyntaxNode };
+
+export function isStoredIdentifier(
+  value: SyntaxNode | null | undefined,
+): value is SyntaxNode & { type: 'identifier' | 'shorthand_property_identifier' } {
+  return value?.type === 'identifier' || value?.type === 'shorthand_property_identifier';
+}
 type ObjectPublication = { names: string[]; at: number };
 
 /** An object literal installs the value read at each field. A replaced or
@@ -792,15 +804,58 @@ function invalidateCommonJsCalls(
   }
 }
 
-/** Classes and functions share the same live CommonJS object. Class
- * expressions keep their inner name private, anchored at its original range. */
-function publishCjsClassExpressions(
-  tree: NamedTree,
-  out: CaptureMatch[],
+/** Strict equality (for example require.main === module) cannot pass
+ * the wrapper to user code or change its properties. */
+function identityComparison(node: SyntaxNode): boolean {
+  const use = outerParenthesizedExpression(node).parent;
+  if (use?.type !== 'binary_expression') return false;
+  const op = use.childForFieldName('operator')?.type;
+  return op === '===' || op === '!==';
+}
+
+/** Node's named-import scan stops at the first unsupported object member.
+ * CommonJS callers can still read the entire object through require(). */
+function namedExportField(field: SyntaxNode) {
+  // The host scans unescaped identifiers and decodes quoted string keys.
+  if (field.type === 'shorthand_property_identifier') return !field.text.includes('\\');
+  if (field.type !== 'pair') return false;
+  const key = field.childForFieldName('key');
+  if (key?.type !== 'string' && (key?.type !== 'property_identifier' || key.text.includes('\\')))
+    return false;
+  const value = field.childForFieldName('value');
+  if (isValueIdentifier(value)) return !value.text.includes('\\');
+  return value?.type === 'true' || value?.type === 'false' || value?.type === 'null';
+}
+
+function* namedExportFields(fields: ReadonlyMap<string, SyntaxNode>) {
+  for (const entry of fields) {
+    const field = entry[1];
+    if (!namedExportField(field)) return;
+    yield entry;
+    // A comment after a pair's value ends Node's scan after that key.
+    if (field.type === 'pair' && field.nextSibling?.type === 'comment') return;
+  }
+}
+
+function namedExportTarget(owner: SyntaxNode, member: SyntaxNode | null) {
+  if (owner.type === 'subscript_expression' || owner.text.includes('\\')) return false;
+  if (member?.childForFieldName('property')?.text.includes('\\')) return false;
+  if (member?.type === 'assignment_expression')
+    return member.childForFieldName('right')?.type === 'object';
+  return (
+    member?.type !== 'subscript_expression' || member.childForFieldName('index')?.type === 'string'
+  );
+}
+
+/** Follow explicit stores and replacements until the wrapper escapes.
+ * The graph pass also records references and snapshots for immediate calls. */
+function commonJsStores(
+  tree: Pick<NamedTree, 'root' | 'nodes'>,
   aliases: ReadonlySet<string>,
-  facts: LocalImportFacts,
+  facts?: LocalImportFacts,
 ) {
-  const { writtenModuleBindings: written, commonJsCalls: calls } = facts;
+  const written = facts?.writtenModuleBindings;
+  const calls = facts?.commonJsCalls;
   // Keep the current value until every immediate call has been visited.
   // A deferred write can execute on either side of an object replacement,
   // so it blocks its key throughout.
@@ -831,11 +886,11 @@ function publishCjsClassExpressions(
       slots = new Map();
     } else slots.clear();
     duplicates?.clear();
-    const marker = syntheticCapture('@reference.property-owner', owner, '');
-    for (const [key, field] of fields) {
+    const marker = facts && syntheticCapture('@reference.property-owner', owner, '');
+    for (const [key, field] of facts ? fields : namedExportFields(fields)) {
       const stored = ungroup(field.childForFieldName('value') ?? field);
       slots.set(key, stored);
-      if (stored?.type === 'identifier' || stored?.type === 'shorthand_property_identifier') {
+      if (marker && isStoredIdentifier(stored)) {
         objectStores ??= new Map();
         objectStores.set(sourceRangeKey(nodeToCapture('@reference.value-ref', stored).range), {
           owner: marker,
@@ -876,7 +931,7 @@ function publishCjsClassExpressions(
     const value = storedCommonJsMember(owner, key);
     if (!value || value.endIndex > member.startIndex) return true;
     const range = syntheticCapture('@reference.value-ref', value, '').range;
-    if (value.type === 'identifier' || value.type === 'shorthand_property_identifier') {
+    if (isStoredIdentifier(value)) {
       const local = canonicalTypeScriptName(value.text);
       if ((written?.get(local) ?? Infinity) > value.startIndex) calls[site] = { key, range, local };
     } else if (
@@ -907,6 +962,7 @@ function publishCjsClassExpressions(
   function observe(owner: SyntaxNode | null) {
     if (!owner || !isExportsObject(owner)) return false;
     const member = owner.parent;
+    if (!facts && !namedExportTarget(owner, member)) return false;
     if (member?.type === 'assignment_expression') return replace(owner, directValue(owner));
     if (!member || member.childForFieldName('object')?.id !== owner.id) return false;
     if ((calls && snapshot(owner, member)) || isCjsPropertyRead(member)) return true;
@@ -945,13 +1001,7 @@ function publishCjsClassExpressions(
         return node.parent?.type !== 'call_expression';
       case 'module':
       case 'exports':
-        // A parameter shadows the wrapper locally. A default value can leak it.
-        if (
-          node.parent?.type === 'formal_parameters' ||
-          (node.parent?.type === 'required_parameter' &&
-            node.parent.childForFieldName('pattern')?.id === node.id)
-        )
-          return true;
+        if (isSymbolShadowed(node, spelling, tree.root) || identityComparison(node)) return true;
         return observe(spelling === 'module' ? node.parent : node);
       case 'this':
       case 'arguments':
@@ -973,6 +1023,32 @@ function publishCjsClassExpressions(
   for (const [alias, key] of reads) if (unsafe.has(alias)) blocked.add(key);
   invalidateCommonJsCalls(calls, complete, blocked);
   for (const key of blocked) slots.delete(key);
+  return { slots, unsafe, objectStores, detached };
+}
+
+/** Only read wrapper references for the HTTP pre-pass. It has no capture
+ * index, and needs no lexical tree, property-owner markers or call sites. */
+export function commonJsExportValues(root: SyntaxNode) {
+  const nodes = root.descendantsOfType([
+    'identifier',
+    'type_identifier',
+    'shorthand_property_identifier',
+    'shorthand_property_identifier_pattern',
+    'this',
+  ]);
+  return commonJsStores({ root, nodes }, new Set()).slots;
+}
+
+/** Classes and functions share the same live CommonJS object. Class
+ * expressions keep their inner name private, anchored at its original range. */
+function publishCjsClassExpressions(
+  tree: NamedTree,
+  out: CaptureMatch[],
+  aliases: ReadonlySet<string>,
+  facts: LocalImportFacts,
+) {
+  const { writtenModuleBindings: written } = facts;
+  const { slots, unsafe, objectStores, detached } = commonJsStores(tree, aliases, facts);
   const expressions = new Map<string, string>();
   for (const [key, value] of slots) {
     const name = value?.type === 'class' && value.childForFieldName('name');
@@ -1010,7 +1086,7 @@ function publishCjsClassExpressions(
     if (
       !key &&
       !unsafe.has(local) &&
-      (value?.type === 'identifier' || value?.type === 'shorthand_property_identifier') &&
+      isStoredIdentifier(value) &&
       canonicalTypeScriptName(value.text) === local
     )
       return;

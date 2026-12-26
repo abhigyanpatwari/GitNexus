@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   jsDocImportBindings,
+  jsDocImportNames,
   joinJsDocLines,
   splitCommaList,
 } from '../../../../src/core/ingestion/languages/javascript/jsdoc-arrays.js';
@@ -10,6 +11,17 @@ import {
  * runs of whitespace. Each row is what the expression they replace returned.
  */
 describe('JSDoc text helpers', () => {
+  it('keeps real import names after inline and fenced examples', () => {
+    const text = [
+      '/** Example `@import { Wrong } from "x"`',
+      ' * ```js',
+      ' * @import { Wrong as Other } from "x"',
+      ' * ```',
+      ' * @import { Item as Local, User } from "x"',
+      ' */',
+    ].join('\n');
+    expect([...jsDocImportNames(text)]).toEqual(['Local', 'User']);
+  });
   it.each([
     ["@import { Array } from 'x'", ['{ Array }']],
     ['@import {X as Array}   from "y"', ['{X as Array}']],

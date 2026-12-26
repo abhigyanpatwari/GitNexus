@@ -302,7 +302,9 @@
           "cases": [
             "keeps CommonJS class expressions on their assigned properties in .js",
             "keeps CommonJS class expressions on their assigned properties in .ts",
-            "keeps unassigned local classes private while retaining real CommonJS stores"
+            "keeps unassigned local classes private while retaining real CommonJS stores",
+            "preserves an exported object through a CommonJS entry point check",
+            "distinguishes a shadowing parameter from writes and escapes of CommonJS exports"
           ]
         },
         {

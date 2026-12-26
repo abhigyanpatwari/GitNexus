@@ -49,6 +49,13 @@ changed. The graphs and exact call targets are unchanged because the benchmark
 calls only `value.save()`. The [tuple regression](../../tools/compiler-conformance/typescript/test/resolution/tuple-bindings.test.ts)
 also calls `key.save()` and checks both owners after cache replay.
 
+The `afterWrite` guard records the source range of `repo = new Value()` in
+the scope's `callableWrites`. Comparing `c14d809a4` with `cb34f41ba` found
+16, 64 and 256 changed captures, one per assignment. All 97,668 captures
+kept their order. Only the three capture fingerprints changed in this
+comparison. The workload, graph and target fingerprints and the resolved
+edge counts remain identical.
+
 Five measured capture samples use pre-parsed ASTs. Three measured cold
 pipeline samples include worker parsing and resolution through in-memory
 graph construction. The harness rotates shape order and takes the median.

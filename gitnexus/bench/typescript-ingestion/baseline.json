@@ -14,7 +14,7 @@
       },
       "tupleBindings": 128,
       "narrowingBindings": 80,
-      "captureFingerprint": "ee0ff1415011d366badedfb99b16d1ea2d04be240f65dd6ae5533eb9df7f59ea",
+      "captureFingerprint": "7db0bfadf157710155c5f7ac08a810d8882e29a941332882ab9b5f952ee5e1dc",
       "graphFingerprint": "fbcec1dee34004a73bbe7f7b27081fc13cedb78ad82a219efda70b557d4e3242",
       "targetFingerprint": "c9795ae91439a1a38494a43557e9a594dfa37e2b0649d71f9f695f94c48c7100",
       "resolvedEdges": 512
@@ -32,7 +32,7 @@
       },
       "tupleBindings": 512,
       "narrowingBindings": 320,
-      "captureFingerprint": "f244113d3d5b90d42aba6b57d9c61bc2eb1fe1fe92af84401dd97e9b432be58a",
+      "captureFingerprint": "50b692ced5ec1286ee75522128dcfd401590f77045bd40efa6ce30929b5dd62a",
       "graphFingerprint": "41266491fd29cd7bf2d80e8ef2232671687594f1a3b9ae43e89bdde590c07899",
       "targetFingerprint": "17300ea23d2c5c66e3a9f002538603e4387b3a8565382294f4bcadac16ccd549",
       "resolvedEdges": 2048
@@ -50,7 +50,7 @@
       },
       "tupleBindings": 2048,
       "narrowingBindings": 1280,
-      "captureFingerprint": "4c49838474c058c50908cb26cac788873123c21dbc3f1acacb8453f2bec24981",
+      "captureFingerprint": "2333382a90cf9c67798649dce346ead477914dde42967a8850e543eb3d597c97",
       "graphFingerprint": "e72a2f9697fc97d2f33fa70ca5a87246b80e59fcfa81c67e6b4db244b571a63e",
       "targetFingerprint": "63d991fa7f411c86ece76ccd501bd86ebbec558a38909025d52e8cfa3fbd2b48",
       "resolvedEdges": 8192

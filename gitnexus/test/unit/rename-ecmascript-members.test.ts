@@ -55,7 +55,7 @@ async function memberFixture(filePath: string, source: string, format: 'memory' 
       },
       indexed,
     );
-  return { file, members, preview };
+  return { file, members, nodes, preview };
 }
 
 describe.each(['app.ts', 'app.js'])('rename same-name members of %s', (filePath) => {
@@ -125,6 +125,57 @@ holder.invoke();
     }
   });
 
+  it('rejects a restored column when the indexed receiver has changed sides', async () => {
+    const text = `class Other { run() {} } class Holder { static run() {} }
+function outer() { function run() {} run() }`;
+    const { file, members, preview } = await memberFixture(filePath, text, 'storage');
+    const target = members.find((member) => member.id === 'Method:' + filePath + ':Holder.run#0');
+    expect(target).toBeDefined();
+    expect((await preview(target)).edits.map(({ start }) => start)).toEqual([
+      text.indexOf('run', text.indexOf('static')),
+    ]);
+    const parameter = filePath === 'app.ts' ? 'x: number' : 'x';
+    await fs.writeFile(
+      file,
+      text.replace('static run()', 'run() {} static run(' + parameter + ')'),
+    );
+    await expect(preview(target)).rejects.toMatchObject({ code: 'stale_graph' });
+  });
+
+  it.each(['run() {}', 'run = () => 1;'])(
+    'restores the static receiver of a plain ID for %s',
+    async (member) => {
+      const text = `class Other { static run() {} run() {} } class Holder { static ${member} } Holder.run();`;
+      const { file, members, preview } = await memberFixture(filePath, text, 'storage');
+      const target = members.find((node) =>
+        node.id.startsWith('Method:' + filePath + ':Holder.run'),
+      );
+      expect(target).toBeDefined();
+      const plan = await preview(target);
+      expect(plan.edits.map(({ start }) => start).sort((a, b) => a - b)).toEqual([
+        text.indexOf('run', text.indexOf('Holder')),
+        text.lastIndexOf('run'),
+      ]);
+      await expect(preview(target, 'missing')).rejects.toMatchObject({ code: 'stale_graph' });
+      await fs.writeFile(file, text.replace('Holder { static ', 'Holder {        '));
+      await expect(preview(target)).rejects.toMatchObject({ code: 'stale_graph' });
+    },
+  );
+
+  it('recovers a callable field without an arity suffix beside same-line methods', async () => {
+    const text = `class Other { static run() {} run() {} } class Holder { run = () => {} }
+const holder = new Holder();
+holder.run();`;
+    const { members, preview } = await memberFixture(filePath, text, 'storage');
+    const target = members.find((member) => member.id === 'Method:' + filePath + ':Holder.run');
+    expect(target).toBeDefined();
+    const plan = await preview(target);
+    expect(plan.edits.map(({ start }) => start).sort((a, b) => a - b)).toEqual([
+      text.indexOf('run ='),
+      text.lastIndexOf('run'),
+    ]);
+  });
+
   it('uses an unambiguous class owner beside a same-line local or member', async () => {
     const text = `class Other { static run() {} run() {} } class Holder { run() {} }
 function outer() { function run() {} run(); }
@@ -142,4 +193,31 @@ holder.run();
       text.lastIndexOf('run'),
     ]);
   });
+});
+
+it('keeps same-line type alias previews within their declaring functions', async () => {
+  const left =
+    'export function left() { type Flag = {x: number}; const a: Flag = {x:1}; return a; }';
+  const right =
+    'export function right() { type Flag = {y: string}; const b: Flag = {y:""}; return b; }';
+  const text = left + ' ' + right;
+  const { file, nodes, preview } = await memberFixture('app.ts', text, 'storage');
+  const aliases = nodes.filter(
+    (node) => node.label === 'TypeAlias' && node.properties.name === 'Flag',
+  );
+  expect(aliases).toHaveLength(2);
+  for (const fragment of [left, right]) {
+    const start = text.indexOf(fragment);
+    const id = 'TypeAlias:app.ts:Flag@0:' + (start + fragment.indexOf('type Flag'));
+    const target = aliases.find((alias) => alias.id === id);
+    expect(target).toBeDefined();
+    const plan = await preview(target);
+    expect(plan.edits.map(({ start }) => start).sort((a, b) => a - b)).toEqual([
+      start + fragment.indexOf('Flag'),
+      start + fragment.lastIndexOf('Flag'),
+    ]);
+  }
+  await fs.writeFile(file, ' ' + text);
+  for (const target of aliases)
+    await expect(preview(target)).rejects.toMatchObject({ code: 'stale_graph' });
 });

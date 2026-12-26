@@ -4,9 +4,13 @@
 
 Run `gitnexus analyze --force` after upgrading. Refresh saved IDs for static
 and instance members with the same spelling, declarations shadowed in nested
-scopes, and private members of reopened TypeScript namespaces. Some previously
-shared IDs now identify distinct declarations. A change to an owner's ID also
-changes the IDs of its members.
+scopes, private members of reopened TypeScript namespaces and exported
+namespace functions. Some previously shared IDs now identify distinct
+declarations. A change to an owner's ID also changes the IDs of its members.
+
+Even a single exported namespace function now includes its owner. For
+`namespace Foo { export function f() {} }` in `app.ts`, replace
+`Function:app.ts:f` with `Function:app.ts:Foo.f`.
 
 For example, with `  static saved = 1; saved = 2;` on the second line of class
 `Holder` in `app.ts`, the old `Property:app.ts:Holder.saved` becomes
