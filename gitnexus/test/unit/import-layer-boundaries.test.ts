@@ -66,6 +66,14 @@ describe('import layer boundaries in gitnexus/src', () => {
 });
 
 describe('findLayerViolations', () => {
+  it('orders paths consistently across locales, including multiple targets per file', () => {
+    const first = edge('core/Z.ts', 'cli/A.ts');
+    const second = edge('core/Z.ts', 'cli/b.ts');
+    const third = edge('core/a.ts', 'cli/b.ts');
+    const sorted = findLayerViolations([third, first, second], LOWER_LAYER, UPPER_LAYERS);
+    expect(sorted).toEqual([first, second, third]);
+  });
+
   it('reports only the first hop into an upper layer, including type-only and deferred edges', () => {
     const direct = edge('core/a.ts', 'mcp/b.ts');
     const indirect = edge('utils/u.ts', 'server/s.ts', 'type-only');
@@ -128,10 +136,19 @@ describe('importsOfFile', () => {
     ["import { T } from './b.js'; type A = T; export { T };", 'static'],
     ["void import('./b.js');", 'deferred'],
     ["await Promise.all([import('./b.js')]);", 'static'],
+    ["await (import('./b.js'));", 'static'],
     ["async function f() { await import('./b.js'); }", 'deferred'],
-    ["(async () => await import('./b.js'))();", 'static'],
+    ["(async () => await import('./b.js'))();", 'deferred'],
+    ["await (async () => await import('./b.js'))();", 'static'],
+    ["(async () => require('./b.js'))();", 'static'],
+    ["(function* () { yield require('./b.js'); })();", 'deferred'],
+    ["class A { @(require('./b.js').decorate) method() {} }", 'static'],
+    ["function f() { class A { @(require('./b.js').decorate) method() {} } }", 'deferred'],
   ] as const)('classifies %s as %s', (text, kind) => {
-    expect(imports(text).edges).toEqual([edge('a.ts', 'b.ts', kind)]);
+    const { edges } = imports(text);
+    expect(edges).toEqual([edge('a.ts', 'b.ts', kind)]);
+    const cycles = findInitializationCycles([...edges, edge('b.ts', 'a.ts')]);
+    expect(cycles).toHaveLength(kind === 'static' ? 1 : 0);
   });
 
   it('keeps an erased import in the layer graph without creating a runtime cycle', () => {
