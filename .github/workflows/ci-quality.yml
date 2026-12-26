@@ -45,7 +45,7 @@ jobs:
           cache-dependency-path: package-lock.json
       - run: npm ci --ignore-scripts
       - run: npx eslint .
-      - run: npx tsc -p eslint-rules
+      - run: npm run typecheck:eslint
       - run: node --test eslint-rules/*.test.ts
       # CLI coverage already executes this guard against the same first parent.
       - uses: ./.github/actions/setup-gitnexus
