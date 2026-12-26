@@ -1,4 +1,5 @@
 /** Filesystem-only vector routing. No DB or embedding runtime is loaded here. */
+import { realpathSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { RepoMeta } from './repo-meta.js';
@@ -26,7 +27,14 @@ export function metadataMatchesGraph(
 ): boolean {
   const recorded = metadata.graphPath;
   if (recorded !== undefined && typeof recorded !== 'string') return false;
-  return path.resolve(metadataDirectory, recorded ?? 'lbug') === path.resolve(graphPath);
+  const expected = path.resolve(metadataDirectory, recorded ?? 'lbug');
+  const actual = path.resolve(graphPath);
+  if (expected === actual) return true;
+  try {
+    return realpathSync(expected) === realpathSync(actual);
+  } catch {
+    return false;
+  }
 }
 
 /** Advance only a previously bound completed reference. Called under the slot
