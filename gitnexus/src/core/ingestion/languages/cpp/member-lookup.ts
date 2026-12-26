@@ -459,7 +459,7 @@ function matchesEnclosing(
 ): boolean {
   const actual = edge.enclosingArguments;
   const { argumentsOf } = path;
-  if (!actual || enclosing.length !== actual.length) return false;
+  if (actual?.length !== enclosing.length) return false;
   const origin = path.scopes.defs.get(child.id);
   return (
     !!origin &&
