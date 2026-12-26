@@ -65,6 +65,7 @@ import { queryConvexDispatchMetadata } from './convex-metadata.js';
 import { isValidQueryParams } from '../../core/lbug/query-params.js';
 import { toDisplayLine } from './line-display.js';
 import { shapeQueryProcessAttaches } from './query-process-attaches.js';
+import { rankCompactQueryFiles, type CompactQueryPreview } from './compact-query-ranking.js';
 import { LBUG_ID_PROBE_BATCH_SIZE, LBUG_QUERY_BATCH_SIZE } from '../../core/lbug/query-batch.js';
 import type { BM25SearchResult } from '../../core/search/bm25-index.js';
 import { chunk, mapConcurrent } from '../../lib/utils.js';
@@ -4159,6 +4160,16 @@ export class LocalBackend {
     );
   }
 
+  /** CLI-only entry point. The selected handle also supplies the formatter's root. */
+  async queryCompact(
+    repo: RepoHandle,
+    params: { search_query: string; task_context?: string; goal?: string },
+    fileLimit: number,
+  ): Promise<CompactQueryPreview> {
+    const result = await this.query(repo, params, fileLimit);
+    return (await this.withToolStaleness(repo, result, true)) as CompactQueryPreview;
+  }
+
   /**
    * Query tool — process-grouped search.
    *
@@ -4179,10 +4190,11 @@ export class LocalBackend {
       include_content?: boolean;
       chain_depth?: number;
     },
+    compactFileLimit?: number,
   ): Promise<any> {
     const release = pinRepo(repo.lbugPath);
     try {
-      const result = await this._queryImpl(repo, params);
+      const result = await this._queryImpl(repo, params, compactFileLimit);
       if (!result.error) assertResponseIdentities(result);
       return result;
     } catch (err) {
@@ -4207,6 +4219,7 @@ export class LocalBackend {
       include_content?: boolean;
       chain_depth?: number;
     },
+    compactFileLimit?: number,
   ): Promise<any> {
     // #2175: each consumer resolves the search_query/query alias itself (there is no
     // chokepoint mutation in callTool). This also serves the GroupService port, which
@@ -4803,6 +4816,35 @@ export class LocalBackend {
       timer.stop();
     }
 
+    let compactFiles: Awaited<ReturnType<typeof rankCompactQueryFiles>>;
+    if (
+      compactFileLimit !== undefined &&
+      ftsUsed &&
+      !ftsQueryErrors?.length &&
+      !ftsMissingIndexes?.length &&
+      !enrichmentDegraded &&
+      !meta?.graphWriteCollapsed &&
+      !scopeExtractionFailureTotal(meta?.scopeExtractionFailures) &&
+      !repo.generationUnknown
+    ) {
+      try {
+        compactFiles = await timer.time(
+          'compact_ranking',
+          rankCompactQueryFiles(
+            repo.lbugPath,
+            searchQuery,
+            compactFileLimit,
+            [...process_symbols, ...returnedDefinitions],
+            bm25Results,
+          ),
+        );
+      } catch (error) {
+        // Ranking is optional. Keep the original pointers when the graph
+        // cannot corroborate either rule.
+        logQueryError('query:compact-ranking', error);
+      }
+    }
+
     // End-to-end wall time — deliberately a separate mark so callers can
     // compare sum(phases) vs wall to see how much Promise.all concurrency
     // saved. Must come before summary() so it's included.
@@ -4988,6 +5030,7 @@ export class LocalBackend {
       processes,
       process_symbols,
       definitions: returnedDefinitions,
+      ...(compactFiles && { compact_files: compactFiles }),
       timing,
       ...(contentAvailability ? { contentAvailability } : {}),
       ...(warnings.length > 0 && { warning: warnings.join(' ') }),

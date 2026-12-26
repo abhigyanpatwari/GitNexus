@@ -133,6 +133,7 @@ const OPTION_DESCRIPTION_KEYS = {
   'query|-c, --context <text>': 'help.option.query.context',
   'query|-g, --goal <text>': 'help.option.query.goal',
   'query|-l, --limit <n>': 'help.option.query.limit',
+  'query|--compact': 'help.option.query.compact',
   'query|--content': 'help.option.content',
   'context|-r, --repo <name>': 'help.option.repo.target',
   'context|--branch <name>': 'help.option.branch',

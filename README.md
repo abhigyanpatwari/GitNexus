@@ -90,6 +90,7 @@ gitnexus analyze                 # Refresh the current repository's index
 gitnexus analyze --watch         # Reindex as local files change
 gitnexus analyze ./repo --index-only --branch rms --source-worktree ./rms-snapshot
 gitnexus query "authentication"  # Search the graph
+gitnexus query "authentication" --compact  # Show up to five distinct files
 gitnexus impact UserService --direction upstream
 gitnexus status                  # Check index freshness
 gitnexus list                    # List indexed repositories
