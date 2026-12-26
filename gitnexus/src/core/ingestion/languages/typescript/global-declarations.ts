@@ -421,6 +421,7 @@ export function classMemberBindings(
   indexes: ScopeResolutionIndexes,
   domains: number,
   extension?: SymbolDefinition['nodeId'],
+  builtInArray = false,
 ) {
   const def = indexes.defs.get(id);
   const at = def?.declarationRange;
@@ -429,7 +430,7 @@ export function classMemberBindings(
     at.startLine + ':' + at.startCol
   ];
   if (shape?.kind !== 'shape' || shape.members > INTERSECTION_LIMIT) return;
-  if (shape.bases?.length && !indexes.methodDispatch.mroFor(id).length) return;
+  if (!builtInArray && shape.bases?.length && !indexes.methodDispatch.mroFor(id).length) return;
   const scope = classScope(indexes, id);
   const name = simpleQualifiedName(def);
   if (!scope?.parent || !name) return;

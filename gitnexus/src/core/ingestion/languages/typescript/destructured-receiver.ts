@@ -1,6 +1,9 @@
 import type { TypeRef } from 'gitnexus-shared';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
-import { bindsTypeParameter } from '../../scope-resolution/scope/walkers.js';
+import {
+  bindsTypeParameter,
+  findClassBindingInScope,
+} from '../../scope-resolution/scope/walkers.js';
 import {
   foldReceiverChainPosition,
   resolveCompoundReceiverTyped,
@@ -62,8 +65,8 @@ function unsafeProjection(
 }
 
 /**
- * Formal bindings have lexical names. A local projected from an optional
- * tuple slot instead retains the element's `T?` spelling at its declaration.
+ * Formal bindings have lexical names. Projected locals instead retain
+ * the optional slot spelling or the nullable union at their declaration.
  */
 export const suppressDestructuredReceiver: Lookup = (binding, ctx) => {
   const name = ctx.site.explicitReceiver?.name;
@@ -72,10 +75,19 @@ export const suppressDestructuredReceiver: Lookup = (binding, ctx) => {
   if (
     !name ||
     (!optionalSlot &&
+      !('nullableTuple' in binding) &&
       !ctx.scopes.scopeTree.getScope(binding.declaredAtScope)?.lexicalNames?.has(name))
   )
     return false;
-  if (bindsTypeParameter(binding.declaredAtScope, binding.rawName, ctx.scopes)) return true;
+  if (
+    bindsTypeParameter(binding.declaredAtScope, binding.rawName, ctx.scopes) &&
+    !findClassBindingInScope(binding.declaredAtScope, binding.rawName, ctx.scopes, undefined, {
+      purpose: 'type',
+      position: binding.lookupPosition,
+      uniqueQualifiedNameFallback: false,
+    })
+  )
+    return true;
   const facts = declarationScope(ctx.parsed.captureSideChannel);
   const range = ctx.site.atRange;
   const guard = facts?.safeParamAccesses?.[`${range.startLine}:${range.startCol}`];

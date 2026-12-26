@@ -83,6 +83,48 @@ function implicit(rows: Local) { rows[1].save(); Local.prototype[1].save(); }`,
   );
 });
 
+it('follows forwarded type parameters through inherited and static indexes', async () => {
+  await assertCachedCalls(
+    {
+      'lib.ts': `export class Entry { save() {} }
+export class Fine extends Entry { override save() {} }
+export class Parent<T> { [key: string]: T; }
+export class Middle<U> extends Parent<U> {}
+export class Many<S, N extends S> { [key: string]: S; [n: number]: N; }
+export class Rows<T> extends Array<T> {}
+export class Table { static [key: string]: Entry; static [n: number]: Fine; }`,
+      'app.ts': `import { Entry as Item, Fine, Middle, Many, Rows, Table } from './lib.js';
+class Entry { save() {} }
+class End extends Middle<Item> {}
+class Mixed extends Many<Item, Fine> {}
+class Data extends Rows<Fine> {}
+class Child extends Table {}
+function forwarded(row: End) { row['x'].save(); }
+function text(row: Mixed, k: string) { row[k].save(); }
+function numeric(row: Mixed, k: number) { row[k].save(); }
+function repeated(rows: Data) { rows[0].save(); }
+function staticText(k: string) { Table[k].save(); }
+function staticNumber(k: number) { Table[k].save(); }
+function staticOpaque(k: any) { Table[k].save(); }
+function staticUnion(k: string | number) { Table[k].save(); }
+function notInherited(k: string) { Child[k].save(); }
+function unknown(row: Middle<any>) { row['x'].save(); }
+function shadowed(Table: any, k: number) { Table[k].save(); }`,
+    },
+    [
+      ...['forwarded', 'text', 'staticText'].map(
+        (name) => 'Function:app.ts:' + name + ' -> Method:lib.ts:Entry.save#0',
+      ),
+      ...['numeric', 'repeated', 'staticNumber'].map(
+        (name) => 'Function:app.ts:' + name + ' -> Method:lib.ts:Fine.save#0',
+      ),
+    ],
+    ({ graph }) => {
+      assert.ok(graph.getNode('Method:app.ts:Entry.save#0'));
+    },
+  );
+});
+
 it('keeps declared indexes when a local Array shadows the built-in', async () => {
   await assertCachedCalls(
     {
@@ -665,6 +707,117 @@ function unknown([x = new B()]: [any]) { x.save(); }`,
           .sort(),
         ['Class:app.ts:B -> Class:app.ts:A', 'Class:lib.ts:B -> Class:lib.ts:A'],
       );
+    },
+  );
+});
+
+it('keeps nullish tuple defaults tied to each guarded read', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class A { save() {} }
+class B { save() {} }
+declare function maybe(): B | undefined;
+declare function absent(): undefined;
+declare function empty(): null;
+function explicit(pair: [A | undefined]) {
+  const [x = maybe()]: [A | undefined] = pair;
+  x?.save();
+}
+function guarded(pair: [A | null]) {
+  const [x = new B()]: [A | null] = pair;
+  if (x !== null) x.save();
+}
+function inferred(pair: [A | null]) { const [x = empty()] = pair; x?.save(); }
+function missing(pair: [A | undefined]) { const [x = absent()] = pair; x?.save(); }
+function literal(pair: [A | undefined]) { const [x = undefined] = pair; x?.save(); }
+function unary(pair: [A | undefined]) { const [x = void 0] = pair; x?.save(); }
+function unchecked(pair: [A | undefined]) { const [x = absent()] = pair; x.save(); }
+function ambiguous(pair: [A | undefined]) { const [x = maybe()] = pair; x?.save(); }
+function shadowed(pair: [A | undefined], undefined: B) {
+  const [x = undefined] = pair;
+  x?.save();
+}
+function partial(pair: [A | null | undefined]) {
+  const [x = maybe()]: [A | null | undefined] = pair;
+  if (x !== null) x.save();
+}`,
+    },
+    [
+      'Function:app.ts:explicit -> Function:app.ts:maybe',
+      'Function:app.ts:guarded -> Class:app.ts:B',
+      'Function:app.ts:inferred -> Function:app.ts:empty',
+      'Function:app.ts:missing -> Function:app.ts:absent',
+      'Function:app.ts:unchecked -> Function:app.ts:absent',
+      'Function:app.ts:ambiguous -> Function:app.ts:maybe',
+      'Function:app.ts:partial -> Function:app.ts:maybe',
+      ...['explicit', 'guarded', 'inferred', 'missing', 'literal', 'unary'].map(
+        (name) => 'Function:app.ts:' + name + ' -> Method:app.ts:A.save#0',
+      ),
+    ],
+    ({ graph }) => {
+      assert.ok(graph.getNode('Method:app.ts:B.save#0'));
+    },
+  );
+});
+
+it('checks tuple initializers at the declaration before removing undefined', async () => {
+  await assertCachedCalls(
+    {
+      'lib.ts': `export class Box { save() {} }
+export type Row = [Box];
+export type Empty = Box | undefined;
+export type Nullable = Box | null;`,
+      'app.ts': `import { Box as Item, type Row, type Empty, type Nullable } from './lib.js';
+class Box { save() {} }
+class Other { save() {} }
+class Mixed { save(id: string) {} }
+declare const stored: Other;
+declare function make(): Other;
+declare function maybe(): Other | undefined;
+function direct([x = make()]: [Item | undefined]) { x.save(); }
+function assigned(row: [Item | undefined]) {
+  const [x = stored]: [Item | undefined] = row;
+  x.save();
+}
+function slot([x = make()]: [v?: Item]) { x.save(); }
+function guarded([x = maybe()]: [Item?]) { x?.save(); }
+function compatible([x = new Other()]: [Item?]) { x.save(); }
+function repeated(...[x = new Other()]: Item[]) { x.save(); }
+function alias([x = new Other()]: Row) { x.save(); }
+function defined([x = new Other()]: [Empty]) { x.save(); }
+function stillNull([x = new Other()]: [Nullable]) { x.save(); }
+function wrong([x = new Mixed()]: [Item?]) { x.save(); }
+function unchecked([x = maybe()]: [Item?]) { x.save(); }
+function competing(row: [Item | undefined]) { const [x = make()] = row; x?.save(); }
+function hidden(make: () => Other | undefined, [x = make()]: [Item | undefined]) { x.save(); }
+function constrained<T extends Item>([x = stored as T]: [T]) { x.save(); }
+function unbounded<Box>([x]: [Box]) { x.save(); }`,
+    },
+    [
+      ...['direct', 'slot', 'competing'].map(
+        (name) => 'Function:app.ts:' + name + ' -> Function:app.ts:make',
+      ),
+      ...['guarded', 'unchecked'].map(
+        (name) => 'Function:app.ts:' + name + ' -> Function:app.ts:maybe',
+      ),
+      ...['compatible', 'repeated', 'alias', 'defined', 'stillNull'].map(
+        (name) => 'Function:app.ts:' + name + ' -> Class:app.ts:Other',
+      ),
+      'Function:app.ts:wrong -> Class:app.ts:Mixed',
+      ...[
+        'direct',
+        'assigned',
+        'slot',
+        'guarded',
+        'compatible',
+        'repeated',
+        'alias',
+        'defined',
+        'constrained',
+      ].map((name) => 'Function:app.ts:' + name + ' -> Method:lib.ts:Box.save#0'),
+    ],
+    ({ graph }) => {
+      assert.ok(graph.getNode('Method:app.ts:Box.save#0'));
     },
   );
 });

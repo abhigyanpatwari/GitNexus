@@ -548,6 +548,21 @@ function fixedTupleElement(type: SyntaxNode) {
   return element?.parent?.type === 'tuple_type';
 }
 
+/** Preserve a directly named fallback until value bindings are available. */
+function tupleDefault(binding: ArrayBinding) {
+  if (binding.defaulted !== '') return binding.defaulted;
+  const value = unwrapLiteral(binding.local.parent?.childForFieldName('right') ?? null);
+  if (isUndefinedValue(value)) return 'void';
+  if (value?.type === 'identifier') return 'typeof ' + canonicalTypeScriptName(value.text);
+  if (value?.type === 'null') return 'null';
+  if (value?.type !== 'call_expression' || value.childForFieldName('optional_chain')) return '';
+  const fn = value.childForFieldName('function');
+  const args = value.childForFieldName('arguments');
+  if (fn?.type === 'identifier' && args?.type === 'arguments' && !args.namedChildCount)
+    return canonicalTypeScriptName(fn.text) + '()';
+  return '';
+}
+
 function arrayBindingSpelling(
   source: SyntaxNode,
   binding: ArrayBinding,
@@ -559,23 +574,19 @@ function arrayBindingSpelling(
   const element = slot?.optional ? raw + '?' : raw;
   if (slot?.consumed !== path.length) {
     const remaining = slot?.consumed ? path.slice(slot.consumed) : path;
-    return tupleBinding(element, remaining, rest, defaulted);
+    return tupleBinding(element, remaining, rest, tupleDefault(binding));
   }
-  // A default cannot select one of several named owners. Only a known
-  // constructor rules out a default that is itself undefined.
-  let normalized: string | null = null;
-  if (defaulted !== undefined)
-    normalized = normalizeDestructureParamType(slot.type.text, Boolean(defaulted), true);
-  else if (parameter) normalized = leafParameterType(slot.type, slot.optional, false, true);
-  // Formal bindings retain nullish guards. A local annotation cannot
-  // use that evidence, so leave a union on the deferred tuple path.
-  if (
-    normalized &&
-    (parameter || !normalized.includes('|')) &&
-    (defaulted === undefined || (!slot.optional && fixedTupleElement(slot.type)))
-  )
-    return normalized;
-  return tupleBinding('[' + (normalized ?? element) + ']', [0], false, defaulted);
+  if (defaulted === undefined) {
+    const direct = parameter && leafParameterType(slot.type, slot.optional, false, true);
+    return direct || tupleBinding('[' + element + ']', [0], false, defaulted);
+  }
+  // A typed default cannot select one of several named owners. Preserve
+  // optionality until a fallback can be checked at its declaration.
+  const fixed = !slot.optional && fixedTupleElement(slot.type);
+  const normalized = normalizeDestructureParamType(raw, Boolean(defaulted), true);
+  if (fixed && !defaulted && normalized && !normalized.includes('|')) return normalized;
+  const declared = (normalized ?? raw) + (fixed ? '' : '?');
+  return tupleBinding('[' + declared + ']', [0], false, tupleDefault(binding));
 }
 
 function emitDestructuredParams(param: SyntaxNode, pattern: SyntaxNode, out: CaptureMatch[]): void {

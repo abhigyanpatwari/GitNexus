@@ -3601,11 +3601,12 @@ export function synthesizeTsLocalImports(
   clearRegistrationHandles(root, cachedTree);
   const scopes = new Map<string, LexicalScope>();
   const scopesAt = new Map<string, LexicalScope>();
-  // Evaluating a computed method key or an extends expression precedes
+  // Evaluating decorators, computed keys and extends expressions precedes
   // binding the new method's receiver. Keep the lexical owner of these
   // expressions while walking the already indexed syntax nodes.
-  const creation = new Map<LexicalScope, { end: number; owner: LexicalScope }>();
-  const creationReceivers = new Map<string, LexicalScope>();
+  type CreationReceiver = { end: number; owner: LexicalScope; caller?: LexicalScope };
+  const creation = new Map<LexicalScope, CreationReceiver>();
+  const creationReceivers = new Map<string, CreationReceiver>();
   const calls: LocatedNode[] = [];
   type ArgumentConstant = {
     expression: SyntaxNode;
@@ -3928,7 +3929,12 @@ export function synthesizeTsLocalImports(
       scopes.set(scopeKey(anchor.range, 'Block'), scope);
       out.push({ '@scope.block': anchor });
     }
-    if (scope && scope !== parent) scope.parent = parent;
+    if (scope && scope !== parent) {
+      scope.parent = parent;
+      // Arrows keep the lexical receiver but own calls in their bodies.
+      const entry = (kind === 'Block' || node.type === 'arrow_function') && creation.get(parent);
+      if (entry && node.endIndex <= entry.end) creation.set(scope, { ...entry, caller: scope });
+    }
     if (scope) scope.node = node;
     return scope ?? parent;
   }
@@ -3978,16 +3984,18 @@ export function synthesizeTsLocalImports(
   }
 
   function recordCreationReceiver(node: SyntaxNode, current: LexicalScope) {
-    if (node.type === 'computed_property_name' || node.type === 'class_heritage') {
+    const type = node.type;
+    if (type === 'computed_property_name' || type === 'class_heritage' || type === 'decorator') {
       const container = current.node?.type === 'method_definition' ? current.parent : current;
       if ((container?.kind === 'Class' || container?.kind === 'Object') && container.parent)
         creation.set(current, { end: node.endIndex, owner: container.parent });
-    } else if (creation.size && (node.type === 'this' || node.type === 'super')) {
+    } else if (creation.size && (type === 'this' || type === 'super' || type === 'identifier')) {
       const entry = creation.get(current);
-      if (entry && node.endIndex <= entry.end) {
-        const at = node.startPosition;
-        creationReceivers.set(at.row + 1 + ':' + at.column, entry.owner);
-      }
+      if (!entry || node.endIndex > entry.end) return;
+      // The decorator grammar emits identifiers for both receiver keywords.
+      if (type === 'identifier' && node.text !== 'this' && node.text !== 'super') return;
+      const at = node.startPosition;
+      creationReceivers.set(at.row + 1 + ':' + at.column, entry);
     }
   }
 
@@ -4613,8 +4621,9 @@ export function synthesizeTsLocalImports(
       const receiver = out[i]['@reference.receiver'];
       if (!receiver) continue;
       const { startLine, startCol } = receiver.range;
-      const owner = creationReceivers.get(startLine + ':' + startCol);
-      if (!owner) continue;
+      const entry = creationReceivers.get(startLine + ':' + startCol);
+      if (!entry) continue;
+      const { owner, caller } = entry;
       out[i] = {
         ...out[i],
         '@reference.lookup-scope': {
@@ -4622,6 +4631,13 @@ export function synthesizeTsLocalImports(
           name: '@reference.lookup-scope',
           text: makeScopeId({ filePath, range: owner.anchor.range, kind: owner.kind }),
         },
+        ...(caller && {
+          '@reference.caller-scope': {
+            ...receiver,
+            name: '@reference.caller-scope',
+            text: makeScopeId({ filePath, range: caller.anchor.range, kind: caller.kind }),
+          },
+        }),
       };
     }
   }

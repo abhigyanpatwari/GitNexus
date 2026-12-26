@@ -50,7 +50,7 @@ import { declarationScope, memberShape } from './module-kind.js';
 import { hasMethodModifier, isCallableFieldDefinition } from './callable-fields.js';
 import { classMemberSide, classScope, type ReceiverFacts } from './awaited.js';
 import { returnAfterConst, singleReturnExpression } from './default-factory.js';
-import { newExprConstructorName } from './param-destructuring.js';
+import { newExprConstructorName, normalizeDestructureParamType } from './param-destructuring.js';
 import { prototypeOwner } from './receiver-binding.js';
 import {
   guardedAliasOwner,
@@ -81,7 +81,8 @@ type Projection =
   | { kind: 'signature'; range: Range; parameters: (string | null)[] }
   | TypeAliasProjection
   | { kind: 'identity' }
-  | { kind: 'nullable' | 'union'; type: string }
+  | { kind: 'nullable'; type: string; undefinedOnly?: true }
+  | { kind: 'union'; type: string }
   | { kind: 'index' | 'pick'; base: string; key: string }
   | Intersection
   | { kind: 'opaque'; argumentType?: string }
@@ -565,7 +566,12 @@ function nullableAlias(type: SyntaxNode): Projection | undefined {
   if (type.endIndex - type.startIndex > 4096) return;
   const spelling = type.text;
   const arms = nonNullableArms(spelling);
-  if (arms.length === 1 && isNamedType(arms[0])) return { kind: 'nullable', type: arms[0] };
+  if (arms.length === 1 && isNamedType(arms[0]))
+    return {
+      kind: 'nullable',
+      type: arms[0],
+      undefinedOnly: normalizeDestructureParamType(spelling, true) === arms[0] ? true : undefined,
+    };
   if (arms.length > 1 && arms.length <= INTERSECTION_LIMIT && arms.some(isNamedType))
     return { kind: 'union', type: spelling };
 }

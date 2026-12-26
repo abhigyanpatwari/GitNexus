@@ -468,6 +468,8 @@
         },
         "typescript/test/resolution/object-literal-owner-resolution.test.ts",
         "typescript/test/resolution/receiver-home-object.test.ts",
+        "typescript/test/resolution/decorator-receivers.test.ts",
+        "typescript/test/resolution/class-expression-heritage.test.ts",
         "typescript/test/resolution/static-callable-fields.test.ts",
         "javascript/test/resolution/static-callable-fields.test.ts",
         "javascript/test/resolution/javascript-object-properties.test.ts",
@@ -504,7 +506,9 @@
             "keeps imported array rest bindings in their original scope",
             "projects built-in arrays in generic tuple slots without capturing shadowed names",
             "an asserted optional tuple slot proves only the selected element",
-            "retains the declared tuple receiver when its default constructs a subclass"
+            "retains the declared tuple receiver when its default constructs a subclass",
+            "keeps nullish tuple defaults tied to each guarded read",
+            "checks tuple initializers at the declaration before removing undefined"
           ]
         },
         "typescript/test/resolution/tuple-binding-cost.test.ts",
@@ -723,7 +727,8 @@
             "selects the exact merged declaration before a derived index",
             "retains the fields of an anonymous class heritage expression",
             "keeps declared indexes when a local Array shadows the built-in",
-            "uses inherited instance indexes below exact keys and narrower index domains"
+            "uses inherited instance indexes below exact keys and narrower index domains",
+            "follows forwarded type parameters through inherited and static indexes"
           ]
         },
         "typescript/test/resolution/typed-indexed-invocations.test.ts",

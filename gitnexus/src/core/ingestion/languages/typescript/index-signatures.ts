@@ -30,6 +30,7 @@ import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import {
   canonicalTypeScriptName,
   canonicalTypeSpelling,
+  SIMPLE_IDENT_RE,
   hasParameterPropertyModifier,
   literalMethodName,
   unwrapLiteral,
@@ -38,7 +39,7 @@ import {
 } from './identifiers.js';
 import { classMemberBindings, projectAugmentsArray } from './global-declarations.js';
 import { declaredClassKey } from './index-values.js';
-import { newExprConstructorName } from './param-destructuring.js';
+import { newExprConstructorName, normalizeDestructureParamType } from './param-destructuring.js';
 import { enumArgument } from './enum-arguments.js';
 import { resolveTsTarget } from './import-target.js';
 import { indexedInvocationFiles, registerIndexedInvocations } from './indexed-invocations.js';
@@ -753,18 +754,25 @@ function inheritedProperty(
   signatures: ReadonlyMap<string, DeclaredSignature>,
 ) {
   if (property === true) return base;
-  const selected = property ? property.value : base.value;
-  const parameter =
-    base.def.typeParameters?.findIndex((p) => canonicalTypeScriptName(p.name) === selected) ?? -1;
-  if (parameter < 0) return base;
-  const at = chain.indexOf(base.def.nodeId);
-  const derived = at === 0 ? owner : signatures.get(chain[at - 1]);
-  // An intermediate class with type parameters needs a second substitution.
-  if (!derived?.base || (at !== 0 && derived.def.typeParameters?.length)) return;
-  const value = typeApplicationArguments(derived.base)?.[parameter];
-  if (!value) return;
-  if (!property) return { ...derived, key: base.key, value, numericValue: undefined };
-  return { ...derived, namedProperties: [{ name: property.name, value }] };
+  let value = property ? property.value : base.value;
+  if (typeof value !== 'string') return base;
+  let declaration = base;
+  // Follow a bare formal across each direct extends clause. A concrete
+  // argument stays in the scope where that clause supplied it.
+  for (let i = chain.indexOf(base.def.nodeId); i >= 0; i--) {
+    const parameter =
+      declaration.def.typeParameters?.findIndex((p) => canonicalTypeScriptName(p.name) === value) ??
+      -1;
+    if (parameter < 0) break;
+    const derived = i === 0 ? owner : signatures.get(chain[i - 1]);
+    if (!derived?.base) return;
+    value = typeApplicationArguments(derived.base)?.[parameter];
+    if (!value || (i && derived.def.typeParameters?.length && !SIMPLE_IDENT_RE.test(value))) return;
+    declaration = derived;
+  }
+  if (declaration === base) return base;
+  if (!property) return { ...declaration, key: base.key, value, numericValue: undefined };
+  return { ...declaration, namedProperties: [{ name: property.name, value }] };
 }
 
 function indexDomains(base?: DeclaredSignature) {
@@ -773,7 +781,8 @@ function indexDomains(base?: DeclaredSignature) {
     Number(!!base.key) +
     Number(!!base.numericValue) +
     Number(!!base.staticIndex?.number) +
-    Number(!!base.staticIndex?.string)
+    Number(!!base.staticIndex?.string) -
+    Number(base.array === 'Array')
   );
 }
 
@@ -840,7 +849,13 @@ function inheritedOverride(
 ) {
   if (signatures.merged.has(id))
     return verifiedExtension(id, signatures, token, staticSide, indexes);
-  const evidence = classMemberBindings(id, indexes, indexDomains(base));
+  const evidence = classMemberBindings(
+    id,
+    indexes,
+    indexDomains(base),
+    undefined,
+    base?.array === 'Array',
+  );
   if (!evidence) return null;
   if (!token) return;
   if (classHidesIndex(evidence.bindings, base, token, staticSide)) return null;
@@ -859,6 +874,18 @@ function instanceIndexRank(signature: DeclaredSignature, domain: IndexKeyType) {
   return domain === 'number' && signature.key === 'string' ? 1 : 0;
 }
 
+/** Never inherit a synthetic numeric index from a shadowed or augmented Array. */
+function inheritedSignature(base: DeclaredSignature | undefined, indexes: ScopeResolutionIndexes) {
+  return base?.array === 'Array' && signatureBase(base, indexes) !== undefined
+    ? withoutArrayIndex(base)
+    : base;
+}
+
+function selectedDomain(signature: DeclaredSignature, domain: IndexKeyType): DeclaredSignature {
+  if (domain !== 'number' || !signature.numericValue) return signature;
+  return { ...signature, key: 'number', value: signature.numericValue, numericValue: undefined };
+}
+
 function inheritedClassIndex(
   signature: DeclaredSignature,
   token: string | undefined,
@@ -871,7 +898,12 @@ function inheritedClassIndex(
   if (!signatures || !chain.length || chain.length > MAX_CHAIN_DEPTH) return;
   let selected = signature;
   for (const id of chain) {
-    const base = signatures.byId.get(id);
+    const base = inheritedSignature(signatures.byId.get(id), indexes);
+    // A widened key selects a domain rather than any single named field.
+    if (!token && base && instanceIndexRank(base, domain) === 2) {
+      selected = base;
+      break;
+    }
     const property = classProperty(base, token, staticSide);
     if (base && property)
       return inheritedProperty(base, property, signature, chain, signatures.byId);
@@ -885,14 +917,13 @@ function inheritedClassIndex(
       selected = base;
   }
   if (selected === signature) return signature;
-  if (domain === 'number' && selected.numericValue)
-    selected = {
-      ...selected,
-      key: 'number',
-      value: selected.numericValue,
-      numericValue: undefined,
-    };
-  return inheritedProperty(selected, undefined, signature, chain, signatures.byId);
+  return inheritedProperty(
+    selectedDomain(selected, domain),
+    undefined,
+    signature,
+    chain,
+    signatures.byId,
+  );
 }
 
 function classIndexAt(
@@ -1109,6 +1140,21 @@ function projectedAliasElement(
   if (declared) return { local: false, value: declared + suffix };
 }
 
+function nullableSlot(
+  binding: TypeRef,
+  source: TypeRef,
+  slot: string | undefined,
+  indexes: ScopeResolutionIndexes,
+) {
+  if (!slot?.includes('|')) return;
+  const type = slot.endsWith('?') ? slot.slice(0, -1) + ' | undefined' : slot;
+  const spelling = normalizeDestructureParamType(type, false, true);
+  if (!spelling) return;
+  const [name] = spelling.split(' | ', 1);
+  if (!bindsTypeParameter(source.declaredAtScope, name, indexes))
+    return { ...atSource(binding, source, name), declaredSpelling: spelling };
+}
+
 /** Read an alias at its declaration. Its element names may be shadowed at the use site. */
 export function projectedSlot(
   binding: TypeRef,
@@ -1120,6 +1166,7 @@ export function projectedSlot(
   projection?: {
     inlineTuples?: Map<string, readonly string[]>;
     indexed: boolean;
+    nullable?: boolean;
     slots?: readonly string[] | string;
     applications?: AliasApplication[];
   },
@@ -1171,6 +1218,8 @@ export function projectedSlot(
   let element: string | undefined;
   if (typeof slots === 'string') element = rest ? spelling : slots;
   else element = tupleElement(slots, index, rest, projectedTuple);
+  if (!element && projection?.nullable && typeof slots !== 'string')
+    return nullableSlot(binding, source, slots[index], indexes);
   if (!element) return;
   const result = atSource(binding, source, element);
   // An exact chain substitutes its formals before checking for a shadow.

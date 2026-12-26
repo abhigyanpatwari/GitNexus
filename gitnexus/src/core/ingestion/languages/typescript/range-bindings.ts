@@ -7,6 +7,7 @@ import {
   type ParsedFile,
   type ReferenceSite,
   type ScopeId,
+  type SymbolDefinition,
   type TypeRef,
 } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
@@ -21,9 +22,11 @@ import {
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { PROMISE_APPLICATION, awaitedBinding } from './awaited.js';
 import { sourceRangeKey } from '../../utils/ast-helpers.js';
+import { normalizeDestructureParamType } from './param-destructuring.js';
 import { canonicalTypeScriptName } from './identifiers.js';
 import { declarationScope } from './module-kind.js';
 import {
+  classArgumentMatch,
   INTERSECTION_LIMIT,
   MAP_APPLICATION,
   projectedCollectionAlias,
@@ -50,31 +53,114 @@ import {
 import { ITERABLE_FIELD_PREFIX, ITERATOR_ALIAS_PREFIX, iterableContainer } from './iteration.js';
 import { TUPLE_BINDING_PREFIX, tupleElements, writtenArrayElement } from './tuple-elements.js';
 
-/** A default from a subclass also preserves the declared slot type. */
+function slotOwner(source: TypeRef, indexes: ScopeResolutionIndexes) {
+  if (bindsTypeParameter(source.declaredAtScope, source.rawName, indexes)) return;
+  return uniqueDeclaration(source.rawName, {
+    scope: source.declaredAtScope,
+    position: source.lookupPosition,
+    indexes,
+  });
+}
+
+type TupleDefault = 'null' | 'undefined' | { owner: SymbolDefinition; optional: boolean };
+
+function annotatedDefault(annotation: TypeRef, indexes: ScopeResolutionIndexes) {
+  const spelling = annotation.declaredSpelling ?? annotation.rawName;
+  if (normalizeDestructureParamType(spelling, true) !== annotation.rawName) return;
+  const owner = slotOwner(annotation, indexes);
+  if (owner?.type === 'Class') return { owner, optional: spelling.includes('|') };
+}
+
+/** Only a directly named constructor, annotated value or unambiguous
+ * zero-argument factory can establish a default's class. */
+function defaultValue(
+  fallback: string,
+  binding: TypeRef,
+  indexes: ScopeResolutionIndexes,
+): TupleDefault | undefined {
+  if (!fallback) return;
+  if (fallback === 'void') return 'undefined';
+  if (fallback === 'null') return fallback;
+  const call = fallback.endsWith('()');
+  const saved = fallback.startsWith('typeof ');
+  const name = fallback.slice(saved ? 7 : 0, call ? -2 : undefined);
+  const claim = lookupNameClaim(binding.declaredAtScope, name, indexes, {
+    purpose: 'value',
+    position: binding.lookupPosition,
+  });
+  const annotation = claim.typeBinding;
+  if (saved) {
+    if (annotation?.source === 'annotation' || annotation?.source === 'parameter-annotation')
+      return annotatedDefault(annotation, indexes);
+    return;
+  }
+  const def = soleBindingDefinition(claim.bindings);
+  if (!call) return def?.type === 'Class' ? { owner: def, optional: false } : undefined;
+  if (
+    def?.type !== 'Function' ||
+    def.typeParameters?.length ||
+    (def.requiredParameterCount ?? def.parameterCount) !== 0
+  )
+    return;
+  if (def.returnType === 'null' || def.returnType === 'undefined') return def.returnType;
+  if (annotation?.source === 'return-annotation') return annotatedDefault(annotation, indexes);
+}
+
+/** A subclass preserves the declared type. For explicitly annotated slots
+ * we can also check equivalent closed class declarations. Inferred locals
+ * can retain distinct declaration owners even for identical shapes. */
 function matchingDefault(
+  actual: SymbolDefinition,
+  source: TypeRef,
+  indexes: ScopeResolutionIndexes,
+  inferred: boolean,
+): boolean {
+  const owner = slotOwner(source, indexes);
+  if (owner?.type !== 'Class') return false;
+  if (
+    owner.nodeId === actual.nodeId ||
+    indexes.methodDispatch.mroFor(actual.nodeId).includes(owner.nodeId)
+  )
+    return true;
+  return (
+    !inferred &&
+    classArgumentMatch(owner, actual, indexes) === true &&
+    classArgumentMatch(actual, owner, indexes) === true
+  );
+}
+
+function defaultedSlot(
   fallback: string,
   binding: TypeRef,
   source: TypeRef,
   indexes: ScopeResolutionIndexes,
-): boolean {
-  if (!fallback) return false;
-  const value = lookupNameClaim(binding.declaredAtScope, fallback, indexes, {
-    purpose: 'value',
-    position: binding.lookupPosition,
-  }).bindings;
-  const declared = lookupNameClaim(source.declaredAtScope, source.rawName, indexes, {
-    purpose: 'type',
-    position: source.lookupPosition,
-  }).bindings;
-  const owner = soleBindingDefinition(declared);
-  const constructed = soleBindingDefinition(value);
-  if (!owner || !constructed) return false;
-  return (
-    owner.nodeId === constructed.nodeId ||
-    (owner.type === 'Class' &&
-      constructed.type === 'Class' &&
-      indexes.methodDispatch.mroFor(constructed.nodeId).includes(owner.nodeId))
-  );
+) {
+  const spelling = source.declaredSpelling;
+  const inferred = binding.source === 'assignment-inferred';
+  const value = defaultValue(fallback, binding, indexes);
+  const actual = typeof value === 'object' ? value : undefined;
+  // An inferred default can introduce another owner. A nullish-only
+  // initializer contributes no competing member declarations.
+  if (spelling?.includes('|')) {
+    if (inferred && (typeof value !== 'string' || !spelling.split(' | ').includes(value))) return;
+    const declaredSpelling =
+      normalizeDestructureParamType(spelling, actual?.optional === false, true) ?? spelling;
+    return { ...source, declaredSpelling, nullableTuple: true };
+  }
+  if (!inferred && !spelling) {
+    const alias = projectedCollectionAlias(source.rawName, source, indexes);
+    if (
+      actual?.optional === false &&
+      alias?.kind === 'nullable' &&
+      'undefinedOnly' in alias &&
+      alias.undefinedOnly &&
+      matchingDefault(actual.owner, alias.source, indexes, false)
+    )
+      return atSource(source, alias.source, alias.source.rawName);
+    return source;
+  }
+  if (actual && matchingDefault(actual.owner, source, indexes, inferred))
+    return actual.optional ? source : { ...source, declaredSpelling: undefined };
 }
 
 function projectedBinding(
@@ -102,8 +188,9 @@ function projectedBinding(
   }
   if (!source) return;
   let spelling = byValue ? (source.declaredSpelling ?? source.rawName) : name;
-  const projection = { inlineTuples, indexed };
+  const projection = { inlineTuples, indexed, nullable: false };
   for (const [depth, index] of path.entries()) {
+    projection.nullable = fallback !== undefined && depth === path.length - 1;
     source = projectedSlot(
       binding,
       source,
@@ -117,8 +204,7 @@ function projectedBinding(
     spelling = source.declaredSpelling ?? source.rawName;
   }
   if (fallback === undefined) return source;
-  if (matchingDefault(fallback, binding, source, indexes))
-    return { ...source, declaredSpelling: undefined };
+  return defaultedSlot(fallback, binding, source, indexes);
 }
 
 /** A pair stays positional until we know whether the consumer destructures it. */

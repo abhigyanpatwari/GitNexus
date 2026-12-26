@@ -1,3 +1,4 @@
+import { indexAccessRoute } from '../../scope-resolution/passes/index-access.js';
 import {
   bindsTypeParameter,
   lookupNameClaim,
@@ -1107,6 +1108,30 @@ function staticElement(signature: IndexSignature, token: string, kind: OperandTy
   if (matchesIndex('string', kind)) return fields.string;
 }
 
+function constructorIndexKey(
+  operand: IndexOperand,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  prototype: boolean,
+) {
+  if (prototype && operand.kind !== 'literal') return;
+  const key =
+    operand.kind === 'literal'
+      ? operand.value
+      : indexKeyType(indexAccessRoute(operand, site, indexes, {}).operand?.value);
+  if (!key) return;
+  const token = exactProperty({ kind: 'literal', value: key });
+  // A widened operand selects the index signature without naming a field.
+  if (
+    !token ||
+    (token !== 'number' && token !== 'string' && !/^[hp]:/u.test(token)) ||
+    (prototype && objectProperties.has(token))
+  )
+    return;
+  const kind = operandType(key);
+  if (kind) return { key, token, kind };
+}
+
 /** An indexed constructor is a value. Resolve the result type at its declaration. */
 export function staticIndexOwner(
   site: ReferenceSite,
@@ -1115,17 +1140,9 @@ export function staticIndexOwner(
   operand?: IndexOperand,
   prototype = false,
 ) {
-  if (operand?.kind !== 'literal') return;
-  const token = exactProperty({ kind: operand.kind, value: operand.value });
-  // A widened numeric operand selects the index signature without naming a field.
-  if (
-    !token ||
-    (token !== 'number' && !/^[hp]:/u.test(token)) ||
-    (prototype && objectProperties.has(token))
-  )
-    return;
-  const kind = operandType(operand.value);
-  if (!kind) return;
+  const selected = operand && constructorIndexKey(operand, site, indexes, prototype);
+  if (!selected) return;
+  const { key, token, kind } = selected;
   const owner = boundStaticIndex(
     base,
     token,
@@ -1141,7 +1158,7 @@ export function staticIndexOwner(
   if (owner.member && !prototype) return namespaceElement(owner.member, indexes);
   const { signature } = owner;
   const value = prototype
-    ? prototypeElement(signature, operand.value, token, kind)
+    ? prototypeElement(signature, key, token, kind)
     : staticElement(signature, token, kind);
   if (!value) return;
   if (typeof value !== 'string')

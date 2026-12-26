@@ -74,7 +74,7 @@ import {
   type ReferenceSite,
   type SymbolDefinition,
 } from 'gitnexus-shared';
-import { anonymousDefaultClassKeyword } from '../../class-extractors/configs/typescript-javascript.js';
+import { classNameAnchor } from '../../class-extractors/configs/typescript-javascript.js';
 import { synthesizeTsJsClassIdentity } from './class-identity.js';
 import {
   findNodeAtRange,
@@ -2338,7 +2338,7 @@ function synthesizeTsInheritanceReferences(root: SyntaxNode, out: CaptureMatch[]
     'abstract_class_declaration',
     'class',
   ])) {
-    if (node.type === 'class' && !anonymousDefaultClassKeyword(node)) continue;
+    if (node.type === 'class' && !classNameAnchor(node)) continue;
     // `interface B extends A, C` hangs its bases off an `extends_type_clause`
     // DIRECTLY on the interface — there is no `class_heritage` wrapper, so the
     // class path below cannot reach them (#2842 review). The clause's `type`

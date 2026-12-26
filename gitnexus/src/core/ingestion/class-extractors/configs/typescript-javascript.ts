@@ -177,6 +177,11 @@ export function anonymousDefaultKeyword(node: SyntaxNode): SyntaxNode | undefine
   return defaultKeyword(outerParenthesizedExpression(node).parent);
 }
 
+/** A named class expression or anonymous default export has its own graph owner. */
+export function classNameAnchor(node: SyntaxNode): SyntaxNode | undefined {
+  return node.childForFieldName('name') ?? anonymousDefaultClassKeyword(node);
+}
+
 export function anonymousDefaultClassKeyword(node: SyntaxNode): SyntaxNode | undefined {
   if (node.type !== 'class' || node.childForFieldName('name')) return;
   const parent = node.parent;

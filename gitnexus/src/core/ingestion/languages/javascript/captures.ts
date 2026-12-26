@@ -42,7 +42,7 @@ import {
   type ReturnedCallables,
 } from '../typescript/returned-callables.js';
 import { makeScopeId, type Capture, type CaptureMatch } from 'gitnexus-shared';
-import { anonymousDefaultClassKeyword } from '../../class-extractors/configs/typescript-javascript.js';
+import { classNameAnchor } from '../../class-extractors/configs/typescript-javascript.js';
 import { synthesizeTsJsClassIdentity } from '../typescript/class-identity.js';
 import {
   findNodeAtRange,
@@ -1508,7 +1508,7 @@ function emitJsDocImplements(
   entries: readonly JsDocHeritageEntry[],
   out: CaptureMatch[],
 ): void {
-  const nameAnchor = node.childForFieldName('name') ?? anonymousDefaultClassKeyword(node) ?? node;
+  const nameAnchor = classNameAnchor(node) ?? node;
   const seen = new Set<string>();
   for (const entry of entries) {
     if (entry.heritageKind !== 'IMPLEMENTS' || seen.has(entry.emitName)) continue;
@@ -1569,7 +1569,7 @@ function emitClassHeritageReferences(
 }
 
 /**
- * Emit inheritance references for class declarations and anonymous default
+ * Emit inheritance references for named classes and anonymous default
  * exports. The JavaScript `extends` clause supplies the single EXTENDS base.
  * A matching JSDoc `@extends` or `@augments` can supply its type arguments.
  * Each distinct JSDoc `@implements` target supplies an IMPLEMENTS reference.
@@ -1586,8 +1586,7 @@ function synthesizeJsInheritanceReferences(root: SyntaxNode, out: CaptureMatch[]
     }
 
     const kind = node.type;
-    if (kind !== 'class_declaration' && (kind !== 'class' || !anonymousDefaultClassKeyword(node)))
-      continue;
+    if (kind !== 'class_declaration' && (kind !== 'class' || !classNameAnchor(node))) continue;
 
     const docComment = precedingJsDoc(node);
     const entries = docComment ? parseJsDocHeritage(docComment) : [];
