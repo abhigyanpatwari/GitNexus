@@ -260,7 +260,9 @@ describe('C++ member-lookup capture side-channel', () => {
 
   it('preserves template arguments on each resolved base through worker transfer', () => {
     const file = 'specializations.cpp';
-    const source = 'struct D : api::Base< int >, Other<>, Plain {};';
+    const source = `struct D : api::Base< int >, Other<>, Plain,
+      Letters< ' ', /* delimiter */ ',' >, Text< sizeof("a ::  b") >,
+      Raw< sizeof(R"tag(a"  b)tag") > {};`;
     const parsed = extractParsedFile(cppProvider, source, file)!;
     const copy = structuredClone({
       ...parsed,
@@ -273,6 +275,9 @@ describe('C++ member-lookup capture side-channel', () => {
       ['Base', '<int>'],
       ['Other', '<>'],
       ['Plain', undefined],
+      ['Letters', "<' ',','>"],
+      ['Text', '<sizeof("a ::  b")>'],
+      ['Raw', '<sizeof(R"tag(a"  b)tag")>'],
     ]);
   });
 

@@ -1269,10 +1269,14 @@ export function cppQualifiedMemberOwner(
   scopes: ScopeResolutionIndexes,
 ) {
   const index = byPass.get(scopes);
-  if (!site.rawQualifiedName || !index) return;
-  const name = normalizeSeparators(site.rawQualifiedName);
-  if (!name.endsWith('::' + site.name)) return;
-  const path = name.slice(0, name.lastIndexOf('::'));
+  const name = site.rawQualifiedName;
+  if (!name || !index) return;
+  const member = name.lastIndexOf('::');
+  if (member < 0 || name.slice(member + 2).trim() !== site.name) return;
+  // aliasBaseName normalizes the type prefix. A :: inside a template
+  // argument may be literal data, so preserve the argument spelling.
+  const written = name.slice(0, member).trim();
+  const path = written.includes('<') ? written : normalizeSeparators(written);
   const alias = resolveAlias(path, site.inScope, site.atRange, index, site, owner);
   if (!alias || alias.indirection) return;
   const { target } = alias;
@@ -1290,12 +1294,13 @@ export function cppQualifiedMemberOwner(
     return;
   // In d.Base::Key::f access to the first name is checked even if
   // Key is public. ::Base and unrelated external names bypass injection.
-  const separator = aliasBaseName(path, angle).indexOf('::');
+  const base = aliasBaseName(path, angle);
+  const separator = base.indexOf('::');
   if (separator === 0) return { target };
   const first =
     separator < 0
       ? alias
-      : resolveAlias(path.slice(0, separator), site.inScope, site.atRange, index, site, owner);
+      : resolveAlias(base.slice(0, separator), site.inScope, site.atRange, index, site, owner);
   if (!first || isAlias(first.definition)) return { target };
   const nameOwner = first.target.nodeId;
   if (

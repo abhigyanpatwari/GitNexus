@@ -506,6 +506,11 @@ describe('C++ type-alias qualified calls', () => {
       void lockedBase(Locked& d) { d.Base<int>::run(); }
       struct Plain { void run(); };
       void notTemplate(Plain& p) { p.Plain<int>::run(); }
+      template<char C> struct Symbol { void run() {} };
+      template<int N> struct Sized { void run() {} };
+      struct Packet : Symbol<'x'>, Sized<sizeof("a::b")> {};
+      void differentCharacter(Packet& p) { p.Symbol< 'y' >::run(); }
+      void differentString(Packet& p) { p.Sized<sizeof("a :: b")>::run(); }
     `,
   });
 
@@ -840,6 +845,8 @@ describe('C++ type-alias qualified calls', () => {
     ['wrongSelf', templateBase, []],
     ['lockedBase', templateBase, []],
     ['notTemplate', templateBase, []],
+    ['differentCharacter', templateBase, []],
+    ['differentString', templateBase, []],
     ['permittedFriend', qualifiedFriends, ['Method:main.cpp:Outer.detail.Secret.run#0']],
     ['impostor', qualifiedFriends, []],
     ['beforeDirectiveMember', directive, []],

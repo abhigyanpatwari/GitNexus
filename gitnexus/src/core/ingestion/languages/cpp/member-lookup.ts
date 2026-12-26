@@ -19,7 +19,7 @@ import {
 import { findReceiverTypeBinding, isClassLike } from '../../scope-resolution/scope/walkers.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { parameterShapeIdTag } from '../../utils/method-props.js';
-import { withoutTypeComments } from '../../utils/type-parameters.js';
+import { syntaxOffsets, withoutTypeComments } from '../../utils/type-parameters.js';
 import { cppInlineNamespaceNames } from './adl.js';
 import { extractCppVisibility } from './member-visibility.js';
 import { cppConstraintCompatibility } from './constraint-filter.js';
@@ -260,16 +260,35 @@ export function cppHasPublicBase(source: string, target: string): boolean {
   return path.accessible && path.unique;
 }
 
+function normalizeTemplateSpacing(text: string): string {
+  return text.replaceAll(/\s+/g, ' ').replaceAll(/ ?([<>,:]) ?/g, '$1');
+}
+
 // Keep the written argument list, including <>. A base graph ID alone
 // cannot distinguish Base<int> from Base<float>.
 function templateArgumentsOf(type: string): string | undefined {
   const open = type.indexOf('<');
   if (open < 0) return;
   const args = type.slice(open);
-  if (!/\s|\//.test(args) || /['"]/.test(args)) return args;
-  return withoutTypeComments(args)
-    .replaceAll(/\s+/g, ' ')
-    .replaceAll(/ ?([<>,:]) ?/g, '$1');
+  if (!/\s|\//.test(args)) return args;
+  // Raw strings can contain unescaped quotes. Only trim the outer list
+  // when the shared scanner cannot identify all literal boundaries.
+  if (args.includes('R"') && args.endsWith('>')) return '<' + args.slice(1, -1).trim() + '>';
+  const text = withoutTypeComments(args);
+  if (!/['"]/.test(text)) return normalizeTemplateSpacing(text);
+  // Gaps in the syntax offsets are opaque. In particular, preserve spaces
+  // around punctuation inside literals such as sizeof("a :: b").
+  let result = '';
+  let start = 0;
+  let end = 0;
+  for (const i of syntaxOffsets(text)) {
+    if (i > end) {
+      result += normalizeTemplateSpacing(text.slice(start, end)) + text.slice(end, i);
+      start = i;
+    }
+    end = i + 1;
+  }
+  return result + normalizeTemplateSpacing(text.slice(start, end)) + text.slice(end);
 }
 
 /** Match only the written specialization of the object or a resolved base.

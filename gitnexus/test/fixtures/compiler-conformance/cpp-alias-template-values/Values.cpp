@@ -106,3 +106,21 @@ struct Stream : backend::Source<long> {};
 constexpr int injectedBase(const Stream& s) { return s.Source<long>::read(); }
 constexpr int qualifiedBase(const Stream& s) { return s.backend::Source<long>::read(); }
 static_assert(injectedBase({}) == 7 && qualifiedBase({}) == 7);
+
+template<char C> struct Symbol {
+    constexpr int read() const { return C; }
+};
+struct Letter : Symbol<'x'> {
+    constexpr int read() const { return 0; }
+};
+using Glyph = Letter;
+constexpr int literalBase(const Glyph& g) { return g.Symbol< 'x' >::read(); }
+constexpr int literalSelf(const Symbol<'x'>& s) { return s.Symbol< /* marker */ 'x' >::read(); }
+static_assert(literalBase({}) == 'x' && literalSelf({}) == 'x');
+
+template<int N> struct Sized {
+    constexpr int read() const { return N; }
+};
+struct Message : Sized<sizeof("a :: b")> {};
+constexpr int literalSize(const Message& m) { return m.Sized< sizeof("a :: b") >::read(); }
+static_assert(literalSize({}) == 7);
