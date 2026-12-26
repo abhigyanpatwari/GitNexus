@@ -1001,12 +1001,20 @@ function decomposeReexportSpecifier(
 
 // An import type has the same call syntax as import() but no runtime load.
 // Its loader comes from the file's module format unless an attribute overrides it.
-function importTypeMember(call: SyntaxNode): boolean {
+export function importTypeMember(call: SyntaxNode): boolean {
   let expression = call;
   let parent = call.parent;
-  while (parent?.type === 'member_expression') {
-    expression = parent;
-    parent = parent.parent;
+  while (parent) {
+    if (parent.type === 'member_expression') expression = parent;
+    // In import(import('m').Key).Type the outer argument is invalid,
+    // but the inner module is still a type dependency.
+    else if (
+      parent.type === 'arguments' &&
+      parent.parent?.childForFieldName('function')?.type === 'import'
+    )
+      expression = parent.parent;
+    else break;
+    parent = expression.parent;
   }
   if (!parent) return false;
   if (parent.type === 'instantiation_expression') return parent.parent?.type === 'type_query';
@@ -1044,6 +1052,26 @@ function validImportTypeArguments(call: SyntaxNode): boolean {
   );
 }
 
+// Skip the remaining operands already grouped by the grammar. A comparison
+// followed by a value is not a specialization. Rejecting it here prevents a
+// speculative edit from blocking a separate repair in the same file.
+function importCallBoundary(root: SyntaxNode, source: string, start: number) {
+  let end = afterTrivia(root, source, start);
+  while (source[end] === ',' || source[end] === '|' || source[end] === '&') {
+    const at = afterTrivia(root, source, end + 1);
+    if (at >= source.length) return false;
+    let part = root.namedDescendantForIndex(at);
+    if (part.startIndex !== at || part.endIndex <= at) return false;
+    while (part.parent?.startIndex === at && part.parent.type !== 'binary_expression')
+      part = part.parent;
+    end = afterTrivia(root, source, part.endIndex);
+  }
+  if (source[end] !== '>') return false;
+  const next = afterTrivia(root, source, end + 1);
+  if (source.startsWith('?.', next)) return source[afterTrivia(root, source, next + 2)] === '(';
+  return next === source.length || '(`),;]}'.includes(source[next]);
+}
+
 // A leading import type can make the grammar read load<typeof import('m')>(x)
 // as two comparisons, even on a clean tree. A single leading union bar
 // disambiguates the type without adding an operand or changing the callee.
@@ -1053,14 +1081,12 @@ function importCallTypeStart(call: SyntaxNode, source: string) {
     type = type.parent;
   if (type.parent?.type === 'unary_expression' && type.parent.firstChild?.type === 'typeof')
     type = type.parent;
-  else if (type === call) return;
   while (type.parent?.type === 'parenthesized_expression') type = type.parent;
   const comparison = type.parent;
   const op = comparison?.childForFieldName('operator');
   if (op?.type !== '<' || comparison?.childForFieldName('right')?.id !== type.id) return;
   const root = call.tree.rootNode;
-  const end = afterTrivia(root, source, type.endIndex);
-  if (source[end] !== '>' || source[afterTrivia(root, source, end + 1)] !== '(') return;
+  if (!importCallBoundary(root, source, type.endIndex)) return;
   if (validImportTypeArguments(call)) return op.endIndex;
 }
 
@@ -1136,6 +1162,17 @@ function validImportTypeBoundary(query: SyntaxNode): boolean {
   return first !== '|' && (first !== '&' || op?.type === '|');
 }
 
+function importTypeArgument(query: SyntaxNode) {
+  let arg = query;
+  while (arg.parent?.type === 'union_type' || arg.parent?.type === 'intersection_type')
+    arg = arg.parent;
+  const owner = arg.parent;
+  if (owner?.type !== 'type_arguments' || owner.hasError) return false;
+  return (
+    owner.parent?.type === 'call_expression' || owner.parent?.type === 'instantiation_expression'
+  );
+}
+
 // Reject unary expressions and require the synthetic marker to disappear
 // completely when the parser's offsets are restored.
 export function validImportTypeChanges(root: SyntaxNode, changes: readonly Change[]): boolean {
@@ -1147,8 +1184,7 @@ export function validImportTypeChanges(root: SyntaxNode, changes: readonly Chang
         marker.type === '|' &&
         marker.endIndex === at &&
         query?.type === 'union_type' &&
-        query.parent?.type === 'type_arguments' &&
-        query.parent.parent?.type === 'call_expression'
+        importTypeArgument(query)
       );
     return (
       marker.type === 'typeof' &&
@@ -1230,6 +1266,7 @@ function splitDynamicImport(callNode: SyntaxNode): CaptureMatch[] {
     ];
   }
 
+  if (importTypeMember(callNode)) return [];
   // Non-literal argument — preserve source text so downstream
   // diagnostics show what the user wrote.
   return [

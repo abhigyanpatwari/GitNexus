@@ -84,7 +84,7 @@ import {
   addEsmExportMarkerCaptures,
   recordEsmDefault,
 } from '../../ts-js-export-marker.js';
-import { splitImportStatement } from './import-decomposer.js';
+import { importTypeMember, splitImportStatement } from './import-decomposer.js';
 import { getTsParser, getTsScopeQueryForTree, tsCachedTreeMatchesGrammar } from './query.js';
 import { recordCacheHit, recordCacheMiss } from './cache-stats.js';
 import { synthesizeTsReceiverBinding } from './receiver-binding.js';
@@ -707,6 +707,15 @@ export function classifyMemberAccess(
   // Tree-sitter aliases inner qualifiers of a type like api.lib.Models.User to
   // member expressions. A read of api.lib would claim the type's start offset.
   if (member?.grammarType === 'nested_identifier' && member.closest('nested_type_identifier'))
+    return false;
+  // The qualifier in import('m').Box.Item is erased. A value read could
+  // otherwise fall back to an unrelated local Box or Item.
+  if (
+    member &&
+    grouped['@reference.receiver']?.text.startsWith('import') &&
+    member.descendantForIndex(member.startIndex).type === 'import' &&
+    importTypeMember(member)
+  )
     return false;
   return !member || classifyMemberOperation(member, grouped, nodes);
 }

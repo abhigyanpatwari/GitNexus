@@ -13,6 +13,87 @@ import {
 } from '../../../support/fixtures.js';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 
+it('keeps TypeScript JSDoc backtick state and declines duplicate return tags', async () => {
+  const fn = 'Function:doc.js:';
+  const good = 'Method:doc.js:Good.run#0';
+  await assertCachedCalls(
+    {
+      'doc.js': `class Good { run() {} }
+class Bogus { run() {} }
+/** Example \`a \`\` @param {Bogus} x b\` @param {Good} x */
+export function use(x) { x.run(); }
+/** Example \`a \`\` @returns {Bogus} b\` @returns {Good} */
+export function get() { throw 0; }
+/** Example \`\` @returns {Good} \`\` */
+export function visible() { throw 0; }
+/** Example \`\` @returns {Bogus} \`\` @returns {Good} */
+export function conflict() { throw 0; }
+export function read() { get().run(); visible().run(); conflict().run(); }`,
+    },
+    [
+      fn + 'use -> ' + good,
+      fn + 'read -> ' + fn + 'get',
+      fn + 'read -> ' + fn + 'visible',
+      fn + 'read -> ' + fn + 'conflict',
+      fn + 'read -> ' + good,
+      fn + 'read -> ' + good,
+    ],
+  );
+});
+
+it('binds compact JSDoc tags and ignores tag-like text inside words', async () => {
+  const fn = 'Function:tags.js:';
+  const owner = 'Class:tags.js:Good';
+  const run = 'Method:tags.js:Good.run#0';
+  await assertCachedCalls(
+    {
+      'tags.js': `class Good { run() {} }
+class Bogus { run() {} }
+/** @param{Good}value */
+export function compact(value) { value.run(); }
+/** @arg{Good} value */
+export function alias(value) { value.run(); }
+/** @argument {Good}value */
+export function full(value) { value.run(); }
+/** x@param {Bogus} value @param {Good} value */
+export function email(value) { value.run(); }
+/** @returns{Good} */
+export function get() { throw 0; }
+/** @return{Good} */
+export function singular() { throw 0; }
+/** x@returns {Bogus} */
+export function prose() { throw 0; }
+/** \`\` @type {Bogus} \`\` @type {Good} */
+export let uncertain;
+export function read() { get().run(); singular().run(); prose().run(); uncertain.run(); }`,
+    },
+    [
+      ...['compact', 'alias', 'full', 'email'].map((name) => fn + name + ' -> ' + run),
+      ...['get', 'singular', 'prose'].map((name) => fn + 'read -> ' + fn + name),
+      fn + 'read -> ' + run,
+      fn + 'read -> ' + run,
+    ],
+    ({ graph }) => {
+      const uses = Array.from(graph.iterRelationshipsByType('USES'))
+        .filter(({ sourceId }) => sourceId.startsWith(fn))
+        .map(({ id }) => id);
+      assert.deepEqual(
+        uses.sort(),
+        [
+          'compact->' + owner + ':3:11:3:15',
+          'alias->' + owner + ':5:9:5:13',
+          'full->' + owner + ':7:15:7:19',
+          'email->' + owner + ':9:34:9:38',
+          'get->' + owner + ':11:13:11:17',
+          'singular->' + owner + ':13:12:13:16',
+        ]
+          .map((key) => 'rel:USES:' + fn + key)
+          .sort(),
+      );
+    },
+  );
+});
+
 it('uses real JSDoc tags after inline and fenced examples', async () => {
   const method = 'Method:doc.js:Good.run#0';
   const fn = 'Function:doc.js:';

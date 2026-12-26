@@ -35,6 +35,7 @@ import {
   splitTopLevelArguments,
   typeApplicationArguments,
 } from '../../utils/template-arguments.js';
+import { syntaxOffsets } from '../../utils/type-parameters.js';
 import { ITERABLE_FIELD_PREFIX, iterableContainer } from './iteration.js';
 
 /** Shared empty result for the non-type-only path — see `typeOnly` below. */
@@ -520,10 +521,30 @@ export function stripNullableUnion(text: string): string {
   return names.length === 1 ? names[0] : text;
 }
 
+// In an unparenthesized signature the return type consumes the remaining
+// union. Parenthesized functions and callbacks inside type arguments do not.
+function hasOuterSignature(text: string): boolean {
+  if (!text.includes('=>')) return false;
+  let depth = 0;
+  for (const i of syntaxOffsets(text)) {
+    const ch = text[i];
+    if ('([{<'.includes(ch)) depth++;
+    else if (')]}>'.includes(ch)) {
+      depth--;
+      if (depth === 0 && ch === ')')
+        return text
+          .slice(i + 1)
+          .trimStart()
+          .startsWith('=>');
+    }
+  }
+  return false;
+}
+
 export function nonNullableArms(text: string) {
-  return splitTopLevelArguments(text, '|').filter(
-    (part) => part !== 'null' && part !== 'undefined',
-  );
+  const arms = splitTopLevelArguments(text, '|');
+  if (arms.length > 1 && hasOuterSignature(arms[0])) return [text];
+  return arms.filter((part) => part !== 'null' && part !== 'undefined');
 }
 
 /** Single-arg generic wrappers transparent to receiver-type chain

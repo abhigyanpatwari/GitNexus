@@ -846,8 +846,10 @@ export interface ScopeLookupPolicy {
   readonly skipFromChildren?: boolean;
   /** Child execution is deferred, so source order in parents cannot imply a TDZ. */
   readonly deferParentActivation?: boolean;
-  /** Definite writes in execution order for callable lookup, grouped by local
-   *  binding name. The new value is available at the end of each write. */
+  /** Callable writes in source order, grouped by local binding name. Reads
+   *  within an assignment see the prior value. A conditional write invalidates
+   *  that value without proving a replacement. Only a final write marked
+   *  reachesDeferredReads can supply the value to a deferred read. */
   readonly callableWrites?: Readonly<
     Record<string, readonly (Range & { readonly reachesDeferredReads?: true })[]>
   >;

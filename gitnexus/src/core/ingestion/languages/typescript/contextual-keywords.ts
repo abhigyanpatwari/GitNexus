@@ -4,6 +4,7 @@ import { FUNCTION_NODE_TYPES } from '../../utils/ast-helpers.js';
 import { jsCachedTreeMatchesGrammar } from '../javascript/grammar.js';
 import { isField } from './class-field-asi.js';
 import { importKeywordChanges, validateImportKeyword } from './import-decomposer.js';
+import { afterTrivia, isModuleBinding } from './identifiers.js';
 import { boundNames } from './local-loaders.js';
 import { strictBody } from './script-scope.js';
 import type { Change } from './syntax-recovery.js';
@@ -169,6 +170,21 @@ function keywordCandidate(node: Parser.SyntaxNode, strict: boolean, awaitName: b
   return awaitName && (node.parent?.type === 'await_expression' || node.parent?.type === 'ERROR');
 }
 
+// Reparse a displaced type name as an identifier. The recovery pass
+// restores the written spelling and range before checking its role.
+const typeNameToken = '_';
+
+function keywordToken(node: Parser.SyntaxNode, context: ScriptContext | undefined) {
+  if (context && identifierContext(node, context))
+    return node.type === 'yield' ? escapedYield : escapedAwait;
+  if (node.type !== 'await') return;
+  // A following declaration can make the class body the operand of await.
+  const base = node.parent?.type === 'await_expression' ? node.parent : node;
+  let previous = base.previousSibling;
+  while (previous?.type === 'comment') previous = previous.previousSibling;
+  if (previous?.type === 'extends') return typeNameToken;
+}
+
 function scriptKeywords(root: Parser.SyntaxNode, source: string, changes: Change[]) {
   const yieldName = source.includes('yield');
   const awaitName =
@@ -178,17 +194,13 @@ function scriptKeywords(root: Parser.SyntaxNode, source: string, changes: Change
   const module = hasEsmSyntax(root, source);
   if (awaitName && jsCachedTreeMatchesGrammar(root.tree))
     awaitOperandChanges(root, source, module, changes);
-  if (module) return;
-  const context = scriptContext(root, source, awaitName);
-  const strict = context.directives && strictBody(root);
+  if (module && !root.hasError) return;
+  const context = module ? undefined : scriptContext(root, source, awaitName);
+  const strict = !!context?.directives && strictBody(root);
   for (const node of root.descendantsOfType(['yield', 'await'])) {
     if (!keywordCandidate(node, strict, awaitName)) continue;
-    if (!identifierContext(node, context)) continue;
-    changes.push({
-      at: node.startIndex,
-      end: node.endIndex,
-      token: node.type === 'yield' ? escapedYield : escapedAwait,
-    });
+    const token = keywordToken(node, context);
+    if (token) changes.push({ at: node.startIndex, end: node.endIndex, token });
   }
 }
 
@@ -329,11 +341,59 @@ function memberNameChange(word: Parser.SyntaxNode, name: string, source: string)
     return name + ';';
 }
 
+// A primitive spelling can start a qualified type or name the only
+// parameter of a function type. Never turn a reserved word into a name.
+function typeNameChanges(root: Parser.SyntaxNode, source: string, changes: Change[]) {
+  const add = (name: Parser.SyntaxNode) =>
+    changes.push({ at: name.startIndex, end: name.endIndex, token: typeNameToken });
+  for (const word of root.descendantsOfType(['predefined_type', 'literal_type'])) {
+    const group = word.parent;
+    const arrow =
+      group?.type === 'parenthesized_type' ? afterTrivia(root, source, group.endIndex) : -1;
+    const parameter = arrow >= 0 && source.startsWith('=>', arrow);
+    if (!parameter && source[afterTrivia(root, source, word.endIndex)] !== '.') continue;
+    if (!isModuleBinding(word.text)) continue;
+    add(word);
+    if (!parameter) continue;
+    // The displaced arrow can give a qualified return type a value receiver.
+    const name = root.descendantForIndex(afterTrivia(root, source, arrow + 2));
+    if (name?.parent?.type === 'member_expression' && isModuleBinding(name.text)) add(name);
+  }
+}
+
+function validTypeName(node: Parser.SyntaxNode) {
+  if (node.type !== 'identifier') return false;
+  const parent = node.parent;
+  if (node.text === 'await') {
+    const declaration = parent?.parent?.parent?.parent;
+    return (
+      parent?.type === 'extends_clause' &&
+      parent.childForFieldName('value')?.id === node.id &&
+      declaration?.type === 'ambient_declaration' &&
+      declaration.parent?.type === 'program'
+    );
+  }
+  if (parent?.type === 'required_parameter')
+    return (
+      parent.childForFieldName('pattern')?.id === node.id &&
+      parent.parent?.parent?.type === 'function_type'
+    );
+  let head = node;
+  while (head.parent?.type === 'nested_identifier' && head.parent.firstNamedChild?.id === head.id)
+    head = head.parent;
+  return (
+    head.parent?.type === 'nested_type_identifier' &&
+    head.parent.childForFieldName('module')?.id === head.id
+  );
+}
+
 export function keywordChanges(root: Parser.SyntaxNode, source: string): Change[] {
   const changes: Change[] = [];
   importKeywordChanges(root, source, changes);
   scriptKeywords(root, source, changes);
   declarationKeywordChanges(root, source, changes);
+  if (root.hasError && !jsCachedTreeMatchesGrammar(root.tree))
+    typeNameChanges(root, source, changes);
   const arrow = root.hasError && source.includes('async') && source.includes('=>');
   const loop =
     source.includes('await') &&
@@ -388,6 +448,7 @@ export function validKeywordChanges(
     }
     const node = root.descendantForIndex(at);
     if (node.startIndex !== at || node.endIndex !== end) return false;
+    if (token === typeNameToken) return validTypeName(node);
     if (token === escapedAbstract || token === escapedAccessor)
       return (
         node.type === 'property_identifier' &&

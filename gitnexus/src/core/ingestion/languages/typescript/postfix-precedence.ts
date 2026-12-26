@@ -190,17 +190,29 @@ function nonNullBounds(call: Parser.SyntaxNode) {
   if (head && operand && head.id !== operand.id) return { head, call };
 }
 
+// In f<T>?.() the grammar can attach a missing property to f<T>. Group
+// the specialization alone so the optional call still owns its arguments.
+function specializationBounds(call: Parser.SyntaxNode, args: Parser.SyntaxNode) {
+  const head = typeQueryOperand(args);
+  const list = head && splitCallArguments(call);
+  if (head && list) return { head, call: list };
+  if (args.hasError || call.parent?.type === 'non_null_expression') return;
+  const target = call.firstNamedChild;
+  if (!target) return;
+  const operand = genericCallHead(target);
+  if (
+    operand &&
+    (operand.id !== target.id || call.parent?.childForFieldName('property')?.isMissing)
+  )
+    return { head: operand, call };
+}
+
 function genericCallBounds(args: Parser.SyntaxNode, runtime?: ReadonlySet<number>) {
   if (args.type === '>') return comparisonCallee(args);
   if (args.type === 'non_null_expression') return nonNullBounds(args);
   if (args.type !== 'type_arguments' || runtime?.has(args.startIndex)) return;
   const call = args.parent;
-  if (call?.type === 'instantiation_expression') {
-    const head = typeQueryOperand(args);
-    const list = head && splitCallArguments(call);
-    if (head && list) return { head, call: list };
-    return;
-  }
+  if (call?.type === 'instantiation_expression') return specializationBounds(call, args);
   if (call?.type !== 'call_expression' || call.childForFieldName('arguments')?.type !== 'arguments')
     return;
   const callee = call.childForFieldName('function');
@@ -377,8 +389,10 @@ function addPostfixChange(
 ) {
   const start = head.startIndex;
   const tag = call.type === 'template_string' && close;
-  const chainEnd = tag ? tag.endIndex : genericCallEnd(call);
-  let kind = call.type === 'non_null_expression' ? call.type : 'call_expression';
+  const specialization = call.type === 'instantiation_expression';
+  const grouped = specialization ? call : tag;
+  const chainEnd = grouped ? grouped.endIndex : genericCallEnd(call);
+  let kind = specialization || call.type === 'non_null_expression' ? call.type : 'call_expression';
   if (tag) kind = 'tag';
   const expected = { start, end: call.endIndex, kind, chainEnd };
   if (!tag && close?.type.startsWith('>')) {
@@ -634,7 +648,7 @@ function postfixCandidates(
 
 export function genericCallChanges(root: Parser.SyntaxNode, source: string): CallChange[] {
   const changes: CallChange[] = [];
-  const generic = source.includes('<') && />\s*[(/`]/u.test(source);
+  const generic = source.includes('<') && />\s*(?:[(/`),;\]}]|\?\.|$)/u.test(source);
   const assertion = source.includes('!') && /[^\s(=:{[,?+|&<>!-][ \t]*!(?!=)/u.test(source);
   if ((!generic && !assertion) || jsCachedTreeMatchesGrammar(root.tree)) return changes;
   const tags = generic && source.includes('`') && />\s*[`/]/u.test(source);

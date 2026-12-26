@@ -318,6 +318,7 @@ export function patternDeclaresName(node: SyntaxNode | null, name: string): bool
   if (!node) return false;
   switch (node.type) {
     case 'identifier':
+    case 'undefined':
     case 'shorthand_property_identifier_pattern':
       return identifierMatches(node, name);
     case 'variable_declarator':

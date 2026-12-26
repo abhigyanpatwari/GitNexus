@@ -68,6 +68,7 @@ import {
   newExprConstructorName,
   collectObjectPatternFields,
   createParamFieldEmitter,
+  emitArrayConstructors,
   captureDestructuredParamNames,
   recordParamAccessGuards,
   providesObjectDefault,
@@ -345,16 +346,14 @@ function parseTypedParamTag(
   body: string,
   afterTag: number,
 ): { param: JsDocParam; end: number } | null {
-  const brace = /^\s+\{/.exec(body.slice(afterTag));
+  const brace = /^\s*\{/.exec(body.slice(afterTag));
   if (brace === null) return null;
   const extracted = extractBalancedBraces(body, afterTag + brace[0].length - 1);
   if (extracted === null || extracted.content === '') return null;
 
-  // Require whitespace after closing brace, allowing optional JSDoc line wrap (`* `).
-  const rest = body.slice(extracted.end);
-  const wsMatch = /^(?:[ \t]+|\r?\n[ \t]*\*?[ \t]*)/.exec(rest);
-  if (wsMatch === null) return null;
-  const nameMatch = JSDOC_PARAM_PATH_RE.exec(rest.slice(wsMatch[0].length));
+  // A closing brace separates the name even without intervening whitespace.
+  const rest = body.slice(extracted.end).replace(/^(?:[ \t]+|\r?\n[ \t]*\*?[ \t]*)/u, '');
+  const nameMatch = JSDOC_PARAM_PATH_RE.exec(rest);
   if (nameMatch === null) return null;
 
   const parts = (nameMatch[1] ?? nameMatch[2]).split('.');
@@ -385,7 +384,7 @@ function untypedParamTag(body: string, afterTag: number): JsDocParam {
  */
 function parseJsDocParams(text: string): readonly JsDocParam[] {
   const results: JsDocParam[] = [];
-  const tagRe = /@(?:param|arg|argument)(?=\s|$)/g;
+  const tagRe = /(?:^|[\s*])@(?:param|arg(?:ument)?)(?=[\s{]|$)/gu;
   // The comment terminator is a token boundary even without preceding whitespace.
   const body = text.endsWith('*/') ? text.slice(0, -2) : text;
   for (let m = tagRe.exec(body); m !== null; m = tagRe.exec(body)) {
@@ -540,10 +539,19 @@ function parseJsDocInlineRecord(
   return out;
 }
 
+// TS1223 rejects duplicate return and type tags. Avoid dispatching on
+// whichever of two conflicting annotations happened to occur first.
+function singleDocTag(text: string, pattern: RegExp) {
+  const tag = pattern.exec(text);
+  return tag && !pattern.test(text.slice(tag.index + tag[0].length)) ? tag : null;
+}
+
 /** Extract `@returns {Type}` or `@return {Type}` from a JSDoc comment. */
 function parseJsDocReturn(text: string): string | null {
-  const m = /@returns?\s+\{([^}]+)\}/.exec(text);
-  return m ? m[1].trim() : null;
+  const tag = singleDocTag(text, /(?:^|[\s*])@returns?(?=[\s{])/u);
+  if (!tag) return null;
+  const value = /^\s*\{([^}]+)\}/u.exec(text.slice(tag.index + tag[0].length));
+  return value?.[1].trim() ?? null;
 }
 
 const JSDOC_TYPE_TAG = /(?:^|[\s*])@type(?=[\s{])/u;
@@ -552,7 +560,7 @@ const TYPE_VALUE = new RegExp(String.raw`^(?:\s*\{([^}]+)\}|${BARE_TYPE_NAME})`,
 
 /** For unbraced types, accept only a complete identifier. A union or path
  * cannot be shortened to a plausible but incorrect owner. */
-function parseJsDocType(text: string, tag = JSDOC_TYPE_TAG.exec(text)): string | null {
+function parseJsDocType(text: string, tag = singleDocTag(text, JSDOC_TYPE_TAG)): string | null {
   if (!tag) return null;
   const value = TYPE_VALUE.exec(text.slice(tag.index + tag[0].length));
   return (value?.[1] ?? value?.[2])?.trim() ?? null;
@@ -1071,8 +1079,12 @@ function jsDocTagText(text: string): string {
   let fenced = false;
   return text.replace(/`+|@|[\r\n\u2028\u2029]/gu, (token) => {
     if (token === '@') return inline || fenced ? ' ' : token;
-    if (token.length >= 3) fenced = !fenced;
-    inline = token === '`' && !inline;
+    if (token[0] !== '`') inline = false;
+    else {
+      // The compiler toggles inline state once per tick, even inside a run.
+      if (token.length >= 3) fenced = !fenced;
+      if (token.length % 2 !== 0) inline = !inline;
+    }
     return token;
   });
 }
@@ -1209,7 +1221,7 @@ function emitJsDocVariableTypes(
 }
 
 const DOC_TYPE_NAME = new RegExp(
-  String.raw`(?:^|[\s*])@(?:(?:(returns?|param)\s+|type\s*)\{\s*(${JS_IDENT_PART})\s*\}|type${BARE_TYPE_NAME})`,
+  String.raw`(?:^|[\s*])@(?:(?:(returns?|param|arg(?:ument)?)|type)\s*\{\s*(${JS_IDENT_PART})\s*\}|type${BARE_TYPE_NAME})`,
   'gu',
 );
 const DOC_INTRINSICS = new Set([
@@ -1347,6 +1359,10 @@ function synthesizeDestructuringBindings(root: SyntaxNode, out: CaptureMatch[]):
     const nameNode = node.childForFieldName('name');
     const valueNode = node.childForFieldName('value');
     if (nameNode === null || valueNode === null) continue;
+    if (nameNode.type === 'array_pattern') {
+      emitArrayConstructors(valueNode, nameNode, out);
+      continue;
+    }
     if (nameNode.type !== 'object_pattern') continue;
     if (valueNode.type !== 'identifier') continue;
     const rhsName = valueNode.text;

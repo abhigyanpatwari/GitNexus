@@ -9,6 +9,43 @@ import { loadParseCache, saveParseCache } from '../../../../../dist/storage/pars
 import { compareProject } from '../../check.mjs';
 import { createParserForLanguage } from '../../../../../dist/core/tree-sitter/parser-loader.js';
 import { typescriptProvider } from '../../../../../dist/core/ingestion/languages/typescript.js';
+import { emitTsScopeCaptures } from '../../../../../dist/core/ingestion/languages/typescript/captures.js';
+import {
+  interpretTsTypeBinding,
+  nonNullableArms,
+  stripNullableUnion,
+} from '../../../../../dist/core/ingestion/languages/typescript/interpret.js';
+
+test('nullable results stay inside function and constructor signatures', () => {
+  for (const signature of [
+    '() => User | null',
+    'new () => User | undefined',
+    '<T>(cb: () => T) => User | Other | null',
+    'new (value: string) => () => User | null',
+    '() /* signature */ => { read(): User } | null',
+  ]) {
+    assert.deepEqual(nonNullableArms(signature), [signature]);
+    assert.equal(stripNullableUnion(signature), signature);
+  }
+  for (const nested of [
+    '(() => User)',
+    '(new () => User)',
+    'Array<() => User>',
+    '{ cb: () => User | null }',
+    "'() => User'",
+  ]) {
+    assert.equal(stripNullableUnion(nested + ' | undefined'), nested);
+  }
+
+  const signature = 'new () => User | undefined';
+  const captures = emitTsScopeCaptures(
+    'class User {} function read(make: ' + signature + ') { return new make(); }',
+    'app.ts',
+  );
+  const match = captures.find((entry) => entry['@type-binding.name']?.text === 'make');
+  assert.ok(match);
+  assert.equal(interpretTsTypeBinding(match)?.rawTypeName, signature);
+});
 
 test('projected receiver calls and type references match the compiler after cache replay', async (t) => {
   const root = path.resolve(
@@ -108,6 +145,39 @@ function erased() { new Public().read(); }`,
       'Function:app.ts:masked -> Method:app.ts:Item.read#0',
       'Function:app.ts:masked -> Method:library.ts:Item.read#0',
     ],
+  );
+});
+
+test('import type qualifiers never read same-name local values', async () => {
+  await assertCachedCalls(
+    {
+      'model.ts': `export class Item { read() {} }
+export namespace Box { export interface Value { size: number } }`,
+      'app.ts': `class Item {}
+class Box {}
+class Value {}
+type Nested = import('./model.js').Box.Value;
+export function use(v: import /* type */ ('./model.js').Item) { v.read(); }`,
+      'nested.ts': "type Bad = import(import('./key.js').LookAt).Value;",
+      'key.ts': "export type LookAt = './model.js';",
+      'lazy.ts': "export const load = () => import('./model.js');",
+    },
+    ['Function:app.ts:use -> Method:model.ts:Item.read#0'],
+    ({ graph }) => {
+      assert.deepEqual([...graph.iterRelationshipsByType('ACCESSES')], []);
+      assert.deepEqual(
+        Array.from(graph.iterRelationshipsByType('IMPORTS'), (edge) => [
+          edge.sourceId,
+          edge.targetId,
+          edge.reason,
+        ]).sort(),
+        [
+          ['File:app.ts', 'File:model.ts', 'typescript-scope: import (type-only)'],
+          ['File:lazy.ts', 'File:model.ts', 'typescript-scope: import (deferred)'],
+          ['File:nested.ts', 'File:key.ts', 'typescript-scope: import (type-only)'],
+        ],
+      );
+    },
   );
 });
 
@@ -648,6 +718,10 @@ for (const file of ['types.ts', 'types.tsx']) {
         "void import('./m').then(mod => mod.Item);",
         "void import('./m').then['name'];",
         "type Factory = typeof import('./m').Item<string>;",
+        // TS1141 rejects the nonliteral outer arguments. The inner type is still bound.
+        "type Rejected = import(import('./keys').LookAt).Value;",
+        "void import(import('./m').then.name);",
+        'type Invalid = import({ x: 1 });',
       ].join('\n');
       const raw = parser.parse(source);
       const tree = typescriptProvider.recoverParseTree?.(raw, source) ?? raw;
@@ -680,6 +754,9 @@ for (const file of ['types.ts', 'types.tsx']) {
           [5, false, undefined],
           [6, false, undefined],
           [7, true, undefined],
+          [8, true, undefined],
+          [9, false, undefined],
+          [9, false, undefined],
         ],
       );
       for (const invalid of [

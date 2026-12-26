@@ -173,6 +173,9 @@ for (const file of ['calls.ts', 'calls.tsx']) {
       ["typeof import('./api.js')", '()'],
       ["typeof /* 🧪 */ import('./api.js')", '(0)'],
       ["typeof import('./api.js')['load']", '(value)'],
+      ["typeof import('./api.js'), Map<number, string>", '()'],
+      ["typeof import('./api.js') | number", '()'],
+      ["typeof import('./api.js') & {}", '(0)'],
       ["import('./api.js').Item", '()'],
     ]) {
       const call = 'load<' + type + '>' + args;
@@ -193,11 +196,23 @@ for (const file of ['calls.ts', 'calls.tsx']) {
     for (const comparison of [
       "n < typeof import('./api.js') > other",
       "n < typeof import('./api.js') > +other",
+      "n < typeof import('./api.js') | n > other",
+      "n < typeof import('./api.js'), n > +other",
+      "n < typeof import('./api.js') || other",
       'n < typeof import(path) > (other)',
       "n < typeof import('./api.js') && n > (other)",
     ]) {
       const raw = parser.parse(comparison);
       assert.equal(typescriptProvider.recoverParseTree?.(raw, comparison), raw, comparison);
+      const valid = "load<typeof import('./real.js')>()";
+      const source = comparison + '; ' + valid + ';';
+      const mixed = parser.parse(source);
+      const root = (typescriptProvider.recoverParseTree?.(mixed, source) ?? mixed).rootNode;
+      assert.equal(root.hasError, false, source);
+      assert.deepEqual(
+        root.descendantsOfType('type_arguments').map((args) => args.parent?.text),
+        [valid],
+      );
     }
     await assertCachedCalls(
       {
@@ -217,6 +232,45 @@ export function apply() { return load<typeof import('./api.js')>(0); }`,
           edge.reason?.endsWith('(deferred)'),
         ]);
         assert.deepEqual(imports, [['File:' + file, 'File:api.ts', false]]);
+      },
+    );
+  });
+
+  test('specializes local callees without executing their import types in ' + file, async () => {
+    // The compiler emits seven invocations. The eighth expression returns load itself.
+    const fn = 'Function:' + file + ':';
+    await assertCachedCalls(
+      {
+        'api.ts': 'export function load() {}',
+        'extra.ts': 'export const height = 4;',
+        'box.cts': 'class Box { read() {} } export = Box;',
+        [file]: `function load<T, U = unknown>(x?: U) { return x as unknown as T; }
+export async function many() { return await load<typeof import('./api.js'), number>(1); }
+export async function joined() { return await load<typeof import('./api.js') | typeof import('./extra.js')>(); }
+export async function both() { return await load<typeof import('./api.js') & { current: number }>(); }
+export async function optional() { return await load<typeof import('./api.js')>?.(); }
+export async function tag() { return await load<typeof import('./api.js')>\`ok\`; }
+export async function group() { return await (load<typeof import('./api.js')>)(); }
+export async function specialized() { return await load<typeof import('./api.js')>; }
+export function bare() { return load<import('./box.cjs')>(); }`,
+      },
+      ['many', 'joined', 'both', 'optional', 'tag', 'group', 'bare'].map(
+        (name) => fn + name + ' -> ' + fn + 'load',
+      ),
+      ({ graph }) => {
+        const imports = Array.from(graph.iterRelationshipsByType('IMPORTS'), (edge) => [
+          edge.sourceId,
+          edge.targetId,
+          edge.reason,
+        ]).sort();
+        assert.deepEqual(
+          imports,
+          ['api.ts', 'box.cts', 'extra.ts'].map((name) => [
+            'File:' + file,
+            'File:' + name,
+            'typescript-scope: import (type-only)',
+          ]),
+        );
       },
     );
   });

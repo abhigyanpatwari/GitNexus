@@ -3,7 +3,10 @@ import type { Capture, CaptureMatch } from 'gitnexus-shared';
 import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import {
   canonicalTypeScriptName,
+  constAssertionOperand,
+  isSymbolShadowed,
   isValueIdentifier,
+  unwrapLiteral,
   JS_IDENT_PART,
   isArrayElementIndex,
   literalMethodName,
@@ -311,8 +314,7 @@ function* arrayPositions(pattern: SyntaxNode) {
   const path: number[] = [];
   for (let frame = stack.at(-1); frame; frame = stack.at(-1)) {
     const child = frame.children.next().value;
-    // A value spread hides the positions of the remaining literal elements.
-    if (!child || child.type === 'spread_element') {
+    if (!child) {
       stack.pop();
       path.pop();
       continue;
@@ -443,9 +445,9 @@ export function* typedParameterElements(parameter: SyntaxNode) {
 }
 
 /** `undefined`, `void 0` and parenthesised forms: a value that takes the binding default. */
-function isUndefinedValue(node: SyntaxNode | null): boolean {
-  if (node?.type === 'parenthesized_expression') return isUndefinedValue(node.namedChild(0));
-  if (node?.type === 'undefined') return true;
+function isUndefinedValue(node: SyntaxNode | null, shadowed?: () => boolean): boolean {
+  node = unwrapLiteral(node);
+  if (node?.type === 'undefined') return !(shadowed?.() ?? isSymbolShadowed(node, 'undefined'));
   return node?.type === 'unary_expression' && node.childForFieldName('operator')?.type === 'void';
 }
 
@@ -573,19 +575,61 @@ function emitDestructuredParams(param: SyntaxNode, pattern: SyntaxNode, out: Cap
   emitArrayConstructors(source, pattern, out);
 }
 
-function emitArrayConstructors(source: SyntaxNode, pattern: SyntaxNode, out: CaptureMatch[]): void {
-  const literal =
-    source.type === 'as_expression' && source.lastChild?.type === 'const'
-      ? source.firstNamedChild
-      : source;
-  if (literal?.type !== 'array') return;
-  const constructors = new Map<string, string>();
-  for (const { child, path } of arrayPositions(literal)) {
-    const name = newExprConstructorName(child);
-    if (name) constructors.set(path.join(','), name);
+function literalOperand(node: SyntaxNode | null): SyntaxNode | null {
+  const operand = unwrapLiteral(node);
+  return unwrapLiteral(constAssertionOperand(operand) ?? operand);
+}
+
+function literalPositions(array: SyntaxNode) {
+  const elements: SyntaxNode[] = [];
+  let index = 0;
+  for (const child of array.children) {
+    if (child.type === 'spread_element') return { elements, fixed: index };
+    if (child.type === ',') index++;
+    else if (child.isNamed && !child.isExtra) elements[index] = child;
   }
-  for (const { local, path, rest } of arrayBindings(pattern)) {
-    const name = !rest && constructors.get(path.join(','));
+  return { elements, fixed: Infinity };
+}
+
+/** Only an absent final slot takes a default. A missing or unknown parent
+ * cannot establish the contents of its nested pattern. */
+function literalSlot(
+  source: SyntaxNode,
+  path: readonly number[],
+  positions: Map<number, ReturnType<typeof literalPositions>>,
+): SyntaxNode | null | 'unknown' {
+  let value: SyntaxNode | null = source;
+  for (const index of path) {
+    if (value?.type !== 'array') return 'unknown';
+    let slots = positions.get(value.id);
+    if (!slots) {
+      slots = literalPositions(value);
+      positions.set(value.id, slots);
+    }
+    if (index >= slots.fixed) return 'unknown';
+    value = literalOperand(slots.elements[index] ?? null);
+  }
+  return value;
+}
+
+export function emitArrayConstructors(
+  source: SyntaxNode,
+  pattern: SyntaxNode,
+  out: CaptureMatch[],
+): void {
+  const literal = literalOperand(source);
+  if (literal?.type !== 'array') return;
+  const positions = new Map<number, ReturnType<typeof literalPositions>>();
+  let shadowed: boolean | undefined;
+  const shadowsUndefined = () => (shadowed ??= isSymbolShadowed(literal, 'undefined'));
+  for (const { local, path, rest, defaulted } of arrayBindings(pattern)) {
+    if (rest) continue;
+    const value = literalSlot(literal, path, positions);
+    if (value === 'unknown') continue;
+    const name =
+      defaulted && (!value || isUndefinedValue(value, shadowsUndefined))
+        ? defaulted
+        : newExprConstructorName(value);
     if (name) emitArrayBinding(local, name, '@type-binding.constructor', out);
   }
 }
