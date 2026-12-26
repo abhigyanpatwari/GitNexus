@@ -35,6 +35,7 @@ import { tsQualifiedTypeLookupSpelling } from './interpret.js';
 import {
   declaredNamespaceValue,
   namespaceExportsForBindings,
+  namespaceFamilyOwner,
   registerNamespaceFamily,
   registerNamespaceAlias,
 } from '../../scope-resolution/scope/published-namespace-member.js';
@@ -985,8 +986,7 @@ export function bindNamespaceAliases(
     const dot = target.lastIndexOf('.');
     if (dot < 0) {
       const root = lookupNameClaim(scope, target, indexes, { purpose: 'value', position: range });
-      const def = soleBindingDefinition(root.bindings);
-      return def?.type === 'Namespace' ? def : undefined;
+      return namespaceFamilyOwner(root.bindings, indexes);
     }
     const members = declaredNamespaceValue(
       target.slice(0, dot),
@@ -996,6 +996,7 @@ export function bindNamespaceAliases(
       range,
     );
     if (members?.size === 1) return members.values().next().value?.def;
+    if (members) return namespaceFamilyOwner(members.values(), indexes);
   }
 
   const additions = indexes.bindingAugmentations as Map<ScopeId, Map<string, BindingRef[]>>;
@@ -1005,7 +1006,7 @@ export function bindNamespaceAliases(
     for (const { scope, name, target, range } of aliases) {
       const def = aliasDefinition(scope, target, range);
       if (!def) continue;
-      if (def.type === 'Namespace') registerNamespaceAlias(indexes, name);
+      registerNamespaceAlias(indexes, name);
       const bucket = additions.get(scope) ?? new Map();
       bucket.set(name, [{ def, origin: 'namespace', declarationRange: range }]);
       additions.set(scope, bucket);

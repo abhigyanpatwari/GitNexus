@@ -465,12 +465,23 @@ export function builtInContainer(
 
 function arrayElement(
   spelling: string,
-  source: TypeRef,
+  owner: TypeRef | DeclaredSignature,
   indexes: ScopeResolutionIndexes,
 ): string | undefined {
   if (spelling.endsWith('[]')) return writtenArrayElement(spelling);
   const name = /^(Array|ReadonlyArray)\s*</u.exec(spelling)?.[1];
-  if (!name || !builtInContainer(name, source, indexes)) return;
+  if (!name) return;
+  // A tuple's declaration and its consumer can bind Array to different types.
+  const source: TypeRef =
+    'def' in owner
+      ? {
+          rawName: name,
+          source: 'annotation',
+          declaredAtScope: owner.scope,
+          lookupPosition: owner.def.declarationRange,
+        }
+      : owner;
+  if (!builtInContainer(name, source, indexes)) return;
   const args = typeApplicationArguments(spelling);
   if (args?.length === 1) return tupleElement(args, 0);
 }
@@ -595,7 +606,10 @@ export function projectedSlot(
       ? { local: false, value: slots }
       : projectedAliasElement(signature, name, slots, context, selected, remaining);
     remaining--;
-    if (!element || element.local) return element?.value;
+    // An array rest keeps the spelling of its source (including a spread alias),
+    // so look it up where that spelling was written.
+    if (!element || element.local || (rest && typeof element.value === 'string'))
+      return element?.value;
     source = {
       ...source,
       declaredAtScope: signature.scope,
@@ -773,7 +787,7 @@ export function signatureElement(
 ): string | undefined {
   const { def } = signature;
   if (!value) return;
-  const array = writtenArrayElement(value);
+  const array = arrayElement(value, signature, context.indexes);
   if (array) {
     if (!remaining) return;
     const element = signatureElement(

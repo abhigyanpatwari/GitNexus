@@ -5,6 +5,69 @@ for (const file of ['aliases.js', 'aliases.ts']) {
   const fn = (name: string) => 'Function:' + file + ':' + name;
   const calls = (from: string, to: string) => fn(from) + ' -> ' + fn(to);
 
+  it('keeps a stored method separate from local functions and parameters in ' + file, async () => {
+    await assertCachedCalls(
+      {
+        'handler.js': 'export function first() {} export function other() {}',
+        [file]: `import {first, other} from './handler.js';
+export function sameLocal() { let run = other; let box = {}; box.run = first; run(); }
+export function sameModule() { let box = {}; box.run = first; run(); }
+export function noLocal(callback) { let box = {}; box.callback = first; callback(); }
+export function sameArg() { noLocal(other); }
+export function assignThrough(box, target) { box.trigger = first; target.trigger(); }
+export function write(box) { box.go = first; go(); }
+export function read(box) { box.go = first; const copy = box.go;copy(); }
+export function pass(box) { box.go = first; call(box.go); }
+function call(callback) { callback(); }
+export function run() {}
+export function go() {}
+export function cross(box) { box.go=first; { const cb=box.go; cb(); } }
+export function store(box) { { box.go=first; } const cb=box.go; cb(); }
+export function hidden(box) { box.go=first; { let box={}; const cb=box.go; cb(); } }
+export function seeded(box) { function other(){} box.go=other; const cb=box.go; cb(); go(); }`,
+      },
+      [
+        ...['call', 'cross', 'read', 'store'].map(
+          (name) => fn(name) + ' -> Function:handler.js:first',
+        ),
+        ...['sameLocal', 'noLocal'].map((name) => fn(name) + ' -> Function:handler.js:other'),
+        calls('pass', 'call'),
+        calls('sameModule', 'run'),
+        calls('sameArg', 'noLocal'),
+        calls('write', 'go'),
+        calls('seeded', 'go'),
+        calls('seeded', 'seeded.other@15:30'),
+      ],
+    );
+  });
+
+  it('uses the last uninterrupted assignment for a captured alias in ' + file, async () => {
+    await assertCachedCalls(
+      {
+        [file]: `function first() {}
+function last() {}
+let cb = first;
+cb = last;
+export function run() { cb(); }
+export function capture() { let pick = first; pick = last; const read = () => pick(); return read; }
+export function before() { function read() { pick(); } let pick = last; /* no call */ pick = first; return read; }
+export function series() { let pick = first; pick = last; pick = first; function read() { pick(); } return read; }
+export function saved() { let pick = first; pick = last; function read() { const copy = pick; copy(); } return read; }
+export function delayed(signal) { let pick = first; signal(read); pick = last; function read() { pick(); } return read; }
+export function getter(choices) { let pick = first; pick = choices.last; return () => pick(); }
+export function compound(signal) { let pick = first, result = signal(read); pick = last; function read() { pick(); } return [read, result]; }
+export function conditional(flag) { let pick = first; pick = last; if (flag) pick = first; return () => pick(); }`,
+      },
+      [
+        calls('run', 'last'),
+        calls('capture.read@5:59', 'last'),
+        calls('before.read@6:27', 'first'),
+        calls('series.read@7:72', 'first'),
+        calls('saved.read@8:57', 'last'),
+      ],
+    );
+  });
+
   it(
     'retains arguments and lexical shadowing when a computed value becomes a receiver in ' + file,
     async () => {

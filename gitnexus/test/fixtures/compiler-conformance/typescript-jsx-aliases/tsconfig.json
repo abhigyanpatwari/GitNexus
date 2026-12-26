@@ -6,6 +6,8 @@
     "strict": true,
     "types": [],
     "noEmit": true,
-    "jsx": "preserve"
+    "jsx": "preserve",
+    "allowJs": true,
+    "checkJs": true
   }
 }

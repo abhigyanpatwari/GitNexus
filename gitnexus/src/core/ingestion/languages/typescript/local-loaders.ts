@@ -4242,7 +4242,10 @@ export function synthesizeTsLocalImports(
       else pending.get(owner)?.writes.push(node);
     }
     const binding = owner && mutable?.get(owner);
-    if (binding && owner)
+    // recordObjectDeclaration already classified var initializers, including
+    // repeated declarations. Treating one as an opaque assignment here would
+    // discard the evidence that its new object replaced the old receiver.
+    if (binding && owner && node.type !== 'variable_declarator')
       recordMutableObjectWrite(
         out,
         binding,
@@ -4557,6 +4560,37 @@ export function synthesizeTsLocalImports(
     return right;
   }
 
+  // Simple consecutive assignments to a lexical binding cannot run a
+  // closure between writes. An intervening statement or a possible getter
+  // makes the value seen by a deferred read uncertain.
+  function uninterruptedAssignments(
+    node: SyntaxNode,
+    scope: LexicalScope,
+    writes: readonly SyntaxNode[],
+  ) {
+    const declaration = node.parent;
+    if (declaration?.type !== 'lexical_declaration' || declaration.lastNamedChild?.id !== node.id)
+      return false;
+    let previous =
+      declaration.parent?.type === 'export_statement' ? declaration.parent : declaration;
+    for (const write of writes) {
+      const statement = write.parent;
+      if (
+        statement?.type !== 'expression_statement' ||
+        nextStatement(previous)?.id !== statement.id
+      )
+        return false;
+      const value = propertyValueNode(write.childForFieldName('right') ?? undefined);
+      if (
+        value?.type !== 'identifier' ||
+        !bindingOwner(scope, canonicalTypeScriptName(value.text), escaped)
+      )
+        return false;
+      previous = statement;
+    }
+    return true;
+  }
+
   let replacements: ReturnType<typeof callbackWrites> | undefined;
   let callableWrites: Map<LexicalScope, Record<string, Range[]>> | undefined;
   // Keep activation separate from lexical claims: saving or passing a new
@@ -4571,6 +4605,11 @@ export function synthesizeTsLocalImports(
     for (const write of writes)
       if (replacementValue(node, write, name, false)) ranges.push(rangeOf(write));
     if (!ranges.length) return;
+    if (ranges.length === writes.length && uninterruptedAssignments(node, scope, writes)) {
+      const last = ranges.length - 1;
+      const finalWrite = { ...ranges[last], reachesDeferredReads: true as const };
+      ranges[last] = finalWrite;
+    }
     callableWrites ??= new Map();
     const names = callableWrites.get(scope) ?? Object.create(null);
     names[name] = ranges;

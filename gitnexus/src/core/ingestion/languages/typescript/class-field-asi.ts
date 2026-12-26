@@ -32,8 +32,7 @@ function staticGetterBoundary(
 
 /** A line break after async forbids an async generator or computed method.
  * Getters and setters can take computed names across lines, but never a star. */
-function modifierBoundary(member: Parser.SyntaxNode, source: string, changes: Change[]) {
-  const parts = member.children.filter((child) => child.type !== 'comment');
+function modifierBoundary(parts: readonly Parser.SyntaxNode[], source: string, changes: Change[]) {
   const i = parts[0]?.type === 'static' ? 1 : 0;
   const field = parts[i];
   const next = parts[i + 1];
@@ -79,19 +78,54 @@ function followingMemberBoundary(
   else if (hasError && ['*', '['].includes(marker)) changes.push({ at: end, end, token: ';' });
 }
 
+// The TS grammar can read "accessor" as a static field name, displacing
+// the real key into an error or a second field. Keep ordinary fields named
+// accessor and respect the line terminator restriction after the modifier.
+function staticAccessorModifier(
+  member: Parser.SyntaxNode,
+  next: Parser.SyntaxNode | undefined,
+  parts: readonly Parser.SyntaxNode[],
+  source: string,
+) {
+  if (next?.firstChild?.type === 'accessor' && member.text === 'static') return next.firstChild;
+  const prefix = parts.findIndex((child) => child.type === 'static');
+  if (prefix < 0) return;
+  const index = prefix + (parts[prefix + 1]?.type === 'override_modifier' ? 2 : 1);
+  const modifier = parts[index];
+  if (modifier?.text !== 'accessor') return;
+  const key = parts[index + 1] ?? member.nextSibling;
+  if (!key || (!modifier.isError && !key.isError && key.type !== 'public_field_definition')) return;
+  if (!lineBreak.test(source.slice(modifier.endIndex, key.startIndex))) return modifier;
+}
+
+function collectModifierChanges(
+  member: Parser.SyntaxNode,
+  next: Parser.SyntaxNode | undefined,
+  hasAccessors: boolean,
+  source: string,
+  changes: Change[],
+) {
+  const boundary = member.type === 'method_definition' || (isField(member) && member.hasError);
+  const accessor = hasAccessors && member.type === 'public_field_definition';
+  if (!boundary && !accessor) return;
+  const parts = member.children.filter((child) => child.type !== 'comment');
+  const at = boundary ? modifierBoundary(parts, source, changes) : undefined;
+  if (at !== undefined) changes.push({ at, end: at, token: ';' });
+  const modifier = accessor && staticAccessorModifier(member, next, parts, source);
+  if (modifier) changes.push({ at: modifier.startIndex, end: modifier.endIndex, token: ' ' });
+}
+
 function insertionPoints(root: Parser.SyntaxNode, source: string) {
   const changes: Change[] = [];
+  const accessors = source.includes('accessor');
   for (const body of root.descendantsOfType('class_body')) {
     // Consecutive recovered fields can share one ERROR wrapping their methods.
     const members = body.children
       .flatMap((child) => (child.isError ? child.children : child))
       .filter((child) => child.type !== 'comment' && !child.isMissing);
     for (const [index, member] of members.entries()) {
-      if (member.type === 'method_definition' || (isField(member) && member.hasError)) {
-        const at = modifierBoundary(member, source, changes);
-        if (at !== undefined) changes.push({ at, end: at, token: ';' });
-      }
       const next = members[index + 1];
+      collectModifierChanges(member, next, accessors, source, changes);
       if (next) followingMemberBoundary(member, next, root.hasError, source, changes);
     }
   }

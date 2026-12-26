@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { readJsResolutionInputs } from '../../../../../dist/core/ingestion/languages/typescript/resolution-config-files.js';
 import { it, runPipelineFromRepo, writeFixtureRepo } from '../../../support/fixtures.js';
+import { compilerPath } from '../../../toolchain.mjs';
 import { compareProject } from '../../../typescript/check.mjs';
 import { withWorkspacePackages } from '../../../typescript/workspace.mjs';
 
@@ -804,6 +805,54 @@ export function render() { return draw() + published(); }
     }
   },
 );
+
+it('applies the compiler jsconfig default before inherited options and honors an explicit override', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-jsconfig-'));
+  try {
+    const draw = 'export function draw() {}';
+    const use = "import { draw } from 'palette'; export function render() { draw(); }";
+    const options = { paths: { palette: ['./alias.js'] } };
+    const base = { extends: '../base.json' };
+    writeFixtureRepo(root, {
+      'package.json': JSON.stringify({ name: 'palette', type: 'module', exports: './actual.js' }),
+      'actual.js': draw,
+      'base.json': JSON.stringify({ compilerOptions: { allowJs: false } }),
+      'enabled/jsconfig.json': JSON.stringify({ ...base, compilerOptions: options }),
+      'disabled/jsconfig.json': JSON.stringify({
+        ...base,
+        compilerOptions: { ...options, allowJs: false },
+      }),
+      'enabled/alias.js': draw,
+      'disabled/alias.js': draw,
+      'enabled/app.js': use,
+      'disabled/app.js': use,
+      'disabled/other.ts': 'export {};',
+    });
+    for (const dir of ['enabled', 'disabled']) {
+      const config = path.join(root, dir, 'jsconfig.json');
+      const shown = JSON.parse(
+        execFileSync(process.execPath, [compilerPath('tsc'), '--project', config, '--showConfig'], {
+          encoding: 'utf8',
+        }),
+      );
+      assert.equal(shown.compilerOptions.allowJs, dir === 'enabled');
+      assert.equal(shown.files.includes('./app.js'), dir === 'enabled');
+    }
+    const { graph } = await runPipelineFromRepo(root, () => {});
+    assert.deepEqual(
+      Array.from(graph.iterRelationshipsByType('CALLS'), (edge) => [
+        edge.sourceId,
+        edge.targetId,
+      ]).sort(),
+      [
+        ['Function:disabled/app.js:render', 'Function:actual.js:draw'],
+        ['Function:enabled/app.js:render', 'Function:enabled/alias.js:draw'],
+      ],
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 it('ignores JavaScript glob matches in a TS-only solution project', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-js-solution-'));

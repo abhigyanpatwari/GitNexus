@@ -102,6 +102,78 @@ function visible([...rest]: Mixed<Blue>) { rest[2].save(); }`,
   );
 });
 
+it('keeps imported array rest bindings in their original scope', async () => {
+  await assertCachedCalls(
+    {
+      'decl.ts': `class Item { save() {} }
+class Decoy { save() {} }
+type Alias = Decoy[];
+export type Rows = Item[];
+export type Frozen = readonly Item[];
+export type Forward<T> = ReadonlyArray<T>;
+export type Nested = [Rows];`,
+      'app.ts': `import type { Rows as Alias, Frozen as Renamed, Forward, Nested } from './decl.js';
+class Item { save() {} }
+function typed(rows: Alias) { const [...rest]: Alias = rows; rest[0].save(); }
+function inferred(rows: Alias) { const [, ...rest] = rows; rest[0].save(); }
+function formal([...rest]: Renamed) { rest[0].save(); }
+function spread([, ...rest]: [string, ...Alias]) { rest[0].save(); }
+function nested([[...rest]]: Nested) { rest[0].save(); }
+function applied([...rest]: Forward<Item>) { rest[0].save(); }`,
+    },
+    [
+      ...['typed', 'inferred', 'formal', 'spread', 'nested'].map(
+        (name) => 'Function:app.ts:' + name + ' -> Method:decl.ts:Item.save#0',
+      ),
+      'Function:app.ts:applied -> Method:app.ts:Item.save#0',
+    ],
+  );
+});
+
+it('projects built-in arrays in generic tuple slots without capturing shadowed names', async () => {
+  await assertCachedCalls(
+    {
+      'decl.ts': `class Blue { save() {} }
+class T { save() {} }
+export type Matrix<T> = [Array<T>, ReadonlyArray<T>];
+export type Table<T> = [Array<Array<T>>];`,
+      'app.ts': `import type { Matrix, Table } from './decl.js';
+class Blue { save() {} }
+class Red { save() {} }
+function mutable([row]: Matrix<Blue>) { row[0].save(); }
+function immutable([, row]: Matrix<Red>) { row[0].save(); }
+function first(rows: Matrix<Blue>) { const [row] = rows; row[0].save(); }
+function local(rows: Matrix<Blue>) { const [, row] = rows; row[0].save(); }
+function nested([row]: Table<Red>) { row[0][0].save(); }
+function indirect(rows: Matrix<Blue>) { rows[0][0].save(); }
+function shadow<Blue>([row]: Matrix<Blue>) { row[0].save(); }
+function mixed([row]: Matrix<Blue | Red>) { row[0].save(); }`,
+      'consumer.ts': `import type { Matrix } from './decl.js';
+class Blue { save() {} }
+class Decoy { save() {} }
+type Array<T> = [Decoy];
+type ReadonlyArray<T> = [Decoy];
+function hidden([row]: Matrix<Blue>) { row[0].save(); }
+function hiddenReadonly([, row]: Matrix<Blue>) { row[0].save(); }
+type Own<T> = [Array<T>, ReadonlyArray<T>];
+function own([row]: Own<Blue>) { row[0].save(); }
+function ownReadonly([, row]: Own<Blue>) { row[0].save(); }`,
+    },
+    [
+      'Function:app.ts:mutable -> Method:app.ts:Blue.save#0',
+      'Function:app.ts:immutable -> Method:app.ts:Red.save#0',
+      'Function:app.ts:first -> Method:app.ts:Blue.save#0',
+      'Function:app.ts:local -> Method:app.ts:Blue.save#0',
+      'Function:app.ts:nested -> Method:app.ts:Red.save#0',
+      'Function:app.ts:indirect -> Method:app.ts:Blue.save#0',
+      'Function:consumer.ts:hidden -> Method:consumer.ts:Blue.save#0',
+      'Function:consumer.ts:hiddenReadonly -> Method:consumer.ts:Blue.save#0',
+      'Function:consumer.ts:own -> Method:consumer.ts:Decoy.save#0',
+      'Function:consumer.ts:ownReadonly -> Method:consumer.ts:Decoy.save#0',
+    ],
+  );
+});
+
 it('keeps a defaulted Map key in the first slot and its value in the second', async () => {
   await assertCachedCalls(
     {

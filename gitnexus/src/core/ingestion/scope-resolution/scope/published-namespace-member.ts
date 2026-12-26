@@ -175,6 +175,25 @@ export function indexPublishedNamespaceRoots(
   namespaceRoots.set(scopes.scopeTree, { names: roots, selectType });
 }
 
+/** Family registration gives every declaration the same body list. Preserve
+ * the augmented value for direct calls and reject unrelated namesakes. */
+export function namespaceFamilyOwner(
+  owners: Iterable<Pick<BindingRef, 'def'>>,
+  scopes: ScopeResolutionIndexes,
+): SymbolDefinition | undefined {
+  let family: readonly ScopeId[] | undefined;
+  let owner: SymbolDefinition | undefined;
+  for (const { def } of owners) {
+    const bodies = bodyScopes(def, scopes);
+    if (!bodies.length || (family && bodies !== family)) return;
+    family = bodies;
+    if (def.isOverloadSignature) continue;
+    if (!owner || owner.type === 'Namespace') owner = def;
+    else if (def.type !== 'Namespace' && def.nodeId !== owner.nodeId) return;
+  }
+  return owner;
+}
+
 /** Make a verified local alias eligible for lexical namespace lookup. */
 export function registerNamespaceAlias(scopes: ScopeResolutionIndexes, name: string): void {
   namespaceRoots.get(scopes.scopeTree)?.names.add(name);
@@ -237,7 +256,7 @@ function importedNamespaceValue(
   let published = importedMember(edge, first, scopes, purpose);
   // A direct namespace export may itself be an alias target. Other direct
   // members retain their ordinary module lookup and overload handling.
-  if (!published || (!members.length && published.def.type !== 'Namespace')) return;
+  if (!published || (!members.length && !bodyScopes(published.def, scopes).length)) return;
   // Every hop consumes a written segment, including in a cycle of re-exports.
   let index = 0;
   while (published.namespaceTargetFile && index < members.length) {

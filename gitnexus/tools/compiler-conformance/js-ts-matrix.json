@@ -122,6 +122,27 @@
       ]
     },
     {
+      "feature": "JSX component calls",
+      "reference": "jsx",
+      "contract": "Keep intrinsic tags separate from component calls. Resolve local methods, imported aliases and saved callbacks at the correct assignment on fresh and replayed graphs.",
+      "tests": [
+        {
+          "test": "javascript/test/resolution/jsx-callables.test.ts",
+          "cases": [
+            "preserves component aliases and rejects shadowed or dynamic tags in app.jsx",
+            "preserves component aliases and rejects shadowed or dynamic tags in app.tsx",
+            "separates namespace member arguments from other receivers and local names in app.jsx",
+            "keeps callback order across repeated var declarations and exported bindings in app.tsx",
+            "retains a proven call before later writes exceed the callback budget in app.jsx",
+            "separates definite callback writes from closures with unknown invocation order in app.tsx",
+            "preserves JavaScript method calls through data reads and paired tags",
+            "resolves a method only if the receiver is visible across a dynamic scope",
+            "checks the declared parameter types and arity of a local object method"
+          ]
+        }
+      ]
+    },
+    {
       "feature": "Callbacks, closures and callable aliases",
       "reference": "functions",
       "contract": "Resolve locally established callable values and their enclosing functions. Preserve branch alternatives and keep unrelated callbacks separate.",
@@ -144,6 +165,10 @@
           "test": "javascript/test/resolution/local-callable-aliases.test.ts",
           "cases": [
             "carries a local callable through a property extraction or a single-receiver bind in aliases.js",
+            "uses the last uninterrupted assignment for a captured alias in aliases.js",
+            "uses the last uninterrupted assignment for a captured alias in aliases.ts",
+            "keeps a stored method separate from local functions and parameters in aliases.js",
+            "keeps a stored method separate from local functions and parameters in aliases.ts",
             "excludes escaped, rewritten and overridden values while preserving a copied function in aliases.js"
           ]
         },
@@ -219,6 +244,7 @@
             "uses implicit Bundler resolution for included JavaScript under Preserve",
             "uses implicit Bundler resolution for included JavaScript under ESNext",
             "uses implicit Bundler resolution for included JavaScript under CommonJS",
+            "applies the compiler jsconfig default before inherited options and honors an explicit override",
             "ignores JavaScript glob matches in a TS-only solution project"
           ]
         },
@@ -398,7 +424,9 @@
           "test": "typescript/test/resolution/tuple-bindings.test.ts",
           "cases": [
             "uses the applied arguments of tuple spreads and declines uncertain slots on replay",
-            "projects only the required public field of a proven generic receiver"
+            "projects only the required public field of a proven generic receiver",
+            "keeps imported array rest bindings in their original scope",
+            "projects built-in arrays in generic tuple slots without capturing shadowed names"
           ]
         },
         "typescript/test/resolution/tuple-binding-cost.test.ts",
@@ -576,7 +604,15 @@
       "contract": "Keep type declarations distinct from value-producing members and respect enum and namespace ownership.",
       "tests": [
         "typescript/test/resolution/typescript-enum-members.test.ts",
-        "typescript/test/resolution/namespace-factories.test.ts",
+        {
+          "test": "typescript/test/resolution/namespace-factories.test.ts",
+          "cases": [
+            "binds aliases to namespaces exported directly from a module",
+            "keeps imported class and function aliases with their merged namespace",
+            "binds merged namespace aliases to one family and preserves the augmented value",
+            "retains namespace owners on replay and rejects hidden, shadowed and uncalled factories"
+          ]
+        },
         "typescript/test/resolution/same-line-types.test.ts",
         {
           "test": "typescript/test/resolution/merged-namespace-types.test.ts",

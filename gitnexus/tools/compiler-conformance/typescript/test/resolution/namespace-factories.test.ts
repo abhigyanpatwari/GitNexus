@@ -54,6 +54,70 @@ export function invalid(Alias: unknown) {
   );
 });
 
+it('binds merged namespace aliases to one family and preserves the augmented value', async () => {
+  await assertCachedCalls(
+    {
+      'page.ts': `class Values { static simple() {} }
+namespace Values { export class Task { run() {} } }
+function Tools(): void;
+function Tools(value: number): void;
+function Tools(value?: number) {}
+namespace Tools { export function call() {} }
+enum Style { Cold }
+namespace Style { export class Task { run() {} } }
+namespace More { export function first() {} }
+namespace More { export function last() {} }
+import A = Values;
+import B = Tools;
+import C = Style;
+import D = More;
+export function values() { new A.Task().run(); }
+export function tools() { B.call(); }
+export function style() { new C.Task().run(); }
+export function extra() { D.first(); D.last(); }
+export function direct() { A.simple(); B(); }
+class Task { run() {} }
+namespace Decoy { export class Task { run() {} } }
+export function shadow(A: unknown) { new A.Task().run(); }
+export function invalid() { new B.Task().run(); D.missing(); }`,
+    },
+    [
+      'Function:page.ts:values -> Class:page.ts:Values.Task',
+      'Function:page.ts:values -> Method:page.ts:Values.Task.run#0',
+      'Function:page.ts:tools -> Function:page.ts:Tools.call',
+      'Function:page.ts:style -> Class:page.ts:Style.Task',
+      'Function:page.ts:style -> Method:page.ts:Style.Task.run#0',
+      'Function:page.ts:extra -> Function:page.ts:More.first',
+      'Function:page.ts:extra -> Function:page.ts:More.last',
+      'Function:page.ts:direct -> Method:page.ts:Values.simple#0',
+      'Function:page.ts:direct -> Function:page.ts:Tools',
+    ],
+  );
+});
+
+it('keeps imported class and function aliases with their merged namespace', async () => {
+  await assertCachedCalls(
+    {
+      'ui.ts': `export class Values {}
+export namespace Values { export class Task {run(){}} }
+export function Work(x: number) {return x;}
+export namespace Work {export function show(){} function hidden(){} }`,
+      'page.ts': `import * as ui from './ui.js';
+import A = ui.Values;
+import B = ui.Work;
+export function aliased() { new A.Task().run(); B(1); B.show(); }
+export function qualified() { new ui.Values.Task().run(); ui.Work(2); ui.Work.show(); }
+export function invalid(A: unknown) { new A.Task().run(); B.hidden(); }`,
+    },
+    ['aliased', 'qualified'].flatMap((name) => [
+      'Function:page.ts:' + name + ' -> Method:ui.ts:Values.Task.run#0',
+      'Function:page.ts:' + name + ' -> Class:ui.ts:Values.Task',
+      'Function:page.ts:' + name + ' -> Function:ui.ts:Work',
+      'Function:page.ts:' + name + ' -> Function:ui.ts:Work.show',
+    ]),
+  );
+});
+
 it('binds aliases to namespaces exported directly from a module', async () => {
   await assertCachedCalls(
     {

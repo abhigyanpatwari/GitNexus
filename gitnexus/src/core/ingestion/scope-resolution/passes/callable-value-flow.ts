@@ -1528,14 +1528,17 @@ type VersionGroup = {
   history: { key: string; first: Map<string, number>; overflowAt: number };
 };
 
+function writeKey(key: string, { startLine, startCol }: Range) {
+  return `${key}\0${startLine}:${startCol}`;
+}
+
 // A long series of assignments can still have few distinct targets.
 // Allocate a budget only for bindings wide enough to reach the cap.
 function trackVersion(groups: Map<string, VersionGroup>, key: string, writes: readonly Range[]) {
   const history = { key: key + '\0*', first: new Map<string, number>(), overflowAt: Infinity };
   groups.set(key, { history, order: 0 });
   let order = 0;
-  for (const { startLine, startCol } of writes)
-    groups.set(`${key}\0${startLine}:${startCol}`, { history, order: ++order });
+  for (const write of writes) groups.set(writeKey(key, write), { history, order: ++order });
 }
 
 // Discoveries can arrive out of order via a copy. Keep the earliest capped
@@ -1590,9 +1593,32 @@ function assignedValueKey(
     if (line < at.startLine || (line === at.startLine && col <= at.startCol)) low = mid + 1;
     else high = mid;
   }
-  if (low === 0) return key;
-  const { startLine, startCol } = writes[low - 1];
-  return `${key}\0${startLine}:${startCol}`;
+  return low === 0 ? key : writeKey(key, writes[low - 1]);
+}
+
+function qualifiedBindingKey(
+  filePath: string,
+  operand: CallableFlowOperand,
+  qualified: string,
+  scopes: ScopeResolutionIndexes,
+  position?: Range,
+) {
+  const member = publishedOperand(qualified, operand.name, operand.inScope, scopes, position);
+  if (member) return `${member.def.filePath}\0${member.scope}\0${member.local}`;
+  // A qualified expression can identify a storage binding inside it, as
+  // in tbl[i]. Only a named member requires a separate receiver identity.
+  if (
+    member !== null &&
+    (operand.expressionKind !== 'bound-member' || !qualified.endsWith('.' + operand.name))
+  )
+    return;
+  let owner = operand.inScope;
+  if (scopes.scopeTree.getScope(owner)?.kind === 'Block') {
+    const root = qualified.slice(0, qualified.indexOf('.'));
+    const claim = lookupNameClaim(owner, root, scopes, { purpose: 'value', position });
+    if (claim.scope && !deferredRead(scopes, owner, claim.scope.id)) owner = claim.scope.id;
+  }
+  return `${filePath}\0${owner}\0${qualified}`;
 }
 
 function canonicalBindingKey(
@@ -1604,18 +1630,8 @@ function canonicalBindingKey(
 ): string {
   let position = operand.atRange.startLine > 0 ? operand.atRange : undefined;
   if (operand.qualifiedName) {
-    const member = publishedOperand(
-      operand.qualifiedName,
-      operand.name,
-      operand.inScope,
-      scopes,
-      position,
-    );
-    if (member) return `${member.def.filePath}\0${member.scope}\0${member.local}`;
-    // A qualified callable is not the unqualified value of its final segment.
-    // Seeding one member must not publish it through another receiver or a local.
-    if (member === null || operand.expressionKind === 'bound-member')
-      return `${filePath}\0${operand.inScope}\0${operand.qualifiedName}`;
+    const member = qualifiedBindingKey(filePath, operand, operand.qualifiedName, scopes, position);
+    if (member !== undefined) return member;
   }
   if (destination && position !== undefined) {
     const destinationPosition = position;
@@ -1657,9 +1673,12 @@ function canonicalBindingKey(
     const writes = byName[operand.name];
     if (wideBindings && writes.length >= MAX_CALLABLE_VALUE_TARGETS && !wideBindings.has(key))
       trackVersion(wideBindings, key, writes);
-    // A closure may execute before or after the write. Its own source
-    // location cannot determine which value it sees.
-    if (!destination && deferredRead(scopes, operand.inScope, claim.scope.id)) return key + '\0?';
+    if (!destination && deferredRead(scopes, operand.inScope, claim.scope.id)) {
+      // A closure's source position cannot order its execution. Only a write
+      // proven to reach every later invocation can supply a unique value.
+      const last = writes.at(-1);
+      return last?.reachesDeferredReads ? writeKey(key, last) : key + '\0?';
+    }
     return assignedValueKey(key, writes, operand, destination);
   }
   let current: ScopeId | null = operand.inScope;
