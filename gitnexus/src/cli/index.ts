@@ -552,6 +552,7 @@ program
   .command('query [search_query]')
   .description('Search the knowledge graph for execution flows related to a concept')
   .option('-q, --query <text>', 'Search query (alias for positional argument)')
+  .option('--expand-files', 'Expand and rank file pointers (default 5, --limit 1–20)')
   .option('-r, --repo <name>', 'Target repository (omit if only one indexed)')
   .option('--branch <name>', 'Scope to a specific branch index (multi-branch repos)')
   .option('-c, --context <text>', 'Task context to improve ranking')
