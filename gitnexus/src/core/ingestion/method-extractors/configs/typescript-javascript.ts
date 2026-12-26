@@ -16,7 +16,10 @@ import {
   hasMethodModifier,
   isClassField,
 } from '../../languages/typescript/callable-fields.js';
-import { methodPropertyName } from '../../languages/typescript/identifiers.js';
+import {
+  methodPropertyName,
+  primitiveInitializerType,
+} from '../../languages/typescript/identifiers.js';
 import { callableFlowName, callableKinds } from '../../languages/typescript/unbound-callables.js';
 
 // ---------------------------------------------------------------------------
@@ -36,12 +39,14 @@ function typedParameterInfo(param: SyntaxNode): ParameterInfo | undefined {
   if (!name) return;
   const typeNode = param.childForFieldName('type')?.firstNamedChild;
   const rawType = typeNode?.text?.trim() ?? null;
+  const initializer = required ? param.childForFieldName('value') : null;
   return {
     name: name.text,
-    type: typeNode ? (extractSimpleTypeName(typeNode) ?? rawType) : null,
+    type: typeNode
+      ? (extractSimpleTypeName(typeNode) ?? rawType)
+      : (primitiveInitializerType(initializer) ?? null),
     rawType,
-    isOptional:
-      param.type === 'optional_parameter' || (required && !!param.childForFieldName('value')),
+    isOptional: param.type === 'optional_parameter' || !!initializer,
     isVariadic: nestedRest,
   };
 }
@@ -81,17 +86,27 @@ function extractTsJsParameters(node: SyntaxNode): ParameterInfo[] {
     return single ? [{ name: single.text, type: null, isOptional: false, isVariadic: false }] : [];
   }
   const params: ParameterInfo[] = [];
+  let requiredPrefix = 0;
   for (const param of paramList.namedChildren) {
     const typedParameter =
       param.type === 'required_parameter' || param.type === 'optional_parameter';
     const info = typedParameter ? typedParameterInfo(param) : untypedParameterInfo(param);
-    if (info) params.push(info);
+    if (!info) continue;
+    params.push(info);
+    if (typedParameter && !info.isOptional && !info.isVariadic) requiredPrefix = params.length;
   }
   // Graph metadata omits null types. Preserve each unknown slot preceding a
   // typed parameter so an annotation never moves onto another formal.
   let typed = false;
   for (let i = params.length - 1; i >= 0; i--) {
     const param = params[i];
+    // A typed default before a required parameter accepts undefined but
+    // still occupies an argument position. Rest parameters add no minimum.
+    if (i < requiredPrefix && param.isOptional) {
+      param.isOptional = false;
+      const type = param.rawType ?? param.type;
+      if (type) param.rawType = '(' + type + ') | undefined';
+    }
     if (param.type !== null) typed = true;
     else if (typed) param.type = '';
   }

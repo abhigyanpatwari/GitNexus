@@ -397,6 +397,7 @@ export function recordIndexedInvocationFacts(filePath: string, facts: IndexedInv
   if (/\.[cm]?jsx?$/iu.test(filePath)) return;
   if (
     !facts.constructionSources &&
+    !facts.contractOperands &&
     !Object.keys(facts.calls).length &&
     !Object.keys(facts.members).length
   )

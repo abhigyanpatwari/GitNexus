@@ -31,7 +31,11 @@ import {
 } from '../../scope-resolution/scope/walkers.js';
 import { narrowOverloadCandidates } from '../../scope-resolution/passes/overload-narrowing.js';
 import { resolveDefGraphId, simpleQualifiedName } from '../../scope-resolution/graph-bridge/ids.js';
-import { methodContractSignatures, type MethodContract } from '../../heritage-substitutions.js';
+import {
+  mapNamedTypeOperands,
+  methodContractSignatures,
+  type MethodContract,
+} from '../../heritage-substitutions.js';
 import { recordPrototypeWrite } from './receiver-binding.js';
 import { classMemberSide, classScope } from './awaited.js';
 import { declaredNamespaceValue } from '../../scope-resolution/scope/published-namespace-member.js';
@@ -67,7 +71,7 @@ import { assignmentAt } from './receiver-guards.js';
 import { syntaxOffsets, withoutTypeComments } from '../../utils/type-parameters.js';
 import { boundIndexSignature } from './index-signatures.js';
 import { tupleElements } from './tuple-elements.js';
-import { isNamedType } from './interpret.js';
+import { isNamedType, nonNullableArms } from './interpret.js';
 import {
   accessibleFrom,
   annotatedObjectScope,
@@ -78,6 +82,7 @@ import {
   methodAccess,
   isProjectedCall,
   classArgumentMatch,
+  contractDeclaration,
   projectionDeclarations,
   primitiveResultAlias,
 } from './type-projections.js';
@@ -182,9 +187,10 @@ function collectMethodOwner(
   }
   if (!previous) {
     firstOwner.set(def.qualifiedName, def);
+    // A single interface signature can be implemented by an overload set.
+    contracts.add(def);
     return;
   }
-  contracts.add(previous);
   contracts.add(def);
   const name = simpleQualifiedName(def) ?? '';
   addResultOwner(methodOwners, name, previous.ownerId);
@@ -1750,20 +1756,148 @@ type MethodGroup = {
   representative?: GraphNode | null;
   declarations: GraphNode[];
   signatures: MethodContract[];
+  single?: MethodContract;
 };
 
-// A same-spelled result name in another file need not denote the same type.
+// Comparison-only identities never appear in the graph. A leading double
+// zero is neither an identifier nor a valid TypeScript numeric literal, so
+// specialization cannot mistake an identity for a formal or a literal.
+const contractTypes = new WeakMap<ScopeResolutionIndexes['scopeTree'], Map<string, string>>();
+
+function contractToken(key: string, indexes: ScopeResolutionIndexes) {
+  let tokens = contractTypes.get(indexes.scopeTree);
+  if (!tokens) {
+    tokens = new Map();
+    contractTypes.set(indexes.scopeTree, tokens);
+  }
+  let token = tokens.get(key);
+  if (!token) {
+    token = '00' + tokens.size;
+    tokens.set(key, token);
+  }
+  return token;
+}
+
+/** Ignore trivia at type delimiters without changing quoted literals or
+ * combining adjacent keywords. Identities are only compared, never persisted. */
+function contractSpelling(text: string) {
+  if (!/\s|\//u.test(text)) return text;
+  const type = withoutTypeComments(text);
+  let result = '',
+    start = 0;
+  for (const i of syntaxOffsets(type)) {
+    if (i < start || !/\s/u.test(type[i])) continue;
+    let end = i + 1;
+    while (end < type.length && /\s/u.test(type[end])) end++;
+    result += type.slice(start, i);
+    if (!'[{(:,|&<'.includes(type[i - 1]) && !']}):,|&>'.includes(type[end])) result += ' ';
+    start = end;
+  }
+  return result + type.slice(start);
+}
+
+type SignatureContext = Parameters<typeof contractDeclaration>[1];
+
+function normalizeContractType(type: string, context: SignatureContext, method?: SymbolDefinition) {
+  if (!type || primitiveTypes.has(type) || type === 'void') return type;
+  const normalize = (name: string) => {
+    if (primitiveTypes.has(name)) return name;
+    const local = method?.typeParameters?.findIndex((p) => p.name === name) ?? -1;
+    if (local >= 0) {
+      const bound = method?.typeParameters?.[local].bound;
+      const token = contractToken('param:' + local, context.indexes);
+      if (!bound) return token;
+      const constraint = normalizeContractType(bound, context);
+      return constraint ? token + '<' + constraint + '>' : '';
+    }
+    const declaration = contractDeclaration(name, context);
+    return declaration ? contractToken(declaration.nodeId, context.indexes) : name;
+  };
+  const named = mapNamedTypeOperands(type, normalize);
+  if (named !== undefined) {
+    const result = contractSpelling(named);
+    if (result.includes('|')) {
+      const parts = result.split('|');
+      if (parts.every((t) => /^00\d+$/u.test(t) || primitiveTypes.has(t)))
+        return parts.sort().join('|');
+    }
+    return result;
+  }
+  const file = method?.filePath ?? context.indexes.scopeTree.getScope(context.scope)?.filePath;
+  const offsets =
+    file &&
+    projectionDeclarations(context.indexes)?.get(file)?.indexedInvocations?.contractOperands?.[
+      type
+    ];
+  if (!offsets) return '';
+  let result = '',
+    last = 0;
+  for (let i = 0; i < offsets.length; i += 2) {
+    result += type.slice(last, offsets[i]) + normalize(type.slice(offsets[i], offsets[i + 1]));
+    last = offsets[i + 1];
+  }
+  return contractSpelling(result + type.slice(last));
+}
+
+/** Actuals are named by the child declaration, which may use different imports. */
+export const normalizeTsHeritageArgument: NonNullable<
+  ScopeResolver['normalizeNullableHeritageSignature']
+> = (type, context) =>
+  context && methodOverloads.get(context.indexes.scopeTree)?.methodOwners.size
+    ? normalizeContractType(type, { ...context, position: undefined }) || null
+    : type;
+
+function contractSignature(
+  method: SymbolDefinition,
+  indexes: ScopeResolutionIndexes,
+): MethodContract {
+  const position = method.declarationRange;
+  const types = method.declaredParameterTypes ?? method.parameterTypes;
+  const scope =
+    position && makeScopeId({ filePath: method.filePath, range: position, kind: 'Function' });
+  const normalize = (type: string) =>
+    scope ? normalizeContractType(type, { scope, position, indexes }, method) : type;
+  return {
+    parameterTypes: types?.map(normalize),
+    variadic:
+      method.parameterCount === undefined &&
+      method.parameterTypes?.at(-1) === 'params' &&
+      !!method.declaredParameterTypes,
+    parameterCount: method.parameterCount,
+    requiredParameterCount: method.requiredParameterCount,
+    returnType: method.returnType && normalize(method.returnType),
+  };
+}
+
 function coversOverload(
   parameters: readonly string[],
   required: readonly string[],
   result: string,
+  minimum: number | undefined,
+  requiredMinimum: number | undefined,
 ) {
   if (parameters.length !== required.length) return false;
-  if (!primitiveTypes.has(result) && result !== 'void') return false;
-  return parameters.every(
-    (parameter, i) =>
-      primitiveUnionAccepts(parameter, required[i], undefined, false, false) === true,
-  );
+  if (!primitiveTypes.has(result) && result !== 'void' && !result.startsWith('00')) return false;
+  return parameters.every((parameter, i) => {
+    if (
+      i >= (requiredMinimum ?? 0) &&
+      i < (minimum ?? parameters.length) &&
+      primitiveUnionAccepts(parameter, 'undefined', undefined, false, false) !== true
+    )
+      return false;
+    if (required[i].startsWith('00') && parameter.includes('|')) {
+      const parts = primitiveAlternatives(parameter);
+      if (
+        parts.every((t) => /^00\d+$/u.test(t) || primitiveTypes.has(t)) &&
+        parts.includes(required[i])
+      )
+        return true;
+    }
+    return (
+      parameter === required[i] ||
+      primitiveUnionAccepts(parameter, required[i], undefined, false, false) === true
+    );
+  });
 }
 
 function addMethodContract(
@@ -1772,6 +1906,7 @@ function addMethodContract(
   node: GraphNode,
   method: SymbolDefinition,
   isInterface: boolean,
+  indexes: ScopeResolutionIndexes,
 ) {
   const key = owner + '\0' + method.qualifiedName;
   let group = groups.get(key);
@@ -1781,27 +1916,33 @@ function addMethodContract(
   }
   if (!method.isOverloadSignature) {
     group.representative = group.representative === undefined ? node : null;
+    if (!group.signatures.length) group.single = contractSignature(method, indexes);
     return;
   }
   if (isInterface && group.declarations.length === 1) group.representative = group.declarations[0];
   group.declarations.push(node);
-  group.signatures.push({
-    parameterTypes: method.declaredParameterTypes ?? method.parameterTypes,
-    parameterCount: method.parameterCount,
-    returnType: method.returnType,
-    requiredParameterCount: isInterface ? method.requiredParameterCount : undefined,
-  });
+  group.signatures.push(contractSignature(method, indexes));
+}
+
+function contractOwner(
+  method: SymbolDefinition,
+  indexes: ScopeResolutionIndexes,
+  names: OverloadFamilies['methodOwners'],
+) {
+  if (!method.ownerId || !names.has(simpleQualifiedName(method) ?? '')) return;
+  const owner = indexes.defs.get(method.ownerId);
+  if (owner?.type === 'Interface' || owner?.type === 'Class') return owner;
 }
 
 /** One class body can satisfy several signatures. An interface overload
  * set is one property, represented by its first declaration. */
 export const registerTsMethodContracts = ((graph, _files, lookup, indexes) => {
-  const methods = methodOverloads.get(indexes.scopeTree)?.contracts;
-  if (!methods?.size) return;
+  const overloads = methodOverloads.get(indexes.scopeTree);
+  if (!overloads?.methodOwners.size) return;
   const groups = new Map<string, MethodGroup>();
-  for (const method of methods) {
-    const owner = method.ownerId && indexes.defs.get(method.ownerId);
-    if (owner?.type !== 'Interface' && owner?.type !== 'Class') continue;
+  for (const method of overloads.contracts) {
+    const owner = contractOwner(method, indexes, overloads.methodOwners);
+    if (!owner) continue;
     const methodId = resolveDefGraphId(method.filePath, method, lookup);
     const node = methodId ? graph.getNode(methodId) : undefined;
     if (node?.label !== 'Method') continue;
@@ -1809,24 +1950,26 @@ export const registerTsMethodContracts = ((graph, _files, lookup, indexes) => {
     const key = isInterface
       ? resolveDefGraphId(owner.filePath, owner, lookup)
       : owner.nodeId + ':' + node.properties.isStatic;
-    if (key) addMethodContract(groups, key, node, method, isInterface);
+    if (key) addMethodContract(groups, key, node, method, isInterface, indexes);
   }
-  publishMethodContracts(groups);
+  groups.forEach(publishMethodContracts);
 }) satisfies NonNullable<ScopeResolver['emitPostResolutionEdges']>;
 
-function publishMethodContracts(groups: ReadonlyMap<string, MethodGroup>) {
-  for (const { representative, declarations, signatures } of groups.values()) {
-    if (!representative) continue;
-    if (!signatures.length) {
-      if (representative.properties.visibility === 'public')
-        methodContractSignatures.set(representative, { coversOverload });
-      continue;
-    }
-    for (const node of declarations) {
-      if (node !== representative) methodContractSignatures.set(node, { signatures: [] });
-    }
-    methodContractSignatures.set(representative, { signatures });
+function publishMethodContracts({ representative, declarations, signatures, single }: MethodGroup) {
+  if (!representative) {
+    if (declarations.length === 1 && representative === undefined)
+      methodContractSignatures.set(declarations[0], { single: signatures[0] });
+    return;
   }
+  if (!signatures.length) {
+    if (representative.properties.visibility === 'public')
+      methodContractSignatures.set(representative, { coversOverload, single });
+    return;
+  }
+  for (const node of declarations) {
+    if (node !== representative) methodContractSignatures.set(node, { signatures: [] });
+  }
+  methodContractSignatures.set(representative, { signatures, coversOverload });
 }
 
 /** Join worker facts after imports and their local aliases have been bound. */
@@ -2299,11 +2442,7 @@ function acceptsPrimitiveArguments(
 ): ArgumentCompatibility {
   if (!signature.declarationRange) return undefined;
   const count = check.call.types.length;
-  if (
-    (signature.parameterCount !== undefined && count > signature.parameterCount) ||
-    count < (signature.requiredParameterCount ?? 0)
-  )
-    return false;
+  if (rejectsArgumentCount(signature, check.site, check.indexes, count)) return false;
   const scope = check.indexes.scopeTree.getScope(
     makeScopeId({
       filePath: signature.filePath,
@@ -2416,12 +2555,15 @@ export const resolveTsMemberArguments: ScopeResolver['resolveReceiverMember'] = 
   if (
     !site.argumentTypes ||
     (!indexed &&
+      !site.spreadArguments &&
       !argumentsByCall.has(site) &&
       !evidenceByCall.has(site) &&
       !site.argumentTypes.some(isNullish))
   )
     return undefined;
   const methods = methodsForArguments(owner, name, indexes, model, excludeMember);
+  if (methods.length === 1 && site.spreadArguments && !methods[0].isOverloadSignature)
+    return resolveTsOverloadSet([...methods], site, indexes);
   if (methods.length < 2) return undefined;
   const signatures = methods.filter((def) => def.isOverloadSignature);
   // Static and instance overload families can share an owner and a spelling.
@@ -3027,6 +3169,81 @@ function rejectsAccess(
   return !accessibleFrom(def.ownerId, access, site, indexes, receiver);
 }
 
+// A trailing parameter that admits void may be omitted. A required
+// undefined parameter still occupies a slot, as does a leading default.
+function omittedVoidParameters(
+  def: SymbolDefinition,
+  count: number,
+  indexes: ScopeResolutionIndexes,
+) {
+  const min = def.requiredParameterCount;
+  const types = def.declaredParameterTypes ?? def.parameterTypes;
+  if (min === undefined || count < 0 || count >= min || !types || !def.declarationRange)
+    return false;
+  const scope = makeScopeId({
+    filePath: def.filePath,
+    range: def.declarationRange,
+    kind: 'Function',
+  });
+  for (let i = count; i < min; i++) {
+    const type = types[i];
+    if (
+      !type ||
+      !nonNullableArms(type).some((part) => {
+        if (part === 'void') return true;
+        if (!isNamedType(part) || primitiveTypes.has(part)) return false;
+        const resolved = primitiveResultAlias(
+          part,
+          { scope, position: def.declarationRange, indexes },
+          true,
+        );
+        return resolved && nonNullableArms(resolved).includes('void');
+      })
+    )
+      return false;
+  }
+  return true;
+}
+
+function rejectsArgumentCount(
+  def: SymbolDefinition,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  count = site.arity,
+) {
+  const call = count === site.arity ? site : { ...site, arity: count };
+  return (
+    typescriptArityCompatibility(def, call) === 'incompatible' &&
+    !omittedVoidParameters(def, count, indexes)
+  );
+}
+
+// Imported functions can bypass lexical overload selection. A missing result
+// annotation has no bearing on a typed declaration's minimum argument count.
+function rejectsUntypedFunctionArity(
+  def: SymbolDefinition,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  file: string,
+) {
+  if (
+    def.type !== 'Function' ||
+    def.isOverloadSignature ||
+    !/\.[cm]?tsx?$/iu.test(def.filePath) ||
+    !/\.[cm]?tsx?$/iu.test(file)
+  )
+    return false;
+  if (!site.spreadArguments && typescriptArityCompatibility(def, site) !== 'incompatible')
+    return false;
+  const evidence =
+    site.spreadArguments &&
+    projectionDeclarations(indexes)?.get(file)?.callArguments?.[callRangeKey(site.atRange)];
+  const arity = site.spreadArguments ? expandedSpreadArity(site, indexes, evidence) : site.arity;
+  if (arity === undefined) return false;
+  if (rejectsArgumentCount(def, site, indexes, arity)) return true;
+  return arity > 0 && selectProjectOverload([def], site, indexes) === null;
+}
+
 function hasCallableResult(def: SymbolDefinition, indexes: ScopeResolutionIndexes) {
   if (def.isOverloadSignature) return false;
   return (
@@ -3043,7 +3260,8 @@ export function rejectsFunctionCall(
   file: string,
 ) {
   if (def.type === 'Method' && rejectsAccess(def, site, indexes, file)) return true;
-  if (!hasCallableResult(def, indexes)) return false;
+  if (!hasCallableResult(def, indexes))
+    return rejectsUntypedFunctionArity(def, site, indexes, file);
   // A JavaScript function can omit a written parameter. Inferring its
   // constructed return value does not turn that parameter into a required one.
   if (
@@ -3066,8 +3284,7 @@ export function rejectsFunctionCall(
     projectionDeclarations(indexes)?.get(file)?.explicitCallTypes?.[callRangeKey(site.atRange)]
   )
     return true;
-  if (!hasSpreadArguments(site) && typescriptArityCompatibility(def, site) === 'incompatible')
-    return true;
+  if (!hasSpreadArguments(site) && rejectsArgumentCount(def, site, indexes)) return true;
   if (!site.arity) return false;
   const selected = selectProjectOverload([def], site, indexes);
   return mentionsSelf(def.returnType) ? selected !== def : selected === null;

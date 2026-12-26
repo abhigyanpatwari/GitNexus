@@ -535,7 +535,8 @@ function typeAliasApplication(type: SyntaxNode): Projection | undefined {
   if (type.type === 'union_type') return primitiveUnionProjection(type) ?? nullableAlias(type);
   if (
     type.type === 'literal_type' ||
-    (type.type === 'predefined_type' && (type.text === 'any' || type.text === 'unknown'))
+    (type.type === 'predefined_type' &&
+      (type.text === 'any' || type.text === 'unknown' || type.text === 'void'))
   )
     return { kind: 'opaque', argumentType: type.text };
   if (type.type === 'predefined_type' && primitives.has(type.text))
@@ -588,6 +589,7 @@ function primitiveUnionProjection(type: SyntaxNode): Projection | undefined {
         part === 'undefined' ||
         part === 'unknown' ||
         part === 'any' ||
+        part === 'void' ||
         isLiteralParameter(part),
     )
   )
@@ -870,6 +872,7 @@ function includeProjection(
   return !!(
     channel?.projections ||
     channel?.commonJsObjectExport ||
+    channel?.indexedInvocations?.contractOperands ||
     channel?.receiverGuards ||
     channel?.valueAliases ||
     channel?.explicitCallTypes ||
@@ -1641,6 +1644,19 @@ export function bindImportTypeReferences(
     }
   }
   return bindings;
+}
+
+/** Follow plain type aliases in their own modules, preserving nominal identity. */
+export function contractDeclaration(name: string, context: Context) {
+  const workspace = workspaces.get(context.indexes.scopeTree);
+  let def = aliasTypeOwner({ kind: 'alias', type: name }, context);
+  for (let i = 0; i < INTERSECTION_LIMIT; i++) {
+    if (def?.type !== 'TypeAlias' || def.typeParameters?.length || !def.declarationRange)
+      return def;
+    const next = at(workspace, def.filePath, def.declarationRange);
+    if (next?.kind !== 'alias' && next?.kind !== 'import') return def;
+    def = aliasTypeOwner(next, contextFor(def.filePath, def.declarationRange, context.indexes));
+  }
 }
 
 function aliasProjectionTarget(

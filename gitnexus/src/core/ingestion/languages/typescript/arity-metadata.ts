@@ -10,8 +10,9 @@
  *     `undefined`, which `typescriptArityCompatibility` treats as
  *     "max unknown" — the candidate stays eligible at
  *     `argCount >= required` (mirrors Python `*args` / C# `params`).
- *   - Optional (`p?: T`) and defaulted (`p: T = …`) parameters both
- *     contribute to `optionalCount`;
+ *   - Optional (`p?: T`) and trailing defaulted (`p: T = …`) parameters
+ *     contribute to `optionalCount`. Defaults preceding a required slot
+ *     can receive undefined but still count toward the minimum.
  *     `requiredParameterCount = total − optionalCount`.
  *   - `parameterTypes` collects declared type-annotation text for
  *     overload narrowing; TypeScript supports function overloading
@@ -65,6 +66,7 @@ interface TsArityMetadata {
 
 function overloadParameterType(parameter: ParameterInfo): string {
   if (parameter.rawType != null) return parameter.rawType;
+  if (parameter.type) return parameter.type;
   // An unannotated identifier is implicit any. A binding pattern constrains the
   // argument's shape, and a rest parameter represents a sequence of arguments.
   if (parameter.isVariadic || parameter.name.startsWith('{') || parameter.name.startsWith('['))
@@ -110,7 +112,7 @@ export function computeTsArityMetadata(
     parameterCount: hasRest ? undefined : params.length,
     requiredParameterCount: field ? requiredPrefix : minimum,
     parameterTypes,
-    ...(isOverloadSignature && (needsWrittenTypes || hasRest)
+    ...(needsWrittenTypes || (isOverloadSignature && hasRest)
       ? { declaredParameterTypes: params.map(overloadParameterType) }
       : {}),
   };
@@ -131,7 +133,11 @@ function parameterMetadata(params: readonly ParameterInfo[], isOverloadSignature
     else if (p.isOptional) optionalCount++;
     else requiredPrefix = index + 1;
     const t = stripGenericsAndArraySuffix(p.type ?? '');
+    // The receiver-oriented projection can erase a void arm or the
+    // undefined accepted by a default before a later required argument.
     if (isOverloadSignature && overloadParameterType(p) !== t) needsWrittenTypes = true;
+    if ((!p.rawType && p.type) || p.rawType?.includes('void') || p.rawType?.includes('undefined'))
+      needsWrittenTypes = true;
     // A missing annotation is a wildcard for overload selection. Keep this
     // projection separate even when the graph preserves the same empty slot.
     if (t === '' || t !== sharedTypes[index]) {

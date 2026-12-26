@@ -576,6 +576,7 @@ interface ScopedHeritageEdge {
   base: string;
   childDef: string;
   baseDef: string;
+  supplied: number;
   scope: ScopeId;
   needsScope: boolean;
 }
@@ -692,23 +693,31 @@ function preEmitInheritanceEdges(
     if (site.typeArguments !== undefined) {
       recordTypeArguments(callerGraphId, targetGraphId, site.typeArguments);
     }
-    const needsScope =
-      substitutions !== undefined && needsScopedHeritageArguments(site.typeArguments, provider);
+    // An entirely defaulted base has no written type arguments.
+    const args =
+      site.typeArguments ??
+      (scopedEdges &&
+      !provider.specializeNullableHeritageFormal &&
+      targetDef.typeParameters?.[0]?.defaultType
+        ? []
+        : undefined);
+    const needsScope = substitutions !== undefined && needsScopedHeritageArguments(args, provider);
     substitutions?.registerBase(
       callerGraphId,
       targetGraphId,
       targetDef,
-      site.typeArguments,
+      args,
       callerClass,
       provider,
       needsScope,
     );
-    if (scopedEdges && site.typeArguments?.length && targetDef.typeParameters?.length) {
+    if (scopedEdges && args && targetDef.typeParameters?.length) {
       scopedEdges.push({
         child: callerGraphId,
         base: targetGraphId,
         childDef: callerClass.nodeId,
         baseDef: targetDef.nodeId,
+        supplied: args.length,
         scope: site.inScope,
         needsScope,
       });
@@ -1652,11 +1661,39 @@ export function runScopeResolution(
       return reachesNullable;
     };
     const normalize = nullableChildren.size > 0 && provider.normalizeNullableHeritageSignature;
-    if (normalize) {
+    // Providers without nullable specialization can still need type identities
+    // from the declaration that supplied a base argument.
+    const normalizeArgument = provider.specializeNullableHeritageFormal
+      ? normalize
+      : provider.normalizeNullableHeritageSignature;
+    if (normalizeArgument) {
       for (const edge of scopedEdges ?? []) {
-        if (!participates(edge.childDef)) continue;
-        input.heritageSubstitutions.normalizeBase(edge.child, edge.base, (type) =>
-          normalize(type, { scope: edge.scope, indexes }),
+        if (normalize && !participates(edge.childDef)) continue;
+        const base = finalized.defs.byId.get(edge.baseDef);
+        const parameters = base?.typeParameters;
+        let defaults;
+        if (
+          !normalize &&
+          parameters &&
+          parameters.length > edge.supplied &&
+          base?.declarationRange
+        ) {
+          const scope = makeScopeId({
+            filePath: base.filePath,
+            range: base.declarationRange,
+            kind: 'Class',
+          });
+          defaults = {
+            parameters,
+            supplied: edge.supplied,
+            normalize: (type: string) => normalizeArgument(type, { scope, indexes }),
+          };
+        }
+        input.heritageSubstitutions.normalizeBase(
+          edge.child,
+          edge.base,
+          (type) => normalizeArgument(type, { scope: edge.scope, indexes }),
+          defaults,
         );
       }
     }

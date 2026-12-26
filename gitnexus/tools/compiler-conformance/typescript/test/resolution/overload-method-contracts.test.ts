@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
+import { compilerReport } from '../../compiler-report.mjs';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 
 it('matches each interface property once using the public overloads even when their order differs', async () => {
@@ -284,7 +285,8 @@ export function invalid(repo: Repo) { return repo.find(); }`,
       'Function:app.ts:through -> Method:app.ts:Lookup.find#1@2:2',
       'Function:app.ts:direct -> Method:app.ts:Repo.find#1',
     ],
-    ({ graph }) => {
+    ({ graph, repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool) compilerReport(repoPath, ['app.ts:16:50 TS2554']);
       assert.deepEqual(
         [...graph.iterRelationshipsByType('METHOD_IMPLEMENTS')].map(({ sourceId, targetId }) => [
           sourceId,
@@ -292,6 +294,638 @@ export function invalid(repo: Repo) { return repo.find(); }`,
         ]),
         [['Method:app.ts:Repo.find#1', 'Method:app.ts:Lookup.find#1@2:2']],
       );
+    },
+  );
+});
+
+async function assertContracts(
+  files: Record<string, string>,
+  diagnostics: string[],
+  expected: string[][],
+) {
+  await assertCachedCalls(files, [], ({ graph, repoPath, usedWorkerPool }) => {
+    if (usedWorkerPool) compilerReport(repoPath, diagnostics);
+    assert.deepEqual(
+      [...graph.iterRelationshipsByType('METHOD_IMPLEMENTS')]
+        .map(({ sourceId, targetId }) => [sourceId, targetId])
+        .sort(),
+      expected,
+    );
+  });
+}
+
+it('matches imported overload results by declaration and rejects a same-name local class', async () => {
+  await assertContracts(
+    {
+      'contract.ts': `export class Product { private tag = 0; }
+export interface Contract {
+  find(x: string): Product;
+  find(x: number): Product;
+}`,
+      'implementation.ts': `import { Contract, Product as ImportedProduct } from './contract.js';
+export class Repo implements Contract {
+  find(x: number): ImportedProduct;
+  find(x: string): ImportedProduct;
+  find(x: string | number): ImportedProduct { throw x; }
+}`,
+      'decoy.ts': `import { Contract } from './contract.js';
+class Product { private tag=1; }
+export class Incorrect implements Contract {
+  find(x: number): Product;
+  find(x: string): Product;
+  find(x: string | number): Product { throw x; }
+}`,
+    },
+    ['decoy.ts:4:2 TS2416', 'decoy.ts:5:2 TS2416', 'decoy.ts:6:2 TS2416'],
+    [['Method:implementation.ts:Repo.find#1', 'Method:contract.ts:Contract.find#1@3:2']],
+  );
+});
+
+it('accepts contract signatures covered by public overloads in either order', async () => {
+  await assertContracts(
+    {
+      'wide.ts': `interface Contract {
+  find(x: string): string;
+  find(x: number): string;
+}
+export class Wide implements Contract {
+  find(x: string | number): string;
+  find(x: boolean): string;
+  find(x: string | number | boolean): string { throw x; }
+}
+export class Narrow implements Contract {
+  find(x: number): string;
+  find(x: boolean): string;
+  find(x: string | number | boolean): string { throw x; }
+}
+export class WrongReturn implements Contract {
+  find(x: string | number): number;
+  find(x: boolean): number;
+  find(x: string | number | boolean): number { throw x; }
+}
+export class Second implements Contract {
+  find(x: boolean): string;
+  find(x: number | string): string;
+  find(x: string | number | boolean): string { throw x; }
+}
+export class Split implements Contract {
+  find(x: boolean | number): string;
+  find(x: string): string;
+  find(x: string | number | boolean): string { throw x; }
+}`,
+    },
+    [11, 12, 13, 16, 17, 18].map((line) => 'wide.ts:' + line + ':2 TS2416'),
+    ['Second', 'Split', 'Wide'].map((owner) => [
+      'Method:wide.ts:' + owner + '.find#1',
+      'Method:wide.ts:Contract.find#1@2:2',
+    ]),
+  );
+});
+
+it('uses each declaration’s imports for generic bases, composite types and mixed overloads', async () => {
+  await assertContracts(
+    {
+      'model.ts': `export class Product { private tag = 1; }
+export interface Base<Product> {
+  load(x: number): Product;
+  load(x: string): Product;
+}
+export interface Save {
+  save(value: Product[]): Promise<Product>;
+  save(value: string): Promise<Product>;
+}
+export interface Setter {
+  set(value:Product, key:string):Product;
+  set(value:Product, key:number):Product;
+}
+export interface Pair {
+  put(x: string, y?: number): Product;
+  put(x: number, y?: string): Product;
+}
+export class Parent<T> {
+  load(x: number): T;
+  load(x: string): T;
+  load(x: number | string): T { throw x; }
+}`,
+      'ok.ts': `import { Product as Left, Product as Right, Base, Save, Setter, Pair, Parent } from './model.js';
+export class Through extends Parent<Left> implements Base<Right> {}
+export class Good implements Save {
+  save(x: Left[]): Promise<Right>;
+  save(x: string): Promise<Right>;
+  save(x: Left[] | string): Promise<Right> { throw x; }
+}
+export class Both implements Setter {
+  set(x: Left, key: string | number): Right;
+  set(x: boolean): Right;
+  set(x: Left | boolean, key?: string | number): Right { throw x; }
+}
+export class Trailing implements Pair {
+  put(x: number | string, y?: number | string): Left { throw y; }
+}`,
+      'bad.ts': `import { Product as Real, Base, Save, Setter, Pair, Parent } from './model.js';
+class Product {private tag = 1;}
+export class WrongBase extends Parent<Product> implements Base<Real> {}
+export class BadInput implements Save {
+  save(x: Product[]): Promise<Real>;
+  save(x: string): Promise<Real>;
+  save(x: Product[] | string): Promise<Real> { throw x; }
+}
+export class BadReturn implements Save {
+  save(x: Real[]): Promise<Product>;
+  save(x: string): Promise<Product>;
+  save(x: Real[] | string): Promise<Product> { throw x; }
+}
+export class Bad implements Setter {
+  set(x: Product, key: string | number): Real;
+  set(x: boolean): Real;
+  set(x: Product | boolean, key?: string | number): Real { throw x; }
+}
+export class Required implements Pair {
+  put(x: string | number = 0, y: string | number): Real { throw y; }
+}`,
+    },
+    [
+      'bad.ts:3:13 TS2420',
+      ...[5, 6, 7, 10, 11, 12, 15, 16, 17, 20].map((line) => 'bad.ts:' + line + ':2 TS2416'),
+    ].sort(),
+    [
+      ['Method:model.ts:Parent.load#1', 'Method:model.ts:Base.load#1@3:2'],
+      ['Method:ok.ts:Both.set#2', 'Method:model.ts:Setter.set#2@11:2'],
+      ['Method:ok.ts:Good.save#1', 'Method:model.ts:Save.save#1@7:2'],
+      ['Method:ok.ts:Trailing.put#2', 'Method:model.ts:Pair.put#2@15:2'],
+    ],
+  );
+});
+
+it('keeps property labels and nested type operands separate in overload results', async () => {
+  await assertContracts(
+    {
+      'library.ts': `export class Product { private tag = 1; }
+export interface Api {
+  find(x: number): { value: Product };
+  find(x: string): { value: Product };
+}
+export interface FunctionApi {
+  create(x: number): () => Product;
+  create(x: string): () => Product;
+}`,
+      'impl.ts': `import { Api, FunctionApi, Product as Item } from './library.js';
+class Product { private tag = 1; }
+export class Decoy implements Api {
+  find(x: number): { value: Product };
+  find(x: string): { value: Product };
+  find(x: string | number): { value: Product } { throw x; }
+}
+export class Real implements Api {
+  find(x: number): { value: Item };
+  find(x: string): { value: Item };
+  find(x: string | number): { value: Item } { throw x; }
+}
+export class Bad implements FunctionApi {
+  create(x: number): () => Product;
+  create(x: string): () => Product;
+  create(x: string | number): () => Product { throw x; }
+}
+export class Good implements FunctionApi {
+  create(x: number): () => Item;
+  create(x: string): () => Item;
+  create(x: string | number): () => Item { throw x; }
+}`,
+    },
+    [4, 5, 6, 14, 15, 16].map((line) => 'impl.ts:' + line + ':2 TS2416').sort(),
+    [
+      ['Method:impl.ts:Good.create#1', 'Method:library.ts:FunctionApi.create#1@7:2'],
+      ['Method:impl.ts:Real.find#1', 'Method:library.ts:Api.find#1@3:2'],
+    ],
+  );
+});
+
+it('matches a union of imported parameter types without treating declarations as numbers', async () => {
+  await assertContracts(
+    {
+      'types.ts': `export class A { private id = 1; }
+export class B { private id = 2; }
+export interface Foo {
+  value(x: A): string;
+  value(x: B): string;
+}
+export interface Alias {
+  get(x: number): A;
+  get(x: string): A;
+}`,
+      'impl.ts': `import { A as First, B as Second, Foo, Alias } from './types.js';
+export class Negative implements Foo {
+  value(x: number): string;
+  value(x: string): string;
+  value(x: number | string): string { throw x; }
+}
+export class Positive implements Foo {
+  value(x: First | Second): string;
+  value(x: string): string;
+  value(x: First | Second | string): string { throw x; }
+}
+export class Fake implements Alias {
+  get(x: number): 0;
+  get(x: string): 0;
+  get(x: number | string): 0 { throw x; }
+}`,
+    },
+    [3, 4, 5, 13, 14, 15].map((line) => 'impl.ts:' + line + ':2 TS2416').sort(),
+    [['Method:impl.ts:Positive.value#1', 'Method:types.ts:Foo.value#1@4:2']],
+  );
+});
+
+it('keeps class parameters distinct from the declarations they shadow', async () => {
+  await assertContracts(
+    {
+      'lib.ts': `export class Product { private tag = 1; }
+export interface Contract {
+  find(x: Product): Product;
+  find(x: string): Product;
+}
+export interface Lookup {
+  use(x: number): Product;
+  use(x: string): Product;
+}`,
+      'impl.ts': `import { Product, Contract, Lookup } from './lib.js';
+export class SameSpelling implements Lookup {
+  use(x: string): Product;
+  use(x: number): Product;
+  use(x: string | number): Product { throw x; }
+}
+export class SameSpellingParameter implements Contract {
+  find(x: Product): Product;
+  find(x: string): Product;
+  find(x: Product | string): Product { throw x; }
+}
+export class Generic<Product> implements Lookup {
+  use(x: number): Product;
+  use(x: string): Product;
+  use(x: number | string): Product { throw x; }
+}
+export class Doubled<Product> implements Contract {
+  find(x: Product): Product;
+  find(x: string): Product;
+  find(x: Product | string): Product { throw x; }
+}`,
+    },
+    [13, 14, 15, 18, 19, 20].map((line) => 'impl.ts:' + line + ':2 TS2416'),
+    [
+      ['Method:impl.ts:SameSpelling.use#1', 'Method:lib.ts:Lookup.use#1@7:2'],
+      ['Method:impl.ts:SameSpellingParameter.find#1', 'Method:lib.ts:Contract.find#1@3:2'],
+    ],
+  );
+});
+
+it('matches a variadic overload only to the same declared rest parameter', async () => {
+  await assertContracts(
+    {
+      'app.ts': `interface Lookup {
+  find(...xs: string[]): string;
+  find(...xs: number[]): string;
+}
+export class Exact implements Lookup {
+  find(...xs: number[]): string;
+  find(...xs: string[]): string;
+  find(...xs: (number|string)[]): string {return xs.join('');}
+}
+export class Partial implements Lookup {
+  find(...xs: string[]): string;
+  find(...xs: boolean[]): string;
+  find(...xs: any[]): string {return xs.join('');}
+}
+export class Ordinary implements Lookup {
+  find(xs: string[]): string;
+  find(xs: number[]): string;
+  find(xs: any[]): string {return xs.join('');}
+}`,
+    },
+    [
+      'app.ts:11:2 TS2416',
+      'app.ts:12:2 TS2416',
+      'app.ts:13:2 TS2416',
+      'app.ts:16:2 TS2416',
+      'app.ts:17:2 TS2416',
+      'app.ts:18:2 TS2416',
+    ],
+    [['Method:app.ts:Exact.find', 'Method:app.ts:Lookup.find#1@2:2']],
+  );
+});
+
+it('resolves generic defaults in the base scope before substituting arguments', async () => {
+  await assertContracts(
+    {
+      'api.ts': `export class Brand { private tag=1; }
+export interface API<T,R=Brand> {
+  select(x:string):R;
+  select(x:number):R;
+}
+export class Base {
+  select(x:string):Brand;
+  select(x:number):Brand;
+  select(x:string|number):Brand {throw x}
+}
+export class Generic<T> {
+  select(x:string):T;
+  select(x:number):T;
+  select(x:string|number):T {throw x}
+}
+export interface Defaults<R=Brand> {
+  select(x:string):R;
+  select(x:number):R;
+}`,
+      'app.ts': `import {Base,Generic,API,Defaults} from "./api.js";
+class Brand {private tag=1;}
+export class Exact extends Base implements API<number>, Defaults {}
+export class Decoy extends Generic<Brand> implements API<number>, Defaults {}`,
+    },
+    ['app.ts:4:13 TS2420', 'app.ts:4:13 TS2420'],
+    [
+      ['Method:api.ts:Base.select#1', 'Method:api.ts:API.select#1@3:2'],
+      ['Method:api.ts:Base.select#1', 'Method:api.ts:Defaults.select#1@17:2'],
+    ],
+  );
+});
+
+it('normalizes named operands without replacing labels or quoted literals', async () => {
+  await assertContracts(
+    {
+      'api.ts': `export class Brand { private tag=1; }
+export interface API {
+  get(x:string): Brand | "none";
+  get(x:number): [Brand: Brand];
+  get(x:boolean): Map<"Brand",Brand>;
+}`,
+      'app.ts': `import type {API, Brand as Real} from "./api.js";
+class Brand {private tag=1;}
+export class Positive implements API {
+  get(x:string): Real | "none";
+  get(x:number): [Brand: Real];
+  get(x:boolean): Map<"Brand",Real>;
+  get(x:string|number|boolean):any {throw x}
+}
+export class Decoy implements API {
+  get(x:string): Brand | "none";
+  get(x:number): [Brand: Brand];
+  get(x:boolean): Map<"Brand",Brand>;
+  get(x:string|number|boolean):any {throw x}
+}`,
+    },
+    ['app.ts:10:2 TS2416', 'app.ts:11:2 TS2416', 'app.ts:12:2 TS2416', 'app.ts:13:2 TS2416'],
+    [['Method:app.ts:Positive.get#1', 'Method:api.ts:API.get#1@3:2']],
+  );
+});
+
+it('compares inherited signature operands after specializing the local constraint', async () => {
+  await assertContracts(
+    {
+      'api.ts': `export class A { private value=1 }
+export class B { private value=1 }
+export interface API<T> {
+  choose<X extends T>(x:X):X;
+  choose(x:string):string;
+}
+export class Parent<K> {
+  choose<Y extends K>(x:Y):Y;
+  choose(x:string):string;
+  choose(x:any):any {return x}
+}
+export interface Sink<T> {
+  put(item:T):string;
+  put(item:number):number;
+}
+export class Storage<K> {
+  put(item:K):string;
+  put(item:number):number;
+  put(item:any):any {return item}
+}`,
+      'app.ts': `import {A,A as Alias,B,API,Parent,Sink,Storage} from "./api.js";
+export class Child extends Parent<A> implements API<Alias> {}
+export class Wrong extends Storage<{v:B}> implements Sink<{v:A}> {}`,
+    },
+    ['app.ts:3:13 TS2420'],
+    [['Method:api.ts:Parent.choose#1', 'Method:api.ts:API.choose#1@4:2']],
+  );
+});
+
+it('compares labelled rest tuples across trivia and preserves the tail owner', async () => {
+  await assertContracts(
+    {
+      'api.ts': `export class Real { private lib = 1; save() {} }
+export class Alternate { private other = 2; save() {} }
+
+export interface API {
+ take(...items:[key: Real, ...others: Real[]]): Real;
+ take(...items:[key: number]): Alternate;
+}
+`,
+      'app.ts': `import {API,Real as Item,Alternate} from "./api.js";
+class Real {private lib = 1;save(){}}
+export class Good implements API {
+ take(...items:[key:Item,...others:Item[]]):Item;
+ take(...items:[key:number]):Alternate;
+ take(...items:any[]):any {throw items}
+}
+export class Wrong implements API {
+ take(...items:[key:Real,...others:Real[]]):Item;
+ take(...items:[key:number]):Alternate;
+ take(...items:any[]):any {throw items}
+}
+export class WrongTail implements API {
+ take(...items:[key:Item,...others:Real[]]):Item;
+ take(...items:[key:number]):Alternate;
+ take(...items:any[]):any {throw items}
+}
+`,
+    },
+    [
+      'app.ts:10:1 TS2416',
+      'app.ts:11:1 TS2416',
+      'app.ts:14:1 TS2416',
+      'app.ts:15:1 TS2416',
+      'app.ts:16:1 TS2416',
+      'app.ts:9:1 TS2416',
+    ],
+    [['Method:app.ts:Good.take', 'Method:api.ts:API.take#1@5:1']],
+  );
+});
+
+it('keeps defaults before a required argument in the minimum arity across files', async () => {
+  await assertCachedCalls(
+    {
+      'source.ts': `export class Receiver {
+  choose(value: number | string = 0, key: string | number) { return key; }
+  trailing(key: string, value: number = 0) { return key; }
+  rest(value: number = 0, ...more: number[]) { return value; }
+  mixed(x=1, y=2, z:string, last?: boolean) { return z; }
+}
+export function pick(value=0, key: string) { return key; }`,
+      'app.ts': `import { Receiver, pick } from './source.js';
+export function noKey(c: Receiver) { return c.choose(1); }
+export function direct(c: Receiver) { return c.choose(1, 2); }
+export function useDefault(c: Receiver) { return c.choose(undefined, 'key'); }
+export function trailing(c: Receiver) { return c.trailing('key'); }
+export function variadic(c: Receiver) { return c.rest(); }
+export function short(c: Receiver) { return c.mixed(1, 2); }
+export function complete(c: Receiver) { return c.mixed(undefined, 2, 'key'); }
+export function missing() { return pick(1); }
+export function enough() { return pick(undefined, 'ok'); }
+export function spread(c: Receiver, args: [number,string]) { return c.choose(...args); }
+export function unpack(args: [number, string]) { return pick(...args); }
+export function extras() { return pick(1, 'yes', 'too many'); }`,
+    },
+    [
+      'Function:app.ts:direct -> Method:source.ts:Receiver.choose#2',
+      'Function:app.ts:useDefault -> Method:source.ts:Receiver.choose#2',
+      'Function:app.ts:trailing -> Method:source.ts:Receiver.trailing#2',
+      'Function:app.ts:variadic -> Method:source.ts:Receiver.rest',
+      'Function:app.ts:complete -> Method:source.ts:Receiver.mixed#4',
+      'Function:app.ts:spread -> Method:source.ts:Receiver.choose#2',
+      'Function:app.ts:enough -> Function:source.ts:pick',
+      'Function:app.ts:unpack -> Function:source.ts:pick',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:13:49 TS2554',
+          'app.ts:2:46 TS2554',
+          'app.ts:7:46 TS2554',
+          'app.ts:9:35 TS2554',
+        ]);
+    },
+  );
+});
+
+it('checks the declared parameter sequence when spreading through defaults', async () => {
+  await assertCachedCalls(
+    {
+      'lib.ts': `export function choose(a=0,b:string){return b}
+export class A {
+  choose(a=0,b:string){return b}
+  withThis(this: A, a=0, b:string){ return b }
+  test(a:number,b:string): string;
+  test(a:number): string;
+  test(a:number, b=''){return b}
+}`,
+      'test.ts': `import { A, choose } from './lib.js';
+export function valid(c:A,args: [number,string]) { return c.choose(...args); }
+export function direct(c:A) { return c.choose(...[1,'x'] as const); }
+export function partial(c:A, args: [string]) {return c.choose(1,...args)}
+export function withThis(c:A,args:[number,string]) {return c.withThis(...args)}
+export function both(c:A, x:[number], y:[string]) {return c.choose(...x,...y)}
+export function t(c:A, args:[number,string]) { return c.test(...args) }
+export function invalid(c:A, x:[number]) {return c.choose(...x)}
+export function fewer(x:[number]) {return choose(...x)}
+export function many(x:[number,string,string]) {return choose(...x)}
+export function decoy(c:A,x:[string,string]) {return c.choose(...x)}
+export function wrong(x:[string,string]) {return choose(...x)}`,
+    },
+    [
+      'Function:test.ts:valid -> Method:lib.ts:A.choose#2',
+      'Function:test.ts:direct -> Method:lib.ts:A.choose#2',
+      'Function:test.ts:partial -> Method:lib.ts:A.choose#2',
+      'Function:test.ts:withThis -> Method:lib.ts:A.withThis#2',
+      'Function:test.ts:both -> Method:lib.ts:A.choose#2',
+      'Function:test.ts:t -> Method:lib.ts:A.test#2',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'test.ts:10:62 TS2554',
+          'test.ts:11:62 TS2345',
+          'test.ts:12:56 TS2345',
+          'test.ts:8:51 TS2554',
+          'test.ts:9:42 TS2554',
+        ]);
+    },
+  );
+});
+
+it('preserves omittable void parameters without making undefined optional', async () => {
+  await assertCachedCalls(
+    {
+      'api.ts': `type Done = void;
+export function end(x: void) {}
+export function pair(name: string, done: void) {}
+export function alias(done: Done) {}
+export function union(done: void | string) {}
+export function leading(x = 1, done: void) {}
+export function undef(done: undefined) {}
+export function explicit(x: void): void {}
+export function both(a:void,b:void) {}`,
+      'app.ts': `import {end, pair, alias, union, leading, undef, explicit, both} from "./api.js";
+export function one() {end();}
+export function arg() {pair("text");}
+export function named() {alias();}
+export function mixed() {union();}
+export function defaultFirst() {leading();}
+export function negative() {undef();}
+export function spelled() {explicit();}
+export function zero() {both();}
+export function enough() {end(undefined);}
+export function tooMany() {end(undefined, undefined);}`,
+    },
+    [
+      'Function:app.ts:arg -> Function:api.ts:pair',
+      'Function:app.ts:enough -> Function:api.ts:end',
+      'Function:app.ts:mixed -> Function:api.ts:union',
+      'Function:app.ts:named -> Function:api.ts:alias',
+      'Function:app.ts:one -> Function:api.ts:end',
+      'Function:app.ts:spelled -> Function:api.ts:explicit',
+      'Function:app.ts:zero -> Function:api.ts:both',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:11:42 TS2554',
+          'app.ts:6:32 TS2554',
+          'app.ts:7:28 TS2554',
+        ]);
+    },
+  );
+});
+
+it('checks supplied arguments before omitting a trailing void parameter', async () => {
+  await assertCachedCalls(
+    {
+      'api.ts': `export class Real { private lib = 1; save() {} }
+export class Alternate { private other = 2; save() {} }
+
+export function make(id: number, done: void): Real { throw id }
+export function defaults(id: number=1, done: void): Real { throw id }
+export function strict(id:number, flag: void | boolean): Real { throw id }
+export function ordinary(id:number): Real { throw id }
+`,
+      'app.ts': `import {make, defaults, strict, ordinary} from "./api.js";
+export function valid(){ make(1).save() }
+export function invalid(){ make("x").save() }
+export function invalidFull(){ make("x", undefined).save() }
+export function goodDefault(){ defaults(undefined).save() }
+export function invalidDefault(){ defaults("x").save() }
+export function emptyDefault(){ defaults().save() }
+export function badUnion(){ strict(false).save() }
+export function goodUnion(){ strict(1).save() }
+export function ordinaryBad(){ ordinary("x").save() }
+`,
+    },
+    [
+      'Function:app.ts:valid -> Function:api.ts:make',
+      'Function:app.ts:goodDefault -> Function:api.ts:defaults',
+      'Function:app.ts:goodUnion -> Function:api.ts:strict',
+      'Function:app.ts:valid -> Method:api.ts:Real.save#0',
+      'Function:app.ts:goodDefault -> Method:api.ts:Real.save#0',
+      'Function:app.ts:goodUnion -> Method:api.ts:Real.save#0',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:10:40 TS2345',
+          'app.ts:3:32 TS2345',
+          'app.ts:4:36 TS2345',
+          'app.ts:6:43 TS2345',
+          'app.ts:7:32 TS2554',
+          'app.ts:8:35 TS2345',
+        ]);
     },
   );
 });

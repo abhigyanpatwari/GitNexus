@@ -8,7 +8,7 @@ type Bindings = ReadonlyMap<string, string | null>;
 export type MethodContract = Pick<
   SymbolDefinition,
   'parameterTypes' | 'parameterCount' | 'requiredParameterCount' | 'returnType'
->;
+> & { readonly variadic?: boolean };
 
 /** A provider can prove that one public method accepts each required overload.
  * A method with explicit overloads exposes only those signatures. An empty list
@@ -17,10 +17,13 @@ export const methodContractSignatures = new WeakMap<
   GraphNode,
   {
     readonly signatures?: readonly MethodContract[];
+    readonly single?: MethodContract;
     readonly coversOverload?: (
       parameters: readonly string[],
       required: readonly string[],
       result: string,
+      minimum: number | undefined,
+      requiredMinimum: number | undefined,
     ) => boolean;
   }
 >();
@@ -62,6 +65,15 @@ interface NullableOwner {
 
 const namedType =
   /[$_\p{ID_Start}][$\p{ID_Continue}]*(?:\s*\.\s*[$_\p{ID_Start}][$\p{ID_Continue}]*)*/gu;
+
+export function supportsNamedTypeOperands(type: string) {
+  return compositeType.test(type);
+}
+
+/** Rewrite only operands whose names cannot be shadowed inside the type. */
+export function mapNamedTypeOperands(type: string, replace: (name: string) => string) {
+  if (supportsNamedTypeOperands(type)) return type.replace(namedType, replace);
+}
 
 /** A prefix type operator needs parentheses around a compound operand at the outermost level. */
 function needsPrefixGrouping(type: string): boolean {
@@ -286,14 +298,31 @@ export class HeritageSubstitutions {
   }
 
   /** Resolve source spellings after the language has installed its namespace bindings. */
-  normalizeBase(child: string, base: string, normalize: (type: string) => string | null) {
+  normalizeBase(
+    child: string,
+    base: string,
+    normalize: (type: string) => string | null,
+    defaults?: {
+      parameters: NonNullable<SymbolDefinition['typeParameters']>;
+      supplied: number;
+      normalize: (type: string) => string | null;
+    },
+  ) {
     const key = heritageTypeArgumentsKey(child, base);
     const bindings = this.edges.get(key);
     if (!bindings) return;
     let normalized: Map<string, string | null> | undefined;
+    let index = 0;
     for (const [formal, actual] of bindings) {
+      const parameter = defaults?.parameters[index];
+      index++;
       if (actual === null) continue;
-      const scoped = normalize(actual);
+      let scoped: string | null;
+      if (defaults && index > defaults.supplied && parameter?.defaultType) {
+        // Resolve the declaration's own names before substituting earlier parameters.
+        const value = defaults.normalize(parameter.defaultType);
+        scoped = value === null ? null : specializeType(value, normalized ?? bindings);
+      } else scoped = normalize(actual);
       if (scoped !== actual) {
         normalized ??= new Map(bindings);
         normalized.set(formal, scoped);
@@ -412,11 +441,12 @@ export class HeritageSubstitutions {
       types: string[],
       contract = owner,
       useDeclaredParameters = true,
+      scopedContract = false,
     ): string[] | null => {
       // A nullable base on another branch supplies no evidence about this method.
       const path = composed.nullablePaths?.get(contract) ?? composed.nullablePaths?.get(owner);
       let byOwner = composed.bindingsByOwner;
-      if (path && this.normalizedEdges.size) {
+      if ((path || scopedContract) && this.normalizedEdges.size) {
         normalized ??= this.composeBindings(child, parents, true);
         byOwner = normalized.bindingsByOwner;
       }

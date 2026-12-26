@@ -39,6 +39,7 @@ import {
   nestedLiteralTargets,
   indexTsCallArguments,
   registerTsMethodContracts,
+  normalizeTsHeritageArgument,
   rejectsFunctionCall,
   resolveTsConstructorCall,
   resolveTsInlineMethod,
@@ -173,6 +174,7 @@ const typescriptScopeResolver: ScopeResolver = {
   },
   // Inherited fluent calls need the receiver's MRO before return propagation.
   populateNamespaceSiblings: indexTsCallArguments,
+  normalizeNullableHeritageSignature: normalizeTsHeritageArgument,
   refineImportedReferences: refineGenericResults,
   isGlobalNameFallbackPlausible: projectNameFallback,
   resolveConstructorCall: resolveTsConstructorCall,

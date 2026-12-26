@@ -552,8 +552,15 @@ export function captureTsJsArguments(
   const args = tsJsCallArguments(call);
   const tagged = args[0]?.type === 'template_string' && args[0].parent?.id === call.id;
   let details: NonNullable<ReferenceSite['argumentDetails']>[number][] | undefined;
+  let spreadCount = 0;
   const types = args.map((arg, index) => {
     if (tagged && index === 0) return 'TemplateStringsArray';
+    if (arg.type === 'spread_element' && spreadCount++ === 0)
+      grouped['@reference.first-positional-spread'] = syntheticCapture(
+        '@reference.first-positional-spread',
+        call,
+        String(index),
+      );
     const ctor = arg.type === 'new_expression' ? arg.childForFieldName('constructor') : null;
     if (ctor?.type === 'identifier') {
       // Array and RegExp literals have the same type spelling as a direct
@@ -594,6 +601,12 @@ export function captureTsJsArguments(
     }
     return fact;
   });
+  if (spreadCount)
+    grouped['@reference.spread-count'] = syntheticCapture(
+      '@reference.spread-count',
+      call,
+      String(spreadCount),
+    );
   grouped['@reference.arity'] = syntheticCapture('@reference.arity', call, String(args.length));
   grouped['@reference.parameter-types'] = syntheticCapture(
     '@reference.parameter-types',

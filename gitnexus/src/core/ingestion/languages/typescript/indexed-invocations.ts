@@ -5,6 +5,7 @@ import { unwrapTransparentReceiver } from '../../utils/call-analysis.js';
 import { simpleQualifiedName } from '../../scope-resolution/graph-bridge/ids.js';
 import { tsJsCallArguments, type CallEvidence } from './argument-evidence.js';
 import { expandedSpreadArity } from './call-arguments.js';
+import { supportsNamedTypeOperands } from '../../heritage-substitutions.js';
 import { computeTsArityMetadata } from './arity-metadata.js';
 import {
   callableFieldSignature,
@@ -36,6 +37,8 @@ export interface IndexedInvocations {
   members: Record<string, Shape>;
   /** Required class method bodies with a written union parameter and return annotation. */
   unionMethods?: Record<string, true>;
+  /** Pairs of source offsets into written method types with nested declarations. */
+  contractOperands?: Record<string, readonly number[] | null>;
   arguments?: CallEvidence;
 }
 const primitiveTypes = new Set([
@@ -65,6 +68,54 @@ function maximumParameters(fn: SyntaxNode): number | undefined {
   return params.namedChildren.filter(
     (child) => !child.isExtra && child.childForFieldName('pattern')?.type !== 'this',
   ).length;
+}
+
+// A property name or parameter in a structural type is not a type operand.
+// Use the grammar only for signatures the named-type substitution cannot read.
+function recordTypeOperands(type: SyntaxNode | null | undefined, facts: IndexedInvocations) {
+  if (!type) return;
+  const text = type.text;
+  if (supportsNamedTypeOperands(text) || facts.contractOperands?.[text] !== undefined) return;
+  const sites = (facts.contractOperands ??= {});
+  const offsets: number[] = [];
+  for (const n of type.descendantsOfType([
+    'type_identifier',
+    'nested_type_identifier',
+    'type_parameter',
+    'mapped_type_clause',
+    'infer_type',
+    'type_query',
+    'computed_property_name',
+  ])) {
+    // A locally introduced type variable can hide an outer name.
+    if (n.type !== 'type_identifier' && n.type !== 'nested_type_identifier') {
+      sites[text] = null;
+      return;
+    }
+    if (n.parent?.type !== 'nested_type_identifier')
+      offsets.push(n.startIndex - type.startIndex, n.endIndex - type.startIndex);
+  }
+  sites[text] = offsets;
+}
+function recordSignatureOperands(member: SyntaxNode, facts: IndexedInvocations) {
+  recordTypeOperands(member.childForFieldName('return_type')?.lastNamedChild, facts);
+  const parameters = member.childForFieldName('type_parameters');
+  if (parameters && !supportsNamedTypeOperands(parameters.text))
+    for (const param of parameters.namedChildren)
+      recordTypeOperands(param.childForFieldName('constraint')?.lastNamedChild, facts);
+  const params = member.childForFieldName('parameters');
+  if (params)
+    for (const p of params.namedChildren)
+      recordTypeOperands(p.childForFieldName('type')?.lastNamedChild, facts);
+}
+
+function recordHeritageOperands(owner: SyntaxNode, facts: IndexedInvocations) {
+  const clause = owner.namedChildren.find(
+    (c) => c.type === 'class_heritage' || c.type === 'extends_type_clause',
+  );
+  if (!clause || supportsNamedTypeOperands(clause.text)) return;
+  for (const args of clause.descendantsOfType('type_arguments'))
+    for (const arg of args.namedChildren) recordTypeOperands(arg, facts);
 }
 
 /** A getter has no parameters. A call on its result uses the returned
@@ -139,8 +190,11 @@ export function recordIndexedInvocationMember(
   facts: IndexedInvocations,
   nodes: Readonly<Record<string, SyntaxNode>>,
 ): void {
+  const owner = nodes['@declaration.class'] ?? nodes['@declaration.interface'];
+  if (owner) recordHeritageOperands(owner, facts);
   const member = nodes['@declaration.method'] ?? nodes['@declaration.property'];
   if (!member) return;
+  if (member.type === 'method_signature') recordSignatureOperands(member, facts);
   // A closure-valued field is declared at its function; the field holds the written type.
   const shape = invocationShape(enclosingCallableField(member) ?? member);
   if (shape === undefined) return;
@@ -153,6 +207,7 @@ export function recordIndexedInvocationMember(
     hasUnionParameter(member) &&
     !member.children.some((child) => child.type === '?')
   ) {
+    recordSignatureOperands(member, facts);
     facts.unionMethods ??= {};
     facts.unionMethods[key] = true;
   }

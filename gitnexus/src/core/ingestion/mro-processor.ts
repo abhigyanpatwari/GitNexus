@@ -447,9 +447,10 @@ function specializeReturn(
   methodId: string,
   returnType: string | undefined,
   contract: string,
+  scopedContract = false,
 ): string | undefined {
   if (!specialize || !returnType) return returnType;
-  return specialize(owner, methodId, [returnType], contract, false)?.[0];
+  return specialize(owner, methodId, [returnType], contract, false, scopedContract)?.[0];
 }
 
 function compareOverrideCandidate(
@@ -709,13 +710,27 @@ function implementationKeys(
   specialize: SpecializeMethod | undefined,
 ) {
   const keys: { key: string; signature: MethodContract; types: string[]; result: string }[] = [];
-  for (const signature of signatures ?? [node.properties as MethodContract]) {
+  const single = signatures ? undefined : methodContractSignatures.get(node)?.single;
+  for (const signature of signatures ?? [single ?? (node.properties as MethodContract)]) {
     const params = signature.parameterTypes ?? [];
-    if (params.length !== signature.parameterCount || !params.every(Boolean)) return;
-    const types = specialize ? specialize(owner, node.id, params, contract) : params;
-    const result = specializeReturn(specialize, owner, node.id, signature.returnType, contract);
-    if (!types || !result) return;
-    keys.push({ key: JSON.stringify([types, result]), signature, types, result });
+    if (signature.variadic ? !params.length : params.length !== signature.parameterCount) return;
+    if (!params.every(Boolean)) return;
+    const types = specialize ? specialize(owner, node.id, params, contract, true, true) : params;
+    const result = specializeReturn(
+      specialize,
+      owner,
+      node.id,
+      signature.returnType,
+      contract,
+      true,
+    );
+    if (!types?.every(Boolean) || !result) return;
+    keys.push({
+      key: JSON.stringify([types, result, !!signature.variadic]),
+      signature,
+      types,
+      result,
+    });
   }
   return keys;
 }
@@ -751,22 +766,28 @@ function matchesMethodContract(
   const keys = implementationKeys(method, owner, contractOwner, supplied, specialize);
   const target = implementationKeys(contract, contractOwner, contractOwner, required, specialize);
   if (!keys?.length || !target?.length) return { match: false, confident: false };
-  // A compatible method overload can require an argument that the contract
-  // makes optional. Direct calls are checked against the concrete overloads.
+  // An implementation may require an argument the contract makes optional
+  // on an otherwise exact overload. Check every wider signature separately.
   const exact = new Set(keys.map(({ key }) => key));
-  const covers = !supplied && implementation?.coversOverload;
-  // A count cannot locate a default before a required parameter. Zero
-  // required parameters proves the implementation accepts every omission.
-  const allOptional = keys[0].signature.requiredParameterCount === 0;
-  const match =
-    target.every(({ key }) => exact.has(key)) ||
-    (!!covers &&
-      target.every(
-        ({ signature, types, result }) =>
-          result === keys[0].result &&
-          (signature.requiredParameterCount === types.length || allOptional) &&
-          covers(keys[0].types, types, result),
-      ));
+  const covers = implementation?.coversOverload;
+  const match = target.every(
+    ({ key, signature, types, result }) =>
+      exact.has(key) ||
+      (!!covers &&
+        !signature.variadic &&
+        keys.some(
+          (candidate) =>
+            !candidate.signature.variadic &&
+            result === candidate.result &&
+            covers(
+              candidate.types,
+              types,
+              result,
+              candidate.signature.requiredParameterCount,
+              signature.requiredParameterCount,
+            ),
+        )),
+  );
   return { match, confident: match };
 }
 
