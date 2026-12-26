@@ -43,6 +43,15 @@ query: shared `--http` ran the batch in 7.7 s at a flat 517 MB, versus 30.0 s an
 
 You can also query the graph directly from the terminal — `gitnexus query`, `context`, `impact`, `trace`, `cypher`, `detect-changes`, and `check` mirror the MCP tools of the same names, and `gitnexus doctor` prints runtime platform capabilities. `detect-changes` reports process coverage separately from listing truncation and exits nonzero when coverage is unknown or incomplete.
 
+`gitnexus query "buffer flush" --compact` shows the first hit per file, such as
+`src/frame.ts:19 flushBuffer`. It reads process symbols first and then definitions,
+in the same order as the default search. Lines are one-based when known. Paths are
+relative to your working directory inside the repo and absolute outside it.
+Use `--compact -l 2` for two files (default 5, range 1–20). This limits the
+display only. Omit `--compact` for the full JSON or to use `--content`.
+Group targets keep their full response. Warnings and partial results still matter
+even if the command prints no pointers.
+
 `gitnexus impact <symbol> --max-tokens 1000` budgets compact JSON at four UTF-8 bytes per token. Single-repo callgraph results retain the nearest dependants first. Counts and risk remain complete; `pagination.trimmedForBudget` describes omitted symbols. Group and PDG results must fit intact. If required content cannot fit, the command returns a JSON error and exits nonzero. Extremely small budgets return JSON `null` with the same failure status. Budgeted output is compact even on a terminal; other direct tool output is compact when piped and indented on a terminal.
 
 Impact defaults to 30 symbols per depth when pagination is omitted. Use `--limit` and `--offset` for explicit pages, or `GITNEXUS_IMPACT_DEFAULT_LIMIT=0` for all symbols. `--summary-only`, group queries and PDG mode bypass this default. Symbols list at most three processes, with `processCount` preserving the full count when shortened. `--max-tokens` is explicit on the CLI; `GITNEXUS_MCP_DEFAULT_MAX_TOKENS` applies only to MCP.

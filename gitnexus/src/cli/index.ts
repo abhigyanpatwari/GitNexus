@@ -558,6 +558,10 @@ program
   .option('-g, --goal <text>', 'What you want to find')
   .option('-l, --limit <n>', 'Max processes to return (default: 5)')
   .option(
+    '--compact',
+    'Show one pointer per file (default 5, --limit 1–20). Groups keep full JSON.',
+  )
+  .option(
     '--content',
     'Include retained symbol source text (reports availability when disabled by retention)',
   )
