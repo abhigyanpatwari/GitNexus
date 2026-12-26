@@ -65,6 +65,18 @@ void local_type() {
   struct lib { struct nested { static void process(); }; };
   lib::nested::process();
 }
+struct Gadget { void process(); };
+void member_dot(Gadget x) { x.process(); }
+void member_arrow(Gadget* x) { x->process(); }
+namespace lib3 { inline namespace v { namespace sub { namespace api = ::a::b; } } }
+void inline_sub() { lib3::sub::api::process(); }
+namespace { namespace anon = a::b; }
+void from_anonymous() { anon::process(); }
+namespace n2 {
+namespace { namespace q = ::a::b; }
+namespace q { void process(); }
+void anonymous_hidden() { q::process(); }
+}
 `,
     );
     result = await runPipelineFromRepo(root, () => {}, {});
@@ -96,6 +108,8 @@ void local_type() {
     'reopened',
     'inline_alias',
     'later_namespace',
+    'inline_sub',
+    'from_anonymous',
   ])('%s resolves to the namespace the alias names', (caller) => {
     expect(targets(caller)).toEqual(['Function:lib.h:process#0']);
   });
@@ -107,6 +121,12 @@ void local_type() {
   });
   it('lets a local class hide an alias reached through the same name', () => {
     expect(targets('local_type')).not.toContain('Function:lib.h:process#0');
+  });
+  it.each(['member_dot', 'member_arrow'])('%s calls the object, not an alias', (caller) => {
+    expect(targets(caller)).toEqual(['Method:main.cpp:Gadget.process#0']);
+  });
+  it('lets a direct namespace member hide an alias from an anonymous namespace', () => {
+    expect(targets('anonymous_hidden')).toEqual(['Function:main.cpp:process#0']);
   });
   it('ignores an alias declared after the call', () => {
     expect(targets('before_alias')).toEqual([]);

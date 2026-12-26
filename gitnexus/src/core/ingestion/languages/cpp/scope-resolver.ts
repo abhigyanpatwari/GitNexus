@@ -472,8 +472,13 @@ export const cppScopeResolver: ScopeResolver = {
       site?.rawQualifiedName !== undefined
         ? splitCppQualifiedCallee(site.rawQualifiedName)
         : undefined;
+    // Only a scope-qualified `x::f()` can name an alias. `x.f()` / `x->f()`
+    // reach this hook too, and there `x` is an object, never an alias.
     const qualifier = written?.member === memberName ? written.receiver : receiverName;
-    const aliased = cppExpandNamespaceAliasQualifier(qualifier, callerScope, scopes, site?.atRange);
+    const aliased =
+      site?.callForm === 'free'
+        ? cppExpandNamespaceAliasQualifier(qualifier, callerScope, scopes, site.atRange)
+        : undefined;
     return resolveCppQualifiedNamespaceMember(
       aliased ?? receiverName,
       memberName,
