@@ -43,10 +43,35 @@ export const BASELINE_INITIALIZATION_CYCLES: readonly string[] = [
   'core/ingestion/languages/typescript/local-loaders.ts > core/ingestion/languages/typescript/param-destructuring.ts > core/ingestion/languages/typescript/module-kind.ts > core/ingestion/languages/typescript/local-loaders.ts',
 ];
 
-/** `import()` calls whose target is computed, so the scan cannot follow them: `importer: <computed import()>`. */
+/**
+ * Imports the scan cannot follow: `importer: specifier`, one line per call.
+ * A computed `import()` or `require()` shows as `<computed import()>` / `<computed require()>`.
+ */
 export const BASELINE_COMPUTED_IMPORTS: readonly string[] = [
+  // A createRequire() load of the repo's Claude hook, outside src.
+  'cli/resolve-invocation.ts: ../../hooks/claude/resolve-analyze-cmd.cjs',
   // Loads an optional watcher package by name.
   'cli/watch-backend.ts: <computed import()>',
+  // Loads the vendored Leiden package by its resolved path.
+  'core/ingestion/community-processor.ts: <computed require()>',
+  // Reads an optional package's package.json by name.
+  'core/platform/capabilities.ts: <computed require()>',
+  // Loads tree-sitter grammar packages by name.
+  'core/tree-sitter/grammar-sources.ts: <computed require()>',
+  'core/tree-sitter/grammar-sources.ts: <computed require()>',
+  'core/tree-sitter/grammar-sources.ts: <computed require()>',
+  'core/tree-sitter/grammar-sources.ts: <computed require()>',
+  'core/tree-sitter/grammar-sources.ts: <computed require()>',
+  'core/tree-sitter/grammar-sources.ts: <computed require()>',
+  'core/tree-sitter/grammar-sources.ts: <computed require()>',
+  'core/tree-sitter/grammar-sources.ts: <computed require()>',
+  'core/tree-sitter/grammar-sources.ts: <computed require()>',
+  'core/tree-sitter/grammar-sources.ts: <computed require()>',
+  'core/tree-sitter/grammar-sources.ts: <computed require()>',
+  'core/tree-sitter/grammar-sources.ts: <computed require()>',
+  'core/tree-sitter/grammar-sources.ts: <computed require()>',
+  // Loads a vendored grammar by its resolved path.
+  'core/tree-sitter/vendored-grammars.ts: <computed require()>',
   // Picks `./grep-scan.ts` or `./grep-scan.js` by the running extension.
   'server/grep-worker.ts: <computed import()>',
 ];
