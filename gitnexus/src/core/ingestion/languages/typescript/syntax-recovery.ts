@@ -27,6 +27,7 @@ import {
 import { moduleExportNameChanges, validModuleExportNameChanges } from './module-export-names.js';
 import { resourceChanges, validResourceChanges } from './resource-declarations.js';
 import { keywordChanges, validKeywordChanges } from './contextual-keywords.js';
+import { jsxChanges, validJsxChanges } from './jsx-syntax.js';
 import { taggedEscapeChanges, validTaggedEscapeChanges } from './tagged-escapes.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
@@ -197,6 +198,7 @@ export function recoverJsTsSyntax(tree: Parser.Tree, source: string): Parser.Tre
     ? projectSyntax(input, source, typeImports)?.rootNode
     : root;
   const genericCalls = genericCallChanges(callRoot ?? root, source);
+  const jsx = jsxChanges(root, source);
   const escapes = taggedEscapeChanges(root, source);
   const legacyScript = legacyScriptChanges(input, source);
   const checkExports = root.hasError && source.includes('with') && source.includes('export');
@@ -215,6 +217,7 @@ export function recoverJsTsSyntax(tree: Parser.Tree, source: string): Parser.Tre
     !keywords.length &&
     !constructors &&
     !genericCalls.length &&
+    !jsx.length &&
     !escapes.length &&
     !legacyScript.length
   )
@@ -235,6 +238,7 @@ export function recoverJsTsSyntax(tree: Parser.Tree, source: string): Parser.Tre
       ...keywords,
       ...(constructors?.edits ?? []),
       ...genericCalls,
+      ...jsx,
       ...escapes,
       ...legacyScript,
       ...extra,
@@ -263,6 +267,7 @@ export function recoverJsTsSyntax(tree: Parser.Tree, source: string): Parser.Tre
     !validResourceChanges(candidate.rootNode, resources) ||
     !validKeywordChanges(candidate.rootNode, keywords, source) ||
     !validGenericCalls(candidate.rootNode, genericCalls) ||
+    !validJsxChanges(candidate.rootNode, source, jsx) ||
     !validTaggedEscapeChanges(candidate.rootNode, escapes) ||
     !validLegacyScriptChanges(candidate.rootNode, comments, source) ||
     !validLegacyScriptChanges(candidate.rootNode, legacyScript, source)

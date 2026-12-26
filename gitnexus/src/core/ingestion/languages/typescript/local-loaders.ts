@@ -44,6 +44,7 @@ import {
 } from './write-paths.js';
 import {
   canonicalTypeScriptName,
+  canonicalTypeSpelling,
   isValueIdentifier,
   constAssertionOperand,
   methodPropertyName,
@@ -285,6 +286,18 @@ function bindingOwner(
   }
   return undefined;
 }
+
+// Node ESM emits a private createRequire alias, independent of a local
+// binding named require. Retain that condition on both imports and reexports.
+function markNodeLoader(matches: CaptureMatch[], start: number, node: SyntaxNode) {
+  const marker = syntheticCapture('@import.node-loader', node, '');
+  for (let i = start; i < matches.length; i++) {
+    const match = matches[i];
+    if (match['@import.statement'] && !match['@import.type-only'])
+      matches[i] = { ...match, '@import.node-loader': marker };
+  }
+}
+
 function extraBlock(node: SyntaxNode): boolean {
   return (
     node.type === 'class_static_block' ||
@@ -3174,7 +3187,10 @@ function acceptsTypeArguments(target: SyntaxNode, types: SyntaxNode) {
   const parameters = target.childForFieldName('type_parameters');
   return (
     !!parameters &&
-    acceptsConstructionTypes(parseTypeParameterList(parameters.text), constructionTypes(types))
+    acceptsConstructionTypes(
+      parseTypeParameterList(canonicalTypeSpelling(parameters.text)),
+      constructionTypes(types),
+    )
   );
 }
 
@@ -5379,22 +5395,39 @@ export function synthesizeTsLocalImports(
     resolveCall(call);
   }
 
+  // The compiler erases ambient declarations. A local require implementation
+  // or a write still blocks a loader call emitted under CommonJS or Preserve.
+  function shadowedAssignmentLoader() {
+    if (ambientLoaderWritten || writtenModuleBindings?.has('require')) return true;
+    const owner = bindingOwner(module, 'require', escaped);
+    if (!owner) return false;
+    let erased = false;
+    for (const claim of owner.claims) {
+      if (canonicalTypeScriptName(claim.name) !== 'require') continue;
+      const at = root.descendantForPosition({
+        row: claim.range.startLine - 1,
+        column: claim.range.startCol,
+      });
+      if (claim.purpose !== 'type' && !at.closest(['ambient_declaration'])) return true;
+      erased = true;
+    }
+    return !erased;
+  }
+
   function resolveEqualsImports() {
+    if (!equalsImports.length) return;
+    const shadowed = shadowedAssignmentLoader();
     for (const { node, scope } of equalsImports) {
-      const clause = node.namedChildren.find((child) => child.type === 'import_require_clause')!;
-      const name = clause.namedChildren.find((child) => child.type === 'identifier');
-      const source = clause.childForFieldName('source');
+      const clause = node.namedChildren.find((child) => child.type === 'import_require_clause');
+      const name = clause?.namedChildren.find((child) => child.type === 'identifier');
+      const source = clause?.childForFieldName('source');
       const typeOnly = node.children.some((child) => child.type === 'type');
-      if (
-        scope.kind === 'Module' &&
-        name &&
-        source?.type === 'string' &&
-        (typeOnly || (!ambientLoaderWritten && !bindingOwner(scope, 'require', escaped)))
-      ) {
-        const specifier = source.text.slice(1, -1);
-        emit(node, source, specifier, 'namespace', scope, name, undefined, undefined, typeOnly);
-        publishExportedAssignment(out, node);
-      }
+      if (scope.kind !== 'Module' || !name || source?.type !== 'string') continue;
+      const specifier = source.text.slice(1, -1);
+      const start = out.length;
+      emit(node, source, specifier, 'namespace', scope, name, undefined, undefined, typeOnly);
+      publishExportedAssignment(out, node);
+      if (shadowed && !typeOnly) markNodeLoader(out, start, node);
     }
   }
   resolveEqualsImports();

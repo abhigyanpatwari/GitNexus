@@ -8,7 +8,7 @@ import {
   syntheticCapture,
   type SyntaxNode,
 } from '../../utils/ast-helpers.js';
-import { pairKeyName } from './unbound-callables.js';
+import { immediateInvocation, pairKeyName } from './unbound-callables.js';
 
 function enclosingMemberOwner(member: SyntaxNode) {
   for (let parent = member.parent; parent !== null; parent = parent.parent) {
@@ -32,6 +32,22 @@ function enclosingMemberOwner(member: SyntaxNode) {
   return null;
 }
 
+function markImmediateInvocation(
+  candidate: SyntaxNode,
+  captures: Record<string, Capture>,
+  nodes: Record<string, SyntaxNode>,
+) {
+  // The function itself is the target. Its private name cannot bind surrounding reads.
+  nodes['@callable.unbound'] = candidate;
+  captures['@callable.unbound'] = syntheticCapture('@callable.unbound', candidate, '');
+  if (candidate.childForFieldName('name'))
+    captures['@declaration.binding-name'] = syntheticCapture(
+      '@declaration.binding-name',
+      candidate,
+      '',
+    );
+}
+
 /** Keep class scope declarations on the graph's owner/member IDs. Parentheses
  * preserve the export or object key that names an anonymous callable. */
 export function synthesizeTsJsClassIdentity(
@@ -44,6 +60,10 @@ export function synthesizeTsJsClassIdentity(
     nodes['@declaration.enum'] ??
     nodes['@declaration.type_alias'];
   const candidate = type ?? nodes['@declaration.function'];
+  if (!type && candidate && !nodes['@declaration.name'] && immediateInvocation(candidate)) {
+    markImmediateInvocation(candidate, captures, nodes);
+    return true;
+  }
   if (
     candidate &&
     !nodes['@declaration.name'] &&

@@ -561,3 +561,28 @@ function mismatch(xs: Decoy[]) { const item: Other = xs[0]; item.check(); }`,
     ],
   );
 });
+
+it('an asserted optional tuple slot proves only the selected element', async () => {
+  await assertCachedCalls(
+    {
+      'items.ts': `export class Saved { save() { return 1; } }
+export class Other { save() { return 2; } }
+export type Items = [value?: Saved];`,
+      'cases.ts': `import type { Items } from './items.js'
+class Other { save() {} }
+export function asserted(items: Items) { items[0]!.save(); }
+export function grouped(items: Items) { (items[0])!.save(); }
+export function checked(items: Items) { items[0]?.save(); }
+export function missing(items: Items) { items[0].save(); }
+export function wrongIndex(items: Items) { items[1]!.save(); }
+export function outer(items?: Items) { items![0].save(); }
+export function nested(items: [Items?]) { items[0]![0]!.save(); }
+export function noInner(items: [Items?]) { items[0]![0].save(); }
+export function unsafe(items: [Items?]) { items[0][0]!.save(); }
+export function mixed(items: [Items?]) { (items[0]?.[0])!.save(); }`,
+    },
+    ['asserted', 'grouped', 'checked', 'nested', 'mixed'].map(
+      (caller) => 'Function:cases.ts:' + caller + ' -> Method:items.ts:Saved.save#0',
+    ),
+  );
+});

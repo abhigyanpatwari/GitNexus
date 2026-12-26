@@ -18,6 +18,7 @@ import {
   isShapeLike,
   lookupNameClaim,
 } from '../../scope-resolution/scope/walkers.js';
+import { publishedNamespaceMember } from '../../scope-resolution/scope/published-namespace-member.js';
 import { simpleQualifiedName } from '../../scope-resolution/graph-bridge/ids.js';
 import { sourceRangeKey, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import {
@@ -66,7 +67,7 @@ type Projection =
   | { kind: 'opaque'; argumentType?: string }
   | { kind: 'map'; type: string; key: string; value: string }
   | { kind: 'optional'; type: string }
-  | { kind: 'method-access'; access: 'private' | 'protected' | 'accessor' }
+  | { kind: 'method-access'; access?: 'private' | 'protected'; accessor: boolean }
   | {
       kind: 'shape';
       members: number;
@@ -467,22 +468,39 @@ function importTypeAlias(type: SyntaxNode): TypeAliasProjection | undefined {
   // A missing semicolon can split Item['field'] or Item[] after Item.
   // The member alone then names the wrong receiver.
   if (type.parent?.hasError) return;
-  const call = type.childForFieldName('object');
-  const property = type.childForFieldName('property');
+  let call: SyntaxNode | null = type;
+  if (type.type === 'type_query') {
+    // A recovered generic import has an empty marker. Written typeof
+    // describes the constructor value instead of the instance type.
+    const applied = type.firstNamedChild;
+    if (type.firstChild?.text !== '' || applied?.type !== 'instantiation_expression') return;
+    call = applied.childForFieldName('function');
+  }
+  let path = '';
+  while (call?.type === 'member_expression') {
+    // On import types the grammar's property field can point through
+    // the object to the innermost name. Take this node's own property.
+    const property = call.lastNamedChild;
+    if (property?.type !== 'property_identifier') return;
+    const part = canonicalTypeScriptName(property.text);
+    path = path ? part + '.' + path : part;
+    call = call.childForFieldName('object');
+  }
   if (
-    property?.type !== 'property_identifier' ||
+    !path ||
     call?.type !== 'call_expression' ||
     call.childForFieldName('function')?.type !== 'import'
   )
     return;
   return {
     kind: 'import',
-    type: canonicalTypeScriptName(property.text),
+    type: path,
     at: syntheticCapture('@import.statement', call, '').range,
   };
 }
 
 function typeAliasApplication(type: SyntaxNode): Projection | undefined {
+  if (type.type === 'type_query') return importTypeAlias(type);
   if (type.type === 'union_type') return primitiveUnionProjection(type);
   if (
     type.type === 'literal_type' ||
@@ -789,18 +807,38 @@ export function prototypeMethod(
   }
 }
 
+/** Use the receiver written at the call. A protected method inherited from
+ * Base is inaccessible through a Base-typed receiver inside a subclass. */
+export function directReceiverOwner(call: ReferenceSite, indexes: ScopeResolutionIndexes) {
+  const receiver = call.explicitReceiver;
+  if (!receiver?.name) return;
+  const type = findReceiverTypeBinding(call.inScope, receiver.name, indexes, {
+    purpose: 'value',
+    position: call.atRange,
+  });
+  if (!type) return;
+  const name = type.declaredSpelling ? type.rawName : (tsAppliedName(type.rawName) ?? type.rawName);
+  return findClassBindingInScope(type.declaredAtScope, name, indexes, undefined, {
+    purpose: type.lookupPurpose ?? 'type',
+    position: type.lookupPosition,
+    uniqueQualifiedNameFallback: false,
+  });
+}
+
 /** A documented receiver does not turn a getter's result into the getter method. */
 export function documentedMethodRejection(
   def: SymbolDefinition,
   site: ReferenceSite,
   indexes: ScopeResolutionIndexes,
+  receiver?: string,
 ) {
   if (!def.ownerId || !def.declarationRange) return 'unknown';
   const workspace = workspaces.get(indexes.scopeTree);
   const member = at(workspace, def.filePath, def.declarationRange);
   if (member?.kind === 'method-access') {
-    if (member.access === 'accessor') return 'unknown';
-    return accessibleFrom(def.ownerId, member.access, site, indexes) ? undefined : 'inapplicable';
+    if (member.access === 'protected') receiver ??= directReceiverOwner(site, indexes)?.nodeId;
+    if (!accessibleFrom(def.ownerId, member.access, site, indexes, receiver)) return 'inapplicable';
+    return member.accessor ? 'unknown' : undefined;
   }
   const owner = indexes.defs.get(def.ownerId);
   const shape = owner && at(workspace, owner.filePath, owner.declarationRange);
@@ -808,8 +846,9 @@ export function documentedMethodRejection(
     return /\.[cm]?jsx?$/iu.test(def.filePath) ? undefined : 'unknown';
   const { startLine, startCol } = def.declarationRange;
   const key = startLine + ':' + startCol;
+  if (!accessibleFrom(def.ownerId, shape.restrictions?.[key], site, indexes, receiver))
+    return 'inapplicable';
   if (shape.accessors?.[key]) return 'unknown';
-  if (!accessibleFrom(def.ownerId, shape.restrictions?.[key], site, indexes)) return 'inapplicable';
 }
 
 export function methodAccess(def: SymbolDefinition, indexes: ScopeResolutionIndexes) {
@@ -1236,7 +1275,13 @@ function aliasTypeOwner(fact: TypeAliasProjection, context: Context) {
       .edgesAt(scope)
       ?.find((item) => item.typeOnly && item.atRange && rangesEqual(item.atRange, fact.at));
     if (!edge?.targetFile) return;
-    const def = indexes.moduleExports?.get(edge.targetFile, fact.type)?.def;
+    // Qualify through the module's published namespace without binding a
+    // name in the caller or changing its type-only dependency.
+    const def = fact.type.includes('.')
+      ? publishedNamespaceMember([], fact.type.split('.'), indexes, 'type', [
+          { ...edge, kind: 'namespace' },
+        ])?.def
+      : indexes.moduleExports?.get(edge.targetFile, fact.type)?.def;
     return def && isShapeLike(def.type) ? def : undefined;
   }
   if (!fact.type.includes('.')) return declaration(fact.type, context);

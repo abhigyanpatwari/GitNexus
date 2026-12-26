@@ -627,7 +627,8 @@ function dataModuleMatches(statement: SyntaxNode, matches: CaptureMatch[]): Capt
   const data = syntheticCapture('@import.data', statement, '');
   for (const match of matches) {
     const kind = match['@import.kind']?.text;
-    if (kind && kind !== 'reexport-wildcard') result.push({ ...match, '@import.data': data });
+    if (match['@declaration.namespace']) result.push(match);
+    else if (kind && kind !== 'reexport-wildcard') result.push({ ...match, '@import.data': data });
   }
   return result;
 }

@@ -20,9 +20,10 @@
 import type { ParsedImport, WorkspaceIndex } from 'gitnexus-shared';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import type { TsParsedImport } from './interpret.js';
-import type { NodeWorkspacePackages } from './workspace-packages.js';
+import { nodePackageIsEsm, type NodeWorkspacePackages } from './workspace-packages.js';
+import { fixedNodeModuleFormat } from './cjs-export-assignment.js';
 import { resolveTsModule } from './module-resolution.js';
-import type { TsconfigIndex } from './tsconfig.js';
+import { projectTsconfigFor, sameModuleKind, type TsconfigIndex } from './tsconfig.js';
 
 export interface TsResolveContext {
   readonly fromFile: string;
@@ -64,6 +65,15 @@ export function resolveTsImportTarget(
   return resolveTsTarget(parsedImport.targetRaw, ctx, parsedImport);
 }
 
+function usesNodeLoader(ctx: TsResolveContext): boolean {
+  const config = projectTsconfigFor(ctx.tsconfigs ?? null, ctx.fromFile, sameModuleKind);
+  if (!/^node(?:16|18|20|next)$/.test(config?.module ?? '')) return false;
+  const format = fixedNodeModuleFormat(ctx.fromFile);
+  return format
+    ? format === 'esm'
+    : nodePackageIsEsm(ctx.fromFile, ctx.nodeWorkspacePackages ?? null);
+}
+
 /**
  * Resolve a raw module-path string to a workspace file path. Operates directly
  * on the source string without requiring a `ParsedImport`, so the
@@ -81,6 +91,7 @@ export function resolveTsTarget(
   // A synthetic data request records its file dependency separately. Its
   // bindings have no JS declarations, even when the URL names a JS file.
   if (parsedImport?.dataOnly || parsedImport?.kind === 'dynamic-unresolved') return null;
+  if (parsedImport?.requiresNodeEsm && !usesNodeLoader(ctx)) return null;
   return resolveTsModule(targetRaw, {
     loader: parsedImport?.kind === 'dynamic-resolved' ? 'import' : parsedImport?.loader,
     fromFile: ctx.fromFile,

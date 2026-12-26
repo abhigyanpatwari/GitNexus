@@ -14,6 +14,53 @@ test('generic factory calls and their returned closures have distinct exact span
 });
 
 for (const ext of ['js', 'ts']) {
+  test(
+    'immediately invoked functions own their bodies and keep private names in ' + ext,
+    async () => {
+      const app = 'app.' + ext;
+      const local = 'Function:' + app + ':';
+      const invocations = [
+        ['arrow', 'fn@2:34', '3:33:3:47'],
+        ['anonymous', 'fn@3:38', '4:37:4:71'],
+        ['named', 'choose@4:34', '5:33:5:73'],
+        ['nested', 'fn@9:36', '10:34:10:52'],
+        ['wrapped', 'fn@10:36', '11:35:11:53'],
+        ['generator', 'choose@11:38', '12:37:12:76'],
+      ];
+      await assertCachedCalls(
+        {
+          [app]: `function goal() { return 1; }
+function choose() { return 2; }
+export function arrow() { return (()=>goal())(); }
+export function anonymous() { return (function () { return goal(); })(); }
+export function named() { return (function choose() { return goal(); })(); }
+export function external() { return choose(); }
+export function mapped() { return [1].map(()=>1); }
+export function reference() { return (function choose() { return 4; }); }
+export function unknown(flag${ext === 'ts' ? ': boolean' : ''}) { return (flag ? () => 5 : () => 6)(); }
+export function nested() { return ((() => goal()))(); }
+export function wrapped() { return (() => goal())?.(); }
+export function generator() { return (function* choose(){ yield goal(); })(); }`,
+        },
+        [
+          local + 'external -> ' + local + 'choose',
+          ...invocations.flatMap(([owner, target]) => [
+            local + owner + ' -> ' + local + owner + '.' + target,
+            local + owner + '.' + target + ' -> ' + local + 'goal',
+          ]),
+        ],
+        ({ graph }) => {
+          const calls = new Set([...graph.iterRelationshipsByType('CALLS')].map((edge) => edge.id));
+          for (const [owner, target, span] of invocations) {
+            const caller = local + owner;
+            assert.ok(calls.has(`rel:CALLS:${caller}->${caller}.${target}:${span}`));
+          }
+          assert.ok(![...graph.iterNodes()].some((node) => node.id.startsWith(local + 'mapped.')));
+        },
+      );
+    },
+  );
+
   test('directly invoked factory results survive replay in ' + ext, async () => {
     const app = 'app.' + ext;
     const factory = 'factory.' + ext;
@@ -174,11 +221,18 @@ export function outer() { return one(); }`,
         local + 'replaced' + create,
         local + 'replaced' + alternate,
         local + 'blocked' + create,
+        local + 'blocked -> ' + local + 'blocked.fn@23:57',
         local + 'mutable' + create,
         local + 'mutable' + alternate,
         local + 'inspect' + create,
         local + 'outer -> ' + local + 'one',
       ],
+      ({ graph }) => {
+        // The immediate call targets the arrow. Its parameter hides the saved result.
+        const caller = local + 'blocked';
+        const site = 'rel:CALLS:' + caller + '->' + caller + '.fn@23:57:24:56:24:81';
+        assert.ok([...graph.iterRelationshipsByType('CALLS')].some((edge) => edge.id === site));
+      },
     );
   });
 

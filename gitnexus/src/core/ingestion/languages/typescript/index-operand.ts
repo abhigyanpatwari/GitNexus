@@ -836,7 +836,9 @@ function followingAccess(receiver: SyntaxNode) {
 /** Grouping ends optional chaining. In (xs[0]?.[1]).m(), m still
  * dereferences an undefined result unless the new chain is guarded. */
 function guardedElement(subscript: SyntaxNode) {
-  let access = followingAccess(outerParenthesizedExpression(subscript));
+  const receiver = outerParenthesizedExpression(subscript);
+  if (receiver.parent?.type === 'non_null_expression') return true;
+  let access = followingAccess(receiver);
   if (!access?.children.some((child) => child.type === 'optional_chain')) return false;
   for (let depth = 0; access && depth < MAX_CHAIN_DEPTH; depth++) {
     const group = outerParenthesizedExpression(access);

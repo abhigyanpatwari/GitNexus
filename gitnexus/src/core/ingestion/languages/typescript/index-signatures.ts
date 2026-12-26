@@ -960,30 +960,21 @@ export function declaredTupleOwner(
   const spelling = receiver.declaredSpelling ?? receiver.rawName;
   const name = tsAppliedName(spelling) ?? receiver.rawName;
   if (bindsTypeParameter(receiver.declaredAtScope, name, indexes)) return;
-  const signature = boundIndexSignature(name, {
-    scope: receiver.declaredAtScope,
-    position: receiver.lookupPosition,
-    indexes,
-  });
-  if (!signature?.tuple && !signature?.array) return;
-  const applications = [{ signature, source: receiver, spelling }];
-  let source: TypeRef = {
-    ...receiver,
-    declaredAtScope: signature.scope,
-    lookupPosition: signature.def.declarationRange,
-  };
-  for (const [depth, step] of steps.entries()) {
+  const applications: AliasApplication[] = [];
+  let source = receiver;
+  let container = spelling;
+  for (const step of steps) {
     const position = tuplePosition(step, site, indexes);
     if (!position) return;
-    const next = projectedSlot(receiver, source, source.rawName, position.index, false, indexes, {
+    const next = projectedSlot(receiver, source, container, position.index, false, indexes, {
       indexed: true,
-      slots: depth === 0 ? (signature.tuple ?? signature.value) : undefined,
       applications,
     });
     if (!next || (next.declaredSpelling?.endsWith('?') && !position.guarded)) return;
     const current = appliedSlot(applications, next, indexes);
     if (!current) return;
     source = current;
+    container = current.rawName;
   }
   const def = uniqueDeclaration(tsAppliedName(source.rawName) ?? source.rawName, {
     scope: source.declaredAtScope,

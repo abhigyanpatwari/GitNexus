@@ -49,9 +49,27 @@ export type TsParsedImport = ParsedImport & {
   readonly loader?: 'import' | 'require';
   /** A synthetic module reserves the name without providing a JS declaration. */
   readonly dataOnly?: true;
+  /** A local loader is shadowed. Only a compiler-generated Node ESM loader is reliable. */
+  readonly requiresNodeEsm?: true;
 };
 
-type ImportForm = Pick<TsParsedImport, 'loader' | 'dataOnly'>;
+type ImportForm = Pick<TsParsedImport, 'loader' | 'dataOnly' | 'requiresNodeEsm'>;
+
+function importForm(captures: CaptureMatch): ImportForm {
+  if (captures['@import.data']) return { dataOnly: true };
+  if (captures['@import.node-loader']) return { loader: 'require', requiresNodeEsm: true };
+  const loader = captures['@import.loader']?.text;
+  if (loader === 'require' || loader === 'import') return { loader };
+  return {};
+}
+
+/** Only a literal dynamic import can produce a file dependency. */
+function dynamicImport(captures: CaptureMatch): TsParsedImport {
+  const source = captures['@import.source'];
+  if (captures['@import.literal'] && source)
+    return { kind: 'dynamic-resolved', targetRaw: source.text };
+  return { kind: 'dynamic-unresolved', localName: '', targetRaw: source?.text ?? null };
+}
 
 export function interpretTsImport(captures: CaptureMatch): TsParsedImport | null {
   // Markers attached by `splitImportStatement` (import-decomposer.ts):
@@ -62,35 +80,17 @@ export function interpretTsImport(captures: CaptureMatch): TsParsedImport | null
   //   @import.type-only : presence-only — this specifier is erased by `tsc`
   const kind = captures['@import.kind']?.text;
   const sourceCap = captures['@import.source'];
-  const data = captures['@import.data'];
-  // Keep the captured spelling for lexical shadowing. Only explicit exports
-  // also need an unresolved binding to reserve their name against stars.
-  if (data && !captures['@import.exports-only'] && !captures['@import.type-only'])
-    return sourceCap ? { kind: 'side-effect', targetRaw: sourceCap.text } : null;
-  if (kind === 'dynamic') {
-    // `import('./m')` / `import(x)`. The decomposer marks literal-
-    // string arguments with `@import.literal` so we can promote them
-    // to `dynamic-resolved` here — that lets the shared finalizer
-    // produce a file-level IMPORTS edge for lazy-loaded modules.
-    // Non-literal arguments stay `dynamic-unresolved` (target is
-    // runtime-computed and unreachable to the static finalizer).
-    const isLiteral = captures['@import.literal'] !== undefined;
-    if (isLiteral && sourceCap !== undefined) {
-      return { kind: 'dynamic-resolved', targetRaw: sourceCap.text };
-    }
-    return {
-      kind: 'dynamic-unresolved',
-      localName: '',
-      targetRaw: sourceCap?.text ?? null,
-    };
+  // Keep the capture for lexical shadowing. Named re-exports reserve their
+  // names against stars. A namespace already has its own local declaration.
+  if (captures['@import.data'] && !captures['@import.type-only']) {
+    if (!captures['@import.exports-only'])
+      return sourceCap ? { kind: 'side-effect', targetRaw: sourceCap.text } : null;
+    if (kind === 'reexport-namespace') return null;
   }
+  if (kind === 'dynamic') return dynamicImport(captures);
 
   if (kind === undefined || sourceCap === undefined) return null;
-  const loader = captures['@import.loader']?.text;
-  let form: ImportForm;
-  if (data) form = { dataOnly: true };
-  else if (loader === 'require' || loader === 'import') form = { loader };
-  else form = {};
+  const form = importForm(captures);
 
   // Spread rather than `typeOnly: <boolean>` so a value import keeps the exact
   // object shape it had before this marker existed — every `ParsedImport`

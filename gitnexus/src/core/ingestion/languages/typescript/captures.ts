@@ -100,6 +100,7 @@ import {
 import { tupleBinding } from './tuple-elements.js';
 import {
   canonicalTypeScriptName,
+  canonicalTypeSpelling,
   qualifiedHeritageName,
   isSymbolShadowed,
   methodPropertyName,
@@ -363,9 +364,11 @@ function groupedConstructionReceiver(operand: SyntaxNode): string | undefined {
   return 'new ' + name.path + types + args;
 }
 
-/** Decode identifier escapes only on property names. Literal keys have their own decoder. */
+/** Decode identifier escapes in property names and type parameters before shared parsing. */
 export function tsJsScopeCapture(tag: string, node: SyntaxNode): Capture {
   const capture = nodeToCapture(tag, node);
+  if (node.type === 'type_parameters' && capture.text.includes('\\'))
+    return { ...capture, text: canonicalTypeSpelling(capture.text) };
   // A new-expression can contain trivia between namespace components.
   // Keep the written range and use the same path for the call and its result.
   if (

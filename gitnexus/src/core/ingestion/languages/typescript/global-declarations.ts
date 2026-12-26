@@ -1023,6 +1023,37 @@ export function indexLocalNamespaceFamily(def: SymbolDefinition, scopes: ScopeRe
   if (members.length > 1) registerNamespaceFamily(id, members, scopes);
 }
 
+function assignedClasses(files: readonly ParsedFile[], indexes: ScopeResolutionIndexes) {
+  const classes = new Map<string, SymbolDefinition>();
+  for (const file of files) {
+    const name = declarationScope(file.captureSideChannel)?.assignedExport;
+    if (!name) continue;
+    const bindings = indexes.scopeTree.getScope(file.moduleScope)?.bindings.get(name);
+    const def = soleBindingDefinition(bindings ?? []);
+    if (def?.type !== 'Class' || def.filePath !== file.filePath) continue;
+    classes.set(file.filePath, def);
+  }
+  return classes;
+}
+
+function bindAssignedClass(
+  file: ParsedFile,
+  names: Record<string, true>,
+  classes: ReadonlyMap<string, SymbolDefinition>,
+  indexes: ScopeResolutionIndexes,
+) {
+  const additions = indexes.bindingAugmentations as Map<ScopeId, Map<string, BindingRef[]>>;
+  for (const via of indexes.imports.statementsAt(file.moduleScope) ?? []) {
+    if (via.kind !== 'namespace' || !via.targetFile || !names[':' + via.localName]) continue;
+    const def = classes.get(via.targetFile);
+    if (!def) continue;
+    const bucket = additions.get(file.moduleScope) ?? new Map<string, BindingRef[]>();
+    if (!bucket.has(via.localName))
+      bucket.set(via.localName, [{ def, origin: 'import', via, declarationRange: via.atRange }]);
+    additions.set(file.moduleScope, bucket);
+  }
+}
+
 /** Bind local aliases only to values published by the selected namespace.
  * Keep the alias declaration and the remote definition at their own locations. */
 export function bindNamespaceAliases(
@@ -1051,8 +1082,14 @@ export function bindNamespaceAliases(
   }
 
   const additions = indexes.bindingAugmentations as Map<ScopeId, Map<string, BindingRef[]>>;
+  let classes: ReadonlyMap<string, SymbolDefinition> | undefined;
   for (const file of files) {
-    const aliases = declarationScope(file.captureSideChannel)?.namespaceAliases;
+    const metadata = declarationScope(file.captureSideChannel);
+    if (metadata?.requireAssignments) {
+      classes ??= assignedClasses(files, indexes);
+      if (classes.size) bindAssignedClass(file, metadata.requireAssignments, classes, indexes);
+    }
+    const aliases = metadata?.namespaceAliases;
     if (!aliases) continue;
     for (const { scope, name, target, range } of aliases) {
       const def = aliasDefinition(scope, target, range);

@@ -1,3 +1,4 @@
+import { assertCachedCalls } from '../../../support/cached-calls.js';
 import { describe, it, expect } from '../../../support/fixtures.js';
 import { analyzeMembers, callEdges as callEdgesFor } from '../../../support/worker.js';
 describe('an arrow inherits `this`; every other function form binds it', () => {
@@ -140,4 +141,75 @@ it('distinguishes qualified methods from accessors on either side', async () => 
     'Method:app.js:Host.instance#0 -> Method:api.ts:Read.done#0@4:2',
     'Method:app.js:Host.staticMethod#0 -> Method:api.ts:Write.done#0',
   ]);
+});
+
+it('keeps documented accessor visibility distinct from the callable value', async () => {
+  await assertCachedCalls(
+    {
+      'h.js': `// @ts-check
+export class Base {
+  /** @private */
+  get done() { return () => 1; }
+  /** @protected */
+  get other() { return () => 2; }
+  /** @private */
+  static get current() { return () => 4; }
+  get visible() { return () => 3; }
+  /** @private @param {number} x */
+  set reset(x) {}
+  /** @protected */
+  inherited() {}
+  /** @private */
+  blocked() {}
+  allow() {}
+  /** @this {Base} */
+  inside() { this.done(); this.other(); this.visible(); this.blocked(); this.allow(); }
+}
+export class Child extends Base {
+  /** @this {Base} */
+  child() { this.other(); this.inherited(); }
+  /** @this {Child} */
+  valid() { this.other(); this.inherited(); }
+}
+export class Host {
+  /** @this {Base} */
+  test() { this.done(); this.other(); this.visible(); this.reset(); this.blocked(); this.allow(); }
+}`,
+      'app.js': `import * as ns from './h.js'
+export class Other {
+  /** @this {ns.Base} */
+  instance() { this.done(); this.other(); this.visible(); this.allow(); }
+  /** @this {typeof ns.Base} */
+  ctor() { this.current(); }
+}`,
+    },
+    [
+      'Method:h.js:Base.inside#0 -> Method:h.js:Base.allow#0',
+      'Method:h.js:Base.inside#0 -> Method:h.js:Base.blocked#0',
+      'Method:h.js:Child.valid#0 -> Method:h.js:Base.inherited#0',
+      'Method:h.js:Host.test#0 -> Method:h.js:Base.allow#0',
+      'Method:app.js:Other.instance#0 -> Method:h.js:Base.allow#0',
+    ],
+    ({ resolutionOutcomes }) => {
+      const accessors = resolutionOutcomes
+        ?.filter((entry) => entry.kind === 'suppressed')
+        .filter((entry) => ['done', 'other', 'current', 'visible'].includes(entry.name))
+        .map((entry) => [entry.callerId, entry.name, entry.reason].join(' '))
+        .sort();
+      expect(accessors).toEqual([
+        'Method:app.js:Other.ctor#0 current overload-inapplicable',
+        'Method:app.js:Other.instance#0 done overload-inapplicable',
+        'Method:app.js:Other.instance#0 other overload-inapplicable',
+        'Method:app.js:Other.instance#0 visible overload-unknown',
+        'Method:h.js:Base.inside#0 done overload-unknown',
+        'Method:h.js:Base.inside#0 other overload-unknown',
+        'Method:h.js:Base.inside#0 visible overload-unknown',
+        'Method:h.js:Child.child#0 other overload-inapplicable',
+        'Method:h.js:Child.valid#0 other overload-unknown',
+        'Method:h.js:Host.test#0 done overload-inapplicable',
+        'Method:h.js:Host.test#0 other overload-inapplicable',
+        'Method:h.js:Host.test#0 visible overload-unknown',
+      ]);
+    },
+  );
 });

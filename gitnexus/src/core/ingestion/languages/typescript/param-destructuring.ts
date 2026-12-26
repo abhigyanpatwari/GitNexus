@@ -312,22 +312,27 @@ function arrayBindingTarget(child: SyntaxNode) {
 function* arrayPositions(pattern: SyntaxNode) {
   const stack = [{ children: pattern.children.values(), index: 0 }];
   const path: number[] = [];
+  let defaults: (SyntaxNode | null)[] | undefined;
   for (let frame = stack.at(-1); frame; frame = stack.at(-1)) {
     const child = frame.children.next().value;
     if (!child) {
       stack.pop();
       path.pop();
+      defaults?.pop();
       continue;
     }
     if (child.type === ',') frame.index++;
     if (!child.isNamed || child.isExtra) continue;
     const local = arrayBindingTarget(child);
     if (local?.type !== pattern.type) {
-      yield { path: [...path, frame.index], child, local };
+      yield { path: [...path, frame.index], child, local, parentDefaults: defaults?.slice() };
     } else if (child.type === 'rest_pattern') {
       // Rest is last and destructures the remaining slots at the current offset.
       frame.children = local.children.values();
     } else {
+      const fallback = child.childForFieldName('right');
+      if (fallback) defaults ??= new Array(path.length).fill(null);
+      defaults?.push(fallback);
       path.push(frame.index);
       stack.push({ children: local.children.values(), index: 0 });
     }
@@ -340,10 +345,12 @@ interface ArrayBinding {
   rest: boolean;
   /** Undefined means absent. An empty string records a default without a known constructor. */
   defaulted: string | undefined;
+  /** Initializers for the enclosing patterns, in the same order as path. */
+  parentDefaults?: readonly (SyntaxNode | null)[];
 }
 
 export function* arrayBindings(pattern: SyntaxNode): Generator<ArrayBinding> {
-  for (const { path, child, local } of arrayPositions(pattern)) {
+  for (const { path, child, local, parentDefaults } of arrayPositions(pattern)) {
     if (local?.type !== 'identifier') continue;
     const value = child.type === 'assignment_pattern' && child.childForFieldName('right');
     yield {
@@ -351,6 +358,7 @@ export function* arrayBindings(pattern: SyntaxNode): Generator<ArrayBinding> {
       path,
       rest: child.type === 'rest_pattern',
       defaulted: value ? (newExprConstructorName(value) ?? '') : undefined,
+      parentDefaults,
     };
   }
 }
@@ -591,15 +599,17 @@ function literalPositions(array: SyntaxNode) {
   return { elements, fixed: Infinity };
 }
 
-/** Only an absent final slot takes a default. A missing or unknown parent
- * cannot establish the contents of its nested pattern. */
+/** A missing or undefined parent can supply its own literal initializer.
+ * An unknown parent cannot establish the contents of its nested pattern. */
 function literalSlot(
   source: SyntaxNode,
-  path: readonly number[],
+  { path, parentDefaults }: ArrayBinding,
   positions: Map<number, ReturnType<typeof literalPositions>>,
+  shadowed: () => boolean,
 ): SyntaxNode | null | 'unknown' {
   let value: SyntaxNode | null = source;
-  for (const index of path) {
+  for (let depth = 0; depth < path.length; depth++) {
+    const index = path[depth];
     if (value?.type !== 'array') return 'unknown';
     let slots = positions.get(value.id);
     if (!slots) {
@@ -608,6 +618,8 @@ function literalSlot(
     }
     if (index >= slots.fixed) return 'unknown';
     value = literalOperand(slots.elements[index] ?? null);
+    const fallback = parentDefaults?.[depth];
+    if (fallback && (!value || isUndefinedValue(value, shadowed))) value = literalOperand(fallback);
   }
   return value;
 }
@@ -622,9 +634,10 @@ export function emitArrayConstructors(
   const positions = new Map<number, ReturnType<typeof literalPositions>>();
   let shadowed: boolean | undefined;
   const shadowsUndefined = () => (shadowed ??= isSymbolShadowed(literal, 'undefined'));
-  for (const { local, path, rest, defaulted } of arrayBindings(pattern)) {
-    if (rest) continue;
-    const value = literalSlot(literal, path, positions);
+  for (const binding of arrayBindings(pattern)) {
+    if (binding.rest) continue;
+    const { local, defaulted } = binding;
+    const value = literalSlot(literal, binding, positions, shadowsUndefined);
     if (value === 'unknown') continue;
     const name =
       defaulted && (!value || isUndefinedValue(value, shadowsUndefined))

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { describe, test } from 'node:test';
+import { useFixture } from '../../../support/fixtures.js';
 import { SupportedLanguages } from 'gitnexus-shared';
 import { createParserForLanguage } from '../../../../../dist/core/tree-sitter/parser-loader.js';
 import {
@@ -8,12 +9,112 @@ import {
   isAxiosNamespace,
   resolveJsMemberPath,
 } from '../../../../../dist/core/ingestion/languages/typescript/js-const-resolver.js';
+import { emitJsScopeCaptures } from '../../../../../dist/core/ingestion/languages/javascript/captures.js';
+import { emitTsScopeCaptures } from '../../../../../dist/core/ingestion/languages/typescript/captures.js';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 
 // ECMA-262 HostLoadImportedModule and TC39 Import Text. An attributed
 // request can refer to JS source as data, including the importing file.
 for (const ext of ['js', 'ts']) {
   const language = ext === 'js' ? SupportedLanguages.JavaScript : SupportedLanguages.TypeScript;
+  test('keeps explicit data namespace exports at their written aliases in ' + ext, () => {
+    const source = `export * as ns from './data.json' with {type: 'json'};
+import * as raw from './data.json' with {type: 'json'};
+export { raw as forwarded };
+export * as code from './service.js';
+export * from './data.json' with {type: 'json'};
+const lazy = import('./data.json', {with: {type: 'json'}});`;
+    const emit = ext === 'js' ? emitJsScopeCaptures : emitTsScopeCaptures;
+    const matches = emit(source, 'barrel.' + ext);
+    const namespaces = matches.filter((m) => m['@declaration.namespace']);
+    assert.deepEqual(
+      namespaces.map((m) => {
+        const name = m['@declaration.name'];
+        const span = name.range;
+        return [
+          name.text,
+          m['@declaration.namespace'].text,
+          span.startLine,
+          span.startCol,
+          span.endLine,
+          span.endCol,
+        ];
+      }),
+      [
+        ['ns', '* as ns', 1, 12, 1, 14],
+        ['forwarded', 'forwarded', 3, 16, 3, 25],
+        ['code', '* as code', 4, 12, 4, 16],
+      ],
+    );
+    for (const match of namespaces) {
+      assert.equal(match['@declaration.is-exported'].text, 'true');
+      assert.equal(match['@declaration.binding-name'].text, '');
+      assert.equal(match['@import.data'], undefined);
+    }
+    const exports = matches.filter((m) => m['@import.kind']?.text === 'reexport-namespace');
+    assert.deepEqual(
+      exports.map((m) => [m['@import.alias'].text, !!m['@import.data']]),
+      [
+        ['ns', true],
+        ['forwarded', true],
+        ['code', false],
+      ],
+    );
+  });
+
+  describe('namespace imports from an attributed barrel in ' + ext, () => {
+    const barrel = 'barrel.' + ext;
+    const reader = 'reader.' + ext;
+    const targets: string[] = [];
+    const result = useFixture(
+      'data-namespace',
+      {
+        'data.json': '{"label":"document"}',
+        'service.js': 'export function run() {}',
+        'star.js': 'export function ns() {} export function forwarded() {}',
+        [barrel]: `export * as ns from './data.json' with {type:'json'};
+import * as raw from './data.json' with {type:'json'};
+export { raw as forwarded };
+export * as content from './service.js' with {type:'text'};
+export * as code from './service.js';
+export * from './star.js';`,
+        [reader]: `import { ns, forwarded, content, code } from './barrel.js';
+export const direct = ns, viaAlias = forwarded, text = content, ordinary = code;
+export function use() { code.run(); }
+export function blocked() { ns(); forwarded(); content.run(); }`,
+      },
+      {
+        workerPoolSize: 1,
+        skipDerivedGraphPhases: true,
+        onScopeResolved({ parsedFiles, referenceBindings }) {
+          const file = parsedFiles.find((item) => item.filePath === reader);
+          if (!file) return;
+          for (const site of file.referenceSites) {
+            if (site.kind !== 'read') continue;
+            const binding = referenceBindings.get(site);
+            const target =
+              binding?.status === 'resolved' ? binding.targetDefIds.join() : binding?.status;
+            targets.push(site.name + ' -> ' + target);
+          }
+        },
+      },
+    );
+
+    test('binds namespace reads without exposing callable data exports in ' + ext, () => {
+      assert.deepEqual(targets, [
+        'ns -> def:' + barrel + '#1:7:Namespace:ns',
+        'forwarded -> def:' + barrel + '#3:16:Namespace:forwarded',
+        'content -> def:' + barrel + '#4:7:Namespace:content',
+        'code -> def:' + barrel + '#5:7:Namespace:code',
+      ]);
+      const calls = result().graph.iterRelationshipsByType('CALLS');
+      assert.deepEqual(
+        Array.from(calls, (edge) => [edge.sourceId, edge.targetId]),
+        [['Function:' + reader + ':use', 'Function:service.js:run']],
+      );
+    });
+  });
+
   test('data imports keep dependencies without callable JS exports in ' + ext, async () => {
     await assertCachedCalls(
       {

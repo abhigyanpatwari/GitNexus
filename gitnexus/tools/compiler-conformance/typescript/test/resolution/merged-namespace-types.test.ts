@@ -67,6 +67,51 @@ export function bare<T>(x: T): T { return x; }`,
   );
 });
 
+test('inline import types follow published namespace members and aliases only', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-inline-namespace-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const files = {
+    'model.ts': `export namespace Box {
+  export interface Item { read(): 'member' }
+  interface Private { read(): 'hidden' }
+}
+export class Item<T = 'module'> { value!: T; read() { return this.value; } }`,
+    'api.ts': "export { Box as Named } from './model.js'; export * as Shape from './model.js';",
+    'app.ts': `class Item { read(): 'local' { return 'local' } }
+type Choice = import('./api.js').Named.Item;
+type Applied = import('./api.js').Shape.Item<number>;
+export function byAlias(x: Choice) { return x.read(); }
+export function applied(x: Applied): number { return x.read(); }
+export function nested(x: import('./model.js').Box.Item) { return x.read(); }
+export function deep(x: import('./api.js').Shape /* path */ .Box.Item) { return x.read(); }
+export function direct(x: import('./api.js').Shape.Item) { return x.read(); }
+export function local(x: Item) { return x.read(); }`,
+  };
+  writeFixtureRepo(root, files);
+  const { counts } = await compareProject(root);
+  assert.equal(counts.CALLS, 6);
+  await assertCachedCalls(
+    {
+      ...files,
+      'bad.ts': `class Item { read() {} }
+class Private { read() {} }
+function absent(x: import('./missing.js').Box.Item) { x.read(); }
+function unknown(x: import('./model.js').Missing.Item) { x.read(); }
+type Constructor = typeof import('./api.js').Shape.Item<number>;
+function staticOnly(x: Constructor) { x.read(); }
+function hidden(x: import('./model.js').Box.Private) { x.read(); }`,
+    },
+    [
+      'Function:app.ts:byAlias -> Method:model.ts:Box.Item.read#0',
+      'Function:app.ts:applied -> Method:model.ts:Item.read#0',
+      'Function:app.ts:nested -> Method:model.ts:Box.Item.read#0',
+      'Function:app.ts:deep -> Method:model.ts:Box.Item.read#0',
+      'Function:app.ts:direct -> Method:model.ts:Item.read#0',
+      'Function:app.ts:local -> Method:app.ts:Item.read#0',
+    ],
+  );
+});
+
 test('a qualified type keeps the namespace owner across shadowed local and imported names', async () => {
   await assertCachedCalls(
     {

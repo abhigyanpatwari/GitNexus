@@ -113,6 +113,7 @@ import { collectJsFamilyScopeContextPaths } from '../js-family-scope-context.js'
 import { scriptProjectWorklist } from '../typescript/module-resolution.js';
 import { selectJsUnionReceiverOwner } from './union-receiver.js';
 import {
+  documentedMethodRejection,
   guardedReceiverBinding,
   indexTypeProjections,
   prototypeMethod,
@@ -295,7 +296,13 @@ const javascriptScopeResolver: ScopeResolver = {
   stripReceiverCastExpressions: true,
   castsAreTypeAssertions: true,
   isSuperReceiver: (text) => text.trim() === 'super',
-  invocationRejection: rejectInstanceFieldInvocation,
+  invocationRejection(def, site, file, indexes) {
+    if (def.type === 'Method' && def.ownerId && site.explicitReceiver?.name === 'this') {
+      const rejection = documentedMethodRejection(def, site, indexes);
+      if (rejection) return rejection;
+    }
+    return rejectInstanceFieldInvocation?.(def, site, file, indexes);
+  },
 
   createReceiverNamespaceResolver: createCommonJsReceiverNamespaceResolver,
   resolveExternalReceiverMember: resolveCommonJsMember,

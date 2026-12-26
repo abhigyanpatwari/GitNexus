@@ -98,7 +98,7 @@ const namedTypeReference = `[
 // Keep the full import for the projection. Its terminal name is a type,
 // while the dotted expression would be interpreted as a receiver chain.
 const projectedImportType = `(member_expression
-  object: (call_expression function: (import))
+  object: [(call_expression function: (import)) (member_expression)]
   property: (property_identifier) @type-binding.type) @type.projection`;
 
 // An import type restored under a type_query has a zero-width marker.

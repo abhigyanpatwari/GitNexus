@@ -1079,7 +1079,7 @@ function jsDocTagText(text: string): string {
   let fenced = false;
   return text.replace(/`+|@|[\r\n\u2028\u2029]/gu, (token) => {
     if (token === '@') return inline || fenced ? ' ' : token;
-    if (token[0] !== '`') inline = false;
+    if (!token.startsWith('`')) inline = false;
     else {
       // The compiler toggles inline state once per tick, even inside a run.
       if (token.length >= 3) fenced = !fenced;
@@ -1631,18 +1631,14 @@ function documentMethodVisibility(
     /(?:^|[\s*])@(private|protected)(?![$\p{ID_Continue}\p{Join_Control}-])/u.exec(
       doc.replace(INLINE_DOCUMENTATION, '#'),
     )?.[1];
-  let access: 'private' | 'protected' | 'accessor' | undefined;
-  if (tag === 'private' || tag === 'protected') access = tag;
+  const access = tag === 'private' || tag === 'protected' ? tag : undefined;
   const owner = body.parent?.startPosition;
-  if (
-    (access || !owner || !facts?.[owner.row + 1 + ':' + owner.column]) &&
-    (hasMethodModifier(node, 'get') || hasMethodModifier(node, 'set'))
-  )
-    access = 'accessor';
-  if (!access) return facts;
+  if (!access && owner && facts?.[owner.row + 1 + ':' + owner.column]) return facts;
+  const accessor = hasMethodModifier(node, 'get') || hasMethodModifier(node, 'set');
+  if (!access && !accessor) return facts;
   const { row, column } = node.startPosition;
   facts ??= {};
-  facts[row + 1 + ':' + column] = { kind: 'method-access', access };
+  facts[row + 1 + ':' + column] = { kind: 'method-access', access, accessor };
   return facts;
 }
 

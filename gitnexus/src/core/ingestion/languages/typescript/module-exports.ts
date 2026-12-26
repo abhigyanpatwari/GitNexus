@@ -202,17 +202,20 @@ export function typescriptModuleExports(parsed: ParsedFile): ReadonlyMap<string,
   }
   const aliases = publishNamespaceAliases(parsed);
   const erased = definitions.filter(isErasedDeclaration);
-  if (erased.length === 0 && !aliases?.types.length)
-    return publishedNames(definitions, aliases?.values);
   // A type and a value can share a spelling. Select the runtime declaration
   // first, preserving the erased type when it is the only owner.
-  const exports = publishedNames(
-    definitions.filter((def) => !isErasedDeclaration(def)),
-    aliases?.values,
-  );
-  for (const [name, def] of publishedNames(erased, aliases?.types)) {
-    if (!exports.has(name)) exports.set(name, { ...def, typeOnlyExports: [name] });
+  const values = erased.length
+    ? definitions.filter((def) => !isErasedDeclaration(def))
+    : definitions;
+  const exports = publishedNames(values, aliases?.values);
+  if (erased.length || aliases?.types.length) {
+    for (const [name, def] of publishedNames(erased, aliases?.types)) {
+      if (!exports.has(name)) exports.set(name, { ...def, typeOnlyExports: [name] });
+    }
   }
+  // TS2595 forbids a named import of a class published via "export = ClassName".
+  const assigned = scope?.assignedExport;
+  if (assigned && exports.get(assigned)?.type === 'Class') exports.delete(assigned);
   return exports;
 }
 

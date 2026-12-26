@@ -108,6 +108,97 @@ export function repeated() { return another.draw(); }`,
   }
 });
 
+it('binds an export assignment to its class in type and value space', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-assigned-class-'));
+  try {
+    const service = 'class Service { read() { return 1; } static create() { return 2; } }\n';
+    writeFixtureRepo(root, {
+      'tsconfig.json': JSON.stringify({ compilerOptions: { ...options, ...node } }),
+      'service.cts': service + 'export = Service;',
+      'typed.cts': `import type from = require('./service.cjs');
+export function read(item: from) { return item.read(); }`,
+      'direct.mts': `import Direct = require('./service.cjs');
+export function make(){return new Direct().read();}
+export function stat(){return Direct.create();}`,
+      'valuealias.cts': service + 'const alias = Service;\nexport = alias;',
+      'instance.cts': "import Service = require('./service.cjs');\nexport = new Service();",
+      'denied.cts': `import type Alias = require('./valuealias.cjs');
+import type Instance = require('./instance.cjs');
+export function one(item: Alias){return item.read()}
+export function two(item: Instance){return item.read()}`,
+      'bad.cts': `import { Service } from './service.cjs';
+export function three(item: Service){return item.read()}`,
+    });
+    const { counts } = await compareProject(root, {}, [
+      'bad.cts:1:9 TS2595',
+      'denied.cts:3:26 TS2749',
+      'denied.cts:4:26 TS2749',
+    ]);
+    assert.equal(counts.CALLS, 5);
+    assert.equal(counts.USES, 1);
+    assert.equal(counts.IMPORTS, 6);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('distinguishes ambient require declarations from shadowed load calls across replay', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-ambient-loader-'));
+  try {
+    const config = (mode: typeof node) =>
+      JSON.stringify({ compilerOptions: { ...options, ...mode } });
+    const fixture = await createFileResultsFixture(
+      root,
+      {
+        'tsconfig.json': config(node),
+        'library.ts': draw,
+        'decoy.ts': draw,
+        'barrel.cts': `declare function require(s: string): unknown;
+export import api = require('./library.js');`,
+        'entry.cts': `import { api } from './barrel.cjs';
+export function consume(){ return api.draw(); }`,
+        'direct.cts': `declare const require: (s:string) => unknown;
+import tools = require('./library.js');
+export function load(){ return tools.draw(); }`,
+        'shadow.mts': `const require = (_s:string) => ({draw:()=>0});
+import tools = require('./library.js');
+export function native(){ return tools.draw(); }`,
+        'write.mts': `declare var require: (s:string) => unknown;
+require = () => ({draw:()=>0});
+import tools = require('./library.js');
+export function nativeWrite(){ return tools.draw(); }`,
+      },
+      bundledParseWorker,
+    );
+    const { counts } = await compareProject(fixture.repo);
+    assert.equal(counts.CALLS, 4);
+    assert.equal(counts.IMPORTS, 5);
+    const expected = [
+      ['Function:direct.cts:load', 'Function:library.ts:draw'],
+      ['Function:entry.cts:consume', 'Function:library.ts:draw'],
+    ];
+    const initial = await fixture.run('cold');
+    assert.deepEqual(edgeIds(initial.graph, 'CALLS'), [
+      ...expected,
+      ['Function:shadow.mts:native', 'Function:library.ts:draw'],
+      ['Function:write.mts:nativeWrite', 'Function:library.ts:draw'],
+    ]);
+    // NodeNext emits a private createRequire alias in an ES module.
+    // Preserve emits a bare call, so the local implementation wins.
+    await writeFile(path.join(fixture.repo, 'tsconfig.json'), config(bundler));
+    const reused = await fixture.run('reuse');
+    assert.equal(reused.parseCacheHitFileCount, 7);
+    assert.deepEqual(edgeIds(reused.graph, 'CALLS'), expected);
+    assert.deepEqual(edgeIds(reused.graph, 'IMPORTS'), [
+      ['File:barrel.cts', 'File:library.ts'],
+      ['File:direct.cts', 'File:library.ts'],
+      ['File:entry.cts', 'File:barrel.cts'],
+    ]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 it.each([node, bundler, { module: 'ESNext' }])(
   'selects $module conditions and explicit aliases',
   async (mode) => {

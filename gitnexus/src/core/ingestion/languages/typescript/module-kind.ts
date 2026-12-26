@@ -40,6 +40,8 @@ type DeclarationScope = ReceiverFacts & {
   genericResults?: GenericResults;
   receiverGuards?: ReceiverGuards;
   projections?: TypeProjections;
+  assignedExport?: string;
+  requireAssignments?: Record<string, true>;
   possibleCommonJsDefaults?: string[];
   conditionalEsmExports?: ConditionalEsmExports;
 };
@@ -251,6 +253,40 @@ class DeclarationNames {
   }
 }
 
+function assignedExportName(statement: SyntaxNode) {
+  if (statement.type !== 'export_statement' || statement.hasError) return;
+  if (!statement.children.some((child) => child.type === '=')) return;
+  const target = statement.namedChildren.find((child) => !child.isExtra);
+  if (target?.type === 'identifier') return canonicalTypeScriptName(target.text);
+}
+
+// Remember the specific import assignment names to keep namespace
+// imports and ordinary require calls out of class binding lookup.
+function moduleAssignments(statements: readonly SyntaxNode[], source?: string) {
+  if (source && !source.includes('require') && !/\bexport\s*(?:=|\/[*/])/u.test(source)) return;
+  let assignedExport: string | undefined;
+  let requireAssignments: Record<string, true> | undefined;
+  for (const statement of statements) {
+    if (statement.type === 'import_statement') {
+      const clause = statement.namedChildren.find(
+        (child) => child.type === 'import_require_clause',
+      );
+      const name = clause?.namedChildren.find((child) => child.type === 'identifier');
+      if (name) {
+        requireAssignments ??= {};
+        requireAssignments[':' + canonicalTypeScriptName(name.text)] = true;
+      }
+      continue;
+    }
+    const name = assignedExportName(statement);
+    if (name) {
+      if (assignedExport) return;
+      assignedExport = name;
+    }
+  }
+  if (assignedExport || requireAssignments) return { assignedExport, requireAssignments };
+}
+
 function collectModuleDeclarations(
   root: SyntaxNode,
   filePath: string,
@@ -260,12 +296,13 @@ function collectModuleDeclarations(
 ) {
   const ordinarySource = /\.[cm]?tsx?$/.test(filePath);
   const mayDeclareGlobals = sourceText?.includes('global');
-  if (!ordinarySource && !mayDeclareGlobals) return;
+  if (!ordinarySource && (!externalModule || !mayDeclareGlobals)) return;
   const statements = root.namedChildren;
   const referencePaths = leadingReferencePaths(statements, sourceText);
-  if (externalModule && !referencePaths.length && !mayDeclareGlobals) return;
-  const script = !externalModule && ordinarySource;
-  if (!script && !externalModule) return;
+  const assignments =
+    ordinarySource && externalModule ? moduleAssignments(statements, sourceText) : undefined;
+  if (externalModule && !referencePaths.length && !mayDeclareGlobals) return assignments;
+  const script = !externalModule;
 
   const declarationFile = /\.d\.[cm]?ts$/.test(filePath);
   const hasScriptVars = script && !declarationFile && (!sourceText || /\bvar\b/.test(sourceText));
@@ -278,8 +315,9 @@ function collectModuleDeclarations(
     !globalNames.length &&
     !referencePaths.length
   )
-    return;
+    return assignments;
   return {
+    ...assignments,
     script,
     globalNames,
     ...(referencePaths.length && { referencePaths }),
@@ -359,7 +397,14 @@ export function recordIndexedInvocationFacts(filePath: string, facts: IndexedInv
 }
 
 export function recordReturnedCallables(filePath: string, facts: ReturnedCallables): void {
-  if (!facts.factories && !facts.calls && !facts.dynamicScopes && !facts.commonJsCalls) return;
+  if (
+    !facts.factories &&
+    !facts.calls &&
+    !facts.dynamicScopes &&
+    !facts.commonJsCalls &&
+    !facts.immediateCalls
+  )
+    return;
   const scope = pendingDeclarations(filePath);
   if (scope) scope.returnedCallables = facts;
 }

@@ -403,3 +403,38 @@ export function unknown(value) { return shadow(value).run(); }`,
     );
   });
 }
+
+test('an escaped generic construction retains the parameter count and constraints', async () => {
+  await assertCachedCalls(
+    {
+      'factory.ts': String.raw`class Box<\u0054> { run() {} }
+class Direct<T> { run() {} }
+class Alt<\u{0058} extends string> { run() {} }
+export class Maker {
+  direct() { return new Direct<string>(); }
+  escaped() { return new Box<string>(); }
+  codePoint() { return new Alt<string>(); }
+  excess() { return new Box<string, number>(); }
+  invalid() { return new Alt<number>(); }
+}
+export function a(m: Maker) { m.direct().run(); }
+export function b(m: Maker) { m.escaped().run(); }
+export function c(m: Maker) { m.codePoint().run(); }
+export function d(m: Maker) { m.excess().run(); }
+export function e(m: Maker) { m.invalid().run(); }`,
+    },
+    [
+      'Function:factory.ts:a -> Method:factory.ts:Maker.direct#0',
+      'Function:factory.ts:a -> Method:factory.ts:Direct.run#0',
+      'Function:factory.ts:b -> Method:factory.ts:Maker.escaped#0',
+      'Function:factory.ts:b -> Method:factory.ts:Box.run#0',
+      'Function:factory.ts:c -> Method:factory.ts:Maker.codePoint#0',
+      'Function:factory.ts:c -> Method:factory.ts:Alt.run#0',
+      'Function:factory.ts:d -> Method:factory.ts:Maker.excess#0',
+      'Function:factory.ts:e -> Method:factory.ts:Maker.invalid#0',
+      'Method:factory.ts:Maker.direct#0 -> Class:factory.ts:Direct',
+      'Method:factory.ts:Maker.escaped#0 -> Class:factory.ts:Box',
+      'Method:factory.ts:Maker.codePoint#0 -> Class:factory.ts:Alt',
+    ],
+  );
+});

@@ -1,5 +1,6 @@
 import {
   buildRangeLookup,
+  makeScopeId,
   rangesEqual,
   rangesOverlap,
   soleBindingDefinition,
@@ -22,6 +23,7 @@ import { sourceRangeKey, syntheticCapture, type SyntaxNode } from '../../utils/a
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import { immutableAliasTarget } from './callable-aliases.js';
 
+import { immediateInvocation } from './unbound-callables.js';
 import { directFactoryReturn, factoryResultUse } from './default-factory.js';
 
 import { declarationScope } from './module-kind.js';
@@ -33,6 +35,8 @@ export interface ReturnedCallables {
   /** Module-body calls by property range, including wrapped callees.
    * A null value withholds dispatch when the property had no proven callable. */
   commonJsCalls?: Record<string, { key: string; range: Range; local?: string } | null>;
+  /** Directly invoked expressions, keyed by the function's own source range. */
+  immediateCalls?: Record<string, Range>;
   /** Returned expression to its immutable factory. */
   factories?: Record<string, string>;
   /** Inner call to the full invocation or the name range of an immutable result. */
@@ -44,6 +48,16 @@ export interface ReturnedCallables {
 }
 
 export function captureFactoryReturn(facts: ReturnedCallables, value: SyntaxNode, at: Range) {
+  const invocation = immediateInvocation(value);
+  if (invocation) {
+    facts.immediateCalls ??= {};
+    facts.immediateCalls[sourceRangeKey(at)] = syntheticCapture(
+      '@reference.call.free',
+      invocation,
+      '',
+    ).range;
+    return;
+  }
   const parent = value.parent;
   const factory = parent?.type === 'return_statement' ? parent.parent?.parent : parent;
   if (!factory) return;
@@ -384,6 +398,21 @@ function* commonJsDeclarationWrites(file: ParsedFile, indexes: ScopeResolutionIn
   }
 }
 
+/** The function expression owns its body. Its parent evaluates the invocation. */
+function* immediateCalls(file: ParsedFile, indexes: ScopeResolutionIndexes) {
+  const calls = declarationScope(file.captureSideChannel)?.returnedCallables?.immediateCalls;
+  if (!calls) return;
+  for (const target of file.localDefs) {
+    if (target.type !== 'Function' || !target.declarationRange) continue;
+    const range = target.declarationRange;
+    const atRange = calls[sourceRangeKey(range)];
+    if (!atRange) continue;
+    const id = makeScopeId({ kind: 'Function', filePath: file.filePath, range });
+    const inScope = indexes.scopeTree.getScope(id)?.parent;
+    if (inScope) yield { target, site: { inScope, atRange, kind: 'call' } };
+  }
+}
+
 /** Require a single resolved factory before attributing any call to its result. */
 export const emitReturnedCalls: NonNullable<ScopeResolver['emitPostResolutionEdges']> = (
   graph,
@@ -393,12 +422,15 @@ export const emitReturnedCalls: NonNullable<ScopeResolver['emitPostResolutionEdg
   { sourceBindings, recordSourceBinding },
 ) => {
   const seen = new Set<string>();
-  for (const file of files) {
+  function emitLocalInvocations(file: ParsedFile) {
+    for (const { site, target } of immediateCalls(file, indexes))
+      tryEmitEdge(graph, indexes, lookup, site, target, 'local-call', seen);
     for (const { site, target } of commonJsDeclarationWrites(file, indexes)) {
       recordSourceBinding?.(site, sourceBindingForDefinition(target, 'receiver'));
       tryEmitEdge(graph, indexes, lookup, site, target, referenceEdgeReason(site, false), seen);
     }
   }
+  for (const file of files) emitLocalInvocations(file);
   if (!sourceBindings?.size) return;
   const { calls, targets } = indexReturnedCallables(files);
   for (const [site, binding] of sourceBindings) {

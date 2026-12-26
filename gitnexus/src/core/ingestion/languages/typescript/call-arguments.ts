@@ -67,10 +67,11 @@ import { assignmentAt } from './receiver-guards.js';
 import { syntaxOffsets, withoutTypeComments } from '../../utils/type-parameters.js';
 import { boundIndexSignature } from './index-signatures.js';
 import { tupleElements } from './tuple-elements.js';
-import { isNamedType, tsAppliedName } from './interpret.js';
+import { isNamedType } from './interpret.js';
 import {
   accessibleFrom,
   constructorEvidence,
+  directReceiverOwner,
   documentedMethodRejection,
   importedConstructionResults,
   methodAccess,
@@ -777,7 +778,7 @@ export const resolveDocumentedClassMember: NonNullable<
       : undefined;
   if (selected?.kind !== 'resolved') return selected ?? { kind: 'unknown', candidateIds: [] };
   const def = selected.definition;
-  const rejection = documentedMethodRejection(def, site, indexes);
+  const rejection = documentedMethodRejection(def, site, indexes, owner?.nodeId);
   if (rejection) return { kind: rejection, candidateIds: [def.nodeId] };
   return resolveTsOverloadSet([def], site, indexes);
 };
@@ -1864,24 +1865,11 @@ function argumentReceiverOwner(
   indexes: ScopeResolutionIndexes,
   inner?: ReferenceSite,
 ) {
+  if (!inner) return directReceiverOwner(call, indexes);
   const receiver = call.explicitReceiver;
   if (!receiver?.name) return;
-  if (inner) {
-    if (inner.callForm === 'constructor' && receiver.typeId)
-      return indexes.defs.get(receiver.typeId);
-    return chainedReceiverOwner(inner, indexes);
-  }
-  const type = findReceiverTypeBinding(call.inScope, receiver.name, indexes, {
-    purpose: 'value',
-    position: call.atRange,
-  });
-  if (!type) return;
-  const name = type.declaredSpelling ? type.rawName : (tsAppliedName(type.rawName) ?? type.rawName);
-  return findClassBindingInScope(type.declaredAtScope, name, indexes, undefined, {
-    purpose: type.lookupPurpose ?? 'type',
-    position: type.lookupPosition,
-    uniqueQualifiedNameFallback: false,
-  });
+  if (inner.callForm === 'constructor' && receiver.typeId) return indexes.defs.get(receiver.typeId);
+  return chainedReceiverOwner(inner, indexes);
 }
 
 function matchesOverloadOwner(

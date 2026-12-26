@@ -127,12 +127,26 @@ export function blockCallableIdentity(declaration: SyntaxNode, name: string): st
   return initializer && positionQualifiedCallableName(name, initializer.startPosition);
 }
 
-/** Exported expressions, callbacks and returns may lack a local binding. */
+/** Grouping keeps the call's start outside the callable it invokes. */
+export function immediateInvocation(node: SyntaxNode) {
+  if (node.parent?.type !== 'parenthesized_expression') return;
+  const callee = outerParenthesizedExpression(node);
+  const call = callee.parent;
+  return call?.type === 'call_expression' && call.childForFieldName('function')?.id === callee.id
+    ? call
+    : undefined;
+}
+
+/** Direct callees, exported expressions, callbacks and returns may lack a local binding. */
 export function unboundCallableName(node: SyntaxNode): string | undefined {
-  const parent = node.parent;
-  if (parent?.type === 'export_statement' || parent?.type === 'parenthesized_expression')
-    return callableKinds.has(node.type) ? anonymousDefaultKeyword(node)?.text : undefined;
   if (!callableKinds.has(node.type)) return undefined;
+  const parent = node.parent;
+  const invoked = immediateInvocation(node);
+  if (
+    !invoked &&
+    (parent?.type === 'export_statement' || parent?.type === 'parenthesized_expression')
+  )
+    return anonymousDefaultKeyword(node)?.text;
   const isCallback =
     parent?.type === 'arguments' &&
     parent.parent?.type === 'call_expression' &&
@@ -146,7 +160,7 @@ export function unboundCallableName(node: SyntaxNode): string | undefined {
   const isAssignment =
     parent?.type === 'assignment_expression' &&
     parent.childForFieldName('left')?.type === 'identifier';
-  if (!isReturned && !isCallback && !isAssignment) return undefined;
+  if (!invoked && !isReturned && !isCallback && !isAssignment) return undefined;
   return (
     node.childForFieldName('name')?.text ??
     // Display names also ride the identifier-only taint-path codec. Internal
@@ -190,7 +204,7 @@ export function unboundCallableQuery(
   return `
 (export_statement "default" @${name} value: ${anonymous} @${anchor})
 ; A pair can name a grouped function even when it has a private recursion name.
-(parenthesized_expression [(arrow_function) (function_expression) (generator_function !name)] @${anchor})
+(parenthesized_expression [(arrow_function) (function_expression) (generator_function)] @${anchor})
 ; Expose the raw name only for a single fragment spanning the whole key.
 ; Escape sequences leave it unset so the provider decodes the complete string.
 (pair key: (string . (string_fragment)? @${name} .)

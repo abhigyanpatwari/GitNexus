@@ -127,6 +127,19 @@
       "contract": "Keep intrinsic tags separate from component calls. Resolve local methods, imported aliases and saved callbacks at the correct assignment on fresh and replayed graphs.",
       "tests": [
         {
+          "test": "typescript/test/resolution/jsx-syntax.test.ts",
+          "cases": [
+            "checks JSX statement boundaries against the written module in view.jsx",
+            "keeps numeric character references in JSX text and quoted attributes in view.jsx",
+            "keeps invalid JSX or missing statement boundaries unresolved in view.jsx",
+            "retains imported JSX and child calls through cache replay in view.jsx",
+            "checks JSX statement boundaries against the written module in view.tsx",
+            "keeps numeric character references in JSX text and quoted attributes in view.tsx",
+            "keeps invalid JSX or missing statement boundaries unresolved in view.tsx",
+            "retains imported JSX and child calls through cache replay in view.tsx"
+          ]
+        },
+        {
           "test": "javascript/test/resolution/jsx-callables.test.ts",
           "cases": [
             "preserves component aliases and rejects shadowed or dynamic tags in app.jsx",
@@ -202,7 +215,9 @@
             "resolves saved factory results by declaration and call site in ts",
             "only follows an unchanged named factory in ts",
             "invalidates copied results at nested assignment targets in ts",
-            "generators and closures keep the exact caller after replay in ts"
+            "generators and closures keep the exact caller after replay in ts",
+            "immediately invoked functions own their bodies and keep private names in js",
+            "immediately invoked functions own their bodies and keep private names in ts"
           ]
         },
         "typescript/test/resolution/grouped-object-callables.test.ts",
@@ -275,7 +290,9 @@
             "separates root self-exports from linked dependencies and keeps compiler paths literal",
             "stops cyclic and expanding private redirects without guessing an alternative",
             "uses declarations and main before module in Preserve dependencies without exports",
-            "uses declarations and main before module in NodeNext dependencies without exports"
+            "uses declarations and main before module in NodeNext dependencies without exports",
+            "binds an export assignment to its class in type and value space",
+            "distinguishes ambient require declarations from shadowed load calls across replay"
           ]
         },
         {
@@ -368,7 +385,10 @@
         "typescript/test/resolution/explicit-this.test.ts",
         {
           "test": "javascript/test/resolution/this-boundary.test.ts",
-          "cases": ["an invalid first receiver blocks later tags and the enclosing class"]
+          "cases": [
+            "an invalid first receiver blocks later tags and the enclosing class",
+            "keeps documented accessor visibility distinct from the callable value"
+          ]
         },
         "typescript/test/resolution/this-boundary.test.ts",
         "typescript/test/resolution/class-expression-owners.test.ts",
@@ -393,7 +413,8 @@
             "a method returning this follows the instance only after a valid invocation",
             "indexed and awaited this results select the concrete receiver on replay",
             "an imported constructor proves the factory result on replay in js",
-            "an imported constructor proves the factory result on replay in ts"
+            "an imported constructor proves the factory result on replay in ts",
+            "an escaped generic construction retains the parameter count and constraints"
           ]
         },
         {
@@ -441,6 +462,13 @@
       "contract": "Bind tuple slots and destructured parameters to their exact values in the correct scope.",
       "tests": [
         {
+          "test": "typescript/test/resolution/literal-array-defaults.test.ts",
+          "cases": [
+            "array defaults require a proven absent or undefined slot in .js",
+            "array defaults require a proven absent or undefined slot in .ts"
+          ]
+        },
+        {
           "test": "typescript/test/resolution/file-iteration.test.ts",
           "cases": ["keeps iterator keys distinct from values and rejects unsupported sources"]
         },
@@ -450,7 +478,8 @@
             "uses the applied arguments of tuple spreads and declines uncertain slots on replay",
             "projects only the required public field of a proven generic receiver",
             "keeps imported array rest bindings in their original scope",
-            "projects built-in arrays in generic tuple slots without capturing shadowed names"
+            "projects built-in arrays in generic tuple slots without capturing shadowed names",
+            "an asserted optional tuple slot proves only the selected element"
           ]
         },
         "typescript/test/resolution/tuple-binding-cost.test.ts",
@@ -539,7 +568,13 @@
       "tests": [
         {
           "test": "javascript/test/resolution/data-imports.test.ts",
-          "cases": ["data imports keep dependencies without callable JS exports in js"]
+          "cases": [
+            "data imports keep dependencies without callable JS exports in js",
+            "keeps explicit data namespace exports at their written aliases in js",
+            "keeps explicit data namespace exports at their written aliases in ts",
+            "binds namespace reads without exposing callable data exports in js",
+            "binds namespace reads without exposing callable data exports in ts"
+          ]
         }
       ]
     },
@@ -643,6 +678,15 @@
       "reference": "merging",
       "contract": "Keep type declarations distinct from value-producing members and respect enum and namespace ownership.",
       "tests": [
+        {
+          "test": "typescript/test/resolution/contextual-type-names.test.ts",
+          "cases": [
+            "distinguishes primitive types from namespace and parameter names in names.ts",
+            "distinguishes primitive types from namespace and parameter names in names.tsx",
+            "preserves await as an ambient class base at the written location",
+            "keeps ambient bases, callback returns and qualified receivers exact on cache replay"
+          ]
+        },
         "typescript/test/resolution/typescript-enum-members.test.ts",
         {
           "test": "typescript/test/resolution/namespace-factories.test.ts",
@@ -659,7 +703,8 @@
           "test": "typescript/test/resolution/merged-namespace-types.test.ts",
           "cases": [
             "a value in the same namespace does not mask the merged type",
-            "a private type, a conflicting alias and a same-name type outside the namespace are not substitutes"
+            "a private type, a conflicting alias and a same-name type outside the namespace are not substitutes",
+            "inline import types follow published namespace members and aliases only"
           ]
         },
         "typescript/test/resolution/ambient-namespace-owners.test.ts",
