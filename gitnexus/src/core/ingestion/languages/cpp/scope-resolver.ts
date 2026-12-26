@@ -1,4 +1,4 @@
-import type { ParsedFile, SymbolDefinition, TypeRef } from 'gitnexus-shared';
+import type { ParsedFile, ReferenceSite, SymbolDefinition, TypeRef } from 'gitnexus-shared';
 import {
   findClassBindingInScope,
   findEnclosingClassDef,
@@ -78,6 +78,7 @@ import {
   clearCppUsingDeclarations,
   populateCppIncludedUsingClaims,
   populateCppUsingBindings,
+  cppExpandNamespaceAliasQualifier,
   cppQualifiedTypeLookupSpelling,
 } from './using-bindings.js';
 import { clearCppCtadState, populateCppCtadBindings } from './ctad.js';
@@ -463,20 +464,37 @@ export const cppScopeResolver: ScopeResolver = {
     scopes,
     parsedFiles,
     callsite,
-  ) =>
-    resolveCppQualifiedNamespaceMember(
-      receiverName,
+  ) => {
+    // `namespace x = a::b; x::f()` names `a::b::f`. Expand the alias here so
+    // the namespace walk below sees the namespace it stands for.
+    const site = callsite as (typeof callsite & Partial<ReferenceSite>) | undefined;
+    const written =
+      site?.rawQualifiedName !== undefined
+        ? splitCppQualifiedCallee(site.rawQualifiedName)
+        : undefined;
+    // Only a scope-qualified `x::f()` can name an alias. `x.f()` / `x->f()`
+    // reach this hook too, and there `x` is an object, never an alias.
+    const qualifier = written?.member === memberName ? written.receiver : receiverName;
+    const aliased =
+      site?.callForm === 'free'
+        ? cppExpandNamespaceAliasQualifier(qualifier, callerScope, scopes, site.atRange)
+        : undefined;
+    return resolveCppQualifiedNamespaceMember(
+      aliased ?? receiverName,
       memberName,
       parsedFiles,
       scopes,
-      callsite,
+      aliased === undefined || site === undefined
+        ? site
+        : { ...site, rawQualifiedName: `${aliased}::${memberName}` },
       callerScope,
-    ),
+    );
+  },
   // `auto x = rp::make(); x.m()` / `rp::make().m()`: map the callee text back
   // onto the receiver/member pair the call capture used, so the hook above
   // answers the factory's definition the way it answered the call.
   splitQualifiedCallee: (callee, callerScope, scopes, position) => {
-    // The namespace-member resolver does not bind aliases. Decline instead
+    // Factory return types do not follow namespace aliases yet. Decline instead
     // of treating an alias as an unrelated namespace with the same name.
     if (
       callerScope !== undefined &&
