@@ -8643,7 +8643,12 @@ export class LocalBackend {
   private async _impactImpl(repo: RepoHandle, params: ImpactParams): Promise<any> {
     await this.ensureInitialized(repo);
 
-    const { target, direction } = params;
+    // The tool schema declares `direction` required, but the server does not enforce
+    // required arguments, so a client can omit it. Default it the way the CLI does, to
+    // upstream: an omitted direction used to run the downstream walk and report its
+    // count and risk with no direction in the result, which reads as a clean "nothing
+    // depends on this" for a leaf function (#4769).
+    const { target, direction = 'upstream' } = params;
 
     // ── Dispatch order (KTD5) ──────────────────────────────────────────
     // (1) Validate `mode`. Absent/'callgraph' → unchanged path; 'pdg' → the
