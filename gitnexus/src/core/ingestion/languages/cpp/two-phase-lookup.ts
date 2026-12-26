@@ -327,6 +327,19 @@ export function populateCppDependentBases(parsedFiles: readonly ParsedFile[]): v
     }
   }
 }
+/** A qualified dependent base can have a structural EXTENDS edge even
+ * when two-phase lookup could not disambiguate the captured qualifier. */
+export function cppUnresolvedQualifiedBase(
+  owner: SymbolDefinition,
+  baseName: string,
+  baseId: string,
+): boolean {
+  const name = getQualifiedSimpleName(owner.qualifiedName);
+  if (!name || dependentBaseNodeIds.get(owner.nodeId)?.has(baseId)) return false;
+  const qualifiers = dependentBasesByFile.get(owner.filePath)?.get(name)?.get(baseName);
+  return !!qualifiers?.size && !qualifiers.has('');
+}
+
 /**
  * Two-phase lookup predicate: is the candidate def a member of a
  * dependent base of the caller's enclosing template class?

@@ -17,6 +17,7 @@
 import type { ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { bindsTypeParameter } from '../../scope-resolution/scope/walkers.js';
+import { splitIntegerArgument } from './integer-literal.js';
 
 export type CvFlag = 'const' | 'volatile';
 
@@ -74,7 +75,6 @@ const FUNDAMENTAL_ALIASES: Readonly<Record<string, string>> = {
 };
 
 const VALID_SIMPLE_NAME_RE = /^[A-Za-z_]\w*$/;
-const VALID_NONTYPE_LITERAL_RE = /^(?:true|false|-?(?:0x[0-9a-fA-F]+|\d+)[uUlL]*)$/;
 
 const SQUEEZED_FUNDAMENTAL_NAMES: ReadonlySet<string> = new Set([
   'void',
@@ -160,7 +160,7 @@ function parseArrayTerm(s: string, knownParamNames?: ReadonlySet<string>): CppTy
   if (
     boundRaw.length > 0 &&
     !VALID_SIMPLE_NAME_RE.test(boundRaw) &&
-    !VALID_NONTYPE_LITERAL_RE.test(boundRaw)
+    !splitIntegerArgument(boundRaw)
   ) {
     return null;
   }
@@ -196,7 +196,7 @@ function parseBaseTerm(text: string, knownParamNames?: ReadonlySet<string>): Cpp
   const ltIdx = findTopLevelChar(tail, '<');
   if (ltIdx >= 0) return parseTemplateApplication(tail, ltIdx, qualifier, cv, knownParamNames);
 
-  if (qualifier === '' && VALID_NONTYPE_LITERAL_RE.test(tail)) {
+  if (qualifier === '' && splitIntegerArgument(tail)) {
     return { kind: 'named', name: tail, qualifier: '', cv };
   }
 

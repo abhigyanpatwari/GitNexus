@@ -147,6 +147,14 @@ describe('C++ member-lookup capture side-channel', () => {
       'using DependentDefault = T;',
       'typedef const struct { int id; } Frozen, Twin;',
       'typedef volatile union { int bits; } Status;',
+      'template<class T, auto N = 2>',
+      'struct Primary {};',
+      'template<>',
+      'struct Primary<int>;',
+      'template<class T>',
+      'struct Primary<T*, 2> {};',
+      'template<>',
+      'struct api::Box<double> {};',
     ].join('\n');
     const parsed = extractParsedFile(cppProvider, source, file);
     if (!parsed) throw new Error('Missing C++ captures');
@@ -184,6 +192,19 @@ describe('C++ member-lookup capture side-channel', () => {
     expect(cppTypeNameAt(file, at(14))).toBeUndefined();
     expect(cppTypeNameAt(file, at(16))).toBeUndefined();
     expect(cppTypeNameAt(file, at(18))).toBeUndefined();
+    expect(cppTypeNameAt(file, at(22))).toMatchObject({
+      name: 'Primary',
+      templateArity: 2,
+      requiredTemplateArity: 1,
+      parameterKinds: ['type', 'auto'],
+    });
+    for (const line of [24, 26]) {
+      expect(cppTypeNameAt(file, at(line))).toMatchObject({
+        name: 'Primary',
+        specialization: true,
+      });
+    }
+    expect(cppTypeNameAt(file, at(28))).toMatchObject({ name: 'api.Box', specialization: true });
     extractParsedFile(cppProvider, 'struct Changed;', file);
     expect(cppTypeNameAt(file, at(1))?.name).toBe('Changed');
     expect(cppTypeNameAt(file, at(2))).toBeUndefined();
@@ -194,6 +215,7 @@ describe('C++ member-lookup capture side-channel', () => {
   it.each([
     [null],
     [{ name: 'X', startLine: 0, startCol: 0 }],
+    [{ name: 'X', startLine: 1, startCol: 0, specialization: 'true' }],
     [{ name: 'X', startLine: 1, startCol: -1 }],
     [{ name: 'X', startLine: 1, startCol: 0, templateArity: '1' }],
     [{ name: 'X', startLine: 1, startCol: 0, requiredTemplateArity: 0 }],

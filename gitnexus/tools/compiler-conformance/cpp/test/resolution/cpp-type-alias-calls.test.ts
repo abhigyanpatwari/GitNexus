@@ -645,6 +645,89 @@ describe('C++ type-alias qualified calls', () => {
     `,
   });
 
+  const injected = useFixture('cpp-injected-template-qualifier', {
+    'main.cpp': `
+      template<class T> struct Base { void run(); };
+      namespace other { template<class T> struct Base { void unrelated(); }; }
+      template<class T> struct Fixed : Base<int> {
+        void fixedThis() { this->run(); }
+      };
+      template<class T> struct Derived : Base<T> {
+        void openThis() { this->run(); }
+      };
+      using Key = Base<int>;
+      void namedAlias(Derived<int>& d) { d.Key::run(); }
+      void concrete(Derived<int>& d) { d.Base<int>::run(); }
+      void ordinaryMember(Derived<int>& d) { d.run(); }
+    `,
+  });
+
+  it('keeps the global base when another namespace injects the same class name', () => {
+    const result = injected();
+    expect(result.scopeExtractionFailures).toEqual([]);
+    expect(findDanglingEdges(result)).toEqual([]);
+    for (const caller of ['fixedThis', 'openThis', 'namedAlias', 'concrete', 'ordinaryMember']) {
+      expect(runTarget(result, caller)).toEqual([
+        expect.stringMatching(/^Method:main\.cpp:Base\.run#0/),
+      ]);
+    }
+  });
+
+  const specializationErrors = useFixture('cpp-template-specialization-errors', {
+    'main.cpp': `
+      struct A { void run(); };
+      struct L : A {};
+      struct R : A {};
+      struct Twin : L, R {};
+      using Two = Twin;
+      void ordinary() { Twin t; t.run(); }
+      void ordinaryAlias(Two& t) { t.run(); }
+      void ambiguousOwner(Twin& t) { t.A::run(); }
+      struct Virtual : virtual A {};
+      struct Mixed : L, Virtual {};
+      void mixedBase(Mixed& m) { m.run(); }
+
+      template<class T> struct Base { void run(); };
+      struct Array : Base<int[4]> {};
+      void wrongExtent(Array& a) { a.Base<int[0x5]>::run(); }
+      template<auto N> struct Deduced { void run(); };
+      struct Flag : Deduced<true> {};
+      void wrongType(Flag& a) { a.Deduced<1>::run(); }
+      template<int N> struct Number {};
+      struct Wrap : Base<Number<4>> {};
+      void wrongBinary(Wrap& w) { w.Base<Number<0b101>>::run(); }
+
+      template<class T> struct Box { static void run(); };
+      using Key = Box<int>;
+      using Other = Box<float>;
+      void wrongAlias(Key& k) { k.Other::run(); }
+      void wrongQualifier(Key& k) { k.Box<float>::run(); }
+      using Bare = Box; void bare() { Bare::run(); }
+      using Missing = Box<>; void tooFew() { Missing::run(); }
+      using Extra = Box<int, int>; void tooMany() { Extra::run(); }
+      using Value = Box<1>; void wrongKind() { Value::run(); }
+
+      template<class T> struct Full { static void run(); };
+      using Alias = Full<int>;
+      using Chain = Alias;
+      template<> struct Full<int> { static void other(); };
+      void replaced() { Alias::run(); }
+      void replacedChain(Chain& c) { c.run(); }
+      template<class T> struct Part { static void run(); };
+      template<class T> struct Part<T*> { static void other(); };
+      using Pointer = Part<int*>;
+      void partial() { Pointer::run(); }
+      namespace api { template<class T> struct External { static void run(); }; }
+      template<> struct api::External<double> { static void other(); };
+      using Outside = api::External<double>;
+      void external() { Outside::run(); }
+      template<class T> struct Open { static void run(); };
+      template<> struct Open<int>;
+      using Forward = Open<int>;
+      void incompleteSpecialization() { Forward::run(); }
+    `,
+  });
+
   const templateBase = useFixture('cpp-qualified-template-base', {
     'main.cpp': `
       template<class T> struct Base { void run() {} };
@@ -1063,6 +1146,24 @@ describe('C++ type-alias qualified calls', () => {
     ['aliasConst', qualifiedSubobjects, []],
     ['shadow', qualifiedSubobjects, []],
     ['wrongCv', qualifiedSubobjects, []],
+    ['ordinary', specializationErrors, []],
+    ['ordinaryAlias', specializationErrors, []],
+    ['ambiguousOwner', specializationErrors, []],
+    ['mixedBase', specializationErrors, []],
+    ['wrongExtent', specializationErrors, []],
+    ['wrongType', specializationErrors, []],
+    ['wrongBinary', specializationErrors, []],
+    ['wrongAlias', specializationErrors, []],
+    ['wrongQualifier', specializationErrors, []],
+    ['bare', specializationErrors, []],
+    ['tooFew', specializationErrors, []],
+    ['tooMany', specializationErrors, []],
+    ['wrongKind', specializationErrors, []],
+    ['replaced', specializationErrors, []],
+    ['replacedChain', specializationErrors, []],
+    ['partial', specializationErrors, []],
+    ['external', specializationErrors, []],
+    ['incompleteSpecialization', specializationErrors, []],
     ['permittedFriend', qualifiedFriends, ['Method:main.cpp:Outer.detail.Secret.run#0']],
     ['impostor', qualifiedFriends, []],
     ['beforeDirectiveMember', directive, []],

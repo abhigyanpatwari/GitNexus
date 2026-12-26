@@ -2,7 +2,11 @@ import type { SymbolDefinition, TypeRef } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { parameterDelimiters, syntaxOffsets } from '../../utils/type-parameters.js';
 import { combineCppCv, type CppImplicitObject } from './implicit-object.js';
-import { integerLiteralValue, splitIntegerLiteral } from './integer-literal.js';
+import {
+  canonicalArrayExtent,
+  integerLiteralValue,
+  splitIntegerArgument,
+} from './integer-literal.js';
 import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
 import { parseCppTypeTerm, type CppTypeTerm, type CvFlag } from './template-specialization.js';
 
@@ -14,6 +18,7 @@ type Origin = TypeRef | SymbolDefinition | undefined;
 export type ResolveArgument = (
   name: string,
   origin: Origin,
+  role?: 'receiver',
 ) => string | SymbolDefinition | undefined;
 interface Argument {
   readonly id: string;
@@ -25,14 +30,12 @@ type Term = CppTypeTerm | { readonly kind: 'constant'; readonly text: string };
 // One lookup can alternate between defaults and aliases in incomplete code.
 const MAX_DECLARATION_EXPANSIONS = 128;
 
-function integer(text: string) {
-  return splitIntegerLiteral(text.replace(/^[+-]/, '').replaceAll("'", ''));
-}
-
 // Keep the suffix for a deduced parameter. Larger unsuffixed literals can
 // also deduce different types in different radices, depending on the ABI.
 function integerId(text: string, deduced: boolean): string {
-  const literal = integer(text);
+  if (!deduced && text === 'true') return '1';
+  if (!deduced && text === 'false') return '0';
+  const literal = splitIntegerArgument(text);
   if (!literal) return text;
   const value = integerLiteralValue(literal.digits);
   if (value === undefined || (deduced && value > 0x7fffffffn)) return text;
@@ -43,7 +46,7 @@ function integerId(text: string, deduced: boolean): string {
 }
 
 function constantTerm(text: string): Term | undefined {
-  if (!integer(text)) {
+  if (!splitIntegerArgument(text)) {
     const code = Array.from(syntaxOffsets(text), (i) => text[i]).join('');
     const names = code.match(/[A-Za-z_]\w*/g) ?? [];
     if (names.some((name) => name !== 'sizeof' && !CPP_FUNDAMENTAL_POINTEE.test(name))) return;
@@ -153,7 +156,7 @@ export function templateArgumentKeys(
         CPP_FUNDAMENTAL_POINTEE.test(name) ||
         name === 'true' ||
         name === 'false' ||
-        /^-?\d/.test(name)
+        /^[+-]?\d/.test(name)
       )
         return { id: name, cv: 'none' };
       const resolved = resolve(name, origin);
@@ -181,11 +184,14 @@ export function templateArgumentKeys(
           if (!target || target.reference === 'lvalue-ref') return target;
           return { ...target, reference: term.kind };
         }
-        case 'array':
-          return compound(
-            '[]',
-            term.bound ? [key(term.element), lookup(term.bound)] : [key(term.element)],
-          );
+        case 'array': {
+          const element = key(term.element);
+          if (!term.bound) return compound('[]', [element]);
+          const bound = lookup(term.bound);
+          if (!bound) return;
+          const extent = canonicalArrayExtent(bound.id);
+          return compound('[]', [element, { id: extent, cv: 'none' }]);
+        }
       }
     }
     return parsed.map(key);
@@ -215,7 +221,7 @@ export function templateArgumentKeys(
     if (!fillDefaults(owner, args)) return;
     for (let i = 0; i < args.length; i++) {
       const arg = args[i];
-      if (!arg || !/^[+-]?\d/.test(arg.id)) continue;
+      if (!arg || !/^(?:[+-]?\d|true$|false$)/.test(arg.id)) continue;
       const id = integerId(arg.id, deduced(owner, i));
       if (id !== arg.id) args[i] = { ...arg, id };
     }

@@ -30,6 +30,7 @@ import {
 } from './base-template-arguments.js';
 import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
 import { extractCppVisibility } from './member-visibility.js';
+import { cppUnresolvedQualifiedBase } from './two-phase-lookup.js';
 import { cppConstraintCompatibility } from './constraint-filter.js';
 import { preferCppConstraint } from './constraint-order.js';
 import {
@@ -95,6 +96,7 @@ interface CapturedTypeName {
   readonly startLine: number;
   readonly startCol: number;
   readonly name: string;
+  readonly specialization?: true;
   readonly templateArity?: number;
   readonly parameterKinds?: readonly ('type' | 'value' | 'auto')[];
   /** Only present when trailing defaults permit a shorter argument list. */
@@ -345,7 +347,10 @@ function normalizeTemplateSpacing(text: string): string {
 
 // Keep the written argument list, including <>. A base graph ID alone
 // cannot distinguish Base<int> from Base<float>.
-function templateArgumentsOf(type: string): string | undefined {
+function templateArgumentsOf(spelling: string | SymbolDefinition): string | undefined {
+  // A typedef can have top-level cv or a pointer after its template-id.
+  const raw = typeof spelling === 'string' ? spelling : (spelling.declaredType ?? '');
+  const type = typeof spelling === 'string' ? raw : raw.slice(0, raw.lastIndexOf('>') + 1);
   const open = type.indexOf('<');
   if (open < 0) return;
   const args = type.slice(open);
@@ -389,7 +394,7 @@ function inheritedTemplateArguments(
 export function cppMatchesClassTemplate(
   receiver: SymbolDefinition,
   target: SymbolDefinition,
-  qualifier: string,
+  qualifier: string | SymbolDefinition,
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
   resolve: ResolveArgument,
@@ -410,7 +415,11 @@ export function cppMatchesClassTemplate(
     const at = owner.declarationRange;
     return !!at && cppTypeNameAt(owner.filePath, at)?.parameterKinds?.[i] === 'auto';
   });
-  const wanted = argumentsOf(target, written);
+  const wanted = argumentsOf(
+    target,
+    written,
+    typeof qualifier === 'string' ? undefined : qualifier,
+  );
   if (!wanted || wanted.includes(undefined)) return;
   const binding =
     receiver.typeParameters?.length && site.explicitReceiver
@@ -418,7 +427,18 @@ export function cppMatchesClassTemplate(
           position: site.atRange,
         })
       : undefined;
-  const initial = binding && argumentsOf(receiver, templateArgumentsOf(binding.rawName), binding);
+  const alias =
+    binding && !binding.rawName.includes('<')
+      ? resolve(binding.rawName, binding, 'receiver')
+      : undefined;
+  const instance = typeof alias === 'object' ? alias : binding;
+  const initial =
+    instance &&
+    argumentsOf(
+      receiver,
+      templateArgumentsOf('rawName' in instance ? instance.rawName : instance),
+      instance,
+    );
   return inspectBasePaths(receiver.nodeId, target.nodeId, access, true, {
     wanted,
     initial,
@@ -555,8 +575,13 @@ function fixedAliasArity(alias: SyntaxNode, template: SyntaxNode) {
     !['type_identifier', 'qualified_identifier', 'template_type'].includes(target.type)
   )
     return;
-  if (directChildOfType(template, 'requires_clause')) return;
   const head = target.text.split(/::|</, 1)[0].trimEnd();
+  return templateParameterFacts(template, head);
+}
+
+/** Only ordinary, fixed arities can be checked without instantiation. */
+function templateParameterFacts(template: SyntaxNode, head: string) {
+  if (directChildOfType(template, 'requires_clause')) return;
   const parameterKinds: ReturnType<typeof parameterKind>[] = [];
   let required = 0;
   for (const param of template.childForFieldName('parameters')?.namedChildren ?? []) {
@@ -660,7 +685,7 @@ export function captureCppMemberLookupFacts(root: SyntaxNode, filePath: string):
   const record = (
     node: SyntaxNode,
     name: string,
-    facts?: Pick<CapturedTypeName, 'templateArity' | 'requiredTemplateArity' | 'parameterKinds'>,
+    facts?: Omit<CapturedTypeName, 'startLine' | 'startCol' | 'name'>,
   ) => {
     const { row, column } = node.startPosition;
     typeNames.push({ startLine: row + 1, startCol: column, name, ...facts });
@@ -675,15 +700,21 @@ export function captureCppMemberLookupFacts(root: SyntaxNode, filePath: string):
     const body = directChildOfType(node, 'field_declaration_list');
     if (body) captureMemberDeclarations(body, childName, qualified, memberUsings, classFriends);
     else if (isForwardDeclaration(node)) record(node, childName);
-    // For a deduced non-type parameter, 4 and 4u have distinct types.
-    if (body && node.parent?.type === 'template_declaration') {
-      const params = node.parent.childForFieldName('parameters');
-      if (params?.text.includes('auto')) {
-        const parameterKinds = params.namedChildren
-          .filter((p) => p.type !== 'comment')
-          .map(parameterKind);
-        if (parameterKinds.includes('auto')) record(node, childName, { parameterKinds });
-      }
+    if (node.parent?.type !== 'template_declaration') return;
+    // Include forward and out-of-namespace specializations, even if the
+    // parser emits no class definition for this scope.
+    const name = node.childForFieldName('name')?.text;
+    if (name?.includes('<')) return record(node, qualifiedTypeName(name), { specialization: true });
+    if (!body) return;
+    const facts = templateParameterFacts(node.parent, childName);
+    if (facts) return record(node, childName, facts);
+    // Preserve deduced argument types even for a constrained template.
+    const params = node.parent.childForFieldName('parameters');
+    if (params?.text.includes('auto')) {
+      const parameterKinds = params.namedChildren
+        .filter((p) => p.type !== 'comment')
+        .map(parameterKind);
+      if (parameterKinds.includes('auto')) record(node, childName, { parameterKinds });
     }
   }
 
@@ -811,6 +842,7 @@ export function applyCppMemberLookupSideChannel(
         name.startLine > 0 &&
         Number.isSafeInteger(name.startCol) &&
         name.startCol >= 0 &&
+        (name.specialization === undefined || name.specialization === true) &&
         validAliasArity(name),
     );
   if (
@@ -917,11 +949,34 @@ export function buildCppMemberLookupMro(
   parsedFiles: readonly ParsedFile[],
   nodeLookup: GraphNodeLookup,
 ): Map<string, string[]> {
-  for (const parsed of parsedFiles) {
+  const hierarchy = parsedFiles.map((parsed) => {
     anchorCppMethodDefinitions(parsed, graph, nodeLookup);
-  }
-  populateResolvedHierarchy(graph, parsedFiles, nodeLookup);
-  return buildMro(graph, parsedFiles, nodeLookup, defaultLinearize);
+    // An injected-class-name (Box.Box) is a binding for the same class.
+    // Looking it up as a second graph node can overwrite ::Box with api::Box.
+    // Keep the scope bindings intact and omit it from both hierarchy views.
+    if (!parsed.localDefs.some((def) => def.ownerId === def.nodeId)) return parsed;
+    return { ...parsed, localDefs: parsed.localDefs.filter((def) => def.ownerId !== def.nodeId) };
+  });
+  populateResolvedHierarchy(graph, hierarchy, nodeLookup);
+  return buildMro(graph, hierarchy, nodeLookup, defaultLinearize);
+}
+
+function ambiguousDependentReceiver(
+  owner: SymbolDefinition,
+  foundIn: string,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+): boolean {
+  if (
+    site.explicitReceiver?.name !== 'this' ||
+    site.rawQualifiedName ||
+    !owner.typeParameters?.length
+  )
+    return false;
+  const base = scopes.defs.get(foundIn);
+  if (!base) return false;
+  const name = simpleName(base);
+  return conversionClassIds.get(name) === '' && cppUnresolvedQualifiedBase(owner, name, foundIn);
 }
 
 export function resolveCppReceiverMember(
@@ -946,6 +1001,10 @@ export function resolveCppReceiverMember(
   const lookup = inheritedLookupSet(ownerDef.nodeId, memberName, model);
   if (lookup.kind === 'none') return undefined;
   if (lookup.kind === 'ambiguous') return lookup;
+  // For this->f() in a template, a same-named base in another namespace
+  // must not bypass the dependent-base lookup policy (#1634).
+  if (ambiguousDependentReceiver(ownerDef, lookup.foundIn, callsite, scopes))
+    return { kind: 'ambiguous', candidateIds: lookup.definitions.map((def) => def.nodeId) };
   const result = chooseOverload(lookup.definitions, callsite, receiver);
   if (result?.kind !== 'resolved') return result;
   const method = result.definition;

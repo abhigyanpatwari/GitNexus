@@ -22,6 +22,15 @@ export function splitIntegerLiteral(text: string): { digits: string; suffix: str
   return { digits, suffix };
 }
 
+/** The sign is a unary operator. Keep it on the expression while parsing
+ * the literal itself, including digit separators and the type suffix. */
+export function splitIntegerArgument(text: string) {
+  if (!/^[+-]?\d/.test(text)) return;
+  // A separator must occur strictly between digits, including in hex.
+  if (text.includes("'") && /(?:^[+-]?0b'|[^\da-f]'|'(?![\da-f]))/i.test(text)) return;
+  return splitIntegerLiteral(text.replace(/^[+-]/, '').replaceAll("'", ''));
+}
+
 export function integerLiteralValue(digits: string): bigint | undefined {
   // Bound bigint work by significant digits. Keep the radix prefix and at least one digit.
   if (digits.length > 66) digits = digits.replace(/^(0[xb]?)0+(?=.)/i, '$1');
@@ -31,6 +40,8 @@ export function integerLiteralValue(digits: string): bigint | undefined {
 
 /** Equivalent literal extents denote one array type in declarations and calls. */
 export function canonicalArrayExtent(text: string): string {
-  const literal = splitIntegerLiteral(text.replaceAll("'", ''));
+  if (text === 'true') return '1';
+  if (text.startsWith('-')) return text;
+  const literal = splitIntegerArgument(text);
   return (literal && integerLiteralValue(literal.digits)?.toString()) ?? text;
 }

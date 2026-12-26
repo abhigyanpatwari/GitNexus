@@ -58,6 +58,12 @@
     "edges": 16
   },
   {
+    "project": "cpp-template-specializations",
+    "families": ["read", "count"],
+    "sites": 26,
+    "edges": 26
+  },
+  {
     "project": "cpp-template-base",
     "families": ["read"],
     "sites": 13,

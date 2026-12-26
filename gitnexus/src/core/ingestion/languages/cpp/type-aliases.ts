@@ -105,6 +105,9 @@ interface AliasIndex {
   readonly qualifiers: Map<DefId, CppImplicitObject['cv']>;
   readonly indirections: Map<DefId, Indirection>;
   readonly templateArities: Map<DefId, AliasArity>;
+  readonly specializations: Map<string, Candidates<DeclarationPoint>>;
+  /** Keep the declaration that supplied the arguments through alias chains. */
+  readonly templateAliases: Map<DefId, SymbolDefinition>;
   readonly namespaces: Map<string, Candidates<NamespaceOpening>>;
   readonly directives: Map<string, Candidates<CppNamespaceDirective>>;
   readonly anonymousParents: Set<string>;
@@ -188,6 +191,8 @@ function createAliasIndex(scopes: ScopeResolutionIndexes): AliasIndex {
     anonymousParents: new Set(),
     forwards: new Map(),
     templateArities: new Map(),
+    specializations: new Map(),
+    templateAliases: new Map(),
     qualifiers: new Map(),
     indirections: new Map(),
     members: new Map(),
@@ -209,12 +214,23 @@ function indexForTranslationUnit(index: AliasIndex, file: string): AliasIndex {
       ...index,
       unit: file,
       targets: new Map(),
+      templateAliases: new Map(),
       qualifiers: new Map(),
       indirections: new Map(),
     };
     index.units.set(file, local);
   }
   return local;
+}
+
+function templateArityOf(def: SymbolDefinition): AliasArity | undefined {
+  const fact = def.declarationRange && cppTypeNameAt(def.filePath, def.declarationRange);
+  if (!fact?.templateArity || !fact.parameterKinds) return;
+  return {
+    kinds: fact.parameterKinds,
+    total: fact.templateArity,
+    required: fact.requiredTemplateArity ?? fact.templateArity,
+  };
 }
 
 function indexFileAliases(file: ParsedFile, index: AliasIndex): void {
@@ -226,14 +242,8 @@ function indexFileAliases(file: ParsedFile, index: AliasIndex): void {
       index.declaredIn.set(def.nodeId, owner);
       index.names.add(name);
       if (isClassLike(def.type)) continue;
-      const fact = def.declarationRange && cppTypeNameAt(file.filePath, def.declarationRange);
-      if (fact?.templateArity && fact.parameterKinds) {
-        index.templateArities.set(def.nodeId, {
-          kinds: fact.parameterKinds,
-          total: fact.templateArity,
-          required: fact.requiredTemplateArity ?? fact.templateArity,
-        });
-      }
+      const arity = templateArityOf(def);
+      if (arity) index.templateArities.set(def.nodeId, arity);
     }
   }
 }
@@ -355,13 +365,22 @@ function classFriendDefinition(host: SymbolDefinition, spelling: string, index: 
   );
 }
 
+function classSpecializationKey(scope: Scope, name: string, index: AliasIndex) {
+  const parent = scope.parent;
+  return key(parent ? (index.paths.get(parent) ?? parent) : '', name);
+}
+
 function indexClassAliases(scope: Scope, index: AliasIndex): void {
+  const fact = cppTypeNameAt(scope.filePath, scope.range);
+  if (fact?.specialization) {
+    const name = classSpecializationKey(scope, fact.name, index);
+    addScope(index.specializations, name, { file: scope.filePath, at: fact });
+  }
   if (scope.parent !== null && !scope.ownedDefs.length) {
-    const forward = cppTypeNameAt(scope.filePath, scope.range);
-    if (!forward) return;
+    if (!fact || fact.specialization) return;
     // A block or class declaration hides outer tags only in that lexical scope.
-    const name = key(index.paths.get(scope.parent) ?? scope.parent, forward.name);
-    addScope(index.forwards, name, { file: scope.filePath, at: forward });
+    const name = key(index.paths.get(scope.parent) ?? scope.parent, fact.name);
+    addScope(index.forwards, name, { file: scope.filePath, at: fact });
     return;
   }
   // Limit the additional owner lookup to fields that could have an alias type.
@@ -532,6 +551,7 @@ function merge(left: Lookup, right: Lookup, use: Use): Lookup {
     if (
       target &&
       target.nodeId === other?.nodeId &&
+      use.index.templateAliases.get(left.nodeId) === use.index.templateAliases.get(right.nodeId) &&
       use.index.indirections.get(left.nodeId) === use.index.indirections.get(right.nodeId) &&
       use.index.qualifiers.get(left.nodeId) === use.index.qualifiers.get(right.nodeId)
     )
@@ -968,6 +988,27 @@ function aliasObjectType(raw: string, id: DefId, index: AliasIndex): string {
   return stripAliasCv(type, id, index);
 }
 
+function classAliasTarget(
+  def: SymbolDefinition,
+  target: SymbolDefinition,
+  spelling: string,
+  angle: number,
+  scope: Scope,
+  use: Use,
+): Lookup {
+  if (angle < 0) {
+    // A bare primary name can stand for its injected-class-name inside the class.
+    if (!target.typeParameters?.length) return target;
+    return findEnclosingClassDef(scope.id, use.index.scopes)?.nodeId === target.nodeId
+      ? target
+      : null;
+  }
+  if (target.templateArguments) return null;
+  if (!matchesAliasArguments(spelling, angle, templateArityOf(target), scope, use)) return null;
+  use.index.templateAliases.set(def.nodeId, def);
+  return target;
+}
+
 /** Resolve one link at its declaration, even if the use is in another file. */
 function declaredAliasTarget(def: SymbolDefinition, index: AliasIndex): Lookup | ForwardTag {
   const id = index.declaredIn.get(def.nodeId);
@@ -986,11 +1027,11 @@ function declaredAliasTarget(def: SymbolDefinition, index: AliasIndex): Lookup |
     declaring: def.nodeId,
   };
   const target = lookupType(base, scope, use);
-  if (target && !('tag' in target) && isAlias(target)) {
+  if (target && !('tag' in target)) {
+    if (!isAlias(target)) return classAliasTarget(def, target, spelling, angle, scope, use);
     const arity = index.templateArities.get(target.nodeId);
     return matchesAliasArguments(spelling, angle, arity, scope, use) ? target : null;
   }
-  // An ordinary class template can have specializations with different members.
   if (angle >= 0) return null;
   if (target !== undefined || spelling.includes('::') || !/^(?:struct|class|union)\s/.test(type))
     return target;
@@ -1047,6 +1088,7 @@ function cacheAliasChain(
 ): boolean {
   let cv = inner === undefined ? 'none' : (index.qualifiers.get(inner) ?? 'none');
   let indirect = inner === undefined ? undefined : index.indirections.get(inner);
+  const template = index.templateAliases.get(inner ?? chain[chain.length - 1]);
   for (let i = chain.length - 1; i >= 0; i--) {
     const id = chain[i];
     const outer = index.indirections.get(id);
@@ -1057,6 +1099,7 @@ function cacheAliasChain(
     indirect ??= outer;
     if (indirect) index.indirections.set(id, indirect);
     if (cv !== 'none' || indirect) index.qualifiers.set(id, cv);
+    if (template) index.templateAliases.set(id, template);
     index.targets.set(id, identity);
   }
   return true;
@@ -1142,6 +1185,20 @@ function matchesAliasArguments(
 }
 
 function isAliasVisible(def: SymbolDefinition, target: SymbolDefinition, call: Use): boolean {
+  // A specialization can be declared after the alias but before its first use.
+  // Its members need not match the primary template's members.
+  const { index } = call;
+  if (index.specializations.size && index.templateAliases.has(def.nodeId)) {
+    const scope = classScope(target.nodeId, index.scopes);
+    if (!scope || !target.qualifiedName) return false;
+    const name = classSpecializationKey(scope, aliasLeafName(target.qualifiedName), index);
+    if (
+      candidates(index.specializations.get(name), call).some(({ file, at }) =>
+        visible(file, at, call),
+      )
+    )
+      return false;
+  }
   if (def.ownerId && def.ownerId === target.ownerId) return true;
   // A call inside a header can depend on a declaration supplied before
   // the include. Require the same evidence as at the alias declaration.
@@ -1184,6 +1241,7 @@ function resolveAlias(
   const indirection = index.indirections.get(def.nodeId);
   return {
     target,
+    template: index.templateAliases.get(def.nodeId),
     cv: index.qualifiers.get(def.nodeId),
     indirection,
     file: call.file,
@@ -1354,6 +1412,7 @@ function templateArgumentName(
   origin: SymbolDefinition | TypeRef | undefined,
   site: ReferenceSite,
   index: AliasIndex,
+  role?: 'receiver',
 ) {
   const { scopes } = index;
   let id: ScopeId | null | undefined = site.inScope;
@@ -1375,14 +1434,21 @@ function templateArgumentName(
   const type = lookupType(name, from, use);
   if (!type || 'tag' in type) return;
   if (!isAlias(type)) return type.nodeId;
+  return aliasTemplateArgument(type, use, role);
+}
+
+function aliasTemplateArgument(type: SymbolDefinition, use: Use, role?: 'receiver') {
+  const { index } = use;
   if (type.declaredType && CPP_FUNDAMENTAL_POINTEE.test(type.declaredType)) {
     const builtin = parseCppTypeTerm(type.declaredType);
     if (builtin?.kind === 'named') return builtin.name;
   }
   const target = chaseAlias(type, use);
+  // Receiver cv and indirection have already been checked by member lookup.
+  if (role === 'receiver') return target ? index.templateAliases.get(type.nodeId) : undefined;
   if (!target || index.indirections.has(type.nodeId) || index.qualifiers.has(type.nodeId))
     return type;
-  return target.nodeId;
+  return index.templateAliases.get(type.nodeId) ?? target.nodeId;
 }
 
 /** In object.Alias::f(), look up Alias in the object's class before the
@@ -1413,14 +1479,14 @@ export function cppQualifiedMemberOwner(
   )
     return;
   let specialization: BaseAccess | undefined;
-  if (angle >= 0 && !isAlias(alias.definition)) {
+  if (alias.template || (angle >= 0 && !isAlias(alias.definition))) {
     specialization = cppMatchesClassTemplate(
       owner,
       target,
-      path,
+      alias.template ?? path,
       site,
       scopes,
-      (argument, origin) => templateArgumentName(argument, origin, site, index),
+      (argument, origin, role) => templateArgumentName(argument, origin, site, index, role),
       access ?? cppAccessCaller(site.inScope, scopes),
     );
     if (!specialization) return;
