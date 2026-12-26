@@ -1176,6 +1176,194 @@
       }
     ]
   },
+  "inline/container-own-methods": {
+    "driver": "inline-container-own-methods.py",
+    "sites": 15,
+    "edges": 15,
+    "negativeSites": [
+      {
+        "file": "app.py",
+        "start": "11:4",
+        "end": "11:24",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "12:42",
+        "end": "12:62",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "15:33",
+        "end": "15:45",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "19:40",
+        "end": "19:52",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "22:45",
+        "end": "22:57",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "23:37",
+        "end": "23:49",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "24:47",
+        "end": "24:59",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "25:44",
+        "end": "25:56",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "31:4",
+        "end": "31:16",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "16:31",
+        "end": "16:43",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "20:38",
+        "end": "20:50",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "17:38",
+        "end": "17:50",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "21:45",
+        "end": "21:57",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "18:48",
+        "end": "18:60",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "28:4",
+        "end": "28:16",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "32:32",
+        "end": "32:55",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "33:29",
+        "end": "33:43",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "38:27",
+        "end": "38:44",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "41:35",
+        "end": "41:51",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "42:41",
+        "end": "42:57",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "44:43",
+        "end": "44:58",
+        "status": "external"
+      }
+    ]
+  },
+  "inline/container-items": {
+    "driver": "inline-container-items.py",
+    "sites": 35,
+    "edges": 35,
+    "negativeSites": [
+      {
+        "file": "app.py",
+        "start": "42:18",
+        "end": "42:33",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "44:20",
+        "end": "44:32",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "46:35",
+        "end": "46:47",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "46:25",
+        "end": "46:48",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "58:22",
+        "end": "58:34",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "60:19",
+        "end": "60:34",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "60:36",
+        "end": "60:48",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "48:15",
+        "end": "48:28",
+        "status": "external"
+      }
+    ]
+  },
   "inline/ctor-field": {
     "driver": "inline-ctor-field.py",
     "sites": 22,

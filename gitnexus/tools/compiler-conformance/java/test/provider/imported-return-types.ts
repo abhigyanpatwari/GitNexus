@@ -55,10 +55,11 @@ function runJavaPropagation(files: readonly InMemoryFile[]): ParsedFile[] {
       mergeBindings: javaScopeResolver.mergeBindings,
     },
   });
-  propagateImportedReturnTypes(parsedFiles, indexes, buildWorkspaceResolutionIndex(parsedFiles));
+  const workspaceIndex = buildWorkspaceResolutionIndex(parsedFiles);
+  propagateImportedReturnTypes(parsedFiles, indexes, workspaceIndex);
   const populate = javaScopeResolver.populateRangeBindings;
   if (populate === undefined) throw new Error('Java return-type hook is missing');
-  populate(parsedFiles, indexes, { fileContents: new Map() });
+  populate(parsedFiles, indexes, { workspaceIndex, fileContents: new Map() });
   return parsedFiles;
 }
 

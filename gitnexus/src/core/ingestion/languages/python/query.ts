@@ -163,17 +163,17 @@ export const PYTHON_SCOPE_QUERY = `
 
 ;; For-loop iterable of an already-typed variable:
 ;;   def f(users: list[User]):
-;;       for u in users:     # u: users (chained via post-pass)
+;;       for u in users:     # u: an item of users
 ;;           u.save()
-;; The chain post-pass resolves \`users\` → its own type \`User\` via
-;; the generic-arg stripping in \`interpret.ts\`.
+;; Every loop pattern below captures the iterated name as the type.
+;; \`iteration-bindings.ts\` reads the item type off that name's annotation.
 (for_statement
   left: (identifier) @type-binding.name
   right: (identifier) @type-binding.type) @type-binding.alias
 
 ;; For-loop iterable of a free-call result:
 ;;   def get_users() -> list[User]: ...
-;;   for u in get_users():   # u: get_users → User via chain follow
+;;   for u in get_users():   # u: an item of what get_users returns
 ;;       u.save()
 ;; Captures the call's function identifier as the rawName. With
 ;; \`propagateImportedReturnTypes\`, this works cross-file too.
@@ -185,9 +185,7 @@ export const PYTHON_SCOPE_QUERY = `
   ]) @type-binding.alias
 
 ;; for (i, u) in enumerate(X) — paren-tuple, bind last element to X's
-;; element type. \`enumerate(X)\` yields (int, X-element); the second
-;; pattern var takes X (which the chain-follow then unwraps to its
-;; element type via generic-strip in interpret.ts).
+;; element type. \`enumerate(X)\` yields (int, X-element).
 (for_statement
   left: (tuple_pattern
     (identifier)
@@ -209,9 +207,8 @@ export const PYTHON_SCOPE_QUERY = `
       (identifier) @type-binding.type))
   (#eq? @_enum "enumerate")) @type-binding.alias
 
-;; for k, v in d.items() — bind v to d. The chain-follow unwraps d's
-;; dict[K, V] annotation to V via the dict-aware stripGeneric in
-;; interpret.ts. Covers both pattern_list and tuple_pattern shapes.
+;; for k, v in d.items() — bind v to a value of d. Covers both
+;; pattern_list and tuple_pattern shapes.
 (for_statement
   left: (pattern_list
     (identifier)
@@ -233,7 +230,7 @@ export const PYTHON_SCOPE_QUERY = `
   (#eq? @_items "items")) @type-binding.alias
 
 ;; for i, (k, v) in enumerate(d.items()) — nested tuple destructuring.
-;; Bind v (last id of the nested tuple) to d (the dict).
+;; Bind v (last id of the nested tuple) to a value of d (the dict).
 (for_statement
   left: (pattern_list
     (identifier)
@@ -250,7 +247,7 @@ export const PYTHON_SCOPE_QUERY = `
   (#eq? @_enum "enumerate")
   (#eq? @_items "items")) @type-binding.alias
 
-;; for u in self.X — heuristic: bind u to X (the attribute name).
+;; for u in self.X — heuristic: bind u to an item of X (the attribute name).
 ;; The chain-follow then resolves X via the enclosing method's
 ;; parameter typeBinding, supporting fixtures that reference
 ;; \`self.X\` as a stand-in for a parameter X (matches legacy DAG
@@ -262,7 +259,7 @@ export const PYTHON_SCOPE_QUERY = `
     attribute: (identifier) @type-binding.type)
   (#eq? @_self "self")) @type-binding.alias
 
-;; for v in d.values() — bind v to d (dict-strip yields value type).
+;; for v in d.values() — bind v to a value of d.
 (for_statement
   left: (identifier) @type-binding.name
   right: (call

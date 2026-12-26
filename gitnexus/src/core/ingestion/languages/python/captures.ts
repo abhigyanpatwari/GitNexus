@@ -37,6 +37,7 @@ import {
   synthesizeConstructorFieldTypeBindings,
   synthesizeReceiverTypeBinding,
 } from './receiver-binding.js';
+import { iteratedTypeName, pythonIterationView } from './iteration-bindings.js';
 import { pythonResourceLifetime } from './resource-lifetime.js';
 import { synthesizeDependsReferences } from './depends-references.js';
 import { computePythonArityMetadata } from './arity-metadata.js';
@@ -198,6 +199,7 @@ export function emitPythonScopeCaptures(
     if (Object.keys(grouped).length === 0) continue;
 
     narrowForTargetAnchor(grouped, nodeMap['@type-binding.alias']);
+    markIteratedType(grouped, nodeMap['@type-binding.alias'], nodeMap['@type-binding.type']);
 
     const bareRead = nodeMap['@reference.read.identifier'];
     if (bareRead !== undefined && isPythonTypeAnnotation(bareRead)) continue;
@@ -457,6 +459,22 @@ function narrowForTargetAnchor(grouped: Record<string, Capture>, alias: SyntaxNo
     },
     text: `for ${left.text} in ${right.text}`,
   };
+}
+
+/** Record that a for-loop target holds an item of the captured type, not that type itself. */
+function markIteratedType(
+  grouped: Record<string, Capture>,
+  alias: SyntaxNode | undefined,
+  iterated: SyntaxNode | undefined,
+) {
+  if (alias?.type !== 'for_statement' || iterated === undefined) return;
+  const iterable = alias.childForFieldName('right');
+  if (iterable === null) return;
+  grouped['@type-binding.iterated'] = syntheticCapture(
+    '@type-binding.iterated',
+    iterated,
+    iteratedTypeName(iterated.text, pythonIterationView(iterable)),
+  );
 }
 
 /** Anchors of a local's type binding; parameters, returns and receivers are not rebindings. */

@@ -237,7 +237,7 @@
   },
   "python-dict-items-loop/app.py": {
     "captureGroups": 9,
-    "digest": "a1226fa98abc4b4b0687bad2268859231ff1503625ab7d6101473a5c0ccd0361"
+    "digest": "37aeeb40052d885130e2933be6631ee73db135ad905a40b18e76c13b9882a9ce"
   },
   "python-dict-items-loop/repo.py": {
     "captureGroups": 18,
@@ -329,7 +329,7 @@
   },
   "python-enumerate-loop/app.py": {
     "captureGroups": 28,
-    "digest": "9a05c83a55f0bbf6f90f661a550901ff10ceb47ed6da636a3f8ef7cbd8108a98"
+    "digest": "36d0012a57ffb03efe5be04f313df9aa9a754de2e9416f6a00626a5e9dfd139d"
   },
   "python-enumerate-loop/repo.py": {
     "captureGroups": 8,
@@ -365,7 +365,7 @@
   },
   "python-for-call-expr/main.py": {
     "captureGroups": 15,
-    "digest": "3d23e19e243a11ba7ff2ce59be1a6f99370dd3168035a22dc272ebf270c2b1e5"
+    "digest": "59e12d29646c4e657b7506eeba64c8a473589c5925a20e438d40bfc9bdf61e22"
   },
   "python-for-call-expr/models.py": {
     "captureGroups": 45,
@@ -537,7 +537,7 @@
   },
   "python-member-access-for-loop/app.py": {
     "captureGroups": 28,
-    "digest": "dee4d26939e2c9962cf82cadca8ed30d0f3285bec2b3455894e5c7bea2036665"
+    "digest": "4bfe5e89d8b0239ec9b7eea8b6f331e940b2f4f3efbd98ba752a453bd6c06451"
   },
   "python-member-access-for-loop/models/repo.py": {
     "captureGroups": 7,
@@ -765,11 +765,11 @@
   },
   "python-parameter-flow/app.py": {
     "captureGroups": 498,
-    "digest": "0ed915281c00a7e77703cb8b858df72dd4d50bb395217149a7f5211de62840b9"
+    "digest": "d336550a9777fc020174f71f4325bcb49c106ee1433557ae7d8b3d9b0f2f9f8a"
   },
   "python-parameter-shadowing/app.py": {
     "captureGroups": 1265,
-    "digest": "1b44abe6e579239fa2a6cd74db43caec7722dcf3296ccf988724cd24de264ebb"
+    "digest": "ce3d26765aef163bd8fc3c0ce20a751f6025441b4e21cea2e90316e7e8090858"
   },
   "python-parent-resolution/models/__init__.py": {
     "captureGroups": 1,

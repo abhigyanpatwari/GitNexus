@@ -12,10 +12,12 @@ import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-r
 import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { MAPPING_CONTAINERS, SINGLE_ARG_CONTAINERS } from './interpret.js';
 
+const MAPPINGS: ReadonlySet<string> = new Set([...MAPPING_CONTAINERS, 'defaultdict', 'ChainMap']);
+
 // Iteration alone cannot establish that xs[key] returns an element.
 // Workspace classes supply their own evidence through __getitem__.
 export const INDEXED_CONTAINERS: ReadonlySet<string> = new Set([
-  ...MAPPING_CONTAINERS,
+  ...MAPPINGS,
   'list',
   'List',
   'tuple',
@@ -24,11 +26,20 @@ export const INDEXED_CONTAINERS: ReadonlySet<string> = new Set([
   'MutableSequence',
   'deque',
   'Deque',
-  'defaultdict',
-  'ChainMap',
 ]);
 
 const ITERABLE_CONTAINERS = new Set([...INDEXED_CONTAINERS, ...SINGLE_ARG_CONTAINERS]);
+
+/** The container a possibly qualified name spells, whatever it was imported from. */
+export function pythonIterableContainer(name: string): string | undefined {
+  const leaf = name.slice(name.lastIndexOf('.') + 1);
+  return ITERABLE_CONTAINERS.has(leaf) ? leaf : undefined;
+}
+
+/** Whether a name from {@link pythonStandardContainer} maps keys to values. */
+export function isPythonMappingContainer(standardName: string): boolean {
+  return MAPPINGS.has(standardName.slice(standardName.lastIndexOf('.') + 1));
+}
 
 /** Any applied class can define __getitem__. Look it up before reading type arguments. */
 export function pythonIndexedTypeName(spelling: string): string | undefined {
