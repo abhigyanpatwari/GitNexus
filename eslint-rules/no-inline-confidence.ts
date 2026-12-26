@@ -54,6 +54,12 @@ function confidenceValueKeys(
   return visitorKeys[node.type] ?? [];
 }
 
+function isNode(value: unknown): value is Node {
+  return (
+    typeof value === 'object' && value !== null && 'type' in value && typeof value.type === 'string'
+  );
+}
+
 function* inlineConfidenceLiterals(
   node: Node | null | undefined,
   valueKeys: (node: Node) => readonly string[],
@@ -65,11 +71,11 @@ function* inlineConfidenceLiterals(
   }
 
   for (const key of valueKeys(node)) {
-    const child = (node as unknown as Record<string, Node | Node[] | null | undefined>)[key];
-    if (Array.isArray(child)) {
-      for (const entry of child) yield* inlineConfidenceLiterals(entry, valueKeys);
-    } else {
-      yield* inlineConfidenceLiterals(child, valueKeys);
+    // Parser-provided keys also cover TypeScript wrappers and sparse arrays.
+    const child: unknown = Reflect.get(node, key);
+    const children: readonly unknown[] = Array.isArray(child) ? child : [child];
+    for (const entry of children) {
+      if (isNode(entry)) yield* inlineConfidenceLiterals(entry, valueKeys);
     }
   }
 }

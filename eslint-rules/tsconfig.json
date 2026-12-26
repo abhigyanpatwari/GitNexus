@@ -10,8 +10,7 @@
     "strict": true,
     "noEmit": true,
     "skipLibCheck": true,
-    "typeRoots": ["../gitnexus/node_modules/@types"],
     "types": ["node"]
   },
-  "include": ["*.ts"]
+  "include": ["*.ts", "../eslint.config.mts"]
 }
