@@ -73,6 +73,7 @@ interface CacheEntry extends FileImports {
 interface Analysis {
   edges: SourceImport[];
   outgoing: Map<string, string[]>;
+  lowerFiles: string[];
   fromLower: Set<string>;
   layer: SourceImport[];
   cycles: string[][];
@@ -104,7 +105,7 @@ function cacheEntry(
     // any other scanner error is a bug and still throws.
     // It gets ESLint's parse error itself, and its importers an `unparsed` report.
     if ((error as { code?: string } | null)?.code !== 'BABEL_PARSER_SYNTAX_ERROR') throw error;
-    imports = { edges: [], unresolvedSpecifiers: [] };
+    imports = { edges: [], unresolvedSpecifiers: [], kinds: new Map() };
     unparsed = true;
   }
   // JSON files are not listed, so their adds and deletes show only here.
@@ -169,6 +170,7 @@ function analyse(edges: SourceImport[]): Analysis {
   return {
     edges,
     outgoing,
+    lowerFiles,
     // Every file a path out of the lower layer can pass through.
     fromLower: reachableBelowUpper(outgoing, lowerFiles),
     layer: scanner
@@ -183,13 +185,17 @@ function analyse(edges: SourceImport[]): Analysis {
 const inLayer = (file: string, layers: readonly string[]): boolean =>
   layers.includes(scanner.layerOf(file));
 
-/** Files reachable from `from` without entering an upper layer, `from` included. */
-function reachableBelowUpper(outgoing: Map<string, string[]>, from: string[]): Set<string> {
+/** Files reachable from `from` without entering an upper layer or the one file `skip`, `from` included. */
+function reachableBelowUpper(
+  outgoing: Map<string, string[]>,
+  from: string[],
+  skip?: string,
+): Set<string> {
   const reached = new Set(from);
   const queue = [...reached];
   for (const current of queue) {
     for (const next of outgoing.get(current) ?? []) {
-      if (reached.has(next) || inLayer(next, baseline.UPPER_LAYERS)) continue;
+      if (reached.has(next) || next === skip || inLayer(next, baseline.UPPER_LAYERS)) continue;
       reached.add(next);
       queue.push(next);
     }
@@ -209,7 +215,11 @@ function hopsToViolations(analysis: Analysis, file: string): [string, SourceImpo
   const hops: [string, SourceImport][] = [];
   for (const start of new Set(analysis.outgoing.get(file) ?? [])) {
     if (inLayer(start, [LOWER_LAYER, ...UPPER_LAYERS])) continue;
-    const reached = reachableBelowUpper(analysis.outgoing, [start]);
+    // The lower layer must reach `file` without passing `start`, and `start` the
+    // violation without passing `file`: else the hop is a detour around a cycle.
+    // shortcut: a detour through a third file (lower > x > file > start > x > server) is still flagged, add a no-repeat path search if such reports show up.
+    if (!reachableBelowUpper(analysis.outgoing, analysis.lowerFiles, start).has(file)) continue;
+    const reached = reachableBelowUpper(analysis.outgoing, [start], file);
     for (const violation of analysis.layer) {
       if (reached.has(violation.source)) hops.push([start, violation]);
     }
@@ -227,6 +237,8 @@ export interface ImportGraph {
   unresolved: { specifier: string; accepted: boolean }[];
   unparsed: Finding[];
   resolve: (specifier: string, commonJs?: boolean) => string;
+  /** Each load's kind, by its node's source offsets in the live text, as the scanner reads it. */
+  kindAt: (start: number, end: number) => Scanner.ImportKind | undefined;
   computedImport: string;
   computedRequire: string;
 }
@@ -250,6 +262,10 @@ export function importGraphFor(context: Rule.RuleContext): ImportGraph | undefin
   // tsc skips a declaration file beside its implementation, and so does the scanner.
   if (scanner.isShadowedDeclaration(file, graph.sourceFiles)) return undefined;
   const text = context.sourceCode.text;
+  // A new file resolves its own imports too, so a self-import is a cycle; the shared `graph.sourceFiles` stays as is.
+  const sourceFiles = graph.sourceFiles.has(file)
+    ? graph.sourceFiles
+    : new Set([...graph.sourceFiles, file]);
 
   let analysis: Analysis;
   let own: FileImports;
@@ -259,7 +275,7 @@ export function importGraphFor(context: Rule.RuleContext): ImportGraph | undefin
     analysis = graph.analysis ??= analyse([...graph.byFile.values()].flatMap((e) => e.edges));
   } else {
     // Unsaved or new file: swap its imports in for this lint only.
-    own = scanner.importsOfFile(root, file, text, graph.sourceFiles);
+    own = scanner.importsOfFile(root, file, text, sourceFiles);
     const saved = [...graph.byFile].flatMap(([name, entry]) => (name === file ? [] : entry.edges));
     analysis = analyse([...saved, ...own.edges]);
   }
@@ -292,7 +308,7 @@ export function importGraphFor(context: Rule.RuleContext): ImportGraph | undefin
   // An import that resolves to nothing is keyed by its own specifier, as `unresolved` is.
   // `commonJs`: `import x = require()` or `require()`, resolved by CommonJS rules in any file.
   const resolve = (specifier: string, commonJs?: boolean): string =>
-    scanner.resolveRelative(root, file, specifier, graph.sourceFiles, commonJs) ?? specifier;
+    scanner.resolveRelative(root, file, specifier, sourceFiles, commonJs) ?? specifier;
   return {
     file,
     layer,
@@ -300,6 +316,7 @@ export function importGraphFor(context: Rule.RuleContext): ImportGraph | undefin
     unresolved,
     unparsed,
     resolve,
+    kindAt: (start, end) => own.kinds.get(scanner.loadKey(start, end)),
     computedImport: scanner.COMPUTED_IMPORT,
     computedRequire: scanner.COMPUTED_REQUIRE,
   };

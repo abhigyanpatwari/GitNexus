@@ -40,6 +40,14 @@ new RuleTester({ languageOptions: { parser: tsParser } }).run('no-static-import-
       errors: [{ ...cycle, line: 2 }],
     },
     {
+      // https://github.com/abhigyanpatwari/GitNexus/pull/4767#discussion_r5060272137
+      name: 'an unsaved new file that imports itself',
+      filename: fixtureFile('neutral/brand-new.ts'),
+      code: "import './brand-new.js';",
+      options,
+      errors: [cycle],
+    },
+    {
       name: 'the saved cycle, in the file that closes it',
       filename: fixtureFile('cli/run.ts'),
       code: "import '../core/entry.js';",

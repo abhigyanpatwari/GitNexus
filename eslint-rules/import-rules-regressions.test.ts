@@ -15,6 +15,7 @@ import layerRule from './import-layer-boundary.ts';
 import cycleRule from './no-static-import-cycle.ts';
 
 const PR = 'https://github.com/abhigyanpatwari/GitNexus/pull/4767#discussion_r';
+const SCANNER_PR = 'https://github.com/abhigyanpatwari/GitNexus/pull/4822#discussion_r';
 
 /** `files`: the tree on disk. `expect`: every report, as `file:line messageId`. */
 /** Each file's path and text. */
@@ -192,7 +193,7 @@ const CASES: { name: string; from: string; files: Tree; expect: string[] }[] = [
   },
   {
     name: 'a createRequire() alias loads like require()',
-    from: 'https://github.com/abhigyanpatwari/GitNexus/pull/4822#discussion_r5056144566',
+    from: `${SCANNER_PR}5056144566`,
     files: {
       'core/a.ts':
         "import { createRequire } from 'node:module';\nconst r = createRequire(import.meta.url);\nr('../server/b.cjs');",
@@ -202,7 +203,7 @@ const CASES: { name: string; from: string; files: Tree; expect: string[] }[] = [
   },
   {
     name: 'a computed require() is reported, like a computed import()',
-    from: 'https://github.com/abhigyanpatwari/GitNexus/pull/4822#discussion_r5056144577',
+    from: `${SCANNER_PR}5056144577`,
     files: { 'a.cts': "const t = './b.cjs';\nrequire(t);" },
     expect: ['a.cts:2 unresolved'],
   },
@@ -214,7 +215,7 @@ const CASES: { name: string; from: string; files: Tree; expect: string[] }[] = [
   },
   {
     name: 'a createRequire() alias name is matched file-wide, as the scanner reads it',
-    from: 'https://github.com/abhigyanpatwari/GitNexus/pull/4822#discussion_r5056144566',
+    from: `${SCANNER_PR}5056144566`,
     files: {
       'core/a.ts':
         "import { createRequire } from 'node:module';\nfunction f() { const req = createRequire(import.meta.url); return req('./c.cjs'); }\nfunction g(req: (s: string) => unknown) { return req('../server/b.cjs'); }",
@@ -231,6 +232,67 @@ const CASES: { name: string; from: string; files: Tree; expect: string[] }[] = [
       'b.cts': "import './a.cjs';",
     },
     expect: ['a.cts:1 cycle', 'b.cts:1 cycle'],
+  },
+  {
+    name: 'a hop that only reaches a violation by looping back through its file is not flagged',
+    from: `${PR}5059839072`,
+    files: {
+      'core/a.ts': "import '../neutral/b.js';",
+      'neutral/b.ts': "import './c.js';\nimport '../server/s.js';",
+      'neutral/c.ts': "import './b.js';",
+      'server/s.ts': '',
+    },
+    expect: [
+      'core/a.ts:1 layer',
+      'neutral/b.ts:1 cycle',
+      'neutral/b.ts:2 layer',
+      'neutral/c.ts:1 cycle',
+    ],
+  },
+  {
+    name: 'a name destructured from createRequire() is not a loader',
+    from: `${PR}5060272139`,
+    files: {
+      'a.cts':
+        'const { resolve } = createRequire(import.meta.url);\nresolve(name);\nrequire(other);',
+    },
+    expect: ['a.cts:3 unresolved'],
+  },
+  {
+    name: 'an optional require?.() loads like require()',
+    from: `${PR}5060272144`,
+    files: {
+      'core/a.cts': "require?.('../server/b.cjs');",
+      'server/b.cts': "import '../core/a.cjs';",
+    },
+    expect: ['core/a.cts:1 cycle', 'core/a.cts:1 layer', 'server/b.cts:1 cycle'],
+  },
+  {
+    name: 'an await inside an async function called on the spot does not order initialization',
+    from: `${SCANNER_PR}5060098646`,
+    files: {
+      'a.ts': "(async () => await import('./b.js'))();",
+      'b.ts': "import './a.js';",
+    },
+    expect: [],
+  },
+  {
+    name: 'a method decorator runs when the class is defined',
+    from: `${SCANNER_PR}5060098655`,
+    files: {
+      'a.ts': "class A { @(require('./b.cjs').d) m() {} }",
+      'b.cts': "import './a.js';",
+    },
+    expect: ['a.ts:1 cycle', 'b.cts:1 cycle'],
+  },
+  {
+    name: 'an import used only as a type is a layer edge, never a cycle edge',
+    from: `${SCANNER_PR}5056144570`,
+    files: {
+      'core/a.ts': "export type A = T;\nimport { T } from '../server/b.js';",
+      'server/b.ts': "import '../core/a.js';\nexport type T = 1;",
+    },
+    expect: ['core/a.ts:2 layer'],
   },
 ];
 

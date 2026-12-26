@@ -278,6 +278,9 @@ function computedSite(node: AstNode): string {
   return call;
 }
 
+/** A load's key in `kinds`: its source offsets, which Babel and ESTree parsers agree on. */
+export const loadKey = (start: number, end: number): string => `${start}:${end}`;
+
 /** The editor matches computed loads by kind. The full scan records their exact sites. */
 export function importsOfFile(
   root: string,
@@ -285,9 +288,11 @@ export function importsOfFile(
   text: string,
   sourceFiles: ReadonlySet<string>,
   describeComputed: (node: AstNode) => string = computedMarker,
-): { edges: SourceImport[]; unresolvedSpecifiers: string[] } {
+): { edges: SourceImport[]; unresolvedSpecifiers: string[]; kinds: Map<string, ImportKind> } {
   const edges = new Map<string, SourceImport>();
   const unresolvedSpecifiers: string[] = [];
+  // Each load's kind, keyed by its source offsets (see `loadKey`).
+  const kinds = new Map<string, ImportKind>();
   // Without an explicit ESM mode, Babel can parse `await (expr)` as a call to an identifier.
   const mode = isCommonJsFile(file) ? 'unambiguous' : 'module';
   const nodes = collectDescendants(parseTypeScript(file, text, mode).ast);
@@ -295,6 +300,8 @@ export function importsOfFile(
   for (const node of nodes) {
     const raw = rawImportOf(node, bindings);
     if (!raw) continue;
+    const kind = DECLARATION_FILE.test(file) ? 'type-only' : raw.kind;
+    kinds.set(loadKey(node.start!, node.end!), kind);
     if (raw.specifier === undefined) {
       unresolvedSpecifiers.push(describeComputed(node));
       continue;
@@ -305,10 +312,9 @@ export function importsOfFile(
       unresolvedSpecifiers.push(raw.specifier);
       continue;
     }
-    const kind = DECLARATION_FILE.test(file) ? 'type-only' : raw.kind;
     edges.set(`${target}\0${kind}`, { source: file, target, kind });
   }
-  return { edges: [...edges.values()], unresolvedSpecifiers };
+  return { edges: [...edges.values()], unresolvedSpecifiers, kinds };
 }
 
 /** One baseline line for an import the scan cannot follow: `importer: specifier`. */

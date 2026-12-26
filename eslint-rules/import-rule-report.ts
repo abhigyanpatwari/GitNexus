@@ -36,40 +36,6 @@ function staticString(node: Node): string | undefined {
 }
 
 /**
- * Code that runs after module load: any function except one called on the
- * spot, and an instance field's value. Same test as `collectRawImports` in the scanner.
- */
-const runsLater = (node: Node): boolean => {
-  const parent = node.parent;
-  if (
-    (parent?.type === 'PropertyDefinition' || parent?.type === 'AccessorProperty') &&
-    !parent.static &&
-    parent.value === node
-  ) {
-    return true;
-  }
-  return (
-    ['FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression'].includes(node.type) &&
-    !(parent?.type === 'CallExpression' && parent.callee === node)
-  );
-};
-
-/** `createRequire(…)` or `module.createRequire(…)`, as the scanner reads it. */
-const isCreateRequireCall = (node: Node | null | undefined): boolean =>
-  node?.type === 'CallExpression' &&
-  ((node.callee.type === 'Identifier' && node.callee.name === 'createRequire') ||
-    (node.callee.type === 'MemberExpression' &&
-      !node.callee.computed &&
-      node.callee.property.type === 'Identifier' &&
-      node.callee.property.name === 'createRequire'));
-
-const DECLARATION_FILE = /\.d\.[mc]?ts$/;
-
-/** `import type`, or a braced list whose every specifier is a type, as the scanner reads it. */
-const typeOnly = <S>(kind: string, specifiers: S[], isType: (s: S) => boolean): boolean =>
-  kind === 'type' || (specifiers.length > 0 && specifiers.every(isType));
-
-/**
  * Visitors reporting `{ messageId, data, kind?, perImport? }` for each
  * `[key, report]` pair on every import that `graph.resolve` maps to that key
  * (an imported file, or an unresolved specifier), and on a computed `import()`
@@ -86,9 +52,6 @@ export function reportAtImports(
   for (const [key, report] of pairs) {
     reportsByKey.set(key, [...(reportsByKey.get(key) ?? []), report]);
   }
-  // TypeScript nodes: the parser is @typescript-eslint/parser.
-  const ancestorsOf = (node: Node) =>
-    context.sourceCode.getAncestors(node as never) as unknown as Node[];
   // A `silent` report takes its import without reporting it: a baseline-accepted one.
   const emit = (
     where: { node: Node } | { loc: { line: number; column: number } },
@@ -115,90 +78,36 @@ export function reportAtImports(
     if (left.length > 0) reportsByKey.set(key, left);
     else reportsByKey.delete(key);
   };
-  // Only import specifiers: an ordinary string that looks like a path must not take the report.
-  // `call`: the `import()` or `require()` a computed target is reported on.
-  const atSource = (
-    source: Node | null | undefined,
-    kind: ImportKind,
-    commonJs?: boolean,
-    call?: Node,
-  ): void => {
-    if (!source) return;
+  // Only loads the scanner reads, with the kind it gives. Only import specifiers
+  // take a report: an ordinary string that looks like a path must not.
+  const atLoad = (load: Node, source: Node | null | undefined, commonJs?: boolean): void => {
+    const kind = graph.kindAt(load.range[0], load.range[1]);
+    if (!kind || !source) return;
     const specifier = staticString(source);
+    // A computed target is reported on the `import()` or `require()` itself.
     if (specifier === undefined) {
-      reportAt(call ?? source, commonJs ? graph.computedRequire : graph.computedImport, kind);
+      reportAt(load, commonJs ? graph.computedRequire : graph.computedImport, kind);
       return;
     }
-    // A declaration file emits nothing, so the scanner reads all its imports as type-only.
-    const effective = DECLARATION_FILE.test(graph.file) ? 'type-only' : kind;
-    if (specifier.startsWith('.')) reportAt(source, graph.resolve(specifier, commonJs), effective);
+    if (specifier.startsWith('.')) reportAt(source, graph.resolve(specifier, commonJs), kind);
   };
-  const declarationKind = <S>(
-    kind: string,
-    specifiers: S[],
-    isType: (s: S) => boolean = () => false,
-  ): ImportKind => (typeOnly(kind, specifiers, isType) ? 'type-only' : 'static');
-  // Names bound to a `createRequire(…)` result anywhere in the file, ignoring
-  // shadowing, as `requireAliases` in the scanner reads them.
-  const requireAliases = new Set(
-    context.sourceCode.scopeManager!.scopes.flatMap((scope) =>
-      scope.variables
-        .filter((variable) =>
-          variable.defs.some((def) => {
-            const node = def.node as Node;
-            return node.type === 'VariableDeclarator' && isCreateRequireCall(node.init);
-          }),
-        )
-        .map((variable) => variable.name),
-    ),
-  );
   const listener = {
-    ImportDeclaration: (node: TSESTree.ImportDeclaration) =>
-      atSource(
-        node.source,
-        declarationKind(
-          node.importKind,
-          node.specifiers,
-          (s) => s.type === 'ImportSpecifier' && s.importKind === 'type',
-        ),
-      ),
-    ExportNamedDeclaration: (node: TSESTree.ExportNamedDeclaration) =>
-      atSource(
-        node.source,
-        declarationKind(node.exportKind, node.specifiers, (s) => s.exportKind === 'type'),
-      ),
-    ExportAllDeclaration: (node: TSESTree.ExportAllDeclaration) =>
-      atSource(node.source, declarationKind(node.exportKind, [])),
-    // ESM resolution even in a .cts file. Inside an `await` at load time it orders initialization, as the scanner reads it.
-    ImportExpression: (node: TSESTree.ImportExpression) => {
-      const ancestors = ancestorsOf(node);
-      const atLoad =
-        ancestors.some((a) => a.type === 'AwaitExpression') && !ancestors.some(runsLater);
-      atSource(node.source, atLoad ? 'static' : 'deferred', false, node);
-    },
-    // `require('./x')` or a createRequire() alias: static at load time, deferred
-    // inside a function or instance field, as the scanner reads it.
-    CallExpression: (node: TSESTree.CallExpression) => {
-      const { callee } = node;
-      const loads =
-        (callee.type === 'Identifier' &&
-          (callee.name === 'require' || requireAliases.has(callee.name))) ||
-        isCreateRequireCall(callee);
-      if (!loads) return;
-      const inFunction = [...ancestorsOf(node), node].some(runsLater);
-      atSource(node.arguments[0] ?? node, inFunction ? 'deferred' : 'static', true, node);
-    },
+    ImportDeclaration: (node: TSESTree.ImportDeclaration) => atLoad(node, node.source),
+    ExportNamedDeclaration: (node: TSESTree.ExportNamedDeclaration) => atLoad(node, node.source),
+    ExportAllDeclaration: (node: TSESTree.ExportAllDeclaration) => atLoad(node, node.source),
+    // ESM resolution even in a .cts file.
+    ImportExpression: (node: TSESTree.ImportExpression) => atLoad(node, node.source, false),
+    // `require('./x')` or a createRequire() alias, resolved by CommonJS rules in any file.
+    CallExpression: (node: TSESTree.CallExpression) =>
+      atLoad(node, node.arguments[0] ?? node, true),
     TSImportEqualsDeclaration: (node: TSESTree.TSImportEqualsDeclaration) => {
       if (node.moduleReference.type === 'TSExternalModuleReference') {
-        atSource(node.moduleReference.expression, declarationKind(node.importKind, []), true);
+        atLoad(node, node.moduleReference.expression, true);
       }
     },
     // `import('./x.js').T` in a type; older parsers name the literal `argument`.
     TSImportType: (node: TSESTree.TSImportType & { source?: Node }) =>
-      atSource(
-        node.source ?? (node.argument as TSESTree.TSLiteralType | undefined)?.literal,
-        'type-only',
-      ),
+      atLoad(node, node.source ?? (node.argument as TSESTree.TSLiteralType | undefined)?.literal),
     'Program:exit': () => {
       for (const reports of reportsByKey.values()) {
         for (const report of reports) {
