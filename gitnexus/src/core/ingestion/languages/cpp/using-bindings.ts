@@ -395,17 +395,22 @@ const namespaceAliases = new WeakMap<
   Map<ScopeId, Map<string, NamespaceAliasTarget>>
 >();
 const classScopeIds = new WeakMap<ScopeResolutionIndexes, ReadonlyMap<string, ScopeId>>();
-/** A namespace alias as declared, for lookups from another block of the same namespace. */
-interface DeclaredNamespaceAlias {
-  readonly target: string;
+/** A declaration that later code in its file, or in a file including it, can see. */
+interface DeclaredAt {
   readonly filePath: string;
   readonly availableFrom: Pick<Range, 'startLine' | 'startCol'>;
+}
+/** A namespace alias as declared, for lookups from another block of the same namespace. */
+interface DeclaredNamespaceAlias extends DeclaredAt {
+  readonly target: string;
 }
 interface NamespaceAliasIndex {
   /** Dotted namespace path of every namespace and file scope (`''` for a file). */
   readonly paths: ReadonlyMap<ScopeId, string>;
-  /** Every namespace path that some file declares. */
-  readonly known: ReadonlySet<string>;
+  /** Where each namespace path is opened, to check it is visible at a call. */
+  readonly known: ReadonlyMap<string, readonly DeclaredAt[]>;
+  /** Inline namespaces whose members a qualified lookup into the key also sees. */
+  readonly inlineChildren: ReadonlyMap<string, readonly string[]>;
   /** Aliases by the namespace they are declared in, then by alias name. */
   readonly byNamespace: ReadonlyMap<string, ReadonlyMap<string, readonly DeclaredNamespaceAlias[]>>;
 }
@@ -452,12 +457,12 @@ function visibleNamespaceAlias(
   return undefined;
 }
 
-function visibleDeclaredAlias(
-  entries: readonly DeclaredNamespaceAlias[] | undefined,
+function firstVisible<T extends DeclaredAt>(
+  entries: readonly T[] | undefined,
   filePath: string,
   indexes: ScopeResolutionIndexes,
   position?: Pick<Range, 'startLine' | 'startCol'>,
-): string | undefined {
+): T | undefined {
   return entries?.find((entry) =>
     entry.filePath === filePath
       ? position === undefined || compare(entry.availableFrom, position) <= 0
@@ -467,14 +472,41 @@ function visibleDeclaredAlias(
           position?.startLine ?? Number.MAX_SAFE_INTEGER,
           entry.filePath,
         ),
-  )?.target;
+  );
+}
+
+/** An alias declared in a namespace, or in one of its inline namespaces. */
+function namespaceMemberAlias(
+  path: string,
+  name: string,
+  filePath: string,
+  indexes: ScopeResolutionIndexes,
+  index: NamespaceAliasIndex,
+  position?: Pick<Range, 'startLine' | 'startCol'>,
+): string | undefined {
+  const pending = [path];
+  const seen = new Set<string>();
+  for (let current = pending.pop(); current !== undefined; current = pending.pop()) {
+    if (seen.has(current)) continue;
+    seen.add(current);
+    const target = firstVisible(
+      index.byNamespace.get(current)?.get(name),
+      filePath,
+      indexes,
+      position,
+    )?.target;
+    if (target !== undefined) return target;
+    pending.push(...(index.inlineChildren.get(current) ?? []));
+  }
+  return undefined;
 }
 
 /**
- * Find the namespace alias an unqualified name means at a position. The walk
- * stops at the nearest scope that declares the name: an alias (in this block
- * or an earlier block of the same namespace) answers it, while a class, type
- * alias or namespace with that name hides any alias further out.
+ * Find what an unqualified name means at a position as the head of a
+ * qualifier. The walk stops at the nearest scope that declares the name: an
+ * alias (in this block, an earlier block of the same namespace, or an inline
+ * namespace) answers it, and a class, type alias, template parameter or
+ * namespace with that name hides any alias further out.
  */
 function nearestNamespaceAlias(
   name: string,
@@ -483,8 +515,8 @@ function nearestNamespaceAlias(
   indexes: ScopeResolutionIndexes,
   index: NamespaceAliasIndex,
   position?: Pick<Range, 'startLine' | 'startCol'>,
-): string | undefined {
-  if (bindsTypeParameter(inScope, name, indexes)) return undefined;
+): { readonly alias: string } | 'type' | 'namespace' | undefined {
+  if (bindsTypeParameter(inScope, name, indexes)) return 'type';
   let id: ScopeId | null = inScope;
   const seen = new Set<ScopeId>();
   while (id !== null && !seen.has(id)) {
@@ -498,17 +530,14 @@ function nearestNamespaceAlias(
         local.availableFrom === undefined ||
         compare(local.availableFrom, position) <= 0)
     )
-      return local.target;
+      return { alias: local.target };
     const path = index.paths.get(id);
     const declared =
       path === undefined
         ? undefined
-        : visibleDeclaredAlias(index.byNamespace.get(path)?.get(name), filePath, indexes, position);
-    if (declared !== undefined) return declared;
-    const hidden = scope.bindings.get(name)?.some((binding) => {
-      const type = binding.def.type;
-      if (!isClassLike(type) && type !== 'Typedef' && type !== 'TypeAlias' && type !== 'Namespace')
-        return false;
+        : namespaceMemberAlias(path, name, filePath, indexes, index, position);
+    if (declared !== undefined) return { alias: declared };
+    const visible = (scope.bindings.get(name) ?? []).filter((binding) => {
       const at = binding.availableFrom ?? binding.declarationRange ?? binding.def.declarationRange;
       return (
         position === undefined ||
@@ -517,7 +546,16 @@ function nearestNamespaceAlias(
         compare(at, position) <= 0
       );
     });
-    if (hidden) return undefined;
+    if (
+      visible.some(
+        (binding) =>
+          isClassLike(binding.def.type) ||
+          binding.def.type === 'Typedef' ||
+          binding.def.type === 'TypeAlias',
+      )
+    )
+      return 'type';
+    if (visible.some((binding) => binding.def.type === 'Namespace')) return 'namespace';
     id = scope.parent;
   }
   return undefined;
@@ -545,9 +583,14 @@ export function cppExpandNamespaceAliasQualifier(
     .map((part) => part.trim());
   if (head === undefined || [head, ...rest].some((part) => !/^[A-Za-z_]\w*$/.test(part)))
     return undefined;
-  let path = global
-    ? visibleDeclaredAlias(index.byNamespace.get('')?.get(head), filePath, indexes, position)
-    : nearestNamespaceAlias(head, inScope, filePath, indexes, index, position);
+  let path: string | undefined;
+  if (global) path = namespaceMemberAlias('', head, filePath, indexes, index, position);
+  else {
+    const found = nearestNamespaceAlias(head, inScope, filePath, indexes, index, position);
+    // A class or template parameter with the name is not a namespace qualifier.
+    if (found === 'type') return undefined;
+    path = typeof found === 'object' ? found.alias : undefined;
+  }
   let expanded = path !== undefined;
   if (path === undefined) {
     // A real namespace: the innermost enclosing namespace that declares it.
@@ -563,16 +606,14 @@ export function cppExpandNamespaceAliasQualifier(
     enclosing.push('');
     path = enclosing
       .map((prefix) => (prefix ? `${prefix}.${head}` : head))
-      .find((candidate) => index.known.has(candidate));
+      .find(
+        (candidate) =>
+          firstVisible(index.known.get(candidate), filePath, indexes, position) !== undefined,
+      );
     if (path === undefined) return undefined;
   }
   for (const part of rest) {
-    const target = visibleDeclaredAlias(
-      index.byNamespace.get(path)?.get(part),
-      filePath,
-      indexes,
-      position,
-    );
+    const target = namespaceMemberAlias(path, part, filePath, indexes, index, position);
     expanded ||= target !== undefined;
     path = target ?? `${path}.${part}`;
   }
@@ -686,16 +727,28 @@ export function populateCppUsingBindings(
   const aliases = new Map<ScopeId, Map<string, NamespaceAliasTarget>>();
   namespaceAliases.set(indexes, aliases);
   const paths = new Map<ScopeId, string>();
-  const known = new Set<string>();
+  const known = new Map<string, DeclaredAt[]>();
+  const inlineChildren = new Map<string, string[]>();
   for (const parsed of parsedFiles)
     for (const scope of parsed.scopes) {
       if (scope.kind !== 'Namespace' && scope.kind !== 'Module') continue;
       const path = namespacePath(scope);
       paths.set(scope.id, path);
-      if (scope.kind === 'Namespace' && path !== '') known.add(path);
+      if (scope.kind !== 'Namespace' || path === '') continue;
+      // The opening `namespace x {` makes `x` usable from that point on.
+      known.set(path, [
+        ...(known.get(path) ?? []),
+        { filePath: scope.filePath, availableFrom: scope.range },
+      ]);
+      const parent = scope.parent === null ? undefined : indexes.scopeTree.getScope(scope.parent);
+      if (isCppInlineNamespaceScope(scope.id) && parent !== undefined) {
+        const parentPath = namespacePath(parent);
+        const children = inlineChildren.get(parentPath) ?? [];
+        if (!children.includes(path)) inlineChildren.set(parentPath, [...children, path]);
+      }
     }
   const byNamespace = new Map<string, Map<string, DeclaredNamespaceAlias[]>>();
-  namespaceAliasIndexes.set(indexes, { paths, known, byNamespace });
+  namespaceAliasIndexes.set(indexes, { paths, known, inlineChildren, byNamespace });
   const installAlias = (scope: ScopeId, name: string, value: NamespaceAliasTarget): void => {
     let bucket = aliases.get(scope);
     if (bucket === undefined) {

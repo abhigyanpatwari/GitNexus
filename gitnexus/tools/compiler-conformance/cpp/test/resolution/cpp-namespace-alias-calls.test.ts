@@ -53,6 +53,18 @@ namespace r { namespace z = a::b; }
 namespace r {
 void reopened() { z::process(); }
 }
+namespace lib2 { inline namespace v1 { namespace api = a::b; } }
+void inline_alias() { lib2::api::process(); }
+namespace g { namespace api = a::b; }
+namespace client2 {
+void later_namespace() { g::api::process(); }
+namespace g {}
+}
+namespace lib { namespace nested = a::b; }
+void local_type() {
+  struct lib { struct nested { static void process(); }; };
+  lib::nested::process();
+}
 `,
     );
     result = await runPipelineFromRepo(root, () => {}, {});
@@ -82,6 +94,8 @@ void reopened() { z::process(); }
     'nearer_alias',
     'inner_alias',
     'reopened',
+    'inline_alias',
+    'later_namespace',
   ])('%s resolves to the namespace the alias names', (caller) => {
     expect(targets(caller)).toEqual(['Function:lib.h:process#0']);
   });
@@ -90,6 +104,9 @@ void reopened() { z::process(); }
   });
   it('lets a class with the alias name hide it', () => {
     expect(targets('class_hides_alias')).toEqual(['Method:main.cpp:other.x.process#0']);
+  });
+  it('lets a local class hide an alias reached through the same name', () => {
+    expect(targets('local_type')).not.toContain('Function:lib.h:process#0');
   });
   it('ignores an alias declared after the call', () => {
     expect(targets('before_alias')).toEqual([]);
