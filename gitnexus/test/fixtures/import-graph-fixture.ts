@@ -78,7 +78,7 @@ const fixture = {
   `,
 };
 
-/** Shared by Vitest and ESLint. The caller owns the returned temporary directory. */
+/** Create a temporary NodeNext project for import checks. The caller removes it after the tests. */
 export function writeImportGraphFixture(): string {
   // tsc prints paths as given. Windows temp directories can have 8.3 short names.
   const root = realpathSync.native(mkdtempSync(path.join(os.tmpdir(), 'import-graph-')));
