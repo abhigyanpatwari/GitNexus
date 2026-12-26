@@ -373,6 +373,16 @@ function resolveUsingMembers(
       return alias?.target;
     },
   );
+  return membersOfTarget(target, declaration, filePath, visible, lookup);
+}
+
+function membersOfTarget(
+  target: string | undefined,
+  declaration: CppUsingDeclaration,
+  filePath: string,
+  visible: ReadonlySet<string>,
+  lookup: ReturnType<typeof createNamespaceLookup>,
+) {
   if (target === undefined) return undefined;
   const members = new Map<string, BindingRef[]>();
   let group = lookup.namespaces.get(target);
@@ -390,9 +400,23 @@ function resolveUsingMembers(
 function baseImports(
   lookup: ReturnType<typeof createNamespaceLookup>,
   visible: ReturnType<typeof createIncludeClosure>,
+  aliases: ReturnType<typeof baseAliasTargets> | undefined,
 ) {
   type Import = { at: Range; resolve: () => string | undefined };
   const sources = new Map<string, Import[]>();
+  const resolve = (file: string, owner: Scope, declaration: CppUsingDeclaration) => {
+    const targets = aliases?.get(file);
+    const result = targets?.has(declaration)
+      ? membersOfTarget(
+          targets.get(declaration),
+          declaration,
+          owner.filePath,
+          visible(file),
+          lookup,
+        )
+      : resolveUsingMembers(declaration, owner, owner.filePath, visible(file), lookup);
+    return declaration.name && result?.members.has(declaration.name) ? result.target : undefined;
+  };
   const add = (
     file: string,
     owner: Scope,
@@ -406,12 +430,7 @@ function baseImports(
     const entries = sources.get(key) ?? [];
     entries.push({
       at,
-      resolve: () => {
-        if (target !== undefined) return target;
-        const result = resolveUsingMembers(declaration, owner, file, visible(file), lookup);
-        if (result?.members.has(name)) target = result.target;
-        return target;
-      },
+      resolve: () => (target ??= resolve(file, owner, declaration)),
     });
     sources.set(key, entries);
   };
@@ -425,7 +444,7 @@ function baseImports(
     }
     return target;
   };
-  return { add, importedAt };
+  return { add, importedAt, resolve };
 }
 
 interface NamedUsing {
@@ -436,18 +455,23 @@ interface NamedUsing {
 
 function namedUsingsByFile(parsedFiles: readonly ParsedFile[]) {
   const namedByFile = new Map<string, NamedUsing[]>();
+  let hasAliases = false;
   for (const parsed of parsedFiles) {
     const named: NamedUsing[] = [];
     for (const declaration of usingDeclarations(parsed)) {
+      if (declaration.alias !== undefined) {
+        hasAliases = true;
+        continue;
+      }
       const name = declaration.name;
-      if (!name || declaration.alias !== undefined) continue;
+      if (!name) continue;
       const owner = owningScope(parsed, declaration.range);
       if (owner?.kind === 'Module' || owner?.kind === 'Namespace')
         named.push({ name, owner, declaration });
     }
     if (named.length) namedByFile.set(parsed.filePath, named);
   }
-  return namedByFile;
+  return { namedByFile, hasAliases };
 }
 
 type ResolveInclude = (
@@ -455,45 +479,45 @@ type ResolveInclude = (
   imported: ParsedImport,
 ) => string | readonly string[] | null;
 
-function includeContext(parsedFiles: readonly ParsedFile[], resolveInclude: ResolveInclude) {
+function includeContext(
+  parsedFiles: readonly ParsedFile[],
+  resolveInclude: ResolveInclude,
+  namedByFile?: ReadonlyMap<string, readonly NamedUsing[]>,
+) {
   const scopes = new Map(
     parsedFiles.flatMap((parsed) => parsed.scopes.map((scope) => [scope.id, scope] as const)),
   );
   const namespaceLookup = createNamespaceLookup(parsedFiles, (id) => scopes.get(id));
-  const includes = new Map<string, { target: string; range: Range }[]>();
+  const includes = new Map<string, HeaderEvent[]>();
   for (const parsed of parsedFiles) {
-    const edges: { target: string; range: Range }[] = [];
+    const edges: HeaderEvent[] = [];
     for (const imported of parsed.parsedImports) {
       if (imported.kind !== 'wildcard' || imported.atRange === undefined) continue;
       const target = resolveInclude(parsed, imported);
-      if (typeof target === 'string') edges.push({ target, range: imported.atRange });
+      if (typeof target === 'string') edges.push({ header: target, range: imported.atRange });
     }
     includes.set(parsed.filePath, edges);
   }
   const visibleFiles = createIncludeClosure((filePath) =>
-    (includes.get(filePath) ?? []).map((edge) => edge.target),
+    (includes.get(filePath) ?? []).map((edge) => edge.header),
   );
-  const imports = baseImports(namespaceLookup, visibleFiles);
-  return { namespaceLookup, includes, visibleFiles, imports };
+  const aliases =
+    namedByFile && baseAliasTargets(parsedFiles, namedByFile, namespaceLookup, includes);
+  const imports = baseImports(namespaceLookup, visibleFiles, aliases);
+  return { includes, visibleFiles, imports };
 }
 
 function includedUsingClaims(
   file: string,
   namedByFile: ReadonlyMap<string, readonly NamedUsing[]>,
-  { includes, visibleFiles, namespaceLookup, imports }: ReturnType<typeof includeContext>,
+  { includes, visibleFiles, imports }: ReturnType<typeof includeContext>,
 ) {
   const added: NameClaim[] = [];
   const seen = new Set<string>();
   function append({ name, owner, declaration }: NamedUsing, range: Range) {
-    const resolved = resolveUsingMembers(
-      declaration,
-      owner,
-      owner.filePath,
-      visibleFiles(file),
-      namespaceLookup,
-    );
-    if (resolved?.members.has(name)) {
-      imports.add(file, owner, declaration, range, resolved.target);
+    const target = imports.resolve(file, owner, declaration);
+    if (target !== undefined) {
+      imports.add(file, owner, declaration, range, target);
       return;
     }
     if (owner.kind !== 'Module') return;
@@ -510,7 +534,7 @@ function includedUsingClaims(
     });
   }
   for (const edge of includes.get(file) ?? []) {
-    for (const header of visibleFiles(edge.target)) {
+    for (const header of visibleFiles(edge.header)) {
       if (header === file) continue;
       for (const entry of namedByFile.get(header) ?? []) append(entry, edge.range);
     }
@@ -559,9 +583,9 @@ export function populateCppIncludedUsingClaims(
   parsedFiles: ParsedFile[],
   resolveInclude: ResolveInclude,
 ) {
-  const namedByFile = namedUsingsByFile(parsedFiles);
+  const { namedByFile, hasAliases } = namedUsingsByFile(parsedFiles);
   if (namedByFile.size === 0) return;
-  const context = includeContext(parsedFiles, resolveInclude);
+  const context = includeContext(parsedFiles, resolveInclude, hasAliases ? namedByFile : undefined);
   for (const [index, parsed] of parsedFiles.entries()) {
     for (const { owner, declaration } of namedByFile.get(parsed.filePath) ?? []) {
       context.imports.add(parsed.filePath, owner, declaration, declaration.range);
@@ -820,12 +844,10 @@ interface AliasSite {
   readonly range: Range;
 }
 
-type AliasEvent = AliasSite | { readonly header: string; readonly range: Range };
+type HeaderEvent = { readonly header: string; readonly range: Range };
+type AliasEvent = AliasSite | HeaderEvent;
 
-function aliasEvents(
-  byFile: ReadonlyMap<string, ParsedFile>,
-  namespacePath: (scope: Scope) => string,
-) {
+function aliasEvents(parsedFiles: readonly ParsedFile[], namespacePath: (scope: Scope) => string) {
   const events = new Map<string, AliasEvent[]>();
   const qualified = (owner: Scope, name: string) => {
     if (owner.kind === 'Module') return name;
@@ -833,7 +855,7 @@ function aliasEvents(
     const path = namespacePath(owner);
     if (path) return path + '.' + name;
   };
-  for (const parsed of byFile.values()) {
+  for (const parsed of parsedFiles) {
     const sites: AliasSite[] = [];
     for (const declaration of usingDeclarations(parsed)) {
       const { alias: name, range } = declaration;
@@ -850,22 +872,26 @@ function aliasEvents(
 /** Sort each file's aliases and literal includes once. A header's aliases
  * must be evaluated in the including translation unit, in textual order. */
 function orderedAliasDeclarations(
-  byFile: ReadonlyMap<string, ParsedFile>,
-  indexes: ScopeResolutionIndexes,
+  parsedFiles: readonly ParsedFile[],
   namespacePath: (scope: Scope) => string,
+  headers: (parsed: ParsedFile) => Iterable<HeaderEvent>,
+  namedByFile?: ReadonlyMap<string, readonly NamedUsing[]>,
 ) {
-  const events = aliasEvents(byFile, namespacePath);
+  const events = aliasEvents(parsedFiles, namespacePath);
   const consumers = new Set(events.keys());
   const parents = new Map<string, string[]>();
   if (!consumers.size) return { events, consumers, parents };
-  for (const { filePath, moduleScope } of byFile.values()) {
+  for (const parsed of parsedFiles) {
+    const { filePath } = parsed;
     const items = events.get(filePath) ?? [];
-    for (const edge of indexes.imports.edgesAt(moduleScope) ?? []) {
-      if (!edge.targetFile || edge.linkStatus === 'unresolved' || !edge.atRange) continue;
-      items.push({ header: edge.targetFile, range: edge.atRange });
-      const files = parents.get(edge.targetFile) ?? [];
+    for (const named of namedByFile?.get(filePath) ?? []) {
+      items.push({ ...named, range: named.declaration.range });
+    }
+    for (const edge of headers(parsed)) {
+      items.push(edge);
+      const files = parents.get(edge.header) ?? [];
       files.push(filePath);
-      parents.set(edge.targetFile, files);
+      parents.set(edge.header, files);
     }
     if (items.length) {
       items.sort((a, b) => compare(a.range, b.range));
@@ -898,21 +924,57 @@ function* includedAliasSites(root: string, events: ReadonlyMap<string, readonly 
       if (!bounds.has(event.header)) {
         stack.push({ file: event.header, at: frame.at ?? event.range, next: 0 });
       }
-    } else if (!frame.at || event.qualifiedName) {
+    } else if (!frame.at || event.qualifiedName || event.declaration.name) {
       yield { site: event, at: frame.at, visible };
     }
   }
 }
 
+// A named using fixes its target at the declaration, including when a
+// header sees different namespace aliases in different translation units.
+function baseAliasTargets(
+  parsedFiles: readonly ParsedFile[],
+  namedByFile: ReadonlyMap<string, readonly NamedUsing[]>,
+  lookup: ReturnType<typeof createNamespaceLookup>,
+  includes: ReadonlyMap<string, readonly HeaderEvent[]>,
+) {
+  const { events, consumers } = orderedAliasDeclarations(
+    parsedFiles,
+    lookup.namespacePath,
+    ({ filePath }) => includes.get(filePath) ?? [],
+    namedByFile,
+  );
+  const targets = new Map<string, Map<CppUsingDeclaration, string | undefined>>();
+  for (const file of consumers) {
+    const prior = new Map<string, string>();
+    const resolved = new Map<CppUsingDeclaration, string | undefined>();
+    const alias = (path: string) => prior.get(path);
+    for (const { site, visible } of includedAliasSites(file, events)) {
+      const { owner, declaration, qualifiedName } = site;
+      const target = usingTarget(declaration, owner, lookup, visible, alias);
+      if (qualifiedName && target) prior.set(qualifiedName, target);
+      if (declaration.name) resolved.set(declaration, target);
+    }
+    if (resolved.size) targets.set(file, resolved);
+  }
+  return targets;
+}
+
 function indexNamespaceAliases(
-  byFile: ReadonlyMap<string, ParsedFile>,
+  parsedFiles: readonly ParsedFile[],
   indexes: ScopeResolutionIndexes,
   namespaceLookup: ReturnType<typeof createNamespaceLookup>,
 ) {
   const { events, consumers, parents } = orderedAliasDeclarations(
-    byFile,
-    indexes,
+    parsedFiles,
     namespaceLookup.namespacePath,
+    function* ({ moduleScope }) {
+      for (const edge of indexes.imports.edgesAt(moduleScope) ?? []) {
+        if (edge.targetFile && edge.linkStatus !== 'unresolved' && edge.atRange) {
+          yield { header: edge.targetFile, range: edge.atRange };
+        }
+      }
+    },
   );
   if (!consumers.size) return;
   const aliases = new Map<ScopeId, Map<string, NamespaceAliasTarget>>();
@@ -954,7 +1016,7 @@ function indexNamespaceAliases(
   // Resolve real roots first. Forwarding headers inherit the same consensus.
   const headers: Scope[] = [];
   for (const file of consumers) {
-    const id = byFile.get(file)?.moduleScope;
+    const id = indexes.moduleScopes.get(file);
     const module = id && indexes.scopeTree.getScope(id);
     if (!module) continue;
     if (parents.has(file)) headers.push(module);
@@ -986,7 +1048,7 @@ export function populateCppUsingBindings(
   namespaceDirectives.set(indexes, directives);
   const byFile = new Map(parsedFiles.map((parsed) => [parsed.filePath, parsed]));
   const visibleFiles = cppIncludeClosure(indexes);
-  indexNamespaceAliases(byFile, indexes, namespaceLookup);
+  indexNamespaceAliases(parsedFiles, indexes, namespaceLookup);
   const augmentations = indexes.bindingAugmentations as Map<ScopeId, Map<string, BindingRef[]>>;
   const append = (
     scope: Scope,

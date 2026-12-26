@@ -112,6 +112,18 @@
     "edges": 13
   },
   {
+    "project": "cpp-base-import-headers",
+    "families": ["read"],
+    "sites": 8,
+    "edges": 8
+  },
+  {
+    "project": "cpp-enclosing-scopes",
+    "families": ["read"],
+    "sites": 19,
+    "edges": 19
+  },
+  {
     "project": "cpp-default-specialization",
     "families": ["read"],
     "sites": 4,

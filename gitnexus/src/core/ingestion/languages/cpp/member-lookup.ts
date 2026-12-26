@@ -2067,7 +2067,11 @@ function classQualifiedNameOf(node: SyntaxNode): string {
   const parts = [classNameOf(node)];
   let current = node.parent;
   while (current !== null) {
-    if (current.type === 'class_specifier' || current.type === 'struct_specifier') {
+    if (
+      current.type === 'class_specifier' ||
+      current.type === 'struct_specifier' ||
+      current.type === 'union_specifier'
+    ) {
       const name = classNameOf(current);
       if (name !== '') parts.unshift(name);
     } else if (current.type === 'namespace_definition') {

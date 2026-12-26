@@ -1474,6 +1474,78 @@ describe('C++ type-alias qualified calls', () => {
     `,
   });
 
+  const scopeErrors = useFixture('cpp-enclosing-scopes-errors', {
+    'main.cpp': `
+      class Global;
+      namespace N {
+      class Host { friend class Global; void run() {} };
+      class Qualified { friend class ::Global; void run() {} };
+      class Global {
+        void wrongInner(Qualified& q) { q.run(); }
+      };
+      }
+      class Global {
+        void wrongOuter(N::Host& h) { h.run(); }
+      };
+      namespace Tester {
+      class Inner { void run() {} };
+      union U {
+        class Inner { friend class F; void run() {} };
+      };
+      union V {
+        class Inner { friend class G; void run() {} };
+      };
+      class F {
+        void unrelated(Inner& i) { i.run(); }
+        void wrongUnion(V::Inner& i) { i.run(); }
+      };
+      class G {
+        void otherUnion(U::Inner& i) { i.run(); }
+        void otherInner(Inner& i) { i.run(); }
+      };
+      }
+      namespace NestedFriend {
+      struct Host {
+        class Item { void run() {} };
+        union Store {
+          struct Item { private: friend class Access; void run() {} };
+        };
+      };
+      class Access {
+        void shallower(Host::Item& item) { item.run(); }
+      };
+      }
+      namespace Impl { template<class T> struct Base { void run() {} }; }
+      namespace Other { template<class T> struct Base { void run() {} }; }
+      namespace X = Impl;
+      using X::Base;
+      template<class T> struct Direct : Base<T> {};
+      void wrongArgument(Direct<int>& d) { d.Base<double>::run(); }
+      void wrongOwner(Direct<int>& d) { d.Other::Base<int>::run(); }
+      namespace Nested {
+      namespace X = Other;
+      using X::Base;
+      template<class T> struct Near : Base<T> {};
+      void hidden(Near<int>& d) { d.Impl::Base<int>::run(); }
+      void wrongNested(Near<int>& d) { d.Base<double>::run(); }
+      }
+
+      namespace Late {
+      using X::Base;
+      namespace X = Other;
+      template<class T> struct Later : Base<T> {};
+      void lateAlias(Later<int>& d) { d.Other::Base<int>::run(); }
+      }
+      namespace Local {
+      namespace Here = Impl;
+      void unrelatedAlias() { namespace Here = Other; }
+      using Here::Base;
+      template<class T> struct Chosen : Base<T> {};
+      void leaked(Chosen<int>& d) { d.Other::Base<int>::run(); }
+      }
+    `,
+  });
+
   const impl = 'Method:main.cpp:Impl.run#0';
   const api = 'Method:main.cpp:api.Impl.run#0';
   const header = 'Method:api.h:api.Impl.run#0';
@@ -1831,6 +1903,19 @@ describe('C++ type-alias qualified calls', () => {
     ['positive', sizeErrors, []],
     ['toZero', sizeErrors, []],
     ['specialized', sizeErrors, []],
+    ['wrongInner', scopeErrors, []],
+    ['wrongOuter', scopeErrors, []],
+    ['unrelated', scopeErrors, []],
+    ['wrongUnion', scopeErrors, []],
+    ['otherUnion', scopeErrors, []],
+    ['otherInner', scopeErrors, []],
+    ['shallower', scopeErrors, []],
+    ['wrongArgument', scopeErrors, []],
+    ['wrongOwner', scopeErrors, []],
+    ['hidden', scopeErrors, []],
+    ['wrongNested', scopeErrors, []],
+    ['lateAlias', scopeErrors, []],
+    ['leaked', scopeErrors, []],
     ['inspectBase', accessErrors, []],
     ['inspect', accessErrors, []],
     ['base', accessErrors, []],
