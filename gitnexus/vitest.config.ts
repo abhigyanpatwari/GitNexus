@@ -181,13 +181,15 @@ export default defineConfig({
     // CLAUDE_CONFIG_DIR relocates Claude Code's config root, and setup/uninstall
     // honour it: inheriting a developer's value would point setup tests that
     // sandbox HOME at that developer's real config. Empty means unset; cases
-    // that exercise the relocation set it themselves.
+    // that exercise the relocation set it themselves. ATOMCODE_HOME is the same
+    // for AtomCode, which sets it for child processes even if the user has not.
     env: {
       GITNEXUS_MEMORY: 'off',
       GITNEXUS_LANG: 'en',
       GITNEXUS_ATOMIC_INCREMENTAL: '',
       GITNEXUS_RC: '',
       CLAUDE_CONFIG_DIR: '',
+      ATOMCODE_HOME: '',
     },
     // N-API destructors can crash worker forks on macOS during process exit.
     // This is independent of the QueryResult lifetime fix in @ladybugdb/core 0.15.2 —

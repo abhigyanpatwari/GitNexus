@@ -162,6 +162,31 @@ describe('uninstallCommand', () => {
     await expect(fs.access(path.join(skillsDir, 'my-skill'))).resolves.toBeUndefined();
   });
 
+  it('removes the AtomCode MCP entry and skills from $ATOMCODE_HOME when it is set', async () => {
+    const atomcodeHome = path.join(tempHome, 'relocated', 'atomcode');
+    const mcpJson = path.join(atomcodeHome, 'mcp.json');
+    const skillDir = path.join(atomcodeHome, 'skills', 'gitnexus-cli');
+    await fs.mkdir(skillDir, { recursive: true });
+    await fs.writeFile(path.join(skillDir, 'SKILL.md'), '# y', 'utf-8');
+    await fs.writeFile(
+      mcpJson,
+      JSON.stringify({ mcpServers: { gitnexus: { command: 'npx' }, other: { command: 'foo' } } }),
+      'utf-8',
+    );
+    vi.stubEnv('ATOMCODE_HOME', atomcodeHome);
+
+    try {
+      const uninstallCommand = await importUninstall();
+      await uninstallCommand({ force: true });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+
+    const { mcpServers } = JSON.parse(await fs.readFile(mcpJson, 'utf-8'));
+    expect(mcpServers).toEqual({ other: { command: 'foo' } });
+    await expect(fs.access(skillDir)).rejects.toThrow();
+  });
+
   it('removes the MCP entry, hooks and skills from $CLAUDE_CONFIG_DIR when it is set', async () => {
     const configDir = path.join(tempHome, 'relocated', 'claude');
     process.env.CLAUDE_CONFIG_DIR = configDir;

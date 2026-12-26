@@ -71,3 +71,42 @@ describe('getEditorTargets — Codex under CODEX_HOME', () => {
     );
   });
 });
+
+describe('getEditorTargets — AtomCode under ATOMCODE_HOME', () => {
+  const atomcodePaths = (env: NodeJS.ProcessEnv) => ({
+    mcp: mcpTarget('atomcode', HOME, env).file,
+    skills: skillTarget('atomcode', HOME, env).dir,
+  });
+  const under = (root: string) => ({
+    mcp: path.join(root, 'mcp.json'),
+    skills: path.join(root, 'skills'),
+  });
+
+  it.each([
+    ['unset', undefined],
+    ['empty', ''],
+  ])('defaults to ~/.atomcode when ATOMCODE_HOME is %s', (_label, value) => {
+    expect(atomcodePaths({ ATOMCODE_HOME: value })).toEqual(under(path.join(HOME, '.atomcode')));
+  });
+
+  it.each([
+    ['an absolute', path.resolve('/cfg/atomcode')],
+    ['a relative', path.join('rel', 'atomcode')],
+  ])('moves the MCP file and skills under %s ATOMCODE_HOME', (_label, value) => {
+    expect(atomcodePaths({ ATOMCODE_HOME: value })).toEqual(under(path.resolve(value)));
+  });
+
+  it('leaves every other editor rooted at HOME', () => {
+    const withoutAtomCode = (env: NodeJS.ProcessEnv) => {
+      const targets = getEditorTargets(HOME, env);
+      return {
+        ...targets,
+        mcpJsonc: targets.mcpJsonc.filter((t) => t.id !== 'atomcode'),
+        skills: targets.skills.filter((t) => t.id !== 'atomcode'),
+      };
+    };
+    expect(withoutAtomCode({ ATOMCODE_HOME: path.resolve('/cfg/atomcode') })).toEqual(
+      withoutAtomCode({}),
+    );
+  });
+});

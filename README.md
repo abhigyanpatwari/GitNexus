@@ -73,7 +73,7 @@ check reported ambiguity, index freshness and coverage limits.
 ## Editor setup
 
 `gitnexus setup` detects Claude Code, Cursor, Codex, Antigravity, Factory Droid,
-OpenCode, CodeBuddy and Qoder. Windsurf requires manual MCP configuration.
+OpenCode, CodeBuddy, Qoder and AtomCode. Windsurf requires manual MCP configuration.
 To select editors:
 
 ```bash
