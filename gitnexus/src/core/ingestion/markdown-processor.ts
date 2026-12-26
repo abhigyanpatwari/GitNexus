@@ -232,7 +232,7 @@ function advanceHtmlAttr(text: string, pos: number): number {
 
 function matchType7CloseTag(text: string): boolean {
   const tag = readTagName(text, 2, true);
-  if (!tag || HTML_RAW_TAGS.has(tag.name)) return false;
+  if (!tag) return false;
   const endPos = skipSpacesTabs(text, tag.end);
   return text[endPos] === '>' && isBlankOrSpaces(text.slice(endPos + 1));
 }
@@ -453,7 +453,9 @@ function extractMarkdownHeadings(
 
     const match = HEADING_RE.exec(line);
     if (!match) {
-      state.inParagraph = true;
+      if (curCol - containerIndent <= 3) {
+        state.inParagraph = true;
+      }
       continue;
     }
 

@@ -225,17 +225,28 @@ describe('markdown-processor fenced code blocks', () => {
       '</custom-widget>',
       '',
       '## After custom widget',
+      '</script>',
+      '```',
+      '',
+      '## After raw close tag',
+      '    indented code line',
+      '<widget>',
+      '```',
+      '',
+      '## After indented code widget',
       '',
     ].join('\n');
 
     const stats = processMarkdown(graph, [{ path: filePath, content }], new Set([filePath]));
 
-    expect(stats.sections).toBe(4);
+    expect(stats.sections).toBe(6);
     expect(getSections(graph, filePath).map((s) => s.properties.name)).toEqual([
       'Top',
       'After div',
       'After script',
       'After custom widget',
+      'After raw close tag',
+      'After indented code widget',
     ]);
   });
 });
