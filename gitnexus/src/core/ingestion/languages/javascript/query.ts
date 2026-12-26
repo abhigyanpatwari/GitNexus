@@ -48,6 +48,7 @@
 
 import Parser from 'tree-sitter';
 import { methodPropertyKeyQuery } from '../typescript/identifiers.js';
+import { bareIdentifierReadQuery } from '../typescript/identifier-read-query.js';
 import { callableFieldQuery } from '../typescript/callable-fields.js';
 import { unboundCallableQuery } from '../typescript/unbound-callables.js';
 import { propertyAssignmentQuery } from '../typescript/property-assignment-loop.js';
@@ -819,27 +820,7 @@ ${forOfQuery}
 ;; captured so dispatch reaches only calls whose receiver binds that object.
 ${propertyAssignmentQuery}
 
-;; Bare-identifier reads (A2). VALUE POSITIONS ONLY — a blanket
-;; \`(identifier)\` rule would mint a site for every token in the file.
-(arguments
-  (identifier) @reference.name @reference.read.identifier)
-
-(assignment_pattern
-  right: (identifier) @reference.name @reference.read.identifier)
-
-(return_statement
-  (identifier) @reference.name @reference.read.identifier)
-
-;; \`const next = LIMIT\` and \`n > LIMIT\` — both plainly value reads, and both
-;; named in review as gaps between what A2 claimed and what it matched.
-(variable_declarator
-  value: (identifier) @reference.name @reference.read.identifier)
-
-(binary_expression
-  left: (identifier) @reference.name @reference.read.identifier)
-
-(binary_expression
-  right: (identifier) @reference.name @reference.read.identifier)
+${bareIdentifierReadQuery}
 
 ;; Destructured PARAMETER keys (R2-1c). \`function exit({ exitMinAtrMult = 0 })\`
 ;; reads that property off whatever the caller passes, exactly as

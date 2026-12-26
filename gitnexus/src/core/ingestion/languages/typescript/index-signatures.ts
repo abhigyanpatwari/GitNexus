@@ -34,7 +34,7 @@ import {
   isArrayElementIndex,
   isValueIdentifier,
 } from './identifiers.js';
-import { projectAugmentsArray } from './global-declarations.js';
+import { classMemberBindings, projectAugmentsArray } from './global-declarations.js';
 import { newExprConstructorName } from './param-destructuring.js';
 import { enumArgument } from './enum-arguments.js';
 import { resolveTsTarget } from './import-target.js';
@@ -94,7 +94,7 @@ interface AliasApplication {
 }
 const signaturesByTree = new WeakMap<
   ScopeResolutionIndexes['scopeTree'],
-  Map<string, DeclaredSignature>
+  { byId: ReadonlyMap<string, DeclaredSignature>; merged: ReadonlySet<string> }
 >();
 
 export function indexKeyType(spelling: string | undefined): IndexKeyType | undefined {
@@ -254,24 +254,52 @@ export function propertyToken(name: string): string {
 
 // A local value or global augmentation can replace the built-in Array.
 // Confirm that binding when scope indexes are available.
-function arrayClassIndex(heritage: SyntaxNode): IndexSignature | undefined {
+function arrayClassIndex(heritage: SyntaxNode): string | undefined {
   const parent = heritage.childForFieldName('value');
   if (parent?.type !== 'identifier' || canonicalTypeScriptName(parent.text) !== 'Array') return;
   const args = heritage
     .childForFieldName('type_arguments')
     ?.namedChildren.filter((n) => !n.isExtra);
   if (args?.length === 1 && args[0].type === 'type_identifier')
-    return { base: 'Array', key: 'number', value: canonicalTypeScriptName(args[0].text) };
+    return canonicalTypeScriptName(args[0].text);
 }
 
-// Inherited fields may refine an index. Until the base is known, only
-// explicit fields of the derived class have an unambiguous type.
+// Retain the extends application. Only after imports and heritage have
+// resolved can a base's exact fields be checked against a derived index.
+function recordClassIndexBase(
+  fact: IndexSignature,
+  members: readonly SyntaxNode[],
+  parent?: SyntaxNode,
+) {
+  const array = parent && arrayClassIndex(parent);
+  if (array) {
+    fact.base = 'Array';
+    // A declared instance number index overrides the built-in element.
+    const overrides = members.some(
+      (m) =>
+        m.type === 'index_signature' &&
+        !isStaticField(m) &&
+        m.childForFieldName('index_type')?.text === 'number',
+    );
+    if (!overrides) addIndexDomain(fact, 'number', array);
+    return true;
+  }
+  if (!members.some((m) => m.type === 'index_signature' && resultSpelling(m))) return false;
+  if (!parent) return true;
+  const base = parent.childForFieldName('value');
+  if (base?.type !== 'identifier' && base?.type !== 'member_expression') return false;
+  fact.base =
+    canonicalTypeSpelling(base.text) +
+    canonicalTypeSpelling(parent.childForFieldName('type_arguments')?.text ?? '');
+  return true;
+}
+
 function classIndices(
   members: readonly SyntaxNode[],
   parent?: SyntaxNode,
 ): IndexSignature | undefined {
-  const fact: IndexSignature = (parent && arrayClassIndex(parent)) ?? {};
-  const indexed = !!fact.key || (!parent && members.some((m) => m.type === 'index_signature'));
+  const fact: IndexSignature = {};
+  const indexed = recordClassIndexBase(fact, members, parent);
   let instanceKnown = true;
   let staticKnown = true;
   for (const member of indexed ? readableIndexMembers(members) : members) {
@@ -282,7 +310,7 @@ function classIndices(
     else instanceKnown = false;
   }
   if (!staticKnown) delete fact.staticIndex;
-  if (!instanceKnown) return fact.staticIndex && { staticIndex: fact.staticIndex };
+  if (!instanceKnown) return fact.staticIndex && { base: fact.base, staticIndex: fact.staticIndex };
   if (fact.key || fact.staticIndex || fact.namedProperties) return fact;
 }
 
@@ -583,7 +611,7 @@ export function indexTsSignatures(
   for (const signature of signatures) {
     if (!merged.has(signature.def.nodeId)) byId.set(signature.def.nodeId, signature);
   }
-  signaturesByTree.set(indexes.scopeTree, byId);
+  signaturesByTree.set(indexes.scopeTree, { byId, merged });
 }
 
 export function uniqueDeclaration(
@@ -647,12 +675,125 @@ function explicitClassProperties(signature: DeclaredSignature): DeclaredSignatur
   };
 }
 
+/** A base's exact property takes precedence over a derived index. Keep the
+ * declaring scope, except when the extends clause supplies a type argument. */
+function inheritedProperty(
+  base: DeclaredSignature,
+  property: IndexProperty | undefined,
+  derived: DeclaredSignature,
+  direct: boolean,
+) {
+  const selected = property ? property.value : (base.numericValue ?? base.value);
+  const parameter =
+    base.def.typeParameters?.findIndex((p) => canonicalTypeScriptName(p.name) === selected) ?? -1;
+  if (parameter < 0) return base;
+  if (!direct || !derived.base) return;
+  const value = typeApplicationArguments(derived.base)?.[parameter];
+  if (!value) return;
+  if (!property) return { ...derived, numericValue: value };
+  return { ...derived, namedProperties: [{ name: property.name, value }] };
+}
+
+function indexDomains(base?: DeclaredSignature) {
+  if (!base) return 0;
+  return (
+    Number(!!base.key) +
+    Number(!!base.numericValue) +
+    Number(!!base.staticIndex?.number) +
+    Number(!!base.staticIndex?.string)
+  );
+}
+
+function classProperty(
+  signature: DeclaredSignature | undefined,
+  token: string | undefined,
+  staticSide: boolean,
+) {
+  if (!token) return;
+  if (staticSide) return signature?.staticIndex?.properties?.[token] !== undefined;
+  return signature?.namedProperties?.find((p) => propertyToken(p.name) === token);
+}
+
+// An untyped field can hide a wildcard even when it has no index fact.
+// A single known field on the opposite side cannot hide it.
+function classHidesIndex(
+  id: SymbolDefinition['nodeId'],
+  base: DeclaredSignature | undefined,
+  token: string | undefined,
+  staticSide: boolean,
+  indexes: ScopeResolutionIndexes,
+) {
+  const members = classMemberBindings(id, indexes, indexDomains(base));
+  if (!members) return true;
+  if (!token) return false;
+  let name: string | undefined;
+  if (token.startsWith('p:')) name = token.slice(2);
+  else
+    for (const key of members.keys())
+      if (propertyToken(key) === token) {
+        name = key;
+        break;
+      }
+  const hit = name !== undefined && members.get(name);
+  return hit && (hit.length > 1 || !classProperty(base, token, !staticSide));
+}
+
+// Instance number indexes are more specific than a string index on the
+// derived class. An exact property anywhere in the chain still wins.
+function inheritedClassIndex(
+  signature: DeclaredSignature,
+  token: string | undefined,
+  indexes: ScopeResolutionIndexes,
+  staticSide: boolean,
+  narrow: boolean,
+) {
+  const chain = indexes.methodDispatch.mroFor(signature.def.nodeId);
+  if (!chain.length || chain.length > MAX_CHAIN_DEPTH) return;
+  const signatures = signaturesByTree.get(indexes.scopeTree);
+  if (chain.some((id) => signatures?.merged.has(id))) return;
+  let numeric: DeclaredSignature | undefined;
+  for (const id of chain) {
+    const base = signatures?.byId.get(id);
+    const property = classProperty(base, token, staticSide);
+    if (base && property)
+      return property === true
+        ? base
+        : inheritedProperty(base, property, signature, id === chain[0]);
+    if (classHidesIndex(id, base, token, staticSide, indexes)) return;
+    if (narrow && !numeric && (base?.key === 'number' || base?.numericValue)) numeric = base;
+  }
+  return numeric
+    ? inheritedProperty(numeric, undefined, signature, numeric.def.nodeId === chain[0])
+    : signature;
+}
+
+function classIndexAt(
+  signature: DeclaredSignature | undefined,
+  token: string | undefined,
+  indexes: ScopeResolutionIndexes,
+  staticSide: boolean,
+  numeric: boolean,
+): DeclaredSignature | undefined {
+  if (!signature?.base) return signature;
+  if (signature.base === 'Array')
+    return signatureBase(signature, indexes) === null
+      ? explicitClassProperties(signature)
+      : signature;
+  const exact = token && /^[ph]:/u.test(token) ? token : undefined;
+  const narrow = !staticSide && numeric && signature.key === 'string' && !signature.numericValue;
+  if (!exact && !narrow) return signature;
+  if (classProperty(signature, exact, staticSide)) return signature;
+  return inheritedClassIndex(signature, exact, indexes, staticSide, narrow);
+}
+
 export function boundStaticIndex(
   name: string,
   token: string,
   { scope, indexes, position }: DeclarationContext,
+  prototype = false,
+  numeric = false,
 ) {
-  const signatures = signaturesByTree.get(indexes.scopeTree);
+  const signatures = signaturesByTree.get(indexes.scopeTree)?.byId;
   if (!signatures?.size) return;
   const claim = lookupNameClaim(scope, name, indexes, { purpose: 'value', position });
   if (claim.status === 'blocked') return;
@@ -661,9 +802,7 @@ export function boundStaticIndex(
   const family = namespaceFamilyOwner(bindings, indexes);
   const owner = family ?? claimedClassValue(claim, name, indexes);
   if (owner?.type !== 'Class') return;
-  const entry = signatures.get(owner.nodeId);
-  const signature =
-    entry?.base && signatureBase(entry, indexes) === null ? explicitClassProperties(entry) : entry;
+  const signature = classIndexAt(signatures.get(owner.nodeId), token, indexes, !prototype, numeric);
   if (!signature) return;
   if (!family) return { signature };
   // A namespace export can refine the class's index. A hashed spelling
@@ -673,23 +812,44 @@ export function boundStaticIndex(
   if (member !== null) return { signature, member };
 }
 
+// Constructor metadata alone says nothing about an instance subscript.
+// A class without a proven index blocks the shared generic fallback.
+function instanceClassIndex(
+  signature: DeclaredSignature | undefined,
+  token: string | undefined,
+  indexes: ScopeResolutionIndexes,
+  numeric: boolean,
+) {
+  if (
+    !signature ||
+    (signature.staticIndex && !signature.base && !signature.key && !signature.namedProperties)
+  )
+    return;
+  return classIndexAt(signature, token, indexes, false, numeric);
+}
+
 export function boundIndexSignature(
   name: string,
   context: DeclarationContext,
-): DeclaredSignature | undefined {
-  const signatures = signaturesByTree.get(context.indexes.scopeTree);
-  if (!signatures?.size) return;
+  token?: string,
+  numeric = false,
+  genericFallback = false,
+): DeclaredSignature | null | undefined {
+  const signatures = signaturesByTree.get(context.indexes.scopeTree)?.byId;
+  // An unrelated indexed file must not decide whether this class can
+  // block fallback to the first argument of a generic spelling.
+  if (!signatures?.size && !genericFallback) return;
+  const absentClassIndex = genericFallback ? null : undefined;
   let declaration = uniqueDeclaration(name, context);
   const seen = new Set<string>();
   while (declaration && !seen.has(declaration.nodeId)) {
     seen.add(declaration.nodeId);
-    const signature = signatures.get(declaration.nodeId);
-    // Constructor metadata says nothing about whether an instance accepts
-    // this key. Keep it out of the instance validation pass for class aliases.
-    if (!signature || (signature.staticIndex && !signature.key && !signature.namedProperties))
-      return;
+    const signature = signatures?.get(declaration.nodeId);
+    if (declaration.type === 'Class')
+      return instanceClassIndex(signature, token, context.indexes, numeric) ?? absentClassIndex;
+    if (!signature) return;
     const extended = signatureBase(signature, context.indexes);
-    if (extended === null) return explicitClassProperties(signature);
+    if (extended === null) return;
     if (!extended) return signature;
     const base = uniqueDeclaration(extended, {
       ...context,

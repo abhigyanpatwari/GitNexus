@@ -32,6 +32,8 @@ export function main() { direct(fire); wrapped(other); items(); }`,
         `${invoke} -> ${entry}:fire`,
         `${grouped} -> ${entry}:other`,
         `Function:local.${ext}:run -> Function:local.${ext}:ordinary`,
+        // The file calls this function. Its numeric result is the default export.
+        `File:computed.${ext} -> Function:computed.${ext}:fn@0:16`,
       ],
       ({ graph }) => {
         assert.equal(graph.getNode(grouped)?.properties.startColumn, 17);

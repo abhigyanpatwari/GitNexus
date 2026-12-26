@@ -61,6 +61,7 @@ import { rejectInstanceFieldInvocation, resolveLiteralReceiverMember } from './r
 import { suppressDestructuredReceiver } from './destructured-receiver.js';
 import {
   populateTsRangeBindings,
+  tsDeclaredReceiverType,
   tsIterationAssignment,
   resolveIterationResult,
 } from './range-bindings.js';
@@ -79,12 +80,9 @@ import {
   createCommonJsReceiverNamespaceResolver,
   isCommonJsExportAssignment,
 } from './cjs-export-receiver.js';
-import { loadTsconfigIndex, type TsconfigIndex } from './tsconfig.js';
-import {
-  loadNodeWorkspacePackages,
-  type NodeWorkspacePackages,
-  type WorkspacePackageOptions,
-} from './workspace-packages.js';
+import { loadJsResolutionConfig } from './resolution-config-files.js';
+import type { TsconfigIndex } from './tsconfig.js';
+import type { NodeWorkspacePackages, WorkspacePackageOptions } from './workspace-packages.js';
 import { tsElementType, validateTsIndexElement } from './index-operand.js';
 import {
   isAwaitedAssignment,
@@ -134,8 +132,7 @@ const TYPESCRIPT_TYPE_ONLY_BINDING_TYPES = new Set<NodeLabel>([
 
 async function loadResolutionConfig(repoPath: string, options?: WorkspacePackageOptions) {
   return {
-    tsconfigs: await loadTsconfigIndex(repoPath),
-    nodeWorkspacePackages: await loadNodeWorkspacePackages(repoPath, options),
+    ...(await loadJsResolutionConfig(repoPath, options)),
     nuxtAutoImports: await loadNuxtAutoImports(repoPath),
   };
 }
@@ -174,6 +171,7 @@ const typescriptScopeResolver: ScopeResolver = {
   resolveConstructorCall: resolveTsConstructorCall,
   isBareClassReceiverCandidate: isQualifiedClassReceiverCandidate,
   resolveQualifiedConstructor: resolveTsQualifiedConstructor,
+  declaredReceiverType: tsDeclaredReceiverType,
   createGlobalReceiverLookup,
   selectReceiverTypeOwner(...args) {
     if (args[0].source === 'constructor-inferred') {

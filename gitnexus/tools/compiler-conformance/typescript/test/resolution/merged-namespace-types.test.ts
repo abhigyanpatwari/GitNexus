@@ -196,3 +196,31 @@ export function read(value: Box.Item) { return value.size; }`,
     },
   );
 });
+
+test('a named namespace cannot displace an import outside its own scope', async () => {
+  await assertCachedCalls(
+    {
+      'lib.ts': `export function select() { return 'external'; }
+export class Service { run() { return 'real'; } }`,
+      'check.ts': `import { select, Service } from './lib';
+export namespace nested {
+  export function select() { return 'inside'; }
+  export function inner() { select(); }
+  export class Service { run() { return 'other'; } }
+  export function consume(item: Service) { item.run(); }
+}
+export function outer() { select(); }
+export function via() { nested.select(); }
+export function read(item: Service) { item.run(); }
+export function explicit(item: nested.Service) { item.run(); }`,
+    },
+    [
+      'Function:check.ts:nested.inner -> Function:check.ts:nested.select',
+      'Function:check.ts:nested.consume -> Method:check.ts:nested.Service.run#0',
+      'Function:check.ts:outer -> Function:lib.ts:select',
+      'Function:check.ts:via -> Function:check.ts:nested.select',
+      'Function:check.ts:read -> Method:lib.ts:Service.run#0',
+      'Function:check.ts:explicit -> Method:check.ts:nested.Service.run#0',
+    ],
+  );
+});

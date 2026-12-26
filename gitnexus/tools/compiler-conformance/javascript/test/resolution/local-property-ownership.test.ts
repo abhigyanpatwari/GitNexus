@@ -3,11 +3,12 @@ import { it } from 'node:test';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 
 for (const file of ['local.js', 'local.ts']) {
+  const fn = (name: string) => 'Function:' + file + ':' + name;
+  const call = (from: string, to: string) => fn(from) + ' -> ' + fn(to);
+
   it(
     'keeps the exact owner of same-key properties on nonescaping const literals in ' + file,
     async () => {
-      const fn = (name: string) => 'Function:' + file + ':' + name;
-      const call = (from: string, to: string) => fn(from) + ' -> ' + fn(to);
       const property = (from: string, key: string) => fn(from) + ' -> Property:' + file + ':' + key;
 
       await assertCachedCalls(
@@ -51,8 +52,6 @@ export function byPair() { alternate.handle(); }`,
     const typed = file.endsWith('.ts');
     const receiver = typed ? ': { cb: () => void }' : '';
     const replaceable = typed ? ': { run?: () => void }' : '';
-    const fn = (name: string) => 'Function:' + file + ':' + name;
-    const call = (from: string, to: string) => fn(from) + ' -> ' + fn(to);
 
     await assertCachedCalls(
       {
@@ -116,6 +115,151 @@ export function consume() { const obj = supply(); obj.invoke(); }`,
             target('first', '10:4:10:12'),
           ].sort(),
         );
+      },
+    );
+  });
+
+  it('keeps unreferenced setters from publishing writes in ' + file, async () => {
+    const receiver = file.endsWith('.ts') ? ': {cb?:()=>void}' : '';
+    const callback = file.endsWith('.ts') ? ':()=>void' : '';
+    const parameter = file.endsWith('.ts') ? 'parameter.ts' : 'parameter.js';
+    await assertCachedCalls(
+      {
+        [file]: `function first() {}
+function next() {}
+export function uncalled() {
+  const obj${receiver} = {};
+  { const guard = 1; const set = () => { (obj).cb = next; }; }
+  obj.cb?.();
+}
+export function original() {
+  const obj = {cb:first};
+  const set = () => { obj.cb = next; };
+  obj.cb();
+}
+export function invoked() {
+  const obj${receiver} = {};
+  const set = () => { obj.cb = next; };
+  set();
+  obj.cb?.();
+}
+export function shadow() {
+  const obj${receiver} = {};
+  const set = () => { obj.cb = next; };
+  { const set = () => {}; set(); }
+  obj.cb?.();
+}
+function invoke(fn${callback}) { fn(); }
+export function passed() {
+  const obj${receiver} = {};
+  const set = () => { obj.cb = next; };
+  invoke(set);
+  obj.cb?.();
+}
+export function earlier() {
+  const obj${receiver} = {};
+  function call() { set(); }
+  const set = () => { obj.cb = next; };
+  call();
+  obj.cb?.();
+}
+export function inner() {
+  const obj${receiver} = {};
+  const set = () => { obj.cb = next; obj.cb(); };
+}`,
+        [parameter]: `function only() {}
+export function unused(obj${receiver}) {
+  const set = () => { obj.cb = only; };
+  obj.cb?.();
+}`,
+      },
+      [
+        call('original', 'first'),
+        call('invoked', 'invoked.set@14:2'),
+        call('invoked', 'next'),
+        call('shadow', 'shadow.set@21:4'),
+        call('passed', 'invoke'),
+        call('invoke', 'passed.set@27:2'),
+        call('passed', 'next'),
+        call('earlier', 'earlier.call@33:2'),
+        call('earlier.call@33:2', 'earlier.set@34:2'),
+        call('earlier', 'next'),
+        call('inner.set@40:2', 'next'),
+      ],
+      ({ graph }) => {
+        const uses = Array.from(graph.iterRelationshipsByType('USES'), (edge) => edge.id);
+        assert.ok(
+          uses.includes(
+            'rel:USES:Function:' +
+              parameter +
+              ':unused.set@2:2->Function:' +
+              parameter +
+              ':only:3:31:3:35',
+          ),
+        );
+        assert.ok(
+          uses.includes('rel:USES:' + fn('uncalled.set@4:21') + '->' + fn('next') + ':5:52:5:56'),
+        );
+      },
+    );
+  });
+
+  it('activates a replacement literal after its last initializer in ' + file, async () => {
+    const typed = file.endsWith('.ts');
+    const optional = typed ? ': { cb?: () => number }' : '';
+    const added = typed ? ': { run?: () => number }' : '';
+    const other = typed ? ': { cb: () => number }' : '';
+    await assertCachedCalls(
+      {
+        [file]: `function first() { return 1; }
+function next() { return 2; }
+function decoy() { return 3; }
+export const exposed = { run: decoy };
+export function replace() {
+  let obj = { cb: first, done: 0 };
+  obj = { cb: next, done: obj.cb() };
+  obj.cb();
+}
+export function stale() {
+  let obj${optional} = { cb: first };
+  obj = {};
+  obj.cb?.();
+}
+export function fresh() {
+  let obj${added} = {};
+  obj = { run: first };
+  obj.run?.();
+}
+export function repeated() {
+  let obj = { cb: first };
+  { const guard = 1; obj = { cb: next }; }
+  obj.cb();
+  obj = { cb: first };
+  obj.cb();
+}
+function supply() { let obj = { invoke: first }; return obj; }
+export function consume() { const obj = supply(); obj.invoke(); }`,
+        [typed ? 'other.ts' : 'other.js']: `export function outside(obj${other}) { obj.cb(); }`,
+      },
+      [
+        call('replace', 'first'),
+        call('replace', 'next'),
+        call('fresh', 'first'),
+        call('repeated', 'next'),
+        call('repeated', 'first'),
+        call('consume', 'supply'),
+        call('consume', 'first'),
+      ],
+      ({ graph }) => {
+        const ids = new Set(Array.from(graph.iterRelationshipsByType('CALLS'), (edge) => edge.id));
+        const check = (from: string, to: string, range: string) =>
+          assert.ok(ids.has('rel:CALLS:' + fn(from) + '->' + fn(to) + ':' + range));
+        check('replace', 'first', '7:26:7:34');
+        check('replace', 'next', '8:2:8:10');
+        check('repeated', 'next', '23:2:23:10');
+        check('repeated', 'first', '25:2:25:10');
+        const uses = Array.from(graph.iterRelationshipsByType('USES'), (edge) => edge.id);
+        assert.ok(uses.includes('rel:USES:' + fn('replace') + '->' + fn('next') + ':7:14:7:18'));
       },
     );
   });

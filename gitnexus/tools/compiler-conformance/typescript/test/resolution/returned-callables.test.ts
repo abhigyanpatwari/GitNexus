@@ -61,6 +61,52 @@ export function generator() { return (function* choose(){ yield goal(); })(); }`
     },
   );
 
+  test(
+    'follows a sole anonymous argument through an immediate parameter call in ' + ext,
+    async () => {
+      const app = 'app.' + ext;
+      const local = 'Function:' + app + ':';
+      const empty = ext === 'ts' ? '([] as const)' : '/** @type {const} */([])';
+      await assertCachedCalls(
+        {
+          [app]: `function goal() { return 1; }
+function alternate() { return 2; }
+function cb() { return 3; }
+export function direct() { ((cb) => cb())(() => goal()); }
+export function delegated() { return (function (cb) { return cb(); })(function () { return goal(); }); }
+export function twins() { return (cb => cb())(() => 1) + ((cb) => cb?.())(() => 2); }
+export function ordinary(fn) { return fn(() => 1); }
+export function conditional(flag) { return ((cb) => cb())(flag ? () => 1 : () => 2); }
+export function swapped() { return ((cb) => { cb = alternate; return cb(); })(() => 1 + 2); }
+export function spread() { return ((a, cb) => cb())(...${empty}, () => 1, () => 2); }
+export function dynamic() { return ((cb) => { eval('cb = alternate'); return cb(); })(() => 1); }
+export function other() { return cb(); }
+function fn_3_42() { return 4; }
+export function decoy() { return fn_3_42(); }`,
+        },
+        [
+          local + 'direct -> ' + local + 'direct.fn@3:28',
+          local + 'direct.fn@3:28 -> ' + local + 'direct.fn@3:42',
+          local + 'direct.fn@3:42 -> ' + local + 'goal',
+          local + 'delegated -> ' + local + 'delegated.fn@4:38',
+          local + 'delegated.fn@4:38 -> ' + local + 'delegated.fn@4:70',
+          local + 'delegated.fn@4:70 -> ' + local + 'goal',
+          local + 'twins -> ' + local + 'twins.fn@5:34',
+          local + 'twins.fn@5:34 -> ' + local + 'twins.fn@5:46',
+          local + 'twins -> ' + local + 'twins.fn@5:58',
+          local + 'twins.fn@5:58 -> ' + local + 'twins.fn@5:74',
+          local + 'conditional -> ' + local + 'conditional.fn@7:44',
+          local + 'swapped -> ' + local + 'swapped.fn@8:36',
+          local + 'swapped.fn@8:36 -> ' + local + 'alternate',
+          local + 'spread -> ' + local + 'spread.fn@9:35',
+          local + 'dynamic -> ' + local + 'dynamic.fn@10:36',
+          local + 'other -> ' + local + 'cb',
+          local + 'decoy -> ' + local + 'fn_3_42',
+        ],
+      );
+    },
+  );
+
   test('directly invoked factory results survive replay in ' + ext, async () => {
     const app = 'app.' + ext;
     const factory = 'factory.' + ext;
@@ -222,6 +268,7 @@ export function outer() { return one(); }`,
         local + 'replaced' + alternate,
         local + 'blocked' + create,
         local + 'blocked -> ' + local + 'blocked.fn@23:57',
+        local + 'blocked.fn@23:57 -> ' + local + 'blocked.fn@23:73',
         local + 'mutable' + create,
         local + 'mutable' + alternate,
         local + 'inspect' + create,
@@ -230,8 +277,9 @@ export function outer() { return one(); }`,
       ({ graph }) => {
         // The immediate call targets the arrow. Its parameter hides the saved result.
         const caller = local + 'blocked';
-        const site = 'rel:CALLS:' + caller + '->' + caller + '.fn@23:57:24:56:24:81';
-        assert.ok([...graph.iterRelationshipsByType('CALLS')].some((edge) => edge.id === site));
+        const calls = new Set([...graph.iterRelationshipsByType('CALLS')].map((edge) => edge.id));
+        assert.ok(calls.has(`rel:CALLS:${caller}->${caller}.fn@23:57:24:56:24:81`));
+        assert.ok(calls.has(`rel:CALLS:${caller}.fn@23:57->${caller}.fn@23:73:24:66:24:71`));
       },
     );
   });

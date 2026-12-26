@@ -8,6 +8,7 @@ import {
   isReturnStatement,
 } from 'typescript/unstable/ast';
 import { API } from 'typescript/unstable/sync';
+import { assertCachedCalls } from '../../../support/cached-calls.js';
 import { compareCodeUnits } from '../../../../../dist/lib/utils.js';
 import { TransitionalScopeTree } from '../../../../../dist/storage/scope-index-store.js';
 import {
@@ -89,6 +90,229 @@ export function viaForEach() { forEach.foo(); }
       'inline->userGet',
       'inline->userKeys',
     ]);
+  });
+});
+
+describe('standard collection receivers', () => {
+  it('keeps local types, overrides and returned user values separate from the collection', async () => {
+    const source = `
+function add(value: string) { return value; }
+function at(index: number) { return index; }
+function get(key: string) { return key; }
+export const handlers = { add, at, get };
+export function typed(values: Set<string>) { values.add('one').add('two'); }
+export function alias(values: Set<string>) { const ref = values; ref.add('x'); }
+export function optional(values?: Set<string> | null) { values?.add('x'); }
+export function pair(items: Map<string, number>) { items.get('x'); }
+export function local() { const items: Set<string> = new Set(); items.add('x'); }
+export function list(items: string[]) { items.at(0); }
+export function applied(items: Array<string>) { items.at(0); }
+export function nested(items: Set<string>[]) { items[0].add('x'); }
+export function byIndex(items: Array<Set<string>>) { items[0].add('x'); }
+export function readOnly(items: ReadonlyArray<string>) { items.at(0); }
+export function readMap(items: ReadonlyMap<string, number>) { items.get('x'); }
+export function lookup(items: Map<string, Set<string>>) { items.get('p')?.add('x'); }
+export function readLookup(items: ReadonlyMap<string, Set<string>>) { items.get('p')?.add('x'); }
+export function qualified(items: globalThis.Set<string>) { items.add('x'); }
+export function arrays<Array>(items: string[]) { items.at(0); }
+export function arrayShadow() {
+  type Array<T> = { at: typeof at };
+  const items: Array<string> = handlers;
+  const standard: string[] = ['a'];
+  items.at(0);
+  standard.at(0);
+}
+export function returned(items: Map<string, typeof handlers>) { items.get('p')?.add('x'); }
+export function generic<Set extends typeof handlers>(items: Set) { items.add('x'); }
+export function valueShadow(items: Set<string>) { const Set = handlers; items.add('x'); }
+export function shadowed() {
+  type Set<T> = { add: typeof add };
+  const items: Set<string> = handlers;
+  items.add('x');
+}
+function custom(this: Set<string>, value: string) { return this; }
+export function override(items: Set<string>) { items.add = custom; items.add('x'); }`;
+    await assertCachedCalls(
+      { 'app.ts': source },
+      ['generic', 'returned', 'shadowed']
+        .map((caller) => `Function:app.ts:${caller} -> Function:app.ts:add`)
+        .concat(
+          'Function:app.ts:arrayShadow -> Function:app.ts:at',
+          'Function:app.ts:override -> Function:app.ts:custom',
+        ),
+    );
+  });
+
+  it('resolves collection aliases and type arguments at their declaring sites', async () => {
+    await assertCachedCalls(
+      {
+        'lib.ts': `
+export function add(value: string) { return value; }
+export function get(key: string) { return key; }
+export function at(index: number) { return index; }
+export const handlers = { add, at, get };
+export type Values<T> = Set<T>;
+export type Words = Values<string>;
+export type Table<K, V> = Map<K, V>;
+export type Buckets = ReadonlyMap<string, Set<string>>;
+export type List<T> = T[];
+export type NamedList = readonly string[];
+export type NamedTuple = readonly [string];
+export type User = typeof handlers;
+export namespace local {
+  export type Set<T> = typeof handlers;
+  export type User = Set<string>;
+}`,
+        'check.ts': `
+import type { Values, Words, Table, Buckets, List, NamedList, NamedTuple, User, local } from './lib';
+import { handlers } from './lib';
+type Set<T> = typeof handlers;
+type UserSet = Set<string>;
+export function standard(items: Values<string>) { items.add('x'); }
+export function indirect(items: Words) { items.add('x').add('y'); }
+export function map(items: Table<string, number>) { items.get('x'); }
+export function lookup(items: Buckets) { items.get('x')?.add('x'); }
+export function list(items: List<number>) { items.at(0); }
+export function named(items: NamedList) { items.at(0); }
+export function tuple(items: NamedTuple) { items.at(0); }
+export function pair(items: readonly [string, string]) { items.at(0); }
+export function user(items: User) { items.add('x'); }
+export function shadowed(items: UserSet) { items.add('x'); }
+export function imported(items: local.User) { items.add('x'); }
+export function fromTable(items: Table<string, Set<string>>) { items.get('x')?.add('x'); }`,
+      },
+      ['user', 'shadowed', 'imported', 'fromTable'].map(
+        (caller) => `Function:check.ts:${caller} -> Function:lib.ts:add`,
+      ),
+    );
+  });
+
+  it('preserves caller types through identity and nullable aliases', async () => {
+    await assertCachedCalls(
+      {
+        'lib.ts': `export function add(value: string) { return value; }
+export const handlers = { add };
+export type Id<T> = T;
+export type Optional = Set<string> | null;
+export type OptionalUser = typeof handlers | undefined;
+export type Maybe<T> = T | null;
+export type Shadow<Set> = Set;`,
+        'check.ts': `import { handlers, type Id, type Optional, type OptionalUser, type Maybe, type Shadow } from './lib';
+type Set<T> = typeof handlers;
+export function actual(value: Id<globalThis.Set<string>>) { value.add('x'); }
+export function nullable(value: Optional) { value?.add('x'); }
+export function lifted(value: Maybe<globalThis.Set<string>>) { value?.add('x'); }
+export function generic(value: Shadow<globalThis.Set<string>>) { value.add('x'); }
+export function local(value: Id<Set<string>>) { value.add('x'); }
+export function user(value: OptionalUser) { value?.add('x'); }
+export function localMaybe(value: Maybe<Set<string>>) { value?.add('x'); }
+export function localShadow(value: Shadow<Set<string>>) { value.add('x'); }`,
+      },
+      ['local', 'user', 'localMaybe', 'localShadow'].map(
+        (caller) => `Function:check.ts:${caller} -> Function:lib.ts:add`,
+      ),
+    );
+  });
+
+  it('rejects a generic registration for mixed receivers but keeps explicit writes and shadows', async () => {
+    await assertCachedCalls(
+      {
+        'lib.ts': `export function add(value:string) { return value; }
+export const handlers = { add };
+export type Mixed = Set<string> | typeof handlers;
+export type WithNull = Set<string> | typeof handlers | null;`,
+        'check.ts': `import { handlers, type Mixed, type WithNull } from './lib';
+type Set<T> = typeof handlers;
+export function direct(item: globalThis.Set<string>|typeof handlers) { item.add('x'); }
+export function imported(item: Mixed) { item.add('x'); }
+export function nullable(item: WithNull) { item?.add('x'); }
+export function through(items: Map<string, Mixed>) { items.get('x')?.add('x'); }
+export function map(items: Map<string, globalThis.Set<string> | typeof handlers>) { items.get('x')?.add('x'); }
+export function local(item: Set<string> | typeof handlers) { item.add('x'); }
+export function generic<Set extends typeof handlers>(item: Set | typeof handlers) { item.add('x'); }
+function custom(value: string) { return value; }
+export function override(item: Mixed) { item.add = custom; item.add('x'); }
+export function localAlias(item:Set<string>) { item.add('x'); }
+export function ifApp(item: Mixed) { if (!(item instanceof Set)) item.add('x'); }
+export function ifHost(item: Mixed) { if (item instanceof Set) item.add('x'); }
+export function guard(item: Mixed) { if(item instanceof Set) return; item.add('x'); }
+export function branch(item: Mixed) { if('has' in item) return; item.add('x'); }
+export function explicit(item: Mixed) { if (!(item instanceof globalThis.Set)) item.add('x'); }
+export function ifDirect(item: globalThis.Set<string> | typeof handlers) { if (!(item instanceof Set)) item.add('x'); }
+export function missing(item: Mixed) { if ('missing' in item) return; item.add('x'); }
+export function fake(item: Mixed) { const Set = class Other {}; if (item instanceof Set) return; item.add('x'); }
+export function directBranch(item: globalThis.Set<string> | typeof handlers) { if('has' in item) return; item.add('x'); }
+export function inside(item: Mixed) { if (item instanceof globalThis.Set) item.add('x'); }
+export function sameKey(item: Mixed) { if ('add' in item) item.add('x'); }
+export function changed(item: Mixed, replacement: Mixed) { if (item instanceof Set) return; item = replacement; item.add('x'); }
+export function nested(item: Mixed, other: Mixed) { if (item instanceof Set) return; { const item = other; item.add('x'); } }
+export function fakeGlobal(item: Mixed) { const globalThis = { Set: class Other {} }; if(item instanceof globalThis.Set) return; item.add('x'); }
+export function otherArgument(item: Mixed, second: Mixed) { if(item instanceof Set) return; second.add('x'); }`,
+      },
+      [
+        'local',
+        'generic',
+        'localAlias',
+        'ifApp',
+        'guard',
+        'branch',
+        'explicit',
+        'ifDirect',
+        'directBranch',
+      ]
+        .map((caller) => `Function:check.ts:${caller} -> Function:lib.ts:add`)
+        .concat('Function:check.ts:override -> Function:check.ts:custom'),
+    );
+  });
+
+  it('requires a declared collection key before ruling out a receiver', async () => {
+    await assertCachedCalls(
+      {
+        'lib.ts': `export function add(value: string) { return value; }
+export function get(value: string) { return value; }
+export function has(value: string) { return !!value; }
+export const handlers = { add, get, has };
+export type Both = Set<string> | typeof handlers;
+export type Lookup = Map<string, string> | typeof handlers;
+export type Frozen = ReadonlySet<string> | typeof handlers;`,
+        'check.ts': `import type { Both, Lookup, Frozen } from './lib';
+export function size(item: Both) { if ('size' in item) return; item.add('x'); }
+export function stable(item: Both) { if ('clear' in item) return; item.add('x'); }
+export function readonlySize(item: Frozen) { if ('size' in item) return; item.has('x'); }
+export function readonlyMutable(item: Frozen) { if ('clear' in item) return; item.has('x'); }
+export function recentSet(item: Both) { if ('union' in item) return; item.add('x'); }
+export function recentMap(item: Lookup) { if ('getOrInsert' in item) return; item.get('x'); }
+// The remaining branches have type never. No application call is possible.
+export function shared(item: Both) { if ('add' in item) return; item.add('x'); }
+export function ctor(item: Both) { if ('constructor' in item) return; item.add('x'); }`,
+      },
+      [
+        'Function:check.ts:size -> Function:lib.ts:add',
+        'Function:check.ts:stable -> Function:lib.ts:add',
+        'Function:check.ts:readonlySize -> Function:lib.ts:has',
+      ],
+    );
+  });
+
+  it('uses JSDoc collection annotations without suppressing an application object', async () => {
+    await assertCachedCalls(
+      {
+        'app.js': `
+function add(value) { return value; }
+function get(key) { return key; }
+function at(index) { return index; }
+export const events = { add, get, at };
+/** @param {Set<string>} items */
+export function docs(items) { return items.add('x'); }
+/** @param {Map<string, number>} items */
+export function keys(items) { return items.get('x'); }
+/** @param {string[]} items */
+export function list(items) { return items.at(0); }
+/** @param {typeof events} items */
+export function user(items) { return items.add('x'); }`,
+      },
+      ['Function:app.js:user -> Function:app.js:add'],
+    );
   });
 });
 

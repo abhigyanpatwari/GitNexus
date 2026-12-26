@@ -23,7 +23,7 @@ import { sourceRangeKey, syntheticCapture, type SyntaxNode } from '../../utils/a
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import { immutableAliasTarget } from './callable-aliases.js';
 
-import { immediateInvocation } from './unbound-callables.js';
+import { immediateArgumentInvocation, immediateInvocation } from './unbound-callables.js';
 import { directFactoryReturn, factoryResultUse } from './default-factory.js';
 
 import { declarationScope } from './module-kind.js';
@@ -35,8 +35,8 @@ export interface ReturnedCallables {
   /** Module-body calls by property range, including wrapped callees.
    * A null value withholds dispatch when the property had no proven callable. */
   commonJsCalls?: Record<string, { key: string; range: Range; local?: string } | null>;
-  /** Directly invoked expressions, keyed by the function's own source range. */
-  immediateCalls?: Record<string, Range>;
+  /** Literal calls by target range, retaining the caller for a forwarded argument. */
+  immediateCalls?: Record<string, Range | { caller: Range; invocation: Range }>;
   /** Returned expression to its immutable factory. */
   factories?: Record<string, string>;
   /** Inner call to the full invocation or the name range of an immutable result. */
@@ -48,14 +48,14 @@ export interface ReturnedCallables {
 }
 
 export function captureFactoryReturn(facts: ReturnedCallables, value: SyntaxNode, at: Range) {
-  const invocation = immediateInvocation(value);
+  const callback = immediateArgumentInvocation(value);
+  const invocation = callback?.call ?? immediateInvocation(value);
   if (invocation) {
+    const range = syntheticCapture('@reference.call.free', invocation, '').range;
     facts.immediateCalls ??= {};
-    facts.immediateCalls[sourceRangeKey(at)] = syntheticCapture(
-      '@reference.call.free',
-      invocation,
-      '',
-    ).range;
+    facts.immediateCalls[sourceRangeKey(at)] = callback
+      ? { caller: syntheticCapture('@scope.function', callback.owner, '').range, invocation: range }
+      : range;
     return;
   }
   const parent = value.parent;
@@ -398,17 +398,24 @@ function* commonJsDeclarationWrites(file: ParsedFile, indexes: ScopeResolutionIn
   }
 }
 
-/** The function expression owns its body. Its parent evaluates the invocation. */
+/** The parent evaluates the direct call. An invoked argument belongs to the forwarding function instead. */
 function* immediateCalls(file: ParsedFile, indexes: ScopeResolutionIndexes) {
   const calls = declarationScope(file.captureSideChannel)?.returnedCallables?.immediateCalls;
   if (!calls) return;
   for (const target of file.localDefs) {
     if (target.type !== 'Function' || !target.declarationRange) continue;
     const range = target.declarationRange;
-    const atRange = calls[sourceRangeKey(range)];
-    if (!atRange) continue;
-    const id = makeScopeId({ kind: 'Function', filePath: file.filePath, range });
-    const inScope = indexes.scopeTree.getScope(id)?.parent;
+    const call = calls[sourceRangeKey(range)];
+    if (!call) continue;
+    const forwarded = 'caller' in call;
+    const atRange = forwarded ? call.invocation : call;
+    const id = makeScopeId({
+      kind: 'Function',
+      filePath: file.filePath,
+      range: forwarded ? call.caller : range,
+    });
+    const scope = indexes.scopeTree.getScope(id);
+    const inScope = forwarded ? scope?.id : scope?.parent;
     if (inScope) yield { target, site: { inScope, atRange, kind: 'call' } };
   }
 }

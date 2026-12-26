@@ -8,6 +8,11 @@ import { assertCachedCalls } from '../../../support/cached-calls.js';
 import { loadParseCache, saveParseCache } from '../../../../../dist/storage/parse-cache.js';
 import { compareProject } from '../../check.mjs';
 import { createParserForLanguage } from '../../../../../dist/core/tree-sitter/parser-loader.js';
+import { emitJsScopeCaptures } from '../../../../../dist/core/ingestion/languages/javascript/captures.js';
+import {
+  collectCommonJsModuleKind,
+  declarationScope,
+} from '../../../../../dist/core/ingestion/languages/typescript/module-kind.js';
 import { typescriptProvider } from '../../../../../dist/core/ingestion/languages/typescript.js';
 import { emitTsScopeCaptures } from '../../../../../dist/core/ingestion/languages/typescript/captures.js';
 import {
@@ -867,5 +872,178 @@ for (const file of ['types.ts', 'types.tsx']) {
       const raw = parser.parse(invalid);
       assert.ok((typescriptProvider.recoverParseTree?.(raw, invalid) ?? raw).rootNode.hasError);
     }
+  });
+}
+
+test('inline imports separate CommonJS object values from exported types', async () => {
+  // TS2694 applies to each object property, including the one re-exported as Public.
+  const item = 'class Item { x = 1; run() {} }';
+  await assertCachedCalls(
+    {
+      'literal.js': item + '\nmodule.exports = { Item };',
+      'runtime.js': `const { Item } = require('./literal.js');
+function use() { const v = new Item(); v.run(); return v.x; }`,
+      'named.js': item + '\nmodule.exports = { Item: Item };',
+      'nested.js': 'module.exports = { Item: ' + item + ' };',
+      'barrel.ts': "export { Item as Public } from './literal.js';",
+      'direct.js': item + '\nmodule.exports.Item = Item;',
+      'app.ts': `type Alias = import('./barrel.js').Public;
+function check(a: import('./literal.js').Item, b: import('./named.js').Item,
+               c: import('./nested.js').Item, d: Alias, p: import('./direct.js').Item) {
+  a.run(); b.run(); c.run(); d.run(); p.run();
+  return a.x + b.x + c.x + d.x + p.x;
+}`,
+    },
+    [
+      'Function:app.ts:check -> Method:direct.js:Item.run#0',
+      'Function:runtime.js:use -> Class:literal.js:Item',
+      'Function:runtime.js:use -> Method:literal.js:Item.run#0',
+    ],
+    ({ graph }) => {
+      assert.deepEqual(
+        Array.from(graph.iterRelationshipsByType('ACCESSES'), (edge) => [
+          edge.sourceId,
+          edge.targetId,
+        ]).sort(),
+        [
+          ['File:direct.js', 'Class:direct.js:Item'],
+          ['Function:app.ts:check', 'Property:direct.js:Item.x'],
+          ['Function:runtime.js:use', 'Property:literal.js:Item.x'],
+        ],
+      );
+    },
+  );
+});
+
+test('private members of imported receivers require the declaring class scope', async () => {
+  await assertCachedCalls(
+    {
+      'other.ts': 'export class Box { #key = 2; #read() {} value = 3; read() {} }',
+      'app.ts': `type Other = import('./other.js').Box;
+export class Box {
+  #key = 1;
+  #read() {}
+  check(other: import('./other.js').Box, alias: Other, self: Box) {
+    other.#read(); alias.#read(); self.#read(); other.read();
+    return other.#key + alias.#key + self.#key + other.value;
+  }
+}`,
+    },
+    [
+      'Method:app.ts:Box.check#3 -> Method:app.ts:Box.#read#0',
+      'Method:app.ts:Box.check#3 -> Method:other.ts:Box.read#0',
+    ],
+    ({ graph }) => {
+      assert.deepEqual(
+        Array.from(graph.iterRelationshipsByType('ACCESSES'), (edge) => edge.targetId).sort(),
+        ['Property:app.ts:Box.#key', 'Property:other.ts:Box.value'],
+      );
+    },
+  );
+});
+
+test('derived private fields with the same spelling stay distinct across nested classes', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `export class Base {
+  #key = 1;
+  #read() {}
+  check(child: Child) {
+    child.#read();
+    class Other {
+      #key = 3;
+      #read() {}
+      check() { child.#read(); return child.#key; }
+    }
+    return child.#key;
+  }
+}
+class Child extends Base { #key = 2; #read() {} }`,
+    },
+    ['Method:app.ts:Base.check#1 -> Method:app.ts:Base.#read#0'],
+    ({ graph }) => {
+      assert.deepEqual(
+        Array.from(graph.iterRelationshipsByType('ACCESSES'), (edge) => [
+          edge.sourceId,
+          edge.targetId,
+        ]),
+        [['Method:app.ts:Base.check#1', 'Property:app.ts:Base.#key']],
+      );
+    },
+  );
+});
+
+test('only a whole CommonJS object assignment marks its named properties as values', () => {
+  for (const operator of ['=', '==', '===', '+=', '&&=', '||=', '??=']) {
+    const source = "require('first'); module.exports " + operator + ' { Item };';
+    emitJsScopeCaptures(source, 'probe.js');
+    const scope = declarationScope(collectCommonJsModuleKind('probe.js'));
+    assert.equal(!!scope?.commonJsObjectExport, operator === '=', operator);
+  }
+});
+
+test('a mixed CommonJS assignment keeps value and type publication separate through barrels', async () => {
+  const declarations = 'class Extra { run() {} } class Item {}\n';
+  await assertCachedCalls(
+    {
+      'replaced.js': declarations + 'module.exports = { Item }; module.exports.Extra = Extra;',
+      'direct.js': declarations + 'module.exports.group = { Item }; module.exports.Extra = Extra;',
+      'barrel.ts': `export { Extra as Invalid } from './replaced.js';
+export { Extra as Valid } from './direct.js';`,
+      'app.ts': `function direct(a: import('./replaced.js').Extra, b: import('./direct.js').Extra) {
+  a.run(); b.run();
+}
+function viaBarrel(a: import('./barrel.js').Invalid, b: import('./barrel.js').Valid) {
+  a.run(); b.run();
+}`,
+    },
+    [
+      'Function:app.ts:direct -> Method:direct.js:Extra.run#0',
+      'Function:app.ts:viaBarrel -> Method:direct.js:Extra.run#0',
+    ],
+    ({ graph }) => {
+      const dependencies = [...graph.iterRelationshipsByType('IMPORTS')].filter(
+        (edge) => edge.sourceId === 'File:app.ts',
+      );
+      assert.deepEqual(dependencies.map((edge) => edge.targetId).sort(), [
+        'File:barrel.ts',
+        'File:direct.js',
+        'File:replaced.js',
+      ]);
+      for (const edge of dependencies)
+        assert.equal(edge.reason, 'typescript-scope: import (type-only)');
+    },
+  );
+});
+
+for (const file of ['app.ts', 'app.js']) {
+  test('static private names and public string keys stay distinct in ' + file, async () => {
+    await assertCachedCalls(
+      {
+        [file]: `class Owner {
+  static #key = 1;
+  static #read() {}
+  static check() {
+    Owner.#read(); Other.#read(); Other['#read']();
+    return Owner.#key + Other.#key;
+  }
+}
+class Other {
+  static #key = 2;
+  static #read() {}
+  static ['#read']() {}
+}`,
+      },
+      [
+        `Method:${file}:Owner.check#0 -> Method:${file}:Owner.#read#0`,
+        `Method:${file}:Owner.check#0 -> Method:${file}:Other.["#read"]#0`,
+      ],
+      ({ graph }) => {
+        assert.deepEqual(
+          Array.from(graph.iterRelationshipsByType('ACCESSES'), (edge) => edge.targetId),
+          [`Property:${file}:Owner.#key`],
+        );
+      },
+    );
   });
 }

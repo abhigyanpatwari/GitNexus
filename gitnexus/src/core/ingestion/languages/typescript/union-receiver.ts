@@ -422,6 +422,49 @@ function guardsForSite(
   return guards;
 }
 
+// Use keys required by the base collection declarations. Newer Node
+// prototypes can expose methods missing from the project's TypeScript lib.
+const readSet = ['forEach', 'has', 'size'];
+const readMap = [...readSet, 'get'];
+const requiredCollectionKeys: ReadonlyMap<string, readonly string[]> = new Map([
+  ['Array', ['length']],
+  ['ReadonlyArray', ['length']],
+  ['Set', [...readSet, 'add', 'clear', 'delete']],
+  ['ReadonlySet', readSet],
+  ['WeakSet', ['add', 'delete', 'has']],
+  ['Map', [...readMap, 'clear', 'delete', 'set']],
+  ['ReadonlyMap', readMap],
+  ['WeakMap', ['delete', 'get', 'has', 'set']],
+]);
+
+/** Only the exact unshadowed constructor or a missing required key can
+ * remove the collection alternative at this use. */
+export function excludesCollectionHost(
+  site: ReferenceSite,
+  host: string,
+  indexes: ScopeResolutionIndexes,
+) {
+  const workspace = workspaces.get(indexes.scopeTree)?.files;
+  const guards = workspace && guardsForSite(site, indexes, undefined, workspace);
+  return guards?.some(({ test, negate }) => {
+    if (!negate) return false;
+    if (test.kind === 'presence') {
+      // A negative check for the called member also rules out the application call.
+      return test.key !== site.name && requiredCollectionKeys.get(host)?.includes(test.key);
+    }
+    if (test.kind !== 'instanceof') return false;
+    const { rawName, declaredAtScope, lookupPosition } = test.type;
+    if (rawName !== host && rawName !== 'globalThis.' + host) return false;
+    const name = rawName === host ? host : 'globalThis';
+    return (
+      lookupNameClaim(declaredAtScope, name, indexes, {
+        purpose: 'value',
+        position: lookupPosition,
+      }).status === 'absent'
+    );
+  });
+}
+
 /** A copy keeps the source's annotation with a new binding range.
  * Look up the guard at initialization, before later writes to the source. */
 export function snapshotGuard(
@@ -456,7 +499,12 @@ export function guardedAliasOwner(
   if (!workspace || guards === undefined) return owner;
   if (guards === null) return null;
   for (const { test, negate } of guards) {
-    if (negate || test.kind === 'tag' || (test.kind === 'instanceof' && test.type === current))
+    if (
+      negate ||
+      test.kind === 'tag' ||
+      test.kind === 'presence' ||
+      (test.kind === 'instanceof' && test.type === current)
+    )
       continue;
     const target =
       test.kind === 'predicate'

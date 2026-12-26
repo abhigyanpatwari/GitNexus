@@ -35,6 +35,7 @@
  */
 
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { propertyValueNode } from './property-assignment-loop.js';
 import { canonicalTypeScriptName, literalMethodName } from './identifiers.js';
 
 /**
@@ -304,10 +305,23 @@ function isCompilerCommonJsIndicator(node: SyntaxNode): boolean {
  * of `module` and `exports` only inform the separate wrapper check in
  * {@link isCommonJsModule}.
  */
-export function hasCompilerCommonJsIndicator(root: SyntaxNode): boolean {
-  return root
-    .descendantsOfType(['assignment_expression', 'call_expression'])
-    .some(isCompilerCommonJsIndicator);
+export function hasCompilerCommonJsIndicator(root: SyntaxNode, objectExport?: () => void): boolean {
+  let found = false;
+  for (const node of root.descendantsOfType(['assignment_expression', 'call_expression'])) {
+    if (found && node.type === 'call_expression') continue;
+    if (!isCompilerCommonJsIndicator(node)) continue;
+    found = true;
+    if (!objectExport) return true;
+    // Equality and compound writes have different grammar nodes.
+    if (node.type !== 'assignment_expression' || node.parent?.parent?.id !== root.id) continue;
+    const left = node.childForFieldName('left');
+    if (left?.type === 'identifier' || !isExportsObject(left)) continue;
+    if (propertyValueNode(node.childForFieldName('right') ?? undefined)?.type === 'object') {
+      objectExport();
+      return true;
+    }
+  }
+  return found;
 }
 
 /**

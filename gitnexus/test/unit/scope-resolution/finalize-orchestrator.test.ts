@@ -79,6 +79,26 @@ describe('finalizeScopeModel: empty input', () => {
 // ─── Single file ───────────────────────────────────────────────────────────
 
 describe('finalizeScopeModel: single file', () => {
+  it('keeps namespace members lexical when a provider disables module fallback', () => {
+    const file = mkFile('app.ts');
+    const member = mkDef('def:Nested.Service', file.filePath, 'Nested.Service');
+    const nested: Scope = {
+      ...mkScope('scope:app.ts#nested', file.moduleScope, file.filePath, {
+        Service: [{ def: member, origin: 'local' }],
+      }),
+      kind: 'Namespace',
+    };
+    const parsed = { ...file, localDefs: [member], scopes: [...file.scopes, nested] };
+    const legacy = finalizeScopeModel([parsed]);
+    const lexical = finalizeScopeModel([parsed], {
+      hooks: { ownedMembersBindAtModuleScope: false },
+    });
+
+    expect(legacy.bindings.get(file.moduleScope)?.get('Service')?.[0]?.def).toBe(member);
+    expect(lexical.bindings.get(file.moduleScope)?.has('Service')).toBe(false);
+    expect(lexical.scopeTree.getScope(nested.id)?.bindings.get('Service')?.[0]?.def).toBe(member);
+  });
+
   it('forwards the associative merge opt-in to crowded module binding materialization', () => {
     const defs = Array.from({ length: 64 }, (_, i) => ({
       ...mkDef(`def:C${i}.run`, 'app.dart', `C${i}.run`),

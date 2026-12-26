@@ -194,6 +194,29 @@ export function savedBeforeRead(xs: IndexSlots) {
   const { value } = box;
   return xs[saved].save();
 }
+export function mixedCoercion(xs: IndexSlots, k: 0 | '00' | 'other') {
+  if (k == 0) return xs[k].save();
+}
+export function manyRemaining(xs: IndexSlots, k: 0 | 1 | 2) {
+  if (k !== 2) return xs[k].save();
+}
+export function capturedParameterWrite(xs: IndexSlots, k: 0 | 1) {
+  function reset() { k = 0; }
+  k = 1;
+  reset();
+  return xs[k].save();
+}
+export function contradictoryGuard(xs: IndexSlots) {
+  const k = 0;
+  if (k === 1) return xs[k].save();
+}
+export function conditionalElement(xs: IndexSlots, k: 0 | 1, test: boolean) {
+  return [test && (k = 0), xs[k].save()];
+}
+export function invokedElement(xs: IndexSlots, k: 0 | 1) {
+  function reset() { k = 0; }
+  return [k = 1, reset(), xs[k].save()];
+}
 `;
 const result = useFixture(
   'ts-index-value-scopes',
@@ -202,7 +225,8 @@ const result = useFixture(
 );
 it('resolves constant keys through ordinary lexical scopes and checks enum records', () => {
   const graph = result();
-  const calls = getRelationships(graph, 'CALLS').filter((e) => e.target === 'save');
+  const all = getRelationships(graph, 'CALLS');
+  const calls = all.filter((e) => e.target === 'save');
   const invalid = [
     'wrongClosure',
     'wrongBlock',
@@ -225,7 +249,24 @@ it('resolves constant keys through ordinary lexical scopes and checks enum recor
       name,
     ).toBe(true);
   }
-  for (const name of ['goodParameter', 'goodNumeric', 'goodEnumKey', 'goodEnumMember'])
+  // The immediately invoked arrow owns the member call and shadows the outer boolean.
+  const outer = 'Function:app.ts:goodParameter';
+  const inner = outer + '.fn@8:52';
+  expect(
+    all
+      .filter(({ rel }) => rel.sourceId === outer || rel.sourceId === inner)
+      .map(({ rel }) => rel.id)
+      .sort(),
+  ).toEqual(
+    [
+      `rel:CALLS:${inner}->Method:app.ts:User.save#0:9:70:9:85`,
+      `rel:CALLS:${outer}->${inner}:9:51:9:89`,
+    ].sort(),
+  );
+  expect(calls.some(({ rel }) => rel.sourceId === 'Function:app.ts:wrongClosure.fn@5:51')).toBe(
+    false,
+  );
+  for (const name of ['goodNumeric', 'goodEnumKey', 'goodEnumMember'])
     expect(
       calls.some(
         (edge) => edge.rel.targetId === 'Method:app.ts:User.save#0' && edge.source === name,
@@ -283,6 +324,12 @@ it('does not reuse the initializer after a local key changes', () => {
     'spreadRead',
     'coercedRead',
     'receiverRead',
+    'mixedCoercion',
+    'manyRemaining',
+    'capturedParameterWrite',
+    'contradictoryGuard',
+    'conditionalElement',
+    'invokedElement',
   ]) {
     expect(
       calls.filter((edge) => edge.source === name),

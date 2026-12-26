@@ -75,7 +75,7 @@ function literalCallable(field: SyntaxNode | undefined) {
 function localRegistrations(
   owner: SyntaxNode,
   fields: ReturnType<typeof literalBindings>,
-  records: Map<string, Capture>,
+  records: Map<string, Capture | null>,
 ) {
   if (!fields) return;
   const capture = syntheticCapture(
@@ -145,6 +145,8 @@ export type AliasWrite<Scope> = {
   scope: Scope;
   at: number;
   assignment?: true;
+  /** Only a new, local receiver with known fields can keep a private binding. */
+  replacement?: Map<string, SyntaxNode>;
   write?: SyntaxNode;
 };
 
@@ -152,6 +154,7 @@ type Change = {
   at: number;
   reassigned: boolean;
   escaped: boolean;
+  replacements?: Map<string, SyntaxNode>[];
   initial?: SyntaxNode;
   write?: SyntaxNode;
 };
@@ -161,16 +164,22 @@ function firstAliasWrites<Scope>(
   lookup: (scope: Scope, name: string) => Scope | undefined,
 ) {
   const changed = new Map<Scope, Map<string, Change>>();
-  for (const { name, scope, at, assignment, write } of writes) {
+  for (const { name, scope, at, assignment, write, replacement } of writes) {
     const owner = lookup(scope, name);
     if (!owner) continue;
     const first = changed.get(owner) ?? new Map<string, Change>();
     const previous = first.get(name);
+    let replacements = previous?.replacements;
+    if (replacement?.size) {
+      replacements ??= [];
+      replacements.push(replacement);
+    }
     // A closure may run before or after the writer, irrespective of source order.
     first.set(name, {
       at: owner === scope ? Math.min(previous?.at ?? at, at) : 0,
       reassigned: !!assignment || !!previous?.reassigned,
-      escaped: !write || !!previous?.escaped,
+      escaped: !write || (!!assignment && !replacement) || !!previous?.escaped,
+      replacements,
       write: !previous && owner === scope ? write : undefined,
     });
     changed.set(owner, first);
@@ -425,7 +434,7 @@ export function localCallableAliases<Scope>(
   const fields = new Map<number, ReturnType<typeof literalBindings>>();
   const changed = firstAliasWrites(writes ?? [], lookup);
   const unsafeBind = new Map<Scope, Set<string>>();
-  const registrations = new Map<string, Capture>();
+  const registrations = new Map<string, Capture | null>();
   type Alias = {
     node: SyntaxNode;
     scope: Scope;
@@ -446,19 +455,34 @@ export function localCallableAliases<Scope>(
       delete valueAliases[key];
   }
 
-  function recordObject(node: SyntaxNode, scope: Scope, name: SyntaxNode, value: SyntaxNode) {
-    const key = canonicalTypeScriptName(name.text);
-    const bindings = objects.get(key) ?? new Map<Scope, SyntaxNode>();
-    bindings.set(scope, value);
-    objects.set(key, bindings);
-    const change = changed.get(scope)?.get(key);
-    if (change?.escaped || change?.reassigned || node.parent?.parent?.type === 'export_statement')
+  function recordObject(
+    node: SyntaxNode,
+    scope: Scope,
+    name: SyntaxNode,
+    value: SyntaxNode,
+    mutable: boolean,
+    change: Change | undefined,
+  ) {
+    if (!mutable) {
+      const key = canonicalTypeScriptName(name.text);
+      const bindings = objects.get(key) ?? new Map<Scope, SyntaxNode>();
+      bindings.set(scope, value);
+      objects.set(key, bindings);
+    }
+    if (
+      change?.escaped ||
+      (!mutable && change?.reassigned) ||
+      node.parent?.parent?.type === 'export_statement'
+    )
       return;
     const entries = literalBindings(value);
     // A property write invalidates a literal's saved values, but the same
     // private receiver still owns its initial registrations.
-    if (!change) fields.set(value.id, entries);
+    if (!mutable && !change) fields.set(value.id, entries);
     localRegistrations(name, entries, registrations);
+    if (change?.replacements)
+      for (const replacement of change.replacements)
+        localRegistrations(name, replacement, registrations);
   }
 
   function recordAlias(
@@ -490,6 +514,7 @@ export function localCallableAliases<Scope>(
     if (kind !== 'const' && kind !== 'let') return;
     const value = propertyValueNode(node.childForFieldName('value') ?? undefined);
     if (!value) return;
+    if (value.type === 'object') recordObject(node, scope, name, value, kind === 'let', change);
     if (kind === 'let' && change?.reassigned) {
       if (valueAliases)
         delete valueAliases[sourceRangeKey(nodeToCapture('@type-binding.alias', node).range)];
@@ -497,9 +522,7 @@ export function localCallableAliases<Scope>(
       return;
     }
     checkValueAlias(node, scope);
-    if (kind === 'let') return;
-    if (value.type === 'object') recordObject(node, scope, name, value);
-    else recordAlias(node, scope, name, value, change);
+    if (kind === 'const' && value.type !== 'object') recordAlias(node, scope, name, value, change);
   }
   for (const { node, scope } of declarations) collectDeclaration(node, scope);
   if (receiverFacts && literalUses && fields.size)
@@ -597,6 +620,8 @@ export function escapesLiteral(
       return (
         parent.parent?.type === 'unary_expression' && parent.parent.firstChild?.type === 'delete'
       );
+    case 'assignment_expression':
+      return parent.childForFieldName('left')?.id !== node.id;
     case 'variable_declarator':
     case 'required_parameter':
     case 'optional_parameter':
@@ -637,10 +662,16 @@ export function applyCallableAliases(
   const { copies, registrations } = aliases ?? {};
   function registeredProperty(match: CaptureMatch) {
     const value = match['@reference.value-ref'];
-    if (!value || !match['@reference.property-key'] || match['@reference.property-owner'])
-      return match;
+    if (!value || !match['@reference.property-key']) return match;
     const owner = registrations?.get(sourceRangeKey(value.range));
-    return owner ? { ...match, '@reference.property-owner': owner } : match;
+    if (owner === null) {
+      // The value is referenced in a private setter, but cannot reach a reader.
+      const name = match['@reference.name'];
+      return name ? { '@reference.value-ref': value, '@reference.name': name } : undefined;
+    }
+    return owner && !match['@reference.property-owner']
+      ? { ...match, '@reference.property-owner': owner }
+      : match;
   }
   function replacement(capture: CaptureMatch) {
     // The selected property or immutable function already owns the call.

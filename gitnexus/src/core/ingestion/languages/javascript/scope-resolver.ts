@@ -59,12 +59,13 @@ import {
 } from '../typescript/awaited.js';
 import {
   populateTsRangeBindings,
+  tsDeclaredReceiverType,
   tsIterationAssignment,
   resolveIterationResult,
 } from '../typescript/range-bindings.js';
 import { jsArityCompatibility } from './arity.js';
 import { makeJsResolveImportTarget } from './import-target.js';
-import { loadTsconfigIndex } from '../typescript/tsconfig.js';
+import { loadJsResolutionConfig as loadResolutionConfig } from '../typescript/resolution-config-files.js';
 import { tsQualifiedTypeLookupSpelling } from '../typescript/interpret.js';
 import {
   checkConstructorScope,
@@ -99,10 +100,6 @@ import {
   isCommonJsExportAssignment,
 } from '../typescript/cjs-export-receiver.js';
 import {
-  loadNodeWorkspacePackages,
-  type WorkspacePackageOptions,
-} from '../typescript/workspace-packages.js';
-import {
   isJsSelfBoundCallableFallbackPlausible,
   jsScriptVisible,
   visibleScriptBase,
@@ -131,13 +128,6 @@ import {
   resolveCommonJsMember,
   returnedCallBindingSites,
 } from '../typescript/returned-callables.js';
-
-async function loadResolutionConfig(repoPath: string, options?: WorkspacePackageOptions) {
-  return {
-    tsconfigs: await loadTsconfigIndex(repoPath),
-    nodeWorkspacePackages: await loadNodeWorkspacePackages(repoPath, options),
-  };
-}
 
 /** A direct construction of a named import is independent evidence only when the
  * documented namespace is unbound. A qualified declaration in a sibling
@@ -327,6 +317,7 @@ const javascriptScopeResolver: ScopeResolver = {
   // Only shared script bindings and visible lexical declarations qualify.
   allowGlobalFreeCallFallback: true,
   isGlobalNameFallbackPlausible: isJsSelfBoundCallableFallbackPlausible,
+  declaredReceiverType: tsDeclaredReceiverType,
   createGlobalReceiverLookup,
 
   // Same ECMAScript `export *` exclusivity as TypeScript: a name declared by

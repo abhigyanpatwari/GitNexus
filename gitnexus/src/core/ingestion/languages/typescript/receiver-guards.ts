@@ -12,6 +12,7 @@ import {
 
 type Test =
   | { kind: 'instanceof'; type: TypeRef }
+  | { kind: 'presence'; key: string }
   | { kind: 'tag'; key: string; value: string; samePrimitive?: boolean; tuple?: TupleTag }
   | {
       kind: 'predicate';

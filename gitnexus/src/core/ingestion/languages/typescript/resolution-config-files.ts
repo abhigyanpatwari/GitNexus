@@ -16,6 +16,7 @@ import { loadTsconfigIndex, tsconfigResolutionSettings, type TsconfigIndex } fro
 import {
   loadNodeWorkspacePackages,
   type NodeWorkspacePackages,
+  type WorkspacePackageOptions,
   VITE_CONFIG_FILES,
   WORKSPACE_DECLARATION_FILES,
 } from './workspace-packages.js';
@@ -37,6 +38,14 @@ export function isJsResolutionConfigFile(filePath: string): boolean {
 /** Repo-relative files the tsconfig loader read or tried, whatever they are called. */
 export async function jsResolutionConfigFilesRead(repoPath: string): Promise<readonly string[]> {
   return (await loadTsconfigIndex(repoPath))?.configFiles ?? [];
+}
+
+/** A scan and a rename can use different package snapshots of the same project. */
+export async function loadJsResolutionConfig(repoPath: string, options?: WorkspacePackageOptions) {
+  return {
+    tsconfigs: await loadTsconfigIndex(repoPath),
+    nodeWorkspacePackages: await loadNodeWorkspacePackages(repoPath, options),
+  };
 }
 
 interface JsResolutionInputs {
@@ -79,11 +88,7 @@ export async function readJsResolutionInputs(
   const config: JsResolutionInputs =
     loaded === undefined
       ? {
-          tsconfigs: await loadTsconfigIndex(repoPath),
-          nodeWorkspacePackages: await loadNodeWorkspacePackages(repoPath, {
-            fresh: true,
-            filePaths: scan?.files,
-          }),
+          ...(await loadJsResolutionConfig(repoPath, { fresh: true, filePaths: scan?.files })),
           nuxtAutoImports: scan?.providers.includes(SupportedLanguages.TypeScript)
             ? await loadNuxtAutoImports(repoPath)
             : null,

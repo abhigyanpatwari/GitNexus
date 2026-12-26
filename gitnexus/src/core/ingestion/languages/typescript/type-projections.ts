@@ -34,13 +34,18 @@ import {
   qualifiedHeritageName,
   staticGetterKey,
 } from './identifiers.js';
-import { declaredTupleOwner, indexedOwners, uniqueDeclaration } from './index-signatures.js';
-import { tsAppliedName } from './interpret.js';
+import {
+  atSource,
+  declaredTupleOwner,
+  indexedOwners,
+  uniqueDeclaration,
+} from './index-signatures.js';
+import { isNamedType, nonNullableArms, stripNullableUnion, tsAppliedName } from './interpret.js';
 import { TUPLE_BINDING_PREFIX } from './tuple-elements.js';
 import { namedUnion } from './receiver-guards.js';
 import { isLiteralParameter } from './argument-evidence.js';
 import { declarationScope, memberShape } from './module-kind.js';
-import { isCallableFieldDefinition } from './callable-fields.js';
+import { hasMethodModifier, isCallableFieldDefinition } from './callable-fields.js';
 import { classMemberSide, classScope, type ReceiverFacts } from './awaited.js';
 import { returnAfterConst, singleReturnExpression } from './default-factory.js';
 import { newExprConstructorName } from './param-destructuring.js';
@@ -60,8 +65,21 @@ type TypeAliasProjection =
   | { kind: 'application'; type: string; argument?: string }
   | { kind: 'import'; type: string; at: Range };
 
+type ContextualFunction = {
+  kind: 'contextual';
+  range: Range;
+  base: string;
+  key?: string;
+  nonNullable?: boolean;
+  parameters: ({ name: string; range: Range } | null)[];
+};
+
 type Projection =
+  | ContextualFunction
+  | { kind: 'signature'; range: Range; parameters: (string | null)[] }
   | TypeAliasProjection
+  | { kind: 'identity' }
+  | { kind: 'nullable' | 'union'; type: string }
   | { kind: 'index' | 'pick'; base: string; key: string }
   | Intersection
   | { kind: 'opaque'; argumentType?: string }
@@ -434,6 +452,7 @@ function mappedProjection(type: SyntaxNode, parameter: string): Projection | und
 }
 
 function projectionForParameter(type: SyntaxNode, parameter: string): Projection | undefined {
+  if (name(type) === parameter) return { kind: 'identity' };
   if (type.type === 'conditional_type' && name(type.childForFieldName('left')) === parameter) {
     const test = type.childForFieldName('right')?.text;
     const yes = name(type.childForFieldName('consequence'));
@@ -501,7 +520,7 @@ function importTypeAlias(type: SyntaxNode): TypeAliasProjection | undefined {
 
 function typeAliasApplication(type: SyntaxNode): Projection | undefined {
   if (type.type === 'type_query') return importTypeAlias(type);
-  if (type.type === 'union_type') return primitiveUnionProjection(type);
+  if (type.type === 'union_type') return primitiveUnionProjection(type) ?? nullableAlias(type);
   if (
     type.type === 'literal_type' ||
     (type.type === 'predefined_type' && (type.text === 'any' || type.text === 'unknown'))
@@ -531,6 +550,16 @@ function typeAliasApplication(type: SyntaxNode): Projection | undefined {
 
 export const MAP_APPLICATION = /^(Map|ReadonlyMap|WeakMap)\s*</u;
 
+/** Keep the non-null owner or the union still needed to check receiver ambiguity. */
+function nullableAlias(type: SyntaxNode): Projection | undefined {
+  if (type.endIndex - type.startIndex > 4096) return;
+  const spelling = type.text;
+  const arms = nonNullableArms(spelling);
+  if (arms.length === 1 && isNamedType(arms[0])) return { kind: 'nullable', type: arms[0] };
+  if (arms.length > 1 && arms.length <= INTERSECTION_LIMIT && arms.some(isNamedType))
+    return { kind: 'union', type: spelling };
+}
+
 /** Only self-contained primitive alternatives can be read in a consumer's scope. */
 function primitiveUnionProjection(type: SyntaxNode): Projection | undefined {
   const parts = namedUnion(type, true);
@@ -557,6 +586,15 @@ function mapApplication(type: SyntaxNode): Projection | undefined {
 }
 
 export function projectedMapAlias(name: string, source: TypeRef, indexes: ScopeResolutionIndexes) {
+  const projection = projectedCollectionAlias(name, source, indexes);
+  if (projection?.kind === 'map') return projection;
+}
+
+export function projectedCollectionAlias(
+  name: string,
+  source: TypeRef,
+  indexes: ScopeResolutionIndexes,
+) {
   const workspace = workspaces.get(indexes.scopeTree);
   if (!workspace?.active) return;
   const alias = declaration(name, {
@@ -566,7 +604,24 @@ export function projectedMapAlias(name: string, source: TypeRef, indexes: ScopeR
   });
   if (alias?.type !== 'TypeAlias' || !alias.declarationRange) return;
   const fact = at(workspace, alias.filePath, alias.declarationRange);
-  if (fact?.kind !== 'map') return;
+  if (
+    fact?.kind === 'identity' ||
+    (fact?.kind === 'nullable' && alias.typeParameters?.[0]?.name === fact.type)
+  ) {
+    const args = typeApplicationArguments(
+      stripNullableUnion(source.declaredSpelling ?? source.rawName),
+    );
+    if (args?.length === 1) return { kind: fact.kind, source: atSource(source, source, args[0]) };
+    return;
+  }
+  if (
+    fact?.kind !== 'map' &&
+    fact?.kind !== 'application' &&
+    fact?.kind !== 'alias' &&
+    fact?.kind !== 'nullable' &&
+    (fact?.kind !== 'union' || alias.typeParameters?.length)
+  )
+    return;
   const { scope, position } = contextFor(alias.filePath, alias.declarationRange, indexes);
   const binding: TypeRef = {
     source: 'annotation',
@@ -595,6 +650,98 @@ function constructorResult(body: SyntaxNode, shape: ProjectionShape) {
     return;
   const result = singleReturnExpression(member);
   if (result?.type === 'identifier') return canonicalTypeScriptName(result.text);
+}
+
+function contextualMember(member: SyntaxNode) {
+  const object = member.parent;
+  if (object?.type !== 'object' || object.parent?.type !== 'variable_declarator') return;
+  const base = name(object.parent.childForFieldName('type')?.lastNamedChild);
+  if (!base) return;
+  const key = member.childForFieldName(member.type === 'pair' ? 'key' : 'name');
+  if (key?.type === 'property_identifier') return { base, key: canonicalTypeScriptName(key.text) };
+}
+
+function contextualType(fn: SyntaxNode) {
+  if (fn.type === 'method_definition') return contextualMember(fn);
+  if (fn.type !== 'arrow_function' && fn.type !== 'function_expression') return;
+  const parent = fn.parent;
+  if (parent?.type === 'pair') return contextualMember(parent);
+  if (parent?.type !== 'variable_declarator') return;
+  const type = parent.childForFieldName('type')?.lastNamedChild;
+  if (!type || type.hasError) return;
+  const base = name(type);
+  if (base) return { base };
+  const nonNullable =
+    type.type === 'generic_type' && name(type.childForFieldName('name')) === 'NonNullable';
+  const args = nonNullable ? type.childForFieldName('type_arguments') : null;
+  const indexed = nonNullable ? args?.namedChildCount === 1 && args.firstNamedChild : type;
+  if (!indexed || indexed.type !== 'lookup_type') return;
+  const selected = projection(indexed);
+  if (selected?.kind === 'index') return { base: selected.base, key: selected.key, nonNullable };
+}
+
+function signatureParameter(parameter: SyntaxNode) {
+  if (
+    parameter.type !== 'required_parameter' ||
+    parameter.childForFieldName('type')?.lastNamedChild?.type !== 'type_identifier'
+  )
+    return null;
+  const id = parameter.childForFieldName('pattern');
+  return id?.type === 'identifier' ? canonicalTypeScriptName(id.text) : null;
+}
+
+function contextualParameter(parameter: SyntaxNode) {
+  if (
+    parameter.type !== 'identifier' &&
+    (parameter.type !== 'required_parameter' ||
+      parameter.childForFieldName('type') ||
+      parameter.childForFieldName('value'))
+  )
+    return null;
+  const id = parameter.type === 'identifier' ? parameter : parameter.childForFieldName('pattern');
+  if (id?.type !== 'identifier') return null;
+  return {
+    name: canonicalTypeScriptName(id.text),
+    range: syntheticCapture('@type-binding.parameter', parameter, '').range,
+  };
+}
+
+function parameterProjectionAnchor(fn: SyntaxNode) {
+  // On either side of the assignment a setter takes the entire callable.
+  if (
+    (fn.type === 'method_signature' || fn.type === 'method_definition') &&
+    hasMethodModifier(fn, 'set')
+  )
+    return;
+  if (fn.type !== 'function_type') return fn;
+  const owner = fn.parent?.type === 'type_annotation' ? fn.parent.parent : fn.parent;
+  if (owner?.type === 'property_signature' || owner?.type === 'type_alias_declaration')
+    return owner;
+}
+
+/** Retain slot order, including holes for explicit parameters and destructuring.
+ * The declaration's scope already holds the annotation for every named slot. */
+export function recordParameterProjection(
+  fn: SyntaxNode,
+  range: Range,
+  parameters: (node: SyntaxNode) => SyntaxNode[],
+  facts?: TypeProjections,
+) {
+  const signature = fn.type === 'function_type' || fn.type === 'method_signature';
+  const context = signature ? undefined : contextualType(fn);
+  if ((!signature && !context) || fn.childForFieldName('type_parameters')) return facts;
+  const anchor = parameterProjectionAnchor(fn);
+  if (!anchor) return facts;
+  const slots = parameters(fn);
+  if (!slots.length) return facts;
+  const fact: Projection = context
+    ? { kind: 'contextual', range, parameters: slots.map(contextualParameter), ...context }
+    : { kind: 'signature', range, parameters: slots.map(signatureParameter) };
+  if (!fact.parameters.some(Boolean)) return facts;
+  const { row, column } = anchor.startPosition;
+  facts ??= {};
+  facts[row + 1 + ':' + column] ??= fact;
+  return facts;
 }
 
 export function recordProjection(
@@ -694,11 +841,68 @@ function includeProjection(
 ): channel is NonNullable<typeof channel> {
   return !!(
     channel?.projections ||
+    channel?.commonJsObjectExport ||
     channel?.receiverGuards ||
     channel?.valueAliases ||
     channel?.explicitCallTypes ||
     channel?.callArguments
   );
+}
+
+function contextualDeclaration(site: ContextualFunction, context: Context) {
+  if (
+    site.nonNullable &&
+    (bindsTypeParameter(context.scope, 'NonNullable', context.indexes) ||
+      lookupNameClaim(context.scope, 'NonNullable', context.indexes, {
+        purpose: 'type',
+        position: context.position,
+      }).status !== 'absent')
+  )
+    return declaration('NonNullable', context);
+  const owner = declaration(site.base, context);
+  if (!owner || owner.typeParameters?.length) return;
+  if (!site.key) return owner.type === 'TypeAlias' ? owner : undefined;
+  const members = classScope(context.indexes, owner.nodeId)?.bindings.get(site.key);
+  if (members?.length === 1 && members[0].def.ownerId === owner.nodeId) return members[0].def;
+}
+
+function bindContextualParameters(
+  site: ContextualFunction,
+  filePath: string,
+  workspace: Workspace,
+  indexes: ScopeResolutionIndexes,
+) {
+  const tree = indexes.scopeTree;
+  const fn = tree.getScope(makeScopeId({ filePath, range: site.range, kind: 'Function' }));
+  if (!fn) return;
+  const parent = tree.getParent(fn.id);
+  const scope = parent?.kind === 'Object' ? parent.parent : parent?.id;
+  if (!scope) return;
+  const member = contextualDeclaration(site, { scope, position: site.range, indexes });
+  if (!member) return;
+  const signature = at(workspace, member.filePath, member.declarationRange);
+  if (signature?.kind !== 'signature') return;
+  const source = tree.getScope(
+    makeScopeId({ filePath: member.filePath, range: signature.range, kind: 'Function' }),
+  );
+  if (!source) return;
+  const bindings = fn.typeBindings as Map<string, TypeRef>;
+  for (const [index, local] of site.parameters.entries()) {
+    const formal = signature.parameters[index];
+    if (!formal || !local || bindings.has(local.name)) continue;
+    const annotation = source.typeBindings.get(formal);
+    if (annotation?.source !== 'parameter-annotation') continue;
+    if (
+      !declaration(annotation.rawName, {
+        scope: annotation.declaredAtScope,
+        position: annotation.lookupPosition,
+        indexes,
+      })
+    )
+      continue;
+    // Resolve in the producer's module even when the consumer has a namesake.
+    bindings.set(local.name, { ...annotation, bindingRange: local.range });
+  }
 }
 
 export function indexTypeProjections(
@@ -707,8 +911,24 @@ export function indexTypeProjections(
 ) {
   const workspace: Workspace = { files: new Map(), getters: false, active: false };
   let pending: NonNullable<ReceiverFacts['importedResults']>[] | undefined;
+  let callbacks: { filePath: string; site: ContextualFunction }[] | undefined;
   let restricted = false;
   let guarded = false;
+  function collectProjections(filePath: string, facts: TypeProjections) {
+    for (const key in facts) {
+      const fact = facts[key];
+      if (fact.kind === 'contextual') {
+        callbacks ??= [];
+        callbacks.push({ filePath, site: fact });
+        continue;
+      }
+      if (fact.kind === 'signature' || (workspace.getters && restricted)) continue;
+      workspace.active ||=
+        fact.kind !== 'shape' && fact.kind !== 'optional' && fact.kind !== 'method-access';
+      restricted ||= restrictsConstruction(fact);
+      workspace.getters ||= fact.kind === 'mapped' && fact.remap?.step === 'call';
+    }
+  }
   for (const file of files) {
     const channel = declarationScope(file.captureSideChannel);
     if (channel?.importedResults) {
@@ -718,21 +938,16 @@ export function indexTypeProjections(
     if (!includeProjection(channel)) continue;
     workspace.files.set(file.filePath, channel);
     guarded ||= !!channel.receiverGuards;
-    const facts = channel.projections;
-    if (!facts || (workspace.getters && restricted)) continue;
-    for (const key in facts) {
-      const fact = facts[key];
-      workspace.active ||=
-        fact.kind !== 'shape' && fact.kind !== 'optional' && fact.kind !== 'method-access';
-      restricted ||= restrictsConstruction(fact);
-      workspace.getters ||= fact.kind === 'mapped' && fact.remap?.step === 'call';
-    }
+    if (channel.projections) collectProjections(file.filePath, channel.projections);
   }
   // Guarded class intersections need the shape evidence even when the
   // project has no aliases. Keep the projection fast path disabled there.
   if (workspace.files.size) workspaces.set(indexes.scopeTree, workspace);
   pending?.forEach((results) =>
     results.forEach((result) => bindImportedResult(result, workspace, indexes)),
+  );
+  callbacks?.forEach(({ filePath, site }) =>
+    bindContextualParameters(site, filePath, workspace, indexes),
   );
   if (restricted) restrictedConstructors.set(indexes.scopeTree, workspace);
   if (guarded) indexReceiverGuards(workspace.files, indexes);
@@ -1259,6 +1474,15 @@ function projectionTarget(owner: SymbolDefinition | null | undefined, key: strin
   return owner ? { owner, key } : null;
 }
 
+/** Private identifiers resolve lexically, even when a receiver declares a namesake. */
+export function privateMemberOwner(site: ReferenceSite, indexes: ScopeResolutionIndexes) {
+  let scope = indexes.scopeTree.getScope(site.inScope);
+  while (scope && (scope.kind !== 'Class' || !scope.bindings.has(site.name))) {
+    scope = indexes.scopeTree.getParent(scope.id);
+  }
+  return scope?.ownedDefs.find((def) => def.type === 'Class');
+}
+
 export function projectedOwner(
   receiver: TypeRef,
   site: ReferenceSite,
@@ -1282,6 +1506,13 @@ function aliasTypeOwner(fact: TypeAliasProjection, context: Context) {
           { ...edge, kind: 'namespace' },
         ])?.def
       : indexes.moduleExports?.get(edge.targetFile, fact.type)?.def;
+    // TS2694: module.exports = { Item } publishes a constructor value, but no
+    // named instance type. Inspect the declaring file even through a barrel.
+    if (
+      def?.type === 'Class' &&
+      workspaces.get(indexes.scopeTree)?.files.get(def.filePath)?.commonJsObjectExport
+    )
+      return;
     return def && isShapeLike(def.type) ? def : undefined;
   }
   if (!fact.type.includes('.')) return declaration(fact.type, context);

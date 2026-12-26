@@ -63,19 +63,16 @@ import {
   indexEmbeddedProjectOptions,
 } from '../typescript/global-declarations.js';
 import { validateTsIndexElement } from '../typescript/index-operand.js';
+import { tsDeclaredReceiverType } from '../typescript/range-bindings.js';
 import { indexTsCallArguments } from '../typescript/call-arguments.js';
 import { indexTsSignatures } from '../typescript/index-signatures.js';
 import { simpleKey } from '../../scope-resolution/graph-bridge/node-lookup.js';
 import { vueProvider } from '../vue.js';
-import { loadTsconfigIndex } from '../typescript/tsconfig.js';
+import { loadJsResolutionConfig } from '../typescript/resolution-config-files.js';
 import {
   ECMASCRIPT_WILDCARD_REEXPORT_EXCLUDED_NAMES,
   typescriptModuleExports,
 } from '../typescript/module-exports.js';
-import {
-  loadNodeWorkspacePackages,
-  type WorkspacePackageOptions,
-} from '../typescript/workspace-packages.js';
 import { typescriptArityCompatibility, typescriptMergeBindings } from '../typescript/index.js';
 import { makeVueResolveImportTarget } from './import-target.js';
 import { extractVueTemplateEdgeData } from '../../vue-sfc-extractor.js';
@@ -94,11 +91,8 @@ function isVueScopeContextLanguage(lang: SupportedLanguages | null): boolean {
   return lang !== null && VUE_SCOPE_CONTEXT_LANGUAGES.has(lang);
 }
 
-async function loadResolutionConfig(repoPath: string, options?: WorkspacePackageOptions) {
-  return {
-    tsconfigs: await loadTsconfigIndex(repoPath),
-    nodeWorkspacePackages: await loadNodeWorkspacePackages(repoPath, options),
-  };
+function loadResolutionConfig(repoPath: string, fresh = false) {
+  return loadJsResolutionConfig(repoPath, { fresh });
 }
 
 const vueScopeResolver: ScopeResolver = {
@@ -135,9 +129,9 @@ const vueScopeResolver: ScopeResolver = {
   // Vue projects universally use TypeScript — load tsconfig so path
   // aliases (`@/`, `~/`, `#/`) resolve through the standard branch.
   loadResolutionConfig,
-  captureResolutionConfig: (repoPath, scanFiles) => loadResolutionConfig(repoPath, { scanFiles }),
+  captureResolutionConfig: (repoPath, scanFiles) => loadJsResolutionConfig(repoPath, { scanFiles }),
   refreshResolutionConfig: (repoPath, filePaths) =>
-    loadResolutionConfig(repoPath, { fresh: true, filePaths }),
+    loadJsResolutionConfig(repoPath, { fresh: true, filePaths }),
 
   // TypeScript LEGB semantics apply inside `<script>` / `<script setup>`.
   mergeBindings: (existing, incoming) => [...typescriptMergeBindings([...existing, ...incoming])],
@@ -147,6 +141,7 @@ const vueScopeResolver: ScopeResolver = {
 
   buildMro: typescriptScopeResolver.buildMro,
 
+  declaredReceiverType: tsDeclaredReceiverType,
   createGlobalReceiverLookup,
 
   populateOwners: (parsed: ParsedFile) => populateClassOwnedMembers(parsed),

@@ -46,7 +46,11 @@ import {
   type GenericResults,
 } from './generic-results.js';
 import { recordGuardDeclaration, type ReceiverGuards } from './receiver-guards.js';
-import { recordProjection, type TypeProjections } from './type-projections.js';
+import {
+  recordParameterProjection,
+  recordProjection,
+  type TypeProjections,
+} from './type-projections.js';
 import {
   recordEnumIndexKeys,
   recordIndexSignature,
@@ -2104,6 +2108,12 @@ export function emitTsScopeCaptures(
     // lookup instead of synthesis — covered by `tsReceiverBinding`.
     const scopeFnAnchor = grouped['@scope.function'];
     if (scopeFnAnchor !== undefined) {
+      projections = recordParameterProjection(
+        groupedNodes['@scope.function'],
+        scopeFnAnchor.range,
+        tsJsFunctionParameters,
+        projections,
+      );
       const fnNode = findFunctionNode(
         tree.rootNode,
         scopeFnAnchor.range,

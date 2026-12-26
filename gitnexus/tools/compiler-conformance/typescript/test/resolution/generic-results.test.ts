@@ -509,11 +509,14 @@ export function shadowed(x: Base) { if (nested(x)) id(x).run(); }
 export function conjunction(x: Base) { if (both(x)) id(x).run(); }
 export function otherValue(x: Base) { if (unrelated(x)) id(x).run(); }`,
     },
-    calls.flatMap(([caller, guard, owner]) => [
-      `Function:app.ts:${caller} -> Function:owners.ts:${guard}`,
-      `Function:app.ts:${caller} -> Function:app.ts:id`,
-      `Function:app.ts:${caller} -> Method:owners.ts:${owner}.run#0`,
-    ]),
+    [
+      ...calls.flatMap(([caller, guard, owner]) => [
+        `Function:app.ts:${caller} -> Function:owners.ts:${guard}`,
+        `Function:app.ts:${caller} -> Function:app.ts:id`,
+        `Function:app.ts:${caller} -> Method:owners.ts:${owner}.run#0`,
+      ]),
+      'Function:owners.ts:nested -> Function:owners.ts:nested.fn@8:42',
+    ],
   );
 });
 

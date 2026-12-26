@@ -297,6 +297,7 @@ import type {
   Callsite,
   ConstraintContext,
   GroupedImportKind,
+  MixedChainStep,
   ImportEdge,
   ParsedFile,
   ParsedImport,
@@ -1398,6 +1399,17 @@ export interface ScopeResolver {
    * `default`. Forwarded to `FinalizeHooks.wildcardReexportExcludedNames`.
    */
   readonly wildcardReexportExcludedNames?: ReadonlySet<string>;
+
+  /** Return a host name proven by the annotation and its lexical bindings.
+   * Null blocks generic dispatch for ambiguous receivers. Program-wide
+   * declarations and receiver-specific assignments still apply. */
+  readonly declaredReceiverType?: (
+    binding: TypeRef,
+    steps: readonly MixedChainStep[] | undefined,
+    indexes: ScopeResolutionIndexes,
+    externalNames: ReadonlySet<string>,
+    site: ReferenceSite,
+  ) => string | null | undefined;
 
   /**
    * Check whether another file can replace a host receiver in the caller's

@@ -83,6 +83,125 @@ function implicit(rows: Local) { rows[1].save(); Local.prototype[1].save(); }`,
   );
 });
 
+it('resolves derived class indexes after checking exact inherited keys on both sides', async () => {
+  await assertCachedCalls(
+    {
+      'lib.ts': `export class Item { save() {} }
+export class RecordValue { save() {} }
+class Narrow extends Item { override save() {} }
+class Special extends RecordValue { override save() {} }
+export class Base {
+  0!: Narrow;
+  static 1: Special;
+  2!: any;
+  static 3: any;
+}
+export class Parent<T> { 0!: T; }
+export class Empty {}`,
+      'app.ts': `import { Base as Source, Empty, Item, RecordValue, Parent } from './lib.js';
+class Narrow { save() {} }
+class Special { save() {} }
+class Store extends Source {
+  static [n: number]: RecordValue;
+  [n: number]: Item;
+}
+function own() { Store[0].save(); }
+function ownInstance(rows: Store) { rows[1].save(); }
+function inherited() { Store['1'].save(); }
+function inheritedInstance(rows: Store) { rows[0].save(); }
+function prototype() { Store.prototype[0].save(); }
+function hidden(rows: Store) { rows[2].save(); Store[3].save(); }
+function invalid(rows: Store) { rows['bad'].save(); Store['bad'].save(); }
+class Unresolved<T> extends Missing { [n: number]: Item; }
+function missing(rows: Unresolved<Narrow>) { rows[0].save(); }
+class StaticOnly<T> { static [n: number]: Item; }
+function wrongSide(rows: StaticOnly<Narrow>) { rows[0].save(); }
+class Dictionary<T> extends Empty { [name: string]: T; }
+function generic(rows: Dictionary<Narrow>) { rows['key'].save(); }
+class Selected<T> extends Parent<Special> { [n: number]: Item; }
+function selected(rows: Selected<Item>) { rows[0].save(); }
+class Collection extends Array<Item> { [n: number]: Special; }
+function narrowed(rows: Collection) { rows[0].save(); }
+const key = 4;
+class Hidden { [key]!: any; static [key]: any; }
+class Opaque extends Hidden { [n: number]: Item; static [n: number]: RecordValue; }
+function blocked(rows: Opaque) { rows[4].save(); Opaque[4].save(); }`,
+    },
+    [
+      'Function:app.ts:own -> Method:lib.ts:RecordValue.save#0',
+      'Function:app.ts:ownInstance -> Method:lib.ts:Item.save#0',
+      'Function:app.ts:inherited -> Method:lib.ts:Special.save#0',
+      'Function:app.ts:inheritedInstance -> Method:lib.ts:Narrow.save#0',
+      'Function:app.ts:prototype -> Method:lib.ts:Narrow.save#0',
+      'Function:app.ts:generic -> Method:app.ts:Narrow.save#0',
+      'Function:app.ts:selected -> Method:app.ts:Special.save#0',
+      'Function:app.ts:narrowed -> Method:app.ts:Special.save#0',
+    ],
+  );
+});
+
+it('respects inherited numeric indexes and blocks opaque or merged keys on replay', async () => {
+  await assertCachedCalls(
+    {
+      'lib.ts': 'export class Remote {}',
+      'app.ts': `import { Remote } from './lib.js';
+declare module './lib.js' { interface Remote { 2: any; } }
+class Entry { save() {} }
+class Fine extends Entry { override save() {} }
+declare const opaque: any;
+class Base { 'long-key' = opaque; }
+class Store extends Base { [name: string]: Entry; }
+function blocked(rows: Store) { rows['long-key'].save(); }
+function indexed(rows: Store) { rows['other'].save(); }
+class Augmented extends Remote { [n: number]: Entry; }
+function augmented(rows: Augmented) { rows[2].save(); }
+class Merged {}
+interface Merged { 0: any; }
+class Instance extends Merged { [n: number]: Entry; }
+function hidden(rows: Instance) { rows[0].save(); }
+class Host {}
+namespace Host { export const hidden = opaque; }
+class Registry extends Host { static [name: string]: Entry; }
+function hiddenStatic() { Registry['hidden'].save(); }
+class Numeric { [n: number]: Fine; static [n: number]: Fine; }
+class Strings extends Numeric { [k: string]: Entry; static [k: string]: Entry; }
+function number(rows: Strings) { rows[1].save(); }
+function numberStatic() { Strings[1].save(); }
+function text(rows: Strings) { rows['text'].save(); }
+class Decoy { save() {} }
+class Union<T> extends Base { [n: number]: Entry | Fine; }
+function ambiguous(rows: Union<Decoy>) { rows[0].save(); }
+class Choice extends Base { [n: number]: Entry | Fine; 1!: Fine; }
+function explicit(rows: Choice) { rows[1].save(); }`,
+    },
+    [
+      'Function:app.ts:indexed -> Method:app.ts:Entry.save#0',
+      'Function:app.ts:number -> Method:app.ts:Fine.save#0',
+      'Function:app.ts:numberStatic -> Method:app.ts:Entry.save#0',
+      'Function:app.ts:text -> Method:app.ts:Entry.save#0',
+      'Function:app.ts:explicit -> Method:app.ts:Fine.save#0',
+    ],
+  );
+});
+
+it('rejects ambiguous generic class indexes even without other indexed declarations', async () => {
+  const files = {
+    'rows.ts': `export {};
+class Left { save() {} }
+class Right { save() {} }
+class Decoy { save() {} }
+class Base {}
+class Derived<T> extends Base { [n: number]: Left | Right; }
+class Plain<T> { [n: number]: Left | Right; }
+function read(a: Derived<Decoy>, b: Plain<Decoy>) { a[1].save(); b[1].save(); }`,
+  };
+  await assertCachedCalls(files, []);
+  await assertCachedCalls(
+    { ...files, 'unrelated.ts': 'export class Values<T> { [n: number]: T; }' },
+    [],
+  );
+});
+
 it('captures each typed local once without copying the whole annotation to every binding', () => {
   const names = Array.from({ length: 32 }, (_, i) => 'item' + i);
   const types = names.map((_, i) => (i % 2 ? 'Blue' : 'Red'));

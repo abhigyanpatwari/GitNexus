@@ -21,7 +21,8 @@ import {
   isComponentHelper,
   isRegistrationHandle,
 } from '../../ts-js-hoc-utils.js';
-import { methodPropertyName } from './identifiers.js';
+import { canonicalTypeScriptName, methodPropertyName } from './identifiers.js';
+import { singleReturnExpression } from './default-factory.js';
 
 export const callableKinds: ReadonlySet<string> = new Set([
   'arrow_function',
@@ -137,6 +138,53 @@ export function immediateInvocation(node: SyntaxNode) {
     : undefined;
 }
 
+function soleChild(parent: SyntaxNode) {
+  let value: SyntaxNode | undefined;
+  for (let child = parent.firstNamedChild; child; child = child.nextNamedSibling) {
+    if (child.isExtra) continue;
+    if (value) return;
+    value = child;
+  }
+  return value;
+}
+
+function directParameterCall(owner: SyntaxNode) {
+  const list = owner.childForFieldName('parameters');
+  const slot = list ? soleChild(list) : owner.childForFieldName('parameter');
+  const parameter = slot?.childForFieldName('pattern') ?? slot;
+  if (parameter?.type !== 'identifier' || slot?.childForFieldName('value')) return;
+
+  const body = owner.childForFieldName('body');
+  const call = body?.type === 'statement_block' ? singleReturnExpression(owner) : body;
+  if (call?.type !== 'call_expression') return;
+  const callee = call.childForFieldName('function');
+  if (
+    callee?.type === 'identifier' &&
+    canonicalTypeScriptName(callee.text) === canonicalTypeScriptName(parameter.text)
+  )
+    return call;
+}
+
+/** A sole literal argument reaches a sole plain parameter. Requiring its call
+ * to be the entire body excludes preceding writes and dynamic rebinding. */
+export function immediateArgumentInvocation(node: SyntaxNode) {
+  const args = node.parent;
+  if (args?.type !== 'arguments' || node.childForFieldName('name')) return;
+  const outer = args.parent;
+  if (outer?.type !== 'call_expression') return;
+  const group = outer.childForFieldName('function');
+  if (group?.type !== 'parenthesized_expression' || soleChild(args)?.id !== node.id) return;
+  const owner = soleChild(group);
+  if (
+    !owner ||
+    (owner.type !== 'arrow_function' && owner.type !== 'function_expression') ||
+    owner.childForFieldName('name')
+  )
+    return;
+  const call = directParameterCall(owner);
+  if (call) return { owner, call };
+}
+
 /** Direct callees, exported expressions, callbacks and returns may lack a local binding. */
 export function unboundCallableName(node: SyntaxNode): string | undefined {
   if (!callableKinds.has(node.type)) return undefined;
@@ -150,7 +198,7 @@ export function unboundCallableName(node: SyntaxNode): string | undefined {
   const isCallback =
     parent?.type === 'arguments' &&
     parent.parent?.type === 'call_expression' &&
-    parent.parent.parent?.type === 'expression_statement';
+    (parent.parent.parent?.type === 'expression_statement' || immediateArgumentInvocation(node));
   // A returned array can contain several callers, each with its own source span.
   const result = parent?.type === 'array' ? parent : node;
   const owner = result.parent;
@@ -197,6 +245,7 @@ export function unboundCallableQuery(
   anchor: 'definition.function' | 'declaration.function',
 ): string {
   const marker = anchor === 'declaration.function' ? ' @callable.unbound' : '';
+  const argument = anchor === 'declaration.function' ? ' @callable.argument' : '';
   // Use the public ESM name while keeping the body at the callable's own position.
   const name = anchor === 'declaration.function' ? 'declaration.name' : 'name';
   const anonymous = '[(arrow_function) (function_expression !name) (generator_function !name)]';
@@ -212,6 +261,8 @@ export function unboundCallableQuery(
 (expression_statement
   (call_expression
     arguments: (arguments ${callable})))
+(call_expression function: (parenthesized_expression [(arrow_function) (function_expression !name)])
+  arguments: (arguments . (comment)* ${anonymous} @${anchor}${argument} (comment)* .))
 (assignment_expression left: (identifier) right: ${callable})
 (return_statement ${callable})
 (return_statement (array ${callable}))

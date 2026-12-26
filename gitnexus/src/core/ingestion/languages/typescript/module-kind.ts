@@ -24,6 +24,7 @@ export type ParamAccessGuard = true | 'null';
 type DeclarationScope = ReceiverFacts & {
   kind: 'typescript-declarations';
   commonJs: boolean;
+  commonJsObjectExport?: true;
   script: boolean;
   globalNames: string[];
   scriptNames?: string[];
@@ -362,7 +363,15 @@ export function recordCommonJsModuleKind(
   const metadata = collectModuleDeclarations(root, filePath, externalModule, sourceText, captures);
   if (metadata) Object.assign(ensureDeclarationScope(pending), metadata);
   if (externalModule) return;
-  if (/\.[cm]?jsx?$/i.test(filePath) && hasCompilerCommonJsIndicator(root)) return;
+  if (/\.[cm]?jsx?$/i.test(filePath)) {
+    const declarations = pending;
+    if (
+      hasCompilerCommonJsIndicator(root, () => {
+        ensureDeclarationScope(declarations).commonJsObjectExport = true;
+      })
+    )
+      return;
+  }
   recordScriptCandidate(root, filePath, pending);
 }
 

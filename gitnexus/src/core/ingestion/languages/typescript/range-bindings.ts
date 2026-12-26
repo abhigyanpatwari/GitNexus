@@ -2,6 +2,8 @@ import {
   makeScopeId,
   soleBindingDefinition,
   type CallResultAssignmentSite,
+  type IndexOperand,
+  type MixedChainStep,
   type ParsedFile,
   type ReferenceSite,
   type ScopeId,
@@ -21,16 +23,32 @@ import { PROMISE_APPLICATION, awaitedBinding } from './awaited.js';
 import { sourceRangeKey } from '../../utils/ast-helpers.js';
 import { canonicalTypeScriptName } from './identifiers.js';
 import { declarationScope } from './module-kind.js';
-import { MAP_APPLICATION, projectedFieldType, projectedMapAlias } from './type-projections.js';
+import {
+  INTERSECTION_LIMIT,
+  MAP_APPLICATION,
+  projectedCollectionAlias,
+  projectedFieldType,
+  projectedMapAlias,
+} from './type-projections.js';
+import { excludesCollectionHost } from './union-receiver.js';
+import { projectAugmentsArray } from './global-declarations.js';
+import { validateTsIndexElement } from './index-operand.js';
 import {
   atSource,
+  boundIndexSignature,
   builtInContainer,
   projectedSlot,
   uniqueDeclaration,
 } from './index-signatures.js';
-import { isNamedType, tsAppliedName, tsQualifiedTypeLookupSpelling } from './interpret.js';
+import {
+  isNamedType,
+  nonNullableArms,
+  stripNullableUnion,
+  tsAppliedName,
+  tsQualifiedTypeLookupSpelling,
+} from './interpret.js';
 import { ITERABLE_FIELD_PREFIX, ITERATOR_ALIAS_PREFIX, iterableContainer } from './iteration.js';
-import { TUPLE_BINDING_PREFIX, writtenArrayElement } from './tuple-elements.js';
+import { TUPLE_BINDING_PREFIX, tupleElements, writtenArrayElement } from './tuple-elements.js';
 
 /** A constructor default must supply the same owner, even across an imported alias. */
 function matchingDefault(
@@ -273,6 +291,136 @@ function mapArguments(source: TypeRef, indexes: ScopeResolutionIndexes) {
     value: args?.[index] ?? alias.value,
   };
 }
+
+function intrinsicArray(source: TypeRef, name: string, indexes: ScopeResolutionIndexes) {
+  const signature = boundIndexSignature(name, {
+    scope: source.declaredAtScope,
+    position: source.lookupPosition,
+    indexes,
+  });
+  if (
+    signature?.def.type === 'TypeAlias' &&
+    (signature.array === true || signature.tuple) &&
+    !projectAugmentsArray(signature.scope, indexes)
+  )
+    return 'Array';
+}
+
+function externalCollection(
+  name: string,
+  binding: TypeRef,
+  indexes: ScopeResolutionIndexes,
+  externalNames: ReadonlySet<string>,
+) {
+  if (writtenArrayElement(name) || tupleElements(name))
+    return projectAugmentsArray(binding.declaredAtScope, indexes) ? undefined : 'Array';
+  const global = name.startsWith('globalThis.');
+  const host = global ? name.slice('globalThis.'.length) : name;
+  if (externalNames.has(host) && builtInContainer(global ? 'globalThis' : name, binding, indexes))
+    return host;
+}
+
+/** A generic registration cannot identify the callee while a host object
+ * remains a possible receiver. Guards must concern this exact value. */
+function hasCollectionAlternative(
+  arms: readonly string[],
+  binding: TypeRef,
+  indexes: ScopeResolutionIndexes,
+  externalNames: ReadonlySet<string>,
+  site?: ReferenceSite,
+) {
+  for (const arm of arms) {
+    const host = externalCollection(tsAppliedName(arm) ?? arm, binding, indexes, externalNames);
+    if (host && (!site || !excludesCollectionHost(site, host, indexes))) return true;
+  }
+  return false;
+}
+
+function declaredCollection(
+  binding: TypeRef,
+  indexes: ScopeResolutionIndexes,
+  externalNames: ReadonlySet<string>,
+  site?: ReferenceSite,
+) {
+  for (let depth = 0; depth < INTERSECTION_LIMIT; depth++) {
+    const spelling = binding.declaredSpelling ?? binding.rawName;
+    const arms = spelling.includes('|') ? nonNullableArms(spelling) : undefined;
+    if (arms && arms.length > 1)
+      return hasCollectionAlternative(arms, binding, indexes, externalNames, site)
+        ? null
+        : undefined;
+    const type = arms?.[0] ?? spelling;
+    const name = tsAppliedName(type) ?? type;
+    const host = externalCollection(name, binding, indexes, externalNames);
+    if (host) return host;
+    if (!isNamedType(name) || bindsTypeParameter(binding.declaredAtScope, name, indexes)) return;
+    const alias = projectedCollectionAlias(name, binding, indexes);
+    if (!alias) return intrinsicArray(binding, name, indexes);
+    binding = alias.source;
+  }
+}
+
+function collectionIndex(
+  source: TypeRef,
+  type: string,
+  index: IndexOperand | undefined,
+  indexes: ScopeResolutionIndexes,
+) {
+  if (index?.kind === 'rejected') return;
+  const operand = index?.kind === 'literal' ? { kind: index.kind, value: index.value } : undefined;
+  const item = validateTsIndexElement(
+    type,
+    {
+      kind: 'index',
+      operand,
+      hasDeclaration: (name) => !builtInContainer(name, source, indexes),
+    },
+    'runtime',
+  );
+  if (item) return atSource(source, source, item);
+}
+
+function collectionStep(
+  source: TypeRef,
+  step: MixedChainStep,
+  indexes: ScopeResolutionIndexes,
+  externalNames: ReadonlySet<string>,
+) {
+  const spelling = source.declaredSpelling ?? source.rawName;
+  const type = stripNullableUnion(spelling);
+  if (step.kind === 'index') return collectionIndex(source, type, step.operand, indexes);
+  if (step.kind !== 'call') return;
+  if (step.name === 'get') {
+    const map = mapArguments(type === spelling ? source : atSource(source, source, type), indexes);
+    if (map) return atSource(source, map.source, map.value);
+    return;
+  }
+  if (step.name !== 'add' && step.name !== 'set') return;
+  const host = declaredCollection(source, indexes, externalNames);
+  if (step.name === 'add' && (host === 'Set' || host === 'WeakSet')) return source;
+  if (step.name === 'set' && (host === 'Map' || host === 'WeakMap')) return source;
+}
+
+/** Aliases use the names in the declaring module. A map value supplied as
+ * a type argument instead keeps the caller's bindings. */
+export const tsDeclaredReceiverType: NonNullable<ScopeResolver['declaredReceiverType']> = (
+  binding,
+  steps,
+  indexes,
+  externalNames,
+  site,
+) => {
+  if (binding.source === 'constructor-inferred' && !binding.rawName.startsWith('globalThis.'))
+    return;
+  if (steps) {
+    for (const step of steps) {
+      const next = collectionStep(binding, step, indexes, externalNames);
+      if (!next) return;
+      binding = next;
+    }
+  }
+  return declaredCollection(binding, indexes, externalNames, steps?.length ? undefined : site);
+};
 
 function mapLookupValue(source: TypeRef, indexes: ScopeResolutionIndexes, actual?: string) {
   const resolved = mapArguments(source, indexes);

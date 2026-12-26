@@ -30,7 +30,16 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import type { SemanticModel } from '../../model/semantic-model.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { declarationScope } from './module-kind.js';
-import { constructorEvidence, constructedResult, projectedOwner } from './type-projections.js';
+import { simpleQualifiedName } from '../../scope-resolution/graph-bridge/ids.js';
+import { classScope } from './awaited.js';
+import {
+  constructorEvidence,
+  constructedResult,
+  privateMemberOwner,
+  projectedOwner,
+  projectionDeclarations,
+  INTERSECTION_LIMIT,
+} from './type-projections.js';
 import { tsQualifiedTypeLookupSpelling } from './interpret.js';
 import {
   declaredNamespaceValue,
@@ -397,6 +406,35 @@ export function constructedBinding(
   return classValue(scope, name, scopes, position) ?? null;
 }
 
+/** Named bindings can omit computed members. Count both declarations at
+ * shared keys (accessors or different sides) and the unnamed indexes. */
+export function classMemberBindings(
+  id: SymbolDefinition['nodeId'],
+  indexes: ScopeResolutionIndexes,
+  domains: number,
+) {
+  const def = indexes.defs.get(id);
+  const at = def?.declarationRange;
+  if (def?.type !== 'Class' || !at) return;
+  const shape = projectionDeclarations(indexes)?.get(def.filePath)?.projections?.[
+    at.startLine + ':' + at.startCol
+  ];
+  if (shape?.kind !== 'shape' || shape.members > INTERSECTION_LIMIT) return;
+  if (shape.bases?.length && !indexes.methodDispatch.mroFor(id).length) return;
+  const scope = classScope(indexes, id);
+  const name = simpleQualifiedName(def);
+  if (!scope?.parent || !name) return;
+  // A merged interface or namespace can add keys absent from the class body.
+  const owners =
+    indexes.bindingAugmentations.get(scope.parent)?.get(name) ??
+    indexes.scopeTree.getScope(scope.parent)?.bindings.get(name);
+  if (owners?.length !== 1) return;
+  const bindings = scope.bindings;
+  let count = domains;
+  for (const group of bindings.values()) count += group.length;
+  if (count === shape.members) return bindings;
+}
+
 export function classValue(
   scope: ScopeId,
   name: string,
@@ -502,6 +540,8 @@ export function receiverTypeIsOutOfScope(
 ): boolean {
   if (!site.explicitReceiver?.name || !owner.qualifiedName) return false;
   if (owner.type !== 'Class' && owner.type !== 'Interface') return false;
+  if (site.name.startsWith('#') && privateMemberOwner(site, indexes)?.nodeId !== owner.nodeId)
+    return true;
   const local = hiddenLocalClass(owner, site.inScope, indexes);
   if (!local && indexes.scopeTree.getScope(site.inScope)?.filePath === owner.filePath) return false;
   const receiver = site.explicitReceiver.name;

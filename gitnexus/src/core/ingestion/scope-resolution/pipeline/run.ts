@@ -2428,6 +2428,7 @@ export function runScopeResolution(
           skipEnclosingClasses: provider.namespaceSkipsEnclosingClasses,
           moduleFileExists: (filePath) => indexes.moduleScopes.get(filePath) !== undefined,
           externalReceiverNames: provider.languageProvider.externalReceiverNames,
+          declaredReceiverType: provider.declaredReceiverType,
           hasGlobalReceiver: provider.createGlobalReceiverLookup?.(
             emitParsedFiles,
             indexes,

@@ -10,6 +10,7 @@ import {
   Accessors,
   View,
   Flags,
+  Selected,
 } from './rows.js';
 
 class Entry {
@@ -209,6 +210,53 @@ export function orderedKeyWrites(rows: Rows) {
   return [before, rows[slot].save()];
 }
 
+export function copiedIndexLiterals(mixed: Mixed, rows: Rows) {
+  const text = '0';
+  let widened = text;
+  const fixed = 0 as const;
+  let exact = fixed;
+  return [mixed[text].save(), mixed[widened].save(), rows[exact].save()];
+}
+
+export function copiedIndexBeforeWrite(rows: Rows) {
+  let slot: 0 | 1 = 0;
+  let saved = slot;
+  slot = 1;
+  return [rows[slot].save(), rows[saved].save()];
+}
+
+export function twoIndexKeys(rows: Rows, slot: 0 | 1) {
+  return slot === 0 ? rows[slot].save() : rows[slot].save();
+}
+
+export function twoTextKeys(rows: Rows, slot: '0' | '1') {
+  if ('1' != slot) {
+    const copy = slot;
+    return rows[copy].save();
+  }
+  return rows[slot].save();
+}
+
+export function updatedParameter(rows: Rows, slot: 0 | 1) {
+  slot = 1;
+  const before = rows[slot].save();
+  slot = 0;
+  return [before, rows[slot].save()];
+}
+
+export function branchUpdate(rows: Rows, slot: 0 | 1) {
+  if (slot === 0) {
+    slot = 1;
+    return rows[slot].save();
+  }
+  return rows[slot].save();
+}
+
+export function orderedReads(mixed: Mixed, name: string) {
+  if (name === '0') return [mixed[name].save(), name = '1', mixed[name].save()];
+  return (name = '0', mixed[name].save());
+}
+
 export function patternKeys(rows: Rows) {
   let slot: 0 | 1 = 0, other: 0 | 1 = 1;
   [other, slot] = [0, 1];
@@ -284,4 +332,20 @@ export function spreadPatternSlots(rows: Rows) {
   const before = rows[slot].save();
   ({value: slot} = {...{value: 0 as const}});
   return [before, rows[slot].save()];
+}
+
+export function guardedLiteral(pair: [Selected, Entry]) {
+  const key = 0;
+  if (key === 0) return pair[key].save();
+}
+
+export function guardedLiteralExit(rows: Rows) {
+  const slot = 0;
+  if (slot !== 0) return;
+  return rows[slot].save();
+}
+
+export function guardedText(dict: Dictionary) {
+  const name = 'start';
+  if ('start' === name) return dict[name].save();
 }

@@ -217,7 +217,9 @@
             "invalidates copied results at nested assignment targets in ts",
             "generators and closures keep the exact caller after replay in ts",
             "immediately invoked functions own their bodies and keep private names in js",
-            "immediately invoked functions own their bodies and keep private names in ts"
+            "immediately invoked functions own their bodies and keep private names in ts",
+            "follows a sole anonymous argument through an immediate parameter call in js",
+            "follows a sole anonymous argument through an immediate parameter call in ts"
           ]
         },
         "typescript/test/resolution/grouped-object-callables.test.ts",
@@ -444,7 +446,15 @@
         },
         "javascript/test/resolution/javascript-numeric-property-keys.test.ts",
         "javascript/test/resolution/javascript-object-literal-this.test.ts",
-        "javascript/test/resolution/local-property-ownership.test.ts",
+        {
+          "test": "javascript/test/resolution/local-property-ownership.test.ts",
+          "cases": [
+            "keeps unreferenced setters from publishing writes in local.js",
+            "activates a replacement literal after its last initializer in local.js",
+            "keeps unreferenced setters from publishing writes in local.ts",
+            "activates a replacement literal after its last initializer in local.ts"
+          ]
+        },
         "typescript/test/resolution/object-literal-owner-resolution.test.ts",
         "typescript/test/resolution/receiver-home-object.test.ts",
         "typescript/test/resolution/static-callable-fields.test.ts",
@@ -644,6 +654,14 @@
         "typescript/test/resolution/type-intersections.test.ts",
         "typescript/test/resolution/type-mapped-keys.test.ts",
         {
+          "test": "typescript/test/resolution/contextual-parameters.test.ts",
+          "cases": [
+            "contextually typed parameters retain the signature module and slot after replay",
+            "an array callback closes over the contextual parameter of its enclosing function",
+            "missing callback or parameter imports never select same-name decoys"
+          ]
+        },
+        {
           "test": "typescript/test/resolution/type-projections.test.ts",
           "cases": [
             "projected receiver calls and type references match the compiler after cache replay",
@@ -654,7 +672,14 @@
             "binds an imported array suffix before a union or intersection in types.tsx",
             "preserves conditional infer boundaries in types.ts",
             "preserves conditional infer boundaries in types.tsx",
-            "projected owners require an exact key, declaration and non-overlapping field"
+            "projected owners require an exact key, declaration and non-overlapping field",
+            "inline imports separate CommonJS object values from exported types",
+            "private members of imported receivers require the declaring class scope",
+            "derived private fields with the same spelling stay distinct across nested classes",
+            "only a whole CommonJS object assignment marks its named properties as values",
+            "a mixed CommonJS assignment keeps value and type publication separate through barrels",
+            "static private names and public string keys stay distinct in app.ts",
+            "static private names and public string keys stay distinct in app.js"
           ]
         },
         {
@@ -663,7 +688,10 @@
             "keeps indexed and saved elements anchored to their original declarations on replay",
             "keeps constructor indexes separate from instance indexes and follows guarded fields on replay",
             "selects named fields and numeric and string indexes by declaration on cold and replayed graphs",
-            "keeps unproved instance and static keys out of wildcard dispatch on replay"
+            "keeps unproved instance and static keys out of wildcard dispatch on replay",
+            "resolves derived class indexes after checking exact inherited keys on both sides",
+            "respects inherited numeric indexes and blocks opaque or merged keys on replay",
+            "rejects ambiguous generic class indexes even without other indexed declarations"
           ]
         },
         "typescript/test/resolution/typed-indexed-invocations.test.ts",
@@ -704,7 +732,8 @@
           "cases": [
             "a value in the same namespace does not mask the merged type",
             "a private type, a conflicting alias and a same-name type outside the namespace are not substitutes",
-            "inline import types follow published namespace members and aliases only"
+            "inline import types follow published namespace members and aliases only",
+            "a named namespace cannot displace an import outside its own scope"
           ]
         },
         "typescript/test/resolution/ambient-namespace-owners.test.ts",
@@ -812,7 +841,13 @@
       "tests": [
         {
           "test": "javascript/test/resolution/javascript-const-references.test.ts",
-          "cases": ["emits ACCESSES from same-file readers of the const"]
+          "cases": [
+            "emits ACCESSES from same-file readers of the const",
+            "reads array elements at their own sites and excludes binding patterns in js",
+            "reads array elements at their own sites and excludes binding patterns in jsx",
+            "reads array elements at their own sites and excludes binding patterns in ts",
+            "reads array elements at their own sites and excludes binding patterns in tsx"
+          ]
         },
         "javascript/test/resolution/javascript-value-refs.test.ts",
         "javascript/test/resolution/value-ref-locality.test.ts",
@@ -837,7 +872,17 @@
         "javascript/test/resolution/parameter-producer.test.ts",
         "javascript/test/resolution/receiver-origin-provider-review.test.ts",
         "javascript/test/resolution/untyped-override-return-matrix.test.ts",
-        "typescript/test/resolution/global-receiver-dispatch.test.ts",
+        {
+          "test": "typescript/test/resolution/global-receiver-dispatch.test.ts",
+          "cases": [
+            "keeps local types, overrides and returned user values separate from the collection",
+            "resolves collection aliases and type arguments at their declaring sites",
+            "uses JSDoc collection annotations without suppressing an application object",
+            "preserves caller types through identity and nullable aliases",
+            "rejects a generic registration for mixed receivers but keeps explicit writes and shadows",
+            "requires a declared collection key before ruling out a receiver"
+          ]
+        },
         "typescript/test/resolution/hoisted-return-opt-in-boundaries.test.ts",
         "typescript/test/resolution/inferred-field-receiver-matrix.test.ts",
         "typescript/test/resolution/receiver-origin-library-boundary.test.ts",

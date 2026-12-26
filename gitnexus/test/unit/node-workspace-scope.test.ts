@@ -42,6 +42,33 @@ afterAll(() => {
 });
 
 describe('workspace boundary', () => {
+  it('keeps Vue configuration snapshots stable while rename reads fresh package data', async () => {
+    const { vueScopeResolver } =
+      await import('../../src/core/ingestion/languages/vue/scope-resolver.js');
+    const { loadResolutionConfig, captureResolutionConfig, refreshResolutionConfig } =
+      vueScopeResolver;
+    if (!loadResolutionConfig || !captureResolutionConfig || !refreshResolutionConfig)
+      throw new Error('Missing configuration hook');
+    const root = repo({ 'app/package.json': '{"type":"module"}' });
+    const files = ['app/Widget.vue'];
+    const configured = (esm: boolean) => ({
+      nodeWorkspacePackages: { packageModules: new Map([['app', esm]]) },
+    });
+    const initial = await loadResolutionConfig(root);
+    const scan = await captureResolutionConfig(root, files);
+    expect(initial).toMatchObject(configured(true));
+    expect(scan).toMatchObject(configured(true));
+
+    fs.writeFileSync(path.join(root, 'app/package.json'), '{"type":"commonjs"}');
+    expect(await refreshResolutionConfig(root, files)).toMatchObject(configured(false));
+    expect(await captureResolutionConfig(root, files)).toMatchObject(configured(true));
+    expect(await captureResolutionConfig(root, [...files])).toMatchObject(configured(false));
+
+    // Previous Vue callers passed a fresh flag before the separate refresh hook.
+    const load: (root: string, fresh?: boolean) => unknown = loadResolutionConfig;
+    expect(await load(root, true)).toMatchObject(configured(false));
+    expect(await load(root)).toMatchObject(configured(true));
+  });
   it('uses the nearest package format beyond the workspace discovery depth', async () => {
     const deep = Array.from({ length: 25 }, (_, i) => `d${i}`).join('/');
     const root = repo({

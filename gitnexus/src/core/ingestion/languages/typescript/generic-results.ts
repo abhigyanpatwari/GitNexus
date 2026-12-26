@@ -46,6 +46,7 @@ import {
   guardedCallBinding,
   guardedReceiverBinding,
   INTERSECTION_LIMIT,
+  privateMemberOwner,
   projectedOwner,
   projectionDeclarations,
   primitiveResultAlias,
@@ -1049,6 +1050,26 @@ function declaredGuardOwner(
   return owner && guardedAliasOwner(owner, prior, site, indexes, current);
 }
 
+/** An ECMAScript private name belongs to the nearest enclosing class
+ * that declares it. A derived instance can carry that base class brand
+ * even when the derived class declares another field with the same name. */
+function privateReceiverOwner(
+  receiver: TypeRef,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+) {
+  const projected = projectedOwner(receiver, site, indexes);
+  const owner = projected === undefined ? instanceOwner(receiver, indexes) : projected;
+  if (!owner) return owner;
+  const lexical = privateMemberOwner(site, indexes);
+  if (!lexical) return null;
+  if (lexical.nodeId === owner.nodeId) return projected;
+  const instance = receiver.lookupPurpose === 'type' || receiver.source === 'constructor-inferred';
+  return instance && indexes.methodDispatch.mroFor(owner.nodeId).includes(lexical.nodeId)
+    ? lexical
+    : null;
+}
+
 // A synthetic block at the member expression gives direct instanceof tests
 // precedence over the receiver declaration. Recover the original binding to
 // preserve a narrower declaration or an earlier positive guard.
@@ -1058,6 +1079,7 @@ export function narrowedReceiverOwner(
   indexes: ScopeResolutionIndexes,
   tested = guardedReceiverBinding(receiver, site, indexes),
 ) {
+  if (site.name.startsWith('#')) return privateReceiverOwner(tested ?? receiver, site, indexes);
   const name = site.explicitReceiver?.name;
   if (!name || !tested) return projectedOwner(receiver, site, indexes);
   const binding =
