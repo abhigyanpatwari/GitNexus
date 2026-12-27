@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
@@ -206,14 +208,25 @@ describe('windowsDllSearchDirs trailing separators', () => {
     ]);
   });
 
-  it('handles a path of many trailing slashes quickly', () => {
-    const start = Date.now();
-    windowsDllSearchDirs(
-      { SystemRoot: 'C:\\Windows', Path: `C:\\x${'\\'.repeat(50_000)}a` },
+  it('handles a path of many slashes quickly, inside a path or at its end', () => {
+    for (const entry of [`C:\\x${'\\'.repeat(50_000)}a`, `C:\\x${'\\'.repeat(50_000)}`]) {
+      const start = Date.now();
+      windowsDllSearchDirs(
+        { SystemRoot: 'C:\\Windows', Path: entry },
+        'C:\\node\\node.exe',
+        'C:\\node',
+      );
+      expect(Date.now() - start).toBeLessThan(1000);
+    }
+  });
+
+  it('treats a folder with many trailing slashes as the same folder', () => {
+    const { dirs } = windowsDllSearchDirs(
+      { SystemRoot: 'C:\\Windows', Path: `C:\\x;C:\\x${'\\'.repeat(50_000)}` },
       'C:\\node\\node.exe',
       'C:\\node',
     );
-    expect(Date.now() - start).toBeLessThan(1000);
+    expect(dirs.filter((d) => d.toLowerCase().startsWith('c:\\x'))).toEqual(['C:\\x']);
   });
 });
 
@@ -244,12 +257,40 @@ describe('skipped network folders in the doctor line (#4812 review)', () => {
 
 describe('probeWindowsOpenSsl3Bounded (#4812 review)', () => {
   it('runs the lookups in a child process and reports what it found', () => {
-    const result = probeWindowsOpenSsl3Bounded(['Q:\\gitnexus-test-no-such-folder']);
-    expect(result).toEqual({
-      status: 'done',
-      probe: { missing: ['libssl-3-x64.dll', 'libcrypto-3-x64.dll'], otherMajors: [] },
-    });
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-openssl-probe-'));
+    try {
+      const result = probeWindowsOpenSsl3Bounded([dir]);
+      expect(result).toEqual({
+        status: 'done',
+        probe: { missing: ['libssl-3-x64.dll', 'libcrypto-3-x64.dll'], otherMajors: [] },
+      });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
+
+  // The probe joins paths with path.win32, so real files only resolve on Windows.
+  it.runIf(process.platform === 'win32')(
+    'finds DLLs that exist in a local folder through the child process',
+    () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-openssl-probe-'));
+      try {
+        for (const dll of ['libssl-3-x64.dll', 'libcrypto-3-x64.dll', 'libssl-4-x64.dll']) {
+          fs.writeFileSync(path.join(dir, dll), '');
+        }
+        const result = probeWindowsOpenSsl3Bounded([dir]);
+        expect(result).toEqual({
+          status: 'done',
+          probe: {
+            missing: [],
+            otherMajors: [{ dll: 'libssl-4-x64.dll', version: 'OpenSSL 4', dir }],
+          },
+        });
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 
   it('maps the child output back to found DLLs', () => {
     const run = (_cmd: string, _args: readonly string[], opts: { input: string }) => {
