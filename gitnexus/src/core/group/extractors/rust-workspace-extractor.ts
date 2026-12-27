@@ -137,17 +137,15 @@ async function scanImports(repoPath: string, knownCrates: Set<string>): Promise<
     //   use crate_name::module::Type;
     //   use crate_name::{Type1, Type2};
     //   use crate_name::module::{Type1, Type2};
-    // A declaration runs to its `;`, over several lines when rustfmt wraps the group.
-    // Comments inside it are consumed whole, so a `;` or `,` in one does not split it.
-    // Each part can match a text in only one way, so a declaration without a `;` fails fast.
-    const useRegex = /^use\s+(\w+)::((?:[^;/]|\/\/[^\n]*\n|\/\*(?:[^*]|\*(?!\/))*\*\/)+);/gm;
+    const useRegex = /^use\s+(\w+)::/gm;
     let match;
     while ((match = useRegex.exec(content)) !== null) {
       const crateName = match[1];
       const originalCrateName = normalizedCrates.get(crateName);
       if (!originalCrateName) continue;
 
-      const importPath = match[2].replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\//g, '').trim();
+      const importPath = readUsePath(content, useRegex.lastIndex);
+      if (importPath === null) continue;
 
       // Handle grouped imports: {Type1, Type2, module::Type3}
       const braceMatch = importPath.match(/\{([^}]+)\}/);
@@ -169,6 +167,39 @@ async function scanImports(repoPath: string, knownCrates: Set<string>): Promise<
   }
 
   return results;
+}
+
+/**
+ * Read a `use` declaration from `start` to its `;`, over several lines when rustfmt wraps the
+ * group, and leave out its comments. Block comments nest in Rust, so a pattern can't skip them.
+ * Returns null for a declaration that never ends, such as an example inside a comment.
+ */
+function readUsePath(content: string, start: number): string | null {
+  let importPath = '';
+  let commentDepth = 0;
+  for (let i = start; i < content.length; i += 1) {
+    const pair = content.slice(i, i + 2);
+    if (pair === '/*') {
+      commentDepth += 1;
+      i += 1;
+    } else if (commentDepth > 0) {
+      if (pair === '*/') {
+        commentDepth -= 1;
+        i += 1;
+      }
+    } else if (pair === '//') {
+      const lineEnd = content.indexOf('\n', i);
+      if (lineEnd === -1) return null;
+      i = lineEnd;
+    } else if (content[i] === ';') {
+      return importPath.trim();
+    } else if (content[i] === '/') {
+      return null;
+    } else {
+      importPath += content[i];
+    }
+  }
+  return null;
 }
 
 /** Extract the final symbol name from a path like `module::submod::TypeName`. */
