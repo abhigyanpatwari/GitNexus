@@ -5,11 +5,8 @@ import {
 } from '../../class-extractors/configs/c-cpp.js';
 import { stripTemplateArguments } from '../../utils/template-arguments.js';
 import { normalizeQualifiedName } from '../../utils/qualified-name.js';
-import {
-  parseTypeParameterList,
-  syntaxOffsets,
-  withoutTypeComments,
-} from '../../utils/type-parameters.js';
+import { cppTemplateParameterName } from './template-parameters.js';
+import { syntaxOffsets, withoutTypeComments } from '../../utils/type-parameters.js';
 
 const CPP_OUT_OF_LINE_SCOPE_TYPES = new Set([
   'namespace_definition',
@@ -328,12 +325,14 @@ function ownerParameters(node: SyntaxNode, levels: number) {
     else if (!OWNER_CONTAINERS.has(p.type)) break;
   }
   const parameters = new Map<string, number>();
+  let position = 0;
   for (const head of heads.reverse()) {
     if (levels-- === 0) break;
-    const list = head.childForFieldName('parameters');
-    if (!list) continue;
-    for (const param of parseTypeParameterList(list.text) ?? []) {
-      parameters.set(param.name, parameters.size);
+    for (const param of head.childForFieldName('parameters')?.namedChildren ?? []) {
+      if (param.type === 'comment') continue;
+      const name = cppTemplateParameterName(param);
+      if (name) parameters.set(name, position);
+      position++;
     }
   }
   return parameters;

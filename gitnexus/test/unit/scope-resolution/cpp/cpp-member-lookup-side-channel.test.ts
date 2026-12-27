@@ -280,6 +280,8 @@ describe('C++ member-lookup capture side-channel', () => {
       'using Same = Primary<int>;',
       'template<api::Size N, auto M = N>',
       'struct Sized {};',
+      'template<api::Size, class T, void (*F)(int n) = nullptr, class U = T>',
+      'using Selected = U;',
     ].join('\n');
     const parsed = extractParsedFile(cppProvider, source, file);
     if (!parsed) throw new Error('Missing C++ captures');
@@ -355,6 +357,13 @@ describe('C++ member-lookup capture side-channel', () => {
       { typeName: 'api::Size' },
       'auto',
     ]);
+    expect(cppTypeNameAt(file, at(38))?.parameterSlots).toEqual([
+      {},
+      { name: 'T' },
+      { name: 'F', defaultType: 'nullptr' },
+      { name: 'U', defaultType: 'T' },
+    ]);
+    expect(cppTypeNameAt(file, at(32))?.parameterSlots).toBeUndefined();
     extractParsedFile(cppProvider, 'struct Changed;', file);
     expect(cppTypeNameAt(file, at(1))?.name).toBe('Changed');
     expect(cppTypeNameAt(file, at(2))).toBeUndefined();
@@ -374,6 +383,26 @@ describe('C++ member-lookup capture side-channel', () => {
     [{ name: 'X', startLine: 1, startCol: 0, templateArity: 1, parameterKinds: ['bad'] }],
     [{ name: 'X', startLine: 1, startCol: 0, templateArity: 1, parameterKinds: [{ typeName: 1 }] }],
     [{ name: 'X', startLine: 1, startCol: 0, templateArity: 2, parameterKinds: ['value'] }],
+    [{ name: 'X', startLine: 1, startCol: 0, parameterKinds: ['type'], parameterSlots: [] }],
+    [{ name: 'X', startLine: 1, startCol: 0, parameterKinds: ['type'], parameterSlots: [null] }],
+    [
+      {
+        name: 'X',
+        startLine: 1,
+        startCol: 0,
+        parameterKinds: ['type'],
+        parameterSlots: [{ name: 0 }],
+      },
+    ],
+    [
+      {
+        name: 'X',
+        startLine: 1,
+        startCol: 0,
+        parameterKinds: ['type'],
+        parameterSlots: [{ defaultType: false }],
+      },
+    ],
     [{ name: null, startLine: 1, startCol: 0 }],
   ])('discards invalid type name evidence (%#)', (record) => {
     const file = 'invalid.cpp';

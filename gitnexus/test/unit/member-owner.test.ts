@@ -265,6 +265,21 @@ describe('findClassNodeByQualifiedName', () => {
     expect(ownerRow(source, cpp)).toBe(row);
   });
 
+  it.each([
+    ['void (*F)()', 'void (*G)()'],
+    ['void (*F)(int n)', 'void (*G)(int)'],
+    ['void (Widget::*F)()', 'void (Widget::*G)()'],
+    ['int (&F)[2]', 'int (&G)[2]'],
+  ])('uses the declarator name in a partial specialization for %s', (first, second) => {
+    const source = [
+      'struct Widget {};',
+      'template<auto, int> struct X;',
+      `template<${first}> struct X<F, 0> { void f(); };`,
+      `template<${second}> void X<G, 0>::f() {}`,
+    ].join('\n');
+    expect(ownerRow(source, cpp)).toBe(2);
+  });
+
   it.each(["'.'", "' '", "'>'"])('keeps %s intact in an explicit owner', (literal) => {
     const source = [
       'template<char C> struct Token {};',

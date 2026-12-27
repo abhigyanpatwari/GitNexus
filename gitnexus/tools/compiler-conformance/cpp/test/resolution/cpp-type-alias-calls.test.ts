@@ -1578,6 +1578,20 @@ describe('C++ type-alias qualified calls', () => {
     `,
   });
 
+  const unnamedParameters = useFixture('cpp-unnamed-parameters', {
+    'main.cpp': `
+      namespace ns { using Int = int; }
+      struct Widget { void run() {} };
+      template<class T, ns::Int> using Front = T;
+      template<ns::Int, class T> using Back = T;
+      void supplied(Front<Widget, 1> v) { v.run(); }
+      void missing(Front<Widget> v) { v.run(); }
+      void wrongKind(Front<Widget, Widget> v) { v.run(); }
+      void wrongFirst(Back<Widget, Widget> v) { v.run(); }
+      void wrongLast(Back<1, 0> v) { v.run(); }
+    `,
+  });
+
   const impl = 'Method:main.cpp:Impl.run#0';
   const api = 'Method:main.cpp:api.Impl.run#0';
   const header = 'Method:api.h:api.Impl.run#0';
@@ -1588,6 +1602,11 @@ describe('C++ type-alias qualified calls', () => {
     ['viaGrant', distinctBases, ['Method:main.cpp:B.run#0']],
     ['viaBase', distinctBases, []],
     ['viaBaseOnD', distinctBases, []],
+    ['supplied', unnamedParameters, ['Method:main.cpp:Widget.run#0']],
+    ['missing', unnamedParameters, []],
+    ['wrongKind', unnamedParameters, []],
+    ['wrongFirst', unnamedParameters, []],
+    ['wrongLast', unnamedParameters, []],
     ['viaUsing', simple, [impl]],
     ['viaTypedef', simple, [impl]],
     ['chain', simple, [impl]],

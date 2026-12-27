@@ -59,6 +59,7 @@ import {
   cppInheritedTypeDeclarations,
   cppMatchesClassTemplate,
   cppNestedTemplatePath,
+  cppTemplateFacts,
   cppTemplateParameterKind,
   cppTypeNameAt,
 } from './member-lookup.js';
@@ -1376,7 +1377,7 @@ function templateBindings(
   const argumentsOf = templateArgumentKeys(
     index.scopes,
     (name, origin, role) => templateArgumentName(name, origin, site, index, role),
-    cppTemplateParameterKind,
+    cppTemplateFacts,
     shapes,
   );
   return { shapes, argumentsOf };

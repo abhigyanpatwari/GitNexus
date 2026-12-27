@@ -23,6 +23,12 @@ import { syntaxOffsets, withoutTypeComments } from '../../utils/type-parameters.
 import { cppInlineNamespaceNames } from './adl.js';
 import { computeCppDeclarationArity } from './arity-metadata.js';
 import {
+  cppParameterSlots,
+  cppTemplateParameterName,
+  type CppParameterSlot,
+  type CppTemplateFacts,
+} from './template-parameters.js';
+import {
   sameTemplateArguments,
   specializedBase,
   templateArgumentKeys,
@@ -108,13 +114,12 @@ export interface CppMemberLookupSideChannel {
   readonly typeNames?: readonly CapturedTypeName[];
 }
 
-interface CapturedTypeName {
+interface CapturedTypeName extends CppTemplateFacts {
   readonly startLine: number;
   readonly startCol: number;
   readonly name: string;
   readonly specialization?: true;
   readonly templateArity?: number;
-  readonly parameterKinds?: readonly CppParameterKind[];
   /** Only present when trailing defaults permit a shorter argument list. */
   readonly requiredTemplateArity?: number;
 }
@@ -523,9 +528,13 @@ export interface QualifiedBaseTemplate extends EnclosingTemplates {
   readonly applied?: BoundTemplate;
 }
 
-export function cppTemplateParameterKind(owner: SymbolDefinition, i: number) {
+export function cppTemplateFacts(owner: SymbolDefinition): CppTemplateFacts | undefined {
   const at = owner.declarationRange;
-  return at ? cppTypeNameAt(owner.filePath, at)?.parameterKinds?.[i] : undefined;
+  return at ? cppTypeNameAt(owner.filePath, at) : undefined;
+}
+
+export function cppTemplateParameterKind(owner: SymbolDefinition, i: number) {
+  return cppTemplateFacts(owner)?.parameterKinds?.[i];
 }
 
 // Bind a using-declaration in its own specialization. A receiver can
@@ -579,7 +588,7 @@ export function cppMatchesClassTemplate(
   const shapes: ArgumentShapes | undefined =
     applied?.shapes ?? (candidates || receiver.typeParameters?.length ? new Map() : undefined);
   const argumentsOf =
-    applied?.argumentsOf ?? templateArgumentKeys(scopes, resolve, cppTemplateParameterKind, shapes);
+    applied?.argumentsOf ?? templateArgumentKeys(scopes, resolve, cppTemplateFacts, shapes);
   const initial = receiverTemplateArguments(receiver, site, scopes, resolve, argumentsOf, shapes);
   const wanted = declaring
     ? introducedArguments(receiver, declaring, target, written, { initial, scopes, argumentsOf })
@@ -705,22 +714,18 @@ export function clearCppMemberLookupState(): void {
 }
 
 function permitsFixedTarget(param: SyntaxNode, target: string | ReadonlySet<string>): boolean {
-  let name: string | undefined;
   switch (param.type) {
     case 'type_parameter_declaration':
-      name = directChildOfType(param, 'type_identifier')?.text;
-      break;
     case 'optional_type_parameter_declaration':
-      name = param.childForFieldName('name')?.text;
-      break;
     case 'parameter_declaration':
     case 'optional_parameter_declaration':
-      name = param.childForFieldName('declarator')?.text;
       break;
     default:
       // Packs and template-template parameters need different matching rules.
       return false;
   }
+  if (!target) return true;
+  const name = cppTemplateParameterName(param);
   return !name || (typeof target === 'string' ? name !== target : !target.has(name));
 }
 
@@ -911,7 +916,13 @@ export function captureCppMemberLookupFacts(root: SyntaxNode, filePath: string):
         // The target needs substitution. Record the kinds for nested
         // arguments without offering it to the fixed-target shortcut.
         const kinds = templateParameterFacts(node.parent, '')?.parameterKinds;
-        if (kinds) record(node, name.text, { parameterKinds: kinds });
+        const params = node.parent.childForFieldName('parameters');
+        if (!kinds || !params) return;
+        const parameterSlots = cppParameterSlots(params);
+        record(node, name.text, {
+          parameterKinds: kinds,
+          ...(parameterSlots && { parameterSlots }),
+        });
       }
     }
   }
@@ -964,11 +975,29 @@ function hasBaseNames(entry: Partial<CapturedBaseEdge> | undefined): boolean {
   );
 }
 
+function validParameterSlot(slot: CppParameterSlot): boolean {
+  return (
+    !!slot &&
+    typeof slot === 'object' &&
+    !Array.isArray(slot) &&
+    (slot.name === undefined || typeof slot.name === 'string') &&
+    (slot.defaultType === undefined || typeof slot.defaultType === 'string')
+  );
+}
+
 function validAliasArity({
   templateArity: total,
   requiredTemplateArity: required,
   parameterKinds,
+  parameterSlots,
 }: CapturedTypeName): boolean {
+  if (
+    parameterSlots !== undefined &&
+    (!Array.isArray(parameterSlots) ||
+      parameterSlots.length !== parameterKinds?.length ||
+      !parameterSlots.every(validParameterSlot))
+  )
+    return false;
   if (
     parameterKinds !== undefined &&
     (!Array.isArray(parameterKinds) ||

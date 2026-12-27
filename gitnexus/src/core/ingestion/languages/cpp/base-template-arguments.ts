@@ -14,6 +14,7 @@ import {
   type CppParameterKind,
 } from './integer-literal.js';
 import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
+import type { CppTemplateFacts } from './template-parameters.js';
 import {
   matchCppSpecializationTerms,
   parseCppTypeTerm,
@@ -112,7 +113,7 @@ function qualifiedName(term: Extract<CppTypeTerm, { name: string }>) {
 export function templateArgumentKeys(
   scopes: ScopeResolutionIndexes,
   resolve: ResolveArgument,
-  parameterKind: ParameterKindOf,
+  facts: (owner: SymbolDefinition) => CppTemplateFacts | undefined,
   shapes?: ArgumentShapes,
 ) {
   let compounds: Map<string, string> | undefined;
@@ -167,7 +168,9 @@ export function templateArgumentKeys(
   ): (Argument | undefined)[] | undefined {
     const parsed = typeof list === 'string' ? parseArguments(list, scopes) : list;
     if (!parsed) return;
-    const params = origin && 'nodeId' in origin ? origin.typeParameters : undefined;
+    const owner = origin && 'nodeId' in origin ? origin : undefined;
+    const slots = owner?.type === 'Typedef' ? facts(owner)?.parameterSlots : undefined;
+    const params = slots ?? owner?.typeParameters;
     function lookup(name: string): Argument | undefined {
       if (CPP_FUNDAMENTAL_POINTEE.test(name)) return { id: name, cv: 'none' };
       if (VALUE_ARGUMENT.test(name)) return { id: name, cv: 'none', isValue: true };
@@ -217,14 +220,13 @@ export function templateArgumentKeys(
   // For <unsigned N, auto M = N>, M deduces unsigned even for A<1>.
   function bindValue(
     owner: SymbolDefinition,
-    i: number,
+    kind: CppParameterKind | undefined,
     arg: Argument | undefined,
     args: ArgumentList,
   ) {
     // A null pointer constant retains its identity for pointer,
     // member-pointer and decltype(nullptr) parameters.
     if (!arg?.isValue || arg.id === 'nullptr') return arg;
-    let kind = parameterKind(owner, i);
     if (typeof kind === 'object') {
       // A typedef or earlier type parameter is bound where the template
       // was declared. A missing type cannot justify an int conversion.
@@ -239,8 +241,12 @@ export function templateArgumentKeys(
 
   // Expand defaults at every template-id, including nested ones. A default
   // may refer to an earlier parameter, or lead back to itself in broken code.
-  function fillDefaults(owner: SymbolDefinition, args: (Argument | undefined)[]): boolean {
-    const params = owner.typeParameters;
+  function fillDefaults(
+    owner: SymbolDefinition,
+    args: (Argument | undefined)[],
+    info?: CppTemplateFacts,
+  ): boolean {
+    const params = info?.parameterSlots ?? owner.typeParameters;
     if (!params || args.length >= params.length) return true;
     expanding ??= new Set();
     if (expanding.has(owner.nodeId) || --remaining < 0) return false;
@@ -248,16 +254,20 @@ export function templateArgumentKeys(
     for (let i = args.length; i < params.length; i++) {
       const fallback = params[i].defaultType;
       const arg = fallback ? substitute('<' + fallback + '>', owner, args)?.[0] : undefined;
-      args.push(bindValue(owner, i, arg, args));
+      args.push(bindValue(owner, info?.parameterKinds?.[i], arg, args));
     }
     expanding.delete(owner.nodeId);
     return true;
   }
 
-  function validAliasArguments(owner: SymbolDefinition, args: ArgumentList) {
-    if (owner.typeParameters?.length !== args.length) return false;
+  function validAliasArguments(
+    owner: SymbolDefinition,
+    args: ArgumentList,
+    info?: CppTemplateFacts,
+  ) {
+    if ((info?.parameterSlots ?? owner.typeParameters)?.length !== args.length) return false;
     return args.every((arg, index) => {
-      const kind = parameterKind(owner, index);
+      const kind = info?.parameterKinds?.[index];
       if (!arg || !kind) return false;
       return !!arg.isValue === (kind !== 'type');
     });
@@ -268,9 +278,18 @@ export function templateArgumentKeys(
     args: (Argument | undefined)[],
   ): ArgumentList | undefined {
     if (!owner) return args;
-    for (let i = 0; i < args.length; i++) args[i] = bindValue(owner, i, args[i], args);
-    if (!fillDefaults(owner, args)) return;
-    if (owner.type === 'Typedef' && !validAliasArguments(owner, args)) return;
+    // Fully supplied class type arguments require neither conversion nor defaults.
+    if (
+      owner.type !== 'Typedef' &&
+      args.length >= (owner.typeParameters?.length ?? 0) &&
+      !args.some((arg) => arg?.isValue)
+    )
+      return args;
+    const info = facts(owner);
+    for (let i = 0; i < args.length; i++)
+      args[i] = bindValue(owner, info?.parameterKinds?.[i], args[i], args);
+    if (!fillDefaults(owner, args, info)) return;
+    if (owner.type === 'Typedef' && !validAliasArguments(owner, args, info)) return;
     return args;
   }
 
@@ -368,6 +387,8 @@ export function specializedBase(
     if (!patterns) incomplete = true;
     return patterns;
   });
+  // The matcher returns an exact specialization before visiting partials.
+  // Only an unparsed pattern in a tier we actually searched can block it.
   if (incomplete || match === 'ambiguous') return;
   return match[0] ?? primary;
 }
