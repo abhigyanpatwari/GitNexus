@@ -345,6 +345,16 @@ describe('RustWorkspaceExtractor', () => {
       'use std::fmt;\nuse shared::Foo;\nuse shared::Bar;\n',
       ['Bar', 'Foo'],
     ],
+    [
+      'below an unfinished example in a block comment',
+      '/*\nuse example::Thing\n*/\nuse shared::Foo;\n',
+      ['Foo'],
+    ],
+    [
+      'with comments inside the group',
+      'use shared::{\n    Bar, // the bar; not the baz\n    /* and */ Foo,\n};\n',
+      ['Bar', 'Foo'],
+    ],
   ])('links a use declaration %s', async (_name, source, symbols) => {
     await writeFile('lib/Cargo.toml', '[package]\nname = "shared"\nversion = "0.1.0"\n');
     await writeFile(
