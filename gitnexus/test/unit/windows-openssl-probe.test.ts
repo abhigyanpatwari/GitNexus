@@ -13,31 +13,76 @@ const fakeFs = (files: readonly string[]) => {
 };
 
 describe('windowsDllSearchDirs', () => {
-  it('lists the Node folder, the system folders, then PATH, without duplicates', () => {
+  it('lists the Node folder, the system folders, the current folder, then PATH, without duplicates', () => {
     const dirs = windowsDllSearchDirs(
       {
         SystemRoot: 'C:\\Windows',
-        Path: 'C:\\Tools;;"C:\\Program Files\\OpenSSL\\bin";c:\\windows\\system32;C:\\Tools\\',
+        Path: 'C:\\Tools;;"C:\\Program Files\\OpenSSL\\bin";c:\\windows\\system32;C:\\Tools\\;D:\\repo',
       },
       'C:\\Program Files\\nodejs\\node.exe',
+      'D:\\repo',
     );
     expect(dirs).toEqual([
       'C:\\Program Files\\nodejs',
       'C:\\Windows\\System32',
       'C:\\Windows',
+      'D:\\repo',
       'C:\\Tools',
       'C:\\Program Files\\OpenSSL\\bin',
     ]);
   });
 
   it('falls back to C:\\Windows when no system root is set', () => {
-    const dirs = windowsDllSearchDirs({}, 'D:\\node\\node.exe');
-    expect(dirs).toEqual(['D:\\node', 'C:\\Windows\\System32', 'C:\\Windows']);
+    const dirs = windowsDllSearchDirs({}, 'D:\\node\\node.exe', 'D:\\repo');
+    expect(dirs).toEqual(['D:\\node', 'C:\\Windows\\System32', 'C:\\Windows', 'D:\\repo']);
+  });
+
+  it('skips UNC network paths, which can block on an unreachable share', () => {
+    const dirs = windowsDllSearchDirs(
+      {
+        SystemRoot: 'C:\\Windows',
+        Path: '\\\\fileserver\\tools;\\\\?\\UNC\\fileserver\\bin;//fileserver/x;\\\\?\\C:\\Long\\bin;Z:\\mapped',
+      },
+      'C:\\node\\node.exe',
+      '\\\\fileserver\\home\\repo',
+    );
+    expect(dirs).toEqual([
+      'C:\\node',
+      'C:\\Windows\\System32',
+      'C:\\Windows',
+      '\\\\?\\C:\\Long\\bin',
+      'Z:\\mapped',
+    ]);
   });
 });
 
 describe('probeWindowsOpenSsl3', () => {
   const dirs = ['C:\\nodejs', 'C:\\Windows\\System32', 'C:\\OpenSSL\\bin'];
+
+  it('finds OpenSSL 3 in the current folder', () => {
+    const searched = windowsDllSearchDirs(
+      { SystemRoot: 'C:\\Windows', Path: '' },
+      'C:\\nodejs\\node.exe',
+      'D:\\app',
+    );
+    const exists = fakeFs(['D:\\app\\libssl-3-x64.dll', 'D:\\app\\libcrypto-3-x64.dll']);
+    expect(probeWindowsOpenSsl3(searched, exists).missing).toEqual([]);
+  });
+
+  it('never touches a UNC PATH entry', () => {
+    const searched = windowsDllSearchDirs(
+      { SystemRoot: 'C:\\Windows', Path: '\\\\offline-share\\bin' },
+      'C:\\nodejs\\node.exe',
+      'D:\\app',
+    );
+    const touched: string[] = [];
+    probeWindowsOpenSsl3(searched, (file) => {
+      touched.push(file);
+      return false;
+    });
+    expect(touched.length).toBeGreaterThan(0);
+    expect(touched.some((f) => f.startsWith('\\\\'))).toBe(false);
+  });
 
   it('reports nothing missing when both OpenSSL 3 DLLs resolve', () => {
     const exists = fakeFs([

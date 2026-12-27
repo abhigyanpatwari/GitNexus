@@ -41,14 +41,25 @@ export interface WindowsOpenSslProbe {
 }
 
 /**
- * The directories the Windows loader searches for an imported DLL, in a
- * simplified order: the folder of the Node executable, the system directory
- * and the Windows directory, then each `PATH` entry. Duplicates and empty
- * entries are dropped.
+ * A UNC network path (`\\server\share`, `\\?\UNC\server\share`). Checking a
+ * file on an unreachable share can block for the network timeout, so the probe
+ * skips these. Local device paths such as `\\?\C:\...` are kept.
+ */
+const isUncPath = (dir: string): boolean =>
+  /^[\\/]{2}/.test(dir) && !/^[\\/]{2}[?.][\\/][A-Za-z]:/.test(dir);
+
+/**
+ * The directories the Windows loader searches for an imported DLL, in the
+ * standard order (safe DLL search mode): the folder of the Node executable,
+ * the system directory, the Windows directory, the current directory, then
+ * each `PATH` entry. Duplicates, empty entries and UNC network paths are
+ * dropped. A mapped drive letter cannot be told apart from a local drive
+ * without a filesystem call, so it is still checked.
  */
 export function windowsDllSearchDirs(
   env: NodeJS.ProcessEnv = process.env,
   execPath: string = process.execPath,
+  cwd: string = process.cwd(),
 ): string[] {
   const winPath = path.win32;
   const systemRoot = env.SystemRoot ?? env.SYSTEMROOT ?? env.windir ?? 'C:\\Windows';
@@ -57,13 +68,14 @@ export function windowsDllSearchDirs(
     winPath.dirname(execPath),
     winPath.join(systemRoot, 'System32'),
     systemRoot,
+    cwd,
     ...pathValue.split(';'),
   ];
   const seen = new Set<string>();
   const dirs: string[] = [];
   for (const raw of candidates) {
     const dir = raw.trim().replace(/^"(.*)"$/, '$1');
-    if (dir.length === 0) continue;
+    if (dir.length === 0 || isUncPath(dir)) continue;
     // `C:\Tools\` and `c:\tools` are the same folder. Keep a drive root's slash.
     const key = winPath
       .normalize(dir)
@@ -117,7 +129,7 @@ export function windowsOpenSslDoctorLine(
   }
   let line =
     `OpenSSL 3 check: ${probe.missing.join(' and ')} not found next to Node, in the Windows ` +
-    'system folder or on PATH. Install OpenSSL 3.x (x64) as a system runtime; OpenSSL 4.x ' +
+    'folders, in the current folder or on a local PATH entry. Install OpenSSL 3.x (x64) as a system runtime; OpenSSL 4.x ' +
     'does not provide these files.';
   for (const other of probe.otherMajors) {
     line +=
