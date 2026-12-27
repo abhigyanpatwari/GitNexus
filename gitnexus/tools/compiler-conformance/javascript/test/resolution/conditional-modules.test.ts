@@ -1397,6 +1397,38 @@ it('selects a nested CommonJS main after file probes and before the directory in
   }
 });
 
+it('captures a manifest-only require directory beyond the workspace scan', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-manifest-only-'));
+  try {
+    const prefix = 'd/'.repeat(26);
+    const dir = prefix + 'lib';
+    const manifest = dir + '/package.json';
+    const draw = 'exports.draw = function draw() {};';
+    const files = {
+      [manifest]: '{"main":"../one.js"}',
+      [prefix + 'one.js']: draw,
+      [prefix + 'two.js']: draw,
+      'app.cjs': `const {draw}=require('./${dir}'); function render(){draw()}`,
+    };
+    writeFixtureRepo(root, files);
+    const first = prefix + 'one.js';
+    const second = prefix + 'two.js';
+    const scanFiles = Object.keys(files);
+    const before = await loadNodeWorkspacePackages(root, { scanFiles });
+    assert.deepEqual(nodeTargets(root, ['./' + dir]), [[null, first]]);
+    await assertModuleCalls(root, [['app.cjs', first]]);
+    assert.equal(before?.directoryMains?.get(dir), first);
+    await writeFile(path.join(root, manifest), '{"main":"../two.js"}');
+    const after = await loadNodeWorkspacePackages(root, { scanFiles: [...scanFiles] });
+    assert.deepEqual(nodeTargets(root, ['./' + dir]), [[null, second]]);
+    assert.equal(before?.directoryMains?.get(dir), first);
+    assert.equal(after?.directoryMains?.get(dir), second);
+    await assertModuleCalls(root, [['app.cjs', second]]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 it('validates CommonJS directory manifests inside and beyond the workspace scan', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-directory-config-'));
   try {

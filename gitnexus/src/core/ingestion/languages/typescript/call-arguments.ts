@@ -2217,7 +2217,14 @@ function coversOverload(candidate: SpecializedMethodContract, contract: Speciali
   const { types: parameters, result, variadic } = candidate;
   const required = contract.types;
   if (!compatibleContractReceivers(candidate.receiver, contract.receiver)) return false;
-  if (!primitiveTypes.has(result) && result !== 'void' && !result.startsWith('00')) return false;
+  // Unlike a method parameter, the implementation result must flow into
+  // the declared result. A void contract discards the result entirely.
+  if (
+    result !== contract.result &&
+    contract.result !== 'void' &&
+    !coversContractParameter(contractMembers(contract.result), contractMembers(result))
+  )
+    return false;
   if (variadic !== contract.variadic) return compatibleMixedParameters(candidate, contract);
   if (parameters.length !== required.length) return false;
   // Accepting an explicit undefined does not make an argument omittable.

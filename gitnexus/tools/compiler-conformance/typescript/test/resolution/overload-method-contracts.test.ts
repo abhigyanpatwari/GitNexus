@@ -1629,6 +1629,75 @@ export class Ordinary implements Lookup {
   );
 });
 
+it('checks overloaded results covariantly and rejects a wider result', async () => {
+  await assertContracts(
+    {
+      'api.ts': `export interface Result {
+  pick(x: string): string | number;
+  pick(x: number): string | number;
+}
+export interface Narrow {
+  pick(x: string): string;
+  pick(x: number): string;
+}`,
+      'app.ts': `import type { Result, Narrow } from './api.js';
+export class Text implements Result {
+  pick(x: string | number): string { return '' }
+}
+export class Literal implements Result {
+  pick(x: string | number): 'ok' { return 'ok' }
+}
+export class TooWide implements Narrow {
+  pick(x: string | number): string | number { return x }
+}
+export class Wrong implements Result {
+  pick(x: string | number): boolean { return true }
+}`,
+    },
+    ['app.ts:9:2 TS2416', 'app.ts:12:2 TS2416'],
+    [
+      ['Method:app.ts:Literal.pick#1', 'Method:api.ts:Result.pick#1@2:2'],
+      ['Method:app.ts:Text.pick#1', 'Method:api.ts:Result.pick#1@2:2'],
+    ],
+  );
+});
+
+it('binds structural overload defaults in the declaring file without relying on another signature', async () => {
+  await assertContracts(
+    {
+      'api.ts': `export class Token { private tag = 1 }
+export interface Values<T = { x: string }> {
+  put(x: T): void;
+  put(x: number): void;
+}
+export interface Items<T = { key: Token }> {
+  read(x: T): void;
+  read(x: string): void;
+}`,
+      'app.ts': `import type { Values, Items, Token as Imported } from './api.js';
+class Token { private tag = 1 }
+export class Valid implements Values, Items {
+  put(x: { x: string }): void;
+  put(x: number): void;
+  put(x: unknown): void {}
+  read(x: { key: Imported }): void;
+  read(x: string): void;
+  read(x: unknown): void {}
+}
+export class Decoy implements Items {
+  read(x: { key: Token }): void;
+  read(x: string): void;
+  read(x: unknown): void {}
+}`,
+    },
+    ['app.ts:12:2 TS2416', 'app.ts:13:2 TS2416', 'app.ts:14:2 TS2416'],
+    [
+      ['Method:app.ts:Valid.put#1', 'Method:api.ts:Values.put#1@3:2'],
+      ['Method:app.ts:Valid.read#1', 'Method:api.ts:Items.read#1@7:2'],
+    ],
+  );
+});
+
 it('resolves generic defaults in the base scope before substituting arguments', async () => {
   await assertContracts(
     {

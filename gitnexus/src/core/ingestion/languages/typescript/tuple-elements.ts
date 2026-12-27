@@ -113,3 +113,17 @@ export function tupleBinding(
   if (rest === 'index') return TUPLE_BINDING_PREFIX + '@' + path.join(',') + ':' + source;
   return TUPLE_BINDING_PREFIX + (rest ? '*' : '') + path.join(',') + fallback + ':' + source;
 }
+
+/** Whether a written rest can be empty without resolving its name in scope. */
+export function writtenRestAllowsEmpty(rest: string): boolean | undefined {
+  if (writtenArrayElement(rest)) return true;
+  const slots = tupleElements(rest, true);
+  if (!slots) return;
+  let unknown = false;
+  for (const slot of slots) {
+    if (slot.endsWith('?') || slot === 'void') continue;
+    if (!slot.startsWith('...')) return false;
+    if (!writtenArrayElement(slot.slice(3))) unknown = true;
+  }
+  return unknown ? undefined : true;
+}

@@ -119,6 +119,12 @@ function recordSignatureOperands(member: SyntaxNode, facts: IndexedInvocations) 
 }
 
 function recordHeritageOperands(owner: SyntaxNode, facts: IndexedInvocations) {
+  // A default is scoped to its declaration, even when the owner has no
+  // explicit base and every signature names only the type parameter.
+  const parameters = owner.childForFieldName('type_parameters');
+  if (parameters && !supportsNamedTypeOperands(parameters.text))
+    for (const param of parameters.namedChildren)
+      recordTypeOperands(param.childForFieldName('value')?.lastNamedChild, facts);
   const clause = owner.namedChildren.find(
     (c) => c.type === 'class_heritage' || c.type === 'extends_type_clause',
   );

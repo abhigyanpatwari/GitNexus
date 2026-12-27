@@ -583,6 +583,25 @@ describe('typescriptArityCompatibility', () => {
     expect(typescriptArityCompatibility(signature, callsite(arity))).toBe(expected);
   });
 
+  it.each(['Array<string>', 'ReadonlyArray<string>', 'Args', '[...Args]'])(
+    'defers an omitted void before %s to the scoped rest check',
+    (rest) => {
+      const node = parseFunctionNode(
+        `function f(x: number, done: void, ...args: ${rest}): void;`,
+        'function_signature',
+      );
+      const metadata = computeTsArityMetadata(node, true);
+      const signature = def({
+        ...metadata,
+        parameterTypes: metadata.parameterTypes?.slice(),
+        declaredParameterTypes: metadata.declaredParameterTypes?.slice(),
+      });
+      expect(typescriptArityCompatibility(signature, callsite(0))).toBe('incompatible');
+      expect(typescriptArityCompatibility(signature, callsite(1))).toBe('unknown');
+      expect(typescriptArityCompatibility(signature, callsite(2))).toBe('compatible');
+    },
+  );
+
   it('compatible inside [required, total]', () => {
     expect(
       typescriptArityCompatibility(

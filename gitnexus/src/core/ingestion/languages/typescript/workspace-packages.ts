@@ -1198,13 +1198,15 @@ async function loadWorkspacePackageSnapshot(
     if (
       language === SupportedLanguages.JavaScript ||
       language === SupportedLanguages.TypeScript ||
-      language === SupportedLanguages.Vue
+      language === SupportedLanguages.Vue ||
+      // A directory with only package.json may point at a sibling via main.
+      file.endsWith('/package.json')
     )
       directories.add(path.posix.dirname(file));
   }
   for (const directory of directories) {
-    packageBeyondScan(directory, capture);
-    // Every manifest above the file up to the scan may be the one that declares Express.
+    // Visit every ancestor once. The nearest manifest and the one declaring
+    // Express need not be the same, and directory mains apply at their own path.
     packageBeyondScan(directory, capture, () => false);
   }
   const packageModules = new Map(packages.packageModules);

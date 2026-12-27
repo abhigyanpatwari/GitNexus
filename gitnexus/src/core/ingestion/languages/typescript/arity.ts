@@ -35,6 +35,16 @@
  */
 
 import type { Callsite, SymbolDefinition } from 'gitnexus-shared';
+import { writtenRestAllowsEmpty } from './tuple-elements.js';
+
+// Keep the written prefix for full signature checks. An alias or an
+// Array<T> shadow may resolve to either an array or a nonempty tuple.
+function needsRestLookup(def: SymbolDefinition, supplied: number, minimum: number) {
+  const types = def.declaredParameterTypes;
+  if (!types || types.length <= minimum) return false;
+  for (let i = supplied; i < minimum; i++) if (types[i] !== 'void') return false;
+  return writtenRestAllowsEmpty(types[types.length - 1]) === undefined;
+}
 
 export function typescriptArityCompatibility(
   def: SymbolDefinition,
@@ -54,7 +64,8 @@ export function typescriptArityCompatibility(
     def.parameterTypes !== undefined &&
     def.parameterTypes.some((t) => t === 'params' || t.startsWith('params '));
 
-  if (min !== undefined && argCount < min) return 'incompatible';
+  if (min !== undefined && argCount < min)
+    return hasRest && needsRestLookup(def, argCount, min) ? 'unknown' : 'incompatible';
   if (max !== undefined && argCount > max && !hasRest) return 'incompatible';
 
   return 'compatible';

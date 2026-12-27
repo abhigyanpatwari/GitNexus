@@ -56,7 +56,7 @@ import type { ParameterInfo } from '../../method-types.js';
 import { typescriptMethodConfig } from '../../method-extractors/configs/typescript-javascript.js';
 import { declarationParameterTypes } from '../../method-extractors/declaration-facts.js';
 import { callableFieldSignature, enclosingCallableField } from './callable-fields.js';
-import { isWrittenTuple, tupleElements, writtenArrayElement } from './tuple-elements.js';
+import { isWrittenTuple, writtenRestAllowsEmpty } from './tuple-elements.js';
 
 interface TsArityMetadata {
   readonly parameterCount: number | undefined;
@@ -132,18 +132,7 @@ export function computeTsArityMetadata(
 // Keep the declared types for the full argument check (including type aliases).
 function restPrefix(params: readonly ParameterInfo[], count: number, rest: string) {
   if (!count || params[count - 1].rawType !== 'void') return count;
-  if (!writtenArrayElement(rest)) {
-    const slots = tupleElements(rest, true);
-    if (
-      !slots?.every(
-        (slot) =>
-          slot.endsWith('?') ||
-          slot === 'void' ||
-          (slot.startsWith('...') && writtenArrayElement(slot.slice(3)) !== undefined),
-      )
-    )
-      return count;
-  }
+  if (!writtenRestAllowsEmpty(rest)) return count;
   while (count && params[count - 1].rawType === 'void') count--;
   return count;
 }

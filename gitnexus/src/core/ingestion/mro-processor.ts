@@ -788,10 +788,7 @@ function matchesMethodContract(
   const match = target.every(
     (required) =>
       (exact.get(required.key) ?? Infinity) <= required.minimum ||
-      (!!covers &&
-        keys.some(
-          (candidate) => candidate.result === required.result && covers(candidate, required),
-        )),
+      (!!covers && keys.some((candidate) => covers(candidate, required))),
   );
   return { match, confident: match };
 }
