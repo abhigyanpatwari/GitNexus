@@ -3,6 +3,10 @@ import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import {
+  loadNodeWorkspacePackages,
+  resolveNodeWorkspaceImport,
+} from '../../../../../dist/core/ingestion/languages/typescript/workspace-packages.js';
 import { readJsResolutionInputs } from '../../../../../dist/core/ingestion/languages/typescript/resolution-config-files.js';
 import { it, runPipelineFromRepo, writeFixtureRepo } from '../../../support/fixtures.js';
 import { compilerPath } from '../../../toolchain.mjs';
@@ -512,6 +516,94 @@ export function render() { return draw() + fallback(); }`,
     }
   },
 );
+
+it('matches both Node loaders when a trailing-slash main has a file sibling', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-node-directory-'));
+  try {
+    const common = 'exports.draw = function draw() { return 1; };';
+    const manifest = (name: string) => JSON.stringify({ name, type: 'commonjs', main: './lib/' });
+    const files = {
+      'package.json': JSON.stringify({ workspaces: ['packages/*'] }),
+      'packages/both/package.json': manifest('both'),
+      'packages/both/lib.js': common,
+      'packages/both/lib/index.js': common,
+      'packages/both/index.js': common,
+      'packages/directory/package.json': manifest('directory'),
+      'packages/directory/lib/index.js': common,
+      'packages/directory/index.js': common,
+      'packages/fallback/package.json': manifest('fallback'),
+      'packages/fallback/index.js': common,
+      'packages/hidden/package.json': manifest('hidden'),
+      'packages/hidden/lib.js': common,
+      'packages/hidden/lib/.js': common,
+      'packages/hidden/lib/index.js': common,
+      'packages/dot/package.json': JSON.stringify({ name: 'dot', main: './lib/.' }),
+      'packages/dot/lib.js': common,
+      'packages/dot/lib/.js': common,
+      'packages/dot/lib/..js': common,
+      'root.mjs': `import { draw } from 'both';
+import { draw as literal } from 'hidden';
+import { draw as child } from 'directory';
+import { draw as parent } from 'fallback';
+export function render() { return literal() + child() + parent(); }
+export function refused() { return draw(); }`,
+      'root.cjs': `const { draw } = require('both');
+const { draw: child } = require('directory');
+const { draw: parent } = require('fallback');
+function render() { return draw() + child() + parent(); }`,
+    };
+    writeFixtureRepo(root, files);
+    // For the sibling, import infers ".js" but appends it to the original
+    // URL. It then fails at lib/.js, even when both index files exist.
+    assert.deepEqual(
+      withWorkspacePackages(root, (linked: string) =>
+        nodeTargets(linked, ['both', 'directory', 'fallback', 'hidden', 'dot']),
+      ),
+      [
+        [null, 'packages/both/lib.js'],
+        ['packages/directory/lib/index.js', 'packages/directory/lib/index.js'],
+        ['packages/fallback/index.js', 'packages/fallback/index.js'],
+        ['packages/hidden/lib/.js', 'packages/hidden/lib.js'],
+        ['packages/dot/lib/..js', 'packages/dot/lib.js'],
+      ],
+    );
+    const packages = await loadNodeWorkspacePackages(root);
+    const paths = new Set(Object.keys(files));
+    const conditions = {
+      node: true,
+      nativeScript: true,
+      loader: 'import',
+      typescript: false,
+    } as const;
+    assert.equal(
+      resolveNodeWorkspaceImport('hidden', packages, paths, conditions),
+      'packages/hidden/lib/.js',
+    );
+    assert.equal(
+      resolveNodeWorkspaceImport('dot', packages, paths, conditions),
+      'packages/dot/lib/..js',
+    );
+    // The default scanner excludes dotfiles. An absent target must not
+    // redirect the call to a sibling or either index file.
+    const { graph } = await runPipelineFromRepo(root, () => {});
+    assert.ok(graph.getNode('Function:root.mjs:refused'));
+    assert.deepEqual(
+      Array.from(graph.iterRelationshipsByType('CALLS'), (edge) => [
+        edge.sourceId,
+        edge.targetId,
+      ]).sort(),
+      [
+        ['Function:root.cjs:render', 'Function:packages/both/lib.js:draw'],
+        ['Function:root.cjs:render', 'Function:packages/directory/lib/index.js:draw'],
+        ['Function:root.cjs:render', 'Function:packages/fallback/index.js:draw'],
+        ['Function:root.mjs:render', 'Function:packages/directory/lib/index.js:draw'],
+        ['Function:root.mjs:render', 'Function:packages/fallback/index.js:draw'],
+      ],
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 it('uses native entry points and extensions in workspaces without exports', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-node-subpaths-'));

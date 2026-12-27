@@ -1,4 +1,3 @@
-import { MAX_CHAIN_DEPTH } from '../../utils/call-analysis.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import {
   canonicalTypeScriptName,
@@ -73,12 +72,28 @@ function addDeclaration(
   out.set(name, out.has(name) ? undefined : fact);
 }
 
-export function* indexTypeParts(type: SyntaxNode) {
-  const pending = [type];
+/** Expand each alias once. A name on the stack closes its definition, so
+ * a recursive reference remains unknown instead of becoming a partial union. */
+export function* indexTypeParts(type: SyntaxNode, aliases?: ReadonlyMap<string, SyntaxNode>) {
+  const pending: (SyntaxNode | string)[] = [type];
+  let expanded: Map<string, boolean> | undefined;
   for (let part = pending.pop(); part; part = pending.pop()) {
-    if (part.type === 'union_type' || part.type === 'parenthesized_type')
+    if (typeof part === 'string') {
+      expanded?.set(part, true);
+    } else if (part.type === 'union_type' || part.type === 'parenthesized_type') {
       pending.push(...part.namedChildren);
-    else if (!part.isExtra) yield part;
+    } else if (aliases && part.type === 'type_identifier') {
+      const name = canonicalTypeScriptName(part.text);
+      if (expanded?.get(name)) continue;
+      const target = aliases.get(name);
+      if (!target || expanded?.has(name)) {
+        yield part;
+        continue;
+      }
+      expanded ??= new Map();
+      expanded.set(name, false);
+      pending.push(name, target);
+    } else if (!part.isExtra) yield part;
   }
 }
 
@@ -115,13 +130,11 @@ function numericKeyDomain(
   aliases: ReadonlyMap<string, SyntaxNode>,
 ): number | 'number' | undefined {
   if (!annotation) return initial;
-  let type = unwrappedType(annotation.lastNamedChild);
-  for (let depth = 0; type?.type === 'type_identifier' && depth < MAX_CHAIN_DEPTH; depth++)
-    type = unwrappedType(aliases.get(canonicalTypeScriptName(type.text)));
+  const type = unwrappedType(annotation.lastNamedChild);
   if (!type) return;
   let broad = false;
   let exact = true;
-  for (const part of indexTypeParts(type)) {
+  for (const part of indexTypeParts(type, aliases)) {
     if (part.type === 'predefined_type' && part.text === 'number') broad = true;
     else if (part.type === 'literal_type') {
       const literal = numericIndexLiteral(part.firstNamedChild);

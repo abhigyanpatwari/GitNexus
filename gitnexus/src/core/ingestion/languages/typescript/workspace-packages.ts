@@ -328,6 +328,13 @@ export function owningPackage(
   return best;
 }
 
+function mainProbePath(value: string) {
+  // The repository root is encoded as an empty path. Normalizing it to
+  // "." would send a parent-directory lookup back to the child's index.
+  if (!value || !directoryRequest.test(value)) return value;
+  return path.posix.normalize(value).replace(/\/$/, '');
+}
+
 /** Both loaders use legacy main resolution for the package root. A missing
  * main falls back to index, never the compiler or bundler entry fields. */
 function resolveNativePackageRoot(
@@ -337,7 +344,7 @@ function resolveNativePackageRoot(
   loader: PackageConditions['loader'],
 ) {
   if (pkg.nodeMain !== undefined) {
-    const main = pkg.nodeMain.replace(/\/$/, '');
+    const main = mainProbePath(pkg.nodeMain);
     // A target outside the linked package depends on its installation layout.
     if (linkedDir && main !== linkedDir && !main.startsWith(linkedDir + '/')) return null;
     // A main of ".." can point back to the workspace link. Its physical
@@ -350,8 +357,12 @@ function resolveNativePackageRoot(
             extensions: NODE_REQUIRE_EXTENSIONS,
           });
     // Native import appends the inferred extension to the original URL.
-    // A main of "./lib/" cannot name a sibling lib.js that way.
-    if (loader === 'import' && main !== pkg.nodeMain && hit?.startsWith(main + '.')) return null;
+    // For "./lib/" the probe can select lib.js, but the URL names lib/.js.
+    // A missing file there ends lookup, even when lib/index.js exists.
+    if (loader === 'import' && main !== pkg.nodeMain && hit?.startsWith(main + '.')) {
+      const target = path.posix.normalize(pkg.nodeMain + hit.slice(main.length));
+      return files.has(target) ? target : null;
+    }
     if (hit !== null) return hit;
   }
   return resolveNativeIndex(pkg.dir, files);
@@ -532,7 +543,7 @@ function selectTargets(
   stem?: string,
 ): PackageStem[] {
   if (entries.length === 1 && typeof entries[0] === 'string')
-    return [substitutePackageStar(entries[0], stem)];
+    return [plainFileTarget(entries[0], conditions, stem)];
   const selected: PackageStem[] = [];
   // A terminal branch stops its enclosing condition map. Node chooses a URL
   // before looking at the filesystem, while TypeScript can try later branches
@@ -544,7 +555,7 @@ function selectTargets(
       return true;
     }
     if (typeof entry === 'string') {
-      selected.push(substitutePackageStar(entry, stem));
+      selected.push(plainFileTarget(entry, conditions, stem));
       return !conditions.typescript;
     }
     if ('package' in entry) {
@@ -640,7 +651,10 @@ function invalidPackageSubpath(stem: string) {
 }
 
 function substitutePackageStar(target: string, stem?: string) {
-  return stem === undefined ? target : target.replaceAll('*', () => stem);
+  if (stem === undefined) return target;
+  return target.indexOf('*') === target.lastIndexOf('*')
+    ? substituteStar(target, stem)
+    : target.replaceAll('*', () => stem);
 }
 
 /**
@@ -1261,7 +1275,9 @@ function directoryMain(manifest: Record<string, unknown> | null, dir: string, no
   const target = (nodeMain ?? path.posix.join(dir, value)).replace(/\/$/, '');
   if (target === '..' || target.startsWith('../')) return null;
   if (target === '.') return '';
-  return directoryRequest.test(value) ? target + '/' : target;
+  // Node probes the normalized directory, then appends an inferred suffix
+  // to the original spelling. "./lib/." and "./lib/" have different URLs.
+  return directoryRequest.test(value) ? joinRepoPath(dir, value) : target;
 }
 
 // Keep missing entries cheap while preserving a malformed manifest's null marker.
@@ -1511,12 +1527,20 @@ export function nodeUrlPath(value: string): string | null {
 
 // Expanding before URL parsing matters for escaped stars, URL syntax and
 // trailing C0 or space that a suffix would preserve.
+function plainPackageStem(stem: string) {
+  return stem.codePointAt(stem.length - 1) > 32 && !urlSyntax.test(stem);
+}
+
 function canExpandDecodedPattern(entry: PackageFileTarget, stem: string) {
-  return (
-    stem.charCodeAt(stem.length - 1) > 32 &&
-    !urlSyntax.test(stem) &&
-    (entry.urlPath === entry.literal || !/%2a/i.test(entry.literal))
-  );
+  return plainPackageStem(stem) && (entry.urlPath === entry.literal || !/%2a/i.test(entry.literal));
+}
+
+function plainFileTarget(entry: string, conditions: PackageConditions, stem?: string) {
+  if (stem === undefined || !entry.includes('*')) return entry;
+  const target = substitutePackageStar(entry, stem);
+  if (conditions.typescript || plainPackageStem(stem)) return target;
+  if (conditions.loader === 'require' && encodedSeparator.test(target)) return null;
+  return nodeUrlPath(target);
 }
 
 // An invalid target lets Node try another array entry. URL decoding happens
@@ -1553,7 +1577,9 @@ function packageFileTarget(relative: string, dir: string): PackageTarget {
   const path = nodeUrlPath(relative);
   const raw = path === relative ? relative : urlPathname(relative);
   if (invalidPackageSegment.test(raw)) return { invalid: true };
-  if (path === relative && !relative.includes('*') && !dir.includes('*'))
+  // Preserve the plain path for ordinary targets, including patterns. An
+  // escaped package directory needs to stay separate during URL expansion.
+  if (path === relative && !dir.includes('*') && (!relative.includes('*') || !urlSyntax.test(dir)))
     return joinRepoPath(dir, relative);
   const urlPath = path !== null && invalidPackageSegment.test(path) ? undefined : path;
   return { dir, literal: relative, urlPath };

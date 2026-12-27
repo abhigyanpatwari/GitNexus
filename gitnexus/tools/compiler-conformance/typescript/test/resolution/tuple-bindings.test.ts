@@ -1014,6 +1014,56 @@ function sibling(store: Selected) { store[1].save(); }`,
   );
 });
 
+it('expands aliases in every numeric union arm before selecting a captured key', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Entry { save() {} }
+class First extends Entry { override save() {} }
+class Table { static [key: number]: Entry; static 0: First; }
+type Zero = 0;
+const key: Zero | 0 = 0;
+const nested: (Same | Zero) | Same = 0;
+const wide: Same | Broad = 0;
+type Same = Zero | (0 | Zero);
+type Broad = number;
+function direct() { Table[key].save(); }
+function repeated() { Table[nested].save(); }
+function widened() { Table[wide].save(); }
+function shadow(key: number) { Table[key].save(); }`,
+    },
+    [
+      'Function:app.ts:direct -> Method:app.ts:First.save#0',
+      'Function:app.ts:repeated -> Method:app.ts:First.save#0',
+      'Function:app.ts:widened -> Method:app.ts:Entry.save#0',
+      'Function:app.ts:shadow -> Method:app.ts:Entry.save#0',
+    ],
+    assertCompilerCallSites,
+  );
+});
+
+it('leaves distinct and unknown captured key alternatives unresolved', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Entry { save() {} }
+class First extends Entry { override save() {} }
+class Last extends Entry { override save() {} }
+class Table { static [key: number]: Entry; static 0: First; static 1: Last; }
+type Zero = 0;
+type One = 1;
+type Cycle = Zero | Cycle;
+const different: Zero | One = 0;
+const recursive: Cycle | Zero = 0;
+function ambiguous() { Table[different].save(); }
+function cyclic() { Table[recursive].save(); }`,
+    },
+    [],
+    ({ graph }) => {
+      assert.ok(graph.getNode('Function:app.ts:ambiguous'));
+      assert.ok(graph.getNode('Function:app.ts:cyclic'));
+    },
+  );
+});
+
 it('checks numeric keys through satisfies at declaration and read sites', async () => {
   await assertCachedCalls(
     {
