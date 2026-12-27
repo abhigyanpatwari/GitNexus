@@ -64,10 +64,10 @@ function parsePyproject(
   const deps: string[] = [];
   // Strings and comments are consumed whole: the `]` in "uvicorn[standard]" does not end the list.
   const depsMatch = content.match(
-    /^\[project\]\s*\n[\s\S]*?dependencies\s*=\s*\[((?:[^\]"'#]|"[^"\n]*"|'[^'\n]*'|#[^\n]*\n)*)\]/m,
+    /^\[project\]\s*\n[\s\S]*?dependencies\s*=\s*\[((?:[^\]"'#]|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|#[^\n]*\n)*)\]/m,
   );
   if (depsMatch) {
-    const depLines = withoutComments(depsMatch[1]).matchAll(/"([^"]+)"/g);
+    const depLines = withoutComments(depsMatch[1]).matchAll(/"((?:\\.|[^"\\])+)"/g);
     for (const m of depLines) {
       deps.push(extractPepName(m[1]));
     }
@@ -94,7 +94,7 @@ function parseSetupPy(
 
   const deps: string[] = [];
   const installMatch = content.match(
-    /install_requires\s*=\s*\[((?:[^\]"'#]|"[^"\n]*"|'[^'\n]*'|#[^\n]*\n)*)\]/,
+    /install_requires\s*=\s*\[((?:[^\]"'#]|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|#[^\n]*\n)*)\]/,
   );
   if (installMatch) {
     const depLines = withoutComments(installMatch[1]).matchAll(/['"]([^'"]+)['"]/g);
@@ -108,7 +108,7 @@ function parseSetupPy(
 
 /** Drop the comments from a dependency list, but keep a `#` that is inside a string. */
 function withoutComments(list: string): string {
-  return list.replace(/("[^"\n]*"|'[^'\n]*')|#[^\n]*/g, '$1');
+  return list.replace(/("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|#[^\n]*/g, '$1');
 }
 
 function extractPepName(spec: string): string {
