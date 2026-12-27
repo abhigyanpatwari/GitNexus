@@ -68,7 +68,8 @@ async function scanImports(
 
     // ES import: import { Foo, Bar } from '<pkg>'
     // Also: import { Foo as Baz } from '<pkg>'
-    const esImportRegex = /^import\s+\{([^}]+)\}\s+from\s+['"]([^'"]+)['"]/gm;
+    // Also: import type { Foo } from '<pkg>'
+    const esImportRegex = /^import\s+(?:type\s+)?\{([^}]+)\}\s+from\s+['"]([^'"]+)['"]/gm;
     let match;
     while ((match = esImportRegex.exec(content)) !== null) {
       const importClause = match[1];
@@ -85,7 +86,8 @@ async function scanImports(
     }
 
     // ES import default: import Foo from '<pkg>'
-    const defaultImportRegex = /^import\s+([A-Z][A-Za-z0-9]*)\s+from\s+['"]([^'"]+)['"]/gm;
+    const defaultImportRegex =
+      /^import\s+(?:type\s+)?([A-Z][A-Za-z0-9]*)\s+from\s+['"]([^'"]+)['"]/gm;
     while ((match = defaultImportRegex.exec(content)) !== null) {
       const symbolName = match[1];
       const modulePath = match[2];
@@ -133,7 +135,8 @@ function parseImportClause(clause: string): string[] {
   return clause
     .split(',')
     .map((s) => {
-      const trimmed = s.trim();
+      // `import { type Foo }` — drop the inline type modifier
+      const trimmed = s.trim().replace(/^type\s+/, '');
       // Handle `Foo as Bar` — use the original export name
       const asMatch = trimmed.match(/^(\S+)\s+as\s+/);
       return asMatch ? asMatch[1] : trimmed;

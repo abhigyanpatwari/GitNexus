@@ -282,4 +282,35 @@ describe('NodeWorkspaceExtractor', () => {
     expect(targets).toEqual(['api', 'worker']);
     expect(result.links.every((l) => l.contract === '@org/shared::Schema')).toBe(true);
   });
+
+  async function contractsFor(appSource: string): Promise<string[]> {
+    await writeFile('lib/package.json', JSON.stringify({ name: '@myorg/shared' }));
+    await writeFile(
+      'app/package.json',
+      JSON.stringify({ name: '@myorg/api', dependencies: { '@myorg/shared': 'workspace:*' } }),
+    );
+    await writeFile('app/src/main.ts', appSource);
+    const result = await extractNodeWorkspaceLinks(
+      { lib: '@myorg/shared', app: '@myorg/api' },
+      new Map([
+        ['lib', path.join(tmpDir, 'lib')],
+        ['app', path.join(tmpDir, 'app')],
+      ]),
+    );
+    return result.links.map((link) => link.contract).sort();
+  }
+
+  it.each([
+    ['a value import (control)', "import { User } from '@myorg/shared';\n", ['User']],
+    ['import type { … }', "import type { User } from '@myorg/shared';\n", ['User']],
+    [
+      'an inline type modifier',
+      "import { type User, Repo } from '@myorg/shared';\n",
+      ['Repo', 'User'],
+    ],
+    ['an aliased inline type', "import { type User as U } from '@myorg/shared';\n", ['User']],
+    ['a type-only default import', "import type User from '@myorg/shared';\n", ['User']],
+  ])('links %s', async (_name, source, symbols) => {
+    expect(await contractsFor(source)).toEqual(symbols.map((s) => `@myorg/shared::${s}`));
+  });
 });
