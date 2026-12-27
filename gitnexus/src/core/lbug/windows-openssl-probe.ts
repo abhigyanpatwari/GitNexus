@@ -154,7 +154,7 @@ const EXISTS_CHILD_SCRIPT =
   "process.stdin.on('data',(d)=>{s+=d;}).on('end',()=>{const{files,stopAfter}=JSON.parse(s);" +
   'const seen=new Set();const out=[];for(const f of files){let ok=false;' +
   'try{ok=fs.existsSync(f);}catch{}if(!ok)continue;out.push(f);' +
-  "const name=f.slice(f.lastIndexOf('\\\\')+1).toLowerCase();" +
+  "const name=require('path').win32.basename(f).toLowerCase();" +
   'if(stopAfter.includes(name))seen.add(name);if(seen.size===stopAfter.length)break;}' +
   'process.stdout.write(JSON.stringify(out));});';
 
