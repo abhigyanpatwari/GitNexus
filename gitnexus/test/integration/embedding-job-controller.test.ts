@@ -1004,9 +1004,17 @@ describe('published graph embedding job controller', () => {
       );
       expect(repoRegistration).toBeDefined();
       expect(worktreeRegistration).toBeDefined();
-      expect(getStoragePaths(repo, undefined, repoRegistration!.storagePath).lbugPath).toBe(
-        getStoragePaths(worktree, undefined, worktreeRegistration!.storagePath).lbugPath,
+      const repoPaths = getStoragePaths(repo, undefined, repoRegistration!.storagePath);
+      const worktreePaths = getStoragePaths(worktree, undefined, worktreeRegistration!.storagePath);
+      expect(repoPaths.lbugPath).toBe(worktreePaths.lbugPath);
+      const worktreeMeta = await loadMeta(worktreePaths.storagePath);
+      expect(worktreeMeta).toBeDefined();
+      const recordedGraphPath = path.resolve(
+        worktreePaths.storagePath,
+        worktreeMeta!.graphPath ?? 'lbug',
       );
+      if (process.platform !== 'win32') expect(recordedGraphPath).not.toBe(worktreePaths.lbugPath);
+      expect(await fs.realpath(recordedGraphPath)).toBe(await fs.realpath(worktreePaths.lbugPath));
       expect(submitted).toEqual([]);
 
       await fs.writeFile(path.join(worktree, 'source.ts'), `export const changed = '${marker}';\n`);
