@@ -45,6 +45,7 @@ import { isNamedType, tsAppliedName } from './interpret.js';
 import { withoutTypeComments } from '../../utils/type-parameters.js';
 import {
   isReadonlySequence,
+  TUPLE_BINDING_PREFIX,
   tupleElement,
   tupleElements,
   writtenArrayElement,
@@ -1344,6 +1345,9 @@ function checkedTsElement(
   projectParameter = false,
 ): string | undefined {
   if (via.kind !== 'index') return previous;
+  // A guard can still narrow this tuple binding. Its source's type
+  // arguments do not describe an element of the unresolved slot.
+  if (container.startsWith(TUPLE_BINDING_PREFIX)) return via.rejectOperand?.();
   container = withoutTypeComments(container);
   const tuple = tupleElements(container);
   if (tuple) {

@@ -556,9 +556,16 @@ function render() { return draw() + child() + parent(); }`,
     // For the sibling, import infers ".js" but appends it to the original
     // URL. It then fails at lib/.js, even when both index files exist.
     assert.deepEqual(
-      withWorkspacePackages(root, (linked: string) =>
-        nodeTargets(linked, ['both', 'directory', 'fallback', 'hidden', 'dot']),
-      ),
+      withWorkspacePackages(root, (linked: string) => {
+        // import.meta.resolve can return the URL of a missing file. Verify
+        // that importing this fixture also stops before either index.
+        const check = `
+          import assert from 'node:assert/strict';
+          await assert.rejects(import('both'), { code: 'ERR_MODULE_NOT_FOUND' });
+        `;
+        execFileSync(process.execPath, ['--input-type=module', '-e', check], { cwd: linked });
+        return nodeTargets(linked, ['both', 'directory', 'fallback', 'hidden', 'dot']);
+      }),
       [
         [null, 'packages/both/lib.js'],
         ['packages/directory/lib/index.js', 'packages/directory/lib/index.js'],
