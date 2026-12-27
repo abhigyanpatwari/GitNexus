@@ -403,6 +403,7 @@ export function recordIndexedInvocationFacts(filePath: string, facts: IndexedInv
   if (/\.[cm]?jsx?$/iu.test(filePath)) return;
   if (
     !facts.constructionSources &&
+    !facts.receiverTypes &&
     !facts.contractOperands &&
     !facts.contractReceivers &&
     !facts.unionMethods &&

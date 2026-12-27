@@ -10,7 +10,11 @@ import {
   syntheticCapture,
   type SyntaxNode,
 } from '../../utils/ast-helpers.js';
-import { canonicalTypeScriptName, methodPropertyName } from './identifiers.js';
+import {
+  canonicalTypeScriptName,
+  methodPropertyName,
+  qualifiedHeritageName,
+} from './identifiers.js';
 import { propertyValueNode } from './property-assignment-loop.js';
 import { callableKinds } from './unbound-callables.js';
 import type { ReceiverFacts } from './awaited.js';
@@ -634,13 +638,16 @@ function captureNestedLiterals<Scope>(
     const declaration = unannotatedLiteral(root);
     if (!declaration) return;
     const identifier = declaration.childForFieldName('name');
-    const value = capturedValue(inner, owner, lookup, changed, false);
+    const value =
+      inner.type === 'member_expression'
+        ? qualifiedHeritageName(inner)
+        : capturedValue(inner, owner, lookup, changed, false);
     if (identifier?.type !== 'identifier' || !value) return;
     const range = nodeToCapture('@reference.value-ref', identifier).range;
     pending.push({
       root,
       key: literalValueKey(range, key),
-      target: canonicalTypeScriptName(value.text),
+      target: typeof value === 'string' ? value : canonicalTypeScriptName(value.text),
     });
   }
 
@@ -663,27 +670,39 @@ function captureNestedLiterals<Scope>(
 
   function inspectField(node: SyntaxNode, root: SyntaxNode, owner: Scope) {
     const field = node.parent;
-    const method = field?.parent;
+    const method = field && outerParenthesizedExpression(field).parent;
     if (method?.type === 'jsx_closing_element' || method?.parent?.type === 'jsx_closing_element')
       return;
     const direct = literalInvocation(field);
     const call = literalInvocation(method);
     if (
       node.startIndex < root.endIndex ||
-      field?.type !== 'member_expression' ||
+      (field?.type !== 'member_expression' &&
+        (field?.type !== 'subscript_expression' ||
+          field.childForFieldName('object')?.id !== node.id)) ||
       (!direct && !call && !literalDataRead(method))
     ) {
       unsafe.add(root.id);
       return;
     }
-    const key = propertyName(field.childForFieldName('property'));
-    const entry = key ? fields.get(root.id)?.get(key) : undefined;
+    const key = propertyName(
+      field.childForFieldName('property') ?? field.childForFieldName('index'),
+    );
+    if (!key) {
+      unsafe.add(root.id);
+      return;
+    }
+    const entry = fields.get(root.id)?.get(key);
     if (direct) return inspectDirectMethod(root, direct, entry);
     if (!call && literalCallable(entry)?.type === 'method_definition') return;
     const inner =
       entry?.type === 'shorthand_property_identifier' ? entry : entry?.childForFieldName('value');
-    if (inner?.type === 'identifier' || inner?.type === 'shorthand_property_identifier') {
-      if (key) recordDataProperty(root, owner, key, inner);
+    if (
+      inner?.type === 'identifier' ||
+      inner?.type === 'shorthand_property_identifier' ||
+      (inner?.type === 'member_expression' && method?.type === 'new_expression')
+    ) {
+      recordDataProperty(root, owner, key, inner);
       return;
     }
     if (inner?.type === 'number' || inner?.type === 'string') return;

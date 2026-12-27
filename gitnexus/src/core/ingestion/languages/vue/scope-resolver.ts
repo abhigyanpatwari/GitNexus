@@ -66,6 +66,7 @@ import { validateTsIndexElement } from '../typescript/index-operand.js';
 import { tsDeclaredReceiverType } from '../typescript/range-bindings.js';
 import { indexTsCallArguments } from '../typescript/call-arguments.js';
 import { indexTsSignatures } from '../typescript/index-signatures.js';
+import { suppressAwaitedReceiver } from '../typescript/awaited.js';
 import { simpleKey } from '../../scope-resolution/graph-bridge/node-lookup.js';
 import { vueProvider } from '../vue.js';
 import { loadJsResolutionConfig } from '../typescript/resolution-config-files.js';
@@ -109,6 +110,7 @@ const vueScopeResolver: ScopeResolver = {
   receiverCallSite: typescriptScopeResolver.receiverCallSite,
   callResultAssignmentApplies: typescriptScopeResolver.callResultAssignmentApplies,
   callResultElementType: typescriptScopeResolver.callResultElementType,
+  suppressReceiverLookup: suppressAwaitedReceiver,
   populateRangeBindings: typescriptScopeResolver.populateRangeBindings,
   receiverMemberLookupCoversAllCalls: true,
   // T[] has a built-in number index. A generic name (even Array) can instead

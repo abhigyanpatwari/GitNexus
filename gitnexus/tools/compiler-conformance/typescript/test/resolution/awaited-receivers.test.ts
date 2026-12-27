@@ -71,6 +71,24 @@ export function pending() {
   );
 }
 
+it('requires an invocation to deliver an awaited function result in Vue scripts', async () => {
+  await assertCachedCalls(
+    {
+      'App.vue': `<script setup lang="ts">
+class Service { run() {} }
+async function load(): Promise<Service> { return new Service(); }
+async function bare() { const ref = await load; ref.run(); }
+async function called() { const ref = await load(); ref.run(); }
+</script>`,
+    },
+    [
+      'Function:App.vue:load -> Class:App.vue:Service',
+      'Function:App.vue:called -> Function:App.vue:load',
+      'Function:App.vue:called -> Method:App.vue:Service.run',
+    ],
+  );
+});
+
 it('selects the delivered value once and rejects unproved thenable results', async () => {
   await assertCachedCalls(
     {

@@ -39,23 +39,30 @@ import {
   type SpecializedMethodContract,
 } from '../../heritage-substitutions.js';
 import { recordPrototypeWrite } from './receiver-binding.js';
-import { classMemberSide, classScope, type ReceiverFacts } from './awaited.js';
-import { declaredNamespaceValue } from '../../scope-resolution/scope/published-namespace-member.js';
+import { classMemberSide, classScope, thenableResults, type ReceiverFacts } from './awaited.js';
+import {
+  declaredNamespaceValue,
+  publishedImportMember,
+  publishedNamespaceMember,
+} from '../../scope-resolution/scope/published-namespace-member.js';
 import { decodeReceiverChain, hasRejectedIndexOperand } from '../../utils/receiver-chain-codec.js';
 import { sourceRangeKey } from '../../utils/ast-helpers.js';
 import {
   callNullModes,
   callStrictNullChecks,
-  checkConstructorScope,
-  indexConstructorSources,
-  constructorValue,
   classValue,
   type CallNullMode,
   overloadNameTable,
+} from './global-declarations.js';
+import {
+  checkConstructorScope,
+  indexConstructorSources,
+  constructorValue,
   receiverTypeIsOutOfScope,
   bindConstructorAliases,
   literalConstructorOwner,
-} from './global-declarations.js';
+  publishedClassValue,
+} from './class-values.js';
 import {
   acceptsArgumentEvidence,
   acceptsConstructionTypes,
@@ -74,8 +81,14 @@ import { assignmentAt } from './receiver-guards.js';
 import { MAX_CHAIN_DEPTH } from '../../utils/call-analysis.js';
 import { syntaxOffsets, withoutTypeComments } from '../../utils/type-parameters.js';
 import { boundIndexSignature, builtInContainer, signatureElement } from './index-signatures.js';
-import { isWrittenTuple, tupleElements } from './tuple-elements.js';
-import { hasOuterConditional, isNamedType, nonNullableArms, tsAppliedName } from './interpret.js';
+import { isReadonlySequence, isWrittenTuple, tupleElements } from './tuple-elements.js';
+import {
+  ARRAY_APPLICATION,
+  hasOuterConditional,
+  isNamedType,
+  nonNullableArms,
+  tsAppliedName,
+} from './interpret.js';
 import {
   splitTopLevelArguments,
   typeApplicationArguments,
@@ -91,10 +104,10 @@ import {
   isProjectedCall,
   classArgumentMatch,
   contractDeclaration,
-  projectionDeclarations,
   primitiveResultAlias,
   projectedParameterAlias,
 } from './type-projections.js';
+import { INTERSECTION_LIMIT, projectionDeclarations } from './projection-declarations.js';
 import { mapLookupResult, saveMemberResult } from './range-bindings.js';
 import { acceptsEnum, enumArgument, indexEnumArguments } from './enum-arguments.js';
 import { typescriptArityCompatibility } from './arity.js';
@@ -113,12 +126,16 @@ function hasSpreadArguments(site: ReferenceSite): boolean {
   return evidenceByCall.get(site)?.some(isSpreadArgument) ?? false;
 }
 const receiverCalls = new WeakMap<ReferenceSite, ReferenceSite>();
+/** A single extends clause supplies arguments to inherited method results.
+ * Multiple interface bases cannot be treated as a linear substitution. */
+export const resultBases = new WeakMap<Scope, ReferenceSite | null>();
 const memberResults = new WeakSet<CallResultAssignmentSite>();
 export const memberCallReceivers = new WeakMap<
   ReferenceSite,
   { def: SymbolDefinition; declaredSpelling: string }
 >();
-const inapplicableFluentCalls = new WeakMap<ReferenceSite, string>();
+// A null entry blocks dispatch through an uninstantiated constraint.
+const inapplicableFluentCalls = new WeakMap<ReferenceSite, string | null>();
 type OverloadUse = { argument: Argument; call: ReferenceSite; owners: ReadonlySet<string> };
 type AssignmentUse = {
   consumers: OverloadUse[];
@@ -130,9 +147,14 @@ const freeOverloadNames = new WeakMap<
   ScopeResolutionIndexes['scopeTree'],
   { names: ReadonlySet<string>; hasSignatures: boolean }
 >();
+// Receiver substitutions are available after MRO construction. The provider
+// installs this lookup alongside selfResult to avoid a dependency cycle.
+type ClassParameter = typeof import('./generic-results.js').appliedClassParameter;
 const methodOverloads = new WeakMap<
   ScopeResolutionIndexes['scopeTree'],
-  Pick<OverloadFamilies, 'methodOwners' | 'constructed' | 'contracts'>
+  Pick<OverloadFamilies, 'methodOwners' | 'constructed' | 'contracts'> & {
+    classParameter?: ClassParameter;
+  }
 >();
 
 export function mayCallTsFunctionOverload(name: string, indexes: ScopeResolutionIndexes): boolean {
@@ -325,7 +347,11 @@ function invalidConstructor(
   rejectedConstructions.delete(site);
   const channel = declarationScope(file.captureSideChannel);
   if (!channel || site.explicitReceiver) return false;
-  const owner = chainedReceiverOwner(site, indexes);
+  const literal =
+    channel.literalValues && site.rawQualifiedName
+      ? literalConstructorOwner(site.rawQualifiedName, site.inScope, indexes, site.atRange, file)
+      : undefined;
+  const owner = literal ?? chainedReceiverOwner(site, indexes);
   if (owner?.type !== 'Class') return false;
   const constructors = constructorEvidence(owner, site, indexes, file);
   if (!constructors && !channel.explicitCallTypes) return false;
@@ -380,6 +406,38 @@ function linkInvalidConstructors(
   }
 }
 
+function referenceCallMap(
+  sites: readonly ReferenceSite[],
+  families: OverloadFamilies,
+  fluentNames: ReadonlySet<string>,
+  argumentFacts?: CallEvidence,
+) {
+  const needsCallLookup = sites.some(
+    (site) => site.kind === 'call' && needsCallEvidence(site, families, fluentNames),
+  );
+  const calls = needsCallLookup ? new Map<string, ReferenceSite>() : undefined;
+  // Few calls have evidence. A map lookup reuses the hash that `calls` needs;
+  // an object lookup has to intern each new range key first.
+  const evidenceByRange =
+    calls && argumentFacts ? new Map(Object.entries(argumentFacts)) : undefined;
+  return { calls, evidenceByRange };
+}
+
+function recordResultBase(site: ReferenceSite, indexes: ScopeResolutionIndexes) {
+  if (site.kind !== 'inherits' || site.heritageKind !== 'EXTENDS') return;
+  const scope = indexes.scopeTree.getScope(site.inScope);
+  if (!scope) return;
+  const previous = resultBases.get(scope);
+  if (previous === undefined) resultBases.set(scope, site);
+  else if (previous !== site) resultBases.set(scope, null);
+}
+
+function resetCallReceiver(site: ReferenceSite) {
+  receiverCalls.delete(site);
+  memberCallReceivers.delete(site);
+  thenableResults.delete(site);
+}
+
 function indexReferenceCalls(
   file: ParsedFile,
   indexes: ScopeResolutionIndexes,
@@ -389,16 +447,12 @@ function indexReferenceCalls(
 ) {
   const sites = file.referenceSites;
   let rejected: Map<string, ReferenceSite> | undefined;
-  const needsCallLookup = sites.some(
-    (site) => site.kind === 'call' && needsCallEvidence(site, families, fluentNames),
-  );
-  const calls = needsCallLookup ? new Map<string, ReferenceSite>() : undefined;
-  // Few calls have evidence. A map lookup reuses the hash that `calls` needs;
-  // an object lookup has to intern each new range key first.
-  const evidenceByRange =
-    calls && argumentFacts ? new Map(Object.entries(argumentFacts)) : undefined;
+  const { calls, evidenceByRange } = referenceCallMap(sites, families, fluentNames, argumentFacts);
   for (const site of sites) {
-    if (site.kind !== 'call') continue;
+    if (site.kind !== 'call') {
+      recordResultBase(site, indexes);
+      continue;
+    }
     if (calls) {
       const key = callRangeKey(site.atRange);
       calls.set(key, site);
@@ -406,9 +460,8 @@ function indexReferenceCalls(
       if (evidence) evidenceByCall.set(site, evidence);
     }
     argumentsByCall.delete(site);
-    receiverCalls.delete(site);
     inapplicableFluentCalls.delete(site);
-    memberCallReceivers.delete(site);
+    resetCallReceiver(site);
     if (site.callForm === 'constructor' && invalidConstructor(file, site, indexes)) {
       rejected ??= new Map();
       rejected.set(callRangeKey(site.atRange), site);
@@ -552,7 +605,8 @@ export const nestedLiteralTargets = new WeakMap<
   ReferenceSite,
   {
     owner: { def: SymbolDefinition; declaredSpelling: string };
-    member: ReceiverMemberResolution;
+    /** Overload signatures require the graph's static member flags. */
+    member?: ReceiverMemberResolution;
   }
 >();
 
@@ -670,7 +724,7 @@ function literalClassWrites(files: readonly ParsedFile[], indexes: ScopeResoluti
   function recordImports(file: ParsedFile, values: Record<string, string>) {
     if (!file.parsedImports.length) return;
     for (const key in values) {
-      const def = classValue(file.moduleScope, values[key], indexes);
+      const def = publishedClassValue(file.moduleScope, values[key], indexes);
       if (!def || def.filePath === file.filePath) continue;
       imported ??= new Set();
       imported.add(def.nodeId);
@@ -805,16 +859,18 @@ function literalStaticMember(
   indexes: ScopeResolutionIndexes,
   changes: ReturnType<typeof literalClassWrites>,
 ): ReceiverMemberResolution | undefined {
-  return methodOnClassSide(owner, name, indexes, 'static', changes);
+  return methodOnClassSide(owner, name, indexes, 'static', changes) ?? undefined;
 }
 
+/** Undefined means absent. Null means a member exists but its side or
+ * signature requires more evidence than the method body can provide. */
 function methodOnClassSide(
   owner: SymbolDefinition,
   name: string,
   indexes: ScopeResolutionIndexes,
   requested: 'static' | 'instance',
   changes?: ReturnType<typeof literalClassWrites>,
-): ReceiverMemberResolution | undefined {
+): ReceiverMemberResolution | null | undefined {
   let opposite = false;
   for (const id of [owner.nodeId, ...indexes.methodDispatch.mroFor(owner.nodeId)]) {
     const changed = changes?.writes?.get(id);
@@ -827,7 +883,7 @@ function methodOnClassSide(
         opposite = true;
         continue;
       }
-      if (!side || method) return;
+      if (!side || method) return null;
       method = def;
     }
     if (method) return { kind: 'resolved', definition: method };
@@ -1004,22 +1060,49 @@ function mentionsSelf(type: string | undefined) {
   return type === 'this' || (type?.includes('this') && /(?:^|[<,[(])\s*this\b/u.test(type));
 }
 
+// In a typed method, a name inferred from `new T()` refers to the value
+// binding. Only declared types can use the homonymous type parameter here.
+// Documented JavaScript returns also carry a body classification.
+export function declaredGenericResult(method: SymbolDefinition) {
+  return method.untypedReturnKind && isTypedSource(method) ? undefined : method.returnType;
+}
+
+export function classParameterResult(
+  method: SymbolDefinition,
+  indexes: ScopeResolutionIndexes,
+  selected?: string,
+) {
+  const result = selected ?? declaredGenericResult(method);
+  if (!method.ownerId || !result) return false;
+  const parameters = indexes.defs.get(method.ownerId)?.typeParameters;
+  if (!parameters && !method.typeParameters) return false;
+  if ((parameters?.length ?? 0) + (method.typeParameters?.length ?? 0) > INTERSECTION_LIMIT)
+    return false;
+  // Only collect candidate names here. The actual index must select the
+  // exact formal before an argument can supply a result.
+  const wrapped = !selected && (result.includes('[') || result.includes('<'));
+  const mentions = ({ name }: { name: string }) =>
+    name === result || (wrapped && result.includes(name));
+  return !!(method.typeParameters?.some(mentions) || parameters?.some(mentions));
+}
+
 function collectSelfReturns(
   file: ParsedFile,
+  indexes: ScopeResolutionIndexes,
   names: Set<string>,
   owners: Map<string, Set<string>>,
 ) {
   for (const method of file.localDefs) {
     if (method.type !== 'Method') continue;
-    // The selected method owns an anonymous return type. Its spelling
-    // cannot distinguish two declarations with matching method names.
-    if (method.ownerId && method.returnType?.startsWith('{')) {
-      const key = simpleQualifiedName(method);
-      if (key) addResultOwner(owners, key, method.ownerId);
-    }
-    if (!mentionsSelf(method.returnType) && method.untypedReturnKind !== 'self') continue;
+    const parameter = classParameterResult(method, indexes);
+    const self = mentionsSelf(method.returnType) || method.untypedReturnKind === 'self';
+    if (!parameter && !self && !method.returnType?.startsWith('{')) continue;
     const name = simpleQualifiedName(method);
-    if (name) names.add(name);
+    if (!name) continue;
+    // Track the producer even when a rejected call cannot supply a result.
+    if (method.ownerId && (parameter || method.returnType?.startsWith('{')))
+      addResultOwner(owners, name, method.ownerId);
+    if (parameter || self) names.add(name);
   }
 }
 
@@ -1041,7 +1124,7 @@ function splitResultOwners(files: readonly ParsedFile[], indexes: ScopeResolutio
   const self = new Set<string>();
   addImportedResultOwners(owners, indexes);
   for (const file of files) {
-    collectSelfReturns(file, self, owners);
+    collectSelfReturns(file, indexes, self, owners);
     for (const scope of file.scopes) {
       if (!scope.lookupPolicy?.ownsClassStaticReceiver || scope.kind !== 'Function') continue;
       const pair = splitMethodResult(scope, indexes, statics);
@@ -1098,6 +1181,24 @@ function splitResultOwners(files: readonly ParsedFile[], indexes: ScopeResolutio
   return { owners, self };
 }
 
+function namespaceSource(
+  root: ReturnType<typeof lookupNameClaim>,
+  file: ParsedFile,
+  indexes: ScopeResolutionIndexes,
+) {
+  const range = root.typeBinding?.bindingRange;
+  if (
+    !range ||
+    root.typeBinding?.source !== 'assignment-inferred' ||
+    root.scope?.filePath !== file.filePath
+  )
+    return root;
+  const aliases = declarationScope(file.captureSideChannel)?.valueAliases;
+  if (!aliases) return root;
+  const source = immutableAliasTarget(root.scope.id, range, indexes, file.filePath, aliases);
+  if (source && !('qualified' in source)) return source;
+}
+
 /** Resolve copied bases where the initializer was written. Keep the original
  * qualified path and spans even when a nearer declaration shadows its source. */
 function inheritedClassAlias(
@@ -1112,11 +1213,9 @@ function inheritedClassAlias(
   const options = { purpose: 'value', position: site.atRange } as const;
   const root = lookupNameClaim(site.inScope, path.slice(0, dot), indexes, options);
   if (root.status !== 'resolved' || root.scope?.filePath !== file.filePath) return;
-  const range = root.typeBinding?.bindingRange;
-  const aliases = declarationScope(file.captureSideChannel)?.valueAliases;
-  if (aliases && range && root.typeBinding?.source === 'assignment-inferred') {
-    const source = immutableAliasTarget(root.scope.id, range, indexes, file.filePath, aliases);
-    if (!source || 'qualified' in source || !source.scope || source.imports.length !== 1) return;
+  const source = namespaceSource(root, file, indexes);
+  if (source !== root) {
+    if (!source?.scope || source.imports.length !== 1) return;
     const edge = source.imports[0];
     if (edge.kind !== 'namespace' || edge.typeOnly || !edge.localName) return;
     return { ...site, name: edge.localName + path.slice(dot), lookupScope: source.scope.id };
@@ -1272,6 +1371,68 @@ function indexSelfConsumers(
   };
 }
 
+function importedClassOwner(
+  site: ReferenceSite,
+  file: ParsedFile,
+  indexes: ScopeResolutionIndexes,
+) {
+  if (!site.receiverChain) return;
+  const chain = decodeReceiverChain(site.receiverChain);
+  if (
+    !chain ||
+    chain.truncated ||
+    !chain.steps.length ||
+    chain.steps.some((step) => step.kind !== 'field')
+  )
+    return;
+  const claim = lookupNameClaim(site.inScope, chain.baseReceiverName, indexes, {
+    purpose: 'value',
+    position: site.atRange,
+  });
+  if (claim.status === 'blocked') return;
+  const root = namespaceSource(claim, file, indexes);
+  if (root?.imports.length !== 1 || root.imports[0].kind !== 'namespace') return;
+  const def =
+    chain.steps.length === 1
+      ? publishedImportMember(root, chain.steps[0].name, indexes, 'value')
+      : publishedNamespaceMember(
+          root.bindings,
+          chain.steps.map((step) => step.name),
+          indexes,
+          'value',
+          root.imports,
+        )?.def;
+  if (def?.type === 'Class') return def;
+}
+
+/** A class exported through a namespace is a value. Ordinary folded member
+ * lookup would instead dispatch through its prototype. */
+function indexImportedClassReceiver(
+  site: ReferenceSite,
+  file: ParsedFile,
+  indexes: ScopeResolutionIndexes,
+  writes: ReturnType<typeof literalClassWrites>,
+) {
+  const receiver = site.explicitReceiver?.name;
+  if (site.callForm !== 'member' || !receiver?.includes('.') || receiver.endsWith(')')) return;
+  const def = importedClassOwner(site, file, indexes);
+  if (!def) return;
+  const owner = { def, declaredSpelling: receiver };
+  const selected = methodOnClassSide(def, site.name, indexes, 'static', writes);
+  if (selected === undefined) return;
+  if (selected === null) {
+    // The class is known but the declaration has no unique body to inspect.
+    if (isTypedSource(file)) nestedLiteralTargets.set(site, { owner });
+    else nestedLiteralTargets.set(site, { owner, member: { kind: 'unknown', candidateIds: [] } });
+    return;
+  }
+  const member =
+    selected.kind === 'resolved' && isTypedSource(selected.definition)
+      ? resolveTsOverloadSet([selected.definition], site, indexes)
+      : selected;
+  nestedLiteralTargets.set(site, { owner, member });
+}
+
 function indexResultConsumers(
   file: ParsedFile,
   indexes: ScopeResolutionIndexes,
@@ -1281,6 +1442,18 @@ function indexResultConsumers(
   const facts = declarationScope(file.captureSideChannel);
   const wrapped = facts?.wrappedReceiverCalls;
   const getters = writes.read && !facts?.literalValues && !facts?.valueAliases;
+  const namespaces = indexes.imports
+    .statementsAt(file.moduleScope)
+    ?.some((entry) => entry.kind === 'namespace' && !entry.typeOnly);
+  function recordClassReceiver(site: ReferenceSite) {
+    // Bare object literals have already been refined in this pass. Class
+    // targets and chained calls can still refer to a previous import.
+    if (site.receiverChain || nestedLiteralTargets.get(site)?.owner.def.type === 'Class')
+      nestedLiteralTargets.delete(site);
+    if (!site.receiverChain) return writes.replacement?.(site);
+    if (namespaces) indexImportedClassReceiver(site, file, indexes, writes);
+    if (getters) indexLiteralClassReceiver(file, site, indexes, writes, true);
+  }
   let consumers: Map<string, (ReferenceSite | CallResultAssignmentSite)[]> | undefined;
   function add(key: string, use: ReferenceSite | CallResultAssignmentSite) {
     consumers ??= new Map();
@@ -1288,17 +1461,21 @@ function indexResultConsumers(
     if (prior) prior.push(use);
     else consumers.set(key, [use]);
   }
+  // JavaScript-only projects skip indexReferenceCalls and its receiver reset.
+  const reset = !methodOverloads.has(indexes.scopeTree);
   for (const site of file.referenceSites) {
     if (site.kind === 'write' && site.receiverChain) recordPrototypeWrite(site, indexes);
     if (site.kind !== 'call') continue;
-    writes.replacement?.(site);
-    if (getters && site.receiverChain) indexLiteralClassReceiver(file, site, indexes, writes, true);
+    if (reset) resetCallReceiver(site);
+    if (site.explicitReceiver || site.receiverChain) recordClassReceiver(site);
     const key = wrapped?.[sourceRangeKey(site.atRange)] ?? receiverKey(site);
     if (key) add(key, site);
     record?.(site);
   }
-  for (const assignment of file.callResultAssignmentSites ?? [])
+  for (const assignment of file.callResultAssignmentSites ?? []) {
+    memberResults.delete(assignment);
     add(callRangeKey(assignment.callSite), assignment);
+  }
   return consumers;
 }
 
@@ -1343,9 +1520,17 @@ type SelfResult = typeof import('./generic-results.js').selfResult;
 function selfAssignment(
   use: CallResultAssignmentSite,
   site: ReferenceSite,
-  owner: SymbolDefinition,
+  owner: SymbolDefinition | null,
   indexes: ScopeResolutionIndexes,
 ) {
+  if (!owner)
+    return saveMemberResult(
+      use,
+      site,
+      { declaredAtScope: site.inScope, lookupPosition: site.atRange },
+      'unknown',
+      indexes,
+    );
   const scope = classScope(indexes, owner.nodeId);
   const name = simpleQualifiedName(owner);
   if (!scope || !name) return;
@@ -1368,6 +1553,30 @@ function selfAssignment(
     });
 }
 
+function setSelfReceiver(
+  use: ReferenceSite | CallResultAssignmentSite,
+  site: ReferenceSite,
+  owner: SymbolDefinition | null,
+  via: Parameters<SelfResult>[3],
+  indexes: ScopeResolutionIndexes,
+) {
+  if ('callSite' in use) {
+    // Re-applying the selected declaration would replace the concrete
+    // result with its unbound type parameter.
+    if (selfAssignment(use, site, owner, indexes)) usesByAssignment.delete(use);
+    return;
+  }
+  if (use === site) return;
+  if (owner) {
+    const result = { def: owner, declaredSpelling: owner.qualifiedName };
+    memberCallReceivers.set(use, result);
+    if (via === 'await') thenableResults.set(use, result);
+  } else {
+    inapplicableFluentCalls.set(use, null);
+  }
+  receiverCalls.delete(use);
+}
+
 /** A copied class is a static receiver. A rejected constructor cannot supply an instance. */
 function bindSelfResult(
   site: ReferenceSite,
@@ -1385,21 +1594,17 @@ function bindSelfResult(
     receiverCalls.get(site)?.callForm === 'constructor'
   )
     return false;
+  const selected = site.explicitReceiver?.typeId;
   const owner = select(
     site,
     indexes,
-    memberCallReceivers.get(site)?.def ?? (nested && argumentReceiverOwner(site, indexes, nested)),
+    memberCallReceivers.get(site)?.def ??
+      (selected ? indexes.defs.get(selected) : nested && chainedReceiverOwner(nested, indexes)),
     via ?? (element === 'await' ? 'await' : undefined),
+    nested,
   );
-  if (!owner) return false;
-  for (const use of uses) {
-    if ('callSite' in use) {
-      selfAssignment(use, site, owner, indexes);
-    } else if (use !== site) {
-      memberCallReceivers.set(use, { def: owner, declaredSpelling: owner.qualifiedName });
-      receiverCalls.delete(use);
-    }
-  }
+  if (owner === undefined) return false;
+  for (const use of uses) setSelfReceiver(use, site, owner, via, indexes);
   return true;
 }
 
@@ -1425,7 +1630,7 @@ function bindMemberResults(
   function bindProjectedCall(site: ReferenceSite) {
     const key = callRangeKey(site.atRange);
     const uses = consumers?.get(key);
-    if (writes.replacement && nestedLiteralTargets.get(site)?.member.kind === 'inapplicable') {
+    if (writes.replacement && nestedLiteralTargets.get(site)?.member?.kind === 'inapplicable') {
       if (uses) bindResultUses(uses, site, true);
       return;
     }
@@ -1453,7 +1658,12 @@ function bindMemberResults(
       return;
     // A chain rooted at a construction can omit the encoded receiver. Keep
     // its actual invocations and the selected receiver at each subsequent step.
-    const direct = !!inner || memberCallReceivers.has(site) || receiverCalls.has(site);
+    const direct =
+      !!inner ||
+      !!site.explicitReceiver?.typeId ||
+      memberCallReceivers.has(site) ||
+      receiverCalls.has(site) ||
+      nestedLiteralTargets.get(site)?.owner.def.type === 'Class';
     if (
       literalClass ||
       direct ||
@@ -1517,6 +1727,7 @@ export function indexClassReceivers(
   files: readonly ParsedFile[],
   indexes: ScopeResolutionIndexes,
   self: SelfResult,
+  classParameter: ClassParameter,
 ): void {
   // A JavaScript consumer can call an overloaded TypeScript export. The
   // typed provider builds these indexes before range bindings. Avoid a
@@ -1525,6 +1736,8 @@ export function indexClassReceivers(
     if (files.some(isTypedSource)) indexTsCallArguments(files, indexes);
     else freeOverloadNames.set(indexes.scopeTree, { names: new Set(), hasSignatures: false });
   }
+  const families = methodOverloads.get(indexes.scopeTree);
+  if (families) families.classParameter = classParameter;
   const split = splitResultOwners(files, indexes);
   const writes = literalClassWrites(files, indexes);
   for (const file of files) bindMemberResults(file, indexes, split, self, writes);
@@ -1745,7 +1958,12 @@ function indexFileCallArguments(
     !argumentFacts &&
     !declarations?.projections &&
     !declarations?.explicitCallTypes &&
-    !producers
+    !producers &&
+    !file.localDefs.some(
+      (def) =>
+        (def.type === 'Class' || def.type === 'Interface') &&
+        indexes.methodDispatch.mroFor(def.nodeId).length,
+    )
   )
     return;
   // A barrel can publish a function under a spelling absent from the
@@ -2473,6 +2691,7 @@ type CallArguments = {
   types: string[];
   evidence?: readonly (ArgumentEvidence | null)[];
   enumArguments?: Map<number, EnumArgument>;
+  openSpread?: number;
 };
 
 type OverloadCheck = {
@@ -2483,14 +2702,18 @@ type OverloadCheck = {
   fieldUndefinedType: () => string | undefined;
 };
 
-type ParameterAnnotations = { fixed: readonly string[]; restElement?: string };
+type ParameterAnnotations = {
+  fixed: readonly string[];
+  restElement?: string;
+  suffix?: readonly string[];
+};
 
 // Rest parameters repeat one element type. A union of arrays cannot be
 // treated as one array of their union. Contract types already carry the
 // declaration identity of a local Array or ReadonlyArray.
 function restArrayElement(spelling: string, context?: ParameterContext) {
   const type = withoutTypeComments(spelling).trim();
-  const head = /^(?:globalThis\.)?(?:Array|ReadonlyArray)(?=\s*<)/u.exec(type)?.[0];
+  const head = ARRAY_APPLICATION.exec(type)?.[0];
   if (head && type.endsWith('>')) {
     if (
       context &&
@@ -2509,8 +2732,8 @@ function restArrayElement(spelling: string, context?: ParameterContext) {
     .trim();
 }
 
-// A call has a known argument count, so a required suffix can be aligned
-// from the end. Leave unresolved or multiple spreads unranked.
+// A required tuple suffix aligns from the end. Keep it separate from the
+// repeated element so an open array cannot provide a required position.
 function tupleSpreadAnnotations(
   fixed: string[],
   restElement: string,
@@ -2518,17 +2741,23 @@ function tupleSpreadAnnotations(
   argumentCount: number,
   context: ParameterContext,
 ): ParameterAnnotations | false | undefined {
-  if (!suffix?.length) return argumentCount < fixed.length ? undefined : { fixed, restElement };
+  // Structural method compatibility only counts the fixed prefix before
+  // a variable rest. Direct calls also have to provide its required suffix.
+  if (!suffix?.length || context.structural)
+    return argumentCount < fixed.length ? undefined : { fixed, restElement };
   if (suffix.some((slot) => slot.startsWith('...'))) return;
-  const end = argumentCount - suffix.length;
-  if (end < fixed.length) return false;
-  while (fixed.length < end) fixed.push(restElement);
+  if (argumentCount < fixed.length + suffix.length) return false;
   return {
-    fixed: fixed.concat(suffix.map((slot) => primitiveParameterAlias(slot, context) ?? slot)),
+    fixed,
+    restElement,
+    suffix: suffix.map((slot) => primitiveParameterAlias(slot, context) ?? slot),
   };
 }
 
-type ParameterContext = Parameters<typeof primitiveResultAlias>[1];
+type ParameterContext = Parameters<typeof primitiveResultAlias>[1] & {
+  openSpread?: number;
+  structural?: boolean;
+};
 
 function primitiveParameterAlias(type: string, context: ParameterContext) {
   if (comparablePrimitive(type) || !isNamedType(type)) return;
@@ -2576,16 +2805,23 @@ function tupleRestAnnotations(
       );
     }
     const optional = slot.endsWith('?');
-    if (fixed.length >= argumentCount) {
-      if (!optional && !admitsVoid(slot, context)) return false;
-      continue;
-    }
+    // Only the slots before an open spread are guaranteed. A required
+    // suffix is aligned independently by tupleSpreadAnnotations.
+    if (
+      fixed.length >= (context.openSpread ?? argumentCount) &&
+      !optional &&
+      !admitsVoid(slot, context)
+    )
+      return false;
+    if (fixed.length >= argumentCount) continue;
     const type = optional ? slot.slice(0, -1) : slot;
     const annotation = primitiveParameterAlias(type, context) ?? type;
     fixed.push(optional ? annotation + ' | undefined' : annotation);
   }
   if (argumentCount < fixed.length) return undefined;
-  return argumentCount === fixed.length ? { fixed } : false;
+  return argumentCount === fixed.length || (context.openSpread ?? Infinity) < fixed.length
+    ? { fixed }
+    : false;
 }
 
 // Resolve tuple slots where the alias was declared. Only carry a named
@@ -2714,6 +2950,7 @@ function parameterAnnotations(
   scope: Scope,
   argumentCount: number,
   indexes: ScopeResolutionIndexes,
+  openSpread?: number,
 ): ParameterCheck {
   const params =
     signature.declaredParameterTypes ??
@@ -2737,6 +2974,7 @@ function parameterAnnotations(
         scope: scope.id,
         position: scope.range,
         indexes,
+        openSpread,
       },
       signature.requiredParameterCount,
     );
@@ -2795,6 +3033,55 @@ function primitiveUnionAccepts(
   return primitiveAlternatives(type).every((item) => acceptsPrimitiveMember(alternatives, item));
 }
 
+function closedRestSlot(slot: string) {
+  if (slot.endsWith('?')) return primitiveTypes.has(slot.slice(0, -1));
+  if (!slot.startsWith('...') || !slot.endsWith('[]')) return comparablePrimitive(slot);
+  const element = slot.slice(3, -2);
+  return comparablePrimitive(element) && !isLiteralParameter(element);
+}
+
+// A tuple union supplies no fixed prefix for structural arity. Identical
+// unlabelled tuples can collapse. Labels have their own declaration identity.
+function distinctRestTuples(rest: string) {
+  const parts = splitTopLevelArguments(rest, '|');
+  if (parts.length < 2 || parts.length > INTERSECTION_LIMIT) return;
+  const first = tupleItems(parts[0]);
+  if (!first) return;
+  for (const part of parts) {
+    const slots = tupleItems(part);
+    if (!slots?.every(closedRestSlot)) return;
+    for (const i of syntaxOffsets(part)) if (part[i] === ':') return true;
+    if (slots.length !== first.length || isReadonlySequence(part) !== isReadonlySequence(parts[0]))
+      return true;
+    if (
+      slots.some(
+        (slot, i) =>
+          slot !== first[i] &&
+          (literalValue(slot) === undefined || literalValue(slot) !== literalValue(first[i])),
+      )
+    )
+      return true;
+  }
+  return false;
+}
+
+function acceptsEmptyRest(method: SymbolDefinition, indexes: ScopeResolutionIndexes) {
+  const scope = signatureScope(method, indexes);
+  const rest = method.declaredParameterTypes?.at(-1);
+  if (!scope || !rest) return;
+  const params = restTypeArguments([], rest, 0, {
+    scope: scope.id,
+    position: scope.range,
+    indexes,
+    structural: true,
+  });
+  if (params === false) return false;
+  const result = checkParameterTypes(params, method, scope);
+  if (result === true) return true;
+  if (result === false && params && 'alternatives' in params && !params.all)
+    return distinctRestTuples(rest);
+}
+
 /** Compare the declared class value, not a type with the same name. A
  * different constructor can be structurally compatible. */
 function acceptsClassArgument(name: string, scope: ScopeId, index: number, check: OverloadCheck) {
@@ -2809,7 +3096,7 @@ function acceptsClassArgument(name: string, scope: ScopeId, index: number, check
   const actual = classValue(source.inScope, source.name, indexes, source.atRange);
   if (!actual) return;
   if (actual.nodeId === required.nodeId) return true;
-  return classArgumentMatch(required, actual, indexes);
+  return classArgumentMatch(required, actual, indexes, 'constructor', acceptsEmptyRest);
 }
 
 function matchesDeclaredClass(
@@ -2890,25 +3177,37 @@ function instanceOperand(index: number, check: OverloadCheck) {
     return boundInstanceArgument(evidence, check);
 }
 
-// A matching declaration proves applicability. Different declarations
-// can still be structurally compatible, so a mismatch is inconclusive.
+// A matching declaration proves applicability. Unrelated declarations can
+// still agree structurally when their instance members are fully known.
 function acceptsInstanceArgument(
   name: string,
   scope: ScopeId,
   index: number,
   check: OverloadCheck,
+  signature?: SymbolDefinition,
 ) {
   const { site, indexes } = check;
   if (primitiveTypes.has(name) || hasSpreadArguments(site)) return;
-  if (typeParameterAt(scope, name, indexes)) return;
-  const required = instanceDeclaration(scope, name, indexes);
-  if (!required) return;
+  const parameter = typeParameterAt(scope, name, indexes);
+  if (parameter && parameter.scope.kind !== 'Class') return;
+  const required = parameter
+    ? methodOverloads
+        .get(indexes.scopeTree)
+        ?.classParameter?.(site, parameter.scope.id, name, indexes)
+    : instanceDeclaration(scope, name, indexes);
+  if (!required || required.type !== 'Class' || required.typeParameters?.length) return;
   const actual = instanceOperand(index, check);
   if (Array.isArray(actual))
     return (
       actual.every((item) => item && matchesDeclaredClass(item, required, indexes)) || undefined
     );
   if (actual && matchesDeclaredClass(actual, required, indexes)) return true;
+  const overloadOwner = signature?.isOverloadSignature && signature.ownerId;
+  if (
+    actual &&
+    (parameter || (overloadOwner && indexes.defs.get(overloadOwner)?.typeParameters?.length))
+  )
+    return classArgumentMatch(required, actual, indexes, 'instance', acceptsEmptyRest);
 }
 
 function optionalParameter(signature: SymbolDefinition, index: number) {
@@ -2989,7 +3288,7 @@ function acceptsParameter(
     (!type && evidence == null && !enumValue) ||
     check.site.argumentDetails?.[index]?.lookup?.kind === 'call'
   )
-    return acceptsInstanceArgument(annotation, scope, index, check);
+    return acceptsInstanceArgument(annotation, scope, index, check, signature);
   const checked = enumValue
     ? acceptsEnum(annotation, enumValue, signature, scope, indexes)
     : acceptsArgumentEvidence(annotation, type, evidence, mode, fieldUndefinedType);
@@ -3035,10 +3334,23 @@ function acceptsAnnotatedArgument(
   if (slot === undefined || slot < 0)
     return acceptsParameter(signature, scope, annotation, index, check);
   if (optional && check.call.types[index] === 'undefined') return true;
-  if (supplied && (supplied === true || slot < supplied.length)) {
-    const type = supplied === true ? undefined : supplied[slot];
+  if (supplied === true) return;
+  if (supplied && slot < supplied.length) {
+    const type = supplied[slot];
     return type ? acceptsParameter(signature, scope, type, index, check) : undefined;
   }
+  return acceptsInferredArgument(signature, scope, annotation, index, check, slot, !supplied);
+}
+
+function acceptsInferredArgument(
+  signature: SymbolDefinition,
+  scope: ScopeId,
+  annotation: string,
+  index: number,
+  check: OverloadCheck,
+  slot: number,
+  inferFromOperand: boolean,
+) {
   const bound = signature.typeParameters?.[slot].bound;
   if (
     bound &&
@@ -3046,6 +3358,16 @@ function acceptsAnnotatedArgument(
     acceptsParameter(signature, scope, bound, index, check) === false
   )
     return false;
+  // Only one operand contributes to inference here. With a bound, the
+  // constructor must supply a known instance of its declaration.
+  if (
+    inferFromOperand &&
+    check.site.arity === 1 &&
+    check.site.argumentDetails?.[index]?.lookup?.kind === 'call'
+  )
+    return bound
+      ? acceptsInstanceArgument(bound, scope, index, check)
+      : !!instanceOperand(index, check) || undefined;
   return acceptsParameter(signature, scope, annotation, index, check);
 }
 
@@ -3062,11 +3384,18 @@ function acceptsPrimitiveArguments(
 ): ArgumentCompatibility {
   if (!signature.declarationRange) return undefined;
   const count = check.call.types.length;
-  if (rejectsArgumentCount(signature, check.site, check.indexes, count)) return false;
+  // An open spread needs a remaining slot but guarantees no argument.
+  // Check the prefix for arity and keep the full list for value matching.
+  const { openSpread } = check.call;
+  const arity =
+    openSpread !== undefined && openSpread < (signature.parameterCount ?? Infinity)
+      ? openSpread
+      : count;
+  if (rejectsArgumentCount(signature, check.site, check.indexes, arity)) return false;
   const scope = signatureScope(signature, check.indexes);
   if (!scope || (signature.isOverloadSignature && !satisfiesExplicitReceiver(scope, check)))
     return undefined;
-  const params = parameterAnnotations(signature, scope, count, check.indexes);
+  const params = parameterAnnotations(signature, scope, count, check.indexes, openSpread);
   return checkParameterTypes(params, signature, scope, check);
 }
 
@@ -3089,41 +3418,26 @@ function checkParameterTypes(
   return check ? checkSuppliedParameters(params, signature, scope, check) : true;
 }
 
-// A variable-length array can start at an omittable prefix position, but
-// cannot guarantee a required argument. Keep suffix-dependent tuples unknown.
-function acceptsSpreadPosition(
-  params: ParameterAnnotations,
-  signature: SymbolDefinition,
-  scope: Scope,
-  check: OverloadCheck,
-  index: number,
-) {
-  if (signature.parameterCount === undefined && !params.restElement) return;
-  if (rejectsArgumentCount(signature, check.site, check.indexes, index)) return false;
-  if (signature.parameterCount !== undefined || optionalParameter(signature, index)) return true;
-  // The tuple itself can supply a required prefix beyond the ordinary parameters.
-  const prefix = parameterAnnotations(signature, scope, index, check.indexes);
-  if (typeof prefix !== 'object') return prefix;
-  return 'alternatives' in prefix ? undefined : true;
-}
-
 function checkSuppliedParameters(
   params: ParameterAnnotations,
   signature: SymbolDefinition,
   scope: Scope,
   check: OverloadCheck,
 ): ArgumentCompatibility {
-  const count = check.call.types.length;
+  const count = params.restElement
+    ? check.call.types.length
+    : Math.min(check.call.types.length, params.fixed.length);
   const supplied = signature.typeParameters?.length
     ? overloadEvidence(check.site, check.indexes)
     : undefined;
   let result: ArgumentCompatibility = true;
+  const suffixStart = count - (params.suffix?.length ?? 0);
   for (let index = 0; index < count; index++) {
-    if (index < params.fixed.length && isSpreadArgument(check.call.evidence?.[index] ?? null)) {
-      const accepted = acceptsSpreadPosition(params, signature, scope, check, index);
-      if (!accepted) return accepted;
-    }
-    const annotation = params.fixed[index] ?? params.restElement;
+    if (index >= suffixStart && isSpreadArgument(check.call.evidence?.[index] ?? null))
+      return false;
+    const annotation =
+      params.fixed[index] ??
+      (index < suffixStart ? params.restElement : params.suffix?.[index - suffixStart]);
     if (annotation === undefined) return undefined;
     const checked = acceptsAnnotatedArgument(
       signature,
@@ -3197,6 +3511,7 @@ function inapplicableFluentResult(
   excludeMember?: (method: SymbolDefinition) => boolean,
 ): ReceiverMemberResolution | undefined {
   const rejected = inapplicableFluentCalls.get(site);
+  if (rejected === null) return { kind: 'unknown', candidateIds: [] };
   if (!rejected) return undefined;
   const methods = methodsForArguments(owner, name, indexes, model, excludeMember);
   if (methods.length === 1 && methods[0]?.nodeId === rejected)
@@ -3211,8 +3526,28 @@ export const resolveTsMemberArguments: ScopeResolver['resolveReceiverMember'] = 
   model,
   excludeMember,
 ) => {
-  if (receiverTypeIsOutOfScope(owner, site, indexes))
+  const producer = site.explicitReceiver?.typeId && receiverCalls.get(site);
+  if (
+    (producer && rejectedConstructions.has(producer)) ||
+    receiverTypeIsOutOfScope(owner, site, indexes)
+  )
     return { kind: 'inapplicable', candidateIds: [] };
+  const nested = site.receiverChain && nestedLiteralTargets.get(site);
+  if (nested && !nested.member) {
+    // The compound receiver pass excludes static members. A namespace
+    // class value needs those signatures, including ambient declarations.
+    if (!excludeMember || nested.owner.def.nodeId !== owner.nodeId)
+      return { kind: 'unknown', candidateIds: [] };
+    const signatures = methodsForArguments(
+      owner,
+      name,
+      indexes,
+      model,
+      (method) => !excludeMember(method),
+    ).filter((method) => method.isOverloadSignature);
+    if (signatures.length) return resolveTsOverloadSet(signatures, site, indexes);
+    return { kind: 'unknown', candidateIds: [] };
+  }
   const fluent = inapplicableFluentResult(owner, name, site, indexes, model, excludeMember);
   if (fluent) return fluent;
   const declarations = interfaceDeclarationOrder(owner, indexes);
@@ -3222,6 +3557,17 @@ export const resolveTsMemberArguments: ScopeResolver['resolveReceiverMember'] = 
     );
     if (methods.length) return resolveTsOverloadSet(methods, site, indexes, declarations);
   }
+  return resolveMemberSignatures(owner, name, site, indexes, model, excludeMember);
+};
+
+function resolveMemberSignatures(
+  owner: SymbolDefinition,
+  name: string,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  model: SemanticModel,
+  excludeMember?: (method: SymbolDefinition) => boolean,
+): ReceiverMemberResolution | undefined {
   // Empty calls and plain primitives can lack extra argument facts. The
   // public signatures still exclude the often-optional implementation.
   const families = methodOverloads.get(indexes.scopeTree);
@@ -3247,7 +3593,7 @@ export const resolveTsMemberArguments: ScopeResolver['resolveReceiverMember'] = 
   // Static and instance overload families can share an owner and a spelling.
   if (!signatures.length || methods.length - signatures.length > 1) return undefined;
   return resolveMethodOverloads(signatures, site, indexes);
-};
+}
 
 function resolveMethodOverloads(
   signatures: SymbolDefinition[],
@@ -3272,7 +3618,10 @@ function resolveMethodOverloads(
   if (selected) return { kind: 'resolved', definition: selected };
   if (selected === null)
     return { kind: 'inapplicable', candidateIds: signatures.map((sig) => sig.nodeId) };
-  return empty || signatures.length === 1 || hasSpreadArguments(site)
+  return empty ||
+    signatures.length === 1 ||
+    hasSpreadArguments(site) ||
+    unresolvedConstructorOverload(signatures, site, indexes)
     ? { kind: 'unknown', candidateIds: signatures.map((sig) => sig.nodeId) }
     : undefined;
 }
@@ -3399,6 +3748,25 @@ export const resolveTsInlineMethod: NonNullable<ScopeResolver['resolveDeclaredRe
   );
 };
 
+// A constructor's spelling cannot displace a possibly applicable generic overload.
+function unresolvedConstructorOverload(
+  signatures: readonly SymbolDefinition[],
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+) {
+  return (
+    signatures.length > 1 &&
+    site.argumentDetails?.some(
+      (arg, i) => arg?.lookup?.kind === 'call' && site.argumentTypes?.[i],
+    ) &&
+    signatures.some(
+      (sig) =>
+        sig.typeParameters?.length ||
+        sig.parameterTypes?.some((name) => classParameterResult(sig, indexes, name)),
+    )
+  );
+}
+
 export function resolveTsOverloadSet(
   signatures: SymbolDefinition[],
   site: ReferenceSite,
@@ -3413,7 +3781,10 @@ export function resolveTsOverloadSet(
     };
   signatures = viable;
   const selected = selectProjectOverload(signatures, site, indexes, declarations);
-  if (selected === 'project-dependent')
+  if (
+    selected === 'project-dependent' ||
+    (selected === undefined && unresolvedConstructorOverload(signatures, site, indexes))
+  )
     return { kind: 'unknown', candidateIds: signatures.map((sig) => sig.nodeId) };
   if (selected) return { kind: 'resolved', definition: selected };
   const spread = hasSpreadArguments(site);
@@ -3739,17 +4110,17 @@ function spreadBinding(name: string, site: ReferenceSite, indexes: ScopeResoluti
 function spreadSequence(name: string, site: ReferenceSite, indexes: ScopeResolutionIndexes) {
   const binding = spreadBinding(name, site, indexes);
   if (!binding) return;
-  const sequence = restSequence(binding.declaredSpelling ?? binding.rawName, {
+  const context = {
     scope: binding.declaredAtScope,
     position: binding.bindingRange ?? site.atRange,
     indexes,
-  });
-  return typeof sequence === 'string' ? sequence : fixedTupleSlots(sequence);
+  };
+  return { context, items: restSequence(binding.declaredSpelling ?? binding.rawName, context) };
 }
 
 function spreadTuple(name: string, site: ReferenceSite, indexes: ScopeResolutionIndexes) {
-  const sequence = spreadSequence(name, site, indexes);
-  if (typeof sequence !== 'string') return sequence;
+  const items = spreadSequence(name, site, indexes)?.items;
+  if (typeof items !== 'string') return fixedTupleSlots(items);
 }
 
 /** Arity needs only the tuple lengths, even when argument types are unavailable. */
@@ -3779,25 +4150,41 @@ function appendTuple(
   site: ReferenceSite,
   indexes: ScopeResolutionIndexes,
 ): boolean {
-  const items = arg.spread ? spreadSequence(arg.spread, site, indexes) : arg.types;
+  const source = arg.spread ? spreadSequence(arg.spread, site, indexes) : undefined;
+  const items = arg.spread ? source?.items : (arg.elementType ?? arg.types);
   if (!items) return false;
-  // Keep an open spread marked for overload checks. Its element type
-  // can be tested against a rest parameter but never gives a fixed count.
-  if (typeof items === 'string') {
-    if (!primitiveAlternatives(items).every(comparablePrimitive)) return false;
-    types.push(items);
+  // Mark only the open element. A tuple's fixed positions before and
+  // after it still provide evidence for required parameters.
+  const appendOpen = (element: string) => {
+    if (!primitiveAlternatives(element).every(comparablePrimitive)) return false;
+    types.push(element);
     evidence.push(arg);
     return true;
+  };
+  function appendBinding(name: string, item: string) {
+    // An optional tuple member contributes a positional argument. Let
+    // the existing binding checks apply the project's nullability mode.
+    const optional = item.endsWith('?');
+    const binding = {
+      binding: name,
+      widened: optional ? item.slice(0, -1) : item,
+      optional,
+    };
+    const value = constantArgument(binding, site, indexes);
+    if (!value) return false;
+    evidence.push(applyBindingType(types, types.length, value, binding));
+    return true;
   }
+  if (typeof items === 'string') return appendOpen(items);
   for (const [i, item] of items.entries()) {
-    if (primitiveTypes.has(item)) {
+    if (source && item.startsWith('...')) {
+      const element = restSequence(item.slice(3), source.context);
+      if (typeof element !== 'string' || !appendOpen(element)) return false;
+    } else if (primitiveTypes.has(item)) {
       types.push(item);
       evidence.push(arg.literals?.[i] ?? null);
-    } else {
-      const literal = literalValue(item);
-      if (literal === undefined) return false;
-      types.push(typeof literal);
-      evidence.push(item);
+    } else if (!arg.spread || !appendBinding(arg.spread, item)) {
+      return false;
     }
   }
   return true;
@@ -3822,7 +4209,8 @@ function expandSpreadArguments(
     }
     if (!appendTuple(arg, types, evidence, site, indexes)) return undefined;
   }
-  return { types, evidence, enumArguments };
+  const first = evidence.findIndex(isSpreadArgument);
+  return { types, evidence, enumArguments, openSpread: first < 0 ? undefined : first };
 }
 
 // The identifier in `{ value: undefined }` can be a typed local binding.

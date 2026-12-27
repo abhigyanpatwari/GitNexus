@@ -1452,3 +1452,192 @@ export function bad(){ return [alias<number>('x'), chain<string>(1), typed<numbe
     },
   );
 });
+
+it('keeps inferred value constructors separate from declared result parameters', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Product { read() { return 1; } }
+class Other { read() { return 2; } }
+class Factory<Product> {
+  make() { return new Product(); }
+  bound<Other>() { return new Other(); }
+}
+class Derived extends Factory<Other> {}
+class Typed<Product> { make(): Product { throw 1; } }
+export function direct(v: Factory<Other>) { return v.make().read(); }
+export function saved(v: Derived) { const x = v.make(); return x.read(); }
+export function generic(v: Factory<Other>) { return v.bound<Product>().read(); }
+export function declared(v: Typed<Other>) { return v.make().read(); }`,
+    },
+    [
+      'Method:app.ts:Factory.make#0 -> Class:app.ts:Product',
+      'Method:app.ts:Factory.bound#0 -> Class:app.ts:Other',
+      ...['direct', 'saved'].flatMap((name) => [
+        `Function:app.ts:${name} -> Method:app.ts:Factory.make#0`,
+        `Function:app.ts:${name} -> Method:app.ts:Product.read#0`,
+      ]),
+      'Function:app.ts:generic -> Method:app.ts:Factory.bound#0',
+      'Function:app.ts:generic -> Method:app.ts:Other.read#0',
+      'Function:app.ts:declared -> Method:app.ts:Typed.make#0',
+      'Function:app.ts:declared -> Method:app.ts:Other.read#0',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool) compilerReport(repoPath, []);
+    },
+  );
+});
+
+it('resolves methods returning a class type parameter at its application', async () => {
+  const get = ['direct', 'saved', 'bound', 'alias', 'nested', 'typed', 'erased'];
+  const pick = ['selected', 'copy', 'concrete', 'erasedCopy'];
+  await assertCachedCalls(
+    {
+      'lib.ts': `export class First { read() { return 1; } }
+export class Other { read() { return 2; } }
+export class Group<T extends First> {
+  get(): T { throw 1; }
+  pick(x: string): Other;
+  pick(x: number): T;
+  pick(x: string | number): T | Other { throw 1; }
+  shadow<T>(): T { throw 1; }
+  private hidden(): T { throw 1; }
+}
+export type Fixed = Group<First>;
+export type Lift<T extends First> = Group<T>;`,
+      'app.ts': `import * as lib from './lib.js';
+import { Group as Box } from './lib.js';
+class First { read() { return 3; } }
+class Other { read() { return 4; } }
+export function direct(v: lib.Group<First>) { return v.get().read(); }
+export function saved(v: Box<First>) { const x = v.get(); return x.read(); }
+export function bound(v: lib.Fixed) { return v.get().read(); }
+export function alias(v: lib.Lift<First>) { return v.get().read(); }
+export function nested(v: lib.Group<First>) { class First { read() {} } return v.get().read(); }
+export function selected(v: lib.Group<First>) { return v.pick(1).read(); }
+export function copy(v: lib.Group<First>) { const x = v.pick(1); return x.read(); }
+export function concrete(v: lib.Group<First>) { return v.pick('s').read(); }
+export function shadow(v: lib.Group<First>) { return v.shadow<Other>().read(); }
+export function wrong(v: lib.Group<First>) { return v.pick(false).read(); }
+export function hidden(v: lib.Group<First>) { return v.hidden().read(); }
+export function arity(v: lib.Group<First>) { return v.get(1).read(); }
+interface Face { read(): number }
+export function typed(v: lib.Group<Face>) { return v.get().read(); }
+export function erased(v: lib.Group<any>) { return v.get().read(); }
+export function erasedCopy(v: lib.Group<any>) { const x = v.pick(1); return x.read(); }`,
+    },
+    [
+      ...get.map((name) => `Function:app.ts:${name} -> Method:lib.ts:Group.get#0`),
+      ...pick.map((name) => `Function:app.ts:${name} -> Method:lib.ts:Group.pick#1`),
+      ...['direct', 'saved', 'alias', 'nested', 'selected', 'copy'].map(
+        (name) => `Function:app.ts:${name} -> Method:app.ts:First.read#0`,
+      ),
+      'Function:app.ts:typed -> Method:app.ts:Face.read#0',
+      'Function:app.ts:bound -> Method:lib.ts:First.read#0',
+      'Function:app.ts:concrete -> Method:lib.ts:Other.read#0',
+      'Function:app.ts:shadow -> Method:lib.ts:Group.shadow#0',
+      'Function:app.ts:shadow -> Method:app.ts:Other.read#0',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:14:59 TS2769',
+          'app.ts:15:55 TS2341',
+          'app.ts:16:58 TS2554',
+        ]);
+    },
+  );
+});
+
+it('selects result type arguments by position through signatures and implementations', async () => {
+  await assertCachedCalls(
+    {
+      'lib.ts': `export class Bound { read(){return 1;} }
+export interface Contract<T extends Bound> { get():T; }
+export abstract class Abstract<T extends Bound> { abstract get():T; }
+export declare class Declared<T extends Bound> { get():T; }
+export class Pair<A extends Bound, B extends Bound> {
+  first(): A { throw 1; }
+  last(): B { throw 1; }
+  private hidden(): B { throw 1; }
+}`,
+      'app.ts': `import * as lib from './lib.js';
+class One { read(){return 2;} }
+class Two { read(){return 3;} }
+export function left(v: lib.Pair<One,Two>) { return v.first().read(); }
+export function right(v: lib.Pair<One,Two>) { const x = v.last(); return x.read(); }
+export function flipped(v: lib.Pair<Two,One>) { return v.last().read(); }
+export function contract(v: lib.Contract<One>) { return v.get().read(); }
+export function abstracted(v: lib.Abstract<Two>) { const x = v.get(); return x.read(); }
+export function declared(v: lib.Declared<One>) { return v.get().read(); }
+export function hidden(v: lib.Pair<One,Two>) { return v.hidden().read(); }
+export function erased(v: lib.Pair<One,any>) { return v.last().read(); }`,
+    },
+    [
+      'Function:app.ts:left -> Method:lib.ts:Pair.first#0',
+      ...['right', 'flipped', 'erased'].map(
+        (name) => `Function:app.ts:${name} -> Method:lib.ts:Pair.last#0`,
+      ),
+      'Function:app.ts:contract -> Method:lib.ts:Contract.get#0',
+      'Function:app.ts:abstracted -> Method:lib.ts:Abstract.get#0',
+      'Function:app.ts:declared -> Method:lib.ts:Declared.get#0',
+      ...['left', 'flipped', 'contract', 'declared'].map(
+        (name) => `Function:app.ts:${name} -> Method:app.ts:One.read#0`,
+      ),
+      ...['right', 'abstracted'].map(
+        (name) => `Function:app.ts:${name} -> Method:app.ts:Two.read#0`,
+      ),
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool) compilerReport(repoPath, ['app.ts:10:56 TS2341']);
+    },
+  );
+});
+
+it('rejects invalid calls and indices before inheriting the method result', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Bound { read() { return 1; } }
+class Local { read() { return 2; } }
+class Group<T extends Bound> {
+  list(): T[] { throw 1; }
+  future(): Promise<T> { throw 1; }
+}
+class Child extends Group<Local> {}
+export function saved(v: Child) { const x = v.list()[0]; return x.read(); }
+export async function direct(v: Child) { return (await v.future()).read(); }
+export function wrong(v: Child) { return v.list(1)[0].read(); }
+export function key(v: Child) { return v.list()['bad'].read(); }
+export async function invalid(v: Child) { return (await v.future(1)).read(); }
+export function erased(v: Group<any>) { return v.list()[0].read(); }
+class Wrapper {
+  constructor(public then: (cb: (v: any) => void) => void) {}
+  self(): Promise<this> { throw 1; }
+  read() { return 3; }
+}
+class Ordinary extends Group<Local> { constructor(list: Bound) { super(); } }
+export async function hidden(v: Group<Wrapper>) { return (await v.future()).read(); }
+export async function own(v: Wrapper) { const x = await v.self(); return x.read(); }
+export function local(v: Ordinary) { return v.list()[0].read(); }`,
+    },
+    [
+      'Function:app.ts:direct -> Method:app.ts:Group.future#0',
+      'Function:app.ts:direct -> Method:app.ts:Local.read#0',
+      'Function:app.ts:erased -> Method:app.ts:Group.list#0',
+      'Function:app.ts:hidden -> Method:app.ts:Group.future#0',
+      'Function:app.ts:local -> Method:app.ts:Group.list#0',
+      'Function:app.ts:local -> Method:app.ts:Local.read#0',
+      'Function:app.ts:own -> Method:app.ts:Wrapper.self#0',
+      'Function:app.ts:key -> Method:app.ts:Group.list#0',
+      'Function:app.ts:saved -> Method:app.ts:Group.list#0',
+      'Function:app.ts:saved -> Method:app.ts:Local.read#0',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:10:48 TS2554',
+          'app.ts:11:48 TS7015',
+          'app.ts:12:65 TS2554',
+        ]);
+    },
+  );
+});

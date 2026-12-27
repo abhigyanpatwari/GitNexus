@@ -72,6 +72,12 @@ import { TUPLE_BINDING_PREFIX } from './tuple-elements.js';
 import { namedUnion } from './receiver-guards.js';
 import { isLiteralParameter, literalValue } from './argument-evidence.js';
 import { declarationScope, memberShape, type ParamAccessGuard } from './module-kind.js';
+import {
+  INTERSECTION_LIMIT,
+  projectionWorkspace,
+  registerProjectionWorkspace,
+  type Workspace,
+} from './projection-declarations.js';
 import { hasMethodModifier, isCallableFieldDefinition } from './callable-fields.js';
 import { literalBindings } from './callable-aliases.js';
 import { classMemberSide, classScope, type ReceiverFacts } from './awaited.js';
@@ -159,7 +165,6 @@ function literal(node?: SyntaxNode | null) {
 }
 
 const primitives = new Set(['number', 'string', 'boolean', 'bigint', 'symbol']);
-export const INTERSECTION_LIMIT = 32;
 
 function intersectionKeys(type: SyntaxNode, bases: string[], keys: string[]) {
   if (type.type !== 'object_type') {
@@ -665,7 +670,7 @@ export function projectedCollectionAlias(
   source: TypeRef,
   indexes: ScopeResolutionIndexes,
 ) {
-  const workspace = workspaces.get(indexes.scopeTree);
+  const workspace = projectionWorkspace(indexes);
   if (!workspace?.active) return;
   const alias = declaration(name, {
     scope: source.declaredAtScope,
@@ -897,6 +902,16 @@ export function recordParameterProjection(
   return facts;
 }
 
+// A constraint does not change the argument forwarded by a named alias.
+function projectionParameter(parameter: SyntaxNode | null, type: SyntaxNode) {
+  if (parameter?.namedChildCount === 1) return true;
+  return (
+    parameter?.namedChildCount === 2 &&
+    parameter.childForFieldName('constraint') &&
+    type.type === 'generic_type'
+  );
+}
+
 export function recordProjection(
   anchor: SyntaxNode,
   type: SyntaxNode | null,
@@ -906,9 +921,16 @@ export function recordProjection(
   const parameters = anchor.childForFieldName('type_parameters');
   const parameter = parameters?.firstNamedChild;
   const map = anchor.type === 'type_alias_declaration' && mapApplication(type);
-  if (!map && parameters && (parameters.namedChildCount !== 1 || parameter?.namedChildCount !== 1))
+  if (
+    !map &&
+    // Access modifiers apply independently of the number of class parameters.
+    type.type !== 'class_body' &&
+    parameters &&
+    (parameters.namedChildCount !== 1 || !projectionParameter(parameter, type))
+  )
     return facts;
-  const parameterName = name(parameter?.childForFieldName('name'));
+  const parameterName =
+    parameters?.namedChildCount === 1 ? name(parameter?.childForFieldName('name')) : undefined;
   const fact: Projection | false | undefined =
     map ||
     (anchor.type === 'property_signature'
@@ -929,13 +951,6 @@ export function recordProjection(
   return facts;
 }
 
-type Workspace = {
-  files: Map<string, NonNullable<ReturnType<typeof declarationScope>>>;
-  importedResults?: Map<string, SymbolDefinition>;
-  getters: boolean;
-  active: boolean;
-};
-const workspaces = new WeakMap<ScopeResolutionIndexes['scopeTree'], Workspace>();
 const restrictedConstructors = new WeakMap<ScopeResolutionIndexes['scopeTree'], Workspace>();
 
 function restrictsConstruction(fact: Projection) {
@@ -1105,7 +1120,7 @@ export function indexTypeProjections(
   }
   // Guarded class intersections need the shape evidence even when the
   // project has no aliases. Keep the projection fast path disabled there.
-  if (workspace.files.size) workspaces.set(indexes.scopeTree, workspace);
+  registerProjectionWorkspace(indexes, workspace);
   pending?.forEach((results) =>
     results.forEach((result) => bindImportedResult(result, workspace, indexes)),
   );
@@ -1134,7 +1149,7 @@ export function annotatedObjectScope(
       ? scope.range
       : (initialized || instanceAnnotation(binding)) && binding.lookupPosition;
   if (!source) return;
-  const file = workspaces.get(indexes.scopeTree)?.files.get(scope.filePath);
+  const file = projectionWorkspace(indexes)?.files.get(scope.filePath);
   const fact =
     file?.projections?.[
       'object:' + source.startLine + ':' + source.startCol + (constraint ? ':' + constraint : '')
@@ -1151,12 +1166,8 @@ export function annotatedObjectScope(
   if (literal?.parent === scope.id) return literal;
 }
 
-export function projectionDeclarations(indexes: ScopeResolutionIndexes) {
-  return workspaces.get(indexes.scopeTree)?.files;
-}
-
 export function importedConstructionResults(indexes: ScopeResolutionIndexes) {
-  return workspaces.get(indexes.scopeTree)?.importedResults;
+  return projectionWorkspace(indexes)?.importedResults;
 }
 
 function at(workspace: Workspace | undefined, file: string, range?: SourcePosition) {
@@ -1167,7 +1178,7 @@ function at(workspace: Workspace | undefined, file: string, range?: SourcePositi
  * unmodified class in the producer's module. Structural compatibility
  * alone would permit another class with identical methods. */
 export function constructedResult(factory: SymbolDefinition, indexes: ScopeResolutionIndexes) {
-  const workspace = workspaces.get(indexes.scopeTree);
+  const workspace = projectionWorkspace(indexes);
   const shape = at(workspace, factory.filePath, factory.declarationRange);
   if (shape?.kind !== 'shape' || !shape.explicitConstructor || !shape.constructorResult) return;
   const key = exportedClassName(factory, workspace);
@@ -1209,7 +1220,7 @@ export function prototypeMethod(
     const { declarationRange: range, nameRange: key } = member;
     if (!owner || !range) return;
     if (key?.startLine === range.startLine && key.startCol === range.startCol) return owner;
-    const shape = at(workspaces.get(indexes.scopeTree), owner.filePath, owner.declarationRange);
+    const shape = at(projectionWorkspace(indexes), owner.filePath, owner.declarationRange);
     if (
       shape?.kind !== 'shape' ||
       shape.members > INTERSECTION_LIMIT ||
@@ -1254,7 +1265,7 @@ export function documentedMethodRejection(
   receiver?: string,
 ) {
   if (!def.ownerId || !def.declarationRange) return 'unknown';
-  const workspace = workspaces.get(indexes.scopeTree);
+  const workspace = projectionWorkspace(indexes);
   const member = at(workspace, def.filePath, def.declarationRange);
   if (member?.kind === 'method-access') {
     if (member.access === 'protected') receiver ??= directReceiverOwner(site, indexes)?.nodeId;
@@ -1276,7 +1287,7 @@ export function methodAccess(def: SymbolDefinition, indexes: ScopeResolutionInde
   if (!def.ownerId || !def.declarationRange) return;
   const owner = indexes.defs.get(def.ownerId);
   if (!owner) return;
-  const shape = at(workspaces.get(indexes.scopeTree), owner.filePath, owner.declarationRange);
+  const shape = at(projectionWorkspace(indexes), owner.filePath, owner.declarationRange);
   if (shape?.kind !== 'shape' || !shape.restrictions) return;
   const { startLine, startCol } = def.declarationRange;
   return shape.restrictions[startLine + ':' + startCol];
@@ -1327,7 +1338,7 @@ function constructorDeclaration(
   const channel =
     file?.filePath === cls.filePath
       ? declarationScope(file.captureSideChannel)
-      : workspaces.get(indexes.scopeTree)?.files.get(cls.filePath);
+      : projectionWorkspace(indexes)?.files.get(cls.filePath);
   const shape = channel?.projections?.[pos.startLine + ':' + pos.startCol];
   if (shape?.kind !== 'shape' || shape.members > INTERSECTION_LIMIT) return;
   const access = shape.restrictions;
@@ -1387,22 +1398,14 @@ export function projectedParameterAlias(type: string, context: Context) {
   const owner = contractDeclaration(type, context);
   if (!owner?.declarationRange || owner.type !== 'TypeAlias' || owner.typeParameters?.length)
     return;
-  const fact = at(
-    workspaces.get(context.indexes.scopeTree),
-    owner.filePath,
-    owner.declarationRange,
-  );
+  const fact = at(projectionWorkspace(context.indexes), owner.filePath, owner.declarationRange);
   return fact?.kind === 'opaque' ? (fact.argumentType ?? null) : null;
 }
 
 export function primitiveResultAlias(spelling: string, context: Context, argument = false) {
   const owner = declaration(spelling, context);
   if (owner?.type !== 'TypeAlias' || owner.typeParameters?.length) return;
-  const fact = at(
-    workspaces.get(context.indexes.scopeTree),
-    owner.filePath,
-    owner.declarationRange,
-  );
+  const fact = at(projectionWorkspace(context.indexes), owner.filePath, owner.declarationRange);
   if (argument && fact?.kind === 'opaque') return fact.argumentType;
   if (fact?.kind === 'alias' && primitives.has(fact.type)) return fact.type;
 }
@@ -1419,7 +1422,7 @@ function closedMembers(
 ) {
   if (!def.declarationRange || def.typeParameters?.length) return;
   const context = contextFor(def.filePath, def.declarationRange, indexes);
-  const evidence = at(workspaces.get(indexes.scopeTree), def.filePath, def.declarationRange);
+  const evidence = at(projectionWorkspace(indexes), def.filePath, def.declarationRange);
   const members = indexes.scopeTree.getScope(context.scope)?.bindings;
   if (evidence?.kind !== 'shape' || evidence.members !== members?.size) return;
   for (const base of evidence.bases ?? []) {
@@ -1448,10 +1451,19 @@ function declaringOwner(owner: SymbolDefinition, key: string, indexes: ScopeReso
   return selected;
 }
 
+type EmptyRestCheck = (
+  method: SymbolDefinition,
+  indexes: ScopeResolutionIndexes,
+) => boolean | undefined;
+
 /** Closed class bodies give evidence about required instance methods.
  * Declaration merging, parameter properties and bases need a wider shape. */
-function argumentClass(def: SymbolDefinition, indexes: ScopeResolutionIndexes) {
-  const facts = workspaces.get(indexes.scopeTree);
+function argumentClass(
+  def: SymbolDefinition,
+  indexes: ScopeResolutionIndexes,
+  checkRest?: EmptyRestCheck,
+) {
+  const facts = projectionWorkspace(indexes);
   const shape = at(facts, def.filePath, def.declarationRange);
   if (shape?.kind !== 'shape' || shape.members > INTERSECTION_LIMIT || shape.parameterProperties)
     return;
@@ -1467,11 +1479,20 @@ function argumentClass(def: SymbolDefinition, indexes: ScopeResolutionIndexes) {
     members,
     shape,
     ctor: constructors?.[0].def,
+    indexes,
+    checkRest,
     fields: facts?.files.get(def.filePath)?.indexedInvocations,
   };
 }
 
 type ArgumentClass = NonNullable<ReturnType<typeof argumentClass>>;
+
+// A rest tuple can still require arguments after its fixed prefix.
+function restAcceptsEmpty(target: SymbolDefinition, right: ArgumentClass) {
+  if (target.parameterCount === undefined && target.parameterTypes?.at(-1) === 'params')
+    return right.checkRest?.(target, right.indexes);
+  return true;
+}
 
 function argumentMethod(
   left: ArgumentClass,
@@ -1489,6 +1510,8 @@ function argumentMethod(
   // A getter takes no arguments. Its result can require several.
   const required = typeof shape === 'object' ? shape.min : target.requiredParameterCount;
   if (typeof shape === 'string' || required || right.shape.restrictions?.[':' + name]) return false;
+  const empty = restAcceptsEmpty(target, right);
+  if (!empty) return empty;
   const want = left.shape.methodResults?.[':' + name];
   // A void method ignores the return value but still requires a callable member.
   if (
@@ -1502,23 +1525,20 @@ function argumentMethod(
   if (want?.startsWith(':') && got?.startsWith(':')) return want === got;
 }
 
-/** The presence of a class value alone says nothing about whether it
- * implements a typeof parameter. Only simple closed signatures can agree. */
+/** Compare closed instance shapes. A typeof parameter also requires a
+ * compatible constructor, whereas a constructed value has no such requirement. */
 export function classArgumentMatch(
   required: SymbolDefinition,
   actual: SymbolDefinition,
   indexes: ScopeResolutionIndexes,
+  side: 'constructor' | 'instance' = 'constructor',
+  checkRest?: EmptyRestCheck,
 ) {
   const left = argumentClass(required, indexes);
-  const right = argumentClass(actual, indexes);
-  if (
-    !left ||
-    !right ||
-    left.shape.nonRequired?.length ||
-    left.shape.restrictions ||
-    left.ctor?.parameterCount
-  )
-    return;
+  const right = argumentClass(actual, indexes, checkRest);
+  if (!left || !right || left.shape.nonRequired?.length || left.shape.restrictions) return;
+  if (side === 'instance') return instanceMethodsMatch(left, right);
+  if (left.ctor?.parameterCount) return;
   // The compiler compares constructor visibility only if both signatures
   // have declarations. Implicit constructors have no visibility declaration.
   if (
@@ -1527,8 +1547,21 @@ export function classArgumentMatch(
     (left.ctor && right.shape.restrictions?.[':constructor'])
   )
     return false;
-  let complete =
-    !right.ctor || (right.ctor.requiredParameterCount ?? right.ctor.parameterCount) === 0;
+  if (right.ctor && (!left.ctor || left.ctor.parameterCount === 0)) {
+    const empty = restAcceptsEmpty(right.ctor, right);
+    if (!empty) return empty;
+  }
+  const match = instanceMethodsMatch(left, right);
+  if (
+    !match ||
+    !right.ctor ||
+    (right.ctor.requiredParameterCount ?? right.ctor.parameterCount) === 0
+  )
+    return match;
+}
+
+function instanceMethodsMatch(left: ArgumentClass, right: ArgumentClass) {
+  let complete = true;
   for (const [name, entries] of left.members) {
     if (name === 'constructor' && left.ctor) continue;
     if (entries.length !== 1) return;
@@ -1549,7 +1582,7 @@ function intersectionMember(
   const owner = declaration(base, context);
   if (!owner?.declarationRange) return null;
   if (owner.type === 'TypeAlias') {
-    const nested = at(workspaces.get(indexes.scopeTree), owner.filePath, owner.declarationRange);
+    const nested = at(projectionWorkspace(indexes), owner.filePath, owner.declarationRange);
     if (nested?.kind === 'intersection') {
       pending.push({
         fact: nested,
@@ -1605,7 +1638,7 @@ function genericFieldType(
   indexes: ScopeResolutionIndexes,
 ) {
   if (!receiver || owner.typeParameters?.length !== 1 || field.ownerId !== owner.nodeId) return;
-  const shape = at(workspaces.get(indexes.scopeTree), owner.filePath, owner.declarationRange);
+  const shape = at(projectionWorkspace(indexes), owner.filePath, owner.declarationRange);
   if (
     shape?.kind !== 'shape' ||
     shape.members > INTERSECTION_LIMIT ||
@@ -1656,14 +1689,14 @@ function fieldType(
   if (owner.type === 'Class') {
     type = classFieldAnnotation(body?.typeBindings.get(key), field, !!owner.typeParameters?.length);
     if (!type) return;
-    const fact = at(workspaces.get(indexes.scopeTree), owner.filePath, owner.declarationRange);
+    const fact = at(projectionWorkspace(indexes), owner.filePath, owner.declarationRange);
     if (!permitsOptional(memberRead) && fact?.kind === 'shape' && fact.nonRequired?.includes(key))
       return;
   }
   // A successful read can only call the present value. The independent
   // indexed access type T['key'] still includes undefined for an optional key.
   if (!type && permitsOptional(memberRead)) {
-    const fact = at(workspaces.get(indexes.scopeTree), field.filePath, field.declarationRange);
+    const fact = at(projectionWorkspace(indexes), field.filePath, field.declarationRange);
     if (fact?.kind === 'optional') type = fact.type;
   }
   type = guardedFieldSpelling(type, memberRead);
@@ -1690,7 +1723,7 @@ function remappedKey(owner: SymbolDefinition, key: MappedKey, member: string, co
         'absent')
   )
     return;
-  const evidence = at(workspaces.get(indexes.scopeTree), owner.filePath, owner.declarationRange);
+  const evidence = at(projectionWorkspace(indexes), owner.filePath, owner.declarationRange);
   if (evidence?.kind !== 'shape' || evidence.bases?.length || evidence.members > 128) return;
   const source = contextFor(owner.filePath, owner.declarationRange, indexes);
   const members = indexes.scopeTree.getScope(source.scope)?.bindings;
@@ -1746,7 +1779,7 @@ function inlineFieldType(
   if (!body || !field || !instanceAnnotation(field)) return;
   if (
     !permitsOptional(memberRead) &&
-    at(workspaces.get(indexes.scopeTree), body.filePath, field.bindingRange)?.kind === 'optional'
+    at(projectionWorkspace(indexes), body.filePath, field.bindingRange)?.kind === 'optional'
   )
     return;
   const scope = field.declaredAtScope;
@@ -1757,7 +1790,7 @@ function inlineFieldType(
 
 function fieldAlias(owner: SymbolDefinition, indexes: ScopeResolutionIndexes) {
   if (owner.type !== 'TypeAlias') return;
-  const fact = at(workspaces.get(indexes.scopeTree), owner.filePath, owner.declarationRange);
+  const fact = at(projectionWorkspace(indexes), owner.filePath, owner.declarationRange);
   if (fact?.kind === 'application' || fact?.kind === 'alias' || fact?.kind === 'import')
     return fact;
 }
@@ -1978,7 +2011,7 @@ function aliasTypeOwner(fact: TypeAliasProjection, context: Context) {
     // named instance type. Inspect the declaring file even through a barrel.
     if (
       def?.type === 'Class' &&
-      workspaces.get(indexes.scopeTree)?.files.get(def.filePath)?.commonJsObjectExport
+      projectionWorkspace(indexes)?.files.get(def.filePath)?.commonJsObjectExport
     )
       return;
     return def && isShapeLike(def.type) ? def : undefined;
@@ -2037,7 +2070,7 @@ export function bindImportTypeReferences(
 
 /** Follow plain type aliases in their own modules, preserving nominal identity. */
 export function contractDeclaration(name: string, context: Context) {
-  const workspace = workspaces.get(context.indexes.scopeTree);
+  const workspace = projectionWorkspace(context.indexes);
   let def = aliasTypeOwner({ kind: 'alias', type: name }, context);
   for (let i = 0; i < INTERSECTION_LIMIT; i++) {
     if (def?.type !== 'TypeAlias' || def.typeParameters?.length || !def.declarationRange)
@@ -2055,7 +2088,7 @@ function aliasProjectionTarget(
   direct: boolean,
 ) {
   const { indexes } = context;
-  const workspace = workspaces.get(indexes.scopeTree);
+  const workspace = projectionWorkspace(indexes);
   // Each alias supplies its own lexical scope, even across imported and
   // re-exported types. A cycle or an unknown target gives no owner.
   for (let depth = 0; depth < INTERSECTION_LIMIT; depth++) {
@@ -2111,7 +2144,7 @@ function projectedMember(
   site?: ReferenceSite,
 ) {
   if (!instanceAnnotation(receiver)) return;
-  const workspace = workspaces.get(indexes.scopeTree);
+  const workspace = projectionWorkspace(indexes);
   if (!(workspace?.active || step)) return;
   const source = {
     scope: receiver.declaredAtScope,
@@ -2154,7 +2187,7 @@ function optionalMemberRead(
   if (!site?.nameRange) return false;
   const file = indexes.scopeTree.getScope(site.inScope)?.filePath;
   const uses =
-    file && workspaces.get(indexes.scopeTree)?.files.get(file)?.receiverGuards?.optionalAccess;
+    file && projectionWorkspace(indexes)?.files.get(file)?.receiverGuards?.optionalAccess;
   return uses?.[site.nameRange.startLine + ':' + site.nameRange.startCol] ?? false;
 }
 
@@ -2236,7 +2269,7 @@ export function guardedCallBinding(
     const scope = indexes.scopeTree.getScope(site.inScope);
     const direct = scope?.typeBindings.get(name);
     if (!scope || direct) return direct;
-    const file = workspaces.get(indexes.scopeTree)?.files.get(scope.filePath);
+    const file = projectionWorkspace(indexes)?.files.get(scope.filePath);
     if (!file?.receiverGuards?.uses && !file?.projections) return;
   }
   return findReceiverTypeBinding(site.inScope, name, indexes, {
@@ -2247,7 +2280,7 @@ export function guardedCallBinding(
 
 export function isProjectedCall(site: ReferenceSite, indexes: ScopeResolutionIndexes) {
   if (!site.explicitReceiver) return false;
-  const active = !!workspaces.get(indexes.scopeTree)?.active;
+  const active = !!projectionWorkspace(indexes)?.active;
   if (site.receiverChain) return active && !!projectedChainOwner(site, indexes);
   const type = guardedCallBinding(site, site.explicitReceiver.name, indexes, active);
   // Preserve the selected method's return type for direct and saved chains.
@@ -2273,7 +2306,7 @@ function immutableTupleBinding(
     return false;
   const file = indexes.scopeTree.getScope(bindingScope)?.filePath;
   if (!file) return false;
-  const aliases = workspaces.get(indexes.scopeTree)?.files.get(file)?.valueAliases;
+  const aliases = projectionWorkspace(indexes)?.files.get(file)?.valueAliases;
   return !!aliases?.[sourceRangeKey(receiver.bindingRange)]?.startsWith(TUPLE_BINDING_PREFIX);
 }
 
@@ -2294,7 +2327,7 @@ export function inaccessibleField(
     indexes,
   });
   if (owner?.type !== 'Class' || !owner.declarationRange) return false;
-  const shape = at(workspaces.get(indexes.scopeTree), owner.filePath, owner.declarationRange);
+  const shape = at(projectionWorkspace(indexes), owner.filePath, owner.declarationRange);
   if (shape?.kind !== 'shape') return false;
   return deniedField(owner, shape, step.name, site, indexes);
 }
@@ -2406,7 +2439,7 @@ export function projectedChainOwner(site: ReferenceSite, indexes: ScopeResolutio
   // The chain codec records a call but omits its arguments.
   if (
     step.kind === 'call' &&
-    (!workspaces.get(indexes.scopeTree)?.getters || !site.explicitReceiver?.name.endsWith('()'))
+    (!projectionWorkspace(indexes)?.getters || !site.explicitReceiver?.name.endsWith('()'))
   )
     return;
   const receiver = findReceiverTypeBinding(site.inScope, chain.baseReceiverName, indexes, {

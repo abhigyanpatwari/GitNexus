@@ -1001,7 +1001,7 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
 (variable_declarator
   name: (identifier) @type-binding.name
   value: (new_expression
-    constructor: [(member_expression) (parenthesized_expression)] @type-binding.type)) @type-binding.constructor
+    constructor: [(member_expression) (parenthesized_expression) (subscript_expression)] @type-binding.type)) @type-binding.constructor
 
 ;; Cast-wrapped constructor: \`const u = new User() as any\` /
 ;; \`const u = new User()!\`. The \`as T\` pattern also captures T itself
@@ -1388,7 +1388,7 @@ ${forOfQuery}
 
 ;; References — constructor calls: \`new User()\` / \`new ns.User()\`.
 (new_expression
-  constructor: [(identifier) (parenthesized_expression)] @reference.name) @reference.call.constructor
+  constructor: [(identifier) (parenthesized_expression) (subscript_expression)] @reference.name) @reference.call.constructor
 
 (new_expression
   constructor: (member_expression

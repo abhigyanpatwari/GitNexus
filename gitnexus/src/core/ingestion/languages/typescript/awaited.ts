@@ -3,6 +3,7 @@ import {
   type CaptureMatch,
   type IndexOperand,
   type ReferenceSite,
+  type Scope,
   type ScopeId,
   type SymbolDefinition,
   type TypeRef,
@@ -132,6 +133,37 @@ export function classScope(scopes: ReceiverContext['scopes'], id: SymbolDefiniti
   );
 }
 
+/** Parameter properties are declared in the constructor scope rather than
+ * the class body. An ordinary parameter with the same spelling is local. */
+export function constructorParameterScope(
+  ctor: SymbolDefinition | undefined,
+  indexes: ReceiverContext['scopes'],
+) {
+  if (!ctor?.parameterCount) return;
+  const range = ctor.declarationRange;
+  if (!range) return null;
+  return (
+    indexes.scopeTree.getScope(makeScopeId({ filePath: ctor.filePath, range, kind: 'Function' })) ??
+    null
+  );
+}
+
+export function mayHaveParameterProperty(
+  scope: Scope,
+  name: string,
+  indexes: ReceiverContext['scopes'],
+) {
+  return scope.bindings.get('constructor')?.some(({ def: ctor }) => {
+    const body = constructorParameterScope(ctor, indexes);
+    return (
+      body === null ||
+      body?.bindings
+        .get(name)
+        ?.some(({ def }) => def.type === 'Property' && def.ownerId === ctor.ownerId)
+    );
+  });
+}
+
 /** Select only a named, uniquely declared callback value. A type argument
  * belongs to its use, while a fixed callback type belongs to the producer. */
 function fulfillment(
@@ -190,6 +222,7 @@ function thenable(binding: TypeRef, spelling: string, scopes: ReceiverContext['s
   if (!owner) return;
   for (const id of [owner.nodeId, ...scopes.methodDispatch.mroFor(owner.nodeId)]) {
     const scope = classScope(scopes, id);
+    if (scope && mayHaveParameterProperty(scope, 'then', scopes)) return null;
     const members = scope?.bindings
       .get('then')
       ?.filter(({ def }) => classMemberSide(def, id, scopes) !== 'static');
@@ -237,6 +270,9 @@ function checkAwaitedMember(
     binding = type;
     spelling = method.returnType;
   }
+  // A specialized method already checked its delivered value. Re-reading
+  // Promise<T> at the declaration would lose its actual caller argument.
+  if (singleStep && member?.kind === 'call' && thenableResults.has(site)) return false;
   const { value: target } = awaitedDelivery(binding, spelling, scopes);
   if (target === undefined) return false;
   if (!target || !singleStep) return true;
@@ -416,6 +452,17 @@ export const isAwaitedAssignment: ScopeResolver['callResultAssignmentApplies'] =
   return source !== 'annotation' && source !== 'receiver-propagated';
 };
 
+export function shadowsPromiseName(
+  result: TypeRef,
+  name: string,
+  indexes: ReceiverContext['scopes'],
+) {
+  return (
+    bindsTypeParameter(result.declaredAtScope, name, indexes) ||
+    lookupNameClaim(result.declaredAtScope, name, indexes, { purpose: 'type' }).status !== 'absent'
+  );
+}
+
 function awaitedDelivery(
   result: TypeRef,
   spelling: string,
@@ -424,11 +471,7 @@ function awaitedDelivery(
 ) {
   let shadow: string | undefined;
   const type = tsAwaitedType(spelling, (name, application) => {
-    const blocked =
-      shadowed?.(name) ??
-      (bindsTypeParameter(result.declaredAtScope, name, indexes) ||
-        lookupNameClaim(result.declaredAtScope, name, indexes, { purpose: 'type' }).status !==
-          'absent');
+    const blocked = shadowed?.(name) ?? shadowsPromiseName(result, name, indexes);
     if (!blocked) return false;
     shadow = application;
     return true;

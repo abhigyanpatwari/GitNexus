@@ -1,10 +1,8 @@
 import type { ParsedFile, Range, ScopeTree } from 'gitnexus-shared';
-import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { sourceRangeKey, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { unwrapTransparentReceiver } from '../../utils/call-analysis.js';
 import { simpleQualifiedName } from '../../scope-resolution/graph-bridge/ids.js';
 import { tsJsCallArguments, type CallEvidence } from './argument-evidence.js';
-import { expandedSpreadArity } from './call-arguments.js';
 import { supportsNamedTypeOperands } from '../../heritage-substitutions.js';
 import { computeTsArityMetadata } from './arity-metadata.js';
 import {
@@ -12,10 +10,9 @@ import {
   closureFieldInitializer,
   enclosingCallableField,
 } from './callable-fields.js';
-import { receiverTypeIsOutOfScope } from './global-declarations.js';
 import { canonicalTypeScriptName, primitiveInitializerType, unwrappedType } from './identifiers.js';
 import { returnAfterConst } from './default-factory.js';
-import { declarationScope, memberShape } from './module-kind.js';
+import { declarationScope } from './module-kind.js';
 
 // Strings denote non-callable values. A field can also contribute
 // its primitive kind to a guarded argument's structural comparison.
@@ -32,6 +29,8 @@ export interface IndexedInvocations {
   calls: Record<string, number>;
   /** Source and use of a constructor returned by another construction. */
   constructionSources?: Record<string, string>;
+  /** Type application on a constructed receiver in new Box<T>().get(). */
+  receiverTypes?: Record<string, string>;
   /** Exact call below the trailing subscripts in e.g. xs[i].make(1)[j].save(). */
   producers?: Record<string, string>;
   members: Record<string, Shape>;
@@ -281,6 +280,14 @@ export function recordIndexedInvocation(
   }
   const object = call.childForFieldName('function')?.childForFieldName('object');
   const receiver = object && unwrapTransparentReceiver(object);
+  if (receiver?.type === 'new_expression') {
+    const types = receiver.childForFieldName('type_arguments');
+    if (types) {
+      facts.receiverTypes ??= {};
+      facts.receiverTypes[sourceRangeKey(at)] = types.text;
+    }
+    return;
+  }
   // A spread may be empty. Every other argument contributes to the minimum count.
   if (receiver?.type !== 'subscript_expression') return;
   const key = sourceRangeKey(at);
@@ -337,39 +344,6 @@ export function registerIndexedInvocations(
   workspaces.set(tree, { facts, merged });
 }
 
-/** A valid index can select a property whose written type cannot be called with these arguments. */
-export const resolveIndexedInvocation: NonNullable<ScopeResolver['resolveReceiverMember']> = (
-  owner,
-  name,
-  site,
-  indexes,
-  model,
-  excludeMember,
-) => {
-  if (!site.receiverChain || owner.type !== 'Class') return;
-  const workspace = workspaces.get(indexes.scopeTree);
-  if (workspace?.merged.has(owner.nodeId) !== false) return;
-  const file = indexes.scopeTree.getScope(site.inScope)?.filePath;
-  const facts = file === undefined ? undefined : workspace.facts.get(file);
-  const key = sourceRangeKey(site.atRange);
-  const fixed = facts?.calls[key];
-  if (fixed === undefined) return;
-  const candidates = [
-    ...model.methods.lookupAllByOwner(owner.nodeId, name),
-    ...model.fields.lookupAllByOwner(owner.nodeId, name),
-  ];
-  if (candidates.length !== 1) return;
-  const member = candidates[0];
-  const shape = memberShape(member, workspace.facts.get(member.filePath));
-  if (shape === undefined || excludeMember?.(member)) return;
-  const spread = expandedSpreadArity(site, indexes, facts?.arguments?.[key]);
-  const count = spread ?? fixed;
-  const max = typeof shape === 'object' ? shape.max : shape;
-  if (typeof max === 'string' || count > max)
-    return { kind: 'inapplicable', candidateIds: [member.nodeId] };
-  if (spread === undefined && (site.arity !== fixed || typeof shape !== 'object')) return;
-  const min = typeof shape === 'object' ? shape.min : member.requiredParameterCount;
-  if (min === undefined || receiverTypeIsOutOfScope(owner, site, indexes)) return;
-  if (count < min) return { kind: 'inapplicable', candidateIds: [member.nodeId] };
-  return { kind: 'resolved', definition: member };
-};
+export function indexedInvocationWorkspace(tree: ScopeTree) {
+  return workspaces.get(tree);
+}

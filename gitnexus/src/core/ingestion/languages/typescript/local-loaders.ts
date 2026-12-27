@@ -10,7 +10,7 @@ import {
   type ScopeKind,
   type TypeRef,
 } from 'gitnexus-shared';
-import { parseJsConstOperands } from './js-const-resolver.js';
+import { parseJsConstOperands } from './js-const-operands.js';
 import {
   nodeToCapture,
   outerParenthesizedExpression,
@@ -97,6 +97,7 @@ import {
   resultTypeArgument,
   argumentLiteral,
   constTupleSpread,
+  openArraySpread,
   literalValue,
   tsJsCallArguments,
   type ArgumentEvidence,
@@ -3970,8 +3971,9 @@ export function synthesizeTsLocalImports(
     copied?: boolean;
     mutableBoolean?: boolean;
     invalid?: boolean;
-    tuple?: ArgumentEvidence;
+    tuple?: ArgumentEvidence | null;
   };
+  const typed = /\.[cm]?tsx?$/i.test(filePath);
   const argumentNames = operandNames(receiverFacts?.callArguments);
   // Include the recorded sources of simple const copies. The declaration walk
   // below still checks the lexical owner and the order of each initializer.
@@ -5208,7 +5210,6 @@ export function synthesizeTsLocalImports(
   function resolveMethodResults() {
     if (!localClasses.size && !importedConstructors?.size) return;
     const constructors = new Map<SyntaxNode, ReturnType<typeof localResultClass>>();
-    const typed = /\.[cm]?tsx?$/i.test(filePath);
     const infer = (i: number, tag: '@declaration.method' | '@declaration.function') => {
       const method = out[i][tag];
       const scope = scopes.get(scopeKey(method.range, 'Function'));
@@ -5459,13 +5460,16 @@ export function synthesizeTsLocalImports(
     if (!expression) return;
     const declared = node.childForFieldName('type')?.lastNamedChild;
     if (declared) return annotatedArgument(declared, expression);
-    if (
-      expression.type === 'as_expression' &&
-      expression.lastNamedChild?.type === 'predefined_type'
-    )
-      return { expression, widened: expression.lastNamedChild.text };
+    const assertion = expression.type === 'as_expression' ? expression.lastNamedChild : undefined;
+    if (assertion?.type === 'predefined_type') return { expression, widened: assertion.text };
     const primitive = primitiveInitializerType(expression);
-    if (!primitive && expression.type !== 'unary_expression' && !constAssertionOperand(expression))
+    const array = typed && (expression.type === 'array' || assertion?.type === 'array_type');
+    if (
+      !primitive &&
+      !array &&
+      expression.type !== 'unary_expression' &&
+      !constAssertionOperand(expression)
+    )
       return;
     const declaration = node.parent;
     if (!declaration || hasDeclaredType?.(declaration)) return;
@@ -5474,7 +5478,7 @@ export function synthesizeTsLocalImports(
         return { expression };
       case 'let':
         if (primitive === 'boolean') return { expression, mutableBoolean: true };
-        if (constAssertionOperand(expression)) return { expression };
+        if (array || constAssertionOperand(expression)) return { expression };
         return primitive === 'string' || primitive === 'number'
           ? { expression, widened: primitive }
           : undefined;
@@ -5563,8 +5567,11 @@ export function synthesizeTsLocalImports(
     if (!owner || !entry || entry.invalid || entry.expression.endIndex > node.startIndex)
       return arg;
     if ('spread' in arg) {
-      entry.tuple ??= constTupleSpread(entry.expression) ?? arg;
-      return entry.tuple;
+      // Aliases share the initializer, but their names resolve at each use.
+      if (entry.tuple === undefined)
+        entry.tuple =
+          constTupleSpread(entry.expression) ?? openArraySpread(entry.expression) ?? null;
+      return entry.tuple ?? arg;
     }
     if (!('binding' in arg)) return arg;
     return recordedArgument(entry, arg, scope, owner, node);

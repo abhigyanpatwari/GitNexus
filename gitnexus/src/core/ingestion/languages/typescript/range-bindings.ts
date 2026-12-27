@@ -27,12 +27,12 @@ import { canonicalTypeScriptName } from './identifiers.js';
 import { declarationScope } from './module-kind.js';
 import {
   classArgumentMatch,
-  INTERSECTION_LIMIT,
   MAP_APPLICATION,
   projectedCollectionAlias,
   projectedFieldType,
   projectedMapAlias,
 } from './type-projections.js';
+import { INTERSECTION_LIMIT } from './projection-declarations.js';
 import { collectionGuard, guardedObjectMember } from './union-receiver.js';
 import { projectAugmentsArray } from './global-declarations.js';
 import { validateTsIndexElement } from './index-operand.js';
@@ -635,7 +635,9 @@ export function saveMemberResult(
       use.lhs,
       binding.awaited ? { ...result, awaited: undefined, source: 'receiver-propagated' } : result,
     );
+    return true;
   }
+  return false;
 }
 
 /** A proven built-in projection takes precedence. A custom receiver needs

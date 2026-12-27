@@ -3,11 +3,13 @@ import {
   canonicalTypeScriptName,
   constAssertionOperand,
   numericLiteralValue,
+  qualifiedHeritageName,
   signedNumericLiteral,
   unwrapLiteral,
   unwrappedType,
 } from './identifiers.js';
 import { isDirectEval } from './script-scope.js';
+import { MAX_TESTS_PER_RECEIVER } from './receiver-guards.js';
 
 const SIMPLE_PROPERTY_KEYS = new Set(['identifier', 'number', 'string']);
 export const CONSTANT_ARGUMENTS: ReadonlySet<string> = new Set([
@@ -40,7 +42,7 @@ function constantValue(node: SyntaxNode | null): string | undefined {
     case 'false':
       return 'boolean';
     case 'number':
-      return 'number';
+      return node.text.endsWith('n') ? 'bigint' : 'number';
     case 'object':
     case 'array':
     case 'arrow_function':
@@ -293,33 +295,86 @@ function hasParameter(fn: SyntaxNode, name: string): boolean {
   );
 }
 
-// A module constant cannot be rebound by an ordinary call. Do not use
-// this shortcut for mutable parameter evidence. Inspect each block once.
-const moduleStatements = new WeakMap<SyntaxNode, readonly SyntaxNode[]>();
+// Calling a function with a const cannot rebind it, but an assertion
+// signature may narrow its key. Resolve the callee after linking imports.
+export const INDEX_PREDICATE = '<predicate>:';
+type KeyCall = { end: number; callee?: string; argument: number };
+type ModuleAccess = { calls?: readonly KeyCall[]; nested?: boolean };
+type ModuleBlock = { shadows: SyntaxNode[]; calls?: Map<string, KeyCall[]> };
+
+function recordKeyCalls(block: ModuleBlock, call: SyntaxNode) {
+  const fn = call.childForFieldName('function');
+  const args = call.childForFieldName('arguments');
+  if (!fn || !args) return;
+  const callee =
+    fn.type === 'identifier' ? canonicalTypeScriptName(fn.text) : qualifiedHeritageName(fn);
+  let argument = 0;
+  for (const node of args.namedChildren) {
+    if (node.isExtra) continue;
+    if (node.type === 'identifier') {
+      const name = canonicalTypeScriptName(node.text);
+      const calls = (block.calls ??= new Map<string, KeyCall[]>());
+      const entries = calls.get(name) ?? [];
+      if (entries.length <= MAX_TESTS_PER_RECEIVER)
+        entries.push({ end: call.endIndex, callee, argument });
+      calls.set(name, entries);
+    }
+    argument++;
+  }
+}
+
+function guardedNumber({ calls }: ModuleAccess, at: number): ValueFact | undefined {
+  if (!calls) return { value: 'number' };
+  const tests: string[] = [];
+  for (const { end, callee, argument } of calls) {
+    if (end > at) break;
+    if (!callee || tests.length >= MAX_TESTS_PER_RECEIVER) return;
+    tests.push(argument + ':' + callee);
+  }
+  return { value: tests.length ? INDEX_PREDICATE + tests.join(',') : 'number' };
+}
+
+// Inspect each block once. Mutable parameters still require a call-free path.
+const moduleStatements = new WeakMap<SyntaxNode, ModuleBlock>();
 function possibleShadows(block: SyntaxNode) {
-  if (block.namedChildCount < 2) return block.namedChildren;
   const prior = moduleStatements.get(block);
   if (prior) return prior;
-  const statements = block.namedChildren.filter(
-    (statement) =>
-      (statement.type !== 'expression_statement' && statement.type !== 'return_statement') ||
-      !simpleReceiver(statement.firstNamedChild),
-  );
-  moduleStatements.set(block, statements);
-  return statements;
+  const summary: ModuleBlock = { shadows: [] };
+  for (const statement of block.namedChildren) {
+    if (statement.type === 'expression_statement' || statement.type === 'return_statement') {
+      const expression = statement.firstNamedChild;
+      if (simpleReceiver(expression)) {
+        if (statement.type === 'expression_statement' && expression?.type === 'call_expression')
+          recordKeyCalls(summary, expression);
+        continue;
+      }
+    }
+    summary.shadows.push(statement);
+  }
+  moduleStatements.set(block, summary);
+  return summary;
 }
 
 function outerAccess(
   child: SyntaxNode,
   parent: SyntaxNode,
   name: string,
-  moduleBinding: boolean,
+  access?: ModuleAccess,
 ): boolean {
   if (LEADING_PATH.has(parent.type)) return parent.firstNamedChild?.id === child.id;
-  if (parent.type === 'statement_block')
-    return (moduleBinding ? possibleShadows(parent) : parent.namedChildren).every(
+  if (parent.type === 'statement_block') {
+    if (parent.namedChildCount < 2) return true;
+    const block = access && possibleShadows(parent);
+    const calls = block?.calls?.get(name);
+    if (access && calls && calls[0].end <= child.startIndex) {
+      if (access.nested) return false;
+      access.calls = calls;
+    }
+    return (block?.shadows ?? parent.namedChildren).every(
       (statement) => statement.id === child.id || safeSibling(statement, name),
     );
+  }
+  if (access) access.nested = true;
   return (
     parent.type === 'arrow_function' &&
     parent.childForFieldName('body')?.id === child.id &&
@@ -332,7 +387,7 @@ function outerAccess(
 function outerTsFunction(
   subscript: SyntaxNode,
   name: string,
-  moduleBinding = false,
+  access?: ModuleAccess,
 ): SyntaxNode | undefined {
   for (
     let child = subscript, parent = child.parent;
@@ -343,7 +398,7 @@ function outerTsFunction(
       const statement = parent.parent?.type === 'export_statement' ? parent.parent : parent;
       if (statement.parent?.type === 'program') return parent;
     }
-    if (!outerAccess(child, parent, name, moduleBinding)) return;
+    if (!outerAccess(child, parent, name, access)) return;
   }
 }
 
@@ -366,15 +421,16 @@ function moduleValue(
   name: string,
   facts: TsIndexValueFacts,
 ): ValueFact | undefined {
-  const fn = outerTsFunction(subscript, name, true);
+  const access: ModuleAccess = {};
+  const fn = outerTsFunction(subscript, name, access);
   if (!fn || hasParameter(fn, name)) return;
   const statement = fn.parent?.type === 'export_statement' ? fn.parent : fn;
   const root = statement.parent;
   if (!root) return;
   facts.declarations ??= topLevelValues(root);
   const fact = facts.declarations.get(name);
-  // Only a numeric const carries immutable literal evidence. Function and
-  // constructor bindings still require the original, call-free path.
+  if (fact?.captured === 'number' || fact?.value === 'number')
+    return guardedNumber(access, subscript.startIndex);
   if (fact?.numeric !== undefined || (fact && outerTsFunction(subscript, name))) return fact;
 }
 

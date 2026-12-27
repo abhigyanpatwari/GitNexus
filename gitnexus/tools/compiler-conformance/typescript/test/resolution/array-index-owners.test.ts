@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { it } from 'node:test';
 import { locatedCalls } from '../../../native/graph.mjs';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
-import type { PipelineResult } from '../../../support/fixtures.js';
-import { comparePublishedCalls } from '../../check.mjs';
+import { writeFixtureRepo, type PipelineResult } from '../../../support/fixtures.js';
+import { compareProject, comparePublishedCalls } from '../../check.mjs';
 import { emitTsScopeCaptures } from '../../../../../dist/core/ingestion/languages/typescript/captures.js';
 import { decodeReceiverChain } from '../../../../../dist/core/ingestion/utils/receiver-chain-codec.js';
 import { compilerReport } from '../../compiler-report.mjs';
@@ -218,6 +221,99 @@ export function shadow(xs: Local) { xs[0].save() }`,
           'api.ts#2:35',
         ]);
     },
+  );
+});
+
+it('selects a common tuple owner for numeric operands and preserves fixed positions', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Item { run() {} }
+class Other { run() {} }
+type Pair = [Item, Item];
+export function single(xs: [Item], i: number) { xs[i].run(); }
+export function labels(xs: readonly [first: Item, second: Item], i: number) { xs[i].run(); }
+export function alias(xs: Pair, i: number) { xs[i].run(); }
+export function fixed(xs: [Item, Other]) { xs[1].run(); }
+export function rest(xs: [Item, ...Item[]], i: number) { xs[i].run(); }`,
+    },
+    [
+      ...['single', 'labels', 'alias', 'rest'].map(
+        (name) => 'Function:app.ts:' + name + ' -> Method:app.ts:Item.run#0',
+      ),
+      'Function:app.ts:fixed -> Method:app.ts:Other.run#0',
+    ],
+    (result) => {
+      if (result.usedWorkerPool) assert.equal(verifyArrayCalls(result).length, 5);
+    },
+  );
+});
+
+it('keeps uncertain tuple positions and invalid keys off unrelated methods', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Item { run() {} }
+class Other { run() {} }
+export function mixed(xs: [Item, Other], i: number) { xs[i].run(); }
+export function outside(xs: [Item]) { xs[2].run(); }
+export function wrong(xs: [Item], i: string) { xs[i].run(); }
+export function dynamic(xs: any, i: number) { xs[i].run(); }
+export function suffix(xs: [Item, ...Other[]], i: number) { xs[i].run(); }
+export function union(xs: [Item | Other], i: number) { xs[i].run(); }
+export function exact(xs: [Item, Other]) { xs[0].run(); }`,
+    },
+    ['Function:app.ts:exact -> Method:app.ts:Item.run#0'],
+  );
+});
+
+it('retains widened numeric consts through ordinary calls without assuming literal keys', async (t) => {
+  const files = {
+    'app.ts': `class Entry { save() {} }
+class Narrow extends Entry { override save() {} }
+class Table { static [index: number]: Entry; static 0: Narrow; }
+const key = +(0);
+const exact = +0;
+function log() {}
+export function grouped() { log(); return Table[key].save(); }
+export function direct() { log(); return Table[exact].save(); }
+export function before() { return Table[key].save(); }
+export function shadow(key: 0) { log(); return Table[key].save(); }`,
+  };
+  await assertCachedCalls(files, [
+    ...['grouped', 'direct', 'shadow'].map(
+      (name) => 'Function:app.ts:' + name + ' -> Function:app.ts:log',
+    ),
+    'Function:app.ts:grouped -> Method:app.ts:Entry.save#0',
+    'Function:app.ts:before -> Method:app.ts:Entry.save#0',
+    'Function:app.ts:direct -> Method:app.ts:Narrow.save#0',
+    'Function:app.ts:shadow -> Method:app.ts:Narrow.save#0',
+  ]);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-widened-index-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  writeFixtureRepo(root, files);
+  const { counts } = await compareProject(root, { workerPoolSize: 1 });
+  assert.equal(counts.CALLS, 7);
+});
+
+it('keeps bigint operands outside a numeric index signature before and after calls', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Entry { save() {} }
+class Table { static [index: number]: Entry; }
+const key = 0n;
+const position = +(0);
+function log() {}
+function select() { return 0n; }
+export function direct() { return Table[key].save(); }
+export function after() { log(); return Table[key].save(); }
+export function invoked() { return Table[select()].save(); }
+export function valid() { log(); return Table[position].save(); }`,
+    },
+    [
+      'Function:app.ts:after -> Function:app.ts:log',
+      'Function:app.ts:invoked -> Function:app.ts:select',
+      'Function:app.ts:valid -> Function:app.ts:log',
+      'Function:app.ts:valid -> Method:app.ts:Entry.save#0',
+    ],
   );
 });
 
@@ -577,6 +673,122 @@ export function independent(xs: readonly Entry[]) { xs[-1].save() }`,
     (result) => {
       if (result.usedWorkerPool)
         assert.deepEqual(verifyArrayCalls(result), Array(4).fill('app.ts#1:21'));
+    },
+  );
+});
+
+it('uses assertion declarations before selecting a widened numeric key', async (t) => {
+  const files = {
+    'guards.ts': `export function zero(n: number): asserts n is 0 { if (n !== 0) throw 1; }
+export function only(n: number): asserts n is 0;
+export function only(n: number) { if (n !== 0) throw 1; }
+export function log(n: number) {}`,
+    'app.ts': `import { zero as check, only as selected, log } from './guards.js';
+import * as guards from './guards.js';
+class Entry { save() {} }
+class Narrow extends Entry { override save() {} }
+class Table { static [index: number]: Entry; static 0: Narrow; }
+const key = +(0);
+const typed: number = 0;
+const other = -(-0);
+class Cells { [index: number]: Entry; 0!: Narrow; }
+function local(n: number): asserts n is 0 { if (n !== 0) throw 1; }
+export function asserted() { local(key); return Table[key].save(); }
+export function signed() { local(key); return Table[+key].save(); }
+export function typedKey() { local(typed); return Table[typed].save(); }
+export function imported() { check(other); return Table[other].save(); }
+export function overloaded() { selected(key); return Table[key].save(); }
+export function namespace() { guards.zero(key); return Table[key].save(); }
+export function ordinary() { log(key); return Table[key].save(); }
+export function independent() { check(other); return Table[key].save(); }
+export function instance(c: Cells) { check(key); return c[key].save(); }
+export function tuple(c: [Narrow, Entry]) { check(key); return c[key].save(); }
+export function sequence() { log(key); check(key); log(key); return Table[key].save(); }`,
+  };
+  await assertCachedCalls(files, [
+    'Function:app.ts:overloaded -> Function:guards.ts:only',
+    ...['asserted', 'typedKey', 'signed'].map(
+      (name) => 'Function:app.ts:' + name + ' -> Function:app.ts:local',
+    ),
+    ...['imported', 'namespace', 'independent', 'instance', 'tuple', 'sequence'].map(
+      (name) => 'Function:app.ts:' + name + ' -> Function:guards.ts:zero',
+    ),
+    ...['ordinary', 'sequence'].map(
+      (name) => 'Function:app.ts:' + name + ' -> Function:guards.ts:log',
+    ),
+    ...[
+      'asserted',
+      'typedKey',
+      'imported',
+      'overloaded',
+      'namespace',
+      'instance',
+      'tuple',
+      'sequence',
+    ].map((name) => 'Function:app.ts:' + name + ' -> Method:app.ts:Narrow.save#0'),
+    ...['ordinary', 'independent', 'signed'].map(
+      (name) => 'Function:app.ts:' + name + ' -> Method:app.ts:Entry.save#0',
+    ),
+  ]);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-asserted-index-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  writeFixtureRepo(root, files);
+  const { counts } = await compareProject(root, { workerPoolSize: 1 });
+  assert.equal(counts.CALLS, 24);
+});
+
+it('uses the written assertion on a typed arrow or alias before its implementation', async () => {
+  await assertCachedCalls(
+    {
+      'main.ts': `class Entry { save() {} }
+class Narrow extends Entry { override save() {} }
+class Table { static [index: number]: Entry; static 0: Narrow; }
+const key = +(0);
+const inline: (n: number) => asserts n is 0 = (x) => { if (x !== 0) throw 1; };
+export function annotated() { inline(key); return Table[key].save(); }
+const plain: (n: number) => void = (x): asserts x is 0 => { if (x !== 0) throw 1; };
+export function masked() { plain(key); return Table[key].save(); }
+function log(n: number) {}
+const copy: (n: number) => asserts n is 0 = log;
+export function copied() { copy(key); return Table[key].save(); }`,
+    },
+    [
+      'Function:main.ts:annotated -> Function:main.ts:inline',
+      'Function:main.ts:annotated -> Method:main.ts:Narrow.save#0',
+      'Function:main.ts:masked -> Function:main.ts:plain',
+      'Function:main.ts:masked -> Method:main.ts:Entry.save#0',
+      'Function:main.ts:copied -> Function:main.ts:log',
+      'Function:main.ts:copied -> Method:main.ts:Narrow.save#0',
+    ],
+    ({ usedWorkerPool, graph, repoPath }) => {
+      if (!usedWorkerPool) return;
+      // The checker selects the written signature and the graph links to
+      // its implementation. Both must select the same method declaration.
+      const { CALLS } = compilerReport(repoPath);
+      assert.deepEqual(
+        CALLS.sites.map(({ start, end, target }) => [start, end, target]),
+        [
+          ['6:30', '6:41', 'main.ts#5:14'],
+          ['6:50', '6:67', 'main.ts#2:29'],
+          ['8:27', '8:37', 'main.ts#7:13'],
+          ['8:46', '8:63', 'main.ts#1:14'],
+          ['11:27', '11:36', 'main.ts#10:12'],
+          ['11:45', '11:62', 'main.ts#2:29'],
+        ],
+      );
+      assert.deepEqual(
+        locatedCalls(graph)
+          .map(({ start, end, caller, target }) => [start, end, caller, target])
+          .sort(),
+        [
+          ['6:30', '6:41', 'main.ts#6:7', 'main.ts#5:46'],
+          ['6:50', '6:67', 'main.ts#6:7', 'main.ts#2:29'],
+          ['8:27', '8:37', 'main.ts#8:7', 'main.ts#7:35'],
+          ['8:46', '8:63', 'main.ts#8:7', 'main.ts#1:14'],
+          ['11:27', '11:36', 'main.ts#11:7', 'main.ts#9:0'],
+          ['11:45', '11:62', 'main.ts#11:7', 'main.ts#2:29'],
+        ].sort(),
+      );
     },
   );
 });

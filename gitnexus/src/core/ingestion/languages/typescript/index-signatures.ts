@@ -41,11 +41,8 @@ import {
   isArrayElementIndex,
   isValueIdentifier,
 } from './identifiers.js';
-import {
-  classMemberBindings,
-  globalArrayMembers,
-  projectAugmentsArray,
-} from './global-declarations.js';
+import { globalArrayMembers, projectAugmentsArray } from './global-declarations.js';
+import { classMemberBindings } from './projection-declarations.js';
 import { declaredClassKey } from './index-values.js';
 import { newExprConstructorName, normalizeDestructureParamType } from './param-destructuring.js';
 import { enumArgument } from './enum-arguments.js';

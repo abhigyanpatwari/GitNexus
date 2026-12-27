@@ -9,6 +9,7 @@ import {
   type IndexOperand,
   type ReferenceSite,
   type ScopeId,
+  type SourcePosition,
 } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
@@ -27,6 +28,7 @@ import {
   unwrapLiteral,
 } from './identifiers.js';
 import {
+  INDEX_PREDICATE,
   indexInitializer,
   indexTypeParts,
   outerTsIndexParameter,
@@ -36,6 +38,7 @@ import {
   tsDeclaredIndexValue,
   type TsIndexValueFacts,
 } from './index-values.js';
+import { assertedIndex } from './union-receiver.js';
 import { allowsImplicitIndex, classValue, projectAugmentsArray } from './global-declarations.js';
 import {
   declaredNamespaceValue,
@@ -918,7 +921,8 @@ function signedIndexType(node: SyntaxNode, subscript: SyntaxNode, evidence: Bind
   let type: string | undefined;
   if (!declared) type = tsDeclaredIndexValue(key, subscript, evidence, literalStringKey);
   else if (declared.kind === 'literal') type = declared.value;
-  if (type === 'number' || type?.startsWith('n:')) return 'number';
+  if (type === 'number' || type?.startsWith('n:') || type?.startsWith(INDEX_PREDICATE))
+    return 'number';
 }
 
 function tsIndexOperand(
@@ -1081,6 +1085,22 @@ function staticElement(signature: IndexSignature, token: string, kind: OperandTy
   if (matchesIndex('string', kind)) return fields.string;
 }
 
+function concreteIndex(
+  value: string,
+  site: { inScope: ScopeId; atRange?: SourcePosition },
+  indexes: ScopeResolutionIndexes,
+) {
+  if (!value.startsWith(INDEX_PREDICATE)) return value;
+  if (!site.atRange) return;
+  const key = assertedIndex(
+    value.slice(INDEX_PREDICATE.length),
+    site.inScope,
+    site.atRange,
+    indexes,
+  );
+  if (key !== undefined) return key === 'number' ? key : literalStringKey(String(key));
+}
+
 function constructorIndexKey(
   operand: IndexOperand,
   site: ReferenceSite,
@@ -1090,7 +1110,7 @@ function constructorIndexKey(
   if (prototype && operand.kind !== 'literal') return;
   const key =
     operand.kind === 'literal'
-      ? operand.value
+      ? concreteIndex(operand.value, site, indexes)
       : indexKeyType(indexAccessRoute(operand, site, indexes, {}).operand?.value);
   if (!key) return;
   // A widened operand selects the index signature without naming a field.
@@ -1245,6 +1265,18 @@ function tsOperandType(value: string, via: IndexRoute): OperandType | undefined 
   return operandType(value) ?? parameterIndexType(via);
 }
 
+// A number can select any position. Only a single written element type
+// survives that choice. An open suffix without a known type stays opaque.
+function numericTupleElement(slots: readonly string[]) {
+  let common: string | undefined;
+  for (const slot of slots) {
+    const type = slot.startsWith('...') ? writtenArrayElement(slot.slice(3)) : slot;
+    if (!type || (common && common !== type)) return;
+    common = type;
+  }
+  return common;
+}
+
 function indexedTupleElement(
   slots: readonly string[],
   via: IndexRoute,
@@ -1255,7 +1287,6 @@ function indexedTupleElement(
 ): string | undefined {
   if (!via.operand) return;
   const index = tupleIndex(exactProperty(via.operand));
-  if (index === undefined) return;
   const context = via.declarationContext;
   let projection: ProjectionContext | undefined;
   function indexedTupleAlias(name: string) {
@@ -1299,13 +1330,16 @@ function indexedTupleElement(
   }
   // A nested spread can end in either a fixed slot or an array.
   // Only the latter reads the destination tuple's array interface.
-  const element = tupleElement(
-    slots,
-    index,
-    false,
-    indexedTupleAlias,
-    () => !context || !tupleArrayOverridden(index, immutable, context),
-  );
+  const element =
+    index === undefined
+      ? tsOperandType(via.operand.value, via) === 'number' && numericTupleElement(slots)
+      : tupleElement(
+          slots,
+          index,
+          false,
+          indexedTupleAlias,
+          () => !context || !tupleArrayOverridden(index, immutable, context),
+        );
   if (!element) return;
   const optional = element.endsWith('?');
   if (optional && !via.operand.value.startsWith('n:optional:')) return;
@@ -1338,6 +1372,13 @@ function indexedTupleSlot(
   return alias?.tuple ? signatureTuple(alias, slot, context, alias.tuple) : slot;
 }
 
+function linkedIndexOperand(via: IndexRoute): IndexRoute | undefined {
+  if (!via.operand?.value.startsWith(INDEX_PREDICATE)) return resolveEnumOperand(via);
+  const context = via.declarationContext;
+  const value = context && concreteIndex(via.operand.value, context.useSite, context.indexes);
+  if (value) return { ...via, operand: { kind: 'literal', value } };
+}
+
 function checkedTsElement(
   container: string,
   via: ElementAccessRoute,
@@ -1345,6 +1386,8 @@ function checkedTsElement(
   projectParameter = false,
 ): string | undefined {
   if (via.kind !== 'index') return previous;
+  const resolved = linkedIndexOperand(via);
+  if (!resolved) return via.rejectOperand?.();
   // A guard can still narrow this tuple binding. Its source's type
   // arguments do not describe an element of the unresolved slot.
   if (container.startsWith(TUPLE_BINDING_PREFIX)) return via.rejectOperand?.();
@@ -1354,8 +1397,7 @@ function checkedTsElement(
     // The chain walker probes whether an intermediate spelling is itself indexable.
     if (!via.operand && !via.declarationContext) return container;
     return (
-      indexedTupleElement(tuple, resolveEnumOperand(via), container, projectParameter) ??
-      via.rejectOperand?.()
+      indexedTupleElement(tuple, resolved, container, projectParameter) ?? via.rejectOperand?.()
     );
   }
   if (
@@ -1367,7 +1409,6 @@ function checkedTsElement(
   if (!via.operand) return previous;
   if (via.operand.value === '<global>.undefined')
     return via.hasDeclaration?.('undefined') ? previous : via.rejectOperand?.();
-  const resolved = resolveEnumOperand(via);
   const operand = tsOperandType(resolved.operand?.value ?? via.operand.value, resolved);
   if (operand === 'invalid') return via.rejectOperand?.();
   const context = via.declarationContext;

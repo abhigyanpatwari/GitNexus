@@ -38,6 +38,7 @@ import { syntaxOffsets, ungroupedOffsets } from '../../utils/type-parameters.js'
 import { ITERABLE_FIELD_PREFIX, iterableContainer } from './iteration.js';
 
 export const PROMISE_APPLICATION = /^(Promise(?:Like)?)\s*</u;
+export const ARRAY_APPLICATION = /^(?:globalThis\.)?(?:Array|ReadonlyArray)(?=\s*<)/u;
 
 /** Only await consumes a promise. Keep the same wrapper and arguments
  * whichever side of the annotation contains null or undefined. */
@@ -264,6 +265,18 @@ function reexportBinding(
 
 // ─── interpretTypeBinding ─────────────────────────────────────────────────
 
+function explicitReceiverType(captures: CaptureMatch, type: string): string | undefined {
+  // An explicit unknown receiver blocks the implicit static class receiver.
+  if (captures['@type.declared-this']) return 'unknown';
+  // A wildcard element cannot identify an owner, but the written array
+  // still determines the arguments of a spread call.
+  if (
+    (captures['@type-binding.parameter'] || captures['@type-binding.annotation']) &&
+    (type.endsWith('[]') || ARRAY_APPLICATION.test(type))
+  )
+    return type;
+}
+
 /**
  * Interpret a `@type-binding.*` capture-match into a `ParsedTypeBinding`.
  *
@@ -376,9 +389,9 @@ export function interpretTsTypeBinding(captures: CaptureMatch): ParsedTypeBindin
   // returning null here we let the scope-extractor's tie-break select
   // the next-best binding for the same name.
   if (UNINFORMATIVE_TYPES.has(rawType)) {
-    // An explicit unknown receiver blocks the implicit static class receiver.
-    if (!captures['@type.declared-this']) return null;
-    rawType = 'unknown';
+    const explicit = explicitReceiverType(captures, typeCap.text);
+    if (!explicit) return null;
+    rawType = explicit;
   }
 
   const constructorArgs = captures['@type.constructor-arguments'];

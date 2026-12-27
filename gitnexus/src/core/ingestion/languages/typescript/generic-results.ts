@@ -1,6 +1,7 @@
 import {
   makeScopeId,
   soleBindingDefinition,
+  type BindingRef,
   type CallResultAssignmentSite,
   type IndexOperand,
   type ParsedFile,
@@ -26,8 +27,19 @@ import { sourceRangeKey, syntheticCapture, type SyntaxNode } from '../../utils/a
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import { indexAccessRoute } from '../../scope-resolution/passes/index-access.js';
+import { typescriptArityCompatibility } from './arity.js';
 import { validateTsIndexElement } from './index-operand.js';
-import { PROMISE_APPLICATION, awaitedBinding, classMemberSide, classScope } from './awaited.js';
+import { uniqueDeclaration } from './index-signatures.js';
+import {
+  PROMISE_APPLICATION,
+  awaitedBinding,
+  classMemberSide,
+  classScope,
+  shadowsPromiseName,
+  tsAwaitedType,
+  constructorParameterScope,
+  mayHaveParameterProperty,
+} from './awaited.js';
 import { canonicalTypeScriptName } from './identifiers.js';
 import { acceptsConstructionTypes, literalValue, resultTypeArgument } from './argument-evidence.js';
 import { singleReturnExpression } from './default-factory.js';
@@ -37,28 +49,31 @@ import { declarationScope, memberShape } from './module-kind.js';
 import { genericArgumentName } from './local-loaders.js';
 import {
   rejectsFunctionCall,
+  classParameterResult,
+  declaredGenericResult,
+  resultBases,
   primitiveTypes,
   receiverCallProducer,
+  resolveTsOverloadSet,
   selectTsPrimitiveOverload,
   refineLiteralConstructions,
 } from './call-arguments.js';
 import {
   guardedCallBinding,
   guardedReceiverBinding,
-  INTERSECTION_LIMIT,
   privateMemberOwner,
   projectedOwner,
-  projectionDeclarations,
   primitiveResultAlias,
 } from './type-projections.js';
+import { INTERSECTION_LIMIT, projectionDeclarations } from './projection-declarations.js';
 import { assignmentAt, type Guard } from './receiver-guards.js';
 import {
   declaredTag,
   guardedAliasOwner,
   guardAliasUnion,
   predicateTarget,
-  representativeUnionOwner,
 } from './union-receiver.js';
+import { representativeUnionOwner } from './member-dispatch.js';
 
 /** A result T can come from an explicit type argument or from one
  * unambiguous parameter of type T or new () => T. No structural inference. */
@@ -213,12 +228,8 @@ function declaredValueInput(
 
 // A missing constructor scope cannot rule out a thenable parameter property.
 function constructorHasThen(ctor: SymbolDefinition | undefined, indexes: ScopeResolutionIndexes) {
-  if (!ctor?.parameterCount) return false;
-  if (!ctor.declarationRange) return true;
-  const scope = indexes.scopeTree.getScope(
-    makeScopeId({ filePath: ctor.filePath, range: ctor.declarationRange, kind: 'Function' }),
-  );
-  return !scope || scope.bindings.has('then') || scope.typeBindings.has('then');
+  const scope = constructorParameterScope(ctor, indexes);
+  return scope === null || scope?.bindings.has('then') || scope?.typeBindings.has('then');
 }
 
 /** Resolve an inherited then method at its own declaration. A simple name
@@ -322,6 +333,18 @@ function propertyTypeName(type: TypeRef): TypeRef {
   return { ...type, rawName: type.rawName.slice(dot + 1), declaredSpelling: type.rawName };
 }
 
+function genericPropertyOwner(type: TypeRef, indexes: ScopeResolutionIndexes) {
+  const owner = receiverDeclaration(type, indexes);
+  if (owner || type.lookupPurpose === 'value') return owner;
+  const spelling = type.declaredSpelling ?? type.rawName;
+  if (!spelling.includes('.')) return;
+  return uniqueDeclaration(spelling, {
+    scope: type.declaredAtScope,
+    position: type.lookupPosition,
+    indexes,
+  });
+}
+
 // A forwarded parameter stays in the caller's scope. A fixed argument
 // belongs to the alias declaration even if the caller reuses its name.
 function genericPropertyAlias(
@@ -332,7 +355,7 @@ function genericPropertyAlias(
 ) {
   let origin = type;
   for (let depth = 0; depth < INTERSECTION_LIMIT; depth++) {
-    const owner = receiverDeclaration(type, indexes);
+    const owner = genericPropertyOwner(type, indexes);
     if (!owner || (argument && owner.typeParameters?.length !== 1)) return;
     const range = owner.declarationRange;
     const alias =
@@ -379,6 +402,7 @@ function propertyArgument(
   argument: string | undefined,
   indexes: ScopeResolutionIndexes,
   files: TagsByFile,
+  allowInterface = false,
 ) {
   if (!argument) {
     const value = genericPropertyApplication(origin, indexes, files);
@@ -392,7 +416,8 @@ function propertyArgument(
     lookupPurpose: 'type',
   });
   const target = genericPropertyAlias(type, undefined, indexes, files);
-  if (target?.owner.type === 'Class') return target.type;
+  if (target?.owner.type === 'Class' || (allowInterface && target?.owner.type === 'Interface'))
+    return target.type;
 }
 
 // Only an absent member (undefined) permits inherited lookup. An
@@ -438,6 +463,35 @@ function declaredProperty(
   return type ? { type, readonly: !!readonly } : null;
 }
 
+function appliedReceiver(
+  selected: TypeRef,
+  indexes: ScopeResolutionIndexes,
+  files: TagsByFile,
+  method = false,
+) {
+  const application = genericPropertyApplication(selected, indexes, files);
+  if (application === null) return;
+  const type = application?.type ?? selected;
+  const args = application?.args;
+  if (method) {
+    const owner = receiverDeclaration(type, indexes);
+    if (owner?.type === 'Class' || owner?.type === 'Interface') {
+      const parameters = owner.typeParameters ?? [];
+      const count = args?.length ?? 0;
+      const infer = !count && type.source === 'constructor-inferred';
+      if (
+        parameters.length > INTERSECTION_LIMIT ||
+        count > parameters.length ||
+        (count < parameters.length && !parameters[count].defaultType && !infer)
+      )
+        return;
+      return { owner, origin: type, argument: undefined, args: args ?? [], type };
+    }
+  }
+  if (args && args.length !== 1) return;
+  return genericPropertyAlias(type, args?.[0], indexes, files);
+}
+
 function namedPropertyInput(
   binding: string,
   site: ReferenceSite,
@@ -450,14 +504,7 @@ function namedPropertyInput(
   const receiver = declaredValueInput(root, site, indexes, facts);
   const selected = guards ? guardedReceiver(receiver, guards, indexes, files) : receiver;
   if (!selected || 'left' in selected) return;
-  const application = genericPropertyApplication(selected, indexes, files);
-  if (application === null || (application?.args && application.args.length !== 1)) return;
-  const resolved = genericPropertyAlias(
-    application?.type ?? selected,
-    application?.args?.[0],
-    indexes,
-    files,
-  );
+  const resolved = appliedReceiver(selected, indexes, files);
   if (!resolved) return;
   let owner: SymbolDefinition | undefined = resolved.owner;
   for (let depth = 0; owner && depth < INTERSECTION_LIMIT; depth++) {
@@ -648,6 +695,8 @@ function instanceReturn(
 }
 
 type SelfProjection = 'await' | ReferenceSite | readonly IndexOperand[];
+// A formal parameter lookup stops at its declaring class before overload selection.
+type MethodProjection = SelfProjection | { declaration: ScopeId; parameter: string };
 
 function selfIndices(via: ReferenceSite | readonly IndexOperand[]) {
   if (!('kind' in via)) return via;
@@ -664,6 +713,7 @@ function selfIndices(via: ReferenceSite | readonly IndexOperand[]) {
 
 /** The declaration owns wrapper names and the caller owns indices. */
 function selectedSelfElement(
+  owner: SymbolDefinition,
   def: SymbolDefinition,
   via: SelfProjection,
   site: ReferenceSite,
@@ -671,25 +721,435 @@ function selectedSelfElement(
 ) {
   const rawName = def.returnType;
   const scope = def.ownerId && classScope(indexes, def.ownerId);
-  if (!scope || !rawName?.includes('this')) return false;
-  const source: TypeRef = {
+  if (!scope || !rawName?.includes('this')) return;
+  const source = declaredMethodType(rawName, def, scope);
+  if (via !== 'await')
+    return selectedIndexType(source, via, site, indexes) === 'this' ? owner : undefined;
+  if (!PROMISE_APPLICATION.test(rawName) || awaitedBinding(source, indexes)?.rawName !== 'this')
+    return;
+  // Promise<this> can deliver a different value for a thenable receiver.
+  const body = def.ownerId === owner.nodeId ? scope : classScope(indexes, owner.nodeId);
+  if (!body) return;
+  const declared = declaredMethodType(owner.qualifiedName, owner, body);
+  const delivered = awaitedBinding(declared, indexes);
+  if (delivered === declared) return owner;
+  return (delivered && instanceOwner(delivered, indexes, true)) ?? null;
+}
+
+function declaredMethodType(rawName: string, def: SymbolDefinition, scope: Scope): TypeRef {
+  return {
     rawName,
     declaredAtScope: scope.id,
     lookupPosition: def.declarationRange,
     lookupPurpose: 'type',
     source: 'annotation',
   };
-  if (via === 'await')
-    return PROMISE_APPLICATION.test(rawName) && awaitedBinding(source, indexes)?.rawName === 'this';
+}
+
+function selectedIndexType(
+  source: TypeRef,
+  via: Exclude<SelfProjection, 'await'>,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  method?: SymbolDefinition,
+) {
   const indices = selfIndices(via);
-  if (!indices?.length) return false;
-  let type: string | undefined = rawName;
+  if (!indices?.length) return;
+  let type: string | undefined = source.rawName;
+  let unknown = false;
   for (const operand of indices) {
+    if (!type) return;
     const route = indexAccessRoute(operand, site, indexes, source);
-    if (!route.operand || !type) return false;
+    unknown ||= !route.operand;
+    if (unknown && !method) return;
     type = validateTsIndexElement(type, route);
   }
-  return type === 'this';
+  if (!unknown) return type;
+  // A missing key cannot establish a result, but a homogeneous container
+  // still identifies a formal whose constraint must not become the target.
+  if (type && method && classParameterResult(method, indexes, type)) return null;
+}
+
+function implicitInstanceMethod(method: SymbolDefinition, indexes: ScopeResolutionIndexes) {
+  const range = method.declarationRange;
+  if (method.type !== 'Method' || !range) return false;
+  const scope = indexes.scopeTree.getScope(
+    makeScopeId({ filePath: method.filePath, range, kind: 'Function' }),
+  );
+  // A signature can omit this. An implementation's implicit this spans
+  // the body, while a written receiver occupies the argument list.
+  if (!scope || scope.lookupPolicy?.ownsClassStaticReceiver) return false;
+  const anchor = scope.typeBindings.get('this')?.bindingRange;
+  return !anchor || (anchor.endLine === range.endLine && anchor.endCol === range.endCol);
+}
+
+function instanceSignatures(
+  owner: SymbolDefinition,
+  indexes: ScopeResolutionIndexes,
+  entries: readonly BindingRef[],
+) {
+  if (!entries.length || entries.length > INTERSECTION_LIMIT) return;
+  let body: SymbolDefinition | undefined;
+  const signatures: SymbolDefinition[] = [];
+  for (const { def } of entries) {
+    if (def.ownerId !== owner.nodeId || !implicitInstanceMethod(def, indexes)) return;
+    if (def.isOverloadSignature) signatures.push(def);
+    else if (body) return;
+    else body = def;
+  }
+  // An ambient class can mix static and instance signatures under one name.
+  if (!body && owner.type === 'Class' && signatures.length > 1) return;
+  if (!signatures.length && body) signatures.push(body);
+  return signatures;
+}
+
+function appliedResultSignature(
+  owner: SymbolDefinition,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  entries: readonly BindingRef[],
+) {
+  const signatures = instanceSignatures(owner, indexes, entries);
+  if (!signatures) return;
+  if (signatures.length > 1 && signatures.some((s) => s.typeParameters?.length)) {
+    const match = resolveTsOverloadSet(signatures, site, indexes);
+    if (match.kind === 'resolved') return match.definition;
+    return match.kind === 'inapplicable' ? null : undefined;
+  }
+  if (signatures.length === 1 && signatures[0].typeParameters?.length) {
+    const [signature] = signatures;
+    if (
+      signature.parameterCount === undefined ||
+      typescriptArityCompatibility(signature, site) !== 'compatible'
+    )
+      return;
+    return selectTsPrimitiveOverload(signatures, site, indexes) === null ? null : signature;
+  }
+  return selectTsPrimitiveOverload(signatures, site, indexes);
+}
+
+// Defaults use the declaration scope. A default that forwards an earlier
+// type parameter keeps the original argument in its caller's scope.
+function classResultArgument(
+  receiver: {
+    owner: SymbolDefinition;
+    origin: TypeRef;
+    declaration?: Scope;
+    args?: readonly string[];
+    argument?: string;
+  },
+  name: string,
+  indexes: ScopeResolutionIndexes,
+) {
+  const { owner, origin } = receiver;
+  const infer = owner.type === 'Method' && !receiver.args;
+  const parameters = owner.typeParameters;
+  if (!parameters || parameters.length > INTERSECTION_LIMIT) return;
+  let index = parameters.findIndex((parameter) => parameter.name === name);
+  while (index >= 0) {
+    const argument = receiver.args?.[index] ?? receiver.argument;
+    if (argument === '') return; // An explicit opaque argument still overrides a default.
+    if (argument) return { origin, argument };
+    // With no inference candidate or default a generic method uses its
+    // constraint. An opaque or supplied argument never takes this path.
+    const fallback = parameters[index].defaultType ?? (infer && parameters[index].bound);
+    if (!fallback) return;
+    const previous = parameters.findIndex((parameter) => parameter.name === fallback);
+    if (previous >= index) return;
+    if (previous < 0) {
+      const scope = receiver.declaration ?? classScope(indexes, owner.nodeId);
+      return scope && { origin: declaredMethodType(fallback, owner, scope), argument: fallback };
+    }
+    index = previous;
+  }
+}
+
+function projectedParameter(
+  method: SymbolDefinition,
+  scope: Scope,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  via?: SelfProjection,
+) {
+  const name = declaredGenericResult(method);
+  if (!name) return;
+  if (!via) return classParameterResult(method, indexes, name) ? name : undefined;
+  if (!classParameterResult(method, indexes)) return;
+  const origin = declaredMethodType(name, method, scope);
+  const selected =
+    via === 'await'
+      ? (tsAwaitedType(name, (wrapper) => shadowsPromiseName(origin, wrapper, indexes)) ?? name)
+      : selectedIndexType(origin, via, site, indexes, method);
+  if (!selected) return selected;
+  if (classParameterResult(method, indexes, selected)) return selected;
+  // Index signatures only return concrete spellings verified at the
+  // container declaration. A fixed tuple element has the same ownership.
+  if (via !== 'await' && selected !== 'this') return { origin, argument: selected };
+}
+
+function inferredMethodArgument(
+  site: ReferenceSite,
+  origin: TypeRef,
+  input: string,
+  indexes: ScopeResolutionIndexes,
+) {
+  if (input) {
+    const value = instanceOwner({ ...origin, rawName: input, lookupPurpose: 'value' }, indexes);
+    if (value && instanceOwner({ ...origin, rawName: input }, indexes)?.nodeId === value.nodeId)
+      return { origin, argument: input };
+    return null;
+  }
+  const file = indexes.scopeTree.getScope(site.inScope)?.filePath;
+  const facts = file ? projectionDeclarations(indexes)?.get(file) : undefined;
+  const operand = facts?.callArguments?.[sourceRangeKey(site.atRange)]?.[0];
+  // A narrowed or assigned operand can have a different type at this use.
+  if (!operand || typeof operand !== 'object' || !('binding' in operand)) return null;
+  if (Object.keys(operand).length !== 1) return null;
+  const type = declaredValueInput(operand.binding, site, indexes, facts?.genericResults ?? {});
+  return type ? { origin: type, argument: type.declaredSpelling ?? type.rawName } : null;
+}
+
+/** A method parameter with the same spelling shadows the class parameter.
+ * Explicit arguments belong to the caller. Defaults belong to the method. */
+function specializedParameter(
+  selected: string,
+  method: SymbolDefinition,
+  owner: SymbolDefinition,
+  scope: Scope,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  types?: true | readonly string[],
+) {
+  const parameters = method.typeParameters;
+  if ((parameters?.length ?? 0) > INTERSECTION_LIMIT) return null;
+  if (!parameters?.some((p) => p.name === selected)) return selected;
+  if (types === true) return null;
+  const origin: TypeRef = {
+    rawName: selected,
+    declaredAtScope: site.inScope,
+    lookupPosition: site.atRange,
+    source: 'annotation',
+    lookupPurpose: 'type',
+  };
+  const input =
+    site.arity === 1 && method.parameterTypes?.[0] === selected
+      ? site.argumentTypes?.[0]
+      : undefined;
+  if (!types && site.arity !== 0)
+    return input === undefined ? null : inferredMethodArgument(site, origin, input, indexes);
+  if (input && primitiveTypes.has(input)) return null;
+  const chosen = classResultArgument(
+    { owner: method, origin, args: types, declaration: scope },
+    selected,
+    indexes,
+  );
+  if (
+    chosen &&
+    chosen.origin !== origin &&
+    owner.typeParameters?.some((p) => p.name === chosen.argument)
+  )
+    return chosen.argument;
+  return chosen ?? null;
+}
+
+function declaredResultParameter(
+  owner: SymbolDefinition,
+  scope: Scope,
+  entries: readonly BindingRef[],
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  file: string,
+  via?: MethodProjection,
+) {
+  if (typeof via === 'object' && 'parameter' in via)
+    return via.declaration === scope.id ? via.parameter : null;
+  const method = appliedResultSignature(owner, site, indexes, entries);
+  if (method === undefined)
+    return entries.length <= INTERSECTION_LIMIT &&
+      entries.some(({ def }) => def.type === 'Method' && classParameterResult(def, indexes))
+      ? null
+      : undefined;
+  if (!method || rejectsFunctionCall(method, site, indexes, file)) return null;
+  const selected = projectedParameter(method, scope, site, indexes, via);
+  if (!selected) return selected;
+  const types =
+    projectionDeclarations(indexes)?.get(file)?.explicitCallTypes?.[sourceRangeKey(site.atRange)];
+  if (!acceptsConstructionTypes(method.typeParameters, types)) return null;
+  return typeof selected === 'string'
+    ? specializedParameter(selected, method, owner, scope, site, indexes, types)
+    : selected;
+}
+
+/** Follow only the first declaration. Unwind one type argument at a time:
+ * a direct parameter continues toward the caller, a fixed type stays in the
+ * extends clause's scope. Null prevents fallback to an unrelated constraint. */
+function methodResultParameter(
+  owner: SymbolDefinition,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  file: string,
+  via?: MethodProjection,
+  depth = 0,
+): string | { origin: TypeRef; argument: string } | null | undefined {
+  const scope = classScope(indexes, owner.nodeId);
+  if (!scope) return;
+  if (depth >= INTERSECTION_LIMIT) return null;
+  const entries = scope.bindings.get(site.name);
+  if (
+    entries &&
+    !(entries.length === 1 && classMemberSide(entries[0].def, owner.nodeId, indexes) === 'static')
+  )
+    return declaredResultParameter(owner, scope, entries, site, indexes, file, via);
+  const base = resultBases.get(scope);
+  const bases = indexes.methodDispatch.mroFor(owner.nodeId);
+  if (!bases.length) return;
+  if (!base && bases.length > INTERSECTION_LIMIT) return null;
+  const parentId = base
+    ? bases[0]
+    : bases.find((id) => classScope(indexes, id)?.bindings.has(site.name));
+  const parent = parentId && indexes.defs.get(parentId);
+  if (!parent) return;
+  const inherited = methodResultParameter(parent, site, indexes, file, via, depth + 1);
+  if (inherited == null) return inherited;
+  if (!base?.typeArguments || mayHaveParameterProperty(scope, site.name, indexes)) return null;
+  if (typeof inherited !== 'string') return inherited;
+  return inheritedResultArgument(owner, parent, base, inherited, indexes);
+}
+
+function inheritedResultArgument(
+  owner: SymbolDefinition,
+  parent: SymbolDefinition,
+  base: ReferenceSite,
+  inherited: string,
+  indexes: ScopeResolutionIndexes,
+) {
+  const origin: TypeRef = {
+    rawName: base.name,
+    source: 'annotation',
+    declaredAtScope: base.inScope,
+    lookupPosition: base.atRange,
+    lookupPurpose: 'type',
+  };
+  const actual = classResultArgument(
+    { owner: parent, origin, args: base.typeArguments },
+    inherited,
+    indexes,
+  );
+  if (
+    actual?.origin === origin &&
+    owner.typeParameters?.some((parameter) => parameter.name === actual.argument)
+  )
+    return actual.argument;
+  return actual ?? null;
+}
+
+type ConstructedInput = { owner: SymbolDefinition; site: ReferenceSite };
+
+function methodApplication(
+  site: ReferenceSite,
+  name: string,
+  indexes: ScopeResolutionIndexes,
+  files: TagsByFile,
+  inline?: ConstructedInput,
+) {
+  if (inline) {
+    const origin: TypeRef = {
+      rawName: inline.owner.qualifiedName,
+      source: 'constructor-inferred',
+      lookupPurpose: 'value',
+      declaredAtScope: inline.site.inScope,
+      lookupPosition: inline.site.atRange,
+    };
+    const file = indexes.scopeTree.getScope(site.inScope)?.filePath;
+    const types =
+      file && files.get(file)?.indexedInvocations?.receiverTypes?.[sourceRangeKey(site.atRange)];
+    return {
+      owner: inline.owner,
+      origin,
+      args: types ? typeApplicationArguments(types) : undefined,
+    };
+  }
+  const receiver = guardedCallBinding(site, name, indexes, true);
+  if (
+    !receiver ||
+    (receiver.lookupPurpose === 'value' && receiver.source !== 'constructor-inferred') ||
+    guardedReceiverBinding(receiver, site, indexes)
+  )
+    return;
+  return appliedReceiver(receiver, indexes, files, true);
+}
+
+// Without explicit arguments a constructor parameter may infer a different
+// type. Use defaults only when there is no source of inference.
+function inferredConstruction(
+  owner: SymbolDefinition,
+  indexes: ScopeResolutionIndexes,
+  inline?: ConstructedInput,
+  declarations?: ReturnType<typeof declarationScope>,
+) {
+  if (inline)
+    return (
+      inline.site.arity !== 0 ||
+      !!declarations?.explicitCallTypes?.[sourceRangeKey(inline.site.atRange)]
+    );
+  const ids = indexes.methodDispatch.mroFor(owner.nodeId);
+  if (ids.length >= INTERSECTION_LIMIT) return true;
+  return [owner.nodeId, ...ids].some((id) =>
+    classScope(indexes, id)
+      ?.bindings.get('constructor')
+      ?.some(({ def }) => def.parameterCount !== 0),
+  );
+}
+
+/** A method returning its class's type parameter reads the argument where
+ * the receiver was declared. A method's own type parameter is independent. */
+function appliedMethodResult(
+  site: ReferenceSite,
+  name: string,
+  indexes: ScopeResolutionIndexes,
+  inline?: ConstructedInput,
+  via?: MethodProjection,
+): SymbolDefinition | null | undefined {
+  const files = projectionDeclarations(indexes);
+  const file = indexes.scopeTree.getScope(site.inScope)?.filePath;
+  if (!files || !file) return;
+  const resolved = methodApplication(site, name, indexes, files, inline);
+  if (!resolved || (resolved.owner.type !== 'Class' && resolved.owner.type !== 'Interface')) return;
+  const parameter = methodResultParameter(resolved.owner, site, indexes, file, via);
+  if (parameter === null) return null;
+  if (parameter === undefined) return;
+  if (
+    typeof parameter === 'string' &&
+    resolved.origin.source === 'constructor-inferred' &&
+    !('args' in resolved && resolved.args?.length) &&
+    inferredConstruction(resolved.owner, indexes, inline, files.get(file))
+  )
+    return null;
+  const selected =
+    typeof parameter === 'string' ? classResultArgument(resolved, parameter, indexes) : parameter;
+  if (!selected) return;
+  if (
+    typeof via === 'object' &&
+    'parameter' in via &&
+    bindsTypeParameter(selected.origin.declaredAtScope, selected.argument, indexes)
+  )
+    return null;
+  const value = propertyArgument(selected.origin, selected.argument, indexes, files, true);
+  const result = value && via === 'await' ? awaitedBinding(value, indexes) : value;
+  // An opaque argument still overrides the class constraint.
+  return (result && instanceOwner(result, indexes, true)) ?? null;
+}
+
+/** Reuse the receiver's substitutions before ranking a parameter of type T. */
+export function appliedClassParameter(
+  site: ReferenceSite,
+  declaration: ScopeId,
+  parameter: string,
+  indexes: ScopeResolutionIndexes,
+) {
+  const name = site.explicitReceiver?.name;
+  if (!name || site.callForm !== 'member' || site.receiverChain) return;
+  return appliedMethodResult(site, name, indexes, undefined, { declaration, parameter });
 }
 
 export function selfResult(
@@ -697,17 +1157,29 @@ export function selfResult(
   indexes: ScopeResolutionIndexes,
   constructed?: SymbolDefinition,
   via?: SelfProjection,
+  nested?: ReferenceSite,
 ) {
   const name = site.explicitReceiver?.name;
   if (!name || site.callForm !== 'member' || (site.receiverChain && !constructed)) return;
+  if (!constructed || nested?.callForm === 'constructor') {
+    const result = appliedMethodResult(
+      site,
+      name,
+      indexes,
+      constructed && nested ? { owner: constructed, site: nested } : undefined,
+      via,
+    );
+    if (result !== undefined) return result;
+  }
   const owner = constructed ?? selfOwner(site, name, indexes);
   if (!owner?.qualifiedName || (owner.type !== 'Class' && owner.type !== 'Interface')) return;
   const def = selfMethod(owner, site.name, indexes);
   if (def?.type !== 'Method') return;
   const file = indexes.scopeTree.getScope(site.inScope)?.filePath;
   if (!file || rejectsFunctionCall(def, site, indexes, file)) return;
-  if (via) return selectedSelfElement(def, via, site, indexes) ? owner : undefined;
-  return instanceReturn(def, owner, site, indexes);
+  return via
+    ? selectedSelfElement(owner, def, via, site, indexes)
+    : instanceReturn(def, owner, site, indexes);
 }
 
 function instanceOwner(type: TypeRef, indexes: ScopeResolutionIndexes, allowInterface = false) {
@@ -1642,11 +2114,14 @@ function memberSignature(
   if (!name || site.receiverChain) return;
   const owner = selfOwner(site, name, indexes, tags);
   const method = owner && selfMethod(owner, site.name, indexes);
-  if (method?.type !== 'Method' || !method.typeParameters || !method.returnType) return;
+  if (method?.type !== 'Method' || !method.typeParameters || !declaredGenericResult(method)) return;
   const slot = method.typeParameters.findIndex((type) => type.name === method.returnType);
   if (slot < 0) return;
+  // A default can refer to an earlier explicit argument. Keep the result
+  // selected in the declaration scope instead of clearing it at a missing slot.
+  if (types && slot >= types.length && method.typeParameters[slot].defaultType) return;
   if (
-    method.parameterCount !== site.arity ||
+    typescriptArityCompatibility(method, site) !== 'compatible' ||
     !acceptsConstructionTypes(method.typeParameters, types)
   )
     return null;

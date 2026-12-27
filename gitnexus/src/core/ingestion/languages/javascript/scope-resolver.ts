@@ -71,14 +71,16 @@ import { makeJsResolveImportTarget } from './import-target.js';
 import { loadJsResolutionConfig as loadResolutionConfig } from '../typescript/resolution-config-files.js';
 import { tsQualifiedTypeLookupSpelling } from '../typescript/interpret.js';
 import {
-  checkConstructorScope,
-  isQualifiedClassReceiverCandidate,
-  resolveTsQualifiedConstructor,
   createGlobalReceiverLookup,
   hasAmbientNamespace,
   inheritAmbientNamespaces,
-  receiverTypeIsOutOfScope,
 } from '../typescript/global-declarations.js';
+import {
+  checkConstructorScope,
+  isQualifiedClassReceiverCandidate,
+  resolveTsQualifiedConstructor,
+  receiverTypeIsOutOfScope,
+} from '../typescript/class-values.js';
 import {
   prototypeOwner,
   rejectInstanceFieldInvocation,
@@ -123,6 +125,7 @@ import {
 import {
   narrowedCallResult,
   narrowedReceiverOwner,
+  appliedClassParameter,
   selfResult,
 } from '../typescript/generic-results.js';
 
@@ -308,7 +311,8 @@ const javascriptScopeResolver: ScopeResolver = {
     bindClassReceiverAliases(files, indexes);
   },
   // An inherited factory can be distinguished from a namesake only after MRO construction.
-  populateNamespaceSiblings: (files, indexes) => indexClassReceivers(files, indexes, selfResult),
+  populateNamespaceSiblings: (files, indexes) =>
+    indexClassReceivers(files, indexes, selfResult, appliedClassParameter),
   populateRangeBindings(files, indexes, context) {
     inheritAmbientNamespaces(indexes, context?.model);
     populateTsRangeBindings(files, indexes);

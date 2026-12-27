@@ -184,3 +184,110 @@ test('CommonJS export writes agree between main-thread and worker parsing', asyn
     await pool.terminate();
   }
 });
+
+const classImports = [
+  {
+    ext: 'ts',
+    resolver: typescriptScopeResolver,
+    original: `export class R { read() { return 1; } }
+export class Owner { static make(): R { throw 1; } }`,
+    changed: `export class D { read() { return 2; } }
+export class Other { static make(): D { throw 1; } }
+export const Owner: any = {};`,
+  },
+  {
+    ext: 'js',
+    resolver: javascriptScopeResolver,
+    original: `export class R { read() { return 1; } }
+export class Owner { /** @returns {R} */ static make() { throw 1; } }`,
+    changed: `export class D { read() { return 2; } }
+export class Other { /** @returns {D} */ static make() { throw 1; } }
+/** @type {any} */ export const Owner = {};`,
+  },
+];
+
+async function replayClassCalls(pool, { ext, resolver }, caller) {
+  const output = await pool.dispatch([caller]);
+  const [file] = output.flatMap((result) => result.parsedFiles);
+  assert.equal(file.filePath, caller.path);
+  const cached = new Map([[caller.path, file]]);
+  function resolve(content, preExtractedParsedFiles) {
+    const calls = [];
+    runScopeResolution(
+      {
+        graph: createKnowledgeGraph(),
+        model: createSemanticModel(),
+        files: [{ path: 'lib.' + ext, content }, caller],
+        preExtractedParsedFiles,
+        onResolved({ indexes, referenceBindings }) {
+          for (const [site, binding] of referenceBindings) {
+            if (site.kind !== 'call') continue;
+            const targets = binding.targetDefIds.map((id) => indexes.defs.get(id)?.qualifiedName);
+            calls.push([site.atRange.startLine, site.name, binding.status, ...targets].join(':'));
+          }
+        },
+      },
+      resolver,
+    );
+    return calls.sort(compareCodeUnits);
+  }
+  return { resolve, cached };
+}
+
+test('refreshes static class targets when a cached namespace import changes owner', async (t) => {
+  const pool = createWorkerPool(bundledParseWorker, 1);
+  t.after(() => pool.terminate());
+  const local = '5:keep:resolved:keep';
+  const known = [2, 3].flatMap((line) => [
+    line + ':make:resolved:Owner.make',
+    line + ':read:resolved:R.read',
+  ]);
+  const unknown = [2, 3].flatMap((line) => [line + ':make:unresolved', line + ':read:unresolved']);
+  // The changed class keeps the same declaration range. A stale ID selects Other.make.
+  for (const fixture of classImports) {
+    const { ext, original, changed } = fixture;
+    const caller = {
+      path: 'app.' + ext,
+      content: `import * as api from './lib.js';
+export function direct() { return api.Owner.make().read(); }
+export function saved() { const x = api.Owner.make(); return x.read(); }
+const payload = { keep() {} };
+export function local() { payload.keep(); }`,
+    };
+    const { resolve, cached } = await replayClassCalls(pool, fixture, caller);
+    assert.deepEqual(resolve(original, cached), [...known, local], ext);
+    assert.deepEqual(resolve(changed), [...unknown, local], ext);
+    assert.deepEqual(resolve(changed, cached), [...unknown, local], ext);
+    assert.deepEqual(resolve(original, cached), [...known, local], ext);
+  }
+});
+
+test('refreshes named class imports after a static replacement is removed', async (t) => {
+  const pool = createWorkerPool(bundledParseWorker, 1);
+  t.after(() => pool.terminate());
+  for (const fixture of classImports) {
+    const { ext, original } = fixture;
+    const caller = {
+      path: 'app.' + ext,
+      content: `import { Owner } from './lib.js';
+export function direct() { return Owner.make().read(); }
+export function saved() { const x = Owner.make(); return x.read(); }
+const payload = { keep() {} };
+export function local() { payload.keep(); }`,
+    };
+    const { resolve, cached } = await replayClassCalls(pool, fixture, caller);
+    const replaced = original.slice(0, -1) + 'static { this.make = () => { throw 2; }; } }';
+    const blocked = [2, 3].flatMap((line) => [line + ':make:blocked', line + ':read:unresolved']);
+    blocked.push('5:keep:resolved:keep');
+    const fresh = resolve(original);
+    assert.deepEqual(
+      fresh.filter((call) => call.includes(':read:')),
+      ['2:read:resolved:R.read', '3:read:resolved:R.read'],
+      ext,
+    );
+    assert.deepEqual(resolve(replaced), blocked, ext);
+    assert.deepEqual(resolve(replaced, cached), blocked, ext);
+    assert.deepEqual(resolve(original, cached), fresh, ext);
+    assert.deepEqual(resolve(replaced, cached), blocked, ext);
+  }
+});

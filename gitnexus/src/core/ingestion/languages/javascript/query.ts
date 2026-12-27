@@ -676,7 +676,7 @@ ${wrappedCallableDeclarationQueries(JS_INITIALIZER_WRAPPERS, { name: '@declarati
 (variable_declarator
   name: (identifier) @type-binding.name
   value: (new_expression
-    constructor: [(member_expression) (parenthesized_expression)] @type-binding.type)) @type-binding.constructor
+    constructor: [(member_expression) (parenthesized_expression) (subscript_expression)] @type-binding.type)) @type-binding.constructor
 
 ;; A grouped initializer can wrap the allocation instead of its callee.
 (variable_declarator
@@ -732,7 +732,7 @@ ${wrappedCallableDeclarationQueries(JS_INITIALIZER_WRAPPERS, { name: '@declarati
     name: (identifier) @call-result-assignment.lhs @call-result-assignment.scope
     value: (call_expression
       function: [(identifier)
-                 (member_expression object: [(super) (identifier) (new_expression)])
+                 (member_expression object: [(super) (identifier) (new_expression) (member_expression)])
                  (subscript_expression object: (super))]) @call-result-assignment.call))
 
 ;; Await chain: const u = await getUser() / await svc.getUser()
@@ -781,7 +781,7 @@ ${forOfQuery}
 
 ;; Constructor calls: new User() / new ns.User()
 (new_expression
-  constructor: [(identifier) (parenthesized_expression)] @reference.name) @reference.call.constructor
+  constructor: [(identifier) (parenthesized_expression) (subscript_expression)] @reference.name) @reference.call.constructor
 
 (new_expression
   constructor: (member_expression

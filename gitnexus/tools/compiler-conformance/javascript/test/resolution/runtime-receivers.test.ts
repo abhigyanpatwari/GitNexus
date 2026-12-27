@@ -5,6 +5,43 @@ import { comparePublishedCalls } from '../../../typescript/check.mjs';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 import { javascriptReport } from '../../compiler-report.mjs';
 
+it('projects JSDoc template constraints through nested balanced groups', async () => {
+  const files = {
+    'app.js': `class User { run() {} }
+class T { run() {} }
+/** @template {User} T
+ * @param {((T))} value */
+export function single(value) { value.run(); }
+/** @template {User} T
+ * @param {Array<((T))>} values */
+export function array(values) { values[0].run(); }
+/** @template {User} T
+ * @param {(( ( (T) ) ))} value */
+export function deep(value) { value.run(); }
+/** @param {((T))} value */
+export function unbound(value) { value.run(); }`,
+  };
+  await assertCachedCalls(
+    files,
+    [
+      ...['single', 'array', 'deep'].map(
+        (name) => 'Function:app.js:' + name + ' -> Method:app.js:User.run#0',
+      ),
+      'Function:app.js:unbound -> Method:app.js:T.run#0',
+    ],
+    ({ repoPath, usedWorkerPool, graph }) => {
+      if (!usedWorkerPool) return;
+      const report = javascriptReport({
+        root: repoPath,
+        files: Object.keys(files),
+        names: new Set(['run']),
+      });
+      assert.deepEqual(report.diagnostics, []);
+      comparePublishedCalls(report.publishedCalls, locatedCalls(graph), []);
+    },
+  );
+});
+
 it('stops a JSDoc template constraint before braces in the description', async () => {
   const files = {
     'app.js': `class T { save() {} }

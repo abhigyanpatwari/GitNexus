@@ -19,14 +19,16 @@ import {
   bindGlobalDeclarations,
   bindNamespaceAliases,
   indexLocalNamespaceFamily,
-  isQualifiedClassReceiverCandidate,
-  resolveTsQualifiedConstructor,
-  constructedBinding,
   createGlobalReceiverLookup,
   projectNameFallback,
   rememberDeclarationProjects,
   shareAmbientNamespaces,
 } from './global-declarations.js';
+import {
+  isQualifiedClassReceiverCandidate,
+  resolveTsQualifiedConstructor,
+  constructedBinding,
+} from './class-values.js';
 import { generateId } from '../../../../lib/utils.js';
 import { buildMro } from '../../scope-resolution/passes/mro.js';
 import { depthFirstAncestors } from '../../model/resolve.js';
@@ -54,11 +56,12 @@ import {
   hasGenericAssignment,
   narrowedCallResult,
   assignedUnionOwner,
+  appliedClassParameter,
   selfResult,
   narrowedReceiverOwner,
   refineGenericResults,
 } from './generic-results.js';
-import { representativeUnionOwner } from './union-receiver.js';
+import { representativeUnionOwner, resolveIndexedInvocation } from './member-dispatch.js';
 import {
   bindImportTypeReferences,
   indexTypeProjections,
@@ -102,7 +105,6 @@ import {
   suppressAwaitedReceiver,
   thenableResults,
 } from './awaited.js';
-import { resolveIndexedInvocation } from './indexed-invocations.js';
 import {
   blockDynamicCalls,
   emitReturnedCalls,
@@ -248,7 +250,7 @@ const typescriptScopeResolver: ScopeResolver = {
     shareAmbientNamespaces(indexes, context?.model);
     populateTsRangeBindings(files, indexes);
     // Both MROs and saved element types must be available to distinguish a factory from its namesake.
-    indexClassReceivers(files, indexes, selfResult);
+    indexClassReceivers(files, indexes, selfResult, appliedClassParameter);
   },
   // One hook, both routes. TypeScript exposes collection views as METHOD calls
   // (`.values()`), which the call-expression branch already handles, so the

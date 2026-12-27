@@ -242,7 +242,8 @@ export function recordGuardDeclaration(facts: ReceiverGuards, nodes: Record<stri
   if (alias) recordUnionAlias(facts, alias);
   const property = nodes['@declaration.property'];
   if (property) recordTag(facts, property);
-  const fn = nodes['@declaration.function'];
+  const signature = nodes['@scope.function'];
+  const fn = signature?.type === 'function_type' ? signature : nodes['@declaration.function'];
   if (!fn) return;
   const result = fn.childForFieldName('return_type');
   if (!result) {
@@ -253,13 +254,20 @@ export function recordGuardDeclaration(facts: ReceiverGuards, nodes: Record<stri
     }
     return;
   }
-  const assertion = result.type === 'asserts_annotation';
+  recordPredicate(facts, fn, result);
+}
+
+function recordPredicate(facts: ReceiverGuards, fn: SyntaxNode, result: SyntaxNode) {
+  const assertion = result.type === 'asserts_annotation' || result.type === 'asserts';
   if (
-    (!assertion && result.type !== 'type_predicate_annotation') ||
-    fn.childForFieldName('type_parameters')
+    !assertion &&
+    (result.type !== 'type_predicate_annotation' || fn.childForFieldName('type_parameters'))
   )
     return;
-  const predicate = assertion ? result.lastNamedChild?.lastNamedChild : result.lastNamedChild;
+  const predicate =
+    result.type === 'asserts_annotation'
+      ? result.lastNamedChild?.lastNamedChild
+      : result.lastNamedChild;
   const target = predicate?.childForFieldName('type');
   const name = predicate?.childForFieldName('name');
   if (!target || name?.type !== 'identifier') return;
@@ -267,7 +275,7 @@ export function recordGuardDeclaration(facts: ReceiverGuards, nodes: Record<stri
     target.type === 'type_identifier'
       ? canonicalTypeScriptName(target.text)
       : qualifiedHeritageName(target);
-  if (!targetName) return;
+  if (!targetName && !assertion) return;
   const parameters = fn.childForFieldName('parameters')?.namedChildren;
   if (!parameters) return;
   const parameter = canonicalTypeScriptName(name.text);
@@ -280,7 +288,7 @@ export function recordGuardDeclaration(facts: ReceiverGuards, nodes: Record<stri
   if (argument < 0) return;
   facts.predicates ??= {};
   facts.predicates[positionOf(fn)] = {
-    target: targetName,
+    target: targetName ?? (target.type === 'literal_type' ? target.text : '<unknown>'),
     argument,
     ...(assertion && { assertion: true }),
   };

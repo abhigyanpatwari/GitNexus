@@ -378,13 +378,16 @@
           "cases": [
             "retains the selected method result after qualified constructions and fluent calls",
             "resolves the constructed owner through checked namespaces and literal aliases",
-            "rejects chains on inaccessible and inapplicable qualified constructors"
+            "rejects chains on inaccessible and inapplicable qualified constructors",
+            "tracks constructor copies through data properties and saved receivers"
           ]
         },
         {
           "test": "typescript/test/resolution/imported-namespace-overloads.test.ts",
           "cases": [
-            "resolves overloaded instance results in the namespace of the declared receiver"
+            "resolves overloaded instance results in the namespace of the declared receiver",
+            "selects static overloads on namespace class values and preserves their result owners",
+            "rejects invalid and shadowed calls on namespace class values before propagating results"
           ]
         },
         "typescript/test/resolution/qualified-class-lookups.test.ts",
@@ -397,7 +400,18 @@
         },
         "typescript/test/resolution/deferred-import.test.ts",
         "typescript/test/resolution/barrel-workspace-hop.test.ts",
-        "typescript/test/resolution/barrel-review-3182-repros.test.ts"
+        "typescript/test/resolution/barrel-review-3182-repros.test.ts",
+        {
+          "test": "javascript/test/resolution/qualified-class-ownership.test.ts",
+          "cases": ["keeps JSDoc result owners for namespace class values through cache replay"]
+        },
+        {
+          "test": "typescript/capture-controls.test.mjs",
+          "cases": [
+            "refreshes static class targets when a cached namespace import changes owner",
+            "refreshes named class imports after a static replacement is removed"
+          ]
+        }
       ]
     },
     {
@@ -665,7 +679,8 @@
           "cases": [
             "requires both an invocation and an await to reach the returned service in app.ts",
             "stops at a shadowed inner wrapper and preserves a same-named outer decoy",
-            "keeps either order of a nullable promise on its own receiver until await"
+            "keeps either order of a nullable promise on its own receiver until await",
+            "requires an invocation to deliver an awaited function result in Vue scripts"
           ]
         },
         {
@@ -792,7 +807,11 @@
             "binds an asserted initializer across a type argument comment",
             "resolves aliases in a tuple spread before checking the fixed suffix",
             "checks tuple lengths even when an argument has an opaque result",
-            "checks all immutable copies at their original declarations"
+            "checks all immutable copies at their original declarations",
+            "keeps inferred value constructors separate from declared result parameters",
+            "resolves methods returning a class type parameter at its application",
+            "selects result type arguments by position through signatures and implementations",
+            "rejects invalid calls and indices before inheriting the method result"
           ]
         },
         "typescript/test/resolution/generic-interface-dispatch.test.ts",
@@ -823,6 +842,24 @@
             "preserves JavaScript receiver writes alone",
             "preserves JavaScript receiver writes with an unrelated assignment",
             "keeps earlier union assignments when a later write has no proven receiver"
+          ]
+        },
+        {
+          "test": "typescript/test/resolution/imported-namespace-overloads.test.ts",
+          "cases": [
+            "distinguishes inferred arguments, defaults and constraints on generic methods",
+            "preserves declaration and caller scopes for defaulted receiver type arguments",
+            "resolves inherited method arguments in their original declaration scopes",
+            "keeps opaque inherited arguments and shadowed methods off the constraint",
+            "preserves inline constructor arguments for inherited method results on replay",
+            "resolves indexed and awaited results through inherited class arguments",
+            "keeps inherited class and method type arguments in their declaration scopes",
+            "blocks constraint fallback for erased and deeply inherited method arguments on replay",
+            "selects inherited generic overloads in declaration order for constructed arguments",
+            "keeps same-name constructor arguments unresolved across generic overloads on replay",
+            "prevents unchecked indices from publishing a generic constraint as the element owner",
+            "substitutes class parameters before selecting inherited overloads and their results",
+            "checks rest tuple arity when comparing class arguments for generic overloads"
           ]
         }
       ]
@@ -855,7 +892,9 @@
           "cases": [
             "keeps typed array spreads in calls, inferred results and Vue scripts",
             "matches spread element types to public overloads without filling required positions",
-            "checks open spreads at optional, tuple and void prefix positions"
+            "checks open spreads at optional, tuple and void prefix positions",
+            "preserves declared array shapes even when their elements cannot name receivers",
+            "checks every declared position around an open spread and preserves overload ownership"
           ]
         }
       ]
@@ -947,7 +986,13 @@
             "distinguishes a readonly modifier from an identifier prefix through nested array results",
             "checks exact numeric property keys beyond the array index range",
             "uses the declaring scope of a closed alias when a local type shadows Array",
-            "retains guarded optional tuple elements at their qualified declarations"
+            "retains guarded optional tuple elements at their qualified declarations",
+            "selects a common tuple owner for numeric operands and preserves fixed positions",
+            "keeps uncertain tuple positions and invalid keys off unrelated methods",
+            "retains widened numeric consts through ordinary calls without assuming literal keys",
+            "keeps bigint operands outside a numeric index signature before and after calls",
+            "uses assertion declarations before selecting a widened numeric key",
+            "uses the written assertion on a typed arrow or alias before its implementation"
           ]
         },
         {
@@ -1049,7 +1094,8 @@
           "cases": [
             "resolves JSDoc template constraints where they are declared on cold and cached calls",
             "projects destructured JSDoc array slots in their template declaration scope",
-            "distinguishes a shadowed array element from a callable container in JSDoc"
+            "distinguishes a shadowed array element from a callable container in JSDoc",
+            "projects JSDoc template constraints through nested balanced groups"
           ]
         },
         "typescript/test/resolution/assigned-call-results.test.ts",

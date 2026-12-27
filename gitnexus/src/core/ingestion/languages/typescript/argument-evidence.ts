@@ -132,7 +132,14 @@ export type ArgumentEvidence =
   | { templateObject: true }
   | { fields: [string, string][] }
   | { parameters: number }
-  | { spread: string | null; tupleLength?: number; types?: string[]; literals?: (string | null)[] };
+  | {
+      spread: string | null;
+      tupleLength?: number;
+      types?: string[];
+      literals?: (string | null)[];
+      /** One repeated type, never evidence of a fixed number of elements. */
+      elementType?: string;
+    };
 export type ArgumentCompatibility = boolean | 'assignable' | undefined;
 export type CallEvidence = Record<string, (ArgumentEvidence | null)[]>;
 
@@ -245,22 +252,52 @@ export function argumentLiteral(
 
 export function constTupleSpread(value: SyntaxNode): ArgumentEvidence | undefined {
   const operand = constAssertionOperand(value);
-  if (operand) return arraySpread(unwrapTransparentReceiver(operand), true);
+  if (operand) return arraySpread(unwrapTransparentReceiver(operand), 'const');
+}
+
+// A saved array can grow or shrink. Only its widened element type survives.
+// For an assertion, also require every source element to support that type.
+export function openArraySpread(value: SyntaxNode): ArgumentEvidence | undefined {
+  if (value.type === 'array') return arraySpread(value, 'open');
+  if (value.type !== 'as_expression' && value.type !== 'type_assertion') return;
+  const written = assertionType(value);
+  if (!written?.endsWith('[]')) return;
+  const element = written
+    .slice(0, -2)
+    .replace(/^readonly\s+/u, '')
+    .trim();
+  if (!scalarConstraints.has(element)) return;
+  const sides = value.namedChildren.filter((node) => !node.isExtra);
+  const operand = value.type === 'as_expression' ? sides[0] : sides[1];
+  if (operand) return arraySpread(unwrapTransparentReceiver(operand), 'open', element);
 }
 
 // An inline array contributes individual positions. Its elements widen
 // unless the source explicitly preserves their literal types.
-function arraySpread(array: SyntaxNode, preserveLiterals: boolean): ArgumentEvidence | undefined {
+function arraySpread(
+  array: SyntaxNode,
+  mode: 'inline' | 'const' | 'open',
+  asserted?: string,
+): ArgumentEvidence | undefined {
   if (array.type !== 'array' || array.hasError) return;
   const items = array.children.filter((node) => node.type !== 'comment');
   if (items.some((node) => node.type === 'spread_element')) return;
   const tupleLength = inlineTupleLength(items);
   const elements = items.filter((node) => node.isNamed);
+  if (mode === 'open') {
+    const elementType = asserted ?? primitiveInitializerType(elements[0]);
+    if (
+      elementType &&
+      elements.length === tupleLength &&
+      elements.every((item) => primitiveInitializerType(item) === elementType)
+    )
+      return { spread: null, elementType };
+    return;
+  }
   const types = elements.map(primitiveInitializerType);
   if (types.length === tupleLength && types.every((item) => item !== undefined)) {
-    const literals = preserveLiterals
-      ? elements.map((element) => argumentLiteral(element))
-      : undefined;
+    const literals =
+      mode === 'const' ? elements.map((element) => argumentLiteral(element)) : undefined;
     return { spread: null, tupleLength, types, literals };
   }
   return { spread: null, tupleLength };
@@ -320,7 +357,10 @@ export function argumentEvidence(
       if (!operand) return { spread: null };
       const value = unwrapTransparentReceiver(operand);
       if (value.type === 'identifier') return { spread: canonicalTypeScriptName(value.text) };
-      const items = value.type === 'array' ? arraySpread(value, false) : constTupleSpread(value);
+      const items =
+        value.type === 'array'
+          ? arraySpread(value, 'inline')
+          : (constTupleSpread(value) ?? openArraySpread(value));
       return items ?? { spread: null };
     }
     case 'string':
@@ -450,7 +490,8 @@ export function acceptsArgumentEvidence(
   if (literal !== undefined) {
     if (typeof evidence === 'string') return literalValue(evidence) === literal;
     if (type === 'any') return 'assignable';
-    if (type === '') return undefined;
+    // The caller checks every arm, including undefined at optional slots.
+    if (type === '' || type.includes('|')) return undefined;
     return false;
   }
   if (typeof evidence !== 'object' || evidence === null || 'spread' in evidence) return undefined;

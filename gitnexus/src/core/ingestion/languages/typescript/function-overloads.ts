@@ -1,4 +1,4 @@
-import { makeScopeId, type ReferenceSite, type SymbolDefinition } from 'gitnexus-shared';
+import type { ReferenceSite, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type {
   ReceiverMemberResolution,
@@ -13,21 +13,7 @@ import {
   mayCallTsFunctionOverload,
   resolveTsOverloadSet,
 } from './call-arguments.js';
-
-function functionFamily(def: SymbolDefinition, scopes: ScopeResolutionIndexes) {
-  if (def.type !== 'Function' || !def.declarationRange || !def.qualifiedName) return;
-  const scope = makeScopeId({
-    filePath: def.filePath,
-    range: def.declarationRange,
-    kind: 'Function',
-  });
-  const siblings = scopes.scopeTree.getParent(scope)?.bindings.get(def.qualifiedName);
-  if (!siblings?.some((binding) => binding.def.isOverloadSignature)) return;
-  const signatures = siblings
-    .filter((binding) => binding.def.isOverloadSignature)
-    .map((binding) => binding.def);
-  return { scope, siblings, signatures };
-}
+import { functionFamily } from './projection-declarations.js';
 
 /** The public name can be an alias. Only the selected declaration's siblings
  * are eligible, and argument evidence belongs to the original consumer. */

@@ -848,8 +848,9 @@ export interface ScopeLookupPolicy {
   readonly deferParentActivation?: boolean;
   /** Callable writes in source order, grouped by local binding name. Reads
    *  within an assignment see the prior value. A conditional write invalidates
-   *  that value without proving a replacement. Only a final write marked
-   *  reachesDeferredReads can supply the value to a deferred read. */
+   *  that value without proving a replacement. Reads inside a deferred scope
+   *  follow that scope's own writes. Only an enclosing scope's final write
+   *  marked reachesDeferredReads can supply a value across the boundary. */
   readonly callableWrites?: Readonly<
     Record<string, readonly (Range & { readonly reachesDeferredReads?: true })[]>
   >;

@@ -119,11 +119,8 @@ import { JS_CLASS_FIELD_DEFINITION_TYPES } from './class-elements.js';
 import { hasKeyword } from '../../field-extractors/configs/helpers.js';
 import { synthesizeCjsModuleExports } from '../typescript/cjs-module-exports.js';
 import { boundNames, synthesizeTsLocalImports } from '../typescript/local-loaders.js';
-import {
-  INTERSECTION_LIMIT,
-  recordProjection,
-  type TypeProjections,
-} from '../typescript/type-projections.js';
+import { recordProjection, type TypeProjections } from '../typescript/type-projections.js';
+import { INTERSECTION_LIMIT } from '../typescript/projection-declarations.js';
 import { applyCallableAliases, tsJsCallableAlternatives } from '../typescript/callable-aliases.js';
 import {
   preservePromiseShadows,

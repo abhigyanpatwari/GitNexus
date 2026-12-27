@@ -105,11 +105,46 @@ export function logical(x: boolean) { return new (x && api || api).Group().plain
 export function erased() { return new (api as any).Group().plain().read(); }
 export function saved() { const c = new (api as typeof api).Group(); return c.plain().read(); }
 export function opaque() { const c = new (api as any).Group(); return c.plain().read(); }
+export function keyed() { return new api['Group']().plain().read(); }
+export function grouped() { return new (api['Group'])().plain().read(); }
+export function stored() { const c = new api['Group'](); return c.plain().read(); }
+export function dynamic(api: any, key: string) { return new api[key]().plain().read(); }
+export function shadowed(api: any) { return new api['Group']().plain().read(); }
 export function runtime(api: any) { return new api.Group().plain().read(); }`,
   });
   const { counts } = await compareProject(root, { workerPoolSize: 1 });
-  assert.equal(counts.CALLS, 22);
+  assert.equal(counts.CALLS, 31);
   assert.equal(counts.EXTENDS, 1);
+});
+
+it('tracks constructor copies through data properties and saved receivers', async (t) => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'gitnexus-copied-constructor-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFixtureRepo(root, {
+    'models.ts': `export class Item { read() { return 1; } }
+export class Group { fluent(): this { return this; } plain(): Item { throw 1; } }`,
+    'app.ts': `import * as api from './models.js';
+import { Group as Imported } from './models.js';
+class Decoy { read() { return 2; } }
+class Group { plain(): Decoy { throw 1; } }
+namespace Local { export class Group { plain(): Decoy { throw 1; } } }
+const direct = { Group: api.Group };
+const Copy = api.Group;
+const copied = { Group: Copy };
+const named = { Group: Imported };
+const local = { Group };
+const declared = { Group: Local.Group };
+export function saved() { const c = new direct['Group'](); return c.fluent().plain().read(); }
+export function alias(api: any) { return new copied.Group().plain().read(); }
+export function viaImport() { const c = new named.Group(); return c.plain().read(); }
+export function own() { const c = new local['Group'](); return c.plain().read(); }
+export function viaNamespace() { return new declared.Group().plain().read(); }
+export function grouped() { return new (declared['Group'])().plain().read(); }
+export function shadow(api: any) { const box = { Group: api.Group }; return new box.Group().plain(); }`,
+  });
+  const { counts } = await compareProject(root, { workerPoolSize: 1 });
+  assert.equal(counts.CALLS, 19);
+  assert.equal(counts.IMPORTS, 2);
 });
 
 it('rejects chains on inaccessible and inapplicable qualified constructors', async () => {
@@ -124,6 +159,10 @@ export { Required as Open };`,
 export function hidden() { return new api.Locked().plain().read(); }
 export function abstracted() { return new api.Abstract().plain().read(); }
 export function missing() { return new api.Required().plain().read(); }
+const locked = { Group: api.Locked };
+const required = { Group: api.Required };
+export function hiddenCopy() { const c = new locked.Group(); return c.plain().read(); }
+export function missingCopy() { return new required['Group']().plain().read(); }
 export function visible() { return new api.Open('ok').plain().read(); }`,
     },
     [

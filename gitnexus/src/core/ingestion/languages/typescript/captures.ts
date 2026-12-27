@@ -116,7 +116,9 @@ import {
   unwrappedType,
   qualifiedHeritageName,
   isSymbolShadowed,
+  literalMethodName,
   methodPropertyName,
+  SIMPLE_IDENT_RE,
   patternDeclaresName,
   numericType,
   signedNumericLiteral,
@@ -396,6 +398,16 @@ function constructorNamespace(node: SyntaxNode) {
   return name && name === constructorIdentifier(codeChildren(query)[0]) ? name : undefined;
 }
 
+function constructorMember(target: SyntaxNode) {
+  const property = target.childForFieldName('property');
+  if (property?.type === 'property_identifier')
+    return { property, name: canonicalTypeScriptName(property.text) };
+  const index = target.childForFieldName('index');
+  const name = literalMethodName(index);
+  // A literal dot belongs to the key and cannot introduce a namespace.
+  if (index && name && SIMPLE_IDENT_RE.test(name)) return { property: index, name };
+}
+
 function constructorPath(node: SyntaxNode) {
   const value = unwrapTransparentReceiver(node);
   const target = value.type === 'instantiation_expression' ? codeChildren(value)[0] : value;
@@ -405,12 +417,12 @@ function constructorPath(node: SyntaxNode) {
       ? canonicalTypeScriptName(target.text)
       : (qualifiedHeritageName(target) ?? tsJsCallableReference(target)?.qualifiedName);
   if (path) return { target, path };
-  if (target.type !== 'member_expression') return;
+  if (target.type !== 'member_expression' && target.type !== 'subscript_expression') return;
   const object = target.childForFieldName('object');
-  const key = target.childForFieldName('property');
-  if (!object || key?.type !== 'property_identifier') return;
+  const member = constructorMember(target);
+  if (!object || !member) return;
   const base = unwrapTransparentReceiver(object);
-  const name = canonicalTypeScriptName(key.text);
+  const { name } = member;
   if (base.type === 'object') {
     const field = literalBindings(base)?.get(name);
     if (field?.type === 'shorthand_property_identifier') return { target, path: name };
@@ -419,7 +431,7 @@ function constructorPath(node: SyntaxNode) {
     if (binding) return { target, path: binding };
     return;
   }
-  const namespace = constructorNamespace(base);
+  const namespace = constructorNamespace(base) ?? qualifiedHeritageName(base);
   if (namespace) return { target, path: namespace + '.' + name };
 }
 
@@ -429,6 +441,7 @@ function groupedConstructionReceiver(operand: SyntaxNode): string | undefined {
   if (
     !target ||
     (target.type !== 'parenthesized_expression' &&
+      target.type !== 'subscript_expression' &&
       !(target.type === 'member_expression' && target.text.includes('(')))
   )
     return;
@@ -760,7 +773,8 @@ function captureGroupedConstructor(
   // opaque qualifier would turn (api as any).Group into the local Group.
   if (tag === '@type-binding.type' && operand?.type === 'member_expression')
     return isNamedType(grouped[tag].text);
-  if (operand?.type !== 'parenthesized_expression') return true;
+  if (operand?.type !== 'parenthesized_expression' && operand?.type !== 'subscript_expression')
+    return true;
   const value =
     operand.parent?.type === 'variable_declarator' ? unwrapTransparentReceiver(operand) : undefined;
   const callee = value ? value.childForFieldName('constructor') : operand;
@@ -773,17 +787,20 @@ function captureGroupedConstructor(
       !!constructedOperand(operand)
     );
   const { target, path } = qualified;
-  if (tag === '@reference.name' && target.type === 'member_expression') {
-    const property = target.childForFieldName('property');
-    if (property?.type !== 'property_identifier') return false;
+  if (
+    tag === '@reference.name' &&
+    (target.type === 'member_expression' || target.type === 'subscript_expression')
+  ) {
+    const member = constructorMember(target);
+    if (!member) return false;
     grouped['@reference.qualified-name'] = syntheticCapture(
       '@reference.qualified-name',
       target,
       path,
     );
     nodes['@reference.qualified-name'] = target;
-    grouped[tag] = tsJsScopeCapture(tag, property);
-    nodes[tag] = property;
+    grouped[tag] = syntheticCapture(tag, member.property, member.name);
+    nodes[tag] = member.property;
   } else {
     grouped[tag] = syntheticCapture(tag, target, path);
     nodes[tag] = target;

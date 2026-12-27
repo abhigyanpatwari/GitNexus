@@ -9,20 +9,25 @@ const NULLISH_ARMS: ReadonlySet<string> = new Set(['null', 'undefined']);
 const JS_UNION_ARM_RE =
   /^(?:[$_\p{ID_Start}][$\u200C\u200D\p{ID_Continue}]*)(?:\.[$_\p{ID_Start}][$\u200C\u200D\p{ID_Continue}]*)*$/u;
 
-/** Unwrap one balanced outer `(...)` pair when it encloses the whole text. */
+/** Strip every balanced pair enclosing the entire type. The shallowest
+ * interior token distinguishes ((A | B)) from (A) | (B) in one scan. */
 export function stripOuterBalancedParens(text: string): string {
-  const trimmed = text.trim();
-  if (!trimmed.startsWith('(') || !trimmed.endsWith(')')) return trimmed;
+  let value = text.trim();
+  if (!value.startsWith('(') || !value.endsWith(')')) return value;
   let depth = 0;
-  for (let i = 0; i < trimmed.length; i++) {
-    const ch = trimmed[i];
-    if (ch === '(') depth++;
-    else if (ch === ')') {
-      depth--;
-      if (depth === 0 && i < trimmed.length - 1) return trimmed;
+  let wrappers: number | undefined;
+  for (const ch of value) {
+    if (ch === ')') {
+      if (--depth < 0) return value;
+      continue;
     }
+    if (/\s/u.test(ch)) continue;
+    if (ch !== '(' || wrappers !== undefined) wrappers = Math.min(depth, wrappers ?? depth);
+    if (ch === '(') depth++;
   }
-  return depth === 0 ? trimmed.slice(1, -1).trim() : trimmed;
+  if (depth !== 0) return value;
+  for (let i = wrappers ?? 0; i > 0; i--) value = value.slice(1, -1).trim();
+  return value;
 }
 
 /**
