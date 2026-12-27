@@ -211,6 +211,7 @@ export function indexAccessRoute(
   return {
     kind: 'index',
     operand: evidence,
+    elementResult: {},
     selectedMember: check?.memberAfter(operand),
     untypedBinding,
     rejectOperand: check?.rejectOperand,
