@@ -355,6 +355,13 @@ describe('RustWorkspaceExtractor', () => {
       'use shared::{\n    Bar, // the bar; not the baz\n    /* and */ Foo,\n};\n',
       ['Bar', 'Foo'],
     ],
+    ['through a module with a non-ASCII name', 'use shared::módulo::Foo;\n', ['Foo']],
+    // This took minutes when a comment could be matched in more than one way.
+    [
+      'below an unfinished one with many comment marks',
+      `use shared::{\n    ${'//x'.repeat(40)}\n    ${'/*x*/'.repeat(40)}\n    a / b\n\nuse shared::Foo;\n`,
+      ['Foo'],
+    ],
   ])('links a use declaration %s', async (_name, source, symbols) => {
     await writeFile('lib/Cargo.toml', '[package]\nname = "shared"\nversion = "0.1.0"\n');
     await writeFile(

@@ -139,7 +139,8 @@ async function scanImports(repoPath: string, knownCrates: Set<string>): Promise<
     //   use crate_name::module::{Type1, Type2};
     // A declaration runs to its `;`, over several lines when rustfmt wraps the group.
     // Comments inside it are consumed whole, so a `;` or `,` in one does not split it.
-    const useRegex = /^use\s+(\w+)::((?:[\w:{}\s,*#]|\/\/[^\n]*|\/\*[\s\S]*?\*\/)+);/gm;
+    // Each part can match a text in only one way, so a declaration without a `;` fails fast.
+    const useRegex = /^use\s+(\w+)::((?:[^;/]|\/\/[^\n]*\n|\/\*(?:[^*]|\*(?!\/))*\*\/)+);/gm;
     let match;
     while ((match = useRegex.exec(content)) !== null) {
       const crateName = match[1];
