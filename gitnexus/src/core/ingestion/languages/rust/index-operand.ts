@@ -25,7 +25,7 @@ import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-r
 import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { indexAccessRoute } from '../../scope-resolution/passes/index-access.js';
 import { indexOnlyElementType } from '../../type-extractors/shared.js';
-import { syntaxOffsets } from '../../utils/type-parameters.js';
+import { arrayLengthSeparator } from './visibility.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import {
   extractTemplateArguments,
@@ -33,6 +33,7 @@ import {
 } from '../../utils/template-arguments.js';
 
 import { rustUnboundedIndex, standardRustExpression } from './index-expressions.js';
+import { INTEGER_SUFFIX, unsignedMagnitude } from './integer-literal.js';
 
 const INDEX_LITERAL_TYPES: Readonly<Record<string, string>> = {
   string_literal: '&str',
@@ -41,7 +42,6 @@ const INDEX_LITERAL_TYPES: Readonly<Record<string, string>> = {
   boolean_literal: 'bool',
   float_literal: 'f64',
 };
-const INTEGER_SUFFIX = /(?:[iu](?:8|16|32|64|128|size))$/;
 const NON_USIZE =
   /^(?:[iu](?:8|16|32|64|128)|isize|f32|f64|char|bool|&str|<negative>|<non-index>)$/;
 const STANDARD_COLLECTION =
@@ -61,11 +61,6 @@ function isNegativeNumber(node: SyntaxNode): boolean {
 }
 
 const LINT_LEVEL = /\b(allow|warn|expect|deny|forbid)\s*\(([^)]*)\)/g;
-const RADIX_DIGITS: Readonly<Record<string, RegExp>> = {
-  '0b': /^[01]+$/,
-  '0o': /^[0-7]+$/,
-  '0x': /^[\da-f]+$/i,
-};
 const MAX_USIZE = (1n << 64n) - 1n;
 
 function lintAllows(attribute: SyntaxNode, lint: string): boolean | undefined {
@@ -102,18 +97,6 @@ function permitsIndexLint(node: SyntaxNode, lint: string): boolean {
     }
   }
   return false;
-}
-
-/** Bound conversion even for parser input containing thousands of digits. */
-function unsignedMagnitude(spelling: string): bigint | undefined {
-  const raw = spelling.replace(INTEGER_SUFFIX, '').replaceAll('_', '');
-  const prefix = /^0[box]/.exec(raw)?.[0] ?? '';
-  const digits = raw.slice(prefix.length);
-  const valid = RADIX_DIGITS[prefix] ?? /^\d+$/;
-  if (!valid.test(digits)) return;
-  const significant = digits.replace(/^0+/, '') || '0';
-  if (significant.length > 64) return MAX_USIZE + 1n;
-  return BigInt(prefix + significant);
 }
 
 function integerIndex(node: SyntaxNode): string {
@@ -607,17 +590,6 @@ function rustArrayElement(written: string): string {
   const content = written.slice(1, -1).trim();
   const at = arrayLengthSeparator(content);
   return at < 0 ? content : content.slice(0, at).trim();
-}
-
-function arrayLengthSeparator(content: string): number {
-  let depth = 0;
-  for (const offset of syntaxOffsets(content)) {
-    const char = content[offset];
-    if ('([{'.includes(char)) depth++;
-    else if (')]}'.includes(char)) depth--;
-    else if (char === ';' && depth === 0) return offset;
-  }
-  return -1;
 }
 
 function constantOutOfBounds(array: string, operand: string | undefined): boolean {

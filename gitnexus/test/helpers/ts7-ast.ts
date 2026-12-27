@@ -2,11 +2,11 @@
  * TypeScript 7 AST + Checker surface for test-only walks that need types.
  *
  * TypeScript 7.0 dropped the classic Compiler API (`createProgram` /
- * `getTypeChecker`). The native `typescript/unstable/sync` client exposes the
- * same Checker methods against the Go compiler, and `typescript/unstable/ast`
+ * `getTypeChecker`). The native `typescript/sync` client exposes the
+ * same Checker methods against the Go compiler, and `typescript/ast`
  * is the matching syntax tree.
  */
-export { SyntaxKind } from 'typescript/unstable/ast';
+export { SyntaxKind } from 'typescript/ast';
 export type {
   CallExpression,
   Expression,
@@ -14,7 +14,7 @@ export type {
   PropertyAccessExpression,
   SourceFile,
   StringLiteral,
-} from 'typescript/unstable/ast';
+} from 'typescript/ast';
 export {
   isArrayLiteralExpression,
   isArrowFunction,
@@ -38,10 +38,10 @@ export {
   isStringLiteralLikeNode as isStringLiteralLike,
   isSwitchStatement,
   isVariableDeclaration,
-} from 'typescript/unstable/ast/is';
-export { API, type Checker, type Program } from 'typescript/unstable/sync';
+} from 'typescript/ast/is';
+export { API, type Checker, type Program } from 'typescript/sync';
 
-import type { Node } from 'typescript/unstable/ast';
+import type { Node } from 'typescript/ast';
 
 export function forEachChild(node: Node, visitor: (child: Node) => void): void {
   node.forEachChild(visitor);
