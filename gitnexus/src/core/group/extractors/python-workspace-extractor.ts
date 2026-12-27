@@ -84,7 +84,7 @@ function parsePyproject(
   const deps: string[] = [];
   const depsMatch = content.match(PROJECT_DEPENDENCIES);
   if (depsMatch) {
-    deps.push(...listedStrings(depsMatch[1], '"').map(extractPepName));
+    for (const dep of listedStrings(depsMatch[1], '"')) deps.push(extractPepName(dep));
   }
 
   const optMatch = content.match(/\[project\.optional-dependencies\]\s*\n([\s\S]*?)(?=\n\[|$)/);
@@ -109,7 +109,7 @@ function parseSetupPy(
   const deps: string[] = [];
   const installMatch = content.match(INSTALL_REQUIRES);
   if (installMatch) {
-    deps.push(...listedStrings(installMatch[1], `"'`).map(extractPepName));
+    for (const dep of listedStrings(installMatch[1], `"'`)) deps.push(extractPepName(dep));
   }
 
   return { name, importName, deps: [...new Set(deps)] };

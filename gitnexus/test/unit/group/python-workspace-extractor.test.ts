@@ -379,6 +379,11 @@ describe('PythonWorkspaceExtractor', () => {
       '[project]\nname = "myapp"\ndependencies = ["""uvicorn; python_version < "3.12"""", "datalib>=1.0"]\n',
     ],
     [
+      'pyproject.toml, 150,000 entries before it',
+      'pyproject.toml',
+      `[project]\nname = "myapp"\ndependencies = [\n${'"uvicorn",\n'.repeat(150_000)}"datalib>=1.0"]\n`,
+    ],
+    [
       'setup.py, a string continued on the next line',
       'setup.py',
       "from setuptools import setup\nsetup(\n    name='myapp',\n    install_requires=['uvicorn\\\n>=0.30', 'datalib>=1.0'],\n)\n",
