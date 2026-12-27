@@ -3249,6 +3249,29 @@
     "sites": 22,
     "edges": 22
   },
+  "inline/with-branch-reused-target": {
+    "entry": "import app\nfor save in (app.save_else, app.save_after_return, app.save_after_join):\n    save(True)\n    save(False)\napp.save_case('audited')\napp.save_case('plain')",
+    "sites": 27,
+    "edges": 27,
+    "declines": [
+      {
+        "file": "app.py",
+        "start": "37:15",
+        "end": "37:24",
+        "target": "db.py#5:4",
+        "reason": "The branch may or may not have rebound the target, so after the join it can hold a value of either class.",
+        "product": "product/context-managers.ts#keeps a target reused inside a branch away from the calls outside it"
+      },
+      {
+        "file": "app.py",
+        "start": "37:15",
+        "end": "37:24",
+        "target": "db.py#13:4",
+        "reason": "The branch may or may not have rebound the target, so after the join it can hold a value of either class.",
+        "product": "product/context-managers.ts#keeps a target reused inside a branch away from the calls outside it"
+      }
+    ]
+  },
   "inline/with-manager-expressions": {
     "entry": "import app\nservice = app.Service()\npool = app.Pool()\nresults = [service.save_field(), service.save_method(), app.save_factory(), app.save_module_class(), app.save_parameter(pool), app.save_local(), app.save_parenthesized(), app.save_second_item(pool), app.save_after_body(), app.save_over_manager(pool), app.save_opaque()]\nassert set(results) == {'Session.commit'}",
     "sites": 24,

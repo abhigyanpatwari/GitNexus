@@ -37,7 +37,8 @@ A function decorated with `contextlib.contextmanager` or `asynccontextmanager`
 types `x` by the first argument of its `Iterator` or `Generator` annotation.
 
 When a `with` target reuses a local variable's name, each call reads the binding
-that precedes it.
+that precedes it. A reuse inside one branch does not affect the other branches.
+After the branches join, the name stays untyped, since it can hold either value.
 
 `x` stays untyped when the entry method returns anything else without an
 annotation, and when a decorated generator has no annotation. The entry call

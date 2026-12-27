@@ -556,4 +556,106 @@ def save_in_closure():
       save_captured: ['Session.commit'],
     }),
   },
+  {
+    name: 'keeps a target reused inside a branch away from the calls outside it',
+    id: 'inline/with-branch-reused-target',
+    files: {
+      'db.py': `class Session:
+    def commit(self):
+        return "Session.commit"
+
+    def flush(self):
+        return "Session.flush"
+
+
+class Audit:
+    def commit(self):
+        return "Audit.commit"
+
+    def flush(self):
+        return "Audit.flush"
+
+
+class Pool:
+    def __enter__(self) -> Session:
+        return Session()
+
+    def __exit__(self, *exc) -> None:
+        pass
+
+
+class AuditPool:
+    def __enter__(self) -> Audit:
+        return Audit()
+
+    def __exit__(self, *exc) -> None:
+        pass
+`,
+      'app.py': `from db import AuditPool, Pool
+
+
+def save_else(audited):
+    with Pool() as s:
+        if audited:
+            with AuditPool() as s:
+                return s.commit()
+        else:
+            return s.flush()
+
+
+def save_case(mode):
+    with Pool() as s:
+        match mode:
+            case "audited":
+                with AuditPool() as s:
+                    return s.commit()
+            case _:
+                return s.flush()
+
+
+def save_after_return(audited):
+    with Pool() as s:
+        if audited:
+            with AuditPool() as s:
+                s.commit()
+            return None
+        return s.flush()
+
+
+def save_after_join(audited):
+    with Pool() as s:
+        if audited:
+            with AuditPool() as s:
+                s.commit()
+        return s.flush()
+
+
+class Report:
+    for audited in (True, False):
+        with Pool() as s:
+            if audited:
+                with AuditPool() as s:
+                    s.commit()
+            else:
+                s.flush()
+
+
+for audited in (True, False):
+    with Pool() as s:
+        if audited:
+            with AuditPool() as s:
+                s.commit()
+        else:
+            s.flush()
+`,
+    },
+    verify: checkMethodCalls({
+      save_else: ['Audit.commit', 'Session.flush'],
+      save_case: ['Audit.commit', 'Session.flush'],
+      save_after_return: ['Audit.commit', 'Session.flush'],
+      save_after_join: ['Audit.commit'],
+      Report: ['Audit.commit', 'Session.flush'],
+      'app.py': ['Audit.commit', 'Session.flush'],
+    }),
+  },
 ]);

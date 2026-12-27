@@ -16,7 +16,7 @@ import { reconcilePythonImportClaims, type PythonImportClaim } from './import-cl
 import { pythonAnnotationNames, pythonSelfReturnClassName } from './receiver-binding.js';
 import { pythonGeneratorManager, type PythonStandardExport } from './context-managers.js';
 import { guardedCapture } from './branch-flow.js';
-import { parameterBranchArms } from './branch-arms.js';
+import { bindingBranchArms, parameterBranchArms, type BranchArm } from './branch-arms.js';
 
 const COMPREHENSIONS = new Set([
   'list_comprehension',
@@ -113,30 +113,54 @@ function environmentBindings(
   return { localNames, storedNames };
 }
 
+type NamesByEnvironment = ReadonlyMap<Environment, ReadonlySet<string>>;
+
 /** Return undefined when evaluation skips the write entirely. */
 function eventBindingArms(
   event: Event,
   owner: Environment,
-  parameters: ReadonlyMap<Environment, ReadonlySet<string>>,
+  names: { readonly parameters: NamesByEnvironment; readonly withTargets: NamesByEnvironment },
   patternFacts: CaptureMatch[],
   deletionFacts: CaptureMatch[],
 ) {
-  const deletion = deletedParameterFact(event, owner, parameters);
+  const deletion = deletedParameterFact(event, owner, names.parameters);
   if (
     event.hoisted ||
     event.annotationOnly ||
     (event.kind !== 'binding' && deletion === undefined) ||
-    owner !== event.env ||
-    owner.node.type !== 'function_definition'
+    owner !== event.env
   )
     return [];
-  const splits = parameterBranchArms(event.loop ?? event.node, event.name);
+  const splits = confiningArms(event, owner, names.withTargets);
   if (splits[0]?.skipped) return undefined;
   const clause = splits.find((split) => split.arm.type === 'case_clause')?.arm;
   if (deletion) deletionFacts.push(deletion);
   const capture = clause && guardedCapture(clause, event.node);
   if (capture) patternFacts.push(capture);
   return splits;
+}
+
+/** The branch arms that confine a write. Only parameters and `with` targets
+ * have type facts confined to the same arms (`captures.ts`). */
+function confiningArms(
+  event: Event,
+  owner: Environment,
+  withTargets: NamesByEnvironment,
+): BranchArm[] {
+  const declaration = event.loop ?? event.node;
+  if (withTargets.get(owner)?.has(event.name)) return bindingBranchArms(declaration, event.name);
+  return owner.node.type === 'function_definition'
+    ? parameterBranchArms(declaration, event.name)
+    : [];
+}
+
+/** The name in `with manager as name`; a target that unpacks has none. */
+function withTargetName(item: SyntaxNode): string | undefined {
+  const value = item.childForFieldName('value');
+  const pattern = value?.type === 'parenthesized_expression' ? value.firstNamedChild : value;
+  const target = pattern?.type === 'as_pattern' ? pattern.childForFieldName('alias') : null;
+  const name = target?.firstNamedChild;
+  return name?.type === 'identifier' ? name.text : undefined;
 }
 
 /** Attach plain-data facts only: no syntax nodes survive worker transport. */
@@ -156,6 +180,7 @@ export function applyPythonLexicalBindings(
   const patternFacts: CaptureMatch[] = [];
   const deletionFacts: CaptureMatch[] = [];
   const parametersAtDeletion = new Map<Environment, Set<string>>();
+  const withTargets = new Map<Environment, Set<string>>();
   const annotationOnly = (node: SyntaxNode): boolean =>
     node.type === 'assignment' &&
     node.childForFieldName('type') !== null &&
@@ -246,6 +271,13 @@ export function applyPythonLexicalBindings(
     const first = events.length;
     for (const child of node.namedChildren) bind(env, child, 'blocked');
     for (const event of events.slice(first)) event.deletion = true;
+  };
+  const recordWithTarget = (item: SyntaxNode, env: Environment): void => {
+    const name = withTargetName(item);
+    if (name === undefined) return;
+    const names = withTargets.get(env);
+    if (names === undefined) withTargets.set(env, new Set([name]));
+    else names.add(name);
   };
   // A task visits a node, or runs a step that the recursive walk interleaved
   // between child visits (parameter and comprehension-target binding).
@@ -375,6 +407,7 @@ export function applyPythonLexicalBindings(
       bind(env, node.childForFieldName('left'));
       for (let i = first; i < events.length; i++) events[i].loop = node;
     }
+    if (node.type === 'with_item') recordWithTarget(node, env);
     if (node.type === 'delete_statement') recordDeletion(node, env);
     if (node.type === 'named_expression')
       bind(
@@ -468,15 +501,15 @@ export function applyPythonLexicalBindings(
     const owner = ownerFor(event.env, event.name);
     const eventRange = mapRange(range(event.node));
     const availableFrom = { startLine: eventRange.endLine, startCol: eventRange.endCol };
-    // A parameter's rebinding in one branch arm is not visible in the later
-    // arms, which never run after it; it is visible again after the branch
-    // joins (#4483), unless the arm jumps past the join: then only where the
-    // jump lands. A lambda's own binding never rebinds a parameter of the
-    // function around it.
+    // A rebinding of a parameter or a `with` target in one branch arm is not
+    // visible in the later arms, which never run after it; it is visible again
+    // after the branch joins (#4483), unless the arm jumps past the join: then
+    // only where the jump lands. A lambda's own binding never rebinds a
+    // parameter of the function around it.
     const splits = eventBindingArms(
       event,
       owner,
-      parametersAtDeletion,
+      { parameters: parametersAtDeletion, withTargets },
       patternFacts,
       deletionFacts,
     );
