@@ -46,6 +46,58 @@ for (const [project, files, title] of [
   });
 }
 
+it('widens signed numeric identifiers while retaining literal index keys', async () => {
+  // TypeScript retains the literal for -0 but widens -first and +(0) to number.
+  const numeric = [
+    'positive',
+    'negative',
+    'rawNegative',
+    'under',
+    'local',
+    'number',
+    'grouped',
+    'localConst',
+    'param',
+    'same',
+    'groupedNumber',
+    'varLocal',
+  ];
+  const literal = ['direct', 'rawDirect', 'zero', 'posZero', 'localDirect'];
+  await assertCachedCalls(
+    {
+      'app.ts': `class Entry { save(){} }
+class Narrow extends Entry { override save(){} }
+class Table {
+ static [index:number]:Entry;
+ static 0:Narrow;
+}
+const first=(0 as const);
+const raw=0;
+function positive(){Table[+first].save()}
+function negative(){Table[-first].save()}
+function rawNegative(){Table[-raw].save()}
+function direct(){Table[first].save()}
+function rawDirect(){Table[raw].save()}
+function zero(){Table[-0].save()}
+function posZero(){Table[+0].save()}
+function under(){Table[-(first)].save()}
+function local(){const n=0;Table[-n].save()}
+function number(x:number){Table[-x].save()}
+function grouped(){Table[+(first)].save()}
+function localConst(){const n=(0 as const);Table[+n].save()}
+function param(x:0){Table[-x].save()}
+function same(first:number){Table[+first].save()}
+function groupedNumber(){Table[+(0)].save()}
+function localDirect(){const n=0 as const;Table[n].save()}
+function varLocal(){let n=0;Table[-n].save()}`,
+    },
+    [
+      ...numeric.map((name) => 'Function:app.ts:' + name + ' -> Method:app.ts:Entry.save#0'),
+      ...literal.map((name) => 'Function:app.ts:' + name + ' -> Method:app.ts:Narrow.save#0'),
+    ],
+  );
+});
+
 it('keeps unproved instance and static keys out of wildcard dispatch on replay', async () => {
   await assertCachedCalls(
     {

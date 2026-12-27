@@ -11,7 +11,38 @@ import {
   runPipelineFromRepo,
   type PipelineResult,
 } from '../../../support/fixtures.js';
+import { compareCodeUnits } from '../../../compare.mjs';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
+
+it('keeps JSDoc template shadows across intervening comments', async () => {
+  await assertCachedCalls(
+    {
+      'app.js': `class User {read(){}}
+/** @template User @param {User} x */ // note
+function f(x) {}
+/** @template User @param {User} x */ /* note */
+export function g(x) {}
+/** @template User @param {User[]} x */ // note
+function h(x) {}
+/** @param {User} x */ // note
+export function exact(x) {x.read()}
+/** @template User */ /** @param {User} x */
+function newer(x) {}
+/** @param {User} x */ /* note */
+function tail(x) {}`,
+    },
+    ['Function:app.js:exact -> Method:app.js:User.read#0'],
+    ({ graph }) => {
+      const uses = Array.from(graph.iterRelationshipsByType('USES'), (edge) => edge.id);
+      uses.sort(compareCodeUnits);
+      assert.deepEqual(uses, [
+        'rel:USES:Function:app.js:exact->Class:app.js:User:8:12:8:16',
+        'rel:USES:Function:app.js:newer->Class:app.js:User:10:34:10:38',
+        'rel:USES:Function:app.js:tail->Class:app.js:User:12:12:12:16',
+      ]);
+    },
+  );
+});
 
 it('keeps example imports out of JSDoc array receiver scope', async () => {
   const parameter = '/** @param {User[]} users */';

@@ -5,7 +5,7 @@ import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolv
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import { canonicalTypeScriptName } from './identifiers.js';
 import { hasCommonJsWrapper } from './module-exports.js';
-import { resolveCommonJsMember } from './returned-callables.js';
+import { recordCommonJsMember, resolveCommonJsMember } from './returned-callables.js';
 
 /**
  * True when `site` writes a member of `module.exports` and `module` is the
@@ -62,6 +62,7 @@ export const createCommonJsReceiverNamespaceResolver: NonNullable<
     purpose: 'value',
   });
   if (claim.status !== 'absent') return;
+  recordCommonJsMember(scopes, site, target);
   return {
     targetFiles: [parsed.filePath],
     callResultOrigin: { name: root, inScope: site.inScope },

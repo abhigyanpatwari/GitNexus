@@ -66,6 +66,7 @@ import {
   type CallEvidence,
 } from './argument-evidence.js';
 import { declarationScope } from './module-kind.js';
+import { resolveCommonJsMember } from './returned-callables.js';
 import { immutableAliasTarget } from './callable-aliases.js';
 import { canonicalTypeScriptName, staticGetterKey } from './identifiers.js';
 import { assignmentAt } from './receiver-guards.js';
@@ -3259,6 +3260,20 @@ function hasCallableResult(def: SymbolDefinition, indexes: ScopeResolutionIndexe
   );
 }
 
+function checksMethodSignature(def: SymbolDefinition) {
+  return (
+    def.type === 'Method' &&
+    (def.untypedReturnKind === 'unknown' || mentionsSelf(def.returnType)) &&
+    /\.[cm]?tsx?$/i.test(def.filePath)
+  );
+}
+
+function hasExplicitCallTypes(site: ReferenceSite, indexes: ScopeResolutionIndexes, file: string) {
+  return !!projectionDeclarations(indexes)?.get(file)?.explicitCallTypes?.[
+    callRangeKey(site.atRange)
+  ];
+}
+
 /** The result of a rejected call cannot type a later receiver. */
 export function rejectsFunctionCall(
   def: SymbolDefinition,
@@ -3267,6 +3282,14 @@ export function rejectsFunctionCall(
   file: string,
 ) {
   if (def.type === 'Method' && rejectsAccess(def, site, indexes, file)) return true;
+  // A proven CommonJS assignment identifies the function. The wrapper's
+  // property is typed as any, accepting any arity but no type arguments.
+  if (
+    def.type === 'Function' &&
+    site.callForm === 'member' &&
+    resolveCommonJsMember(site, indexes) === def
+  )
+    return hasExplicitCallTypes(site, indexes, file);
   if (!hasCallableResult(def, indexes))
     return rejectsUntypedFunctionArity(def, site, indexes, file);
   // A JavaScript function can omit a written parameter. Inferring its
@@ -3277,20 +3300,8 @@ export function rejectsFunctionCall(
     /\.[cm]?jsx?$/iu.test(def.filePath)
   )
     return false;
-  if (
-    def.type !== 'Function' &&
-    !(
-      def.type === 'Method' &&
-      (def.untypedReturnKind === 'unknown' || mentionsSelf(def.returnType)) &&
-      /\.[cm]?tsx?$/i.test(def.filePath)
-    )
-  )
-    return false;
-  if (
-    !def.typeParameters?.length &&
-    projectionDeclarations(indexes)?.get(file)?.explicitCallTypes?.[callRangeKey(site.atRange)]
-  )
-    return true;
+  if (def.type !== 'Function' && !checksMethodSignature(def)) return false;
+  if (!def.typeParameters?.length && hasExplicitCallTypes(site, indexes, file)) return true;
   if (!hasSpreadArguments(site) && rejectsArgumentCount(def, site, indexes)) return true;
   if (!site.arity) return false;
   const selected = selectProjectOverload([def], site, indexes);

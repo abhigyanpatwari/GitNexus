@@ -147,7 +147,17 @@ export function shareAmbientNamespaces(indexes: ScopeResolutionIndexes, model?: 
   else ambientNamespaces.delete(model);
 }
 
-export function hasAmbientNamespace(model: SemanticModel, scope: Scope | undefined, name: string) {
+/** The JS provider can see ambient declarations from the TS project only via the shared model. */
+export function inheritAmbientNamespaces(indexes: ScopeResolutionIndexes, model?: SemanticModel) {
+  const names = model && ambientNamespaces.get(model);
+  if (names) ambientNamespaces.set(indexes.scopeTree, names);
+}
+
+export function hasAmbientNamespace(
+  model: SemanticModel | ScopeResolutionIndexes['scopeTree'],
+  scope: Scope | undefined,
+  name: string,
+) {
   return !scope || ambientNamespaces.get(model)?.(scope, name) === true;
 }
 

@@ -34,6 +34,8 @@
 
 import type { ParsedFile } from 'gitnexus-shared';
 import { soleBindingDefinition, SupportedLanguages } from 'gitnexus-shared';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
 import {
   lookupNameClaim,
@@ -74,6 +76,7 @@ import {
   resolveTsQualifiedConstructor,
   createGlobalReceiverLookup,
   hasAmbientNamespace,
+  inheritAmbientNamespaces,
   receiverTypeIsOutOfScope,
 } from '../typescript/global-declarations.js';
 import {
@@ -130,20 +133,13 @@ import {
   returnedCallBindingSites,
 } from '../typescript/returned-callables.js';
 
-/** A direct construction of a named import is independent evidence only when the
- * documented namespace is unbound. A qualified declaration in a sibling
- * language may be visible even when this file has no import for it. */
-const selectJsConstructedResult: NonNullable<ScopeResolver['selectReceiverTypeOwner']> = (
-  receiver,
-  _site,
-  scopes,
-  model,
-) => {
-  if (!receiver.awaited) return;
-  const producer = lookupNameClaim(receiver.declaredAtScope, receiver.rawName, scopes, {
-    position: receiver.lookupPosition,
-    purpose: 'value',
-  });
+/** Only `@jsdoc.constructed-result` rewrites a qualified promise to the
+ * named constructor in a single return. Keep both spellings until we can
+ * exclude a visible namespace, including ambient declarations. */
+function selectJsConstructedResult(
+  producer: ReturnType<typeof lookupNameClaim>,
+  scopes: ScopeResolutionIndexes,
+) {
   const result = producer.typeBinding;
   if (result?.source !== 'return-annotation' || !result.declaredSpelling) return;
   const written = tsAwaitedType(result.declaredSpelling);
@@ -153,7 +149,11 @@ const selectJsConstructedResult: NonNullable<ScopeResolver['selectReceiverTypeOw
   if (
     soleBindingDefinition(producer.bindings)?.type !== 'Function' ||
     lookupNameClaim(result.declaredAtScope, qualifier, scopes).status !== 'absent' ||
-    hasAmbientNamespace(model, scopes.scopeTree.getScope(result.declaredAtScope), qualifier)
+    hasAmbientNamespace(
+      scopes.scopeTree,
+      scopes.scopeTree.getScope(result.declaredAtScope),
+      qualifier,
+    )
   )
     return null;
   const resolved = lookupNameClaim(result.declaredAtScope, owner, scopes, { purpose: 'value' });
@@ -162,8 +162,34 @@ const selectJsConstructedResult: NonNullable<ScopeResolver['selectReceiverTypeOw
     resolved.bindings.every(
       (binding) => binding.origin === 'import' && binding.via?.kind === 'named',
     )
-    ? target
+    ? { def: target, declaredSpelling: owner }
     : null;
+}
+
+/** A direct await has no assigned variable for selectReceiverTypeOwner.
+ * Prevent a missing qualifier from matching an unrelated class by name. */
+const suppressJsQualifiedResult: NonNullable<ScopeResolver['suppressReceiverLookup']> = (
+  binding,
+  { scopes, site },
+) => {
+  if (binding.source !== 'return-annotation' || !site.receiverChain) return false;
+  const spelling = binding.declaredSpelling ?? binding.rawName;
+  if (!spelling.includes('.')) return false;
+  const chain = decodeReceiverChain(site.receiverChain);
+  if (chain?.steps[0]?.kind !== 'await') return false;
+  const written = tsAwaitedType(spelling);
+  const qualifier = written?.match(/^([\p{ID_Start}_$][\p{ID_Continue}$\u200C\u200D]*)\./u)?.[1];
+  if (!qualifier || lookupNameClaim(binding.declaredAtScope, qualifier, scopes).status !== 'absent')
+    return false;
+  if (!binding.declaredSpelling || chain.steps.length !== 1 || chain.truncated) return true;
+  const producer = lookupNameClaim(site.inScope, chain.baseReceiverName, scopes, {
+    position: site.atRange,
+    purpose: 'value',
+  });
+  const constructed = selectJsConstructedResult(producer, scopes);
+  if (!constructed) return true;
+  thenableResults.set(site, constructed);
+  return false;
 };
 
 const javascriptScopeResolver: ScopeResolver = {
@@ -204,7 +230,9 @@ const javascriptScopeResolver: ScopeResolver = {
       return { kind: 'inapplicable', candidateIds: [] };
   },
   suppressReceiverLookup: (binding, context) =>
-    suppressDestructuredReceiver(binding, context) || suppressAwaitedReceiver(binding, context),
+    suppressDestructuredReceiver(binding, context) ||
+    suppressAwaitedReceiver(binding, context) ||
+    suppressJsQualifiedResult(binding, context),
   importEdgeReason: 'javascript-scope: import',
   importsBindAtLexicalScope: true,
   ownedMembersBindAtModuleScope: false,
@@ -247,8 +275,15 @@ const javascriptScopeResolver: ScopeResolver = {
   arityCompatibility: (callsite, def) => jsArityCompatibility(def, callsite),
 
   selectReceiverTypeOwner(...args) {
-    const constructed = selectJsConstructedResult(...args);
-    if (constructed !== undefined) return constructed;
+    const [receiver, , scopes] = args;
+    if (receiver.awaited) {
+      const producer = lookupNameClaim(receiver.declaredAtScope, receiver.rawName, scopes, {
+        position: receiver.lookupPosition,
+        purpose: 'value',
+      });
+      const constructed = selectJsConstructedResult(producer, scopes);
+      if (constructed !== undefined) return constructed?.def ?? null;
+    }
     const selected = thenableResults.get(args[1])?.def ?? selectJsUnionReceiverOwner(...args);
     if (selected !== undefined) return selected;
     const guard = guardedReceiverBinding(args[0], args[1], args[2]);
@@ -270,7 +305,10 @@ const javascriptScopeResolver: ScopeResolver = {
   },
   // An inherited factory can be distinguished from a namesake only after MRO construction.
   populateNamespaceSiblings: (files, indexes) => indexClassReceivers(files, indexes, selfResult),
-  populateRangeBindings: populateTsRangeBindings,
+  populateRangeBindings(files, indexes, context) {
+    inheritAmbientNamespaces(indexes, context?.model);
+    populateTsRangeBindings(files, indexes);
+  },
   resolveReceiverChainOwner: (site, scopes) =>
     nestedLiteralTargets.get(site)?.owner ??
     thenableResults.get(site) ??

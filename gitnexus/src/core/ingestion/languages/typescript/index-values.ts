@@ -8,7 +8,6 @@ import {
 
 const PRIMITIVE_RESULTS = new Set(['boolean', 'number', 'symbol', 'bigint', 'object']);
 const DECLARATION_NAMES = new Set(['identifier', 'type_identifier']);
-const SIGNS = new Set(['+', '-']);
 
 interface ValueFact {
   readonly value?: string;
@@ -213,15 +212,12 @@ function moduleValue(
 }
 
 function valueAccess(node: SyntaxNode) {
-  const unary = node.type === 'unary_expression' && SIGNS.has(node.firstChild?.type);
-  const negative = unary && node.firstChild?.type === '-';
-  if (unary) node = node.childForFieldName('argument') ?? node;
   const invoked = node.type === 'call_expression';
   const constructed = node.type === 'new_expression';
   const id = node.childForFieldName('function') ?? node.childForFieldName('constructor') ?? node;
   if (id.type !== 'identifier' || (!invoked && !constructed && id.id !== node.id)) return;
   const name = canonicalTypeScriptName(id.text);
-  return { name, unary, negative, invoked, constructed };
+  return { name, invoked, constructed };
 }
 
 export function tsDeclaredIndexValue(
@@ -233,11 +229,10 @@ export function tsDeclaredIndexValue(
   if (node.type === 'member_expression') return enumMemberToken(node);
   const access = valueAccess(node);
   if (!access) return;
-  const { name, unary, negative, invoked, constructed } = access;
+  const { name, invoked, constructed } = access;
   const fact = moduleValue(subscript, name, facts);
   if (fact?.numeric !== undefined && !invoked && !constructed)
-    return numericKey(String(negative ? -fact.numeric : fact.numeric));
-  if (unary) return fact?.value === 'number' ? 'number' : undefined;
+    return numericKey(String(fact.numeric));
   if (constructed) return fact?.instance;
   if (invoked) return fact?.result;
   return fact?.value;

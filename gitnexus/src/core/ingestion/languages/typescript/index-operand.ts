@@ -774,6 +774,7 @@ function indexOperandFromName(
   subscript: SyntaxNode,
   name: string,
   evidence: BindingEvidence,
+  signed = false,
 ): IndexOperand | undefined {
   const receiver = subscript.childForFieldName('object');
   if (!simpleReceiver(receiver)) return;
@@ -791,7 +792,7 @@ function indexOperandFromName(
       assignedIndexKey(prior.declaration, use.written) || undefined,
     );
   }
-  const value = visibleIndexKey(statement, name, evidence, !!guard, invoked);
+  const value = visibleIndexKey(statement, name, evidence, !!guard || signed, invoked);
   if (guard) return literalIndexBinding(subscript, guardedIndexKey(guard, name, value, positive));
   if (typeof value === 'string') return literalIndexBinding(subscript, value);
   if (value === true || outerTsIndexParameter(subscript, name))
@@ -948,14 +949,30 @@ function literalIndexBinding(
   if (value) return { kind: 'literal', value };
 }
 
+/** TypeScript preserves the literal in -0 but widens a signed numeric
+ * identifier, including a const-asserted zero, to number. */
+function signedIndexType(node: SyntaxNode, subscript: SyntaxNode, evidence: BindingEvidence) {
+  const sign = node.childForFieldName('operator')?.text;
+  if (sign !== '+' && sign !== '-') return;
+  const key = unwrapLiteral(node.childForFieldName('argument'));
+  if (key?.type !== 'identifier') return;
+  const declared = indexOperandFromName(
+    subscript,
+    canonicalTypeScriptName(key.text),
+    evidence,
+    true,
+  );
+  let type: string | undefined;
+  if (!declared) type = tsDeclaredIndexValue(key, subscript, evidence, literalStringKey);
+  else if (declared.kind === 'literal') type = declared.value;
+  if (type === 'number' || type?.startsWith('n:')) return 'number';
+}
+
 function tsIndexOperand(
   subscript: SyntaxNode,
   evidence: BindingEvidence,
 ): IndexOperand | undefined {
-  let node = subscript.childForFieldName('index');
-  while (node?.type === 'parenthesized_expression') {
-    node = node.namedChildren.find((child) => child.type !== 'comment') ?? null;
-  }
+  const node = unwrapLiteral(subscript.childForFieldName('index'));
   if (!node) return;
   if (node.type === 'undefined') return { kind: 'literal', value: '<global>.undefined' };
   if (node.type === 'identifier') {
@@ -965,7 +982,10 @@ function tsIndexOperand(
     if (name === 'undefined') return { kind: 'literal', value: '<global>.undefined' };
   }
   const value =
-    literalIndexType(node) ?? tsDeclaredIndexValue(node, subscript, evidence, literalStringKey);
+    literalIndexType(node) ??
+    (node.type === 'unary_expression'
+      ? signedIndexType(node, subscript, evidence)
+      : tsDeclaredIndexValue(node, subscript, evidence, literalStringKey));
   return literalIndexBinding(subscript, value);
 }
 

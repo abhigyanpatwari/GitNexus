@@ -86,6 +86,7 @@ import {
   numericLiteralValue,
 } from '../typescript/identifiers.js';
 import {
+  documentationNode,
   jsDocArrayTypeCaptures,
   jsDocImportNames,
   jsDocTagText,
@@ -1079,18 +1080,6 @@ function captureJsDocCallCast(grouped: Record<string, Capture>, nodes: Record<st
 function precedingJsDoc(node: SyntaxNode): string | undefined {
   const comment = documentationNode(node);
   return comment && jsDocTagText(comment.text);
-}
-
-function documentationNode(node: SyntaxNode): SyntaxNode | undefined {
-  for (
-    let sibling = node.previousNamedSibling;
-    sibling?.type === 'comment';
-    sibling = sibling.previousNamedSibling
-  ) {
-    if (sibling.text.startsWith('/**')) return sibling;
-  }
-  // An exported declaration can also be documented before the export keyword.
-  return node.parent?.type === 'export_statement' ? documentationNode(node.parent) : undefined;
 }
 
 const JSDOC_THIS_TAG = /(?:^|[\s*])@this(?![$\p{ID_Continue}\p{Join_Control}-])/u;

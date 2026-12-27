@@ -2517,11 +2517,9 @@ function captureIndexedAssignment(
  *
  * For array patterns, record immutable slots alongside the positional bindings.
  *
- * Only fires when the RHS is a bare identifier — more complex RHS
- * shapes (call_expression, member_expression) resolve via the normal
- * type-alias + chain-follow paths on the RHS first, then the field
- * walk catches the destructured identifier on a second fixpoint pass.
- * Left as a follow-up optimization.
+ * Destructuring patterns require a bare identifier on the right. For a
+ * single binding such as `const item = items[0]`, record the indexed read
+ * separately so resolution can follow the selected element.
  */
 function synthesizeDestructuringBindings(
   root: SyntaxNode,

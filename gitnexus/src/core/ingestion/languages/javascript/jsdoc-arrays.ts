@@ -182,7 +182,20 @@ export function splitCommaList(list: string): string[] {
   });
 }
 
-function templateText(doc: SyntaxNode | null) {
+/** Template parameters and their uses share the same attached documentation. */
+export function documentationNode(node: SyntaxNode): SyntaxNode | undefined {
+  for (
+    let sibling = node.previousNamedSibling;
+    sibling?.type === 'comment';
+    sibling = sibling.previousNamedSibling
+  ) {
+    if (sibling.text.startsWith('/**')) return sibling;
+  }
+  // An exported declaration can also be documented before the export keyword.
+  return node.parent?.type === 'export_statement' ? documentationNode(node.parent) : undefined;
+}
+
+function templateText(doc: SyntaxNode | null | undefined) {
   if (doc?.type !== 'comment') return;
   const text = doc.text;
   if (text.startsWith('/**') && text.includes('@template'))
@@ -190,7 +203,7 @@ function templateText(doc: SyntaxNode | null) {
 }
 
 function hasTemplateParameter(node: SyntaxNode, typeNames: ReadonlySet<string>): boolean {
-  const text = templateText(node.previousNamedSibling);
+  const text = templateText(documentationNode(node));
   if (!text) return false;
   for (const [, params] of text.matchAll(TEMPLATE_PARAMETERS)) {
     if (splitCommaList(params).some((name) => typeNames.has(name))) return true;

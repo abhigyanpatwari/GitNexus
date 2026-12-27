@@ -254,6 +254,20 @@ export const resolveCommonJsMember: NonNullable<ScopeResolver['resolveExternalRe
   scopes,
 ) => installed.get(scopes)?.get(site);
 
+/** Keep the exact export selected for both immediate reads and closure calls. */
+export function recordCommonJsMember(
+  scopes: ScopeResolutionIndexes,
+  site: ReferenceSite,
+  def: SymbolDefinition,
+) {
+  let targets = installed.get(scopes);
+  if (!targets) {
+    targets = new WeakMap();
+    installed.set(scopes, targets);
+  }
+  targets.set(site, def);
+}
+
 /** A repeated direct assignment can produce a single graph node. Withhold it
  * when its declaration cannot be distinguished from another initializer. */
 function commonJsInitializers(file: ParsedFile) {
@@ -289,12 +303,7 @@ function uninitializedCommonJsCalls(file: ParsedFile, scopes: ScopeResolutionInd
         def = direct;
     }
     if (!def) return true;
-    let targets = installed.get(scopes);
-    if (!targets) {
-      targets = new WeakMap();
-      installed.set(scopes, targets);
-    }
-    targets.set(site, def);
+    recordCommonJsMember(scopes, site, def);
     return false;
   };
 }

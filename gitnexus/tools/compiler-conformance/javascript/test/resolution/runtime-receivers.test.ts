@@ -216,7 +216,8 @@ async function typed() { return new User(); }
 async function blocked() { const user = await typed(); user.hidden(); }
 /** @returns {Promise<models.User>} */
 async function legacy() { return new User(); }
-async function use() { const user = await legacy(); user.run(); }`,
+async function use() { const user = await legacy(); user.run(); }
+async function useDirect() { (await legacy()).hidden(); }`,
       'app.js': `import * as api from './api.js';
 import { User } from './impl.js';
 /** @returns {Promise<api.User>} */
@@ -237,6 +238,8 @@ export async function valid() { (await concrete()).hidden(); }`,
       'Function:client.js:legacy -> Class:impl.js:User',
       'Function:client.js:use -> Function:client.js:legacy',
       'Function:client.js:use -> Method:impl.js:User.run#0',
+      'Function:client.js:useDirect -> Function:client.js:legacy',
+      'Function:client.js:useDirect -> Method:impl.js:User.hidden#0',
       'Function:app.js:read -> Class:impl.js:User',
       'Function:app.js:concrete -> Class:impl.js:User',
       'Function:app.js:assigned -> Function:app.js:read',
@@ -246,6 +249,48 @@ export async function valid() { (await concrete()).hidden(); }`,
       'Function:app.js:invalid -> Function:app.js:read',
       'Function:app.js:valid -> Function:app.js:concrete',
       'Function:app.js:valid -> Method:impl.js:User.hidden#0',
+    ],
+  );
+});
+
+it('requires construction evidence for a JSDoc result with an unbound namespace', async () => {
+  await assertCachedCalls(
+    {
+      'impl.js': 'export class User { run() {} hidden() {} }',
+      'app.js': `import { User } from './impl.js';
+class Other { run() {} }
+/** @returns {Promise<models.User>} */
+async function legacy() { return new User(); }
+/** @returns {Promise<models.User>} */
+async function different() { return new Other(); }
+/** @returns {Promise<models.User>} */
+async function missing() { return undefined; }
+/** @returns {Promise<models.User>} */
+async function absent() { throw new Error(); }
+/** @returns {Promise<models.User>} */
+async function fabricated() { return { run() {} }; }
+export async function saved() { const user = await legacy(); user.run(); }
+export async function direct() { (await legacy()).hidden(); }
+export async function otherSaved() { const user = await different(); user.hidden(); }
+export async function otherDirect() { (await different()).hidden(); }
+export async function empty() { (await missing()).hidden(); }
+export async function thrown() { (await absent()).hidden(); }
+export async function literal() { (await fabricated()).hidden(); }
+export async function savedLiteral() { const user = await fabricated(); user.hidden(); }`,
+    },
+    [
+      'Function:app.js:legacy -> Class:impl.js:User',
+      'Function:app.js:different -> Class:app.js:Other',
+      'Function:app.js:saved -> Function:app.js:legacy',
+      'Function:app.js:saved -> Method:impl.js:User.run#0',
+      'Function:app.js:direct -> Function:app.js:legacy',
+      'Function:app.js:direct -> Method:impl.js:User.hidden#0',
+      'Function:app.js:otherSaved -> Function:app.js:different',
+      'Function:app.js:otherDirect -> Function:app.js:different',
+      'Function:app.js:empty -> Function:app.js:missing',
+      'Function:app.js:thrown -> Function:app.js:absent',
+      'Function:app.js:literal -> Function:app.js:fabricated',
+      'Function:app.js:savedLiteral -> Function:app.js:fabricated',
     ],
   );
 });

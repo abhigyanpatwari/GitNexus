@@ -16,6 +16,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { parseSourceSafe } from '../../../../src/core/tree-sitter/safe-parse.js';
 import { getTsParser } from '../../../../src/core/ingestion/languages/typescript/query.js';
+import { propertyToken } from '../../../../src/core/ingestion/languages/typescript/index-signatures.js';
 import { synthesizeTsLocalImports } from '../../../../src/core/ingestion/languages/typescript/local-loaders.js';
 import { isRegistrationHandle } from '../../../../src/core/ingestion/ts-js-hoc-utils.js';
 import { decodeReceiverChain } from '../../../../src/core/ingestion/utils/receiver-chain-codec.js';
@@ -1124,6 +1125,11 @@ describe('TypeScript index keys captured from module declarations', () => {
 
   it.each([
     ['slot', 'n:p:2'],
+    // A sign preserves a numeric literal but widens an identifier to number.
+    ['-2', 'n:' + propertyToken('-2')],
+    ['+2', 'n:p:2'],
+    ['-slot', 'number'],
+    ['+slot', 'number'],
     ['flag', 'boolean'],
     ['object', 'object'],
     ['list', 'object'],
@@ -1145,8 +1151,7 @@ describe('TypeScript index keys captured from module declarations', () => {
     },
   );
 
-  it('preserves a signed numeric constant and the binding that shadows a module value', () => {
-    expect(operand('return rows[-slot].save();')).toEqual(operand('return rows[-2].save();'));
+  it('preserves the binding that shadows a module value', () => {
     expect(operand('const other = 1; return (() => rows[flag].save())();')).toEqual({
       kind: 'literal',
       value: 'boolean',
