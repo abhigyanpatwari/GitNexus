@@ -301,10 +301,9 @@ export function createLexicalBindings(
     return owner?.scope ? bindingKey(owner.scope.id, name) : undefined;
   };
 
-  // Parameter defaults or computed keys give the body its own variable
-  // environment, which the ParsedFile collapses into one function scope. Most
-  // functions have neither, so a native type search finds the few that do and
-  // only their formals and bodies are walked.
+  // A default or computed key can read a name before a body variable
+  // shadows it. The body may have its own variable environment. Only
+  // walk the formals and bodies of functions with parameter expressions.
   const ambiguous = new Set<string>();
   for (const fn of rootNode.descendantsOfType(LEXICAL_FUNCTION_TYPE_LIST)) {
     const parameters = fn.childForFieldName('parameters') ?? fn.childForFieldName('parameter');
@@ -313,25 +312,30 @@ export function createLexicalBindings(
     while (functionScope && functionScope.kind !== 'Function')
       functionScope =
         functionScope.parent === null ? undefined : scopes.getScope(functionScope.parent);
+    if (!functionScope) continue;
     const parameterNames = new Set(patternBindingNames(parameters).map((name) => name.text));
-    const uses = new Set<string>();
     const formals = [parameters];
     while (formals.length > 0) {
       const node = formals.pop()!;
       if (node.type === 'comment' || node.type === 'ERROR' || TYPE_SUBTREES.has(node.type))
         continue;
       if (node.type === 'identifier' || node.type === 'shorthand_property_identifier') {
-        const id = bindingId(node);
-        if (id) uses.add(id);
+        // The default can use a global before the body declares a local
+        // of the same name. A parameter of a nested closure is independent.
+        const owner = ownership(node);
+        if (owner?.status === 'absent' || owner?.scope?.id === functionScope.id)
+          parameterNames.add(node.text);
       }
       for (const child of node.namedChildren) formals.push(child);
     }
-    for (const declaration of bodyDeclarations(fn.childForFieldName('body'))) {
-      // A var in a class static block, or a block-owned function declaration,
-      // does not share this function's collapsed variable environment.
-      if (ownership(declaration)?.scope?.id !== functionScope?.id) continue;
-      const id = bindingId(declaration);
-      if (id && (parameterNames.has(declaration.text) || uses.has(id))) ambiguous.add(id);
+    const body = fn.childForFieldName('body');
+    const bodyScope = body && scopeAt(body);
+    for (const declaration of bodyDeclarations(body)) {
+      // Ignore vars in static blocks and block-local functions below the body.
+      const id = ownership(declaration)?.scope?.id;
+      if (!id || (id !== functionScope.id && id !== bodyScope)) continue;
+      const name = declaration.text;
+      if (parameterNames.has(name)) ambiguous.add(bindingKey(id, name));
     }
   }
   ownersByTree.set(rootNode.tree, ownership);

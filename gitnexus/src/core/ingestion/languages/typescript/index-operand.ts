@@ -871,12 +871,19 @@ export function createTsIndexOperandClassifier(
   if (scriptLanguage === '') return;
   const evidence: BindingEvidence = { parameters: new Map(), bindings: new Map() };
   return (subscript, receiver) => {
-    const operand = tsIndexOperand(subscript, evidence);
+    const node = unwrapLiteral(subscript.childForFieldName('index'));
+    if (!node) return;
+    const operand = tsIndexOperand(subscript, node, evidence);
     if (operand?.kind !== 'literal') return operand;
     const { value } = operand;
     if (!numericOperand(value) && !/^(?:[ph]:|<enum>\.)/u.test(value)) return operand;
-    if (!guardedElement(subscript, receiver)) return operand;
-    return { kind: 'literal', value: optionalOperand(value) };
+    if (guardedElement(subscript, receiver))
+      return { kind: 'literal', value: optionalOperand(value) };
+    // The receiver chain can look up the parameter at the use site. A saved
+    // subscript needs its numeric domain when the binding is captured.
+    if (receiver && value === NUMBER_PARAMETER && node.type === 'identifier')
+      return { kind: 'binding', value: canonicalTypeScriptName(node.text) };
+    return operand;
   };
 }
 
@@ -947,10 +954,9 @@ function signedIndexType(node: SyntaxNode, subscript: SyntaxNode, evidence: Bind
 
 function tsIndexOperand(
   subscript: SyntaxNode,
+  node: SyntaxNode,
   evidence: BindingEvidence,
 ): IndexOperand | undefined {
-  const node = unwrapLiteral(subscript.childForFieldName('index'));
-  if (!node) return;
   if (node.type === 'undefined') return { kind: 'literal', value: '<global>.undefined' };
   if (node.type === 'identifier') {
     const name = canonicalTypeScriptName(node.text);
