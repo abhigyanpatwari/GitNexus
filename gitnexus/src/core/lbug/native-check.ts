@@ -674,6 +674,38 @@ export async function probeVectorExtensionLoad(
   return await probeExtensionLoad('vector', timeoutMs, resolveVendoredVectorPath());
 }
 
+/** LadybugDB's reply to a name-only LOAD when no copy was ever installed. */
+const NOT_INSTALLED_REASON = /not been installed/i;
+/**
+ * LadybugDB's wrapper when a present extension file fails to load (the same
+ * signal as LOAD_FAILURE_WRAPPER in extension-load-error.ts).
+ */
+const LOAD_FAILURE_REASON = /failed to load library/i;
+
+/**
+ * Choose which failed LOAD to report. The bundled-path LOAD runs first and the
+ * name-only LOAD is a fallback. When the bundled file was found but failed to
+ * load, and the fallback fails only because no installed copy exists, the
+ * fallback's "has not been installed" says nothing about the real cause (for
+ * example Windows error 126) and would send doctor to a download remedy, so
+ * keep the bundled error then (#4812). Otherwise report the last error, as
+ * before: a bundled file that is itself missing still reports "not installed".
+ */
+export const pickProbeFailureReason = (reasons: readonly string[]): string | undefined => {
+  const first = reasons[0];
+  const last = reasons[reasons.length - 1];
+  if (
+    reasons.length > 1 &&
+    first !== undefined &&
+    last !== undefined &&
+    LOAD_FAILURE_REASON.test(first) &&
+    NOT_INSTALLED_REASON.test(last)
+  ) {
+    return first;
+  }
+  return last;
+};
+
 /**
  * Shared LOAD probe. `extension` is a fixed internal literal, never user input.
  */
@@ -714,7 +746,7 @@ async function probeExtensionLoad(
       try {
         const conn = new lbug.Connection(db);
         try {
-          let lastReason: string | undefined;
+          const reasons: string[] = [];
           for (const sql of statements) {
             try {
               const result = await conn.query(sql);
@@ -722,10 +754,10 @@ async function probeExtensionLoad(
               return { loaded: true };
             } catch (err) {
               const message = err instanceof Error ? err.message : String(err);
-              lastReason = message.replace(/\s+/g, ' ').trim();
+              reasons.push(message.replace(/\s+/g, ' ').trim());
             }
           }
-          return { loaded: false, reason: lastReason };
+          return { loaded: false, reason: pickProbeFailureReason(reasons) };
         } finally {
           await conn.close().catch(() => {});
         }

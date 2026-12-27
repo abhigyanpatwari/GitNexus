@@ -25,9 +25,14 @@ import {
   getOsPageSize,
   isPageSizeAwareLadybug,
 } from '../core/lbug/lbug-config.js';
-import { diagnoseExtensionLoad, extractExtensionPath } from '../core/lbug/extension-load-error.js';
+import {
+  diagnoseExtensionLoad,
+  extractExtensionPath,
+  reportsMissingWindowsModule,
+} from '../core/lbug/extension-load-error.js';
 import { resolveFtsVersionPair } from '../core/lbug/vendored-extension-path.js';
 import {
+  appliesToHost,
   probeWindowsOpenSsl3,
   windowsDllSearchDirs,
   windowsOpenSslDoctorLine,
@@ -314,13 +319,17 @@ export const doctorCommand = async () => {
   console.log(t('doctor.capabilities'));
   console.log(`  ${label('doctor.labels.graphStore', 18)}${capabilities.graph}`);
   // Windows error 126 does not name the missing DLL. Check for the OpenSSL 3
-  // DLLs the extensions import and name what is missing (#4812). Printed at
-  // most once, under the first extension that needs it.
+  // DLLs the extensions import and name what is missing (#4812). Printed
+  // before the shared remedy, which leads with the VC++ runtime, and at most
+  // once, under the first extension that needs it.
   let openSslChecked = false;
-  const printOpenSslCheck = () => {
-    if (openSslChecked || process.platform !== 'win32') return;
+  const printOpenSslCheck = (reason: string) => {
+    if (openSslChecked || !appliesToHost()) return;
     openSslChecked = true;
-    const line = windowsOpenSslDoctorLine(probeWindowsOpenSsl3(windowsDllSearchDirs()));
+    const line = windowsOpenSslDoctorLine(
+      probeWindowsOpenSsl3(windowsDllSearchDirs()),
+      reportsMissingWindowsModule(reason),
+    );
     console.log(`  ${padDisplayEnd('', 18)}${line}`);
   };
   // Live LOAD probe, not the static platform capability — the static value
@@ -345,10 +354,10 @@ export const doctorCommand = async () => {
           extractExtensionPath(ftsProbe.reason),
           resolveFtsVersionPair(extractExtensionPath(ftsProbe.reason)),
         );
+    if (kind === 'missing_dependency') printOpenSslCheck(ftsProbe.reason);
     if (kind !== 'unknown') {
       console.log(`  ${padDisplayEnd('', 18)}${remedy}`);
     }
-    if (kind === 'missing_dependency') printOpenSslCheck();
   }
   // Live LOAD probe for VECTOR too (#2623). The static capability is just
   // `platform !== 'win32'`, so it printed "available" on the very machines
@@ -364,10 +373,10 @@ export const doctorCommand = async () => {
   if (!vectorProbe.loaded && vectorProbe.reason) {
     console.log(`  ${padDisplayEnd('', 18)}${vectorProbe.reason}`);
     const { kind, remedy } = diagnoseExtensionLoad(vectorProbe.reason, 'VECTOR');
+    if (kind === 'missing_dependency') printOpenSslCheck(vectorProbe.reason);
     if (kind !== 'unknown') {
       console.log(`  ${padDisplayEnd('', 18)}${remedy}`);
     }
-    if (kind === 'missing_dependency') printOpenSslCheck();
   }
   // Doctor has no repository target, so this probe can report only whether the
   // runtime can load VECTOR. It cannot claim that a repository has built the

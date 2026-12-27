@@ -73,26 +73,39 @@ describe('probeWindowsOpenSsl3', () => {
 
 describe('windowsOpenSslDoctorLine', () => {
   it('points at the Visual C++ runtime when OpenSSL 3 is present', () => {
-    const line = windowsOpenSslDoctorLine({ missing: [], otherMajors: [] });
+    const line = windowsOpenSslDoctorLine({ missing: [], otherMajors: [] }, true);
     expect(line).toContain('were found');
     expect(line).toContain('Visual C++ 2015-2022 Redistributable');
   });
 
+  it('only reports the found DLLs when the loader did not report a missing module', () => {
+    // e.g. "Access is denied" or "The specified procedure could not be found":
+    // no evidence that any library is missing, so no Visual C++ guess.
+    const line = windowsOpenSslDoctorLine({ missing: [], otherMajors: [] }, false);
+    expect(line).toBe('OpenSSL 3 check: libssl-3-x64.dll and libcrypto-3-x64.dll were found.');
+  });
+
   it('names the missing DLLs and says OpenSSL 4 does not work', () => {
-    const line = windowsOpenSslDoctorLine({
-      missing: ['libssl-3-x64.dll', 'libcrypto-3-x64.dll'],
-      otherMajors: [],
-    });
+    const line = windowsOpenSslDoctorLine(
+      {
+        missing: ['libssl-3-x64.dll', 'libcrypto-3-x64.dll'],
+        otherMajors: [],
+      },
+      true,
+    );
     expect(line).toContain('libssl-3-x64.dll and libcrypto-3-x64.dll not found');
     expect(line).toContain('Install OpenSSL 3.x (x64)');
     expect(line).toContain('OpenSSL 4.x does not provide these files');
   });
 
   it('names an installed OpenSSL 4 and where it was found', () => {
-    const line = windowsOpenSslDoctorLine({
-      missing: ['libssl-3-x64.dll'],
-      otherMajors: [{ dll: 'libssl-4-x64.dll', version: 'OpenSSL 4', dir: 'C:\\OpenSSL\\bin' }],
-    });
+    const line = windowsOpenSslDoctorLine(
+      {
+        missing: ['libssl-3-x64.dll'],
+        otherMajors: [{ dll: 'libssl-4-x64.dll', version: 'OpenSSL 4', dir: 'C:\\OpenSSL\\bin' }],
+      },
+      true,
+    );
     expect(line).toContain('Found libssl-4-x64.dll (OpenSSL 4) in C:\\OpenSSL\\bin');
   });
 });

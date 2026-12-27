@@ -98,6 +98,14 @@ const WINDOWS_MISSING_DEPENDENCY_SIGNATURES: readonly RegExp[] = [
   /找不到指定的模块/,
   /specified module could not be found/i,
 ];
+/**
+ * True when the loader error is Windows error 126, which names a missing
+ * module. Other Windows load failures (access denied, a missing procedure)
+ * also classify as `missing_dependency` but do not mean a file is absent.
+ */
+export const reportsMissingWindowsModule = (reason: string | undefined | null): boolean =>
+  matchesAny(reason ?? '', WINDOWS_MISSING_DEPENDENCY_SIGNATURES);
+
 const POSIX_MISSING_DEPENDENCY_SIGNATURES: readonly RegExp[] = [
   /cannot open shared object file/i, // Linux ld.so
   /image not found/i, // macOS dyld

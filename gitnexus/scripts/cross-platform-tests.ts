@@ -124,6 +124,7 @@ const PLATFORM_LOGIC = [
   // Windows OpenSSL 3 probe for doctor (#4812): injectable filesystem and
   // path.win32 throughout, so it asserts identically on every runner.
   'test/unit/windows-openssl-probe.test.ts',
+  'test/unit/doctor-openssl-check.test.ts',
   // Vendored-root symlink containment uses realpathSync + path.relative; a
   // prefix-only leak follows a Windows junction / POSIX symlink out of
   // vendor/. Ubuntu-only would leave that guard unverified on the OS matrix.

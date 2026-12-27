@@ -16,6 +16,10 @@
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 
+/** Whether doctor should run this probe. A function so tests can enable it on any host. */
+export const appliesToHost = (platform: NodeJS.Platform = process.platform): boolean =>
+  platform === 'win32';
+
 /** The DLLs the LadybugDB extensions import on Windows x64. */
 export const OPENSSL3_DLLS = ['libssl-3-x64.dll', 'libcrypto-3-x64.dll'] as const;
 
@@ -94,15 +98,22 @@ export function probeWindowsOpenSsl3(
 }
 
 /**
- * One doctor line describing the probe. When both OpenSSL 3 DLLs resolve, the
- * missing library is more likely the Visual C++ runtime, so the line says so.
+ * One doctor line describing the probe. When both OpenSSL 3 DLLs resolve, it
+ * reports only that, unless the loader said a module is missing (Windows error
+ * 126): then the missing library is more likely the Visual C++ runtime. Other
+ * failures, such as access denied or a missing procedure, are not evidence of
+ * a missing library, so the line does not name one.
  */
-export function windowsOpenSslDoctorLine(probe: WindowsOpenSslProbe): string {
+export function windowsOpenSslDoctorLine(
+  probe: WindowsOpenSslProbe,
+  loaderReportsMissingModule: boolean,
+): string {
   if (probe.missing.length === 0) {
-    return (
-      'OpenSSL 3 check: libssl-3-x64.dll and libcrypto-3-x64.dll were found, so the missing ' +
-      'library is more likely the Visual C++ 2015-2022 Redistributable (x64).'
-    );
+    const found = 'OpenSSL 3 check: libssl-3-x64.dll and libcrypto-3-x64.dll were found';
+    return loaderReportsMissingModule
+      ? `${found}, so the missing module is more likely the Visual C++ 2015-2022 ` +
+          'Redistributable (x64).'
+      : `${found}.`;
   }
   let line =
     `OpenSSL 3 check: ${probe.missing.join(' and ')} not found next to Node, in the Windows ` +

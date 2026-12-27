@@ -7,6 +7,7 @@ import {
   classifyExtensionLoadError,
   diagnoseExtensionLoad,
   extractExtensionPath,
+  reportsMissingWindowsModule,
   usesClassifiedLoadRemedy,
   type ExtensionLoadErrorKind,
 } from '../../src/core/lbug/extension-load-error.js';
@@ -418,4 +419,23 @@ describe('diagnoseExtensionLoad (structural, language-independent)', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+});
+
+describe('reportsMissingWindowsModule (#4812)', () => {
+  const wrap = (tail: string) =>
+    `IO exception: Failed to load library: C:\\gn\\libfts.lbug_extension which is needed by extension: fts. Error: ${tail}`;
+
+  it.each(['The specified module could not be found.', '找不到指定的模块。'])(
+    'recognizes Windows error 126: %s',
+    (tail) => {
+      expect(reportsMissingWindowsModule(wrap(tail))).toBe(true);
+    },
+  );
+
+  it.each(['Access is denied.', 'The specified procedure could not be found.', undefined])(
+    'does not treat other load failures as a missing module: %s',
+    (tail) => {
+      expect(reportsMissingWindowsModule(tail === undefined ? undefined : wrap(tail))).toBe(false);
+    },
+  );
 });
