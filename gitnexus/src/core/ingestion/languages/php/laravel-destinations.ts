@@ -174,6 +174,22 @@ interface FluentDispatchBindings {
   readonly onConnection: string | null;
 }
 
+function unwrapParentheses(node: SyntaxNode | null): SyntaxNode | null {
+  let cur = node;
+  while (cur !== null && cur.type === 'parenthesized_expression') {
+    cur = cur.namedChildren.find((c) => c !== null && c.type !== 'comment') ?? null;
+  }
+  return cur;
+}
+
+function parentSkippingParentheses(node: SyntaxNode): SyntaxNode | null {
+  let cur = node.parent;
+  while (cur !== null && cur.type === 'parenthesized_expression') {
+    cur = cur.parent;
+  }
+  return cur;
+}
+
 /**
  * Last effective `onQueue` / `onConnection` after the dispatch call; any
  * non-literal, variadic/unpacked, wrong-arity, or mismatched-named-argument call
@@ -183,13 +199,15 @@ function fluentBindingsFromChain(dispatchCall: SyntaxNode): FluentDispatchBindin
   let onQueue: string | null = null;
   let onConnection: string | null = null;
   let prev: SyntaxNode = dispatchCall;
-  let current: SyntaxNode | null = dispatchCall.parent;
+  let current: SyntaxNode | null = parentSkippingParentheses(dispatchCall);
   while (
     current !== null &&
     (current.type === 'member_call_expression' ||
       current.type === 'nullsafe_member_call_expression')
   ) {
-    const receiver = current.childForFieldName('object') ?? current.namedChildren[0];
+    const receiver = unwrapParentheses(
+      current.childForFieldName('object') ?? current.namedChildren[0] ?? null,
+    );
     if (receiver === null || receiver.id !== prev.id) break;
     const nameNode = current.childForFieldName('name');
     const methodLower = asciiLowerCase(nameNode?.text ?? '');
@@ -206,7 +224,7 @@ function fluentBindingsFromChain(dispatchCall: SyntaxNode): FluentDispatchBindin
       onConnection = lit;
     }
     prev = current;
-    current = current.parent;
+    current = parentSkippingParentheses(current);
   }
   return { ok: true, onQueue, onConnection };
 }

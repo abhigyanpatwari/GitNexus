@@ -1490,4 +1490,75 @@ class EventServiceProvider extends \\Illuminate\\Foundation\\Support\\Providers\
       ).sites,
     ).toHaveLength(0);
   });
+
+  it('walks transparent parentheses in fluent dispatch chains for sync overrides and queue renames', () => {
+    const queue = parseQueueConfigSource(`<?php
+return [
+  'default' => 'redis',
+  'connections' => [
+    'redis' => ['driver' => 'redis'],
+    'sync' => ['driver' => 'sync'],
+  ],
+];`);
+    const job = parsePhp(`
+namespace App\\Jobs;
+use Illuminate\\Bus\\Queueable;
+use Illuminate\\Contracts\\Queue\\ShouldQueue;
+use Illuminate\\Foundation\\Bus\\Dispatchable;
+class SendEmail implements ShouldQueue {
+  use Queueable, Dispatchable;
+  public function handle(): void {}
+}`);
+    const jobFacts = extractLaravelDestinationFacts(
+      job.rootNode,
+      'app/Jobs/SendEmail.php',
+      ctx(queue),
+    );
+
+    const syncOverride = parsePhp(`
+namespace App;
+use App\\Jobs\\SendEmail;
+class DispatchSyncParen {
+  public function run(): void {
+    (SendEmail::dispatch()->onQueue('Emails'))->onConnection('sync');
+    ((SendEmail::dispatch()->onQueue('Emails')))->onConnection('sync');
+  }
+}`);
+    const syncFacts = extractLaravelDestinationFacts(
+      syncOverride.rootNode,
+      'app/DispatchSyncParen.php',
+      ctx(queue),
+    );
+    expect(syncFacts.sites).toHaveLength(0);
+    expect(linkLaravelJobHandlers(syncFacts.sites, jobFacts.jobHandlers)).toHaveLength(0);
+
+    const queueRename = parsePhp(`
+namespace App;
+use App\\Jobs\\SendEmail;
+class DispatchRenameParen {
+  public function run(): void {
+    (SendEmail::dispatch()->onQueue('Emails'))->onQueue('Other');
+    ((SendEmail::dispatch()->onQueue('Emails')))->onQueue('NestedOther');
+    (SendEmail::dispatch())->onQueue('BaseParen');
+  }
+}`);
+    const renameFacts = extractLaravelDestinationFacts(
+      queueRename.rootNode,
+      'app/DispatchRenameParen.php',
+      ctx(queue),
+    );
+    expect(renameFacts.sites).toHaveLength(3);
+    expect(renameFacts.sites.map((s) => s.address)).toEqual(['Other', 'NestedOther', 'BaseParen']);
+    const linked = linkLaravelJobHandlers(renameFacts.sites, jobFacts.jobHandlers);
+    expect(linked.filter((s) => s.role === 'producer').map((s) => s.address)).toEqual([
+      'Other',
+      'NestedOther',
+      'BaseParen',
+    ]);
+    expect(linked.filter((s) => s.role === 'consumer').map((s) => s.address)).toEqual([
+      'Other',
+      'NestedOther',
+      'BaseParen',
+    ]);
+  });
 });
