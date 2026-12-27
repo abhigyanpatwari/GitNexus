@@ -168,6 +168,66 @@ return [
     ]);
   });
 
+  it('carries per-provider competing bindings into uncertainAbstracts for app-level merge', () => {
+    const providerA = `<?php namespace App\\Providers;
+use Illuminate\\Support\\ServiceProvider;
+class ProviderA extends ServiceProvider {
+  public function register(): void {
+    $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Audit::class);
+  }
+}`;
+    const providerB = `<?php namespace App\\Providers;
+use Illuminate\\Support\\ServiceProvider;
+class ProviderB extends ServiceProvider {
+  public function register(): void {
+    $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Debug::class);
+    $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Trace::class);
+  }
+}`;
+    const extractionA = extractLaravelBindingsFromSource(
+      providerA,
+      'a.php',
+      parse,
+      'App.Providers.ProviderA',
+    );
+    const extractionB = extractLaravelBindingsFromSource(
+      providerB,
+      'b.php',
+      parse,
+      'App.Providers.ProviderB',
+    );
+    expect(extractionB.bindings).toEqual([]);
+    expect(extractionB.uncertainAbstracts.has('app.contracts.logger')).toBe(true);
+    expect(finalizeLaravelBindingsAcrossProviders([extractionA, extractionB])).toEqual([]);
+  });
+
+  it('skips conditional or dynamic provider entries in bootstrap/providers.php and config/app.php', () => {
+    expect(
+      parseRegisteredProvidersFromTree(
+        parse('<?php return [false ? App\\Bad::class : App\\Good::class];'),
+        'bootstrap/providers.php',
+      ),
+    ).toEqual([]);
+
+    expect(
+      parseRegisteredProvidersFromTree(
+        parse('<?php return [App\\Active::class, false ? App\\Bad::class : App\\Good::class];'),
+        'bootstrap/providers.php',
+      ),
+    ).toEqual(['App.Active']);
+
+    const config = `<?php
+return [
+  'providers' => [
+    App\\Active::class,
+    $cond ? App\\Bad::class : App\\Good::class,
+  ],
+];`;
+    expect(parseRegisteredProvidersFromTree(parse(config), 'config/app.php')).toEqual([
+      'App.Active',
+    ]);
+  });
+
   it('ignores decoy register methods and conditional bindings', () => {
     const source = `<?php namespace App\\Providers;
 class Decoy {

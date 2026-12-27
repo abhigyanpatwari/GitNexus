@@ -138,7 +138,7 @@ function abstractBindingKeyFromFqn(fqn: string): string {
 
 function withoutCompetingAbstracts(
   bindings: LaravelStaticBinding[],
-  uncertainAbstracts: ReadonlySet<string> = new Set(),
+  uncertainAbstracts: Set<string> = new Set(),
 ): LaravelStaticBinding[] {
   const byAbstract = new Map<string, LaravelStaticBinding[]>();
   for (const binding of bindings) {
@@ -147,11 +147,12 @@ function withoutCompetingAbstracts(
     list.push(binding);
     byAbstract.set(key, list);
   }
-  return bindings.filter((binding) => {
-    const key = abstractBindingKeyFromFqn(binding.abstractFqn);
-    if (uncertainAbstracts.has(key)) return false;
-    return byAbstract.get(key)!.length === 1;
-  });
+  for (const [key, list] of byAbstract) {
+    if (list.length > 1) uncertainAbstracts.add(key);
+  }
+  return bindings.filter(
+    (binding) => !uncertainAbstracts.has(abstractBindingKeyFromFqn(binding.abstractFqn)),
+  );
 }
 
 export interface LaravelProviderBindingExtraction {
@@ -470,24 +471,23 @@ function collectRegisterBindings(
   };
 }
 
-/** Extract `Foo::class` provider entries from a PHP array literal. */
+/** Extract unconditional `Foo::class` provider entries from a PHP array literal. */
 export function extractClassConstantFqns(arrayNode: SyntaxNode, context: PhpNameContext): string[] {
+  if (arrayNode.type !== 'array_creation_expression') return [];
   const fqns: string[] = [];
-  const stack: SyntaxNode[] = [arrayNode];
-  while (stack.length > 0) {
-    const node = stack.pop()!;
-    if (node.type === 'class_constant_access_expression') {
-      const raw = classConstantReferenceText(node);
-      if (raw !== null) {
-        const resolved = resolveType(raw, {
-          namespace: phpNamespaceOf(node),
-          imports: context.imports,
-        });
-        if (resolved !== null) fqns.push(resolved);
-      }
-      continue;
-    }
-    for (const child of node.namedChildren) stack.push(child);
+  for (const elem of arrayNode.namedChildren) {
+    if (elem.type !== 'array_element_initializer') continue;
+    const parts = elem.namedChildren.filter((child) => child.type !== 'comment');
+    if (parts.length === 0 || parts.length > 2) continue;
+    const value = parts[parts.length - 1]!;
+    if (value.type !== 'class_constant_access_expression') continue;
+    const raw = classConstantReferenceText(value);
+    if (raw === null) continue;
+    const resolved = resolveType(raw, {
+      namespace: phpNamespaceOf(value),
+      imports: context.imports,
+    });
+    if (resolved !== null) fqns.push(resolved);
   }
   return fqns;
 }
