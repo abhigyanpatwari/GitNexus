@@ -273,3 +273,212 @@ class C {
     expect(resolvePhpOrmQueries([models, caller!], ROOT)).toHaveLength(0);
   });
 });
+
+describe('trait overrides and global DB facade table overrides', () => {
+  const ROOT = { allPaths: ['composer.json'] as const };
+
+  it('suppresses conventional table when a used trait overrides getTable()', () => {
+    const trait = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Traits;
+trait TenantTable {
+  public function getTable() { return 'tenant_users'; }
+}
+`),
+      'app/Traits/TenantTable.php',
+    )!;
+    const model = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Models;
+use App\\Traits\\TenantTable;
+use Illuminate\\Database\\Eloquent\\Model;
+class User extends Model {
+  use TenantTable;
+}
+`),
+      'app/Models/User.php',
+    )!;
+    const caller = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Http;
+use App\\Models\\User;
+class C { function x() { User::find(1); } }
+`),
+      'app/Http/C.php',
+    )!;
+    expect(resolvePhpOrmQueries([trait, model, caller], ROOT)).toHaveLength(0);
+  });
+
+  it('suppresses queries when a trait overrides getConnectionName() or find() or aliases getTable', () => {
+    const traits = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Traits;
+trait TenantConn { public function getConnectionName() { return 'tenant'; } }
+trait CustomFinder { public static function find($id) { return null; } }
+trait HelperTrait { public function customTable() { return 'x'; } }
+`),
+      'app/Traits/ModelTraits.php',
+    )!;
+    const models = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Models;
+use App\\Traits\\TenantConn;
+use App\\Traits\\CustomFinder;
+use App\\Traits\\HelperTrait;
+use Illuminate\\Database\\Eloquent\\Model;
+class ConnUser extends Model { use TenantConn; }
+class FinderUser extends Model { use CustomFinder; }
+class AliasUser extends Model {
+  use HelperTrait { customTable as getTable; }
+}
+`),
+      'app/Models/Users.php',
+    )!;
+    const caller = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Http;
+use App\\Models\\ConnUser;
+use App\\Models\\FinderUser;
+use App\\Models\\AliasUser;
+class C {
+  function x() {
+    ConnUser::find(1);
+    FinderUser::find(1);
+    AliasUser::find(1);
+  }
+}
+`),
+      'app/Http/C.php',
+    )!;
+    expect(resolvePhpOrmQueries([traits, models, caller], ROOT)).toHaveLength(0);
+  });
+
+  it('uses literal $table from a trait and keeps external traits like HasFactory working', () => {
+    const trait = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Traits;
+trait ExplicitTable {
+  protected $table = 'tenant_users';
+}
+`),
+      'app/Traits/ExplicitTable.php',
+    )!;
+    const models = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Models;
+use App\\Traits\\ExplicitTable;
+use Illuminate\\Database\\Eloquent\\Factories\\HasFactory;
+use Illuminate\\Database\\Eloquent\\Model;
+class TenantUser extends Model {
+  use ExplicitTable;
+}
+class StandardUser extends Model {
+  use HasFactory;
+}
+`),
+      'app/Models/Models.php',
+    )!;
+    const caller = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Http;
+use App\\Models\\TenantUser;
+use App\\Models\\StandardUser;
+class C {
+  function x() {
+    TenantUser::find(1);
+    StandardUser::find(1);
+  }
+}
+`),
+      'app/Http/C.php',
+    )!;
+    const resolved = resolvePhpOrmQueries([trait, models, caller], ROOT);
+    expect(resolved.map((r) => r.model)).toEqual(['tenant_users', 'standard_users']);
+  });
+
+  it('blocks model when a used trait is ambiguous', () => {
+    const t1 = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Traits;
+trait DupTrait { public function getTable() { return 'a'; } }
+`),
+      'app/Traits/A.php',
+    )!;
+    const t2 = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Traits;
+trait DupTrait { public function getTable() { return 'b'; } }
+`),
+      'app/Traits/B.php',
+    )!;
+    const model = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Models;
+use App\\Traits\\DupTrait;
+use Illuminate\\Database\\Eloquent\\Model;
+class User extends Model { use DupTrait; }
+`),
+      'app/Models/User.php',
+    )!;
+    const caller = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Http;
+use App\\Models\\User;
+class C { function x() { User::find(1); } }
+`),
+      'app/Http/C.php',
+    )!;
+    expect(resolvePhpOrmQueries([t1, t2, model, caller], ROOT)).toHaveLength(0);
+  });
+
+  it('suppresses global DB::table when global DB extends Illuminate DB facade and overrides table()', () => {
+    const globalDb = extractPhpOrmFileFacts(
+      parse(`<?php
+class DB extends \\Illuminate\\Support\\Facades\\DB {
+  public static function table($name) { return $name; }
+}
+`),
+      'app/Support/DB.php',
+    )!;
+    const globalCaller = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Http;
+DB::table('events');
+\\DB::table('events');
+`),
+      'app/Http/Controller.php',
+    )!;
+    const facadeCaller = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Http;
+use Illuminate\\Support\\Facades\\DB;
+DB::table('facade_events');
+`),
+      'app/Http/FacadeController.php',
+    )!;
+    const resolved = resolvePhpOrmQueries([globalDb, globalCaller, facadeCaller], ROOT);
+    expect(resolved.map((r) => ({ file: r.filePath, model: r.model }))).toEqual([
+      { file: 'app/Http/FacadeController.php', model: 'facade_events' },
+    ]);
+  });
+
+  it('still resolves global DB::table when global DB extends Illuminate DB facade without overriding table()', () => {
+    const globalDb = extractPhpOrmFileFacts(
+      parse(`<?php
+class DB extends \\Illuminate\\Support\\Facades\\DB {
+  public static function customHelper() { return true; }
+}
+`),
+      'app/Support/DB.php',
+    )!;
+    const caller = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Http;
+\\DB::table('events');
+`),
+      'app/Http/Controller.php',
+    )!;
+    const resolved = resolvePhpOrmQueries([globalDb, caller], ROOT);
+    expect(resolved.map((r) => r.model)).toEqual(['events']);
+  });
+});

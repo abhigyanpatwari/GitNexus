@@ -557,6 +557,10 @@ export interface ExtractedOrmClassRecord {
   lineNumber: number;
   /** Declared `getTable` / static query methods on this class (blocks static edges). */
   methodOverrides?: readonly string[];
+  /** True when extracted from a PHP `trait_declaration` rather than a class. */
+  isTrait?: boolean;
+  /** Direct `use TraitName;` FQCNs declared in the class or trait body. */
+  useTraitFqns?: readonly string[];
 }
 
 export interface ExtractedOrmQuerySite {

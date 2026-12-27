@@ -105,21 +105,52 @@ const OVERRIDE_CANON: Record<string, string> = {
   where: 'where',
   find: 'find',
   create: 'create',
+  table: 'table',
 };
 
 const canonicalOverrideName = (method: string): string | null =>
   OVERRIDE_CANON[method.toLowerCase()] ?? null;
 
+const TRAIT_REF_NODE_TYPES = new Set(['name', 'qualified_name', 'relative_name']);
+
 const classMethodOverrides = (classNode: SyntaxNode): ReadonlySet<string> => {
   const names = new Set<string>();
   for (const child of classBodyMembers(classNode)) {
-    if (child.type !== 'method_declaration') continue;
-    const raw = child.childForFieldName('name')?.text;
-    if (!raw) continue;
-    const canon = canonicalOverrideName(raw);
-    if (canon) names.add(canon);
+    if (child.type === 'method_declaration') {
+      const raw = child.childForFieldName('name')?.text;
+      if (!raw) continue;
+      const canon = canonicalOverrideName(raw);
+      if (canon) names.add(canon);
+      continue;
+    }
+    if (child.type !== 'use_declaration') continue;
+    for (const list of child.namedChildren) {
+      if (list.type !== 'use_list') continue;
+      for (const clause of list.namedChildren) {
+        if (clause.type !== 'use_as_clause') continue;
+        const nameNodes = clause.namedChildren.filter((c) => c.type === 'name');
+        if (nameNodes.length < 2) continue;
+        const alias = nameNodes[nameNodes.length - 1]?.text;
+        if (!alias) continue;
+        const canon = canonicalOverrideName(alias);
+        if (canon) names.add(canon);
+      }
+    }
   }
   return names;
+};
+
+const classUseTraitFqns = (classNode: SyntaxNode, scope: NamespaceScope): string[] => {
+  const traits = new Set<string>();
+  for (const child of classBodyMembers(classNode)) {
+    if (child.type !== 'use_declaration') continue;
+    for (const member of child.namedChildren) {
+      if (!TRAIT_REF_NODE_TYPES.has(member.type)) continue;
+      const fqn = resolvePhpClassRef(member, scope);
+      if (fqn) traits.add(fqn);
+    }
+  }
+  return [...traits];
 };
 
 const staticInitializerEvidence = (
@@ -239,7 +270,10 @@ class PerAppModelResolver {
 
   private seedEloquent(): void {
     const parents = new Map<string, string | null>();
-    for (const rec of this.byFqn.values()) parents.set(rec.qualifiedClassName, rec.extendsFqn);
+    for (const rec of this.byFqn.values()) {
+      if (rec.isTrait) continue;
+      parents.set(rec.qualifiedClassName, rec.extendsFqn);
+    }
     const closed = new Set<string>([...ELOQUENT_ROOTS]);
     let changed = true;
     while (changed) {
@@ -254,6 +288,88 @@ class PerAppModelResolver {
     }
     for (const root of ELOQUENT_ROOTS) closed.delete(root);
     for (const fqn of closed) if (!this.ambiguous.has(fqn)) this.eloquent.add(fqn);
+  }
+
+  private collectTransitiveTraits(seedFqns: readonly string[] | undefined): {
+    blocked: boolean;
+    traits: ClassRecord[];
+  } {
+    if (!seedFqns || seedFqns.length === 0) return { blocked: false, traits: [] };
+    const visited = new Set<string>();
+    const queue: Array<{ fqn: string; depth: number }> = seedFqns.map((fqn) => ({ fqn, depth: 0 }));
+    const traits: ClassRecord[] = [];
+    while (queue.length > 0) {
+      const { fqn, depth } = queue.shift()!;
+      if (visited.has(fqn)) continue;
+      visited.add(fqn);
+      if (depth >= INHERITANCE_WALK_LIMIT) return { blocked: true, traits: [] };
+      if (this.ambiguous.has(fqn)) return { blocked: true, traits: [] };
+      const rec = this.byFqn.get(fqn);
+      if (!rec) continue;
+      traits.push(rec);
+      for (const nested of rec.useTraitFqns ?? []) {
+        if (!visited.has(nested)) queue.push({ fqn: nested, depth: depth + 1 });
+      }
+    }
+    return { blocked: false, traits };
+  }
+
+  private traitTableState(seedFqns: readonly string[] | undefined): TableState | null {
+    const { blocked, traits } = this.collectTransitiveTraits(seedFqns);
+    if (blocked) return { kind: 'blocked' };
+    let resolved: TableState | null = null;
+    for (const trec of traits) {
+      let candidate: TableState | null = null;
+      switch (trec.tableEvidence) {
+        case 'absent':
+          break;
+        case 'literal':
+          candidate =
+            trec.tableLiteral !== null
+              ? { kind: 'literal', value: trec.tableLiteral }
+              : { kind: 'blocked' };
+          break;
+        case 'null_literal':
+          candidate = { kind: 'default' };
+          break;
+        case 'unknown':
+        case 'invalid':
+          return { kind: 'unknown' };
+        default:
+          return { kind: 'blocked' };
+      }
+      if (!candidate) continue;
+      if (candidate.kind === 'blocked') return candidate;
+      if (!resolved) {
+        resolved = candidate;
+      } else if (
+        resolved.kind !== candidate.kind ||
+        (resolved.kind === 'literal' &&
+          candidate.kind === 'literal' &&
+          resolved.value !== candidate.value)
+      ) {
+        return { kind: 'blocked' };
+      }
+    }
+    return resolved;
+  }
+
+  private traitsBlockConnection(seedFqns: readonly string[] | undefined): boolean {
+    const { blocked, traits } = this.collectTransitiveTraits(seedFqns);
+    if (blocked) return true;
+    for (const trec of traits) {
+      switch (trec.connectionEvidence) {
+        case 'literal':
+          if (trec.connectionLiteral !== null && trec.connectionLiteral !== '') return true;
+          break;
+        case 'invalid':
+        case 'unknown':
+          return true;
+        default:
+          break;
+      }
+    }
+    return false;
   }
 
   private tableStateFor(fqn: string): TableState {
@@ -290,9 +406,11 @@ class PerAppModelResolver {
       case 'invalid':
         state = { kind: 'unknown' };
         break;
-      case 'absent':
-        state = this.inheritTableState(rec.extendsFqn);
+      case 'absent': {
+        const fromTraits = this.traitTableState(rec.useTraitFqns);
+        state = fromTraits ?? this.inheritTableState(rec.extendsFqn);
         break;
+      }
       default:
         state = { kind: 'blocked' };
     }
@@ -319,10 +437,13 @@ class PerAppModelResolver {
         case 'unknown':
         case 'invalid':
           return { kind: 'blocked' };
-        case 'absent':
+        case 'absent': {
+          const fromTraits = this.traitTableState(prec.useTraitFqns);
+          if (fromTraits) return fromTraits;
           cur = prec.extendsFqn;
           depth++;
           continue;
+        }
         default:
           return { kind: 'blocked' };
       }
@@ -371,6 +492,11 @@ class PerAppModelResolver {
           cur = null;
           break;
         case 'absent':
+          if (this.traitsBlockConnection(crec.useTraitFqns)) {
+            blocked = true;
+            cur = null;
+            break;
+          }
           cur = crec.extendsFqn;
           depth++;
           break;
@@ -386,16 +512,25 @@ class PerAppModelResolver {
   private chainDeclaresOverride(fqn: string, method: string): boolean {
     const canon = canonicalOverrideName(method);
     if (!canon) return false;
-    let depth = 0;
-    let cur: string | null = fqn;
-    while (cur && depth < INHERITANCE_WALK_LIMIT) {
+    const visited = new Set<string>();
+    const queue: Array<{ fqn: string; depth: number }> = [{ fqn, depth: 0 }];
+    while (queue.length > 0) {
+      const { fqn: cur, depth } = queue.shift()!;
+      if (visited.has(cur)) continue;
+      visited.add(cur);
+      if (depth >= INHERITANCE_WALK_LIMIT) return true;
+      if (this.ambiguous.has(cur)) return true;
       const rec = this.byFqn.get(cur);
-      if (rec?.methodOverrides?.includes(canon)) return true;
-      if (!rec?.extendsFqn) break;
-      cur = rec.extendsFqn;
-      depth++;
+      if (!rec) continue;
+      if (rec.methodOverrides?.includes(canon)) return true;
+      for (const traitFqn of rec.useTraitFqns ?? []) {
+        if (!visited.has(traitFqn)) queue.push({ fqn: traitFqn, depth: depth + 1 });
+      }
+      if (rec.extendsFqn && !visited.has(rec.extendsFqn)) {
+        queue.push({ fqn: rec.extendsFqn, depth: depth + 1 });
+      }
     }
-    return depth >= INHERITANCE_WALK_LIMIT;
+    return false;
   }
 
   hasMethodOverride(fqn: string, method: string): boolean {
@@ -403,11 +538,23 @@ class PerAppModelResolver {
   }
 
   isLaravelDbFacade(fqn: string): boolean {
-    if (fqn === LARAVEL_DB_FACADE) return true;
+    if (fqn === LARAVEL_DB_FACADE) {
+      return !this.ambiguous.has(fqn) && !this.chainDeclaresOverride(fqn, 'table');
+    }
     if (fqn !== 'db') return false;
     if (this.ambiguous.has('db')) return false;
+    if (this.chainDeclaresOverride('db', 'table')) return false;
     const rec = this.byFqn.get('db');
-    return !rec || rec.extendsFqn === LARAVEL_DB_FACADE;
+    if (!rec) return true;
+    let cur: string | null = rec.extendsFqn;
+    let depth = 0;
+    while (cur && depth < INHERITANCE_WALK_LIMIT) {
+      if (cur === LARAVEL_DB_FACADE) return true;
+      if (this.ambiguous.has(cur)) return false;
+      cur = this.byFqn.get(cur)?.extendsFqn ?? null;
+      depth++;
+    }
+    return false;
   }
 
   resolveTable(fqn: string): ModelResolve {
@@ -436,12 +583,17 @@ class PerAppModelResolver {
 
 const extractClassRecords = (tree: Parser.Tree, filePath: string, scopes: NamespaceScope[]) => {
   const records: ClassRecord[] = [];
-  for (const classNode of tree.rootNode.descendantsOfType(['class_declaration'])) {
+  for (const classNode of tree.rootNode.descendantsOfType([
+    'class_declaration',
+    'trait_declaration',
+  ])) {
     const short = classNode.childForFieldName('name')?.text;
     if (!short) continue;
-    const baseNode = classBaseNameNode(classNode);
+    const isTrait = classNode.type === 'trait_declaration';
+    const baseNode = isTrait ? null : classBaseNameNode(classNode);
     const scope = scopeAt(scopes, classNode);
     const methodOverrides = classMethodOverrides(classNode);
+    const useTraitFqns = classUseTraitFqns(classNode, scope);
     let table = staticPropertyValue(classNode, 'table');
     if (methodOverrides.has('getTable')) table = { evidence: 'invalid', literal: null };
     const connection = staticPropertyValue(classNode, 'connection', true);
@@ -456,6 +608,8 @@ const extractClassRecords = (tree: Parser.Tree, filePath: string, scopes: Namesp
       connectionLiteral: connection.literal,
       lineNumber: classNode.startPosition.row,
       methodOverrides: [...methodOverrides],
+      ...(isTrait ? { isTrait: true } : {}),
+      ...(useTraitFqns.length > 0 ? { useTraitFqns } : {}),
     });
   }
   return records;
