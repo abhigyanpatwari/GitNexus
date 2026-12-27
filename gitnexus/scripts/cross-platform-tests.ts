@@ -408,6 +408,9 @@ const SPAWN_CLI = [
   // nocasematch semantics; bash availability/behavior differs on Windows and
   // macOS runners, so the suite must cover it beyond the Ubuntu full run.
   'test/unit/publish-rc-guard.test.ts',
+  // Spawns tsc and compares the paths it prints with the import scanner's, so
+  // drive letters, separators and temp-dir forms must hold on every runner.
+  'test/unit/import-layer-boundaries.test.ts',
 ];
 
 // Worker threads tests — exercise real worker_threads which have
@@ -445,6 +448,7 @@ const NATIVE_ADDON_SMOKE = [
 const FILESYSTEM = [
   // The deletion-guard cases in this file require real Windows path semantics.
   'test/unit/canonicalize-path-long-path-prefix.test.ts',
+  'test/unit/vector-generation.test.ts',
   'test/unit/storage-resolver.test.ts',
   // The denied-directory case uses icacls and runs only on Windows.
   'test/unit/storage-writable-preflight-os.test.ts',
