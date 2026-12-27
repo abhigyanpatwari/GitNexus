@@ -1,5 +1,11 @@
 [
   {
+    "project": "cpp-namespace-alias-calls",
+    "families": ["process", "pick", "work", "run", "trace", "convert"],
+    "sites": 26,
+    "edges": 26
+  },
+  {
     "project": "cpp-redeclarations",
     "families": ["value", "pointer", "pick", "route", "work", "external", "match"],
     "sites": 15,

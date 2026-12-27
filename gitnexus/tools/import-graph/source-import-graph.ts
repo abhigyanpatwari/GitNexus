@@ -8,9 +8,8 @@
  * call chains. An import() in a top-level await operand counts as static.
  * Package aliases, workers and child-process entry points are outside the graph.
  *
- * eslint-rules/import-graph.ts loads this file and the baseline, so lint and
- * Vitest share one scanner. eslint-rules/import-rule-report.ts places reports
- * and must classify load timing the same way.
+ * ESLint reuses the same import sites, resolution and layer traversal. It can
+ * relink saved imports against an unsaved file without parsing the tree again.
  */
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -20,8 +19,9 @@ import { findImportCycles } from '../../src/core/graph/import-cycles.js';
 import { compareCodeUnits } from '../../src/lib/utils.js';
 import {
   collectDescendants,
+  nodeEnd,
+  nodeStart,
   parseTypeScript,
-  staticMemberName,
   staticStringValue,
   type AstNode,
 } from '../parse-typescript-source.js';
@@ -42,8 +42,8 @@ export const COMPUTED_IMPORT = '<computed import()>';
 export const COMPUTED_REQUIRE = '<computed require()>';
 
 interface RawImport {
-  /** Undefined for a computed target. */
-  specifier: string | undefined;
+  /** Node to evaluate and underline. A call may have no argument. */
+  specifier: t.Node | undefined;
   kind: ImportKind;
   /** Override the file's mode for require() and import(). */
   commonJs?: boolean;
@@ -66,7 +66,6 @@ const TS_SUFFIXES_BY_JS_EXTENSION: Record<string, readonly string[]> = {
 };
 /** What CommonJS resolution tries for a path with no JS extension: files, then a directory. */
 const COMMONJS_FILE_SUFFIXES = ['.ts', '.tsx', '.d.ts'];
-const COMMONJS_INDEX_SUFFIXES = ['/index.ts', '/index.tsx', '/index.d.ts'];
 /** A file whose imports TypeScript resolves by CommonJS rules (the package is `type: module`). */
 const isCommonJsFile = (file: string): boolean => file.endsWith('.cts');
 
@@ -97,18 +96,100 @@ export function listSourceFiles(root: string): string[] {
 const isCall = (node: t.Node | null | undefined) =>
   t.isCallExpression(node) || t.isOptionalCallExpression(node);
 
+const isNodeModule = (name?: string) => name === 'module' || name === 'node:module';
+
+function loadsNodeModule(node: t.Node | null | undefined): boolean {
+  if (t.isTSExternalModuleReference(node)) return isNodeModule(node.expression.value);
+  if (t.isAwaitExpression(node) && t.isImportExpression(node.argument)) {
+    return isNodeModule(staticStringValue(node.argument.source));
+  }
+  return (
+    isCall(node) &&
+    t.isIdentifier(node.callee, { name: 'require' }) &&
+    isNodeModule(staticStringValue(node.arguments[0]))
+  );
+}
+
+type ModuleBinding = 'module' | 'createRequire';
+
+function nodeModuleImport(key: t.Node, computed = false): ModuleBinding | undefined {
+  const name = !computed && t.isIdentifier(key) ? key.name : staticStringValue(key);
+  if (name === 'createRequire') return name;
+  if (name === 'Module' || name === 'default') return 'module';
+}
+
+/** Only follow a member such as `m.createRequire` when `m` is the Node module. */
+function moduleReference(
+  node: t.Node | null | undefined,
+  bindings: ReadonlyMap<string, ModuleBinding>,
+): ModuleBinding | undefined {
+  if (t.isIdentifier(node)) return bindings.get(node.name);
+  if (loadsNodeModule(node)) return 'module';
+  if (t.isTSAsExpression(node) || t.isTSNonNullExpression(node) || t.isTSTypeAssertion(node)) {
+    return moduleReference(node.expression, bindings);
+  }
+  if (t.isMemberExpression(node) || t.isOptionalMemberExpression(node)) {
+    const binding = nodeModuleImport(node.property, node.computed);
+    if (binding && moduleReference(node.object, bindings) === 'module') return binding;
+  }
+}
+
+function recordModuleImport(node: t.ImportDeclaration, bindings: Map<string, ModuleBinding>) {
+  if (!isNodeModule(node.source.value) || node.importKind === 'type') return;
+  for (const specifier of node.specifiers) {
+    if (t.isImportSpecifier(specifier, { importKind: 'type' })) continue;
+    const binding = t.isImportSpecifier(specifier)
+      ? nodeModuleImport(specifier.imported)
+      : 'module';
+    if (binding) bindings.set(specifier.local.name, binding);
+  }
+}
+
+function recordModuleVariable(node: t.VariableDeclarator, bindings: Map<string, ModuleBinding>) {
+  const { id, init } = node;
+  const binding = moduleReference(init, bindings);
+  if (t.isIdentifier(id)) {
+    if (binding) bindings.set(id.name, binding);
+    return;
+  }
+  if (!t.isObjectPattern(id) || binding !== 'module') return;
+  for (const prop of id.properties) {
+    if (!t.isObjectProperty(prop) || !t.isIdentifier(prop.value)) continue;
+    const member = nodeModuleImport(prop.key, prop.computed);
+    if (member) bindings.set(prop.value.name, member);
+  }
+}
+
+/** Resolve the factory and its receiver before looking for calls, even above the import. */
+function nodeModuleBindings(nodes: readonly AstNode[]) {
+  // Keep the conventional bare names unless an explicit declaration overrides them.
+  const bindings = new Map<string, ModuleBinding>([
+    ['createRequire', 'createRequire'],
+    ['module', 'module'],
+  ]);
+  for (const node of nodes) {
+    if (!t.isProgram(node.parent)) continue;
+    for (const name of Object.keys(t.getOuterBindingIdentifiers(node))) bindings.delete(name);
+    if (t.isImportDeclaration(node)) recordModuleImport(node, bindings);
+    if (
+      t.isTSImportEqualsDeclaration(node) &&
+      node.importKind !== 'type' &&
+      loadsNodeModule(node.moduleReference)
+    ) {
+      bindings.set(node.id.name, 'module');
+    }
+  }
+  for (const node of nodes) {
+    if (t.isVariableDeclarator(node)) recordModuleVariable(node, bindings);
+  }
+  return bindings;
+}
+
 function isCreateRequireCall(
   node: t.Node | null | undefined,
-  createRequireNames: ReadonlySet<string>,
+  bindings: ReadonlyMap<string, ModuleBinding>,
 ): boolean {
-  if (!isCall(node)) return false;
-  const { callee } = node;
-  if (t.isIdentifier(callee)) return createRequireNames.has(callee.name);
-  return (
-    (t.isMemberExpression(callee) || t.isOptionalMemberExpression(callee)) &&
-    (callee.computed ? staticStringValue(callee.property) : staticMemberName(callee)) ===
-      'createRequire'
-  );
+  return isCall(node) && moduleReference(node.callee, bindings) === 'createRequire';
 }
 
 function isTypeReference(parent: AstNode): boolean {
@@ -122,30 +203,6 @@ function isTypeReference(parent: AstNode): boolean {
   );
 }
 
-/** `import { createRequire as makeRequire } from 'node:module'` names it makeRequire. */
-function createRequireAliases(nodes: readonly AstNode[]): Set<string> {
-  const names = new Set(['createRequire']);
-  for (const node of nodes) {
-    if (!t.isImportDeclaration(node) || !['module', 'node:module'].includes(node.source.value)) {
-      continue;
-    }
-    for (const s of node.specifiers) {
-      if (!t.isImportSpecifier(s)) continue;
-      const imported = t.isIdentifier(s.imported) ? s.imported.name : s.imported.value;
-      if (imported === 'createRequire') names.add(s.local.name);
-    }
-  }
-  return names;
-}
-
-function recordReference(node: AstNode, types: Set<string>, values: Set<string>): void {
-  if (!t.isIdentifier(node) && !t.isJSXIdentifier(node)) return;
-  const parent = node.parent;
-  if (!parent || !t.isReferenced(node, parent, parent.parent)) return;
-  if (isTypeReference(parent)) types.add(node.name);
-  else values.add(node.name);
-}
-
 /**
  * Collect bindings before classifying imports so declaration order does not
  * matter. With verbatimModuleSyntax off, tsc erases imports used only as types.
@@ -153,21 +210,25 @@ function recordReference(node: AstNode, types: Set<string>, values: Set<string>)
  */
 function fileBindings(nodes: readonly AstNode[]) {
   const requires = new Set(['require']);
-  const createRequireNames = createRequireAliases(nodes);
+  const modules = nodeModuleBindings(nodes);
   const types = new Set<string>();
   const values = new Set<string>();
   for (const node of nodes) {
     if (
       t.isVariableDeclarator(node) &&
       t.isIdentifier(node.id) &&
-      isCreateRequireCall(node.init, createRequireNames)
+      isCreateRequireCall(node.init, modules)
     ) {
       requires.add(node.id.name);
     }
-    recordReference(node, types, values);
+    if (!t.isIdentifier(node) && !t.isJSXIdentifier(node)) continue;
+    const parent = node.parent;
+    if (!parent || !t.isReferenced(node, parent, parent.parent)) continue;
+    if (isTypeReference(parent)) types.add(node.name);
+    else values.add(node.name);
   }
   for (const name of values) types.delete(name);
-  return { requires, createRequireNames, types };
+  return { requires, modules, types };
 }
 
 function isTypeOnly(
@@ -191,6 +252,14 @@ function isTypeOnly(
   );
 }
 
+/** Only `new class { ... }` makes construction visible without following a binding. */
+function constructedImmediately(member: AstNode): boolean {
+  const owner = member.parent?.parent;
+  return (
+    t.isClassExpression(owner) && t.isNewExpression(owner.parent) && owner.parent.callee === owner
+  );
+}
+
 /** Decorators and computed keys run at definition time, instance fields at construction. */
 function runsLater(parent: AstNode, child: AstNode): boolean {
   if (
@@ -198,16 +267,17 @@ function runsLater(parent: AstNode, child: AstNode): boolean {
     t.isClassPrivateProperty(parent) ||
     t.isClassAccessorProperty(parent)
   ) {
-    return !parent.static && parent.value === child;
+    return !parent.static && parent.value === child && !constructedImmediately(parent);
   }
   if (!t.isFunction(parent) || t.isDecorator(child)) return false;
   if ('key' in parent && parent.key === child) return false;
+  if (t.isClassMethod(parent, { kind: 'constructor' })) return !constructedImmediately(parent);
   const call = parent.parent;
   return parent.generator || !isCall(call) || call.callee !== parent;
 }
 
 const within = (outer: t.Node, inner: t.Node) =>
-  outer.start! <= inner.start! && inner.end! <= outer.end!;
+  nodeStart(outer) <= nodeStart(inner) && nodeEnd(inner) <= nodeEnd(outer);
 
 /** Whether `parent` can run without running `child`. */
 function maySkip(parent: AstNode, child: AstNode): boolean {
@@ -226,6 +296,20 @@ function maySkip(parent: AstNode, child: AstNode): boolean {
   );
 }
 
+/** An earlier statement or comma operand must run on every path to the load. */
+function precedesLoad(suspension: AstNode, load: AstNode): boolean {
+  for (let child = suspension; child.parent; child = child.parent) {
+    const parent = child.parent;
+    if (t.isFunction(parent) || maySkip(parent, child)) return false;
+    if (t.isBlockStatement(parent))
+      return within(parent, load) && nodeEnd(child) <= nodeStart(load);
+    if (t.isSequenceExpression(parent) && within(parent, load)) {
+      return nodeEnd(child) <= nodeStart(load);
+    }
+  }
+  return false;
+}
+
 /** Whether every path through `fn` itself (not a nested function) to `load` first suspends it. */
 function suspendsBefore(fn: t.Function, load: AstNode): boolean {
   return collectDescendants(fn.body).some((node: AstNode) => {
@@ -235,17 +319,7 @@ function suspendsBefore(fn: t.Function, load: AstNode): boolean {
     while (owner && !t.isFunction(owner)) owner = owner.parent;
     if (owner !== fn) return false;
     // `for await` suspends before its first iteration, even over an empty iterable.
-    if (forAwait && within(node.body, load)) return true;
-    // Else the await must run whenever its statement does, and that statement come
-    // before the load in a block that holds it.
-    let statement: AstNode = node;
-    while (statement.parent && !t.isBlockStatement(statement.parent)) {
-      if (t.isFunction(statement.parent)) return false;
-      if (maySkip(statement.parent, statement)) return false;
-      statement = statement.parent;
-    }
-    const block = statement.parent;
-    return !!block && within(block, load) && statement.end! <= load.start!;
+    return (forAwait && within(node.body, load)) || precedesLoad(node, load);
   });
 }
 
@@ -271,7 +345,7 @@ function loadKind(node: AstNode): ImportKind {
 
 function rawImportOf(
   node: AstNode,
-  { types, requires, createRequireNames }: ReturnType<typeof fileBindings>,
+  { types, requires, modules }: ReturnType<typeof fileBindings>,
 ): RawImport | undefined {
   switch (node.type) {
     case 'ImportDeclaration':
@@ -279,29 +353,29 @@ function rawImportOf(
     case 'ExportAllDeclaration':
       if (!node.source) return;
       return {
-        specifier: node.source.value,
+        specifier: node.source,
         kind: isTypeOnly(node, types) ? 'type-only' : 'static',
       };
     case 'TSImportType':
-      return { specifier: node.source.value, kind: 'type-only' };
+      return { specifier: node.source, kind: 'type-only' };
     case 'TSImportEqualsDeclaration':
       if (!t.isTSExternalModuleReference(node.moduleReference)) return;
       return {
-        specifier: node.moduleReference.expression.value,
+        specifier: node.moduleReference.expression,
         kind: node.importKind === 'type' ? 'type-only' : 'static',
         commonJs: true,
       };
     case 'ImportExpression':
-      return { specifier: staticStringValue(node.source), kind: loadKind(node), commonJs: false };
+      return { specifier: node.source, kind: loadKind(node), commonJs: false };
     case 'CallExpression':
     case 'OptionalCallExpression': {
       const { callee } = node;
       const loads = t.isIdentifier(callee)
         ? requires.has(callee.name)
-        : isCreateRequireCall(callee, createRequireNames);
+        : isCreateRequireCall(callee, modules);
       if (!loads) return;
       return {
-        specifier: staticStringValue(node.arguments[0]),
+        specifier: node.arguments[0],
         kind: loadKind(node),
         commonJs: true,
       };
@@ -339,11 +413,10 @@ function resolveWritten(
     return suffixes.map((suffix) => base + suffix).find((file) => sourceFiles.has(file));
   }
   if (!commonJs) return undefined;
-  const firstSourceWith = (base: string, endings: readonly string[]) =>
-    endings.map((ending) => base + ending).find((file) => sourceFiles.has(file));
   const asFile = (base: string) =>
-    firstSourceWith(base, COMMONJS_FILE_SUFFIXES) ??
+    COMMONJS_FILE_SUFFIXES.map((suffix) => base + suffix).find((file) => sourceFiles.has(file)) ??
     (existsSync(path.join(root, `${base}.json`)) ? `${base}.json` : undefined);
+  const asIndex = (base: string) => asFile(path.posix.join(base, 'index'));
   const file = asFile(written);
   if (file) return file;
   // Node tries the package.json `main` as a file, then as a directory, then this directory's index.
@@ -359,13 +432,11 @@ function resolveWritten(
       const entry = path.posix.join(written, main);
       // `false`: an extended `main` (./entry.js) maps to its source; a bare one falls to asFile.
       const found =
-        resolveWritten(root, entry, sourceFiles, false) ??
-        asFile(entry) ??
-        firstSourceWith(entry, COMMONJS_INDEX_SUFFIXES);
+        resolveWritten(root, entry, sourceFiles, false) ?? asFile(entry) ?? asIndex(entry);
       if (found) return found;
     }
   }
-  return firstSourceWith(written, COMMONJS_INDEX_SUFFIXES);
+  return asIndex(written);
 }
 
 export interface SourceImportScan {
@@ -380,7 +451,7 @@ const computedMarker = (call: AstNode) =>
   t.isImportExpression(call) ? COMPUTED_IMPORT : COMPUTED_REQUIRE;
 
 /** Ignore whitespace and comments. A computed table key distinguishes identical loaders. */
-export function computedSite(node: AstNode): string {
+function computedSite(node: AstNode): string {
   const print = (part: t.Node) => generate(part, { comments: false, concise: true }).code;
   const call = print(node);
   for (let parent = node.parent; parent; parent = parent.parent) {
@@ -389,53 +460,113 @@ export function computedSite(node: AstNode): string {
   return call;
 }
 
-/** A load's key in `kinds`: its source offsets, which Babel and ESTree parsers agree on. */
-export const loadKey = (start: number, end: number): string => `${start}:${end}`;
+/** A relative specifier or computed call, in source order. No AST is retained. */
+export interface ImportSite {
+  specifier: string;
+  kind: ImportKind;
+  commonJs?: boolean;
+  start: number;
+  end: number;
+  /** Only syntax that can be redirected without changing the imported bindings. */
+  imported?: string[];
+  forwarded?: string[];
+  bareImport?: { start: number; end: number };
+}
 
-/** The editor matches computed loads by kind. The full scan records their exact sites. */
+function namedBindings(node: AstNode, barrel: boolean, text: string) {
+  if (t.isImportDeclaration(node)) {
+    // Even an empty `with {}` clause must stay attached to its import.
+    const tail = text.slice(nodeEnd(node.source), nodeEnd(node)).trim();
+    if (tail && tail !== ';') return;
+    const imported = node.specifiers.map((s) =>
+      t.isImportSpecifier(s) && t.isIdentifier(s.imported) ? s.imported.name : '',
+    );
+    if (imported.length && imported.every(Boolean)) return { imported };
+    const start = nodeStart(node);
+    if (text.slice(start, nodeStart(node.source)).trim() === 'import') {
+      return { bareImport: { start, end: nodeEnd(node) } };
+    }
+  }
+  if (barrel && t.isExportNamedDeclaration(node)) {
+    const forwarded = node.specifiers.flatMap((s) =>
+      t.isExportSpecifier(s) &&
+      s.exportKind !== 'type' &&
+      t.isIdentifier(s.local) &&
+      t.isIdentifier(s.exported, { name: s.local.name })
+        ? [s.local.name]
+        : [],
+    );
+    return { forwarded };
+  }
+}
+
+export function parseImportSites(
+  file: string,
+  text: string,
+  describeComputed: (node: AstNode) => string = computedSite,
+): ImportSite[] {
+  const sites: ImportSite[] = [];
+  // Without an explicit ESM mode, Babel can parse `await (expr)` as a call to an identifier.
+  const mode = isCommonJsFile(file) ? 'unambiguous' : 'module';
+  const { ast } = parseTypeScript(file, text, mode);
+  const nodes = collectDescendants(ast);
+  const barrel =
+    !ast.program.directives.length &&
+    ast.program.body.every(
+      (s) =>
+        t.isExportNamedDeclaration(s) && s.source?.value.startsWith('.') && !s.attributes?.length,
+    );
+  const bindings = fileBindings(nodes);
+  for (const node of nodes) {
+    const raw = rawImportOf(node, bindings);
+    if (!raw) continue;
+    const specifier = staticStringValue(raw.specifier);
+    if (specifier !== undefined && !specifier.startsWith('.')) continue;
+    const location = specifier === undefined || !raw.specifier ? node : raw.specifier;
+    sites.push({
+      specifier: specifier ?? describeComputed(node),
+      kind: DECLARATION_FILE.test(file) ? 'type-only' : raw.kind,
+      commonJs: raw.commonJs,
+      start: nodeStart(location),
+      end: nodeEnd(location),
+      ...(!isCommonJsFile(file) && raw.kind === 'static' && namedBindings(node, barrel, text)),
+    });
+  }
+  return sites;
+}
+
+/** Keep every report location even when several imports produce one graph edge. */
+export function linkImports(
+  root: string,
+  file: string,
+  sites: readonly ImportSite[],
+  sourceFiles: ReadonlySet<string>,
+) {
+  const edges = new Map<string, SourceImport>();
+  const unresolvedSpecifiers: string[] = [];
+  let dependsOnDisk = false;
+  const linked = sites.map((site) => {
+    const { specifier, kind, commonJs = isCommonJsFile(file) } = site;
+    // Only JSON and CommonJS resolution can consult files outside sourceFiles.
+    dependsOnDisk ||= commonJs || specifier.includes('.json');
+    const target = specifier.startsWith('.')
+      ? resolveRelative(root, file, specifier, sourceFiles, commonJs)
+      : undefined;
+    if (target) edges.set(`${target}\0${kind}`, { source: file, target, kind });
+    else unresolvedSpecifiers.push(specifier);
+    return { ...site, target };
+  });
+  return { edges: [...edges.values()], unresolvedSpecifiers, sites: linked, dependsOnDisk };
+}
+
 export function importsOfFile(
   root: string,
   file: string,
   text: string,
   sourceFiles: ReadonlySet<string>,
   describeComputed: (node: AstNode) => string = computedMarker,
-): {
-  edges: SourceImport[];
-  unresolvedSpecifiers: string[];
-  kinds: Map<string, ImportKind>;
-  computed: Map<string, string>;
-} {
-  const edges = new Map<string, SourceImport>();
-  const unresolvedSpecifiers: string[] = [];
-  // Each load's kind, keyed by its source offsets (see `loadKey`).
-  const kinds = new Map<string, ImportKind>();
-  // Each computed load's `describeComputed`, keyed the same way.
-  const computed = new Map<string, string>();
-  // Without an explicit ESM mode, Babel can parse `await (expr)` as a call to an identifier.
-  const mode = isCommonJsFile(file) ? 'unambiguous' : 'module';
-  const nodes = collectDescendants(parseTypeScript(file, text, mode).ast);
-  const bindings = fileBindings(nodes);
-  for (const node of nodes) {
-    const raw = rawImportOf(node, bindings);
-    if (!raw) continue;
-    const kind = DECLARATION_FILE.test(file) ? 'type-only' : raw.kind;
-    const key = loadKey(node.start!, node.end!);
-    kinds.set(key, kind);
-    if (raw.specifier === undefined) {
-      const code = describeComputed(node);
-      computed.set(key, code);
-      unresolvedSpecifiers.push(code);
-      continue;
-    }
-    if (!raw.specifier.startsWith('.')) continue;
-    const target = resolveRelative(root, file, raw.specifier, sourceFiles, raw.commonJs);
-    if (!target) {
-      unresolvedSpecifiers.push(raw.specifier);
-      continue;
-    }
-    edges.set(`${target}\0${kind}`, { source: file, target, kind });
-  }
-  return { edges: [...edges.values()], unresolvedSpecifiers, kinds, computed };
+) {
+  return linkImports(root, file, parseImportSites(file, text, describeComputed), sourceFiles);
 }
 
 /** One baseline line for an import the scan cannot follow: `importer: specifier`. */
@@ -496,21 +627,58 @@ export function findLayerViolations(
   lower: string,
   upper: readonly string[],
 ): SourceImport[] {
+  return analyzeLayers(edges, lower, upper).violations;
+}
+
+/** ESLint also needs the paths to a violation to flag the import that connects them. */
+export function analyzeLayers(
+  edges: readonly SourceImport[],
+  lower: string,
+  upper: readonly string[],
+) {
   const outgoing = new Map<string, string[]>();
-  const reached = new Set<string>();
   for (const { source, target } of edges) {
     const targets = outgoing.get(source);
     if (targets) targets.push(target);
     else outgoing.set(source, [target]);
-    if (layerOf(source) === lower) reached.add(source);
   }
-  // Set iteration visits newly added files once, even when a path loops back.
-  for (const file of reached) {
-    for (const next of outgoing.get(file) ?? []) {
-      if (!upper.includes(layerOf(next))) reached.add(next);
+  // Keep the first path to each file. Map iteration also visits newly added files.
+  function reachable(from: readonly string[], skip = new Set<string>()) {
+    const reached = new Map<string, string | undefined>();
+    for (const file of from) if (!skip.has(file)) reached.set(file, undefined);
+    for (const file of reached.keys()) {
+      for (const next of outgoing.get(file) ?? []) {
+        if (!skip.has(next) && !reached.has(next) && !upper.includes(layerOf(next))) {
+          reached.set(next, file);
+        }
+      }
     }
+    return reached;
   }
-  return edges
-    .filter((e) => reached.has(e.source) && upper.includes(layerOf(e.target)))
+  const lowerFiles = [...outgoing.keys()].filter((file) => layerOf(file) === lower);
+  const fromLower = reachable(lowerFiles);
+  const violations = edges
+    .filter((e) => fromLower.has(e.source) && upper.includes(layerOf(e.target)))
     .sort((a, b) => compareCodeUnits(a.source, b.source) || compareCodeUnits(a.target, b.target));
+
+  /** Exclude loops back through any file that every path from the lower layer must visit. */
+  function hopsToViolations(file: string, candidates: readonly SourceImport[]) {
+    const hops: [string, SourceImport][] = [];
+    if (!candidates.length || !fromLower.has(file)) return hops;
+    // Only ancestors on this path can be mandatory. An alternate route keeps a hop valid.
+    const skip = new Set([file]);
+    for (let via = fromLower.get(file); via; via = fromLower.get(via)) {
+      if (!reachable(lowerFiles, new Set([via])).has(file)) skip.add(via);
+    }
+    for (const start of new Set(outgoing.get(file))) {
+      const layer = layerOf(start);
+      if (layer === lower || upper.includes(layer)) continue;
+      const reached = reachable([start], skip);
+      for (const edge of candidates) {
+        if (reached.has(edge.source)) hops.push([start, edge]);
+      }
+    }
+    return hops;
+  }
+  return { violations, hopsToViolations };
 }

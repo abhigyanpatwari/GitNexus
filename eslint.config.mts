@@ -82,6 +82,7 @@ export default [
       '!gitnexus/src/**/*.d.ts',
       '.claude/**',
       '.history/**',
+      '.worktrees/**',
     ],
   },
 

@@ -1,0 +1,124 @@
+import { execFileSync } from 'node:child_process';
+import { readFileSync, rmSync } from 'node:fs';
+import path from 'node:path';
+import { expect, it, type TestContext } from 'vitest';
+import { gitExecutableAbsolute } from '../../src/storage/git.js';
+import { writeImportGraphFixture } from '../fixtures/import-graph-fixture.js';
+import { planCycleFixes } from '../../tools/import-graph/cycle-fixes.js';
+import { extractionPatch, previewExtraction } from '../../tools/import-graph/extract-cycle.js';
+import {
+  findInitializationCycles,
+  scanSourceImports,
+} from '../../tools/import-graph/source-import-graph.js';
+
+const fixture = {
+  'a.ts': "import { double as f } from './b.js';\nexport function run() { return f(3); }\n",
+  'b.ts': [
+    "import { run } from './a.js';",
+    '/** Twice the input. */',
+    'export function double(n: number) { return 2 * n; }',
+    'export function check() { return run() === double(3); }',
+    '',
+  ].join('\n'),
+};
+
+function project(t: TestContext, files: Record<string, string>) {
+  const dir = writeImportGraphFixture(files);
+  t.onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+it('drops a redundant cut when two other edges already break all four cycles', () => {
+  const cycles = [
+    ['a', 'b', 'c', 'a'],
+    ['a', 'b', 'd', 'a'],
+    ['a', 'c', 'a'],
+    ['a', 'd', 'a'],
+  ];
+  for (const order of [cycles, [...cycles].reverse()]) {
+    const plan = planCycleFixes(order, new Map(), '.', new Set());
+    for (const cycle of cycles) {
+      expect(plan.cycles.get(cycle)).toMatchObject({ source: cycle.at(-2), target: 'a' });
+    }
+  }
+});
+
+it('extracts an independent function once and preserves the old export and local alias', (t) => {
+  const root = project(t, fixture);
+  const changes = previewExtraction(root);
+  expect(readFileSync(path.join(root, 'b.ts'), 'utf8')).toBe(fixture['b.ts']);
+  expect(changes.get('a.ts')).toContain("import { double as f } from './b-shared.js'");
+  expect(changes.get('b.ts')).toContain("import { double } from './b-shared.js'");
+  expect(changes.get('b.ts')).toContain('export { double };');
+  expect(changes.get('b.ts')).not.toContain('function double(');
+  expect(changes.get('b-shared.ts')).toContain('/** Twice the input. */\nexport function double(');
+  const after = project(t, { ...fixture, ...Object.fromEntries(changes) });
+  const graph = scanSourceImports(after);
+  expect(graph.unresolved).toEqual([]);
+  expect(findInitializationCycles(graph.edges)).toEqual([]);
+  expect(previewExtraction(after).size).toBe(0);
+});
+
+it('carries type imports into the new module without introducing runtime imports', (t) => {
+  const root = project(t, {
+    ...fixture,
+    'type.ts': 'export type N = number;',
+    'b.ts':
+      "import { type N } from './type.js';\n" +
+      fixture['b.ts'].replace('function double(n: number)', 'const double = (n: N) =>'),
+  });
+  const changes = previewExtraction(root);
+  expect(changes.get('b-shared.ts')).toContain("import type { N } from './type.js';");
+  expect(changes.get('b.ts')).not.toContain('./type.js');
+});
+
+it.for([
+  [
+    'a reference to a local binding',
+    'const multiplier = 2;\nexport function double(n: number) { return multiplier * n; }',
+  ],
+  ['reciprocal calls', 'export function double() { return run(); }'],
+  ['module identity', 'export function double() { return import.meta.url; }'],
+  ['top-level effects', 'start();\nexport function double(n: number) { return n * 2; }'],
+])('does not move a declaration with %s', ([reason, declaration], t) => {
+  const root = project(t, { ...fixture, 'b.ts': "import { run } from './a.js';\n" + declaration });
+  expect(previewExtraction(root).size, reason).toBe(0);
+});
+
+it('never overwrites a sibling module', (t) => {
+  const root = project(t, { ...fixture, 'b-shared.ts': 'export const mine = 1;' });
+  expect(previewExtraction(root).size).toBe(0);
+});
+
+it('does not retarget a second load in the caller when adding the shared module', (t) => {
+  const root = project(t, {
+    ...fixture,
+    'a.ts': fixture['a.ts'] + "const data = require('./b-shared');",
+    'b-shared.json': '{}',
+  });
+  expect(previewExtraction(root).size).toBe(0);
+});
+
+it('leaves an existing CommonJS resolution intact when a sibling would shadow JSON', (t) => {
+  const root = project(t, {
+    ...fixture,
+    'b-shared.json': '{}',
+    'reader.cts': "require('./b-shared');",
+  });
+  expect(previewExtraction(root).size).toBe(0);
+});
+
+it('prints a patch that applies from the repository root and removes the cycle', (t) => {
+  const cwd = project(t, {
+    'gitnexus/src/a.ts': fixture['a.ts'],
+    'gitnexus/src/b.ts': fixture['b.ts'],
+  });
+  const root = path.join(cwd, 'gitnexus/src');
+  const input = extractionPatch(root);
+  expect(input).toContain('b-shared.ts');
+  expect(readFileSync(path.join(root, 'a.ts'), 'utf8')).toBe(fixture['a.ts']);
+  const git = gitExecutableAbsolute();
+  if (!git) throw new Error('Testing the generated patch requires Git');
+  execFileSync(git, ['apply', '--whitespace=error', '-'], { cwd, input });
+  expect(findInitializationCycles(scanSourceImports(root).edges)).toEqual([]);
+});

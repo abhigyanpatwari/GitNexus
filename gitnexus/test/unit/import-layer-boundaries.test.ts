@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
-import { rmSync } from 'node:fs';
+import { readFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   BASELINE_INITIALIZATION_CYCLES,
   BASELINE_LAYER_VIOLATIONS,
@@ -38,9 +38,13 @@ function expectBaseline(actual: readonly string[], accepted: readonly string[], 
 }
 
 describe('import layer boundaries in gitnexus/src', () => {
-  const { files, edges, unresolved } = scanSourceImports(path.resolve(__dirname, '../../src'));
+  let scan: ReturnType<typeof scanSourceImports>;
+  beforeAll(() => {
+    scan = scanSourceImports(path.resolve(__dirname, '../../src'));
+  });
 
   it('scans real sources and accounts for every unresolved load', () => {
+    const { files, edges, unresolved } = scan;
     expect(files.length).toBeGreaterThan(0);
     expect(edges.length).toBeGreaterThan(1000);
     expect(new Set(edges.map((e) => e.kind))).toEqual(new Set(['static', 'deferred', 'type-only']));
@@ -48,7 +52,7 @@ describe('import layer boundaries in gitnexus/src', () => {
   });
 
   it('keeps core independent of cli, mcp and server', () => {
-    const violations = findLayerViolations(edges, LOWER_LAYER, UPPER_LAYERS);
+    const violations = findLayerViolations(scan.edges, LOWER_LAYER, UPPER_LAYERS);
     expectBaseline(
       violations.map(describeEdge),
       BASELINE_LAYER_VIOLATIONS,
@@ -58,7 +62,7 @@ describe('import layer boundaries in gitnexus/src', () => {
 
   it('prevents new static initialization cycles', () => {
     expectBaseline(
-      findInitializationCycles(edges).map(describeCycle),
+      findInitializationCycles(scan.edges).map(describeCycle),
       BASELINE_INITIALIZATION_CYCLES,
       'Break the cycle or load the dependency lazily.',
     );
@@ -149,13 +153,22 @@ describe('importsOfFile', () => {
     ["(async () => { while (flag) await ready; require('./b.js'); })();", 'static'],
     ["(async () => { if (flag) { await ready; require('./b.js'); } })();", 'deferred'],
     ["(async () => { for await (const x of xs) require('./b.js'); })();", 'deferred'],
-    ["(async () => (await ready, require('./b.js')))();", 'static'],
+    ["(async () => (await ready, require('./b.js')))();", 'deferred'],
+    ["(async () => (require('./b.js'), await ready))();", 'static'],
+    ["(async () => (flag && (await ready), require('./b.js')))();", 'static'],
+    ["await (async () => (await ready, require('./b.js')))();", 'static'],
+    ["(async () => { l: { if (flag) break l; await ready; } require('./b.js'); })();", 'static'],
     ["(async () => { await require('./b.js'); })();", 'static'],
     ["(async () => { const f = async () => { await ready; }; require('./b.js'); })();", 'static'],
     ["await (async () => { await ready; require('./b.js'); })();", 'static'],
     ["(function* () { yield require('./b.js'); })();", 'deferred'],
     ["class A { @(require('./b.js').decorate) method() {} }", 'static'],
     ["function f() { class A { @(require('./b.js').decorate) method() {} } }", 'deferred'],
+    ["new class { field = require('./b.js'); }();", 'static'],
+    ["new (class { constructor() { require('./b.js'); } })();", 'static'],
+    ["new class { method() { require('./b.js'); } }();", 'deferred'],
+    ["const make = () => new class { field = require('./b.js'); }();", 'deferred'],
+    ["new Box(class { field = require('./b.js'); });", 'deferred'],
   ] as const)('classifies %s as %s', (text, kind) => {
     const { edges } = imports(text);
     expect(edges).toEqual([edge('a.ts', 'b.ts', kind)]);
@@ -206,6 +219,39 @@ describe('importsOfFile', () => {
       'static',
     ],
     ["const r = module.createRequire(import.meta.url); r('./c.cjs');", 'static'],
+    ["import M from 'module'; M.createRequire(import.meta.url)('./c.cjs');", 'static'],
+    [
+      "import { Module as M } from 'node:module'; M?.['createRequire'](import.meta.url)('./c.cjs');",
+      'static',
+    ],
+    ["const M = require('node:module'); M.createRequire(import.meta.url)('./c.cjs');", 'static'],
+    ["import M = require('module'); M.createRequire(import.meta.url)('./c.cjs');", 'static'],
+    [
+      "const { createRequire: make } = require('module'); make(import.meta.url)('./c.cjs');",
+      'static',
+    ],
+    [
+      "const { Module: M } = require('module'); M.createRequire(import.meta.url)('./c.cjs');",
+      'static',
+    ],
+    [
+      "import * as M from 'node:module'; M.default.createRequire(import.meta.url)('./c.cjs');",
+      'static',
+    ],
+    [
+      "import * as M from 'node:module'; M.Module.createRequire(import.meta.url)('./c.cjs');",
+      'static',
+    ],
+    [
+      "import * as M from 'module'; (M as typeof M).createRequire(import.meta.url)('./c.cjs');",
+      'static',
+    ],
+    ["require('module').createRequire(import.meta.url)('./c.cjs');", 'static'],
+    ["(await import('node:module')).createRequire(import.meta.url)('./c.cjs');", 'static'],
+    [
+      "const r = make(import.meta.url); r('./c.cjs'); import { createRequire as make } from 'module';",
+      'static',
+    ],
     ["function f() { const r = createRequire(import.meta.url); return r('./c.cjs'); }", 'deferred'],
   ] as const)('classifies %s as %s', (text, kind) => {
     expect(imports(text).edges).toEqual([edge('a.ts', 'c.cts', kind)]);
@@ -215,6 +261,27 @@ describe('importsOfFile', () => {
     const text =
       "import { createRequire as make } from './b.js'; const r = make(import.meta.url); r('./c.cjs');";
     expect(imports(text).edges).toEqual([edge('a.ts', 'b.ts')]);
+  });
+
+  it.each([
+    "const r = registry.createRequire(); r(name); r('./c.cjs');",
+    "registry?.['createRequire']?.(import.meta.url)?.('./c.cjs');",
+    "import * as module from 'other'; module.createRequire(import.meta.url)(name);",
+    "import { createRequire } from 'other'; createRequire(import.meta.url)(name);",
+    'const module = registry; module.createRequire(import.meta.url)(name);',
+    "const { createRequire } = require('other'); createRequire(import.meta.url)(name);",
+    'function createRequire() { return registry; } createRequire()(name);',
+    "import { type createRequire } from 'node:module'; createRequire()(name);",
+  ])('ignores unrelated loader names in %s', (text) => {
+    const { edges, unresolvedSpecifiers } = imports(text);
+    expect(edges).toEqual([]);
+    expect(unresolvedSpecifiers).toEqual([]);
+  });
+
+  it('still reports computed targets reached through a Node module alias', () => {
+    const text =
+      "import * as M from 'node:module'; const r = M.createRequire(import.meta.url); r(name);";
+    expect(imports(text).unresolvedSpecifiers).toEqual([COMPUTED_REQUIRE]);
   });
 
   it('leaves createRequire behind a dynamic key alone', () => {
@@ -241,9 +308,15 @@ describe('importsOfFile', () => {
 });
 
 describe('scanSourceImports', () => {
-  const root = writeImportGraphFixture();
-  afterAll(() => rmSync(root, { recursive: true, force: true }));
-  const scanned = scanSourceImports(root);
+  let root: string;
+  let scanned: ReturnType<typeof scanSourceImports>;
+  beforeAll(() => {
+    root = writeImportGraphFixture();
+    scanned = scanSourceImports(root);
+  });
+  afterAll(() => {
+    if (root) rmSync(root, { recursive: true, force: true });
+  });
 
   it('classifies static, type-only and deferred imports', () => {
     const kinds = Object.fromEntries(
@@ -300,6 +373,27 @@ describe('scanSourceImports', () => {
     expect(findInitializationCycles(scanned.edges)).toEqual([
       ['cli/run.ts', 'core/entry.ts', 'neutral/bridge.mts', 'cli/run.ts'],
     ]);
+  });
+
+  it('resolves CommonJS JSON indexes in an isolated NodeNext fixture', () => {
+    const tree = writeImportGraphFixture({
+      'a.cts': "require('./pkg'); require('./assets');",
+      'pkg/package.json': JSON.stringify({ main: './data' }),
+      'pkg/data/index.json': '{}',
+      'assets/index.json': '{}',
+    });
+    try {
+      const config = (file: string) => JSON.parse(readFileSync(path.join(tree, file), 'utf8'));
+      expect(config('package.json').type).toBe('module');
+      expect(config('tsconfig.json').compilerOptions.module).toBe('nodenext');
+      expect(scanSourceImports(tree)).toEqual({
+        files: ['a.cts'],
+        edges: [edge('a.cts', 'pkg/data/index.json'), edge('a.cts', 'assets/index.json')],
+        unresolved: [],
+      });
+    } finally {
+      rmSync(tree, { recursive: true, force: true });
+    }
   });
 
   it.each([

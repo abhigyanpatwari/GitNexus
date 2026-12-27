@@ -1,19 +1,27 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, it, type TestContext } from 'node:test';
+import { after, describe, it, type TestContext } from 'node:test';
 import tsParser from '@typescript-eslint/parser';
 import { Linter, RuleTester } from 'eslint';
-import { REFRESH_MS } from './import-graph.ts';
-import { useImportGraphFixture } from './import-graph-fixture.ts';
+import { writeImportGraphFixture } from '../gitnexus/test/fixtures/import-graph-fixture.ts';
 import rule from './import-layer-boundary.ts';
 
 RuleTester.describe = describe;
 RuleTester.it = it;
 
 // core/entry.ts -> neutral/bridge.mjs (the .mts) -> cli/run.ts -> core, and more: see the fixture.
-const root = useImportGraphFixture();
+const root = writeImportGraphFixture();
+after(() => rmSync(root, { recursive: true, force: true }));
 
 const options = [{ root }];
 const fixtureFile = (file: string) => path.join(root, file);
@@ -32,7 +40,14 @@ const tempDir = (t: TestContext) => {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
 };
-const pastRefresh = () => new Promise((resolve) => setTimeout(resolve, REFRESH_MS + 100));
+/** Advance the editor clock between disk changes without waiting in real time. */
+const pastRefresh = (t: TestContext) => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  return () => {
+    now += 60_000;
+  };
+};
 
 new RuleTester({ languageOptions: { parser: tsParser } }).run('import-layer-boundary', rule, {
   valid: [
@@ -163,7 +178,8 @@ new RuleTester({ languageOptions: { parser: tsParser } }).run('import-layer-boun
 });
 
 describe('a long-running ESLint process', () => {
-  it('re-resolves unchanged files when a file is added', async (t) => {
+  it('refreshes an importer when a dependency appears and when its timestamp is preserved', (t) => {
+    const refresh = pastRefresh(t);
     // An editor keeps one process; a new file can change what an unchanged import resolves to.
     const dir = tempDir(t);
     mkdirSync(path.join(dir, 'core'));
@@ -178,10 +194,18 @@ describe('a long-running ESLint process', () => {
     assert.deepEqual(lint(), ['unresolved']);
     mkdirSync(path.join(dir, 'neutral'));
     mkdirSync(path.join(dir, 'cli'));
-    writeFileSync(path.join(dir, 'neutral', 'n.ts'), "import '../cli/c.js';");
+    const dependency = path.join(dir, 'neutral', 'n.ts');
+    const timestamp = 1_700_000_000;
+    writeFileSync(dependency, "import '../cli/c.js';");
+    utimesSync(dependency, timestamp, timestamp);
     writeFileSync(path.join(dir, 'cli', 'c.ts'), '');
-    await pastRefresh();
+    refresh();
     assert.deepEqual(lint(), ['layer']);
+
+    writeFileSync(dependency, 'export const n = 123;');
+    utimesSync(dependency, timestamp, timestamp);
+    refresh();
+    assert.deepEqual(lint(), []);
   });
 
   // https://github.com/abhigyanpatwari/GitNexus/pull/4767#discussion_r5060445080
@@ -240,7 +264,28 @@ describe('a checkout opened through a symlink', () => {
 });
 
 describe('a long-running ESLint process, JSON imports', () => {
-  it('notices a JSON file deleted and restored under an unchanged importer', async (t) => {
+  it('follows changes to package.json main under an unchanged importer', (t) => {
+    const refresh = pastRefresh(t);
+    const dir = tempDir(t);
+    for (const folder of ['core', 'pkg', 'server']) mkdirSync(path.join(dir, folder));
+    const importer = "require('../pkg');";
+    const file = path.join(dir, 'core', 'a.ts');
+    const manifest = path.join(dir, 'pkg', 'package.json');
+    writeFileSync(file, importer);
+    writeFileSync(manifest, '{"main":"./safe.js"}');
+    writeFileSync(path.join(dir, 'pkg', 'safe.ts'), '');
+    writeFileSync(path.join(dir, 'pkg', 'bridge.ts'), "import '../server/run.js';");
+    writeFileSync(path.join(dir, 'server', 'run.ts'), '');
+    const linter = new Linter({ cwd: dir });
+    const lint = () => linter.verify(importer, lintConfig(dir), file).map((m) => m.messageId);
+    assert.deepEqual(lint(), []);
+    writeFileSync(manifest, '{"main":"./bridge.js"}');
+    refresh();
+    assert.deepEqual(lint(), ['layer']);
+  });
+
+  it('notices a JSON file deleted and restored under an unchanged importer', (t) => {
+    const refresh = pastRefresh(t);
     const dir = tempDir(t);
     const importer = "import table from './table.json' with { type: 'json' };";
     writeFileSync(path.join(dir, 'a.ts'), importer);
@@ -252,14 +297,15 @@ describe('a long-running ESLint process, JSON imports', () => {
 
     assert.deepEqual(lint(), []);
     rmSync(path.join(dir, 'table.json'));
-    await pastRefresh();
+    refresh();
     assert.deepEqual(lint(), ['unresolved']);
     writeFileSync(path.join(dir, 'table.json'), '{}');
-    await pastRefresh();
+    refresh();
     assert.deepEqual(lint(), []);
   });
 
-  it('notices the JSON file an extensionless require() finds appear', async (t) => {
+  it('notices the JSON file an extensionless require() finds appear', (t) => {
+    const refresh = pastRefresh(t);
     const dir = tempDir(t);
     const importer = "export const settings = require('./settings');";
     writeFileSync(path.join(dir, 'a.cts'), importer);
@@ -270,7 +316,7 @@ describe('a long-running ESLint process, JSON imports', () => {
 
     assert.deepEqual(lint(), ['unresolved']);
     writeFileSync(path.join(dir, 'settings.json'), '{}');
-    await pastRefresh();
+    refresh();
     assert.deepEqual(lint(), []);
   });
 });

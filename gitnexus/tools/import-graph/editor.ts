@@ -1,0 +1,237 @@
+/**
+ * The two import rules share a snapshot of saved files per source root.
+ * An unsaved edit only affects the results for its own source object.
+ */
+import { closeSync, fstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
+import path from 'node:path';
+import { planCycleFixes, type Edit } from './cycle-fixes.js';
+import * as baseline from './import-boundary-baseline.js';
+import * as scanner from './source-import-graph.js';
+import type { ImportKind, ImportSite, SourceImport } from './source-import-graph.js';
+
+const SOURCE_ROOT = path.resolve(import.meta.dirname, '../../src');
+const REFRESH_MS = 2000;
+
+/** The real path, so a checkout opened through a symlink matches the scan; a new file's folder is resolved instead. */
+function realPath(file: string): string {
+  try {
+    return realpathSync.native(file);
+  } catch {
+    const dir = path.dirname(file);
+    return dir === file ? file : path.join(realPath(dir), path.basename(file));
+  }
+}
+
+type FileImports = ReturnType<typeof scanner.linkImports>;
+type Analysis = ReturnType<typeof analyse>;
+
+interface CacheEntry extends FileImports {
+  version?: string;
+  text: string;
+  unparsed: boolean;
+}
+
+interface DiskGraph {
+  byFile: Map<string, CacheEntry>;
+  sourceFiles: Set<string>;
+  checkedAt: number;
+  analysis?: Analysis;
+  results: WeakMap<object, ImportGraph>;
+}
+
+const diskGraphs = new Map<string, DiskGraph>();
+
+/** Read metadata and text from the same file, even if an editor replaces it.
+ * Modification time alone misses a checkout that preserves timestamps.
+ */
+function readSource(file: string, previous?: CacheEntry) {
+  const fd = openSync(file, 'r');
+  try {
+    const { dev, ino, size, mtimeNs, ctimeNs } = fstatSync(fd, { bigint: true });
+    const version = `${dev}:${ino}:${size}:${mtimeNs}:${ctimeNs}`;
+    if (previous?.version === version) return previous;
+    // Two quick writes can share even ctime. Re-read recent files on the next
+    // refresh before trusting their metadata (https://git-scm.com/docs/racy-git).
+    const cutoff = performance.timeOrigin + performance.now() - REFRESH_MS;
+    const recent = Number(ctimeNs / 1_000_000n) >= cutoff;
+    return { version: recent ? undefined : version, text: readFileSync(fd, 'utf8') };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function cacheEntry(
+  root: string,
+  file: string,
+  sourceFiles: ReadonlySet<string>,
+  sameFiles: boolean,
+  previous?: CacheEntry,
+): CacheEntry {
+  const saved = readSource(path.join(root, file), previous);
+  if (saved === previous) {
+    if (sameFiles && !previous.dependsOnDisk) return previous;
+    const linked = scanner.linkImports(root, file, previous.sites, sourceFiles);
+    if (linked.sites.every((s, i) => s.target === previous.sites[i].target)) return previous;
+    return { ...previous, ...linked };
+  }
+  let sites: ImportSite[] = [];
+  let unparsed = false;
+  try {
+    sites = scanner.parseImportSites(file, saved.text);
+  } catch (error) {
+    // ESLint reports the syntax error in the file. Warn its importers too.
+    if ((error as { code?: string } | null)?.code !== 'BABEL_PARSER_SYNTAX_ERROR') throw error;
+    unparsed = true;
+  }
+  return { ...saved, unparsed, ...scanner.linkImports(root, file, sites, sourceFiles) };
+}
+
+export function diskGraph(root: string): DiskGraph {
+  const previous = diskGraphs.get(root);
+  if (previous && Date.now() - previous.checkedAt <= REFRESH_MS) return previous;
+  const names = scanner.listSourceFiles(root);
+  const sameFiles =
+    previous?.sourceFiles.size === names.length && names.every((f) => previous.sourceFiles.has(f));
+  const sourceFiles = new Set(names);
+  const byFile = new Map<string, CacheEntry>();
+  for (const file of sourceFiles) {
+    byFile.set(file, cacheEntry(root, file, sourceFiles, sameFiles, previous?.byFile.get(file)));
+  }
+  const unchanged = sameFiles && names.every((f) => byFile.get(f) === previous.byFile.get(f));
+  const graph: DiskGraph = {
+    byFile,
+    sourceFiles,
+    analysis: unchanged ? previous.analysis : undefined,
+    checkedAt: Date.now(),
+    results: new WeakMap(),
+  };
+  diskGraphs.set(root, graph);
+  return graph;
+}
+
+export function analyse(
+  root: string,
+  sources: ReadonlySet<string>,
+  files: ReadonlyMap<string, FileImports>,
+) {
+  const edges = [...files.values()].flatMap((entry) => entry.edges);
+  const acceptedEdges = new Set(baseline.BASELINE_LAYER_VIOLATIONS);
+  const layers = scanner.analyzeLayers(edges, baseline.LOWER_LAYER, baseline.UPPER_LAYERS);
+  return {
+    ...layers,
+    violations: layers.violations.filter((e) => !acceptedEdges.has(scanner.describeEdge(e))),
+    ...planCycleFixes(scanner.findInitializationCycles(edges), files, root, sources),
+  };
+}
+
+interface Finding {
+  site: ImportSite;
+  messageId: 'layer' | 'unresolved' | 'unparsed' | 'cycle';
+  data: Record<string, string>;
+  edits?: Edit[];
+}
+
+interface ImportGraph {
+  file: string;
+  layer: Finding[];
+  cycles: Finding[];
+}
+
+/** A missing target or an unparseable file can hide both layer violations and cycles. */
+function uncheckedImports(graph: DiskGraph, file: string, own: FileImports): Finding[] {
+  const reports: Finding[] = [];
+  const accepted = [...baseline.BASELINE_UNRESOLVED];
+  for (const site of own.sites) {
+    const { specifier, target } = site;
+    if (!target) {
+      // One baseline entry excuses one occurrence, in source order.
+      const index = accepted.indexOf(scanner.describeUnresolved(file, specifier));
+      if (index !== -1) accepted.splice(index, 1);
+      else reports.push({ site, messageId: 'unresolved', data: { specifier } });
+    } else if (target !== file && graph.byFile.get(target)?.unparsed) {
+      reports.push({ site, messageId: 'unparsed', data: { file: target } });
+    }
+  }
+  return reports;
+}
+
+/** Match each finding to its original sites, including repeated imports of the same target. */
+function findings(
+  graph: DiskGraph,
+  file: string,
+  own: FileImports,
+  analysis: Analysis,
+): ImportGraph {
+  const layer = uncheckedImports(graph, file, own);
+  const cycles: Finding[] = [];
+  const matching = (target: string, kind?: ImportKind) =>
+    own.sites.filter((site) => site.target === target && (!kind || site.kind === kind));
+  function reportLayer(target: string, edge: SourceImport, kind?: ImportKind) {
+    for (const site of matching(target, kind)) {
+      layer.push({ site, messageId: 'layer', data: { edge: scanner.describeEdge(edge) } });
+    }
+  }
+  for (const edge of analysis.violations) {
+    if (edge.source === file) reportLayer(edge.target, edge, edge.kind);
+  }
+  for (const [start, edge] of analysis.hopsToViolations(file, analysis.violations)) {
+    reportLayer(start, edge);
+  }
+  for (const [files, cut] of analysis.cycles) {
+    const index = files.indexOf(file);
+    if (index === -1) continue;
+    const data = { cycle: scanner.describeCycle(files), cut: `${cut.source} -> ${cut.target}` };
+    for (const site of matching(files[index + 1], 'static')) {
+      const edits = cut.source === file && cut.target === site.target ? cut.edits : undefined;
+      cycles.push({ site, messageId: 'cycle', data, edits });
+    }
+  }
+  return { file, layer, cycles };
+}
+
+/** Preview edits together. A new file can redirect any saved import, including a package main. */
+export function overlay(root: string, graph: DiskGraph, changes: ReadonlyMap<string, string>) {
+  const files = new Set([...graph.sourceFiles, ...changes.keys()]);
+  const live = new Map<string, FileImports>(graph.byFile);
+  if (files.size !== graph.sourceFiles.size) {
+    for (const [name, entry] of graph.byFile) {
+      if (scanner.isShadowedDeclaration(name, files)) live.delete(name);
+      else if (!entry.unparsed) live.set(name, scanner.linkImports(root, name, entry.sites, files));
+    }
+  }
+  for (const [file, text] of changes) {
+    live.set(file, scanner.linkImports(root, file, scanner.parseImportSites(file, text), files));
+  }
+  return { live, analysis: analyse(root, files, live) };
+}
+
+function liveImports(root: string, file: string, text: string, graph: DiskGraph) {
+  const cached = graph.byFile.get(file);
+  if (cached?.text === text) {
+    graph.analysis ??= analyse(root, graph.sourceFiles, graph.byFile);
+    return findings(graph, file, cached, graph.analysis);
+  }
+  const { live, analysis } = overlay(root, graph, new Map([[file, text]]));
+  const own = live.get(file);
+  if (!own) throw new Error(`Missing imports for ${file}`);
+  return findings(graph, file, own, analysis);
+}
+
+export function importGraphFor(
+  filename: string,
+  source: { readonly text: string },
+  rootPath = SOURCE_ROOT,
+): ImportGraph | undefined {
+  const root = realPath(rootPath);
+  const file = path.relative(root, realPath(filename)).split(path.sep).join('/');
+  if (file.startsWith('..') || path.isAbsolute(file) || !scanner.SOURCE_FILE.test(file)) {
+    return undefined;
+  }
+  const graph = diskGraph(root);
+  if (scanner.isShadowedDeclaration(file, graph.sourceFiles)) return undefined;
+  const previous = graph.results.get(source);
+  if (previous?.file === file) return previous;
+  const result = liveImports(root, file, source.text, graph);
+  graph.results.set(source, result);
+  return result;
+}

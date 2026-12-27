@@ -110,11 +110,29 @@ Commits within a PR may use any style — only the **merged PR title** shows up 
 - [ ] Run `npx tsc --noEmit` in `gitnexus/` and `npx tsc -b --noEmit` in `gitnexus-web/`. Those commands use TypeScript 7. The web app tsconfig lists `lib` `DOM`/`DOM.Iterable` and `jsx: react-jsx` so React/JSX typecheck on 7. Vite/`vitest` keep `@vitejs/plugin-react` with the automatic JSX runtime. Build `gitnexus-shared/dist` first with a parent `lib/tsc.js` (a `gitnexus` install/`npm run build` does this).
 - [ ] At the repo root, run `npm ci` and `npm run lint`. ESLint uses `jiti` to load `eslint.config.mts` and the local TypeScript rules. The ESLint parser still needs the TypeScript 5.9 compiler API.
 - [ ] Run `npm run typecheck:eslint` to check the config, rules and tests with TypeScript 7. The script selects the `@typescript/native` alias explicitly because both compilers provide `tsc`.
-- [ ] Run `node --test eslint-rules/*.test.ts` on Node 22.18+ or `node --experimental-strip-types --test eslint-rules/*.test.ts` on Node 22.12–22.17. The import boundary rules (`eslint-rules/import-graph.ts`) load gitnexus's scanner, so run `npm ci` in `gitnexus/` too.
+- [ ] Run `node --test eslint-rules/*.test.ts` on Node 22.18+ or `node --experimental-strip-types --test eslint-rules/*.test.ts` on Node 22.12–22.17. The import rules use the [shared scanner](gitnexus/tools/import-graph/), so run `npm ci` in `gitnexus/` too.
 - [ ] No secrets, tokens, or machine-specific paths committed.
 - [ ] Documentation updated if behavior or public CLI/MCP contract changes.
 - [ ] Every new `GITNEXUS_*` environment variable has a row in the **Environment variables** table in [README.md](README.md) — variable, default, effect, and when to tune it.
 - [ ] Pre-commit hook runs clean (`.husky/pre-commit` — formatting via lint-staged + typecheck for staged packages; tests run in CI only).
+
+### Fixing a static import cycle
+
+The [cycle rule](eslint-rules/no-static-import-cycle.ts) suggests which import to change. When cycles overlap, it favors shared edges and drops redundant suggestions. Run `npx eslint --fix path/to/file.ts` on the suggested importing file, then lint again to check the saved graph. The rule can remove a bare self-import or bypass a module that only re-exports the caller and the destination. It keeps imports synchronous.
+
+Both the rule and the extraction tool ignore [accepted cycles](gitnexus/tools/import-graph/import-boundary-baseline.ts). To fix one, remove just its entry before you start. Restore the entry if the cycle remains.
+
+For a cycle that needs a new module, preview one extraction at a time from the repository root.
+
+```bash
+patch=$(mktemp)
+(cd gitnexus && node --import tsx tools/import-graph/extract-cycle.ts) > "$patch"
+if [ -s "$patch" ]; then
+  git apply --check "$patch" && cat "$patch"
+fi
+```
+
+The preview leaves the checkout untouched. It can move an independent exported function, carry its type imports, and re-export it at the original path. An empty patch means there is no supported extraction. Review the diff for initialization order and side effects before applying it with `git apply "$patch"`. Run the affected tests, typecheck, and lint again. Mutually recursive functions need a design decision.
 
 ## Code review
 

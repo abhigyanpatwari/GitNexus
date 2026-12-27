@@ -17,11 +17,17 @@ import cycleRule from './no-static-import-cycle.ts';
 const PR = 'https://github.com/abhigyanpatwari/GitNexus/pull/4767#discussion_r';
 const SCANNER_PR = 'https://github.com/abhigyanpatwari/GitNexus/pull/4822#discussion_r';
 
-/** `files`: the tree on disk. `expect`: every report, as `file:line messageId`. */
 /** Each file's path and text. */
 type Tree = Record<string, string>;
 
-/** `from`: the review comment the case came from. */
+const loop = {
+  'neutral/x.ts': "import type { T } from './file.js';\nimport '../server/s.js';",
+  'neutral/file.ts': "import './start.js';",
+  'neutral/start.ts': "import './x.js';",
+  'server/s.ts': '',
+};
+
+/** `from` links to the review. `expect` lists every report as `file:line messageId`. */
 const CASES: { name: string; from: string; files: Tree; expect: string[] }[] = [
   {
     name: '.mjs import picks the .mts file over a .ts sibling',
@@ -250,6 +256,29 @@ const CASES: { name: string; from: string; files: Tree; expect: string[] }[] = [
     ],
   },
   {
+    name: 'a neutral loop back to a required earlier file does not cause a layer violation',
+    from: `${PR}5065699857`,
+    files: { 'core/a.ts': "import '../neutral/x.js';", ...loop },
+    expect: ['core/a.ts:1 layer', 'neutral/x.ts:2 layer'],
+  },
+  {
+    name: 'a second way into the loop puts the same hop on a path to server',
+    from: `${PR}5060445075`,
+    files: {
+      'core/a.ts': "import '../neutral/x.js';\nimport '../neutral/y.js';",
+      'neutral/y.ts': "import './file.js';",
+      ...loop,
+    },
+    expect: [
+      'core/a.ts:1 layer',
+      'core/a.ts:2 layer',
+      'neutral/file.ts:1 layer',
+      'neutral/start.ts:1 layer',
+      'neutral/x.ts:2 layer',
+      'neutral/y.ts:1 layer',
+    ],
+  },
+  {
     name: 'a name destructured from createRequire() is not a loader',
     from: `${PR}5060272139`,
     files: {
@@ -344,6 +373,118 @@ const tempDir = (t: TestContext, name = 'case') => {
   mkdirSync(dir);
   return dir;
 };
+
+it('relinks a package import when a new unsaved file takes priority over its main', (t) => {
+  const dir = tempDir(t);
+  const saved = {
+    'core/a.ts': "require('../neutral/pkg');",
+    'neutral/pkg/package.json': '{"main":"./entry.js"}',
+    'neutral/pkg/entry.ts': 'export {};',
+    'server/b.ts': "import '../core/a.js';",
+  };
+  writeTree(dir, saved);
+  const linter = new Linter({ cwd: dir });
+  const live = { 'neutral/pkg.ts': "export {};\nimport '../server/b.js';" };
+  assert.deepEqual(lintTree(linter, dir, live), [
+    'neutral/pkg.ts:2 cycle',
+    'neutral/pkg.ts:2 layer',
+  ]);
+  assert.deepEqual(lintTree(linter, dir, saved), []);
+});
+
+describe('cycle fixes', () => {
+  const consumer = "import { value as v } from './index.js';\nexport const result = v;";
+  const barrel = "export { result } from './a.js';\nexport { value } from './lib/value.js';";
+  const files = {
+    'a.ts': consumer,
+    'index.ts': barrel,
+    'lib/value.ts': 'export const value = 42;',
+  };
+
+  it('bypasses a cyclic re-export, preserves local names and is idempotent', (t) => {
+    const dir = tempDir(t);
+    writeTree(dir, files);
+    const lint = new Linter({ cwd: dir });
+    const fix = (text: string) => lint.verifyAndFix(text, config(dir), path.join(dir, 'a.ts'));
+    const { fixed, output, messages } = fix(consumer);
+    assert.equal(fixed, true);
+    assert.equal(output, "import { value as v } from './lib/value.js';\nexport const result = v;");
+    assert.deepEqual(messages, []);
+    assert.equal(fix(output).fixed, false);
+    const saved = tempDir(t);
+    const rewritten = { ...files, 'a.ts': output };
+    writeTree(saved, rewritten);
+    assert.deepEqual(lintTree(new Linter({ cwd: saved }), saved, rewritten), []);
+  });
+
+  it('chooses the edge shared by two cycles for a structural refactor', (t) => {
+    const dir = tempDir(t);
+    const tree = {
+      'a.ts': "import './b.js';",
+      'b.ts': "import './a.js';\nimport './c.js';",
+      'c.ts': "import './a.js';",
+    };
+    writeTree(dir, tree);
+    const lint = new Linter({ cwd: dir });
+    for (const [file, text] of Object.entries(tree)) {
+      const { fixed, messages } = lint.verifyAndFix(text, config(dir), path.join(dir, file));
+      assert.equal(fixed, false);
+      assert.ok(messages.length > 0);
+      for (const message of messages) assert.match(message.message, /Break a\.ts -> b\.ts/);
+    }
+  });
+
+  it('redirects every load of one edge in a single fix without changing the quotes', (t) => {
+    const dir = tempDir(t);
+    const text =
+      "import { value as x } from './index.js';\n" +
+      'import { value as y } from "./index.js";\nexport const result = x + y;';
+    writeTree(dir, { ...files, 'a.ts': text });
+    const lint = new Linter({ cwd: dir });
+    const result = lint.verifyAndFix(text, config(dir), path.join(dir, 'a.ts'));
+    assert.equal(result.output, text.replaceAll('./index.js', './lib/value.js'));
+    assert.deepEqual(result.messages, []);
+  });
+
+  for (const [name, overrides] of Object.entries<Tree>({
+    'side effects': { 'index.ts': `${barrel}\nstart();` },
+    'an additional dependency': {
+      'index.ts': `${barrel}\nexport { other } from './other.js';`,
+      'other.ts': 'export const other = 1;',
+    },
+    'a second path back to the caller': {
+      'lib/value.ts': "import '../a.js';\nexport const value = 42;",
+    },
+    'a renamed export': {
+      'index.ts':
+        "export { result } from './a.js';\nexport { value as renamed } from './lib/value.js';",
+      'a.ts': "import { renamed } from './index.js';\nexport const result = renamed;",
+    },
+    'a second load of the barrel': { 'a.ts': `${consumer}\nimport './index.js';` },
+    'an unverified binding': {
+      'a.ts': "import { value, result } from './index.js';\nexport const answer = value + result;",
+    },
+    'a broken destination': { 'lib/value.ts': 'export function pending(' },
+    'a wildcard export': {
+      'index.ts': "export { result } from './a.js';\nexport * from './lib/value.js';",
+    },
+    'an imposed module directive': { 'index.ts': `'use client';\n${barrel}` },
+  })) {
+    it(`keeps the cycle diagnostic without editing through ${name}`, (t) => {
+      const dir = tempDir(t);
+      const tree = { ...files, ...overrides };
+      writeTree(dir, tree);
+      const lint = new Linter({ cwd: dir });
+      const { fixed, messages } = lint.verifyAndFix(
+        tree['a.ts'],
+        config(dir),
+        path.join(dir, 'a.ts'),
+      );
+      assert.equal(fixed, false);
+      assert.ok(messages.some((m) => m.messageId === 'cycle'));
+    });
+  }
+});
 
 /** Ways to lint the same tree that must all give the case's expected reports. */
 const SETUPS: Record<string, (t: TestContext, files: Tree) => string[]> = {

@@ -1,16 +1,18 @@
 import assert from 'node:assert/strict';
+import { rmSync } from 'node:fs';
 import path from 'node:path';
-import { describe, it } from 'node:test';
+import { after, describe, it } from 'node:test';
 import tsParser from '@typescript-eslint/parser';
 import { Linter, RuleTester } from 'eslint';
-import { useImportGraphFixture } from './import-graph-fixture.ts';
+import { writeImportGraphFixture } from '../gitnexus/test/fixtures/import-graph-fixture.ts';
 import rule from './no-static-import-cycle.ts';
 
 RuleTester.describe = describe;
 RuleTester.it = it;
 
 // core/entry.ts -> neutral/bridge.mjs (the .mts) -> cli/run.ts -> core, and more: see the fixture.
-const root = useImportGraphFixture();
+const root = writeImportGraphFixture();
+after(() => rmSync(root, { recursive: true, force: true }));
 
 const options = [{ root }];
 const fixtureFile = (file: string) => path.join(root, file);
@@ -44,6 +46,23 @@ new RuleTester({ languageOptions: { parser: tsParser } }).run('no-static-import-
       name: 'an unsaved new file that imports itself',
       filename: fixtureFile('neutral/brand-new.ts'),
       code: "import './brand-new.js';",
+      output: 'export {};',
+      options,
+      errors: [cycle],
+    },
+    {
+      name: 'a self-import without a semicolon before a call named from',
+      filename: fixtureFile('neutral/self.ts'),
+      code: "import './self.js'\nfrom('a');",
+      output: "export {};\nfrom('a');",
+      options,
+      errors: [cycle],
+    },
+    {
+      name: 'keeps an empty import attribute list attached to its declaration',
+      filename: fixtureFile('neutral/self.ts'),
+      code: "import './self.js' with {};",
+      output: null,
       options,
       errors: [cycle],
     },
