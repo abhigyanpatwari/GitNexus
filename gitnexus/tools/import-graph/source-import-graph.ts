@@ -122,15 +122,9 @@ function isTypeReference(parent: AstNode): boolean {
   );
 }
 
-/**
- * Collect bindings before classifying imports so declaration order does not
- * matter. With verbatimModuleSyntax off, tsc erases imports used only as types.
- * A possible value use anywhere in the file keeps the edge, even if shadowed.
- */
-function fileBindings(nodes: readonly AstNode[]) {
-  const requires = new Set(['require']);
-  // `import { createRequire as makeRequire } from 'node:module'` names it makeRequire.
-  const createRequireNames = new Set(['createRequire']);
+/** `import { createRequire as makeRequire } from 'node:module'` names it makeRequire. */
+function createRequireAliases(nodes: readonly AstNode[]): Set<string> {
+  const names = new Set(['createRequire']);
   for (const node of nodes) {
     if (!t.isImportDeclaration(node) || !['module', 'node:module'].includes(node.source.value)) {
       continue;
@@ -138,11 +132,28 @@ function fileBindings(nodes: readonly AstNode[]) {
     for (const s of node.specifiers) {
       if (!t.isImportSpecifier(s)) continue;
       const imported = t.isIdentifier(s.imported) ? s.imported.name : s.imported.value;
-      if (imported === 'createRequire') {
-        createRequireNames.add(s.local.name);
-      }
+      if (imported === 'createRequire') names.add(s.local.name);
     }
   }
+  return names;
+}
+
+function recordReference(node: AstNode, types: Set<string>, values: Set<string>): void {
+  if (!t.isIdentifier(node) && !t.isJSXIdentifier(node)) return;
+  const parent = node.parent;
+  if (!parent || !t.isReferenced(node, parent, parent.parent)) return;
+  if (isTypeReference(parent)) types.add(node.name);
+  else values.add(node.name);
+}
+
+/**
+ * Collect bindings before classifying imports so declaration order does not
+ * matter. With verbatimModuleSyntax off, tsc erases imports used only as types.
+ * A possible value use anywhere in the file keeps the edge, even if shadowed.
+ */
+function fileBindings(nodes: readonly AstNode[]) {
+  const requires = new Set(['require']);
+  const createRequireNames = createRequireAliases(nodes);
   const types = new Set<string>();
   const values = new Set<string>();
   for (const node of nodes) {
@@ -153,11 +164,7 @@ function fileBindings(nodes: readonly AstNode[]) {
     ) {
       requires.add(node.id.name);
     }
-    if (!t.isIdentifier(node) && !t.isJSXIdentifier(node)) continue;
-    const parent = node.parent;
-    if (!parent || !t.isReferenced(node, parent, parent.parent)) continue;
-    if (isTypeReference(parent)) types.add(node.name);
-    else values.add(node.name);
+    recordReference(node, types, values);
   }
   for (const name of values) types.delete(name);
   return { requires, createRequireNames, types };
