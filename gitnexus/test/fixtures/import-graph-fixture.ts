@@ -2,8 +2,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import os from 'node:os';
 import path from 'node:path';
 
-// Run the compiler and the scanner on the same NodeNext tree, including intentional failures.
-const fixture = {
+const project = {
   'package.json': JSON.stringify({ type: 'module' }),
   'tsconfig.json': JSON.stringify({
     compilerOptions: {
@@ -16,6 +15,16 @@ const fixture = {
     },
     include: ['**/*'],
   }),
+};
+
+// Run the compiler and the scanner on the same NodeNext tree, including intentional failures.
+const fixture = {
+  ...Object.fromEntries(
+    ['t', 'v', 'd', 'r', 'i', 'rt', 'ta', 'ti', 'mix', 'n', 'req', 'explicit'].map((name) => [
+      `${name}.ts`,
+      '',
+    ]),
+  ),
   'main.ts': `
     import { v } from './v.js';
     import type { T } from './t.js';
@@ -83,10 +92,7 @@ export function writeImportGraphFixture(files: Record<string, string> = fixture)
   // tsc prints paths as given. Windows temp directories can have 8.3 short names.
   const root = realpathSync.native(mkdtempSync(path.join(os.tmpdir(), 'import-graph-')));
   try {
-    for (const name of ['t', 'v', 'd', 'r', 'i', 'rt', 'ta', 'ti', 'mix', 'n', 'req', 'explicit']) {
-      writeFileSync(path.join(root, `${name}.ts`), '');
-    }
-    for (const [file, source] of Object.entries(files)) {
+    for (const [file, source] of Object.entries({ ...project, ...files })) {
       const full = path.join(root, file);
       mkdirSync(path.dirname(full), { recursive: true });
       writeFileSync(full, source);

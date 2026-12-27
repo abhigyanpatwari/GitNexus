@@ -16,8 +16,9 @@ import { findImportCycles } from '../../src/core/graph/import-cycles.js';
 import { compareCodeUnits } from '../../src/lib/utils.js';
 import {
   collectDescendants,
+  nodeEnd,
+  nodeStart,
   parseTypeScript,
-  staticMemberName,
   staticStringValue,
   type AstNode,
 } from '../parse-typescript-source.js';
@@ -62,7 +63,6 @@ const TS_SUFFIXES_BY_JS_EXTENSION: Record<string, readonly string[]> = {
 };
 /** What CommonJS resolution tries for a path with no JS extension: files, then a directory. */
 const COMMONJS_FILE_SUFFIXES = ['.ts', '.tsx', '.d.ts'];
-const COMMONJS_INDEX_SUFFIXES = ['/index.ts', '/index.tsx', '/index.d.ts'];
 /** A file whose imports TypeScript resolves by CommonJS rules (the package is `type: module`). */
 const isCommonJsFile = (file: string): boolean => file.endsWith('.cts');
 
@@ -93,18 +93,100 @@ export function listSourceFiles(root: string): string[] {
 const isCall = (node: t.Node | null | undefined) =>
   t.isCallExpression(node) || t.isOptionalCallExpression(node);
 
+const isNodeModule = (name?: string) => name === 'module' || name === 'node:module';
+
+function loadsNodeModule(node: t.Node | null | undefined): boolean {
+  if (t.isTSExternalModuleReference(node)) return isNodeModule(node.expression.value);
+  if (t.isAwaitExpression(node) && t.isImportExpression(node.argument)) {
+    return isNodeModule(staticStringValue(node.argument.source));
+  }
+  return (
+    isCall(node) &&
+    t.isIdentifier(node.callee, { name: 'require' }) &&
+    isNodeModule(staticStringValue(node.arguments[0]))
+  );
+}
+
+type ModuleBinding = 'module' | 'createRequire';
+
+function nodeModuleImport(key: t.Node, computed = false): ModuleBinding | undefined {
+  const name = !computed && t.isIdentifier(key) ? key.name : staticStringValue(key);
+  if (name === 'createRequire') return name;
+  if (name === 'Module' || name === 'default') return 'module';
+}
+
+/** Only follow a member such as `m.createRequire` when `m` is the Node module. */
+function moduleReference(
+  node: t.Node | null | undefined,
+  bindings: ReadonlyMap<string, ModuleBinding>,
+): ModuleBinding | undefined {
+  if (t.isIdentifier(node)) return bindings.get(node.name);
+  if (loadsNodeModule(node)) return 'module';
+  if (t.isTSAsExpression(node) || t.isTSNonNullExpression(node) || t.isTSTypeAssertion(node)) {
+    return moduleReference(node.expression, bindings);
+  }
+  if (t.isMemberExpression(node) || t.isOptionalMemberExpression(node)) {
+    const binding = nodeModuleImport(node.property, node.computed);
+    if (binding && moduleReference(node.object, bindings) === 'module') return binding;
+  }
+}
+
+function recordModuleImport(node: t.ImportDeclaration, bindings: Map<string, ModuleBinding>) {
+  if (!isNodeModule(node.source.value) || node.importKind === 'type') return;
+  for (const specifier of node.specifiers) {
+    if (t.isImportSpecifier(specifier, { importKind: 'type' })) continue;
+    const binding = t.isImportSpecifier(specifier)
+      ? nodeModuleImport(specifier.imported)
+      : 'module';
+    if (binding) bindings.set(specifier.local.name, binding);
+  }
+}
+
+function recordModuleVariable(node: t.VariableDeclarator, bindings: Map<string, ModuleBinding>) {
+  const { id, init } = node;
+  const binding = moduleReference(init, bindings);
+  if (t.isIdentifier(id)) {
+    if (binding) bindings.set(id.name, binding);
+    return;
+  }
+  if (!t.isObjectPattern(id) || binding !== 'module') return;
+  for (const prop of id.properties) {
+    if (!t.isObjectProperty(prop) || !t.isIdentifier(prop.value)) continue;
+    const member = nodeModuleImport(prop.key, prop.computed);
+    if (member) bindings.set(prop.value.name, member);
+  }
+}
+
+/** Resolve the factory and its receiver before looking for calls, even above the import. */
+function nodeModuleBindings(nodes: readonly AstNode[]) {
+  // Keep the conventional bare names unless an explicit declaration overrides them.
+  const bindings = new Map<string, ModuleBinding>([
+    ['createRequire', 'createRequire'],
+    ['module', 'module'],
+  ]);
+  for (const node of nodes) {
+    if (!t.isProgram(node.parent)) continue;
+    for (const name of Object.keys(t.getOuterBindingIdentifiers(node))) bindings.delete(name);
+    if (t.isImportDeclaration(node)) recordModuleImport(node, bindings);
+    if (
+      t.isTSImportEqualsDeclaration(node) &&
+      node.importKind !== 'type' &&
+      loadsNodeModule(node.moduleReference)
+    ) {
+      bindings.set(node.id.name, 'module');
+    }
+  }
+  for (const node of nodes) {
+    if (t.isVariableDeclarator(node)) recordModuleVariable(node, bindings);
+  }
+  return bindings;
+}
+
 function isCreateRequireCall(
   node: t.Node | null | undefined,
-  createRequireNames: ReadonlySet<string>,
+  bindings: ReadonlyMap<string, ModuleBinding>,
 ): boolean {
-  if (!isCall(node)) return false;
-  const { callee } = node;
-  if (t.isIdentifier(callee)) return createRequireNames.has(callee.name);
-  return (
-    (t.isMemberExpression(callee) || t.isOptionalMemberExpression(callee)) &&
-    (callee.computed ? staticStringValue(callee.property) : staticMemberName(callee)) ===
-      'createRequire'
-  );
+  return isCall(node) && moduleReference(node.callee, bindings) === 'createRequire';
 }
 
 function isTypeReference(parent: AstNode): boolean {
@@ -125,27 +207,14 @@ function isTypeReference(parent: AstNode): boolean {
  */
 function fileBindings(nodes: readonly AstNode[]) {
   const requires = new Set(['require']);
-  // `import { createRequire as makeRequire } from 'node:module'` names it makeRequire.
-  const createRequireNames = new Set(['createRequire']);
-  for (const node of nodes) {
-    if (!t.isImportDeclaration(node) || !['module', 'node:module'].includes(node.source.value)) {
-      continue;
-    }
-    for (const s of node.specifiers) {
-      if (!t.isImportSpecifier(s)) continue;
-      const imported = t.isIdentifier(s.imported) ? s.imported.name : s.imported.value;
-      if (imported === 'createRequire') {
-        createRequireNames.add(s.local.name);
-      }
-    }
-  }
+  const modules = nodeModuleBindings(nodes);
   const types = new Set<string>();
   const values = new Set<string>();
   for (const node of nodes) {
     if (
       t.isVariableDeclarator(node) &&
       t.isIdentifier(node.id) &&
-      isCreateRequireCall(node.init, createRequireNames)
+      isCreateRequireCall(node.init, modules)
     ) {
       requires.add(node.id.name);
     }
@@ -156,7 +225,7 @@ function fileBindings(nodes: readonly AstNode[]) {
     else values.add(node.name);
   }
   for (const name of values) types.delete(name);
-  return { requires, createRequireNames, types };
+  return { requires, modules, types };
 }
 
 function isTypeOnly(
@@ -180,6 +249,14 @@ function isTypeOnly(
   );
 }
 
+/** Only `new class { ... }` makes construction visible without following a binding. */
+function constructedImmediately(member: AstNode): boolean {
+  const owner = member.parent?.parent;
+  return (
+    t.isClassExpression(owner) && t.isNewExpression(owner.parent) && owner.parent.callee === owner
+  );
+}
+
 /** Decorators and computed keys run at definition time, instance fields at construction. */
 function runsLater(parent: AstNode, child: AstNode): boolean {
   if (
@@ -187,16 +264,17 @@ function runsLater(parent: AstNode, child: AstNode): boolean {
     t.isClassPrivateProperty(parent) ||
     t.isClassAccessorProperty(parent)
   ) {
-    return !parent.static && parent.value === child;
+    return !parent.static && parent.value === child && !constructedImmediately(parent);
   }
   if (!t.isFunction(parent) || t.isDecorator(child)) return false;
   if ('key' in parent && parent.key === child) return false;
+  if (t.isClassMethod(parent, { kind: 'constructor' })) return !constructedImmediately(parent);
   const call = parent.parent;
   return parent.generator || !isCall(call) || call.callee !== parent;
 }
 
 const within = (outer: t.Node, inner: t.Node) =>
-  outer.start! <= inner.start! && inner.end! <= outer.end!;
+  nodeStart(outer) <= nodeStart(inner) && nodeEnd(inner) <= nodeEnd(outer);
 
 /** Whether `parent` can run without running `child`. */
 function maySkip(parent: AstNode, child: AstNode): boolean {
@@ -215,6 +293,20 @@ function maySkip(parent: AstNode, child: AstNode): boolean {
   );
 }
 
+/** An earlier statement or comma operand must run on every path to the load. */
+function precedesLoad(suspension: AstNode, load: AstNode): boolean {
+  for (let child = suspension; child.parent; child = child.parent) {
+    const parent = child.parent;
+    if (t.isFunction(parent) || maySkip(parent, child)) return false;
+    if (t.isBlockStatement(parent))
+      return within(parent, load) && nodeEnd(child) <= nodeStart(load);
+    if (t.isSequenceExpression(parent) && within(parent, load)) {
+      return nodeEnd(child) <= nodeStart(load);
+    }
+  }
+  return false;
+}
+
 /** Whether every path through `fn` itself (not a nested function) to `load` first suspends it. */
 function suspendsBefore(fn: t.Function, load: AstNode): boolean {
   return collectDescendants(fn.body).some((node: AstNode) => {
@@ -224,17 +316,7 @@ function suspendsBefore(fn: t.Function, load: AstNode): boolean {
     while (owner && !t.isFunction(owner)) owner = owner.parent;
     if (owner !== fn) return false;
     // `for await` suspends before its first iteration, even over an empty iterable.
-    if (forAwait && within(node.body, load)) return true;
-    // Else the await must run whenever its statement does, and that statement come
-    // before the load in a block that holds it.
-    let statement: AstNode = node;
-    while (statement.parent && !t.isBlockStatement(statement.parent)) {
-      if (t.isFunction(statement.parent)) return false;
-      if (maySkip(statement.parent, statement)) return false;
-      statement = statement.parent;
-    }
-    const block = statement.parent;
-    return !!block && within(block, load) && statement.end! <= load.start!;
+    return (forAwait && within(node.body, load)) || precedesLoad(node, load);
   });
 }
 
@@ -260,7 +342,7 @@ function loadKind(node: AstNode): ImportKind {
 
 function rawImportOf(
   node: AstNode,
-  { types, requires, createRequireNames }: ReturnType<typeof fileBindings>,
+  { types, requires, modules }: ReturnType<typeof fileBindings>,
 ): RawImport | undefined {
   switch (node.type) {
     case 'ImportDeclaration':
@@ -287,7 +369,7 @@ function rawImportOf(
       const { callee } = node;
       const loads = t.isIdentifier(callee)
         ? requires.has(callee.name)
-        : isCreateRequireCall(callee, createRequireNames);
+        : isCreateRequireCall(callee, modules);
       if (!loads) return;
       return {
         specifier: staticStringValue(node.arguments[0]),
@@ -328,11 +410,10 @@ function resolveWritten(
     return suffixes.map((suffix) => base + suffix).find((file) => sourceFiles.has(file));
   }
   if (!commonJs) return undefined;
-  const firstSourceWith = (base: string, endings: readonly string[]) =>
-    endings.map((ending) => base + ending).find((file) => sourceFiles.has(file));
   const asFile = (base: string) =>
-    firstSourceWith(base, COMMONJS_FILE_SUFFIXES) ??
+    COMMONJS_FILE_SUFFIXES.map((suffix) => base + suffix).find((file) => sourceFiles.has(file)) ??
     (existsSync(path.join(root, `${base}.json`)) ? `${base}.json` : undefined);
+  const asIndex = (base: string) => asFile(path.posix.join(base, 'index'));
   const file = asFile(written);
   if (file) return file;
   // Node tries the package.json `main` as a file, then as a directory, then this directory's index.
@@ -348,13 +429,11 @@ function resolveWritten(
       const entry = path.posix.join(written, main);
       // `false`: an extended `main` (./entry.js) maps to its source; a bare one falls to asFile.
       const found =
-        resolveWritten(root, entry, sourceFiles, false) ??
-        asFile(entry) ??
-        firstSourceWith(entry, COMMONJS_INDEX_SUFFIXES);
+        resolveWritten(root, entry, sourceFiles, false) ?? asFile(entry) ?? asIndex(entry);
       if (found) return found;
     }
   }
-  return firstSourceWith(written, COMMONJS_INDEX_SUFFIXES);
+  return asIndex(written);
 }
 
 export interface SourceImportScan {
