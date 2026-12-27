@@ -264,6 +264,22 @@ describe('characterChunk', () => {
     },
   );
 
+  it('advances when a surrogate snap would stall overlap at the previous start (#4814)', () => {
+    const content = 'abc😀😀';
+    const chunks: ReturnType<typeof characterChunk> = [];
+    for (const chunk of iterateCharacterChunks(content, 1, 1, 3, 2)) {
+      chunks.push(chunk);
+      if (chunks.length > content.length + 2) break;
+    }
+    expect(chunks.length).toBeGreaterThan(0);
+    expect(chunks.length).toBeLessThanOrEqual(content.length);
+    for (let i = 1; i < chunks.length; i++) {
+      expect(chunks[i].startOffset).toBeGreaterThan(chunks[i - 1].startOffset);
+    }
+    expect(chunks.at(-1)?.endOffset).toBe(content.length);
+    assertUtf16SafeChunks(content, chunks, 1);
+  });
+
   it('keeps ASCII offsets, overlap, and BMP line tracking unchanged', () => {
     const ascii = 'x'.repeat(3000);
     const asciiChunks = characterChunk(ascii, 1, 1, 1200, 120);

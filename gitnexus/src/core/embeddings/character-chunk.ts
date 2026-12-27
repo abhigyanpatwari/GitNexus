@@ -89,9 +89,10 @@ export function* iterateCharacterChunks(
       startLine: startLine + relativeStart,
       endLine: startLine + relativeEnd,
     };
+    const start = offset;
     offset = snapInclusiveStart(content, end - overlap);
     if (offset >= content.length || end >= content.length) break;
-    if (offset <= (chunkIndex > 1 ? end - chunkSize : 0)) offset = end;
+    if (offset <= start) offset = end;
   }
 }
 
