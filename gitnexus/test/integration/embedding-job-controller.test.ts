@@ -11,6 +11,7 @@ import {
 } from '../../src/storage/repo-manager.js';
 import type { RepoMeta } from '../../src/storage/repo-meta.js';
 import { runPublishedEmbeddingJob } from '../../src/core/embeddings/embedding-job.js';
+import { embeddingJobDirectory } from '../../src/storage/embedding-job.js';
 import type { EmbeddableNode } from '../../src/core/embeddings/types.js';
 import { VectorStore } from '../../src/core/lbug/vector-store.js';
 import { runFullAnalysis } from '../../src/core/run-analyze.js';
@@ -1013,8 +1014,12 @@ describe('published graph embedding job controller', () => {
         worktreePaths.storagePath,
         worktreeMeta!.graphPath ?? 'lbug',
       );
-      if (process.platform !== 'win32') expect(recordedGraphPath).not.toBe(worktreePaths.lbugPath);
-      expect(await fs.realpath(recordedGraphPath)).toBe(await fs.realpath(worktreePaths.lbugPath));
+      const requestedGraphPath = path.join(
+        await embeddingJobDirectory(path.dirname(path.resolve(worktreePaths.lbugPath))),
+        path.basename(worktreePaths.lbugPath),
+      );
+      if (process.platform !== 'win32') expect(recordedGraphPath).not.toBe(requestedGraphPath);
+      expect(await fs.realpath(recordedGraphPath)).toBe(await fs.realpath(requestedGraphPath));
       expect(submitted).toEqual([]);
 
       await fs.writeFile(path.join(worktree, 'source.ts'), `export const changed = '${marker}';\n`);
