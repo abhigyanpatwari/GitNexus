@@ -331,4 +331,36 @@ describe('RustWorkspaceExtractor', () => {
     const contracts = result.links.map((l) => l.contract).sort();
     expect(contracts).toEqual(['shared::Token', 'shared::User']);
   });
+
+  it.each([
+    ['one line (control)', 'use shared::{Bar, Foo};\n', ['Bar', 'Foo']],
+    ['wrapped by rustfmt', 'use shared::{\n    Bar,\n    Foo,\n};\n', ['Bar', 'Foo']],
+    [
+      'wrapped under a module path',
+      'use shared::model::{\n    Bar,\n    Foo,\n};\n',
+      ['Bar', 'Foo'],
+    ],
+    [
+      'next to other declarations (control)',
+      'use std::fmt;\nuse shared::Foo;\nuse shared::Bar;\n',
+      ['Bar', 'Foo'],
+    ],
+  ])('links a use declaration %s', async (_name, source, symbols) => {
+    await writeFile('lib/Cargo.toml', '[package]\nname = "shared"\nversion = "0.1.0"\n');
+    await writeFile(
+      'app/Cargo.toml',
+      '[package]\nname = "myapp"\nversion = "0.1.0"\n\n[dependencies]\nshared = { path = "../lib" }\n',
+    );
+    await writeFile('app/src/main.rs', source);
+    const result = await extractRustWorkspaceLinks(
+      { lib: 'shared', app: 'myapp' },
+      new Map([
+        ['lib', path.join(tmpDir, 'lib')],
+        ['app', path.join(tmpDir, 'app')],
+      ]),
+    );
+    expect(result.links.map((link) => link.contract).sort()).toEqual(
+      symbols.map((s) => `shared::${s}`),
+    );
+  });
 });

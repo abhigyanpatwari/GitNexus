@@ -137,7 +137,8 @@ async function scanImports(repoPath: string, knownCrates: Set<string>): Promise<
     //   use crate_name::module::Type;
     //   use crate_name::{Type1, Type2};
     //   use crate_name::module::{Type1, Type2};
-    const useRegex = /^use\s+(\w+)::(.+);/gm;
+    // A declaration runs to its `;`, over several lines when rustfmt wraps the group.
+    const useRegex = /^use\s+(\w+)::([^;]+);/gm;
     let match;
     while ((match = useRegex.exec(content)) !== null) {
       const crateName = match[1];
