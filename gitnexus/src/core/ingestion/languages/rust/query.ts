@@ -42,6 +42,13 @@ const RUST_SCOPE_QUERY = `
   body: (enum_variant_list
     (enum_variant name: (identifier) @declaration.name body: (ordered_field_declaration_list)) @declaration.constructor))
 
+;; Preserve the right-hand side so an imported alias resolves in its
+;; declaring scope, even when the caller has a namesake in scope.
+(type_item
+  name: (type_identifier) @declaration.name
+  type_parameters: (type_parameters)? @declaration.type-parameters
+  type: (_) @declaration.field-type) @declaration.type_alias
+
 ;; Declarations — union
 ;; Tagged @declaration.struct (→ Struct label), NOT @declaration.union.
 ;; Historically forced: the registry-primary gates (isLinkableLabel,

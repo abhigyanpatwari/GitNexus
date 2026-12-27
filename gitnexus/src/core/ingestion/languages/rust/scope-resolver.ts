@@ -32,12 +32,14 @@ import {
   prepareRustQualifiedCalls,
   resolveRustQualifiedCallee,
   resolveRustQualifiedFreeCall,
+  rustImportWorkspaceOf,
   rustTraitCallRejection,
 } from './qualified-call.js';
 import { populateRustRangeBindings } from './range-binding.js';
 import {
   isClassLike,
   findClassBindingInScope,
+  lookupNameClaim,
   resolveAmbiguousInheritanceBaseViaImports,
 } from '../../scope-resolution/scope/walkers.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
@@ -48,7 +50,7 @@ import type { KnowledgeGraph } from '../../../graph/types.js';
 import { generateId } from '../../../../lib/utils.js';
 import { rustIsGlobalNameFallbackPlausible } from './name-fallback-visibility.js';
 import { rustImportRestrictionKey } from './module-tree.js';
-import { loadRustResolutionConfig } from './cargo-targets.js';
+import { loadRustResolutionConfig, rustCargoTargetRoots } from './cargo-targets.js';
 
 /**
  * Emit Rust `S IMPLEMENTS T` edges from `impl T for S` trait implementations.
@@ -204,6 +206,28 @@ function restoreConstructorTypes(scope: Scope, scopes: ScopeResolutionIndexes): 
   }
 }
 
+/** A file shared by multiple crates can import a different item in each.
+ * Preserve the import edges, but a call needs one definition. Re-exports
+ * through distinct files can still agree on that definition. */
+const invocationRejection: NonNullable<ScopeResolver['invocationRejection']> = (
+  definition,
+  site,
+  file,
+  scopes,
+) => {
+  const rejected = rustTraitCallRejection(site, scopes);
+  if (rejected || definition.filePath === file || site.explicitReceiver) return rejected;
+  const config = rustImportWorkspaceOf(scopes)?.resolutionConfig;
+  if ((rustCargoTargetRoots(config, file)?.size ?? 0) < 2) return;
+  const head = site.rawQualifiedName?.split('::', 1)[0].trim();
+  const { imports } = lookupNameClaim(site.inScope, head ?? site.name, scopes, {
+    purpose: head === undefined ? 'value' : 'type',
+  });
+  if (imports.length < 2) return;
+  const first = imports[0].targetDefId ?? imports[0].targetFile;
+  if (imports.some((edge) => (edge.targetDefId ?? edge.targetFile) !== first)) return 'unknown';
+};
+
 // A graph ID can collapse two declarations with the same short name in
 // different inline modules. Never attach a method to the one that happened
 // to be indexed first unless its declaration matches the resolved receiver.
@@ -254,11 +278,13 @@ export const rustScopeResolver: ScopeResolver = {
 
   arityCompatibility: (callsite, def) => rustArityCompatibility(def, callsite),
 
+  // A local `make` cannot shadow `build::Alias::make()`. The path's head
+  // still goes through the Rust resolver's lexical and visibility checks.
+  qualifiedFreeCallOutranksNameClaim: true,
   resolveQualifiedFreeCall: (site, callerParsed, scopes, workspaceIndex, allFilePaths) =>
     resolveRustQualifiedFreeCall(site, callerParsed, scopes, workspaceIndex, allFilePaths),
 
-  invocationRejection: (_definition, site, _filePath, scopes) =>
-    rustTraitCallRejection(site, scopes),
+  invocationRejection,
 
   resolveQualifiedCallee: resolveRustQualifiedCallee,
 
