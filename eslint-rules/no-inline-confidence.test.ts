@@ -3,7 +3,7 @@ import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import tsParser from '@typescript-eslint/parser';
 import { ESLint, RuleTester } from 'eslint';
-import rule from './no-inline-confidence.mjs';
+import rule from './no-inline-confidence.ts';
 
 RuleTester.describe = describe;
 RuleTester.it = it;
@@ -51,6 +51,7 @@ tester.run('no-inline-confidence', rule, {
     { code: 'const e = { confidence: c * 0.8 };', errors: [error] },
     { code: 'const e = { confidence: x ?? 0.5 };', errors: [error] },
     { code: 'const e = { confidence: 0.85 as number };', errors: [error] },
+    { code: 'const confidence = mean([0.8, , 0.9]);', errors: [error, error] },
     { code: 'const confidence = (0.85 satisfies number)!;', errors: [error] },
     { code: 'const confidence = () => 0.85;', errors: [error] },
     {

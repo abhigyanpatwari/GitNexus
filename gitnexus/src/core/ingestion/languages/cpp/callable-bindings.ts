@@ -388,8 +388,9 @@ export function collapseCppRedeclarations(
   defs: readonly SymbolDefinition[],
   scopes: ScopeResolutionIndexes,
   caller?: LookupSite,
+  visible?: (def: SymbolDefinition) => boolean,
 ): SymbolDefinition[] {
-  if (defs.length < 2) return [...defs];
+  if (defs.length < 2) return visible ? defs.filter(visible) : [...defs];
   const groups = new Map<string | SymbolDefinition, SymbolDefinition[]>();
   for (const def of defs) {
     const key = callableRedeclarationSignature(def) ?? def;
@@ -397,6 +398,10 @@ export function collapseCppRedeclarations(
     if (group) group.push(def);
     else groups.set(key, [def]);
   }
-  if (groups.size === defs.length) return [...defs];
-  return [...groups.values()].flatMap((group) => mergeRedeclarations(group, scopes, caller));
+  if (groups.size === defs.length) return visible ? defs.filter(visible) : [...defs];
+  // Visibility admits an overload, not just a single spelling of it. A
+  // visible prototype can still link to its implementation in another file.
+  return [...groups.values()].flatMap((group) =>
+    !visible || group.some(visible) ? mergeRedeclarations(group, scopes, caller) : [],
+  );
 }

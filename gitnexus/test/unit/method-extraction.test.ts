@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
   javascriptProvider,
   typescriptProvider,
@@ -1919,6 +1919,57 @@ describe('C++ MethodExtractor', () => {
       expect(params[0].isOptional).toBe(false);
       expect(params[1].name).toBe('priority');
       expect(params[1].isOptional).toBe(true);
+    });
+
+    // Access through parent can produce a new wrapper for the same native node.
+    function watchReads(tree: Parser.Tree, property: 'namedChildren' | 'previousNamedSibling') {
+      let proto = Object.getPrototypeOf(tree.rootNode);
+      while (proto && !Object.hasOwn(proto, property)) proto = Object.getPrototypeOf(proto);
+      if (!proto) throw new Error(`Tree-sitter getter not found for ${property}`);
+      return vi.spyOn(proto as Parser.SyntaxNode, property, 'get');
+    }
+
+    it('skips sibling scans outside class bodies, including namespace templates', () => {
+      const tree = parseCPP(`
+        struct T {};
+        void top() {}
+        namespace api { int n; void scoped() {} template<class U> void put() {} }
+      `);
+      const definitions = tree.rootNode.descendantsOfType('function_definition');
+      expect(definitions).toHaveLength(3);
+      const siblings = watchReads(tree, 'previousNamedSibling');
+      try {
+        for (const node of definitions) {
+          expect(cppMethodConfig.extractVisibility(node)).toBe('private');
+        }
+        expect(siblings).not.toHaveBeenCalled();
+      } finally {
+        siblings.mockRestore();
+      }
+    });
+
+    it('reads the access labels of a wide class once, including template members', () => {
+      const fields = Array.from({ length: 256 }, (_, i) => `int v${i};`).join(' ');
+      const tree = parseCPP(
+        `class T { public: ${fields} protected: template<class U> void f() {} };`,
+      );
+      const body = tree.rootNode.descendantsOfType('field_declaration_list')[0];
+      const declarations = tree.rootNode.descendantsOfType('field_declaration');
+      const method = tree.rootNode.descendantsOfType('function_definition')[0];
+      const siblings = watchReads(tree, 'previousNamedSibling');
+      const children = watchReads(tree, 'namedChildren');
+      try {
+        for (const field of declarations) {
+          expect(cppMethodConfig.extractVisibility(field)).toBe('public');
+        }
+        expect(cppMethodConfig.extractVisibility(method)).toBe('protected');
+        expect(siblings).not.toHaveBeenCalled();
+        const reads = children.mock.contexts as Parser.SyntaxNode[];
+        expect(reads.filter((n) => n.tree === tree && n.id === body.id)).toHaveLength(1);
+      } finally {
+        children.mockRestore();
+        siblings.mockRestore();
+      }
     });
 
     it('extracts access specifier visibility correctly', () => {

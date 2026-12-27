@@ -114,7 +114,7 @@ Build the CLI with `npm run build` from `gitnexus/`. Run any provider independen
 | Command | Compiler and language version | What the compiler supplies |
 | --- | --- | --- |
 | `npm run test:conformance:c` | Clang with C17 | Declaration IDs, file-local or external linkage, calls through prototypes and argument-count diagnostics |
-| `npm run test:conformance:cpp` | Clang++ and G++ with C++20 | Overload and member selections, ambiguity, and a cross-compiler check for braced zero |
+| `npm run test:conformance:cpp` | Clang++ with C++20 and C++23, G++ with C++20 | Overload and member selections, ambiguity, and a cross-compiler check for braced zero. Only `cpp-template-size-literals` uses C++23. |
 | `npm run test:conformance:csharp` | .NET SDK 8 or newer with C# 12 | Roslyn symbols for calls, reduced extension methods, explicit constructors and compiler diagnostics |
 | `npm run test:conformance:swift` | Swift 6.4.3 with JSON AST output | Declaration identities and calls after type checking, including subscripts, shadowed bindings and imports between source modules |
 | `npm run test:conformance:kotlin` | Kotlin 2.2.21 and JDK 21 | K2 front-end symbols, overload selection and diagnostics |

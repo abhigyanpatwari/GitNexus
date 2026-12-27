@@ -1,26 +1,11 @@
-import { afterAll, beforeAll, describe, expect, it } from '../../../support/fixtures.js';
-import fs from 'node:fs/promises';
-import os from 'node:os';
-import path from 'node:path';
-import { runPipelineFromRepo } from '../../../../../dist/core/ingestion/pipeline.js';
+import { describe, expect, getRelationships, it, useFixture } from '../../../support/fixtures.js';
 
 describe('C++ calls qualified through a namespace alias', () => {
-  let root: string;
-  let result: Awaited<ReturnType<typeof runPipelineFromRepo>>;
-  beforeAll(async () => {
-    root = await fs.mkdtemp(path.join(os.tmpdir(), 'cpp-namespace-alias-calls-'));
-    await fs.writeFile(
-      path.join(root, 'lib.h'),
-      `
-namespace a { namespace b { void process(); } }
-namespace shared = a::b;
-`,
-    );
-    await fs.writeFile(path.join(root, 'other.h'), 'namespace h { void process(); }\n');
-    await fs.writeFile(
-      path.join(root, 'main.cpp'),
-      `
-#include "lib.h"
+  const result = useFixture('cpp-namespace-alias-calls', {
+    'lib.h': `namespace a { namespace b { void process(); } }
+namespace shared = a::b;`,
+    'other.h': 'namespace h { void process(); }',
+    'main.cpp': `#include "lib.h"
 #include "other.h"
 namespace x = a::b;
 namespace y = x;
@@ -75,28 +60,19 @@ void from_anonymous() { anon::process(); }
 namespace n2 {
 namespace { namespace q = ::a::b; }
 namespace q { void process(); }
-void anonymous_hidden() { q::process(); }
+void anonymous_ambiguous() { q::process(); }
 }
+void anonymous_hidden() { n2::q::process(); }
 namespace outer4 {
 inline namespace v4 { namespace lib4 { namespace api = ::a::b; } }
 void inline_head() { lib4::api::process(); }
-}
-`,
-    );
-    result = await runPipelineFromRepo(root, () => {}, {});
-  }, 120000);
-  afterAll(async () => {
-    if (root) await fs.rm(root, { recursive: true, force: true });
+}`,
   });
+
   function targets(caller: string): string[] {
-    return [...result.graph.iterRelationships()]
-      .filter(
-        (edge) =>
-          edge.type === 'CALLS' &&
-          result.graph.getNode(edge.sourceId)?.properties.name === caller &&
-          result.graph.getNode(edge.targetId)?.properties.name === 'process',
-      )
-      .map((edge) => edge.targetId)
+    return getRelationships(result(), 'CALLS')
+      .filter(({ source, target }) => source === caller && target === 'process')
+      .map(({ rel }) => rel.targetId)
       .sort();
   }
   it.each([
@@ -130,10 +106,101 @@ void inline_head() { lib4::api::process(); }
   it.each(['member_dot', 'member_arrow'])('%s calls the object, not an alias', (caller) => {
     expect(targets(caller)).toEqual(['Method:main.cpp:Gadget.process#0']);
   });
-  it('lets a direct namespace member hide an alias from an anonymous namespace', () => {
+  it('prefers a direct member to an unnamed namespace in qualified lookup', () => {
     expect(targets('anonymous_hidden')).toEqual(['Function:main.cpp:process#0']);
+  });
+  it('leaves conflicting direct and unnamed declarations ambiguous in unqualified lookup', () => {
+    expect(targets('anonymous_ambiguous')).toEqual([]);
   });
   it('ignores an alias declared after the call', () => {
     expect(targets('before_alias')).toEqual([]);
+  });
+});
+
+describe('C++ namespace alias visibility', () => {
+  const aliases = useFixture('cpp-alias-visibility', {
+    'lib.h': `namespace a { void process(); }
+namespace x = a;`,
+    'test.cpp': `#include "lib.h"
+namespace client { namespace x { void process(); } }
+namespace client { void call() { x::process(); } }
+void direct() { x::process(); }
+namespace nested { struct x { static void process(); }; }
+namespace nested { void class_call() { x::process(); } }`,
+    'anon.cpp': `#include "lib.h"
+namespace { struct x { static void process() {} };
+void anonymous_class() { x::process(); } }`,
+    'global.cpp': `namespace target { void process(); }
+namespace { namespace x = target; }
+struct x { static void process(); };
+void global_class() { ::x::process(); }`,
+  });
+
+  it.each([
+    ['call', 'Function:test.cpp:process#0'],
+    ['direct', 'Function:lib.h:process#0'],
+    ['class_call', 'Method:test.cpp:nested.x.process#0'],
+    ['anonymous_class', 'Method:anon.cpp:@anon1.x.process#0'],
+    ['global_class', 'Method:global.cpp:x.process#0'],
+  ])('selects the declaration visible to %s', (caller, target) => {
+    const calls = getRelationships(aliases(), 'CALLS').filter(({ source }) => source === caller);
+    expect(calls.map(({ rel }) => rel.targetId)).toEqual([target]);
+  });
+});
+
+describe('C++ invalid namespace alias calls', () => {
+  const invalid = useFixture('cpp-namespace-alias-rejections', {
+    'decoy.cpp': 'namespace x { void work(); } namespace y { void work(); }',
+    'conflict.cpp': `namespace source { int value; void work(); namespace impl { void work(); } }
+int occupied;
+namespace occupied = source;
+void variable() { occupied::work(); }
+namespace client {
+using source::value;
+namespace value = source;
+void imported() { value::work(); }
+}
+void block() {
+  { using namespace source; }
+  namespace escaped = impl;
+  escaped::work();
+}`,
+    'main.cpp': `namespace lib { void work(); void pick(int); }
+void early() { x::work(); }
+namespace x = lib;
+void escaped() { { namespace y = lib; } y::work(); }
+void bad_conversion() { x::pick("text"); }
+void no_template() { x::pick<int>(1); }
+namespace first { void choose(long); void choose(unsigned long); }
+namespace second { void choose(int); }
+namespace a = first;
+void tied() { a::choose(1); }
+namespace mixed {
+inline namespace v1 { namespace api = first; }
+inline namespace v2 { namespace api = second; }
+}
+void ambiguous() { mixed::api::choose(1); }
+namespace empty { namespace x {} }
+namespace empty { void hidden() { x::work(); } }
+namespace later {}
+namespace z = later;
+void before_using() { z::work(); }
+namespace later { using lib::work; }
+namespace api { namespace detail { void work(); } }
+namespace client {
+namespace api {}
+namespace wrong = api::detail;
+void missing_child() { wrong::work(); }
+}
+namespace conflict {
+inline namespace v1 { namespace api {} }
+inline namespace v2 { namespace api {} }
+namespace wrong = api::detail;
+void ambiguous_head() { wrong::work(); }
+}`,
+  });
+
+  it('does not borrow a declaration from another file, scope or overload', () => {
+    expect(getRelationships(invalid(), 'CALLS')).toEqual([]);
   });
 });
