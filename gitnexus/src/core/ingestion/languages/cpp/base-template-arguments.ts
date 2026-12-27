@@ -107,6 +107,32 @@ function qualifiedName(term: Extract<CppTypeTerm, { name: string }>) {
   return prefix + '::' + term.name;
 }
 
+// The class-scope pass already reads these facts. Keep only the exceptional
+// declarations whose argument positions differ from the list of bindings.
+const positionalClasses = new WeakMap<ScopeResolutionIndexes, Map<string, CppTemplateFacts>>();
+
+export function registerPositionalClass(
+  scopes: ScopeResolutionIndexes,
+  owner: SymbolDefinition,
+  facts: CppTemplateFacts,
+) {
+  let classes = positionalClasses.get(scopes);
+  if (!classes) {
+    classes = new Map();
+    positionalClasses.set(scopes, classes);
+  }
+  classes.set(owner.nodeId, facts);
+}
+
+function validAliasArguments(owner: SymbolDefinition, args: ArgumentList, info?: CppTemplateFacts) {
+  if ((info?.parameterSlots ?? owner.typeParameters)?.length !== args.length) return false;
+  return args.every((arg, index) => {
+    const kind = info?.parameterKinds?.[index];
+    if (!arg || !kind) return false;
+    return !!arg.isValue === (kind !== 'type');
+  });
+}
+
 /** Compare only explicit template qualifiers. Intern compound arguments for
  * this one lookup so e.g. D<T> : B<Pair<T, T>> cannot double the size of the
  * substituted type at every hop. No state is shared between instantiations. */
@@ -120,6 +146,8 @@ export function templateArgumentKeys(
   let expanding: Set<string> | undefined;
   let aliases: Map<string, Argument | undefined> | undefined;
   let remaining = MAX_DECLARATION_EXPANSIONS;
+  const positional = positionalClasses.get(scopes);
+
   function compound(name: string, args: ArgumentList): Argument | undefined {
     if (args.includes(undefined)) return;
     compounds ??= new Map();
@@ -169,8 +197,8 @@ export function templateArgumentKeys(
     const parsed = typeof list === 'string' ? parseArguments(list, scopes) : list;
     if (!parsed) return;
     const owner = origin && 'nodeId' in origin ? origin : undefined;
-    const slots = owner?.type === 'Typedef' ? facts(owner)?.parameterSlots : undefined;
-    const params = slots ?? owner?.typeParameters;
+    const info = owner && (owner.type === 'Typedef' ? facts(owner) : positional?.get(owner.nodeId));
+    const params = info?.parameterSlots ?? owner?.typeParameters;
     function lookup(name: string): Argument | undefined {
       if (CPP_FUNDAMENTAL_POINTEE.test(name)) return { id: name, cv: 'none' };
       if (VALUE_ARGUMENT.test(name)) return { id: name, cv: 'none', isValue: true };
@@ -260,36 +288,25 @@ export function templateArgumentKeys(
     return true;
   }
 
-  function validAliasArguments(
-    owner: SymbolDefinition,
-    args: ArgumentList,
-    info?: CppTemplateFacts,
-  ) {
-    if ((info?.parameterSlots ?? owner.typeParameters)?.length !== args.length) return false;
-    return args.every((arg, index) => {
-      const kind = info?.parameterKinds?.[index];
-      if (!arg || !kind) return false;
-      return !!arg.isValue === (kind !== 'type');
-    });
-  }
-
   function complete(
     owner: SymbolDefinition | undefined,
     args: (Argument | undefined)[],
   ): ArgumentList | undefined {
     if (!owner) return args;
+    const special = positional?.get(owner.nodeId);
+    const checkPositions = owner.type === 'Typedef' || special;
     // Fully supplied class type arguments require neither conversion nor defaults.
     if (
-      owner.type !== 'Typedef' &&
+      !checkPositions &&
       args.length >= (owner.typeParameters?.length ?? 0) &&
       !args.some((arg) => arg?.isValue)
     )
       return args;
-    const info = facts(owner);
+    const info = special ?? facts(owner);
     for (let i = 0; i < args.length; i++)
       args[i] = bindValue(owner, info?.parameterKinds?.[i], args[i], args);
     if (!fillDefaults(owner, args, info)) return;
-    if (owner.type === 'Typedef' && !validAliasArguments(owner, args, info)) return;
+    if (checkPositions && !validAliasArguments(owner, args, info)) return;
     return args;
   }
 

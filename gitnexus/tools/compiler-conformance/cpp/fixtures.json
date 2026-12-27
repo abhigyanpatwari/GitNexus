@@ -58,6 +58,12 @@
     "edges": 9
   },
   {
+    "project": "cpp-conditional-templates",
+    "families": ["read"],
+    "sites": 9,
+    "edges": 9
+  },
+  {
     "project": "cpp-template-arguments",
     "families": ["read"],
     "sites": 14,

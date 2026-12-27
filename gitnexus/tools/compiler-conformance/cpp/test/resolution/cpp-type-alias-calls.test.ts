@@ -1592,6 +1592,57 @@ describe('C++ type-alias qualified calls', () => {
     `,
   });
 
+  const positionalBases = useFixture('cpp-positional-bases', {
+    'main.cpp': `
+      namespace ns { using Int = int; }
+      struct Widget {};
+      struct Other {};
+      template<class T> struct B { void run() {} };
+      template<ns::Int, class T> struct D : B<T> {};
+      template<class T, ns::Int, class U = T> struct Middle : B<U> {};
+      template<class T> using Via = D<1, T>;
+      void positional(D<1, Widget> d) { d.B<Widget>::run(); }
+      void wrongBase(D<1, Widget> d) { d.B<Other>::run(); }
+      void wrongSlot(D<Widget, Widget> d) { d.B<Widget>::run(); }
+      void extraSlot(D<1, Widget, Other> d) { d.B<Widget>::run(); }
+      void missingSlot(Middle<Widget> d) { d.B<Widget>::run(); }
+      void defaultSlot(Middle<Widget, 1> d) { d.B<Widget>::run(); }
+      void viaSlot(Via<Widget> d) { d.B<Widget>::run(); }
+    `,
+  });
+
+  it('resolves positional class arguments through bases, defaults and dependent aliases', () => {
+    const result = positionalBases();
+    expect(result.scopeExtractionFailures).toEqual([]);
+    expect(findDanglingEdges(result)).toEqual([]);
+    for (const caller of ['positional', 'defaultSlot', 'viaSlot']) {
+      expect(runTarget(result, caller)).toEqual([
+        expect.stringMatching(/^Method:main\.cpp:B\.run#0(?:~c:\w+)?$/),
+      ]);
+    }
+  });
+
+  const guardedFriends = useFixture('cpp-guarded-friends', {
+    'main.cpp': `
+      #define FEATURE 1
+      class Host {
+      #if 0
+        friend class Disabled;
+      #elif defined(FEATURE)
+        friend class Client;
+        class Inner { friend class Visitor; };
+      #else
+        friend class Alternate;
+      #endif
+        void run() {}
+      };
+      struct Client { void enabled(Host h) { h.run(); } };
+      struct Disabled { void disabled(Host h) { h.run(); } };
+      struct Alternate { void alternate(Host h) { h.run(); } };
+      struct Visitor { void nestedOnly(Host h) { h.run(); } };
+    `,
+  });
+
   const impl = 'Method:main.cpp:Impl.run#0';
   const api = 'Method:main.cpp:api.Impl.run#0';
   const header = 'Method:api.h:api.Impl.run#0';
@@ -1607,6 +1658,14 @@ describe('C++ type-alias qualified calls', () => {
     ['wrongKind', unnamedParameters, []],
     ['wrongFirst', unnamedParameters, []],
     ['wrongLast', unnamedParameters, []],
+    ['wrongBase', positionalBases, []],
+    ['wrongSlot', positionalBases, []],
+    ['extraSlot', positionalBases, []],
+    ['missingSlot', positionalBases, []],
+    ['enabled', guardedFriends, ['Method:main.cpp:Host.run#0']],
+    ['disabled', guardedFriends, []],
+    ['alternate', guardedFriends, []],
+    ['nestedOnly', guardedFriends, []],
     ['viaUsing', simple, [impl]],
     ['viaTypedef', simple, [impl]],
     ['chain', simple, [impl]],

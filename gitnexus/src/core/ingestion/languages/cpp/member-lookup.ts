@@ -22,6 +22,7 @@ import { parameterShapeIdTag } from '../../utils/method-props.js';
 import { syntaxOffsets, withoutTypeComments } from '../../utils/type-parameters.js';
 import { cppInlineNamespaceNames } from './adl.js';
 import { computeCppDeclarationArity } from './arity-metadata.js';
+import { conditionalFriends } from './friend-conditions.js';
 import {
   cppParameterSlots,
   cppTemplateParameterName,
@@ -759,9 +760,11 @@ function fixedAliasArity(alias: SyntaxNode, template: SyntaxNode) {
 /** Only ordinary, fixed arities can be checked without instantiation. */
 function templateParameterFacts(template: SyntaxNode, target: string | ReadonlySet<string>) {
   if (directChildOfType(template, 'requires_clause')) return;
+  const params = template.childForFieldName('parameters')?.namedChildren;
+  if (!params) return;
   const parameterKinds: ReturnType<typeof parameterKind>[] = [];
   let required = 0;
-  for (const param of template.childForFieldName('parameters')?.namedChildren ?? []) {
+  for (const param of params) {
     if (param.type === 'comment') continue;
     if (!permitsFixedTarget(param, target)) return;
     parameterKinds.push(parameterKind(param));
@@ -769,8 +772,10 @@ function templateParameterFacts(template: SyntaxNode, target: string | ReadonlyS
   }
   const total = parameterKinds.length;
   if (!total) return;
+  const parameterSlots = cppParameterSlots(params);
   return {
     parameterKinds,
+    ...(parameterSlots && { parameterSlots }),
     templateArity: total,
     requiredTemplateArity: required < total ? required : undefined,
   };
@@ -799,6 +804,7 @@ function isForwardDeclaration(node: SyntaxNode): boolean {
  * namespace. A qualified friend instead names an existing declaration. */
 function classFriendTarget(
   node: SyntaxNode,
+  body: SyntaxNode,
 ): Pick<CapturedClassFriend, 'target' | 'relative' | 'member'> | undefined {
   const target = node.namedChild(0);
   if (target?.type === 'declaration') return memberFriendTarget(target);
@@ -810,9 +816,8 @@ function classFriendTarget(
   // A nested class can befriend an earlier declaration in an enclosing
   // class. Its scope bindings become available after capture.
   const parts = [spelling];
-  for (let parent = node.parent; parent; parent = parent.parent) {
-    if (parent.type === 'field_declaration_list' && parent.id !== node.parent?.id)
-      return { target: spelling, relative: true };
+  for (let parent = body.parent; parent; parent = parent.parent) {
+    if (parent.type === 'field_declaration_list') return { target: spelling, relative: true };
     if (parent.type !== 'namespace_definition') continue;
     const name = parent.childForFieldName('name');
     // The owning namespace has an identity but no writable name.
@@ -845,21 +850,30 @@ function captureMemberDeclarations(
   childQualifiedName: string,
   usings: CapturedMemberUsing[],
   friends: CapturedClassFriend[],
+  possible: ReturnType<typeof conditionalFriends>,
 ): void {
+  function addFriend(node: SyntaxNode) {
+    const target = classFriendTarget(node, body);
+    if (target) friends.push({ childName, childQualifiedName, ...target });
+  }
   for (let i = 0; i < body.namedChildCount; i++) {
     const child = body.namedChild(i);
     if (child?.type === 'using_declaration') {
       const parsed = parseMemberUsing(child, childName, childQualifiedName);
       if (parsed) usings.push(parsed);
     } else if (child?.type === 'friend_declaration') {
-      const target = classFriendTarget(child);
-      if (target) friends.push({ childName, childQualifiedName, ...target });
+      addFriend(child);
+    } else if (child?.type === 'preproc_if' || child?.type === 'preproc_ifdef') {
+      for (const friend of child.descendantsOfType('friend_declaration')) {
+        if (possible(friend, body)) addFriend(friend);
+      }
     }
   }
 }
 
 export function captureCppMemberLookupFacts(root: SyntaxNode, filePath: string): void {
   const classFriends: CapturedClassFriend[] = [];
+  const possible = conditionalFriends(root);
   const baseEdges: CapturedBaseEdge[] = [];
   const memberUsings: CapturedMemberUsing[] = [];
   const typeNames: CapturedTypeName[] = [];
@@ -879,7 +893,8 @@ export function captureCppMemberLookupFacts(root: SyntaxNode, filePath: string):
     const bases = directChildOfType(node, 'base_class_clause');
     if (bases) captureBaseEdges(bases, childName, qualified, baseEdges);
     const body = directChildOfType(node, 'field_declaration_list');
-    if (body) captureMemberDeclarations(body, childName, qualified, memberUsings, classFriends);
+    if (body)
+      captureMemberDeclarations(body, childName, qualified, memberUsings, classFriends, possible);
     else if (isForwardDeclaration(node)) record(node, childName);
     if (node.parent?.type !== 'template_declaration') return;
     // Include forward and out-of-namespace specializations, even if the
@@ -915,12 +930,11 @@ export function captureCppMemberLookupFacts(root: SyntaxNode, filePath: string):
       } else {
         // The target needs substitution. Record the kinds for nested
         // arguments without offering it to the fixed-target shortcut.
-        const kinds = templateParameterFacts(node.parent, '')?.parameterKinds;
-        const params = node.parent.childForFieldName('parameters');
-        if (!kinds || !params) return;
-        const parameterSlots = cppParameterSlots(params);
+        const facts = templateParameterFacts(node.parent, '');
+        if (!facts) return;
+        const { parameterKinds, parameterSlots } = facts;
         record(node, name.text, {
-          parameterKinds: kinds,
+          parameterKinds,
           ...(parameterSlots && { parameterSlots }),
         });
       }

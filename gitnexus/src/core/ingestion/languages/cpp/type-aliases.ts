@@ -41,6 +41,7 @@ import { isCppInlineNamespaceScope } from './inline-namespaces.js';
 import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
 import type { CppParameterKind } from './integer-literal.js';
 import {
+  registerPositionalClass,
   specializedBase,
   templateArgumentKeys,
   type ArgumentShapes,
@@ -423,6 +424,10 @@ function classSpecializationKey(scope: Scope, name: string, index: AliasIndex) {
 
 function indexClassAliases(scope: Scope, index: AliasIndex): void {
   const fact = cppTypeNameAt(scope.filePath, scope.range);
+  if (fact?.parameterSlots) {
+    const owner = scope.ownedDefs.find((def) => def.ownerId === def.nodeId);
+    if (owner) registerPositionalClass(index.scopes, owner, fact);
+  }
   if (fact?.specialization) {
     const name = classSpecializationKey(scope, fact.name, index);
     const self = scope.ownedDefs.find((def) => def.ownerId === def.nodeId);
@@ -1454,7 +1459,9 @@ function instantiateAlias(
   const shape = shapes.get(object.id);
   const target = index.scopes.defs.get(shape?.name ?? object.id);
   if (!target || !isClassLike(target.type)) return;
-  if (shape?.args.length !== target.typeParameters?.length) return;
+  if (shape?.args.length !== target.typeParameters?.length) {
+    if (!shape || shape.args.length !== cppTemplateFacts(target)?.parameterSlots?.length) return;
+  }
   const applied = shape && { wanted: shape.args, shapes, argumentsOf };
   return { target, cv: object.cv, applied, indirection };
 }

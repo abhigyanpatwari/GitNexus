@@ -166,6 +166,50 @@ describe('C++ member-lookup capture side-channel', () => {
     }
   });
 
+  it('replays conditional friends on their lexical owner with definitions in source order', () => {
+    const file = 'conditional-friends.cpp';
+    const source = `
+      #define FLAG 0
+      namespace N {
+        class Host {
+        #if FLAG
+          friend class Disabled;
+        #elif defined(FLAG)
+          friend class Client;
+          class Inner { friend class Peer; };
+        #endif
+        };
+      }
+      #undef FLAG
+      class Next {
+      #ifdef FLAG
+        friend class Old;
+      #elif (0U)
+        friend class Dead;
+      #else
+        friend class Current;
+      #endif
+      #if BUILD_OPTION
+        friend class Optional;
+      #endif
+      };
+    `;
+    const parsed = extractParsedFile(cppProvider, source, file);
+    if (!parsed) throw new Error('missing conditional friends');
+    const snapshot = structuredClone(collectCppCaptureSideChannel(file));
+    clearCppMemberLookupState();
+    applyCppCaptureSideChannel({ ...parsed, captureSideChannel: snapshot });
+    const friends = collectCppMemberLookupSideChannel(file).classFriends;
+    expect(
+      friends?.map(({ childQualifiedName, target }) => [childQualifiedName, target]).sort(),
+    ).toEqual([
+      ['N.Host', 'N::Client'],
+      ['N.Host.Inner', 'Peer'],
+      ['Next', 'Current'],
+      ['Next', 'Optional'],
+    ]);
+  });
+
   it('replays class friendships even when no other facts are present', () => {
     const file = 'friends.cpp';
     const source = `
@@ -282,6 +326,8 @@ describe('C++ member-lookup capture side-channel', () => {
       'struct Sized {};',
       'template<api::Size, class T, void (*F)(int n) = nullptr, class U = T>',
       'using Selected = U;',
+      'template<api::Size, class T, class U = T>',
+      'struct Positional {};',
     ].join('\n');
     const parsed = extractParsedFile(cppProvider, source, file);
     if (!parsed) throw new Error('Missing C++ captures');
@@ -364,6 +410,12 @@ describe('C++ member-lookup capture side-channel', () => {
       { name: 'U', defaultType: 'T' },
     ]);
     expect(cppTypeNameAt(file, at(32))?.parameterSlots).toBeUndefined();
+    expect(cppTypeNameAt(file, at(36))?.parameterSlots).toBeUndefined();
+    expect(cppTypeNameAt(file, at(40))?.parameterSlots).toEqual([
+      {},
+      { name: 'T' },
+      { name: 'U', defaultType: 'T' },
+    ]);
     extractParsedFile(cppProvider, 'struct Changed;', file);
     expect(cppTypeNameAt(file, at(1))?.name).toBe('Changed');
     expect(cppTypeNameAt(file, at(2))).toBeUndefined();

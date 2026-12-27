@@ -37,8 +37,7 @@ export interface CppTemplateFacts {
 
 // The shared name list already covers simple declarators. Keep an ordered
 // override only if a parameter is unnamed or has a nested declarator.
-export function cppParameterSlots(list: SyntaxNode): CppParameterSlot[] | undefined {
-  const params = list.namedChildren;
+export function cppParameterSlots(params: readonly SyntaxNode[]): CppParameterSlot[] | undefined {
   if (
     !params.some(
       (p) =>

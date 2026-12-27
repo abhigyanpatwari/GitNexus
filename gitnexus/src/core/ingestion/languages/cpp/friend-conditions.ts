@@ -1,0 +1,83 @@
+import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { integerLiteralValue, splitIntegerArgument } from './integer-literal.js';
+
+type Macros = Map<string, SyntaxNode | null>;
+
+function literal(text?: string) {
+  if (text === 'false') return false;
+  if (text === 'true') return true;
+  const token = text && splitIntegerArgument(text);
+  const value = token ? integerLiteralValue(token.digits) : undefined;
+  return value === undefined ? undefined : value !== 0n;
+}
+
+function active(branch: SyntaxNode, macros: Macros) {
+  let test = branch.childForFieldName('condition');
+  while (test?.type === 'parenthesized_expression') test = test.firstNamedChild;
+  const name =
+    branch.childForFieldName('name') ??
+    (test?.type === 'preproc_defined' ? test.firstNamedChild : null);
+  if (name) {
+    const macro = macros.get(name.text);
+    if (macro === undefined) return;
+    return branch.firstChild?.text.endsWith('ndef') ? !macro : !!macro;
+  }
+  if (test?.type !== 'identifier') return literal(test?.text);
+  const macro = macros.get(test.text);
+  return macro === null ? false : literal(macro?.childForFieldName('value')?.text.trim());
+}
+
+function updateMacro(node: SyntaxNode, macros: Macros) {
+  const undef = node.type === 'preproc_call';
+  if (undef && node.childForFieldName('directive')?.text !== '#undef') return;
+  const name = node.childForFieldName(undef ? 'argument' : 'name')?.text.trim();
+  if (!name) return;
+  if (node.parent?.type === 'translation_unit') macros.set(name, undef ? null : node);
+  else macros.delete(name);
+}
+
+// Index only once, on the first conditional friend. A definition inside a
+// branch or an intervening include can invalidate an earlier macro value.
+// Without build flags an unknown branch remains possible.
+function knownConditions(root: SyntaxNode) {
+  const macros: Macros = new Map();
+  const conditions = new Map<number, boolean>();
+  for (const node of root.descendantsOfType([
+    'preproc_def',
+    'preproc_function_def',
+    'preproc_call',
+    'preproc_include',
+    'preproc_if',
+    'preproc_ifdef',
+    'preproc_elif',
+    'preproc_elifdef',
+  ])) {
+    if (node.type === 'preproc_include') {
+      macros.clear();
+    } else if (node.type.startsWith('preproc_if') || node.type.startsWith('preproc_elif')) {
+      const enabled = active(node, macros);
+      if (enabled !== undefined) conditions.set(node.id, enabled);
+    } else {
+      updateMacro(node, macros);
+    }
+  }
+  return conditions;
+}
+
+// An #else or #elif is a child of the preceding condition. Check that
+// chain without crossing into another class or a function body.
+export function conditionalFriends(root: SyntaxNode) {
+  let conditions: Map<number, boolean> | undefined;
+  return (friend: SyntaxNode, body: SyntaxNode) => {
+    conditions ??= knownConditions(root);
+    let child = friend;
+    let parent = child.parent;
+    while (parent?.type.startsWith('preproc_')) {
+      const alternative = parent.childForFieldName('alternative')?.id === child.id;
+      if (conditions.get(parent.id) === alternative) return false;
+      child = parent;
+      parent = child.parent;
+    }
+    return parent?.id === body.id;
+  };
+}
