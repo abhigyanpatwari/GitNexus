@@ -26,8 +26,11 @@ vi.mock('../../src/core/lbug/windows-openssl-probe.js', async (importOriginal) =
   return {
     ...actual,
     appliesToHost: () => state.windows,
-    windowsDllSearchDirs: () => ['C:\\Windows\\System32'],
-    probeWindowsOpenSsl3: () => ({ missing: ['libcrypto-3-x64.dll'], otherMajors: [] }),
+    windowsDllSearchDirs: () => ({ dirs: ['C:\\Windows\\System32'], skipped: [] }),
+    probeWindowsOpenSsl3Bounded: () => ({
+      status: 'done',
+      probe: { missing: ['libcrypto-3-x64.dll'], otherMajors: [] },
+    }),
   };
 });
 

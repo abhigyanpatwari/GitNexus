@@ -693,7 +693,7 @@ const LOAD_FAILURE_REASON = /failed to load library/i;
  */
 export const pickProbeFailureReason = (reasons: readonly string[]): string | undefined => {
   const first = reasons[0];
-  const last = reasons[reasons.length - 1];
+  const last = reasons.at(-1);
   if (
     reasons.length > 1 &&
     first !== undefined &&

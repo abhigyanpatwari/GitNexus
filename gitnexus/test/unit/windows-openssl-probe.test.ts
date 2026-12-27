@@ -2,6 +2,8 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   probeWindowsOpenSsl3,
+  probeWindowsOpenSsl3Bounded,
+  windowsOpenSslCheckLine,
   windowsDllSearchDirs,
   windowsOpenSslDoctorLine,
 } from '../../src/core/lbug/windows-openssl-probe.js';
@@ -22,22 +24,25 @@ describe('windowsDllSearchDirs', () => {
       'C:\\Program Files\\nodejs\\node.exe',
       'D:\\repo',
     );
-    expect(dirs).toEqual([
-      'C:\\Program Files\\nodejs',
-      'C:\\Windows\\System32',
-      'C:\\Windows',
-      'D:\\repo',
-      'C:\\Tools',
-      'C:\\Program Files\\OpenSSL\\bin',
-    ]);
+    expect(dirs).toEqual({
+      skipped: [],
+      dirs: [
+        'C:\\Program Files\\nodejs',
+        'C:\\Windows\\System32',
+        'C:\\Windows',
+        'D:\\repo',
+        'C:\\Tools',
+        'C:\\Program Files\\OpenSSL\\bin',
+      ],
+    });
   });
 
   it('falls back to C:\\Windows when no system root is set', () => {
     const dirs = windowsDllSearchDirs({}, 'D:\\node\\node.exe', 'D:\\repo');
-    expect(dirs).toEqual(['D:\\node', 'C:\\Windows\\System32', 'C:\\Windows', 'D:\\repo']);
+    expect(dirs.dirs).toEqual(['D:\\node', 'C:\\Windows\\System32', 'C:\\Windows', 'D:\\repo']);
   });
 
-  it('skips UNC network paths, which can block on an unreachable share', () => {
+  it('moves UNC network paths to skipped, since they can block on an unreachable share', () => {
     const dirs = windowsDllSearchDirs(
       {
         SystemRoot: 'C:\\Windows',
@@ -46,13 +51,21 @@ describe('windowsDllSearchDirs', () => {
       'C:\\node\\node.exe',
       '\\\\fileserver\\home\\repo',
     );
-    expect(dirs).toEqual([
-      'C:\\node',
-      'C:\\Windows\\System32',
-      'C:\\Windows',
-      '\\\\?\\C:\\Long\\bin',
-      'Z:\\mapped',
-    ]);
+    expect(dirs).toEqual({
+      dirs: [
+        'C:\\node',
+        'C:\\Windows\\System32',
+        'C:\\Windows',
+        '\\\\?\\C:\\Long\\bin',
+        'Z:\\mapped',
+      ],
+      skipped: [
+        '\\\\fileserver\\home\\repo',
+        '\\\\fileserver\\tools',
+        '\\\\?\\UNC\\fileserver\\bin',
+        '//fileserver/x',
+      ],
+    });
   });
 });
 
@@ -66,7 +79,7 @@ describe('probeWindowsOpenSsl3', () => {
       'D:\\app',
     );
     const exists = fakeFs(['D:\\app\\libssl-3-x64.dll', 'D:\\app\\libcrypto-3-x64.dll']);
-    expect(probeWindowsOpenSsl3(searched, exists).missing).toEqual([]);
+    expect(probeWindowsOpenSsl3(searched.dirs, exists).missing).toEqual([]);
   });
 
   it('never touches a UNC PATH entry', () => {
@@ -76,7 +89,7 @@ describe('probeWindowsOpenSsl3', () => {
       'D:\\app',
     );
     const touched: string[] = [];
-    probeWindowsOpenSsl3(searched, (file) => {
+    probeWindowsOpenSsl3(searched.dirs, (file) => {
       touched.push(file);
       return false;
     });
@@ -152,5 +165,104 @@ describe('windowsOpenSslDoctorLine', () => {
       true,
     );
     expect(line).toContain('Found libssl-4-x64.dll (OpenSSL 4) in C:\\OpenSSL\\bin');
+  });
+});
+
+describe('windowsDllSearchDirs trailing separators', () => {
+  it('treats trailing slashes as the same folder and keeps a drive root', () => {
+    const { dirs } = windowsDllSearchDirs(
+      { SystemRoot: 'C:\\Windows', Path: 'D:\\;D:\\\\;d:/;E:\\x\\\\\\;e:\\X' },
+      'C:\\node\\node.exe',
+      'C:\\node',
+    );
+    expect(dirs).toEqual([
+      'C:\\node',
+      'C:\\Windows\\System32',
+      'C:\\Windows',
+      'D:\\',
+      'E:\\x\\\\\\',
+    ]);
+  });
+
+  it('handles a path of many trailing slashes quickly', () => {
+    const start = Date.now();
+    windowsDllSearchDirs(
+      { SystemRoot: 'C:\\Windows', Path: `C:\\x${'\\'.repeat(50_000)}a` },
+      'C:\\node\\node.exe',
+      'C:\\node',
+    );
+    expect(Date.now() - start).toBeLessThan(1000);
+  });
+});
+
+describe('skipped network folders in the doctor line (#4812 review)', () => {
+  const missingBoth = { missing: ['libssl-3-x64.dll', 'libcrypto-3-x64.dll'], otherMajors: [] };
+
+  it('does not claim folders it skipped were searched', () => {
+    const line = windowsOpenSslDoctorLine(missingBoth, true, ['\\\\share\\node']);
+    expect(line).toContain('not found in the local folders checked');
+    expect(line).toContain('1 network folder was not checked (\\\\share\\node)');
+    expect(line).toContain('Unless OpenSSL 3 is in one of those, install OpenSSL 3.x (x64)');
+    expect(line).not.toContain('next to Node');
+  });
+
+  it('keeps the plain wording when nothing was skipped', () => {
+    const line = windowsOpenSslDoctorLine(missingBoth, true, []);
+    expect(line).toContain(
+      'not found next to Node, in the Windows folders, in the current folder or on PATH.',
+    );
+    expect(line).toContain('Install OpenSSL 3.x (x64)');
+  });
+
+  it('still reports found DLLs plainly when folders were skipped', () => {
+    const line = windowsOpenSslDoctorLine({ missing: [], otherMajors: [] }, false, ['\\\\s\\x']);
+    expect(line).toBe('OpenSSL 3 check: libssl-3-x64.dll and libcrypto-3-x64.dll were found.');
+  });
+});
+
+describe('probeWindowsOpenSsl3Bounded (#4812 review)', () => {
+  it('runs the lookups in a child process and reports what it found', () => {
+    const result = probeWindowsOpenSsl3Bounded(['Q:\\gitnexus-test-no-such-folder']);
+    expect(result).toEqual({
+      status: 'done',
+      probe: { missing: ['libssl-3-x64.dll', 'libcrypto-3-x64.dll'], otherMajors: [] },
+    });
+  });
+
+  it('maps the child output back to found DLLs', () => {
+    const run = (_cmd: string, _args: readonly string[], opts: { input: string }) => {
+      const files = JSON.parse(opts.input) as string[];
+      return {
+        status: 0,
+        stdout: JSON.stringify(files.filter((f) => /libssl-3|libcrypto-3/.test(f))),
+      };
+    };
+    expect(probeWindowsOpenSsl3Bounded(['C:\\OpenSSL\\bin'], 3000, run)).toEqual({
+      status: 'done',
+      probe: { missing: [], otherMajors: [] },
+    });
+  });
+
+  it('reports a timeout instead of blocking when the lookups hang', () => {
+    const start = Date.now();
+    // A 1 ms limit is shorter than any Node child start-up, so the real spawn times out.
+    const result = probeWindowsOpenSsl3Bounded(['C:\\Windows\\System32'], 1);
+    expect(result).toEqual({ status: 'timed-out', timeoutMs: 1 });
+    expect(Date.now() - start).toBeLessThan(5000);
+  });
+
+  it('reports a failed child instead of guessing', () => {
+    const run = () => ({ status: 1, stdout: '' });
+    expect(probeWindowsOpenSsl3Bounded(['C:\\x'], 3000, run)).toEqual({ status: 'failed' });
+    const garbage = () => ({ status: 0, stdout: 'not json' });
+    expect(probeWindowsOpenSsl3Bounded(['C:\\x'], 3000, garbage)).toEqual({ status: 'failed' });
+  });
+
+  it('describes a timeout in the doctor line', () => {
+    const line = windowsOpenSslCheckLine({ status: 'timed-out', timeoutMs: 3000 }, true);
+    expect(line).toBe(
+      'OpenSSL 3 check: stopped after 3s while looking for libssl-3-x64.dll and ' +
+        'libcrypto-3-x64.dll; a folder on PATH may be an unreachable network drive.',
+    );
   });
 });

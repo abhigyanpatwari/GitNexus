@@ -33,9 +33,9 @@ import {
 import { resolveFtsVersionPair } from '../core/lbug/vendored-extension-path.js';
 import {
   appliesToHost,
-  probeWindowsOpenSsl3,
+  probeWindowsOpenSsl3Bounded,
   windowsDllSearchDirs,
-  windowsOpenSslDoctorLine,
+  windowsOpenSslCheckLine,
 } from '../core/lbug/windows-openssl-probe.js';
 import {
   getExtensionInstallPolicy,
@@ -326,9 +326,13 @@ export const doctorCommand = async () => {
   const printOpenSslCheck = (reason: string) => {
     if (openSslChecked || !appliesToHost()) return;
     openSslChecked = true;
-    const line = windowsOpenSslDoctorLine(
-      probeWindowsOpenSsl3(windowsDllSearchDirs()),
+    // The lookups run in a child process with a time limit, so an unreachable
+    // mapped network drive cannot block doctor.
+    const search = windowsDllSearchDirs();
+    const line = windowsOpenSslCheckLine(
+      probeWindowsOpenSsl3Bounded(search.dirs),
       reportsMissingWindowsModule(reason),
+      search.skipped,
     );
     console.log(`  ${padDisplayEnd('', 18)}${line}`);
   };
