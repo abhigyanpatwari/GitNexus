@@ -2270,3 +2270,39 @@ export function mixed(items: [Items?]) { (items[0]?.[0])!.save(); }`,
     ),
   );
 });
+
+it('checks grouping after a call while keeping the guarded tuple method itself', async () => {
+  const source = `class Item { save() {} }
+class Getter { get(): Item { return new Item(); } }
+type Items = [Getter?];
+function continuous(xs: Items) { xs[0]?.get().save(); }
+function broken(xs: Items) { (xs[0]?.get()).save(); }
+function grouped(xs: Items) { ((xs[0]?.get()))?.save(); }
+function nested(xs: Items) { ((xs[0]?.get())).save(); }
+function forced(xs: Items) { (xs[0]?.get())!.save(); }
+function required(xs: [Getter]) { (xs[0]?.get()).save(); }
+function optionalCall(xs: Items) { xs[0]?.get?.().save(); }
+function badCall(xs: Items) { (xs[0]?.get?.()).save(); }
+function argument(xs: Items) { wrap(xs[0]?.get()).save(); }
+declare function wrap(item: Item | undefined): Item;`;
+  const guaranteed = ['continuous', 'grouped', 'forced', 'required', 'optionalCall', 'argument'];
+  await assertCachedCalls(
+    { 'app.ts': source },
+    [
+      'Method:app.ts:Getter.get#0 -> Class:app.ts:Item',
+      'Function:app.ts:argument -> Function:app.ts:wrap',
+      ...[...guaranteed, 'broken', 'nested', 'badCall'].map(
+        (name) => `Function:app.ts:${name} -> Method:app.ts:Getter.get#0`,
+      ),
+      ...guaranteed.map((name) => `Function:app.ts:${name} -> Method:app.ts:Item.save#0`),
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:5:29 TS2532',
+          'app.ts:7:29 TS2532',
+          'app.ts:11:30 TS2532',
+        ]);
+    },
+  );
+});

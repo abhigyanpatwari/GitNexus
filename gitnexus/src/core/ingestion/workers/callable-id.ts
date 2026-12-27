@@ -156,7 +156,7 @@ export function boundCallableStartPosition(
       nameRange.startCol === origin.column;
     if (best?.sameNameToken && !sameNameToken) continue;
     const distance = Math.abs(row - origin.row) * 1_000_000 + Math.abs(column - origin.column);
-    if (best === undefined || sameNameToken !== best.sameNameToken || distance < best.distance) {
+    if (sameNameToken !== best?.sameNameToken || distance < best.distance) {
       best = { row, column, distance, sameNameToken };
       tied = false;
     } else if (distance === best.distance && (row !== best.row || column !== best.column)) {

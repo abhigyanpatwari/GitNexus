@@ -5568,10 +5568,10 @@ export function synthesizeTsLocalImports(
       return arg;
     if ('spread' in arg) {
       // Aliases share the initializer, but their names resolve at each use.
-      if (entry.tuple === undefined)
-        entry.tuple =
-          constTupleSpread(entry.expression) ?? openArraySpread(entry.expression) ?? null;
-      return entry.tuple ?? arg;
+      if (entry.tuple !== undefined) return entry.tuple ?? arg;
+      const tuple = constTupleSpread(entry.expression) ?? openArraySpread(entry.expression);
+      entry.tuple = tuple ?? null;
+      return tuple ?? arg;
     }
     if (!('binding' in arg)) return arg;
     return recordedArgument(entry, arg, scope, owner, node);

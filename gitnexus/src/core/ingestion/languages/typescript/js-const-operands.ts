@@ -119,13 +119,13 @@ function parseTemplateOperands(node: Parser.SyntaxNode, depth: number): Operand[
 export function dottedNameOf(node: Parser.SyntaxNode): string | null {
   const parts: string[] = [];
   let cur: Parser.SyntaxNode | null = node;
-  while (cur && cur.type === 'member_expression') {
+  while (cur?.type === 'member_expression') {
     const property = cur.childForFieldName('property');
-    if (!property || property.type !== 'property_identifier') return null;
+    if (property?.type !== 'property_identifier') return null;
     parts.unshift(property.text);
     cur = cur.childForFieldName('object');
   }
-  if (!cur || cur.type !== 'identifier') return null;
+  if (cur?.type !== 'identifier') return null;
   parts.unshift(cur.text);
   return parts.join('.');
 }

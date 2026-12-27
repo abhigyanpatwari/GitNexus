@@ -3195,7 +3195,7 @@ function acceptsInstanceArgument(
         .get(indexes.scopeTree)
         ?.classParameter?.(site, parameter.scope.id, name, indexes)
     : instanceDeclaration(scope, name, indexes);
-  if (!required || required.type !== 'Class' || required.typeParameters?.length) return;
+  if (required?.type !== 'Class' || required.typeParameters?.length) return;
   const actual = instanceOperand(index, check);
   if (Array.isArray(actual))
     return (

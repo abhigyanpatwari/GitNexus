@@ -1678,8 +1678,11 @@ export function emitTsScopeCaptures(
   // The operand classified here is the stronger evidence: it is checked against the
   // container later. Where it says nothing, a provider that embeds this grammar may
   // still refuse the subscript.
+  // The same subscript can feed both an inner call and a grouped outer
+  // access. Keep the root of the current synchronous receiver walk.
+  let receiverRoot: SyntaxNode | undefined;
   const indexEvidence: ElementIndexEvidence = (subscript) =>
-    indexOperand?.(subscript) ?? isElementIndex?.(subscript);
+    indexOperand?.(subscript, receiverRoot) ?? isElementIndex?.(subscript);
 
   for (const m of rawMatches) {
     // Group captures by their tag name. Tree-sitter strips the leading
@@ -2307,19 +2310,14 @@ export function emitTsScopeCaptures(
     }
 
     captureTsJsReceiver(grouped, groupedNodes, receiverFacts);
-    synthesizeReceiverChainCapture(
-      grouped,
-      groupedNodes['@reference.receiver'],
-      methodPropertyName,
-      indexEvidence,
-    );
-    const subscript = groupedNodes['@reference.receiver'];
+    receiverRoot = groupedNodes['@reference.receiver'];
+    synthesizeReceiverChainCapture(grouped, receiverRoot, methodPropertyName, indexEvidence);
     if (
       grouped['@reference.call.member'] &&
       !grouped['@reference.receiver-chain'] &&
-      subscript?.type === 'subscript_expression'
+      receiverRoot?.type === 'subscript_expression'
     )
-      captureIndexedCall(subscript, receiverFacts, indexOperand);
+      captureIndexedCall(receiverRoot, receiverFacts, indexOperand);
     // Fresh allocations and receiver evidence must precede loop classification.
     capturePropertyOwner(
       grouped,

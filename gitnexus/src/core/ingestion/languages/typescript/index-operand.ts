@@ -759,14 +759,11 @@ function indexOperandFromName(
     if (!statement || invoked) return;
     const prior = unchangedBinding(statement, statement.parent?.parent ?? null, name, evidence);
     if (!mutableIndex(prior)) return;
-    return literalIndexBinding(
-      subscript,
-      assignedIndexKey(prior.declaration, use.written) || undefined,
-    );
+    return literalIndexBinding(assignedIndexKey(prior.declaration, use.written) || undefined);
   }
   const value = visibleIndexKey(statement, name, evidence, !!guard || signed, invoked);
-  if (guard) return literalIndexBinding(subscript, guardedIndexKey(guard, name, value, positive));
-  if (typeof value === 'string') return literalIndexBinding(subscript, value);
+  if (guard) return literalIndexBinding(guardedIndexKey(guard, name, value, positive));
+  if (typeof value === 'string') return literalIndexBinding(value);
   if (value === true || outerTsIndexParameter(subscript, name))
     return { kind: 'binding', value: name };
 }
@@ -857,15 +854,27 @@ function literalIndexType(node: SyntaxNode): string | undefined {
 
 export function createTsIndexOperandClassifier(
   scriptLanguage?: string,
-): ((subscript: SyntaxNode) => IndexOperand | undefined) | undefined {
+): ((subscript: SyntaxNode, receiver?: SyntaxNode) => IndexOperand | undefined) | undefined {
   // An unannotated Vue script uses the TS grammar to parse JavaScript.
   if (scriptLanguage === '') return;
   const evidence: BindingEvidence = { parameters: new Map(), bindings: new Map() };
-  return (subscript) => tsIndexOperand(subscript, evidence);
+  return (subscript, receiver) => {
+    const operand = tsIndexOperand(subscript, evidence);
+    if (operand?.kind !== 'literal') return operand;
+    const { value } = operand;
+    if (!value.startsWith('n:p:') && !value.startsWith('<enum>.')) return operand;
+    if (!guardedElement(subscript, receiver)) return operand;
+    return { kind: 'literal', value: optionalOperand(value) };
+  };
 }
 
 function followingAccess(receiver: SyntaxNode) {
   const access = receiver.parent;
+  if (
+    access?.type === 'call_expression' &&
+    access.childForFieldName('function')?.id === receiver.id
+  )
+    return access;
   if (
     (access?.type === 'member_expression' || access?.type === 'subscript_expression') &&
     access.childForFieldName('object')?.id === receiver.id
@@ -873,35 +882,29 @@ function followingAccess(receiver: SyntaxNode) {
     return access;
 }
 
+function optionalAccess(node: SyntaxNode) {
+  return node.children.some((child) => child.type === 'optional_chain' || child.type === '?.');
+}
+
 /** Grouping ends optional chaining. In (xs[0]?.[1]).m(), m still
  * dereferences an undefined result unless the new chain is guarded. */
-function guardedElement(subscript: SyntaxNode) {
+function guardedElement(subscript: SyntaxNode, use?: SyntaxNode) {
   const receiver = outerParenthesizedExpression(subscript);
   if (receiver.parent?.type === 'non_null_expression') return true;
   let access = followingAccess(receiver);
-  if (!access?.children.some((child) => child.type === 'optional_chain')) return false;
+  if (!access || !optionalAccess(access)) return false;
   for (let depth = 0; access && depth < MAX_CHAIN_DEPTH; depth++) {
+    // The guard on the inner method is independent of how a caller uses its result.
+    if (use && access.endIndex > use.endIndex) return true;
     const group = outerParenthesizedExpression(access);
     const next = followingAccess(group);
-    if (
-      next &&
-      group.id !== access.id &&
-      !next.children.some((child) => child.type === 'optional_chain')
-    )
-      return false;
+    if (next && group.id !== access.id && !optionalAccess(next)) return false;
     access = next;
   }
   return !access;
 }
 
-function literalIndexBinding(
-  subscript: SyntaxNode,
-  value: string | undefined,
-): IndexOperand | undefined {
-  // The guard belongs to the access after this subscript. An optional
-  // subscript on the container does not guard the selected element.
-  if ((value?.startsWith('n:p:') || value?.startsWith('<enum>.')) && guardedElement(subscript))
-    return { kind: 'literal', value: optionalOperand(value) };
+function literalIndexBinding(value: string | undefined): IndexOperand | undefined {
   if (value) return { kind: 'literal', value };
 }
 
@@ -943,7 +946,7 @@ function tsIndexOperand(
     (node.type === 'unary_expression'
       ? signedIndexType(node, subscript, evidence)
       : tsDeclaredIndexValue(node, subscript, evidence, literalStringKey));
-  return literalIndexBinding(subscript, value);
+  return literalIndexBinding(value);
 }
 
 function builtinArray(type: string, name: string, via: IndexRoute): boolean {

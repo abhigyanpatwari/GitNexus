@@ -58,3 +58,27 @@ export function shadowed(make${ext === 'ts' ? ': () => void' : ''}) { make(); }`
     );
   });
 }
+
+it('preserves exact callers through an imported identifier used as the default export', async () => {
+  const files: Record<string, string> = {};
+  const expected: string[] = [];
+  for (const ext of ['js', 'mjs', 'jsx', 'ts', 'mts', 'tsx']) {
+    const source = ext + '/';
+    const specifier = ext.replace('ts', 'js');
+    files[source + 'pricing.' + ext] = 'export function total() { return 1; }';
+    files[source + 'shipping.' + ext] = 'export function total() { return 9; }';
+    files[source + 'index.' + ext] =
+      `import { total as price } from './pricing.${specifier}'; export default (price);`;
+    for (const name of ['cart', 'daily']) {
+      files[source + name + '.' + ext] =
+        `import price from './index.${specifier}'; export function ${name}() { return price(); }`;
+      expected.push(
+        `Function:${source}${name}.${ext}:${name} -> Function:${source}pricing.${ext}:total`,
+      );
+    }
+    files[source + 'weekly.' + ext] =
+      `import { daily } from './daily.${specifier}'; export function weekly() { return daily()*7; }`;
+    expected.push(`Function:${source}weekly.${ext}:weekly -> Function:${source}daily.${ext}:daily`);
+  }
+  await assertCachedCalls(files, expected);
+});

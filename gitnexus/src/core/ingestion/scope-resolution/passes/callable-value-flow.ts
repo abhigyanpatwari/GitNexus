@@ -187,15 +187,18 @@ export function collectDeferredIndirectCollection(
     for (const site of parsed.referenceSites) {
       if (site.kind !== 'call') continue;
       const key = callableFlowSiteKey(parsed.filePath, site.atRange);
-      if (invokeKeys.has(key)) {
-        canonical.add(key);
-        const accepts = scopes && filter?.(site, parsed.filePath, scopes);
-        if (accepts) {
-          invocationFilters ??= new Map();
-          invocationFilters.set(key, { range: site.atRange, accepts });
-        }
+      const invocation = invokeKeys.has(key);
+      const argument = argumentKeys.has(key);
+      if (!invocation && !argument) continue;
+      if (invocation) canonical.add(key);
+      // A direct function can receive a callback without having an indirect
+      // invocation fact. Its arguments still depend on the same call check.
+      const accepts = scopes && filter?.(site, parsed.filePath, scopes);
+      if (accepts) {
+        invocationFilters ??= new Map();
+        invocationFilters.set(key, { range: site.atRange, accepts });
       }
-      if (!argumentKeys.has(key)) continue;
+      if (!argument) continue;
       const signature: CallableFlowExpectedSignature = {
         ...(site.arity !== undefined ? { parameterCount: site.arity } : {}),
         ...(site.argumentTypes !== undefined ? { parameterTypes: site.argumentTypes } : {}),
@@ -630,6 +633,14 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
     aliasesByTargetId,
   );
   const callSignaturesBySite = input.callSignaturesBySite ?? indexCallSignatures(input.parsedFiles);
+  // Call expressions can start at the same offset. Restrict only the expression
+  // whose complete range was checked by the provider.
+  function invocationFilter(key: string, range: Range) {
+    const filter = input.invocationFilters?.get(key);
+    if (filter && filter.range.endLine === range.endLine && filter.range.endCol === range.endCol)
+      return filter.accepts;
+  }
+
   const dynamicCallees = new Map<string, Map<string, Target>>();
   const dynamicOverflow = new Set<string>();
   const dynamicTargetHistory = new Map<string, Set<string>>();
@@ -694,7 +705,7 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
 
   for (const invoke of invokes) {
     const callKey = callableFlowSiteKey(invoke.filePath, invoke.site.callSite);
-    const filter = input.invocationFilters?.get(callKey);
+    const accepts = invocationFilter(callKey, invoke.site.callSite);
     addWorkItem(() => {
       const targets = operandTargets(invoke.filePath, invoke.site.callee);
       if (targets.overflow || targets.targets.size > MAX_CALLABLE_VALUE_TARGETS) {
@@ -718,14 +729,8 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
         targetIndexes,
         input.graph,
       );
-      // Nested calls may start at the same position. A restriction belongs
-      // only to this exact expression and must precede argument propagation.
-      if (
-        filter &&
-        filter.range.endLine === invoke.site.callSite.endLine &&
-        filter.range.endCol === invoke.site.callSite.endCol
-      ) {
-        for (const [id, target] of expanded) if (!filter.accepts(target.def)) expanded.delete(id);
+      if (accepts) {
+        for (const [id, target] of expanded) if (!accepts(target.def)) expanded.delete(id);
       }
       const history = dynamicTargetHistory.get(callKey) ?? new Set<string>();
       for (const id of expanded.keys()) history.add(id);
@@ -757,6 +762,7 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
       for (const id of dynamicCallees.get(callKey)?.keys() ?? []) targetIds.add(id);
       let hasIndexedFormal = [...targetIds].some((id) => indexedFormals(id).length > 0);
       if (!hasIndexedFormal && site.directCalleeName !== undefined) {
+        const accepts = invocationFilter(callKey, site.callSite);
         for (const target of resolveSeedCandidates(
           fact.filePath,
           site.source.inScope,
@@ -769,7 +775,7 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
           targetIndexes,
           input.graph,
         )) {
-          targetIds.add(target.id);
+          if (!accepts || accepts(target.def)) targetIds.add(target.id);
         }
         hasIndexedFormal = [...targetIds].some((id) => indexedFormals(id).length > 0);
       }

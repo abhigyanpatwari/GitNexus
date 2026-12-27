@@ -5,6 +5,7 @@ import {
   nodeIdsContaining,
 } from '../../../support/worker.js';
 import { describe, expect, it } from '../../../support/fixtures.js';
+import { compilerReport } from '../../compiler-report.mjs';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 import { assertThisMethodCallSources } from '../../../../../test/helpers/this-method-call-sources.js';
 
@@ -322,4 +323,28 @@ class Form {
 
     expect(targets).toEqual(['Method:save.ts:Second.save']);
   });
+});
+
+it('propagates callbacks only into accepted calls at the complete expression range', async () => {
+  const source = `function bad() {}
+function good() {}
+function third() {}
+function first(callback: () => void) { callback(); }
+function second(callback: () => void) { callback(); }
+function inner(callback: () => void) { callback(); return () => 1; }
+export function invalid() { first<string>(bad); }
+export function valid() { second(good); }
+export function nested() { inner(third)<string>(); }`;
+  await assertCachedCalls(
+    { 'app.ts': source },
+    [
+      'Function:app.ts:valid -> Function:app.ts:second',
+      'Function:app.ts:second -> Function:app.ts:good',
+      'Function:app.ts:nested -> Function:app.ts:inner',
+      'Function:app.ts:inner -> Function:app.ts:third',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool) compilerReport(repoPath, ['app.ts:7:34 TS2558', 'app.ts:9:40 TS2558']);
+    },
+  );
 });
