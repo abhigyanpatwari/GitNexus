@@ -1306,6 +1306,8 @@ function collectExports(
   if (typeof node !== 'object' || Array.isArray(node)) return [packageTarget(node, dir)];
   const fields = Object.entries(node);
   if (!fields.some(([key]) => key.startsWith('.'))) return [packageTarget(node, dir)];
+  // Node rejects the entire package map before selecting a subpath.
+  if (fields.some(([key]) => !key.startsWith('.'))) return [];
   let root: PackageTarget[] = [];
   for (const [key, value] of fields) {
     if (key === '.') root = [packageTarget(value, dir)];

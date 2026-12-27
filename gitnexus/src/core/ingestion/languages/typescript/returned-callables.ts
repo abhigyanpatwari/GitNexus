@@ -327,8 +327,26 @@ function savedDeclaration(
     // A synthetic CommonJS export is not a lexical declaration of its key.
     if (callable && !source.claims.length && !source.imports.length) return;
     const single = soleBindingDefinition(source.bindings);
-    if (single || !callable) return single;
-    return soleBindingDefinition(source.bindings.filter(({ def }) => def.type === 'Function'));
+    if (single) return single;
+    if (callable)
+      return soleBindingDefinition(source.bindings.filter(({ def }) => def.type === 'Function'));
+
+    // Wrapper arguments can publish functions under the result's name.
+    // All of them must point to the same written variable before looking
+    // up the saved result by its declaration range.
+    const local = soleBindingDefinition(
+      source.bindings.filter(({ def }) => def.type !== 'Function'),
+    );
+    if (!local?.nameRange || (local.type !== 'Variable' && local.type !== 'Const')) return;
+    for (const { def } of source.bindings) {
+      if (
+        def.filePath !== local.filePath ||
+        !def.nameRange ||
+        !rangesEqual(local.nameRange, def.nameRange)
+      )
+        return;
+    }
+    return local;
   }
   const claim = lookupNameClaim(site.inScope, site.name, indexes, {
     purpose: 'value',

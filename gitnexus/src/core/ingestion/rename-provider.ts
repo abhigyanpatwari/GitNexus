@@ -15,6 +15,12 @@ import type { ScopeResolutionIndexes } from './model/scope-resolution-indexes.js
 import type { ScopeResolver } from './scope-resolution/contract/scope-resolver.js';
 import type { SourceBindingResolution } from './scope-resolution/source-binding-resolution.js';
 
+/** Memory graphs carry columns that can be absent from stored projections. */
+export function indexedMemberColumn(properties: GraphNode['properties'] | undefined) {
+  if (properties && 'startColumn' in properties && typeof properties.startColumn === 'number')
+    return properties.startColumn;
+}
+
 /** One written name may have several spans (for example a multipart selector). */
 export interface RenameOccurrence {
   readonly name: string;
@@ -96,8 +102,8 @@ export interface RenameProvider {
   readonly boundaryNames?: (name: string, peer: LanguageProvider) => readonly string[];
   /** Opaque source names unavailable as semantic occurrences; refusal evidence only. */
   readonly additionalInteropNames?: (source: RenameSource) => readonly string[];
-  /** A qualified owner may recover the column alone. Restoring a receiver
-   * side from source also requires a matching indexed snapshot. */
+  /** Derive missing column or receiver evidence from a qualified owner.
+   * The planner checks the indexed source snapshot before using either. */
   readonly graphMember?: (
     node: GraphNode,
     source: RenameSource,

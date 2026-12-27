@@ -38,6 +38,7 @@ async function memberFixture(filePath: string, source: string, format: 'memory' 
   const preview = (
     { id, label, properties }: (typeof members)[number],
     snapshot: 'indexed' | 'missing' = 'indexed',
+    projection = indexed,
   ) =>
     planGraphRename(
       root,
@@ -53,7 +54,7 @@ async function memberFixture(filePath: string, source: string, format: 'memory' 
         new_name: 'updated',
         ...(snapshot === 'indexed' ? { matchesIndexedSource } : {}),
       },
-      indexed,
+      projection,
     );
   return { file, members, nodes, preview };
 }
@@ -159,8 +160,78 @@ function outer() { function run() {} run() }`;
       await expect(preview(target, 'missing')).rejects.toMatchObject({ code: 'stale_graph' });
       await fs.writeFile(file, text.replace('Holder { static ', 'Holder {        '));
       await expect(preview(target)).rejects.toMatchObject({ code: 'stale_graph' });
+      await expect(preview(target, 'missing')).rejects.toMatchObject({ code: 'stale_graph' });
     },
   );
+
+  it('verifies plain fields and methods against each available receiver snapshot', async () => {
+    const text = `class Other { static value = 0; }
+class Holder {
+  static 'nested.value' = 2;
+  static value = 1;
+  static run() {}
+  static rest(...args) {}
+}
+const x = Holder.value, y = Other.value, z = Holder['nested.value'];
+`;
+    const { file, members, nodes, preview } = await memberFixture(filePath, text, 'storage');
+    const partial = (missing: { startColumn?: undefined; isStatic?: undefined }) =>
+      nodes.map((node) => ({ ...node, properties: { ...node.properties, ...missing } }));
+    const projections = [
+      nodes,
+      undefined, // The stored graph omits both keys.
+      partial({ isStatic: undefined }),
+      partial({ startColumn: undefined }),
+      partial({ startColumn: undefined, isStatic: undefined }),
+    ];
+    const targets = [
+      [
+        'Property:' + filePath + ':Holder.value',
+        [text.indexOf('value = 1'), text.indexOf('value,')],
+      ],
+      ['Method:' + filePath + ':Holder.run#0', [text.indexOf('run()')]],
+      ['Method:' + filePath + ':Holder.rest', [text.indexOf('rest(')]],
+    ] as const;
+    for (const [id, expected] of targets) {
+      const target = members.find((member) => member.id === id);
+      expect(target).toBeDefined();
+      for (const projection of projections) {
+        const snapshot = projection === nodes ? 'missing' : 'indexed';
+        const plan = await preview(target, snapshot, projection);
+        expect(
+          plan.edits.map((edit) => edit.start).sort((a, b) => a - b),
+          id,
+        ).toEqual(expected);
+        if (projection === nodes) continue;
+        await expect(preview(target, 'missing', projection)).rejects.toMatchObject({
+          code: 'stale_graph',
+        });
+      }
+    }
+    // Remove only the modifiers. The member declarations still start at the original columns.
+    await fs.writeFile(
+      file,
+      text
+        .replaceAll('\n  static ', '\n  ')
+        .replace('Holder.value', 'new Holder().value')
+        .replace('Holder[', 'new Holder()['),
+    );
+    for (const [id] of targets) {
+      const target = members.find((member) => member.id === id);
+      for (const projection of projections) {
+        await expect(preview(target, 'indexed', projection)).rejects.toMatchObject({
+          code: 'stale_graph',
+        });
+      }
+    }
+    // A changed arity cannot fall through to the same qualified name.
+    const method = members.find((node) => node.id === 'Method:' + filePath + ':Holder.run#0');
+    await fs.writeFile(file, text.replace('static run()', 'static run(value = 1)'));
+    for (const projection of projections)
+      await expect(preview(method, 'indexed', projection)).rejects.toMatchObject({
+        code: 'stale_graph',
+      });
+  });
 
   it('recovers a callable field without an arity suffix beside same-line methods', async () => {
     const text = `class Other { static run() {} run() {} } class Holder { run = () => {} }
@@ -176,23 +247,30 @@ holder.run();`;
     ]);
   });
 
-  it('uses an unambiguous class owner beside a same-line local or member', async () => {
-    const text = `class Other { static run() {} run() {} } class Holder { run() {} }
+  it.each(['memory', 'storage'] as const)(
+    'uses an unambiguous class owner beside a same-line local or member in %s',
+    async (format) => {
+      const text = `class Other { static run() {} run() {} } class Holder { run() {} }
 function outer() { function run() {} run(); }
 const holder = new Holder();
 holder.run();
 `;
-    const { members, preview } = await memberFixture(filePath, text, 'storage');
-    const target = members.find((member) => member.id === 'Method:' + filePath + ':Holder.run#0');
-    expect(target).toBeDefined();
-    const plan = await preview(target);
-    const withoutSnapshot = await preview(target, 'missing');
-    expect(withoutSnapshot.edits).toEqual(plan.edits);
-    expect(plan.edits.map(({ start }) => start).sort((a, b) => a - b)).toEqual([
-      text.indexOf('run', text.indexOf('class Holder')),
-      text.lastIndexOf('run'),
-    ]);
-  });
+      const { members, preview } = await memberFixture(filePath, text, format);
+      const target = members.find((member) => member.id === 'Method:' + filePath + ':Holder.run#0');
+      expect(target).toBeDefined();
+      const plan = await preview(target);
+      if (format === 'memory') {
+        const withoutSnapshot = await preview(target, 'missing');
+        expect(withoutSnapshot.edits).toEqual(plan.edits);
+      } else {
+        await expect(preview(target, 'missing')).rejects.toMatchObject({ code: 'stale_graph' });
+      }
+      expect(plan.edits.map(({ start }) => start).sort((a, b) => a - b)).toEqual([
+        text.indexOf('run', text.indexOf('class Holder')),
+        text.lastIndexOf('run'),
+      ]);
+    },
+  );
 });
 
 it('keeps same-line type alias previews within their declaring functions', async () => {

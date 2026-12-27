@@ -2,6 +2,7 @@ import type Parser from 'tree-sitter';
 import { jsxComponentName } from './jsx.js';
 import {
   CLASS_KINDS,
+  getLanguageFromFilename,
   SupportedLanguages,
   type GraphNode,
   type Range,
@@ -9,6 +10,7 @@ import {
   type SymbolDefinition,
   type TypeRef,
 } from 'gitnexus-shared';
+import { indexedMemberColumn } from '../../rename-provider.js';
 import type {
   RenameIssue,
   RenameOccurrence,
@@ -860,19 +862,23 @@ function memberColumn({ id, label, properties }: GraphNode): Parser.Point | unde
 const methodLocations = new WeakMap<RenameSource, ReadonlyMap<string, SymbolDefinition | null>>();
 
 function plainMethodId(def: SymbolDefinition) {
-  if (def.type !== 'Method' || !def.qualifiedName) return;
-  // A callable field is anchored to its initializer, outside the name.
-  // It omits arity even when the arrow's parameters are known.
-  const field = isCallableFieldDefinition(def);
-  if (!field && def.parameterCount === undefined) return;
-  const suffix = field ? '' : '#' + def.parameterCount;
-  return `Method:${def.filePath}:${def.qualifiedName}${suffix}`;
+  if (!def.qualifiedName || (def.type !== 'Method' && def.type !== 'Property')) return;
+  // Vue extracts the signature during scope resolution, after the worker
+  // has assigned the method ID. Its IDs omit arity just like callable fields.
+  const count =
+    def.type === 'Method' &&
+    !isCallableFieldDefinition(def) &&
+    getLanguageFromFilename(def.filePath) !== SupportedLanguages.Vue
+      ? def.parameterCount
+      : undefined;
+  const suffix = count === undefined ? '' : '#' + count;
+  return `${def.type}:${def.filePath}:${def.qualifiedName}${suffix}`;
 }
 
 /** A local function can make line/name lookup ambiguous for two classes
  * on the same line. Use a unique owner and arity, never source order. */
 function plainMethodPosition(node: GraphNode, source: RenameSource): Parser.Point | undefined {
-  if (node.label !== 'Method') return;
+  if (node.label !== 'Method' && node.label !== 'Property') return;
   let locations = methodLocations.get(source);
   if (!locations) {
     const byId = new Map<string, SymbolDefinition | null>();
@@ -891,14 +897,15 @@ function plainMethodPosition(node: GraphNode, source: RenameSource): Parser.Poin
 }
 
 // Plain IDs encode neither the receiver side nor the field wrapper. Require
-// the same initializer or method position before restoring a static member.
-function staticMethodAt(at: Parser.Point, source: RenameSource): boolean {
+// the exact initializer or class member before restoring either receiver side.
+function staticMethodAt(at: Parser.Point, source: RenameSource): boolean | undefined {
   const declaration = source.tree?.rootNode
     .descendantForPosition(at)
     .closest(['method_definition', 'field_definition', 'public_field_definition']);
-  if (!declaration || !hasMethodModifier(declaration, 'static')) return false;
+  if (declaration?.parent?.type !== 'class_body') return;
   const anchor = closureFieldInitializer(declaration) ?? declaration;
-  return anchor.startPosition.row === at.row && anchor.startPosition.column === at.column;
+  if (anchor.startPosition.row === at.row && anchor.startPosition.column === at.column)
+    return hasMethodModifier(declaration, 'static');
 }
 
 function memberDeclaration(files: RenameSemanticContext['files'], def: SymbolDefinition) {
@@ -928,13 +935,18 @@ export const typescriptRenameProvider: RenameProvider = {
     return canonicalTypeScriptName(name);
   },
   graphMember(node, source) {
-    if ('startColumn' in node.properties && node.properties.isStatic !== undefined) return;
+    if (
+      indexedMemberColumn(node.properties) !== undefined &&
+      node.properties.isStatic !== undefined
+    )
+      return;
     const at = memberColumn(node);
     if (!at) {
       const position = plainMethodPosition(node, source);
       if (!position) return;
-      const startColumn = position.column;
-      return staticMethodAt(position, source) ? { startColumn, isStatic: true } : { startColumn };
+      const isStatic = staticMethodAt(position, source);
+      if (isStatic === undefined && node.label === 'Property') return;
+      return { startColumn: position.column, isStatic };
     }
     if (!source.tree) return;
     for (
@@ -954,19 +966,25 @@ export const typescriptRenameProvider: RenameProvider = {
     }
   },
   matchesGraphIdentity({ definition, node, files }) {
-    if (!memberColumn(node)) return;
-    const position = definitionIdPosition(definition.nodeId, definition.filePath);
-    if (!position || definition.type !== node.label || !definition.qualifiedName) return false;
+    if (node.label !== 'Method' && node.label !== 'Property') return;
+    const positioned = memberColumn(node);
     const declaration = memberDeclaration(files, definition);
-    if (!declaration) return false;
+    if (!positioned && declaration?.parent?.type !== 'class_body') return;
+    const position = definitionIdPosition(definition.nodeId, definition.filePath);
+    if (!declaration || !position || definition.type !== node.label || !definition.qualifiedName)
+      return false;
+    const indexedColumn = indexedMemberColumn(node.properties);
     const anchor = closureFieldInitializer(declaration) ?? declaration;
     if (
       anchor.startPosition.row + 1 !== position.line ||
       anchor.startPosition.column !== position.column ||
+      (indexedColumn !== undefined && indexedColumn !== position.column) ||
       (node.properties.isStatic !== undefined &&
         hasMethodModifier(declaration, 'static') !== node.properties.isStatic)
     )
       return false;
+    // The planner also verifies the qualified name, which alone cannot prove the arity.
+    if (!positioned) return node.id === plainMethodId(definition) ? undefined : false;
     // The worker counts written parameters even when a rest parameter
     // leaves the maximum accepted argument count unknown.
     const { row, column } = declaration.startPosition;

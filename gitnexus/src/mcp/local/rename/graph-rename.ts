@@ -16,6 +16,7 @@ import {
   getProviderForFileContent,
   needsContentLanguageClassification,
 } from '../../../core/ingestion/languages/index.js';
+import { indexedMemberColumn } from '../../../core/ingestion/rename-provider.js';
 import type {
   RenameIssue,
   RenameOccurrence,
@@ -328,17 +329,14 @@ export async function planGraphRename(
   const resolutionConfig = await refresh();
   const resolution = renameResolutionVersion(resolutionConfig, refresh);
   const before = resolveSources(files, graphNodes, resolver, resolutionConfig);
-  // An unchanged owner and arity can move from the static to the instance
-  // side. Verify restored positions when a snapshot is available. A restored
-  // receiver side always requires the snapshot, even for offline callers.
+  // An unchanged owner and arity can move between receiver sides. A column
+  // recovered from current source cannot prove which side was indexed.
   const restored = provider.graphMember && before.graph.getNode(targetNode.id)?.properties;
   const restoredSide =
     targetNode.properties.isStatic === undefined && restored?.isStatic !== undefined;
   const restoredColumn =
-    options.matchesIndexedSource &&
-    !('startColumn' in targetNode.properties) &&
-    restored &&
-    'startColumn' in restored;
+    indexedMemberColumn(targetNode.properties) === undefined &&
+    indexedMemberColumn(restored) !== undefined;
   if (
     (restoredSide || restoredColumn) &&
     !(await options.matchesIndexedSource?.(symbol.filePath, targetContent))
@@ -726,7 +724,7 @@ export async function planGraphRename(
         ? before.graph.getNode(node.id)?.properties
         : undefined;
     const member =
-      replacement && indexed && 'startColumn' in indexed
+      replacement && indexed && indexedMemberColumn(indexed) !== undefined
         ? {
             startColumn:
               replacement.graphPosition?.startCol ?? declarationPosition(replacement)?.column,
@@ -873,8 +871,11 @@ function resolveSources(
     graph.addNode({
       ...node,
       properties: {
-        ...member,
         ...node.properties,
+        ...(member && {
+          startColumn: indexedMemberColumn(node.properties) ?? member.startColumn,
+          isStatic: node.properties.isStatic ?? member.isStatic,
+        }),
         language: provider?.id ?? node.properties.language,
       },
     });

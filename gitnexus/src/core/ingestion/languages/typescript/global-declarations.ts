@@ -46,6 +46,7 @@ import {
   declaredNamespaceValue,
   namespaceExportsForBindings,
   namespaceFamilyOwner,
+  publishedImportMember,
   registerNamespaceFamily,
   registerNamespaceAlias,
 } from '../../scope-resolution/scope/published-namespace-member.js';
@@ -1139,13 +1140,18 @@ export function bindNamespaceAliases(
       if (root.bindings.length === 1 && only.def.type === 'Enum') return only.def;
       return namespaceFamilyOwner(root.bindings, indexes);
     }
-    const members = declaredNamespaceValue(
-      target.slice(0, dot),
-      target.slice(dot + 1),
-      scope,
-      indexes,
-      range,
-    );
+    const qualifier = target.slice(0, dot);
+    const name = target.slice(dot + 1);
+    // A module alias can name a direct export without a declared namespace body.
+    if (!qualifier.includes('.')) {
+      const root = lookupNameClaim(scope, qualifier, indexes, {
+        purpose: 'value',
+        position: range,
+      });
+      const direct = publishedImportMember(root, name, indexes, 'value');
+      if (direct !== undefined) return direct ?? undefined;
+    }
+    const members = declaredNamespaceValue(qualifier, name, scope, indexes, range);
     if (members?.size === 1) return members.values().next().value?.def;
     if (members) return namespaceFamilyOwner(members.values(), indexes);
   }

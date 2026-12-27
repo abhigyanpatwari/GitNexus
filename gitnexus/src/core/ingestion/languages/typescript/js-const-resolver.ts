@@ -38,6 +38,8 @@ import { isBuiltin } from 'node:module';
 import { outerParenthesizedExpression } from '../../utils/ast-helpers.js';
 import type Parser from 'tree-sitter';
 import { isSymbolShadowed, templatePieceText } from './identifiers.js';
+import { propertyValueNode } from './property-assignment-loop.js';
+import { outerReference } from './default-factory.js';
 import { isCommonJsModule, isExportsObject } from './cjs-export-assignment.js';
 import {
   commonJsExportValues,
@@ -93,6 +95,10 @@ export interface JsModuleFacts {
   readonly exports: Map<string, string>;
   /** A local use escaped or wrote a potential CommonJS default object. */
   readonly unsafeObjectImports?: ReadonlySet<string>;
+  /** A nearer binding prevents a file-wide fold but does not mutate the import. */
+  readonly shadowedObjectImports?: ReadonlySet<string>;
+  /** Specifiers used by writes or escapes through the CommonJS loader. */
+  readonly unsafeRequires?: ReadonlySet<string>;
   /** Identifier evaluated by `export default value`, distinct from a live export. */
   readonly defaultExpression?: string;
   /**
@@ -123,8 +129,10 @@ export interface JsModuleFacts {
 }
 
 interface ObjectImportGuards {
-  readonly names: ReadonlySet<string>;
+  readonly names: ReadonlyMap<string, ReadonlySet<string>>;
   readonly modules: ReadonlySet<string>;
+  /** A raw require can mutate the object before another file takes an ESM snapshot. */
+  readonly requireWriters: ReadonlyMap<string, string | null>;
 }
 
 /**
@@ -140,7 +148,7 @@ interface ObjectImportGuards {
  */
 export interface JsRepoFacts {
   readonly byFile: ReadonlyMap<string, JsModuleFacts>;
-  readonly blockedObjectImports?: ReadonlyMap<string, ObjectImportGuards>;
+  readonly blockedObjectImports?: ObjectImportGuards;
   readonly constants: RepoConstants;
   readonly keys: ReadonlySet<string>;
   /**
@@ -245,13 +253,8 @@ export function buildJsRepoFacts(byFile: ReadonlyMap<string, JsModuleFacts>): Js
   // Resolve against the original facts so iteration order cannot affect alias matching.
   const source = importIndex(byFile);
   const { constants } = source;
-  const blockedObjectImports = new Map<string, ObjectImportGuards>();
-  for (const [key, file] of byFile) {
-    if (!file.unsafeObjectImports?.size) continue;
-    const blocked = requiredObjectBindings(key, file, source);
-    if (blocked.modules.size || blocked.names.size) blockedObjectImports.set(key, blocked);
-  }
-  const facts = blockedObjectImports.size ? { ...source, blockedObjectImports } : source;
+  const blockedObjectImports = objectImportGuards(source);
+  const facts = blockedObjectImports ? { ...source, blockedObjectImports } : source;
   for (const [key, { constants: local }] of byFile) {
     constants.set(key, local);
     const imports = constantExpressionImports(key, local, facts);
@@ -581,11 +584,13 @@ function isAxiosCreateCall(
 
 /** The module a `require('…')` initializer names, or `null` if it is not one. */
 function requireSpecifierOf(node: Parser.SyntaxNode): string | null {
-  const n = unwrapTsExpression(node);
-  if (n.type !== 'call_expression') return null;
-  if (n.childForFieldName('function')?.text !== 'require') return null;
+  const n = propertyValueNode(node);
+  if (n?.type !== 'call_expression') return null;
+  const callee = propertyValueNode(n.childForFieldName('function') ?? undefined);
+  if (callee?.type !== 'identifier' || decodeIdentifierEscapes(callee.text) !== 'require')
+    return null;
   const args = n.childForFieldName('arguments');
-  const first = args?.namedChild(0);
+  const first = args?.namedChildren.find((child) => !child.isExtra);
   return first ? literalStringOf(first) : null;
 }
 
@@ -908,8 +913,31 @@ function aliasedObjectImports(key: string, file: JsModuleFacts, facts: JsRepoFac
   return { blocked, qualified };
 }
 
-/** Block every alias of an escaped or changed CommonJS object, keeping
- * ordinary ES imports and named CommonJS snapshots available. */
+// Binding names are file-local. The object returned by require is cached by
+// resolved file, so a mutation through any alias affects every consumer.
+function objectImportGuards(source: JsRepoFacts): ObjectImportGuards | undefined {
+  const names = new Map<string, ReadonlySet<string>>();
+  const modules = new Set<string>();
+  const requireWriters = new Map<string, string | null>();
+  function recordWriter(key: string, specifier: string) {
+    const target = source.resolveImport(key, specifier, source.keys);
+    if (!target || source.byFile.get(target)?.exports.get('default') !== COMMONJS_OBJECT) return;
+    modules.add(target);
+    const prior = requireWriters.get(target);
+    requireWriters.set(target, prior === undefined || prior === key ? key : null);
+  }
+  for (const [key, file] of source.byFile) {
+    if (file.unsafeRequires) {
+      for (const specifier of file.unsafeRequires) recordWriter(key, specifier);
+    }
+    if (!file.unsafeObjectImports?.size && !file.shadowedObjectImports?.size) continue;
+    const blocked = requiredObjectBindings(key, file, source);
+    if (blocked.names.size) names.set(key, blocked.names);
+    for (const target of blocked.modules) modules.add(target);
+  }
+  if (modules.size || names.size) return { names, modules, requireWriters };
+}
+
 function requiredObjectBindings(key: string, file: JsModuleFacts, facts: JsRepoFacts) {
   const { blocked, qualified } = aliasedObjectImports(key, file, facts);
   const aliases = new Map<string, string>();
@@ -923,7 +951,8 @@ function requiredObjectBindings(key: string, file: JsModuleFacts, facts: JsRepoF
     else if (!qualified.has(name) && commonJsImportTarget(key, binding, facts, true))
       names.add(name);
   }
-  for (const [name, target] of aliases) if (blocked.has(target)) names.add(name);
+  for (const [name, target] of aliases)
+    if (blocked.has(target) || file.shadowedObjectImports?.has(name)) names.add(name);
   return { names, modules: blocked };
 }
 
@@ -961,7 +990,9 @@ function checkRequiredObjects(
   root: Parser.SyntaxNode,
   imports: ModuleConstants['imports'],
   deferNamed: boolean,
+  mayRequire: boolean,
 ) {
+  if (mayRequire) return inspectObjectImports(root, imports);
   for (const { module, originalName } of imports.values()) {
     if (!module.includes('/') || isBuiltin(module)) continue;
     if (
@@ -975,8 +1006,28 @@ function checkRequiredObjects(
   }
 }
 
+// A direct mutation need not introduce a binding. Leave a tracked top-level
+// initializer to its uses, where a read can be distinguished from an escape.
+function unsafeRequire(node: Parser.SyntaxNode) {
+  const call = outerReference(node).parent;
+  if (call?.type !== 'call_expression') return;
+  const value = outerReference(call);
+  const parent = value.parent;
+  if (parent?.type === 'variable_declarator' && parent.parent?.parent?.type === 'program') return;
+  if (isCjsPropertyRead(value, true)) return;
+  const module = requireSpecifierOf(call);
+  if (module && !isBuiltin(module) && !isSymbolShadowed(node, 'require')) return module;
+}
+
 function inspectObjectImports(root: Parser.SyntaxNode, imports: ModuleConstants['imports']) {
   const written = new Set<string>();
+  let shadowed: Set<string> | undefined;
+  let unsafeRequires: Set<string> | undefined;
+  function noteRequire(specifier: string | undefined) {
+    if (!specifier) return;
+    unsafeRequires ??= new Set();
+    unsafeRequires.add(specifier);
+  }
   const seen = new Set<string>();
   let spellings: Map<string, string> | undefined;
   for (const local of imports.keys()) {
@@ -984,13 +1035,22 @@ function inspectObjectImports(root: Parser.SyntaxNode, imports: ModuleConstants[
     spellings ??= new Map();
     spellings.set(decodeIdentifierEscapes(local), local);
   }
-  const kinds = ['identifier', 'shorthand_property_identifier', 'type_identifier'];
-  for (const node of root.descendantsOfType(kinds)) {
+  function inspect(node: Parser.SyntaxNode) {
     const decoded = decodeIdentifierEscapes(node.text);
     const name = spellings?.get(decoded) ?? decoded;
-    if (!imports.has(name)) continue;
+    if (decoded === 'require') noteRequire(unsafeRequire(node));
+    const binding = imports.get(name);
+    if (!binding) return;
     const read = isRequiredObjectRead(node, name, seen);
-    if (!read) written.add(name);
+    if (!read && isSymbolShadowed(node, decoded, root)) {
+      shadowed ??= new Set();
+      shadowed.add(name);
+      return;
+    }
+    if (!read) {
+      written.add(name);
+      if (binding.originalName === REQUIRE_BINDING) noteRequire(binding.module);
+    }
     if (
       node.parent?.childForFieldName('object')?.id === node.id ||
       node.parent?.type === 'parenthesized_expression'
@@ -998,7 +1058,9 @@ function inspectObjectImports(root: Parser.SyntaxNode, imports: ModuleConstants[
       unsafeObjectViews(node, name, written, read);
   }
 
-  return written;
+  const kinds = ['identifier', 'shorthand_property_identifier', 'type_identifier'];
+  for (const node of root.descendantsOfType(kinds)) inspect(node);
+  return { unsafeObjectImports: written, shadowedObjectImports: shadowed, unsafeRequires };
 }
 
 function moduleImports(statements: readonly Parser.SyntaxNode[]) {
@@ -1131,20 +1193,25 @@ export function extractJsModuleFacts(
   // The HTTP pre-pass can supply the raw tree. Recover contextual type
   // names with the same grammar and source as normal ingestion.
   let root = tree.rootNode;
+  const source = (tree as Parser.Tree & { input?: unknown }).input;
   if (root.hasError) {
-    const source = (tree as Parser.Tree & { input?: unknown }).input;
     if (typeof source === 'string' && (source.includes('type') || source.includes('with')))
       root = recoverJsTsSyntax(tree, source).rootNode;
   }
   const statements = root.namedChildren;
   const { imports, axiosShadowed, store } = moduleImports(statements);
-  const unsafeObjectImports = checkRequiredObjects(root, imports, deferNamed);
+  const guards = checkRequiredObjects(
+    root,
+    imports,
+    deferNamed,
+    typeof source !== 'string' || source.includes('require') || source.includes(String.raw`\u`),
+  );
   const literals = new Map<string, string>();
   const exprs = new Map<string, readonly Operand[]>();
   const clients = new Set<string>();
   const facts = {
     constants: { literals, exprs, imports },
-    unsafeObjectImports,
+    ...guards,
     exports: new Map<string, string>(),
     defaultExpression: undefined as string | undefined,
     starExports: [],
@@ -1203,19 +1270,23 @@ function resolveJsValueBinding(
   const base = dot < 0 ? ref : ref.slice(0, dot);
   const binding = facts.byFile.get(fileKey)?.constants.imports.get(base);
   if (!binding) return undefined;
-  const blocked = facts.blockedObjectImports?.get(fileKey);
-  if (blocked?.names.has(base)) return null;
+  const blocked = facts.blockedObjectImports;
+  if (blocked?.names.get(fileKey)?.has(base)) return null;
   const targetKey = facts.resolveImport(fileKey, binding.module, facts.keys);
   if (targetKey === null) return null;
   const member = dot < 0 ? '' : ref.slice(dot + 1);
   const target = resolveExportedPath(targetKey, binding.originalName, member, facts, depth);
-  if (
-    target &&
-    blocked?.modules.has(target.module) &&
-    (target.originalName === COMMONJS_OBJECT ||
-      target.originalName.startsWith(COMMONJS_OBJECT + '.'))
-  )
-    return null;
+  if (target && blocked?.modules.has(target.module)) {
+    if (
+      target.originalName === COMMONJS_OBJECT ||
+      target.originalName.startsWith(COMMONJS_OBJECT + '.')
+    )
+      return null;
+    // Static imports in this file are evaluated before its own require calls.
+    // A separate writer may have run before that snapshot was created.
+    const writer = blocked.requireWriters.get(target.module);
+    if (writer !== undefined && writer !== fileKey) return null;
+  }
   return target;
 }
 
@@ -1304,7 +1375,7 @@ function resolveExportedMember(
     if (!binding) return { module: fileKey, originalName: local };
     const targetKey = facts.resolveImport(fileKey, binding.module, facts.keys);
     if (targetKey === null) return undefined;
-    if (facts.blockedObjectImports?.get(fileKey)?.names.has(local)) return undefined;
+    if (facts.blockedObjectImports?.names.get(fileKey)?.has(local)) return undefined;
     if (binding.originalName === '*') {
       const namespace = { file: targetKey, depth: depth + 1 };
       // `export * as ns` forwards a module namespace. A locally imported

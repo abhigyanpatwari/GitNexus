@@ -12,6 +12,7 @@ import {
   type PipelineResult,
 } from '../../../support/fixtures.js';
 import { compareCodeUnits } from '../../../compare.mjs';
+import { javascriptReport } from '../../compiler-report.mjs';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 
 it('keeps JSDoc template shadows across intervening comments', async () => {
@@ -113,6 +114,29 @@ export function read() { get().run(); visible().run(); conflict().run(); }`,
       fn + 'read -> ' + good,
       fn + 'read -> ' + good,
     ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (!usedWorkerPool) return;
+      // checkJs recognizes @param after the shorter closing run in nested().
+      const report = javascriptReport({
+        root: repoPath,
+        files: ['doc.js'],
+        names: new Set(['run']),
+      });
+      assert.deepEqual(report.diagnostics, ['doc.js:20:36 TS1223']);
+      assert.deepEqual(
+        report.publishedCalls.filter(({ caller }) => caller === 'doc.js#15:7'),
+        [
+          {
+            file: 'doc.js',
+            start: '15:28',
+            end: '15:35',
+            caller: 'doc.js#15:7',
+            target: 'doc.js#1:13',
+            member: true,
+          },
+        ],
+      );
+    },
   );
 });
 

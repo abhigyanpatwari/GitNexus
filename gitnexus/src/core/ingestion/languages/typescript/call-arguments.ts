@@ -2249,7 +2249,7 @@ function omittedRestParameter(rest: string, fixed: string[], context: ParameterC
     if (claim.status === 'absent') return { fixed };
   }
   const alias = boundIndexSignature(name, context);
-  if (!alias || alias.def.type !== 'TypeAlias') return;
+  if (alias?.def.type !== 'TypeAlias') return;
   if (alias.array) return { fixed };
   if (!alias.tuple || !alias.def.declarationRange) return;
   // The empty shape of an all-optional tuple does not depend on T.

@@ -13,6 +13,43 @@ import { assertCachedCalls } from '../../../support/cached-calls.js';
 import { FIXTURES, type PipelineOptions, runPipelineFromRepo } from '../../../support/fixtures.js';
 
 for (const ext of ['js', 'ts']) {
+  test(
+    'invokes the returned closure without mistaking a wrapper argument for its declaration in ' +
+      ext,
+    async () => {
+      const file = 'input.' + ext;
+      const fn = 'Function:' + file + ':';
+      await assertCachedCalls(
+        {
+          [file]: `function make(first,second){return ()=>{ first(); second(); }}
+function left(){}
+function right(){}
+const pair = make(() => left(), () => right());
+function invoke() { pair(); }
+function reuse() { const copy=pair; copy() }
+function shadow(pair) { pair() }
+function sibling() { const pair = () => left(); pair() }
+function uncalled() { const hidden = make(() => right(), () => left()); }
+`,
+        },
+        [
+          'File:' + file + ' -> ' + fn + 'make',
+          fn + 'invoke -> ' + fn + 'make.fn@0:35',
+          fn + 'invoke -> ' + fn + 'pair',
+          fn + 'pair -> ' + fn + 'left',
+          fn + 'pair -> ' + fn + 'right',
+          fn + 'reuse -> ' + fn + 'make.fn@0:35',
+          fn + 'reuse -> ' + fn + 'pair',
+          fn + 'sibling -> ' + fn + 'sibling.pair@7:21',
+          fn + 'sibling.pair@7:21 -> ' + fn + 'left',
+          fn + 'uncalled -> ' + fn + 'make',
+          fn + 'uncalled.hidden@8:22 -> ' + fn + 'left',
+          fn + 'uncalled.hidden@8:22 -> ' + fn + 'right',
+        ],
+      );
+    },
+  );
+
   test('keeps component wrapper comparators out of the component in ' + ext, async () => {
     const file = 'app.' + ext;
     const fn = 'Function:' + file + ':';
@@ -275,20 +312,23 @@ test('wrapped call sites preserve lexical bindings and group sibling callbacks b
     'src/block-callables.ts @23:21-23:39 -> src/block-callables.ts#4:0',
     'src/block-callables.ts#23:26 @23:32-23:38 -> src/block-callables.ts#2:0',
     'src/block-callables.ts @24:2-24:14 -> src/block-callables.ts#23:26',
-    // both() returns one callable. Both callbacks contribute calls to the
-    // wrapper, which GitNexus anchors at the first function argument.
+    // The saved wrapper and the closure returned by both() have distinct
+    // identities. Preserve the calls to both at each invocation span.
     'src/block-callables.ts @37:18-37:55 -> src/block-callables.ts#31:0',
     'src/block-callables.ts#37:23 @37:29-37:35 -> src/block-callables.ts#2:0',
     'src/block-callables.ts#37:23 @37:43-37:54 -> src/block-callables.ts#34:0',
     'src/block-callables.ts @38:2-38:11 -> src/block-callables.ts#37:23',
+    'src/block-callables.ts @38:2-38:11 -> src/block-callables.ts#32:9',
     'src/block-callables.ts @41:18-41:68 -> src/block-callables.ts#31:0',
     'src/block-callables.ts#41:23 @41:29-41:36 -> src/block-callables.ts#3:0',
     'src/block-callables.ts#41:23 @41:52-41:64 -> src/block-callables.ts#35:0',
     'src/block-callables.ts @42:2-42:11 -> src/block-callables.ts#41:23',
+    'src/block-callables.ts @42:2-42:11 -> src/block-callables.ts#32:9',
     'src/block-callables.ts @44:20-44:53 -> src/block-callables.ts#31:0',
     'src/block-callables.ts#44:25 @44:31-44:37 -> src/block-callables.ts#2:0',
     'src/block-callables.ts#44:25 @44:45-44:52 -> src/block-callables.ts#3:0',
     'src/block-callables.ts @45:0-45:13 -> src/block-callables.ts#44:25',
+    'src/block-callables.ts @45:0-45:13 -> src/block-callables.ts#32:9',
     'src/debounce.ts @9:31-11:7 -> src/debounce.ts#7:17',
     'src/debounce.ts#9:40 @10:2-10:23 -> src/helpers.ts#7:23',
     'src/export-default-hoc.ts @15:15-18:2 -> src/export-default-hoc.ts#13:27',

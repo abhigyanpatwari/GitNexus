@@ -6,6 +6,10 @@ import type { GraphNode } from 'gitnexus-shared';
 import { planGraphRename } from '../../src/mcp/local/rename/graph-rename.js';
 import { renameSymbol, type RenameSymbol } from '../../src/mcp/local/rename/rename-plan.js';
 
+// The JS and TS methods below are indented by one column. Supply the indexed
+// identity for offline plans. Storage projections are exercised with snapshots.
+const instanceMethod = { startColumn: 1, isStatic: false };
+
 describe('graph and SemanticModel rename', () => {
   let root: string;
   beforeEach(async () => {
@@ -725,12 +729,24 @@ describe('graph and SemanticModel rename', () => {
         {
           id: uid,
           label: 'Method',
-          properties: { name: 'close', filePath: file, startLine: 1, endLine: 1 },
+          properties: {
+            ...instanceMethod,
+            name: 'close',
+            filePath: file,
+            startLine: 1,
+            endLine: 1,
+          },
         },
         {
           id: `Method:${file}:Other.close#0`,
           label: 'Method',
-          properties: { name: 'close', filePath: file, startLine: 4, endLine: 4 },
+          properties: {
+            ...instanceMethod,
+            name: 'close',
+            filePath: file,
+            startLine: 4,
+            endLine: 4,
+          },
         },
       ]);
       await expectBlockedPreviewAndApply(
@@ -783,7 +799,7 @@ describe('graph and SemanticModel rename', () => {
       {
         id: uid,
         label: 'Method',
-        properties: { name: 'close', filePath: file, startLine: 1, endLine: 1 },
+        properties: { ...instanceMethod, name: 'close', filePath: file, startLine: 1, endLine: 1 },
       },
     ]);
     const symbol = { uid, name: 'close', kind: 'Method', filePath: file, startLine: 2 };
@@ -833,7 +849,13 @@ describe('graph and SemanticModel rename', () => {
       {
         id: uid,
         label: 'Method',
-        properties: { name: 'closeWriter', filePath: file, startLine: 1, endLine: 1 },
+        properties: {
+          ...instanceMethod,
+          name: 'closeWriter',
+          filePath: file,
+          startLine: 1,
+          endLine: 1,
+        },
       },
     ]);
     await expectBlockedPreviewAndApply(
@@ -861,7 +883,7 @@ describe('graph and SemanticModel rename', () => {
       {
         id: uid,
         label: 'Method',
-        properties: { name: 'close', filePath: file, startLine: 1, endLine: 1 },
+        properties: { ...instanceMethod, name: 'close', filePath: file, startLine: 1, endLine: 1 },
       },
     ]);
     const plan = await planGraphRename(
@@ -1174,7 +1196,7 @@ describe('graph and SemanticModel rename', () => {
       {
         id: uid,
         label: 'Method',
-        properties: { name: 'close', filePath: file, startLine: 1, endLine: 1 },
+        properties: { ...instanceMethod, name: 'close', filePath: file, startLine: 1, endLine: 1 },
       },
     ]);
     await expectBlockedPreviewAndApply(
@@ -1282,12 +1304,12 @@ describe('graph and SemanticModel rename', () => {
       {
         id: `Method:${file}:Writer.close#0`,
         label: 'Method',
-        properties: { name: 'close', filePath: file, startLine: 1, endLine: 1 },
+        properties: { ...instanceMethod, name: 'close', filePath: file, startLine: 1, endLine: 1 },
       },
       {
         id: `Method:${file}:Other.close#0`,
         label: 'Method',
-        properties: { name: 'close', filePath: file, startLine: 4, endLine: 4 },
+        properties: { ...instanceMethod, name: 'close', filePath: file, startLine: 4, endLine: 4 },
       },
     ]);
     const plan = await planGraphRename(
@@ -1460,7 +1482,7 @@ describe('graph and SemanticModel rename', () => {
       {
         id: `Method:${file}:Writer.close#0`,
         label: 'Method',
-        properties: { name: 'close', filePath: file, startLine: 1, endLine: 1 },
+        properties: { ...instanceMethod, name: 'close', filePath: file, startLine: 1, endLine: 1 },
       },
     ]);
     const consumer =
@@ -1544,12 +1566,12 @@ describe('graph and SemanticModel rename', () => {
       {
         id: `Method:${file}:Base.close#0`,
         label: 'Method',
-        properties: { name: 'close', filePath: file, startLine: 1, endLine: 1 },
+        properties: { ...instanceMethod, name: 'close', filePath: file, startLine: 1, endLine: 1 },
       },
       {
         id: `Method:${file}:Derived.close#0`,
         label: 'Method',
-        properties: { name: 'close', filePath: file, startLine: 4, endLine: 4 },
+        properties: { ...instanceMethod, name: 'close', filePath: file, startLine: 4, endLine: 4 },
       },
     ]);
     await expectSupportedPreviewAndApply(
@@ -1585,12 +1607,12 @@ describe('graph and SemanticModel rename', () => {
       {
         id: `Method:${file}:Base.finish#0`,
         label: 'Method',
-        properties: { name: 'finish', filePath: file, startLine: 1, endLine: 1 },
+        properties: { ...instanceMethod, name: 'finish', filePath: file, startLine: 1, endLine: 1 },
       },
       {
         id: `Method:${file}:Derived.close#0`,
         label: 'Method',
-        properties: { name: 'close', filePath: file, startLine: 4, endLine: 4 },
+        properties: { ...instanceMethod, name: 'close', filePath: file, startLine: 4, endLine: 4 },
       },
     ]);
     await expectBlockedPreviewAndApply(
@@ -1687,7 +1709,7 @@ describe('graph and SemanticModel rename', () => {
       {
         id: `Method:${file}:Writer.close#0`,
         label: 'Method',
-        properties: { name: 'close', filePath: file, startLine: 1, endLine: 1 },
+        properties: { ...instanceMethod, name: 'close', filePath: file, startLine: 1, endLine: 1 },
       },
     ]);
     await expect(

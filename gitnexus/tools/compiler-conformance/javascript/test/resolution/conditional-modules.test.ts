@@ -1211,6 +1211,76 @@ it('keeps Node package URLs distinct from direct require paths', async () => {
   }
 });
 
+it('rejects mixed exports maps for the whole package under both Node loaders', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-mixed-exports-'));
+  try {
+    const files: Record<string, string> = {};
+    const subpaths = { '.': './index.js', './paint': './paint.js' };
+    const conditions = { default: './other.js' };
+    const maps = {
+      first: { ...conditions, ...subpaths },
+      last: { ...subpaths, ...conditions },
+      valid: { ...subpaths, '.': { node: './index.js', ...conditions } },
+    };
+    files['package.json'] = JSON.stringify({ private: true, workspaces: Object.keys(maps) });
+    for (const [name, exports] of Object.entries(maps)) {
+      files[name + '/package.json'] = JSON.stringify({
+        name,
+        type: 'commonjs',
+        main: './other.js',
+        exports,
+      });
+      for (const file of ['index', 'paint', 'other']) {
+        files[name + '/' + file + '.js'] = 'exports.draw = function draw() {};';
+      }
+      for (const [entry, specifier] of [
+        ['root', name],
+        ['sub', name + '/paint'],
+      ]) {
+        files[name + '/' + entry + '.mjs'] =
+          `import {draw} from '${specifier}'; export function render(){draw()}`;
+        files[name + '/' + entry + '.cjs'] =
+          `const {draw} = require('${specifier}'); function render(){draw()}`;
+      }
+    }
+    writeFixtureRepo(root, files);
+    const invalid = ['ERR_INVALID_PACKAGE_CONFIG', 'ERR_INVALID_PACKAGE_CONFIG'];
+    for (const name of ['first', 'last']) {
+      assert.deepEqual(nodeTargets(path.join(root, name), [name, name + '/paint']), [
+        invalid,
+        invalid,
+      ]);
+    }
+    assert.deepEqual(nodeTargets(path.join(root, 'valid'), ['valid', 'valid/paint']), [
+      ['index.js', 'index.js'],
+      ['paint.js', 'paint.js'],
+    ]);
+    const { graph } = await runPipelineFromRepo(root, () => {});
+    const selected = ['mjs', 'cjs'].flatMap((ext) => [
+      ['valid/root.' + ext, 'valid/index.js'],
+      ['valid/sub.' + ext, 'valid/paint.js'],
+    ]);
+    assert.deepEqual(
+      Array.from(graph.iterRelationshipsByType('IMPORTS'), (edge) => [
+        edge.sourceId,
+        edge.targetId,
+      ]).sort(),
+      selected.map(([from, to]) => ['File:' + from, 'File:' + to]).sort(),
+    );
+    assert.deepEqual(
+      Array.from(graph.iterRelationshipsByType('CALLS'), (edge) => [
+        edge.sourceId,
+        edge.targetId,
+      ]).sort(),
+      selected
+        .map(([from, to]) => ['Function:' + from + ':render', 'Function:' + to + ':draw'])
+        .sort(),
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 it('stops private imports at malformed package manifests inside and beyond the workspace scan', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-malformed-package-'));
   try {

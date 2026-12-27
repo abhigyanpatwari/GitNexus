@@ -66,6 +66,27 @@ async function expectRename(
 }
 
 describe('Vue semantic rename through the production graph pipeline', () => {
+  it('preserves the script method ID when its signature has parameters', async () => {
+    await expectRename(
+      {
+        'App.vue': `<script lang="ts">
+class View { target(id: number) { return id; } }
+const view = new View();
+view.target(1);
+</script>\n`,
+      },
+      {
+        'App.vue': `<script lang="ts">
+class View { renamed(id: number) { return id; } }
+const view = new View();
+view.renamed(1);
+</script>\n`,
+      },
+      'target',
+      'Method',
+    );
+  }, 60_000);
+
   it('keeps custom raw blocks opaque until their exact escaped closing tag', async () => {
     const raw =
       '<docs.data>\nLiteral </docs.data.extra> text.\n<template>{{ target() }}</template>\n</docs.data>\n';

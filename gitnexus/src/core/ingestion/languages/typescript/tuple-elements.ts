@@ -54,9 +54,10 @@ export function tupleElement(
 ): string | undefined {
   // A tuple spread contributes positions, unlike an array spread which repeats one type.
   let seen: Set<readonly string[]> | undefined;
-  while (index >= slots.length - 1 && slots.at(-1)?.startsWith('...')) {
+  let last = slots.at(-1);
+  while (index >= slots.length - 1 && last?.startsWith('...')) {
     index -= slots.length - 1;
-    const spread = slots[slots.length - 1].slice(3);
+    const spread = last.slice(3);
     if (!spread) return;
     const nested = writtenArrayElement(spread) ?? tupleElements(spread) ?? resolveAlias?.(spread);
     if (typeof nested === 'string') {
@@ -67,6 +68,7 @@ export function tupleElement(
     seen ??= new Set();
     seen.add(nested);
     slots = nested;
+    last = slots.at(-1);
   }
   if (rest) return '[' + slots.slice(index).join(', ') + ']';
   return tupleLeaf(slots[index]);

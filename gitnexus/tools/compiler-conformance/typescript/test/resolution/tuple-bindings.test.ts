@@ -988,6 +988,56 @@ it('walks deeply nested patterns and constructor literals without recursive stac
   );
 });
 
+it('indexes applied tuple spreads in the scopes of their arguments and fixed slots', async () => {
+  await assertCachedCalls(
+    {
+      'decl.ts': `class Hidden { save() {} }
+class T { save() {} }
+export type Duo<T> = [T, T];
+export type Mixed<T> = [Hidden, ...Duo<T>];
+export class Base { save() {} }`,
+      'app.ts': `import type { Duo as Pair, Mixed, Base } from './decl.js';
+class Red { save() {} }
+class Blue { save() {} }
+class Hidden { save() {} }
+type Duo<T> = [Red, T];
+type Extended<X> = [Red, ...Pair<X>];
+function direct(xs: [Red, ...Pair<Blue>]) { xs[0].save(); xs[1].save(); xs[2].save(); }
+function forwarded(xs: Extended<Blue>) { xs[2].save(); }
+function nested(xs: readonly [Red, ...Mixed<Blue>]) { xs[1].save(); xs[2].save(); }
+function local(xs: [Blue, ...Duo<Blue>]) { xs[1].save(); }
+function constrained<Blue extends Red>(xs: [Red, ...Pair<Blue>]) { xs[1].save(); }
+function outer<T extends Base>(xs: Extended<T>) {
+  class Base { save() {} }
+  xs[1].save();
+  function inner<T extends Red>() { xs[2].save(); }
+}`,
+    },
+    [
+      'Function:app.ts:direct -> Method:app.ts:Red.save#0',
+      'Function:app.ts:direct -> Method:app.ts:Blue.save#0',
+      'Function:app.ts:direct -> Method:app.ts:Blue.save#0',
+      'Function:app.ts:forwarded -> Method:app.ts:Blue.save#0',
+      'Function:app.ts:nested -> Method:decl.ts:Hidden.save#0',
+      'Function:app.ts:nested -> Method:app.ts:Blue.save#0',
+      'Function:app.ts:local -> Method:app.ts:Red.save#0',
+      'Function:app.ts:constrained -> Method:app.ts:Red.save#0',
+      'Function:app.ts:outer -> Method:decl.ts:Base.save#0',
+      'Function:app.ts:outer.inner@14:2 -> Method:decl.ts:Base.save#0',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (!usedWorkerPool) return;
+      const red = 'app.ts#2:12';
+      const blue = 'app.ts#3:13';
+      const base = 'decl.ts#5:20';
+      assert.deepEqual(
+        compilerReport(repoPath).CALLS.sites.map(({ target }) => target),
+        [red, blue, blue, blue, 'decl.ts#1:15', blue, red, red, base, base],
+      );
+    },
+  );
+});
+
 it('uses the applied arguments of tuple spreads and declines uncertain slots on replay', async () => {
   await assertCachedCalls(
     {
@@ -1010,13 +1060,25 @@ function shadow<Blue>([, ...tail]: Pair<Blue>) { tail[0].save(); }
 function union([, ...tail]: Pair<Blue | Red>) { tail[0].save(); }
 function recursive([item]: [...Loop<Blue>]) { item.save(); }
 function hidden([...rest]: Mixed<Blue>) { rest[1].save(); }
-function visible([...rest]: Mixed<Blue>) { rest[2].save(); }`,
+function visible([...rest]: Mixed<Blue>) { rest[2].save(); }
+type Indexed<T> = { [n: number]: T };
+function guardedIndex(xs: [Red, ...Maybe<Blue>]) { xs[2]?.save(); }
+function unsafeIndex(xs: [Red, ...Maybe<Blue>]) { xs[2].save(); }
+function outsideIndex(xs: [Red, ...Pair<Blue>]) { xs[3].save(); }
+function shadowIndex<Blue>(xs: [Red, ...Pair<Blue>]) { xs[1].save(); }
+function invalidIndex(xs: [Red, ...Pair<Blue, Red>]) { xs[1].save(); }
+function numericIndex(xs: [Red, ...Indexed<Blue>]) { xs[1].save(); }
+function cyclicIndex(xs: [Red, ...Loop<Blue>]) { xs[1].save(); }
+class Box<T> { save() {} }
+function uncertain<T extends Box<Blue> | Red>(xs: Pair<T>) { xs[0].save(); }
+function composite<T extends Blue & Red>(xs: [T]) { xs[0].save(); }`,
     },
     [
       'Function:app.ts:local -> Method:app.ts:Blue.save#0',
       'Function:app.ts:spread -> Method:app.ts:Blue.save#0',
       'Function:app.ts:guarded -> Method:app.ts:Red.save#0',
       'Function:app.ts:visible -> Method:app.ts:Blue.save#0',
+      'Function:app.ts:guardedIndex -> Method:app.ts:Blue.save#0',
     ],
   );
 });

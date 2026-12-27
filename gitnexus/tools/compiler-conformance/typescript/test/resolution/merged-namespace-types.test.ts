@@ -43,6 +43,58 @@ export function rejected() { new Invalid().run(); }`,
   assert.equal(counts.CALLS, 7);
 });
 
+test('module aliases bind plain classes and select the called overload without a namespace body', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-module-alias-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  writeFixtureRepo(root, {
+    'model.ts': `export class Task { run() {} }
+export class Other { run() {} }
+export function select(value: string): Task;
+export function select(value: number): Other;
+export function select(value: string | number) { return typeof value === 'string' ? new Task() : new Other(); }`,
+    'app.ts': `import * as api from './model';
+import Box = api.Task;
+import Pick = api.select;
+class Task { run() {} }
+export function start() { new Box().run(); }
+export function accept(t: Box): Box { t.run(); return t; }
+export function choose() { Pick(1).run(); Pick('x').run(); }`,
+  });
+  const { counts } = await compareProject(root, { workerPoolSize: 1 });
+  assert.equal(counts.CALLS, 9);
+  assert.equal(counts.USES, 4);
+});
+
+test('module aliases preserve merged and ordinary class identities on replay and reject erased or hidden names', async () => {
+  await assertCachedCalls(
+    {
+      'model.ts': `export class Task { run() {} }
+export class Suite {}
+export namespace Suite { export class Task { run() {} } }
+export type { Task as Erased };
+class Hidden { run() {} }`,
+      'app.ts': `import * as api from './model';
+import type * as types from './model';
+import Box = api.Task;
+import Group = api.Suite;
+import Erased = api.Erased;
+import Hidden = api.Hidden;
+import Inert = types.Task;
+namespace Other { export class Task { run() {} } }
+export function open() { new Box().run(); new Group.Task().run(); }
+export function invalid(Box: unknown) {
+  new Box().run(); new Hidden().run(); new Erased().run(); new Inert().run();
+}`,
+    },
+    [
+      'Function:app.ts:open -> Class:model.ts:Task',
+      'Function:app.ts:open -> Method:model.ts:Task.run#0',
+      'Function:app.ts:open -> Class:model.ts:Suite.Task',
+      'Function:app.ts:open -> Method:model.ts:Suite.Task.run#0',
+    ],
+  );
+});
+
 test('a type parameter leaves a same-name namespace import available as a qualifier', async () => {
   await assertCachedCalls(
     {

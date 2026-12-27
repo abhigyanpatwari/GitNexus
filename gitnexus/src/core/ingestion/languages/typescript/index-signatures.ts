@@ -282,13 +282,9 @@ export function propertyToken(name: string): string {
 
 // A local value or global augmentation can replace the built-in Array.
 // Confirm that binding when scope indexes are available.
-function arrayClassIndex(heritage: SyntaxNode): string | undefined {
-  const parent = heritage.childForFieldName('value');
-  if (parent?.type !== 'identifier' || canonicalTypeScriptName(parent.text) !== 'Array') return;
-  const args = heritage
-    .childForFieldName('type_arguments')
-    ?.namedChildren.filter((n) => !n.isExtra);
-  if (args?.length === 1 && args[0].type === 'type_identifier')
+function arrayClassIndex(argumentsNode: SyntaxNode): string | undefined {
+  const args = argumentsNode.namedChildren.filter((n) => !n.isExtra);
+  if (args.length === 1 && args[0].type === 'type_identifier')
     return canonicalTypeScriptName(args[0].text);
 }
 
@@ -299,7 +295,13 @@ function recordClassIndexBase(
   members: readonly SyntaxNode[],
   parent?: SyntaxNode,
 ) {
-  const array = parent && arrayClassIndex(parent);
+  // A derived class can inherit an index without declaring any members.
+  if (!parent) return members.some((m) => m.type === 'index_signature');
+  const base = parent.childForFieldName('value');
+  if (base?.type !== 'identifier' && base?.type !== 'member_expression') return false;
+  const name = canonicalTypeSpelling(base.text);
+  const args = parent.childForFieldName('type_arguments');
+  const array = args && base.type === 'identifier' && name === 'Array' && arrayClassIndex(args);
   if (array) {
     fact.base = `Array<${array}>`;
     // A declared instance number index overrides the built-in element.
@@ -316,13 +318,7 @@ function recordClassIndexBase(
     }
     return true;
   }
-  // A derived class can inherit an index without declaring any members.
-  if (!parent) return members.some((m) => m.type === 'index_signature');
-  const base = parent.childForFieldName('value');
-  if (base?.type !== 'identifier' && base?.type !== 'member_expression') return false;
-  fact.base =
-    canonicalTypeSpelling(base.text) +
-    canonicalTypeSpelling(parent.childForFieldName('type_arguments')?.text ?? '');
+  fact.base = name + (args ? canonicalTypeSpelling(args.text) : '');
   return true;
 }
 
@@ -387,14 +383,16 @@ function recordClassMember(fact: IndexSignature, member: SyntaxNode, indexed: bo
   if (member.type === 'index_signature') return !indexed || addClassIndex(fact, member);
   const field = member.type === 'public_field_definition';
   if (!indexed && !field && member.type !== 'method_definition') return true;
-  const node = member.childForFieldName('name');
+  const first = member.firstChild;
+  const plain = first?.type === 'property_identifier';
+  const node = plain ? first : member.childForFieldName('name');
   if (node?.type === 'private_property_identifier') return true;
   if (!indexed && !field && node?.text !== 'constructor' && !hasMethodModifier(member, 'get'))
     return true;
   const name = memberName(member, node);
   if (name === undefined) return false;
   // A key that starts the member has no modifier before it.
-  const modifiers = node?.startIndex !== member.startIndex;
+  const modifiers = !plain && node?.startIndex !== member.startIndex;
   if (modifiers && isStaticField(member)) return recordStaticField(fact, member, name);
   const value = field || modifiers ? indexPropertyValue(member) : undefined;
   // An untyped method still hides an index at this exact key.
@@ -496,12 +494,10 @@ function addIndexDomain(fact: IndexSignature, key: IndexKeyType, value: string |
 }
 
 function enclosingMergeRegion(declaration: SyntaxNode): string | undefined {
-  let statement = declaration;
-  while (statement.parent && DECLARATION_WRAPPERS.has(statement.parent.type)) {
-    statement = statement.parent;
-  }
-  if (statement.parent?.type !== 'statement_block') return;
-  const owner = statement.parent.parent;
+  let parent = declaration.parent;
+  while (parent && DECLARATION_WRAPPERS.has(parent.type)) parent = parent.parent;
+  if (parent?.type !== 'statement_block') return;
+  const owner = parent.parent;
   if (owner?.type === 'ambient_declaration') return 'global';
   if (owner?.type !== 'internal_module' && owner?.type !== 'module') return;
   const name = owner.childForFieldName('name');
@@ -522,7 +518,8 @@ export function recordIndexSignature(
   const mergeRegion = enclosingMergeRegion(declaration);
   if (!signature && !mergeRegion) return facts;
   facts ??= {};
-  facts[`${declaration.startPosition.row + 1}:${declaration.startPosition.column}`] = {
+  const { row, column } = declaration.startPosition;
+  facts[`${row + 1}:${column}`] = {
     ...signature,
     ...(mergeRegion && { mergeRegion }),
   };

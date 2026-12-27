@@ -2248,29 +2248,22 @@ export const createLeadingDocDescriptionExtractor = (
 /** Convert a tree-sitter node to a `Capture` with 1-based line numbers
  *  (matching RFC §2.1). The tag includes the leading `@`. */
 export function nodeToCapture(name: string, node: SyntaxNode): Capture {
-  return {
-    name,
-    range: {
-      startLine: node.startPosition.row + 1,
-      startCol: node.startPosition.column,
-      endLine: node.endPosition.row + 1,
-      endCol: node.endPosition.column,
-    },
-    text: node.text,
-  };
+  return syntheticCapture(name, node, node.text);
 }
 
 /** Build a `Capture` whose range mirrors `atNode` but whose `text` is
  *  caller-supplied. Used to synthesize markers that don't have a
  *  corresponding source token. */
 export function syntheticCapture(name: string, atNode: SyntaxNode, text: string): Capture {
+  const start = atNode.startPosition;
+  const end = atNode.endPosition;
   return {
     name,
     range: {
-      startLine: atNode.startPosition.row + 1,
-      startCol: atNode.startPosition.column,
-      endLine: atNode.endPosition.row + 1,
-      endCol: atNode.endPosition.column,
+      startLine: start.row + 1,
+      startCol: start.column,
+      endLine: end.row + 1,
+      endCol: end.column,
     },
     text,
   };

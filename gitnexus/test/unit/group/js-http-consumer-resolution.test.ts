@@ -1032,6 +1032,95 @@ axios.get(tricky+'/special');`,
     },
   );
 
+  for (const [writer, mutation, expected] of [
+    ['mutate.cjs', "const paths = require('./routes.cjs'); paths.BASE_URL='/new';", ['/other']],
+    [
+      'mutate.mjs',
+      "import { paths } from './api.mjs'; mutate(paths);",
+      ['/initial/copy', '/other'],
+    ],
+  ] as const) {
+    it.each([JAVASCRIPT_HTTP_PLUGIN, TYPESCRIPT_HTTP_PLUGIN])(
+      '$name shares CommonJS mutations across consumers of ' + writer,
+      async (plugin) => {
+        const files = {
+          'routes.cjs': "const BASE_URL='/initial'; module.exports={ BASE_URL };",
+          'other/routes.cjs': "const BASE_URL='/other'; module.exports={ BASE_URL };",
+          'api.mjs': "export { default as paths, BASE_URL as snapshot } from './routes.cjs';",
+          [writer]: mutation,
+          'entry.mjs': `import './${writer}';
+import { paths, snapshot } from './api.mjs';
+import routes from './routes.cjs';
+import other from './other/routes.cjs';
+axios.get(paths.BASE_URL);
+axios.get(routes.BASE_URL+'/direct');
+axios.get(snapshot+'/copy');
+axios.get(other.BASE_URL);`,
+          'caller.cjs': "const p=require('./routes.cjs'); axios.get(p.BASE_URL);",
+        };
+        for (const repo of [files, Object.fromEntries(Object.entries(files).reverse())]) {
+          const result = consumers(await scanRepo(repo, 'entry.mjs', plugin));
+          expect(result.map(({ path }) => path)).toEqual(expected);
+          expect(consumers(await scanRepo(repo, 'caller.cjs', plugin))).toEqual([]);
+        }
+      },
+    );
+  }
+
+  it.each([JAVASCRIPT_HTTP_PLUGIN, TYPESCRIPT_HTTP_PLUGIN])(
+    '$name distinguishes writes through raw and grouped require from shadowed bindings',
+    async (plugin) => {
+      const source = "const BASE_URL='/initial';module.exports={BASE_URL};";
+      const files = {
+        'raw.cjs': source,
+        'called.cjs': source,
+        'escaped.cjs': source,
+        'comment.cjs': source,
+        'alias.cjs': source,
+        'grouped.cjs': source,
+        'shadowed.cjs': source,
+        'local.cjs': source,
+        'safe.cjs': source,
+        'direct.cjs': `require('./raw.cjs').BASE_URL='/changed';
+(require)('./called.cjs').BASE_URL='/changed';
+require(/* path */ './comment.cjs').BASE_URL='/changed';
+const q=(require)('./alias.cjs'); q.BASE_URL='/changed';`,
+        'escaped-writer.cjs': String.raw`req\u0075ire('./escaped.cjs').BASE_URL='/changed';`,
+        'writer.cjs': `const changed=(require('./grouped.cjs'));
+const paths=require('./shadowed.cjs');
+function update(paths) { paths.BASE_URL='/new'; }
+update({});
+function localLoader(require) { require('./local.cjs').BASE_URL='/changed'; }
+changed.BASE_URL='/new';`,
+        'reader.cjs': `const same=(require('./safe.cjs'));axios.get(same.BASE_URL);`,
+        'entry.mjs': `import './direct.cjs';
+import './escaped-writer.cjs';
+import './writer.cjs';
+import called from './called.cjs';
+import escaped from './escaped.cjs';
+import commented from './comment.cjs';
+import alias from './alias.cjs';
+import raw,{BASE_URL as rawCopy} from './raw.cjs';
+import grouped from './grouped.cjs';
+import shadowed from './shadowed.cjs';
+import local from './local.cjs';
+axios.get(raw.BASE_URL);
+axios.get(called.BASE_URL+'/called');
+axios.get(escaped.BASE_URL+'/escaped');
+axios.get(commented.BASE_URL+'/comment');
+axios.get(alias.BASE_URL+'/alias');
+axios.get(rawCopy);
+axios.get(grouped.BASE_URL);
+axios.get(shadowed.BASE_URL+'/shadowed');
+axios.get(local.BASE_URL+'/local');`,
+      };
+      const result = consumers(await scanRepo(files, 'entry.mjs', plugin));
+      expect(result.map(({ path }) => path)).toEqual(['/initial/shadowed', '/initial/local']);
+      const read = consumers(await scanRepo(files, 'reader.cjs', plugin));
+      expect(read.map(({ path }) => path)).toEqual(['/initial']);
+    },
+  );
+
   for (const change of [
     "paths.BASE_URL='/now';",
     "paths.BASE_URL += '/now';",

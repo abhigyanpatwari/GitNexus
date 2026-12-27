@@ -35,7 +35,7 @@ import {
   declaredNamespaceValue,
   type NamespaceMember,
 } from '../../scope-resolution/scope/published-namespace-member.js';
-import { tsAppliedName } from './interpret.js';
+import { isNamedType, tsAppliedName } from './interpret.js';
 import { tupleElement, tupleElements, writtenArrayElement } from './tuple-elements.js';
 import {
   boundIndexSignature,
@@ -1294,11 +1294,19 @@ function indexedTupleElement(
   const index = tupleIndex(exactProperty(via.operand));
   if (index === undefined) return;
   const context = via.declarationContext;
+  // A nested spread can introduce its own formals. Keep each argument
+  // in the scope where it was written until the exact slot is known.
+  let applications:
+    | { signature: typeof signature; container: string; args: string[] }[]
+    | undefined;
   function indexedTupleAlias(name: string) {
-    if (!context || signature?.def.typeParameters?.some((param) => param.name === name)) return;
+    if (!context) return;
+    const head = tsAppliedName(name) ?? name;
+    if (signature?.def.typeParameters?.some((p) => canonicalTypeScriptName(p.name) === head))
+      return;
     const scope = signature?.scope ?? context.scope;
-    if (name.includes('<'))
-      return arrayElement(
+    if (head !== name) {
+      const array = arrayElement(
         name,
         signature ?? {
           rawName: name,
@@ -1309,15 +1317,24 @@ function indexedTupleElement(
         context.indexes,
         true,
       );
-    if (bindsTypeParameter(scope, name, context.indexes)) return;
-    signature = boundIndexSignature(name, {
+      if (array) return array;
+    }
+    if (bindsTypeParameter(scope, head, context.indexes)) return;
+    const alias = boundIndexSignature(head, {
       scope,
       indexes: context.indexes,
       position: signature?.def.declarationRange ?? context.position,
     });
-    // A tuple contributes positions. A true array alias repeats its element,
-    // unlike an arbitrary numeric index signature. Binding checked named arrays.
-    if (!signature || signature.def.typeParameters?.length) return;
+    if (!alias) return;
+    const args = head === name ? undefined : typeApplicationArguments(name);
+    if ((alias.def.typeParameters?.length ?? 0) !== (args?.length ?? 0)) return;
+    if (args) {
+      applications ??= [];
+      applications.push({ signature, container, args });
+    }
+    signature = alias;
+    container = name;
+    // A numeric index signature alone does not make an array rest.
     return signature.tuple ?? (signature.array ? signature.value : undefined);
   }
   // A nested spread can end in either a fixed slot or an array.
@@ -1332,15 +1349,34 @@ function indexedTupleElement(
   if (!element) return;
   const optional = element.endsWith('?');
   if (optional && !via.operand.value.startsWith('n:optional:')) return;
-  const value = optional ? element.slice(0, -1) : element;
+  let value = optional ? element.slice(0, -1) : element;
   if (!context) return value;
+  for (let parent = applications?.pop(); parent; parent = applications?.pop()) {
+    const parameter =
+      signature?.def.typeParameters?.findIndex((p) => canonicalTypeScriptName(p.name) === value) ??
+      -1;
+    if (parameter < 0) break;
+    value = parent.args[parameter];
+    signature = parent.signature;
+    container = parent.container;
+  }
   const slot = signature
     ? signatureElement(signature, container, context, value, via.selectedMember)
     : value;
   // An in-bounds slot can have a private owner. Validate the position without
   // publishing the inaccessible spelling as a name in the consumer.
   if (signature && !slot && via.rejectOperand) return 'unknown';
-  if (!slot || bindsTypeParameter(context.scope, slot, context.indexes)) return;
+  if (slot) return indexedTupleSlot(slot, context);
+}
+
+function indexedTupleSlot(slot: string, context: NonNullable<IndexRoute['declarationContext']>) {
+  if (bindsTypeParameter(context.scope, slot, context.indexes)) {
+    // Erasing Box<A> | B to Box would invent an owner. Keep a verified
+    // parameter so dispatch resolves its bound where it was declared.
+    const bound = typeParameterAt(context.scope, slot, context.indexes)?.parameter.bound;
+    if (!bound || !isNamedType(bound)) return;
+    return declaredIndexResult(slot, context) ? slot : undefined;
+  }
   const alias = boundIndexSignature(slot, context);
   return alias?.tuple ? signatureTuple(alias, slot, context, alias.tuple) : slot;
 }
