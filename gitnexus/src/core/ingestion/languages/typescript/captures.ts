@@ -153,7 +153,7 @@ import {
   fixedNodeModuleFormat,
   isShadowedCjsExportAssignment,
   isUnexportedMemberAssignmentValue,
-  isUndeclarableThisMemberValue,
+  keepThisMemberDeclaration,
 } from './cjs-export-assignment.js';
 import { hasKeyword } from '../../field-extractors/configs/helpers.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
@@ -1613,7 +1613,7 @@ export function emitTsScopeCaptures(
   sourceText: string,
   filePath: string,
   cachedTree?: unknown,
-  sourceMeta?: { scriptLanguage?: string },
+  sourceMeta?: { scriptLanguage?: string; thisMemberUsesFunctionLabel?: boolean },
   isElementIndex?: ElementIndexEvidence,
 ): readonly CaptureMatch[] {
   const grammarPath = sourceMeta?.scriptLanguage === 'tsx' ? `${filePath}.tsx` : filePath;
@@ -2067,11 +2067,16 @@ export function emitTsScopeCaptures(
         continue;
       }
 
-      // A `this.X = fn` declares a module symbol ONLY at the top level of a
-      // CommonJS file, where `this` is `module.exports`. Inside a function it
-      // is an instance member (a Method with an owner, no module binding), and
-      // in ESM top-level `this` is undefined and exports nothing.
-      if (arrowNode !== null && isUndeclarableThisMemberValue(arrowNode, tree.rootNode)) {
+      if (
+        arrowNode !== null &&
+        !keepThisMemberDeclaration(
+          arrowNode,
+          tree.rootNode,
+          grouped,
+          groupedNodes,
+          sourceMeta?.thisMemberUsesFunctionLabel,
+        )
+      ) {
         continue;
       }
       const name = groupedNodes['@declaration.name'];
@@ -2088,10 +2093,11 @@ export function emitTsScopeCaptures(
       }
     }
 
-    if (fnDeclAnchor !== undefined) {
+    const exportAnchor = grouped['@declaration.function'];
+    if (exportAnchor !== undefined) {
       const fnNode = findFunctionNode(
         tree.rootNode,
-        fnDeclAnchor.range,
+        exportAnchor.range,
         groupedNodes['@declaration.function'],
       );
       if (fnNode !== null && isDefaultExportHocFunctionNode(fnNode)) {

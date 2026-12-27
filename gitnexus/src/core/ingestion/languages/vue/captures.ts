@@ -116,7 +116,8 @@ export function emitVueScopeCaptures(
         sourceText,
         filePath,
         isJavaScript ? undefined : cachedTree,
-        sourceMeta,
+        // Vue's structural graph labels callable `this` assignments as Functions.
+        { ...sourceMeta, thisMemberUsesFunctionLabel: true },
         jsSubscriptSelectsElement,
       ),
       sourceMeta.lineOffset ?? 0,
@@ -137,7 +138,7 @@ export function emitVueScopeCaptures(
       extracted.scriptContent,
       filePath,
       cachedTree,
-      { scriptLanguage: extracted.lang },
+      { scriptLanguage: extracted.lang, thisMemberUsesFunctionLabel: true },
       jsSubscriptSelectsElement,
     ),
     extracted.lineOffset,
