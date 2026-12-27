@@ -536,8 +536,8 @@
     "digest": "9f908681e011f1c3def7344b509ecfde2de3fd68fbfe547e3d2049d4bd009e9c"
   },
   "python-member-access-for-loop/app.py": {
-    "captureGroups": 28,
-    "digest": "4bfe5e89d8b0239ec9b7eea8b6f331e940b2f4f3efbd98ba752a453bd6c06451"
+    "captureGroups": 32,
+    "digest": "26f83277c694d6c8ac42b55323473a138a886b4122a867a9d6ce6c39c9956ff2"
   },
   "python-member-access-for-loop/models/repo.py": {
     "captureGroups": 7,

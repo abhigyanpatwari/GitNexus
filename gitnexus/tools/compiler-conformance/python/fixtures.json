@@ -1364,6 +1364,21 @@
       }
     ]
   },
+  "inline/container-fields": {
+    "entry": "import app\nfrom collections import deque\njobs = deque([app.Pending()])\nboard = app.ArchivedBoard()\nboard.save_field(jobs)\nboard.save_parameter(jobs)\nboard.save_inherited_field(jobs)\napp.UntypedBoard().save_untyped_field(jobs)",
+    "sites": 6,
+    "edges": 6,
+    "declines": [
+      {
+        "file": "app.py",
+        "start": "23:30",
+        "end": "23:40",
+        "target": "jobs.py#2:4",
+        "reason": "UntypedBoard.jobs has no annotation, so the index has no proof of its item type.",
+        "product": "product/container-receivers.ts#types the loop variable by the field, never by the parameter"
+      }
+    ]
+  },
   "inline/ctor-field": {
     "driver": "inline-ctor-field.py",
     "sites": 22,

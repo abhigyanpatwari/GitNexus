@@ -69,13 +69,17 @@ still names the receiver: `repo.save()` on `Repo[Job]` resolves to `Repo.save`.
 A loop variable takes the item type of the container it reads. A loop over a
 mapping gives its keys. `.values()` and the second target of `.items()` give its
 values, and `enumerate()` passes the item type through. The iterable can be a
-variable or parameter, a call to a function, or a variable assigned from a
-function or method result, including an awaited one.
+variable or parameter, an annotated field (`self.jobs`), a call to a function, or
+a variable assigned from a function or method result, including an awaited one.
 
 These loops leave the variable untyped, so calls on it add no edge:
 
-- Loops written directly over a member or a method call: `for job in self.jobs`,
-  `for job in queue.pending()`. Assigning the method result to a variable first resolves.
+- Loops written directly over another object's member or a method call:
+  `for job in board.jobs`, `for job in queue.pending()`. Assigning the method
+  result to a variable first resolves.
+- Other loops over a field: `enumerate(self.jobs)`, `self.jobs.values()`,
+  `self.jobs.items()`, and a loop over a variable assigned from the field
+  (`jobs = self.jobs`).
 - Loops over a project class. The return annotation of `__iter__` is not read, so
   a tree node that yields its own type has no edge from `for child in node`.
 - Loops over a tuple with several item types (`tuple[Job, Queue]`), a container

@@ -220,3 +220,56 @@ def conditional_import_loop(jobs: Iterable[Job]):
     assert.deepEqual(callersOf(fixture(), 'title'), ['title_job']);
   });
 });
+
+describe('Python loops over a field that shares its name with a parameter', () => {
+  const fixture = useFixture(
+    'inline/container-fields',
+    {
+      'jobs.py': `class Queued:
+    def save(self): return 'Queued.save'
+
+class Pending:
+    def save(self): return 'Pending.save'
+`,
+      'app.py': `from collections import deque
+from jobs import Pending, Queued
+
+class Board:
+    def __init__(self):
+        self.jobs: list[Queued] = [Queued()]
+
+    def save_field(self, jobs: deque[Pending]):
+        for job in self.jobs: job.save()
+
+    def save_parameter(self, jobs: deque[Pending]):
+        for job in jobs: job.save()
+
+class ArchivedBoard(Board):
+    def save_inherited_field(self, jobs: deque[Pending]):
+        for job in self.jobs: job.save()
+
+class UntypedBoard:
+    def __init__(self):
+        self.jobs = [Queued()]
+
+    def save_untyped_field(self, jobs: deque[Pending]):
+        for job in self.jobs: job.save()
+`,
+    },
+    { workerPoolSize: 1, skipGraphPhases: true },
+  );
+
+  it('types the loop variable by the field, never by the parameter', () => {
+    const calls = getRelationships(fixture(), 'CALLS')
+      .filter((edge) => edge.target === 'save')
+      .map((edge) => `${edge.source} -> ${edge.rel.targetId.replace(/^Method:.*?:|#\d+$/g, '')}`);
+    assert.deepEqual(
+      ordered(calls),
+      ordered([
+        'save_field -> Queued.save',
+        'save_parameter -> Pending.save',
+        'save_inherited_field -> Queued.save',
+      ]),
+    );
+  });
+});

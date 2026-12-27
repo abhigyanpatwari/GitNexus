@@ -121,7 +121,8 @@ function iterableType(
 
 const MEMBER_PATH = new RegExp(String.raw`^(.+)\.(${PY_NAME})$`, 'su');
 
-/** The type written for the member a variable was assigned from: `queue.pending`, `self.jobs`. */
+/** The type written for a member that is looped over (`self.jobs`) or that a
+ * variable was assigned from (`queue.pending`). */
 function memberType(
   path: TypeRef,
   { indexes, workspaceIndex }: IterationIndexes,

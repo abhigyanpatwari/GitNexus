@@ -247,16 +247,12 @@ export const PYTHON_SCOPE_QUERY = `
   (#eq? @_enum "enumerate")
   (#eq? @_items "items")) @type-binding.alias
 
-;; for u in self.X — heuristic: bind u to an item of X (the attribute name).
-;; The chain-follow then resolves X via the enclosing method's
-;; parameter typeBinding, supporting fixtures that reference
-;; \`self.X\` as a stand-in for a parameter X (matches legacy DAG
-;; behavior).
+;; for u in self.X — bind u to an item of the field X. Captures the receiver
+;; too: \`X\` alone would name a local variable or parameter instead.
 (for_statement
   left: (identifier) @type-binding.name
   right: (attribute
-    object: (identifier) @_self
-    attribute: (identifier) @type-binding.type)
+    object: (identifier) @_self) @type-binding.type
   (#eq? @_self "self")) @type-binding.alias
 
 ;; for v in d.values() — bind v to a value of d.
