@@ -203,6 +203,40 @@ void other() { x::f(); }`,
   });
 });
 
+describe('C++ namespace aliases and inline namespace membership', () => {
+  const result = useFixture('cpp-alias-inline-members', {
+    'version.h': 'namespace lib { inline namespace v1 {} }',
+    'client.cpp': `#include "version.h"
+namespace lib::v1 { void reopened(); }
+namespace api = lib;
+void from_header() { api::reopened(); }`,
+    'local.cpp': `namespace lib { namespace v1 { void hidden(); } }
+namespace local = lib;
+void unrelated() { local::hidden(); }`,
+    'internal.cpp': `namespace outer { inline namespace v {
+namespace { void run() {} namespace detail { void work() {} } }
+} }
+namespace a = outer;
+void unnamed_function() { a::run(); }
+void unnamed_child() { a::detail::work(); }`,
+  });
+
+  it.each([
+    ['from_header', 'reopened'],
+    ['unnamed_function', 'run'],
+    ['unnamed_child', 'work'],
+  ])('finds the inline member visible to %s', (caller, name) => {
+    const calls = getRelationships(result(), 'CALLS').filter(({ source }) => source === caller);
+    expect(calls.map(({ target }) => target)).toEqual([name]);
+  });
+
+  it('ignores an inline opening from a header the caller did not include', () => {
+    expect(
+      getRelationships(result(), 'CALLS').filter(({ source }) => source === 'unrelated'),
+    ).toEqual([]);
+  });
+});
+
 describe('C++ invalid namespace alias calls', () => {
   const invalid = useFixture('cpp-namespace-alias-rejections', {
     'decoy.cpp': 'namespace x { void work(); } namespace y { void work(); }',

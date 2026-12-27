@@ -105,6 +105,8 @@ interface Candidates<T> {
 
 interface NamespaceOpenings extends Candidates<NamespaceOpening> {
   multipleTargets?: boolean;
+  /** Each inline opening must be visible in the caller's translation unit. */
+  inlineChildren?: Map<string, Candidates<DeclarationPoint>>;
 }
 
 /** A tag can establish the type before its definition is visible. Cache
@@ -293,8 +295,7 @@ function indexFileAliases(file: ParsedFile, index: AliasIndex): void {
   }
 }
 
-/** A nested-namespace specifier opens each component, including through
- * enclosing inline namespaces. All spellings point to the same path. */
+/** A nested-namespace specifier opens each component on its canonical path. */
 function openNamespace(scope: Scope, parentPath: string, index: AliasIndex): string | undefined {
   const name = cppNamespaceName(scope);
   if (!name) {
@@ -306,14 +307,7 @@ function openNamespace(scope: Scope, parentPath: string, index: AliasIndex): str
   for (const part of name.split('.')) {
     suffix = key(suffix, part);
     const target = key(parentPath, suffix);
-    const opening = { file: scope.filePath, at: scope.range, target };
-    addScope(index.namespaces, target, opening);
-    let parent = scope.parent;
-    while (parent && isCppInlineNamespaceScope(parent)) {
-      parent = index.scopes.scopeTree.getScope(parent)?.parent ?? null;
-      const enclosing = parent && index.paths.get(parent);
-      addScope(index.namespaces, key(enclosing ?? '', suffix), opening);
-    }
+    addScope(index.namespaces, target, { file: scope.filePath, at: scope.range, target });
   }
   return key(parentPath, name);
 }
@@ -367,6 +361,13 @@ function indexNamespace(scope: Scope, index: AliasIndex): void {
   if (scope.kind === 'Namespace') {
     const opened = openNamespace(scope, path, index);
     if (opened === undefined) return;
+    if (isCppInlineNamespaceScope(scope.id)) {
+      // The global namespace has no explicit opening.
+      const parent: NamespaceOpenings = index.namespaces.get(path) ?? { all: [] };
+      parent.inlineChildren ??= new Map();
+      addScope(parent.inlineChildren, opened, { file: scope.filePath, at: scope.range });
+      index.namespaces.set(path, parent);
+    }
     path = opened;
   } else {
     index.scopes.imports.forEachTarget(scope.id, (target, edge) => {
@@ -376,25 +377,53 @@ function indexNamespace(scope: Scope, index: AliasIndex): void {
     });
   }
   index.paths.set(scope.id, path);
-  let owner: Scope | undefined = scope;
-  while (owner) {
-    indexNamespaceMembers(scope, path, index);
-    if (!isCppInlineNamespaceScope(owner.id) || owner.parent === null) break;
-    owner = index.scopes.scopeTree.getScope(owner.parent);
-    path = owner ? (index.paths.get(owner.id) ?? '') : '';
-  }
+  indexNamespaceMembers(scope, path, index);
 }
 
 function indexNamespaceDirectives(index: AliasIndex) {
   for (const directive of cppNamespaceDirectives(index.scopes)) {
     // Namespace reopenings share a path. A block directive stays lexical.
-    let owner: ScopeId | null = directive.owner;
-    while (owner) {
-      addScope(index.directives, index.paths.get(owner) ?? owner, directive);
-      if (!isCppInlineNamespaceScope(owner)) break;
-      owner = index.scopes.scopeTree.getScope(owner)?.parent ?? null;
+    addScope(index.directives, index.paths.get(directive.owner) ?? directive.owner, directive);
+  }
+}
+
+/** Copying every member into each inline ancestor takes quadratic space on
+ * a chain with one function per level. Walk the visible child links once
+ * per lookup and use the same group for direct names and directives. */
+function inlineNamespaces(path: string, use: Use): readonly string[] {
+  const { namespaces } = use.index;
+  if (!namespaces.get(path)?.inlineChildren) return [path];
+  const group = new Set([path]);
+  for (const owner of group) {
+    for (const [child, openings] of namespaces.get(owner)?.inlineChildren ?? []) {
+      if (candidates(openings, use).some(({ file, at }) => visible(file, at, use))) {
+        group.add(child);
+      }
     }
   }
+  return [...group];
+}
+
+function* unnamedNamespaces(owners: readonly string[], index: AliasIndex) {
+  if (!index.anonymousParents.size) return;
+  for (const owner of owners) {
+    if (index.anonymousParents.has(owner)) yield key(owner, ANONYMOUS);
+  }
+}
+
+function namespaceEntries<T>(
+  owners: readonly string[],
+  table: ReadonlyMap<string, Candidates<T>>,
+  name?: string,
+): Candidates<T> | undefined {
+  if (!table.size) return;
+  const bucket = (owner: string) => table.get(name === undefined ? owner : key(owner, name));
+  if (owners.length === 1) return bucket(owners[0]);
+  const all: T[] = [];
+  for (const owner of owners) {
+    for (const entry of bucket(owner)?.all ?? []) all.push(entry);
+  }
+  return all.length ? { all } : undefined;
 }
 
 // Detached members and default arguments on a specialization need class
@@ -423,7 +452,7 @@ function nestedFriend(name: string, host: Scope, use: Use): Lookup | ForwardTag 
     } else {
       const path = use.index.paths.get(scope.id);
       if (path === undefined) return;
-      const declarations = use.index.members.get(key(path, name));
+      const declarations = namespaceEntries(inlineNamespaces(path, use), use.index.members, name);
       if (declarations) return { tag: name, declarations };
       return;
     }
@@ -798,8 +827,16 @@ function uniqueTagDefinition(
   return target;
 }
 
-function namespaceOpening(qualifiedName: string, use: Use): string | null | undefined {
-  const openings = use.index.namespaces.get(qualifiedName);
+function namespaceOpening(
+  owners: readonly string[],
+  name: string,
+  use: Use,
+): string | null | undefined {
+  const openings: NamespaceOpenings | undefined = namespaceEntries(
+    owners,
+    use.index.namespaces,
+    name,
+  );
   if (!openings) return;
   // Repeated openings usually all denote the same namespace. Cache only
   // that fact. The first visible declaration still depends on the caller.
@@ -823,15 +860,21 @@ function mergeQualifiers(left: Qualifier, right: Qualifier, use: Use): Qualifier
   return merge(left, right, use);
 }
 
-function nominatedNamespace(path: string, name: string, use: Use, search?: NamespaceSearch) {
-  const bucket = use.index.directives.get(path);
+function nominatedNamespace(
+  owners: readonly string[],
+  name: string,
+  use: Use,
+  search?: NamespaceSearch,
+) {
+  const bucket = namespaceEntries(owners, use.index.directives);
   if (!bucket) return;
   let match: Qualifier;
   for (const directive of candidates(bucket, use)) {
     if (!visible(directive.file, directive.at, use)) continue;
-    const child = namespaceOpening(key(directive.target, name), use);
+    const child = namespaceOpening(inlineNamespaces(directive.target, use), name, use);
     if (child === undefined) continue;
-    if (search && directive.common !== path) deferQualifier(search, directive.common, child, use);
+    if (search && directive.common !== owners[0])
+      deferQualifier(search, directive.common, child, use);
     else match = mergeQualifiers(match, child, use);
   }
   return match;
@@ -869,30 +912,32 @@ function inNamespace(
   mode: 'qualified' | 'introduced-tag' | NamespaceSearch = 'qualified',
 ): Qualifier {
   const { index } = use;
-  const qualifiedName = key(path, name);
-  const declarations = index.members.get(qualifiedName);
+  const owners = inlineNamespaces(path, use);
+  const declarations = namespaceEntries(owners, index.members, name);
   const search = typeof mode === 'string' ? undefined : mode;
   const { match, imported } = namespaceBindings(declarations, name, use, search);
   if (
     match === undefined &&
     (mode === 'introduced-tag' ||
-      candidates(index.forwards.get(qualifiedName), use).some(({ file, at }) =>
+      candidates(index.forwards.get(key(path, name)), use).some(({ file, at }) =>
         visible(file, at, use),
       ))
   ) {
     return use.declaring && declarations ? { tag: name, declarations } : null;
   }
-  const direct = match === undefined ? namespaceOpening(qualifiedName, use) : match;
+  const direct = match === undefined ? namespaceOpening(owners, name, use) : match;
   // Qualified lookup follows directives only after direct lookup fails.
   // Each enclosing namespace implicitly imports its unnamed namespace.
   // In unqualified lookup both declarations can contribute to ambiguity.
   if (direct !== undefined && !search) return direct;
-  const nested = nominatedNamespace(path, name, use, search);
+  const nested = nominatedNamespace(owners, name, use, search);
   const introduced = mergeQualifiers(imported, search?.outer?.get(path), use);
   const local = mergeQualifiers(direct, nested, use);
-  const found = mergeQualifiers(local, introduced, use);
-  if (!index.anonymousParents.has(path)) return found;
-  return mergeQualifiers(found, inNamespace(key(path, ANONYMOUS), name, use), use);
+  let found = mergeQualifiers(local, introduced, use);
+  for (const unnamed of unnamedNamespaces(owners, index)) {
+    found = mergeQualifiers(found, inNamespace(unnamed, name, use), use);
+  }
+  return found;
 }
 
 function classMember(
@@ -998,7 +1043,7 @@ function unqualified(name: string, from: Scope, use: Use): Qualifier {
     const match = lexicalQualifier(scope, name, use, inBody, from);
     if (match !== undefined) return match;
     // Block directives contribute only at the common enclosing namespace.
-    if (index.directives.size) nominatedNamespace(scope.id, name, use, search);
+    if (index.directives.size) nominatedNamespace([scope.id], name, use, search);
     if (scope.kind === 'Function') inBody = true;
     const parent = lookupParent(scope, use);
     if (parent === null) return null;
@@ -1085,16 +1130,18 @@ function namespaceOverloads(path: string, member: string, use: Use) {
   const pending = new Set([path]);
   for (const owner of pending) {
     let direct = false;
-    for (const { file, at, def } of use.index.namespaceFunctions.get(key(owner, member))?.all ??
-      []) {
+    const owners = inlineNamespaces(owner, use);
+    const functions = namespaceEntries(owners, use.index.namespaceFunctions, member);
+    for (const { file, at, def } of functions?.all ?? []) {
       declarations.set(def.nodeId, def);
       if (!visible(file, at, use)) continue;
       admitted.add(def.nodeId);
       direct = true;
     }
     if (direct) continue;
-    if (use.index.anonymousParents.has(owner)) pending.add(key(owner, ANONYMOUS));
-    for (const directive of candidates(use.index.directives.get(owner), use)) {
+    for (const unnamed of unnamedNamespaces(owners, use.index)) pending.add(unnamed);
+    const directives = namespaceEntries(owners, use.index.directives);
+    for (const directive of candidates(directives, use)) {
       if (visible(directive.file, directive.at, use)) pending.add(directive.target);
     }
   }
