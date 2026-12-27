@@ -59,13 +59,15 @@ export const memberOwnerName = (info: EnclosingClassInfo | null | undefined): st
 
 /** Prefer the exact owner. Fall back to the primary for a dependent name. */
 function findClassNodeByOwnerName(
-  root: SyntaxNode,
+  node: SyntaxNode,
   owner: string,
   provider?: LanguageProvider,
 ): SyntaxNode | null {
-  const { byQualified } = classNodeIndex(root, provider);
-  const exact = byQualified.get(owner);
+  const { byQualified } = classNodeIndex(node.tree.rootNode, provider);
+  const key = provider?.classOwnerKey?.(node, owner);
+  const exact = byQualified.get(key ?? owner);
   if (exact) return exact;
+  if (key !== undefined) return byQualified.get(stripTemplateArguments(key)) ?? null;
   const normalized = normalizeQualifiedName(owner);
   return byQualified.get(normalized) ?? byQualified.get(stripTemplateArguments(normalized)) ?? null;
 }
@@ -99,7 +101,7 @@ export function findClassNodeByQualifiedName(
 ): SyntaxNode | null {
   const detachedOwner = provider?.resolveDetachedOwnerName?.(node);
   if (detachedOwner !== undefined) {
-    return findClassNodeByOwnerName(node.tree.rootNode, detachedOwner, provider);
+    return findClassNodeByOwnerName(node, detachedOwner, provider);
   }
   const declarator = node.childForFieldName('declarator');
   const funcDecl = declarator ? unwrapFunctionDeclarator(declarator) : null;

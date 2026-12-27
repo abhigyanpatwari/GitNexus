@@ -167,7 +167,10 @@ function findBoundIntroducer(head: string): { index: number; length: number } | 
     if (ch === '<') depth += 1;
     else if (ch === '>') depth -= 1;
     else if (depth !== 0) continue;
-    else if (ch === ':') return { index: i, length: 1 };
+    // Only a standalone colon introduces a bound. A qualified name can
+    // occur before the parameter as well as inside the bound.
+    else if (ch === ':' && head[i - 1] !== ':' && head[i + 1] !== ':')
+      return { index: i, length: 1 };
     else if (
       ch === 'e' &&
       head.startsWith('extends', i) &&

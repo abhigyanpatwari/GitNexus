@@ -40,6 +40,8 @@ describe('parseTypeParameterList', () => {
     ['<T, U>', [{ name: 'T' }, { name: 'U' }]],
     // `extends` (TypeScript, Java) and `:` (Kotlin, Rust) both introduce a bound.
     ['<T extends Repo>', [{ name: 'T', bound: 'Repo' }]],
+    ['<T: api::Repo>', [{ name: 'T', bound: 'api::Repo' }]],
+    ['<::api::Size N, api::Index M = N>', [{ name: 'N' }, { name: 'M', defaultType: 'N' }]],
     ['<T : Repo>', [{ name: 'T', bound: 'Repo' }]],
     // The name is the LAST identifier before the bound, which is what makes a
     // keyword prefix, a variance annotation and a bare name one rule.

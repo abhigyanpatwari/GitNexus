@@ -852,6 +852,18 @@ describe('C++ type-alias qualified calls', () => {
       using Duplicate = Right;
       typedef const class { void run() const {} } PrivateValue;
       void noPrivateCall(PrivateValue& value) { value.run(); }
+      template<class> struct Guarded {
+        private: struct Secret { static void run(); };
+      };
+      using Inaccessible = Guarded<int>::Secret;
+      void privateNested() { Inaccessible::run(); }
+      template<class> struct Wrapper { struct Inner { static void run(); }; };
+      template<class T> using View = Wrapper<T>;
+      void excessArguments() { View<int, int>::Inner::run(); }
+      using Size = unsigned;
+      template<Size N, auto M = N> struct Slots { void run(); };
+      struct Table : Slots<1> {};
+      void wrongDefault(Table& v) { v.Slots<1, 1>::run(); }
       using Pointer = Left*;
       using Reference = Left&;
       namespace Alias { void run(); }
@@ -1586,6 +1598,9 @@ describe('C++ type-alias qualified calls', () => {
     ['noMutation', simple, []],
     ['noAliasMutation', simple, []],
     ['noPrivateCall', rejected, []],
+    ['privateNested', rejected, []],
+    ['excessArguments', rejected, []],
+    ['wrongDefault', rejected, []],
     ['noFieldMutation', simple, []],
     ['noPrivateField', simple, []],
     ['namedImport', unnamedUsing, ['Function:Names.hpp:run#0']],

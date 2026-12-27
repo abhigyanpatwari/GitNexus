@@ -1,11 +1,16 @@
 import type { SymbolDefinition, TypeRef } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
-import { parameterDelimiters, syntaxOffsets } from '../../utils/type-parameters.js';
+import {
+  parameterDelimiters,
+  syntaxOffsets,
+  withoutTypeComments,
+} from '../../utils/type-parameters.js';
 import { combineCppCv, type CppImplicitObject } from './implicit-object.js';
 import {
   boundIntegerId,
   canonicalArrayExtent,
   splitIntegerArgument,
+  valueParameterKind,
   type CppParameterKind,
 } from './integer-literal.js';
 import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
@@ -54,7 +59,8 @@ function constantTerm(text: string): Term | undefined {
 // expressions such as sizeof("a :: b") intact, but never compare an
 // unsupported expression containing a potentially scope-dependent name.
 function parseList(list: string): readonly Term[] | null {
-  if (list === '<>') return [];
+  list = withoutTypeComments(list);
+  if (/^<\s*>$/.test(list)) return [];
   const terms: Term[] = [];
   let start = 1;
   for (const end of parameterDelimiters(list, start)) {
@@ -209,9 +215,25 @@ export function templateArgumentKeys(
 
   // [temp.arg.nontype] A later default sees the converted parameter.
   // For <unsigned N, auto M = N>, M deduces unsigned even for A<1>.
-  function bindValue(owner: SymbolDefinition, i: number, arg: Argument | undefined) {
-    if (!arg?.isValue) return arg;
-    const id = boundIntegerId(arg.id, parameterKind(owner, i));
+  function bindValue(
+    owner: SymbolDefinition,
+    i: number,
+    arg: Argument | undefined,
+    args: ArgumentList,
+  ) {
+    // A null pointer constant retains its identity for pointer,
+    // member-pointer and decltype(nullptr) parameters.
+    if (!arg?.isValue || arg.id === 'nullptr') return arg;
+    let kind = parameterKind(owner, i);
+    if (typeof kind === 'object') {
+      // A typedef or earlier type parameter is bound where the template
+      // was declared. A missing type cannot justify an int conversion.
+      const type = substitute('<' + kind.typeName + '>', owner, args)?.[0];
+      if (!type || !CPP_FUNDAMENTAL_POINTEE.test(type.id)) return;
+      kind = valueParameterKind(type.id);
+      if (typeof kind === 'object') return;
+    }
+    const id = boundIntegerId(arg.id, kind);
     return id === arg.id ? arg : { ...arg, id };
   }
 
@@ -226,7 +248,7 @@ export function templateArgumentKeys(
     for (let i = args.length; i < params.length; i++) {
       const fallback = params[i].defaultType;
       const arg = fallback ? substitute('<' + fallback + '>', owner, args)?.[0] : undefined;
-      args.push(bindValue(owner, i, arg));
+      args.push(bindValue(owner, i, arg, args));
     }
     expanding.delete(owner.nodeId);
     return true;
@@ -246,7 +268,7 @@ export function templateArgumentKeys(
     args: (Argument | undefined)[],
   ): ArgumentList | undefined {
     if (!owner) return args;
-    for (let i = 0; i < args.length; i++) args[i] = bindValue(owner, i, args[i]);
+    for (let i = 0; i < args.length; i++) args[i] = bindValue(owner, i, args[i], args);
     if (!fillDefaults(owner, args)) return;
     if (owner.type === 'Typedef' && !validAliasArguments(owner, args)) return;
     return args;

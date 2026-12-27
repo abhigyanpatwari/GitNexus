@@ -975,7 +975,7 @@ function accessibleQualifier(
   from: Scope,
   use: Use,
 ): Lookup | ForwardTag {
-  if (!value || 'tag' in value || !value.ownerId || !isAlias(value)) return value;
+  if (!value || 'tag' in value || !value.ownerId) return value;
   const access = cppAliasAccess(value);
   const owner = value.ownerId;
   if (!access) return value;
@@ -1100,6 +1100,44 @@ function aliasToAliasTarget(
   return instance.target;
 }
 
+function nestedMemberStart(spelling: string, angle: number) {
+  if (angle < 0) return -1;
+  const end = spelling.lastIndexOf('>') + 1;
+  return end > angle && spelling.startsWith('::', end) ? end : -1;
+}
+
+// Outer<int>::Inner looks up Inner in the selected specialization. A
+// same-named type in the enclosing namespace is never a fallback.
+function nestedAliasTarget(
+  owner: SymbolDefinition,
+  spelling: string,
+  angle: number,
+  end: number,
+  scope: Scope,
+  use: Use,
+): Lookup | ForwardTag {
+  const tail = spelling.slice(end + 2);
+  if (tail.startsWith('::') || !TYPE_NAME.test(tail)) return null;
+  const prefix = spelling.slice(0, end);
+  const binding = isAlias(owner)
+    ? aliasTargetAtUse(owner, prefix, angle, scope, use, use)
+    : matchesAliasArguments(prefix, angle, templateArityOf(owner), scope, use) &&
+      appliedClassTarget(owner, prefix.slice(angle), scope, use);
+  if (!binding || binding.indirection) return null;
+  let target: Qualifier = aliasSpecialization(binding, scope, use, false)?.target;
+  for (const name of tail.split('::')) {
+    if (!target) return null;
+    target = qualified(target, name, use, scope);
+  }
+  if (
+    !target ||
+    typeof target === 'string' ||
+    ('typeParameters' in target && target.typeParameters?.length)
+  )
+    return null;
+  return target;
+}
+
 /** Resolve one link at its declaration, even if the use is in another file. */
 function declaredAliasTarget(def: SymbolDefinition, index: AliasIndex): Lookup | ForwardTag {
   const id = index.declaredIn.get(def.nodeId);
@@ -1119,6 +1157,8 @@ function declaredAliasTarget(def: SymbolDefinition, index: AliasIndex): Lookup |
   };
   const target = lookupType(base, scope, use);
   if (target && !('tag' in target)) {
+    const end = nestedMemberStart(spelling, angle);
+    if (end >= 0) return nestedAliasTarget(target, spelling, angle, end, scope, use);
     if (!isAlias(target)) return classAliasTarget(def, target, spelling, angle, scope, use);
     return aliasToAliasTarget(def, target, spelling, angle, scope, use);
   }
@@ -1485,7 +1525,16 @@ function isAliasVisible(def: SymbolDefinition, target: SymbolDefinition, call: U
 // Explicit <> supplies no terms to the shared specialization matcher.
 // Bind defaults in the primary's scope before selecting a specialization.
 function defaultClassTarget(def: SymbolDefinition, suffix: string, scope: Scope, use: Use) {
-  if (suffix !== '<>' || !def.typeParameters?.[0]?.defaultType) return;
+  if (!def.typeParameters?.[0]?.defaultType || !/^<\s*>$/.test(withoutTypeComments(suffix))) return;
+  return appliedClassTarget(def, suffix, scope, use);
+}
+
+function appliedClassTarget(
+  def: SymbolDefinition,
+  suffix: string,
+  scope: Scope,
+  use: Use,
+): AliasTarget | undefined {
   const bindings = templateBindings(use.index, { inScope: scope.id, atRange: use.point });
   const wanted = bindings.argumentsOf(def, suffix);
   if (!wanted || wanted.includes(undefined)) return;
@@ -1884,19 +1933,31 @@ export function cppQualifiedMemberOwner(
 /** Keep all components of N::C::f. Short-name fallback must not bind a
  * different C when the qualifier is a namespace alias or a relative name. */
 function cppQualifiedClassOwner(spelling: string, site: ReferenceSite, index: AliasIndex): Lookup {
-  if (!spelling.includes('::') || !TYPE_NAME.test(spelling)) return;
+  if (!spelling.includes('::')) return;
+  const angle = spelling.indexOf('<');
+  const end = nestedMemberStart(spelling, angle);
+  if (angle >= 0 && end < 0) return;
+  const base = aliasBaseName(spelling, angle);
+  if (!TYPE_NAME.test(base)) return;
   const from = index.scopes.scopeTree.getScope(site.inScope);
   if (!from) return;
-  const def = lookupQualifier(spelling, from, {
+  const use = {
     file: from.filePath,
     point: site.atRange ?? from.range,
     index: indexForTranslationUnit(index, from.filePath),
     qualifiedHeader: index.includedAt.has(from.filePath),
-  });
+  };
+  let def = lookupQualifier(base, from, use);
   // Namespace functions still use ordinary namespace-member resolution.
   if (typeof def === 'string') return;
-  if (def && !('tag' in def) && isClassLike(def.type)) return def;
-  return null;
+  if (angle >= 0) {
+    if (!def || 'tag' in def) return;
+    def = nestedAliasTarget(def, spelling, angle, end, from, use);
+  }
+  if (!def || 'tag' in def) return null;
+  if (!isAlias(def)) return isClassLike(def.type) ? def : null;
+  const target = chaseAlias(def, use);
+  return use.index.indirections.has(def.nodeId) ? null : target;
 }
 
 /** Only scope-qualified calls can use the receiver spelling as a type.

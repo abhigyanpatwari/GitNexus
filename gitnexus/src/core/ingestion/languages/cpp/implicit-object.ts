@@ -35,7 +35,7 @@ export interface CppImplicitObjectFacts {
   arrows?: Record<string, true>;
   /** Only fields whose access or cv rules differ from a public data member. */
   fields?: Record<string, CppFieldAccess>;
-  /** Only non-public type aliases need an access check at the use. */
+  /** Non-public aliases and nested types need an access check at the use. */
   aliases?: Record<string, 'private' | 'protected'>;
 }
 

@@ -5,6 +5,11 @@ import {
 } from '../../class-extractors/configs/c-cpp.js';
 import { stripTemplateArguments } from '../../utils/template-arguments.js';
 import { normalizeQualifiedName } from '../../utils/qualified-name.js';
+import {
+  parseTypeParameterList,
+  syntaxOffsets,
+  withoutTypeComments,
+} from '../../utils/type-parameters.js';
 
 const CPP_OUT_OF_LINE_SCOPE_TYPES = new Set([
   'namespace_definition',
@@ -264,15 +269,66 @@ function joinOwnerSegments(segments: readonly string[]): string {
  * and honoring explicit `::` global-root anchoring (`void ::Box::save() {}`).
  */
 export function resolveCppDetachedOwnerName(node: SyntaxNode): string | undefined {
+  const segments = detachedSegments(node);
+  return segments && joinOwnerSegments(segments);
+}
+
+function detachedSegments(node: SyntaxNode): string[] | undefined {
   if (node.type !== 'function_definition') return undefined;
   const qualified = findCppOutOfLineQualifiedDeclarator(node);
   if (!qualified) return undefined;
   const qualifier = qualifierScopes(qualified);
   if (qualifier.length === 0) return undefined;
-  if (qualified.text.trimStart().startsWith('::')) return joinOwnerSegments(qualifier);
+  if (qualified.text.trimStart().startsWith('::')) return qualifier;
   const enclosing = enclosingScopes(node, qualifier[0]);
-  return joinOwnerSegments([
-    ...enclosing,
-    ...qualifier.slice(repeatedScopeCount(enclosing, qualifier)),
-  ]);
+  return [...enclosing, ...qualifier.slice(repeatedScopeCount(enclosing, qualifier))];
+}
+
+// Parameter names can differ between a partial specialization and its
+// definition. Use their positions, keeping qualified names and literals intact.
+function ownerSegment(text: string, parameters: ReadonlyMap<string, number>) {
+  const angle = text.indexOf('<');
+  if (angle < 0) return text;
+  const word = /\w+/y;
+  let key = text.slice(0, angle).trimEnd();
+  let next = angle;
+  for (const i of syntaxOffsets(text, angle)) {
+    if (i < next) continue;
+    // Offsets skip quoted literals. Copy those spans byte for byte.
+    key += text.slice(next, i);
+    next = i + 1;
+    if (/\s/.test(text[i])) continue;
+    word.lastIndex = i;
+    const token = word.exec(text)?.[0];
+    if (!token) {
+      key += text[i];
+      continue;
+    }
+    next = word.lastIndex;
+    // The token boundary in unsigned int distinguishes it from unsignedint.
+    if (/\w$/.test(key)) key += ' ';
+    const position = key.endsWith('::') ? undefined : parameters.get(token);
+    key += position === undefined ? token : '@' + position;
+  }
+  return key + text.slice(next);
+}
+
+/** Only template-ids need a key distinct from the ordinary qualified
+ * owner. Read their original tokens before whitespace normalization. */
+export function cppClassOwnerKey(node: SyntaxNode, qualifiedName: string): string {
+  if (!qualifiedName.includes('<')) return qualifiedName;
+  const name = node.childForFieldName('name')?.text;
+  const segments = name
+    ? [...enclosingScopes(node, name), ...splitCppScopeText(name)]
+    : detachedSegments(node);
+  if (!segments) return qualifiedName;
+  const parameters = new Map<string, number>();
+  for (let parent = node.parent; parent?.type === 'template_declaration'; parent = parent.parent) {
+    const list = parent.childForFieldName('parameters');
+    if (!list) continue;
+    for (const param of parseTypeParameterList(list.text) ?? []) {
+      parameters.set(param.name, parameters.size);
+    }
+  }
+  return segments.map((part) => ownerSegment(withoutTypeComments(part), parameters)).join('.');
 }

@@ -33,7 +33,7 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import { findEnclosingClassDef } from '../../scope-resolution/scope/walkers.js';
 import type { populateCppIncludedUsingClaims } from './using-bindings.js';
 
-type BaseImports = ReturnType<typeof populateCppIncludedUsingClaims>;
+type BaseImports = ReturnType<typeof populateCppIncludedUsingClaims> | undefined;
 
 /**
  * Capture-time record: for each template class declaration in a file,
@@ -170,23 +170,40 @@ export function clearCppDependentBases(): void {
 
 interface ClassEntry {
   readonly nodeId: string;
+  readonly file: string;
   readonly nsPrefix: string;
   readonly lookupScope?: ScopeId;
   readonly imported?: true;
 }
 
 // Most names identify only one definition. Build the per-namespace
-// index only on a collision. A null entry records a tie in one scope.
-type ClassGroup = ClassEntry | Map<string, ClassEntry | null>;
+// index only on a collision. A second collision on the same path needs
+// file identities: only a tie within the translation unit is ambiguous.
+type ByFile = Map<string, ClassEntry | null>;
+type ClassGroup = ClassEntry | Map<string, ClassEntry | ByFile>;
 
-function classAtPath(candidates: ClassGroup, path: string) {
-  if (candidates instanceof Map) return candidates.get(path);
-  return candidates.nsPrefix === path ? candidates : undefined;
+function classAtPath(candidates: ClassGroup, path: string | null, visible?: ReadonlySet<string>) {
+  if (path === null) return;
+  if (!(candidates instanceof Map)) return candidates.nsPrefix === path ? candidates : undefined;
+  const group = candidates.get(path);
+  if (!group || !visible) return group instanceof Map ? null : group;
+  if (!(group instanceof Map)) return visible.has(group.file) ? group : undefined;
+  return uniqueVisibleClass(group, visible);
 }
 
-function importedClass(candidates: ClassGroup, path: string | null, direct?: ClassEntry | null) {
-  if (path === null) return;
-  const selected = classAtPath(candidates, path);
+function uniqueVisibleClass(group: ByFile, visible: ReadonlySet<string>) {
+  let match: ClassEntry | undefined;
+  for (const file of group.size < visible.size ? group.keys() : visible) {
+    if (!visible.has(file)) continue;
+    const entry = group.get(file);
+    if (entry === undefined) continue;
+    if (!entry || match) return null;
+    match = entry;
+  }
+  return match;
+}
+
+function importedClass(selected: ClassEntry | null | undefined, direct?: ClassEntry | null) {
   if (!selected || (direct !== undefined && direct !== selected)) return;
   return { ...selected, imported: true as const };
 }
@@ -200,6 +217,7 @@ function dependentBaseMatch(
   candidates: ClassGroup,
   owner: string,
   qualifier: string,
+  visible?: ReadonlySet<string>,
   importedAt?: (path: string) => string | null | undefined,
 ): ClassEntry | undefined {
   const single = !qualifier && !(candidates instanceof Map) ? candidates : undefined;
@@ -210,9 +228,10 @@ function dependentBaseMatch(
   let prefix = qualifier.startsWith('::') ? '' : owner;
   for (;;) {
     const path = relativePath(prefix, written);
-    const exact = classAtPath(candidates, path);
+    const exact = classAtPath(candidates, path, visible);
     const imported = !qualifier ? importedAt?.(path) : undefined;
-    if (imported !== undefined) return importedClass(candidates, imported, exact);
+    if (imported !== undefined)
+      return importedClass(classAtPath(candidates, imported, visible), exact);
     if (exact !== undefined) return exact ?? undefined;
     if (!prefix) break;
     // substring clamps a missing separator to zero (the global namespace).
@@ -237,6 +256,7 @@ function dependentClassEntry(def: SymbolDefinition, parent: ScopeId | null) {
   const lookupScope = ns && parent ? parent : undefined;
   return {
     nodeId: def.nodeId,
+    file: def.filePath,
     nsPrefix,
     simple,
     lookupScope,
@@ -258,6 +278,13 @@ function classEntriesById(parsedFiles: readonly ParsedFile[]) {
   return entryByNodeId;
 }
 
+function addClassAtPath(prior: ClassEntry | ByFile | undefined, entry: ClassEntry) {
+  if (!prior) return entry;
+  const files: ByFile = prior instanceof Map ? prior : new Map([[prior.file, prior]]);
+  files.set(entry.file, files.has(entry.file) ? null : entry);
+  return files;
+}
+
 function indexDependentClasses(parsedFiles: readonly ParsedFile[], imports: BaseImports) {
   const classesBySimpleName = new Map<string, ClassGroup>();
   const entryByNodeId = classEntriesById(parsedFiles);
@@ -270,8 +297,11 @@ function indexDependentClasses(parsedFiles: readonly ParsedFile[], imports: Base
       classesBySimpleName.set(entry.simple, entry);
       continue;
     }
-    const group = other instanceof Map ? other : new Map([[other.nsPrefix, other]]);
-    group.set(entry.nsPrefix, group.has(entry.nsPrefix) ? null : entry);
+    const group =
+      other instanceof Map
+        ? other
+        : new Map<string, ClassEntry | ByFile>([[other.nsPrefix, other]]);
+    group.set(entry.nsPrefix, addClassAtPath(group.get(entry.nsPrefix), entry));
     classesBySimpleName.set(entry.simple, group);
   }
   return { classesBySimpleName, entryByNodeId, imports };
@@ -287,18 +317,22 @@ function resolveDependentBases(
   recorded: ReadonlyMap<string, Set<string>> | undefined,
   classes: ReadonlyMap<string, ClassGroup>,
   bases: Set<string>,
+  visibleAt: () => ReadonlySet<string> | undefined,
   importedAt?: (path: string, name: string) => string | null | undefined,
 ) {
   if (!recorded) return;
   let qualified: Map<string, ClassEntry> | undefined;
+  let visible: ReadonlySet<string> | undefined;
   for (const [baseName, qualifiers] of recorded) {
     const candidates = classes.get(baseName);
     if (!candidates) continue;
+    if (candidates instanceof Map) visible ??= visibleAt();
     for (const qualifier of qualifiers) {
       const match = dependentBaseMatch(
         candidates,
         owner.nsPrefix,
         qualifier,
+        visible,
         importedAt && ((path) => importedAt(path, baseName)),
       );
       if (!match) continue;
@@ -341,12 +375,14 @@ function bindDependentOwners(
     if (!owner) continue;
     const bases = new Set<string>(pack ? ['*pack-expansion*'] : undefined);
     dependentBaseNodeIds.set(owner.nodeId, bases);
+    const importedAt = imports?.importedAt;
     const replacements = resolveDependentBases(
       owner,
       recorded,
       classesBySimpleName,
       bases,
-      imports && ((path, name) => imports(filePath, path, name, scope.range)),
+      () => imports?.visibleAt(filePath, scope.range),
+      importedAt && ((path, name) => importedAt(filePath, path, name, scope.range)),
     );
     if (replacements) {
       paths ??= new Map();

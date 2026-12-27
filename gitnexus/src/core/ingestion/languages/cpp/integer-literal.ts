@@ -27,7 +27,10 @@ export function splitIntegerLiteral(text: string): { digits: string; suffix: str
 export function splitIntegerArgument(text: string) {
   if (!/^[+-]?\d/.test(text)) return;
   // A separator must occur strictly between digits, including in hex.
-  if (text.includes("'") && /(?:^[+-]?0b'|[^\da-f]'|'(?![\da-f]))/i.test(text)) return;
+  if (text.includes("'")) {
+    const invalid = /^[+-]?0x/i.test(text) ? /[^\da-f]'|'(?![\da-f])/i : /\D'|'(?!\d)/;
+    if (invalid.test(text)) return;
+  }
   return splitIntegerLiteral(text.replace(/^[+-]/, '').replaceAll("'", ''));
 }
 
@@ -158,6 +161,7 @@ const PARAMETER_SUFFIXES = {
   'unsigned long long': 'ull',
 };
 export type CppParameterKind =
+  | { readonly typeName: string }
   | 'type'
   | 'value'
   | 'auto'
@@ -166,6 +170,8 @@ export type CppParameterKind =
   | keyof typeof PARAMETER_SUFFIXES;
 
 export function isCppParameterKind(kind: unknown): kind is CppParameterKind {
+  if (kind !== null && typeof kind === 'object')
+    return 'typeName' in kind && typeof kind.typeName === 'string';
   return (
     typeof kind === 'string' &&
     (kind === 'type' ||
@@ -181,11 +187,12 @@ const SIGNED_INTEGERS = ['value', 'long', 'long long'] as const;
 const UNSIGNED_INTEGERS = ['unsigned', 'unsigned long', 'unsigned long long'] as const;
 
 export function valueParameterKind(text: string | undefined): CppParameterKind {
-  if (!text || text === 'int') return 'value';
-  if (isCppParameterKind(text) && text !== 'type') return text;
+  if (!text) return { typeName: '' };
+  if (text === 'int') return 'value';
+  if (isCppParameterKind(text) && text !== 'type' && text !== 'value') return text;
   const words = text.split(/\s+/);
   if (!words.every((word) => ['signed', 'unsigned', 'long', 'short', 'int', 'char'].includes(word)))
-    return 'value';
+    return { typeName: text };
   const unsigned = words.includes('unsigned');
   if (words.includes('short')) return unsigned ? 'unsigned short' : 'short';
   if (words.includes('char')) return unsigned ? 'unsigned char' : 'signed char';
@@ -194,7 +201,7 @@ export function valueParameterKind(text: string | undefined): CppParameterKind {
   return kinds[width] ?? 'value';
 }
 
-export function boundIntegerId(text: string, kind: CppParameterKind | undefined) {
+export function boundIntegerId(text: string, kind: (CppParameterKind & string) | undefined) {
   const id = integerId(text, kind === 'auto');
   if (!kind || kind === 'auto' || kind === 'type') return id;
   // sizeof has type size_t. A fixed parameter converts it before forwarding

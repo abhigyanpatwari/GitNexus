@@ -479,15 +479,7 @@ type ResolveInclude = (
   imported: ParsedImport,
 ) => string | readonly string[] | null;
 
-function includeContext(
-  parsedFiles: readonly ParsedFile[],
-  resolveInclude: ResolveInclude,
-  namedByFile?: ReadonlyMap<string, readonly NamedUsing[]>,
-) {
-  const scopes = new Map(
-    parsedFiles.flatMap((parsed) => parsed.scopes.map((scope) => [scope.id, scope] as const)),
-  );
-  const namespaceLookup = createNamespaceLookup(parsedFiles, (id) => scopes.get(id));
+function headerGraph(parsedFiles: readonly ParsedFile[], resolveInclude: ResolveInclude) {
   const includes = new Map<string, HeaderEvent[]>();
   for (const parsed of parsedFiles) {
     const edges: HeaderEvent[] = [];
@@ -501,6 +493,18 @@ function includeContext(
   const visibleFiles = createIncludeClosure((filePath) =>
     (includes.get(filePath) ?? []).map((edge) => edge.header),
   );
+  return { includes, visibleFiles };
+}
+
+function includeContext(
+  parsedFiles: readonly ParsedFile[],
+  { includes, visibleFiles }: ReturnType<typeof headerGraph>,
+  namedByFile?: ReadonlyMap<string, readonly NamedUsing[]>,
+) {
+  const scopes = new Map(
+    parsedFiles.flatMap((parsed) => parsed.scopes.map((scope) => [scope.id, scope] as const)),
+  );
+  const namespaceLookup = createNamespaceLookup(parsedFiles, (id) => scopes.get(id));
   const aliases =
     namedByFile && baseAliasTargets(parsedFiles, namedByFile, namespaceLookup, includes);
   const imports = baseImports(namespaceLookup, visibleFiles, aliases);
@@ -584,8 +588,24 @@ export function populateCppIncludedUsingClaims(
   resolveInclude: ResolveInclude,
 ) {
   const { namedByFile, hasAliases } = namedUsingsByFile(parsedFiles);
-  if (namedByFile.size === 0) return;
-  const context = includeContext(parsedFiles, resolveInclude, hasAliases ? namedByFile : undefined);
+  // A collision between dependent bases also needs include visibility,
+  // even in a project with no using-declarations. Build the graph once,
+  // on demand, and reuse the closure for the usual includes-first layout.
+  let graph: ReturnType<typeof headerGraph> | undefined;
+  const headers = () => (graph ??= headerGraph(parsedFiles, resolveInclude));
+  const visibleAt = (file: string, at: Range): ReadonlySet<string> => {
+    const { includes, visibleFiles } = headers();
+    const edges = includes.get(file) ?? [];
+    if (edges.every((edge) => compare(end(edge.range), at) <= 0)) return visibleFiles(file);
+    const files = new Set([file]);
+    for (const edge of edges) {
+      if (compare(end(edge.range), at) > 0) continue;
+      for (const header of visibleFiles(edge.header)) files.add(header);
+    }
+    return files;
+  };
+  if (namedByFile.size === 0) return { visibleAt, importedAt: undefined };
+  const context = includeContext(parsedFiles, headers(), hasAliases ? namedByFile : undefined);
   for (const [index, parsed] of parsedFiles.entries()) {
     for (const { owner, declaration } of namedByFile.get(parsed.filePath) ?? []) {
       context.imports.add(parsed.filePath, owner, declaration, declaration.range);
@@ -593,7 +613,7 @@ export function populateCppIncludedUsingClaims(
     const claims = includedUsingClaims(parsed.filePath, namedByFile, context);
     parsedFiles[index] = withIncludedClaims(parsed, claims);
   }
-  return context.imports.importedAt;
+  return { visibleAt, importedAt: context.imports.importedAt };
 }
 
 interface NamespaceAliasTarget {

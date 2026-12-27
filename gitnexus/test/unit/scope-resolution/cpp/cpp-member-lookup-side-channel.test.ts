@@ -122,6 +122,47 @@ describe('C++ member-lookup capture side-channel', () => {
     },
   );
 
+  it.each([
+    ['local definition', 'namespace ns { template<class T> struct Base {}; }', '', 'D.cpp'],
+    ['direct include', '#include "A.hpp"', '', 'A.hpp'],
+    ['forwarding header', '#include "Fwd.hpp"', '', 'A.hpp'],
+    ['later include', '', '#include "A.hpp"', undefined],
+    ['ambiguous includes', '#include "A.hpp"\n#include "Other.hpp"', '', undefined],
+  ])('restricts a dependent base to visible declarations (%s)', (_, before, after, expected) => {
+    const base = 'namespace ns { template<class T> struct Base {}; }';
+    const files = {
+      'D.cpp': [before, 'template<class T> struct D : ns::Base<T> {};', after].join('\n'),
+      'A.hpp': base,
+      'Other.hpp': base,
+      'Fwd.hpp': '#include "A.hpp"',
+    };
+    clearCppDependentBases();
+    try {
+      const parsed = Object.entries(files).map(([file, source]) => {
+        const result = extractParsedFile(cppProvider, source, file);
+        if (!result) throw new Error(file);
+        cppScopeResolver.populateOwners(result);
+        return result;
+      });
+      const imports = populateCppIncludedUsingClaims(parsed, (_, edge) => edge.targetRaw);
+      populateCppDependentBases(parsed, imports);
+      const defs = parsed.flatMap((file) =>
+        file.localDefs.filter((def) => def.ownerId !== def.nodeId),
+      );
+      const owner = defs.find((def) => def.qualifiedName === 'D');
+      if (!owner) throw new Error('Missing derived class');
+      const bases = defs.filter((def) => def.qualifiedName === 'Base');
+      expect(bases.length).toBeGreaterThanOrEqual(2);
+      expect(
+        bases
+          .filter((def) => !cppUnresolvedQualifiedBase(owner, 'Base', def.nodeId))
+          .map((def) => def.filePath),
+      ).toEqual(expected ? [expected] : []);
+    } finally {
+      clearCppDependentBases();
+    }
+  });
+
   it('replays class friendships even when no other facts are present', () => {
     const file = 'friends.cpp';
     const source = `
@@ -234,6 +275,8 @@ describe('C++ member-lookup capture side-channel', () => {
       'using Number = Primary<int, N>;',
       'template<class T>',
       'using Same = Primary<int>;',
+      'template<api::Size N, auto M = N>',
+      'struct Sized {};',
     ].join('\n');
     const parsed = extractParsedFile(cppProvider, source, file);
     if (!parsed) throw new Error('Missing C++ captures');
@@ -305,6 +348,10 @@ describe('C++ member-lookup capture side-channel', () => {
     expect(cppTypeNameAt(file, at(32))?.parameterKinds).toEqual(['unsigned']);
     expect(cppTypeNameAt(file, at(32))?.templateArity).toBeUndefined();
     expect(cppTypeNameAt(file, at(34))?.templateArity).toBe(1);
+    expect(cppTypeNameAt(file, at(36))?.parameterKinds).toEqual([
+      { typeName: 'api::Size' },
+      'auto',
+    ]);
     extractParsedFile(cppProvider, 'struct Changed;', file);
     expect(cppTypeNameAt(file, at(1))?.name).toBe('Changed');
     expect(cppTypeNameAt(file, at(2))).toBeUndefined();
@@ -322,6 +369,7 @@ describe('C++ member-lookup capture side-channel', () => {
     [{ name: 'X', startLine: 1, startCol: 0, templateArity: 1, requiredTemplateArity: -1 }],
     [{ name: 'X', startLine: 1, startCol: 0, templateArity: 2, requiredTemplateArity: 3 }],
     [{ name: 'X', startLine: 1, startCol: 0, templateArity: 1, parameterKinds: ['bad'] }],
+    [{ name: 'X', startLine: 1, startCol: 0, templateArity: 1, parameterKinds: [{ typeName: 1 }] }],
     [{ name: 'X', startLine: 1, startCol: 0, templateArity: 2, parameterKinds: ['value'] }],
     [{ name: null, startLine: 1, startCol: 0 }],
   ])('discards invalid type name evidence (%#)', (record) => {

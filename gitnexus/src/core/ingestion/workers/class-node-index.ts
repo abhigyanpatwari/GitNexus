@@ -46,8 +46,9 @@ export function classNodeIndex(root: SyntaxNode, provider?: LanguageProvider): C
           extractor?.qualifyScopeName?.(child, name) ??
           extractor?.extractQualifiedName(child, name) ??
           name;
-        if (preferOwner(index.byQualified.get(qualified), child)) {
-          index.byQualified.set(qualified, child);
+        const key = provider?.classOwnerKey?.(child, qualified) ?? qualified;
+        if (preferOwner(index.byQualified.get(key), child)) {
+          index.byQualified.set(key, child);
         }
       }
       if (

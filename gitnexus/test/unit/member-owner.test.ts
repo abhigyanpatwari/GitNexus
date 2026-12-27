@@ -226,6 +226,27 @@ describe('findClassNodeByQualifiedName', () => {
     expect(ownerRow(source, cpp)).toBe(1);
   });
 
+  it.each([
+    ['template<class T> void Box<T>::f() {}', 1],
+    ['void Box<T>::f() {}', 2],
+    ['template<class T> void Box<T*>::f() {}', 3],
+    ['void Box<T*>::f() {}', 4],
+    ['void Box<unsignedint>::f() {}', 5],
+    ['void Box<unsigned  int>::f() {}', 6],
+  ] as const)('distinguishes the owner in %s', (definition, row) => {
+    const source = [
+      'struct T {}; struct unsignedint {};',
+      'template<class U> struct Box { void f(); };',
+      'template<> struct Box<T> { void f(); };',
+      'template<class U> struct Box<U*> { void f(); };',
+      'template<> struct Box<T*> { void f(); };',
+      'template<> struct Box<unsignedint> { void f(); };',
+      'template<> struct Box<unsigned int> { void f(); };',
+      definition,
+    ].join('\n');
+    expect(ownerRow(source, cpp)).toBe(row);
+  });
+
   it('otherwise follows the declarator scope', () => {
     const classes = 'struct Foo {};\n';
     expect(ownerRow(classes + 'void Foo::bar() {}')).toBe(0);

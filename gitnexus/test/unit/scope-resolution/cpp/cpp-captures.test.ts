@@ -50,7 +50,19 @@ describe('C++ integer literal suffixes', () => {
   it('parses separated template arguments and preserves invalid or negative array bounds', () => {
     expect(splitIntegerArgument("-0xA'Bu")).toEqual({ digits: '0xAB', suffix: 'u' });
     expect(splitIntegerArgument("+0B1'00")).toEqual({ digits: '0B100', suffix: '' });
-    for (const text of ["0b'100", "0x'A", "1''2", "1'", "4'u", '0b102', '08', '1lL']) {
+    expect(canonicalArrayExtent("0xa'b1")).toBe('2737');
+    for (const text of [
+      "0'b1",
+      "-0'B10",
+      "0b'100",
+      "0x'A",
+      "1''2",
+      "1'",
+      "4'u",
+      '0b102',
+      '08',
+      '1lL',
+    ]) {
       expect(splitIntegerArgument(text)).toBeUndefined();
       expect(canonicalArrayExtent(text)).toBe(text);
     }

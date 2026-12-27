@@ -2,6 +2,7 @@ import { cppTypedefName, declaredCppMethodObject } from './cpp/captures.js';
 import { cppReceiverQualifier } from './cpp/implicit-object.js';
 import { cppNamespaceFunctionSuffix } from './cpp/namespace-function.js';
 import {
+  cppClassOwnerKey,
   findCppFunctionDeclarator,
   resolveCppDetachedOwnerName,
   unwrapCppQualifiedNameNode,
@@ -502,6 +503,7 @@ export const cppProvider = defineLanguage({
     extractFunctionName: cCppExtractFunctionName,
   }),
   resolveDetachedOwnerName: resolveCppDetachedOwnerName,
+  classOwnerKey: cppClassOwnerKey,
   shouldSkipDefinitionCapture(captures, label) {
     if (
       label !== 'Union' &&

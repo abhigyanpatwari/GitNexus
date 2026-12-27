@@ -1214,11 +1214,20 @@ function recordCppFieldAccess(
   grouped: Record<string, Capture>,
   facts: CppImplicitObjectFacts,
 ): void {
-  const alias = nodes['@declaration.typedef'];
-  if (alias && grouped['@declaration.name']) {
-    const declaration = alias.parent?.type === 'template_declaration' ? alias.parent : alias;
+  const type =
+    nodes['@declaration.typedef'] ??
+    nodes['@declaration.class'] ??
+    nodes['@declaration.struct'] ??
+    nodes['@declaration.union'];
+  if (type && grouped['@declaration.name']) {
+    // A nested class specifier sits inside a field declaration.
+    const parent = type.parent;
+    const declaration =
+      parent?.type === 'template_declaration' || parent?.type === 'field_declaration'
+        ? parent
+        : type;
     if (declaration.parent?.type !== 'field_declaration_list') return;
-    const visibility = cppMethodConfig.extractVisibility(alias);
+    const visibility = cppMethodConfig.extractVisibility(declaration);
     if (visibility === 'private' || visibility === 'protected') {
       facts.aliases ??= {};
       facts.aliases[sourceRangeKey(grouped['@declaration.name'].range)] = visibility;
