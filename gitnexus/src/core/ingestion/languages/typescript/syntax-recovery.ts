@@ -7,6 +7,7 @@ import {
   validLegacyScriptChanges,
 } from '../javascript/legacy-script-syntax.js';
 import { anonymousDefaultChange, validAnonymousDefaultChange } from './anonymous-default.js';
+import { blockChanges, validBlockChanges } from './statement-blocks.js';
 import { classFieldChanges, validClassFieldChanges } from './class-field-asi.js';
 import { inferChanges, validInferChanges } from './conditional-inference.js';
 import {
@@ -181,6 +182,7 @@ export function recoverJsTsSyntax(tree: Parser.Tree, source: string): Parser.Tre
   const root = input.rootNode;
   const declaration = anonymousDefaultChange(root, source);
   const fields = classFieldChanges(root, source);
+  const blocks = blockChanges(root, source);
   const inferences = inferChanges(root, source);
   const attributes = importAttributeChanges(root, source);
   const names = moduleExportNameChanges(root, source);
@@ -206,6 +208,7 @@ export function recoverJsTsSyntax(tree: Parser.Tree, source: string): Parser.Tre
     !checkExports &&
     !declaration &&
     !fields.length &&
+    !blocks.length &&
     !inferences.length &&
     !attributes.length &&
     !names.length &&
@@ -227,6 +230,7 @@ export function recoverJsTsSyntax(tree: Parser.Tree, source: string): Parser.Tre
       ...headers,
       ...(declaration ? [declaration] : []),
       ...fields,
+      ...blocks,
       ...inferences,
       ...attributes,
       ...names,
@@ -257,6 +261,7 @@ export function recoverJsTsSyntax(tree: Parser.Tree, source: string): Parser.Tre
     !candidate ||
     !validAnonymousDefaultChange(candidate.rootNode, declaration) ||
     !validClassFieldChanges(candidate.rootNode, fields) ||
+    !validBlockChanges(candidate.rootNode, blocks) ||
     !validInferChanges(candidate.rootNode, inferences) ||
     !validNestedNewChanges(candidate.rootNode, constructors) ||
     !validDeferredImports(candidate.rootNode, deferred) ||

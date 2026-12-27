@@ -8,6 +8,12 @@ import { getLanguageGrammar } from '../../../../../dist/core/tree-sitter/parser-
 import { auditTest262 } from '../../test262.mjs';
 import type { syntaxInventory } from '../../../native/syntax.mjs';
 
+function range(text: string, kind: string, token: string, start = 0) {
+  const at = text.indexOf(token, start);
+  assert.notEqual(at, -1, token);
+  return kind + '@' + at + '..' + (at + token.length);
+}
+
 test('observes the Test262 goal, mode and parse phase without executing the test', async (t) => {
   const root = mkdtempSync(path.join(tmpdir(), 'gitnexus-test262-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -131,12 +137,11 @@ try {} catch ({ Reason }) {}`,
   assert.equal(generator.verdict, 'FAIL');
   const call = report.variants.find(({ file }) => file.endsWith('/calls.js'));
   const identifier = report.variants.find(({ file }) => file.endsWith('/names.js'));
-  const range = (text: string, kind: string, token: string, start = 0) => {
-    const at = text.indexOf(token, start);
-    return kind + '@' + at + '..' + (at + token.length);
-  };
   const expected = [
     range(calls, 'class', 'C'),
+    range(calls, 'class.field', 'field'),
+    range(calls, 'class.generator.method', 'items'),
+    range(calls, 'yieldExpression', 'yield new Item(tag`ok`, read())'),
     range(calls, 'new', 'new Item(tag`ok`, read())'),
     range(calls, 'tag', 'tag`ok`'),
     range(calls, 'call', 'read()'),
@@ -146,6 +151,7 @@ try {} catch ({ Reason }) {}`,
   const occurrences = [
     range(names, 'function', 'yield'),
     range(names, 'variable', 'obj'),
+    range(names, 'object', '{yield}'),
     range(names, 'yield', 'yield'),
     range(names, 'yield', 'yield', names.indexOf('{yield}')),
     range(names, 'yield', 'yield', last),
@@ -164,6 +170,11 @@ try {} catch ({ Reason }) {}`,
     range(bindings, 'exportSource', '"source:key"'),
     range(bindings, 'exported', '"public:key"'),
     range(bindings, 'class', 'Host'),
+    range(bindings, 'class.field', 'field'),
+    range(bindings, 'class.generator.method', 'items'),
+    range(bindings, 'arrow', 'Single => Single'),
+    range(bindings, 'rest', '...Tail'),
+    range(bindings, 'rest', '...Rest'),
     range(bindings, 'generator', 'Make'),
     range(bindings, 'functionExpression', 'Inner'),
     range(bindings, 'generatorExpression', 'Named'),
@@ -181,11 +192,60 @@ try {} catch ({ Reason }) {}`,
   ].sort();
   assert.deepEqual(bound?.ast, { expected: declarations, actual: declarations, status: 'PASS' });
   const unbound = report.variants.find(({ file }) => file.endsWith('/unbound.js'));
-  assert.deepEqual(unbound?.ast, { counts: {}, status: 'PASS' });
+  assert.deepEqual(unbound?.ast, {
+    counts: { anonymousFunction: 1, anonymousClass: 1 },
+    status: 'PASS',
+  });
   const strict = report.variants.find(({ file }) => file.endsWith('strict-syntax.js'));
   assert.deepEqual(strict?.issues, [
     { type: '}', missing: true, line: 5, column: 9, endLine: 5, endColumn: 9 },
   ]);
+});
+
+test('checks member keys, modifiers and anonymous declarations in the original source', async (t) => {
+  const root = mkdtempSync(path.join(tmpdir(), 'gitnexus-test262-declarations-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const language = path.join(root, 'test/language');
+  mkdirSync(language, { recursive: true });
+  writeFileSync(path.join(root, 'features.txt'), '## Standard language features\n');
+  const declaration = `class {
+    static #value = 1;
+    static {}
+    static async *#items() {}
+    get [(/* key */ "title")]() {}
+    set ["label"](input) {}
+  }`;
+  const source = `/*---\nflags: [module]\n---*/
+  /* 🧪 */ export default ${declaration}
+  void ({ get() {}, async() {}, *["field"]() {} });
+  void (async function* () {});
+  void (x => x);`;
+  writeFileSync(path.join(language, 'forms.js'), source);
+  const {
+    variants: [row],
+  } = await auditTest262(root, undefined, { spans: true });
+  const site = range.bind(null, source);
+  const object = source.indexOf('void');
+  const expected = [
+    site('anonymousClass', declaration),
+    site('class.static.private.field', '#value'),
+    site('staticBlock', 'static {}'),
+    site('class.static.private.async.generator.method', '#items'),
+    site('class.computed.get', '"title"'),
+    site('class.computed.set', '"label"'),
+    site('parameter', 'input'),
+    site('object', '{ get() {}, async() {}, *["field"]() {} }'),
+    site('object.method', 'get', object),
+    site('object.method', 'async', object),
+    site('object.computed.generator.method', '"field"'),
+    site('async', 'async', source.indexOf('async function')),
+    site('anonymousGenerator', 'async function* () {}'),
+    site('arrow', 'x => x'),
+    site('parameter', 'x', source.indexOf('x =>')),
+  ].sort();
+  assert.equal(row.verdict, 'PASS');
+  assert.deepEqual(row.ast?.expected, expected);
+  assert.deepEqual(row.ast?.actual, expected);
 });
 
 test('span evidence identifies the parsed sources and independent parser versions', async (t) => {
@@ -250,10 +310,9 @@ test('compares clean script ASTs including nested await and escaped contextual n
     path.join(language, 'escaped.js'),
     '/*---\nflags: [onlyStrict]\n---*/\nclass aw\\u0061it {} const y = new A(read(), x?.run());',
   );
-  writeFileSync(
-    path.join(language, 'nested.js'),
-    '/*---\nflags: [noStrict]\n---*/\nasync function read() { return await (await ref()).next(); }',
-  );
+  const nestedSource =
+    '/*---\nflags: [noStrict]\n---*/\nasync function read() { return await (await ref()).next(); }';
+  writeFileSync(path.join(language, 'nested.js'), nestedSource);
   writeFileSync(
     path.join(language, 'proposal.js'),
     '/*---\nflags: [module]\nfeatures: [experimental]\n---*/\nimport defer * as x from "x";',
@@ -265,10 +324,19 @@ test('compares clean script ASTs including nested await and escaped contextual n
   assert.equal(escaped.reparsed, false);
   assert.deepEqual(escaped.ast, {
     status: 'PASS',
-    counts: { await: 1, call: 2, class: 1, new: 1, variable: 1 },
+    counts: { await: 1, call: 2, class: 1, new: 1, 'optional.member': 1, variable: 1 },
   });
   assert.equal(nested.actual, 'accept');
-  assert.equal(nested.ast?.status, 'PASS', JSON.stringify(nested.ast));
+  const expected = [
+    range(nestedSource, 'async', 'async'),
+    range(nestedSource, 'function', 'read'),
+    range(nestedSource, 'awaitExpression', 'await (await ref()).next()'),
+    range(nestedSource, 'awaitExpression', 'await ref()'),
+    range(nestedSource, 'call', '(await ref()).next()'),
+    range(nestedSource, 'call', 'ref()'),
+    range(nestedSource, 'member', '(await ref()).next'),
+  ].sort();
+  assert.deepEqual(nested.ast, { expected, actual: expected, status: 'PASS' });
   assert.equal(proposal.babel, 'reject');
   assert.equal(proposal.ast?.status, 'BLOCKED');
 });

@@ -1552,12 +1552,12 @@ export function projectedOwner(
     const { declaredAtScope: scope, lookupPosition: position } = receiver;
     if (!instanceAnnotation(receiver) || !position) return;
     const file = indexes.scopeTree.getScope(scope)?.filePath;
-    const fact =
-      file && early.get(file)?.projections?.[position.startLine + ':' + position.startCol];
-    if (!fact || fact.kind !== 'pick') return;
+    if (!file) return;
+    const fact = early.get(file)?.projections?.[position.startLine + ':' + position.startCol];
+    if (fact?.kind !== 'pick') return;
     const context = { scope, position, indexes };
     const picked = resolveProjectedMember(fact, site.name, context, context);
-    return picked && picked.owner;
+    return picked === null ? null : picked?.owner;
   }
   const target = projectedMember(receiver, site.name, indexes);
   return target && guardedAliasOwner(target.owner, receiver, site, indexes);

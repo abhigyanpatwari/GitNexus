@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { compilerReport } from '../../compiler-report.mjs';
+import { assertCachedCalls } from '../../../support/cached-calls.js';
 import { describe, it, useFixture } from '../../../support/fixtures.js';
 import { getProviderForFile } from '../../../../../dist/core/ingestion/languages/index.js';
 import { extractParsedFile } from '../../../../../dist/core/ingestion/scope-extractor-bridge.js';
@@ -10,6 +12,36 @@ describe('Tagged calls in app.ts', () => {
 });
 
 checkMethodIdentity('app.ts');
+
+test('retains the tag reference when it ignores its template object', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `function tag() {}
+function helper() { return 'h'; }
+export function text() { tag\`text\`; }
+export function interpolate() { tag\`a\${helper()}\`; }
+export function ordinary(value: TemplateStringsArray) { tag(value); }
+function pair(strings: TemplateStringsArray, x: number) {}
+export function missing() { pair\`x\`; }
+export function valid() { pair\`x\${1}\`; }`,
+    },
+    [
+      'Function:app.ts:text -> Function:app.ts:tag',
+      'Function:app.ts:interpolate -> Function:app.ts:tag',
+      'Function:app.ts:interpolate -> Function:app.ts:helper',
+      'Function:app.ts:valid -> Function:app.ts:pair',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:3:28 TS2554',
+          'app.ts:4:35 TS2554',
+          'app.ts:5:60 TS2554',
+          'app.ts:7:28 TS2554',
+        ]);
+    },
+  );
+});
 
 test('literal evidence starts at slot one for tags and slot zero for ordinary calls', () => {
   const file = 'evidence.ts';

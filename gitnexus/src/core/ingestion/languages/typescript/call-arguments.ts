@@ -14,6 +14,7 @@ import {
   type SymbolDefinition,
   type TypeRef,
 } from 'gitnexus-shared';
+import { compareCodeUnits } from '../../../../lib/utils.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type {
@@ -1818,8 +1819,10 @@ function normalizeContractType(type: string, context: SignatureContext, method?:
     const result = contractSpelling(named);
     if (result.includes('|')) {
       const parts = result.split('|');
-      if (parts.every((t) => /^00\d+$/u.test(t) || primitiveTypes.has(t)))
-        return parts.sort().join('|');
+      if (parts.every((t) => /^00\d+$/u.test(t) || primitiveTypes.has(t))) {
+        parts.sort(compareCodeUnits);
+        return parts.join('|');
+      }
     }
     return result;
   }
@@ -3236,8 +3239,12 @@ function rejectsUntypedFunctionArity(
   if (!site.spreadArguments && typescriptArityCompatibility(def, site) !== 'incompatible')
     return false;
   const evidence =
-    site.spreadArguments &&
     projectionDeclarations(indexes)?.get(file)?.callArguments?.[callRangeKey(site.atRange)];
+  // Preserve a directly named tag that ignores its implicit template object.
+  // Written formals and ordinary array arguments retain their arity checks.
+  const first = evidence?.[0];
+  if (def.parameterCount === 0 && first && typeof first === 'object' && 'templateObject' in first)
+    return false;
   const arity = site.spreadArguments ? expandedSpreadArity(site, indexes, evidence) : site.arity;
   if (arity === undefined) return false;
   if (rejectsArgumentCount(def, site, indexes, arity)) return true;

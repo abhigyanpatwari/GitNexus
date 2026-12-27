@@ -480,6 +480,12 @@
       ]
     },
     {
+      "feature": "Labelled blocks followed by expressions",
+      "reference": "statements",
+      "contract": "A leading brace in statement position opens a block. Preserve its label, the calls inside it and the following statement's targets without calling or indexing the block. Keep object expressions in expression position.",
+      "tests": ["typescript/test/resolution/statement-blocks.test.ts"]
+    },
+    {
       "feature": "Iteration and destructuring",
       "reference": "statements",
       "contract": "Bind tuple slots and destructured parameters to their exact values in the correct scope.",

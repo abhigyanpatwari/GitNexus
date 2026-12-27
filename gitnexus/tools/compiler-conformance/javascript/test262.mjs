@@ -49,10 +49,33 @@ const babelKinds = new Map([
   ['ImportExpression', 'call'],
   ['TaggedTemplateExpression', 'tag'],
   ['NewExpression', 'new'],
+  ['ThisExpression', 'this'],
+  ['Super', 'super'],
+  ['MetaProperty', 'meta'],
+  ['AwaitExpression', 'awaitExpression'],
+  ['RestElement', 'rest'],
+  ['SpreadElement', 'spread'],
+  ['ObjectExpression', 'object'],
+  ['ArrayExpression', 'array'],
 ]);
 
 function span(kind, start, end, prefix) {
   return kind + '@' + (start - prefix) + '..' + (end - prefix);
+}
+
+// Identify the member's source key and role without resolving its runtime value.
+function memberKind(owner, kind, privateKey, { computed, static: isStatic, async, generator }) {
+  return [
+    owner,
+    isStatic && 'static',
+    privateKey && 'private',
+    computed && 'computed',
+    async && 'async',
+    generator && 'generator',
+    kind,
+  ]
+    .filter(Boolean)
+    .join('.');
 }
 
 // Babel can report the same token as both key and value of a shorthand.
@@ -96,15 +119,55 @@ function babelSites(program, prefix) {
         break;
     }
   }
-  function recordBabelSite(node) {
-    const kind = babelKinds.get(node.type);
-    if (kind) add(kind, node);
-    if (node.id) recordBabelDeclaration(node);
-    if (node.type === 'CatchClause') babelBindings('catch', node.param);
-    if (node.params) for (const parameter of node.params) babelBindings('parameter', parameter);
-    if (node.type === 'Identifier' && contextual.has(node.name))
-      names.add(span(node.name, node.start, node.end, prefix));
+  function babelMember(node) {
+    const owner = node.type === 'ObjectMethod' ? 'object' : 'class';
+    const kind = node.kind === 'constructor' ? 'method' : (node.kind ?? 'field');
+    add(memberKind(owner, kind, node.key.type === 'PrivateName', node), node.key);
+  }
+  function babelDefinition(node) {
     switch (node.type) {
+      case 'StaticBlock':
+        return add('staticBlock', node);
+      case 'ClassMethod':
+      case 'ClassPrivateMethod':
+      case 'ClassPrivateProperty':
+      case 'ClassProperty':
+      case 'ObjectMethod':
+        return babelMember(node);
+      case 'ClassDeclaration':
+      case 'ClassExpression':
+        if (!node.id) add('anonymousClass', node);
+        return;
+      case 'FunctionDeclaration':
+      case 'FunctionExpression':
+        if (!node.id) add(node.generator ? 'anonymousGenerator' : 'anonymousFunction', node);
+        break;
+      case 'ArrowFunctionExpression':
+        add('arrow', node);
+        break;
+      default:
+        return;
+    }
+    if (node.async) add('async', { start: node.start, end: node.start + 5 });
+  }
+  function recordBabelExpression(node) {
+    const kind =
+      node.type === 'OptionalCallExpression' && node.optional
+        ? 'optionalCall'
+        : babelKinds.get(node.type);
+    if (kind) add(kind, node);
+    if (node.type === 'YieldExpression') add(node.delegate ? 'delegate' : 'yieldExpression', node);
+    if (node.type === 'MemberExpression' || node.type === 'OptionalMemberExpression') {
+      const key = node.computed ? 'index' : 'member';
+      add(node.optional ? 'optional.' + key : key, node);
+    }
+    if (node.type === 'LabeledStatement') add('label', node.label);
+  }
+  function recordBabelModule(node) {
+    switch (node.type) {
+      case 'ImportDeclaration':
+        for (const attribute of node.attributes ?? []) add('importAttribute', attribute);
+        break;
       case 'ImportSpecifier':
       case 'ImportDefaultSpecifier':
       case 'ImportNamespaceSpecifier':
@@ -119,6 +182,16 @@ function babelSites(program, prefix) {
         break;
     }
   }
+  function recordBabelSite(node) {
+    babelDefinition(node);
+    recordBabelExpression(node);
+    if (node.id) recordBabelDeclaration(node);
+    if (node.type === 'CatchClause') babelBindings('catch', node.param);
+    if (node.params) for (const parameter of node.params) babelBindings('parameter', parameter);
+    if (node.type === 'Identifier' && contextual.has(node.name))
+      names.add(span(node.name, node.start, node.end, prefix));
+    recordBabelModule(node);
+  }
   while (pending.length) {
     const node = pending.pop();
     if (!node?.type) continue;
@@ -131,6 +204,17 @@ function babelSites(program, prefix) {
   }
   return sites.concat([...names]).sort(compareCodeUnits);
 }
+
+const providerExpressions = new Map([
+  ['object', 'object'],
+  ['array', 'array'],
+  ['this', 'this'],
+  ['super', 'super'],
+  ['meta_property', 'meta'],
+  ['await_expression', 'awaitExpression'],
+  ['rest_pattern', 'rest'],
+  ['spread_element', 'spread'],
+]);
 
 const providerDeclarations = new Map([
   ['function_declaration', 'function'],
@@ -175,22 +259,111 @@ function providerSites(root, prefix) {
     add(imported ? 'imported' : 'exportSource', name);
     add(imported ? 'importLocal' : 'exported', alias);
   }
+  function providerMember(node) {
+    const field = node.type === 'field_definition';
+    const name = node.childForFieldName(field ? 'property' : 'name');
+    const owner = node.parent.type === 'object' ? 'object' : 'class';
+    const tokens = node.children.filter((child) => !child.isNamed).map((child) => child.type);
+    const accessor = tokens.find((type) => type === 'get' || type === 'set');
+    const computed = name?.type === 'computed_property_name';
+    let key = name;
+    while (key?.type === 'computed_property_name' || key?.type === 'parenthesized_expression')
+      key = key.namedChildren.find((child) => !child.isExtra);
+    add(
+      memberKind(
+        owner,
+        field ? 'field' : (accessor ?? 'method'),
+        name?.type === 'private_property_identifier',
+        {
+          computed,
+          static: tokens.includes('static'),
+          async: tokens.includes('async'),
+          generator: tokens.includes('*'),
+        },
+      ),
+      key,
+    );
+  }
+  function providerFunction(node, declaration) {
+    const name = node.childForFieldName('name');
+    if (name) add(declaration, name);
+    else if (declaration === 'classExpression' || declaration === 'class')
+      add('anonymousClass', node);
+    else if (declaration.startsWith('generator')) add('anonymousGenerator', node);
+    else add('anonymousFunction', node);
+    add(
+      'async',
+      node.children.find((child) => child.type === 'async'),
+    );
+  }
+  function recordProviderExpression(node) {
+    switch (node.type) {
+      case 'yield_expression':
+        return add(
+          node.children.some((child) => child.type === '*') ? 'delegate' : 'yieldExpression',
+          node,
+        );
+      case 'member_expression':
+      case 'subscript_expression': {
+        const key = node.type === 'subscript_expression' ? 'index' : 'member';
+        return add(node.childForFieldName('optional_chain') ? 'optional.' + key : key, node);
+      }
+      case 'labeled_statement':
+        return add('label', node.childForFieldName('label'));
+      case 'new_expression':
+        return add('new', node);
+      case 'call_expression':
+        if (node.childForFieldName('optional_chain')) return add('optionalCall', node);
+        return add(
+          node.childForFieldName('arguments')?.type === 'template_string' ? 'tag' : 'call',
+          node,
+        );
+    }
+    // Babel decodes identifier escapes. Keep the original span on both sides.
+    const name = node.text;
+    const decoded = name.includes('\\') ? decodeIdentifierEscapes(name) : name;
+    if (contextual.has(decoded)) add(decoded, node);
+  }
+  function recordImportAttributes(node) {
+    for (const entry of node.namedChildren)
+      if (entry.type === 'pair') add('importAttribute', entry);
+  }
+  function recordVariable(node) {
+    const loop = node.type === 'for_in_statement';
+    if (loop && !node.childForFieldName('kind')) return;
+    const binding = node.childForFieldName(loop ? 'left' : 'name');
+    if (binding?.type === 'array_pattern' || binding?.type === 'object_pattern')
+      add('variablePattern', binding);
+    providerBindings('variable', binding);
+  }
   function recordProviderSite(node) {
     const type = node.type;
+    const expression = providerExpressions.get(type);
+    if (type === 'object' && node.parent.type === 'import_attribute')
+      return recordImportAttributes(node);
+    if (expression) return add(expression, node);
     const declaration = providerDeclarations.get(type);
-    if (declaration) return add(declaration, node.childForFieldName('name'));
+    if (declaration) {
+      if (node.isNamed) providerFunction(node, declaration);
+      return;
+    }
     switch (type) {
+      case 'class_static_block':
+        return add('staticBlock', node);
+      case 'field_definition':
+      case 'method_definition':
+        return providerMember(node);
       case 'variable_declarator':
-      case 'for_in_statement': {
-        if (type === 'for_in_statement' && !node.childForFieldName('kind')) return;
-        const binding = node.childForFieldName(type === 'variable_declarator' ? 'name' : 'left');
-        if (binding?.type === 'array_pattern' || binding?.type === 'object_pattern')
-          add('variablePattern', binding);
-        return providerBindings('variable', binding);
-      }
+      case 'for_in_statement':
+        return recordVariable(node);
       case 'formal_parameters':
         return providerBindings('parameter', node);
       case 'arrow_function':
+        add('arrow', node);
+        add(
+          'async',
+          node.children.find((child) => child.type === 'async'),
+        );
         return providerBindings('parameter', node.childForFieldName('parameter'));
       case 'catch_clause':
         return providerBindings('catch', node.childForFieldName('parameter'));
@@ -208,18 +381,9 @@ function providerSites(root, prefix) {
       case 'import_specifier':
       case 'export_specifier':
         return recordModuleSpecifier(node);
-      case 'new_expression':
-        return add('new', node);
-      case 'call_expression':
-        return add(
-          node.childForFieldName('arguments')?.type === 'template_string' ? 'tag' : 'call',
-          node,
-        );
+      default:
+        return recordProviderExpression(node);
     }
-    // Babel decodes identifier escapes. Keep the original span on both sides.
-    const name = node.text;
-    const decoded = name.includes('\\') ? decodeIdentifierEscapes(name) : name;
-    if (contextual.has(decoded)) add(decoded, node);
   }
   for (const node of root.descendantsOfType([
     'call_expression',
@@ -230,6 +394,14 @@ function providerSites(root, prefix) {
     'shorthand_property_identifier',
     'shorthand_property_identifier_pattern',
     ...providerDeclarations.keys(),
+    ...providerExpressions.keys(),
+    'member_expression',
+    'subscript_expression',
+    'yield_expression',
+    'labeled_statement',
+    'method_definition',
+    'field_definition',
+    'class_static_block',
     'variable_declarator',
     'for_in_statement',
     'formal_parameters',
@@ -395,11 +567,13 @@ export async function auditTest262(root, grammars, { spans = false } = {}) {
       'Contextual identifiers await, yield and of',
       'Named functions, generators and classes, variables, variable patterns, parameters and catch bindings',
       'Import and export names',
+      'Class fields and class or object method keys, including computed keys and modifier roles',
+      'Static blocks, anonymous functions and classes, arrows and async function modifiers',
+      'Member access, optional chains, this, super, meta-properties, yield and await expressions',
+      'Object and array expressions, spread, rest and statement labels',
+      'Attribute entries on static imports',
     ],
-    unmeasured: [
-      'Method and field declarations, async modifiers and anonymous declaration forms',
-      'Binding ownership, module resolution and runtime behavior',
-    ],
+    unmeasured: ['Binding ownership, module resolution and runtime behavior'],
   };
   const require = createRequire(import.meta.url);
   const versions = { node: process.versions.node };
