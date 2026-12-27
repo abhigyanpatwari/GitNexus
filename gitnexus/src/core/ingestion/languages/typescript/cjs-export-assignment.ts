@@ -212,6 +212,14 @@ export function isCommonJsModule(root: SyntaxNode, filePath?: string): boolean {
   const cached = isCommonJsByRoot.get(root);
   if (cached !== undefined) return cached;
 
+  // A body without any of the three spellings cannot contain a CommonJS
+  // signal. Only the tree can distinguish a reference from a string or comment.
+  const source = root.text;
+  if (source && !/exports|module|require/.test(source)) {
+    isCommonJsByRoot.set(root, false);
+    return false;
+  }
+
   let sawCjsSignal = false;
   let sawEsmSignal = false;
   const pending = [root];

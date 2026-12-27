@@ -37,7 +37,11 @@
 import type Parser from 'tree-sitter';
 import { isSymbolShadowed, templatePieceText } from './identifiers.js';
 import { isCommonJsModule, isExportsObject } from './cjs-export-assignment.js';
-import { commonJsExportValues, isStoredIdentifier } from './cjs-module-exports.js';
+import {
+  commonJsExportValues,
+  isCjsPropertyRead,
+  isStoredIdentifier,
+} from './cjs-module-exports.js';
 import { isDataModuleRequest, typeOnlyModuleElement } from './import-decomposer.js';
 import { recoverJsTsSyntax } from './syntax-recovery.js';
 import { decodeIdentifierEscapes, decodeStringLiteral } from '../../utils/ecmascript-literals.js';
@@ -72,6 +76,8 @@ const MAX_REEXPORT_HOPS = 8;
 
 /** ECMA-262's synthetic default binding cannot collide with an identifier. */
 const DEFAULT_LOCAL = '*default*';
+const COMMONJS_OBJECT = '*module.exports*';
+const REQUIRE_BINDING = '*require*';
 
 /**
  * Per-file facts beyond the agnostic {@link ModuleConstants}: which exported
@@ -686,15 +692,20 @@ function recordCommonJsExports(
   root: Parser.SyntaxNode,
   store: Parser.SyntaxNode,
   constants: ReadonlyMap<string, number>,
-  exports: Map<string, string>,
+  { exports, constants: { literals } }: JsModuleFacts,
 ) {
   if (isSymbolShadowed(store, 'module') || isSymbolShadowed(store, 'exports')) return;
-  for (const [key, value] of commonJsExportValues(root)) {
-    // The default import denotes the exported object itself.
-    if (key === 'default') continue;
-    if (!isStoredIdentifier(value)) continue;
+  const { slots, named } = commonJsExportValues(root);
+  for (const [key, value] of slots) {
+    if (!isStoredIdentifier(value) || key.includes('.')) continue;
     const at = constants.get(value.text);
-    if (at !== undefined && at <= value.startIndex) exports.set(key, value.text);
+    if (at === undefined || at > value.startIndex) continue;
+    const literal = literals.get(value.text);
+    if (literal === undefined) continue;
+    // A property called default is read on the object, never in its place.
+    exports.set('default', COMMONJS_OBJECT);
+    literals.set(`${COMMONJS_OBJECT}.${key}`, literal);
+    if (key !== 'default' && named?.has(key)) exports.set(key, value.text);
   }
 }
 
@@ -788,10 +799,57 @@ function recordRequireBindings(
     const value = declarator.childForFieldName('value');
     let required = value ? requireSpecifierOf(value) : null;
     if (required !== null && requireIsShadowed()) required = null;
-    if (required !== null) imports.set(name.text, { module: required, originalName: 'default' });
+    if (required !== null)
+      imports.set(name.text, { module: required, originalName: REQUIRE_BINDING });
     if (name.text === 'axios' && required !== 'axios') axiosShadowed = true;
   }
   return axiosShadowed;
+}
+
+function isRequiredObjectRead(node: Parser.SyntaxNode, name: string, seen: Set<string>) {
+  const parent = node.parent;
+  if (parent?.type === 'export_specifier' || parent?.type === 'export_statement') return true;
+  if (node.type === 'type_identifier' && !parent?.type.includes('class')) return true;
+  // The module binding has one declaration. A second one can shadow or rebind it.
+  if (
+    parent?.type !== 'import_clause' &&
+    parent?.type !== 'import_specifier' &&
+    parent?.type !== 'namespace_import' &&
+    parent?.childForFieldName('name')?.id !== node.id
+  )
+    return isCjsPropertyRead(node, true);
+  if (seen.has(name)) return false;
+  seen.add(name);
+  return true;
+}
+
+function requiredObjectBindings(imports: ModuleConstants['imports']) {
+  let required: Map<string, string> | undefined;
+  for (const [name, binding] of imports) {
+    if (!binding.module.includes('/')) continue;
+    const object = binding.originalName === 'default' || binding.originalName === '*';
+    if (binding.originalName === REQUIRE_BINDING || (object && /\.c[jt]s$/.test(binding.module))) {
+      required ??= new Map();
+      required.set(name, moduleIdentityOf(binding.module));
+    }
+  }
+  return required;
+}
+
+/** This fold has file-level names only. A write, escape or shadow can
+ * invalidate the shared object through another import of the same module. */
+function checkRequiredObjects(root: Parser.SyntaxNode, imports: ModuleConstants['imports']) {
+  const required = requiredObjectBindings(imports);
+  if (!required) return;
+  const blocked = new Set<string>();
+  const seen = new Set<string>();
+  const kinds = ['identifier', 'shorthand_property_identifier', 'type_identifier'];
+  for (const node of root.descendantsOfType(kinds)) {
+    const name = decodeIdentifierEscapes(node.text);
+    const key = required.get(name);
+    if (key !== undefined && !isRequiredObjectRead(node, name, seen)) blocked.add(key);
+  }
+  if (blocked.size) for (const [name, key] of required) if (blocked.has(key)) imports.delete(name);
 }
 
 function moduleImports(statements: readonly Parser.SyntaxNode[]) {
@@ -843,11 +901,21 @@ function recordNamedExports(stmt: Parser.SyntaxNode, facts: JsModuleFacts) {
   // An indirect export has no local binding. Keep the forwarding key
   // distinct from any same-named private declaration.
   const namespace = stmt.namedChildren.find((c) => c.type === 'namespace_export');
-  const alias = namespace?.namedChild(0)?.text;
+  const local = namespace?.namedChild(0);
+  const alias = local ? nodeExportName(local.text) : undefined;
   if (alias !== undefined) {
     if (!data) imports.set('*' + alias, { module: reexportFrom, originalName: '*' });
     exports.set(alias, '*' + alias);
   } else if (!data) starExports.push(reexportFrom);
+}
+
+/** Node gives this string export special meaning. Keep other quoted names
+ * distinct from the internal namespace and require markers. */
+function nodeExportName(name: string) {
+  return (name.startsWith("'") || name.startsWith('"')) &&
+    decodeStringLiteral(name) === 'module.exports'
+    ? 'module.exports'
+    : name;
 }
 
 function recordExportClause(
@@ -860,7 +928,7 @@ function recordExportClause(
     if (spec.type !== 'export_specifier' || typeOnlyModuleElement(spec)) continue;
     const name = spec.childForFieldName('name');
     if (!name) continue;
-    const exported = (spec.childForFieldName('alias') ?? name).text;
+    const exported = nodeExportName((spec.childForFieldName('alias') ?? name).text);
     if (reexportFrom === null) exports.set(exported, name.text);
     else {
       if (!data) imports.set('*' + exported, { module: reexportFrom, originalName: name.text });
@@ -913,6 +981,7 @@ export function extractJsModuleFacts(tree: Parser.Tree, filePath?: string): JsMo
   }
   const statements = root.namedChildren;
   const { imports, axiosShadowed, store } = moduleImports(statements);
+  checkRequiredObjects(root, imports);
   const literals = new Map<string, string>();
   const exprs = new Map<string, readonly Operand[]>();
   const clients = new Set<string>();
@@ -932,7 +1001,7 @@ export function extractJsModuleFacts(tree: Parser.Tree, filePath?: string): JsMo
       facts.defaultExpression = recordModuleExport(stmt, facts) ?? facts.defaultExpression;
   }
   if (constants?.size && store && isCommonJsModule(root, filePath))
-    recordCommonJsExports(root, store, constants, facts.exports);
+    recordCommonJsExports(root, store, constants, facts);
   return facts;
 }
 
@@ -1040,6 +1109,7 @@ function resolveExportedMember(
   // null means absent or already visited. Propagate an ambiguous or
   // incomplete branch (undefined) even through a second star barrel.
   if (depth > MAX_REEXPORT_HOPS) return undefined;
+  exported = nodeExportName(exported);
   const guard = `${fileKey}::${exported}`;
   if (seen.has(guard)) return null;
   seen.add(guard);
@@ -1047,6 +1117,16 @@ function resolveExportedMember(
   const file = facts.byFile.get(fileKey);
   if (!file) return null;
 
+  // Node returns module.exports for CommonJS. An ES module can supply
+  // that same named export, including through a barrel, to replace its namespace.
+  if (exported === REQUIRE_BINDING) {
+    if (file.exports.get('default') === COMMONJS_OBJECT) exported = 'default';
+    else {
+      const override = resolveExportedMember(fileKey, 'module.exports', facts, depth, seen);
+      if (override !== null || file.exports.has('module.exports')) return override;
+      return { module: fileKey, originalName: '*', namespace: { file: fileKey, depth } };
+    }
+  }
   const local = file.exports.get(exported);
   if (local !== undefined) {
     if (local === DEFAULT_LOCAL && file.defaultExpression) {

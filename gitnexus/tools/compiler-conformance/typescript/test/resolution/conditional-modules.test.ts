@@ -1640,7 +1640,15 @@ it.each([bundler, node])(
       const fields = { main: './main.js', module: './decoy.js' };
       writeFixtureRepo(root, {
         'tsconfig.json': JSON.stringify({ compilerOptions: { ...options, ...mode } }),
-        'package.json': JSON.stringify({ type: 'module', workspaces: ['packages/*'] }),
+        'package.json': JSON.stringify({
+          name: '@demo/host',
+          type: 'module',
+          workspaces: ['packages/*'],
+        }),
+        'index.ts': draw,
+        'unlinked.ts': `import { draw } from '@demo/host';
+import { draw as deep } from '@demo/host/index.js';
+export function refused() { return draw() + deep(); }`,
         'entry.ts': `import { draw as typed } from '@demo/lib';
 import { draw as plain } from '@demo/code';
 export function render() { return typed() + plain(); }
@@ -1657,7 +1665,10 @@ export function render() { return typed() + plain(); }
         'packages/code/main.ts': draw,
         'packages/code/decoy.ts': draw,
       });
-      const { pipeline } = await compareProject(root);
+      const { pipeline } = await compareProject(root, {}, [
+        'unlinked.ts:1:21 TS2307',
+        'unlinked.ts:2:29 TS2307',
+      ]);
       assert.deepEqual(edgeIds(pipeline.graph, 'IMPORTS'), [
         ['File:entry.ts', 'File:packages/code/main.ts'],
         ['File:entry.ts', 'File:packages/lib/types.ts'],

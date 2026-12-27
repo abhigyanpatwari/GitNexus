@@ -941,10 +941,15 @@ function literalMethodOwner(
     field === undefined
       ? binding
       : soleBindingDefinition(indexes.scopeTree.getParent(id)?.bindings.get(field) ?? []);
-  const method = soleBindingDefinition(
-    indexes.scopeTree.getScope(id)?.bindings.get(site.name) ?? [],
-  );
-  if (method?.type !== 'Method' || !owner) return;
+  const bindings = indexes.scopeTree.getScope(id)?.bindings.get(site.name);
+  const local =
+    field === undefined &&
+    site.callForm === 'member' &&
+    (root.scope?.kind === 'Function' || root.scope?.kind === 'Block')
+      ? literalFunctionBinding(bindings)
+      : undefined;
+  const method = local ?? soleBindingDefinition(bindings ?? []);
+  if (!owner || !method || (!local && method.type !== 'Method')) return;
   if (field === undefined ? owner.type !== 'Const' || method.ownerId : owner.type !== 'Property')
     return;
   // A JavaScript method can accept omitted or extra positional arguments.
@@ -2835,8 +2840,9 @@ function copiedMethodResult(
   if (!at || binding.source !== 'assignment-inferred' || binding.lookupPurpose !== 'value' || !name)
     return;
   const file = indexes.scopeTree.getScope(site.inScope)?.filePath;
-  const aliases = file && projectionDeclarations(indexes)?.get(file)?.valueAliases;
-  if (!file || !aliases || !aliases[sourceRangeKey(at)]) return;
+  if (!file) return;
+  const aliases = projectionDeclarations(indexes)?.get(file)?.valueAliases;
+  if (!aliases?.[sourceRangeKey(at)]) return;
   const claim = lookupNameClaim(site.inScope, name, indexes, {
     purpose: 'value',
     position: site.atRange,
@@ -3483,7 +3489,10 @@ function matchingLiteralFunction(
     projectionDeclarations(indexes)?.get(file)?.nestedLiterals?.[sourceRangeKey(site.atRange)];
   if (!range) return;
   const id = makeScopeId({ filePath: file, kind: 'Object', range });
-  const bindings = indexes.scopeTree.getScope(id)?.bindings.get(site.name);
+  return literalFunctionBinding(indexes.scopeTree.getScope(id)?.bindings.get(site.name));
+}
+
+function literalFunctionBinding(bindings: readonly BindingRef[] | undefined) {
   if (bindings?.length !== 2) return;
   const fn = bindings.find(({ def }) => def.type === 'Function')?.def;
   const key = bindings.find(({ def }) => def.type === 'Property')?.def.nameRange;
@@ -3540,7 +3549,7 @@ function copiedCallable(
     position: site.atRange,
   });
   const at = claim.typeBinding?.bindingRange;
-  if (!at || !claim.scope || claim.scope.filePath !== file || claim.status === 'blocked') return;
+  if (!at || claim.scope?.filePath !== file || claim.status === 'blocked') return;
   let annotation: CallableAnnotation | undefined;
   const origin = immutableAliasTarget(
     claim.scope.id,

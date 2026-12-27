@@ -1671,7 +1671,7 @@ export function emitTsScopeCaptures(
           grouped['@declaration.field-type'] = syntheticCapture(
             '@declaration.field-type',
             value,
-            canonicalTypeScriptName(value.text),
+            canonicalTypeSpelling(value.text),
           );
       }
     }

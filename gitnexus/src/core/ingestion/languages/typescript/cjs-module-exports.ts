@@ -642,7 +642,7 @@ export function synthesizeCjsDefaultExport(
 
 /** A read may continue through another member. Its eventual use decides
  * whether the class or its members could have been overwritten. */
-function isCjsPropertyRead(member: SyntaxNode): boolean {
+export function isCjsPropertyRead(member: SyntaxNode, allowMemberValue = false): boolean {
   const start = outerParenthesizedExpression(member);
   let value = start;
   while (
@@ -666,6 +666,9 @@ function isCjsPropertyRead(member: SyntaxNode): boolean {
       return !['||', '??', '&&'].includes(use.childForFieldName('operator')?.type ?? '');
     case 'variable_declarator':
       return start !== value || use.childForFieldName('name')?.id === value.id;
+    case 'arguments':
+    case 'template_substitution':
+      return allowMemberValue && start !== value;
     case 'return_statement':
       return start !== value;
     case 'class':
@@ -827,11 +830,16 @@ function namedExportField(field: SyntaxNode) {
   return value?.type === 'true' || value?.type === 'false' || value?.type === 'null';
 }
 
-function* namedExportFields(fields: ReadonlyMap<string, SyntaxNode>) {
-  for (const entry of fields) {
-    const field = entry[1];
+function namedExportFields(
+  named: Set<string>,
+  owner: SyntaxNode,
+  fields: ReadonlyMap<string, SyntaxNode>,
+) {
+  named.clear();
+  if (!namedExportTarget(owner, owner.parent)) return;
+  for (const [key, field] of fields) {
     if (!namedExportField(field)) return;
-    yield entry;
+    named.add(key);
     // A comment after a pair's value ends Node's scan after that key.
     if (field.type === 'pair' && field.nextSibling?.type === 'comment') return;
   }
@@ -854,6 +862,9 @@ function commonJsStores(
   aliases: ReadonlySet<string>,
   facts?: LocalImportFacts,
 ) {
+  // The HTTP pass needs both the complete CommonJS object and the subset
+  // Node exposes through named ES imports. Both share the same invalidations.
+  const named = facts ? undefined : new Set<string>();
   const written = facts?.writtenModuleBindings;
   const calls = facts?.commonJsCalls;
   // Keep the current value until every immediate call has been visited.
@@ -887,7 +898,8 @@ function commonJsStores(
     } else slots.clear();
     duplicates?.clear();
     const marker = facts && syntheticCapture('@reference.property-owner', owner, '');
-    for (const [key, field] of facts ? fields : namedExportFields(fields)) {
+    if (named) namedExportFields(named, owner, fields);
+    for (const [key, field] of fields) {
       const stored = ungroup(field.childForFieldName('value') ?? field);
       slots.set(key, stored);
       if (marker && isStoredIdentifier(stored)) {
@@ -962,7 +974,6 @@ function commonJsStores(
   function observe(owner: SyntaxNode | null) {
     if (!owner || !isExportsObject(owner)) return false;
     const member = owner.parent;
-    if (!facts && !namedExportTarget(owner, member)) return false;
     if (member?.type === 'assignment_expression') return replace(owner, directValue(owner));
     if (!member || member.childForFieldName('object')?.id !== owner.id) return false;
     if ((calls && snapshot(owner, member)) || isCjsPropertyRead(member)) return true;
@@ -978,6 +989,8 @@ function commonJsStores(
       reads.set(alias, key);
       return true;
     }
+    if (named && !(detached && owner.type === 'identifier') && namedExportTarget(owner, member))
+      named.add(key);
     storeCommonJsProperty(owner, key, directValue(member));
     return true;
   }
@@ -1023,7 +1036,7 @@ function commonJsStores(
   for (const [alias, key] of reads) if (unsafe.has(alias)) blocked.add(key);
   invalidateCommonJsCalls(calls, complete, blocked);
   for (const key of blocked) slots.delete(key);
-  return { slots, unsafe, objectStores, detached };
+  return { slots, named, unsafe, objectStores, detached };
 }
 
 /** Only read wrapper references for the HTTP pre-pass. It has no capture
@@ -1036,7 +1049,8 @@ export function commonJsExportValues(root: SyntaxNode) {
     'shorthand_property_identifier_pattern',
     'this',
   ]);
-  return commonJsStores({ root, nodes }, new Set()).slots;
+  const { slots, named } = commonJsStores({ root, nodes }, new Set());
+  return { slots, named };
 }
 
 /** Classes and functions share the same live CommonJS object. Class

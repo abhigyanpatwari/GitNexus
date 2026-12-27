@@ -21,6 +21,24 @@ import {
   stripNullableUnion,
 } from '../../../../../dist/core/ingestion/languages/typescript/interpret.js';
 
+test('normalizes generic property names while preserving literal escapes', () => {
+  const source = String.raw`interface B\u006fx<T> {}
+interface Table {
+  one: B\u006fx<"\\u0061">;
+  two: Box<"\u0061">;
+  three: B\u006fx<B\u006fx<string>>;
+}`;
+  const fields = emitTsScopeCaptures(source, 'table.ts').flatMap((capture) => {
+    const value = capture['@declaration.field-type'];
+    return value ? [value.text] : [];
+  });
+  assert.deepEqual(fields, [
+    String.raw`Box<"\\u0061">`,
+    String.raw`Box<"\u0061">`,
+    'Box<Box<string>>',
+  ]);
+});
+
 test('union arms stay inside unparenthesized conditional types', () => {
   for (const conditional of [
     'T extends string ? A : B | null',

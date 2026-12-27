@@ -201,6 +201,21 @@ export function overloadNameTable(bindings: ReadonlyMap<string, readonly Binding
   return bindings instanceof UnshadowedGlobals ? bindings.globals : bindings;
 }
 
+/** Only declarations visible to this project's module can extend either
+ * side of the built-in array. A local type with the same name is unrelated. */
+export function* globalArrayMembers(
+  module: ScopeId,
+  name: 'Array' | 'ArrayConstructor',
+  indexes: ScopeResolutionIndexes,
+) {
+  for (const namespace of indexes.accessibleNamespacesByScope.get(module) ?? []) {
+    const table = indexes.namespaceFqnBindings.get(namespace);
+    if (!table) continue;
+    for (const { def } of overloadNameTable(table).get(name) ?? [])
+      if (def.type === 'Interface') yield def;
+  }
+}
+
 /** Array shorthand uses the global Array even when a module declares its own Array. */
 export function projectAugmentsArray(scope: ScopeId, indexes: ScopeResolutionIndexes): boolean {
   if (
@@ -210,18 +225,7 @@ export function projectAugmentsArray(scope: ScopeId, indexes: ScopeResolutionInd
   )
     return true;
   const module = moduleScopeIdOf(scope, indexes);
-  if (!module) return true;
-  return (
-    indexes.accessibleNamespacesByScope.get(module)?.some((namespace) => {
-      const table = indexes.namespaceFqnBindings.get(namespace);
-      return (
-        table &&
-        overloadNameTable(table)
-          .get('Array')
-          ?.some(({ def }) => def.type === 'Interface')
-      );
-    }) ?? false
-  );
+  return !module || !globalArrayMembers(module, 'Array', indexes).next().done;
 }
 
 export const projectNameFallback: ScopeResolver['isGlobalNameFallbackPlausible'] = ({

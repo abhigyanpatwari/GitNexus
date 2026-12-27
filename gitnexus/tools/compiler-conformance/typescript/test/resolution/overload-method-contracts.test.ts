@@ -647,6 +647,28 @@ export class Decoy extends Generic<Brand> implements API<number>, Defaults {}`,
   );
 });
 
+it('keeps numeric literals intact next to named operands in overloads', async () => {
+  await assertContracts(
+    {
+      'api.ts': `export interface API {
+  get(x: string): 1e3;
+  get(x: number): [0xA, 1.e2];
+}`,
+      'app.ts': `import type { API } from "./api.js";
+class e3 {}
+class e2 {}
+class xA {}
+export class Concrete implements API {
+  get(x: string): 1e3;
+  get(x: number): [0xA, 1.e2];
+  get(x: string | number): any { throw x; }
+}`,
+    },
+    [],
+    [['Method:app.ts:Concrete.get#1', 'Method:api.ts:API.get#1@2:2']],
+  );
+});
+
 it('normalizes named operands without replacing labels or quoted literals', async () => {
   await assertContracts(
     {

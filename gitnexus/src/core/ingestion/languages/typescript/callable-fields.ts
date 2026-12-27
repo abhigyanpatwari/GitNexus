@@ -1,7 +1,7 @@
 import type { SymbolDefinition } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import {
-  wrapInitializer,
+  wrapInitializerChain,
   JS_INITIALIZER_WRAPPERS,
   TS_INITIALIZER_WRAPPERS,
 } from '../../ts-js-hoc-utils.js';
@@ -28,8 +28,10 @@ export function isCallableFieldDefinition(def: SymbolDefinition): boolean {
 
 /** Keys and arrow parameters can spell modifiers. Only the grammar token counts. */
 export function hasMethodModifier(node: SyntaxNode, token: string): boolean {
-  for (let i = 0; i < node.childCount; i++) {
-    if (node.child(i)?.type === token) return true;
+  for (let i = 0, count = node.childCount; i < count; i++) {
+    const type = node.child(i)?.type;
+    if (type === token) return true;
+    if (type === 'property_identifier') break;
   }
   return false;
 }
@@ -59,9 +61,7 @@ export function callableFieldQuery(kind: FieldKind, phase: 'graph' | 'scope'): s
   const dataKey = '[(string) (number) (computed_property_name [(string) (number)])]';
   const values = [
     ...direct,
-    ...initializerChains(kind).map((chain) =>
-      chain.reduceRight((value, wrapper) => wrapInitializer(value, wrapper), inner),
-    ),
+    ...initializerChains(kind).map((chain) => wrapInitializerChain(inner, chain)),
   ];
   // Capture the key in each alternative to compile the initializer chains once.
   const callableKeys =
@@ -128,8 +128,14 @@ export function assignedCallableType(owner: SyntaxNode, initializer: SyntaxNode)
 
 /** The asserted type ignores comments on either side of the angle brackets. */
 export function castTarget(node: SyntaxNode): SyntaxNode | undefined {
-  if (node.type === 'as_expression')
-    return node.namedChildren.filter((child) => !!child && !child.isExtra).at(-1) ?? undefined;
+  if (node.type === 'as_expression') {
+    const parts = node.namedChildren;
+    for (let i = parts.length - 1; i >= 0; i--) {
+      const type = parts[i];
+      if (type && !type.isExtra) return type;
+    }
+    return;
+  }
   if (node.type !== 'type_assertion') return;
   const args = node.namedChildren.find((child) => child?.type === 'type_arguments');
   return args?.namedChildren.find((child) => !!child && !child.isExtra) ?? undefined;

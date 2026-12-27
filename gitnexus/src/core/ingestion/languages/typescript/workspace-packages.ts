@@ -380,7 +380,9 @@ function packageVisible(
   conditions: PackageConditions,
   suffix: string,
 ) {
-  if (!pkg.declaresExports) return true;
+  // Workspace members are addressable from source. The root needs an
+  // installed link unless its exports map supplies a self-reference.
+  if (!pkg.declaresExports) return pkg.dir !== '' || pkg.linkedRoot === true;
   if (suffix === '/' && !conditions.typescript) return false;
   // The root package is visible by self-name only within its own package scope.
   if (pkg.dir || pkg.linkedRoot || !conditions.selfReferenceFrom) return true;

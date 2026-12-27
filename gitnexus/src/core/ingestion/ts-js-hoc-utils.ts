@@ -222,6 +222,10 @@ export function wrapInitializer(value: string, wrapper: string) {
   return '(' + wrapper + ' ' + value + ')';
 }
 
+export function wrapInitializerChain(value: string, chain: readonly string[]): string {
+  return chain.reduceRight((inner, wrapper) => wrapInitializer(inner, wrapper), value);
+}
+
 export const JS_INITIALIZER_WRAPPERS: readonly (readonly string[])[] = [
   ['parenthesized_expression'],
 ];
@@ -274,13 +278,10 @@ export function wrappedCallableDeclarationQueries(
   for (const { value, predicate } of values) {
     // One initializer has one wrapper chain. Share the declaration pattern
     // across those alternatives while keeping each callee predicate separate.
-    const alternatives = chains.map((chain) => chain.reduceRight(wrapInitializer, value));
+    const alternatives = chains.map((chain) => wrapInitializerChain(value, chain));
     if (!predicate && chains === TS_INITIALIZER_WRAPPERS) {
       for (const inner of assertionChains('as_expression')) {
-        const asserted = wrapInitializer(
-          inner.reduceRight(wrapInitializer, value),
-          'as_expression',
-        );
+        const asserted = wrapInitializer(wrapInitializerChain(value, inner), 'as_expression');
         alternatives.push(asserted, wrapInitializer(asserted, 'parenthesized_expression'));
       }
     }

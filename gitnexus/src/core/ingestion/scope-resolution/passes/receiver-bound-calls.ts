@@ -2396,6 +2396,49 @@ function emitReceiverBoundCallsInPass(
       const receiverName = site.explicitReceiver.name;
       const memberName = site.name;
       const siteKey = `${parsed.filePath}:${site.atRange.startLine}:${site.atRange.startCol}`;
+      const handleDeclaredMember = (ref: TypeRef): boolean => {
+        const result = provider.resolveDeclaredReceiverMember?.(
+          ref,
+          memberName,
+          site,
+          scopes,
+          model,
+        );
+        if (result?.kind === 'dispatch') {
+          if (result.declaration) {
+            providerSelectedMember = true;
+            emitResolvedMember(result.declaration);
+          }
+          // Secondary dispatch must never become the selected source binding
+          // or supply the static return type to a downstream receiver.
+          if (
+            tryEmitEdge(
+              graph,
+              scopes,
+              nodeLookup,
+              site,
+              result.implementation,
+              'interface-dispatch',
+              seen,
+              receiverAccessConfidence(site.kind),
+              collapse,
+              calleeCapture,
+            )
+          )
+            emitted++;
+          handledSites.add(siteKey);
+          return true;
+        }
+        if (result?.kind !== 'resolved')
+          return suppressProviderResult(result, site, parsed.filePath);
+        if (!suppressSelectedInvocation(parsed.filePath, site, result.definition)) {
+          providerSelectedMember = true;
+          emitResolvedMember(result.definition);
+        }
+        handledSites.add(siteKey);
+        return true;
+      };
+
       // A compound receiver and a local bound to the same chain have the same
       // member, overload and interface-dispatch semantics (#1756, #2813, #2832).
       // Fan-out uses the folded receiver type and its primary edge's confidence.
@@ -3466,48 +3509,6 @@ function emitReceiverBoundCallsInPass(
         )
           return false;
         return handleDeclaredMember(returned);
-      }
-      function handleDeclaredMember(ref: TypeRef): boolean {
-        const result = provider.resolveDeclaredReceiverMember?.(
-          ref,
-          memberName,
-          site,
-          scopes,
-          model,
-        );
-        if (result?.kind === 'dispatch') {
-          if (result.declaration) {
-            providerSelectedMember = true;
-            emitResolvedMember(result.declaration);
-          }
-          // Secondary dispatch must never become the selected source binding
-          // or supply the static return type to a downstream receiver.
-          if (
-            tryEmitEdge(
-              graph,
-              scopes,
-              nodeLookup,
-              site,
-              result.implementation,
-              'interface-dispatch',
-              seen,
-              receiverAccessConfidence(site.kind),
-              collapse,
-              calleeCapture,
-            )
-          )
-            emitted++;
-          handledSites.add(siteKey);
-          return true;
-        }
-        if (result?.kind !== 'resolved')
-          return suppressProviderResult(result, site, parsed.filePath);
-        if (!suppressSelectedInvocation(parsed.filePath, site, result.definition)) {
-          providerSelectedMember = true;
-          emitResolvedMember(result.definition);
-        }
-        handledSites.add(siteKey);
-        return true;
       }
       if (typeRef && handleDeclaredMember(typeRef)) continue;
       // A union (`server: AsyncServer | SyncServer`) names no single class, so

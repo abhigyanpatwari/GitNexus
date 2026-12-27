@@ -63,8 +63,9 @@ interface NullableOwner {
   needsNormalization?: ScopeResolver['needsHeritageTypeNormalization'];
 }
 
+// A literal can contain an identifier-shaped suffix, as in 1e3, 1.e3 or 0xFF.
 const namedType =
-  /[$_\p{ID_Start}][$\p{ID_Continue}]*(?:\s*\.\s*[$_\p{ID_Start}][$\p{ID_Continue}]*)*/gu;
+  /(?<![$\p{ID_Continue}]|\d\.)[$_\p{ID_Start}][$\p{ID_Continue}]*(?:\s*\.\s*[$_\p{ID_Start}][$\p{ID_Continue}]*)*/gu;
 
 export function supportsNamedTypeOperands(type: string) {
   return compositeType.test(type);

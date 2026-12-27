@@ -1,9 +1,11 @@
+import { MAX_CHAIN_DEPTH } from '../../utils/call-analysis.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import {
   canonicalTypeScriptName,
   constAssertionOperand,
   numericLiteralValue,
   unwrapLiteral,
+  unwrappedType,
 } from './identifiers.js';
 
 const PRIMITIVE_RESULTS = new Set(['boolean', 'number', 'symbol', 'bigint', 'object']);
@@ -14,6 +16,7 @@ interface ValueFact {
   readonly result?: string;
   readonly instance?: string;
   readonly numeric?: number;
+  readonly captured?: number | 'number';
   readonly declaredAt?: number;
 }
 export interface TsIndexValueFacts {
@@ -58,18 +61,59 @@ function addDeclaration(
   out.set(name, out.has(name) ? undefined : fact);
 }
 
-function addLexicalValues(decl: SyntaxNode, out: Map<string, ValueFact | undefined>): void {
+export function* indexTypeParts(type: SyntaxNode) {
+  const pending = [type];
+  for (let part = pending.pop(); part; part = pending.pop()) {
+    if (part.type === 'union_type' || part.type === 'parenthesized_type')
+      pending.push(...part.namedChildren);
+    else if (!part.isExtra) yield part;
+  }
+}
+
+// A computed class field sees the initializer immediately. A function that
+// captures the same key can instead see its declared domain, including a
+// number alias. A union of distinct keys supplies no unique member.
+function numericKeyDomain(
+  initial: number,
+  annotation: SyntaxNode | null,
+  aliases: ReadonlyMap<string, SyntaxNode>,
+): number | 'number' | undefined {
+  if (!annotation) return initial;
+  let type = unwrappedType(annotation.lastNamedChild);
+  for (let depth = 0; type?.type === 'type_identifier' && depth < MAX_CHAIN_DEPTH; depth++)
+    type = unwrappedType(aliases.get(canonicalTypeScriptName(type.text)));
+  if (!type) return;
+  let broad = false;
+  let exact = true;
+  for (const part of indexTypeParts(type)) {
+    if (part.type === 'predefined_type' && part.text === 'number') broad = true;
+    else if (part.type === 'literal_type' && part.firstNamedChild?.type === 'number')
+      exact &&= numericLiteralValue(part.firstNamedChild.text) === initial;
+    else return;
+  }
+  if (broad) return 'number';
+  if (exact) return initial;
+}
+
+function addLexicalValues(
+  decl: SyntaxNode,
+  out: Map<string, ValueFact | undefined>,
+  aliases: ReadonlyMap<string, SyntaxNode>,
+): void {
   const immutable = decl.firstChild?.type === 'const';
   for (const item of decl.namedChildren) {
     const initializer = immutable ? item.childForFieldName('value') : null;
     const bare = unwrapLiteral(initializer);
     const literal = unwrapLiteral(constAssertionOperand(bare) ?? bare);
     const numeric = literal?.type === 'number' ? numericLiteralValue(literal.text) : undefined;
-    addDeclaration(out, item.childForFieldName('name'), {
-      value: constantValue(initializer),
-      declaredAt: item.startIndex,
-      numeric: typeof numeric === 'number' ? numeric : undefined,
-    });
+    const id = item.childForFieldName('name');
+    if (typeof numeric === 'number') {
+      addDeclaration(out, id, {
+        numeric,
+        declaredAt: item.startIndex,
+        captured: numericKeyDomain(numeric, item.childForFieldName('type'), aliases),
+      });
+    } else addDeclaration(out, id, { value: constantValue(initializer) });
   }
 }
 
@@ -78,6 +122,8 @@ function topLevelValues(root: SyntaxNode): Map<string, ValueFact | undefined> {
   const previous = moduleValues.get(root);
   if (previous) return previous;
   const out = new Map<string, ValueFact | undefined>();
+  const aliases = new Map<string, SyntaxNode>();
+  const lexical: SyntaxNode[] = [];
   for (const statement of root.namedChildren) {
     const decl = statement.childForFieldName('declaration') ?? statement;
     const id = decl.childForFieldName('name');
@@ -88,14 +134,22 @@ function topLevelValues(root: SyntaxNode): Map<string, ValueFact | undefined> {
       case 'function_declaration':
         addDeclaration(out, id, { value: 'object', result: functionResult(decl) });
         break;
+      case 'type_alias_declaration': {
+        const value = decl.childForFieldName('value');
+        if (id && value && !decl.childForFieldName('type_parameters'))
+          aliases.set(canonicalTypeScriptName(id.text), value);
+        break;
+      }
       case 'lexical_declaration':
-        addLexicalValues(decl, out);
+        lexical.push(decl);
         break;
       case 'function_signature':
       case 'ambient_declaration':
         addDeclaration(out, id ?? decl.lastNamedChild?.childForFieldName('name'));
     }
   }
+  // Type aliases can follow the variable that uses them.
+  for (const decl of lexical) addLexicalValues(decl, out, aliases);
   moduleValues.set(root, out);
   return out;
 }
@@ -232,7 +286,7 @@ export function tsDeclaredIndexValue(
   const { name, invoked, constructed } = access;
   const fact = moduleValue(subscript, name, facts);
   if (fact?.numeric !== undefined && !invoked && !constructed)
-    return numericKey(String(fact.numeric));
+    return typeof fact.captured === 'number' ? numericKey(String(fact.captured)) : fact.captured;
   if (constructed) return fact?.instance;
   if (invoked) return fact?.result;
   return fact?.value;

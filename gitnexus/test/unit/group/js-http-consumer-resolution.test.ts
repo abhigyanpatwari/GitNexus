@@ -832,6 +832,133 @@ axios.get(shadow + '/private');`,
     ]);
   });
 
+  it('distinguishes a required CommonJS object from named exports and an ES default', async () => {
+    const files = {
+      'lib.cjs': "const BASE_URL = '/api', SECRET = '/private'; module.exports = { BASE_URL };",
+      'object.cjs': `const root = '/object', BASE_URL = '/decoy', fallback = '/property';
+module.exports = { version: 1, BASE_URL: root, default: fallback };`,
+      'direct.cjs': "const root = '/field'; exports.BASE_URL = root;",
+      'barrel.mjs': "export { default as forwarded } from './object.cjs';",
+      'esm.mjs': "export const BASE_URL = '/named'; export default { BASE_URL: '/esm' };",
+      'entry.cjs': `const paths = require('./lib.cjs');
+const table = require('./object.cjs');
+const direct = require('./direct.cjs');
+const esm = require('./esm.mjs');
+const users = paths.BASE_URL + '/users';
+axios.get(users);
+axios.get(table.BASE_URL);
+axios.get(table.default);
+axios.get(direct.BASE_URL);
+axios.get(esm.BASE_URL);
+axios.get(esm.default.BASE_URL);
+axios.get(paths.SECRET);
+axios.get(table + '/wrong');`,
+      'entry.mjs': `import paths, * as ns from './object.cjs';
+import bare from './default.cjs';
+import { forwarded } from './barrel.mjs';
+axios.get(paths.BASE_URL);
+axios.get(paths.default);
+axios.get(ns.default.BASE_URL + '/namespace');
+axios.get(forwarded.BASE_URL + '/forwarded');
+axios.get(ns.BASE_URL + '/hidden');
+axios.get(bare);`,
+      'default.cjs': "const fallback='/ignored'; module.exports = {default: fallback};",
+    };
+    expect(consumers(await scanRepo(files, 'entry.cjs')).map(({ path }) => path)).toEqual([
+      '/api/users',
+      '/object',
+      '/property',
+      '/field',
+      '/named',
+      '/esm',
+    ]);
+    expect(consumers(await scanRepo(files, 'entry.mjs')).map(({ path }) => path)).toEqual([
+      '/object',
+      '/property',
+      '/object/namespace',
+      '/object/forwarded',
+    ]);
+  });
+
+  it('declines changed, escaped or shadowed CommonJS path objects', async () => {
+    const files = {
+      'removed.cjs': "const BASE_URL='/old'; module.exports={ BASE_URL }; module.exports={};",
+      'changed.cjs':
+        "const BASE_URL='/old'; module.exports={ BASE_URL }; module.exports.BASE_URL='/now';",
+      'leaked.cjs':
+        "const BASE_URL='/possible'; module.exports={ BASE_URL }; mutate(module.exports);",
+      'mutated.cjs': "const BASE_URL='/known'; module.exports={ BASE_URL };",
+      'shadow.cjs': "const BASE_URL='/not-this'; module.exports={ BASE_URL };",
+      'entry.cjs': `const removed = require('./removed.cjs');
+const changed = require('./changed.cjs');
+const leaked = require('./leaked.cjs');
+const mutated = require('./mutated.cjs');
+const second = require('./mutated.cjs');
+const safe = require('./safe.cjs');
+const paths = require('./shadow.cjs');
+mutated.BASE_URL = '/new';
+axios.get(removed.BASE_URL);
+axios.get(changed.BASE_URL);
+axios.get(leaked.BASE_URL);
+axios.get(mutated.BASE_URL);
+axios.get(second.BASE_URL);
+axios.get(safe.BASE_URL);
+function read(paths) { axios.get(paths.BASE_URL) }
+const classes = require('./shadow-classes.cjs');
+function nested() {class classes {static BASE_URL='/updated';} axios.get(classes.BASE_URL)}
+var alias=require('./shadow-var.cjs'); var alias={}; axios.get(alias.BASE_URL)`,
+      'safe.cjs': "const BASE_URL='/safe'; module.exports={ BASE_URL };",
+      'shadow-classes.cjs': "const BASE_URL='/stale'; module.exports = {BASE_URL};",
+      'shadow-var.cjs': "const BASE_URL='/stale'; module.exports = {BASE_URL};",
+      'entry.mjs': `import paths from './mutated.cjs';
+import shadow from './shadow.cjs';
+import safe from './safe.cjs';
+paths.BASE_URL = '/new';
+axios.get(paths.BASE_URL);
+function read(shadow) { axios.get(shadow.BASE_URL); }
+axios.get(safe.BASE_URL);`,
+    };
+    expect(consumers(await scanRepo(files, 'entry.cjs')).map(({ path }) => path)).toEqual([
+      '/safe',
+    ]);
+    expect(consumers(await scanRepo(files, 'entry.mjs')).map(({ path }) => path)).toEqual([
+      '/safe',
+    ]);
+  });
+
+  it('honors Node module.exports interop without exposing a quoted alias as a loader', async () => {
+    const files = {
+      'lib.mjs': `export const BASE_URL = '/named';
+const value = { BASE_URL: '/object' };
+const marker = { BASE_URL: '/marker' };
+export { value as 'module.exports', marker as '*require*' };`,
+      'forward.mjs':
+        "export { \"module.exports\" as 'module.exports', BASE_URL } from './lib.mjs';",
+      'barrel.mjs': "export * from './forward.mjs';",
+      'ns.mjs': "export * as 'module.exports' from './lib.mjs'; export const BASE_URL = '/decoy';",
+      'entry.cjs': `const direct = require('./lib.mjs');
+const star = require('./barrel.mjs');
+const indirect = require('./ns.mjs');
+axios.get(direct.BASE_URL);
+axios.get(star.BASE_URL + '/via-star');
+axios.get(indirect.BASE_URL);`,
+      'entry.mjs': `import { BASE_URL, 'module.exports' as value, '*require*' as marker } from './lib.mjs';
+axios.get(BASE_URL);
+axios.get(value.BASE_URL + '/direct');
+axios.get(marker.BASE_URL);`,
+    };
+    expect(consumers(await scanRepo(files, 'entry.cjs')).map(({ path }) => path)).toEqual([
+      '/object',
+      '/object/via-star',
+      '/named',
+    ]);
+    expect(consumers(await scanRepo(files, 'entry.mjs')).map(({ path }) => path)).toEqual([
+      '/named',
+      '/object/direct',
+      '/marker',
+    ]);
+  });
+
   it('limits Node named imports to the visible object prefix and preserves parameter initializers', async () => {
     const base = "const BASE_URL = '/private'; ";
     const detections = await scanRepo(

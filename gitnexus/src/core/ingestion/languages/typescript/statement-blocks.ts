@@ -3,6 +3,7 @@ import { afterTrivia, canonicalTypeScriptName, keywordNames } from './identifier
 import type { Change } from './syntax-recovery.js';
 
 interface BlockChange extends Change {
+  kind: 'label' | 'arrow';
   open: number;
   close: number;
   following: number;
@@ -63,10 +64,63 @@ function startsBlockStatement(source: string, open: number) {
   );
 }
 
+function arrowStatement(block: SyntaxNode) {
+  const arrow = block.parent;
+  if (arrow?.type !== 'arrow_function' || arrow.endIndex !== block.endIndex) return;
+  const statement = arrow.closest([
+    'lexical_declaration',
+    'variable_declaration',
+    'expression_statement',
+    'return_statement',
+    'throw_statement',
+    'export_statement',
+  ]);
+  // ASI cannot supply the separators in a for header.
+  if (
+    statement?.parent?.type === 'for_statement' &&
+    statement.parent.childForFieldName('body')?.id !== statement.id
+  )
+    return;
+  return statement;
+}
+
+// An unparenthesized arrow with a block body cannot be a callee or a
+// subscript receiver. A line terminator allows ASI before the next expression.
+function arrowBlockChanges(root: SyntaxNode, source: string): BlockChange[] {
+  const changes: BlockChange[] = [];
+  if (!source.includes('=>')) return changes;
+  for (const match of source.matchAll(/\}(?=\s*[([`/])/gu)) {
+    const close = match.index + 1;
+    const following = afterTrivia(root, source, close);
+    if (
+      !'([`'.includes(source[following]) ||
+      !/[\r\n\u2028\u2029]/u.test(source.slice(close, following))
+    )
+      continue;
+    const block = root.descendantForIndex(close - 1, close).parent;
+    if (block?.type !== 'statement_block' || block.hasError) continue;
+    const access = block.parent?.parent;
+    if (access?.type !== 'call_expression' && access?.type !== 'subscript_expression') continue;
+    const statement = arrowStatement(block);
+    if (!statement) continue;
+    changes.push({
+      kind: 'arrow',
+      at: close,
+      end: close,
+      token: ';',
+      open: block.startIndex,
+      close,
+      following,
+      statementEnd: statement.endIndex,
+    });
+  }
+  return changes;
+}
+
 // ECMA-262 §14.5 excludes a leading { from ExpressionStatement. Both grammars
 // can consume the next statement as a subscript, call or operator on an object.
 export function blockChanges(root: SyntaxNode, source: string): BlockChange[] {
-  const changes: BlockChange[] = [];
+  const changes = arrowBlockChanges(root, source);
   if (!source.includes(':')) return changes;
   const label = /\s*(?:[\\/]|[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*\s*[:\\/])/uy;
   for (let open = source.indexOf('{'); open !== -1; open = source.indexOf('{', open + 1)) {
@@ -80,6 +134,7 @@ export function blockChanges(root: SyntaxNode, source: string): BlockChange[] {
     const close = match.object.endIndex;
     const following = close < match.statementEnd ? afterTrivia(root, source, close) : close;
     changes.push({
+      kind: 'label',
       at,
       end: at,
       token: ';',
@@ -93,12 +148,16 @@ export function blockChanges(root: SyntaxNode, source: string): BlockChange[] {
 }
 
 export function validBlockChanges(root: SyntaxNode, changes: readonly BlockChange[]): boolean {
-  return changes.every(({ open, close, at, following, statementEnd }) => {
+  return changes.every(({ kind, open, close, at, following, statementEnd }) => {
     const block = root.descendantForIndex(open, open + 1).parent;
     if (block?.type !== 'statement_block' || block.endIndex !== close) return false;
-    const value = root.descendantForIndex(at - 1, at).closest('expression_statement');
-    if (value?.endIndex !== at || value.parent?.type !== 'labeled_statement') return false;
-    if (following >= statementEnd) return true;
+    if (kind === 'arrow') {
+      if (arrowStatement(block)?.endIndex !== close) return false;
+    } else {
+      const value = root.descendantForIndex(at - 1, at).closest('expression_statement');
+      if (value?.endIndex !== at || value.parent?.type !== 'labeled_statement') return false;
+    }
+    if (following >= statementEnd) return kind === 'label';
     const next = root
       .descendantForIndex(following, following + 1)
       .closest(['expression_statement', 'empty_statement']);

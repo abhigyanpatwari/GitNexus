@@ -16,6 +16,7 @@ import {
   claimedClassValue,
   findClassBindingInScope,
   lookupNameClaim,
+  moduleScopeIdOf,
 } from '../../scope-resolution/scope/walkers.js';
 import {
   type NamespaceMember,
@@ -37,7 +38,11 @@ import {
   isArrayElementIndex,
   isValueIdentifier,
 } from './identifiers.js';
-import { classMemberBindings, projectAugmentsArray } from './global-declarations.js';
+import {
+  classMemberBindings,
+  globalArrayMembers,
+  projectAugmentsArray,
+} from './global-declarations.js';
 import { declaredClassKey } from './index-values.js';
 import { newExprConstructorName, normalizeDestructureParamType } from './param-destructuring.js';
 import { enumArgument } from './enum-arguments.js';
@@ -944,6 +949,33 @@ function inheritedClassIndex(
   );
 }
 
+// Array<T> describes instances. Augmentations of ArrayConstructor can
+// supply exact inherited static properties before a derived index signature.
+function arrayConstructorIndex(
+  signature: DeclaredSignature,
+  token: string | undefined,
+  indexes: ScopeResolutionIndexes,
+) {
+  if (!token || !/^[ph]:/u.test(token) || classProperty(signature, token, true)) return signature;
+  const module = moduleScopeIdOf(signature.scope, indexes);
+  if (!module) return;
+  const signatures = signaturesByTree.get(indexes.scopeTree);
+  let selected: DeclaredSignature | undefined;
+  for (const def of globalArrayMembers(module, 'ArrayConstructor', indexes)) {
+    const base = signatures?.byId.get(def.nodeId);
+    if (!base || base.base || base.def.typeParameters?.length) return;
+    const property = classProperty(base, token, false);
+    if (!property || property === true) continue;
+    if (selected && selected.def.nodeId !== def.nodeId) return;
+    selected = {
+      def,
+      scope: base.scope,
+      staticIndex: { properties: { [token]: property.value ?? null } },
+    };
+  }
+  return selected ?? signature;
+}
+
 function classIndexAt(
   signature: DeclaredSignature | undefined,
   token: string | undefined,
@@ -954,6 +986,8 @@ function classIndexAt(
   if (!signature?.base) return signature;
   if (signature.base.startsWith('Array<')) {
     const base = signatureBase(signature, indexes);
+    if (staticSide && typeof base !== 'string')
+      return arrayConstructorIndex(signature, token, indexes);
     if (base === undefined) return signature;
     if (base === null) return explicitClassProperties(signature);
     signature = withoutArrayIndex(signature);

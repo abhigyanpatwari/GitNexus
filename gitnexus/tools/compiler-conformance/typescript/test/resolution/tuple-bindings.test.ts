@@ -12,6 +12,161 @@ import { indexAccessRoute } from '../../../../../dist/core/ingestion/scope-resol
 import { decodeReceiverChain } from '../../../../../dist/core/ingestion/utils/receiver-chain-codec.js';
 import { loadParseCache, saveParseCache } from '../../../../../dist/storage/parse-cache.js';
 import { compareProject } from '../../check.mjs';
+import { compilerReport } from '../../compiler-report.mjs';
+
+it('keeps the static numeric index when only Array instances are augmented', async () => {
+  await assertCachedCalls(
+    {
+      'rows.ts': `export class Item { save(): number { return 1 } }
+export class RecordValue { save(): string { return 'record' } }
+declare global { interface Array<T> { tag: T } }
+class Rows extends Array<Item> {
+  0!: Item;
+  static [n: number]: RecordValue;
+}
+export function staticRecord() { return Rows[1].save() }
+export function instanceOnly(rows: Rows) { return rows[0].save() }`,
+    },
+    [
+      'Function:rows.ts:instanceOnly -> Method:rows.ts:Item.save#0',
+      'Function:rows.ts:staticRecord -> Method:rows.ts:RecordValue.save#0',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        assert.deepEqual(
+          compilerReport(repoPath).CALLS.sites.map(({ target }) => target),
+          ['rows.ts#2:27', 'rows.ts#1:20'],
+        );
+    },
+  );
+});
+
+for (const augmentation of ['', 'interface Array<T> { tag: T }']) {
+  it(
+    'selects inherited static fields on ArrayConstructor with ' +
+      (augmentation || 'no instance changes'),
+    async () => {
+      await assertCachedCalls(
+        {
+          'statics.ts': `export class Entry { save() { return 0 } }
+class First extends Entry { save() { return 1 } }
+declare global { ${augmentation} interface ArrayConstructor { 0: First; special: First } }
+class Rows extends Array<Entry> { static [n: number]: Entry }
+export function inherited() { return Rows[0].save() }
+export function other() { return Rows[1].save() }
+export function named() { return Rows['special'].save() }`,
+        },
+        [
+          'Function:statics.ts:inherited -> Method:statics.ts:First.save#0',
+          'Function:statics.ts:other -> Method:statics.ts:Entry.save#0',
+          'Function:statics.ts:named -> Method:statics.ts:First.save#0',
+        ],
+        ({ repoPath, usedWorkerPool }) => {
+          if (usedWorkerPool)
+            assert.deepEqual(
+              compilerReport(repoPath).CALLS.sites.map(({ target }) => target),
+              ['statics.ts#2:28', 'statics.ts#1:21', 'statics.ts#2:28'],
+            );
+        },
+      );
+    },
+  );
+}
+
+it('uses a declared literal or number alias before the initializer', async () => {
+  await assertCachedCalls(
+    {
+      'slots.ts': `class Entry { save() { return 0 } }
+class First extends Entry { save() { return 1 } }
+class Table { static [slot: number]: Entry; static 0: First }
+const exact: Choice = 0;
+const wide: Wide = (0 as const);
+const inclusive: 0 | number = 0;
+type Choice = One;
+type One = (0);
+type Wide = number;
+export function readOne() { return Table[exact].save() }
+export function readWide() { return Table[wide].save() }
+export function readBroad() { return Table[inclusive].save() }
+export function local() { const key: 0 | 1 = 0; return Table[key].save() }`,
+    },
+    [
+      'Function:slots.ts:readOne -> Method:slots.ts:First.save#0',
+      'Function:slots.ts:readWide -> Method:slots.ts:Entry.save#0',
+      'Function:slots.ts:readBroad -> Method:slots.ts:Entry.save#0',
+      'Function:slots.ts:local -> Method:slots.ts:First.save#0',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        assert.deepEqual(
+          compilerReport(repoPath).CALLS.sites.map(({ target }) => target),
+          ['slots.ts#2:28', 'slots.ts#1:14', 'slots.ts#1:14', 'slots.ts#2:28'],
+        );
+    },
+  );
+});
+
+it('uses the initializer at a computed class key before a captured read can widen it', async () => {
+  await assertCachedCalls(
+    {
+      'decl.ts': `class Entry { save() { return 0 } }
+class First extends Entry { save() { return 1 } }
+type One = 0;
+const named: One = 0;
+const chosen: 0 | 1 = 0;
+class Exact { static [n:number]: Entry; static [named]: First }
+class Table { static [n:number]: Entry; static [chosen]: First }
+export function readOne() { return Exact[0].save() }
+export function readOther() { return Exact[1].save() }
+export function readChoice() { return Table[0].save() }
+export function readSecond() { return Table[1].save() }`,
+    },
+    [
+      'Function:decl.ts:readOne -> Method:decl.ts:First.save#0',
+      'Function:decl.ts:readOther -> Method:decl.ts:Entry.save#0',
+      'Function:decl.ts:readChoice -> Method:decl.ts:First.save#0',
+      'Function:decl.ts:readSecond -> Method:decl.ts:Entry.save#0',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        assert.deepEqual(
+          compilerReport(repoPath).CALLS.sites.map(({ target }) => target),
+          ['decl.ts#2:28', 'decl.ts#1:14', 'decl.ts#2:28', 'decl.ts#1:14'],
+        );
+    },
+  );
+});
+
+it('selects the declared numeric domain before a narrower initializer', async () => {
+  await assertCachedCalls(
+    {
+      'keys.ts': `class Entry { save() { return 0 } }
+class First extends Entry { save() { return 1 } }
+class Table { static [slot: number]: Entry; static 0: First }
+const slot: number = (0 as const);
+const scalar: number = 0;
+const exact: 0 = (0 as const);
+const inferred = (0 as const);
+export function byNumber() { return Table[slot].save() }
+export function byScalar() { return Table[scalar].save() }
+export function byLiteral() { return Table[exact].save() }
+export function byInferred() { return Table[inferred].save() }`,
+    },
+    [
+      'Function:keys.ts:byNumber -> Method:keys.ts:Entry.save#0',
+      'Function:keys.ts:byScalar -> Method:keys.ts:Entry.save#0',
+      'Function:keys.ts:byLiteral -> Method:keys.ts:First.save#0',
+      'Function:keys.ts:byInferred -> Method:keys.ts:First.save#0',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        assert.deepEqual(
+          compilerReport(repoPath).CALLS.sites.map(({ target }) => target),
+          ['keys.ts#1:14', 'keys.ts#1:14', 'keys.ts#2:28', 'keys.ts#2:28'],
+        );
+    },
+  );
+});
 
 for (const [project, files, title] of [
   [

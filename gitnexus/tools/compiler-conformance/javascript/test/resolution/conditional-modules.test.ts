@@ -1039,14 +1039,12 @@ export function refused() { draw(); }
 it('uses root exports across a package boundary only through an explicit link', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-root-link-'));
   const nested = path.join(root, 'nested');
+  const manifest = { name: '@demo/host', type: 'module' };
   try {
     const source = "import { draw } from '@demo/host'; export function render() { return draw(); }";
     writeFixtureRepo(root, {
-      'package.json': JSON.stringify({
-        name: '@demo/host',
-        type: 'module',
-        exports: './actual.js',
-      }),
+      'package.json': JSON.stringify(manifest),
+      'index.js': 'export function draw() { return 2; }',
       'actual.js': 'export function draw() { return 1; }',
       'app.mjs': source,
       'nested/package.json': '{}',
@@ -1055,23 +1053,29 @@ it('uses root exports across a package boundary only through an explicit link', 
         "const { draw } = require('@demo/host'); function render() { return draw(); }",
     });
     const settings = async () => Array.from((await readJsResolutionInputs(root)).settings);
-    const check = async (callers: string[]) => {
+    const check = async (callers: string[], target = 'actual.js') => {
       const { graph } = await runPipelineFromRepo(root, () => {});
       assert.deepEqual(
         Array.from(graph.iterRelationshipsByType('IMPORTS'), (edge) => [
           edge.sourceId,
           edge.targetId,
         ]).sort(),
-        callers.map((from) => ['File:' + from, 'File:actual.js']),
+        callers.map((from) => ['File:' + from, 'File:' + target]),
       );
       assert.deepEqual(
         Array.from(graph.iterRelationshipsByType('CALLS'), (edge) => [
           edge.sourceId,
           edge.targetId,
         ]).sort(),
-        callers.map((from) => ['Function:' + from + ':render', 'Function:actual.js:draw']),
+        callers.map((from) => ['Function:' + from + ':render', 'Function:' + target + ':draw']),
       );
     };
+    const missing = ['ERR_MODULE_NOT_FOUND', 'MODULE_NOT_FOUND'];
+    assert.deepEqual(nodeTargets(root, ['@demo/host']), [missing]);
+    assert.deepEqual(nodeTargets(nested, ['@demo/host']), [missing]);
+    await check([]);
+    const file = path.join(root, 'package.json');
+    await writeFile(file, JSON.stringify({ ...manifest, exports: './actual.js' }));
     assert.deepEqual(nodeTargets(root, ['@demo/host']), [['actual.js', 'actual.js']]);
     assert.deepEqual(nodeTargets(nested, ['@demo/host']), [
       ['ERR_MODULE_NOT_FOUND', 'MODULE_NOT_FOUND'],
@@ -1083,7 +1087,11 @@ it('uses root exports across a package boundary only through an explicit link', 
     await symlink(root, path.join(scope, 'host'), 'junction');
     assert.deepEqual(nodeTargets(nested, ['@demo/host']), [['../actual.js', '../actual.js']]);
     assert.notDeepEqual(await settings(), before);
-    await check(['app.mjs', 'nested/app.cjs', 'nested/app.mjs']);
+    const callers = ['app.mjs', 'nested/app.cjs', 'nested/app.mjs'];
+    await check(callers);
+    await writeFile(file, JSON.stringify({ ...manifest, main: './index.js' }));
+    assert.deepEqual(nodeTargets(nested, ['@demo/host']), [['../index.js', '../index.js']]);
+    await check(callers, 'index.js');
   } finally {
     await rm(root, { recursive: true, force: true });
   }

@@ -562,7 +562,13 @@ function captureNestedLiterals<Scope>(
     const raw = field?.childForFieldName('value');
     if (raw && callableKinds.has(raw.type)) {
       // A declared type can expose a different signature from the initializer.
-      if (call.childForFieldName('type_arguments') && unannotatedLiteral(root))
+      const declaration = unannotatedLiteral(root);
+      if (!declaration) return;
+      // A block-local function is published under its enclosing callable.
+      if (
+        call.childForFieldName('type_arguments') ||
+        declaration.parent?.parent?.type === 'statement_block'
+      )
         pending.push({ root, call, inner: root });
     } else if (literalCallable(field)?.type === 'method_definition') {
       pending.push({ root, call, inner: root });

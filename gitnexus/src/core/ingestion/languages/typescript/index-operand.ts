@@ -25,6 +25,7 @@ import {
   unwrapLiteral,
 } from './identifiers.js';
 import {
+  indexTypeParts,
   outerTsIndexParameter,
   tsDeclaredIndexValue,
   type TsIndexValueFacts,
@@ -254,15 +255,6 @@ function indexInitializer(value: SyntaxNode | null) {
     if (asserted) exact = true;
     else if (node.type !== 'satisfies_expression') return { node, exact };
     node = unwrapLiteral(asserted ?? node.firstNamedChild);
-  }
-}
-
-function* indexTypeParts(type: SyntaxNode) {
-  const pending = [type];
-  for (let part = pending.pop(); part; part = pending.pop()) {
-    if (part.type === 'union_type' || part.type === 'parenthesized_type')
-      pending.push(...part.namedChildren);
-    else if (!part.isExtra) yield part;
   }
 }
 
