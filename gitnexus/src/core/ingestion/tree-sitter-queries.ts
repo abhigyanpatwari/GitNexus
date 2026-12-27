@@ -23,6 +23,7 @@ import { browserRequestQuery } from './languages/typescript/browser-request.js';
 import { callableFieldQuery } from './languages/typescript/callable-fields.js';
 import {
   boundCallableQuery,
+  declaredCallableQuery,
   unboundCallableQuery,
 } from './languages/typescript/unbound-callables.js';
 import {
@@ -105,12 +106,7 @@ ${anonymousDefaultClassQuery}
     (property_signature
       name: (property_identifier) @name) @definition.property))
 
-; Keep the callable anchor so the provider can qualify namespace members.
-(function_declaration
-  name: (identifier) @name) @definition.function @callable
-
-(generator_function_declaration
-  name: (identifier) @name) @definition.function @callable
+${declaredCallableQuery}
 
 ; TypeScript overload signatures (function_signature is a separate node type from function_declaration)
 (function_signature
@@ -630,11 +626,7 @@ ${anonymousDefaultClassQuery}
 (class
   name: (identifier) @name) @definition.class
 
-(function_declaration
-  name: (identifier) @name) @definition.function
-
-(generator_function_declaration
-  name: (identifier) @name) @definition.function
+${declaredCallableQuery}
 
 (method_definition name: ${graphMethodKeyQuery}) @definition.method
 

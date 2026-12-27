@@ -1097,6 +1097,118 @@ it('uses root exports across a package boundary only through an explicit link', 
   }
 });
 
+async function assertModuleCalls(root: string, selected: [string, string][]) {
+  const { graph } = await runPipelineFromRepo(root, () => {});
+  const edges = (kind: 'IMPORTS' | 'CALLS') =>
+    Array.from(graph.iterRelationshipsByType(kind), (edge) => [
+      edge.sourceId,
+      edge.targetId,
+    ]).sort();
+  assert.deepEqual(
+    edges('IMPORTS'),
+    selected.map(([from, to]) => ['File:' + from, 'File:' + to]).sort(),
+  );
+  assert.deepEqual(
+    edges('CALLS'),
+    selected
+      .map(([from, to]) => ['Function:' + from + ':render', 'Function:' + to + ':draw'])
+      .sort(),
+  );
+}
+
+it('decodes only native ESM subpaths inside a package without exports', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-package-subpaths-'));
+  try {
+    const dir = 'packages/paint%20/';
+    const draw = 'export function draw() {}';
+    const files: Record<string, string> = {
+      'package.json': JSON.stringify({ workspaces: ['packages/*'] }),
+      [dir + 'package.json']: JSON.stringify({
+        name: '@example/paint',
+        type: 'module',
+        main: './brush.js',
+      }),
+      [dir + 'two words.js']: draw,
+      [dir + 'two%20words.js']: draw,
+      [dir + 'two%2520words.js']: draw,
+      [dir + 'brush.js']: draw,
+      [dir + 'color#name.js']: draw,
+      [dir + 'bad%.js']: draw,
+      [dir + 'dir%2Fbrush.js']: draw,
+      [dir + 'dir/brush.js']: draw,
+      [dir + 'dir.js']: draw,
+      [dir + 'dir/index.js']: draw,
+    };
+    const tails = [
+      'two%20words.js',
+      'two%2520words.js',
+      'two%20words.js#theme',
+      'brush.js?v=1',
+      'brush.js#sample',
+      'color%23name.js',
+      'bad%.js',
+      'dir%2Fbrush.js',
+      'dir/%2e%2E/brush.js',
+      'brush.js#%2F',
+      'brush',
+      'dir//../brush.js',
+      'brush.js/.',
+      '',
+      'dir/',
+      'dir//',
+      'dir/.',
+      'dir/..',
+      'br\tush.js',
+      'brush.js ',
+      'br%09ush.js',
+      'brush.js?dir=/',
+    ];
+    const specifiers = tails.map((tail) => '@example/paint/' + tail);
+    for (const [i, name] of specifiers.entries()) {
+      files['entry' + i + '.mjs'] =
+        `import {draw} from '${name}'; export function render(){draw()}`;
+      files['entry' + i + '.cjs'] = `const {draw}=require('${name}'); function render(){draw()}`;
+    }
+    writeFixtureRepo(root, files);
+    const targets = withWorkspacePackages(root, (linked: string) =>
+      nodeTargets(linked, specifiers),
+    );
+    assert.deepEqual(targets, [
+      [dir + 'two words.js', dir + 'two%20words.js'],
+      [dir + 'two%20words.js', dir + 'two%2520words.js'],
+      [dir + 'two words.js', 'MODULE_NOT_FOUND'],
+      [dir + 'brush.js', 'MODULE_NOT_FOUND'],
+      [dir + 'brush.js', 'MODULE_NOT_FOUND'],
+      [dir + 'color#name.js', 'MODULE_NOT_FOUND'],
+      [null, dir + 'bad%.js'],
+      ['ERR_INVALID_MODULE_SPECIFIER', dir + 'dir%2Fbrush.js'],
+      [dir + 'brush.js', 'MODULE_NOT_FOUND'],
+      [dir + 'brush.js', 'MODULE_NOT_FOUND'],
+      [null, dir + 'brush.js'],
+      [dir + 'dir/brush.js', dir + 'brush.js'],
+      [null, 'MODULE_NOT_FOUND'],
+      [null, dir + 'brush.js'],
+      [null, dir + 'dir/index.js'],
+      [null, dir + 'dir/index.js'],
+      [null, dir + 'dir/index.js'],
+      [null, dir + 'brush.js'],
+      [dir + 'brush.js', 'MODULE_NOT_FOUND'],
+      [dir + 'brush.js', 'MODULE_NOT_FOUND'],
+      [null, 'MODULE_NOT_FOUND'],
+      [dir + 'brush.js', 'MODULE_NOT_FOUND'],
+    ]);
+    const selected: [string, string][] = [];
+    for (const [i, [esm, common]] of targets.entries()) {
+      if (esm && esm !== 'ERR_INVALID_MODULE_SPECIFIER') selected.push(['entry' + i + '.mjs', esm]);
+      if (common !== 'MODULE_NOT_FOUND') selected.push(['entry' + i + '.cjs', common]);
+    }
+    assert.equal(selected.length, 23);
+    await assertModuleCalls(root, selected);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 it('keeps Node package URLs distinct from direct require paths', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-package-urls-'));
   try {
@@ -1190,22 +1302,7 @@ it('keeps Node package URLs distinct from direct require paths', async () => {
       if (common !== 'MODULE_NOT_FOUND') selected.push(['entry-' + i + '.cjs', common]);
     }
     assert.equal(selected.length, 23);
-    const { graph } = await runPipelineFromRepo(root, () => {});
-    const edges = (kind: 'IMPORTS' | 'CALLS') =>
-      Array.from(graph.iterRelationshipsByType(kind), (edge) => [
-        edge.sourceId,
-        edge.targetId,
-      ]).sort();
-    assert.deepEqual(
-      edges('IMPORTS'),
-      selected.map(([from, to]) => ['File:' + from, 'File:' + to]).sort(),
-    );
-    assert.deepEqual(
-      edges('CALLS'),
-      selected
-        .map(([from, to]) => ['Function:' + from + ':render', 'Function:' + to + ':draw'])
-        .sort(),
-    );
+    await assertModuleCalls(root, selected);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

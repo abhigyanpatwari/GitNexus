@@ -1,6 +1,8 @@
 /** Lexical names and statically named loaders shared by TS, JS, and Vue scripts. */
 import {
+  getLanguageFromFilename,
   makeScopeId,
+  SupportedLanguages,
   type Capture,
   type CaptureMatch,
   type NameClaim,
@@ -19,7 +21,13 @@ import {
 import { indexNamedTree, type NamedTree } from '../../utils/named-tree.js';
 import type { ReceiverFacts } from './awaited.js';
 import type { ReturnedCallables } from './returned-callables.js';
-import { isDirectEval, scriptScopeCapture } from './script-scope.js';
+import {
+  blockFunctionAssignment,
+  isDirectEval,
+  isSloppyScript,
+  scriptScopeCapture,
+  strictBody,
+} from './script-scope.js';
 import { cjsExportedName, isCommonJsModule, isExportsObject } from './cjs-export-assignment.js';
 import {
   type ArgumentPaths,
@@ -75,6 +83,7 @@ import {
   typedParameterElements,
 } from './param-destructuring.js';
 import { factoryResultUse, returnAfterConst, singleReturnExpression } from './default-factory.js';
+import { conditionalFunctionBlock } from './unbound-callables.js';
 import { parseTypeParameterList } from '../../utils/type-parameters.js';
 import {
   acceptsArgumentEvidence,
@@ -91,6 +100,7 @@ import {
 } from './argument-evidence.js';
 import {
   escapesLiteral,
+  literalCondition,
   immediateLiteralMember,
   literalBindings,
   localCallableAliases,
@@ -279,6 +289,78 @@ function functionOwner(scope: LexicalScope): LexicalScope {
     current = current.parent;
   return current;
 }
+
+/** Sloppy scripts can assign a second binding outside the declaration's block.
+ * A plain catch parameter permits a var of the same name. Destructuring does not. */
+function blockFunctionOwner(block: LexicalScope, name: string) {
+  let owner = block.parent;
+  while (owner?.kind === 'Block') {
+    const simpleCatch =
+      owner.node?.type === 'catch_clause' &&
+      owner.node.childForFieldName('parameter')?.type === 'identifier';
+    if (!simpleCatch && owner.names.has(name)) return;
+    owner = owner.parent;
+  }
+  if (owner?.kind !== 'Function' && owner?.kind !== 'Module') return;
+  for (let scope: LexicalScope | undefined = owner; scope; scope = scope.parent) {
+    if (scope.kind === 'Class') return;
+    if (scope.kind === 'Function' && strictBody(scope.node?.childForFieldName('body') ?? null))
+      return;
+  }
+  return owner;
+}
+
+function blockFunctionCanExecute(block: LexicalScope) {
+  const parent = block.node?.parent;
+  const alternate = parent?.type === 'else_clause';
+  const test = alternate ? parent.parent : parent;
+  if (test?.type !== 'if_statement') return true;
+  const condition = unwrapWriteTarget(test.childForFieldName('condition'), false);
+  const known = condition ? literalCondition(condition) : undefined;
+  return known === undefined || Boolean(known) !== alternate;
+}
+
+function recordBlockFunctions(
+  declarations: readonly LocatedNode[] | undefined,
+  root: SyntaxNode,
+  text: string,
+  file: string,
+) {
+  if (
+    !declarations ||
+    getLanguageFromFilename(file) !== SupportedLanguages.JavaScript ||
+    !isSloppyScript(root, text, file)
+  )
+    return;
+  for (const { node, scope } of declarations) {
+    const identifier = node.childForFieldName('name');
+    if (!identifier) continue;
+    const name = canonicalTypeScriptName(identifier.text);
+    const owner = blockFunctionOwner(scope, name);
+    if (!owner) continue;
+    const declared = owner.names.has(name);
+    if (
+      declared &&
+      !owner.claims.some(
+        (claim) =>
+          claim.hoisted && !claim.isParameter && canonicalTypeScriptName(claim.name) === name,
+      )
+    )
+      continue;
+    // A new variable shadows outer bindings from entry. An existing function
+    // retains its original value until control can reach the block declaration.
+    if (declared && !blockFunctionCanExecute(scope)) continue;
+    owner.names.add(name);
+    owner.claims.push({
+      name,
+      range: rangeOf(node),
+      kind: 'blocked',
+      purpose: 'value',
+      ...(declared ? { availableFrom: blockFunctionAssignment(node) } : { hoisted: true }),
+    });
+  }
+}
+
 function bindingOwner(
   scope: LexicalScope,
   name: string,
@@ -1426,13 +1508,10 @@ function shortCircuitPaths(
 }
 
 function knownTruth(value: SyntaxNode, scope: LexicalScope, aliases?: GuardAliases) {
-  if (value.type === 'null') return false;
   if (value.type === 'undefined' && primitiveReference(value, scope, aliases) === 'undefined')
     return false;
-  if (!primitiveInitializerType(value)) return;
-  const arg = argumentLiteral(value);
-  const literal = arg && literalValue(arg);
-  if (literal !== null && literal !== undefined) return Boolean(literal);
+  const test = literalCondition(value);
+  return test === null ? false : test;
 }
 
 type ArgumentSource = Pick<
@@ -3286,6 +3365,34 @@ function constFunctionBinding(value: SyntaxNode) {
   return declarator;
 }
 
+/** A signature can lie about a value. Require the body to return a plain parameter. */
+function forwardedParameter(fn: SyntaxNode) {
+  const body = fn.childForFieldName('body');
+  const result = body?.type === 'statement_block' ? singleReturnExpression(fn) : body;
+  if (
+    result?.type !== 'identifier' ||
+    fn.hasError ||
+    fn.children.some((c) => c.type === 'async' || c.type === '*')
+  )
+    return;
+  const parameters = fn.childForFieldName('parameters');
+  const returned = canonicalTypeScriptName(result.text);
+  let slot: number | undefined;
+  let index = 0;
+  for (const parameter of parameters?.namedChildren ?? [fn.childForFieldName('parameter')]) {
+    if (!parameter || parameter.isExtra) continue;
+    const key = parameter.childForFieldName('pattern') ?? parameter;
+    if (key.type === 'this') continue;
+    if (key.type !== 'identifier' || parameter.childForFieldName('value')) return;
+    if (canonicalTypeScriptName(key.text) === returned) {
+      if (slot !== undefined) return;
+      slot = index;
+    }
+    index++;
+  }
+  return slot;
+}
+
 export function constFunctionResult(value: SyntaxNode) {
   const annotation = value.childForFieldName('return_type');
   if (!annotation || !constFunctionBinding(value)) return;
@@ -4059,8 +4166,20 @@ export function synthesizeTsLocalImports(
     (text.includes('=>') || (text.includes('return') && text.includes('function')))
       ? []
       : undefined;
+  const forwarded = argumentNames && options.returnedCallables?.calls && options.returnedCallables;
+  // Overload resolution returns the signature. The existing graph-position
+  // capture identifies its implementation without a second name lookup.
+  let signatureKeys: Map<string, string[]> | undefined;
   function indexResultCandidate(i: number) {
     const match = out[i];
+    if (forwarded && match['@declaration.function'] && match['@declaration.graph-position']) {
+      const key = rangeKey(match['@declaration.graph-position'].range);
+      const signature = rangeKey(match['@declaration.function'].range);
+      signatureKeys ??= new Map();
+      const prior = signatureKeys.get(key);
+      if (prior) prior.push(signature);
+      else signatureKeys.set(key, [signature]);
+    }
     const method = match['@declaration.method']?.declaration;
     if (method?.untypedReturnKind === 'unknown' && !method.returnType) untypedMethods.push(i);
     if (
@@ -4119,7 +4238,9 @@ export function synthesizeTsLocalImports(
   // the same spelling a different result.
   const returned = options.returnedCallables?.factories;
   const localAssignmentEvidence: LocalAssignmentEvidence = { module };
-  const trackFactories = factories?.length || returned;
+  let forwardedParameters: Record<string, number> | undefined;
+  let stableArguments: Record<string, true> | undefined;
+  const trackFactories = factories?.length || returned || forwarded;
   let changedFactories: Map<LexicalScope, Set<string>> | undefined;
   let importedConstructors: Set<string> | undefined;
   function factoryWrite(owner: LexicalScope, name: string) {
@@ -4294,6 +4415,7 @@ export function synthesizeTsLocalImports(
     }
   }
 
+  let blockFunctions: LocatedNode[] | undefined;
   function registerFunction(node: SyntaxNode, current: LexicalScope, parent: LexicalScope) {
     // A bare arrow uses the singular field. Only an explicit empty list
     // can skip both binding and argument collection.
@@ -4318,7 +4440,36 @@ export function synthesizeTsLocalImports(
     if (!declaration && node.type !== 'function_expression' && node.type !== 'generator_function')
       return;
     const name = node.childForFieldName('name');
-    if (name) add(declaration ? parent : current, node, [name], { hoisted: true });
+    let owner = declaration ? parent : current;
+    const delimiter = conditionalFunctionBlock(node);
+    if (delimiter && current !== parent) {
+      // Each arm must contain the function without enclosing the condition.
+      // A block and a function with identical ranges have ambiguous ownership.
+      const start = delimiter.startPosition;
+      const range = { ...rangeOf(node), startLine: start.row + 1, startCol: start.column };
+      const anchor = { name: '@scope.block', text: '', range };
+      owner = {
+        anchor,
+        kind: 'Block',
+        node,
+        parent,
+        matchIndex: out.length,
+        claims: [],
+        names: new Set(),
+      };
+      current.parent = owner;
+      scopes.set(scopeKey(range, 'Block'), owner);
+      out.push({ '@scope.block': anchor });
+    }
+    if (name) add(owner, node, [name], { hoisted: true });
+    if (
+      owner.kind === 'Block' &&
+      node.type === 'function_declaration' &&
+      node.firstChild?.type === 'function'
+    ) {
+      blockFunctions ??= [];
+      blockFunctions.push({ node, scope: owner });
+    }
   }
 
   // An immediately overwritten initializer has no intervening reads. Compare
@@ -4713,6 +4864,7 @@ export function synthesizeTsLocalImports(
     }
   }
   registerStaticImports();
+  recordBlockFunctions(blockFunctions, root, text, filePath);
 
   // An assignment to an actual local shadow does not mutate the ambient loader.
   // A write to the ambient loader makes its identity unknown for this file.
@@ -5269,7 +5421,14 @@ export function synthesizeTsLocalImports(
     const { node, scope } = entry;
     if (!bindingWrites.length || node.parent?.firstChild?.type === 'const') return;
     const declared = value !== undefined && FUNCTION_TYPES.has(value.type);
-    if (value && !declared && value.type !== 'identifier' && value.type !== 'member_expression')
+    if (
+      value &&
+      !declared &&
+      value.type !== 'identifier' &&
+      value.type !== 'member_expression' &&
+      value.type !== 'ternary_expression' &&
+      value.type !== 'binary_expression'
+    )
       return;
     const key = node.childForFieldName('name');
     if (key?.type !== 'identifier') return;
@@ -6127,7 +6286,35 @@ export function synthesizeTsLocalImports(
     const name = staticKey(key);
     if (!name || getter) blockStaticMember(body, name ?? null);
   }
+  // Use the same write and overload checks on the wrapper and its argument.
+  function recordForwardedFunction(scope: LexicalScope) {
+    if (!forwarded || scope.kind !== 'Function' || hasDirectEval || forwarded.dynamicScopes) return;
+    const fn = scope.node;
+    if (!fn || !scope.parent) return;
+    const declaration = fn.type === 'function_declaration' ? fn : constFunctionBinding(fn);
+    const name = declaration?.childForFieldName('name');
+    if (name?.type !== 'identifier') return;
+    const spelling = canonicalTypeScriptName(name.text);
+    const key = rangeKey(scope.anchor.range);
+    const signatures = signatureKeys?.get(key);
+    if (changedFactories?.get(scope.parent)?.has(spelling)) {
+      if (!signatures) return;
+      literalWrites ??= indexBindingWrites(bindingWrites);
+      if (literalWrites.get(scope.parent)?.has(spelling)) return;
+    }
+    if (argumentNames?.has(spelling)) {
+      stableArguments ??= {};
+      stableArguments[key] = true;
+    }
+    const slot = forwardedParameter(fn);
+    if (slot === undefined) return;
+    forwardedParameters ??= {};
+    forwardedParameters[key] = slot;
+    if (signatures) for (const signature of signatures) forwardedParameters[signature] = slot;
+  }
+
   function finishScope(scope: LexicalScope) {
+    recordForwardedFunction(scope);
     const claims = finalizeClaims(scope);
     const selfName =
       scope.node?.type === 'class' ? scope.node.childForFieldName('name')?.text : undefined;
@@ -6180,6 +6367,8 @@ export function synthesizeTsLocalImports(
     };
   }
   for (const scope of scopes.values()) finishScope(scope);
+  if (forwarded && forwardedParameters && stableArguments)
+    forwarded.identityReturns = { parameters: forwardedParameters, targets: stableArguments };
   if (assigned?.size) bindAssignedResults(assigned, out, localAssignmentEvidence);
   if (registrationHandles) omitRegistrationFunctions(root, registrationHandles, out, cachedTree);
   let callableAliases =

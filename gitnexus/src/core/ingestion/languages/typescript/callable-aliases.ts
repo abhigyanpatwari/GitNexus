@@ -14,6 +14,92 @@ import { canonicalTypeScriptName, methodPropertyName } from './identifiers.js';
 import { propertyValueNode } from './property-assignment-loop.js';
 import { callableKinds } from './unbound-callables.js';
 import type { ReceiverFacts } from './awaited.js';
+import { argumentLiteral, literalValue } from './argument-evidence.js';
+
+// ECMA-262 §§13.13, 13.14. null denotes a nullish result, undefined means
+// unknown. Even the identifier undefined may name a parameter.
+export function literalCondition(node: SyntaxNode): boolean | null | undefined {
+  if (callableKinds.has(node.type)) return true;
+  switch (node.type) {
+    case 'null':
+      return null;
+    case 'true':
+    case 'class':
+    case 'regex':
+    case 'array':
+    case 'object':
+      return true;
+    case 'false':
+      return false;
+    case 'unary_expression': {
+      const op = node.childForFieldName('operator')?.type;
+      if (op === 'void') return null;
+      if (op === 'typeof') return true;
+      break;
+    }
+    case 'number':
+    case 'template_string':
+    case 'string':
+      break;
+    default:
+      return;
+  }
+  const spelling = argumentLiteral(node);
+  const literal = spelling === null ? undefined : literalValue(spelling);
+  if (literal !== undefined) return Boolean(literal);
+}
+
+function conditionValue(node: SyntaxNode, depth: number, nullish: boolean) {
+  let value = propertyValueNode(node);
+  let negated = false;
+  while (value) {
+    if (value.childForFieldName('operator')?.type === '!') {
+      // Every negation produces a Boolean. Its truth is irrelevant for ??.
+      if (nullish) return false;
+      negated = !negated;
+      value = propertyValueNode(value.childForFieldName('argument') ?? undefined);
+      continue;
+    }
+    const test = literalCondition(value);
+    if (test !== undefined) return negated ? !test : test;
+    if (!depth) return;
+    // Bound lookahead through the condition. Chains on the chosen arm are iterative.
+    const selected = selectedOperand(value, --depth);
+    if (selected === value) return;
+    value = selected;
+  }
+}
+
+function selectedCallable(node: SyntaxNode, depth: number): SyntaxNode | null | undefined {
+  const conditional = node.type === 'ternary_expression';
+  if (!conditional && node.type !== 'binary_expression') return;
+  const op = conditional ? '?' : node.childForFieldName('operator')?.type;
+  if (op !== '?' && op !== '&&' && op !== '||' && op !== '??') return;
+  const condition = node.childForFieldName(conditional ? 'condition' : 'left');
+  if (!condition) return;
+  const test = conditionValue(condition, depth, op === '??');
+  if (test === undefined) return;
+  const truth = Boolean(test);
+  if (conditional) return node.childForFieldName(truth ? 'consequence' : 'alternative');
+  const right = op === '??' ? test === null : (op === '&&') === truth;
+  return right ? node.childForFieldName('right') : condition;
+}
+
+export function selectedOperand(node: SyntaxNode, depth = MAX_CHAIN_DEPTH): SyntaxNode {
+  let value = node;
+  for (let arm = selectedCallable(value, depth); arm; arm = selectedCallable(value, depth))
+    value = propertyValueNode(arm) ?? arm;
+  return value;
+}
+
+export function tsJsCallableAlternatives(node: SyntaxNode) {
+  if (node.type === 'instantiation_expression') {
+    const value = node.firstNamedChild;
+    return value ? [value] : [];
+  }
+  const selected = selectedOperand(node);
+  return selected !== node ? [selected] : undefined;
+}
 
 /** Follow immutable copies where each initializer was written. A caller's
  * shadowing declaration cannot change an earlier copy. */

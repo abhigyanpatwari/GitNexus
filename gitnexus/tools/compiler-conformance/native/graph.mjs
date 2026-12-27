@@ -110,12 +110,20 @@ function publishedCalls(graph, names, includeSites) {
     const target = graph.getNode(edge.targetId);
     const caller = graph.getNode(edge.sourceId);
     assert.ok(caller && target, 'Missing endpoint for ' + edge.id);
-    if (!names.has(target.properties.name)) continue;
+    if (names && !names.has(target.properties.name)) continue;
     const pair = { from: graphDeclaration(caller), to: graphDeclaration(target) };
     const site = includeSites && relationshipSite('CALLS', edge, caller.properties.filePath);
     edges.push(site ? { ...pair, site } : pair);
   }
   return edges;
+}
+
+/** Tests for individual call sites must reject positionless edges. */
+export function locatedCalls(graph, names) {
+  return publishedCalls(graph, names, true).map(({ from, to, site }) => {
+    assert.ok(site, 'Missing CALLS source range for ' + from + ' -> ' + to);
+    return { ...site, caller: from, target: to };
+  });
 }
 
 const callableLabels = new Set(['Method', 'Function', 'Constructor']);

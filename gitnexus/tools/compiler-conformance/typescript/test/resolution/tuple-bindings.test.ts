@@ -4,14 +4,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { it } from 'node:test';
 import { runtimeParseIdentity } from '../../../bundled-worker.mjs';
+import { locatedCalls } from '../../../native/graph.mjs';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
-import { runPipelineFromRepo } from '../../../support/fixtures.js';
+import { runPipelineFromRepo, type PipelineResult } from '../../../support/fixtures.js';
 import { emitTsScopeCaptures } from '../../../../../dist/core/ingestion/languages/typescript/captures.js';
 import { tsElementType } from '../../../../../dist/core/ingestion/languages/typescript/index-operand.js';
 import { indexAccessRoute } from '../../../../../dist/core/ingestion/scope-resolution/passes/index-access.js';
 import { decodeReceiverChain } from '../../../../../dist/core/ingestion/utils/receiver-chain-codec.js';
 import { loadParseCache, saveParseCache } from '../../../../../dist/storage/parse-cache.js';
-import { compareProject } from '../../check.mjs';
+import { compareProject, comparePublishedCalls } from '../../check.mjs';
 import { compilerReport } from '../../compiler-report.mjs';
 
 it('resolves array aliases in tuple rest positions using the declaration owner', async () => {
@@ -163,6 +164,69 @@ export function deep(xs:readonly [...Nested]) { return xs[42].save() }`,
     );
   });
 }
+
+it('checks every merged array declaration for a tuple rest override', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `export class Item { save() {} }
+interface Array<T> { 3: any }
+declare global {
+  interface Array<T> {}
+  interface ReadonlyArray<T> { 3: any }
+}
+type Tail = Item[];
+export function mutable(xs: [...Tail]) { xs[3].save() }
+export function readonly(xs: readonly [...Tail]) { xs[42].save() }
+export function blocked(xs: [...Tail]) { xs[42].save() }
+export function opaque(xs: readonly [...Tail]) { xs[3].save() }
+export function prefix(xs: [Item, ...Tail]) { xs[0].save() }`,
+      'ext.d.ts': `export {};
+declare global {
+  interface Array<T> { helper(): void }
+  interface Array<T> { 42: any }
+  interface ReadonlyArray<T> {}
+}`,
+    },
+    ['mutable', 'readonly', 'prefix'].map(
+      (name) => 'Function:app.ts:' + name + ' -> Method:app.ts:Item.save#0',
+    ),
+    assertCompilerCallSites,
+  );
+});
+
+it('retains tuple rest elements through verified empty array augmentations', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `export class Item { save() {} }
+declare global {
+  interface Array<T> {}
+  interface ReadonlyArray<T> { /* documentation */ }
+}
+type Tail = Item[];
+export function mutable(xs: [...Item[]]) { xs[42].save() }
+export function applied(xs: [...Array<Item>]) { xs[42].save() }
+export function readonly(xs: readonly [...Tail]) { xs[42].save() }
+export function bounded<T extends readonly [...Tail]>(xs: T) { xs[42].save() }`,
+    },
+    ['mutable', 'applied', 'readonly', 'bounded'].map(
+      (name) => 'Function:app.ts:' + name + ' -> Method:app.ts:Item.save#0',
+    ),
+    assertCompilerCallSites,
+  );
+});
+
+it('checks inherited numeric properties even when an array augmentation body is empty', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `export class Item { save() {} }
+interface Extra<T> { 42: any }
+declare global { interface Array<T> extends Extra<T> {} }
+export function opaque(xs: [...Item[]]) { xs[42].save() }
+export function fixed(xs: [Item, ...Item[]]) { xs[0].save() }`,
+    },
+    ['Function:app.ts:fixed -> Method:app.ts:Item.save#0'],
+  );
+});
 
 it('keeps a named ArrayConstructor property alongside the derived numeric index', async () => {
   await assertCachedCalls(
@@ -424,6 +488,31 @@ function varLocal(){let n=0;Table[-n].save()}`,
       ...numeric.map((name) => 'Function:app.ts:' + name + ' -> Method:app.ts:Entry.save#0'),
       ...literal.map((name) => 'Function:app.ts:' + name + ' -> Method:app.ts:Narrow.save#0'),
     ],
+  );
+});
+
+it('selects a static string index for widened keys and exact properties for literals', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `export class Entry { check() {} }
+class Special extends Entry { check() {} }
+class Catalog { static [key: string]: Entry; static slot: Special }
+class Opaque { static [key: string]: Entry; static slot: any }
+class Unknown { static [key: string]: any }
+export function widened() { let key = 'slot'; Catalog[key].check() }
+export function typed(key: string) { Catalog[key].check() }
+export function exact() { const key = 'slot'; Catalog[key].check() }
+export function direct() { Catalog['slot'].check() }
+export function blocked() { Opaque['slot'].check() }
+export function opaque() { let key = 'slot'; Unknown[key].check() }`,
+    },
+    [
+      'Function:app.ts:widened -> Method:app.ts:Entry.check#0',
+      'Function:app.ts:typed -> Method:app.ts:Entry.check#0',
+      'Function:app.ts:exact -> Method:app.ts:Special.check#0',
+      'Function:app.ts:direct -> Method:app.ts:Special.check#0',
+    ],
+    assertCompilerCallSites,
   );
 });
 
@@ -988,6 +1077,171 @@ it('walks deeply nested patterns and constructor literals without recursive stac
   );
 });
 
+it('selects a constrained receiver from its declaration and keeps value lookups separate', async () => {
+  await assertCachedCalls(
+    {
+      'decl.ts': `export class Item { save() {} }
+export class Box<T> { items!: T; save() {} slice(i: number) {} }
+export type Table<T> = { [n: number]: T };
+export type Alias = Box<Item>['items'];`,
+      'app.ts': `import type { Item, Box, Table, Alias } from './decl.js';
+class T { save() {} slice(i: number) {} }
+function direct<T extends Box<Item>>(v: T) { v.save(); }
+function list<T extends Box<Item>[]>(v: T, xs: T[], t: Table<T>) {
+  v.slice(1); xs[0].slice(1); t[0].slice(1);
+}
+function extract<T extends Box<Item>['items']>(v: T, xs: T[], t: Table<T>) {
+  v.save(); xs[0].save(); t[0].save();
+}
+function element<T extends Box<Item>[][number]>(v: T) { v.save(); }
+function alias<T extends Alias>(v: T) { v.save(); }
+function concrete<T extends Item>() { new T().save(); }
+type Pair<X> = [X, X];
+function tuple<T extends Box<Item>['items']>(xs: Pair<T>) { xs[1].save(); }
+function array<T extends Box<Item>[]>(xs: T) { xs[0].save(); }`,
+    },
+    [
+      'Function:app.ts:direct -> Method:decl.ts:Box.save#0',
+      'Function:app.ts:extract -> Method:decl.ts:Item.save#0',
+      'Function:app.ts:extract -> Method:decl.ts:Item.save#0',
+      'Function:app.ts:extract -> Method:decl.ts:Item.save#0',
+      'Function:app.ts:element -> Method:decl.ts:Box.save#0',
+      'Function:app.ts:alias -> Method:decl.ts:Item.save#0',
+      'Function:app.ts:concrete -> Class:app.ts:T',
+      'Function:app.ts:concrete -> Method:app.ts:T.save#0',
+      'Function:app.ts:tuple -> Method:decl.ts:Item.save#0',
+      'Function:app.ts:array -> Method:decl.ts:Box.save#0',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (!usedWorkerPool) return;
+      const item = 'decl.ts#1:20';
+      const box = 'decl.ts#2:33';
+      assert.deepEqual(
+        compilerReport(repoPath).CALLS.sites.map(({ target }) => target),
+        [box, item, item, item, box, item, 'app.ts#2:10', 'app.ts#2:0', item, box],
+      );
+    },
+  );
+});
+
+it('keeps Vue runtime array keys and JSDoc element resolution separate', async () => {
+  await assertCachedCalls(
+    {
+      'App.vue': `<script setup lang="ts">
+class T { save() {} }
+class Item { save() {} }
+class Box<X> { items!: X; save() {} }
+type Pair<U> = [U,U];
+function direct<T extends Box<Item>['items']>(xs: Pair<T>) { xs[0].save() }
+function array<T extends Box<Item>[]>(xs: T) { xs[0].save() }
+function known(xs: Item[]) { xs[0].save() }
+function broken(xs: Item[]) { xs[-1].save() }
+</script>`,
+      'app.js': `class Row { save() {} }
+/** @param {Row[]} values */
+function direct(values) { values[0].save() }`,
+    },
+    [
+      'Function:App.vue:known -> Method:App.vue:Item.save',
+      'Function:app.js:direct -> Method:app.js:Row.save#0',
+    ],
+  );
+});
+
+function assertCompilerCallSites({ graph, repoPath, usedWorkerPool }: PipelineResult) {
+  if (!usedWorkerPool) return;
+  // The published method identity groups overloads by owner and name. These
+  // fixtures have one declaration per method, so compare its exact position.
+  const { CALLS, publishedCalls } = compilerReport(repoPath);
+  assert.equal(CALLS.sites.length, publishedCalls.length);
+  const calls = publishedCalls.map(({ file, start, end, caller }, i) => {
+    const site = CALLS.sites[i];
+    assert.deepEqual([site.file, site.start, site.end], [file, start, end]);
+    return { ...site, caller };
+  });
+  comparePublishedCalls(calls, locatedCalls(graph), []);
+}
+
+it('prefers a nearer type declaration to an outer parameter with the same name', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Item { save() {} }
+class Other { save() {} }
+class Box<V> { item!: V }
+class T { save() {} }
+function outer<T extends Box<Item>['item']>() {
+  function local() {
+    class T { save() {} }
+    function read(v: T, xs: [T], ys: T[]) { v.save(); xs[0].save(); ys[0].save() }
+  }
+  function shadow() {
+    type T = Other;
+    function call(v: T, xs: [T], ys: T[]) { v.save(); xs[0].save(); ys[0].save() }
+  }
+  function original(v: T) { const T = 0; v.save() }
+}
+function nested<T extends Item[]>() {
+  function local() {
+    class T { [key: number]: Other }
+    function read(xs: T) { xs[0].save() }
+  }
+  function shadow() {
+    type T = Other[];
+    function call(xs: T) { xs[0].save() }
+  }
+  function original(xs: T) { xs[0].save() }
+}
+function forward<T extends Item, U extends T>(xs: U[]) { xs[0].save() }`,
+    },
+    [
+      ...Array(3).fill('Function:app.ts:outer.local@5:2.read@7:4 -> Method:app.ts:T@6:4.save#0'),
+      ...Array(3).fill('Function:app.ts:outer.shadow@9:2.call@11:4 -> Method:app.ts:Other.save#0'),
+      'Function:app.ts:outer.original@13:2 -> Method:app.ts:Item.save#0',
+      'Function:app.ts:nested.local@16:2.read@18:4 -> Method:app.ts:Other.save#0',
+      'Function:app.ts:nested.shadow@20:2.call@22:4 -> Method:app.ts:Other.save#0',
+      'Function:app.ts:nested.original@24:2 -> Method:app.ts:Item.save#0',
+      'Function:app.ts:forward -> Method:app.ts:Item.save#0',
+    ],
+    assertCompilerCallSites,
+  );
+});
+
+it('distinguishes constrained array elements from named properties through key aliases', async () => {
+  await assertCachedCalls(
+    {
+      'decl.ts': `export class Item { save() {} }
+export class Box<V> { item!: V }
+export type Length = 'length';
+export type First = '0';`,
+      'app.ts': `import type * as api from './decl.js';
+import type { Length } from './decl.js';
+class Item { save() {} toFixed(n: number) {} }
+class T { save() {} }
+type Len = Length;
+type Key = keyof Pick<unknown[], 'length'>;
+function array<T extends Item[]>(xs: T, a: Len, b: Key, c: api.First) {
+  xs[a].toFixed(1); xs[b].toFixed(1); xs[c].toFixed(1);
+}
+function values<T extends Item>(xs: T[], k: Length) { xs[k].toFixed(1); xs[0].toFixed(1) }
+function rebind<U extends Item, T extends U[]>(xs: T) { xs[0].save() }
+function named<T extends Array<Item>>(xs: T) { xs[0].save() }
+function direct<T extends api . Item>(v: T) { v.save() }
+function qualified<T extends api.Box<api . Item>['item']>(v: T) { v.save() }
+function readonlyArray<T extends ReadonlyArray<api . Item>>(xs: T) { xs[0].save() }`,
+    },
+    [
+      'Function:app.ts:array -> Method:app.ts:Item.toFixed#1',
+      'Function:app.ts:values -> Method:app.ts:Item.toFixed#1',
+      'Function:app.ts:rebind -> Method:app.ts:Item.save#0',
+      'Function:app.ts:named -> Method:app.ts:Item.save#0',
+      'Function:app.ts:direct -> Method:decl.ts:Item.save#0',
+      'Function:app.ts:qualified -> Method:decl.ts:Item.save#0',
+      'Function:app.ts:readonlyArray -> Method:decl.ts:Item.save#0',
+    ],
+    assertCompilerCallSites,
+  );
+});
+
 it('indexes applied tuple spreads in the scopes of their arguments and fixed slots', async () => {
   await assertCachedCalls(
     {
@@ -1071,7 +1325,10 @@ function numericIndex(xs: [Red, ...Indexed<Blue>]) { xs[1].save(); }
 function cyclicIndex(xs: [Red, ...Loop<Blue>]) { xs[1].save(); }
 class Box<T> { save() {} }
 function uncertain<T extends Box<Blue> | Red>(xs: Pair<T>) { xs[0].save(); }
-function composite<T extends Blue & Red>(xs: [T]) { xs[0].save(); }`,
+function composite<T extends Blue & Red>(xs: [T]) { xs[0].save(); }
+function unconstrained<T>(v: T, xs: T[], d: Indexed<T>) { v.save(); xs[0].save(); d[0].save(); }
+function arrayBound<T extends Box<Blue>[]>(v: T, xs: T[]) { v.save(); xs[0].save(); }
+function unionBound<T extends Box<Blue> | Red>(v: T, xs: T[]) { v.save(); xs[0].save(); }`,
     },
     [
       'Function:app.ts:local -> Method:app.ts:Blue.save#0',

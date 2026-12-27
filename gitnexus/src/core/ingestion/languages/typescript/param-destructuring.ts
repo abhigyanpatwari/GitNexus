@@ -589,7 +589,11 @@ function arrayBindingSpelling(
   return tupleBinding('[' + declared + ']', [0], false, tupleDefault(binding));
 }
 
-function emitDestructuredParams(param: SyntaxNode, pattern: SyntaxNode, out: CaptureMatch[]): void {
+export function emitDestructuredParams(
+  param: SyntaxNode,
+  pattern: SyntaxNode,
+  out: CaptureMatch[],
+): void {
   const type = param.childForFieldName('type')?.lastNamedChild;
   const value = param.childForFieldName('value');
   const parameter = param.type !== 'variable_declarator';
@@ -651,11 +655,7 @@ function literalSlot(
   return value;
 }
 
-export function emitArrayConstructors(
-  source: SyntaxNode,
-  pattern: SyntaxNode,
-  out: CaptureMatch[],
-): void {
+function emitArrayConstructors(source: SyntaxNode, pattern: SyntaxNode, out: CaptureMatch[]): void {
   const literal = literalOperand(source);
   if (literal?.type !== 'array') return;
   const positions = new Map<number, ReturnType<typeof literalPositions>>();

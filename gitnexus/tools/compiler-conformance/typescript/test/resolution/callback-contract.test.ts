@@ -7,12 +7,134 @@ import type { PublishedFreeCallSite } from '../../../../../dist/core/ingestion/s
 import { loadParseCache, saveParseCache } from '../../../../../dist/storage/parse-cache.js';
 import { runtimeParseIdentity } from '../../../bundled-worker.mjs';
 import { relationshipSite } from '../../../compare.mjs';
+import { compilerReport } from '../../compiler-report.mjs';
 import { graphDeclaration } from '../../../gitnexus-report.mjs';
-import { publishedFreeCalls } from '../../../native/graph.mjs';
+import { locatedCalls, publishedFreeCalls } from '../../../native/graph.mjs';
+import { comparePublishedCalls } from '../../check.mjs';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 import { FIXTURES, type PipelineOptions, runPipelineFromRepo } from '../../../support/fixtures.js';
 
+test('validates the original function when an identity wrapper returns it', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `function callable(n:number) {}
+function wrap<T>(fn:T):T { return fn; }
+function overloaded(fn: typeof callable): typeof callable;
+function overloaded(fn: typeof callable) { return fn; }
+function withReceiver(this:void, v\\u0061l:typeof callable, decoy:typeof callable) { return val; }
+function other(n:number) {}
+const saved = wrap(callable);
+const bound = withReceiver(callable, other);
+function invoke() { bound(2); }
+const picked = overloaded(callable);
+function yes() { saved(1); }
+function throughSignature() { picked(3); }
+`,
+    },
+    [
+      'File:app.ts -> Function:app.ts:wrap',
+      'File:app.ts -> Function:app.ts:overloaded',
+      'File:app.ts -> Function:app.ts:withReceiver',
+      'Function:app.ts:invoke -> Function:app.ts:callable',
+      'Function:app.ts:yes -> Function:app.ts:callable',
+      'Function:app.ts:throughSignature -> Function:app.ts:callable',
+    ],
+    ({ repoPath, graph, usedWorkerPool }) => {
+      if (!usedWorkerPool) return;
+      const { publishedCalls } = compilerReport(repoPath);
+      const selected = publishedCalls.filter(({ target }) => target === 'app.ts#1:0');
+      assert.deepEqual(
+        selected.map(({ start, end }) => start + '-' + end),
+        ['9:20-9:28', '11:17-11:25', '12:30-12:39'],
+      );
+      comparePublishedCalls(selected, locatedCalls(graph, new Set(['callable'])), []);
+    },
+  );
+});
+
+test('rejects recovery signatures when a saved callback receives invalid arguments', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `function callable(n:number) {}
+function wrap<T>(fn:T):T { return fn; }
+const saved = wrap(callable);
+function no() { saved('wrong'); saved(); saved<number>(2); }`,
+    },
+    ['File:app.ts -> Function:app.ts:wrap'],
+    ({ repoPath, usedWorkerPool }) => {
+      if (!usedWorkerPool) return;
+      const { publishedCalls } = compilerReport(repoPath, [
+        'app.ts:4:22 TS2345',
+        'app.ts:4:32 TS2554',
+        'app.ts:4:47 TS2558',
+      ]);
+      // The checker reports a recovery signature for all three invalid calls.
+      assert.deepEqual(
+        publishedCalls.map(({ start, end, target }) => [start, end, target]),
+        [
+          ['3:14', '3:28', 'app.ts#2:0'],
+          ['4:16', '4:30', 'app.ts#1:0'],
+          ['4:32', '4:39', 'app.ts#1:0'],
+          ['4:41', '4:57', 'app.ts#1:0'],
+        ],
+      );
+    },
+  );
+});
+
 for (const ext of ['js', 'ts']) {
+  test('keeps saved callbacks specific to their wrapper invocation in ' + ext, async () => {
+    const file = 'app.' + ext;
+    const fn = 'Function:' + file + ':';
+    await assertCachedCalls(
+      {
+        [file]: `function Card() {}
+function Other() {}
+function choose(first, second) { return second; }
+function wrap(fn) { return fn; }
+const concise = fn => fn;
+const result = concise(Card);
+function conciseCall(){ result() }
+function shadowArrow(concise){ const f = concise(Other); f() }
+function opaque(fn) { return Math.random() ? fn : Other; }
+function modified(fn) { return fn; }
+function changed(fn) { fn = Other; return fn; }
+async function delayed(fn) { return fn; }
+const saved = choose(Other, Card);
+const copy = wrap(Other);
+function invoke() { saved(); copy() }
+function inner() { const saved = wrap(Other); saved() }
+function shadow(saved) { saved() }
+function hidden(Card) { const f = wrap(Card); f() }
+function variable() { function input() {} input = Other; const f = wrap(input); f() }
+function uncertain() { const f = opaque(Card); f() }
+function write() { modified = opaque; }
+function replaced() { const f = modified(Card); f() }
+function discarded() { const f = changed(Card); f() }
+function deferred() { const f = delayed(Card); f() }
+function spread(args) { const f = choose(...args,Card); f() }
+`,
+      },
+      [
+        'File:' + file + ' -> ' + fn + 'choose',
+        'File:' + file + ' -> ' + fn + 'concise',
+        fn + 'conciseCall -> ' + fn + 'Card',
+        'File:' + file + ' -> ' + fn + 'wrap',
+        fn + 'inner -> ' + fn + 'wrap',
+        fn + 'hidden -> ' + fn + 'wrap',
+        fn + 'variable -> ' + fn + 'wrap',
+        fn + 'uncertain -> ' + fn + 'opaque',
+        fn + 'replaced -> ' + fn + 'modified',
+        fn + 'discarded -> ' + fn + 'changed',
+        fn + 'deferred -> ' + fn + 'delayed',
+        fn + 'spread -> ' + fn + 'choose',
+        fn + 'invoke -> ' + fn + 'Card',
+        fn + 'invoke -> ' + fn + 'Other',
+        fn + 'inner -> ' + fn + 'Other',
+      ],
+    );
+  });
+
   test(
     'invokes the returned closure without mistaking a wrapper argument for its declaration in ' +
       ext,
@@ -86,6 +208,9 @@ export function app() {
         'File:' + file + ' -> ' + fn + 'decoy',
         fn + 'H -> ' + fn + 'run',
         fn + 'handlers.other -> ' + fn + 'Card',
+        // F and G return Card. Each call has its own source range.
+        fn + 'app -> ' + fn + 'Card',
+        fn + 'app -> ' + fn + 'Card',
         fn + 'app -> ' + fn + 'H',
         fn + 'app -> ' + fn + 'handlers.other',
         fn + 'app -> Property:' + file + ':handlers.select',

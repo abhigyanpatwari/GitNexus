@@ -457,7 +457,7 @@ export function isNamedType(spelling: string): boolean {
   );
 }
 
-function qualifiedTypeHead(name: string) {
+export function qualifiedTypeHead(name: string) {
   // Consume each whitespace run once and remove runs adjoining a dot.
   return canonicalTypeScriptName(name).replace(
     /\s+/g,

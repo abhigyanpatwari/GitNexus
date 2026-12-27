@@ -68,7 +68,7 @@ import {
   newExprConstructorName,
   collectObjectPatternFields,
   createParamFieldEmitter,
-  emitArrayConstructors,
+  emitDestructuredParams,
   captureDestructuredParamNames,
   recordParamAccessGuards,
   providesObjectDefault,
@@ -90,6 +90,7 @@ import {
   jsDocArrayTypeCaptures,
   jsDocImportNames,
   jsDocTagText,
+  jsDocTemplateBound,
   jsDocTypeShadows,
 } from './jsdoc-arrays.js';
 import { captureIteration } from '../typescript/iteration.js';
@@ -121,7 +122,7 @@ import {
   recordProjection,
   type TypeProjections,
 } from '../typescript/type-projections.js';
-import { applyCallableAliases } from '../typescript/callable-aliases.js';
+import { applyCallableAliases, tsJsCallableAlternatives } from '../typescript/callable-aliases.js';
 import {
   preservePromiseShadows,
   tsAwaitedType,
@@ -218,6 +219,7 @@ const CALL_TAGS = [
 
 const JS_CALLABLE_CAPTURE_OPTIONS = {
   extractCallableReference: tsJsCallableReference,
+  valueAlternatives: tsJsCallableAlternatives,
   functionName: callableFlowName,
   extractFunctionParameters: tsJsFunctionParameters,
   functionNodeTypes: new Set<string>(FUNCTION_NODE_TYPES),
@@ -1286,6 +1288,29 @@ function emitJsDocReturnBinding(
   });
 }
 
+/** A parameter binds in the function. Its template constraint is written outside it. */
+function jsDocParameterScope(node: SyntaxNode, filePath: string) {
+  const parent = node.parent?.type === 'export_statement' ? node.parent.parent : node.parent;
+  if (!parent) return;
+  const owner = parent.parent;
+  if (parent.type === 'class_body' && owner)
+    return makeScopeId({ filePath, kind: 'Class', range: syntheticCapture('', owner, '').range });
+  if (parent.type === 'statement_block' && owner && JS_FUNCTION_BODY_OWNER_TYPES.has(owner.type))
+    return makeScopeId({
+      filePath,
+      kind: 'Function',
+      range: syntheticCapture('', owner, '').range,
+    });
+  const range = syntheticCapture('', parent, '').range;
+  if (parent.type === 'program') return makeScopeId({ filePath, kind: 'Module', range });
+  if (parent.type === 'object') return makeScopeId({ filePath, kind: 'Object', range });
+  if (
+    parent.type === 'statement_block' &&
+    (BLOCK_BINDING_CHILD_TYPES.has(node.type) || blockDeclaresBinding(parent))
+  )
+    return makeScopeId({ filePath, kind: 'Block', range });
+}
+
 function synthesizeJsDocBindings(
   root: SyntaxNode,
   out: CaptureMatch[],
@@ -1313,7 +1338,15 @@ function synthesizeJsDocBindings(
       out,
       documented,
       emit,
-      typeCaptures,
+      text.includes('@template')
+        ? jsDocTemplateBound(
+            text,
+            node,
+            jsDocParameterScope(node, filePath),
+            shadowed,
+            typeCaptures,
+          )
+        : typeCaptures,
     );
     emitJsDocReturnBinding(node, text, out, typeCaptures, shadowed);
     emitJsDocVariableTypes(node, text, out, typeCaptures);
@@ -1324,19 +1357,13 @@ function synthesizeJsDocBindings(
 // ─── Destructuring / for-of / instanceof (shared with TS captures) ───────
 
 function synthesizeDestructuringBindings(root: SyntaxNode, out: CaptureMatch[]): void {
-  const stack: SyntaxNode[] = [root];
-  for (;;) {
-    const node = stack.pop();
-    if (node === undefined) break;
-    for (const child of node.namedChildren) {
-      if (child !== null) stack.push(child);
-    }
-    if (node.type !== 'variable_declarator') continue;
+  // An earlier destructured slot can be the source of a later pattern.
+  for (const node of root.descendantsOfType('variable_declarator')) {
     const nameNode = node.childForFieldName('name');
     const valueNode = node.childForFieldName('value');
     if (nameNode === null || valueNode === null) continue;
     if (nameNode.type === 'array_pattern') {
-      emitArrayConstructors(valueNode, nameNode, out);
+      emitDestructuredParams(node, nameNode, out);
       continue;
     }
     if (nameNode.type !== 'object_pattern') continue;

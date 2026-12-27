@@ -51,7 +51,7 @@ import { bindFunctionExpressionNames } from '../typescript/unbound-callables.js'
 import { javascriptProvider, typescriptProvider } from '../typescript.js';
 import { javascriptParseContext } from './parse-context.js';
 import { jsMergeBindings } from './merge-bindings.js';
-import { jsArrayElementType } from './jsdoc-arrays.js';
+import { jsArrayElementType, jsDocArrayElement } from './jsdoc-arrays.js';
 import {
   isAwaitedAssignment,
   tsAwaitedResult,
@@ -288,7 +288,10 @@ const javascriptScopeResolver: ScopeResolver = {
     const selected = thenableResults.get(args[1])?.def ?? selectJsUnionReceiverOwner(...args);
     if (selected !== undefined) return selected;
     const guard = guardedReceiverBinding(args[0], args[1], args[2]);
-    return guard && narrowedReceiverOwner(args[0], args[1], args[2], guard);
+    if (guard) return narrowedReceiverOwner(args[0], args[1], args[2], guard);
+    // Only an index step can select an element. A direct call on the array
+    // cannot use the class name recovered by normalizing its annotation.
+    if (receiver.declaredSpelling && jsDocArrayElement(receiver.declaredSpelling)) return null;
   },
 
   buildMro: (graph, parsedFiles, nodeLookup) =>

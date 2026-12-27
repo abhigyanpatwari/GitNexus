@@ -6,17 +6,24 @@ import { nodePackageIsEsm, type NodeWorkspacePackages } from '../typescript/work
 // requires an actual legacy numeric property before publishing any evidence.
 const possibleLegacyNumber = /(?<![\p{ID_Continue}\p{Join_Control}$.])0\d/u;
 
-/** Only a legacy decimal/octal token can make a parse result depend on package format. */
+/** The nearest package can make an otherwise unmarked file strict. */
 export function javascriptParseContext(
   filePath: string,
   source: string,
   config: unknown,
 ): string | undefined {
-  if (!/\.jsx?$/.test(filePath) || !possibleLegacyNumber.test(source) || !config) return undefined;
+  if (!/\.jsx?$/.test(filePath) || !config) return;
+  const numeric = possibleLegacyNumber.test(source);
+  // A block function needs an enclosing brace. Actual scope and strictness
+  // still come from the syntax tree, including for functions inside functions.
+  const block = source.indexOf('{');
+  const scoped = block >= 0 && source.includes('function', block);
+  if (!numeric && !scoped) return;
   const { nodeWorkspacePackages } = config as {
     nodeWorkspacePackages: NodeWorkspacePackages | null;
   };
-  return nodePackageIsEsm(filePath, nodeWorkspacePackages) ? undefined : 'sloppy-script-candidate';
+  if (nodePackageIsEsm(filePath, nodeWorkspacePackages)) return scoped ? 'module' : undefined;
+  return numeric ? 'sloppy-script-candidate' : undefined;
 }
 
 export function javascriptFileAllowsLegacyNumericKeys(filePath: string, tree: object): boolean {

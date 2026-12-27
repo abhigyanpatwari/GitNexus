@@ -885,6 +885,136 @@ axios.get(bare);`,
     ]);
   });
 
+  it.each([JAVASCRIPT_HTTP_PLUGIN, TYPESCRIPT_HTTP_PLUGIN])(
+    '$name tracks each CommonJS wrapper parameter through its own var initializer',
+    async (plugin) => {
+      const files = {
+        'module.cjs':
+          "var exports={}; const BASE='/api'; module.exports={BASE}; exports.BASE='/local';",
+        'exports.cjs':
+          "var module={exports:{}}; const BASE='/live'; exports.BASE=BASE; module.exports.BASE='/local';",
+        'unchanged.cjs': "var exports; const BASE='/original'; exports.BASE=BASE;",
+        'local.cjs': "var exports={}; const BASE='/private'; exports.BASE=BASE;",
+        'other.cjs': "var module={}; const BASE='/private'; module.exports={BASE};",
+        'deferred.cjs':
+          "const BASE='/stale';exports.BASE=BASE;update();var module={};function update(){module.exports.BASE='/new'}",
+        'entry.cjs': `const m=require('./module.cjs'), e=require('./exports.cjs'), same=require('./unchanged.cjs');
+const local=require('./local.cjs'), other=require('./other.cjs'), late=require('./deferred.cjs');
+axios.get(m.BASE);
+axios.get(e.BASE);
+axios.get(same.BASE);
+axios.get(local.BASE);
+axios.get(other.BASE);
+axios.get(late.BASE);`,
+      };
+      const result = consumers(await scanRepo(files, 'entry.cjs', plugin));
+      expect(result.map(({ path }) => path)).toEqual(['/api', '/live', '/original']);
+    },
+  );
+
+  it.each([JAVASCRIPT_HTTP_PLUGIN, TYPESCRIPT_HTTP_PLUGIN])(
+    '$name invalidates the CommonJS receiver of an invoked method across consumers',
+    async (plugin) => {
+      const source = "const BASE='/old'; module.exports={ BASE, update(){ this.BASE='/new' } };";
+      for (const call of [
+        'paths.update()',
+        '(paths.update)()',
+        "(paths)['update']()",
+        'paths[key]()',
+        'paths?.update?.()',
+        "require('./paths.cjs').update()",
+      ]) {
+        const files = {
+          'paths.cjs': source,
+          'safe.cjs': source,
+          'writer.cjs': `const paths=require('./paths.cjs'), key='update'; ${call};
+const safe=require('./safe.cjs');
+function local(safe) { safe.update() }
+safe.BASE.toUpperCase();`,
+          'entry.cjs': `require('./writer.cjs');
+const changed=require('./paths.cjs'), safe=require('./safe.cjs');
+axios.get(changed.BASE);
+axios.get(safe.BASE+'/stable');`,
+        };
+        const result = consumers(await scanRepo(files, 'entry.cjs', plugin));
+        expect(
+          result.map(({ path }) => path),
+          call,
+        ).toEqual(['/old/stable']);
+      }
+    },
+  );
+
+  it.each([JAVASCRIPT_HTTP_PLUGIN, TYPESCRIPT_HTTP_PLUGIN])(
+    '$name invalidates methods on the producer and its namespace view',
+    async (plugin) => {
+      const source = "const BASE='/old'; module.exports={ BASE, update(){ this.BASE='/new' } };";
+      const files = {
+        'paths.cjs': source,
+        'producer.cjs': source + 'module.exports.update();',
+        'api.mjs': "export {default as paths} from './paths.cjs';",
+        'writer.mjs': "import * as api from './api.mjs'; const key='update'; api.paths[key]?.();",
+        'entry.mjs': `import './writer.mjs';
+import paths, {BASE as copy} from './paths.cjs';
+import producer from './producer.cjs';
+axios.get(paths.BASE);
+axios.get(producer.BASE);
+axios.get(copy+'/snapshot');`,
+      };
+      const result = consumers(await scanRepo(files, 'entry.mjs', plugin));
+      expect(result.map(({ path }) => path)).toEqual(['/old/snapshot']);
+    },
+  );
+
+  it.each([JAVASCRIPT_HTTP_PLUGIN, TYPESCRIPT_HTTP_PLUGIN])(
+    '$name invalidates a CommonJS path when a getter can change its receiver',
+    async (plugin) => {
+      for (const getter of [
+        "get force(){ this.BASE='/new' }",
+        "get ['force'](){ (() => { this['BASE']='/new' })() }",
+        "get force(){ Object.assign(this, {BASE:'/new'}) }",
+        "get force(){ (this.update)() }, update(){ this.BASE='/new' }",
+      ]) {
+        const source = `const BASE='/old'; module.exports={BASE, ${getter}};`;
+        const files = {
+          'paths.cjs': 'var exports={}; ' + source,
+          'producer.cjs': 'var module; ' + source + ' void module.exports.force;',
+          'writer.cjs': "const paths=require('./paths.cjs'); void paths.force;",
+          'entry.cjs': `require('./writer.cjs');
+const paths=require('./paths.cjs'), producer=require('./producer.cjs');
+axios.get(paths.BASE);
+axios.get(producer.BASE);`,
+        };
+        expect(consumers(await scanRepo(files, 'entry.cjs', plugin)), getter).toEqual([]);
+      }
+    },
+  );
+
+  it.each([JAVASCRIPT_HTTP_PLUGIN, TYPESCRIPT_HTTP_PLUGIN])(
+    '$name keeps harmless getters, ordinary methods and independent CommonJS objects',
+    async (plugin) => {
+      const files = {
+        'safe.cjs': `const BASE='/safe'; module.exports={
+  BASE, get force(){ return this.BASE }, update(){ this.BASE='/changed' },
+  get factory(){ return function(){ this.BASE='/other' } }
+};`,
+        'local.cjs':
+          "var module={exports:{get force(){ delete this.BASE }}}; const BASE='/live'; exports.BASE=BASE;",
+        'replaced.cjs':
+          "module.exports={get force(){ delete this.BASE }}; const BASE='/fresh'; module.exports={BASE};",
+        'entry.cjs': `const safe=require('./safe.cjs'), local=require('./local.cjs'), fresh=require('./replaced.cjs');
+void safe.force;
+void safe.factory;
+axios.get(safe.BASE);
+axios.get(local.BASE);
+axios.get(fresh.BASE);`,
+      };
+      expect(consumers(await scanRepo(files, 'entry.cjs', plugin)).map(({ path }) => path)).toEqual(
+        ['/safe', '/live', '/fresh'],
+      );
+    },
+  );
+
   it('declines changed, escaped or shadowed CommonJS path objects', async () => {
     const files = {
       'removed.cjs': "const BASE_URL='/old'; module.exports={ BASE_URL }; module.exports={};",

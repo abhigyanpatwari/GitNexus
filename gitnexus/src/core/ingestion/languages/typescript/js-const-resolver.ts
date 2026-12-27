@@ -44,6 +44,7 @@ import { isCommonJsModule, isExportsObject } from './cjs-export-assignment.js';
 import {
   commonJsExportValues,
   isCjsPropertyRead,
+  isInvokedProperty,
   isStoredIdentifier,
 } from './cjs-module-exports.js';
 import { isDataModuleRequest, typeOnlyModuleElement } from './import-decomposer.js';
@@ -742,11 +743,9 @@ function recordBinding(
  * initialized, immutable strings with a proven local binding. */
 function recordCommonJsExports(
   root: Parser.SyntaxNode,
-  store: Parser.SyntaxNode,
   constants: ReadonlyMap<string, number>,
   { exports, constants: { literals } }: JsModuleFacts,
 ) {
-  if (isSymbolShadowed(store, 'module') || isSymbolShadowed(store, 'exports')) return;
   const { slots, named } = commonJsExportValues(root);
   for (const [key, value] of slots) {
     if (!isStoredIdentifier(value) || key.includes('.')) continue;
@@ -956,6 +955,14 @@ function requiredObjectBindings(key: string, file: JsModuleFacts, facts: JsRepoF
   return { names, modules: blocked };
 }
 
+function importedMemberName(member: Parser.SyntaxNode) {
+  const key = member.childForFieldName(member.type === 'member_expression' ? 'property' : 'index');
+  if (!key) return;
+  return key.type === 'property_identifier'
+    ? decodeIdentifierEscapes(key.text)
+    : literalStringOf(key);
+}
+
 // Retain the member that denotes the object, including namespace re-exports.
 // Only the linker can distinguish an object from a copied scalar.
 function unsafeObjectViews(
@@ -969,13 +976,9 @@ function unsafeObjectViews(
   for (let i = 0; i <= MAX_REEXPORT_HOPS; i++) {
     const parent = current.parent;
     if (!parent || parent.childForFieldName('object')?.id !== current.id) break;
-    const key =
-      parent.type === 'member_expression'
-        ? parent.childForFieldName('property')
-        : parent.childForFieldName('index');
-    if (!key) return;
-    const value =
-      key.type === 'property_identifier' ? decodeIdentifierEscapes(key.text) : literalStringOf(key);
+    // The receiver ends before the method key, even if that key is dynamic.
+    if (read && isInvokedProperty(parent)) return ref;
+    const value = importedMemberName(parent);
     if (!value || value.includes('.')) return;
     ref += '.' + value;
     if (!read) written.add(ref);
@@ -1014,7 +1017,11 @@ function unsafeRequire(node: Parser.SyntaxNode) {
   const value = outerReference(call);
   const parent = value.parent;
   if (parent?.type === 'variable_declarator' && parent.parent?.parent?.type === 'program') return;
-  if (isCjsPropertyRead(value, true)) return;
+  if (
+    isCjsPropertyRead(value, true) &&
+    (parent?.childForFieldName('object')?.id !== value.id || !isInvokedProperty(parent))
+  )
+    return;
   const module = requireSpecifierOf(call);
   if (module && !isBuiltin(module) && !isSymbolShadowed(node, 'require')) return module;
 }
@@ -1040,22 +1047,23 @@ function inspectObjectImports(root: Parser.SyntaxNode, imports: ModuleConstants[
     const name = spellings?.get(decoded) ?? decoded;
     if (decoded === 'require') noteRequire(unsafeRequire(node));
     const binding = imports.get(name);
-    if (!binding) return;
+    if (!binding || isBuiltin(binding.module)) return;
     const read = isRequiredObjectRead(node, name, seen);
     if (!read && isSymbolShadowed(node, decoded, root)) {
       shadowed ??= new Set();
       shadowed.add(name);
       return;
     }
-    if (!read) {
-      written.add(name);
-      if (binding.originalName === REQUIRE_BINDING) noteRequire(binding.module);
-    }
+    let receiver: string | undefined;
     if (
       node.parent?.childForFieldName('object')?.id === node.id ||
       node.parent?.type === 'parenthesized_expression'
     )
-      unsafeObjectViews(node, name, written, read);
+      receiver = unsafeObjectViews(node, name, written, read);
+    const target = read ? receiver : name;
+    if (!target || written.has(target) || (read && isSymbolShadowed(node, decoded, root))) return;
+    written.add(target);
+    if (target === name && binding.originalName === REQUIRE_BINDING) noteRequire(binding.module);
   }
 
   const kinds = ['identifier', 'shorthand_property_identifier', 'type_identifier'];
@@ -1226,7 +1234,7 @@ export function extractJsModuleFacts(
       facts.defaultExpression = recordModuleExport(stmt, facts) ?? facts.defaultExpression;
   }
   if (constants?.size && store && isCommonJsModule(root, filePath))
-    recordCommonJsExports(root, store, constants, facts);
+    recordCommonJsExports(root, constants, facts);
   return facts;
 }
 

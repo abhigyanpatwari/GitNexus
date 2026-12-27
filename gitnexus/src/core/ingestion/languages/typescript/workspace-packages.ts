@@ -324,8 +324,12 @@ function resolveNativePackageRoot(pkg: NodeWorkspacePackage, files: ReadonlySet<
     });
     if (hit !== null) return hit;
   }
+  return resolveNativeIndex(pkg.dir, files);
+}
+
+function resolveNativeIndex(dir: string, files: ReadonlySet<string>) {
   for (const extension of NODE_REQUIRE_EXTENSIONS) {
-    const index = joinRepoPath(pkg.dir, 'index' + extension);
+    const index = joinRepoPath(dir, 'index' + extension);
     if (files.has(index)) return index;
   }
   return null;
@@ -359,13 +363,15 @@ export function resolveNodeWorkspaceImport(
     return resolveLegacyPackage(pkg, subpath, allFiles, conditions);
   }
   if (!pkg.declaresExports && subpath === '')
-    return resolvePackageRootWithoutExports(pkg, allFiles, conditions);
+    return resolvePackageRootWithoutExports(pkg, allFiles, conditions, suffix);
+  if (conditions.nativeScript && !pkg.declaresExports && !pkg.subpathExports.size)
+    return resolveNativeSubpath(pkg, subpath, packages, allFiles, conditions);
   const stems = entryStemsFor(pkg, subpath, conditions);
   const selected = resolveExportStems(stems, pkg.declaresExports === true, allFiles, conditions);
-  if (selected !== undefined) return selected;
   // A published build may have an explicitly discovered source entry.
   // Never use it to bypass an absent, inactive or blocked root export.
-  if (!pkg.declaresExports || subpath !== '' || !stems.length) return null;
+  if (selected !== undefined || !pkg.declaresExports || subpath !== '' || !stems.length)
+    return selected ?? null;
   for (const entry of pkg.entries.slice(1)) {
     if (typeof entry !== 'string') continue;
     const hit = resolveFile(entry, allFiles, conditions);
@@ -393,8 +399,13 @@ function resolvePackageRootWithoutExports(
   pkg: NodeWorkspacePackage,
   files: ReadonlySet<string>,
   conditions: PackageConditions,
+  suffix: string,
 ) {
-  if (conditions.nativeScript) return resolveNativePackageRoot(pkg, files);
+  if (conditions.nativeScript) {
+    // import 'pkg/' requests a directory, not the package entry point.
+    if (suffix && conditions.loader === 'import') return null;
+    return resolveNativePackageRoot(pkg, files);
+  }
   // With no map to consult, the compiler uses the same directory lookup
   // as when exports are disabled. A workspace may only have source files.
   if (conditions.typescript) {
@@ -615,6 +626,47 @@ function entryStemsFor(
   // import would be broken in the real project too.
   if (pkg.declaresExports || pkg.subpathExports.size > 0) return [];
   return [joinRepoPath(pkg.dir, subpath)];
+}
+
+const directoryRequest = /(?:^|\/)\.{0,2}$/;
+
+function resolveNativeSubpath(
+  pkg: NodeWorkspacePackage,
+  subpath: string,
+  packages: NodeWorkspacePackages,
+  files: ReadonlySet<string>,
+  conditions: PackageConditions,
+) {
+  const relative = nativePackageSubpath(subpath, conditions.loader);
+  if (relative === undefined) return null;
+  if (!relative) return resolveNativePackageRoot(pkg, files);
+  const path = joinRepoPath(pkg.dir, relative);
+  if (conditions.loader === 'import' || !directoryRequest.test(subpath))
+    return resolveExportStems([path], false, files, conditions) ?? null;
+
+  // Only require accepts a directory. A trailing slash bypasses a sibling
+  // file. A nested manifest could redirect to its own main.
+  if (packages.packageModules?.has(path) || files.has(joinRepoPath(path, 'package.json')))
+    return null;
+  return resolveNativeIndex(path, files);
+}
+
+// The package directory is already a filesystem path. Only import decodes
+// the URL. Resolve dot segments before collapsing empty URL segments:
+// "dir//../x" selects dir/x via import and x via require.
+function nativePackageSubpath(subpath: string, loader: PackageConditions['loader']) {
+  const esm = loader === 'import';
+  const value = esm ? nodeUrlPath(subpath)?.replaceAll('\\', '/') : subpath;
+  if (!value || (esm && directoryRequest.test(value))) return;
+  if (!value.includes('/') && value !== '.' && value !== '..') return value;
+  const parts: string[] = [];
+  for (const part of value.split('/')) {
+    if (part === '..') {
+      if (!parts.length) return;
+      parts.pop();
+    } else if (part !== '.' && (esm || part)) parts.push(part);
+  }
+  return parts.filter(Boolean).join('/');
 }
 
 /**
@@ -1335,7 +1387,11 @@ function urlPathname(value: string) {
 
 /** Node decodes a file URL once. TypeScript probes the literal target. */
 export function nodeUrlPath(value: string): string | null {
-  const path = urlPathname(value);
+  // A relative URL follows a non-empty base. Strip trailing C0 and space
+  // before the query split. Percent-encoded whitespace is part of the path.
+  let end = value.length;
+  while (end && value.charCodeAt(end - 1) <= 32) end--;
+  const path = urlPathname(value.slice(0, end).replaceAll(/[\t\r\n]/g, ''));
   if (!path.includes('%')) return path;
   if (encodedSeparator.test(path)) return null;
   try {

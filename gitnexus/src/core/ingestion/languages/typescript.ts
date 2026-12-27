@@ -30,7 +30,6 @@ import type {
 import {
   typescriptClassConfig,
   javascriptClassConfig,
-  namespaceCallableName,
   resolveTsJsEnclosingTypeOwner,
   createTsJsClassExtractor,
 } from '../class-extractors/configs/typescript-javascript.js';
@@ -304,7 +303,7 @@ const tsExtractFunctionName = (
     node.type === 'function_signature'
   ) {
     const funcName = node.childForFieldName('name')?.text;
-    const identityName = funcName && namespaceCallableName(node, funcName);
+    const identityName = funcName && blockCallableIdentity(node, funcName);
     return identityName ? { funcName, identityName, label: 'Function' } : null;
   }
   if (!callableKinds.has(node.type)) return null;

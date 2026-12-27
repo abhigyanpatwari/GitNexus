@@ -161,6 +161,8 @@ import { synthesizeCjsModuleExports, wrapperThisBinding } from './cjs-module-exp
 import { boundNames, constFunctionResult, synthesizeTsLocalImports } from './local-loaders.js';
 import {
   applyCallableAliases,
+  selectedOperand,
+  tsJsCallableAlternatives,
   directlyConsumedPropertyAlias,
   immediateObjectResult,
 } from './callable-aliases.js';
@@ -486,6 +488,9 @@ const CALL_TAGS = [
 // Preserve the property span while normalizing the receiver path. A call,
 // index expression or other computed receiver cannot identify a module here.
 export function tsJsCallableReference(node: SyntaxNode) {
+  const selected = selectedOperand(node);
+  if (selected !== node && selected.type === 'identifier')
+    return { anchor: selected, name: canonicalTypeScriptName(selected.text) };
   // A function installed on a member is a qualified target with its own
   // declaration span. Its key alone is not a lexical reference.
   const assigned = callableKinds.has(node.type) && node.parent?.type === 'assignment_expression';
@@ -528,11 +533,7 @@ const TS_CALLABLE_CAPTURE_OPTIONS = {
   bindingNodeTypes: new Set(['variable_declarator']),
   assignmentNodeTypes: new Set(['assignment_expression', 'augmented_assignment_expression']),
   extractAssignment: callableAssignment,
-  valueAlternatives(node: SyntaxNode) {
-    if (node.type !== 'instantiation_expression') return;
-    const value = node.firstNamedChild;
-    return value ? [value] : [];
-  },
+  valueAlternatives: tsJsCallableAlternatives,
   identifierNodeTypes: new Set([
     'identifier',
     'property_identifier',
@@ -783,7 +784,7 @@ export function classifyMemberAccess(
 ): boolean {
   const callee = nodes['@reference.name'];
   if (grouped['@reference.call.free'] && callee?.type === 'parenthesized_expression') {
-    const value = unwrapTransparentReceiver(callee);
+    const value = selectedOperand(unwrapTransparentReceiver(callee));
     const name = value.type === 'instantiation_expression' ? codeChildren(value)[0] : value;
     // Member calls have their own match. A grouped call result is not another call of its producer.
     if (name?.type !== 'identifier') return false;

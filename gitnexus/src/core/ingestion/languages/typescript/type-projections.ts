@@ -11,7 +11,10 @@ import {
   type SymbolDefinition,
   type TypeRef,
 } from 'gitnexus-shared';
-import type { TypeReferenceBinding } from '../../scope-resolution/contract/scope-resolver.js';
+import type {
+  ElementAccessRoute,
+  TypeReferenceBinding,
+} from '../../scope-resolution/contract/scope-resolver.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import {
   bindsTypeParameter,
@@ -32,9 +35,11 @@ import {
   decodeReceiverChain,
   type DecodedReceiverChain,
 } from '../../utils/receiver-chain-codec.js';
+import { decodeStringLiteral } from '../../utils/ecmascript-literals.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import {
   canonicalTypeScriptName,
+  canonicalTypeSpelling,
   literalMethodName,
   hasParameterPropertyModifier,
   methodPropertyName,
@@ -44,15 +49,24 @@ import {
   unwrappedType,
 } from './identifiers.js';
 import {
+  arrayElement,
+  boundIndexSignature,
+  projectedSlot,
   atSource,
   declaredTupleOwner,
   indexedOwners,
   uniqueDeclaration,
 } from './index-signatures.js';
-import { isNamedType, nonNullableArms, stripNullableUnion, tsAppliedName } from './interpret.js';
+import {
+  isNamedType,
+  nonNullableArms,
+  qualifiedTypeHead,
+  stripNullableUnion,
+  tsAppliedName,
+} from './interpret.js';
 import { TUPLE_BINDING_PREFIX } from './tuple-elements.js';
 import { namedUnion } from './receiver-guards.js';
-import { isLiteralParameter } from './argument-evidence.js';
+import { isLiteralParameter, literalValue } from './argument-evidence.js';
 import { declarationScope, memberShape } from './module-kind.js';
 import { hasMethodModifier, isCallableFieldDefinition } from './callable-fields.js';
 import { literalBindings } from './callable-aliases.js';
@@ -66,7 +80,12 @@ import {
   indexReceiverGuards,
   snapshotGuard,
 } from './union-receiver.js';
-import { namespaceFieldOwner, staticIndexOwner } from './index-operand.js';
+import {
+  constrainedParameterAt,
+  namespaceFieldOwner,
+  staticIndexOwner,
+  validateTsIndexElement,
+} from './index-operand.js';
 
 // The key and owner names come from grammar nodes. Only their scopes and declaration
 // identities are deferred until imports and lexical bindings are available.
@@ -474,17 +493,27 @@ function projectionForParameter(type: SyntaxNode, parameter: string): Projection
   return mappedProjection(type, parameter);
 }
 
+function indexedProjection(type: SyntaxNode): Projection | undefined {
+  const container = type.firstNamedChild;
+  if (container?.type === 'array_type' && type.lastNamedChild?.text === 'number') {
+    const item = container.firstNamedChild;
+    if (!item) return;
+    const target = name(item);
+    return target ? { kind: 'alias', type: target } : typeAliasApplication(item);
+  }
+  const base =
+    container?.type === 'generic_type' ? canonicalTypeSpelling(container.text) : name(container);
+  const key = literal(type.lastNamedChild);
+  if (base && key) return { kind: 'index', base, key };
+}
+
 function projection(type: SyntaxNode, parameter?: string): Projection | undefined {
   if (type.hasError) return;
   if (type.type === 'member_expression') return importTypeAlias(type);
   if (parameter) return projectionForParameter(type, parameter);
   const alias = name(type);
   if (alias) return { kind: 'alias', type: alias };
-  if (type.type === 'lookup_type') {
-    const base = name(type.firstNamedChild);
-    const key = literal(type.lastNamedChild);
-    if (base && key) return { kind: 'index', base, key };
-  }
+  if (type.type === 'lookup_type') return indexedProjection(type);
   if (type.type === 'generic_type' && name(type.childForFieldName('name')) === 'Pick') {
     const args = type.childForFieldName('type_arguments');
     const base = name(args?.firstNamedChild);
@@ -1311,6 +1340,21 @@ function declaration(spelling: string, context: Context) {
   if (def?.declarationRange && isShapeLike(def.type)) return def;
 }
 
+/** Keep an opaque declared alias distinct from a spelling without an alias. */
+export function projectedParameterAlias(type: string, context: Context) {
+  const direct = primitiveResultAlias(type, context, true);
+  if (direct) return direct;
+  const owner = contractDeclaration(type, context);
+  if (!owner?.declarationRange || owner.type !== 'TypeAlias' || owner.typeParameters?.length)
+    return;
+  const fact = at(
+    workspaces.get(context.indexes.scopeTree),
+    owner.filePath,
+    owner.declarationRange,
+  );
+  return fact?.kind === 'opaque' ? (fact.argumentType ?? null) : null;
+}
+
 export function primitiveResultAlias(spelling: string, context: Context, argument = false) {
   const owner = declaration(spelling, context);
   if (owner?.type !== 'TypeAlias' || owner.typeParameters?.length) return;
@@ -1525,7 +1569,7 @@ function genericFieldType(
   const args = typeApplicationArguments(receiver.declaredSpelling ?? receiver.rawName);
   if (args?.length !== 1) return;
   const context = { scope: receiver.declaredAtScope, position: receiver.lookupPosition, indexes };
-  const type = canonicalTypeScriptName(args[0]);
+  const type = qualifiedTypeHead(args[0]);
   const def = declaration(type, context);
   if (def?.type === 'Class' || def?.type === 'Interface')
     return { def, declaredSpelling: type, scope: context.scope, position: context.position };
@@ -1618,6 +1662,147 @@ export function privateMemberOwner(site: ReferenceSite, indexes: ScopeResolution
     scope = indexes.scopeTree.getParent(scope.id);
   }
   return scope?.ownedDefs.find((def) => def.type === 'Class');
+}
+
+function boundArrayElement(base: string, receiver: TypeRef, context: Context) {
+  const { indexes } = context;
+  const item = arrayElement(base, receiver, indexes);
+  if (item) return declaration(tsAppliedName(item) ?? item, context);
+  if (!boundIndexSignature(tsAppliedName(base) ?? base, context)?.array) return;
+  const result = projectedSlot(receiver, receiver, base, 0, false, indexes);
+  if (!result) return;
+  return declaration(tsAppliedName(result.rawName) ?? result.rawName, {
+    scope: result.declaredAtScope,
+    position: result.lookupPosition,
+    indexes,
+  });
+}
+
+function indexedBoundOwner(base: string, key: string | undefined, context: Context) {
+  const { indexes, scope, position } = context;
+  let receiver: TypeRef = {
+    rawName: base,
+    source: 'annotation',
+    declaredAtScope: scope,
+    lookupPosition: position,
+  };
+  if (key === undefined) return boundArrayElement(base, receiver, context);
+  if (!isNamedType(base)) return;
+  const head = tsAppliedName(base) ?? base;
+  let owner = declaration(head, context);
+  if (owner?.type === 'TypeAlias') {
+    const alias = projectedCollectionAlias(head, receiver, indexes);
+    if (alias?.kind !== 'application' || !alias.argument) return;
+    if (alias.parameters?.length) {
+      if (alias.parameters.length !== 1 || alias.parameters[0].name !== alias.argument) return;
+    } else receiver = { ...alias.source, rawName: alias.type + '<' + alias.argument + '>' };
+    owner = declaration(alias.type, {
+      scope: alias.source.declaredAtScope,
+      position: alias.source.lookupPosition,
+      indexes,
+    });
+  }
+  if (owner) return fieldType(owner, key, indexes, false, receiver)?.def;
+}
+
+function indexedTypeBound(bound: string, context: Context) {
+  const open = bound.lastIndexOf('[');
+  if (open <= 0) return null;
+  const raw = bound.slice(open + 1, -1).trim();
+  const key = raw === 'number' ? undefined : decodeStringLiteral(raw);
+  if (key === null || (key !== undefined && !isNamedType(key))) return null;
+  return indexedBoundOwner(bound.slice(0, open).trimEnd(), key, context) ?? null;
+}
+
+// A type parameter owns its spelling even when its bound is opaque. Only
+// an exact declaration can supply a member, never a class named like T.
+export function constrainedReceiverOwner(
+  name: string,
+  scope: ScopeId,
+  indexes: ScopeResolutionIndexes,
+  member: string,
+): SymbolDefinition | null | undefined {
+  const owner = constrainedParameterAt(name, scope, indexes);
+  if (!owner) return;
+  const spelling = 'local' in owner ? name : owner.parameter.bound?.trim();
+  if (!spelling) return null;
+  const bound = canonicalTypeSpelling(spelling);
+  const context = { scope: owner.scope.id, position: owner.scope.range, indexes };
+  if (bound.endsWith(']')) return indexedTypeBound(bound, context);
+  const head = tsAppliedName(bound) ?? qualifiedTypeHead(bound);
+  if (!isNamedType(head)) return null;
+  const def = 'local' in owner ? owner.local : declaration(head, context);
+  if (!def || !isShapeLike(def.type) || declaringOwner(def, member, indexes) === undefined)
+    return null;
+  if (def.type !== 'TypeAlias') return def;
+  const binding: TypeRef = {
+    rawName: bound,
+    source: 'annotation',
+    declaredAtScope: context.scope,
+    lookupPosition: context.position,
+  };
+  const projected = projectedMember(binding, member, indexes, undefined, def);
+  return projected?.key === member ? projected.owner : null;
+}
+
+function constrainedArray(
+  owner: ReturnType<typeof constrainedParameterAt>,
+  indexes: ScopeResolutionIndexes,
+) {
+  const raw = owner?.parameter?.bound;
+  if (!owner || !raw) return;
+  const bound = raw.includes('.') && !/['"`]/u.test(raw) ? qualifiedTypeHead(raw) : raw;
+  return arrayElement(
+    bound,
+    {
+      rawName: bound,
+      source: 'annotation',
+      declaredAtScope: owner.scope.id,
+      lookupPosition: owner.scope.range,
+    },
+    indexes,
+  );
+}
+
+function projectedIndexKey(via: Extract<ElementAccessRoute, { kind: 'index' }>) {
+  const context = via.declarationContext;
+  const binding = context?.operandBinding;
+  if (!context || !binding || via.operand?.kind !== 'type') return;
+  const type = via.operand.value;
+  if (primitives.has(type) || !isNamedType(type)) return;
+  return projectedParameterAlias(type, {
+    scope: binding.declaredAtScope,
+    position: binding.lookupPosition,
+    indexes: context.indexes,
+  });
+}
+
+export function validateProjectedElement(container: string, via: ElementAccessRoute) {
+  if (via.kind !== 'index' || !via.selectedMember || !via.declarationContext)
+    return validateTsIndexElement(container, via);
+  const { scope, indexes, useSite } = via.declarationContext;
+  const owner = constrainedParameterAt(container, scope, indexes);
+  const item = constrainedArray(owner, indexes);
+  const key = projectedIndexKey(via);
+  const route =
+    key && typeof literalValue(key) === 'string'
+      ? { ...via, operand: { kind: 'type' as const, value: key } }
+      : via;
+  const slot = validateTsIndexElement(item ? item + '[]' : container, route, 'type', true);
+  if (!slot) return;
+  const at = item && owner ? owner.scope.id : scope;
+  let def = constrainedReceiverOwner(slot, at, indexes, via.selectedMember);
+  if (item && owner && def === undefined) {
+    def =
+      declaration(tsAppliedName(slot) ?? qualifiedTypeHead(slot), {
+        scope: at,
+        position: owner.scope.range,
+        indexes,
+      }) ?? null;
+  }
+  if (def === null || (def && key === null)) return via.rejectOperand?.();
+  if (def && useSite.atRange) indexedOwners.set(useSite.atRange, { def, declaredSpelling: slot });
+  return slot;
 }
 
 export function projectedOwner(
@@ -1798,6 +1983,7 @@ function projectedMember(
   member: string,
   indexes: ScopeResolutionIndexes,
   step?: MappedKey['step'],
+  selected?: SymbolDefinition,
 ) {
   if (!instanceAnnotation(receiver)) return;
   const workspace = workspaces.get(indexes.scopeTree);
@@ -1810,7 +1996,7 @@ function projectedMember(
   const spelling = receiver.declaredSpelling ?? receiver.rawName;
   const open = spelling.indexOf('<');
   const base = open < 0 ? spelling : spelling.slice(0, open).trim();
-  const alias = declaration(base, source);
+  const alias = selected ?? declaration(base, source);
   if (step === 'field' && (alias?.type === 'Class' || alias?.type === 'Interface'))
     return projectionTarget(alias, member);
   if (alias?.type !== 'TypeAlias' || !alias.declarationRange) return;
@@ -1870,10 +2056,8 @@ function resolveProjectedMember(
         return;
       if (member !== fact.key) return null;
       return projectionTarget(declaration(fact.base, context), member);
-    case 'index': {
-      const base = declaration(fact.base, context);
-      return projectionTarget(base && fieldType(base, fact.key, indexes)?.def, member);
-    }
+    case 'index':
+      return projectionTarget(indexedBoundOwner(fact.base, fact.key, context), member);
   }
 }
 
@@ -2012,7 +2196,8 @@ export function projectedChainOwner(site: ReferenceSite, indexes: ScopeResolutio
   const prototype = prototypeOwner(site, indexes, prototypeMethod, chain);
   if (prototype) return prototype;
   if (!chain || chain.truncated) return;
-  if (chain.steps.length !== 1) return nestedIndexOwner(site, indexes, chain);
+  if (chain.steps.length !== 1)
+    return indexedOwners.get(site.atRange) ?? nestedIndexOwner(site, indexes, chain);
   function guardedResult(result: ReturnType<typeof staticIndexOwner>) {
     if (!result) return;
     const def = guardedAliasOwner(result.def, undefined, site, indexes);

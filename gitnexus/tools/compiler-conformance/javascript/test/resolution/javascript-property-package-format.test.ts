@@ -101,6 +101,40 @@ it('changes only format-sensitive parse results on a package-only edit', async (
   }
 }, 120_000);
 
+it('invalidates script bindings when a package switches module format', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-script-package-'));
+  try {
+    const script = `function wrap(value) { return value }
+function choose() { return 1 }
+if (globalThis.enabled) { function choose() { return 2 } }
+const saved = wrap(choose)
+function read() { return saved() }`;
+    const fixture = await createFileResultsFixture(
+      root,
+      { 'script.js': script, 'ordinary.js': ordinarySource },
+      bundledParseWorker,
+    );
+    for (const type of [undefined, 'module', 'commonjs']) {
+      if (type) await writeFile(path.join(fixture.repo, 'package.json'), JSON.stringify({ type }));
+      const run = await fixture.run(type ? 'reuse' : 'cold');
+      const expected = [['File:script.js', 'Function:script.js:wrap']];
+      if (type === 'module')
+        expected.push(['Function:script.js:read', 'Function:script.js:choose']);
+      const calls = [...run.graph.iterRelationshipsByType('CALLS')]
+        .map(({ sourceId, targetId }) => [sourceId, targetId])
+        .sort();
+      expect(calls).toEqual(expected);
+      expect(graphIdentity(run.graph)).toEqual(graphIdentity((await fixture.run('none')).graph));
+      if (type) expect(run.parseCacheHitFileCount).toBe(1);
+      const replay = await fixture.run('reuse');
+      expect(replay.parseCacheHitFileCount).toBe(2);
+      expect(graphIdentity(replay.graph)).toEqual(graphIdentity(run.graph));
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 120_000);
+
 it('replaces persisted method and call rows when only package.json changes', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-persisted-property-'));
   const repo = path.join(root, 'repo');

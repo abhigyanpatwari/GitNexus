@@ -30,6 +30,14 @@ export const callableKinds: ReadonlySet<string> = new Set([
   'generator_function',
 ]);
 
+// Keep the function node so the provider can distinguish file-level blocks
+// and namespace members in both definition and caller identities.
+export const declaredCallableQuery = `(function_declaration
+  name: (identifier) @name) @definition.function @callable
+
+(generator_function_declaration
+  name: (identifier) @name) @definition.function @callable`;
+
 // The declaration owns the graph identity, including export wrappers (#2687).
 // Keep the expression for its own signature on const, let and var (#2693).
 const declarator = `(variable_declarator
@@ -78,11 +86,22 @@ function callableInitializer(declaration: SyntaxNode): SyntaxNode | undefined {
   return callback && !isComponentHelper(callback) ? callback : undefined;
 }
 
+/** Each unbraced function arm in a legacy script introduces a lexical block. */
+export function conditionalFunctionBlock(node: SyntaxNode) {
+  if (node.type !== 'function_declaration') return;
+  const parent = node.parent;
+  if (parent?.type === 'else_clause') return parent;
+  if (parent?.type !== 'if_statement') return;
+  const close = parent.childForFieldName('condition')?.lastChild;
+  if (close?.type === ')' && !close.isMissing) return close;
+}
+
 function moduleBindingScope(declaration: SyntaxNode): 'module' | 'block' | undefined {
   // A let/const initializer belongs to the for loop, outside its body block.
   let block =
-    declaration.parent?.type === 'lexical_declaration' &&
-    declaration.parent.parent?.type === 'for_statement';
+    !!conditionalFunctionBlock(declaration) ||
+    (declaration.parent?.type === 'lexical_declaration' &&
+      declaration.parent.parent?.type === 'for_statement');
   for (let parent = declaration.parent; parent; parent = parent.parent) {
     if (moduleBoundaries.has(parent.type)) return undefined;
     if (parent.type === 'statement_block' || parent.type === 'switch_body') block = true;
@@ -114,18 +133,15 @@ function repeatedModuleBindings(tree: SyntaxNode['tree']): ReadonlySet<string> {
 export function blockCallableIdentity(declaration: SyntaxNode, name: string): string | undefined {
   const qualified = namespaceCallableName(declaration, name);
   if (qualified) return qualified;
-  if (
-    declaration.type !== 'variable_declarator' ||
-    declaration.parent?.type !== 'lexical_declaration' ||
-    moduleBindingScope(declaration) !== 'block'
-  )
-    return;
+  const variable = declaration.type === 'variable_declarator';
+  if (variable && declaration.parent?.type !== 'lexical_declaration') return;
+  if (declaration.type === 'function_signature' || declaration.parent?.type === 'program') return;
+  if (moduleBindingScope(declaration) !== 'block') return;
   const tree = declaration.tree;
-  if (!tree) return;
-  if (!repeatedModuleBindings(tree).has(name)) return undefined;
+  if (!tree || !repeatedModuleBindings(tree).has(name)) return;
   // One lexical binding has one identity even when a wrapper takes multiple callbacks.
-  const initializer = callableInitializer(declaration);
-  return initializer && positionQualifiedCallableName(name, initializer.startPosition);
+  const callable = variable ? callableInitializer(declaration) : declaration;
+  return callable && positionQualifiedCallableName(name, callable.startPosition);
 }
 
 /** Grouping keeps the call's start outside the callable it invokes. */

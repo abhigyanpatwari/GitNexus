@@ -41,7 +41,10 @@ export function writtenArrayElement(spelling: string): string | undefined {
     .slice(0, -2)
     .replace(/^readonly\s+/u, '')
     .trim();
-  if (isNamedType(item) || tupleElements(item)) return item;
+  let end = item.length;
+  while (item.endsWith('[]', end)) end -= 2;
+  const leaf = end === item.length ? item : item.slice(0, end).trimEnd();
+  if (isNamedType(leaf) || tupleElements(leaf)) return item;
 }
 
 /** A leaf needs a single named owner. A nested tuple can feed another position. */

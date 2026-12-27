@@ -111,6 +111,9 @@ export function interpretJsTypeBinding(captures: CaptureMatch): ParsedTypeBindin
       const container = written.startsWith('ReadonlyArray') ? 'ReadonlyArray' : 'Array';
       return { ...binding, rawTypeName: container, declaredSpelling: container };
     }
+    // Nested applications can survive normalization. Do not let a later
+    // destructuring step reopen an array whose element is shadowed.
+    if (jsDocArrayElement(binding.rawTypeName)) return null;
     return { ...binding, declaredSpelling: binding.rawTypeName };
   }
   return written?.includes('|') ? jsUnionTypeBinding(binding, written, unionText) : binding;

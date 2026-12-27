@@ -41,7 +41,8 @@ import {
   numericLiteralValue,
 } from './identifiers.js';
 import { literalBindings } from './callable-aliases.js';
-import { isClassField } from './callable-fields.js';
+import { outerReference } from './default-factory.js';
+import { hasMethodModifier, isClassField } from './callable-fields.js';
 import type { LocalImportFacts } from './local-loaders.js';
 import { recordPossibleCommonJsDefault } from './module-kind.js';
 
@@ -640,6 +641,13 @@ export function synthesizeCjsDefaultExport(
   }
 }
 
+/** An invoked method can mutate its receiver through this, even when grouped. */
+export function isInvokedProperty(member: SyntaxNode) {
+  const callee = outerReference(member);
+  const call = callee.parent;
+  return call?.type === 'call_expression' && call.childForFieldName('function')?.id === callee.id;
+}
+
 /** A read may continue through another member. Its eventual use decides
  * whether the class or its members could have been overwritten. */
 export function isCjsPropertyRead(member: SyntaxNode, allowMemberValue = false): boolean {
@@ -687,20 +695,23 @@ export function isCjsPropertyRead(member: SyntaxNode, allowMemberValue = false):
 
 /** Both field initializers and method bodies bind this. Their computed
  * keys are evaluated in the enclosing context, as are arrow functions. */
-export function wrapperThisBinding(node: SyntaxNode): boolean {
+function thisBindingOwner(node: SyntaxNode): SyntaxNode | undefined {
   for (let parent = node.parent; parent; parent = parent.parent) {
-    if (isClassField(parent) && parent.childForFieldName('value')?.id === node.id) return false;
+    if (isClassField(parent) && parent.childForFieldName('value')?.id === node.id) return parent;
     if (parent.type === 'method_definition') {
-      if (node.type === 'statement_block' || node.type === 'formal_parameters') return false;
+      if (node.type === 'statement_block' || node.type === 'formal_parameters') return parent;
     } else if (
       parent.type === 'class_static_block' ||
       parent.type === 'generator_function' ||
       (FUNCTION_NODE_TYPES.has(parent.type) && parent.type !== 'arrow_function')
     )
-      return false;
+      return parent;
     node = parent;
   }
-  return true;
+}
+
+export function wrapperThisBinding(node: SyntaxNode): boolean {
+  return thisBindingOwner(node) === undefined;
 }
 
 function cjsExportAssignment(capture: CaptureMatch) {
@@ -880,6 +891,8 @@ function commonJsStores(
   const unsafe = new Set<string>();
   let objectStores: Map<string, ObjectStore> | undefined;
   let detached = false;
+  let moduleDetached = false;
+  let exportedObject: { id: number; mutable: boolean } | undefined;
 
   // Replacing exports only detaches the alias. Replacing module.exports
   // also discards the old properties. Follow only a direct object literal.
@@ -898,7 +911,10 @@ function commonJsStores(
     } else slots.clear();
     duplicates?.clear();
     const marker = facts && syntheticCapture('@reference.property-owner', owner, '');
-    if (named) namedExportFields(named, owner, fields);
+    if (named) {
+      exportedObject = { id: value.id, mutable: false };
+      namedExportFields(named, owner, fields);
+    }
     for (const [key, field] of fields) {
       const stored = ungroup(field.childForFieldName('value') ?? field);
       slots.set(key, stored);
@@ -974,9 +990,20 @@ function commonJsStores(
   function observe(owner: SyntaxNode | null) {
     if (!owner || !isExportsObject(owner)) return false;
     const member = owner.parent;
+    // A deferred write could have run before the module variable was reassigned.
+    if (moduleDetached && owner.type !== 'identifier')
+      return (
+        member !== null &&
+        directValue(member.type === 'assignment_expression' ? owner : member) !== null
+      );
     if (member?.type === 'assignment_expression') return replace(owner, directValue(owner));
     if (!member || member.childForFieldName('object')?.id !== owner.id) return false;
+    if (named && isInvokedProperty(member)) return false;
     if ((calls && snapshot(owner, member)) || isCjsPropertyRead(member)) return true;
+    return observeExportMember(owner, member);
+  }
+
+  function observeExportMember(owner: SyntaxNode, member: SyntaxNode) {
     const property = member.childForFieldName('property');
     const key = property
       ? canonicalTypeScriptName(property.text)
@@ -994,6 +1021,47 @@ function commonJsStores(
     storeCommonJsProperty(owner, key, directValue(member));
     return true;
   }
+  // A top-level var redeclares a wrapper parameter. A fresh initializer
+  // detaches that parameter only. A declaration without a value does nothing.
+  function detachWrapperVariable(node: SyntaxNode, spelling: string) {
+    if (!named) return;
+    const declaration = node.parent;
+    if (declaration?.childForFieldName('name')?.id !== node.id) return;
+    // A function declaration can replace the parameter before any store.
+    if (declaration.parent?.id === tree.root.id) return false;
+    if (
+      declaration.type !== 'variable_declarator' ||
+      declaration.parent?.parent?.id !== tree.root.id
+    )
+      return;
+    if (declaration.parent.type !== 'variable_declaration') return false;
+    const value = ungroup(declaration.childForFieldName('value'));
+    if (!value) return true;
+    if (value.type !== 'object') return false;
+    if (spelling === 'exports') return replace(node, value);
+    moduleDetached = true;
+    return true;
+  }
+
+  // Reading a getter can write to its receiver or pass it to another function.
+  // Track only the current HTTP export object. Arrows inherit the getter's this.
+  function intactReceiver(node: SyntaxNode) {
+    const owner = thisBindingOwner(node);
+    if (!owner) return false;
+    if (
+      exportedObject &&
+      node.type === 'this' &&
+      owner.type === 'method_definition' &&
+      owner.parent?.id === exportedObject.id &&
+      hasMethodModifier(owner, 'get')
+    ) {
+      const member = outerReference(node).parent;
+      if (!isCjsPropertyRead(node, true) || (member && isInvokedProperty(member)))
+        exportedObject.mutable = true;
+    }
+    return true;
+  }
+
   function intact(node: SyntaxNode) {
     if (
       node.type === 'type_identifier' &&
@@ -1013,12 +1081,15 @@ function commonJsStores(
       case 'eval':
         return node.parent?.type !== 'call_expression';
       case 'module':
-      case 'exports':
+      case 'exports': {
+        const declaration = detachWrapperVariable(node, spelling);
+        if (declaration !== undefined) return declaration;
         if (isSymbolShadowed(node, spelling, tree.root) || identityComparison(node)) return true;
         return observe(spelling === 'module' ? node.parent : node);
+      }
       case 'this':
       case 'arguments':
-        return !wrapperThisBinding(node);
+        return intactReceiver(node);
       default:
         if (
           aliases.has(spelling) &&
@@ -1031,7 +1102,7 @@ function commonJsStores(
   }
 
   const complete = tree.nodes.every(intact);
-  if (!complete) slots.clear();
+  if (!complete || exportedObject?.mutable) slots.clear();
   if (duplicates) for (const key of duplicates) slots.delete(key);
   for (const [alias, key] of reads) if (unsafe.has(alias)) blocked.add(key);
   invalidateCommonJsCalls(calls, complete, blocked);

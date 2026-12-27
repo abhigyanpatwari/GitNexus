@@ -179,6 +179,12 @@
             "conditional call sites preserve every supported branch and exclude comparison operands",
             "callback ownership follows the named function and keeps adjacent actions separate",
             "wrapped call sites preserve lexical bindings and group sibling callbacks by initializer",
+            "rejects recovery signatures when a saved callback receives invalid arguments",
+            "validates the original function when an identity wrapper returns it",
+            "keeps saved callbacks specific to their wrapper invocation in js",
+            "keeps saved callbacks specific to their wrapper invocation in ts",
+            "invokes the returned closure without mistaking a wrapper argument for its declaration in js",
+            "invokes the returned closure without mistaking a wrapper argument for its declaration in ts",
             "keeps component wrapper comparators out of the component in js",
             "keeps component wrapper comparators out of the component in ts"
           ]
@@ -238,7 +244,15 @@
         {
           "test": "javascript/test/resolution/callable-value-flow.test.ts",
           "cases": [
+            "keeps each unbraced conditional function in its own script block",
+            "invalidates block function writes in loop updates and later iterations",
+            "keeps block functions in their script variable environment",
+            "separates colliding block functions by declaration in strict.cjs",
+            "separates colliding block functions by declaration in module.mjs",
+            "separates colliding block functions by declaration in typed.ts",
             "keeps the last of 33 sequential assignments as the only reaching target",
+            "preserves only reachable callbacks after literal choices and later writes in choice.js",
+            "preserves only reachable callbacks after literal choices and later writes in choice.ts",
             "preserves a copied callback and its argument after 33 writes in app.js",
             "preserves a copied callback and its argument after 33 writes in app.ts",
             "suppresses rather than partially emitting an over-cap candidate set"
@@ -280,6 +294,8 @@
             "selects a Node URL before looking for any indexed implementation",
             "uses root exports across a package boundary only through an explicit link",
             "keeps Node package URLs distinct from direct require paths",
+            "decodes only native ESM subpaths inside a package without exports",
+            "rejects mixed exports maps for the whole package under both Node loaders",
             "keeps Node self-references inside their package with legacy compiler settings",
             "uses Node require without a package type outside the compiler project",
             "uses implicit Bundler resolution for included JavaScript under Preserve",
@@ -606,6 +622,9 @@
         {
           "test": "typescript/test/resolution/tuple-bindings.test.ts",
           "cases": [
+            "checks every merged array declaration for a tuple rest override",
+            "retains tuple rest elements through verified empty array augmentations",
+            "checks inherited numeric properties even when an array augmentation body is empty",
             "uses the applied arguments of tuple spreads and declines uncertain slots on replay",
             "projects only the required public field of a proven generic receiver",
             "keeps imported array rest bindings in their original scope",
@@ -878,6 +897,11 @@
         {
           "test": "typescript/test/resolution/tuple-bindings.test.ts",
           "cases": [
+            "selects a static string index for widened keys and exact properties for literals",
+            "selects a constrained receiver from its declaration and keeps value lookups separate",
+            "keeps Vue runtime array keys and JSDoc element resolution separate",
+            "prefers a nearer type declaration to an outer parameter with the same name",
+            "distinguishes constrained array elements from named properties through key aliases",
             "keeps indexed and saved elements anchored to their original declarations on replay",
             "keeps constructor indexes separate from instance indexes and follows guarded fields on replay",
             "selects named fields and numeric and string indexes by declaration on cold and replayed graphs",
@@ -957,6 +981,14 @@
         "javascript/test/resolution/javascript-type-inference.test.ts",
         "javascript/test/resolution/inferred-field-receiver-matrix.test.ts",
         "javascript/test/resolution/generic-field-receiver-matrix.test.ts",
+        {
+          "test": "javascript/test/resolution/runtime-receivers.test.ts",
+          "cases": [
+            "resolves JSDoc template constraints where they are declared on cold and cached calls",
+            "projects destructured JSDoc array slots in their template declaration scope",
+            "distinguishes a shadowed array element from a callable container in JSDoc"
+          ]
+        },
         "typescript/test/resolution/assigned-call-results.test.ts",
         {
           "test": "typescript/test/resolution/jsdoc-member-result.test.ts",

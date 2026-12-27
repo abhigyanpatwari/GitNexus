@@ -107,6 +107,7 @@ interface SignatureIndex {
   byId: ReadonlyMap<string, DeclaredSignature>;
   merged: ReadonlySet<string>;
   extensions: ReadonlyMap<string, DeclaredSignature>;
+  mergedArrays?: ReadonlyMap<string, DeclaredSignature>;
 }
 const signaturesByTree = new WeakMap<ScopeResolutionIndexes['scopeTree'], SignatureIndex>();
 
@@ -243,22 +244,23 @@ function* readableIndexMembers(members: readonly SyntaxNode[]) {
 
 const arrayInterfaceNames = new Set(['Array', 'ReadonlyArray', 'ArrayConstructor']);
 
+function arrayAugmentation(declaration: SyntaxNode, body: SyntaxNode): IndexSignature | undefined {
+  if (declaration.type !== 'interface_declaration' || body.hasError) return;
+  const name = canonicalTypeScriptName(declaration.childForFieldName('name')?.text ?? '');
+  // An empty augmentation proves the declaration adds no numeric
+  // properties. An absent signature leaves that question open.
+  if (arrayInterfaceNames.has(name)) return { namedProperties: [] };
+}
+
 function signatureFromMembers(
   body: SyntaxNode,
   declaration: SyntaxNode,
 ): IndexSignature | undefined {
   const members = body.namedChildren;
-  // Keep named array members so a known unrelated augmentation is
-  // distinguishable from an opaque one at a repeated tuple slot.
-  if (
-    !members.some(isIndexCandidate) &&
-    (declaration.type !== 'interface_declaration' ||
-      !arrayInterfaceNames.has(
-        canonicalTypeScriptName(declaration.childForFieldName('name')?.text ?? ''),
-      ))
-  )
-    return;
-  const fact: IndexSignature = {};
+  const fact: IndexSignature | undefined = members.some(isIndexCandidate)
+    ? {}
+    : arrayAugmentation(declaration, body);
+  if (!fact) return;
   for (const member of readableIndexMembers(members)) {
     if (member.isExtra) continue;
     if (member.type === 'index_signature') {
@@ -694,10 +696,20 @@ export function indexTsSignatures(
   if (invocations) registerIndexedInvocations(indexes.scopeTree, invocations, merged);
   const byId = new Map<string, DeclaredSignature>();
   const extensions = new Map<string, DeclaredSignature>();
+  let mergedArrays: Map<string, DeclaredSignature> | undefined;
   for (const signature of signatures) {
     const id = signature.def.nodeId;
     if (!merged.has(id)) byId.set(id, signature);
     else if (
+      signature.def.type === 'Interface' &&
+      signature.def.typeParameters?.length === 1 &&
+      arrayInterfaceNames.has(simpleName(signature.def) ?? '')
+    ) {
+      // Tuple slots inspect every visible declaration. No individual
+      // merged interface can supply an ordinary index on its own.
+      mergedArrays ??= new Map();
+      mergedArrays.set(id, signature);
+    } else if (
       !signature.def.typeParameters?.length &&
       (signature.def.type === 'Class' ||
         (signature.def.type === 'Interface' && signature.namedProperties && !signature.key))
@@ -706,7 +718,7 @@ export function indexTsSignatures(
       if (peer) extensions.set(peer, signature);
     }
   }
-  signaturesByTree.set(indexes.scopeTree, { byId, merged, extensions });
+  signaturesByTree.set(indexes.scopeTree, { byId, merged, extensions, mergedArrays });
 }
 
 export function uniqueDeclaration(
@@ -973,7 +985,7 @@ export function tupleArrayOverridden(index: number, immutable: boolean, context:
   if (!module) return true;
   const signatures = signaturesByTree.get(indexes.scopeTree);
   for (const def of globalArrayMembers(module, immutable ? 'ReadonlyArray' : 'Array', indexes)) {
-    const base = signatures?.byId.get(def.nodeId);
+    const base = signatures?.byId.get(def.nodeId) ?? signatures?.mergedArrays?.get(def.nodeId);
     if (!base || base.base) return true;
     const property = base.namedProperties?.find(({ name }) => name === String(index));
     if (property && (!property.value || property.value !== def.typeParameters?.[0]?.name))

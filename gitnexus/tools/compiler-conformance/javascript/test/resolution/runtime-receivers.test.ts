@@ -1,5 +1,247 @@
+import assert from 'node:assert/strict';
 import { it } from 'node:test';
+import { locatedCalls } from '../../../native/graph.mjs';
+import { comparePublishedCalls } from '../../../typescript/check.mjs';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
+import { javascriptReport } from '../../compiler-report.mjs';
+
+it('resolves JSDoc template constraints where they are declared on cold and cached calls', async () => {
+  const files = {
+    'models.js': `export class Blue { save() {} }
+export class Red { save() {} }`,
+    'app.js': `import { Blue, Red } from './models.js';
+class T { save() {} }
+/** @template {Blue} T
+ * @param {T} value
+ * @param {T[]} items */
+export function direct(value, items) {
+  class Blue { save() {} }
+  value.save();
+  items[0].save();
+}
+/** @template {Red} T
+ * @param {ReadonlyArray<T>} items */
+export const nested = (items) => {
+  class Red { save() {} }
+  items[0].save();
+};
+/** @param {T} value */
+export function ordinary(value) { value.save(); }
+/** @template {Blue} U, T
+ * @param {U} value
+ * @param {T} unknown */
+export function first(value, unknown) { value.save(); unknown.save(); }
+/** @template T
+ * @param {T} value */
+export function opaque(value) { value.save(); }
+/** @template {Blue} T
+ * @param {T[]|null} values */
+export function nullable(values) { values?.[0].save(); }
+/** @template {Red} T
+ * @param {(T|undefined)} x */
+export function maybe(x) { x?.save(); }
+/** @template {Blue} T
+ * @param {Array<T>} items */
+export function array(items) {
+  class Array { save() {} }
+  items[0].save(); items.save();
+}
+/** @template {Blue} T
+ * @param {T[][]} grid
+ * @param {Array<T[]>} rows */
+export function deep(grid, rows) {
+  grid[0][0].save(); rows[0][0].save();
+  grid[0].save(); rows.save();
+}`,
+    'list.js': `class T { save() {} }
+class Blue { save() {} }
+/** @template X */
+class Array { save() {} get 0() { return 0; } }
+/** @template Y */
+class ReadonlyArray { save() {} get 0() { return 0; } }
+/** @template {Blue} T
+ * @param {T[]} sugar
+ * @param {Array<T>} a
+ * @param {ReadonlyArray<T>} b */
+export function custom(sugar, a, b) {
+  a.save(); b.save(); sugar[0].save();
+  a[0].save(); b[0].save(); sugar.save();
+}`,
+  };
+  await assertCachedCalls(
+    files,
+    [
+      'Function:app.js:direct -> Method:models.js:Blue.save#0',
+      'Function:app.js:direct -> Method:models.js:Blue.save#0',
+      'Function:app.js:nested -> Method:models.js:Red.save#0',
+      'Function:app.js:ordinary -> Method:app.js:T.save#0',
+      'Function:app.js:first -> Method:models.js:Blue.save#0',
+      'Function:app.js:nullable -> Method:models.js:Blue.save#0',
+      'Function:app.js:maybe -> Method:models.js:Red.save#0',
+      'Function:app.js:array -> Method:models.js:Blue.save#0',
+      'Function:app.js:deep -> Method:models.js:Blue.save#0',
+      'Function:app.js:deep -> Method:models.js:Blue.save#0',
+      'Function:list.js:custom -> Method:list.js:Array.save#0',
+      'Function:list.js:custom -> Method:list.js:ReadonlyArray.save#0',
+      'Function:list.js:custom -> Method:list.js:Blue.save#0',
+    ],
+    ({ repoPath, usedWorkerPool, graph }) => {
+      if (!usedWorkerPool) return;
+      const report = javascriptReport({
+        root: repoPath,
+        files: Object.keys(files),
+        names: new Set(['save']),
+      });
+      assert.deepEqual(report.diagnostics, [
+        'app.js:22:62 TS2339',
+        'app.js:25:38 TS2339',
+        'app.js:36:25 TS2339',
+        'app.js:43:10 TS2339',
+        'app.js:43:23 TS2339',
+        'list.js:13:7 TS2339',
+        'list.js:13:20 TS2339',
+        'list.js:13:34 TS2339',
+      ]);
+      comparePublishedCalls(report.publishedCalls, locatedCalls(graph), []);
+    },
+  );
+});
+
+it('projects destructured JSDoc array slots in their template declaration scope', async () => {
+  const files = {
+    'models.js': `export class Blue { save() {} }
+export class Red { save() {} }`,
+    'app.js': `import { Blue, Red } from './models.js';
+class T { save() {} }
+/** @template {Blue} T
+ * @param {T[]} xs
+ * @param {Array<ReadonlyArray<T>>} rows */
+export function pick(xs, rows) {
+  class Blue { save() {} }
+  const [item, ...tail] = xs;
+  const [[nested]] = rows;
+  item.save();
+  tail[0].save();
+  nested.save();
+  tail.save();
+}
+/** @template {Red} T
+ * @param {T[][]} grid
+ * @param {ReadonlyArray<T>} xs */
+export function unwrap(grid, xs) {
+  const [row] = grid;
+  const [cell] = row;
+  const [, second] = xs;
+  cell.save();
+  second.save();
+  row.save();
+}
+/** @template T
+ * @param {Array<Array<T>>} rows
+ * @param {T[]} xs */
+export function opaque(rows, xs) {
+  const [[nested]] = rows;
+  const [item] = xs;
+  nested.save();
+  item.save();
+}
+/** @param {T[]} xs */
+export function plain(xs) { const [item] = xs; item.save() }`,
+  };
+  await assertCachedCalls(
+    files,
+    [
+      'Function:app.js:pick -> Method:models.js:Blue.save#0',
+      'Function:app.js:pick -> Method:models.js:Blue.save#0',
+      'Function:app.js:pick -> Method:models.js:Blue.save#0',
+      'Function:app.js:unwrap -> Method:models.js:Red.save#0',
+      'Function:app.js:unwrap -> Method:models.js:Red.save#0',
+      'Function:app.js:plain -> Method:app.js:T.save#0',
+    ],
+    ({ repoPath, usedWorkerPool, graph }) => {
+      if (!usedWorkerPool) return;
+      const report = javascriptReport({
+        root: repoPath,
+        files: Object.keys(files),
+        names: new Set(['save']),
+      });
+      assert.deepEqual(report.diagnostics, [
+        'app.js:13:7 TS2339',
+        'app.js:24:6 TS2339',
+        'app.js:32:9 TS2339',
+        'app.js:33:7 TS2339',
+      ]);
+      comparePublishedCalls(report.publishedCalls, locatedCalls(graph), []);
+    },
+  );
+});
+
+it('distinguishes a shadowed array element from a callable container in JSDoc', async () => {
+  const files = {
+    'app.js': `export class T { save() {} }
+class Item { save() {} }
+/** @template T
+ * @param {T[]} xs
+ * @param {ReadonlyArray<T>} ys */
+export function opaque(xs, ys) {
+  xs.save();
+  ys.save();
+  xs[0].save();
+}
+/** @template {Item} T @param {T[]} xs */
+export function bound(xs) { xs[0].save(); xs.save(); }
+/** @param {Item[]} xs */
+export function ordinary(xs) { xs[0].save(); xs.save(); }
+/** @param {T} item */
+export function concrete(item) { item.save() }
+/** @template T @param {T} current */
+export function outer(current) {
+  /** @param {T[]} xs @param {Array<T>} ys */
+  function inner(xs, ys) { xs.save(); ys.save(); }
+}
+/** @template {Item} T @param {T} current */
+export function owner(current) {
+  current.save();
+  /** @param {ReadonlyArray<T>} xs */
+  function inner(xs) { xs.save(); }
+}`,
+    'custom.js': `class T { save() {} }
+/** @template V */
+class Array { save() {} get 0() { return 1; } }
+/** @template T @param {Array<T>} xs */
+export function local(xs) { xs.save(); xs[0].save(); }`,
+  };
+  await assertCachedCalls(
+    files,
+    [
+      'Function:app.js:bound -> Method:app.js:Item.save#0',
+      'Function:app.js:ordinary -> Method:app.js:Item.save#0',
+      'Function:app.js:concrete -> Method:app.js:T.save#0',
+      'Function:app.js:owner -> Method:app.js:Item.save#0',
+      'Function:custom.js:local -> Method:custom.js:Array.save#0',
+    ],
+    ({ repoPath, usedWorkerPool, graph }) => {
+      if (!usedWorkerPool) return;
+      const report = javascriptReport({
+        root: repoPath,
+        files: Object.keys(files),
+        names: new Set(['save']),
+      });
+      assert.deepEqual(report.diagnostics, [
+        'app.js:7:5 TS2339',
+        'app.js:8:5 TS2339',
+        'app.js:9:8 TS2339',
+        'app.js:12:45 TS2339',
+        'app.js:14:48 TS2339',
+        'app.js:20:30 TS2339',
+        'app.js:20:41 TS2339',
+        'app.js:26:26 TS2339',
+        'custom.js:5:45 TS2339',
+      ]);
+      comparePublishedCalls(report.publishedCalls, locatedCalls(graph), []);
+    },
+  );
+});
 
 for (const file of ['dynamic.js', 'dynamic.ts']) {
   const fn = (name: string) => 'Function:' + file + ':' + name;

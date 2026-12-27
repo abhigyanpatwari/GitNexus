@@ -88,6 +88,7 @@ import {
   contractDeclaration,
   projectionDeclarations,
   primitiveResultAlias,
+  projectedParameterAlias,
 } from './type-projections.js';
 import { mapLookupResult, saveMemberResult } from './range-bindings.js';
 import { acceptsEnum, enumArgument, indexEnumArguments } from './enum-arguments.js';
@@ -2179,16 +2180,7 @@ type ParameterContext = Parameters<typeof primitiveResultAlias>[1];
 
 function primitiveParameterAlias(type: string, context: ParameterContext) {
   if (comparablePrimitive(type) || !isNamedType(type)) return;
-  const direct = primitiveResultAlias(type, context, true);
-  if (direct) return direct;
-  // Follow plain aliases in their declaring scopes using the bounded contract walk.
-  const owner = contractDeclaration(type, context);
-  const at = owner?.declarationRange;
-  if (!at || owner.type !== 'TypeAlias' || owner.typeParameters?.length) return;
-  const fact = projectionDeclarations(context.indexes)?.get(owner.filePath)?.projections?.[
-    at.startLine + ':' + at.startCol
-  ];
-  return fact?.kind === 'opaque' ? fact.argumentType : undefined;
+  return projectedParameterAlias(type, context) ?? undefined;
 }
 
 function voidCandidates(type: string) {

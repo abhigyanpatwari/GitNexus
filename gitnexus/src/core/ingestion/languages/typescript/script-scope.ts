@@ -1,5 +1,6 @@
 import type { Range } from 'gitnexus-shared';
 import { hasEsmSyntax } from '../../ts-js-export-marker.js';
+import { treeParseContext } from '../../file-parse-context.js';
 import { LOOP_TYPES } from './property-assignment-loop.js';
 import {
   FUNCTION_NODE_TYPES,
@@ -47,6 +48,17 @@ function loopEvalStart(loop: SyntaxNode, call: SyntaxNode) {
   return initializer?.endPosition ?? loop.startPosition;
 }
 
+/** A loop can revisit an earlier call after a block has assigned its outer
+ * binding. The initializer of a classic for loop still sees the prior value. */
+export function blockFunctionAssignment(node: SyntaxNode) {
+  let start = node.endPosition;
+  for (let parent = node.parent; parent; parent = parent.parent) {
+    if (FUNCTION_NODE_TYPES.has(parent.type) || parent.type === 'generator_function') break;
+    if (LOOP_TYPES.has(parent.type)) start = loopEvalStart(parent, node) ?? start;
+  }
+  return { startLine: start.row + 1, startCol: start.column };
+}
+
 function evalScope(call: SyntaxNode) {
   if (!isDirectEval(call)) return;
   let owner: SyntaxNode | undefined;
@@ -75,6 +87,15 @@ export function beforeEval(at: Range, call: Range) {
   return at.endLine < call.endLine || (at.endLine === call.endLine && at.endCol < call.endCol);
 }
 
+export function isSloppyScript(root: SyntaxNode, source: string, file: string) {
+  return (
+    fixedNodeModuleFormat(file) !== 'esm' &&
+    treeParseContext(root.tree) !== 'module' &&
+    !strictBody(root) &&
+    !hasEsmSyntax(root, source)
+  );
+}
+
 /** Record uncertain name lookups in the lexical pass. Modules and strict
  * functions cannot introduce new local bindings through direct eval. */
 export function scriptScopeCapture(
@@ -83,13 +104,7 @@ export function scriptScopeCapture(
   source: string,
   file: string,
 ) {
-  if (
-    !facts ||
-    !/\bwith\s*[(/]|\beval\b|\\u/u.test(source) ||
-    fixedNodeModuleFormat(file) === 'esm' ||
-    strictBody(root) ||
-    hasEsmSyntax(root, source)
-  )
+  if (!facts || !/\bwith\s*[(/]|\beval\b|\\u/u.test(source) || !isSloppyScript(root, source, file))
     return;
   return (node: SyntaxNode, aliases?: Readonly<Record<string, string>>) => {
     if (node.type === 'variable_declarator') {

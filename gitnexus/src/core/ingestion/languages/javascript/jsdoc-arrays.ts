@@ -1,6 +1,9 @@
 import type { CaptureMatch, NameClaim } from 'gitnexus-shared';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
+import { MAX_CHAIN_DEPTH } from '../../utils/call-analysis.js';
 import { tsAwaitedType } from '../typescript/awaited.js';
+import { stripNullableUnion } from '../typescript/interpret.js';
+import { stripOuterBalancedParens } from './union-receiver.js';
 import { sourceRangeKey, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { canonicalTypeScriptName } from '../typescript/identifiers.js';
 
@@ -159,7 +162,7 @@ function jsDocAliasShadows(nodes: readonly SyntaxNode[]): Set<string> {
 
 const TYPE_NAMES = new RegExp(IDENTIFIER, 'gu');
 const TEMPLATE_PARAMETERS = new RegExp(
-  String.raw`${TAG_START}template\s+(?:\{[^@]*\}\s*)?\[?(${IDENTIFIER}(?:\s*,\s*${IDENTIFIER})*)`,
+  String.raw`${TAG_START}template\s+(?:\{([^@]*)\}\s*)?\[?(${IDENTIFIER}(?:\s*,\s*${IDENTIFIER})*)`,
   'gmu',
 );
 
@@ -207,7 +210,7 @@ function templateText(doc: SyntaxNode | null | undefined) {
 function hasTemplateParameter(node: SyntaxNode, typeNames: ReadonlySet<string>): boolean {
   const text = templateText(documentationNode(node));
   if (!text) return false;
-  for (const [, params] of text.matchAll(TEMPLATE_PARAMETERS)) {
+  for (const [, , params] of text.matchAll(TEMPLATE_PARAMETERS)) {
     if (splitCommaList(params).some((name) => typeNames.has(name))) return true;
   }
   return false;
@@ -238,22 +241,71 @@ export function jsDocTypeShadows(nodes?: readonly SyntaxNode[]) {
   };
 }
 
+/** A constraint applies only to the first parameter in a comma-separated tag. */
+export function jsDocTemplateBound(
+  text: string,
+  declaration: SyntaxNode,
+  scope: string | undefined,
+  shadowed: ReturnType<typeof jsDocTypeShadows>,
+  capture: ReturnType<typeof jsDocArrayTypeCaptures>,
+): ReturnType<typeof jsDocArrayTypeCaptures> {
+  const bounds = new Map<string, string>();
+  for (const [, raw, parameters] of joinJsDocLines(text).matchAll(TEMPLATE_PARAMETERS)) {
+    const bound = raw?.trim();
+    const supported =
+      scope && bound && bound.match(TYPE_NAMES)?.[0] === bound && !shadowed(declaration, [bound]);
+    for (const [index, name] of splitCommaList(parameters).entries())
+      bounds.set(name, index === 0 && supported && !bounds.has(name) ? bound : 'unknown');
+  }
+  return (node, type) => {
+    const written = stripNullableUnion(stripOuterBalancedParens(type)).replace(/\s+/gu, '');
+    let parameter = written;
+    for (let depth = 0; depth < MAX_CHAIN_DEPTH; depth++) {
+      const element = jsDocArrayElement(parameter);
+      if (!element) break;
+      parameter = element;
+    }
+    const target = bounds.get(parameter);
+    if (!target) return capture(node, type);
+    if (!scope) return capture(node, parameter === written ? 'unknown' : type);
+    const container = ARRAY_APPLICATION.exec(written)?.[1];
+    // Replace only the leaf, preserving nested Array and ReadonlyArray owners.
+    const at = written.lastIndexOf(parameter);
+    const projected = written.slice(0, at) + target + written.slice(at + parameter.length);
+    let result = capture(node, projected, declaration.parent ?? declaration);
+    // A local Array class owns the container's methods. A JSDoc alias has no
+    // such guarantee, even when a class with the same name is also present.
+    if (container && result['@jsdoc.shadowed-array']) {
+      result = capture(node, shadowed(declaration, [container]) ? 'unknown' : container);
+    } else if (target === 'unknown' && parameter !== written) return capture(node, type);
+    return {
+      ...result,
+      '@type.lookup-scope': syntheticCapture('@type.lookup-scope', node, scope),
+    };
+  };
+}
+
 /** The element hook sees only the spelling. Retain the lexical decision with its JSDoc binding. */
 export function jsDocArrayTypeCaptures(
   matches: readonly CaptureMatch[],
   shadowed = jsDocTypeShadows(),
 ) {
   let containers: Set<string> | undefined;
-  return (node: SyntaxNode, type: string): CaptureMatch => {
+  return (node: SyntaxNode, type: string, scope = node): CaptureMatch => {
     const capture = syntheticCapture('@type-binding.type', node, type);
     const result = { '@type-binding.type': capture };
     if (!jsDocArrayElement(type)) return result;
     const container = ARRAY_APPLICATION.exec(type.replace(/\s+/gu, ''))?.[1];
     if (container) containers ??= arrayContainerShadows(matches, node.tree.rootNode);
-    if (!shadowed(node, type.match(TYPE_NAMES) ?? [], container, containers)) return result;
+    if (!shadowed(scope, type.match(TYPE_NAMES) ?? [], container, containers)) return result;
     return {
       ...result,
       '@jsdoc.shadowed-array': syntheticCapture('@jsdoc.shadowed-array', node, '1'),
+      // A template can be declared on an enclosing function. Preserve its
+      // annotation, but never promote a hidden element to the array's owner.
+      ...((!container || !shadowed(scope, [], container, containers)) && {
+        '@type-binding.untyped': syntheticCapture('@type-binding.untyped', node, '1'),
+      }),
     };
   };
 }

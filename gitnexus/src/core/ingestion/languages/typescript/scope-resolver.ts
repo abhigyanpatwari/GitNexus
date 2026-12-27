@@ -63,6 +63,8 @@ import {
   bindImportTypeReferences,
   indexTypeProjections,
   projectedChainOwner,
+  validateProjectedElement,
+  constrainedReceiverOwner,
 } from './type-projections.js';
 import { rejectInstanceFieldInvocation, resolveLiteralReceiverMember } from './receiver-binding.js';
 import { suppressDestructuredReceiver } from './destructured-receiver.js';
@@ -92,7 +94,7 @@ import {
 import { loadJsResolutionConfig } from './resolution-config-files.js';
 import type { TsconfigIndex } from './tsconfig.js';
 import type { NodeWorkspacePackages, WorkspacePackageOptions } from './workspace-packages.js';
-import { tsElementType, validateTsIndexElement } from './index-operand.js';
+import { tsElementType } from './index-operand.js';
 import {
   isAwaitedAssignment,
   tsAwaitedResult,
@@ -199,7 +201,21 @@ const typescriptScopeResolver: ScopeResolver = {
     const assigned = assignedUnionOwner(...args);
     if (assigned !== undefined) return assigned;
     const narrowed = representativeUnionOwner(...args);
-    return narrowed === undefined ? narrowedReceiverOwner(args[0], args[1], args[2]) : narrowed;
+    if (narrowed !== undefined) return narrowed;
+    const [receiver, site, indexes] = args;
+    const guarded = narrowedReceiverOwner(receiver, site, indexes);
+    if (
+      guarded !== undefined ||
+      receiver.lookupPurpose === 'value' ||
+      receiver.source === 'constructor-inferred'
+    )
+      return guarded;
+    return constrainedReceiverOwner(
+      receiver.declaredSpelling ?? receiver.rawName,
+      receiver.declaredAtScope,
+      indexes,
+      site.name,
+    );
   },
   resolveReceiverChainOwner: (site, scopes) =>
     nestedLiteralTargets.get(site)?.owner ??
@@ -236,7 +252,7 @@ const typescriptScopeResolver: ScopeResolver = {
   // accessor route yields nothing here — but it is now the same hook rather
   // than a second one left undefined.
   elementTypeOf: tsElementType,
-  indexValidationElementType: validateTsIndexElement,
+  indexValidationElementType: validateProjectedElement,
   qualifiedTypeLookupSpelling: tsQualifiedTypeLookupSpelling,
   stripTypePreservingDecoration: tsReceiverName,
   qualifiedTypeMemberKind: (owner) => (owner.type === 'Enum' ? 'Property' : undefined),

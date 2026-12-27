@@ -4,7 +4,12 @@ import {
   lookupNameClaim,
   typeParameterAt,
 } from '../../scope-resolution/scope/walkers.js';
-import type { IndexOperand, ReferenceSite } from 'gitnexus-shared';
+import {
+  soleBindingDefinition,
+  type IndexOperand,
+  type ReferenceSite,
+  type ScopeId,
+} from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 import { indexOnlyElementType } from '../../type-extractors/shared.js';
@@ -1134,8 +1139,11 @@ function constructorIndexKey(
       ? operand.value
       : indexKeyType(indexAccessRoute(operand, site, indexes, {}).operand?.value);
   if (!key) return;
-  const token = exactProperty({ kind: 'literal', value: key });
   // A widened operand selects the index signature without naming a field.
+  const token =
+    !prototype && key === WIDENED_STRING
+      ? 'string'
+      : exactProperty({ kind: 'literal', value: key });
   if (
     !token ||
     (token !== 'number' && token !== 'string' && !/^[hp]:/u.test(token)) ||
@@ -1287,6 +1295,7 @@ function indexedTupleElement(
   slots: readonly string[],
   via: IndexRoute,
   container: string,
+  projectParameter: boolean,
   signature?: ReturnType<typeof boundIndexSignature>,
   immutable = container.startsWith('readonly'),
 ): string | undefined {
@@ -1366,11 +1375,17 @@ function indexedTupleElement(
   // An in-bounds slot can have a private owner. Validate the position without
   // publishing the inaccessible spelling as a name in the consumer.
   if (signature && !slot && via.rejectOperand) return 'unknown';
-  if (slot) return indexedTupleSlot(slot, context);
+  if (slot) return indexedTupleSlot(slot, context, projectParameter);
 }
 
-function indexedTupleSlot(slot: string, context: NonNullable<IndexRoute['declarationContext']>) {
+function indexedTupleSlot(
+  slot: string,
+  context: NonNullable<IndexRoute['declarationContext']>,
+  projectParameter: boolean,
+) {
   if (bindsTypeParameter(context.scope, slot, context.indexes)) {
+    // The TS provider validates a final parameter against its own declaration scope.
+    if (projectParameter) return slot;
     // Erasing Box<A> | B to Box would invent an owner. Keep a verified
     // parameter so dispatch resolves its bound where it was declared.
     const bound = typeParameterAt(context.scope, slot, context.indexes)?.parameter.bound;
@@ -1385,13 +1400,17 @@ function checkedTsElement(
   container: string,
   via: ElementAccessRoute,
   previous: string | undefined,
+  projectParameter = false,
 ): string | undefined {
   if (via.kind !== 'index') return previous;
   const tuple = tupleElements(container);
   if (tuple) {
     // The chain walker probes whether an intermediate spelling is itself indexable.
     if (!via.operand && !via.declarationContext) return container;
-    return indexedTupleElement(tuple, resolveEnumOperand(via), container) ?? via.rejectOperand?.();
+    return (
+      indexedTupleElement(tuple, resolveEnumOperand(via), container, projectParameter) ??
+      via.rejectOperand?.()
+    );
   }
   if (
     (container.startsWith('readonly') || container.startsWith('[')) &&
@@ -1407,7 +1426,7 @@ function checkedTsElement(
   if (operand === 'invalid') return via.rejectOperand?.();
   const context = via.declarationContext;
   if (!operand || !context) return previous;
-  return selectedTsElement(container, resolved, previous, context, operand);
+  return selectedTsElement(container, resolved, previous, context, operand, projectParameter);
 }
 
 function broadTypeParameter(
@@ -1479,18 +1498,50 @@ function indexMemberElement(
     indexedOwners.set(context.useSite.atRange, owner);
 }
 
+// A nearer lexical declaration can reuse an outer type parameter's name.
+export function constrainedParameterAt(
+  name: string,
+  scope: ScopeId,
+  indexes: ScopeResolutionIndexes,
+) {
+  if (!bindsTypeParameter(scope, name, indexes)) return;
+  let owner = typeParameterAt(scope, name, indexes);
+  for (let depth = 0; owner && depth < MAX_CHAIN_DEPTH; depth++) {
+    if (scope !== owner.scope.id) {
+      const claim = lookupNameClaim(scope, name, indexes, { purpose: 'type' });
+      if (claim.scope && indexes.scopeTree.getAncestors(claim.scope.id).includes(owner.scope.id))
+        return {
+          scope: claim.scope,
+          local: soleBindingDefinition(claim.bindings),
+          parameter: undefined,
+        };
+    }
+    const bound = owner.parameter.bound;
+    if (!bound || !bindsTypeParameter(owner.scope.id, bound, indexes)) break;
+    name = bound;
+    scope = owner.scope.id;
+    owner = typeParameterAt(scope, name, indexes);
+  }
+  return owner;
+}
+
 function selectedTsElement(
   container: string,
   via: IndexRoute,
   previous: string | undefined,
   context: NonNullable<IndexRoute['declarationContext']>,
   operand: OperandType,
+  projectParameter: boolean,
 ): string | undefined {
-  if (!via.operand) return previous;
+  // checkedTsElement has established an operand and a declaration context.
   // Only the outer application can supply a fallback element. In Item<T>[]
   // the subscript selects an array slot, never a property of Item.
   const name = tsAppliedName(container) ?? container;
-  const parameter = name === container && bindsTypeParameter(context.scope, name, context.indexes);
+  const parameter =
+    name === container &&
+    (projectParameter
+      ? constrainedParameterAt(name, context.scope, context.indexes)?.parameter
+      : bindsTypeParameter(context.scope, name, context.indexes));
   const token = exactProperty(via.operand);
   const signature = parameter
     ? undefined
@@ -1505,8 +1556,14 @@ function selectedTsElement(
   const layout = parameter ? constrainedTuple(name, context) : signature;
   if (layout?.tuple)
     return (
-      indexedTupleElement(layout.tuple, via, container, signature, !!layout.readonlyTuple) ??
-      via.rejectOperand?.()
+      indexedTupleElement(
+        layout.tuple,
+        via,
+        container,
+        projectParameter,
+        signature,
+        !!layout.readonlyTuple,
+      ) ?? via.rejectOperand?.()
     );
   const mapped =
     signature?.mappedKey && signatureElement(signature, container, context, signature.mappedKey);
@@ -1547,6 +1604,7 @@ export function validateTsIndexElement(
   container: string,
   via: ElementAccessRoute,
   arrayKeys: 'type' | 'runtime' = 'type',
+  projectParameter = false,
 ): string | undefined {
   if (via.kind !== 'index') return;
   const name = container.split('<', 1)[0].trim();
@@ -1570,5 +1628,5 @@ export function validateTsIndexElement(
   } else if (name === 'Record' && !via.hasDeclaration?.(name)) {
     element = typeApplicationArguments(container)?.[1];
   }
-  return checkedTsElement(container, via, element);
+  return checkedTsElement(container, via, element, projectParameter);
 }
