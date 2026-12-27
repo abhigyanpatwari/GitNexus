@@ -600,6 +600,15 @@ interface LanguageProviderConfig {
    *  Default: undefined (owners are derived from lexical containers). */
   readonly resolveDetachedOwnerName?: (node: SyntaxNode) => string | undefined;
 
+  /** Key a type declaration in the per-tree owner index. When looking up
+   * a detached definition, the completed index is available to resolve
+   * each enclosing type. These keys never become graph IDs. */
+  readonly classOwnerKey?: (
+    node: SyntaxNode,
+    qualifiedName: string,
+    owners?: ReadonlyMap<string, SyntaxNode>,
+  ) => string;
+
   /**
    * The type a whole FILE declares, when the language makes the file itself
    * a type (Zig: a `.zig` file with top-level fields is a struct whose name
