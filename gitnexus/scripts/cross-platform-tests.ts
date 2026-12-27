@@ -122,9 +122,10 @@ const PLATFORM_LOGIC = [
   'test/unit/extension-load-error.test.ts',
   'test/unit/fts-degraded-warning.test.ts',
   // Windows OpenSSL 3 probe for doctor (#4812). Most cases inject the
-  // filesystem and use path.win32. Two start the real `node -e` lookup child:
-  // one checks a folder that does not exist, one uses a 1 ms timeout. Both
-  // assert the same result on every runner, so the suite runs here too.
+  // filesystem and use path.win32. Two start the real `node -e` lookup child
+  // on every runner: one checks an empty temp folder, one uses a 1 ms
+  // timeout, and both assert the same result everywhere. A third real-child
+  // case finds DLL files written to a temp folder and runs only on Windows.
   'test/unit/windows-openssl-probe.test.ts',
   'test/unit/doctor-openssl-check.test.ts',
   // Vendored-root symlink containment uses realpathSync + path.relative; a
