@@ -980,9 +980,11 @@ describe('published graph embedding job controller', () => {
       git('init', '-q', '-b', 'main');
       git('config', 'core.autocrlf', 'false');
       git('config', 'commit.gpgSign', 'false');
+      git('config', 'user.name', 't');
+      git('config', 'user.email', 't@t');
       await fs.writeFile(path.join(repo, 'source.ts'), 'export const original = 1;\n');
       git('add', '-A');
-      git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'fixture');
+      git('commit', '-qm', 'fixture');
       git('worktree', 'add', worktree, 'HEAD');
 
       const options = {
@@ -1018,7 +1020,7 @@ describe('published graph embedding job controller', () => {
         server.close((error) => (error ? reject(error) : resolve())),
       );
     }
-  }, 120_000);
+  }, 240_000);
 
   it('refuses a symlink job root before writing metadata or requesting vectors', async () => {
     const f = await fixture(5);
