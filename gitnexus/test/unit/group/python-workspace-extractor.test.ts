@@ -322,4 +322,48 @@ describe('PythonWorkspaceExtractor', () => {
     expect(result.links).toHaveLength(1);
     expect(result.links[0].contract).toBe('extras::Plugin');
   });
+
+  async function contractsFor(manifest: string, text: string): Promise<string[]> {
+    await writeFile('lib/pyproject.toml', '[project]\nname = "datalib"\ndependencies = []\n');
+    await writeFile(`app/${manifest}`, text);
+    await writeFile('app/myapp/main.py', 'from datalib.models import Record\n');
+    const result = await extractPythonWorkspaceLinks(
+      { lib: 'datalib', app: 'myapp' },
+      new Map([
+        ['lib', path.join(tmpDir, 'lib')],
+        ['app', path.join(tmpDir, 'app')],
+      ]),
+    );
+    return result.links.map((link) => link.contract);
+  }
+
+  it.each([
+    [
+      'pyproject.toml, no extras (control)',
+      'pyproject.toml',
+      '[project]\nname = "myapp"\ndependencies = [\n  "uvicorn>=0.30",\n  "datalib>=1.0",\n]\n',
+    ],
+    [
+      'pyproject.toml, an apostrophe in a comment (control)',
+      'pyproject.toml',
+      '[project]\nname = "myapp"\ndependencies = [\n  "uvicorn>=0.30", # don\'t pin\n  "datalib>=1.0",\n]\n',
+    ],
+    [
+      'pyproject.toml, extras on an earlier entry',
+      'pyproject.toml',
+      '[project]\nname = "myapp"\ndependencies = [\n  "uvicorn[standard]>=0.30",\n  "datalib>=1.0",\n]\n',
+    ],
+    [
+      'pyproject.toml, extras on the dependency itself',
+      'pyproject.toml',
+      '[project]\nname = "myapp"\ndependencies = ["datalib[postgres]>=1.0"]\n',
+    ],
+    [
+      'setup.py, extras on an earlier entry',
+      'setup.py',
+      "from setuptools import setup\nsetup(\n    name='myapp',\n    install_requires=['uvicorn[standard]>=0.30', 'datalib>=1.0'],\n)\n",
+    ],
+  ])('%s', async (_name, manifest, text) => {
+    expect(await contractsFor(manifest, text)).toEqual(['datalib::Record']);
+  });
 });

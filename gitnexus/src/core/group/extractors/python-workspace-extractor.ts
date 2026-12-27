@@ -62,7 +62,10 @@ function parsePyproject(
   const importName = toPythonImportName(name);
 
   const deps: string[] = [];
-  const depsMatch = content.match(/^\[project\]\s*\n[\s\S]*?dependencies\s*=\s*\[([\s\S]*?)\]/m);
+  // Strings and comments are consumed whole: the `]` in "uvicorn[standard]" does not end the list.
+  const depsMatch = content.match(
+    /^\[project\]\s*\n[\s\S]*?dependencies\s*=\s*\[((?:[^\]"'#]|"[^"\n]*"|'[^'\n]*'|#[^\n]*\n)*)\]/m,
+  );
   if (depsMatch) {
     const depLines = depsMatch[1].matchAll(/"([^"]+)"/g);
     for (const m of depLines) {
@@ -90,7 +93,9 @@ function parseSetupPy(
   const importName = toPythonImportName(name);
 
   const deps: string[] = [];
-  const installMatch = content.match(/install_requires\s*=\s*\[([\s\S]*?)\]/);
+  const installMatch = content.match(
+    /install_requires\s*=\s*\[((?:[^\]"'#]|"[^"\n]*"|'[^'\n]*'|#[^\n]*\n)*)\]/,
+  );
   if (installMatch) {
     const depLines = installMatch[1].matchAll(/['"]([^'"]+)['"]/g);
     for (const m of depLines) {
