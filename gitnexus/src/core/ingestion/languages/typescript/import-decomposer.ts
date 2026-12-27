@@ -619,7 +619,10 @@ function dataModuleMatches(statement: SyntaxNode, matches: CaptureMatch[]): Capt
   const source = first?.['@import.source']?.text;
   if (source === undefined || first['@import.kind'].text === 'side-effect') return matches;
   const result: CaptureMatch[] = [];
-  if (statement.type === 'export_statement' && !first['@import.type-only']) {
+  if (
+    statement.type === 'export_statement' &&
+    matches.some((match) => !match['@import.type-only'])
+  ) {
     result.push(
       buildImportMatch(statement, { kind: 'side-effect', source, name: '', atNode: statement }),
     );

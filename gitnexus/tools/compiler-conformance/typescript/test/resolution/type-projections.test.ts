@@ -5,6 +5,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { runtimeParseIdentity } from '../../../bundled-worker.mjs';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
+import { writeFixtureRepo } from '../../../support/fixtures.js';
 import { loadParseCache, saveParseCache } from '../../../../../dist/storage/parse-cache.js';
 import { compareProject } from '../../check.mjs';
 import { createParserForLanguage } from '../../../../../dist/core/tree-sitter/parser-loader.js';
@@ -817,7 +818,79 @@ test('retains type-only imports through mapped and rest types on cache replay', 
   );
 });
 
+test('preserves call targets after optional tuple spreads in rest parameters', async (t) => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'gitnexus-tuple-spreads-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFixtureRepo(root, {
+    'api.ts': `export class First { read() { return 1; } }
+export class Second { read() { return 2; } }
+export function pick(value: void, ...args: [string, ...[number?]]): First { throw value; }
+export type Options = [...[Second?]];`,
+    'app.ts': `import * as api from './api.js';
+class First { read() { return 3; } }
+function pick(): First { throw 1; }
+export function empty() { return api.pick(undefined, 'ok').read(); }
+export function full() { return api.pick(undefined, 'ok', 5).read(); }
+export function local() { return pick().read(); }`,
+  });
+  const { counts } = await compareProject(root, { workerPoolSize: 1 });
+  assert.equal(counts.CALLS, 6);
+  assert.equal(counts.USES, 3);
+  assert.equal(counts.IMPORTS, 1);
+});
+
+test('keeps adjacent rest signatures after an optional tuple spread', async (t) => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'gitnexus-adjacent-tuples-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFixtureRepo(root, {
+    'lib.ts': `export class Group {
+  first(...args: [void, ...[number?]]): number { throw 1; }
+  second(...args: [string?, ...number[]]): number { throw 1; }
+}`,
+    'app.ts': `import { Group } from './lib.js';
+export function both(g: Group) { return g.first(undefined, 1) + g.second('s', 1); }
+export function empty(g: Group) { return g.first() + g.second(); }`,
+  });
+  const { counts } = await compareProject(root, { workerPoolSize: 1 });
+  assert.equal(counts.CALLS, 4);
+  assert.equal(counts.USES, 2);
+});
+
 for (const file of ['types.ts', 'types.tsx']) {
+  test('restores optional tuple spreads at their original spans in ' + file, async () => {
+    const parser = await createParserForLanguage(typescriptProvider.id, file);
+    const source = [
+      'type 𝒯 = [string, ...[number?]];',
+      'export type B = [...[𝒯? /* note */]];',
+      'export function f(...args: [...["value"?]]): void {}',
+    ].join('\r\n');
+    const raw = parser.parse(source);
+    const tree = typescriptProvider.recoverParseTree?.(raw, source) ?? raw;
+    assert.equal(tree.rootNode.hasError, false);
+    assert.deepEqual(
+      tree.rootNode
+        .descendantsOfType('optional_type')
+        .map((n) => [n.startIndex, n.endIndex, n.text]),
+      ['number?', '𝒯?', '"value"?'].map((text) => {
+        const start = source.indexOf(text);
+        return [start, start + text.length, text];
+      }),
+    );
+    for (const invalid of [
+      'type X = [...[number?];',
+      'type X = [...[number\n?]];',
+      'type X = [...[number /*\r\n*/ ?]];',
+      'type X = [...[T ? U]];',
+      'const x = [...[value?]];',
+      'type X = [...[T?]]; const x = ;',
+    ]) {
+      const broken = parser.parse(invalid);
+      assert.ok(
+        (typescriptProvider.recoverParseTree?.(broken, invalid) ?? broken).rootNode.hasError,
+      );
+    }
+  });
+
   test('retains type-only imports inside wrapped type operators in ' + file, async () => {
     const parser = await createParserForLanguage(typescriptProvider.id, file);
     for (const [type, count] of [

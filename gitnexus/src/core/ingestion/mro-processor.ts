@@ -23,6 +23,7 @@ import {
   methodContractSignatures,
   type HeritageSubstitutions,
   type MethodContract,
+  type SpecializedMethodContract,
 } from './heritage-substitutions.js';
 import { KnowledgeGraph } from '../graph/types.js';
 import { generateId } from '../../lib/utils.js';
@@ -709,18 +710,21 @@ function implementationKeys(
   signatures: readonly MethodContract[] | undefined,
   specialize: SpecializeMethod | undefined,
 ) {
-  const keys: {
-    key: string;
-    signature: MethodContract;
-    types: string[];
-    result: string;
-    minimum: number;
-  }[] = [];
+  const keys: (SpecializedMethodContract & { key: string })[] = [];
   const single = signatures ? undefined : methodContractSignatures.get(node)?.single;
   for (const signature of signatures ?? [single ?? (node.properties as MethodContract)]) {
     const params = signature.parameterTypes ?? [];
     if (signature.variadic ? !params.length : params.length !== signature.parameterCount) return;
     if (!params.every(Boolean)) return;
+    const receiver = specializeReturn(
+      specialize,
+      owner,
+      node.id,
+      signature.receiverType,
+      contract,
+      true,
+    );
+    if (signature.receiverType !== undefined && !receiver) return;
     const types = specialize ? specialize(owner, node.id, params, contract, true, true) : params;
     const result = specializeReturn(
       specialize,
@@ -733,9 +737,10 @@ function implementationKeys(
     const minimum = signature.requiredParameterCount ?? signature.parameterCount;
     if (!types?.every(Boolean) || !result || minimum === undefined) return;
     keys.push({
-      key: JSON.stringify([types, result, !!signature.variadic]),
+      key: JSON.stringify([types, result, !!signature.variadic, receiver]),
+      receiver,
       minimum,
-      signature,
+      variadic: !!signature.variadic,
       types,
       result,
     });
@@ -781,21 +786,14 @@ function matchesMethodContract(
     exact.set(key, Math.min(minimum, exact.get(key) ?? Infinity));
   const covers = implementation?.coversOverload;
   const match = target.every(
-    ({ key, signature, types, result, minimum }) =>
-      (exact.get(key) ?? Infinity) <= minimum ||
+    (required) =>
+      (exact.get(required.key) ?? Infinity) <= required.minimum ||
       (!!covers &&
-        !signature.variadic &&
         keys.some(
           (candidate) =>
-            !candidate.signature.variadic &&
-            result === candidate.result &&
-            covers(
-              candidate.types,
-              types,
-              result,
-              candidate.signature.requiredParameterCount,
-              signature.requiredParameterCount,
-            ),
+            candidate.variadic === required.variadic &&
+            candidate.result === required.result &&
+            covers(candidate, required),
         )),
   );
   return { match, confident: match };

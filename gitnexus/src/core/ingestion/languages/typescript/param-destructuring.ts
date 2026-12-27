@@ -587,7 +587,7 @@ function arrayBindingSpelling(
   }
   if (slot.type.parent?.type === 'array_type') {
     const array = (slot.immutable ? 'readonly ' : '') + slot.type.parent.text;
-    return tupleBinding(array, [path[path.length - 1]], false, tupleDefault(binding));
+    return tupleBinding(array, path.slice(-1), false, tupleDefault(binding));
   }
   if (defaulted === undefined) {
     const direct = parameter && leafParameterType(slot.type, slot.optional, false, true);

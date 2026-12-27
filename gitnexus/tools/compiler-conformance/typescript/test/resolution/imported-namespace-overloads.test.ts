@@ -225,3 +225,35 @@ export function optional() { return api.absent<null>(1).run(); }`,
     }
   });
 }
+
+it('resolves overloaded instance results in the namespace of the declared receiver', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-namespace-receiver-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  writeFixtureRepo(root, {
+    'lib.ts': `export class First { read() { return 1; } }
+export class Second { read() { return 2; } }
+export class Group {
+  get(): First { throw 1; }
+  pick(x: string): Second;
+  pick(x: number): First;
+  pick(x: string | number): First | Second { throw 1; }
+}
+export { Group as Alias };`,
+    'app.ts': `import * as lib from './lib.js';
+import { Group as LocalGroup } from './lib.js';
+class First { read() { return 3; } }
+class Group { pick(x: number): First { throw 1; } }
+export function plain(v: lib.Group) { return v.get().read(); }
+export function number(v: lib.Group) { return v.pick(5).read(); }
+export function text(v: lib.Group) { return v.pick('s').read(); }
+export function saved(v: lib.Group) { const a = v.pick(5); return a.read(); }
+export function alias(v: lib.Alias) { return v.pick('s').read(); }
+export function local(v: Group) { return v.pick(5).read(); }
+export function named(v: LocalGroup) { return v.pick(5).read(); }
+export function shadows(v: lib.Group, lib: Group) { return v.pick(5).read(); }`,
+  });
+  const { counts } = await compareProject(root, { workerPoolSize: 1 });
+  assert.equal(counts.CALLS, 16);
+  assert.equal(counts.USES, 15);
+  assert.equal(counts.IMPORTS, 2);
+});

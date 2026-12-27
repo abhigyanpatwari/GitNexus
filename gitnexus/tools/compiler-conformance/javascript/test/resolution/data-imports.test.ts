@@ -15,6 +15,42 @@ import { assertCachedCalls } from '../../../support/cached-calls.js';
 
 // ECMA-262 HostLoadImportedModule and TC39 Import Text. An attributed
 // request can refer to JS source as data, including the importing file.
+test('retains runtime dependencies for mixed data re-exports in either order', async () => {
+  const source = `export { type Foo, default as text } from './first.js' with {type: 'text'};
+export { default as other, type Bar } from './last.js' with {type: 'text'};
+export { type Foo as Only, type Bar as Also } from './types.js' with {type: 'text'};`;
+  const matches = emitTsScopeCaptures(source, 'barrel.ts');
+  const loaded = matches.filter((m) => m['@import.kind']?.text === 'side-effect');
+  assert.deepEqual(
+    loaded.map((m) => m['@import.source'].text),
+    ['./first.js', './last.js'],
+  );
+  const contents =
+    'export type Foo = string; export type Bar = number; export default function invoke() {}';
+  await assertCachedCalls(
+    {
+      'barrel.ts': source,
+      'first.ts': contents,
+      'last.ts': contents,
+      'types.ts': contents,
+      'app.ts':
+        "import {text, other} from './barrel.js'; export function invalid() { text(); other() }",
+    },
+    [],
+    ({ graph }) => {
+      const imports = Array.from(graph.iterRelationshipsByType('IMPORTS'), (edge) => [
+        edge.sourceId,
+        edge.targetId,
+      ]);
+      assert.deepEqual(imports.sort(), [
+        ['File:app.ts', 'File:barrel.ts'],
+        ['File:barrel.ts', 'File:first.ts'],
+        ['File:barrel.ts', 'File:last.ts'],
+      ]);
+    },
+  );
+});
+
 for (const ext of ['js', 'ts']) {
   const language = ext === 'js' ? SupportedLanguages.JavaScript : SupportedLanguages.TypeScript;
   test('keeps explicit data namespace exports at their written aliases in ' + ext, () => {

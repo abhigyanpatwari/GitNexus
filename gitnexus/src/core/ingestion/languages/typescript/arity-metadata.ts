@@ -105,7 +105,7 @@ export function computeTsArityMetadata(
     hasRest &&
     (isOverloadSignature ||
       isWrittenTuple(rest) ||
-      (!!rest && signature.type === 'method_definition' && signature.parent?.type === 'object'));
+      (!!rest && signature.type === 'method_definition'));
   const minimum = hasRest ? undefined : params.length - optionalCount;
   const prefix = checkedRest && rest ? restPrefix(params, requiredPrefix, rest) : requiredPrefix;
 

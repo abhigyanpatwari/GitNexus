@@ -564,7 +564,7 @@ function hasOuterSignature(text: string): boolean {
 
 // An outer conditional binds less tightly than unions in either branch
 // or in the checked type. A conditional inside a type argument does not.
-function hasOuterConditional(text: string): boolean {
+export function hasOuterConditional(text: string): boolean {
   if (!text.includes('?')) return false;
   let depth = 0;
   for (const i of ungroupedOffsets(text)) {

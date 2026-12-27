@@ -5558,6 +5558,8 @@ export function synthesizeTsLocalImports(
     const owners = argumentConstants?.get(name);
     const owner = owners && bindingOwner(scope, name, escaped);
     const entry = owner && owners?.get(owner);
+    // The projected array element drops the optional parameter's undefined arm.
+    if (entry?.optional && 'spread' in arg) return { spread: null };
     if (!owner || !entry || entry.invalid || entry.expression.endIndex > node.startIndex)
       return arg;
     if ('spread' in arg) {

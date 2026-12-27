@@ -8,7 +8,16 @@ type Bindings = ReadonlyMap<string, string | null>;
 export type MethodContract = Pick<
   SymbolDefinition,
   'parameterTypes' | 'parameterCount' | 'requiredParameterCount' | 'returnType'
-> & { readonly variadic?: boolean };
+> & { readonly variadic?: boolean; readonly receiverType?: string };
+
+/** Parameter, return and receiver types after applying the owner's type arguments. */
+export interface SpecializedMethodContract {
+  readonly types: readonly string[];
+  readonly minimum: number;
+  readonly result: string;
+  readonly variadic: boolean;
+  readonly receiver?: string;
+}
 
 /** A provider can prove that one public method accepts each required overload.
  * A method with explicit overloads exposes only those signatures. An empty list
@@ -19,11 +28,8 @@ export const methodContractSignatures = new WeakMap<
     readonly signatures?: readonly MethodContract[];
     readonly single?: MethodContract;
     readonly coversOverload?: (
-      parameters: readonly string[],
-      required: readonly string[],
-      result: string,
-      minimum: number | undefined,
-      requiredMinimum: number | undefined,
+      candidate: SpecializedMethodContract,
+      required: SpecializedMethodContract,
     ) => boolean;
   }
 >();

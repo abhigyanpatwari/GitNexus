@@ -1388,7 +1388,13 @@ it('keeps Node package URLs distinct from direct require paths', async () => {
           '#invalid': ['../escape.js', './fallback.js'],
           '#missing': ['./missing.js', './decoy.js'],
           '#space': './two%20words.js',
+          '#trailing': './paint.js ',
+          '#encoded': './paint.js%20',
+          '#before-query': './paint.js ?v=1',
           '#files/*': './*.js',
+          '#blocked/*': ['./%2e/*.js', './fallback.js'],
+          '#odd/*': ['./*.js', './fallback.js'],
+          '#alias/*': 'palette/exact/*',
           '#malformed': ['./100%.js', './decoy.js'],
           '#dot': ['./%2e/escape.js', './fallback.js'],
         },
@@ -1398,11 +1404,19 @@ it('keeps Node package URLs distinct from direct require paths', async () => {
           './invalid': ['./nested/../escape.js', './fallback.js'],
           './missing': ['./missing.js', './decoy.js'],
           './percent': './100%25.js',
+          './controls': './pub\tlic.js\u001f',
+          './before-fragment': './public.js #test',
+          './mask/*': './%2A.js',
+          './exact/node_modules': './public.js',
+          './query/*': './*?v=1',
+          './tail/*': './*',
           './slash': ['./dir%2Fitem.js', './decoy.js'],
           './modules': ['./node%5Fmodules/item.js', './fallback.js'],
         },
       }),
       'paint.js': draw,
+      'paint .js': draw,
+      'node_modules.js': draw,
       'public.js': draw,
       'fallback.js': draw,
       'decoy.js': draw,
@@ -1425,7 +1439,19 @@ it('keeps Node package URLs distinct from direct require paths', async () => {
       './paint.js#test',
       './public.js?v=1',
       '#space',
+      '#trailing',
+      '#encoded',
+      '#before-query',
+      'palette/controls',
+      'palette/before-fragment',
       '#files/two%20words',
+      '#files/paint ',
+      '#blocked/%2f',
+      '#odd/paint/%2e?query',
+      '#alias/node_modules',
+      'palette/mask/paint',
+      'palette/query/public.js ',
+      'palette/tail/public.js ',
       '#dot',
       'palette/percent',
       'palette/modules',
@@ -1437,7 +1463,7 @@ it('keeps Node package URLs distinct from direct require paths', async () => {
       './paint.js/%2e',
       './paint.js/#extra',
     ];
-    const rejected = ['#malformed', 'palette/slash', 'palette/'];
+    const rejected = ['#malformed', 'palette/slash', '#files/node%5Fmodules', 'palette/'];
     for (const [i, name] of [...specifiers, ...rejected].entries()) {
       files['entry-' + i + '.mjs'] =
         `import { draw } from '${name}';\nexport function render() { return draw(); }\n`;
@@ -1456,7 +1482,19 @@ it('keeps Node package URLs distinct from direct require paths', async () => {
       ['paint.js', 'MODULE_NOT_FOUND'],
       ['public.js', 'MODULE_NOT_FOUND'],
       ['two words.js', 'two words.js'],
+      ['paint.js', 'paint.js'],
+      [null, 'MODULE_NOT_FOUND'],
+      [null, 'MODULE_NOT_FOUND'],
+      ['public.js', 'public.js'],
+      [null, 'MODULE_NOT_FOUND'],
       ['two words.js', 'two words.js'],
+      ['paint .js', 'paint .js'],
+      ['fallback.js', 'fallback.js'],
+      [null, 'MODULE_NOT_FOUND'],
+      ['public.js', 'public.js'],
+      [null, 'MODULE_NOT_FOUND'],
+      [null, 'MODULE_NOT_FOUND'],
+      ['public.js', 'public.js'],
       ['fallback.js', 'fallback.js'],
       ['100%.js', '100%.js'],
       ['fallback.js', 'fallback.js'],
@@ -1471,6 +1509,7 @@ it('keeps Node package URLs distinct from direct require paths', async () => {
     assert.deepEqual(nodeTargets(root, rejected), [
       [null, null],
       ['ERR_INVALID_MODULE_SPECIFIER', 'ERR_INVALID_MODULE_SPECIFIER'],
+      ['ERR_INVALID_MODULE_SPECIFIER', 'ERR_INVALID_MODULE_SPECIFIER'],
       ['ERR_PACKAGE_PATH_NOT_EXPORTED', 'ERR_PACKAGE_PATH_NOT_EXPORTED'],
     ]);
     const selected: [string, string][] = [];
@@ -1478,7 +1517,7 @@ it('keeps Node package URLs distinct from direct require paths', async () => {
       if (esm) selected.push(['entry-' + i + '.mjs', esm]);
       if (common !== 'MODULE_NOT_FOUND') selected.push(['entry-' + i + '.cjs', common]);
     }
-    assert.equal(selected.length, 25);
+    assert.equal(selected.length, 37);
     await assertModuleCalls(root, selected);
   } finally {
     await rm(root, { recursive: true, force: true });

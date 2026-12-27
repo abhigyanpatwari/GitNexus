@@ -1,12 +1,10 @@
 import path from 'node:path';
 import { runResolutionChecks } from '../check-resolution.mjs';
-import { runNode } from '../test-runner.mjs';
+import { runNode, runTestFiles } from '../test-runner.mjs';
 
-// Bound the synchronous compiler API and its controls in separate processes.
-for (const script of ['controls.test.mjs', 'compiler-report.mjs']) {
-  runNode([path.join(import.meta.dirname, script)], {
-    cwd: process.cwd(),
-    timeout: 120_000,
-  });
-}
+// Keep the controls and compiler API in separate processes. The audit needs
+// a native test receipt for every control, including its exact case name.
+const options = { cwd: process.cwd(), timeout: 120_000 };
+runTestFiles([path.join(import.meta.dirname, 'controls.test.mjs')], { ...options, nodeArgs: [] });
+runNode([path.join(import.meta.dirname, 'compiler-report.mjs')], options);
 runResolutionChecks(import.meta.url);

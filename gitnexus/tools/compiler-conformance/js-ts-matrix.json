@@ -369,11 +369,24 @@
         {
           "test": "javascript/test/resolution/qualified-constructors.test.ts",
           "cases": [
-            "resolves a namespace constructor and its instance to the same export on replay"
+            "resolves a namespace constructor and its instance to the same export on replay",
+            "keeps constructor qualifiers separate from same-name local classes"
           ]
         },
-        "typescript/test/resolution/qualified-constructors.test.ts",
-        "typescript/test/resolution/imported-namespace-overloads.test.ts",
+        {
+          "test": "typescript/test/resolution/qualified-constructors.test.ts",
+          "cases": [
+            "retains the selected method result after qualified constructions and fluent calls",
+            "resolves the constructed owner through checked namespaces and literal aliases",
+            "rejects chains on inaccessible and inapplicable qualified constructors"
+          ]
+        },
+        {
+          "test": "typescript/test/resolution/imported-namespace-overloads.test.ts",
+          "cases": [
+            "resolves overloaded instance results in the namespace of the declared receiver"
+          ]
+        },
         "typescript/test/resolution/qualified-class-lookups.test.ts",
         {
           "test": "typescript/test/resolution/type-star-exports.test.ts",
@@ -729,7 +742,8 @@
             "keeps explicit data namespace exports at their written aliases in js",
             "keeps explicit data namespace exports at their written aliases in ts",
             "binds namespace reads without exposing callable data exports in js",
-            "binds namespace reads without exposing callable data exports in ts"
+            "binds namespace reads without exposing callable data exports in ts",
+            "retains runtime dependencies for mixed data re-exports in either order"
           ]
         }
       ]
@@ -783,7 +797,20 @@
         },
         "typescript/test/resolution/generic-interface-dispatch.test.ts",
         "typescript/test/resolution/generic-field-receiver-matrix.test.ts",
-        "typescript/test/resolution/overload-method-contracts.test.ts",
+        {
+          "test": "typescript/test/resolution/overload-method-contracts.test.ts",
+          "cases": [
+            "retains omitted void unions and Array rests in the applicable overloads",
+            "matches a single array rest implementation to each public overload",
+            "compares the receiver, fixed prefix and declared element owner of a repeated rest",
+            "requires declaration evidence even when both rest spellings agree",
+            "keeps a valid rest method together with its result and rejects invalid chains",
+            "checks every supplied rest argument against the same array or tuple alternative",
+            "accepts compatible method receivers but rejects a partial union overlap",
+            "distinguishes named rest aliases from global arrays in the declaring scope",
+            "keeps a required suffix after a union of tuple spreads"
+          ]
+        },
         {
           "test": "typescript/test/resolution/constructor-assertions.test.ts",
           "cases": [
@@ -822,7 +849,15 @@
         "typescript/test/resolution/typescript-overload-project-modes.test.ts",
         "typescript/test/resolution/overload-implementation-vue.test.ts",
         "typescript/test/resolution/typescript-overload-index.test.ts",
-        "typescript/test/resolution/typescript-overload-record-receiver-side.test.ts"
+        "typescript/test/resolution/typescript-overload-record-receiver-side.test.ts",
+        {
+          "test": "typescript/test/resolution/overload-array-spread.test.ts",
+          "cases": [
+            "keeps typed array spreads in calls, inferred results and Vue scripts",
+            "matches spread element types to public overloads without filling required positions",
+            "checks open spreads at optional, tuple and void prefix positions"
+          ]
+        }
       ]
     },
     {
@@ -893,7 +928,11 @@
             "retains type-only imports inside wrapped type operators in types.tsx",
             "retains type-only imports beside runtime spreads in types.tsx",
             "union arms stay inside unparenthesized conditional types",
-            "a conditional branch never supplies a receiver for the whole type"
+            "a conditional branch never supplies a receiver for the whole type",
+            "preserves call targets after optional tuple spreads in rest parameters",
+            "keeps adjacent rest signatures after an optional tuple spread",
+            "restores optional tuple spreads at their original spans in types.ts",
+            "restores optional tuple spreads at their original spans in types.tsx"
           ]
         },
         {
@@ -941,7 +980,8 @@
             "follows forwarded type parameters through inherited and static indexes",
             "hides only overridden static keys on an anonymous base",
             "keeps an opaque instance override from exposing an anonymous base field",
-            "keeps const-asserted numeric keys at their declaration and read sites"
+            "keeps const-asserted numeric keys at their declaration and read sites",
+            "checks numeric keys through satisfies at declaration and read sites"
           ]
         },
         "typescript/test/resolution/typed-indexed-invocations.test.ts",

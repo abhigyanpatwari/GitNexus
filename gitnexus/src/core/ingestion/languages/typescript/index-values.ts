@@ -133,6 +133,17 @@ function numericKeyDomain(
   if (exact) return initial;
 }
 
+/** Preserve the operand's literal value through grouping, const assertions and satisfies. */
+export function indexInitializer(value: SyntaxNode | null) {
+  let exact = false;
+  for (let node = unwrapLiteral(value); node; ) {
+    const asserted = constAssertionOperand(node);
+    if (asserted) exact = true;
+    else if (node.type !== 'satisfies_expression') return { node, exact };
+    node = unwrapLiteral(asserted ?? node.firstNamedChild);
+  }
+}
+
 function addLexicalValues(
   decl: SyntaxNode,
   out: Map<string, ValueFact | undefined>,
@@ -141,9 +152,7 @@ function addLexicalValues(
   const immutable = decl.firstChild?.type === 'const';
   for (const item of decl.namedChildren) {
     const initializer = immutable ? item.childForFieldName('value') : null;
-    const bare = unwrapLiteral(initializer);
-    const literal = unwrapLiteral(constAssertionOperand(bare) ?? bare);
-    const numeric = numericIndexLiteral(literal);
+    const numeric = numericIndexLiteral(indexInitializer(initializer)?.node);
     const id = item.childForFieldName('name');
     if (typeof numeric === 'number') {
       addDeclaration(out, id, {

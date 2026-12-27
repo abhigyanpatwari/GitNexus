@@ -404,6 +404,8 @@ export function recordIndexedInvocationFacts(filePath: string, facts: IndexedInv
   if (
     !facts.constructionSources &&
     !facts.contractOperands &&
+    !facts.contractReceivers &&
+    !facts.unionMethods &&
     !Object.keys(facts.calls).length &&
     !Object.keys(facts.members).length
   )

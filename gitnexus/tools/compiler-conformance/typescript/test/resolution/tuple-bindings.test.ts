@@ -1014,6 +1014,41 @@ function sibling(store: Selected) { store[1].save(); }`,
   );
 });
 
+it('checks numeric keys through satisfies at declaration and read sites', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Entry { save() {} }
+class First extends Entry { override save() {} }
+class Last extends Entry { override save() {} }
+const slot = 0 satisfies number;
+const tail = ((-1 as const) satisfies number) satisfies -1 | 0;
+const wide: number = 0 satisfies number;
+class Table {
+  static [key: number]: Entry;
+  static [slot]: First;
+  static [tail]: Last;
+}
+function direct() { Table[slot].save(); }
+function literal() { Table[0].save(); }
+function nested() { Table[tail].save(); }
+function numeric() { Table[-1].save(); }
+function other() { Table[2].save(); }
+function shadow(slot: number) { Table[slot].save(); }
+function widened() { Table[wide].save(); }`,
+    },
+    [
+      'Function:app.ts:direct -> Method:app.ts:First.save#0',
+      'Function:app.ts:literal -> Method:app.ts:First.save#0',
+      'Function:app.ts:nested -> Method:app.ts:Last.save#0',
+      'Function:app.ts:numeric -> Method:app.ts:Last.save#0',
+      'Function:app.ts:other -> Method:app.ts:Entry.save#0',
+      'Function:app.ts:shadow -> Method:app.ts:Entry.save#0',
+      'Function:app.ts:widened -> Method:app.ts:Entry.save#0',
+    ],
+    assertCompilerCallSites,
+  );
+});
+
 it('uses signed constants for computed class keys and preserves the numeric fallback', async () => {
   await assertCachedCalls(
     {

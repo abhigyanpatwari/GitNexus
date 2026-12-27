@@ -634,6 +634,477 @@ export class Tight implements Required, Optional {
   );
 });
 
+it('retains omitted void unions and Array rests in the applicable overloads', async () => {
+  await assertCachedCalls(
+    {
+      'lib.ts': `export class First { read() {return 1} }
+export class Second { read() {return 2} }
+export function array(done: void, ...args: Array<string>): First;
+export function array(): Second;
+export function array(done?: void, ...args: string[]): First | Second { throw 1 }
+export function union(done: void | string, ...args: []): First;
+export function union(): Second;
+export function union(done?: string | void): First | Second { throw 1 }
+export function later(done: void | string, ...args: [number]): First;
+export function later(): Second;
+export function later(...args: unknown[]): First | Second { throw 1 }
+export function undef(done: undefined, ...args: []): First;
+export function undef(): Second;
+export function undef(...args: unknown[]): First | Second { throw 1 }`,
+      'app.ts': `import { array, union, later, undef } from './lib.js';
+export function one() { array().read() }
+export function two() { union().read() }
+export function three() { later().read() }
+export function four() { undef().read() }`,
+    },
+    [
+      'Function:app.ts:one -> Function:lib.ts:array',
+      'Function:app.ts:one -> Method:lib.ts:First.read#0',
+      'Function:app.ts:two -> Function:lib.ts:union',
+      'Function:app.ts:two -> Method:lib.ts:First.read#0',
+      'Function:app.ts:three -> Function:lib.ts:later',
+      'Function:app.ts:three -> Method:lib.ts:Second.read#0',
+      'Function:app.ts:four -> Function:lib.ts:undef',
+      'Function:app.ts:four -> Method:lib.ts:Second.read#0',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        assert.deepEqual(
+          compilerReport(repoPath)
+            .CALLS.sites.filter(
+              ({ target }) => target.startsWith('lib.ts#1:') || target.startsWith('lib.ts#2:'),
+            )
+            .map(({ target }) => target),
+          ['lib.ts#1:21', 'lib.ts#1:21', 'lib.ts#2:22', 'lib.ts#2:22'],
+        );
+    },
+  );
+});
+
+it('matches a single array rest implementation to each public overload', async () => {
+  await assertContracts(
+    {
+      'api.ts': `export interface Lookup {
+  find(...xs: string[]): string;
+  find(...xs: number[]): string;
+}`,
+      'app.ts': `import { Lookup } from './api.js';
+export class Mixed implements Lookup {
+  find(...xs: (string | number)[]): string { return ''; }
+}
+export class Generic implements Lookup {
+  find(...xs: Array<number | string>): string { return ''; }
+}
+export class Readonly implements Lookup {
+  find(...xs: readonly (number | string)[]): string { return ''; }
+}`,
+      'decoys.ts': `import { Lookup } from './api.js';
+type Array<T> = [boolean];
+export class Shadow implements Lookup {
+  find(...xs: Array<number | string>): string { return ''; }
+}
+export class Narrow implements Lookup {
+  find(...xs: string[]): string { return ''; }
+}
+export class Fixed implements Lookup {
+  find(xs: (string | number)[]): string { return ''; }
+}
+export class WrongPrefix implements Lookup {
+  find(first: boolean, ...xs: (string | number)[]): string { return ''; }
+}
+export class Optional implements Lookup {
+  find?(...xs: (string | number)[]): string { return ''; }
+}`,
+      'blocked.ts': `import { Lookup } from './api.js';
+import type { ReadonlyArray } from './missing.js';
+type Array<T> = [T, T];
+export class Pair implements Lookup {
+  find(...xs: Array<boolean>): string { return ''; }
+}
+export class Unresolved implements Lookup {
+  find(...xs: ReadonlyArray<string | number>): string { return ''; }
+}`,
+      'generic.ts': `import { Lookup } from './api.js';
+export class Parameter<Array extends boolean[]> implements Lookup {
+  find(...xs: Array<string | number>): string { return ''; }
+}`,
+    },
+    [
+      'blocked.ts:2:35 TS2307',
+      'blocked.ts:5:2 TS2416',
+      ...[4, 7, 10, 13, 16].map((line) => 'decoys.ts:' + line + ':2 TS2416'),
+      'generic.ts:3:14 TS2315',
+    ],
+    ['Generic', 'Mixed', 'Readonly'].map((owner) => [
+      'Method:app.ts:' + owner + '.find',
+      'Method:api.ts:Lookup.find#1@2:2',
+    ]),
+  );
+});
+
+it('compares the receiver, fixed prefix and declared element owner of a repeated rest', async () => {
+  await assertContracts(
+    {
+      'api.ts': `export class Key { private id = 1; }
+export class Entry { private id = 2; }
+export interface Store<T> {
+  save(this: T, id: number, ...xs: Key[]): string;
+  save(this: T, id: string, ...xs: Entry[]): string;
+}`,
+      'app.ts': `import { Store, Key as Model, Entry } from './api.js';
+class Key { private id = 1; }
+export class Correct implements Store<Model> {
+  save(this: Model, id: number | string, ...xs: (Entry | Model)[]): string { return ''; }
+}
+export class WrongOwner implements Store<Model> {
+  save(this: Model, id: number | string, ...xs: (Entry | Key)[]): string { return ''; }
+}
+export class WrongHead implements Store<Model> {
+  save(this: Model, id: string, ...xs: (Entry | Model)[]): string { return ''; }
+}
+export class WrongReceiver implements Store<Model> {
+  save(this: Key, id: number | string, ...xs: (Entry | Model)[]): string { return ''; }
+}
+export class Free<T> implements Store<Model> {
+  save(this: T, id: number | string, ...xs: (Entry | Model)[]): string { return ''; }
+}`,
+    },
+    ['app.ts:7:2 TS2416', 'app.ts:10:2 TS2416', 'app.ts:13:2 TS2416', 'app.ts:16:2 TS2416'],
+    [['Method:app.ts:Correct.save', 'Method:api.ts:Store.save#2@4:2']],
+  );
+});
+
+it('requires declaration evidence even when both rest spellings agree', async () => {
+  await assertContracts(
+    {
+      'api.ts': `import type { Array } from './missing.js';
+export interface Lookup {
+  pick(id: number, ...xs: Array<string>): string;
+  pick(id: string, ...xs: Array<number>): string;
+}
+export interface Store {
+  save(id: number, ...xs: Missing[]): string;
+  save(id: string, ...xs: Missing[]): string;
+}
+export class Item {}
+export interface Verified {
+  save(id: number, ...xs: Item[]): string;
+  save(id: string, ...xs: Item[]): string;
+}`,
+      'app.ts': `import { Lookup, Store, Item, Verified } from './api.js';
+import type { Array } from './missing.js';
+export class Repo implements Lookup, Store {
+  pick(id: number | string, ...xs: Array<string | number>): string { return ''; }
+  save(id: number | string, ...xs: Missing[]): string { return ''; }
+}
+export class Real implements Verified {
+  save(id: number | string, ...xs: Item[]): string { return ''; }
+}`,
+    },
+    [
+      'api.ts:1:27 TS2307',
+      'api.ts:7:26 TS2304',
+      'api.ts:8:26 TS2304',
+      'app.ts:2:27 TS2307',
+      'app.ts:5:35 TS2304',
+    ],
+    [['Method:app.ts:Real.save', 'Method:api.ts:Verified.save#2@12:2']],
+  );
+});
+
+it('keeps a valid rest method together with its result and rejects invalid chains', async () => {
+  await assertCachedCalls(
+    {
+      'lib.ts': `export class Entry { read() {return 1} }
+type Done = void;
+export class Box {
+  union(done: string | void, ...args: []): Entry {throw 1}
+  array(done: void, ...args: Array<string>): Entry {throw 1}
+  wrapped(done: Done, ...args: [number?, ...ReadonlyArray<string>]): Entry {throw 1}
+  required(done: void, ...args: [number]): Entry {throw 1}
+  undef(done: undefined, ...args: []): Entry {throw 1}
+  top(done: unknown | void, ...args: []): Entry {throw 1}
+  callback(done: () => void, ...args: []): Entry {throw 1}
+}`,
+      'app.ts': `import { Box } from './lib.js';
+export function first(b: Box) { return b.union().read() }
+export function second(b: Box) { return b.array().read() }
+export function third(b: Box) { return b.wrapped().read() }
+export function supplied(b: Box) { return b.array(undefined, 's').read() }
+export function missing(b: Box) { return b.required().read() }
+export function undef(b: Box) { return b.undef().read() }
+export function top(b: Box) { return b.top().read() }
+export function callback(b: Box) { return b.callback().read() }
+export function wrong(b: Box) { return b.array(undefined, 1).read() }`,
+      'shadow.ts': `import { Entry } from './lib.js';
+type Array<T> = [T];
+class Box { array(done: void, ...args: Array<string>): Entry {throw 1} }
+export function blocked(b: Box) { return b.array().read() }
+export function exact(b: Box) { return b.array(undefined, 's').read() }`,
+    },
+    [
+      'Function:app.ts:first -> Method:lib.ts:Box.union',
+      'Function:app.ts:first -> Method:lib.ts:Entry.read#0',
+      'Function:app.ts:second -> Method:lib.ts:Box.array',
+      'Function:app.ts:second -> Method:lib.ts:Entry.read#0',
+      'Function:app.ts:third -> Method:lib.ts:Box.wrapped',
+      'Function:app.ts:third -> Method:lib.ts:Entry.read#0',
+      'Function:app.ts:supplied -> Method:lib.ts:Box.array',
+      'Function:app.ts:supplied -> Method:lib.ts:Entry.read#0',
+      'Function:shadow.ts:exact -> Method:shadow.ts:Box.array',
+      'Function:shadow.ts:exact -> Method:lib.ts:Entry.read#0',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (!usedWorkerPool) return;
+      const sites = compilerReport(repoPath, [
+        'app.ts:10:58 TS2345',
+        'app.ts:6:43 TS2554',
+        'app.ts:7:41 TS2554',
+        'app.ts:8:39 TS2554',
+        'app.ts:9:44 TS2554',
+        'shadow.ts:4:43 TS2554',
+      ]).CALLS.sites;
+      assert.deepEqual(
+        sites
+          .filter(
+            ({ file, start }) =>
+              (file === 'app.ts' && Number.parseInt(start, 10) < 6) ||
+              (file === 'shadow.ts' && start === '5:39'),
+          )
+          .map(({ file, start, target }) => [file, start, target]),
+        [
+          ['app.ts', '2:39', 'lib.ts#1:21'],
+          ['app.ts', '2:39', 'lib.ts#4:2'],
+          ['app.ts', '3:40', 'lib.ts#1:21'],
+          ['app.ts', '3:40', 'lib.ts#5:2'],
+          ['app.ts', '4:39', 'lib.ts#1:21'],
+          ['app.ts', '4:39', 'lib.ts#6:2'],
+          ['app.ts', '5:42', 'lib.ts#1:21'],
+          ['app.ts', '5:42', 'lib.ts#5:2'],
+          ['shadow.ts', '5:39', 'lib.ts#1:21'],
+          ['shadow.ts', '5:39', 'shadow.ts#3:12'],
+        ],
+      );
+    },
+  );
+});
+
+it('checks every supplied rest argument against the same array or tuple alternative', async () => {
+  await assertCachedCalls(
+    {
+      'lib.ts': `export class First { read() {return 1} }
+export class Second { read() {return 2} }
+export function choose(...args: Array<number> | string[]): First;
+export function choose(...args: unknown[]): Second;
+export function choose(...args: any[]): First | Second {throw 1}
+export function both(...args: Array<string> & [string]): First;
+export function both(...args: unknown[]): Second;
+export function both(...args: any[]): First | Second {throw 1}
+export function nested(...args: [...[number], ...string[]]): First;
+export function nested(...args: unknown[]): Second;
+export function nested(...args: any[]): First | Second {throw 1}`,
+      'app.ts': `import { choose, both, nested } from './lib.js';
+export function strings() { return choose('a', 'b').read() }
+export function numbers() { return choose(2).read() }
+export function mixed() { return choose(2, 'b').read() }
+export function one() { return both('a').read() }
+export function two() { return both('a', 'b').read() }
+export function empty() { return both().read() }
+export function rest() { return nested(1,'a').read() }
+export function prefix() { return nested('a').read() }`,
+    },
+    [
+      'Function:app.ts:strings -> Function:lib.ts:choose',
+      'Function:app.ts:strings -> Method:lib.ts:First.read#0',
+      'Function:app.ts:numbers -> Function:lib.ts:choose',
+      'Function:app.ts:numbers -> Method:lib.ts:First.read#0',
+      'Function:app.ts:mixed -> Function:lib.ts:choose',
+      'Function:app.ts:mixed -> Method:lib.ts:Second.read#0',
+      'Function:app.ts:one -> Function:lib.ts:both',
+      'Function:app.ts:one -> Method:lib.ts:First.read#0',
+      'Function:app.ts:two -> Function:lib.ts:both',
+      'Function:app.ts:two -> Method:lib.ts:Second.read#0',
+      'Function:app.ts:empty -> Function:lib.ts:both',
+      'Function:app.ts:empty -> Method:lib.ts:Second.read#0',
+      'Function:app.ts:rest -> Function:lib.ts:nested',
+      'Function:app.ts:rest -> Method:lib.ts:First.read#0',
+      'Function:app.ts:prefix -> Function:lib.ts:nested',
+      'Function:app.ts:prefix -> Method:lib.ts:Second.read#0',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (!usedWorkerPool) return;
+      const sites = compilerReport(repoPath).CALLS.sites;
+      assert.deepEqual(
+        sites.map(({ target }) => target),
+        [
+          'lib.ts#1:21',
+          'lib.ts#3:7',
+          'lib.ts#1:21',
+          'lib.ts#3:7',
+          'lib.ts#2:22',
+          'lib.ts#4:7',
+          'lib.ts#1:21',
+          'lib.ts#6:7',
+          'lib.ts#2:22',
+          'lib.ts#7:7',
+          'lib.ts#2:22',
+          'lib.ts#7:7',
+          'lib.ts#1:21',
+          'lib.ts#9:7',
+          'lib.ts#2:22',
+          'lib.ts#10:7',
+        ],
+      );
+    },
+  );
+});
+
+it('accepts compatible method receivers but rejects a partial union overlap', async () => {
+  await assertContracts(
+    {
+      'api.ts': `export class A { private a = 1; }
+export class B { private b = 1; }
+export class C { private c = 1; }
+export interface Narrow {
+  save(this: A, id: number): string;
+  save(this: A, id: string): string;
+}
+export interface Wide {
+  save(this: A | B, id: number): string;
+  save(this: A | B, id: string): string;
+}
+export class Both implements Narrow, Wide {
+  save(this: A | B, id: number | string): string {return ''}
+}
+export class General implements Narrow {
+  save(this: object, id: number | string): string {return ''}
+}
+export class Specific implements Wide {
+  save(this: A, id: number | string): string {return ''}
+}
+export class Unrelated implements Narrow {
+  save(this: B, id: number | string): string {return ''}
+}
+export class Partial implements Wide {
+  save(this: A | C, id: number | string): string {return ''}
+}`,
+    },
+    ['api.ts:22:2 TS2416', 'api.ts:25:2 TS2416'],
+    [
+      ['Method:api.ts:Both.save#1', 'Method:api.ts:Narrow.save#1@5:2'],
+      ['Method:api.ts:Both.save#1', 'Method:api.ts:Wide.save#1@9:2'],
+      ['Method:api.ts:General.save#1', 'Method:api.ts:Narrow.save#1@5:2'],
+      ['Method:api.ts:Specific.save#1', 'Method:api.ts:Wide.save#1@9:2'],
+    ],
+  );
+});
+
+it('distinguishes named rest aliases from global arrays in the declaring scope', async () => {
+  await assertCachedCalls(
+    {
+      'lib.ts': `export class First { read() {return 1} }
+export class Second { read() {return 2} }
+type Array<T> = [T];
+type Maybe = [string?];
+export function empty(value: void, ...args: [...Maybe]): First;
+export function empty(...args: unknown[]): Second;
+export function empty(...args: any[]): First | Second {throw 1}
+export function local(value: void, ...args: Array<number>): First;
+export function local(...args: unknown[]): Second;
+export function local(...args: any[]): First | Second {throw 1}
+export function standard(value: void, ...args: globalThis.Array<number>): First;
+export function standard(...args: unknown[]): Second;
+export function standard(...args: any[]): First | Second {throw 1}
+export function rows(...args: Array<number>[]): First;
+export function rows(...args: unknown[]): Second;
+export function rows(...args: any[]): First | Second {throw 1}`,
+      'app.ts': `import { empty, local, standard, rows } from './lib.js';
+type Maybe = [number];
+export function none() { return empty().read() }
+export function text() { return empty(undefined, 'x').read() }
+export function shadow() { return empty(undefined, 1).read() }
+export function missing() { return local().read() }
+export function correct() { return local(undefined, 1).read() }
+export function wrong() { return local(undefined, 'x').read() }
+export function global() { return standard().read() }
+export function nested() { return rows(3).read() }`,
+    },
+    [
+      'Function:app.ts:none -> Function:lib.ts:empty',
+      'Function:app.ts:none -> Method:lib.ts:First.read#0',
+      'Function:app.ts:text -> Function:lib.ts:empty',
+      'Function:app.ts:text -> Method:lib.ts:First.read#0',
+      'Function:app.ts:shadow -> Function:lib.ts:empty',
+      'Function:app.ts:shadow -> Method:lib.ts:Second.read#0',
+      'Function:app.ts:missing -> Function:lib.ts:local',
+      'Function:app.ts:missing -> Method:lib.ts:Second.read#0',
+      'Function:app.ts:correct -> Function:lib.ts:local',
+      'Function:app.ts:correct -> Method:lib.ts:First.read#0',
+      'Function:app.ts:wrong -> Function:lib.ts:local',
+      'Function:app.ts:wrong -> Method:lib.ts:Second.read#0',
+      'Function:app.ts:global -> Function:lib.ts:standard',
+      'Function:app.ts:global -> Method:lib.ts:First.read#0',
+      'Function:app.ts:nested -> Function:lib.ts:rows',
+      'Function:app.ts:nested -> Method:lib.ts:Second.read#0',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (!usedWorkerPool) return;
+      assert.deepEqual(
+        compilerReport(repoPath).CALLS.sites.map(({ target }) => target),
+        [
+          'lib.ts#1:21',
+          'lib.ts#5:7',
+          'lib.ts#1:21',
+          'lib.ts#5:7',
+          'lib.ts#2:22',
+          'lib.ts#6:7',
+          'lib.ts#2:22',
+          'lib.ts#9:7',
+          'lib.ts#1:21',
+          'lib.ts#8:7',
+          'lib.ts#2:22',
+          'lib.ts#9:7',
+          'lib.ts#1:21',
+          'lib.ts#11:7',
+          'lib.ts#2:22',
+          'lib.ts#15:7',
+        ],
+      );
+    },
+  );
+});
+
+it('keeps a required suffix after a union of tuple spreads', async () => {
+  await assertCachedCalls(
+    {
+      'lib.ts': `export class Entry { read() {return 1} }
+export class Group {
+  pick(...args: [...([number] | [string]), boolean]): Entry {throw 1}
+}`,
+      'app.ts': `import { Group } from './lib.js';
+export function one(g: Group) { return g.pick(1, true).read() }
+export function two(g: Group) { return g.pick('x', false).read() }
+export function empty(g: Group) { return g.pick().read() }
+export function prefix(g: Group) { return g.pick(true, false).read() }
+export function suffix(g: Group) { return g.pick('x', 'tail').read() }`,
+    },
+    [
+      'Function:app.ts:one -> Method:lib.ts:Group.pick',
+      'Function:app.ts:one -> Method:lib.ts:Entry.read#0',
+      'Function:app.ts:two -> Method:lib.ts:Group.pick',
+      'Function:app.ts:two -> Method:lib.ts:Entry.read#0',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:4:41 TS2345',
+          'app.ts:5:49 TS2345',
+          'app.ts:6:49 TS2345',
+        ]);
+    },
+  );
+});
+
 it('matches a variadic overload only to the same declared rest parameter', async () => {
   await assertContracts(
     {

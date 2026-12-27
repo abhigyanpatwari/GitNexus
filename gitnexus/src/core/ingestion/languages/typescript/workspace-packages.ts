@@ -67,7 +67,12 @@ const DEFAULT_PACKAGE_CONDITIONS: PackageConditions = {
 
 /** A private import can point to a package. Such a name is never a local file path. */
 type PackageStem = string | { readonly package: string } | null;
-type PackageFileTarget = { readonly literal: string; readonly urlPath: string | null };
+type PackageFileTarget = {
+  readonly dir?: string;
+  readonly literal: string;
+  /** Undefined permits the next array entry. Null blocks URL resolution. */
+  readonly urlPath: string | null | undefined;
+};
 /** Retain ordered conditions separately from array alternatives. Node treats
  * null inside an array differently from a selected null condition. */
 type PackageTarget =
@@ -524,7 +529,10 @@ function activeCondition(key: string, conditions: PackageConditions): boolean {
 function selectTargets(
   entries: readonly PackageTarget[],
   conditions: PackageConditions,
+  stem?: string,
 ): PackageStem[] {
+  if (entries.length === 1 && typeof entries[0] === 'string')
+    return [substitutePackageStar(entries[0], stem)];
   const selected: PackageStem[] = [];
   // A terminal branch stops its enclosing condition map. Node chooses a URL
   // before looking at the filesystem, while TypeScript can try later branches
@@ -535,15 +543,21 @@ function selectTargets(
       if (conditions.typescript) selected.push(null);
       return true;
     }
-    if (typeof entry === 'string' || 'package' in entry) {
-      selected.push(entry);
+    if (typeof entry === 'string') {
+      selected.push(substitutePackageStar(entry, stem));
+      return !conditions.typescript;
+    }
+    if ('package' in entry) {
+      selected.push(
+        stem === undefined ? entry : { package: substitutePackageStar(entry.package, stem) },
+      );
       return !conditions.typescript;
     }
     // Invalid targets can be skipped by the compiler. Node may try a
     // later array item but never a later condition after selecting one.
     if ('invalid' in entry) return !conditions.typescript;
     if ('literal' in entry) {
-      const target = selectedFileTarget(entry, conditions);
+      const target = selectedFileTarget(entry, conditions, stem);
       if (target !== undefined) selected.push(target);
       return !conditions.typescript;
     }
@@ -557,8 +571,12 @@ function selectTargets(
         return true;
       });
     }
-    let blocked = !conditions.typescript && entry.alternatives.length === 0;
-    for (const child of entry.alternatives) {
+    return selectAlternatives(entry.alternatives);
+  }
+
+  function selectAlternatives(alternatives: readonly PackageTarget[]) {
+    let blocked = !conditions.typescript && alternatives.length === 0;
+    for (const child of alternatives) {
       if (!terminal(child)) continue;
       if (conditions.typescript || selected.length > 0) return true;
       blocked = true;
@@ -603,23 +621,26 @@ export function matchSubpathMap(
   }
   if (!best) return null;
   const stem = specifier.slice(prefix, specifier.length - suffix);
-  return selectTargets(best, conditions).map((target) =>
-    substitutePackageStar(target, stem, conditions),
-  );
+  const selected = selectTargets(best, conditions, stem);
+  // Bare package redirects delegate subpath validation to the target package.
+  if (!conditions.typescript && typeof selected[0] === 'string' && invalidPackageSubpath(stem))
+    return [null];
+  return selected;
 }
 
-function substitutePackageStar(
-  target: PackageStem,
-  stem: string,
-  conditions: PackageConditions,
-): PackageStem {
-  if (target === null) return null;
-  if (typeof target !== 'string') return { package: target.package.replaceAll('*', () => stem) };
-  if (conditions.typescript) return target.replaceAll('*', () => stem);
-  const path = nodeUrlPath(stem);
-  if (path === null || invalidPackageSegment.test(path)) return null;
-  if (/[?#]/.test(stem) && target.includes('*')) return target.slice(0, target.indexOf('*')) + path;
-  return target.replaceAll('*', () => path);
+// Check the captured stem itself. Only ASCII escapes can spell a
+// forbidden segment. Reserved separators and query text stay in the segment.
+function invalidPackageSubpath(stem: string) {
+  if (!stem.includes('%')) return invalidPackageSegment.test(stem);
+  try {
+    return invalidPackageSegment.test(decodeURI(stem));
+  } catch {
+    return invalidPackageSegment.test(stem.replaceAll(/%[0-7][\da-f]/gi, decodeURI));
+  }
+}
+
+function substitutePackageStar(target: string, stem?: string) {
+  return stem === undefined ? target : target.replaceAll('*', () => stem);
 }
 
 /**
@@ -1462,6 +1483,7 @@ function collectImports(node: unknown, dir: string): SubpathMap | undefined {
 }
 
 const encodedSeparator = /%(?:2f|5c)/i;
+const urlSyntax = /[?#%\t\r\n]/;
 const invalidPackageSegment = /(?:^|\/)(?:\.{1,2}|node_modules)(?:\/|$)/i;
 
 function urlPathname(value: string) {
@@ -1475,7 +1497,9 @@ export function nodeUrlPath(value: string): string | null {
   // before the query split. Percent-encoded whitespace is part of the path.
   let end = value.length;
   while (end && value.codePointAt(end - 1) <= 32) end--;
-  const path = urlPathname(value.slice(0, end).replaceAll(/[\t\r\n]/g, ''));
+  const trimmed = value.slice(0, end);
+  if (!urlSyntax.test(trimmed)) return trimmed;
+  const path = urlPathname(trimmed.replaceAll(/[\t\r\n]/g, ''));
   if (!path.includes('%')) return path;
   if (encodedSeparator.test(path)) return null;
   try {
@@ -1485,22 +1509,54 @@ export function nodeUrlPath(value: string): string | null {
   }
 }
 
+// Expanding before URL parsing matters for escaped stars, URL syntax and
+// trailing C0 or space that a suffix would preserve.
+function canExpandDecodedPattern(entry: PackageFileTarget, stem: string) {
+  return (
+    stem.charCodeAt(stem.length - 1) > 32 &&
+    !urlSyntax.test(stem) &&
+    (entry.urlPath === entry.literal || !/%2a/i.test(entry.literal))
+  );
+}
+
 // An invalid target lets Node try another array entry. URL decoding happens
 // after selection, so a malformed URL blocks the remaining alternatives.
-function selectedFileTarget(entry: PackageFileTarget, conditions: PackageConditions) {
-  if (conditions.typescript) return entry.literal;
-  if (conditions.loader === 'require' && encodedSeparator.test(entry.literal)) return null;
-  if (entry.urlPath !== null && invalidPackageSegment.test(entry.urlPath)) return undefined;
-  return entry.urlPath;
+function selectedFileTarget(
+  entry: PackageFileTarget,
+  conditions: PackageConditions,
+  stem?: string,
+) {
+  let dir = entry.dir ?? '';
+  let literal = entry.literal;
+  if (conditions.typescript) return joinRepoPath(dir, substitutePackageStar(literal, stem));
+  let path = entry.urlPath;
+  if (path === undefined) return undefined;
+  if (stem !== undefined) {
+    // Node expands '*' in the entire resolved URL, including its directory.
+    if (dir.includes('*')) {
+      literal = joinRepoPath(dir.split('/').map(encodeURIComponent).join('/'), literal);
+      dir = '';
+      path = null;
+    }
+    if (path !== null && canExpandDecodedPattern(entry, stem)) {
+      path = substitutePackageStar(path, stem);
+    } else {
+      literal = substitutePackageStar(literal, stem);
+      path = nodeUrlPath(literal);
+    }
+  }
+  if (conditions.loader === 'require' && encodedSeparator.test(literal)) return null;
+  return path === null ? null : joinRepoPath(dir, path);
 }
 
 function packageFileTarget(relative: string, dir: string): PackageTarget {
-  const raw = urlPathname(relative);
+  const path = nodeUrlPath(relative);
+  const raw = path === relative ? relative : urlPathname(relative);
   if (invalidPackageSegment.test(raw)) return { invalid: true };
-  const literal = joinRepoPath(dir, relative);
-  if (raw === relative && !raw.includes('%')) return literal;
-  const path = nodeUrlPath(raw);
-  return { literal, urlPath: path === null ? null : joinRepoPath(dir, path) };
+  if (path === relative && !relative.includes('*') && !dir.includes('*'))
+    return joinRepoPath(dir, relative);
+  const urlPath = path !== null && invalidPackageSegment.test(path) ? undefined : path;
+  return { dir, literal: relative, urlPath };
 }
 
 /** Record the manifest once. Loader choice belongs to the importing site.

@@ -10,6 +10,7 @@
  */
 import { describe, it, expect } from 'vitest';
 import {
+  matchSubpathMap,
   nodePackageNameOf,
   substituteStar,
   type NodeWorkspacePackages,
@@ -348,6 +349,16 @@ describe('workspace packages (#2953 direction 2)', () => {
 });
 
 describe('subpath pattern substitution', () => {
+  it('expands the whole Node URL but only the manifest target for TypeScript', () => {
+    // A synthetic directory keeps this legal on hosts that forbid '*' in file names.
+    const target = { dir: 'pkg%2F*', literal: '*.js', urlPath: '*.js' };
+    const map = new Map([['#files/*', [target]]]);
+    const lookup = (typescript: boolean) =>
+      matchSubpathMap(map, '#files/a%20b', { loader: 'require', node: true, typescript });
+    expect(lookup(false)).toEqual(['pkg%2Fa b/a b.js']);
+    expect(lookup(true)).toEqual(['pkg%2F*/a%20b.js']);
+  });
+
   it('substitutes the single `*` a pattern is allowed to contain', () => {
     // Node subpath patterns and tsconfig `paths` both allow AT MOST one `*`, so
     // substituting the first occurrence is the specified behaviour. Pinned

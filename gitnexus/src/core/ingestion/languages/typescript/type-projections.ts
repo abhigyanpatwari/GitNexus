@@ -66,6 +66,7 @@ import {
   qualifiedTypeHead,
   stripNullableUnion,
   tsAppliedName,
+  tsQualifiedTypeLookupSpelling,
 } from './interpret.js';
 import { TUPLE_BINDING_PREFIX } from './tuple-elements.js';
 import { namedUnion } from './receiver-guards.js';
@@ -995,6 +996,7 @@ function includeProjection(
     channel?.projections ||
     channel?.commonJsObjectExport ||
     channel?.indexedInvocations?.contractOperands ||
+    channel?.indexedInvocations?.contractReceivers ||
     channel?.receiverGuards ||
     channel?.valueAliases ||
     channel?.explicitCallTypes ||
@@ -1228,12 +1230,20 @@ export function directReceiverOwner(call: ReferenceSite, indexes: ScopeResolutio
     position: call.atRange,
   });
   if (!type) return;
+  const qualified = tsQualifiedTypeLookupSpelling(type, indexes);
+  if (qualified === null) return;
   const name = type.declaredSpelling ? type.rawName : (tsAppliedName(type.rawName) ?? type.rawName);
-  return findClassBindingInScope(type.declaredAtScope, name, indexes, undefined, {
-    purpose: type.lookupPurpose ?? 'type',
-    position: type.lookupPosition,
-    uniqueQualifiedNameFallback: false,
-  });
+  return findClassBindingInScope(
+    qualified?.scope ?? type.declaredAtScope,
+    qualified?.spelling ?? name,
+    indexes,
+    undefined,
+    {
+      purpose: type.lookupPurpose ?? 'type',
+      position: type.lookupPosition,
+      uniqueQualifiedNameFallback: false,
+    },
+  );
 }
 
 /** A documented receiver does not turn a getter's result into the getter method. */

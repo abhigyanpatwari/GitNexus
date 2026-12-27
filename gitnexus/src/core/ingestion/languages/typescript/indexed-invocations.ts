@@ -35,8 +35,10 @@ export interface IndexedInvocations {
   /** Exact call below the trailing subscripts in e.g. xs[i].make(1)[j].save(). */
   producers?: Record<string, string>;
   members: Record<string, Shape>;
-  /** Required class method bodies with a written union parameter and return annotation. */
+  /** Required class methods with a written union or rest parameter and return annotation. */
   unionMethods?: Record<string, true>;
+  /** Explicit receivers constrain compatibility without consuming an argument. */
+  contractReceivers?: Record<string, string>;
   /** Pairs of source offsets into written method types with nested declarations. */
   contractOperands?: Record<string, readonly number[] | null>;
   arguments?: CallEvidence;
@@ -104,9 +106,16 @@ function recordSignatureOperands(member: SyntaxNode, facts: IndexedInvocations) 
     for (const param of parameters.namedChildren)
       recordTypeOperands(param.childForFieldName('constraint')?.lastNamedChild, facts);
   const params = member.childForFieldName('parameters');
-  if (params)
-    for (const p of params.namedChildren)
-      recordTypeOperands(p.childForFieldName('type')?.lastNamedChild, facts);
+  if (!params) return;
+  for (const p of params.namedChildren) {
+    const type = p.childForFieldName('type')?.lastNamedChild;
+    if (type && p.childForFieldName('pattern')?.type === 'this') {
+      const at = member.startPosition;
+      facts.contractReceivers ??= {};
+      facts.contractReceivers[at.row + 1 + ':' + at.column] = type.text;
+    }
+    recordTypeOperands(type, facts);
+  }
 }
 
 function recordHeritageOperands(owner: SyntaxNode, facts: IndexedInvocations) {
@@ -186,6 +195,14 @@ function hasUnionParameter(member: SyntaxNode): boolean {
   );
 }
 
+function hasTypedRest(member: SyntaxNode) {
+  return member
+    .childForFieldName('parameters')
+    ?.namedChildren.some(
+      (p) => p.childForFieldName('pattern')?.type === 'rest_pattern' && p.childForFieldName('type'),
+    );
+}
+
 export function recordIndexedInvocationMember(
   facts: IndexedInvocations,
   nodes: Readonly<Record<string, SyntaxNode>>,
@@ -197,16 +214,17 @@ export function recordIndexedInvocationMember(
   if (member.type === 'method_signature') recordSignatureOperands(member, facts);
   // A closure-valued field is declared at its function; the field holds the written type.
   const shape = invocationShape(enclosingCallableField(member) ?? member);
-  if (shape === undefined) return;
-  const key = `${member.startPosition.row + 1}:${member.startPosition.column}`;
-  facts.members[key] = shape;
-  if (
-    typeof shape === 'number' &&
+  // A typed rest has no fixed maximum but can still satisfy an overload contract.
+  const contract =
     member.type === 'method_definition' &&
+    member.parent?.type === 'class_body' &&
     member.childForFieldName('return_type') &&
-    hasUnionParameter(member) &&
-    !member.children.some((child) => child.type === '?')
-  ) {
+    (typeof shape === 'number' ? hasUnionParameter(member) : hasTypedRest(member)) &&
+    !member.children.some((child) => child.type === '?');
+  if (shape === undefined && !contract) return;
+  const key = `${member.startPosition.row + 1}:${member.startPosition.column}`;
+  if (shape !== undefined) facts.members[key] = shape;
+  if (contract) {
     recordSignatureOperands(member, facts);
     facts.unionMethods ??= {};
     facts.unionMethods[key] = true;

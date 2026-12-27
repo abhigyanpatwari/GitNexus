@@ -36,6 +36,7 @@ import {
   mapNamedTypeOperands,
   methodContractSignatures,
   type MethodContract,
+  type SpecializedMethodContract,
 } from '../../heritage-substitutions.js';
 import { recordPrototypeWrite } from './receiver-binding.js';
 import { classMemberSide, classScope, type ReceiverFacts } from './awaited.js';
@@ -70,11 +71,15 @@ import { resolveCommonJsMember } from './cjs-export-receiver.js';
 import { immutableAliasTarget } from './callable-aliases.js';
 import { canonicalTypeScriptName, staticGetterKey } from './identifiers.js';
 import { assignmentAt } from './receiver-guards.js';
+import { MAX_CHAIN_DEPTH } from '../../utils/call-analysis.js';
 import { syntaxOffsets, withoutTypeComments } from '../../utils/type-parameters.js';
-import { boundIndexSignature } from './index-signatures.js';
-import { isWrittenTuple, tupleElements, writtenArrayElement } from './tuple-elements.js';
-import { isNamedType, nonNullableArms, tsAppliedName } from './interpret.js';
-import { splitTopLevelArguments } from '../../utils/template-arguments.js';
+import { boundIndexSignature, builtInContainer, signatureElement } from './index-signatures.js';
+import { isWrittenTuple, tupleElements } from './tuple-elements.js';
+import { hasOuterConditional, isNamedType, nonNullableArms, tsAppliedName } from './interpret.js';
+import {
+  splitTopLevelArguments,
+  typeApplicationArguments,
+} from '../../utils/template-arguments.js';
 import {
   accessibleFrom,
   annotatedObjectScope,
@@ -179,7 +184,7 @@ function collectMethodOwner(
   if (def.type !== 'Method' || !def.qualifiedName || !def.ownerId) return;
   // Preserve the producing call (including its arguments) when a body
   // supplies a result. A bare chain step has lost that evidence.
-  if (def.untypedReturnKind === 'unknown' && def.returnType) {
+  if ((def.untypedReturnKind === 'unknown' && def.returnType) || typedRestMethod(def)) {
     const key = simpleQualifiedName(def);
     if (key) addResultOwner(constructed, key, def.ownerId);
   }
@@ -319,7 +324,7 @@ function invalidConstructor(
 ) {
   rejectedConstructions.delete(site);
   const channel = declarationScope(file.captureSideChannel);
-  if (!channel || site.explicitReceiver || site.rawQualifiedName) return false;
+  if (!channel || site.explicitReceiver) return false;
   const owner = chainedReceiverOwner(site, indexes);
   if (owner?.type !== 'Class') return false;
   const constructors = constructorEvidence(owner, site, indexes, file);
@@ -1301,13 +1306,9 @@ function selectedMemberProducer(
   site: ReferenceSite,
   indexes: ScopeResolutionIndexes,
   owners: ReadonlySet<string> | undefined,
-  inner?: ReferenceSite,
 ) {
   if (site.explicitReceiver?.name === 'super' || isNamespaceFactory(site, indexes)) return true;
-  // Preserve a producer selected through an earlier invocation in the same chain.
-  if (site.receiverChain && receiverCalls.has(site)) return true;
-  if (owners && (site.receiverChain || matchesOverloadOwner(site, owners, indexes, inner)))
-    return true;
+  if (owners && (site.receiverChain || matchesOverloadOwner(site, owners, indexes))) return true;
   return isProjectedCall(site, indexes);
 }
 
@@ -1322,7 +1323,8 @@ function bindMapLookup(
     const call = boundCallArguments(site, site.argumentTypes ?? [], indexes);
 
     const expanded = expandSpreadArguments(call, site, indexes);
-    if (expanded?.types.length !== 1) return false;
+    if (expanded?.types.length !== 1 || isSpreadArgument(expanded.evidence?.[0] ?? null))
+      return false;
     key = expanded.types[0];
   }
   const result = mapLookupResult(site, indexes, key);
@@ -1386,7 +1388,7 @@ function bindSelfResult(
   const owner = select(
     site,
     indexes,
-    memberCallReceivers.get(site)?.def ?? (nested && chainedReceiverOwner(nested, indexes)),
+    memberCallReceivers.get(site)?.def ?? (nested && argumentReceiverOwner(site, indexes, nested)),
     via ?? (element === 'await' ? 'await' : undefined),
   );
   if (!owner) return false;
@@ -1449,8 +1451,16 @@ function bindMemberResults(
       bindSelfResult(site, indexes, uses, self, inner, facts?.indexedResults?.[key])
     )
       return;
-    if (literalClass || selectedMemberProducer(site, indexes, split.owners.get(site.name), inner))
-      bindResultUses(uses, site, !!inner);
+    // A chain rooted at a construction can omit the encoded receiver. Keep
+    // its actual invocations and the selected receiver at each subsequent step.
+    const direct = !!inner || memberCallReceivers.has(site) || receiverCalls.has(site);
+    if (
+      literalClass ||
+      direct ||
+      (site.spreadArguments && isTypedSource(file)) ||
+      selectedMemberProducer(site, indexes, split.owners.get(site.name))
+    )
+      bindResultUses(uses, site, direct);
   }
   for (const site of file.referenceSites) {
     if (site.kind !== 'call') continue;
@@ -1643,12 +1653,7 @@ function constructionMatch(
   indexes: ScopeResolutionIndexes,
 ) {
   if (constructors === 'inaccessible') return false;
-  if (
-    !constructors ||
-    call.rawQualifiedName ||
-    !call.argumentTypes?.every((type) => primitiveTypes.has(type))
-  )
-    return;
+  if (!constructors || !call.argumentTypes?.every((type) => primitiveTypes.has(type))) return;
   if (constructors === 'default') return call.arity === 0;
   if (constructors.length > 1) {
     const publicSignatures = constructors
@@ -1775,7 +1780,11 @@ type MethodGroup = {
 // specialization cannot mistake an identity for a formal or a literal.
 const contractTypes = new WeakMap<ScopeResolutionIndexes['scopeTree'], Map<string, string>>();
 
-function contractToken(key: string, indexes: ScopeResolutionIndexes) {
+// Only resolved class and interface declarations prove an object receiver.
+// Keep this distinction through substitution without retaining the scope tree.
+const objectTokenPrefix = '001';
+
+function contractToken(key: string, indexes: ScopeResolutionIndexes, object = false) {
   let tokens = contractTypes.get(indexes.scopeTree);
   if (!tokens) {
     tokens = new Map();
@@ -1783,7 +1792,7 @@ function contractToken(key: string, indexes: ScopeResolutionIndexes) {
   }
   let token = tokens.get(key);
   if (!token) {
-    token = '00' + tokens.size;
+    token = (object ? objectTokenPrefix : '000') + tokens.size;
     tokens.set(key, token);
   }
   return token;
@@ -1809,8 +1818,39 @@ function contractSpelling(text: string) {
 
 type SignatureContext = Parameters<typeof contractDeclaration>[1];
 
-function normalizeContractType(type: string, context: SignatureContext, method?: SymbolDefinition) {
+// A type parameter or unresolved import can shadow a built-in sequence even
+// when it has no declaration token. Never prove a match from two missing names.
+function unshadowedContainer(name: string, { scope, position, indexes }: ParameterContext) {
+  return builtInContainer(
+    name,
+    {
+      rawName: name,
+      declaredAtScope: scope,
+      lookupPosition: position,
+      source: 'annotation',
+    },
+    indexes,
+  );
+}
+
+function knownContractOperand(name: string, context: SignatureContext) {
+  if (name === 'Array' || name === 'ReadonlyArray') return unshadowedContainer(name, context);
+  return (
+    name === 'readonly' ||
+    name === 'object' ||
+    comparablePrimitive(name) ||
+    !!typeParameterAt(context.scope, name, context.indexes)
+  );
+}
+
+function normalizeContractType(
+  type: string,
+  context: SignatureContext,
+  method?: SymbolDefinition,
+  requireIdentity = false,
+) {
   if (!type || primitiveTypes.has(type) || type === 'void') return type;
+  let unbound = false;
   const normalize = (name: string) => {
     if (primitiveTypes.has(name)) return name;
     const local = method?.typeParameters?.findIndex((p) => p.name === name) ?? -1;
@@ -1822,9 +1862,17 @@ function normalizeContractType(type: string, context: SignatureContext, method?:
       return constraint ? token + '<' + constraint + '>' : '';
     }
     const declaration = contractDeclaration(name, context);
-    return declaration ? contractToken(declaration.nodeId, context.indexes) : name;
+    if (declaration)
+      return contractToken(
+        declaration.nodeId,
+        context.indexes,
+        declaration.type === 'Class' || declaration.type === 'Interface',
+      );
+    if (requireIdentity && !knownContractOperand(name, context)) unbound = true;
+    return name;
   };
   const named = mapNamedTypeOperands(type, normalize);
+  if (unbound) return '';
   if (named !== undefined) {
     const result = contractSpelling(named);
     if (result.includes('|')) {
@@ -1849,7 +1897,7 @@ function normalizeContractType(type: string, context: SignatureContext, method?:
     result += type.slice(last, offsets[i]) + normalize(type.slice(offsets[i], offsets[i + 1]));
     last = offsets[i + 1];
   }
-  return contractSpelling(result + type.slice(last));
+  return unbound ? '' : contractSpelling(result + type.slice(last));
 }
 
 /** Actuals are named by the child declaration, which may use different imports. */
@@ -1860,6 +1908,20 @@ export const normalizeTsHeritageArgument: NonNullable<
     ? normalizeContractType(type, { ...context, position: undefined }) || null
     : type;
 
+function contractReceiver(method: SymbolDefinition, indexes: ScopeResolutionIndexes) {
+  const at = method.declarationRange;
+  const type =
+    at &&
+    projectionDeclarations(indexes)?.get(method.filePath)?.indexedInvocations?.contractReceivers?.[
+      at.startLine + ':' + at.startCol
+    ];
+  if (!type || type === 'any' || type === 'unknown' || type === 'never') return;
+  // A void implementation does not require a particular receiver.
+  if (type === 'void' && method.ownerId && indexes.defs.get(method.ownerId)?.type === 'Class')
+    return;
+  return type;
+}
+
 function contractSignature(
   method: SymbolDefinition,
   indexes: ScopeResolutionIndexes,
@@ -1868,44 +1930,73 @@ function contractSignature(
   const types = method.declaredParameterTypes ?? method.parameterTypes;
   const scope =
     position && makeScopeId({ filePath: method.filePath, range: position, kind: 'Function' });
-  const normalize = (type: string) =>
-    scope ? normalizeContractType(type, { scope, position, indexes }, method) : type;
+  const normalize = (type: string, requireIdentity = false) =>
+    scope
+      ? normalizeContractType(type, { scope, position, indexes }, method, requireIdentity)
+      : type;
+  const variadic =
+    method.parameterCount === undefined &&
+    method.parameterTypes?.at(-1) === 'params' &&
+    !!method.declaredParameterTypes;
+  const receiver = contractReceiver(method, indexes);
   return {
-    parameterTypes: types?.map(normalize),
-    variadic:
-      method.parameterCount === undefined &&
-      method.parameterTypes?.at(-1) === 'params' &&
-      !!method.declaredParameterTypes,
+    parameterTypes: types?.map((type, i) => normalize(type, variadic && i === types.length - 1)),
+    receiverType: receiver && normalize(receiver, true),
+    variadic,
     parameterCount: method.parameterCount,
     requiredParameterCount: method.requiredParameterCount,
     returnType: method.returnType && normalize(method.returnType),
   };
 }
 
-function coversOverload(
-  parameters: readonly string[],
-  required: readonly string[],
-  result: string,
-  minimum: number | undefined,
-  requiredMinimum: number | undefined,
-) {
+function coversContractParameter(parameter: string, expected: string) {
+  if (expected.startsWith('00') && parameter.includes('|')) {
+    const parts = primitiveAlternatives(parameter);
+    if (parts.every((t) => /^00\d+$/u.test(t) || primitiveTypes.has(t)) && parts.includes(expected))
+      return true;
+  }
+  return (
+    parameter === expected ||
+    primitiveUnionAccepts(parameter, expected, undefined, false, false) === true
+  );
+}
+
+// A method's explicit this parameter is bivariant. One whole receiver
+// type must be assignable to the other. An overlap of two unions is not enough.
+function acceptsReceiver(target: string[], source: string[]) {
+  return source.every(
+    (part) =>
+      target.includes(part) ||
+      (part === 'undefined' && target.includes('void')) ||
+      (part.startsWith(objectTokenPrefix) && target.includes('object')),
+  );
+}
+
+function compatibleContractReceivers(a?: string, b?: string) {
+  if (!a || !b || a === b) return true;
+  const left = primitiveAlternatives(a);
+  const right = primitiveAlternatives(b);
+  const atom = (type: string) =>
+    /^00\d+$/u.test(type) || primitiveTypes.has(type) || type === 'void' || type === 'object';
+  if (!left.every(atom) || !right.every(atom)) return false;
+  return acceptsReceiver(left, right) || acceptsReceiver(right, left);
+}
+
+function coversOverload(candidate: SpecializedMethodContract, contract: SpecializedMethodContract) {
+  const { types: parameters, result, variadic } = candidate;
+  const required = contract.types;
   if (parameters.length !== required.length) return false;
   // Accepting an explicit undefined does not make an argument omittable.
-  if ((minimum ?? parameters.length) > (requiredMinimum ?? required.length)) return false;
+  if (candidate.minimum > contract.minimum) return false;
+  if (!compatibleContractReceivers(candidate.receiver, contract.receiver)) return false;
   if (!primitiveTypes.has(result) && result !== 'void' && !result.startsWith('00')) return false;
   return parameters.every((parameter, i) => {
-    if (required[i].startsWith('00') && parameter.includes('|')) {
-      const parts = primitiveAlternatives(parameter);
-      if (
-        parts.every((t) => /^00\d+$/u.test(t) || primitiveTypes.has(t)) &&
-        parts.includes(required[i])
-      )
-        return true;
-    }
-    return (
-      parameter === required[i] ||
-      primitiveUnionAccepts(parameter, required[i], undefined, false, false) === true
-    );
+    const expected = required[i];
+    if (!variadic || i < parameters.length - 1 || parameter === expected)
+      return coversContractParameter(parameter, expected);
+    const accepts = restArrayElement(parameter);
+    const needs = restArrayElement(expected);
+    return !!accepts && !!needs && coversContractParameter(accepts, needs);
   });
 }
 
@@ -1997,7 +2088,8 @@ function chainedReceiverOwner(inner: ReferenceSite, indexes: ScopeResolutionInde
   if (inner.callForm === 'constructor' && !inner.explicitReceiver) {
     const value = constructorValue(inner, indexes);
     if (value !== undefined) return value ?? undefined;
-    return findClassBindingInScope(inner.inScope, inner.name, indexes, undefined, {
+    const name = inner.rawQualifiedName ?? inner.name;
+    return findClassBindingInScope(inner.inScope, name, indexes, undefined, {
       purpose: 'value',
       position: inner.atRange,
       uniqueQualifiedNameFallback: false,
@@ -2152,21 +2244,40 @@ type OverloadCheck = {
 
 type ParameterAnnotations = { fixed: readonly string[]; restElement?: string };
 
+// Rest parameters repeat one element type. A union of arrays cannot be
+// treated as one array of their union. Contract types already carry the
+// declaration identity of a local Array or ReadonlyArray.
+function restArrayElement(spelling: string, context?: ParameterContext) {
+  const type = withoutTypeComments(spelling).trim();
+  const head = /^(?:globalThis\.)?(?:Array|ReadonlyArray)(?=\s*<)/u.exec(type)?.[0];
+  if (head && type.endsWith('>')) {
+    if (
+      context &&
+      !unshadowedContainer(head.startsWith('globalThis.') ? 'globalThis' : head, context)
+    )
+      return;
+    const args = typeApplicationArguments(type);
+    return args?.length === 1 ? args[0] : undefined;
+  }
+  if (!type.endsWith('[]')) return;
+  if (type.includes('|') && splitTopLevelArguments(type, '|').length > 1) return;
+  if (type.includes('&') && splitTopLevelArguments(type, '&').length > 1) return;
+  return type
+    .slice(0, -2)
+    .replace(/^readonly(?=\s|\()/u, '')
+    .trim();
+}
+
 // A call has a known argument count, so a required suffix can be aligned
 // from the end. Leave unresolved or multiple spreads unranked.
 function tupleSpreadAnnotations(
   fixed: string[],
-  slots: readonly string[],
-  index: number,
+  restElement: string,
+  suffix: readonly string[] | undefined,
   argumentCount: number,
   context: ParameterContext,
-) {
-  const element = writtenArrayElement(slots[index].slice(3));
-  if (!element) return;
-  const restElement = primitiveParameterAlias(element, context) ?? element;
-  if (index === slots.length - 1)
-    return argumentCount < fixed.length ? undefined : { fixed, restElement };
-  const suffix = slots.slice(index + 1);
+): ParameterAnnotations | false | undefined {
+  if (!suffix?.length) return argumentCount < fixed.length ? undefined : { fixed, restElement };
   if (suffix.some((slot) => slot.startsWith('...'))) return;
   const end = argumentCount - suffix.length;
   if (end < fixed.length) return false;
@@ -2210,10 +2321,19 @@ function tupleRestAnnotations(
   slots: readonly string[],
   argumentCount: number,
   context: ParameterContext,
-) {
+  depth: number,
+): ParameterCheck {
   for (const [index, slot] of slots.entries()) {
-    if (slot.startsWith('...'))
-      return tupleSpreadAnnotations(fixed, slots, index, argumentCount, context);
+    if (slot.startsWith('...')) {
+      return restTypeArguments(
+        fixed,
+        slot.slice(3),
+        argumentCount,
+        context,
+        depth + 1,
+        slots.slice(index + 1),
+      );
+    }
     const optional = slot.endsWith('?');
     if (fixed.length >= argumentCount) {
       if (!optional && !admitsVoid(slot, context)) return false;
@@ -2227,33 +2347,106 @@ function tupleRestAnnotations(
   return argumentCount === fixed.length ? { fixed } : false;
 }
 
-// A named rest may still require positions even when the fixed prefix is
-// satisfied. Read alias slots in their declaring scope, not at the call.
-function omittedRestParameter(rest: string, fixed: string[], context: ParameterContext) {
-  const applied = tsAppliedName(rest);
-  const name = applied ?? rest;
+// Resolve tuple slots where the alias was declared. Only carry a named
+// operand back to the method if it denotes the same declaration there.
+function namedRestSequence(spelling: string, context: ParameterContext) {
+  const name = tsAppliedName(spelling) ?? spelling;
   if (typeParameterAt(context.scope, name, context.indexes)) return;
-  if (applied === 'Array' || applied === 'ReadonlyArray') {
-    const claim = lookupNameClaim(context.scope, applied, context.indexes, {
-      purpose: 'type',
-      position: context.position,
-    });
-    if (claim.status === 'absent') return { fixed };
-  }
   const alias = boundIndexSignature(name, context);
-  if (alias?.def.type !== 'TypeAlias') return;
-  if (alias.array) return { fixed };
-  if (!alias.tuple || !alias.def.declarationRange) return;
-  // The empty shape of an all-optional tuple does not depend on T.
-  if (alias.def.typeParameters?.length)
-    return alias.tuple.every((slot) => slot.endsWith('?') && !slot.startsWith('...'))
-      ? { fixed }
-      : undefined;
-  return tupleRestAnnotations(fixed, alias.tuple, fixed.length, {
+  if (alias?.def.type !== 'TypeAlias' || !alias.def.declarationRange) return;
+  const declared = {
     scope: alias.scope,
     position: alias.def.declarationRange,
     indexes: context.indexes,
-  });
+  };
+  const project = (type: string) => {
+    if (primitiveAlternatives(type).every(comparablePrimitive)) return type;
+    return (
+      primitiveParameterAlias(type, declared) ?? signatureElement(alias, spelling, context, type)
+    );
+  };
+  if (alias.array && alias.value) {
+    if (alias.array !== true && !unshadowedContainer(alias.array, declared)) return;
+    return project(alias.value);
+  }
+  if (alias.tuple) return projectedRestTuple(alias.tuple, project);
+}
+
+function projectedRestTuple(
+  tuple: readonly string[],
+  project: (type: string) => string | undefined,
+) {
+  const slots: string[] = [];
+  for (const slot of tuple) {
+    const optional = slot.endsWith('?');
+    const spread = slot.startsWith('...');
+    const type = project(slot.slice(spread ? 3 : 0, optional ? -1 : undefined));
+    if (!type) return;
+    slots.push((spread ? '...' : '') + type + (optional ? '?' : ''));
+  }
+  return slots;
+}
+
+// An array repeats a single argument type. A tuple contributes distinct
+// positions even when it arrives through a spread or a local Array alias.
+function restSequence(type: string, context: ParameterContext) {
+  const element = restArrayElement(type, context);
+  if (element) return primitiveParameterAlias(element, context) ?? element;
+  return tupleItems(type) ?? (isNamedType(type) ? namedRestSequence(type, context) : undefined);
+}
+
+type ParameterCheck =
+  | ParameterAnnotations
+  | false
+  | undefined
+  | { all: boolean; alternatives: ParameterCheck[] };
+
+function groupedRest(rest: string) {
+  if (!rest.startsWith('(') || !rest.endsWith(')')) return false;
+  let depth = 0;
+  for (const i of syntaxOffsets(rest)) {
+    if (rest[i] === '(') depth++;
+    if (rest[i] === ')' && --depth === 0) return i === rest.length - 1;
+  }
+  return false;
+}
+
+function restTypeArguments(
+  fixed: string[],
+  rest: string,
+  argumentCount: number,
+  context: ParameterContext,
+  depth = 0,
+  suffix?: readonly string[],
+): ParameterCheck {
+  if (depth > MAX_CHAIN_DEPTH) return;
+  if (hasOuterConditional(rest)) return;
+  if (groupedRest(rest))
+    return restTypeArguments(
+      fixed,
+      rest.slice(1, -1).trim(),
+      argumentCount,
+      context,
+      depth + 1,
+      suffix,
+    );
+  for (const op of ['|', '&']) {
+    if (!rest.includes(op)) continue;
+    const parts = splitTopLevelArguments(rest, op);
+    if (parts.length > 1)
+      return {
+        all: op === '&',
+        alternatives: parts.map((part) =>
+          restTypeArguments(fixed.slice(), part, argumentCount, context, depth + 1, suffix),
+        ),
+      };
+  }
+  const shape = restSequence(rest, context);
+  if (!shape) return;
+  if (typeof shape === 'string')
+    return tupleSpreadAnnotations(fixed, shape, suffix, argumentCount, context);
+  const slots = suffix?.length ? [...shape, ...suffix] : shape;
+  return tupleRestAnnotations(fixed, slots, argumentCount, context, depth);
 }
 
 function restParameterAnnotations(
@@ -2262,7 +2455,7 @@ function restParameterAnnotations(
   argumentCount: number,
   context: ParameterContext,
   requiredPrefix?: number,
-): ParameterAnnotations | false | undefined {
+): ParameterCheck {
   if (params.length !== formals.length - 1) return undefined;
   const rest = params.at(-1);
   if (!rest) return undefined;
@@ -2270,14 +2463,7 @@ function restParameterAnnotations(
   // rejectsArgumentCount already checked this prefix, including omitted void
   // parameters. Only supplied positions participate in value matching.
   if (requiredPrefix !== undefined && argumentCount < fixed.length) fixed.length = argumentCount;
-  const tuple = tupleItems(rest);
-  if (tuple) return tupleRestAnnotations(fixed, tuple, argumentCount, context);
-  if (argumentCount === fixed.length && isNamedType(rest))
-    return omittedRestParameter(rest, fixed, context);
-  if (!rest.endsWith('[]') || argumentCount < fixed.length) return undefined;
-  if (rest.includes('&') && splitTopLevelArguments(rest, '&').length > 1) return undefined;
-  const element = rest.slice(0, -2).trim();
-  return { fixed, restElement: primitiveParameterAlias(element, context) ?? element };
+  return restTypeArguments(fixed, rest, argumentCount, context);
 }
 
 /** The receiver-oriented parameterTypes view strips array and generic wrappers.
@@ -2287,7 +2473,7 @@ function parameterAnnotations(
   scope: Scope,
   argumentCount: number,
   indexes: ScopeResolutionIndexes,
-): ParameterAnnotations | false | undefined {
+): ParameterCheck {
   const params =
     signature.declaredParameterTypes ??
     [...scope.typeBindings.values()]
@@ -2506,6 +2692,24 @@ function acceptsLooseNull(annotation: string) {
   );
 }
 
+function requiresSequence(
+  annotation: string,
+  signature: SymbolDefinition,
+  scope: ScopeId,
+  indexes: ScopeResolutionIndexes,
+) {
+  if (annotation.startsWith('[')) return fixedPrimitiveTuple(annotation);
+  if (annotation.endsWith('>'))
+    return restSequence(annotation, { scope, position: signature.declarationRange, indexes });
+}
+
+// Keep a named open spread marked for arity while comparing its declared literal.
+function parameterEvidence(call: CallArguments, index: number) {
+  const argument = call.evidence?.[index];
+  const type = call.types[index];
+  return isSpreadArgument(argument ?? null) && isLiteralParameter(type) ? type : argument;
+}
+
 function acceptsParameter(
   signature: SymbolDefinition,
   scope: ScopeId,
@@ -2515,7 +2719,7 @@ function acceptsParameter(
 ): ArgumentCompatibility {
   const { call, mode, indexes, fieldUndefinedType } = check;
   const type = call.types[index];
-  const evidence = call.evidence?.[index];
+  const evidence = parameterEvidence(call, index);
   if (
     annotation === 'TemplateStringsArray' &&
     evidence &&
@@ -2534,7 +2738,7 @@ function acceptsParameter(
   const looseNull = mode === 'loose' && isNullish(type);
   if (annotation.startsWith('typeof '))
     return looseNull || acceptsClassArgument(annotation.slice(7).trim(), scope, index, check);
-  if (annotation.startsWith('[') && primitiveTypes.has(type) && fixedPrimitiveTuple(annotation))
+  if (primitiveTypes.has(type) && requiresSequence(annotation, signature, scope, indexes))
     return looseNull;
   if (looseNull && acceptsLooseNull(annotation)) return true;
   const enumValue = call.enumArguments?.get(index);
@@ -2622,12 +2826,62 @@ function acceptsPrimitiveArguments(
   if (!scope || (signature.isOverloadSignature && !satisfiesExplicitReceiver(scope, check)))
     return undefined;
   const params = parameterAnnotations(signature, scope, count, check.indexes);
+  return checkParameterTypes(params, signature, scope, check);
+}
+
+function checkParameterTypes(
+  params: ParameterCheck,
+  signature: SymbolDefinition,
+  scope: Scope,
+  check?: OverloadCheck,
+): ArgumentCompatibility {
   if (typeof params !== 'object') return params;
+  if ('alternatives' in params) {
+    let result: ArgumentCompatibility = params.all;
+    for (const option of params.alternatives) {
+      const accepted = checkParameterTypes(option, signature, scope, check);
+      if (accepted === !params.all) return accepted;
+      if (accepted === undefined || result === params.all) result = accepted;
+    }
+    return result;
+  }
+  return check ? checkSuppliedParameters(params, signature, scope, check) : true;
+}
+
+// A variable-length array can start at an omittable prefix position, but
+// cannot guarantee a required argument. Keep suffix-dependent tuples unknown.
+function acceptsSpreadPosition(
+  params: ParameterAnnotations,
+  signature: SymbolDefinition,
+  scope: Scope,
+  check: OverloadCheck,
+  index: number,
+) {
+  if (signature.parameterCount === undefined && !params.restElement) return;
+  if (rejectsArgumentCount(signature, check.site, check.indexes, index)) return false;
+  if (signature.parameterCount !== undefined || optionalParameter(signature, index)) return true;
+  // The tuple itself can supply a required prefix beyond the ordinary parameters.
+  const prefix = parameterAnnotations(signature, scope, index, check.indexes);
+  if (typeof prefix !== 'object') return prefix;
+  return 'alternatives' in prefix ? undefined : true;
+}
+
+function checkSuppliedParameters(
+  params: ParameterAnnotations,
+  signature: SymbolDefinition,
+  scope: Scope,
+  check: OverloadCheck,
+): ArgumentCompatibility {
+  const count = check.call.types.length;
   const supplied = signature.typeParameters?.length
     ? overloadEvidence(check.site, check.indexes)
     : undefined;
   let result: ArgumentCompatibility = true;
   for (let index = 0; index < count; index++) {
+    if (index < params.fixed.length && isSpreadArgument(check.call.evidence?.[index] ?? null)) {
+      const accepted = acceptsSpreadPosition(params, signature, scope, check, index);
+      if (!accepted) return accepted;
+    }
     const annotation = params.fixed[index] ?? params.restElement;
     if (annotation === undefined) return undefined;
     const checked = acceptsAnnotatedArgument(
@@ -2729,7 +2983,8 @@ export const resolveTsMemberArguments: ScopeResolver['resolveReceiverMember'] = 
   }
   // Empty calls and plain primitives can lack extra argument facts. The
   // public signatures still exclude the often-optional implementation.
-  const indexed = methodOverloads.get(indexes.scopeTree)?.methodOwners.has(name);
+  const families = methodOverloads.get(indexes.scopeTree);
+  const indexed = families?.methodOwners.has(name) || families?.constructed.has(name);
   if (
     !site.argumentTypes ||
     (!indexed &&
@@ -2740,7 +2995,11 @@ export const resolveTsMemberArguments: ScopeResolver['resolveReceiverMember'] = 
   )
     return undefined;
   const methods = methodsForArguments(owner, name, indexes, model, excludeMember);
-  if (methods.length === 1 && site.spreadArguments && !methods[0].isOverloadSignature)
+  if (
+    methods.length === 1 &&
+    !methods[0].isOverloadSignature &&
+    (site.spreadArguments || typedRestMethod(methods[0]))
+  )
     return resolveTsOverloadSet([...methods], site, indexes);
   if (methods.length < 2) return undefined;
   const signatures = methods.filter((def) => def.isOverloadSignature);
@@ -3236,19 +3495,20 @@ function spreadBinding(name: string, site: ReferenceSite, indexes: ScopeResoluti
   });
 }
 
-function spreadTuple(name: string, site: ReferenceSite, indexes: ScopeResolutionIndexes) {
+function spreadSequence(name: string, site: ReferenceSite, indexes: ScopeResolutionIndexes) {
   const binding = spreadBinding(name, site, indexes);
   if (!binding) return;
-  const spelling = binding.declaredSpelling ?? binding.rawName;
-  if (!isNamedType(spelling)) return fixedTupleItems(spelling);
-  const scope = binding.declaredAtScope;
-  if (typeParameterAt(scope, spelling, indexes)) return;
-  const alias = boundIndexSignature(spelling, {
-    scope,
+  const sequence = restSequence(binding.declaredSpelling ?? binding.rawName, {
+    scope: binding.declaredAtScope,
     position: binding.bindingRange ?? site.atRange,
     indexes,
   });
-  if (!alias?.def.typeParameters?.length) return fixedTupleSlots(alias?.tuple);
+  return typeof sequence === 'string' ? sequence : fixedTupleSlots(sequence);
+}
+
+function spreadTuple(name: string, site: ReferenceSite, indexes: ScopeResolutionIndexes) {
+  const sequence = spreadSequence(name, site, indexes);
+  if (typeof sequence !== 'string') return sequence;
 }
 
 /** Arity needs only the tuple lengths, even when argument types are unavailable. */
@@ -3278,8 +3538,16 @@ function appendTuple(
   site: ReferenceSite,
   indexes: ScopeResolutionIndexes,
 ): boolean {
-  const items = arg.spread ? spreadTuple(arg.spread, site, indexes) : arg.types;
+  const items = arg.spread ? spreadSequence(arg.spread, site, indexes) : arg.types;
   if (!items) return false;
+  // Keep an open spread marked for overload checks. Its element type
+  // can be tested against a rest parameter but never gives a fixed count.
+  if (typeof items === 'string') {
+    if (!primitiveAlternatives(items).every(comparablePrimitive)) return false;
+    types.push(items);
+    evidence.push(arg);
+    return true;
+  }
   for (const [i, item] of items.entries()) {
     if (primitiveTypes.has(item)) {
       types.push(item);
@@ -3473,6 +3741,17 @@ function hasExplicitCallTypes(site: ReferenceSite, indexes: ScopeResolutionIndex
   ];
 }
 
+function typedRestMethod(def: SymbolDefinition) {
+  return (
+    def.type === 'Method' &&
+    def.parameterCount === undefined &&
+    def.parameterTypes?.at(-1) === 'params' &&
+    !!def.declaredParameterTypes &&
+    !def.isOverloadSignature &&
+    isTypedSource(def)
+  );
+}
+
 function hasTypedTupleRest(def: SymbolDefinition, file: string) {
   return (
     def.type === 'Function' &&
@@ -3651,10 +3930,10 @@ function rejectsSignatureArguments(
   file: string,
   explicit: boolean,
 ) {
-  const tupleRest = hasTypedTupleRest(def, file);
+  const tupleRest = hasTypedTupleRest(def, file) || typedRestMethod(def);
   if (!tupleRest && !hasCallableResult(def, indexes))
     return rejectsUntypedFunctionArity(def, site, indexes, file, explicit);
-  if (def.type !== 'Function' && !checksMethodSignature(def)) return false;
+  if (!tupleRest && def.type !== 'Function' && !checksMethodSignature(def)) return false;
   if (explicit && applicableSignatures([def], site, indexes)?.length === 0) return true;
   if (!hasSpreadArguments(site) && rejectsArgumentCount(def, site, indexes)) return true;
   if (!site.arity && !tupleRest) return false;
@@ -3664,7 +3943,10 @@ function rejectsSignatureArguments(
   if (selected !== undefined || !tupleRest || site.arity === undefined || hasSpreadArguments(site))
     return selected === null;
   const scope = signatureScope(def, indexes);
-  return !!scope && parameterAnnotations(def, scope, site.arity, indexes) === false;
+  return (
+    !!scope &&
+    checkParameterTypes(parameterAnnotations(def, scope, site.arity, indexes), def, scope) === false
+  );
 }
 
 function selectProjectOverload(

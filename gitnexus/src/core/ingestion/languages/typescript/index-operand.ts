@@ -22,12 +22,12 @@ import { terminatesBranch } from './write-paths.js';
 import { outerParenthesizedExpression, type SyntaxNode } from '../../utils/ast-helpers.js';
 import {
   canonicalTypeScriptName,
-  constAssertionOperand,
   isArrayElementIndex,
   literalMethodName,
   unwrapLiteral,
 } from './identifiers.js';
 import {
+  indexInitializer,
   indexTypeParts,
   outerTsIndexParameter,
   numericIndexLiteral,
@@ -232,16 +232,6 @@ function initialParameter(
 // A mutable string initializer widens to the string index, even when the
 // value started as a numeric-looking string. Keep computed templates separate.
 const WIDENED_STRING = 'widened-string';
-
-function indexInitializer(value: SyntaxNode | null) {
-  let exact = false;
-  for (let node = unwrapLiteral(value); node; ) {
-    const asserted = constAssertionOperand(node);
-    if (asserted) exact = true;
-    else if (node.type !== 'satisfies_expression') return { node, exact };
-    node = unwrapLiteral(asserted ?? node.firstNamedChild);
-  }
-}
 
 // A primitive in the same domain subsumes a literal. Unknown constituents
 // can change the result, so require a closed set of directly written types.

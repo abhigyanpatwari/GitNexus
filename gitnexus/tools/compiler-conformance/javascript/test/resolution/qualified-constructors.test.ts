@@ -28,3 +28,33 @@ export function absent() { new Models.Missing(); }`,
     ],
   );
 });
+
+it('keeps constructor qualifiers separate from same-name local classes', async () => {
+  await assertCachedCalls(
+    {
+      'lib.js': `export class Correct { read() { return 1; } }
+export class Group { plain() { return new Correct(); } }`,
+      'app.js': `import * as api from './lib.js';
+class Decoy { read() { return 2; } }
+class Group { plain() { return new Decoy(); } }
+export function fallback() { return new (api ?? api).Group().plain().read(); }
+export function copied() { return new ({ Group: api.Group }).Group().plain().read(); }
+export function local() { return new ({ Group }).Group().plain().read(); }
+export function unknown(value) { return new ({ Group: value }).Group().plain().read(); }
+export function stored(cond) { const c = new (cond ? api : { Group }).Group(); return c.plain().read(); }
+export function split(cond) { return new (cond ? api : { Group }).Group().plain().read(); }`,
+    },
+    [
+      'Method:lib.js:Group.plain#0 -> Class:lib.js:Correct',
+      'Method:app.js:Group.plain#0 -> Class:app.js:Decoy',
+      ...['fallback', 'copied'].flatMap((name) => [
+        'Function:app.js:' + name + ' -> Class:lib.js:Group',
+        'Function:app.js:' + name + ' -> Method:lib.js:Group.plain#0',
+        'Function:app.js:' + name + ' -> Method:lib.js:Correct.read#0',
+      ]),
+      'Function:app.js:local -> Class:app.js:Group',
+      'Function:app.js:local -> Method:app.js:Group.plain#0',
+      'Function:app.js:local -> Method:app.js:Decoy.read#0',
+    ],
+  );
+});

@@ -785,9 +785,20 @@ export function render() { return app() + api() + lib(); }
         name: '@demo/host',
         type: 'module',
         workspaces: ['packages/*'],
-        exports: { '.': './public.mjs', './api': './two%20words.mjs' },
+        exports: {
+          '.': './public.mjs',
+          './api': './two%20words.mjs',
+          './padded': ['./public.mjs ', './two%20words.mjs'],
+          './files/*': './*.mjs',
+        },
       }),
       'entry.mts': source,
+      'pattern.mts': `import { draw } from '@demo/host/files/two%20words';
+export function render() { return draw(); }
+`,
+      'literal.mts': `import { draw } from '@demo/host/padded';
+export function render() { return draw(); }
+`,
       'public.mts': draw,
       'two%20words.mts': draw,
       'two words.mts': draw,
@@ -804,7 +815,9 @@ export function render() { return app() + api() + lib(); }
       ['entry.mts', 'packages/tool/index.mts'],
       ['entry.mts', 'public.mts'],
       ['entry.mts', 'two%20words.mts'],
+      ['literal.mts', 'two%20words.mts'],
       ['nested/entry.mts', 'packages/tool/index.mts'],
+      ['pattern.mts', 'two%20words.mts'],
     ];
     assert.deepEqual(
       edgeIds(pipeline.graph, 'IMPORTS'),

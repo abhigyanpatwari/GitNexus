@@ -84,7 +84,7 @@ import {
   type SyntaxNode,
   sourceRangeKey,
 } from '../../utils/ast-helpers.js';
-import { interpretTsTypeBinding, reducesToContainedType } from './interpret.js';
+import { interpretTsTypeBinding, isNamedType, reducesToContainedType } from './interpret.js';
 import { beginNamespaceExports, namespacePublications } from './namespace-exports.js';
 import {
   collectEsmExportEvidence,
@@ -167,6 +167,7 @@ import {
   tsJsCallableAlternatives,
   directlyConsumedPropertyAlias,
   immediateObjectResult,
+  literalBindings,
 } from './callable-aliases.js';
 import { preservePromiseShadows, type ReceiverFacts } from './awaited.js';
 import {
@@ -363,6 +364,38 @@ function memberNameCaptureTag(grouped: CaptureMatch) {
   if (grouped['@type-binding.return']) return '@type-binding.name';
 }
 
+function constructorIdentifier(node: SyntaxNode | null | undefined) {
+  const value = node && unwrapTransparentReceiver(node);
+  if (value?.type === 'identifier') return canonicalTypeScriptName(value.text);
+}
+
+/** Every possible result must name the same lexical binding. */
+function constructorBranch(node: SyntaxNode) {
+  const conditional = node.type === 'ternary_expression';
+  const op = conditional ? '?' : node.childForFieldName('operator')?.type;
+  if (op !== '?' && op !== '&&' && op !== '||' && op !== '??') return;
+  let left = node.childForFieldName(conditional ? 'consequence' : 'left');
+  const right = node.childForFieldName(conditional ? 'alternative' : 'right');
+  // The left of || can only win when both operands of its && are truthy.
+  if (op === '||' && left?.childForFieldName('operator')?.type === '&&')
+    left = left.childForFieldName('right');
+  const name = constructorIdentifier(left);
+  return name && name === constructorIdentifier(right) ? name : undefined;
+}
+
+function constructorNamespace(node: SyntaxNode) {
+  if (node.type === 'identifier') return canonicalTypeScriptName(node.text);
+  if (node.type === 'ternary_expression' || node.type === 'binary_expression')
+    return constructorBranch(node);
+  const operand = castOperand(node);
+  if (!operand) return;
+  if (node.type === 'satisfies_expression') return constructorIdentifier(operand);
+  const query = castTarget(node);
+  if (query?.type !== 'type_query') return;
+  const name = constructorIdentifier(propertyValueNode(operand));
+  return name && name === constructorIdentifier(codeChildren(query)[0]) ? name : undefined;
+}
+
 function constructorPath(node: SyntaxNode) {
   const value = unwrapTransparentReceiver(node);
   const target = value.type === 'instantiation_expression' ? codeChildren(value)[0] : value;
@@ -372,6 +405,22 @@ function constructorPath(node: SyntaxNode) {
       ? canonicalTypeScriptName(target.text)
       : (qualifiedHeritageName(target) ?? tsJsCallableReference(target)?.qualifiedName);
   if (path) return { target, path };
+  if (target.type !== 'member_expression') return;
+  const object = target.childForFieldName('object');
+  const key = target.childForFieldName('property');
+  if (!object || key?.type !== 'property_identifier') return;
+  const base = unwrapTransparentReceiver(object);
+  const name = canonicalTypeScriptName(key.text);
+  if (base.type === 'object') {
+    const field = literalBindings(base)?.get(name);
+    if (field?.type === 'shorthand_property_identifier') return { target, path: name };
+    const value = field?.childForFieldName('value');
+    const binding = value && qualifiedHeritageName(value);
+    if (binding) return { target, path: binding };
+    return;
+  }
+  const namespace = constructorNamespace(base);
+  if (namespace) return { target, path: namespace + '.' + name };
 }
 
 /** Parentheses around the constructor are not part of its lookup name. */
@@ -707,6 +756,10 @@ function captureGroupedConstructor(
 ): boolean {
   const tag = grouped['@type-binding.constructor'] ? '@type-binding.type' : '@reference.name';
   const operand = nodes[tag];
+  // Only a proven constructor path can supply an inferred type. Stripping an
+  // opaque qualifier would turn (api as any).Group into the local Group.
+  if (tag === '@type-binding.type' && operand?.type === 'member_expression')
+    return isNamedType(grouped[tag].text);
   if (operand?.type !== 'parenthesized_expression') return true;
   const value =
     operand.parent?.type === 'variable_declarator' ? unwrapTransparentReceiver(operand) : undefined;

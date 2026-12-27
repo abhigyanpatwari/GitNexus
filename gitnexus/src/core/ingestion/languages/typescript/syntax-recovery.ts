@@ -170,6 +170,38 @@ function lineTerminatorChanges(root: Parser.SyntaxNode, source: string): Change[
   return changes;
 }
 
+// In ...[T?] the grammar can start a conditional expression and consume the
+// following declarations. A trailing comma disambiguates the tuple member.
+function optionalTupleChanges(root: Parser.SyntaxNode, source: string): Change[] {
+  const changes: Change[] = [];
+  if (!root.hasError || !source.includes('...') || !source.includes('?')) return changes;
+  for (const mark of root.descendantsOfType('?')) {
+    const at = mark.endIndex;
+    const parent = mark.parent;
+    if (
+      (parent?.isError || parent?.type === 'ternary_expression') &&
+      source[afterTrivia(root, source, at)] === ']'
+    )
+      changes.push({ at, end: at, token: ',' });
+  }
+  return changes;
+}
+
+function validOptionalTupleChanges(
+  root: Parser.SyntaxNode,
+  changes: readonly Change[],
+  source: string,
+) {
+  return changes.every(({ at }) => {
+    const mark = root.descendantForIndex(at - 1, at);
+    const member = mark.parent;
+    if (mark.type !== '?' || member?.type !== 'optional_type') return false;
+    // TypeScript requires the optional marker on the line where its type ends.
+    const type = member.firstNamedChild;
+    return !!type && !/[\r\n\u2028\u2029]/u.test(source.slice(type.endIndex, mark.startIndex));
+  });
+}
+
 type DecoratorChange = Change & { nameEnd?: number };
 
 // The decorator grammar can split @obj!.method() into @obj and an unrelated
@@ -229,8 +261,8 @@ function decoratorChanges(tree: Parser.Tree, source: string): DecoratorChange[] 
   let hidden = false;
   const kinds = source.includes('`') ? ['@', 'template_string'] : '@';
   for (const token of root.descendantsOfType(kinds)) {
-    if (token.type === '@') collect(token);
-    else hidden ||= token.text.includes('@');
+    if (token.type === 'template_string') hidden ||= token.text.includes('@');
+    else collect(token);
   }
   // A tag's closing backtick can start a template spanning later decorators.
   // Expose those tokens once and only accept @ recognized by the grammar.
@@ -284,6 +316,7 @@ export function recoverJsTsSyntax(tree: Parser.Tree, source: string): Parser.Tre
   const fields = classFieldChanges(root, source);
   const blocks = blockChanges(root, source);
   const inferences = inferChanges(root, source);
+  const tuples = optionalTupleChanges(root, source);
   const attributes = importAttributeChanges(root, source);
   const names = moduleExportNameChanges(root, source);
   const stars = typeStarChanges(root, source);
@@ -311,6 +344,7 @@ export function recoverJsTsSyntax(tree: Parser.Tree, source: string): Parser.Tre
     !fields.length &&
     !blocks.length &&
     !inferences.length &&
+    !tuples.length &&
     !attributes.length &&
     !names.length &&
     !stars.length &&
@@ -334,6 +368,7 @@ export function recoverJsTsSyntax(tree: Parser.Tree, source: string): Parser.Tre
       ...fields,
       ...blocks,
       ...inferences,
+      ...tuples,
       ...attributes,
       ...names,
       ...stars,
@@ -366,6 +401,7 @@ export function recoverJsTsSyntax(tree: Parser.Tree, source: string): Parser.Tre
     !validClassFieldChanges(candidate.rootNode, fields) ||
     !validBlockChanges(candidate.rootNode, blocks) ||
     !validInferChanges(candidate.rootNode, inferences) ||
+    !validOptionalTupleChanges(candidate.rootNode, tuples, source) ||
     !validNestedNewChanges(candidate.rootNode, constructors) ||
     !validDeferredImports(candidate.rootNode, deferred) ||
     !validImportTypeChanges(candidate.rootNode, typeImports) ||

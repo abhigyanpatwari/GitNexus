@@ -245,8 +245,12 @@ export function argumentLiteral(
 
 export function constTupleSpread(value: SyntaxNode): ArgumentEvidence | undefined {
   const operand = constAssertionOperand(value);
-  if (!operand) return;
-  const array = unwrapTransparentReceiver(operand);
+  if (operand) return arraySpread(unwrapTransparentReceiver(operand), true);
+}
+
+// An inline array contributes individual positions. Its elements widen
+// unless the source explicitly preserves their literal types.
+function arraySpread(array: SyntaxNode, preserveLiterals: boolean): ArgumentEvidence | undefined {
   if (array.type !== 'array' || array.hasError) return;
   const items = array.children.filter((node) => node.type !== 'comment');
   if (items.some((node) => node.type === 'spread_element')) return;
@@ -254,7 +258,9 @@ export function constTupleSpread(value: SyntaxNode): ArgumentEvidence | undefine
   const elements = items.filter((node) => node.isNamed);
   const types = elements.map(primitiveInitializerType);
   if (types.length === tupleLength && types.every((item) => item !== undefined)) {
-    const literals = elements.map((element) => argumentLiteral(element));
+    const literals = preserveLiterals
+      ? elements.map((element) => argumentLiteral(element))
+      : undefined;
     return { spread: null, tupleLength, types, literals };
   }
   return { spread: null, tupleLength };
@@ -314,7 +320,8 @@ export function argumentEvidence(
       if (!operand) return { spread: null };
       const value = unwrapTransparentReceiver(operand);
       if (value.type === 'identifier') return { spread: canonicalTypeScriptName(value.text) };
-      return constTupleSpread(value) ?? { spread: null };
+      const items = value.type === 'array' ? arraySpread(value, false) : constTupleSpread(value);
+      return items ?? { spread: null };
     }
     case 'string':
     case 'number':

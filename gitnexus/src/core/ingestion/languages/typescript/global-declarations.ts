@@ -41,7 +41,7 @@ import {
   projectionDeclarations,
   INTERSECTION_LIMIT,
 } from './type-projections.js';
-import { tsQualifiedTypeLookupSpelling } from './interpret.js';
+import { isNamedType, tsQualifiedTypeLookupSpelling } from './interpret.js';
 import {
   declaredNamespaceValue,
   namespaceExportsForBindings,
@@ -416,6 +416,9 @@ export function constructorValue(
     const factory = soleBindingDefinition(claim.bindings);
     return factory?.type === 'Class' ? (constructedResult(factory, scopes) ?? null) : null;
   }
+  // Type parameters affect bare names only. A.B uses A's value binding.
+  if (site.rawQualifiedName?.includes('.'))
+    return isNamedType(site.rawQualifiedName) ? undefined : null;
   return constructedBinding(site.inScope, site.name, site.atRange, scopes);
 }
 
