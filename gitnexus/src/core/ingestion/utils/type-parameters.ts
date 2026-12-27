@@ -21,11 +21,11 @@
  *
  * ── WHY THIS NAMES NO LANGUAGE (AGENTS.md R6) ────────────────────────────────
  *
- * It recognizes TOKENS, not languages, and every token it recognizes is
- * recognized for all input. `extends` and `:` both introduce a bound wherever
- * they appear; the name is the last identifier ahead of the bound wherever it
- * appears, which is what makes `class T`, `typename T`, `in T`, `out T`,
- * `reified T` and a bare `T` one rule rather than six. No caller passes a
+ * The same token rules apply to every input. `extends` and a standalone
+ * `:` introduce a bound. Both colons in `::` belong to the qualified name.
+ * Taking the last identifier ahead of the bound handles `class T`,
+ * `typename T`, `in T`, `out T`, `reified T` and a bare `T` with the
+ * same rule. No caller passes a
  * language tag and none is inspected — the direct analogue of
  * `extractTemplateArguments`, which has parsed `<…>` for every language from
  * shared code since it was written.
@@ -119,6 +119,9 @@ function parseEntry(entry: string): TypeParameter | undefined {
   const matched = TRAILING_IDENTIFIER.exec(namePart);
   const name = matched?.[1];
   if (matched === undefined || matched === null || name === undefined) return undefined;
+  // A trailing path component names the type itself. Only a separate
+  // identifier following that path can introduce a parameter binding.
+  if (namePart.slice(0, matched.index).trimEnd().endsWith('::')) return undefined;
 
   // A LIFETIME (`'a`) is not a type parameter. Its name would otherwise be read
   // as the bare identifier after the sigil, putting `a` into the shadowing set
@@ -167,7 +170,10 @@ function findBoundIntroducer(head: string): { index: number; length: number } | 
     if (ch === '<') depth += 1;
     else if (ch === '>') depth -= 1;
     else if (depth !== 0) continue;
-    else if (ch === ':') return { index: i, length: 1 };
+    // Only a standalone colon introduces a bound. A qualified name can
+    // occur before the parameter as well as inside the bound.
+    else if (ch === ':' && head[i - 1] !== ':' && head[i + 1] !== ':')
+      return { index: i, length: 1 };
     else if (
       ch === 'e' &&
       head.startsWith('extends', i) &&

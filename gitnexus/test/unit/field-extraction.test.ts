@@ -870,7 +870,7 @@ private:
     expect(pwField!.visibility).toBe('private');
   });
 
-  it('uses backward-sibling walk to find access specifier', () => {
+  it('uses the access label in effect at each field', () => {
     parser.setLanguage(Cpp);
     // protected section followed by more fields
     const tree = parser.parse(`class Base {
@@ -897,6 +897,28 @@ public:
     const zField = result!.fields.find((f) => f.name === 'z');
     expect(zField).toBeDefined();
     expect(zField!.visibility).toBe('public');
+  });
+
+  it('reads field access in one pass, including a union with no initial label', () => {
+    parser.setLanguage(Cpp);
+    const tree = parser.parse(
+      'union Bits { int a; private: int b; protected: int c; public: int d; };',
+    );
+    const fields = tree.rootNode.descendantsOfType('field_declaration');
+    expect(fields).toHaveLength(4);
+    for (const field of fields) {
+      Object.defineProperty(field, 'previousNamedSibling', {
+        get() {
+          throw new Error('Unexpected backwards field scan');
+        },
+      });
+    }
+    expect(fields.map((field) => cppConfig.extractVisibility(field))).toEqual([
+      'public',
+      'private',
+      'protected',
+      'public',
+    ]);
   });
 
   it('defaults to private for class without access specifiers', () => {

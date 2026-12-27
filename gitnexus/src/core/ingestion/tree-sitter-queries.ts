@@ -1901,11 +1901,9 @@ export const CSHARP_QUERIES = `
 (invocation_expression function: (member_access_expression name: (identifier) @call.name)) @call
 
 ; Null-conditional method calls: user?.Save()
-; Parses as: invocation_expression → conditional_access_expression → member_binding_expression → identifier
+; Parses as: conditional_access_expression → invocation_expression → member_binding_expression → identifier
 (invocation_expression
-  function: (conditional_access_expression
-    (member_binding_expression
-      (identifier) @call.name))) @call
+  function: (member_binding_expression name: (identifier) @call.name)) @call
 
 ; Constructor calls: new Foo() and new Foo { Props }
 (object_creation_expression type: (identifier) @call.name) @call
