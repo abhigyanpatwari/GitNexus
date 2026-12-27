@@ -155,6 +155,133 @@ export function custom(sugar, a, b) {
   );
 });
 
+it('resolves nullable template elements one array dimension at a time', async () => {
+  const files = {
+    'models.js': `export class Blue { save() {} get 0() { return 0 } }
+export class Red { save() {} }
+export class Other { other() {} }`,
+    'app.js': `import { Blue, Red, Other } from './models.js';
+class T { save() {} }
+class U { save() {} }
+/** @template {Blue} T
+ * @param {Array<T|null>} items */
+export function basic(items) { items[0]?.save(); }
+/** @template {Red} T
+ * @param {ReadonlyArray<undefined | T>} items */
+export function readonly(items) { class Red { save() {} } items[0]?.save(); }
+/** @template {Blue} T
+ * @param {(T | null)[]} items */
+export function sugar(items) { items[0]?.save(); }
+/** @template {Blue} T
+ * @param {Array<ReadonlyArray<T|null>>} items */
+export function nested(items) { items[0][0]?.save(); }
+/** @template {Red} T
+ * @param {ReadonlyArray<(T|undefined)[]|null>} rows */
+export function mixed(rows) { rows[0]?.[0]?.save(); }
+/** @template {Blue} T
+ * @param {Array<T|Other|null>} items */
+export function ambiguous(items) { items[0]?.save(); }
+/** @template {Blue} T, U
+ * @param {Array<U|null>} items */
+export function unconstrained(items) { items[0]?.save(); }
+/** @template {Red} n
+ * @param {Array<n|null>} items */
+export function shortName(items) { items[0]?.save(); }
+/** @template {Blue} T
+ * @param {Array<(T|null)>} items */
+export function grouped(items) { const [item]=items; item?.save(); }
+/** @template {Blue} T
+ * @param {Array<T|null[]>} items */
+export function wrongDepth(items) { items[0][0]?.save(); }
+/** @template {Blue} T
+ * @param {T|undefined[]} items */
+export function wrongSugar(items) { items[0]?.save(); }
+/** @template {Blue} T
+ * @param {Array<T[]|null>} items */
+export function deeper(items) { items[0]?.[0].save(); }
+/** @template {Blue} T
+ * @param {Array<(T)|null>} rows */
+export function wrappedParameter(rows) { rows[0]?.save(); }
+/** @template {Blue} T
+ * @param {Array<((T|null))>} rows */
+export function doubleGroup(rows) { rows[0]?.save(); }
+/** @template {Blue} T
+ * @param {Array<ReadonlyArray<?T>>} rows */
+export function maybeLeaf(rows) { class Blue { save() {} } rows[0][0]?.save(); }
+/** @template {Red} T
+ * @param {(!T)[]} rows */
+export function requiredLeaf(rows) { rows[0].save(); }
+/** @template {Blue} T
+ * @param {Array<?T|undefined>} rows */
+export function mixedLeaf(rows) { rows[0]?.save(); }
+/** @template {Blue} T
+ * @param {Array<?T|Other>} rows */
+export function mixedOwner(rows) { rows[0]?.save(); }
+/** @template {Blue} T
+ * @param {Array<?T>} rows */
+export function unsafeLeaf(rows) { rows[0].save(); rows[0][0].save(); }`,
+    'custom.js': `class Blue { save() {} }
+class T { save() {} }
+/** @template Y */
+class ReadonlyArray { save() {} get 0() { return 0; } }
+/** @template {Blue} T
+ * @param {Array<ReadonlyArray<T|null>>} rows
+ * @param {ReadonlyArray<T|null>[]} sugar
+ * @param {ReadonlyArray<Array<T|null>>} outer */
+export function read(rows, sugar, outer) {
+  rows[0].save(); rows[0][0]?.save();
+  sugar[0].save(); sugar[0][0]?.save();
+  outer.save(); outer[0]?.save();
+}`,
+  };
+  await assertCachedCalls(
+    files,
+    [
+      ...[
+        'basic',
+        'sugar',
+        'nested',
+        'grouped',
+        'deeper',
+        'wrappedParameter',
+        'doubleGroup',
+        'maybeLeaf',
+        'mixedLeaf',
+        'unsafeLeaf',
+      ].map((name) => 'Function:app.js:' + name + ' -> Method:models.js:Blue.save#0'),
+      'Function:custom.js:read -> Method:custom.js:ReadonlyArray.save#0',
+      'Function:custom.js:read -> Method:custom.js:ReadonlyArray.save#0',
+      'Function:custom.js:read -> Method:custom.js:ReadonlyArray.save#0',
+      ...['readonly', 'mixed', 'shortName', 'requiredLeaf'].map(
+        (name) => 'Function:app.js:' + name + ' -> Method:models.js:Red.save#0',
+      ),
+    ],
+    ({ repoPath, usedWorkerPool, graph }) => {
+      if (!usedWorkerPool) return;
+      const report = javascriptReport({
+        root: repoPath,
+        files: Object.keys(files),
+        names: new Set(['save']),
+      });
+      assert.deepEqual(report.diagnostics, [
+        'app.js:21:45 TS2339',
+        'app.js:24:49 TS2339',
+        'app.js:33:49 TS2339',
+        'app.js:36:46 TS2339',
+        'app.js:57:44 TS2339',
+        // checkJs still selects Blue.save on the first unsafe access. The extra index reads a number.
+        'app.js:60:35 TS2531',
+        'app.js:60:51 TS2531',
+        'app.js:60:62 TS2339',
+        'custom.js:10:30 TS2339',
+        'custom.js:11:32 TS2339',
+        'custom.js:12:26 TS2339',
+      ]);
+      comparePublishedCalls(report.publishedCalls, locatedCalls(graph), []);
+    },
+  );
+});
+
 it('projects destructured JSDoc array slots in their template declaration scope', async () => {
   const files = {
     'models.js': `export class Blue { save() {} }

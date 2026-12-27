@@ -2,7 +2,7 @@ import type { CaptureMatch, NameClaim } from 'gitnexus-shared';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 import { MAX_CHAIN_DEPTH } from '../../utils/call-analysis.js';
 import { tsAwaitedType } from '../typescript/awaited.js';
-import { stripNullableUnion } from '../typescript/interpret.js';
+import { nonNullableArms } from '../typescript/interpret.js';
 import { stripOuterBalancedParens } from './union-receiver.js';
 import { sourceRangeKey, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { canonicalTypeScriptName } from '../typescript/identifiers.js';
@@ -303,6 +303,40 @@ export function jsDocTypeShadows(nodes?: readonly SyntaxNode[]) {
   };
 }
 
+// Check the union before reading [] so T | null[] remains ambiguous.
+function templateArm(text: string) {
+  for (let depth = 0; depth < MAX_CHAIN_DEPTH; depth++) {
+    const value = stripOuterBalancedParens(text);
+    // A prefix describes nullability. A bare ? in a union is an unknown
+    // type, so dropping it would invent an owner for ? | T.
+    if (value.startsWith('?') || value.startsWith('!')) {
+      text = value.slice(1).trimStart();
+      if (text.startsWith('|')) return;
+      continue;
+    }
+    if (!value.includes('|')) return value;
+    const arms = nonNullableArms(value);
+    if (arms.length !== 1) return;
+    if (arms[0] === text) return text;
+    text = arms[0];
+  }
+}
+
+function templateArrayPath(type: string) {
+  let parameter = templateArm(type)?.replace(/\s+/gu, '');
+  if (!parameter) return;
+  // The [] suffix has no lexical container name.
+  const dimensions: (string | undefined)[] = [];
+  for (let depth = 0; depth < MAX_CHAIN_DEPTH; depth++) {
+    const element = jsDocArrayElement(parameter);
+    if (!element) break;
+    dimensions.push(ARRAY_APPLICATION.exec(parameter)?.[1]);
+    parameter = templateArm(element);
+    if (!parameter) return;
+  }
+  return { parameter, dimensions };
+}
+
 /** A constraint applies only to the first parameter in a comma-separated tag. */
 export function jsDocTemplateBound(
   text: string,
@@ -318,27 +352,36 @@ export function jsDocTemplateBound(
     for (const [index, name] of names.entries())
       bounds.set(name, index === 0 && supported && !bounds.has(name) ? bound : 'unknown');
   }
-  return (node, type) => {
-    const written = stripNullableUnion(stripOuterBalancedParens(type)).replace(/\s+/gu, '');
-    let parameter = written;
-    for (let depth = 0; depth < MAX_CHAIN_DEPTH; depth++) {
-      const element = jsDocArrayElement(parameter);
-      if (!element) break;
-      parameter = element;
+  function projectDimensions(
+    node: SyntaxNode,
+    target: string,
+    dimensions: readonly (string | undefined)[],
+  ) {
+    const origin = declaration.parent ?? declaration;
+    let projected = target;
+    let result: CaptureMatch | undefined;
+    for (let i = dimensions.length - 1; i >= 0; i--) {
+      const container = dimensions[i];
+      projected = container ? `${container}<${projected}>` : `${projected}[]`;
+      if (!container && i > 0) continue;
+      result = capture(node, projected, origin);
+      // A local Array class owns its methods even inside a built-in array.
+      // A JSDoc alias does not prove the identity of a same-named class.
+      if (container && result['@jsdoc.shadowed-array']) {
+        projected = shadowed(declaration, [container]) ? 'unknown' : container;
+        result = undefined;
+      }
     }
-    const target = bounds.get(parameter);
+    if (target === 'unknown' && result) return;
+    return result ?? capture(node, projected, origin);
+  }
+  return (node, type) => {
+    const path = templateArrayPath(type);
+    const target = path && bounds.get(path.parameter);
     if (!target) return capture(node, type);
-    if (!scope) return capture(node, parameter === written ? 'unknown' : type);
-    const container = ARRAY_APPLICATION.exec(written)?.[1];
-    // Replace only the leaf, preserving nested Array and ReadonlyArray owners.
-    const at = written.lastIndexOf(parameter);
-    const projected = written.slice(0, at) + target + written.slice(at + parameter.length);
-    let result = capture(node, projected, declaration.parent ?? declaration);
-    // A local Array class owns the container's methods. A JSDoc alias has no
-    // such guarantee, even when a class with the same name is also present.
-    if (container && result['@jsdoc.shadowed-array']) {
-      result = capture(node, shadowed(declaration, [container]) ? 'unknown' : container);
-    } else if (target === 'unknown' && parameter !== written) return capture(node, type);
+    if (!scope) return capture(node, path.dimensions.length ? type : 'unknown');
+    const result = projectDimensions(node, target, path.dimensions);
+    if (!result) return capture(node, type);
     return {
       ...result,
       '@type.lookup-scope': syntheticCapture('@type.lookup-scope', node, scope),

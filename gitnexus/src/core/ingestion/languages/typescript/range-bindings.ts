@@ -738,15 +738,17 @@ function populateFileRangeBindings(file: ParsedFile, indexes: ScopeResolutionInd
     for (const [name, binding] of bindings) {
       const spelling = binding.declaredSpelling ?? binding.rawName;
       const sentinel = spelling.startsWith('__');
+      const tuple = sentinel && spelling.startsWith(TUPLE_BINDING_PREFIX);
       let resolved: TypeRef | undefined;
       if (!sentinel) resolved = aliases && savedField(binding, aliases, indexes, projectTuple);
-      else if (spelling.startsWith(TUPLE_BINDING_PREFIX))
-        resolved = projectTuple(scope.id, binding, spelling);
+      else if (tuple) resolved = projectTuple(scope.id, binding, spelling);
       else resolved = iteratedBinding(scope.id, binding, indexes);
       if (resolved) bindings.set(name, resolved);
       else if (
         sentinel &&
-        (parseMapTupleSentinel(spelling) || rejectIterationAlias(scope.id, binding, indexes))
+        (tuple ||
+          parseMapTupleSentinel(spelling) ||
+          rejectIterationAlias(scope.id, binding, indexes))
       ) {
         // Retain the lexical name claim, without an unsupported receiver.
         bindings.delete(name);

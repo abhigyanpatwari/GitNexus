@@ -790,10 +790,7 @@ function matchesMethodContract(
       (exact.get(required.key) ?? Infinity) <= required.minimum ||
       (!!covers &&
         keys.some(
-          (candidate) =>
-            candidate.variadic === required.variadic &&
-            candidate.result === required.result &&
-            covers(candidate, required),
+          (candidate) => candidate.result === required.result && covers(candidate, required),
         )),
   );
   return { match, confident: match };

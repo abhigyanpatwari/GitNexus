@@ -48,10 +48,19 @@ export function tupleElements(spelling: string, keepSuffix = false): readonly st
 
 export function writtenArrayElement(spelling: string): string | undefined {
   if (!spelling.endsWith('[]')) return;
-  const item = withoutTypeComments(spelling).slice(0, -2).replace(readonlyPrefix, '').trim();
-  let end = item.length;
-  while (item.endsWith('[]', end)) end -= 2;
-  const leaf = end === item.length ? item : item.slice(0, end).trimEnd();
+  let item = withoutTypeComments(spelling).slice(0, -2).replace(readonlyPrefix, '').trim();
+  // A grouped readonly modifier belongs to the nested array. Unwrap only
+  // the current dimension, checking the remaining leaf before accepting it.
+  let leaf = item;
+  for (;;) {
+    let end = leaf.length;
+    while (leaf.endsWith('[]', end)) end -= 2;
+    if (end !== leaf.length) leaf = leaf.slice(0, end).trimEnd();
+    if (!leaf.startsWith('(') || !leaf.endsWith(')')) break;
+    const nested = leaf.slice(1, -1).trim();
+    if (leaf === item) item = nested;
+    leaf = nested.replace(readonlyPrefix, '');
+  }
   if (isNamedType(leaf) || tupleElements(leaf)) return item;
 }
 

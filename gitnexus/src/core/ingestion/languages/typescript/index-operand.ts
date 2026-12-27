@@ -63,6 +63,7 @@ import {
   declaredIndexResult,
   type IndexKeyType,
   type IndexSignature,
+  type ProjectionContext,
   indexedOwners,
   type IndexProperty,
 } from './index-signatures.js';
@@ -1255,11 +1256,7 @@ function indexedTupleElement(
   const index = tupleIndex(exactProperty(via.operand));
   if (index === undefined) return;
   const context = via.declarationContext;
-  // A nested spread can introduce its own formals. Keep each argument
-  // in the scope where it was written until the exact slot is known.
-  let applications:
-    | { signature: typeof signature; container: string; args: string[] }[]
-    | undefined;
+  let projection: ProjectionContext | undefined;
   function indexedTupleAlias(name: string) {
     if (!context) return;
     const head = tsAppliedName(name) ?? name;
@@ -1289,12 +1286,13 @@ function indexedTupleElement(
     if (!alias) return;
     const args = head === name ? undefined : typeApplicationArguments(name);
     if ((alias.def.typeParameters?.length ?? 0) !== (args?.length ?? 0)) return;
-    if (args) {
-      applications ??= [];
-      applications.push({ signature, container, args });
+    if (args && signature) {
+      projection = { ...context, outer: { signature, args, outer: projection?.outer } };
+    } else {
+      projection = undefined;
+      container = name;
     }
     signature = alias;
-    container = name;
     // A numeric index signature alone does not make an array rest.
     return signature.tuple ?? (signature.array ? signature.value : undefined);
   }
@@ -1310,19 +1308,10 @@ function indexedTupleElement(
   if (!element) return;
   const optional = element.endsWith('?');
   if (optional && !via.operand.value.startsWith('n:optional:')) return;
-  let value = optional ? element.slice(0, -1) : element;
+  const value = optional ? element.slice(0, -1) : element;
   if (!context) return value;
-  for (let parent = applications?.pop(); parent; parent = applications?.pop()) {
-    const parameter =
-      signature?.def.typeParameters?.findIndex((p) => canonicalTypeScriptName(p.name) === value) ??
-      -1;
-    if (parameter < 0) break;
-    value = parent.args[parameter];
-    signature = parent.signature;
-    container = parent.container;
-  }
   const slot = signature
-    ? signatureElement(signature, container, context, value, via.selectedMember)
+    ? signatureElement(signature, container, projection ?? context, value, via.selectedMember)
     : value;
   // An in-bounds slot can have a private owner. Validate the position without
   // publishing the inaccessible spelling as a name in the consumer.

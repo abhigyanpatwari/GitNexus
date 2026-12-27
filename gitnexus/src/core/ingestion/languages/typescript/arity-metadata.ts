@@ -95,6 +95,7 @@ export function computeTsArityMetadata(
   const { hasRest, optionalCount, requiredPrefix, types, needsWrittenTypes } = parameterMetadata(
     params,
     isOverloadSignature,
+    signature.type === 'method_definition',
   );
   const markedTypes = hasRest ? [...types, 'params'] : types;
 
@@ -149,7 +150,11 @@ function restPrefix(params: readonly ParameterInfo[], count: number, rest: strin
 
 /** Collect parameter counts and normalized types together so overload
  * narrowing and field bounds agree on the same parameter positions. */
-function parameterMetadata(params: readonly ParameterInfo[], isOverloadSignature: boolean) {
+function parameterMetadata(
+  params: readonly ParameterInfo[],
+  isOverloadSignature: boolean,
+  method: boolean,
+) {
   let hasRest = false;
   let optionalCount = 0;
   let requiredPrefix = 0;
@@ -164,7 +169,10 @@ function parameterMetadata(params: readonly ParameterInfo[], isOverloadSignature
     const t = stripGenericsAndArraySuffix(p.type ?? '');
     // The receiver-oriented projection can erase a void arm or the
     // undefined accepted by a default before a later required argument.
-    if (isOverloadSignature && overloadParameterType(p) !== t) needsWrittenTypes = true;
+    // A single class method can implement an overloaded interface. Keep
+    // its written annotation when lookup erases a generic or array suffix.
+    if ((isOverloadSignature || (method && p.rawType)) && overloadParameterType(p) !== t)
+      needsWrittenTypes = true;
     if ((!p.rawType && p.type) || p.rawType?.includes('void') || p.rawType?.includes('undefined'))
       needsWrittenTypes = true;
     // A missing annotation is a wildcard for overload selection. Keep this

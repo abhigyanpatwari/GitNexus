@@ -453,6 +453,107 @@ export function compact(xs: Group) { xs[0].save(); xs[1].save() }`,
   );
 });
 
+it('keeps each nested readonly array modifier on its declared dimension', async () => {
+  await assertCachedCalls(
+    {
+      'levels.ts': `export class Entry { save() {} }
+declare global {
+  interface Array<T> { 42: any }
+  interface ReadonlyArray<T> { 3: any }
+}
+type Rows<T> = [T[]];
+type Frozen<T> = [readonly T[]];
+type Inline<T> = [(readonly T[])[]];
+type Nested<T> = [Array<ReadonlyArray<T>>];
+export function exact(xs: Rows<readonly Entry[]>) { xs[0][3][42].save() }
+export function wrong(xs: Rows<readonly Entry[]>) { xs[0][42][3].save() }
+export function inside(xs: Inline<Entry>) { xs[0][3][42].save() }
+export function array(xs: Nested<Entry>) { xs[0][3][42].save() }
+export function stored([row]: Rows<readonly Entry[]>) { row[3][42].save() }
+export function hidden([row]: Rows<readonly Entry[]>) { row[42][3].save() }
+export function frozen([row]: Frozen<readonly Entry[]>) { row[42][42].save() }
+export function rejected([row]: Frozen<readonly Entry[]>) { row[42][3].save() }`,
+    },
+    ['exact', 'inside', 'array', 'stored', 'frozen'].map(
+      (name) => 'Function:levels.ts:' + name + ' -> Method:levels.ts:Entry.save#0',
+    ),
+    (result) => {
+      if (result.usedWorkerPool)
+        assert.deepEqual(verifyArrayCalls(result), Array(5).fill('levels.ts#1:21'));
+    },
+  );
+});
+
+it('projects nested tuple slot arguments through their enclosing applications', async () => {
+  await assertCachedCalls(
+    {
+      'decl.ts': `class Foo { save() {} }
+export interface Box<V> { [key: number]: V }
+type Inner<U> = [Box<U>];
+export type Outer<T> = [...Inner<T>];
+export type Reverse<T,U> = [...Outer<U>];
+export type Nested<X> = [...Inner<Box<X>>];
+export type Alias<T> = [...Outer<T>];`,
+      'box.ts': `import type { Box, Outer, Nested, Reverse, Alias } from './decl.js';
+export class Foo { save() {} }
+export class Other { save() {} }
+export class T { save() {} }
+export class U { save() {} }
+export function first(xs: Outer<Foo>) { xs[0][0].save() }
+export function saved(xs: Alias<Foo>) { const box = xs[0]; box[0].save() }
+export function nested(xs: Nested<Foo>) { xs[0][0][0].save() }
+export function projected(xs: Reverse<Foo,Other>) { const item = xs[0][0]; item.save() }
+export function destructured([box]: Reverse<Other,Foo>) { box[0].save() }`,
+    },
+    [
+      'Function:box.ts:first -> Method:box.ts:Foo.save#0',
+      'Function:box.ts:saved -> Method:box.ts:Foo.save#0',
+      'Function:box.ts:nested -> Method:box.ts:Foo.save#0',
+      'Function:box.ts:projected -> Method:box.ts:Other.save#0',
+      'Function:box.ts:destructured -> Method:box.ts:Foo.save#0',
+    ],
+    (result) => {
+      if (result.usedWorkerPool)
+        assert.deepEqual(verifyArrayCalls(result), [
+          'box.ts#2:19',
+          'box.ts#2:19',
+          'box.ts#2:19',
+          'box.ts#3:21',
+          'box.ts#2:19',
+        ]);
+    },
+  );
+});
+
+it('resolves private tuple elements in their declaration scope and drops opaque bindings', async () => {
+  await assertCachedCalls(
+    {
+      'decl.ts': `class Foo { save() {} }
+class Fixed { save() {} }
+interface Box<V> { [key: number]: V }
+type Entry<U> = [U[]];
+type Inner<U> = [Box<Fixed>];
+export type Stored<T> = [...Inner<T>];
+export type Named<T> = [...Entry<Foo>];
+export type Unknown<T> = [any | Box<T>];`,
+      'consumer.ts': `import type { Stored, Named, Unknown } from './decl.js';
+class Foo { save() {} }
+class Fixed { save() {} }
+export function named([items]: Named<Foo>) { items[0].save() }
+export function fixed([items]: Stored<Foo>) { items[0].save() }
+export function unknown([items]: Unknown<Foo>) { items[0].save() }`,
+    },
+    [
+      'Function:consumer.ts:named -> Method:decl.ts:Foo.save#0',
+      'Function:consumer.ts:fixed -> Method:decl.ts:Fixed.save#0',
+    ],
+    (result) => {
+      if (result.usedWorkerPool)
+        assert.deepEqual(verifyArrayCalls(result), ['decl.ts#1:12', 'decl.ts#2:14']);
+    },
+  );
+});
+
 it('checks exact numeric property keys beyond the array index range', async () => {
   await assertCachedCalls(
     {

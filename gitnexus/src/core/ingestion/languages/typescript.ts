@@ -18,7 +18,7 @@ import {
   unboundCallableName,
 } from './typescript/unbound-callables.js';
 import { methodPropertyName, unwrapLiteral } from './typescript/identifiers.js';
-import { closureFieldInitializer } from './typescript/callable-fields.js';
+import { closureFieldInitializer, isClassField } from './typescript/callable-fields.js';
 import { linkMiniProgramCalls } from './typescript/mini-program.js';
 import type { CaptureMatch, NodeLabel, ParsedFile } from 'gitnexus-shared';
 import { defineLanguage } from '../language-provider.js';
@@ -34,7 +34,9 @@ import {
   createTsJsClassExtractor,
 } from '../class-extractors/configs/typescript-javascript.js';
 import type { SyntaxNode } from '../utils/ast-helpers.js';
+import { positionQualifiedCallableName } from '../workers/callable-id.js';
 import {
+  CLASS_CONTAINER_TYPES,
   createLeadingDocDescriptionExtractor,
   isCjsDefaultExportAssignment,
   isPrototypeMemberAssignmentNode,
@@ -475,6 +477,30 @@ const skipDuplicateDefinition: NonNullable<LanguageProvider['shouldSkipDefinitio
   );
 };
 
+// Methods of an inline type keep their lexical qualifier. They are
+// members of the annotated value, never of the surrounding class.
+function inlineTypeQualifier(node: SyntaxNode) {
+  if (node.type !== 'object_type') return;
+  let annotation = false;
+  let binding: SyntaxNode | null = null;
+  for (let parent = node.parent; parent; parent = parent.parent) {
+    if (parent.type === 'type_annotation') annotation = true;
+    if (
+      parent.type === 'type_parameter' ||
+      parent.type === 'property_signature' ||
+      isClassField(parent)
+    )
+      binding ??= parent.childForFieldName('name');
+    if (!CLASS_CONTAINER_TYPES.has(parent.type)) continue;
+    // A field or type parameter may declare a member with the same name
+    // as a real method. Keep the binding's declaration as its qualifier.
+    if (binding) return positionQualifiedCallableName(binding.text, binding.startPosition);
+    if (!annotation) return;
+    const owner = resolveTsJsEnclosingTypeOwner(parent);
+    return owner ? owner.name : undefined;
+  }
+}
+
 export const BUILT_INS: ReadonlySet<string> = new Set([
   'console',
   'log',
@@ -774,6 +800,7 @@ export const typescriptProvider = defineLanguage({
   definitionPropertiesExtractor: extractConvexEndpointProperties,
   classExtractor: createTsJsClassExtractor(typescriptClassConfig),
   resolveContainerTypeOwner: resolveTsJsEnclosingTypeOwner,
+  resolveDetachedOwnerName: inlineTypeQualifier,
   // ── JSDoc → description (issue #2270). An exported decl is captured as the
   //    inner declaration; its JSDoc precedes the wrapping `export_statement`. ──
   descriptionExtractor: createLeadingDocDescriptionExtractor({

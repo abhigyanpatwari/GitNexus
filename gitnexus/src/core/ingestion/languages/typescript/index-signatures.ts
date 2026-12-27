@@ -99,7 +99,19 @@ export type IndexSignatures = Record<string, IndexSignature>;
 type IndexRoute = Extract<ElementAccessRoute, { kind: 'index' }>;
 type Context = NonNullable<IndexRoute['declarationContext']>;
 type DeclarationContext = Pick<Context, 'scope' | 'indexes' | 'position'>;
-type ProjectionContext = DeclarationContext & {
+interface TupleApplication {
+  signature: DeclaredSignature;
+  container: string;
+  outer?: ProjectionContext['outer'];
+}
+export type ProjectionContext = DeclarationContext & {
+  /** Each argument is written in its enclosing alias. The original container
+   * still supplies the caller's arguments at the end of the chain. */
+  outer?: {
+    signature: DeclaredSignature;
+    args: readonly string[];
+    outer?: ProjectionContext['outer'];
+  };
   useSite?: Context['useSite'];
   onPrivateType?: () => void;
 };
@@ -1302,6 +1314,12 @@ export function atSource(
   };
 }
 
+function signatureParameterIndex(signature: DeclaredSignature, type: string) {
+  return (
+    signature.def.typeParameters?.findIndex((p) => canonicalTypeScriptName(p.name) === type) ?? -1
+  );
+}
+
 /** Project one generic alias slot at the application. An inaccessible name
  * stays in its own module, without unresolved formals as type arguments. */
 function projectedAliasElement(
@@ -1331,13 +1349,19 @@ function projectedAliasElement(
       value: signatureTupleSlots(signature, container, context, slots, remaining),
     };
   }
-  if (!value) return;
+  if (value) return appliedAliasValue(signature, container, context, value);
+}
+
+function appliedAliasValue(
+  signature: DeclaredSignature,
+  container: string,
+  context: ProjectionContext,
+  value: string,
+) {
   const suffix = value.endsWith('?') ? '?' : '';
   const type = suffix ? value.slice(0, -1) : value;
-  const parameter = signature.def.typeParameters.some(
-    (p) => canonicalTypeScriptName(p.name) === type,
-  );
-  if (!parameter && !tsAppliedName(type) && isNamedType(type)) return { local: false, value };
+  if (signatureParameterIndex(signature, type) < 0 && !tsAppliedName(type) && isNamedType(type))
+    return { local: false, value };
   let local = true;
   const slot = signatureElement(
     signature,
@@ -1360,6 +1384,7 @@ function projectedAliasElement(
       scope: signature.scope,
       position: signature.def.declarationRange,
       indexes: context.indexes,
+      outer: context.outer,
     },
     type,
   );
@@ -1386,8 +1411,16 @@ function nullableSlot(
 function projectedSlots(
   signature: DeclaredSignature,
   selected: number | undefined,
+  acceptsRepeat: () => boolean,
   indexed?: boolean,
 ) {
+  if (
+    signature.array &&
+    signature.def.type === 'TypeAlias' &&
+    selected !== undefined &&
+    !acceptsRepeat()
+  )
+    return;
   if (signature.tuple) return signature.tuple;
   if (!signature.array) {
     if (indexed && signature.key === 'number' && !signature.namedProperties) return signature.value;
@@ -1400,6 +1433,37 @@ function projectedSlots(
     if (member) return typeof member.value === 'string' ? member.value : undefined;
   }
   return signature.numericValue ?? signature.value;
+}
+
+// Keep spread arguments in their enclosing scope until we know the slot.
+// Substituting whole tuples would require every intermediate alias to be public.
+function spreadApplication(
+  signature: DeclaredSignature,
+  name: string,
+  slots: readonly string[] | string,
+  selected: number | undefined,
+  parent?: TupleApplication,
+): TupleApplication | undefined {
+  if (parent) {
+    const args = typeApplicationArguments(name);
+    if (args)
+      return {
+        signature,
+        container: parent.container,
+        outer: { signature: parent.signature, args, outer: parent.outer },
+      };
+    return { signature, container: name };
+  }
+  if (typeof slots === 'string' || !slots.at(-1)?.startsWith('...')) return;
+  if (selected === undefined || selected >= slots.length - 1) return { signature, container: name };
+}
+
+function inlineTuple(spelling: string, cache?: Map<string, readonly string[]>) {
+  const cached = cache?.get(spelling);
+  if (cached) return cached;
+  const elements = tupleElements(spelling);
+  if (elements) cache?.set(spelling, elements);
+  return elements;
 }
 
 /** Read an alias at its declaration. Its element names may be shadowed at the use site. */
@@ -1423,6 +1487,8 @@ export function projectedSlot(
   // Each applied spread creates a fresh array. A recursive alias can evade
   // tupleElement's identity check, so bound these expansions as well.
   let remaining = MAX_CHAIN_DEPTH;
+  const origin = source;
+  let deferred: TupleApplication | undefined;
   let immutable = isReadonlySequence(spelling);
   function acceptsRepeat() {
     return !overriddenArraySlot(index, immutable, binding.declaredAtScope, indexes);
@@ -1450,20 +1516,24 @@ export function projectedSlot(
         !!signature.readonlyTuple ||
         !!signature.readonlyArray ||
         signature.array === 'ReadonlyArray';
-    if (
-      signature.array &&
-      signature.def.type === 'TypeAlias' &&
-      selected !== undefined &&
-      !acceptsRepeat()
-    )
-      return;
-    const slots = projectedSlots(signature, selected, indexed);
+    const slots = projectedSlots(signature, selected, acceptsRepeat, indexed);
     if (!slots) return;
     const applications = projection?.applications;
     applications?.push({ signature, source, spelling: name });
-    const element = applications
-      ? { local: false, value: slots }
-      : projectedAliasElement(signature, name, slots, context, selected, remaining, acceptsRepeat);
+    if (!applications && !rest)
+      deferred = spreadApplication(signature, name, slots, selected, deferred);
+    const element =
+      applications || deferred
+        ? { local: false, value: slots }
+        : projectedAliasElement(
+            signature,
+            name,
+            slots,
+            context,
+            selected,
+            remaining,
+            acceptsRepeat,
+          );
     remaining--;
     // An array rest keeps the spelling of its source (including a spread alias),
     // so look it up where that spelling was written.
@@ -1476,10 +1546,8 @@ export function projectedSlot(
     };
     return element.value;
   }
-  const prior = inlineTuples?.get(spelling);
-  const elements = prior ?? tupleElements(spelling);
-  if (!prior && elements) inlineTuples?.set(spelling, elements);
-  const slots = projection?.slots ?? elements ?? projectedTuple(spelling);
+  const slots =
+    projection?.slots ?? inlineTuple(spelling, inlineTuples) ?? projectedTuple(spelling);
   if (!slots) return;
   let element: string | undefined;
   if (typeof slots === 'string') element = rest ? spelling : slots;
@@ -1487,6 +1555,22 @@ export function projectedSlot(
   if (!element && projection?.nullable && typeof slots !== 'string')
     return nullableSlot(binding, source, slots[index], indexes);
   if (!element) return;
+  if (deferred) {
+    const value = appliedAliasValue(
+      deferred.signature,
+      deferred.container,
+      {
+        scope: origin.declaredAtScope,
+        position: origin.lookupPosition,
+        indexes,
+        outer: deferred.outer,
+      },
+      element,
+    );
+    if (!value) return;
+    if (value.local) source = origin;
+    element = value.value;
+  }
   const result = atSource(binding, source, element);
   // An exact chain substitutes its formals before checking for a shadow.
   if (
@@ -1542,10 +1626,7 @@ function appliedSlot(
       slot.declaredAtScope !== signature.scope
     )
       break;
-    const parameter =
-      signature.def.typeParameters?.findIndex(
-        (p) => canonicalTypeScriptName(p.name) === slot.rawName,
-      ) ?? -1;
+    const parameter = signatureParameterIndex(signature, slot.rawName);
     if (parameter < 0) break;
     const argument = typeApplicationArguments(spelling)?.[parameter];
     if (!argument) return;
@@ -1642,8 +1723,19 @@ export function signatureElement(
   selectedMember?: string,
   remaining = MAX_CHAIN_DEPTH,
 ): string | undefined {
-  const { def } = signature;
   if (!value) return;
+  // Bare formals do not consume the nesting budget of their argument.
+  let outer = context.outer;
+  for (;;) {
+    const parameter = signatureParameterIndex(signature, value);
+    if (parameter < 0) break;
+    if (!outer) return typeApplicationArguments(container)?.[parameter];
+    value = outer.args[parameter];
+    if (!value) return;
+    signature = outer.signature;
+    outer = outer.outer;
+  }
+  if (outer !== context.outer) context = { ...context, outer };
   const array = arrayElement(value, signature, context.indexes);
   if (array) {
     if (!remaining) return;
@@ -1655,7 +1747,7 @@ export function signatureElement(
       undefined,
       remaining - 1,
     );
-    return element && sequenceSpelling(element + '[]', isReadonlySequence(value));
+    return arraySpelling(element, isReadonlySequence(value));
   }
   const tuple = tupleElements(value);
   // An inline tuple owns its modifier independently of the enclosing alias.
@@ -1668,9 +1760,24 @@ export function signatureElement(
       remaining,
       isReadonlySequence(value),
     );
-  const parameter =
-    def.typeParameters?.findIndex(({ name }) => canonicalTypeScriptName(name) === value) ?? -1;
-  if (parameter >= 0) return typeApplicationArguments(container)?.[parameter];
+  return signatureReference(signature, container, context, value, selectedMember, remaining);
+}
+
+function arraySpelling(element: string | undefined, immutable: boolean) {
+  if (!element) return;
+  const item = isReadonlySequence(element) ? '(' + element + ')' : element;
+  return sequenceSpelling(item + '[]', immutable);
+}
+
+function signatureReference(
+  signature: DeclaredSignature,
+  container: string,
+  context: ProjectionContext,
+  value: string,
+  selectedMember: string | undefined,
+  remaining: number,
+): string | undefined {
+  const { def } = signature;
   // The shared field walk will resolve this spelling at the container declaration. A
   // concrete result type from another declaration must denote the same symbol there.
   const head = tsAppliedName(value);

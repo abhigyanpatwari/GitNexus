@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { it } from 'node:test';
+import { describe, it } from 'node:test';
+import { useFixture } from '../../../support/fixtures.js';
 import { compilerReport } from '../../compiler-report.mjs';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 
@@ -340,6 +341,118 @@ async function assertContracts(
   });
 }
 
+it('keeps methods of inline parameter types off their enclosing class and interface', async () => {
+  const source = `export interface Service {
+  run(key: number, state: { f(): number }): number;
+  run(key: string, state: { f(): number }): number;
+}
+export class Model implements Service {
+  run(key: number | string, state: { f(): number }): number { return state.f() }
+}
+export type State = { f(): number };
+export function direct(s: State): number { return s.f() }
+export class Real {
+  f(): string { return '' }
+  run(state: { f(): number }): number { return state.f() }
+  check() { return this.f() }
+}`;
+  await assertCachedCalls(
+    {
+      'api.ts': source,
+      'Widget.vue': `<script lang="ts">\n${source}\n</script>`,
+      'wrong.ts': `import { Service, Model } from './api.js';
+export function invalid(s: Service) {return s.f()}
+export function wrong(m: Model) {return m.f()}`,
+    },
+    [
+      'Function:Widget.vue:direct -> Method:Widget.vue:State.f',
+      'Function:api.ts:direct -> Method:api.ts:State.f#0',
+      'Method:Widget.vue:Model.run -> Method:Widget.vue:Model.run.f@6:37',
+      'Method:Widget.vue:Real.check -> Method:Widget.vue:Real.f',
+      'Method:Widget.vue:Real.run -> Method:Widget.vue:Real.run.f@12:15',
+      'Method:api.ts:Model.run#2 -> Method:api.ts:Model.run.f@5:37#0',
+      'Method:api.ts:Real.check#0 -> Method:api.ts:Real.f#0',
+      'Method:api.ts:Real.run#1 -> Method:api.ts:Real.run.f@11:15#0',
+    ],
+    ({ graph, repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool) {
+        const sites = compilerReport(repoPath, ['wrong.ts:2:46 TS2339', 'wrong.ts:3:42 TS2339'])
+          .CALLS.sites;
+        assert.deepEqual(
+          sites.map(({ target }) => target),
+          ['api.ts#6:37', 'api.ts#8:22', 'api.ts#12:15', 'api.ts#11:2'],
+        );
+      }
+      const edges = (type: 'HAS_METHOD' | 'METHOD_IMPLEMENTS') =>
+        [...graph.iterRelationshipsByType(type)]
+          .map(({ sourceId, targetId }) => sourceId + ' -> ' + targetId)
+          .sort();
+      assert.deepEqual(edges('METHOD_IMPLEMENTS'), [
+        'Method:Widget.vue:Model.run -> Method:Widget.vue:Service.run',
+        'Method:api.ts:Model.run#2 -> Method:api.ts:Service.run#2@2:2',
+      ]);
+      assert.deepEqual(edges('HAS_METHOD'), [
+        'Class:Widget.vue:Model -> Method:Widget.vue:Model.run',
+        'Class:Widget.vue:Real -> Method:Widget.vue:Real.check',
+        'Class:Widget.vue:Real -> Method:Widget.vue:Real.f',
+        'Class:Widget.vue:Real -> Method:Widget.vue:Real.run',
+        'Class:api.ts:Model -> Method:api.ts:Model.run#2',
+        'Class:api.ts:Real -> Method:api.ts:Real.check#0',
+        'Class:api.ts:Real -> Method:api.ts:Real.f#0',
+        'Class:api.ts:Real -> Method:api.ts:Real.run#1',
+        'Interface:Widget.vue:Service -> Method:Widget.vue:Service.run',
+        'Interface:api.ts:Service -> Method:api.ts:Service.run#2@2:2',
+        'Interface:api.ts:Service -> Method:api.ts:Service.run#2@3:2',
+        'TypeAlias:Widget.vue:State -> Method:Widget.vue:State.f',
+        'TypeAlias:api.ts:State -> Method:api.ts:State.f#0',
+      ]);
+    },
+  );
+});
+
+it('keeps a generic constraint distinct from the class method it resembles', async () => {
+  await assertCachedCalls(
+    {
+      'generic.ts': `export interface Host { f(): number }
+export class Missing<T extends { f(): string }> implements Host {}
+export class Real<T extends { f(): string }> implements Host {
+  state!: { f(): string }
+  f(): number { return 1 }
+}
+export interface Box<T extends { f(): number }> { state: { f(): string }; read(): T }
+export type Memo<T extends { f(): number }> = { get(): T }
+export function check(value: Real<{ f(): string }>) { return value.f() }`,
+    },
+    ['Function:generic.ts:check -> Method:generic.ts:Real.f#0'],
+    ({ graph, repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool) {
+        const sites = compilerReport(repoPath, ['generic.ts:2:13 TS2420']).CALLS.sites;
+        assert.deepEqual(
+          sites.map(({ target }) => target),
+          ['generic.ts#5:2'],
+        );
+      }
+      assert.equal(graph.getNode('Method:generic.ts:Real.f#0')?.properties.startLine, 4);
+      assert.deepEqual(
+        [...graph.iterRelationshipsByType('METHOD_IMPLEMENTS')].map(({ sourceId, targetId }) => [
+          sourceId,
+          targetId,
+        ]),
+        [['Method:generic.ts:Real.f#0', 'Method:generic.ts:Host.f#0']],
+      );
+      assert.deepEqual(
+        [...graph.iterRelationshipsByType('HAS_METHOD')].map(({ targetId }) => targetId).sort(),
+        [
+          'Method:generic.ts:Box.read#0',
+          'Method:generic.ts:Host.f#0',
+          'Method:generic.ts:Memo.get#0',
+          'Method:generic.ts:Real.f#0',
+        ],
+      );
+    },
+  );
+});
+
 it('matches imported overload results by declaration and rejects a same-name local class', async () => {
   await assertContracts(
     {
@@ -678,6 +791,382 @@ export function four() { undef().read() }`,
           ['lib.ts#1:21', 'lib.ts#1:21', 'lib.ts#2:22', 'lib.ts#2:22'],
         );
     },
+  );
+});
+
+it('keeps fixed array parameters distinct from scalar overload contracts', async () => {
+  await assertContracts(
+    {
+      'contract.ts': `export interface Scalar {
+  send(key: string, data: number): string;
+  send(key: number, data: number): string;
+}
+export interface Sequence {
+  send(key: string, data: number[]): string;
+  send(key: number, data: number[]): string;
+}`,
+      'implementation.ts': `import { Scalar, Sequence } from './contract.js';
+export class Packet implements Scalar, Sequence {
+  send(key: string | number, data: number[]): string { return ''; }
+}
+export class One implements Scalar, Sequence {
+  send(key: string | number, data: number): string { return ''; }
+}`,
+    },
+    ['implementation.ts:3:2 TS2416', 'implementation.ts:6:2 TS2416'],
+    [
+      ['Method:implementation.ts:One.send#2', 'Method:contract.ts:Scalar.send#2@2:2'],
+      ['Method:implementation.ts:Packet.send#2', 'Method:contract.ts:Sequence.send#2@6:2'],
+    ],
+  );
+});
+
+it('distinguishes a readonly outer array from readonly elements in method contracts', async () => {
+  await assertContracts(
+    {
+      'contract.ts': `export interface Matrices {
+  fixed(key: number, data: ReadonlyArray<number>[]): string;
+  fixed(key: string, data: ReadonlyArray<number>[]): string;
+  many(key: number, ...data: ReadonlyArray<number>[][]): string;
+  many(key: string, ...data: ReadonlyArray<number>[][]): string;
+}`,
+      'impl.ts': `import { Matrices } from './contract.js';
+export class Compatible implements Matrices {
+  fixed(key: number | string, data: (readonly number[])[]): string { return ''; }
+  many(key: number | string, ...data: (readonly number[])[][]): string { return ''; }
+}
+export class Crossed implements Matrices {
+  fixed(key: number | string, data: readonly number[][]): string { return ''; }
+  many(key: number | string, ...data: (readonly number[][])[]): string { return ''; }
+}`,
+    },
+    ['impl.ts:7:2 TS2416', 'impl.ts:8:2 TS2416'],
+    [
+      ['Method:impl.ts:Compatible.fixed#2', 'Method:contract.ts:Matrices.fixed#2@2:2'],
+      ['Method:impl.ts:Compatible.many', 'Method:contract.ts:Matrices.many#2@4:2'],
+    ],
+  );
+});
+
+it('tests the complete union in both directions for a repeated method parameter', async () => {
+  await assertContracts(
+    {
+      'contract.ts': `export class Id {private id = 1}
+export interface Visitor {
+  visit(key: string, ...values: (Id | number)[]): string;
+  visit(key: number, ...values: (Id | number)[]): string;
+}`,
+      'implementation.ts': `import { Visitor, Id } from './contract.js';
+export class Narrow implements Visitor {
+  visit(key: string | number, ...values: (Id | 1)[]): string { return ''; }
+}
+export class Wide implements Visitor {
+  visit(key: string | number, ...values: (object | number)[]): string { return ''; }
+}
+export class Partial implements Visitor {
+  visit(key: string | number, ...values: (Id | string)[]): string { return ''; }
+}
+export class Crossing implements Visitor {
+  visit(key: string | number, ...values: (object | 1)[]): string { return ''; }
+}`,
+    },
+    ['implementation.ts:9:2 TS2416', 'implementation.ts:12:2 TS2416'],
+    ['Narrow', 'Wide'].map((owner) => [
+      'Method:implementation.ts:' + owner + '.visit',
+      'Method:contract.ts:Visitor.visit#2@3:2',
+    ]),
+  );
+});
+
+it('checks global array declarations where a contract names its rest arguments', async () => {
+  await assertContracts(
+    {
+      'contract.ts': `export interface Channel {
+  send(key: number, ...args: globalThis.Array<number>): string;
+  send(key: string, ...args: globalThis.ReadonlyArray<number>): string;
+}`,
+      'impl.ts': `import { Channel } from './contract.js';
+type Array<T> = [T, string];
+export class Numeric implements Channel {
+  send(key: number | string, ...args: number[]): string { return ''; }
+}
+export class Qualified implements Channel {
+  send(key: number | string, ...args: globalThis.Array<number>): string { return ''; }
+}
+export class Shadow implements Channel {
+  send(key: number | string, ...args: Array<number>): string { return ''; }
+}`,
+      'shadow.ts': `import { Channel } from './contract.js';
+namespace globalThis { export type Array<T> = [T, string]; }
+export class Local implements Channel {
+  send(key: number | string, ...args: globalThis.Array<number>): string { return ''; }
+}`,
+    },
+    ['impl.ts:10:2 TS2416', 'shadow.ts:4:2 TS2416'],
+    ['Numeric', 'Qualified'].map((owner) => [
+      'Method:impl.ts:' + owner + '.send',
+      'Method:contract.ts:Channel.send#2@2:2',
+    ]),
+  );
+});
+
+it('keeps each sequence intact when comparing rest unions and required tuple suffixes', async () => {
+  await assertContracts(
+    {
+      'contract.ts': `export interface Batch {
+  send(key: number, ...args: [number]): string;
+  send(key: string, ...args: [number, number]): string;
+}
+export interface Labelled {
+  send(key: number, ...args: [...number[], string]): string;
+  send(key: string, ...args: [...number[], string]): string;
+}
+export interface Either {
+  send(key: number, ...args: number[] | string[]): string;
+  send(key: string, ...args: number[] | string[]): string;
+}
+export interface Empty {
+  send(key: number, ...args: []): string;
+  send(key: number | string, ...args: []): string;
+}`,
+      'impl.ts': `import { Batch, Labelled, Either, Empty } from './contract.js';
+export class Separate implements Batch, Labelled {
+  send(key: number | string, ...args: number[] | string[]): string { return ''; }
+}
+export class Mixed implements Labelled {
+  send(key: number | string, ...args: (number | string)[]): string { return ''; }
+}
+export class Short implements Either {
+  send(key: number | string, ...args: []): string { return ''; }
+}
+export class Narrow implements Empty {
+  send(key: 1, ...args: number[] | string[]): string { return ''; }
+}`,
+    },
+    ['impl.ts:12:2 TS2416', 'impl.ts:3:2 TS2416', 'impl.ts:9:2 TS2416'],
+    [
+      ['Method:impl.ts:Mixed.send', 'Method:contract.ts:Labelled.send#2@6:2'],
+      ['Method:impl.ts:Separate.send', 'Method:contract.ts:Batch.send#2@2:2'],
+    ],
+  );
+});
+
+it('aligns fixed tuples with required suffixes and complete alternatives', async () => {
+  await assertContracts(
+    {
+      'api.ts': `export interface Event {
+  emit(key: number, ...args: [...number[], string]): string;
+  emit(key: string, ...args: [...number[], string]): string;
+  pick(key: number, ...args: [number] | [string]): string;
+  pick(key: string, ...args: [number] | [string]): string;
+  data(key: string, values: [number?]): string;
+  data(key: number, values: [number?]): string;
+}`,
+      'impl.ts': `import { Event } from './api.js';
+export class Matching implements Event {
+  emit(key: string | number, ...args: [number, string]): string { return ''; }
+  pick(key: string | number, ...args: [number | string]): string { return ''; }
+  data(key: string | number, values: [number]): string { return ''; }
+}
+export class Wrong implements Event {
+  emit(key: string | number, ...args: [string, number]): string { return ''; }
+  pick(key: string | number, ...args: [boolean]): string { return ''; }
+  data(key: string | number, values: [number, number]): string { return ''; }
+}`,
+    },
+    ['impl.ts:10:2 TS2416', 'impl.ts:8:2 TS2416', 'impl.ts:9:2 TS2416'],
+    [
+      ['Method:impl.ts:Matching.data#2', 'Method:api.ts:Event.data#2@6:2'],
+      ['Method:impl.ts:Matching.emit', 'Method:api.ts:Event.emit#2@2:2'],
+      ['Method:impl.ts:Matching.pick', 'Method:api.ts:Event.pick#2@4:2'],
+    ],
+  );
+});
+
+it('checks the preceding argument when a tuple removes the final rest position', async () => {
+  await assertContracts(
+    {
+      'app.ts': `interface Tail {
+  run(key: number, ...args: [...string[], unknown]): string;
+  run(key: string, ...args: [...string[], unknown]): string;
+}
+interface Empty {
+  run(key: number, ...args: []): string;
+  run(key: number | string, ...args: []): string;
+}
+export class Optional implements Tail {
+  run(key: number | string, ...args: [void]): string { return ''; }
+}
+export class Wide implements Empty {
+  run(key: number | string, ...args: number[] | string[]): string { return ''; }
+}
+export class Narrow implements Empty {
+  run(key: 1, ...args: number[] | string[]): string { return ''; }
+}
+export class Required implements Empty {
+  run(key: number | string, ...args: [number] | [string]): string { return ''; }
+}`,
+    },
+    ['app.ts:10:2 TS2416', 'app.ts:16:2 TS2416', 'app.ts:19:2 TS2416'],
+    [['Method:app.ts:Wide.run', 'Method:app.ts:Empty.run#2@6:2']],
+  );
+});
+
+describe('exact optional tuple slots in method contracts', () => {
+  const result = useFixture('ts-optional-tuple-contracts', {
+    'tsconfig.json': JSON.stringify({
+      compilerOptions: { strict: true, exactOptionalPropertyTypes: true, noEmit: true },
+    }),
+    'app.ts': `interface Rows {
+  take(key: string, values: [number?]): string;
+  take(key: number, values: [number?]): string;
+  tail(key: string, ...values: [...number[], unknown]): string;
+  tail(key: number, ...values: [...number[], unknown]): string;
+}
+export class Present implements Rows {
+  take(key: string | number, values: [1]): string { return ''; }
+  tail(key: string | number, ...values: [number, number]): string { return ''; }
+}
+export class Absent implements Rows {
+  take(key: string | number, values: [number | undefined]): string { return ''; }
+  tail(key: string | number, ...values: [number, number?]): string { return ''; }
+}`,
+  });
+  it('requires a present tuple value for a suffix and preserves exact optional slots', () => {
+    const { repoPath, graph } = result();
+    compilerReport(repoPath, ['app.ts:12:2 TS2416', 'app.ts:13:2 TS2416']);
+    assert.deepEqual(
+      [...graph.iterRelationshipsByType('METHOD_IMPLEMENTS')]
+        .map(({ sourceId, targetId }) => [sourceId, targetId])
+        .sort(),
+      [
+        ['Method:app.ts:Present.tail', 'Method:app.ts:Rows.tail#2@4:2'],
+        ['Method:app.ts:Present.take#2', 'Method:app.ts:Rows.take#2@2:2'],
+      ],
+    );
+  });
+});
+
+it('distinguishes callback results from arrays of callbacks in method contracts', async () => {
+  await assertContracts(
+    {
+      'app.ts': `interface Data {
+  read(key: number, items: (() => number)[]): string;
+  read(key: string, items: (() => number)[]): string;
+  next(key: number, load: () => readonly number[]): string;
+  next(key: string, load: () => readonly number[]): string;
+  save(key: number, item: { f(): number[] }): string;
+  save(key: string, item: { f(): number[] }): string;
+}
+interface WithKey {
+  next(key: number, load: (id: number) => number[]): string;
+  next(key: string, load: (id: number) => number[]): string;
+}
+export class Accepts implements Data {
+  read(key: number | string, items: object[]): string { return ''; }
+  next(key: number | string, load: (id: number) => number[]): string { return ''; }
+  save(key: number | string, item: object): string { return ''; }
+}
+export class Wrong implements Data {
+  read(key: number | string, items: (() => string)[]): string { return ''; }
+  next(key: number | string, load: (id: number) => string[]): string { return ''; }
+  save(key: number | string, item: number): string { return ''; }
+}
+export class Missing implements WithKey {
+  next(key: number | string, load: () => number[]): string { return ''; }
+}`,
+    },
+    ['app.ts:19:2 TS2416', 'app.ts:20:2 TS2416', 'app.ts:21:2 TS2416', 'app.ts:24:2 TS2416'],
+    [
+      ['Method:app.ts:Accepts.next#2', 'Method:app.ts:Data.next#2@4:2'],
+      ['Method:app.ts:Accepts.read#2', 'Method:app.ts:Data.read#2@2:2'],
+      ['Method:app.ts:Accepts.save#2', 'Method:app.ts:Data.save#2@6:2'],
+    ],
+  );
+});
+
+it('requires a proven array element before matching an empty tuple', async () => {
+  await assertContracts(
+    {
+      'app.ts': `interface Rows {
+  send(key: number, data: number[]): string;
+  send(key: string, data: number[]): string;
+}
+interface Factory {
+  send(key: number, data: () => number[]): string;
+  send(key: string, data: () => number[]): string;
+}
+export class Empty implements Rows, Factory {
+  send(key: string | number, data: []): string { return ''; }
+}`,
+    },
+    ['app.ts:10:2 TS2416'],
+    [['Method:app.ts:Empty.send#2', 'Method:app.ts:Rows.send#2@2:2']],
+  );
+});
+
+it('checks each fixed overload against the typed rest positions of an implementation', async () => {
+  await assertContracts(
+    {
+      'api.ts': `export interface Lookup {
+  find(x: string): string;
+  find(x: number): string;
+}
+export interface Pair {
+  find(x: string, y: number): string;
+  find(x: number, y: string): string;
+}
+export interface Open {
+  find(...xs: string[]): string;
+  find(...xs: number[]): string;
+}
+export interface Optional {
+  find(x?: string): string;
+  find(x?: number): string;
+}`,
+      'impl.ts': `import { Lookup, Pair, Open, Optional } from './api.js';
+export class Mixed implements Lookup, Pair {
+  find(...xs: (string | number)[]): string { return ''; }
+}
+export class Partial implements Lookup {
+  find(...xs: string[]): string { return ''; }
+}
+export class Extra implements Lookup {
+  find(...xs: [string | number, number]): string { return ''; }
+}
+export class Wrong implements Lookup {
+  find(...xs: boolean[]): string { return ''; }
+}
+export class Fixed implements Open {
+  find(x: number | string): string { return ''; }
+}
+export class Tuple implements Pair {
+  find(...xs: [number | string, number | string]): string { return ''; }
+}
+export class First implements Pair {
+  find(x: number | string, ...ys: number[]): string { return ''; }
+}
+export class Missing implements Optional {
+  find(...xs: (string | number)[]): string { return ''; }
+}
+export class Nullable implements Optional {
+  find(...xs: (string | number | undefined)[]): string { return ''; }
+}`,
+    },
+    [
+      'impl.ts:12:2 TS2416',
+      'impl.ts:21:2 TS2416',
+      'impl.ts:24:2 TS2416',
+      'impl.ts:6:2 TS2416',
+      'impl.ts:9:2 TS2416',
+    ],
+    [
+      ['Method:impl.ts:Fixed.find#1', 'Method:api.ts:Open.find#1@10:2'],
+      ['Method:impl.ts:Mixed.find', 'Method:api.ts:Lookup.find#1@2:2'],
+      ['Method:impl.ts:Mixed.find', 'Method:api.ts:Pair.find#2@6:2'],
+      ['Method:impl.ts:Nullable.find', 'Method:api.ts:Optional.find#1@14:2'],
+      ['Method:impl.ts:Tuple.find', 'Method:api.ts:Pair.find#2@6:2'],
+    ],
   );
 });
 

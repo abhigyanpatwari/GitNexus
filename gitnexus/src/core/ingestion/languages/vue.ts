@@ -133,6 +133,7 @@ export const vueProvider = defineLanguage({
   shouldSkipDefinitionCapture: typescriptProvider.shouldSkipDefinitionCapture,
   classExtractor: vueClassExtractor,
   resolveContainerTypeOwner: resolveTsJsContainerTypeOwner,
+  resolveDetachedOwnerName: typescriptProvider.resolveDetachedOwnerName,
   builtInNames: VUE_BUILT_INS,
   // A `<script>` block runs on the same host as any other module.
   externalReceiverNames: TS_EXTERNAL_RECEIVER_NAMES,

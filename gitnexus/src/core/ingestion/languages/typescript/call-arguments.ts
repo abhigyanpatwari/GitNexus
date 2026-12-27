@@ -1835,6 +1835,8 @@ function unshadowedContainer(name: string, { scope, position, indexes }: Paramet
 
 function knownContractOperand(name: string, context: SignatureContext) {
   if (name === 'Array' || name === 'ReadonlyArray') return unshadowedContainer(name, context);
+  if (name === 'globalThis.Array' || name === 'globalThis.ReadonlyArray')
+    return unshadowedContainer('globalThis', context);
   return (
     name === 'readonly' ||
     name === 'object' ||
@@ -1949,54 +1951,286 @@ function contractSignature(
   };
 }
 
-function coversContractParameter(parameter: string, expected: string) {
-  if (expected.startsWith('00') && parameter.includes('|')) {
-    const parts = primitiveAlternatives(parameter);
-    if (parts.every((t) => /^00\d+$/u.test(t) || primitiveTypes.has(t)) && parts.includes(expected))
-      return true;
-  }
+// A callback returning an array has the same suffix as an array of
+// callbacks. Only a complete parameter list can precede its arrow.
+function contractCallback(type: string) {
+  if (!type.startsWith('(')) return;
+  const arrow = type.indexOf('=>');
+  if (arrow < 0) return;
+  const parameters = type.slice(0, arrow).trimEnd();
+  if (!groupedRest(parameters)) return;
+  return { parameters, result: type.slice(arrow + 2).trimStart() };
+}
+
+// The caller supplies the contract's callback. It may ignore arguments
+// passed by the implementation, but cannot require one that is missing.
+function acceptsCallbackResult(candidate: string, contract: string) {
+  const supplied = contractCallback(contract);
+  const expected = supplied && contractCallback(candidate);
+  if (!supplied || !expected) return;
+  if (supplied.parameters !== '()' && supplied.parameters !== expected.parameters) return false;
   return (
-    parameter === expected ||
-    primitiveUnionAccepts(parameter, expected, undefined, false, false) === true
+    expected.result === 'void' || compatibleContractParameter(expected.result, supplied.result)
   );
 }
 
-// A method's explicit this parameter is bivariant. One whole receiver
-// type must be assignable to the other. An overlap of two unions is not enough.
-function acceptsReceiver(target: string[], source: string[]) {
+// A pipe inside an array element, object or callback annotation cannot
+// contribute alternatives to its enclosing parameter.
+function contractMembers(type: string) {
+  const text = groupedRest(type) ? type.slice(1, -1).trim() : type;
+  if (contractCallback(text) || groupedRest(text, '{', '}')) return [text];
+  const members =
+    text.includes('[') || text.includes('<')
+      ? splitTopLevelArguments(text, '|')
+      : primitiveAlternatives(text);
+  return members.length &&
+    members.every(
+      (part) =>
+        part === 'object' ||
+        /^00\d+$/u.test(part) ||
+        comparablePrimitive(part) ||
+        isWrittenTuple(part) ||
+        !!restArrayElement(part),
+    )
+    ? members
+    : undefined;
+}
+
+// ReadonlyArray<T>[] is mutable at this level. Its element will be
+// checked separately when comparing the next pair of array types.
+function readonlyContractArray(type: string) {
+  return (
+    /^readonly\b/u.test(type) ||
+    (type.endsWith('>') && /^(?:globalThis\.)?ReadonlyArray\b/u.test(type))
+  );
+}
+
+type ContractSequence = NonNullable<ReturnType<typeof contractRest>>;
+
+function optionalRestSlot(rest: ContractSequence, index: number) {
+  return index >= rest.required && index < rest.prefix;
+}
+
+// A repeated position cannot supply a required prefix or suffix.
+// Compare each sequence against a single alternative, aligning its end.
+function coversContractSequence(
+  source: ContractSequence,
+  target: ContractSequence,
+  slots: ReturnType<typeof contractMembers>[],
+  depth: number,
+) {
+  if (source.required < target.required) return false;
+  if (source.element && (source.prefix < target.prefix || source.suffix < target.suffix))
+    return false;
+  const repeated = target.element ? contractMembers(target.element) : undefined;
+  const extra = slots.length - target.fixed.length;
+  if ((target.element || source.element || extra > 0) && !repeated) return false;
+  return slots.every((slot, i) => {
+    const optional = optionalRestSlot(source, i);
+    if (i >= target.prefix && i < target.prefix + extra)
+      return (
+        (!optional || coversContractParameter(repeated, ['undefined'])) &&
+        coversContractParameter(repeated, slot, depth)
+      );
+    const index = i < target.prefix ? i : i - extra;
+    // Presence and value are separate under exactOptionalPropertyTypes.
+    if (optional && index < target.required) return false;
+    return coversContractParameter(contractMembers(target.fixed[index]), slot, depth);
+  });
+}
+
+function coversArrayMember(target: string[], source: string, depth: number) {
+  if (depth >= MAX_CHAIN_DEPTH) return false;
+  const sequence = contractRest(source);
+  if (!sequence) return false;
+  if (target.includes('object')) return true;
+  const immutable = readonlyContractArray(source);
+  const slots = sequence.fixed.map(contractMembers);
+  if (sequence.element) slots.splice(sequence.prefix, 0, contractMembers(sequence.element));
+  return target.some((part) => {
+    if (immutable && !readonlyContractArray(part)) return false;
+    const expected = contractRest(part);
+    return !!expected && coversContractSequence(sequence, expected, slots, depth + 1);
+  });
+}
+
+function coversContractParameter(
+  target: string[] | undefined,
+  source: string[] | undefined,
+  depth = 0,
+): boolean {
+  if (!target || !source) return false;
+  if (target.includes('unknown') || target.includes('any')) return true;
   return source.every(
     (part) =>
-      target.includes(part) ||
+      part === 'never' ||
+      (part === 'any' && target.some((t) => t !== 'never')) ||
       (part === 'undefined' && target.includes('void')) ||
-      (part.startsWith(objectTokenPrefix) && target.includes('object')),
+      (target.includes('object') &&
+        (part.startsWith(objectTokenPrefix) || part.startsWith('{') || !!contractCallback(part))) ||
+      acceptsPrimitiveMember(target, part) ||
+      coversArrayMember(target, part, depth),
   );
+}
+
+// A method's parameters, including explicit this and repeated rest
+// elements, are bivariant. Test the whole union in each direction.
+function compatibleContractParameter(a: string, b: string, optionalA = false, optionalB = false) {
+  if (a === b) return true;
+  const left = contractMembers(a);
+  const right = contractMembers(b);
+  if (optionalA) left?.push('undefined');
+  if (optionalB) right?.push('undefined');
+  return coversContractParameter(left, right) || coversContractParameter(right, left);
 }
 
 function compatibleContractReceivers(a?: string, b?: string) {
-  if (!a || !b || a === b) return true;
-  const left = primitiveAlternatives(a);
-  const right = primitiveAlternatives(b);
-  const atom = (type: string) =>
-    /^00\d+$/u.test(type) || primitiveTypes.has(type) || type === 'void' || type === 'object';
-  if (!left.every(atom) || !right.every(atom)) return false;
-  return acceptsReceiver(left, right) || acceptsReceiver(right, left);
+  return !a || !b || compatibleContractParameter(a, b);
+}
+
+function contractRest(type: string) {
+  if (contractCallback(type)) return;
+  const array = restArrayElement(type);
+  if (array) return { fixed: [], minimum: 0, required: 0, prefix: 0, suffix: 0, element: array };
+  const slots = tupleItems(type);
+  if (slots) return contractTuple(slots);
+}
+
+function contractTuple(slots: readonly string[]) {
+  let minimum = 0;
+  let required = 0;
+  let element: string | undefined;
+  let repeat: number | undefined;
+  const fixed: string[] = [];
+  for (const slot of slots) {
+    if (slot.startsWith('...')) {
+      if (element) return;
+      element = restArrayElement(slot.slice(3));
+      if (!element) return;
+      repeat = fixed.length;
+      continue;
+    }
+    const optional = slot.endsWith('?');
+    fixed.push(optional ? slot.slice(0, -1) : slot);
+    if (optional) continue;
+    required = fixed.length;
+    if (!slot.includes('void') || !voidCandidates(slot).includes('void')) minimum = fixed.length;
+  }
+  const prefix = repeat ?? fixed.length;
+  return { fixed, minimum, element, required, prefix, suffix: fixed.length - prefix };
+}
+
+// Rebuilding positional parameters removes tuple readonly. A trailing
+// void becomes optional, so its written tuple cannot prove the sequence.
+function positionalRest(type: string, rest?: ContractSequence) {
+  if (!rest || !isWrittenTuple(type)) return type;
+  if (!rest.element && rest.minimum !== rest.required) return;
+  return type.replace(/^readonly\s*/u, '');
+}
+
+// A non-array rest compares one sequence starting at the last common
+// parameter. With an empty tuple this includes the preceding argument.
+function compatibleWholeRest(
+  candidate: SpecializedMethodContract,
+  contract: SpecializedMethodContract,
+  left?: ContractSequence,
+  right?: ContractSequence,
+) {
+  const i = candidate.types.length - 1;
+  const a = candidate.types[i];
+  const b = contract.types[i];
+  if (left && !left.element && !left.fixed.length) return false;
+  if (right && !right.element && !right.fixed.length)
+    return (
+      i > 0 &&
+      candidate.minimum === i &&
+      contract.minimum === i &&
+      coversContractParameter(
+        contractMembers(candidate.types[i - 1]),
+        contractMembers(contract.types[i - 1]),
+      ) &&
+      coversContractParameter(contractMembers(a), contractMembers(b))
+    );
+  const supplied = positionalRest(a, left);
+  const required = positionalRest(b, right);
+  return !!supplied && !!required && compatibleContractParameter(supplied, required);
+}
+
+// A tuple rest contributes fixed positions. An open array compares
+// at each of those positions, even when the two written arities match.
+function compatibleContractRest(
+  candidate: SpecializedMethodContract,
+  contract: SpecializedMethodContract,
+) {
+  const i = candidate.types.length - 1;
+  const left = contractRest(candidate.types[i]);
+  const right = contractRest(contract.types[i]);
+  if (!left || !right || left.suffix || right.suffix)
+    return compatibleWholeRest(candidate, contract, left, right);
+  if (!right.element && left.minimum > right.fixed.length) return false;
+  const length = Math.max(left.fixed.length, right.fixed.length);
+  for (let i = 0; i <= length; i++) {
+    const value = left.fixed[i] ?? left.element;
+    const expected = right.fixed[i] ?? right.element;
+    if (!value || !expected) return true;
+    if (
+      !compatibleContractParameter(
+        value,
+        expected,
+        optionalRestSlot(left, i),
+        optionalRestSlot(right, i),
+      )
+    )
+      return false;
+  }
+  return true;
+}
+
+// Compare rest elements to the corresponding ordinary parameters. A
+// fixed tuple contributes only its declared slots. An array repeats.
+function compatibleMixedParameters(
+  candidate: SpecializedMethodContract,
+  contract: SpecializedMethodContract,
+) {
+  const variadic = candidate.variadic ? candidate : contract;
+  const fixed = candidate.variadic ? contract : candidate;
+  const prefix = variadic.types.length - 1;
+  const rest = contractRest(variadic.types[prefix]);
+  if (!rest || rest.suffix) return false;
+  if (candidate.variadic) {
+    const minimum = rest.minimum ? prefix + rest.minimum : candidate.minimum;
+    if (minimum > contract.minimum) return false;
+  } else if (!rest.element && candidate.minimum > prefix + rest.fixed.length) return false;
+  return fixed.types.every((type, i) => {
+    const parameter = i < prefix ? variadic.types[i] : (rest.fixed[i - prefix] ?? rest.element);
+    if (parameter === undefined) return true;
+    return compatibleContractParameter(
+      type,
+      parameter,
+      i >= fixed.minimum,
+      i < prefix ? i >= variadic.minimum : optionalRestSlot(rest, i - prefix),
+    );
+  });
 }
 
 function coversOverload(candidate: SpecializedMethodContract, contract: SpecializedMethodContract) {
   const { types: parameters, result, variadic } = candidate;
   const required = contract.types;
+  if (!compatibleContractReceivers(candidate.receiver, contract.receiver)) return false;
+  if (!primitiveTypes.has(result) && result !== 'void' && !result.startsWith('00')) return false;
+  if (variadic !== contract.variadic) return compatibleMixedParameters(candidate, contract);
   if (parameters.length !== required.length) return false;
   // Accepting an explicit undefined does not make an argument omittable.
   if (candidate.minimum > contract.minimum) return false;
-  if (!compatibleContractReceivers(candidate.receiver, contract.receiver)) return false;
-  if (!primitiveTypes.has(result) && result !== 'void' && !result.startsWith('00')) return false;
   return parameters.every((parameter, i) => {
     const expected = required[i];
+    if (i < candidate.minimum && i < contract.minimum) {
+      const callback = acceptsCallbackResult(parameter, expected);
+      if (callback !== undefined) return callback;
+    }
     if (!variadic || i < parameters.length - 1 || parameter === expected)
-      return coversContractParameter(parameter, expected);
-    const accepts = restArrayElement(parameter);
-    const needs = restArrayElement(expected);
-    return !!accepts && !!needs && coversContractParameter(accepts, needs);
+      return compatibleContractParameter(parameter, expected);
+    return compatibleContractRest(candidate, contract);
   });
 }
 
@@ -2401,12 +2635,12 @@ type ParameterCheck =
   | undefined
   | { all: boolean; alternatives: ParameterCheck[] };
 
-function groupedRest(rest: string) {
-  if (!rest.startsWith('(') || !rest.endsWith(')')) return false;
+function groupedRest(rest: string, open = '(', close = ')') {
+  if (!rest.startsWith(open) || !rest.endsWith(close)) return false;
   let depth = 0;
   for (const i of syntaxOffsets(rest)) {
-    if (rest[i] === '(') depth++;
-    if (rest[i] === ')' && --depth === 0) return i === rest.length - 1;
+    if (rest[i] === open) depth++;
+    if (rest[i] === close && --depth === 0) return i === rest.length - 1;
   }
   return false;
 }
