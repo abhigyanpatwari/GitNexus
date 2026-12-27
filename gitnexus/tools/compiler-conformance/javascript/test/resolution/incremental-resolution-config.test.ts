@@ -82,6 +82,24 @@ const cases: ConfigCase[] = [
     ...ambientTargets,
   },
   {
+    name: 'an ignored nested CommonJS main retargets an unchanged package subpath',
+    files: {
+      '.gitignore': '.gitnexus/\npackages/lib/kit/package.json\n',
+      'package.json': '{"workspaces":["packages/*"]}',
+      'packages/lib/package.json': '{"name":"palette","type":"commonjs"}',
+      'packages/lib/kit/package.json': '{"main":"./first.js"}',
+      'packages/lib/kit/first.js': 'exports.draw = function draw() {};',
+      'packages/lib/kit/index.js': 'exports.draw = function draw() {};',
+      'app.cjs': 'const {draw} = require("palette/kit"); function render(){draw()}',
+    },
+    edit: { 'packages/lib/kit/package.json': '{"main":"./index.js"}' },
+    sameHead: true,
+    importsFrom: 'app.cjs',
+    caller: 'Function:app.cjs:render',
+    before: ['Function:packages/lib/kit/first.js:draw'],
+    after: ['Function:packages/lib/kit/index.js:draw'],
+  },
+  {
     name: 'an ignored package switches from CommonJS to ESM at unchanged HEAD',
     files: {
       '.gitignore': '.gitnexus/\nlib/package.json\n',

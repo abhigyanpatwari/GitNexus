@@ -1,17 +1,23 @@
 /** Binding patterns in formal parameters, shared by the two ECMAScript grammars. */
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
-import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
+import {
+  outerParenthesizedExpression,
+  syntheticCapture,
+  type SyntaxNode,
+} from '../../utils/ast-helpers.js';
 import {
   canonicalTypeScriptName,
   constAssertionOperand,
   isSymbolShadowed,
   isValueIdentifier,
+  qualifiedHeritageName,
   unwrapLiteral,
   JS_IDENT_PART,
   isArrayElementIndex,
   literalMethodName,
   SIMPLE_IDENT_RE,
 } from './identifiers.js';
+import { decodeStringLiteral } from '../../utils/ecmascript-literals.js';
 import { recordParamGuards, type ParamAccessGuard } from './module-kind.js';
 import { reducesToContainedType } from './interpret.js';
 import { namedUnion } from './receiver-guards.js';
@@ -407,10 +413,13 @@ function tupleParameterSlot(tuple: SyntaxNode, binding: ArrayBinding, positions:
   let type = tuple;
   let optional = false;
   let consumed = 0;
+  let immutable = false;
   for (; consumed < binding.path.length; consumed++) {
     if (optional || (binding.rest && consumed === binding.path.length - 1)) break;
     const index = binding.path[consumed];
+    immutable = false;
     while (type.type === 'readonly_type' || type.type === 'parenthesized_type') {
+      immutable ||= type.type === 'readonly_type';
       type = type.lastNamedChild;
     }
     if (type.type === 'array_type') {
@@ -424,7 +433,7 @@ function tupleParameterSlot(tuple: SyntaxNode, binding: ArrayBinding, positions:
     type = member.type;
     optional = member.optional;
   }
-  return { type, optional, consumed };
+  return { type, optional, consumed, immutable };
 }
 
 function* tupleParameterElements(pattern: SyntaxNode, tuple: SyntaxNode) {
@@ -575,6 +584,10 @@ function arrayBindingSpelling(
   if (slot?.consumed !== path.length) {
     const remaining = slot?.consumed ? path.slice(slot.consumed) : path;
     return tupleBinding(element, remaining, rest, tupleDefault(binding));
+  }
+  if (slot.type.parent?.type === 'array_type') {
+    const array = (slot.immutable ? 'readonly ' : '') + slot.type.parent.text;
+    return tupleBinding(array, [path[path.length - 1]], false, tupleDefault(binding));
   }
   if (defaulted === undefined) {
     const direct = parameter && leafParameterType(slot.type, slot.optional, false, true);
@@ -741,10 +754,7 @@ export function recordParamAccessGuards(
     return;
   const safe: Record<string, ParamAccessGuard> = {};
   for (const access of root.descendantsOfType('member_expression')) {
-    const optional =
-      access.children.some((c) => c?.type === 'optional_chain') ||
-      access.childForFieldName('object')?.type === 'non_null_expression';
-    const guard = optional || guardedAccess(access);
+    const guard = guardedAccess(access);
     if (guard) safe[`${access.startPosition.row + 1}:${access.startPosition.column}`] = guard;
   }
   const defaults = parameterDefaultSteps(root);
@@ -752,73 +762,144 @@ export function recordParamAccessGuards(
     recordParamGuards(filePath, safe, defaults);
 }
 
-/** Direct control-flow evidence for the particular local at this access. */
-function nullishGuard(
-  test: SyntaxNode | null,
-  local: string,
-  branch: boolean,
+/** Only a stable identifier path can match a separate test. In particular,
+ * two calls with the same source text need not return the same object. */
+function sameGuardValue(test: SyntaxNode | null, value: SyntaxNode) {
+  if (test?.type !== value.type) return false;
+  if (value.type === 'identifier') return test.text === value.text;
+  const name = qualifiedHeritageName(value);
+  return name !== undefined && qualifiedHeritageName(test) === name;
+}
+
+/** A comparison must test this exact path. A local named undefined is an ordinary value. */
+function nullishOperand(
+  value: SyntaxNode | null,
+  other: SyntaxNode | null,
+  local: SyntaxNode,
+  strict: boolean,
 ): ParamAccessGuard | undefined {
-  if (!test) return undefined;
-  if (test.type === 'parenthesized_expression')
-    return nullishGuard(test.firstNamedChild, local, branch);
-  if (test.type === 'unary_expression' && test.firstChild?.type === '!')
-    return nullishGuard(test.childForFieldName('argument'), local, !branch);
-  if (test.type === 'identifier') return branch && test.text === local ? true : undefined;
-  return comparedWithNull(test, local, branch);
+  if (!other) return;
+  if (
+    value?.type === 'unary_expression' &&
+    value.childForFieldName('operator')?.type === 'typeof'
+  ) {
+    if (
+      other.type === 'string' &&
+      decodeStringLiteral(other.text) === 'undefined' &&
+      sameGuardValue(unwrapLiteral(value.childForFieldName('argument')), local)
+    )
+      return 'undefined';
+    return;
+  }
+  if (!sameGuardValue(value, local)) return;
+  if (other.type === 'null') return strict ? 'null' : true;
+  // Evaluating an arbitrary void expression can overwrite the tested property.
+  if (
+    other.type === 'unary_expression' &&
+    unwrapLiteral(other.childForFieldName('argument'))?.type !== 'number'
+  )
+    return;
+  if (isUndefinedValue(other)) return strict ? 'undefined' : true;
 }
 
 function comparedWithNull(
   test: SyntaxNode,
-  local: string,
+  local: SyntaxNode,
   branch: boolean,
 ): ParamAccessGuard | undefined {
-  if (test.type !== 'binary_expression') return undefined;
-  const left = test.childForFieldName('left');
-  const right = test.childForFieldName('right');
-  const other = left?.type === 'null' ? right : left;
-  if (
-    other?.type !== 'identifier' ||
-    other.text !== local ||
-    (left?.type !== 'null' && right?.type !== 'null')
-  )
-    return undefined;
+  if (test.type !== 'binary_expression') return;
   const operator = test.childForFieldName('operator')?.type;
-  if (operator === (branch ? '!=' : '==')) return true;
-  const strict = branch ? '!==' : '===';
-  return operator === strict ? 'null' : undefined;
+  const strict = operator === (branch ? '!==' : '===');
+  if (!strict && operator !== (branch ? '!=' : '==')) return;
+  const left = unwrapLiteral(test.childForFieldName('left'));
+  const right = unwrapLiteral(test.childForFieldName('right'));
+  return nullishOperand(left, right, local, strict) ?? nullishOperand(right, left, local, strict);
 }
 
-function guardClause(statement: SyntaxNode, local: string): ParamAccessGuard | undefined {
+/** Match only a direct test, or two tests of the same read without an intervening write. */
+function nullishGuard(
+  test: SyntaxNode | null,
+  local: SyntaxNode,
+  branch: boolean,
+): ParamAccessGuard | undefined {
+  test = unwrapLiteral(test);
+  while (test?.type === 'unary_expression' && test.firstChild?.type === '!') {
+    test = unwrapLiteral(test.childForFieldName('argument'));
+    branch = !branch;
+  }
+  if (!test) return;
+  if (branch && sameGuardValue(test, local)) return true;
+  if (
+    test.type !== 'binary_expression' ||
+    test.childForFieldName('operator')?.type !== (branch ? '&&' : '||')
+  )
+    return comparedWithNull(test, local, branch);
+  const first = unwrapLiteral(test.childForFieldName('left'));
+  const second = unwrapLiteral(test.childForFieldName('right'));
+  const a = first && comparedWithNull(first, local, branch);
+  const b = second && comparedWithNull(second, local, branch);
+  if (a && b) return a === b ? a : true;
+}
+
+function guardClause(statement: SyntaxNode, local: SyntaxNode): ParamAccessGuard | undefined {
   const guard = statement.previousNamedSibling;
-  if (guard?.type !== 'if_statement' || guard.childForFieldName('alternative')) return undefined;
+  if (guard?.type !== 'if_statement') return;
+  const alternate = guard.childForFieldName('alternative');
   let consequence = guard.childForFieldName('consequence');
+  if (alternate) {
+    if (consequence?.type !== 'statement_block' || consequence.namedChildCount !== 0) return;
+    consequence = alternate.firstNamedChild;
+  }
   if (consequence?.type === 'statement_block' && consequence.namedChildCount === 1)
     consequence = consequence.firstNamedChild;
-  if (consequence?.type !== 'return_statement' && consequence?.type !== 'throw_statement')
-    return undefined;
-  return nullishGuard(guard.childForFieldName('condition'), local, false);
+  if (consequence?.type !== 'return_statement' && consequence?.type !== 'throw_statement') return;
+  return nullishGuard(guard.childForFieldName('condition'), local, !!alternate);
 }
 
-function guardedAccess(access: SyntaxNode): ParamAccessGuard | undefined {
+function statementGuard(statement: SyntaxNode, object: SyntaxNode) {
+  const block = statement.parent;
+  const branch =
+    block?.type === 'statement_block' && block.namedChildCount === 1 ? block : statement;
+  const parent = branch.parent;
+  const guard = parent?.type === 'else_clause' ? parent.parent : parent;
+  if (guard?.type === 'if_statement') {
+    if (guard.childForFieldName('consequence')?.id === branch.id)
+      return nullishGuard(guard.childForFieldName('condition'), object, true);
+    if (parent?.type === 'else_clause')
+      return nullishGuard(guard.childForFieldName('condition'), object, false);
+  }
+  // An intervening assignment invalidates a preceding fact. Only an immediately preceding exit proves this access.
+  return guardClause(statement, object);
+}
+
+export function guardedAccess(access: SyntaxNode): ParamAccessGuard | undefined {
   const object = access.childForFieldName('object');
-  if (object?.type !== 'identifier') return undefined;
-  const expression = access.parent?.type === 'call_expression' ? access.parent : access;
+  if (object?.type === 'non_null_expression' || access.childForFieldName('optional_chain'))
+    return true;
+  if (object?.type !== 'identifier' && object?.type !== 'member_expression') return;
+  const expression = outerParenthesizedExpression(
+    access.parent?.type === 'call_expression' ? access.parent : access,
+  );
   const parent = expression.parent;
   if (
     parent?.type === 'binary_expression' &&
-    parent.childForFieldName('operator')?.type === '&&' &&
     parent.childForFieldName('right')?.id === expression.id
+  ) {
+    const operator = parent.childForFieldName('operator')?.type;
+    if (operator === '&&' || operator === '||')
+      return nullishGuard(parent.childForFieldName('left'), object, operator === '&&');
+  }
+  if (
+    parent?.type === 'ternary_expression' &&
+    parent.childForFieldName('condition')?.id !== expression.id
   )
-    return nullishGuard(parent.childForFieldName('left'), object.text, true);
-  if (parent?.type !== 'return_statement' && parent?.type !== 'expression_statement')
-    return undefined;
-  const block = parent.parent;
-  const branch = block?.type === 'statement_block' && block.namedChildCount === 1 ? block : parent;
-  const guard = branch.parent;
-  if (guard?.type === 'if_statement' && guard.childForFieldName('consequence')?.id === branch.id)
-    return nullishGuard(guard.childForFieldName('condition'), object.text, true);
-  // An intervening assignment invalidates a preceding fact. Only an immediately preceding exit proves this access.
-  return guardClause(parent, object.text);
+    return nullishGuard(
+      parent.childForFieldName('condition'),
+      object,
+      parent.childForFieldName('consequence')?.id === expression.id,
+    );
+  if (parent?.type === 'return_statement' || parent?.type === 'expression_statement')
+    return statementGuard(parent, object);
 }
 
 /** Distances from the leaf keep defaults aligned when an inline member starts a shorter carrier path. */

@@ -21,14 +21,10 @@ import {
   isComponentHelper,
   isRegistrationHandle,
 } from '../../ts-js-hoc-utils.js';
-import { canonicalTypeScriptName, methodPropertyName } from './identifiers.js';
-import { singleReturnExpression } from './default-factory.js';
+import { canonicalTypeScriptName, methodPropertyName, unwrapLiteral } from './identifiers.js';
+import { callableKinds, directReturnValue } from './default-factory.js';
 
-export const callableKinds: ReadonlySet<string> = new Set([
-  'arrow_function',
-  'function_expression',
-  'generator_function',
-]);
+export { callableKinds };
 
 // Keep the function node so the provider can distinguish file-level blocks
 // and namespace members in both definition and caller identities.
@@ -144,14 +140,19 @@ export function blockCallableIdentity(declaration: SyntaxNode, name: string): st
   return callable && positionQualifiedCallableName(name, callable.startPosition);
 }
 
-/** Grouping keeps the call's start outside the callable it invokes. */
-export function immediateInvocation(node: SyntaxNode) {
+/** Parentheses preserve the callable's position, including an immediate callee. */
+export function groupedCallableOwner(node: SyntaxNode) {
   if (node.parent?.type !== 'parenthesized_expression') return;
-  const callee = outerParenthesizedExpression(node);
-  const call = callee.parent;
-  return call?.type === 'call_expression' && call.childForFieldName('function')?.id === callee.id
-    ? call
-    : undefined;
+  const group = outerParenthesizedExpression(node);
+  const owner = group.parent;
+  if (isUnboundPosition(node, group)) return owner;
+  if (owner?.type === 'call_expression' && owner.childForFieldName('function')?.id === group.id)
+    return owner;
+}
+
+export function immediateInvocation(node: SyntaxNode) {
+  const owner = groupedCallableOwner(node);
+  if (owner?.type === 'call_expression') return owner;
 }
 
 function soleChild(parent: SyntaxNode) {
@@ -170,10 +171,9 @@ function directParameterCall(owner: SyntaxNode) {
   const parameter = slot?.childForFieldName('pattern') ?? slot;
   if (parameter?.type !== 'identifier' || slot?.childForFieldName('value')) return;
 
-  const body = owner.childForFieldName('body');
-  const call = body?.type === 'statement_block' ? singleReturnExpression(owner) : body;
+  const call = directReturnValue(owner);
   if (call?.type !== 'call_expression') return;
-  const callee = call.childForFieldName('function');
+  const callee = unwrapLiteral(call.childForFieldName('function'));
   if (
     callee?.type === 'identifier' &&
     canonicalTypeScriptName(callee.text) === canonicalTypeScriptName(parameter.text)
@@ -183,14 +183,17 @@ function directParameterCall(owner: SyntaxNode) {
 
 /** A sole literal argument reaches a sole plain parameter. Requiring its call
  * to be the entire body excludes preceding writes and dynamic rebinding. */
-export function immediateArgumentInvocation(node: SyntaxNode) {
-  const args = node.parent;
+export function immediateArgumentInvocation(
+  node: SyntaxNode,
+  argument = outerParenthesizedExpression(node),
+) {
+  const args = argument.parent;
   if (args?.type !== 'arguments' || node.childForFieldName('name')) return;
   const outer = args.parent;
   if (outer?.type !== 'call_expression') return;
   const group = outer.childForFieldName('function');
-  if (group?.type !== 'parenthesized_expression' || soleChild(args)?.id !== node.id) return;
-  const owner = soleChild(group);
+  if (group?.type !== 'parenthesized_expression' || soleChild(args)?.id !== argument.id) return;
+  const owner = unwrapLiteral(group);
   if (
     !owner ||
     (owner.type !== 'arrow_function' && owner.type !== 'function_expression') ||
@@ -201,30 +204,36 @@ export function immediateArgumentInvocation(node: SyntaxNode) {
   if (call) return { owner, call };
 }
 
+function isUnboundPosition(node: SyntaxNode, value = node): boolean {
+  const parent = value.parent;
+  if (parent?.type === 'arguments')
+    return (
+      parent.parent?.type === 'call_expression' &&
+      (parent.parent.parent?.type === 'expression_statement' ||
+        !!immediateArgumentInvocation(node, value))
+    );
+  if (parent?.type === 'assignment_expression')
+    return parent.childForFieldName('left')?.type === 'identifier';
+  // A returned array can contain several callers, each with its own source span.
+  const result = parent?.type === 'array' ? parent : value;
+  const owner = result.parent;
+  return (
+    owner?.type === 'return_statement' ||
+    (owner?.type === 'arrow_function' && owner.childForFieldName('body')?.id === result.id)
+  );
+}
+
 /** Direct callees, exported expressions, callbacks and returns may lack a local binding. */
 export function unboundCallableName(node: SyntaxNode): string | undefined {
   if (!callableKinds.has(node.type)) return undefined;
   const parent = node.parent;
-  const invoked = immediateInvocation(node);
+  const grouped = groupedCallableOwner(node);
   if (
-    !invoked &&
+    !grouped &&
     (parent?.type === 'export_statement' || parent?.type === 'parenthesized_expression')
   )
     return anonymousDefaultKeyword(node)?.text;
-  const isCallback =
-    parent?.type === 'arguments' &&
-    parent.parent?.type === 'call_expression' &&
-    (parent.parent.parent?.type === 'expression_statement' || immediateArgumentInvocation(node));
-  // A returned array can contain several callers, each with its own source span.
-  const result = parent?.type === 'array' ? parent : node;
-  const owner = result.parent;
-  const isReturned =
-    owner?.type === 'return_statement' ||
-    (owner?.type === 'arrow_function' && owner.childForFieldName('body')?.id === result.id);
-  const isAssignment =
-    parent?.type === 'assignment_expression' &&
-    parent.childForFieldName('left')?.type === 'identifier';
-  if (!invoked && !isReturned && !isCallback && !isAssignment) return undefined;
+  if (!grouped && !isUnboundPosition(node)) return undefined;
   return (
     node.childForFieldName('name')?.text ??
     // Display names also ride the identifier-only taint-path codec. Internal

@@ -58,6 +58,7 @@ interface JsResolutionInputs {
  * Preserve entry precedence and the package's resolved subpath tables. */
 function* jsSettings({ tsconfigs, nodeWorkspacePackages }: JsResolutionInputs) {
   if (tsconfigs) yield tsconfigResolutionSettings(tsconfigs);
+  yield* keyedSettings('directory-main', nodeWorkspacePackages?.directoryMains);
   for (const [name, pkg] of nodeWorkspacePackages?.byName ?? []) {
     yield [name, pkg.dir, pkg.declaresExports, pkg.entries, [...pkg.subpathExports]];
     if (pkg.nodeMain) yield ['main', name, pkg.nodeMain];

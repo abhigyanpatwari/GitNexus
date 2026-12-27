@@ -18,8 +18,8 @@ import type { GenericResults } from './generic-results.js';
 
 type CaptureEmitter = NonNullable<LanguageProvider['emitScopeCaptures']>;
 
-/** A truthy or optional access excludes both nullish values. A strict null check excludes only null. */
-export type ParamAccessGuard = true | 'null';
+/** A truthy or optional access excludes both nullish values. A strict check excludes only the tested one. */
+export type ParamAccessGuard = true | 'null' | 'undefined';
 
 type DeclarationScope = ReceiverFacts & {
   kind: 'typescript-declarations';
@@ -333,7 +333,12 @@ export function recordReceiverGuards(
   projections?: TypeProjections,
 ): void {
   const guarded =
-    guards?.tags || guards?.predicates || guards?.uses || guards?.aliases || guards?.assignments;
+    guards?.tags ||
+    guards?.predicates ||
+    guards?.uses ||
+    guards?.aliases ||
+    guards?.assignments ||
+    guards?.optionalAccess;
   if (!guarded && !projections) return;
   const scope = pendingDeclarations(filePath);
   if (!scope) return;

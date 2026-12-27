@@ -25,13 +25,14 @@ import {
   constAssertionOperand,
   isArrayElementIndex,
   literalMethodName,
-  numericLiteralValue,
-  signedNumericLiteral,
   unwrapLiteral,
 } from './identifiers.js';
 import {
   indexTypeParts,
   outerTsIndexParameter,
+  numericIndexLiteral,
+  CONSTANT_ARGUMENTS,
+  simpleReceiver,
   tsDeclaredIndexValue,
   type TsIndexValueFacts,
 } from './index-values.js';
@@ -41,7 +42,13 @@ import {
   type NamespaceMember,
 } from '../../scope-resolution/scope/published-namespace-member.js';
 import { isNamedType, tsAppliedName } from './interpret.js';
-import { tupleElement, tupleElements, writtenArrayElement } from './tuple-elements.js';
+import { withoutTypeComments } from '../../utils/type-parameters.js';
+import {
+  isReadonlySequence,
+  tupleElement,
+  tupleElements,
+  writtenArrayElement,
+} from './tuple-elements.js';
 import {
   boundIndexSignature,
   boundStaticIndex,
@@ -60,16 +67,6 @@ import {
   type IndexProperty,
 } from './index-signatures.js';
 
-const SIMPLE_PROPERTY_KEYS = new Set(['identifier', 'number', 'string']);
-const CONSTANT_ARGUMENTS = new Set([
-  'identifier',
-  'number',
-  'string',
-  'true',
-  'false',
-  'null',
-  'comment',
-]);
 const INVALID_INDEX_TYPE_NAMES = new Set([
   'boolean',
   'true',
@@ -113,25 +110,6 @@ function parameterNamed(owner: SyntaxNode | null, name: string): SyntaxNode | un
       return;
   }
   return match;
-}
-
-function simpleReceiver(node: SyntaxNode | null): boolean {
-  while (node && node.type !== 'identifier' && node.type !== 'this') {
-    if (node.type === 'call_expression') {
-      // Reading a name or literal cannot assign or narrow the following index key.
-      const args = node.childForFieldName('arguments');
-      if (args?.namedChildren.some((argument) => !CONSTANT_ARGUMENTS.has(argument.type)))
-        return false;
-      node = node.childForFieldName('function');
-      continue;
-    }
-    if (node.type === 'subscript_expression') {
-      const key = node.childForFieldName('index');
-      if (!key || !SIMPLE_PROPERTY_KEYS.has(key.type)) return false;
-    } else if (node.type !== 'member_expression') return false;
-    node = node.childForFieldName('object');
-  }
-  return node !== null;
 }
 
 const INDEX_IDENTIFIERS = [
@@ -852,27 +830,11 @@ function templateIndex(node: SyntaxNode): string | undefined {
     return 'string';
 }
 
-function widenedNumericOperand(node: SyntaxNode) {
-  while (node.type === 'unary_expression') {
-    const operator = node.childForFieldName('operator')?.text;
-    if (operator !== '+' && operator !== '-') return;
-    const operand = unwrapLiteral(node.childForFieldName('argument'));
-    if (!operand) return;
-    node = operand;
-  }
-  if (node.type === 'number') return node.text;
-}
-
-// TypeScript retains a sign applied directly to a literal, even in (+0).
-// A grouped operand (+(0)) or a second sign widens the entire key to number.
 function numericIndexType(node: SyntaxNode): string | undefined {
-  const spelling = node.type === 'number' ? node.text : signedNumericLiteral(node);
-  const literal = spelling ?? widenedNumericOperand(node);
-  if (literal === undefined) return;
-  const value = numericLiteralValue(literal);
-  if (typeof value === 'number')
-    return spelling === undefined ? 'number' : 'n:' + propertyToken(String(value));
+  const value = numericIndexLiteral(node);
+  if (typeof value === 'number') return 'n:' + propertyToken(String(value));
   if (typeof value === 'bigint') return 'bigint';
+  return value;
 }
 
 function literalIndexType(node: SyntaxNode): string | undefined {
@@ -1297,7 +1259,7 @@ function indexedTupleElement(
   container: string,
   projectParameter: boolean,
   signature?: ReturnType<typeof boundIndexSignature>,
-  immutable = container.startsWith('readonly'),
+  immutable = isReadonlySequence(container),
 ): string | undefined {
   if (!via.operand) return;
   const index = tupleIndex(exactProperty(via.operand));
@@ -1403,6 +1365,7 @@ function checkedTsElement(
   projectParameter = false,
 ): string | undefined {
   if (via.kind !== 'index') return previous;
+  container = withoutTypeComments(container);
   const tuple = tupleElements(container);
   if (tuple) {
     // The chain walker probes whether an intermediate spelling is itself indexable.
@@ -1413,7 +1376,7 @@ function checkedTsElement(
     );
   }
   if (
-    (container.startsWith('readonly') || container.startsWith('[')) &&
+    (isReadonlySequence(container) || container.startsWith('[')) &&
     container.endsWith('[]') &&
     builtinArray(container, '', via)
   )
@@ -1481,7 +1444,7 @@ function constrainedTuple(name: string, context: NonNullable<IndexRoute['declara
   if (owner?.scope.id !== context.scope || !owner.parameter.bound) return;
   const bound = owner.parameter.bound;
   const tuple = tupleElements(bound);
-  if (tuple) return { tuple, readonlyTuple: bound.startsWith('readonly') };
+  if (tuple) return { tuple, readonlyTuple: isReadonlySequence(bound) };
 }
 
 function indexMemberElement(
@@ -1525,6 +1488,54 @@ export function constrainedParameterAt(
   return owner;
 }
 
+function nativeArrayIndex(
+  container: string,
+  name: string,
+  token: string | undefined,
+  signature: ReturnType<typeof boundIndexSignature>,
+  context: NonNullable<IndexRoute['declarationContext']>,
+  operand: OperandType,
+) {
+  if (!matchesIndex('number', operand)) return;
+  // Numeric types include negative and fractional keys, and keys beyond the
+  // last array position. They can still select exact declared properties.
+  const index = token && /^[ph]:/u.test(token) ? token : undefined;
+  if (signature?.array && signature.def.type === 'TypeAlias') {
+    const immutable = !!signature.readonlyArray || signature.array === 'ReadonlyArray';
+    if (index !== undefined && tupleArrayOverridden(index, immutable, context)) return null;
+    return;
+  }
+  if (!container.endsWith('[]') && name !== 'Array' && name !== 'ReadonlyArray') return;
+  const value = arrayElement(
+    container,
+    {
+      rawName: name,
+      source: 'annotation',
+      declaredAtScope: context.scope,
+      lookupPosition: context.position,
+    },
+    context.indexes,
+    true,
+  );
+  if (!value) return;
+  const immutable = isReadonlySequence(container);
+  return index !== undefined && tupleArrayOverridden(index, immutable, context) ? null : value;
+}
+
+function indexParameter(
+  name: string,
+  container: string,
+  context: NonNullable<IndexRoute['declarationContext']>,
+  projectParameter: boolean,
+) {
+  return (
+    name === container &&
+    (projectParameter
+      ? constrainedParameterAt(name, context.scope, context.indexes)?.parameter
+      : bindsTypeParameter(context.scope, name, context.indexes))
+  );
+}
+
 function selectedTsElement(
   container: string,
   via: IndexRoute,
@@ -1537,11 +1548,7 @@ function selectedTsElement(
   // Only the outer application can supply a fallback element. In Item<T>[]
   // the subscript selects an array slot, never a property of Item.
   const name = tsAppliedName(container) ?? container;
-  const parameter =
-    name === container &&
-    (projectParameter
-      ? constrainedParameterAt(name, context.scope, context.indexes)?.parameter
-      : bindsTypeParameter(context.scope, name, context.indexes));
+  const parameter = indexParameter(name, container, context, projectParameter);
   const token = exactProperty(via.operand);
   const signature = parameter
     ? undefined
@@ -1553,6 +1560,8 @@ function selectedTsElement(
         name !== container,
       );
   if (signature === null) return via.rejectOperand?.();
+  const array = nativeArrayIndex(container, name, token, signature, context, operand);
+  if (array !== undefined) return array ?? via.rejectOperand?.();
   const layout = parameter ? constrainedTuple(name, context) : signature;
   if (layout?.tuple)
     return (

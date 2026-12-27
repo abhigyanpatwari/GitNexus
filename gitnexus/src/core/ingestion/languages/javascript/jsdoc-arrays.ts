@@ -53,7 +53,7 @@ function claimsArrayType(root: SyntaxNode, claim: NameClaim): boolean {
     // A non-generic class expression supplies only a value for this generic type reference.
     return [node.previousNamedSibling, value.previousNamedSibling].some((doc) => {
       const text = templateText(doc);
-      return text !== undefined && text.search(TEMPLATE_PARAMETERS) >= 0;
+      return text !== undefined && !templateParameters(text).next().done;
     });
   }
   return !VALUE_LITERALS.has(value?.type ?? '');
@@ -160,11 +160,73 @@ function jsDocAliasShadows(nodes: readonly SyntaxNode[]): Set<string> {
   return scopes;
 }
 
+function hasValidBraceCloseFollow(text: string, closeIdx: number): boolean {
+  let after = closeIdx + 1;
+  while (after < text.length && (text[after] === ' ' || text[after] === '\t')) after++;
+  return text[after] !== '}' && text[after] !== '{';
+}
+
+/** Return the offset after a quoted literal, the starting offset for other
+ * tokens and null for an unterminated string. */
+export function skipQuotedLiteral(text: string, start: number): number | null {
+  const quote = text[start];
+  if (quote !== '"' && quote !== "'" && quote !== '`') return start;
+  let i = start + 1;
+  while (i < text.length) {
+    if (text[i] === quote) return i + 1;
+    i += text[i] === '\\' ? 2 : 1;
+  }
+  return null;
+}
+
+/**
+ * Read a leading `{...}` type after a tag. Reject unbalanced
+ * delimiters or malformed extra closing braces (`{{ a: A }}} opts`) cleanly.
+ */
+export function extractBalancedBraces(
+  text: string,
+  start: number,
+): { content: string; end: number } | null {
+  let openIdx = start;
+  while (openIdx < text.length && /\s/u.test(text[openIdx])) openIdx++;
+  if (text[openIdx] !== '{') return null;
+  let depth = 1;
+  let i = openIdx + 1;
+  while (i < text.length) {
+    const ch = text[i];
+    const after = skipQuotedLiteral(text, i);
+    if (after === null) return null;
+    if (after !== i) {
+      i = after;
+      continue;
+    }
+    if (ch === '{') depth++;
+    else if (ch === '}') depth--;
+    if (depth === 0) break;
+    i++;
+  }
+  if (depth || !hasValidBraceCloseFollow(text, i)) return null;
+  return { content: text.slice(openIdx + 1, i).trim(), end: i + 1 };
+}
+
 const TYPE_NAMES = new RegExp(IDENTIFIER, 'gu');
+const TEMPLATE_TAG = new RegExp(String.raw`${TAG_START}template\s+`, 'gmu');
 const TEMPLATE_PARAMETERS = new RegExp(
-  String.raw`${TAG_START}template\s+(?:\{([^@]*)\}\s*)?\[?(${IDENTIFIER}(?:\s*,\s*${IDENTIFIER})*)`,
-  'gmu',
+  String.raw`^\s*\[?(${IDENTIFIER}(?:\s*,\s*${IDENTIFIER})*)`,
+  'u',
 );
+
+// Only the leading brace group constrains the first parameter. A description
+// may contain examples, inline links and more brace groups.
+function* templateParameters(text: string) {
+  for (const tag of text.matchAll(TEMPLATE_TAG)) {
+    const start = tag.index + tag[0].length;
+    const constraint = text[start] === '{' ? extractBalancedBraces(text, start) : undefined;
+    if (constraint === null) continue;
+    const names = TEMPLATE_PARAMETERS.exec(text.slice(constraint?.end ?? start))?.[1];
+    if (names) yield { bound: constraint?.content, names: splitCommaList(names) };
+  }
+}
 
 /**
  * Join the continuation lines of a JSDoc block: from a line break, through the
@@ -210,8 +272,8 @@ function templateText(doc: SyntaxNode | null | undefined) {
 function hasTemplateParameter(node: SyntaxNode, typeNames: ReadonlySet<string>): boolean {
   const text = templateText(documentationNode(node));
   if (!text) return false;
-  for (const [, , params] of text.matchAll(TEMPLATE_PARAMETERS)) {
-    if (splitCommaList(params).some((name) => typeNames.has(name))) return true;
+  for (const { names } of templateParameters(text)) {
+    if (names.some((name) => typeNames.has(name))) return true;
   }
   return false;
 }
@@ -250,11 +312,10 @@ export function jsDocTemplateBound(
   capture: ReturnType<typeof jsDocArrayTypeCaptures>,
 ): ReturnType<typeof jsDocArrayTypeCaptures> {
   const bounds = new Map<string, string>();
-  for (const [, raw, parameters] of joinJsDocLines(text).matchAll(TEMPLATE_PARAMETERS)) {
-    const bound = raw?.trim();
+  for (const { bound, names } of templateParameters(joinJsDocLines(text))) {
     const supported =
       scope && bound && bound.match(TYPE_NAMES)?.[0] === bound && !shadowed(declaration, [bound]);
-    for (const [index, name] of splitCommaList(parameters).entries())
+    for (const [index, name] of names.entries())
       bounds.set(name, index === 0 && supported && !bounds.has(name) ? bound : 'unknown');
   }
   return (node, type) => {

@@ -45,9 +45,10 @@ import {
   captureGenericResult,
   type GenericResults,
 } from './generic-results.js';
-import { recordGuardDeclaration, type ReceiverGuards } from './receiver-guards.js';
+import { positionOf, recordGuardDeclaration, type ReceiverGuards } from './receiver-guards.js';
 import {
   importTypePath,
+  recordObjectConstraint,
   recordParameterProjection,
   recordProjection,
   type TypeProjections,
@@ -104,6 +105,7 @@ import {
   arrayBindings,
   captureDestructuredParamNames,
   captureIndexedBinding,
+  guardedAccess,
   recordParamAccessGuards,
   synthesizeTsDestructuredParamBindings,
 } from './param-destructuring.js';
@@ -1620,6 +1622,7 @@ export function emitTsScopeCaptures(
       grouped[tag] = tsJsScopeCapture(tag, c.node);
       groupedNodes[tag] = c.node;
     }
+    const memberAccess = groupedNodes['@reference.read.member'];
     if (
       Object.keys(grouped).length === 0 ||
       // A projected decorator expression has no actual outer call.
@@ -1631,6 +1634,8 @@ export function emitTsScopeCaptures(
     )
       continue;
     indexSignatures = recordIndexSignature(groupedNodes, indexSignatures);
+    const literal = groupedNodes['@scope.object'];
+    if (literal?.type === 'object_type') projections = recordObjectConstraint(literal, projections);
     const alias = groupedNodes['@declaration.type_alias'];
     const shape = groupedNodes['@declaration.interface'] ?? groupedNodes['@declaration.class'];
     const type = groupedNodes['@type.projection'] ?? groupedNodes['@type-binding.type'];
@@ -1660,7 +1665,9 @@ export function emitTsScopeCaptures(
       if (type.type !== 'generic_type')
         grouped['@type.projection'] ??= syntheticCapture('@type.projection', type, '');
     }
-    const property = groupedNodes['@declaration.property'];
+    const property =
+      groupedNodes['@declaration.property'] ??
+      (groupedNodes['@type.optional-member'] ? annotation : undefined);
     if (property?.type === 'property_signature') {
       const value = property.childForFieldName('type')?.firstNamedChild;
       if (
@@ -1686,6 +1693,12 @@ export function emitTsScopeCaptures(
         groupedNodes['@declaration.function'],
         grouped['@declaration.function'].range,
       );
+    const guard =
+      memberAccess && groupedNodes['@reference.call.member'] && guardedAccess(memberAccess);
+    if (guard) {
+      receiverGuards.optionalAccess ??= {};
+      receiverGuards.optionalAccess[positionOf(groupedNodes['@reference.name'])] = guard;
+    }
     recordGuardDeclaration(receiverGuards, groupedNodes);
     const enumeration = groupedNodes['@declaration.enum'];
     if (enumeration) {

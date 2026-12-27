@@ -207,12 +207,32 @@ function specializationBounds(call: Parser.SyntaxNode, args: Parser.SyntaxNode) 
     return { head: operand, call };
 }
 
-function genericCallBounds(args: Parser.SyntaxNode, runtime?: ReadonlySet<number>) {
+// A unary sign after ">" rules out type arguments. In f(g < A, B > +x)
+// the comma separates two runtime arguments even when the grammar accepts g<A, B>.
+function signedComparison(call: Parser.SyntaxNode, args: Parser.SyntaxNode) {
+  const binary = call.parent;
+  if (binary?.type !== 'binary_expression' || binary.childForFieldName('left')?.id !== call.id)
+    return false;
+  const op = binary.childForFieldName('operator')?.type;
+  return (op === '+' || op === '-') && args.children.some((node) => node.type === ',');
+}
+
+function genericCallBounds(
+  args: Parser.SyntaxNode,
+  changes: CallChange[],
+  runtime?: ReadonlySet<number>,
+) {
   if (args.type === '>') return comparisonCallee(args);
   if (args.type === 'non_null_expression') return nonNullBounds(args);
   if (args.type !== 'type_arguments' || runtime?.has(args.startIndex)) return;
   const call = args.parent;
-  if (call?.type === 'instantiation_expression') return specializationBounds(call, args);
+  if (call?.type === 'instantiation_expression') {
+    if (!args.hasError && signedComparison(call, args)) {
+      groupComparison(call, args, changes);
+      return;
+    }
+    return specializationBounds(call, args);
+  }
   if (call?.type !== 'call_expression' || call.childForFieldName('arguments')?.type !== 'arguments')
     return;
   const callee = call.childForFieldName('function');
@@ -566,6 +586,15 @@ function comparisonBoundary(args: Parser.SyntaxNode) {
   }
 }
 
+function groupComparison(owner: Parser.SyntaxNode, args: Parser.SyntaxNode, changes: CallChange[]) {
+  const end = comparisonBoundary(args)?.endIndex;
+  if (end === undefined) return false;
+  const start = owner.startIndex;
+  const expected = { start, end, kind: 'binary_expression', chainEnd: end };
+  changes.push({ at: start, end: start, token: '(', expected }, { at: end, end, token: ')' });
+  return true;
+}
+
 // In typeof f<T[k] && B>> the two closing tokens form a right shift.
 function logicalTypeQuery(owner: Parser.SyntaxNode | null | undefined) {
   if (owner?.type !== 'instantiation_expression' || owner.parent?.type !== 'type_query') return;
@@ -606,11 +635,7 @@ function logicalComparison(nodes: Parser.SyntaxNode[], changes: CallChange[]) {
     )
       continue;
     through = args.endIndex;
-    const end = comparisonBoundary(args)?.endIndex;
-    if (end === undefined) continue;
-    const start = owner.startIndex;
-    const expected = { start, end, kind: 'binary_expression', chainEnd: end };
-    changes.push({ at: start, end: start, token: '(', expected }, { at: end, end, token: ')' });
+    if (!groupComparison(owner, args, changes)) continue;
     runtime ??= new Set();
     runtime.add(args.startIndex);
   }
@@ -648,7 +673,7 @@ function postfixCandidates(
 
 export function genericCallChanges(root: Parser.SyntaxNode, source: string): CallChange[] {
   const changes: CallChange[] = [];
-  const generic = source.includes('<') && />\s*(?:[(/`),;\]}]|\?\.|$)/u.test(source);
+  const generic = source.includes('<') && />\s*(?:[(/`),;\]}+-]|\?\.|$)/u.test(source);
   const assertion = source.includes('!') && /[^\s(=:{[,?+|&<>!-][ \t]*!(?!=)/u.test(source);
   if ((!generic && !assertion) || jsCachedTreeMatchesGrammar(root.tree)) return changes;
   const tags = generic && source.includes('`') && />\s*[`/]/u.test(source);
@@ -661,7 +686,7 @@ export function genericCallChanges(root: Parser.SyntaxNode, source: string): Cal
   const { nodes, runtime } = postfixCandidates(root, generic ? source : '', kinds, changes);
   if (tags || functions) taggedCallBounds(nodes, source, changes, runtime);
   for (const args of nodes) {
-    const bounds = genericCallBounds(args, runtime);
+    const bounds = genericCallBounds(args, changes, runtime);
     if (bounds) addPostfixChange(changes, bounds.head, bounds.call, args);
   }
   return changes;

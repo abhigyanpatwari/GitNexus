@@ -4,7 +4,7 @@ import {
   syntheticCapture,
   type SyntaxNode,
 } from '../../utils/ast-helpers.js';
-import { canonicalTypeScriptName } from './identifiers.js';
+import { canonicalTypeScriptName, unwrapLiteral } from './identifiers.js';
 
 const referenceWrappers = new Set([
   'parenthesized_expression',
@@ -15,6 +15,12 @@ const referenceWrappers = new Set([
   'instantiation_expression',
 ]);
 
+export const callableKinds: ReadonlySet<string> = new Set([
+  'arrow_function',
+  'function_expression',
+  'generator_function',
+]);
+
 const nonStringEvalArguments = new Set([
   'number',
   'true',
@@ -23,9 +29,7 @@ const nonStringEvalArguments = new Set([
   'regex',
   'array',
   'object',
-  'arrow_function',
-  'function_expression',
-  'generator_function',
+  ...callableKinds,
   'class',
   'new_expression',
 ]);
@@ -195,16 +199,21 @@ export function returnAfterConst(body: SyntaxNode | null) {
     return { local: canonicalTypeScriptName(name.text), initializer, returned };
 }
 
+/** A single return or a concise arrow body, ignoring grouping parentheses. */
+export function directReturnValue(fn: SyntaxNode) {
+  const body = fn.childForFieldName('body');
+  const returned =
+    fn.type === 'arrow_function' && body?.type !== 'statement_block'
+      ? body
+      : singleReturnExpression(fn);
+  return returned && unwrapLiteral(returned);
+}
+
 /** A synchronous factory whose only statement returns a literal function. */
 export function directFactoryReturn(factory: SyntaxNode): SyntaxNode | undefined {
   if (factory.children.some((token) => token.type === 'async')) return;
-  const body = factory.childForFieldName('body');
-  const returned =
-    factory.type === 'arrow_function' && body?.type !== 'statement_block'
-      ? body
-      : singleReturnExpression(factory);
-  if (returned?.type === 'arrow_function' || returned?.type === 'function_expression')
-    return returned;
+  const value = directReturnValue(factory);
+  if (value && callableKinds.has(value.type)) return value;
 }
 
 /** A direct return supplies the identity of the value exported by a local factory call. */

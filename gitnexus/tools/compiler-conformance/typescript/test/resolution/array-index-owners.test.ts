@@ -1,0 +1,481 @@
+import assert from 'node:assert/strict';
+import { it } from 'node:test';
+import { locatedCalls } from '../../../native/graph.mjs';
+import { assertCachedCalls } from '../../../support/cached-calls.js';
+import type { PipelineResult } from '../../../support/fixtures.js';
+import { comparePublishedCalls } from '../../check.mjs';
+import { emitTsScopeCaptures } from '../../../../../dist/core/ingestion/languages/typescript/captures.js';
+import { decodeReceiverChain } from '../../../../../dist/core/ingestion/utils/receiver-chain-codec.js';
+import { compilerReport } from '../../compiler-report.mjs';
+
+// Every target here has a single method declaration. Check its exact span
+// together with the compiler's caller before checking the same graph on replay.
+function verifyArrayCalls({ graph, repoPath }: PipelineResult) {
+  const { CALLS, publishedCalls } = compilerReport(repoPath);
+  assert.equal(CALLS.sites.length, publishedCalls.length);
+  comparePublishedCalls(
+    CALLS.sites.map((site, i) => ({ ...site, caller: publishedCalls[i].caller })),
+    locatedCalls(graph),
+    [],
+  );
+  return CALLS.sites.map(({ target }) => target);
+}
+
+it('respects the inner tuple alias when mutable and readonly arrays override different slots', async () => {
+  await assertCachedCalls(
+    {
+      'slots.ts': `export class Entry { save() {} }
+declare global {
+  interface Array<T> { 42: any }
+  interface ReadonlyArray<T> { 3: any }
+}
+type Inner = readonly [...Entry[]];
+type Outer = [Inner];
+type Mutable = [...Entry[]];
+type Inside = [readonly [...Entry[]]];
+type Outside = readonly [[...Entry[]]];
+interface Table { [n: number]: readonly [...Entry[]] }
+export function nested(xs: [Inner]) { xs[0][42].save() }
+export function hidden(xs: [Inner]) { xs[0][3].save() }
+export function named(xs: Outer) { xs[0][42].save() }
+export function namedHidden(xs: Outer) { xs[0][3].save() }
+export function mutable(xs: readonly [Mutable]) { xs[0][3].save() }
+export function blocked(xs: readonly [Mutable]) { xs[0][42].save() }
+export function inline(xs: Inside) { xs[0][42].save() }
+export function inlineHidden(xs: Inside) { xs[0][3].save() }
+export function outside(xs: Outside) { xs[0][3].save() }
+export function outsideHidden(xs: Outside) { xs[0][42].save() }
+export function indexed(xs: Table) { xs[0][42].save() }
+export function indexedHidden(xs: Table) { xs[0][3].save() }
+export function ordinary(xs: [Inner]) { xs[0][7].save() }
+type Tail<T> = readonly [...T[]];
+export function stored(xs: [Inner]) { const item=xs[0][42]; item.save() }
+export function storedHidden(xs: [Inner]) { const item=xs[0][3]; item.save() }
+export function storedGeneric(xs: Tail<Entry>) { const item=xs[42]; item.save() }
+export function genericHidden(xs: Tail<Entry>) { const item=xs[3]; item.save() }
+export function destructured([,,,item]: Mutable) { item.save() }
+export function destructuredHidden([,,,item]: Inner) { item.save() }`,
+    },
+    [
+      'nested',
+      'named',
+      'mutable',
+      'inline',
+      'outside',
+      'indexed',
+      'ordinary',
+      'stored',
+      'storedGeneric',
+      'destructured',
+    ].map((name) => 'Function:slots.ts:' + name + ' -> Method:slots.ts:Entry.save#0'),
+    (result) => {
+      if (result.usedWorkerPool)
+        assert.deepEqual(verifyArrayCalls(result), Array(10).fill('slots.ts#1:21'));
+    },
+  );
+});
+
+it('uses the declaring scope of a closed alias when a local type shadows Array', async () => {
+  await assertCachedCalls(
+    {
+      'api.ts': `export class Entry { save() {} }
+declare global {
+  interface Array<T> { 0: any }
+  interface ReadonlyArray<T> { 1: any }
+}`,
+      'lists.ts': `import { Entry } from './api';
+class Other { save() {} }
+class Array<T> { [n: number]: Other }
+interface ReadonlyArray<T> { [n: number]: T }
+export type Fixed = Array<Entry>;
+export type Selected = ReadonlyArray<Entry>;
+export type Forward<T> = Array<T>;
+export type Native = Entry[];
+export type NativeRead = readonly Entry[];`,
+      'app.ts': `import { Fixed, Selected, Forward, Native, NativeRead } from './lists';
+class Entry { save() {} }
+class Other { save() {} }
+export function fixed(xs: Fixed) { xs[0].save() }
+export function selected(xs: Selected) { xs[1].save() }
+export function forwarded(xs: Forward<Entry>) { xs[1].save() }
+export function stored(xs: Fixed) { const row = xs[1]; row.save() }
+export function saved(xs: Selected) { const row = xs[1]; row.save() }
+export function native(xs: Native) { xs[1].save() }
+export function nativeRead(xs: NativeRead) { xs[0].save() }
+export function blocked(xs: Native) { xs[0].save() }
+export function hidden(xs: NativeRead) { xs[1].save() }`,
+      'masked.ts': `import { Entry } from './api';
+class Array<T> { [n: number]: any }
+class ReadonlyArray<T> { 1!: any; [n: number]: T }
+type Opaque = Array<Entry>;
+type Explicit = ReadonlyArray<Entry>;
+export function unknown(xs: Opaque) { xs[1].save() }
+export function masked(xs: Explicit) { xs[1].save() }
+export function visible(xs: Explicit) { xs[0].save() }`,
+    },
+    [
+      ...['fixed', 'forwarded', 'stored'].map(
+        (name) => 'Function:app.ts:' + name + ' -> Method:lists.ts:Other.save#0',
+      ),
+      ...['selected', 'saved', 'native', 'nativeRead'].map(
+        (name) => 'Function:app.ts:' + name + ' -> Method:api.ts:Entry.save#0',
+      ),
+      'Function:masked.ts:visible -> Method:api.ts:Entry.save#0',
+    ],
+    (result) => {
+      if (result.usedWorkerPool) assert.equal(verifyArrayCalls(result).length, 8);
+    },
+  );
+});
+
+it('retains guarded optional tuple elements at their qualified declarations', async () => {
+  const models = `export class Row<T> { save() {} }
+export class Plain { save() {} }
+export namespace inner { export class Row<T> { save() {} } }`;
+  const pair = `import * as models from './models';
+export type Pair = [models.Row<boolean>, models.Row<number>?, models.Plain?, models.inner.Row<boolean>?];
+export class Row<T> { save() {} }`;
+  await assertCachedCalls(
+    {
+      'models.ts': models,
+      'pair.ts': pair,
+      'app.ts': `import { Pair } from './pair';
+namespace models { export class Row<T> { save() {} } }
+export class Row { save() {} }
+export function optional(xs: Pair) { const row = xs[1]; row?.save() }
+export function guarded(xs: Pair) { const row = xs[1]; if (row) row.save() }
+export function asserted(xs: Pair) { const row = xs[1]; row!.save() }
+export function plain(xs: Pair) { const row = xs[2]; row?.save() }
+export function nested(xs: Pair) { const row = xs[3]; row?.save() }
+export function destructured(xs: Pair) { const [, row] = xs; row?.save() }
+export function param([, row]: Pair) { row?.save() }`,
+    },
+    [
+      ...['optional', 'guarded', 'asserted', 'destructured', 'param'].map(
+        (name) => 'Function:app.ts:' + name + ' -> Method:models.ts:Row.save#0',
+      ),
+      'Function:app.ts:plain -> Method:models.ts:Plain.save#0',
+      'Function:app.ts:nested -> Method:models.ts:inner.Row.save#0',
+    ],
+    (result) => {
+      if (result.usedWorkerPool) assert.equal(verifyArrayCalls(result).length, 7);
+    },
+  );
+  await assertCachedCalls(
+    {
+      'models.ts': models,
+      'pair.ts': pair,
+      'app.ts': `import { Pair } from './pair';
+class Row { save() {} }
+export function unsafe(xs: Pair) { const row = xs[1]; row.save() }
+export function plain(xs: Pair) { const row = xs[2]; row.save() }
+export function nested(xs: Pair) { const row = xs[3]; row.save() }
+export function method(xs: Pair) { const row = xs[1]; row.save?.() }
+export function param([,row]: Pair) { row.save() }`,
+    },
+    [],
+  );
+});
+
+it('looks up a qualified Array element in the class declaration scope', async () => {
+  await assertCachedCalls(
+    {
+      'api.ts': `export class Entry { save() {} }
+export class First extends Entry { save() {} }`,
+      'rows.ts': `import * as models from './api';
+export class Rows extends Array<models.Entry> {}
+export class Narrow extends Array<(models . Entry)> { 0!: models.First }
+export class Opaque extends Array<models.Entry> { 0!: any }`,
+      'app.ts': `import { Rows, Narrow, Opaque } from './rows';
+namespace models { export class Entry { save() {} } }
+export function read(xs: Rows) { xs[0].save() }
+export function narrow(xs: Narrow) { xs[0].save() }
+export function rest(xs: Narrow) { xs[1].save() }
+export function hidden(xs: Opaque) { xs[0].save() }
+export function stored(xs: Narrow) { const item=xs[0]; item.save() }
+export function storedHidden(xs: Opaque) { const item=xs[0]; item.save() }
+export function destructured([item]: Narrow) { item.save() }
+export function destructuredHidden([item]: Opaque) { item.save() }`,
+      'shadow.ts': `import * as models from './api';
+class Array<T> { [index: number]: any }
+class Local extends Array<models.Entry> {}
+export function shadow(xs: Local) { xs[0].save() }`,
+    },
+    [
+      'Function:app.ts:read -> Method:api.ts:Entry.save#0',
+      'Function:app.ts:narrow -> Method:api.ts:First.save#0',
+      'Function:app.ts:rest -> Method:api.ts:Entry.save#0',
+      'Function:app.ts:stored -> Method:api.ts:First.save#0',
+      'Function:app.ts:destructured -> Method:api.ts:First.save#0',
+    ],
+    (result) => {
+      if (result.usedWorkerPool)
+        assert.deepEqual(verifyArrayCalls(result), [
+          'api.ts#1:21',
+          'api.ts#2:35',
+          'api.ts#1:21',
+          'api.ts#2:35',
+          'api.ts#2:35',
+        ]);
+    },
+  );
+});
+
+it('retains immutable signed subscript keys beside ordinary calls and returns', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `export class Entry { save() {} }
+class First { save() {} }
+type Pair = [Entry, First];
+const zero = -0, one = +1;
+export function pair(xs: Pair) { xs[zero].save(); xs[one].save() }
+export function alias(xs: Pair) { const one = 0; xs[zero].save(); xs[one].save() }
+export function shadow(xs: Pair, zero: 1) { xs[zero].save(); xs[one].save() }
+export function returned(xs: Pair) { xs[one].save(); return xs[zero].save() }
+export function dynamic(xs: any) { xs[zero].save(); xs[one].save() }`,
+    },
+    [
+      'Function:app.ts:pair -> Method:app.ts:Entry.save#0',
+      'Function:app.ts:pair -> Method:app.ts:First.save#0',
+      'Function:app.ts:alias -> Method:app.ts:Entry.save#0',
+      'Function:app.ts:alias -> Method:app.ts:Entry.save#0',
+      'Function:app.ts:shadow -> Method:app.ts:First.save#0',
+      'Function:app.ts:shadow -> Method:app.ts:First.save#0',
+      'Function:app.ts:returned -> Method:app.ts:First.save#0',
+      'Function:app.ts:returned -> Method:app.ts:Entry.save#0',
+    ],
+    (result) => {
+      if (result.usedWorkerPool)
+        assert.deepEqual(verifyArrayCalls(result), [
+          'app.ts#1:21',
+          'app.ts#2:14',
+          'app.ts#1:21',
+          'app.ts#1:21',
+          'app.ts#2:14',
+          'app.ts#2:14',
+          'app.ts#2:14',
+          'app.ts#1:21',
+        ]);
+    },
+  );
+});
+
+it('withholds module key evidence across writes, declarations and direct eval', () => {
+  for (const statement of [
+    'eval("var zero = 1")',
+    'read(zero = 1)',
+    'zero++',
+    'const { zero } = source',
+    'if (flag) { var zero = 1 }',
+  ]) {
+    const source = `const zero = -0; function read(xs: Pair) { ${statement}; xs[zero].save() }`;
+    const captures = emitTsScopeCaptures(source, 'app.ts');
+    const call = captures.find((match) => match['@reference.call.member']);
+    const step = decodeReceiverChain(call?.['@reference.receiver-chain']?.text)?.steps[0];
+    assert.ok(step?.kind === 'index', statement);
+    assert.equal(step.operand, undefined, statement);
+  }
+});
+
+it('retains the applied owner of qualified generic Array elements', async () => {
+  await assertCachedCalls(
+    {
+      'models.ts': `export class Row<T> { save() {} }
+export namespace domain { export class Row<T> { save() {} } }
+export class List<T> { save() {} }`,
+      'rows.ts': `import * as models from './models';
+export class Direct extends Array<models.Row<number>> {}
+export class Nested extends Array<(models /* namespace */ . domain.Row<boolean>)> {}
+export class Generic<T> extends Array<models.Row<T>> {}
+export class Override extends Array<models.Row<boolean>> { 0!: any }
+export class Plain<T> { save() {} }
+export class Native extends Array<Plain<unknown>> {}
+class List<T> { save() {} }
+export class Lists extends Array<models.List<number>> { 0!: models.Row<number> }`,
+      'app.ts': `import { Direct, Nested, Generic, Override, Native, Lists } from './rows';
+namespace models { export class Row<T> { save() {} } }
+export function direct(xs: Direct) { xs[1].save() }
+export function nested(xs: Nested) { xs[1].save() }
+export function generic(xs: Generic<string>) { xs[1].save() }
+export function masked(xs: Override) { xs[0].save() }
+export function known(xs: Override) { xs[1].save() }
+export function plain(xs: Native) { xs[1].save() }
+export function stored(xs: Nested) { const item=xs[1]; item.save() }
+export function storedHidden(xs: Override) { const item=xs[0]; item.save() }
+export function storedKnown(xs: Lists) { const item=xs[0]; item.save() }
+export function storedList(xs: Lists) { const item=xs[1]; item.save() }`,
+      'shadow.ts': `import * as models from './models';
+class Array<T> { [n: number]: any }
+class Local extends Array<models.Row<string>> {}
+export function shadow(xs: Local) { xs[0].save() }`,
+    },
+    [
+      'Function:app.ts:direct -> Method:models.ts:Row.save#0',
+      'Function:app.ts:nested -> Method:models.ts:domain.Row.save#0',
+      'Function:app.ts:generic -> Method:models.ts:Row.save#0',
+      'Function:app.ts:known -> Method:models.ts:Row.save#0',
+      'Function:app.ts:plain -> Method:rows.ts:Plain.save#0',
+      'Function:app.ts:stored -> Method:models.ts:domain.Row.save#0',
+      'Function:app.ts:storedKnown -> Method:models.ts:Row.save#0',
+      'Function:app.ts:storedList -> Method:models.ts:List.save#0',
+    ],
+    (result) => {
+      if (result.usedWorkerPool)
+        assert.deepEqual(verifyArrayCalls(result), [
+          'models.ts#1:22',
+          'models.ts#2:48',
+          'models.ts#1:22',
+          'models.ts#1:22',
+          'rows.ts#6:24',
+          'models.ts#2:48',
+          'models.ts#1:22',
+          'models.ts#3:23',
+        ]);
+    },
+  );
+});
+
+it('checks the exact global Array or ReadonlyArray position for direct, saved and destructured elements', async () => {
+  await assertCachedCalls(
+    {
+      'slots.ts': `export class Entry { save() {} }
+declare global {
+  interface Array<T> { 0: any; 2: T }
+  interface ReadonlyArray<T> { 1: any }
+}
+type Mutable = Entry[];
+type Frozen = readonly Entry[];
+type Named = Array<Entry>;
+type Forward<T> = ReadonlyArray<T>;
+class Rows extends Array<Entry> { 1!: Entry }
+class Redeclared extends Array<Entry> { 0!: Entry }
+const zero = -0;
+const one = +1;
+export function direct(xs: Entry[]) { xs[-0].save(); xs[+1].save() }
+export function read(xs: readonly Entry[]) { xs['0'].save(); xs['1'].save() }
+export function mutable(xs: Mutable) { xs[zero].save(); xs[one].save() }
+export function frozen(xs: Frozen) { xs[zero].save(); xs[one].save() }
+export function named(xs: Named) { xs[0].save(); xs[1].save() }
+export function forward(xs: Forward<Entry>) { xs[0].save(); xs[1].save() }
+export function list(xs: Array<Entry>) { xs[0].save(); xs[1].save() }
+export function readonlyList(xs: ReadonlyArray<Entry>) { xs[0].save(); xs[1].save() }
+export function stored(xs: Mutable) { const a=xs[0], b=xs[1]; a.save(); b.save() }
+export function storedRead(xs: ReadonlyArray<Entry>) { const a=xs[0], b=xs[1]; a.save(); b.save() }
+export function destructured([a,b]: Entry[]) { a.save(); b.save() }
+export function spread([a,b]: readonly [...Entry[]]) { a.save(); b.save() }
+export function subclass(xs: Rows) { xs[0].save(); xs[2].save() }
+export function declared(xs: Redeclared) { xs[0].save() }`,
+      'more.d.ts': `export {};
+declare global {
+ interface Array<T> { helper(): void }
+ interface ReadonlyArray<T> { 2: T }
+}`,
+      'local.ts': `import { Entry } from './slots';
+class Other { save() {} }
+class Array<T> { [n:number]: Other }
+interface ReadonlyArray<T> { [n:number]: Other }
+export function local(xs:Array<Entry>) { xs[0].save() }
+export function localRead(xs:ReadonlyArray<Entry>) { xs[1].save() }
+export function shorthand(xs:Entry[]) { xs[0].save(); xs[1].save() }`,
+    },
+    [
+      ...[
+        'direct',
+        'read',
+        'mutable',
+        'frozen',
+        'named',
+        'forward',
+        'list',
+        'readonlyList',
+        'stored',
+        'storedRead',
+        'destructured',
+        'spread',
+        'subclass',
+        'declared',
+      ].map((name) => 'Function:slots.ts:' + name + ' -> Method:slots.ts:Entry.save#0'),
+      'Function:local.ts:local -> Method:local.ts:Other.save#0',
+      'Function:local.ts:localRead -> Method:local.ts:Other.save#0',
+      'Function:local.ts:shorthand -> Method:slots.ts:Entry.save#0',
+    ],
+    (result) => {
+      if (result.usedWorkerPool)
+        assert.deepEqual(verifyArrayCalls(result), [
+          ...Array(14).fill('slots.ts#1:21'),
+          'local.ts#2:14',
+          'local.ts#2:14',
+          'slots.ts#1:21',
+        ]);
+    },
+  );
+});
+
+it('distinguishes a readonly modifier from an identifier prefix through nested array results', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `export class readonlyEntry { save() {} }
+export class Entry { save() {} }
+declare global {
+  interface Array<T> { 0: any }
+  interface ReadonlyArray<T> { 1: any }
+}
+type Outer<T> = [readonly T[]];
+type Group = readonly[...Entry[]];
+interface Table { [key:number]:readonly Entry[] }
+export function ordinary(xs: readonlyEntry[]) { xs[-0].save(); xs[1].save() }
+export function local(xs: readonlyEntry[]) { const a=xs[0], b=xs[1]; a.save(); b.save() }
+export function spaced(xs: readonly   Entry[]) { xs[-0].save(); xs[1].save() }
+export function commented(xs: readonly /* comment */ Entry[]) { xs[-0].save(); xs[1].save() }
+export function applied(xs: ReadonlyArray /* comment */ <Entry>) {
+  const a=xs[0], b=xs[1]; a.save(); b.save()
+}
+export function nested(xs: Outer<Entry>) { xs[0][0].save(); xs[0][1].save() }
+export function saved(xs: Outer<Entry>) { const a=xs[0][0], b=xs[0][1]; a.save(); b.save() }
+export function indexed(xs: Table) { xs[0][0].save(); xs[0][1].save() }
+export function compact(xs: Group) { xs[0].save(); xs[1].save() }`,
+    },
+    [
+      'Function:app.ts:ordinary -> Method:app.ts:readonlyEntry.save#0',
+      'Function:app.ts:local -> Method:app.ts:readonlyEntry.save#0',
+      ...['spaced', 'commented', 'applied', 'nested', 'saved', 'indexed', 'compact'].map(
+        (name) => 'Function:app.ts:' + name + ' -> Method:app.ts:Entry.save#0',
+      ),
+    ],
+    (result) => {
+      if (result.usedWorkerPool)
+        assert.deepEqual(verifyArrayCalls(result), [
+          'app.ts#1:29',
+          'app.ts#1:29',
+          ...Array(7).fill('app.ts#2:21'),
+        ]);
+    },
+  );
+});
+
+it('checks exact numeric property keys beyond the array index range', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `export class Entry { save() {} }
+declare global { interface Array<T> { '-1': any; '2.5': any; 4294967295: any } }
+type Alias = Entry[];
+export function ordinary(xs: Entry[]) {
+  xs[-1].save(); xs[2.5].save(); xs[4294967295].save(); xs[42].save()
+}
+export function named(xs: Array<Entry>) {
+  xs[-1].save(); xs[2.5].save(); xs[4294967295].save(); xs[42].save()
+}
+export function alias(xs: Alias) {
+  xs['-1'].save(); xs['2.5'].save(); xs['4294967295'].save(); xs[42].save()
+}
+export function independent(xs: readonly Entry[]) { xs[-1].save() }`,
+    },
+    ['ordinary', 'named', 'alias', 'independent'].map(
+      (name) => 'Function:app.ts:' + name + ' -> Method:app.ts:Entry.save#0',
+    ),
+    (result) => {
+      if (result.usedWorkerPool)
+        assert.deepEqual(verifyArrayCalls(result), Array(4).fill('app.ts#1:21'));
+    },
+  );
+});

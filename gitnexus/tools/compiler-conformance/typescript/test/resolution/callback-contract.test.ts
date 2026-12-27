@@ -3,11 +3,27 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import {
+  isCallExpression,
+  isFunctionLikeDeclaration,
+  isIdentifier,
+  SyntaxKind,
+} from 'typescript/ast';
+import { SymbolFlags } from 'typescript/sync';
+import { declarationScope } from '../../../../../dist/core/ingestion/languages/typescript/module-kind.js';
+import { sourceRangeKey } from '../../../../../dist/core/ingestion/utils/ast-helpers.js';
 import type { PublishedFreeCallSite } from '../../../../../dist/core/ingestion/scope-resolution/passes/free-call-fallback.js';
 import { loadParseCache, saveParseCache } from '../../../../../dist/storage/parse-cache.js';
 import { runtimeParseIdentity } from '../../../bundled-worker.mjs';
 import { relationshipSite } from '../../../compare.mjs';
-import { compilerReport } from '../../compiler-report.mjs';
+import { compilerReport, sourceRange } from '../../compiler-report.mjs';
+import diagnostics from '../../diagnostics.json' with { type: 'json' };
+import {
+  isConstVariable,
+  position,
+  relative,
+  startOfDeclaration,
+} from '../../../native/typescript.mjs';
 import { graphDeclaration } from '../../../gitnexus-report.mjs';
 import { locatedCalls, publishedFreeCalls } from '../../../native/graph.mjs';
 import { comparePublishedCalls } from '../../check.mjs';
@@ -113,6 +129,13 @@ function replaced() { const f = modified(Card); f() }
 function discarded() { const f = changed(Card); f() }
 function deferred() { const f = delayed(Card); f() }
 function spread(args) { const f = choose(...args,Card); f() }
+function grouped(first, second) { return ((/* identity */ second)); }
+const arrow = fn => (fn);
+function viaBlock() { const f = grouped(Other, Card); f(); }
+function viaArrow() { const f = arrow(Other); f(); }
+function through() { return (((cb) => ((cb)())))((() => Card())); }
+function branch(fn) { return (Math.random() ? fn : Other); }
+function dynamic() { const f = branch(Card); f(); }
 `,
       },
       [
@@ -128,6 +151,14 @@ function spread(args) { const f = choose(...args,Card); f() }
         fn + 'discarded -> ' + fn + 'changed',
         fn + 'deferred -> ' + fn + 'delayed',
         fn + 'spread -> ' + fn + 'choose',
+        fn + 'viaBlock -> ' + fn + 'grouped',
+        fn + 'viaBlock -> ' + fn + 'Card',
+        fn + 'viaArrow -> ' + fn + 'arrow',
+        fn + 'viaArrow -> ' + fn + 'Other',
+        fn + 'through -> ' + fn + 'through.fn@29:30',
+        fn + 'through.fn@29:30 -> ' + fn + 'through.fn@29:50',
+        fn + 'through.fn@29:50 -> ' + fn + 'Card',
+        fn + 'dynamic -> ' + fn + 'branch',
         fn + 'invoke -> ' + fn + 'Card',
         fn + 'invoke -> ' + fn + 'Other',
         fn + 'inner -> ' + fn + 'Other',
@@ -263,22 +294,122 @@ const callbackOwners: Record<string, Record<string, string>> = {
   },
 };
 
+type CallSpan = { file: string; start: string; end: string };
+
+function spanKey({ file, start, end }: CallSpan) {
+  return file + '@' + start + '-' + end;
+}
+
+// The checker selects a signature. Independently resolve the names behind
+// conditional arms and the shared binding of sibling callback bodies.
+function compilerCallbackEvidence(root: string, project: string) {
+  const targets = new Map<string, string[]>();
+  const names = new Map<string, string>();
+  const report = compilerReport(root, diagnostics['lang-resolution/' + project], false, {
+    onSourceFile(source, checker, context) {
+      function declaration(name) {
+        const symbol = checker.getSymbolAtLocation(name);
+        const original =
+          symbol?.flags === SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
+        return original?.valueDeclaration?.resolve(context);
+      }
+      function identity(node) {
+        const file = node.getSourceFile();
+        return relative(root, file) + '#' + position(file, startOfDeclaration(node));
+      }
+      function observe(call) {
+        const binding = declaration(call.expression);
+        if (!isConstVariable(binding)) return;
+        const init = binding.initializer;
+        const id = spanKey(sourceRange(root, call));
+        if (init?.kind === SyntaxKind.ConditionalExpression) {
+          const arms = [init.whenTrue, init.whenFalse];
+          if (arms.every(isIdentifier)) targets.set(id, arms.map(declaration).map(identity));
+          return;
+        }
+        if (
+          init?.kind !== SyntaxKind.CallExpression ||
+          init.arguments.length < 2 ||
+          !init.arguments.every(isFunctionLikeDeclaration)
+        )
+          return;
+        const name = sourceRange(root, binding.name);
+        for (const body of init.arguments) names.set(identity(body), name.start + '-' + name.end);
+        // One named wrapper owns the sibling bodies. Its invocation also
+        // reaches the implementation returned by the factory.
+        const result = checker.getResolvedSignature(call)?.declaration?.resolve(context);
+        assert.ok(result?.body, id);
+        targets.set(id, [identity(init.arguments[0]), identity(result)]);
+      }
+      function visit(node) {
+        if (isCallExpression(node) && isIdentifier(node.expression)) observe(node);
+        node.forEachChild(visit);
+      }
+      visit(source);
+    },
+  });
+  for (const property of report.CALLABLE_PROPERTIES.sites) {
+    const shorthand = report.FUNCTION_VALUES.sites.find(
+      (site) => site.file + '#' + site.start === property.target,
+    );
+    if (shorthand) targets.set(spanKey(property), [property.target, shorthand.target]);
+  }
+  return { calls: report.publishedCalls, targets, names };
+}
+
 function callbackLexicalSites(
   { parsedFiles, indexes }: Parameters<NonNullable<PipelineOptions['onScopeResolved']>>[0],
   owners: Map<string, string[]>,
+  lexical: Map<string, string[]>,
 ) {
   for (const file of parsedFiles) {
-    for (const site of file.referenceSites) {
-      if (site.kind !== 'call' || site.callForm !== 'free') continue;
+    const uses = declarationScope(file.captureSideChannel)?.returnedCallables?.calls;
+    file.referenceSites.forEach((site) => {
+      if (site.kind !== 'call') return;
       let scope = indexes.scopeTree.getScope(site.inScope);
       while (scope?.parent && scope.kind !== 'Function')
         scope = indexes.scopeTree.getScope(scope.parent);
-      if (scope?.kind !== 'Function') continue;
+      assert.ok(scope);
+      const caller =
+        scope.kind === 'Function'
+          ? file.filePath + '#' + scope.range.startLine + ':' + scope.range.startCol
+          : file.filePath;
+      // A factory and the invocation of its result start at the same token.
+      // Both spans must independently identify the lexical caller.
+      const call = sourceRangeKey(site.atRange);
+      const use = uses?.[call];
+      const spans = use && typeof use === 'object' ? [call, sourceRangeKey(use)] : [call];
+      for (const span of spans) {
+        const id = file.filePath + '@' + span;
+        lexical.set(id, [...(lexical.get(id) ?? []), caller]);
+      }
+      if (site.callForm !== 'free' || scope.kind !== 'Function') return;
       const key = file.filePath + '@' + site.atRange.startLine + ':' + site.atRange.startCol;
       const { startLine, startCol } = scope.range;
       owners.set(key, [...(owners.get(key) ?? []), startLine + ':' + startCol]);
-    }
+    });
   }
+}
+
+function verifyCallbackOwnership(
+  compiler: ReturnType<typeof compilerCallbackEvidence>,
+  lexical: Map<string, string[]>,
+  names: Map<string, string[]>,
+  sites: (CallSpan & { target: string })[],
+) {
+  assert.ok(compiler.calls.length);
+  for (const site of compiler.calls)
+    assert.deepEqual(lexical.get(spanKey(site)), [site.caller], spanKey(site));
+  for (const [id, name] of compiler.names) assert.deepEqual(names.get(id), [name], id);
+  const linked = new Map<string, string[]>();
+  for (const site of sites) {
+    const key = spanKey(site);
+    linked.set(key, [...(linked.get(key) ?? []), site.target]);
+  }
+  const multiple = [...linked].filter(([, list]) => list.length > 1);
+  assert.equal(multiple.length, compiler.targets.size);
+  for (const [key, targets] of multiple)
+    assert.deepEqual(targets.sort(), [...(compiler.targets.get(key) ?? [])].sort(), key);
 }
 
 function captureFunctionNames(names: Map<string, string[]>): PipelineOptions['onScopeResolved'] {
@@ -304,6 +435,7 @@ async function expectCallbackSites(
   named?: { name: string; anchors: string[] },
 ) {
   const root = path.join(FIXTURES, project);
+  const compiler = compilerCallbackEvidence(root, project);
   const storage = await mkdtemp(path.join(tmpdir(), 'gitnexus-callbacks-'));
   try {
     const identity = await runtimeParseIdentity();
@@ -313,13 +445,14 @@ async function expectCallbackSites(
       const free: PublishedFreeCallSite[] = [];
       const names = new Map<string, string[]>();
       const owners = new Map<string, string[]>();
-      const captureNames = named && captureFunctionNames(names);
+      const lexical = new Map<string, string[]>();
+      const captureNames = captureFunctionNames(names);
       const result = await runPipelineFromRepo(root, () => {}, {
         workerPoolSize: 1,
         parseCache,
         onScopeResolved(data) {
-          captureNames?.(data);
-          if (callbackOwners[project]) callbackLexicalSites(data, owners);
+          captureNames(data);
+          callbackLexicalSites(data, owners, lexical);
         },
         onFreeCallSite(site) {
           free.push(site);
@@ -361,6 +494,7 @@ async function expectCallbackSites(
         });
       }
       assert.equal(aggregate.size, 0);
+      verifyCallbackOwnership(compiler, lexical, names, sites);
       const calls = sites.map(({ file, caller, start, end, target }) => {
         assert.equal(file, caller.split('#')[0]);
         return `${caller} @${start}-${end} -> ${target}`;

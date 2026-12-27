@@ -62,6 +62,7 @@ import { representativeUnionOwner } from './union-receiver.js';
 import {
   bindImportTypeReferences,
   indexTypeProjections,
+  inaccessibleField,
   projectedChainOwner,
   validateProjectedElement,
   constrainedReceiverOwner,
@@ -229,7 +230,9 @@ const typescriptScopeResolver: ScopeResolver = {
     tsGuardedLiteralMember(...args),
   interfaceMembersAreTypeOnly: true,
   suppressReceiverLookup: (binding, context) =>
-    suppressDestructuredReceiver(binding, context) || suppressAwaitedReceiver(binding, context),
+    suppressDestructuredReceiver(binding, context) ||
+    suppressAwaitedReceiver(binding, context) ||
+    inaccessibleField(binding, context.site, context.scopes),
   resolveReceiverMember: (...args) =>
     nestedLiteralTargets.get(args[2])?.member ??
     resolveIndexedInvocation(...args) ??

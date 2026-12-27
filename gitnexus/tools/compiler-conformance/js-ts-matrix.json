@@ -208,6 +208,8 @@
           "cases": [
             "preserves the callee, type arguments and spans in binary expressions in calls.ts",
             "preserves the callee, type arguments and spans in binary expressions in calls.tsx",
+            "separates comparison arguments before unary signs in calls.ts",
+            "separates comparison arguments before unary signs in calls.tsx",
             "keeps JavaScript comparisons as comparisons",
             "keeps the arguments of nested constructors with their owners in calls.ts",
             "keeps the arguments of nested constructors with their owners in calls.tsx",
@@ -895,11 +897,32 @@
           ]
         },
         {
+          "test": "typescript/test/resolution/array-index-owners.test.ts",
+          "cases": [
+            "respects the inner tuple alias when mutable and readonly arrays override different slots",
+            "looks up a qualified Array element in the class declaration scope",
+            "retains immutable signed subscript keys beside ordinary calls and returns",
+            "withholds module key evidence across writes, declarations and direct eval",
+            "retains the applied owner of qualified generic Array elements",
+            "checks the exact global Array or ReadonlyArray position for direct, saved and destructured elements",
+            "distinguishes a readonly modifier from an identifier prefix through nested array results",
+            "checks exact numeric property keys beyond the array index range",
+            "uses the declaring scope of a closed alias when a local type shadows Array",
+            "retains guarded optional tuple elements at their qualified declarations"
+          ]
+        },
+        {
           "test": "typescript/test/resolution/tuple-bindings.test.ts",
           "cases": [
             "selects a static string index for widened keys and exact properties for literals",
             "selects a constrained receiver from its declaration and keeps value lookups separate",
             "keeps Vue runtime array keys and JSDoc element resolution separate",
+            "preserves guarded generic field declarations and field visibility on disk replay",
+            "checks the instance declaration when a static field has the same name",
+            "preserves the exact optional field narrowed by a direct nullish guard",
+            "rejects partial nullish tests, shadowed undefined and writes that invalidate field guards",
+            "withholds calls through optional and restricted fields without an access proof",
+            "keeps indexed object aliases with unsafe property reads unresolved",
             "prefers a nearer type declaration to an outer parameter with the same name",
             "distinguishes constrained array elements from named properties through key aliases",
             "keeps indexed and saved elements anchored to their original declarations on replay",
@@ -2091,6 +2114,18 @@
         "METHOD_IMPLEMENTS"
       ],
       "contract": "Select the nearest inherited static and instance declarations independently, including when the leaf has no methods. Implemented contracts must not compete with inherited class methods."
+    },
+    "compiler-conformance/typescript-indexed-field-guards": {
+      "reference": "object",
+      "checks": [
+        "CALLS",
+        "USES",
+        "IMPORTS",
+        "EXTENDS",
+        "TYPE_PARAMETER_USES",
+        "CLASS_TYPE_PARAMETERS"
+      ],
+      "contract": "Keep indexed fields anchored to the declaring module across aliases and generic substitutions. Check optional and restricted field reads against receiver guards, access scope and writes."
     },
     "compiler-conformance/typescript-indexed-owners": {
       "reference": "object",

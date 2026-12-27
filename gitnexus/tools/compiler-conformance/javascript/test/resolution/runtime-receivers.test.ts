@@ -5,6 +5,54 @@ import { comparePublishedCalls } from '../../../typescript/check.mjs';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 import { javascriptReport } from '../../compiler-report.mjs';
 
+it('stops a JSDoc template constraint before braces in the description', async () => {
+  const files = {
+    'app.js': `class T { save() {} }
+class Blue { save() {} }
+class follows { save() {} }
+/** @template {Blue} T description {example} follows
+ * @param {T} value
+ * @param {follows} other */
+export function described(value, other) { value.save(); other.save(); }
+/** @template {Blue} T see {@link Blue} after
+ * @param {T[]} values */
+export function linked(values) { values[0].save(); }
+/** @template {Blue} T
+ * Example {additional} words
+ * @param {T} value */
+export function multiline(value) { value.save(); }
+/** @param {T} value */
+export function ordinary(value) { value.save(); }
+/** @template {{ label: '}' }} T description {example} follows
+ * @param {T} value */
+export function structural(value) { value.save(); }
+/** @template {Blue} [T=Blue] example {other} follows
+ * @param {T} value */
+export function optional(value) { value.save(); }`,
+  };
+  await assertCachedCalls(
+    files,
+    [
+      'Function:app.js:described -> Method:app.js:Blue.save#0',
+      'Function:app.js:described -> Method:app.js:follows.save#0',
+      'Function:app.js:linked -> Method:app.js:Blue.save#0',
+      'Function:app.js:multiline -> Method:app.js:Blue.save#0',
+      'Function:app.js:ordinary -> Method:app.js:T.save#0',
+      'Function:app.js:optional -> Method:app.js:Blue.save#0',
+    ],
+    ({ repoPath, usedWorkerPool, graph }) => {
+      if (!usedWorkerPool) return;
+      const report = javascriptReport({
+        root: repoPath,
+        files: Object.keys(files),
+        names: new Set(['save']),
+      });
+      assert.deepEqual(report.diagnostics, ['app.js:19:42 TS2339']);
+      comparePublishedCalls(report.publishedCalls, locatedCalls(graph), []);
+    },
+  );
+});
+
 it('resolves JSDoc template constraints where they are declared on cold and cached calls', async () => {
   const files = {
     'models.js': `export class Blue { save() {} }

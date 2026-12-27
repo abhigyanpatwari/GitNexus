@@ -82,7 +82,12 @@ import {
   newExprConstructorName,
   typedParameterElements,
 } from './param-destructuring.js';
-import { factoryResultUse, returnAfterConst, singleReturnExpression } from './default-factory.js';
+import {
+  directReturnValue,
+  factoryResultUse,
+  returnAfterConst,
+  singleReturnExpression,
+} from './default-factory.js';
 import { conditionalFunctionBlock } from './unbound-callables.js';
 import { parseTypeParameterList } from '../../utils/type-parameters.js';
 import {
@@ -1510,8 +1515,9 @@ function shortCircuitPaths(
 function knownTruth(value: SyntaxNode, scope: LexicalScope, aliases?: GuardAliases) {
   if (value.type === 'undefined' && primitiveReference(value, scope, aliases) === 'undefined')
     return false;
+  // A literal null is falsy. An unknown expression must keep both paths.
   const test = literalCondition(value);
-  return test === null ? false : test;
+  if (test !== undefined) return Boolean(test);
 }
 
 type ArgumentSource = Pick<
@@ -3367,8 +3373,7 @@ function constFunctionBinding(value: SyntaxNode) {
 
 /** A signature can lie about a value. Require the body to return a plain parameter. */
 function forwardedParameter(fn: SyntaxNode) {
-  const body = fn.childForFieldName('body');
-  const result = body?.type === 'statement_block' ? singleReturnExpression(fn) : body;
+  const result = directReturnValue(fn);
   if (
     result?.type !== 'identifier' ||
     fn.hasError ||

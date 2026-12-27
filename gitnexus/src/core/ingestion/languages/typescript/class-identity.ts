@@ -9,8 +9,8 @@ import {
   type SyntaxNode,
 } from '../../utils/ast-helpers.js';
 import {
+  groupedCallableOwner,
   immediateArgumentInvocation,
-  immediateInvocation,
   pairKeyName,
 } from './unbound-callables.js';
 
@@ -76,7 +76,7 @@ export function synthesizeTsJsClassIdentity(
     !type &&
     candidate &&
     !nodes['@declaration.name'] &&
-    (nodes['@callable.argument'] || immediateInvocation(candidate))
+    (nodes['@callable.argument'] || groupedCallableOwner(candidate))
   )
     return markImmediateInvocation(candidate, captures, nodes);
   if (

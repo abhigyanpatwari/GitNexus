@@ -44,7 +44,10 @@ function unsafeDereference(
 ): boolean {
   if (guard === true) return false;
   const arms = new Set(spelling.split('|').map((arm) => arm.trim()));
-  return (guard !== 'null' && arms.has('null')) || (!defaulted && arms.has('undefined'));
+  return (
+    (guard !== 'null' && arms.has('null')) ||
+    (guard !== 'undefined' && !defaulted && arms.has('undefined'))
+  );
 }
 
 function unsafeProjection(
@@ -91,7 +94,7 @@ export const suppressDestructuredReceiver: Lookup = (binding, ctx) => {
   const facts = declarationScope(ctx.parsed.captureSideChannel);
   const range = ctx.site.atRange;
   const guard = facts?.safeParamAccesses?.[`${range.startLine}:${range.startCol}`];
-  if (optionalSlot) return guard !== true;
+  if (optionalSlot) return guard !== true && guard !== 'undefined';
   if (!binding.rawName.startsWith('__destruct_param_:')) {
     return unsafeDereference(binding.declaredSpelling ?? binding.rawName, false, guard);
   }

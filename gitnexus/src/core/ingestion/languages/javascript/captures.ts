@@ -87,6 +87,8 @@ import {
 } from '../typescript/identifiers.js';
 import {
   documentationNode,
+  extractBalancedBraces,
+  skipQuotedLiteral,
   jsDocArrayTypeCaptures,
   jsDocImportNames,
   jsDocTagText,
@@ -299,64 +301,12 @@ const JSDOC_PARAM_PATH_RE = new RegExp(
 );
 const RECORD_KEY_RE = new RegExp(String.raw`^(${JS_IDENT_PART})(\?)?\s*:`, 'u');
 
-function hasValidBraceCloseFollow(text: string, closeIdx: number): boolean {
-  let after = closeIdx + 1;
-  while (after < text.length && (text[after] === ' ' || text[after] === '\t')) after++;
-  return text[after] !== '}' && text[after] !== '{';
-}
-
-function scanQuotedLiteralEnd(text: string, openIdx: number): number | null {
-  const quote = text[openIdx];
-  let i = openIdx + 1;
-  while (i < text.length) {
-    if (text[i] === quote) return i;
-    // A backslash escapes the character after it.
-    i += text[i] === '\\' ? 2 : 1;
-  }
-  return null;
-}
-
-function isQuoteChar(ch: string): boolean {
-  return ch === '"' || ch === "'" || ch === '`';
-}
-
-/**
- * Scan balanced `{...}` braces starting at `openIdx`. Rejects unbalanced
- * delimiters or malformed extra closing braces (`{{ a: A }}} opts`) cleanly.
- */
-function extractBalancedBraces(
-  text: string,
-  openIdx: number,
-): { content: string; end: number } | null {
-  let depth = 0;
-  let i = openIdx;
-  while (i < text.length) {
-    const ch = text[i];
-    if (isQuoteChar(ch)) {
-      const endQuote = scanQuotedLiteralEnd(text, i);
-      if (endQuote === null) return null;
-      i = endQuote + 1;
-      continue;
-    }
-    if (ch === '{') depth++;
-    else if (ch === '}') depth--;
-    if (depth < 0 || (depth === 0 && !hasValidBraceCloseFollow(text, i))) return null;
-    if (depth === 0) {
-      return { content: text.slice(openIdx + 1, i).trim(), end: i + 1 };
-    }
-    i++;
-  }
-  return null;
-}
-
 /** `{Type} name` of one tag, or null when the tag has no balanced type or no name after it. */
 function parseTypedParamTag(
   body: string,
   afterTag: number,
 ): { param: JsDocParam; end: number } | null {
-  const brace = /^\s*\{/.exec(body.slice(afterTag));
-  if (brace === null) return null;
-  const extracted = extractBalancedBraces(body, afterTag + brace[0].length - 1);
+  const extracted = extractBalancedBraces(body, afterTag);
   if (extracted === null || extracted.content === '') return null;
 
   // A closing brace separates the name even without intervening whitespace.
@@ -446,14 +396,6 @@ function stepRecordDelimiters(ch: string, counts: DelimCounts): boolean {
     counts[closeKey] = Math.max(0, counts[closeKey] - 1);
   }
   return true;
-}
-
-/** The index after a quoted literal that opens at `i`; `i` itself when no literal
- * opens there; null when the literal never closes. */
-function skipQuotedLiteral(inner: string, i: number): number | null {
-  if (!isQuoteChar(inner[i])) return i;
-  const endQuote = scanQuotedLiteralEnd(inner, i);
-  return endQuote === null ? null : endQuote + 1;
 }
 
 /** One unquoted character of a record value: the index where the value ends, null

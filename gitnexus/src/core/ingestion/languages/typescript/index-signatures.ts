@@ -1,5 +1,6 @@
 import {
   soleBindingDefinition,
+  type BindingRef,
   type SourcePosition,
   type TypeRef,
   type MixedChainStep,
@@ -31,10 +32,12 @@ import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import {
   canonicalTypeScriptName,
   canonicalTypeSpelling,
+  qualifiedHeritageName,
   SIMPLE_IDENT_RE,
   hasParameterPropertyModifier,
   literalMethodName,
   unwrapLiteral,
+  unwrappedType,
   isArrayElementIndex,
   isValueIdentifier,
 } from './identifiers.js';
@@ -49,8 +52,14 @@ import { enumArgument } from './enum-arguments.js';
 import { resolveTsTarget } from './import-target.js';
 import { indexedInvocationFiles, registerIndexedInvocations } from './indexed-invocations.js';
 import { declarationScope } from './module-kind.js';
-import { tupleElement, tupleElements, writtenArrayElement } from './tuple-elements.js';
+import {
+  isReadonlySequence,
+  tupleElement,
+  tupleElements,
+  writtenArrayElement,
+} from './tuple-elements.js';
 import { isNamedType, tsAppliedName } from './interpret.js';
+import { withoutTypeComments } from '../../utils/type-parameters.js';
 
 const INDEX_SIGNATURE_BODIES = new Set(['interface_body', 'object_type', 'class_body']);
 const DECLARATION_WRAPPERS = new Set([
@@ -73,6 +82,7 @@ export interface IndexSignature {
   };
   tuple?: readonly string[];
   readonlyTuple?: true;
+  readonlyArray?: true;
   /** Array aliases expose their element under numeric keys. A named array can be shadowed. */
   array?: true | 'Array' | 'ReadonlyArray';
   key?: IndexKeyType;
@@ -125,7 +135,10 @@ function arrayAlias(value: SyntaxNode): IndexSignature | undefined {
   }
   if (value.type === 'array_type' || value.type === 'readonly_type') {
     const element = writtenArrayElement(canonicalTypeSpelling(value.text));
-    if (element) return { key: 'number', array: true, value: element };
+    if (element)
+      return value.type === 'readonly_type'
+        ? { key: 'number', array: true, readonlyArray: true, value: element }
+        : { key: 'number', array: true, value: element };
   }
 }
 
@@ -204,13 +217,25 @@ function memberName(node: SyntaxNode, name = node.childForFieldName('name')): st
   );
 }
 
+function indexedTypeName(node: SyntaxNode | null | undefined) {
+  const type = unwrappedType(node);
+  if (type?.type === 'type_identifier') return canonicalTypeScriptName(type.text);
+  if (type?.type === 'nested_type_identifier') return qualifiedHeritageName(type);
+}
+
 function resultSpelling(
   member: SyntaxNode,
   annotation = member.childForFieldName('type'),
 ): string | undefined {
   const value = annotation?.lastNamedChild;
-  if (value?.type === 'type_identifier' || value?.type === 'predefined_type')
-    return canonicalTypeScriptName(value.text);
+  if (value?.type === 'predefined_type') return canonicalTypeScriptName(value.text);
+  if (
+    value?.type === 'tuple_type' ||
+    value?.type === 'array_type' ||
+    value?.type === 'readonly_type'
+  )
+    return canonicalTypeSpelling(value.text);
+  return indexedResultType(value);
 }
 
 function recordNamedProperty(fact: IndexSignature, name: string, value?: IndexValue) {
@@ -286,8 +311,17 @@ export function propertyToken(name: string): string {
 // Confirm that binding when scope indexes are available.
 function arrayClassIndex(argumentsNode: SyntaxNode): string | undefined {
   const args = argumentsNode.namedChildren.filter((n) => !n.isExtra);
-  if (args.length === 1 && args[0].type === 'type_identifier')
-    return canonicalTypeScriptName(args[0].text);
+  if (args.length !== 1) return;
+  return indexedResultType(args[0]);
+}
+
+function indexedResultType(node: SyntaxNode | null | undefined) {
+  const element = unwrappedType(node);
+  if (element?.type !== 'generic_type') return indexedTypeName(element);
+  const name = indexedTypeName(element.childForFieldName('name'));
+  const application = element.childForFieldName('type_arguments');
+  if (name && application && !element.hasError)
+    return name + canonicalTypeSpelling(application.text);
 }
 
 // Retain the extends application. Only after imports and heritage have
@@ -748,7 +782,7 @@ export function declaredIndexResult(name: string, context: DeclarationContext, p
 }
 
 /** A named array alias may instead forward to a local class of that name.
- * Follow it only if the element parameter passes through unchanged. */
+ * A closed alias supplies its argument here, a forwarding alias at the use. */
 function signatureBase(signature: DeclaredSignature, indexes: ScopeResolutionIndexes) {
   const { array, scope, def } = signature;
   if (def.type === 'Class' && signature.base?.startsWith('Array<')) {
@@ -765,9 +799,10 @@ function signatureBase(signature: DeclaredSignature, indexes: ScopeResolutionInd
     purpose: 'type',
     position: def.declarationRange,
   });
-  if (claim.status === 'absent') return;
+  if (claim.status === 'absent' || globalArrayOwner(array, scope, indexes, claim.bindings)) return;
   const parameters = def.typeParameters;
-  return parameters?.length === 1 && parameters[0].name === signature.value ? array : null;
+  if (!parameters?.length) return array;
+  return parameters.length === 1 && parameters[0].name === signature.value ? array : null;
 }
 
 // A local Array can contribute inherited keys. Keep the class's own
@@ -979,15 +1014,25 @@ function inheritedClassIndex(
 
 // Only a specialization at this position can displace the repeated
 // element. The destination tuple determines the array interface.
-export function tupleArrayOverridden(index: number, immutable: boolean, context: Context) {
-  const { indexes } = context;
-  const module = moduleScopeIdOf(context.useSite.inScope, indexes);
+export function tupleArrayOverridden(index: number | string, immutable: boolean, context: Context) {
+  return overriddenArraySlot(index, immutable, context.useSite.inScope, context.indexes);
+}
+
+function overriddenArraySlot(
+  index: number | string,
+  immutable: boolean,
+  scope: ScopeId,
+  indexes: ScopeResolutionIndexes,
+) {
+  const module = moduleScopeIdOf(scope, indexes);
   if (!module) return true;
   const signatures = signaturesByTree.get(indexes.scopeTree);
   for (const def of globalArrayMembers(module, immutable ? 'ReadonlyArray' : 'Array', indexes)) {
     const base = signatures?.byId.get(def.nodeId) ?? signatures?.mergedArrays?.get(def.nodeId);
     if (!base || base.base) return true;
-    const property = base.namedProperties?.find(({ name }) => name === String(index));
+    const property = base.namedProperties?.find(({ name }) =>
+      typeof index === 'number' ? name === String(index) : propertyToken(name) === index,
+    );
     if (property && (!property.value || property.value !== def.typeParameters?.[0]?.name))
       return true;
   }
@@ -1021,6 +1066,22 @@ function arrayConstructorIndex(
   return selected ?? signature;
 }
 
+function augmentedArrayClass(
+  signature: DeclaredSignature,
+  token: string | undefined,
+  indexes: ScopeResolutionIndexes,
+  numeric: boolean,
+) {
+  const index = numeric && signature.array ? tupleIndex(token) : undefined;
+  if (
+    index !== undefined &&
+    (classProperty(signature, token, false) ||
+      !overriddenArraySlot(index, false, signature.scope, indexes))
+  )
+    return signature;
+  return explicitClassProperties(signature);
+}
+
 function classIndexAt(
   signature: DeclaredSignature | undefined,
   token: string | undefined,
@@ -1034,7 +1095,7 @@ function classIndexAt(
     if (staticSide && typeof base !== 'string')
       return arrayConstructorIndex(signature, token, indexes);
     if (base === undefined) return signature;
-    if (base === null) return explicitClassProperties(signature);
+    if (base === null) return augmentedArrayClass(signature, token, indexes, numeric);
     signature = withoutArrayIndex(signature);
   }
   const exact = token && /^[ph]:/u.test(token) ? token : undefined;
@@ -1087,6 +1148,31 @@ function instanceClassIndex(
   return classIndexAt(signature, token, indexes, false, numeric);
 }
 
+// A closed alias of a locally declared Array behaves like a single base
+// application. Reuse the exact-property and type-argument rules for that hop.
+function closedArrayIndex(
+  alias: DeclaredSignature,
+  declaration: SymbolDefinition | undefined,
+  signatures: ReadonlyMap<string, DeclaredSignature> | undefined,
+  token: string | undefined,
+  numeric: boolean,
+) {
+  if (
+    !declaration ||
+    !signatures ||
+    typeof alias.array !== 'string' ||
+    alias.def.typeParameters?.length
+  )
+    return;
+  const base = signatures.get(declaration.nodeId);
+  if (!base || !alias.value || base.def.typeParameters?.length !== 1 || base.base) return;
+  if (base.def.type !== 'Class' && base.def.type !== 'Interface') return;
+  const owner = { def: alias.def, scope: alias.scope, base: alias.array + '<' + alias.value + '>' };
+  const property = classProperty(base, token, false) || undefined;
+  const selected = numeric && !property ? selectedDomain(base, 'number') : base;
+  return inheritedProperty(selected, property, owner, [base.def.nodeId], signatures);
+}
+
 export function boundIndexSignature(
   name: string,
   context: DeclarationContext,
@@ -1115,7 +1201,8 @@ export function boundIndexSignature(
       scope: signature.scope,
       position: signature.def.declarationRange,
     });
-    if ((base?.typeParameters?.length ?? 0) !== (signature.def.typeParameters?.length ?? 0)) return;
+    if ((base?.typeParameters?.length ?? 0) !== (signature.def.typeParameters?.length ?? 0))
+      return closedArrayIndex(signature, base, signatures, token, numeric);
     declaration = base;
   }
 }
@@ -1150,11 +1237,22 @@ function isGlobalArrayAugmentation(
     purpose: 'type',
     position: source.lookupPosition,
   });
-  const owner = soleBindingDefinition(claim.bindings);
-  const module = owner?.type === 'Interface' && moduleScopeIdOf(scope, indexes);
-  if (module) {
-    for (const def of globalArrayMembers(module, name, indexes))
-      if (def.nodeId === owner.nodeId) return true;
+  return globalArrayOwner(name, scope, indexes, claim.bindings);
+}
+
+function globalArrayOwner(
+  name: 'Array' | 'ReadonlyArray',
+  scope: ScopeId,
+  indexes: ScopeResolutionIndexes,
+  bindings: readonly BindingRef[],
+) {
+  if (!bindings.length || bindings.some(({ def }) => def.type !== 'Interface')) return false;
+  const module = moduleScopeIdOf(scope, indexes);
+  if (!module) return false;
+  const unknown = new Set(bindings.map(({ def }) => def.nodeId));
+  for (const def of globalArrayMembers(module, name, indexes)) {
+    unknown.delete(def.nodeId);
+    if (!unknown.size) return true;
   }
   return false;
 }
@@ -1166,6 +1264,7 @@ export function arrayElement(
   tupleRest = false,
 ): string | undefined {
   if (spelling.endsWith('[]')) return writtenArrayElement(spelling);
+  spelling = withoutTypeComments(spelling);
   const name = /^(Array|ReadonlyArray)\s*</u.exec(spelling)?.[1];
   if (name !== 'Array' && name !== 'ReadonlyArray') return;
   // A tuple's declaration and its consumer can bind Array to different types.
@@ -1212,10 +1311,13 @@ function projectedAliasElement(
   context: DeclarationContext,
   index: number | undefined,
   remaining: number,
+  acceptsRepeat: () => boolean,
 ) {
   if (!signature.def.typeParameters?.length) return { local: false, value: slots };
   const value =
-    typeof slots === 'string' ? slots : index !== undefined && tupleElement(slots, index);
+    typeof slots === 'string'
+      ? slots
+      : index !== undefined && tupleElement(slots, index, false, undefined, acceptsRepeat);
   // A rest binding or an alias in a spread needs the whole applied tuple.
   // Let tupleElement slice it or continue into the next spread.
   if (
@@ -1279,6 +1381,27 @@ function nullableSlot(
     return { ...atSource(binding, source, name), declaredSpelling: spelling };
 }
 
+/** A declared numeric property replaces an array element at that position.
+ * An opaque property also hides the wildcard. */
+function projectedSlots(
+  signature: DeclaredSignature,
+  selected: number | undefined,
+  indexed?: boolean,
+) {
+  if (signature.tuple) return signature.tuple;
+  if (!signature.array) {
+    if (indexed && signature.key === 'number' && !signature.namedProperties) return signature.value;
+    return;
+  }
+  if (signature.namedProperties) {
+    if (selected === undefined) return;
+    const key = String(selected);
+    const member = signature.namedProperties.find((p) => p.name === key);
+    if (member) return typeof member.value === 'string' ? member.value : undefined;
+  }
+  return signature.numericValue ?? signature.value;
+}
+
 /** Read an alias at its declaration. Its element names may be shadowed at the use site. */
 export function projectedSlot(
   binding: TypeRef,
@@ -1300,28 +1423,47 @@ export function projectedSlot(
   // Each applied spread creates a fresh array. A recursive alias can evade
   // tupleElement's identity check, so bound these expansions as well.
   let remaining = MAX_CHAIN_DEPTH;
+  let immutable = isReadonlySequence(spelling);
+  function acceptsRepeat() {
+    return !overriddenArraySlot(index, immutable, binding.declaredAtScope, indexes);
+  }
   function projectedTuple(name: string) {
-    const array = arrayElement(name, source, indexes);
-    if (array) return array;
+    const array = arrayElement(name, source, indexes, true);
+    if (array) return name !== spelling || rest || acceptsRepeat() ? array : undefined;
     if (bindsTypeParameter(source.declaredAtScope, name, indexes)) return;
     const context = {
       scope: source.declaredAtScope,
       position: source.lookupPosition,
       indexes,
     };
-    const signature = boundIndexSignature(tsAppliedName(name) ?? name, context);
-    if (!signature) return;
-    const arrayLike =
-      signature.array || (indexed && signature.key === 'number' && !signature.namedProperties);
-    const slots = signature.tuple ?? (arrayLike ? signature.value : undefined);
-    if (!slots) return;
     // A tuple spread may change the index or select several positions.
     const selected = name === spelling && !rest ? index : undefined;
+    const signature = boundIndexSignature(
+      tsAppliedName(name) ?? name,
+      context,
+      selected === undefined ? undefined : 'p:' + selected,
+      selected !== undefined,
+    );
+    if (!signature) return;
+    if (name === spelling)
+      immutable =
+        !!signature.readonlyTuple ||
+        !!signature.readonlyArray ||
+        signature.array === 'ReadonlyArray';
+    if (
+      signature.array &&
+      signature.def.type === 'TypeAlias' &&
+      selected !== undefined &&
+      !acceptsRepeat()
+    )
+      return;
+    const slots = projectedSlots(signature, selected, indexed);
+    if (!slots) return;
     const applications = projection?.applications;
     applications?.push({ signature, source, spelling: name });
     const element = applications
       ? { local: false, value: slots }
-      : projectedAliasElement(signature, name, slots, context, selected, remaining);
+      : projectedAliasElement(signature, name, slots, context, selected, remaining, acceptsRepeat);
     remaining--;
     // An array rest keeps the spelling of its source (including a spread alias),
     // so look it up where that spelling was written.
@@ -1341,7 +1483,7 @@ export function projectedSlot(
   if (!slots) return;
   let element: string | undefined;
   if (typeof slots === 'string') element = rest ? spelling : slots;
-  else element = tupleElement(slots, index, rest, projectedTuple);
+  else element = tupleElement(slots, index, rest, projectedTuple, acceptsRepeat);
   if (!element && projection?.nullable && typeof slots !== 'string')
     return nullableSlot(binding, source, slots[index], indexes);
   if (!element) return;
@@ -1456,6 +1598,10 @@ export const indexedOwners = new WeakMap<
   { def: SymbolDefinition; declaredSpelling: string }
 >();
 
+function sequenceSpelling(value: string, immutable: boolean) {
+  return immutable ? 'readonly ' + value : value;
+}
+
 /** The next subscript reads the slot at the use site. Rebind each slot independently
  * so an inaccessible sibling cannot hide a known type or capture a local namesake. */
 export function signatureTuple(
@@ -1464,10 +1610,11 @@ export function signatureTuple(
   context: ProjectionContext,
   tuple: readonly string[],
   remaining = MAX_CHAIN_DEPTH,
+  immutable = !!signature.readonlyTuple,
 ): string | undefined {
   if (!remaining) return;
   const slots = signatureTupleSlots(signature, container, context, tuple, remaining);
-  return '[' + slots.join(', ') + ']';
+  return sequenceSpelling('[' + slots.join(', ') + ']', immutable);
 }
 
 function signatureTupleSlots(
@@ -1508,10 +1655,19 @@ export function signatureElement(
       undefined,
       remaining - 1,
     );
-    return element && element + '[]';
+    return element && sequenceSpelling(element + '[]', isReadonlySequence(value));
   }
   const tuple = tupleElements(value);
-  if (tuple) return signatureTuple(signature, container, context, tuple, remaining);
+  // An inline tuple owns its modifier independently of the enclosing alias.
+  if (tuple)
+    return signatureTuple(
+      signature,
+      container,
+      context,
+      tuple,
+      remaining,
+      isReadonlySequence(value),
+    );
   const parameter =
     def.typeParameters?.findIndex(({ name }) => canonicalTypeScriptName(name) === value) ?? -1;
   if (parameter >= 0) return typeApplicationArguments(container)?.[parameter];

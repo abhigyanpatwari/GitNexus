@@ -161,11 +161,11 @@ function resolveSubstitutedFile(
   return null;
 }
 
-function resolveExtensionProbes(
+export function resolveExtensionProbes(
   stem: string,
   extensions: readonly string[],
   allFiles: ReadonlySet<string>,
-  suffixes: readonly string[] | undefined,
+  suffixes?: readonly string[],
 ) {
   for (const extension of extensions) {
     const hit = findCandidate(stem + extension, allFiles, suffixes);

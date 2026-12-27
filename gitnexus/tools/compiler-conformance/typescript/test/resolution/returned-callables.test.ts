@@ -3,6 +3,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 import { compareProject } from '../../check.mjs';
+import { compilerReport } from '../../compiler-report.mjs';
 
 test('generic factory calls and their returned closures have distinct exact spans', async () => {
   const root = path.resolve(
@@ -14,6 +15,70 @@ test('generic factory calls and their returned closures have distinct exact span
 });
 
 for (const ext of ['js', 'ts']) {
+  test(
+    'keeps grouped returned functions as distinct callers across imports in ' + ext,
+    async () => {
+      const app = 'app.' + ext;
+      const factory = 'factory.' + ext;
+      const local = 'Function:' + app + ':';
+      const source = 'Function:' + factory + ':';
+      const arrow = source + 'make.fn@2:47';
+      const named = source + 'build.hidden@3:28';
+      const iterator = source + 'iter.fn@5:33';
+      await assertCachedCalls(
+        {
+          [factory]: `function goal() { return 1; }
+function hidden() { return 2; }
+export function make() { return ( /* inner */ (() => goal())); }
+export const build = () => (function hidden() { return goal(); });
+export function outside() { return hidden(); }
+export function iter() { return (function* () { yield goal(); }); }`,
+          [app]: `import { make, build, iter } from './factory.js';
+export function invoke() { return make()(); }
+export function save() { const fn = build(); return fn(); }
+export function inspect() { return make(); }
+export function discarded() { const fn = build(); return fn; }
+export function next() { return iter()(); }`,
+        },
+        [
+          arrow + ' -> ' + source + 'goal',
+          named + ' -> ' + source + 'goal',
+          iterator + ' -> ' + source + 'goal',
+          source + 'outside -> ' + source + 'hidden',
+          local + 'invoke -> ' + source + 'make',
+          local + 'invoke -> ' + arrow,
+          local + 'save -> ' + source + 'build',
+          local + 'save -> ' + named,
+          local + 'inspect -> ' + source + 'make',
+          local + 'discarded -> ' + source + 'build',
+          local + 'next -> ' + source + 'iter',
+          local + 'next -> ' + iterator,
+        ],
+        ({ graph, repoPath, usedWorkerPool }) => {
+          const calls = new Set(
+            Array.from(graph.iterRelationshipsByType('CALLS'), (edge) => edge.id),
+          );
+          assert.ok(calls.has('rel:CALLS:' + local + 'invoke->' + arrow + ':2:34:2:42'));
+          assert.ok(calls.has('rel:CALLS:' + local + 'save->' + named + ':3:52:3:56'));
+          assert.ok(calls.has('rel:CALLS:' + local + 'next->' + iterator + ':6:32:6:40'));
+          if (ext !== 'ts' || !usedWorkerPool) return;
+          const { publishedCalls } = compilerReport(repoPath);
+          const expected = new Set(['factory.ts#3:47', 'factory.ts#4:28', 'factory.ts#6:33']);
+          assert.deepEqual(
+            publishedCalls
+              .filter(({ target }) => expected.has(target))
+              .map(({ start, end, target }) => [start, end, target]),
+            [
+              ['2:34', '2:42', 'factory.ts#3:47'],
+              ['3:52', '3:56', 'factory.ts#4:28'],
+              ['6:32', '6:40', 'factory.ts#6:33'],
+            ],
+          );
+        },
+      );
+    },
+  );
+
   test(
     'immediately invoked functions own their bodies and keep private names in ' + ext,
     async () => {
@@ -60,6 +125,43 @@ export function generator() { return (function* choose(){ yield goal(); })(); }`
       );
     },
   );
+
+  test('keeps grouped callback arguments at their own positions in ' + ext, async () => {
+    const app = 'app.' + ext;
+    const local = 'Function:' + app + ':';
+    await assertCachedCalls(
+      {
+        [app]: `function goal() { return 1; }
+function alternate() { return 2; }
+function register(callback) { return 3; }
+export function setup() { register((function alternate() { return goal(); })); }
+export function outer() { return alternate(); }
+export function relay() { return ((cb) => cb())(( /* owner */ (() => goal()))); }
+export function capture() { const values = [1].map((() => goal())); return values; }
+export function unknown(fn) { return fn((() => 1)); }
+export function group() { return [(() => goal()), ((function alternate() { return goal(); }))]; }
+export function store() { let task = () => 1; task = (() => goal()); return task; }`,
+      },
+      [
+        local + 'setup -> ' + local + 'register',
+        local + 'setup.alternate@3:36 -> ' + local + 'goal',
+        local + 'outer -> ' + local + 'alternate',
+        local + 'relay -> ' + local + 'relay.fn@5:34',
+        local + 'relay.fn@5:34 -> ' + local + 'relay.fn@5:63',
+        local + 'relay.fn@5:63 -> ' + local + 'goal',
+        local + 'capture -> ' + local + 'goal',
+        local + 'group.fn@8:35 -> ' + local + 'goal',
+        local + 'group.alternate@8:52 -> ' + local + 'goal',
+        local + 'store.fn@9:54 -> ' + local + 'goal',
+      ],
+      ({ graph }) => {
+        const callback =
+          'rel:CALLS:' + local + 'relay.fn@5:34->' + local + 'relay.fn@5:63:6:42:6:46';
+        assert.ok([...graph.iterRelationshipsByType('CALLS')].some((edge) => edge.id === callback));
+        assert.ok(![...graph.iterNodes()].some((node) => node.id.startsWith(local + 'capture.')));
+      },
+    );
+  });
 
   test(
     'follows a sole anonymous argument through an immediate parameter call in ' + ext,

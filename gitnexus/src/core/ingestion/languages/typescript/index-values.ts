@@ -4,10 +4,22 @@ import {
   canonicalTypeScriptName,
   constAssertionOperand,
   numericLiteralValue,
+  signedNumericLiteral,
   unwrapLiteral,
   unwrappedType,
 } from './identifiers.js';
+import { isDirectEval } from './script-scope.js';
 
+const SIMPLE_PROPERTY_KEYS = new Set(['identifier', 'number', 'string']);
+export const CONSTANT_ARGUMENTS: ReadonlySet<string> = new Set([
+  'identifier',
+  'number',
+  'string',
+  'true',
+  'false',
+  'null',
+  'comment',
+]);
 const PRIMITIVE_RESULTS = new Set(['boolean', 'number', 'symbol', 'bigint', 'object']);
 const DECLARATION_NAMES = new Set(['identifier', 'type_identifier']);
 
@@ -70,11 +82,35 @@ export function* indexTypeParts(type: SyntaxNode) {
   }
 }
 
+function widenedNumericOperand(node: SyntaxNode) {
+  while (node.type === 'unary_expression') {
+    const operator = node.childForFieldName('operator')?.text;
+    if (operator !== '+' && operator !== '-') return;
+    const operand = unwrapLiteral(node.childForFieldName('argument'));
+    if (!operand) return;
+    node = operand;
+  }
+  if (node.type === 'number') return node.text;
+}
+
+// TypeScript retains a sign applied directly to a literal, even in (+0).
+// A grouped operand (+(0)) or a second sign widens the entire key to number.
+export function numericIndexLiteral(node: SyntaxNode | null | undefined) {
+  if (!node) return;
+  const spelling = node.type === 'number' ? node.text : signedNumericLiteral(node);
+  if (spelling !== undefined) return numericLiteralValue(spelling);
+  if (node.type !== 'unary_expression') return;
+  const widened = widenedNumericOperand(node);
+  if (widened === undefined) return;
+  const value = numericLiteralValue(widened);
+  return typeof value === 'number' ? 'number' : value;
+}
+
 // A computed class field sees the initializer immediately. A function that
 // captures the same key can instead see its declared domain, including a
 // number alias. A union of distinct keys supplies no unique member.
 function numericKeyDomain(
-  initial: number,
+  initial: number | 'number',
   annotation: SyntaxNode | null,
   aliases: ReadonlyMap<string, SyntaxNode>,
 ): number | 'number' | undefined {
@@ -87,9 +123,11 @@ function numericKeyDomain(
   let exact = true;
   for (const part of indexTypeParts(type)) {
     if (part.type === 'predefined_type' && part.text === 'number') broad = true;
-    else if (part.type === 'literal_type' && part.firstNamedChild?.type === 'number')
-      exact &&= numericLiteralValue(part.firstNamedChild.text) === initial;
-    else return;
+    else if (part.type === 'literal_type') {
+      const literal = numericIndexLiteral(part.firstNamedChild);
+      if (typeof literal !== 'number') return;
+      exact &&= literal === initial;
+    } else return;
   }
   if (broad) return 'number';
   if (exact) return initial;
@@ -105,7 +143,7 @@ function addLexicalValues(
     const initializer = immutable ? item.childForFieldName('value') : null;
     const bare = unwrapLiteral(initializer);
     const literal = unwrapLiteral(constAssertionOperand(bare) ?? bare);
-    const numeric = literal?.type === 'number' ? numericLiteralValue(literal.text) : undefined;
+    const numeric = numericIndexLiteral(literal);
     const id = item.childForFieldName('name');
     if (typeof numeric === 'number') {
       addDeclaration(out, id, {
@@ -113,6 +151,9 @@ function addLexicalValues(
         declaredAt: item.startIndex,
         captured: numericKeyDomain(numeric, item.childForFieldName('type'), aliases),
       });
+    } else if (numeric === 'number') {
+      const captured = numericKeyDomain(numeric, item.childForFieldName('type'), aliases);
+      addDeclaration(out, id, { value: captured === 'number' ? captured : undefined });
     } else addDeclaration(out, id, { value: constantValue(initializer) });
   }
 }
@@ -182,6 +223,28 @@ const LEADING_PATH = new Set([
   'return_statement',
 ]);
 
+export function simpleReceiver(node: SyntaxNode | null): boolean {
+  while (node && node.type !== 'identifier' && node.type !== 'this') {
+    if (node.type === 'call_expression') {
+      // Reading a name or literal cannot assign or narrow the following index key.
+      const args = node.childForFieldName('arguments');
+      if (
+        isDirectEval(node) ||
+        args?.namedChildren.some((argument) => !CONSTANT_ARGUMENTS.has(argument.type))
+      )
+        return false;
+      node = node.childForFieldName('function');
+      continue;
+    }
+    if (node.type === 'subscript_expression') {
+      const key = node.childForFieldName('index');
+      if (!key || !SIMPLE_PROPERTY_KEYS.has(key.type)) return false;
+    } else if (node.type !== 'member_expression') return false;
+    node = node.childForFieldName('object');
+  }
+  return node !== null;
+}
+
 function safeSibling(statement: SyntaxNode, name: string): boolean {
   if (statement.isExtra) return true;
   if (statement.type !== 'lexical_declaration' || statement.firstChild?.type !== 'const')
@@ -208,10 +271,31 @@ function hasParameter(fn: SyntaxNode, name: string): boolean {
   );
 }
 
-function outerAccess(child: SyntaxNode, parent: SyntaxNode, name: string): boolean {
+// A module constant cannot be rebound by an ordinary call. Do not use
+// this shortcut for mutable parameter evidence. Inspect each block once.
+const moduleStatements = new WeakMap<SyntaxNode, readonly SyntaxNode[]>();
+function possibleShadows(block: SyntaxNode) {
+  if (block.namedChildCount < 2) return block.namedChildren;
+  const prior = moduleStatements.get(block);
+  if (prior) return prior;
+  const statements = block.namedChildren.filter(
+    (statement) =>
+      (statement.type !== 'expression_statement' && statement.type !== 'return_statement') ||
+      !simpleReceiver(statement.firstNamedChild),
+  );
+  moduleStatements.set(block, statements);
+  return statements;
+}
+
+function outerAccess(
+  child: SyntaxNode,
+  parent: SyntaxNode,
+  name: string,
+  moduleBinding: boolean,
+): boolean {
   if (LEADING_PATH.has(parent.type)) return parent.firstNamedChild?.id === child.id;
   if (parent.type === 'statement_block')
-    return parent.namedChildren.every(
+    return (moduleBinding ? possibleShadows(parent) : parent.namedChildren).every(
       (statement) => statement.id === child.id || safeSibling(statement, name),
     );
   return (
@@ -223,7 +307,11 @@ function outerAccess(child: SyntaxNode, parent: SyntaxNode, name: string): boole
 
 /** An immutable module value remains visible through an immediately invoked closure
  * or a block of simple declarations unless a parameter or a local shadows it. */
-function outerTsFunction(subscript: SyntaxNode, name: string): SyntaxNode | undefined {
+function outerTsFunction(
+  subscript: SyntaxNode,
+  name: string,
+  moduleBinding = false,
+): SyntaxNode | undefined {
   for (
     let child = subscript, parent = child.parent;
     parent;
@@ -233,7 +321,7 @@ function outerTsFunction(subscript: SyntaxNode, name: string): SyntaxNode | unde
       const statement = parent.parent?.type === 'export_statement' ? parent.parent : parent;
       if (statement.parent?.type === 'program') return parent;
     }
-    if (!outerAccess(child, parent, name)) return;
+    if (!outerAccess(child, parent, name, moduleBinding)) return;
   }
 }
 
@@ -256,13 +344,16 @@ function moduleValue(
   name: string,
   facts: TsIndexValueFacts,
 ): ValueFact | undefined {
-  const fn = outerTsFunction(subscript, name);
+  const fn = outerTsFunction(subscript, name, true);
   if (!fn || hasParameter(fn, name)) return;
   const statement = fn.parent?.type === 'export_statement' ? fn.parent : fn;
   const root = statement.parent;
   if (!root) return;
   facts.declarations ??= topLevelValues(root);
-  return facts.declarations.get(name);
+  const fact = facts.declarations.get(name);
+  // Only a numeric const carries immutable literal evidence. Function and
+  // constructor bindings still require the original, call-free path.
+  if (fact?.numeric !== undefined || (fact && outerTsFunction(subscript, name))) return fact;
 }
 
 function valueAccess(node: SyntaxNode) {

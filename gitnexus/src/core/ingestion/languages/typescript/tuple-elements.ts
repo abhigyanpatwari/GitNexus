@@ -1,12 +1,23 @@
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
+import { withoutTypeComments } from '../../utils/type-parameters.js';
 import { isNamedType } from './interpret.js';
 import { canonicalTypeSpelling, JS_IDENT_PART } from './identifiers.js';
+
+const readonlyPrefix = /^readonly(?:\s+|(?=\[))/u;
+
+/** Only a separate modifier or an applied ReadonlyArray identifies a readonly sequence.
+ * A class named readonlyEntry still forms an ordinary mutable array. */
+export function isReadonlySequence(spelling: string) {
+  if (!spelling.startsWith('readonly') && !spelling.startsWith('ReadonlyArray')) return false;
+  const type = withoutTypeComments(spelling);
+  return readonlyPrefix.test(type) || /^ReadonlyArray\s*</u.test(type);
+}
 
 const tupleLabel = new RegExp(String.raw`^${JS_IDENT_PART}\s*(\?\s*)?:\s*`, 'u');
 
 /** A tuple rest has positional slots. An array of tuples repeats one value. */
 export function isWrittenTuple(spelling?: string | null): boolean {
-  const tuple = spelling?.replace(/^readonly\s+/u, '');
+  const tuple = spelling && withoutTypeComments(spelling).replace(readonlyPrefix, '');
   return (
     !!tuple?.startsWith('[') && tuple.endsWith(']') && (tuple === '[]' || !tuple.endsWith('[]'))
   );
@@ -15,7 +26,7 @@ export function isWrittenTuple(spelling?: string | null): boolean {
 /** The shared argument splitter handles nested types, comments and quoted commas. */
 export function tupleElements(spelling: string, keepSuffix = false): readonly string[] | undefined {
   if (!spelling.startsWith('[') && !spelling.startsWith('readonly')) return;
-  const tuple = spelling.replace(/^readonly\s+/u, '');
+  const tuple = withoutTypeComments(spelling).replace(readonlyPrefix, '');
   if (!tuple.startsWith('[')) return;
   if (/^\[\s*\]$/u.test(tuple)) return [];
   if (tuple.endsWith('[]')) return;
@@ -37,10 +48,7 @@ export function tupleElements(spelling: string, keepSuffix = false): readonly st
 
 export function writtenArrayElement(spelling: string): string | undefined {
   if (!spelling.endsWith('[]')) return;
-  const item = spelling
-    .slice(0, -2)
-    .replace(/^readonly\s+/u, '')
-    .trim();
+  const item = withoutTypeComments(spelling).slice(0, -2).replace(readonlyPrefix, '').trim();
   let end = item.length;
   while (item.endsWith('[]', end)) end -= 2;
   const leaf = end === item.length ? item : item.slice(0, end).trimEnd();

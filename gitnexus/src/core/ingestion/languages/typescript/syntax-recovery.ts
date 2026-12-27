@@ -170,25 +170,81 @@ function lineTerminatorChanges(root: Parser.SyntaxNode, source: string): Change[
   return changes;
 }
 
+type DecoratorChange = Change & { nameEnd?: number };
+
+// The decorator grammar can split @obj!.method() into @obj and an unrelated
+// call. Only erase postfix assertions on a dotted decorator name. Arguments
+// and computed keys are expressions in their own right.
+function decoratorAssertions(
+  root: Parser.SyntaxNode,
+  source: string,
+  at: number,
+  changes: DecoratorChange[],
+) {
+  let start = at;
+  while (start < source.length) {
+    const name = root.descendantForIndex(start, start + 1);
+    if (name.type !== 'identifier' && name.type !== 'property_identifier') return;
+    let from = name.endIndex;
+    let next = afterTrivia(root, source, from);
+    while (
+      source[next] === '!' &&
+      source[next + 1] !== '=' &&
+      !/[\r\n\u2028\u2029]/u.test(source.slice(from, next))
+    ) {
+      changes.push({ at: next, end: next + 1, token: ' ', nameEnd: name.endIndex });
+      from = next + 1;
+      next = afterTrivia(root, source, from);
+    }
+    if (source[next] !== '.') return;
+    start = afterTrivia(root, source, next + 1);
+  }
+}
+
+function validDecoratorAssertion(root: Parser.SyntaxNode, end: number) {
+  const name = root.descendantForIndex(end - 1, end);
+  if (name.endIndex !== end) return false;
+  let parent = name.parent;
+  while (parent?.type === 'member_expression') parent = parent.parent;
+  if (parent?.type === 'call_expression') parent = parent.parent;
+  return parent?.type === 'decorator';
+}
+
 // The TS grammar restricts parenthesized decorators to a few callee forms.
 // A temporary callee lets it parse the enclosed expression at its original
 // location. The scope query ignores the zero-width callee after projection.
-function decoratorChanges(tree: Parser.Tree, source: string): Change[] {
+function decoratorChanges(tree: Parser.Tree, source: string): DecoratorChange[] {
   const root = tree.rootNode;
-  const changes: Change[] = [];
+  const changes: DecoratorChange[] = [];
   if (!root.hasError || !source.includes('@')) return changes;
   const language = (tree as Parser.Tree & { language?: unknown }).language;
   if (language !== TS.typescript && language !== TS.tsx) return changes;
-  for (const token of root.descendantsOfType('@')) {
-    if (!token.parent?.hasError) continue;
-    const at = afterTrivia(root, source, token.endIndex);
-    if (source[at] === '(') changes.push({ at, end: at, token: '_' });
+  const assertions = source.includes('!');
+  const collect = (token: Parser.SyntaxNode) => {
+    const input = token.tree.rootNode;
+    const at = afterTrivia(input, source, token.endIndex);
+    if (source[at] === '(' && token.parent?.hasError) changes.push({ at, end: at, token: '_' });
+    else if (assertions) decoratorAssertions(input, source, at, changes);
+  };
+  let hidden = false;
+  const kinds = source.includes('`') ? ['@', 'template_string'] : '@';
+  for (const token of root.descendantsOfType(kinds)) {
+    if (token.type === '@') collect(token);
+    else hidden ||= token.text.includes('@');
+  }
+  // A tag's closing backtick can start a template spanning later decorators.
+  // Expose those tokens once and only accept @ recognized by the grammar.
+  if (!hidden) return changes;
+  const exposed = projectSyntax(tree, source, changes);
+  for (const token of exposed?.rootNode.descendantsOfType('@') ?? []) {
+    if (root.descendantForIndex(token.startIndex).type === 'string_fragment') collect(token);
   }
   return changes;
 }
 
-function validDecoratorChanges(root: Parser.SyntaxNode, changes: readonly Change[]) {
-  return changes.every(({ at }) => {
+function validDecoratorChanges(root: Parser.SyntaxNode, changes: readonly DecoratorChange[]) {
+  return changes.every(({ at, nameEnd }) => {
+    if (nameEnd !== undefined) return validDecoratorAssertion(root, nameEnd);
     const args = root.descendantForIndex(at, at + 1).parent;
     const call = args?.parent;
     const callee = call?.childForFieldName('function');

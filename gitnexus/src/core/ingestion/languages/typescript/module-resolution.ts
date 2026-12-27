@@ -39,7 +39,8 @@ import {
   nodePackageIsEsm,
   nodePackageType,
   nodePackageImports,
-  nodeUrlPath,
+  nativePackageSubpath,
+  resolveNativeRequire,
   resolveNodeWorkspaceImport,
   substituteStar,
 } from './workspace-packages.js';
@@ -351,11 +352,15 @@ function resolvePathSpecifier(
   conditions: PackageConditions,
   files: FileResolutionOptions,
 ) {
-  const path =
-    conditions.nativeScript && conditions.loader === 'import' ? nodeUrlPath(specifier) : specifier;
-  if (path === null) return null;
-  const joined = path.startsWith('/') ? path.slice(1) : joinFrom(ctx.fromFile, path);
-  return joined === null ? null : resolveFile(joined, ctx.allFilePaths, files);
+  if (conditions.nativeScript && conditions.loader === 'import') {
+    const path = nativePackageSubpath(specifier, 'import', ctx.fromFile);
+    return path && ctx.allFilePaths.has(path) ? path : null;
+  }
+  const joined = specifier.startsWith('/') ? specifier.slice(1) : joinFrom(ctx.fromFile, specifier);
+  if (joined === null) return null;
+  if (conditions.nativeScript && conditions.loader === 'require' && specifier.startsWith('.'))
+    return resolveNativeRequire(joined, specifier, ctx.workspacePackages, ctx.allFilePaths);
+  return resolveFile(joined, ctx.allFilePaths, files);
 }
 
 function resolveCompilerAlias(

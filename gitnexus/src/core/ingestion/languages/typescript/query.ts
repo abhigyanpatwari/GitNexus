@@ -109,6 +109,7 @@ const inlineObject = `(object_type [
 const inlineObjectFields = `(object_type
   (property_signature
     name: (property_identifier) @type-binding.name
+    "?"? @type.optional-member
     type: (type_annotation (type_identifier) @type-binding.type)) @type-binding.annotation)`;
 // Anchor a grouped type on the same literal as an ungrouped one.
 const inlineObjectType = (capture: string) => `[${capture} (parenthesized_type ${capture})]`;
@@ -268,6 +269,7 @@ ${unboundCallableQuery('declaration.function')}
 ${[`${inlineObject} @scope.object`, inlineObjectFields]
   .map(
     (type) => `(type_annotation ${inlineObjectType(type)})
+(constraint ${inlineObjectType(type)})
 (type_annotation (union_type [${type} (union_type ${type})]))`,
   )
   .join('\n')}

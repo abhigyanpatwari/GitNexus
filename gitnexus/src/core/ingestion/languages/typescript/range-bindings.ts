@@ -203,8 +203,26 @@ function projectedBinding(
     if (!source) return;
     spelling = source.declaredSpelling ?? source.rawName;
   }
-  if (fallback === undefined) return source;
-  return defaultedSlot(fallback, binding, source, indexes);
+  if (fallback !== undefined) return defaultedSlot(fallback, binding, source, indexes);
+  return storedTupleReceiver(source);
+}
+
+// Keep the lookup name separate from the application, which belongs to the
+// declaration even when the caller reuses its namespace. Optional slots
+// need the same guard as a tuple element explicitly unioned with undefined.
+function storedTupleReceiver(source: TypeRef) {
+  const owner = tsAppliedName(source.rawName);
+  if (!owner?.includes('.')) return source;
+  const rawName = owner.slice(owner.lastIndexOf('.') + 1);
+  if (!source.declaredSpelling) return { ...source, rawName, declaredSpelling: source.rawName };
+  if (source.declaredSpelling === source.rawName + '?')
+    return {
+      ...source,
+      rawName,
+      declaredSpelling: source.rawName + ' | undefined',
+      nullableTuple: true,
+    };
+  return source;
 }
 
 /** A pair stays positional until we know whether the consumer destructures it. */

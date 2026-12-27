@@ -1,6 +1,7 @@
 import type { Range, ScopeId, TypeRef } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import type { ParamAccessGuard } from './module-kind.js';
 import { singleReturnExpression } from './default-factory.js';
 import {
   canonicalTypeScriptName,
@@ -38,6 +39,8 @@ export function combineGuardTests(saved: Tests, current: Tests) {
 
 /** Keys use source positions, never names shared by unrelated declarations. */
 export interface ReceiverGuards {
+  /** The receiver itself was checked for nullishness at this property access. */
+  optionalAccess?: Record<string, ParamAccessGuard>;
   tags?: Record<string, string>;
   /** Null denotes a definite write without a usable instance. */
   assignments?: Record<string, (TypeRef & { construction?: Range }) | null>;

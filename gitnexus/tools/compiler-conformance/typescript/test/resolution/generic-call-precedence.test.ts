@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
+import { compilerReport } from '../../compiler-report.mjs';
 import { createParserForLanguage } from '../../../../../dist/core/tree-sitter/parser-loader.js';
 import {
   javascriptProvider,
@@ -167,6 +168,50 @@ for (const file of ['calls.ts', 'calls.tsx']) {
 }
 
 for (const file of ['calls.ts', 'calls.tsx']) {
+  test('separates comparison arguments before unary signs in ' + file, async () => {
+    const caller = 'Function:' + file + ':';
+    await assertCachedCalls(
+      {
+        'api.ts': `class Single { read() { return 'one'; } }
+class Pair { read() { return 2; } }
+export function select(first: boolean): Single;
+export function select(first: boolean, second: boolean): Pair;
+export function select(first: boolean, second?: boolean): Single | Pair { throw first; }`,
+        [file]: `import { select } from './api.js';
+function id<T, U>(x: boolean) { return x; }
+export function plus(g: number, A: number, B: number) { return select(g < A, B > +(7)).read(); }
+export function minus(g: number, A: number, B: number) { return select(g<A,B> /* 🧪 */ -7).read(); }
+export function typed() { return select(id<number, boolean>(true)).read(); }
+export function single(g: number, A: number) { return select(g < A).read(); }`,
+      },
+      [
+        ...['plus', 'minus', 'typed', 'single'].map(
+          (name) => caller + name + ' -> Function:api.ts:select',
+        ),
+        ...['plus', 'minus'].map((name) => caller + name + ' -> Method:api.ts:Pair.read#0'),
+        ...['typed', 'single'].map((name) => caller + name + ' -> Method:api.ts:Single.read#0'),
+        caller + 'typed -> ' + caller + 'id',
+      ],
+      ({ repoPath, usedWorkerPool }) => {
+        if (!usedWorkerPool) return;
+        assert.deepEqual(
+          compilerReport(repoPath).CALLS.sites.map(({ target }) => target),
+          [
+            'api.ts#2:13',
+            'api.ts#4:7',
+            'api.ts#2:13',
+            'api.ts#4:7',
+            'api.ts#1:15',
+            'api.ts#3:7',
+            file + '#2:0',
+            'api.ts#1:15',
+            'api.ts#3:7',
+          ],
+        );
+      },
+    );
+  });
+
   test('preserves an import type in the first call argument in ' + file, async () => {
     const parser = await createParserForLanguage(typescriptProvider.id, file);
     for (const [type, args] of [

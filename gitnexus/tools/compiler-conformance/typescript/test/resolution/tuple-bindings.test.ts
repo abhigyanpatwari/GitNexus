@@ -406,11 +406,17 @@ export function byInferred() { return Table[inferred].save() }`,
   );
 });
 
-for (const [project, files, title] of [
+for (const [project, files, title, expectedCalls] of [
   [
     'typescript-tuple-bindings',
     3,
     'matches tuple receivers by caller, site, declaration and owner on cold and replayed graphs',
+  ],
+  [
+    'typescript-indexed-field-guards',
+    3,
+    'preserves guarded generic field declarations and field visibility on disk replay',
+    43,
   ],
   [
     'typescript-indexed-owners',
@@ -430,6 +436,7 @@ for (const [project, files, title] of [
     const cache = await loadParseCache(storage, identity, storage);
     const cold = await compareProject(root, { parseCache: cache, workerPoolSize: 1 });
     assert.equal(cold.pipeline.usedWorkerPool, true);
+    if (expectedCalls !== undefined) assert.equal(cold.counts.CALLS, expectedCalls);
     await saveParseCache(storage, cache);
     const replay = await loadParseCache(storage, identity, storage);
     const warm = await compareProject(root, { parseCache: replay, workerPoolSize: 1 });
@@ -1007,6 +1014,52 @@ function sibling(store: Selected) { store[1].save(); }`,
   );
 });
 
+it('uses signed constants for computed class keys and preserves the numeric fallback', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Entry { save() {} }
+class Minus extends Entry { override save() {} }
+class Plus extends Entry { override save() {} }
+const negative = - /* signed literal */ 1;
+const positive = (+0x2 as const);
+const named: -1 = -1;
+const wide: number = -1;
+class Table {
+  static [index: number]: Entry;
+  static [negative]: Minus;
+  static [positive]: Plus;
+}
+function minus() { Table[negative].save(); }
+function literal() { Table[-1].save(); }
+function plus() { Table[positive].save(); }
+function decimal() { Table[2].save(); }
+function fallback() { Table[0].save(); }
+function widened() { Table[-positive].save(); }
+function shadowed(negative: number) { Table[negative].save(); }
+function negativeAlias() { Table[named].save(); }
+function declaredNumber() { Table[wide].save(); }
+const grouped = -(1);
+function groupedWidth() { Table[grouped].save(); }
+const invalid = - -1;
+function doubleWidth() { Table[invalid].save(); }`,
+    },
+    [
+      'Function:app.ts:minus -> Method:app.ts:Minus.save#0',
+      'Function:app.ts:literal -> Method:app.ts:Minus.save#0',
+      'Function:app.ts:plus -> Method:app.ts:Plus.save#0',
+      'Function:app.ts:decimal -> Method:app.ts:Plus.save#0',
+      'Function:app.ts:fallback -> Method:app.ts:Entry.save#0',
+      'Function:app.ts:widened -> Method:app.ts:Entry.save#0',
+      'Function:app.ts:shadowed -> Method:app.ts:Entry.save#0',
+      'Function:app.ts:negativeAlias -> Method:app.ts:Minus.save#0',
+      'Function:app.ts:declaredNumber -> Method:app.ts:Entry.save#0',
+      'Function:app.ts:groupedWidth -> Method:app.ts:Entry.save#0',
+      'Function:app.ts:doubleWidth -> Method:app.ts:Entry.save#0',
+    ],
+    assertCompilerCallSites,
+  );
+});
+
 it('keeps const-asserted numeric keys at their declaration and read sites', async () => {
   await assertCachedCalls(
     {
@@ -1161,6 +1214,174 @@ function assertCompilerCallSites({ graph, repoPath, usedWorkerPool }: PipelineRe
   });
   comparePublishedCalls(calls, locatedCalls(graph), []);
 }
+
+it('keeps indexed object aliases with unsafe property reads unresolved', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Service { ping() { return 1 } }
+class Other { ping() { return 2 } }
+type Optional<T> = { active?: T };
+type Direct = { optional?: Other };
+class Bad<T> { static active: Service }
+function unsafe(x: Optional<Service>['active']) { return x.ping() }
+function invalid(x: Direct['optional']) { return x.ping?.() }
+function hidden<T extends { active?: Service }>(x: T['active']) { return x.ping() }
+function invalidStatic(x: Bad<string>['active']) { return x?.ping() }
+function separate(x: Optional<Service>['active'], y: Direct['optional']) {
+  return x?.ping() + y.ping();
+}`,
+    },
+    ['Function:app.ts:separate -> Method:app.ts:Service.ping#0'],
+  );
+});
+
+it('preserves the exact optional field narrowed by a direct nullish guard', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Service { save() {} }
+class Decoy { save() {} }
+class Box<T> { item?: Service; value?: T; extra!: Service | undefined }
+function direct(x: Box<Decoy>) { if (x.item !== undefined) x.item.save() }
+function reversed(x: Box<Service>) { if (undefined !== x.value) x.value.save() }
+function exits(x: Box<Service>) { if (x.value === undefined) return; x.value.save() }
+function thrown(x: Box<Service | null>) { if (undefined == x.value) throw 0; x.value.save() }
+function loose(x: Box<Service | null>) { if (x.value != undefined) x.value.save() }
+function voided(x: Box<Decoy>) { if (x.item !== void 0) x.item.save() }
+function typed(x: Box<Decoy>) { if (typeof x.item !== "undefined") x.item.save() }
+function alternate(x: Box<Decoy>) { if (!x.item) return; else x.item.save() }
+function branch(x: Box<Decoy>) { return x.item ? x.item.save() : 0 }
+function otherwise(x: Box<Service>) { return !x.value ? 0 : x.value.save() }
+function pair(x: Box<Service | null>) { if (x.value !== null && x.value !== undefined) x.value.save() }
+function pairExit(x: Box<Service | null>) { if (x.value === null || x.value === undefined) return; x.value.save() }
+function indexed(x: Box<Decoy>['item']) { if (x !== undefined) x.save() }
+function alias(x: Box<Service | null>['value']) { if (x != undefined) x.save() }
+function union(x: Box<Decoy>['extra']) { if (x !== undefined) x.save() }
+function destructured({x}: {x: Service | undefined}) { if (x !== undefined) x.save() }
+function tuple([x]: [Service?]) { if (x !== undefined) x.save() }`,
+    },
+    [
+      'direct',
+      'reversed',
+      'exits',
+      'thrown',
+      'loose',
+      'voided',
+      'typed',
+      'alternate',
+      'branch',
+      'otherwise',
+      'pair',
+      'pairExit',
+      'indexed',
+      'alias',
+      'union',
+      'destructured',
+      'tuple',
+    ].map((name) => 'Function:app.ts:' + name + ' -> Method:app.ts:Service.save#0'),
+    assertCompilerCallSites,
+  );
+});
+
+it('rejects partial nullish tests, shadowed undefined and writes that invalidate field guards', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Service { save() {} }
+class Decoy { save() {} }
+class Box<T> { item?: Service; value?: T; extra!: Service | undefined }
+function nullable(x: Box<Service | null>) { if (x.value !== undefined) x.value.save() }
+function strictNull(x: Box<Decoy>) { if (x.item !== null) x.item.save() }
+function strictType(x: Box<Service | null>) { if (typeof x.value !== "undefined") x.value.save() }
+function shadow(x: Box<Service>, undefined: Decoy) { if (x.value !== undefined) x.value.save() }
+function shadowExit(x: Box<Decoy>, undefined: Decoy) { if (undefined == x.item) return; x.item.save() }
+function sideEffect(x: Box<Decoy>) { if (x.item !== void (x.item = undefined)) x.item.save() }
+function different(x: Box<Service | null>, y: Box<Service>) { if (x.value !== null && y.value !== undefined) x.value.save() }
+function rewritten(x: Box<Decoy>) { if (x.extra === undefined) return; x.extra = undefined; x.extra.save() }
+function changed(x: Box<Service>) { if (x.value !== undefined && (x.value = undefined)) x.value.save() }
+function alternate(x: Box<Decoy>) { return x.item ? 0 : x.item.save() }
+function indexed(x: Box<Service | null>['value']) { if (x !== undefined) x.save() }
+function explicit(x: Box<Decoy>['extra']) { if (x !== null) x.save() }
+function destructured({x}: {x: Service | null | undefined}) { if (x !== undefined) x.save() }`,
+    },
+    [],
+  );
+});
+
+it('checks the instance declaration when a static field has the same name', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Red { save() {} }
+class Green { save() {} }
+class Base {
+  static left: Red;
+  left!: Green;
+  right!: Green;
+  private static right: Red;
+  static maybe: Red;
+  maybe?: Green;
+}
+function first(x: Base) { x.left.save() }
+function last(x: Base) { x.right.save() }
+function safe(x: Base) { x.maybe?.save() }`,
+    },
+    ['first', 'last', 'safe'].map(
+      (name) => 'Function:app.ts:' + name + ' -> Method:app.ts:Green.save#0',
+    ),
+    assertCompilerCallSites,
+  );
+  await assertCachedCalls(
+    {
+      'app.ts': `class Red { save() {} }
+class Green { save() {} }
+class Base {
+  static left: Red;
+  private left!: Green;
+  protected right!: Green;
+  static right: Red;
+  static maybe: Red;
+  maybe?: Green;
+}
+function first(x: Base) { x.left.save() }
+function last(x: Base) { x.right?.save() }
+function unsafe(x: Base) { x.maybe.save() }`,
+    },
+    [],
+  );
+});
+
+it('withholds calls through optional and restricted fields without an access proof', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Product { save() {} }
+class Other { save() {} }
+class Holder<T> {
+  readonly item!: Product;
+  protected hidden!: Product;
+  private secret!: Product;
+  static shared: Product;
+  maybe?: T;
+  optional?: Product;
+  rest!: T;
+}
+class Child extends Holder<Other> {
+  sub(base: Holder<Other>) { base.hidden.save() }
+}
+interface Entry<T> { optional?: T; fixed:Product; value:T }
+function unknown(x: Holder<Other>['maybe']){ x.save() }
+function maybe(x:Holder<Other>){ x.maybe.save() }
+function fixed(x:Holder<Other>){ x.optional.save() }
+function unguarded(x: Holder<Other>['optional']) { x.save() }
+function hidden(x:Holder<Other>){ x.hidden.save() }
+function secret(x:Holder<Other>){ x.secret.save() }
+function shared(x:Holder<Other>){ x.shared.save() }
+function staticKey(x:Holder<Other>['shared']) { x?.save() }
+function noSignature(x:Entry<Other>) { x.optional.save() }
+function mixed(x: Holder<Other | undefined>) { x.rest.save() }
+function notSame(x:Holder<Other>, y:Holder<Other>) { if(x.maybe) y.maybe.save() }
+function rebound(x:Holder<Other>) { if(x.optional) { x.optional = undefined; x.optional.save() } }`,
+    },
+    [],
+  );
+});
 
 it('prefers a nearer type declaration to an outer parameter with the same name', async () => {
   await assertCachedCalls(

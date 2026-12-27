@@ -479,8 +479,13 @@ export function tsQualifiedTypeLookupSpelling(
   // Index steps retain the complete qualified element. Parameter annotations
   // can also carry a normalized leaf that lost its namespace.
   const exact = written === typeRef.rawName;
-  const original = exact ? written : normalizeBindingType(written);
-  const spelling = tsAppliedName(original) ?? qualifiedTypeHead(original);
+  // A stored index result can retain the complete applied type while lookup
+  // uses its leaf. A user-defined models.List<T> is not its argument.
+  const applied = tsAppliedName(written);
+  const original =
+    exact || applied?.endsWith('.' + typeRef.rawName) ? written : normalizeBindingType(written);
+  const spelling =
+    (original === written ? applied : tsAppliedName(original)) ?? qualifiedTypeHead(original);
   const leaf = tsAppliedName(typeRef.rawName) ?? typeRef.rawName.trim();
   if (!QUALIFIED_NAME.test(spelling) || (!exact && !spelling.endsWith(`.${leaf}`))) {
     return undefined;

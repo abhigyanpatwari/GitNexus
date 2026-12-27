@@ -9,10 +9,20 @@ import { assertCachedCalls } from '../../../support/cached-calls.js';
 for (const ext of ['ts', 'tsx']) {
   it('captures calls and tagged templates inside decorator expressions in ' + ext, async () => {
     const tag = 'tag.' + ext;
+    const chain = 'chain.' + ext;
     const host = 'receiver.' + ext;
     const files = {
+      [chain]: `class Kit { tag(parts: TemplateStringsArray) { return (v: unknown, c: DecoratorContext) => {}; } }
+const kit = new Kit();
+function make(): Kit { return kit; }
+{ @(kit.tag\`\`) class A {} }
+{ class B { @(make().tag\`test\`) run() {} } }
+{ class C { @(kit.tag\`\`) run() {} } }
+export {};`,
       [tag]: `function deco(parts: TemplateStringsArray, ...values: number[]) { return (value: unknown, ctx: DecoratorContext) => {}; }
 function code() { return 42; }
+const mark = (_v: unknown, _ctx: DecoratorContext) => {};
+@mark! class Marker {}
 @(deco\`hello \${code()}\`) class C {
   @(deco\`method\`) run() {}
 }
@@ -25,16 +35,33 @@ function factory(): Provider { return new Provider(); }
 @(factory().decorate()) class C {}
 @((factory().decorate())) class D {}
 @(factory()['decorate']()) class E {}
+const provider = new Provider();
+@decorate!() class Direct {}
+@provider!.decorate() class Receiver {}
+@provider.decorate!() class Selected {}
+class Holder {
+  @provider /* 🧪 */ !.decorate!() run() {}
+}
 export const good = factory().decorate();`,
     };
     await assertCachedCalls(
       files,
       [
+        `File:${chain} -> Class:${chain}:Kit`,
+        `Class:${chain}:A -> Method:${chain}:Kit.tag#1`,
+        `Method:${chain}:B.run#0 -> Function:${chain}:make`,
+        `Method:${chain}:B.run#0 -> Method:${chain}:Kit.tag#1`,
+        `Method:${chain}:C.run#0 -> Method:${chain}:Kit.tag#1`,
         `Class:${tag}:C -> Function:${tag}:deco`,
         `Class:${tag}:C -> Function:${tag}:code`,
         `Method:${tag}:C.run#0 -> Function:${tag}:deco`,
         `File:${tag} -> Function:${tag}:deco`,
         `Function:${host}:factory -> Class:${host}:Provider`,
+        `File:${host} -> Class:${host}:Provider`,
+        `Class:${host}:Direct -> Function:${host}:decorate`,
+        `Class:${host}:Receiver -> Method:${host}:Provider.decorate#0`,
+        `Class:${host}:Selected -> Method:${host}:Provider.decorate#0`,
+        `Method:${host}:Holder.run#0 -> Method:${host}:Provider.decorate#0`,
         ...[`Class:${host}:C`, `Class:${host}:D`, `Class:${host}:E`, `File:${host}`].flatMap(
           (owner) => [
             `${owner} -> Function:${host}:factory`,
@@ -71,7 +98,17 @@ export const good = factory().decorate();`,
     const provider = getProviderForFile(file);
     assert.ok(provider);
     const parser = await createParserForLanguage(provider.id, file);
-    for (const expression of ['()', '(...args)', '(a,)', '(,a)', '(a,,b)', '(a']) {
+    for (const expression of [
+      '()',
+      '(...args)',
+      '(a,)',
+      '(,a)',
+      '(a,,b)',
+      '(a',
+      'x\n!()',
+      'x /*\n*/ !()',
+      'x!=y',
+    ]) {
       const source = '@' + expression + ' class C {}';
       const tree = parser.parse(source);
       assert.equal(tree.rootNode.hasError, true, source);

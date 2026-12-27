@@ -608,12 +608,12 @@ it('does not replace an external package imports target with the next array item
   }
 });
 
-it('inherits explicit CommonJS for a checkout inside a package', async () => {
+it.each(['plain', 'BOM'])('inherits explicit CommonJS from parent JSON (%s)', async (mode) => {
   const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-node-cjs-'));
   const repo = path.join(root, 'repo');
   try {
     writeFixtureRepo(root, {
-      'package.json': JSON.stringify({ type: 'commonjs' }),
+      'package.json': (mode === 'BOM' ? '\uFEFF' : '') + JSON.stringify({ type: 'commonjs' }),
       'repo/entry.js': `const { draw } = require('./paint');
 function render() { return draw(); }
 async function refused() {
@@ -1209,6 +1209,172 @@ it('decodes only native ESM subpaths inside a package without exports', async ()
   }
 });
 
+it('selects a nested CommonJS main after file probes and before the directory index', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-directory-main-'));
+  try {
+    const draw = 'exports.draw = function draw() {};';
+    const deep = 'd/'.repeat(24) + 'ink';
+    const files: Record<string, string> = {
+      'package.json': '{"workspaces":["packages/*"],"main":"./entry.js"}',
+      'entry.js': draw,
+      'index.js': draw,
+      'up/package.json': '{"main":".."}',
+      'up/index.js': draw,
+      'packages/lib/package.json': '{"name":"palette","type":"commonjs","main":"./root.js"}',
+      'packages/lib/index.js': draw,
+      'packages/lib/root.js': draw,
+      'packages/lib.js': draw,
+      'packages/lib/parent/package.json': '{"main":".."}',
+      'packages/lib/parent/index.js': draw,
+      'packages/lib/slash/package.json': '{"main":"./lib/"}',
+      'packages/lib/slash/lib.js': draw,
+      'packages/lib/slash/lib/index.js': draw,
+      'packages/lib/kit/package.json': '{"main":"./entry.js","exports":"./index.js"}',
+      'packages/lib/kit/entry.js': draw,
+      'packages/lib/kit/entry.ts': draw,
+      'packages/lib/kit/index.js': draw,
+      'packages/lib/sibling.js': draw,
+      'packages/lib/sibling/package.json': '{"main":"./brush"}',
+      'packages/lib/sibling/brush/index.js': draw,
+      'packages/lib/sibling/index.js': draw,
+      'packages/lib/plain/package.json': '{}',
+      'packages/lib/plain/index.js': draw,
+      [`packages/lib/${deep}/package.json`]: '{"main":"./ink.cjs"}',
+      [`packages/lib/${deep}/ink.cjs`]: draw,
+      [`packages/lib/${deep}/index.js`]: draw,
+      'packages/lib/broken/package.json': '{',
+      'packages/lib/broken/index.js': draw,
+    };
+    const specifiers = [
+      'kit',
+      'kit/',
+      'sibling',
+      'sibling/',
+      'plain/',
+      'parent',
+      'slash',
+      deep,
+      'broken',
+    ].map((tail) => 'palette/' + tail);
+    // A relative path can see the physical sibling of a workspace directory.
+    specifiers.push(
+      './packages/lib/kit',
+      './packages/lib/sibling/',
+      './packages/lib/parent',
+      '.',
+      './up',
+    );
+    for (const [i, name] of specifiers.entries()) {
+      files['use' + i + '.mjs'] = `import {draw} from '${name}'; export function render(){draw()}`;
+      files['use' + i + '.cjs'] = `const {draw}=require('${name}'); function render(){draw()}`;
+    }
+    writeFixtureRepo(root, files);
+    const targets = withWorkspacePackages(root, (linked: string) =>
+      nodeTargets(linked, specifiers),
+    );
+    assert.deepEqual(targets, [
+      [null, 'packages/lib/kit/entry.js'],
+      [null, 'packages/lib/kit/entry.js'],
+      [null, 'packages/lib/sibling.js'],
+      [null, 'packages/lib/sibling/brush/index.js'],
+      [null, 'packages/lib/plain/index.js'],
+      [null, 'packages/lib/index.js'],
+      [null, 'packages/lib/slash/lib.js'],
+      [null, `packages/lib/${deep}/ink.cjs`],
+      [null, 'ERR_INVALID_PACKAGE_CONFIG'],
+      [null, 'packages/lib/kit/entry.js'],
+      [null, 'packages/lib/sibling/brush/index.js'],
+      [null, 'packages/lib.js'],
+      [null, 'entry.js'],
+      [null, 'index.js'],
+    ]);
+    const selected: [string, string][] = [];
+    for (const [i, [, file]] of targets.entries()) {
+      if (Object.hasOwn(files, file)) selected.push(['use' + i + '.cjs', file]);
+    }
+    await assertModuleCalls(root, selected);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('validates CommonJS directory manifests inside and beyond the workspace scan', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-directory-config-'));
+  try {
+    const draw = 'exports.draw = function draw() {};';
+    const files: Record<string, string> = {};
+    const requests: string[] = [];
+    const expected: [null, string][] = [];
+    const selected: [string, string][] = [];
+    for (const prefix of ['', 'd/'.repeat(26)]) {
+      for (const [manifest, entry] of [
+        ['\uFEFF{"main":"./entry.js"}', 'entry.js'],
+        ['{"main":false}', 'index.js'],
+        ['null', null],
+        ['[]', null],
+        ['42', null],
+      ] as const) {
+        const dir = prefix + 'lib' + requests.length;
+        const caller = 'app' + requests.length + '.cjs';
+        files[dir + '/package.json'] = manifest;
+        files[dir + '/entry.js'] = draw;
+        files[dir + '/index.js'] = draw;
+        files[caller] = `const {draw}=require('./${dir}'); function render(){draw()}`;
+        requests.push('./' + dir);
+        expected.push([null, entry ? dir + '/' + entry : 'ERR_INVALID_PACKAGE_CONFIG']);
+        if (entry) selected.push([caller, dir + '/' + entry]);
+      }
+    }
+    writeFixtureRepo(root, files);
+    assert.deepEqual(nodeTargets(root, requests), expected);
+    await assertModuleCalls(root, selected);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('uses the linked root main without crossing package boundaries or inventing a URL', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-linked-main-'));
+  try {
+    const draw = 'exports.draw = function draw() {};';
+    const common = (name: string) => `const {draw}=require('${name}'); function render(){draw()}`;
+    const esm = (name: string) => `import {draw} from '${name}'; export function render(){draw()}`;
+    writeFixtureRepo(root, {
+      'package.json': '{"workspaces":["packages/*"]}',
+      'packages/ink/package.json': '{"name":"ink","main":"./lib/"}',
+      'packages/ink/lib.js': draw,
+      'packages/ink/lib/index.js': draw,
+      'packages/ink/index.js': draw,
+      'packages/dye/package.json': '{"name":"dye","main":"./lib/"}',
+      'packages/dye/lib/index.js': draw,
+      'packages/dye/index.js': draw,
+      'packages/outside/package.json': '{"name":"outside","main":"../decoy"}',
+      'packages/decoy.js': draw,
+      'ink.cjs': common('ink'),
+      'ink.mjs': esm('ink'),
+      'dye.cjs': common('dye'),
+      'dye.mjs': esm('dye'),
+      'outside.cjs': common('outside'),
+      'outside.mjs': esm('outside'),
+    });
+    const targets = withWorkspacePackages(root, (linked: string) =>
+      nodeTargets(linked, ['ink', 'dye', 'outside']),
+    );
+    assert.deepEqual(targets, [
+      [null, 'packages/ink/lib.js'],
+      ['packages/dye/lib/index.js', 'packages/dye/lib/index.js'],
+      ['ERR_MODULE_NOT_FOUND', 'MODULE_NOT_FOUND'],
+    ]);
+    await assertModuleCalls(root, [
+      ['ink.cjs', 'packages/ink/lib.js'],
+      ['dye.cjs', 'packages/dye/lib/index.js'],
+      ['dye.mjs', 'packages/dye/lib/index.js'],
+    ]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 it('keeps Node package URLs distinct from direct require paths', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-package-urls-'));
   try {
@@ -1245,6 +1411,7 @@ it('keeps Node package URLs distinct from direct require paths', async () => {
       'two%20words.js': draw,
       '100%.js': draw,
       '100%25.js': draw,
+      'dir/paint.js': draw,
       'dir%2Fitem.js': draw,
       'node%5Fmodules/item.js': draw,
     };
@@ -1264,6 +1431,11 @@ it('keeps Node package URLs distinct from direct require paths', async () => {
       'palette/modules',
       './two%20words.js',
       './100%.js',
+      './dir//../paint.js',
+      './paint.js/',
+      './paint.js/.',
+      './paint.js/%2e',
+      './paint.js/#extra',
     ];
     const rejected = ['#malformed', 'palette/slash', 'palette/'];
     for (const [i, name] of [...specifiers, ...rejected].entries()) {
@@ -1290,6 +1462,11 @@ it('keeps Node package URLs distinct from direct require paths', async () => {
       ['fallback.js', 'fallback.js'],
       ['two words.js', 'two%20words.js'],
       [null, '100%.js'],
+      ['dir/paint.js', 'paint.js'],
+      [null, 'MODULE_NOT_FOUND'],
+      [null, 'MODULE_NOT_FOUND'],
+      [null, 'MODULE_NOT_FOUND'],
+      [null, 'MODULE_NOT_FOUND'],
     ]);
     assert.deepEqual(nodeTargets(root, rejected), [
       [null, null],
@@ -1301,7 +1478,7 @@ it('keeps Node package URLs distinct from direct require paths', async () => {
       if (esm) selected.push(['entry-' + i + '.mjs', esm]);
       if (common !== 'MODULE_NOT_FOUND') selected.push(['entry-' + i + '.cjs', common]);
     }
-    assert.equal(selected.length, 23);
+    assert.equal(selected.length, 25);
     await assertModuleCalls(root, selected);
   } finally {
     await rm(root, { recursive: true, force: true });

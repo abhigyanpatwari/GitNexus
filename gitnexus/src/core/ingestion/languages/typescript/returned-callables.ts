@@ -24,7 +24,12 @@ import {
   lookupNameClaim,
 } from '../../scope-resolution/scope/walkers.js';
 
-import { sourceRangeKey, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
+import {
+  outerParenthesizedExpression,
+  sourceRangeKey,
+  syntheticCapture,
+  type SyntaxNode,
+} from '../../utils/ast-helpers.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import { immutableAliasTarget } from './callable-aliases.js';
 
@@ -71,7 +76,7 @@ export function captureFactoryReturn(facts: ReturnedCallables, value: SyntaxNode
       : range;
     return;
   }
-  const parent = value.parent;
+  const parent = outerParenthesizedExpression(value).parent;
   const factory = parent?.type === 'return_statement' ? parent.parent?.parent : parent;
   if (!factory) return;
   if (factory.type !== 'function_declaration') {
