@@ -127,26 +127,24 @@ async function scanImports(repoPath: string, knownCrates: Set<string>): Promise<
     const absPath = path.join(repoPath, relFile);
     let content: string;
     try {
-      content = await fs.readFile(absPath, 'utf-8');
+      content = codeOnly(await fs.readFile(absPath, 'utf-8'));
     } catch {
       continue;
     }
 
-    // Match patterns:
+    // Match patterns, also when rustfmt wraps the group over several lines:
     //   use crate_name::Type;
     //   use crate_name::module::Type;
     //   use crate_name::{Type1, Type2};
     //   use crate_name::module::{Type1, Type2};
-    const useRegex = /^use\s+(\w+)::/gm;
+    const useRegex = /^use\s+(\w+)::([^;]+)/gm;
     let match;
     while ((match = useRegex.exec(content)) !== null) {
       const crateName = match[1];
       const originalCrateName = normalizedCrates.get(crateName);
-      if (!originalCrateName) continue;
+      if (!originalCrateName || content[useRegex.lastIndex] !== ';') continue;
 
-      const { importPath, end } = readUsePath(content, useRegex.lastIndex);
-      useRegex.lastIndex = end;
-      if (importPath === null) continue;
+      const importPath = match[2].trim();
 
       // Handle grouped imports: {Type1, Type2, module::Type3}
       const braceMatch = importPath.match(/\{([^}]+)\}/);
@@ -170,37 +168,35 @@ async function scanImports(repoPath: string, knownCrates: Set<string>): Promise<
   return results;
 }
 
-/**
- * Read a `use` declaration from `start` to its `;`, over several lines when rustfmt wraps the
- * group, and leave out its comments. Block comments nest in Rust, so a pattern can't skip them.
- * The path is null for a declaration that never ends, such as an example inside a comment.
- */
-function readUsePath(content: string, start: number): { importPath: string | null; end: number } {
-  let importPath = '';
-  let commentDepth = 0;
-  for (let i = start; i < content.length; i += 1) {
-    const pair = content.slice(i, i + 2);
-    if (pair === '/*') {
-      commentDepth += 1;
-      i += 1;
-    } else if (commentDepth > 0) {
-      if (pair === '*/') {
-        commentDepth -= 1;
-        i += 1;
-      }
-    } else if (pair === '//') {
-      const lineEnd = content.indexOf('\n', i);
-      if (lineEnd === -1) break;
-      i = lineEnd;
-    } else if (content[i] === ';') {
-      return { importPath: importPath.trim(), end: i + 1 };
-    } else if (content[i] === '/') {
-      return { importPath: null, end: i };
-    } else {
-      importPath += content[i];
-    }
+/** A line comment, the start of a block comment, a string (raw or not, closed or not) or a character. */
+const COMMENT_OR_STRING =
+  /\/\/[^\n]*|\/\*|r(#*)"[\s\S]*?(?:"\1|$)|"(?:\\[\s\S]|[^"\\])*(?:"|$)|'(?:\\.[^'\n]*|[^\\'\n])'/g;
+
+/** Rust source with each comment and string replaced by a space: a `use` in one is not an import. */
+function codeOnly(source: string): string {
+  let code = '';
+  let end = 0;
+  let match;
+  COMMENT_OR_STRING.lastIndex = 0;
+  while ((match = COMMENT_OR_STRING.exec(source)) !== null) {
+    code += `${source.slice(end, match.index)} `;
+    end = COMMENT_OR_STRING.lastIndex;
+    if (match[0] === '/*') end = blockCommentEnd(source, end);
+    COMMENT_OR_STRING.lastIndex = end;
   }
-  return { importPath: null, end: content.length };
+  return code + source.slice(end);
+}
+
+/** Block comments nest in Rust, so a pattern can't find the end of one. */
+function blockCommentEnd(source: string, start: number): number {
+  const mark = /\/\*|\*\//g;
+  mark.lastIndex = start;
+  for (let depth = 1; depth > 0; ) {
+    const match = mark.exec(source);
+    if (!match) return source.length;
+    depth += match[0] === '/*' ? 1 : -1;
+  }
+  return mark.lastIndex;
 }
 
 /** Extract the final symbol name from a path like `module::submod::TypeName`. */

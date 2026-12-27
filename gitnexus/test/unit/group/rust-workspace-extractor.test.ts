@@ -361,6 +361,21 @@ describe('RustWorkspaceExtractor', () => {
       ['Bar', 'Foo'],
     ],
     ['through a module with a non-ASCII name', 'use shared::módulo::Foo;\n', ['Foo']],
+    [
+      'below a wrapped example in a block comment',
+      '/* don\'t "copy:\nuse shared::{\n    Ghost,\n};\n*/\nuse shared::Foo;\n',
+      ['Foo'],
+    ],
+    [
+      'below a wrapped example in a string',
+      'const CODE: &str = r#"\nuse shared::{\n    Ghost,\n};\n"#;\nuse shared::Foo;\n',
+      ['Foo'],
+    ],
+    [
+      'between quotes that are not strings',
+      "const Q: [char; 2] = ['\"', '\\''];\nuse shared::Foo;\nfn f<'a>(s: &'a str) {}\nuse shared::Bar; // \"\n",
+      ['Bar', 'Foo'],
+    ],
   ])('links a use declaration %s', async (_name, source, symbols) => {
     await writeCrates(source);
     expect(await linkedContracts()).toEqual(symbols.map((s) => `shared::${s}`));
