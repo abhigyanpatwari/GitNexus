@@ -191,6 +191,7 @@
         },
         "typescript/test/resolution/typescript-hoc-wrapped.test.ts",
         "typescript/test/resolution/typescript-hof-callbacks.test.ts",
+        "typescript/test/resolution/identity-wrapper.test.ts",
         "javascript/test/resolution/callable-alias-ownership.test.ts",
         {
           "test": "javascript/test/resolution/local-callable-aliases.test.ts",
@@ -461,6 +462,7 @@
         },
         "typescript/test/resolution/this-boundary.test.ts",
         "typescript/test/resolution/class-expression-owners.test.ts",
+        "typescript/test/resolution/super-constructors.test.ts",
         "typescript/test/resolution/class-value-members.test.ts",
         {
           "test": "typescript/test/resolution/static-getter-results.test.ts",
@@ -498,6 +500,7 @@
         "typescript/test/resolution/inherited-member-result.test.ts",
         "typescript/test/resolution/super-callable-fields.test.ts",
         "javascript/test/resolution/class-expression-owners.test.ts",
+        "javascript/test/resolution/super-constructors.test.ts",
         "javascript/test/resolution/has-method.test.ts",
         "typescript/test/resolution/has-method.test.ts"
       ]

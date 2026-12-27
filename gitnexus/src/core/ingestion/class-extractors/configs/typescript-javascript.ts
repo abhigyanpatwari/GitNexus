@@ -15,7 +15,7 @@ import {
   namespacePublications,
 } from '../../languages/typescript/namespace-exports.js';
 
-const classDeclarations = ['class_declaration', 'abstract_class_declaration'];
+const classDeclarations = new Set(['class_declaration', 'abstract_class_declaration']);
 const repeatedClasses = new WeakMap<SyntaxNode['tree'], ReadonlySet<number>>();
 const localDeclarationSites = [
   'enum_declaration',
@@ -49,7 +49,7 @@ function memberOwnerKey(declaration: SyntaxNode): string | undefined {
 
 function needsPosition(node: SyntaxNode): boolean {
   if (node.type === 'class') return true;
-  if (!classDeclarations.includes(node.type)) return false;
+  if (!classDeclarations.has(node.type)) return false;
   // A file-level object and a nested class can both publish Owner.method.
   // Keep the public graph IDs of module declarations and unique local classes.
   if (!localBlock(node)) return false;

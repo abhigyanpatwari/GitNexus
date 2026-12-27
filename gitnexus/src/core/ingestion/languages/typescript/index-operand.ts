@@ -874,13 +874,9 @@ export function createTsIndexOperandClassifier(
     const operand = tsIndexOperand(subscript, evidence);
     if (operand?.kind !== 'literal') return operand;
     const { value } = operand;
-    if (value !== NUMBER_PARAMETER && !value.startsWith('n:p:') && !value.startsWith('<enum>.'))
-      return operand;
+    if (!numericOperand(value) && !/^(?:[ph]:|<enum>\.)/u.test(value)) return operand;
     if (!guardedElement(subscript, receiver)) return operand;
-    return {
-      kind: 'literal',
-      value: value === NUMBER_PARAMETER ? GUARDED_NUMBER_PARAMETER : optionalOperand(value),
-    };
+    return { kind: 'literal', value: optionalOperand(value) };
   };
 }
 
@@ -989,8 +985,7 @@ function operandType(spelling: string): OperandType | undefined {
   if (isNumberParameter(spelling)) return 'number';
   if (INVALID_INDEX_TYPE_NAMES.has(spelling)) return 'invalid';
   if (spelling === 'numeric-string' || spelling.startsWith('n:')) return 'numeric-string';
-  if (spelling === WIDENED_STRING || spelling.startsWith('p:') || spelling.startsWith('h:'))
-    return 'string';
+  if (spelling === WIDENED_STRING || /^(?:optional:)?[ph]:/u.test(spelling)) return 'string';
   const named = indexKeyType(spelling);
   if (named) return named;
   return stringKey(decodeStringLiteral(spelling) ?? undefined);
@@ -1216,7 +1211,7 @@ function mayNameProperty(
 
 function exactProperty(operand: NonNullable<IndexRoute['operand']>): string | undefined {
   if (isNumberParameter(operand.value)) return 'number';
-  if (operand.kind === 'literal') return operand.value.replace(/^n:(?:optional:)?/u, '');
+  if (operand.kind === 'literal') return operand.value.replace(/^(?:n:)?optional:|^n:/u, '');
   const name = decodeStringLiteral(operand.value);
   if (name !== null) return propertyToken(name);
 }
@@ -1246,9 +1241,19 @@ function namedElement(
   return via.rejectOperand?.();
 }
 
+function numericOperand(key: string | undefined) {
+  return (
+    key === NUMBER_PARAMETER ||
+    key === 'number' ||
+    key?.startsWith('n:p:') ||
+    key?.startsWith('n:h:')
+  );
+}
+
 function optionalOperand(value: string): string {
-  if (value.startsWith('n:p:')) return 'n:optional:' + value.slice(2);
-  return value.startsWith('<enum>.') ? 'optional:' + value : value;
+  if (value === NUMBER_PARAMETER || value === 'number') return GUARDED_NUMBER_PARAMETER;
+  if (value.startsWith('n:')) return 'n:optional:' + value.slice(2);
+  return 'optional:' + value;
 }
 
 function resolveEnumOperand(via: IndexRoute): IndexRoute {
@@ -1295,9 +1300,7 @@ function unguardedNumericRead(via: IndexRoute) {
   const context = via.declarationContext;
   const key = via.operand?.value;
   return (
-    !!context &&
-    (key === NUMBER_PARAMETER || key?.startsWith('n:p:')) &&
-    checksIndexedReads(context.useSite.inScope, context.indexes)
+    !!context && numericOperand(key) && checksIndexedReads(context.useSite.inScope, context.indexes)
   );
 }
 
@@ -1500,7 +1503,8 @@ function constrainedTuple(name: string, context: NonNullable<IndexRoute['declara
 }
 
 function guardedPropertyValue(member: IndexProperty, operand?: string) {
-  if (!member.optional || operand?.startsWith('n:optional:')) return member.value;
+  if (!member.optional || operand?.startsWith('n:optional:') || operand?.startsWith('optional:'))
+    return member.value;
 }
 
 function indexMemberElement(

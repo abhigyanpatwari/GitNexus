@@ -136,12 +136,16 @@ it('keeps local default expressions distinct from live exports of the same decla
   const files: Record<string, string> = {
     'expr.mjs': 'export function f() { return 1; } export default f;',
     'arrow.mjs': 'export const f = () => 2; export default (f);',
+    'chain.mjs': 'export function f() { return 5; } const x = f, y = x; export default y;',
+    'wrapped.mjs':
+      "import { memo } from './factory.mjs'; export function f() {} export default memo(f);",
+    'factory.mjs': 'export function memo(value) { return value; }',
     'decl.mjs': 'export default function f() { return 3; } export { f };',
     'alias.mjs': 'function f() { return 4; } export { f, f as default };',
     'read.mjs': '',
   };
-  const calls: string[] = [];
-  for (const name of ['expr', 'arrow', 'decl', 'alias']) {
+  const calls = ['File:wrapped.mjs -> Function:factory.mjs:memo'];
+  for (const name of ['expr', 'arrow', 'chain', 'wrapped', 'decl', 'alias']) {
     files[name + '-a.mjs'] = `export { default as entry } from './${name}.mjs';`;
     files[name + '-b.mjs'] = `export { f as entry } from './${name}.mjs';`;
     files[name + '-both.mjs'] = `export * from './${name}-a.mjs'; export * from './${name}-b.mjs';`;
@@ -159,6 +163,11 @@ export function ${name}Direct() { return ${name}Value(); }
     const conflicts = resolutionOutcomes?.filter(
       (o) => o.kind === 'reexport-ambiguous' && o.name === 'entry',
     );
-    assert.deepEqual(conflicts?.map((o) => o.filePath).sort(), ['arrow-both.mjs', 'expr-both.mjs']);
+    assert.deepEqual(conflicts?.map((o) => o.filePath).sort(), [
+      'arrow-both.mjs',
+      'chain-both.mjs',
+      'expr-both.mjs',
+      'wrapped-both.mjs',
+    ]);
   });
 });

@@ -101,6 +101,8 @@ test('nullable results stay inside function and constructor signatures', () => {
     '<T>(cb: () => T) => User | Other | null',
     'new (value: string) => () => User | null',
     '() /* signature */ => { read(): User } | null',
+    '() /* signature */ => User | null',
+    'new (x: number) /*ok*/ => User | undefined',
   ]) {
     assert.deepEqual(nonNullableArms(signature), [signature]);
     assert.equal(stripNullableUnion(signature), signature);

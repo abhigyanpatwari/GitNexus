@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  extractBalancedBraces,
   jsDocImportBindings,
   jsDocImportNames,
   jsDocTagText,
@@ -12,6 +13,15 @@ import {
  * runs of whitespace. Each row is what the expression they replace returned.
  */
 describe('JSDoc text helpers', () => {
+  it('stops broken constraints at the next tag and skips quoted tag characters', () => {
+    expect(extractBalancedBraces('{Item @template T}', 0)).toBeNull();
+    const type = `import('./@scope/model.js').List<'@template'>`;
+    expect(extractBalancedBraces('{' + type + '} T', 0)).toEqual({
+      content: type,
+      end: type.length + 2,
+    });
+  });
+
   it('keeps real import names after inline and fenced examples', () => {
     const text = [
       '/** Example `@import { Wrong } from "x"`',

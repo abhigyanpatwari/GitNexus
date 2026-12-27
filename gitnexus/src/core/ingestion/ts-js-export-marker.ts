@@ -570,8 +570,9 @@ export function collectEsmExportEvidence(
       const published = defaultExportLocal(stmt, root);
       if (published !== undefined) {
         defaults.push(published);
-        if (!published.wrapped)
-          defaultToken = stmt.children.find((child) => child.type === 'default');
+        // Resolving a local alias preserves the declaration of the value.
+        // The default expression still creates a distinct module binding.
+        defaultToken = stmt.children.find((child) => child.type === 'default');
       }
     } else if (format !== 'esm' && hasTopLevelThisExportAssignment(stmt)) {
       commonJs = true;

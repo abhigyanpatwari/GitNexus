@@ -11,7 +11,7 @@ export interface PublishedExport {
 }
 
 interface AmbiguousExport {
-  readonly candidates: readonly [string] | readonly [string, string];
+  readonly candidates: readonly [PublishedExport, PublishedExport];
   readonly typeOnly?: true;
 }
 
@@ -58,17 +58,17 @@ function getOrCreate<K, V>(map: Map<K, V>, key: K, create: () => V): V {
   return value;
 }
 
-function isWeakVariable(state: ExportState): state is PublishedExport {
+function isWeakVariable(state: ExportState, sameBinding = false): state is PublishedExport {
   return (
     !('candidates' in state) &&
-    !state.bindingKey &&
+    (sameBinding || !state.bindingKey) &&
     state.def.type === 'Variable' &&
     state.def.isExported === undefined
   );
 }
 
-function witnessesOf(state: ExportState): readonly string[] {
-  return 'candidates' in state ? state.candidates : [state.def.nodeId];
+function witnessesOf(state: ExportState): readonly PublishedExport[] {
+  return 'candidates' in state ? state.candidates : [state];
 }
 
 function exportBindingKey(file: string, name: string): string {
@@ -82,7 +82,14 @@ function identity(exported: PublishedExport): string {
     : `namespace:${exported.namespaceTargetFile}`;
 }
 
-/** A deterministic refusal needs two witnesses, regardless of how many paths repeat them. */
+/** A copy keeps its identity when a longer path improves its declaration.
+ * Equal weak claims choose a stable owner, even across repeated cycles. */
+function preferredDeclaration(previous: PublishedExport, next: PublishedExport) {
+  if (!isWeakVariable(previous, true)) return previous;
+  if (!isWeakVariable(next, true)) return next;
+  return compareCodeUnits(previous.def.nodeId, next.def.nodeId) <= 0 ? previous : next;
+}
+
 function merge(previous: ExportState | undefined, next: ExportState): ExportState {
   if (previous === undefined) return next;
   if (!!previous.typeOnly !== !!next.typeOnly) return previous.typeOnly ? next : previous;
@@ -91,22 +98,36 @@ function merge(previous: ExportState | undefined, next: ExportState): ExportStat
     !('candidates' in next) &&
     identity(previous) === identity(next)
   )
-    return previous;
+    return preferredDeclaration(previous, next);
 
-  // An unmarked variable (including an ambient declaration) is weaker than a
-  // marked export. Equal weak claims use a stable owner across file orders.
+  // A distinct independent binding is explicit, even if its initializer is weak.
   const weakPrevious = isWeakVariable(previous);
   const weakNext = isWeakVariable(next);
-  if (weakPrevious && weakNext)
-    return compareCodeUnits(previous.def.nodeId, next.def.nodeId) <= 0 ? previous : next;
+  if (weakPrevious && weakNext) return preferredDeclaration(previous, next);
   if (weakPrevious || weakNext) return weakPrevious ? next : previous;
 
   return mergeAmbiguity(previous, next);
 }
 
+/** A copied name can become ambiguous upstream. Prefer the source's
+ * final declarations over an earlier weak value or copies of that value. */
+function compareWitnesses(a: PublishedExport, b: PublishedExport): number {
+  return (
+    Number(isWeakVariable(a, true)) - Number(isWeakVariable(b, true)) ||
+    Number(!!a.bindingKey) - Number(!!b.bindingKey) ||
+    compareCodeUnits(identity(a), identity(b))
+  );
+}
+
+/** Keep two binding identities until their declarations have converged. */
 function mergeAmbiguity(previous: ExportState, next: ExportState): ExportState {
-  const witnesses = new Set([...witnessesOf(previous), ...witnessesOf(next)]);
-  const [first, second] = [...witnesses].sort(compareCodeUnits);
+  const witnesses = new Map<string, PublishedExport>();
+  for (const value of [...witnessesOf(previous), ...witnessesOf(next)]) {
+    const key = identity(value);
+    const known = witnesses.get(key);
+    witnesses.set(key, known ? preferredDeclaration(known, value) : value);
+  }
+  const [first, second] = [...witnesses.values()].sort(compareWitnesses);
   if (
     'candidates' in previous &&
     previous.candidates[0] === first &&
@@ -114,7 +135,7 @@ function mergeAmbiguity(previous: ExportState, next: ExportState): ExportState {
   )
     return previous;
   return {
-    candidates: second === undefined ? [first] : [first, second],
+    candidates: [first, second],
     typeOnly: previous.typeOnly,
   };
 }
@@ -301,7 +322,9 @@ function collectAmbiguities(
         ambiguities.push({
           filePath,
           name,
-          candidateDefIds: state.candidates,
+          candidateDefIds: [...new Set(state.candidates.map(({ def }) => def.nodeId))].sort(
+            compareCodeUnits,
+          ),
         });
       }
     }

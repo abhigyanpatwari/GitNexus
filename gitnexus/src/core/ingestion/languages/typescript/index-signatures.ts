@@ -264,8 +264,7 @@ function recordNamedProperty(
 ) {
   fact.namedProperties ??= [];
   const property: IndexProperty = { name, value };
-  // Numeric operands retain the guard on the selected slot.
-  if (member && numericPropertyName(name) && member.children.some((child) => child.type === '?'))
+  if (member?.type === 'optional_parameter' || member?.children.some((child) => child.type === '?'))
     property.optional = true;
   fact.namedProperties.push(property);
 }
@@ -488,7 +487,7 @@ function recordParameterKeys(fact: IndexSignature, member: SyntaxNode) {
       if (bindings === 'unknown' || bindings.has(value.constructed.split('.', 1)[0]))
         value = undefined;
     }
-    recordNamedProperty(fact, canonicalTypeScriptName(key.text), value);
+    recordNamedProperty(fact, canonicalTypeScriptName(key.text), value, parameter);
   }
 }
 

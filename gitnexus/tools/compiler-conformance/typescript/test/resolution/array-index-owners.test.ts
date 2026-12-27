@@ -17,15 +17,15 @@ import { compilerReport } from '../../compiler-report.mjs';
 
 // Every target here has a single method declaration. Check its exact span
 // together with the compiler's caller before checking the same graph on replay.
-function verifyArrayCalls({ graph, repoPath }: PipelineResult) {
-  const { CALLS, publishedCalls } = compilerReport(repoPath);
+function arrayCallSites({ CALLS, publishedCalls }: ReturnType<typeof compilerReport>) {
   assert.equal(CALLS.sites.length, publishedCalls.length);
-  comparePublishedCalls(
-    CALLS.sites.map((site, i) => ({ ...site, caller: publishedCalls[i].caller })),
-    locatedCalls(graph),
-    [],
-  );
-  return CALLS.sites.map(({ target }) => target);
+  return CALLS.sites.map((site, i) => ({ ...site, caller: publishedCalls[i].caller }));
+}
+
+function verifyArrayCalls({ graph, repoPath }: PipelineResult) {
+  const calls = arrayCallSites(compilerReport(repoPath));
+  comparePublishedCalls(calls, locatedCalls(graph), []);
+  return calls.map(({ target }) => target);
 }
 
 it('respects the inner tuple alias when mutable and readonly arrays override different slots', async () => {
@@ -1184,4 +1184,57 @@ export function both() { log(key); { check(key); return Table[key].save(); } log
   writeFixtureRepo(root, files);
   const { counts } = await compareProject(root, { workerPoolSize: 1 });
   assert.equal(counts.CALLS, 14);
+});
+
+it('retains the guard on named parameter properties and widened numeric reads on replay', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-optional-index-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fixture = await createFileResultsFixture(
+    root,
+    {
+      'tsconfig.json': JSON.stringify({
+        compilerOptions: { strict: true, noUncheckedIndexedAccess: true, types: [], noEmit: true },
+      }),
+      'app.ts': `class Item { run() {} }
+interface Bag { [n: number]: Item; foo?: Item; bar: Item; "odd-key"?: Item }
+class Row { [n: number]: Item; constructor(public item?: Item) {} }
+export function missing(b: Bag) { b['foo'].run() }
+export function guarded(b: Bag) { b['foo']?.run() }
+export function present(b: Bag) { b['bar'].run() }
+export function parameter(r: Row) { r['item'].run() }
+export function checked(r: Row) { r['item']?.run() }
+export function wide(xs: Item[]) { let i = 0; xs[i].run() }
+export function wideSafe(xs: Item[]) { let i = 0; xs[i]?.run() }
+export function slot(t: [Item]) { t[0].run() }
+export function hashed(b: Bag) { b['odd-key']?.run() }
+export function asserted(r: Row) { r['item']!.run() }
+export function indirect(b: Bag) { const key = 'foo'; b[key]?.run() }
+export function narrow(xs: [Item, Item]) { let i = 0; xs[i]?.run() }
+export function unsafe(xs: [Item, Item]) { let i = 0; xs[i].run() }`,
+    },
+    bundledParseWorker,
+  );
+  // TypeScript still selects the method at an unsafe read. Require a
+  // diagnostic at exactly those four receivers and no graph edge for them.
+  const calls = arrayCallSites(
+    compilerReport(fixture.repo, [
+      'app.ts:4:34 TS2532',
+      'app.ts:7:36 TS2532',
+      'app.ts:9:46 TS2532',
+      'app.ts:16:54 TS2532',
+    ]),
+  );
+  assert.equal(calls.length, 13);
+  const expected = calls.filter(({ start }) =>
+    [5, 6, 8, 10, 11, 12, 13, 14, 15].includes(Number(start.split(':')[0])),
+  );
+  assert.equal(expected.length, 9);
+  for (const pass of ['cold', 'reuse'] as const) {
+    const result = await fixture.run(pass);
+    if (pass === 'reuse') {
+      assert.equal(result.reparsedFileCount, 0);
+      assert.equal(result.parseCacheHitFileCount, 1);
+    }
+    comparePublishedCalls(expected, locatedCalls(result.graph), []);
+  }
 });

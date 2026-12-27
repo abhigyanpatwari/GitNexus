@@ -37,6 +37,84 @@ const mkScope = (id: ScopeId, filePath: string): Scope => ({
 
 describe('exclusive wildcard order independence', () => {
   it.each([
+    ['Function', true],
+    ['Variable', undefined],
+  ] as const)('updates a copied export after a later %s wins through a cycle', (kind, marked) => {
+    const stars = (name: string, ...sources: string[]) =>
+      mkFile(name, {
+        parsedImports: sources.map((targetRaw) => ({ kind: 'wildcard', targetRaw })),
+      });
+    const initial = mkFile('z', { localDefs: [def('z:x', 'z', 'Variable', 'x')] });
+    const later = mkFile('a', { localDefs: [def('a:x', 'a', kind, 'x', marked)] });
+    const barrel = stars('barrel', 'z', 'long', 'back');
+    const copy = mkFile('copy', {
+      parsedImports: [
+        {
+          kind: 'reexport',
+          targetRaw: 'barrel',
+          importedName: 'x',
+          localName: 'value',
+          createsExportBinding: true,
+          exportsOnly: true,
+        },
+      ],
+    });
+    const files = [
+      barrel,
+      initial,
+      later,
+      copy,
+      stars('long', 'middle'),
+      stars('middle', 'short'),
+      stars('short', 'a'),
+      stars('back', 'barrel'),
+      stars('repeat', 'copy', 'diamond'),
+      stars('diamond', 'copy', 'repeat'),
+      mkFile('other', { parsedImports: copy.parsedImports }),
+      stars('conflict', 'other', 'diamond'),
+      stars('forwarded', 'conflict'),
+    ];
+    const reader = mkFile('reader', {
+      parsedImports: ['copy', 'diamond'].map((targetRaw) => ({
+        kind: 'named',
+        targetRaw,
+        importedName: 'value',
+        localName: targetRaw,
+      })),
+    });
+    for (const ordering of [files, [...files].reverse()]) {
+      const hooks = {
+        resolveImportTarget: (name: string) => name,
+        namedImportsBindTopLevelOnly: true,
+        wildcardCollisionIsAmbiguous: true,
+      };
+      const result = finalizeScopeModel([...ordering, reader], { hooks });
+      // Two distinct copies still conflict, even with one final declaration.
+      expect(result.stats.ambiguousWildcardExports).toEqual([
+        { filePath: 'conflict', name: 'value', candidateDefIds: ['a:x'] },
+        { filePath: 'forwarded', name: 'value', candidateDefIds: ['a:x'] },
+      ]);
+      expect(result.imports.edgesAt(reader.moduleScope)?.map((edge) => edge.targetDefId)).toEqual([
+        'a:x',
+        'a:x',
+      ]);
+      if (!marked) continue;
+      // The same source can instead turn out to have conflicting owners.
+      const clash = ordering.map((file) =>
+        file.filePath === 'short' ? stars('short', 'a', 'b') : file,
+      );
+      clash.push(mkFile('b', { localDefs: [def('b:x', 'b', 'Function', 'x', true)] }));
+      const refused = finalizeScopeModel([...clash, reader], { hooks });
+      expect(refused.imports.edgesAt(reader.moduleScope)?.map((edge) => edge.linkStatus)).toEqual([
+        'unresolved',
+        'unresolved',
+      ]);
+      for (const witness of refused.stats.ambiguousWildcardExports)
+        expect(witness.candidateDefIds).toEqual(['a:x', 'b:x']);
+    }
+  });
+
+  it.each([
     ['Variable', undefined, 'a:x', []],
     ['Function', true, undefined, ['a:x', 'b:x']],
   ] as const)('selects stable %s evidence with three owners', (kind, marked, owner, witnesses) => {

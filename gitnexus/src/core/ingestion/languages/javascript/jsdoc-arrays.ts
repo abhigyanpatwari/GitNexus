@@ -73,10 +73,8 @@ const IDENTIFIER = String.raw`[$_\p{ID_Start}][$\u200C\u200D\p{ID_Continue}]*`;
 // Punctuation and letters adjacent to an @ are part of the prose.
 const TAG_START = String.raw`(?:^/\*\*|^[ \t]*\*|^|\s)@`;
 const IMPORT_TAG = new RegExp(String.raw`${TAG_START}import\s`, 'gmu');
-const JSDOC_ALIAS = new RegExp(
-  String.raw`${TAG_START}(?:typedef\s+(?:\{[^@]*?\}\s*)?|callback\s+)(${IDENTIFIER})(?=\s|\*/|$)`,
-  'gmu',
-);
+const JSDOC_ALIAS = new RegExp(String.raw`${TAG_START}(typedef|callback)\s+`, 'gmu');
+const ALIAS_NAME = new RegExp(String.raw`\s*(${IDENTIFIER})(?=\s|\*/|$)`, 'uy');
 
 /**
  * The binding list of each `@import … from '…'` tag: the text between the tag
@@ -120,7 +118,15 @@ export function jsDocTagText(text: string): string {
 
 function* jsDocArrayNames(text: string): Iterable<string> {
   const tags = jsDocTagText(text);
-  for (const [, name] of tags.matchAll(JSDOC_ALIAS)) yield name;
+  for (const tag of tags.matchAll(JSDOC_ALIAS)) {
+    const start = tag.index + tag[0].length;
+    const type =
+      tag[1] === 'typedef' && tags[start] === '{' ? extractBalancedBraces(tags, start) : undefined;
+    if (type === null) continue;
+    ALIAS_NAME.lastIndex = type?.end ?? start;
+    const name = ALIAS_NAME.exec(tags)?.[1];
+    if (name) yield name;
+  }
   if (tags.includes('@import')) yield* importNamesInTags(tags);
 }
 
@@ -155,13 +161,16 @@ function arrayContainerShadows(matches: readonly CaptureMatch[], root: SyntaxNod
 const FORWARDED_TYPE = new RegExp(
   String.raw`^/\*\*\s*@template\s+(?<param>${IDENTIFIER})\s+@typedef\s+\{\s*` +
     String.raw`import\s*\(\s*(?<quote>['"])(?<source>[^"'\\\r\n]+)\k<quote>\s*\)\s*\.\s*` +
-    String.raw`(?<name>${IDENTIFIER})\s*<\s*\k<param>\s*>\s*\}\s+(?<alias>${IDENTIFIER})\s*\*/$`,
+    String.raw`(?<name>${IDENTIFIER})\s*<\s*\k<param>\s*>\s*\}\s+(?<alias>${IDENTIFIER})\s*$`,
   'u',
 );
 
 function forwardedType(doc: SyntaxNode, alias: string) {
-  if (!doc.text.includes('import')) return;
-  const target = FORWARDED_TYPE.exec(joinJsDocLines(doc.text))?.groups;
+  const text = doc.text;
+  if (!text.includes('import') || !text.endsWith('*/')) return;
+  // Strip the delimiter before joining continuation lines. The final
+  // star of a multiline comment is not part of the last tag.
+  const target = FORWARDED_TYPE.exec(joinJsDocLines(text.slice(0, -2)))?.groups;
   if (target?.alias !== alias) return;
   return buildImportMatch(doc, {
     kind: 'named-alias',
@@ -264,8 +273,10 @@ export function extractBalancedBraces(
   let i = openIdx + 1;
   while (i < text.length) {
     const ch = text[i];
+    // A new tag cannot continue a broken type. Quoted paths and literal
+    // types can contain @ and are consumed as a unit below.
     const after = skipQuotedLiteral(text, i);
-    if (after === null) return null;
+    if (after === null || ch === '@') return null;
     if (after !== i) {
       i = after;
       continue;
@@ -475,6 +486,18 @@ export function jsDocArrayTypeCaptures(
     const container = ARRAY_APPLICATION.exec(type.replace(/\s+/gu, ''))?.[1];
     if (container) containers ??= arrayContainerShadows(matches, node.tree.rootNode);
     if (!shadowed(scope, type.match(TYPE_NAMES) ?? [], container, containers)) return result;
+    // A local container owns the call. Normalizing ReadonlyArray<Item>
+    // as a built-in would transfer its methods to Item.
+    if (
+      container &&
+      shadowed(scope, [container], container, containers) &&
+      !shadowed(scope, [container])
+    ) {
+      return {
+        '@type-binding.type': { ...capture, text: container },
+        '@jsdoc.shadowed-array': syntheticCapture('@jsdoc.shadowed-array', node, '1'),
+      };
+    }
     return {
       ...result,
       '@jsdoc.shadowed-array': syntheticCapture('@jsdoc.shadowed-array', node, '1'),

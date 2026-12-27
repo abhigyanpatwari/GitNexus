@@ -421,6 +421,46 @@ export function read(rows) {
   );
 });
 
+it('retains the forwarded JSDoc container across scoped paths and closing lines', async () => {
+  const list = `/** @template V */
+export class List { save() {} }`;
+  const read = (source: string, close: string) => `class Blue { save() {} }
+/** @template X
+ * @typedef {import('${source}').List<X>} ReadonlyArray${close}*/
+/** @param {ReadonlyArray<Blue>} rows */
+export function read(rows) { rows.save(); }`;
+  const files = {
+    '@scope/model.js': list,
+    'model.js': list,
+    'inline.js': read('./@scope/model.js', ' '),
+    'separate.js': read('./model.js', '\n '),
+    'both.js': read('./@scope/model.js', '\r\n '),
+    'ordinary.js': read('./model.js', ' '),
+  };
+  await assertCachedCalls(
+    files,
+    [
+      'Function:both.js:read -> Method:@scope/model.js:List.save#0',
+      'Function:inline.js:read -> Method:@scope/model.js:List.save#0',
+      'Function:ordinary.js:read -> Method:model.js:List.save#0',
+      'Function:separate.js:read -> Method:model.js:List.save#0',
+    ],
+    ({ repoPath, graph }) => {
+      const report = javascriptReport({
+        root: repoPath,
+        files: Object.keys(files),
+        names: new Set(['save']),
+      });
+      assert.deepEqual(report.diagnostics, []);
+      assert.equal(report.publishedCalls.length, 4);
+      comparePublishedCalls(report.publishedCalls, locatedCalls(graph), []);
+      const imports = Array.from(graph.iterRelationshipsByType('IMPORTS'));
+      assert.equal(imports.length, 4);
+      for (const edge of imports) assert.equal(edge.reason, 'javascript-scope: import (type-only)');
+    },
+  );
+});
+
 it('declines missing or conflicting JSDoc typedef owners', async () => {
   const declaration = `/** @template X @typedef {import('./model.js').List<X>} ReadonlyArray */`;
   const read = `class Blue { save() {} }
