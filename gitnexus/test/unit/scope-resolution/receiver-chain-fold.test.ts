@@ -367,6 +367,19 @@ it('preserves the selected member only on the final repeated subscript in a comp
 });
 
 describe('foldReceiverChain — index step', () => {
+  it('keeps the selected definition when the element spelling would bind a different class', () => {
+    const item = fold('3|svc|cgetItems|i');
+    expect(item?.qualifiedName).toBe('Item');
+    const result = foldIn(ctx, '3|repos|i', {
+      elementTypeOf: (_type, route) => {
+        if (route.kind === 'index' && route.elementResult && item)
+          route.elementResult.binding = { definition: item, scope: ctx.inScope };
+        return 'User';
+      },
+    });
+    expect(result).toBe(item);
+  });
+
   it('only falls back to a known textual receiver when the chain is incomplete', () => {
     // The text alone names a valid receiver. A rejected step must veto that guess.
     const resolve = (receiverChain: string) =>

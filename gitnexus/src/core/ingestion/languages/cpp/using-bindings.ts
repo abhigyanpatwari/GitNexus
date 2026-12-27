@@ -12,7 +12,9 @@ import type {
 } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { findClassBindingInScope, isClassLike } from '../../scope-resolution/scope/walkers.js';
+import { isCppAnonymousNamespaceScope } from './file-local-linkage.js';
 import { isCppInlineNamespaceScope } from './inline-namespaces.js';
+import { cppTypeNameAt } from './member-lookup.js';
 import { cppIncludeClosure, createIncludeClosure } from './include-closure.js';
 import { isCppNamespaceQualifierShadowed } from './qualified-name-claims.js';
 
@@ -158,6 +160,9 @@ function owningScope(parsed: ParsedFile, range: Range): Scope | undefined {
 interface NamespaceNode {
   readonly scope: Scope;
   readonly inlineChildren: NamespaceNode[];
+  unnamedChildren?: NamespaceNode[];
+  /** A::B introduces A, but B's members are not members of A. */
+  readonly prefixOnly?: true;
 }
 
 function validUsingDeclaration(declaration: CppUsingDeclaration): boolean {
@@ -180,6 +185,56 @@ function usingDeclarations(parsed: ParsedFile): readonly CppUsingDeclaration[] {
   return Array.isArray(raw) && raw.every(validUsingDeclaration) ? raw : [];
 }
 
+// Unnamed namespaces contribute a real step to the enclosing scope walk.
+export const CPP_UNNAMED_NAMESPACE = '<unnamed>';
+
+/** A nested namespace specifier contributes several segments in one scope. */
+export function cppNamespaceName(scope: Scope): string | undefined {
+  const name = scope.ownedDefs.find((def) => def.type === 'Namespace')?.qualifiedName;
+  return name?.slice(name.lastIndexOf('.') + 1) ?? cppTypeNameAt(scope.filePath, scope.range)?.name;
+}
+
+function namespaceSegment(scope: Scope): string | undefined {
+  if (scope.kind !== 'Namespace') return;
+  const name = cppNamespaceName(scope);
+  if (name !== undefined) return name;
+  if (isCppAnonymousNamespaceScope(scope.id)) return CPP_UNNAMED_NAMESPACE;
+}
+
+function registerNamespace(
+  namespaces: Map<string, NamespaceNode[]>,
+  path: string,
+  node: NamespaceNode,
+) {
+  const register = (name: string, entry: NamespaceNode) => {
+    const group = namespaces.get(name);
+    if (group) group.push(entry);
+    else namespaces.set(name, [entry]);
+  };
+  register(path, node);
+  const { scope } = node;
+  if (scope.kind !== 'Namespace') return;
+  const nested = cppTypeNameAt(scope.filePath, scope.range)?.name;
+  if (!nested) return;
+  for (let dot = nested.indexOf('.'); dot >= 0; dot = nested.indexOf('.', dot + 1)) {
+    const prefix = path.slice(0, path.length - nested.length + dot);
+    register(prefix, { scope, inlineChildren: [], prefixOnly: true });
+  }
+}
+
+function linkNamespaceChildren(nodes: ReadonlyMap<ScopeId, NamespaceNode>): void {
+  for (const node of nodes.values()) {
+    const { scope } = node;
+    const parent = scope.parent && nodes.get(scope.parent);
+    if (!parent) continue;
+    if (isCppInlineNamespaceScope(scope.id)) parent.inlineChildren.push(node);
+    else if (isCppAnonymousNamespaceScope(scope.id)) {
+      parent.unnamedChildren ??= [];
+      parent.unnamedChildren.push(node);
+    }
+  }
+}
+
 function createNamespaceLookup(
   parsedFiles: readonly ParsedFile[],
   getScope: (id: ScopeId) => Scope | undefined,
@@ -193,10 +248,8 @@ function createNamespaceLookup(
     const parts: string[] = [];
     let current: Scope | undefined = scope;
     while (current !== undefined) {
-      if (current.kind === 'Namespace') {
-        const name = current.ownedDefs.find((def) => def.type === 'Namespace')?.qualifiedName;
-        if (name !== undefined) parts.unshift(name.split('.').pop()!);
-      }
+      const name = namespaceSegment(current);
+      if (name !== undefined) parts.unshift(name);
       current = current.parent === null ? undefined : getScope(current.parent);
     }
     const result = parts.join('.');
@@ -210,17 +263,93 @@ function createNamespaceLookup(
       if (path === '' && scope.kind !== 'Module') continue;
       const node: NamespaceNode = { scope, inlineChildren: [] };
       nodes.set(scope.id, node);
-      const group = namespaces.get(path) ?? [];
-      group.push(node);
-      namespaces.set(path, group);
+      registerNamespace(namespaces, path, node);
     }
   }
-  for (const node of nodes.values()) {
-    if (node.scope.parent !== null && isCppInlineNamespaceScope(node.scope.id)) {
-      nodes.get(node.scope.parent)?.inlineChildren.push(node);
-    }
-  }
+  linkNamespaceChildren(nodes);
   return { namespacePath, namespaces };
+}
+
+function usingTarget(
+  declaration: CppUsingDeclaration,
+  owner: Scope,
+  { namespacePath, namespaces }: ReturnType<typeof createNamespaceLookup>,
+  visible: (scope: Scope) => boolean,
+  alias?: (path: string) => string | undefined,
+) {
+  const spelling = declaration.namespace.trim();
+  const parts = spelling
+    .replace(/^::/, '')
+    .split('::')
+    .map((part) => part.trim());
+  let prefix = spelling.startsWith('::') ? '' : namespacePath(owner);
+  const opened = (parent: string) => {
+    let path = parent;
+    for (const part of parts) {
+      const name = path ? path + '.' + part : part;
+      path = alias?.(name) ?? name;
+    }
+    if (namespaces.get(path)?.some(({ scope }) => visible(scope))) return path;
+  };
+  while (true) {
+    const unnamed = prefix ? prefix + '.' + CPP_UNNAMED_NAMESPACE : CPP_UNNAMED_NAMESPACE;
+    const target = opened(prefix) ?? opened(unnamed);
+    if (target !== undefined) return target;
+    if (prefix === '') return;
+    prefix = prefix.slice(0, Math.max(0, prefix.lastIndexOf('.')));
+  }
+}
+
+function appendUsingMembers(
+  declaration: CppUsingDeclaration,
+  scope: Scope,
+  filePath: string,
+  members: Map<string, BindingRef[]>,
+) {
+  // A named using snapshots the declarations visible at that point.
+  const after = (ref: BindingRef) =>
+    declaration.name !== undefined &&
+    ref.def.filePath === filePath &&
+    ref.declarationRange !== undefined &&
+    compare(ref.declarationRange, declaration.range) > 0;
+
+  const append = (name: string, refs: readonly BindingRef[]) => {
+    const bucket = members.get(name) ?? [];
+    for (const ref of refs) {
+      if (ref.def.type === 'Namespace' || after(ref)) continue;
+      if (!bucket.some((entry) => entry.def.nodeId === ref.def.nodeId)) bucket.push(ref);
+    }
+    if (bucket.length) members.set(name, bucket);
+  };
+  if (declaration.name !== undefined) {
+    const refs = scope.bindings.get(declaration.name);
+    if (refs) append(declaration.name, refs);
+  } else {
+    for (const [name, refs] of scope.bindings) append(name, refs);
+  }
+}
+
+/** An unnamed namespace introduces an implicit using-directive. Search the
+ * direct members of every reopening and its inline namespaces as one group. */
+function appendUsingGroup(
+  group: readonly NamespaceNode[],
+  declaration: CppUsingDeclaration,
+  filePath: string,
+  visible: (scope: Scope) => boolean,
+  members: Map<string, BindingRef[]>,
+) {
+  const pending = [...group];
+  let unnamed: NamespaceNode[] | undefined;
+  for (let node = pending.pop(); node; node = pending.pop()) {
+    if (node.prefixOnly || !visible(node.scope)) continue;
+    pending.push(...node.inlineChildren);
+    if (node.unnamedChildren) {
+      unnamed ??= [];
+      unnamed.push(...node.unnamedChildren);
+    }
+    appendUsingMembers(declaration, node.scope, filePath, members);
+  }
+  return unnamed;
 }
 
 function resolveUsingMembers(
@@ -228,154 +357,242 @@ function resolveUsingMembers(
   owner: Scope,
   filePath: string,
   visible: ReadonlySet<string>,
-  { namespacePath, namespaces }: ReturnType<typeof createNamespaceLookup>,
+  lookup: ReturnType<typeof createNamespaceLookup>,
+  aliases?: ReadonlyMap<string, NamespaceAliasTarget>,
 ) {
-  const raw = declaration.namespace.replaceAll('::', '.').replace(/^\./, '');
-  let prefix = declaration.namespace.startsWith('::') ? '' : namespacePath(owner);
-  let target: string | undefined;
-  while (true) {
-    const candidate = prefix === '' ? raw : `${prefix}.${raw}`;
-    if (namespaces.has(candidate)) {
-      target = candidate;
-      break;
-    }
-    if (prefix === '') break;
-    prefix = prefix.includes('.') ? prefix.slice(0, prefix.lastIndexOf('.')) : '';
-  }
+  const target = usingTarget(
+    declaration,
+    owner,
+    lookup,
+    (scope) =>
+      visible.has(scope.filePath) &&
+      (scope.filePath !== filePath || compare(scope.range, declaration.range) <= 0),
+    (path) => {
+      const alias = aliases?.get(path);
+      if (alias?.availableFrom && compare(alias.availableFrom, declaration.range) > 0) return;
+      return alias?.target;
+    },
+  );
+  return membersOfTarget(
+    target,
+    declaration,
+    filePath,
+    (scope) => visible.has(scope.filePath),
+    lookup,
+  );
+}
+
+function membersOfTarget(
+  target: string | undefined,
+  declaration: CppUsingDeclaration,
+  filePath: string,
+  visible: (scope: Scope) => boolean,
+  lookup: ReturnType<typeof createNamespaceLookup>,
+) {
   if (target === undefined) return undefined;
   const members = new Map<string, BindingRef[]>();
-  const pending = [...(namespaces.get(target) ?? [])];
-  while (pending.length > 0) {
-    const node = pending.pop()!;
-    if (!visible.has(node.scope.filePath)) continue;
-    pending.push(...node.inlineChildren);
-    for (const [name, refs] of node.scope.bindings) {
-      if (declaration.name !== undefined && declaration.name !== name) continue;
-      const bucket = members.get(name) ?? [];
-      for (const ref of refs) {
-        if (ref.def.type === 'Namespace') continue;
-        // A named using snapshots the declarations visible at that point.
-        if (
-          declaration.name !== undefined &&
-          ref.def.filePath === filePath &&
-          ref.declarationRange !== undefined &&
-          compare(ref.declarationRange, declaration.range) > 0
-        )
-          continue;
-        if (!bucket.some((entry) => entry.def.nodeId === ref.def.nodeId)) bucket.push(ref);
-      }
-      members.set(name, bucket);
-    }
+  let group = lookup.namespaces.get(target);
+  while (group) {
+    group = appendUsingGroup(group, declaration, filePath, visible, members);
+    // Qualified lookup stops at a direct declaration. A using-directive
+    // also nominates the namespaces reached by its implicit directives.
+    if (declaration.name !== undefined && members.size > 0) break;
   }
   return { target, members };
+}
+
+// Inheritance runs before ordinary namespace bindings are populated. Reuse
+// the pre-finalize lookup and its include order for dependent base names.
+function baseImports(lookup: ReturnType<typeof createNamespaceLookup>) {
+  type Import = { at: Range; target?: string };
+  const sources = new Map<string, Import[]>();
+  const add = (file: string, owner: Scope, name: string, at: Range, target?: string) => {
+    const key = `${file}\0${lookup.namespacePath(owner)}\0${name}`;
+    const entries = sources.get(key) ?? [];
+    entries.push({ at, target });
+    sources.set(key, entries);
+  };
+  const importedAt = (file: string, path: string, name: string, before: Range) => {
+    let target: string | undefined;
+    for (const entry of sources.get(`${file}\0${path}\0${name}`) ?? []) {
+      if (compare(end(entry.at), before) > 0) continue;
+      const next = entry.target;
+      if (next === undefined || (target !== undefined && next !== target)) return null;
+      target = next;
+    }
+    return target;
+  };
+  return { add, importedAt };
+}
+
+interface NamedUsing {
+  readonly name: string;
+  readonly owner: Scope;
+  readonly declaration: CppUsingDeclaration;
+}
+
+function namedUsingsByFile(parsedFiles: readonly ParsedFile[]) {
+  const namedByFile = new Map<string, NamedUsing[]>();
+  for (const parsed of parsedFiles) {
+    const named: NamedUsing[] = [];
+    for (const declaration of usingDeclarations(parsed)) {
+      if (declaration.alias !== undefined) continue;
+      const name = declaration.name;
+      if (!name) continue;
+      const owner = owningScope(parsed, declaration.range);
+      if (owner?.kind === 'Module' || owner?.kind === 'Namespace')
+        named.push({ name, owner, declaration });
+    }
+    if (named.length) namedByFile.set(parsed.filePath, named);
+  }
+  return namedByFile;
+}
+
+type ResolveInclude = (
+  parsed: ParsedFile,
+  imported: ParsedImport,
+) => string | readonly string[] | null;
+
+function headerGraph(parsedFiles: readonly ParsedFile[], resolveInclude: ResolveInclude) {
+  const includes = new Map<string, HeaderEvent[]>();
+  for (const parsed of parsedFiles) {
+    const edges: HeaderEvent[] = [];
+    for (const imported of parsed.parsedImports) {
+      if (imported.kind !== 'wildcard' || imported.atRange === undefined) continue;
+      const target = resolveInclude(parsed, imported);
+      if (typeof target === 'string') edges.push({ header: target, range: imported.atRange });
+    }
+    includes.set(parsed.filePath, edges);
+  }
+  const visibleFiles = createIncludeClosure((filePath) =>
+    (includes.get(filePath) ?? []).map((edge) => edge.header),
+  );
+  return { includes, visibleFiles };
+}
+
+function includeContext(
+  parsedFiles: readonly ParsedFile[],
+  { includes }: ReturnType<typeof headerGraph>,
+  namedByFile: ReadonlyMap<string, readonly NamedUsing[]>,
+) {
+  const scopes = new Map(
+    parsedFiles.flatMap((parsed) => parsed.scopes.map((scope) => [scope.id, scope] as const)),
+  );
+  const namespaceLookup = createNamespaceLookup(parsedFiles, (id) => scopes.get(id));
+  const order = orderedAliasDeclarations(
+    parsedFiles,
+    namespaceLookup.namespacePath,
+    ({ filePath }) => includes.get(filePath) ?? [],
+    namedByFile,
+  );
+  return { ...order, namespaceLookup, imports: baseImports(namespaceLookup) };
+}
+
+// Bind each named using while its include stack is still active. A later
+// namespace reopening, even in the caller, cannot change an earlier import.
+function includedUsingClaims(
+  file: string,
+  { namespaceLookup, events, imports }: ReturnType<typeof includeContext>,
+) {
+  const added: NameClaim[] = [];
+  const seen = new Set<string>();
+  const prior = new Map<string, string>();
+  const alias = (path: string) => prior.get(path);
+  for (const { site, at, visible } of includedAliasSites(file, events)) {
+    const { owner, declaration, qualifiedName } = site;
+    const target = usingTarget(declaration, owner, namespaceLookup, visible, alias);
+    if (qualifiedName && target) prior.set(qualifiedName, target);
+    const name = declaration.name;
+    if (!name) continue;
+    const resolved = membersOfTarget(target, declaration, owner.filePath, visible, namespaceLookup);
+    const range = at ?? declaration.range;
+    const imported = resolved?.members.has(name) ? target : undefined;
+    if (!at || imported !== undefined) {
+      imports.add(file, owner, name, range, imported);
+      continue;
+    }
+    if (owner.kind !== 'Module') continue;
+    const key = `${name}:${range.startLine}:${range.startCol}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    added.push({
+      name,
+      kind: 'blocked',
+      merge: true,
+      range,
+      availableFrom: end(range),
+      inactive: 'outer',
+    });
+  }
+  return added;
+}
+
+function withIncludedClaims(parsed: ParsedFile, added: readonly NameClaim[]): ParsedFile {
+  if (added.length === 0) return parsed;
+  const module = parsed.scopes.find((scope) => scope.id === parsed.moduleScope);
+  if (module === undefined) return parsed;
+  const claims = [...(module.nameClaims ?? [])];
+  // An inactive include claim must not erase earlier local declarations of
+  // the same name. Give those bindings their existing declaration evidence;
+  // the blocked include claim takes effect only at its later source position.
+  for (const name of new Set(added.map((claim) => claim.name))) {
+    for (const binding of module.bindings.get(name) ?? []) {
+      const range = binding.declarationRange;
+      if (
+        range === undefined ||
+        claims.some((claim) => claim.name === name && contains(claim.range, range))
+      )
+        continue;
+      claims.push({
+        name,
+        kind: 'binding',
+        merge: true,
+        range,
+        availableFrom: { startLine: range.startLine, startCol: range.startCol },
+        inactive: 'outer',
+      });
+    }
+  }
+  // Extraction snapshots are frozen and may also live in the parse cache.
+  // Replace only affected records before registries and ScopeTree are built.
+  return {
+    ...parsed,
+    scopes: parsed.scopes.map((scope) =>
+      scope.id === parsed.moduleScope ? { ...scope, nameClaims: [...claims, ...added] } : scope,
+    ),
+  };
 }
 
 /** Preserve unresolved header declarations in the ordinary pre-finalize scope facts. */
 export function populateCppIncludedUsingClaims(
   parsedFiles: ParsedFile[],
-  resolveInclude: (parsed: ParsedFile, imported: ParsedImport) => string | readonly string[] | null,
-): void {
-  const namedByFile = new Map<
-    string,
-    { owner: Scope; declarations: readonly CppUsingDeclaration[] }
-  >();
-  for (const parsed of parsedFiles) {
-    const declarations = usingDeclarations(parsed).filter(
-      (declaration) =>
-        declaration.alias === undefined &&
-        declaration.name !== undefined &&
-        owningScope(parsed, declaration.range)?.id === parsed.moduleScope,
-    );
-    if (declarations.length === 0) continue;
-    const owner = parsed.scopes.find((scope) => scope.id === parsed.moduleScope);
-    if (owner !== undefined) namedByFile.set(parsed.filePath, { owner, declarations });
-  }
-  if (namedByFile.size === 0) return;
-
-  const scopes = new Map(
-    parsedFiles.flatMap((parsed) => parsed.scopes.map((scope) => [scope.id, scope] as const)),
-  );
-  const namespaceLookup = createNamespaceLookup(parsedFiles, (id) => scopes.get(id));
-  const includes = new Map<string, { target: string; range: Range }[]>();
-  for (const parsed of parsedFiles) {
-    const edges: { target: string; range: Range }[] = [];
-    for (const imported of parsed.parsedImports) {
-      if (imported.kind !== 'wildcard' || imported.atRange === undefined) continue;
-      const target = resolveInclude(parsed, imported);
-      if (typeof target === 'string') edges.push({ target, range: imported.atRange });
+  resolveInclude: ResolveInclude,
+) {
+  const namedByFile = namedUsingsByFile(parsedFiles);
+  // Cross-file dependent bases also need include visibility, even in
+  // a project with no using-declarations. Build the graph once,
+  // on demand, and reuse the closure for the usual includes-first layout.
+  let graph: ReturnType<typeof headerGraph> | undefined;
+  const headers = () => (graph ??= headerGraph(parsedFiles, resolveInclude));
+  const visibleAt = (file: string, at: Range): ReadonlySet<string> => {
+    const { includes, visibleFiles } = headers();
+    const edges = includes.get(file) ?? [];
+    if (edges.every((edge) => compare(end(edge.range), at) <= 0)) return visibleFiles(file);
+    const files = new Set([file]);
+    for (const edge of edges) {
+      if (compare(end(edge.range), at) > 0) continue;
+      for (const header of visibleFiles(edge.header)) files.add(header);
     }
-    includes.set(parsed.filePath, edges);
+    return files;
+  };
+  if (namedByFile.size === 0) return { visibleAt, importedAt: undefined };
+  const context = includeContext(parsedFiles, headers(), namedByFile);
+  for (const [index, parsed] of parsedFiles.entries()) {
+    if (!context.consumers.has(parsed.filePath)) continue;
+    const claims = includedUsingClaims(parsed.filePath, context);
+    parsedFiles[index] = withIncludedClaims(parsed, claims);
   }
-  const visibleFiles = createIncludeClosure((filePath) =>
-    (includes.get(filePath) ?? []).map((edge) => edge.target),
-  );
-  for (let index = 0; index < parsedFiles.length; index++) {
-    const parsed = parsedFiles[index];
-    const added: NameClaim[] = [];
-    const seen = new Set<string>();
-    for (const edge of includes.get(parsed.filePath) ?? []) {
-      for (const includedFile of visibleFiles(edge.target)) {
-        if (includedFile === parsed.filePath) continue;
-        const named = namedByFile.get(includedFile);
-        if (named === undefined) continue;
-        for (const declaration of named.declarations) {
-          const name = declaration.name!;
-          const resolved = resolveUsingMembers(
-            declaration,
-            named.owner,
-            includedFile,
-            visibleFiles(parsed.filePath),
-            namespaceLookup,
-          );
-          if ((resolved?.members.get(name)?.length ?? 0) > 0) continue;
-          const key = `${name}:${edge.range.startLine}:${edge.range.startCol}`;
-          if (seen.has(key)) continue;
-          seen.add(key);
-          added.push({
-            name,
-            kind: 'blocked',
-            merge: true,
-            range: edge.range,
-            availableFrom: end(edge.range),
-            inactive: 'outer',
-          });
-        }
-      }
-    }
-    if (added.length === 0) continue;
-    const module = parsed.scopes.find((scope) => scope.id === parsed.moduleScope);
-    if (module === undefined) continue;
-    const claims = [...(module.nameClaims ?? [])];
-    // An inactive include claim must not erase earlier local declarations of
-    // the same name. Give those bindings their existing declaration evidence;
-    // the blocked include claim takes effect only at its later source position.
-    for (const name of new Set(added.map((claim) => claim.name))) {
-      for (const binding of module.bindings.get(name) ?? []) {
-        const range = binding.declarationRange;
-        if (
-          range === undefined ||
-          claims.some((claim) => claim.name === name && contains(claim.range, range))
-        )
-          continue;
-        claims.push({
-          name,
-          kind: 'binding',
-          merge: true,
-          range,
-          availableFrom: { startLine: range.startLine, startCol: range.startCol },
-          inactive: 'outer',
-        });
-      }
-    }
-    // Extraction snapshots are frozen and may also live in the parse cache.
-    // Replace only affected records before registries and ScopeTree are built.
-    parsedFiles[index] = {
-      ...parsed,
-      scopes: parsed.scopes.map((scope) =>
-        scope.id === parsed.moduleScope ? { ...scope, nameClaims: [...claims, ...added] } : scope,
-      ),
-    };
-  }
+  return { visibleAt, importedAt: context.imports.importedAt };
 }
 
 interface NamespaceAliasTarget {
@@ -388,9 +605,51 @@ const namespaceAliases = new WeakMap<
 >();
 const classScopeIds = new WeakMap<ScopeResolutionIndexes, ReadonlyMap<string, ScopeId>>();
 
+// A directive written inside a namespace can nominate a sibling. Unqualified
+// lookup considers its members only at their nearest common namespace.
+// The general overload set also contains copies of ordinary declarations
+// there. Namespace lookup reads those directly, so mark the copies with null.
+interface DirectiveScope {
+  readonly id: ScopeId;
+  readonly suffix: string;
+}
+const directiveScopes = new WeakMap<BindingRef, DirectiveScope | null>();
+
+/** A namespace name need not have a binding of its own. In particular A::B
+ * opens A without creating a separate scope for it. Keep directives as
+ * paths so lookup can also see child namespaces opened later. */
+export interface CppNamespaceDirective {
+  readonly owner: ScopeId;
+  readonly file: string;
+  readonly at: Range;
+  readonly target: string;
+  readonly common: string;
+}
+
+const namespaceDirectives = new WeakMap<ScopeResolutionIndexes, CppNamespaceDirective[]>();
+
+export function cppNamespaceDirectives(
+  indexes: ScopeResolutionIndexes,
+): readonly CppNamespaceDirective[] {
+  return namespaceDirectives.get(indexes) ?? [];
+}
+
+export function cppDirectiveScope(ref: BindingRef) {
+  return directiveScopes.get(ref);
+}
+
 /** Look up a member's result where its class was declared. */
 export function cppClassScopeId(indexes: ScopeResolutionIndexes, classId: string) {
   return classScopeIds.get(indexes)?.get(classId);
+}
+
+/** Canonical destinations introduced in one lexical scope. Keep lexical
+ * and qualified lookup separate so an outer alias cannot bypass hiding. */
+export function cppNamespaceAliasesAt(
+  indexes: ScopeResolutionIndexes,
+  id: ScopeId,
+): ReadonlyMap<string, NamespaceAliasTarget> | undefined {
+  return namespaceAliases.get(indexes)?.get(id);
 }
 
 function visibleNamespaceAlias(
@@ -398,12 +657,16 @@ function visibleNamespaceAlias(
   inScope: ScopeId,
   indexes: ScopeResolutionIndexes,
   position?: Pick<Range, 'startLine' | 'startCol'>,
+  blocksOnly = false,
 ): string | undefined {
+  if (!namespaceAliases.has(indexes)) return;
   let id: ScopeId | null = inScope;
   const seen = new Set<ScopeId>();
   while (id !== null && !seen.has(id)) {
     seen.add(id);
-    const alias = namespaceAliases.get(indexes)?.get(id)?.get(name);
+    const scope = indexes.scopeTree.getScope(id);
+    if (blocksOnly && (scope?.kind === 'Namespace' || scope?.kind === 'Module')) break;
+    const alias = cppNamespaceAliasesAt(indexes, id)?.get(name);
     if (
       alias !== undefined &&
       (position === undefined ||
@@ -411,7 +674,6 @@ function visibleNamespaceAlias(
         compare(alias.availableFrom, position) <= 0)
     )
       return alias.target;
-    const scope = indexes.scopeTree.getScope(id);
     if (
       scope?.bindings
         .get(name)
@@ -427,6 +689,19 @@ function visibleNamespaceAlias(
     id = scope?.parent ?? null;
   }
   return undefined;
+}
+
+function aliasContext(
+  declaration: CppUsingDeclaration,
+  owner: ScopeId,
+  indexes: ScopeResolutionIndexes,
+) {
+  const [head, ...rest] = declaration.namespace.split('::').map((part) => part.trim());
+  if (!head) return declaration;
+  // Only block aliases need lexical expansion. Let usingTarget search
+  // namespace paths from inside out, including previous openings.
+  const alias = visibleNamespaceAlias(head, owner, indexes, declaration.range, true);
+  return !alias ? declaration : { ...declaration, namespace: `::${[alias, ...rest].join('::')}` };
 }
 
 /** Expand only aliases visible from the binding's declaration scope. */
@@ -514,6 +789,217 @@ export function cppQualifiedTypeLookupSpelling(
   return matches.size === 1 ? matches.values().next().value : expanded;
 }
 
+function commonNamespace(owner: string, target: string): string {
+  while (owner && owner !== target && !target.startsWith(owner + '.')) {
+    owner = owner.slice(0, Math.max(0, owner.lastIndexOf('.')));
+  }
+  return owner;
+}
+
+/** Find the common namespace once per directive, not once per imported
+ * name. Keep the physical anchor so unnamed namespaces retain their identity.
+ * A nested namespace specifier can skip the common namespace entirely. */
+function directiveLookup(
+  owner: Scope,
+  target: string,
+  range: Range,
+  namespacePath: (scope: Scope) => string,
+  indexes: ScopeResolutionIndexes,
+) {
+  const common = commonNamespace(namespacePath(owner), target);
+  const nearer: Scope[] = [];
+  let anchor: Scope | undefined = owner;
+  while (anchor) {
+    if (anchor.kind === 'Module') break;
+    if (anchor.kind === 'Namespace' && namespacePath(anchor).length <= common.length) break;
+    nearer.push(anchor);
+    anchor = anchor.parent === null ? undefined : indexes.scopeTree.getScope(anchor.parent);
+  }
+  const suffix = anchor ? common.slice(namespacePath(anchor).length).replace(/^\./, '') : '';
+  const outer = anchor && anchor !== owner ? { id: anchor.id, suffix } : undefined;
+  // When the common namespace has no scope of its own, the anchor's
+  // declarations are further out and must not participate in this set.
+  const level = suffix ? undefined : anchor;
+  const before = (ref: BindingRef) =>
+    ref.declarationRange === undefined || compare(ref.declarationRange, range) <= 0;
+  function bindings(name: string, refs: BindingRef[]) {
+    for (const scope of nearer) {
+      if (scope.bindings.get(name)?.some(before)) return;
+      if (
+        scope.typeBindings.has(name) &&
+        scope.nameClaims?.some(
+          (claim) => claim.name === name && compare(claim.availableFrom ?? claim.range, range) <= 0,
+        )
+      )
+        return;
+    }
+    const ordinary = level?.bindings.get(name)?.filter(before);
+    return ordinary?.length ? [...refs, ...ordinary] : refs;
+  }
+  return { outer, bindings, common };
+}
+
+interface AliasSite {
+  readonly declaration: CppUsingDeclaration;
+  readonly owner: Scope;
+  readonly name: string;
+  /** Name visible from the translation unit. Block aliases stay lexical. */
+  readonly qualifiedName?: string;
+  readonly range: Range;
+}
+
+type HeaderEvent = { readonly header: string; readonly range: Range };
+type AliasEvent = AliasSite | HeaderEvent;
+
+function aliasEvents(parsedFiles: readonly ParsedFile[], namespacePath: (scope: Scope) => string) {
+  const events = new Map<string, AliasEvent[]>();
+  const qualified = (owner: Scope, name: string) => {
+    if (owner.kind === 'Module') return name;
+    if (owner.kind !== 'Namespace') return;
+    const path = namespacePath(owner);
+    if (path) return path + '.' + name;
+  };
+  for (const parsed of parsedFiles) {
+    const sites: AliasSite[] = [];
+    for (const declaration of usingDeclarations(parsed)) {
+      const { alias: name, range } = declaration;
+      if (!name) continue;
+      const owner = owningScope(parsed, range);
+      if (owner)
+        sites.push({ declaration, name, owner, range, qualifiedName: qualified(owner, name) });
+    }
+    if (sites.length) events.set(parsed.filePath, sites);
+  }
+  return events;
+}
+
+/** Sort each file's aliases and literal includes once. A header's aliases
+ * must be evaluated in the including translation unit, in textual order. */
+function orderedAliasDeclarations(
+  parsedFiles: readonly ParsedFile[],
+  namespacePath: (scope: Scope) => string,
+  headers: (parsed: ParsedFile) => Iterable<HeaderEvent>,
+  namedByFile?: ReadonlyMap<string, readonly NamedUsing[]>,
+) {
+  const events = aliasEvents(parsedFiles, namespacePath);
+  const consumers = new Set(namedByFile?.keys() ?? events.keys());
+  const parents = new Map<string, string[]>();
+  if (!consumers.size) return { events, consumers, parents };
+  for (const parsed of parsedFiles) {
+    const { filePath } = parsed;
+    const items = events.get(filePath) ?? [];
+    for (const named of namedByFile?.get(filePath) ?? []) {
+      items.push({ ...named, range: named.declaration.range });
+    }
+    for (const edge of headers(parsed)) {
+      items.push(edge);
+      const files = parents.get(edge.header) ?? [];
+      files.push(filePath);
+      parents.set(edge.header, files);
+    }
+    if (items.length) {
+      items.sort((a, b) => compare(a.range, b.range));
+      events.set(filePath, items);
+    }
+  }
+  // Expanding this set visits each affected consumer once, including cycles.
+  for (const file of consumers) {
+    for (const parent of parents.get(file) ?? []) consumers.add(parent);
+  }
+  return { events, consumers, parents };
+}
+
+/** An include has a single position in its consumer. Within it, advance
+ * through nested files before considering the next declaration. A missing
+ * bound means the file has already been read in full. */
+function* includedAliasSites(root: string, events: ReadonlyMap<string, readonly AliasEvent[]>) {
+  const bounds = new Map<string, Range | undefined>();
+  const visible = (scope: Scope) => {
+    const bound = bounds.get(scope.filePath);
+    return bound ? compare(scope.range, bound) <= 0 : bounds.has(scope.filePath);
+  };
+  const stack: { file: string; at?: Range; next: number }[] = [{ file: root, next: 0 }];
+  for (let frame = stack.at(-1); frame; frame = stack.at(-1)) {
+    const event = events.get(frame.file)?.[frame.next++];
+    bounds.set(frame.file, event?.range);
+    if (!event) {
+      stack.pop();
+    } else if ('header' in event) {
+      if (!bounds.has(event.header)) {
+        stack.push({ file: event.header, at: frame.at ?? event.range, next: 0 });
+      }
+    } else if (!frame.at || event.qualifiedName || event.declaration.name) {
+      yield { site: event, at: frame.at, visible };
+    }
+  }
+}
+
+function indexNamespaceAliases(
+  parsedFiles: readonly ParsedFile[],
+  indexes: ScopeResolutionIndexes,
+  namespaceLookup: ReturnType<typeof createNamespaceLookup>,
+) {
+  const { events, consumers, parents } = orderedAliasDeclarations(
+    parsedFiles,
+    namespaceLookup.namespacePath,
+    function* ({ moduleScope }) {
+      for (const edge of indexes.imports.edgesAt(moduleScope) ?? []) {
+        if (edge.targetFile && edge.linkStatus !== 'unresolved' && edge.atRange) {
+          yield { header: edge.targetFile, range: edge.atRange };
+        }
+      }
+    },
+  );
+  if (!consumers.size) return;
+  const aliases = new Map<ScopeId, Map<string, NamespaceAliasTarget>>();
+  namespaceAliases.set(indexes, aliases);
+  const shared = new Map<AliasSite, string | undefined>();
+  const installAlias = (scope: ScopeId, name: string, value: NamespaceAliasTarget): void => {
+    const bucket = aliases.get(scope) ?? new Map<string, NamespaceAliasTarget>();
+    if (!bucket.has(name)) bucket.set(name, value);
+    aliases.set(scope, bucket);
+  };
+  const includeAlias = (site: AliasSite, module: Scope, at: Range | undefined, target?: string) => {
+    if (target) {
+      const binding = { target, availableFrom: at ? end(at) : site.range };
+      // A block alias belongs only to its lexical scope. Reopenings of a
+      // namespace have distinct scope IDs but share its qualified name.
+      if (!at && site.owner.id !== module.id) installAlias(site.owner.id, site.name, binding);
+      if (site.qualifiedName) installAlias(module.id, site.qualifiedName, binding);
+    }
+    if (at && !parents.has(module.filePath)) {
+      shared.set(site, !shared.has(site) || shared.get(site) === target ? target : undefined);
+    }
+  };
+  const resolveIncludedAliases = (module: Scope, header: boolean) => {
+    // Resolve chains against just the preceding declarations in this translation unit.
+    const prior = new Map<string, string>();
+    const lookup = (path: string) => prior.get(path);
+    for (const { site, at, visible } of includedAliasSites(module.filePath, events)) {
+      const declaration = site.qualifiedName
+        ? site.declaration
+        : aliasContext(site.declaration, site.owner.id, indexes);
+      const target =
+        header && shared.has(site)
+          ? shared.get(site)
+          : usingTarget(declaration, site.owner, namespaceLookup, visible, lookup);
+      if (target && site.qualifiedName) prior.set(site.qualifiedName, target);
+      includeAlias(site, module, at, target);
+    }
+  };
+  // A header's standalone lookup can disagree with every translation unit.
+  // Resolve real roots first. Forwarding headers inherit the same consensus.
+  const headers: Scope[] = [];
+  for (const file of consumers) {
+    const id = indexes.moduleScopes.get(file);
+    const module = id && indexes.scopeTree.getScope(id);
+    if (!module) continue;
+    if (parents.has(file)) headers.push(module);
+    else resolveIncludedAliases(module, false);
+  }
+  for (const header of headers) resolveIncludedAliases(header, true);
+}
+
 /** Materialize namespace identities once, then augment only the using's owner. */
 export function populateCppUsingBindings(
   parsedFiles: readonly ParsedFile[],
@@ -533,56 +1019,19 @@ export function populateCppUsingBindings(
     indexes.scopeTree.getScope(id),
   );
   const { namespacePath } = namespaceLookup;
-  const aliases = new Map<ScopeId, Map<string, NamespaceAliasTarget>>();
-  namespaceAliases.set(indexes, aliases);
-  const installAlias = (scope: ScopeId, name: string, value: NamespaceAliasTarget): void => {
-    let bucket = aliases.get(scope);
-    if (bucket === undefined) {
-      bucket = new Map();
-      aliases.set(scope, bucket);
-    }
-    bucket.set(name, value);
-  };
+  const directives: CppNamespaceDirective[] = [];
+  namespaceDirectives.set(indexes, directives);
   const byFile = new Map(parsedFiles.map((parsed) => [parsed.filePath, parsed]));
   const visibleFiles = cppIncludeClosure(indexes);
-  const consumersByHeader = new Map<
-    string,
-    Map<ScopeId, Pick<Range, 'startLine' | 'startCol'> | undefined>
-  >();
-  const aliasFiles = new Set(
-    parsedFiles
-      .filter((parsed) =>
-        usingDeclarations(parsed).some((declaration) => declaration.alias !== undefined),
-      )
-      .map((parsed) => parsed.filePath),
-  );
-  if (aliasFiles.size > 0) {
-    for (const consumer of parsedFiles) {
-      for (const edge of indexes.imports.edgesAt(consumer.moduleScope) ?? []) {
-        if (edge.targetFile === null || edge.linkStatus === 'unresolved') continue;
-        for (const header of visibleFiles(edge.targetFile)) {
-          if (header === consumer.filePath || !aliasFiles.has(header)) continue;
-          const consumers = consumersByHeader.get(header) ?? new Map();
-          const previous = consumers.get(consumer.moduleScope);
-          const availableFrom = edge.atRange === undefined ? undefined : end(edge.atRange);
-          if (
-            !consumers.has(consumer.moduleScope) ||
-            availableFrom === undefined ||
-            (previous !== undefined && compare(availableFrom, previous) < 0)
-          ) {
-            consumers.set(consumer.moduleScope, availableFrom);
-          }
-          consumersByHeader.set(header, consumers);
-        }
-      }
-    }
-  }
+  indexNamespaceAliases(parsedFiles, indexes, namespaceLookup);
   const augmentations = indexes.bindingAugmentations as Map<ScopeId, Map<string, BindingRef[]>>;
   const append = (
     scope: Scope,
     name: string,
     refs: readonly BindingRef[],
     declaration: CppUsingDeclaration,
+    common?: DirectiveScope,
+    nominated = refs.length,
   ): void => {
     let bindings = augmentations.get(scope.id);
     if (bindings === undefined) {
@@ -590,74 +1039,32 @@ export function populateCppUsingBindings(
       augmentations.set(scope.id, bindings);
     }
     const bucket = bindings.get(name) ?? [];
-    for (const ref of refs) {
-      bucket.push({
-        def: ref.def,
+    const outer = scope.kind === 'Namespace' && common !== undefined;
+    for (let i = 0; i < refs.length; i++) {
+      const binding: BindingRef = {
+        def: refs[i].def,
         origin: 'namespace',
         declarationRange: declaration.range,
         availableFrom: end(declaration.range),
-      });
+      };
+      if (outer) directiveScopes.set(binding, i < nominated ? common : null);
+      bucket.push(binding);
     }
     bindings.set(name, bucket);
   };
   const resolveDeclaration = (parsed: ParsedFile, declaration: CppUsingDeclaration) => {
     const owner = owningScope(parsed, declaration.range);
     if (owner === undefined) return undefined;
-    const parts = declaration.namespace.split('::').map((part) => part.trim());
-    const head = parts[0];
-    const alias =
-      head === undefined || head.length === 0
-        ? undefined
-        : visibleNamespaceAlias(head, owner.id, indexes, declaration.range);
     const resolved = resolveUsingMembers(
-      alias === undefined
-        ? declaration
-        : { ...declaration, namespace: `::${[alias, ...parts.slice(1)].join('::')}` },
+      aliasContext(declaration, owner.id, indexes),
       owner,
       parsed.filePath,
       visibleFiles(parsed.filePath),
       namespaceLookup,
+      cppNamespaceAliasesAt(indexes, parsed.moduleScope),
     );
     return resolved === undefined ? undefined : { owner, ...resolved };
   };
-  // Includes are leaves-first. Retry only unresolved aliases inside cycles;
-  // successful aliases have canonical targets and never need expanding again.
-  const ordered = new Map<string, ParsedFile>();
-  for (const scc of indexes.sccs)
-    for (const file of scc.files) {
-      const parsed = byFile.get(file);
-      if (parsed !== undefined) ordered.set(file, parsed);
-    }
-  for (const parsed of parsedFiles)
-    if (!ordered.has(parsed.filePath)) ordered.set(parsed.filePath, parsed);
-  let pending = [...ordered.values()].flatMap((parsed) =>
-    usingDeclarations(parsed)
-      .filter((declaration) => declaration.alias !== undefined)
-      .map((declaration) => ({ parsed, declaration })),
-  );
-  while (pending.length > 0) {
-    const retry: typeof pending = [];
-    for (const item of pending) {
-      const resolved = resolveDeclaration(item.parsed, item.declaration);
-      const name = item.declaration.alias;
-      if (resolved === undefined || name === undefined) {
-        retry.push(item);
-        continue;
-      }
-      installAlias(resolved.owner.id, name, {
-        target: resolved.target,
-        availableFrom: item.declaration.range,
-      });
-      if (resolved.owner.id === item.parsed.moduleScope)
-        for (const [consumer, availableFrom] of consumersByHeader.get(item.parsed.filePath) ?? [])
-          installAlias(consumer, name, {
-            target: resolved.target,
-            availableFrom,
-          });
-    }
-    if (retry.length === pending.length) break;
-    pending = retry;
-  }
   for (const parsed of parsedFiles) {
     const facts = usingDeclarations(parsed);
     if (facts.length === 0) continue;
@@ -666,47 +1073,21 @@ export function populateCppUsingBindings(
       const resolved = resolveDeclaration(parsed, declaration);
       if (resolved === undefined) continue;
       const { owner, target, members } = resolved;
+      if (declaration.name !== undefined) {
+        for (const [name, refs] of members) append(owner, name, refs, declaration);
+        continue;
+      }
+      const directive = directiveLookup(owner, target, declaration.range, namespacePath, indexes);
+      directives.push({
+        owner: owner.id,
+        file: parsed.filePath,
+        at: declaration.range,
+        target,
+        common: directive.common,
+      });
       for (const [name, refs] of members) {
-        if (declaration.name !== undefined) {
-          append(owner, name, refs, declaration);
-          continue;
-        }
-        // A directive contributes at the nearest common namespace. A nearer
-        // ordinary declaration hides it; declarations in that namespace join
-        // its overload/ambiguity set instead of being silently replaced.
-        let current: Scope | undefined = owner;
-        let hidden = false;
-        const candidates = [...refs];
-        while (current !== undefined) {
-          const currentPath = namespacePath(current);
-          const common =
-            current.kind === 'Module' ||
-            (current.kind === 'Namespace' &&
-              (target === currentPath || target.startsWith(`${currentPath}.`)));
-          const ordinary = (current.bindings.get(name) ?? []).filter(
-            (ref) =>
-              ref.declarationRange === undefined ||
-              compare(ref.declarationRange, declaration.range) <= 0,
-          );
-          if (common) {
-            candidates.push(...ordinary);
-            break;
-          }
-          const typedLocal =
-            current.typeBindings.has(name) &&
-            current.nameClaims?.some(
-              (claim) =>
-                claim.name === name &&
-                compare(claim.availableFrom ?? claim.range, declaration.range) <= 0,
-            );
-          if (ordinary.length > 0 || typedLocal) {
-            hidden = true;
-            break;
-          }
-          current =
-            current.parent === null ? undefined : indexes.scopeTree.getScope(current.parent);
-        }
-        if (!hidden) append(owner, name, candidates, declaration);
+        const candidates = directive.bindings(name, refs);
+        if (candidates) append(owner, name, candidates, declaration, directive.outer, refs.length);
       }
     }
   }
