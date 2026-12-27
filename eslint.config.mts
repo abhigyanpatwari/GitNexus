@@ -1,10 +1,11 @@
 import tsPlugin from '@typescript-eslint/eslint-plugin';
 import tsParser from '@typescript-eslint/parser';
+import type { ESLint, Linter } from 'eslint';
 import unusedImports from 'eslint-plugin-unused-imports';
 import reactHooks from 'eslint-plugin-react-hooks';
 import prettierConfig from 'eslint-config-prettier';
-import requireSafeParse from './eslint-rules/require-safe-parse.mjs';
-import noInlineConfidence from './eslint-rules/no-inline-confidence.mjs';
+import requireSafeParse from './eslint-rules/require-safe-parse.ts';
+import noInlineConfidence from './eslint-rules/no-inline-confidence.ts';
 
 // Local plugin hosting custom rules that enforce GitNexus-specific invariants.
 const gitnexusLocalPlugin = {
@@ -12,6 +13,17 @@ const gitnexusLocalPlugin = {
     'require-safe-parse': requireSafeParse,
     'no-inline-confidence': noInlineConfidence,
   },
+} satisfies ESLint.Plugin;
+
+// The TypeScript and React Hooks plugins also publish legacy presets with
+// different config types. Check the plugins we register by their actual exports.
+type FlatConfig = Omit<Linter.Config, 'plugins'> & {
+  plugins?: {
+    '@typescript-eslint'?: typeof tsPlugin;
+    'unused-imports'?: typeof unusedImports;
+    'react-hooks'?: typeof reactHooks;
+    gitnexus?: typeof gitnexusLocalPlugin;
+  };
 };
 
 // Selectors that protect MCP-reachable code from corrupting the JSON-RPC
@@ -44,7 +56,7 @@ const mcpStdoutWriteSelectors = [
     message:
       'Destructuring process.stdout is forbidden in MCP-reachable code — bypasses the sentinel. Use process.stderr.write for diagnostics.',
   },
-];
+] satisfies { selector: string; message: string }[];
 
 export default [
   // Global ignores
@@ -69,7 +81,7 @@ export default [
 
   // Base TypeScript config for all packages
   {
-    files: ['**/*.{ts,tsx}'],
+    files: ['**/*.{ts,tsx}', 'eslint.config.mts'],
     languageOptions: {
       parser: tsParser,
       parserOptions: {
@@ -228,4 +240,4 @@ export default [
 
   // Disable formatting rules (prettier handles those)
   prettierConfig,
-];
+] satisfies FlatConfig[];

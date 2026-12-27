@@ -4,6 +4,7 @@ import { copyFileSync, cpSync, mkdirSync, mkdtempSync, unlinkSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { it } from 'node:test';
+import { compareCodeUnits } from '../../compare.mjs';
 import { compilerPath } from '../../toolchain.mjs';
 import {
   cleanupTempDirSync,
@@ -308,7 +309,9 @@ it('keeps a value and a path-selected module under one bare import alias', async
     const result = await runPipelineFromRepo(dir, () => {});
     const edges = getRelationships(result, 'CALLS').filter((edge) => edge.source === 'probe');
     assert.deepEqual(
-      edges.map(({ target, targetFilePath }) => targetFilePath + ':' + target).sort(),
+      edges
+        .map(({ target, targetFilePath }) => targetFilePath + ':' + target)
+        .sort(compareCodeUnits),
       ['src/lib.rs:foo', 'src/other.rs:child'],
     );
     assert.deepEqual(findDanglingEdges(result), []);
@@ -556,7 +559,7 @@ it('keeps explicitly selected owners in separate Cargo targets distinct', async 
     const imports = getRelationships(result, 'IMPORTS')
       .filter(({ rel }) => rel.sourceId === 'File:src/shared.rs')
       .map(({ rel }) => rel.targetId)
-      .sort();
+      .sort(compareCodeUnits);
     assert.deepEqual(imports, ['File:src/build.rs', 'File:src/build/mod.rs']);
     // The two roots disagree about the callee at each shared call site.
     const sharedCalls = getRelationships(result, 'CALLS').filter(({ rel }) =>
@@ -678,7 +681,11 @@ it('matches array specializations by the UTF-8 byte length of Rust string litera
     assertRustCompiles(dir);
     const result = await runPipelineFromRepo(dir, () => {});
     const calls = getRelationships(result, 'CALLS').filter(({ source }) => source === 'probe');
-    assert.deepEqual(calls.map(({ target }) => target).sort(), ['nested', 'raw', 'utf8']);
+    assert.deepEqual(calls.map(({ target }) => target).sort(compareCodeUnits), [
+      'nested',
+      'raw',
+      'utf8',
+    ]);
     assert.deepEqual(findDanglingEdges(result), []);
 
     writeFileSync(lib, header + 'pub fn probe() { Slot::<[C<12>; 2]>::raw(); }');
@@ -738,8 +745,9 @@ it('matches aliases, raw pointers and callbacks in directory module receivers', 
     const result = await runPipelineFromRepo(dir, () => {});
     const targets = getRelationships(result, 'CALLS')
       .filter(({ source }) => source === 'probe')
-      .map(({ target }) => target);
-    assert.deepEqual(targets.sort(), [
+      .map(({ target }) => target)
+      .sort(compareCodeUnits);
+    assert.deepEqual(targets, [
       'bytes',
       'call',
       'callback',

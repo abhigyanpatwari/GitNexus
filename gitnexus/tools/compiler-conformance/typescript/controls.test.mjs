@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import Parser from 'tree-sitter';
 import TypeScript from 'tree-sitter-typescript';
-import { isFunctionLikeDeclaration, SyntaxKind } from 'typescript/unstable/ast';
+import { isFunctionLikeDeclaration, SyntaxKind } from 'typescript/ast';
 import { typescriptProvider } from '../../../dist/core/ingestion/languages/typescript.js';
 import { extractParsedFile } from '../../../dist/core/ingestion/scope-extractor-bridge.js';
 import { runPipelineFromRepo } from '../../../dist/core/ingestion/pipeline.js';

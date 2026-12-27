@@ -2,12 +2,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {
-  isCallExpression,
-  isFunctionDeclaration,
-  isReturnStatement,
-} from 'typescript/unstable/ast';
-import { API } from 'typescript/unstable/sync';
+import { isCallExpression, isFunctionDeclaration, isReturnStatement } from 'typescript/ast';
+import { API } from 'typescript/sync';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 import { compareCodeUnits } from '../../../../../dist/lib/utils.js';
 import { TransitionalScopeTree } from '../../../../../dist/storage/scope-index-store.js';
@@ -556,7 +552,7 @@ function compilerDispatch(result: PipelineResult, caller: string, dir = path.dir
   try {
     const file = path.join(result.repoPath, caller);
     const config = path.join(result.repoPath, dir, 'tsconfig.json');
-    const project = api.updateSnapshot({ openProjects: [config] }).getProject(config);
+    const project = api.createSnapshot({ openProjects: [config] }).getConfiguredProject(config);
     assert.ok(project);
     const source = project.program.getSourceFile(file);
     assert.ok(source);

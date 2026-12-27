@@ -633,7 +633,7 @@ function buildProgram(): { program: ts.Program; checker: ts.Checker } | null {
   if (_program && _checker) return { program: _program, checker: _checker };
   try {
     const api = new ts.API({ cwd: REPO_ROOT });
-    const snapshot = api.updateSnapshot({
+    const snapshot = api.createSnapshot({
       openProjects: [join(REPO_ROOT, 'tsconfig.json')],
     });
     const project = snapshot.getProjects()[0];

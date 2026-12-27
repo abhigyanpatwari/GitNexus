@@ -1,6 +1,6 @@
 import path from 'node:path';
-import { NodeFlags, SyntaxKind } from 'typescript/unstable/ast';
-import { skipTrivia } from 'typescript/unstable/ast/scanner';
+import { NodeFlags, SyntaxKind } from 'typescript/ast';
+import { skipTrivia } from 'typescript/ast/scanner';
 
 const fieldWrappers = new Set([
   SyntaxKind.ParenthesizedExpression,

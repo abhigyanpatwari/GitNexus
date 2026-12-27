@@ -1,4 +1,9 @@
-function propertyName(node, computed = false) {
+import type { Rule } from 'eslint';
+import type * as ESTree from 'estree';
+
+type Node = ESTree.Node;
+
+function propertyName(node: Node, computed = false): string | undefined {
   if (!computed && (node.type === 'Identifier' || node.type === 'PrivateIdentifier')) {
     return node.name;
   }
@@ -6,8 +11,9 @@ function propertyName(node, computed = false) {
     return node.value;
   }
   if (node.type === 'TemplateLiteral' && node.expressions.length === 0) {
-    return node.quasis[0].value.cooked;
+    return node.quasis[0].value.cooked ?? undefined;
   }
+  return undefined;
 }
 
 const comparisonOperators = new Set([
@@ -30,7 +36,11 @@ const positionalConfidence = new Map([
   ['addRelationship', 5],
 ]);
 
-function confidenceValueKeys(node, visitorKeys, trackCallback) {
+function confidenceValueKeys(
+  node: Node,
+  visitorKeys: Readonly<Record<string, readonly string[] | undefined>>,
+  trackCallback: (callback: Node) => void,
+): readonly string[] {
   if (node.type === 'ArrowFunctionExpression' || node.type === 'FunctionExpression') {
     if (node.body.type !== 'BlockStatement') return ['body'];
     // ESLint visits each return separately and knows which function owns it.
@@ -44,7 +54,16 @@ function confidenceValueKeys(node, visitorKeys, trackCallback) {
   return visitorKeys[node.type] ?? [];
 }
 
-function* inlineConfidenceLiterals(node, valueKeys) {
+function isNode(value: unknown): value is Node {
+  return (
+    typeof value === 'object' && value !== null && 'type' in value && typeof value.type === 'string'
+  );
+}
+
+function* inlineConfidenceLiterals(
+  node: Node | null | undefined,
+  valueKeys: (node: Node) => readonly string[],
+): Generator<ESTree.Literal> {
   if (!node) return;
   if (node.type === 'Literal' && typeof node.value === 'number') {
     yield node;
@@ -52,16 +71,16 @@ function* inlineConfidenceLiterals(node, valueKeys) {
   }
 
   for (const key of valueKeys(node)) {
-    const child = node[key];
-    if (Array.isArray(child)) {
-      for (const entry of child) yield* inlineConfidenceLiterals(entry, valueKeys);
-    } else {
-      yield* inlineConfidenceLiterals(child, valueKeys);
+    // Parser-provided keys also cover TypeScript wrappers and sparse arrays.
+    const child: unknown = Reflect.get(node, key);
+    const children: readonly unknown[] = Array.isArray(child) ? child : [child];
+    for (const entry of children) {
+      if (isNode(entry)) yield* inlineConfidenceLiterals(entry, valueKeys);
     }
   }
 }
 
-export default {
+const rule: Rule.RuleModule = {
   meta: {
     type: 'problem',
     docs: {
@@ -74,13 +93,13 @@ export default {
   },
   create(context) {
     const { visitorKeys } = context.sourceCode;
-    const reportedLiterals = new WeakSet();
-    const callbackNames = new Map();
+    const reportedLiterals = new WeakSet<Node>();
+    const callbackNames = new Map<Node, string>();
 
-    function check(name, value) {
+    function check(name: string | undefined, value: Node | null | undefined): void {
       if (name !== 'confidence' && !name?.endsWith('CONFIDENCE')) return;
-      const trackCallback = (callback) => callbackNames.set(callback, name);
-      const valueKeys = (node) => confidenceValueKeys(node, visitorKeys, trackCallback);
+      const trackCallback = (callback: Node) => callbackNames.set(callback, name);
+      const valueKeys = (node: Node) => confidenceValueKeys(node, visitorKeys, trackCallback);
       for (const node of inlineConfidenceLiterals(value, valueKeys)) {
         // A destructuring default or nested assignment can reach the same literal twice.
         if (reportedLiterals.has(node)) continue;
@@ -90,7 +109,9 @@ export default {
     }
 
     return {
-      'Property, PropertyDefinition, MethodDefinition[kind="get"]'(node) {
+      'Property, PropertyDefinition, MethodDefinition[kind="get"]'(
+        node: ESTree.Property | ESTree.PropertyDefinition | ESTree.MethodDefinition,
+      ) {
         check(propertyName(node.key, node.computed), node.value);
       },
       AssignmentPattern(node) {
@@ -120,3 +141,5 @@ export default {
     };
   },
 };
+
+export default rule;

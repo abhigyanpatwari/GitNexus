@@ -24,8 +24,8 @@ import { existsSync, globSync, mkdtempSync, rmSync, statSync, writeFileSync } fr
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { API, SymbolFlags } from 'typescript/unstable/sync';
-import { SyntaxKind } from 'typescript/unstable/ast';
+import { API, SymbolFlags } from 'typescript/sync';
+import { SyntaxKind } from 'typescript/ast';
 
 export { sourceRange };
 
@@ -245,7 +245,7 @@ function reportProject(
         { flag: 'wx' },
       );
     }
-    const project = api.updateSnapshot({ openProjects: [config] }).getProject(config);
+    const project = api.createSnapshot({ openProjects: [config] }).getConfiguredProject(config);
     assert.ok(project, 'TypeScript failed to open ' + config);
     const { checker, program } = project;
     const files = new Set(
@@ -761,6 +761,9 @@ function reportProject(
     }
 
     function recordTypeReference(node) {
+      // TypeScript 7.1 represents interface bases and implemented types as type references.
+      // recordHeritage already emits those edges. Their type arguments still count as uses.
+      if (node.parent.kind === SyntaxKind.HeritageClause) return;
       const decl = resolveAliasDeclaration(
         checker.getSymbolAtLocation(node.typeName),
         SymbolFlags.Type,
