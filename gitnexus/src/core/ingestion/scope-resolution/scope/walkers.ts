@@ -2532,7 +2532,11 @@ export function populateClassOwnedMembers(parsed: ParsedFile): void {
  */
 export function tagNamespacePrefixes(
   parsed: ParsedFile,
-  options: { readonly qualifiedNamesCarryNamespace?: boolean } = {},
+  options: {
+    readonly qualifiedNamesCarryNamespace?: boolean;
+    /** A provider can identify a scope that declares several path segments at once. */
+    readonly namespaceName?: (scope: ParsedFile['scopes'][number]) => string | undefined;
+  } = {},
 ): void {
   // Whether a def's `qualifiedName` may ALREADY encode its enclosing namespace.
   // Where it can (C++, C#), a name equal to — or prefixed by — the namespace path
@@ -2547,6 +2551,13 @@ export function tagNamespacePrefixes(
   const scopesById = new Map<ScopeId, ParsedFile['scopes'][number]>();
   for (const scope of parsed.scopes) scopesById.set(scope.id, scope);
 
+  const namespaceName =
+    options.namespaceName ??
+    ((scope: ParsedFile['scopes'][number]) => {
+      const name = scope.ownedDefs.find((d) => d.type === 'Namespace')?.qualifiedName;
+      return name?.slice(name.lastIndexOf('.') + 1);
+    });
+
   // Enclosing-namespace prefix for a scope: the dotted path of each ancestor
   // Namespace scope's name, outermost-first (`['Outer','Inner'] → 'Outer.Inner'`).
   const namespacePrefixOf = (scope: ParsedFile['scopes'][number]): string => {
@@ -2556,12 +2567,8 @@ export function tagNamespacePrefixes(
       const parent = scopesById.get(parentId);
       if (parent === undefined) break;
       if (parent.kind === 'Namespace') {
-        const nsDef = parent.ownedDefs.find((d) => d.type === 'Namespace');
-        const nsQ = nsDef?.qualifiedName;
-        if (nsQ !== undefined && nsQ.length > 0) {
-          const dot = nsQ.lastIndexOf('.');
-          segments.unshift(dot === -1 ? nsQ : nsQ.slice(dot + 1));
-        }
+        const name = namespaceName(parent);
+        if (name) segments.unshift(name);
       }
       parentId = parent.parent;
     }
@@ -2589,10 +2596,8 @@ export function tagNamespacePrefixes(
   // tail) so the two agree; still sidecar-only (`qualifiedName` untouched).
   for (const scope of parsed.scopes) {
     if (scope.kind !== 'Namespace') continue;
-    const ownNsDef = scope.ownedDefs.find((d) => d.type === 'Namespace');
-    const ownQ = ownNsDef?.qualifiedName;
-    if (ownQ === undefined || ownQ.length === 0) continue;
-    const ownTail = ownQ.slice(ownQ.lastIndexOf('.') + 1);
+    const ownTail = namespaceName(scope);
+    if (!ownTail) continue;
     const parentPrefix = namespacePrefixOf(scope);
     const fullPrefix = parentPrefix.length > 0 ? `${parentPrefix}.${ownTail}` : ownTail;
     for (const def of scope.ownedDefs) {

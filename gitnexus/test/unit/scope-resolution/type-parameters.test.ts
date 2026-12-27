@@ -49,7 +49,10 @@ describe('parseTypeParameterList', () => {
     ['<T, U>', [{ name: 'T' }, { name: 'U' }]],
     // `extends` (TypeScript, Java) and `:` (Kotlin, Rust) both introduce a bound.
     ['<T extends Repo>', [{ name: 'T', bound: 'Repo' }]],
+    ['<T: api::Repo>', [{ name: 'T', bound: 'api::Repo' }]],
+    ['<::api::Size N, api::Index M = N>', [{ name: 'N' }, { name: 'M', defaultType: 'N' }]],
     ['<T : Repo>', [{ name: 'T', bound: 'Repo' }]],
+    ['<ns::Kind, class T, ::ns::Kind N>', [{ name: 'T' }, { name: 'N' }]],
     // The name is the LAST identifier before the bound, which is what makes a
     // keyword prefix, a variance annotation and a bare name one rule.
     ['<class T>', [{ name: 'T' }]],
@@ -101,6 +104,8 @@ describe('parseTypeParameterList', () => {
     ['a non-generic declaration has no list', 'Plain'],
     ['an EMPTY list is not a parameter list — this is a C++ FULL specialization', '<>'],
     ['an unbalanced list yields nothing rather than a partial read', '<T'],
+    ['a qualified type has no trailing name', '<ns::Kind>'],
+    ['a default does not name a qualified type', '<::ns :: Kind = ns::first>'],
     // Go declares parameters in SQUARE brackets and is served by its own
     // main-thread reader; accepting `[…]` here would read `int[]` as a list.
     ['square brackets are deliberately not a parameter list', '[T any]'],
