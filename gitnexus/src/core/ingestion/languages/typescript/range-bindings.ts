@@ -34,7 +34,7 @@ import {
 } from './type-projections.js';
 import { INTERSECTION_LIMIT } from './projection-declarations.js';
 import { collectionGuard, guardedObjectMember } from './union-receiver.js';
-import { projectAugmentsArray } from './global-declarations.js';
+import { checksIndexedReads, projectAugmentsArray } from './global-declarations.js';
 import { validateTsIndexElement } from './index-operand.js';
 import {
   atSource,
@@ -174,7 +174,9 @@ function projectedBinding(
   const rest = marker.startsWith('*');
   const indexed = marker.startsWith('@');
   const [positions, fallback] = marker.slice(rest || indexed ? 1 : 0, colon).split('=');
-  const path = positions ? positions.split(',').map(Number) : [];
+  const path = positions
+    ? positions.split(',').map((part) => (part === 'number' ? part : Number(part)))
+    : [];
   const name = canonicalTypeScriptName(marker.slice(colon + 1));
   const byValue = binding.source === 'assignment-inferred';
   let source = binding;
@@ -188,7 +190,12 @@ function projectedBinding(
   }
   if (!source) return;
   let spelling = byValue ? (source.declaredSpelling ?? source.rawName) : name;
-  const projection = { inlineTuples, indexed, nullable: false };
+  const projection = {
+    inlineTuples,
+    indexed,
+    nullable: false,
+    checked: checksIndexedReads(scope, indexes),
+  };
   for (const [depth, index] of path.entries()) {
     projection.nullable = fallback !== undefined && depth === path.length - 1;
     source = projectedSlot(

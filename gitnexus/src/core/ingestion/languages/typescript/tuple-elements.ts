@@ -1,6 +1,6 @@
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { withoutTypeComments } from '../../utils/type-parameters.js';
-import { isNamedType } from './interpret.js';
+import { isNamedType, stripNullableUnion } from './interpret.js';
 import { canonicalTypeSpelling, JS_IDENT_PART } from './identifiers.js';
 
 const readonlyPrefix = /^readonly(?:\s+|(?=\[))/u;
@@ -64,6 +64,44 @@ export function writtenArrayElement(spelling: string): string | undefined {
   if (isNamedType(leaf) || tupleElements(leaf)) return item;
 }
 
+// A numeric parameter and its unmodified aliases can select any slot.
+// A widened initializer or later assignment can hide a known invalid index.
+export const NUMBER_PARAMETER = 'parameter:number';
+export const GUARDED_NUMBER_PARAMETER = 'optional:number';
+
+export function isNumberParameter(value: string | undefined) {
+  return value === NUMBER_PARAMETER || value === GUARDED_NUMBER_PARAMETER;
+}
+
+function presentTupleType(value: string, guarded: boolean) {
+  const present = value.endsWith('?') ? value.slice(0, -1) : value;
+  const type = stripNullableUnion(present);
+  // A saved '?' signifies undefined. An undefined-only check cannot remove null.
+  if (!guarded && (type === 'null' || (type !== present && /\bnull\b/u.test(present)))) return;
+  return type;
+}
+
+// A number can select any position. Optional and absent elements
+// require a guarded read, even if every present slot has the same owner.
+export function numericTupleElement(slots: readonly string[], guarded = false) {
+  let common: string | undefined;
+  let optional = false;
+  for (const slot of slots) {
+    const value = slot.startsWith('...') ? writtenArrayElement(slot.slice(3)) : slot;
+    const type = value && presentTupleType(value, guarded);
+    if (!type) return;
+    if (type === 'undefined' || type === 'null') {
+      optional = true;
+      continue;
+    }
+    optional ||= type !== value;
+    if (common && common !== type) return;
+    common = type;
+  }
+  if (!tupleLeaf(common)) return;
+  return optional ? common + '?' : common;
+}
+
 /** A leaf needs a single named owner. A nested tuple can feed another position. */
 export function tupleElement(
   slots: readonly string[],
@@ -105,7 +143,7 @@ export const TUPLE_BINDING_PREFIX = '__ts_tuple_:';
 
 export function tupleBinding(
   source: string,
-  path: readonly number[],
+  path: readonly (number | 'number')[],
   rest: boolean | 'index',
   defaulted: string | undefined,
 ): string {

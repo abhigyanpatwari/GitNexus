@@ -201,7 +201,10 @@ function reexportBinding(
 ): TsParsedImport | null {
   const nameCap = captures['@import.name'];
   const aliasCap = captures['@import.alias'];
-  const publication = captures['@import.exports-only'] === undefined ? {} : { exportsOnly: true };
+  const publication = {
+    ...(captures['@import.exports-only'] && { exportsOnly: true }),
+    ...(captures['@import.creates-binding'] && { createsExportBinding: true as const }),
+  };
   switch (captures['@import.kind']?.text) {
     case 'reexport': {
       // Re-export names are public module keys, not local lexical bindings.
@@ -268,6 +271,8 @@ function reexportBinding(
 function explicitReceiverType(captures: CaptureMatch, type: string): string | undefined {
   // An explicit unknown receiver blocks the implicit static class receiver.
   if (captures['@type.declared-this']) return 'unknown';
+  // A constructor names a value, even when an import is named any or unknown.
+  if (captures['@type-binding.constructor']) return type;
   // A wildcard element cannot identify an owner, but the written array
   // still determines the arguments of a spread call.
   if (
@@ -299,18 +304,16 @@ export function interpretTsTypeBinding(captures: CaptureMatch): ParsedTypeBindin
   const typeCap = captures['@type-binding.type'];
   if (nameCap === undefined || typeCap === undefined) return null;
 
-  // A class query names a value. Resolve through the parameter's own
-  // verified class binding so a homonymous type cannot supply the owner.
-  if (captures['@type.constructor-value']) {
-    const boundName = canonicalTypeScriptName(nameCap.text);
-    return {
-      boundName,
-      rawTypeName: boundName,
-      declaredSpelling: typeCap.text,
-      source: 'parameter-annotation',
-      lookupPurpose: 'value',
-    };
-  }
+  // A parameter uses its own verified class binding. An immutable alias
+  // retains the query independently of its executable initializer.
+  const query = captures['@type.constructor-value'];
+  if (query)
+    return classQueryBinding(
+      captures,
+      canonicalTypeScriptName(nameCap.text),
+      query.text,
+      typeCap.text,
+    );
 
   const member = captures['@type.iterable-member'];
   if (member) {
@@ -403,6 +406,22 @@ export function interpretTsTypeBinding(captures: CaptureMatch): ParsedTypeBindin
     rawTypeName: rawType,
     ...(declaredSpelling ? { declaredSpelling } : {}),
     source: bindingSource(captures),
+  };
+}
+
+function classQueryBinding(
+  captures: CaptureMatch,
+  boundName: string,
+  target: string,
+  declaredSpelling: string,
+): ParsedTypeBinding {
+  const alias = captures['@type-binding.alias'] ?? captures['@type-binding.member-alias'];
+  return {
+    boundName,
+    rawTypeName: alias ? target : boundName,
+    declaredSpelling,
+    source: alias ? 'assignment-inferred' : 'parameter-annotation',
+    lookupPurpose: 'value',
   };
 }
 

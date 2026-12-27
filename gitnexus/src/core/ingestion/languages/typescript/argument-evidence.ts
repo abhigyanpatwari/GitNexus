@@ -14,6 +14,7 @@ import {
   primitiveInitializerType,
   signedNumericLiteral,
 } from './identifiers.js';
+import { namedUnion } from './receiver-guards.js';
 
 const scalarConstraints = new Set([
   'string',
@@ -25,6 +26,23 @@ const scalarConstraints = new Set([
   'undefined',
 ]);
 
+export function isAnyOrNever(type: string | undefined) {
+  return type === 'any' || type === 'never';
+}
+
+// These names keep their built-in meaning in a type argument even when
+// a value import uses the same spelling.
+export function isTypeKeyword(type: string | undefined) {
+  return (
+    type !== undefined &&
+    (scalarConstraints.has(type) ||
+      isAnyOrNever(type) ||
+      type === 'object' ||
+      type === 'unknown' ||
+      type === 'void')
+  );
+}
+
 /** Preserve argument positions. 'any' and 'never' can satisfy a scalar
  * constraint, and a reference may name a type parameter or an alias. */
 function constructionType(argument: SyntaxNode, preserveNames: boolean): string {
@@ -32,15 +50,23 @@ function constructionType(argument: SyntaxNode, preserveNames: boolean): string 
   if (!type) return '';
   if (type.type === 'predefined_type') {
     const name = type.text;
-    return name === 'any' || name === 'never' ? '' : name;
+    return !preserveNames && isAnyOrNever(name) ? '' : name;
   }
-  if (type.type === 'type_identifier' && (preserveNames || type.text === 'bigint'))
-    return canonicalTypeScriptName(type.text);
-  if (type.type !== 'literal_type') return '';
+  if (type.type === 'type_identifier' && type.text === 'bigint') return 'bigint';
+  if (type.type !== 'literal_type') return preserveNames ? explicitArgumentName(type) : '';
   const value = type.firstNamedChild;
-  if (preserveNames && (value?.type === 'null' || value?.type === 'undefined')) return value.type;
+  if (preserveNames && (value?.type === 'undefined' || isLiteralParameter(type.text)))
+    return type.text;
   const signed = value && signedNumericLiteral(value);
   return signed ? numericType(signed) : (primitiveInitializerType(value) ?? '');
+}
+
+/** A union is scalar evidence only if every arm is self-contained. */
+function explicitArgumentName(type: SyntaxNode) {
+  if (type.type === 'type_identifier' || type.type === 'nested_type_identifier')
+    return resultTypeArgument(type);
+  const parts = namedUnion(type, true);
+  return parts?.every((part) => assertedArgument(part) !== null) ? parts.join('|') : '';
 }
 
 /** Only retain result arguments whose nominal components are known. */
@@ -86,7 +112,7 @@ export function acceptsConstructionTypes(
     if (i >= supplied.length) return defaultType !== undefined;
     const type = supplied[i];
     if (!strictNullChecks && (type === 'null' || type === 'undefined')) return true;
-    return !type || !bound || !scalarConstraints.has(bound) || type === bound;
+    return !type || !bound || !scalarConstraints.has(bound) || type === bound || isAnyOrNever(type);
   });
 }
 

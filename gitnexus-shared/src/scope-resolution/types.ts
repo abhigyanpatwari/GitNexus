@@ -124,6 +124,8 @@ export type ParsedImport = ParsedImportSyntax & {
   readonly bindsAtLexicalScope?: boolean;
   /** An export dependency publishes names without importing them locally. */
   readonly exportsOnly?: boolean;
+  /** The exported value is initialized from this import but has its own binding. */
+  readonly createsExportBinding?: true;
   /** Provider-defined module boundary for names published by this import. */
   readonly restrictedVisibility?: string;
   /** Ordered namespace filters retained from the source declaration. */

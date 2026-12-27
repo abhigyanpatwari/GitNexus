@@ -3,6 +3,7 @@ import type { SymbolDefinition } from './symbol-definition.js';
 import type { ImportEdge, ParsedImport } from './types.js';
 
 export interface PublishedExport {
+  readonly bindingKey?: string;
   readonly def: SymbolDefinition;
   readonly via: readonly string[];
   readonly typeOnly?: true;
@@ -10,7 +11,7 @@ export interface PublishedExport {
 }
 
 interface AmbiguousExport {
-  readonly candidates: readonly [string, string];
+  readonly candidates: readonly [string] | readonly [string, string];
   readonly typeOnly?: true;
 }
 
@@ -24,7 +25,7 @@ export interface ExclusiveModuleExports {
   readonly ambiguities: ReadonlyArray<{
     readonly filePath: string;
     readonly name: string;
-    /** Two lexicographically smallest conflicting declaration IDs. */
+    /** Up to two distinct declaration IDs. Separate bindings can refer to one declaration. */
     readonly candidateDefIds: readonly string[];
   }>;
 }
@@ -36,6 +37,7 @@ interface ExportDraft {
 }
 
 interface Forwarding {
+  readonly bindingKey?: string;
   readonly file: string;
   readonly exported?: string;
   readonly typeOnly?: true;
@@ -58,7 +60,10 @@ function getOrCreate<K, V>(map: Map<K, V>, key: K, create: () => V): V {
 
 function isWeakVariable(state: ExportState): state is PublishedExport {
   return (
-    !('candidates' in state) && state.def.type === 'Variable' && state.def.isExported === undefined
+    !('candidates' in state) &&
+    !state.bindingKey &&
+    state.def.type === 'Variable' &&
+    state.def.isExported === undefined
   );
 }
 
@@ -66,7 +71,12 @@ function witnessesOf(state: ExportState): readonly string[] {
   return 'candidates' in state ? state.candidates : [state.def.nodeId];
 }
 
+function exportBindingKey(file: string, name: string): string {
+  return JSON.stringify([file, name]);
+}
+
 function identity(exported: PublishedExport): string {
+  if (exported.bindingKey) return exported.bindingKey;
   return exported.namespaceTargetFile === undefined
     ? exported.def.nodeId
     : `namespace:${exported.namespaceTargetFile}`;
@@ -103,7 +113,10 @@ function mergeAmbiguity(previous: ExportState, next: ExportState): ExportState {
     previous.candidates[1] === second
   )
     return previous;
-  return { candidates: [first, second], typeOnly: previous.typeOnly };
+  return {
+    candidates: second === undefined ? [first] : [first, second],
+    typeOnly: previous.typeOnly,
+  };
 }
 
 /**
@@ -144,7 +157,7 @@ export function buildExclusiveModuleExports(
 
   const namespaceSeeds: Array<readonly [string, string, PublishedExport]> = [];
   function registerDraft(file: string, { source, targetFile, base }: ExportDraft): void {
-    const typeOnly = base.typeOnly === true ? true : undefined;
+    const typeOnly = base.typeOnly || undefined;
     if (source.kind === 'wildcard' && source.reexportsName !== false) {
       if (targetFile !== null && targetFile !== file && locals.has(targetFile)) {
         getOrCreate(byStar, targetFile, () => []).push({ file, typeOnly });
@@ -160,19 +173,25 @@ export function buildExclusiveModuleExports(
     const exported = source.localName;
     getOrCreate(explicit, file, () => new Set<string>()).add(exported);
     if (targetFile === null || !locals.has(targetFile)) return;
+    const bindingKey = source.createsExportBinding ? exportBindingKey(file, exported) : undefined;
     if (namespace) {
       const def = locals.get(file)?.get(exported);
       if (def?.type === 'Namespace') {
         namespaceSeeds.push([
           file,
           exported,
-          { def, via: [targetFile], namespaceTargetFile: targetFile, typeOnly },
+          { def, via: [targetFile], namespaceTargetFile: targetFile, typeOnly, bindingKey },
         ]);
       }
       return;
     }
     const names = getOrCreate(byName, targetFile, () => new Map<string, Forwarding[]>());
-    getOrCreate(names, source.importedName, () => []).push({ file, exported, typeOnly });
+    getOrCreate(names, source.importedName, () => []).push({
+      file,
+      exported,
+      typeOnly,
+      bindingKey,
+    });
   }
 
   for (const [file, drafts] of draftsByFile) {
@@ -180,13 +199,21 @@ export function buildExclusiveModuleExports(
   }
 
   function seedExplicitExports(): void {
-    // A type-only local reserves its public spelling and propagates the same
-    // erasure evidence as an explicit type-only forward.
+    // Reserve explicit local bindings before propagating stars. Independent
+    // bindings preserve the value's declaration for calls and get their own
+    // identity for conflicts, just like expressions initialized by imports.
     for (const [file, definitions] of locals) {
       for (const [name, def] of definitions) {
-        if (!def.typeOnlyExports?.includes(name)) continue;
+        const typeOnly = def.typeOnlyExports?.includes(name);
+        if (!typeOnly && def.independentExport !== name) continue;
         getOrCreate(explicit, file, () => new Set<string>()).add(name);
-        publish(file, name, { def, via: EMPTY_VIA, typeOnly: true });
+        publish(
+          file,
+          name,
+          typeOnly
+            ? { def, via: EMPTY_VIA, typeOnly: true }
+            : { def, via: EMPTY_VIA, bindingKey: exportBindingKey(file, name) },
+        );
       }
     }
     for (const [file, name, seed] of namespaceSeeds) publish(file, name, seed);
@@ -215,10 +242,10 @@ export function buildExclusiveModuleExports(
         ? state
         : { ...state, via: extendVia(source, state.via), typeOnly: state.typeOnly };
     const deliver = (reader: Forwarding, exported: string) => {
-      const next =
-        reader.typeOnly && !forwarded.typeOnly
-          ? { ...forwarded, typeOnly: true as const }
-          : forwarded;
+      let next = forwarded;
+      if (reader.typeOnly && !forwarded.typeOnly) next = { ...next, typeOnly: true };
+      if (reader.bindingKey && !('candidates' in next))
+        next = { ...next, bindingKey: reader.bindingKey };
       publish(reader.file, exported, next);
     };
     for (const reader of byName.get(source)?.get(name) ?? []) deliver(reader, reader.exported!);

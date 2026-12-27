@@ -876,3 +876,111 @@ export function head(v: Pick<Need>) { return v.first(new Head()).read(); }`,
   const { counts } = await compareProject(root, { workerPoolSize: 1 });
   assert.equal(counts.CALLS, 38);
 });
+
+it('compares declared rest constructors when selecting class overloads', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-rest-constructors-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  writeFixtureRepo(root, {
+    'lib.ts': `type Args = [number];
+class Need { constructor(...args: Args) {} read() { return 1; } }
+class Either { constructor(...args: [number] | [string]) {} read() { return 1; } }
+class Mixed { constructor(...args: readonly [number] | [number]) {} read() { return 1; } }
+class Tail { constructor(...args: [...number[], string]) {} read() { return 1; } }
+class Other { read() { return 2; } }
+export class Pick {
+  first(x: typeof Need): Need;
+  first(x: unknown): Other;
+  first(x: unknown): Need | Other { throw 1; }
+  either(x: typeof Either): Need;
+  either(x: unknown): Other;
+  either(x: unknown): Need | Other { throw 1; }
+  mixed(x: typeof Mixed): Need;
+  mixed(x: unknown): Other;
+  mixed(x: unknown): Need | Other { throw 1; }
+  tail(x: typeof Tail): Need;
+  tail(x: unknown): Other;
+  tail(x: unknown): Need | Other { throw 1; }
+}`,
+    'app.ts': `import { Pick } from './lib.js';
+type Args = [string];
+class Fixed { constructor(value: number) {} read() { return 1; } }
+class Text { constructor(...args: Args) {} read() { return 1; } }
+class Open { constructor(...args: number[]) {} read() { return 1; } }
+class Empty { constructor(...args: []) {} read() { return 1; } }
+class Decoy { constructor(value: number) {} }
+class Optional { constructor(value?: number) {} read() { return 1; } }
+class Union { constructor(value: number | string) {} read() { return 1; } }
+class ArrayValue { constructor(value: Array<number>) {} read() { return 1; } }
+type Immutable = ReadonlyArray<number>;
+class Frozen { constructor(...args: Immutable) {} read() { return 1; } }
+class Readonly { constructor(...args: readonly number[]) {} read() { return 1; } }
+export function fixed(v: Pick) { return v.first(Fixed).read(); }
+export function text(v: Pick) { return v.first(Text).read(); }
+export function open(v: Pick) { return v.first(Open).read(); }
+export function empty(v: Pick) { return v.first(Empty).read(); }
+export function missing(v: Pick) { return v.first(Decoy).read(); }
+export function optional(v: Pick) { return v.first(Optional).read(); }
+export function union(v: Pick) { return v.first(Union).read(); }
+export function array(v: Pick) { return v.first(ArrayValue).read(); }
+export function either(v: Pick) { return v.either(Text).read(); }
+export function other(v: Pick) { return v.either(Open).read(); }
+export function mutable(v: Pick) { return v.mixed(Open).read(); }
+export function immutable(v: Pick) { return v.mixed(Frozen).read(); }
+export function direct(v: Pick) { return v.mixed(Readonly).read(); }
+export function tail(v: Pick) { return v.tail(Text).read(); }
+export function fail(v: Pick) { return v.tail(Fixed).read(); }`,
+  });
+  const { counts } = await compareProject(root, { workerPoolSize: 1 });
+  assert.equal(counts.CALLS, 30);
+});
+
+it('keeps opaque defaults and type arguments separate from imported values named any', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-opaque-default-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  writeFixtureRepo(root, {
+    'tsconfig.json': JSON.stringify({
+      compilerOptions: {
+        strict: true,
+        noEmit: true,
+        target: 'ES2023',
+        module: 'ESNext',
+        moduleResolution: 'bundler',
+        types: [],
+      },
+    }),
+    'alias.ts': `export class Alias { read() { return 3; } }`,
+    'lib.ts': `import { Alias as any } from './alias.js';
+export class Bound { read() { return 1; } }
+export class Value { read() { return 2; } }
+export class Box<T extends Bound = Value> {
+  get(): T { throw 1; }
+  list(): T[] { throw 1; }
+  async future(): Promise<T> { throw 1; }
+}
+export class Pass<T extends Bound = Value> extends Box<T> {}
+export class Erased<T extends Bound = any> extends Box<T> {}
+export class Fixed extends Box<any> {}
+export class Default { item<T extends Bound = any>(): T { throw 1; } }
+export class Control { item<T extends Bound>(): T { throw 1; } }`,
+    'app.ts': `import * as api from './lib.js';
+import { Alias as any } from './alias.js';
+export function supplied(v: api.Box<any>) { return v.get().read(); }
+export function forwarded(v: api.Pass<any>) { const x=v.get(); return x.read(); }
+export function inline() { return new api.Pass<any>().get().read(); }
+export function saved() { const x=new api.Pass<any>().get(); return x.read(); }
+export function indexed(v: api.Pass<any>) { return v.list()[0].read(); }
+export async function awaited(v: api.Pass<any>) { return (await v.future()).read(); }
+export function qualified(v: api.Box<api.Value>) { return v.get().read(); }
+export function regular(v: api.Pass) { return v.get().read(); }
+export function defaulted(v: api.Erased) { return v.get().read(); }
+export function fixed(v: api.Fixed) { return v.get().read(); }
+export function method(v: api.Default) { return v.item().read(); }
+export function control(v: api.Control) { return v.item().read(); }
+export function erased(v: api.Control) { return v.item<any>().read(); }
+export function passed(v: api.Pass<any | null>) { return v.get().read(); }
+export function reduced(v: api.Pass<any & api.Value>) { return v.get().read(); }
+export function own() { return new any().read(); }`,
+  });
+  const { counts } = await compareProject(root, { workerPoolSize: 1 });
+  assert.equal(counts.CALLS, 22);
+});

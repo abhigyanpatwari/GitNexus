@@ -2,6 +2,7 @@ import type { CaptureMatch, NameClaim } from 'gitnexus-shared';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 import { MAX_CHAIN_DEPTH } from '../../utils/call-analysis.js';
 import { tsAwaitedType } from '../typescript/awaited.js';
+import { buildImportMatch } from '../typescript/import-decomposer.js';
 import { nonNullableArms } from '../typescript/interpret.js';
 import { stripOuterBalancedParens } from './union-receiver.js';
 import { sourceRangeKey, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
@@ -149,14 +150,83 @@ function arrayContainerShadows(matches: readonly CaptureMatch[], root: SyntaxNod
   return scopes;
 }
 
-function jsDocAliasShadows(nodes: readonly SyntaxNode[]): Set<string> {
-  const scopes = new Set<string>();
+// Only a direct application that forwards its own parameter is a type import.
+// A transformation, another argument, or another tag needs separate evidence.
+const FORWARDED_TYPE = new RegExp(
+  String.raw`^/\*\*\s*@template\s+(?<param>${IDENTIFIER})\s+@typedef\s+\{\s*` +
+    String.raw`import\s*\(\s*(?<quote>['"])(?<source>[^"'\\\r\n]+)\k<quote>\s*\)\s*\.\s*` +
+    String.raw`(?<name>${IDENTIFIER})\s*<\s*\k<param>\s*>\s*\}\s+(?<alias>${IDENTIFIER})\s*\*/$`,
+  'u',
+);
+
+function forwardedType(doc: SyntaxNode, alias: string) {
+  if (!doc.text.includes('import')) return;
+  const target = FORWARDED_TYPE.exec(joinJsDocLines(doc.text))?.groups;
+  if (target?.alias !== alias) return;
+  return buildImportMatch(doc, {
+    kind: 'named-alias',
+    alias,
+    name: target.name,
+    source: target.source,
+    typeOnly: true,
+    atNode: doc,
+  });
+}
+
+interface DocImportContext {
+  out: CaptureMatch[];
+  owner: (block: SyntaxNode) => SyntaxNode | undefined;
+}
+
+type DocAliases = Map<string, CaptureMatch | undefined>;
+
+function addDocImports(aliases: DocAliases, claims: NameClaim[], out: CaptureMatch[]) {
+  // A value can share a typedef's name. A second type in the same scope
+  // makes the imported owner ambiguous, so leave its name shadowed.
+  for (const claim of claims) {
+    const name = canonicalTypeScriptName(claim.name);
+    if (claim.purpose !== 'value' && aliases.has(name)) aliases.set(name, undefined);
+  }
+  for (const [name, match] of aliases) {
+    if (!match) continue;
+    const range = match['@import.statement'].range;
+    // The typedef still owns the name if its import cannot be resolved.
+    claims.push({ name, range, kind: 'import', purpose: 'type', hoisted: true });
+    out.push(match);
+  }
+}
+
+function registerDocImports(scopes: Map<string, DocAliases>, out: CaptureMatch[]) {
+  for (const [index, capture] of out.entries()) {
+    const entry = capture['@scope.name-claims'];
+    if (!entry) continue;
+    const aliases = scopes.get(sourceRangeKey(entry.range));
+    if (!aliases) continue;
+    const claims = JSON.parse(entry.text) as NameClaim[];
+    addDocImports(aliases, claims, out);
+    out[index] = {
+      ...capture,
+      '@scope.name-claims': { ...entry, text: JSON.stringify(claims) },
+    };
+  }
+}
+
+function jsDocAliasShadows(nodes: readonly SyntaxNode[], imports?: DocImportContext) {
+  const scopes = new Map<string, DocAliases>();
+  let found = false;
   for (const doc of nodes) {
     if (doc.type !== 'comment' || !doc.text.startsWith('/**') || !doc.parent) continue;
     for (const name of jsDocArrayNames(doc.text)) {
-      scopes.add(`${name}:${sourceRangeKey(syntheticCapture('', doc.parent, '').range)}`);
+      const owner = imports?.owner(doc.parent);
+      const key = sourceRangeKey(syntheticCapture('', owner ?? doc.parent, '').range);
+      const aliases = scopes.get(key) ?? new Map<string, CaptureMatch | undefined>();
+      const alias = owner && !aliases.has(name) ? forwardedType(doc, name) : undefined;
+      found ||= !!alias;
+      aliases.set(name, alias);
+      scopes.set(key, aliases);
     }
   }
+  if (found && imports) registerDocImports(scopes, imports.out);
   return scopes;
 }
 
@@ -280,8 +350,8 @@ function hasTemplateParameter(node: SyntaxNode, typeNames: ReadonlySet<string>):
 
 /** Both a documentation reference and a receiver annotation must respect
  * lexical aliases and template parameters before looking for a class. */
-export function jsDocTypeShadows(nodes?: readonly SyntaxNode[]) {
-  let aliases: Set<string> | undefined;
+export function jsDocTypeShadows(nodes?: readonly SyntaxNode[], imports?: DocImportContext) {
+  let aliases = nodes && jsDocAliasShadows(nodes, imports);
   return (
     node: SyntaxNode,
     names: readonly string[],
@@ -289,14 +359,17 @@ export function jsDocTypeShadows(nodes?: readonly SyntaxNode[]) {
     containers?: Set<string>,
   ) => {
     const fileAliases = (aliases ??= jsDocAliasShadows(
-      nodes ?? node.tree.rootNode.descendantsOfType('comment'),
+      node.tree.rootNode.descendantsOfType('comment'),
     ));
     const typeNames = new Set(names);
     for (let scope: SyntaxNode | null = node; scope; scope = scope.parent) {
       const scopeKey = sourceRangeKey(syntheticCapture('', scope, '').range);
       const shadowsContainer = container && containers?.has(`${container}:${scopeKey}`);
+      // A forwarded type is a valid lexical owner. Its spelling still
+      // overrides the built-in Array or ReadonlyArray container.
+      const local = fileAliases.get(scopeKey);
       const shadowsAlias =
-        fileAliases.size && names.some((name) => fileAliases.has(`${name}:${scopeKey}`));
+        local && names.some((name) => local.has(name) && (container === name || !local.get(name)));
       if (shadowsContainer || shadowsAlias || hasTemplateParameter(scope, typeNames)) return true;
     }
     return false;

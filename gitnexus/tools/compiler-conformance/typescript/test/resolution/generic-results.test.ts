@@ -1487,6 +1487,178 @@ export function declared(v: Typed<Other>) { return v.make().read(); }`,
   );
 });
 
+const constrainedMethods = `export class Item { run() { return 1; } }
+export type Text = string;
+export type Count = number;
+type Label = number;
+export class Box<U> {
+  get<K extends string>(): U { throw 0; }
+  make<K extends string, V>(): V { throw 0; }
+  pass<K extends string>(x: K): U { throw 0; }
+  related<K extends string, V extends K>(): U { throw 0; }
+  fixed<K extends string>(x: Item): U { throw 0; }
+  retain<K extends string, V extends Item>(x: V): V { throw 0; }
+  byKey<K extends string, V extends Item>(key: K): V { throw 0; }
+  via<K extends Text>(): U { throw 0; }
+  maybe<K extends string>(x?: K): U { throw 0; }
+}
+export class Child<U> extends Box<U> {}`;
+
+it('checks scalar method arguments in the caller and retains nominal result arguments', async () => {
+  const reads = [
+    'local',
+    'saved',
+    'inherited',
+    'bounded',
+    'nearer',
+    'nested',
+    'union',
+    'transitive',
+    'letters',
+  ];
+  await assertCachedCalls(
+    {
+      'lib.ts': constrainedMethods,
+      'app.ts': `import { Box, Child, Item as Value } from './lib.js';
+import type { Text as Word, Count } from './lib.js';
+import * as lib from './lib.js';
+type Label = string;
+class Item { run() { return 2; } }
+export function local(v: Box<Value>) { return v.get<Label>().run(); }
+export function saved(v: Box<Value>) { const x = v.get<Word>(); return x.run(); }
+export function inherited(v: Child<Value>) { return v.get<lib.Text>().run(); }
+export function bounded<T extends string>(v: Box<Value>) { return v.get<T>().run(); }
+export function nearer<Count extends Word>(v: Box<Value>) { return v.get<Count>().run(); }
+export function nested<T extends number>(v: Box<Value>) { { type T = string; return v.get<T>().run(); } }
+export function union(v: Box<Value>) { return v.get<'a' | 'b'>().run(); }
+type Through = Word;
+type Letters = 'x' | 'y';
+export function transitive(v: Box<Value>) { return v.get<Through>().run(); }
+export function letters(v: Box<Value>) { return v.get<Letters>().run(); }
+export function fixed(v: Box<Value>, x: Value) { return v.fixed<string>(x).run(); }
+export function retain(v: Box<Item>, x: Value) { return v.retain<string, Value>(x).run(); }
+export function byKey(v: Box<Item>) { return v.byKey<string, Value>('x').run(); }
+export function bound(v: Box<Value>) { return v.via<Word>().run(); }
+export function pair(v: Box<Value>) { return v.related<string, string>().run(); }
+export function aliases(v: Box<Value>) { return v.related<Word, Label>().run(); }
+export function narrow(v: Box<Value>) { return v.related<Letters, 'y'>().run(); }
+export function literal(v: Box<Value>) { return v.pass<'x'>('x').run(); }
+export function guarded<T extends string>(v: Box<Value>, s?: T) { if (s !== undefined) return v.pass<T>(s).run(); }
+export function optional<T extends string>(v: Box<Value>, s?: T) { return v.maybe<T>(s).run(); }
+export function known<T extends string>(v: Box<Value>, s: T) { const a: T = s; return v.pass<T>(a).run(); }
+export function exact(v: Box<Value>, s: Word) { return v.pass<Word>(s).run(); }
+export function own(v: Box<Value>) { return v.make<Word, Item>().run(); }
+export function copy(v: Box<Value>) { const x = v.make<Label, Item>(); return x.run(); }`,
+    },
+    [
+      ...reads.map((name) => `Function:app.ts:${name} -> Method:lib.ts:Box.get#0`),
+      'Function:app.ts:bound -> Method:lib.ts:Box.via#0',
+      ...['pair', 'aliases', 'narrow'].map(
+        (name) => `Function:app.ts:${name} -> Method:lib.ts:Box.related#0`,
+      ),
+      'Function:app.ts:optional -> Method:lib.ts:Box.maybe#1',
+      ...['exact', 'literal', 'guarded', 'known'].map(
+        (name) => `Function:app.ts:${name} -> Method:lib.ts:Box.pass#1`,
+      ),
+      ...['fixed', 'retain', 'byKey'].map(
+        (name) => `Function:app.ts:${name} -> Method:lib.ts:Box.${name}#1`,
+      ),
+      ...[
+        ...reads,
+        'exact',
+        'fixed',
+        'retain',
+        'byKey',
+        'bound',
+        'pair',
+        'aliases',
+        'narrow',
+        'literal',
+        'guarded',
+        'optional',
+        'known',
+      ].map((name) => `Function:app.ts:${name} -> Method:lib.ts:Item.run#0`),
+      ...['own', 'copy'].flatMap((name) => [
+        `Function:app.ts:${name} -> Method:lib.ts:Box.make#0`,
+        `Function:app.ts:${name} -> Method:app.ts:Item.run#0`,
+      ]),
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool) compilerReport(repoPath, []);
+    },
+  );
+});
+
+it('rejects incompatible scalar specializations before typing a later receiver', async () => {
+  await assertCachedCalls(
+    {
+      'lib.ts': constrainedMethods,
+      'app.ts': `import { Box, Child, Item as Value } from './lib.js';
+import type { Text as Word, Count } from './lib.js';
+import * as lib from './lib.js';
+type Label = string;
+class Item { run() { return 2; } }
+export function incompatible(v: Box<Value>) { return v.get<Count>().run(); }
+export function unbounded<Word>(v: Box<Value>) { return v.get<Word>().run(); }
+export function shadow<Label extends number>(v: Box<Value>) { return v.get<Label>().run(); }
+export function inner<T extends string>(v: Box<Value>) { { type T = number; return v.get<T>().run(); } }
+export function object(v: Box<Value>) { return v.get<{}>().run(); }
+export function union(v: Box<Value>) { return v.get<string | number>().run(); }
+export function wrong(v: Box<Value>, n: Count) { return v.pass<Word>(n).run(); }
+export function narrower<T extends string>(v: Box<Value>) { return v.pass<T>('x').run(); }
+export function copy(v: Box<Value>) { const x = v.make<Count, Item>(); return x.run(); }
+export function related(v: Box<Value>) { return v.related<Word, Count>().run(); }
+export function keyword(v: Box<Value>, x: Value) { return v.fixed<number>(x).run(); }
+export function pair(v: Box<Value>) { return v.related<string, number>().run(); }
+export function bound(v: Box<Value>) { return v.via<Count>().run(); }
+export function wrongPass(v: Box<Value>, n: number) { return v.pass<string>(n).run(); }
+export function wrongFixed(v: Box<Value>, n: number) { return v.fixed<string>(n).run(); }
+export function literal(v: Box<Value>) { return v.pass<'x'>('y').run(); }
+export function narrow(v: Box<Value>) { return v.related<'x', 'y'>().run(); }
+export function missing<T extends string>(v: Box<Value>, s?: T) { return v.pass<T>(s).run(); }`,
+    },
+    [
+      ...['incompatible', 'unbounded', 'shadow', 'inner', 'object', 'union'].map(
+        (name) => `Function:app.ts:${name} -> Method:lib.ts:Box.get#0`,
+      ),
+      ...['wrong', 'narrower', 'wrongPass', 'literal', 'missing'].map(
+        (name) => `Function:app.ts:${name} -> Method:lib.ts:Box.pass#1`,
+      ),
+      'Function:app.ts:copy -> Method:lib.ts:Box.make#0',
+      'Function:app.ts:bound -> Method:lib.ts:Box.via#0',
+      ...['related', 'pair', 'narrow'].map(
+        (name) => `Function:app.ts:${name} -> Method:lib.ts:Box.related#0`,
+      ),
+      ...['keyword', 'wrongFixed'].map(
+        (name) => `Function:app.ts:${name} -> Method:lib.ts:Box.fixed#1`,
+      ),
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:10:53 TS2344',
+          'app.ts:11:52 TS2344',
+          'app.ts:12:69 TS2345',
+          'app.ts:13:77 TS2345',
+          'app.ts:14:55 TS2344',
+          'app.ts:15:64 TS2344',
+          'app.ts:16:66 TS2344',
+          'app.ts:17:63 TS2344',
+          'app.ts:18:52 TS2344',
+          'app.ts:19:76 TS2345',
+          'app.ts:20:78 TS2345',
+          'app.ts:21:60 TS2345',
+          'app.ts:22:62 TS2344',
+          'app.ts:23:83 TS2345',
+          'app.ts:6:59 TS2344',
+          'app.ts:7:62 TS2344',
+          'app.ts:8:75 TS2344',
+          'app.ts:9:89 TS2344',
+        ]);
+    },
+  );
+});
+
 it('resolves methods returning a class type parameter at its application', async () => {
   const get = ['direct', 'saved', 'bound', 'alias', 'nested', 'typed', 'erased'];
   const pick = ['selected', 'copy', 'concrete', 'erasedCopy'];

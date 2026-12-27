@@ -108,8 +108,10 @@ import {
   captureTsJsArguments,
   captureTsJsReceiver,
   classifyMemberAccess,
-  tsJsFunctionParameters,
+  tsJsCallableParameters,
+  tsJsParameterBinding,
   tsJsCallableReference,
+  scopedCallableOptions,
   dropRebindingFacts,
   tsJsScopeCapture,
 } from '../typescript/captures.js';
@@ -119,7 +121,11 @@ import { JS_CLASS_FIELD_DEFINITION_TYPES } from './class-elements.js';
 import { hasKeyword } from '../../field-extractors/configs/helpers.js';
 import { synthesizeCjsModuleExports } from '../typescript/cjs-module-exports.js';
 import { boundNames, synthesizeTsLocalImports } from '../typescript/local-loaders.js';
-import { recordProjection, type TypeProjections } from '../typescript/type-projections.js';
+import {
+  recordConstructorMember,
+  recordProjection,
+  type TypeProjections,
+} from '../typescript/type-projections.js';
 import { INTERSECTION_LIMIT } from '../typescript/projection-declarations.js';
 import { applyCallableAliases, tsJsCallableAlternatives } from '../typescript/callable-aliases.js';
 import {
@@ -178,6 +184,13 @@ export const FUNCTION_NODE_TYPES = [
   'class_static_block',
 ] as const;
 
+// ECMAScript arrows inherit super() from the enclosing constructor.
+// The TypeScript checker requires the call directly in the constructor.
+const SUPER_CALL_BOUNDARIES = [
+  ...FUNCTION_NODE_TYPES.filter((type) => type !== 'arrow_function'),
+  'class_body',
+];
+
 /** Nodes whose `statement_block` child is their BODY, not a nested block. */
 const JS_FUNCTION_BODY_OWNER_TYPES: ReadonlySet<string> = new Set(FUNCTION_NODE_TYPES);
 
@@ -220,7 +233,8 @@ const JS_CALLABLE_CAPTURE_OPTIONS = {
   extractCallableReference: tsJsCallableReference,
   valueAlternatives: tsJsCallableAlternatives,
   functionName: callableFlowName,
-  extractFunctionParameters: tsJsFunctionParameters,
+  extractFunctionParameters: tsJsCallableParameters,
+  extractParameterBinding: tsJsParameterBinding,
   functionNodeTypes: new Set<string>(FUNCTION_NODE_TYPES),
   ...jsxCallableSites,
   extractCallArguments: tsJsCallArguments,
@@ -1250,6 +1264,16 @@ function jsDocParameterScope(node: SyntaxNode, filePath: string) {
     return makeScopeId({ filePath, kind: 'Block', range });
 }
 
+// Function bodies share the function's scope. Do not move a block-local
+// typedef into its parent if the parser did not retain that block.
+function jsDocImportOwner(block: SyntaxNode) {
+  if (block.type === 'program') return block;
+  if (block.type !== 'statement_block') return;
+  const owner = block.parent;
+  if (owner && JS_FUNCTION_BODY_OWNER_TYPES.has(owner.type)) return owner;
+  return blockDeclaresBinding(block) ? block : undefined;
+}
+
 function synthesizeJsDocBindings(
   root: SyntaxNode,
   out: CaptureMatch[],
@@ -1258,7 +1282,7 @@ function synthesizeJsDocBindings(
 ): Set<number> {
   const documented = new Set<number>();
   const nodes = root.descendantsOfType([...DOC_DECLARATIONS, 'comment']);
-  const shadowed = jsDocTypeShadows(nodes);
+  const shadowed = jsDocTypeShadows(nodes, { out, owner: jsDocImportOwner });
   const typeCaptures = jsDocArrayTypeCaptures(out, shadowed);
   for (const node of nodes) {
     if (node.type === 'comment') continue;
@@ -1624,6 +1648,7 @@ export function emitJsScopeCaptures(
     fixedNodeModuleFormat(filePath),
   );
   const out: CaptureMatch[] = [];
+  const groupedChoices = new Map<Capture, SyntaxNode>();
   const propertyLoops = new Map<number, PropertyLoopContext | null>();
   const previousStatements = new Map<number, SyntaxNode | null>();
   const definiteBodies = new Map<number, boolean>();
@@ -1657,7 +1682,8 @@ export function emitJsScopeCaptures(
       jsDocTypeComment(resultName.parent?.parent)
     )
       continue;
-    if (!classifyMemberAccess(grouped, groupedNodes)) continue;
+    if (!classifyMemberAccess(grouped, groupedNodes, groupedChoices, SUPER_CALL_BOUNDARIES))
+      continue;
     const resource = groupedNodes['@declaration.const'];
     if (resource?.type === 'using_declaration') {
       if (lastResource?.id !== resource.id)
@@ -1883,6 +1909,8 @@ export function emitJsScopeCaptures(
           const doc = precedingJsDoc(fnNode);
           captureTsJsMethodReturn(fnNode, grouped, doc && parseJsDocReturn(doc));
           projections = documentMethodVisibility(fnNode, doc, projections);
+          if (grouped['@declaration.name']?.text === 'constructor')
+            projections = recordConstructorMember(fnNode, projections);
         }
       }
     }
@@ -2007,8 +2035,19 @@ export function emitJsScopeCaptures(
   synthesizeDestructuringBindings(tree.rootNode, out);
   synthesizeForOfMapTupleBindings(tree.rootNode, out);
   synthesizeJsInheritanceReferences(tree.rootNode, out);
-  out.push(...synthesizeCallableFlowCaptures(namedTree, JS_CALLABLE_CAPTURE_OPTIONS));
-  applyCallableAliases(out, localImports.callableAliases, localImports.indexedCalls);
+  out.push(
+    ...synthesizeCallableFlowCaptures(
+      namedTree,
+      scopedCallableOptions(JS_CALLABLE_CAPTURE_OPTIONS, localImports.selectCallable),
+    ),
+  );
+  applyCallableAliases(
+    out,
+    localImports.callableAliases,
+    localImports.indexedCalls,
+    groupedChoices,
+    localImports.selectCallable,
+  );
   if (localImports.varRedeclarations) dropRebindingFacts(out, localImports.varRedeclarations);
 
   recordConditionalEsmExports(filePath, exportEvidence?.conditionalEsmExports, out);

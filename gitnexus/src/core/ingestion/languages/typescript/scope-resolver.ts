@@ -41,6 +41,7 @@ import {
   nestedLiteralTargets,
   indexTsCallArguments,
   registerTsMethodContracts,
+  registerClassConstructors,
   normalizeTsHeritageArgument,
   rejectsFunctionCall,
   filterTsCallableValues,
@@ -397,6 +398,7 @@ const typescriptScopeResolver: ScopeResolver = {
    */
   emitPostResolutionEdges(graph, parsedFiles, nodeLookup, indexes, ctx) {
     registerTsMethodContracts(graph, parsedFiles, nodeLookup, indexes);
+    registerClassConstructors(graph, parsedFiles, nodeLookup);
     emitReturnedCalls(graph, parsedFiles, nodeLookup, indexes, ctx);
     const cfg = ctx.resolutionConfig as TypescriptResolutionConfig | undefined;
     const autoImports = cfg?.nuxtAutoImports;

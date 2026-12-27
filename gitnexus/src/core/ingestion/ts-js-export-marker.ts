@@ -42,12 +42,13 @@ import { unwrapComponentWrappers, unwrapTransparentExpression } from './ts-js-ho
 
 interface LocalExportSpecifier {
   readonly publicName: SyntaxNode;
+  readonly createsBinding?: true;
   readonly typeOnly: boolean;
 }
 
 type EsmPublication = Pick<
   SymbolDefinition,
-  'namedExports' | 'typeOnlyExports' | 'isDefaultExport'
+  'namedExports' | 'typeOnlyExports' | 'isDefaultExport' | 'independentExport'
 >;
 
 export type ConditionalEsmExports = {
@@ -579,9 +580,9 @@ export function collectEsmExportEvidence(
   const defaultLocals = new Set(defaults.map(({ local }) => local));
   const [defaultLocal] = defaultLocals.size === 1 ? defaultLocals : [];
   // An imported identifier has no local declaration to mark as the default.
-  // Give the import pass the public spelling, just as for `export { f as default }`.
+  // The expression creates its own binding even if the value came from an import.
   if (defaultLocal !== undefined && defaultToken) {
-    addSpecifier(defaultLocal, { publicName: defaultToken, typeOnly: false });
+    addSpecifier(defaultLocal, { publicName: defaultToken, typeOnly: false, createsBinding: true });
   }
   const wrapped = defaults.find(
     (published) => published.wrapped && published.local === defaultLocal,
@@ -655,7 +656,7 @@ export function namedEsmPublications(
   nameNode: SyntaxNode,
   evidence: EsmExportEvidence,
   isDefault: boolean,
-): { namedExports: string[]; typeOnlyExports?: string[] } | undefined {
+): { namedExports: string[]; typeOnlyExports?: string[]; independentExport?: string } | undefined {
   const name = decodeIdentifierEscapes(nameNode.text);
   const specifiers = evidence.localSpecifiers?.get(name);
   // An aliased default publishes its value as the default, not its own name.
@@ -663,10 +664,12 @@ export function namedEsmPublications(
   if (!defaultOnly && !specifiers) return undefined;
   const names = new Set<string>();
   const erased = new Set<string>();
-  for (const { publicName, typeOnly } of specifiers ?? []) {
+  let independentExport: string | undefined;
+  for (const { publicName, typeOnly, createsBinding } of specifiers ?? []) {
     const canonical = canonicalModuleExportName(publicName.text);
     if (canonical === null) continue;
     if (typeOnly) erased.add(canonical);
+    else if (createsBinding) independentExport = canonical;
     else if (canonical !== 'default') names.add(publicName.text);
   }
   if (hasNamedExportDeclaration(nameNode)) names.add(nameNode.text);
@@ -676,6 +679,7 @@ export function namedEsmPublications(
     return undefined;
   return {
     namedExports: [...names],
+    ...(independentExport && { independentExport }),
     ...(erased.size ? { typeOnlyExports: [...erased] } : {}),
   };
 }
@@ -804,6 +808,12 @@ export function addEsmExportMarkerCaptures(
     nameNode,
     JSON.stringify(names.namedExports),
   );
+  if (names.independentExport)
+    grouped['@declaration.independent-export'] = syntheticCapture(
+      '@declaration.independent-export',
+      nameNode,
+      names.independentExport,
+    );
   if (names.typeOnlyExports)
     grouped['@declaration.type-only-exports'] = syntheticCapture(
       '@declaration.type-only-exports',

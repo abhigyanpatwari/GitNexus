@@ -48,3 +48,22 @@ describe('heritage type arguments are captured', () => {
     );
   });
 });
+
+it('retains currency symbols and connector punctuation in a captured parameter name', () => {
+  const parsed = extractParsedFile(
+    javaProvider,
+    `class É { void run() {} }
+class Box<€É, ‿A, Ŧ₽, €extends, extends₿ extends É> {
+  void call(É x) { x.run(); }
+}`,
+    'Box.java',
+  );
+  const box = parsed?.localDefs.find((def) => def.qualifiedName === 'Box');
+  assert.deepEqual(box?.typeParameters, [
+    { name: '€É' },
+    { name: '‿A' },
+    { name: 'Ŧ₽' },
+    { name: '€extends' },
+    { name: 'extends₿', bound: 'É' },
+  ]);
+});

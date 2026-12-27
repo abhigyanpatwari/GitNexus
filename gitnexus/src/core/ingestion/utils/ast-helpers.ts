@@ -1570,47 +1570,44 @@ export const findObjectLiteralBindingInfo = (
     readonly includeOwnerName?: boolean;
   },
 ): ObjectLiteralBindingInfo | null => {
-  // ── Phase A: walk up from node, count `object` ancestors, find declarator
-  let current: SyntaxNode | null = node;
-  let objectDepth = 0;
-  let declarator: SyntaxNode | null = null;
+  const nameNode = findObjectLiteralBindingName(node);
+  if (!nameNode) return null;
 
-  while (current) {
+  const declaration = nameNode.parent?.parent;
+  const ownerLabel = declaration?.type === 'variable_declaration' ? 'Variable' : 'Const';
+  return {
+    ownerId: generateId(ownerLabel, `${filePath}:${nameNode.text}`),
+    ...(options?.includeOwnerName === true ? { ownerName: nameNode.text } : {}),
+  };
+};
+
+function objectLiteralDeclarator(node: SyntaxNode): SyntaxNode | null {
+  let sawObject = false;
+  for (let current: SyntaxNode | null = node; current; current = current.parent) {
     if (current.type === 'object') {
-      objectDepth += 1;
+      // A nested object does not publish its members on the outer binding.
+      if (sawObject) return null;
+      sawObject = true;
     }
-
-    if (current !== node && current.type === 'array') {
-      // `const handlers = [{ run() {} }]` has no `handlers.run` member.
-      // Crossing the array would mint a confident but false owner edge; keep
-      // the existing conservative under-approximation used for nested objects.
-      return null;
-    }
-
-    if (current.type === 'variable_declarator' && objectDepth >= 1) {
-      if (objectDepth > 1) {
-        // Method belongs to a nested object literal; safe under-approximation.
-        return null;
-      }
-      declarator = current;
-      break;
-    }
-
+    if (sawObject && current.type === 'variable_declarator') return current;
+    // An array, IIFE or class cannot pass a member up to the binding.
     if (
       current !== node &&
-      (FUNCTION_NODE_TYPES.has(current.type) || CLASS_CONTAINER_TYPES.has(current.type))
-    ) {
-      // Function/class container encountered before owning declarator
-      // (e.g. IIFE-wrapped object literal). Bail out.
+      (current.type === 'array' ||
+        FUNCTION_NODE_TYPES.has(current.type) ||
+        CLASS_CONTAINER_TYPES.has(current.type))
+    )
       return null;
-    }
-
-    current = current.parent;
   }
+  return null;
+}
 
+/** Return the file-scope identifier that owns the object literal or its member. */
+export function findObjectLiteralBindingName(node: SyntaxNode): SyntaxNode | null {
+  const declarator = objectLiteralDeclarator(node);
   if (!declarator) return null;
 
-  // ── Phase B: declarator must live at file scope (program / export_statement)
+  // The declarator must live at file scope (program / export_statement)
   // with no function, class, or block-statement ancestor in between.
   let anc: SyntaxNode | null = declarator.parent;
   while (anc) {
@@ -1627,15 +1624,8 @@ export const findObjectLiteralBindingInfo = (
   }
 
   const nameNode = declarator.childForFieldName?.('name');
-  if (!nameNode || nameNode.type !== 'identifier') return null;
-
-  const declaration = declarator.parent;
-  const ownerLabel = declaration?.type === 'variable_declaration' ? 'Variable' : 'Const';
-  return {
-    ownerId: generateId(ownerLabel, `${filePath}:${nameNode.text}`),
-    ...(options?.includeOwnerName === true ? { ownerName: nameNode.text } : {}),
-  };
-};
+  return nameNode?.type === 'identifier' ? nameNode : null;
+}
 
 /**
  * Find the owner of a member assigned by `<Owner>.prototype.<member> = fn`

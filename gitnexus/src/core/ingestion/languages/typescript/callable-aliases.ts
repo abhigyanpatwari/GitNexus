@@ -53,55 +53,136 @@ export function literalCondition(node: SyntaxNode): boolean | null | undefined {
   if (literal !== undefined) return Boolean(literal);
 }
 
-function conditionValue(node: SyntaxNode, depth: number, nullish: boolean) {
+type CallableConditions = (identifier: SyntaxNode) => boolean | null | undefined;
+export type CallableSelector = (node: SyntaxNode) => SyntaxNode;
+
+export function choiceOperator(node: SyntaxNode) {
+  if (node.type === 'ternary_expression') return '?';
+  if (node.type !== 'binary_expression') return;
+  const op = node.childForFieldName('operator')?.type;
+  if (op === '&&' || op === '||' || op === '??') return op;
+}
+
+// Only the nullish test is known here. For example a comparison always
+// produces a Boolean but either outcome may reach &&, || or ?:.
+function neverNullish(
+  value: SyntaxNode,
+  op: string | undefined,
+  depth: number,
+  known?: CallableConditions,
+): boolean {
+  function present(field: string) {
+    if (!depth) return false;
+    const arm = value.childForFieldName(field);
+    return !!arm && conditionValue(arm, depth - 1, true, known) != null;
+  }
+  switch (value.type) {
+    case 'binary_expression':
+      if (op === '??' || op === '||') return present('right');
+      if (op === '&&') return present('left') && present('right');
+      return op !== undefined;
+    case 'ternary_expression':
+      return present('consequence') && present('alternative');
+    case 'unary_expression':
+      return op !== undefined && op !== 'void';
+    case 'update_expression':
+    case 'template_string':
+    case 'new_expression':
+      return true;
+    default:
+      return false;
+  }
+}
+
+function conditionAtom(value: SyntaxNode, known?: CallableConditions) {
+  return value.type === 'identifier' ? known?.(value) : literalCondition(value);
+}
+
+// x || a is truthy when a is truthy, regardless of x. The dual holds
+// for && with a falsy right operand. Neither rule answers a nullish test.
+function shortCircuitTruth(value: SyntaxNode, op: string, known?: CallableConditions) {
+  const right = propertyValueNode(value.childForFieldName('right') ?? undefined);
+  const result = right && conditionAtom(right, known);
+  if (result !== undefined && Boolean(result) === (op === '||')) return Boolean(result);
+}
+
+function conditionResult(
+  value: SyntaxNode,
+  op: string | undefined,
+  nullish: boolean,
+  known?: CallableConditions,
+) {
+  if (!nullish && (op === '||' || op === '&&')) return shortCircuitTruth(value, op, known);
+  return conditionAtom(value, known);
+}
+
+function conditionValue(
+  node: SyntaxNode,
+  depth: number,
+  nullish: boolean,
+  known?: CallableConditions,
+): boolean | null | undefined {
   let value = propertyValueNode(node);
   let negated = false;
   while (value) {
-    if (value.childForFieldName('operator')?.type === '!') {
-      // Every negation produces a Boolean. Its truth is irrelevant for ??.
-      if (nullish) return false;
+    const op = value.childForFieldName('operator')?.type;
+    if (nullish && neverNullish(value, op, depth, known)) return false;
+    if (op === '!') {
       negated = !negated;
       value = propertyValueNode(value.childForFieldName('argument') ?? undefined);
       continue;
     }
-    const test = literalCondition(value);
+    const test = conditionResult(value, op, nullish, known);
     if (test !== undefined) return negated ? !test : test;
     if (!depth) return;
     // Bound lookahead through the condition. Chains on the chosen arm are iterative.
-    const selected = selectedOperand(value, --depth);
+    const selected = selectedOperand(value, --depth, known);
     if (selected === value) return;
     value = selected;
   }
 }
 
-function selectedCallable(node: SyntaxNode, depth: number): SyntaxNode | null | undefined {
-  const conditional = node.type === 'ternary_expression';
-  if (!conditional && node.type !== 'binary_expression') return;
-  const op = conditional ? '?' : node.childForFieldName('operator')?.type;
-  if (op !== '?' && op !== '&&' && op !== '||' && op !== '??') return;
-  const condition = node.childForFieldName(conditional ? 'condition' : 'left');
+function selectedCallable(
+  node: SyntaxNode,
+  depth: number,
+  known?: CallableConditions,
+): SyntaxNode | null | undefined {
+  const op = choiceOperator(node);
+  if (!op) return;
+  const condition = node.childForFieldName(op === '?' ? 'condition' : 'left');
   if (!condition) return;
-  const test = conditionValue(condition, depth, op === '??');
+  const test = conditionValue(condition, depth, op === '??', known);
   if (test === undefined) return;
   const truth = Boolean(test);
-  if (conditional) return node.childForFieldName(truth ? 'consequence' : 'alternative');
+  if (op === '?') return node.childForFieldName(truth ? 'consequence' : 'alternative');
   const right = op === '??' ? test === null : (op === '&&') === truth;
   return right ? node.childForFieldName('right') : condition;
 }
 
-export function selectedOperand(node: SyntaxNode, depth = MAX_CHAIN_DEPTH): SyntaxNode {
+export function selectedOperand(
+  node: SyntaxNode,
+  depth = MAX_CHAIN_DEPTH,
+  known?: CallableConditions,
+): SyntaxNode {
   let value = node;
-  for (let arm = selectedCallable(value, depth); arm; arm = selectedCallable(value, depth))
+  for (
+    let arm = selectedCallable(value, depth, known);
+    arm;
+    arm = selectedCallable(value, depth, known)
+  )
     value = propertyValueNode(arm) ?? arm;
   return value;
 }
 
-export function tsJsCallableAlternatives(node: SyntaxNode) {
+export function tsJsCallableAlternatives(
+  node: SyntaxNode,
+  select: CallableSelector = selectedOperand,
+) {
   if (node.type === 'instantiation_expression') {
     const value = node.firstNamedChild;
     return value ? [value] : [];
   }
-  const selected = selectedOperand(node);
+  const selected = select(node);
   return selected !== node ? [selected] : undefined;
 }
 
@@ -373,10 +454,23 @@ type Change = {
   at: number;
   reassigned: boolean;
   escaped: boolean;
+  written: boolean;
+  soleEscape?: number;
+  initialFields?: Map<string, SyntaxNode>;
   replacements?: Map<string, SyntaxNode>[];
   initial?: SyntaxNode;
   write?: SyntaxNode;
 };
+
+function onlyEscape(
+  previous: Change | undefined,
+  write: SyntaxNode | undefined,
+  local: boolean,
+  at: number,
+) {
+  if (write) return previous?.soleEscape;
+  if (local && !previous?.escaped) return at;
+}
 
 function firstAliasWrites<Scope>(
   writes: readonly AliasWrite<Scope>[],
@@ -397,6 +491,8 @@ function firstAliasWrites<Scope>(
     first.set(name, {
       at: owner === scope ? Math.min(previous?.at ?? at, at) : 0,
       reassigned: !!assignment || !!previous?.reassigned,
+      written: !!write || !!previous?.written,
+      soleEscape: onlyEscape(previous, write, owner === scope, at),
       escaped: !write || (!!assignment && !replacement) || !!previous?.escaped,
       replacements,
       write: !previous && owner === scope ? write : undefined,
@@ -519,6 +615,12 @@ function literalInvocation(member: SyntaxNode | null | undefined) {
     return site;
 }
 
+export interface LiteralReceivers<Scope> {
+  readonly uses?: readonly LiteralUse<Scope>[];
+  readonly names?: ReadonlySet<string>;
+  changedMethods?: Map<string, Map<Scope, Set<string>>>;
+}
+
 export type LiteralUse<Scope> =
   | { node: SyntaxNode; scope: Scope }
   | { receiver: number; node: SyntaxNode; method?: SyntaxNode };
@@ -606,6 +708,20 @@ function appliedWrites(methods: ReadonlyMap<string, MethodMutation>) {
   };
 }
 
+function unannotatedLiteral(
+  root: SyntaxNode,
+  hasDeclaredType?: (declaration: SyntaxNode) => boolean,
+) {
+  const declaration = root.parent;
+  if (
+    declaration?.type === 'variable_declarator' &&
+    declaration.parent &&
+    !declaration.childForFieldName('type') &&
+    !hasDeclaredType?.(declaration.parent)
+  )
+    return declaration;
+}
+
 /** Resolve object methods and data fields only after checking all uses of
  * the root. A later write or escape can invalidate an earlier closure. */
 function captureNestedLiterals<Scope>(
@@ -623,19 +739,8 @@ function captureNestedLiterals<Scope>(
     | { root: SyntaxNode; key: string; target: string }
     | { root: SyntaxNode; call: SyntaxNode; inner: SyntaxNode }
   > = [];
-  function unannotatedLiteral(root: SyntaxNode) {
-    const declaration = root.parent;
-    if (
-      declaration?.type === 'variable_declarator' &&
-      declaration.parent &&
-      !declaration.childForFieldName('type') &&
-      !hasDeclaredType?.(declaration.parent)
-    )
-      return declaration;
-  }
-
   function recordDataProperty(root: SyntaxNode, owner: Scope, key: string, inner: SyntaxNode) {
-    const declaration = unannotatedLiteral(root);
+    const declaration = unannotatedLiteral(root, hasDeclaredType);
     if (!declaration) return;
     const identifier = declaration.childForFieldName('name');
     const value =
@@ -655,7 +760,7 @@ function captureNestedLiterals<Scope>(
     const raw = field?.childForFieldName('value');
     if (raw && callableKinds.has(raw.type)) {
       // A declared type can expose a different signature from the initializer.
-      const declaration = unannotatedLiteral(root);
+      const declaration = unannotatedLiteral(root, hasDeclaredType);
       if (!declaration) return;
       // A block-local function is published under its enclosing callable.
       if (
@@ -799,7 +904,7 @@ export function localCallableAliases<Scope>(
   writes: readonly AliasWrite<Scope>[] | undefined,
   allowBind: boolean,
   receiverFacts?: ReceiverFacts,
-  literalUses?: readonly LiteralUse<Scope>[],
+  literals?: LiteralReceivers<Scope>,
   hasDeclaredType?: (declaration: SyntaxNode) => boolean,
 ) {
   const valueAliases = receiverFacts?.valueAliases;
@@ -828,6 +933,12 @@ export function localCallableAliases<Scope>(
       delete valueAliases[key];
   }
 
+  function rememberObject(key: string, scope: Scope, value: SyntaxNode) {
+    const bindings = objects.get(key) ?? new Map<Scope, SyntaxNode>();
+    bindings.set(scope, value);
+    objects.set(key, bindings);
+  }
+
   function recordObject(
     node: SyntaxNode,
     scope: Scope,
@@ -836,12 +947,7 @@ export function localCallableAliases<Scope>(
     mutable: boolean,
     change: Change | undefined,
   ) {
-    if (!mutable) {
-      const key = canonicalTypeScriptName(name.text);
-      const bindings = objects.get(key) ?? new Map<Scope, SyntaxNode>();
-      bindings.set(scope, value);
-      objects.set(key, bindings);
-    }
+    if (!mutable) rememberObject(canonicalTypeScriptName(name.text), scope, value);
     if (
       change?.escaped ||
       (!mutable && change?.reassigned) ||
@@ -858,6 +964,53 @@ export function localCallableAliases<Scope>(
         localRegistrations(name, replacement, registrations);
   }
 
+  // A write through either name can replace the method. Keep assignments to
+  // that receiver eligible without accepting unrelated field registrations.
+  function guardMethods(scope: Scope, copy: string, entries: Map<string, SyntaxNode>) {
+    const keys = new Set<string>();
+    for (const [name, member] of entries) {
+      const value = literalCallable(member);
+      if (value && (value.type === 'method_definition' || callableKinds.has(value.type)))
+        keys.add(name);
+    }
+    if (!keys.size || !literals) return;
+    literals.changedMethods ??= new Map();
+    const owners = literals.changedMethods.get(copy) ?? new Map();
+    owners.set(scope, keys);
+    literals.changedMethods.set(copy, owners);
+  }
+
+  // Accept the initializer as the only escape. Both names then share the
+  // existing literal checks for dynamic fields, receiver writes and calls.
+  function recordLiteralCopy(scope: Scope, name: SyntaxNode, value: SyntaxNode, edited: boolean) {
+    const copy = canonicalTypeScriptName(name.text);
+    if (!literals?.names?.has(copy)) return;
+    const source = canonicalTypeScriptName(value.text);
+    const change = changed.get(scope)?.get(source);
+    if (change?.soleEscape !== value.startIndex) return;
+    const literal = objects.get(source)?.get(scope);
+    if (!literal || literal.endIndex > value.startIndex) return;
+    if (
+      !unannotatedLiteral(literal, hasDeclaredType) ||
+      !unannotatedLiteral(value, hasDeclaredType)
+    )
+      return;
+    // Sharing a method declaration does not prove an escaped data value.
+    const methods = literalBindings(literal);
+    if (!methods) return;
+    if (edited || change.written) return guardMethods(scope, copy, methods);
+    for (const [key, field] of methods) {
+      if (field.type === 'method_definition') continue;
+      // Earlier extractions still see the initializer before this escape.
+      change.initialFields ??= new Map();
+      change.initialFields.set(key, field);
+      methods.delete(key);
+    }
+    if (!methods.size) return;
+    rememberObject(copy, scope, literal);
+    fields.set(literal.id, methods);
+  }
+
   function recordAlias(
     node: SyntaxNode,
     scope: Scope,
@@ -865,6 +1018,8 @@ export function localCallableAliases<Scope>(
     value: SyntaxNode,
     change: Change | undefined,
   ) {
+    if (!change?.escaped && value.type === 'identifier')
+      recordLiteralCopy(scope, name, value, !!change);
     const alias = callableSource(value, allowBind);
     if (alias) aliases.push({ node, scope, name, alias });
     // An extracted callable can have its own bind property installed.
@@ -900,9 +1055,9 @@ export function localCallableAliases<Scope>(
   }
   for (const { node, scope } of declarations) collectDeclaration(node, scope);
   const replaced =
-    receiverFacts && literalUses && objects.size
+    receiverFacts && literals?.uses && objects.size
       ? captureNestedLiterals(
-          literalUses,
+          literals.uses,
           lookup,
           objects,
           fields,
@@ -924,7 +1079,10 @@ export function localCallableAliases<Scope>(
     let qualified: string | undefined;
     if (literal && key) {
       if (!fields.has(literal.id)) fields.set(literal.id, literalBindings(literal));
-      target = literalCallable(fields.get(literal.id)?.get(key));
+      const selected =
+        fields.get(literal.id)?.get(key) ??
+        changed.get(origin)?.get(receiver)?.initialFields?.get(key);
+      target = literalCallable(selected);
       if (target && write) target = assignedCallable(write, node, receiver, key);
       if (target?.type === 'method_definition' || (target && callableKinds.has(target.type)))
         qualified = key;
@@ -1042,8 +1200,10 @@ export function applyCallableAliases(
   out: CaptureMatch[],
   aliases: ReturnType<typeof localCallableAliases>,
   indexedCalls?: ReadonlySet<string>,
+  groupedChoices?: ReadonlyMap<Capture, SyntaxNode>,
+  select?: CallableSelector,
 ) {
-  if (!aliases && !indexedCalls) return;
+  if (!aliases && !indexedCalls && !groupedChoices?.size) return;
   const { copies, registrations } = aliases ?? {};
   function registeredProperty(match: CaptureMatch) {
     const value = match['@reference.value-ref'];
@@ -1059,6 +1219,14 @@ export function applyCallableAliases(
       : match;
   }
   function replacement(capture: CaptureMatch) {
+    const choice = groupedChoices?.size
+      ? groupedChoices.get(capture['@reference.name'])
+      : undefined;
+    if (choice) {
+      const target = select?.(choice);
+      if (target?.type !== 'identifier') return;
+      return { ...capture, '@reference.name': nodeToCapture('@reference.name', target) };
+    }
     // The selected property or immutable function already owns the call.
     // Keep argument flow, without treating the binding as an indirect call.
     const invocation = capture['@callable-flow.invoke'];

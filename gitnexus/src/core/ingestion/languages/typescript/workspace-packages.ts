@@ -372,6 +372,12 @@ function resolveNativeIndex(dir: string, files: ReadonlySet<string>) {
   return resolveExtensionProbes(joinRepoPath(dir, 'index'), NODE_REQUIRE_EXTENSIONS, files);
 }
 
+// An explicit Node URL is reserved. A bare name may be an application
+// package when the host uses bundler resolution.
+function isNodeBuiltin(specifier: string, conditions: PackageConditions) {
+  return specifier.startsWith('node:') || (conditions.node && isBuiltin(specifier));
+}
+
 /**
  * Resolve a bare specifier that names an in-repo package.
  *
@@ -387,7 +393,7 @@ export function resolveNodeWorkspaceImport(
 ): string | null {
   if (!packages) return null;
   const packageName = nodePackageNameOf(specifier);
-  if (packageName === null || isBuiltin(specifier)) return null;
+  if (packageName === null || isNodeBuiltin(specifier, conditions)) return null;
   const pkg = packages.byName.get(packageName);
   const suffix = specifier.slice(packageName.length);
   if (!pkg || !packageVisible(pkg, packages, conditions, suffix)) return null;

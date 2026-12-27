@@ -95,6 +95,8 @@ import {
   nestedLiteralTargets,
   isMemberResultAssignment,
   tsReceiverCallSite,
+  resolveSuperConstructor,
+  registerClassConstructors,
 } from '../typescript/call-arguments.js';
 import {
   bindModuleFormatExports,
@@ -199,7 +201,10 @@ const suppressJsQualifiedResult: NonNullable<ScopeResolver['suppressReceiverLook
 const javascriptScopeResolver: ScopeResolver = {
   resolveDependentReferences: blockDynamicCalls,
   postResolutionBindingSites: returnedCallBindingSites,
-  emitPostResolutionEdges: emitReturnedCalls,
+  emitPostResolutionEdges(graph, files, lookup, indexes, context) {
+    registerClassConstructors(graph, files, lookup);
+    emitReturnedCalls(graph, files, lookup, indexes, context);
+  },
   postExtractSourceTextPolicy: 'uncached-files',
   populateWorkspaceReferences(files, context) {
     canonicalizeEcmaWorkspaceBindings(files);
@@ -227,11 +232,12 @@ const javascriptScopeResolver: ScopeResolver = {
       ? tsQualifiedTypeLookupSpelling(type, scopes)
       : undefined,
   receiverMemberLookupCoversAllCalls: true,
-  resolveReceiverMember(owner, _name, site, indexes) {
+  resolveReceiverMember(owner, _name, site, indexes, model, excludeMember) {
     const nested = nestedLiteralTargets.get(site);
     if (nested) return nested.member;
     if (receiverTypeIsOutOfScope(owner, site, indexes, jsScriptVisible))
       return { kind: 'inapplicable', candidateIds: [] };
+    return resolveSuperConstructor(owner, _name, site, indexes, model, excludeMember);
   },
   suppressReceiverLookup: (binding, context) =>
     suppressDestructuredReceiver(binding, context) ||

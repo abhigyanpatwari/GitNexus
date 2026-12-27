@@ -71,6 +71,7 @@ import {
   isClassLike,
   isNamespaceNameShadowed,
   moduleScopeIdOf,
+  sourcePositionInScope,
 } from '../scope/walkers.js';
 
 /** Max depth for compound-receiver chain resolution (`a().b().c().d()`).
@@ -683,6 +684,12 @@ export function classOfQualifiedTypeSpelling(
   return (
     resolveClassBindingForName(importScope, spelling, scopes, undefined, {
       ...lookup,
+      position: sourcePositionInScope(
+        lookup.position,
+        typeRef.declaredAtScope,
+        importScope,
+        scopes,
+      ),
       namespaceMemberVisible,
       uniqueQualifiedNameFallback: false,
     }) ?? null

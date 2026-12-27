@@ -633,7 +633,7 @@ ${wrappedCallableDeclarationQueries(JS_INITIALIZER_WRAPPERS, { name: '@declarati
       (function_expression) @declaration.function)))
   ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE})
 
-;; Variable / constant declarations (non-function values).
+;; Capture the lexical declaration once. Its export marker comes from the name.
 (lexical_declaration
   (variable_declarator
     name: (identifier) @declaration.name)) @declaration.const
@@ -641,11 +641,6 @@ ${wrappedCallableDeclarationQueries(JS_INITIALIZER_WRAPPERS, { name: '@declarati
 (using_declaration
   (variable_declarator
     name: (identifier) @declaration.name)) @declaration.const
-
-(export_statement
-  declaration: (lexical_declaration
-    (variable_declarator
-      name: (identifier) @declaration.name))) @declaration.const
 
 (variable_declaration
   (variable_declarator
@@ -670,7 +665,7 @@ ${wrappedCallableDeclarationQueries(JS_INITIALIZER_WRAPPERS, { name: '@declarati
 (variable_declarator
   name: (identifier) @type-binding.name
   value: (new_expression
-    constructor: (identifier) @type-binding.type)) @type-binding.constructor
+    constructor: [(identifier) (undefined)] @type-binding.type)) @type-binding.constructor
 
 ;; Qualified constructor: const u = new models.User()
 (variable_declarator
@@ -699,7 +694,7 @@ ${wrappedCallableDeclarationQueries(JS_INITIALIZER_WRAPPERS, { name: '@declarati
 (field_definition
   property: (property_identifier) @type-binding.name
   value: (new_expression
-    constructor: (identifier) @type-binding.type)) @type-binding.constructor
+    constructor: [(identifier) (undefined)] @type-binding.type)) @type-binding.constructor
 
 (field_definition
   property: (property_identifier) @type-binding.name
@@ -710,7 +705,7 @@ ${wrappedCallableDeclarationQueries(JS_INITIALIZER_WRAPPERS, { name: '@declarati
 (field_definition
   property: (private_property_identifier) @type-binding.name
   value: (new_expression
-    constructor: (identifier) @type-binding.type)) @type-binding.constructor
+    constructor: [(identifier) (undefined)] @type-binding.type)) @type-binding.constructor
 
 ;; Call-result alias: const u = getUser()
 (variable_declarator
@@ -755,7 +750,7 @@ ${nullTernaryQuery('javascript')}
 (assignment_expression
   left: (identifier) @type-binding.name
   right: (new_expression
-    constructor: (identifier) @type-binding.type)) @type-binding.constructor
+    constructor: [(identifier) (undefined)] @type-binding.type)) @type-binding.constructor
 
 (assignment_expression
   left: (identifier) @type-binding.name
@@ -780,8 +775,11 @@ ${forOfQuery}
     (identifier) @reference.name)) @reference.call.free
 
 ;; Constructor calls: new User() / new ns.User()
+(call_expression
+  function: (super) @reference.receiver) @reference.call.member
+
 (new_expression
-  constructor: [(identifier) (parenthesized_expression) (subscript_expression)] @reference.name) @reference.call.constructor
+  constructor: [(identifier) (undefined) (parenthesized_expression) (subscript_expression)] @reference.name) @reference.call.constructor
 
 (new_expression
   constructor: (member_expression

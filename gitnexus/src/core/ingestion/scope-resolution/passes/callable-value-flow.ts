@@ -952,11 +952,14 @@ export function buildGraphTargetIndex(
       // name. An aliasing local is not. So look the node up by position and
       // admit only an exact hit.
       const positionalKey = valueBindingPositionKey(def, callableNames);
-      const positionalId =
-        positionalKey === undefined ? undefined : callableByPosition.get(positionalKey);
+      const positionalId = positionalKey && callableByPosition.get(positionalKey);
       // `''` marks an ambiguous position (two callables claiming one
       // file/line/name) — undecidable, so admit neither.
-      if (positionalId === undefined || positionalId === '') continue;
+      if (
+        !positionalId ||
+        (def.declarationRange && outsideValueDeclaration(def.declarationRange, graph, positionalId))
+      )
+        continue;
       out.set(def.nodeId, { id: positionalId, def });
       continue;
     }
@@ -971,6 +974,20 @@ export function buildGraphTargetIndex(
     out.set(def.nodeId, { id, def });
   }
   return out;
+}
+
+/** A closure may start inside its declaration (after a name or type).
+ * Reject a same-line namesake only when both anchors prove it lies outside. */
+function outsideValueDeclaration(range: Range, graph: KnowledgeGraph, id: string): boolean {
+  const position = graph.getNode(id)?.properties;
+  if (typeof position?.startColumn !== 'number' || position.startLine === undefined) return false;
+  const line = position.startLine + 1;
+  return (
+    line < range.startLine ||
+    line > range.endLine ||
+    (line === range.startLine && position.startColumn < range.startCol) ||
+    (line === range.endLine && position.startColumn >= range.endCol)
+  );
 }
 
 /**

@@ -31,13 +31,16 @@ import {
   lookupNameClaim,
 } from '../../scope-resolution/scope/walkers.js';
 import { narrowOverloadCandidates } from '../../scope-resolution/passes/overload-narrowing.js';
+import { exactPositionKey } from '../../scope-resolution/graph-bridge/node-lookup.js';
 import { resolveDefGraphId, simpleQualifiedName } from '../../scope-resolution/graph-bridge/ids.js';
 import {
   mapNamedTypeOperands,
   methodContractSignatures,
+  nonInheritableMethods,
   type MethodContract,
   type SpecializedMethodContract,
 } from '../../heritage-substitutions.js';
+import { isCallableFieldDefinition } from './callable-fields.js';
 import { recordPrototypeWrite } from './receiver-binding.js';
 import { classMemberSide, classScope, thenableResults, type ReceiverFacts } from './awaited.js';
 import {
@@ -58,6 +61,8 @@ import {
   checkConstructorScope,
   indexConstructorSources,
   constructorValue,
+  declaredConstruction,
+  declaredConstructorReceiver,
   receiverTypeIsOutOfScope,
   bindConstructorAliases,
   literalConstructorOwner,
@@ -67,7 +72,9 @@ import {
   acceptsArgumentEvidence,
   acceptsConstructionTypes,
   callRangeKey,
+  isAnyOrNever,
   isLiteralParameter,
+  isTypeKeyword,
   literalValue,
   type ArgumentCompatibility,
   type ArgumentEvidence,
@@ -80,7 +87,13 @@ import { canonicalTypeScriptName, staticGetterKey } from './identifiers.js';
 import { assignmentAt } from './receiver-guards.js';
 import { MAX_CHAIN_DEPTH } from '../../utils/call-analysis.js';
 import { syntaxOffsets, withoutTypeComments } from '../../utils/type-parameters.js';
-import { boundIndexSignature, builtInContainer, signatureElement } from './index-signatures.js';
+import {
+  boundIndexSignature,
+  builtInContainer,
+  disputedIndexReads,
+  signatureElement,
+} from './index-signatures.js';
+import { constrainedParameterAt } from './index-operand.js';
 import { isReadonlySequence, isWrittenTuple, tupleElements } from './tuple-elements.js';
 import {
   ARRAY_APPLICATION,
@@ -993,10 +1006,12 @@ function literalMethodOwner(
 ) {
   // A written type or JSDoc binding owns the member even when its
   // initializer supplies an anonymous implementation.
-  const root = lookupNameClaim(site.inScope, name, indexes, {
+  const claim = lookupNameClaim(site.inScope, name, indexes, {
     purpose: 'value',
     position: site.atRange,
   });
+  const root = namespaceSource(claim, file, indexes);
+  if (!root) return;
   const binding = soleBindingDefinition(root.bindings);
   if (root.typeBinding || !binding?.freshObject) return;
   const id = makeScopeId({ filePath: file.filePath, kind: 'Object', range });
@@ -1686,11 +1701,13 @@ function bindConstructedReceiver(
 ) {
   const uses = consumers.get(callRangeKey(site.atRange));
   if (!uses) return;
-  const owner = constructorValue(site, indexes);
+  const declared = declaredConstructorReceiver(site, indexes);
+  const owner = declared === undefined ? constructorValue(site, indexes) : declared;
   if (owner === undefined) return;
   for (const use of uses) {
     if ('callSite' in use) continue;
-    if (owner && !rejectedConstructions.has(site))
+    if (declared === null) inapplicableFluentCalls.set(use, null);
+    else if (owner && !rejectedConstructions.has(site))
       memberCallReceivers.set(use, { def: owner, declaredSpelling: site.name });
     else receiverCalls.set(use, site);
   }
@@ -2438,9 +2455,11 @@ function coversOverload(candidate: SpecializedMethodContract, contract: Speciali
   // Unlike a method parameter, the implementation result must flow into
   // the declared result. A void contract discards the result entirely.
   if (
-    result !== contract.result &&
     contract.result !== 'void' &&
-    !coversContractParameter(contractMembers(contract.result), contractMembers(result))
+    (!result ||
+      !contract.result ||
+      (result !== contract.result &&
+        !coversContractParameter(contractMembers(contract.result), contractMembers(result))))
   )
     return false;
   if (variadic !== contract.variadic) return compatibleMixedParameters(candidate, contract);
@@ -2492,6 +2511,27 @@ function contractOwner(
   const owner = indexes.defs.get(method.ownerId);
   if (owner?.type === 'Interface' || owner?.type === 'Class') return owner;
 }
+
+/** Constructors are direct calls, never virtual methods. Keep ordinary
+ * static and computed members named constructor in the inheritance graph. */
+export const registerClassConstructors = ((graph, files, lookup) => {
+  let excluded = nonInheritableMethods.get(graph);
+  for (const file of files) {
+    const group = declarationScope(file.captureSideChannel)?.projections?.constructors;
+    if (group?.kind !== 'constructor-members') continue;
+    for (const key in group.members) {
+      if (group.members[key].role !== 'constructor') continue;
+      const [line, col] = key.split(':');
+      const id = lookup.get(
+        exactPositionKey(file.filePath, 'Method', Number(line) - 1, Number(col)),
+      );
+      if (!id) continue;
+      excluded ??= new Set();
+      excluded.add(id);
+    }
+  }
+  if (excluded) nonInheritableMethods.set(graph, excluded);
+}) satisfies NonNullable<ScopeResolver['emitPostResolutionEdges']>;
 
 /** One class body can satisfy several signatures. An interface overload
  * set is one property, represented by its first declaration. */
@@ -2695,6 +2735,7 @@ type CallArguments = {
 };
 
 type OverloadCheck = {
+  resultTypes?: readonly string[];
   call: CallArguments;
   site: ReferenceSite;
   mode: CallNullMode;
@@ -3082,6 +3123,94 @@ function acceptsEmptyRest(method: SymbolDefinition, indexes: ScopeResolutionInde
     return distinctRestTuples(rest);
 }
 
+// A failed comparison selects a different overload, so both sequences need
+// closed element types. Whole tuple comparisons can treat any as a wildcard.
+function closedConstructorMember(type: string) {
+  if (type === 'object' || fixedPrimitiveTuple(type)) return true;
+  return type !== 'any' && type !== 'any[]' && !isNullish(type) && comparablePrimitive(type);
+}
+
+function primitiveConstructorSlots(slots: readonly string[]) {
+  if (slots.length > INTERSECTION_LIMIT) return false;
+  let optional = false;
+  for (const slot of slots) {
+    const spread = slot.startsWith('...') && slot.endsWith('[]');
+    if (spread && optional) return false;
+    optional ||= slot.endsWith('?');
+    const type = spread ? slot.slice(3, -2) : slot.replace(/\?$/u, '');
+    const members = contractMembers(type);
+    if (!members || members.length > INTERSECTION_LIMIT || !members.every(closedConstructorMember))
+      return false;
+  }
+  return true;
+}
+
+// Rest arguments compare element by element, but a tuple union compares
+// the entire sequence. Its array counterpart must retain readonly.
+function constructorArray(type: string, element: string, context: ParameterContext) {
+  if (!primitiveTypes.has(element) || isNullish(element)) return;
+  const alias =
+    !restArrayElement(type, context) && boundIndexSignature(tsAppliedName(type) ?? type, context);
+  const immutable = alias
+    ? alias.readonlyArray || alias.array === 'ReadonlyArray'
+    : readonlyContractArray(type);
+  return (immutable ? 'readonly ' : '') + element + '[]';
+}
+
+function constructorRestType(type: string, context: ParameterContext) {
+  const sequence = restSequence(type, context);
+  if (typeof sequence === 'string') return constructorArray(type, sequence, context);
+  if (sequence)
+    return primitiveConstructorSlots(sequence) ? '[' + sequence.join(',') + ']' : undefined;
+  const distinct = distinctRestTuples(type);
+  if (distinct === undefined) return;
+  const parts = splitTopLevelArguments(type, '|');
+  for (const part of parts) {
+    const slots = tupleItems(part);
+    if (!slots || !primitiveConstructorSlots(slots)) return;
+  }
+  return distinct ? type : parts[0];
+}
+
+function constructorSequence(method: SymbolDefinition, indexes: ScopeResolutionIndexes) {
+  const types = method.declaredParameterTypes ?? method.parameterTypes;
+  const scope = signatureScope(method, indexes);
+  if (!types || !scope || types.length > INTERSECTION_LIMIT) return;
+  const context = { scope: scope.id, position: scope.range, indexes };
+  if (method.parameterCount === undefined) {
+    if (types.length !== 1 || method.parameterTypes?.at(-1) !== 'params') return;
+    return constructorRestType(types[0], context);
+  }
+  const minimum = method.requiredParameterCount;
+  if (minimum === undefined || method.parameterCount !== types.length) return;
+  const slots = types.map((type, i) => {
+    const element = restArrayElement(type, context);
+    const slot = element && primitiveTypes.has(element) ? element + '[]' : type;
+    return i < minimum ? slot : slot + '?';
+  });
+  if (primitiveConstructorSlots(slots)) return '[' + slots.join(',') + ']';
+}
+
+function restContract(type: string): SpecializedMethodContract {
+  return { types: [type], variadic: true, minimum: 0, result: 'void' };
+}
+
+function compatibleConstructors(
+  actual: SymbolDefinition,
+  required: SymbolDefinition,
+  indexes: ScopeResolutionIndexes,
+) {
+  const supplied = constructorSequence(actual, indexes);
+  if (supplied === '[]') return true;
+  const expected = constructorSequence(required, indexes);
+  if (expected === '[]' && actual.requiredParameterCount === 0)
+    return actual.parameterCount !== undefined || acceptsEmptyRest(actual, indexes);
+  if (!supplied || !expected) return;
+  return compatibleContractRest(restContract(supplied), restContract(expected));
+}
+
+const classSignatureChecks = { empty: acceptsEmptyRest, constructors: compatibleConstructors };
+
 /** Compare the declared class value, not a type with the same name. A
  * different constructor can be structurally compatible. */
 function acceptsClassArgument(name: string, scope: ScopeId, index: number, check: OverloadCheck) {
@@ -3096,7 +3225,7 @@ function acceptsClassArgument(name: string, scope: ScopeId, index: number, check
   const actual = classValue(source.inScope, source.name, indexes, source.atRange);
   if (!actual) return;
   if (actual.nodeId === required.nodeId) return true;
-  return classArgumentMatch(required, actual, indexes, 'constructor', acceptsEmptyRest);
+  return classArgumentMatch(required, actual, indexes, 'constructor', classSignatureChecks);
 }
 
 function matchesDeclaredClass(
@@ -3168,13 +3297,32 @@ function instanceOperand(index: number, check: OverloadCheck) {
   const lookup = site.argumentDetails?.[index]?.lookup;
   if (lookup?.kind === 'call') {
     const type = site.argumentTypes?.[index];
-    if (type && canonicalTypeScriptName(type) === lookup.name)
-      return classValue(site.inScope, lookup.name, indexes, site.atRange);
-    return;
+    if (!type || canonicalTypeScriptName(type) !== lookup.name) return;
+    const declared = declaredConstruction(site.inScope, lookup.name, site.atRange, indexes);
+    return declared === undefined
+      ? classValue(site.inScope, lookup.name, indexes, site.atRange)
+      : declared;
   }
   const evidence = evidenceByCall.get(site)?.[index];
   if (evidence && typeof evidence === 'object' && 'binding' in evidence)
     return boundInstanceArgument(evidence, check);
+}
+
+// An unresolved type parameter still shadows a same-named class.
+function appliedParameterClass(
+  scope: ScopeId,
+  name: string,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+) {
+  const parameter = typeParameterAt(scope, name, indexes);
+  if (!parameter) return;
+  if (parameter.scope.kind !== 'Class') return null;
+  return (
+    methodOverloads
+      .get(indexes.scopeTree)
+      ?.classParameter?.(site, parameter.scope.id, name, indexes) ?? null
+  );
 }
 
 // A matching declaration proves applicability. Unrelated declarations can
@@ -3188,13 +3336,8 @@ function acceptsInstanceArgument(
 ) {
   const { site, indexes } = check;
   if (primitiveTypes.has(name) || hasSpreadArguments(site)) return;
-  const parameter = typeParameterAt(scope, name, indexes);
-  if (parameter && parameter.scope.kind !== 'Class') return;
-  const required = parameter
-    ? methodOverloads
-        .get(indexes.scopeTree)
-        ?.classParameter?.(site, parameter.scope.id, name, indexes)
-    : instanceDeclaration(scope, name, indexes);
+  const parameter = appliedParameterClass(scope, name, site, indexes);
+  const required = parameter === undefined ? instanceDeclaration(scope, name, indexes) : parameter;
   if (required?.type !== 'Class' || required.typeParameters?.length) return;
   const actual = instanceOperand(index, check);
   if (Array.isArray(actual))
@@ -3207,7 +3350,7 @@ function acceptsInstanceArgument(
     actual &&
     (parameter || (overloadOwner && indexes.defs.get(overloadOwner)?.typeParameters?.length))
   )
-    return classArgumentMatch(required, actual, indexes, 'instance', acceptsEmptyRest);
+    return classArgumentMatch(required, actual, indexes, 'instance', classSignatureChecks);
 }
 
 function optionalParameter(signature: SymbolDefinition, index: number) {
@@ -3317,6 +3460,60 @@ function satisfiesExplicitReceiver(scope: Scope, { site, indexes }: OverloadChec
   return !!required && matchesDeclaredClass(actual, required, indexes);
 }
 
+/** Walk the resolved base chain backwards. A bare class parameter can
+ * forward a scalar argument through an implicit constructor. */
+function superParameter(
+  name: string,
+  owner: string,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+) {
+  const child = findEnclosingClassDef(site.inScope, indexes, { stopAtUnnamedClass: true });
+  if (!child) return;
+  const bases = indexes.methodDispatch.mroFor(child.nodeId);
+  const depth = bases.indexOf(owner);
+  if (depth >= INTERSECTION_LIMIT) return;
+  for (let i = depth; i >= 0; i--) {
+    const formals = indexes.defs.get(bases[i])?.typeParameters;
+    const slot = formals?.findIndex((param) => param.name === name) ?? -1;
+    const scope = classScope(indexes, i ? bases[i - 1] : child.nodeId);
+    const base = scope && resultBases.get(scope);
+    if (!base || slot < 0) return;
+    const arg = base.typeArguments?.[slot];
+    const bound = arg ?? formals?.[slot]?.defaultType;
+    if (bound && (primitiveTypes.has(bound) || isLiteralParameter(bound))) return bound;
+    if (!arg) return;
+    name = arg;
+  }
+}
+
+// A value of type string is not necessarily assignable to T extends string.
+// Match the declaration of an open parameter, not just its spelling.
+function parameterArgument(
+  signature: SymbolDefinition,
+  type: string,
+  scope: ScopeId,
+  index: number,
+  { site, indexes }: OverloadCheck,
+) {
+  const arg = evidenceByCall.get(site)?.[index];
+  if (!arg || typeof arg !== 'object' || !('binding' in arg)) return;
+  const visible = visibleAlternatives(arg.union ?? [type], arg, site, indexes);
+  if (
+    !visible?.length ||
+    !visible.every(
+      (part) => part === type || (part === 'undefined' && optionalParameter(signature, index)),
+    )
+  )
+    return;
+  const binding = spreadBinding(arg.binding, site, indexes);
+  return (
+    (binding?.source === 'parameter-annotation' || binding?.source === 'annotation') &&
+    binding.rawName === type &&
+    typeParameterAt(binding.declaredAtScope, type, indexes)?.scope.id === scope
+  );
+}
+
 /** Only a directly named parameter (including an optional tuple slot)
  * supports this substitution. A bound constrains an inferred argument,
  * but cannot replace a supplied type such as any. */
@@ -3330,16 +3527,50 @@ function acceptsAnnotatedArgument(
 ) {
   const optional = annotation.endsWith(' | undefined');
   const name = optional ? annotation.slice(0, -' | undefined'.length) : annotation;
+  const omitted = optional && check.call.types[index] === 'undefined';
+  if (
+    check.site.name === 'constructor' &&
+    check.site.explicitReceiver?.name === 'super' &&
+    signature.ownerId &&
+    classParameterResult(signature, check.indexes, name)
+  ) {
+    if (omitted) return true;
+    const actual = superParameter(name, signature.ownerId, check.site, check.indexes);
+    if (actual) return acceptsParameter(signature, scope, actual, index, check);
+  }
   const slot = signature.typeParameters?.findIndex((param) => param.name === name);
   if (slot === undefined || slot < 0)
     return acceptsParameter(signature, scope, annotation, index, check);
-  if (optional && check.call.types[index] === 'undefined') return true;
+  if (omitted) return true;
   if (supplied === true) return;
-  if (supplied && slot < supplied.length) {
-    const type = supplied[slot];
-    return type ? acceptsParameter(signature, scope, type, index, check) : undefined;
-  }
+  if (supplied && slot < supplied.length)
+    return acceptsSuppliedArgument(
+      signature,
+      scope,
+      index,
+      check,
+      supplied[slot],
+      check.resultTypes?.[slot],
+    );
   return acceptsInferredArgument(signature, scope, annotation, index, check, slot, !supplied);
+}
+
+function acceptsSuppliedArgument(
+  signature: SymbolDefinition,
+  scope: ScopeId,
+  index: number,
+  check: OverloadCheck,
+  type: string,
+  raw?: string,
+) {
+  if (raw) {
+    const { site, indexes } = check;
+    const parameter = typeParameterAt(site.inScope, raw, indexes);
+    if (parameter) return parameterArgument(signature, raw, parameter.scope.id, index, check);
+    if (isLiteralParameter(raw)) return acceptsParameter(signature, scope, raw, index, check);
+    if (!type) return acceptsInstanceArgument(raw, site.inScope, index, check);
+  }
+  return type ? acceptsParameter(signature, scope, type, index, check) : undefined;
 }
 
 function acceptsInferredArgument(
@@ -3518,6 +3749,77 @@ function inapplicableFluentResult(
     return { kind: 'inapplicable', candidateIds: [rejected] };
 }
 
+/** A blocked or unidentified declaration prevents lookup on a deeper base. */
+function matchesSuperMember(
+  method: SymbolDefinition,
+  files: ReturnType<typeof projectionDeclarations>,
+  direct: boolean,
+  nearest: boolean,
+): boolean | undefined {
+  if (isCallableFieldDefinition(method)) return !direct;
+  const range = method.declarationRange;
+  const group = files?.get(method.filePath)?.projections?.constructors;
+  const fact =
+    range &&
+    group?.kind === 'constructor-members' &&
+    group.members[range.startLine + ':' + range.startCol];
+  if (!fact) return;
+  if (direct !== (fact.role === 'constructor')) return false;
+  if (fact.role === 'instance' && !nearest) return false;
+  return fact.blocked ? undefined : true;
+}
+
+function superMembers(
+  methods: readonly SymbolDefinition[],
+  files: ReturnType<typeof projectionDeclarations>,
+  direct: boolean,
+  nearest: boolean,
+  excludeMember?: (method: SymbolDefinition) => boolean,
+) {
+  const selected: SymbolDefinition[] = [];
+  for (const method of methods) {
+    if (excludeMember?.(method)) continue;
+    const match = matchesSuperMember(method, files, direct, nearest);
+    if (match === undefined) return;
+    if (match) selected.push(method);
+  }
+  return selected;
+}
+
+/** A derived class without an explicit constructor forwards super() to its
+ * base. For super.constructor(), the implicit prototype constructor shadows
+ * any deeper instance property. Static methods still inherit normally. */
+export const resolveSuperConstructor: NonNullable<ScopeResolver['resolveReceiverMember']> = (
+  owner,
+  name,
+  site,
+  indexes,
+  model,
+  excludeMember,
+) => {
+  if (name !== 'constructor' || site.explicitReceiver?.name !== 'super') return;
+  const unknown = { kind: 'unknown' as const, candidateIds: [] };
+  if (!site.nameRange) return unknown;
+  // Only a direct call names the member at the start of the expression.
+  const direct = byPosition(site.nameRange, site.atRange) === 0;
+  const files = projectionDeclarations(indexes);
+  for (const id of [owner.nodeId, ...indexes.methodDispatch.mroFor(owner.nodeId)]) {
+    const methods = model.methods.lookupAllByOwner(id, name);
+    if (!methods.length) continue;
+    const selected = superMembers(methods, files, direct, id === owner.nodeId, excludeMember);
+    if (!selected) return unknown;
+    if (!selected.length) continue;
+    const signatures = selected.filter((method) => method.isOverloadSignature);
+    if (signatures.length) return resolveTsOverloadSet(signatures, site, indexes);
+    if (selected.length !== 1) return unknown;
+    const method = selected[0];
+    return isTypedSource(method)
+      ? resolveTsOverloadSet(selected, site, indexes)
+      : { kind: 'resolved', definition: method };
+  }
+  return unknown;
+};
+
 export const resolveTsMemberArguments: ScopeResolver['resolveReceiverMember'] = (
   owner,
   name,
@@ -3532,6 +3834,8 @@ export const resolveTsMemberArguments: ScopeResolver['resolveReceiverMember'] = 
     receiverTypeIsOutOfScope(owner, site, indexes)
   )
     return { kind: 'inapplicable', candidateIds: [] };
+  const constructor = resolveSuperConstructor(owner, name, site, indexes, model, excludeMember);
+  if (constructor) return constructor;
   const nested = site.receiverChain && nestedLiteralTargets.get(site);
   if (nested && !nested.member) {
     // The compound receiver pass excludes static members. A namespace
@@ -3609,9 +3913,7 @@ function resolveMethodOverloads(
   )
     return resolveTsOverloadSet(signatures, site, indexes);
   const empty = site.arity === 0;
-  const generic =
-    (empty || signatures.length === 1) &&
-    signatures.some((signature) => signature.typeParameters?.length);
+  const generic = signatures.length === 1 && signatures[0].typeParameters?.length;
   const selected = generic ? undefined : selectProjectOverload(signatures, site, indexes);
   if (selected === 'project-dependent')
     return { kind: 'unknown', candidateIds: signatures.map((sig) => sig.nodeId) };
@@ -3644,6 +3946,106 @@ function overloadTypeBound(bound?: string): string {
   return mixed ? bound : (scalar ?? '');
 }
 
+/** Follow constraints where they were declared. A closer lexical
+ * declaration shadows an outer type parameter, including its bound. */
+function scalarTypeArgument(name: string, site: ReferenceSite, indexes: ScopeResolutionIndexes) {
+  if (name.includes('|')) return site.arity === 0 ? overloadTypeBound(name) : '';
+  const local = constrainedParameterAt(name, site.inScope, indexes);
+  const bound = local?.parameter?.bound;
+  if (local?.parameter) {
+    const scalar = overloadTypeBound(bound);
+    if (scalar || !bound || !isNamedType(bound)) return scalar === 'any' ? '' : scalar;
+  }
+  const context = {
+    scope: local?.scope.id ?? site.inScope,
+    position: local?.scope.range ?? site.atRange,
+    indexes,
+  };
+  const owner =
+    local && 'local' in local ? local.local : contractDeclaration(bound ?? name, context, true);
+  if (!owner) return '';
+  const alias = primitiveResultAlias(owner, context, site.arity === 0);
+  if (local?.parameter && alias === 'any') return '';
+  return overloadTypeBound(alias);
+}
+
+function resultScalar(
+  name: string,
+  scope: ScopeId | undefined,
+  position: Range | undefined,
+  indexes: ScopeResolutionIndexes,
+) {
+  if (!name || primitiveTypes.has(name) || isLiteralParameter(name) || name.includes('|'))
+    return name;
+  if (!scope || typeParameterAt(scope, name, indexes)) return;
+  const context = { scope, position, indexes };
+  const owner = contractDeclaration(name, context, true);
+  return owner && primitiveResultAlias(owner, context, true);
+}
+
+// Resolve the bound where it was written. For V extends K the bound is
+// the caller's actual K, which may be narrower than K's own constraint.
+function resultBound(
+  method: SymbolDefinition,
+  bound: string,
+  types: readonly string[],
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+) {
+  if (primitiveTypes.has(bound)) return bound;
+  const slot = method.typeParameters?.findIndex((p) => p.name === bound) ?? -1;
+  return slot < 0
+    ? resultScalar(bound, signatureScope(method, indexes)?.id, method.declarationRange, indexes)
+    : resultScalar(types[slot], site.inScope, site.atRange, indexes);
+}
+
+/** Check constraints separately from substitution, which needs the
+ * original nominal arguments to recover the exact result declaration. */
+export function acceptsMethodResultTypes(
+  method: SymbolDefinition,
+  types: true | readonly string[] | undefined,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+) {
+  if (!types || types === true || !method.typeParameters?.some((p) => p.bound))
+    return acceptsConstructionTypes(method.typeParameters, types);
+  const parameters = method.typeParameters;
+  if (parameters.length > INTERSECTION_LIMIT) return false;
+  const bounds = parameters.map(
+    ({ bound }) => bound && resultBound(method, bound, types, site, indexes),
+  );
+  if (!bounds.some(Boolean)) return acceptsConstructionTypes(parameters, types);
+  const checked = overloadEvidence(site, indexes);
+  if (!checked || checked === true || checked.length !== types.length) return false;
+  const strict = checked.some(isNullish) ? callStrictNullChecks(site, indexes) : true;
+  if (!acceptsConstructionTypes(parameters, checked, strict !== false)) return false;
+  // Preserve literal identities for dependent and union constraints.
+  const valid = types.every((type, i) => {
+    const { bound } = parameters[i];
+    if (!bound) return true;
+    const required = bounds[i];
+    if (!required) return acceptsClassConstraint(method, bound, i, site, indexes, types) === true;
+    if (isAnyOrNever(checked[i])) return true;
+    const actual = primitiveTypes.has(required)
+      ? checked[i]
+      : resultScalar(type, site.inScope, site.atRange, indexes);
+    return (
+      !!actual &&
+      !!primitiveUnionAccepts(
+        required,
+        actual,
+        undefined,
+        strict === false && isNullish(actual),
+        false,
+      )
+    );
+  });
+  return (
+    valid &&
+    (!site.arity || selectProjectOverload([method], site, indexes, undefined, types) === method)
+  );
+}
+
 /** Use the consumer's scope for type aliases and bounds, never the publisher's. */
 function overloadEvidence(site: ReferenceSite, indexes: ScopeResolutionIndexes) {
   const file = indexes.scopeTree.getScope(site.inScope)?.filePath;
@@ -3657,12 +4059,71 @@ function overloadEvidence(site: ReferenceSite, indexes: ScopeResolutionIndexes) 
   if (!supplied || supplied === true) return supplied;
   return supplied.map((name) => {
     if (!name || primitiveTypes.has(name)) return name;
-    const local = typeParameterAt(site.inScope, name, indexes);
-    if (local) return overloadTypeBound(local.parameter.bound);
-    return (
-      primitiveResultAlias(name, { scope: site.inScope, position: site.atRange, indexes }) ?? ''
-    );
+    if (isLiteralParameter(name)) return primitiveArgumentSpelling(name);
+    if (isAnyOrNever(name)) return site.arity === 0 ? name : '';
+    return scalarTypeArgument(name, site, indexes);
   });
+}
+
+// A class constraint belongs to the signature, but the explicit type
+// argument is written in the consumer and may be an imported alias.
+function acceptsClassConstraint(
+  signature: SymbolDefinition,
+  bound: string,
+  slot: number,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  resultTypes?: readonly string[],
+) {
+  // Only the result pass checks nominal values separately in caller scope.
+  if ((!resultTypes && site.arity !== 0) || isTypeKeyword(bound)) return;
+  const file = indexes.scopeTree.getScope(site.inScope)?.filePath;
+  const types =
+    resultTypes ??
+    (file &&
+      projectionDeclarations(indexes)?.get(file)?.explicitCallTypes?.[callRangeKey(site.atRange)]);
+  if (!types || types === true || !types[slot]) return;
+  const declared = signatureScope(signature, indexes);
+  if (!declared) return;
+  const parameter = appliedParameterClass(declared.id, bound, site, indexes);
+  const required =
+    parameter === undefined
+      ? contractDeclaration(bound, {
+          scope: declared.id,
+          position: signature.declarationRange,
+          indexes,
+        })
+      : parameter;
+  if (required?.type !== 'Class' || required.typeParameters?.length) return;
+  if (isTypeKeyword(types[slot])) return isAnyOrNever(types[slot]) || undefined;
+  const supplied = typeParameterAt(site.inScope, types[slot], indexes)
+    ? instanceDeclaration(site.inScope, types[slot], indexes, site.atRange)
+    : contractDeclaration(types[slot], { scope: site.inScope, position: site.atRange, indexes });
+  if (supplied?.type !== 'Class' || supplied.typeParameters?.length) return;
+  if (matchesDeclaredClass(supplied, required, indexes)) return true;
+  return classArgumentMatch(required, supplied, indexes, 'instance');
+}
+
+function acceptsOverloadBounds(
+  signature: SymbolDefinition,
+  types: true | readonly string[],
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+) {
+  const parameters = signature.typeParameters;
+  if (!parameters) return true;
+  for (let i = 0; i < parameters.length; i++) {
+    const bound = parameters[i].bound;
+    if (!bound || (types !== true && i >= types.length)) continue;
+    if (types === true) return;
+    if (primitiveTypes.has(bound)) {
+      if (!types[i]) return;
+      continue;
+    }
+    const match = acceptsClassConstraint(signature, bound, i, site, indexes);
+    if (match !== true) return match;
+  }
+  return true;
 }
 
 function applicableSignatures(
@@ -3679,18 +4140,14 @@ function applicableSignatures(
   // A shared source must not select a different overload in another project.
   if (strict === 'mixed' && signatures.some((sig) => !accepts(sig, true) && accepts(sig, false)))
     return;
-  const viable = signatures.filter((sig) => accepts(sig, strict !== false));
-  // Unsupported bounds cannot prove a particular generic overload.
-  if (
-    viable.some((sig) =>
-      sig.typeParameters?.some(
-        ({ bound }, i) =>
-          !!bound &&
-          (types === true || (i < types.length && (!types[i] || !primitiveTypes.has(bound)))),
-      ),
-    )
-  )
-    return;
+  const viable: SymbolDefinition[] = [];
+  for (const sig of signatures) {
+    if (!accepts(sig, strict !== false)) continue;
+    const supported = acceptsOverloadBounds(sig, types, site, indexes);
+    // A disproved signature can be discarded. An opaque one can still win.
+    if (supported === undefined) return;
+    if (supported) viable.push(sig);
+  }
   return viable;
 }
 
@@ -3871,6 +4328,19 @@ function bindingSpelling(
       arg.union ?? (arg.binding === 'undefined' ? undefinedArgumentType(site, indexes) : undefined)
     );
   const spelling = binding.declaredSpelling ?? binding.rawName;
+  if (
+    spelling.endsWith('?') &&
+    spelling === binding.rawName + '?' &&
+    primitiveArgumentSpelling(binding.rawName)
+  ) {
+    const parts = [binding.rawName, 'undefined'];
+    if (
+      disputedIndexReads.has(binding) &&
+      visibleAlternatives(parts, arg, site, indexes)?.includes('undefined')
+    )
+      return;
+    return parts;
+  }
   const scope = binding.declaredAtScope;
   const position = binding.bindingRange ?? site.atRange;
   function resolveName(name: string) {
@@ -4583,6 +5053,7 @@ function selectProjectOverload(
   site: ReferenceSite,
   indexes: ScopeResolutionIndexes,
   declarations?: ReadonlyMap<string, number>,
+  resultTypes?: readonly string[],
 ): SymbolDefinition | null | undefined | 'project-dependent' {
   if (!site.argumentTypes) return undefined;
   const call = expandSpreadArguments(
@@ -4597,7 +5068,8 @@ function selectProjectOverload(
         call.evidence?.[i] != null ||
         call.enumArguments?.has(i) ||
         site.argumentDetails?.[i]?.lookup?.kind === 'call' ||
-        (type === '' && argumentsByCall.has(site)),
+        (type === '' &&
+          (argumentsByCall.has(site) || (resultTypes && evidenceByCall.get(site)?.[i]))),
     )
   )
     return undefined;
@@ -4613,7 +5085,7 @@ function selectProjectOverload(
   const modes = callNullModes(site, indexes);
   const fieldUndefinedType = fieldUndefinedLookup(site, indexes);
   const select = (mode: CallNullMode) =>
-    selectSignature(signatures, { call, site, mode, indexes, fieldUndefinedType });
+    selectSignature(signatures, { call, site, mode, indexes, fieldUndefinedType, resultTypes });
   const first = select(modes[0]);
   if (modes.length === 1 || !hasNullishArgument(call)) return first;
   return modes.every((mode) => mode === modes[0] || select(mode) === first)

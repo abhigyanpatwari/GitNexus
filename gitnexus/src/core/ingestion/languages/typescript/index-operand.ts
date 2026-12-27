@@ -39,7 +39,12 @@ import {
   type TsIndexValueFacts,
 } from './index-values.js';
 import { assertedIndex } from './union-receiver.js';
-import { allowsImplicitIndex, classValue, projectAugmentsArray } from './global-declarations.js';
+import {
+  allowsImplicitIndex,
+  checksIndexedReads,
+  classValue,
+  projectAugmentsArray,
+} from './global-declarations.js';
 import {
   declaredNamespaceValue,
   type NamespaceMember,
@@ -48,6 +53,10 @@ import { isNamedType, tsAppliedName } from './interpret.js';
 import { withoutTypeComments } from '../../utils/type-parameters.js';
 import {
   isReadonlySequence,
+  numericTupleElement,
+  isNumberParameter,
+  NUMBER_PARAMETER,
+  GUARDED_NUMBER_PARAMETER,
   TUPLE_BINDING_PREFIX,
   tupleElement,
   tupleElements,
@@ -550,10 +559,11 @@ function indexParameterValue(parameter: SyntaxNode | undefined, primitive = fals
   const type = parameter.childForFieldName('type')?.lastNamedChild;
   if (type?.type === 'literal_type' && type.firstNamedChild)
     return literalIndexType(type.firstNamedChild) ?? true;
+  if (type?.text === 'number') return NUMBER_PARAMETER;
   if (!primitive) return true;
   if (type?.type === 'union_type' || type?.type === 'parenthesized_type') return type;
   if (type?.text === 'string') return WIDENED_STRING;
-  return type?.text === 'number' ? 'number' : false;
+  return false;
 }
 
 function indexKeyAt(
@@ -664,7 +674,8 @@ function guardedIndexKey(
   // The guard may confirm an exact property key instead of narrowing a primitive.
   if (equal && key === expected) return key;
   // Loose equality has the same effect here only within one primitive type.
-  if (key !== (literal.type === 'string' ? WIDENED_STRING : 'number')) return;
+  const domain = key === NUMBER_PARAMETER ? 'number' : key;
+  if (domain !== (literal.type === 'string' ? WIDENED_STRING : 'number')) return;
   return equal && !widen ? expected : key;
 }
 
@@ -769,6 +780,7 @@ function indexOperandFromName(
 }
 
 const RECEIVER_PATH = new Set([
+  'non_null_expression',
   'subscript_expression',
   'member_expression',
   'call_expression',
@@ -862,9 +874,13 @@ export function createTsIndexOperandClassifier(
     const operand = tsIndexOperand(subscript, evidence);
     if (operand?.kind !== 'literal') return operand;
     const { value } = operand;
-    if (!value.startsWith('n:p:') && !value.startsWith('<enum>.')) return operand;
+    if (value !== NUMBER_PARAMETER && !value.startsWith('n:p:') && !value.startsWith('<enum>.'))
+      return operand;
     if (!guardedElement(subscript, receiver)) return operand;
-    return { kind: 'literal', value: optionalOperand(value) };
+    return {
+      kind: 'literal',
+      value: value === NUMBER_PARAMETER ? GUARDED_NUMBER_PARAMETER : optionalOperand(value),
+    };
   };
 }
 
@@ -924,7 +940,12 @@ function signedIndexType(node: SyntaxNode, subscript: SyntaxNode, evidence: Bind
   let type: string | undefined;
   if (!declared) type = tsDeclaredIndexValue(key, subscript, evidence, literalStringKey);
   else if (declared.kind === 'literal') type = declared.value;
-  if (type === 'number' || type?.startsWith('n:') || type?.startsWith(INDEX_PREDICATE))
+  if (
+    isNumberParameter(type) ||
+    type === 'number' ||
+    type?.startsWith('n:') ||
+    type?.startsWith(INDEX_PREDICATE)
+  )
     return 'number';
 }
 
@@ -965,6 +986,7 @@ function builtinArray(type: string, name: string, via: IndexRoute): boolean {
 type OperandType = IndexKeyType | 'numeric-string' | 'property-key' | 'invalid';
 
 function operandType(spelling: string): OperandType | undefined {
+  if (isNumberParameter(spelling)) return 'number';
   if (INVALID_INDEX_TYPE_NAMES.has(spelling)) return 'invalid';
   if (spelling === 'numeric-string' || spelling.startsWith('n:')) return 'numeric-string';
   if (spelling === WIDENED_STRING || spelling.startsWith('p:') || spelling.startsWith('h:'))
@@ -1074,7 +1096,7 @@ function prototypeElement(
     token,
   );
   if (member === 'unknown') return;
-  if (member) return member.value;
+  if (member) return guardedPropertyValue(member, operand);
   if (signature.key && matchesIndex(signature.key, kind)) return indexedResult(signature, kind);
 }
 
@@ -1193,6 +1215,7 @@ function mayNameProperty(
 }
 
 function exactProperty(operand: NonNullable<IndexRoute['operand']>): string | undefined {
+  if (isNumberParameter(operand.value)) return 'number';
   if (operand.kind === 'literal') return operand.value.replace(/^n:(?:optional:)?/u, '');
   const name = decodeStringLiteral(operand.value);
   if (name !== null) return propertyToken(name);
@@ -1268,16 +1291,14 @@ function tsOperandType(value: string, via: IndexRoute): OperandType | undefined 
   return operandType(value) ?? parameterIndexType(via);
 }
 
-// A number can select any position. Only a single written element type
-// survives that choice. An open suffix without a known type stays opaque.
-function numericTupleElement(slots: readonly string[]) {
-  let common: string | undefined;
-  for (const slot of slots) {
-    const type = slot.startsWith('...') ? writtenArrayElement(slot.slice(3)) : slot;
-    if (!type || (common && common !== type)) return;
-    common = type;
-  }
-  return common;
+function unguardedNumericRead(via: IndexRoute) {
+  const context = via.declarationContext;
+  const key = via.operand?.value;
+  return (
+    !!context &&
+    (key === NUMBER_PARAMETER || key?.startsWith('n:p:')) &&
+    checksIndexedReads(context.useSite.inScope, context.indexes)
+  );
 }
 
 function indexedTupleElement(
@@ -1290,7 +1311,11 @@ function indexedTupleElement(
 ): string | undefined {
   if (!via.operand) return;
   const index = tupleIndex(exactProperty(via.operand));
+  const guarded =
+    via.operand.value === GUARDED_NUMBER_PARAMETER || via.operand.value.startsWith('n:optional:');
   const context = via.declarationContext;
+  const unchecked = unguardedNumericRead(via);
+  if (index === undefined && unchecked) return;
   let projection: ProjectionContext | undefined;
   function indexedTupleAlias(name: string) {
     if (!context) return;
@@ -1335,17 +1360,17 @@ function indexedTupleElement(
   // Only the latter reads the destination tuple's array interface.
   const element =
     index === undefined
-      ? tsOperandType(via.operand.value, via) === 'number' && numericTupleElement(slots)
+      ? tsOperandType(via.operand.value, via) === 'number' && numericTupleElement(slots, guarded)
       : tupleElement(
           slots,
           index,
           false,
           indexedTupleAlias,
-          () => !context || !tupleArrayOverridden(index, immutable, context),
+          () => !context || (!unchecked && !tupleArrayOverridden(index, immutable, context)),
         );
   if (!element) return;
   const optional = element.endsWith('?');
-  if (optional && !via.operand.value.startsWith('n:optional:')) return;
+  if (optional && !guarded) return;
   const value = optional ? element.slice(0, -1) : element;
   if (!context) return value;
   const slot = signature
@@ -1474,6 +1499,10 @@ function constrainedTuple(name: string, context: NonNullable<IndexRoute['declara
   if (tuple) return { tuple, readonlyTuple: isReadonlySequence(bound) };
 }
 
+function guardedPropertyValue(member: IndexProperty, operand?: string) {
+  if (!member.optional || operand?.startsWith('n:optional:')) return member.value;
+}
+
 function indexMemberElement(
   signature: NonNullable<ReturnType<typeof boundIndexSignature>>,
   member: IndexProperty,
@@ -1481,9 +1510,11 @@ function indexMemberElement(
   via: IndexRoute,
   context: NonNullable<IndexRoute['declarationContext']>,
 ) {
-  if (typeof member.value !== 'object')
-    return signatureElement(signature, container, context, member.value, via.selectedMember);
-  const owner = constructedIndexOwner(signature, member.value.constructed, context.indexes);
+  const value = guardedPropertyValue(member, via.operand?.value);
+  if (!value && member.optional) return via.rejectOperand?.();
+  if (typeof value !== 'object')
+    return signatureElement(signature, container, context, value, via.selectedMember);
+  const owner = constructedIndexOwner(signature, value.constructed, context.indexes);
   if (owner && via.selectedMember && context.useSite.atRange)
     indexedOwners.set(context.useSite.atRange, owner);
 }
@@ -1563,6 +1594,11 @@ function indexParameter(
   );
 }
 
+function checkedArrayIndex(array: string | null, via: IndexRoute) {
+  if (array === null || unguardedNumericRead(via)) return via.rejectOperand?.();
+  return array;
+}
+
 function selectedTsElement(
   container: string,
   via: IndexRoute,
@@ -1588,7 +1624,7 @@ function selectedTsElement(
       );
   if (signature === null) return via.rejectOperand?.();
   const array = nativeArrayIndex(container, name, token, signature, context, operand);
-  if (array !== undefined) return array ?? via.rejectOperand?.();
+  if (array !== undefined) return checkedArrayIndex(array, via);
   const layout = parameter ? constrainedTuple(name, context) : signature;
   if (layout?.tuple)
     return (
@@ -1611,6 +1647,7 @@ function selectedTsElement(
   if (member && signature) return indexMemberElement(signature, member, container, via, context);
   if (!key) return unresolvedIndexDomain(container, via, previous, signature, mapped, token);
   if (!matchesIndex(key, operand)) return namedElement(container, name, via, token, previous);
+  if (unguardedNumericRead(via)) return via.rejectOperand?.();
   if (!signature?.value || (token && objectProperties.has(token))) return previous;
   return signatureElement(
     signature,
@@ -1627,12 +1664,14 @@ export function tsElementType(container: string, via: ElementAccessRoute): strin
   // a shadowed built-in. The qualifier alone cannot prove which argument it yields.
   const qualified = container.includes('.') && container.split('<', 1)[0].includes('.');
   const previous = qualified ? undefined : indexOnlyElementType(container, via);
-  if (
-    !previous &&
-    (container.includes('<') || container.includes('.') || container.endsWith('[][]'))
-  )
-    return validateTsIndexElement(container, via);
-  return checkedTsElement(container, via, previous);
+  const slot =
+    !previous && (container.includes('<') || container.includes('.') || container.endsWith('[][]'))
+      ? validateTsIndexElement(container, via)
+      : checkedTsElement(container, via, previous);
+  // Unknown can stand for an inaccessible tuple slot during validation.
+  // It can never name a local class for the final member lookup.
+  if (slot === 'unknown' && via.kind === 'index' && via.selectedMember) return;
+  return slot;
 }
 
 /** A validator can follow written arrays, built-ins and declared signatures through nested indices. */

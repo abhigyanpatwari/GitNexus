@@ -92,6 +92,26 @@ describe('buildGraphTargetIndex — value bindings join by position', () => {
     },
   );
 
+  it('excludes a same-line callable outside a value declaration when the graph records its column', () => {
+    const label = 'def:a.ts#3:24:Variable:handler';
+    const binding = {
+      ...def('Variable', 'a.ts', 'handler', 3),
+      nodeId: label,
+      declarationRange: { startLine: 3, startCol: 24, endLine: 3, endCol: 56 },
+    };
+    const callable = node('Function', 'a.ts', 'handler', 3);
+    const at = (startColumn: number) => {
+      const positioned = { ...callable, properties: { ...callable.properties, startColumn } };
+      return targetsFor([positioned], [binding]);
+    };
+    const matched = [label + ' => ' + callable.id];
+    expect(at(0)).toEqual([]);
+    expect(at(24)).toEqual(matched);
+    expect(at(41)).toEqual(matched);
+    expect(at(56)).toEqual([]);
+    expect(targetsFor([callable], [binding])).toEqual(matched);
+  });
+
   it('admits a value binding whose callable node sits at its own line', () => {
     // The #2687 closure-binding shape: the value def and the Function node are
     // the same construct, so they share file, line and name.

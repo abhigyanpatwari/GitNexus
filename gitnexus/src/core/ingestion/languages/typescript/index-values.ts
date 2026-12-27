@@ -355,6 +355,16 @@ function possibleShadows(block: SyntaxNode) {
   return summary;
 }
 
+// Outer statements run first. Keep one overflow witness so guardedNumber
+// declines a path with more guards than it can validate.
+function precedingCalls(calls: KeyCall[], before: number, inner?: readonly KeyCall[]) {
+  if (!inner) return calls;
+  return calls
+    .filter((call) => call.end <= before)
+    .concat(inner)
+    .slice(0, MAX_TESTS_PER_RECEIVER + 1);
+}
+
 function outerAccess(
   child: SyntaxNode,
   parent: SyntaxNode,
@@ -368,7 +378,9 @@ function outerAccess(
     const calls = block?.calls?.get(name);
     if (access && calls && calls[0].end <= child.startIndex) {
       if (access.nested) return false;
-      access.calls = calls;
+      // Blocks are visited inside out. Prepend only calls that precede
+      // this child. One excess call lets guardedNumber reject overflow.
+      access.calls = precedingCalls(calls, child.startIndex, access.calls);
     }
     return (block?.shadows ?? parent.namedChildren).every(
       (statement) => statement.id === child.id || safeSibling(statement, name),

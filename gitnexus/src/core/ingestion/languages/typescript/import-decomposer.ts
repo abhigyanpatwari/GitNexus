@@ -92,6 +92,7 @@ type ImportKind =
   | 'side-effect';
 
 interface ImportSpec {
+  readonly createsBinding?: true;
   readonly kind: ImportKind;
   /** Module path as written (quotes stripped): `./m`, `numpy`, `@scope/pkg`.
    *  `null` only for dynamic imports whose argument isn't a string literal. */
@@ -648,7 +649,7 @@ function forwardedImportMatches(
     const name = match['@import.name'].text;
     const local = match['@import.alias']?.text ?? name;
     const aliases = specifiers.get(decodeIdentifierEscapes(local));
-    for (const { publicName, typeOnly } of aliases ?? []) {
+    for (const { publicName, typeOnly, createsBinding } of aliases ?? []) {
       const namespace = kind === 'namespace';
       forwarded.push(
         buildImportMatch(publicName, {
@@ -657,6 +658,7 @@ function forwardedImportMatches(
           name,
           alias: publicName.text,
           atNode: publicName,
+          createsBinding,
           typeOnly: typeOnly || match['@import.type-only'] !== undefined,
         }),
       );
@@ -1159,12 +1161,27 @@ function importTypeSuffix(call: SyntaxNode, source: string): boolean {
   );
 }
 
+// A grouped import type can be read as a list of formal parameters.
+// Only a type operand after as or satisfies may use this recovery.
+function groupedImportType(call: SyntaxNode) {
+  if (call.parent?.type !== 'member_expression') return false;
+  let token = previousImportToken(call);
+  if (token?.type !== '(') return false;
+  while (token?.type === '(') token = previousImportToken(token);
+  return token?.type === 'as' || token?.type === 'satisfies';
+}
+
 function importTypeSuffixChange(
   call: SyntaxNode,
   source: string,
   checkPrefix: boolean,
   changes: Change[],
 ) {
+  if (checkPrefix && groupedImportType(call) && validImportTypeArguments(call)) {
+    const at = call.startIndex;
+    changes.push({ at, end: at, token: '|typeof ' });
+    return;
+  }
   const prefix = checkPrefix ? importTypePrefix(call) : undefined;
   if ((!prefix && !importTypeSuffix(call, source)) || !validImportTypeArguments(call)) return;
   if (prefix?.type === 'typeof' || prefix?.type === 'readonly') {
@@ -1183,7 +1200,7 @@ export function importTypeChanges(root: SyntaxNode, source: string): Change[] {
   // The grammar can silently parse A | import('m').B[] as (A | import('m').B)[].
   const keys = source.includes('keyof');
   if (
-    (!keys && !source.includes('[') && !source.includes('<')) ||
+    (!root.hasError && !keys && !source.includes('[') && !source.includes('<')) ||
     !/\bimport\s*[(/]/u.test(source) ||
     !isTypedGrammar(root)
   )
@@ -1228,6 +1245,24 @@ function validImportTypeBoundary(query: SyntaxNode): boolean {
   return first !== '|' && (first !== '&' || op?.type === '|');
 }
 
+function validGroupedImportType(query: SyntaxNode, group: SyntaxNode) {
+  let type = query.firstNamedChild;
+  while (type?.type === 'intersection_type') type = type.firstNamedChild;
+  if (type?.type !== 'type_query' || type.firstChild?.text !== '') return false;
+  let member = type.firstNamedChild;
+  if (member?.type === 'instantiation_expression') member = member.childForFieldName('function');
+  if (member?.type !== 'member_expression') return false;
+  while (member?.type === 'member_expression') {
+    if (member.children.some((child) => child.type === '?.')) return false;
+    member = member.childForFieldName('object');
+  }
+  return (
+    member?.childForFieldName('function')?.type === 'import' &&
+    validImportTypeBoundary(type) &&
+    validImportTypeBoundary(group)
+  );
+}
+
 function importTypeArgument(query: SyntaxNode, token: string) {
   let arg = query;
   while (arg.parent?.type === 'union_type' || arg.parent?.type === 'intersection_type')
@@ -1249,6 +1284,12 @@ function importTypeArgument(query: SyntaxNode, token: string) {
     );
   while (arg.parent?.type === 'parenthesized_type' || arg.parent?.type === 'array_type')
     arg = arg.parent;
+  if (arg.parent?.type === 'as_expression' || arg.parent?.type === 'satisfies_expression')
+    return (
+      owner?.type === 'parenthesized_type' &&
+      token === '|typeof ' &&
+      validGroupedImportType(query, arg)
+    );
   return arg.parent?.type === 'rest_type' && query.firstNamedChild?.startIndex === query.startIndex;
 }
 
@@ -1385,7 +1426,7 @@ function stripQuotes(raw: string): string {
   return trimmed;
 }
 
-function buildImportMatch(stmtNode: SyntaxNode, spec: ImportSpec): CaptureMatch {
+export function buildImportMatch(stmtNode: SyntaxNode, spec: ImportSpec): CaptureMatch {
   const m: Record<string, Capture> = {
     '@import.statement': nodeToCapture('@import.statement', stmtNode),
     '@import.kind': syntheticCapture('@import.kind', spec.atNode, spec.kind),
@@ -1399,6 +1440,9 @@ function buildImportMatch(stmtNode: SyntaxNode, spec: ImportSpec): CaptureMatch 
   }
   if (spec.literalSource === true) {
     m['@import.literal'] = syntheticCapture('@import.literal', spec.atNode, '');
+  }
+  if (spec.createsBinding) {
+    m['@import.creates-binding'] = syntheticCapture('@import.creates-binding', spec.atNode, '');
   }
   if (spec.kind.startsWith('reexport')) {
     m['@import.exports-only'] = syntheticCapture('@import.exports-only', spec.atNode, '');

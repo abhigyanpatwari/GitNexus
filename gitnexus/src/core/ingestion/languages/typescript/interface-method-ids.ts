@@ -69,6 +69,46 @@ function distinguishDeclaration(method: MethodInfo, collisions?: ReadonlySet<str
   }
 }
 
+// An explicit constructor and ['constructor'] can have identical arity.
+// Only bodies need separate IDs. Overload signatures share a body.
+function constructorBodyCollisions(owner: SyntaxNode, constructors?: MethodInfo[]) {
+  const collisions = new Set<string>();
+  if (!constructors || constructors.length < 2) return collisions;
+  const keys = new Map(
+    constructors.map((method) => [method.line + ':' + method.column, signatureKey(method)]),
+  );
+  const seen = new Set<string>();
+  for (const node of owner.childForFieldName('body')?.namedChildren ?? []) {
+    if (node.type !== 'method_definition') continue;
+    const { row, column } = node.startPosition;
+    const key = keys.get(row + 1 + ':' + column);
+    if (!key) continue;
+    if (seen.has(key)) collisions.add(key);
+    seen.add(key);
+  }
+  return collisions;
+}
+
+function classMethodCollisions(owner: SyntaxNode, members: readonly MethodInfo[]) {
+  const statics = new Set<string>();
+  let constructors: MethodInfo[] | undefined;
+  for (const method of members) {
+    if (method.isStatic) statics.add(signatureKey(method));
+    else if (method.name === 'constructor') {
+      constructors ??= [];
+      constructors.push(method);
+    }
+  }
+  const collisions = constructorBodyCollisions(owner, constructors);
+  if (!statics.size) return collisions;
+  for (const method of members) {
+    if (method.isStatic) continue;
+    const key = signatureKey(method);
+    if (statics.has(key)) collisions.add(key);
+  }
+  return collisions;
+}
+
 function methodCollisions(
   owner: SyntaxNode,
   context: MethodExtractorContext,
@@ -86,15 +126,7 @@ function methodCollisions(
   const previous = owners.get(owner.id);
   if (previous) return previous;
   const members = methods ?? extractor.extract(owner, context)?.methods ?? [];
-  const statics = new Set(members.filter((method) => method.isStatic).map(signatureKey));
-  const collisions = new Set<string>();
-  if (statics.size) {
-    for (const method of members) {
-      if (method.isStatic) continue;
-      const key = signatureKey(method);
-      if (statics.has(key)) collisions.add(key);
-    }
-  }
+  const collisions = classMethodCollisions(owner, members);
   owners.set(owner.id, collisions);
   return collisions;
 }

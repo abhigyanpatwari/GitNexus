@@ -7,11 +7,63 @@ import {
 } from '../../../../../dist/core/ingestion/class-extractors/configs/typescript-javascript.js';
 import { getTsParser } from '../../../../../dist/core/ingestion/languages/typescript/query.js';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
+import { compilerReport } from '../../compiler-report.mjs';
 
 const project = new URL(
   '../../../../../test/fixtures/compiler-conformance/typescript-ambient-namespace-merging/',
   import.meta.url,
 );
+
+test('keeps private namespaces local to each reopened ambient module', async () => {
+  await assertCachedCalls(
+    {
+      'pkg.d.ts': `declare module 'pkg' {
+  namespace Hidden { class Task { run(): string; } }
+  function first(): Hidden.Task;
+  export { first };
+}
+declare module 'pkg' {
+  namespace Hidden { class Task { run(): number; } }
+  function second(): Hidden.Task;
+  export { second };
+}
+declare module 'shared' {
+  namespace Shared { interface Status { code: number; } }
+}
+declare module 'shared' {
+  namespace Shared { interface Status { text: string; } }
+}
+`,
+    },
+    [],
+    ({ graph, repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        assert.deepEqual(
+          compilerReport(repoPath).USES.sites.map(({ owner, target }) => [owner, target]),
+          [
+            ['pkg.d.ts#3:2', 'pkg.d.ts#2:21'],
+            ['pkg.d.ts#8:2', 'pkg.d.ts#7:21'],
+          ],
+        );
+      const edges = (type: 'HAS_METHOD' | 'HAS_PROPERTY' | 'USES') =>
+        [...graph.iterRelationshipsByType(type)]
+          .map(({ sourceId, targetId }) => sourceId + ' -> ' + targetId)
+          .sort();
+      assert.deepEqual(edges('USES'), [
+        "Function:pkg.d.ts:'pkg'.first@0:21#0 -> Class:pkg.d.ts:'pkg'.Hidden@0:21.Task",
+        "Function:pkg.d.ts:'pkg'.second@5:21#0 -> Class:pkg.d.ts:'pkg'.Hidden@5:21.Task",
+      ]);
+      assert.deepEqual(edges('HAS_METHOD'), [
+        "Class:pkg.d.ts:'pkg'.Hidden@0:21.Task -> Method:pkg.d.ts:'pkg'.Hidden@0:21.Task.run#0",
+        "Class:pkg.d.ts:'pkg'.Hidden@5:21.Task -> Method:pkg.d.ts:'pkg'.Hidden@5:21.Task.run#0",
+      ]);
+      assert.deepEqual(edges('HAS_PROPERTY'), [
+        "Interface:pkg.d.ts:'shared'.Shared.Status -> Property:pkg.d.ts:'shared'.Shared.Status.code",
+        "Interface:pkg.d.ts:'shared'.Shared.Status -> Property:pkg.d.ts:'shared'.Shared.Status.text",
+      ]);
+    },
+  );
+});
 
 test('direct type extraction respects declaration files before scope capture', () => {
   const extractor = createTsJsClassExtractor(typescriptClassConfig);
@@ -88,4 +140,67 @@ test('reopened ambient declarations share an owner unless an export list makes i
       );
     }
   });
+});
+
+test('an imported class is independent of the constructor line in the calling file', async () => {
+  await assertCachedCalls(
+    {
+      'lib.ts': `export namespace CSS {
+  export class Layout {
+    count = 0;
+    pick() { return this.count; }
+  }
+}
+`,
+      'use.ts': `import { CSS } from './lib.js';
+export function before() { const item = new CSS.Layout(); return item.pick(); }
+export function shadow(CSS: any) {
+  const item = new CSS.Layout();
+  return item.pick();
+}
+export function after() { const item = new CSS.Layout(); return item.pick(); }
+`,
+    },
+    [
+      'Function:use.ts:before -> Class:lib.ts:CSS.Layout',
+      'Function:use.ts:before -> Method:lib.ts:CSS.Layout.pick#0',
+      'Function:use.ts:after -> Class:lib.ts:CSS.Layout',
+      'Function:use.ts:after -> Method:lib.ts:CSS.Layout.pick#0',
+    ],
+  );
+});
+
+test('a qualified instance keeps its selected result through the next call', async () => {
+  await assertCachedCalls(
+    {
+      'lib.ts': `export class Result { read() { return 1; } }
+export class Instance { read() { return false; } }
+export namespace CSS {
+  export class Layout {
+    static pick(x: number): Result { throw 1; }
+    pick(x: number): Instance { throw 1; }
+  }
+}
+`,
+      'use.ts': `import { CSS } from './lib.js';
+export function before() { const c = new CSS.Layout(); return c.pick(1).read(); }
+export function shadow(CSS: any) {
+  const c = new CSS.Layout();
+  return c.pick(1).read();
+}
+export function after() {
+  const c = new CSS.Layout();
+  return c.pick(1).read();
+}
+`,
+    },
+    [
+      'Function:use.ts:before -> Class:lib.ts:CSS.Layout',
+      'Function:use.ts:before -> Method:lib.ts:CSS.Layout.pick#1@6:4',
+      'Function:use.ts:before -> Method:lib.ts:Instance.read#0',
+      'Function:use.ts:after -> Class:lib.ts:CSS.Layout',
+      'Function:use.ts:after -> Method:lib.ts:CSS.Layout.pick#1@6:4',
+      'Function:use.ts:after -> Method:lib.ts:Instance.read#0',
+    ],
+  );
 });

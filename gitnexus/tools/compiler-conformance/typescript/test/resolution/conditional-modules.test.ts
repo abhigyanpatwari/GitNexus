@@ -2110,3 +2110,44 @@ it('withholds transitive script targets when a second project reaches the shared
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it('allows a bundler workspace to provide a bare builtin name while Node keeps its builtin', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-builtin-'));
+  try {
+    const entry = 'entry.ts';
+    const target = 'packages/util/draw.ts';
+    writeFixtureRepo(root, {
+      'package.json': JSON.stringify({ type: 'module', workspaces: ['packages/*'] }),
+      'packages/util/package.json': JSON.stringify({ name: 'util', exports: './draw.ts' }),
+      [target]: draw,
+      [entry]: "import {draw} from 'util'; export function render() { return draw() }",
+      'native.mjs': "import {draw} from 'node:util'; export function native() { return draw() }",
+      'runtime.mjs': "import {draw} from 'util'; export function runtime() { return draw() }",
+      'decoy.ts': draw,
+    });
+    const modules = path.join(root, 'node_modules');
+    await mkdir(modules, { recursive: true });
+    await symlink(path.join(root, 'packages', 'util'), path.join(modules, 'util'), 'junction');
+    const config = path.join(root, 'tsconfig.json');
+    for (const mode of [bundler, node]) {
+      await writeFile(config, JSON.stringify({ compilerOptions: { ...options, ...mode } }));
+      if (mode === bundler) {
+        const trace = compilerImportTrace(root, config);
+        assert.equal(trace.get(path.join(root, entry))?.get('util'), path.join(root, target));
+      }
+      const { graph } = await runPipelineFromRepo(root, () => {});
+      assert.deepEqual(
+        edgeIds(graph, 'IMPORTS'),
+        mode === bundler ? [['File:' + entry, 'File:' + target]] : [],
+      );
+      assert.deepEqual(
+        edgeIds(graph, 'CALLS'),
+        mode === bundler
+          ? [['Function:entry.ts:render', 'Function:packages/util/draw.ts:draw']]
+          : [],
+      );
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

@@ -62,7 +62,10 @@
 
 import { indexAccessRoute, IndexOperandCheck } from './index-access.js';
 import { rejectIndexSite } from '../reference-site-skip.js';
-import { declaredNamespaceValue } from '../scope/published-namespace-member.js';
+import {
+  declaredNamespaceClass,
+  declaredNamespaceValue,
+} from '../scope/published-namespace-member.js';
 import type {
   CallResultAssignmentSite,
   ParsedFile,
@@ -335,6 +338,7 @@ interface SiteReceiverInput {
   readonly index: WorkspaceResolutionIndex;
   readonly options: FoldOptions;
   readonly firstField?: FoldedReceiverPosition | null;
+  readonly publishedClass?: SymbolDefinition;
   readonly validate: ScopeResolver['indexValidationElementType'];
   readonly resolveReceiverChainOwner: ScopeResolver['resolveReceiverChainOwner'];
   readonly producer: ReturnType<NonNullable<ScopeResolver['receiverCallSite']>>;
@@ -374,6 +378,9 @@ function resolveDirectReceiver(input: SiteReceiverInput): TypedCompoundReceiver 
   const { site, chain, scopes, index, options, firstField } = input;
   const owner = input.resolveReceiverChainOwner?.(site, scopes);
   if (owner) return owner;
+  // A published class is a static receiver. Never fold it as an instance
+  // field chain when the provider has no more specific owner.
+  if (input.publishedClass) return;
   if (chain && firstField !== undefined) {
     if (firstField === null) return;
     const position = foldReceiverChainPosition(
@@ -1040,9 +1047,8 @@ interface ReceiverBoundOptions {
    *  degrades a drop's label to `unknown` (the safe direction) and changes no
    *  edge. */
   readonly isBuiltInName?: (name: string) => boolean;
-  /** `LanguageProvider.externalReceiverNames`. Same channel and same contract
-   *  as `isBuiltInName`: read only by `classifyReceiverOrigin`, so unset means
-   *  fewer `external` labels and never a different edge. */
+  /** `LanguageProvider.externalReceiverNames`. Classifies receiver origins
+   *  and prevents fallback by member name on unbound host globals. */
   readonly externalReceiverNames?: ReadonlySet<string>;
   /** `LanguageProvider.isExternalModuleSpecifier`. Same contract again. */
   readonly isExternalModuleSpecifier?: (specifier: string) => boolean;
@@ -2871,6 +2877,7 @@ function emitReceiverBoundCallsInPass(
       // even when the receiver is a bare name. Prefer that call to a
       // same-named binding in the surrounding scope.
       const producer = site.kind === 'call' ? provider.receiverCallSite?.(site, scopes) : undefined;
+      let publishedClass: SymbolDefinition | undefined;
       if (
         producer !== undefined ||
         receiverName.includes('.') ||
@@ -2888,8 +2895,11 @@ function emitReceiverBoundCallsInPass(
         const foldBody = selected?.untypedReturnKind !== undefined && returned === undefined;
         const boundResult =
           producer === undefined || foldBody ? resultForReceiver(site) : undefined;
+        publishedClass =
+          declaredNamespaceClass(receiverName, site.inScope, scopes, site.atRange) ?? undefined;
         let resolved = resolveSiteReceiver({
           site,
+          publishedClass,
           chain: decodedChain,
           scopes,
           index,
@@ -3350,6 +3360,7 @@ function emitReceiverBoundCallsInPass(
       sourceBindingGrounded = true;
       const classReceiverCandidate = provider.isBareClassReceiverCandidate;
       const classDef =
+        publishedClass ??
         findClassBindingInScope(site.inScope, receiverName, scopes, undefined, {
           onNameFallback,
           position: site.atRange,
@@ -4442,6 +4453,21 @@ function emitReceiverBoundCallsInPass(
             }
           }
         }
+      }
+
+      // The member of an unshadowed host value cannot be a same-named local.
+      // Only suppress fallback after exhausting exact receiver evidence above.
+      if (
+        site.kind !== 'call' &&
+        options.externalReceiverNames?.has(receiverName) &&
+        baseName !== undefined &&
+        lookupNameClaim(site.inScope, baseName, scopes, {
+          position: site.atRange,
+          purpose: 'value',
+        }).status === 'absent'
+      ) {
+        handledSites.add(siteKey);
+        continue;
       }
 
       // #2744: the site survived every case with a compound receiver we could

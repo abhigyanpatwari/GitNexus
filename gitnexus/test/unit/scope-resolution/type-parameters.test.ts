@@ -37,6 +37,16 @@ describe('parseTypeParameterList', () => {
   it.each([
     // spelling                              expected
     ['<T>', [{ name: 'T' }]],
+    [
+      '<€É, ‿A, Ŧ₽, €extends, extends₿ extends É>',
+      [
+        { name: '€É' },
+        { name: '‿A' },
+        { name: 'Ŧ₽' },
+        { name: '€extends' },
+        { name: 'extends₿', bound: 'É' },
+      ],
+    ],
     ['<ÅRight, 変数>', [{ name: 'ÅRight' }, { name: '変数' }]],
     ['<in A\u030a : Repo>', [{ name: 'A\u030a', bound: 'Repo' }]],
     [

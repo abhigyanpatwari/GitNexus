@@ -1,5 +1,5 @@
 /** Binding patterns in formal parameters, shared by the two ECMAScript grammars. */
-import type { Capture, CaptureMatch } from 'gitnexus-shared';
+import type { Capture, CaptureMatch, IndexOperand } from 'gitnexus-shared';
 import {
   outerParenthesizedExpression,
   syntheticCapture,
@@ -21,7 +21,7 @@ import { decodeStringLiteral } from '../../utils/ecmascript-literals.js';
 import { recordParamGuards, type ParamAccessGuard } from './module-kind.js';
 import { reducesToContainedType } from './interpret.js';
 import { namedUnion } from './receiver-guards.js';
-import { TUPLE_BINDING_PREFIX, tupleBinding } from './tuple-elements.js';
+import { NUMBER_PARAMETER, TUPLE_BINDING_PREFIX, tupleBinding } from './tuple-elements.js';
 
 const MAX_DESTRUCTURE_DEPTH = 6;
 export { JS_IDENT_PART } from './identifiers.js';
@@ -516,12 +516,23 @@ function emitArrayBinding(local: SyntaxNode, type: string, marker: string, out: 
   });
 }
 
+function savedIndex(source: SyntaxNode, operand?: IndexOperand) {
+  const token = operand?.kind === 'literal' ? operand.value : undefined;
+  if (token === NUMBER_PARAMETER) return 'number';
+  const key = token?.startsWith('n:p:')
+    ? token.slice(4)
+    : literalMethodName(source.childForFieldName('index'));
+  const index = Number(key);
+  if (isArrayElementIndex(index) && String(index) === key) return index;
+}
+
 /** A saved constant subscript selects the same slot as positional destructuring.
  * Delay resolution until lexical claims, tuple aliases and their imports are bound. */
 export function captureIndexedBinding(
   local: SyntaxNode,
   value: SyntaxNode,
   out: CaptureMatch[],
+  operands: readonly IndexOperand[],
 ): void {
   const declaration = local.parent;
   if (
@@ -529,17 +540,12 @@ export function captureIndexedBinding(
     declaration.childForFieldName('type')
   )
     return;
-  const path: number[] = [];
+  const path: (number | 'number')[] = [];
   let source = value;
   while (source.type === 'subscript_expression') {
-    const key = literalMethodName(source.childForFieldName('index'));
-    const index = Number(key);
-    if (
-      path.length === MAX_DESTRUCTURE_DEPTH ||
-      !isArrayElementIndex(index) ||
-      String(index) !== key
-    )
-      return;
+    if (path.length === MAX_DESTRUCTURE_DEPTH) return;
+    const index = savedIndex(source, operands[path.length]);
+    if (index === undefined) return;
     path.push(index);
     source = source.childForFieldName('object');
     if (!source) return;

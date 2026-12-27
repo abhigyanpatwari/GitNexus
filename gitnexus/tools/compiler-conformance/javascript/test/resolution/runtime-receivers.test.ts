@@ -319,6 +319,133 @@ export function read(rows, sugar, outer) {
   );
 });
 
+it('binds forwarded JSDoc typedefs at the declaring scope as type-only imports', async () => {
+  const list = `/** @template V */
+export class List { save() {} get 0() { return 0; } static save() {} }`;
+  const files = {
+    'model.js': list,
+    'next.js': list,
+    'main.js': `class Blue { save() {} }
+class List { save() {} }
+class T { save() {} }
+/** @template X @typedef {import('./model.js').List<X>} ReadonlyArray */
+/** @template {Blue} T
+ * @param {ReadonlyArray<T|null>} rows
+ * @param {Array<ReadonlyArray<?T>>} nested */
+export function read(rows, nested) {
+  class ReadonlyArray { save() {} }
+  rows.save(); nested[0].save(); rows[0].save();
+}
+/** @param {ReadonlyArray<Blue>} value
+ * @returns {import('./model.js').List<Blue>} */
+export function matching(value) { return value; }
+/** @param {Array<Blue>} value
+ * @returns {import('./model.js').List<Blue>} */
+export function other(value) { return value; }
+export function outer() {
+  /** @template X
+   * @typedef {import('./next.js').List<X>} ReadonlyArray */
+  /** @template {Blue} T
+   * @param {ReadonlyArray<T>} rows */
+  function inside(rows) { rows.save(); }
+}`,
+    'plain.js': `class Blue { save() {} }
+export function outer() {
+  /** @template X @typedef {import('./model.js').List<X>} ReadonlyArray */
+  /** @template {Blue} T
+   * @param {ReadonlyArray<T>} rows */
+  function inside(rows) { rows.save(); }
+}
+/** @template {Blue} T
+ * @param {ReadonlyArray<T>} rows */
+export function read(rows) { rows[0].save(); }`,
+    'value.js': `class Blue { save() {} }
+/** @template X @typedef {import('./model.js').List<X>} ReadonlyArray */
+const ReadonlyArray = { save() {} };
+/** @template {Blue} T
+ * @param {ReadonlyArray<T>} rows */
+export function read(rows) { rows.save(); ReadonlyArray.save(); }`,
+    'direct.js': `class Blue { save() {} }
+/** @template X @typedef {import('./model.js').List<X>} Array */
+/** @template {Blue} T
+ * @param {Array<T>} rows */
+export function read(rows) {
+  rows.save(); rows[0].save(); Array.save();
+}`,
+  };
+  await assertCachedCalls(
+    files,
+    [
+      'Function:direct.js:read -> Method:model.js:List.save#0@2:20',
+      'Function:main.js:read -> Method:model.js:List.save#0@2:20',
+      'Function:main.js:read -> Method:model.js:List.save#0@2:20',
+      'Function:main.js:outer.inside@22:2 -> Method:next.js:List.save#0@2:20',
+      'Function:plain.js:outer.inside@5:2 -> Method:model.js:List.save#0@2:20',
+      'Function:plain.js:read -> Method:plain.js:Blue.save#0',
+      'Function:value.js:read -> Method:model.js:List.save#0@2:20',
+      'Function:value.js:read -> Method:value.js:ReadonlyArray.save#0',
+    ],
+    ({ repoPath, graph, usedWorkerPool }) => {
+      const imports = Array.from(graph.iterRelationshipsByType('IMPORTS'));
+      assert.equal(imports.length, 5);
+      assert.deepEqual(
+        new Set(
+          imports.map(({ sourceId, targetId, reason }) => {
+            assert.equal(reason, 'javascript-scope: import (type-only)');
+            return sourceId + ' -> ' + targetId;
+          }),
+        ),
+        new Set([
+          'File:direct.js -> File:model.js',
+          'File:main.js -> File:model.js',
+          'File:main.js -> File:next.js',
+          'File:plain.js -> File:model.js',
+          'File:value.js -> File:model.js',
+        ]),
+      );
+      if (!usedWorkerPool) return;
+      const report = javascriptReport({
+        root: repoPath,
+        files: Object.keys(files),
+        names: new Set(['save']),
+      });
+      assert.deepEqual(report.diagnostics, [
+        'direct.js:6:23 TS2339',
+        'direct.js:6:37 TS2339',
+        'main.js:10:41 TS2339',
+        // Only the imported alias is assignable to List. A built-in array lacks save.
+        'main.js:17:31 TS2739',
+      ]);
+      comparePublishedCalls(report.publishedCalls, locatedCalls(graph), []);
+    },
+  );
+});
+
+it('declines missing or conflicting JSDoc typedef owners', async () => {
+  const declaration = `/** @template X @typedef {import('./model.js').List<X>} ReadonlyArray */`;
+  const read = `class Blue { save() {} }
+class List { save() {} }
+/** @template {Blue} T
+ * @param {ReadonlyArray<T>} rows */
+export function read(rows) { rows.save(); }`;
+  await assertCachedCalls(
+    {
+      'model.js': `/** @template V */
+export class List { save() {} }`,
+      'duplicate.js': [declaration, declaration, read].join('\n'),
+      'class.js': [declaration, 'class ReadonlyArray { save() {} }', read].join('\n'),
+      'missing.js': [
+        "/** @template V @typedef {import('./missing-target.js').List<V>} ReadonlyArray */",
+        read,
+      ].join('\n'),
+    },
+    [],
+    ({ graph }) => {
+      assert.deepEqual(Array.from(graph.iterRelationshipsByType('IMPORTS')), []);
+    },
+  );
+});
+
 it('projects destructured JSDoc array slots in their template declaration scope', async () => {
   const files = {
     'models.js': `export class Blue { save() {} }

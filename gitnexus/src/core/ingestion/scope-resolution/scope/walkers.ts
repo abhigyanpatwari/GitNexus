@@ -1031,6 +1031,21 @@ function soleBoundBaseName(bound: string): string | undefined {
   return base.length === 0 ? undefined : base;
 }
 
+/** A use site orders declarations only within its own source file. A
+ * qualified lookup may continue inside another module's namespace. */
+export function sourcePositionInScope(
+  position: NameLookupOptions['position'],
+  origin: ScopeId,
+  target: ScopeId | undefined,
+  scopes: ScopeResolutionIndexes,
+): NameLookupOptions['position'] {
+  if (!position || !target || target === origin) return position;
+  const source = scopes.scopeTree.getScope(origin);
+  return source && source.filePath === scopes.scopeTree.getScope(target)?.filePath
+    ? position
+    : undefined;
+}
+
 export type ClassBindingLookup = IndexedNameLookupOptions & {
   /** A selected class came from a workspace-name guess, rather than a
    * binding/namespace decision. Observers must not treat it as edit proof. */

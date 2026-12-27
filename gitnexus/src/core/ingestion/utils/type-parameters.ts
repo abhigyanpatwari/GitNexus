@@ -34,9 +34,10 @@
 import type { TypeParameter } from 'gitnexus-shared';
 
 // The name follows any modifier and precedes the bound. Keep the whole
-// Unicode identifier. An ASCII suffix can shadow an unrelated declaration.
+// identifier, including currency symbols and connector punctuation.
+// A suffix alone can shadow an unrelated declaration.
 const TRAILING_IDENTIFIER =
-  /(?<![$\p{ID_Continue}\u200C\u200D])([$_\p{ID_Start}][$\p{ID_Continue}\u200C\u200D]*)\s*$/u;
+  /(?<![\p{Sc}\p{ID_Continue}\u200C\u200D])([\p{Sc}\p{Pc}\p{ID_Start}][\p{Sc}\p{ID_Continue}\u200C\u200D]*)\s*$/u;
 
 /**
  * The declared type parameters in `text`, in source order, or `undefined` when
@@ -191,8 +192,8 @@ function isWholeWord(text: string, index: number, length: number): boolean {
   // One code point on either side can occupy two UTF-16 code units.
   const end = index + length;
   return (
-    !/[$\p{ID_Continue}\u200C\u200D]$/u.test(text.slice(Math.max(0, index - 2), index)) &&
-    !/^[$\p{ID_Continue}\u200C\u200D]/u.test(text.slice(end, end + 2))
+    !/[\p{Sc}\p{ID_Continue}\u200C\u200D]$/u.test(text.slice(Math.max(0, index - 2), index)) &&
+    !/^[\p{Sc}\p{ID_Continue}\u200C\u200D]/u.test(text.slice(end, end + 2))
   );
 }
 

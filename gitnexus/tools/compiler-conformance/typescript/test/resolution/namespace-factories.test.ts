@@ -1,5 +1,7 @@
+import assert from 'node:assert/strict';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 import { it } from '../../../support/fixtures.js';
+import { compilerReport } from '../../compiler-report.mjs';
 
 it('retains namespace owners on replay and rejects hidden, shadowed and uncalled factories', async () => {
   await assertCachedCalls(
@@ -193,5 +195,37 @@ export function invalid(Alias: unknown) {
       'Function:page.cts:copied -> Class:library.cts:State.Task',
       'Function:page.cts:copied -> Method:library.cts:State.Task.run#0',
     ],
+  );
+});
+
+it('binds a qualified import through an ES module namespace re-export', async () => {
+  await assertCachedCalls(
+    {
+      'model.ts': 'export class Task { run() {} }',
+      'barrel.ts': "export * as nested from './model.js';",
+      'client.ts': `import * as api from './barrel.js';
+import Box = api.nested.Task;
+export function launch(task: Box) { task.run(); return new Box().run(); }`,
+      'other.ts': 'export class Task { run() {} } export class Box { run() {} }',
+    },
+    [
+      'Function:client.ts:launch -> Class:model.ts:Task',
+      'Function:client.ts:launch -> Method:model.ts:Task.run#0',
+      'Function:client.ts:launch -> Method:model.ts:Task.run#0',
+    ],
+    ({ graph, repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        assert.deepEqual(
+          compilerReport(repoPath).CALLS.sites.map(({ target }) => target),
+          ['model.ts#1:20', 'model.ts#1:20', 'model.ts#1:7'],
+        );
+      assert.deepEqual(
+        [...graph.iterRelationshipsByType('USES')].map(({ sourceId, targetId }) => [
+          sourceId,
+          targetId,
+        ]),
+        [['Function:client.ts:launch', 'Class:model.ts:Task']],
+      );
+    },
   );
 });

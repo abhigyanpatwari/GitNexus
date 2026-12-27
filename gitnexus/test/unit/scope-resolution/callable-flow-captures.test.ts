@@ -112,6 +112,31 @@ describe('synthesizeCallableFlowCaptures (shared synthesizer, #2522)', () => {
     expect(byTag(unstored, '@callable-flow.invoke')).toEqual([]);
   });
 
+  it('keeps callbacks on an opaque receiver without invoking a same-name lexical binding', () => {
+    const facts = factsFor(`function target(cb) { cb(); }
+function run(cb, key, table) {
+  const save = target;
+  this.save(cb);
+  'x'.save(cb);
+  table[key](cb);
+  save(cb);
+}`);
+    expect(
+      byTag(facts, '@callable-flow.argument').map((fact) => [
+        fact['@callable-flow.argument'],
+        fact['@callable-flow.source'],
+      ]),
+    ).toEqual([
+      ['this.save(cb)', 'cb'],
+      ["'x'.save(cb)", 'cb'],
+      ['table[key](cb)', 'cb'],
+      ['save(cb)', 'cb'],
+    ]);
+    expect(
+      byTag(facts, '@callable-flow.invoke').map((fact) => fact['@callable-flow.invoke']),
+    ).toEqual(['cb()', 'table[key](cb)', 'save(cb)']);
+  });
+
   it('treats call results as produced values, not callable designators', () => {
     const facts = factsFor('function make() {}\nconst h = make();\n');
     expect(byTag(facts, '@callable-flow.seed')).toEqual([]);

@@ -234,7 +234,8 @@ export function rememberDeclarationProjects(
 ) {
   if (
     config?.tsconfigs?.scopes.some(
-      (scope) => projectNullMode(scope) !== 'strict' || acceptsImplicitAny(scope),
+      (scope) =>
+        projectNullMode(scope) !== 'strict' || acceptsImplicitAny(scope) || checksIndexes(scope),
     ) ||
     files.some((file) => {
       const scope = declarationScope(file.captureSideChannel);
@@ -363,6 +364,48 @@ export function visiblePrograms(
   if (!configured.length) return visible;
   const primary = configured.filter((project) => !standalone.has(project));
   return primary.length ? primary : configured;
+}
+
+// A checked read of an open numeric slot can supply undefined. Keep the
+// consumer's project policy independent of the declaring array or tuple.
+type IndexChecks = Map<string, true | 'mixed'>;
+const checkedIndexFiles = new WeakMap<ScopeResolutionIndexes['scopeTree'], IndexChecks>();
+
+function checksIndexes(project: GlobalProject) {
+  return (
+    typeof project !== 'string' &&
+    project.noUncheckedIndexedAccess === true &&
+    projectNullMode(project) !== 'loose'
+  );
+}
+
+function checkedIndexOverrides(indexes: ScopeResolutionIndexes, config: Projects | undefined) {
+  if (!config?.tsconfigs?.scopes.some(checksIndexes)) {
+    checkedIndexFiles.delete(indexes.scopeTree);
+    return;
+  }
+  const files: IndexChecks = new Map();
+  checkedIndexFiles.set(indexes.scopeTree, files);
+  return files;
+}
+
+function recordIndexOptions(
+  file: string,
+  projects: readonly GlobalProject[],
+  checked: IndexChecks | undefined,
+  permissive: Set<string>,
+) {
+  if (checked && projects.some(checksIndexes))
+    checked.set(file, projects.every(checksIndexes) ? true : 'mixed');
+  if (projects.some(acceptsImplicitAny)) permissive.add(file);
+}
+
+export function checksIndexedReads(scope: ScopeId, indexes: ScopeResolutionIndexes) {
+  return (
+    checkedIndexFiles
+      .get(indexes.scopeTree)
+      ?.get(indexes.scopeTree.getScope(scope)?.filePath ?? '') ?? false
+  );
 }
 
 function projectNullOverrides(indexes: ScopeResolutionIndexes, config: Projects | undefined) {
@@ -657,7 +700,9 @@ export function indexEmbeddedProjectOptions(
   config: Projects | undefined,
 ) {
   const nullModes = projectNullOverrides(indexes, config);
+  const checked = checkedIndexOverrides(indexes, config);
   if (
+    !checked &&
     !nullModes &&
     !config?.tsconfigs?.scopes.some(acceptsImplicitAny) &&
     !files.some((file) => file.localDefs.some((def) => def.qualifiedName === 'Array'))
@@ -676,7 +721,7 @@ export function indexEmbeddedProjectOptions(
     const projects = visiblePrograms(projectOf(file), members, standalone);
     if (nullModes) recordProjectNullModes(file.filePath, projects, nullModes);
     if (projects.some((project) => augmented.has(project))) affected.add(file.filePath);
-    if (projects.some(acceptsImplicitAny)) permissive.add(file.filePath);
+    recordIndexOptions(file.filePath, projects, checked, permissive);
   }
   implicitIndexFiles.set(indexes.scopeTree, permissive);
 }
@@ -833,6 +878,7 @@ export function bindGlobalDeclarations(
   ambientNamespaces.delete(indexes.scopeTree);
   const config = projectsByFiles.get(files);
   const nullModes = projectNullOverrides(indexes, config);
+  const checked = checkedIndexOverrides(indexes, config);
   if (!projectsByFiles.has(files)) return;
   const programs = declarationPrograms(files, indexes, config);
   const { projectOf, membership, standalone } = programs;
@@ -849,7 +895,7 @@ export function bindGlobalDeclarations(
     if (membership && !projects) continue;
     const visible = visiblePrograms(owner, projects, standalone);
     if (nullModes) recordProjectNullModes(file.filePath, visible, nullModes);
-    if (visible.some(acceptsImplicitAny)) permissive.add(file.filePath);
+    recordIndexOptions(file.filePath, visible, checked, permissive);
     if (scriptPrograms && /\.[cm]?jsx?$/i.test(file.filePath))
       scriptPrograms.set(file.filePath, visible);
     bindings.publish(file, visible.includes(owner) ? [owner] : visible);

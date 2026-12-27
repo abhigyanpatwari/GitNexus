@@ -32,6 +32,23 @@ function countTag(src: string, tag: string): number {
   return matchesFor(src).filter((m) => m[tag] !== undefined).length;
 }
 
+it.each(['file.js', 'file.jsx'])('captures each exported lexical name once in %s', (file) => {
+  const source = 'export const first = {}, second = 2;\nexport let third = 3;\nconst hidden = 4;';
+  const declarations = emitJsScopeCaptures(source, file)
+    .filter((match) => match['@declaration.const'])
+    .map((match) => [
+      match['@declaration.name'].text,
+      match['@declaration.const'].range.startCol,
+      match['@declaration.is-exported'].text,
+    ]);
+  expect(declarations).toEqual([
+    ['first', 7, 'true'],
+    ['second', 7, 'true'],
+    ['third', 7, 'true'],
+    ['hidden', 0, 'false'],
+  ]);
+});
+
 describe('emitJsScopeCaptures — #1876 array-method-callback narrowing', () => {
   it('keeps callable-value bindings lexical across sibling functions', () => {
     const invokes = matchesFor(

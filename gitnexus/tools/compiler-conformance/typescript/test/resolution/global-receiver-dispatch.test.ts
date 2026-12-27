@@ -89,6 +89,48 @@ export function viaForEach() { forEach.foo(); }
   });
 });
 
+describe('member reads on host objects', () => {
+  for (const extension of ['js', 'ts']) {
+    it(`keeps host keys separate from program declarations in .${extension} (#4216)`, async () => {
+      const file = `app.${extension}`;
+      const other = `secondary.${extension}`;
+      await assertCachedCalls(
+        {
+          [file]: `export function iterator() { return 1; }
+export function now() { return 2; }
+export class Sequence { *[Symbol.iterator]() { yield 1; } }
+export function read() { return [Symbol.iterator, Date.now]; }
+export function consume() { return new Sequence()[Symbol.iterator](); }
+export function direct() { return [iterator(), now()]; }
+class Field { get iterator() { return 3; } }
+export function shadow() {
+  const Symbol = new Field();
+  return Symbol.iterator;
+}
+`,
+          [other]: `class Clock { static now = 3; }
+export function clock() { return Clock.now; }
+`,
+        },
+        [
+          `Function:${file}:consume -> Class:${file}:Sequence`,
+          `Function:${file}:consume -> Method:${file}:Sequence.[Symbol.iterator]#0`,
+          `Function:${file}:direct -> Function:${file}:iterator`,
+          `Function:${file}:direct -> Function:${file}:now`,
+          `Function:${file}:shadow -> Class:${file}:Field`,
+        ],
+        ({ graph }) => {
+          const reads = Array.from(graph.iterRelationshipsByType('ACCESSES'), ({ id }) => id);
+          assert.deepEqual(reads.sort(compareCodeUnits), [
+            `rel:ACCESSES:Function:${file}:shadow->Method:${file}:Field.iterator#0:read:10:9:10:24`,
+            `rel:ACCESSES:Function:${other}:clock->Property:${other}:Clock.now:read:2:33:2:42`,
+          ]);
+        },
+      );
+    });
+  }
+});
+
 describe('standard collection receivers', () => {
   it('keeps local types, overrides and returned user values separate from the collection', async () => {
     const source = `

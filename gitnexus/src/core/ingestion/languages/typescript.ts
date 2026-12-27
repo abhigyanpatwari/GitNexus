@@ -131,6 +131,7 @@ import {
   isComponentHelper,
   isHelperOnlyWrapper,
   isRegistrationHandle,
+  isDetachedCallback,
 } from '../ts-js-hoc-utils.js';
 import {
   emitTsScopeCaptures,
@@ -259,6 +260,14 @@ function nestProject(
 const extractJsTsTextRoutes = (path: string, content: string) =>
   shouldScanForTrpcRoutes(path) ? extractTrpcRoutes(path, content) : [];
 
+// A private name in an unbound wrapper argument must not claim a same-name
+// module declaration. Keep the default export's stable public name.
+function unboundIdentity(node: SyntaxNode, name: string) {
+  if (name === 'default') return;
+  if (!node.childForFieldName('name')) return null;
+  if (isDetachedCallback(node)) return positionQualifiedCallableName(name, node.startPosition);
+}
+
 /**
  * TypeScript/JavaScript: arrow_function and function_expression are
  * anonymous AST nodes — they take their name from the surrounding
@@ -315,10 +324,7 @@ const tsExtractFunctionName = (
     return {
       funcName: unboundName,
       label: 'Function',
-      // The module's unique default has a stable public name, unlike an inline callback.
-      ...(unboundName !== 'default' && node.childForFieldName('name') === null
-        ? { identityName: null }
-        : {}),
+      identityName: unboundIdentity(node, unboundName),
     };
 
   const parent = node.parent;
@@ -437,7 +443,10 @@ const tsExtractFunctionName = (
 function skipWrapperDefinition(captures: CaptureMap) {
   const declaration = captures.name?.parent;
   if (isRegistrationHandle(declaration)) return true;
-  if (captures.callable) return isComponentHelper(captures.callable);
+  const input = captures['wrapper.argument'];
+  if (input) return !isDetachedCallback(input);
+  if (captures.callable)
+    return isComponentHelper(captures.callable) || isDetachedCallback(captures.callable);
   const owner =
     declaration?.type === 'variable_declarator' ? declaration : captures['definition.function'];
   const kind = captures['hoc.arrow'] ? 'arrow_function' : 'function_expression';

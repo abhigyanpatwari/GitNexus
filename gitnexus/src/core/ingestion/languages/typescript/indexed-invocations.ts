@@ -34,7 +34,7 @@ export interface IndexedInvocations {
   /** Exact call below the trailing subscripts in e.g. xs[i].make(1)[j].save(). */
   producers?: Record<string, string>;
   members: Record<string, Shape>;
-  /** Required class methods with a written union or rest parameter and return annotation. */
+  /** Required class methods with a written union or rest parameter. */
   unionMethods?: Record<string, true>;
   /** Explicit receivers constrain compatibility without consuming an argument. */
   contractReceivers?: Record<string, string>;
@@ -223,7 +223,6 @@ export function recordIndexedInvocationMember(
   const contract =
     member.type === 'method_definition' &&
     member.parent?.type === 'class_body' &&
-    member.childForFieldName('return_type') &&
     (typeof shape === 'number' ? hasUnionParameter(member) : hasTypedRest(member)) &&
     !member.children.some((child) => child.type === '?');
   if (shape === undefined && !contract) return;

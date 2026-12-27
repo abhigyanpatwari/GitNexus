@@ -46,11 +46,15 @@ import { classMemberBindings } from './projection-declarations.js';
 import { declaredClassKey } from './index-values.js';
 import { newExprConstructorName, normalizeDestructureParamType } from './param-destructuring.js';
 import { enumArgument } from './enum-arguments.js';
+import { isTypeKeyword } from './argument-evidence.js';
 import { resolveTsTarget } from './import-target.js';
 import { indexedInvocationFiles, registerIndexedInvocations } from './indexed-invocations.js';
 import { declarationScope } from './module-kind.js';
 import {
   isReadonlySequence,
+  numericTupleElement,
+  isNumberParameter,
+  GUARDED_NUMBER_PARAMETER,
   tupleElement,
   tupleElements,
   writtenArrayElement,
@@ -70,6 +74,7 @@ type IndexValue = string | { constructed: string };
 export interface IndexProperty {
   name: string;
   value?: IndexValue;
+  optional?: true;
 }
 export interface IndexSignature {
   staticIndex?: {
@@ -247,17 +252,28 @@ function resultSpelling(
   return indexedResultType(value);
 }
 
-function recordNamedProperty(fact: IndexSignature, name: string, value?: IndexValue) {
+function numericPropertyName(name: string | undefined) {
+  return name !== undefined && String(Number(name)) === name;
+}
+
+function recordNamedProperty(
+  fact: IndexSignature,
+  name: string,
+  value?: IndexValue,
+  member?: SyntaxNode,
+) {
   fact.namedProperties ??= [];
-  fact.namedProperties.push({ name, value });
+  const property: IndexProperty = { name, value };
+  // Numeric operands retain the guard on the selected slot.
+  if (member && numericPropertyName(name) && member.children.some((child) => child.type === '?'))
+    property.optional = true;
+  fact.namedProperties.push(property);
 }
 
 // A numeric property can stand alone. Avoid retaining member lists for
 // ordinary object shapes that do not describe an index.
 function isIndexCandidate(member: SyntaxNode) {
-  if (member.type === 'index_signature') return true;
-  const name = memberName(member);
-  return name !== undefined && String(Number(name)) === name;
+  return member.type === 'index_signature' || numericPropertyName(memberName(member));
 }
 
 // TypeScript selects the getter on reads regardless of declaration order.
@@ -305,7 +321,7 @@ function signatureFromMembers(
     if (member.type !== 'property_signature' && member.type !== 'method_signature') return;
     const name = memberName(member);
     if (name === undefined) return;
-    recordNamedProperty(fact, name, indexPropertyValue(member));
+    recordNamedProperty(fact, name, indexPropertyValue(member), member);
   }
   return fact;
 }
@@ -441,7 +457,7 @@ function recordClassMember(fact: IndexSignature, member: SyntaxNode, indexed: bo
   if (modifiers && isStaticField(member)) return recordStaticField(fact, member, name);
   const value = field || modifiers ? indexPropertyValue(member) : undefined;
   // An untyped method still hides an index at this exact key.
-  if (indexed || value) recordNamedProperty(fact, name, value);
+  if (indexed || value) recordNamedProperty(fact, name, value, member);
   if (name === 'constructor' && node?.type !== 'computed_property_name')
     recordParameterKeys(fact, member);
   return true;
@@ -768,6 +784,8 @@ export function uniqueDeclaration(
   name: string,
   context: DeclarationContext,
 ): SymbolDefinition | undefined {
+  // A value import can spell a keyword, but it cannot replace a primitive type.
+  if (isTypeKeyword(name)) return;
   const { scope, indexes, position } = context;
   const dot = name.indexOf('.');
   const root = dot < 0 ? name : name.slice(0, dot);
@@ -867,7 +885,7 @@ function inheritedProperty(
   }
   if (declaration === base) return base;
   if (!property) return { ...declaration, key: base.key, value, numericValue: undefined };
-  return { ...declaration, namedProperties: [{ name: property.name, value }] };
+  return { ...declaration, namedProperties: [{ ...property, value }] };
 }
 
 function indexDomains(base?: DeclaredSignature) {
@@ -1407,29 +1425,29 @@ function nullableSlot(
  * An opaque property also hides the wildcard. */
 function projectedSlots(
   signature: DeclaredSignature,
-  selected: number | undefined,
-  acceptsRepeat: () => boolean,
+  selected: number | 'number' | undefined,
+  acceptsRepeat: (declared?: boolean) => boolean,
   indexed?: boolean,
 ) {
-  if (
-    signature.array &&
-    signature.def.type === 'TypeAlias' &&
-    selected !== undefined &&
-    !acceptsRepeat()
-  )
-    return;
   if (signature.tuple) return signature.tuple;
-  if (!signature.array) {
-    if (indexed && signature.key === 'number' && !signature.namedProperties) return signature.value;
-    return;
-  }
-  if (signature.namedProperties) {
-    if (selected === undefined) return;
+  if (!signature.array && (!indexed || selected === undefined)) return;
+  // A spread can change the position, and its own keys do not carry over.
+  if (signature.namedProperties && selected === undefined) return;
+  if (signature.namedProperties && typeof selected === 'number') {
     const key = String(selected);
     const member = signature.namedProperties.find((p) => p.name === key);
-    if (member) return typeof member.value === 'string' ? member.value : undefined;
+    if (member) return projectedPropertyValue(member);
   }
+  if (!signature.array && signature.key !== 'number' && !signature.numericValue) return;
+  // Only a built-in array must check for overrides in the consuming scope.
+  const declared = !signature.array || signature.def.type !== 'TypeAlias';
+  if (selected !== undefined && !acceptsRepeat(declared)) return;
   return signature.numericValue ?? signature.value;
+}
+
+function projectedPropertyValue(member: IndexProperty) {
+  if (typeof member.value !== 'string') return;
+  return member.optional ? member.value + '?' : member.value;
 }
 
 // Keep spread arguments in their enclosing scope until we know the slot.
@@ -1439,8 +1457,10 @@ function spreadApplication(
   name: string,
   slots: readonly string[] | string,
   selected: number | undefined,
-  parent?: TupleApplication,
+  parent: TupleApplication | undefined,
+  numeric: boolean,
 ): TupleApplication | undefined {
+  if (numeric) return { signature, container: name };
   if (parent) {
     const args = typeApplicationArguments(name);
     if (args)
@@ -1463,17 +1483,22 @@ function inlineTuple(spelling: string, cache?: Map<string, readonly string[]>) {
   return elements;
 }
 
+// Only an open slot can vary between otherwise strict projects. An explicitly
+// optional element includes undefined in both projects.
+export const disputedIndexReads = new WeakSet<TypeRef>();
+
 /** Read an alias at its declaration. Its element names may be shadowed at the use site. */
 export function projectedSlot(
   binding: TypeRef,
   source: TypeRef,
   spelling: string,
-  index: number,
+  index: number | 'number',
   rest: boolean,
   indexes: ScopeResolutionIndexes,
   projection?: {
     inlineTuples?: Map<string, readonly string[]>;
     indexed: boolean;
+    checked?: boolean | 'mixed';
     nullable?: boolean;
     slots?: readonly string[] | string;
     applications?: AliasApplication[];
@@ -1487,8 +1512,15 @@ export function projectedSlot(
   const origin = source;
   let deferred: TupleApplication | undefined;
   let immutable = isReadonlySequence(spelling);
-  function acceptsRepeat() {
-    return !overriddenArraySlot(index, immutable, binding.declaredAtScope, indexes);
+  const position = rest ? undefined : index;
+  let open = index === 'number';
+  function acceptsRepeat(declared = false) {
+    open = true;
+    return (
+      declared ||
+      index === 'number' ||
+      !overriddenArraySlot(index, immutable, binding.declaredAtScope, indexes)
+    );
   }
   function projectedTuple(name: string) {
     const array = arrayElement(name, source, indexes, true);
@@ -1500,11 +1532,11 @@ export function projectedSlot(
       indexes,
     };
     // A tuple spread may change the index or select several positions.
-    const selected = name === spelling && !rest ? index : undefined;
+    const selected = name === spelling ? position : undefined;
     const signature = boundIndexSignature(
       tsAppliedName(name) ?? name,
       context,
-      selected === undefined ? undefined : 'p:' + selected,
+      typeof selected === 'number' ? 'p:' + selected : selected,
       selected !== undefined,
     );
     if (!signature) return;
@@ -1515,22 +1547,15 @@ export function projectedSlot(
         signature.array === 'ReadonlyArray';
     const slots = projectedSlots(signature, selected, acceptsRepeat, indexed);
     if (!slots) return;
+    const exact = typeof selected === 'number' ? selected : undefined;
     const applications = projection?.applications;
     applications?.push({ signature, source, spelling: name });
     if (!applications && !rest)
-      deferred = spreadApplication(signature, name, slots, selected, deferred);
+      deferred = spreadApplication(signature, name, slots, exact, deferred, index === 'number');
     const element =
       applications || deferred
         ? { local: false, value: slots }
-        : projectedAliasElement(
-            signature,
-            name,
-            slots,
-            context,
-            selected,
-            remaining,
-            acceptsRepeat,
-          );
+        : projectedAliasElement(signature, name, slots, context, exact, remaining, acceptsRepeat);
     remaining--;
     // An array rest keeps the spelling of its source (including a spread alias),
     // so look it up where that spelling was written.
@@ -1546,10 +1571,13 @@ export function projectedSlot(
   const slots =
     projection?.slots ?? inlineTuple(spelling, inlineTuples) ?? projectedTuple(spelling);
   if (!slots) return;
-  let element: string | undefined;
-  if (typeof slots === 'string') element = rest ? spelling : slots;
-  else element = tupleElement(slots, index, rest, projectedTuple, acceptsRepeat);
-  if (!element && projection?.nullable && typeof slots !== 'string')
+  function selectedElement() {
+    if (typeof slots === 'string') return rest ? spelling : slots;
+    if (index === 'number') return numericTupleElement(slots);
+    return tupleElement(slots, index, rest, projectedTuple, acceptsRepeat);
+  }
+  let element = selectedElement();
+  if (!element && projection?.nullable && typeof slots !== 'string' && index !== 'number')
     return nullableSlot(binding, source, slots[index], indexes);
   if (!element) return;
   if (deferred) {
@@ -1568,7 +1596,9 @@ export function projectedSlot(
     if (value.local) source = origin;
     element = value.value;
   }
-  const result = atSource(binding, source, element);
+  const checked = open && !rest && !element.endsWith('?') && projection?.checked;
+  const result = atSource(binding, source, checked ? element + '?' : element);
+  if (checked === 'mixed') disputedIndexReads.add(result);
   // An exact chain substitutes its formals before checking for a shadow.
   if (
     projection?.applications ||
@@ -1603,6 +1633,8 @@ function tuplePosition(
 ) {
   if (step.kind !== 'index' || step.operand?.kind !== 'literal') return;
   const token = step.operand.value;
+  if (isNumberParameter(token))
+    return { index: 'number' as const, guarded: token === GUARDED_NUMBER_PARAMETER };
   const member = enumIndexValue(token, site, indexes);
   const index = tupleIndex(member ? 'p:' + member.name : token.replace(/^n:(?:optional:)?/u, ''));
   if (index !== undefined)

@@ -10,7 +10,7 @@ import {
   type ScopeId,
   type SymbolDefinition,
 } from 'gitnexus-shared';
-import { lookupNameClaim } from './walkers.js';
+import { isClassLike, lookupNameClaim } from './walkers.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 
 const namespaceBodies = new WeakMap<
@@ -306,6 +306,29 @@ export function declaredNamespaceValue(
     if (family.some(({ def }) => def.type === 'Class' || def.type === 'Function')) return;
   }
   return candidates;
+}
+
+/** A single published class-like value supports static dispatch. Preserve
+ * the distinction between a blocked publication and an unrelated path. */
+export function declaredNamespaceClass(
+  path: string,
+  scope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+  position?: SourcePosition,
+): SymbolDefinition | null | undefined {
+  if (!namespaceRoots.has(scopes.scopeTree)) return;
+  const dot = path.lastIndexOf('.');
+  if (dot < 1) return;
+  const published = declaredNamespaceValue(
+    path.slice(0, dot),
+    path.slice(dot + 1),
+    scope,
+    scopes,
+    position,
+  );
+  if (published === undefined) return;
+  const owner = published?.size === 1 ? published.values().next().value?.def : undefined;
+  return owner && isClassLike(owner.type) ? owner : null;
 }
 
 /** Resolve a path through the exports of lexically selected namespace declarations. */

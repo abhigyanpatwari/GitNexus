@@ -964,7 +964,7 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
 (variable_declarator
   name: (identifier) @type-binding.name
   value: (new_expression
-    constructor: (identifier) @type-binding.type)) @type-binding.constructor
+    constructor: [(identifier) (undefined)] @type-binding.type)) @type-binding.constructor
 
 ;; The returned type belongs to the selected overload. A constant cannot be
 ;; reassigned between the initializer and its use as an argument. Anchor
@@ -1197,7 +1197,7 @@ ${forOfQuery}
 (public_field_definition
   name: (property_identifier) @type-binding.name
   value: (new_expression
-    constructor: (identifier) @type-binding.type)) @type-binding.constructor
+    constructor: [(identifier) (undefined)] @type-binding.type)) @type-binding.constructor
 
 ;; Qualified: \`private p = new models.Outer()\` — mirrors the local form above;
 ;; the member_expression's text is resolved via QualifiedNameIndex.
@@ -1210,7 +1210,7 @@ ${forOfQuery}
 (public_field_definition
   name: (private_property_identifier) @type-binding.name
   value: (new_expression
-    constructor: (identifier) @type-binding.type)) @type-binding.constructor
+    constructor: [(identifier) (undefined)] @type-binding.type)) @type-binding.constructor
 
 ;; Type bindings — method return type: \`save(): User { … }\` / \`function f(): User { … }\`.
 ;; Function/method return-type is the type_annotation that is a direct
@@ -1291,7 +1291,7 @@ ${forOfQuery}
 (assignment_expression
   left: (identifier) @type-binding.name
   right: (new_expression
-    constructor: (identifier) @type-binding.type)) @type-binding.constructor
+    constructor: [(identifier) (undefined)] @type-binding.type)) @type-binding.constructor
 
 ;; Type bindings — field assigned through \`this\`: \`this.p = new Outer()\` on a
 ;; field that declares no type (#2807). The rebind pattern above only matches a
@@ -1351,7 +1351,7 @@ ${forOfQuery}
             object: (this) @type-binding.this-field
             property: (property_identifier) @type-binding.name)
           right: (new_expression
-            constructor: [(identifier) (member_expression)] @type-binding.type)) @type-binding.constructor))))
+            constructor: [(identifier) (undefined) (member_expression)] @type-binding.type)) @type-binding.constructor))))
 
 (assignment_expression
   left: (identifier) @type-binding.name
@@ -1387,8 +1387,11 @@ ${forOfQuery}
 ;; site.arity / site.argumentTypes filtering).
 
 ;; References — constructor calls: \`new User()\` / \`new ns.User()\`.
+(call_expression
+  function: (super) @reference.receiver) @reference.call.member
+
 (new_expression
-  constructor: [(identifier) (parenthesized_expression) (subscript_expression)] @reference.name) @reference.call.constructor
+  constructor: [(identifier) (undefined) (parenthesized_expression) (subscript_expression)] @reference.name) @reference.call.constructor
 
 (new_expression
   constructor: (member_expression

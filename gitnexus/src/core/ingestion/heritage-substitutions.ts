@@ -1,3 +1,4 @@
+import type { KnowledgeGraph } from '../graph/types.js';
 import type { ScopeResolver } from './scope-resolution/contract/scope-resolver.js';
 import type { GraphNode, SymbolDefinition } from 'gitnexus-shared';
 import { heritageTypeArgumentsKey } from './scope-resolution/utils/generic-instantiation.js';
@@ -14,10 +15,15 @@ export type MethodContract = Pick<
 export interface SpecializedMethodContract {
   readonly types: readonly string[];
   readonly minimum: number;
-  readonly result: string;
+  /** An implementation may omit the result when the contract discards it. */
+  readonly result: string | undefined;
   readonly variadic: boolean;
   readonly receiver?: string;
 }
+
+/** Provider-identified method IDs excluded from inheritance in this graph.
+ * Scope resolution reconstructs this evidence on parse-cache replay. */
+export const nonInheritableMethods = new WeakMap<KnowledgeGraph, Set<string>>();
 
 /** A provider can prove that one public method accepts each required overload.
  * A method with explicit overloads exposes only those signatures. An empty list

@@ -21,6 +21,7 @@
 
 import {
   methodContractSignatures,
+  nonInheritableMethods,
   type HeritageSubstitutions,
   type MethodContract,
   type SpecializedMethodContract,
@@ -67,6 +68,12 @@ export interface MROResult {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
+function appendAdjacent(index: Map<string, string[]>, source: string, target: string) {
+  const entries = index.get(source);
+  if (entries) entries.push(target);
+  else index.set(source, [target]);
+}
+
 /** Collect EXTENDS, IMPLEMENTS, and HAS_METHOD adjacency from the graph. */
 function buildAdjacency(graph: KnowledgeGraph) {
   // parentMap: childId → parentIds[] (in insertion / declaration order)
@@ -81,12 +88,7 @@ function buildAdjacency(graph: KnowledgeGraph) {
   // type it cares about — see plan
   // docs/plans/2026-04-20-002-perf-parse-heritage-mro-plan.md (Unit 2).
   for (const rel of graph.iterRelationshipsByType('EXTENDS')) {
-    let parents = parentMap.get(rel.sourceId);
-    if (!parents) {
-      parents = [];
-      parentMap.set(rel.sourceId, parents);
-    }
-    parents.push(rel.targetId);
+    appendAdjacent(parentMap, rel.sourceId, rel.targetId);
 
     let edgeTypes = parentEdgeType.get(rel.sourceId);
     if (!edgeTypes) {
@@ -105,21 +107,15 @@ function buildAdjacency(graph: KnowledgeGraph) {
       edgeTypes.set(rel.targetId, 'BOTH');
       continue;
     }
-    let parents = parentMap.get(rel.sourceId);
-    if (!parents) {
-      parents = [];
-      parentMap.set(rel.sourceId, parents);
-    }
-    parents.push(rel.targetId);
+    appendAdjacent(parentMap, rel.sourceId, rel.targetId);
     edgeTypes.set(rel.targetId, 'IMPLEMENTS');
   }
+  // No inheritance pass consumes the method index in a flat graph.
+  if (!parentMap.size) return { parentMap, methodMap, parentEdgeType };
+  const excluded = nonInheritableMethods.get(graph);
   for (const rel of graph.iterRelationshipsByType('HAS_METHOD')) {
-    let methods = methodMap.get(rel.sourceId);
-    if (!methods) {
-      methods = [];
-      methodMap.set(rel.sourceId, methods);
-    }
-    methods.push(rel.targetId);
+    if (excluded?.has(rel.targetId)) continue;
+    appendAdjacent(methodMap, rel.sourceId, rel.targetId);
   }
 
   return { parentMap, methodMap, parentEdgeType };
@@ -735,7 +731,7 @@ function implementationKeys(
       true,
     );
     const minimum = signature.requiredParameterCount ?? signature.parameterCount;
-    if (!types?.every(Boolean) || !result || minimum === undefined) return;
+    if (!types?.every(Boolean) || minimum === undefined) return;
     keys.push({
       key: JSON.stringify([types, result, !!signature.variadic, receiver]),
       receiver,
@@ -787,8 +783,9 @@ function matchesMethodContract(
   const covers = implementation?.coversOverload;
   const match = target.every(
     (required) =>
-      (exact.get(required.key) ?? Infinity) <= required.minimum ||
-      (!!covers && keys.some((candidate) => covers(candidate, required))),
+      !!required.result &&
+      ((exact.get(required.key) ?? Infinity) <= required.minimum ||
+        (!!covers && keys.some((candidate) => covers(candidate, required)))),
   );
   return { match, confident: match };
 }

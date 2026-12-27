@@ -1,7 +1,7 @@
 import path from 'node:path';
 
 import type { CaptureMatch } from 'gitnexus-shared';
-import { sourceRangeKey, type SyntaxNode } from './utils/ast-helpers.js';
+import { sourceRangeKey, syntheticCapture, type SyntaxNode } from './utils/ast-helpers.js';
 import { decodeIdentifierEscapes } from './utils/ecmascript-literals.js';
 
 // Member-expression callees that should never classify a callback-wrapped
@@ -115,22 +115,55 @@ export function clearRegistrationHandles(root: SyntaxNode, cachedTree?: unknown)
   }
 }
 
-/** Drop only the callable capture; the declaration's value and callback scopes remain. */
+/** Anonymous argument identities are positional. Their display names also
+ * pass through the identifier-only taint-path codec. */
+export function callbackDisplayName(node: SyntaxNode): string {
+  return (
+    node.childForFieldName('name')?.text ??
+    `fn_${node.startPosition.row}_${node.startPosition.column}`
+  );
+}
+
+export function isDetachedCallback(node: SyntaxNode) {
+  return (
+    registrationHandles.get(node.tree)?.has(node.startIndex) === true &&
+    node.parent?.type === 'arguments'
+  );
+}
+
+/** Keep a non-returned argument's body separate from the wrapper's binding.
+ * Registration handles retain their ordinary value capture. */
 export function omitRegistrationFunctions(
   root: SyntaxNode,
-  handles: ReadonlyMap<number, string>,
+  handles: ReadonlyMap<number, string> | undefined,
   captures: CaptureMatch[],
   cachedTree?: unknown,
+  detached?: ReadonlyMap<string, SyntaxNode>,
 ): void {
-  const positions = new Set(handles.keys());
+  const positions = new Set(handles?.keys());
   registrationHandles.set(root.tree, positions);
   const other = registrationStructureTree(root, cachedTree);
   if (other) registrationHandles.set(other, positions);
-  const ranges = new Set(handles.values());
+  const ranges = new Set(handles?.values());
   let kept = 0;
   for (const match of captures) {
     const name = match['@declaration.name'];
-    if (match['@declaration.function'] && name && ranges.has(sourceRangeKey(name.range))) continue;
+    const body = match['@declaration.function'];
+    const input = body && detached?.get(sourceRangeKey(body.range));
+    if (input) {
+      positions.add(input.startIndex);
+      captures[kept++] = {
+        ...match,
+        '@declaration.name': syntheticCapture(
+          '@declaration.name',
+          input,
+          callbackDisplayName(input),
+        ),
+        '@declaration.binding-name': syntheticCapture('@declaration.binding-name', input, ''),
+      };
+      continue;
+    }
+    if (body && name && ranges.has(sourceRangeKey(name.range))) continue;
     captures[kept++] = match;
   }
   captures.length = kept;
@@ -170,6 +203,12 @@ export const ARRAY_METHOD_NOT_ANY_OF_PREDICATE = buildNotAnyOfPredicate(
 
 // Keep the graph declaration on its binding and the identity on the wrapped callable.
 export const lexicalHocDefinitionQuery = `
+; A sibling of the returned callback may need its own caller identity.
+(lexical_declaration
+  (variable_declarator name: (identifier)
+    value: (call_expression function: (identifier)
+      arguments: (arguments [(arrow_function) (function_expression)] @definition.function @wrapper.argument))))
+
 (lexical_declaration
   (variable_declarator
     name: (identifier) @name

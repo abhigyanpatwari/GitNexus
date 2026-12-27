@@ -1,10 +1,86 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
+import { javascriptReport } from '../../compiler-report.mjs';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 
 for (const file of ['local.js', 'local.ts']) {
   const fn = (name: string) => 'Function:' + file + ':' + name;
   const call = (from: string, to: string) => fn(from) + ' -> ' + fn(to);
+
+  it('keeps changed method aliases separate from unrelated registrations in ' + file, async () => {
+    const other = file.endsWith('.js') ? 'other.js' : 'other.ts';
+    const files = {
+      [other]: 'function decoy() {}\nexport const unrelated = { save: decoy, run: decoy };',
+      [file]: `function assigned() {}
+export function copyWrite(flag = false) {
+  const root = { save() {} };
+  const copy = root;
+  if (flag) copy.save = () => {};
+  copy.save();
+}
+export function sourceWrite(flag = false) {
+  const root = { save() {} };
+  const copy = root;
+  if (flag) { root.save = () => {}; }
+  (copy.save)();
+}
+export function quoted(flag = false) {
+  const root = { save() {} };
+  const copy = root;
+  if (flag) copy['save'] = () => {};
+  copy['save']();
+}
+export function optional(flag = false) {
+  const root = { save() {} };
+  const copy = root;
+  if (flag) copy.save = () => {};
+  (copy)?.save?.();
+}
+export function known() {
+  const root = { run() {} };
+  const copy = root;
+  copy.run = assigned;
+  copy.run();
+}
+export function shadowed(flag = false) {
+  const root = { run: () => {} };
+  const copy = root;
+  if (flag) copy.run = () => {};
+  { const copy = { run: assigned }; copy.run(); }
+  copy.run();
+}
+export function installed() {
+  const root = { invoke() {} };
+  const copy = root;
+  Object.assign(copy, { invoke: assigned });
+  copy.invoke();
+}
+export function registered() {
+  const root = { request: assigned };
+  const copy = root;
+  copy.request();
+}`,
+    };
+    await assertCachedCalls(
+      files,
+      ['known', 'shadowed', 'installed', 'registered'].map((name) => call(name, 'assigned')),
+      ({ repoPath, usedWorkerPool }) => {
+        if (!usedWorkerPool) return;
+        const report = javascriptReport({
+          root: repoPath,
+          files: Object.keys(files),
+          names: new Set(['save']),
+        });
+        assert.deepEqual(report.diagnostics, []);
+        // A conditional write can replace the declared method. Its signature
+        // still belongs to this lexical object, never to the other module.
+        assert.deepEqual(
+          report.publishedCalls.map((site) => site.target),
+          [3, 9, 15, 21].map((line) => file + '#' + line + ':17'),
+        );
+      },
+    );
+  });
 
   it(
     'keeps the exact owner of same-key properties on nonescaping const literals in ' + file,

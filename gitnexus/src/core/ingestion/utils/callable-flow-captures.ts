@@ -127,6 +127,9 @@ export interface CallableFlowCaptureOptions {
     | readonly { readonly destination: SyntaxNode; readonly source: SyntaxNode }[]
     | undefined;
   readonly extractFunctionParameters?: (node: SyntaxNode) => readonly SyntaxNode[] | undefined;
+  /** Identify the binding for the entire argument. Return undefined for patterns that
+   * only bind parts of it. Its slot still counts toward later parameter positions. */
+  readonly extractParameterBinding?: (parameter: SyntaxNode) => SyntaxNode | undefined;
   /**
    * Provider-owned call-argument extraction, for grammars whose call node
    * carries its arguments as DIRECT children with no argument-list wrapper
@@ -484,7 +487,7 @@ function buildValueBindingIndex(
   }
   for (const fn of functions) {
     for (const parameter of fn.parameters) {
-      const binding = bindingIdentifier(parameter, options);
+      const binding = parameterBinding(parameter, options);
       if (binding !== undefined) {
         add(formalByOwner, fn.node.id, binding.text);
         formalNames.add(binding.text);
@@ -1046,6 +1049,12 @@ function emitAssignmentFact(
   );
 }
 
+function parameterBinding(parameter: SyntaxNode, options: CallableFlowCaptureOptions) {
+  return options.extractParameterBinding
+    ? options.extractParameterBinding(parameter)
+    : bindingIdentifier(parameter, options);
+}
+
 function emitFormalFacts(
   fn: FunctionInfo,
   options: CallableFlowCaptureOptions,
@@ -1053,7 +1062,7 @@ function emitFormalFacts(
 ): void {
   for (let index = 0; index < fn.parameters.length; index++) {
     const parameter = fn.parameters[index]!;
-    const binding = bindingIdentifier(parameter, options);
+    const binding = parameterBinding(parameter, options);
     if (binding === undefined) continue;
     const mode = options.parameterPassingMode?.(parameter) ?? 'value';
     const match: Record<string, ReturnType<typeof nodeToCapture>> = {
@@ -1083,7 +1092,11 @@ function hasCalleeBinding(
   callee: OperandSyntax,
   bindings: ValueBindingIndex,
   options: CallableFlowCaptureOptions,
+  unresolvedMember: boolean,
 ): boolean {
+  // An opaque receiver cannot turn a member into a bare lexical call.
+  // A provider can still identify the complete qualified callee.
+  if (unresolvedMember && !callee.qualifiedName) return false;
   const { name } = callee;
   if (!callee.callableReference) return isVisibleValueBinding(call, name, bindings, options);
   if (bindings.qualifiedStoreNames.has(name)) return true;
@@ -1182,7 +1195,7 @@ function emitCallFacts(
   // Subscripts (`tbl[i]()`) and identifier cells (`fn(2)`) stay eligible.
   const calleeIsValueBinding =
     callee !== undefined &&
-    hasCalleeBinding(call, callee, valueBindings, options) &&
+    hasCalleeBinding(call, callee, valueBindings, options, member === null) &&
     !producesOtherValue(coreOperandNode(calleeNode, options), options);
   // A direct callee NAME exists only when the call spells its callee as a
   // designator (`f(x)`, `ns.f(x)`). A receiver-less member (Zig's decl
@@ -1287,7 +1300,7 @@ function emitCallFacts(
     });
   }
 
-  if (member !== undefined) {
+  if (member) {
     if (
       member.operator !== undefined &&
       options.memberPointerOperators?.has(member.operator) === true
@@ -1437,12 +1450,14 @@ function directCallMemberParts(
   return receiver === undefined || member === undefined ? undefined : { receiver, member };
 }
 
+/** A member with an unresolved operand returns null. Other expressions return undefined. */
 function memberParts(
   input: SyntaxNode,
   bindings: ValueBindingIndex,
   options: CallableFlowCaptureOptions,
 ):
   | { readonly receiver: OperandSyntax; readonly member: OperandSyntax; readonly operator?: string }
+  | null
   | undefined {
   const providerParts = options.memberPointerParts?.(input);
   if (providerParts !== undefined) {
@@ -1473,7 +1488,7 @@ function memberParts(
   if (receiverNode === null || memberNode === null) return undefined;
   const receiver = operandSyntax(receiverNode, options, false, undefined, bindings);
   const member = operandSyntax(memberNode, options, false, undefined, bindings);
-  if (receiver === undefined || member === undefined) return undefined;
+  if (receiver === undefined || member === undefined) return null;
   const operator = node.children.find(
     (child) =>
       options.memberPointerOperators?.has(child.type) === true ||

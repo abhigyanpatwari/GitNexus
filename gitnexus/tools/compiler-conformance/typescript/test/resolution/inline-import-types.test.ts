@@ -1,6 +1,79 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { compilerReport } from '../../compiler-report.mjs';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
+import { createParserForLanguage } from '../../../../../dist/core/tree-sitter/parser-loader.js';
+import { typescriptProvider } from '../../../../../dist/core/ingestion/languages/typescript.js';
+
+for (const ext of ['ts', 'tsx']) {
+  test('recovers grouped import types in constructor assertions in app.' + ext, async () => {
+    const app = 'app.' + ext;
+    const source = `import { Driver } from './lib.js';
+class Device { read() { return 5; } }
+export function simple() { const x = new Driver() as (import('./lib.js').Device); return x.read(); }
+export function stacked() { const x = new Driver() as ((import('./lib.js').Device)); return x.read(); }
+export function comments() { const x = new Driver() as /*type*/ (/*ok*/ import('./lib.js').Device); return x.read(); }
+export function nullable() { const x = new Driver() as (import('./lib.js').Device | undefined); return x?.read(); }
+export function mixed() { const x = new Driver() as (import('./lib.js').Device & {}); return x.read(); }
+export function qualified() { const x = new Driver() as (import('./lib.js').devices.Device); return x.read(); }
+export function generic() { const x = new Driver() as unknown as (import('./lib.js').Box<Device>); return x.read(); }
+export function checked() { const x = new Driver() satisfies (import('./lib.js').Device); return x.read(); }`;
+    const parser = await createParserForLanguage(typescriptProvider.id, app);
+    const parse = (text: string) => {
+      const raw = parser.parse(text);
+      return typescriptProvider.recoverParseTree?.(raw, text) ?? raw;
+    };
+    const tree = parse(source);
+    assert.equal(tree.rootNode.hasError, false);
+    const groups = typescriptProvider.emitScopeCaptures?.(source, app, tree) ?? [];
+    assert.deepEqual(
+      groups
+        .filter((g) => g['@import.type-only'])
+        .map((g) => g['@import.statement'].range.startLine),
+      [3, 4, 5, 6, 7, 8, 9, 10],
+    );
+    for (const bad of [
+      'as (import(path).D)',
+      "as (import('m').D())",
+      "as (import('m').D().X)",
+      "as (import('m').D?.X)",
+      "as (import('m').D || Other)",
+      "as (import('m').D && Other)",
+      "as (import('m').D).read()",
+    ])
+      assert.equal(parse('const x = new C() ' + bad + ';').rootNode.hasError, true, bad);
+    const methods = [
+      ['simple', 'Device', '2:22'],
+      ['stacked', 'Device', '2:22'],
+      ['comments', 'Device', '2:22'],
+      ['nullable', 'Device', '2:22'],
+      ['mixed', 'Device', '2:22'],
+      ['qualified', 'devices.Device', '4:49'],
+      ['generic', 'Box', '3:79'],
+      ['checked', 'Driver', '1:22'],
+    ];
+    await assertCachedCalls(
+      {
+        'lib.ts': `export class Driver { read() { return 1; } }
+export class Device { read() { return 2; } }
+export class Box<T> { constructor(private x: T) {} get(): T { return this.x; } read() { return 3; } }
+export namespace devices { export class Device { read() { return 4; } } }`,
+        [app]: source,
+      },
+      methods.flatMap(([caller, owner]) => [
+        `Function:${app}:${caller} -> Class:lib.ts:Driver`,
+        `Function:${app}:${caller} -> Method:lib.ts:${owner}.read#0`,
+      ]),
+      ({ repoPath, usedWorkerPool }) => {
+        if (usedWorkerPool) return;
+        assert.deepEqual(
+          compilerReport(repoPath).CALLS.sites.map(({ target }) => target),
+          methods.flatMap(([, , at]) => ['lib.ts#1:7', 'lib.ts#' + at]),
+        );
+      },
+    );
+  });
+}
 
 test('typeof import selects published constructor members without a local class binding', async () => {
   await assertCachedCalls(

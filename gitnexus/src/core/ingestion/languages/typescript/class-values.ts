@@ -13,6 +13,7 @@ import type {
 } from 'gitnexus-shared';
 import {
   bindsTypeParameter,
+  claimedClassValue,
   findClassBindingInScope,
   findReceiverTypeBinding,
   lookupNameClaim,
@@ -27,11 +28,13 @@ import {
   privateMemberOwner,
   projectedOwner,
 } from './type-projections.js';
+import { projectionDeclarations } from './projection-declarations.js';
 import { isNamedType, tsQualifiedTypeLookupSpelling } from './interpret.js';
 import {
-  declaredNamespaceValue,
+  declaredNamespaceClass,
   publishedImportMember,
   publishedNamespaceMember,
+  publishedTypeMember,
 } from '../../scope-resolution/scope/published-namespace-member.js';
 import { classValue } from './global-declarations.js';
 
@@ -73,7 +76,11 @@ export function bindConstructorAliases(
   aliases: Record<string, string>,
   indexes: ScopeResolutionIndexes,
 ) {
-  function aliasOwner(scope: Scope, binding: TypeRef, range: Range) {
+  function aliasOwner(scope: Scope, name: string, binding: TypeRef, range: Range) {
+    if (binding.source === 'assignment-inferred' && !aliases[sourceRangeKey(range)]) {
+      bindQueryInstance(scope, name, binding, indexes);
+      return;
+    }
     const query = binding.source === 'parameter-annotation' && binding.lookupPurpose === 'value';
     if (query) {
       const imported = declarationScope(file.captureSideChannel)?.projections?.[
@@ -100,7 +107,7 @@ export function bindConstructorAliases(
         (binding.source !== 'assignment-inferred' && binding.source !== 'parameter-annotation')
       )
         continue;
-      const def = aliasOwner(scope, binding, range);
+      const def = aliasOwner(scope, name, binding, range);
       if (def?.type !== 'Class') continue;
       const bucket = additions.get(scope.id) ?? new Map<string, BindingRef[]>();
       if (bucket.has(name)) continue;
@@ -178,18 +185,8 @@ function qualifiedConstructorOwner(
   position: ReferenceSite['atRange'],
   file: ParsedFile,
 ) {
-  const dot = path.lastIndexOf('.');
-  const published = declaredNamespaceValue(
-    path.slice(0, dot),
-    path.slice(dot + 1),
-    scope,
-    indexes,
-    position,
-  );
-  if (published !== undefined) {
-    const owner = published?.size === 1 ? published.values().next().value?.def : undefined;
-    return owner?.type === 'Class' ? owner : undefined;
-  }
+  const published = declaredNamespaceClass(path, scope, indexes, position);
+  if (published !== undefined) return published?.type === 'Class' ? published : undefined;
   // A named import can acquire a type-only namespace through a re-export.
   // Its target file supplies annotations but cannot supply a constructor.
   const root = path.slice(0, path.indexOf('.'));
@@ -249,6 +246,73 @@ export function constructedBinding(
 ): SymbolDefinition | undefined | null {
   if (!bindsTypeParameter(scope, name, scopes)) return;
   return classValue(scope, name, scopes, position) ?? null;
+}
+
+// A type query may refer to an erased import. Never cross a local value
+// shadow to recover that declaration, or use it as an executable target.
+function importedQueryClass(type: TypeRef, indexes: ScopeResolutionIndexes) {
+  const { declaredAtScope: scope, lookupPosition: position, rawName } = type;
+  const [root, ...members] = rawName.split('.');
+  const imported = lookupNameClaim(scope, root, indexes, { purpose: 'type', position });
+  if (!imported.imports.some((edge) => edge.typeOnly)) return;
+  const visible = lookupNameClaim(scope, root, indexes, { purpose: 'value', position });
+  if (visible.scope !== imported.scope || visible.status !== 'blocked') return;
+  const target = members.length
+    ? publishedTypeMember(imported, members, indexes)
+    : soleBindingDefinition(imported.bindings);
+  return target?.type === 'Class' ? target : undefined;
+}
+
+function bindQueryInstance(
+  scope: Scope,
+  name: string,
+  binding: TypeRef,
+  indexes: ScopeResolutionIndexes,
+) {
+  const query = binding.declaredSpelling;
+  if (!query?.startsWith('typeof ')) return;
+  const owner = publishedClassValue(
+    binding.declaredAtScope,
+    binding.rawName,
+    indexes,
+    binding.lookupPosition,
+  );
+  if (!owner && !importedQueryClass(binding, indexes)) return;
+  const types = scope.typeBindings as Map<string, TypeRef>;
+  types.set(name, {
+    ...binding,
+    rawName: binding.rawName.slice(binding.rawName.lastIndexOf('.') + 1),
+    declaredSpelling: query.slice('typeof '.length),
+    lookupPurpose: owner ? 'value' : 'type',
+    source: owner ? 'constructor-inferred' : binding.source,
+  });
+}
+
+export function declaredConstructorReceiver(site: ReferenceSite, indexes: ScopeResolutionIndexes) {
+  if (!site.rawQualifiedName && !constructionSources.has(site))
+    return declaredConstruction(site.inScope, site.name, site.atRange, indexes);
+}
+
+/** Preserve the initializer's class for the construction itself. A user of
+ * the resulting instance sees the alias's declared signature. */
+export function declaredConstruction(
+  scope: ScopeId,
+  name: string,
+  position: TypeRef['lookupPosition'],
+  indexes: ScopeResolutionIndexes,
+) {
+  const file = indexes.scopeTree.getScope(scope)?.filePath;
+  if (!file || !projectionDeclarations(indexes)?.get(file)?.valueAliases) return;
+  const claim = lookupNameClaim(scope, name, indexes, { purpose: 'value', position });
+  const type = claim.typeBinding;
+  if (type?.source !== 'assignment-inferred' || !type.declaredSpelling?.startsWith('typeof '))
+    return;
+  if (!claimedClassValue(claim, name, indexes)) return;
+  return (
+    publishedClassValue(type.declaredAtScope, type.rawName, indexes, type.lookupPosition) ??
+    importedQueryClass(type, indexes) ??
+    null
+  );
 }
 
 /** A qualified construction selects a value in the written namespace.
@@ -365,6 +429,9 @@ export function receiverTypeIsOutOfScope(
   if (sameName || constructed === owner.qualifiedName) {
     const visible =
       visibleScript?.(site.inScope, owner, indexes) ||
+      (sameName &&
+        declaredNamespaceClass(receiver, site.inScope, indexes, site.atRange)?.nodeId ===
+          owner.nodeId) ||
       findClassBindingInScope(site.inScope, owner.qualifiedName, indexes, undefined, {
         purpose: 'value',
         position: site.atRange,

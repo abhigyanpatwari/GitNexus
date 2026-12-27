@@ -41,13 +41,15 @@ import {
   mayHaveParameterProperty,
 } from './awaited.js';
 import { canonicalTypeScriptName } from './identifiers.js';
-import { acceptsConstructionTypes, literalValue, resultTypeArgument } from './argument-evidence.js';
+import { isTypeKeyword, literalValue, resultTypeArgument } from './argument-evidence.js';
 import { singleReturnExpression } from './default-factory.js';
 import { nonNullableArms, stripNullableUnion, tsQualifiedTypeLookupSpelling } from './interpret.js';
 import { newExprConstructorName } from './param-destructuring.js';
 import { declarationScope, memberShape } from './module-kind.js';
+import { declaredConstruction } from './class-values.js';
 import { genericArgumentName } from './local-loaders.js';
 import {
+  acceptsMethodResultTypes,
   rejectsFunctionCall,
   classParameterResult,
   declaredGenericResult,
@@ -605,7 +607,7 @@ function inferredInput(
   let name = input.types?.[signature.slot];
   if (!input.types && signature.infer)
     name = signature.infer === 'construct' ? input.binding : input.instance;
-  if (!name) return;
+  if (!name || (input.types && isTypeKeyword(name))) return;
   const result: TypeRef = {
     rawName: name,
     declaredAtScope: site.inScope,
@@ -828,6 +830,11 @@ function appliedResultSignature(
   return selectTsPrimitiveOverload(signatures, site, indexes);
 }
 
+function declaredDefaultArgument(fallback: string, owner: SymbolDefinition, scope?: Scope) {
+  if (isTypeKeyword(fallback)) return null;
+  return scope && { origin: declaredMethodType(fallback, owner, scope), argument: fallback };
+}
+
 // Defaults use the declaration scope. A default that forwards an earlier
 // type parameter keeps the original argument in its caller's scope.
 function classResultArgument(
@@ -848,7 +855,8 @@ function classResultArgument(
   let index = parameters.findIndex((parameter) => parameter.name === name);
   while (index >= 0) {
     const argument = receiver.args?.[index] ?? receiver.argument;
-    if (argument === '') return; // An explicit opaque argument still overrides a default.
+    // A supplied opaque type also rules out the declaration's constraint.
+    if (argument === '' || isTypeKeyword(argument)) return null;
     if (argument) return { origin, argument };
     // With no inference candidate or default a generic method uses its
     // constraint. An opaque or supplied argument never takes this path.
@@ -858,7 +866,7 @@ function classResultArgument(
     if (previous >= index) return;
     if (previous < 0) {
       const scope = receiver.declaration ?? classScope(indexes, owner.nodeId);
-      return scope && { origin: declaredMethodType(fallback, owner, scope), argument: fallback };
+      return declaredDefaultArgument(fallback, owner, scope);
     }
     index = previous;
   }
@@ -887,6 +895,22 @@ function projectedParameter(
   if (via !== 'await' && selected !== 'this') return { origin, argument: selected };
 }
 
+function typedConstructionArgument(
+  site: ReferenceSite,
+  input: string,
+  indexes: ScopeResolutionIndexes,
+) {
+  const lookup = site.argumentDetails?.[0]?.lookup;
+  if (lookup?.kind !== 'call' || canonicalTypeScriptName(input) !== lookup.name) return;
+  const owner = declaredConstruction(site.inScope, lookup.name, site.atRange, indexes);
+  if (owner === undefined) return;
+  if (!owner?.qualifiedName || owner.typeParameters?.length) return null;
+  const scope = classScope(indexes, owner.nodeId);
+  if (!scope) return null;
+  const type = declaredMethodType(owner.qualifiedName, owner, scope);
+  return { origin: type, argument: type.rawName };
+}
+
 function inferredMethodArgument(
   site: ReferenceSite,
   origin: TypeRef,
@@ -894,6 +918,8 @@ function inferredMethodArgument(
   indexes: ScopeResolutionIndexes,
 ) {
   if (input) {
+    const constructed = typedConstructionArgument(site, input, indexes);
+    if (constructed !== undefined) return constructed;
     const value = instanceOwner({ ...origin, rawName: input, lookupPurpose: 'value' }, indexes);
     if (value && instanceOwner({ ...origin, rawName: input }, indexes)?.nodeId === value.nodeId)
       return { origin, argument: input };
@@ -964,17 +990,19 @@ function declaredResultParameter(
   if (typeof via === 'object' && 'parameter' in via)
     return via.declaration === scope.id ? via.parameter : null;
   const method = appliedResultSignature(owner, site, indexes, entries);
-  if (method === undefined)
+  // Only a generic result can leak a constraint into the next call.
+  // Leave ordinary failed calls to the invocation and receiver checks.
+  if (!method)
     return entries.length <= INTERSECTION_LIMIT &&
       entries.some(({ def }) => def.type === 'Method' && classParameterResult(def, indexes))
       ? null
       : undefined;
-  if (!method || rejectsFunctionCall(method, site, indexes, file)) return null;
+  if (rejectsFunctionCall(method, site, indexes, file)) return null;
   const selected = projectedParameter(method, scope, site, indexes, via);
   if (!selected) return selected;
   const types =
     projectionDeclarations(indexes)?.get(file)?.explicitCallTypes?.[sourceRangeKey(site.atRange)];
-  if (!acceptsConstructionTypes(method.typeParameters, types)) return null;
+  if (!acceptsMethodResultTypes(method, types, site, indexes)) return null;
   return typeof selected === 'string'
     ? specializedParameter(selected, method, owner, scope, site, indexes, types)
     : selected;
@@ -1045,6 +1073,19 @@ function inheritedResultArgument(
 
 type ConstructedInput = { owner: SymbolDefinition; site: ReferenceSite };
 
+function appliedConstructorQuery(inline: ConstructedInput, indexes: ScopeResolutionIndexes) {
+  const { site, owner } = inline;
+  if (!owner.typeParameters?.length || site.rawQualifiedName) return;
+  const origin = lookupNameClaim(site.inScope, site.name, indexes, {
+    purpose: 'value',
+    position: site.atRange,
+  }).typeBinding;
+  if (origin?.source !== 'assignment-inferred' || !origin.declaredSpelling?.startsWith('typeof '))
+    return;
+  const args = typeApplicationArguments(origin.declaredSpelling);
+  if (args) return { owner, origin, args };
+}
+
 function methodApplication(
   site: ReferenceSite,
   name: string,
@@ -1053,6 +1094,8 @@ function methodApplication(
   inline?: ConstructedInput,
 ) {
   if (inline) {
+    const query = appliedConstructorQuery(inline, indexes);
+    if (query) return query;
     const origin: TypeRef = {
       rawName: inline.owner.qualifiedName,
       source: 'constructor-inferred',
@@ -1082,11 +1125,14 @@ function methodApplication(
 // Without explicit arguments a constructor parameter may infer a different
 // type. Use defaults only when there is no source of inference.
 function inferredConstruction(
-  owner: SymbolDefinition,
+  receiver: NonNullable<ReturnType<typeof methodApplication>>,
   indexes: ScopeResolutionIndexes,
   inline?: ConstructedInput,
   declarations?: ReturnType<typeof declarationScope>,
 ) {
+  const { owner, origin } = receiver;
+  if (origin.source !== 'constructor-inferred' || ('args' in receiver && receiver.args?.length))
+    return false;
   if (inline)
     return (
       inline.site.arity !== 0 ||
@@ -1120,14 +1166,13 @@ function appliedMethodResult(
   if (parameter === undefined) return;
   if (
     typeof parameter === 'string' &&
-    resolved.origin.source === 'constructor-inferred' &&
-    !('args' in resolved && resolved.args?.length) &&
-    inferredConstruction(resolved.owner, indexes, inline, files.get(file))
+    inferredConstruction(resolved, indexes, inline, files.get(file))
   )
     return null;
   const selected =
     typeof parameter === 'string' ? classResultArgument(resolved, parameter, indexes) : parameter;
-  if (!selected) return;
+  if (selected === null) return null;
+  if (selected === undefined) return;
   if (
     typeof via === 'object' &&
     'parameter' in via &&
@@ -2122,7 +2167,7 @@ function memberSignature(
   if (types && slot >= types.length && method.typeParameters[slot].defaultType) return;
   if (
     typescriptArityCompatibility(method, site) !== 'compatible' ||
-    !acceptsConstructionTypes(method.typeParameters, types)
+    !acceptsMethodResultTypes(method, types, site, indexes)
   )
     return null;
   return { slot };

@@ -3,6 +3,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { it } from 'node:test';
+import { isDeepStrictEqual } from 'node:util';
+import { createFileResultsFixture } from '../../../../../test/helpers/file-results-fixture.js';
+import { readJsResolutionInputs } from '../../../../../dist/core/ingestion/languages/typescript/resolution-config-files.js';
+import { bundledParseWorker } from '../../../bundled-worker.mjs';
 import { locatedCalls } from '../../../native/graph.mjs';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 import { writeFixtureRepo, type PipelineResult } from '../../../support/fixtures.js';
@@ -262,6 +266,362 @@ export function union(xs: [Item | Other], i: number) { xs[i].run(); }
 export function exact(xs: [Item, Other]) { xs[0].run(); }`,
     },
     ['Function:app.ts:exact -> Method:app.ts:Item.run#0'],
+  );
+});
+
+it('resolves saved numeric tuple reads and guarded optional slots through aliases', async (t) => {
+  const files = {
+    'lib.ts': `class Item { run() {} }
+export type Pair = readonly [first: Item, second: Item];
+export type Maybe = readonly [first: Item, second?: Item];
+export type Box<T> = [T, T?];
+export type Shadow<T> = [Item, Item];`,
+    'app.ts': `import type { Pair, Maybe, Box, Shadow } from './lib';
+class Item { run() {} }
+class Other { run() {} }
+export function stored(xs: Pair, i: number) { const x = xs[i]; x.run() }
+export function guarded(xs: Maybe, i: number) { xs[i]?.run() }
+export function checked(xs: Maybe, i: number) { const x = xs[i]; if (x) x.run() }
+export function shadow(xs: Shadow<Other>, i: number) { const x = xs[i]; x.run() }
+export function generic(xs: Box<Other>, i: number) { const x = xs[i]; x?.run() }
+export function local(xs: Box<Item>, i: number) { xs[i]?.run() }
+export function fixed(xs: [Item, Other], i: 1) { const x = xs[i]; x.run() }
+export function narrowed(xs: [Other, Item], i: number) { if (i === 1) { const x = xs[i]; x.run() } }`,
+  };
+  await assertCachedCalls(files, [
+    ...['stored', 'guarded', 'checked', 'shadow'].map(
+      (name) => 'Function:app.ts:' + name + ' -> Method:lib.ts:Item.run#0',
+    ),
+    ...['generic', 'fixed'].map(
+      (name) => 'Function:app.ts:' + name + ' -> Method:app.ts:Other.run#0',
+    ),
+    ...['local', 'narrowed'].map(
+      (name) => 'Function:app.ts:' + name + ' -> Method:app.ts:Item.run#0',
+    ),
+  ]);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-numeric-tuple-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  writeFixtureRepo(root, files);
+  const { counts } = await compareProject(root, { workerPoolSize: 1 });
+  assert.equal(counts.CALLS, 8);
+});
+
+it('keeps private indexed owners separate from imports named like type keywords', async () => {
+  await assertCachedCalls(
+    {
+      'alias.ts': `class Public { run() {} }
+export class Alias { static 0: Public; run() {} }`,
+      'decl.ts': `import { Alias as any } from './alias.js';
+class Item { run() {} }
+export type One = readonly [first: Item, second?: Item];
+export type Nested = readonly [first: [Item]];
+export type Opaque = readonly [first: [any]];
+export type Dictionary = { [slot: number]: any };`,
+      'consumer.ts': `import type { Dictionary } from './decl.js';
+export function indexed(xs: Dictionary) { xs[0].run() }`,
+      'app.ts': `import { Alias as unknown, Alias as any } from './alias.js';
+import type { One, Nested, Opaque } from './decl.js';
+class Item { run() {} }
+export function direct(xs: One, i: number) { xs[i]?.run() }
+export function nested(xs: Nested) { xs[0][0].run() }
+export function opaque(xs: Opaque) { xs[0][0].run() }
+export function inline(xs: [any]) { xs[0].run() }
+export function value() { unknown[0].run() }`,
+    },
+    [
+      'Function:app.ts:direct -> Method:decl.ts:Item.run#0',
+      'Function:app.ts:nested -> Method:decl.ts:Item.run#0',
+      'Function:app.ts:value -> Method:alias.ts:Public.run#0',
+    ],
+    verifyArrayCalls,
+  );
+});
+
+it('rejects genuine unknown slots even with a visible value alias', async () => {
+  await assertCachedCalls(
+    {
+      'alias.ts': `export class Alias { run() {} }`,
+      'app.ts': `import { Alias as unknown } from './alias.js';
+export function unknownInline(xs: [unknown]) { xs[0].run() }
+export function unknownNested(xs: [[unknown]]) { xs[0][0].run() }
+export function unknownArray(xs: unknown[]) { xs[0].run() }`,
+    },
+    [],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:2:47 TS2571',
+          'app.ts:3:49 TS2571',
+          'app.ts:4:46 TS2571',
+        ]);
+    },
+  );
+});
+
+it('applies numeric tuple evidence to the exact guarded access or immutable binding', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Item { run() {} }
+class Other { run() {} }
+class Indexed { static [key: number]: Item }
+export function signature(i: number) { Indexed[i].run() }
+export function signatureGuard(i: number) { Indexed[i]?.run() }
+export function saved(xs: [Item], i: number) { const x = xs[i]; x.run() }
+export function stored(xs: [Item, Item?], i: number) { const x = xs[i]; x?.run() }
+export function optional(xs: [Item, Item?], i: number) { xs[i]?.run() }
+export function asserted(xs: [Item?], i: number) { xs[i]!.run() }
+export function rest(xs: [Item, ...Item[]], i: number) { const x = xs[i]; x.run() }
+export function copied(xs: [Item], i: number) { const j = i; const x = xs[j]; x.run() }
+export function nested(xs: [[Item], [Item]], i: number) { const x = xs[i][0]; x.run() }
+export function explicit(xs: [Item, undefined], i: number) { xs[i]?.run() }
+export function union(xs: [Item | undefined], i: number) { const x = xs[i]; x?.run() }
+export function exact(xs: [Item, Other], i: 0 | 1) { if (i !== 0) { const x = xs[i]; x.run() } }`,
+    },
+    [
+      ...[
+        'signature',
+        'signatureGuard',
+        'saved',
+        'stored',
+        'optional',
+        'asserted',
+        'rest',
+        'copied',
+        'nested',
+        'explicit',
+        'union',
+      ].map((name) => 'Function:app.ts:' + name + ' -> Method:app.ts:Item.run#0'),
+      'Function:app.ts:exact -> Method:app.ts:Other.run#0',
+    ],
+    (result) => {
+      if (result.usedWorkerPool) assert.equal(verifyArrayCalls(result).length, 12);
+    },
+  );
+});
+
+it('withholds numeric tuple calls without a valid key, guard or single owner', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Item { run() {} }
+class Other { run() {} }
+export function before(xs: [Item], i: number) { const j = i; i = 2; const x = xs[j]; x.run() }
+export function after(xs: [Item], i: number) { i = 2; const x = xs[i]; x.run() }
+export function mutable(xs: [Item], i: number) { let x = xs[i]; x = new Other(); x.run() }
+export function shadow(xs: [Item], i: number) { function read(i: string) { const x = xs[i]; x.run() } }
+export function outside(xs: [Item], i: number) { if (i === 2) { const x = xs[i]; x.run() } }
+export function empty(xs: [], i: number) { const x = xs[i]; x.run() }
+export function mixed(xs: [Item, Other], i: number) { const x = xs[i]; x.run() }
+export function suffix(xs: [Item, ...Other[]], i: number) { const x = xs[i]; x.run() }
+export function ambiguous(xs: [Item, Other?], i: number) { xs[i]?.run() }
+export function unsafe(xs: [Item, Item?], i: number) { const x = xs[i]; x.run() }
+export function method(xs: [Item, Item?], i: number) { xs[i].run?.() }
+export function absent(xs: [Item | undefined], i: number) { const x = xs[i]; x.run() }
+export function nullish(xs: [Item | null], i: number) { const x = xs[i]; if (x !== undefined) x.run() }`,
+    },
+    [
+      'Function:app.ts:before -> Method:app.ts:Item.run#0',
+      'Function:app.ts:mutable -> Class:app.ts:Other',
+      'Function:app.ts:mutable -> Method:app.ts:Other.run#0',
+    ],
+  );
+});
+
+it('selects numeric read overloads under inherited and overridden project checks on replay', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-checked-index-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const config = (compilerOptions?: Record<string, boolean>) =>
+    JSON.stringify({ extends: './defaults.json', files: ['app.ts'], compilerOptions });
+  const fixture = await createFileResultsFixture(
+    root,
+    {
+      'defaults.json': JSON.stringify({
+        compilerOptions: { strict: true, noUncheckedIndexedAccess: true, noEmit: true, types: [] },
+      }),
+      'tsconfig.json': config(),
+      'app.ts': `class Certain { run() {} }
+class Maybe { run() {} }
+interface Resolver {
+  lookup(value: string): Certain;
+  lookup(value: string | undefined): Maybe;
+}
+interface Dictionary { [key: number]: string }
+type List = string[];
+export function stored(p: Resolver, xs: [string], i: number) { const x = xs[i]; p.lookup(x).run() }
+export function fixed(p: Resolver, xs: [string]) { const x = xs[0]; p.lookup(x).run() }
+export function guarded(p: Resolver, xs: [string], i: number) { const x = xs[i]; if (x !== undefined) p.lookup(x).run() }
+export function required(p: Resolver, xs: [string, ...string[]]) { const x = xs[0]; p.lookup(x).run() }
+export function repeated(p: Resolver, xs: [string, ...string[]]) { const x = xs[2]; p.lookup(x).run() }
+export function array(p: Resolver, xs: string[]) { const x = xs[0]; p.lookup(x).run() }
+export function dynamic(p: Resolver, xs: string[], i: number) { const x = xs[i]; p.lookup(x).run() }
+export function alias(p: Resolver, xs: List) { const x = xs[0]; p.lookup(x).run() }
+export function index(p: Resolver, xs: Dictionary) { const x = xs[0]; p.lookup(x).run() }
+export function optional(p: Resolver, xs: [string?]) { const x = xs[0]; p.lookup(x).run() }
+export function unpack(p: Resolver, xs: string[]) { const [x] = xs; p.lookup(x).run() }
+export function param(p: Resolver, [x]: string[]) { p.lookup(x).run() }`,
+    },
+    bundledParseWorker,
+  );
+  const settings = async () => Array.from((await readJsResolutionInputs(fixture.repo)).settings);
+  const check = async (overrides?: Record<string, boolean>) => {
+    if (overrides) {
+      const previous = await settings();
+      fs.writeFileSync(path.join(fixture.repo, 'tsconfig.json'), config(overrides));
+      assert.notDeepEqual(await settings(), previous);
+    }
+    const { counts, pipeline } = await compareProject(fixture.repo, { workerPoolSize: 1 });
+    assert.equal(counts.CALLS, 24);
+    const expected = locatedCalls(pipeline.graph);
+    const replay = await fixture.run(overrides ? 'reuse' : 'cold');
+    assert.deepEqual(locatedCalls(replay.graph), expected);
+    if (overrides) {
+      assert.equal(replay.reparsedFileCount, 0);
+      assert.equal(replay.parseCacheHitFileCount, 1);
+    }
+    return expected;
+  };
+  const checked = await check();
+  const ordinary = await check({ noUncheckedIndexedAccess: false });
+  await check({ strictNullChecks: false });
+
+  // Both strict programs include app.ts. Only calls with the same site and
+  // target in both compiler-verified graphs have an unambiguous owner.
+  const stable = checked.filter((a) => ordinary.some((b) => isDeepStrictEqual(a, b)));
+  assert.equal(stable.length, 8);
+  fs.writeFileSync(
+    path.join(fixture.repo, 'tsconfig.json'),
+    config({ noUncheckedIndexedAccess: false }),
+  );
+  const other = path.join(fixture.repo, 'checked');
+  fs.mkdirSync(other);
+  fs.writeFileSync(
+    path.join(other, 'tsconfig.json'),
+    JSON.stringify({
+      extends: '../defaults.json',
+      compilerOptions: { rootDir: '..' },
+      files: ['../app.ts'],
+    }),
+  );
+  const shared = await fixture.run('reuse');
+  assert.equal(shared.reparsedFileCount, 0);
+  assert.equal(shared.parseCacheHitFileCount, 1);
+  assert.deepEqual(locatedCalls(shared.graph), stable);
+  assert.deepEqual(locatedCalls((await fixture.run('cold')).graph), stable);
+});
+
+it('selects exact declared numeric slots before checked index signatures on replay', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-named-index-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fixture = await createFileResultsFixture(
+    root,
+    {
+      'tsconfig.json': JSON.stringify({
+        compilerOptions: {
+          strict: true,
+          exactOptionalPropertyTypes: true,
+          noUncheckedIndexedAccess: true,
+          noEmit: true,
+          types: [],
+        },
+      }),
+      'decl.ts': `class Entry { run() { return 0 } }
+class Narrow extends Entry { run() { return 1 } }
+export interface Named { 0: Narrow; [n: number]: Entry }
+export interface Optional { 0?: Narrow; [n: number]: Entry }
+export interface Opaque { 0: any; [n: number]: Entry }
+export interface Typed<Kind extends Entry> { 0: Kind; [n: number]: Entry }
+export class Base { 0!: Narrow; [n: number]: Entry }
+export class Derived extends Base { [n: number]: Entry }`,
+      'app.ts': `import type { Named, Optional, Opaque, Typed, Derived } from './decl.js';
+class Entry { run() { return 2 } }
+class Narrow { run() { return 3 } }
+export function exact(xs: Named) { const x = xs[0]; x.run() }
+export function other(xs: Named) { const x = xs[1]; x?.run() }
+export function opaque(xs: Opaque) { const x = xs[0]; x.run() }
+export function opaqueOther(xs: Opaque) { const x = xs[1]; x?.run() }
+export function optional(xs: Optional) { const x = xs[0]; x?.run() }
+export function dynamic(xs: Named, i: number) { const x = xs[i]; x?.run() }
+export function typed(xs: Typed<Narrow>) { const x = xs[0]; x.run() }
+export function derived(xs: Derived) { const x = xs[0]; x.run() }
+interface Resolver {
+  lookup(value: string): Entry;
+  lookup(value: string | undefined): Narrow;
+}
+interface Inputs { 0: string; [n: number]: string }
+export function fixed(p: Resolver, xs: Inputs) { const x = xs[0]; p.lookup(x).run() }
+export function fallback(p: Resolver, xs: Inputs) { const x = xs[1]; p.lookup(x).run() }`,
+    },
+    bundledParseWorker,
+  );
+  const { counts, pipeline } = await compareProject(fixture.repo, { workerPoolSize: 1 });
+  assert.equal(counts.CALLS, 11);
+  for (const mode of ['cold', 'reuse'] as const) {
+    const replay = await fixture.run(mode);
+    assert.deepEqual(locatedCalls(replay.graph), locatedCalls(pipeline.graph));
+    if (mode === 'reuse') assert.equal(replay.parseCacheHitFileCount, 2);
+  }
+});
+
+it('requires a guard on an optional numeric property even without an index signature', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Entry { run() {} }
+interface Props { 0?: Entry }
+export function safe(xs: Props) { xs[0]?.run() }
+export function asserted(xs: Props) { xs[0]!.run() }
+export function quoted(xs: Props) { xs['0']?.run() }
+export function checked(xs: Props) { const x = xs[0]; if (x) x.run() }
+export function unguarded(xs: Props) { xs[0].run() }
+export function unsafe(xs: Props) { const x = xs[0]; x.run() }`,
+    },
+    ['safe', 'asserted', 'quoted', 'checked'].map(
+      (name) => 'Function:app.ts:' + name + ' -> Method:app.ts:Entry.run#0',
+    ),
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool) compilerReport(repoPath, ['app.ts:7:39 TS2532', 'app.ts:8:53 TS18048']);
+    },
+  );
+});
+
+it('guards only potentially absent numeric reads under noUncheckedIndexedAccess', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-checked-slot-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fixture = await createFileResultsFixture(
+    root,
+    {
+      'tsconfig.json': JSON.stringify({
+        compilerOptions: { strict: true, noUncheckedIndexedAccess: true, noEmit: true, types: [] },
+      }),
+      'app.ts': `class Item { run() {} }
+interface Table { [key: number]: Item }
+export function fixed(xs: [Item]) { xs[0].run() }
+export function unsafe(xs: [Item], i: number) { xs[i].run() }
+export function guarded(xs: [Item], i: number) { xs[i]?.run() }
+export function saved(xs: [Item], i: number) { const x = xs[i]; x.run() }
+export function checked(xs: [Item], i: number) { const x = xs[i]; if (x) x.run() }
+export function tail(xs: [Item, ...Item[]]) { xs[1].run() }
+export function safeTail(xs: [Item, ...Item[]]) { xs[1]?.run() }
+export function array(xs: Item[]) { xs[0].run() }
+export function safeArray(xs: Item[]) { xs[0]?.run() }
+export function numeric(xs: Table) { xs[0].run() }
+export function safeNumeric(xs: Table) { xs[0]?.run() }`,
+    },
+    bundledParseWorker,
+  );
+  compilerReport(fixture.repo, [
+    'app.ts:10:36 TS2532',
+    'app.ts:12:37 TS2532',
+    'app.ts:4:48 TS2532',
+    'app.ts:6:64 TS18048',
+    'app.ts:8:46 TS2532',
+  ]);
+  const { graph } = await fixture.run('cold');
+  assert.deepEqual(
+    [...graph.iterRelationshipsByType('CALLS')]
+      .map(({ sourceId, targetId }) => sourceId + ' -> ' + targetId)
+      .sort(),
+    ['checked', 'fixed', 'guarded', 'safeArray', 'safeNumeric', 'safeTail'].map(
+      (name) => 'Function:app.ts:' + name + ' -> Method:app.ts:Item.run#0',
+    ),
   );
 });
 
@@ -791,4 +1151,37 @@ export function copied() { copy(key); return Table[key].save(); }`,
       );
     },
   );
+});
+
+it('keeps preceding assertions from both blocks when an inner call uses the same key', async (t) => {
+  const files = {
+    'guards.ts': `export function zero(n: number): asserts n is 0 { if (n !== 0) throw 1; }
+export function log(n: number) {}`,
+    'app.ts': `import { zero as check, log } from './guards.js';
+class Entry { save() {} }
+class Narrow extends Entry { override save() {} }
+class Table { static [index: number]: Entry; static 0: Narrow; }
+const key = +(0);
+export function inner() { log(key); { check(key); return Table[key].save(); } }
+export function outer() { check(key); { log(key); return Table[key].save(); } }
+export function later() { log(key); { log(key); return Table[key].save(); } check(key); }
+export function both() { log(key); { check(key); return Table[key].save(); } log(key); }`,
+  };
+  await assertCachedCalls(files, [
+    ...['inner', 'outer', 'later', 'both'].map(
+      (name) => 'Function:app.ts:' + name + ' -> Function:guards.ts:log',
+    ),
+    ...['inner', 'outer', 'later', 'both'].map(
+      (name) => 'Function:app.ts:' + name + ' -> Function:guards.ts:zero',
+    ),
+    ...['inner', 'outer', 'both'].map(
+      (name) => 'Function:app.ts:' + name + ' -> Method:app.ts:Narrow.save#0',
+    ),
+    'Function:app.ts:later -> Method:app.ts:Entry.save#0',
+  ]);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-key-guards-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  writeFixtureRepo(root, files);
+  const { counts } = await compareProject(root, { workerPoolSize: 1 });
+  assert.equal(counts.CALLS, 14);
 });

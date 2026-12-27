@@ -68,6 +68,7 @@ export interface TsconfigScope {
   readonly noImplicitAny?: boolean;
   readonly strictNullChecks?: boolean;
   readonly exactOptionalPropertyTypes?: boolean;
+  readonly noUncheckedIndexedAccess?: boolean;
 }
 
 /** Every tsconfig in the repo, indexed so the nearest one to a file wins. */
@@ -392,6 +393,7 @@ interface ResolvedOptions {
   noImplicitAny?: boolean;
   strictNullChecks?: boolean;
   exactOptionalPropertyTypes?: boolean;
+  noUncheckedIndexedAccess?: boolean;
   noResolve?: boolean;
   references?: string[];
   baseUrl?: string;
@@ -469,6 +471,7 @@ async function readCompilerOptions(
       'noImplicitAny',
       'strictNullChecks',
       'exactOptionalPropertyTypes',
+      'noUncheckedIndexedAccess',
     ] as const) {
       if (typeof opts[key] === 'boolean') own[key] = opts[key];
     }

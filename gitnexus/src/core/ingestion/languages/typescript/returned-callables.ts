@@ -13,7 +13,11 @@ import {
 } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
-import { tryEmitEdge } from '../../scope-resolution/graph-bridge/edges.js';
+import { referenceEdgeKey, tryEmitEdge } from '../../scope-resolution/graph-bridge/edges.js';
+import {
+  resolveCallerGraphId,
+  resolveDefGraphId,
+} from '../../scope-resolution/graph-bridge/ids.js';
 import { referenceEdgeReason } from '../../scope-resolution/graph-bridge/references-to-edges.js';
 import {
   sourceBindingForDefinition,
@@ -40,6 +44,7 @@ import { declarationScope } from './module-kind.js';
 import { beforeEval } from './script-scope.js';
 import { hasCommonJsWrapper } from './module-exports.js';
 import { recordCommonJsMember } from './cjs-export-receiver.js';
+import type { ReceiverFacts } from './awaited.js';
 import { rejectsFunctionCall } from './call-arguments.js';
 
 /** Store source spans only. The inner call and the returned closure can live in different files. */
@@ -122,11 +127,16 @@ export function* returnedCallBindingSites(files: readonly ParsedFile[]): Iterabl
   }
 }
 
+interface SavedCallable {
+  readonly def: SymbolDefinition;
+  readonly annotation?: NonNullable<ReceiverFacts['annotatedCallables']>[string];
+}
+
 interface Consumer {
   readonly file: ParsedFile;
   readonly uses: NonNullable<ReturnedCallables['calls']>;
   readonly identityReturns?: ReturnedCallables['identityReturns'];
-  saved?: Map<string, SymbolDefinition>;
+  saved?: Map<string, SavedCallable>;
 }
 
 function indexReturnedCallables(files: readonly ParsedFile[]) {
@@ -293,7 +303,7 @@ function uninitializedCommonJsCalls(file: ParsedFile, scopes: ScopeResolutionInd
     let def: SymbolDefinition | undefined;
     if (stored.local) {
       const read = { inScope: file.moduleScope, name: stored.local, atRange: stored.range };
-      const local = savedDeclaration(read, file, scopes, true);
+      const local = savedDeclaration(read, file, scopes, true)?.def;
       if (local?.type === 'Function') def = local;
     } else {
       values ??= commonJsInitializers(file);
@@ -367,23 +377,45 @@ function savedDeclaration(
   const declared = select(claim);
   if (!declared) return;
   const at = claim.typeBinding?.bindingRange;
-  const aliases = at && declarationScope(file.captureSideChannel)?.valueAliases;
-  if (!at || !aliases?.[sourceRangeKey(at)]) return declared;
-  const original = immutableAliasTarget(claim.scope.id, at, indexes, file.filePath, aliases);
-  if (original && !('qualified' in original) && original.status === 'resolved')
-    return select(original);
+  const facts = declarationScope(file.captureSideChannel);
+  const aliases = facts?.valueAliases;
+  const types = facts?.annotatedCallables;
+  let annotation = at ? types?.[sourceRangeKey(at)] : undefined;
+  if (!at || !aliases?.[sourceRangeKey(at)]) return { def: declared, annotation, aliased: false };
+
+  // The nearest written type can change arity without changing the function.
+  const original = immutableAliasTarget(
+    claim.scope.id,
+    at,
+    indexes,
+    file.filePath,
+    aliases,
+    types &&
+      ((_, position) => {
+        annotation ??= types[sourceRangeKey(position)];
+        return true;
+      }),
+  );
+  if (!original || 'qualified' in original || original.status !== 'resolved') return;
+  const source = original.typeBinding?.bindingRange;
+  if (source) annotation ??= types?.[sourceRangeKey(source)];
+  const def = select(original);
+  if (def) return { def, annotation, aliased: true };
 }
 
 function savedInvocation(site: ReferenceSite, consumer: Consumer, indexes: ScopeResolutionIndexes) {
   const { file, saved, identityReturns } = consumer;
   const local = savedDeclaration(site, file, indexes);
-  if (local?.filePath !== file.filePath || !local.nameRange) return;
-  const target = saved?.get(sourceRangeKey(local.nameRange));
+  if (local?.def.filePath !== file.filePath || !local.def.nameRange) return;
+  const result = saved?.get(sourceRangeKey(local.def.nameRange));
+  const target = result?.def;
+  const signature = local.annotation ?? result?.annotation;
   if (
     target?.declarationRange &&
     identityReturns?.targets[sourceRangeKey(target.declarationRange)] &&
     getLanguageFromFilename(file.filePath) === SupportedLanguages.TypeScript &&
-    rejectsFunctionCall(target, site, indexes, file.filePath)
+    (signature === 'indirect' ||
+      rejectsFunctionCall(target, site, indexes, file.filePath, signature))
   )
     return;
   return target;
@@ -419,19 +451,20 @@ function forwardedArgumentTarget(
   if (scope?.explicitCallTypes?.[id]) return;
   const arg = scope?.callArguments?.[id]?.[slot];
   if (!arg || typeof arg === 'string' || !('binding' in arg)) return;
-  const target = savedDeclaration(
+  const argument = savedDeclaration(
     { inScope: site.inScope, name: arg.binding, atRange: site.atRange },
     file,
     indexes,
     true,
   );
+  const target = argument?.def;
   if (
     target?.type === 'Function' &&
     target.filePath === file.filePath &&
     target.declarationRange &&
     identityReturns?.targets[sourceRangeKey(target.declarationRange)]
   )
-    return target;
+    return argument;
 }
 
 function returnedTarget(
@@ -447,14 +480,14 @@ function returnedTarget(
   if (factory?.type !== 'Function' || !factory.declarationRange) return;
   const key = sourceRangeKey(factory.declarationRange);
   const target = targets.get(factory.filePath + '\0' + key);
-  if (target) return target;
+  if (target) return { def: target };
   const consumer = calls.get(factory.filePath);
   const slot = consumer?.identityReturns?.parameters[key];
   if (!consumer || slot === undefined) return;
   if (
     binding.basis !== 'free-call' &&
     (binding.basis !== 'registry' ||
-      savedDeclaration(site, consumer.file, indexes, true)?.nodeId !== factory.nodeId)
+      savedDeclaration(site, consumer.file, indexes, true)?.def.nodeId !== factory.nodeId)
   )
     return;
   return forwardedArgumentTarget(site, consumer, slot, indexes);
@@ -587,8 +620,44 @@ export const emitReturnedCalls: NonNullable<ScopeResolver['emitPostResolutionEdg
   for (const file of files) emitLocalInvocations(file);
   if (!sourceBindings?.size) return;
   const { calls, targets } = indexReturnedCallables(files);
+
+  // A const alias has its own lexical claim. Only use the original
+  // wrapper if callable flow independently bound this exact call span.
+  function aliasedWrapperResult(site: ReferenceSite) {
+    if (site.callForm !== 'free') return;
+    const file = indexes.scopeTree.getScope(site.inScope)?.filePath;
+    if (!file) return;
+    const consumer = calls.get(file);
+    if (!consumer?.identityReturns) return;
+    const copy = savedDeclaration(site, consumer.file, indexes, true);
+    if (!copy?.aliased || copy.annotation) return;
+    const wrapper = copy.def;
+    if (wrapper.type !== 'Function' || wrapper.filePath !== file || !wrapper.declarationRange)
+      return;
+    const slot = consumer.identityReturns.parameters[sourceRangeKey(wrapper.declarationRange)];
+    if (
+      slot === undefined ||
+      (getLanguageFromFilename(file) === SupportedLanguages.TypeScript &&
+        rejectsFunctionCall(wrapper, site, indexes, file))
+    )
+      return;
+    const caller = resolveCallerGraphId(
+      site.callerScope ?? site.inScope,
+      indexes,
+      lookup,
+      site.atRange,
+    );
+    const id = resolveDefGraphId(file, wrapper, lookup);
+    if (!caller || !id) return;
+    const key = referenceEdgeKey('CALLS', caller, id, site);
+    if (graph.getRelationship('rel:' + key)?.reason !== 'callable-value-flow') return;
+    return forwardedArgumentTarget(site, consumer, slot, indexes);
+  }
   for (const [site, binding] of sourceBindings) {
-    const target = returnedTarget(site, binding, indexes, targets, calls);
+    const target =
+      binding.status === 'blocked' && binding.basis === 'lexical-name-claim'
+        ? aliasedWrapperResult(site)
+        : returnedTarget(site, binding, indexes, targets, calls);
     if (!target) continue;
     const file = indexes.scopeTree.getScope(site.inScope)?.filePath;
     const consumer = file && calls.get(file);
@@ -603,7 +672,7 @@ export const emitReturnedCalls: NonNullable<ScopeResolver['emitPostResolutionEdg
         indexes,
         lookup,
         { ...site, atRange: use },
-        target,
+        target.def,
         'returned-callable',
         seen,
       );

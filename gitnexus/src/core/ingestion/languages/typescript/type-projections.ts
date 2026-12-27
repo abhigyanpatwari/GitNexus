@@ -22,6 +22,7 @@ import {
   findReceiverTypeBinding,
   isShapeLike,
   lookupNameClaim,
+  sourcePositionInScope,
 } from '../../scope-resolution/scope/walkers.js';
 import { publishedNamespaceMember } from '../../scope-resolution/scope/published-namespace-member.js';
 import { simpleQualifiedName } from '../../scope-resolution/graph-bridge/ids.js';
@@ -70,7 +71,7 @@ import {
 } from './interpret.js';
 import { TUPLE_BINDING_PREFIX } from './tuple-elements.js';
 import { namedUnion } from './receiver-guards.js';
-import { isLiteralParameter, literalValue } from './argument-evidence.js';
+import { isLiteralParameter, isTypeKeyword, literalValue } from './argument-evidence.js';
 import { declarationScope, memberShape, type ParamAccessGuard } from './module-kind.js';
 import {
   INTERSECTION_LIMIT,
@@ -126,6 +127,10 @@ type Projection =
   | { kind: 'opaque'; argumentType?: string }
   | { kind: 'map'; type: string; key: string; value: string }
   | { kind: 'optional'; type: string }
+  | {
+      kind: 'constructor-members';
+      members: Record<string, { role: 'constructor' | 'instance' | 'static'; blocked?: true }>;
+    }
   | { kind: 'method-access'; access?: 'private' | 'protected'; accessor: boolean }
   | {
       kind: 'shape';
@@ -912,6 +917,30 @@ function projectionParameter(parameter: SyntaxNode | null, type: SyntaxNode) {
   );
 }
 
+/** A computed or static constructor key defines a method, even if the class
+ * also declares its own constructor. Keep overload signatures independent. */
+export function recordConstructorMember(node: SyntaxNode, facts?: TypeProjections) {
+  if (node.parent?.type !== 'class_body') return facts;
+  const { row, column } = node.startPosition;
+  const key = row + 1 + ':' + column;
+  const access = facts?.[key];
+  const computed = node.childForFieldName('name')?.type === 'computed_property_name';
+  const instance = computed ? 'instance' : 'constructor';
+  const role = hasMethodModifier(node, 'static') ? 'static' : instance;
+  const blocked =
+    hasMethodModifier(node, 'get') ||
+    hasMethodModifier(node, 'set') ||
+    node.namedChildren.some(
+      (token) => token.type === 'accessibility_modifier' && token.text === 'private',
+    ) ||
+    (access?.kind === 'method-access' && access.access === 'private');
+  facts ??= {};
+  const group = (facts.constructors ??= { kind: 'constructor-members', members: {} });
+  if (group.kind === 'constructor-members')
+    group.members[key] = { role, ...(blocked && { blocked: true }) };
+  return facts;
+}
+
 export function recordProjection(
   anchor: SyntaxNode,
   type: SyntaxNode | null,
@@ -1095,6 +1124,7 @@ export function indexTypeProjections(
         continue;
       }
       if (
+        fact.kind === 'constructor-members' ||
         fact.kind === 'signature' ||
         fact.kind === 'object-methods' ||
         (workspace.getters && restricted)
@@ -1251,7 +1281,12 @@ export function directReceiverOwner(call: ReferenceSite, indexes: ScopeResolutio
     undefined,
     {
       purpose: type.lookupPurpose ?? 'type',
-      position: type.lookupPosition,
+      position: sourcePositionInScope(
+        type.lookupPosition,
+        type.declaredAtScope,
+        qualified?.scope,
+        indexes,
+      ),
       uniqueQualifiedNameFallback: false,
     },
   );
@@ -1402,8 +1437,12 @@ export function projectedParameterAlias(type: string, context: Context) {
   return fact?.kind === 'opaque' ? (fact.argumentType ?? null) : null;
 }
 
-export function primitiveResultAlias(spelling: string, context: Context, argument = false) {
-  const owner = declaration(spelling, context);
+export function primitiveResultAlias(
+  spelling: string | SymbolDefinition,
+  context: Context,
+  argument = false,
+) {
+  const owner = typeof spelling === 'string' ? declaration(spelling, context) : spelling;
   if (owner?.type !== 'TypeAlias' || owner.typeParameters?.length) return;
   const fact = at(projectionWorkspace(context.indexes), owner.filePath, owner.declarationRange);
   if (argument && fact?.kind === 'opaque') return fact.argumentType;
@@ -1455,6 +1494,15 @@ type EmptyRestCheck = (
   method: SymbolDefinition,
   indexes: ScopeResolutionIndexes,
 ) => boolean | undefined;
+
+type ClassSignatureChecks = {
+  empty: EmptyRestCheck;
+  constructors: (
+    actual: SymbolDefinition,
+    required: SymbolDefinition,
+    indexes: ScopeResolutionIndexes,
+  ) => boolean | undefined;
+};
 
 /** Closed class bodies give evidence about required instance methods.
  * Declaration merging, parameter properties and bases need a wider shape. */
@@ -1532,32 +1580,35 @@ export function classArgumentMatch(
   actual: SymbolDefinition,
   indexes: ScopeResolutionIndexes,
   side: 'constructor' | 'instance' = 'constructor',
-  checkRest?: EmptyRestCheck,
+  checks?: ClassSignatureChecks,
 ) {
   const left = argumentClass(required, indexes);
-  const right = argumentClass(actual, indexes, checkRest);
+  const right = argumentClass(actual, indexes, checks?.empty);
   if (!left || !right || left.shape.nonRequired?.length || left.shape.restrictions) return;
   if (side === 'instance') return instanceMethodsMatch(left, right);
   if (left.ctor?.parameterCount) return;
+  const compatible = constructorSignatureMatch(left, right, checks);
+  if (compatible === false) return false;
+  return instanceMethodsMatch(left, right) && compatible;
+}
+
+function constructorSignatureMatch(
+  left: ArgumentClass,
+  right: ArgumentClass,
+  checks?: ClassSignatureChecks,
+) {
   // The compiler compares constructor visibility only if both signatures
   // have declarations. Implicit constructors have no visibility declaration.
   if (
     (right.shape.abstract && !left.shape.abstract) ||
-    right.ctor?.requiredParameterCount ||
     (left.ctor && right.shape.restrictions?.[':constructor'])
   )
     return false;
-  if (right.ctor && (!left.ctor || left.ctor.parameterCount === 0)) {
-    const empty = restAcceptsEmpty(right.ctor, right);
-    if (!empty) return empty;
-  }
-  const match = instanceMethodsMatch(left, right);
-  if (
-    !match ||
-    !right.ctor ||
-    (right.ctor.requiredParameterCount ?? right.ctor.parameterCount) === 0
-  )
-    return match;
+  if (!right.ctor || right.ctor.parameterCount === 0) return true;
+  if (left.ctor && left.ctor.parameterCount === undefined)
+    return checks?.constructors(right.ctor, left.ctor, right.indexes);
+  if (right.ctor.requiredParameterCount) return false;
+  if (right.ctor.requiredParameterCount === 0) return restAcceptsEmpty(right.ctor, right);
 }
 
 function instanceMethodsMatch(left: ArgumentClass, right: ArgumentClass) {
@@ -1879,10 +1930,13 @@ export function constrainedReceiverOwner(
   indexes: ScopeResolutionIndexes,
   member: string,
 ): SymbolDefinition | null | undefined {
+  // Bare type keywords cannot name an imported class, even when a
+  // saved result has the placeholder type unknown.
+  if (isTypeKeyword(name)) return null;
   const owner = constrainedParameterAt(name, scope, indexes);
   if (!owner) return;
   const spelling = 'local' in owner ? name : owner.parameter.bound?.trim();
-  if (!spelling) return null;
+  if (!spelling || isTypeKeyword(spelling)) return null;
   const bound = canonicalTypeSpelling(spelling);
   const context = { scope: owner.scope.id, position: owner.scope.range, indexes };
   if (bound.endsWith(']')) return indexedTypeBound(bound, context);
@@ -1946,7 +2000,9 @@ export function validateProjectedElement(container: string, via: ElementAccessRo
       ? { ...via, operand: { kind: 'type' as const, value: key } }
       : via;
   const slot = validateTsIndexElement(item ? item + '[]' : container, route, 'type', true);
-  if (!slot) return;
+  // A private slot has no local spelling. Let the chain select its exact
+  // declaration before the ordinary element lookup discards the placeholder.
+  if (!slot || (slot === 'unknown' && key !== null)) return slot;
   const at = item && owner ? owner.scope.id : scope;
   let def = constrainedReceiverOwner(slot, at, indexes, via.selectedMember);
   if (item && owner && def === undefined) {
@@ -2069,14 +2125,18 @@ export function bindImportTypeReferences(
 }
 
 /** Follow plain type aliases in their own modules, preserving nominal identity. */
-export function contractDeclaration(name: string, context: Context) {
+export function contractDeclaration(name: string, context: Context, keepPrimitive = false) {
   const workspace = projectionWorkspace(context.indexes);
-  let def = aliasTypeOwner({ kind: 'alias', type: name }, context);
+  let def = keepPrimitive
+    ? declaration(name, context)
+    : aliasTypeOwner({ kind: 'alias', type: name }, context);
   for (let i = 0; i < INTERSECTION_LIMIT; i++) {
     if (def?.type !== 'TypeAlias' || def.typeParameters?.length || !def.declarationRange)
       return def;
     const next = at(workspace, def.filePath, def.declarationRange);
     if (next?.kind !== 'alias' && next?.kind !== 'import') return def;
+    // Primitive keywords have no declaration. Keep the alias carrying its scalar evidence.
+    if (keepPrimitive && next.kind === 'alias' && primitives.has(next.type)) return def;
     def = aliasTypeOwner(next, contextFor(def.filePath, def.declarationRange, context.indexes));
   }
 }

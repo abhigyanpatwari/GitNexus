@@ -527,8 +527,8 @@ function methodNumeric(v: Methods<User>) { return v[0].save() }`,
         relationships
           .filter(({ source }) => source === 'namedMethod')
           .map(({ rel }) => rel.targetId),
-      ).toEqual(['Method:probe.ts:Methods.make#0']);
-      const users = ['concreteNumeric', 'longOK', 'quotedValid', 'tagOK'];
+      ).toEqual(['Method:probe.ts:Methods.make#0', 'Method:probe.ts:User.save#0']);
+      const users = ['concreteNumeric', 'longOK', 'namedMethod', 'quotedValid', 'tagOK'];
       if (!noImplicitAny)
         users.push(
           'prefixWrong',

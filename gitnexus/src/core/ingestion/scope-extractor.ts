@@ -863,6 +863,7 @@ function buildDefFromDeclarationMatch(
   const isExported = parseBooleanCapture(match['@declaration.is-exported']);
   const isDefaultExport = parseBooleanCapture(match['@declaration.is-default-export']);
   const namedExports = parseJsonStringArrayCapture(match['@declaration.named-exports']);
+  const independentExport = match['@declaration.independent-export']?.text;
   const typeOnlyExports = parseJsonStringArrayCapture(match['@declaration.type-only-exports']);
   const graphPosition = match['@declaration.graph-position']?.range;
   const literalMemberName = match['@declaration.literal-member-name']?.text;
@@ -911,6 +912,7 @@ function buildDefFromDeclarationMatch(
     ...(isExported !== undefined ? { isExported } : {}),
     ...(isDefaultExport === true ? { isDefaultExport: true } : {}),
     ...(namedExports !== undefined ? { namedExports } : {}),
+    ...(independentExport !== undefined ? { independentExport } : {}),
     ...(typeOnlyExports !== undefined ? { typeOnlyExports } : {}),
   };
 }
@@ -2670,6 +2672,7 @@ const KNOWN_SUB_TAGS: ReadonlySet<string> = new Set<string>([
   // depending on capture key order.
   '@declaration.is-default-export',
   '@declaration.named-exports',
+  '@declaration.independent-export',
   '@declaration.type-only-exports',
 ]);
 

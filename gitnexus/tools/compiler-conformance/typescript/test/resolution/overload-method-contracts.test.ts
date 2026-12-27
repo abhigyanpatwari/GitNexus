@@ -2194,3 +2194,26 @@ export function ordinaryBad(){ ordinary("x").save() }
     },
   );
 });
+
+it('checks each void overload without requiring a result from the implementation', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `interface I { f(x: number): void; f(x: string): void }
+class C implements I { f(x: number | string) {} }
+class D implements I { f(x: number | string) { return 1; } }
+class Narrow implements I { f(x: number) {} }
+interface Value { f(x: number): number; f(x: string): number }
+class Missing implements Value { f(x: number | string) {} }`,
+    },
+    [],
+    ({ graph, repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool) compilerReport(repoPath, ['app.ts:4:28 TS2416', 'app.ts:6:33 TS2416']);
+      assert.deepEqual(
+        [...graph.iterRelationshipsByType('METHOD_IMPLEMENTS')]
+          .map(({ sourceId, targetId }) => [sourceId, targetId])
+          .sort(),
+        ['C', 'D'].map((owner) => [`Method:app.ts:${owner}.f#1`, 'Method:app.ts:I.f#1@1:14']),
+      );
+    },
+  );
+});

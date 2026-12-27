@@ -2,7 +2,11 @@
 
 import { SupportedLanguages } from 'gitnexus-shared';
 import type { ClassExtractionConfig } from '../../class-types.js';
-import { outerParenthesizedExpression, type SyntaxNode } from '../../utils/ast-helpers.js';
+import {
+  findObjectLiteralBindingName,
+  outerParenthesizedExpression,
+  type SyntaxNode,
+} from '../../utils/ast-helpers.js';
 import type { LanguageProvider } from '../../language-provider.js';
 import { createClassExtractor } from '../generic.js';
 import { positionQualifiedCallableName } from '../../workers/callable-id.js';
@@ -37,10 +41,16 @@ function localBlock(node: SyntaxNode): SyntaxNode | undefined {
   }
 }
 
+function memberOwnerKey(declaration: SyntaxNode): string | undefined {
+  if (declaration.type === 'object') return findObjectLiteralBindingName(declaration)?.text;
+  const name = declaration.childForFieldName('name')?.text;
+  return name && (positionlessClassExtractor.qualifyScopeName!(declaration, name) ?? name);
+}
+
 function needsPosition(node: SyntaxNode): boolean {
   if (node.type === 'class') return true;
   if (!classDeclarations.includes(node.type)) return false;
-  // Only block-local declarations can hide an ordinary class of the same name.
+  // A file-level object and a nested class can both publish Owner.method.
   // Keep the public graph IDs of module declarations and unique local classes.
   if (!localBlock(node)) return false;
   const tree = node.tree;
@@ -49,15 +59,14 @@ function needsPosition(node: SyntaxNode): boolean {
   if (!repeated) {
     const first = new Map<string, number>();
     const duplicates = new Set<number>();
-    for (const declaration of tree.rootNode.descendantsOfType(classDeclarations)) {
-      const name = declaration.childForFieldName('name')?.text;
+    for (const declaration of tree.rootNode.descendantsOfType([...classDeclarations, 'object'])) {
+      const name = memberOwnerKey(declaration);
       if (!name) continue;
-      const qualified = positionlessClassExtractor.qualifyScopeName!(declaration, name);
-      const prior = first.get(qualified ?? name);
+      const prior = first.get(name);
       if (prior !== undefined) {
         duplicates.add(prior);
         duplicates.add(declaration.id);
-      } else first.set(qualified ?? name, declaration.id);
+      } else first.set(name, declaration.id);
     }
     repeatedClasses.set(tree, duplicates);
     repeated = duplicates;
@@ -122,7 +131,7 @@ function localTypeName(node: SyntaxNode, name: string): string | undefined {
     // separate declarations of its enclosing namespace.
     if (
       body?.type === 'statement_block' &&
-      body.parent?.type === 'internal_module' &&
+      (body.parent?.type === 'internal_module' || body.parent?.type === 'module') &&
       !namespacePublications(body).implicit
     )
       return positionQualifiedCallableName(name, body.startPosition);

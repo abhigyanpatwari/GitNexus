@@ -3,6 +3,9 @@ import {
   callableCallSiteLines,
   callableTargetIds,
 } from '../../../../../test/helpers/callable-value-flow.js';
+import { emitJsScopeCaptures } from '../../../../../dist/core/ingestion/languages/javascript/captures.js';
+import { emitTsScopeCaptures } from '../../../../../dist/core/ingestion/languages/typescript/captures.js';
+import { compilerReport } from '../../../typescript/compiler-report.mjs';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 import { registerCallableCases } from '../../../support/callable-value-flow.js';
 import { describe, expect, it, runPipelineFromRepo } from '../../../support/fixtures.js';
@@ -29,6 +32,497 @@ describe('callable value flow', () => {
   registerCallableCases(PROVIDER_FLOW_CASES);
 
   for (const file of ['choice.js', 'choice.ts']) {
+    it('maps destructured rest callbacks to their exact argument offsets in ' + file, async () => {
+      const fn = (name: string) => 'Function:' + file + ':' + name;
+      const typed = file.endsWith('.ts');
+      const single = typed ? ': [() => number]' : '';
+      const pair = typed ? ': [() => number, () => number]' : '';
+      const source = `function primary() { return 1 }
+function other() { return 2 }
+function first(...[cb]${single}) { return cb() }
+function pair(...[x, y]${pair}) { return x() + y() }
+function skip(flag${typed ? ': boolean' : ''}, ...[, fn]${pair}) { return fn() }
+function tail(...[, ...fns]${pair}) { return fns.length }
+export function run() {
+  first(primary)
+  pair(primary, other)
+  skip(false, primary, other)
+  tail(primary, other)
+}`;
+      await assertCachedCalls(
+        { [file]: source },
+        [
+          ...['first', 'pair', 'skip', 'tail'].map((name) => fn('run') + ' -> ' + fn(name)),
+          fn('first') + ' -> ' + fn('primary'),
+          fn('pair') + ' -> ' + fn('primary'),
+          fn('pair') + ' -> ' + fn('other'),
+          fn('skip') + ' -> ' + fn('other'),
+        ],
+        ({ repoPath, usedWorkerPool }) => {
+          if (!usedWorkerPool) return;
+          const emit = typed ? emitTsScopeCaptures : emitJsScopeCaptures;
+          const formals = emit(source, file)
+            .filter((match) => match['@callable-flow.formal'])
+            .map(
+              (match) =>
+                match['@callable-flow.binding'].text +
+                ':' +
+                match['@callable-flow.parameter-index'].text,
+            );
+          expect(formals).toEqual(['cb:0', 'x:0', 'y:1', 'flag:0', 'fn:2']);
+          if (!typed) return;
+          // The compiler reports tuple signatures at the four indirect call sites.
+          const { publishedCalls } = compilerReport(repoPath);
+          expect(publishedCalls.map(({ start, target }) => start + ' -> ' + target)).toEqual([
+            '3:49 -> choice.ts#3:25',
+            '4:64 -> choice.ts#4:26',
+            '4:70 -> choice.ts#4:40',
+            '5:79 -> choice.ts#5:55',
+            '8:2 -> choice.ts#3:0',
+            '9:2 -> choice.ts#4:0',
+            '10:2 -> choice.ts#5:0',
+            '11:2 -> choice.ts#6:0',
+          ]);
+        },
+      );
+    });
+
+    it('keeps the incoming parameter until a body initializer executes in ' + file, async () => {
+      const fn = (name: string) => 'Function:' + file + ':' + name;
+      const typed = file.endsWith('.ts');
+      const callback = typed ? ': () => number' : '';
+      const source = `function primary(){ return 1 }
+function other(){ return 2 }
+function stable(cb${callback} = primary) { var cb${callback}; return cb() }
+function dead(cb${callback} = primary) { if (false) { var cb = other } return cb() }
+function certain(cb${callback} = primary) { if (true) { var cb = other } return cb() }
+function before(cb${callback} = primary, value = cb()) { var cb = other; return cb() + value }
+function maybe(cb${callback} = primary, flag = false) { if (flag) { var cb = other } return cb() }
+export function run(flag${typed ? ': boolean' : ''}) {
+  stable(primary)
+  dead(primary)
+  certain(primary)
+  before(primary)
+  maybe(primary, flag)
+}`;
+      await assertCachedCalls(
+        { [file]: source },
+        [
+          ...['stable', 'dead', 'certain', 'before', 'maybe'].map(
+            (name) => fn('run') + ' -> ' + fn(name),
+          ),
+          fn('stable') + ' -> ' + fn('primary'),
+          fn('dead') + ' -> ' + fn('primary'),
+          fn('certain') + ' -> ' + fn('other'),
+          fn('before') + ' -> ' + fn('primary'),
+          fn('before') + ' -> ' + fn('other'),
+        ],
+        ({ repoPath, usedWorkerPool }) => {
+          if (!typed || !usedWorkerPool) return;
+          const { publishedCalls } = compilerReport(repoPath);
+          expect(publishedCalls.map(({ start, target }) => start + ' -> ' + target)).toEqual([
+            '9:2 -> choice.ts#3:0',
+            '10:2 -> choice.ts#4:0',
+            '11:2 -> choice.ts#5:0',
+            '12:2 -> choice.ts#6:0',
+            '13:2 -> choice.ts#7:0',
+          ]);
+        },
+      );
+    });
+
+    it('keeps pattern keys and fields out of positional callable bindings in ' + file, async () => {
+      const fn = (name: string) => 'Function:' + file + ':' + name;
+      const typed = file.endsWith('.ts');
+      const opaque = typed ? ': any' : '';
+      const callback = typed ? ': () => number' : '';
+      const source = `function selected() { return 1 }
+function target() { return 2 }
+function donor() { return 3 }
+function project({ [selected()]: x }${opaque}, cb${callback}) { return cb() + x }
+function shadow({ [selected()]: x }${opaque}) {
+  function selected() { return 4 }
+  return x;
+}
+function defaulted(cb${callback} = target) { return cb() }
+function named({ cb }${opaque}) { return cb?.() }
+function run({ key: h }${opaque} = {}, next${callback}) { return next() }
+donor.cb = undefined;
+export function invoke() { return project(donor, target) }
+export function pass() { return defaulted(donor) }
+export function member() { return named(donor) }
+export function alias() { return run(donor, target) }
+function rest(...values${opaque}) { return values.length }
+export function spread() { return rest(donor) }`;
+      await assertCachedCalls(
+        { [file]: source },
+        [
+          fn('project') + ' -> ' + fn('selected'),
+          fn('project') + ' -> ' + fn('target'),
+          fn('shadow') + ' -> ' + fn('selected'),
+          fn('defaulted') + ' -> ' + fn('donor'),
+          fn('run') + ' -> ' + fn('target'),
+          fn('invoke') + ' -> ' + fn('project'),
+          fn('pass') + ' -> ' + fn('defaulted'),
+          fn('member') + ' -> ' + fn('named'),
+          fn('alias') + ' -> ' + fn('run'),
+          fn('spread') + ' -> ' + fn('rest'),
+        ],
+        ({ repoPath, usedWorkerPool }) => {
+          if (!usedWorkerPool) return;
+          const emit = typed ? emitTsScopeCaptures : emitJsScopeCaptures;
+          const formals = emit(source, file)
+            .filter((match) => match['@callable-flow.formal'])
+            .map((match) => {
+              const owner = match['@callable-flow.owner'].text;
+              const index = match['@callable-flow.parameter-index'].text;
+              const { text, range } = match['@callable-flow.binding'];
+              return `${owner}[${index}] ${text}@${range.startLine}:${range.startCol}`;
+            });
+          expect(formals).toEqual([
+            'project[1] cb@4:' + (typed ? 43 : 38),
+            'defaulted[0] cb@9:19',
+            'run[1] next@11:' + (typed ? 35 : 30),
+          ]);
+          if (!typed) return;
+          const { publishedCalls } = compilerReport(repoPath);
+          expect(publishedCalls.map(({ start, target }) => start + ' -> ' + target)).toEqual([
+            '4:20 -> choice.ts#1:0',
+            '5:19 -> choice.ts#1:0',
+            '13:34 -> choice.ts#4:0',
+            '14:32 -> choice.ts#9:0',
+            '15:34 -> choice.ts#10:0',
+            '16:33 -> choice.ts#11:0',
+            '18:34 -> choice.ts#17:0',
+          ]);
+        },
+      );
+    });
+
+    it('keeps the parameter environment outside body declarations in ' + file, async () => {
+      const fn = (name: string) => 'Function:' + file + ':' + name;
+      const typed = file.endsWith('.ts');
+      const callback = typed ? ': () => number' : '';
+      const source = `function primary(){ return 1 }
+function other(){ return 2 }
+const empty = null;
+function run(cb${callback}) { return cb() }
+function param(value = (empty ?? other)()) {
+  function empty(){ return 1 }
+  return value;
+}
+function nested(value = run(empty ?? other)) {
+  const empty = primary;
+  return value;
+}
+function body(value = other()) {
+  function other() { return 3 }
+  return other() + value;
+}
+function pattern({ value = (empty ?? other)() } = {}) {
+  function empty() { return 4 }
+  return value;
+}
+function shadow(other${typed ? ': any' : ''}, value = (empty ?? other)()) {
+  function empty() { return 5 }
+  return value;
+}
+function variable(value = other()) {
+  var other = primary;
+  return other() + value;
+}
+function loop(value = (empty ?? other)()) {
+  for (var empty of [1]) { if (empty) return value; }
+  return value;
+}
+function redeclare(cb${callback} = primary, value = cb()) {
+  var cb = other;
+  return cb() + value;
+}
+function conditional(value = (empty ?? other)()) {
+  if (value) { function empty() { return 1 } }
+  return value;
+}`;
+      await assertCachedCalls(
+        { [file]: source },
+        [
+          ...[
+            'param',
+            'run',
+            'body',
+            'pattern',
+            'variable',
+            'loop',
+            'redeclare',
+            'conditional',
+          ].map((caller) => fn(caller) + ' -> ' + fn('other')),
+          fn('body') + ' -> ' + fn('body.other@13:2'),
+          fn('nested') + ' -> ' + fn('run'),
+          fn('variable') + ' -> ' + fn('primary'),
+        ],
+        ({ repoPath, usedWorkerPool }) => {
+          if (!typed || !usedWorkerPool) return;
+          const { publishedCalls } = compilerReport(repoPath);
+          expect(publishedCalls.map(({ start, target }) => start + ' -> ' + target)).toEqual([
+            '5:23 -> choice.ts#2:0',
+            '9:24 -> choice.ts#4:0',
+            '13:22 -> choice.ts#2:0',
+            '15:9 -> choice.ts#14:2',
+            '17:27 -> choice.ts#2:0',
+            '25:26 -> choice.ts#2:0',
+            '27:9 -> choice.ts#1:0',
+            '29:22 -> choice.ts#2:0',
+            '37:29 -> choice.ts#2:0',
+          ]);
+        },
+      );
+    });
+
+    it('retains the selected grouped callee, binding and argument sites in ' + file, async () => {
+      const fn = (name: string) => 'Function:' + file + ':' + name;
+      const typed = file.endsWith('.ts');
+      const source = `function primary() { return 1 }
+function other() { return 2 }
+const active = true;
+const empty = null;
+const fixed = () => 3;
+function run(cb${typed ? ': () => number' : ''}) { return cb() }
+export function call() { return (primary ?? other)() }
+export function fallback() { return (empty ?? other)() }
+export function optional() { return (primary ?? other)?.() }
+export function choose() { return (active ? primary : other)() }
+export function grouped() { return ((fixed || other))() }
+export function alias() { const first = primary; return (first ?? other)() }
+export function passing() { return (run ?? other)(primary) }
+export function shadow(primary${typed ? ': any' : ''}) { return (primary ?? other)() }
+export function unknown(active${typed ? ': any' : ''}, primary${typed ? ': any' : ''}) { return (active ? primary : other)() }
+export function mismatch() { return (primary ?? other)(45) }`;
+      await assertCachedCalls(
+        { [file]: source },
+        [
+          fn('call') + ' -> ' + fn('primary'),
+          fn('fallback') + ' -> ' + fn('other'),
+          fn('optional') + ' -> ' + fn('primary'),
+          fn('choose') + ' -> ' + fn('primary'),
+          fn('grouped') + ' -> ' + fn('fixed'),
+          fn('alias') + ' -> ' + fn('primary'),
+          fn('passing') + ' -> ' + fn('run'),
+          fn('run') + ' -> ' + fn('primary'),
+          ...(typed ? [] : [fn('mismatch') + ' -> ' + fn('primary')]),
+        ],
+        ({ repoPath, usedWorkerPool }) => {
+          if (!usedWorkerPool) return;
+          const emit = typed ? emitTsScopeCaptures : emitJsScopeCaptures;
+          const names = emit(source, file)
+            .filter((match) => match['@reference.call.free']?.text.startsWith('('))
+            .map((match) => {
+              const { text, range } = match['@reference.name'];
+              return `${text}@${range.startLine}:${range.startCol}-${range.endCol}`;
+            });
+          expect(names).toEqual([
+            'primary@7:33-40',
+            'other@8:46-51',
+            'primary@9:37-44',
+            'primary@10:44-51',
+            'fixed@11:37-42',
+            'first@12:57-62',
+            'run@13:36-39',
+            'primary@16:37-44',
+          ]);
+          if (!typed) return;
+          const { publishedCalls } = compilerReport(repoPath, ['choice.ts:16:55 TS2554']);
+          expect(publishedCalls.map(({ start, target }) => start + ' -> ' + target)).toEqual([
+            '7:32 -> choice.ts#1:0',
+            '8:36 -> choice.ts#2:0',
+            '9:36 -> choice.ts#1:0',
+            '10:34 -> choice.ts#1:0',
+            '11:35 -> choice.ts#5:14',
+            '12:56 -> choice.ts#1:0',
+            '13:35 -> choice.ts#6:0',
+            '16:36 -> choice.ts#1:0',
+          ]);
+        },
+      );
+    });
+
+    it(
+      'selects stable lexical callables without crossing the temporal dead zone in ' + file,
+      async () => {
+        const fn = (name: string) => 'Function:' + file + ':' + name;
+        const type = file.endsWith('.ts') ? ': () => number' : '';
+        await assertCachedCalls(
+          {
+            [file]: `function primary() { return 1 }
+function other() { return 2 }
+const fixed = () => 3;
+const active = true;
+function run(cb${type}) { return cb() }
+function blocked(cb${type}) { return cb() }
+export function call() { const f = primary ?? other; return f() }
+export function or() { const f = fixed || other; return f() }
+export function alias() {
+  const first = primary;
+  { const primary = null; const f = first ?? other; return f() }
+}
+export function saved() { const f = active ? primary : other; return f() }
+export function assign() { let f; f = primary ?? other; return f() }
+export function pass() { return run(primary ?? other) }
+export function forward() {
+  const f = later ?? other;
+  return f();
+  function later() { return 4 }
+}
+export function early() {
+  const result = blocked(fixed ?? other);
+  const fixed = primary;
+  return result
+}`,
+          },
+          [
+            fn('call') + ' -> ' + fn('primary'),
+            fn('or') + ' -> ' + fn('fixed'),
+            fn('alias') + ' -> ' + fn('primary'),
+            fn('saved') + ' -> ' + fn('primary'),
+            fn('assign') + ' -> ' + fn('primary'),
+            fn('pass') + ' -> ' + fn('run'),
+            fn('run') + ' -> ' + fn('primary'),
+            fn('forward') + ' -> ' + fn('forward.later@18:2'),
+            fn('early') + ' -> ' + fn('blocked'),
+          ],
+          ({ repoPath, usedWorkerPool }) => {
+            if (!usedWorkerPool || !type) return;
+            const { publishedCalls } = compilerReport(repoPath, [
+              'choice.ts:22:25 TS2448',
+              'choice.ts:22:25 TS2454',
+            ]);
+            expect(publishedCalls.map(({ start, target }) => start + ' -> ' + target)).toEqual([
+              '7:60 -> choice.ts#1:0',
+              '8:56 -> choice.ts#3:14',
+              '11:59 -> choice.ts#1:0',
+              '13:69 -> choice.ts#1:0',
+              '14:63 -> choice.ts#1:0',
+              '15:32 -> choice.ts#5:0',
+              '18:9 -> choice.ts#19:2',
+              '22:17 -> choice.ts#6:0',
+            ]);
+          },
+        );
+      },
+    );
+
+    it('distinguishes stable selectors from shadowed or mutable names in ' + file, async () => {
+      const fn = (name: string) => 'Function:' + file + ':' + name;
+      const type = file.endsWith('.ts') ? ': any' : '';
+      await assertCachedCalls(
+        {
+          [file]: `function primary() { return 1 }
+function other() { return 2 }
+const active = true;
+export function choose(active${type}) { const f = active ? primary : other; return f() }
+export function shadow() { const active = false; const f = active ? primary : other; return f() }
+export function chain() { const f = (active && primary) || other; return f() }
+export function known(value${type}) { const f = value || primary || other; return f() }
+export function possible(value${type}) { const f = (value && primary) || other; return f() }
+export function mutable(value${type}) {
+  let active = true;
+  active = value;
+  const f = active ? primary : other;
+  return f()
+}`,
+        },
+        [
+          fn('choose') + ' -> ' + fn('primary'),
+          fn('choose') + ' -> ' + fn('other'),
+          fn('chain') + ' -> ' + fn('primary'),
+          fn('known') + ' -> ' + fn('primary'),
+          fn('possible') + ' -> ' + fn('primary'),
+          fn('possible') + ' -> ' + fn('other'),
+          fn('mutable') + ' -> ' + fn('primary'),
+          fn('mutable') + ' -> ' + fn('other'),
+          fn('shadow') + ' -> ' + fn('other'),
+        ],
+      );
+    });
+
+    it('omits unreachable nullish fallbacks and keeps evaluated operands in ' + file, async () => {
+      const fn = (name: string) => 'Function:' + file + ':' + name;
+      const arg = file.endsWith('.ts') ? ': any' : '';
+      const annotation = arg ? ': unknown' : '';
+      await assertCachedCalls(
+        {
+          [file]: `function fallback() {}
+function read() { return 1; }
+class Box {}
+export function computed(x${arg}, y${arg}) {
+  const compared${annotation} = (read() === x) ?? fallback;
+  const arithmetic${annotation} = (x + y) ?? fallback;
+  const unary${annotation} = (~x) ?? fallback;
+  const updated${annotation} = x++ ?? fallback;
+  const template${annotation} = \`key \${x}\` ?? fallback;
+  const constructed${annotation} = new Box() ?? fallback;
+  if (typeof compared === 'function') compared();
+  if (typeof arithmetic === 'function') arithmetic();
+  if (typeof unary === 'function') unary();
+  if (typeof updated === 'function') updated();
+  if (typeof template === 'function') template();
+  if (typeof constructed === 'function') constructed();
+}
+export function possible(x${arg}) {
+  const value = x?.run ?? fallback;
+  value();
+}
+export function logical(x${arg}) {
+  const value = (x && read) ?? fallback;
+  if (typeof value === 'function') value();
+}
+export function falsy(x${arg}) {
+  const value = (x === 0) || fallback;
+  if (typeof value === 'function') value();
+}
+export function nested(x${arg}) {
+  const both${annotation} = (x ? 0 : 1) ?? fallback;
+  const binary${annotation} = (x || 0) ?? fallback;
+  const safe${annotation} = (x ?? (x === 0)) ?? fallback;
+  if (typeof both === 'function') both();
+  if (typeof binary === 'function') binary();
+  if (typeof safe === 'function') safe();
+}
+export function possibleArm(x${arg}) {
+  const value = (x ? null : read) ?? fallback;
+  value();
+}`,
+        },
+        [
+          fn('computed') + ' -> ' + fn('read'),
+          fn('computed') + ' -> Class:' + file + ':Box',
+          fn('possible') + ' -> ' + fn('fallback'),
+          fn('logical') + ' -> ' + fn('read'),
+          fn('logical') + ' -> ' + fn('fallback'),
+          fn('possibleArm') + ' -> ' + fn('read'),
+          fn('possibleArm') + ' -> ' + fn('fallback'),
+          fn('falsy') + ' -> ' + fn('fallback'),
+        ],
+        ({ repoPath, usedWorkerPool }) => {
+          if (!usedWorkerPool || !arg) return;
+          const { publishedCalls } = compilerReport(repoPath, [
+            'choice.ts:5:29 TS2869',
+            'choice.ts:6:31 TS2869',
+            'choice.ts:7:26 TS2869',
+            'choice.ts:8:27 TS2869',
+            'choice.ts:9:28 TS2869',
+            'choice.ts:31:25 TS2869',
+            'choice.ts:33:25 TS2869',
+          ]);
+          expect(publishedCalls.map(({ start, target }) => start + ' -> ' + target)).toEqual([
+            '5:29 -> choice.ts#2:0',
+            '10:31 -> choice.ts#3:0',
+            '28:35 -> choice.ts#1:0',
+            '40:2 -> choice.ts#1:0',
+          ]);
+        },
+      );
+    });
+
     it(
       'preserves only reachable callbacks after literal choices and later writes in ' + file,
       async () => {
@@ -106,6 +600,25 @@ export function evaluate() { const f = void left() ?? right; f(); }`,
       },
     );
   }
+
+  it('does not treat a written or dynamically replaceable function as a stable selector', async () => {
+    const pick = 'const f = test ? left : right; return f()';
+    const variants = [
+      `export function use(flag) { if (flag) test = null; ${pick} }`,
+      `export function use(flag) { if (flag) eval("test = null"); ${pick} }`,
+      `function use(flag) { if (flag) globalThis.test = null; ${pick} }`,
+      `function use(obj) { with (obj) { ${pick} } }`,
+    ];
+    const files: Record<string, string> = {};
+    const expected: string[] = [];
+    for (const [i, variant] of variants.entries()) {
+      const file = 'unstable' + i + '.js';
+      const fn = (name: string) => 'Function:' + file + ':' + name;
+      files[file] = 'function test() {}\nfunction left() {}\nfunction right() {}\n' + variant;
+      expected.push(fn('use') + ' -> ' + fn('left'), fn('use') + ' -> ' + fn('right'));
+    }
+    await assertCachedCalls(files, expected);
+  });
 
   for (const file of ['object.js', 'object.ts']) {
     it('keeps a grouped member store on the lexical receiver in ' + file, async () => {
@@ -344,6 +857,33 @@ function entry() {
   }, 60_000);
 
   for (const file of ['app.js', 'app.ts']) {
+    it(
+      'keeps a same-line alias separate from its enclosing or adjacent callable in ' + file,
+      async () => {
+        const fn = (name: string) => 'Function:' + file + ':' + name;
+        const type = file.endsWith('.ts') ? ': number' : '';
+        await assertCachedCalls(
+          {
+            [file]: `function target() { return 1 }
+export function own() { const own = target; return own() }
+export function copied() { const copied = target; const f = copied; return f() }
+export function left() { const later = target; return later() } function later() { return 2 }
+function before() { return 3 } export function right() { const before = target; return before() }
+export function nested() { const nested = () => 4; return nested() }
+export function recurse(n${type})${type} { return n ? recurse(n - 1) : 0 }`,
+          },
+          [
+            fn('own') + ' -> ' + fn('target'),
+            fn('copied') + ' -> ' + fn('target'),
+            fn('left') + ' -> ' + fn('target'),
+            fn('right') + ' -> ' + fn('target'),
+            fn('nested') + ' -> ' + fn('nested.nested@5:27'),
+            fn('recurse') + ' -> ' + fn('recurse'),
+          ],
+        );
+      },
+    );
+
     it('preserves a copied callback and its argument after 33 writes in ' + file, async () => {
       const targets = Array.from({ length: 33 }, (_, i) => 'fn' + i);
       await assertCachedCalls(

@@ -20,6 +20,8 @@ import {
   ARRAY_METHOD_HOC_BLOCKLIST_SET,
   isComponentHelper,
   isRegistrationHandle,
+  callbackDisplayName,
+  isDetachedCallback,
 } from '../../ts-js-hoc-utils.js';
 import { canonicalTypeScriptName, methodPropertyName, unwrapLiteral } from './identifiers.js';
 import { callableKinds, directReturnValue } from './default-factory.js';
@@ -74,12 +76,14 @@ function callableInitializer(declaration: SyntaxNode): SyntaxNode | undefined {
     )
       return undefined;
   }
-  const callback = value
+  return value
     .childForFieldName('arguments')
     ?.namedChildren.find(
-      (arg) => arg.type === 'arrow_function' || arg.type === 'function_expression',
+      (arg) =>
+        (arg.type === 'arrow_function' || arg.type === 'function_expression') &&
+        !isComponentHelper(arg) &&
+        !isDetachedCallback(arg),
     );
-  return callback && !isComponentHelper(callback) ? callback : undefined;
 }
 
 /** Each unbraced function arm in a legacy script introduces a lexical block. */
@@ -209,7 +213,8 @@ function isUnboundPosition(node: SyntaxNode, value = node): boolean {
   if (parent?.type === 'arguments')
     return (
       parent.parent?.type === 'call_expression' &&
-      (parent.parent.parent?.type === 'expression_statement' ||
+      (isDetachedCallback(node) ||
+        parent.parent.parent?.type === 'expression_statement' ||
         !!immediateArgumentInvocation(node, value))
     );
   if (parent?.type === 'assignment_expression')
@@ -234,12 +239,7 @@ export function unboundCallableName(node: SyntaxNode): string | undefined {
   )
     return anonymousDefaultKeyword(node)?.text;
   if (!grouped && !isUnboundPosition(node)) return undefined;
-  return (
-    node.childForFieldName('name')?.text ??
-    // Display names also ride the identifier-only taint-path codec. Internal
-    // anonymous identity remains positional through the provider identity hook.
-    `fn_${node.startPosition.row}_${node.startPosition.column}`
-  );
+  return callbackDisplayName(node);
 }
 
 export const pairKeyName = (keyNode: SyntaxNode | null | undefined): string | null => {
