@@ -9,13 +9,14 @@ type Qualifier = (node: SyntaxNode, name: string) => string;
 const byTree = new WeakMap<object, ReadonlyMap<number, string>>();
 
 // Only visit namespace declarations. A class, function or lambda body
-// cannot contribute a competing namespace-scope definition.
+// cannot contribute a competing namespace-scope function. Prototypes
+// can be the only declaration a caller sees in a header.
 function namespaceFunctions(root: SyntaxNode) {
   const pending = [root];
   const functions = new Map<string, SyntaxNode[]>();
   for (const container of pending) {
     for (const node of container.namedChildren) {
-      if (node.type === 'function_definition') {
+      if (node.type === 'function_definition' || node.type === 'declaration') {
         const name = findCppFunctionDeclarator(node)?.childForFieldName('declarator');
         if (name?.type !== 'identifier' && name?.type !== 'operator_name') continue;
         const spelling = name.text;
@@ -65,7 +66,9 @@ function namespaceSuffixes(root: SyntaxNode, qualify: Qualifier) {
     if (group.every((node) => node.parent?.id === parent)) continue;
     const entries = group.map((node) => ({
       id: node.id,
-      ns: qualify(node, ''),
+      // The class extractor numbers anonymous blocks separately. For free
+      // functions, each reopening in this file names the same namespace.
+      ns: qualify(node, '').replace(/@anon\d+/g, '@anon1'),
       ...signature(node),
     }));
     const shared = sharedSignatures(entries);
@@ -79,7 +82,7 @@ function namespaceSuffixes(root: SyntaxNode, qualify: Qualifier) {
 /** Keep the ordinary overload ID unless it would merge two different
  * namespaces. The cached result contains no AST nodes. */
 export function cppNamespaceFunctionSuffix(node: SyntaxNode, qualify?: Qualifier) {
-  if (!qualify || node.type !== 'function_definition') return;
+  if (!qualify || (node.type !== 'function_definition' && node.type !== 'declaration')) return;
   const cached = byTree.get(node.tree);
   if (cached) return cached.get(node.id);
   let parent = node.parent;

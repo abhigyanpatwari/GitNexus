@@ -385,21 +385,30 @@ function captureCppQualifiedName(
 ): boolean {
   const callee = nodeMap['@reference.qualified-name'];
   if (callee) {
-    const name = unwrapCppQualifiedNameNode(callee);
+    const terminal = unwrapCppQualifiedNameNode(callee);
+    const name =
+      terminal?.type === 'template_function' ? terminal.childForFieldName('name') : terminal;
     const member = nodeMap['@reference.call.member'];
     if (name?.type !== (member ? 'field_identifier' : 'identifier')) return false;
     nodeMap['@reference.name'] = name;
     grouped['@reference.name'] = nodeToCapture('@reference.name', name);
     // In p->Key::run() the receiver is p. Key qualifies the member.
     if (!member) {
-      const receiver = name.parent?.childForFieldName('scope');
+      const receiver = terminal?.parent?.childForFieldName('scope');
       if (!receiver) return false;
       nodeMap['@reference.receiver'] = receiver;
       grouped['@reference.receiver'] = nodeToCapture('@reference.receiver', receiver);
     }
   }
   const candidate = nodeMap['@declaration.qualified-candidate'];
-  if (!candidate) return true;
+  return !candidate || captureCppQualifiedDeclaration(candidate, nodeMap, grouped);
+}
+
+function captureCppQualifiedDeclaration(
+  candidate: SyntaxNode,
+  nodeMap: Record<string, SyntaxNode>,
+  grouped: Record<string, Capture>,
+): boolean {
   const owner = resolveCppDetachedOwnerName(candidate);
   if (!owner) return false;
   const qualified = findCppOutOfLineQualifiedDeclarator(candidate);
