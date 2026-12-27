@@ -362,6 +362,11 @@ describe('RustWorkspaceExtractor', () => {
     ],
     ['through a module with a non-ASCII name', 'use shared::módulo::Foo;\n', ['Foo']],
     [
+      'between unfinished ones',
+      'use other::{\n    Thing,\n\nuse shared::Foo;\nuse shared::{\n\nfn main() { let a = Foo::Ghost; }\n',
+      ['Foo'],
+    ],
+    [
       'below a wrapped example in a block comment',
       '/* don\'t "copy:\nuse shared::{\n    Ghost,\n};\n*/\nuse shared::Foo;\n',
       ['Foo'],
@@ -384,9 +389,9 @@ describe('RustWorkspaceExtractor', () => {
   it.each([
     [
       'an unfinished use declaration with many comment marks',
-      `use shared::{\n    ${'//x'.repeat(16)}\n    a / b\n`,
+      `use other::{\n    ${'//x'.repeat(16)}\n    a / b\n`,
     ],
-    ['many unfinished use declarations', `/*\n${'use shared::{\n'.repeat(5000)}*/\n`],
+    ['many unfinished use declarations', 'use other::{\n'.repeat(5000)],
   ])('skips %s in under 50 ms', async (_name, unfinished) => {
     await writeCrates(`${unfinished}\nuse shared::Foo;\n`);
 

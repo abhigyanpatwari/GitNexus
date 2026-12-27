@@ -137,12 +137,13 @@ async function scanImports(repoPath: string, knownCrates: Set<string>): Promise<
     //   use crate_name::module::Type;
     //   use crate_name::{Type1, Type2};
     //   use crate_name::module::{Type1, Type2};
-    const useRegex = /^use\s+(\w+)::([^;]+)/gm;
+    // An unfinished declaration ends before the next one, so it can't hide it.
+    const useRegex = /^use\s+(\w+)::((?:[\p{ID_Continue}\t\r :{},*#]|\n(?!use\s))+);/gmu;
     let match;
     while ((match = useRegex.exec(content)) !== null) {
       const crateName = match[1];
       const originalCrateName = normalizedCrates.get(crateName);
-      if (!originalCrateName || content[useRegex.lastIndex] !== ';') continue;
+      if (!originalCrateName) continue;
 
       const importPath = match[2].trim();
 
