@@ -33,7 +33,9 @@ function verifyOverloads(project, report) {
 }
 
 function cppReport(project) {
-  const report = clangReport(project, 'clang++', flags);
+  // Size suffixes are standard in C++23. Keep the other oracles in C++20.
+  const dialect = project.project === 'cpp-template-size-literals' ? ['-std=c++23'] : flags;
+  const report = clangReport(project, 'clang++', dialect);
   return project.project === 'cpp-compiler-disagreement'
     ? verifyOverloads(project, report)
     : report;

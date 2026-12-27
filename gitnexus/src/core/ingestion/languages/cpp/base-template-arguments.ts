@@ -1,0 +1,412 @@
+import type { SymbolDefinition, TypeRef } from 'gitnexus-shared';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import {
+  parameterDelimiters,
+  syntaxOffsets,
+  withoutTypeComments,
+} from '../../utils/type-parameters.js';
+import { combineCppCv, type CppImplicitObject } from './implicit-object.js';
+import {
+  boundIntegerId,
+  canonicalArrayExtent,
+  splitIntegerArgument,
+  valueParameterKind,
+  type CppParameterKind,
+} from './integer-literal.js';
+import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
+import { mayContainCppCv, type CppTemplateFacts } from './template-parameters.js';
+import {
+  matchCppSpecializationTerms,
+  parseCppTypeTerm,
+  specializationPatterns,
+  type CppTypeTerm,
+  type CvFlag,
+} from './template-specialization.js';
+
+// An argument comes from the object declaration, a base specifier, or the
+// qualifier at the call site (no origin). Each has a different lookup scope.
+type Origin = TypeRef | SymbolDefinition | undefined;
+// A compound alias must be expanded where it was declared, in the same
+// interning table as the written template arguments.
+export type ResolveArgument = (
+  name: string,
+  origin: Origin,
+  role?: 'receiver' | 'template',
+) => string | SymbolDefinition | undefined;
+interface Argument {
+  readonly id: string;
+  readonly cv: CppImplicitObject['cv'];
+  readonly reference?: 'lvalue-ref' | 'rvalue-ref';
+  readonly isValue?: true;
+}
+export type ArgumentList = readonly (Argument | undefined)[];
+export type ArgumentShapes = Map<string, { name: string; args: ArgumentList }>;
+type Term = CppTypeTerm | { readonly kind: 'constant'; readonly text: string };
+const VALUE_ARGUMENT = /^(?:[+-]?\d|'|(?:true|false|nullptr)$|sizeof\()/;
+// One lookup can alternate between defaults and aliases in incomplete code.
+const MAX_DECLARATION_EXPANSIONS = 128;
+
+function constantTerm(text: string): Term | undefined {
+  if (!splitIntegerArgument(text)) {
+    const code = Array.from(syntaxOffsets(text), (i) => text[i]).join('');
+    const names = code.match(/[A-Za-z_]\w*/g) ?? [];
+    if (names.some((name) => name !== 'sizeof' && !CPP_FUNDAMENTAL_POINTEE.test(name))) return;
+  }
+  return { kind: 'constant', text };
+}
+
+// A character literal can itself contain a comma. Keep opaque constant
+// expressions such as sizeof("a :: b") intact, but never compare an
+// unsupported expression containing a potentially scope-dependent name.
+function parseList(list: string): readonly Term[] | null {
+  list = withoutTypeComments(list);
+  if (/^<\s*>$/.test(list)) return [];
+  const terms: Term[] = [];
+  let start = 1;
+  for (const end of parameterDelimiters(list, start)) {
+    const text = list.slice(start, end).trim();
+    if (!text) return null;
+    const term = parseCppTypeTerm(text, 'source') ?? constantTerm(text);
+    if (!term) return null;
+    terms.push(term);
+    if (list[end] === '>') return end === list.length - 1 ? terms : null;
+    start = end + 1;
+  }
+  return null;
+}
+
+// Only parsed syntax is reusable. Rebind names at the caller or declaration
+// on every comparison, even when two files use the same spelling.
+const syntaxByPass = new WeakMap<ScopeResolutionIndexes, Map<string, readonly Term[] | null>>();
+
+function parseArguments(list: string, scopes: ScopeResolutionIndexes) {
+  let cache = syntaxByPass.get(scopes);
+  if (!cache) {
+    cache = new Map();
+    syntaxByPass.set(scopes, cache);
+  }
+  let parsed = cache.get(list);
+  if (parsed === undefined) {
+    parsed = parseList(list);
+    cache.set(list, parsed);
+  }
+  return parsed;
+}
+
+function qualify(arg: Argument | undefined, flags: ReadonlySet<CvFlag>): Argument | undefined {
+  if (!arg || arg.reference || !flags.size) return arg;
+  let cv = arg.cv;
+  for (const flag of flags) cv = combineCppCv(cv, flag);
+  return { id: arg.id, cv };
+}
+
+function qualifiedName(term: Extract<CppTypeTerm, { name: string }>) {
+  const prefix = term.qualifier;
+  if (!prefix || prefix === '::') return prefix + term.name;
+  return prefix + '::' + term.name;
+}
+
+// The class-scope pass already reads these facts. Keep only the exceptional
+// declarations whose argument positions differ from the list of bindings.
+const positionalClasses = new WeakMap<ScopeResolutionIndexes, Map<string, CppTemplateFacts>>();
+
+export function registerPositionalClass(
+  scopes: ScopeResolutionIndexes,
+  owner: SymbolDefinition,
+  facts: CppTemplateFacts,
+) {
+  let classes = positionalClasses.get(scopes);
+  if (!classes) {
+    classes = new Map();
+    positionalClasses.set(scopes, classes);
+  }
+  classes.set(owner.nodeId, facts);
+}
+
+function validAliasArguments(owner: SymbolDefinition, args: ArgumentList, info?: CppTemplateFacts) {
+  if ((info?.parameterSlots ?? owner.typeParameters)?.length !== args.length) return false;
+  return args.every((arg, index) => {
+    const kind = info?.parameterKinds?.[index];
+    if (!arg || !kind) return false;
+    return !!arg.isValue === (kind !== 'type');
+  });
+}
+
+/** Compare only explicit template qualifiers. Intern compound arguments for
+ * this one lookup so e.g. D<T> : B<Pair<T, T>> cannot double the size of the
+ * substituted type at every hop. No state is shared between instantiations. */
+export function templateArgumentKeys(
+  scopes: ScopeResolutionIndexes,
+  resolve: ResolveArgument,
+  facts: (owner: SymbolDefinition) => CppTemplateFacts | undefined,
+  shapes?: ArgumentShapes,
+) {
+  let compounds: Map<string, string> | undefined;
+  let expanding: Set<string> | undefined;
+  let aliases: Map<string, Argument | undefined> | undefined;
+  let remaining = MAX_DECLARATION_EXPANSIONS;
+  const positional = positionalClasses.get(scopes);
+
+  function compound(name: string, args: ArgumentList): Argument | undefined {
+    if (args.includes(undefined)) return;
+    compounds ??= new Map();
+    const key = JSON.stringify([name, args]);
+    let id = compounds.get(key);
+    if (!id) {
+      id = '#' + compounds.size;
+      compounds.set(key, id);
+      shapes?.set(id, { name, args });
+    }
+    return { id, cv: 'none' };
+  }
+
+  // [basic.type.qualifier] An array and its elements have the same cv.
+  // Keep it at the top level so "const T" with T=int[4] and "const int[4]"
+  // build the same key, including for multidimensional arrays.
+  function array(element: Argument | undefined, bound?: Argument): Argument | undefined {
+    if (!element || element.reference) return;
+    const parts: Argument[] = [{ id: element.id, cv: 'none' }];
+    if (bound) parts.push({ id: canonicalArrayExtent(bound.id), cv: 'none' });
+    const type = compound('[]', parts);
+    return type && { id: type.id, cv: element.cv };
+  }
+
+  function aliasArgument(def: SymbolDefinition, actual?: ArgumentList): Argument | undefined {
+    if (!def.declaredType) return;
+    // Memoize applications separately. The same declaration may be
+    // instantiated more than once in a single qualified base path.
+    const id = actual ? compound(def.nodeId, actual)?.id : def.nodeId;
+    if (!id) return;
+    if (aliases?.has(id)) return aliases.get(id);
+    if (--remaining < 0) return;
+    aliases ??= new Map();
+    // Keep cycles unresolved and bound recursion through nested declarations.
+    aliases.set(id, undefined);
+    const args = substitute('<' + def.declaredType + '>', def, actual);
+    const result = args?.length === 1 ? args[0] : undefined;
+    aliases.set(id, result);
+    return result;
+  }
+
+  function substitute(
+    list: string | readonly CppTypeTerm[],
+    origin?: Origin,
+    actual?: ArgumentList,
+  ): (Argument | undefined)[] | undefined {
+    const parsed = typeof list === 'string' ? parseArguments(list, scopes) : list;
+    if (!parsed) return;
+    const owner = origin && 'nodeId' in origin ? origin : undefined;
+    const info = owner && (owner.type === 'Typedef' ? facts(owner) : positional?.get(owner.nodeId));
+    const params = info?.parameterSlots ?? owner?.typeParameters;
+    function lookup(name: string): Argument | undefined {
+      if (CPP_FUNDAMENTAL_POINTEE.test(name)) return { id: name, cv: 'none' };
+      if (VALUE_ARGUMENT.test(name)) return { id: name, cv: 'none', isValue: true };
+      const position = params?.findIndex((param) => param.name === name) ?? -1;
+      if (position >= 0) return actual?.[position];
+      const resolved = resolve(name, origin);
+      if (!resolved) return;
+      return typeof resolved === 'string' ? { id: resolved, cv: 'none' } : aliasArgument(resolved);
+    }
+    function key(term: Term): Argument | undefined {
+      switch (term.kind) {
+        case 'constant':
+          return { id: term.text, cv: 'none', isValue: true };
+        case 'named':
+          return qualify(lookup(qualifiedName(term)), term.cv);
+        case 'app': {
+          const template = resolve(qualifiedName(term), origin, 'template');
+          if (!template) return;
+          const owner = typeof template === 'string' ? scopes.defs.get(template) : template;
+          const args = complete(owner, term.args.map(key));
+          if (!args) return;
+          const type =
+            typeof template === 'string' ? compound(template, args) : aliasArgument(template, args);
+          return qualify(type, term.cv);
+        }
+        case 'pointer':
+          return qualify(compound('*', [key(term.pointee)]), term.cv);
+        case 'lvalue-ref':
+        case 'rvalue-ref': {
+          // [dcl.ref] Only an rvalue reference to an rvalue reference stays one.
+          const target = key(term.target);
+          if (!target || target.reference === 'lvalue-ref') return target;
+          return { ...target, reference: term.kind };
+        }
+        case 'array': {
+          const element = key(term.element);
+          if (!term.bound) return array(element);
+          const bound = lookup(term.bound);
+          return bound && array(element, bound);
+        }
+      }
+    }
+    return parsed.map(key);
+  }
+
+  // [temp.arg.nontype] A later default sees the converted parameter.
+  // For <unsigned N, auto M = N>, M deduces unsigned even for A<1>.
+  function bindValue(
+    owner: SymbolDefinition,
+    kind: CppParameterKind | undefined,
+    arg: Argument | undefined,
+    args: ArgumentList,
+  ) {
+    // A null pointer constant retains its identity for pointer,
+    // member-pointer and decltype(nullptr) parameters.
+    if (!arg?.isValue || arg.id === 'nullptr') return arg;
+    if (typeof kind === 'object') {
+      // A typedef or earlier type parameter is bound where the template
+      // was declared. A missing type cannot justify an int conversion.
+      const type = substitute('<' + kind.typeName + '>', owner, args)?.[0];
+      if (!type || !CPP_FUNDAMENTAL_POINTEE.test(type.id)) return;
+      kind = valueParameterKind(type.id);
+      if (typeof kind === 'object') return;
+    }
+    const id = boundIntegerId(arg.id, kind);
+    return id === arg.id ? arg : { ...arg, id };
+  }
+
+  // Expand defaults at every template-id, including nested ones. A default
+  // may refer to an earlier parameter, or lead back to itself in broken code.
+  function fillDefaults(
+    owner: SymbolDefinition,
+    args: (Argument | undefined)[],
+    info?: CppTemplateFacts,
+  ): boolean {
+    const params = info?.parameterSlots ?? owner.typeParameters;
+    if (!params || args.length >= params.length) return true;
+    expanding ??= new Set();
+    if (expanding.has(owner.nodeId) || --remaining < 0) return false;
+    expanding.add(owner.nodeId);
+    for (let i = args.length; i < params.length; i++) {
+      const fallback = params[i].defaultType;
+      const arg = fallback ? substitute('<' + fallback + '>', owner, args)?.[0] : undefined;
+      args.push(bindValue(owner, info?.parameterKinds?.[i], arg, args));
+    }
+    expanding.delete(owner.nodeId);
+    return true;
+  }
+
+  function complete(
+    owner: SymbolDefinition | undefined,
+    args: (Argument | undefined)[],
+  ): ArgumentList | undefined {
+    if (!owner) return args;
+    const special = positional?.get(owner.nodeId);
+    const checkPositions = owner.type === 'Typedef' || special;
+    // Fully supplied class type arguments require neither conversion nor defaults.
+    if (
+      !checkPositions &&
+      args.length >= (owner.typeParameters?.length ?? 0) &&
+      !args.some((arg) => arg?.isValue)
+    )
+      return args;
+    const info = special ?? facts(owner);
+    for (let i = 0; i < args.length; i++)
+      args[i] = bindValue(owner, info?.parameterKinds?.[i], args[i], args);
+    if (!fillDefaults(owner, args, info)) return;
+    if (checkPositions && !validAliasArguments(owner, args, info)) return;
+    return args;
+  }
+
+  return (
+    owner: SymbolDefinition | undefined,
+    list: string | readonly CppTypeTerm[] | undefined,
+    origin?: Origin,
+    actual?: ArgumentList,
+  ): ArgumentList | undefined => {
+    if (!list) return;
+    const args = substitute(list, origin, actual);
+    return args && complete(owner, args);
+  };
+}
+
+// The qualifier and each inherited argument list must use the same
+// interning table. Compound IDs have meaning only within one lookup.
+export interface BoundTemplate {
+  readonly wanted: ArgumentList;
+  readonly argumentsOf: ReturnType<typeof templateArgumentKeys>;
+  readonly shapes: ArgumentShapes;
+}
+
+export function sameTemplateArguments(wanted: ArgumentList, actual?: ArgumentList) {
+  return (
+    actual?.length === wanted.length &&
+    wanted.every((arg, i) => {
+      const other = actual[i];
+      if (!arg || !other) return false;
+      return arg.id === other.id && arg.cv === other.cv && arg.reference === other.reference;
+    })
+  );
+}
+
+// Only a class with visible specializations needs a structural comparison.
+// Keep interned class identities and bound the walk even for an alias that
+// repeatedly doubles its argument (Pair<T, T>).
+function argumentTerms(args: ArgumentList, shapes: ArgumentShapes) {
+  let remaining = MAX_DECLARATION_EXPANSIONS;
+  function term(arg: Argument): CppTypeTerm | undefined {
+    if (--remaining < 0) return;
+    if (arg.reference) {
+      const target = term({ id: arg.id, cv: arg.cv });
+      return target && { kind: arg.reference, target };
+    }
+    const shape = shapes.get(arg.id);
+    const cv = new Set<CvFlag>();
+    if (arg.cv.includes('const')) cv.add('const');
+    if (arg.cv.includes('volatile')) cv.add('volatile');
+    if (!shape) return { kind: 'named', name: arg.id, qualifier: '', cv };
+    const first = shape.args[0];
+    if (first && shape.name === '[]') {
+      const element = term({ id: first.id, cv: arg.cv });
+      return element && { kind: 'array', element, bound: shape.args[1]?.id ?? null };
+    }
+    if (first && shape.name === '*') {
+      const pointee = term(first);
+      return pointee && { kind: 'pointer', pointee, cv };
+    }
+    const nested = list(shape.args);
+    return nested && { kind: 'app', name: shape.name, qualifier: '', args: nested, cv };
+  }
+  function list(items: ArgumentList): CppTypeTerm[] | undefined {
+    const terms: CppTypeTerm[] = [];
+    for (const item of items) {
+      const value = item && term(item);
+      if (!value) return;
+      terms.push(value);
+    }
+    return terms;
+  }
+  return list(args);
+}
+
+export function specializedBase(
+  primary: SymbolDefinition,
+  candidates: readonly SymbolDefinition[],
+  { wanted, argumentsOf, shapes }: BoundTemplate,
+  facts: (owner: SymbolDefinition) => CppTemplateFacts | undefined,
+) {
+  const terms = argumentTerms(wanted, shapes);
+  if (!terms) return;
+  let incomplete = false;
+  const match = matchCppSpecializationTerms(candidates, terms, (def, paramNames) => {
+    const args = def.templateArguments;
+    // Plain explicit specializations need no extra declaration lookup.
+    const info = paramNames || args?.some(mayContainCppCv) ? facts(def) : undefined;
+    // A pattern variable keeps its kind when an alias substitutes it.
+    const params = def.typeParameters?.map(({ name }, i): Argument => {
+      const kind = info?.parameterKinds?.[i];
+      return { id: name, cv: 'none', isValue: kind && kind !== 'type' ? true : undefined };
+    });
+    const list =
+      info?.specializationArguments ?? (args && specializationPatterns(args, paramNames));
+    const bound = argumentsOf(primary, list, def, params);
+    const patterns = bound && argumentTerms(bound, shapes);
+    if (!patterns) incomplete = true;
+    return patterns;
+  });
+  // The matcher returns an exact specialization before visiting partials.
+  // Only an unparsed pattern in a tier we actually searched can block it.
+  if (incomplete || match === 'ambiguous') return;
+  return match[0] ?? primary;
+}
