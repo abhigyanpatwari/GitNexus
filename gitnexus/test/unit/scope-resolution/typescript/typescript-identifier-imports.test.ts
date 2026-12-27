@@ -77,6 +77,37 @@ describe('ECMAScript identifier spellings at module boundaries', () => {
     expect(exports.get('start')).toMatchObject({ type: 'Function', namedExports: ['start'] });
   });
 
+  it('forwards an imported identifier published by a default expression', () => {
+    const parsed = parse(
+      "import { total as price, tax } from './pricing'; export { price as cost }; export default (price);",
+    );
+    expect(parsed.parsedImports.filter((entry) => entry.exportsOnly)).toMatchObject([
+      { kind: 'reexport', localName: 'cost', importedName: 'total', targetRaw: './pricing' },
+      { kind: 'reexport', localName: 'default', importedName: 'total', targetRaw: './pricing' },
+    ]);
+  });
+
+  it.each([
+    ['price', { kind: 'reexport', importedName: 'default' }],
+    ['* as price', { kind: 'namespace' }],
+    ['type price', { kind: 'reexport', importedName: 'default', typeOnly: true }],
+  ])('preserves the import kind for %s published as default', (binding, expected) => {
+    const parsed = parse('import ' + binding + " from './pricing'; export default price;");
+    expect(parsed.parsedImports.filter((entry) => entry.exportsOnly)).toMatchObject([
+      { ...expected, localName: 'default', targetRaw: './pricing' },
+    ]);
+  });
+
+  it.each([
+    'export default price()',
+    'export default { price }',
+    'export = price',
+    'export default price; export default other',
+  ])('does not forward an imported binding for %s', (statement) => {
+    const parsed = parse("import { price } from './pricing'; " + statement + ';');
+    expect(parsed.parsedImports.filter((entry) => entry.exportsOnly)).toEqual([]);
+  });
+
   it('forwards imported bindings with the original module and per-specifier erasure', () => {
     const parsed = parse(`
       import './init';
