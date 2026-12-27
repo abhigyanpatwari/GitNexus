@@ -14,7 +14,7 @@ import {
   type CppParameterKind,
 } from './integer-literal.js';
 import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
-import type { CppTemplateFacts } from './template-parameters.js';
+import { mayContainCppCv, type CppTemplateFacts } from './template-parameters.js';
 import {
   matchCppSpecializationTerms,
   parseCppTypeTerm,
@@ -26,7 +26,6 @@ import {
 // An argument comes from the object declaration, a base specifier, or the
 // qualifier at the call site (no origin). Each has a different lookup scope.
 type Origin = TypeRef | SymbolDefinition | undefined;
-type ParameterKindOf = (owner: SymbolDefinition, index: number) => CppParameterKind | undefined;
 // A compound alias must be expanded where it was declared, in the same
 // interning table as the written template arguments.
 export type ResolveArgument = (
@@ -385,20 +384,22 @@ export function specializedBase(
   primary: SymbolDefinition,
   candidates: readonly SymbolDefinition[],
   { wanted, argumentsOf, shapes }: BoundTemplate,
-  parameterKind: ParameterKindOf,
+  facts: (owner: SymbolDefinition) => CppTemplateFacts | undefined,
 ) {
   const terms = argumentTerms(wanted, shapes);
   if (!terms) return;
   let incomplete = false;
   const match = matchCppSpecializationTerms(candidates, terms, (def, paramNames) => {
+    const args = def.templateArguments;
+    // Plain explicit specializations need no extra declaration lookup.
+    const info = paramNames || args?.some(mayContainCppCv) ? facts(def) : undefined;
     // A pattern variable keeps its kind when an alias substitutes it.
     const params = def.typeParameters?.map(({ name }, i): Argument => {
-      const kind = parameterKind(def, i);
+      const kind = info?.parameterKinds?.[i];
       return { id: name, cv: 'none', isValue: kind && kind !== 'type' ? true : undefined };
     });
-    // Declaration arguments can have whitespace removed (constT*).
-    // Parse them with the specialization's own parameter names.
-    const list = def.templateArguments && specializationPatterns(def.templateArguments, paramNames);
+    const list =
+      info?.specializationArguments ?? (args && specializationPatterns(args, paramNames));
     const bound = argumentsOf(primary, list, def, params);
     const patterns = bound && argumentTerms(bound, shapes);
     if (!patterns) incomplete = true;

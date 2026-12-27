@@ -26,6 +26,7 @@ import { conditionalFriends } from './friend-conditions.js';
 import {
   cppParameterSlots,
   cppTemplateParameterName,
+  mayContainCppCv,
   type CppParameterSlot,
   type CppTemplateFacts,
 } from './template-parameters.js';
@@ -564,10 +565,6 @@ export function cppTemplateFacts(owner: SymbolDefinition): CppTemplateFacts | un
   return at ? cppTypeNameAt(owner.filePath, at) : undefined;
 }
 
-export function cppTemplateParameterKind(owner: SymbolDefinition, i: number) {
-  return cppTemplateFacts(owner)?.parameterKinds?.[i];
-}
-
 // Bind a using-declaration in its own specialization. A receiver can
 // inherit Adapter<int>, which in turn introduces Source<T>::read.
 function introducedArguments(
@@ -637,7 +634,7 @@ export function cppMatchesClassTemplate(
     target,
     candidates,
     { wanted, argumentsOf, shapes },
-    cppTemplateParameterKind,
+    cppTemplateFacts,
   );
   return selected && { ...path, selected };
 }
@@ -932,7 +929,11 @@ export function captureCppMemberLookupFacts(root: SyntaxNode, filePath: string):
     const name = node.childForFieldName('name')?.text;
     if (name?.includes('<')) {
       const parameterKinds = templateParameterFacts(node.parent, '')?.parameterKinds;
-      return record(node, qualifiedTypeName(name), { specialization: true, parameterKinds });
+      return record(node, qualifiedTypeName(name), {
+        specialization: true,
+        parameterKinds,
+        ...(mayContainCppCv(name) && { specializationArguments: templateArgumentsOf(name) }),
+      });
     }
     if (!body) return;
     const facts = templateParameterFacts(node.parent, childName);
@@ -1106,6 +1107,8 @@ export function applyCppMemberLookupSideChannel(
         Number.isSafeInteger(name.startCol) &&
         name.startCol >= 0 &&
         (name.specialization === undefined || name.specialization === true) &&
+        (name.specializationArguments === undefined ||
+          (name.specialization && typeof name.specializationArguments === 'string')) &&
         validAliasArity(name),
     );
   if (

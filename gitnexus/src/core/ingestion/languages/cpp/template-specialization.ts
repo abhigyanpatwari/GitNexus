@@ -928,7 +928,8 @@ export function matchCppTemplateSpecializations(
 
   const parsedWanted: CppTypeTerm[] = [];
   for (const raw of specializationArguments(wantedArgs, kinds)) {
-    const parsed = parseCppTypeTerm(raw);
+    // Alias binding needs the written token: `constInt` may itself be an alias.
+    const parsed = parseCppTypeTerm(raw, bind ? 'source' : undefined);
     if (parsed === null) return [];
     if (termReferencesInScopeTypeParameter(parsed, context.scopeId, context.scopes)) {
       // Dependent instantiation inside an enclosing template body (`S<T*>`):

@@ -1,7 +1,10 @@
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { integerLiteralValue, splitIntegerArgument } from './integer-literal.js';
 
-type Macros = Map<string, SyntaxNode | null>;
+// null is an explicit #undef. An unknown definition can come from the build.
+type Macro = SyntaxNode | null | undefined;
+type Macros = Map<string, Macro>;
+type MacroStacks = Map<string, Macro[]>;
 
 function literal(text?: string) {
   if (text === 'false') return false;
@@ -29,9 +32,30 @@ function active(branch: SyntaxNode, macros: Macros) {
   return literal(macro?.childForFieldName('value')?.text.split('//', 1)[0].trim());
 }
 
-function updateMacro(node: SyntaxNode, macros: Macros) {
+function macroPragma(node: SyntaxNode, macros: Macros, saved: MacroStacks) {
+  const argument = node.childForFieldName('argument')?.text.trim();
+  const match = argument && /^(push|pop)_macro\s*\(\s*"([^"]+)"\s*\)/.exec(argument);
+  if (!match) return;
+  const [, action, name] = match;
+  if (node.parent?.type !== 'translation_unit') {
+    saved.delete(name);
+    if (action === 'pop') macros.delete(name);
+  } else if (action === 'pop') {
+    macros.set(name, saved.get(name)?.pop());
+  } else {
+    const stack = saved.get(name) ?? [];
+    stack.push(macros.get(name));
+    saved.set(name, stack);
+  }
+}
+
+function updateMacro(node: SyntaxNode, macros: Macros, saved: MacroStacks) {
   const undef = node.type === 'preproc_call';
-  if (undef && !/^#\s*undef$/.test(node.childForFieldName('directive')?.text ?? '')) return;
+  if (undef) {
+    const directive = node.childForFieldName('directive')?.text ?? '';
+    if (/^#\s*pragma$/.test(directive)) return macroPragma(node, macros, saved);
+    if (!/^#\s*undef$/.test(directive)) return;
+  }
   // The grammar keeps a trailing line comment inside a preproc_arg.
   const name = undef
     ? node.childForFieldName('argument')?.text.split('//', 1)[0].trim()
@@ -46,6 +70,7 @@ function updateMacro(node: SyntaxNode, macros: Macros) {
 // Without build flags an unknown branch remains possible.
 function knownConditions(root: SyntaxNode) {
   const macros: Macros = new Map();
+  const saved: MacroStacks = new Map();
   const conditions = new Map<number, boolean>();
   for (const node of root.descendantsOfType([
     'preproc_def',
@@ -59,11 +84,12 @@ function knownConditions(root: SyntaxNode) {
   ])) {
     if (node.type === 'preproc_include') {
       macros.clear();
+      saved.clear();
     } else if (node.type.startsWith('preproc_if') || node.type.startsWith('preproc_elif')) {
       const enabled = active(node, macros);
       if (enabled !== undefined) conditions.set(node.id, enabled);
     } else {
-      updateMacro(node, macros);
+      updateMacro(node, macros, saved);
     }
   }
   return conditions;

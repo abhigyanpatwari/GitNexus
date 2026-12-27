@@ -337,6 +337,10 @@ describe('C++ member-lookup capture side-channel', () => {
       'using Selected = U;',
       'template<api::Size, class T, class U = T>',
       'struct Positional {};',
+      'template<>',
+      'struct Primary<constInt> {};',
+      'template<>',
+      'struct Primary<const Int> {};',
     ].join('\n');
     const parsed = extractParsedFile(cppProvider, source, file);
     if (!parsed) throw new Error('Missing C++ captures');
@@ -403,6 +407,9 @@ describe('C++ member-lookup capture side-channel', () => {
       });
     }
     expect(cppTypeNameAt(file, at(28))).toMatchObject({ name: 'api.Box', specialization: true });
+    expect(cppTypeNameAt(file, at(24))?.specializationArguments).toBeUndefined();
+    expect(cppTypeNameAt(file, at(42))?.specializationArguments).toBe('<constInt>');
+    expect(cppTypeNameAt(file, at(44))?.specializationArguments).toBe('<const Int>');
     expect(cppTypeNameAt(file, at(30))?.parameterKinds).toEqual(['type']);
     expect(cppTypeNameAt(file, at(30))?.templateArity).toBeUndefined();
     expect(cppTypeNameAt(file, at(32))?.parameterKinds).toEqual(['unsigned']);
@@ -436,6 +443,8 @@ describe('C++ member-lookup capture side-channel', () => {
     [null],
     [{ name: 'X', startLine: 0, startCol: 0 }],
     [{ name: 'X', startLine: 1, startCol: 0, specialization: 'true' }],
+    [{ name: 'X', startLine: 1, startCol: 0, specialization: true, specializationArguments: 2 }],
+    [{ name: 'X', startLine: 1, startCol: 0, specializationArguments: '<constInt>' }],
     [{ name: 'X', startLine: 1, startCol: -1 }],
     [{ name: 'X', startLine: 1, startCol: 0, templateArity: '1' }],
     [{ name: 'X', startLine: 1, startCol: 0, requiredTemplateArity: 0 }],

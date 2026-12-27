@@ -33,6 +33,13 @@ export interface CppParameterSlot {
 export interface CppTemplateFacts {
   readonly parameterKinds?: readonly CppParameterKind[];
   readonly parameterSlots?: readonly CppParameterSlot[];
+  /** Preserve `const Int` versus `constInt` when the shared argument list loses spaces. */
+  readonly specializationArguments?: string;
+}
+
+// Whitespace removal can turn a qualifier and a name into one identifier.
+export function mayContainCppCv(text: string) {
+  return text.includes('const') || text.includes('volatile');
 }
 
 // The shared name list already covers simple declarators. Keep an ordered

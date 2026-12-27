@@ -1665,6 +1665,7 @@ describe('C++ type-alias qualified calls', () => {
       #endif
         void run() {}
       };
+      #pragma push_macro("FLAG")
       # undef FLAG // disabled
       class Next {
       #ifdef FLAG
@@ -1678,6 +1679,17 @@ describe('C++ type-alias qualified calls', () => {
       struct Defined { void present(Host h) { h.run(); } };
       struct Stale { void stale(Next n) { n.run(); } };
       struct Current { void current(Next n) { n.run(); } };
+      #pragma pop_macro("FLAG")
+      class Restored {
+      #ifdef FLAG
+        friend class Saved;
+      #else
+        friend class Wrong;
+      #endif
+        void run() {}
+      };
+      struct Saved { void saved(Restored r) { r.run(); } };
+      struct Wrong { void wrongBranch(Restored r) { r.run(); } };
     `,
   });
 
@@ -1710,6 +1722,8 @@ describe('C++ type-alias qualified calls', () => {
     ['present', macroFriends, ['Method:main.cpp:Host.run#0']],
     ['stale', macroFriends, []],
     ['current', macroFriends, ['Method:main.cpp:Next.run#0']],
+    ['saved', macroFriends, ['Method:main.cpp:Restored.run#0']],
+    ['wrongBranch', macroFriends, []],
     ['viaUsing', simple, [impl]],
     ['viaTypedef', simple, [impl]],
     ['chain', simple, [impl]],

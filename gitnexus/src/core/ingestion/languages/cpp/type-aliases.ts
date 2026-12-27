@@ -44,6 +44,7 @@ import {
 import { isCppInlineNamespaceScope } from './inline-namespaces.js';
 import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
 import type { CppParameterKind } from './integer-literal.js';
+import { mayContainCppCv } from './template-parameters.js';
 import {
   registerPositionalClass,
   specializedBase,
@@ -65,7 +66,6 @@ import {
   cppMatchesClassTemplate,
   cppNestedTemplatePath,
   cppTemplateFacts,
-  cppTemplateParameterKind,
   cppTypeNameAt,
 } from './member-lookup.js';
 import {
@@ -1413,11 +1413,13 @@ export function cppAliasSpecializationMatcher(
     if (!index.names.size) return;
     const mentionsAlias = (arg: string) =>
       index.names.has(arg) || arg.match(/[A-Za-z_]\w*/g)?.some((name) => index.names.has(name));
-    if (
-      !wanted.some(mentionsAlias) &&
-      !candidates.some((def) => def.templateArguments?.some(mentionsAlias))
-    )
-      return;
+    const patternMentionsAlias = (def: SymbolDefinition) => {
+      const args = def.templateArguments;
+      if (!args) return false;
+      const written = args.some(mayContainCppCv) && cppTemplateFacts(def)?.specializationArguments;
+      return written ? mentionsAlias(written) : args.some(mentionsAlias);
+    };
+    if (!wanted.some(mentionsAlias) && !candidates.some(patternMentionsAlias)) return;
   }
   return (terms: readonly CppTypeTerm[]) => {
     const bindings = templateBindings(index, { inScope: scopeId });
@@ -1428,7 +1430,7 @@ export function cppAliasSpecializationMatcher(
       primary,
       specs,
       { ...bindings, wanted: args },
-      cppTemplateParameterKind,
+      cppTemplateFacts,
     );
     if (!selected) return 'ambiguous' as const;
     return selected === primary ? [] : [selected];
@@ -1531,7 +1533,7 @@ function aliasSpecialization(
   // For d.A::f the inheritance walk needs the primary and the substituted
   // arguments. A = Pointer<int> can designate Box<int*>, not Box<int>.
   if (!specs) return { ...binding, applied };
-  const selected = specializedBase(target, specs, applied, cppTemplateParameterKind);
+  const selected = specializedBase(target, specs, applied, cppTemplateFacts);
   return selected && { ...binding, target: selected };
 }
 
