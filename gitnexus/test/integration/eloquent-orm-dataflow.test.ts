@@ -161,7 +161,7 @@ describe('Eloquent ORM dataflow', () => {
       }
     }
 
-    it('persists QUERIES edge ids across LadybugDB close and reopen', async () => {
+    it('persists QUERIES edge endpoints and reason across LadybugDB close and reopen', async () => {
       await runFullAnalysis(
         repoDir,
         { skipAgentsMd: true, skipFts: true, registryName: 'eloquent-orm-persist' },

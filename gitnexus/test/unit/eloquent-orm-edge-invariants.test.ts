@@ -396,18 +396,62 @@ class C {
     expect(resolved.map((r) => r.model)).toEqual(['tenant_users', 'standard_users']);
   });
 
+  it('resets inherited non-default $connection when a used trait declares $connection = null or empty string', () => {
+    const traits = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Traits;
+trait NullConn { protected $connection = null; }
+trait EmptyConn { protected $connection = ''; }
+trait AnalyticsConn { protected $connection = 'analytics'; }
+`),
+      'app/Traits/ConnTraits.php',
+    )!;
+    const models = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Models;
+use App\\Traits\\NullConn;
+use App\\Traits\\EmptyConn;
+use App\\Traits\\AnalyticsConn;
+use Illuminate\\Database\\Eloquent\\Model;
+class AnalyticsBase extends Model { protected $connection = 'analytics'; }
+class NullTraitUser extends AnalyticsBase { use NullConn; }
+class EmptyTraitUser extends AnalyticsBase { use EmptyConn; }
+class ConflictingTraitUser extends AnalyticsBase { use NullConn, AnalyticsConn; }
+`),
+      'app/Models/ConnUsers.php',
+    )!;
+    const caller = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Http;
+use App\\Models\\NullTraitUser;
+use App\\Models\\EmptyTraitUser;
+use App\\Models\\ConflictingTraitUser;
+class C {
+  function x() {
+    NullTraitUser::find(1);
+    EmptyTraitUser::find(1);
+    ConflictingTraitUser::find(1);
+  }
+}
+`),
+      'app/Http/C.php',
+    )!;
+    const resolved = resolvePhpOrmQueries([traits, models, caller], ROOT);
+    expect(resolved.map((r) => r.model)).toEqual(['null_trait_users', 'empty_trait_users']);
+  });
+
   it('blocks model when a used trait is ambiguous', () => {
     const t1 = extractPhpOrmFileFacts(
       parse(`<?php
 namespace App\\Traits;
-trait DupTrait { public function getTable() { return 'a'; } }
+trait DupTrait { public function scopeActive($q) { return $q; } }
 `),
       'app/Traits/A.php',
     )!;
     const t2 = extractPhpOrmFileFacts(
       parse(`<?php
 namespace App\\Traits;
-trait DupTrait { public function getTable() { return 'b'; } }
+trait DupTrait { public function scopeActive($q) { return $q; } }
 `),
       'app/Traits/B.php',
     )!;

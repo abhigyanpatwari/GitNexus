@@ -354,22 +354,38 @@ class PerAppModelResolver {
     return resolved;
   }
 
-  private traitsBlockConnection(seedFqns: readonly string[] | undefined): boolean {
+  private traitConnectionState(
+    seedFqns: readonly string[] | undefined,
+  ): 'default' | 'blocked' | null {
     const { blocked, traits } = this.collectTransitiveTraits(seedFqns);
-    if (blocked) return true;
+    if (blocked) return 'blocked';
+    let resolved: 'default' | 'blocked' | null = null;
     for (const trec of traits) {
+      let candidate: 'default' | 'blocked' | null = null;
       switch (trec.connectionEvidence) {
+        case 'absent':
+          break;
         case 'literal':
-          if (trec.connectionLiteral !== null && trec.connectionLiteral !== '') return true;
+          candidate =
+            trec.connectionLiteral !== null && trec.connectionLiteral !== ''
+              ? 'blocked'
+              : 'default';
+          break;
+        case 'null_literal':
+          candidate = 'default';
           break;
         case 'invalid':
         case 'unknown':
-          return true;
+          return 'blocked';
         default:
-          break;
+          return 'blocked';
       }
+      if (!candidate) continue;
+      if (candidate === 'blocked') return 'blocked';
+      if (resolved && resolved !== candidate) return 'blocked';
+      resolved = candidate;
     }
-    return false;
+    return resolved;
   }
 
   private tableStateFor(fqn: string): TableState {
@@ -491,15 +507,22 @@ class PerAppModelResolver {
           blocked = false;
           cur = null;
           break;
-        case 'absent':
-          if (this.traitsBlockConnection(crec.useTraitFqns)) {
+        case 'absent': {
+          const traitConn = this.traitConnectionState(crec.useTraitFqns);
+          if (traitConn === 'blocked') {
             blocked = true;
+            cur = null;
+            break;
+          }
+          if (traitConn === 'default') {
+            blocked = false;
             cur = null;
             break;
           }
           cur = crec.extendsFqn;
           depth++;
           break;
+        }
         default:
           cur = null;
       }

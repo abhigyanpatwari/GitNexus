@@ -141,6 +141,7 @@ const LBUG_DB_TESTS = [
   // still sit in `default` — pre-existing drift, deliberately left
   // alone here.
   'test/unit/incremental-index-extension-dml-gate.test.ts',
+  'test/integration/eloquent-orm-dataflow.test.ts',
 ];
 
 // Spawn the real CLI per test; `cli-e2e` runs them sequentially (fileParallelism:
