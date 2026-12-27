@@ -197,14 +197,14 @@ export const DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE =
  * still bind the declared name: `const F = (fn)`, and each assertion
  * (`fn as T`, `fn satisfies T`, `fn!`) bare, around the parenthesized arrow it
  * needs (`((p) => …) as FC`), inside one more pair of parentheses
- * (`(fn as T)`), or both (`((() => …)!)`). A query has a fixed depth, so
- * stacked assertions and further redundant parentheses, which formatters
- * remove, are not followed: every extra nesting level multiplies the query.
- * JavaScript has only the parentheses.
+ * (`(fn as T)`), or both (`((() => …)!)`). Only direct initializers add a
+ * second `as` layer. Keep HOC patterns bounded and JavaScript parentheses-only.
  */
 export const TS_INITIALIZER_WRAPPERS: readonly (readonly string[])[] = [
   ['parenthesized_expression'],
-  ...['as_expression', 'satisfies_expression', 'non_null_expression'].flatMap(assertionChains),
+  ...['as_expression', 'satisfies_expression', 'non_null_expression', 'type_assertion'].flatMap(
+    assertionChains,
+  ),
 ];
 
 export function assertionChains(assertion: string) {
@@ -215,6 +215,13 @@ export function assertionChains(assertion: string) {
     ['parenthesized_expression', assertion, 'parenthesized_expression'],
   ];
 }
+export function wrapInitializer(value: string, wrapper: string) {
+  // TSX has no type_assertion kind. Its TypeScript counterpart has exactly
+  // two named children, the type arguments followed by the asserted value.
+  if (wrapper === 'type_assertion') return '(_ . (type_arguments) . (comment)* . ' + value + ' .)';
+  return '(' + wrapper + ' ' + value + ')';
+}
+
 export const JS_INITIALIZER_WRAPPERS: readonly (readonly string[])[] = [
   ['parenthesized_expression'],
 ];
@@ -267,9 +274,16 @@ export function wrappedCallableDeclarationQueries(
   for (const { value, predicate } of values) {
     // One initializer has one wrapper chain. Share the declaration pattern
     // across those alternatives while keeping each callee predicate separate.
-    const alternatives = chains.map((chain) =>
-      chain.reduceRight((inner, wrapper) => `(${wrapper} ${inner})`, value),
-    );
+    const alternatives = chains.map((chain) => chain.reduceRight(wrapInitializer, value));
+    if (!predicate && chains === TS_INITIALIZER_WRAPPERS) {
+      for (const inner of assertionChains('as_expression')) {
+        const asserted = wrapInitializer(
+          inner.reduceRight(wrapInitializer, value),
+          'as_expression',
+        );
+        alternatives.push(asserted, wrapInitializer(asserted, 'parenthesized_expression'));
+      }
+    }
     const wrapped =
       alternatives.length === 1 ? alternatives[0] : `[${alternatives.join('\n      ')}]`;
     const declarator = `(variable_declarator\n    name: (identifier) ${captures.name}\n    value: ${wrapped})`;

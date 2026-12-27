@@ -91,6 +91,7 @@ import {
 } from './argument-evidence.js';
 import {
   escapesLiteral,
+  immediateLiteralMember,
   literalBindings,
   localCallableAliases,
   type AliasWrite,
@@ -3511,13 +3512,15 @@ function mergeNamespaceClaims(claims: NameClaim[], names: Set<string>) {
 interface PendingLocal {
   readonly declaration: SyntaxNode;
   readonly writes: SyntaxNode[];
+  /** A typed let with no initializer evolves with each definite assignment. */
+  readonly initializer?: SyntaxNode | null;
   readonly union?: { input: GenericInput; slot?: number; arms: Set<string> };
 }
 
 type PendingLocals = Map<string, Map<LexicalScope, PendingLocal>>;
 
-function unionInitializer(value: SyntaxNode, scope: LexicalScope, results?: GenericResults) {
-  if (value.type !== 'call_expression' || !results?.calls) return;
+function unionInitializer(value: SyntaxNode | null, scope: LexicalScope, results?: GenericResults) {
+  if (value?.type !== 'call_expression' || !results?.calls) return;
   const input = results.calls[rangeKey(rangeOf(value))];
   if (!input?.local) return;
   const types = value
@@ -3536,19 +3539,23 @@ function unionInitializer(value: SyntaxNode, scope: LexicalScope, results?: Gene
   }
 }
 
+const localReceiverInitializers = new Set(['new_expression', 'identifier', 'object']);
+
+function assignsLocalReceiver(node: SyntaxNode, typed: boolean) {
+  const rhs = node.childForFieldName('right');
+  return (
+    rhs?.type === 'call_expression' ||
+    (typed && (rhs?.type === 'new_expression' || rhs?.type === 'identifier'))
+  );
+}
+
 function uninitializedLocals(
   declarations: readonly LocatedNode[],
   writes: readonly WriteSite[],
   hasDeclaredType?: (declaration: SyntaxNode) => boolean,
   results?: GenericResults,
 ) {
-  if (
-    !writes.some(({ node }) => {
-      const rhs = node.childForFieldName('right');
-      return rhs?.type === 'call_expression' || (results?.calls && rhs?.type === 'new_expression');
-    })
-  )
-    return;
+  if (!writes.some(({ node }) => assignsLocalReceiver(node, !!results))) return;
   const locals: PendingLocals = new Map();
   for (const { node, scope } of declarations) {
     if (node.parent?.childForFieldName('kind')?.type !== 'let' || node.childForFieldName('type'))
@@ -3556,11 +3563,17 @@ function uninitializedLocals(
     const name = node.childForFieldName('name');
     if (name?.type !== 'identifier') continue;
     const value = unwrapWriteTarget(node.childForFieldName('value'));
-    const union = value ? unionInitializer(value, scope, results) : undefined;
-    if ((value && !union) || hasDeclaredType?.(node.parent)) continue;
+    const union = unionInitializer(value, scope, results);
+    if (value && !union && !(results && localReceiverInitializers.has(value.type))) continue;
+    if (hasDeclaredType?.(node.parent)) continue;
     const key = canonicalTypeScriptName(name.text);
     const owners = locals.get(key) ?? new Map<LexicalScope, PendingLocal>();
-    owners.set(scope, { declaration: node, writes: [], union });
+    owners.set(scope, {
+      declaration: node,
+      writes: [],
+      union,
+      initializer: results ? value : undefined,
+    });
     locals.set(key, owners);
   }
   return locals;
@@ -3581,60 +3594,191 @@ function assignmentExtent(block: SyntaxNode, next: SyntaxNode): Capture {
   };
 }
 
-function assignmentWindows(
-  { declaration, writes, union }: PendingLocal,
-  windows: Map<string, CaptureMatch | null>,
+interface LocalAssignmentEvidence {
+  readonly module: LexicalScope;
+  unions?: Map<string, SyntaxNode>;
+  factories?: Map<string, string>;
+}
+
+function assignedReceiverName(
+  scope: LexicalScope,
+  value: SyntaxNode | null,
+  evidence: LocalAssignmentEvidence,
 ) {
-  if (!union && !writes.some((node) => node.childForFieldName('right')?.type === 'call_expression'))
+  if (value?.type === 'call_expression') {
+    const callee = value.childForFieldName('function');
+    if (callee?.type !== 'identifier') return;
+    const name = canonicalTypeScriptName(callee.text);
+    if (bindingOwner(scope, name) === evidence.module) return evidence.factories?.get(name);
+    return;
+  }
+  if (value?.type !== 'identifier') return newExprConstructorName(value);
+  const name = canonicalTypeScriptName(value.text);
+  const owner = bindingOwner(scope, name);
+  const type = owner && bindingAnnotation(owner, name);
+  if (type?.type === 'type_identifier') return canonicalTypeScriptName(type.text);
+}
+
+/** A typed parameter fixes a copy's inferred type. A union can instead
+ * narrow to one of its declared arms at a definite assignment. */
+function localAssignmentKind(
+  scope: LexicalScope,
+  { initializer }: PendingLocal,
+  evidence: LocalAssignmentEvidence,
+) {
+  if (initializer === null) return 'evolving';
+  if (initializer?.type === 'object') return 'fixed';
+  if (initializer?.type !== 'identifier') return;
+  const source = canonicalTypeScriptName(initializer.text);
+  const owner = bindingOwner(scope, source);
+  if (!owner) return 'opaque';
+  let annotation = bindingAnnotation(owner, source);
+  let declaredIn = owner;
+  if (annotation?.type === 'type_identifier') {
+    const name = canonicalTypeScriptName(annotation.text);
+    const alias = evidence.unions?.get(name);
+    if (!alias) return 'fixed';
+    for (
+      let current: LexicalScope | undefined = owner;
+      current && current !== evidence.module;
+      current = current.parent
+    ) {
+      if (current.claims.some((claim) => claim.purpose !== 'value' && claim.name === name))
+        return 'opaque';
+    }
+    annotation = alias;
+    declaredIn = evidence.module;
+  }
+  const arms = namedUnion(annotation);
+  return arms ? { arms, owner: declaredIn } : 'opaque';
+}
+
+function acceptsReceiverAssignment(
+  scope: LexicalScope,
+  union: { arms: string[]; owner: LexicalScope },
+  value: SyntaxNode | null,
+  evidence: LocalAssignmentEvidence,
+) {
+  const name = assignedReceiverName(scope, value, evidence);
+  // A local class may shadow the arm visible at the parameter declaration.
+  return (
+    name &&
+    union.arms.includes(name) &&
+    bindingOwner(scope, name) === bindingOwner(union.owner, name)
+  );
+}
+
+function acceptsUnionWrite(
+  union: NonNullable<PendingLocal['union']>,
+  node: SyntaxNode,
+  right: SyntaxNode | null,
+) {
+  if (!right || node.type !== 'assignment_expression') return false;
+  const constructor = newExprConstructorName(right);
+  if (!constructor || !union.arms.has(constructor)) return false;
+  union.input.writtenUnion ??= { slot: union.slot, names: [...union.arms], writes: {} };
+  union.input.writtenUnion.writes[rangeKey(rangeOf(right))] = constructor;
+  return true;
+}
+
+function assignmentBlock({ declaration, writes, union, initializer }: PendingLocal) {
+  // The file-level fast path must not activate an unrelated local.
+  if (
+    !writes.length ||
+    (!union && !writes.some((node) => assignsLocalReceiver(node, initializer !== undefined)))
+  )
     return;
   const block = declaration.parent?.parent;
-  if (!block || (block.type !== 'statement_block' && block.type !== 'program')) return;
+  return block?.type === 'statement_block' || block?.type === 'program' ? block : undefined;
+}
+
+/** The first unresolved write bounds the original value. A later write
+ * cannot extend that value across an intervening assignment. */
+function restrictReceiverBeforeWrite(
+  windows: Map<string, CaptureMatch | null>,
+  declaration: SyntaxNode,
+  block: SyntaxNode,
+  write: SyntaxNode,
+) {
+  const key = rangeKey(rangeOf(declaration));
+  if (!windows.has(key))
+    windows.set(key, { '@type-binding.extent': assignmentExtent(block, write) });
+}
+
+function assignmentWindows(
+  scope: LexicalScope,
+  local: PendingLocal,
+  windows: Map<string, CaptureMatch | null>,
+  evidence: LocalAssignmentEvidence,
+) {
+  const { declaration, writes, union } = local;
+  const block = assignmentBlock(local);
+  if (!block) return;
+  const kind = localAssignmentKind(scope, local, evidence);
+  if (kind === 'opaque') restrictReceiverBeforeWrite(windows, declaration, block, writes[0]);
+  if (kind === 'fixed' || kind === 'opaque') {
+    for (const write of writes) windows.set(rangeKey(rangeOf(write)), null);
+    return;
+  }
+  const aliases = kind === 'evolving' || typeof kind === 'object';
+  const constructed = declaration.childForFieldName('value')?.type === 'new_expression';
   for (const [index, node] of writes.entries()) {
     const key = rangeKey(rangeOf(node));
     const right = node.childForFieldName('right');
-    const constructor =
-      union && node.type === 'assignment_expression' && newExprConstructorName(right);
+    // An unknown later assignment must not erase earlier proven writes.
+    if (typeof kind === 'object' && !acceptsReceiverAssignment(scope, kind, right, evidence)) {
+      restrictReceiverBeforeWrite(windows, declaration, block, node);
+      windows.set(key, null);
+      continue;
+    }
     if (
+      (constructed && right?.type === 'identifier') ||
       node.startIndex < declaration.endIndex ||
       node.parent?.type !== 'expression_statement' ||
       node.parent.parent?.id !== block.id ||
-      (union && (!constructor || !union.arms.has(constructor)))
+      (union && !acceptsUnionWrite(union, node, right))
     ) {
       windows.set(key, null);
       continue;
     }
-    if (union && right && constructor) {
-      const evidence = (union.input.writtenUnion ??= {
-        slot: union.slot,
-        names: [...union.arms],
-        writes: {},
-      });
-      evidence.writes[rangeKey(rangeOf(right))] = constructor;
-    }
-    const next = writes[index + 1];
-    windows.set(key, {
-      // A propagated return annotation belongs to the producer. Keep the
-      // local declaration as its owner and activate it at this write.
-      ...(right?.type === 'call_expression' && {
-        '@type-binding.alias': nodeToCapture('@type-binding.alias', declaration),
-      }),
-      ...(union &&
-        right && {
-          '@type-binding.constructor': nodeToCapture('@type-binding.constructor', right),
-          '@type-binding.untyped': syntheticCapture('@type-binding.untyped', right, ''),
-        }),
-      '@type-binding.resume': syntheticCapture('@type-binding.resume', node, ''),
-      ...(next && { '@type-binding.extent': assignmentExtent(block, next) }),
-    });
+    windows.set(key, assignmentFacts(local, node, right, writes[index + 1], block, aliases));
   }
+}
+
+function assignmentFacts(
+  { declaration, union }: PendingLocal,
+  node: SyntaxNode,
+  right: SyntaxNode | null,
+  next: SyntaxNode | undefined,
+  block: SyntaxNode,
+  aliases: boolean,
+): CaptureMatch {
+  return {
+    // A propagated return annotation belongs to the producer. Keep the
+    // local declaration as its owner and activate it at this write.
+    ...((right?.type === 'call_expression' || (aliases && right?.type === 'identifier')) && {
+      '@type-binding.alias': nodeToCapture('@type-binding.alias', declaration),
+    }),
+    ...(union &&
+      right && {
+        '@type-binding.constructor': nodeToCapture('@type-binding.constructor', right),
+        '@type-binding.untyped': syntheticCapture('@type-binding.untyped', right, ''),
+      }),
+    '@type-binding.resume': syntheticCapture('@type-binding.resume', node, ''),
+    ...(next && { '@type-binding.extent': assignmentExtent(block, next) }),
+  };
 }
 
 /** Only unconditional writes within the declaration's block can establish
  * the next value. Discard broader inference for writes on other paths. */
-function bindAssignedResults(locals: PendingLocals, out: CaptureMatch[]) {
+function bindAssignedResults(
+  locals: PendingLocals,
+  out: CaptureMatch[],
+  evidence: LocalAssignmentEvidence,
+) {
   const windows = new Map<string, CaptureMatch | null>();
   for (const owners of locals.values()) {
-    for (const local of owners.values()) assignmentWindows(local, windows);
+    for (const [scope, local] of owners) assignmentWindows(scope, local, windows, evidence);
   }
   if (!windows.size) return;
   let count = 0;
@@ -3729,6 +3873,8 @@ export function synthesizeTsLocalImports(
   let prototypeWrite = false;
   let nestedWrites: Set<number> | undefined;
   let hasPropertyWrites = false;
+  let constructed: Map<LexicalScope, Map<string, number>> | undefined;
+  let callableWrites: Map<LexicalScope, Record<string, Range[]>> | undefined;
   const setterReads = new Map<string, Set<LexicalScope> | undefined>();
   let setters: Map<string, Map<LexicalScope, SyntaxNode>> | undefined;
 
@@ -3833,7 +3979,29 @@ export function synthesizeTsLocalImports(
     wrapperProperties ??= [];
     wrapperProperties.push({ node: value, scope, name: canonicalTypeScriptName(name) });
   }
+  // A saved method reads the member before any later assignment. Only
+  // order writes in the same statement list as the local construction.
+  function recordQualifiedWrite(node: SyntaxNode, scope: LexicalScope, target: SyntaxNode) {
+    const locals = constructed?.get(scope);
+    if (!locals || node.parent?.type !== 'expression_statement') return;
+    const receiver =
+      target.type === 'member_expression' ? target.childForFieldName('object') : target;
+    if (receiver?.type !== 'identifier') return;
+    const name = canonicalTypeScriptName(receiver.text);
+    if (locals.get(name) !== node.parent.parent?.id) return;
+    let key = name;
+    if (target.type === 'member_expression') {
+      const property = target.childForFieldName('property');
+      if (property?.type !== 'property_identifier') return;
+      key += '.' + canonicalTypeScriptName(property.text);
+    } else if (!newExprConstructorName(node.childForFieldName('right'))) return;
+    const updates = callableUpdates(scope);
+    updates[key] ??= [];
+    updates[key].push(rangeOf(node));
+  }
   const recordWrite = (node: SyntaxNode, scope: LexicalScope, target: SyntaxNode | null) => {
+    if (constructed && target && node.type === 'assignment_expression')
+      recordQualifiedWrite(node, scope, target);
     if (target?.type === 'member_expression') {
       recordCommonJsProperty(node, scope, target);
       if (trackSetters) recordSetter(scope, node);
@@ -3939,6 +4107,7 @@ export function synthesizeTsLocalImports(
   // An overload, a reassignment or a competing declaration can give
   // the same spelling a different result.
   const returned = options.returnedCallables?.factories;
+  const localAssignmentEvidence: LocalAssignmentEvidence = { module };
   const trackFactories = factories?.length || returned;
   let changedFactories: Map<LexicalScope, Set<string>> | undefined;
   let importedConstructors: Set<string> | undefined;
@@ -4235,6 +4404,18 @@ export function synthesizeTsLocalImports(
       for (const claim of owner.claims.slice(claimStart)) uninitializedVarClaims.add(claim);
     }
     declarations.push({ node, scope: owner, claimIndex: claimStart });
+    if (
+      hasPropertyWrites &&
+      !isVar &&
+      name?.type === 'identifier' &&
+      node.childForFieldName('value')?.type === 'new_expression' &&
+      anchor.parent
+    ) {
+      constructed ??= new Map();
+      const locals = constructed.get(owner) ?? new Map<string, number>();
+      locals.set(canonicalTypeScriptName(name.text), anchor.parent.id);
+      constructed.set(owner, locals);
+    }
     captureScriptScope?.(node, valueAliases);
   }
 
@@ -4309,8 +4490,17 @@ export function synthesizeTsLocalImports(
         return;
       case 'interface_declaration':
       case 'type_alias_declaration':
+        recordTypeAlias(node, name, parent);
         add(parent, node, [name], { purpose: 'type', hoisted: true });
     }
+  }
+
+  function recordTypeAlias(node: SyntaxNode, name: SyntaxNode, parent: LexicalScope) {
+    if (parent !== module || node.type !== 'type_alias_declaration') return;
+    const value = node.childForFieldName('value');
+    if (value?.type !== 'union_type' || node.childForFieldName('type_parameters')) return;
+    localAssignmentEvidence.unions ??= new Map();
+    localAssignmentEvidence.unions.set(canonicalTypeScriptName(name.text), value);
   }
 
   let erased: Map<string, Set<LexicalScope>> | undefined;
@@ -4404,12 +4594,10 @@ export function synthesizeTsLocalImports(
     }
   }
   collectLexicalFacts();
-  // Direct eval can replace an exported class binding even in a strict module.
-  if (
-    receiverFacts?.exportedConstructors &&
-    (text.includes('eval') || text.includes(String.raw`\u`)) &&
-    calls.some(({ node }) => isDirectEval(node))
-  )
+  // Direct eval can replace an exported class or local binding even in a strict module.
+  const hasDirectEval =
+    (text.includes('eval') || text.includes('\\u')) && calls.some(({ node }) => isDirectEval(node));
+  if (receiverFacts?.exportedConstructors && hasDirectEval)
     delete receiverFacts.exportedConstructors;
 
   type TimerImport = { scope: LexicalScope; namespace: boolean; availableAt?: number };
@@ -4563,7 +4751,6 @@ export function synthesizeTsLocalImports(
     return replacement;
   }
 
-  let callableWrites: Map<LexicalScope, Record<string, Range[]>> | undefined;
   let uncertainCopies: string[] | undefined;
   function callableUpdates(scope: LexicalScope): Record<string, Range[]> {
     callableWrites ??= new Map();
@@ -4632,6 +4819,11 @@ export function synthesizeTsLocalImports(
   function resolveWrites() {
     for (const { node, scope, names } of writes) {
       for (const name of names) applyBindingWrite(node, scope, name);
+    }
+    if (options.returnedCallables) {
+      if (hasDirectEval) options.returnedCallables.moduleWrites = 'dynamic';
+      else if (writtenModuleBindings)
+        options.returnedCallables.moduleWrites = [...writtenModuleBindings.keys()];
     }
     for (const owners of mutableBindings.values()) {
       for (const binding of owners.values()) finishMutableObject(binding, out);
@@ -4792,6 +4984,20 @@ export function synthesizeTsLocalImports(
     });
     return true;
   }
+  function recordFactory(scope: LexicalScope, owner: LexicalScope, name: string) {
+    if (
+      !assigned?.size ||
+      owner !== module ||
+      scope.parent !== module ||
+      scope.node?.type !== 'function_declaration'
+    )
+      return;
+    const fn = scope.node.childForFieldName('name');
+    if (!fn) return;
+    localAssignmentEvidence.factories ??= new Map();
+    localAssignmentEvidence.factories.set(canonicalTypeScriptName(fn.text), name);
+  }
+
   function resolveMethodResults() {
     if (!localClasses.size && !importedConstructors?.size) return;
     const constructors = new Map<SyntaxNode, ReturnType<typeof localResultClass>>();
@@ -4818,6 +5024,7 @@ export function synthesizeTsLocalImports(
         if (!constructors.has(target)) constructors.set(target, localResultClass(target, typed));
         if (!validConstruction(target, constructors.get(target), result.created, scope)) return;
         recordConstructorResult(out, filePath, scope.node, name, owner, getter);
+        recordFactory(scope, owner, name);
       } else if (!recordImportedResult(scope, result, getter)) return;
       if (getter) return;
       out[i] = {
@@ -5557,10 +5764,45 @@ export function synthesizeTsLocalImports(
     options.returnedCallables.commonJsCalls[rangeKey(rangeOf(key))] = null;
     return true;
   }
+  let literalWrites: ReturnType<typeof indexBindingWrites> | undefined;
+  let staticImports: ReturnType<typeof importSpellings> | undefined;
+  function captureImmediateMember(
+    callee: SyntaxNode | undefined,
+    scope: LexicalScope,
+    call: SyntaxNode,
+  ) {
+    const evidence = options.returnedCallables;
+    const member = evidence && immediateLiteralMember(callee);
+    if (!evidence || !member) return;
+    const { value, captured } = member;
+    const name = canonicalTypeScriptName(value.text);
+    // A write can invalidate the callable without hiding the identifier read.
+    if (!captured)
+      out.push({
+        '@reference.name': syntheticCapture('@reference.name', value, name),
+        '@reference.value-ref': nodeToCapture('@reference.value-ref', value),
+      });
+    const owner = bindingOwner(scope, name, escaped);
+    if (!owner) return;
+    if (bindingWrites.length) {
+      literalWrites ??= indexBindingWrites(bindingWrites);
+      if (literalWrites.get(owner)?.has(name)) return;
+    }
+    // An import binding is immutable even in the presence of direct eval.
+    if (hasDirectEval) {
+      if (owner !== module) return;
+      staticImports ??= importSpellings(module);
+      if (!staticImports.has(name)) return;
+    }
+    evidence.memberCalls ??= {};
+    evidence.memberCalls[rangeKey(rangeOf(value))] = rangeOf(call);
+  }
+
   function resolveCall({ node, scope }: LocatedNode) {
     const fn = node.childForFieldName('function');
     if (importedNamespaces) captureNamespaceResult(node, scope, fn, importedNamespaces);
     const callee = propertyValueNode(fn ?? undefined);
+    captureImmediateMember(callee, scope, node);
     const body = replaced && scope.node?.type === 'class_static_block' && scope.parent;
     const replacedMember =
       body && replaced?.get(body)?.has(staticWriteKey(callee ?? null, scope, body) ?? '');
@@ -5885,7 +6127,7 @@ export function synthesizeTsLocalImports(
     };
   }
   for (const scope of scopes.values()) finishScope(scope);
-  if (assigned?.size) bindAssignedResults(assigned, out);
+  if (assigned?.size) bindAssignedResults(assigned, out, localAssignmentEvidence);
   if (registrationHandles) omitRegistrationFunctions(root, registrationHandles, out, cachedTree);
   let callableAliases =
     hasBind || literals || (valueAliases && aliasWrites)
@@ -5899,7 +6141,7 @@ export function synthesizeTsLocalImports(
           hasDeclaredType,
         )
       : undefined;
-  if (setters && !calls.some(({ node }) => isDirectEval(node))) {
+  if (setters && !hasDirectEval) {
     for (const [name, owners] of setters) {
       for (const reader of setterReads.get(name) ?? []) {
         const owner = bindingOwner(reader, name, escaped);

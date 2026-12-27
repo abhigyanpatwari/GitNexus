@@ -22,7 +22,12 @@ import {
 } from '../../scope-resolution/scope/walkers.js';
 import { publishedNamespaceMember } from '../../scope-resolution/scope/published-namespace-member.js';
 import { simpleQualifiedName } from '../../scope-resolution/graph-bridge/ids.js';
-import { sourceRangeKey, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
+import {
+  outerParenthesizedExpression,
+  sourceRangeKey,
+  syntheticCapture,
+  type SyntaxNode,
+} from '../../utils/ast-helpers.js';
 import {
   decodeReceiverChain,
   type DecodedReceiverChain,
@@ -32,9 +37,11 @@ import {
   canonicalTypeScriptName,
   literalMethodName,
   hasParameterPropertyModifier,
+  methodPropertyName,
   primitiveInitializerType,
   qualifiedHeritageName,
   staticGetterKey,
+  unwrappedType,
 } from './identifiers.js';
 import {
   atSource,
@@ -48,6 +55,7 @@ import { namedUnion } from './receiver-guards.js';
 import { isLiteralParameter } from './argument-evidence.js';
 import { declarationScope, memberShape } from './module-kind.js';
 import { hasMethodModifier, isCallableFieldDefinition } from './callable-fields.js';
+import { literalBindings } from './callable-aliases.js';
 import { classMemberSide, classScope, type ReceiverFacts } from './awaited.js';
 import { returnAfterConst, singleReturnExpression } from './default-factory.js';
 import { newExprConstructorName, normalizeDestructureParamType } from './param-destructuring.js';
@@ -78,7 +86,7 @@ type ContextualFunction = {
 
 type Projection =
   | ContextualFunction
-  | { kind: 'object-methods'; range: Range }
+  | { kind: 'object-methods'; range: Range; blocked?: true | Record<string, true> }
   | { kind: 'signature'; range: Range; parameters: (string | null)[] }
   | TypeAliasProjection
   | { kind: 'identity' }
@@ -738,6 +746,71 @@ function parameterProjectionAnchor(fn: SyntaxNode) {
     return owner;
 }
 
+/** Check data keys for overwrites and leave ordered type overloads intact.
+ * Calling a getter result never invokes the accessor as a method. */
+function blockedObjectMembers(literal: SyntaxNode): true | Record<string, true> | undefined {
+  const fields = literal.type === 'object' ? literalBindings(literal) : undefined;
+  if (literal.type === 'object' && !fields) return true;
+  let blocked: Record<string, true> | undefined;
+  for (const member of fields?.values() ?? literal.namedChildren) {
+    if (member.type !== 'method_definition' && member.type !== 'method_signature') continue;
+    if (!hasMethodModifier(member, 'get') && !hasMethodModifier(member, 'set')) continue;
+    const key = member.childForFieldName('name');
+    const name =
+      key?.type === 'property_identifier'
+        ? canonicalTypeScriptName(key.text)
+        : methodPropertyName(key);
+    if (name === undefined) return true;
+    blocked ??= {};
+    blocked['.' + name] = true;
+  }
+  return blocked;
+}
+
+function recordInlineObject(literal: SyntaxNode, anchor: SyntaxNode, facts?: TypeProjections) {
+  const { row, column } = anchor.startPosition;
+  const key = 'object:' + (row + 1) + ':' + column;
+  facts ??= {};
+  facts[key] ??= {
+    kind: 'object-methods',
+    range: syntheticCapture('@scope.object', literal, '').range,
+    blocked: blockedObjectMembers(literal),
+  };
+  return facts;
+}
+
+/** An inferred mutable object keeps its original member declarations. */
+function recordLiteralMethods(literal: SyntaxNode | null, facts?: TypeProjections) {
+  if (literal?.type !== 'object') return facts;
+  const declaration = outerParenthesizedExpression(literal).parent;
+  if (
+    declaration?.type !== 'variable_declarator' ||
+    declaration.childForFieldName('type') ||
+    declaration.parent?.childForFieldName('kind')?.type !== 'let'
+  )
+    return facts;
+  return recordInlineObject(literal, literal, facts);
+}
+
+function recordInlineMethod(fn: SyntaxNode, facts?: TypeProjections) {
+  const literal = fn.parent;
+  if (literal?.type !== 'object_type') return facts;
+  let type = literal;
+  while (type.parent?.type === 'union_type' || type.parent?.type === 'parenthesized_type')
+    type = type.parent;
+  if (type.type === 'union_type' && stripNullableUnion(type.text) !== literal.text) return facts;
+  const annotation = type.parent;
+  const declaration = annotation?.type === 'type_annotation' ? annotation.parent : undefined;
+  if (!declaration) return facts;
+  // Parameters and variables use their type's own span, whereas a return
+  // belongs to the function that declares it.
+  const anchor =
+    type.type !== 'union_type' && declaration.childForFieldName('type')?.id === annotation?.id
+      ? literal
+      : declaration;
+  return recordInlineObject(literal, anchor, facts);
+}
+
 /** Retain slot order, including holes for explicit parameters and destructuring.
  * The declaration's scope already holds the annotation for every named slot. */
 export function recordParameterProjection(
@@ -746,17 +819,11 @@ export function recordParameterProjection(
   parameters: (node: SyntaxNode) => SyntaxNode[],
   facts?: TypeProjections,
 ) {
-  const literal = fn.type === 'method_signature' ? fn.parent : undefined;
-  const annotation = literal?.type === 'object_type' ? literal.parent : undefined;
-  const declaration = annotation?.type === 'type_annotation' ? annotation.parent : undefined;
-  if (literal && declaration) {
-    const { row, column } = declaration.startPosition;
-    facts ??= {};
-    facts['object:' + (row + 1) + ':' + column] ??= {
-      kind: 'object-methods',
-      range: syntheticCapture('@scope.object', literal, '').range,
-    };
-  }
+  if (fn.type === 'method_signature') facts = recordInlineMethod(fn, facts);
+  if (fn.type === 'method_definition') facts = recordLiteralMethods(fn.parent, facts);
+  // A return containing fields alone has no method signature to record its owner.
+  const returned = unwrappedType(fn.childForFieldName('return_type')?.firstNamedChild);
+  if (returned?.type === 'object_type') facts = recordInlineObject(returned, fn, facts);
   const signature = fn.type === 'function_type' || fn.type === 'method_signature';
   const context = signature ? undefined : contextualType(fn);
   if ((!signature && !context) || fn.childForFieldName('type_parameters')) return facts;
@@ -876,6 +943,7 @@ function includeProjection(
     channel?.receiverGuards ||
     channel?.valueAliases ||
     channel?.explicitCallTypes ||
+    channel?.annotatedCallables ||
     channel?.callArguments
   );
 }
@@ -991,21 +1059,33 @@ export function indexTypeProjections(
   if (guarded) indexReceiverGuards(workspace.files, indexes, sites);
 }
 
-/** The parameter and return type may declare a method with the same
- * spelling. Only the exact object annotation is the receiver’s contract. */
-export function annotatedObjectScope(binding: TypeRef, indexes: ScopeResolutionIndexes) {
-  if (!binding.rawName.startsWith('{')) return;
+/** The receiver's original lookup position distinguishes a parameter or
+ * copied initializer from a same-name return member. Null means the
+ * object was found but this member cannot establish a unique target. */
+export function annotatedObjectScope(
+  binding: TypeRef,
+  indexes: ScopeResolutionIndexes,
+  member = '',
+) {
+  const initialized = binding.source === 'self' && binding.lookupPurpose === 'value';
+  if (!initialized && !binding.rawName.startsWith('{')) return;
   const scope = indexes.scopeTree.getScope(binding.declaredAtScope);
   if (!scope) return;
   const source =
-    binding.source === 'assignment-inferred'
+    binding.source === 'assignment-inferred' || binding.source === 'return-annotation'
       ? scope.range
-      : instanceAnnotation(binding) && binding.lookupPosition;
+      : (initialized || instanceAnnotation(binding)) && binding.lookupPosition;
   if (!source) return;
   const file = workspaces.get(indexes.scopeTree)?.files.get(scope.filePath);
   const fact = file?.projections?.['object:' + source.startLine + ':' + source.startCol];
-  if (fact?.kind !== 'object-methods') return;
-  const id = makeScopeId({ filePath: scope.filePath, range: fact.range, kind: 'Object' });
+  if (fact?.kind === 'object-methods' && (fact.blocked === true || fact.blocked?.['.' + member]))
+    return null;
+  const range =
+    fact?.kind === 'object-methods'
+      ? fact.range
+      : instanceAnnotation(binding) && binding.bindingRange;
+  if (!range) return;
+  const id = makeScopeId({ filePath: scope.filePath, range, kind: 'Object' });
   const literal = indexes.scopeTree.getScope(id);
   if (literal?.parent === scope.id) return literal;
 }
@@ -1816,8 +1896,8 @@ export function guardedReceiverBinding(
   return snapshotGuard(receiver, site, indexes);
 }
 
-/** A closure can use a copy initialized under an outer guard. Only climb
- * the lexical chain for projections or files that recorded guard uses. */
+/** A closure can use a copy initialized under an outer guard or an
+ * enclosing parameter with an inline signature. */
 export function guardedCallBinding(
   site: ReferenceSite,
   name: string,
@@ -1827,12 +1907,9 @@ export function guardedCallBinding(
   if (!active) {
     const scope = indexes.scopeTree.getScope(site.inScope);
     const direct = scope?.typeBindings.get(name);
-    if (
-      !scope ||
-      direct ||
-      !workspaces.get(indexes.scopeTree)?.files.get(scope.filePath)?.receiverGuards?.uses
-    )
-      return direct;
+    if (!scope || direct) return direct;
+    const file = workspaces.get(indexes.scopeTree)?.files.get(scope.filePath);
+    if (!file?.receiverGuards?.uses && !file?.projections) return;
   }
   return findReceiverTypeBinding(site.inScope, name, indexes, {
     purpose: 'value',
@@ -1849,6 +1926,7 @@ export function isProjectedCall(site: ReferenceSite, indexes: ScopeResolutionInd
   return (
     !!type &&
     (!!guardedReceiverBinding(type, site, indexes) ||
+      !!annotatedObjectScope(type, indexes, site.name)?.bindings.has(site.name) ||
       (active && !!projectedOwner(type, site, indexes)))
   );
 }
@@ -1877,6 +1955,13 @@ export function projectedFieldType(
   indexes: ScopeResolutionIndexes,
   bindingScope: Context['scope'],
 ) {
+  const field = annotatedObjectScope(receiver, indexes, name)?.typeBindings.get(name);
+  if (field && instanceAnnotation(field)) {
+    const scope = field.declaredAtScope;
+    const position = field.lookupPosition;
+    const def = declaration(field.rawName, { scope, position, indexes });
+    if (def) return { def, declaredSpelling: field.rawName, scope, position };
+  }
   const head = tsAppliedName(receiver.declaredSpelling ?? receiver.rawName);
   if (
     head &&

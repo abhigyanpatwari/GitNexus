@@ -4,8 +4,16 @@ import { canonicalTypeSpelling, JS_IDENT_PART } from './identifiers.js';
 
 const tupleLabel = new RegExp(String.raw`^${JS_IDENT_PART}\s*(\?\s*)?:\s*`, 'u');
 
+/** A tuple rest has positional slots. An array of tuples repeats one value. */
+export function isWrittenTuple(spelling?: string | null): boolean {
+  const tuple = spelling?.replace(/^readonly\s+/u, '');
+  return (
+    !!tuple?.startsWith('[') && tuple.endsWith(']') && (tuple === '[]' || !tuple.endsWith('[]'))
+  );
+}
+
 /** The shared argument splitter handles nested types, comments and quoted commas. */
-export function tupleElements(spelling: string): readonly string[] | undefined {
+export function tupleElements(spelling: string, keepSuffix = false): readonly string[] | undefined {
   if (!spelling.startsWith('[') && !spelling.startsWith('readonly')) return;
   const tuple = spelling.replace(/^readonly\s+/u, '');
   if (!tuple.startsWith('[') || tuple.endsWith('[]')) return;
@@ -14,7 +22,8 @@ export function tupleElements(spelling: string): readonly string[] | undefined {
   const spread = slots.findIndex((slot) => slot.startsWith('...'));
   // Keep a marker when only the prefix is stable. Losing the spread
   // would make consumers mistake the prefix length for a fixed arity.
-  if (spread !== -1 && spread !== slots.length - 1) slots.splice(spread, slots.length, '...');
+  if (!keepSuffix && spread !== -1 && spread !== slots.length - 1)
+    slots.splice(spread, slots.length, '...');
   return slots.map((slot) => {
     const value = canonicalTypeSpelling(slot);
     if (value.startsWith('...')) return '...' + value.slice(3).trimStart().replace(tupleLabel, '');

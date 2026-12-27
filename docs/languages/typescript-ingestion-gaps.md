@@ -8,6 +8,10 @@ The [project matrix](../../gitnexus/tools/compiler-conformance/README.md#javascr
 
 Across 204 TypeScript projects the graph matched the compiler in 152 at baseline and 201 after the changes. The strict audit passed 151 and 196 respectively. All 204 parsed through the provider. The five projects needing grammar recovery and the three graph differences below are disjoint.
 
+The repeat on `9869ae7a3` with TypeScript 7.1.2 reproduced the project counts. Grouping compiler calls by project, file and full span gives 2,629 distinct sites. Of these, 2,602 matched both the caller and target. Ten had a different published caller, twelve had different or multiple targets and five had no matching target. Five additional resolutions through constructors with erased types are outside the compiler count. An aggregate edge counts only with source evidence for its individual sites.
+
+On the 2,192 calls with unchanged source, caller and expected target, exact matches rose from 1,217 on `ea43438b3` to 2,180. Seven baseline projects lacked complete call reports. The [assigned function tests](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/generic-results.test.ts) check public signatures, aliases, tuple arguments and cache replay independently of these project totals.
+
 - [Member identities](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/class-value-members.test.ts) cover inherited static getters, class and instance fields of the same name, same-line declarations and unrelated receivers. The compiler fixture also checks a consumer in another file.
 - [Configuration changes](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/conditional-modules.test.ts) exercise ordered package conditions, inherited module suffixes and resolution after edits. A suffix list without an empty string does not implicitly search the plain file.
 - [Generic results](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/generic-results.test.ts) exercise explicit substitutions, identity functions and constructor arguments. These cases give no general guarantee for structural inference or competing overloads.

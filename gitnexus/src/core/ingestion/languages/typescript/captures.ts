@@ -83,7 +83,7 @@ import {
   type SyntaxNode,
   sourceRangeKey,
 } from '../../utils/ast-helpers.js';
-import { interpretTsTypeBinding } from './interpret.js';
+import { interpretTsTypeBinding, reducesToContainedType } from './interpret.js';
 import { beginNamespaceExports, namespacePublications } from './namespace-exports.js';
 import {
   collectEsmExportEvidence,
@@ -111,6 +111,7 @@ import { tupleBinding } from './tuple-elements.js';
 import {
   canonicalTypeScriptName,
   canonicalTypeSpelling,
+  unwrappedType,
   qualifiedHeritageName,
   isSymbolShadowed,
   methodPropertyName,
@@ -134,7 +135,14 @@ import {
 } from './indexed-invocations.js';
 import { computeTsArityMetadata } from './arity-metadata.js';
 import { overloadImplementation } from './overload-implementation.js';
-import { closureFieldInitializer, hasMethodModifier, isStaticField } from './callable-fields.js';
+import {
+  assignedCallableType,
+  castTarget,
+  closureFieldInitializer,
+  hasMethodModifier,
+  initializerParent,
+  isStaticField,
+} from './callable-fields.js';
 import { isArrayMethodCallbackArrow } from './array-callback.js';
 import {
   cjsExportedName,
@@ -151,7 +159,11 @@ import { jsxCallableSites } from './jsx.js';
 import { indexNamedTree } from '../../utils/named-tree.js';
 import { synthesizeCjsModuleExports, wrapperThisBinding } from './cjs-module-exports.js';
 import { boundNames, constFunctionResult, synthesizeTsLocalImports } from './local-loaders.js';
-import { applyCallableAliases } from './callable-aliases.js';
+import {
+  applyCallableAliases,
+  directlyConsumedPropertyAlias,
+  immediateObjectResult,
+} from './callable-aliases.js';
 import { preservePromiseShadows, type ReceiverFacts } from './awaited.js';
 import {
   synthesizePropertyAssignmentLoop,
@@ -1011,7 +1023,12 @@ function captureFreshObject(
     const value = propertyValueNode(
       nodes['@declaration.name']?.parent?.childForFieldName('value') ?? undefined,
     );
-    if (value?.type === 'object' || value?.type === 'array') {
+    if (
+      value &&
+      (value.type === 'object' ||
+        value.type === 'array' ||
+        (kind === 'const' && immediateObjectResult(value)))
+    ) {
       // The graph records a const object under Const. Position joins are
       // label-scoped, so a Variable def can otherwise fall back to a
       // same-named object in an outer scope.
@@ -1135,6 +1152,9 @@ function capturePropertyReference(
   definiteBodies: Map<number, boolean>,
 ): void {
   const assignment = nodes['@reference.property-owner'];
+  const key = nodes['@reference.property-key'];
+  if (!assignment && key && directlyConsumedPropertyAlias(key))
+    delete grouped['@reference.property-key'];
   const receiver = nodes['@reference.call.member'] && nodes['@reference.receiver'];
   if (!assignment && receiver?.type === 'identifier') {
     const value = precedingMemberWrite(nodes['@reference.call.member'], previousStatements);
@@ -1208,12 +1228,49 @@ function castOperand(node: SyntaxNode): SyntaxNode | undefined {
   return undefined;
 }
 
-/** Type written after `as` or inside an angle-bracket assertion. */
-function castTarget(node: SyntaxNode): SyntaxNode | undefined {
-  if (node.type === 'as_expression') return codeChildren(node).at(-1);
-  if (node.type !== 'type_assertion') return undefined;
-  const typeArguments = node.namedChildren.find((c) => c?.type === 'type_arguments');
-  return typeArguments ? codeChildren(typeArguments)[0] : undefined;
+/** A destructuring pattern has no object binding to receive these fields.
+ * Its parameter pass already projects each property onto its local name. */
+function isParameterPatternField(field: SyntaxNode | undefined) {
+  if (field?.type !== 'property_signature') return false;
+  let parent = field.parent?.parent;
+  while (parent?.type === 'parenthesized_type' || parent?.type === 'union_type')
+    parent = parent.parent;
+  const parameter = parent?.type === 'type_annotation' && parent.parent;
+  if (
+    !parameter ||
+    (parameter.type !== 'required_parameter' && parameter.type !== 'optional_parameter')
+  )
+    return false;
+  const pattern = parameter.childForFieldName('pattern');
+  return pattern?.type === 'object_pattern' || pattern?.type === 'array_pattern';
+}
+
+/** Preserve the public type separately from the scope owning the function body. */
+function recordAssignedCallable(fn: SyntaxNode, anchor: Capture, facts: ReceiverFacts) {
+  if (!callableKinds.has(fn.type)) return;
+  const owner = initializerParent(fn);
+  if (owner?.type !== 'variable_declarator') return;
+  recordCallableType(assignedCallableType(owner, fn), anchor, facts);
+}
+
+function recordCallableType(
+  type: SyntaxNode | null | undefined,
+  anchor: Capture,
+  facts: ReceiverFacts,
+) {
+  if (!type) return;
+  const key = sourceRangeKey(anchor.range);
+  facts.annotatedCallables ??= {};
+  if (type.type === 'function_type') {
+    facts.annotatedCallables[key] = {
+      range: nodeToCapture('@scope.function', type).range,
+      arity: computeTsArityMetadata(type, true),
+    };
+    return;
+  }
+  if (type.type === 'predefined_type') {
+    facts.annotatedCallables[key] = type.text === 'any' ? 'untyped' : 'noncallable';
+  } else facts.annotatedCallables[key] = 'indirect';
 }
 
 function recordValueAlias(target: SyntaxNode, anchor: Capture, facts: ReceiverFacts) {
@@ -1240,6 +1297,10 @@ function captureValueAlias(
   const value = declared.childForFieldName('value');
   const target = value?.type === 'instantiation_expression' ? codeChildren(value)[0] : value;
   if (target) recordValueAlias(target, anchor, facts);
+  if (target?.type === 'identifier') {
+    const annotation = declared.childForFieldName('type');
+    if (annotation) recordCallableType(unwrappedType(annotation.lastNamedChild), anchor, facts);
+  }
 }
 
 function awaitReceiverChain(
@@ -1561,6 +1622,7 @@ export function emitTsScopeCaptures(
     if (
       Object.keys(grouped).length === 0 ||
       closureFieldInitializer(groupedNodes['@declaration.property']) ||
+      isParameterPatternField(groupedNodes['@type-binding.annotation']) ||
       !classifyMemberAccess(grouped, groupedNodes)
     )
       continue;
@@ -1981,6 +2043,7 @@ export function emitTsScopeCaptures(
     if (declAnchor !== undefined) {
       const fnNode = findFunctionNode(tree.rootNode, declAnchor.range, declAnchorNode);
       if (fnNode !== null) {
+        recordAssignedCallable(fnNode, declAnchor, receiverFacts);
         const arity = computeTsArityMetadata(fnNode, !!grouped['@declaration.overload-signature']);
         if (grouped['@declaration.overload-signature']) {
           const position = overloadImplementation(fnNode);
@@ -2597,6 +2660,7 @@ const CONSTRUCTOR_WRAPPER_TYPES: ReadonlySet<string> = new Set([
   'parenthesized_expression',
   'satisfies_expression',
   'as_expression',
+  'type_assertion',
   'non_null_expression',
 ]);
 
@@ -2624,10 +2688,10 @@ const ASSERTION_TARGET_TYPES: ReadonlySet<string> = new Set([
  * `const u = (new User())`, `((new User()))`, `new User() satisfies Shape`,
  * `(new User() satisfies Shape)!` — bind `u` to the constructed class.
  *
- * Parentheses, `satisfies` and `!` never change the value's type. An `as`
- * does, so the stack is given the same two bindings the query gives an
+ * Parentheses, `satisfies` and `!` preserve the owner. An assertion can
+ * change it, so the stack gets the same two bindings the query gives an
  * unwrapped `new X() as T`: the constructor (`constructor-inferred`) and,
- * for the outermost `as`, its target (`@type-binding.assertion`, which
+ * for the outermost assertion, its target (`@type-binding.assertion`, which
  * outranks it). interpretTsTypeBinding drops a non-discriminating target
  * (`any`, `unknown`), so `(new X() as any)` still binds X while
  * `(new X() as Y)` binds Y. A query pattern matches one fixed nesting depth,
@@ -2646,7 +2710,7 @@ function synthesizeWrappedConstructorBindings(root: SyntaxNode, out: CaptureMatc
     const wrapped = nameNode?.type === 'identifier' ? peelConstructorWrappers(node) : null;
     if (nameNode === null || wrapped === null) continue;
     wrappedNames.add(canonicalTypeScriptName(nameNode.text));
-    const { stack, constructorNode, outermostAs } = wrapped;
+    const { stack, constructorNode } = wrapped;
     const queryBound =
       constructorNode.type === 'identifier' && QUERY_BOUND_WRAPPER_STACKS.has(stack.join('>'));
     if (!queryBound) {
@@ -2660,17 +2724,33 @@ function synthesizeWrappedConstructorBindings(root: SyntaxNode, out: CaptureMatc
         ),
       );
     }
-    // A directly `as`-valued declarator already gets its assertion from the query.
-    const target = stack[0] === 'as_expression' ? null : assertionTarget(outermostAs);
-    if (target !== null) {
-      additions.push(typeBindingMatch(node, nameNode, target, '@type-binding.assertion'));
-    }
-    if (outermostAs && node.childForFieldName('type')) {
+    if (captureConstructorCast(node, nameNode, wrapped, additions))
       declaredCastSites.add(sourceRangeKey(nodeToCapture('@type-binding.name', nameNode).range));
-    }
   }
   mergeWrappedBindings(out, additions, wrappedNames);
   return declaredCastSites;
+}
+
+/** Emit the unqueried targets. Return true when the existing captures need
+ * a declared-type precedence check or a container's full spelling. */
+function captureConstructorCast(
+  node: SyntaxNode,
+  name: SyntaxNode,
+  wrapped: WrappedConstructor,
+  additions: CaptureMatch[],
+) {
+  const written = wrapped.outermostAs && castTarget(wrapped.outermostAs);
+  if (!written) return false;
+  const target = assertionTarget(written);
+  const queried = wrapped.stack[0] === 'as_expression' && ASSERTION_TARGET_TYPES.has(written.type);
+  if (target && !queried)
+    additions.push(typeBindingMatch(node, name, target, '@type-binding.assertion'));
+  const declared = node.childForFieldName('type');
+  if (!declared) return target?.type === 'generic_type' || target?.type === 'array_type';
+  const annotation = declared.lastNamedChild;
+  const type = annotation?.type === 'parenthesized_type' && assertionTarget(annotation);
+  if (type) additions.push(typeBindingMatch(node, name, type, '@type-binding.annotation'));
+  return true;
 }
 
 /** Distinguish a written variable type from an equally strong cast on its initializer. */
@@ -2680,12 +2760,20 @@ function preferDeclaredTypesInConstructorCasts(
 ): CaptureMatch[] {
   if (sites.size === 0) return matches;
   const informative = new Set<string>();
-  for (const match of matches) {
+  for (const [index, match] of matches.entries()) {
     const name = match['@type-binding.name'];
-    if (!name || !match['@type-binding.annotation']) continue;
+    const annotation = match['@type-binding.annotation'];
+    if (!name || (!annotation && !match['@type-binding.assertion'])) continue;
     const site = sourceRangeKey(name.range);
-    if (sites.has(site) && interpretTsTypeBinding(match)) informative.add(site);
+    if (!sites.has(site)) continue;
+    // Preserve a collection until element access. Readonly and Awaited
+    // project a value's members without introducing a container.
+    const type = match['@type-binding.type'];
+    if (type && !/^(?:Readonly|Awaited)</u.test(type.text) && reducesToContainedType(type.text))
+      matches[index] = { ...match, '@type.projection': { ...type, name: '@type.projection' } };
+    if (annotation && interpretTsTypeBinding(matches[index])) informative.add(site);
   }
+  if (!informative.size) return matches;
   return matches.filter((match) => {
     const name = match['@type-binding.assertion'] && match['@type-binding.name'];
     return !name || !informative.has(sourceRangeKey(name.range));
@@ -2708,8 +2796,11 @@ function peelConstructorWrappers(declarator: SyntaxNode): WrappedConstructor | n
   let outermostAs: SyntaxNode | null = null;
   while (value !== null && CONSTRUCTOR_WRAPPER_TYPES.has(value.type)) {
     stack.push(value.type);
-    if (value.type === 'as_expression') outermostAs ??= value;
-    value = value.namedChildren.find((child) => !child.isExtra) ?? null;
+    if (value.type === 'as_expression' || value.type === 'type_assertion') outermostAs ??= value;
+    value =
+      value.type === 'type_assertion'
+        ? (castOperand(value) ?? null)
+        : (value.namedChildren.find((child) => !child.isExtra) ?? null);
   }
   if (stack.length === 0 || value?.type !== 'new_expression') return null;
   const constructorNode = value.childForFieldName('constructor');
@@ -2718,32 +2809,39 @@ function peelConstructorWrappers(declarator: SyntaxNode): WrappedConstructor | n
   return typeName ? { stack, constructorNode, typeName, outermostAs } : null;
 }
 
-/** The target type of `asNode` when the query's assertion patterns accept it. */
-function assertionTarget(asNode: SyntaxNode | null): SyntaxNode | null {
-  if (asNode === null) return null;
-  let target = asNode.lastNamedChild;
-  if (target?.isExtra) {
-    // A previous-sibling lookup scans from the start of the parent in Tree-sitter.
-    const children = asNode.namedChildren;
-    let i = children.length - 1;
-    while (i >= 0 && children[i].isExtra) i--;
-    target = children[i] ?? null;
+/** Only discard arms that contribute no member. Keep competing owners
+ * together for the existing union and intersection resolution policies. */
+function assertionTarget(written: SyntaxNode): SyntaxNode | null {
+  let target = unwrappedType(written);
+  while (target?.type === 'union_type' || target?.type === 'intersection_type') {
+    const union = target.type === 'union_type';
+    const arms = codeChildren(target).filter((node) => {
+      if (!union) return node.type !== 'object_type' || codeChildren(node).length > 0;
+      return node.type !== 'literal_type' || (node.text !== 'null' && node.text !== 'undefined');
+    });
+    if (arms.length !== 1) return target;
+    target = unwrappedType(arms[0]);
   }
-  return target && ASSERTION_TARGET_TYPES.has(target.type) ? target : null;
+  if (!target) return null;
+  return target.type === 'array_type' || ASSERTION_TARGET_TYPES.has(target.type) ? target : null;
 }
 
 function typeBindingMatch(
   declarator: SyntaxNode,
   nameNode: SyntaxNode,
   typeNode: SyntaxNode,
-  anchor: '@type-binding.constructor' | '@type-binding.assertion',
+  anchor: '@type-binding.constructor' | '@type-binding.assertion' | '@type-binding.annotation',
   typeText = typeNode.text,
 ): CaptureMatch {
-  return {
+  const match: Record<string, Capture> = {
     '@type-binding.name': syntheticCapture('@type-binding.name', nameNode, nameNode.text),
     '@type-binding.type': syntheticCapture('@type-binding.type', typeNode, typeText),
     [anchor]: syntheticCapture(anchor, declarator, declarator.text),
   };
+  // A qualifier in a compound type belongs to one arm, not the whole binding.
+  if (typeNode.type === 'union_type' || typeNode.type === 'intersection_type')
+    match['@type.projection'] = syntheticCapture('@type.projection', typeNode, '');
+  return match;
 }
 
 /**

@@ -31,6 +31,17 @@ export interface ReceiverFacts {
   importedResults?: { scope: ScopeId; name: string; at: ReferenceSite['atRange']; getter?: true }[];
   /** A type application is syntax on the call, independent of its value arguments. */
   explicitCallTypes?: Record<string, true | readonly string[]>;
+  /** Assignment annotations can expose a different callable signature from the initializer. */
+  annotatedCallables?: Record<
+    string,
+    | 'indirect'
+    | 'untyped'
+    | 'noncallable'
+    | {
+        range: ReferenceSite['atRange'];
+        arity: ReturnType<typeof import('./arity-metadata.js').computeTsArityMetadata>;
+      }
+  >;
   /** Namespace import assignments can introduce both a type and a value.
    * Following them as instance assignments loses the type's declaration scope. */
   namespaceAliases?: {

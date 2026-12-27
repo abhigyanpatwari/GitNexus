@@ -100,6 +100,7 @@ export interface EmitCallableValueFlowInput {
   readonly onWarn?: (warning: CallableValueFlowWarning) => void;
   /** When set, skip a second `collectDeferredIndirectSites` walk. */
   readonly deferredIndirectSites?: ReadonlySet<string>;
+  readonly invocationFilters?: DeferredIndirectCollection['invocationFilters'];
   /** Member invokes whose direct registrations are owned by property dispatch.
    * If the fan-out cap allows emission, calleeIds already carries those targets into actual→formal flow. */
   readonly handledPropertyCalls?: ReadonlySet<string>;
@@ -112,8 +113,14 @@ export interface EmitCallableValueFlowInput {
   readonly separateStaticAndInstanceMethods?: boolean;
 }
 
+interface InvocationFilter {
+  readonly range: Range;
+  readonly accepts: (definition: SymbolDefinition) => boolean;
+}
+
 export interface DeferredIndirectCollection {
   readonly sites: ReadonlySet<string>;
+  readonly invocationFilters?: ReadonlyMap<string, InvocationFilter>;
   readonly callSignaturesBySite: ReadonlyMap<string, CallableFlowExpectedSignature>;
 }
 
@@ -140,7 +147,9 @@ export function collectDeferredIndirectSites(
 export function collectDeferredIndirectCollection(
   parsedFiles: readonly ParsedFile[],
   scopes?: ScopeResolutionIndexes,
+  filter?: ScopeResolver['callableValueFilter'],
 ): DeferredIndirectCollection {
+  let invocationFilters: Map<string, InvocationFilter> | undefined;
   const out = new Set<string>();
   const callSignaturesBySite = new Map<string, CallableFlowExpectedSignature>();
   // Ordinary methods also produce formal/argument facts. Without an invoke
@@ -178,7 +187,14 @@ export function collectDeferredIndirectCollection(
     for (const site of parsed.referenceSites) {
       if (site.kind !== 'call') continue;
       const key = callableFlowSiteKey(parsed.filePath, site.atRange);
-      if (invokeKeys.has(key)) canonical.add(key);
+      if (invokeKeys.has(key)) {
+        canonical.add(key);
+        const accepts = scopes && filter?.(site, parsed.filePath, scopes);
+        if (accepts) {
+          invocationFilters ??= new Map();
+          invocationFilters.set(key, { range: site.atRange, accepts });
+        }
+      }
       if (!argumentKeys.has(key)) continue;
       const signature: CallableFlowExpectedSignature = {
         ...(site.arity !== undefined ? { parameterCount: site.arity } : {}),
@@ -222,7 +238,7 @@ export function collectDeferredIndirectCollection(
     }
   }
   if (out.size === 0) callSignaturesBySite.clear();
-  return { sites: out, callSignaturesBySite };
+  return { sites: out, callSignaturesBySite, ...(invocationFilters && { invocationFilters }) };
 }
 
 function flowCellOperand(site: CallableFlowSite): CallableFlowOperand | undefined {
@@ -677,8 +693,9 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
   }
 
   for (const invoke of invokes) {
+    const callKey = callableFlowSiteKey(invoke.filePath, invoke.site.callSite);
+    const filter = input.invocationFilters?.get(callKey);
     addWorkItem(() => {
-      const callKey = callableFlowSiteKey(invoke.filePath, invoke.site.callSite);
       const targets = operandTargets(invoke.filePath, invoke.site.callee);
       if (targets.overflow || targets.targets.size > MAX_CALLABLE_VALUE_TARGETS) {
         if (!dynamicOverflow.has(callKey)) {
@@ -701,6 +718,15 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
         targetIndexes,
         input.graph,
       );
+      // Nested calls may start at the same position. A restriction belongs
+      // only to this exact expression and must precede argument propagation.
+      if (
+        filter &&
+        filter.range.endLine === invoke.site.callSite.endLine &&
+        filter.range.endCol === invoke.site.callSite.endCol
+      ) {
+        for (const [id, target] of expanded) if (!filter.accepts(target.def)) expanded.delete(id);
+      }
       const history = dynamicTargetHistory.get(callKey) ?? new Set<string>();
       for (const id of expanded.keys()) history.add(id);
       dynamicTargetHistory.set(callKey, history);
@@ -1574,6 +1600,7 @@ function qualifiedBindingKey(
   operand: CallableFlowOperand,
   qualified: string,
   scopes: ScopeResolutionIndexes,
+  destination: boolean,
   position?: Range,
 ) {
   const member = publishedOperand(qualified, operand.name, operand.inScope, scopes, position);
@@ -1591,14 +1618,22 @@ function qualifiedBindingKey(
     (operand.expressionKind !== 'bound-member' || !qualified.endsWith('.' + operand.name))
   )
     return;
-  let owner = operand.inScope;
-  if (scopes.scopeTree.getScope(owner)?.kind === 'Block') {
+  let owner = scopes.scopeTree.getScope(operand.inScope);
+  if (owner?.kind === 'Block') {
     const root = qualified.slice(0, qualified.indexOf('.'));
-    const claim = lookupNameClaim(owner, root, scopes, { purpose: 'value', position });
-    if (claim.scope && deferredRead(scopes, owner, claim.scope.id) === undefined)
-      owner = claim.scope.id;
+    const claim = lookupNameClaim(owner.id, root, scopes, { purpose: 'value', position });
+    if (claim.scope && deferredRead(scopes, owner.id, claim.scope.id) === undefined)
+      owner = claim.scope;
   }
-  return `${filePath}\0${owner}\0${qualified}`;
+  const key = `${filePath}\0${owner?.id ?? operand.inScope}\0${qualified}`;
+  const writes = owner?.lookupPolicy?.callableWrites;
+  if (!writes || !Object.hasOwn(writes, qualified)) return key;
+  // Replacing the receiver also starts a new member value.
+  const receiver = qualified.slice(0, qualified.indexOf('.'));
+  const current = Object.hasOwn(writes, receiver)
+    ? assignedValueKey(key, writes[receiver], operand, false)
+    : key;
+  return assignedValueKey(current, writes[qualified], operand, destination);
 }
 
 /** A pointer initializer may itself name a namespace function. Require
@@ -1737,7 +1772,14 @@ function canonicalBindingKey(
 ): string {
   if (operand.qualifiedName !== undefined) {
     const position = operand.atRange.startLine > 0 ? operand.atRange : undefined;
-    const member = qualifiedBindingKey(filePath, operand, operand.qualifiedName, scopes, position);
+    const member = qualifiedBindingKey(
+      filePath,
+      operand,
+      operand.qualifiedName,
+      scopes,
+      destination,
+      position,
+    );
     if (member !== undefined) return member;
   }
   const lexical = lexicalBindingScope(filePath, operand, scopes, destination);

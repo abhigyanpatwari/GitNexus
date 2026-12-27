@@ -1280,7 +1280,8 @@ function rejectsEnumRecordKey(
   if (token?.startsWith('p:') || token?.startsWith('h:'))
     return !keys.some((key) => propertyToken(key) === token);
   if (operand === 'string' && keys.every((k) => stringKey(k) === 'numeric-string')) return true;
-  return operand === 'symbol' || operand === 'property-key';
+  // A signed identifier widens to number even when its value is an enum key.
+  return operand === 'number' || operand === 'symbol' || operand === 'property-key';
 }
 
 function tsOperandType(value: string, via: IndexRoute): OperandType | undefined {

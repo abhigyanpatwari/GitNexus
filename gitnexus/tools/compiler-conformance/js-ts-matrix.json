@@ -90,7 +90,17 @@
           ]
         },
         "typescript/test/resolution/anonymous-default-asi.test.ts",
-        "javascript/test/resolution/export-attributes.test.ts"
+        {
+          "test": "javascript/test/resolution/export-attributes.test.ts",
+          "cases": [
+            "keeps re-export ownership and original WithClause ranges in js",
+            "keeps re-export ownership and original WithClause ranges in ts",
+            "distinguishes split attributes from a block after a with property in js",
+            "distinguishes split attributes from a block after a with property in ts",
+            "checks attribute keys, values, ASI and statement ownership in js",
+            "checks attribute keys, values, ASI and statement ownership in ts"
+          ]
+        }
       ]
     },
     {
@@ -476,14 +486,64 @@
         "typescript/test/resolution/ast-helpers-object-literal-binding.test.ts",
         "typescript/test/resolution/javascript-numeric-property-keys.test.ts",
         "typescript/test/resolution/object-literal-method-exports.test.ts",
-        "typescript/test/resolution/typescript-empty-method-key.test.ts"
+        "typescript/test/resolution/typescript-empty-method-key.test.ts",
+        {
+          "test": "typescript/test/resolution/qualified-callable-writes.test.ts",
+          "cases": [
+            "orders local receiver and method writes independently in app.js",
+            "orders local receiver and method writes independently in app.ts"
+          ]
+        },
+        {
+          "test": "typescript/test/resolution/direct-literal-calls.test.ts",
+          "cases": [
+            "resolves immediate object calls at their value declarations in app.js",
+            "resolves immediate object calls at their value declarations in app.ts",
+            "resolves immediate object calls at their value declarations in app.tsx",
+            "follows immediate calls through literal keys and wrapped values in app.js",
+            "follows immediate calls through literal keys and wrapped values in app.ts",
+            "follows immediate calls through literal keys and wrapped values in app.tsx",
+            "keeps grouped and nullable inline methods separate from accessors",
+            "resolves a field-only return without calling a returned getter as a method"
+          ]
+        },
+        {
+          "test": "typescript/test/resolution/immediate-object-call.test.ts",
+          "cases": [
+            "isolates directly read object properties from unrelated registrations in app.js",
+            "isolates directly read object properties from unrelated registrations in app.ts",
+            "isolates directly read object properties from unrelated registrations in app.tsx",
+            "retains each literal value read after a conditional write in app.js",
+            "retains each literal value read after a conditional write in app.ts",
+            "retains each literal value read after a conditional write in app.tsx",
+            "checks the declared signature at an installed function’s original call site"
+          ]
+        }
       ]
     },
     {
       "feature": "Labelled blocks followed by expressions",
       "reference": "statements",
       "contract": "A leading brace in statement position opens a block. Preserve its label, the calls inside it and the following statement's targets without calling or indexing the block. Keep object expressions in expression position.",
-      "tests": ["typescript/test/resolution/statement-blocks.test.ts"]
+      "tests": [
+        {
+          "test": "typescript/test/resolution/statement-blocks.test.ts",
+          "cases": [
+            "separates labelled blocks from the following expression in main.js",
+            "separates labelled blocks from the following expression in main.ts",
+            "separates labelled blocks from the following expression in main.tsx",
+            "preserves the module boundary, expression and identifier spans in main.js",
+            "preserves the module boundary, expression and identifier spans in main.ts",
+            "preserves the module boundary, expression and identifier spans in main.tsx",
+            "keeps real object expressions and rejects unproven label boundaries in main.js",
+            "keeps real object expressions and rejects unproven label boundaries in main.ts",
+            "keeps real object expressions and rejects unproven label boundaries in main.tsx",
+            "keeps statement calls and real object access distinct on replay in main.js",
+            "keeps statement calls and real object access distinct on replay in main.ts",
+            "keeps statement calls and real object access distinct on replay in main.tsx"
+          ]
+        }
+      ]
     },
     {
       "feature": "Iteration and destructuring",
@@ -627,12 +687,43 @@
             "keeps explicitly selected interface results for an instance method with no free function",
             "binds explicit generic receivers through grouped calls, projections and inherited thenables",
             "uses the declared callback result, lexical alias and owner of the selected type argument",
-            "selects methods on the exact inline parameter or return annotation"
+            "selects methods on the exact inline parameter or return annotation",
+            "follows selected inline method returns through immediate calls and immutable copies",
+            "resolves fields of inline contracts in their own declaration scope",
+            "keeps the inferred declaration through writes without losing an uninitialized local",
+            "retains mutable literal method declarations across copies and structural writes",
+            "checks inferred literal arguments and preserves ambiguity through accessors and spread",
+            "uses the constructor visible at each copy and keeps conditional writes from taking over",
+            "ends a concrete receiver at the next write and retains each earlier copy",
+            "preserves type parameters on assigned callables and rejects invalid specializations",
+            "uses the public callable type through parentheses, assertions and non-null wrappers",
+            "checks inferred bounds without rechecking explicitly erased argument types",
+            "checks generic optional slots and aliased suffixes of tuple rest parameters",
+            "checks generic object properties only against the exact unannotated initializer",
+            "checks ordinary calls against the declared callable instead of its implementation",
+            "binds an asserted initializer across a type argument comment",
+            "resolves aliases in a tuple spread before checking the fixed suffix",
+            "checks tuple lengths even when an argument has an opaque result",
+            "checks all immutable copies at their original declarations"
           ]
         },
         "typescript/test/resolution/generic-interface-dispatch.test.ts",
         "typescript/test/resolution/generic-field-receiver-matrix.test.ts",
-        "typescript/test/resolution/overload-method-contracts.test.ts"
+        "typescript/test/resolution/overload-method-contracts.test.ts",
+        {
+          "test": "typescript/test/resolution/constructor-assertions.test.ts",
+          "cases": [
+            "keeps asserted and constructed owners distinct in app.ts",
+            "keeps asserted and constructed owners distinct in app.tsx",
+            "keeps Array.find separate from the asserted element and Readonly value methods",
+            "preserves let receiver ownership alone",
+            "preserves let receiver ownership with an unrelated constructor",
+            "narrows an inferred union at its own write and discards an erased stale receiver",
+            "preserves JavaScript receiver writes alone",
+            "preserves JavaScript receiver writes with an unrelated assignment",
+            "keeps earlier union assignments when a later write has no proven receiver"
+          ]
+        }
       ]
     },
     {
@@ -644,7 +735,12 @@
           "test": "typescript/test/resolution/overload-empty-call.test.ts",
           "cases": [
             "selects a zero-argument signature without admitting the optional implementation",
-            "filters method overloads by explicit type arguments before matching values"
+            "filters method overloads by explicit type arguments before matching values",
+            "checks fixed, optional and repeated slots in tuple rest overloads",
+            "anchors the required suffix after a variable tuple prefix",
+            "omits trailing tuple slots admitting void without skipping later required slots",
+            "keeps a slot required when any or unknown absorbs void",
+            "keeps grouped void, alias and fixed-prefix arity tied to the selected declaration"
           ]
         },
         "typescript/test/resolution/overload-single-signature.test.ts",

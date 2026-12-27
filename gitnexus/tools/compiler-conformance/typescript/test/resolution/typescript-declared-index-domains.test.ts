@@ -17,6 +17,10 @@ export function wrongFraction(xs:Record<Flag,User>){return xs[-F].save();}
 export function wrongFormatted(xs:Record<Flag,User>){return xs[\`field\${1}\`].save();}
 export function rightZero(xs:Record<Flag,User>){return xs[Zero].save();}
 export function rightNarrow(xs:User[],k:unknown){if(typeof k==='number') return (()=>xs[k].save())();}
+export function wrongSignedZero(xs:Record<Flag,User>){return xs[+Zero].save();}
+export function wrongNumber(xs:Record<Flag,User>,k:number){return xs[k].save();}
+export function rightNegativeZero(xs:Record<Flag,User>){return xs[-0].save();}
+export function rightNumeric(xs:Record<number,User>){return xs[-F].save();}
 `;
 const fixture = useFixture(
   'ts-declared-index-domains',
@@ -34,6 +38,8 @@ it('follows a declared key domain through a mapped type, base and unshadowed clo
     'wrongBlock',
     'wrongFraction',
     'wrongFormatted',
+    'wrongSignedZero',
+    'wrongNumber',
   ]) {
     expect(
       saves.some((e) => e.source === name),
@@ -59,6 +65,8 @@ it('follows a declared key domain through a mapped type, base and unshadowed clo
       'rel:CALLS:Function:app.ts:rightZero->Method:app.ts:User.save#0:17:55:17:70',
       'rel:CALLS:Function:app.ts:rightNarrow->Function:app.ts:rightNarrow.fn@17:81:18:80:18:100',
       'rel:CALLS:Function:app.ts:rightNarrow.fn@17:81->Method:app.ts:User.save#0:18:85:18:97',
+      'rel:CALLS:Function:app.ts:rightNegativeZero->Method:app.ts:User.save#0:21:63:21:76',
+      'rel:CALLS:Function:app.ts:rightNumeric->Method:app.ts:User.save#0:22:60:22:73',
     ].sort(),
   );
 });

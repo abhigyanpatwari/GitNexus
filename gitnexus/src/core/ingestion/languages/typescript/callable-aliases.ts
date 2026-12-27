@@ -1,3 +1,5 @@
+import { outerReference, singleReturnExpression } from './default-factory.js';
+import { MAX_CHAIN_DEPTH } from '../../utils/call-analysis.js';
 import type { Capture, CaptureMatch, Range, ScopeId } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
@@ -41,6 +43,133 @@ function propertyName(node: SyntaxNode | null) {
   if (node.type === 'property_identifier' || node.type === 'shorthand_property_identifier')
     return canonicalTypeScriptName(node.text);
   return methodPropertyName(node);
+}
+
+// Every field of a wide literal can share the same access. Check its
+// getter once, including uses of the receiver captured by nested arrows.
+const getterByAccess = new WeakMap<SyntaxNode['tree'], Map<number, boolean | Set<string>>>();
+
+function selectsLiteralGetter(access: SyntaxNode, object: SyntaxNode, name: string) {
+  let getters = getterByAccess.get(access.tree);
+  if (!getters) {
+    getters = new Map();
+    getterByAccess.set(access.tree, getters);
+  }
+  const known = getters.get(access.id);
+  if (known !== undefined) return known;
+  const field = literalBindings(object)?.get(name);
+  const body =
+    field?.type === 'method_definition' && field.firstChild?.type === 'get'
+      ? field.childForFieldName('body')
+      : null;
+  // A bare receiver can expose every field. A read of this.x cannot
+  // expose a sibling this.y merely because both contain a callable.
+  let exposed: boolean | Set<string> = false;
+  for (const receiver of body?.descendantsOfType('this') ?? []) {
+    const value = outerReference(receiver);
+    const member = value.parent;
+    if (member?.childForFieldName('object')?.id !== value.id) {
+      exposed = true;
+      break;
+    }
+    const key = propertyName(
+      member.childForFieldName('property') ?? member.childForFieldName('index'),
+    );
+    if (!key) continue;
+    if (!exposed) exposed = new Set();
+    exposed.add(key);
+  }
+  getters.set(access.id, exposed);
+  return exposed;
+}
+
+// A literal consumed by a property access does not register its keys on
+// unrelated receivers. A shorter path or a getter can expose the receiver.
+export function directlyConsumedPropertyAlias(key: SyntaxNode): boolean {
+  const field = key.parent;
+  const object = field?.type === 'pair' ? field.parent : field;
+  if (object?.type !== 'object') return false;
+  let value = outerReference(object);
+  let path: { name: string; owner: SyntaxNode }[] | undefined;
+  for (let pair = value.parent; pair?.type === 'pair'; pair = value.parent) {
+    const name = propertyName(pair.childForFieldName('key'));
+    if (
+      !name ||
+      name === '__proto__' ||
+      pair.parent?.type !== 'object' ||
+      path?.length === MAX_CHAIN_DEPTH - 1
+    )
+      return false;
+    path ??= [];
+    path.push({ name, owner: pair.parent });
+    value = outerReference(pair.parent);
+  }
+  for (;;) {
+    const access = value.parent;
+    if (
+      (access?.type !== 'member_expression' && access?.type !== 'subscript_expression') ||
+      access.childForFieldName('object')?.id !== value.id
+    )
+      return false;
+    const expected = path?.pop();
+    const keyNode = access.childForFieldName('property') ?? access.childForFieldName('index');
+    const name = propertyName(keyNode);
+    if (!name) return true;
+    if (expected?.name !== name) {
+      const exposed = selectsLiteralGetter(access, expected?.owner ?? object, name);
+      return (
+        exposed !== true && (!exposed || !exposed.has(expected?.name ?? propertyName(key) ?? ''))
+      );
+    }
+    value = outerReference(access);
+  }
+}
+
+/** Only walk through literal data fields. A getter can return anything. */
+function immediateLiteralField(callee: SyntaxNode | undefined, depth = 0): SyntaxNode | undefined {
+  if (depth >= MAX_CHAIN_DEPTH) return;
+  if (callee?.type !== 'member_expression' && callee?.type !== 'subscript_expression') return;
+  let object = propertyValueNode(callee.childForFieldName('object') ?? undefined);
+  if (object?.type !== 'object') {
+    const parent = immediateLiteralField(object, depth + 1);
+    object = propertyValueNode(parent?.childForFieldName('value') ?? undefined);
+  }
+  if (object?.type !== 'object') return;
+  const key = propertyName(
+    callee.childForFieldName('property') ?? callee.childForFieldName('index'),
+  );
+  return key ? literalBindings(object)?.get(key) : undefined;
+}
+
+/** A selected object literal and a getter returning its literal receiver
+ * both produce a fresh object. Reading an existing binding does not. */
+export function immediateObjectResult(value: SyntaxNode | undefined): SyntaxNode | undefined {
+  const field = immediateLiteralField(value);
+  if (field?.type === 'pair') {
+    const selected = propertyValueNode(field.childForFieldName('value') ?? undefined);
+    return selected?.type === 'object' ? selected : undefined;
+  }
+  if (
+    field?.type === 'method_definition' &&
+    field.firstChild?.type === 'get' &&
+    field.parent?.type === 'object' &&
+    propertyValueNode(singleReturnExpression(field))?.type === 'this'
+  )
+    return field.parent;
+}
+
+/** The scope query captures shorthand and a bare identifier paired
+ * with a property identifier. Other keys and wrapped values need a read. */
+export function immediateLiteralMember(callee: SyntaxNode | undefined) {
+  const field = immediateLiteralField(callee);
+  if (!field) return;
+  const value = literalCallable(field);
+  if (value?.type !== 'identifier' && value?.type !== 'shorthand_property_identifier') return;
+  const captured =
+    field.id === value.id ||
+    (field.childForFieldName('key')?.type === 'property_identifier' &&
+      field.childForFieldName('value')?.id === value.id);
+  return { value, captured };
 }
 
 export function literalBindings(object: SyntaxNode) {
@@ -404,15 +533,20 @@ function captureNestedLiterals<Scope>(
     | { root: SyntaxNode; key: string; target: string }
     | { root: SyntaxNode; call: SyntaxNode; inner: SyntaxNode }
   > = [];
-  function recordDataProperty(root: SyntaxNode, owner: Scope, key: string, inner: SyntaxNode) {
+  function unannotatedLiteral(root: SyntaxNode) {
     const declaration = root.parent;
     if (
-      declaration?.type !== 'variable_declarator' ||
-      !declaration.parent ||
-      declaration.childForFieldName('type') ||
-      hasDeclaredType?.(declaration.parent)
+      declaration?.type === 'variable_declarator' &&
+      declaration.parent &&
+      !declaration.childForFieldName('type') &&
+      !hasDeclaredType?.(declaration.parent)
     )
-      return;
+      return declaration;
+  }
+
+  function recordDataProperty(root: SyntaxNode, owner: Scope, key: string, inner: SyntaxNode) {
+    const declaration = unannotatedLiteral(root);
+    if (!declaration) return;
     const identifier = declaration.childForFieldName('name');
     const value = capturedValue(inner, owner, lookup, changed, false);
     if (identifier?.type !== 'identifier' || !value) return;
@@ -425,9 +559,14 @@ function captureNestedLiterals<Scope>(
   }
 
   function inspectDirectMethod(root: SyntaxNode, call: SyntaxNode, field: SyntaxNode | undefined) {
-    if (literalCallable(field)?.type === 'method_definition')
+    const raw = field?.childForFieldName('value');
+    if (raw && callableKinds.has(raw.type)) {
+      // A declared type can expose a different signature from the initializer.
+      if (call.childForFieldName('type_arguments') && unannotatedLiteral(root))
+        pending.push({ root, call, inner: root });
+    } else if (literalCallable(field)?.type === 'method_definition') {
       pending.push({ root, call, inner: root });
-    else unsafe.add(root.id);
+    } else unsafe.add(root.id);
   }
 
   function inspectField(node: SyntaxNode, root: SyntaxNode, owner: Scope) {
@@ -635,8 +774,9 @@ export function localCallableAliases<Scope>(
     const kind = node.parent?.firstChild?.type;
     const change = changed.get(scope)?.get(canonicalTypeScriptName(name.text));
     if (kind !== 'const' && kind !== 'let') return;
-    const value = propertyValueNode(node.childForFieldName('value') ?? undefined);
+    let value = propertyValueNode(node.childForFieldName('value') ?? undefined);
     if (!value) return;
+    if (kind === 'const') value = immediateObjectResult(value) ?? value;
     if (value.type === 'object') recordObject(node, scope, name, value, kind === 'let', change);
     if (kind === 'let' && change?.reassigned) {
       if (valueAliases)

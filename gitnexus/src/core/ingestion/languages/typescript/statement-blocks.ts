@@ -9,11 +9,26 @@ interface BlockChange extends Change {
   statementEnd: number;
 }
 
+// Both grammars can put a re-export's 'with' in a preceding error and
+// split its attributes into a new statement. Leave those to clause recovery.
+function followsAttributeKeyword(statement: SyntaxNode): boolean {
+  let previous = statement.previousSibling;
+  while (previous) {
+    if (previous.type === 'comment') previous = previous.previousSibling;
+    else if (previous.hasError) previous = previous.lastChild;
+    else return previous.parent?.isError === true && previous.text === 'with';
+  }
+  return false;
+}
+
 function leadingObject(root: SyntaxNode, open: number) {
   const object = root.descendantForIndex(open, open + 1).parent;
   if (object?.type !== 'object' || object.hasError) return;
-  for (let node = object.parent; node?.startIndex === open; node = node.parent)
-    if (node.type === 'expression_statement') return { object, statementEnd: node.endIndex };
+  for (let node = object.parent; node?.startIndex === open; node = node.parent) {
+    if (node.type !== 'expression_statement') continue;
+    if (root.hasError && followsAttributeKeyword(node)) return;
+    return { object, statementEnd: node.endIndex };
+  }
 }
 
 // Terminate only the innermost expression. A separator after an enclosing

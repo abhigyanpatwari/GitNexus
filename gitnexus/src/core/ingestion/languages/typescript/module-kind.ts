@@ -91,6 +91,7 @@ export function recordAwaitedValue(filePath: string, facts: ReceiverFacts): void
     !facts.awaitedReceiverCalls &&
     !facts.indexedResults &&
     !facts.explicitCallTypes &&
+    !facts.annotatedCallables &&
     !facts.namespaceAliases
   )
     return;
@@ -412,7 +413,9 @@ export function recordReturnedCallables(filePath: string, facts: ReturnedCallabl
     !facts.calls &&
     !facts.dynamicScopes &&
     !facts.commonJsCalls &&
-    !facts.immediateCalls
+    !facts.immediateCalls &&
+    !facts.memberCalls &&
+    !facts.moduleWrites
   )
     return;
   const scope = pendingDeclarations(filePath);

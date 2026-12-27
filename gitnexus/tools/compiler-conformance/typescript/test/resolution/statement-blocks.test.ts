@@ -122,8 +122,19 @@ export function pick() {
       [
         'Function:' + file + ':pick -> Function:library.js:one',
         'Function:' + file + ':pick -> Function:library.js:two',
+        'Function:' + file + ':pick -> Function:library.js:two',
       ],
       ({ graph }) => {
+        // A free-call aggregate and a located property dispatch share the target.
+        const caller = 'Function:' + file + ':pick->Function:library.js:';
+        assert.deepEqual(
+          Array.from(graph.iterRelationshipsByType('CALLS'), (edge) => edge.id).sort(),
+          ['one', 'two', 'two:5:9:5:33'].map((suffix) => 'rel:CALLS:' + caller + suffix),
+        );
+        assert.deepEqual(
+          Array.from(graph.iterRelationshipsByType('USES'), (edge) => edge.id),
+          ['rel:USES:' + caller + 'two:5:19:5:22'],
+        );
         assert.deepEqual(
           Array.from(graph.iterRelationshipsByType('IMPORTS'), (edge) => [
             edge.sourceId,

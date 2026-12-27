@@ -17,7 +17,10 @@ import {
   sourceBindingForDefinition,
   type SourceBindingResolution,
 } from '../../scope-resolution/source-binding-resolution.js';
-import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
+import {
+  findAllCallableBindingCandidatesInScope,
+  lookupNameClaim,
+} from '../../scope-resolution/scope/walkers.js';
 
 import { sourceRangeKey, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
@@ -29,9 +32,15 @@ import { directFactoryReturn, factoryResultUse } from './default-factory.js';
 import { declarationScope } from './module-kind.js';
 import { beforeEval } from './script-scope.js';
 import { hasCommonJsWrapper } from './module-exports.js';
+import { recordCommonJsMember } from './cjs-export-receiver.js';
+import { rejectsFunctionCall } from './call-arguments.js';
 
 /** Store source spans only. The inner call and the returned closure can live in different files. */
 export interface ReturnedCallables {
+  /** Immediately invoked object fields by the installed identifier's range. */
+  memberCalls?: Record<string, Range>;
+  /** Names a different module can import but cannot treat as stable call targets. */
+  moduleWrites?: readonly string[] | 'dynamic';
   /** Module-body calls by property range, including wrapped callees.
    * A null value withholds dispatch when the property had no proven callable. */
   commonJsCalls?: Record<string, { key: string; range: Range; local?: string } | null>;
@@ -247,27 +256,6 @@ function dynamicAlias(
   return hidden;
 }
 
-const installed = new WeakMap<ScopeResolutionIndexes, WeakMap<ReferenceSite, SymbolDefinition>>();
-
-export const resolveCommonJsMember: NonNullable<ScopeResolver['resolveExternalReceiverMember']> = (
-  site,
-  scopes,
-) => installed.get(scopes)?.get(site);
-
-/** Keep the exact export selected for both immediate reads and closure calls. */
-export function recordCommonJsMember(
-  scopes: ScopeResolutionIndexes,
-  site: ReferenceSite,
-  def: SymbolDefinition,
-) {
-  let targets = installed.get(scopes);
-  if (!targets) {
-    targets = new WeakMap();
-    installed.set(scopes, targets);
-  }
-  targets.set(site, def);
-}
-
 /** A repeated direct assignment can produce a single graph node. Withhold it
  * when its declaration cannot be distinguished from another initializer. */
 function commonJsInitializers(file: ParsedFile) {
@@ -429,6 +417,57 @@ function* immediateCalls(file: ParsedFile, indexes: ScopeResolutionIndexes) {
   }
 }
 
+// A read-only import can refer to a binding its defining module still writes.
+// Build the index only on the first cross-file immediate invocation.
+function reassignedModuleBindings(files: readonly ParsedFile[]) {
+  const written = new Map<string, ReadonlySet<string> | 'dynamic'>();
+  for (const file of files) {
+    const names = declarationScope(file.captureSideChannel)?.returnedCallables?.moduleWrites;
+    if (names) written.set(file.filePath, names === 'dynamic' ? names : new Set(names));
+  }
+  return written;
+}
+
+// The property spelling is never a rename site for the function. Only a
+// unique, stable declaration at the value's own lexical position can supply it.
+function immediateMemberTarget(
+  value: ReferenceSite,
+  file: ParsedFile,
+  indexes: ScopeResolutionIndexes,
+  dynamic: ReturnType<typeof dynamicScopesAt>,
+) {
+  const candidates = findAllCallableBindingCandidatesInScope(value.inScope, value.name, indexes, {
+    position: value.atRange,
+    purpose: 'value',
+  });
+  if (candidates.length !== 1 || candidates[0].def.type !== 'Function') return;
+  if (dynamic && dynamicLookup(dynamic, file, { ...value, callForm: 'free' }, indexes)) return;
+  return candidates[0].def;
+}
+
+function* readImmediateMembers(file: ParsedFile, indexes: ScopeResolutionIndexes) {
+  const calls = declarationScope(file.captureSideChannel)?.returnedCallables?.memberCalls;
+  if (!calls) return;
+  // Index just these installed values. Reuse the original invocation so
+  // validation sees its spreads, type arguments and argument bindings.
+  const values = new Map<string, ReferenceSite>();
+  for (const value of file.referenceSites) {
+    if (value.kind !== 'value-ref') continue;
+    const range = calls[sourceRangeKey(value.atRange)];
+    if (range) values.set(sourceRangeKey(range), value);
+  }
+  const dynamic = dynamicScopesAt(file);
+  const typed = /\.[cm]?tsx?$/iu.test(file.filePath);
+  for (const site of file.referenceSites) {
+    if (site.kind !== 'call') continue;
+    const value = values.get(sourceRangeKey(site.atRange));
+    if (!value) continue;
+    const target = immediateMemberTarget(value, file, indexes, dynamic);
+    if (!target || (typed && rejectsFunctionCall(target, site, indexes, file.filePath))) continue;
+    yield { site, target };
+  }
+}
+
 /** Require a single resolved factory before attributing any call to its result. */
 export const emitReturnedCalls: NonNullable<ScopeResolver['emitPostResolutionEdges']> = (
   graph,
@@ -438,7 +477,18 @@ export const emitReturnedCalls: NonNullable<ScopeResolver['emitPostResolutionEdg
   { sourceBindings, recordSourceBinding },
 ) => {
   const seen = new Set<string>();
+  let written: ReturnType<typeof reassignedModuleBindings> | undefined;
+  function hasChangedExport(file: ParsedFile, target: SymbolDefinition) {
+    if (target.filePath === file.filePath) return false;
+    written ??= reassignedModuleBindings(files);
+    const names = written.get(target.filePath);
+    return names === 'dynamic' || names?.has(target.qualifiedName);
+  }
   function emitLocalInvocations(file: ParsedFile) {
+    for (const { site, target } of readImmediateMembers(file, indexes)) {
+      if (hasChangedExport(file, target)) continue;
+      tryEmitEdge(graph, indexes, lookup, site, target, 'property-dispatch', seen);
+    }
     for (const { site, target } of immediateCalls(file, indexes))
       tryEmitEdge(graph, indexes, lookup, site, target, 'local-call', seen);
     for (const { site, target } of commonJsDeclarationWrites(file, indexes)) {

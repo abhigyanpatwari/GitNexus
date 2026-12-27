@@ -1,4 +1,5 @@
 import { it } from 'node:test';
+import { compilerReport } from '../../compiler-report.mjs';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 
 it('retains derived generic inputs when a guard tests their own base', async () => {
@@ -941,5 +942,513 @@ export function mutated(x: { read(): number }) { x = new Other(); return x.read(
       'Function:app.ts:mutated -> Class:app.ts:Other',
       'Function:app.ts:mutated -> Method:app.ts:mutated.read@9:29#0',
     ],
+  );
+});
+
+it('follows selected inline method returns through immediate calls and immutable copies', async () => {
+  await assertCachedCalls(
+    {
+      'api.ts': `export class Service {
+  pick(key: number): { read(): number };
+  pick(key: string): { read(): string };
+  pick(key: unknown): any { throw key; }
+  chain(): { get(): { read(): number } } { throw 1; }
+}
+export function make(): { read(): number } { throw 1; }`,
+      'app.ts': `import { Service, make } from './api.js';
+class Other { read() { return 0; } }
+export function direct(s: Service) { return s.pick(1).read(); }
+export function text(s: Service) { return s.pick('x').read(); }
+export function chain(s: Service) { return s.chain().get().read(); }
+export function free() { return make().read(); }
+export function saved(s: Service) { const item = s.pick(1); const a = item; const b = a; return b.read(); }
+export function shadow(s: Service) { const item = s.pick(1); const a = item; return () => { const item = new Other(); return a.read() + item.read(); }; }
+export function typed(s: Service) { const item = s.pick(1); const a: Other = item; return a.read(); }
+export function nullable(x: null | { read(): number }) { return x?.read(); }
+export function nested(s: { pick(): { read(): number } }) { return () => s.pick().read(); }
+export function ambiguous(x: { read(): number } | Other) { return x.read(); }`,
+    },
+    [
+      'Function:app.ts:direct -> Method:api.ts:Service.pick#1',
+      'Function:app.ts:direct -> Method:api.ts:Service.read#0',
+      'Function:app.ts:text -> Method:api.ts:Service.pick#1',
+      'Function:app.ts:text -> Method:api.ts:Service.pick.read@2:23#0',
+      'Function:app.ts:chain -> Method:api.ts:Service.chain#0',
+      'Function:app.ts:chain -> Method:api.ts:Service.chain.get@4:13#0',
+      'Function:app.ts:chain -> Method:api.ts:Service.chain.read@4:22#0',
+      'Function:app.ts:free -> Function:api.ts:make',
+      'Function:app.ts:free -> Method:api.ts:make.read@6:26#0',
+      'Function:app.ts:saved -> Method:api.ts:Service.pick#1',
+      'Function:app.ts:saved -> Method:api.ts:Service.read#0',
+      'Function:app.ts:shadow -> Method:api.ts:Service.pick#1',
+      'Function:app.ts:shadow.fn@7:84 -> Class:app.ts:Other',
+      'Function:app.ts:shadow.fn@7:84 -> Method:api.ts:Service.read#0',
+      'Function:app.ts:shadow.fn@7:84 -> Method:app.ts:Other.read#0',
+      'Function:app.ts:typed -> Method:api.ts:Service.pick#1',
+      'Function:app.ts:typed -> Method:app.ts:Other.read#0',
+      'Function:app.ts:nullable -> Method:app.ts:nullable.read@9:37#0',
+      'Function:app.ts:nested.fn@10:67 -> Method:app.ts:nested.pick@10:28#0',
+      'Function:app.ts:nested.fn@10:67 -> Method:app.ts:nested.read@10:38#0',
+    ],
+  );
+});
+
+it('resolves fields of inline contracts in their own declaration scope', async () => {
+  await assertCachedCalls(
+    {
+      'api.ts': `export class Item { read() { return 1; } }`,
+      'app.ts': `import { Item as Child } from './api.js';
+class Item { read() { return 2; } }
+export function sibling(s: { read(): number; child: Child }) { return s.child.read() + s.read(); }
+export function stored(s: { child: Child }) { const item = s.child; return item.read(); }
+export function optional(s: { child?: Child }) { return s.child?.read(); }
+export function local(s: { child: Item }) { return s.child.read(); }
+export function ambiguous(s: { child: Child | Item }) { return s.child.read(); }`,
+    },
+    [
+      'Function:app.ts:sibling -> Method:api.ts:Item.read#0',
+      'Function:app.ts:sibling -> Method:app.ts:sibling.read@2:29#0',
+      'Function:app.ts:stored -> Method:api.ts:Item.read#0',
+      'Function:app.ts:optional -> Method:api.ts:Item.read#0',
+      'Function:app.ts:local -> Method:app.ts:Item.read#0',
+    ],
+  );
+});
+
+it('keeps the inferred declaration through writes without losing an uninitialized local', async () => {
+  await assertCachedCalls(
+    {
+      'api.ts': `export class First { read() { return 1; } }
+export class Second { read() { return 2; } }`,
+      'app.ts': `import { First, Second } from './api.js';
+export function original() { let x = new First(); const copy = x; x = new Second(); return copy.read(); }
+export function replaced(s: First) { let copy = s; copy = new Second(); return copy.read(); }
+export function fresh() { let x; x = new Second(); return x.read(); }`,
+    },
+    [
+      'Function:app.ts:original -> Class:api.ts:First',
+      'Function:app.ts:original -> Class:api.ts:Second',
+      'Function:app.ts:original -> Method:api.ts:First.read#0',
+      'Function:app.ts:replaced -> Class:api.ts:Second',
+      'Function:app.ts:replaced -> Method:api.ts:First.read#0',
+      'Function:app.ts:fresh -> Class:api.ts:Second',
+      'Function:app.ts:fresh -> Method:api.ts:Second.read#0',
+    ],
+  );
+});
+
+it('retains mutable literal method declarations across copies and structural writes', async () => {
+  await assertCachedCalls(
+    {
+      'api.ts': `export class Other { read() { return 1; } }`,
+      'app.ts': `import { Other } from './api.js';
+export function assigned() { let x = { read() { return 0; } }; x = new Other(); return x.read(); }
+export function saved() { let x = { read() { return 0; } }; const copy = x; x = new Other(); return copy.read(); }
+export function shadow() { let x = { read() { return 0; } }; const copy = x; return () => { const x = new Other(); return copy.read() + x.read(); }; }
+export function self() { let x = { read() { return 0; }, run() { return this.read(); } }; return x.run(); }
+export function declared() { let x: Other = { read() { return 0; } }; return x.read(); }
+export function accessor() { let x = { get read(): any { throw 1; } }; return x.read(); }
+export function chained() { let x = { get(): Other { return new Other(); } }; return x.get().read(); }
+export function stored() { let x = { get(): Other { return new Other(); } }; const y = x.get(); return y.read(); }`,
+    },
+    [
+      'Function:app.ts:assigned -> Class:api.ts:Other',
+      'Function:app.ts:assigned -> Method:app.ts:assigned.read@1:39#0',
+      'Function:app.ts:saved -> Class:api.ts:Other',
+      'Function:app.ts:saved -> Method:app.ts:saved.read@2:36#0',
+      'Function:app.ts:shadow.fn@3:84 -> Class:api.ts:Other',
+      'Function:app.ts:shadow.fn@3:84 -> Method:app.ts:shadow.read@3:37#0',
+      'Function:app.ts:shadow.fn@3:84 -> Method:api.ts:Other.read#0',
+      'Function:app.ts:self -> Method:app.ts:self.run@4:57#0',
+      'Function:app.ts:declared -> Method:api.ts:Other.read#0',
+      'Method:app.ts:self.run@4:57#0 -> Method:app.ts:self.read@4:35#0',
+      'Function:app.ts:chained -> Method:app.ts:chained.get@7:38#0',
+      'Method:app.ts:chained.get@7:38#0 -> Class:api.ts:Other',
+      'Function:app.ts:chained -> Method:api.ts:Other.read#0',
+      'Function:app.ts:stored -> Method:app.ts:stored.get@8:37#0',
+      'Method:app.ts:stored.get@8:37#0 -> Class:api.ts:Other',
+      'Function:app.ts:stored -> Method:api.ts:Other.read#0',
+    ],
+  );
+});
+
+it('checks inferred literal arguments and preserves ambiguity through accessors and spread', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `export function valid() { let x = { read(i: number, ...s: string[]) { return i; } }; return x.read(1, 'a'); }
+export function missing() { let x = { read(i: number, ...s: string[]) { return i; } }; return x.read(); }
+export function extra() { let x = { read() { return 0; } }; return x.read(1); }
+export function wrong() { let x = { read(i: number, ...s: string[]) { return i; } }; return x.read(2, 3); }
+export function copied() { let x = { read(i: number) { return i; } }; const y = x; return y.read('x'); }
+export function generic() { let x = { read<T extends string>(v: T) { return v; } }; return x.read(3); }
+export function typed() { let x = { read<T extends string>(v: T) { return v; } }; return x.read('a'); }
+export function getter() { let x = { get read(): any { throw 1; }, async run() { return this.read(); } }; return x.run(); }
+export function nested() { let x = { read() { return 1; }, *run() { let x = { read() { return 2; } }; yield this.read() + x.read(); } }; return x.run(); }
+export function spread(other: { read?(): number }) { let x = { read() { return 1; }, ...other }; return x.read(); }`,
+    },
+    [
+      'Function:app.ts:valid -> Method:app.ts:valid.read@0:36',
+      'Function:app.ts:typed -> Method:app.ts:typed.read@6:36#1',
+      'Function:app.ts:getter -> Method:app.ts:getter.run@7:67#0',
+      'Function:app.ts:nested -> Method:app.ts:nested.run@8:59#0',
+      'Method:app.ts:nested.run@8:59#0 -> Method:app.ts:nested.read@8:37#0',
+      'Method:app.ts:nested.run@8:59#0 -> Method:app.ts:nested.run@8:59.read@8:78#0',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:2:96 TS2555',
+          'app.ts:3:74 TS2554',
+          'app.ts:4:102 TS2345',
+          'app.ts:5:97 TS2345',
+          'app.ts:6:98 TS2345',
+        ]);
+    },
+  );
+});
+
+it('uses the constructor visible at each copy and keeps conditional writes from taking over', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class First { read(){ return 1 } }
+class Second { read(){ return 2 } }
+class Third { read(){ return 3 } }
+export function recent(){ let x = new First(); x = new Second(); const b=x; return b.read() }
+export function before(){ let x=new First(); const a=x.read(); x=new Second(); return a }
+export function branch(flag:boolean){ let x=new First(); if(flag) x=new Second(); return x.read() }
+export function joined(flag:boolean){ let x=new First(); if(flag){ x=new Second(); } return x.read() }
+export function overwritten(){let x = new First(); x = new Second(); const y=x; x=new Third(); return y.read() }
+export function expression(flag: boolean) { let x = new First(); flag && (x = new Second()); return x.read() }`,
+    },
+    [
+      'Function:app.ts:recent -> Class:app.ts:First',
+      'Function:app.ts:recent -> Class:app.ts:Second',
+      'Function:app.ts:recent -> Method:app.ts:Second.read#0',
+      'Function:app.ts:before -> Class:app.ts:First',
+      'Function:app.ts:before -> Class:app.ts:Second',
+      'Function:app.ts:before -> Method:app.ts:First.read#0',
+      'Function:app.ts:branch -> Class:app.ts:First',
+      'Function:app.ts:branch -> Class:app.ts:Second',
+      'Function:app.ts:branch -> Method:app.ts:First.read#0',
+      'Function:app.ts:joined -> Class:app.ts:First',
+      'Function:app.ts:joined -> Class:app.ts:Second',
+      'Function:app.ts:joined -> Method:app.ts:First.read#0',
+      'Function:app.ts:overwritten -> Class:app.ts:First',
+      'Function:app.ts:overwritten -> Class:app.ts:Second',
+      'Function:app.ts:overwritten -> Class:app.ts:Third',
+      'Function:app.ts:overwritten -> Method:app.ts:Second.read#0',
+      'Function:app.ts:expression -> Class:app.ts:First',
+      'Function:app.ts:expression -> Class:app.ts:Second',
+      'Function:app.ts:expression -> Method:app.ts:First.read#0',
+    ],
+  );
+});
+
+it('ends a concrete receiver at the next write and retains each earlier copy', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class A { read() { return 1; } }
+class B { read() { return 2; } }
+export function saved() { let x; x = new A(); const y = x; x = new B(); return y.read(); }
+export function after() { let x; x = new A(); x = new B(); return x.read(); }
+export function restored() { let x = new A(); const saved = x; x = new B(); x = saved; return x.read(); }
+export function copied() { let x = new A(); const saved = x; x = new B(); x = saved; const y = x; return y.read(); }
+export function guarded(flag: boolean) { let x = new A(); x = new B(); if (flag) x = new A(); return x.read(); }
+export function parameter(a: A) { let x; x = a; const saved = x; x = new B(); return saved.read(); }
+export function uncertain(flag: boolean) { let x; if (flag) x = new A(); else x = new B(); return x.read(); }`,
+    },
+    [
+      ...['saved', 'after', 'restored', 'copied', 'guarded', 'uncertain'].flatMap((name) => [
+        'Function:app.ts:' + name + ' -> Class:app.ts:A',
+        'Function:app.ts:' + name + ' -> Class:app.ts:B',
+      ]),
+      'Function:app.ts:parameter -> Class:app.ts:B',
+      'Function:app.ts:after -> Method:app.ts:B.read#0',
+      ...['saved', 'restored', 'copied', 'guarded', 'parameter'].map(
+        (name) => 'Function:app.ts:' + name + ' -> Method:app.ts:A.read#0',
+      ),
+    ],
+  );
+});
+
+it('preserves type parameters on assigned callables and rejects invalid specializations', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `export const arrow = <T>(v: T) => v;
+const named = function <T>(v: T) { return v; };
+var generator = function* <T>(v: T) { yield v; };
+const plain = (x: number) => x;
+const annotated: <T>(v: T) => T = v => v;
+export function run() {
+  annotated<number>(1);
+  arrow<number>(1);
+  named<string>('x');
+  generator<boolean>(true);
+  plain<string>(1);
+}
+export function bad() { arrow<number>('x'); }`,
+    },
+    [
+      'Function:app.ts:run -> Function:app.ts:annotated',
+      'Function:app.ts:run -> Function:app.ts:arrow',
+      'Function:app.ts:run -> Function:app.ts:named',
+      'Function:app.ts:run -> Function:app.ts:generator',
+    ],
+  );
+});
+
+it('uses the public callable type through parentheses, assertions and non-null wrappers', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `const typed: <T>(x:T)=>T = (v => v);
+const cast = ((v:any) => v) as <T>(v:T)=>T;
+const asserted = <(<T>(v:T)=>T)>((v:any) => v);
+const certain: <T>(x:T)=>T = ((v) => v)!;
+const override = (((v:any)=>v) as (x:any)=>any) as <T>(x:T)=>T;
+const plain: (x:number)=>number = x => x;
+const checked = ((x:any)=>x) satisfies <T>(x:T)=>T;
+const erased = ((x:any)=>x) as any;
+export function good() {
+  typed<number>(1);
+  cast<number>(2);
+  asserted<string>('value');
+  certain<string>('x');
+  override<number>(3);
+}
+export function bad() {
+  plain<number>(1);
+  checked<number>(1);
+  erased<number>(1);
+  typed<number>('bad');
+  cast<string>(1);
+  certain<number, string>(0);
+}`,
+    },
+    [
+      'Function:app.ts:good -> Function:app.ts:typed',
+      'Function:app.ts:good -> Function:app.ts:cast',
+      'Function:app.ts:good -> Function:app.ts:asserted',
+      'Function:app.ts:good -> Function:app.ts:certain',
+      'Function:app.ts:good -> Function:app.ts:override',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:17:8 TS2558',
+          'app.ts:18:10 TS2558',
+          'app.ts:19:2 TS2347',
+          'app.ts:20:16 TS2345',
+          'app.ts:21:15 TS2345',
+          'app.ts:22:10 TS2558',
+        ]);
+    },
+  );
+});
+
+it('checks inferred bounds without rechecking explicitly erased argument types', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `type Dynamic = any;
+function bound<T extends number>(x:T) { return x; }
+export function direct() { return bound<any>('ok'); }
+export function alias() { return bound<Dynamic>('ok'); }
+export function inferred() { return bound(1); }
+export function wrong() { return [bound('wrong'), bound<number>('wrong'), bound<string>('wrong')]; }`,
+    },
+    [
+      'Function:app.ts:direct -> Function:app.ts:bound',
+      'Function:app.ts:alias -> Function:app.ts:bound',
+      'Function:app.ts:inferred -> Function:app.ts:bound',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:6:40 TS2345',
+          'app.ts:6:64 TS2345',
+          'app.ts:6:80 TS2344',
+        ]);
+    },
+  );
+});
+
+it('checks generic optional slots and aliased suffixes of tuple rest parameters', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `type Count = number;
+function maybe<T>(...args:[name?:T]) { return args.length; }
+function mixed(...args:[...parts:string[],count:Count]) { return args.length; }
+function prefix(...args:[ok:boolean,...parts:string[],count:Count]) { return args.length; }
+export function valid() { return [maybe<number>(3), mixed('s', 1), prefix(true, 's', 1)]; }
+export function omitted() { return maybe<number>(); }
+export function undef() { return maybe<number>(undefined); }
+export function wrong() { return [maybe<number>('s'), mixed('s'), prefix(true, 's')]; }`,
+    },
+    [
+      'Function:app.ts:valid -> Function:app.ts:maybe',
+      'Function:app.ts:valid -> Function:app.ts:mixed',
+      'Function:app.ts:valid -> Function:app.ts:prefix',
+      'Function:app.ts:omitted -> Function:app.ts:maybe',
+      'Function:app.ts:undef -> Function:app.ts:maybe',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:8:48 TS2345',
+          'app.ts:8:60 TS2345',
+          'app.ts:8:79 TS2345',
+        ]);
+    },
+  );
+});
+
+it('checks generic object properties only against the exact unannotated initializer', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `const obj = { apply: <T>(v:T) => v, plain: (x:number) => x };
+const typed: { f:<T>(v:T)=>T } = { f: v=>v };
+export function use() { return [obj.apply<number>(1),obj.plain(1),typed.f<number>(1)]; }
+export function wrong() { return [obj.apply<number>('s'), obj.plain<number>(1)]; }`,
+    },
+    [
+      'Function:app.ts:use -> Function:app.ts:obj.apply',
+      'Function:app.ts:use -> Function:app.ts:obj.plain',
+      'Function:app.ts:use -> Function:app.ts:typed.f',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool) compilerReport(repoPath, ['app.ts:4:52 TS2345', 'app.ts:4:68 TS2558']);
+    },
+  );
+});
+
+it('checks ordinary calls against the declared callable instead of its implementation', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `const asserted = <(x:number,y:number)=>number>((x:any)=>x);
+const stacked = (((n:any)=>n) as unknown) as (x:number,y:number)=>number;
+const plain: (x:number, y:number) => number = x => x;
+const erased = ((n:any)=>n) as any;
+const text = (((n:any)=>n) as unknown) as string;
+export function good() {
+  return [asserted(1,2), stacked(1,2), plain(1,2), erased(1,2)];
+}
+export function bad() {
+  asserted(1);
+  stacked(1);
+  plain(1);
+  text(1);
+  plain(1,'bad');
+}`,
+    },
+    [
+      'Function:app.ts:good -> Function:app.ts:asserted',
+      'Function:app.ts:good -> Function:app.ts:stacked',
+      'Function:app.ts:good -> Function:app.ts:plain',
+      'Function:app.ts:good -> Function:app.ts:erased',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:10:2 TS2554',
+          'app.ts:11:2 TS2554',
+          'app.ts:12:2 TS2554',
+          'app.ts:13:2 TS2349',
+          'app.ts:14:10 TS2345',
+        ]);
+    },
+  );
+});
+
+it('binds an asserted initializer across a type argument comment', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `const pick = <(<T>(v:T)=>T)> /* retain */ ((v:any) => v);
+export function good() { return pick<number>(1); }
+export function bad() { return pick<number>('bad'); }`,
+    },
+    ['Function:app.ts:good -> Function:app.ts:pick'],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool) compilerReport(repoPath, ['app.ts:3:44 TS2345']);
+    },
+  );
+});
+
+it('resolves aliases in a tuple spread before checking the fixed suffix', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `type Count = number;
+function suffix(...args:[...parts:Count[],end:string]) { return args.length; }
+function list(...args:[...parts:Count[]]) { return args.length; }
+export function good() { return [suffix(1,'ok'), list(1)]; }
+export function bad() { return [suffix('bad','ok'), list('bad')]; }`,
+    },
+    [
+      'Function:app.ts:good -> Function:app.ts:suffix',
+      'Function:app.ts:good -> Function:app.ts:list',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool) compilerReport(repoPath, ['app.ts:5:39 TS2345', 'app.ts:5:57 TS2345']);
+    },
+  );
+});
+
+it('checks tuple lengths even when an argument has an opaque result', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `declare function input(): any;
+const pair = <(<T>(...args:[a:T,b:T])=>T)>((...args:any[])=>args[0]);
+function tuple(...args:[x:number,y:number]) { return args.length; }
+function edges(...args:[x:number,...parts:string[],end:string]) { return args.length; }
+export function good() { return [pair<number>(input(),2), tuple(input(),2), edges(input(),'end')]; }
+export function short() { return [pair<number>(input()), tuple(input()), edges(input())]; }
+export function long() { return [pair<number>(input(),2,3), tuple(input(),2,3)]; }`,
+    },
+    [
+      'Function:app.ts:good -> Function:app.ts:pair',
+      'Function:app.ts:good -> Function:app.ts:tuple',
+      'Function:app.ts:good -> Function:app.ts:edges',
+      'Function:app.ts:good -> Function:app.ts:input',
+      'Function:app.ts:short -> Function:app.ts:input',
+      'Function:app.ts:long -> Function:app.ts:input',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:6:34 TS2554',
+          'app.ts:6:57 TS2554',
+          'app.ts:6:73 TS2345',
+          'app.ts:7:56 TS2554',
+          'app.ts:7:76 TS2554',
+        ]);
+    },
+  );
+});
+
+it('checks all immutable copies at their original declarations', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `const fn = <(<T>(v:T)=>T)>((v:any)=>v);
+const alias = fn;
+const chain = alias;
+const typed: (s:string) => string = fn;
+const plain = (v:number)=>v;
+const copy = plain;
+export function good(){ return [alias<number>(1), chain<string>('x'), typed('x'), copy(2)]; }
+export function bad(){ return [alias<number>('x'), chain<string>(1), typed<number>(1), copy<number>(1)]; }`,
+    },
+    [
+      'Function:app.ts:good -> Function:app.ts:fn',
+      'Function:app.ts:good -> Function:app.ts:fn',
+      'Function:app.ts:good -> Function:app.ts:fn',
+      'Function:app.ts:good -> Function:app.ts:plain',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:8:45 TS2345',
+          'app.ts:8:65 TS2345',
+          'app.ts:8:75 TS2558',
+          'app.ts:8:92 TS2558',
+        ]);
+    },
   );
 });

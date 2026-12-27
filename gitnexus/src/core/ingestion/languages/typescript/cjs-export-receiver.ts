@@ -1,11 +1,37 @@
-import { nameClaimsFor, rangesOverlap, type ParsedFile, type ReferenceSite } from 'gitnexus-shared';
+import {
+  nameClaimsFor,
+  rangesOverlap,
+  type ParsedFile,
+  type ReferenceSite,
+  type SymbolDefinition,
+} from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { findExportedDef, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import { canonicalTypeScriptName } from './identifiers.js';
 import { hasCommonJsWrapper } from './module-exports.js';
-import { recordCommonJsMember, resolveCommonJsMember } from './returned-callables.js';
+
+const installed = new WeakMap<ScopeResolutionIndexes, WeakMap<ReferenceSite, SymbolDefinition>>();
+
+export const resolveCommonJsMember: NonNullable<ScopeResolver['resolveExternalReceiverMember']> = (
+  site,
+  scopes,
+) => installed.get(scopes)?.get(site);
+
+/** Keep the exact export selected for both immediate reads and closure calls. */
+export function recordCommonJsMember(
+  scopes: ScopeResolutionIndexes,
+  site: ReferenceSite,
+  def: SymbolDefinition,
+) {
+  let targets = installed.get(scopes);
+  if (!targets) {
+    targets = new WeakMap();
+    installed.set(scopes, targets);
+  }
+  targets.set(site, def);
+}
 
 /**
  * True when `site` writes a member of `module.exports` and `module` is the

@@ -2895,12 +2895,7 @@ function emitReceiverBoundCallsInPass(
             receiverChain: site.receiverChain,
           });
         }
-        if (
-          resolved &&
-          emitFoldedMember(resolved.def, resolved.declaredSpelling, resolved.addressable)
-        ) {
-          continue;
-        }
+        if (emitCompoundMember(resolved, producer, returned)) continue;
         if (resolved?.fromMethodResult && site.kind === 'call') {
           suppressProviderResult(
             {
@@ -3455,7 +3450,24 @@ function emitReceiverBoundCallsInPass(
         position: site.atRange,
       });
       let unresolvedValue: TypeRef | undefined;
-      const handleDeclaredMember = (ref: TypeRef): boolean => {
+      function emitCompoundMember(
+        resolved: ReturnType<typeof resolveSiteReceiver>,
+        producer: SiteReceiverInput['producer'],
+        returned: TypeRef | undefined,
+      ) {
+        if (resolved)
+          return emitFoldedMember(resolved.def, resolved.declaredSpelling, resolved.addressable);
+        // A selected return can own members without naming a class. Never
+        // query the unprojected result for a field or indexed receiver.
+        if (!returned || producer?.projectIndexedResult) return false;
+        if (
+          site.receiverChain !== undefined &&
+          (!decodedChain || decodedChain.truncated || decodedChain.steps.at(-1)?.kind !== 'call')
+        )
+          return false;
+        return handleDeclaredMember(returned);
+      }
+      function handleDeclaredMember(ref: TypeRef): boolean {
         const result = provider.resolveDeclaredReceiverMember?.(
           ref,
           memberName,
@@ -3496,7 +3508,7 @@ function emitReceiverBoundCallsInPass(
         }
         handledSites.add(siteKey);
         return true;
-      };
+      }
       if (typeRef && handleDeclaredMember(typeRef)) continue;
       // A union (`server: AsyncServer | SyncServer`) names no single class, so
       // none of the cases below can type it and no arm is ever picked. When

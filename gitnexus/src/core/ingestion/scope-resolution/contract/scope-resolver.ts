@@ -775,6 +775,14 @@ export interface ScopeResolver {
    */
   readonly isCallableValueTarget?: (def: SymbolDefinition) => boolean;
 
+  /** Restrict targets of an indirect call when its written signature rules
+   * out a candidate. Return nothing when the site supplies no such evidence. */
+  readonly callableValueFilter?: (
+    site: ReferenceSite,
+    filePath: string,
+    scopes: ScopeResolutionIndexes,
+  ) => ((definition: SymbolDefinition) => boolean) | undefined;
+
   /**
    * Restrict this provider's scope-resolution graph mutations to callable-value
    * CALLS edges. Providers with an existing structural edge pipeline can use

@@ -102,10 +102,25 @@ const projectedImportType = `(member_expression
   object: [(call_expression function: (import)) (member_expression)]
   property: (property_identifier) @type-binding.type) @type.projection`;
 
+const inlineObject = `(object_type [
+  (method_signature)
+  (property_signature type: (type_annotation (type_identifier)))
+])`;
+const inlineObjectFields = `(object_type
+  (property_signature
+    name: (property_identifier) @type-binding.name
+    type: (type_annotation (type_identifier) @type-binding.type)) @type-binding.annotation)`;
+// Anchor a grouped type on the same literal as an ungrouped one.
+const inlineObjectType = (capture: string) => `[${capture} (parenthesized_type ${capture})]`;
+const inlineParameterType = inlineObjectType(
+  `${inlineObject} @type.projection @type-binding.type @type-binding.parameter`,
+);
+const inlineObjectBinding =
+  '(object (method_definition)) @type-binding.alias @type-binding.value-owner';
+
 // An import type restored under a type_query has a zero-width marker.
 // A written typeof describes the constructor value instead.
 const projectedAnnotation = `[
-  (object_type (method_signature)) @type.projection @type-binding.type
   (generic_type) @type-binding.type
   (lookup_type) @type-binding.type
   (intersection_type) @type-binding.type
@@ -250,7 +265,12 @@ ${unboundCallableQuery('declaration.function')}
 
 ;; Inline method signatures belong to their exact annotation, so a parameter
 ;; and return type with identical spellings cannot borrow each other's members.
-(type_annotation (object_type (method_signature)) @scope.object)
+${[`${inlineObject} @scope.object`, inlineObjectFields]
+  .map(
+    (type) => `(type_annotation ${inlineObjectType(type)})
+(type_annotation (union_type [${type} (union_type ${type})]))`,
+  )
+  .join('\n')}
 
 ;; Statement blocks are BINDING scopes (#2699). ECMAScript gives every block its
 ;; own environment record, so \`let\`/\`const\`/\`class\`/\`function\` declared in
@@ -787,6 +807,21 @@ ${parameterProperties}
 (call_expression
   function: (import)) @import.dynamic
 
+;; Use the type's own span. The parameter or variable can contain another
+;; object in its initializer, which must not supply the declared field.
+${['required_parameter', 'optional_parameter']
+  .map(
+    (kind) => `(${kind}
+  pattern: (identifier) @type-binding.name
+  type: (type_annotation
+    ${inlineParameterType}))`,
+  )
+  .join('\n')}
+(variable_declarator
+  name: (identifier) @type-binding.name
+  type: (type_annotation
+    ${inlineObjectType(`${inlineObject} @type.projection @type-binding.type @type-binding.annotation`)}))
+
 ;; Type bindings — parameter annotations: \`function f(u: User)\`
 ${['function_signature', 'method_signature', 'abstract_method_signature']
   .map(
@@ -908,6 +943,15 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
   name: (identifier) @type-binding.name
   type: (type_annotation
     (readonly_type) @type-binding.type)) @type-binding.annotation
+
+;; The assigned variable keeps the structural method declared by its
+;; object initializer, even after a compatible class instance is assigned.
+(lexical_declaration
+  kind: "let"
+  (variable_declarator
+    name: (identifier) @type-binding.name @type-binding.type
+    !type
+    value: [${inlineObjectBinding} (parenthesized_expression ${inlineObjectBinding})]))
 
 ;; Type bindings — constructor-inferred: \`const u = new User()\`.
 ;; The variable_declarator's \`value\` field carries the new_expression; its

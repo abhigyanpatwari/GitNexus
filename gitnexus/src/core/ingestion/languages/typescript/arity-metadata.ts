@@ -56,6 +56,7 @@ import type { ParameterInfo } from '../../method-types.js';
 import { typescriptMethodConfig } from '../../method-extractors/configs/typescript-javascript.js';
 import { declarationParameterTypes } from '../../method-extractors/declaration-facts.js';
 import { callableFieldSignature, enclosingCallableField } from './callable-fields.js';
+import { isWrittenTuple } from './tuple-elements.js';
 
 interface TsArityMetadata {
   readonly parameterCount: number | undefined;
@@ -97,8 +98,14 @@ export function computeTsArityMetadata(
   );
   const markedTypes = hasRest ? [...types, 'params'] : types;
 
-  // A field has one public signature. A rest tail leaves its required prefix
-  // intact, and a default before the last required parameter still takes a slot.
+  // Check the required prefix separately from the slots in a tuple rest.
+  // Keep the unbounded maximum and the existing graph identity.
+  const rest = hasRest ? params.at(-1)?.rawType : undefined;
+  const checkedRest =
+    hasRest &&
+    (isOverloadSignature ||
+      isWrittenTuple(rest) ||
+      (!!rest && signature.type === 'method_definition' && signature.parent?.type === 'object'));
   const minimum = hasRest ? undefined : params.length - optionalCount;
 
   // Only emit parameterTypes when at least one param carries a non-
@@ -110,9 +117,9 @@ export function computeTsArityMetadata(
 
   return {
     parameterCount: hasRest ? undefined : params.length,
-    requiredParameterCount: field ? requiredPrefix : minimum,
+    requiredParameterCount: field || checkedRest ? requiredPrefix : minimum,
     parameterTypes,
-    ...(needsWrittenTypes || (isOverloadSignature && hasRest)
+    ...(needsWrittenTypes || checkedRest
       ? { declaredParameterTypes: params.map(overloadParameterType) }
       : {}),
   };

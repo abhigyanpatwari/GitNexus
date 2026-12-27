@@ -30,7 +30,7 @@ const nonStringEvalArguments = new Set([
   'new_expression',
 ]);
 
-function outerReference(node: SyntaxNode): SyntaxNode {
+export function outerReference(node: SyntaxNode): SyntaxNode {
   while (node.parent && referenceWrappers.has(node.parent.type)) node = node.parent;
   return node;
 }

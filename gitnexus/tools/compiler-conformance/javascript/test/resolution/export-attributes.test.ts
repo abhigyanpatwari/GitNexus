@@ -41,6 +41,7 @@ for (const [ext, provider] of [
       "export * from './lib.js' with { k: 'v' }\u2028export * from './extra.js';",
       "export * from './lib.js' // before\nwith { lang: 'en' }",
       "export { run as 'foo bar' } from './lib.js' with\n{ π: 'ok' };",
+      "export * from './lib.js' with // note\n{ mode: 'esm' };",
       "export * from './lib.js' with { lang: 'en' }\nexport {} from './extra.js' with {}",
     ]) {
       const expected = parse(text, { sourceType: 'module' }).program.body;
@@ -79,6 +80,27 @@ for (const [ext, provider] of [
     }
   });
 
+  test('distinguishes split attributes from a block after a with property in ' + ext, async () => {
+    const parser = await createParserForLanguage(provider.id, 'barrel.' + ext);
+    const source = `export * from './api.js'
+with /* note */
+{ mode: 'esm' };
+obj.with
+{label: first()}[next()];`;
+    const expected = parse(source, { sourceType: 'module' }).program.body;
+    const raw = parser.parse(source);
+    const root = (provider.recoverParseTree?.(raw, source) ?? raw).rootNode;
+    assert.equal(root.hasError, false);
+    assert.deepEqual(
+      root.namedChildren.map((node) => [node.startIndex, node.endIndex]),
+      expected.map((node) => [node.start, node.end]),
+    );
+    assert.deepEqual(
+      root.descendantsOfType('labeled_statement').map((node) => node.text),
+      ['label: first()'],
+    );
+  });
+
   test('preserves the ASI boundary after intervening comments in ' + ext, async () => {
     const parser = await createParserForLanguage(provider.id, 'barrel.' + ext);
     for (const gap of ['/* a */\r', ' /* a */ /* b */\u2028', '/* a *//*\u2029*/']) {
@@ -114,6 +136,7 @@ for (const [ext, provider] of [
       start + " with {['k']:'v'};",
       start + " with {42:'v'};",
       start + ' with {k:value};',
+      start + ' with /* note */\n{k:value};',
       start + ' with {k:run()};',
       start + ' with {k};',
       start + ' with {...options};',

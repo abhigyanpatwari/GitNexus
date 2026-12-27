@@ -1,7 +1,7 @@
 import type { SymbolDefinition } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import {
-  assertionChains,
+  wrapInitializer,
   JS_INITIALIZER_WRAPPERS,
   TS_INITIALIZER_WRAPPERS,
 } from '../../ts-js-hoc-utils.js';
@@ -9,8 +9,7 @@ import { graphMethodKeyQuery, methodPropertyKeyQuery, unwrappedType } from './id
 import { callableKinds as functions } from './unbound-callables.js';
 
 type FieldKind = 'public_field_definition' | 'field_definition';
-const fieldChains = [...TS_INITIALIZER_WRAPPERS, ...assertionChains('type_assertion')];
-const wrappers = new Set(fieldChains.flat());
+const wrappers = new Set(TS_INITIALIZER_WRAPPERS.flat());
 
 export function isClassField(node: SyntaxNode): node is SyntaxNode & { type: FieldKind } {
   return node.type === 'public_field_definition' || node.type === 'field_definition';
@@ -40,14 +39,7 @@ export function isStaticField(field: SyntaxNode): boolean {
 }
 
 function initializerChains(kind: FieldKind) {
-  return kind === 'field_definition' ? JS_INITIALIZER_WRAPPERS : fieldChains;
-}
-
-function wrapInitializer(value: string, wrapper: string) {
-  // TSX has no type_assertion kind. Its TypeScript counterpart has exactly
-  // two named children, the type arguments followed by the asserted value.
-  if (wrapper === 'type_assertion') return '(_ . (type_arguments) . ' + value + ' .)';
-  return '(' + wrapper + ' ' + value + ')';
+  return kind === 'field_definition' ? JS_INITIALIZER_WRAPPERS : TS_INITIALIZER_WRAPPERS;
 }
 
 /** Both passes match the same initializer. The graph uses the field's range
@@ -122,9 +114,25 @@ export function enclosingCallableField(fn: SyntaxNode): SyntaxNode | undefined {
   if (parent && isClassField(parent)) return parent;
 }
 
-function writtenFunctionType(type: SyntaxNode | null | undefined): SyntaxNode | undefined {
-  type = unwrappedType(type);
-  return type?.type === 'function_type' ? type : undefined;
+/** A declaration annotation takes precedence over the outermost assertion.
+ * Parentheses, non-null assertions and satisfies all preserve the callable type. */
+export function assignedCallableType(owner: SyntaxNode, initializer: SyntaxNode) {
+  const annotation = owner.childForFieldName('type')?.lastNamedChild;
+  if (annotation) return unwrappedType(annotation);
+  let assertion: SyntaxNode | undefined;
+  for (let node = initializer.parent; node && wrappers.has(node.type); node = node.parent) {
+    if (node.type === 'as_expression' || node.type === 'type_assertion') assertion = node;
+  }
+  if (assertion) return unwrappedType(castTarget(assertion));
+}
+
+/** The asserted type ignores comments on either side of the angle brackets. */
+export function castTarget(node: SyntaxNode): SyntaxNode | undefined {
+  if (node.type === 'as_expression')
+    return node.namedChildren.filter((child) => !!child && !child.isExtra).at(-1) ?? undefined;
+  if (node.type !== 'type_assertion') return;
+  const args = node.namedChildren.find((child) => child?.type === 'type_arguments');
+  return args?.namedChildren.find((child) => !!child && !child.isExtra) ?? undefined;
 }
 
 /** An assigned function may ignore arguments required by its field or assertion.
@@ -134,14 +142,7 @@ export function callableFieldSignature(
   initializer: SyntaxNode,
 ): SyntaxNode | undefined {
   if (field.type !== 'public_field_definition') return;
-  const annotation = field.childForFieldName('type')?.lastNamedChild;
-  if (annotation) return writtenFunctionType(annotation);
-  for (let node = initializer.parent; node && wrappers.has(node.type); node = node.parent) {
-    if (node.type === 'as_expression' || node.type === 'type_assertion') {
-      const type =
-        node.type === 'as_expression' ? node.lastNamedChild : node.firstNamedChild?.firstNamedChild;
-      return writtenFunctionType(type);
-    }
-  }
-  return initializer;
+  const type = assignedCallableType(field, initializer);
+  if (!type) return initializer;
+  return type.type === 'function_type' ? type : undefined;
 }

@@ -41,6 +41,7 @@ import {
   registerTsMethodContracts,
   normalizeTsHeritageArgument,
   rejectsFunctionCall,
+  filterTsCallableValues,
   resolveTsConstructorCall,
   resolveTsInlineMethod,
   resolveTsMemberArguments,
@@ -86,6 +87,7 @@ import {
 import {
   createCommonJsReceiverNamespaceResolver,
   isCommonJsExportAssignment,
+  resolveCommonJsMember,
 } from './cjs-export-receiver.js';
 import { loadJsResolutionConfig } from './resolution-config-files.js';
 import type { TsconfigIndex } from './tsconfig.js';
@@ -101,7 +103,6 @@ import { resolveIndexedInvocation } from './indexed-invocations.js';
 import {
   blockDynamicCalls,
   emitReturnedCalls,
-  resolveCommonJsMember,
   returnedCallBindingSites,
 } from './returned-callables.js';
 import { indexTsSignatures } from './index-signatures.js';
@@ -207,8 +208,8 @@ const typescriptScopeResolver: ScopeResolver = {
     narrowedCallResult(site, scopes) ??
     projectedChainOwner(site, scopes),
   resolveDeclaredReceiverMember: (...args) =>
-    resolveLiteralReceiverMember?.(...args) ??
     resolveTsInlineMethod(...args) ??
+    resolveLiteralReceiverMember?.(...args) ??
     tsGuardedLiteralMember(...args),
   interfaceMembersAreTypeOnly: true,
   suppressReceiverLookup: (binding, context) =>
@@ -300,6 +301,7 @@ const typescriptScopeResolver: ScopeResolver = {
   // In super.make().run(), only make is a base lookup. The receiver
   // of run is the result of make.
   isSuperReceiver: (text) => text.trim() === 'super',
+  callableValueFilter: filterTsCallableValues,
   invocationRejection: (def, site, file, indexes) =>
     (site.callForm === 'free' || site.callForm === 'member') &&
     rejectsFunctionCall(def, site, indexes, file)

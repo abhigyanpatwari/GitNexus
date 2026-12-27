@@ -102,6 +102,7 @@ import {
 import {
   createCommonJsReceiverNamespaceResolver,
   isCommonJsExportAssignment,
+  resolveCommonJsMember,
 } from '../typescript/cjs-export-receiver.js';
 import {
   isJsSelfBoundCallableFallbackPlausible,
@@ -129,7 +130,6 @@ import { suppressDestructuredReceiver } from '../typescript/destructured-receive
 import {
   blockDynamicCalls,
   emitReturnedCalls,
-  resolveCommonJsMember,
   returnedCallBindingSites,
 } from '../typescript/returned-callables.js';
 
@@ -178,7 +178,8 @@ const suppressJsQualifiedResult: NonNullable<ScopeResolver['suppressReceiverLook
   const chain = decodeReceiverChain(site.receiverChain);
   if (chain?.steps[0]?.kind !== 'await') return false;
   const written = tsAwaitedType(spelling);
-  const qualifier = written?.match(/^([\p{ID_Start}_$][\p{ID_Continue}$\u200C\u200D]*)\./u)?.[1];
+  const qualifier =
+    written && /^([\p{ID_Start}_$][\p{ID_Continue}$\u200C\u200D]*)\./u.exec(written)?.[1];
   if (!qualifier || lookupNameClaim(binding.declaredAtScope, qualifier, scopes).status !== 'absent')
     return false;
   if (!binding.declaredSpelling || chain.steps.length !== 1 || chain.truncated) return true;

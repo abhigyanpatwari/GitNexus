@@ -2031,7 +2031,11 @@ export function runScopeResolution(
   // ── Phase 4: emit graph edges (LOAD-BEARING ORDER — see I1) ────────────
   input.onProgress?.('linking symbols', files.length, files.length);
   const handledSites = fromInheritanceSites(preEmittedInheritanceSites);
-  const deferredIndirectCollection = collectDeferredIndirectCollection(emitParsedFiles, indexes);
+  const deferredIndirectCollection = collectDeferredIndirectCollection(
+    emitParsedFiles,
+    indexes,
+    provider.callableValueFilter,
+  );
   const deferredIndirectSites = deferredIndirectCollection.sites;
   probeEmit(
     'indirect-collection-end',
@@ -2519,6 +2523,7 @@ export function runScopeResolution(
           deferredIndirectSites,
           handledPropertyCalls,
           callSignaturesBySite: deferredIndirectCollection.callSignaturesBySite,
+          invocationFilters: deferredIndirectCollection.invocationFilters,
           onWarn: (warning) =>
             logger.warn(
               warning,
