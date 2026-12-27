@@ -83,7 +83,8 @@ const trimTrailingSeparators = (dir: string): string => {
 /**
  * The directories the Windows loader searches for an imported DLL, in the
  * standard order (safe DLL search mode): the folder of the Node executable,
- * the system directory, the Windows directory, the current directory, then
+ * the system directory (System32), the 16-bit system directory (System), the
+ * Windows directory, the current directory, then
  * each `PATH` entry. Duplicates and empty entries are dropped. UNC network
  * paths are returned in `skipped` instead of `dirs`, so the doctor line can
  * say they were not checked. A mapped drive letter cannot be told apart from
@@ -101,6 +102,7 @@ export function windowsDllSearchDirs(
   const candidates = [
     winPath.dirname(execPath),
     winPath.join(systemRoot, 'System32'),
+    winPath.join(systemRoot, 'System'),
     systemRoot,
     cwd,
     ...pathValue.split(';'),

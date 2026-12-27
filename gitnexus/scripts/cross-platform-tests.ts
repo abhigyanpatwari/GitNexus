@@ -121,8 +121,10 @@ const PLATFORM_LOGIC = [
   // here does not claim Windows-specific behavioral coverage.
   'test/unit/extension-load-error.test.ts',
   'test/unit/fts-degraded-warning.test.ts',
-  // Windows OpenSSL 3 probe for doctor (#4812): injectable filesystem and
-  // path.win32 throughout, so it asserts identically on every runner.
+  // Windows OpenSSL 3 probe for doctor (#4812). Most cases inject the
+  // filesystem and use path.win32. Two start the real `node -e` lookup child:
+  // one checks a folder that does not exist, one uses a 1 ms timeout. Both
+  // assert the same result on every runner, so the suite runs here too.
   'test/unit/windows-openssl-probe.test.ts',
   'test/unit/doctor-openssl-check.test.ts',
   // Vendored-root symlink containment uses realpathSync + path.relative; a

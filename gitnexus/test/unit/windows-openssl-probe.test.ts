@@ -29,6 +29,7 @@ describe('windowsDllSearchDirs', () => {
       dirs: [
         'C:\\Program Files\\nodejs',
         'C:\\Windows\\System32',
+        'C:\\Windows\\System',
         'C:\\Windows',
         'D:\\repo',
         'C:\\Tools',
@@ -39,7 +40,13 @@ describe('windowsDllSearchDirs', () => {
 
   it('falls back to C:\\Windows when no system root is set', () => {
     const dirs = windowsDllSearchDirs({}, 'D:\\node\\node.exe', 'D:\\repo');
-    expect(dirs.dirs).toEqual(['D:\\node', 'C:\\Windows\\System32', 'C:\\Windows', 'D:\\repo']);
+    expect(dirs.dirs).toEqual([
+      'D:\\node',
+      'C:\\Windows\\System32',
+      'C:\\Windows\\System',
+      'C:\\Windows',
+      'D:\\repo',
+    ]);
   });
 
   it('moves UNC network paths to skipped, since they can block on an unreachable share', () => {
@@ -55,6 +62,7 @@ describe('windowsDllSearchDirs', () => {
       dirs: [
         'C:\\node',
         'C:\\Windows\\System32',
+        'C:\\Windows\\System',
         'C:\\Windows',
         '\\\\?\\C:\\Long\\bin',
         'Z:\\mapped',
@@ -79,6 +87,19 @@ describe('probeWindowsOpenSsl3', () => {
       'D:\\app',
     );
     const exists = fakeFs(['D:\\app\\libssl-3-x64.dll', 'D:\\app\\libcrypto-3-x64.dll']);
+    expect(probeWindowsOpenSsl3(searched.dirs, exists).missing).toEqual([]);
+  });
+
+  it('finds OpenSSL 3 in the 16-bit System folder, which the loader also searches', () => {
+    const searched = windowsDllSearchDirs(
+      { SystemRoot: 'C:\\Windows', Path: '' },
+      'C:\\nodejs\\node.exe',
+      'D:\\app',
+    );
+    const exists = fakeFs([
+      'C:\\Windows\\System\\libssl-3-x64.dll',
+      'C:\\Windows\\System\\libcrypto-3-x64.dll',
+    ]);
     expect(probeWindowsOpenSsl3(searched.dirs, exists).missing).toEqual([]);
   });
 
@@ -178,6 +199,7 @@ describe('windowsDllSearchDirs trailing separators', () => {
     expect(dirs).toEqual([
       'C:\\node',
       'C:\\Windows\\System32',
+      'C:\\Windows\\System',
       'C:\\Windows',
       'D:\\',
       'E:\\x\\\\\\',
