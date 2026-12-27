@@ -84,8 +84,7 @@ const trimTrailingSeparators = (dir: string): string => {
  * The directories the Windows loader searches for an imported DLL, in the
  * standard order (safe DLL search mode): the folder of the Node executable,
  * the system directory (System32), the 16-bit system directory (System), the
- * Windows directory, the current directory, then
- * each `PATH` entry. Duplicates and empty entries are dropped. UNC network
+ * Windows directory, the current directory, then each `PATH` entry. Duplicates and empty entries are dropped. UNC network
  * paths are returned in `skipped` instead of `dirs`, so the doctor line can
  * say they were not checked. A mapped drive letter cannot be told apart from
  * a local drive without a filesystem call, so it stays in `dirs`; the bounded
@@ -144,14 +143,20 @@ export function probeWindowsOpenSsl3(
 }
 
 /**
- * Reads a JSON array of file paths on stdin and prints the ones that exist.
- * Kept tiny and dependency-free so it runs with `node -e` in any install.
+ * Reads `{ files, stopAfter }` as JSON on stdin and prints, as a JSON array,
+ * the files that exist. It checks them in order and stops once a file with
+ * each name in `stopAfter` has been found, so a slow network folder later in
+ * the list cannot turn a found result into a timeout. Kept tiny and
+ * dependency-free so it runs with `node -e` in any install.
  */
 const EXISTS_CHILD_SCRIPT =
   "const fs=require('fs');let s='';process.stdin.setEncoding('utf8');" +
-  "process.stdin.on('data',(d)=>{s+=d;}).on('end',()=>{const files=JSON.parse(s);" +
-  'process.stdout.write(JSON.stringify(files.filter((f)=>{try{return fs.existsSync(f);}' +
-  'catch{return false;}})));});';
+  "process.stdin.on('data',(d)=>{s+=d;}).on('end',()=>{const{files,stopAfter}=JSON.parse(s);" +
+  'const seen=new Set();const out=[];for(const f of files){let ok=false;' +
+  'try{ok=fs.existsSync(f);}catch{}if(!ok)continue;out.push(f);' +
+  "const name=f.slice(f.lastIndexOf('\\\\')+1).toLowerCase();" +
+  'if(stopAfter.includes(name))seen.add(name);if(seen.size===stopAfter.length)break;}' +
+  'process.stdout.write(JSON.stringify(out));});';
 
 type SpawnRunner = (
   command: string,
@@ -168,7 +173,8 @@ type SpawnRunner = (
 /**
  * `probeWindowsOpenSsl3` with every file lookup in a child process that is
  * killed after `timeoutMs`, so an unreachable mapped network drive cannot
- * block doctor for the network timeout.
+ * block doctor for the network timeout. The child stops once both OpenSSL 3
+ * DLLs are found, so a slow folder after them does not cause a timeout.
  */
 export function probeWindowsOpenSsl3Bounded(
   dirs: readonly string[],
@@ -177,7 +183,9 @@ export function probeWindowsOpenSsl3Bounded(
 ): BoundedOpenSslProbe {
   const files = dirs.flatMap((dir) => ALL_PROBED_DLLS.map((dll) => path.win32.join(dir, dll)));
   const result = run(process.execPath, ['-e', EXISTS_CHILD_SCRIPT], {
-    input: JSON.stringify(files),
+    // Once both OpenSSL 3 DLLs are found, later folders cannot change the
+    // doctor line (other majors are reported only when one is missing).
+    input: JSON.stringify({ files, stopAfter: OPENSSL3_DLLS }),
     timeout: timeoutMs,
     encoding: 'utf8',
     windowsHide: true,
@@ -204,8 +212,8 @@ const formatSkipped = (skipped: readonly string[]): string =>
 
 /**
  * One doctor line describing the probe. When both OpenSSL 3 DLLs resolve, it
- * reports only that, unless the loader said a module is missing (Windows error
- * 126): then the missing library is more likely the Visual C++ runtime. Other
+ * reports only that, unless the loader error is recognized as Windows error
+ * 126 (a missing module): then the missing library is more likely the Visual C++ runtime. Other
  * failures, such as access denied or a missing procedure, are not evidence of
  * a missing library, so the line does not name one. When network folders were
  * skipped, a missing DLL is reported as missing from the folders checked, not
@@ -249,7 +257,7 @@ export function windowsOpenSslCheckLine(
   if (result.status === 'timed-out') {
     return (
       `OpenSSL 3 check: stopped after ${result.timeoutMs / 1000}s while looking for ` +
-      'libssl-3-x64.dll and libcrypto-3-x64.dll; a folder on PATH may be an unreachable ' +
+      'libssl-3-x64.dll and libcrypto-3-x64.dll; a folder it checks may be on an unreachable ' +
       'network drive.'
     );
   }

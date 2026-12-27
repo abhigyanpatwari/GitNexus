@@ -256,7 +256,7 @@ describe('skipped network folders in the doctor line (#4812 review)', () => {
 });
 
 describe('probeWindowsOpenSsl3Bounded (#4812 review)', () => {
-  it('runs the lookups in a child process and reports what it found', () => {
+  it('runs the lookups in a child process and reports both DLLs missing for an empty folder', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-openssl-probe-'));
     try {
       const result = probeWindowsOpenSsl3Bounded([dir]);
@@ -271,30 +271,61 @@ describe('probeWindowsOpenSsl3Bounded (#4812 review)', () => {
 
   // The probe joins paths with path.win32, so real files only resolve on Windows.
   it.runIf(process.platform === 'win32')(
-    'finds DLLs that exist in a local folder through the child process',
+    'finds DLLs in local folders through the child process and stops once OpenSSL 3 is found',
     () => {
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-openssl-probe-'));
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-openssl-probe-'));
+      const [onlyV4, both, later] = ['a', 'b', 'c'].map((name) => path.join(root, name));
+      const files: [string, string][] = [
+        [onlyV4, 'libssl-4-x64.dll'],
+        [both, 'libssl-3-x64.dll'],
+        [both, 'libcrypto-3-x64.dll'],
+        [later, 'libssl-1_1-x64.dll'],
+      ];
       try {
-        for (const dll of ['libssl-3-x64.dll', 'libcrypto-3-x64.dll', 'libssl-4-x64.dll']) {
+        for (const [dir, dll] of files) {
+          fs.mkdirSync(dir, { recursive: true });
           fs.writeFileSync(path.join(dir, dll), '');
         }
-        const result = probeWindowsOpenSsl3Bounded([dir]);
-        expect(result).toEqual({
+        // OpenSSL 4 in the first folder is reported; the OpenSSL 1.1 folder comes
+        // after both OpenSSL 3 DLLs were found, so it is never looked at.
+        expect(probeWindowsOpenSsl3Bounded([onlyV4, both, later])).toEqual({
           status: 'done',
           probe: {
             missing: [],
-            otherMajors: [{ dll: 'libssl-4-x64.dll', version: 'OpenSSL 4', dir }],
+            otherMajors: [{ dll: 'libssl-4-x64.dll', version: 'OpenSSL 4', dir: onlyV4 }],
           },
         });
       } finally {
-        fs.rmSync(dir, { recursive: true, force: true });
+        fs.rmSync(root, { recursive: true, force: true });
       }
     },
   );
 
+  it('tells the child to stop once both OpenSSL 3 DLLs are found', () => {
+    let input: unknown;
+    const run = (_cmd: string, _args: readonly string[], opts: { input: string }) => {
+      input = JSON.parse(opts.input);
+      return { status: 0, stdout: '[]' };
+    };
+    probeWindowsOpenSsl3Bounded(['C:\\a', 'Z:\\slow'], 3000, run);
+    expect(input).toEqual({
+      files: [
+        'C:\\a\\libssl-3-x64.dll',
+        'C:\\a\\libcrypto-3-x64.dll',
+        'C:\\a\\libssl-4-x64.dll',
+        'C:\\a\\libssl-1_1-x64.dll',
+        'Z:\\slow\\libssl-3-x64.dll',
+        'Z:\\slow\\libcrypto-3-x64.dll',
+        'Z:\\slow\\libssl-4-x64.dll',
+        'Z:\\slow\\libssl-1_1-x64.dll',
+      ],
+      stopAfter: ['libssl-3-x64.dll', 'libcrypto-3-x64.dll'],
+    });
+  });
+
   it('maps the child output back to found DLLs', () => {
     const run = (_cmd: string, _args: readonly string[], opts: { input: string }) => {
-      const files = JSON.parse(opts.input) as string[];
+      const { files } = JSON.parse(opts.input) as { files: string[] };
       return {
         status: 0,
         stdout: JSON.stringify(files.filter((f) => /libssl-3|libcrypto-3/.test(f))),
@@ -325,7 +356,7 @@ describe('probeWindowsOpenSsl3Bounded (#4812 review)', () => {
     const line = windowsOpenSslCheckLine({ status: 'timed-out', timeoutMs: 3000 }, true);
     expect(line).toBe(
       'OpenSSL 3 check: stopped after 3s while looking for libssl-3-x64.dll and ' +
-        'libcrypto-3-x64.dll; a folder on PATH may be an unreachable network drive.',
+        'libcrypto-3-x64.dll; a folder it checks may be on an unreachable network drive.',
     );
   });
 });

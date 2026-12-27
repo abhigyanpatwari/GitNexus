@@ -99,9 +99,12 @@ const WINDOWS_MISSING_DEPENDENCY_SIGNATURES: readonly RegExp[] = [
   /specified module could not be found/i,
 ];
 /**
- * True when the loader error is Windows error 126, which names a missing
- * module. Other Windows load failures (access denied, a missing procedure)
- * also classify as `missing_dependency` but do not mean a file is absent.
+ * True when the loader error is recognized as Windows error 126, which names
+ * a missing module. Only the English and Chinese message texts above are
+ * recognized, so a localized 126 (German, for example) returns false: false
+ * means "not recognized as 126", not "not error 126". Other Windows load
+ * failures (access denied, a missing procedure) also classify as
+ * `missing_dependency` but do not mean a file is absent.
  */
 export const reportsMissingWindowsModule = (reason: string | undefined | null): boolean =>
   matchesAny(reason ?? '', WINDOWS_MISSING_DEPENDENCY_SIGNATURES);

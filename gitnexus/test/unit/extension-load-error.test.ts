@@ -438,4 +438,10 @@ describe('reportsMissingWindowsModule (#4812)', () => {
       expect(reportsMissingWindowsModule(tail === undefined ? undefined : wrap(tail))).toBe(false);
     },
   );
+
+  it('does not recognize a localized 126 outside English and Chinese', () => {
+    expect(reportsMissingWindowsModule(wrap('Das angegebene Modul wurde nicht gefunden.'))).toBe(
+      false,
+    );
+  });
 });

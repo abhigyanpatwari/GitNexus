@@ -66,18 +66,26 @@ describe('doctor OpenSSL 3 check (#4812)', () => {
     const lines = await renderDoctor();
 
     expect(lines.filter((l) => l.includes('OpenSSL 3 check:'))).toHaveLength(1);
+    const section = indexOf(lines, 'Full-text search:');
+    const remedy = indexOf(lines, VC_REMEDY);
+    expect(section).toBeGreaterThan(-1);
+    expect(remedy).toBeGreaterThan(-1);
     const check = indexOf(lines, CHECK);
-    expect(check).toBeGreaterThan(indexOf(lines, 'Full-text search:'));
-    expect(check).toBeLessThan(indexOf(lines, VC_REMEDY));
+    expect(check).toBeGreaterThan(section);
+    expect(check).toBeLessThan(remedy);
   });
 
   it('prints the check before the VECTOR remedy when only VECTOR fails', async () => {
     state.vector = { loaded: false, reason: error126('vector') };
     const lines = await renderDoctor();
 
+    const section = indexOf(lines, 'VECTOR extension:');
+    const remedy = indexOf(lines, VC_REMEDY);
+    expect(section).toBeGreaterThan(-1);
+    expect(remedy).toBeGreaterThan(-1);
     const check = indexOf(lines, CHECK);
-    expect(check).toBeGreaterThan(indexOf(lines, 'VECTOR extension:'));
-    expect(check).toBeLessThan(indexOf(lines, VC_REMEDY));
+    expect(check).toBeGreaterThan(section);
+    expect(check).toBeLessThan(remedy);
   });
 
   it('skips the check off Windows', async () => {
