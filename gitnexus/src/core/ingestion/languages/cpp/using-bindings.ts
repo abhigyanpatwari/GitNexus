@@ -15,7 +15,11 @@ import { findClassBindingInScope, isClassLike } from '../../scope-resolution/sco
 import { isCppAnonymousNamespaceScope } from './file-local-linkage.js';
 import { isCppInlineNamespaceScope } from './inline-namespaces.js';
 import { cppTypeNameAt } from './member-lookup.js';
-import { cppIncludeClosure, createIncludeClosure } from './include-closure.js';
+import {
+  cppHeaderVisibleBefore,
+  cppIncludeClosure,
+  createIncludeClosure,
+} from './include-closure.js';
 import { isCppNamespaceQualifierShadowed } from './qualified-name-claims.js';
 
 /** Namespace lookup facts, deliberately distinct from preprocessor file imports. */
@@ -372,7 +376,7 @@ function usingTarget(
     .split('::')
     .map((part) => part.trim());
   let prefix = spelling.startsWith('::') ? '' : namespacePath(owner);
-  if (directives && !declaration.name)
+  if (directives)
     return aliasDestination(
       parts,
       owner,
@@ -454,31 +458,35 @@ function appendUsingGroup(
 function resolveUsingMembers(
   declaration: CppUsingDeclaration,
   owner: Scope,
-  filePath: string,
-  visible: ReadonlySet<string>,
+  indexes: ScopeResolutionIndexes,
   lookup: ReturnType<typeof createNamespaceLookup>,
+  targets: ReadonlyMap<CppUsingDeclaration, string | undefined>,
   aliases?: ReadonlyMap<string, NamespaceAliasTarget>,
 ) {
-  const target = usingTarget(
-    declaration,
-    owner,
-    lookup,
-    (scope) =>
-      visible.has(scope.filePath) &&
-      (scope.filePath !== filePath || compare(scope.range, declaration.range) <= 0),
-    (path) => {
-      const alias = aliases?.get(path);
-      if (alias?.availableFrom && compare(alias.availableFrom, declaration.range) > 0) return;
-      return alias?.target;
-    },
-  );
-  return membersOfTarget(
-    target,
-    declaration,
-    filePath,
-    (scope) => visible.has(scope.filePath),
-    lookup,
-  );
+  const { filePath } = owner;
+  const files = cppIncludeClosure(indexes)(filePath);
+  // Named usings import a snapshot. Directives can see later extensions.
+  const visible = (scope: Scope) => {
+    if (scope.filePath === filePath) return true;
+    if (!declaration.name) return files.has(scope.filePath);
+    return cppHeaderVisibleBefore(indexes, filePath, declaration.range.startLine, scope.filePath);
+  };
+  const target = targets.has(declaration)
+    ? targets.get(declaration)
+    : usingTarget(
+        aliasContext(declaration, owner.id, indexes),
+        owner,
+        lookup,
+        (scope) =>
+          visible(scope) &&
+          (scope.filePath !== filePath || compare(scope.range, declaration.range) <= 0),
+        (path) => {
+          const alias = aliases?.get(path);
+          if (alias?.availableFrom && compare(alias.availableFrom, declaration.range) > 0) return;
+          return alias?.target;
+        },
+      );
+  return membersOfTarget(target, declaration, filePath, visible, lookup);
 }
 
 function membersOfTarget(
@@ -731,6 +739,22 @@ export interface CppNamespaceDirective {
 }
 
 const namespaceDirectives = new WeakMap<ScopeResolutionIndexes, CppNamespaceDirective[]>();
+
+interface ImportedFunction {
+  readonly owner: ScopeId;
+  readonly name: string;
+  readonly file: string;
+  readonly at: Range;
+  readonly def: BindingRef['def'];
+}
+
+const namespaceUsingFunctions = new WeakMap<ScopeResolutionIndexes, ImportedFunction[]>();
+
+export function cppNamespaceUsingFunctions(
+  indexes: ScopeResolutionIndexes,
+): readonly ImportedFunction[] {
+  return namespaceUsingFunctions.get(indexes) ?? [];
+}
 
 export function cppNamespaceDirectives(
   indexes: ScopeResolutionIndexes,
@@ -1012,11 +1036,12 @@ function orderedAliasDeclarations(
   const consumers = new Set(namedByFile?.keys() ?? events.keys());
   const parents = new Map<string, string[]>();
   if (!consumers.size) return { events, consumers, parents };
+  const namedSites = namedByFile ?? namedUsingsByFile(parsedFiles);
   for (const parsed of parsedFiles) {
     const { filePath } = parsed;
     const items = events.get(filePath) ?? [];
     if (hasAliases) appendUsingDirectives(parsed, items);
-    for (const named of namedByFile?.get(filePath) ?? []) {
+    for (const named of namedSites.get(filePath) ?? []) {
       items.push({ ...named, range: named.declaration.range });
     }
     for (const edge of headers(parsed)) {
@@ -1046,6 +1071,7 @@ function* includedAliasSites(
   lookup: ReturnType<typeof createNamespaceLookup>,
   alias: (path: string) => string | undefined,
   indexes?: ScopeResolutionIndexes,
+  resolved?: Map<CppUsingDeclaration, string | undefined>,
 ) {
   const bounds = new Map<string, Range | undefined>();
   const directives: Nominations = new Map();
@@ -1063,6 +1089,7 @@ function* includedAliasSites(
       alias,
       directives,
     );
+    if (resolved) rememberTarget(resolved, declaration, target);
     if (!target) return;
     const path = lookup.namespacePath(owner);
     const group = directives.get(path) ?? [];
@@ -1087,11 +1114,23 @@ function* includedAliasSites(
   }
 }
 
+// A header's namespace target can depend on its includer. Keep a shared
+// path only when the translation units agree, just as for aliases.
+function rememberTarget(
+  resolved: Map<CppUsingDeclaration, string | undefined>,
+  declaration: CppUsingDeclaration,
+  target: string | undefined,
+) {
+  const agrees = !resolved.has(declaration) || resolved.get(declaration) === target;
+  resolved.set(declaration, agrees ? target : undefined);
+}
+
 function indexNamespaceAliases(
   parsedFiles: readonly ParsedFile[],
   indexes: ScopeResolutionIndexes,
   namespaceLookup: ReturnType<typeof createNamespaceLookup>,
 ) {
+  const resolved = new Map<CppUsingDeclaration, string | undefined>();
   const { events, consumers, parents } = orderedAliasDeclarations(
     parsedFiles,
     namespaceLookup.namespacePath,
@@ -1103,7 +1142,29 @@ function indexNamespaceAliases(
       }
     },
   );
-  if (!consumers.size) return;
+  if (!consumers.size) return resolved;
+  const imported: ImportedFunction[] = [];
+  namespaceUsingFunctions.set(indexes, imported);
+  // A named using in a header can also import overloads supplied earlier
+  // by its includer. Only those extra functions belong to this include site.
+  const rememberImportedFunctions = (
+    site: AliasSite,
+    target: string | undefined,
+    file: string,
+    at: Range | undefined,
+    visible: (scope: Scope) => boolean,
+  ) => {
+    const { owner, name, declaration } = site;
+    rememberTarget(resolved, declaration, target);
+    if (!at || !name || owner.kind !== 'Namespace') return;
+    const found = membersOfTarget(target, declaration, owner.filePath, visible, namespaceLookup);
+    for (const { def } of found?.members.get(name) ?? []) {
+      if (def.type !== 'Function' || def.ownerId || def.filePath === owner.filePath) continue;
+      if (cppHeaderVisibleBefore(indexes, owner.filePath, site.range.startLine, def.filePath))
+        continue;
+      imported.push({ owner: owner.id, name, file, at, def });
+    }
+  };
   const aliases = new Map<ScopeId, Map<string, NamespaceAliasTarget>>();
   namespaceAliases.set(indexes, aliases);
   const shared = new Map<AliasSite, string | undefined>();
@@ -1134,6 +1195,7 @@ function indexNamespaceAliases(
       namespaceLookup,
       lookup,
       indexes,
+      header ? undefined : resolved,
     )) {
       const declaration = site.qualifiedName
         ? site.declaration
@@ -1142,6 +1204,10 @@ function indexNamespaceAliases(
         header && shared.has(site)
           ? shared.get(site)
           : usingTarget(declaration, site.owner, namespaceLookup, visible, lookup, directives);
+      if (site.declaration.name) {
+        if (!header) rememberImportedFunctions(site, target, module.filePath, at, visible);
+        continue;
+      }
       if (target && site.qualifiedName) prior.set(site.qualifiedName, target);
       includeAlias(site, module, at, target);
     }
@@ -1157,6 +1223,7 @@ function indexNamespaceAliases(
     else resolveIncludedAliases(module, false);
   }
   for (const header of headers) resolveIncludedAliases(header, true);
+  return resolved;
 }
 
 /** Materialize namespace identities once, then augment only the using's owner. */
@@ -1182,7 +1249,7 @@ export function populateCppUsingBindings(
   namespaceDirectives.set(indexes, directives);
   const byFile = new Map(parsedFiles.map((parsed) => [parsed.filePath, parsed]));
   const visibleFiles = cppIncludeClosure(indexes);
-  indexNamespaceAliases(parsedFiles, indexes, namespaceLookup);
+  const targets = indexNamespaceAliases(parsedFiles, indexes, namespaceLookup);
   const augmentations = indexes.bindingAugmentations as Map<ScopeId, Map<string, BindingRef[]>>;
   const append = (
     scope: Scope,
@@ -1215,11 +1282,11 @@ export function populateCppUsingBindings(
     const owner = owningScope(parsed, declaration.range);
     if (owner === undefined) return undefined;
     const resolved = resolveUsingMembers(
-      aliasContext(declaration, owner.id, indexes),
+      declaration,
       owner,
-      parsed.filePath,
-      visibleFiles(parsed.filePath),
+      indexes,
       namespaceLookup,
+      targets,
       cppNamespaceAliasesAt(indexes, parsed.moduleScope),
     );
     return resolved === undefined ? undefined : { owner, ...resolved };

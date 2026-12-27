@@ -2,6 +2,7 @@
 import type {
   BindingRef,
   NameLookupOptions,
+  Scope,
   ScopeId,
   SourcePosition,
   SymbolDefinition,
@@ -13,6 +14,7 @@ import type { CppConstraintPayload } from './constraint-extractor.js';
 import {
   cppCallableNamespace,
   cppUnqualifiedFunctionVisible,
+  isCppAnonymousNamespaceScope,
   isFileLocal,
 } from './file-local-linkage.js';
 import { enclosingNamespaces } from './inline-namespaces.js';
@@ -213,21 +215,40 @@ const callableDefinitionScopes = new WeakMap<
   {
     readonly files: ReadonlySet<string>;
     readonly anchors: ReadonlySet<string>;
+    readonly unnamed: ReadonlyMap<string, readonly string[]>;
   }
 >();
+
+// A prototype belongs to its block, while a body owns its definition.
+// Both names bind in the same namespace across unnamed reopenings.
+function collectUnnamedFunctions(
+  scope: Scope,
+  scopes: ScopeResolutionIndexes,
+  unnamed: Map<string, readonly string[]>,
+) {
+  const owner = enclosingNamespaces(scopes, scope.id, 'lexical');
+  for (const refs of scope.bindings.values()) {
+    for (const { def } of refs) {
+      if (def.type === 'Function') unnamed.set(def.nodeId, owner);
+    }
+  }
+}
 
 function callableDefinitionIndex(scopes: ScopeResolutionIndexes) {
   let definitions = callableDefinitionScopes.get(scopes.scopeTree);
   if (definitions === undefined) {
     const files = new Set<string>();
     const anchors = new Set<string>();
+    const unnamed = new Map<string, readonly string[]>();
     for (const scope of scopes.scopeTree.byId.values()) {
       files.add(scope.filePath);
       if (scope.kind === 'Function') {
         anchors.add(`${scope.filePath}\0${scope.range.startLine}\0${scope.range.startCol}`);
+      } else if (scope.kind === 'Namespace' && isCppAnonymousNamespaceScope(scope.id)) {
+        collectUnnamedFunctions(scope, scopes, unnamed);
       }
     }
-    definitions = { files, anchors };
+    definitions = { files, anchors, unnamed };
     callableDefinitionScopes.set(scopes.scopeTree, definitions);
   }
   return definitions;
@@ -261,7 +282,10 @@ function callableParameters(def: SymbolDefinition, types: readonly string[]) {
 
 /** Top-level parameter cv is already absent. Pointee cv, namespace,
  * internal linkage and associated constraints still distinguish candidates. */
-function callableRedeclarationSignature(def: SymbolDefinition): string | undefined {
+function callableRedeclarationSignature(
+  def: SymbolDefinition,
+  scopes: ScopeResolutionIndexes,
+): string | undefined {
   const types = def.parameterTypes;
   if (
     def.type !== 'Function' ||
@@ -273,9 +297,11 @@ function callableRedeclarationSignature(def: SymbolDefinition): string | undefin
   )
     return undefined;
   const name = def.qualifiedName.split('.').at(-1) ?? def.qualifiedName;
+  const local = isFileLocal(def.filePath, name);
+  const unnamed = local ? callableDefinitionIndex(scopes).unnamed.get(def.nodeId) : undefined;
   return JSON.stringify([
-    isFileLocal(def.filePath, name) ? def.filePath : null,
-    def.namespacePrefix ?? '',
+    local ? def.filePath : null,
+    unnamed ?? def.namespacePrefix ?? '',
     def.qualifiedName,
     callableParameters(def, types),
   ]);
@@ -393,7 +419,7 @@ export function collapseCppRedeclarations(
   if (defs.length < 2) return visible ? defs.filter(visible) : [...defs];
   const groups = new Map<string | SymbolDefinition, SymbolDefinition[]>();
   for (const def of defs) {
-    const key = callableRedeclarationSignature(def) ?? def;
+    const key = callableRedeclarationSignature(def, scopes) ?? def;
     const group = groups.get(key);
     if (group) group.push(def);
     else groups.set(key, [def]);

@@ -66,7 +66,9 @@ function namespaceSuffixes(root: SyntaxNode, qualify: Qualifier) {
     if (group.every((node) => node.parent?.id === parent)) continue;
     const entries = group.map((node) => ({
       id: node.id,
-      ns: qualify(node, ''),
+      // The class extractor numbers anonymous blocks separately. For free
+      // functions, each reopening in this file names the same namespace.
+      ns: qualify(node, '').replace(/@anon\d+/g, '@anon1'),
       ...signature(node),
     }));
     const shared = sharedSignatures(entries);

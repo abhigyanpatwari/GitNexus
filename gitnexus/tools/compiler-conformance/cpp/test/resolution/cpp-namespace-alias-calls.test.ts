@@ -1,4 +1,11 @@
-import { describe, expect, getRelationships, it, useFixture } from '../../../support/fixtures.js';
+import {
+  describe,
+  expect,
+  getNodesByLabelFull,
+  getRelationships,
+  it,
+  useFixture,
+} from '../../../support/fixtures.js';
 
 describe('C++ calls qualified through a namespace alias', () => {
   const result = useFixture('cpp-namespace-alias-calls', {
@@ -235,6 +242,79 @@ void unnamed_child() { a::detail::work(); }`,
       getRelationships(result(), 'CALLS').filter(({ source }) => source === 'unrelated'),
     ).toEqual([]);
   });
+});
+
+describe('C++ namespace aliases and the point of a using-declaration', () => {
+  const result = useFixture('cpp-alias-using-order', {
+    'one.h': 'namespace src { void pick(int); }',
+    'two.h': 'namespace src { void pick(double); }',
+    'nested.h': '#include "two.h"',
+    'client.cpp': `#include "one.h"
+namespace early { using src::pick; }
+namespace live { using namespace src; }
+#include "nested.h"
+namespace late { using src::pick; }
+namespace a = early;
+namespace b = late;
+namespace c = live;
+void before_include() { a::pick(1.0); }
+void after_include() { b::pick(1.0); }
+void via_directive() { c::pick(1.0); }`,
+    'inline.h': 'namespace lib { inline namespace v1 { namespace api { void run(); } } }',
+    'other.cpp': `#include "inline.h"
+namespace Q { using namespace lib::api; }
+namespace R { using namespace Q; }
+namespace direct = Q;
+namespace indirect = R;
+void via_inline() { direct::run(); }
+void via_earlier_directive() { indirect::run(); }`,
+    'local.cpp': `namespace { void local(); }
+namespace { void local() {} }
+namespace lib { namespace { void inner(); } namespace { void inner() {} } }
+namespace x = lib;
+void invoke() { x::inner(); }`,
+    'shared.h': `namespace base { void select(int); }
+namespace facade { using base::select; }
+namespace shared = facade;`,
+    'more.h': 'namespace base { void select(double); }',
+    'first.cpp': `#include "more.h"
+#include "shared.h"
+void first() { shared::select(1.0); }`,
+    'last.cpp': `#include "shared.h"
+#include "more.h"
+void last() { shared::select(1.0); }`,
+    'use.h': 'namespace wrapper { using outer::nested::start; }',
+    'caller.cpp': `namespace outer { inline namespace v { namespace nested { void start(); } } }
+#include "use.h"
+namespace w = wrapper;
+void in_parent() { w::start(); }`,
+  });
+
+  it.each([
+    ['before_include', 'one.h'],
+    ['after_include', 'two.h'],
+    ['via_directive', 'two.h'],
+    ['via_inline', 'inline.h'],
+    ['via_earlier_directive', 'inline.h'],
+    ['invoke', 'local.cpp'],
+    ['first', 'more.h'],
+    ['last', 'shared.h'],
+    ['in_parent', 'caller.cpp'],
+  ])('uses the declaration visible to %s', (caller, file) => {
+    const calls = getRelationships(result(), 'CALLS').filter(({ source }) => source === caller);
+    expect(calls.map(({ rel }) => rel.targetId)).toEqual([
+      expect.stringContaining('Function:' + file + ':'),
+    ]);
+  });
+
+  it.each(['local', 'inner'])(
+    'keeps one function for %s across unnamed namespace blocks',
+    (name) => {
+      expect(
+        getNodesByLabelFull(result(), 'Function').filter((node) => node.name === name),
+      ).toHaveLength(1);
+    },
+  );
 });
 
 describe('C++ invalid namespace alias calls', () => {

@@ -75,6 +75,7 @@ import {
   cppDirectiveScope,
   cppNamespaceAliasesAt,
   cppNamespaceDirectives,
+  cppNamespaceUsingFunctions,
   type CppNamespaceDirective,
   cppNamespaceName,
 } from './using-bindings.js';
@@ -384,6 +385,10 @@ function indexNamespaceDirectives(index: AliasIndex) {
   for (const directive of cppNamespaceDirectives(index.scopes)) {
     // Namespace reopenings share a path. A block directive stays lexical.
     addScope(index.directives, index.paths.get(directive.owner) ?? directive.owner, directive);
+  }
+  for (const { owner, name, file, at, def } of cppNamespaceUsingFunctions(index.scopes)) {
+    const path = index.paths.get(owner);
+    if (path !== undefined) addScope(index.namespaceFunctions, key(path, name), { file, at, def });
   }
 }
 
