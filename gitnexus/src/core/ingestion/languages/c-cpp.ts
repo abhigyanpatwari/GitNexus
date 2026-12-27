@@ -61,6 +61,7 @@ import { cVariableConfig, cppVariableConfig } from '../variable-extractors/confi
 import { createCallExtractor } from '../call-extractors/generic.js';
 import { cCallConfig, cppCallConfig } from '../call-extractors/configs/c-cpp.js';
 import { stripUeMacros } from '../cpp-ue-preprocessor.js';
+import { recoverCppMacroPragmas } from './cpp/pragma-recovery.js';
 import {
   emitCScopeCaptures,
   interpretCImport,
@@ -489,6 +490,7 @@ export const cppProvider = defineLanguage({
       : null;
   },
   preprocessSource: stripUeMacros,
+  recoverParseTree: recoverCppMacroPragmas,
   typeConfig: cCppConfig,
   exportChecker: cCppExportChecker,
   mroStrategy: 'leftmost-base',

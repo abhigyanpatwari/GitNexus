@@ -60,6 +60,7 @@ import {
   type QualifiedBaseTemplate,
   cppCanNameInheritedAlias,
   cppHasQualifiedFriends,
+  cppNeedsTemplateLookup,
   cppHasMemberFriends,
   cppClassGrantsFriendship,
   cppInheritedTypeDeclarations,
@@ -463,7 +464,13 @@ export function populateCppTypeAliasScopes(
 ): void {
   const index = createAliasIndex(scopes);
   for (const file of parsedFiles) indexFileAliases(file, index);
-  if (!index.names.size && !cppHasQualifiedFriends() && !parsedFiles.some(needsClassLookup)) return;
+  if (
+    !index.names.size &&
+    !cppHasQualifiedFriends() &&
+    !cppNeedsTemplateLookup() &&
+    !parsedFiles.some(needsClassLookup)
+  )
+    return;
   // Index only the scopes contributing each name, including reopenings.
   for (const file of parsedFiles) {
     for (const scope of file.scopes) {
@@ -1116,13 +1123,30 @@ function aliasToAliasTarget(
 }
 
 function nestedMemberStart(spelling: string, angle: number) {
-  if (angle < 0) return -1;
-  const end = spelling.lastIndexOf('>') + 1;
-  return end > angle && spelling.startsWith('::', end) ? end : -1;
+  if (angle < 0 || !spelling.includes('>::', angle)) return -1;
+  for (const i of parameterDelimiters(spelling, angle + 1)) {
+    if (spelling[i] === '>') return spelling.startsWith('::', i + 1) ? i + 1 : -1;
+  }
+  return -1;
 }
 
-// Outer<int>::Inner looks up Inner in the selected specialization. A
-// same-named type in the enclosing namespace is never a fallback.
+function nestedOwner(
+  owner: SymbolDefinition,
+  spelling: string,
+  angle: number,
+  scope: Scope,
+  use: Use,
+) {
+  const binding = isAlias(owner)
+    ? aliasTargetAtUse(owner, spelling, angle, scope, use, use)
+    : matchesAliasArguments(spelling, angle, templateArityOf(owner), scope, use) &&
+      appliedClassTarget(owner, spelling.slice(angle), scope, use);
+  if (!binding || binding.indirection) return null;
+  return aliasSpecialization(binding, scope, use, false)?.target;
+}
+
+// Resolve Outer<int> first. In Outer<int>::Inner<double>, only the
+// trailing arguments belong to the member template.
 function nestedAliasTarget(
   owner: SymbolDefinition,
   spelling: string,
@@ -1130,27 +1154,23 @@ function nestedAliasTarget(
   end: number,
   scope: Scope,
   use: Use,
+  alias?: SymbolDefinition,
 ): Lookup | ForwardTag {
-  const tail = spelling.slice(end + 2);
+  const member = spelling.slice(end + 2);
+  const inner = member.indexOf('<');
+  const tail = aliasBaseName(member, inner);
   if (tail.startsWith('::') || !TYPE_NAME.test(tail)) return null;
-  const prefix = spelling.slice(0, end);
-  const binding = isAlias(owner)
-    ? aliasTargetAtUse(owner, prefix, angle, scope, use, use)
-    : matchesAliasArguments(prefix, angle, templateArityOf(owner), scope, use) &&
-      appliedClassTarget(owner, prefix.slice(angle), scope, use);
-  if (!binding || binding.indirection) return null;
-  let target: Qualifier = aliasSpecialization(binding, scope, use, false)?.target;
+  let target: Qualifier = nestedOwner(owner, spelling.slice(0, end), angle, scope, use);
   for (const name of tail.split('::')) {
     if (!target) return null;
     target = qualified(target, name, use, scope);
   }
-  if (
-    !target ||
-    typeof target === 'string' ||
-    ('typeParameters' in target && target.typeParameters?.length)
-  )
-    return null;
-  return target;
+  if (!target || typeof target === 'string') return null;
+  if (inner < 0) return 'typeParameters' in target && target.typeParameters?.length ? null : target;
+  if ('tag' in target || isAlias(target)) return null;
+  return alias
+    ? classAliasTarget(alias, target, member, inner, scope, use)
+    : nestedOwner(target, member, inner, scope, use);
 }
 
 /** Resolve one link at its declaration, even if the use is in another file. */
@@ -1173,7 +1193,7 @@ function declaredAliasTarget(def: SymbolDefinition, index: AliasIndex): Lookup |
   const target = lookupType(base, scope, use);
   if (target && !('tag' in target)) {
     const end = nestedMemberStart(spelling, angle);
-    if (end >= 0) return nestedAliasTarget(target, spelling, angle, end, scope, use);
+    if (end >= 0) return nestedAliasTarget(target, spelling, angle, end, scope, use, def);
     if (!isAlias(target)) return classAliasTarget(def, target, spelling, angle, scope, use);
     return aliasToAliasTarget(def, target, spelling, angle, scope, use);
   }

@@ -265,6 +265,25 @@ describe('findClassNodeByQualifiedName', () => {
     expect(ownerRow(source, cpp)).toBe(row);
   });
 
+  it.each(['类型', 'θVar'])('matches renamed template parameter %s', (name) => {
+    const source = [
+      'template<class T> struct Box { void f(); };',
+      `template<class ${name}> struct Box<${name}*> { void f(); };`,
+      'template<class U> void Box<U*>::f() {}',
+    ].join('\n');
+    expect(ownerRow(source, cpp)).toBe(1);
+  });
+
+  it.each(['obj.N', 'ptr->N'])('preserves the member name in %s', (expr) => {
+    const source = [
+      'struct S { int N; }; constexpr S obj{4}; constexpr auto ptr = &obj;',
+      'template<int A, int B> struct Box { void f(); };',
+      `template<int N> struct Box<N, ${expr}> { void f(); };`,
+      `template<int M> void Box<M, ${expr}>::f() {}`,
+    ].join('\n');
+    expect(ownerRow(source, cpp)).toBe(2);
+  });
+
   it.each([
     ['void (*F)()', 'void (*G)()'],
     ['void (*F)(int n)', 'void (*G)(int)'],

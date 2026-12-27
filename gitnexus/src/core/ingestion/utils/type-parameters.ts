@@ -21,11 +21,11 @@
  *
  * ── WHY THIS NAMES NO LANGUAGE (AGENTS.md R6) ────────────────────────────────
  *
- * It recognizes TOKENS, not languages, and every token it recognizes is
- * recognized for all input. `extends` and `:` both introduce a bound wherever
- * they appear; the name is the last identifier ahead of the bound wherever it
- * appears, which is what makes `class T`, `typename T`, `in T`, `out T`,
- * `reified T` and a bare `T` one rule rather than six. No caller passes a
+ * The same token rules apply to every input. `extends` and a standalone
+ * `:` introduce a bound. Both colons in `::` belong to the qualified name.
+ * Taking the last identifier ahead of the bound handles `class T`,
+ * `typename T`, `in T`, `out T`, `reified T` and a bare `T` with the
+ * same rule. No caller passes a
  * language tag and none is inspected — the direct analogue of
  * `extractTemplateArguments`, which has parsed `<…>` for every language from
  * shared code since it was written.

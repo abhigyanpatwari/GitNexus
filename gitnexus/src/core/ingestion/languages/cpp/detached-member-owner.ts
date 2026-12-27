@@ -286,7 +286,7 @@ function detachedSegments(node: SyntaxNode): string[] | undefined {
 function ownerSegment(text: string, parameters: ReadonlyMap<string, number>) {
   const angle = text.indexOf('<');
   if (angle < 0) return text;
-  const word = /\w+/y;
+  const word = /\p{XID_Continue}+/uy;
   let key = text.slice(0, angle).trimEnd();
   let next = angle;
   for (const i of syntaxOffsets(text, angle)) {
@@ -303,8 +303,9 @@ function ownerSegment(text: string, parameters: ReadonlyMap<string, number>) {
     }
     next = word.lastIndex;
     // The token boundary in unsigned int distinguishes it from unsignedint.
-    if (/\w$/.test(key)) key += ' ';
-    const position = key.endsWith('::') ? undefined : parameters.get(token);
+    if (/\p{XID_Continue}$/u.test(key)) key += ' ';
+    const member = key.endsWith('::') || key.endsWith('.') || key.endsWith('->');
+    const position = member ? undefined : parameters.get(token);
     key += position === undefined ? token : '@' + position;
   }
   return key + text.slice(next);

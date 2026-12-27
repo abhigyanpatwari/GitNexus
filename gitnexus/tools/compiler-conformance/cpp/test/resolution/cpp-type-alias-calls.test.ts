@@ -44,6 +44,18 @@ describe('C++ type-alias qualified calls', () => {
       using Nested = Outer::Inner;
       void nested() { Nested::run(); }
 
+      template<class T> struct Envelope {
+        template<class U> struct Slot {
+          static int run() { return 1; }
+          int run(U) { return 2; }
+        };
+      };
+      using Entry = Envelope<int>::Slot<double>;
+      int nestedStatic() { return Entry::run(); }
+      int nestedInstance() { Entry value; return value.run(0.5); }
+      using InvalidEntry = Envelope<int>::Slot<int, int>;
+      int nestedArity() { return InvalidEntry::run(); }
+
       struct Item { void run(); };
       void Item::run() {}
       using Instance = Item;
@@ -1690,9 +1702,58 @@ describe('C++ type-alias qualified calls', () => {
       };
       struct Saved { void saved(Restored r) { r.run(); } };
       struct Wrong { void wrongBranch(Restored r) { r.run(); } };
+      #pragma push_macro("FLAG")
+      #undef FLAG /* disabled */
+      class Disabled {
+      #ifdef FLAG
+        friend class WrongUndef;
+      #endif
+        void run() {}
+      };
+      #pragma pop_macro(/* restore */ "FLAG")
+      class Popped {
+      #ifndef FLAG
+        friend class WrongPop;
+      #endif
+        void run() {}
+      };
+      struct WrongUndef { void wrongUndef(Disabled d) { d.run(); } };
+      struct WrongPop { void wrongPop(Popped p) { p.run(); } };
     `,
   });
 
+  // No alias or explicitly qualified call initializes the template binder here.
+  const ordinaryBases = useFixture('cpp-ordinary-template-bases', {
+    'main.cpp': `
+      template<class T> struct Base { static void run() {} };
+      struct Pair : Base<int>, Base<float> {};
+      struct Choice : Base<int>, Base<float> { using Base<int>::run; };
+      struct Left : Base<int> {};
+      struct Right : Base<float> {};
+      struct Mixed : Left, Right {};
+      void directStatic(Pair& p) { p.run(); }
+      void chosenStatic(Choice& c) { c.run(); }
+      void indirectStatic(Mixed& m) { m.run(); }
+    `,
+  });
+
+  const virtualBases = useFixture('cpp-ordinary-virtual-bases', {
+    'main.cpp': `
+      template<class T> struct Value { void run() {} };
+      struct Left : virtual Value<int> {};
+      template<class T> struct Right : virtual Value<T> {};
+      template<class T> struct Joint : Left, Right<T> {};
+      void sharedVirtual(Joint<int>& j) { j.run(); }
+      void distinctVirtual(Joint<float>& j) { j.run(); }
+      void sharedAgain(Joint<int>& j) { j.run(); }
+      template<class T> struct Fixed : Value<int> {};
+      struct Copies : virtual Fixed<int>, virtual Fixed<float> {};
+      void separateObjects(Copies& d) { d.run(); }
+    `,
+  });
+
+  const chosenBase = expect.stringMatching(/^Method:main\.cpp:Base\.run#0(?:~c:\w+)?$/);
+  const sharedValue = expect.stringMatching(/^Method:main\.cpp:Value\.run#0(?:~c:\w+)?$/);
   const impl = 'Method:main.cpp:Impl.run#0';
   const api = 'Method:main.cpp:api.Impl.run#0';
   const header = 'Method:api.h:api.Impl.run#0';
@@ -1724,11 +1785,31 @@ describe('C++ type-alias qualified calls', () => {
     ['current', macroFriends, ['Method:main.cpp:Next.run#0']],
     ['saved', macroFriends, ['Method:main.cpp:Restored.run#0']],
     ['wrongBranch', macroFriends, []],
+    ['wrongUndef', macroFriends, []],
+    ['wrongPop', macroFriends, []],
+    ['directStatic', ordinaryBases, []],
+    ['chosenStatic', ordinaryBases, [chosenBase]],
+    ['indirectStatic', ordinaryBases, []],
+    ['sharedVirtual', virtualBases, [sharedValue]],
+    ['distinctVirtual', virtualBases, []],
+    ['sharedAgain', virtualBases, [sharedValue]],
+    ['separateObjects', virtualBases, []],
     ['viaUsing', simple, [impl]],
     ['viaTypedef', simple, [impl]],
     ['chain', simple, [impl]],
     ['localLater', simple, [impl]],
     ['nested', simple, ['Method:main.cpp:Outer.Inner.run#0']],
+    [
+      'nestedStatic',
+      simple,
+      [expect.stringMatching(/^Method:main\.cpp:Envelope\.Slot\.run#0(?:~c:\w+)?$/)],
+    ],
+    [
+      'nestedInstance',
+      simple,
+      [expect.stringMatching(/^Method:main\.cpp:Envelope\.Slot\.run#1(?:~c:\w+)?$/)],
+    ],
+    ['nestedArity', simple, []],
     ['instance', simple, ['Method:main.cpp:Item.run#0']],
     ['anonymousUnion', simple, ['Method:main.cpp:Handle.run#0']],
     ['noMutation', simple, []],

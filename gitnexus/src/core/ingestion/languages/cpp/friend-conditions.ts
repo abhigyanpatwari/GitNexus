@@ -1,5 +1,6 @@
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { integerLiteralValue, splitIntegerArgument } from './integer-literal.js';
+import { macroPragmaArgument } from './pragma-recovery.js';
 
 // null is an explicit #undef. An unknown definition can come from the build.
 type Macro = SyntaxNode | null | undefined;
@@ -33,8 +34,8 @@ function active(branch: SyntaxNode, macros: Macros) {
 }
 
 function macroPragma(node: SyntaxNode, macros: Macros, saved: MacroStacks) {
-  const argument = node.childForFieldName('argument')?.text.trim();
-  const match = argument && /^(push|pop)_macro\s*\(\s*"([^"]+)"\s*\)/.exec(argument);
+  const argument = node.childForFieldName('argument')?.text;
+  const match = argument && macroPragmaArgument(argument);
   if (!match) return;
   const [, action, name] = match;
   if (node.parent?.type !== 'translation_unit') {

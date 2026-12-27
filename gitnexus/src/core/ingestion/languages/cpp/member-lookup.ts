@@ -245,6 +245,21 @@ interface ConversionParent extends EnclosingTemplates {
   readonly isProtected?: true;
 }
 const conversionParents = new Map<string, ConversionParent[]>();
+
+// A named using can select a specialization even if no call spells it.
+// Ordinary lookup needs the same binder only where inheritance paths join.
+export function cppNeedsTemplateLookup() {
+  if (templateUsingNames.size) return true;
+  let joins = false;
+  let templates = false;
+  for (const edges of conversionParents.values()) {
+    joins ||= edges.length > 1;
+    templates ||= edges.some((edge) => !!edge.templateArguments);
+    if (joins && templates) return true;
+  }
+  return false;
+}
+
 export interface BaseAccess {
   readonly accessible: boolean;
   readonly unique: boolean;
@@ -354,6 +369,13 @@ interface TemplatePath {
   readonly argumentsOf: ReturnType<typeof templateArgumentKeys>;
 }
 
+function differentSpecialization(
+  previous: ArgumentList | undefined,
+  current: ArgumentList | undefined,
+) {
+  return previous ? !sameTemplateArguments(previous, current) : current !== undefined;
+}
+
 /** A private path can introduce a second non-virtual copy of the base,
  * even if only one of the paths is accessible to the caller. */
 function inspectBasePaths(
@@ -375,15 +397,22 @@ function inspectBasePaths(
     if (++visits > MAX_INHERITANCE_VISITS) return;
     if (current.id !== target) {
       if (!enqueueParents(current)) return;
-    } else if (!template?.wanted || sameTemplateArguments(template.wanted, current.args)) {
-      subobjects.add(current.subobject);
-      accessible ||= current.accessible;
-      matched = current.args;
-    }
+    } else if (!recordTarget(current)) return;
   }
   if (!subobjects.size) return;
   const unique = subobjects.size === 1;
   return unique && matched ? { accessible, unique, args: matched } : { accessible, unique };
+
+  function recordTarget(current: BasePath) {
+    if (template?.wanted && !sameTemplateArguments(template.wanted, current.args)) return true;
+    // Without a qualifier the lookup sets must name the same specialization,
+    // even for static members that require no unique object conversion.
+    if (template && subobjects.size && differentSpecialization(matched, current.args)) return false;
+    subobjects.add(current.subobject);
+    accessible ||= current.accessible;
+    matched = current.args;
+    return true;
+  }
 
   function acceptsOwner(path: TemplatePath, current: BasePath, parent: ConversionParent) {
     const expected = path.enclosing ?? injected;
@@ -407,7 +436,7 @@ function inspectBasePaths(
       const parent = parents[i];
       // An unresolved sibling could introduce another target subobject.
       if (!parent.id) return false;
-      if (parent.id === target && template?.wanted && !acceptsOwner(template, current, parent)) {
+      if (parent.id === target && template && !acceptsOwner(template, current, parent)) {
         if (!template.enclosing) return false;
         continue;
       }
@@ -553,7 +582,8 @@ function receiverTemplateArguments(
 
 export interface QualifiedBaseTemplate extends EnclosingTemplates {
   readonly target: SymbolDefinition;
-  readonly qualifier: string;
+  /** Absent for ordinary lookup through more than one base path. */
+  readonly qualifier?: string;
   /** A using-declaration binds arguments in the introducing class. */
   readonly declaring?: SymbolDefinition;
   readonly candidates?: readonly SymbolDefinition[];
@@ -599,8 +629,12 @@ export function cppMatchesClassTemplate(
   resolve: ResolveArgument,
   access: CppAccessContext,
 ): (BaseAccess & { readonly selected?: SymbolDefinition }) | undefined {
-  const written = applied ? undefined : templateArgumentsOf(qualifier);
-  if ((!written && !applied && !declaring) || !target.typeParameters?.length) return;
+  const written = applied || !qualifier ? undefined : templateArgumentsOf(qualifier);
+  if (
+    qualifier !== undefined &&
+    ((!written && !applied && !declaring) || !target.typeParameters?.length)
+  )
+    return;
   // The ordinary access cache suffices for a single, fixed direct base.
   const parents = conversionParents.get(receiver.nodeId);
   if (
@@ -618,6 +652,13 @@ export function cppMatchesClassTemplate(
   const argumentsOf =
     applied?.argumentsOf ?? templateArgumentKeys(scopes, resolve, cppTemplateFacts, shapes);
   const initial = receiverTemplateArguments(receiver, site, scopes, resolve, argumentsOf, shapes);
+  if (qualifier === undefined) {
+    return inspectBasePaths(receiver.nodeId, target.nodeId, access, undefined, {
+      initial,
+      scopes,
+      argumentsOf,
+    });
+  }
   const wanted = declaring
     ? introducedArguments(receiver, declaring, target, written, { initial, scopes, argumentsOf })
     : (applied?.wanted ?? argumentsOf(target, written));
@@ -717,6 +758,7 @@ type CachedInheritedLookup =
   | {
       readonly kind: 'candidates';
       readonly foundIn: string;
+      readonly repeatedTemplate?: boolean;
       readonly definitions: readonly SymbolDefinition[];
     }
   | { readonly kind: 'ambiguous'; readonly candidateIds: readonly string[] };
@@ -1252,6 +1294,12 @@ type UniqueUsingBase = (
   scopes: ScopeResolutionIndexes,
 ) => ReturnType<typeof cppMatchesClassTemplate>;
 
+function validInheritedMethod(method: SymbolDefinition, path: BaseAccess | undefined) {
+  if (!path) return false;
+  const object = cppMethodObject(method);
+  return path.unique || !object || object.isStatic;
+}
+
 export function resolveCppReceiverMember(
   ownerDef: SymbolDefinition,
   memberName: string,
@@ -1286,6 +1334,12 @@ export function resolveCppReceiverMember(
   if (result?.kind !== 'resolved') return result;
   const method = result.definition;
   const foundIn = lookup.foundIn;
+  if (lookup.repeatedTemplate) {
+    const target = scopes.defs.get(foundIn);
+    const match = target && uniqueUsingBase(ownerDef, { target }, callsite, scopes);
+    if (!validInheritedMethod(method, match))
+      return { kind: 'ambiguous', candidateIds: [method.nodeId] };
+  }
   if (!method.ownerId || method.ownerId === foundIn) return { ...result, foundIn };
 
   const entry = introducedAccess(foundIn, memberName, method, model, walk);
@@ -1411,6 +1465,20 @@ interface MemberOccurrence {
   readonly ownerDefId: string;
   readonly definitions: readonly SymbolDefinition[];
   readonly virtualAnchor?: string;
+  readonly templatePath?: 'single' | 'repeated';
+}
+
+// EXTENDS can collapse Base<int> and Base<float> to one primary template.
+// Keep that evidence without walking the same subtree twice.
+function inheritedTemplatePath(
+  owner: string,
+  parentCount: number,
+  path: MemberOccurrence['templatePath'],
+) {
+  const edges = conversionParents.get(owner);
+  if (!edges || path === 'repeated') return path;
+  if (edges.length > parentCount && edges.every((edge) => edge.id)) return 'repeated';
+  return path ?? (edges.some((edge) => edge.templateArguments) ? 'single' : undefined);
 }
 
 function collectInheritedOccurrences(
@@ -1419,6 +1487,7 @@ function collectInheritedOccurrences(
   virtualAnchor: string | undefined,
   active: Set<string>,
   budget: { remaining: number; truncated: boolean },
+  templatePath?: MemberOccurrence['templatePath'],
 ): MemberOccurrence[] {
   if (budget.remaining <= 0) {
     budget.truncated = true;
@@ -1431,11 +1500,13 @@ function collectInheritedOccurrences(
 
   const definitions = declarations(ownerDefId);
   if (definitions.length > 0) {
-    return [{ ownerDefId, definitions, virtualAnchor }];
+    return [{ ownerDefId, definitions, virtualAnchor, templatePath }];
   }
 
   const results: MemberOccurrence[] = [];
-  for (const parentDefId of directParentsByDefId.get(ownerDefId) ?? []) {
+  const parents = directParentsByDefId.get(ownerDefId) ?? [];
+  const path = inheritedTemplatePath(ownerDefId, parents.length, templatePath);
+  for (const parentDefId of parents) {
     const edgeKey = `${ownerDefId}\0${parentDefId}`;
     results.push(
       ...collectInheritedOccurrences(
@@ -1444,6 +1515,7 @@ function collectInheritedOccurrences(
         virtualEdges.has(edgeKey) ? parentDefId : virtualAnchor,
         nextActive,
         budget,
+        path,
       ),
     );
   }
@@ -1566,7 +1638,15 @@ function classifyOccurrences(occurrences: MemberOccurrence[]): CachedInheritedLo
   // Object uniqueness is checked after overload resolution.
   if (!first || undominated.some((entry) => entry.ownerDefId !== first.ownerDefId))
     return ambiguousLookup(undominated);
-  return { kind: 'candidates', foundIn: first.ownerDefId, definitions: first.definitions };
+  return {
+    kind: 'candidates',
+    foundIn: first.ownerDefId,
+    definitions: first.definitions,
+    repeatedTemplate: undominated.some(
+      ({ templatePath }) =>
+        templatePath === 'repeated' || (templatePath === 'single' && undominated.length > 1),
+    ),
+  };
 }
 
 // A declaration in the derived class hides just the matching base overload.

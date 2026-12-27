@@ -335,13 +335,13 @@ function appendUsingGroup(
   group: readonly NamespaceNode[],
   declaration: CppUsingDeclaration,
   filePath: string,
-  visible: ReadonlySet<string>,
+  visible: (scope: Scope) => boolean,
   members: Map<string, BindingRef[]>,
 ) {
   const pending = [...group];
   let unnamed: NamespaceNode[] | undefined;
   for (let node = pending.pop(); node; node = pending.pop()) {
-    if (node.prefixOnly || !visible.has(node.scope.filePath)) continue;
+    if (node.prefixOnly || !visible(node.scope)) continue;
     pending.push(...node.inlineChildren);
     if (node.unnamedChildren) {
       unnamed ??= [];
@@ -373,14 +373,20 @@ function resolveUsingMembers(
       return alias?.target;
     },
   );
-  return membersOfTarget(target, declaration, filePath, visible, lookup);
+  return membersOfTarget(
+    target,
+    declaration,
+    filePath,
+    (scope) => visible.has(scope.filePath),
+    lookup,
+  );
 }
 
 function membersOfTarget(
   target: string | undefined,
   declaration: CppUsingDeclaration,
   filePath: string,
-  visible: ReadonlySet<string>,
+  visible: (scope: Scope) => boolean,
   lookup: ReturnType<typeof createNamespaceLookup>,
 ) {
   if (target === undefined) return undefined;
@@ -397,54 +403,26 @@ function membersOfTarget(
 
 // Inheritance runs before ordinary namespace bindings are populated. Reuse
 // the pre-finalize lookup and its include order for dependent base names.
-function baseImports(
-  lookup: ReturnType<typeof createNamespaceLookup>,
-  visible: ReturnType<typeof createIncludeClosure>,
-  aliases: ReturnType<typeof baseAliasTargets> | undefined,
-) {
-  type Import = { at: Range; resolve: () => string | undefined };
+function baseImports(lookup: ReturnType<typeof createNamespaceLookup>) {
+  type Import = { at: Range; target?: string };
   const sources = new Map<string, Import[]>();
-  const resolve = (file: string, owner: Scope, declaration: CppUsingDeclaration) => {
-    const targets = aliases?.get(file);
-    const result = targets?.has(declaration)
-      ? membersOfTarget(
-          targets.get(declaration),
-          declaration,
-          owner.filePath,
-          visible(file),
-          lookup,
-        )
-      : resolveUsingMembers(declaration, owner, owner.filePath, visible(file), lookup);
-    return declaration.name && result?.members.has(declaration.name) ? result.target : undefined;
-  };
-  const add = (
-    file: string,
-    owner: Scope,
-    declaration: CppUsingDeclaration,
-    at: Range,
-    target?: string,
-  ) => {
-    const name = declaration.name;
-    if (!name) return;
+  const add = (file: string, owner: Scope, name: string, at: Range, target?: string) => {
     const key = `${file}\0${lookup.namespacePath(owner)}\0${name}`;
     const entries = sources.get(key) ?? [];
-    entries.push({
-      at,
-      resolve: () => (target ??= resolve(file, owner, declaration)),
-    });
+    entries.push({ at, target });
     sources.set(key, entries);
   };
   const importedAt = (file: string, path: string, name: string, before: Range) => {
     let target: string | undefined;
     for (const entry of sources.get(`${file}\0${path}\0${name}`) ?? []) {
       if (compare(end(entry.at), before) > 0) continue;
-      const next = entry.resolve();
+      const next = entry.target;
       if (next === undefined || (target !== undefined && next !== target)) return null;
       target = next;
     }
     return target;
   };
-  return { add, importedAt, resolve };
+  return { add, importedAt };
 }
 
 interface NamedUsing {
@@ -455,14 +433,10 @@ interface NamedUsing {
 
 function namedUsingsByFile(parsedFiles: readonly ParsedFile[]) {
   const namedByFile = new Map<string, NamedUsing[]>();
-  let hasAliases = false;
   for (const parsed of parsedFiles) {
     const named: NamedUsing[] = [];
     for (const declaration of usingDeclarations(parsed)) {
-      if (declaration.alias !== undefined) {
-        hasAliases = true;
-        continue;
-      }
+      if (declaration.alias !== undefined) continue;
       const name = declaration.name;
       if (!name) continue;
       const owner = owningScope(parsed, declaration.range);
@@ -471,7 +445,7 @@ function namedUsingsByFile(parsedFiles: readonly ParsedFile[]) {
     }
     if (named.length) namedByFile.set(parsed.filePath, named);
   }
-  return { namedByFile, hasAliases };
+  return namedByFile;
 }
 
 type ResolveInclude = (
@@ -498,35 +472,48 @@ function headerGraph(parsedFiles: readonly ParsedFile[], resolveInclude: Resolve
 
 function includeContext(
   parsedFiles: readonly ParsedFile[],
-  { includes, visibleFiles }: ReturnType<typeof headerGraph>,
-  namedByFile?: ReadonlyMap<string, readonly NamedUsing[]>,
+  { includes }: ReturnType<typeof headerGraph>,
+  namedByFile: ReadonlyMap<string, readonly NamedUsing[]>,
 ) {
   const scopes = new Map(
     parsedFiles.flatMap((parsed) => parsed.scopes.map((scope) => [scope.id, scope] as const)),
   );
   const namespaceLookup = createNamespaceLookup(parsedFiles, (id) => scopes.get(id));
-  const aliases =
-    namedByFile && baseAliasTargets(parsedFiles, namedByFile, namespaceLookup, includes);
-  const imports = baseImports(namespaceLookup, visibleFiles, aliases);
-  return { includes, visibleFiles, imports };
+  const order = orderedAliasDeclarations(
+    parsedFiles,
+    namespaceLookup.namespacePath,
+    ({ filePath }) => includes.get(filePath) ?? [],
+    namedByFile,
+  );
+  return { ...order, namespaceLookup, imports: baseImports(namespaceLookup) };
 }
 
+// Bind each named using while its include stack is still active. A later
+// namespace reopening, even in the caller, cannot change an earlier import.
 function includedUsingClaims(
   file: string,
-  namedByFile: ReadonlyMap<string, readonly NamedUsing[]>,
-  { includes, visibleFiles, imports }: ReturnType<typeof includeContext>,
+  { namespaceLookup, events, imports }: ReturnType<typeof includeContext>,
 ) {
   const added: NameClaim[] = [];
   const seen = new Set<string>();
-  function append({ name, owner, declaration }: NamedUsing, range: Range) {
-    const target = imports.resolve(file, owner, declaration);
-    if (target !== undefined) {
-      imports.add(file, owner, declaration, range, target);
-      return;
+  const prior = new Map<string, string>();
+  const alias = (path: string) => prior.get(path);
+  for (const { site, at, visible } of includedAliasSites(file, events)) {
+    const { owner, declaration, qualifiedName } = site;
+    const target = usingTarget(declaration, owner, namespaceLookup, visible, alias);
+    if (qualifiedName && target) prior.set(qualifiedName, target);
+    const name = declaration.name;
+    if (!name) continue;
+    const resolved = membersOfTarget(target, declaration, owner.filePath, visible, namespaceLookup);
+    const range = at ?? declaration.range;
+    const imported = resolved?.members.has(name) ? target : undefined;
+    if (!at || imported !== undefined) {
+      imports.add(file, owner, name, range, imported);
+      continue;
     }
-    if (owner.kind !== 'Module') return;
+    if (owner.kind !== 'Module') continue;
     const key = `${name}:${range.startLine}:${range.startCol}`;
-    if (seen.has(key)) return;
+    if (seen.has(key)) continue;
     seen.add(key);
     added.push({
       name,
@@ -536,12 +523,6 @@ function includedUsingClaims(
       availableFrom: end(range),
       inactive: 'outer',
     });
-  }
-  for (const edge of includes.get(file) ?? []) {
-    for (const header of visibleFiles(edge.header)) {
-      if (header === file) continue;
-      for (const entry of namedByFile.get(header) ?? []) append(entry, edge.range);
-    }
   }
   return added;
 }
@@ -587,7 +568,7 @@ export function populateCppIncludedUsingClaims(
   parsedFiles: ParsedFile[],
   resolveInclude: ResolveInclude,
 ) {
-  const { namedByFile, hasAliases } = namedUsingsByFile(parsedFiles);
+  const namedByFile = namedUsingsByFile(parsedFiles);
   // Cross-file dependent bases also need include visibility, even in
   // a project with no using-declarations. Build the graph once,
   // on demand, and reuse the closure for the usual includes-first layout.
@@ -605,12 +586,10 @@ export function populateCppIncludedUsingClaims(
     return files;
   };
   if (namedByFile.size === 0) return { visibleAt, importedAt: undefined };
-  const context = includeContext(parsedFiles, headers(), hasAliases ? namedByFile : undefined);
+  const context = includeContext(parsedFiles, headers(), namedByFile);
   for (const [index, parsed] of parsedFiles.entries()) {
-    for (const { owner, declaration } of namedByFile.get(parsed.filePath) ?? []) {
-      context.imports.add(parsed.filePath, owner, declaration, declaration.range);
-    }
-    const claims = includedUsingClaims(parsed.filePath, namedByFile, context);
+    if (!context.consumers.has(parsed.filePath)) continue;
+    const claims = includedUsingClaims(parsed.filePath, context);
     parsedFiles[index] = withIncludedClaims(parsed, claims);
   }
   return { visibleAt, importedAt: context.imports.importedAt };
@@ -903,7 +882,7 @@ function orderedAliasDeclarations(
   namedByFile?: ReadonlyMap<string, readonly NamedUsing[]>,
 ) {
   const events = aliasEvents(parsedFiles, namespacePath);
-  const consumers = new Set(events.keys());
+  const consumers = new Set(namedByFile?.keys() ?? events.keys());
   const parents = new Map<string, string[]>();
   if (!consumers.size) return { events, consumers, parents };
   for (const parsed of parsedFiles) {
@@ -953,36 +932,6 @@ function* includedAliasSites(root: string, events: ReadonlyMap<string, readonly 
       yield { site: event, at: frame.at, visible };
     }
   }
-}
-
-// A named using fixes its target at the declaration, including when a
-// header sees different namespace aliases in different translation units.
-function baseAliasTargets(
-  parsedFiles: readonly ParsedFile[],
-  namedByFile: ReadonlyMap<string, readonly NamedUsing[]>,
-  lookup: ReturnType<typeof createNamespaceLookup>,
-  includes: ReadonlyMap<string, readonly HeaderEvent[]>,
-) {
-  const { events, consumers } = orderedAliasDeclarations(
-    parsedFiles,
-    lookup.namespacePath,
-    ({ filePath }) => includes.get(filePath) ?? [],
-    namedByFile,
-  );
-  const targets = new Map<string, Map<CppUsingDeclaration, string | undefined>>();
-  for (const file of consumers) {
-    const prior = new Map<string, string>();
-    const resolved = new Map<CppUsingDeclaration, string | undefined>();
-    const alias = (path: string) => prior.get(path);
-    for (const { site, visible } of includedAliasSites(file, events)) {
-      const { owner, declaration, qualifiedName } = site;
-      const target = usingTarget(declaration, owner, lookup, visible, alias);
-      if (qualifiedName && target) prior.set(qualifiedName, target);
-      if (declaration.name) resolved.set(declaration, target);
-    }
-    if (resolved.size) targets.set(file, resolved);
-  }
-  return targets;
 }
 
 function indexNamespaceAliases(

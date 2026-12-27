@@ -7,6 +7,7 @@ import {
   type CppMemberLookupSideChannel,
 } from '../../../../src/core/ingestion/languages/cpp/member-lookup.js';
 import { cppProvider } from '../../../../src/core/ingestion/languages/c-cpp.js';
+import { getCppParser } from '../../../../src/core/ingestion/languages/cpp/query.js';
 import { cppScopeResolver } from '../../../../src/core/ingestion/languages/cpp/scope-resolver.js';
 import {
   clearCppDependentBases,
@@ -54,6 +55,25 @@ it.each([
 describe('C++ member-lookup capture side-channel', () => {
   beforeEach(() => {
     clearCppMemberLookupState();
+  });
+
+  it('preserves source text and offsets after a commented macro pragma', () => {
+    const source = [
+      'const char* message = R"(#pragma pop_macro(/* text */ "FLAG"))";',
+      '#pragma pop_macro(/* café 🚀 */ "FLAG")',
+      'class Restored { int read() const; };',
+    ].join('\r\n');
+    const tree = getCppParser().parse(source);
+    const recover = cppProvider.recoverParseTree;
+    if (!recover) throw new Error('C++ recovery hook missing');
+    const recovered = recover(tree, source);
+    const root = recovered.rootNode;
+    expect(root.hasError).toBe(false);
+    expect(root.text).toBe(source);
+    const [declaration] = root.descendantsOfType('class_specifier');
+    expect(declaration.startIndex).toBe(source.indexOf('class Restored'));
+    expect(declaration.text).toBe('class Restored { int read() const; }');
+    expect(recover(recovered, source)).toBe(recovered);
   });
 
   it('preserves separate base facts for namesakes on the same line during worker replay', () => {

@@ -21,6 +21,7 @@ import { getCppParser, getCppScopeQuery } from './query.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { ParseTimeoutError, parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { stripUeMacros } from '../../cpp-ue-preprocessor.js';
+import { recoverCppMacroPragmas } from './pragma-recovery.js';
 import { normalizeQualifiedName } from '../../utils/qualified-name.js';
 import { splitCppInclude, splitCppUsingDecl } from './import-decomposer.js';
 import {
@@ -431,6 +432,7 @@ export function emitCppScopeCaptures(
     tree = parseSourceSafe(getCppParser(), parseText, undefined, {
       bufferSize: getTreeSitterBufferSize(parseText),
     });
+    tree = recoverCppMacroPragmas(tree, parseText);
   }
 
   const rawMatches = getCppScopeQuery().matches(tree.rootNode);
