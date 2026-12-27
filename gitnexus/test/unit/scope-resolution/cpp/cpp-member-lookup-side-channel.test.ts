@@ -60,7 +60,7 @@ describe('C++ member-lookup capture side-channel', () => {
   it('preserves source text and offsets after a commented macro pragma', () => {
     const source = [
       'const char* message = R"(#pragma pop_macro(/* text */ "FLAG"))";',
-      '#pragma pop_macro(/* café 🚀 */ "FLAG")',
+      '#pragma pop_macro(/* café 🚀 */ "FLAG" /* saved */) // /* /* /*',
       'class Restored { int read() const; };',
     ].join('\r\n');
     const tree = getCppParser().parse(source);

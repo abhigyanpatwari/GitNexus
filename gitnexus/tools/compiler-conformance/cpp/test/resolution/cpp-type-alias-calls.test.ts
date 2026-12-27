@@ -348,6 +348,28 @@ describe('C++ type-alias qualified calls', () => {
       void mutableResult(Box<Plain> box) { box[0].run(); }
       void constResult(Box<Frozen> box) { box[0].run(); }
 
+      using Inner = Box<Value>;
+      struct Outer { Inner operator[](int); };
+      void nestedResult(Outer outer) { outer[0][0].run(); }
+      struct FrozenOuter { using Row = Box<const Value>; Row operator[](int); };
+      void frozenNested(FrozenOuter outer) { outer[0][0].run(); }
+      using FrozenRow = const Inner;
+      struct Table { FrozenRow operator[](int); };
+      void frozenContainer(Table table) { table[0][0].run(); }
+      template<class T> struct Row { T operator[](int); };
+      using Applied = Row<Value>;
+      template<> struct Row<Value> { int operator[](int); };
+      struct Special { Applied operator[](int); };
+      void specializedResult(Special special) { special[0][0].run(); }
+      namespace nested {
+        struct Value { void run() &&; };
+        struct Matrix { using Row = Box<Value>; Row operator[](int); };
+      }
+      void nestedNamesake(nested::Matrix matrix) { matrix[0][0].run(); }
+      using QualifiedRow = Box<nested::Value>;
+      struct Sheet { QualifiedRow operator[](int); };
+      void nestedQualified(Sheet sheet) { sheet[0][0].run(); }
+
       struct Readable { void run() const &&; };
       using Device = volatile Readable;
       void combined(Box<const Device> box) { box[0].run(); }
@@ -485,6 +507,8 @@ describe('C++ type-alias qualified calls', () => {
       void importedAlias() { View::run(); }
       namespace local { namespace { int run(int) { return 2; } } }
       namespace local { int run() { return 3; } }
+      namespace pointer { int run(int*) { return 4; } }
+      int pointerOverload() { return pointer::run(nullptr); }
       int hiddenOverload() { using local::run; return run(1); }
       int nominatedOverload() { using namespace local; return run(1); }
     `,
@@ -1825,6 +1849,7 @@ describe('C++ type-alias qualified calls', () => {
     ['importedAlias', unnamedUsing, ['Method:Names.hpp:api.@anon1.Impl.run#0']],
     ['hiddenOverload', unnamedUsing, []],
     ['nominatedOverload', unnamedUsing, ['Function:main.cpp:run#1~int']],
+    ['pointerOverload', unnamedUsing, ['Function:main.cpp:run#1~int~shape:int:none:pointer:1']],
     ['missingInclude', unnamedUsing, []],
     ['viaField', simple, ['Method:main.cpp:Item.run#0']],
     ['privateField', simple, []],
@@ -1894,6 +1919,12 @@ describe('C++ type-alias qualified calls', () => {
     ['throughNamespace', instances, [api]],
     ['unqualifiedInstance', instances, []],
     ['mutableResult', subscript, ['Method:main.cpp:Value.run#0~receiver:none-rvalue']],
+    ['nestedResult', subscript, ['Method:main.cpp:Value.run#0~receiver:none-rvalue']],
+    ['frozenNested', subscript, []],
+    ['frozenContainer', subscript, []],
+    ['specializedResult', subscript, []],
+    ['nestedNamesake', subscript, ['Method:main.cpp:nested.Value.run#0~receiver:none-rvalue']],
+    ['nestedQualified', subscript, ['Method:main.cpp:nested.Value.run#0~receiver:none-rvalue']],
     ['constResult', subscript, []],
     ['combined', subscript, []],
     ['unrelated', subscript, []],

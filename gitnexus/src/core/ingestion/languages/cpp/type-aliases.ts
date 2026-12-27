@@ -2024,6 +2024,16 @@ function cppQualifiedAliasOwner(
   return resolved.target;
 }
 
+/** The arguments of an applied alias belong to the declaration that
+ * supplied them, which may be in a different scope from the primary. */
+export function cppSubscriptApplication(
+  template: SymbolDefinition,
+  indexes: ScopeResolutionIndexes,
+) {
+  const scope = byPass.get(indexes)?.declaredIn.get(template.nodeId);
+  if (scope && template.declaredType) return { scope, type: template.declaredType };
+}
+
 /** Look up a fixed result at the operator declaration, or a substituted
  * argument at its binding. A forward declaration need only be complete
  * at the eventual call. */

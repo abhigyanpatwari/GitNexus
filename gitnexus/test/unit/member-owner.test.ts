@@ -274,6 +274,15 @@ describe('findClassNodeByQualifiedName', () => {
     expect(ownerRow(source, cpp)).toBe(1);
   });
 
+  it('keeps a member template name when the enclosing parameter is renamed', () => {
+    const source = [
+      'template<class A, class B> struct X {};',
+      'template<class T> struct X<T, typename T::template T<int>> { void f(); };',
+      'template<class U> void X<U, typename U::template T<int>>::f() {}',
+    ].join('\n');
+    expect(ownerRow(source, cpp)).toBe(1);
+  });
+
   it.each(['obj.N', 'ptr->N'])('preserves the member name in %s', (expr) => {
     const source = [
       'struct S { int N; }; constexpr S obj{4}; constexpr auto ptr = &obj;',

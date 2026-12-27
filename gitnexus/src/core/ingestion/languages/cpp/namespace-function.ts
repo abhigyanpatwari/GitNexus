@@ -1,6 +1,7 @@
 import { declarationParameterTypes } from '../../method-extractors/declaration-facts.js';
 import { cppMethodConfig } from '../../method-extractors/configs/c-cpp.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { parameterShapeIdTag } from '../../utils/method-props.js';
 import { CPP_NAMESPACE_SCOPE_WRAPPERS } from './captures.js';
 import { findCppFunctionDeclarator } from './detached-member-owner.js';
 
@@ -36,16 +37,21 @@ function signature(node: SyntaxNode) {
   const parameters = cppMethodConfig.extractParameters(node);
   const types = declarationParameterTypes(parameters);
   const arity = parameters.some((p) => p.isVariadic) ? '' : '#' + parameters.length;
-  return types.length ? arity + '~' + types.join(',') : arity;
+  const suffix = types.length ? arity + '~' + types.join(',') : arity;
+  // The worker appends the shape after any namespace suffix. Compare
+  // the complete ordinary ID here without emitting that tag twice.
+  const shapes = parameters.map((p) => p.typeClass).filter((shape) => shape !== undefined);
+  const tag = shapes.length === parameters.length ? parameterShapeIdTag(types, shapes, true) : '';
+  return { suffix, key: suffix + tag };
 }
 
-function sharedSignatures(entries: readonly { ns: string; suffix: string }[]) {
+function sharedSignatures(entries: readonly { ns: string; key: string }[]) {
   const first = new Map<string, string>();
   const shared = new Set<string>();
-  for (const { ns, suffix } of entries) {
-    const owner = first.get(suffix);
-    if (owner === undefined) first.set(suffix, ns);
-    else if (owner !== ns) shared.add(suffix);
+  for (const { ns, key } of entries) {
+    const owner = first.get(key);
+    if (owner === undefined) first.set(key, ns);
+    else if (owner !== ns) shared.add(key);
   }
   return shared;
 }
@@ -60,11 +66,11 @@ function namespaceSuffixes(root: SyntaxNode, qualify: Qualifier) {
     const entries = group.map((node) => ({
       id: node.id,
       ns: qualify(node, ''),
-      suffix: signature(node),
+      ...signature(node),
     }));
     const shared = sharedSignatures(entries);
-    for (const { ns, suffix, id } of entries) {
-      if (ns && shared.has(suffix)) suffixes.set(id, suffix + '~namespace:' + ns);
+    for (const { ns, key, suffix, id } of entries) {
+      if (ns && shared.has(key)) suffixes.set(id, suffix + '~namespace:' + ns);
     }
   }
   return suffixes;

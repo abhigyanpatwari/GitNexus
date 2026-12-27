@@ -4,7 +4,20 @@ import { getTreeSitterBufferSize } from '../../constants.js';
 import { getCppParser } from './query.js';
 
 function maskComments(line: string) {
-  return line.replaceAll(/\/\*.*?\*\//g, (comment) => ' '.repeat(comment.length));
+  if (!line.includes('/*')) return line;
+  const markers = /\/[/*]/g;
+  let start = 0;
+  let masked = '';
+  for (let match = markers.exec(line); match; match = markers.exec(line)) {
+    if (match[0] === '//')
+      return masked + line.slice(start, match.index) + ' '.repeat(line.length - match.index);
+    const end = line.indexOf('*/', markers.lastIndex);
+    if (end < 0) break;
+    markers.lastIndex = end + 2;
+    masked += line.slice(start, match.index) + ' '.repeat(markers.lastIndex - match.index);
+    start = markers.lastIndex;
+  }
+  return masked + line.slice(start);
 }
 
 export function macroPragmaArgument(text: string) {

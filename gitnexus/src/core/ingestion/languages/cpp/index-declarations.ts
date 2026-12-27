@@ -16,8 +16,9 @@ import {
   CPP_FUNDAMENTAL_POINTEE,
   CPP_STANDARD_INDEX_CONTAINER,
   isCppIndexContainerLookalike,
+  stripCppSpecifiers,
 } from './interpret.js';
-import { cppSubscriptAlias } from './type-aliases.js';
+import { cppSubscriptAlias, cppSubscriptApplication } from './type-aliases.js';
 import { cppClassScopeId, cppQualifiedTypeLookupSpelling } from './using-bindings.js';
 
 const INDEXABLE_MEMBER_DECLARATIONS = new Set([
@@ -528,6 +529,45 @@ export function cppIndexSubscripts(
   });
 }
 
+// Forward only a primary with a usable operator[]. Otherwise the generic
+// element heuristic could mistake the last argument for the return type.
+function indexApplication(
+  alias: NonNullable<ReturnType<typeof cppSubscriptAlias>>,
+  indexes: ScopeResolutionIndexes,
+) {
+  const { target, template, cv } = alias;
+  if (!template || target.templateArguments || cv?.includes('volatile')) return;
+  const application = cppSubscriptApplication(template, indexes);
+  if (!application) return;
+  const { scope, type } = application;
+  const open = type.indexOf('<');
+  if (open < 0) return;
+  const head = stripCppSpecifiers(type.slice(0, open));
+  const name = head.slice(head.lastIndexOf(':') + 1);
+  const methods = classIndexSite(name, target, indexes)?.fact.subscripts;
+  if (!methods?.some((entry) => cv !== 'const' || entry.isConst)) return;
+  const prefix = cv === 'const' ? 'const ' : '';
+  return { definition: target, scope, type: prefix + head + type.slice(open) };
+}
+
+// A following subscript needs the application as written at the alias.
+// For the final member, keep the concrete class even if a namesake is
+// visible at the call or the template argument was explicitly qualified.
+function indexValueBinding(
+  name: string,
+  alias: ReturnType<typeof cppSubscriptAlias>,
+  via: Route,
+  indexes: ScopeResolutionIndexes,
+) {
+  if (!via.selectedMember && alias?.template) return indexApplication(alias, indexes);
+  const definition = alias?.target ?? qualifiedIndexSite(name, via)?.def;
+  if (!definition) return;
+  const id = cppClassScopeId(indexes, definition.nodeId);
+  const scope = id && indexes.scopeTree.getScope(id)?.parent;
+  const type = definition.qualifiedName ?? name;
+  if (scope) return { definition, scope, type: type.slice(type.lastIndexOf('.') + 1) };
+}
+
 /** A fixed result is looked up at the selected overload's declaration.
  * Spelling-only consumers still need proof at the container binding. */
 export function cppIndexValueType(
@@ -541,14 +581,13 @@ export function cppIndexValueType(
   const { fixedScope, resultAt } = selected;
   const alias = cppSubscriptAlias(name, container, fixedScope, ctx, resultAt);
   if (alias === null || alias?.indirection) return;
-  const type = alias?.target.qualifiedName ?? name;
-  if (alias && via.elementResult) {
-    const id = cppClassScopeId(ctx.indexes, alias.target.nodeId);
-    const parent = id && ctx.indexes.scopeTree.getScope(id)?.parent;
-    if (!parent) return;
-    via.elementResult.binding = { definition: alias.target, scope: parent };
-    return { type: type.slice(type.lastIndexOf('.') + 1), cv: alias.cv };
+  if (via.elementResult && (alias || name.includes('::'))) {
+    const binding = indexValueBinding(name, alias, via, ctx.indexes);
+    if (!binding) return;
+    via.elementResult.binding = binding;
+    return { type: binding.type, cv: alias?.cv };
   }
+  const type = alias?.target.qualifiedName ?? name;
   const visible = resolveIndexSite(type, via);
   if (visible?.fact.kind !== 'class') return;
   if (alias) return sameIndexSite(visible, alias.target) ? { type, cv: alias.cv } : undefined;

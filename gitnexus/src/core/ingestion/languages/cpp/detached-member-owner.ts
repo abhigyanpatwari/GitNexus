@@ -289,6 +289,7 @@ function ownerSegment(text: string, parameters: ReadonlyMap<string, number>) {
   const word = /\p{XID_Continue}+/uy;
   let key = text.slice(0, angle).trimEnd();
   let next = angle;
+  let memberTemplate = false;
   for (const i of syntaxOffsets(text, angle)) {
     if (i < next) continue;
     // Offsets skip quoted literals. Copy those spans byte for byte.
@@ -299,12 +300,15 @@ function ownerSegment(text: string, parameters: ReadonlyMap<string, number>) {
     const token = word.exec(text)?.[0];
     if (!token) {
       key += text[i];
+      memberTemplate = false;
       continue;
     }
     next = word.lastIndex;
+    // In T::template T<int> only the qualifier names a parameter.
+    const member = memberTemplate || key.endsWith('::') || key.endsWith('.') || key.endsWith('->');
+    memberTemplate = member && token === 'template';
     // The token boundary in unsigned int distinguishes it from unsignedint.
     if (/\p{XID_Continue}$/u.test(key)) key += ' ';
-    const member = key.endsWith('::') || key.endsWith('.') || key.endsWith('->');
     const position = member ? undefined : parameters.get(token);
     key += position === undefined ? token : '@' + position;
   }
