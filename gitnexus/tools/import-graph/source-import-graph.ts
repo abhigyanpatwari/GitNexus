@@ -64,8 +64,9 @@ const TS_SUFFIXES_BY_JS_EXTENSION: Record<string, readonly string[]> = {
   '.mjs': ['.mts', '.d.mts'],
   '.cjs': ['.cts', '.d.cts'],
 };
-/** What CommonJS resolution also tries for a path with no JS extension, in its order. */
-const COMMONJS_SUFFIXES = ['.ts', '.tsx', '.d.ts', '/index.ts', '/index.tsx', '/index.d.ts'];
+/** What CommonJS resolution tries for a path with no JS extension: files, then a directory. */
+const COMMONJS_FILE_SUFFIXES = ['.ts', '.tsx', '.d.ts'];
+const COMMONJS_INDEX_SUFFIXES = ['/index.ts', '/index.tsx', '/index.d.ts'];
 /** A file whose imports TypeScript resolves by CommonJS rules (the package is `type: module`). */
 const isCommonJsFile = (file: string): boolean => file.endsWith('.cts');
 
@@ -105,7 +106,8 @@ function isCreateRequireCall(
   if (t.isIdentifier(callee)) return createRequireNames.has(callee.name);
   return (
     (t.isMemberExpression(callee) || t.isOptionalMemberExpression(callee)) &&
-    staticMemberName(callee) === 'createRequire'
+    (callee.computed ? staticStringValue(callee.property) : staticMemberName(callee)) ===
+      'createRequire'
   );
 }
 
@@ -308,6 +310,15 @@ export function resolveRelative(
   commonJs = isCommonJsFile(from),
 ): string | undefined {
   const written = path.posix.join(path.posix.dirname(from), specifier);
+  return resolveWritten(root, written, sourceFiles, commonJs);
+}
+
+function resolveWritten(
+  root: string,
+  written: string,
+  sourceFiles: ReadonlySet<string>,
+  commonJs: boolean,
+): string | undefined {
   if (EXPLICIT_TARGET.test(written)) {
     const found =
       sourceFiles.has(written) ||
@@ -321,11 +332,33 @@ export function resolveRelative(
     return suffixes.map((suffix) => base + suffix).find((file) => sourceFiles.has(file));
   }
   if (!commonJs) return undefined;
-  const found = COMMONJS_SUFFIXES.map((suffix) => written + suffix).find((file) =>
-    sourceFiles.has(file),
-  );
-  if (found) return found;
-  return existsSync(path.join(root, `${written}.json`)) ? `${written}.json` : undefined;
+  const firstSourceWith = (base: string, endings: readonly string[]) =>
+    endings.map((ending) => base + ending).find((file) => sourceFiles.has(file));
+  const asFile = (base: string) =>
+    firstSourceWith(base, COMMONJS_FILE_SUFFIXES) ??
+    (existsSync(path.join(root, `${base}.json`)) ? `${base}.json` : undefined);
+  const file = asFile(written);
+  if (file) return file;
+  // Node tries the package.json `main` as a file, then as a directory, then this directory's index.
+  const manifest = path.join(root, written, 'package.json');
+  if (existsSync(manifest)) {
+    let main: unknown;
+    try {
+      main = JSON.parse(readFileSync(manifest, 'utf8')).main;
+    } catch {
+      return undefined; // Node throws on a broken package.json, so report the load unresolved.
+    }
+    if (typeof main === 'string') {
+      const entry = path.posix.join(written, main);
+      // `false`: an extended `main` (./entry.js) maps to its source; a bare one falls to asFile.
+      const found =
+        resolveWritten(root, entry, sourceFiles, false) ??
+        asFile(entry) ??
+        firstSourceWith(entry, COMMONJS_INDEX_SUFFIXES);
+      if (found) return found;
+    }
+  }
+  return firstSourceWith(written, COMMONJS_INDEX_SUFFIXES);
 }
 
 export interface SourceImportScan {

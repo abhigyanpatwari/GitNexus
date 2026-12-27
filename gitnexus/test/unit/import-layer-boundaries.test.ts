@@ -217,6 +217,12 @@ describe('importsOfFile', () => {
     expect(imports(text).edges).toEqual([edge('a.ts', 'b.ts')]);
   });
 
+  it('leaves createRequire behind a dynamic key alone', () => {
+    const text =
+      "import * as mod from 'node:module'; const r = mod[key](import.meta.url); r('./c.cjs');";
+    expect(imports(text).edges).toEqual([]);
+  });
+
   it('deduplicates by target and kind but keeps each unresolved call for the editor', () => {
     const result = imports(`
       require('./c.cjs');
@@ -294,6 +300,54 @@ describe('scanSourceImports', () => {
     expect(findInitializationCycles(scanned.edges)).toEqual([
       ['cli/run.ts', 'core/entry.ts', 'neutral/bridge.mts', 'cli/run.ts'],
     ]);
+  });
+
+  it.each([
+    [
+      'a CommonJS directory through its package.json main before its index',
+      {
+        'core/a.cts': "require('../pkg');",
+        'pkg/package.json': JSON.stringify({ main: './entry.js' }),
+        'pkg/index.ts': '',
+        'pkg/entry.ts': "require('../server/b.cjs');",
+        'server/b.cts': "require('../core/a.cjs');",
+      },
+      ['pkg/entry.ts -> server/b.cts (static)'],
+      ['core/a.cts', 'pkg/entry.ts', 'server/b.cts', 'core/a.cts'],
+    ],
+    [
+      'a CommonJS directory index when package.json main is missing',
+      {
+        'core/a.cts': "require('../pkg');",
+        'pkg/package.json': JSON.stringify({ main: './missing.js' }),
+        'pkg/index.ts': "require('../server/b.cjs');",
+        'server/b.cts': "require('../core/a.cjs');",
+      },
+      ['pkg/index.ts -> server/b.cts (static)'],
+      ['core/a.cts', 'pkg/index.ts', 'server/b.cts', 'core/a.cts'],
+    ],
+    [
+      'createRequire read by a literal bracket key',
+      {
+        'core/a.ts':
+          "import * as mod from 'node:module'; const r = mod['createRequire'](import.meta.url); r('../cli/run.js');",
+        'cli/run.ts': "import '../core/a.js';",
+      },
+      ['core/a.ts -> cli/run.ts (static)'],
+      ['cli/run.ts', 'core/a.ts', 'cli/run.ts'],
+    ],
+  ])('finds the violation and cycle through %s', (_name, files, violations, cycle) => {
+    const tree = writeImportGraphFixture(files);
+    try {
+      const { edges, unresolved } = scanSourceImports(tree);
+      expect(unresolved).toEqual([]);
+      expect(findLayerViolations(edges, LOWER_LAYER, UPPER_LAYERS).map(describeEdge)).toEqual(
+        violations,
+      );
+      expect(findInitializationCycles(edges)).toEqual([cycle]);
+    } finally {
+      rmSync(tree, { recursive: true, force: true });
+    }
   });
 
   it('lists and resolves the same TypeScript files as tsc', () => {

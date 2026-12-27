@@ -79,14 +79,14 @@ const fixture = {
 };
 
 /** Create a temporary NodeNext project for import checks. The caller removes it after the tests. */
-export function writeImportGraphFixture(): string {
+export function writeImportGraphFixture(files: Record<string, string> = fixture): string {
   // tsc prints paths as given. Windows temp directories can have 8.3 short names.
   const root = realpathSync.native(mkdtempSync(path.join(os.tmpdir(), 'import-graph-')));
   try {
     for (const name of ['t', 'v', 'd', 'r', 'i', 'rt', 'ta', 'ti', 'mix', 'n', 'req', 'explicit']) {
       writeFileSync(path.join(root, `${name}.ts`), '');
     }
-    for (const [file, source] of Object.entries(fixture)) {
+    for (const [file, source] of Object.entries(files)) {
       const full = path.join(root, file);
       mkdirSync(path.dirname(full), { recursive: true });
       writeFileSync(full, source);
