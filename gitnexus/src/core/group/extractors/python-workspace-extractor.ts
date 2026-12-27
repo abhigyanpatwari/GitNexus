@@ -53,6 +53,25 @@ async function parsePythonManifest(
   return parseSetupPy(content);
 }
 
+/**
+ * A quoted string, or a triple-quoted one that may span lines. The lookaheads leave only one way
+ * to read each quote, so a list without its closing `]` fails fast.
+ */
+const STRING = [
+  String.raw`"""(?:\\[\s\S]|"(?!"")|[^"\\])*"""`,
+  String.raw`'''(?:\\[\s\S]|'(?!'')|[^'\\])*'''`,
+  String.raw`"(?!"")(?:\\.|[^"\\\n])*"`,
+  String.raw`'(?!'')(?:\\.|[^'\\\n])*'`,
+].join('|');
+/** Strings and comments are consumed whole: the `]` in "uvicorn[standard]" does not end the list. */
+const LIST = String.raw`\[((?:[^\]"'#]|${STRING}|#[^\n]*\n)*)\]`;
+const PROJECT_DEPENDENCIES = new RegExp(
+  String.raw`^\[project\]\s*\n[\s\S]*?dependencies\s*=\s*${LIST}`,
+  'm',
+);
+const INSTALL_REQUIRES = new RegExp(String.raw`install_requires\s*=\s*${LIST}`);
+const STRING_OR_COMMENT = new RegExp(String.raw`(${STRING})|#[^\n]*`, 'g');
+
 function parsePyproject(
   content: string,
 ): { name: string; importName: string; deps: string[] } | null {
@@ -62,10 +81,7 @@ function parsePyproject(
   const importName = toPythonImportName(name);
 
   const deps: string[] = [];
-  // Strings and comments are consumed whole: the `]` in "uvicorn[standard]" does not end the list.
-  const depsMatch = content.match(
-    /^\[project\]\s*\n[\s\S]*?dependencies\s*=\s*\[((?:[^\]"'#]|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|#[^\n]*\n)*)\]/m,
-  );
+  const depsMatch = content.match(PROJECT_DEPENDENCIES);
   if (depsMatch) {
     const depLines = withoutComments(depsMatch[1]).matchAll(/"((?:\\.|[^"\\])+)"/g);
     for (const m of depLines) {
@@ -93,9 +109,7 @@ function parseSetupPy(
   const importName = toPythonImportName(name);
 
   const deps: string[] = [];
-  const installMatch = content.match(
-    /install_requires\s*=\s*\[((?:[^\]"'#]|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|#[^\n]*\n)*)\]/,
-  );
+  const installMatch = content.match(INSTALL_REQUIRES);
   if (installMatch) {
     const depLines = withoutComments(installMatch[1]).matchAll(/['"]([^'"]+)['"]/g);
     for (const m of depLines) {
@@ -108,7 +122,7 @@ function parseSetupPy(
 
 /** Drop the comments from a dependency list, but keep a `#` that is inside a string. */
 function withoutComments(list: string): string {
-  return list.replace(/("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|#[^\n]*/g, '$1');
+  return list.replace(STRING_OR_COMMENT, '$1');
 }
 
 function extractPepName(spec: string): string {

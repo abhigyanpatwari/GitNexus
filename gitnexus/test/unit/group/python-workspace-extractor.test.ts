@@ -368,6 +368,16 @@ describe('PythonWorkspaceExtractor', () => {
       'pyproject.toml',
       '[project]\nname = "myapp"\ndependencies = ["datalib; platform_version == \\"#1 SMP\\""]\n',
     ],
+    [
+      'pyproject.toml, a triple-quoted string over several lines',
+      'pyproject.toml',
+      '[project]\nname = "myapp"\ndependencies = [\n  "uvicorn>=0.30",\n  """\ndatalib>=1.0\n""",\n]\n',
+    ],
+    [
+      'setup.py, a triple-quoted string over several lines',
+      'setup.py',
+      "from setuptools import setup\nsetup(\n    name='myapp',\n    install_requires=['uvicorn>=0.30', '''\n        datalib>=1.0\n    '''],\n)\n",
+    ],
   ])('%s', async (_name, manifest, text) => {
     expect(await contractsFor(manifest, text)).toEqual(['datalib::Record']);
   });
