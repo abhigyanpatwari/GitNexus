@@ -1,12 +1,20 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { createServer } from 'node:http';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createTempDir, type TestDBHandle } from '../helpers/test-db.js';
-import { saveMeta, loadMeta } from '../../src/storage/repo-manager.js';
+import {
+  getStoragePaths,
+  listRegisteredRepos,
+  saveMeta,
+  loadMeta,
+} from '../../src/storage/repo-manager.js';
 import type { RepoMeta } from '../../src/storage/repo-meta.js';
 import { runPublishedEmbeddingJob } from '../../src/core/embeddings/embedding-job.js';
 import type { EmbeddableNode } from '../../src/core/embeddings/types.js';
 import { VectorStore } from '../../src/core/lbug/vector-store.js';
+import { runFullAnalysis } from '../../src/core/run-analyze.js';
+import { EMBEDDING_DIMS } from '../../src/core/lbug/schema.js';
 import { resolveAnalysisResourceBudget } from '../../src/core/analysis-resource-budget.js';
 import { EmbeddingJobJournal } from '../../src/storage/embedding-job-journal.js';
 import { execFile, execFileSync } from 'node:child_process';
@@ -931,101 +939,86 @@ describe('published graph embedding job controller', () => {
   });
 
   it('embeds aliased published graph paths across generations (#4808)', async () => {
-    const f = await fixture(1);
+    temporary = await createTempDir();
+    const root = await fs.realpath(temporary.dbPath);
     const marker = 'issue-4808-new-content';
-    const repo = path.join(f.root, 'repo');
-    const worktree = path.join(f.root, 'worktree');
-    await fs.mkdir(repo);
-    const git = (...args: string[]) =>
-      execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: 'pipe' }).trim();
-    git('init', '-q', '-b', 'main');
-    git('config', 'core.autocrlf', 'false');
-    await fs.writeFile(path.join(repo, 'source.ts'), 'export const original = 1;\n');
-    git('add', '-A');
-    git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'fixture');
-    git('worktree', 'add', worktree, 'HEAD');
-    const initialCommit = git('rev-parse', 'HEAD');
-    expect(
-      execFileSync('git', ['rev-parse', 'HEAD'], { cwd: worktree, encoding: 'utf8' }).trim(),
-    ).toBe(initialCommit);
-    const alias = path.join(f.root, 'alias');
-    await fs.symlink(
-      path.dirname(f.root),
-      alias,
-      process.platform === 'win32' ? 'junction' : 'dir',
-    );
+    const repo = path.join(root, 'repo');
+    const worktree = path.join(root, 'worktree');
+    const home = path.join(root, 'home');
+    const homeAlias = path.join(root, 'home-alias');
+    const submitted: string[] = [];
+    const server = createServer(async (request, response) => {
+      const pieces: Buffer[] = [];
+      for await (const piece of request) pieces.push(Buffer.from(piece));
+      const { input } = JSON.parse(Buffer.concat(pieces).toString()) as { input: string[] };
+      submitted.push(...input);
+      response.setHeader('content-type', 'application/json');
+      response.end(
+        JSON.stringify({
+          data: input.map((_, index) => ({
+            index,
+            embedding: Array<number>(EMBEDDING_DIMS).fill(0.125),
+          })),
+        }),
+      );
+    });
+    await fs.mkdir(home);
+    await fs.symlink(home, homeAlias, process.platform === 'win32' ? 'junction' : 'dir');
+    vi.stubEnv('GITNEXUS_HOME', homeAlias);
+    vi.stubEnv('GITNEXUS_SHARED_STORE', '');
+    vi.stubEnv('GITNEXUS_LBUG_EXTENSION_INSTALL', 'auto');
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('Expected loopback endpoint');
+      vi.stubEnv('GITNEXUS_EMBEDDING_URL', `http://127.0.0.1:${address.port}`);
+      vi.stubEnv('GITNEXUS_EMBEDDING_MODEL', 'issue-4808');
 
-    const firstGraph = f.options().graphPath;
-    await fs.writeFile(firstGraph, 'graph');
-    const firstMeta = await loadMeta(f.root);
-    if (!firstMeta) throw new Error('Missing fixture metadata');
-    await saveMeta(f.root, {
-      ...firstMeta,
-      repoPath: repo,
-      graphPath: path.join(alias, path.basename(f.root), path.basename(firstGraph)),
-    });
-    expect((await f.run({ graphPath: firstGraph })).phase).toBe('ready');
+      await fs.mkdir(repo);
+      const git = (...args: string[]) =>
+        execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: 'pipe' }).trim();
+      git('init', '-q', '-b', 'main');
+      git('config', 'core.autocrlf', 'false');
+      git('config', 'commit.gpgSign', 'false');
+      await fs.writeFile(path.join(repo, 'source.ts'), 'export const original = 1;\n');
+      git('add', '-A');
+      git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'fixture');
+      git('worktree', 'add', worktree, 'HEAD');
 
-    const linkedMeta = await loadMeta(f.root);
-    if (!linkedMeta) throw new Error('Missing linked-worktree metadata');
-    await saveMeta(f.root, {
-      ...linkedMeta,
-      repoPath: worktree,
-      graphPath: path.join(alias, path.basename(f.root), path.basename(firstGraph)),
-    });
-    await fs.writeFile(firstGraph, 'graph');
-    f.provider.mockClear();
-    expect((await f.run({ graphPath: firstGraph })).alreadyComplete).toBe(true);
-    expect(f.provider).not.toHaveBeenCalled();
+      const options = {
+        embeddings: true,
+        embeddingsNodeLimit: 0,
+        skipFts: true,
+        skipAgentsMd: true,
+        skipSkills: true,
+      };
+      await runFullAnalysis(repo, options, { onProgress: () => {}, onLog: () => {} });
+      submitted.length = 0;
+      await runFullAnalysis(worktree, options, { onProgress: () => {}, onLog: () => {} });
 
-    await fs.writeFile(path.join(worktree, 'source.ts'), `export const changed = '${marker}';\n`);
-    execFileSync('git', ['add', '-A'], { cwd: worktree, stdio: 'pipe' });
-    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'change'], {
-      cwd: worktree,
-      stdio: 'pipe',
-    });
-    await f.nextGeneration();
-    const secondGraph = f.options().graphPath;
-    await fs.writeFile(secondGraph, 'graph');
-    const secondMeta = await loadMeta(f.root);
-    if (!secondMeta) throw new Error('Missing fixture metadata');
-    await saveMeta(f.root, {
-      ...secondMeta,
-      repoPath: worktree,
-      graphGeneration: {
-        ...secondMeta.graphGeneration!,
-        coveredContent: 'b'.repeat(64),
-      },
-      graphPath: path.join(alias, path.basename(f.root), path.basename(secondGraph)),
-    });
-    const originalFetch = f.fetch.getMockImplementation();
-    if (!originalFetch) throw new Error('Missing fixture fetch');
-    f.fetch.mockImplementation(async (label, ids) =>
-      (await originalFetch(label, ids)).map((node) => ({
-        ...node,
-        content: marker,
-      })),
-    );
-    f.scan.mockImplementation(async function* (label) {
-      if (label === 'Const')
-        yield {
-          id: 'Const:a.ts:n00000',
-          contentBytes: Buffer.byteLength(marker),
-          metadataBytes: 1024,
-        };
-    });
-    f.dependencies.identity.mockReturnValue({
-      provider: 'local',
-      model: 'test-next',
-      dimensions: 4,
-    });
-    f.provider.mockClear();
+      const repoRegistration = (await listRegisteredRepos()).find((entry) => entry.path === repo);
+      const worktreeRegistration = (await listRegisteredRepos()).find(
+        (entry) => entry.path === worktree,
+      );
+      expect(repoRegistration).toBeDefined();
+      expect(worktreeRegistration).toBeDefined();
+      expect(getStoragePaths(repo, undefined, repoRegistration!.storagePath).lbugPath).toBe(
+        getStoragePaths(worktree, undefined, worktreeRegistration!.storagePath).lbugPath,
+      );
+      expect(submitted).toEqual([]);
 
-    expect((await f.run({ graphPath: secondGraph })).phase).toBe('ready');
-    expect(
-      f.provider.mock.calls.flatMap(([texts]) => texts).some((text) => text.includes(marker)),
-    ).toBe(true);
-  });
+      await fs.writeFile(path.join(worktree, 'source.ts'), `export const changed = '${marker}';\n`);
+      execFileSync('git', ['add', '-A'], { cwd: worktree, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-qm', 'change'], { cwd: worktree, stdio: 'pipe' });
+      submitted.length = 0;
+      await runFullAnalysis(worktree, options, { onProgress: () => {}, onLog: () => {} });
+      expect(submitted.some((text) => text.includes(marker))).toBe(true);
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close((error) => (error ? reject(error) : resolve())),
+      );
+    }
+  }, 120_000);
 
   it('refuses a symlink job root before writing metadata or requesting vectors', async () => {
     const f = await fixture(5);

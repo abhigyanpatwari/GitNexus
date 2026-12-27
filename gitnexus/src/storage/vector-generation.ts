@@ -31,7 +31,7 @@ export function metadataMatchesGraph(
   const actual = path.resolve(graphPath);
   if (expected === actual) return true;
   try {
-    return realpathSync(expected) === realpathSync(actual);
+    return realpathSync.native(expected) === realpathSync.native(actual);
   } catch {
     return false;
   }
