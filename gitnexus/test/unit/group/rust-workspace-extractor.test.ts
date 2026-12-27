@@ -366,8 +366,14 @@ describe('RustWorkspaceExtractor', () => {
     expect(await linkedContracts()).toEqual(symbols.map((s) => `shared::${s}`));
   });
 
-  it('skips an unfinished use declaration with many comment marks in under 50 ms', async () => {
-    await writeCrates(`use shared::{\n    ${'//x'.repeat(16)}\n    a / b\n\nuse shared::Foo;\n`);
+  it.each([
+    [
+      'an unfinished use declaration with many comment marks',
+      `use shared::{\n    ${'//x'.repeat(16)}\n    a / b\n`,
+    ],
+    ['many unfinished use declarations', `/*\n${'use shared::{\n'.repeat(5000)}*/\n`],
+  ])('skips %s in under 50 ms', async (_name, unfinished) => {
+    await writeCrates(`${unfinished}\nuse shared::Foo;\n`);
 
     // The best of five, so that a busy machine does not fail it.
     let fastest = Infinity;

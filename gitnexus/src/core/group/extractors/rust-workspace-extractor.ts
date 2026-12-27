@@ -144,7 +144,8 @@ async function scanImports(repoPath: string, knownCrates: Set<string>): Promise<
       const originalCrateName = normalizedCrates.get(crateName);
       if (!originalCrateName) continue;
 
-      const importPath = readUsePath(content, useRegex.lastIndex);
+      const { importPath, end } = readUsePath(content, useRegex.lastIndex);
+      useRegex.lastIndex = end;
       if (importPath === null) continue;
 
       // Handle grouped imports: {Type1, Type2, module::Type3}
@@ -172,9 +173,9 @@ async function scanImports(repoPath: string, knownCrates: Set<string>): Promise<
 /**
  * Read a `use` declaration from `start` to its `;`, over several lines when rustfmt wraps the
  * group, and leave out its comments. Block comments nest in Rust, so a pattern can't skip them.
- * Returns null for a declaration that never ends, such as an example inside a comment.
+ * The path is null for a declaration that never ends, such as an example inside a comment.
  */
-function readUsePath(content: string, start: number): string | null {
+function readUsePath(content: string, start: number): { importPath: string | null; end: number } {
   let importPath = '';
   let commentDepth = 0;
   for (let i = start; i < content.length; i += 1) {
@@ -189,17 +190,17 @@ function readUsePath(content: string, start: number): string | null {
       }
     } else if (pair === '//') {
       const lineEnd = content.indexOf('\n', i);
-      if (lineEnd === -1) return null;
+      if (lineEnd === -1) break;
       i = lineEnd;
     } else if (content[i] === ';') {
-      return importPath.trim();
+      return { importPath: importPath.trim(), end: i + 1 };
     } else if (content[i] === '/') {
-      return null;
+      return { importPath: null, end: i };
     } else {
       importPath += content[i];
     }
   }
-  return null;
+  return { importPath: null, end: content.length };
 }
 
 /** Extract the final symbol name from a path like `module::submod::TypeName`. */
