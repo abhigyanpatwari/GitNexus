@@ -148,6 +148,61 @@ void global_class() { ::x::process(); }`,
   });
 });
 
+describe('C++ namespace aliases across directives and translation units', () => {
+  const result = useFixture('cpp-alias-directives-and-bodies', {
+    'api.h': `namespace A { inline namespace V {
+namespace B { namespace C { void process(); } }
+} }`,
+    'import.h': `#include "api.h"
+using namespace A::B;`,
+    'directives.cpp': `#include "import.h"
+namespace X = C;
+void imported() { X::process(); }`,
+    'chain.cpp': `#include "api.h"
+using namespace A;
+using namespace B;
+namespace Y = C;
+void transitive() { Y::process(); }`,
+    'block.cpp': `#include "api.h"
+void block_alias() {
+  namespace base = A;
+  {
+    using namespace base::B;
+    namespace inner = C;
+    inner::process();
+  }
+}
+void after_block() {
+  { namespace base = A; using namespace base::B; }
+  namespace escaped = C;
+  escaped::process();
+}`,
+    'local.cpp': `namespace api { inline void f() {} }
+namespace x = api;
+void local() { x::f(); }`,
+    'other.cpp': `namespace api { inline void f() {} }
+namespace x = api;
+void other() { x::f(); }`,
+  });
+
+  it.each([
+    ['imported', 'Function:api.h:process#0'],
+    ['transitive', 'Function:api.h:process#0'],
+    ['block_alias', 'Function:api.h:process#0'],
+    ['local', 'Function:local.cpp:f#0'],
+    ['other', 'Function:other.cpp:f#0'],
+  ])('selects the declaration visible to %s', (caller, target) => {
+    const calls = getRelationships(result(), 'CALLS').filter(({ source }) => source === caller);
+    expect(calls.map(({ rel }) => rel.targetId)).toEqual([target]);
+  });
+
+  it('keeps a directive through a block alias inside that block', () => {
+    expect(
+      getRelationships(result(), 'CALLS').filter(({ source }) => source === 'after_block'),
+    ).toEqual([]);
+  });
+});
+
 describe('C++ invalid namespace alias calls', () => {
   const invalid = useFixture('cpp-namespace-alias-rejections', {
     'decoy.cpp': 'namespace x { void work(); } namespace y { void work(); }',

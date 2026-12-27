@@ -279,7 +279,7 @@ function createNamespaceLookup(
 
 type Nominations = Map<string, { target: string; block?: Scope }[]>;
 
-/** Resolve each part of a namespace alias where it is declared. Only the
+/** Resolve each part of an alias or using-directive where it is declared. Only the
  * first unqualified name can move up to an enclosing scope. A failed
  * suffix must not restart lookup at an unrelated outer namespace. */
 function aliasDestination(
@@ -364,7 +364,7 @@ function usingTarget(
     .split('::')
     .map((part) => part.trim());
   let prefix = spelling.startsWith('::') ? '' : namespacePath(owner);
-  if (declaration.alias && directives)
+  if (directives && !declaration.name)
     return aliasDestination(
       parts,
       owner,
@@ -1035,6 +1035,7 @@ function* includedAliasSites(
   events: ReadonlyMap<string, readonly AliasEvent[]>,
   lookup: ReturnType<typeof createNamespaceLookup>,
   alias: (path: string) => string | undefined,
+  indexes?: ScopeResolutionIndexes,
 ) {
   const bounds = new Map<string, Range | undefined>();
   const directives: Nominations = new Map();
@@ -1053,12 +1054,20 @@ function* includedAliasSites(
         stack.push({ file: event.header, at: frame.at ?? event.range, next: 0 });
       }
     } else if (!event.name) {
-      const target = usingTarget(event.declaration, event.owner, lookup, visible, alias);
+      const { owner, declaration } = event;
+      const local = owner.kind !== 'Namespace' && owner.kind !== 'Module';
+      const target = usingTarget(
+        local && indexes ? aliasContext(declaration, owner.id, indexes) : declaration,
+        owner,
+        lookup,
+        visible,
+        alias,
+        directives,
+      );
       if (!target) continue;
-      const path = lookup.namespacePath(event.owner);
+      const path = lookup.namespacePath(owner);
       const group = directives.get(path) ?? [];
-      const local = event.owner.kind !== 'Namespace' && event.owner.kind !== 'Module';
-      group.push({ target, block: local ? event.owner : undefined });
+      group.push({ target, block: local ? owner : undefined });
       directives.set(path, group);
     } else if (!frame.at || event.qualifiedName || event.declaration.name) {
       yield { site: event, at: frame.at, visible, directives };
@@ -1112,6 +1121,7 @@ function indexNamespaceAliases(
       events,
       namespaceLookup,
       lookup,
+      indexes,
     )) {
       const declaration = site.qualifiedName
         ? site.declaration

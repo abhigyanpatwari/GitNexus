@@ -399,9 +399,14 @@ export function collapseCppRedeclarations(
     else groups.set(key, [def]);
   }
   if (groups.size === defs.length) return visible ? defs.filter(visible) : [...defs];
-  // Visibility admits an overload, not just a single spelling of it. A
-  // visible prototype can still link to its implementation in another file.
-  return [...groups.values()].flatMap((group) =>
-    !visible || group.some(visible) ? mergeRedeclarations(group, scopes, caller) : [],
-  );
+  return [...groups.values()].flatMap((group) => {
+    if (visible && !group.some(visible)) return [];
+    // A visible prototype can link to a unique implementation in another file.
+    const merged = mergeRedeclarations(group, scopes, caller);
+    if (!visible || merged.length === 1) return merged;
+    // Several translation units may define the same inline function. Retry
+    // with visible declarations so a local prototype and body still merge.
+    const local = group.filter(visible);
+    return local.length === group.length ? merged : mergeRedeclarations(local, scopes, caller);
+  });
 }
