@@ -298,12 +298,21 @@ import axios from 'axios' with {type:'json'};`),
   test('only unshadowed require supplies HTTP facts in ' + ext, async () => {
     const parser = await createParserForLanguage(language, 'app.' + ext);
     const facts = (source: string) => extractJsModuleFacts(parser.parse(source));
-    const calls = `const route = require('./service.js');
+    // Node returns an ESM namespace by default. The string export
+    // 'module.exports' explicitly replaces the result of require().
+    const calls = `const route = require('./override.js');
+const service = require('./service.js');
 const axios = require('axios');
 const http = require('axios');`;
     const repo = buildJsRepoFacts(
       new Map([
         ['service.js', facts("export default '/direct';")],
+        [
+          'override.js',
+          facts(
+            "const path='/direct'; export { path as 'module.exports' }; export default '/decoy';",
+          ),
+        ],
         ['plain.' + ext, facts(calls + 'function nested(require) {}')],
         ['data.' + ext, facts(calls + "import require from './service.js' with {type:'text'};")],
         ['local.' + ext, facts(calls + 'function require(path) { return path; }')],
@@ -311,8 +320,12 @@ const http = require('axios');`;
       ]),
     );
     assert.equal(resolveJsMemberPath('plain.' + ext, 'route', repo), '/direct');
-    for (const file of ['data.', 'local.', 'pattern.'])
+    assert.equal(resolveJsMemberPath('plain.' + ext, 'service', repo), null);
+    assert.equal(resolveJsMemberPath('plain.' + ext, 'service.default', repo), '/direct');
+    for (const file of ['data.', 'local.', 'pattern.']) {
       assert.equal(resolveJsMemberPath(file + ext, 'route', repo), null, file);
+      assert.equal(resolveJsMemberPath(file + ext, 'service.default', repo), null, file);
+    }
     for (const name of ['axios', 'http']) {
       assert.equal(isAxiosNamespace('plain.' + ext, name, repo), true, name);
       for (const file of ['data.', 'local.', 'pattern.'])

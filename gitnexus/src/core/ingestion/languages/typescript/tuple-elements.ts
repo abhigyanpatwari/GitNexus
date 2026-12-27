@@ -16,7 +16,9 @@ export function isWrittenTuple(spelling?: string | null): boolean {
 export function tupleElements(spelling: string, keepSuffix = false): readonly string[] | undefined {
   if (!spelling.startsWith('[') && !spelling.startsWith('readonly')) return;
   const tuple = spelling.replace(/^readonly\s+/u, '');
-  if (!tuple.startsWith('[') || tuple.endsWith('[]')) return;
+  if (!tuple.startsWith('[')) return;
+  if (/^\[\s*\]$/u.test(tuple)) return [];
+  if (tuple.endsWith('[]')) return;
   const slots = typeApplicationArguments(tuple);
   if (!slots) return;
   const spread = slots.findIndex((slot) => slot.startsWith('...'));
@@ -48,17 +50,19 @@ export function tupleElement(
   index: number,
   rest = false,
   resolveAlias?: (name: string) => readonly string[] | string | undefined,
+  acceptsRepeat?: () => boolean,
 ): string | undefined {
   // A tuple spread contributes positions, unlike an array spread which repeats one type.
   let seen: Set<readonly string[]> | undefined;
-  while (index >= slots.length - 1) {
-    const tail = slots.at(-1);
-    if (!tail?.startsWith('...')) break;
+  while (index >= slots.length - 1 && slots.at(-1)?.startsWith('...')) {
     index -= slots.length - 1;
-    const spread = tail.slice(3);
+    const spread = slots[slots.length - 1].slice(3);
     if (!spread) return;
     const nested = writtenArrayElement(spread) ?? tupleElements(spread) ?? resolveAlias?.(spread);
-    if (typeof nested === 'string') return rest ? spread : nested;
+    if (typeof nested === 'string') {
+      if (acceptsRepeat?.() === false) return;
+      return rest ? spread : nested;
+    }
     if (!nested || seen?.has(nested)) return;
     seen ??= new Set();
     seen.add(nested);

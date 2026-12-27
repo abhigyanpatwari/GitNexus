@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   jsDocImportBindings,
   jsDocImportNames,
+  jsDocTagText,
   joinJsDocLines,
   splitCommaList,
 } from '../../../../src/core/ingestion/languages/javascript/jsdoc-arrays.js';
@@ -22,6 +23,20 @@ describe('JSDoc text helpers', () => {
     ].join('\n');
     expect([...jsDocImportNames(text)]).toEqual(['Local', 'User']);
   });
+  it.each<[string, boolean]>([
+    ['```` ````', false],
+    ['```` ```', true],
+    ['````\n * ```\n *', true],
+    ['```\n * `` ```', true],
+    ['`code\u2028', false],
+    ['`code\u2029', false],
+    ['`code\r\n *', true],
+  ])('matches TypeScript tag visibility after %j', (prefix, visible) => {
+    const text = '/** ' + prefix + ' @import { Item } from "x" */';
+    expect(jsDocTagText(text)).toBe(visible ? text : text.replace('@', ' '));
+    expect([...jsDocImportNames(text)]).toEqual(visible ? ['Item'] : []);
+  });
+
   it('requires a tag boundary while retaining compact documentation markers', () => {
     const text = [
       '/**@import { First } from "one"',

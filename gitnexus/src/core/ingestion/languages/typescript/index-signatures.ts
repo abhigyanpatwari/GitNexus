@@ -72,6 +72,7 @@ export interface IndexSignature {
     properties?: Record<string, IndexValue | null>;
   };
   tuple?: readonly string[];
+  readonlyTuple?: true;
   /** Array aliases expose their element under numeric keys. A named array can be shadowed. */
   array?: true | 'Array' | 'ReadonlyArray';
   key?: IndexKeyType;
@@ -132,7 +133,7 @@ function soleIndexSignature(declaration: SyntaxNode): IndexSignature | undefined
   const body = declaration.childForFieldName('body') ?? declaration.childForFieldName('value');
   if (body?.type === 'tuple_type' || body?.type === 'readonly_type') {
     const tuple = tupleElements(body.text);
-    if (tuple) return { tuple };
+    if (tuple) return body.type === 'readonly_type' ? { tuple, readonlyTuple: true } : { tuple };
   }
   if (!body) return;
   if (!INDEX_SIGNATURE_BODIES.has(body.type)) return arrayAlias(body);
@@ -143,7 +144,7 @@ function soleIndexSignature(declaration: SyntaxNode): IndexSignature | undefined
   if (heritage) return inheritedIndexSignature(declaration, heritage, body);
   const mapped = mappedIndexSignature(body);
   if (mapped) return mapped;
-  return signatureFromMembers(body);
+  return signatureFromMembers(body, declaration);
 }
 
 /** Forward unchanged type parameters through a single, empty interface extension. */
@@ -194,8 +195,7 @@ function mappedIndexSignature(body: SyntaxNode): IndexSignature | undefined {
   if (value) return { mappedKey: canonicalTypeScriptName(domain.text), value };
 }
 
-function memberName(node: SyntaxNode): string | undefined {
-  const name = node.childForFieldName('name');
+function memberName(node: SyntaxNode, name = node.childForFieldName('name')): string | undefined {
   if (name?.type === 'property_identifier') return canonicalTypeScriptName(name.text);
   return (
     literalMethodName(name) ??
@@ -203,8 +203,11 @@ function memberName(node: SyntaxNode): string | undefined {
   );
 }
 
-function resultSpelling(member: SyntaxNode, field = 'type'): string | undefined {
-  const value = member.childForFieldName(field)?.lastNamedChild;
+function resultSpelling(
+  member: SyntaxNode,
+  annotation = member.childForFieldName('type'),
+): string | undefined {
+  const value = annotation?.lastNamedChild;
   if (value?.type === 'type_identifier' || value?.type === 'predefined_type')
     return canonicalTypeScriptName(value.text);
 }
@@ -238,9 +241,23 @@ function* readableIndexMembers(members: readonly SyntaxNode[]) {
   if (setters) yield* setters;
 }
 
-function signatureFromMembers(body: SyntaxNode): IndexSignature | undefined {
+const arrayInterfaceNames = new Set(['Array', 'ReadonlyArray', 'ArrayConstructor']);
+
+function signatureFromMembers(
+  body: SyntaxNode,
+  declaration: SyntaxNode,
+): IndexSignature | undefined {
   const members = body.namedChildren;
-  if (!members.some(isIndexCandidate)) return;
+  // Keep named array members so a known unrelated augmentation is
+  // distinguishable from an opaque one at a repeated tuple slot.
+  if (
+    !members.some(isIndexCandidate) &&
+    (declaration.type !== 'interface_declaration' ||
+      !arrayInterfaceNames.has(
+        canonicalTypeScriptName(declaration.childForFieldName('name')?.text ?? ''),
+      ))
+  )
+    return;
   const fact: IndexSignature = {};
   for (const member of readableIndexMembers(members)) {
     if (member.isExtra) continue;
@@ -374,10 +391,12 @@ function recordClassMember(fact: IndexSignature, member: SyntaxNode, indexed: bo
   if (node?.type === 'private_property_identifier') return true;
   if (!indexed && !field && node?.text !== 'constructor' && !hasMethodModifier(member, 'get'))
     return true;
-  if (isStaticField(member)) return recordStaticField(fact, member);
-  const name = memberName(member);
+  const name = memberName(member, node);
   if (name === undefined) return false;
-  const value = indexPropertyValue(member);
+  // A key that starts the member has no modifier before it.
+  const modifiers = node?.startIndex !== member.startIndex;
+  if (modifiers && isStaticField(member)) return recordStaticField(fact, member, name);
+  const value = field || modifiers ? indexPropertyValue(member) : undefined;
   // An untyped method still hides an index at this exact key.
   if (indexed || value) recordNamedProperty(fact, name, value);
   if (name === 'constructor' && node?.type !== 'computed_property_name')
@@ -421,15 +440,15 @@ function indexPropertyValue(member: SyntaxNode): IndexValue | undefined {
     member.type === 'required_parameter' ||
     member.type === 'optional_parameter'
   ) {
-    if (member.childForFieldName('type')) return resultSpelling(member);
+    const annotation = member.childForFieldName('type');
+    if (annotation) return resultSpelling(member, annotation);
     const constructed = newExprConstructorName(member.childForFieldName('value'));
     if (constructed) return { constructed };
-  } else if (hasMethodModifier(member, 'get')) return resultSpelling(member, 'return_type');
+  } else if (hasMethodModifier(member, 'get'))
+    return resultSpelling(member, member.childForFieldName('return_type'));
 }
 
-function recordStaticField(fact: IndexSignature, member: SyntaxNode) {
-  const name = memberName(member);
-  if (name === undefined) return false;
+function recordStaticField(fact: IndexSignature, member: SyntaxNode, name: string) {
   const token = propertyToken(name);
   const fields = (fact.staticIndex ??= {});
   const properties = (fields.properties ??= {});
@@ -949,6 +968,23 @@ function inheritedClassIndex(
   );
 }
 
+// Only a specialization at this position can displace the repeated
+// element. The destination tuple determines the array interface.
+export function tupleArrayOverridden(index: number, immutable: boolean, context: Context) {
+  const { indexes } = context;
+  const module = moduleScopeIdOf(context.useSite.inScope, indexes);
+  if (!module) return true;
+  const signatures = signaturesByTree.get(indexes.scopeTree);
+  for (const def of globalArrayMembers(module, immutable ? 'ReadonlyArray' : 'Array', indexes)) {
+    const base = signatures?.byId.get(def.nodeId);
+    if (!base || base.base) return true;
+    const property = base.namedProperties?.find(({ name }) => name === String(index));
+    if (property && (!property.value || property.value !== def.typeParameters?.[0]?.name))
+      return true;
+  }
+  return false;
+}
+
 // Array<T> describes instances. Augmentations of ArrayConstructor can
 // supply exact inherited static properties before a derived index signature.
 function arrayConstructorIndex(
@@ -1092,14 +1128,37 @@ export function builtInContainer(
   );
 }
 
-function arrayElement(
+// A visible augmentation still describes the built-in array. Only
+// tuple repetition checks its numeric properties at the destination.
+function isGlobalArrayAugmentation(
+  name: 'Array' | 'ReadonlyArray',
+  source: TypeRef,
+  indexes: ScopeResolutionIndexes,
+) {
+  const scope = source.declaredAtScope;
+  if (bindsTypeParameter(scope, name, indexes)) return false;
+  const claim = lookupNameClaim(scope, name, indexes, {
+    purpose: 'type',
+    position: source.lookupPosition,
+  });
+  const owner = soleBindingDefinition(claim.bindings);
+  const module = owner?.type === 'Interface' && moduleScopeIdOf(scope, indexes);
+  if (module) {
+    for (const def of globalArrayMembers(module, name, indexes))
+      if (def.nodeId === owner.nodeId) return true;
+  }
+  return false;
+}
+
+export function arrayElement(
   spelling: string,
   owner: TypeRef | DeclaredSignature,
   indexes: ScopeResolutionIndexes,
+  tupleRest = false,
 ): string | undefined {
   if (spelling.endsWith('[]')) return writtenArrayElement(spelling);
   const name = /^(Array|ReadonlyArray)\s*</u.exec(spelling)?.[1];
-  if (!name) return;
+  if (name !== 'Array' && name !== 'ReadonlyArray') return;
   // A tuple's declaration and its consumer can bind Array to different types.
   const source: TypeRef =
     'def' in owner
@@ -1110,7 +1169,11 @@ function arrayElement(
           lookupPosition: owner.def.declarationRange,
         }
       : owner;
-  if (!builtInContainer(name, source, indexes)) return;
+  if (
+    !builtInContainer(name, source, indexes) &&
+    !(tupleRest && isGlobalArrayAugmentation(name, source, indexes))
+  )
+    return;
   const args = typeApplicationArguments(spelling);
   if (args?.length === 1) return tupleElement(args, 0);
 }

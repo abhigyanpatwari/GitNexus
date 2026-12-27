@@ -581,6 +581,9 @@ function readWriteSite(
   target: SyntaxNode | null,
   members?: SyntaxNode[],
 ): WriteSite | undefined {
+  // A direct property write cannot rebind the receiver.
+  if (!members && (target?.type === 'member_expression' || target?.type === 'subscript_expression'))
+    return;
   const names = assignmentTargets(target, 'write', members);
   return names.length > 0 ? { node, scope, names } : undefined;
 }
@@ -3834,7 +3837,13 @@ export function synthesizeTsLocalImports(
   // Evaluating decorators, computed keys and extends expressions precedes
   // binding the new method's receiver. Keep the lexical owner of these
   // expressions while walking the already indexed syntax nodes.
-  type CreationReceiver = { end: number; owner: LexicalScope; caller?: LexicalScope };
+  type CreationReceiver = {
+    end: number;
+    owner: LexicalScope;
+    caller?: LexicalScope;
+    method?: Capture;
+  };
+  let decoratorCallers: Map<string, Capture> | undefined;
   const creation = new Map<LexicalScope, CreationReceiver>();
   const creationReceivers = new Map<string, CreationReceiver>();
   const calls: LocatedNode[] = [];
@@ -3867,6 +3876,8 @@ export function synthesizeTsLocalImports(
   const captureScriptScope = scriptScopeCapture(options.returnedCallables, root, text, filePath);
   const hasTemplates = !!argumentNames && text.includes('${');
   const hasBind = text.includes('bind');
+  const hasStatics = root.hasError || text.includes('static');
+  const hasTypeParameters = root.hasError || text.includes('<');
   let aliasWrites: AliasWrite<LexicalScope>[] | undefined;
   let literalUses: LiteralUse<LexicalScope>[] | undefined;
   let literals: Set<string> | undefined;
@@ -4169,7 +4180,7 @@ export function synthesizeTsLocalImports(
     });
   let staticInitializers: Set<number> | undefined;
   function enterScope(node: SyntaxNode, parent: LexicalScope) {
-    if (isClassField(node) && isStaticField(node)) {
+    if (hasStatics && isClassField(node) && isStaticField(node)) {
       const initializer = staticFieldReceiver(node, out);
       if (initializer !== undefined) {
         staticInitializers ??= new Set();
@@ -4238,47 +4249,76 @@ export function synthesizeTsLocalImports(
     }
   }
 
+  function recordCreationOwner(node: SyntaxNode, current: LexicalScope) {
+    const container = current.node?.type === 'method_definition' ? current.parent : current;
+    if (!container?.parent || (container.kind !== 'Class' && container.kind !== 'Object')) return;
+    const end = node.endIndex;
+    if ((creation.get(current)?.end ?? -1) >= end) return;
+    const entry: CreationReceiver = { end, owner: container.parent };
+    creation.set(current, entry);
+    // Method decorators are siblings of the method. Attribute calls to it
+    // without exposing its parameters. Visit a decorator list only once.
+    if (node.type !== 'decorator' || node.parent?.type !== 'class_body') return;
+    let method = node.nextNamedSibling;
+    while (method && (method.isExtra || method.type === 'decorator')) {
+      entry.end = method.endIndex;
+      method = method.nextNamedSibling;
+    }
+    if (method?.type !== 'method_definition') return;
+    const range = rangeOf(method);
+    if (scopes.has(scopeKey(range, 'Function')))
+      entry.method = {
+        name: '@reference.caller-scope',
+        range,
+        text: makeScopeId({ filePath, range, kind: 'Function' }),
+      };
+  }
+
   function recordCreationReceiver(node: SyntaxNode, current: LexicalScope) {
     const type = node.type;
     if (type === 'computed_property_name' || type === 'class_heritage' || type === 'decorator') {
-      const container = current.node?.type === 'method_definition' ? current.parent : current;
-      if ((container?.kind === 'Class' || container?.kind === 'Object') && container.parent)
-        creation.set(current, { end: node.endIndex, owner: container.parent });
+      recordCreationOwner(node, current);
+    } else if (creation.size && (type === 'call_expression' || type === 'new_expression')) {
+      const entry = creation.get(current);
+      if (!entry?.method || entry.caller || node.endIndex > entry.end) return;
+      decoratorCallers ??= new Map();
+      decoratorCallers.set(rangeKey(rangeOf(node)), entry.method);
     } else if (creation.size && (type === 'this' || type === 'super' || type === 'identifier')) {
       const entry = creation.get(current);
       if (!entry || node.endIndex > entry.end) return;
       // The decorator grammar emits identifiers for both receiver keywords.
-      if (type === 'identifier' && node.text !== 'this' && node.text !== 'super') return;
+      const name = node.text;
+      if (name !== 'this' && name !== 'super') return;
       const at = node.startPosition;
       creationReceivers.set(at.row + 1 + ':' + at.column, entry);
     }
   }
 
   function registerFunction(node: SyntaxNode, current: LexicalScope, parent: LexicalScope) {
-    // Parameter names belong to the function even when a JSDoc type is anchored on its formal.
-    add(
-      current,
-      node,
-      boundNames(node.childForFieldName('parameters') ?? node.childForFieldName('parameter')),
-      { hoisted: true, isParameter: true },
-    );
-    const opaque = opaqueParameterNames(
-      node.childForFieldName('parameters'),
-      argumentNames
-        ? (parameter, name) => recordParameterArgument(current, parameter, name)
-        : undefined,
-    );
-    if (opaque.size > 0) opaqueParameters.set(current, opaque);
+    // A bare arrow uses the singular field. Only an explicit empty list
+    // can skip both binding and argument collection.
+    const parameters = node.childForFieldName('parameters');
+    if (parameters?.namedChildCount !== 0) {
+      add(current, node, boundNames(parameters ?? node.childForFieldName('parameter')), {
+        hoisted: true,
+        isParameter: true,
+      });
+      const opaque = opaqueParameterNames(
+        parameters,
+        argumentNames
+          ? (parameter, name) => recordParameterArgument(current, parameter, name)
+          : undefined,
+      );
+      if (opaque.size > 0) opaqueParameters.set(current, opaque);
+    }
+    const declaration =
+      node.type === 'function_declaration' ||
+      node.type === 'generator_function_declaration' ||
+      node.type === 'function_signature';
+    if (!declaration && node.type !== 'function_expression' && node.type !== 'generator_function')
+      return;
     const name = node.childForFieldName('name');
-    if (
-      name &&
-      ['function_declaration', 'generator_function_declaration', 'function_signature'].includes(
-        node.type,
-      )
-    ) {
-      add(parent, node, [name], { hoisted: true });
-    } else if (name && ['function_expression', 'generator_function'].includes(node.type))
-      add(current, node, [name], { hoisted: true });
+    if (name) add(declaration ? parent : current, node, [name], { hoisted: true });
   }
 
   // An immediately overwritten initializer has no intervening reads. Compare
@@ -4451,7 +4491,7 @@ export function synthesizeTsLocalImports(
         if (
           receiverFacts &&
           parent === module &&
-          node.parent?.type === 'export_statement' &&
+          parentById.get(node.id)?.type === 'export_statement' &&
           !node.hasError &&
           !node.childForFieldName('type_parameters') &&
           plainResultOwner(node)
@@ -4895,13 +4935,22 @@ export function synthesizeTsLocalImports(
   }
 
   function resolveCreationReceivers() {
-    if (!creationReceivers.size) return;
+    if (!creationReceivers.size && !decoratorCallers) return;
     for (let i = 0; i < out.length; i++) {
       const receiver = out[i]['@reference.receiver'];
-      if (!receiver) continue;
-      const { startLine, startCol } = receiver.range;
-      const entry = creationReceivers.get(startLine + ':' + startCol);
-      if (!entry) continue;
+      const entry =
+        receiver && creationReceivers.get(receiver.range.startLine + ':' + receiver.range.startCol);
+      if (!entry) {
+        if (decoratorCallers) {
+          const call =
+            out[i]['@reference.call.free'] ??
+            out[i]['@reference.call.member'] ??
+            out[i]['@reference.call.constructor'];
+          const caller = call && decoratorCallers.get(rangeKey(call.range));
+          if (caller) out[i] = { ...out[i], '@reference.caller-scope': caller };
+        }
+        continue;
+      }
       const { owner, caller } = entry;
       out[i] = {
         ...out[i],
@@ -6084,7 +6133,9 @@ export function synthesizeTsLocalImports(
       scope.node?.type === 'class' ? scope.node.childForFieldName('name')?.text : undefined;
     const staticInitializer = scope.node && staticInitializers?.has(scope.node.id);
     const staticMethod =
-      scope.node?.type === 'method_definition' && hasMethodModifier(scope.node, 'static')
+      hasStatics &&
+      scope.node?.type === 'method_definition' &&
+      hasMethodModifier(scope.node, 'static')
         ? scope.node
         : undefined;
     if (staticMethod) recordStaticMember(staticMethod, scope);
@@ -6108,9 +6159,10 @@ export function synthesizeTsLocalImports(
           // An assignment can update a binding, but cannot declare a local.
           nameClaimsComplete: true,
           callableWrites: callableWrites?.get(scope),
-          ...(scope.node?.childForFieldName('type_parameters') && {
-            typeParametersAreTypeOnly: true,
-          }),
+          ...(hasTypeParameters &&
+            scope.node?.childForFieldName('type_parameters') && {
+              typeParametersAreTypeOnly: true,
+            }),
           ...(scope.kind === 'Function' && scope.node?.type !== 'class_static_block'
             ? { deferParentActivation: true }
             : {}),

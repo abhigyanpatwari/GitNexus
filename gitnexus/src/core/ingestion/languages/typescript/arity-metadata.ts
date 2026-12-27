@@ -56,7 +56,7 @@ import type { ParameterInfo } from '../../method-types.js';
 import { typescriptMethodConfig } from '../../method-extractors/configs/typescript-javascript.js';
 import { declarationParameterTypes } from '../../method-extractors/declaration-facts.js';
 import { callableFieldSignature, enclosingCallableField } from './callable-fields.js';
-import { isWrittenTuple } from './tuple-elements.js';
+import { isWrittenTuple, tupleElements, writtenArrayElement } from './tuple-elements.js';
 
 interface TsArityMetadata {
   readonly parameterCount: number | undefined;
@@ -107,6 +107,7 @@ export function computeTsArityMetadata(
       isWrittenTuple(rest) ||
       (!!rest && signature.type === 'method_definition' && signature.parent?.type === 'object'));
   const minimum = hasRest ? undefined : params.length - optionalCount;
+  const prefix = checkedRest && rest ? restPrefix(params, requiredPrefix, rest) : requiredPrefix;
 
   // Only emit parameterTypes when at least one param carries a non-
   // empty type name. An array of all empty strings adds noise to the
@@ -117,12 +118,33 @@ export function computeTsArityMetadata(
 
   return {
     parameterCount: hasRest ? undefined : params.length,
-    requiredParameterCount: field || checkedRest ? requiredPrefix : minimum,
+    requiredParameterCount: field || checkedRest ? prefix : minimum,
     parameterTypes,
     ...(needsWrittenTypes || checkedRest
       ? { declaredParameterTypes: params.map(overloadParameterType) }
       : {}),
   };
+}
+
+// The registry checks arity before aliases can be resolved. A written void
+// can be omitted only if no required position follows it in the rest tuple.
+// Keep the declared types for the full argument check (including type aliases).
+function restPrefix(params: readonly ParameterInfo[], count: number, rest: string) {
+  if (!count || params[count - 1].rawType !== 'void') return count;
+  if (!writtenArrayElement(rest)) {
+    const slots = tupleElements(rest, true);
+    if (
+      !slots?.every(
+        (slot) =>
+          slot.endsWith('?') ||
+          slot === 'void' ||
+          (slot.startsWith('...') && writtenArrayElement(slot.slice(3)) !== undefined),
+      )
+    )
+      return count;
+  }
+  while (count && params[count - 1].rawType === 'void') count--;
+  return count;
 }
 
 /** Collect parameter counts and normalized types together so overload

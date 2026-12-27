@@ -205,7 +205,7 @@ export function overloadNameTable(bindings: ReadonlyMap<string, readonly Binding
  * side of the built-in array. A local type with the same name is unrelated. */
 export function* globalArrayMembers(
   module: ScopeId,
-  name: 'Array' | 'ArrayConstructor',
+  name: 'Array' | 'ReadonlyArray' | 'ArrayConstructor',
   indexes: ScopeResolutionIndexes,
 ) {
   for (const namespace of indexes.accessibleNamespacesByScope.get(module) ?? []) {

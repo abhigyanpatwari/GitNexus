@@ -10,6 +10,7 @@
     "functions": "https://tc39.es/ecma262/2026/#sec-ecmascript-language-functions-and-classes",
     "modules": "https://tc39.es/ecma262/2026/#sec-ecmascript-language-scripts-and-modules",
     "object": "https://www.typescriptlang.org/docs/handbook/2/objects.html",
+    "requireEsm": "https://nodejs.org/docs/latest-v22.x/api/modules.html#loading-ecmascript-modules-using-require",
     "class": "https://www.typescriptlang.org/docs/handbook/2/classes.html",
     "call": "https://www.typescriptlang.org/docs/handbook/2/functions.html",
     "generic": "https://www.typescriptlang.org/docs/handbook/2/generics.html",
@@ -476,9 +477,26 @@
             "activates a replacement literal after its last initializer in local.ts"
           ]
         },
+        {
+          "test": "typescript/test/resolution/local-object-calls.test.ts",
+          "cases": [
+            "binds direct calls to the local object that owns the function in app.js",
+            "binds direct calls to the local object that owns the function in app.ts",
+            "checks the selected local function signature before publishing its call"
+          ]
+        },
         "typescript/test/resolution/object-literal-owner-resolution.test.ts",
         "typescript/test/resolution/receiver-home-object.test.ts",
-        "typescript/test/resolution/decorator-receivers.test.ts",
+        {
+          "test": "typescript/test/resolution/decorator-receivers.test.ts",
+          "cases": [
+            "captures calls and tagged templates inside decorator expressions in ts",
+            "preserves malformed parenthesized decorators in ts",
+            "captures calls and tagged templates inside decorator expressions in tsx",
+            "preserves malformed parenthesized decorators in tsx",
+            "evaluates decorator receivers outside the decorated class and keeps the caller of each arrow"
+          ]
+        },
         "typescript/test/resolution/class-expression-heritage.test.ts",
         "typescript/test/resolution/static-callable-fields.test.ts",
         "javascript/test/resolution/static-callable-fields.test.ts",
@@ -517,6 +535,27 @@
             "retains each literal value read after a conditional write in app.ts",
             "retains each literal value read after a conditional write in app.tsx",
             "checks the declared signature at an installed function’s original call site"
+          ]
+        }
+      ]
+    },
+    {
+      "feature": "Statements after block-bodied arrow functions",
+      "reference": "functions",
+      "contract": "Keep the next expression outside the arrow body and preserve its caller on cache replay. Retain genuine continuations and reject malformed inputs.",
+      "tests": [
+        {
+          "test": "typescript/test/resolution/arrow-boundaries.test.ts",
+          "cases": [
+            "ends block-bodied arrows before a new expression in app.js",
+            "preserves true calls and malformed continuations in app.js",
+            "keeps the arrow owner and the next call on replay in app.js",
+            "ends block-bodied arrows before a new expression in app.ts",
+            "preserves true calls and malformed continuations in app.ts",
+            "keeps the arrow owner and the next call on replay in app.ts",
+            "ends block-bodied arrows before a new expression in app.tsx",
+            "preserves true calls and malformed continuations in app.tsx",
+            "keeps the arrow owner and the next call on replay in app.tsx"
           ]
         }
       ]
@@ -670,6 +709,20 @@
             "keeps explicit data namespace exports at their written aliases in ts",
             "binds namespace reads without exposing callable data exports in js",
             "binds namespace reads without exposing callable data exports in ts"
+          ]
+        }
+      ]
+    },
+    {
+      "feature": "Node require of ES modules",
+      "reference": "requireEsm",
+      "contract": "Only an unshadowed loader exposes the namespace or the explicit module.exports binding. A default export on its own is a namespace member.",
+      "tests": [
+        {
+          "test": "javascript/test/resolution/data-imports.test.ts",
+          "cases": [
+            "only unshadowed require supplies HTTP facts in js",
+            "only unshadowed require supplies HTTP facts in ts"
           ]
         }
       ]

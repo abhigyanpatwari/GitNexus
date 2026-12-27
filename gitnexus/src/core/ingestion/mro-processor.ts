@@ -709,7 +709,13 @@ function implementationKeys(
   signatures: readonly MethodContract[] | undefined,
   specialize: SpecializeMethod | undefined,
 ) {
-  const keys: { key: string; signature: MethodContract; types: string[]; result: string }[] = [];
+  const keys: {
+    key: string;
+    signature: MethodContract;
+    types: string[];
+    result: string;
+    minimum: number;
+  }[] = [];
   const single = signatures ? undefined : methodContractSignatures.get(node)?.single;
   for (const signature of signatures ?? [single ?? (node.properties as MethodContract)]) {
     const params = signature.parameterTypes ?? [];
@@ -724,9 +730,11 @@ function implementationKeys(
       contract,
       true,
     );
-    if (!types?.every(Boolean) || !result) return;
+    const minimum = signature.requiredParameterCount ?? signature.parameterCount;
+    if (!types?.every(Boolean) || !result || minimum === undefined) return;
     keys.push({
       key: JSON.stringify([types, result, !!signature.variadic]),
+      minimum,
       signature,
       types,
       result,
@@ -766,13 +774,15 @@ function matchesMethodContract(
   const keys = implementationKeys(method, owner, contractOwner, supplied, specialize);
   const target = implementationKeys(contract, contractOwner, contractOwner, required, specialize);
   if (!keys?.length || !target?.length) return { match: false, confident: false };
-  // An implementation may require an argument the contract makes optional
-  // on an otherwise exact overload. Check every wider signature separately.
-  const exact = new Set(keys.map(({ key }) => key));
+  // Equal types can have different required prefixes. An implementation
+  // can accept fewer arguments than the contract requires, never more.
+  const exact = new Map<string, number>();
+  for (const { key, minimum } of keys)
+    exact.set(key, Math.min(minimum, exact.get(key) ?? Infinity));
   const covers = implementation?.coversOverload;
   const match = target.every(
-    ({ key, signature, types, result }) =>
-      exact.has(key) ||
+    ({ key, signature, types, result, minimum }) =>
+      (exact.get(key) ?? Infinity) <= minimum ||
       (!!covers &&
         !signature.variadic &&
         keys.some(

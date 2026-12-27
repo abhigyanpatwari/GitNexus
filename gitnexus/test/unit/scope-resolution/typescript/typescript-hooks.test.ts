@@ -560,6 +560,29 @@ describe('typescriptArityCompatibility', () => {
     expect(typescriptArityCompatibility(def(), callsite(2))).toBe('unknown');
   });
 
+  it.each([
+    ['done: void, ...args: []', 0, 'compatible'],
+    ['x: number, done: void, ...args: []', 1, 'compatible'],
+    ['a: void, b: void, ...args: []', 0, 'compatible'],
+    ['done: void, ...args: string[]', 0, 'compatible'],
+    ['x: number, done: void, ...args: []', 0, 'incompatible'],
+    ['done: void, ...args: [number]', 0, 'incompatible'],
+    ['done: undefined, ...args: []', 0, 'incompatible'],
+    ['done: () => void, ...args: []', 0, 'incompatible'],
+  ] as const)('checks %s with %i supplied arguments', (parameters, arity, expected) => {
+    const node = parseFunctionNode(`function f(${parameters}): void;`, 'function_signature');
+    const { parameterCount, requiredParameterCount, parameterTypes } = computeTsArityMetadata(
+      node,
+      true,
+    );
+    const signature = def({
+      parameterCount,
+      requiredParameterCount,
+      parameterTypes: parameterTypes?.slice(),
+    });
+    expect(typescriptArityCompatibility(signature, callsite(arity))).toBe(expected);
+  });
+
   it('compatible inside [required, total]', () => {
     expect(
       typescriptArityCompatibility(

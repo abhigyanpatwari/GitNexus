@@ -46,6 +46,8 @@ import {
   signatureElement,
   signatureTuple,
   tupleIndex,
+  tupleArrayOverridden,
+  arrayElement,
   declaredIndexResult,
   type IndexKeyType,
   type IndexSignature,
@@ -1286,6 +1288,7 @@ function indexedTupleElement(
   via: IndexRoute,
   container: string,
   signature?: ReturnType<typeof boundIndexSignature>,
+  immutable = container.startsWith('readonly'),
 ): string | undefined {
   if (!via.operand) return;
   const index = tupleIndex(exactProperty(via.operand));
@@ -1294,15 +1297,38 @@ function indexedTupleElement(
   function indexedTupleAlias(name: string) {
     if (!context || signature?.def.typeParameters?.some((param) => param.name === name)) return;
     const scope = signature?.scope ?? context.scope;
+    if (name.includes('<'))
+      return arrayElement(
+        name,
+        signature ?? {
+          rawName: name,
+          source: 'annotation',
+          declaredAtScope: scope,
+          lookupPosition: context.position,
+        },
+        context.indexes,
+        true,
+      );
     if (bindsTypeParameter(scope, name, context.indexes)) return;
     signature = boundIndexSignature(name, {
       scope,
       indexes: context.indexes,
       position: signature?.def.declarationRange ?? context.position,
     });
-    if (!signature?.def.typeParameters?.length) return signature?.tuple;
+    // A tuple contributes positions. A true array alias repeats its element,
+    // unlike an arbitrary numeric index signature. Binding checked named arrays.
+    if (!signature || signature.def.typeParameters?.length) return;
+    return signature.tuple ?? (signature.array ? signature.value : undefined);
   }
-  const element = tupleElement(slots, index, false, indexedTupleAlias);
+  // A nested spread can end in either a fixed slot or an array.
+  // Only the latter reads the destination tuple's array interface.
+  const element = tupleElement(
+    slots,
+    index,
+    false,
+    indexedTupleAlias,
+    () => !context || !tupleArrayOverridden(index, immutable, context),
+  );
   if (!element) return;
   const optional = element.endsWith('?');
   if (optional && !via.operand.value.startsWith('n:optional:')) return;
@@ -1398,7 +1424,9 @@ function constrainedTuple(name: string, context: NonNullable<IndexRoute['declara
   const owner = typeParameterAt(context.scope, name, context.indexes);
   // A name in a constraint belongs to the scope that introduced the type parameter.
   if (owner?.scope.id !== context.scope || !owner.parameter.bound) return;
-  return tupleElements(owner.parameter.bound);
+  const bound = owner.parameter.bound;
+  const tuple = tupleElements(bound);
+  if (tuple) return { tuple, readonlyTuple: bound.startsWith('readonly') };
 }
 
 function indexMemberElement(
@@ -1438,8 +1466,12 @@ function selectedTsElement(
         name !== container,
       );
   if (signature === null) return via.rejectOperand?.();
-  const tuple = parameter ? constrainedTuple(name, context) : signature?.tuple;
-  if (tuple) return indexedTupleElement(tuple, via, container, signature) ?? via.rejectOperand?.();
+  const layout = parameter ? constrainedTuple(name, context) : signature;
+  if (layout?.tuple)
+    return (
+      indexedTupleElement(layout.tuple, via, container, signature, !!layout.readonlyTuple) ??
+      via.rejectOperand?.()
+    );
   const mapped =
     signature?.mappedKey && signatureElement(signature, container, context, signature.mappedKey);
   const key = signature?.key ?? indexKeyType(mapped) ?? builtinKey(container, name, via);

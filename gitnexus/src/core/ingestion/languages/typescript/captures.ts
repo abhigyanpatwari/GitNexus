@@ -1621,6 +1621,9 @@ export function emitTsScopeCaptures(
     }
     if (
       Object.keys(grouped).length === 0 ||
+      // A projected decorator expression has no actual outer call.
+      (grouped['@reference.name']?.text === '' &&
+        groupedNodes['@reference.call.free']?.parent?.type === 'decorator') ||
       closureFieldInitializer(groupedNodes['@declaration.property']) ||
       isParameterPatternField(groupedNodes['@type-binding.annotation']) ||
       !classifyMemberAccess(grouped, groupedNodes)

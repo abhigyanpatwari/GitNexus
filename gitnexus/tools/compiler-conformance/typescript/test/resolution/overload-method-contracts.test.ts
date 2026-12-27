@@ -261,7 +261,7 @@ export function run(a: Inherited, b: Dual, c: Distant, d: Leaf) {
   );
 });
 
-it('keeps compatible method overloads without accepting a missing argument on the concrete class', async () => {
+it('distinguishes the declared interface from the argument counts of its concrete overloads', async () => {
   await assertCachedCalls(
     {
       'app.ts': `interface Lookup {
@@ -279,20 +279,46 @@ export function through(repo: Repo) {
 }
 export function direct(repo: Repo) { return repo.find(1); }
 // TS2554. The optional parameter belongs to Lookup alone.
-export function invalid(repo: Repo) { return repo.find(); }`,
+export function invalid(repo: Repo) { return repo.find(); }
+class Compatible implements Lookup {
+  find(x?: number): string;
+  find(x: string): string;
+  find(x?: string | number): string { return ''; }
+}
+class Explicit implements Lookup {
+  find(x: number | undefined): string;
+  find(x: string): string;
+  find(x: string | number | undefined): string { return ''; }
+}
+export function allowed(c: Compatible) { return c.find(); }
+export function explicit(e: Explicit) { return e.find(undefined); }
+export function missing(e: Explicit) { return e.find(); }`,
     },
     [
+      'Function:app.ts:allowed -> Method:app.ts:Compatible.find#1',
+      'Function:app.ts:explicit -> Method:app.ts:Explicit.find#1',
       'Function:app.ts:through -> Method:app.ts:Lookup.find#1@2:2',
       'Function:app.ts:direct -> Method:app.ts:Repo.find#1',
     ],
     ({ graph, repoPath, usedWorkerPool }) => {
-      if (usedWorkerPool) compilerReport(repoPath, ['app.ts:16:50 TS2554']);
+      if (usedWorkerPool) compilerReport(repoPath, ['app.ts:16:50 TS2554', 'app.ts:29:48 TS2554']);
+      // TypeScript accepts all three implements clauses. Only Compatible
+      // exposes the interface's zero-argument call on the concrete class.
+      assert.deepEqual(
+        [...graph.iterRelationshipsByType('IMPLEMENTS')]
+          .map(({ sourceId, targetId }) => [sourceId, targetId])
+          .sort(),
+        ['Compatible', 'Explicit', 'Repo'].map((name) => [
+          'Class:app.ts:' + name,
+          'Interface:app.ts:Lookup',
+        ]),
+      );
       assert.deepEqual(
         [...graph.iterRelationshipsByType('METHOD_IMPLEMENTS')].map(({ sourceId, targetId }) => [
           sourceId,
           targetId,
         ]),
-        [['Method:app.ts:Repo.find#1', 'Method:app.ts:Lookup.find#1@2:2']],
+        [['Method:app.ts:Compatible.find#1', 'Method:app.ts:Lookup.find#1@2:2']],
       );
     },
   );
@@ -573,6 +599,37 @@ export class Doubled<Product> implements Contract {
     [
       ['Method:impl.ts:SameSpelling.use#1', 'Method:lib.ts:Lookup.use#1@7:2'],
       ['Method:impl.ts:SameSpellingParameter.find#1', 'Method:lib.ts:Contract.find#1@3:2'],
+    ],
+  );
+});
+
+it('allows a variadic overload with a wider fixed prefix and rejects a narrower one', async () => {
+  await assertContracts(
+    {
+      'app.ts': `interface Required {
+  read(x: number, ...args: string[]): string;
+  read(x: string, ...args: number[]): number;
+}
+interface Optional {
+  read(x?: number, ...args: string[]): string;
+  read(x: string, ...args: number[]): number;
+}
+export class Wide implements Required, Optional {
+  read(x?: number, ...args: string[]): string;
+  read(x: string, ...args: number[]): number;
+  read(...args: any[]): any { throw 0; }
+}
+export class Tight implements Required, Optional {
+  read(x: number, ...args: string[]): string;
+  read(x: string, ...args: number[]): number;
+  read(...args: any[]): any { throw 0; }
+}`,
+    },
+    [],
+    [
+      ['Method:app.ts:Tight.read', 'Method:app.ts:Required.read#2@2:2'],
+      ['Method:app.ts:Wide.read', 'Method:app.ts:Optional.read#2@6:2'],
+      ['Method:app.ts:Wide.read', 'Method:app.ts:Required.read#2@2:2'],
     ],
   );
 });
@@ -863,6 +920,78 @@ export function wrong(x:[string,string]) {return choose(...x)}`,
   );
 });
 
+it('distinguishes an optional overload from one requiring the same type', async () => {
+  await assertCachedCalls(
+    {
+      'contract.ts': `export interface Contract {
+  read(x?: number): string;
+  read(x: string): number;
+}
+export class Correct implements Contract {
+  read(x?: number): string;
+  read(x: string): number;
+  read(x?: number | string): string | number { return '' }
+}
+export class Required implements Contract {
+  read(x: number): string;
+  read(x: string): number;
+  read(x: number | string): string | number { return '' }
+}`,
+      'app.ts': `import { Correct, Required } from './contract.js';
+export function accepted(c: Correct) { return c.read() }
+export function rejected(r: Required) { return r.read() }`,
+    },
+    ['Function:app.ts:accepted -> Method:contract.ts:Correct.read#1'],
+    ({ graph, repoPath, usedWorkerPool }) => {
+      // TypeScript permits the bivariant implements clause but rejects the
+      // omitted argument on Required. Only Correct covers both call shapes.
+      if (usedWorkerPool) compilerReport(repoPath, ['app.ts:3:49 TS2554']);
+      assert.deepEqual(
+        [...graph.iterRelationshipsByType('METHOD_IMPLEMENTS')].map(({ sourceId, targetId }) => [
+          sourceId,
+          targetId,
+        ]),
+        [['Method:contract.ts:Correct.read#1', 'Method:contract.ts:Contract.read#1@2:2']],
+      );
+    },
+  );
+});
+
+it('keeps omittable void before an empty rest when choosing an overload', async () => {
+  await assertCachedCalls(
+    {
+      'void.ts': `export class Good { read() { return 1 } }
+export class Bad { read() { return '' } }
+export function pick(done: void, ...args: []): Good;
+export function pick(...args: []): Bad;
+export function pick(done?: void): Good | Bad { throw 1 }
+export function call() { return pick().read() }
+export function rest(done: void, ...args: []) { return 1 }
+export function explicit(done: undefined, ...args: []) {}
+export function later(done: void, ...args: [number]) {}
+export function zero() { rest(); explicit(); later(); }
+export class Pick { run(done: void, ...args: []) { return 2 } }
+export class Box { field = (done: void, ...args: []) => 1 }
+export function read(p: Pick, b: Box) { p.run(); b.field() }`,
+    },
+    [
+      'Function:void.ts:call -> Function:void.ts:pick',
+      'Function:void.ts:call -> Method:void.ts:Good.read#0',
+      'Function:void.ts:zero -> Function:void.ts:rest',
+      'Function:void.ts:read -> Method:void.ts:Pick.run',
+      'Function:void.ts:read -> Method:void.ts:Box.field',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (!usedWorkerPool) return;
+      const report = compilerReport(repoPath, ['void.ts:10:33 TS2554', 'void.ts:10:45 TS2554']);
+      assert.deepEqual(
+        report.CALLS.sites.filter(({ start }) => start === '6:32').map(({ target }) => target),
+        ['void.ts#1:20', 'void.ts#3:7'],
+      );
+    },
+  );
+});
+
 it('preserves omittable void parameters without making undefined optional', async () => {
   await assertCachedCalls(
     {
@@ -903,6 +1032,91 @@ export function tooMany() {end(undefined, undefined);}`,
           'app.ts:6:32 TS2554',
           'app.ts:7:28 TS2554',
         ]);
+    },
+  );
+});
+
+it('chooses the first applicable overload with omitted void and a named rest', async () => {
+  await assertCachedCalls(
+    {
+      'lib.ts': `export class First { read() { return 1 } }
+export class Second { read() { return 2 } }
+type Empty = [];
+type Optional = [next?: number];
+type Option<T> = [next?: T];
+type List = string[];
+type Needed = [number];
+type Array<T> = [T];
+export function empty(done: void, ...args: Empty): First;
+export function empty(...args: []): Second;
+export function empty(...args: any[]): First | Second { throw 0 }
+export function optional(done: void, ...args: Optional): First;
+export function optional(...args: []): Second;
+export function optional(...args: any[]): First | Second { throw 0 }
+export function option(done: void, ...args: Option<number>): First;
+export function option(...args: []): Second;
+export function option(...args: any[]): First | Second { throw 0 }
+export function array(done: void, ...args: List): First;
+export function array(...args: []): Second;
+export function array(...args: any[]): First | Second { throw 0 }
+export function generic(done: void, ...args: ReadonlyArray<string>): First;
+export function generic(...args: []): Second;
+export function generic(...args: any[]): First | Second { throw 0 }
+export function concrete(done: void, ...args: Needed): First;
+export function concrete(...args: []): Second;
+export function concrete(...args: any[]): First | Second { throw 0 }
+export function shadow(done: void, ...args: Array<string>): First;
+export function shadow(...args: []): Second;
+export function shadow(...args: any[]): First | Second { throw 0 }
+export function both(done: void, ...args: Needed & string[]): First;
+export function both(...args: []): Second;
+export function both(...args: any[]): First | Second { throw 0 }`,
+      'app.ts': `import { empty, optional, option, array, generic, concrete, shadow, both } from './lib.js';
+export function emptyCall() { return empty().read() }
+export function optionalCall() { return optional().read() }
+export function optionCall() { return option().read() }
+export function arrayCall() { return array().read() }
+export function genericCall() { return generic().read() }
+export function concreteCall() { return concrete().read() }
+export function shadowCall() { return shadow().read() }
+export function intersectionCall() { return both().read() }`,
+    },
+    [
+      'Function:app.ts:emptyCall -> Function:lib.ts:empty',
+      'Function:app.ts:emptyCall -> Method:lib.ts:First.read#0',
+      'Function:app.ts:optionalCall -> Function:lib.ts:optional',
+      'Function:app.ts:optionalCall -> Method:lib.ts:First.read#0',
+      'Function:app.ts:optionCall -> Function:lib.ts:option',
+      'Function:app.ts:optionCall -> Method:lib.ts:First.read#0',
+      'Function:app.ts:arrayCall -> Function:lib.ts:array',
+      'Function:app.ts:arrayCall -> Method:lib.ts:First.read#0',
+      'Function:app.ts:genericCall -> Function:lib.ts:generic',
+      'Function:app.ts:genericCall -> Method:lib.ts:First.read#0',
+      'Function:app.ts:concreteCall -> Function:lib.ts:concrete',
+      'Function:app.ts:concreteCall -> Method:lib.ts:Second.read#0',
+      'Function:app.ts:shadowCall -> Function:lib.ts:shadow',
+      'Function:app.ts:shadowCall -> Method:lib.ts:Second.read#0',
+      'Function:app.ts:intersectionCall -> Function:lib.ts:both',
+      'Function:app.ts:intersectionCall -> Method:lib.ts:Second.read#0',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (!usedWorkerPool) return;
+      const sites = compilerReport(repoPath).CALLS.sites;
+      assert.deepEqual(
+        sites
+          .filter(({ target }) => target === 'lib.ts#1:21' || target === 'lib.ts#2:22')
+          .map(({ target }) => target),
+        [
+          'lib.ts#1:21',
+          'lib.ts#1:21',
+          'lib.ts#1:21',
+          'lib.ts#1:21',
+          'lib.ts#1:21',
+          'lib.ts#2:22',
+          'lib.ts#2:22',
+          'lib.ts#2:22',
+        ],
+      );
     },
   );
 });

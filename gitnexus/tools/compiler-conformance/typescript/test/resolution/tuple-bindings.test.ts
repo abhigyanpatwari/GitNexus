@@ -14,6 +14,180 @@ import { loadParseCache, saveParseCache } from '../../../../../dist/storage/pars
 import { compareProject } from '../../check.mjs';
 import { compilerReport } from '../../compiler-report.mjs';
 
+it('resolves array aliases in tuple rest positions using the declaration owner', async () => {
+  await assertCachedCalls(
+    {
+      'alias.ts': `export class Item { save() { return 0 } }
+export class Other { save() { return 1 } }
+type Tail = Item[];
+type Next = readonly Other[];
+type List = ReadonlyArray<Item>;
+type Rows = [Other, ...Tail];
+export function direct(xs: [...Tail]) { return xs[0].save() }
+export function prefix(xs: Rows) { return xs[2].save() }
+export function nested(xs: [...Rows]) { return xs[1].save() }
+export function ordinary(xs: [...Rows]) { return xs[0].save() }
+export function immutable(xs: [...Next]) { return xs[1].save() }
+export function generic(xs: [...List]) { return xs[1].save() }`,
+    },
+    [
+      'Function:alias.ts:direct -> Method:alias.ts:Item.save#0',
+      'Function:alias.ts:generic -> Method:alias.ts:Item.save#0',
+      'Function:alias.ts:immutable -> Method:alias.ts:Other.save#0',
+      'Function:alias.ts:nested -> Method:alias.ts:Item.save#0',
+      'Function:alias.ts:ordinary -> Method:alias.ts:Other.save#0',
+      'Function:alias.ts:prefix -> Method:alias.ts:Item.save#0',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        assert.deepEqual(
+          compilerReport(repoPath).CALLS.sites.map(({ target }) => target),
+          [
+            'alias.ts#1:20',
+            'alias.ts#1:20',
+            'alias.ts#1:20',
+            'alias.ts#2:21',
+            'alias.ts#2:21',
+            'alias.ts#1:20',
+          ],
+        );
+    },
+  );
+});
+
+for (const array of ['Array', 'ReadonlyArray']) {
+  it('keeps tuple rest positions after unrelated ' + array + ' declarations', async () => {
+    await assertCachedCalls(
+      {
+        'slots.ts': `export class Entry { save() { return 0 } }
+declare global { interface ${array}<T> { helper(): void } }
+type Tail = Entry[];
+type Nested = [Entry, ...Entry[]];
+export function alias(xs: [...Tail]) { return xs[42].save() }
+export function applied(xs: [...Array<Entry>]) { return xs[42].save() }
+export function nested(xs: readonly [...Nested]) { return xs[42].save() }
+export function bounded<T extends readonly [...Tail]>(xs:T) { return xs[42].save() }`,
+      },
+      ['alias', 'applied', 'nested', 'bounded'].map(
+        (name) => 'Function:slots.ts:' + name + ' -> Method:slots.ts:Entry.save#0',
+      ),
+      ({ repoPath, usedWorkerPool }) => {
+        if (usedWorkerPool)
+          assert.deepEqual(
+            compilerReport(repoPath).CALLS.sites.map(({ target }) => target),
+            Array(4).fill('slots.ts#1:21'),
+          );
+      },
+    );
+  });
+
+  it('checks specialized ' + array + ' positions before repeating a tuple rest alias', async () => {
+    const mutable = array === 'Array';
+    await assertCachedCalls(
+      {
+        'slots.ts': `export class Entry { save(){ return 0 } }
+class First extends Entry { save(){ return 1 } }
+declare global { interface ${array}<T> { 42: First extends T ? First:T } }
+type Tail=Entry[];
+export function direct(xs:[...Tail]) { return xs[42].save() }
+export function other(xs:[...Tail]) { return xs[3].save() }
+export function readonly(xs:readonly [...Tail]) { return xs[42].save() }
+export function prefixed(xs:[Entry,...Tail]) { return xs[42].save() }
+type Named = readonly [...Tail];
+export function named(xs: Named) { return xs[42].save() }
+type Nested = [Entry, ...Entry[]];
+type readonlyRows = [...Tail];
+export function nested(xs:[...Nested]) { return xs[42].save() }
+export function literal(xs:[...[Entry, ...Entry[]]]) { return xs[42].save() }
+export function fixed(xs:[...Nested]) { return xs[0].save() }
+export function misleading(xs:readonlyRows) { return xs[42].save() }
+export function bounded<T extends readonly [...Tail]>(xs:T) { return xs[42].save() }
+export function deep(xs:readonly [...Nested]) { return xs[42].save() }`,
+      },
+      [
+        'Function:slots.ts:other -> Method:slots.ts:Entry.save#0',
+        'Function:slots.ts:fixed -> Method:slots.ts:Entry.save#0',
+        ...(mutable
+          ? [
+              'Function:slots.ts:readonly -> Method:slots.ts:Entry.save#0',
+              'Function:slots.ts:named -> Method:slots.ts:Entry.save#0',
+              'Function:slots.ts:bounded -> Method:slots.ts:Entry.save#0',
+              'Function:slots.ts:deep -> Method:slots.ts:Entry.save#0',
+            ]
+          : [
+              'Function:slots.ts:direct -> Method:slots.ts:Entry.save#0',
+              'Function:slots.ts:prefixed -> Method:slots.ts:Entry.save#0',
+              'Function:slots.ts:nested -> Method:slots.ts:Entry.save#0',
+              'Function:slots.ts:literal -> Method:slots.ts:Entry.save#0',
+              'Function:slots.ts:misleading -> Method:slots.ts:Entry.save#0',
+            ]),
+      ],
+      ({ repoPath, usedWorkerPool }) => {
+        // A conditional property can specialize T. Do not publish the
+        // repeated base element for positions whose override is opaque.
+        if (usedWorkerPool) {
+          const base = 'slots.ts#1:21',
+            specialized = 'slots.ts#2:28';
+          assert.deepEqual(
+            compilerReport(repoPath).CALLS.sites.map(({ target }) => target),
+            mutable
+              ? [
+                  specialized,
+                  base,
+                  base,
+                  specialized,
+                  base,
+                  specialized,
+                  specialized,
+                  base,
+                  specialized,
+                  base,
+                  base,
+                ]
+              : [
+                  base,
+                  base,
+                  specialized,
+                  base,
+                  specialized,
+                  base,
+                  base,
+                  base,
+                  base,
+                  specialized,
+                  specialized,
+                ],
+          );
+        }
+      },
+    );
+  });
+}
+
+it('keeps a named ArrayConstructor property alongside the derived numeric index', async () => {
+  await assertCachedCalls(
+    {
+      'statics.ts': `export class Entry { save() { return 0 } }
+class First extends Entry { save() { return 1 } }
+declare global { interface ArrayConstructor { special: First } }
+class Rows extends Array<Entry> { static [n: number]: Entry }
+export function other() { return Rows[1].save() }
+export function named() { return Rows['special'].save() }`,
+    },
+    [
+      'Function:statics.ts:named -> Method:statics.ts:First.save#0',
+      'Function:statics.ts:other -> Method:statics.ts:Entry.save#0',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        assert.deepEqual(
+          compilerReport(repoPath).CALLS.sites.map(({ target }) => target),
+          ['statics.ts#1:21', 'statics.ts#2:28'],
+        );
+    },
+  );
+});
+
 it('keeps the static numeric index when only Array instances are augmented', async () => {
   await assertCachedCalls(
     {

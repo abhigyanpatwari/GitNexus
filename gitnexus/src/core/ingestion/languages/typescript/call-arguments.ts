@@ -73,7 +73,8 @@ import { assignmentAt } from './receiver-guards.js';
 import { syntaxOffsets, withoutTypeComments } from '../../utils/type-parameters.js';
 import { boundIndexSignature } from './index-signatures.js';
 import { isWrittenTuple, tupleElements, writtenArrayElement } from './tuple-elements.js';
-import { isNamedType, nonNullableArms } from './interpret.js';
+import { isNamedType, nonNullableArms, tsAppliedName } from './interpret.js';
+import { splitTopLevelArguments } from '../../utils/template-arguments.js';
 import {
   accessibleFrom,
   annotatedObjectScope,
@@ -1888,14 +1889,10 @@ function coversOverload(
   requiredMinimum: number | undefined,
 ) {
   if (parameters.length !== required.length) return false;
+  // Accepting an explicit undefined does not make an argument omittable.
+  if ((minimum ?? parameters.length) > (requiredMinimum ?? required.length)) return false;
   if (!primitiveTypes.has(result) && result !== 'void' && !result.startsWith('00')) return false;
   return parameters.every((parameter, i) => {
-    if (
-      i >= (requiredMinimum ?? 0) &&
-      i < (minimum ?? parameters.length) &&
-      primitiveUnionAccepts(parameter, 'undefined', undefined, false, false) !== true
-    )
-      return false;
     if (required[i].startsWith('00') && parameter.includes('|')) {
       const parts = primitiveAlternatives(parameter);
       if (
@@ -2125,10 +2122,7 @@ function fixedTupleSlots(slots?: readonly string[]) {
 
 /** A tuple's length is independent of whether its elements can be ranked. */
 function tupleItems(spelling?: string) {
-  const tuple = spelling?.replace(/^readonly\s+/u, '').trim();
-  if (!tuple?.startsWith('[') || !tuple.endsWith(']')) return undefined;
-  if (/^\[\s*\]$/u.test(tuple)) return [];
-  return tupleElements(tuple, true);
+  return spelling ? tupleElements(spelling.trim(), true) : undefined;
 }
 
 function fixedTupleItems(spelling?: string) {
@@ -2241,6 +2235,35 @@ function tupleRestAnnotations(
   return argumentCount === fixed.length ? { fixed } : false;
 }
 
+// A named rest may still require positions even when the fixed prefix is
+// satisfied. Read alias slots in their declaring scope, not at the call.
+function omittedRestParameter(rest: string, fixed: string[], context: ParameterContext) {
+  const applied = tsAppliedName(rest);
+  const name = applied ?? rest;
+  if (typeParameterAt(context.scope, name, context.indexes)) return;
+  if (applied === 'Array' || applied === 'ReadonlyArray') {
+    const claim = lookupNameClaim(context.scope, applied, context.indexes, {
+      purpose: 'type',
+      position: context.position,
+    });
+    if (claim.status === 'absent') return { fixed };
+  }
+  const alias = boundIndexSignature(name, context);
+  if (!alias || alias.def.type !== 'TypeAlias') return;
+  if (alias.array) return { fixed };
+  if (!alias.tuple || !alias.def.declarationRange) return;
+  // The empty shape of an all-optional tuple does not depend on T.
+  if (alias.def.typeParameters?.length)
+    return alias.tuple.every((slot) => slot.endsWith('?') && !slot.startsWith('...'))
+      ? { fixed }
+      : undefined;
+  return tupleRestAnnotations(fixed, alias.tuple, fixed.length, {
+    scope: alias.scope,
+    position: alias.def.declarationRange,
+    indexes: context.indexes,
+  });
+}
+
 function restParameterAnnotations(
   params: readonly string[],
   formals: readonly string[],
@@ -2257,7 +2280,10 @@ function restParameterAnnotations(
   if (requiredPrefix !== undefined && argumentCount < fixed.length) fixed.length = argumentCount;
   const tuple = tupleItems(rest);
   if (tuple) return tupleRestAnnotations(fixed, tuple, argumentCount, context);
+  if (argumentCount === fixed.length && isNamedType(rest))
+    return omittedRestParameter(rest, fixed, context);
   if (!rest.endsWith('[]') || argumentCount < fixed.length) return undefined;
+  if (rest.includes('&') && splitTopLevelArguments(rest, '&').length > 1) return undefined;
   const element = rest.slice(0, -2).trim();
   return { fixed, restElement: primitiveParameterAlias(element, context) ?? element };
 }

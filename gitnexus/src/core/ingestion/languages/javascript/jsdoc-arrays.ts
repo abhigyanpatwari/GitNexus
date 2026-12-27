@@ -94,19 +94,21 @@ const IMPORTED_TYPE_NAME = new RegExp(
   'gu',
 );
 
-// A backtick hides tags until the end of the line. Fenced code can span
-// multiple lines. Replace just the tag marker to preserve original offsets.
+// TypeScript resets inline code at CR or LF. A run of at least three ticks
+// toggles a fence regardless of opener length. Replace only @ to preserve offsets.
 export function jsDocTagText(text: string): string {
   if (!text.includes('`') || !text.includes('@')) return text;
   let inline = false;
   let fenced = false;
-  return text.replace(/`+|@|[\r\n\u2028\u2029]/gu, (token) => {
+  return text.replace(/`+|@|[\r\n]/gu, (token) => {
     if (token === '@') return inline || fenced ? ' ' : token;
     if (!token.startsWith('`')) inline = false;
     else {
-      // The compiler toggles inline state once per tick, even inside a run.
       if (token.length >= 3) fenced = !fenced;
-      if (token.length % 2 !== 0) inline = !inline;
+      // A run inside the fence marks this line as code. The closing run
+      // toggles inline state once per tick, like a run outside the fence.
+      if (fenced) inline = true;
+      else if (token.length % 2 !== 0) inline = !inline;
     }
     return token;
   });

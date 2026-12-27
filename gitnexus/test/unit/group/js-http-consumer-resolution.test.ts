@@ -23,21 +23,26 @@ jsParser.setLanguage(JavaScript);
  * Drive the plugin the way the orchestrator does: a `prepareRepo` pre-pass over
  * a virtual repo, then a per-file `scan` with the resulting context.
  */
-async function scanRepo(files: Record<string, string>, target: string): Promise<HttpDetection[]> {
+async function scanRepo(
+  files: Record<string, string>,
+  target: string,
+  plugin = TYPESCRIPT_HTTP_PLUGIN,
+): Promise<HttpDetection[]> {
+  const parser = plugin === JAVASCRIPT_HTTP_PLUGIN ? jsParser : tsParser;
   const paths = Object.keys(files);
-  const repoContext = await TYPESCRIPT_HTTP_PLUGIN.prepareRepo?.({
+  const repoContext = await plugin.prepareRepo?.({
     repoPath: '/repo',
     files: paths,
-    parser: tsParser,
+    parser,
     readFile: (rel) => files[rel] ?? null,
     parseSource: (parser, src) => parser.parse(src),
   });
-  const inputs = paths.map((filePath) => ({ filePath, tree: tsParser.parse(files[filePath]) }));
+  const inputs = paths.map((filePath) => ({ filePath, tree: parser.parse(files[filePath]) }));
   const input = inputs.find((item) => item.filePath === target);
   if (!input) throw new Error(`Missing fixture file ${target}`);
   return [
-    ...TYPESCRIPT_HTTP_PLUGIN.scan(input.tree, repoContext, target),
-    ...(runProjectScan(TYPESCRIPT_HTTP_PLUGIN, inputs, repoContext).find(
+    ...plugin.scan(input.tree, repoContext, target),
+    ...(runProjectScan(plugin, inputs, repoContext).find(
       (file) => normalizeRepoRelPath(file.filePath) === normalizeRepoRelPath(target),
     )?.detections ?? []),
   ];
@@ -926,6 +931,243 @@ axios.get(safe.BASE_URL);`,
     ]);
   });
 
+  it.each([JAVASCRIPT_HTTP_PLUGIN, TYPESCRIPT_HTTP_PLUGIN])(
+    '$name checks a changed CommonJS default after resolving its module',
+    async (plugin) => {
+      const stale = "const BASE_URL='/stale'; module.exports={ BASE_URL };";
+      const files = {
+        'lib.js': stale,
+        'lib.cjs': "const BASE_URL='/other'; module.exports={ BASE_URL };",
+        'loose.js': stale,
+        'copy.js': stale,
+        'shadow.js': stale,
+        'escaped.js': stale,
+        'safe.js': "const BASE_URL='/safe'; module.exports={ BASE_URL };",
+        'paths.js': "export default '/scalar';",
+        'api.js': "const api='/ordinary'; export { api as 'default' };",
+        'client.js': "import ax from 'axios'; const client=ax.create(); export default client;",
+        'reexport.mjs':
+          "import paths from './copy.js'; paths.BASE_URL='/changed'; export { paths as forwarded };",
+        'forward.mjs': "export { default as Stable } from './safe.js';",
+        'entry.mjs': `import routes from './lib.js';
+import again from './lib';
+import canonical from './nested/../lib.js';
+import other from './lib.cjs';
+import * as ns from './lib.js';
+import loose from './loose';
+import safe from './safe';
+import shadow from './shadow.js';
+import { 'default' as escaped } from './escaped';
+import route from './paths';
+import bound from './api.js';
+import client from './client';
+import { forwarded } from './reexport.mjs';
+import { Stable, Stable as copy } from './forward.mjs';
+routes.BASE_URL='/current';
+loose.BASE_URL='/current';
+mutate(escaped);
+axios.get(routes.BASE_URL);
+axios.get(again.BASE_URL+'/again');
+axios.get(canonical.BASE_URL);
+axios.get(other.BASE_URL);
+axios.get(ns.default.BASE_URL+'/via-namespace');
+axios.get(loose.BASE_URL+'/loose');
+function read(shadow) { axios.get(shadow.BASE_URL); }
+axios.get(escaped.BASE_URL);
+axios.get(forwarded.BASE_URL);
+axios.get(safe.BASE_URL);
+axios.get(Stable.BASE_URL+'/alias');
+axios.get(copy.BASE_URL+'/duplicate');
+axios.get(route);
+client.get(bound);`,
+      };
+      const result = consumers(await scanRepo(files, 'entry.mjs', plugin));
+      expect(result.map(({ path }) => path)).toEqual([
+        '/other',
+        '/safe',
+        '/safe/alias',
+        '/safe/duplicate',
+        '/scalar',
+        '/ordinary',
+      ]);
+    },
+  );
+
+  it.each([JAVASCRIPT_HTTP_PLUGIN, TYPESCRIPT_HTTP_PLUGIN])(
+    '$name matches quoted export names without confusing strings with loader keys',
+    async (plugin) => {
+      const files = {
+        'lib.mjs': `const root = '/normal', Routes = { BASE_URL: '/quoted' };
+const marker = { BASE_URL: '/marker' }, star = { BASE_URL: '/star' };
+export const BASE_URL = '/decoy';
+export { root as Plain, Routes as 'Routes', marker as '*require*', star as '*' };
+export { root as 'path with space', root as 'B\\u0041SE' };`,
+        'via.mjs': `export { "Routes" as 'table', "Plain" as Through, "*require*" as Marker,
+  "*" as Star, "path with space" as "default*" } from './lib.mjs';
+export default '/direct-default';`,
+        'entry.mjs': `import { Routes, "Plain" as plain, BASE } from './lib.mjs';
+import raw, { table, Through, Marker, Star, 'default*' as tricky } from './via.mjs';
+axios.get(Routes.BASE_URL);
+axios.get(plain);
+axios.get(table.BASE_URL+'/forward');
+axios.get(Through+'/via');
+axios.get(Marker.BASE_URL);
+axios.get(Star.BASE_URL);
+axios.get(BASE+'/escaped');
+axios.get(raw);
+axios.get(tricky+'/special');`,
+      };
+      const result = consumers(await scanRepo(files, 'entry.mjs', plugin));
+      expect(result.map(({ path }) => path)).toEqual([
+        '/quoted',
+        '/normal',
+        '/quoted/forward',
+        '/normal/via',
+        '/marker',
+        '/star',
+        '/normal/escaped',
+        '/direct-default',
+        '/normal/special',
+      ]);
+    },
+  );
+
+  for (const change of [
+    "paths.BASE_URL='/now';",
+    "paths.BASE_URL += '/now';",
+    "function update(){ paths.BASE_URL='/now' } update();",
+    'mutate(paths);',
+    'delete paths.BASE_URL;',
+  ]) {
+    it.each([JAVASCRIPT_HTTP_PLUGIN, TYPESCRIPT_HTTP_PLUGIN])(
+      '$name invalidates a named alias while preserving scalar snapshots after ' + change,
+      async (plugin) => {
+        const files = {
+          'lib.js': "const BASE_URL='/initial'; module.exports={ BASE_URL };",
+          'api.mjs': "export { default as paths, BASE_URL as snapshot } from './lib.js';",
+          'entry.mjs': `import { paths, paths as alias, snapshot } from './api.mjs';
+${change}
+axios.get(paths.BASE_URL);
+axios.get(alias.BASE_URL);
+axios.get(snapshot + '/copied');`,
+        };
+        const result = consumers(await scanRepo(files, 'entry.mjs', plugin));
+        expect(result.map(({ path }) => path)).toEqual(['/initial/copied']);
+      },
+    );
+  }
+
+  for (const [use, read] of [
+    [
+      "import {paths as \\u0070aths, paths as alias} from './api.mjs';paths.BASE_URL='/new'",
+      'alias',
+    ],
+    [
+      "const \\u0070aths = require('./lib.cjs');const alias = require('./lib.cjs');paths.BASE_URL='/new'",
+      'alias',
+    ],
+    ["import * as ns from './api.mjs'; ns.paths.BASE_URL='/new'", 'ns.paths'],
+    ["import * as ns from './api.mjs'; mutate(ns.paths)", 'ns.paths'],
+    ["import * as ns from './api.mjs'; const p=ns.paths; p.BASE_URL='/new'", 'ns.paths'],
+    ["import * as ns from './api.mjs'; (ns['paths']).BASE_URL='/new'", 'ns.paths'],
+    [
+      "import {group as ns} from './via.mjs'; import {paths} from './api.mjs'; ns.paths.BASE_URL='/new'",
+      'paths',
+    ],
+    ["import {group as ns} from './via.mjs'; ns.paths.BASE_URL='/new'", 'ns.paths'],
+  ] as const) {
+    it.each([JAVASCRIPT_HTTP_PLUGIN, TYPESCRIPT_HTTP_PLUGIN])(
+      '$name rejects a stale path after ' + use,
+      async (plugin) => {
+        const files = {
+          'lib.cjs': "const BASE_URL='/initial'; module.exports={ BASE_URL };",
+          'api.mjs': "export { default as paths } from './lib.cjs';",
+          'via.mjs': "export * as group from './api.mjs';",
+          'entry.mjs': use + '; axios.get(' + read + ".BASE_URL); axios.get('/unrelated');",
+        };
+        const result = consumers(await scanRepo(files, 'entry.mjs', plugin));
+        expect(result.map(({ path }) => path)).toEqual(['/unrelated']);
+      },
+    );
+  }
+
+  it.each([JAVASCRIPT_HTTP_PLUGIN, TYPESCRIPT_HTTP_PLUGIN])(
+    '$name keeps a copied property of a forwarded namespace',
+    async (plugin) => {
+      const files = {
+        'lib.cjs': "const BASE_URL='/initial'; module.exports={ BASE_URL };",
+        'api.mjs': "export { default as paths, BASE_URL as snapshot } from './lib.cjs';",
+        'via.mjs': "export * as group from './api.mjs';",
+        'entry.mjs':
+          "import {group as ns} from './via.mjs'; ns.paths.BASE_URL='/new'; axios.get(ns.snapshot); axios.get(ns.paths.BASE_URL);",
+      };
+      const result = consumers(await scanRepo(files, 'entry.mjs', plugin));
+      expect(result.map(({ path }) => path)).toEqual(['/initial']);
+    },
+  );
+
+  it('keeps the selected module ahead of a decoy when the second parse fails', async () => {
+    const files = {
+      'lib.cjs': "const BASE_URL='/initial'; module.exports={ BASE_URL };",
+      'api.js': "export { default as paths } from './lib.cjs';",
+      'api.ts':
+        "import { paths as imported } from './api.js'; export const paths = {BASE_URL:'/own'};",
+      'entry.mjs': "import { paths } from './api'; axios.get(paths.BASE_URL);",
+    };
+    let reads = 0;
+    const result = await scanRepoWithParse(files, 'entry.mjs', (parser, source) => {
+      if (source === files['api.ts'] && ++reads === 2) return null;
+      return parser.parse(source);
+    });
+    expect(reads).toBe(2);
+    expect(consumers(result).map(({ path }) => path)).toEqual(['/own']);
+  });
+
+  it.each([JAVASCRIPT_HTTP_PLUGIN, TYPESCRIPT_HTTP_PLUGIN])(
+    '$name rejects a different source on the deferred read',
+    async (plugin) => {
+      const files: Record<string, string> = {
+        'lib.cjs': "const BASE_URL='/initial'; module.exports={ BASE_URL };",
+        'api.mjs': "export { default as paths } from './lib.cjs';",
+        'entry.mjs':
+          "import { paths } from './api.mjs'; paths.BASE_URL='/new'; axios.get(paths.BASE_URL);",
+      };
+      const parser = plugin === JAVASCRIPT_HTTP_PLUGIN ? jsParser : tsParser;
+      let reads = 0;
+      const context = await plugin.prepareRepo?.({
+        repoPath: '/repo',
+        files: Object.keys(files),
+        parser,
+        readFile: (rel) =>
+          rel === 'entry.mjs' && ++reads === 3
+            ? files[rel].replace("paths.BASE_URL='/new'", "other.BASE_URL='/new'")
+            : (files[rel] ?? null),
+        parseSource: (grammar, source) => grammar.parse(source),
+      });
+      const result = plugin.scan(parser.parse(files['entry.mjs']), context, 'entry.mjs');
+      expect(reads).toBe(3);
+      expect(consumers(result)).toEqual([]);
+    },
+  );
+
+  it('rechecks only the named consumer of a mutable object and drops it if the parse fails', async () => {
+    const files = {
+      'lib.js': "const BASE_URL='/initial'; module.exports={ BASE_URL };",
+      'api.mjs': "export { default as paths, BASE_URL as snapshot } from './lib.js';",
+      'snapshot.mjs': "import { snapshot } from './api.mjs'; axios.get(snapshot);",
+      'entry.mjs': "import { paths } from './api.mjs'; axios.get(paths.BASE_URL);",
+    };
+    const counts = new Map<string, number>();
+    const result = await scanRepoWithParse(files, 'entry.mjs', (parser, source) => {
+      const count = (counts.get(source) ?? 0) + 1;
+      counts.set(source, count);
+      if (source === files['entry.mjs'] && count === 2) throw new Error('second parse unavailable');
+      return parser.parse(source);
+    });
+    expect(consumers(result)).toEqual([]);
+    expect(Object.values(files).map((source) => counts.get(source))).toEqual([1, 1, 1, 2]);
+  });
+
   it('honors Node module.exports interop without exposing a quoted alias as a loader', async () => {
     const files = {
       'lib.mjs': `export const BASE_URL = '/named';
@@ -1257,6 +1499,14 @@ describe('resolveJsImport', () => {
     expect(resolveJsImport('src/a.ts', 'http', keys('src/lib/http.ts'))).toBeNull();
     expect(resolveJsImport('src/a.ts', 'axios', keys('src/lib/axios.ts'))).toBeNull();
     expect(resolveJsImport('src/a.ts', 'lodash', keys('src/lodash.ts'))).toBeNull();
+  });
+
+  it('distinguishes Node builtins with subpaths from explicit local paths', () => {
+    const paths = keys('src/fs/promises.ts', 'src/node:fs/promises.ts');
+    expect(resolveJsImport('src/a.ts', 'fs/promises', paths)).toBeNull();
+    expect(resolveJsImport('src/a.ts', 'node:fs/promises', paths)).toBeNull();
+    expect(resolveJsImport('src/a.ts', './fs/promises', paths)).toBe('src/fs/promises.ts');
+    expect(resolveJsImport('src/a.ts', '@/fs/promises', paths)).toBe('src/fs/promises.ts');
   });
 
   it('still resolves alias and relative specifiers', () => {

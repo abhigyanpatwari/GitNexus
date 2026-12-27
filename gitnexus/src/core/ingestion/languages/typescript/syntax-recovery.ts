@@ -1,4 +1,6 @@
 import Parser from 'tree-sitter';
+import TS from 'tree-sitter-typescript';
+import { afterTrivia } from './identifiers.js';
 import { nestedNewChanges, validNestedNewChanges } from './nested-construction.js';
 import { genericCallChanges, validGenericCalls } from './postfix-precedence.js';
 import {
@@ -168,6 +170,48 @@ function lineTerminatorChanges(root: Parser.SyntaxNode, source: string): Change[
   return changes;
 }
 
+// The TS grammar restricts parenthesized decorators to a few callee forms.
+// A temporary callee lets it parse the enclosed expression at its original
+// location. The scope query ignores the zero-width callee after projection.
+function decoratorChanges(tree: Parser.Tree, source: string): Change[] {
+  const root = tree.rootNode;
+  const changes: Change[] = [];
+  if (!root.hasError || !source.includes('@')) return changes;
+  const language = (tree as Parser.Tree & { language?: unknown }).language;
+  if (language !== TS.typescript && language !== TS.tsx) return changes;
+  for (const token of root.descendantsOfType('@')) {
+    if (!token.parent?.hasError) continue;
+    const at = afterTrivia(root, source, token.endIndex);
+    if (source[at] === '(') changes.push({ at, end: at, token: '_' });
+  }
+  return changes;
+}
+
+function validDecoratorChanges(root: Parser.SyntaxNode, changes: readonly Change[]) {
+  return changes.every(({ at }) => {
+    const args = root.descendantForIndex(at, at + 1).parent;
+    const call = args?.parent;
+    const callee = call?.childForFieldName('function');
+    if (
+      args?.type !== 'arguments' ||
+      call?.parent?.type !== 'decorator' ||
+      callee?.type !== 'identifier' ||
+      callee.startIndex !== at ||
+      callee.endIndex !== at
+    )
+      return false;
+    // A comma expression is valid here, but a spread, a hole, an empty
+    // expression or a trailing comma is valid only in other contexts.
+    const parts = args.children.slice(1, -1).filter((part) => !part.isExtra);
+    return (
+      parts.length % 2 === 1 &&
+      parts.every((part, i) =>
+        i % 2 === 0 ? part.isNamed && part.type !== 'spread_element' : part.type === ',',
+      )
+    );
+  });
+}
+
 /** Combine boundary repairs. Keep the original tree if any
  * proposed boundary loses its declaration or leaves a syntax error. */
 export function recoverJsTsSyntax(tree: Parser.Tree, source: string): Parser.Tree {
@@ -201,6 +245,7 @@ export function recoverJsTsSyntax(tree: Parser.Tree, source: string): Parser.Tre
     : root;
   const genericCalls = genericCallChanges(callRoot ?? root, source);
   const jsx = jsxChanges(root, source);
+  const decorators = decoratorChanges(input, source);
   const escapes = taggedEscapeChanges(root, source);
   const legacyScript = legacyScriptChanges(input, source);
   const checkExports = root.hasError && source.includes('with') && source.includes('export');
@@ -221,6 +266,7 @@ export function recoverJsTsSyntax(tree: Parser.Tree, source: string): Parser.Tre
     !constructors &&
     !genericCalls.length &&
     !jsx.length &&
+    !decorators.length &&
     !escapes.length &&
     !legacyScript.length
   )
@@ -243,6 +289,7 @@ export function recoverJsTsSyntax(tree: Parser.Tree, source: string): Parser.Tre
       ...(constructors?.edits ?? []),
       ...genericCalls,
       ...jsx,
+      ...decorators,
       ...escapes,
       ...legacyScript,
       ...extra,
@@ -273,6 +320,7 @@ export function recoverJsTsSyntax(tree: Parser.Tree, source: string): Parser.Tre
     !validKeywordChanges(candidate.rootNode, keywords, source) ||
     !validGenericCalls(candidate.rootNode, genericCalls) ||
     !validJsxChanges(candidate.rootNode, source, jsx) ||
+    !validDecoratorChanges(candidate.rootNode, decorators) ||
     !validTaggedEscapeChanges(candidate.rootNode, escapes) ||
     !validLegacyScriptChanges(candidate.rootNode, comments, source) ||
     !validLegacyScriptChanges(candidate.rootNode, legacyScript, source)

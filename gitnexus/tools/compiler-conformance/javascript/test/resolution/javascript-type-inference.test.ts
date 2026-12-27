@@ -83,6 +83,17 @@ it('keeps TypeScript JSDoc backtick state and declines duplicate return tags', a
 class Bogus { run() {} }
 /** Example \`a \`\` @param {Bogus} x b\` @param {Good} x */
 export function use(x) { x.run(); }
+/** \`\`\`\` \`\`\`\` @param {Bogus} x
+ * @param {Good} x */
+export function even(x) { x.run(); }
+/** \`\`\`\` \`\`\` @param {Good} x */
+export function odd(x) { x.run(); }
+/** \`\`\`\`md
+ * \`\`\`js
+ * @param {Good} x
+ * \`\`\`
+ * \`\`\`\` */
+export function nested(x) { x.run(); }
 /** Example \`a \`\` @returns {Bogus} b\` @returns {Good} */
 export function get() { throw 0; }
 /** Example \`\` @returns {Good} \`\` */
@@ -93,6 +104,9 @@ export function read() { get().run(); visible().run(); conflict().run(); }`,
     },
     [
       fn + 'use -> ' + good,
+      fn + 'even -> ' + good,
+      fn + 'odd -> ' + good,
+      fn + 'nested -> ' + good,
       fn + 'read -> ' + fn + 'get',
       fn + 'read -> ' + fn + 'visible',
       fn + 'read -> ' + fn + 'conflict',
