@@ -2226,18 +2226,38 @@ describe('LocalBackend.callTool', () => {
     // leaf function came back with impactedCount 0 and risk LOW, a false
     // all-clear for "what breaks if I change this?". The CLI already defaults to
     // upstream; the MCP path now does too.
+    //
+    // The two walks ask different questions, and the mock answers each with a
+    // different node, so a walk going the wrong way cannot pass by echoing the
+    // direction back in the response: upstream matches callers of the frontier
+    // (`(caller)-[r]->(n)`), downstream matches callees (`(n)-[r]->(callee)`).
     (executeParameterized as any).mockImplementation((_repoId: string, cypher: string) => {
       if (cypher.includes('$frontierIds')) {
-        return Promise.resolve([
-          {
-            id: 'func:caller',
-            name: 'caller',
-            type: 'Function',
-            filePath: 'src/uses-main.ts',
-            relType: 'CALLS',
-            confidence: 0.9,
-          },
-        ]);
+        if (cypher.includes('(caller)-[r:CodeRelation]->(n)')) {
+          return Promise.resolve([
+            {
+              id: 'func:caller',
+              name: 'caller',
+              type: 'Function',
+              filePath: 'src/uses-main.ts',
+              relType: 'CALLS',
+              confidence: 0.9,
+            },
+          ]);
+        }
+        if (cypher.includes('(n)-[r:CodeRelation]->(callee)')) {
+          return Promise.resolve([
+            {
+              id: 'func:helper',
+              name: 'helper',
+              type: 'Function',
+              filePath: 'src/helper.ts',
+              relType: 'CALLS',
+              confidence: 0.9,
+            },
+          ]);
+        }
+        return Promise.resolve([]);
       }
       return Promise.resolve(
         cypher.includes('$symName')
@@ -2247,13 +2267,21 @@ describe('LocalBackend.callTool', () => {
     });
     (executeQuery as any).mockResolvedValue([]);
 
+    const depth1 = (result: any) => (result.byDepth?.[1] ?? result.byDepth?.['1'] ?? []).map((n: any) => n.name);
+
     const omitted = await backend.callTool('impact', { target: 'main' });
     expect(omitted.error).toBeUndefined();
     expect(omitted.direction).toBe('upstream');
+    // The omitted direction has to run the upstream walk, not merely report it:
+    // the caller is reached at depth 1, and the downstream neighbour is not.
+    expect(depth1(omitted)).toContain('caller');
+    expect(depth1(omitted)).not.toContain('helper');
 
-    // An explicit direction still wins, in both directions.
+    // An explicit direction still wins, in the other direction.
     const downstream = await backend.callTool('impact', { target: 'main', direction: 'downstream' });
     expect(downstream.direction).toBe('downstream');
+    expect(depth1(downstream)).toContain('helper');
+    expect(depth1(downstream)).not.toContain('caller');
   });
 
   it('impact byDepth items include a processes field (default empty when no processes)', async () => {
