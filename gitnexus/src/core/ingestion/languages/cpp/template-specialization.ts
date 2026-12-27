@@ -126,7 +126,7 @@ export function parseCppTypeTerm(
   if (trimmed.length === 0) return null;
   // Keep a nested sizeof(type) comparable with a written default without
   // guessing a target ABI or evaluating a scope-dependent expression.
-  if (knownParamNames === 'source' && trimmed.startsWith('sizeof')) {
+  if (trimmed.startsWith('sizeof')) {
     const type = /^sizeof\s*\(([^()]*)\)$/.exec(trimmed)?.[1].trim();
     if (type && CPP_FUNDAMENTAL_POINTEE.test(type)) {
       const words = type.replace(/\s+/g, ' ');
@@ -897,16 +897,17 @@ function collectSpecializations(
 ) {
   // Redeclarations with the same node id represent one specialization.
   const explicit = new Map<string, SymbolDefinition>();
-  const partialCandidates: ParsedPartialSpec[] = [];
+  const partialCandidates: SymbolDefinition[] = [];
   for (const def of candidates) {
-    const paramNames = def.typeParameters?.length
-      ? new Set(def.typeParameters.map((p) => p.name))
-      : undefined;
-    const patterns = patternsFor(def, paramNames);
-    if (patterns?.length !== parsedWanted.length) continue;
-    if (paramNames) {
-      partialCandidates.push({ def, patterns, paramNames });
-    } else if (patterns.every((term, index) => termsEqual(term, parsedWanted[index]))) {
+    if (def.typeParameters?.length) {
+      partialCandidates.push(def);
+      continue;
+    }
+    const patterns = patternsFor(def);
+    if (
+      patterns?.length === parsedWanted.length &&
+      patterns.every((term, index) => termsEqual(term, parsedWanted[index]))
+    ) {
       explicit.set(def.nodeId, def);
     }
   }
@@ -963,11 +964,16 @@ export function matchCppSpecializationTerms(
   // 2. Partial specializations: unify pattern against concrete `parsedWanted`.
   const matchingPartials: ParsedPartialSpec[] = [];
   const seenPartialIds = new Set<string>();
-  for (const spec of partialCandidates) {
-    if (seenPartialIds.has(spec.def.nodeId)) continue;
-    if (canUnifyTermSequence(spec.patterns, parsedWanted, spec.paramNames, false)) {
-      seenPartialIds.add(spec.def.nodeId);
-      matchingPartials.push(spec);
+  // Only bind partial patterns when there is no explicit match. An
+  // unsupported partial must not invalidate a higher-priority definition.
+  for (const def of partialCandidates) {
+    if (seenPartialIds.has(def.nodeId)) continue;
+    const paramNames = new Set(def.typeParameters?.map((p) => p.name));
+    const patterns = patternsFor(def, paramNames);
+    if (patterns?.length !== parsedWanted.length) continue;
+    if (canUnifyTermSequence(patterns, parsedWanted, paramNames, false)) {
+      seenPartialIds.add(def.nodeId);
+      matchingPartials.push({ def, patterns, paramNames });
     }
   }
 

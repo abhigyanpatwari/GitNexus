@@ -46,6 +46,12 @@
     "edges": 1
   },
   {
+    "project": "cpp-specialization-priority",
+    "families": ["read"],
+    "sites": 7,
+    "edges": 7
+  },
+  {
     "project": "cpp-template-arguments",
     "families": ["read"],
     "sites": 14,

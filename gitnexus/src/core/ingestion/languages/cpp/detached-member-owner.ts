@@ -313,22 +313,69 @@ function ownerSegment(text: string, parameters: ReadonlyMap<string, number>) {
   return key + text.slice(next);
 }
 
-/** Only template-ids need a key distinct from the ordinary qualified
- * owner. Read their original tokens before whitespace normalization. */
-export function cppClassOwnerKey(node: SyntaxNode, qualifiedName: string): string {
-  if (!qualifiedName.includes('<')) return qualifiedName;
-  const name = node.childForFieldName('name')?.text;
-  const segments = name
-    ? [...enclosingScopes(node, name), ...splitCppScopeText(name)]
-    : detachedSegments(node);
-  if (!segments) return qualifiedName;
+const OWNER_CONTAINERS = new Set([
+  ...CPP_TYPE_SPECIFIERS,
+  'field_declaration_list',
+  'field_declaration',
+]);
+
+// In a class body, an enclosing template head sits outside the field list.
+// Out of line, the heads are consecutive and the member's own head comes last.
+function ownerParameters(node: SyntaxNode, levels: number) {
+  const heads: SyntaxNode[] = [];
+  for (let p = node.parent; p; p = p.parent) {
+    if (p.type === 'template_declaration') heads.push(p);
+    else if (!OWNER_CONTAINERS.has(p.type)) break;
+  }
   const parameters = new Map<string, number>();
-  for (let parent = node.parent; parent?.type === 'template_declaration'; parent = parent.parent) {
-    const list = parent.childForFieldName('parameters');
+  for (const head of heads.reverse()) {
+    if (levels-- === 0) break;
+    const list = head.childForFieldName('parameters');
     if (!list) continue;
     for (const param of parseTypeParameterList(list.text) ?? []) {
       parameters.set(param.name, parameters.size);
     }
   }
-  return segments.map((part) => ownerSegment(withoutTypeComments(part), parameters)).join('.');
+  return parameters;
+}
+
+// For Box<T>::Inner the declaration is Box.Inner. For Box<T*>::Inner
+// prefer the partial specialization and never drop the trailing Inner.
+function indexedOwner(parts: readonly string[], owners?: ReadonlyMap<string, SyntaxNode>) {
+  const exact = parts.join('.');
+  if (!owners || owners.has(exact)) return exact;
+  let path = '';
+  for (const part of parts) {
+    const prefix = path ? path + '.' : '';
+    path = prefix + part;
+    if (part.includes('<') && !owners.has(path)) path = prefix + stripTemplateArguments(part);
+  }
+  return path;
+}
+
+/** Only template-ids need a key distinct from the ordinary qualified owner. */
+export function cppClassOwnerKey(
+  node: SyntaxNode,
+  qualifiedName: string,
+  owners?: ReadonlyMap<string, SyntaxNode>,
+): string {
+  const angle = qualifiedName.indexOf('<');
+  if (angle < 0) return qualifiedName;
+  // joinOwnerSegments preserves the final segment. Only recover the original
+  // qualification when an enclosing template-id may have been normalized.
+  if (node.type === 'function_definition' && !qualifiedName.includes('.', angle)) {
+    const key = ownerSegment(withoutTypeComments(qualifiedName), ownerParameters(node, 1));
+    return owners && !owners.has(key) ? stripTemplateArguments(key) : key;
+  }
+  const name = node.childForFieldName('name')?.text;
+  const segments = name
+    ? [...enclosingScopes(node, name), ...splitCppScopeText(name)]
+    : detachedSegments(node);
+  if (!segments) return qualifiedName;
+  const levels = name ? Infinity : segments.filter((part) => part.includes('<')).length;
+  const parameters = ownerParameters(node, levels);
+  return indexedOwner(
+    segments.map((part) => ownerSegment(withoutTypeComments(part), parameters)),
+    owners,
+  );
 }

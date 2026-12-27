@@ -119,6 +119,9 @@ function parseEntry(entry: string): TypeParameter | undefined {
   const matched = TRAILING_IDENTIFIER.exec(namePart);
   const name = matched?.[1];
   if (matched === undefined || matched === null || name === undefined) return undefined;
+  // A trailing path component names the type itself. Only a separate
+  // identifier following that path can introduce a parameter binding.
+  if (namePart.slice(0, matched.index).trimEnd().endsWith('::')) return undefined;
 
   // A LIFETIME (`'a`) is not a type parameter. Its name would otherwise be read
   // as the bare identifier after the sigil, putting `a` into the shadowing set

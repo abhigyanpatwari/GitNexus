@@ -220,16 +220,20 @@ function dependentBaseMatch(
   visible?: ReadonlySet<string>,
   importedAt?: (path: string) => string | null | undefined,
 ): ClassEntry | undefined {
-  const single = !qualifier && !(candidates instanceof Map) ? candidates : undefined;
+  // Check visibility before either the qualified search or the unqualified fast path.
+  const singleton = !(candidates instanceof Map);
+  if (singleton && visible && !visible.has(candidates.file)) return;
+  const single = !qualifier && singleton ? candidates : undefined;
   if (single && !importedAt) return single;
   const written = qualifier.replace(/^::/, '').replaceAll('::', '.');
+  const findImport = qualifier ? undefined : importedAt;
   // Try the complete path relative to each enclosing namespace. A
   // leading :: bypasses all of them, including namesakes in the class.
   let prefix = qualifier.startsWith('::') ? '' : owner;
   for (;;) {
     const path = relativePath(prefix, written);
     const exact = classAtPath(candidates, path, visible);
-    const imported = !qualifier ? importedAt?.(path) : undefined;
+    const imported = findImport?.(path);
     if (imported !== undefined)
       return importedClass(classAtPath(candidates, imported, visible), exact);
     if (exact !== undefined) return exact ?? undefined;
@@ -326,7 +330,9 @@ function resolveDependentBases(
   for (const [baseName, qualifiers] of recorded) {
     const candidates = classes.get(baseName);
     if (!candidates) continue;
-    if (candidates instanceof Map) visible ??= visibleAt();
+    // A unique workspace name still needs a declaration in this translation
+    // unit. Keep a local singleton off the include-closure path.
+    if (candidates instanceof Map || candidates.file !== owner.file) visible ??= visibleAt();
     for (const qualifier of qualifiers) {
       const match = dependentBaseMatch(
         candidates,

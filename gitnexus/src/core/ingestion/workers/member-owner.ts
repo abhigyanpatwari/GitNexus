@@ -64,10 +64,10 @@ function findClassNodeByOwnerName(
   provider?: LanguageProvider,
 ): SyntaxNode | null {
   const { byQualified } = classNodeIndex(node.tree.rootNode, provider);
-  const key = provider?.classOwnerKey?.(node, owner);
-  const exact = byQualified.get(key ?? owner);
+  const key = provider?.classOwnerKey?.(node, owner, byQualified);
+  if (key !== undefined) return byQualified.get(key) ?? null;
+  const exact = byQualified.get(owner);
   if (exact) return exact;
-  if (key !== undefined) return byQualified.get(stripTemplateArguments(key)) ?? null;
   const normalized = normalizeQualifiedName(owner);
   return byQualified.get(normalized) ?? byQualified.get(stripTemplateArguments(normalized)) ?? null;
 }

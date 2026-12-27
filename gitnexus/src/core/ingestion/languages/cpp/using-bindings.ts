@@ -588,8 +588,8 @@ export function populateCppIncludedUsingClaims(
   resolveInclude: ResolveInclude,
 ) {
   const { namedByFile, hasAliases } = namedUsingsByFile(parsedFiles);
-  // A collision between dependent bases also needs include visibility,
-  // even in a project with no using-declarations. Build the graph once,
+  // Cross-file dependent bases also need include visibility, even in
+  // a project with no using-declarations. Build the graph once,
   // on demand, and reuse the closure for the usual includes-first layout.
   let graph: ReturnType<typeof headerGraph> | undefined;
   const headers = () => (graph ??= headerGraph(parsedFiles, resolveInclude));

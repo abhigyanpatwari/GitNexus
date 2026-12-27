@@ -123,17 +123,20 @@ describe('C++ member-lookup capture side-channel', () => {
   );
 
   it.each([
-    ['local definition', 'namespace ns { template<class T> struct Base {}; }', '', 'D.cpp'],
-    ['direct include', '#include "A.hpp"', '', 'A.hpp'],
-    ['forwarding header', '#include "Fwd.hpp"', '', 'A.hpp'],
-    ['later include', '', '#include "A.hpp"', undefined],
-    ['ambiguous includes', '#include "A.hpp"\n#include "Other.hpp"', '', undefined],
-  ])('restricts a dependent base to visible declarations (%s)', (_, before, after, expected) => {
+    ['local definition', 'namespace ns { template<class T> struct Base {}; }', '', 'D.cpp', 3],
+    ['direct include', '#include "A.hpp"', '', 'A.hpp', 2],
+    ['forwarding header', '#include "Fwd.hpp"', '', 'A.hpp', 2],
+    ['later include', '', '#include "A.hpp"', undefined, 2],
+    ['ambiguous includes', '#include "A.hpp"\n#include "Other.hpp"', '', undefined, 2],
+    ['only declaration is visible', '#include "A.hpp"', '', 'A.hpp', 1],
+    ['only declaration is unrelated', '', '', undefined, 1],
+    ['only declaration is included later', '', '#include "A.hpp"', undefined, 1],
+  ] as const)('checks dependent base visibility (%s)', (_, before, after, expected, count) => {
     const base = 'namespace ns { template<class T> struct Base {}; }';
     const files = {
       'D.cpp': [before, 'template<class T> struct D : ns::Base<T> {};', after].join('\n'),
       'A.hpp': base,
-      'Other.hpp': base,
+      ...(count > 1 ? { 'Other.hpp': base } : {}),
       'Fwd.hpp': '#include "A.hpp"',
     };
     clearCppDependentBases();
@@ -152,7 +155,7 @@ describe('C++ member-lookup capture side-channel', () => {
       const owner = defs.find((def) => def.qualifiedName === 'D');
       if (!owner) throw new Error('Missing derived class');
       const bases = defs.filter((def) => def.qualifiedName === 'Base');
-      expect(bases.length).toBeGreaterThanOrEqual(2);
+      expect(bases).toHaveLength(count);
       expect(
         bases
           .filter((def) => !cppUnresolvedQualifiedBase(owner, 'Base', def.nodeId))

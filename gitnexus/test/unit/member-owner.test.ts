@@ -247,6 +247,33 @@ describe('findClassNodeByQualifiedName', () => {
     expect(ownerRow(source, cpp)).toBe(row);
   });
 
+  it.each([
+    ['template<class U> void Box<U*>::Inner::f() {}', 3],
+    ['template<class U> template<class V> void Box<U*>::g() {}', 2],
+    ['template<class U> template<class V> void Box<U*>::Inner::h() {}', 3],
+    ['template<class U> void Box<U>::Inner::f() {}', 1],
+    ['template<class U> void Box<U>::Missing::f() {}', undefined],
+  ] as const)('keeps the enclosing template owner of %s', (definition, row) => {
+    const source = [
+      'template<class T> struct Box {',
+      '  struct Inner { void f(); }; };',
+      'template<class T> struct Box<T*> {',
+      '  struct Inner { void f(); template<class V> void h(); };',
+      '  template<class V> void g(); };',
+      definition,
+    ].join('\n');
+    expect(ownerRow(source, cpp)).toBe(row);
+  });
+
+  it.each(["'.'", "' '", "'>'"])('keeps %s intact in an explicit owner', (literal) => {
+    const source = [
+      'template<char C> struct Token {};',
+      'template<> struct Token<' + literal + '> { void f(); };',
+      'void Token<' + literal + '>::f() {}',
+    ].join('\n');
+    expect(ownerRow(source, cpp)).toBe(1);
+  });
+
   it('otherwise follows the declarator scope', () => {
     const classes = 'struct Foo {};\n';
     expect(ownerRow(classes + 'void Foo::bar() {}')).toBe(0);

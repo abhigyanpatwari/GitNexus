@@ -495,6 +495,16 @@ describe('B2 — template type unifier & partial specialization ordering (#1896)
     expect(parseCppTypeTerm(spelling)).toEqual(term);
   });
 
+  it('keeps sizeof of a fundamental type symbolic in both source and specialization patterns', () => {
+    const term = parseCppTypeTerm('Tag<sizeof(int)>', 'source');
+    expect(term).not.toBeNull();
+    expect(parseCppTypeTerm('Tag<sizeof(int)>')).toEqual(term);
+    expect(parseCppTypeTerm('Tag<sizeof(signed)>', new Set(['T']))).toEqual(term);
+    expect(parseCppTypeTerm('Tag<sizeof(T)>', new Set(['T']))).toBeNull();
+    expect(parseCppTypeTerm('Tag<sizeof(unsignedint)>')).toBeNull();
+    expect(parseCppTypeTerm('Tag<4>')).not.toEqual(term);
+  });
+
   it('canonicalizes east-const and west-const pointees identically while keeping top-level pointer const distinct', () => {
     const west = parseCppTypeTerm('const int*');
     const east = parseCppTypeTerm('int const*');
