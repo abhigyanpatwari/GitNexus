@@ -128,7 +128,12 @@ interface CapturedTypeName extends CppTemplateFacts {
 const capturedByFile = new Map<string, CppMemberLookupSideChannel>();
 const classFriendPairs = new Set<string>();
 const memberFriendClasses = new Set<string>();
-const pendingClassFriends: { host: SymbolDefinition; spelling: string; member?: string }[] = [];
+type FriendFiles = Map<string, string | null>;
+type Includers = (file: string) => ReadonlySet<string>;
+const pendingClassFriends: (
+  | { host: SymbolDefinition; spelling: string; member?: string }
+  | { hosts: readonly SymbolDefinition[]; targets: FriendFiles }
+)[] = [];
 
 export function cppHasQualifiedFriends(): boolean {
   return pendingClassFriends.length > 0;
@@ -142,8 +147,14 @@ export function bindCppClassFriends(
     spelling: string,
     member?: string,
   ) => SymbolDefinition | undefined,
+  includedBy: Includers,
 ): void {
-  for (const { host, spelling, member } of pendingClassFriends) {
+  for (const pending of pendingClassFriends) {
+    if ('targets' in pending) {
+      bindIncludedFriends(pending.hosts, pending.targets, includedBy);
+      continue;
+    }
+    const { host, spelling, member } = pending;
     const friend = resolve(host, spelling, member);
     if (!friend) continue;
     const pair = `${host.nodeId}\0${friend.nodeId}`;
@@ -151,6 +162,25 @@ export function bindCppClassFriends(
     classFriendPairs.add(member ? pair + '\0' + member : pair);
   }
   pendingClassFriends.length = 0;
+}
+
+// Group each spelling once by translation unit. Two headers can be visible
+// together even if neither includes the other. Conflicts stay in that unit.
+function bindIncludedFriends(
+  hosts: readonly SymbolDefinition[],
+  targets: FriendFiles,
+  includedBy: Includers,
+) {
+  const units: FriendFiles = new Map();
+  for (const [file, id] of targets) {
+    for (const unit of includedBy(file)) units.set(unit, units.has(unit) ? null : id);
+  }
+  for (const host of hosts) {
+    for (const unit of includedBy(host.filePath)) {
+      const id = units.get(unit);
+      if (id) classFriendPairs.add(`${host.nodeId}\0${id}`);
+    }
+  }
 }
 
 export function cppHasMemberFriends(caller: string) {
@@ -1845,14 +1875,17 @@ function indexClassFriends(
   classes: Iterable<SymbolDefinition>,
 ): void {
   if (!hosts.size) return;
-  const targets = new Map<string, string | null>();
+  const targets = new Map<string, FriendFiles>();
   for (const def of classes) {
     const name = definitionQualifiedName(def);
-    if (hosts.has(name)) targets.set(name, targets.has(name) ? null : def.nodeId);
+    if (!hosts.has(name)) continue;
+    const files = targets.get(name) ?? new Map<string, string | null>();
+    files.set(def.filePath, files.has(def.filePath) ? null : def.nodeId);
+    targets.set(name, files);
   }
   for (const [name, owners] of hosts) {
-    const id = targets.get(name);
-    if (id) for (const host of owners) classFriendPairs.add(`${host.nodeId}\0${id}`);
+    const files = targets.get(name);
+    if (files) pendingClassFriends.push({ hosts: owners, targets: files });
   }
 }
 
@@ -1898,6 +1931,23 @@ function attachHierarchyAccess(
     else bucket.push(entry);
   }
 
+  // Resolve same-file declarations from the hierarchy's existing index.
+  // Only cross-file friends need to wait for include resolution.
+  function attachExactFriend(file: string, name: string, hosts: readonly SymbolDefinition[]) {
+    const local = defsByFileAndName
+      .get(`${file}\0${name}`)
+      ?.filter((def) => definitionQualifiedName(def) === name);
+    if (local?.length) {
+      if (local.length === 1) {
+        for (const host of hosts) classFriendPairs.add(`${host.nodeId}\0${local[0].nodeId}`);
+      }
+      return;
+    }
+    const bucket = exactHosts.get(name);
+    if (bucket) bucket.push(...hosts);
+    else exactHosts.set(name, [...hosts]);
+  }
+
   function attachClassFriends(file: string, friends: readonly CapturedClassFriend[]) {
     for (const friend of friends) {
       const hosts = matchingChildren(
@@ -1911,10 +1961,7 @@ function attachHierarchyAccess(
           pendingClassFriends.push({ host, spelling: friend.target, member: friend.member });
         continue;
       }
-      const name = friend.target.replaceAll('::', '.');
-      const bucket = exactHosts.get(name);
-      if (bucket) bucket.push(...hosts);
-      else exactHosts.set(name, [...hosts]);
+      attachExactFriend(file, friend.target.replaceAll('::', '.'), hosts);
     }
   }
 

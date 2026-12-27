@@ -36,7 +36,11 @@ import {
   recordCppAliasObject,
   type CppImplicitObject,
 } from './implicit-object.js';
-import { cppHeaderVisibleBefore, cppIncludeClosure } from './include-closure.js';
+import {
+  cppHeaderVisibleBefore,
+  cppIncludeClosure,
+  createIncludeClosure,
+} from './include-closure.js';
 import { isCppInlineNamespaceScope } from './inline-namespaces.js';
 import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
 import type { CppParameterKind } from './integer-literal.js';
@@ -472,9 +476,14 @@ export function populateCppTypeAliasScopes(
   }
   indexNamespaceDirectives(index);
   byPass.set(scopes, index);
-  bindCppClassFriends((host, spelling, member) =>
-    classFriendDefinition(host, spelling, index, member),
-  );
+  if (cppHasQualifiedFriends()) {
+    bindCppClassFriends(
+      (host, spelling, member) => classFriendDefinition(host, spelling, index, member),
+      createIncludeClosure(
+        (file) => index.includedAt.get(file)?.all.map((edge) => edge.file) ?? [],
+      ),
+    );
+  }
 }
 
 function before(at: Position | undefined, point: Position): boolean {
@@ -1459,9 +1468,12 @@ function instantiateAlias(
   const shape = shapes.get(object.id);
   const target = index.scopes.defs.get(shape?.name ?? object.id);
   if (!target || !isClassLike(target.type)) return;
-  if (shape?.args.length !== target.typeParameters?.length) {
-    if (!shape || shape.args.length !== cppTemplateFacts(target)?.parameterSlots?.length) return;
-  }
+  const arity = shape?.args.length;
+  if (
+    arity !== target.typeParameters?.length &&
+    (arity === undefined || arity !== cppTemplateFacts(target)?.parameterSlots?.length)
+  )
+    return;
   const applied = shape && { wanted: shape.args, shapes, argumentsOf };
   return { target, cv: object.cv, applied, indirection };
 }

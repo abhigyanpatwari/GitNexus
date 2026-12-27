@@ -180,7 +180,7 @@ describe('C++ member-lookup capture side-channel', () => {
         #endif
         };
       }
-      #undef FLAG
+      #undef FLAG // disabled
       class Next {
       #ifdef FLAG
         friend class Old;
@@ -193,6 +193,14 @@ describe('C++ member-lookup capture side-channel', () => {
         friend class Optional;
       #endif
       };
+      #define USE(x) 1
+      class Last {
+      #if USE
+        friend class Bare;
+      #elif defined(USE)
+        friend class Defined;
+      #endif
+      };
     `;
     const parsed = extractParsedFile(cppProvider, source, file);
     if (!parsed) throw new Error('missing conditional friends');
@@ -203,6 +211,7 @@ describe('C++ member-lookup capture side-channel', () => {
     expect(
       friends?.map(({ childQualifiedName, target }) => [childQualifiedName, target]).sort(),
     ).toEqual([
+      ['Last', 'Defined'],
       ['N.Host', 'N::Client'],
       ['N.Host.Inner', 'Peer'],
       ['Next', 'Current'],

@@ -1643,6 +1643,44 @@ describe('C++ type-alias qualified calls', () => {
     `,
   });
 
+  const separateFriends = useFixture('cpp-alias-independent-friends', {
+    'main.cpp': `
+      class Host { friend class Client; void run() {} };
+      using Alias = Host;
+      struct Client { void local(Alias h) { h.run(); } };
+      struct Other { void unrelated(Alias h) { h.run(); } };
+    `,
+    'other.cpp': 'struct Client { void other(); };',
+  });
+
+  const macroFriends = useFixture('cpp-inactive-friends', {
+    'main.cpp': `
+      #define FLAG(x) 1
+      class Host {
+      #if FLAG
+        friend class Bare;
+      #endif
+      #if defined(FLAG)
+        friend class Defined;
+      #endif
+        void run() {}
+      };
+      # undef FLAG // disabled
+      class Next {
+      #ifdef FLAG
+        friend class Stale;
+      #else
+        friend class Current;
+      #endif
+        void run() {}
+      };
+      struct Bare { void bare(Host h) { h.run(); } };
+      struct Defined { void present(Host h) { h.run(); } };
+      struct Stale { void stale(Next n) { n.run(); } };
+      struct Current { void current(Next n) { n.run(); } };
+    `,
+  });
+
   const impl = 'Method:main.cpp:Impl.run#0';
   const api = 'Method:main.cpp:api.Impl.run#0';
   const header = 'Method:api.h:api.Impl.run#0';
@@ -1666,6 +1704,12 @@ describe('C++ type-alias qualified calls', () => {
     ['disabled', guardedFriends, []],
     ['alternate', guardedFriends, []],
     ['nestedOnly', guardedFriends, []],
+    ['local', separateFriends, ['Method:main.cpp:Host.run#0']],
+    ['unrelated', separateFriends, []],
+    ['bare', macroFriends, []],
+    ['present', macroFriends, ['Method:main.cpp:Host.run#0']],
+    ['stale', macroFriends, []],
+    ['current', macroFriends, ['Method:main.cpp:Next.run#0']],
     ['viaUsing', simple, [impl]],
     ['viaTypedef', simple, [impl]],
     ['chain', simple, [impl]],

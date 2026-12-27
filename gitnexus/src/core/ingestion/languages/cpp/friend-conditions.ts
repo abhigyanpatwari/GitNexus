@@ -24,13 +24,18 @@ function active(branch: SyntaxNode, macros: Macros) {
   }
   if (test?.type !== 'identifier') return literal(test?.text);
   const macro = macros.get(test.text);
-  return macro === null ? false : literal(macro?.childForFieldName('value')?.text.trim());
+  // A function-like macro is defined, but a bare name does not invoke it.
+  if (macro === null || macro?.type === 'preproc_function_def') return false;
+  return literal(macro?.childForFieldName('value')?.text.split('//', 1)[0].trim());
 }
 
 function updateMacro(node: SyntaxNode, macros: Macros) {
   const undef = node.type === 'preproc_call';
-  if (undef && node.childForFieldName('directive')?.text !== '#undef') return;
-  const name = node.childForFieldName(undef ? 'argument' : 'name')?.text.trim();
+  if (undef && !/^#\s*undef$/.test(node.childForFieldName('directive')?.text ?? '')) return;
+  // The grammar keeps a trailing line comment inside a preproc_arg.
+  const name = undef
+    ? node.childForFieldName('argument')?.text.split('//', 1)[0].trim()
+    : node.childForFieldName('name')?.text;
   if (!name) return;
   if (node.parent?.type === 'translation_unit') macros.set(name, undef ? null : node);
   else macros.delete(name);

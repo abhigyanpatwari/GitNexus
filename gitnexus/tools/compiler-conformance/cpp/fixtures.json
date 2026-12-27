@@ -64,6 +64,12 @@
     "edges": 9
   },
   {
+    "project": "cpp-friend-units",
+    "families": ["read"],
+    "sites": 5,
+    "edges": 5
+  },
+  {
     "project": "cpp-template-arguments",
     "families": ["read"],
     "sites": 14,
