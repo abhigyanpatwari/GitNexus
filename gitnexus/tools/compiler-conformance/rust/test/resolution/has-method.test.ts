@@ -190,3 +190,29 @@ fn second() {
     );
   });
 });
+
+describe('Rust qualified trait receivers', () => {
+  const result = useFixture('rust-qualified-trait-owners', {
+    'src/lib.rs': `
+trait Run { fn run(&self); }
+struct T;
+mod other { pub struct T; pub struct Unique; }
+impl Run for other::T { fn run(&self) {} }
+impl Run for other::Unique { fn run(&self) {} }
+struct S; mod nested { pub struct S; }
+impl Run for nested::S { fn run(&self) {} }
+mod first { pub struct Item; }
+struct Item;
+impl Run for first::Item { fn run(&self) {} }
+`,
+  });
+
+  it('does not attach a qualified method to an unrelated short name', () => {
+    const { graph } = result();
+    const owners = Array.from(graph.iterRelationshipsByType('HAS_METHOD'))
+      .filter(({ sourceId }) => graph.getNode(sourceId)?.label === 'Struct')
+      .map(({ sourceId, targetId }) => [graph.getNode(sourceId)?.properties.startLine, targetId]);
+    // Only the unambiguous receiver can be linked, regardless of declaration order.
+    expect(owners).toEqual([[3, 'Function:src/lib.rs:other::Unique.run#0']]);
+  });
+});
