@@ -142,7 +142,9 @@ describe('Eloquent ORM dataflow', () => {
       await home.cleanup();
     });
 
-    async function queryQueriesEdgesFromDisk(repoPath: string): Promise<string[]> {
+    async function queryQueriesEdgesFromDisk(
+      repoPath: string,
+    ): Promise<Array<{ id: string; reason: string }>> {
       const { lbugPath } = getStoragePaths(repoPath);
       await adapter.initLbug(lbugPath, { skipFts: true });
       try {
@@ -153,8 +155,12 @@ describe('Eloquent ORM dataflow', () => {
            ORDER BY source, target, type`,
         );
         return rows.map((row: { source: string; target: string; reason?: string }) => {
-          const method = String(row.reason ?? '').replace(/^eloquent-/, '');
-          return generateId('QUERIES', `${row.source}->${row.target}:${method}`);
+          const reason = String(row.reason ?? '');
+          const method = reason.replace(/^eloquent-/, '');
+          return {
+            id: generateId('QUERIES', `${row.source}->${row.target}:${method}`),
+            reason,
+          };
         });
       } finally {
         await adapter.closeLbug();
@@ -167,10 +173,16 @@ describe('Eloquent ORM dataflow', () => {
         { skipAgentsMd: true, skipFts: true, registryName: 'eloquent-orm-persist' },
         { onProgress() {} },
       );
-      const diskIds = await queryQueriesEdgesFromDisk(repoDir);
-      expect(diskIds).toHaveLength(4);
+      const diskEdges = await queryQueriesEdgesFromDisk(repoDir);
+      expect(diskEdges).toHaveLength(4);
+      expect(diskEdges.map((e) => e.reason).sort()).toEqual([
+        'eloquent-create',
+        'eloquent-find',
+        'eloquent-table',
+        'eloquent-where',
+      ]);
       const warmPipeline = await runPipelineFromRepo(repoDir, () => {});
-      expect(queryEdgeIds(warmPipeline).sort()).toEqual(diskIds.sort());
+      expect(queryEdgeIds(warmPipeline).sort()).toEqual(diskEdges.map((e) => e.id).sort());
       expectControllerQueries(warmPipeline);
     }, 180000);
   });
