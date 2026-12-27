@@ -366,4 +366,17 @@ describe('PythonWorkspaceExtractor', () => {
   ])('%s', async (_name, manifest, text) => {
     expect(await contractsFor(manifest, text)).toEqual(['datalib::Record']);
   });
+
+  it.each([
+    [
+      'pyproject.toml',
+      '[project]\nname = "myapp"\ndependencies = [\n  "uvicorn[standard]>=0.30",\n  # "datalib>=1.0",\n]\n',
+    ],
+    [
+      'setup.py',
+      "from setuptools import setup\nsetup(\n    name='myapp',\n    install_requires=[\n        'uvicorn[standard]>=0.30',\n        # 'datalib>=1.0',\n    ],\n)\n",
+    ],
+  ])('ignores a commented-out dependency in %s', async (manifest, text) => {
+    expect(await contractsFor(manifest, text)).toEqual([]);
+  });
 });
