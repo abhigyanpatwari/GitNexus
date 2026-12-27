@@ -277,10 +277,8 @@ function templateArityOf(def: SymbolDefinition): AliasArity | undefined {
 
 function indexFileAliases(file: ParsedFile, index: AliasIndex): void {
   for (const scope of file.scopes) {
-    const namespaces = cppNamespaceAliasesAt(index.scopes, scope.id);
-    if (namespaces) {
-      for (const name of namespaces.keys())
-        index.namespaceAliasNames.add(name.slice(name.lastIndexOf('.') + 1));
+    for (const name of cppNamespaceAliasesAt(index.scopes, scope.id)?.keys() ?? []) {
+      index.namespaceAliasNames.add(name.slice(name.lastIndexOf('.') + 1));
     }
     for (const def of scope.ownedDefs) {
       if (!isAlias(def) || !def.qualifiedName) continue;
@@ -320,35 +318,42 @@ function openNamespace(scope: Scope, parentPath: string, index: AliasIndex): str
   return key(parentPath, name);
 }
 
+/** Named using-declarations introduce members here. Directives are
+ * followed only when this namespace has no visible member. */
+function indexNamespaceFunctions(
+  index: AliasIndex,
+  file: string,
+  name: string,
+  refs: readonly BindingRef[],
+  imported: boolean,
+): void {
+  for (const ref of refs) {
+    const { def } = ref;
+    if (def.type !== 'Function' || def.ownerId) continue;
+    if (imported ? cppDirectiveScope(ref) !== undefined : ref.origin !== 'local') continue;
+    addScope(index.namespaceFunctions, name, {
+      file,
+      at: imported ? ref.availableFrom : def.declarationRange,
+      def,
+    });
+  }
+}
+
 function indexNamespaceMembers(scope: Scope, path: string, index: AliasIndex): void {
-  const aliases = cppNamespaceAliasesAt(index.scopes, scope.id);
-  if (aliases) {
-    for (const [name, alias] of aliases) {
-      addScope(index.namespaces, key(path, name), {
-        file: scope.filePath,
-        at: alias.availableFrom,
-        target: alias.target,
-      });
-    }
+  for (const [name, alias] of cppNamespaceAliasesAt(index.scopes, scope.id) ?? []) {
+    addScope(index.namespaces, key(path, name), {
+      file: scope.filePath,
+      at: alias.availableFrom,
+      target: alias.target,
+    });
   }
   const imports = index.scopes.bindingAugmentations.get(scope.id);
+  const collectFunctions = index.namespaceAliasNames.size > 0 && scope.kind === 'Namespace';
   for (const bindings of [index.corrected.get(scope.id) ?? scope.bindings, imports]) {
     if (!bindings) continue;
     for (const [name, refs] of bindings) {
-      if (index.namespaceAliasNames.size && scope.kind === 'Namespace') {
-        for (const ref of refs) {
-          const { def } = ref;
-          if (def.type !== 'Function' || def.ownerId) continue;
-          // Named using-declarations introduce a member here. Directives
-          // are followed only if this namespace has no visible member.
-          if (bindings === imports ? cppDirectiveScope(ref) !== undefined : ref.origin !== 'local')
-            continue;
-          addScope(index.namespaceFunctions, key(path, name), {
-            file: scope.filePath,
-            at: bindings === imports ? ref.availableFrom : def.declarationRange,
-            def,
-          });
-        }
+      if (collectFunctions) {
+        indexNamespaceFunctions(index, scope.filePath, key(path, name), refs, bindings === imports);
       }
       if (refs.some(({ def }) => isAlias(def) || isClassLike(def.type))) {
         addScope(index.members, key(path, name), scope.id);

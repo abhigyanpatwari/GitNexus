@@ -295,23 +295,46 @@ function aliasDestination(
   const deferred = new Map<string, Set<string>>();
   const child = (path: string, part: string) => (path ? path + '.' + part : part);
   const opened = (name: string) => namespaces.get(name)?.some(({ scope }) => visible(scope));
+  // Inline namespaces contribute to the direct lookup set, even if an
+  // enclosing namespace already contains a matching declaration.
+  const inlineGroup = (path: string) => {
+    const direct = new Set([path]);
+    for (const scope of direct) {
+      for (const inline of inlinePaths.get(scope) ?? []) {
+        const isOpen = namespaces
+          .get(inline)
+          ?.some(({ scope }) => isCppInlineNamespaceScope(scope.id) && visible(scope));
+        if (isOpen) direct.add(inline);
+      }
+    }
+    return direct;
+  };
+  const nominate = (scope: string, path: string, unqualified: boolean, pending: Set<string>) => {
+    const unnamed = child(scope, CPP_UNNAMED_NAMESPACE);
+    if (opened(unnamed)) pending.add(unnamed);
+    for (const { target, block } of directives.get(scope) ?? []) {
+      if (block && (!unqualified || !activeBlock(block))) continue;
+      // A sibling nominated by a using-directive contributes only
+      // at the common ancestor during unqualified lookup.
+      const common = unqualified ? commonNamespace(path, target) : path;
+      if (common === path) {
+        pending.add(target);
+      } else {
+        const group = deferred.get(common) ?? new Set<string>();
+        group.add(target);
+        deferred.set(common, group);
+      }
+    }
+  };
   const lookup = (path: string, part: string, unqualified: boolean) => {
     const pending = new Set([path]);
-    if (unqualified) for (const target of deferred.get(path) ?? []) pending.add(target);
+    if (unqualified) deferred.get(path)?.forEach((target) => pending.add(target));
     let selected: string | undefined;
     for (const scope of pending) {
-      const direct = new Set([scope]);
+      const direct = inlineGroup(scope);
       let found = false;
-      for (const owner of direct) {
-        for (const inline of inlinePaths.get(owner) ?? []) {
-          if (
-            namespaces
-              .get(inline)
-              ?.some(({ scope }) => isCppInlineNamespaceScope(scope.id) && visible(scope))
-          )
-            direct.add(inline);
-        }
-        const name = child(owner, part);
+      for (const current of direct) {
+        const name = child(current, part);
         const target = alias(name) ?? name;
         if (!opened(target)) continue;
         if (selected !== undefined && selected !== target) return null;
@@ -319,22 +342,7 @@ function aliasDestination(
         found = true;
       }
       if (found && !unqualified) continue;
-      for (const owner of direct) {
-        const unnamed = child(owner, CPP_UNNAMED_NAMESPACE);
-        if (opened(unnamed)) pending.add(unnamed);
-        for (const { target, block } of directives.get(owner) ?? []) {
-          if (block && (!unqualified || !activeBlock(block))) continue;
-          // A sibling nominated by a using-directive contributes only
-          // at the common ancestor during unqualified lookup.
-          const common = unqualified ? commonNamespace(path, target) : path;
-          if (common === path) pending.add(target);
-          else {
-            const group = deferred.get(common) ?? new Set<string>();
-            group.add(target);
-            deferred.set(common, group);
-          }
-        }
-      }
+      direct.forEach((current) => nominate(current, path, unqualified, pending));
     }
     return selected;
   };
@@ -983,6 +991,14 @@ function aliasEvents(parsedFiles: readonly ParsedFile[], namespacePath: (scope: 
   return events;
 }
 
+function appendUsingDirectives(parsed: ParsedFile, items: AliasEvent[]) {
+  for (const declaration of usingDeclarations(parsed)) {
+    if (declaration.alias || declaration.name) continue;
+    const owner = owningScope(parsed, declaration.range);
+    if (owner) items.push({ declaration, owner, range: declaration.range });
+  }
+}
+
 /** Sort each file's aliases and literal includes once. A header's aliases
  * must be evaluated in the including translation unit, in textual order. */
 function orderedAliasDeclarations(
@@ -999,13 +1015,7 @@ function orderedAliasDeclarations(
   for (const parsed of parsedFiles) {
     const { filePath } = parsed;
     const items = events.get(filePath) ?? [];
-    if (hasAliases) {
-      for (const declaration of usingDeclarations(parsed)) {
-        if (declaration.alias || declaration.name) continue;
-        const owner = owningScope(parsed, declaration.range);
-        if (owner) items.push({ declaration, owner, range: declaration.range });
-      }
-    }
+    if (hasAliases) appendUsingDirectives(parsed, items);
     for (const named of namedByFile?.get(filePath) ?? []) {
       items.push({ ...named, range: named.declaration.range });
     }
@@ -1043,6 +1053,22 @@ function* includedAliasSites(
     const bound = bounds.get(scope.filePath);
     return bound ? compare(scope.range, bound) <= 0 : bounds.has(scope.filePath);
   };
+  const recordDirective = ({ owner, declaration }: AliasSite) => {
+    const local = owner.kind !== 'Namespace' && owner.kind !== 'Module';
+    const target = usingTarget(
+      local && indexes ? aliasContext(declaration, owner.id, indexes) : declaration,
+      owner,
+      lookup,
+      visible,
+      alias,
+      directives,
+    );
+    if (!target) return;
+    const path = lookup.namespacePath(owner);
+    const group = directives.get(path) ?? [];
+    group.push({ target, block: local ? owner : undefined });
+    directives.set(path, group);
+  };
   const stack: { file: string; at?: Range; next: number }[] = [{ file: root, next: 0 }];
   for (let frame = stack.at(-1); frame; frame = stack.at(-1)) {
     const event = events.get(frame.file)?.[frame.next++];
@@ -1054,21 +1080,7 @@ function* includedAliasSites(
         stack.push({ file: event.header, at: frame.at ?? event.range, next: 0 });
       }
     } else if (!event.name) {
-      const { owner, declaration } = event;
-      const local = owner.kind !== 'Namespace' && owner.kind !== 'Module';
-      const target = usingTarget(
-        local && indexes ? aliasContext(declaration, owner.id, indexes) : declaration,
-        owner,
-        lookup,
-        visible,
-        alias,
-        directives,
-      );
-      if (!target) continue;
-      const path = lookup.namespacePath(owner);
-      const group = directives.get(path) ?? [];
-      group.push({ target, block: local ? owner : undefined });
-      directives.set(path, group);
+      recordDirective(event);
     } else if (!frame.at || event.qualifiedName || event.declaration.name) {
       yield { site: event, at: frame.at, visible, directives };
     }

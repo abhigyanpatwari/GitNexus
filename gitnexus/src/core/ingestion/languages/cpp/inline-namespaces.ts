@@ -569,6 +569,24 @@ function qualifiedDeclarations(
   });
 }
 
+type QualifiedCallsite = Callsite &
+  Pick<OverloadNarrowingHookCtx, 'argumentTypeClasses'> &
+  Partial<Pick<ReferenceSite, 'rawQualifiedName' | 'atRange' | 'callForm'>>;
+
+/** Keep the whole written qualifier when the capture names this member.
+ * An explicit template argument list excludes non-template overloads. */
+function qualifiedCallSpelling(receiver: string, member: string, raw?: string) {
+  const written = raw ? splitCppQualifiedCallee(raw) : undefined;
+  if (!written) return { receiver, explicit: false };
+  const explicit =
+    written.member.startsWith(member) &&
+    written.member.slice(member.length).trimStart().startsWith('<');
+  return {
+    receiver: written.member === member || explicit ? written.receiver : receiver,
+    explicit,
+  };
+}
+
 /** Qualified calls rank viable overloads. Return-type lookup has no argument
  * evidence and can only use a single callable after merging redeclarations. */
 export function resolveCppQualifiedNamespaceMember(
@@ -576,30 +594,26 @@ export function resolveCppQualifiedNamespaceMember(
   memberName: string,
   parsedFiles: readonly ParsedFile[],
   scopes: ScopeResolutionIndexes,
-  callsite?: Callsite &
-    Pick<OverloadNarrowingHookCtx, 'argumentTypeClasses'> &
-    Partial<Pick<ReferenceSite, 'rawQualifiedName' | 'atRange' | 'callForm'>>,
+  callsite?: QualifiedCallsite,
   callerScope?: ScopeId,
   lookupAlias?: typeof cppNamespaceAliasCall,
 ): SymbolDefinition | 'ambiguous' | undefined {
-  const written = callsite?.rawQualifiedName
-    ? splitCppQualifiedCallee(callsite.rawQualifiedName)
-    : undefined;
-  const explicit =
-    written?.member.startsWith(memberName) &&
-    written.member.slice(memberName.length).trimStart().startsWith('<');
-  if (written && (written.member === memberName || explicit)) receiverName = written.receiver;
+  const { receiver, explicit } = qualifiedCallSpelling(
+    receiverName,
+    memberName,
+    callsite?.rawQualifiedName,
+  );
   // Object access and return-type inference share this hook, but only
   // a scope-qualified free call can use a namespace alias as its receiver.
   const alias =
     callerScope !== undefined && callsite?.callForm === 'free'
-      ? lookupAlias?.(receiverName, memberName, callerScope, scopes, callsite.atRange)
+      ? lookupAlias?.(receiver, memberName, callerScope, scopes, callsite.atRange)
       : undefined;
   if (alias === null) return 'ambiguous';
   const members =
     alias?.declarations ??
     qualifiedDeclarations(
-      receiverName,
+      receiver,
       memberName,
       qualifiedNsMemberIndex(parsedFiles),
       scopes,
@@ -622,12 +636,20 @@ export function resolveCppQualifiedNamespaceMember(
       ? visibleReturnDeclaration(declarations, allHits[0], callerScope, scopes)
       : 'ambiguous';
   }
+  return narrowQualifiedCall(allHits, callsite, alias !== undefined);
+}
+
+function narrowQualifiedCall(
+  allHits: SymbolDefinition[],
+  callsite: QualifiedCallsite,
+  viaAlias: boolean,
+): SymbolDefinition | 'ambiguous' | undefined {
   if (allHits.length === 1) {
     const [target] = allHits;
     if (cppArityCompatibility(target, callsite) === 'incompatible') return undefined;
     // A single visible overload can still reject the arguments of an
     // alias call. Keep the same conversion and constraint checks below.
-    if (!alias && !target.templateConstraints) return target;
+    if (!viaAlias && !target.templateConstraints) return target;
   }
 
   // A tie or an unresolved conversion must suppress the qualified fallback.
@@ -635,7 +657,7 @@ export function resolveCppQualifiedNamespaceMember(
   // original argument shape when choosing between visible alias targets
   // or checking a constrained call, as member lookup does.
   const hooks =
-    callsite.argumentTypeClasses && (alias || allHits.some((def) => def.templateConstraints))
+    callsite.argumentTypeClasses && (viaAlias || allHits.some((def) => def.templateConstraints))
       ? { ...CPP_NARROWING_HOOKS, argumentTypeClasses: callsite.argumentTypeClasses }
       : CPP_NARROWING_HOOKS;
   const narrowed = narrowOverloadCandidatesOrUnknown(

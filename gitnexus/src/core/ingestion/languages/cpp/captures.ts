@@ -401,7 +401,14 @@ function captureCppQualifiedName(
     }
   }
   const candidate = nodeMap['@declaration.qualified-candidate'];
-  if (!candidate) return true;
+  return !candidate || captureCppQualifiedDeclaration(candidate, nodeMap, grouped);
+}
+
+function captureCppQualifiedDeclaration(
+  candidate: SyntaxNode,
+  nodeMap: Record<string, SyntaxNode>,
+  grouped: Record<string, Capture>,
+): boolean {
   const owner = resolveCppDetachedOwnerName(candidate);
   if (!owner) return false;
   const qualified = findCppOutOfLineQualifiedDeclarator(candidate);
