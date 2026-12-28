@@ -657,7 +657,17 @@ export function applyPythonLexicalBindings(
    *  `def` is read from further out. A function fixes its local names when it
    *  is compiled: a name it binds anywhere is unbound at the `def` until bound
    *  (NameError), and the enclosing binding is never read. */
-  const namesTypingSelf = (from: Environment, written: string, at?: Range): boolean => {
+  const namesTypingSelf = (from: Environment, written: string, at?: Range): boolean =>
+    namesTypingMember(from, written, 'Self', at);
+  /** Is `written` (`cast`, `typing.cast`, or an alias of either) the member
+   *  `name` of typing or typing_extensions as seen from `from`? The same
+   *  import rule as `namesTypingSelf`. */
+  const namesTypingMember = (
+    from: Environment,
+    written: string,
+    name: string,
+    at?: Range,
+  ): boolean => {
     const [head = '', member] = pythonAnnotationNames(written);
     const visible = (claim: NameClaim) => at === undefined || availableAt(claim, at);
     for (let env: Environment | undefined = from; env; env = env.parent) {
@@ -674,8 +684,8 @@ export function applyPythonLexicalBindings(
           return (
             TYPING_MODULES.has(target ?? '') &&
             (member === undefined
-              ? kind !== 'namespace' && imported === 'Self'
-              : kind === 'namespace' && member === 'Self')
+              ? kind !== 'namespace' && imported === name
+              : kind === 'namespace' && member === name)
           );
         })
       );
@@ -786,6 +796,13 @@ export function applyPythonLexicalBindings(
   };
   const out = [...matches, ...patternFacts, ...deletionFacts]
     .filter((match) => {
+      // `r = cast(User, x)` types r only when `cast` is typing's; a project
+      // function of that name returns whatever it returns.
+      const castCallee = match['@_typing-cast'];
+      if (castCallee !== undefined) {
+        const site = byRange.get(key(castCallee.range));
+        if (!site || !namesTypingMember(environmentAt(site), castCallee.text, 'cast')) return false;
+      }
       // Any function may have rebound a `global`-written module variable, so
       // no single assignment proves its value type. Annotations still apply.
       const inferred = match['@type-binding.constructor'] ?? match['@type-binding.alias'];

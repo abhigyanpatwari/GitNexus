@@ -271,6 +271,32 @@ export const PYTHON_SCOPE_QUERY = `
       attribute: (identifier) @_values))
   (#eq? @_values "values")) @type-binding.alias
 
+;; typing.cast: \`r = cast(User, x)\` / \`r = typing.cast(User, x)\` gives r the
+;; first argument's type. lexical-bindings keeps the binding only when the
+;; callee is typing's (or typing_extensions') cast.
+(assignment
+  left: (identifier) @type-binding.name
+  right: (call
+    function: (identifier) @_typing-cast
+    arguments: (argument_list
+      .
+      [(identifier) (attribute)] @type-binding.type
+      .
+      (_)))
+  (#eq? @_typing-cast "cast")) @type-binding.constructor
+
+(assignment
+  left: (identifier) @type-binding.name
+  right: (call
+    function: (attribute
+      attribute: (identifier) @_cast-member) @_typing-cast
+    arguments: (argument_list
+      .
+      [(identifier) (attribute)] @type-binding.type
+      .
+      (_)))
+  (#eq? @_cast-member "cast")) @type-binding.constructor
+
 ;; Type bindings (variable annotations: \`u: User\` / \`u: User = x\`)
 (assignment
   left: (identifier) @type-binding.name
