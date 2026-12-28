@@ -20,7 +20,14 @@ import {
 import { decodeStringLiteral } from '../../utils/ecmascript-literals.js';
 import { recordParamGuards, type ParamAccessGuard } from './module-kind.js';
 import { reducesToContainedType } from './interpret.js';
-import { namedUnion } from './receiver-guards.js';
+import {
+  guardUseKey,
+  MAX_TESTS_PER_RECEIVER,
+  namedUnion,
+  positionOf,
+  type ReceiverGuards,
+} from './receiver-guards.js';
+import { emptyInvocation } from './iteration.js';
 import {
   NUMBER_PARAMETER,
   TUPLE_BINDING_PREFIX,
@@ -736,9 +743,27 @@ export function synthesizeTsDestructuredParamBindings(root: SyntaxNode, out: Cap
   }
 }
 
-function emitJsDefault(param: SyntaxNode, emit: EmitParamField): void {
-  const pattern = objectPattern(param);
-  if (!pattern) return;
+function emitJsDefault(param: SyntaxNode, emit: EmitParamField, out: CaptureMatch[]): void {
+  const pattern = parameterPattern(param);
+  if (pattern.type === 'identifier' && param.type === 'assignment_pattern') {
+    const value = unwrapLiteral(param.childForFieldName('right'));
+    const constructor = newExprConstructorName(value);
+    if (constructor)
+      emitDirectParamBinding(
+        canonicalTypeScriptName(pattern.text),
+        constructor,
+        pattern,
+        out,
+        true,
+      );
+    else if (value?.type === 'call_expression') {
+      const callee = value.childForFieldName('function');
+      if (callee?.type === 'identifier')
+        emitArrayBinding(pattern, canonicalTypeScriptName(callee.text), '@type-binding.alias', out);
+    }
+    return;
+  }
+  if (pattern.type !== 'object_pattern') return;
   for (const field of collectObjectPatternFields(pattern)) {
     const inferred = inferredFieldType(field, param.childForFieldName('right'));
     if (inferred) emit(field, inferred);
@@ -749,10 +774,11 @@ export function synthesizeJsDestructuredParamDefaults(
   root: SyntaxNode,
   documented: ReadonlySet<number>,
   emit: EmitParamField,
+  out: CaptureMatch[],
 ): void {
   for (const params of root.descendantsOfType('formal_parameters')) {
     for (const param of params.namedChildren) {
-      if (param && !documented.has(param.id)) emitJsDefault(param, emit);
+      if (param && !documented.has(param.id)) emitJsDefault(param, emit, out);
     }
   }
 }
@@ -768,6 +794,7 @@ export function recordParamAccessGuards(
       (match) =>
         match['@scope.lexical-names'] ||
         match['@type-binding.map-tuple-entry'] ||
+        match['@call-result-assignment.element']?.text.startsWith('index') ||
         match['@type-binding.type']?.text.startsWith(TUPLE_BINDING_PREFIX),
     )
   )
@@ -782,10 +809,27 @@ export function recordParamAccessGuards(
     recordParamGuards(filePath, safe, defaults);
 }
 
+// A bracketed literal and a dotted name refer to the same member.
+// A dynamic key, including a variable spelled like the member, does not prove it.
+function sameLiteralMember(access: SyntaxNode | null, indexed: SyntaxNode) {
+  if (access?.type !== 'member_expression' || indexed.type !== 'subscript_expression') return false;
+  const object = access.childForFieldName('object');
+  const property = access.childForFieldName('property');
+  return (
+    object?.type === 'identifier' &&
+    property?.type === 'property_identifier' &&
+    sameGuardValue(indexed.childForFieldName('object'), object) &&
+    literalMethodName(indexed.childForFieldName('index')) === canonicalTypeScriptName(property.text)
+  );
+}
+
 /** Only a stable identifier path can match a separate test. In particular,
  * two calls with the same source text need not return the same object. */
 function sameGuardValue(test: SyntaxNode | null, value: SyntaxNode): boolean {
-  if (test?.type !== value.type) return false;
+  if (test?.type !== value.type)
+    return test?.type === 'subscript_expression'
+      ? sameLiteralMember(value, test)
+      : sameLiteralMember(test, value);
   if (value.type === 'identifier') return test.text === value.text;
   if (value.type === 'subscript_expression') {
     const object = value.childForFieldName('object');
@@ -801,27 +845,36 @@ function sameGuardValue(test: SyntaxNode | null, value: SyntaxNode): boolean {
   return name !== undefined && qualifiedHeritageName(test) === name;
 }
 
+function typeOfGuard(
+  value: SyntaxNode,
+  other: SyntaxNode,
+  local: SyntaxNode,
+  equal: boolean,
+): ParamAccessGuard | undefined {
+  if (
+    other.type !== 'string' ||
+    !sameGuardValue(unwrapLiteral(value.childForFieldName('argument')), local)
+  )
+    return;
+  const kind = decodeStringLiteral(other.text);
+  // A positive typeof test narrows the member being called. Its
+  // complement does not prove an arbitrary indexed read is missing.
+  if (equal) return (kind === 'function' && local.type === 'member_expression') || undefined;
+  if (kind === 'undefined') return 'undefined';
+}
+
 /** A comparison must test this exact path. A local named undefined is an ordinary value. */
 function nullishOperand(
   value: SyntaxNode | null,
   other: SyntaxNode | null,
   local: SyntaxNode,
   strict: boolean,
+  equal = false,
 ): ParamAccessGuard | undefined {
   if (!other) return;
-  if (
-    value?.type === 'unary_expression' &&
-    value.childForFieldName('operator')?.type === 'typeof'
-  ) {
-    if (
-      other.type === 'string' &&
-      decodeStringLiteral(other.text) === 'undefined' &&
-      sameGuardValue(unwrapLiteral(value.childForFieldName('argument')), local)
-    )
-      return 'undefined';
-    return;
-  }
-  if (!sameGuardValue(value, local)) return;
+  if (value?.type === 'unary_expression' && value.childForFieldName('operator')?.type === 'typeof')
+    return typeOfGuard(value, other, local, equal);
+  if (equal || !sameGuardValue(value, local)) return;
   if (other.type === 'null') return strict ? 'null' : true;
   // Evaluating an arbitrary void expression can overwrite the tested property.
   if (
@@ -834,12 +887,97 @@ function nullishOperand(
 
 /** A direct nullish write clears the same literal slot before the next statement. */
 export function clearsIndexedRead(previous: SyntaxNode | null | undefined, local: SyntaxNode) {
-  if (previous?.type !== 'expression_statement') return false;
-  const assignment = unwrapLiteral(previous.firstNamedChild);
-  if (assignment?.type !== 'assignment_expression') return false;
+  return !!nullishWrite(previous, local, true);
+}
+
+export function recordClearedField(
+  previous: SyntaxNode,
+  receiver: SyntaxNode,
+  callee: SyntaxNode,
+  guards: ReceiverGuards,
+) {
+  const written = nullishWrite(previous, receiver, false);
+  if (!written) return;
+  const key = guardUseKey(callee);
+  if (!key) return;
+  guards.instanceAccess ??= {};
+  guards.instanceAccess[key] = written;
+}
+
+/** A single expression in an anonymous synchronous function has no local declarations. */
+export function singleWriterExpression(fn: SyntaxNode, concise = false) {
+  if (fn.childForFieldName('name') || fn.children.some((part) => part.type === 'async')) return;
+  const body = fn.childForFieldName('body');
+  if (body?.type !== 'statement_block') return concise ? body : undefined;
+  const statements = body.namedChildren.filter((part) => !part.isExtra);
+  if (statements.length === 1 && statements[0].type === 'expression_statement')
+    return statements[0].firstNamedChild;
+}
+
+function writtenProperty(node: SyntaxNode) {
+  if (node.type === 'assignment_expression') return unwrapLiteral(node.childForFieldName('left'));
+  if (node.type === 'unary_expression' && node.childForFieldName('operator')?.type === 'delete') {
+    const field = node.childForFieldName('argument');
+    if (field?.type === 'member_expression') return field;
+  }
+}
+
+/** A parameterless inline call cannot shadow the receiver except for arguments. */
+export function immediatePropertyWrite(call: SyntaxNode) {
+  for (let depth = 0; depth < MAX_TESTS_PER_RECEIVER; depth++) {
+    const fn = unwrapLiteral(emptyInvocation(call) ?? null);
+    if (fn?.type !== 'arrow_function' && fn?.type !== 'function_expression') return;
+    if (fn.childForFieldName('parameters')?.namedChildCount !== 0) return;
+    const node = unwrapLiteral(singleWriterExpression(fn, true) ?? null);
+    if (!node) return;
+    if (node.type === 'call_expression') {
+      call = node;
+      continue;
+    }
+    const target = writtenProperty(node);
+    const owner = target?.childForFieldName('object');
+    if (
+      target &&
+      owner?.type === 'identifier' &&
+      canonicalTypeScriptName(owner.text) !== 'arguments'
+    )
+      return { node, target };
+    return;
+  }
+}
+
+/** The lexical pass has already selected the same field on this write. */
+export function clearedPropertyValue(write: SyntaxNode) {
+  const target = writtenProperty(write);
+  if (target) return nullishWrite(write.parent, target, false);
+}
+
+function nullishWrite(
+  previous: SyntaxNode | null | undefined,
+  local: SyntaxNode,
+  computedDelete: boolean,
+): 'null' | 'undefined' | undefined {
+  if (previous?.type !== 'expression_statement') return;
+  const expression = unwrapLiteral(previous.firstNamedChild);
+  const assignment =
+    !computedDelete && expression?.type === 'call_expression'
+      ? immediatePropertyWrite(expression)?.node
+      : expression;
+  if (
+    assignment?.type === 'unary_expression' &&
+    assignment.childForFieldName('operator')?.type === 'delete'
+  ) {
+    const target = assignment.childForFieldName('argument');
+    // A computed or parenthesized delete does not narrow a declared property.
+    if (!computedDelete && target?.type !== 'member_expression') return;
+    if (sameGuardValue(unwrapLiteral(target), local)) return 'undefined';
+    return;
+  }
+  if (assignment?.type !== 'assignment_expression') return;
   const target = unwrapLiteral(assignment.childForFieldName('left'));
   const value = unwrapLiteral(assignment.childForFieldName('right'));
-  return !!nullishOperand(target, value, local, false);
+  const written = nullishOperand(target, value, local, true);
+  if (written !== true) return written;
 }
 
 function comparedWithNull(
@@ -849,11 +987,54 @@ function comparedWithNull(
 ): ParamAccessGuard | undefined {
   if (test.type !== 'binary_expression') return;
   const operator = test.childForFieldName('operator')?.type;
-  const strict = operator === (branch ? '!==' : '===');
-  if (!strict && operator !== (branch ? '!=' : '==')) return;
+  if (operator !== '===' && operator !== '!==' && operator !== '==' && operator !== '!=') return;
+  const strict = operator.length === 3;
+  const equal = (operator[0] === '=') === branch;
   const left = unwrapLiteral(test.childForFieldName('left'));
   const right = unwrapLiteral(test.childForFieldName('right'));
-  return nullishOperand(left, right, local, strict) ?? nullishOperand(right, left, local, strict);
+  return (
+    nullishOperand(left, right, local, strict, equal) ??
+    nullishOperand(right, left, local, strict, equal)
+  );
+}
+
+// These tests can follow a presence check without writing the local.
+// Do not carry the check across arbitrary calls or assignment expressions.
+function directReceiverTest(test: SyntaxNode | null, local: SyntaxNode) {
+  test = unwrapLiteral(test);
+  while (test?.type === 'unary_expression' && test.firstChild?.type === '!')
+    test = unwrapLiteral(test.childForFieldName('argument'));
+  if (test?.type === 'binary_expression')
+    return (
+      test.childForFieldName('operator')?.type === 'instanceof' &&
+      test.childForFieldName('right')?.type === 'identifier' &&
+      sameGuardValue(unwrapLiteral(test.childForFieldName('left')), local)
+    );
+  if (test?.type !== 'call_expression' || test.childForFieldName('function')?.type !== 'identifier')
+    return false;
+  const args = test.childForFieldName('arguments');
+  return args?.namedChildCount === 1 && sameGuardValue(unwrapLiteral(args.firstNamedChild), local);
+}
+
+// Evaluate the presence part in either order, including !x || predicate(x).
+function guardedIdentifier(
+  first: SyntaxNode | null,
+  second: SyntaxNode | null,
+  local: SyntaxNode,
+  branch: boolean,
+) {
+  if (local.type !== 'identifier' || !first || !second) return;
+  const last = comparedWithNull(second, local, branch);
+  if (last) return last;
+  if (branch && sameGuardValue(second, local)) return true;
+  if (!directReceiverTest(second, local)) return;
+  while (first?.type === 'unary_expression' && first.firstChild?.type === '!') {
+    first = unwrapLiteral(first.childForFieldName('argument'));
+    branch = !branch;
+  }
+  if (!first) return;
+  if (branch && sameGuardValue(first, local)) return true;
+  return comparedWithNull(first, local, branch);
 }
 
 /** Match only a direct test, or two tests of the same read without an intervening write. */
@@ -879,10 +1060,12 @@ export function nullishGuard(
   const a = first && comparedWithNull(first, local, branch);
   const b = second && comparedWithNull(second, local, branch);
   if (a && b) return a === b ? a : true;
+  return guardedIdentifier(first, second, local, branch);
 }
 
-function guardClause(statement: SyntaxNode, local: SyntaxNode): ParamAccessGuard | undefined {
-  const guard = statement.previousNamedSibling;
+export type PreviousStatement = (statement: SyntaxNode) => SyntaxNode | null | undefined;
+
+function guardClause(guard: SyntaxNode | null | undefined) {
   if (guard?.type !== 'if_statement') return;
   const alternate = guard.childForFieldName('alternative');
   let consequence = guard.childForFieldName('consequence');
@@ -893,53 +1076,143 @@ function guardClause(statement: SyntaxNode, local: SyntaxNode): ParamAccessGuard
   if (consequence?.type === 'statement_block' && consequence.namedChildCount === 1)
     consequence = consequence.firstNamedChild;
   if (consequence?.type !== 'return_statement' && consequence?.type !== 'throw_statement') return;
-  return nullishGuard(guard.childForFieldName('condition'), local, !!alternate);
+  return { condition: guard.childForFieldName('condition'), positive: !!alternate };
 }
 
-function statementGuard(statement: SyntaxNode, object: SyntaxNode) {
+function statementGuard(statement: SyntaxNode, previous?: PreviousStatement) {
   const block = statement.parent;
   const branch =
-    block?.type === 'statement_block' && block.namedChildCount === 1 ? block : statement;
+    block?.type === 'statement_block' && block.firstNamedChild?.id === statement.id
+      ? block
+      : statement;
   const parent = branch.parent;
   const guard = parent?.type === 'else_clause' ? parent.parent : parent;
   if (guard?.type === 'if_statement') {
     if (guard.childForFieldName('consequence')?.id === branch.id)
-      return nullishGuard(guard.childForFieldName('condition'), object, true);
+      return { condition: guard.childForFieldName('condition'), positive: true };
     if (parent?.type === 'else_clause')
-      return nullishGuard(guard.childForFieldName('condition'), object, false);
+      return { condition: guard.childForFieldName('condition'), positive: false };
   }
   // An intervening assignment invalidates a preceding fact. Only an immediately preceding exit proves this access.
-  return guardClause(statement, object);
+  return guardClause(previous ? previous(statement) : statement.previousNamedSibling);
 }
 
-export function guardedAccess(access: SyntaxNode): ParamAccessGuard | undefined {
-  const object = access.childForFieldName('object');
-  if (object?.type === 'non_null_expression' || access.childForFieldName('optional_chain'))
-    return true;
-  if (object?.type !== 'identifier' && object?.type !== 'member_expression') return;
-  const expression = outerParenthesizedExpression(
-    access.parent?.type === 'call_expression' ? access.parent : access,
+function testedMember(test: SyntaxNode | null, object: SyntaxNode, positive: boolean) {
+  test = unwrapLiteral(test);
+  while (test?.type === 'unary_expression' && test.firstChild?.type === '!') {
+    test = unwrapLiteral(test.childForFieldName('argument'));
+    positive = !positive;
+  }
+  return (
+    positive &&
+    test?.type === 'binary_expression' &&
+    test.childForFieldName('operator')?.type === 'instanceof' &&
+    sameGuardValue(unwrapLiteral(test.childForFieldName('left')), object)
   );
+}
+
+function invokedAccess(access: SyntaxNode) {
+  let callee = outerParenthesizedExpression(access);
+  if (callee.parent?.type === 'non_null_expression')
+    callee = outerParenthesizedExpression(callee.parent);
+  const call = callee.parent;
+  return call?.type === 'call_expression' ? outerParenthesizedExpression(call) : callee;
+}
+
+function priorReceiverCheck(
+  test: SyntaxNode | null,
+  object: SyntaxNode,
+  previous?: PreviousStatement,
+) {
+  const statement = test?.parent;
+  if (
+    object.type !== 'identifier' ||
+    statement?.type !== 'if_statement' ||
+    !directReceiverTest(test, object)
+  )
+    return;
+  const earlier = statementGuard(statement, previous);
+  if (earlier) return nullishGuard(earlier.condition, object, earlier.positive);
+}
+
+export function guardedAccess(
+  access: SyntaxNode,
+  previous?: PreviousStatement,
+  facts?: ReceiverGuards,
+): ParamAccessGuard | undefined {
+  const written = access.childForFieldName('object');
+  const asserted = written?.type === 'non_null_expression';
+  const optional = asserted || !!access.childForFieldName('optional_chain');
+  const object = unwrapLiteral(asserted ? written.firstNamedChild : written);
+  const member = object?.type === 'member_expression' || object?.type === 'subscript_expression';
+  if (optional && (!member || !facts)) return true;
+  if (!member && object?.type !== 'identifier') return;
+  const expression = invokedAccess(access);
+  const guard = expressionGuard(expression, previous);
+  if (facts && member && guard && testedMember(guard.condition, object, guard.positive)) {
+    const property = access.childForFieldName('property') ?? access.childForFieldName('index');
+    if (property) {
+      facts.instanceAccess ??= {};
+      facts.instanceAccess[positionOf(property)] = true;
+    }
+    return true;
+  }
+  if (optional) return true;
+  if (guard && object.type !== 'subscript_expression')
+    return (
+      nullishGuard(guard.condition, object, guard.positive) ??
+      priorReceiverCheck(guard.condition, object, previous)
+    );
+}
+
+// The first initializer, a return operand or an expression statement can
+// read a property immediately after a guard or write. A later initializer
+// may have already run user code and invalidated the earlier value.
+export function leadingStatement(expression: SyntaxNode, parent = expression.parent) {
+  if (parent?.type === 'return_statement' || parent?.type === 'expression_statement') return parent;
+  if (
+    parent?.type !== 'variable_declarator' ||
+    parent.childForFieldName('value')?.id !== expression.id
+  )
+    return;
+  const statement = parent.parent;
+  if (
+    (statement?.type === 'lexical_declaration' || statement?.type === 'variable_declaration') &&
+    statement.firstNamedChild?.id === parent.id
+  )
+    return statement;
+}
+
+function expressionGuard(expression: SyntaxNode, previous?: PreviousStatement) {
   const parent = expression.parent;
   if (
     parent?.type === 'binary_expression' &&
     parent.childForFieldName('right')?.id === expression.id
   ) {
     const operator = parent.childForFieldName('operator')?.type;
-    if (operator === '&&' || operator === '||')
-      return nullishGuard(parent.childForFieldName('left'), object, operator === '&&');
+    if (operator === '&&' || operator === '||' || operator === '??')
+      return { condition: parent.childForFieldName('left'), positive: operator === '&&' };
   }
   if (
     parent?.type === 'ternary_expression' &&
     parent.childForFieldName('condition')?.id !== expression.id
   )
-    return nullishGuard(
-      parent.childForFieldName('condition'),
-      object,
-      parent.childForFieldName('consequence')?.id === expression.id,
-    );
-  if (parent?.type === 'return_statement' || parent?.type === 'expression_statement')
-    return statementGuard(parent, object);
+    return {
+      condition: parent.childForFieldName('condition'),
+      positive: parent.childForFieldName('consequence')?.id === expression.id,
+    };
+  const statement = leadingStatement(expression, parent);
+  if (statement) return statementGuard(statement, previous);
+}
+
+export function guardedExpression(
+  expression: SyntaxNode,
+  object: SyntaxNode,
+  previous?: PreviousStatement,
+  inverse = false,
+) {
+  const guard = expressionGuard(expression, previous);
+  if (guard) return nullishGuard(guard.condition, object, guard.positive !== inverse);
 }
 
 /** Distances from the leaf keep defaults aligned when an inline member starts a shorter carrier path. */

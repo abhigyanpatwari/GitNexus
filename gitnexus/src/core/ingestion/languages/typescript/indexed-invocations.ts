@@ -7,13 +7,15 @@ import { supportsNamedTypeOperands } from '../../heritage-substitutions.js';
 import { opaqueSpans, withoutTypeComments } from '../../utils/type-parameters.js';
 import { computeTsArityMetadata } from './arity-metadata.js';
 import {
+  assignedCallableType,
   callableFieldSignature,
+  nullableCallable,
   closureFieldInitializer,
   enclosingCallableField,
 } from './callable-fields.js';
 import { canonicalTypeScriptName, primitiveInitializerType, unwrappedType } from './identifiers.js';
-import { returnAfterConst } from './default-factory.js';
-import { declarationScope } from './module-kind.js';
+import { returnAfterConst, singleReturnExpression } from './default-factory.js';
+import { declarationScope, type ParamAccessGuard } from './module-kind.js';
 
 // Strings denote non-callable values. A field can also contribute
 // its primitive kind to a guarded argument's structural comparison.
@@ -26,6 +28,8 @@ type Shape =
   | 'boolean'
   | 'bigint'
   | { min: number; max: number };
+type InvocationGuard = ParamAccessGuard | 'broken' | 'unavailable';
+
 export interface IndexedInvocations {
   calls: Record<string, number>;
   /** Source and use of a constructor returned by another construction. */
@@ -35,6 +39,9 @@ export interface IndexedInvocations {
   /** Exact call below the trailing subscripts in e.g. xs[i].make(1)[j].save(). */
   producers?: Record<string, string>;
   members: Record<string, Shape>;
+  /** Nullish alternatives of a callable member, and exclusions proved at each call. */
+  nullableMembers?: Record<string, ParamAccessGuard>;
+  callGuards?: Record<string, InvocationGuard>;
   /** Required class methods with a written union or rest parameter. */
   unionMethods?: Record<string, true>;
   /** Explicit receivers constrain compatibility without consuming an argument. */
@@ -53,23 +60,21 @@ const primitiveTypes = new Set([
   'undefined',
   'void',
 ]);
-const primitiveInitializers = new Set([
-  'number',
-  'string',
-  'template_string',
-  'true',
-  'false',
-  'null',
-]);
 const functionNodes = new Set(['function_type', 'arrow_function', 'function_expression']);
 
 function maximumParameters(fn: SyntaxNode): number | undefined {
   const params = fn.childForFieldName('parameters');
   if (!params) return fn.childForFieldName('parameter') ? 1 : undefined;
-  if (params.descendantsOfType('rest_pattern').length) return;
-  return params.namedChildren.filter(
-    (child) => !child.isExtra && child.childForFieldName('pattern')?.type !== 'this',
-  ).length;
+  // A rest binding inside a destructured parameter or a callback type
+  // does not make the enclosing call variadic.
+  let count = 0;
+  for (const parameter of params.namedChildren) {
+    if (parameter.isExtra) continue;
+    const pattern = parameter.childForFieldName('pattern') ?? parameter;
+    if (pattern.type === 'rest_pattern') return;
+    if (pattern.type !== 'this') count++;
+  }
+  return count;
 }
 
 // Type-parameter defaults replace each comment with one space. Move both
@@ -156,15 +161,11 @@ function recordHeritageOperands(owner: SyntaxNode, facts: IndexedInvocations) {
  * function's signature, when it is written or returned directly. */
 function getterShape(member: SyntaxNode): Shape | undefined {
   const annotation = member.childForFieldName('return_type')?.lastNamedChild;
-  const statements = member.childForFieldName('body')?.namedChildren.filter((n) => !n.isExtra);
-  const only = statements?.length === 1 ? statements[0] : undefined;
-  const value = only?.type === 'return_statement' ? only.firstNamedChild : undefined;
-  const result = annotation ?? value;
+  const result = annotation ?? singleReturnExpression(member);
   if (!result) return;
   if (!annotation && (result.type === 'object' || result.type === 'array')) return 'object';
-  if (annotation ? primitiveTypes.has(result.text) : primitiveInitializers.has(result.type))
-    return 'primitive';
-  if (!functionNodes.has(result.type)) return;
+  if (!functionNodes.has(result.type))
+    return annotation ? annotatedFieldShape(result) : initializedFieldShape(result);
   const max = maximumParameters(result);
   if (max === undefined) return;
   const min = result.childForFieldName('parameter')
@@ -175,7 +176,11 @@ function getterShape(member: SyntaxNode): Shape | undefined {
 
 function invocationShape(member: SyntaxNode): Shape | undefined {
   const body = member.parent?.type;
-  if (body === 'interface_body' && member.type === 'property_signature') {
+  if (
+    member.type === 'property_signature' &&
+    (body === 'interface_body' ||
+      (body === 'object_type' && member.parent?.parent?.type === 'type_alias_declaration'))
+  ) {
     const type = unwrappedType(member.childForFieldName('type')?.lastNamedChild);
     // Both typed grammars parse bigint as a type identifier. Only primitive spellings qualify.
     if (type?.type === 'predefined_type' || type?.type === 'type_identifier')
@@ -198,6 +203,10 @@ function annotatedFieldShape(annotation: SyntaxNode): Shape | undefined {
   if (annotation.type === 'function_type') return maximumParameters(annotation);
 }
 
+function initializedFieldShape(value: SyntaxNode | null) {
+  return value?.type === 'null' ? 'primitive' : primitiveInitializerType(value);
+}
+
 function fieldInvocationShape(member: SyntaxNode): Shape | undefined {
   const initializer = closureFieldInitializer(member);
   if (initializer) {
@@ -206,28 +215,30 @@ function fieldInvocationShape(member: SyntaxNode): Shape | undefined {
   }
   const annotation = member.childForFieldName('type')?.lastNamedChild;
   if (annotation) return annotatedFieldShape(annotation);
-  const value = member.childForFieldName('value');
-  if (!value) return;
-  const kind = primitiveInitializerType(value);
-  if (kind) return kind;
-  if (primitiveInitializers.has(value.type)) return 'primitive';
+  return initializedFieldShape(member.childForFieldName('value'));
 }
 
-function hasUnionParameter(member: SyntaxNode): boolean {
-  const params = member.childForFieldName('parameters');
-  if (!params?.text.includes('|')) return false;
+function hasUnionParameter(params: SyntaxNode): boolean {
+  if (!params.text.includes('|')) return false;
   return params.namedChildren.some(
     (param) =>
       unwrappedType(param.childForFieldName('type')?.lastNamedChild)?.type === 'union_type',
   );
 }
 
-function hasTypedRest(member: SyntaxNode) {
-  return member
-    .childForFieldName('parameters')
-    ?.namedChildren.some(
-      (p) => p.childForFieldName('pattern')?.type === 'rest_pattern' && p.childForFieldName('type'),
-    );
+function hasTypedRest(params: SyntaxNode) {
+  return params.namedChildren.some(
+    (p) => p.childForFieldName('pattern')?.type === 'rest_pattern' && p.childForFieldName('type'),
+  );
+}
+
+function nullableMember(member: SyntaxNode, field?: SyntaxNode): ParamAccessGuard | undefined {
+  if (!field && member.type !== 'method_signature') return;
+  const missing = field
+    ? nullableCallable(assignedCallableType(field, member))?.missing
+    : undefined;
+  if (!(field ?? member).children.some((part) => part.type === '?')) return missing;
+  return missing === 'null' ? true : 'undefined';
 }
 
 export function recordIndexedInvocationMember(
@@ -238,20 +249,39 @@ export function recordIndexedInvocationMember(
   if (owner) recordHeritageOperands(owner, facts);
   const member = nodes['@declaration.method'] ?? nodes['@declaration.property'];
   if (!member) return;
-  if (member.type === 'method_signature') recordSignatureOperands(member, facts);
   // A closure-valued field is declared at its function; the field holds the written type.
-  const shape = invocationShape(enclosingCallableField(member) ?? member);
+  const field = enclosingCallableField(member);
+  const shape = invocationShape(field ?? member);
+  const missing = nullableMember(member, field);
   // A typed rest has no fixed maximum but can still satisfy an overload contract.
+  const params =
+    member.type === 'method_definition' && member.parent?.type === 'class_body'
+      ? member.childForFieldName('parameters')
+      : undefined;
   const contract =
-    member.type === 'method_definition' &&
-    member.parent?.type === 'class_body' &&
-    (typeof shape === 'number' ? hasUnionParameter(member) : hasTypedRest(member)) &&
+    !!params?.namedChildCount &&
+    (typeof shape === 'number' ? hasUnionParameter(params) : hasTypedRest(params)) &&
     !member.children.some((child) => child.type === '?');
-  if (shape === undefined && !contract) return;
+  // A written this parameter changes structural compatibility even when
+  // it consumes no positional arguments.
+  const abstractReceiver =
+    member.type === 'abstract_method_signature' &&
+    member.childForFieldName('parameters')?.text.includes('this');
+  if (
+    contract ||
+    member.type === 'method_signature' ||
+    abstractReceiver ||
+    (typeof shape === 'number' && params && params.namedChildCount > shape)
+  )
+    recordSignatureOperands(member, facts);
+  if (shape === undefined && !contract && !missing) return;
   const key = `${member.startPosition.row + 1}:${member.startPosition.column}`;
+  if (missing) {
+    facts.nullableMembers ??= {};
+    facts.nullableMembers[key] = missing;
+  }
   if (shape !== undefined) facts.members[key] = shape;
   if (contract) {
-    recordSignatureOperands(member, facts);
     facts.unionMethods ??= {};
     facts.unionMethods[key] = true;
   }
@@ -288,7 +318,12 @@ export function recordIndexedInvocation(
   call: SyntaxNode,
   at: Range,
   args: readonly SyntaxNode[],
+  guard?: InvocationGuard,
 ): void {
+  if (guard) {
+    facts.callGuards ??= {};
+    facts.callGuards[sourceRangeKey(at)] = guard;
+  }
   if (call.type === 'new_expression') {
     const source = !args.length && constructionSource(call);
     if (source) {

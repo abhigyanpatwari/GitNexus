@@ -1,3 +1,5 @@
+import type { TsPathMapping } from './tsconfig.js';
+
 /**
  * Turning a resolved stem into a real file, the way TypeScript does (#2953).
  *
@@ -27,7 +29,9 @@ export const TS_EXTENSIONS = [
 const JS_SOURCE_EXTENSIONS = TS_EXTENSIONS.filter((extension) => extension !== '.d.ts');
 
 /** Native extensionless lookups never infer an explicit module format. */
-export const NODE_TS_EXTENSIONS = ['.ts', '.tsx', '.d.ts', '.js', '.jsx'] as const;
+export const NODE_TYPE_EXTENSIONS = ['.ts', '.tsx', '.d.ts'] as const;
+export const NODE_SCRIPT_EXTENSIONS = ['.js', '.jsx'] as const;
+export const NODE_TS_EXTENSIONS = [...NODE_TYPE_EXTENSIONS, ...NODE_SCRIPT_EXTENSIONS] as const;
 export const NODE_REQUIRE_EXTENSIONS = ['.js', '.json'] as const;
 
 /**
@@ -63,7 +67,8 @@ const PROBES = new Map(
     const script = typed.filter((extension) => !extension.startsWith('.d.'));
     if (js === '.js') typed.push('.jsx');
     if (js === '.jsx') typed.push('.js');
-    return [js, { typed, script }] as const;
+    const runtime = typed.filter((extension) => JS_TO_TS.has(extension));
+    return [js, { typed, script, sources, runtime }] as const;
   }),
 );
 
@@ -95,7 +100,7 @@ const DEFAULT_FILE_OPTIONS: FileResolutionOptions = { typescript: true };
 /** A suffix precedes the whole extension, including the `.d` of a declaration. */
 function findCandidate(
   file: string,
-  allFiles: ReadonlySet<string>,
+  allFiles: Pick<ReadonlySet<string>, 'has'>,
   suffixes?: readonly string[],
 ): string | null {
   if (!suffixes?.length) return allFiles.has(file) ? file : null;
@@ -127,6 +132,18 @@ function arbitraryExtensionDeclaration(
   );
 }
 
+function emittedProbes(
+  emitted: string,
+  extensions: readonly string[] | undefined,
+  typescript: boolean,
+  sourceFallback?: boolean,
+) {
+  const candidates = PROBES.get(emitted);
+  if (extensions === NODE_TYPE_EXTENSIONS) return candidates?.sources;
+  if (extensions === NODE_SCRIPT_EXTENSIONS) return candidates?.runtime;
+  return typescript ? candidates?.typed : sourceFallback && candidates?.script;
+}
+
 function resolveSubstitutedFile(
   stem: string,
   ext: string,
@@ -136,12 +153,12 @@ function resolveSubstitutedFile(
     literalFirst = !typescript,
     substituteDeclarations,
     sourceFallback,
+    extensions,
     moduleSuffixes,
   }: FileResolutionOptions,
 ) {
   const emitted = substituteDeclarations ? (SOURCE_SUBSTITUTIONS.get(ext) ?? ext) : ext;
-  const candidates = PROBES.get(emitted);
-  const probes = typescript ? candidates?.typed : sourceFallback && candidates?.script;
+  const probes = emittedProbes(emitted, extensions, typescript, sourceFallback);
   // A real JavaScript file and a literal paths substitution take precedence.
   if (literalFirst || !probes) {
     const direct = findCandidate(stem, allFiles, moduleSuffixes);
@@ -164,7 +181,7 @@ function resolveSubstitutedFile(
 export function resolveExtensionProbes(
   stem: string,
   extensions: readonly string[],
-  allFiles: ReadonlySet<string>,
+  allFiles: Pick<ReadonlySet<string>, 'has'>,
   suffixes?: readonly string[],
 ) {
   for (const extension of extensions) {
@@ -209,4 +226,33 @@ export function resolveFile(
     resolveExtensionProbes(stem, extensions, allFiles, moduleSuffixes) ??
     resolveExtensionProbes(stem + '/index', extensions, allFiles, moduleSuffixes)
   );
+}
+
+/** Both tsconfig paths and typesVersions prefer exact keys, then the longest wildcard prefix. */
+export function matchTsPath(specifier: string, paths: readonly TsPathMapping[]) {
+  let best: TsPathMapping | undefined;
+  let stem: string | null = null;
+  let prefixLength = -1;
+
+  for (const mapping of paths) {
+    const star = mapping.pattern.indexOf('*');
+    if (star === -1) {
+      if (mapping.pattern === specifier) {
+        best = mapping;
+        stem = null;
+        break;
+      }
+      continue;
+    }
+    if (star <= prefixLength) continue;
+    const prefix = mapping.pattern.slice(0, star);
+    const suffix = mapping.pattern.slice(star + 1);
+    if (!specifier.startsWith(prefix) || !specifier.endsWith(suffix)) continue;
+    if (specifier.length < prefix.length + suffix.length) continue;
+    best = mapping;
+    stem = specifier.slice(prefix.length, specifier.length - suffix.length);
+    prefixLength = star;
+  }
+
+  if (best) return { targets: best.targets, stem };
 }

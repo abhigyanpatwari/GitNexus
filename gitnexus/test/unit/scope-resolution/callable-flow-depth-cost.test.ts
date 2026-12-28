@@ -213,8 +213,8 @@ function emittedOperandNodeVisits(emit: Emit, file: string, source: string): num
 }
 
 /** `o[(o[(o[0] = 1).k] = 1).k] = 1`: each destination holds the next assignment. */
-function nestedSubscriptDestination(depth: number): string {
-  let target = 'o[0]';
+function nestedSubscriptDestination(depth: number, key = '0'): string {
+  let target = `o[${key}]`;
   for (let level = 0; level < depth; level++) target = `o[(${target} = 1).k]`;
   return `${target} = 1;\n`;
 }
@@ -247,7 +247,16 @@ describe('the second-leaf search stops at the second leaf', () => {
       shape: 'JavaScript: a destination that holds the next assignment',
       emit: emitJsScopeCaptures,
       file: 'nest.js',
-      source: nestedSubscriptDestination,
+      // A literal key identifies the destination without a second leaf search.
+      source: (depth: number) => nestedSubscriptDestination(depth),
+      perLevel: 14,
+      fixed: 3,
+    },
+    {
+      shape: 'JavaScript: a nested assignment with a runtime key at the innermost store',
+      emit: emitJsScopeCaptures,
+      file: 'nest.js',
+      source: (depth: number) => nestedSubscriptDestination(depth, 'this'),
       perLevel: 14,
       fixed: 8,
     },

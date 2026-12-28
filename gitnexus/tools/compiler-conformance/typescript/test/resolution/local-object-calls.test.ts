@@ -8,6 +8,272 @@ import { comparePublishedCalls } from '../../check.mjs';
 import { compilerReport } from '../../compiler-report.mjs';
 
 for (const file of ['app.js', 'app.ts']) {
+  test('keeps parenthesized argument values private to their own callback in ' + file, async () => {
+    const fn = 'Function:' + file + ':';
+    await assertCachedCalls(
+      {
+        [file]: `function input(){return 1}
+function invoke(o){return o.fn()}
+function unrelated(o){return o.fn()}
+function unknown(o){return o.fn()}
+export function run(){return invoke({fn:((input))})}
+export function shadow(input){return unknown({fn:(input)})}`,
+      },
+      [
+        fn + 'run -> ' + fn + 'invoke',
+        fn + 'shadow -> ' + fn + 'unknown',
+        fn + 'invoke -> ' + fn + 'input',
+      ],
+      ({ graph }) => {
+        const target = [...graph.iterRelationshipsByType('CALLS')].find(
+          (e) => e.targetId === fn + 'input',
+        );
+        assert.ok(target);
+        assert.deepEqual(relationshipSite('CALLS', target, file), {
+          file,
+          start: '2:26',
+          end: '2:32',
+        });
+      },
+    );
+  });
+
+  test('keeps object callbacks on their own parameter and caller in ' + file, async () => {
+    const annotation = file.endsWith('.ts') ? ': { read: () => number }' : '';
+    const library = file.replace('app', 'lib');
+    const app = 'Function:' + file + ':';
+    const lib = 'Function:' + library + ':';
+    await assertCachedCalls(
+      {
+        [library]: `export function pick(o${annotation}) { return o.read() }
+export const single = (o${annotation}) => o.read()
+export function decoy(o${annotation}) { return o.read() }
+export function other() { return 7 }
+export function opaque(o${annotation}, next${annotation}) { o = next; return o.read() }`,
+        [file]: `import { pick, single, other, opaque } from './lib.js'
+function first() { return 1 }
+function second() { return 2 }
+function wrong() { return 3 }
+export function alpha() { return pick({ read: () => first() }) }
+export function beta() { return pick({ read: function () { return second() } }) }
+export function gamma() { return single({ read: first }) }
+export function bad(next${annotation}) { return opaque({ read: wrong }, next) }
+export function called() { return other.call({ read: wrong }) }
+export function applied() { return other.apply({ read: wrong }, []) }
+export function inline() { return pick({ read() { return 4 } }) }
+export function getter(x${annotation}) { return pick({ get read() { return x.read } }) }
+const custom = { call(o${annotation.replace('read', 'load')}) { return o.load() } }
+export function ownMethod() { return custom.call({ load: first }) }`,
+      },
+      [
+        app + 'alpha -> ' + lib + 'pick',
+        app + 'alpha.read@4:40 -> ' + app + 'first',
+        app + 'beta -> ' + lib + 'pick',
+        app + 'beta.read@5:39 -> ' + app + 'second',
+        app + 'gamma -> ' + lib + 'single',
+        app + 'bad -> ' + lib + 'opaque',
+        app + 'inline -> ' + lib + 'pick',
+        app + 'getter -> ' + lib + 'pick',
+        app + 'ownMethod -> Method:' + file + ':custom.call#1',
+        'Method:' + file + ':custom.call#1 -> ' + app + 'first',
+        lib + 'pick -> Method:' + file + ':inline.read@10:41#0',
+        lib + 'pick -> ' + app + 'alpha.read@4:40',
+        lib + 'pick -> ' + app + 'beta.read@5:39',
+        lib + 'single -> ' + app + 'first',
+      ],
+      ({ graph, repoPath, usedWorkerPool }) => {
+        if (usedWorkerPool && annotation) {
+          const reference = compilerReport(repoPath);
+          const callbacks = reference.declaredCallbacks.filter((p) => p.property === 'read');
+          assert.equal(callbacks.length, 4);
+          const inputs = reference.callbackInputs.filter((i) => i.property === 'read');
+          for (const input of inputs)
+            assert.ok(
+              callbacks.some(
+                (p) =>
+                  p.site.file === input.invocation.file &&
+                  p.site.start === input.invocation.start &&
+                  p.site.end === input.invocation.end,
+              ),
+            );
+          assert.deepEqual(inputs.flatMap((i) => i.targets).sort(), [
+            'app.ts#11:41',
+            'app.ts#2:0',
+            'app.ts#5:46',
+            'app.ts#6:45',
+          ]);
+        }
+        const targets = [...graph.iterRelationshipsByType('CALLS')].filter(
+          (edge) => edge.sourceId === lib + 'pick',
+        );
+        assert.equal(targets.length, 3);
+        for (const edge of targets) {
+          assert.equal(edge.reason, 'callable-value-flow');
+          assert.equal(edge.confidence, 0.7);
+        }
+      },
+    );
+  });
+
+  test(
+    'uses the exact parameter object and excludes unrelated registrations in ' + file,
+    async () => {
+      const annotation = file.endsWith('.ts') ? ': { read: () => number }' : '';
+      const optional = annotation ? ': { read?: () => number }' : '';
+      const fn = 'Function:' + file + ':';
+      await assertCachedCalls(
+        {
+          [file]: `function hit() { return 1 }
+function wrong() { return 2 }
+export const unrelated = { read: wrong }
+export function invoke(first${annotation}, second${annotation}) { second.read() }
+export function direct() { invoke({ read: wrong }, { read: hit }) }
+export function opaque(x${optional}) { invoke({ read: wrong }, { read: wrong, ...x }) }
+export function single(o${annotation}) { return o.read() }
+export function adjacent() { const obj = { read: hit }; return single(obj) }
+export function retain(o${annotation}) { return o.read() }
+export function disjoint() { return retain({ read: hit, ...{ extra: wrong } }) }
+export function masked(o${annotation.replace('read', 'hidden')}) { return o.hidden() }
+export function computed(key${annotation ? ': string' : ''}) { return masked({ hidden: wrong, [key]: hit }) }`,
+        },
+        [
+          fn + 'direct -> ' + fn + 'invoke',
+          fn + 'opaque -> ' + fn + 'invoke',
+          fn + 'invoke -> ' + fn + 'hit',
+          fn + 'adjacent -> ' + fn + 'single',
+          fn + 'single -> ' + fn + 'hit',
+          fn + 'disjoint -> ' + fn + 'retain',
+          fn + 'retain -> ' + fn + 'hit',
+          fn + 'computed -> ' + fn + 'masked',
+        ],
+        ({ graph }) => {
+          const edges = [...graph.iterRelationshipsByType('CALLS')].filter(
+            (e) => e.targetId === fn + 'hit',
+          );
+          for (const edge of edges) {
+            assert.equal(edge.reason, 'callable-value-flow');
+            assert.equal(edge.confidence, 0.8);
+          }
+          const sites = edges.map((e) => relationshipSite('CALLS', e, file)?.start).sort();
+          assert.deepEqual(sites, annotation ? ['4:88', '7:59', '9:59'] : ['4:40', '7:35', '9:35']);
+        },
+      );
+    },
+  );
+
+  test('keeps parameter object identity through a barrel and mixed inputs in ' + file, async () => {
+    const param = (name: string) =>
+      file.endsWith('.ts')
+        ? name + ': { read: () => number }'
+        : '/** @type {{ read: () => number }} */ ' + name;
+    const library = file.replace('app', 'lib');
+    const app = 'Function:' + file + ':';
+    const lib = 'Function:' + library + ':';
+    await assertCachedCalls(
+      {
+        [library]: `export function replace(${param('o')}, ${param('next')}) { o = next; return o.read() }
+export function call(${param('o')}) { return o.read() }
+export function decoy(${param('o')}) { return o.read() }`,
+        [file.replace('app', 'api')]: "export { replace as pick, call } from './lib.js'",
+        [file]: `import { pick, call } from './api.js'
+function first() { return 1 }
+function second() { return 2 }
+function third() { return 3 }
+function wrong() { return 4 }
+const shared = { read: second }
+export function change(${param('x')}) { const n = pick({ read: wrong }, { ...x, read: first }); return n }
+export function one() { return call({ read: first }) }
+export function two() { return call(shared) }
+export function local() { const x = { read: third }; call(x); return call(x) }
+export function opaque(${param('x')}) { return call(x) }`,
+      },
+      [
+        app + 'change -> ' + lib + 'replace',
+        app + 'one -> ' + lib + 'call',
+        app + 'two -> ' + lib + 'call',
+        // The graph aggregates repeated free calls by caller and target.
+        app + 'local -> ' + lib + 'call',
+        app + 'opaque -> ' + lib + 'call',
+        lib + 'replace -> ' + app + 'first',
+        lib + 'call -> ' + app + 'first',
+        lib + 'call -> ' + app + 'second',
+        lib + 'call -> ' + app + 'third',
+      ],
+      ({ graph, repoPath, usedWorkerPool }) => {
+        const body = [...graph.iterRelationshipsByType('CALLS')].filter(
+          (edge) => edge.sourceId === lib + 'call',
+        );
+        assert.equal(body.length, 3);
+        assert.ok(body.every((edge) => edge.reason === 'callable-value-flow'));
+        if (!usedWorkerPool) return;
+        const report = javascriptReport({
+          root: repoPath,
+          files: [file, library, file.replace('app', 'api')],
+          names: new Set(['call']),
+        });
+        assert.deepEqual(report.diagnostics, []);
+        const repeated = report.publishedCalls.filter((c) => c.caller === file + '#10:7');
+        assert.deepEqual(
+          repeated.map((c) => c.start),
+          ['10:53', '10:69'],
+        );
+        assert.ok(repeated.every((c) => c.target === library + '#2:7'));
+      },
+    );
+  });
+
+  test('forwards a nested callback through the selected parameter object in ' + file, async () => {
+    const callback = file.endsWith('.ts') ? ': () => void' : '';
+    const options = callback ? ': { run: (cb: () => void) => void }' : '';
+    const fn = 'Function:' + file + ':';
+    await assertCachedCalls(
+      {
+        [file]: `function execute(cb${callback}) { cb() }
+function work() {}
+function unrelated(cb${callback}) { cb() }
+export const other = { run: unrelated }
+export function invoke(opts${options}, cb${callback}) { opts.run(cb) }
+export function run() { invoke({ run: execute }, work) }`,
+      },
+      [
+        fn + 'run -> ' + fn + 'invoke',
+        fn + 'invoke -> ' + fn + 'execute',
+        fn + 'execute -> ' + fn + 'work',
+      ],
+      ({ graph }) => {
+        const forwarded = [...graph.iterRelationshipsByType('CALLS')].filter(
+          (e) => e.reason === 'callable-value-flow',
+        );
+        const sites = forwarded.map((e) => relationshipSite('CALLS', e, file)?.start).sort();
+        assert.deepEqual(sites, callback ? ['1:35', '5:82'] : ['1:23', '5:35']);
+      },
+    );
+  });
+
+  test('preserves the parameter object returned by an identity wrapper in ' + file, async () => {
+    const annotation = file.endsWith('.ts') ? ': { read: () => number }' : '';
+    const fn = 'Function:' + file + ':';
+    await assertCachedCalls(
+      {
+        [file]: `function hit() { return 1 }
+export function identity(o${annotation}) { return o }
+export function saved() { const out = identity({ read: hit }); return out.read() }`,
+      },
+      [fn + 'saved -> ' + fn + 'identity', fn + 'saved -> ' + fn + 'hit'],
+      ({ graph }) => {
+        const target = [...graph.iterRelationshipsByType('CALLS')].find(
+          (e) => e.targetId === fn + 'hit',
+        );
+        assert.ok(target);
+        assert.deepEqual(relationshipSite('CALLS', target, file), {
+          file,
+          start: '3:70',
+          end: '3:80',
+        });
+      },
+    );
+  });
+
   test('binds immutable object aliases at their declaration in ' + file, async () => {
     const annotation = file.endsWith('.ts') ? ': Shape' : '';
     const jsdoc = annotation ? '' : '/** @type {Shape} */\n';
@@ -151,6 +417,26 @@ export function uncertain(key = 'other') {
     );
   });
 }
+
+test('excludes bodyless signatures from parameter object inputs', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `declare function absent(): number;
+export function invoke(o: { read: () => number }) { return o.read() }
+export function caller() { return invoke({ read: absent }) }`,
+    },
+    ['Function:app.ts:caller -> Function:app.ts:invoke'],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool) {
+        const reference = compilerReport(repoPath);
+        assert.equal(
+          reference.publishedCalls.find((c) => c.start === '2:59').target,
+          'app.ts#2:34',
+        );
+      }
+    },
+  );
+});
 
 test('checks the selected local function signature before publishing its call', async () => {
   const run = 'Function:app.ts:select.run@1:16';

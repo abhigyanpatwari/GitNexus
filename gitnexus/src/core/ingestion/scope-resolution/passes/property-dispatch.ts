@@ -48,7 +48,7 @@ import type {
   SymbolDefinition,
   TypeRef,
 } from 'gitnexus-shared';
-import { EdgeConfidence } from 'gitnexus-shared';
+import { EdgeConfidence, makeScopeId, partitionPoint } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
@@ -59,6 +59,7 @@ import { selectedCallKey } from './provider-call-outcome.js';
 import type { GraphNodeLookup } from '../graph-bridge/node-lookup.js';
 import type { CalleeIdSink } from '../graph-bridge/callee-id-sink.js';
 import {
+  claimedClassValue,
   findAllCallableBindingCandidatesInScope,
   findClassBindingInScope,
   findOwnedMember,
@@ -171,7 +172,7 @@ export function resolveValueRefTarget(
   scopes: ScopeResolutionIndexes,
   model: SemanticModel,
   publishesImportedNames: boolean,
-  namespaceOptions?: NamespaceTargetOptions,
+  namespaceOptions?: PropertyDispatchOptions,
   recordSourceBinding?: SourceBindingRecorder,
 ): SymbolDefinition | undefined {
   const receiverName = site.explicitReceiver?.name;
@@ -180,6 +181,7 @@ export function resolveValueRefTarget(
       position: site.atRange,
       purpose: 'value',
     });
+    namespaceOptions?.boundCalls?.register(filePath, site, candidates);
     const first = candidates[0];
     recordSourceBinding?.(
       site,
@@ -492,41 +494,6 @@ function rangeContains(outer: Range, inner: Range): boolean {
   return startsInside && endsInside;
 }
 
-/**
- * Find the first nonmatching item from the previous lookup. Exponential
- * bracketing keeps a random lookup logarithmic. Source-ordered lookups on
- * the same postings advance in total linear work across the file.
- */
-function partitionPoint<T>(
-  group: OwnerAssignments,
-  items: readonly T[],
-  before: (item: T) => boolean,
-): number {
-  const cursor = group.cursors.get(items) ?? 0;
-  let low: number;
-  let high: number;
-  if (cursor > 0 && !before(items[cursor - 1])) {
-    low = 0;
-    high = cursor - 1;
-  } else {
-    low = cursor;
-    let step = 1;
-    high = cursor;
-    while (high < items.length && before(items[high])) {
-      low = high + 1;
-      high = Math.min(items.length, cursor + step);
-      step *= 2;
-    }
-  }
-  while (low < high) {
-    const middle = low + Math.floor((high - low) / 2);
-    if (before(items[middle])) low = middle + 1;
-    else high = middle;
-  }
-  group.cursors.set(items, low);
-  return low;
-}
-
 function endsBefore(range: Range, call: Range): boolean {
   return (
     range.endLine < call.startLine ||
@@ -561,6 +528,7 @@ type DispatchOwner = Pick<SymbolDefinition, 'nodeId'> &
   Partial<
     Pick<
       SymbolDefinition,
+      | 'type'
       | 'filePath'
       | 'nameRange'
       | 'declarationRange'
@@ -586,11 +554,19 @@ function dispatchOwner(
     block = scopes.scopeTree.getScope(scope);
   }
   let parameter: DispatchOwner | undefined;
+  let classOwner: SymbolDefinition | undefined;
   const definition = findValueBindingInScope(scope, name, scopes, (claim) => {
     if (claim.scope && claim.claims.length && claim.claims.every((entry) => entry.isParameter)) {
       parameter = { nodeId: 'parameter:' + claim.scope.id + '\0' + name };
+    } else if (claim.bindings.some(({ def }) => def.type === 'Class')) {
+      classOwner = claimedClassValue(
+        lookupNameClaim(scope, name, scopes, { purpose: 'value', position: site.atRange }),
+        name,
+        scopes,
+      );
     }
   });
+  if (classOwner) return classOwner;
   if (definition || parameter) return definition ?? parameter;
   // A published, mutable member can still hold its initializer. Only join
   // the same receiver and key to the immediately preceding, definite write.
@@ -930,13 +906,29 @@ function indexBoundedOwner(
 }
 
 export interface PropertyDispatchOptions extends NamespaceTargetOptions {
+  readonly boundCalls?: ReturnType<NonNullable<ScopeResolver['resolveBoundPropertyCalls']>>;
   /** Full call ranges that already resolved to a callable. */
   readonly resolvedCallSites?: ReadonlySet<string>;
   /** Values, namespaces and types supplied by the host or standard library. */
   readonly externalReceiverNames?: ReadonlySet<string>;
   readonly declaredReceiverType?: ScopeResolver['declaredReceiverType'];
+  readonly callableValueFilter?: ScopeResolver['callableValueFilter'];
   /** A program-visible declaration that can replace the host receiver. */
   readonly hasGlobalReceiver?: (caller: ParsedFile, name: string) => boolean;
+}
+
+const registrationEvidence = {
+  reason: 'property-dispatch',
+  confidence: PROPERTY_DISPATCH_CONFIDENCE,
+};
+
+function propertyCallEvidence(bound: ReadonlyMap<string, SymbolDefinition> | undefined) {
+  if (!bound) return registrationEvidence;
+  const confidence =
+    bound.size === 1
+      ? EdgeConfidence.singleCallableValueTarget
+      : EdgeConfidence.multipleCallableValueTargets;
+  return { reason: 'callable-value-flow', confidence };
 }
 
 interface DispatchOrigin {
@@ -954,6 +946,7 @@ function dispatchOrigin(
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
   options: PropertyDispatchOptions | undefined,
+  model: SemanticModel,
 ): DispatchOrigin | null | undefined {
   const name = site.propertyOwner?.name ?? site.explicitReceiver?.name;
   if (name === undefined) return;
@@ -971,11 +964,12 @@ function dispatchOrigin(
   // rejected its range, the old declaration cannot identify this value.
   const write = !binding && claim.scope?.typeBindings.get(base)?.bindingRange;
   if (
-    write &&
-    endsBefore(write, site.atRange) &&
-    claim.bindings.some(
-      ({ declarationRange }) => declarationRange && endsBefore(declarationRange, write),
-    )
+    (write &&
+      endsBefore(write, site.atRange) &&
+      claim.bindings.some(
+        ({ declarationRange }) => declarationRange && endsBefore(declarationRange, write),
+      )) ||
+    declaresStaticMethod(claim, base, site, model, scopes)
   )
     return null;
   // An explicitly unbound owner on a bare local has no receiver path
@@ -993,6 +987,30 @@ function dispatchOrigin(
     return { rawName: base + '.' + first.name, declaredAtScope: site.inScope };
   }
   return declaredOrigin(binding, chain?.steps, site, scopes, options);
+}
+
+/** An unselected static method can have been replaced. Only a write to
+ * this receiver can associate a callback with that declaration. */
+function declaresStaticMethod(
+  claim: ReturnType<typeof lookupNameClaim>,
+  base: string,
+  site: ReferenceSite,
+  model: SemanticModel,
+  scopes: ScopeResolutionIndexes,
+) {
+  if (site.receiverChain || !claim.bindings.some(({ def }) => def.type === 'Class')) return false;
+  const owner = claimedClassValue(claim, base, scopes);
+  if (!owner) return false;
+  for (const id of [owner.nodeId, ...scopes.methodDispatch.mroFor(owner.nodeId)]) {
+    for (const method of model.methods.lookupAllByOwner(id, site.name)) {
+      const range = method.declarationRange;
+      if (!range) continue;
+      const key = makeScopeId({ filePath: method.filePath, range, kind: 'Function' });
+      if (scopes.scopeTree.getScope(key)?.lookupPolicy?.ownsClassStaticReceiver) return true;
+    }
+    if (model.fields.lookupFieldByOwner(id, site.name)) return false;
+  }
+  return false;
 }
 
 function declaredOrigin(
@@ -1097,6 +1115,7 @@ export function emitPropertyDispatchCalls(
   // Sweep 1 — resolve every value-ref site: emit the USES registration edge
   // and index dispatchable registrations by property key.
   const registrations = new Map<string, Map<string, SymbolDefinition>>();
+  const bound = namespaceOptions?.boundCalls;
   // Assignment registrations (`api.k = fn`) know their object, so they are
   // indexed by key AND owner declaration and only dispatch through a receiver
   // that binds that same declaration. Two objects sharing a key stay apart.
@@ -1127,11 +1146,12 @@ export function emitPropertyDispatchCalls(
         usesEmitted++;
 
       if (site.propertyKey === undefined) continue;
-      if (site.propertyOwner !== undefined) {
+      const propertyOwner = site.propertyOwner ?? bound?.privateRegistrations.get(site);
+      if (propertyOwner !== undefined) {
         // An owner this index cannot name is ambiguous: keep the USES edge but
         // do not dispatch, rather than fan out to every call of the key.
-        if (!site.propertyOwner.name) continue;
-        const owner = dispatchOwner(site, site.propertyOwner.name, scopes);
+        if (!propertyOwner.name) continue;
+        const owner = dispatchOwner(site, propertyOwner.name, scopes);
         if (owner === undefined) continue;
         let byOwner = ownedRegistrations.get(site.propertyKey);
         if (byOwner === undefined) {
@@ -1211,6 +1231,53 @@ export function emitPropertyDispatchCalls(
     }
   }
 
+  function ownerAssignments(
+    byOwner: ReadonlyMap<string, OwnerAssignments>,
+    receiver: DispatchOwner,
+    name: string,
+  ) {
+    const direct = byOwner.get(dispatchOwnerKey(receiver));
+    if (direct || receiver.type !== 'Class') return direct;
+    // A closer declaration hides both a base method and a write on that base.
+    for (const id of [receiver.nodeId, ...scopes.methodDispatch.mroFor(receiver.nodeId)]) {
+      const assigned = byOwner.get(id);
+      if (assigned || findOwnedMember(id, name, model)) return assigned;
+    }
+  }
+
+  function registrationCount(
+    site: ReferenceSite,
+    receiver: DispatchOwner | undefined,
+    group: OwnerAssignments | undefined,
+    generic: ReadonlyMap<string, SymbolDefinition> | undefined,
+  ) {
+    if (generic) return group?.candidateCount ?? generic.size;
+    if (receiver?.type === 'Class' && !site.precedingMemberWrite) return 0;
+    return group?.defs.size ?? 0;
+  }
+
+  const classWrites = new Map<OwnerAssignments, Map<string, SymbolDefinition>>();
+  function registrationTargets(
+    group: OwnerAssignments,
+    receiver: DispatchOwner | undefined,
+    site: ReferenceSite,
+  ) {
+    if (receiver?.type !== 'Class') return reachingAssignments(group, site, scopes, executionScope);
+    // The class may be changed by a computed write or a mutator without a
+    // named registration. Only the immediate assignment proves its value.
+    if (!site.precedingMemberWrite) return;
+    let targets = classWrites.get(group);
+    if (!targets) {
+      targets = new Map();
+      for (const { site: write, def } of group.writes) {
+        if (def) targets.set(selectedCallKey(write.inScope, write.atRange), def);
+      }
+      classWrites.set(group, targets);
+    }
+    const direct = targets.get(selectedCallKey(site.inScope, site.precedingMemberWrite));
+    if (direct) return [direct];
+  }
+
   // The budget and emission walks must agree about which receivers can
   // dispatch. A resolved call or an unrelated owner costs no candidate pairs.
   function dispatchSite(
@@ -1228,10 +1295,12 @@ export function emitPropertyDispatchCalls(
     const receiverName = site.propertyOwner?.name ?? site.explicitReceiver?.name;
     const ownerName = receiverName || site.explicitReceiver?.name;
     const receiver = byOwner && ownerName ? dispatchOwner(site, ownerName, scopes) : undefined;
-    const owned = receiver && byOwner?.get(dispatchOwnerKey(receiver));
+    const owned = receiver && byOwner && ownerAssignments(byOwner, receiver, site.name);
     if (selected) return resolvedCoverage(parsed.filePath, site, receiver, owned, calleeCapture);
+    const assignedClass = receiver?.type === 'Class' && owned;
     if (
       owned?.localInitializer ||
+      assignedClass ||
       (generic &&
         ownerName &&
         declaredNamespaceValue(ownerName, site.name, site.inScope, scopes, site.atRange) !==
@@ -1240,7 +1309,7 @@ export function emitPropertyDispatchCalls(
       generic = undefined;
     const origin =
       receiverName === '' || (generic && namespaceOptions?.externalReceiverNames)
-        ? dispatchOrigin(site, scopes, namespaceOptions)
+        ? dispatchOrigin(site, scopes, namespaceOptions, model)
         : undefined;
     if (
       origin === null ||
@@ -1259,17 +1328,28 @@ export function emitPropertyDispatchCalls(
       generic = undefined;
     }
     // A namespace member can suppress generic registrations at this call site.
-    const pairs = generic ? (owned?.candidateCount ?? generic.size) : (owned?.defs.size ?? 0);
+    const pairs = registrationCount(site, receiver, owned, generic);
     return { filePath: parsed.filePath, site, receiver, generic, owned, pairs, calleeCapture };
   }
 
   function* propertyDispatchSites() {
-    if (!registrations.size && !ownedRegistrations.size) return;
+    if (!registrations.size && !ownedRegistrations.size && !bound?.calls.size) return;
     for (const parsed of parsedFiles) {
       const calleeCapture: CalleeIdCaptureCtx | undefined =
         calleeIdSink !== undefined ? { sink: calleeIdSink, filePath: parsed.filePath } : undefined;
       for (const site of parsed.referenceSites) {
-        const candidate = dispatchSite(parsed, site, calleeCapture);
+        const targets = bound?.calls.get(site);
+        const candidate = targets
+          ? {
+              filePath: parsed.filePath,
+              site,
+              receiver: undefined,
+              owned: undefined,
+              generic: targets,
+              pairs: targets.size,
+              calleeCapture,
+            }
+          : dispatchSite(parsed, site, calleeCapture);
         if (candidate) yield candidate;
       }
     }
@@ -1308,17 +1388,21 @@ export function emitPropertyDispatchCalls(
       skippedEdgePairs += pairs;
       continue;
     }
-    const ownedTargets = owned && reachingAssignments(owned, site, scopes, executionScope);
+    const ownedTargets = owned && registrationTargets(owned, receiver, site);
+    // A registration cannot revive a target rejected at this invocation.
+    const accepts = namespaceOptions?.callableValueFilter?.(site, filePath, scopes);
+    const evidence = propertyCallEvidence(bound?.calls.get(site));
     for (const def of mergedTargets(generic, ownedTargets)) {
+      if (accepts && !accepts(def)) continue;
       const ok = tryEmitEdge(
         graph,
         scopes,
         nodeLookup,
         site,
         def,
-        'property-dispatch',
+        evidence.reason,
         seen,
-        PROPERTY_DISPATCH_CONFIDENCE,
+        evidence.confidence,
         false,
         calleeCapture,
       );

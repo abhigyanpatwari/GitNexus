@@ -1,15 +1,24 @@
 import path from 'node:path';
-import { JS_TO_TS, scriptExtension } from './file-candidates.js';
+import {
+  JS_TO_TS,
+  matchTsPath,
+  NODE_TYPE_EXTENSIONS,
+  resolveExtensionProbes,
+  scriptExtension,
+} from './file-candidates.js';
 import type { ModuleConfig } from './module-exports.js';
 import { usesPackageExports } from './module-resolution.js';
 import {
   loadNodeWorkspacePackages,
+  substituteStar,
+  versionedDirectoryTargets,
+  versionedSubpath,
   type NodeWorkspacePackage,
   type NodeWorkspacePackages,
 } from './workspace-packages.js';
 import {
   loadTsconfigIndex,
-  selectionOf,
+  projectSelection,
   type TsPathMapping,
   type TsconfigIndex,
   type TsconfigScope,
@@ -33,9 +42,8 @@ function companionImplementations(filePath: string) {
 function hasImplementationSibling(
   paths: readonly string[] | undefined,
   inventory: { has(path: string): boolean },
-  selected?: (file: string) => boolean,
 ) {
-  return paths?.some((file) => inventory.has(file) && (!selected || selected(file)));
+  return paths?.some((file) => inventory.has(file));
 }
 
 export function effectivePrograms(
@@ -68,21 +76,51 @@ export function projectFileSelections(projects: readonly TsconfigScope[]) {
   return selections;
 }
 
-/** A higher-priority implementation suppresses only wildcard roots in its own project. */
+const higherExtensions = new Map<string, readonly string[]>([
+  ...JS_TO_TS,
+  ['.jsx', [...NODE_TYPE_EXTENSIONS, '.js']],
+  ['.tsx', ['.ts']],
+  ...DECLARATION_COMPANION_SUFFIXES.map(
+    ({ declaration, implementations }) => [declaration, implementations] as const,
+  ),
+]);
+
+/** TypeScript 7 can keep a later .d.cts or .d.mts alongside an implementation.
+ * Likewise a plain script may follow a .d.ts. In the reverse order the higher
+ * priority extension replaces the earlier wildcard match. */
+export function projectRootRank(
+  file: string,
+  project: TsconfigScope,
+  files: { has(path: string): boolean },
+): number | undefined {
+  const { rank } = projectSelection(project);
+  const order = rank(file);
+  if (order === undefined || order < 0) return order;
+  const ext = scriptExtension(file),
+    higher = higherExtensions.get(ext);
+  if (!higher) return order;
+  const stem = file.slice(0, -ext.length);
+  for (const candidate of higher) {
+    const sibling = stem + candidate;
+    if (!files.has(sibling)) continue;
+    // Of these peers only .js can itself have been displaced by .d.ts.
+    const previous = candidate === '.js' ? projectRootRank(sibling, project, files) : rank(sibling);
+    if (previous === undefined) continue;
+    const coexist = ext === '.d.cts' || ext === '.d.mts' || candidate === '.d.ts';
+    if (!coexist || previous > order || (previous === order && candidate > ext)) return;
+  }
+  return order;
+}
 export function* selectProjectRoots(
   filePath: string,
   selections: ProjectSelections,
   files: { has(path: string): boolean },
 ) {
-  // TypeScript 7 includes .d.cts beside .cts in wildcard projects. The
-  // same selection suppresses .d.mts and .d.ts beside their implementations.
-  const peers = filePath.endsWith('.d.cts') ? undefined : companionImplementations(filePath);
   let dir = filePath;
   do {
     dir = dir.slice(0, Math.max(0, dir.lastIndexOf('/')));
     for (const project of selections.get(dir) ?? []) {
-      const selected = selectionOf(project);
-      if (selected(filePath) && !hasImplementationSibling(peers, files, selected)) yield project;
+      if (projectRootRank(filePath, project, files) !== undefined) yield project;
     }
   } while (dir);
 }
@@ -134,21 +172,107 @@ function* packageFiles(entry: NodeWorkspacePackage['entries'][number]): Generato
     for (const child of entry.alternatives) yield* packageFiles(child);
 }
 
-function* packageMappings(packages?: NodeWorkspacePackages | null) {
+const parentSegments = /^(?:\.\.\/)+/u;
+
+function* versionedDeclarations(mapping: TsPathMapping, dir: string) {
+  for (const target of mapping.targets) {
+    const direct = versionedSubpath(target, null, dir);
+    if (direct) yield direct;
+    const star = target.indexOf('*');
+    if (star < 0 || direct?.includes('*')) continue;
+    // A parent segment can consume the wildcard for a single-component
+    // import. A longer capture still has a directory before that suffix.
+    const tail = path.posix.normalize(target.slice(star + 1).replace(/^\/+/u, ''));
+    const rest = tail.replace(parentSegments, '');
+    if (rest === tail) continue;
+    const nested = versionedSubpath(target.slice(0, star + 1) + '/' + rest, null, dir);
+    if (nested) yield nested;
+  }
+}
+
+// The subpath directory is unknown until import resolution. A parent
+// segment may reach the package root or leave a deeper directory prefix.
+// Normalizing a synthetic "*/.." here would keep only the root case.
+function* versionedIndexDeclarations(paths: readonly TsPathMapping[], dir: string) {
+  const match = matchTsPath('index', paths);
+  if (!match) return;
+  for (const target of match.targets) {
+    const entry = path.posix.normalize(
+      match.stem === null ? target : substituteStar(target, match.stem),
+    );
+    if (entry.includes('*')) continue;
+    const suffix = entry.replace(parentSegments, '');
+    if (suffix !== entry) yield path.posix.join(dir, suffix);
+    yield path.posix.join(dir, '*', suffix);
+  }
+}
+
+// A link visible to just one consumer can still select a root declaration.
+// A sibling file alone does not expose the package directory.
+function exposesPackageDirectory(pkg: NodeWorkspacePackage) {
+  if (pkg.dir || pkg.linkedRoot) return true;
+  for (const entry of pkg.installations?.values() ?? []) if (entry.workspace) return true;
+  return false;
+}
+
+function* versionedMappings(pkg: NodeWorkspacePackage, legacy: boolean) {
+  if (!pkg.typesVersions || (pkg.declaresExports && !legacy) || !exposesPackageDirectory(pkg))
+    return;
+  for (const mapping of pkg.typesVersions)
+    yield [mapping.pattern, versionedDeclarations(mapping, pkg.dir)] as const;
+  yield ['*', versionedIndexDeclarations(pkg.typesVersions, pkg.dir)] as const;
+  const declared = pkg.typings ?? pkg.nodeMain;
+  if (declared?.includes('.d.')) {
+    for (const { entry } of versionedDirectoryTargets(pkg, pkg.dir, declared))
+      yield ['.', [entry]] as const;
+  }
+}
+
+function* packageMappings(packages: NodeWorkspacePackages | null | undefined, legacy: boolean) {
   if (!packages) return;
   for (const imports of packages.packageImports?.values() ?? []) yield* imports;
   for (const pkg of packages.byName.values()) {
+    if (pkg.typesVersions?.length) yield* versionedMappings(pkg, legacy);
     if (!pkg.declaresExports) continue;
     yield ['.', pkg.entries] as const;
     yield* pkg.subpathExports;
   }
 }
 
+// A file link can name a declaration directly even when a same-stem
+// implementation lives beside its physical target. Probe the installed
+// filenames before deciding whether to keep that target in the scan.
+function* installedDeclarations(
+  pkg: NodeWorkspacePackage,
+  consumers: readonly (TsconfigScope | null)[],
+) {
+  for (const entry of pkg.installations?.values() ?? []) {
+    if (entry.workspace === false || !entry.files.size) continue;
+    const mapped = entry.workspace && pkg.declaresExports;
+    for (const project of consumers) {
+      if (mapped && usesPackageExports(project)) continue;
+      const probe = resolveExtensionProbes(
+        '',
+        NODE_TYPE_EXTENSIONS,
+        entry.files,
+        project?.moduleSuffixes,
+      );
+      const target = probe && entry.files.get(probe)?.source;
+      if (target && scriptExtension(target).startsWith('.d.')) yield target;
+    }
+  }
+}
+
 function* packageDeclarations(
   packages: NodeWorkspacePackages | null | undefined,
   suffixes: ReadonlySet<string>,
+  legacy: boolean,
+  projects: readonly TsconfigScope[],
 ) {
-  for (const [pattern, entries] of packageMappings(packages)) {
+  const consumers = projects.length ? projects : [null];
+  for (const pkg of packages?.byName.values() ?? [])
+    if (pkg.installations) yield* installedDeclarations(pkg, consumers);
+  for (const [pattern, entries] of packageMappings(packages, legacy)) {
     for (const entry of entries) {
       for (const file of packageFiles(entry)) {
         if (file.includes('.d.') || file.includes('*'))
@@ -177,11 +301,10 @@ function wildcardDeclaration(target: string) {
 
 /** Only a linked package can expose an unexported directory entry. A
  * workspace need not admit the nested package itself as a bare name. */
-function directoryRoots(packages: NodeWorkspacePackages, projects: readonly TsconfigScope[]) {
-  const legacy = projects.some((project) => !usesPackageExports(project));
+function directoryRoots(packages: NodeWorkspacePackages, legacy: boolean) {
   const roots = new Set<string>();
   for (const pkg of packages.byName.values())
-    if ((pkg.dir || pkg.linkedRoot) && (legacy || !pkg.declaresExports)) roots.add(pkg.dir);
+    if ((legacy || !pkg.declaresExports) && exposesPackageDirectory(pkg)) roots.add(pkg.dir);
   return roots;
 }
 
@@ -195,7 +318,7 @@ function linkedDeclaration(dir: string, file: string, roots: ReadonlySet<string>
 
 function* directoryDeclarations(
   packages: NodeWorkspacePackages | null | undefined,
-  projects: readonly TsconfigScope[],
+  legacy: boolean,
   suffixes: ReadonlySet<string>,
 ) {
   if (!packages?.byName.size) return;
@@ -205,7 +328,7 @@ function* directoryDeclarations(
       if (!file?.includes('.d.')) continue;
       // The compiler's script-only retry cannot select a declaration from main.
       if (entries === packages.directoryMains && packages.directoryTypings?.has(dir)) continue;
-      roots ??= directoryRoots(packages, projects);
+      roots ??= directoryRoots(packages, legacy);
       if (linkedDeclaration(dir, file, roots))
         yield* declarationCandidates({ pattern: '.', targets: [file] }, suffixes);
     }
@@ -224,8 +347,10 @@ function declarationAliases(
       suffixes.add(suffix);
   }
   if (!projects.length) suffixes.add('');
-  for (const target of packageDeclarations(packages, suffixes)) targets.add(target);
-  for (const target of directoryDeclarations(packages, projects, suffixes)) targets.add(target);
+  const legacy = projects.some((project) => !usesPackageExports(project));
+  for (const target of packageDeclarations(packages, suffixes, legacy, projects))
+    targets.add(target);
+  for (const target of directoryDeclarations(packages, legacy, suffixes)) targets.add(target);
   if (!targets.size) return null;
   const patterns: Array<(file: string) => boolean> = [];
   for (const target of targets)

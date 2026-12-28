@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { realpathSync } from 'node:fs';
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { createFileResultsFixture } from '../../../../../test/helpers/file-results-fixture.js';
 import { walkRepositoryPaths } from '../../../../../dist/core/ingestion/filesystem-walker.js';
 import { resolveTsModule } from '../../../../../dist/core/ingestion/languages/typescript/module-resolution.js';
@@ -22,6 +25,59 @@ const draw = 'export function draw() { return 1; }\n';
 const options = { rootDir: '.', target: 'ES2022', strict: true, noEmit: true, types: [] };
 const node = { module: 'NodeNext', moduleResolution: 'NodeNext' };
 const bundler = { module: 'Preserve', moduleResolution: 'Bundler' };
+
+for (const ext of ['ts', 'js']) {
+  it('uses cooked module names for imports, re-exports and loaders in ' + ext, async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-module-strings-'));
+    try {
+      const entry =
+        ext === 'ts'
+          ? "import load = require('./l\\u0069b.js');"
+          : "const load=require('./l\\u0069b.js');";
+      const fixture = await createFileResultsFixture(
+        root,
+        {
+          'tsconfig.json': JSON.stringify({
+            compilerOptions: { ...options, ...node, allowJs: true, checkJs: true },
+          }),
+          ['lib.' + ext]: 'export class Item { value(){return 2} } export function run(){return 1}',
+          ['decoy.' + ext]:
+            'export class Item { value(){return 3} } export function run(){return 4}',
+          ['barrel.' + ext]: String.raw`export {run as task} from './l\u0069b.js'`,
+          ['app.' + ext]: `import {Item} from './l\\x69b.js';
+import {task} from './barrel.js';
+export function start(){return new Item().value()+task()}
+export async function quoted(){const m=await import('./l\\u{69}b.js');return m.run()}
+export async function raw(){const m=await import(\`./lib.js\`);return m.run()}
+export async function escaped(){const m=await import(\`./l\\x69b.js\`);return m.run()}
+export async function named(){const m=await import('./lib.js');return m.run()}
+${entry}
+export function extra(){return load.run()}`,
+        },
+        bundledParseWorker,
+      );
+      const { counts } = await compareProject(fixture.repo, { workerPoolSize: 1 });
+      assert.equal(counts.CALLS, 8);
+      for (const mode of ['cold', 'reuse'] as const) {
+        const result = await fixture.run(mode);
+        if (mode === 'reuse') assert.equal(result.parseCacheHitFileCount, 4);
+        assert.deepEqual(
+          Array.from(result.graph.iterRelationshipsByType('IMPORTS'), (e) => [
+            e.sourceId,
+            e.targetId,
+          ]).sort(),
+          [
+            ['File:app.' + ext, 'File:barrel.' + ext],
+            ['File:app.' + ext, 'File:lib.' + ext],
+            ['File:barrel.' + ext, 'File:lib.' + ext],
+          ],
+        );
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+}
 
 it('preserves the two meanings of type and from in import bindings across replay', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-import-names-'));
@@ -2496,6 +2552,688 @@ export function use() { return a() + b(); }`,
 });
 
 it.each([node, { module: 'Node16', moduleResolution: 'Node16' }, bundler])(
+  'checks installed files and nearer package links under $module across replay',
+  async (mode) => {
+    const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-package-link-files-'));
+    try {
+      const use = (name: string) =>
+        "import { draw } from '" + name + "'; export function paint(){ return draw(); }";
+      const fixture = await createFileResultsFixture(
+        root,
+        {
+          'tsconfig.json': JSON.stringify({
+            compilerOptions: { ...options, ...mode, allowJs: true },
+          }),
+          'package.json': JSON.stringify({ type: 'module', workspaces: ['packages/*'] }),
+          'entry.mts': use('@demo/one'),
+          'declared.mts': use('declared'),
+          'app/script.cts': use('script-api'),
+          'app/select.cts': use('public-api'),
+          'app/strict.mts': use('public-api'),
+          'app/use.cts': use('@demo/one'),
+          'missing.mts': use('hidden'),
+          'exported.cts': use('public-api'),
+          'packages/one/package.json': JSON.stringify({ name: '@demo/one', main: '.' }),
+          'packages/one/index.ts': draw,
+          'packages/one.ts': draw,
+          'packages/hidden/package.json': JSON.stringify({ name: 'hidden', types: '.' }),
+          'packages/hidden/index.ts': draw,
+          'packages/exposed/package.json': JSON.stringify({
+            name: 'public-api',
+            exports: './selected.js',
+          }),
+          'packages/exposed/selected.ts': draw,
+          'packages/script/package.json': JSON.stringify({
+            name: 'script-api',
+            exports: './index.js',
+          }),
+          'packages/script/index.js': 'function draw(){return 1}\nmodule.exports={draw};',
+          'bridges/script.cjs': 'function draw(){return 2}\nmodule.exports={draw};',
+          'packages/declared/package.json': JSON.stringify({ name: 'declared', types: '.' }),
+          'packages/declared/index.ts': draw,
+          'bridges/declared.d.ts': 'export declare function draw(): number;',
+          'bridges/declared.ts': draw,
+          'bridges/hidden.d.ts': 'export declare function draw(): number;',
+          'bridges/hidden.ts': draw,
+          'bridges/current.ts': draw,
+          'packages/current.ts': draw,
+          'bridges/next.ts': draw,
+        },
+        bundledParseWorker,
+      );
+      const file = (name: string) => path.join(fixture.repo, name);
+      await mkdir(file('node_modules/@demo'), { recursive: true });
+      await mkdir(file('app/node_modules/@demo'), { recursive: true });
+      for (const prefix of ['', 'app/'])
+        await symlink(file('packages/one'), file(prefix + 'node_modules/@demo/one'), 'junction');
+      await symlink(file('packages/hidden'), file('node_modules/hidden'), 'junction');
+      await symlink(file('packages/exposed'), file('node_modules/public-api'), 'junction');
+      await writeFile(file('node_modules/hidden.d.ts'), 'export declare function draw(): number;');
+      await symlink(file('packages/declared'), file('node_modules/declared'), 'junction');
+      await symlink(file('bridges/declared.d.ts'), file('node_modules/declared.d.ts'), 'file');
+      await symlink(file('bridges/hidden.d.ts'), file('node_modules/public-api.d.ts'), 'file');
+      await symlink(file('bridges/hidden.d.ts'), file('node_modules/@demo/one.d.ts'), 'file');
+      await symlink(file('packages/script'), file('node_modules/script-api'), 'junction');
+      await symlink(file('bridges/script.cjs'), file('app/node_modules/script-api.js'), 'file');
+      await symlink(file('bridges/current.ts'), file('app/node_modules/public-api.ts'), 'file');
+      const link = file('node_modules/@demo/one.ts');
+      const settings = async () =>
+        Array.from((await readJsResolutionInputs(fixture.repo)).settings);
+      const verify = async (state: 'cold' | 'reuse', bridge: string) => {
+        const trace = compilerImportTrace(fixture.repo, file('tsconfig.json'));
+        const targets = [
+          ['app/script.cts', 'script-api', 'bridges/script.cjs'],
+          ['app/select.cts', 'public-api', 'bridges/current.ts'],
+          [
+            'app/strict.mts',
+            'public-api',
+            mode.moduleResolution === 'Bundler'
+              ? 'bridges/current.ts'
+              : 'packages/exposed/selected.ts',
+          ],
+          ['app/use.cts', '@demo/one', 'packages/one/index.ts'],
+          ['declared.mts', 'declared', 'bridges/declared.d.ts'],
+          ['entry.mts', '@demo/one', bridge],
+          ['exported.cts', 'public-api', 'packages/exposed/selected.ts'],
+        ];
+        for (const [from, specifier, target] of targets)
+          assert.equal(trace.get(file(from))?.get(specifier), file(target));
+        assert.equal(
+          trace.get(file('missing.mts'))?.get('hidden'),
+          file('node_modules/hidden.d.ts'),
+        );
+        const result = await fixture.run(state);
+        assert.deepEqual(
+          edgeIds(result.graph, 'IMPORTS'),
+          targets.map(([source, , target]) => ['File:' + source, 'File:' + target]),
+        );
+        assert.deepEqual(
+          edgeIds(result.graph, 'CALLS'),
+          targets.map(([source, , target]) => [
+            'Function:' + source + ':paint',
+            'Function:' + target + ':draw',
+          ]),
+        );
+        if (state === 'reuse') assert.equal(result.reparsedFileCount, 0);
+      };
+      // Preserve the raw parent segment. Normalizing before the filesystem
+      // follows "jump" can choose bridges/current.ts over packages/current.ts.
+      await symlink(file('packages/one'), file('bridges/jump'), 'junction');
+      const redirected = file('bridges/jump') + path.sep + '..' + path.sep + 'current.ts';
+      await symlink(redirected, file('bridges/current-alias.ts'), 'file');
+      await symlink(file('bridges/current-alias.ts'), link, 'file');
+      const declarations = (await walkRepositoryPaths(fixture.repo))
+        .map((item) => item.path)
+        .filter((file) => file.endsWith('.d.ts'));
+      assert.deepEqual(declarations, ['bridges/declared.d.ts']);
+      const initial = await settings();
+      const current = path
+        .relative(fixture.repo, await realpath(link))
+        .split(path.sep)
+        .join('/');
+      await verify('cold', current);
+      await rm(link);
+      await symlink(file('bridges/next.ts'), link, 'file');
+      assert.notDeepEqual(await settings(), initial);
+      await verify('reuse', 'bridges/next.ts');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it.each([
+  { label: 'an ordinary link', fields: {}, peers: false, esm: 'index' },
+  { label: 'an export map', fields: { exports: './selected.js' }, peers: true, esm: 'selected' },
+  { label: 'a main file probe', fields: { main: '.' }, peers: true, esm: 'bridge' },
+  { label: 'a types file probe', fields: { types: '.' }, peers: true, esm: 'bridge' },
+  { label: 'a types directory probe', fields: { types: './' }, peers: true, esm: 'index' },
+])('keeps consumer-local root installations scoped for $label', async ({ fields, peers, esm }) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-local-root-'));
+  try {
+    const name = '@demo/host';
+    const entry = 'exports' in fields ? 'selected' : 'index';
+    const direct = peers && !('exports' in fields);
+    const native = direct ? 'bridge.cjs' : entry + '.js';
+    const source = "import { draw } from '@demo/host'; export function paint(){return draw()}";
+    const script = 'function draw(){return 1}\nmodule.exports={draw};\n';
+    const fixture = await createFileResultsFixture(
+      root,
+      {
+        'package.json': JSON.stringify({
+          name,
+          main: './index.js',
+          ...fields,
+        }),
+        'tsconfig.json': JSON.stringify({ compilerOptions: { ...options, ...node } }),
+        'index.ts': draw,
+        'index.js': script,
+        'selected.ts': draw,
+        'selected.js': script,
+        'bridge.ts': draw,
+        'bridge.cjs': script,
+        'linked/package.json': '{}',
+        'linked/use.cjs':
+          "const {draw}=require('@demo/host');function paint(){return draw()}module.exports={paint};",
+        'linked/use.cts': source,
+        'linked/use.mts': source,
+        'other/package.json': '{}',
+        'other/use.cts': source,
+        'peer/package.json': '{}',
+        'peer/use.cts': source,
+        'peer/use.mts': source,
+      },
+      bundledParseWorker,
+    );
+    const file = (pathInRepo: string) => path.join(fixture.repo, pathInRepo);
+    await mkdir(file('linked/node_modules/@demo'), { recursive: true });
+    await symlink(fixture.repo, file('linked/node_modules/@demo/host'), 'junction');
+    if (peers) {
+      await symlink(file('bridge.ts'), file('linked/node_modules/@demo/host.ts'), 'file');
+      await symlink(file('bridge.cjs'), file('linked/node_modules/@demo/host.js'), 'file');
+      // A consumer with only a file can use require. NodeNext import cannot
+      // borrow the other consumer's package to resolve a bare file.
+      await mkdir(file('peer/node_modules/@demo'), { recursive: true });
+      await symlink(file('bridge.ts'), file('peer/node_modules/@demo/host.ts'), 'file');
+    }
+    const trace = compilerImportTrace(fixture.repo, file('tsconfig.json'));
+    const targets = [['linked/use.cjs', native]];
+    assert.equal(createRequire(file('linked/use.cjs')).resolve(name), file(native));
+    for (const [from, target] of [
+      ['linked/use.cts', direct ? 'bridge.ts' : entry + '.ts'],
+      ['linked/use.mts', esm + '.ts'],
+      ['other/use.cts', undefined],
+      ['peer/use.cts', peers ? 'bridge.ts' : undefined],
+      ['peer/use.mts', undefined],
+    ] as const) {
+      assert.equal(trace.get(file(from))?.get(name), target && file(target));
+      if (target) targets.push([from, target]);
+    }
+    for (const state of ['cold', 'reuse'] as const) {
+      const result = await fixture.run(state);
+      assert.deepEqual(
+        edgeIds(result.graph, 'IMPORTS'),
+        targets.map(([from, target]) => ['File:' + from, 'File:' + target]),
+      );
+      assert.deepEqual(
+        edgeIds(result.graph, 'CALLS'),
+        targets.map(([from, target]) => [
+          'Function:' + from + ':paint',
+          'Function:' + target + ':draw',
+        ]),
+      );
+      if (state === 'reuse') assert.equal(result.reparsedFileCount, 0);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('checks nearer typed files before excluded outer packages and script fallbacks', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-outer-package-'));
+  try {
+    const source = "import { draw } from 'host'; export function paint(){return draw()}";
+    const fixture = await createFileResultsFixture(
+      root,
+      {
+        'package.json': JSON.stringify({ name: 'host', main: './decoy.js' }),
+        'tsconfig.json': JSON.stringify({ compilerOptions: { ...options, ...node } }),
+        'decoy.ts': draw,
+        'bridge.ts': draw,
+        'bridge.cjs': 'function draw(){return 1}\nmodule.exports={draw};\n',
+        'node_modules/host/package.json': JSON.stringify({ name: 'host', types: './index.ts' }),
+        'node_modules/host/index.ts': draw,
+        'app/use.cts': source,
+        'app/use.mts': source,
+        'app/use.cjs':
+          "const {draw}=require('host');function paint(){return draw()}module.exports={paint};",
+        'script/use.cts': source,
+      },
+      bundledParseWorker,
+    );
+    const file = (name: string) => path.join(fixture.repo, name);
+    for (const dir of ['app', 'script']) {
+      await mkdir(file(dir + '/node_modules'));
+      await symlink(file('bridge.cjs'), file(dir + '/node_modules/host.js'), 'file');
+    }
+    await symlink(file('bridge.ts'), file('app/node_modules/host.ts'), 'file');
+    const trace = compilerImportTrace(fixture.repo, file('tsconfig.json'));
+    assert.equal(createRequire(file('app/use.cjs')).resolve('host'), file('bridge.cjs'));
+    assert.equal(trace.get(file('app/use.cts'))?.get('host'), file('bridge.ts'));
+    // NodeNext ESM and the compiler's typed pass before script fallback must
+    // both stop at the excluded installation, leaving the graph unresolved.
+    for (const from of ['app/use.mts', 'script/use.cts'])
+      assert.equal(trace.get(file(from))?.get('host'), file('node_modules/host/index.ts'));
+    for (const state of ['cold', 'reuse'] as const) {
+      const result = await fixture.run(state);
+      assert.deepEqual(edgeIds(result.graph, 'IMPORTS'), [
+        ['File:app/use.cjs', 'File:bridge.cjs'],
+        ['File:app/use.cts', 'File:bridge.ts'],
+      ]);
+      assert.deepEqual(edgeIds(result.graph, 'CALLS'), [
+        ['Function:app/use.cjs:paint', 'Function:bridge.cjs:draw'],
+        ['Function:app/use.cts:paint', 'Function:bridge.ts:draw'],
+      ]);
+      if (state === 'reuse') assert.equal(result.reparsedFileCount, 0);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('verifies chained package links against physical and native owners', async () => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'gitnexus-link-owners-')));
+  try {
+    const manifest = JSON.stringify({ name: 'host', exports: './chosen.js' });
+    const script = 'function draw(){return 1}\nmodule.exports={draw};\n';
+    const source = "import {draw} from 'host';export function paint(){return draw()}";
+    const consumer =
+      "const {draw}=require('host');function paint(){return draw()}module.exports={paint};";
+    writeFixtureRepo(root, {
+      'outside/package.json': JSON.stringify({ name: 'host', exports: './foreign.js' }),
+      'outside/foreign.ts': draw,
+      'outside/foreign.js': script,
+    });
+    const files: Record<string, string> = {
+      'tsconfig.json': JSON.stringify({ compilerOptions: { ...options, ...node } }),
+      'package.json': manifest,
+      'chosen.ts': draw,
+      'chosen.js': script,
+      'node_modules/hidden/package.json': manifest,
+      'node_modules/hidden/chosen.ts': draw,
+      'node_modules/hidden/chosen.js': script,
+    };
+    const dirs = ['chain', 'cycle', 'foreign', 'reverse', 'same', 'wrong'];
+    for (const dir of dirs) {
+      files[dir + '/package.json'] = '{}';
+      files[dir + '/use.cts'] = source;
+      files[dir + '/use.cjs'] = consumer;
+    }
+    const fixture = await createFileResultsFixture(root, files, bundledParseWorker);
+    const file = (name: string) => path.resolve(fixture.repo, name);
+    const outside = file('../outside');
+    const link = async (dir: string, raw: string) => {
+      await mkdir(file(dir + '/node_modules'));
+      await symlink(raw, file(dir + '/node_modules/host'), 'dir');
+    };
+    await mkdir(file('../outside/deeper'));
+    await mkdir(file('deeper'));
+    await symlink(fixture.repo, file('alias'), 'junction');
+    await symlink(file('loop'), file('loop'), 'dir');
+    await symlink(file('../outside/deeper'), file('jump'), 'junction');
+    await symlink(file('deeper'), file('here'), 'junction');
+    await symlink(file('deeper'), file('node_modules/hidden/jump'), 'junction');
+    await link('chain', file('alias'));
+    await link('cycle', file('loop'));
+    await link('foreign', outside);
+    // A parent segment after a symlink can change the package in either
+    // direction. Normalization alone cannot establish the manifest owner.
+    const parent = path.sep + '..';
+    await link('reverse', file('node_modules/hidden/jump') + parent);
+    await link('same', file('here') + parent);
+    await link('wrong', file('jump') + parent);
+    const native = (dir: string) => createRequire(file(dir + '/use.cjs')).resolve('host');
+    assert.equal(native('chain'), file('chosen.js'));
+    assert.throws(
+      () => native('cycle'),
+      (e: NodeJS.ErrnoException) =>
+        e.code === 'MODULE_NOT_FOUND' || e.code === 'ERR_INVALID_PACKAGE_CONFIG',
+    );
+    assert.equal(native('foreign'), file('../outside/foreign.js'));
+    const reversed = realpathSync(file('reverse/node_modules/host'));
+    assert.equal(native('reverse'), path.join(reversed, 'chosen.js'));
+    assert.equal(native('same'), file('chosen.js'));
+    const wrong = await realpath(file('wrong/node_modules/host'));
+    if (wrong !== realpathSync(file('wrong/node_modules/host')))
+      assert.throws(() => native('wrong'), { code: 'ENOENT' });
+    else
+      assert.equal(
+        native('wrong'),
+        path.join(wrong, wrong === outside ? 'foreign.js' : 'chosen.js'),
+      );
+    const settings = async () => Array.from((await readJsResolutionInputs(fixture.repo)).settings);
+    const verify = async (state: 'cold' | 'reuse') => {
+      const trace = compilerImportTrace(fixture.repo, file('tsconfig.json'));
+      const targets: string[][] = [];
+      for (const dir of dirs) {
+        const ts = dir + '/use.cts';
+        const owner =
+          dir === 'cycle' ? undefined : await realpath(file(dir + '/node_modules/host'));
+        const target = owner && path.join(owner, owner === outside ? 'foreign.ts' : 'chosen.ts');
+        assert.equal(trace.get(file(ts))?.get('host'), target);
+        if (owner !== fixture.repo) continue;
+        if (dir !== 'reverse' || reversed === fixture.repo)
+          targets.push([dir + '/use.cjs', 'chosen.js']);
+        targets.push([ts, 'chosen.ts']);
+      }
+      const { graph, reparsedFileCount } = await fixture.run(state);
+      assert.deepEqual(
+        edgeIds(graph, 'IMPORTS'),
+        targets.map(([from, to]) => ['File:' + from, 'File:' + to]),
+      );
+      assert.deepEqual(
+        edgeIds(graph, 'CALLS'),
+        targets.map(([from, to]) => ['Function:' + from + ':paint', 'Function:' + to + ':draw']),
+      );
+      if (state === 'reuse') assert.equal(reparsedFileCount, 0);
+    };
+    const initial = await settings();
+    await verify('cold');
+    await rm(file('alias'));
+    await symlink(outside, file('alias'), 'junction');
+    assert.notDeepEqual(await settings(), initial);
+    await verify('reuse');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it.each(['node_modules', 'node_modules/@demo'])(
+  'checks the owner beyond a linked %s parent and preserves nearer installations',
+  async (parent) => {
+    const root = await realpath(await mkdtemp(path.join(tmpdir(), 'gitnexus-install-parent-')));
+    try {
+      const name = parent === 'node_modules' ? 'host' : '@demo/host';
+      const member = name === 'host' ? '' : 'packages/lib/';
+      const manifest = JSON.stringify({ name, exports: './chosen.js' });
+      const script = 'function draw(){return 1}\nmodule.exports={draw};\n';
+      writeFixtureRepo(root, {
+        'outside/package.json': manifest,
+        'outside/chosen.ts': draw,
+        'outside/chosen.js': script,
+      });
+      const source = "import {draw} from '" + name + "';export function paint(){return draw()}";
+      const consumer =
+        "const {draw}=require('" +
+        name +
+        "');function paint(){return draw()}module.exports={paint};";
+      const fixture = await createFileResultsFixture(
+        root,
+        {
+          'tsconfig.json': JSON.stringify({ compilerOptions: { ...options, ...node } }),
+          ...(member && { 'package.json': JSON.stringify({ workspaces: ['packages/*'] }) }),
+          [member + 'package.json']: manifest,
+          [member + 'chosen.ts']: draw,
+          [member + 'chosen.js']: script,
+          'far/package.json': '{}',
+          'far/use.cts': source,
+          'far/use.cjs': consumer,
+          'near/package.json': '{}',
+          'near/use.cts': source,
+          'near/use.cjs': consumer,
+        },
+        bundledParseWorker,
+      );
+      const file = (s: string) => path.resolve(fixture.repo, s);
+      const link = file(parent);
+      const outside = file('../outside/' + parent);
+      const inside = file('other/' + parent);
+      const nearer = file('near/' + parent);
+      for (const dir of [outside, inside, nearer, path.dirname(link)])
+        await mkdir(dir, { recursive: true });
+      await symlink(path.relative(outside, file('../outside')), path.join(outside, 'host'), 'dir');
+      for (const dir of [inside, nearer])
+        await symlink(file(member), path.join(dir, 'host'), 'junction');
+      await symlink(outside, link, 'junction');
+      assert.equal(createRequire(file('far/use.cjs')).resolve(name), file('../outside/chosen.js'));
+      assert.equal(createRequire(file('near/use.cjs')).resolve(name), file(member + 'chosen.js'));
+      const verify = async (selected: 'outside' | 'inside' | 'cycle') => {
+        const trace = compilerImportTrace(fixture.repo, file('tsconfig.json'));
+        const chosen = member + 'chosen.ts';
+        const target = selected === 'outside' ? '../outside/chosen.ts' : chosen;
+        assert.equal(
+          trace.get(file('far/use.cts'))?.get(name),
+          selected === 'cycle' ? undefined : file(target),
+        );
+        assert.equal(trace.get(file('near/use.cts'))?.get(name), file(chosen));
+        const mode = selected === 'outside' ? 'cold' : 'reuse';
+        const { graph, reparsedFileCount } = await fixture.run(mode);
+        const dirs = selected === 'inside' ? ['far', 'near'] : ['near'];
+        const targets = dirs.flatMap((dir) => [
+          [dir + '/use.cjs', member + 'chosen.js'],
+          [dir + '/use.cts', chosen],
+        ]);
+        assert.deepEqual(
+          edgeIds(graph, 'IMPORTS'),
+          targets.map(([from, to]) => ['File:' + from, 'File:' + to]),
+        );
+        assert.deepEqual(
+          edgeIds(graph, 'CALLS'),
+          targets.map(([from, to]) => ['Function:' + from + ':paint', 'Function:' + to + ':draw']),
+        );
+        if (mode === 'reuse') assert.equal(reparsedFileCount, 0);
+        return Array.from((await readJsResolutionInputs(fixture.repo)).settings);
+      };
+      const before = await verify('outside');
+      await rm(link);
+      await symlink(inside, link, 'junction');
+      const exposed = await verify('inside');
+      assert.notDeepEqual(exposed, before);
+      await rm(link);
+      await symlink(link, link, 'dir');
+      assert.notDeepEqual(await verify('cycle'), exposed);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it('bounds a lexical file alias cycle without losing the compiler target', async () => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'gitnexus-link-cycle-')));
+  try {
+    const fixture = await createFileResultsFixture(
+      root,
+      {
+        'tsconfig.json': JSON.stringify({ compilerOptions: { ...options, ...node } }),
+        'package.json': JSON.stringify({ name: 'host' }),
+        'app/package.json': '{}',
+        'app/use.cts': "import {draw} from 'host';export function paint(){return draw()}",
+        'app/use.cjs':
+          "const {draw}=require('host');function paint(){return draw()}module.exports={paint};",
+        'bridges/host.js': 'function draw(){return 1}\nmodule.exports={draw};\n',
+        'broken/package.json': '{}',
+        'broken/use.cts': "import {draw} from 'host';export function paint(){return draw()}",
+        'broken/use.cjs':
+          "const {draw}=require('host');function paint(){return draw()}module.exports={paint};",
+        'broken/decoy.js': 'function draw(){return 2}\nmodule.exports={draw};\n',
+      },
+      bundledParseWorker,
+    );
+    const file = (name: string) => path.join(fixture.repo, name);
+    await mkdir(file('bridges/deeper'));
+    await mkdir(file('app/node_modules'));
+    await symlink(file('bridges/deeper'), file('app/node_modules/jump'), 'junction');
+    const link = file('app/node_modules/host.js');
+    await symlink(
+      file('app/node_modules/jump') + path.sep + '..' + path.sep + 'host.js',
+      link,
+      'file',
+    );
+    // The native spelling follows a second link. Its missing intermediate
+    // directory makes that link unusable even though removing it names a file.
+    await mkdir(file('broken/node_modules'));
+    await symlink(file('bridges/deeper'), file('broken/jump'), 'junction');
+    await symlink(
+      file('broken/jump') + path.sep + '..' + path.sep + 'host.js',
+      file('broken/node_modules/host.js'),
+      'file',
+    );
+    await symlink(
+      file('broken/missing') + path.sep + '..' + path.sep + 'decoy.js',
+      file('broken/host.js'),
+      'file',
+    );
+    const trace = compilerImportTrace(fixture.repo, file('tsconfig.json'));
+    for (const dir of ['app', 'broken'])
+      assert.equal(trace.get(file(dir + '/use.cts'))?.get('host'), file('bridges/host.js'));
+    // Check the host's parent order on the acyclic prefix alone. The
+    // whole file spelling can loop on hosts that collapse parents first.
+    const physical = realpathSync(file('broken/jump') + path.sep + '..') === file('bridges');
+    const from = (dir: string) => createRequire(file(dir + '/use.cjs')).resolve('host');
+    assert.equal(from('app'), physical ? file('bridges/host.js') : link);
+    if (physical) assert.equal(from('broken'), file('bridges/host.js'));
+    else assert.throws(() => from('broken'), { code: 'ENOENT' });
+    const callers = physical
+      ? ['app/use.cjs', 'app/use.cts', 'broken/use.cjs', 'broken/use.cts']
+      : ['app/use.cts', 'broken/use.cts'];
+    for (const state of ['cold', 'reuse'] as const) {
+      const result = await fixture.run(state);
+      assert.deepEqual(
+        edgeIds(result.graph, 'IMPORTS'),
+        callers.map((name) => ['File:' + name, 'File:bridges/host.js']),
+      );
+      assert.deepEqual(
+        edgeIds(result.graph, 'CALLS'),
+        callers.map((name) => ['Function:' + name + ':paint', 'Function:bridges/host.js:draw']),
+      );
+      if (state === 'reuse') assert.equal(result.reparsedFileCount, 0);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it.each([node, bundler])(
+  'retains root declaration targets only for linked $module consumers',
+  async (mode) => {
+    const root = await realpath(await mkdtemp(path.join(tmpdir(), 'gitnexus-local-declarations-')));
+    try {
+      const declaration = 'export declare function draw():number;\n';
+      const fixture = await createFileResultsFixture(
+        root,
+        {
+          'tsconfig.json': JSON.stringify({ compilerOptions: { ...options, ...mode } }),
+          'package.json': JSON.stringify({
+            name: 'host',
+            types: './entry.d.ts',
+            typesVersions: {
+              '*': { 'entry.d.ts': ['./mapped.d.ts'], feature: ['./modern.d.mts'] },
+            },
+          }),
+          'entry.d.ts': declaration,
+          'mapped.d.ts': declaration,
+          'mapped.ts': draw,
+          'modern.d.mts': declaration,
+          'modern.mts': draw,
+          'child/package.json': JSON.stringify({ types: './entry.d.ts' }),
+          'child/entry.d.ts': declaration,
+          'child/entry.ts': draw,
+          'nested/package.json': JSON.stringify({ main: './entry.d.ts' }),
+          'nested/entry.d.ts': declaration,
+          'nested/entry.ts': draw,
+          'unused.d.ts': declaration,
+          'unused.ts': draw,
+          'peer.ts': draw,
+          'app/package.json': '{}',
+          'app/use.cts': `import {draw as root} from 'host';
+import {draw as child} from 'host/child';
+import {draw as nested} from 'host/nested';
+import {draw as feature} from 'host/feature';
+export function paint(){return root()+child()+nested()+feature()}`,
+          'other/package.json': '{}',
+          'other/use.cts': "import {draw} from 'host';export function paint(){return draw()}",
+        },
+        bundledParseWorker,
+      );
+      const file = (name: string) => path.join(fixture.repo, name);
+      await mkdir(file('other/node_modules'));
+      await symlink(file('peer.ts'), file('other/node_modules/host.ts'), 'file');
+      const walked = async () =>
+        (await walkRepositoryPaths(fixture.repo))
+          .map((item) => item.path)
+          .filter((name) => name.includes('.d.'))
+          .sort();
+      assert.deepEqual(await walked(), ['entry.d.ts']);
+      await mkdir(file('app/node_modules'));
+      await symlink(fixture.repo, file('app/node_modules/host'), 'junction');
+      const targets = [
+        ['host/child', 'child/entry.d.ts'],
+        ['host', 'mapped.d.ts'],
+        ['host/feature', 'modern.d.mts'],
+        ['host/nested', 'nested/entry.d.ts'],
+      ];
+      const trace = compilerImportTrace(fixture.repo, file('tsconfig.json'));
+      for (const [name, target] of targets)
+        assert.equal(trace.get(file('app/use.cts'))?.get(name), file(target));
+      assert.equal(trace.get(file('other/use.cts'))?.get('host'), file('peer.ts'));
+      const selected = targets.map(([, target]) => target);
+      assert.deepEqual(await walked(), ['entry.d.ts', ...selected].sort());
+      for (const phase of ['cold', 'reuse'] as const) {
+        const result = await fixture.run(phase);
+        assert.deepEqual(edgeIds(result.graph, 'IMPORTS'), [
+          ...selected.map((target) => ['File:app/use.cts', 'File:' + target]),
+          ['File:other/use.cts', 'File:peer.ts'],
+        ]);
+        assert.deepEqual(edgeIds(result.graph, 'CALLS'), [
+          ...selected.map((target) => [
+            'Function:app/use.cts:paint',
+            'Function:' + target + ':draw',
+          ]),
+          ['Function:other/use.cts:paint', 'Function:peer.ts:draw'],
+        ]);
+        if (phase === 'reuse') assert.equal(result.reparsedFileCount, 0);
+      }
+      await rm(file('app/node_modules/host'));
+      assert.deepEqual(await walked(), ['entry.d.ts']);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it('keeps native linked files separate from legacy ESM main URLs', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-native-link-files-'));
+  try {
+    const script = 'function draw(){return 1}\nmodule.exports={draw};\n';
+    const fixture = await createFileResultsFixture(
+      root,
+      {
+        'package.json': JSON.stringify({ workspaces: ['packages/*'] }),
+        'packages/owned/package.json': JSON.stringify({ name: 'owned', main: '.' }),
+        'packages/owned/index.js': script,
+        'packages/hidden/package.json': JSON.stringify({ name: 'hidden', main: '.' }),
+        'packages/hidden/index.js': script,
+        'bridge.cjs': script,
+        'packages/bridge.cjs': script,
+        'use.cjs':
+          "const {draw}=require('owned');function paint(){return draw()}module.exports={paint};",
+        'hidden.cjs':
+          "const {draw}=require('hidden');function paint(){return draw()}module.exports={paint};",
+        'esm.mjs': "import { draw } from 'owned'; export function paint(){return draw()}",
+      },
+      bundledParseWorker,
+    );
+    const file = (name: string) => path.join(fixture.repo, name);
+    await mkdir(file('node_modules'));
+    for (const name of ['owned', 'hidden'])
+      await symlink(file('packages/' + name), file('node_modules/' + name), 'junction');
+    await symlink(file('packages/owned'), file('jump'), 'junction');
+    const redirected = file('jump') + path.sep + '..' + path.sep + 'bridge.cjs';
+    await symlink(redirected, file('bridge-alias.cjs'), 'file');
+    await symlink(file('bridge-alias.cjs'), file('node_modules/owned.js'), 'file');
+    await writeFile(file('node_modules/hidden.js'), script);
+    const req = createRequire(file('use.cjs'));
+    const bridge = realpathSync(file('bridge-alias.cjs'));
+    assert.equal(req.resolve('owned'), bridge);
+    const target = path.relative(fixture.repo, bridge).split(path.sep).join('/');
+    assert.equal(req.resolve('hidden'), file('node_modules/hidden.js'));
+    await assert.rejects(import(pathToFileURL(file('esm.mjs')).href), {
+      code: 'ERR_MODULE_NOT_FOUND',
+    });
+    for (const state of ['cold', 'reuse'] as const) {
+      const result = await fixture.run(state);
+      assert.deepEqual(edgeIds(result.graph, 'IMPORTS'), [['File:use.cjs', 'File:' + target]]);
+      assert.deepEqual(edgeIds(result.graph, 'CALLS'), [
+        ['Function:use.cjs:paint', 'Function:' + target + ':draw'],
+      ]);
+      if (state === 'reuse') assert.equal(result.reparsedFileCount, 0);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it.each([node, { module: 'Node16', moduleResolution: 'Node16' }, bundler])(
   'keeps $module root entry probes inside linked package directories',
   async (mode) => {
     const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-package-own-root-'));
@@ -2588,3 +3326,497 @@ import {draw as folder} from 'one/folder';`,
     }
   },
 );
+
+it.each([node, { module: 'Node16', moduleResolution: 'Node16' }, bundler])(
+  'selects versioned root and subpath declarations under $module without overriding exports',
+  async (mode) => {
+    const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-types-versions-'));
+    try {
+      // An oracle upgrade must not silently change the modeled package host.
+      const { version } = createRequire(import.meta.url)('typescript/package.json') as {
+        version: string;
+      };
+      const fixture = await createFileResultsFixture(
+        root,
+        {
+          'tsconfig.json': JSON.stringify({ compilerOptions: { ...options, ...mode } }),
+          'package.json': JSON.stringify({ type: 'module', workspaces: ['packages/*'] }),
+          'use.ts': `import {draw as first} from 'versioned';
+import {draw as second} from 'versioned/feature.js';
+import {draw as third} from 'versioned/lib/item.js';
+import {draw as fourth} from 'declarations';
+import {draw as fifth} from 'mapped';
+import {draw as sixth} from 'versioned/lib/folder';
+import {draw as seventh} from 'definitions';
+import {draw as eighth} from 'versioned/lib/x/../only.js';
+export function paint() { return first() + second() + third() + fourth() + fifth() + sixth() + seventh() + eighth(); }`,
+          'packages/versioned/package.json': JSON.stringify({
+            name: 'versioned',
+            types: '.',
+            typesVersions: {
+              '>99': { '*': ['wrong.ts'] },
+              [version]: {
+                '*': ['missing/*', 'current/*'],
+                'lib/*': ['api/*'],
+                'feature.js': ['selected.ts'],
+              },
+              '*': { '*': ['wrong.ts'] },
+            },
+          }),
+          'packages/versioned/index.ts': draw,
+          'packages/versioned/current/index.ts': draw,
+          'packages/versioned/current.ts': draw,
+          'packages/versioned/api/folder/current/index.ts': draw,
+          'packages/versioned/api/folder/index.ts': draw,
+          'packages/versioned/current/feature.ts': draw,
+          'packages/versioned/current/lib/item.ts': draw,
+          'packages/versioned/feature.ts': draw,
+          'packages/versioned/selected.ts': draw,
+          'packages/versioned/lib/item.ts': draw,
+          'packages/versioned/api/item.ts': draw,
+          'packages/versioned/api/only.ts': draw,
+          'packages/versioned/lib/only.ts': draw,
+          'packages/versioned/wrong.ts': draw,
+          'packages/declarations/package.json': JSON.stringify({
+            name: 'declarations',
+            types: './api.d.ts',
+            typesVersions: { '>=7.0 <8': { 'api.d.ts': ['current.d.ts'] } },
+          }),
+          'packages/declarations/api.d.ts': 'export declare function draw(): number;',
+          'packages/declarations/current.d.ts': 'export declare function draw(): number;',
+          'packages/declarations/current.ts': draw,
+          'packages/definitions/package.json': JSON.stringify({
+            name: 'definitions',
+            types: 'lib/index.d.ts',
+            typesVersions: { '>=7.1.2-beta <8.0.0-0': { '*': ['v/*'] } },
+          }),
+          'packages/definitions/lib/index.d.ts': 'export declare function draw(): number;',
+          'packages/definitions/v/lib/index.d.ts': 'export declare function draw(): number;',
+          'packages/definitions/v/lib/index.ts': draw,
+          'packages/definitions/v/lib/decoy.d.ts': 'export declare function draw(): number;',
+          'packages/definitions/v/lib/decoy.ts': draw,
+          'packages/mapped/package.json': JSON.stringify({
+            name: 'mapped',
+            exports: './public.js',
+            typesVersions: { '*': { '*': ['wrong.ts'] } },
+          }),
+          'packages/mapped/public.ts': draw,
+          'packages/mapped/wrong.ts': draw,
+        },
+        bundledParseWorker,
+      );
+      const { counts } = await compareProject(fixture.repo);
+      assert.equal(counts.CALLS, 8);
+      assert.equal(counts.IMPORTS, 8);
+      const walked = await walkRepositoryPaths(fixture.repo);
+      assert.deepEqual(
+        walked
+          .map((file) => file.path)
+          .filter((file) => file.startsWith('packages/definitions/v/') && file.endsWith('.d.ts')),
+        ['packages/definitions/v/lib/index.d.ts'],
+      );
+      const targets = [
+        'versioned/current/index.ts',
+        'versioned/api/only.ts',
+        'definitions/v/lib/index.d.ts',
+        'versioned/api/folder/current/index.ts',
+        'versioned/selected.ts',
+        'versioned/api/item.ts',
+        'declarations/current.d.ts',
+        'mapped/public.ts',
+      ];
+      for (const phase of ['cold', 'reuse'] as const) {
+        const result = await fixture.run(phase);
+        assert.deepEqual(
+          Array.from(result.graph.iterRelationshipsByType('CALLS'), (edge) => edge.id).sort(),
+          targets
+            .map((file) => 'rel:CALLS:Function:use.ts:paint->Function:packages/' + file + ':draw')
+            .sort(),
+        );
+        if (phase === 'reuse') assert.equal(result.reparsedFileCount, 0);
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it('invalidates versioned paths and respects a nearer consumer compiler pin', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-versioned-types-refresh-'));
+  try {
+    const manifest = (file: string) =>
+      JSON.stringify({
+        name: 'versioned',
+        main: './runtime.js',
+        typesVersions: { '^7.1': { '*': [file] } },
+      });
+    const consumer = (version: string) =>
+      JSON.stringify({ devDependencies: { typescript: version } });
+    const use = "import {draw} from 'versioned'; export function paint() { return draw(); }";
+    const fixture = await createFileResultsFixture(
+      root,
+      {
+        'tsconfig.json': JSON.stringify({ compilerOptions: { ...options, ...node } }),
+        'package.json': JSON.stringify({
+          workspaces: ['packages/*'],
+          devDependencies: { typescript: '^7.1' },
+        }),
+        'entry.ts': use,
+        'app/package.json': consumer('7.1.2'),
+        ['z/'.repeat(26) + 'package.json']: consumer('6.0.2'),
+        ['z/'.repeat(26) + 'entry.ts']: use,
+        'app/entry.ts': use,
+        'packages/lib/package.json': manifest('old.ts'),
+        'packages/lib/old.ts': draw,
+        'packages/lib/next.ts': draw,
+        'packages/lib/runtime.js': 'exports.draw = function draw() { return 1; };',
+      },
+      bundledParseWorker,
+    );
+    const settings = async () => Array.from((await readJsResolutionInputs(fixture.repo)).settings);
+    const calls = async (
+      phase: 'cold' | 'reuse',
+      file: string,
+      readers = ['app/entry.ts', 'entry.ts'],
+    ) => {
+      const result = await fixture.run(phase);
+      assert.deepEqual(
+        Array.from(result.graph.iterRelationshipsByType('CALLS'), (edge) => edge.id).sort(),
+        readers.map(
+          (reader) =>
+            'rel:CALLS:Function:' + reader + ':paint->Function:packages/lib/' + file + ':draw',
+        ),
+      );
+      if (phase === 'reuse') assert.equal(result.reparsedFileCount, 0);
+    };
+    const initial = await settings();
+    await calls('cold', 'old.ts');
+    await writeFile(path.join(fixture.repo, 'packages/lib/package.json'), manifest('next.ts'));
+    const updated = await settings();
+    assert.notDeepEqual(updated, initial);
+    await calls('reuse', 'next.ts');
+    await writeFile(path.join(fixture.repo, 'app/package.json'), consumer('6.0.2'));
+    assert.notDeepEqual(await settings(), updated);
+    await calls('reuse', 'next.ts', ['entry.ts']);
+    const workspacePackages = await loadNodeWorkspacePackages(fixture.repo, { fresh: true });
+    assert.equal(
+      resolveTsModule('versioned', {
+        fromFile: 'app/native.cjs',
+        loader: 'require',
+        tsconfigs: null,
+        workspacePackages,
+        allFilePaths: new Set(['packages/lib/runtime.js', 'packages/lib/next.ts']),
+      }),
+      'packages/lib/runtime.js',
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('bounds nested typesVersions substitutions before trying a lower priority file', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-versioned-redirects-'));
+  try {
+    const targets = Array.from({ length: 128 }, (_, i) => 'r' + i + '/*');
+    writeFixtureRepo(root, {
+      'package.json': JSON.stringify({ workspaces: ['packages/*'] }),
+      'packages/pkg/package.json': JSON.stringify({
+        name: 'versions',
+        typesVersions: { '7.x.2': { '*': targets } },
+      }),
+      'packages/pkg/r0/early.ts': draw,
+      'packages/pkg/r127/late.ts': draw,
+      'packages/pkg/late.ts': draw,
+      'packages/pkg/r0/missing/other.ts': draw,
+      'packages/pkg/r1/missing/other.ts': draw,
+      'packages/pkg/r2/missing/other.ts': draw,
+    });
+    let probes = 0;
+    class CountedFiles extends Set<string> {
+      override has(file: string) {
+        probes++;
+        return super.has(file);
+      }
+    }
+    const ctx = {
+      allFilePaths: new CountedFiles([
+        'entry.ts',
+        'packages/pkg/r0/early.ts',
+        'packages/pkg/r127/late.ts',
+        'packages/pkg/late.ts',
+        'packages/pkg/r0/missing/other.ts',
+        'packages/pkg/r1/missing/other.ts',
+        'packages/pkg/r2/missing/other.ts',
+      ]),
+      fromFile: 'entry.ts',
+      tsconfigs: null,
+      workspacePackages: await loadNodeWorkspacePackages(root),
+    };
+    assert.equal(resolveTsModule('versions/early', ctx), 'packages/pkg/r0/early.ts');
+    assert.equal(resolveTsModule('versions/late', ctx), 'packages/pkg/r127/late.ts');
+    assert.ok(probes < 2048, 'excessive direct path probes: ' + probes);
+    probes = 0;
+    assert.equal(resolveTsModule('versions/missing', ctx), null);
+    assert.ok(probes < 4096, 'excessive versioned path probes: ' + probes);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it.each([bundler, node])(
+  'orders versioned package substitutions and script fallbacks under $module',
+  async (mode) => {
+    const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-versioned-order-'));
+    try {
+      const specifier = mode === bundler ? 'feature' : 'feature.js';
+      const fixture = await createFileResultsFixture(
+        root,
+        {
+          'tsconfig.json': JSON.stringify({
+            compilerOptions: { ...options, ...mode, allowJs: true },
+          }),
+          'package.json': JSON.stringify({ type: 'module', workspaces: ['packages/*'] }),
+          'use.ts': `import {draw as first} from 'colors/${specifier}';
+import {draw as second} from 'colors/literal';
+import {draw as third} from 'colors/special/a/b';
+import {draw as fourth} from 'colors/nested';
+import {draw as fifth} from 'colors/implicit';
+import {draw as sixth} from 'colors/types/a/b';
+import {draw as seventh} from 'colors/detail';
+import {draw as eighth} from 'colors/runtime/solo';
+export function paint() { return first() + second() + third() + fourth() + fifth() + sixth() + seventh() + eighth(); }`,
+          'packages/lib/package.json': JSON.stringify({
+            name: 'colors',
+            typesVersions: {
+              '*': {
+                '*': ['legacy/*', 'typed/*'],
+                literal: ['legacy/feature.js'],
+                'special/*': ['compat/*/../entry.ts'],
+                nested: ['lib/feature'],
+                implicit: ['legacy/implicit.d.ts'],
+                'types/*': ['types/*/../selected.d.ts'],
+                detail: ['./detail.d.ts'],
+                index: ['decl.d.ts', 'js/selected'],
+              },
+            },
+          }),
+          'packages/lib/legacy/feature.js': draw,
+          'packages/lib/legacy/implicit.js': draw,
+          'packages/lib/runtime/solo/js/selected.js': draw,
+          'packages/lib/runtime/solo/index.js': draw,
+          'packages/lib/types/a/selected.d.ts': 'export declare function draw(): number;',
+          'packages/lib/types/a/selected.ts': draw,
+          'packages/lib/types/a/other.d.ts': 'export declare function draw(): number;',
+          'packages/lib/types/a/other.ts': draw,
+          'packages/lib/detail.d.ts': 'export declare function draw(): number;',
+          'packages/lib/detail.ts': draw,
+          'packages/lib/typed/feature.ts': draw,
+          'packages/lib/compat/entry.ts': draw,
+          'packages/lib/compat/a/entry.ts': draw,
+          'packages/lib/lib/feature/decl.ts': draw,
+          'packages/lib/lib/feature/decl.d.ts': 'export declare function draw(): number;',
+          'packages/lib/lib/feature/decoy.ts': draw,
+          'packages/lib/lib/feature/decoy.d.ts': 'export declare function draw(): number;',
+          'packages/lib/lib/feature/index.ts': draw,
+        },
+        bundledParseWorker,
+      );
+      const { counts, pipeline } = await compareProject(fixture.repo);
+      assert.equal(counts.CALLS, 8);
+      const expected = [
+        'compat/a/entry.ts',
+        'detail.d.ts',
+        'legacy/feature.js',
+        'legacy/implicit.js',
+        'lib/feature/decl.d.ts',
+        'runtime/solo/js/selected.js',
+        'typed/feature.ts',
+        'types/a/selected.d.ts',
+      ].map((file) => ['Function:use.ts:paint', 'Function:packages/lib/' + file + ':draw']);
+      assert.deepEqual(edgeIds(pipeline.graph, 'CALLS'), expected);
+      const walked = await walkRepositoryPaths(fixture.repo);
+      assert.deepEqual(
+        walked
+          .map((f) => f.path)
+          .filter((f) => f.endsWith('.d.ts'))
+          .sort(),
+        [
+          'packages/lib/detail.d.ts',
+          'packages/lib/lib/feature/decl.d.ts',
+          'packages/lib/types/a/selected.d.ts',
+        ],
+      );
+      for (const phase of ['cold', 'reuse'] as const) {
+        const result = await fixture.run(phase);
+        assert.deepEqual(edgeIds(result.graph, 'CALLS'), expected);
+        if (phase === 'reuse') assert.equal(result.reparsedFileCount, 0);
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it.each([node, bundler])(
+  'retains rebased index declarations inside versioned package directories under $module',
+  async (mode) => {
+    const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-versioned-index-'));
+    try {
+      const declaration = 'export declare function draw(): number;';
+      const fixture = await createFileResultsFixture(
+        root,
+        {
+          'package.json': JSON.stringify({ type: 'module', workspaces: ['packages/*'] }),
+          'tsconfig.json': JSON.stringify({ compilerOptions: { ...options, ...mode } }),
+          'use.ts': `import {draw as first} from 'colors/one';
+import {draw as second} from 'colors/two';
+import {draw as third} from 'colors/three';
+export function paint(){return first()+second()+third()}
+`,
+          'packages/lib/package.json': JSON.stringify({
+            name: 'colors',
+            type: 'module',
+            typesVersions: {
+              '*': {
+                one: ['src/deep'],
+                two: ['src/a/inner/deep'],
+                three: ['narrow'],
+                index: ['../selected.d.ts', '../../selected.d.ts'],
+              },
+            },
+          }),
+          'packages/lib/src/deep/file.ts': draw,
+          'packages/lib/src/a/inner/deep/file.ts': draw,
+          'packages/lib/narrow/file.ts': draw,
+          'packages/lib/selected.ts': draw,
+          'packages/lib/selected.d.ts': declaration,
+          'packages/lib/src/selected.ts': draw,
+          'packages/lib/src/selected.d.ts': declaration,
+          'packages/lib/src/a/selected.ts': draw,
+          'packages/lib/src/a/selected.d.ts': declaration,
+          'packages/lib/src/spare.ts': draw,
+          'packages/lib/src/spare.d.ts': declaration,
+          'packages/peer/src/selected.ts': draw,
+          'packages/peer/src/selected.d.ts': declaration,
+          'packages/closed/package.json': JSON.stringify({
+            name: 'closed',
+            exports: './entry.js',
+            typesVersions: { '*': { index: ['../selected.d.ts'] } },
+          }),
+          'packages/closed/src/selected.ts': draw,
+          'packages/closed/src/selected.d.ts': declaration,
+        },
+        bundledParseWorker,
+      );
+      const { counts, pipeline } = await compareProject(fixture.repo);
+      assert.equal(counts.CALLS, 3);
+      const files = [
+        'packages/lib/selected.d.ts',
+        'packages/lib/src/a/selected.d.ts',
+        'packages/lib/src/selected.d.ts',
+      ];
+      const expected = files.map((file) => ['Function:use.ts:paint', 'Function:' + file + ':draw']);
+      assert.deepEqual(edgeIds(pipeline.graph, 'CALLS'), expected);
+      const walked = await walkRepositoryPaths(fixture.repo);
+      assert.deepEqual(
+        walked
+          .map((file) => file.path)
+          .filter((file) => file.endsWith('.d.ts'))
+          .sort(),
+        files,
+      );
+      for (const phase of ['cold', 'reuse'] as const) {
+        const result = await fixture.run(phase);
+        assert.deepEqual(edgeIds(result.graph, 'CALLS'), expected);
+        if (phase === 'reuse') assert.equal(result.reparsedFileCount, 0);
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it('keeps uncertain versioned dependencies terminal across private and legacy lookups', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-versioned-host-'));
+  try {
+    const imports = {
+      '#pinned': ['versions/early', './decoy.js'],
+      '#deep': ['versions/late', './decoy.js'],
+      '#outside': ['bounded/late', './decoy.js'],
+      '#absent': ['unlinked', './decoy.js'],
+    };
+    const files = {
+      'package.json': JSON.stringify({
+        workspaces: ['packages/*'],
+        devDependencies: { typescript: '7.1.2' },
+        imports,
+      }),
+      'app/package.json': JSON.stringify({ devDependencies: { typescript: '6.0.2' }, imports }),
+      'app/decoy.ts': draw,
+      'decoy.ts': draw,
+      'packages/pkg/package.json': JSON.stringify({
+        name: 'versions',
+        typesVersions: { '*': { '*': Array.from({ length: 128 }, (_, i) => 'r' + i + '/*') } },
+      }),
+      'packages/pkg/r0/early.ts': draw,
+      'packages/pkg/r0/late/other.ts': draw,
+      'packages/pkg/r1/late/other.ts': draw,
+      'packages/pkg/r2/late/other.ts': draw,
+      'packages/pkg/r3/late.ts': draw,
+      'packages/bounded/package.json': JSON.stringify({
+        name: 'bounded',
+        typesVersions: {
+          '*': {
+            late: ['a', 'b', 'c', 'decoy.ts'],
+            index: Array.from({ length: 128 }, (_, i) => '../../outside' + i),
+          },
+        },
+      }),
+      'packages/bounded/a/file.ts': draw,
+      'packages/bounded/b/file.ts': draw,
+      'packages/bounded/c/file.ts': draw,
+      'packages/bounded/decoy.ts': draw,
+      'packages/module/package.json': JSON.stringify({
+        name: 'esm',
+        type: 'module',
+        typesVersions: { '*': { index: ['v/selected'] } },
+      }),
+      'packages/module/v/selected.ts': draw,
+      'packages/module/feature/v/selected.js': draw,
+    };
+    writeFixtureRepo(root, files);
+    const ctx = {
+      fromFile: 'entry.ts',
+      tsconfigs: null,
+      allFilePaths: new Set(Object.keys(files)),
+      workspacePackages: await loadNodeWorkspacePackages(root),
+    };
+    const app = { ...ctx, fromFile: 'app/entry.ts' };
+    const legacy = { scopes: [{ dir: '', paths: [], baseUrl: null, moduleResolution: 'node10' }] };
+    const tsconfigs = {
+      scopes: [
+        { dir: '', paths: [], baseUrl: null, moduleResolution: 'nodenext', module: 'nodenext' },
+      ],
+    };
+    const typed = { ...ctx, tsconfigs };
+    const esm = { ...typed, fromFile: 'entry.mts' };
+    assert.equal(resolveTsModule('esm', typed), 'packages/module/v/selected.ts');
+    assert.equal(resolveTsModule('esm/feature', typed), 'packages/module/feature/v/selected.js');
+    assert.equal(resolveTsModule('esm', esm), null);
+    assert.equal(resolveTsModule('esm/feature', esm), null);
+    assert.equal(resolveTsModule('#absent', ctx), 'decoy.ts');
+    assert.equal(resolveTsModule('#pinned', ctx), 'packages/pkg/r0/early.ts');
+    // Rejected substitutions still count towards the nested lookup bound.
+    assert.equal(resolveTsModule('#outside', ctx), null);
+    assert.deepEqual(
+      [
+        resolveTsModule('#deep', ctx),
+        resolveTsModule('#pinned', app),
+        resolveTsModule('versions/early', { ...app, tsconfigs: legacy }),
+      ],
+      [null, null, null],
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

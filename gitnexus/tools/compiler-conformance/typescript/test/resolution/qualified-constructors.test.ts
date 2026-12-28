@@ -200,3 +200,108 @@ export function visible() { return new api.Open('ok').plain().read(); }`,
     ],
   );
 });
+
+for (const ext of ['js', 'ts', 'tsx']) {
+  const app = 'app.' + ext;
+  const lib = 'lib.' + ext;
+
+  it('tracks immutable computed constructor keys and their results in ' + ext, async (t) => {
+    const files = {
+      [lib]: 'export class Task { run() {} }',
+      [app]: `import * as registry from './lib.js';
+class Task { run() {} }
+class Other { run() {} }
+const map = { Task, Secondary: Other };
+const key = 'Task';
+export function direct() { return new map[key]().run() }
+export function grouped() { return new (map[key])().run() }
+export function stored() { const instance = new map[key](); return instance.run() }
+export function aliased() { const C = map[key]; return new C().run() }
+export function bracket() { const C = map['Task']; return new C().run() }
+export function copied() { const k = key; return (new map[k]()).run() }
+export function alternate() { const key = 'Secondary'; return new map[key]().run() }
+export function remote() { return new registry[key]().run() }
+export function saved() { const C = registry[key]; return new C().run() }
+export function shadow() { const map = {Task: Other}; return new map[key]().run() }
+export function baseCopy() { const index = map; class Task { run() {} } return new index[key]().run() }
+export function groupKey() { return new map[(key)]().run() }`,
+    };
+    const root = mkdtempSync(path.join(os.tmpdir(), 'gitnexus-indexed-constructor-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const compilerOptions = {
+      allowJs: true,
+      checkJs: true,
+      strict: true,
+      noEmit: true,
+      target: 'ES2023',
+      module: 'ESNext',
+      moduleResolution: 'Bundler',
+      jsx: 'preserve',
+      types: [],
+    };
+    writeFixtureRepo(root, { ...files, 'tsconfig.json': JSON.stringify({ compilerOptions }) });
+    const { counts } = await compareProject(root, { workerPoolSize: 1 });
+    assert.equal(counts.CALLS, 24);
+    const calls = (name: string, file: string, owner: string) => {
+      const from = 'Function:' + app + ':' + name + ' -> ';
+      return [
+        from + 'Class:' + file + ':' + owner,
+        from + 'Method:' + file + ':' + owner + '.run#0',
+      ];
+    };
+    await assertCachedCalls(files, [
+      ...[
+        'direct',
+        'grouped',
+        'stored',
+        'aliased',
+        'bracket',
+        'copied',
+        'baseCopy',
+        'groupKey',
+      ].flatMap((name) => calls(name, app, 'Task')),
+      ...['alternate', 'shadow'].flatMap((name) => calls(name, app, 'Other')),
+      ...['remote', 'saved'].flatMap((name) => calls(name, lib, 'Task')),
+    ]);
+  });
+
+  it('withholds ambiguous computed constructors and stale copied values in ' + ext, async () => {
+    const flag = ext === 'js' ? 'swap' : 'swap: boolean';
+    const field = ext === 'js' ? 'name' : "name: 'Task' | 'Other'";
+    await assertCachedCalls(
+      {
+        [app]: `class Task { run() {} }
+class Other { run() {} }
+const key = 'Task';
+const table = { Task };
+export function changed(${flag}) {
+  const copy = table;
+  if (swap) copy.Task = Other;
+  return new table[key]().run();
+}
+export function dynamic(${field}) { const map = { Task, Other }; return new map[name]().run(); }
+export function getter(${flag}) {
+  const map = { get Task() { return swap ? Task : Other; } };
+  return new map[key]().run();
+}
+export function rebound(${flag}) {
+  const map = { Task };
+  let C = map[key];
+  if (swap) C = Other;
+  return new C().run();
+}`,
+      },
+      [],
+      ({ graph }) => {
+        // Both candidates exist. An empty call set must reflect ambiguity, not a lost declaration.
+        const methods = [...graph.iterNodes()].filter(
+          (node) => node.label === 'Method' && node.properties.name === 'run',
+        );
+        assert.deepEqual(
+          methods.map((node) => node.id).sort(),
+          ['Other', 'Task'].map((owner) => 'Method:' + app + ':' + owner + '.run#0'),
+        );
+      },
+    );
+  });
+}

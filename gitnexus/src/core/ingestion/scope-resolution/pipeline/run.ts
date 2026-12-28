@@ -259,7 +259,7 @@ function applySelectedCallResultBinding(
   const bound =
     selected == null || returned === undefined || assignment.element === undefined
       ? returned
-      : elementType?.(selected, returned, assignment.element, indexes);
+      : elementType?.(selected, returned, assignment.element, indexes, assignment);
   return setCallResultBinding(scope, assignment.lhs, bound, assignment.callSite);
 }
 
@@ -2486,6 +2486,12 @@ export function runScopeResolution(
           moduleFileExists: (filePath) => indexes.moduleScopes.get(filePath) !== undefined,
           externalReceiverNames: provider.languageProvider.externalReceiverNames,
           declaredReceiverType: provider.declaredReceiverType,
+          boundCalls: provider.resolveBoundPropertyCalls?.(
+            emitParsedFiles,
+            indexes,
+            providerBindings,
+          ),
+          callableValueFilter: provider.callableValueFilter,
           hasGlobalReceiver: provider.createGlobalReceiverLookup?.(
             emitParsedFiles,
             indexes,

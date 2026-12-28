@@ -7,6 +7,7 @@ import {
 import {
   soleBindingDefinition,
   type IndexOperand,
+  type MixedChainStep,
   type ReferenceSite,
   type ScopeId,
   type SourcePosition,
@@ -15,10 +16,23 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 import { indexOnlyElementType } from '../../type-extractors/shared.js';
 import { decodeStringLiteral } from '../../utils/ecmascript-literals.js';
-import { typeApplicationArguments } from '../../utils/template-arguments.js';
-import { MAX_CHAIN_DEPTH } from '../../utils/call-analysis.js';
+import {
+  splitTopLevelArguments,
+  typeApplicationArguments,
+} from '../../utils/template-arguments.js';
+import { MAX_CHAIN_DEPTH, unwrapTransparentReceiver } from '../../utils/call-analysis.js';
 import { indexBindingDigest } from '../../utils/receiver-chain-codec.js';
-import { clearsIndexedRead, nullishGuard } from './param-destructuring.js';
+import {
+  clearsIndexedRead,
+  recordClearedField,
+  guardedExpression,
+  leadingStatement,
+  nullishGuard,
+  type PreviousStatement,
+} from './param-destructuring.js';
+import type { ParamAccessGuard } from './module-kind.js';
+import { projectionDeclarations } from './projection-declarations.js';
+import { positionOf, type ReceiverGuards } from './receiver-guards.js';
 import { tsAwaitedType } from './awaited.js';
 import { isDirectEval } from './script-scope.js';
 import { terminatesBranch } from './write-paths.js';
@@ -33,6 +47,8 @@ import {
   INDEX_PREDICATE,
   indexInitializer,
   indexTypeParts,
+  moduleStringKey,
+  simpleIndexBranch,
   outerTsIndexParameter,
   numericIndexLiteral,
   CONSTANT_ARGUMENTS,
@@ -67,10 +83,12 @@ import {
   writtenArrayElement,
 } from './tuple-elements.js';
 import {
+  appliedIndexSignature,
   boundIndexSignature,
   boundStaticIndex,
   enumIndexValue,
   indexKeyType,
+  mappedIndexKey,
   objectProperties,
   propertyToken,
   signatureElement,
@@ -79,6 +97,8 @@ import {
   tupleArrayOverridden,
   arrayElement,
   declaredIndexResult,
+  declaredTupleOwner,
+  uniqueDeclaration,
   type IndexKeyType,
   type IndexSignature,
   type ProjectionContext,
@@ -257,7 +277,9 @@ const GUARDED_KEY = 'optional:key:';
 // Such a property cannot name a fixed tuple slot.
 function widenedNumericKey(key: string) {
   if (key === 'number') return key;
-  return key.startsWith('n:p:') ? 'number@' + key.slice(4) : 'number@invalid';
+  if (key.startsWith('n:p:') && propertyToken(key.slice(4)).startsWith('p:'))
+    return 'number@' + key.slice(4);
+  return 'number@invalid';
 }
 
 // A primitive in the same domain subsumes a literal. Unknown constituents
@@ -448,7 +470,12 @@ function assignedIndexKey(declaration: SyntaxNode, value: SyntaxNode): string | 
   const type = declaration.childForFieldName('type')?.lastNamedChild;
   if (type) return literalUnionKey(type, value) ?? false;
   const initial = indexInitializer(declaration.childForFieldName('value'));
-  if (!initial || initial.exact) return false;
+  if (!initial) return false;
+  if (initial.exact) {
+    if (initial.node.type !== 'string' || value.type !== 'string') return false;
+    const name = literalIndexType(initial.node);
+    return name !== undefined && name === literalIndexType(value) && name;
+  }
   const domain = inferredIndexType(initial.node, false);
   const next = inferredIndexType(value, false);
   if (domain === WIDENED_STRING) return next === domain && domain;
@@ -578,6 +605,11 @@ function indexParameterValue(parameter: SyntaxNode | undefined, primitive = fals
   if (type?.type === 'literal_type' && type.firstNamedChild)
     return literalIndexType(type.firstNamedChild) ?? true;
   if (type?.text === 'number') return NUMBER_PARAMETER;
+  if (!type && parameter.parent?.parent?.type === 'function_declaration') {
+    const initial = indexInitializer(parameter.childForFieldName('value'));
+    if (initial?.exact && initial.node.type === 'string')
+      return literalIndexType(initial.node) ?? false;
+  }
   if (!primitive) return true;
   if (type?.type === 'union_type' || type?.type === 'parenthesized_type') return type;
   if (type?.text === 'string') return WIDENED_STRING;
@@ -606,9 +638,24 @@ function indexKeyAt(
     : binding;
 }
 
+// A numeric copy loses the parameter binding. A const copy can retain
+// its module spelling if the declaration is also visible at the use.
+function copiedIndexKey(
+  key: string | boolean | SyntaxNode,
+  subscript: SyntaxNode,
+  name: string,
+  evidence: BindingEvidence,
+  exact: boolean,
+) {
+  if (key === NUMBER_PARAMETER) return 'number@*';
+  if (key !== false || !exact) return key;
+  return literalStringKey(moduleStringKey(subscript, name, evidence), true) ?? false;
+}
+
 // Follow aliases at their initializer, excluding later writes
 // to the source. Other unchanged names keep using the ordinary binding.
 function visibleIndexKey(
+  subscript: SyntaxNode,
   statement: SyntaxNode | undefined,
   name: string,
   evidence: BindingEvidence,
@@ -635,8 +682,8 @@ function visibleIndexKey(
       name = key.name;
       continue;
     }
-    // A copy has the numeric domain but no parameter binding of its own.
-    const value = depth > 0 && key === NUMBER_PARAMETER ? 'number@*' : key;
+    const value =
+      depth > 0 ? copiedIndexKey(key, subscript, name, evidence, !widen && !guard) : key;
     if (guard) return guardedIndexKey(guard.test, name, value, guard.positive, widen) ?? false;
     return value;
   }
@@ -678,6 +725,15 @@ function indexGuardComparison(guard: SyntaxNode, positive: boolean) {
   return { name: canonicalTypeScriptName(binding.text), literal, strict, equal };
 }
 
+function branchLiteralKey(guard: SyntaxNode, name: string, key: string | SyntaxNode) {
+  if (
+    typeof key === 'string' &&
+    literalProperty(key).startsWith('p:') &&
+    simpleIndexBranch(guard, name)
+  )
+    return key;
+}
+
 function guardedIndexKey(
   guard: SyntaxNode,
   name: string,
@@ -687,7 +743,7 @@ function guardedIndexKey(
 ) {
   if (typeof key === 'boolean') return;
   const comparison = indexGuardComparison(guard, positive);
-  if (!comparison) return;
+  if (!comparison) return branchLiteralKey(guard, name, key);
   const { literal, strict, equal } = comparison;
   // A test of the source does not narrow a separately saved key.
   if (comparison.name !== name) return strict && typeof key === 'string' ? key : undefined;
@@ -753,10 +809,20 @@ function priorIndexEffect(
   return written ?? stableIndexBefore(node, name, evidence);
 }
 
+// Only the right operand is reached under this test. An outer guard cannot
+// account for a write in the left operand.
+function logicalIndexGuard(parent: SyntaxNode, node: SyntaxNode, evidence?: BindingEvidence) {
+  // A receiver check doesn't narrow a separately evaluated key.
+  if (evidence || parent.childForFieldName('right')?.id !== node.id) return;
+  const operator = parent.childForFieldName('operator')?.type;
+  if (operator === '&&' || operator === '||') return { test: parent, positive: operator === '&&' };
+}
+
 // Only follow an operand up to its first execution scope. A condition or
 // another expression evaluated first can narrow or replace the binding.
 function indexUse(subscript: SyntaxNode, name: string, evidence?: BindingEvidence) {
   let guard: SyntaxNode | undefined;
+  let logical: ReturnType<typeof logicalIndexGuard>;
   let written: SyntaxNode | undefined;
   let positive = false;
   let invoked = false;
@@ -781,6 +847,10 @@ function indexUse(subscript: SyntaxNode, name: string, evidence?: BindingEvidenc
         invoked ||= effect === 'call';
         break;
       }
+      case 'binary_expression':
+        logical = logicalIndexGuard(parent, node, evidence);
+        node = undefined;
+        continue;
       default:
         node = indexExpressionParent(node, parent, name);
         continue;
@@ -788,7 +858,7 @@ function indexUse(subscript: SyntaxNode, name: string, evidence?: BindingEvidenc
     node = parent;
   }
   const previous = guard ? undefined : node?.previousNamedSibling;
-  const prior = guard ? undefined : priorIndexGuard(node, previous);
+  const prior = guard ? undefined : (logical ?? priorIndexGuard(node, previous));
   return {
     previous,
     statement: prior?.test ?? node,
@@ -818,7 +888,7 @@ function indexOperandFromName(
     if (!mutableIndex(prior)) return;
     return literalIndexBinding(assignedIndexKey(prior.declaration, use.written) || undefined);
   }
-  const value = visibleIndexKey(statement, name, evidence, !!guard || signed, invoked);
+  const value = visibleIndexKey(subscript, statement, name, evidence, !!guard || signed, invoked);
   if (guard && typeof value === 'string' && checkedElement(subscript))
     return literalIndexBinding(optionalOperand(value));
   if (guard) return literalIndexBinding(guardedIndexKey(guard, name, value, positive));
@@ -849,16 +919,17 @@ const constructorProperties = new Set(
 );
 const arrayProperties = new Set(Object.getOwnPropertyNames(Array.prototype).map(propertyToken));
 
-function literalStringKey(name: string | undefined): string | undefined {
+function literalStringKey(name: string | undefined, preserveName = false): string | undefined {
   if (name === undefined) return;
-  const token = propertyToken(name);
+  // Compare exact spellings during local narrowing. Compact only the selected key.
+  const token = preserveName ? 'p:' + name : propertyToken(name);
   return stringKey(name) === 'numeric-string' ? 'n:' + token : token;
 }
 
 /** A fixed nonnumeric prefix remains nonnumeric for every interpolation. A
  * purely interpolated template can have the type `${number}`. */
 function templateIndex(node: SyntaxNode): string | undefined {
-  const exact = literalStringKey(literalMethodName(node));
+  const exact = literalStringKey(literalMethodName(node), true);
   if (exact) return exact;
   const first = node.firstNamedChild;
   if (
@@ -871,7 +942,7 @@ function templateIndex(node: SyntaxNode): string | undefined {
 
 function numericIndexType(node: SyntaxNode): string | undefined {
   const value = numericIndexLiteral(node);
-  if (typeof value === 'number') return 'n:' + propertyToken(String(value));
+  if (typeof value === 'number') return 'n:p:' + String(value);
   if (typeof value === 'bigint') return 'bigint';
   return value;
 }
@@ -890,7 +961,7 @@ function literalIndexType(node: SyntaxNode): string | undefined {
     case 'array':
       return 'object';
     case 'string':
-      return literalStringKey(literalMethodName(node));
+      return literalStringKey(literalMethodName(node), true);
     case 'template_string':
       return templateIndex(node);
     case 'number':
@@ -901,6 +972,7 @@ function literalIndexType(node: SyntaxNode): string | undefined {
 
 export function createTsIndexOperandClassifier(
   scriptLanguage?: string,
+  guards?: ReceiverGuards,
 ): ((subscript: SyntaxNode, receiver?: SyntaxNode) => IndexOperand | undefined) | undefined {
   // An unannotated Vue script uses the TS grammar to parse JavaScript.
   if (scriptLanguage === '') return;
@@ -909,7 +981,7 @@ export function createTsIndexOperandClassifier(
   // fact is invariant. Grouping still needs a separate check for each use.
   let previous: SyntaxNode | undefined;
   let checked: boolean | undefined;
-  return (subscript, receiver) => {
+  const classify = (subscript: SyntaxNode, receiver?: SyntaxNode): IndexOperand | undefined => {
     const node = unwrapLiteral(subscript.childForFieldName('index'));
     if (!node) return;
     const operand = tsIndexOperand(subscript, node, evidence);
@@ -924,7 +996,7 @@ export function createTsIndexOperandClassifier(
     if (!numericOperand(value) && value !== WIDENED_STRING && !/^(?:[ph]:|<enum>\.)/u.test(value))
       return operand;
     if (previous !== subscript) {
-      checked = checkedElement(subscript, node);
+      checked = checkedElement(subscript, node, receiver, guards);
       previous = subscript;
     }
     if (checked === false) return;
@@ -936,15 +1008,74 @@ export function createTsIndexOperandClassifier(
       return { kind: 'binding', value: canonicalTypeScriptName(node.text) };
     return operand;
   };
+  return (subscript, receiver) =>
+    publishedIndex(classify(subscript, receiver), subscript, receiver, guards);
+}
+
+function publishedIndex(
+  operand: IndexOperand | undefined,
+  subscript: SyntaxNode,
+  receiver: SyntaxNode | undefined,
+  guards: ReceiverGuards | undefined,
+): IndexOperand | undefined {
+  if (operand?.kind !== 'literal') return operand;
+  const key = literalProperty(operand.value);
+  if (!key.startsWith('p:')) return operand;
+  const name = key.slice(2);
+  const token = propertyToken(name);
+  if (token.startsWith('p:')) return operand;
+  if (guards && receiver) recordLiteralIndex(guards, receiver, subscript, name);
+  return { kind: 'literal', value: operand.value.slice(0, -key.length) + token };
+}
+
+/** Keep the exact key at its use, independent of the chain's compact token. */
+function recordLiteralIndex(
+  guards: ReceiverGuards,
+  receiver: SyntaxNode,
+  subscript: SyntaxNode,
+  key: string,
+) {
+  if (receiver.id !== subscript.id && outerParenthesizedExpression(subscript).id !== receiver.id)
+    return;
+  // A single saved literal can appear in many serialized receiver facts.
+  if (key.length > 4096) return;
+  const access = (guards.indexedAccess ??= {});
+  const entry = (access[positionOf(receiver)] ??= { base: false, field: false });
+  entry.key = key;
 }
 
 // A branch can establish the slot independently of optional chaining. Reuse
 // the same immediate, write-free paths as a narrowed index parameter.
-function checkedElement(subscript: SyntaxNode, node = subscript.childForFieldName('index')) {
-  if (node?.type !== 'number' && node?.type !== 'string' && node?.type !== 'identifier') return;
+function checkedElement(
+  subscript: SyntaxNode,
+  node = subscript.childForFieldName('index'),
+  receiver?: SyntaxNode,
+  guards?: ReceiverGuards,
+) {
+  if (
+    node?.type !== 'number' &&
+    node?.type !== 'string' &&
+    node?.type !== 'identifier' &&
+    node?.type !== 'template_string'
+  )
+    return;
   const object = subscript.childForFieldName('object');
-  if (object?.type !== 'identifier') return;
-  const use = indexUse(subscript, canonicalTypeScriptName(object.text));
+  const field = receiver && object?.type === 'member_expression' ? object : undefined;
+  const base = field ? field.childForFieldName('object') : object;
+  const root = base?.type === 'non_null_expression' ? unwrapTransparentReceiver(base) : base;
+  if (root?.type !== 'identifier') return;
+  const use = indexUse(subscript, canonicalTypeScriptName(root.text));
+  if (receiver && guards && (field || guards.optionalParameters || guards.nullableParameters))
+    receiverIndexGuard(guards, receiver, root, field, use);
+  if (!field) return checkedRead(subscript, use);
+}
+
+function checkedRead(subscript: SyntaxNode, use: ReturnType<typeof indexUse>) {
+  const guard = checkedPresence(subscript, use);
+  if (guard !== 'null') return guard === 'undefined' || guard;
+}
+
+function checkedPresence(subscript: SyntaxNode, use: ReturnType<typeof indexUse>) {
   if (!use?.guard) {
     // TypeScript still checks an explicitly asserted receiver against its declared slot.
     if (
@@ -954,10 +1085,12 @@ function checkedElement(subscript: SyntaxNode, node = subscript.childForFieldNam
       return false;
     return;
   }
-  const condition = use.guard.childForFieldName('condition');
+  const condition = use.guard.childForFieldName(
+    use.guard.type === 'binary_expression' ? 'left' : 'condition',
+  );
   const guard = nullishGuard(condition, subscript, use.positive);
-  if (guard && guard !== 'null') return true;
-  if (!guard && nullishGuard(condition, subscript, !use.positive)) return false;
+  if (guard) return guard;
+  if (nullishGuard(condition, subscript, !use.positive)) return false;
 }
 
 function followingAccess(receiver: SyntaxNode) {
@@ -978,6 +1111,98 @@ function optionalAccess(node: SyntaxNode) {
   return node.children.some((child) => child.type === 'optional_chain' || child.type === '?.');
 }
 
+// Skip the receiver walk in files with no guard, assertion or possible nullish write.
+export function createInvocationGuard(
+  text: string,
+  previous: PreviousStatement,
+  guards: ReceiverGuards,
+) {
+  const receiverWrite = /\bdelete\b|=\s*(?:[(/]|null\b|undefined\b|void\b)/u.test(text);
+  if (!receiverWrite && !/[?!]|\bif\b|&&|\|\|/u.test(text)) return;
+  // Optional chains alone cannot clear a field. Only inspect earlier
+  // statements when there is a possible test, deletion or nullish write.
+  const check = /\b(?:if|delete|undefined|null|void)\b|&&|\|\||\?(?:[^.]|\.\d)/u.test(text)
+    ? clearedInvocation
+    : undefined;
+  return (call: SyntaxNode | undefined) =>
+    call ? invocationGuard(call, previous, check, receiverWrite, guards) : undefined;
+}
+
+// An optional receiver does not guard invocation of its nullable member.
+// Follow only the leading callee so a preceding write cannot invalidate a test.
+function invocationGuard(
+  call: SyntaxNode,
+  previous: PreviousStatement,
+  check: typeof clearedInvocation | undefined,
+  receiverWrite: boolean,
+  guards: ReceiverGuards,
+) {
+  const target = call.childForFieldName('function');
+  const written = unwrapLiteral(target);
+  if (!written) return;
+  const asserted = written.type === 'non_null_expression';
+  const callee = asserted ? unwrapTransparentReceiver(written) : written;
+  const optional = asserted || (call.childCount > 2 && optionalAccess(call));
+  if (callee.type !== 'member_expression' && callee.type !== 'subscript_expression')
+    return optional || undefined;
+  if (!optional) {
+    const object = callee.childForFieldName('object');
+    if (object?.type === 'call_expression' || object?.type === 'subscript_expression') return;
+    if (uncheckedGroupedReceiver(call, target, callee, object)) return 'unavailable';
+  }
+  const use = invocationUse(call);
+  if (!use) return;
+  const { group, broken } = use;
+  if (check?.(group, callee, previous, optional, receiverWrite, guards)) return 'unavailable';
+  if (!optional) return guardedExpression(group, callee, previous);
+  if (broken && !asserted && guardedExpression(group, callee, previous) !== true) return 'broken';
+  return true;
+}
+
+function clearedInvocation(
+  group: SyntaxNode,
+  callee: SyntaxNode,
+  previous: PreviousStatement,
+  optional: boolean,
+  receiverWrite: boolean,
+  guards: ReceiverGuards,
+) {
+  if (!optional && !receiverWrite) return false;
+  // Optional invocation skips an absent function. It cannot re-establish
+  // a value that the surrounding branch or a preceding write has excluded.
+  if (optional && guardedExpression(group, callee, previous, true)) return true;
+  const statement = leadingStatement(group);
+  if (!statement) return false;
+  let prior = previous(statement);
+  for (let depth = 0; depth < MAX_CHAIN_DEPTH && prior?.type === 'lexical_declaration'; depth++) {
+    if (prior.namedChildren.some(mayCaptureLocal)) return false;
+    prior = previous(prior);
+  }
+  if (prior?.type !== 'expression_statement') return false;
+  // A reset of the receiver also invalidates a non-optional method. Do
+  // not infer storage semantics from writes through an arbitrary setter.
+  const receiver = unwrapLiteral(callee.childForFieldName('object'));
+  if (receiver?.type === 'identifier' && clearsIndexedRead(prior, receiver)) return true;
+  if (receiver?.type === 'member_expression') recordClearedField(prior, receiver, callee, guards);
+  return optional && clearsIndexedRead(prior, callee);
+}
+
+// Await and grouping end an optional chain. The producing call is still
+// valid, but an unguarded consumer can no longer assume its result exists.
+function invocationUse(call: SyntaxNode) {
+  let expression = call;
+  let broken = false;
+  for (let depth = 0; depth < 2 * MAX_CHAIN_DEPTH; depth++) {
+    let group = outerParenthesizedExpression(expression);
+    if (group.parent?.type === 'await_expression')
+      group = outerParenthesizedExpression(group.parent);
+    const next = followingAccess(group);
+    if (!next) return { group, broken };
+    if (group.id !== expression.id && !optionalAccess(next)) broken = true;
+    expression = next;
+  }
+}
+
 /** Grouping ends optional chaining. In (xs[0]?.[1]).m(), m still
  * dereferences an undefined result unless the new chain is guarded. */
 function guardedElement(subscript: SyntaxNode, use?: SyntaxNode) {
@@ -995,6 +1220,109 @@ function guardedElement(subscript: SyntaxNode, use?: SyntaxNode) {
     access = next;
   }
   return !access;
+}
+
+/** A direct field and a literal subscript read the same optional receiver. */
+export function recordFieldReceiverGuard(guards: ReceiverGuards, receiver?: SyntaxNode) {
+  if (
+    (!guards.optionalParameters && !guards.nullableParameters) ||
+    receiver?.type !== 'member_expression'
+  )
+    return;
+  const object = receiver.childForFieldName('object');
+  const root = object && unwrapTransparentReceiver(object);
+  if (root?.type !== 'identifier') return;
+  const use = indexUse(receiver, canonicalTypeScriptName(root.text));
+  receiverIndexGuard(guards, receiver, root, undefined, use);
+}
+
+function guardedBase(root: SyntaxNode, receiver: SyntaxNode, use: ReturnType<typeof indexUse>) {
+  const checked = checkedPresence(root, use);
+  if (checked === false)
+    return outerParenthesizedExpression(root).parent?.type === 'non_null_expression';
+  return checked === true || guardedElement(root, receiver) || (checked ?? false);
+}
+
+/** The final method guard belongs to the result. Preserve earlier guards
+ * independently while the original grouping and the tested paths are available. */
+function receiverIndexGuard(
+  guards: ReceiverGuards,
+  receiver: SyntaxNode,
+  root: SyntaxNode,
+  field: SyntaxNode | undefined,
+  use: ReturnType<typeof indexUse>,
+) {
+  const base =
+    guards.optionalParameters || guards.nullableParameters
+      ? guardedBase(root, receiver, use)
+      : false;
+  const guarded = field && (checkedRead(field, use) ?? guardedElement(field, receiver));
+  if (!base && !guarded) return;
+  guards.indexedAccess ??= {};
+  guards.indexedAccess[positionOf(receiver)] = { base, field: !!guarded };
+}
+
+// (s?.read)() invokes a possibly missing value. Grouping ends the
+// short circuit unless the call itself is optional or the receiver is known.
+function uncheckedGroupedReceiver(
+  call: SyntaxNode,
+  target: SyntaxNode | null,
+  callee: SyntaxNode,
+  receiver: SyntaxNode | null,
+) {
+  if (
+    target?.type !== 'parenthesized_expression' ||
+    receiver?.type !== 'identifier' ||
+    !optionalAccess(callee)
+  )
+    return false;
+  const use = indexUse(call, canonicalTypeScriptName(receiver.text));
+  if (!use?.statement) return false;
+  const guard = use.guard && { test: use.guard, positive: use.positive };
+  return uncheckedParameterRead(receiver, use.statement, guard);
+}
+
+function uncheckedParameterRead(
+  receiver: SyntaxNode,
+  statement: SyntaxNode,
+  condition?: ReturnType<typeof priorIndexGuard>,
+) {
+  if (receiver.type !== 'identifier') return false;
+  const parameter = parameterNamed(
+    statement.parent?.parent ?? null,
+    canonicalTypeScriptName(receiver.text),
+  );
+  if (!parameter) return false;
+  const type = parameter.childForFieldName('type')?.lastNamedChild;
+  if (parameter.type !== 'optional_parameter' && type?.type !== 'union_type') return false;
+  const arms = type?.type === 'union_type' ? splitTopLevelArguments(type.text, '|') : [];
+  const prior = condition ?? priorIndexGuard(statement);
+  const guard =
+    prior && nullishGuard(prior.test.childForFieldName('condition'), receiver, prior.positive);
+  if (guard === true) return false;
+  return (
+    (guard !== 'undefined' &&
+      (parameter.type === 'optional_parameter' || arms.includes('undefined'))) ||
+    (guard !== 'null' && arms.includes('null'))
+  );
+}
+
+// An optional receiver short-circuits the entire chain. An optional
+// subscript only adds undefined if the selected return type admits it.
+export function savedIndexRoute(producer: SyntaxNode, statement: SyntaxNode) {
+  let node = producer;
+  for (let depth = 0; ; depth++) {
+    if (depth === MAX_CHAIN_DEPTH) return;
+    const receiver = node.childForFieldName('object') ?? node.childForFieldName('function');
+    if (!receiver) break;
+    if (optionalAccess(node)) return guardedElement(receiver) ? 'index-call' : undefined;
+    node = receiver;
+  }
+  if (uncheckedParameterRead(node, statement)) return;
+  const access = followingAccess(outerParenthesizedExpression(producer));
+  if (access && optionalAccess(access))
+    return guardedElement(producer) ? 'index-access' : undefined;
+  return 'index';
 }
 
 function literalIndexBinding(value: string | undefined): IndexOperand | undefined {
@@ -1124,8 +1452,8 @@ export function namespaceFieldOwner(
   if (member) return namespaceElement(member, indexes);
 }
 
-/** A namespace export keeps its own annotation or constructed type. */
-function namespaceElement(member: NamespaceMember, indexes: ScopeResolutionIndexes) {
+/** Verify the original name and position before using a published binding. */
+export function namespaceMemberBinding(member: NamespaceMember, indexes: ScopeResolutionIndexes) {
   const binding = indexes.scopeTree.getScope(member.scope)?.typeBindings.get(member.local);
   const at = member.def.nameRange;
   if (
@@ -1135,6 +1463,13 @@ function namespaceElement(member: NamespaceMember, indexes: ScopeResolutionIndex
     binding.bindingRange.startCol !== at.startCol
   )
     return;
+  return binding;
+}
+
+/** A namespace export keeps its own annotation or constructed type. */
+function namespaceElement(member: NamespaceMember, indexes: ScopeResolutionIndexes) {
+  const binding = namespaceMemberBinding(member, indexes);
+  if (!binding) return;
   const { declaredAtScope: scope, rawName, lookupPosition: position } = binding;
   const def =
     binding.source === 'constructor-inferred'
@@ -1226,12 +1561,12 @@ function concreteIndex(
 }
 
 function constructorIndexKey(
-  operand: IndexOperand,
+  operand: IndexOperand | undefined,
   site: ReferenceSite,
   indexes: ScopeResolutionIndexes,
   prototype: boolean,
 ) {
-  if (prototype && operand.kind !== 'literal') return;
+  if (!operand || (prototype && operand.kind !== 'literal')) return;
   const key =
     operand.kind === 'literal'
       ? concreteIndex(operand.value, site, indexes)
@@ -1259,8 +1594,9 @@ export function staticIndexOwner(
   base: string,
   operand?: IndexOperand,
   prototype = false,
+  chain?: readonly MixedChainStep[],
 ) {
-  const selected = operand && constructorIndexKey(operand, site, indexes, prototype);
+  const selected = constructorIndexKey(operand, site, indexes, prototype);
   if (!selected) return;
   const { key, token, kind } = selected;
   const owner = boundStaticIndex(
@@ -1275,7 +1611,8 @@ export function staticIndexOwner(
     matchesIndex('number', kind),
   );
   if (!owner) return;
-  if (owner.member && !prototype) return namespaceElement(owner.member, indexes);
+  if (owner.member && !prototype)
+    return chain ? undefined : namespaceElement(owner.member, indexes);
   const { signature } = owner;
   const requiresGuard = needsIndexGuard(key, site.inScope, indexes);
   const acceptsOptional = guardedOperand(key) || callStrictNullChecks(site, indexes) === false;
@@ -1283,6 +1620,22 @@ export function staticIndexOwner(
     ? prototypeElement(signature, key, token, kind, requiresGuard, acceptsOptional)
     : staticElement(signature, selected, requiresGuard, acceptsOptional);
   if (!value) return;
+  // A constructor can select a sequence whose elements are private to
+  // the declaring file. Only the first subscript belongs to the class.
+  if (chain) {
+    if (typeof value !== 'string') return;
+    return declaredTupleOwner(
+      {
+        rawName: value,
+        source: 'annotation',
+        declaredAtScope: signature.scope,
+        lookupPosition: signature.def.declarationRange,
+      },
+      chain.slice(1),
+      indexes,
+      site,
+    );
+  }
   if (typeof value !== 'string')
     return constructedIndexOwner(signature, value.constructed, indexes);
   if (prototype && signature.def.typeParameters?.some((parameter) => parameter.name === value))
@@ -1303,6 +1656,7 @@ function mayNameProperty(
   properties: readonly IndexProperty[] | undefined,
   operand: NonNullable<IndexRoute['operand']>,
   token: string | undefined,
+  literal?: string,
 ): IndexProperty | 'unknown' | undefined {
   if (!properties) return;
   // An older cache may have recorded the presence or names of members without their types.
@@ -1312,14 +1666,26 @@ function mayNameProperty(
     const name = decodeStringLiteral(operand.value);
     return properties.find((property) => property.name === name);
   }
+  const name = token?.startsWith('p:') ? token.slice(2) : literal;
+  if (name !== undefined) return properties.find((property) => property.name === name);
   if (token) return properties.find((property) => propertyToken(property.name) === token);
+}
+
+function literalProperty(value: string) {
+  return value.replace(/^(?:n:)?optional:|^n:/u, '');
 }
 
 function exactProperty(operand: NonNullable<IndexRoute['operand']>): string | undefined {
   if (isNumberParameter(operand.value)) return 'number';
-  if (operand.kind === 'literal') return operand.value.replace(/^(?:n:)?optional:|^n:/u, '');
+  if (operand.kind === 'literal') return literalProperty(operand.value);
   const name = decodeStringLiteral(operand.value);
   if (name !== null) return propertyToken(name);
+}
+
+export function indexedPropertyName(value: string, literal?: string) {
+  const key = literalProperty(value);
+  if (key.startsWith('p:')) return key.slice(2);
+  if (literal !== undefined && propertyToken(literal) === key) return literal;
 }
 
 function namedElement(
@@ -1584,6 +1950,18 @@ function broadTypeParameter(
   return false;
 }
 
+/** Ordinary object members have exact declarations, even without an index signature. */
+function indexedObjectOwner(name: string, context: ProjectionContext) {
+  if (bindsTypeParameter(context.scope, name, context.indexes)) return;
+  const owner = uniqueDeclaration(name, context);
+  const at = owner?.declarationRange;
+  if (!at || (owner.type !== 'Interface' && owner.type !== 'TypeAlias')) return;
+  const fact = projectionDeclarations(context.indexes)?.get(owner.filePath)?.projections?.[
+    at.startLine + ':' + at.startCol
+  ];
+  if (fact?.kind === 'shape' || fact?.kind === 'mapped') return owner;
+}
+
 function unresolvedIndexDomain(
   container: string,
   via: IndexRoute,
@@ -1595,12 +1973,21 @@ function unresolvedIndexDomain(
   const name = container.split('<', 1)[0].trim();
   if (signature?.mappedKey) {
     const context = via.declarationContext;
-    if (!context || !mapped || !broadTypeParameter(mapped, context)) return previous;
+    if (!context || !mapped) return previous;
+    if (mappedIndexKey(signature, container, token) === 'property')
+      return signatureElement(signature, container, context, signature.value, via.selectedMember);
+    if (!broadTypeParameter(mapped, context)) return previous;
     if (via.operand?.value === mapped)
       return signatureElement(signature, container, context, signature.value);
   }
   const nativeMap = (name === 'Map' || name === 'ReadonlyMap') && !via.hasDeclaration?.(name);
-  if (!signature && !nativeMap) return previous;
+  if (!signature && !nativeMap) {
+    // A generic shape can give each named field a different type.
+    // Its first type argument alone cannot select an element.
+    const context = via.declarationContext;
+    if (previous && name !== container && context && indexedObjectOwner(name, context)) return;
+    return previous;
+  }
   return namedElement(container, name, via, token, previous);
 }
 
@@ -1633,13 +2020,63 @@ function guardedPropertyValue(member: IndexProperty, acceptsOptional: boolean) {
   if (!member.optional || acceptsOptional) return member.value;
 }
 
+export function permitsOptional(guard: ParamAccessGuard | false) {
+  return guard === true || guard === 'undefined';
+}
+
+export function indexedReceiverAccess(
+  scope: ScopeId,
+  binding: SourcePosition | undefined,
+  site: { inScope: ScopeId; atRange?: SourcePosition } | undefined,
+  indexes: ScopeResolutionIndexes,
+) {
+  const file = indexes.scopeTree.getScope(site?.inScope ?? scope)?.filePath;
+  const guards = file ? projectionDeclarations(indexes)?.get(file)?.receiverGuards : undefined;
+  const position = site?.atRange;
+  const access = position && guards?.indexedAccess?.[position.startLine + ':' + position.startCol];
+  if (
+    binding &&
+    guards?.optionalParameters?.[binding.startLine + ':' + binding.startCol] &&
+    !permitsOptional(access?.base ?? false) &&
+    indexes.scopeTree.getScope(scope)?.filePath === file &&
+    (!site || callStrictNullChecks(site, indexes) !== false)
+  )
+    return null;
+  return access;
+}
+
+// Only a missing key (null) permits fallback to a broader index signature.
 function indexMemberElement(
-  signature: NonNullable<ReturnType<typeof boundIndexSignature>>,
-  member: IndexProperty,
+  signature: ReturnType<typeof boundIndexSignature>,
+  token: string | undefined,
   container: string,
   via: IndexRoute,
   context: NonNullable<IndexRoute['declarationContext']>,
+  previous?: string,
 ) {
+  if (!signature?.namedProperties) return null;
+  const access = indexedReceiverAccess(
+    context.scope,
+    context.position,
+    context.useSite,
+    context.indexes,
+  );
+  if (access === null) return via.rejectOperand?.();
+  // A literal-only shape needs the actual key. Its digest in the compact
+  // receiver chain does not establish which declaration owns the read.
+  let literal;
+  if (
+    via.operand.kind === 'literal' &&
+    token?.startsWith('h:') &&
+    !signature.key &&
+    signature.def.type !== 'Class'
+  ) {
+    literal = indexedPropertyName(token, access?.key);
+    if (literal === undefined) return via.rejectOperand?.();
+  }
+  const member = mayNameProperty(signature.namedProperties, via.operand, token, literal);
+  if (member === 'unknown') return previous;
+  if (!member) return null;
   const value = guardedPropertyValue(member, acceptsOptionalIndex(via.operand?.value, context));
   if (!value && member.optional) return via.rejectOperand?.();
   if (typeof value !== 'object')
@@ -1729,6 +2166,17 @@ function checkedArrayIndex(array: string | null, via: IndexRoute) {
   return array;
 }
 
+function mappedIndexDomain(
+  signature: ReturnType<typeof boundIndexSignature>,
+  container: string,
+  via: IndexRoute,
+  context: NonNullable<IndexRoute['declarationContext']>,
+) {
+  if (!signature?.mappedKey) return;
+  if (signature.optional && !acceptsOptionalIndex(via.operand.value, context)) return null;
+  return signatureElement(signature, container, context, signature.mappedKey);
+}
+
 function selectedTsElement(
   container: string,
   via: IndexRoute,
@@ -1745,12 +2193,12 @@ function selectedTsElement(
   const token = exactProperty(via.operand);
   const signature = parameter
     ? undefined
-    : boundIndexSignature(
-        name,
+    : appliedIndexSignature(
+        container,
         context,
         token ?? operand,
         matchesIndex('number', operand),
-        name !== container,
+        name,
       );
   if (signature === null) return via.rejectOperand?.();
   const array = nativeArrayIndex(container, name, token, signature, context, operand);
@@ -1767,14 +2215,13 @@ function selectedTsElement(
         !!layout.readonlyTuple,
       ) ?? via.rejectOperand?.()
     );
-  const mapped =
-    signature?.mappedKey && signatureElement(signature, container, context, signature.mappedKey);
+  const mapped = mappedIndexDomain(signature, container, via, context);
+  if (mapped === null) return via.rejectOperand?.();
   const key = signature?.key ?? indexKeyType(mapped) ?? builtinKey(container, name, via);
   if (rejectsEnumRecordKey(container, via, token, operand))
     return namedElement(container, name, via, token, previous);
-  const member = mayNameProperty(signature?.namedProperties, via.operand, token);
-  if (member === 'unknown') return previous;
-  if (member && signature) return indexMemberElement(signature, member, container, via, context);
+  const member = indexMemberElement(signature, token, container, via, context, previous);
+  if (member !== null) return member;
   if (!key) return unresolvedIndexDomain(container, via, previous, signature, mapped, token);
   if (!matchesIndex(key, operand)) return namedElement(container, name, via, token, previous);
   if (needsIndexGuard(via.operand.value, context.useSite.inScope, context.indexes))
@@ -1803,6 +2250,35 @@ export function tsElementType(container: string, via: ElementAccessRoute): strin
   // It can never name a local class for the final member lookup.
   if (slot === 'unknown' && via.kind === 'index' && via.selectedMember) return;
   return slot;
+}
+
+/** A later use can guard a saved slot. An intermediate slot needs its own
+ * guard, and short-circuiting that guard can still yield undefined at the end. */
+export function savedIndexElement(
+  container: string,
+  via: IndexRoute,
+  last: boolean,
+  projectParameter = false,
+) {
+  const key = via.operand;
+  if (!key) return;
+  const optional = container.endsWith('?');
+  if (optional) container = container.slice(0, -1);
+  const guarded = guardedOperand(key.value);
+  const plain = guarded
+    ? { ...via, operand: { ...key, value: key.value.replace('optional:', '') } }
+    : via;
+  const type = validateTsIndexElement(container, plain, 'runtime', last && projectParameter);
+  if (type) return optional ? type + '?' : type;
+  if (!last && !guarded) return;
+  const operand = guarded ? key : { ...key, value: optionalOperand(key.value) };
+  const value = validateTsIndexElement(
+    container,
+    { ...via, operand },
+    'runtime',
+    last && projectParameter,
+  );
+  if (value) return value + '?';
 }
 
 /** A validator can follow written arrays, built-ins and declared signatures through nested indices. */

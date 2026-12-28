@@ -2,13 +2,16 @@ import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import {
   canonicalTypeScriptName,
   constAssertionOperand,
+  literalMethodName,
   numericLiteralValue,
   qualifiedHeritageName,
   signedNumericLiteral,
   unwrapLiteral,
   unwrappedType,
+  wellKnownSymbolMethodName,
 } from './identifiers.js';
 import { isDirectEval } from './script-scope.js';
+import { hasMethodModifier } from './callable-fields.js';
 import { MAX_TESTS_PER_RECEIVER } from './receiver-guards.js';
 
 const SIMPLE_PROPERTY_KEYS = new Set(['identifier', 'number', 'string']);
@@ -29,6 +32,8 @@ interface ValueFact {
   readonly result?: string;
   readonly instance?: string;
   readonly numeric?: number;
+  readonly symbolKey?: string;
+  readonly stringLiteral?: SyntaxNode;
   readonly captured?: number | 'number';
   readonly declaredAt?: number;
 }
@@ -159,6 +164,38 @@ export function indexInitializer(value: SyntaxNode | null) {
   }
 }
 
+// A bare const initialized from Symbol.iterator widens to symbol. A matching
+// typeof annotation retains the exact well-known symbol in TypeScript.
+export function symbolKeyOf(item: SyntaxNode, value: SyntaxNode | null) {
+  if (value?.type !== 'member_expression') return;
+  const annotation = item.childForFieldName('type')?.lastNamedChild;
+  if (annotation?.type !== 'type_query') return;
+  const declared = wellKnownSymbolMethodName(annotation.lastNamedChild);
+  if (declared && declared === wellKnownSymbolMethodName(value)) return declared;
+}
+
+// Keep the original literal for immutable aliases only. A type annotation
+// can widen the key observed in a closure, even with a literal initializer.
+function constantIndexText(
+  item: SyntaxNode,
+  node: SyntaxNode | undefined,
+  values: ReadonlyMap<string, ValueFact | undefined>,
+) {
+  if (!node) return;
+  const value =
+    node.type === 'identifier'
+      ? values.get(canonicalTypeScriptName(node.text))?.stringLiteral
+      : node;
+  if (value?.type !== 'string' && value?.type !== 'template_string') return;
+  const declared = item.childForFieldName('type')?.lastNamedChild;
+  if (!declared) return value;
+  if (
+    declared.type === 'literal_type' &&
+    literalMethodName(declared.firstNamedChild) === literalMethodName(value)
+  )
+    return value;
+}
+
 function addLexicalValues(
   decl: SyntaxNode,
   out: Map<string, ValueFact | undefined>,
@@ -167,7 +204,8 @@ function addLexicalValues(
   const immutable = decl.firstChild?.type === 'const';
   for (const item of decl.namedChildren) {
     const initializer = immutable ? item.childForFieldName('value') : null;
-    const numeric = numericIndexLiteral(indexInitializer(initializer)?.node);
+    const initial = indexInitializer(initializer)?.node;
+    const numeric = numericIndexLiteral(initial);
     const id = item.childForFieldName('name');
     if (typeof numeric === 'number') {
       addDeclaration(out, id, {
@@ -178,13 +216,27 @@ function addLexicalValues(
     } else if (numeric === 'number') {
       const captured = numericKeyDomain(numeric, item.childForFieldName('type'), aliases);
       addDeclaration(out, id, { value: captured === 'number' ? captured : undefined });
-    } else addDeclaration(out, id, { value: constantValue(initializer) });
+    } else {
+      const symbolKey = symbolKeyOf(item, initializer);
+      addDeclaration(
+        out,
+        id,
+        symbolKey
+          ? { symbolKey, declaredAt: item.startIndex }
+          : {
+              value: constantValue(initializer),
+              stringLiteral: constantIndexText(item, initial, out),
+            },
+      );
+    }
   }
 }
 
-const moduleValues = new WeakMap<SyntaxNode, Map<string, ValueFact | undefined>>();
+// Tree-sitter may recreate a node wrapper during a walk. The tree owns one
+// program and remains stable throughout capture.
+const moduleValues = new WeakMap<SyntaxNode['tree'], Map<string, ValueFact | undefined>>();
 function topLevelValues(root: SyntaxNode): Map<string, ValueFact | undefined> {
-  const previous = moduleValues.get(root);
+  const previous = moduleValues.get(root.tree);
   if (previous) return previous;
   const out = new Map<string, ValueFact | undefined>();
   const aliases = new Map<string, SyntaxNode>();
@@ -215,27 +267,46 @@ function topLevelValues(root: SyntaxNode): Map<string, ValueFact | undefined> {
   }
   // Type aliases can follow the variable that uses them.
   for (const decl of lexical) addLexicalValues(decl, out, aliases);
-  moduleValues.set(root, out);
+  moduleValues.set(root.tree, out);
   return out;
 }
 
 /** Class keys are evaluated while the class is declared, so a later const
  * cannot supply a key. Inner classes can have different lexical bindings. */
-export function declaredClassKey(key: SyntaxNode): string | undefined {
+function classKeyFact(key: SyntaxNode, includeInterfaces = false) {
   const id = unwrapLiteral(key);
   if (id?.type !== 'identifier') return;
   const owner = key.parent?.parent?.parent;
-  if (owner?.type !== 'class_declaration' && owner?.type !== 'abstract_class_declaration') return;
+  if (
+    owner?.type !== 'class_declaration' &&
+    owner?.type !== 'abstract_class_declaration' &&
+    !(includeInterfaces && owner?.type === 'interface_declaration')
+  )
+    return;
   const statement = owner.parent?.type === 'export_statement' ? owner.parent : owner;
   const root = statement.parent;
   if (root?.type !== 'program') return;
   const fact = topLevelValues(root).get(canonicalTypeScriptName(id.text));
+  if (fact?.declaredAt !== undefined && fact.declaredAt < owner.startIndex) return fact;
+}
+
+export function declaredClassKey(key: SyntaxNode): string | undefined {
+  const numeric = classKeyFact(key)?.numeric;
+  if (numeric !== undefined) return String(numeric);
+}
+
+export function declaredSymbolKey(key: SyntaxNode | null) {
+  if (key?.type !== 'computed_property_name') return;
+  const member = key.parent;
   if (
-    fact?.numeric !== undefined &&
-    fact.declaredAt !== undefined &&
-    fact.declaredAt < owner.startIndex
+    member?.type !== 'method_definition' &&
+    member?.type !== 'method_signature' &&
+    member?.type !== 'abstract_method_signature'
   )
-    return String(fact.numeric);
+    return;
+  // Calling an accessor's value does not invoke the accessor as a method.
+  if (hasMethodModifier(member, 'get') || hasMethodModifier(member, 'set')) return;
+  return classKeyFact(key, true)?.symbolKey;
 }
 
 const LEADING_PATH = new Set([
@@ -269,8 +340,22 @@ export function simpleReceiver(node: SyntaxNode | null): boolean {
   return node !== null;
 }
 
+// A bare test of another identifier cannot write or narrow the selected key.
+export function simpleIndexBranch(node: SyntaxNode, except: string) {
+  if (node.type !== 'if_statement' || node.childForFieldName('alternative')) return;
+  const test = unwrapLiteral(node.childForFieldName('condition'));
+  const id =
+    test?.type === 'unary_expression' && test.childForFieldName('operator')?.text === '!'
+      ? test.childForFieldName('argument')
+      : test;
+  if (id?.type === 'identifier' && canonicalTypeScriptName(id.text) !== except)
+    return node.childForFieldName('consequence');
+}
+
 function safeSibling(statement: SyntaxNode, name: string): boolean {
   if (statement.isExtra) return true;
+  const branch = simpleIndexBranch(statement, name);
+  if (branch?.type === 'return_statement' && !branch.namedChildCount) return true;
   if (statement.type !== 'lexical_declaration' || statement.firstChild?.type !== 'const')
     return false;
   return statement.namedChildren.every((decl) => {
@@ -279,7 +364,9 @@ function safeSibling(statement: SyntaxNode, name: string): boolean {
     return (
       id?.type === 'identifier' &&
       canonicalTypeScriptName(id.text) !== name &&
-      (value?.type === 'identifier' || constantValue(value) !== undefined)
+      (value?.type === 'identifier' ||
+        value?.type === 'string' ||
+        constantValue(value) !== undefined)
     );
   });
 }
@@ -372,6 +459,7 @@ function outerAccess(
   access?: ModuleAccess,
 ): boolean {
   if (LEADING_PATH.has(parent.type)) return parent.firstNamedChild?.id === child.id;
+  if (parent.type === 'if_statement') return simpleIndexBranch(parent, name)?.id === child.id;
   if (parent.type === 'statement_block') {
     if (parent.namedChildCount < 2) return true;
     const block = access && possibleShadows(parent);
@@ -446,6 +534,11 @@ function moduleValue(
   if (fact?.numeric !== undefined || (fact && outerTsFunction(subscript, name))) return fact;
 }
 
+export function moduleStringKey(subscript: SyntaxNode, name: string, facts: TsIndexValueFacts) {
+  const value = moduleValue(subscript, name, facts)?.stringLiteral;
+  return value && literalMethodName(value);
+}
+
 function valueAccess(node: SyntaxNode) {
   const invoked = node.type === 'call_expression';
   const constructed = node.type === 'new_expression';
@@ -459,13 +552,17 @@ export function tsDeclaredIndexValue(
   node: SyntaxNode,
   subscript: SyntaxNode,
   facts: TsIndexValueFacts,
-  numericKey: (value: string) => string | undefined,
+  numericKey: (value: string, preserveName?: boolean) => string | undefined,
 ): string | undefined {
   if (node.type === 'member_expression') return enumMemberToken(node);
   const access = valueAccess(node);
   if (!access) return;
   const { name, invoked, constructed } = access;
   const fact = moduleValue(subscript, name, facts);
+  if (fact?.stringLiteral && !invoked && !constructed) {
+    const key = literalMethodName(fact.stringLiteral);
+    if (key !== undefined) return numericKey(key, true);
+  }
   if (fact?.numeric !== undefined && !invoked && !constructed)
     return typeof fact.captured === 'number' ? numericKey(String(fact.captured)) : fact.captured;
   if (constructed) return fact?.instance;

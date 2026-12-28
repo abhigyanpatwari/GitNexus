@@ -510,6 +510,53 @@ function auditVariant(parser, source, origin, metadata, options) {
   };
 }
 
+// The feature catalogue and ECMA-262 use different release boundaries.
+// Test262 tags for additions completed after the 17th edition, checked against
+// https://github.com/tc39/proposals/blob/main/finished-proposals.md
+const completedAfter2026 = new Set([
+  'explicit-resource-management',
+  'Temporal',
+  'Atomics.pause',
+  'joint-iteration',
+  'iterator-chunking',
+  'iterator-includes',
+  'Iterator.prototype.join',
+  'import-text',
+]);
+
+function featureProfile(features, proposals, group) {
+  let completed = false;
+  for (const tag of features) {
+    if (completedAfter2026.has(tag)) completed = true;
+    else if (proposals.has(tag)) return 'other-proposal';
+  }
+  if (completed) return 'completed-addition';
+  return group === 'annexB' ? 'legacy-script' : 'no-later-flag';
+}
+
+function countProfile(profiles, profile, result) {
+  profiles[profile] ??= {
+    valid: 0,
+    rawAccepted: 0,
+    providerAccepted: 0,
+    matchingSpans: 0,
+    parseNegatives: 0,
+    negativesAccepted: 0,
+    failedChecks: 0,
+  };
+  const row = profiles[profile];
+  if (result.verdict !== 'PASS') row.failedChecks++;
+  if (result.expected === 'reject') {
+    row.parseNegatives++;
+    if (result.provider === 'accept') row.negativesAccepted++;
+    return;
+  }
+  row.valid++;
+  if (result.actual === 'accept') row.rawAccepted++;
+  if (result.provider === 'accept') row.providerAccepted++;
+  if (result.ast?.status === 'PASS') row.matchingSpans++;
+}
+
 /** Parse the original tests, including their comments and line endings. Never execute a test. */
 export async function auditTest262(root, grammars, { spans = false } = {}) {
   const catalogue = readFileSync(path.join(root, 'features.txt'), 'utf8');
@@ -522,6 +569,7 @@ export async function auditTest262(root, grammars, { spans = false } = {}) {
   const release = createTreeReleaser();
   const variants = [];
   const counts = {};
+  const profiles = {};
   const files = globSync(['test/language/**/*', 'test/annexB/**/*'], {
     cwd: root,
     withFileTypes: true,
@@ -543,13 +591,16 @@ export async function auditTest262(root, grammars, { spans = false } = {}) {
     const group = features.some((feature) => proposals.has(feature))
       ? 'proposal'
       : file.split('/')[1];
+    const profile = featureProfile(features, proposals, group);
     const plugins =
       group === 'proposal' ? features.flatMap((tag) => proposalSyntax.get(tag) ?? []) : undefined;
     const options = { labels, plugins, spans };
     for (const mode of modes(flags)) {
       const origin = { file, mode, group };
       const result = auditVariant(parser, source, origin, metadata, options);
+      result.profile = profile;
       variants.push(result);
+      countProfile(profiles, profile, result);
       const key = [group, result.expected, result.actual, result.babel].join('/');
       counts[key] = (counts[key] ?? 0) + 1;
       await release();
@@ -580,7 +631,7 @@ export async function auditTest262(root, grammars, { spans = false } = {}) {
   for (const name of ['@babel/parser', 'tree-sitter', 'tree-sitter-javascript', 'js-yaml'])
     versions[name] = require(name + '/package.json').version;
   const inputs = { sha256: fingerprint.digest('hex'), versions };
-  return { inputs, files: fileCount, counts, variants, scope };
+  return { inputs, files: fileCount, counts, profiles, variants, scope };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

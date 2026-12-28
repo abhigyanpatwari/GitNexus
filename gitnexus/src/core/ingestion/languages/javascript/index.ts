@@ -86,7 +86,7 @@
  * owner it cannot see (`External.prototype.x = fn`) claims no edge.
  */
 
-export { emitJsScopeCaptures } from './captures.js';
+export { emitJsScopeCaptures, extractJsParameters } from './captures.js';
 export { interpretJsImport, interpretJsTypeBinding } from './interpret.js';
 export { jsMergeBindings } from './merge-bindings.js';
 export { jsArityCompatibility } from './arity.js';

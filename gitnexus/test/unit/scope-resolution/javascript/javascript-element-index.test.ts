@@ -96,6 +96,20 @@ describe('JSDoc array binding scope', () => {
     expect(match?.['@jsdoc.shadowed-array']).toBeUndefined();
   });
 
+  it('keeps an imported Array alias as the owner and never projects its argument by index', () => {
+    const source = `/** @import { Container as Array } from './other.js' */
+/** @param {Array<Item>} xs */
+function call(xs) { xs[0].save(); }`;
+    const match = emitJsScopeCaptures(source, 'scope.js').find(
+      (entry) => entry['@type-binding.name']?.text === 'xs',
+    );
+    if (!match?.['@jsdoc.shadowed-array']) throw new Error('Expected a shadowed array binding');
+    const binding = interpretJsTypeBinding(match);
+    expect(binding?.rawTypeName).toBe('Array');
+    expect(binding?.declaredSpelling ?? match['@type-binding.type']?.text).toBe('Array');
+    expect(elementTypeOf?.('Array', { kind: 'index' })).toBeUndefined();
+  });
+
   it.each([
     ['class Array {}', 'Array<Item>', '', true],
     ['class ReadonlyArray {}', 'ReadonlyArray<Item>', '', true],
@@ -109,7 +123,6 @@ describe('JSDoc array binding scope', () => {
     ['const Array = `text`;', 'Array<Item>', '', false],
     ['const Array = /text/u;', 'Array<Item>', '', false],
     ['/** @template U @typedef {{0: Other, item: U}} Array */', 'Array<Item>', '', true],
-    ["/** @import { Container as Array } from './other.js' */", 'Array<Item>', '', true],
     ["/** @import { Array as Items } from './other.js' */", 'Array<Item>', '', false],
     ['/** @typedef {Other} Item */', 'Item[]', '', true],
     ['function other() { /** @typedef {Other} Item */ }', 'Array<Item>', '', false],

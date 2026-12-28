@@ -35,11 +35,16 @@
 import type { ParsedFile, ReferenceSite } from 'gitnexus-shared';
 import { soleBindingDefinition, SupportedLanguages } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
-import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
+import {
+  decodeReceiverChain,
+  type DecodedReceiverChain,
+} from '../../utils/receiver-chain-codec.js';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
 import {
+  findClassBindingInScope,
   findReceiverTypeBinding,
   lookupNameClaim,
+  typeParameterAt,
   populateClassOwnedMembers,
 } from '../../scope-resolution/scope/walkers.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
@@ -52,7 +57,10 @@ import { bindFunctionExpressionNames } from '../typescript/unbound-callables.js'
 import { javascriptProvider, typescriptProvider } from '../typescript.js';
 import { javascriptParseContext } from './parse-context.js';
 import { jsMergeBindings } from './merge-bindings.js';
-import { jsArrayElementType, jsDocArrayElement } from './jsdoc-arrays.js';
+import { indexJsDefaults, suppressChangedDefault } from './default-parameters.js';
+import { SIMPLE_IDENT_RE } from '../typescript/identifiers.js';
+import { docArgument, populateDocOwners } from './jsdoc-typedefs.js';
+import { INLINE_PARAM_IMPORT, jsArrayElementType, jsDocArrayElement } from './jsdoc-arrays.js';
 import {
   classScope,
   isAwaitedAssignment,
@@ -71,7 +79,7 @@ import {
 import { jsArityCompatibility } from './arity.js';
 import { makeJsResolveImportTarget } from './import-target.js';
 import { loadJsResolutionConfig as loadResolutionConfig } from '../typescript/resolution-config-files.js';
-import { tsQualifiedTypeLookupSpelling } from '../typescript/interpret.js';
+import { tsAppliedName, tsQualifiedTypeLookupSpelling } from '../typescript/interpret.js';
 import {
   createGlobalReceiverLookup,
   hasAmbientNamespace,
@@ -91,9 +99,14 @@ import {
 import {
   bindClassReceiverAliases,
   indexClassReceivers,
+  inapplicableFluentResult,
+  rejectReplacedPrototype,
+  rejectsReplacedMember,
+  filterChangedLiteralCalls,
   refineLiteralConstructions,
   resolveDocumentedClassMember,
   memberCallReceivers,
+  receiverCallProducer,
   nestedLiteralTargets,
   isMemberResultAssignment,
   tsReceiverCallSite,
@@ -119,13 +132,21 @@ import {
 } from './callable-visibility.js';
 import { collectJsFamilyScopeContextPaths } from '../js-family-scope-context.js';
 import { scriptProjectWorklist } from '../typescript/module-resolution.js';
-import { selectJsUnionReceiverOwner } from './union-receiver.js';
+import { selectJsUnionReceiverOwner, resolveJsUnionResult } from './union-receiver.js';
 import {
+  aliasPropertyOwner,
+  annotatedObjectScope,
+  appliedImportReceiver,
+  bindImportTypeReferences,
+  checkedProperty,
   contractDeclaration,
   documentedMethodRejection,
   guardedReceiverBinding,
+  indexedAliasReceiver,
   indexTypeProjections,
+  projectedFieldType,
   prototypeMethod,
+  testedProperty,
 } from '../typescript/type-projections.js';
 import {
   narrowedCallResult,
@@ -137,6 +158,7 @@ import {
 import { suppressDestructuredReceiver } from '../typescript/destructured-receiver.js';
 import {
   blockDynamicCalls,
+  resolveBoundPropertyCalls,
   emitReturnedCalls,
   returnedCallBindingSites,
 } from '../typescript/returned-callables.js';
@@ -201,51 +223,146 @@ const suppressJsQualifiedResult: NonNullable<ScopeResolver['suppressReceiverLook
   return false;
 };
 
+// A free call is not a method step in the mixed chain. Require the exact
+// function binding and an explicit return annotation before reading its field.
+function documentedResult(name: string, site: ReferenceSite, indexes: ScopeResolutionIndexes) {
+  if (!SIMPLE_IDENT_RE.test(name)) return;
+  const result = lookupNameClaim(site.inScope, name, indexes, {
+    position: site.atRange,
+    purpose: 'value',
+  });
+  if (
+    result.typeBinding?.source === 'return-annotation' &&
+    soleBindingDefinition(result.bindings)?.type === 'Function'
+  )
+    return result.typeBinding;
+}
+
+function documentedPath(
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  chain: ReturnType<typeof decodeReceiverChain>,
+) {
+  if (!chain?.steps.some((step) => step.kind === 'field')) return;
+  const { baseReceiverName, steps } = chain;
+  if (baseReceiverName.endsWith('()')) {
+    const base = documentedResult(baseReceiverName.slice(0, -2), site, indexes);
+    if (base) return { base, steps };
+    return;
+  }
+  const base = findReceiverTypeBinding(site.inScope, baseReceiverName, indexes, {
+    position: site.atRange,
+    purpose: 'value',
+  });
+  if (base && base.source !== 'return-annotation') return { base, steps };
+}
+
 /** A typedef can own fields but cannot participate in a class hierarchy.
  * Read each property annotation where it was written, before dispatch. */
 function documentedPropertyOwner(site: ReferenceSite, indexes: ScopeResolutionIndexes) {
   const chain = decodeReceiverChain(site.receiverChain);
   const prototype = prototypeOwner(site, indexes, prototypeMethod, chain);
-  if (prototype || !chain || chain.truncated || !chain.steps.some((step) => step.kind === 'field'))
-    return prototype;
-  const base = findReceiverTypeBinding(site.inScope, chain.baseReceiverName, indexes, {
-    position: site.atRange,
-    purpose: 'value',
-  });
-  if (base?.lookupPurpose !== 'type') return;
+  if (prototype || !chain || chain.truncated) return prototype;
+  // JavaScript captures only proven element subscripts as index steps.
+  if (chain.steps.length === 1 && chain.steps[0].kind === 'index')
+    return indexedAliasReceiver(site, indexes, chain);
+  return checkedProperty(documentedFieldTarget(site, indexes, chain), site, indexes);
+}
+
+function documentedFieldTarget(
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  chain: DecodedReceiverChain,
+) {
+  const path = documentedPath(site, indexes, chain);
+  if (path?.base.lookupPurpose !== 'type') return;
+  const { base, steps } = path;
   let type = base;
   let spelling = base.declaredSpelling ?? base.rawName;
+  let nested: ReturnType<typeof annotatedObjectScope>;
+  let container: ReturnType<typeof soleBindingDefinition>;
   const declaration = () =>
-    contractDeclaration(spelling, {
+    contractDeclaration(tsAppliedName(spelling) ?? spelling, {
       scope: type.declaredAtScope,
       position: type.lookupPosition,
       indexes,
     });
-  const documentedField = (name: string) => {
+  function projectedClass() {
+    return (
+      INLINE_PARAM_IMPORT.test(base.rawName) ||
+      (testedProperty(site, indexes) && declaration()?.type === 'Class')
+    );
+  }
+  if (steps.length === 1 && steps[0].kind === 'field' && projectedClass())
+    return projectedFieldType(base, steps[0].name, indexes, site.inScope, site);
+  function arrayElement() {
+    const element = jsDocArrayElement(spelling);
+    if (!element || spelling.endsWith('[]')) return element;
+    // A lexical Array or ReadonlyArray owns its members, but supplies no
+    // evidence that a subscript selects the first type argument.
+    const container = tsAppliedName(spelling);
+    if (
+      container &&
+      lookupNameClaim(type.declaredAtScope, container, indexes, {
+        purpose: 'type',
+        position: type.lookupPosition,
+      }).status === 'absent'
+    )
+      return element;
+  }
+  function selectField(name: string) {
     const owner = declaration();
-    if (owner?.type === 'TypeAlias')
-      return classScope(indexes, owner.nodeId)?.typeBindings.get(name);
-  };
-  for (const step of chain.steps) {
+    if (owner?.type !== 'TypeAlias') return;
+    const scope = nested ?? classScope(indexes, owner.nodeId);
+    const field = scope?.typeBindings.get(name);
+    if (field?.source !== 'annotation') return;
+    if (field.rawName.startsWith('{')) {
+      nested = annotatedObjectScope(field, indexes);
+      container = soleBindingDefinition(scope?.bindings.get(name) ?? []);
+      return !!nested;
+    }
+    nested = undefined;
+    const written = field.declaredSpelling ?? field.rawName;
+    const argument = owner.typeParameters && docArgument(owner.typeParameters, spelling, written);
+    if (argument === null) return;
+    if (!argument || argument.defaulted) type = field;
+    spelling = argument?.text ?? written;
+    return true;
+  }
+  for (const step of steps) {
     if (step.kind === 'index') {
-      const element = jsDocArrayElement(spelling);
+      const element = arrayElement();
       if (!element) return;
       spelling = element;
       continue;
     }
-    if (step.kind !== 'field') return;
-    const field = documentedField(step.name);
-    if (field?.source !== 'annotation') return;
-    type = field;
-    spelling = field.declaredSpelling ?? field.rawName;
+    if (step.kind !== 'field' || !selectField(step.name)) return;
   }
-  const def = !jsDocArrayElement(spelling) && declaration();
+  if (nested) return container && { def: container, declaredSpelling: spelling };
+  const def = !arrayElement() && declaration();
   if (def) return { def, declaredSpelling: spelling };
 }
 
+// A visible type parameter blocks registry fallback to a class with the same
+// name. A class supplied by its bound still participates in normal dispatch.
+const suppressTemplateFallback: NonNullable<ScopeResolver['suppressReceiverLookup']> = (
+  type,
+  { scopes },
+) => {
+  if (type.source !== 'parameter-annotation') return false;
+  const owner = typeParameterAt(type.declaredAtScope, type.rawName, scopes);
+  if (!owner) return false;
+  return !findClassBindingInScope(type.declaredAtScope, type.rawName, scopes, undefined, {
+    purpose: 'type',
+    position: type.lookupPosition,
+  });
+};
+
 const javascriptScopeResolver: ScopeResolver = {
+  bindTypeReferences: bindImportTypeReferences,
   resolveDependentReferences: blockDynamicCalls,
   postResolutionBindingSites: returnedCallBindingSites,
+  resolveBoundPropertyCalls,
   emitPostResolutionEdges(graph, files, lookup, indexes, context) {
     registerClassConstructors(graph, files, lookup);
     emitReturnedCalls(graph, files, lookup, indexes, context);
@@ -265,29 +382,48 @@ const javascriptScopeResolver: ScopeResolver = {
   constructionSyntax: { keyword: 'new' },
   language: SupportedLanguages.JavaScript,
   languageProvider: javascriptProvider,
-  resolveDeclaredReceiverMember: (...args) =>
-    resolveDocumentedClassMember(...args) ??
-    resolveLiteralReceiverMember?.(...args) ??
-    tsGuardedLiteralMember(...args),
+  resolveDeclaredReceiverMember(...args) {
+    const [type, name, site, indexes, model] = args;
+    if (type.source === 'return-annotation' && type.rawName.includes('|')) {
+      const producer = receiverCallProducer(site);
+      const binding =
+        producer?.callForm === 'free' && documentedResult(producer.name, producer, indexes);
+      if (binding) return resolveJsUnionResult(binding, name, site, indexes, model);
+    }
+    return (
+      resolveDocumentedClassMember(...args) ??
+      resolveLiteralReceiverMember?.(...args) ??
+      tsGuardedLiteralMember(...args)
+    );
+  },
   resolveConstructorCall: checkConstructorScope,
   isBareClassReceiverCandidate: isQualifiedClassReceiverCandidate,
   resolveQualifiedConstructor: resolveTsQualifiedConstructor,
-  qualifiedTypeLookupSpelling: (type, scopes) =>
-    type.source === 'constructor-inferred'
-      ? tsQualifiedTypeLookupSpelling(type, scopes)
-      : undefined,
+  qualifiedTypeLookupSpelling: tsQualifiedTypeLookupSpelling,
+  stripTypePreservingDecoration: tsAppliedName,
   receiverMemberLookupCoversAllCalls: true,
   resolveReceiverMember(owner, _name, site, indexes, model, excludeMember) {
     const nested = nestedLiteralTargets.get(site);
     if (nested) return nested.member;
     if (receiverTypeIsOutOfScope(owner, site, indexes, jsScriptVisible))
       return { kind: 'inapplicable', candidateIds: [] };
-    return resolveSuperConstructor(owner, _name, site, indexes, model, excludeMember);
+    // An opaque method argument can invalidate the result even when its
+    // constraint names a project class with this member.
+    return (
+      resolveSuperConstructor(owner, _name, site, indexes, model, excludeMember) ??
+      rejectReplacedPrototype(owner, _name, site, indexes, model, excludeMember) ??
+      inapplicableFluentResult(owner, _name, site, indexes, model, excludeMember)
+    );
   },
   suppressReceiverLookup: (binding, context) =>
+    suppressChangedDefault(binding, context) ||
     suppressDestructuredReceiver(binding, context) ||
     suppressAwaitedReceiver(binding, context) ||
-    suppressJsQualifiedResult(binding, context),
+    suppressJsQualifiedResult(binding, context) ||
+    suppressTemplateFallback(binding, context) ||
+    (!!context.site.receiverChain &&
+      testedProperty(context.site, context.scopes) !== false &&
+      !documentedPropertyOwner(context.site, context.scopes)),
   importEdgeReason: 'javascript-scope: import',
   importsBindAtLexicalScope: true,
   ownedMembersBindAtModuleScope: false,
@@ -330,7 +466,11 @@ const javascriptScopeResolver: ScopeResolver = {
   arityCompatibility: (callsite, def) => jsArityCompatibility(def, callsite),
 
   selectReceiverTypeOwner(...args) {
-    const [receiver, , scopes] = args;
+    const [receiver, site, scopes] = args;
+    // A function's return annotation types its result, never the function object.
+    const name = site.explicitReceiver?.name;
+    if (receiver.source === 'return-annotation' && name && documentedResult(name, site, scopes))
+      return null;
     if (receiver.awaited) {
       const producer = lookupNameClaim(receiver.declaredAtScope, receiver.rawName, scopes, {
         position: receiver.lookupPosition,
@@ -343,15 +483,28 @@ const javascriptScopeResolver: ScopeResolver = {
     if (selected !== undefined) return selected;
     const guard = guardedReceiverBinding(args[0], args[1], args[2]);
     if (guard) return narrowedReceiverOwner(args[0], args[1], args[2], guard);
+    if (receiver.source === 'parameter-annotation' && INLINE_PARAM_IMPORT.test(receiver.rawName))
+      return appliedImportReceiver(receiver, scopes)?.owner ?? null;
     // Only an index step can select an element. A direct call on the array
     // cannot use the class name recovered by normalizing its annotation.
     if (receiver.declaredSpelling && jsDocArrayElement(receiver.declaredSpelling)) return null;
+    if (args[1].kind !== 'read' && args[1].kind !== 'write') return;
+    // A template argument changes the property's type, not its declaration.
+    const alias = tsAppliedName(receiver.declaredSpelling ?? receiver.rawName);
+    return aliasPropertyOwner(
+      alias ? { ...receiver, declaredSpelling: alias } : receiver,
+      args[1],
+      scopes,
+    );
   },
 
   buildMro: (graph, parsedFiles, nodeLookup) =>
     buildMro(graph, parsedFiles, nodeLookup, defaultLinearize),
 
-  populateOwners: (parsed: ParsedFile) => populateClassOwnedMembers(parsed),
+  populateOwners(parsed: ParsedFile) {
+    populateClassOwnedMembers(parsed);
+    populateDocOwners(parsed);
+  },
 
   refineImportedReferences: refineLiteralConstructions,
   resolveImplicitInheritanceBase: visibleScriptBase,
@@ -367,6 +520,7 @@ const javascriptScopeResolver: ScopeResolver = {
   populateRangeBindings(files, indexes, context) {
     inheritAmbientNamespaces(indexes, context?.model);
     populateTsRangeBindings(files, indexes);
+    indexJsDefaults(files, indexes);
   },
   resolveReceiverChainOwner: (site, scopes) =>
     nestedLiteralTargets.get(site)?.owner ??
@@ -377,6 +531,7 @@ const javascriptScopeResolver: ScopeResolver = {
   resolveNamespaceCall: resolveTsNamespaceCall,
   resolveUnqualifiedCall: resolveTsFunctionOverload,
   receiverCallSite: tsReceiverCallSite,
+  callableValueFilter: filterChangedLiteralCalls,
   callResultAssignmentApplies: (site, indexes) =>
     isAwaitedAssignment(site, indexes) ||
     tsIterationAssignment(site, indexes) ||
@@ -387,6 +542,8 @@ const javascriptScopeResolver: ScopeResolver = {
   castsAreTypeAssertions: true,
   isSuperReceiver: (text) => text.trim() === 'super',
   invocationRejection(def, site, file, indexes) {
+    if (def.type === 'Method' && def.ownerId && rejectsReplacedMember(def, site, indexes))
+      return 'inapplicable';
     if (def.type === 'Method' && def.ownerId && site.explicitReceiver?.name === 'this') {
       const rejection = documentedMethodRejection(def, site, indexes);
       if (rejection) return rejection;
@@ -403,14 +560,10 @@ const javascriptScopeResolver: ScopeResolver = {
   // through declared class fields (e.g. JSDoc-typed fields).
   fieldFallbackOnMethodLookup: true,
 
-  // Return-type propagation (across ESM imports) mirrors TypeScript's
-  // default behavior. JSDoc @returns bindings are hoisted to Module scope
-  // and propagated to importers via the standard mechanism.
+  // Propagate a documented return to importers only through its module
+  // declaration. Nested functions keep their lexical owner and ordinary
+  // methods carry the return on the selected declaration.
   propagatesReturnTypesAcrossImports: true,
-
-  // JSDoc @returns bindings are synthesized on the function/method node
-  // and hoisted to Module scope by `jsBindingScopeFor` (identical to the
-  // TypeScript `tsBindingScopeFor` `@type-binding.return` branch).
   hoistTypeBindingsToModule: true,
   hoistedTypeBindingsRequireOwner: true,
 

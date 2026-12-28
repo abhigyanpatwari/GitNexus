@@ -24,6 +24,10 @@ export interface SpecializedMethodContract {
   readonly receiver?: string;
 }
 
+/** An exact member key can differ from the spelling displayed at its
+ * declaration. Providers restore these keys after scope resolution on replay. */
+export const methodLookupKeys = new WeakMap<GraphNode, string>();
+
 /** Provider-identified method IDs excluded from inheritance in this graph.
  * Scope resolution reconstructs this evidence on parse-cache replay. */
 export const nonInheritableMethods = new WeakMap<KnowledgeGraph, Set<string>>();

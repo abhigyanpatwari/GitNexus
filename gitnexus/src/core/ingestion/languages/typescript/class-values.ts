@@ -24,12 +24,13 @@ import { declarationScope } from './module-kind.js';
 import {
   constructorEvidence,
   constructedResult,
+  contractDeclaration,
   importedMember,
   privateMemberOwner,
   projectedOwner,
 } from './type-projections.js';
 import { projectionDeclarations } from './projection-declarations.js';
-import { isNamedType, tsQualifiedTypeLookupSpelling } from './interpret.js';
+import { isNamedType, tsAppliedName, tsQualifiedTypeLookupSpelling } from './interpret.js';
 import {
   declaredNamespaceClass,
   publishedImportMember,
@@ -39,16 +40,31 @@ import {
 import { classValue } from './global-declarations.js';
 
 /** Classes and interfaces both use class scopes. Neither escapes its enclosing block. */
-function hiddenLocalClass(owner: SymbolDefinition, at: ScopeId, indexes: ScopeResolutionIndexes) {
+function hiddenLocalClass(
+  owner: SymbolDefinition,
+  at: ScopeId,
+  indexes: ScopeResolutionIndexes,
+  site?: ReferenceSite,
+) {
   if ((owner.type !== 'Class' && owner.type !== 'Interface') || !owner.declarationRange)
     return false;
   const parent = indexes.scopeTree.getParent(
     makeScopeId({ filePath: owner.filePath, range: owner.declarationRange, kind: 'Class' }),
   );
+  if (parent?.kind !== 'Function' && parent?.kind !== 'Block') return false;
+  if (at !== parent.id && !indexes.scopeTree.getAncestors(at).includes(parent.id)) return true;
+  if (!site?.explicitReceiver?.name) return false;
+  // A parameter can see a class declared in an enclosing scope. A class in
+  // its own function body cannot supply the missing type, even in a closure.
+  const { typeBinding } = lookupNameClaim(at, site.explicitReceiver.name, indexes, {
+    purpose: 'value',
+    position: site.atRange,
+  });
   return (
-    (parent?.kind === 'Function' || parent?.kind === 'Block') &&
-    at !== parent.id &&
-    !indexes.scopeTree.getAncestors(at).includes(parent.id)
+    typeBinding?.source === 'parameter-annotation' &&
+    typeBinding.rawName === owner.qualifiedName &&
+    typeBinding.declaredAtScope !== parent.id &&
+    !indexes.scopeTree.getAncestors(typeBinding.declaredAtScope).includes(parent.id)
   );
 }
 
@@ -412,19 +428,29 @@ export function receiverTypeIsOutOfScope(
   if (owner.type !== 'Class' && owner.type !== 'Interface') return false;
   if (site.name.startsWith('#') && privateMemberOwner(site, indexes)?.nodeId !== owner.nodeId)
     return true;
-  const local = hiddenLocalClass(owner, site.inScope, indexes);
+  const local = hiddenLocalClass(owner, site.inScope, indexes, site);
   if (!local && indexes.scopeTree.getScope(site.inScope)?.filePath === owner.filePath) return false;
   const receiver = site.explicitReceiver.name;
-  // A visible alias or its parameter may share the imported owner's name.
-  // Only the selected type declaration establishes visibility through that alias.
+  const sameName = receiver === owner.qualifiedName;
   function visibleProjectedType(binding: TypeRef | undefined) {
-    return (
-      binding?.lookupPurpose === 'type' &&
-      projectedOwner(binding, site, indexes)?.nodeId === owner.nodeId
-    );
+    if (binding?.lookupPurpose !== 'type') return false;
+    const projected = projectedOwner(binding, site, indexes);
+    if (!sameName || projected !== undefined) return projected?.nodeId === owner.nodeId;
+    // A parameter can hide an imported constructor without hiding its type.
+    // The written annotation must select this owner, not an array element.
+    if (binding.source !== 'parameter-annotation' && binding.source !== 'annotation') return false;
+    const written = binding.declaredSpelling ?? binding.rawName;
+    const { declaredAtScope: scope, lookupPosition: position } = binding;
+    const declared = bindsTypeParameter(scope, written, indexes)
+      ? findClassBindingInScope(scope, written, indexes, undefined, {
+          purpose: 'type',
+          position,
+          uniqueQualifiedNameFallback: false,
+        })
+      : contractDeclaration(tsAppliedName(written) ?? written, { scope, position, indexes });
+    return declared?.nodeId === owner.nodeId;
   }
 
-  const sameName = receiver === owner.qualifiedName;
   const constructed = /^new\s+([\p{ID_Start}$_][\p{ID_Continue}$]*)\s*[(<]/u.exec(receiver)?.[1];
   if (sameName || constructed === owner.qualifiedName) {
     const visible =

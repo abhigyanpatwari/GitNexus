@@ -49,6 +49,7 @@ import {
   NODE_TS_EXTENSIONS,
   resolveFile,
   scriptExtension,
+  matchTsPath,
   type FileResolutionOptions,
 } from './file-candidates.js';
 import {
@@ -87,6 +88,7 @@ function packageConditions(
   config: TsconfigScope | null,
   typescript: boolean,
   nativeScript = false,
+  redirects?: ImportRedirects,
 ): PackageConditions {
   const mode = typescript ? packageMode(config) : 'node';
   const node = mode === 'node';
@@ -106,6 +108,7 @@ function packageConditions(
     resolvePackageJsonImports: node || (!node10 && config?.resolvePackageJsonImports !== false),
     resolvePackageJsonExports: usesPackageExports(config, mode),
     selfReferenceFrom: node10 ? undefined : ctx.fromFile,
+    compilerLookup: node10 || redirects ? { fromFile: ctx.fromFile, redirects } : undefined,
   };
 }
 
@@ -182,6 +185,12 @@ const importsByScan = new WeakMap<
     typedImports: Map<string, string[]>;
   }
 >();
+// The typed pass contains only its imported script dependencies. An unvisited
+// script root can still change the compiler's declaration order.
+const sourcesByProject = new WeakMap<TsconfigScope, ReadonlySet<string>>();
+export function scannedProjectSources(project: TsconfigScope) {
+  return sourcesByProject.get(project);
+}
 const importsByIndex = new WeakMap<TsconfigIndex, { members: ScriptMembers; typedPass: boolean }>();
 
 /** An empty solution has no options of its own. A dependency outside its
@@ -224,6 +233,7 @@ export function scriptProjectWorklist(
 ) {
   const { resolutionConfig: config, allScannedPaths: scan, primaryFilePaths: paths } = options;
   const index = (config as { tsconfigs?: TsconfigIndex } | undefined)?.tsconfigs;
+  if (index?.scopes.length === 1) sourcesByProject.set(index.scopes[0], scan);
   const programs = index?.scopes.filter(followsImports);
   if (!programs?.length) return;
   const competing = programs.length > 1;
@@ -326,6 +336,16 @@ function resolveInProject(
   return resolveWithOptions(specifier, ctx, config, script, redirects);
 }
 
+// Compilation order follows the project's resolution mode even when the
+// native loader for this source would select a different runtime module.
+export function resolveProgramImport(
+  specifier: string,
+  ctx: TsModuleResolutionContext,
+  config: TsconfigScope,
+) {
+  return resolveWithOptions(specifier, ctx, config, false);
+}
+
 function resolveWithOptions(
   specifier: string,
   ctx: TsModuleResolutionContext,
@@ -337,7 +357,7 @@ function resolveWithOptions(
   // Explicit Node launchers retain their loader's conditions and extensions.
   const nativeScript = script && isNativeJavaScript(ctx, compilerScript);
   const typescript = !script || (compilerScript && !nativeScript);
-  const conditions = packageConditions(ctx, project, typescript, nativeScript);
+  const conditions = packageConditions(ctx, project, typescript, nativeScript, redirects);
   const files = projectFileOptions(conditions, project);
 
   // 1. A path specifier.
@@ -418,33 +438,11 @@ function resolveViaPaths(
   allFiles: ReadonlySet<string>,
   options: FileResolutionOptions,
 ): string | null {
-  let best: TsPathMapping | undefined;
-  let stem: string | null = null;
-  let prefixLength = -1;
-
-  for (const mapping of paths) {
-    const star = mapping.pattern.indexOf('*');
-    if (star === -1) {
-      if (mapping.pattern === specifier) {
-        best = mapping;
-        stem = null;
-        break;
-      }
-      continue;
-    }
-    if (star <= prefixLength) continue;
-    const prefix = mapping.pattern.slice(0, star);
-    const suffix = mapping.pattern.slice(star + 1);
-    if (!specifier.startsWith(prefix) || !specifier.endsWith(suffix)) continue;
-    if (specifier.length < prefix.length + suffix.length) continue;
-    best = mapping;
-    stem = specifier.slice(prefix.length, specifier.length - suffix.length);
-    prefixLength = star;
-  }
-
+  const match = matchTsPath(specifier, paths);
   // Only targets from the winning pattern participate, even if every target misses.
-  if (!best) return null;
-  for (const target of best.targets) {
+  if (!match) return null;
+  const { targets, stem } = match;
+  for (const target of targets) {
     const candidate = stem === null ? target : substituteStar(target, stem);
     const resolved = resolveFile(candidate, allFiles, {
       ...options,

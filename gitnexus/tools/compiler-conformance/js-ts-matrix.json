@@ -43,7 +43,12 @@
           "test": "javascript/test/resolution/contextual-keywords.test.ts",
           "cases": [
             "distinguishes lexical calls from generator and async operators in script.js",
-            "leaves strict, generator, module and malformed inputs untouched in script.js"
+            "leaves strict, generator, module and malformed inputs untouched in script.js",
+            "keeps split let declarations and their identifier ranges in js",
+            "keeps split let declarations and their identifier ranges in ts",
+            "keeps split let declarations and their identifier ranges in tsx",
+            "accepts contextual let names without changing assertions in ts",
+            "accepts contextual let names without changing assertions in tsx"
           ]
         },
         "javascript/test/resolution/comment-line-terminators.test.ts"
@@ -192,7 +197,19 @@
         },
         "typescript/test/resolution/typescript-hoc-wrapped.test.ts",
         "typescript/test/resolution/typescript-hof-callbacks.test.ts",
-        "typescript/test/resolution/identity-wrapper.test.ts",
+        {
+          "test": "typescript/test/resolution/identity-wrapper.test.ts",
+          "cases": [
+            "validates the call to a saved closure against the nearest written signature",
+            "uses the public overloads when a forwarded implementation accepts any value",
+            "binds saved closures through stable literal fields in app.js",
+            "binds saved closures through stable literal fields in app.ts",
+            "withholds saved closures after possible field writes in app.js",
+            "withholds saved closures after possible field writes in app.ts",
+            "checks the arguments of a literal member and of its saved closure separately",
+            "preserves selected overload declarations on immediate result calls"
+          ]
+        },
         "javascript/test/resolution/callable-alias-ownership.test.ts",
         {
           "test": "javascript/test/resolution/local-callable-aliases.test.ts",
@@ -208,6 +225,10 @@
         {
           "test": "typescript/test/resolution/generic-call-precedence.test.ts",
           "cases": [
+            "keeps bare constructors separate from less-than comparisons in calls.ts",
+            "keeps bare constructors separate from less-than comparisons in calls.tsx",
+            "resolves both sides of a constructor comparison after replay in calls.ts",
+            "resolves both sides of a constructor comparison after replay in calls.tsx",
             "preserves the callee, type arguments and spans in binary expressions in calls.ts",
             "preserves the callee, type arguments and spans in binary expressions in calls.tsx",
             "separates comparison arguments before unary signs in calls.ts",
@@ -240,7 +261,14 @@
             "immediately invoked functions own their bodies and keep private names in js",
             "immediately invoked functions own their bodies and keep private names in ts",
             "follows a sole anonymous argument through an immediate parameter call in js",
-            "follows a sole anonymous argument through an immediate parameter call in ts"
+            "follows a sole anonymous argument through an immediate parameter call in ts",
+            "checks initialization across blocks but skips deferred callers in js",
+            "checks initialization across blocks but skips deferred callers in ts",
+            "selects returned declarations across files and blocks stale values in js",
+            "selects returned declarations across files and blocks stale values in ts",
+            "checks a returned signature before immediate and saved calls",
+            "checks nested returned signatures before immediate and saved calls",
+            "rejects a returned overload even when its implementation accepts the argument"
           ]
         },
         "typescript/test/resolution/grouped-object-callables.test.ts",
@@ -322,12 +350,30 @@
         {
           "test": "typescript/test/resolution/conditional-modules.test.ts",
           "cases": [
+            "uses cooked module names for imports, re-exports and loaders in ts",
+            "uses cooked module names for imports, re-exports and loaders in js",
             "replays package options across inherited flags, overrides and entry edits",
             "selects each inline import type by loader without attaching a runtime dependency",
             "separates root self-exports from linked dependencies and keeps compiler paths literal",
             "stops cyclic and expanding private redirects without guessing an alternative",
             "uses declarations and main before module in Preserve dependencies without exports",
             "uses declarations and main before module in NodeNext dependencies without exports",
+            "checks installed files and nearer package links under NodeNext across replay",
+            "checks installed files and nearer package links under Node16 across replay",
+            "checks installed files and nearer package links under Preserve across replay",
+            "keeps consumer-local root installations scoped for an ordinary link",
+            "keeps consumer-local root installations scoped for an export map",
+            "keeps consumer-local root installations scoped for a main file probe",
+            "keeps consumer-local root installations scoped for a types file probe",
+            "keeps consumer-local root installations scoped for a types directory probe",
+            "checks nearer typed files before excluded outer packages and script fallbacks",
+            "verifies chained package links against physical and native owners",
+            "checks the owner beyond a linked node_modules parent and preserves nearer installations",
+            "checks the owner beyond a linked node_modules/@demo parent and preserves nearer installations",
+            "bounds a lexical file alias cycle without losing the compiler target",
+            "retains root declaration targets only for linked NodeNext consumers",
+            "retains root declaration targets only for linked Preserve consumers",
+            "keeps native linked files separate from legacy ESM main URLs",
             "keeps NodeNext root entry probes inside linked package directories",
             "keeps Node16 root entry probes inside linked package directories",
             "keeps Preserve root entry probes inside linked package directories",
@@ -337,6 +383,16 @@
             "uses nested manifests for NodeNext package subpaths after direct files and paths",
             "uses nested manifests for Preserve package subpaths after direct files and paths",
             "rechecks nested types beyond the package scan without changing native loaders",
+            "selects versioned root and subpath declarations under NodeNext without overriding exports",
+            "selects versioned root and subpath declarations under Node16 without overriding exports",
+            "selects versioned root and subpath declarations under Preserve without overriding exports",
+            "invalidates versioned paths and respects a nearer consumer compiler pin",
+            "bounds nested typesVersions substitutions before trying a lower priority file",
+            "orders versioned package substitutions and script fallbacks under Preserve",
+            "orders versioned package substitutions and script fallbacks under NodeNext",
+            "retains rebased index declarations inside versioned package directories under NodeNext",
+            "retains rebased index declarations inside versioned package directories under Preserve",
+            "keeps uncertain versioned dependencies terminal across private and legacy lookups",
             "binds an export assignment to its class in type and value space",
             "distinguishes ambient require declarations from shadowed load calls across replay",
             "preserves declarations beside implementations selected by private imports and exports",
@@ -397,7 +453,13 @@
             "retains the selected method result after qualified constructions and fluent calls",
             "resolves the constructed owner through checked namespaces and literal aliases",
             "rejects chains on inaccessible and inapplicable qualified constructors",
-            "tracks constructor copies through data properties and saved receivers"
+            "tracks constructor copies through data properties and saved receivers",
+            "tracks immutable computed constructor keys and their results in js",
+            "tracks immutable computed constructor keys and their results in ts",
+            "tracks immutable computed constructor keys and their results in tsx",
+            "withholds ambiguous computed constructors and stale copied values in js",
+            "withholds ambiguous computed constructors and stale copied values in ts",
+            "withholds ambiguous computed constructors and stale copied values in tsx"
           ]
         },
         {
@@ -427,7 +489,9 @@
           "test": "typescript/capture-controls.test.mjs",
           "cases": [
             "refreshes static class targets when a cached namespace import changes owner",
-            "refreshes named class imports after a static replacement is removed"
+            "refreshes named class imports after a static replacement is removed",
+            "checks arguments before following a named static factory without a method table",
+            "refreshes typed member assignments when reusing a cached caller"
           ]
         }
       ]
@@ -458,7 +522,16 @@
       "tests": [
         {
           "test": "typescript/test/resolution/class-prototype.test.ts",
-          "cases": ["requires an unchanged instance method for a prototype call in app.js"]
+          "cases": [
+            "requires an unchanged instance method for a prototype call in app.js",
+            "requires an unchanged instance method for a prototype call in app.ts",
+            "discards a replaced producer and its chained result in app.js",
+            "discards a replaced producer and its chained result in app.ts",
+            "invalidates the imported prototype through an alias in a.js",
+            "invalidates the imported prototype through an alias in z.ts",
+            "keeps prototype reads and unaffected keys separate from built-in writes in app.js",
+            "keeps prototype reads and unaffected keys separate from built-in writes in app.ts"
+          ]
         },
         "typescript/test/resolution/class-static-block.test.ts",
         {
@@ -502,7 +575,14 @@
             "indexed and awaited this results select the concrete receiver on replay",
             "an imported constructor proves the factory result on replay in js",
             "an imported constructor proves the factory result on replay in ts",
-            "an escaped generic construction retains the parameter count and constraints"
+            "an escaped generic construction retains the parameter count and constraints",
+            "an invalid ambient static call cannot supply the next receiver in lib.ts",
+            "an invalid ambient static call cannot supply the next receiver in lib.d.ts",
+            "callable fields use the public signature for both the call and its result",
+            "optional fields require a guard on the callee before publishing a result",
+            "an optional call cannot restore an absent field or publish its result",
+            "single method signatures validate the argument before projecting their results",
+            "saved indices use the selected method and distinguish private result declarations"
           ]
         },
         {
@@ -539,7 +619,41 @@
             "keeps unreferenced setters from publishing writes in local.js",
             "activates a replacement literal after its last initializer in local.js",
             "keeps unreferenced setters from publishing writes in local.ts",
-            "activates a replacement literal after its last initializer in local.ts"
+            "activates a replacement literal after its last initializer in local.ts",
+            "excludes replaced static methods and their saved results across modules",
+            "uses the static member value through a renamed import",
+            "keeps class assignments on their declared receiver and its aliases in local.js",
+            "keeps class assignments on their declared receiver and its aliases in local.ts",
+            "excludes replaced static methods without hiding their reassigned callbacks in local.js",
+            "excludes replaced static methods without hiding their reassigned callbacks in local.ts",
+            "tracks literal and const-key static writes through saved aliases in local.js",
+            "tracks literal and const-key static writes through saved aliases in local.ts",
+            "uses the static member value at the read of each saved callable in local.js",
+            "uses the static member value at the read of each saved callable in local.ts",
+            "keeps saved static reads on exact declarations across class aliases in local.js",
+            "keeps saved static reads on exact declarations across class aliases in local.ts",
+            "orders callback writes through chains and sibling copies in local.js",
+            "orders callback writes through chains and sibling copies in local.ts",
+            "keeps saved methods from private copies at extraction time in local.js",
+            "keeps saved methods from private copies at extraction time in local.ts",
+            "stops at receiver effects and retains earlier snapshots in local.js",
+            "stops at receiver effects and retains earlier snapshots in local.ts",
+            "keeps unused named writers separate from called declarations in local.js",
+            "keeps unused named writers separate from called declarations in local.ts",
+            "orders writes from immediately invoked functions through local copies in local.js",
+            "orders writes from immediately invoked functions through local copies in local.ts",
+            "selects a named writer on the same private receiver in local.js",
+            "selects a named writer on the same private receiver in local.ts",
+            "orders direct object assignments on private receivers in local.js",
+            "orders direct object assignments on private receivers in local.ts",
+            "keeps callable replacement writes in their enclosing scope in local.js",
+            "keeps callable replacement writes in their enclosing scope in local.ts",
+            "distinguishes bound functions from private receiver copies in local.js",
+            "distinguishes bound functions from private receiver copies in local.ts",
+            "orders saved functions against calls through private aliases in local.js",
+            "orders saved functions against calls through private aliases in local.ts",
+            "tracks calls after private receiver writes in local.js",
+            "tracks calls after private receiver writes in local.ts"
           ]
         },
         {
@@ -574,7 +688,9 @@
           "test": "typescript/test/resolution/qualified-callable-writes.test.ts",
           "cases": [
             "orders local receiver and method writes independently in app.js",
-            "orders local receiver and method writes independently in app.ts"
+            "orders local receiver and method writes independently in app.ts",
+            "field assignments preserve the callable at each read and check the declared arguments",
+            "a property registration cannot restore a rejected named callback"
           ]
         },
         {
@@ -587,7 +703,16 @@
             "follows immediate calls through literal keys and wrapped values in app.ts",
             "follows immediate calls through literal keys and wrapped values in app.tsx",
             "keeps grouped and nullable inline methods separate from accessors",
-            "resolves a field-only return without calling a returned getter as a method"
+            "resolves a field-only return without calling a returned getter as a method",
+            "binds a block-local callable to its key and implementation in app.js",
+            "binds a block-local callable to its key and implementation in app.ts",
+            "binds a block-local callable to its key and implementation in app.tsx",
+            "never calls a displaced function or a local scalar namesake in app.js",
+            "never calls a displaced function or a local scalar namesake in app.ts",
+            "never calls a displaced function or a local scalar namesake in app.tsx",
+            "binds copied literal fields to the original private object in app.js",
+            "binds copied literal fields to the original private object in app.ts",
+            "binds copied literal fields to the original private object in app.tsx"
           ]
         },
         {
@@ -852,6 +977,9 @@
         {
           "test": "typescript/test/resolution/generic-results.test.ts",
           "cases": [
+            "keeps value and type lookups distinct for saved generic calls and aliases",
+            "selects generic results at the assignment seen by each receiver and saved copy",
+            "keeps concrete generic initializers on their declared result across writes and copies",
             "retains derived generic inputs when a guard tests their own base",
             "keeps explicitly selected interface results in the caller scope across await",
             "keeps explicitly selected interface results for an instance method with no free function",
@@ -878,7 +1006,9 @@
             "keeps inferred value constructors separate from declared result parameters",
             "resolves methods returning a class type parameter at its application",
             "selects result type arguments by position through signatures and implementations",
-            "rejects invalid calls and indices before inheriting the method result"
+            "rejects invalid calls and indices before inheriting the method result",
+            "projects static generic calls from the caller’s exact type argument",
+            "checks local and imported replacements before projecting static generic calls"
           ]
         },
         "typescript/test/resolution/generic-interface-dispatch.test.ts",
@@ -978,9 +1108,50 @@
         {
           "test": "typescript/test/resolution/guarded-receivers.test.ts",
           "cases": [
+            "requires independent null checks after negative predicates and instanceof guards",
+            "combines null checks on a saved field at its local binding and call across modules",
+            "compares fixed tuple results by element order, length and mutability",
+            "subtracts the selected constructor from JSDoc and TypeScript unions on replay",
+            "retains empty method results for erased receivers and ordinary scalar inputs",
+            "keeps explicit receiver constraints on constructor overload arguments",
+            "distinguishes disjoint explicit method receivers without following recursive fields",
+            "preserves an explicit receiver alongside a scalar method input",
+            "checks each primitive alternative and leaves conditional results opaque",
+            "compares primitive result unions in the consuming project, including cached files",
+            "requires the same predicate method in every program sharing a caller",
+            "checks script roots for aliases declared in another file, with and without guards",
+            "validates tuple defaults against the named union before removing only undefined",
+            "keeps nullish alternatives when selecting a union owner across imported aliases and defaults",
+            "requires matching instance shapes before dispatching an unguarded union alias",
+            "checks a generic method result against the selected return type without capturing an outer alias",
+            "compares required, optional, generic and rest method inputs during predicate narrowing",
+            "checks result specificity together with optional and rest inputs",
+            "distinguishes tuple rest slots from array inputs and open method parameters",
+            "checks every method parameter before narrowing a structural union",
+            "distinguishes optional any from required unknown inputs when narrowing method owners",
+            "keeps undefined in a defaulted slot before a required parameter when narrowing methods",
+            "orders aliased methods only when each written parameter agrees",
+            "follows renamed barrel types when a script root determines method order",
+            "checks mutable and readonly array results at the declaring signature",
+            "orders typed declarations through unbound script roots without publishing runtime imports",
+            "retains readonly callable fields when narrowing otherwise equal predicates",
+            "resolves scalar predicate results where the type is declared",
+            "orders equivalent cross-file method signatures using the current program",
+            "keeps cross-file predicate aliases bound at their declaration",
             "receiver guards survive file-result replay and do not leak to unguarded uses",
             "constructor guards apply to direct member calls without a generic result",
             "keeps required methods and private fields distinct in both predicate branches",
+            "resolves private and protected predicates by their declaring class",
+            "checks optional and inherited parameter properties in both predicate branches",
+            "checks static method collisions and overloaded declarations in both predicate branches",
+            "distinguishes primitive method results in both predicate branches",
+            "checks explicit receiver types before accepting a zero-argument method",
+            "resolves explicit receiver fields in the signature declaration scope",
+            "checks explicit receivers on abstract signatures in both predicate branches",
+            "distinguishes constructors from instance keys with the same spelling in predicates",
+            "distinguishes scalar getters from methods and writable fields in predicates",
+            "separates callable members from scalar fields without comparing unknown signatures",
+            "rechecks scalar and callable members after assigning a union receiver",
             "assignments narrow only incompatible union arms and retain no invalid constructors",
             "uses incompatible method results while preserving compatible union owners",
             "a token touching a closed block sees the outer receiver in .js",
@@ -1041,12 +1212,16 @@
             "preserves call targets after optional tuple spreads in rest parameters",
             "keeps adjacent rest signatures after an optional tuple spread",
             "restores optional tuple spreads at their original spans in types.ts",
-            "restores optional tuple spreads at their original spans in types.tsx"
+            "restores optional tuple spreads at their original spans in types.tsx",
+            "retains spaced mapped modifiers and exact key spans in types.ts",
+            "retains spaced mapped modifiers and exact key spans in types.tsx"
           ]
         },
         {
           "test": "typescript/test/resolution/array-index-owners.test.ts",
           "cases": [
+            "nullable index reads honor the current project without reparsing declarations",
+            "checks cleared fields under the call site null mode after cache replay",
             "respects the inner tuple alias when mutable and readonly arrays override different slots",
             "looks up a qualified Array element in the class declaration scope",
             "retains immutable signed subscript keys beside ordinary calls and returns",
@@ -1062,12 +1237,31 @@
             "retains widened numeric consts through ordinary calls without assuming literal keys",
             "keeps bigint operands outside a numeric index signature before and after calls",
             "uses assertion declarations before selecting a widened numeric key",
-            "uses the written assertion on a typed arrow or alias before its implementation"
+            "uses the written assertion on a typed arrow or alias before its implementation",
+            "grouped and non-null member calls keep their field and result declarations",
+            "keeps alias properties and longer calls at the same start on worker and cache replay",
+            "keeps alias reads off opaque array slots and unrelated callable fields",
+            "rechecks optional mapped tuples when the caller changes strict null checks",
+            "saved indices use only the guard at the selected read or its use"
           ]
         },
         {
           "test": "typescript/test/resolution/tuple-bindings.test.ts",
           "cases": [
+            "preserves field checks across conjunctions and repeated calls until a write",
+            "preserves a selected field when the writing branch cannot reach the call",
+            "checks synchronous inline writes in the caller and keeps deferred guards",
+            "instance checks on fields select their exact declaration at the guarded use",
+            "instance checks on fields reject custom tests and inherited predicates",
+            "quoted index members preserve the declaration and generic application on replay",
+            "quoted index members reject ambiguous keys, invalid tuples and unguarded receivers",
+            "explicit interface property reads preserve lexical owners and generic substitutions on replay",
+            "explicit interface property reads reject dynamic keys, missing exports and unsafe receivers",
+            "mapped index reads select the source key and honor optional modifiers on replay",
+            "mapped index reads decline collisions, opaque source keys and unguarded slots",
+            "mapped class fields select public instance declarations on replay",
+            "mapped class fields reject inaccessible, ambiguous and unguarded reads",
+            "cleared local receivers cannot publish an earlier class member",
             "selects a static string index for widened keys and exact properties for literals",
             "selects a constrained receiver from its declaration and keeps value lookups separate",
             "keeps Vue runtime array keys and JSDoc element resolution separate",
@@ -1096,7 +1290,13 @@
             "hides only overridden static keys on an anonymous base",
             "keeps an opaque instance override from exposing an anonymous base field",
             "keeps const-asserted numeric keys at their declaration and read sites",
-            "checks numeric keys through satisfies at declaration and read sites"
+            "checks numeric keys through satisfies at declaration and read sites",
+            "resolves nested static and inherited array slots at the selected declaration",
+            "selects mapped slots only for declared literal keys and keeps private result owners",
+            "checks the actual remapped key and guards optional mapped values at their own access",
+            "guards the base and the selected field independently before indexing a mapped tuple",
+            "requires valid type-argument counts before using an index alias",
+            "checks a short-circuit index guard only on its own right operand"
           ]
         },
         "typescript/test/resolution/typed-indexed-invocations.test.ts",
@@ -1117,7 +1317,8 @@
             "distinguishes primitive types from namespace and parameter names in names.ts",
             "distinguishes primitive types from namespace and parameter names in names.tsx",
             "preserves await as an ambient class base at the written location",
-            "keeps ambient bases, callback returns and qualified receivers exact on cache replay"
+            "keeps ambient bases, callback returns and qualified receivers exact on cache replay",
+            "split lexical bindings and exported contextual let names retain exact callers"
           ]
         },
         "typescript/test/resolution/typescript-enum-members.test.ts",
@@ -1172,8 +1373,87 @@
         {
           "test": "typescript/test/resolution/jsdoc-member-result.test.ts",
           "cases": [
+            "preserves field checks across conjunctions and repeated JSDoc calls until a write",
+            "keeps the checked field owner after computed or grouped deletes",
+            "preserves a JSDoc field when the writing branch cannot reach the call",
+            "checks synchronous inline writes on JSDoc fields in the caller",
+            "keeps optional JSDoc calls narrowed after a conditional nullish write",
+            "resolves default parameters in JavaScript before body shadows and after explicit JSDoc",
+            "checks supplied arguments at default parameters in JavaScript across imports and aliases",
+            "invalidates default parameters in JavaScript after writes and across closures",
+            "selects JSDoc overload results without publishing a nested factory outside its scope",
+            "keeps JSDoc overloads on the exported function through namespace and copied aliases",
+            "isolates the JSDoc return of a plain local factory from a same-name import",
+            "instance checks on JSDoc fields preserve exact constructors, shadows and writes",
+            "instance checks on JSDoc fields reject custom instance predicates",
+            "looks up JSDoc constraints and defaults before the function body",
+            "separates a JSDoc template bound from a constructor value with the same name",
+            "keeps exact string and nested namespace result owners in app.js",
+            "keeps exact string and nested namespace result owners in app.ts",
+            "copies only the selected typed namespace overload result in app.js",
+            "copies only the selected typed namespace overload result in app.ts",
+            "keeps a documented method result separate from a same-name import",
+            "keeps ordinary documented results at definite writes and copies in app.js",
+            "keeps ordinary documented results at definite writes and copies in app.ts",
+            "copies the overload selected at each definite write in app.js",
+            "copies the overload selected at each definite write in app.ts",
+            "uses the published namespace factory at each definite write in app.js",
+            "uses the published namespace factory at each definite write in app.ts",
+            "keeps a factory template separate from a module class in app.js",
+            "keeps a factory template separate from a module class in app.ts",
+            "bounds saved copies at immediately invoked writes in app.js",
+            "bounds saved copies at immediately invoked writes in app.ts",
+            "retains saved overloads at their own binding positions in app.js",
+            "retains saved overloads at their own binding positions in app.ts",
+            "keeps definite receiver writes separate from earlier copies in app.js",
+            "keeps definite receiver writes separate from earlier copies in app.ts",
             "written types take precedence over the selected factory result in case.js",
-            "attributes JSDoc alias targets and property types to their own declarations"
+            "binds JSDoc imports in type space and keeps lexical values and classes independent",
+            "keeps JSDoc imports erased and refuses unresolved type owners",
+            "resolves default, namespace and container JSDoc imports without builtin fallbacks",
+            "resolves conditional and quoted JSDoc imports at their selected module",
+            "resolves inline JSDoc parameter imports without giving them a lexical value",
+            "selects annotated fields from the inline JSDoc parameter module",
+            "declines missing inline JSDoc parameter owners beside a namesake",
+            "keeps same-block JSDoc imports separate from the typedef or callback they supply",
+            "leaves same-block JSDoc aliases unresolved for missing or incorrect imports",
+            "keeps consecutive JSDoc typedefs distinct through import and value shadows",
+            "keeps multiple JSDoc typedefs with opaque or missing sources away from namesakes",
+            "stops JSDoc property and callback lists at import and declaration boundaries",
+            "blocks duplicate JSDoc typedefs without hiding an unrelated alias",
+            "publishes written JSDoc parameter types at their declared positions across replay",
+            "traces the exact factory beneath a documented property and rejects casts and computed keys",
+            "preserves nested JSDoc applications and array levels through identity aliases",
+            "keeps nested JSDoc template slots bound or opaque in the presence of a namesake class",
+            "indexes each array dimension around applied JSDoc aliases before selecting members",
+            "preserves JSDoc template bounds in named arrays without indexing a user-defined Array",
+            "preserves callback parameter and return references at the alias declaration",
+            "selects a named callback result in its declaration or argument scope in js",
+            "selects a named callback result in its declaration or argument scope in ts",
+            "retains a declared callback result across structurally compatible parameter assignments",
+            "uses earlier JSDoc type slots for callback and record defaults at the declaring scope",
+            "resolves chained callback defaults without capturing a shadow or replacing any",
+            "binds name-first JSDoc parameters at their written type positions",
+            "resolves optional JSDoc parameter types without losing the written suffix",
+            "resolves chained typedefs at their declarations through generic applications",
+            "binds JSDoc typedef templates and exact inline and tagged property owners across replay",
+            "rejects missing, opaque, unindexed and uncalled JSDoc typedef receivers",
+            "preserves the declaring function of JSDoc templates used as typedef arguments",
+            "resolves template arguments on both sides of an array boundary in JSDoc typedefs",
+            "attributes JSDoc alias targets and property types to their own declarations",
+            "keeps class and method template references on their lexical owners",
+            "preserves template slots and source ranges in nested and multiline defaults",
+            "refuses a same-name class for an opaque template and respects a method bound",
+            "substitutes a method template independently of the receiver class",
+            "keeps inferred static method results on the argument declaration in JS and TS",
+            "uses qualified JSDoc owners for direct, indexed and parameter calls",
+            "resolves namespace imports in method template bounds",
+            "rejects a missing qualifier and a call on the array instead of the element",
+            "resolves the common method of a direct JSDoc union result at its declaration",
+            "a direct JSDoc union does not substitute a template namesake or overload implementation",
+            "keeps nested JSDoc records separate from siblings and unrelated aliases",
+            "binds nested JSDoc records in property tags and dotted paths",
+            "rejects duplicate fields and paths under scalar parents in nested JSDoc records"
           ]
         }
       ]
@@ -1311,7 +1591,14 @@
         "typescript/test/resolution/receiver-walk-untyped-binder.test.ts",
         "typescript/test/resolution/typescript-alias-fields.test.ts",
         "typescript/test/resolution/typescript-inferred-field-receiver.test.ts",
-        "typescript/test/resolution/typescript-literal-method-returns.test.ts",
+        {
+          "test": "typescript/test/resolution/typescript-literal-method-returns.test.ts",
+          "cases": [
+            "resolves typed symbol aliases separately from same-spelled string methods on replay",
+            "keeps local Symbol values from selecting a well-known method",
+            "keeps shadowed, late and opaque keys separate from proven symbol aliases"
+          ]
+        },
         "typescript/test/resolution/untyped-override-return-matrix.test.ts"
       ]
     },
@@ -1385,7 +1672,10 @@
         },
         {
           "test": "javascript/controls.test.mjs",
-          "cases": ["checkJs rejects erased JSDoc imports before accepting recovery signatures"]
+          "cases": [
+            "checkJs rejects erased JSDoc imports before accepting recovery signatures",
+            "checkJs follows saved and returned calls by declaration beside direct calls"
+          ]
         },
         {
           "test": "typescript/controls.test.mjs",
@@ -1394,7 +1684,10 @@
             "rejects erased tags and JSX components at exact call ranges in TypeScript and checkJs",
             "grouped constructors preserve their owners in TypeScript and checkJs",
             "heritage respects lexical and script visibility in TypeScript and checkJs",
-            "a free alias and a namespace member need disjoint publication evidence"
+            "named callback invocations require the exact alias, formal, arguments and signature",
+            "a free alias and a namespace member need disjoint publication evidence",
+            "a returned function and a saved result require their own spans beside a direct call",
+            "a saved wrapper and its input at one span require distinct publication evidence"
           ]
         },
         {

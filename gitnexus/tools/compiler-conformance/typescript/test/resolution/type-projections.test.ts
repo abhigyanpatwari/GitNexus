@@ -859,6 +859,52 @@ export function empty(g: Group) { return g.first() + g.second(); }`,
 });
 
 for (const file of ['types.ts', 'types.tsx']) {
+  test('retains spaced mapped modifiers and exact key spans in ' + file, async (t) => {
+    const parser = await createParserForLanguage(typescriptProvider.id, file);
+    const prefix = 'type 𝒯<K extends string> = { [P in K]';
+    const parse = (source: string) => {
+      const tree = parser.parse(source);
+      return (typescriptProvider.recoverParseTree?.(tree, source) ?? tree).rootNode;
+    };
+    for (const [marker, token] of [
+      ['? :', '?:'],
+      ['+ ?:', '+?:'],
+      ['- ? :', '-?:'],
+      ['?/* note */:', '?:'],
+      ['+/* note */?\r\n:', '+?:'],
+      ['? // note\r\n:', '?:'],
+    ]) {
+      const source = prefix + marker + ' [string] };';
+      const root = parse(source);
+      assert.equal(root.hasError, false);
+      const mark = root.descendantForIndex(prefix.length, prefix.length + 1);
+      assert.deepEqual(
+        [mark.type, mark.startIndex, mark.endIndex, mark.text],
+        [token, prefix.length, prefix.length + marker.length, marker],
+      );
+      assert.equal(root.descendantsOfType('tuple_type')[0]?.text, '[string]');
+    }
+    for (const invalid of ['? ? :', '?? :', '+ :', '- :', '?+ :', '? user :', '? /* open :'])
+      assert.ok(parse(prefix + invalid + ' [string] };').hasError);
+    assert.ok(parse(prefix + '? : [string] }; const bad = ;').hasError);
+
+    const root = mkdtempSync(path.join(os.tmpdir(), 'gitnexus-mapped-modifiers-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    writeFixtureRepo(root, {
+      [file]: `class Item { run() {} }
+type Opt<K extends string> = { [P in K]? : [Item] };
+type Add<K extends string> = { [P in K]+ ?: [Item] };
+type Clear<K extends string> = { [P in K]- ? : [Item] };
+export function read(a: Opt<'x'>, b: Add<'x'>, c: Clear<'x'>) {
+  a['x']?.[0].run();
+  b['x']?.[0].run();
+  c['x'][0].run();
+}`,
+    });
+    const { counts } = await compareProject(root, { workerPoolSize: 1 });
+    assert.equal(counts.CALLS, 3);
+  });
+
   test('restores optional tuple spreads at their original spans in ' + file, async () => {
     const parser = await createParserForLanguage(typescriptProvider.id, file);
     const source = [

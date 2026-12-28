@@ -1,5 +1,6 @@
 import { decodeIdentifierEscapes, decodeStringLiteral } from '../../utils/ecmascript-literals.js';
 import { opaqueSpans } from '../../utils/type-parameters.js';
+import { isLexicalDeclaration } from '../javascript/lexical-declarations.js';
 import { legacyNumericPropertyValue } from '../javascript/numeric-properties.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 
@@ -153,6 +154,7 @@ export const graphMethodKeyQuery = String.raw`[
   (string) @name @name.literal
   (number) @name @name.literal
   (computed_property_name ${methodPropertyKeyQuery}) @name @name.literal
+  (computed_property_name (identifier)) @name @name.literal
 ] (#not-match? @_plain "\\\\") (#not-match? @_escaped "^[^\\\\]*$")`;
 
 // An escaped key needs the provider to infer the name from the callable's pair.
@@ -344,16 +346,17 @@ export function patternDeclaresName(node: SyntaxNode | null, name: string): bool
     case 'object_pattern':
     case 'array_pattern':
     case 'rest_pattern':
-    case 'lexical_declaration':
     case 'variable_declaration':
     case 'formal_parameters':
     case 'import_clause':
+    case 'import_require_clause':
     case 'named_imports':
     case 'namespace_import':
-      return node.namedChildren.some((child) => patternDeclaresName(child, name));
+      break;
     default:
-      return false;
+      if (!isLexicalDeclaration(node)) return false;
   }
+  return node.namedChildren.some((child) => patternDeclaresName(child, name));
 }
 
 function unwrapDeclarationStatement(stmt: SyntaxNode): SyntaxNode | null {
@@ -388,7 +391,13 @@ function statementDeclaresName(stmt: SyntaxNode, name: string): boolean {
   if (!target) return false;
   // Only lexical declarations shadow a binding inside a block or loop.
   // hasHoistedVar checks `var` at the enclosing function or program boundary.
-  if (target.type === 'lexical_declaration') return patternDeclaresName(target, name);
+  if (isLexicalDeclaration(target)) return patternDeclaresName(target, name);
+  // Only the left side of `import Local = Namespace` declares a binding.
+  if (target.type === 'import_alias')
+    return identifierMatches(
+      target.namedChildren.find((child) => child.type === 'identifier') ?? null,
+      name,
+    );
   if (NAMED_DECL_TYPES.has(target.type)) {
     let identifier = target.childForFieldName('name');
     if (NAMESPACE_DECL_TYPES.has(target.type)) {
@@ -400,7 +409,10 @@ function statementDeclaresName(stmt: SyntaxNode, name: string): boolean {
     return identifierMatches(identifier, name);
   }
   if (target.type === 'import_statement') {
-    const clause = target.namedChildren.find((child) => child.type === 'import_clause') ?? null;
+    const clause =
+      target.namedChildren.find(
+        (child) => child.type === 'import_clause' || child.type === 'import_require_clause',
+      ) ?? null;
     return patternDeclaresName(clause, name);
   }
   return false;
@@ -447,12 +459,14 @@ function functionBindsSymbol(scope: SyntaxNode, name: string): boolean {
 function loopBindsSymbol(scope: SyntaxNode, name: string): boolean {
   if (scope.type === 'for_statement') {
     const init = scope.childForFieldName('initializer');
-    return init?.type === 'lexical_declaration' && patternDeclaresName(init, name);
+    return !!init && isLexicalDeclaration(init) && patternDeclaresName(init, name);
   }
   const left = scope.childForFieldName('left');
   if (!left) return false;
-  const lexical = scope.children.some((child) => child.type === 'let' || child.type === 'const');
-  return (left.type === 'lexical_declaration' || lexical) && patternDeclaresName(left, name);
+  const lexical = scope.children.some(
+    (child) => child.type === 'let' || child.type === 'const' || child.type === 'using',
+  );
+  return (lexical || isLexicalDeclaration(left)) && patternDeclaresName(left, name);
 }
 
 function scopeBindsSymbol(scope: SyntaxNode, child: SyntaxNode, name: string): boolean {
@@ -483,6 +497,10 @@ function scopeBindsSymbol(scope: SyntaxNode, child: SyntaxNode, name: string): b
   }
 }
 
+// All well-known symbol accesses in the same tree share the program's
+// binding. Local shadows still depend on the path to each individual use.
+const programSymbol = new WeakMap<SyntaxNode['tree'], boolean>();
+
 /** Check for a nearer binding between this use and its declaring scope. */
 export function isSymbolShadowed(
   node: SyntaxNode,
@@ -495,10 +513,17 @@ export function isSymbolShadowed(
     // A computed method key is evaluated outside the method's own scope.
     if (scope.type === 'method_definition' && child.id === scope.childForFieldName('name')?.id)
       continue;
-    if (scopeBindsSymbol(scope, child, name)) return true;
+    const cache = name === 'Symbol' && scope.type === 'program' ? programSymbol : undefined;
+    const previous = cache?.get(scope.tree);
+    if (previous !== undefined) return previous;
     // Defaults see parameter bindings but cannot see var declarations in the body.
-    if (child.type === 'formal_parameters') continue;
-    if (VAR_HOIST_BOUNDARIES.has(scope.type) && hasHoistedVar(scope, name)) return true;
+    const bound =
+      scopeBindsSymbol(scope, child, name) ||
+      (child.type !== 'formal_parameters' &&
+        VAR_HOIST_BOUNDARIES.has(scope.type) &&
+        hasHoistedVar(scope, name));
+    cache?.set(scope.tree, bound);
+    if (bound) return true;
   }
   return false;
 }

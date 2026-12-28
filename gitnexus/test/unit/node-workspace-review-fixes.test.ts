@@ -5,7 +5,7 @@
  *    and test trees are never roots
  *  - the package map is memoised per repo root and can be invalidated
  */
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -244,6 +244,102 @@ describe('test/ is never a nested workspace root', () => {
     }
   });
 });
+
+it('lists a shared installation once across linked consumers and scopes', async () => {
+  const { dir, w } = mkRepo('gn-installations-');
+  const root = fs.realpathSync.native(dir);
+  const file = (name: string) => path.join(root, name);
+  try {
+    const name = '@demo/host';
+    w('package.json', JSON.stringify({ name, exports: './chosen.js' }));
+    w('chosen.ts', 'export function draw() {return 1}\n');
+    for (const owner of ['one', 'two', 'other']) w(owner + '/package.json', '{}');
+    const modules = file('shared/node_modules');
+    const scope = path.join(modules, '@demo');
+    const mounted = file('mounted/node_modules');
+    fs.mkdirSync(scope, { recursive: true });
+    fs.mkdirSync(mounted, { recursive: true });
+    fs.symlinkSync(root, path.join(scope, 'host'), 'junction');
+    fs.symlinkSync(scope, path.join(mounted, '@demo'), 'junction');
+    for (const owner of ['one', 'two'])
+      fs.symlinkSync(mounted, file(owner + '/node_modules'), 'junction');
+    const reads = vi.spyOn(fs.promises, 'readdir');
+    try {
+      const packages = await loadNodeWorkspacePackages(root, { fresh: true });
+      const from = (owner: string) =>
+        resolveNodeWorkspaceImport(name, packages, new Set(['chosen.ts']), {
+          loader: 'require',
+          typescript: true,
+          node: true,
+          selfReferenceFrom: owner + '/view.cts',
+        });
+      expect(from('one')).toBe('chosen.ts');
+      expect(from('two')).toBe('chosen.ts');
+      expect(from('other')).toBeNull();
+      const installed = reads.mock.calls
+        .map(([p]) => String(p))
+        .filter((p) => p.startsWith(root) && p.split(path.sep).includes('node_modules'));
+      expect(installed.sort()).toEqual([modules, scope, mounted].sort());
+    } finally {
+      reads.mockRestore();
+    }
+  } finally {
+    rm(dir);
+  }
+});
+
+it.each(['node_modules', 'node_modules/@demo'])(
+  'distinguishes an unreadable shared %s from a missing directory',
+  async (parent) => {
+    const { dir, w } = mkRepo('gn-unreadable-');
+    const root = fs.realpathSync.native(dir);
+    const hidden = path.join(root, 'shared', parent);
+    const name = parent === 'node_modules' ? 'host' : '@demo/host';
+    const chosen = 'packages/lib/chosen.ts';
+    const readdir = fs.promises.readdir;
+    const reads = vi.spyOn(fs.promises, 'readdir');
+    try {
+      w('package.json', JSON.stringify({ workspaces: ['packages/*'] }));
+      w('packages/lib/package.json', JSON.stringify({ name, exports: './chosen.js' }));
+      w(chosen, 'export function draw() {return 1}\n');
+      for (const owner of ['', 'alias/near']) {
+        const modules = path.join(root, owner, parent);
+        fs.mkdirSync(modules, { recursive: true });
+        fs.symlinkSync(path.join(root, 'packages/lib'), path.join(modules, 'host'), 'junction');
+      }
+      fs.mkdirSync(hidden, { recursive: true });
+      fs.symlinkSync(
+        path.join(root, 'shared/node_modules'),
+        path.join(root, 'alias/node_modules'),
+        'junction',
+      );
+      // A directory can be traversable without being listable. Inject the error
+      // at enumeration so this works under elevated privileges and on Windows.
+      for (const code of ['EACCES', 'ENOENT']) {
+        reads.mockImplementation(async (entry, options) => {
+          if (String(entry) === hidden) throw Object.assign(new Error(code), { code });
+          return readdir(entry, options);
+        });
+        const packages = await loadNodeWorkspacePackages(root, { fresh: true });
+        const from = (owner: string) =>
+          resolveNodeWorkspaceImport(name, packages, new Set([chosen]), {
+            loader: 'require',
+            typescript: true,
+            node: true,
+            selfReferenceFrom: owner + '/use.cts',
+          });
+        const expected = code === 'ENOENT' ? chosen : null;
+        expect(from('shared')).toBe(expected);
+        expect(from('alias')).toBe(expected);
+        expect(from('alias/near')).toBe(chosen);
+        expect(from('other')).toBe(chosen);
+      }
+    } finally {
+      reads.mockRestore();
+      rm(dir);
+    }
+  },
+);
 
 describe('M9 — per-repo memo', () => {
   let dir: string;

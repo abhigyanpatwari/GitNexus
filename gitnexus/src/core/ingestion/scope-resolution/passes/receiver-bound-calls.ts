@@ -81,6 +81,7 @@ import {
   EdgeConfidence,
   importEdgeFiles,
   importEdgeNamesFiles,
+  rangesEqual,
   soleBindingDefinition,
   typeBindingTakeoverAt,
 } from 'gitnexus-shared';
@@ -1142,6 +1143,38 @@ export function receiverQualifier(
   if (unionOwner || !raw?.includes('.')) return undefined;
   const segments = splitTopLevelDots(raw);
   return segments.length > 1 ? segments[0] : undefined;
+}
+
+// A copied receiver can share its original object's member declarations.
+// Confirm the provider's origin where the copy was made, before any shadowing.
+function valueReceiverOwner(
+  value: SymbolDefinition,
+  binding: TypeRef | undefined,
+  scopes: ScopeResolutionIndexes,
+) {
+  const origin = value.propertyOwnerOrigin;
+  if (!origin || binding?.source !== 'assignment-inferred' || binding.lookupPurpose !== 'value')
+    return value;
+  // A registration can span independent execution scopes. Only a local
+  // copy witnesses the same declaration when selecting an object member.
+  let local = false;
+  const owner = findValueBindingInScope(
+    binding.declaredAtScope,
+    binding.rawName,
+    scopes,
+    (claim) => {
+      local = claim.scope?.id === binding.declaredAtScope;
+    },
+  );
+  if (
+    local &&
+    owner?.freshObject &&
+    owner.filePath === value.filePath &&
+    owner.nameRange &&
+    rangesEqual(owner.nameRange, origin)
+  )
+    return owner;
+  return value;
 }
 
 function emitReceiverBoundCallsInPass(
@@ -4256,8 +4289,9 @@ function emitReceiverBoundCallsInPass(
           ? undefined
           : findValueBindingInScope(site.inScope, receiverName, scopes);
       if (valueDef !== undefined) {
+        const valueOwner = valueReceiverOwner(valueDef, typeRef, scopes);
         const ownerGraphId =
-          resolveDefGraphId(valueDef.filePath, valueDef, nodeLookup) ?? valueDef.nodeId;
+          resolveDefGraphId(valueOwner.filePath, valueOwner, nodeLookup) ?? valueOwner.nodeId;
         const picked = pickOverload(ownerGraphId, memberName, site, model, provider);
         if (picked === OVERLOAD_AMBIGUOUS) {
           recordReceiverOverloadSuppression(

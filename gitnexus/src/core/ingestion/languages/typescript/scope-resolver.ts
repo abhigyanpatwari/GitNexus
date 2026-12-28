@@ -62,11 +62,13 @@ import {
   selfResult,
   narrowedReceiverOwner,
   refineGenericResults,
+  tsIndexedResult,
 } from './generic-results.js';
 import { representativeUnionOwner, resolveIndexedInvocation } from './member-dispatch.js';
 import {
   bindImportTypeReferences,
   indexTypeProjections,
+  appliedImportReceiver,
   inaccessibleField,
   projectedChainOwner,
   validateProjectedElement,
@@ -109,6 +111,7 @@ import {
 } from './awaited.js';
 import {
   blockDynamicCalls,
+  resolveBoundPropertyCalls,
   emitReturnedCalls,
   returnedCallBindingSites,
 } from './returned-callables.js';
@@ -124,6 +127,7 @@ import {
 } from './nuxt-auto-imports.js';
 import { collectJsFamilyScopeContextPaths } from '../js-family-scope-context.js';
 import { scriptProjectWorklist } from './module-resolution.js';
+import { inspectScriptRoots } from './program-imports.js';
 
 /** Shape the orchestrator threads in via `RunScopeResolutionInput.resolutionConfig`. */
 interface TypescriptResolutionConfig {
@@ -156,6 +160,7 @@ const typescriptScopeResolver: ScopeResolver = {
   resolveDependentReferences: blockDynamicCalls,
   bindTypeReferences: bindImportTypeReferences,
   postResolutionBindingSites: returnedCallBindingSites,
+  resolveBoundPropertyCalls,
   // Scope hooks, including Nuxt auto-imports, consume the extracted facts.
   postExtractSourceTextPolicy: 'uncached-files',
   resolveUnqualifiedCall: resolveTsFunctionOverload,
@@ -236,6 +241,8 @@ const typescriptScopeResolver: ScopeResolver = {
   suppressReceiverLookup: (binding, context) =>
     suppressDestructuredReceiver(binding, context) ||
     suppressAwaitedReceiver(binding, context) ||
+    // An unresolved import cannot supply a return type from a local namesake.
+    (!!context.site.receiverChain && appliedImportReceiver(binding, context.scopes) === null) ||
     inaccessibleField(binding, context.site, context.scopes),
   resolveReceiverMember: (...args) =>
     nestedLiteralTargets.get(args[2])?.member ??
@@ -247,7 +254,8 @@ const typescriptScopeResolver: ScopeResolver = {
     tsIterationAssignment(site, indexes) ||
     (!hasGenericAssignment(site, indexes) &&
       (isAwaitedAssignment(site, indexes) || tsCallResultAssignmentApplies(site, indexes))),
-  callResultElementType: (...args) => tsAwaitedResult(...args) ?? resolveIterationResult(...args),
+  callResultElementType: (...args) =>
+    tsAwaitedResult(...args) ?? resolveIterationResult(...args) ?? tsIndexedResult(...args),
   populateRangeBindings(files, indexes, context) {
     shareAmbientNamespaces(indexes, context?.model);
     populateTsRangeBindings(files, indexes);
@@ -285,6 +293,7 @@ const typescriptScopeResolver: ScopeResolver = {
    * language, so without this hook the TS pass never sees the `.js`
    * target. Mirrors Vue's `.vue` → TS/JS closure.
    */
+  inspectProjectFiles: (options) => inspectScriptRoots(options, javascriptProvider),
   collectScopeContextPaths: (options) =>
     collectJsFamilyScopeContextPaths({
       project: scriptProjectWorklist(options, true),

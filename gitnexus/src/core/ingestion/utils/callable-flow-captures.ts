@@ -410,6 +410,17 @@ function collectAssignments(
   return out;
 }
 
+/** A provider can identify a literal member key without an identifier leaf. */
+function assignedMemberName(assignment: AssignmentParts, options: CallableFlowCaptureOptions) {
+  if (
+    !options.assignmentNodeTypes.has(assignment.container.type) ||
+    options.identifierNodeTypes.has(assignment.destination.type)
+  )
+    return;
+  const reference = options.extractCallableReference?.(assignment.destination);
+  return reference?.qualifiedName ? reference.name : undefined;
+}
+
 function buildValueBindingIndex(
   nodes: readonly SyntaxNode[],
   parentById: ReadonlyMap<number, SyntaxNode>,
@@ -452,7 +463,8 @@ function buildValueBindingIndex(
     // different nodes spans a member path (`o->run`, `self.slot.f`); a bare
     // name or a declarator (`void (*fp)(int)`) resolves both to the same leaf.
     const memberStoreName =
-      terminal !== undefined && terminal.id !== destination?.node.id ? terminal.text : undefined;
+      assignedMemberName(assignment, options) ??
+      (terminal !== undefined && terminal.id !== destination?.node.id ? terminal.text : undefined);
     const region = nearestLexicalRegion(
       assignment.container,
       parentById,
@@ -916,6 +928,24 @@ function isBinaryOperatorExpression(node: SyntaxNode): boolean {
   return operator !== null && operator.startIndex > node.startIndex;
 }
 
+// A provider can normalize a member's spelling without fixing its value.
+// A stored member still needs a copy from the assignment at the read.
+function fixedCallableReference(
+  source: OperandSyntax,
+  stored: boolean,
+  options: CallableFlowCaptureOptions,
+) {
+  if (!source.callableReference) return false;
+  // A function literal defines a new value even when its declaration uses
+  // the destination's qualified name. A later read must follow that store.
+  return (
+    !stored ||
+    !source.qualifiedName ||
+    options.functionNodeTypes.has(source.node.type) ||
+    options.callableReferenceNodeTypes !== undefined
+  );
+}
+
 function emitAssignmentFact(
   assignment: AssignmentParts,
   knownCallableNames: ReadonlySet<string>,
@@ -961,7 +991,7 @@ function emitAssignmentFact(
     return;
   }
   const sourceIsKnownCallable =
-    source.callableReference ||
+    fixedCallableReference(source, sourceIsValueBinding, options) ||
     source.anonymousCallable ||
     (source.directDesignator &&
       !sourceIsValueBinding &&

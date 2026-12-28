@@ -146,9 +146,22 @@ export function blockCallableIdentity(declaration: SyntaxNode, name: string): st
 
 /** Parentheses preserve the callable's position, including an immediate callee. */
 export function groupedCallableOwner(node: SyntaxNode) {
-  if (node.parent?.type !== 'parenthesized_expression') return;
+  const parent = node.parent;
+  if (
+    parent?.type !== 'parenthesized_expression' &&
+    parent?.type !== 'call_expression' &&
+    parent?.type !== 'arguments'
+  )
+    return;
   const group = outerParenthesizedExpression(node);
   const owner = group.parent;
+  // A recovered @(expression) wraps its value in a call with no written callee.
+  if (owner?.type === 'arguments') {
+    const call = owner.parent;
+    if (call?.parent?.type === 'decorator' && call.childForFieldName('function')?.text === '')
+      return call.parent;
+    if (parent.type === 'arguments') return;
+  }
   if (isUnboundPosition(node, group)) return owner;
   if (owner?.type === 'call_expression' && owner.childForFieldName('function')?.id === group.id)
     return owner;
@@ -195,13 +208,12 @@ export function immediateArgumentInvocation(
   if (args?.type !== 'arguments' || node.childForFieldName('name')) return;
   const outer = args.parent;
   if (outer?.type !== 'call_expression') return;
-  const group = outer.childForFieldName('function');
-  if (group?.type !== 'parenthesized_expression' || soleChild(args)?.id !== argument.id) return;
-  const owner = unwrapLiteral(group);
+  const owner = unwrapLiteral(outer.childForFieldName('function'));
   if (
     !owner ||
     (owner.type !== 'arrow_function' && owner.type !== 'function_expression') ||
-    owner.childForFieldName('name')
+    owner.childForFieldName('name') ||
+    soleChild(args)?.id !== argument.id
   )
     return;
   const call = directParameterCall(owner);
@@ -286,7 +298,12 @@ export function unboundCallableQuery(
 (expression_statement
   (call_expression
     arguments: (arguments ${callable})))
-(call_expression function: (parenthesized_expression [(arrow_function) (function_expression !name)])
+(call_expression function: ${callable})
+((decorator (call_expression function: (identifier) @_decorator.marker
+  arguments: (arguments [(arrow_function) (function_expression) (generator_function)] @${anchor})))
+  (#eq? @_decorator.marker ""))
+(call_expression function: [(function_expression !name)
+                            (parenthesized_expression [(arrow_function) (function_expression !name)])]
   arguments: (arguments . (comment)* ${anonymous} @${anchor}${argument} (comment)* .))
 (assignment_expression left: (identifier) right: ${callable})
 (return_statement ${callable})

@@ -2,6 +2,7 @@ import { outerReference, singleReturnExpression } from './default-factory.js';
 import { MAX_CHAIN_DEPTH } from '../../utils/call-analysis.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 import {
+  partitionPoint,
   rangesEqual,
   rangesOverlap,
   soleBindingDefinition,
@@ -32,6 +33,7 @@ import {
 import { propertyValueNode } from './property-assignment-loop.js';
 import { callableKinds } from './unbound-callables.js';
 import type { ReceiverFacts } from './awaited.js';
+import type { ReturnedCallables } from './returned-callables.js';
 import type { declarationScope } from './module-kind.js';
 import { argumentLiteral, literalValue } from './argument-evidence.js';
 
@@ -72,7 +74,19 @@ type CallableConditions = (identifier: SyntaxNode) => boolean | null | undefined
 export type CallableSelector = (node: SyntaxNode) => SyntaxNode;
 /** Presence suppresses a call to the receiver itself. A known key also
  * supplies the method name for a call chained directly on the result. */
-export type IndexedCalls = Map<string, { name: string; call: SyntaxNode } | undefined>;
+export type IndexedCalls = Map<
+  string,
+  { name: string; call: SyntaxNode; path?: string } | undefined
+>;
+
+export function constructionText(
+  operand: SyntaxNode,
+  path: string,
+  types = operand.childForFieldName('type_arguments'),
+) {
+  const args = operand.childForFieldName('arguments')?.text ?? '()';
+  return 'new ' + path + (types?.text ?? '') + args;
+}
 
 export function choiceOperator(node: SyntaxNode) {
   if (node.type === 'ternary_expression') return '?';
@@ -366,6 +380,39 @@ function selectsLiteralGetter(access: SyntaxNode, object: SyntaxNode, name: stri
   return exposed;
 }
 
+/** Qualified operations still require an unshadowed receiver at resolution. */
+export function prototypeMutation(args: SyntaxNode | null) {
+  if (args?.type !== 'arguments') return;
+  const callee = args.parent?.childForFieldName('function');
+  if (callee?.type !== 'member_expression') return;
+  const object = callee.childForFieldName('object');
+  if (object?.type !== 'identifier') return;
+  const receiver = object.text;
+  if (receiver !== 'Object' && receiver !== 'Reflect') return;
+  const method = callee.childForFieldName('property')?.text;
+  if (method) return { receiver, method };
+}
+
+/** A literal handed to a prototype mutation does not register callbacks
+ * for unrelated receivers with the same property name. */
+function prototypeSource(args: SyntaxNode | null) {
+  const operation = prototypeMutation(args);
+  if (
+    !args ||
+    operation?.receiver !== 'Object' ||
+    (operation.method !== 'assign' && operation.method !== 'defineProperties')
+  )
+    return false;
+  const first = args.firstNamedChild;
+  const target = propertyValueNode(
+    first?.isExtra ? args.namedChildren.find((c) => !c.isExtra) : (first ?? undefined),
+  );
+  return (
+    target?.type === 'member_expression' &&
+    target.childForFieldName('property')?.text === 'prototype'
+  );
+}
+
 // A literal consumed by a property access does not register its keys on
 // unrelated receivers. A shorter path or a getter can expose the receiver.
 export function directlyConsumedPropertyAlias(key: SyntaxNode): boolean {
@@ -373,6 +420,7 @@ export function directlyConsumedPropertyAlias(key: SyntaxNode): boolean {
   const object = field?.type === 'pair' ? field.parent : field;
   if (object?.type !== 'object') return false;
   let value = outerReference(object);
+  if (prototypeSource(value.parent)) return true;
   let path: { name: string; owner: SyntaxNode }[] | undefined;
   for (let pair = value.parent; pair?.type === 'pair'; pair = value.parent) {
     const name = propertyName(pair.childForFieldName('key'));
@@ -441,28 +489,34 @@ export function immediateObjectResult(value: SyntaxNode | undefined): SyntaxNode
     return field.parent;
 }
 
-/** The scope query captures shorthand and a bare identifier paired
- * with a property identifier. Other keys and wrapped values need a read. */
+/** Match the two pair patterns in both scope queries. Quoted and computed
+ * keys, and assertions outside parentheses, still need a separate read. */
 export function immediateLiteralMember(callee: SyntaxNode | undefined) {
   const field = immediateLiteralField(callee);
   if (!field) return;
   const value = literalCallable(field);
   if (value?.type !== 'identifier' && value?.type !== 'shorthand_property_identifier') return;
+  const input = field.childForFieldName('value')?.type;
   const captured =
     field.id === value.id ||
     (field.childForFieldName('key')?.type === 'property_identifier' &&
-      field.childForFieldName('value')?.id === value.id);
+      (input === 'identifier' || input === 'parenthesized_expression'));
   return { value, captured };
+}
+
+function literalKey(field: SyntaxNode) {
+  return propertyName(
+    field.type === 'shorthand_property_identifier'
+      ? field
+      : (field.childForFieldName('key') ?? field.childForFieldName('name')),
+  );
 }
 
 export function literalBindings(object: SyntaxNode) {
   const fields = new Map<string, SyntaxNode>();
   for (const field of object.namedChildren) {
     if (field.isExtra) continue;
-    const shorthand = field.type === 'shorthand_property_identifier';
-    const key = propertyName(
-      shorthand ? field : (field.childForFieldName('key') ?? field.childForFieldName('name')),
-    );
+    const key = literalKey(field);
     if (!key || key === '__proto__' || fields.has(key)) return;
     fields.set(key, field);
   }
@@ -482,6 +536,80 @@ function literalCallable(field: SyntaxNode | undefined) {
     : undefined;
 }
 
+/** Only fields surviving all spreads can supply callback implementations. */
+export function captureObjectArgument(
+  facts: ReturnedCallables,
+  at: Range,
+  index: number,
+  object: SyntaxNode,
+  owner?: string,
+) {
+  const key = sourceRangeKey(at);
+  visitLiteralFields(object, (name, field, active) => {
+    const value = literalCallable(field);
+    if (!value || name === '__proto__') return;
+    const source = sourceRangeKey(syntheticCapture('@reference.value-ref', value, '').range);
+    facts.callbackArguments ??= {};
+    facts.callbackArguments[key] ??= [];
+    facts.callbackArguments[key].push({ index: active ? index : undefined, name, source, owner });
+  });
+}
+
+function visitLiteralFields(
+  object: SyntaxNode,
+  visit: (name: string, field: SyntaxNode, active: boolean) => void,
+  seen = new Map<string, SyntaxNode>(),
+  opaque = false,
+) {
+  function remember(name: string, field: SyntaxNode) {
+    const latest = !seen.has(name);
+    visit(name, field, !opaque && latest);
+    if (latest) seen.set(name, field);
+  }
+  // The last write wins. A computed key or unknown spread may replace an
+  // earlier field. An explicit key after it still supplies its own value.
+  const fields = object.namedChildren;
+  for (let i = fields.length - 1; i >= 0; i--) {
+    const field = fields[i];
+    if (field.isExtra) continue;
+    const name = literalKey(field);
+    if (name) {
+      remember(name, field);
+      continue;
+    }
+    const literal = field.type === 'spread_element' && field.firstNamedChild;
+    const copied = literal && literal.type === 'object' && literalBindings(literal);
+    if (!copied) opaque = true;
+    else for (const [property, member] of copied) remember(property, member);
+  }
+  return opaque;
+}
+
+/** A private literal reaches its first escape before any known writer. */
+function passedLiteral(facts: ReturnedCallables, argument: SyntaxNode, object: SyntaxNode) {
+  const args = argument.parent;
+  const call = args?.parent;
+  if (
+    facts.moduleWrites === 'dynamic' ||
+    facts.dynamicScopes ||
+    args?.type !== 'arguments' ||
+    args.namedChildCount !== 1 ||
+    argument.startIndex <= object.endIndex ||
+    call?.type !== 'call_expression' ||
+    call.childForFieldName('function')?.type !== 'identifier'
+  )
+    return;
+  const owner = object.parent?.childForFieldName('name');
+  if (owner?.type !== 'identifier') return;
+  captureObjectArgument(
+    facts,
+    syntheticCapture('@reference.call.free', call, '').range,
+    0,
+    object,
+    canonicalTypeScriptName(owner.text),
+  );
+}
+
 /** A private, unescaped object installs each value on one lexical owner.
  * Keep exported registries on the shared dispatch path. */
 function localRegistrations(
@@ -495,11 +623,56 @@ function localRegistrations(
     owner,
     canonicalTypeScriptName(owner.text),
   );
-  for (const field of fields.values()) {
-    const value = literalCallable(field);
-    if (value?.type === 'identifier' || value?.type === 'shorthand_property_identifier')
-      records.set(sourceRangeKey(nodeToCapture('@reference.value-ref', value).range), capture);
+  for (const field of fields.values()) registerField(field, capture, records);
+}
+
+function registerField(
+  field: SyntaxNode,
+  capture: Capture | null,
+  records: Map<string, Capture | null>,
+) {
+  const value = literalCallable(field);
+  if (value?.type === 'identifier' || value?.type === 'shorthand_property_identifier')
+    records.set(sourceRangeKey(nodeToCapture('@reference.value-ref', value).range), capture);
+}
+
+/** Keep the actual receiver and skip comment nodes before inspecting sources. */
+export function namedObjectAssignment(list: SyntaxNode | null) {
+  if (list?.type !== 'arguments') return;
+  const callee = list.parent?.childForFieldName('function');
+  const member = callee?.childForFieldName('property');
+  if (
+    !callee ||
+    !member ||
+    canonicalTypeScriptName(member.text) !== 'assign' ||
+    qualifiedHeritageName(callee) !== 'Object.assign'
+  )
+    return;
+  const args = list.namedChildren.filter((c) => !c.isExtra);
+  const target = propertyValueNode(args[0]);
+  if (target?.type === 'identifier' && args.length > 1) return { target, args };
+}
+
+/** The latest source supplying a key wins. A later opaque source can
+ * mask a callback without discarding its ordinary value reference. */
+export function assignedLiteralRegistrations(
+  args: readonly SyntaxNode[],
+  owner: SyntaxNode | undefined,
+  records: Map<string, Capture | null>,
+) {
+  const receiver = owner
+    ? syntheticCapture('@reference.property-owner', owner, canonicalTypeScriptName(owner.text))
+    : null;
+  const seen = new Map<string, SyntaxNode>();
+  function remember(name: string, field: SyntaxNode, active: boolean) {
+    registerField(field, active && name !== '__proto__' ? receiver : null, records);
   }
+  let opaque = false;
+  for (let i = args.length - 1; i > 0; i--) {
+    const source = propertyValueNode(args[i]);
+    opaque = source?.type !== 'object' || visitLiteralFields(source, remember, seen, opaque);
+  }
+  return seen;
 }
 
 function boundValue(call: SyntaxNode) {
@@ -553,35 +726,100 @@ function aliasCopy(
 }
 
 export type AliasWrite<Scope> = {
+  /** Read that may expose the literal outside its scope. */
+  read?: SyntaxNode;
   name: string;
   scope: Scope;
   at: number;
   assignment?: true;
+  /** Literal source of a possible Object.assign into this receiver. */
+  installed?: SyntaxNode;
   /** Only a new, local receiver with known fields can keep a private binding. */
   replacement?: Map<string, SyntaxNode>;
   write?: SyntaxNode;
 };
 
 type Change = {
+  read?: SyntaxNode;
   at: number;
+  installed?: SyntaxNode;
   reassigned: boolean;
   escaped: boolean;
   written: boolean;
   soleEscape?: number;
+  escapeCount: number;
   initialFields?: Map<string, SyntaxNode>;
   replacements?: Map<string, SyntaxNode>[];
   initial?: SyntaxNode;
   write?: SyntaxNode;
 };
 
-function onlyEscape(
-  previous: Change | undefined,
-  write: SyntaxNode | undefined,
-  local: boolean,
-  at: number,
+type LiteralCopy<Scope> = {
+  owner: Scope;
+  literal: SyntaxNode;
+  read?: SyntaxNode;
+  data?: Map<string, SyntaxNode>;
+  initializers: Set<number>;
+  blockedAt: number;
+  exposedAt?: number;
+  installed?: SyntaxNode;
+  nested?: boolean;
+  writes?: AliasWrite<Scope>[];
+};
+
+type PropertyChange = Pick<Change, 'at' | 'write'> & { name?: string };
+
+function exposeCopy<Scope>(copy: LiteralCopy<Scope>, event: AliasWrite<Scope>, local: boolean) {
+  copy.blockedAt = Math.min(copy.blockedAt, local ? event.at : 0);
+  copy.installed = copy.exposedAt === undefined && local ? event.installed : undefined;
+  copy.read = copy.exposedAt === undefined && local ? event.read : undefined;
+  copy.exposedAt = copy.blockedAt;
+}
+
+/** Group property edits by the literal they affect. Initializing another
+ * private const does not expose the value to an unknown writer. */
+function groupPropertyWrites<Scope>(
+  events: readonly AliasWrite<Scope>[],
+  lookup: (scope: Scope, name: string) => Scope | undefined,
+  objects: Map<string, Map<Scope, SyntaxNode>>,
+  copies: Map<number, LiteralCopy<Scope>>,
+  returned?: ReturnedCallables,
 ) {
+  for (const event of events) {
+    const bindings = objects.get(event.name);
+    const owner = bindings && lookup(event.scope, event.name);
+    const literal = owner && bindings?.get(owner);
+    const copy = literal && copies.get(literal.id);
+    if (!copy || copy.initializers.has(event.at)) continue;
+    if (!event.write) {
+      exposeCopy(copy, event, event.scope === owner);
+      continue;
+    }
+    if (event.scope !== owner) copy.nested = true;
+    copy.writes ??= [];
+    copy.writes.push(event);
+  }
+  for (const copy of copies.values()) {
+    copy.writes?.sort((a, b) => a.at - b.at);
+    if (returned && copy.read && !copy.writes) passedLiteral(returned, copy.read, copy.literal);
+  }
+}
+
+function onlyEscape(previous: Change | undefined, write: SyntaxNode | undefined, at: number) {
   if (write) return previous?.soleEscape;
-  if (local && !previous?.escaped) return at;
+  if (!previous?.escaped) return at;
+}
+
+function firstLiteralRead<Scope>(
+  event: AliasWrite<Scope>,
+  previous: Change | undefined,
+  owner: Scope,
+) {
+  if (event.write) return;
+  if (!previous) return event.read;
+  // A nested scope can run at any point. Only the first ordered local
+  // read can supply a value when this object escapes more than once.
+  if (event.scope === owner && previous.at > 0 && previous.at < event.at) return previous.read;
 }
 
 function firstAliasWrites<Scope>(
@@ -589,7 +827,8 @@ function firstAliasWrites<Scope>(
   lookup: (scope: Scope, name: string) => Scope | undefined,
 ) {
   const changed = new Map<Scope, Map<string, Change>>();
-  for (const { name, scope, at, assignment, write, replacement } of writes) {
+  for (const event of writes) {
+    const { name, scope, at, assignment, write, replacement } = event;
     const owner = lookup(scope, name);
     if (!owner) continue;
     const first = changed.get(owner) ?? new Map<string, Change>();
@@ -599,15 +838,19 @@ function firstAliasWrites<Scope>(
       replacements ??= [];
       replacements.push(replacement);
     }
+    const sole = !previous && owner === scope ? event : undefined;
     // A closure may run before or after the writer, irrespective of source order.
     first.set(name, {
       at: owner === scope ? Math.min(previous?.at ?? at, at) : 0,
       reassigned: !!assignment || !!previous?.reassigned,
       written: !!write || !!previous?.written,
-      soleEscape: onlyEscape(previous, write, owner === scope, at),
+      installed: sole?.installed,
+      read: firstLiteralRead(event, previous, owner),
+      soleEscape: onlyEscape(previous, write, at),
+      escapeCount: (previous?.escapeCount ?? 0) + (write ? 0 : 1),
       escaped: !write || (!!assignment && !replacement) || !!previous?.escaped,
       replacements,
-      write: !previous && owner === scope ? write : undefined,
+      write: sole?.write,
     });
     changed.set(owner, first);
   }
@@ -728,7 +971,10 @@ function literalInvocation(member: SyntaxNode | null | undefined) {
 }
 
 export interface LiteralReceivers<Scope> {
+  readonly returned?: ReturnedCallables;
   readonly uses?: readonly LiteralUse<Scope>[];
+  readonly bodyOf: (scope: Scope) => Scope;
+  readonly indexedCalls?: IndexedCalls;
   readonly names?: ReadonlySet<string>;
   /** Candidate invocations. A stable private receiver supplies the method. */
   readonly wrappers?: Map<number, SyntaxNode | undefined>;
@@ -738,19 +984,67 @@ export interface LiteralReceivers<Scope> {
 
 export type LiteralUse<Scope> =
   | { node: SyntaxNode; scope: Scope }
-  | { receiver: number; node: SyntaxNode; method?: SyntaxNode };
+  | { receiver: number; node: SyntaxNode; method?: SyntaxNode }
+  | { declaration: Scope; node: SyntaxNode; method: SyntaxNode };
 
-type MutationWindow = { first: number; afterWrite: number };
+type LiteralReplacement = { method: SyntaxNode; value: SyntaxNode; statement?: SyntaxNode };
+type MutationWindow = { first: number; afterWrite: number; replacement?: LiteralReplacement };
 type MethodMutation = MutationWindow & {
   root: number;
   keys: Set<string | undefined>;
   delegate?: string;
+  getter?: boolean;
+  external?: boolean;
+  // A second receiver effect or an untracked use can replace even the writer.
+  unknownAt?: number;
 };
+
+function literalMemberName(member: SyntaxNode) {
+  return propertyName(member.childForFieldName('property') ?? member.childForFieldName('index'));
+}
 
 function invokesMember(member: SyntaxNode) {
   const target = outerParenthesizedExpression(member);
   const call = target.parent;
   return call?.type === 'call_expression' && call.childForFieldName('function')?.id === target.id;
+}
+
+// A single, synchronous assignment can identify a replacement. Any other
+// effect still invalidates copies of the previous member.
+function literalReplacement(method: SyntaxNode, write: SyntaxNode): LiteralReplacement | undefined {
+  if (write.type !== 'assignment_expression') return;
+  const first = method.firstChild?.type;
+  if (method.type === 'method_definition' ? first !== 'property_identifier' : first !== 'function')
+    return;
+  const params = method.childForFieldName('parameters');
+  if (
+    params?.namedChildCount !== 0 &&
+    !(
+      params?.namedChildCount === 1 &&
+      params.firstNamedChild?.childForFieldName('pattern')?.type === 'this'
+    )
+  )
+    return;
+  const body = method.childForFieldName('body');
+  if (
+    body?.namedChildCount !== 1 ||
+    write.parent?.type !== 'expression_statement' ||
+    write.parent.parent?.id !== body.id
+  )
+    return;
+  const value = write.childForFieldName('right');
+  if (value?.type === 'identifier') return { method, value };
+}
+
+function installedLiteralValue(root: SyntaxNode, at: number, effect: LiteralReplacement) {
+  const owner = root.parent?.parent?.parent;
+  const statement = effect.statement;
+  return (
+    owner?.type === 'statement_block' &&
+    statement?.parent?.id === owner.id &&
+    statement.startIndex >= root.endIndex &&
+    statement.endIndex <= at
+  );
 }
 
 function writtenMethod(node: SyntaxNode, method?: SyntaxNode) {
@@ -764,12 +1058,20 @@ function writtenMethod(node: SyntaxNode, method?: SyntaxNode) {
     assignment.childForFieldName('left')?.id === member.id;
   if (!write && !invokesMember(member)) return;
   const field = method.type === 'function_expression' ? method.parent : method;
+  const label = field?.childForFieldName('name') ?? field?.childForFieldName('key');
   const name =
-    field && propertyName(field.childForFieldName('name') ?? field.childForFieldName('key'));
-  const key = propertyName(
-    member.childForFieldName('property') ?? member.childForFieldName('index'),
-  );
-  if (name) return { name, key, write };
+    label?.type === 'identifier' && method.type === 'function_declaration'
+      ? canonicalTypeScriptName(label.text)
+      : propertyName(label ?? null);
+  const key = literalMemberName(member);
+  if (name)
+    return {
+      name,
+      key,
+      write,
+      getter: method.firstChild?.type === 'get',
+      replacement: write && assignment && key ? literalReplacement(method, assignment) : undefined,
+    };
 }
 
 function recordInvocation(
@@ -781,45 +1083,70 @@ function recordInvocation(
 ) {
   const member = node.parent;
   if (!member || member.childForFieldName('object')?.id !== node.id) return;
-  if (!invokesMember(member)) return;
-  const name = propertyName(
-    member.childForFieldName('property') ?? member.childForFieldName('index'),
-  );
+  const invoked = invokesMember(member);
+  const name = literalMemberName(member);
   let span = methods.get(root + ':' + (name ?? ''));
+  if (!invoked && !span?.getter) return;
   // A known receiver call can invoke another mutator. Bound the work by
   // using the literal's possible keys instead of walking the call chain.
   if (span?.delegate !== undefined && methods.has(root + ':' + span.delegate))
     span = methods.get(root + ':');
-  if (!span) return;
+  if (!span) return name;
   const at = local ? node.startIndex : 0;
+  if (span.replacement) {
+    const call = outerParenthesizedExpression(member).parent;
+    const statement = call?.parent;
+    if (
+      !local ||
+      explicitWrite ||
+      span.first !== Infinity ||
+      statement?.type !== 'expression_statement' ||
+      call?.childForFieldName('arguments')?.namedChildCount !== 0
+    )
+      span.replacement = undefined;
+    else span.replacement.statement = statement;
+  }
   span.first = Math.min(span.first, at);
   if (!local || (explicitWrite && at >= explicitWrite.endIndex))
     span.afterWrite = Math.min(span.afterWrite, at);
+  return invoked ? name : undefined;
 }
 
 /** Fold each method once, irrespective of its call count. A closure or
  * a computed write can invalidate a copy without identifying its new target. */
 function appliedWrites(methods: ReadonlyMap<string, MethodMutation>) {
   const changes = new Map<number, Map<string | undefined, MutationWindow>>();
-  for (const { root, first, afterWrite, keys } of methods.values()) {
+  for (const { root, first, afterWrite, keys, replacement } of methods.values()) {
     if (first === Infinity) continue;
     const times = changes.get(root) ?? new Map<string | undefined, MutationWindow>();
     for (const key of keys) {
-      const span = times.get(key) ?? { first, afterWrite };
+      const prior = times.get(key);
+      const span = prior ?? { first, afterWrite, replacement };
+      if (prior) span.replacement = undefined;
       span.first = Math.min(span.first, first);
       span.afterWrite = Math.min(span.afterWrite, afterWrite);
       times.set(key, span);
     }
     changes.set(root, times);
   }
-  return (root: number, key: string, afterWrite: boolean, before: number) => {
-    const times = changes.get(root);
+  return (root: SyntaxNode, key: string, afterWrite: boolean, before: number) => {
+    const times = changes.get(root.id);
     if (!times) return false;
     const reaches = (span?: MutationWindow) => {
       const at = afterWrite ? span?.afterWrite : span?.first;
       return at !== undefined && at < Infinity && at <= before;
     };
-    return reaches(times.get(key)) || reaches(times.get(undefined));
+    const effect = times.get(key);
+    if (reaches(times.get(undefined))) return true;
+    if (!reaches(effect)) return false;
+    const replacement = effect?.replacement;
+    if (
+      !replacement ||
+      before === Infinity ||
+      before > (methods.get(root.id + ':')?.unknownAt ?? Infinity)
+    )
+      return true;
+    return installedLiteralValue(root, before, replacement) ? replacement : true;
   };
 }
 
@@ -841,22 +1168,38 @@ function unannotatedLiteral(
  * the root. A later write or escape can invalidate an earlier closure. */
 function captureNestedLiterals<Scope>(
   uses: readonly LiteralUse<Scope>[],
+  bodyOf: (scope: Scope) => Scope,
   lookup: (scope: Scope, name: string) => Scope | undefined,
   objects: Map<string, Map<Scope, SyntaxNode>>,
   fields: Map<number, ReturnType<typeof literalBindings>>,
   facts: ReceiverFacts,
   changed: Map<Scope, Map<string, Change>>,
   hasDeclaredType?: (declaration: SyntaxNode) => boolean,
+  indexedCalls?: IndexedCalls,
+  copied?: Map<number, LiteralCopy<Scope>>,
 ) {
   const unsafe = new Set<number>();
+  type NamedWriter = NonNullable<ReturnType<typeof writtenMethod>>;
+  let writers: Map<string, Map<Scope, NamedWriter | undefined>> | undefined;
+  let linked: Set<number> | undefined;
   let mutations: Map<string, MethodMutation> | undefined;
+  type Invocation = { root: SyntaxNode; call: SyntaxNode; key: string; local: boolean };
   const pending: Array<
-    | { root: SyntaxNode; key: string; target: string }
+    | Invocation
+    | { root: SyntaxNode; key: string; target: string; call?: SyntaxNode; shorthand?: SyntaxNode }
     | { root: SyntaxNode; call: SyntaxNode; inner: SyntaxNode }
   > = [];
-  function recordDataProperty(root: SyntaxNode, owner: Scope, key: string, inner: SyntaxNode) {
+  let shorthand: Map<number, SyntaxNode> | undefined;
+  let invoked: Set<number> | undefined;
+  function recordDataProperty(
+    root: SyntaxNode,
+    owner: Scope,
+    key: string,
+    inner: SyntaxNode,
+    call?: SyntaxNode,
+  ) {
     const declaration = unannotatedLiteral(root, hasDeclaredType);
-    if (!declaration) return;
+    if (!declaration || (call && declaration.parent?.parent?.type !== 'statement_block')) return;
     const identifier = declaration.childForFieldName('name');
     const value =
       inner.type === 'member_expression'
@@ -866,13 +1209,28 @@ function captureNestedLiterals<Scope>(
     const range = nodeToCapture('@reference.value-ref', identifier).range;
     pending.push({
       root,
+      call,
+      shorthand: inner.type === 'shorthand_property_identifier' ? inner : undefined,
       key: literalValueKey(range, key),
       target: typeof value === 'string' ? value : canonicalTypeScriptName(value.text),
     });
   }
 
-  function inspectDirectMethod(root: SyntaxNode, call: SyntaxNode, field: SyntaxNode | undefined) {
+  function inspectDirectMethod(
+    root: SyntaxNode,
+    call: SyntaxNode,
+    field: SyntaxNode | undefined,
+    owner: Scope,
+    key: string,
+  ) {
     const raw = field?.childForFieldName('value');
+    const value = literalCallable(field);
+    if (value?.type === 'identifier' || value?.type === 'shorthand_property_identifier') {
+      // A data property can mutate sibling values via its receiver.
+      invoked ??= new Set();
+      invoked.add(root.id);
+      return recordDataProperty(root, owner, key, value, call);
+    }
     if (raw && callableKinds.has(raw.type)) {
       // A declared type can expose a different signature from the initializer.
       const declaration = unannotatedLiteral(root, hasDeclaredType);
@@ -883,7 +1241,7 @@ function captureNestedLiterals<Scope>(
         declaration.parent?.parent?.type === 'statement_block'
       )
         pending.push({ root, call, inner: root });
-    } else if (literalCallable(field)?.type === 'method_definition') {
+    } else if (value?.type === 'method_definition') {
       pending.push({ root, call, inner: root });
     } else unsafe.add(root.id);
   }
@@ -905,15 +1263,19 @@ function captureNestedLiterals<Scope>(
       unsafe.add(root.id);
       return;
     }
-    const key = propertyName(
-      field.childForFieldName('property') ?? field.childForFieldName('index'),
-    );
+    const key =
+      propertyName(field.childForFieldName('property') ?? field.childForFieldName('index')) ??
+      ((method?.type === 'new_expression' || method?.type === 'variable_declarator') &&
+        indexedCalls?.get(
+          sourceRangeKey(nodeToCapture('@reference.call.constructor', method).range),
+        )?.name);
     if (!key) {
       unsafe.add(root.id);
       return;
     }
-    const entry = fields.get(root.id)?.get(key);
-    if (direct) return inspectDirectMethod(root, direct, entry);
+    const copy = copied?.get(root.id);
+    const entry = fields.get(root.id)?.get(key) ?? copy?.data?.get(key);
+    if (direct) return inspectDirectMethod(root, direct, entry, copy?.owner ?? owner, key);
     if (!call && literalCallable(entry)?.type === 'method_definition') return;
     const inner =
       entry?.type === 'shorthand_property_identifier' ? entry : entry?.childForFieldName('value');
@@ -922,7 +1284,7 @@ function captureNestedLiterals<Scope>(
       inner?.type === 'shorthand_property_identifier' ||
       (inner?.type === 'member_expression' && method?.type === 'new_expression')
     ) {
-      recordDataProperty(root, owner, key, inner);
+      recordDataProperty(root, copy?.owner ?? owner, key, inner);
       return;
     }
     if (inner?.type === 'number' || inner?.type === 'string') return;
@@ -947,29 +1309,235 @@ function captureNestedLiterals<Scope>(
       pending.push({ root, call, inner });
   }
 
+  function recordLiteralCall(call: SyntaxNode, inner: SyntaxNode) {
+    const site = syntheticCapture('@reference.call.member', call, '').range;
+    facts.nestedLiterals ??= {};
+    facts.nestedLiterals[sourceRangeKey(site)] = syntheticCapture('@scope.object', inner, '').range;
+  }
+
+  function linkWriters(root: SyntaxNode, owner: Scope, copy?: LiteralCopy<Scope>) {
+    if (!writers || linked?.has(root.id)) return;
+    const entries = fields.get(root.id);
+    if (!entries) return;
+    linked ??= new Set();
+    linked.add(root.id);
+    const connect = (field: SyntaxNode, key: string) => {
+      const source = literalCallable(field);
+      if (source?.type !== 'identifier' && source?.type !== 'shorthand_property_identifier') return;
+      const name = canonicalTypeScriptName(source.text);
+      const group = writers?.get(name);
+      if (!group) return;
+      const scope = lookup(copy?.owner ?? owner, name);
+      const writer = scope && group.get(scope);
+      if (!writer || changed.get(scope)?.get(name)?.reassigned) return;
+      noteReceiver(root.id, writer, key);
+      // An earlier receiver use can publish this object through another method.
+      const effects = mutations?.get(root.id + ':');
+      if (effects && unsafe.has(root.id)) effects.unknownAt = 0;
+    };
+    entries.forEach(connect);
+    copy?.data?.forEach(connect);
+  }
+
+  function inspectReceiver(
+    node: SyntaxNode,
+    root: SyntaxNode,
+    key: string | undefined,
+    local: boolean,
+  ) {
+    const effects = mutations?.get(root.id + ':');
+    if (!effects) return;
+    if (key && mutations?.get(root.id + ':' + key)?.external) return;
+    const method =
+      key && literalCallable(fields.get(root.id)?.get(key))?.type === 'method_definition';
+    // An opaque invocation (including valueOf) can expose this receiver.
+    if (!method)
+      effects.unknownAt = Math.min(effects.unknownAt ?? Infinity, local ? node.startIndex : 0);
+    if (!key || !node.parent || (!method && !effects.keys.has(key) && !effects.keys.has(undefined)))
+      return;
+    const call = outerParenthesizedExpression(node.parent).parent;
+    if (call) pending.push({ root, call, key, local });
+  }
+
+  // An Object.assign source and its destination must both be plain literals.
+  // A private copy still denotes the original object before and after the call.
+  let data: Map<number, ReturnType<typeof literalBindings>> | undefined;
+  function assignmentFields(literal: SyntaxNode) {
+    data ??= new Map();
+    if (data.has(literal.id)) return data.get(literal.id);
+    const entries = literalBindings(literal);
+    data.set(literal.id, entries);
+    if (!entries) return;
+    // Copying an accessor can read or write a different property, even
+    // when the queried key itself is a plain data property.
+    for (const field of entries.values()) {
+      const value = literalCallable(field);
+      if (
+        writers &&
+        value &&
+        (value.type === 'identifier' || value.type === 'shorthand_property_identifier') &&
+        writers.has(canonicalTypeScriptName(value.text))
+      )
+        unsafe.add(literal.id);
+      if (field.type === 'method_definition' && !value) {
+        data.set(literal.id, undefined);
+        return;
+      }
+    }
+    return entries;
+  }
+
+  function latestField(
+    initial: SyntaxNode | undefined,
+    events: AliasWrite<Scope>[] | undefined,
+    source: SyntaxNode,
+    call: SyntaxNode,
+    key: string,
+  ) {
+    if (!events) return initial;
+    if (events.length !== 1) return;
+    const { write, name } = events[0];
+    if (!write || write.startIndex <= source.endIndex) return;
+    if (write.startIndex > call.endIndex) return initial;
+    if (write.endIndex <= call.startIndex) return assignedCallable(write, call, name, key);
+  }
+
+  function installedData(
+    root: SyntaxNode,
+    installed: SyntaxNode,
+    member: SyntaxNode,
+    call: SyntaxNode,
+    copy?: LiteralCopy<Scope>,
+  ) {
+    const statement = installed.parent?.parent?.parent;
+    if (
+      statement?.type !== 'expression_statement' ||
+      statement.parent?.id !== root.parent?.parent?.parent?.id
+    )
+      return null;
+    const key = literalMemberName(member);
+    if (!key || copy?.nested || root.endIndex > call.startIndex) return null;
+    const before = assignmentFields(root);
+    const after = assignmentFields(installed);
+    if (!before || !after) return null;
+    const previous = before.get(key);
+    const useSource = statement.endIndex <= call.startIndex && after.has(key);
+    if (unsafe.has(root.id) || unsafe.has(installed.id)) {
+      // A method on either object may publish the receiver or change a
+      // sibling. Only the call immediately after installation is certain.
+      const next = call.parent;
+      if (
+        (next?.type !== 'expression_statement' && next?.type !== 'return_statement') ||
+        next.previousNamedSibling?.id !== statement.id ||
+        (!useSource && statement.previousNamedSibling?.id !== root.parent?.parent?.id)
+      )
+        return null;
+    }
+    const field = latestField(
+      literalCallable(useSource ? after.get(key) : previous),
+      copy?.writes,
+      installed,
+      call,
+      key,
+    );
+    if (field?.type === 'method_definition') return useSource ? installed : root;
+    if (field?.type === 'identifier' || field?.type === 'shorthand_property_identifier')
+      return field;
+  }
+
+  // A write to another data property does not replace this method.
+  // Only the first call through a private name has a proven receiver.
+  function firstPrivateMethod(
+    root: SyntaxNode,
+    copy: LiteralCopy<Scope> | undefined,
+    member: SyntaxNode,
+    call: SyntaxNode,
+  ) {
+    if (!copy?.writes || copy.nested || copy.blockedAt !== member.startIndex) return;
+    const key = literalMemberName(member);
+    if (!key || root.endIndex > call.startIndex) return;
+    const first = copy.writes[0];
+    if (first.at < call.startIndex) {
+      const left = first.write?.childForFieldName('left');
+      const edit = left && callableSource(left, false);
+      if (
+        copy.writes.length !== 1 ||
+        !edit?.key ||
+        edit.key === key ||
+        edit.receiver !== first.name
+      )
+        return;
+    }
+    const field = assignmentFields(root)?.get(key);
+    if (field?.type === 'method_definition') recordLiteralCall(call, root);
+  }
+
+  function exposedCall(
+    node: SyntaxNode,
+    root: SyntaxNode,
+    scope: Scope,
+    owner: Scope,
+    edit?: Change,
+    copy?: LiteralCopy<Scope>,
+  ) {
+    const direct = edit?.escapeCount ? edit.at : undefined;
+    const at = copy ? copy.exposedAt : direct;
+    if (at === undefined && !copy?.writes) return;
+    const member = node.parent;
+    if (member?.childForFieldName('object')?.id !== node.id || !invokesMember(member)) return;
+    const decl = unannotatedLiteral(root, hasDeclaredType);
+    const call = outerParenthesizedExpression(member).parent;
+    if (!call || decl?.parent?.parent?.type !== 'statement_block') return;
+    const source = copy ? copy.installed : edit?.installed;
+    const local = scope === owner && (!copy || copy.owner === owner);
+    if (at === undefined) return firstPrivateMethod(root, local ? copy : undefined, member, call);
+    if (!source && local && at > node.startIndex) return;
+    const proved = source && local && !lookup(owner, 'Object');
+    const target = proved ? installedData(root, source, member, call, copy) : null;
+    publishExposedCall(call, target);
+  }
+
+  function publishExposedCall(call: SyntaxNode, target: SyntaxNode | null | undefined) {
+    if (target?.type === 'object') return recordLiteralCall(call, target);
+    facts.changedLiteralCalls ??= {};
+    const site = syntheticCapture('@reference.call.member', call, '').range;
+    facts.changedLiteralCalls[sourceRangeKey(site)] = target
+      ? {
+          name: canonicalTypeScriptName(target.text),
+          at: nodeToCapture('@reference.name', target).range,
+        }
+      : null;
+  }
+
   function inspectUse(node: SyntaxNode, scope: Scope) {
     const name = canonicalTypeScriptName(node.text);
     const owner = lookup(scope, name);
     if (!owner) return;
     const root = objects.get(name)?.get(owner);
     if (!root) return;
+    node = outerParenthesizedExpression(node);
+    const copy = copied?.get(root.id);
+    if (copy && node.parent && invokesMember(node.parent)) {
+      const field = fields.get(root.id)?.get(literalMemberName(node.parent) ?? '');
+      if (field?.type !== 'method_definition' || unsafe.has(root.id))
+        copy.blockedAt = Math.min(copy.blockedAt, scope === owner ? node.startIndex : 0);
+    }
+    if (writers) linkWriters(root, owner, copy);
+    const edit = changed.get(owner)?.get(name);
+    const key =
+      mutations &&
+      recordInvocation(mutations, root.id, node, scope === owner, copy ? undefined : edit?.write);
+    if (!fields.get(root.id)) return exposedCall(node, root, scope, owner, edit, copy);
     if (mutations)
-      recordInvocation(
-        mutations,
-        root.id,
-        node,
-        scope === owner,
-        changed.get(owner)?.get(name)?.write,
-      );
-    if (!unsafe.has(root.id) && fields.get(root.id)) inspectField(node, root, owner);
+      inspectReceiver(node, root, key, scope === owner || bodyOf(scope) === bodyOf(owner));
+    if (!unsafe.has(root.id)) inspectField(node, root, owner);
   }
 
-  function noteReceiver(root: number, node: SyntaxNode, method?: SyntaxNode) {
-    const effect = writtenMethod(node, method);
+  function noteReceiver(root: number, effect: NamedWriter | undefined, installed?: string) {
     if (!effect) return;
     mutations ??= new Map();
     // An unresolved call key may select any mutating method of this literal.
-    for (const name of [effect.name, '']) {
+    for (const name of [installed ?? effect.name, '']) {
       const id = root + ':' + name;
       const mutation: MethodMutation = mutations.get(id) ?? {
         root,
@@ -977,8 +1545,14 @@ function captureNestedLiterals<Scope>(
         first: Infinity,
         afterWrite: Infinity,
       };
-      if (effect.write) mutation.keys.add(effect.key);
-      else if (name) {
+      mutation.external = !!(installed && name);
+      if (effect.getter) mutation.getter = true;
+      if (effect.write) {
+        // One named function may be installed on different local receivers.
+        const value = name && !mutation.keys.size && effect.replacement;
+        mutation.replacement = value ? { ...value } : undefined;
+        mutation.keys.add(effect.key);
+      } else if (name) {
         const key = effect.key ?? '';
         mutation.delegate = mutation.delegate === undefined || mutation.delegate === key ? key : '';
       }
@@ -986,29 +1560,76 @@ function captureNestedLiterals<Scope>(
     }
   }
 
+  function recordNamedWriter(use: Extract<LiteralUse<Scope>, { declaration: Scope }>) {
+    const write = writtenMethod(use.node, use.method);
+    if (!write?.write) return;
+    writers ??= new Map();
+    const group = writers.get(write.name) ?? new Map<Scope, NamedWriter | undefined>();
+    // Multiple writes still invalidate the old value. They provide no
+    // single declaration with which to replace it.
+    group.set(
+      use.declaration,
+      group.has(use.declaration) ? { ...write, key: undefined, replacement: undefined } : write,
+    );
+    writers.set(write.name, group);
+  }
+
   // A closure declared before the literal can invoke its methods later.
   for (const use of uses) {
+    if ('declaration' in use) recordNamedWriter(use);
     if (!('receiver' in use)) continue;
+    noteReceiver(use.receiver, writtenMethod(use.node, use.method));
+    const effects = mutations?.get(use.receiver + ':');
+    if (effects && unsafe.has(use.receiver)) effects.unknownAt = 0;
     unsafe.add(use.receiver);
-    noteReceiver(use.receiver, use.node, use.method);
   }
   for (const use of uses) {
-    if (!('receiver' in use)) inspectUse(use.node, use.scope);
+    if ('scope' in use) inspectUse(use.node, use.scope);
   }
-  for (const entry of pending) {
-    if (unsafe.has(entry.root.id)) continue;
+  const replaced = mutations && appliedWrites(mutations);
+  function publishInvocation({ root, call, key, local }: Invocation) {
+    const effects = mutations?.get(root.id + ':');
+    const stable =
+      local &&
+      (effects?.unknownAt ?? Infinity) >= call.startIndex &&
+      call.startIndex >= root.endIndex;
+    if (!effects?.keys.has(key) && !effects?.keys.has(undefined)) {
+      if (stable) recordLiteralCall(call, root);
+      return;
+    }
+    const effect = replaced?.(root, key, false, local ? call.startIndex : Infinity);
+    if (!effect) return;
+    const at = syntheticCapture('@reference.call.member', call, '').range;
+    facts.changedLiteralCalls ??= {};
+    facts.changedLiteralCalls[sourceRangeKey(at)] =
+      effect === true
+        ? null
+        : {
+            name: canonicalTypeScriptName(effect.value.text),
+            at: nodeToCapture('@reference.name', effect.value).range,
+            method: syntheticCapture('@scope.function', effect.method, '').range,
+          };
+  }
+
+  function publish(entry: (typeof pending)[number]) {
+    if ('local' in entry) return publishInvocation(entry);
+    if (unsafe.has(entry.root.id)) return;
+    const direct = 'target' in entry && entry.call;
+    if (!direct && invoked?.has(entry.root.id)) return;
     if ('target' in entry) {
       facts.literalValues ??= {};
       facts.literalValues[entry.key] = entry.target;
-      continue;
+      if (direct && entry.shorthand) {
+        shorthand ??= new Map();
+        shorthand.set(entry.shorthand.id, entry.shorthand);
+      }
     }
-    const { call, inner } = entry;
-    if (unsafe.has(inner.id)) continue;
-    const site = syntheticCapture('@reference.call.member', call, '').range;
-    facts.nestedLiterals ??= {};
-    facts.nestedLiterals[sourceRangeKey(site)] = syntheticCapture('@scope.object', inner, '').range;
+    const { call } = entry;
+    const inner = 'inner' in entry ? entry.inner : entry.root;
+    if (call && !unsafe.has(inner.id)) recordLiteralCall(call, inner);
   }
-  return mutations && appliedWrites(mutations);
+  for (const entry of pending) publish(entry);
+  return { replaced, shorthand };
 }
 
 /** Resolve each literal field where the object was constructed. An extraction
@@ -1026,7 +1647,9 @@ export function localCallableAliases<Scope>(
   const objects = new Map<string, Map<Scope, SyntaxNode>>();
   const fields = new Map<number, ReturnType<typeof literalBindings>>();
   const changed = firstAliasWrites(writes ?? [], lookup);
+  let copied: Map<number, LiteralCopy<Scope>> | undefined;
   const unsafeBind = new Map<Scope, Set<string>>();
+  let unsafeMemberBind: Set<number> | undefined;
   const registrations = new Map<string, Capture | null>();
   type Alias = {
     node: SyntaxNode;
@@ -1065,7 +1688,14 @@ export function localCallableAliases<Scope>(
   ) {
     if (!mutable) rememberObject(canonicalTypeScriptName(name.text), scope, value);
     if (
-      change?.escaped ||
+      !mutable &&
+      change?.read &&
+      literals?.returned &&
+      node.parent?.parent?.type !== 'export_statement'
+    )
+      passedLiteral(literals.returned, change.read, value);
+    if (
+      (change?.escaped && !change.installed) ||
       (!mutable && change?.reassigned) ||
       node.parent?.parent?.type === 'export_statement'
     )
@@ -1096,25 +1726,89 @@ export function localCallableAliases<Scope>(
     literals.changedMethods.set(copy, owners);
   }
 
-  // Accept the initializer as the only escape. Both names then share the
-  // existing literal checks for dynamic fields, receiver writes and calls.
-  function recordLiteralCopy(scope: Scope, name: SyntaxNode, value: SyntaxNode, edited: boolean) {
+  function registerCopy(
+    literal: SyntaxNode,
+    copies: readonly SyntaxNode[],
+    entries: Map<string, SyntaxNode>,
+  ) {
+    const owner = literal.parent?.childForFieldName('name');
+    if (!owner || owner.parent?.parent?.parent?.type === 'export_statement') return;
+    const history = copied?.get(literal.id);
+    if (history)
+      for (const member of entries.values())
+        if (member.type === 'method_definition' && !literalCallable(member)) history.blockedAt = 0;
+    const before = registrations.size;
+    localRegistrations(owner, entries, registrations);
+    if (before === registrations.size) return;
+    const origin = syntheticCapture('@declaration.property-owner-origin', owner, '');
+    registrations.set(sourceRangeKey(origin.range), origin);
+    for (const copy of copies)
+      registrations.set(sourceRangeKey(nodeToCapture('@declaration.name', copy).range), origin);
+  }
+
+  // Each const initializer consumes one escape of its source. Only join
+  // the names after every escape in the group has a private destination.
+  let pending: Map<number, { remaining: number; names: SyntaxNode[] }> | undefined;
+  function joinCopies(literal: SyntaxNode, name: SyntaxNode, source: Change, copy?: Change) {
+    pending ??= new Map();
+    let group = pending.get(literal.id);
+    if (!group) {
+      group = { remaining: source.escapeCount, names: [] };
+      pending.set(literal.id, group);
+    }
+    group.names.push(name);
+    group.remaining += (copy?.installed ? 0 : (copy?.escapeCount ?? 0)) - 1;
+    if (group.remaining !== 0) return;
+    const methods = literalBindings(literal);
+    if (methods) registerCopy(literal, group.names, methods);
+  }
+
+  function recordLiteralCopy(scope: Scope, name: SyntaxNode, value: SyntaxNode, edit?: Change) {
     const copy = canonicalTypeScriptName(name.text);
     if (!literals?.names?.has(copy)) return;
     const source = canonicalTypeScriptName(value.text);
-    const change = changed.get(scope)?.get(source);
-    if (change?.soleEscape !== value.startIndex) return;
-    const literal = objects.get(source)?.get(scope);
+    const owner = lookup(scope, source);
+    if (owner === undefined) return;
+    const change = changed.get(owner)?.get(source);
+    if (!change?.escapeCount || change.reassigned) return;
+    const literal = objects.get(source)?.get(owner);
     if (!literal || literal.endIndex > value.startIndex) return;
     if (
       !unannotatedLiteral(literal, hasDeclaredType) ||
       !unannotatedLiteral(value, hasDeclaredType)
     )
       return;
+    // A published alias retains the literal's method declarations. Its
+    // property values can be replaced by code outside the module.
+    const published = name.parent?.parent?.parent?.type === 'export_statement';
+    if (published && (edit || change.written || change.soleEscape !== value.startIndex)) return;
+    copied ??= new Map();
+    let history = copied.get(literal.id);
+    if (!history) {
+      history = { owner, literal, initializers: new Set(), blockedAt: Infinity };
+      copied.set(literal.id, history);
+    }
+    history.initializers.add(value.startIndex);
+    rememberObject(copy, scope, literal);
+    if (edit?.escaped || pending?.has(literal.id) || change.escapeCount > 1) {
+      return joinCopies(literal, name, change, edit);
+    }
+    if (change.soleEscape !== value.startIndex) return;
     // Sharing a method declaration does not prove an escaped data value.
     const methods = literalBindings(literal);
     if (!methods) return;
-    if (edited || change.written) return guardMethods(scope, copy, methods);
+    if (published) history.blockedAt = 0;
+    else registerCopy(literal, [name], methods);
+    if (edit || change.written) return guardMethods(scope, copy, methods);
+    keepMethods(literal.id, methods, change, published ? undefined : history);
+  }
+
+  function keepMethods(
+    id: number,
+    methods: Map<string, SyntaxNode>,
+    change: Change,
+    history?: LiteralCopy<Scope>,
+  ) {
     for (const [key, field] of methods) {
       if (field.type === 'method_definition') continue;
       // Earlier extractions still see the initializer before this escape.
@@ -1122,9 +1816,11 @@ export function localCallableAliases<Scope>(
       change.initialFields.set(key, field);
       methods.delete(key);
     }
-    if (!methods.size) return;
-    rememberObject(copy, scope, literal);
-    fields.set(literal.id, methods);
+    // Follow data reads through a single private copy for indexed
+    // construction. Resolve the value where the object was created.
+    if (history && change.initialFields) history.data = change.initialFields;
+    else if (!methods.size) return;
+    fields.set(id, methods);
   }
 
   function recordWrapper(value: SyntaxNode, scope: Scope, node = value) {
@@ -1141,8 +1837,7 @@ export function localCallableAliases<Scope>(
     value: SyntaxNode,
     change: Change | undefined,
   ) {
-    if (!change?.escaped && value.type === 'identifier')
-      recordLiteralCopy(scope, name, value, !!change);
+    if (value.type === 'identifier') recordLiteralCopy(scope, name, value, change);
     const alias = callableSource(value, allowBind);
     if (alias) aliases.push({ node, scope, name, alias });
     else if (literals?.wrappers?.has(value.id)) recordWrapper(value, scope, node);
@@ -1152,6 +1847,16 @@ export function localCallableAliases<Scope>(
       value.type === 'identifier' ? canonicalTypeScriptName(value.text) : alias?.receiver;
     const owner = receiver && lookup(scope, receiver);
     if (receiver && owner) {
+      const literal = objects.get(receiver)?.get(owner);
+      if (literal) {
+        // Mutating a private copy changes the receiver's properties, not
+        // the bind method of a function extracted from one of them.
+        if (!alias && objects.get(canonicalTypeScriptName(name.text))?.get(scope) === literal)
+          return;
+        unsafeMemberBind ??= new Set();
+        unsafeMemberBind.add(literal.id);
+        return;
+      }
       const names = unsafeBind.get(owner) ?? new Set<string>();
       names.add(receiver);
       unsafeBind.set(owner, names);
@@ -1178,18 +1883,22 @@ export function localCallableAliases<Scope>(
     if (kind === 'const' && value.type !== 'object') recordAlias(node, scope, name, value, change);
   }
   for (const { node, scope } of declarations) collectDeclaration(node, scope);
+  if (copied && writes) groupPropertyWrites(writes, lookup, objects, copied, literals?.returned);
   const direct = literals?.defaultWrapper;
   if (direct) recordWrapper(direct.node, direct.scope);
-  const replaced =
+  const nested =
     receiverFacts && literals?.uses && objects.size
       ? captureNestedLiterals(
           literals.uses,
+          literals.bodyOf,
           lookup,
           objects,
           fields,
           receiverFacts,
           changed,
           hasDeclaredType,
+          literals.indexedCalls,
+          copied,
         )
       : undefined;
   if (!aliases.length && !registrations.size) return;
@@ -1199,6 +1908,7 @@ export function localCallableAliases<Scope>(
     literal: SyntaxNode | undefined,
     origin: Scope,
     write?: SyntaxNode,
+    writer?: string,
   ) {
     const { receiver, source, bound, key } = alias;
     let target: SyntaxNode | undefined;
@@ -1207,9 +1917,10 @@ export function localCallableAliases<Scope>(
       if (!fields.has(literal.id)) fields.set(literal.id, literalBindings(literal));
       const selected =
         fields.get(literal.id)?.get(key) ??
-        changed.get(origin)?.get(receiver)?.initialFields?.get(key);
+        changed.get(origin)?.get(receiver)?.initialFields?.get(key) ??
+        copied?.get(literal.id)?.data?.get(key);
       target = literalCallable(selected);
-      if (target && write) target = assignedCallable(write, node, receiver, key);
+      if (target && write) target = assignedCallable(write, node, writer ?? receiver, key);
       if (target?.type === 'method_definition' || (target && callableKinds.has(target.type)))
         qualified = key;
     } else if (!literal && bound && !key?.includes('.')) {
@@ -1243,16 +1954,90 @@ export function localCallableAliases<Scope>(
     return literalCallable(fields.get(literal.id)?.get(entry.alias.key));
   }
 
+  let positions: { cursors: Map<readonly unknown[], number> } | undefined;
+  function copyChange(
+    copy: LiteralCopy<Scope>,
+    { node, scope }: Alias,
+    owner: Scope,
+  ): PropertyChange | undefined {
+    const at = node.startIndex;
+    if (copy.blockedAt <= at || (scope !== owner && copy.blockedAt < Infinity)) return { at: 0 };
+    if (!copy.writes) return;
+    positions ??= { cursors: new Map() };
+    const end = partitionPoint(positions, copy.writes, (event) => event.at < at);
+    const latest = copy.writes[end - 1];
+    if (latest?.scope === scope) return latest;
+    if (end || copy.nested || scope !== owner) return { at: 0 };
+  }
+
+  function extractionChange(
+    entry: Alias,
+    literal: SyntaxNode | undefined,
+    original?: Change,
+  ): PropertyChange | undefined {
+    const copy =
+      literal && entry.alias.key && entry.wrapper === undefined && copied?.get(literal.id);
+    return copy ? copyChange(copy, entry, copy.owner) : original;
+  }
+
+  function changedCopy(
+    entry: Alias,
+    literal: SyntaxNode | undefined,
+    change: PropertyChange | undefined,
+    invoked: boolean | LiteralReplacement | '' | undefined,
+  ) {
+    if (!literal) return;
+    const { node, name, scope, alias } = entry;
+    // A stale member copy must not pick up a later, unrelated write.
+    copies.set(sourceRangeKey(nodeToCapture('@callable-flow.destination', name).range), null);
+    if (!invoked)
+      return change?.write && copyTarget(entry, literal, scope, change.write, change.name);
+    if (invoked === true) return;
+    // A call blocks ordinary copies, but a proven mutator still has to
+    // compete with writes through every private name for this receiver.
+    const copy = copied?.get(literal.id);
+    if (copy?.nested || (copy?.exposedAt ?? Infinity) <= node.startIndex) return;
+    const origin = copy?.owner ?? scope;
+    if (!copy?.writes) return copyReplacement(entry, origin, invoked);
+    if (copy.writes.length !== 1 || !invoked.statement) return;
+    const { at, write, name: writer } = copy.writes[0];
+    if (at >= node.startIndex) return copyReplacement(entry, origin, invoked);
+    if (!write || !assignedCallable(write, node, writer, alias.key)) return;
+    return at >= invoked.statement.endIndex
+      ? copyTarget(entry, literal, scope, write, writer)
+      : copyReplacement(entry, origin, invoked);
+  }
+
+  function copyReplacement(
+    { node, name, scope, alias }: Alias,
+    origin: Scope,
+    invoked: LiteralReplacement,
+  ) {
+    // The writer reads this binding at invocation time.
+    const key = canonicalTypeScriptName(invoked.value.text);
+    const owner = lookup(scope, key);
+    if (!owner || key === 'arguments' || lookup(origin, key) !== owner) return;
+    if (invoked.method.type === 'function_declaration') {
+      const id = invoked.method.childForFieldName('name');
+      const declaration = id && lookup(scope, canonicalTypeScriptName(id.text));
+      if (!declaration || lookup(declaration, key) !== owner) return;
+    }
+    const edit = changed.get(owner)?.get(key);
+    if (edit?.reassigned || (alias.bound && edit)) return;
+    return aliasCopy(node, name, invoked.value);
+  }
+
   function copiedCallable(entry: Alias, origin: Scope, literal: SyntaxNode | undefined) {
-    const { node, scope, name, alias } = entry;
-    const change = changed.get(origin)?.get(alias.receiver);
-    if (!literal && change?.reassigned) return savedReceiver(entry, origin, change);
+    const { node, scope, alias } = entry;
+    const initial = changed.get(origin)?.get(alias.receiver);
+    if (!literal && initial?.reassigned) return savedReceiver(entry, origin, initial);
+    const change = extractionChange(entry, literal, initial);
     const modified = change && (origin !== scope || change.at <= node.startIndex);
     const invoked =
       literal &&
       alias.key &&
-      replaced?.(
-        literal.id,
+      nested?.replaced?.(
+        literal,
         alias.key,
         !!(modified && change.write),
         scope === origin ? node.startIndex : Infinity,
@@ -1263,13 +2048,8 @@ export function localCallableAliases<Scope>(
       literals?.wrappers?.set(entry.wrapper, wrapperMethod(entry, literal, stable));
       return;
     }
-    if (modified || invoked) {
-      // A stale member copy must not pick up a later, unrelated write.
-      if (!literal) return;
-      copies.set(sourceRangeKey(nodeToCapture('@callable-flow.destination', name).range), null);
-      if (invoked || origin !== scope || !change?.write) return;
-    }
-    return copyTarget(entry, literal, origin, modified ? change.write : undefined);
+    if (modified || invoked) return changedCopy(entry, literal, change, invoked);
+    return copyTarget(entry, literal, origin);
   }
 
   function recordCopy(entry: Alias) {
@@ -1279,10 +2059,13 @@ export function localCallableAliases<Scope>(
     if (!record && !bound) return;
     const origin = lookup(scope, receiver);
     if (!origin || (bound && unsafeBind.get(origin)?.has(receiver))) return;
-    const fact = copiedCallable(entry, origin, record?.get(origin));
+    const literal = record?.get(origin);
+    if (bound && literal && unsafeMemberBind?.has(literal.id)) return;
+    const fact = copiedCallable(entry, origin, literal);
     if (fact) copies.set(sourceRangeKey(fact['@callable-flow.destination'].range), fact);
   }
   for (const entry of aliases) recordCopy(entry);
+  if (nested?.shorthand) return { copies, registrations, shorthand: nested.shorthand };
   return copies.size || registrations.size ? { copies, registrations } : undefined;
 }
 
@@ -1345,6 +2128,10 @@ export function applyCallableAliases(
   if (!aliases && !indexedCalls && !groupedChoices?.size) return;
   const { copies, registrations } = aliases ?? {};
   function registeredProperty(match: CaptureMatch) {
+    const declaration = match['@declaration.name'];
+    const origin = declaration && registrations?.get(sourceRangeKey(declaration.range));
+    if (origin?.name === '@declaration.property-owner-origin')
+      return { ...match, '@declaration.property-owner-origin': origin };
     const value = match['@reference.value-ref'];
     if (!value || !match['@reference.property-key']) return match;
     const owner = registrations?.get(sourceRangeKey(value.range));
@@ -1353,11 +2140,33 @@ export function applyCallableAliases(
       const name = match['@reference.name'];
       return name ? { '@reference.value-ref': value, '@reference.name': name } : undefined;
     }
-    return owner && !match['@reference.property-owner']
-      ? { ...match, '@reference.property-owner': owner }
-      : match;
+    if (!owner || match['@reference.property-owner']) return match;
+    const straight = registrations?.get(sourceRangeKey(owner.range));
+    const result: Record<string, Capture> = { ...match, '@reference.property-owner': owner };
+    if (straight?.name === '@reference.property-owner-straight')
+      result['@reference.property-owner-straight'] = straight;
+    return result;
+  }
+  function indexedConstructor(capture: CaptureMatch, base: Capture) {
+    const entry = indexedCalls?.get(sourceRangeKey(base.range));
+    if (!entry?.path) return;
+    const { path, name } = entry;
+    const resolved = { ...capture };
+    delete resolved['@computed.constructor'];
+    if (resolved['@type-binding.type'])
+      resolved['@type-binding.type'] = { ...resolved['@type-binding.type'], text: path };
+    else {
+      resolved['@reference.name'] = { ...resolved['@reference.name'], text: name };
+      resolved['@reference.qualified-name'] = {
+        ...resolved['@reference.qualified-name'],
+        text: path,
+      };
+    }
+    return resolved;
   }
   function indexedMember(capture: CaptureMatch) {
+    const constructed = capture['@computed.constructor'];
+    if (constructed) return indexedConstructor(capture, constructed);
     if (capture['@computed.key']) {
       const call = capture['@reference.call.member'];
       const name = call && indexedCalls?.get(sourceRangeKey(call.range))?.name;
@@ -1378,6 +2187,11 @@ export function applyCallableAliases(
     if (!receiver?.text.includes('[') || capture['@reference.receiver-chain']) return capture;
     const method = indexedCalls?.get(sourceRangeKey(receiver.range));
     if (!method) return capture;
+    if (method.path)
+      return {
+        ...capture,
+        '@reference.receiver': { ...receiver, text: constructionText(method.call, method.path) },
+      };
     const match = { ...capture };
     synthesizeReceiverChainCapture(match, method.call, () => method.name);
     return match;
@@ -1411,6 +2225,17 @@ export function applyCallableAliases(
     if (match) out[kept++] = match;
   }
   out.length = kept;
+  // The scope query already declares the key of an explicit pair.
+  if (aliases?.shorthand)
+    for (const field of aliases.shorthand.values())
+      out.push({
+        '@declaration.property': nodeToCapture('@declaration.property', field),
+        '@declaration.name': syntheticCapture(
+          '@declaration.name',
+          field,
+          canonicalTypeScriptName(field.text),
+        ),
+      });
   if (!copies) return;
   for (const copy of copies.values()) if (copy) out.push(copy);
 }

@@ -91,6 +91,11 @@ export function next() { return iter()(); }`,
         ['nested', 'fn@9:36', '10:34:10:52'],
         ['wrapped', 'fn@10:36', '11:35:11:53'],
         ['generator', 'choose@11:38', '12:37:12:76'],
+        ['direct', 'fn@12:34', '13:34:13:66'],
+        ['enclosed', 'choose@13:37', '14:37:14:75'],
+        ['asyncCall', 'fn@14:37', '15:37:15:75'],
+        ['lazy', 'choose@15:32', '16:32:16:70'],
+        ['defaults', 'fn@16:33', '17:33:17:65'],
       ];
       await assertCachedCalls(
         {
@@ -105,26 +110,80 @@ export function reference() { return (function choose() { return 4; }); }
 export function unknown(flag${ext === 'ts' ? ': boolean' : ''}) { return (flag ? () => 5 : () => 6)(); }
 export function nested() { return ((() => goal()))(); }
 export function wrapped() { return (() => goal())?.(); }
-export function generator() { return (function* choose(){ yield goal(); })(); }`,
+export function generator() { return (function* choose(){ yield goal(); })(); }
+export function direct() { return function () { return goal(); }(); }
+export function enclosed() { return (function choose() { return goal(); }()); }
+export function asyncCall() { return async function () { return goal(); }(); }
+export function lazy() { return function* choose() { yield goal(); }(); }
+export function defaults(value = function () { return goal(); }()) { return value; }
+export function nestedBody() { return function () { return function () { return goal(); }(); }(); }`,
         },
         [
           local + 'external -> ' + local + 'choose',
+          local + 'nestedBody -> ' + local + 'nestedBody.fn@17:38',
+          local + 'nestedBody.fn@17:38 -> ' + local + 'nestedBody.fn@17:38.fn@17:59',
+          local + 'nestedBody.fn@17:38.fn@17:59 -> ' + local + 'goal',
           ...invocations.flatMap(([owner, target]) => [
             local + owner + ' -> ' + local + owner + '.' + target,
             local + owner + '.' + target + ' -> ' + local + 'goal',
           ]),
         ],
-        ({ graph }) => {
+        ({ graph, repoPath, usedWorkerPool }) => {
           const calls = new Set([...graph.iterRelationshipsByType('CALLS')].map((edge) => edge.id));
           for (const [owner, target, span] of invocations) {
             const caller = local + owner;
             assert.ok(calls.has(`rel:CALLS:${caller}->${caller}.${target}:${span}`));
           }
           assert.ok(![...graph.iterNodes()].some((node) => node.id.startsWith(local + 'mapped.')));
+          if (ext === 'ts' && usedWorkerPool) {
+            const { publishedCalls } = compilerReport(repoPath);
+            for (const [, target, span] of invocations) {
+              const [line, col] = target.split('@')[1].split(':');
+              const selected = publishedCalls.find(({ start, end }) => start + ':' + end === span);
+              assert.equal(selected?.target, app + '#' + (Number(line) + 1) + ':' + col);
+            }
+          }
         },
       );
     },
   );
+
+  test('keeps immediate private names distinct from the module binding in ' + ext, async () => {
+    const app = 'app.' + ext;
+    const local = 'Function:' + app + ':';
+    const owner = 'Class:' + app + ':Holder';
+    await assertCachedCalls(
+      {
+        [app]: `function choose() { return 0; }
+function left() { return 1; }
+function right() { return 2; }
+(function choose(){ return left(); }()); (function choose(){ return right(); }());
+export function outside() { return choose(); }
+export class Holder {
+  static a = function choose(){ return left(); }();
+  static b = (function choose(){ return right(); })();
+}`,
+      },
+      [
+        'File:' + app + ' -> ' + local + 'choose@3:1',
+        'File:' + app + ' -> ' + local + 'choose@3:42',
+        local + 'choose@3:1 -> ' + local + 'left',
+        local + 'choose@3:42 -> ' + local + 'right',
+        owner + ' -> ' + local + 'Holder.choose@6:13',
+        owner + ' -> ' + local + 'Holder.choose@7:14',
+        local + 'Holder.choose@6:13 -> ' + local + 'left',
+        local + 'Holder.choose@7:14 -> ' + local + 'right',
+        local + 'outside -> ' + local + 'choose',
+      ],
+      ({ graph }) => {
+        for (const col of [1, 42]) {
+          const expression = graph.getNode(local + 'choose@3:' + col);
+          assert.equal(expression?.properties.name, 'choose');
+          assert.equal(expression?.properties.startColumn, col);
+        }
+      },
+    );
+  });
 
   test('keeps grouped callback arguments at their own positions in ' + ext, async () => {
     const app = 'app.' + ext;
@@ -184,7 +243,8 @@ export function spread() { return ((a, cb) => cb())(...${empty}, () => 1, () => 
 export function dynamic() { return ((cb) => { eval('cb = alternate'); return cb(); })(() => 1); }
 export function other() { return cb(); }
 function fn_3_42() { return 4; }
-export function decoy() { return fn_3_42(); }`,
+export function decoy() { return fn_3_42(); }
+export function relay() { return function (cb) { return cb(); }(function () { return goal() }); }`,
         },
         [
           local + 'direct -> ' + local + 'direct.fn@3:28',
@@ -204,6 +264,9 @@ export function decoy() { return fn_3_42(); }`,
           local + 'dynamic -> ' + local + 'dynamic.fn@10:36',
           local + 'other -> ' + local + 'cb',
           local + 'decoy -> ' + local + 'fn_3_42',
+          local + 'relay -> ' + local + 'relay.fn@14:33',
+          local + 'relay.fn@14:33 -> ' + local + 'relay.fn@14:64',
+          local + 'relay.fn@14:64 -> ' + local + 'goal',
         ],
       );
     },
@@ -636,5 +699,202 @@ function call() { eval('var saved = () => 2'); return saved(); }`,
       'File:esm.mjs -> Function:esm.mjs:make',
       'Function:esm.mjs:call -> Function:esm.mjs:make.fn@0:19',
     ],
+  );
+});
+
+for (const ext of ['js', 'ts']) {
+  test('checks initialization across blocks but skips deferred callers in ' + ext, async () => {
+    const app = 'app.' + ext;
+    const fn = 'Function:' + app + ':';
+    const from = (name: string) => fn + name + ' -> ' + fn;
+    await assertCachedCalls(
+      {
+        [app]: `export function early(){
+  { const saved=make(); saved() }
+  const later=()=>1
+  function make(){return later}
+}
+export function ready(){
+  const later=()=>2
+  { const later=()=>3; const saved=make(); saved() }
+  function make(){return later}
+}
+export function deferred(){
+  function run(){const saved=make(); return saved()}
+  const later=()=>4
+  function make(){return later}
+  return run()
+}`,
+      },
+      [
+        from('early') + 'early.make@3:2',
+        from('ready') + 'ready.make@8:2',
+        from('ready') + 'ready.later@6:2',
+        from('deferred') + 'deferred.run@11:2',
+        from('deferred.run@11:2') + 'deferred.make@13:2',
+        from('deferred.run@11:2') + 'deferred.later@12:2',
+      ],
+      ({ graph }) => {
+        const edge = 'rel:CALLS:' + fn + 'ready->' + fn + 'ready.later@6:2:8:43:8:50';
+        assert.equal(graph.getRelationship(edge)?.reason, 'returned-callable');
+      },
+    );
+  });
+
+  test('selects returned declarations across files and blocks stale values in ' + ext, async () => {
+    const app = 'app.' + ext;
+    const lib = 'src.' + ext;
+    const other = 'other.' + ext;
+    const use = 'Function:' + app + ':';
+    const source = ' -> Function:' + lib + ':';
+    const local = 'Function:' + other + ':';
+    await assertCachedCalls(
+      {
+        [app]: `export function invoke() { return make()() + pick()()() }
+import {make,pick,chosen} from './src.js'
+export function saved(){const v=chosen();return v()}`,
+        [lib]: `function target(){return 1}
+export function make(){return target}
+export function pick(){return make}
+export const chosen=()=>target`,
+        [other]: `function other(){return 1}
+function first(){return 2}
+let current = first
+function pick(){return current}
+export function write(){current=other}
+export function read(){return pick()()}
+export function early(){const result=factory();const later=()=>1;function factory(){return later}return result()}`,
+      },
+      [
+        use + 'invoke' + source + 'pick',
+        use + 'invoke' + source + 'make',
+        use + 'invoke' + source + 'make',
+        use + 'invoke' + source + 'target',
+        use + 'invoke' + source + 'target',
+        use + 'saved' + source + 'chosen',
+        use + 'saved' + source + 'target',
+        local + 'early -> ' + local + 'early.factory@6:65',
+        local + 'read -> ' + local + 'pick',
+      ],
+      ({ graph }) => {
+        for (const [caller, name, span] of [
+          ['invoke', 'target', '1:34:1:42'],
+          ['invoke', 'make', '1:45:1:53'],
+          ['invoke', 'target', '1:45:1:55'],
+          ['saved', 'target', '3:48:3:51'],
+        ] as const) {
+          const id = 'rel:CALLS:' + use + caller + '->Function:' + lib + ':' + name + ':' + span;
+          assert.equal(graph.getRelationship(id)?.reason, 'returned-callable', id);
+        }
+      },
+    );
+  });
+}
+
+test('checks a returned signature before immediate and saved calls', async () => {
+  const fn = 'Function:app.ts:';
+  const from = (caller: string) => fn + caller + ' -> ' + fn;
+  await assertCachedCalls(
+    {
+      'app.ts': `function run(){return 1}
+function pick(): (v:number)=>number {return run}
+export function good(){return pick()(1)}
+export function bad(){return pick()()}
+export function copy(){const saved=pick();return saved(2)}
+export function stale(){const saved=pick();return saved()}`,
+    },
+    [
+      from('good') + 'pick',
+      from('good') + 'run',
+      from('bad') + 'pick',
+      from('copy') + 'pick',
+      from('copy') + 'run',
+      from('stale') + 'pick',
+    ],
+    ({ graph, repoPath, usedWorkerPool }) => {
+      for (const [owner, span] of [
+        ['good', '3:30:3:39'],
+        ['copy', '5:49:5:57'],
+      ] as const) {
+        const id = 'rel:CALLS:' + fn + owner + '->' + fn + 'run:' + span;
+        assert.equal(graph.getRelationship(id)?.reason, 'returned-callable', id);
+      }
+      if (usedWorkerPool) compilerReport(repoPath, ['app.ts:4:29 TS2554', 'app.ts:6:50 TS2554']);
+    },
+  );
+});
+
+test('checks nested returned signatures before immediate and saved calls', async () => {
+  const fn = 'Function:app.ts:';
+  const from = (caller: string) => fn + caller + ' -> ' + fn;
+  await assertCachedCalls(
+    {
+      'app.ts': `function run(){return 1}
+function make(){return run}
+function base(): () => (value:number)=>number {return make}
+export function direct(){return base()()(1)}
+export function missing(){return base()()()}
+export function saved(){const a=base();const b=a();return b(1)}
+export function wrong(){const a=base();const b=a();return b('no')}
+export function renamed(){const a:()=>(value:number,extra:number)=>number=base();return a()(1)}
+export function exact(){const a:()=>(value:number,extra:number)=>number=base();return a()(1,2)}
+function hidden(): () => void {return make}
+export function wrongVoid(){return hidden()()()}
+function erased(): () => unknown {return make}
+export function wrongUnknown(){return erased()()()}
+function mutable(): () => any {return make}
+export function allowAny(){return mutable()()('ignored')}`,
+    },
+    [
+      ...['direct', 'missing', 'saved', 'wrong', 'renamed', 'exact'].flatMap((caller) => [
+        from(caller) + 'base',
+        from(caller) + 'make',
+      ]),
+      from('direct') + 'run',
+      from('saved') + 'run',
+      from('exact') + 'run',
+      from('wrongVoid') + 'hidden',
+      from('wrongVoid') + 'make',
+      from('wrongUnknown') + 'erased',
+      from('wrongUnknown') + 'make',
+      from('allowAny') + 'mutable',
+      from('allowAny') + 'make',
+      from('allowAny') + 'run',
+    ],
+    ({ graph, repoPath, usedWorkerPool }) => {
+      const edge = 'rel:CALLS:' + fn + 'direct->' + fn + 'run:4:32:4:43';
+      assert.equal(graph.getRelationship(edge)?.reason, 'returned-callable');
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:5:33 TS2554',
+          'app.ts:7:60 TS2345',
+          'app.ts:8:88 TS2554',
+          'app.ts:11:35 TS2349',
+          'app.ts:13:38 TS2571',
+        ]);
+    },
+  );
+});
+
+test('rejects a returned overload even when its implementation accepts the argument', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `function read(v:string):string
+function read(v:number):number
+function read(v:unknown){return v}
+function pick(){return read}
+export function wrong(){return pick()(false)}
+export function valid(){return pick()(42)}`,
+    },
+    [
+      'Function:app.ts:wrong -> Function:app.ts:pick',
+      'Function:app.ts:valid -> Function:app.ts:pick',
+      'Function:app.ts:valid -> Function:app.ts:read',
+    ],
+    ({ graph, repoPath, usedWorkerPool }) => {
+      const id = 'rel:CALLS:Function:app.ts:valid->Function:app.ts:read:6:31:6:41';
+      assert.equal(graph.getRelationship(id)?.reason, 'returned-callable');
+      if (usedWorkerPool) compilerReport(repoPath, ['app.ts:5:38 TS2769']);
+    },
   );
 });

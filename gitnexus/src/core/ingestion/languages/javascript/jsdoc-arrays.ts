@@ -1,9 +1,13 @@
 import { makeScopeId, type Capture, type CaptureMatch, type NameClaim } from 'gitnexus-shared';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
+import { hasEsmSyntax } from '../../ts-js-export-marker.js';
 import { MAX_CHAIN_DEPTH } from '../../utils/call-analysis.js';
+import { decodeStringLiteral } from '../../utils/ecmascript-literals.js';
+import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { tsAwaitedType } from '../typescript/awaited.js';
-import { buildImportMatch } from '../typescript/import-decomposer.js';
-import { nonNullableArms } from '../typescript/interpret.js';
+import { awaitContext } from '../typescript/contextual-keywords.js';
+import { addImportClaim, buildImportMatch } from '../typescript/import-decomposer.js';
+import { isNamedType, nonNullableArms, tsAppliedName } from '../typescript/interpret.js';
 import { stripOuterBalancedParens } from './union-receiver.js';
 import { sourceRangeKey, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import {
@@ -11,7 +15,7 @@ import {
   JS_IDENT_PART as IDENTIFIER,
   SIMPLE_IDENT_RE,
 } from '../typescript/identifiers.js';
-import { localDocType, recordDocTypes, type DocType, type DocTypes } from './jsdoc-typedefs.js';
+import { docArgument, recordDocTypes, type DocType, type DocTypes } from './jsdoc-typedefs.js';
 
 const ARRAY_APPLICATION = /^(ReadonlyArray|Array)<(.+)>$/u;
 
@@ -53,7 +57,7 @@ function documentedTemplate(doc: SyntaxNode | null | undefined) {
 
 function claimsArrayType(root: SyntaxNode, claim: NameClaim): ArrayClaim | undefined {
   if (claim.kind === 'import') return 'owner';
-  if (claim.isParameter) return;
+  if (claim.isParameter || (claim.kind === 'blocked' && claim.purpose === 'value')) return;
   const { startLine, startCol, endLine, endCol } = claim.range;
   const node = root.namedDescendantForPosition(
     { row: startLine - 1, column: startCol },
@@ -90,25 +94,126 @@ const IMPORT_TAG = new RegExp(String.raw`${TAG_START}import\s`, 'gmu');
 const JSDOC_ALIAS = new RegExp(String.raw`${TAG_START}(typedef|callback)\s+`, 'gmu');
 const ALIAS_NAME = new RegExp(String.raw`\s*(${IDENTIFIER})(?=\s|\*/|$)`, 'uy');
 
-/**
- * The binding list of each `@import … from '…'` tag: the text between the tag
- * and the first `from` that is followed by a quote. A tag ends at the next `@`.
- * Scanned tag by tag, so the cost stays linear in the comment's length.
- */
-export function* jsDocImportBindings(text: string): Iterable<string> {
-  for (const tag of text.matchAll(IMPORT_TAG)) {
-    const rest = text.slice(tag.index + tag[0].length);
-    const nextTag = rest.indexOf('@');
-    const scope = nextTag < 0 ? rest : rest.slice(0, nextTag);
-    const from = /\sfrom\s+['"]/u.exec(scope);
-    if (from) yield scope.slice(0, from.index).trim();
+// Quoted export keys can themselves contain `@` or `from './decoy.js'`.
+function importDelimiter(text: string) {
+  let end = 0;
+  for (const token of text.matchAll(/\sfrom\s+['"]|['"@]/gu)) {
+    if (token.index < end) continue;
+    if (token[0] === '@') return;
+    if (token[0].length > 1) return token;
+    end = skipQuotedLiteral(text, token.index) ?? text.length;
   }
 }
 
-const IMPORTED_TYPE_NAME = new RegExp(
-  String.raw`(?:^|[\s{,])(${IDENTIFIER})(?=\s*(?:[,}]|$))`,
-  'gu',
-);
+function* importTags(text: string, readTarget = false) {
+  let consumed = 0;
+  for (const tag of text.matchAll(IMPORT_TAG)) {
+    if (tag.index < consumed) continue;
+    const start = tag.index + tag[0].length;
+    const rest = text.slice(start);
+    const from = importDelimiter(rest);
+    if (!from) continue;
+    const pathStart = start + from.index + from[0].length - 1;
+    const path = text.slice(pathStart);
+    const end = skipQuotedLiteral(path, 0);
+    const target = readTarget ? importTarget(path, end) : undefined;
+    consumed = pathStart + (target?.end ?? end ?? 0);
+    if (text[consumed] === ';') consumed++;
+    yield {
+      bindings: rest.slice(0, from.index).trim(),
+      target,
+      at: tag.index + tag[0].indexOf('@'),
+      through: consumed,
+    };
+  }
+}
+
+export function* jsDocImportBindings(text: string): Iterable<string> {
+  for (const { bindings } of importTags(text)) yield bindings;
+}
+
+// Stop at an unrecognized item. A comma in a quoted module key is not a separator.
+const NAMED_IMPORT = /(?:([^\s,]+)\s+as\s+)?([^\s,]+)\s*(?:,\s*|$)/uy;
+const QUOTED_ALIAS = /\s*as\s+([^\s,]+)\s*(?:,\s*|$)/uy;
+const NAMESPACE_IMPORT = new RegExp(String.raw`^\*\s*as\s+(${IDENTIFIER})$`, 'u');
+
+function namedImport(list: string, start: number) {
+  const end = skipQuotedLiteral(list, start);
+  if (end === null || list[start] === '`') return;
+  const quoted = end > start;
+  const pattern = quoted ? QUOTED_ALIAS : NAMED_IMPORT;
+  pattern.lastIndex = end;
+  const item = pattern.exec(list);
+  if (!item) return;
+  const local = canonicalTypeScriptName(item[quoted ? 1 : 2]);
+  if (!SIMPLE_IDENT_RE.test(local)) return;
+  const imported = quoted ? list.slice(start, end) : item[1] && canonicalTypeScriptName(item[1]);
+  if (imported && !quoted && !SIMPLE_IDENT_RE.test(imported)) return;
+  return { imported, local, next: pattern.lastIndex };
+}
+
+function* importSpecifiers(bindings: string) {
+  const comma = bindings.indexOf(',');
+  const first = (comma < 0 ? bindings : bindings.slice(0, comma)).trimEnd();
+  if (SIMPLE_IDENT_RE.test(first)) {
+    yield { kind: 'default' as const, name: 'default', alias: first };
+    if (comma < 0) return;
+    bindings = bindings.slice(comma + 1).trimStart();
+  }
+  if (!bindings.startsWith('{') || !bindings.endsWith('}')) {
+    const alias = NAMESPACE_IMPORT.exec(bindings)?.[1];
+    if (alias) yield { kind: 'namespace' as const, name: '*', alias };
+    return;
+  }
+  const list = bindings.slice(1, -1).trim();
+  let index = 0;
+  while (index < list.length) {
+    const item = namedImport(list, index);
+    if (!item) return;
+    const { imported, local, next } = item;
+    index = next;
+    if (imported) yield { kind: 'named-alias' as const, name: imported, alias: local };
+    else yield { kind: 'named' as const, name: local };
+  }
+}
+
+function importTarget(path: string, end: number | null) {
+  if (!end) return;
+  const source = decodeStringLiteral(path.slice(0, end));
+  if (!source) return;
+  const rest = path.slice(end).trimStart();
+  if (!/^with\b/u.test(rest)) return { source, end };
+  const attributes =
+    /^with\s*\{\s*(['"])resolution-mode\1\s*:\s*(['"])(require|import)\2\s*(?:,\s*)?\}/u.exec(rest);
+  if (attributes)
+    return { source, loader: attributes[3], end: path.length - rest.length + attributes[0].length };
+}
+
+export const INLINE_PARAM_IMPORT = /^import\s*\(\s*/u;
+
+function jsDocImportCall(value: string) {
+  const start = INLINE_PARAM_IMPORT.exec(value)?.[0].length;
+  if (!start || (value[start] !== '"' && value[start] !== "'")) return;
+  const after = skipQuotedLiteral(value, start);
+  if (!after) return;
+  const tail = /^\s*\)/u.exec(value.slice(after));
+  if (!tail) return;
+  const source = decodeStringLiteral(value.slice(start, after));
+  if (source) return { source, call: value.slice(0, after + tail[0].length) };
+}
+
+/** Read an import type without binding the qualified member or loading a value. */
+export function jsDocInlineImport(value: string) {
+  const imported = jsDocImportCall(value);
+  if (!imported) return;
+  const rest = value.slice(imported.call.length).trimStart();
+  if (!rest.startsWith('.')) return;
+  const member = rest.slice(1);
+  const names = member.split('.').map((part) => canonicalTypeScriptName(part.trim()));
+  if (!names.every((part) => SIMPLE_IDENT_RE.test(part))) return;
+  const leaf = member.slice(member.lastIndexOf('.') + 1).trimStart();
+  return { value, ...imported, path: names.join('.'), leaf };
+}
 
 // TypeScript resets inline code at CR or LF. A run of at least three ticks
 // toggles a fence regardless of opener length. Replace only @ to preserve offsets.
@@ -130,8 +235,119 @@ export function jsDocTagText(text: string): string {
   });
 }
 
-function* jsDocArrayNames(text: string): Iterable<string> {
-  const tags = jsDocTagText(text);
+type DocImport = { kind: 'import'; match: CaptureMatch; importTag?: true };
+type DocName = { name: string; target?: DocImport | DocType };
+
+const DOC_TAG = new RegExp(String.raw`${TAG_START}([a-z]+)(?=[\s{])\s*`, 'gmu');
+const TYPE_TAG =
+  /^(?:type(?:def)?|returns?|param|arg(?:ument)?|this|satisfies|template|throws|exception)$/u;
+const BARE_TYPE_TAG = /^(?:type|this|satisfies)$/u;
+
+// Skip whole braced types, including quoted strings that look like new tags.
+// Only an object typedef owns a following sequence of property declarations.
+function* importTypeStarts(tags: string) {
+  let through = 0;
+  let object = false;
+  for (const tag of tags.matchAll(DOC_TAG)) {
+    if (tag.index < through) continue;
+    const kind = tag[1];
+    const start = tag.index + tag[0].length;
+    const group = extractBalancedBraces(tags, start);
+    through = group?.end ?? 0;
+    const property = kind === 'prop' || kind === 'property';
+    if (!property)
+      object = kind === 'typedef' && (!group || /^[Oo]bject(?:\[\])?$/u.test(group.content));
+    if (property ? !object : !TYPE_TAG.test(kind)) continue;
+    const value = group?.content ?? (BARE_TYPE_TAG.test(kind) ? tags.slice(start) : '');
+    if (/^(?:typeof\s+)?import\s*\(/u.test(value)) yield tags.indexOf('import', start);
+  }
+}
+
+const INLINE_DOC_TARGETS = new Set([
+  'parenthesized_expression',
+  'function_expression',
+  'generator_function',
+  'arrow_function',
+  'variable_declarator',
+]);
+const DOC_CONTAINERS = new Set([
+  'program',
+  'statement_block',
+  'class_body',
+  'object',
+  'switch_case',
+  'switch_default',
+]);
+
+// The JS grammar can end a statement on an identifier spelled await or
+// export. An operator or export keyword still owns the following expression.
+function continuedStatement(previous: SyntaxNode, context: DocImportContext) {
+  if (previous.startIndex === previous.endIndex) return true;
+  const last = previous.descendantForIndex(previous.endIndex - 1);
+  if (last.type !== 'identifier') return false;
+  if (last.text === 'export') return true;
+  if (last.text !== 'await') return false;
+  const role = awaitContext(last);
+  if (role === 'script') {
+    context.moduleSyntax ??= hasEsmSyntax(last.tree.rootNode);
+    return context.moduleSyntax;
+  }
+  return role === 'operator';
+}
+
+// Trailing comments belong to the preceding statement, even in a sequence.
+function leadingDocumentation(doc: SyntaxNode, context: DocImportContext) {
+  for (let depth = 0; depth < MAX_CHAIN_DEPTH; depth++) {
+    const previous = doc.previousSibling;
+    if (!previous) return true;
+    if (previous.endPosition.row !== doc.startPosition.row)
+      return !continuedStatement(previous, context);
+    if (previous.type !== 'comment') return false;
+    doc = previous;
+  }
+  return false;
+}
+
+function attachedTypeImport(doc: SyntaxNode, tags: string, context: DocImportContext) {
+  const owner = doc.parent?.type;
+  if (owner === 'await_expression' && awaitContext(doc) === 'script') return false;
+  let next = doc.nextNamedSibling;
+  for (let depth = 0; next?.type === 'comment' && depth < MAX_CHAIN_DEPTH; depth++)
+    next = next.nextNamedSibling;
+  if (!next)
+    return owner === 'program' && tags.includes('@typedef') && leadingDocumentation(doc, context);
+  if (next.type === 'comment') return false;
+  if (owner === 'formal_parameters' || INLINE_DOC_TARGETS.has(next.type)) return true;
+  if (next.type === 'expression_statement')
+    return (
+      next.firstNamedChild?.type === 'parenthesized_expression' ||
+      leadingDocumentation(doc, context)
+    );
+  return (
+    (next.type === 'class' || DOC_CONTAINERS.has(owner ?? '')) && leadingDocumentation(doc, context)
+  );
+}
+
+function recordTypeImports(doc: SyntaxNode, tags: string, context: DocImportContext) {
+  let record;
+  for (const start of importTypeStarts(tags)) {
+    const imported = jsDocImportCall(tags.slice(start));
+    if (!imported) continue;
+    if (!record && !attachedTypeImport(doc, tags, context)) return;
+    record ??= context.programImport(doc);
+    record(imported.source, start);
+  }
+}
+
+function jsDocArrayNames(doc: SyntaxNode, imports?: DocImportContext) {
+  const names: DocName[] = [];
+  const raw = jsDocTagText(doc.text);
+  const imported = raw.includes('@import')
+    ? importNamesInTags(raw, names, imports && doc)
+    : undefined;
+  const tags = imported?.tags ?? raw;
+  if (imports && tags.includes('import')) recordTypeImports(doc, tags, imports);
+  let locals: (DocName & { at: number })[] | undefined;
   for (const tag of tags.matchAll(JSDOC_ALIAS)) {
     const start = tag.index + tag[0].length;
     const type =
@@ -139,21 +355,59 @@ function* jsDocArrayNames(text: string): Iterable<string> {
     if (type === null) continue;
     ALIAS_NAME.lastIndex = type?.end ?? start;
     const name = ALIAS_NAME.exec(tags)?.[1];
-    if (name) yield name;
+    if (!name) continue;
+    const local = { name, at: tag.index + tag[0].indexOf('@') };
+    locals ??= [];
+    locals.push(local);
+    names.push(local);
   }
-  if (tags.includes('@import')) yield* importNamesInTags(tags);
+  return { names, locals, tags, boundaries: imported?.boundaries };
+}
+
+function importNamesInTags(tags: string, names: DocName[], doc?: SyntaxNode) {
+  // TS1473 limits an import tag to the top level. A typedef may be local.
+  const topLevel = doc?.parent?.type === 'program';
+  const paired =
+    tags.includes('@typedef') || tags.includes('@callback') || /\bimport\s*\(/u.test(tags);
+  const text = joinJsDocLines(tags, paired);
+  let cursor = 0;
+  let alias = '';
+  let boundaries: number[] | undefined;
+  for (const { bindings, target, at, through } of importTags(text, topLevel)) {
+    // An export key can itself contain @typedef. Exclude the import from
+    // the local declaration without moving its source positions.
+    if (paired && target) {
+      // A tag ends the previous declaration even if its import list is empty.
+      boundaries ??= [];
+      boundaries.push(at);
+      alias += text.slice(cursor, at) + ' '.repeat(through - at);
+      cursor = through;
+    }
+    for (const spec of importSpecifiers(bindings)) {
+      const name = spec.alias ?? spec.name;
+      if (!doc || !target) {
+        names.push({ name });
+        continue;
+      }
+      const base = buildImportMatch(doc, {
+        ...spec,
+        source: target.source,
+        atNode: doc,
+        typeOnly: true,
+      });
+      const match = target.loader
+        ? { ...base, '@import.loader': syntheticCapture('@import.loader', doc, target.loader) }
+        : base;
+      names.push({ name, target: { kind: 'import', match, importTag: true } });
+    }
+  }
+  return { tags: paired ? alias + text.slice(cursor) : '', boundaries };
 }
 
 export function* jsDocImportNames(text: string): Iterable<string> {
-  if (text.startsWith('/**')) yield* importNamesInTags(jsDocTagText(text));
-}
-
-function* importNamesInTags(text: string): Iterable<string> {
-  // @import introduces the local name after "as", or the original name if unaliased.
-  for (const bindings of jsDocImportBindings(joinJsDocLines(text))) {
-    for (const [, name] of bindings.matchAll(IMPORTED_TYPE_NAME)) {
-      yield name;
-    }
+  if (!text.startsWith('/**')) return;
+  for (const bindings of jsDocImportBindings(joinJsDocLines(jsDocTagText(text)))) {
+    for (const spec of importSpecifiers(bindings)) yield spec.alias ?? spec.name;
   }
 }
 
@@ -186,21 +440,32 @@ function forwardedType(doc: SyntaxNode, alias: string) {
   // star of a multiline comment is not part of the last tag.
   const target = FORWARDED_TYPE.exec(joinJsDocLines(text.slice(0, -2)))?.groups;
   if (target?.alias !== alias) return;
-  return buildImportMatch(doc, {
-    kind: 'named-alias',
-    alias,
-    name: target.name,
-    source: target.source,
-    typeOnly: true,
-    atNode: doc,
-  });
+  return {
+    ...buildImportMatch(doc, {
+      kind: 'named-alias',
+      alias,
+      name: target.name,
+      source: target.source,
+      typeOnly: true,
+      atNode: doc,
+    }),
+    '@import.forwarded-type': syntheticCapture('@import.forwarded-type', doc, ''),
+  };
 }
 
 interface DocImportContext extends DocTypes {
+  moduleSyntax?: boolean;
+  programImport: (doc: SyntaxNode) => (specifier: string, start: number) => void;
+  localType: (
+    doc: SyntaxNode,
+    owner: SyntaxNode,
+    tags: string,
+    first: number,
+  ) => (name: string, start: number, end: number) => DocType | undefined;
   owner: (block: SyntaxNode) => SyntaxNode | undefined;
 }
 
-type DocAliases = Map<string, DocType | { kind: 'import'; match: CaptureMatch } | undefined>;
+type DocAliases = Map<string, DocType | DocImport | undefined>;
 
 function docTypeLookup(scopes: Map<string, DocAliases>, declared: Map<string, Set<string>>) {
   return function lookup(origin: SyntaxNode, name: string) {
@@ -212,9 +477,69 @@ function docTypeLookup(scopes: Map<string, DocAliases>, declared: Map<string, Se
       const aliases = scopes.get(key);
       if (!aliases?.has(name)) continue;
       const target = aliases.get(name);
-      return target?.kind === 'import' ? true : target;
+      // A blocked name cannot fall through to a class in the caller.
+      return target?.kind === 'import' ? true : (target ?? false);
     }
   };
+}
+
+function aliasTarget(
+  alias: DocType,
+  spelling: string,
+  origin: SyntaxNode,
+  lookup: ReturnType<typeof docTypeLookup>,
+) {
+  if (alias.callback) return;
+  const { head, templates, owner } = alias;
+  const argument = templates && docArgument(templates.parameters, spelling, head.type.text);
+  if (argument === null) return;
+  const name = argument?.name ?? head.ref.text;
+  const supplied = argument && !argument.defaulted;
+  const next = lookup(supplied ? origin : owner, name);
+  if (!next) return;
+  return { supplied, next, type: argument?.text ?? head.type.text } as const;
+}
+
+function projectRecord(
+  capture: Capture,
+  origin: SyntaxNode,
+  lookup: ReturnType<typeof docTypeLookup>,
+  path?: ReturnType<typeof templateArrayPath>,
+) {
+  const type = capture.text;
+  if (type.indexOf('<') === type.lastIndexOf('<')) return;
+  // Only arguments forwarded by the caller stay in its scope. A default
+  // or a closed alias belongs to its declaration.
+  const text = boundApplication(type, path ?? templateArrayPath(type), (spelling) => {
+    for (let depth = 0; depth < MAX_CHAIN_DEPTH; depth++) {
+      const name = tsAppliedName(spelling);
+      const alias = name && lookup(origin, name);
+      if (!alias || alias === true || alias.fields.length) break;
+      const target = aliasTarget(alias, spelling, origin, lookup);
+      if (!target?.supplied) break;
+      spelling = target.type;
+    }
+    return spelling;
+  });
+  if (text !== capture.text)
+    return { '@type-binding.type': { ...capture, name: '@type-binding.type', text } };
+}
+
+// Keep the annotation, but never promote an opaque element to the array owner.
+function untypedDocBinding(capture: Capture, array: boolean): CaptureMatch {
+  return {
+    '@type-binding.type': capture,
+    '@type-binding.untyped': { ...capture, name: '@type-binding.untyped', text: '1' },
+    ...(array && {
+      '@jsdoc.shadowed-array': { ...capture, name: '@jsdoc.shadowed-array', text: '1' },
+    }),
+  };
+}
+
+// A callback or template still carries a contract. A plain alias of
+// an unresolved type supplies no evidence for a subscript operation.
+function unresolvedArrayElement(capture: Capture, alias: DocType, suffix: string) {
+  if (suffix && !alias.callback && !alias.templates) return untypedDocBinding(capture, true);
 }
 
 function docProjection(filePath: string, lookup: ReturnType<typeof docTypeLookup>) {
@@ -225,27 +550,31 @@ function docProjection(filePath: string, lookup: ReturnType<typeof docTypeLookup
     // Further dimensions must be explicit [] before we can flatten them.
     if (!path || path.dimensions.some((container, i) => i > 0 && container)) return;
     let suffix = '[]'.repeat(path.dimensions.length);
-    let alias = lookup(origin, path.parameter);
-    for (
-      let depth = 0;
-      alias && alias !== true && !alias.fields.length && depth < MAX_CHAIN_DEPTH;
-      depth++
-    ) {
-      const { head, range, owner } = alias;
-      const next = lookup(owner, head.ref.text);
-      if (!next) return;
-      suffix += head.type.text.slice(head.ref.text.length);
+    let spelling = path.parameter;
+    let alias = lookup(origin, tsAppliedName(spelling) ?? spelling);
+    if (alias === false) return untypedDocBinding(capture, !!suffix);
+    if (!alias || alias === true) return;
+    if (alias.fields.length) return projectRecord(capture, origin, lookup, path);
+    for (let depth = 0; depth < MAX_CHAIN_DEPTH; depth++) {
+      const target = aliasTarget(alias, spelling, origin, lookup);
+      if (!target) return unresolvedArrayElement(capture, alias, suffix);
+      const { type, next, supplied } = target;
       if (next === true || next.fields.length) {
-        const scope = makeScopeId({ filePath, range, kind: 'Class' });
+        const projected = {
+          '@type-binding.type': { ...capture, name: '@type-binding.type', text: type + suffix },
+        };
+        if (supplied)
+          return projectRecord(projected['@type-binding.type'], origin, lookup) ?? projected;
+        const scope = makeScopeId({ filePath, range: alias.range, kind: 'Class' });
         return {
-          '@type-binding.type': {
-            ...capture,
-            name: '@type-binding.type',
-            text: head.ref.text + suffix,
-          },
+          ...projected,
           '@type.lookup-scope': { ...capture, name: '@type.lookup-scope', text: scope },
         };
       }
+      const inner = templateArrayPath(type);
+      if (!inner || inner.dimensions.some(Boolean)) return;
+      spelling = inner.parameter;
+      suffix += '[]'.repeat(inner.dimensions.length);
       alias = next;
     }
   };
@@ -256,31 +585,38 @@ function addDocImports(
   claims: NameClaim[],
   out: CaptureMatch[],
   types: DocType[],
-  lookup: ReturnType<typeof docTypeLookup>,
 ) {
-  // A value can share a typedef's name. A second type in the same scope
-  // makes the imported owner ambiguous, so leave its name shadowed.
-  for (const claim of claims) {
-    const name = canonicalTypeScriptName(claim.name);
-    if (!claim.isParameter && claim.purpose !== 'value' && aliases.has(name))
-      aliases.set(name, undefined);
-  }
+  let blocked = false;
   for (const [name, match] of aliases) {
-    if (!match) continue;
-    const range = match.kind === 'import' ? match.match['@import.statement'].range : match.range;
-    if (
-      match.kind === 'binding' &&
-      !match.fields.length &&
-      !lookup(match.owner, match.head.ref.text)
-    ) {
-      aliases.set(name, undefined);
+    if (!match) {
+      blocked = true;
       continue;
     }
-    // The typedef still owns the name if its import cannot be resolved.
-    claims.push({ name, range, kind: match.kind, purpose: 'type', hoisted: true });
+    const range = match.kind === 'import' ? match.match['@import.statement'].range : match.range;
+    // Even an opaque typedef owns its name. Only projection needs evidence
+    // of a target, checked by aliasTarget in the declaration's scope.
+    const claim: NameClaim = { name, range, kind: match.kind, purpose: 'type', hoisted: true };
+    // Only @import reserves the value name. A typedef may coexist with a value.
+    if (match.kind === 'import' && match.importTag) addImportClaim(claims, claim);
+    else claims.push(claim);
     if (match.kind === 'binding') types.push(match);
     else out.push(match.match);
   }
+  return blocked;
+}
+
+// A class or import ends the outward search for its type. Value-only
+// locals cannot hide a typedef from the enclosing scope.
+function claimedTypes(claims: readonly NameClaim[], aliases?: DocAliases, names?: Set<string>) {
+  for (const claim of claims) {
+    if (claim.purpose === 'value' || claim.isParameter) continue;
+    const name = canonicalTypeScriptName(claim.name);
+    names ??= new Set();
+    names.add(name);
+    // A second type makes the imported owner ambiguous.
+    if (aliases?.has(name)) aliases.set(name, undefined);
+  }
+  return names;
 }
 
 function registerDocImports(
@@ -299,50 +635,63 @@ function registerDocImports(
     const aliases = scopes.get(key);
     if (!aliases && entry.text === '[]') continue;
     const claims = JSON.parse(entry.text) as NameClaim[];
-    // A class or import ends the outward search for its type. Value-only
-    // locals cannot hide a typedef from the enclosing scope.
-    for (const claim of claims) {
-      if (claim.purpose === 'value' || claim.isParameter) continue;
-      const names = declared.get(key) ?? new Set<string>();
-      names.add(canonicalTypeScriptName(claim.name));
-      declared.set(key, names);
-    }
+    const names = claimedTypes(claims, aliases, declared.get(key));
+    if (names) declared.set(key, names);
     if (!aliases) continue;
     pending.push({ index, capture, entry, aliases, claims });
   }
-  const lookup = docTypeLookup(scopes, declared);
+  let blocked = false;
   for (const { index, capture, entry, aliases, claims } of pending) {
-    addDocImports(aliases, claims, out, types, lookup);
+    if (addDocImports(aliases, claims, out, types)) blocked = true;
     out[index] = {
       ...capture,
       '@scope.name-claims': { ...entry, text: JSON.stringify(claims) },
     };
   }
-  if (types.length) {
-    context.project = docProjection(context.filePath, lookup);
-    recordDocTypes(root, types, context);
-  }
+  if (types.length || blocked)
+    context.project = docProjection(context.filePath, docTypeLookup(scopes, declared));
+  if (types.length) recordDocTypes(root, types, context);
   return declared;
 }
 
-function docAlias(doc: SyntaxNode, name: string, owner: SyntaxNode) {
-  const match = forwardedType(doc, name);
-  return match ? { kind: 'import' as const, match } : localDocType(doc, name, owner);
+function docAlias(
+  doc: SyntaxNode,
+  { locals, boundaries, tags }: ReturnType<typeof jsDocArrayNames>,
+  owner: SyntaxNode,
+  context: DocImportContext,
+) {
+  if (!locals) return;
+  const first = locals[0];
+  const match = locals.length === 1 && forwardedType(doc, first.name);
+  if (match) {
+    first.target = { kind: 'import', match };
+    return;
+  }
+  // A shared template can apply even to aliases preceding its tag.
+  if (tags.includes('@template', first.at)) return;
+  const read = context.localType(doc, owner, tags, first.at);
+  // An intervening import ends a callback's signature or property list.
+  // Imports and local declarations are both in source order.
+  let imported = 0;
+  for (const [i, entry] of locals.entries()) {
+    while (boundaries && boundaries[imported] < entry.at) imported++;
+    const end = boundaries?.[imported] ?? tags.length - 2;
+    entry.target = read(entry.name, entry.at, Math.min(locals[i + 1]?.at ?? end, end));
+  }
 }
 
 function jsDocAliasShadows(nodes: readonly SyntaxNode[], imports?: DocImportContext) {
   const scopes = new Map<string, DocAliases>();
   for (const doc of nodes) {
     if (doc.type !== 'comment' || !doc.text.startsWith('/**') || !doc.parent) continue;
-    const names = Array.from(jsDocArrayNames(doc.text));
-    if (!names.length) continue;
+    const group = jsDocArrayNames(doc, imports);
+    if (!group.names.length) continue;
     const owner = imports?.owner(doc.parent);
     const key = sourceRangeKey(syntheticCapture('', owner ?? doc.parent, '').range);
     const aliases: DocAliases = scopes.get(key) ?? new Map();
-    const alias = owner && names.length === 1 ? docAlias(doc, names[0], owner) : undefined;
-    for (const name of names) {
-      aliases.set(name, aliases.has(name) ? undefined : alias);
-    }
+    if (owner && imports) docAlias(doc, group, owner, imports);
+    for (const { name, target } of group.names)
+      aliases.set(name, aliases.has(name) ? undefined : target);
     scopes.set(key, aliases);
   }
   const declared =
@@ -393,9 +742,14 @@ export function extractBalancedBraces(
   text: string,
   start: number,
 ): { content: string; end: number } | null {
+  const group = docTypeGroup(text, start, '{', '}');
+  return group && hasValidBraceCloseFollow(text, group.end - 1) ? group : null;
+}
+
+function docTypeGroup(text: string, start: number, open: string, close: string) {
   let openIdx = start;
   while (openIdx < text.length && /\s/u.test(text[openIdx])) openIdx++;
-  if (text[openIdx] !== '{') return null;
+  if (text[openIdx] !== open) return null;
   let depth = 1;
   let i = openIdx + 1;
   while (i < text.length) {
@@ -405,32 +759,59 @@ export function extractBalancedBraces(
     if (ch === '\\' && text[i + 1] !== 'u') return null;
     const after = skipQuotedLiteral(text, i);
     if (after === null || ch === '@') return null;
-    if (ch === '{') depth++;
-    else if (ch === '}') depth--;
+    if (ch === open) depth++;
+    else if (ch === close) depth--;
     if (depth === 0) break;
     i = Math.max(i + 1, after);
   }
-  if (depth || !hasValidBraceCloseFollow(text, i)) return null;
+  if (depth) return null;
   return { content: text.slice(openIdx + 1, i).trim(), end: i + 1 };
 }
 
 const TYPE_NAMES = new RegExp(IDENTIFIER, 'gu');
 const TEMPLATE_TAG = new RegExp(String.raw`${TAG_START}template\s+`, 'gmu');
 const TEMPLATE_PARAMETERS = new RegExp(
-  String.raw`^\s*\[?(${IDENTIFIER}(?:\s*,\s*${IDENTIFIER})*)`,
-  'u',
+  String.raw`\s*(${IDENTIFIER}(?:\s*,\s*${IDENTIFIER})*)`,
+  'uy',
 );
+const TEMPLATE_SEPARATOR = /\s*,\s*/uy;
+
+function templateGroup(text: string, start: number) {
+  TEMPLATE_PARAMETERS.lastIndex = start;
+  const plain = TEMPLATE_PARAMETERS.exec(text);
+  if (plain) return { names: splitCommaList(plain[1]), end: TEMPLATE_PARAMETERS.lastIndex };
+  const group = docTypeGroup(text, start, '[', ']');
+  if (!group) return;
+  const equal = group.content.indexOf('=');
+  const name = group.content.slice(0, equal).trim();
+  const defaultType = group.content.slice(equal + 1).trim();
+  if (equal <= 0 || !SIMPLE_IDENT_RE.test(name) || !defaultType) return;
+  const defaultStart = text.indexOf(defaultType, text.indexOf('=', start) + 1);
+  return { names: [name], defaultType, defaultStart, end: group.end };
+}
 
 // Only the leading brace group constrains the first parameter. A description
 // may contain examples, inline links and more brace groups.
-function* templateParameters(text: string) {
-  for (const tag of text.matchAll(TEMPLATE_TAG)) {
-    const start = tag.index + tag[0].length;
-    const constraint = text[start] === '{' ? extractBalancedBraces(text, start) : undefined;
-    if (constraint === null) continue;
-    const names = TEMPLATE_PARAMETERS.exec(text.slice(constraint?.end ?? start))?.[1];
-    if (names) yield { bound: constraint?.content, names: splitCommaList(names) };
+function* templateTag(text: string, start: number) {
+  const constraint = text[start] === '{' ? extractBalancedBraces(text, start) : undefined;
+  if (constraint === null) return;
+  let cursor = constraint?.end ?? start;
+  while (cursor < text.length) {
+    const group = templateGroup(text, cursor);
+    if (!group) return;
+    const bound = cursor === constraint?.end ? constraint.content : undefined;
+    yield { ...group, bound, boundStart: bound ? text.indexOf(bound, start + 1) : undefined };
+    TEMPLATE_SEPARATOR.lastIndex = group.end;
+    if (!TEMPLATE_SEPARATOR.test(text)) return;
+    cursor = TEMPLATE_SEPARATOR.lastIndex;
   }
+}
+
+export function* templateParameters(text: string) {
+  // A typedef or callback declares its own parameters independently of a following class.
+  if (!text.matchAll(JSDOC_ALIAS).next().done) return;
+  for (const tag of text.matchAll(TEMPLATE_TAG))
+    yield* templateTag(text, tag.index + tag[0].length);
 }
 
 /**
@@ -485,6 +866,10 @@ function hasTemplateParameter(node: SyntaxNode, typeNames: ReadonlySet<string>):
   return false;
 }
 
+export function isDocFunctionDeclaration(node?: SyntaxNode) {
+  return node?.type === 'function_declaration' || node?.type === 'generator_function_declaration';
+}
+
 /** Both a documentation reference and a receiver annotation must respect
  * lexical aliases and template parameters before looking for a class. */
 export function jsDocTypeShadows(nodes?: readonly SyntaxNode[], imports?: DocImportContext) {
@@ -503,7 +888,16 @@ export function jsDocTypeShadows(nodes?: readonly SyntaxNode[], imports?: DocImp
       const scopeKey = sourceRangeKey(syntheticCapture('', scope, '').range);
       const shadowsContainer = container && containers?.get(`${container}:${scopeKey}`);
       if (shadowsContainer) return shadowsContainer;
-      if (hasTemplateParameter(scope, typeNames)) return true;
+      if (hasTemplateParameter(scope, typeNames)) {
+        if (
+          scope.type === 'class' ||
+          scope.type === 'class_declaration' ||
+          scope.type === 'method_definition' ||
+          isDocFunctionDeclaration(scope)
+        )
+          return 'parameter';
+        return true;
+      }
       const local = fileAliases.scopes.get(scopeKey);
       const declared = fileAliases.declared?.get(scopeKey);
       if (aliasShadows(typeNames, container, local, declared)) return true;
@@ -547,6 +941,48 @@ function templateArrayPath(type: string) {
   return { parameter, dimensions };
 }
 
+// A named argument can be the surrounding function's template instead
+// of a class with the same name in the module.
+function boundApplication(
+  type: string,
+  path: ReturnType<typeof templateArrayPath>,
+  resolve: (parameter: string) => string | undefined,
+  depth = 0,
+) {
+  const head = path && tsAppliedName(path.parameter);
+  const args = head && typeApplicationArguments(path.parameter);
+  if (!args) return type;
+  const supplied = args.map((arg) => {
+    const inner = templateArrayPath(arg);
+    const bound = inner && resolve(inner.parameter);
+    if (!bound && inner?.parameter.includes('<')) {
+      // A deeper argument can still hide a class with the template name.
+      return depth < MAX_CHAIN_DEPTH ? boundApplication(arg, inner, resolve, depth + 1) : 'unknown';
+    }
+    return bound ? arraySpelling(bound, inner.dimensions) : arg;
+  });
+  if (supplied.every((arg, i) => arg === args[i])) return type;
+  const value = head + '<' + supplied.join(',') + '>';
+  return arraySpelling(value, path.dimensions);
+}
+
+function arraySpelling(type: string, dimensions: readonly (string | undefined)[]) {
+  return dimensions.reduceRight(
+    (item, container) => (container ? container + '<' + item + '>' : item + '[]'),
+    type,
+  );
+}
+
+// Check the namespace at the declaration, preserving the full bound for
+// type lookup so a local class with the same final name cannot take its place.
+function templateConstraintRoot(bound: string, importedNamespace: (root: string) => boolean) {
+  if (bound.includes('<') || !isNamedType(bound)) return;
+  const dot = bound.indexOf('.');
+  if (dot < 0) return bound;
+  const root = bound.slice(0, dot);
+  if (importedNamespace(root)) return root;
+}
+
 /** A constraint applies only to the first parameter in a comma-separated tag. */
 export function jsDocTemplateBound(
   text: string,
@@ -555,11 +991,12 @@ export function jsDocTemplateBound(
   shadowed: ReturnType<typeof jsDocTypeShadows>,
   capture: ReturnType<typeof jsDocArrayTypeCaptures>,
   ordinary: ReturnType<typeof jsDocArrayTypeCaptures>,
+  importedNamespace: (root: string) => boolean,
 ): ReturnType<typeof jsDocArrayTypeCaptures> {
   const bounds = new Map<string, string>();
   for (const { bound, names } of templateParameters(joinJsDocLines(text))) {
-    const supported =
-      scope && bound && SIMPLE_IDENT_RE.test(bound) && !shadowed(declaration, [bound]);
+    const root = bound && templateConstraintRoot(bound, importedNamespace);
+    const supported = scope && bound && root && !shadowed(declaration, [root]);
     for (const [index, name] of names.entries())
       bounds.set(name, index === 0 && supported && !bounds.has(name) ? bound : 'unknown');
   }
@@ -590,7 +1027,11 @@ export function jsDocTemplateBound(
     const path = templateArrayPath(type);
     const target = path && bounds.get(path.parameter);
     // Only named template parameters can hide a type from the surrounding scope.
-    if (!target) return ordinary(node, type);
+    if (!target)
+      return ordinary(
+        node,
+        boundApplication(type, path, (name) => bounds.get(name)),
+      );
     if (!scope) return capture(node, path.dimensions.length ? type : 'unknown');
     const result = projectDimensions(node, target, path.dimensions);
     if (!result) return capture(node, type);
@@ -630,12 +1071,6 @@ export function jsDocArrayTypeCaptures(
         '@jsdoc.shadowed-array': syntheticCapture('@jsdoc.shadowed-array', node, '1'),
       };
     }
-    return {
-      ...result,
-      '@jsdoc.shadowed-array': syntheticCapture('@jsdoc.shadowed-array', node, '1'),
-      // A template can be declared on an enclosing function. Preserve its
-      // annotation, but never promote a hidden element to the array's owner.
-      '@type-binding.untyped': syntheticCapture('@type-binding.untyped', node, '1'),
-    };
+    return untypedDocBinding(capture, true);
   };
 }

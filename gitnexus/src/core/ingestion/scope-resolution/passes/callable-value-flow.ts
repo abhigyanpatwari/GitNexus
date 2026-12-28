@@ -14,6 +14,7 @@ import type {
   ParameterTypeClass,
   ParsedFile,
   Range,
+  ReferenceSite,
   Scope,
   ScopeId,
   SymbolDefinition,
@@ -1346,7 +1347,12 @@ function callableReceiver(
   if (member !== undefined)
     return member?.type === 'Function' && !member.isOverloadSignature ? member : null;
   const selected = claimedClassValue(claim, owner, scopes);
-  if (selected) return selected;
+  // A constructor-side assignment has its own value cell. Adding the old
+  // declaration here would merge the values before and after a write.
+  if (selected)
+    return hasMemberAssignment(selected.nodeId + qualified.slice(split), scopes, inScope, position)
+      ? null
+      : selected;
   // A typed parameter can own the name without a callable value definition.
   if (claim.typeBinding) return 'instance';
   if (
@@ -1495,6 +1501,12 @@ function resolveOperandCandidates(
     const candidates = narrowTargetCandidates(lexical.targets, expected, graph);
     return isUnresolvedOverloadSet(candidates) ? [] : candidates;
   }
+  if (
+    operand.expressionKind === 'bound-member' &&
+    operand.qualifiedName &&
+    assignedMember(operand.inScope, operand.qualifiedName, scopes, operand.atRange)
+  )
+    return [];
   return resolveSeedCandidates(
     filePath,
     operand.inScope,
@@ -1507,6 +1519,75 @@ function resolveOperandCandidates(
     targetIndexes,
     graph,
     operand.atRange,
+  );
+}
+
+type ClassWriteCell = { owner: ScopeId; members: Map<string, Range[]> };
+const classWrites = new WeakMap<ScopeResolutionIndexes, Map<ScopeId, ClassWriteCell>>();
+
+function memberKey(qualified: string, scopes: ScopeResolutionIndexes, scope: ScopeId, at?: Range) {
+  const dot = qualified.indexOf('.');
+  if (dot <= 0 || dot !== qualified.lastIndexOf('.')) return;
+  const name = qualified.slice(0, dot);
+  const claim = lookupNameClaim(scope, name, scopes, { purpose: 'value', position: at });
+  const def = claimedClassValue(claim, name, scopes);
+  if (def) return def.nodeId + qualified.slice(dot);
+}
+
+function collectClassWrites(scopes: ScopeResolutionIndexes, scope: Scope, cell: ClassWriteCell) {
+  const writes = scope.lookupPolicy?.callableWrites;
+  if (!writes) return;
+  for (const [name, ranges] of Object.entries(writes)) {
+    for (const range of ranges) {
+      const slot = memberKey(name, scopes, scope.id, range);
+      if (!slot) continue;
+      const updates = cell.members.get(slot);
+      if (updates) updates.push(range);
+      else cell.members.set(slot, [range]);
+    }
+  }
+}
+
+/** Resolve each write in its lexical scope. Plain blocks share one timeline,
+ * but a deferred function has independent control flow. */
+function classWriteCell(scopes: ScopeResolutionIndexes, scope: ScopeId) {
+  const tree = scopes.scopeTree;
+  let cache = classWrites.get(scopes);
+  const known = cache?.get(scope);
+  if (known) return known;
+  let owner = tree.getScope(scope);
+  while (owner?.kind === 'Block' && owner.parent && !owner.lookupPolicy?.deferParentActivation)
+    owner = tree.getScope(owner.parent);
+  if (!owner || (!owner.lookupPolicy?.callableWrites && !tree.getChildren(owner.id).length)) return;
+  cache ??= new Map();
+  const cell: ClassWriteCell = { owner: owner.id, members: new Map() };
+  const blocks = [owner];
+  for (const block of blocks) {
+    cache.set(block.id, cell);
+    collectClassWrites(scopes, block, cell);
+    for (const id of tree.getChildren(block.id)) {
+      const child = tree.getScope(id);
+      if (child?.kind === 'Block' && !child.lookupPolicy?.deferParentActivation) blocks.push(child);
+    }
+  }
+  for (const updates of cell.members.values())
+    updates.sort((a, b) => a.startLine - b.startLine || a.startCol - b.startCol);
+  classWrites.set(scopes, cache);
+  return cell;
+}
+
+function hasMemberAssignment(
+  qualified: string,
+  scopes: ScopeResolutionIndexes,
+  inScope: ScopeId,
+  at?: Range,
+) {
+  if (!at) return false;
+  const first = classWriteCell(scopes, inScope)?.members.get(qualified)?.[0];
+  return (
+    first &&
+    (first.endLine < at.startLine ||
+      (first.endLine === at.startLine && first.endCol <= at.startCol))
   );
 }
 
@@ -1598,13 +1679,7 @@ function deferredRead(
 
 // A destination belongs to its own write. Its initializer still reads
 // the preceding value, including when the next statement is adjacent.
-function assignedValueKey(
-  key: string,
-  writes: readonly Range[],
-  operand: CallableFlowOperand,
-  destination: boolean,
-) {
-  const at = operand.atRange;
+function assignedAt(writes: readonly Range[], at: Range, destination = false) {
   let low = 0;
   let high = writes.length;
   while (low < high) {
@@ -1615,7 +1690,78 @@ function assignedValueKey(
     if (line < at.startLine || (line === at.startLine && col <= at.startCol)) low = mid + 1;
     else high = mid;
   }
-  return low === 0 ? key : writeKey(key, writes[low - 1]);
+  return low === 0 ? undefined : writes[low - 1];
+}
+
+/** An initial value cannot be assumed after a write. A deferred read may
+ * follow even a later write, and an empty list marks an unsequenced write. */
+export function initialValueReplaced(
+  owner: Scope,
+  writes: readonly Range[],
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+) {
+  return (
+    !writes.length ||
+    !!assignedAt(writes, site.atRange) ||
+    deferredRead(scopes, site.inScope, owner.id) !== undefined
+  );
+}
+
+function assignedValueKey(
+  key: string,
+  writes: readonly Range[],
+  operand: CallableFlowOperand,
+  destination: boolean,
+) {
+  const write = assignedAt(writes, operand.atRange, destination);
+  return write ? writeKey(key, write) : key;
+}
+
+function memberWriteScope(
+  scope: ScopeId,
+  qualified: string,
+  scopes: ScopeResolutionIndexes,
+  position?: Range,
+) {
+  const owner = scopes.scopeTree.getScope(scope);
+  if (owner?.kind !== 'Block') return owner;
+  const root = qualified.slice(0, qualified.indexOf('.'));
+  const claim = lookupNameClaim(scope, root, scopes, { purpose: 'value', position });
+  if (claim.scope && deferredRead(scopes, scope, claim.scope.id) === undefined) return claim.scope;
+  return owner;
+}
+
+// A parameter annotation describes the signature. A definite write
+// supplies the callable value currently held by its member.
+export function assignedMember(
+  inScope: ScopeId,
+  qualified: string,
+  scopes: ScopeResolutionIndexes,
+  at: Range,
+  destination = false,
+) {
+  const owner = memberWriteScope(inScope, qualified, scopes, at);
+  const writes = owner?.lookupPolicy?.callableWrites;
+  if (!writes || !Object.hasOwn(writes, qualified)) return;
+  const name = qualified.slice(0, qualified.indexOf('.'));
+  if (owner.typeBindings.get(name)?.source !== 'parameter-annotation') return;
+  const value = assignedAt(writes[qualified], at, destination);
+  if (!value) return;
+  // An untracked conditional assignment cannot give a previous write
+  // its own source. Require the destination to fall inside this write.
+  if (
+    destination &&
+    (value.endLine < at.endLine || (value.endLine === at.endLine && value.endCol < at.endCol))
+  )
+    return;
+  const reset = Object.hasOwn(writes, name) && assignedAt(writes[name], at);
+  if (
+    !reset ||
+    reset.endLine < value.startLine ||
+    (reset.endLine === value.startLine && reset.endCol <= value.startCol)
+  )
+    return value;
 }
 
 function qualifiedBindingKey(
@@ -1641,13 +1787,12 @@ function qualifiedBindingKey(
     (operand.expressionKind !== 'bound-member' || !qualified.endsWith('.' + operand.name))
   )
     return;
-  let owner = scopes.scopeTree.getScope(operand.inScope);
-  if (owner?.kind === 'Block') {
-    const root = qualified.slice(0, qualified.indexOf('.'));
-    const claim = lookupNameClaim(owner.id, root, scopes, { purpose: 'value', position });
-    if (claim.scope && deferredRead(scopes, owner.id, claim.scope.id) === undefined)
-      owner = claim.scope;
-  }
+  const cell = classWriteCell(scopes, operand.inScope);
+  const slot = cell?.members.size && memberKey(qualified, scopes, operand.inScope, position);
+  const updates = slot && cell.members.get(slot);
+  if (updates)
+    return assignedValueKey(`${filePath}\0${cell.owner}\0${slot}`, updates, operand, destination);
+  const owner = memberWriteScope(operand.inScope, qualified, scopes, position);
   const key = `${filePath}\0${owner?.id ?? operand.inScope}\0${qualified}`;
   const writes = owner?.lookupPolicy?.callableWrites;
   if (!writes || !Object.hasOwn(writes, qualified)) return key;

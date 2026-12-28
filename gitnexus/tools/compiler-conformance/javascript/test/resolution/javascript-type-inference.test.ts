@@ -134,6 +134,15 @@ export function generic(items) { return items[0][0].save(); }`,
       assert.ok(
         uses.includes('rel:USES:Function:app.js:generic->TypeAlias:app.js:Item:61:18:61:22'),
       );
+      const accesses = Array.from(graph.iterRelationshipsByType('ACCESSES'), (edge) => edge.id);
+      assert.deepEqual(accesses.sort(compareCodeUnits), [
+        'rel:ACCESSES:Function:app.js:copied->Property:app.js:Context.entry:read:17:37:17:46',
+        'rel:ACCESSES:Function:app.js:entries->Property:app.js:Context.items:read:19:38:19:47',
+        'rel:ACCESSES:Function:app.js:get->Const:app.js:current:read:41:24:41:31',
+        'rel:ACCESSES:Function:app.js:local->Property:app.js:Context.admin:read:36:9:36:18',
+        'rel:ACCESSES:Function:app.js:member->Property:app.js:Context.admin:read:15:37:15:46',
+        'rel:ACCESSES:Function:app.js:selected->Property:app.js:Context.admin:read:21:40:21:53',
+      ]);
       const fields = Array.from(graph.iterRelationshipsByType('HAS_PROPERTY'), (edge) => edge.id);
       assert.deepEqual(
         fields.sort(compareCodeUnits),

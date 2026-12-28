@@ -170,6 +170,52 @@ function lineTerminatorChanges(root: Parser.SyntaxNode, source: string): Change[
   return changes;
 }
 
+// Tree-sitter uses a single token for ?:, +?: and -?: in mapped types.
+// Project only trivia between these tokens, keeping their original bounds.
+function mappedModifierChanges(root: Parser.SyntaxNode, source: string): Change[] {
+  const changes: Change[] = [];
+  if (!root.hasError || !source.includes('?') || !source.includes('in')) return changes;
+  function next(at: number) {
+    let offset = afterTrivia(root, source, at);
+    // After a misplaced '?', recovery can consume a block comment as a regex.
+    while (source.startsWith('/*', offset)) {
+      const end = source.indexOf('*/', offset + 2);
+      if (end < 0) return source.length;
+      offset = afterTrivia(root, source, end + 2);
+    }
+    return offset;
+  }
+  for (const clause of root.descendantsOfType('mapped_type_clause')) {
+    const close = next(clause.endIndex);
+    if (source[close] !== ']') continue;
+    const first = next(close + 1);
+    const signed = source[first] === '+' || source[first] === '-';
+    const mark = signed ? next(first + 1) : first;
+    if (source[mark] !== '?') continue;
+    const end = next(mark + 1);
+    const token = signed ? '?' : '';
+    if (source[end] === ':' && end > first + 1 + token.length)
+      changes.push({ at: first + 1, end, token });
+  }
+  return changes;
+}
+
+function validMappedModifierChanges(
+  root: Parser.SyntaxNode,
+  changes: readonly Change[],
+  source: string,
+) {
+  return changes.every(({ at, end, token }) => {
+    const mark = root.descendantForIndex(at - 1, at);
+    return (
+      mark.type === source[at - 1] + token + ':' &&
+      mark.startIndex === at - 1 &&
+      mark.endIndex === end + 1 &&
+      mark.parent?.parent?.type === 'index_signature'
+    );
+  });
+}
+
 // In ...[T?] the grammar can start a conditional expression and consume the
 // following declarations. A trailing comma disambiguates the tuple member.
 function optionalTupleChanges(root: Parser.SyntaxNode, source: string): Change[] {
@@ -300,6 +346,33 @@ function validDecoratorChanges(root: Parser.SyntaxNode, changes: readonly Decora
   });
 }
 
+// A failed generic import type can absorb later declarations as parameters
+// or JSX text. Only a still-damaged projection may need a second set of
+// import markers. Check those markers on the same restored source ranges.
+function projectBoundaries(
+  tree: Parser.Tree,
+  source: string,
+  edits: Change[],
+  hasImportType: boolean,
+) {
+  let result = projectSyntax(tree, source, edits);
+  if (!result?.rootNode.hasError) return result;
+  if (!hasImportType) return;
+  const exposed: Change[] = [];
+  // A TSX tag can hide both the next parameter and a later type query.
+  // Never repeat a full parse for each declaration in a malformed file.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const hidden = importTypeChanges(result.rootNode, source);
+    if (!hidden.length) return;
+    edits.push(...hidden);
+    exposed.push(...hidden);
+    result = projectSyntax(tree, source, edits);
+    if (!result) return;
+    if (!result.rootNode.hasError)
+      return validImportTypeChanges(result.rootNode, exposed) ? result : undefined;
+  }
+}
+
 /** Combine boundary repairs. Keep the original tree if any
  * proposed boundary loses its declaration or leaves a syntax error. */
 export function recoverJsTsSyntax(tree: Parser.Tree, source: string): Parser.Tree {
@@ -317,6 +390,7 @@ export function recoverJsTsSyntax(tree: Parser.Tree, source: string): Parser.Tre
   const blocks = blockChanges(root, source);
   const inferences = inferChanges(root, source);
   const tuples = optionalTupleChanges(root, source);
+  const modifiers = mappedModifierChanges(root, source);
   const attributes = importAttributeChanges(root, source);
   const names = moduleExportNameChanges(root, source);
   const stars = typeStarChanges(root, source);
@@ -345,6 +419,7 @@ export function recoverJsTsSyntax(tree: Parser.Tree, source: string): Parser.Tre
     !blocks.length &&
     !inferences.length &&
     !tuples.length &&
+    !modifiers.length &&
     !attributes.length &&
     !names.length &&
     !stars.length &&
@@ -362,13 +437,14 @@ export function recoverJsTsSyntax(tree: Parser.Tree, source: string): Parser.Tre
   )
     return root.hasError || !validLegacyScriptChanges(root, comments, source) ? tree : input;
   const project = (extra: Change[]) => {
-    const result = reparseWithChanges(tree, source, [
+    const edits = [
       ...headers,
       ...(declaration ? [declaration] : []),
       ...fields,
       ...blocks,
       ...inferences,
       ...tuples,
+      ...modifiers,
       ...attributes,
       ...names,
       ...stars,
@@ -384,7 +460,8 @@ export function recoverJsTsSyntax(tree: Parser.Tree, source: string): Parser.Tre
       ...escapes,
       ...legacyScript,
       ...extra,
-    ]);
+    ];
+    const result = projectBoundaries(tree, source, edits, typeImports.length > 0);
     return result && rememberTypeStars(result, stars) ? result : undefined;
   };
   const clauses = checkExports ? exportAttributeChanges(root, source, attributes, project) : [];
@@ -402,6 +479,7 @@ export function recoverJsTsSyntax(tree: Parser.Tree, source: string): Parser.Tre
     !validBlockChanges(candidate.rootNode, blocks) ||
     !validInferChanges(candidate.rootNode, inferences) ||
     !validOptionalTupleChanges(candidate.rootNode, tuples, source) ||
+    !validMappedModifierChanges(candidate.rootNode, modifiers, source) ||
     !validNestedNewChanges(candidate.rootNode, constructors) ||
     !validDeferredImports(candidate.rootNode, deferred) ||
     !validImportTypeChanges(candidate.rootNode, typeImports) ||

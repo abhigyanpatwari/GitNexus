@@ -159,6 +159,10 @@ export function latestWrite(writes: readonly SyntaxNode[], use: SyntaxNode) {
 export function argumentBranch(write: SyntaxNode) {
   if (write.type !== 'assignment_expression' || !isValueIdentifier(write.childForFieldName('left')))
     return;
+  return expressionBranch(write);
+}
+
+export function expressionBranch(write: SyntaxNode) {
   let branch = write.parent;
   if (branch?.type !== 'expression_statement') return;
   if (branch.parent?.type === 'statement_block') branch = branch.parent;
@@ -355,6 +359,17 @@ function reachesAfterBranch(statement: SyntaxNode, exit: SyntaxNode) {
   return reachesUse(attempt, exit) || (finalizer && containsNode(finalizer, exit));
 }
 
+/** Which value reaches the continuation of a direct assignment branch? */
+export function branchEffect(path: NonNullable<ReturnType<typeof expressionBranch>>) {
+  const condition = unwrapWriteTarget(path.statement.childForFieldName('condition'), false);
+  if (!condition) return;
+  const constant = condition.type === 'true' || condition.type === 'false';
+  if (terminatesBranch(path.branch) || (constant && (condition.type === 'true') === path.alternate))
+    return 'prior';
+  if (!singleBranch(path.branch)) return;
+  return constant || terminatesBranch(path.opposite ?? null) ? 'written' : 'conditional';
+}
+
 function branchExit(
   path: NonNullable<ReturnType<typeof argumentBranch>>,
   value: SyntaxNode,
@@ -363,14 +378,10 @@ function branchExit(
 ): ArgumentPaths | undefined {
   if (path.opposite && containsNode(path.opposite, exit)) return { prior };
   if (!reachesAfterBranch(path.statement, exit)) return;
-  const condition = unwrapWriteTarget(path.statement.childForFieldName('condition'), false);
-  if (!condition) return;
-  const constant = condition.type === 'true' || condition.type === 'false';
-  if (terminatesBranch(path.branch) || (constant && (condition.type === 'true') === path.alternate))
-    return { prior };
-  if (!singleBranch(path.branch)) return;
-  if (constant || terminatesBranch(path.opposite ?? null)) return { prior: value };
-  return { prior, written: value };
+  const effect = branchEffect(path);
+  if (effect === 'prior') return { prior };
+  if (effect === 'written') return { prior: value };
+  if (effect === 'conditional') return { prior, written: value };
 }
 
 function exitPaths(

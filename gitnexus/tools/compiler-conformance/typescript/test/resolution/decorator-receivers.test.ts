@@ -93,6 +93,42 @@ export const good = factory().decorate();`,
     );
   });
 
+  it('attributes calls to inline decorator functions in ' + ext, async () => {
+    const file = 'decorators.' + ext;
+    await assertCachedCalls(
+      {
+        [file]: `function note() {}
+function decorate() {}
+@(((_value: Function, _context: ClassDecoratorContext) => { note() }))
+export class Ticket {
+  @(function decorate(_value: Function, _context: ClassMethodDecoratorContext) { note() })
+  read() {}
+  @(function decorate(_value: Function, _context: ClassMethodDecoratorContext) { note() })
+  write() {}
+}
+export function outer() { return decorate() }`,
+      },
+      [
+        `Function:${file}:fn@2:3 -> Function:${file}:note`,
+        `Function:${file}:Ticket.decorate@4:4 -> Function:${file}:note`,
+        `Function:${file}:Ticket.decorate@6:4 -> Function:${file}:note`,
+        `Function:${file}:outer -> Function:${file}:decorate`,
+      ],
+      ({ repoPath, usedWorkerPool }) => {
+        if (!usedWorkerPool) return;
+        assert.deepEqual(
+          compilerReport(repoPath).publishedCalls.map(({ caller, target }) => [caller, target]),
+          [
+            [`${file}#3:3`, `${file}#1:0`],
+            [`${file}#5:4`, `${file}#1:0`],
+            [`${file}#7:4`, `${file}#1:0`],
+            [`${file}#10:7`, `${file}#2:0`],
+          ],
+        );
+      },
+    );
+  });
+
   it('preserves malformed parenthesized decorators in ' + ext, async () => {
     const file = 'invalid.' + ext;
     const provider = getProviderForFile(file);

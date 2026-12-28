@@ -5,6 +5,7 @@ import {
   SupportedLanguages,
   rangesEqual,
   rangesOverlap,
+  selectClaimsAtScope,
   soleBindingDefinition,
   type ImportEdge,
   type ParsedFile,
@@ -16,6 +17,7 @@ import {
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { referenceEdgeKey, tryEmitEdge } from '../../scope-resolution/graph-bridge/edges.js';
+import { MAX_PROPERTY_DISPATCH_FANOUT } from '../../scope-resolution/passes/property-dispatch.js';
 import {
   resolveCallerGraphId,
   resolveDefGraphId,
@@ -44,7 +46,9 @@ import {
 import { exportedCallableSource, immutableAliasTarget } from './callable-aliases.js';
 
 import { immediateArgumentInvocation, immediateInvocation } from './unbound-callables.js';
-import { directFactoryReturn, factoryResultUse } from './default-factory.js';
+import { inferArgType, tsJsCallArguments } from './argument-evidence.js';
+import { MAX_CHAIN_DEPTH } from '../../utils/call-analysis.js';
+import { directFactoryReturn, factoryResultUse, outerReference } from './default-factory.js';
 
 import { declarationScope } from './module-kind.js';
 import { beforeEval } from './script-scope.js';
@@ -57,11 +61,22 @@ import {
 } from './module-exports.js';
 import { recordCommonJsMember } from './cjs-export-receiver.js';
 import type { ReceiverFacts } from './awaited.js';
-import { rejectsFunctionCall } from './call-arguments.js';
-import { projectionDeclarations } from './projection-declarations.js';
+import { rejectsFunctionCall, resolveTsOverloadSet } from './call-arguments.js';
+import { functionFamily, projectionDeclarations } from './projection-declarations.js';
+
+interface CallbackArgument {
+  /** A field overwritten by a later entry is private but cannot dispatch. */
+  index?: number;
+  name: string;
+  source: string;
+  owner?: string;
+}
 
 /** Store source spans only. The inner call and the returned closure can live in different files. */
 export interface ReturnedCallables {
+  callbackArguments?: Record<string, CallbackArgument[]>;
+  /** A null slot defers the decision about a possible Function receiver to binding. */
+  callbackInvocations?: Record<string, number | null>;
   /** Immediately invoked object fields by the installed identifier's range. */
   memberCalls?: Record<string, Range>;
   /** Names a different module can import but cannot treat as stable call targets. */
@@ -75,6 +90,10 @@ export interface ReturnedCallables {
   immediateCalls?: Record<string, Range | { caller: Range; invocation: Range }>;
   /** Returned expression to its immutable factory. */
   factories?: Record<string, string>;
+  /** Saved calls through stable object fields, indexed by the call's exact range. */
+  memberFactories?: Record<string, ScopeId>;
+  /** A function returns a single stable lexical binding. Resolve it where it was read. */
+  returnedNames?: Record<string, { name: string; at: Range }>;
   /** Synchronous wrappers and stable local function arguments, by implementation range. */
   identityReturns?: {
     parameters: Record<string, number>;
@@ -82,8 +101,10 @@ export interface ReturnedCallables {
     /** A private literal method forwards a binding at this exact invocation. */
     members?: Record<string, number>;
   };
+  /** A returned function can have a narrower written signature than its implementation. */
+  signatures?: Record<string, NonNullable<SavedCallable['annotation']>>;
   /** Inner call to the full invocation or the name range of an immutable result. */
-  calls?: Record<string, Range | string>;
+  calls?: Record<string, (Range & Pick<ReferenceSite, 'arity' | 'argumentTypes'>) | string>;
   /** A with body or a sloppy function whose direct eval can introduce local names. */
   dynamicScopes?: Record<string, Range & { evalAt?: Range }>;
   /** Local copies whose value can be reassigned by direct eval. */
@@ -121,30 +142,69 @@ export function captureFactoryReturn(facts: ReturnedCallables, value: SyntaxNode
 }
 
 export function captureResultCall(facts: ReturnedCallables, inner: SyntaxNode, at: Range) {
-  const use = factoryResultUse(inner);
-  if (!use) return;
-  facts.calls ??= {};
-  facts.calls[sourceRangeKey(at)] = use;
+  for (let depth = 0; depth < MAX_CHAIN_DEPTH; depth++) {
+    const use = factoryResultUse(inner);
+    if (!use) break;
+    facts.calls ??= {};
+    const key = sourceRangeKey(at);
+    if (typeof use === 'string') {
+      facts.calls[key] = use;
+      break;
+    }
+    const outer = outerReference(inner).parent;
+    if (!outer) break;
+    const args = tsJsCallArguments(outer);
+    facts.calls[key] = args.some((a) => a.type === 'spread_element')
+      ? use
+      : {
+          ...use,
+          arity: args.length,
+          argumentTypes: args.length ? args.map(inferArgType) : undefined,
+        };
+    inner = outer;
+    at = use;
+  }
 }
 
-/** Request the resolver's exact binding for possible invocations of returned functions. */
-export function* returnedCallBindingSites(files: readonly ParsedFile[]): Iterable<ReferenceSite> {
-  const factories = files.some(
-    (file) => declarationScope(file.captureSideChannel)?.returnedCallables?.factories,
-  );
+function requestedCalls(files: readonly ParsedFile[]) {
+  let factories = false;
+  let inputs = false;
+  let uses = false;
   for (const file of files) {
     const facts = declarationScope(file.captureSideChannel)?.returnedCallables;
-    const calls = facts?.calls;
-    if (!calls || (!factories && !facts.identityReturns)) continue;
-    for (const site of file.referenceSites) {
-      if (
-        site.kind === 'call' &&
-        (site.callForm === 'free' || site.callForm === 'member') &&
-        calls[sourceRangeKey(site.atRange)]
-      )
-        yield site;
-    }
+    factories ||= !!(facts?.factories || facts?.returnedNames);
+    inputs ||= !!facts?.callbackArguments;
+    uses ||= !!facts?.callbackInvocations;
+    if (factories && inputs && uses) break;
   }
+  return { factories, callbacks: inputs && uses };
+}
+
+/** Request the exact binding of calls that return or receive a function. */
+export function* returnedCallBindingSites(files: readonly ParsedFile[]): Iterable<ReferenceSite> {
+  const { callbacks, factories } = requestedCalls(files);
+  for (const file of files) {
+    const facts = declarationScope(file.captureSideChannel)?.returnedCallables;
+    const calls = factories || facts?.identityReturns ? facts?.calls : undefined;
+    const args = callbacks ? facts : undefined;
+    if (!calls && !args?.callbackArguments && !args?.callbackInvocations) continue;
+    for (const site of file.referenceSites) if (needsCallBinding(site, calls, args)) yield site;
+  }
+}
+
+function needsCallBinding(
+  site: ReferenceSite,
+  calls: ReturnedCallables['calls'],
+  args: ReturnedCallables | undefined,
+) {
+  if (site.kind !== 'call' || (site.callForm !== 'free' && site.callForm !== 'member'))
+    return false;
+  const key = sourceRangeKey(site.atRange);
+  return (
+    !!calls?.[key] ||
+    !!args?.callbackArguments?.[key] ||
+    args?.callbackInvocations?.[key] !== undefined
+  );
 }
 
 interface SavedCallable {
@@ -156,6 +216,8 @@ interface Consumer {
   readonly file: ParsedFile;
   readonly uses: NonNullable<ReturnedCallables['calls']>;
   readonly identityReturns?: ReturnedCallables['identityReturns'];
+  readonly returnedNames?: ReturnedCallables['returnedNames'];
+  readonly signatures?: ReturnedCallables['signatures'];
   saved?: Map<string, SavedCallable>;
 }
 
@@ -164,11 +226,13 @@ function indexReturnedCallables(files: readonly ParsedFile[]) {
   const targets = new Map<string, SymbolDefinition>();
   for (const file of files) {
     const facts = declarationScope(file.captureSideChannel)?.returnedCallables;
-    if (facts?.calls || facts?.identityReturns)
+    if (facts?.calls || facts?.identityReturns || facts?.returnedNames || facts?.signatures)
       calls.set(file.filePath, {
         file,
         uses: facts.calls ?? {},
         identityReturns: facts.identityReturns,
+        returnedNames: facts.returnedNames,
+        signatures: facts.signatures,
       });
     if (!facts?.factories) continue;
     for (const def of file.localDefs) {
@@ -651,11 +715,25 @@ export const blockDynamicCalls: NonNullable<ScopeResolver['resolveDependentRefer
   return replacements;
 };
 
+// A plain block runs in the current activation. A nested function can run
+// after its enclosing declarations have been initialized.
+function sameActivation(start: ScopeId, owner: ScopeId, indexes: ScopeResolutionIndexes) {
+  let current = start;
+  while (current !== owner) {
+    const scope = indexes.scopeTree.getScope(current);
+    if (scope?.kind !== 'Block' || !scope.parent || scope.lookupPolicy?.deferParentActivation)
+      return false;
+    current = scope.parent;
+  }
+  return true;
+}
+
 function savedDeclaration(
   site: Pick<ReferenceSite, 'inScope' | 'name' | 'atRange'>,
   file: ParsedFile,
   indexes: ScopeResolutionIndexes,
   callable = false,
+  invoked?: ReferenceSite,
 ) {
   // A function-valued variable can have both a variable and a callable capture.
   function select(source: ReturnType<typeof lookupNameClaim>) {
@@ -664,7 +742,9 @@ function savedDeclaration(
     const single = soleBindingDefinition(source.bindings);
     if (single) return single;
     if (callable)
-      return soleBindingDefinition(source.bindings.filter(({ def }) => def.type === 'Function'));
+      return soleBindingDefinition(
+        source.bindings.filter(({ def }) => def.type === 'Function' && !def.isOverloadSignature),
+      );
 
     // Wrapper arguments can publish functions under the result's name.
     // All of them must point to the same written variable before looking
@@ -688,6 +768,15 @@ function savedDeclaration(
     position: site.atRange,
   });
   if (claim.status !== 'resolved' || claim.scope?.filePath !== file.filePath) return;
+  // A module initializer can call a hoisted factory before the variable
+  // returned by its body is initialized. Check availability at that call.
+  if (
+    invoked &&
+    sameActivation(invoked.inScope, claim.scope.id, indexes) &&
+    selectClaimsAtScope(claim.scope, site.name, { purpose: 'value', position: invoked.atRange })
+      .status === 'blocked'
+  )
+    return;
   const declared = select(claim);
   if (!declared) return;
   const at = claim.typeBinding?.bindingRange;
@@ -717,22 +806,31 @@ function savedDeclaration(
   if (def) return { def, annotation, aliased: true };
 }
 
+/** Validate the public call at its use. Only the implementation owns the graph edge. */
+function selectedInvocation(
+  target: SavedCallable,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  file: string,
+  annotation = target.annotation,
+) {
+  if (getLanguageFromFilename(file) !== SupportedLanguages.TypeScript) return target.def;
+  if (annotation === 'indirect') return;
+  const family = !annotation && functionFamily(target.def, indexes);
+  if (family) {
+    const selected = resolveTsOverloadSet(family.signatures, site, indexes);
+    return selected.kind === 'resolved' ? selected.definition : undefined;
+  }
+  if (!rejectsFunctionCall(target.def, site, indexes, file, annotation)) return target.def;
+}
+
 function savedInvocation(site: ReferenceSite, consumer: Consumer, indexes: ScopeResolutionIndexes) {
-  const { file, saved, identityReturns } = consumer;
+  const { file, saved } = consumer;
   const local = savedDeclaration(site, file, indexes);
   if (local?.def.filePath !== file.filePath || !local.def.nameRange) return;
   const result = saved?.get(sourceRangeKey(local.def.nameRange));
-  const target = result?.def;
-  const signature = local.annotation ?? result?.annotation;
-  if (
-    target?.declarationRange &&
-    identityReturns?.targets[sourceRangeKey(target.declarationRange)] &&
-    getLanguageFromFilename(file.filePath) === SupportedLanguages.TypeScript &&
-    (signature === 'indirect' ||
-      rejectsFunctionCall(target, site, indexes, file.filePath, signature))
-  )
-    return;
-  return target;
+  if (result && selectedInvocation(result, site, indexes, file.filePath, local.annotation))
+    return local.annotation ? { def: result.def, annotation: local.annotation } : result;
 }
 
 /** A closure can capture the constant, while a nearer binding can hide it. */
@@ -742,7 +840,7 @@ function* savedInvocations(consumers: Iterable<Consumer>, indexes: ScopeResoluti
     for (const site of consumer.file.referenceSites) {
       if (site.kind !== 'call' || site.callForm !== 'free') continue;
       const target = savedInvocation(site, consumer, indexes);
-      if (target) yield { site, target };
+      if (target) yield { site, target, consumer };
     }
   }
 }
@@ -756,11 +854,7 @@ function forwardedArgumentTarget(
   if (site.spreadArguments) return;
   const id = sourceRangeKey(site.atRange);
   const { file, uses, identityReturns } = consumer;
-  if (
-    typeof uses[id] !== 'string' ||
-    indexes.scopeTree.getScope(site.inScope)?.filePath !== file.filePath
-  )
-    return;
+  if (!uses[id] || indexes.scopeTree.getScope(site.inScope)?.filePath !== file.filePath) return;
   const scope = declarationScope(file.captureSideChannel);
   if (scope?.explicitCallTypes?.[id]) return;
   const arg = scope?.callArguments?.[id]?.[slot];
@@ -781,6 +875,70 @@ function forwardedArgumentTarget(
     return argument;
 }
 
+function memberFactory(
+  site: ReferenceSite,
+  file: ParsedFile | undefined,
+  indexes: ScopeResolutionIndexes,
+  resolved: SymbolDefinition | undefined,
+) {
+  if (!file || resolved?.type === 'Function') return resolved;
+  const factories = declarationScope(file.captureSideChannel)?.returnedCallables?.memberFactories;
+  const id = factories?.[sourceRangeKey(site.atRange)];
+  if (!id) return;
+  const scope = indexes.scopeTree.getScope(id);
+  const def = scope?.ownedDefs.find(
+    (fn) =>
+      fn.type === 'Function' &&
+      fn.declarationRange &&
+      rangesEqual(fn.declarationRange, scope.range),
+  );
+  if (
+    !def ||
+    (getLanguageFromFilename(file.filePath) === SupportedLanguages.TypeScript &&
+      rejectsFunctionCall(def, site, indexes, file.filePath))
+  )
+    return;
+  return def;
+}
+
+function factoryProduct(
+  factory: SymbolDefinition,
+  invoked: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  targets: ReadonlyMap<string, SymbolDefinition>,
+  calls: ReadonlyMap<string, Consumer>,
+  signature?: SavedCallable['annotation'],
+): SavedCallable | undefined {
+  if (factory.type !== 'Function' || !factory.declarationRange) return;
+  const key = sourceRangeKey(factory.declarationRange);
+  const closure = targets.get(factory.filePath + '\0' + key);
+  const consumer = calls.get(factory.filePath);
+  const annotation =
+    (typeof signature === 'object' ? signature.returned : undefined) ?? consumer?.signatures?.[key];
+  if (closure) return { def: closure, annotation };
+  const value = consumer?.returnedNames?.[key];
+  if (!value) return;
+  const file = consumer.file;
+  const inScope = makeScopeId({
+    filePath: factory.filePath,
+    range: factory.declarationRange,
+    kind: 'Function',
+  });
+  const local = savedDeclaration(
+    { inScope, name: value.name, atRange: value.at },
+    file,
+    indexes,
+    true,
+    invoked,
+  );
+  if (
+    local?.def.type === 'Function' &&
+    local.def.filePath === file.filePath &&
+    !local.def.isOverloadSignature
+  )
+    return annotation ? { def: local.def, annotation } : local;
+}
+
 function returnedTarget(
   site: ReferenceSite,
   binding: SourceBindingResolution,
@@ -789,27 +947,22 @@ function returnedTarget(
   calls: ReadonlyMap<string, Consumer>,
 ) {
   if (binding.status !== 'resolved' || binding.targetDefIds.length !== 1) return;
+  let factory = indexes.defs.get(binding.targetDefIds[0]);
   if (site.callForm === 'member') {
     if (binding.basis !== 'receiver') return;
     const file = indexes.scopeTree.getScope(site.inScope)?.filePath;
     const local = file ? calls.get(file) : undefined;
     const member = local?.identityReturns?.members?.[sourceRangeKey(site.atRange)];
     if (local && member !== undefined) return forwardedArgumentTarget(site, local, member, indexes);
+    factory = memberFactory(site, local?.file, indexes, factory);
   }
-  const factory = indexes.defs.get(binding.targetDefIds[0]);
   if (factory?.type !== 'Function' || !factory.declarationRange) return;
-  const key = sourceRangeKey(factory.declarationRange);
-  const target = targets.get(factory.filePath + '\0' + key);
-  if (target) return { def: target };
+  const target = factoryProduct(factory, site, indexes, targets, calls);
+  if (target) return target;
   const consumer = calls.get(factory.filePath);
-  const slot = consumer?.identityReturns?.parameters[key];
+  const slot = consumer?.identityReturns?.parameters[sourceRangeKey(factory.declarationRange)];
   if (!consumer || slot === undefined) return;
-  if (
-    binding.basis !== 'free-call' &&
-    (binding.basis !== 'registry' ||
-      savedDeclaration(site, consumer.file, indexes, true)?.def.nodeId !== factory.nodeId)
-  )
-    return;
+  if (!selectedConsumer(consumer.file, site, indexes, binding, factory)) return;
   return forwardedArgumentTarget(site, consumer, slot, indexes);
 }
 
@@ -869,6 +1022,16 @@ function reassignedModuleBindings(files: readonly ParsedFile[]) {
   return written;
 }
 
+function changedExports(files: readonly ParsedFile[]) {
+  let written: ReturnType<typeof reassignedModuleBindings> | undefined;
+  return (file: ParsedFile, target: SymbolDefinition) => {
+    if (target.filePath === file.filePath) return false;
+    written ??= reassignedModuleBindings(files);
+    const names = written.get(target.filePath);
+    return names === 'dynamic' || names?.has(target.qualifiedName) === true;
+  };
+}
+
 // The property spelling is never a rename site for the function. Only a
 // unique, stable declaration at the value's own lexical position can supply it.
 function immediateMemberTarget(
@@ -909,6 +1072,196 @@ function* readImmediateMembers(file: ParsedFile, indexes: ScopeResolutionIndexes
   }
 }
 
+interface CallbackField {
+  name: string;
+  use?: CallbackInvocation;
+}
+
+interface CallbackSupply {
+  file: ParsedFile;
+  site: ReferenceSite;
+  args: CallbackArgument[];
+  receiver?: true;
+}
+
+interface CallbackInvocation {
+  site: ReferenceSite;
+  filePath: string;
+  index: number;
+  targets: Map<string, SymbolDefinition>;
+}
+
+/** A method called 'call' or 'apply' need not belong to a function. */
+function applicationReceiver(site: ReferenceSite, indexes: ScopeResolutionIndexes) {
+  const name = site.explicitReceiver?.name;
+  if (!name) return;
+  const candidates = findAllCallableBindingCandidatesInScope(site.inScope, name, indexes, {
+    position: site.atRange,
+    purpose: 'value',
+  });
+  const def = candidates.length === 1 && candidates[0].def;
+  if (def && def.type === 'Function' && def.declarationRange)
+    return makeScopeId({ filePath: def.filePath, kind: 'Function', range: def.declarationRange });
+}
+
+function callbackInvocations(
+  files: readonly ParsedFile[],
+  bindings: ReadonlyMap<ReferenceSite, SourceBindingResolution>,
+  indexes: ScopeResolutionIndexes,
+  changed: (file: ParsedFile, def: SymbolDefinition) => boolean,
+) {
+  const uses = new Map<ScopeId, CallbackInvocation>();
+  const links: Array<{ file: ParsedFile; site: ReferenceSite; index: number }> = [];
+  const supplied: CallbackSupply[] = [];
+  const indirect: ScopeId[] = [];
+  function collect(file: ParsedFile, site: ReferenceSite, facts: ReturnedCallables) {
+    const binding = bindings.get(site);
+    if (!binding) return;
+    const key = sourceRangeKey(site.atRange);
+    const args = facts.callbackArguments?.[key];
+    const index = facts.callbackInvocations?.[key];
+    if (index === null) {
+      if (binding.status !== 'unresolved') return;
+      const receiver = applicationReceiver(site, indexes);
+      if (!receiver) return;
+      if ((site.arity ?? 0) > 1) indirect.push(receiver);
+      if (args) supplied.push({ file, site, args, receiver: true });
+      return;
+    }
+    if (args) supplied.push({ file, site, args });
+    if (index === undefined) return;
+    if (site.callForm === 'free') links.push({ file, site, index });
+    else if (site.explicitReceiver && binding.status === 'unresolved')
+      uses.set(site.inScope, { site, filePath: file.filePath, index, targets: new Map() });
+  }
+  for (const file of files) {
+    const facts = declarationScope(file.captureSideChannel)?.returnedCallables;
+    if (!facts?.callbackInvocations && !facts?.callbackArguments) continue;
+    for (const site of file.referenceSites) if (site.kind === 'call') collect(file, site, facts);
+  }
+  if (!supplied.length) return;
+  // Additional positional inputs can arrive through an unselected method.
+  for (const scope of indirect) uses.delete(scope);
+  function selected(file: ParsedFile, site: ReferenceSite, direct = false) {
+    const binding = bindings.get(site);
+    if (binding?.status !== 'resolved' || binding.targetDefIds.length !== 1) return;
+    const def = indexes.defs.get(binding.targetDefIds[0]);
+    if (def?.type !== 'Function' || !def.declarationRange) return;
+    const scope = makeScopeId({
+      filePath: def.filePath,
+      kind: 'Function',
+      range: def.declarationRange,
+    });
+    const use = uses.get(scope);
+    if (!use || (direct && use.site.inScope !== scope) || changed(file, def)) return;
+    if (
+      selectedConsumer(file, site, indexes, binding, def) &&
+      selectedInvocation({ def }, site, indexes, file.filePath)
+    )
+      return use;
+  }
+  // One plain forwarding call, independent of project visitation order.
+  for (const { file, site, index } of links) {
+    const use = selected(file, site, true);
+    if (use?.index === 0) uses.set(site.inScope, { ...use, index });
+  }
+  return { selected, supplied };
+}
+
+/** Match the exact formal and key of the function selected by ordinary call resolution. */
+function callbackSources({
+  selected,
+  supplied,
+}: NonNullable<ReturnType<typeof callbackInvocations>>) {
+  const byFile = new Map<
+    string,
+    {
+      file: ParsedFile;
+      needed: Map<string, CallbackField>;
+      dynamic: ReturnType<typeof dynamicScopesAt>;
+    }
+  >();
+  for (const { file, site, args, receiver } of supplied) {
+    const use = selected(file, site);
+    if (!use && !receiver) continue;
+    const entry = byFile.get(file.filePath) ?? {
+      file,
+      needed: new Map(),
+      dynamic: dynamicScopesAt(file),
+    };
+    // A different slot with the same property remains private to this invocation.
+    for (const arg of args) {
+      if (use && arg.name !== use.site.name) continue;
+      entry.needed.set(arg.source, {
+        name: arg.owner ?? '',
+        use: arg.index === use?.index ? use : undefined,
+      });
+    }
+    if (entry.needed.size) byFile.set(file.filePath, entry);
+  }
+  return byFile;
+}
+
+function selectedConsumer(
+  file: ParsedFile,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  binding: SourceBindingResolution,
+  def: SymbolDefinition,
+) {
+  return (
+    binding.basis === 'free-call' ||
+    (binding.basis === 'registry' &&
+      savedDeclaration(site, file, indexes, true)?.def.nodeId === def.nodeId)
+  );
+}
+
+/** Use the same fan-out cap and all-or-none dispatch as other property calls. */
+export const resolveBoundPropertyCalls: NonNullable<ScopeResolver['resolveBoundPropertyCalls']> = (
+  files,
+  indexes,
+  bindings,
+) => {
+  if (!bindings?.size) return;
+  const changed = changedExports(files);
+  const selected = callbackInvocations(files, bindings, indexes, changed);
+  if (!selected) return;
+  const privateRegistrations = new Map<ReferenceSite, { name: string }>();
+  const calls = new Map<ReferenceSite, Map<string, SymbolDefinition>>();
+  const sources = callbackSources(selected);
+  if (!sources.size) return;
+  function add(file: ParsedFile, target: SymbolDefinition, use?: CallbackInvocation) {
+    if (!use || use.targets.size > MAX_PROPERTY_DISPATCH_FANOUT || changed(file, target)) return;
+    if (selectedInvocation({ def: target }, use.site, indexes, use.filePath)) {
+      use.targets.set(target.nodeId, target);
+      calls.set(use.site, use.targets);
+    }
+  }
+  for (const { file, needed } of sources.values()) {
+    for (const def of file.localDefs) {
+      if ((def.type !== 'Function' && def.type !== 'Method') || !def.declarationRange) continue;
+      add(file, def, needed.get(sourceRangeKey(def.declarationRange))?.use);
+    }
+  }
+  function register(
+    filePath: string,
+    site: ReferenceSite,
+    candidates: readonly { def: SymbolDefinition }[],
+  ) {
+    const entry = sources.get(filePath);
+    if (!entry) return;
+    const field = entry.needed.get(sourceRangeKey(site.atRange));
+    if (!field) return;
+    privateRegistrations.set(site, field);
+    const target = candidates.length === 1 ? candidates[0].def : undefined;
+    if (target?.type !== 'Function' || target.isOverloadSignature) return;
+    const { file, dynamic } = entry;
+    if (dynamic && dynamicLookup(dynamic, file, { ...site, callForm: 'free' }, indexes)) return;
+    add(file, target, field.use);
+  }
+  return { calls, privateRegistrations, register };
+};
+
 /** Require a single resolved factory before attributing any call to its result. */
 export const emitReturnedCalls: NonNullable<ScopeResolver['emitPostResolutionEdges']> = (
   graph,
@@ -918,13 +1271,7 @@ export const emitReturnedCalls: NonNullable<ScopeResolver['emitPostResolutionEdg
   { sourceBindings, recordSourceBinding },
 ) => {
   const seen = new Set<string>();
-  let written: ReturnType<typeof reassignedModuleBindings> | undefined;
-  function hasChangedExport(file: ParsedFile, target: SymbolDefinition) {
-    if (target.filePath === file.filePath) return false;
-    written ??= reassignedModuleBindings(files);
-    const names = written.get(target.filePath);
-    return names === 'dynamic' || names?.has(target.qualifiedName);
-  }
+  const hasChangedExport = changedExports(files);
   function emitLocalInvocations(file: ParsedFile) {
     for (const { site, target } of readImmediateMembers(file, indexes)) {
       if (hasChangedExport(file, target)) continue;
@@ -951,15 +1298,17 @@ export const emitReturnedCalls: NonNullable<ScopeResolver['emitPostResolutionEdg
     const file = indexes.scopeTree.getScope(site.inScope)?.filePath;
     if (!file) return;
     const consumer = calls.get(file);
-    if (!consumer?.identityReturns) return;
+    if (!consumer) return;
     const copy = savedDeclaration(site, consumer.file, indexes, true);
     if (!copy?.aliased || copy.annotation) return;
     const wrapper = copy.def;
     if (wrapper.type !== 'Function' || wrapper.filePath !== file || !wrapper.declarationRange)
       return;
-    const slot = consumer.identityReturns.parameters[sourceRangeKey(wrapper.declarationRange)];
+    const slot = consumer.identityReturns?.parameters[sourceRangeKey(wrapper.declarationRange)];
+    const product =
+      slot === undefined ? factoryProduct(wrapper, site, indexes, targets, calls) : undefined;
     if (
-      slot === undefined ||
+      (slot === undefined && !product) ||
       (getLanguageFromFilename(file) === SupportedLanguages.TypeScript &&
         rejectsFunctionCall(wrapper, site, indexes, file))
     )
@@ -974,8 +1323,38 @@ export const emitReturnedCalls: NonNullable<ScopeResolver['emitPostResolutionEdg
     if (!caller || !id) return;
     const key = referenceEdgeKey('CALLS', caller, id, site);
     if (graph.getRelationship('rel:' + key)?.reason !== 'callable-value-flow') return;
-    return forwardedArgumentTarget(site, consumer, slot, indexes);
+    return slot === undefined ? product : forwardedArgumentTarget(site, consumer, slot, indexes);
   }
+
+  function emitResult(site: ReferenceSite, consumer: Consumer, next: SavedCallable | undefined) {
+    let use = consumer.uses[sourceRangeKey(site.atRange)];
+    for (let depth = 0; next && use && depth < MAX_CHAIN_DEPTH; depth++) {
+      if (typeof use === 'string') {
+        consumer.saved ??= new Map();
+        consumer.saved.set(use, next);
+        return;
+      }
+      const { arity, argumentTypes, ...atRange } = use;
+      const call: ReferenceSite = {
+        kind: 'call',
+        callForm: 'free',
+        inScope: site.inScope,
+        callerScope: site.callerScope,
+        name: next.def.qualifiedName ?? site.name,
+        atRange,
+        arity,
+        argumentTypes,
+      };
+      const selected = selectedInvocation(next, call, indexes, consumer.file.filePath);
+      if (!selected) return;
+      if (selected !== next.def)
+        recordSourceBinding?.(call, sourceBindingForDefinition(selected, 'free-call'));
+      tryEmitEdge(graph, indexes, lookup, call, next.def, 'returned-callable', seen);
+      use = consumer.uses[sourceRangeKey(use)];
+      if (use) next = factoryProduct(next.def, call, indexes, targets, calls, next.annotation);
+    }
+  }
+
   for (const [site, binding] of sourceBindings) {
     const target =
       binding.status === 'blocked' && binding.basis === 'lexical-name-claim'
@@ -985,24 +1364,16 @@ export const emitReturnedCalls: NonNullable<ScopeResolver['emitPostResolutionEdg
     const file = indexes.scopeTree.getScope(site.inScope)?.filePath;
     const consumer = file && calls.get(file);
     if (!consumer) continue;
-    const use = consumer.uses[sourceRangeKey(site.atRange)];
-    if (typeof use === 'string') {
-      consumer.saved ??= new Map();
-      consumer.saved.set(use, target);
-    } else if (use) {
-      tryEmitEdge(
-        graph,
-        indexes,
-        lookup,
-        { ...site, atRange: use },
-        target.def,
-        'returned-callable',
-        seen,
-      );
-    }
+    emitResult(site, consumer, target);
   }
 
-  for (const { site, target } of savedInvocations(calls.values(), indexes)) {
-    tryEmitEdge(graph, indexes, lookup, site, target, 'returned-callable', seen);
+  for (const { site, target, consumer } of savedInvocations(calls.values(), indexes)) {
+    tryEmitEdge(graph, indexes, lookup, site, target.def, 'returned-callable', seen);
+    if (consumer.uses[sourceRangeKey(site.atRange)])
+      emitResult(
+        site,
+        consumer,
+        factoryProduct(target.def, site, indexes, targets, calls, target.annotation),
+      );
   }
 };

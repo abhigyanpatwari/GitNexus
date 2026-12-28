@@ -498,6 +498,730 @@ function varLocal(){let n=0;Table[-n].save()}`,
   );
 });
 
+const quotedIndexModels = `class Item {read(){return 1}}
+class Peer {read(){return 'p'}}
+export interface Table { 'group.item': Item; 'Group.item': Peer }
+export type TableAlias = { 'group.item': Peer }
+export interface Indexed<T> { 'group.item': T; 'Group.item': Peer }
+export interface Numeric { '1.5': Item; '-1': Peer; 0: Peer }
+export interface Computed { ['group.item']: Peer; [\`Group.item\`]: Item }
+export type Pair = readonly [Peer, Item];
+export interface Optional { 'group.item'?: Item }
+export interface Raw { 'group.item': unknown }
+export interface Parent { 'group.item': Item }
+export interface Child extends Parent {}`;
+const quotedIndexImports = `import type {Table,TableAlias, Indexed, Numeric, Computed, Pair, Optional, Raw, Child} from './models.js';
+class Item {read(){return false}}
+class Peer {read(){return false}}
+const key='group.item';`;
+
+it('quoted index members preserve the declaration and generic application on replay', async () => {
+  await assertCachedCalls(
+    {
+      'models.ts': quotedIndexModels,
+      'app.ts': `${quotedIndexImports}
+export function direct(x:Table){return x['group.item'].read()}
+export function saved(x:Table){return x[key].read()}
+export function alias(x:TableAlias){return x[key].read()}
+export function actual(x:Indexed<Item>){return x[key].read()}
+export function fixed(x:Indexed<Item>){return x['Group.item'].read()}
+export function fraction(x:Numeric){return x[1.5].read()}
+export function negative(x:Numeric){return x[-1].read()}
+export function numeric(x:Numeric){return x[0].read()}
+export function computed(x:Computed){return x[key].read()}
+export function template(x:Computed){return x[\`Group.item\`].read()}
+export function tuple0(x:Pair){return x[0].read()}
+export function tuple1(x:Pair){return x[1].read()}
+export function opted(x:Optional){return x[key]?.read()}
+export function inherited(x:Child){return x[key].read()}
+export function base(x?:Table){return x?.[key].read()}
+export function checked(x?:Table){if(!x)return;return x[key].read()}
+export function truthy(x?:Table){if(x)return x[key].read()}
+export function nested(x:Table){const z=x;return z[key].read()}`,
+    },
+    [
+      'Function:app.ts:direct -> Method:models.ts:Item.read#0',
+      'Function:app.ts:saved -> Method:models.ts:Item.read#0',
+      'Function:app.ts:alias -> Method:models.ts:Peer.read#0',
+      'Function:app.ts:actual -> Method:app.ts:Item.read#0',
+      'Function:app.ts:fixed -> Method:models.ts:Peer.read#0',
+      'Function:app.ts:fraction -> Method:models.ts:Item.read#0',
+      'Function:app.ts:negative -> Method:models.ts:Peer.read#0',
+      'Function:app.ts:numeric -> Method:models.ts:Peer.read#0',
+      'Function:app.ts:computed -> Method:models.ts:Peer.read#0',
+      'Function:app.ts:template -> Method:models.ts:Item.read#0',
+      'Function:app.ts:tuple0 -> Method:models.ts:Peer.read#0',
+      'Function:app.ts:tuple1 -> Method:models.ts:Item.read#0',
+      'Function:app.ts:opted -> Method:models.ts:Item.read#0',
+      'Function:app.ts:inherited -> Method:models.ts:Item.read#0',
+      'Function:app.ts:base -> Method:models.ts:Item.read#0',
+      'Function:app.ts:checked -> Method:models.ts:Item.read#0',
+      'Function:app.ts:truthy -> Method:models.ts:Item.read#0',
+      'Function:app.ts:nested -> Method:models.ts:Item.read#0',
+    ],
+    (result) => {
+      assert.equal(locatedCalls(result.graph, new Set(['read'])).length, 18);
+      assertCompilerCallSites(result);
+    },
+  );
+});
+
+it('quoted index members reject ambiguous keys, invalid tuples and unguarded receivers', async () => {
+  await assertCachedCalls(
+    {
+      'models.ts': quotedIndexModels,
+      'app.ts': `${quotedIndexImports}
+export function unsafe(x:Optional){return x[key].read()}
+export function unguarded(x?:Table){return x[key].read()}
+export function unknown(x:Raw){return x[key].read()}
+export function wrongTuple(x:Pair){return x[-1].read()}
+export function wrongFloat(x:Pair){return x[1.5].read()}
+export function unknownKey(x:Computed,key:string){return x[key].read()}
+export function wrongKey(x:Computed){return x['group.Item'].read()}
+export function missing(x:Indexed<Item>){return x['absent'].read()}
+export function ambiguous(x:Table,key:'group.item'|'Group.item'){return x[key].read()}
+export function absent(x?:Table){if(!x)return x['group.item'].read()}
+export function changed(x:Table){let slot='group.item';slot='Group.item';return x[slot].read()}
+export function conditional(x:Table,flag:boolean){const slot=flag?'group.item':'Group.item';return x[slot].read()}
+export function denied(x:Optional){return x?.[key].read()}`,
+    },
+    [],
+    ({ graph, repoPath, usedWorkerPool }) => {
+      assert.deepEqual(locatedCalls(graph, new Set(['read'])), []);
+      // An invalid access or a union of two owners can still give the
+      // checker a representative signature. Neither proves one target.
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:5:42 TS2532',
+          'app.ts:6:43 TS18048',
+          'app.ts:7:38 TS2571',
+          'app.ts:8:42 TS2532',
+          'app.ts:8:44 TS2514',
+          'app.ts:9:42 TS2532',
+          'app.ts:9:44 TS2493',
+          'app.ts:10:57 TS7053',
+          'app.ts:11:46 TS2551',
+          'app.ts:12:48 TS7053',
+          'app.ts:14:46 TS18048',
+          'app.ts:15:80 TS7053',
+          'app.ts:17:42 TS2532',
+        ]);
+    },
+  );
+});
+
+const declaredIndexModels = String.raw`class Item {read(){return 1}}
+class Peer {read(){return 'p'}}
+export interface Bare {field: Item; other: Peer}
+export interface Escaped {f\u0069eld: Peer; π:Item}
+export interface Maybe {field?: Item}
+export interface Unknown {field:unknown}
+export interface Generic<T> {field:T; other: Peer}
+export interface Nullable {field:Item | undefined}
+export type Struct = {field:Item}
+export interface Base {field: Item}
+export interface Child extends Base {}
+export type GenericStruct<T> = {field:T; other:Peer};`;
+const declaredIndexImports = `import type {Bare as Remote, Escaped, Maybe, Unknown, Generic, GenericStruct, Nullable, Struct, Child} from './models.js';
+class Item {read(){return false}}
+class Peer {read(){return false}}
+interface Bare {field: Peer}
+const key='field';`;
+
+it('explicit interface property reads preserve lexical owners and generic substitutions on replay', async () => {
+  await assertCachedCalls(
+    {
+      'models.ts': declaredIndexModels,
+      'app.ts': String.raw`${declaredIndexImports}
+export function direct(x:Remote){return x['field'].read()}
+export function saved(x:Remote){return x[key].read()}
+export function escaped(x:Remote){return x['f\u0069eld'].read()}
+export function declared(x:Escaped){return x['field'].read()}
+export function unicode(x:Escaped){return x['π'].read()}
+export function top(x:Bare){return x[key].read()}
+export function scope(){interface Remote {field:Item};function scoped(x:Remote){return x['field'].read()}return scoped}
+export function masked(x:Remote){const key='other';return x[key].read()}
+export function optional(x:Maybe){return x[key]?.read()}
+export function safe(x?:Remote){return x?.[key].read()}
+export function checked(x?:Remote){if(!x)return;return x[key].read()}
+export function generic(x:Generic<Item>){return x[key].read()}
+export function fixed(x:Generic<Item>){return x['other'].read()}
+export function shape(x:Struct){return x[key].read()}
+export function tsAlias(x:import('./models.js').GenericStruct<Item>){return x['other'].read()}
+export function shapeArgument(x:GenericStruct<Item>){return x['field'].read()}
+export function shapeFixed(x:GenericStruct<Item>){return x['other'].read()}
+export function safeUnion(x:Remote|undefined){return x?.[key].read()}
+export function guard(x:Remote|undefined){if(!x)return; return x[key].read()}
+export function constrained<Remote extends Bare>(x:Remote){return x[key].read()}`,
+    },
+    [
+      'Function:app.ts:direct -> Method:models.ts:Item.read#0',
+      'Function:app.ts:saved -> Method:models.ts:Item.read#0',
+      'Function:app.ts:escaped -> Method:models.ts:Item.read#0',
+      'Function:app.ts:declared -> Method:models.ts:Peer.read#0',
+      'Function:app.ts:unicode -> Method:models.ts:Item.read#0',
+      'Function:app.ts:top -> Method:app.ts:Peer.read#0',
+      'Function:app.ts:scope.scoped@11:54 -> Method:app.ts:Item.read#0',
+      'Function:app.ts:masked -> Method:models.ts:Peer.read#0',
+      'Function:app.ts:optional -> Method:models.ts:Item.read#0',
+      'Function:app.ts:safe -> Method:models.ts:Item.read#0',
+      'Function:app.ts:checked -> Method:models.ts:Item.read#0',
+      'Function:app.ts:generic -> Method:app.ts:Item.read#0',
+      'Function:app.ts:fixed -> Method:models.ts:Peer.read#0',
+      'Function:app.ts:shape -> Method:models.ts:Item.read#0',
+      'Function:app.ts:tsAlias -> Method:models.ts:Peer.read#0',
+      'Function:app.ts:shapeArgument -> Method:app.ts:Item.read#0',
+      'Function:app.ts:shapeFixed -> Method:models.ts:Peer.read#0',
+      'Function:app.ts:safeUnion -> Method:models.ts:Item.read#0',
+      'Function:app.ts:guard -> Method:models.ts:Item.read#0',
+      'Function:app.ts:constrained -> Method:app.ts:Peer.read#0',
+    ],
+    (result) => {
+      assert.equal(locatedCalls(result.graph, new Set(['read'])).length, 20);
+      assertCompilerCallSites(result);
+    },
+  );
+});
+
+it('explicit interface property reads reject dynamic keys, missing exports and unsafe receivers', async () => {
+  await assertCachedCalls(
+    {
+      'models.ts': declaredIndexModels,
+      'app.ts': String.raw`${declaredIndexImports}
+export function opaque(x:Unknown){return x[key].read()}
+export function absent(x:Remote){return x['absent'].read()}
+export function missing(x:Generic<Item>){return x['absent'].read()}
+export function denied(x:Maybe){return x[key].read()}
+export function unsafe(x?:Remote){return x[key].read()}
+export function maybe(x?:Remote){if(!x)return x[key].read()}
+export function uncertain(x:Remote|Bare){return x[key].read()}
+export function dynamic(x:Remote,k:string){return x[k].read()}
+export function chosen(x:Remote,flag:boolean){const slot=flag?'field':'other';return x[slot].read()}
+export function shadow(x:Remote, key:'field'|'other'){return x[key].read()}
+export function status(x:Remote|undefined){return x[key].read()}
+export function nullable(x:Nullable){return x[key].read()}
+export function captured(x:Remote){let slot=key;slot='other';return x[slot].read()}
+export function escapedMissing(x:Remote){return x['f\\u0069eld'].read()}
+export function decoy(x:Remote){interface Remote {field:Item};function nested(x:Remote,key:string){return x[key].read()}return nested}
+export function shadowedObject(x:Remote){function inner(x:Unknown){return x[key].read()}return inner}
+export function mistaken(x:Remote){const key='Field';return x[key].read()}
+export function parameter(x:Generic<Item>, k:string){return x[k].read()}
+export function alternatives(x:Generic<Item>, k:'field'|'other'){return x[k].read()}
+export function optional(x?:Generic<Item>){return x['other'].read()}
+export function wrongTyped(x:import('./models.js').GenericStruct<Item>){return x['absent'].read()}
+export function aliasMissing(x:GenericStruct<Item>){return x['missing'].read()}
+export function aliasDynamic(x:GenericStruct<Item>,k:string){return x[k].read()}
+export function aliasUnsafe(x?:GenericStruct<Item>){return x['other'].read()}
+export function aliasUnion(x:GenericStruct<Item>,k:'field'|'other'){return x[k].read()}
+export function unconstrained<Remote>(x:Remote){return x[key].read()}
+export function nested(x:import('./models.js').Ghost){return x[key].read()}
+interface Ghost {field:Peer}
+export function missingFile(x:import('./gone.js').Bare){return x[key].read()}`,
+    },
+    [],
+    ({ graph, repoPath, usedWorkerPool }) => {
+      assert.deepEqual(locatedCalls(graph, new Set(['read'])), []);
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:6:41 TS2571',
+          'app.ts:7:40 TS7053',
+          'app.ts:8:48 TS7053',
+          'app.ts:9:39 TS2532',
+          'app.ts:10:41 TS18048',
+          'app.ts:11:46 TS18048',
+          'app.ts:13:50 TS7053',
+          'app.ts:16:50 TS18048',
+          'app.ts:17:44 TS2532',
+          'app.ts:18:68 TS7053',
+          'app.ts:19:48 TS7053',
+          'app.ts:20:106 TS7053',
+          'app.ts:21:74 TS2571',
+          'app.ts:22:62 TS2551',
+          'app.ts:23:60 TS7053',
+          'app.ts:25:50 TS18048',
+          'app.ts:26:79 TS7053',
+          'app.ts:27:59 TS7053',
+          'app.ts:28:68 TS7053',
+          'app.ts:29:59 TS18048',
+          'app.ts:31:55 TS7053',
+          'app.ts:32:47 TS2694',
+          'app.ts:34:37 TS2307',
+        ]);
+    },
+  );
+});
+
+const mappedIndexModels = `class Item {read(){return 1}}
+class Peer {read(){return 'p'}}
+export interface Row {field:Item; preField:Peer; maybe?:Item}
+export interface Opaque {field:unknown; preField:Peer}
+export interface Collision {field:Item; Field:Peer; preField:Peer; read():number}
+export type Identity<T> = {[K in keyof T]:T[K]};
+export type Optional<T> = {[K in keyof T]?:T[K]};
+export type Added<T> = {[K in keyof T]+?:T[K]};
+export type Required<T> = {[K in keyof T]-?:T[K]};
+export type Prefix<T> = {[K in keyof T as \`pre\${Capitalize<string & K>}\`]:T[K]};
+export type PrefixOpt<T> = {[K in keyof T as \`pre\${Capitalize<string & K>}\`]+?:T[K]};
+export type PrefixReq<T> = {[K in keyof T as \`pre\${Capitalize<string & K>}\`]-?:T[K]};`;
+const mappedIndexImports = `import type {Row,Opaque,Collision,Identity,Optional,Added,Required,Prefix,PrefixOpt,PrefixReq} from './models.js';
+class Item {read(){return false}}
+class Peer {read(){return false}}
+const key='preField';`;
+
+it('mapped index reads select the source key and honor optional modifiers on replay', async () => {
+  await assertCachedCalls(
+    {
+      'models.ts': mappedIndexModels,
+      'app.ts': `${mappedIndexImports}
+export function ordinary(x:Identity<Row>){return x['field'].read()}
+export function direct(x:Prefix<Row>){return x['preField'].read()}
+export function saved(x:Prefix<Row>){return x[key].read()}
+export function remapped(x:Prefix<Row>){return x['prePreField'].read()}
+export function optional(x:Optional<Row>){return x['field']?.read()}
+export function added(x:Added<Row>){return x['field']?.read()}
+export function prefixedOpt(x:PrefixOpt<Row>){return x[key]?.read()}
+export function required(x:Required<Row>){return x['maybe'].read()}
+export function prefixedReq(x:PrefixReq<Row>){return x['preMaybe'].read()}
+export function preserved(x:Prefix<Row>){return x['preMaybe']?.read()}
+export function base(x?:Prefix<Row>){return x?.[key].read()}`,
+    },
+    [
+      'Function:app.ts:ordinary -> Method:models.ts:Item.read#0',
+      'Function:app.ts:direct -> Method:models.ts:Item.read#0',
+      'Function:app.ts:saved -> Method:models.ts:Item.read#0',
+      'Function:app.ts:remapped -> Method:models.ts:Peer.read#0',
+      'Function:app.ts:optional -> Method:models.ts:Item.read#0',
+      'Function:app.ts:added -> Method:models.ts:Item.read#0',
+      'Function:app.ts:prefixedOpt -> Method:models.ts:Item.read#0',
+      'Function:app.ts:required -> Method:models.ts:Item.read#0',
+      'Function:app.ts:prefixedReq -> Method:models.ts:Item.read#0',
+      'Function:app.ts:preserved -> Method:models.ts:Item.read#0',
+      'Function:app.ts:base -> Method:models.ts:Item.read#0',
+    ],
+    (result) => {
+      assert.equal(locatedCalls(result.graph, new Set(['read'])).length, 11);
+      assertCompilerCallSites(result);
+    },
+  );
+});
+
+it('mapped index reads decline collisions, opaque source keys and unguarded slots', async () => {
+  await assertCachedCalls(
+    {
+      'models.ts': mappedIndexModels,
+      'app.ts': `${mappedIndexImports}
+export function absent(x:Prefix<Row>){return x['field'].read()}
+export function opaque(x:Prefix<Opaque>){return x[key].read()}
+export function collision(x:Prefix<Collision>){return x[key].read()}
+export function optional(x:Optional<Row>){return x['field'].read()}
+export function added(x:Added<Row>){return x['field'].read()}
+export function prefixedOpt(x:PrefixOpt<Row>){return x[key].read()}
+export function preserved(x:Prefix<Row>){return x['preMaybe'].read()}
+export function base(x?:Prefix<Row>){return x[key].read()}
+export function dynamic(x:Prefix<Row>,key:string){return x[key].read()}
+export function ambiguous(x:Prefix<Row>,key:'preField'|'prePreField'){return x[key].read()}`,
+    },
+    [],
+    ({ graph, repoPath, usedWorkerPool }) => {
+      assert.deepEqual(locatedCalls(graph, new Set(['read'])), []);
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:5:45 TS7053',
+          'app.ts:6:48 TS2571',
+          'app.ts:8:49 TS2532',
+          'app.ts:9:43 TS2532',
+          'app.ts:10:53 TS2532',
+          'app.ts:11:48 TS2532',
+          'app.ts:12:44 TS18048',
+          'app.ts:13:57 TS7053',
+        ]);
+    },
+  );
+});
+
+const mappedClassModels = `${mappedIndexModels}
+export class Fields {field!:Item; preField!:Peer; maybe?:Item; nil!:Item|null}
+export class Restricted {private hidden!:Item; protected family!:Item; static shared:Item; #secret!:Item; public visible!:Item}
+export class Merged {field!:Item}
+export interface Merged {Field:Peer}
+export class Dual {field!:Item; Field!:Peer}
+export class Ambiguous {field!:Item; constructor(public Field:Peer){}}
+export class Hidden {field!:unknown}
+export class IndexPeer {field!:Item; readonly [key:string]:Item}`;
+const mappedClassImports = `${mappedIndexImports}
+import type {Fields,Restricted,Merged,Dual,Ambiguous,Hidden,IndexPeer} from './models.js';`;
+
+it('mapped class fields select public instance declarations on replay', async () => {
+  await assertCachedCalls(
+    {
+      'models.ts': mappedClassModels,
+      'app.ts': `${mappedClassImports}
+export function readField(x:Prefix<Fields>){return x.preField.read()}
+export function sameSpelling(x:Prefix<Fields>){return x['prePreField'].read()}
+export function literal(x:Prefix<Fields>){return x[key].read()}
+export function identity(x:Identity<Fields>){return x['field'].read()}
+export function removed(x:PrefixReq<Fields>){return x.preMaybe.read()}
+export function added(x:PrefixOpt<Fields>){const v=x.preField;return v?.read()}
+export function present(x:Prefix<Fields>){if(x.preMaybe)return x.preMaybe.read()}
+export function nullable(x:PrefixReq<Fields>){return x['preNil']?.read()}
+export function visible(x:Prefix<Restricted>){return x.preVisible.read()}
+export function base(x?:Prefix<Fields>){return x?.preField.read()}
+export function explicit(x:Prefix<Fields>|null){if(x)return x['preField'].read()}
+export function nullish(x:Prefix<Fields>|undefined){return x?.preField.read()}
+export function savedGuard(x?:Prefix<Fields>){const v=x?.preField;return v?.read()}
+export function indexPeer(x:Identity<IndexPeer>){return x.field.read()}`,
+    },
+    [
+      'Function:app.ts:readField -> Method:models.ts:Item.read#0',
+      'Function:app.ts:sameSpelling -> Method:models.ts:Peer.read#0',
+      'Function:app.ts:literal -> Method:models.ts:Item.read#0',
+      'Function:app.ts:identity -> Method:models.ts:Item.read#0',
+      'Function:app.ts:removed -> Method:models.ts:Item.read#0',
+      'Function:app.ts:added -> Method:models.ts:Item.read#0',
+      'Function:app.ts:present -> Method:models.ts:Item.read#0',
+      'Function:app.ts:nullable -> Method:models.ts:Item.read#0',
+      'Function:app.ts:visible -> Method:models.ts:Item.read#0',
+      'Function:app.ts:base -> Method:models.ts:Item.read#0',
+      'Function:app.ts:explicit -> Method:models.ts:Item.read#0',
+      'Function:app.ts:nullish -> Method:models.ts:Item.read#0',
+      'Function:app.ts:savedGuard -> Method:models.ts:Item.read#0',
+      'Function:app.ts:indexPeer -> Method:models.ts:Item.read#0',
+    ],
+    (result) => {
+      assert.equal(locatedCalls(result.graph, new Set(['read'])).length, 14);
+      assertCompilerCallSites(result);
+    },
+  );
+});
+
+it('mapped class fields reject inaccessible, ambiguous and unguarded reads', async () => {
+  await assertCachedCalls(
+    {
+      'models.ts': mappedClassModels,
+      'app.ts': `${mappedClassImports}
+export function absent(x:Prefix<Fields>){return x.preMaybe.read()}
+export function partial(x:PrefixReq<Fields>){return x.preNil.read()}
+export function deleted(x:Prefix<Fields>){if(x.preMaybe){delete x.preMaybe;return x.preMaybe.read()}}
+export function opaque(x:Prefix<Hidden>){return x[key].read()}
+export function dynamic(x:Prefix<Fields>,key:string){return x[key].read()}
+export function privateKey(x:Identity<Restricted>){return x.hidden.read()}
+export function privateField(x:Prefix<Restricted>){return x['preHidden'].read()}
+export function family(x:Prefix<Restricted>){return x.preFamily.read()}
+export function shared(x:Prefix<Restricted>){return x.preShared.read()}
+export function secret(x:Prefix<Restricted>){return x['pre#secret'].read()}
+export function merged(x:Prefix<Merged>){return x[key].read()}
+export function collision(x:Prefix<Dual>){return x.preField.read()}
+export function constructorField(x:Prefix<Ambiguous>){return x.preField.read()}
+export function missingBase(x?:Prefix<Fields>){return x.preField.read()}
+export function wrongGuard(x?:Prefix<Fields>){return x.preMaybe?.read()}
+export function wrongOrder(x?:Prefix<Fields>){const v=x?.preField;return v.read()}
+export function noRoot(x:Prefix<Fields>|null){return x.preField.read()}`,
+    },
+    [],
+    ({ graph, repoPath, usedWorkerPool }) => {
+      assert.deepEqual(locatedCalls(graph, new Set(['read'])), []);
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:6:48 TS18048',
+          'app.ts:7:52 TS18047',
+          'app.ts:8:82 TS18048',
+          'app.ts:9:48 TS2571',
+          'app.ts:10:60 TS7053',
+          'app.ts:11:60 TS2339',
+          'app.ts:12:58 TS7053',
+          'app.ts:13:54 TS2339',
+          'app.ts:14:54 TS2339',
+          'app.ts:15:52 TS7053',
+          'app.ts:19:54 TS18048',
+          'app.ts:20:53 TS18048',
+          'app.ts:21:73 TS18048',
+          'app.ts:22:53 TS18047',
+        ]);
+    },
+  );
+});
+
+const guardedFieldModels = `export class Base {read(){return 1}}
+export class Child extends Base {override read(){return 2}}
+export class Peer extends Base {override read(){return 3}}
+export class Leaf extends Base {}
+export interface Row {field?:Base; value:Base; optional?:Base|null}
+export type Pair = {field?:Base; value:Base}
+export class Store {field?:Base;value!:Base}`;
+
+it('instance checks on fields select their exact declaration at the guarded use', async () => {
+  await assertCachedCalls(
+    {
+      'models.ts': guardedFieldModels,
+      'app.ts': `import {Base, Child as Narrow, Peer, Leaf, Row, Pair, Store} from './models.js'
+import * as lib from './models.js'
+class Child extends Base {override read(){return 4}}
+export function direct(x:Row){if(x.field instanceof Narrow)return x.field.read()}
+export function required(x:Row){if(x.value instanceof Narrow)return x.value.read()}
+export function parent(x:Row){if(x.value instanceof Leaf)return x.value.read()}
+export function local(x:Row){if(x.field instanceof Child)return x.field.read()}
+export function early(x:Row){if(!(x.field instanceof Narrow))return;return x.field.read()}
+export function qualified(x:Row){if(x.field instanceof lib.Child)return x.field.read()}
+export function typed(x:Pair){if(x.field instanceof Narrow)return x.field.read()}
+export function stored(x:Store){if(x.field instanceof Narrow)return x.field.read()}
+export function nullable(x:Row){if(x.optional instanceof Narrow)return x.optional.read()}
+export function quoted(x:Row){if(x.field instanceof Narrow)return x['field'].read()}
+export function dotted(x:Row){if(x['field'] instanceof Narrow)return x.field.read()}
+export function parameter(x:Row,Narrow:typeof Peer){if(x.value instanceof Narrow)return x.value.read()}
+export function key(x:Row){if(x.field instanceof Narrow)return x.field['read']()}
+export function double(x:Row){if(x['field'] instanceof Narrow)return x['field']['read']()}
+export function typedKey(x:Pair){if(x.field instanceof Narrow)return x.field['read']()}
+export function wrapped(x:Row){if(x.field instanceof Narrow)return (x.field.read)()}
+export function callee(x:Row){if(x.field instanceof Narrow)return x.field.read!()}
+export function cast(x:Row){if(x.field instanceof Narrow)return (x.field as Base).read()}
+export function copied(x:Row){const C=Narrow;if(x.field instanceof C)return x.field.read()}
+export function sibling(x:Row){if(x.field instanceof Narrow)return x.value.read()}
+export function other(x:Row,y:Row){if(y.value instanceof Narrow)return x.value.read()}
+export function negative(x:Row){if(!(x.field instanceof Narrow))return x.field?.read()}
+export function written(x:Row,b:Base){if(x.field instanceof Narrow){x.field=b;return x.field.read()}}`,
+    },
+    [
+      'Function:app.ts:direct -> Method:models.ts:Child.read#0',
+      'Function:app.ts:required -> Method:models.ts:Child.read#0',
+      'Function:app.ts:parent -> Method:models.ts:Base.read#0',
+      'Function:app.ts:local -> Method:app.ts:Child.read#0',
+      'Function:app.ts:early -> Method:models.ts:Child.read#0',
+      'Function:app.ts:qualified -> Method:models.ts:Child.read#0',
+      'Function:app.ts:typed -> Method:models.ts:Child.read#0',
+      'Function:app.ts:stored -> Method:models.ts:Child.read#0',
+      'Function:app.ts:nullable -> Method:models.ts:Child.read#0',
+      'Function:app.ts:quoted -> Method:models.ts:Child.read#0',
+      'Function:app.ts:dotted -> Method:models.ts:Child.read#0',
+      'Function:app.ts:parameter -> Method:models.ts:Peer.read#0',
+      'Function:app.ts:key -> Method:models.ts:Child.read#0',
+      'Function:app.ts:double -> Method:models.ts:Child.read#0',
+      'Function:app.ts:typedKey -> Method:models.ts:Child.read#0',
+      'Function:app.ts:wrapped -> Method:models.ts:Child.read#0',
+      'Function:app.ts:callee -> Method:models.ts:Child.read#0',
+      'Function:app.ts:cast -> Method:models.ts:Base.read#0',
+      'Function:app.ts:copied -> Method:models.ts:Child.read#0',
+      'Function:app.ts:sibling -> Method:models.ts:Base.read#0',
+      'Function:app.ts:other -> Method:models.ts:Base.read#0',
+      'Function:app.ts:negative -> Method:models.ts:Base.read#0',
+      'Function:app.ts:written -> Method:models.ts:Base.read#0',
+    ],
+    (result) => {
+      assert.equal(locatedCalls(result.graph, new Set(['read'])).length, 23);
+      assertCompilerCallSites(result);
+    },
+  );
+});
+
+it('preserves field checks across conjunctions and repeated calls until a write', async () => {
+  await assertCachedCalls(
+    {
+      'models.ts': guardedFieldModels,
+      'app.ts': `import {Base, Child as Narrow, Peer, Row, Store} from './models.js'
+class Child extends Base {override read(){return 4}}
+export function twice(x:Row){if(x.field instanceof Narrow){x.field.read();return x.field.read()}}
+export function pair(x:Row){if(x.field instanceof Narrow&&x.value instanceof Peer)return x.field.read()}
+export function tail(x:Store){if(x.value instanceof Peer&&x.field instanceof Narrow)return x.field.read()}
+export function early(x:Row){if(!(x.field instanceof Narrow))return;x.field.read();return x.field.read()}
+export function local(x:Row){if(x.field instanceof Narrow){const Narrow=Child;return x.field.read()}}
+export function other(x:Row,y:Row,b:Base){if(x.field instanceof Narrow){y.field=b;return x.field.read()}}
+export function reset(x:Row,b:Base){if(x.field instanceof Narrow){x.field.read();x.field=b;return x.field.read()}}
+export function replacement(x:Row,y:Row){if(x.field instanceof Narrow){x=y;return x.field?.read()}}
+export function conditional(x:Row,b:Base,c:boolean){if(x.field instanceof Narrow){if(c)x.field=b;return x.field.read()}}
+export function alternative(x:Row){if(x.field instanceof Narrow||x.value instanceof Peer)return x.field?.read()}`,
+    },
+    [
+      'Function:app.ts:twice -> Method:models.ts:Child.read#0',
+      'Function:app.ts:twice -> Method:models.ts:Child.read#0',
+      'Function:app.ts:pair -> Method:models.ts:Child.read#0',
+      'Function:app.ts:tail -> Method:models.ts:Child.read#0',
+      'Function:app.ts:early -> Method:models.ts:Child.read#0',
+      'Function:app.ts:early -> Method:models.ts:Child.read#0',
+      'Function:app.ts:local -> Method:models.ts:Child.read#0',
+      'Function:app.ts:other -> Method:models.ts:Child.read#0',
+      'Function:app.ts:reset -> Method:models.ts:Child.read#0',
+      'Function:app.ts:reset -> Method:models.ts:Base.read#0',
+      'Function:app.ts:replacement -> Method:models.ts:Base.read#0',
+      'Function:app.ts:conditional -> Method:models.ts:Base.read#0',
+      'Function:app.ts:alternative -> Method:models.ts:Base.read#0',
+    ],
+    (result) => {
+      assert.equal(locatedCalls(result.graph, new Set(['read'])).length, 13);
+      assertCompilerCallSites(result);
+    },
+  );
+});
+
+it('preserves a selected field when the writing branch cannot reach the call', async () => {
+  await assertCachedCalls(
+    {
+      'models.ts': guardedFieldModels,
+      'app.ts': `import {Base,Child as Narrow,Row} from './models.js'
+export function before(x:Row,b:Base,c:boolean){if(x.field instanceof Narrow){if(c){x.field.read();x.field=b;return x.field.read()}return x.field.read()}}
+export function otherwise(x:Row,b:Base,c:boolean){if(x.field instanceof Narrow){if(c){x.field=b;return} else return x.field.read()}}
+export function discard(x:Row,b:Base,c:boolean){if(x.field instanceof Narrow){if(c){x.field=b;throw b}return x.field.read()}}
+export function backward(x:Row,b:Base,c:boolean){if(x.field instanceof Narrow){if(c)return x.field.read();else x.field=b;return x.field.read()}}
+export function deleted(x:Row,c:boolean){if(x.field instanceof Narrow){if(c){delete x.field;return}return x.field.read()}}
+export function earlier(x:Row,b:Base,c:boolean){if(!(x.field instanceof Narrow))return;if(c){x.field=b;return}return x.field.read()}
+export function receiver(x:Row,y:Row,c:boolean){if(x.field instanceof Narrow){if(c){x=y;return}return x.field.read()}}
+export function rebind(x:Row,y:Row,b:Base,c:boolean){if(x.field instanceof Narrow){if(c){x.field=b;return}x=y;return x.field?.read()}}
+export function shadow(x:Row,y:Row,b:Base,c:boolean){if(x.field instanceof Narrow){if(c){const x=y;x.field=b;return}return x.field.read()}}
+export function joined(x:Row,b:Base,c:boolean){if(x.field instanceof Narrow){if(c){x.field=b;}return x.field.read()}}
+export function multiple(x:Row,b:Base,c:boolean){if(x.field instanceof Narrow){if(c){delete x.field;return}if(!c)x.field=b;return x.field.read()}}
+export function both(x:Row,y:Row,b:Base,c:boolean){if(x.field instanceof Narrow){if(c){x.field=b;x=y;return}return x.field.read()}}
+export function local(x:Row,y:Row,b:Base,c:boolean){if(x.field instanceof Narrow){if(c){x.field=b;x.field=y.value;return}return x.field.read()}}
+export function later(x:Row,b:Base,c:boolean){if(x.field instanceof Narrow){if(c){x.field=b;return}x.field.read();x.field=b;return x.field.read()}}
+export function bare(x:Row,b:Base,c:boolean){if(x.field instanceof Narrow)if(c)x.field=b;else return x.field.read()}
+export function outside(x:Row,y:Row,b:Base,c:boolean){if(x.field instanceof Narrow){if(c){x.field=b;return}return x.field.read()}x=y}
+export function preAssignment(x:Row,c:boolean,y:Row,b:Base){if(x.field instanceof Narrow&&(x.field=b,true)){x.field.read();if(c){x.field=b;return}return x.field.read()}}
+export function prior(x:Row,c:boolean,y:Row,b:Base){if(!(x.field instanceof Narrow)||(x.field=b,false))return;x.field.read();if(c){x.field=b;return}return x.field.read()}
+export function root(x:Row,c:boolean,y:Row,b:Base){if(!(x.field instanceof Narrow)||(x=y,false))return;x.field?.read();if(c){x.field=b;return}return x.field?.read()}
+export function beforeOther(x:Row,c:boolean,y:Row,b:Base){if(x.field instanceof Narrow){if(c){x.field=b;return}else{x.field.read();x.field=b;return x.field.read()}}}`,
+    },
+    [
+      'Function:app.ts:before -> Method:models.ts:Child.read#0',
+      'Function:app.ts:before -> Method:models.ts:Base.read#0',
+      'Function:app.ts:before -> Method:models.ts:Child.read#0',
+      'Function:app.ts:otherwise -> Method:models.ts:Child.read#0',
+      'Function:app.ts:discard -> Method:models.ts:Child.read#0',
+      'Function:app.ts:backward -> Method:models.ts:Child.read#0',
+      'Function:app.ts:backward -> Method:models.ts:Base.read#0',
+      'Function:app.ts:deleted -> Method:models.ts:Child.read#0',
+      'Function:app.ts:earlier -> Method:models.ts:Child.read#0',
+      'Function:app.ts:receiver -> Method:models.ts:Child.read#0',
+      'Function:app.ts:rebind -> Method:models.ts:Base.read#0',
+      'Function:app.ts:shadow -> Method:models.ts:Child.read#0',
+      'Function:app.ts:joined -> Method:models.ts:Base.read#0',
+      'Function:app.ts:multiple -> Method:models.ts:Base.read#0',
+      'Function:app.ts:both -> Method:models.ts:Child.read#0',
+      'Function:app.ts:local -> Method:models.ts:Child.read#0',
+      'Function:app.ts:later -> Method:models.ts:Child.read#0',
+      'Function:app.ts:later -> Method:models.ts:Base.read#0',
+      'Function:app.ts:bare -> Method:models.ts:Child.read#0',
+      'Function:app.ts:outside -> Method:models.ts:Child.read#0',
+      'Function:app.ts:preAssignment -> Method:models.ts:Base.read#0',
+      'Function:app.ts:preAssignment -> Method:models.ts:Base.read#0',
+      'Function:app.ts:prior -> Method:models.ts:Base.read#0',
+      'Function:app.ts:prior -> Method:models.ts:Base.read#0',
+      'Function:app.ts:root -> Method:models.ts:Base.read#0',
+      'Function:app.ts:root -> Method:models.ts:Base.read#0',
+      'Function:app.ts:beforeOther -> Method:models.ts:Child.read#0',
+      'Function:app.ts:beforeOther -> Method:models.ts:Base.read#0',
+    ],
+    (result) => {
+      assert.equal(locatedCalls(result.graph, new Set(['read'])).length, 28);
+      assertCompilerCallSites(result);
+    },
+  );
+});
+
+it('checks synchronous inline writes in the caller and keeps deferred guards', async () => {
+  await assertCachedCalls(
+    {
+      'models.ts': guardedFieldModels,
+      'app.ts': `import {Base,Child as Narrow,Row} from './models.js'
+export function direct(x:Row,b:Base){if(x.field instanceof Narrow){x.field.read();(()=>{x.field=b})();return x.field.read()}}
+export function ordinary(x:Row,b:Base){if(x.field instanceof Narrow){(function(){x.field=b})();return x.field.read()}}
+export function concise(x:Row,b:Base){if(x.field instanceof Narrow){(()=>x.field=b)();return x.field.read()}}
+export function nested(x:Row,b:Base){if(x.field instanceof Narrow){(()=>{(()=>{x.field=b})()})();return x.field.read()}}
+export function delayed(x:Row,b:Base){if(x.field instanceof Narrow){const later=()=>{x.field=b};return x.field.read()}}
+export function asyncCall(x:Row,b:Base){if(x.field instanceof Narrow){(async()=>{x.field=b})();return x.field.read()}}
+export function lazy(x:Row,b:Base){if(x.field instanceof Narrow){(function*(){x.field=b})();return x.field.read()}}
+export function shadow(x:Row,b:Base,y:Row){if(x.field instanceof Narrow){(()=>{const x=y;x.field=b})();return x.field.read()}}
+export function readOther(x:Row,b:Base,y:Row){if(x.field instanceof Narrow){(()=>{y.field=b})();return x.field.read()}}
+export function exits(x:Row,b:Base,c:boolean){if(x.field instanceof Narrow){if(c){(()=>{x.field=b})();return}return x.field.read()}}
+export function inactive(x:Row,b:Base){if(x.field instanceof Narrow){(()=>{if(false)x.field=b})();return x.field.read()}}
+export function early(x:Row,b:Base){if(x.field instanceof Narrow){(()=>{return;x.field=b})();return x.field.read()}}
+export function skipped(x:Row,b:Base){if(x.field instanceof Narrow){if(false)(()=>{x.field=b})();return x.field.read()}}
+export function maybe(x:Row,c:boolean){if(x.field instanceof Narrow){(()=>{if(c)x.field=undefined})();return x.field?.read()}}
+export function cleared(x:Row){if(x.field instanceof Narrow){(()=>{x.field=undefined})();return x.field?.read()}}
+export function gone(x:Row){if(x.field instanceof Narrow){(()=>{delete x.field})();return x.field?.read()}}
+export function outer(x:Row,b:Base){if(x.field instanceof Narrow){((()=>{x.field=b})());return x.field?.read()}}
+export function left(x:Row,b:Base){if(x.field instanceof Narrow){(()=>{(x.field)=b})();return x.field?.read()}}
+export function wrapped(x:Row){if(x.field instanceof Narrow){((()=>{x.field=undefined})());return x.field?.read()}}`,
+    },
+    [
+      'Function:app.ts:direct -> Method:models.ts:Child.read#0',
+      'Function:app.ts:direct -> Method:models.ts:Base.read#0',
+      'Function:app.ts:ordinary -> Method:models.ts:Base.read#0',
+      'Function:app.ts:concise -> Method:models.ts:Base.read#0',
+      'Function:app.ts:nested -> Method:models.ts:Base.read#0',
+      'Function:app.ts:delayed -> Method:models.ts:Child.read#0',
+      'Function:app.ts:asyncCall -> Method:models.ts:Child.read#0',
+      'Function:app.ts:lazy -> Method:models.ts:Child.read#0',
+      'Function:app.ts:shadow -> Method:models.ts:Child.read#0',
+      'Function:app.ts:readOther -> Method:models.ts:Child.read#0',
+      'Function:app.ts:exits -> Method:models.ts:Child.read#0',
+      'Function:app.ts:direct -> Function:app.ts:direct.fn@1:83',
+      'Function:app.ts:ordinary -> Function:app.ts:ordinary.fn@2:70',
+      'Function:app.ts:concise -> Function:app.ts:concise.fn@3:69',
+      'Function:app.ts:nested -> Function:app.ts:nested.fn@4:68',
+      'Function:app.ts:nested.fn@4:68 -> Function:app.ts:nested.fn@4:68.fn@4:74',
+      'Function:app.ts:asyncCall -> Function:app.ts:asyncCall.fn@6:71',
+      'Function:app.ts:lazy -> Function:app.ts:lazy.fn@7:66',
+      'Function:app.ts:shadow -> Function:app.ts:shadow.fn@8:74',
+      'Function:app.ts:readOther -> Function:app.ts:readOther.fn@9:77',
+      'Function:app.ts:exits -> Function:app.ts:exits.fn@10:83',
+      'Function:app.ts:inactive -> Method:models.ts:Child.read#0',
+      'Function:app.ts:early -> Method:models.ts:Child.read#0',
+      'Function:app.ts:skipped -> Method:models.ts:Child.read#0',
+      'Function:app.ts:maybe -> Method:models.ts:Child.read#0',
+      'Function:app.ts:inactive -> Function:app.ts:inactive.fn@11:70',
+      'Function:app.ts:early -> Function:app.ts:early.fn@12:67',
+      'Function:app.ts:skipped -> Function:app.ts:skipped.fn@13:78',
+      'Function:app.ts:maybe -> Function:app.ts:maybe.fn@14:70',
+      'Function:app.ts:cleared -> Function:app.ts:cleared.fn@15:62',
+      'Function:app.ts:gone -> Function:app.ts:gone.fn@16:59',
+      'Function:app.ts:outer -> Function:app.ts:outer.fn@17:68',
+      'Function:app.ts:left -> Function:app.ts:left.fn@18:66',
+      'Function:app.ts:wrapped -> Function:app.ts:wrapped.fn@19:63',
+      'Function:app.ts:outer -> Method:models.ts:Base.read#0',
+      'Function:app.ts:left -> Method:models.ts:Base.read#0',
+    ],
+    (result) => {
+      assert.equal(locatedCalls(result.graph).length, 36);
+      assertCompilerCallSites(result, [
+        'app.ts:16:105 TS2339',
+        'app.ts:17:99 TS2339',
+        'app.ts:20:107 TS2339',
+      ]);
+    },
+  );
+});
+
+it('instance checks on fields reject custom tests and inherited predicates', async () => {
+  await assertCachedCalls(
+    {
+      'models.ts': guardedFieldModels,
+      'app.ts': `import {Base,Row,Pair,Store} from './models.js'
+class Opaque extends Base {override read(){return 4};static [Symbol.hasInstance](x:unknown):x is never{return false}}
+class Sub extends Opaque {override read(){return 5}}
+const key:typeof Symbol.hasInstance = Symbol.hasInstance
+class Indirect extends Base {override read(){return 6}; static [key](x:unknown):x is never{return false}}
+export function direct(x:Row){if(x.field instanceof Opaque)return x.field.read()}
+export function required(x:Row){if(x.value instanceof Opaque)return x.value.read()}
+export function inherited(x:Row){if(x.field instanceof Sub)return x.field.read()}
+export function computed(x:Row){if(x.field instanceof Indirect)return x.field.read()}
+export function bracket(x:Row){if(x['field'] instanceof Opaque)return x['field'].read()}
+export function typed(x:Pair){if(x.field instanceof Opaque)return x.field.read()}
+export function stored(x:Store){if(x.field instanceof Opaque)return x.field.read()}`,
+    },
+    [],
+    ({ graph, repoPath, usedWorkerPool }) => {
+      assert.deepEqual(locatedCalls(graph, new Set(['read'])), []);
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:6:74 TS2339',
+          'app.ts:7:76 TS2339',
+          'app.ts:8:74 TS2339',
+          'app.ts:9:78 TS2339',
+          'app.ts:10:81 TS2339',
+          'app.ts:11:74 TS2339',
+          'app.ts:12:76 TS2339',
+        ]);
+    },
+  );
+});
+
 it('selects a static string index for widened keys and exact properties for literals', async () => {
   await assertCachedCalls(
     {
@@ -1523,6 +2247,433 @@ export function hidden(t: Outer) { t['key']['opaque'][0].run() }`,
         'app.ts:8:37 TS2532',
         'app.ts:8:46 TS2493',
       ]),
+  );
+});
+
+it('resolves nested static and inherited array slots at the selected declaration', async () => {
+  const types = `class Item { run() {} }
+class Other { run() {} }
+export class Store { static [k: number]: ([Item, Other]) }
+export class List { static [k: number]: Item[] }
+export class Named { static items: (Item[]); static readonly 0: [Other] }
+export class Child extends Named {}
+export class Rows extends Array<(Item[])> {}
+export class Pairs extends Array<readonly [Other, Item]> {}
+export class Generic<T> extends Array<[T, Item]> {}`;
+  const header = `import { Store, List, Named, Child } from './types.js';
+import type { Rows, Pairs, Generic } from './types.js';
+class Item { run() {} }
+class Other { run() {} }`;
+  await assertCachedCalls(
+    {
+      'types.ts': types,
+      'app.ts':
+        header +
+        `
+export function stat() { Store[2][0].run() }
+export function number(i: number) { List[i][0].run() }
+export function named() { Named['items'][1].run() }
+export function inherited() { Child[0][0].run() }
+export function array(t: Rows) { t[0][0].run() }
+export function tuple(t: Pairs) { t[0][0].run() }
+export function formal(t: Generic<Other>) { t[0][0].run() }
+export function fixed(t: Generic<Other>) { t[0][1].run() }`,
+    },
+    [
+      'Function:app.ts:formal -> Method:app.ts:Other.run#0',
+      ...['stat', 'number', 'named', 'array', 'fixed'].map(
+        (name) => 'Function:app.ts:' + name + ' -> Method:types.ts:Item.run#0',
+      ),
+      ...['inherited', 'tuple'].map(
+        (name) => 'Function:app.ts:' + name + ' -> Method:types.ts:Other.run#0',
+      ),
+    ],
+    assertCompilerCallSites,
+  );
+  // A derived constructor inherits a specific property but has no inherited
+  // wildcard on the static side. An opaque declaration also hides a base key.
+  await assertCachedCalls(
+    {
+      'types.ts': types,
+      'app.ts':
+        header +
+        `
+class Derived extends Store {}
+class Hidden extends Store { static 0: any }
+export function inheritedWildcard() { Derived[2][0].run() }
+export function outside() { Store[0][2].run() }
+export function wrongKey() { Named[1][0].run() }
+export function outsidePair(t: Pairs) { t[0][2].run() }
+export function hidden() { Hidden[0][0].run() }
+export function shadow(Store: any) { Store[0][0].run() }`,
+    },
+    [],
+    (result) =>
+      assertCompilerCallSites(result, [
+        'app.ts:7:38 TS7053',
+        'app.ts:8:28 TS2532',
+        'app.ts:8:37 TS2493',
+        'app.ts:9:29 TS7053',
+        'app.ts:10:40 TS2532',
+        'app.ts:10:45 TS2493',
+      ]),
+  );
+});
+
+it('selects mapped slots only for declared literal keys and keeps private result owners', async () => {
+  const types = `class Item { run() {} }
+class Other { run() {} }
+export type Slots<K extends string> = { [P in K]: (Item[]) };
+export type Pair<K extends string> = { readonly [P in K]: [Other, Item] };
+export type Column<K extends number> = { [P in K]: [Item] };
+export type Direct<K extends string> = { [P in K]: Item };
+export type Value<K extends string, T> = { [P in K]: [T, Other] };`;
+  const header = `import type { Slots, Pair, Column, Direct, Value } from './types.js';
+class Item { run() {} }
+class Other { run() {} }`;
+  await assertCachedCalls(
+    {
+      'types.ts': types,
+      'app.ts':
+        header +
+        `
+export function text(t: Slots<'abc'>) { t['abc'][0].run() }
+export function tuple(t: Pair<'abc'>) { t['abc'][0].run() }
+export function number(t: Column<0>) { t[0][0].run() }
+export function second(t: Slots<'abc' | 'def'>) { t['def'][0].run() }
+export function hashed(t: Pair<'a|b' | 'c'>) { t['a|b'][1].run() }
+export function direct(t: Direct<'key'>) { t['key'].run() }
+export function value(t: Value<'key', Item>) { t['key'][0].run() }
+export function privateSlot(t: Value<'key', Item>) { t['key'][1].run() }
+export function broad(t: Slots<string>) { t['key'][0].run() }
+export function negative(t: Column<-1>) { t[-1][0].run() }
+export function fraction(t: Column<0|2.2>) { t[2.2][0].run() }
+class Box<T> { run() {} }
+namespace NS { export class P { run() {} } }
+type Mixed<K extends string> = { [P in K]: [Item, P] };
+type Generic<K extends string> = { [P in K]: Box<P> };
+type Qualified<K extends string> = { [P in K]: NS.P };
+export function first(t: Mixed<string>) { t['abc'][0].run() }
+export function boxed(t: Generic<'abc'>) { t['abc'].run() }
+export function qualified(t: Qualified<string>) { t['abc'].run() }`,
+    },
+    [
+      'Function:app.ts:first -> Method:app.ts:Item.run#0',
+      'Function:app.ts:boxed -> Method:app.ts:Box.run#0',
+      'Function:app.ts:qualified -> Method:app.ts:NS.P.run#0',
+      'Function:app.ts:value -> Method:app.ts:Item.run#0',
+      ...['text', 'number', 'second', 'hashed', 'direct', 'broad', 'negative', 'fraction'].map(
+        (name) => 'Function:app.ts:' + name + ' -> Method:types.ts:Item.run#0',
+      ),
+      ...['tuple', 'privateSlot'].map(
+        (name) => 'Function:app.ts:' + name + ' -> Method:types.ts:Other.run#0',
+      ),
+    ],
+    assertCompilerCallSites,
+  );
+  await assertCachedCalls(
+    {
+      'types.ts': types,
+      'app.ts':
+        header +
+        `
+export function wrong(t: Slots<'abc'>) { t['def'][0].run() }
+export function absent(t: Slots<'a' | 'b'>) { t['c'][0].run() }
+export function fake(t: Slots<'a' | 'b'>) { t["a' | 'b"][0].run() }
+export function outside(t: Pair<'abc'>) { t['abc'][2].run() }
+export function numeric(t: Column<0>) { t[1][0].run() }
+export function wrongDirect(t: Direct<'x'>) { t['y'].run() }
+export function other(t: Column<1>) { t[-1][0].run() }
+class P { run() {} }
+type Keys<K extends string> = { [P in K]: P };
+type Parts<K extends string> = { [P in K]: [Other, P] };
+export function key(t: Keys<string>) { t['abc'].run() }
+export function part(t: Parts<'abc'>) { t['abc'][1].run() }`,
+    },
+    [],
+    (result) =>
+      assertCompilerCallSites(result, [
+        'app.ts:4:41 TS7053',
+        'app.ts:5:46 TS7053',
+        'app.ts:6:44 TS7053',
+        'app.ts:7:42 TS2532',
+        'app.ts:7:51 TS2493',
+        'app.ts:8:40 TS7053',
+        'app.ts:9:46 TS7053',
+        'app.ts:10:38 TS7053',
+        'app.ts:14:48 TS2339',
+        'app.ts:15:52 TS2339',
+      ]),
+  );
+});
+
+it('checks the actual remapped key and guards optional mapped values at their own access', async () => {
+  const types = `class Item { run() {} }
+class Other { run() {} }
+export type Rename<K extends string> = { [P in K as 'alias']: [Item, Other] };
+export type Guard<K extends string> = { [P in K]?: [Item] };
+export type Reindex<K extends string, T> = { [P in K as 0]+?: [Other, T, P] };
+export type Identity<K extends number> = { [P in K as P]-?: [Item] };
+export type Direct<K extends string> = { [P in K as 'direct']?: Item };
+export type Maybe<K extends number> = { [P in K]+?: [Item] };
+export type Drop<K extends string> = { [P in K as never]: [Item] };
+export interface Model { a?: string; b: string }
+type Keys<T> = keyof T;
+export type Copy<T, K extends keyof T> = { [P in K as 'alias']: [Item] };
+export type Indirect<T, K extends Keys<T>> = { [P in K as 0]: Item };
+export type Required<T, K extends keyof T> = { [P in K as 'alias']-?: [Item] };
+export type Concrete<K extends keyof Model> = { [P in K as 'alias']: [Item] };`;
+  const header = `import type { Rename, Guard, Reindex, Identity, Direct, Maybe, Drop, Model, Copy, Indirect, Required, Concrete } from './types.js';
+class Item { run() {} }
+class Other { run() {} }
+class P { run() {} }`;
+  await assertCachedCalls(
+    {
+      'types.ts': types,
+      'app.ts':
+        header +
+        `
+export function alias(t: Rename<'x'>) { t['alias'][0].run() }
+export function merged(t: Rename<'x' | 'y'>) { t['alias'][1].run() }
+export function broad(t: Rename<string>) { t['alias'][0].run() }
+export function guarded(t: Guard<'x'>) { t['x']?.[0].run() }
+export function numeric(t: Reindex<'x', Item>) { t[0]?.[0].run() }
+export function caller(t: Reindex<'x', Item>) { t[0]?.[1].run() }
+export function same(t: Identity<1>) { t[1][0].run() }
+export function direct(t: Direct<'x'>) { t['direct']?.run() }
+export function empty(t: Rename<never>) { t['alias'][0].run() }
+export function generic<K extends string>(t: Rename<K>) { t['alias'][0].run() }
+export function indexed(t: Maybe<1>) { t[1]?.[0].run() }
+export function copy(t: Copy<Model, 'a'>) { t['alias']?.[0].run() }
+export function indirect(t: Indirect<Model, 'a'>) { t[0]?.run() }
+export function required(t: Required<Model, 'a'>) { t['alias'][0].run() }
+export function concrete(t: Concrete<'a'>) { t['alias'][0].run() }`,
+    },
+    [
+      ...[
+        'alias',
+        'broad',
+        'guarded',
+        'same',
+        'direct',
+        'empty',
+        'generic',
+        'indexed',
+        'copy',
+        'indirect',
+        'required',
+        'concrete',
+      ].map((name) => 'Function:app.ts:' + name + ' -> Method:types.ts:Item.run#0'),
+      'Function:app.ts:merged -> Method:types.ts:Other.run#0',
+      'Function:app.ts:numeric -> Method:types.ts:Other.run#0',
+      'Function:app.ts:caller -> Method:app.ts:Item.run#0',
+    ],
+    assertCompilerCallSites,
+  );
+  await assertCachedCalls(
+    {
+      'types.ts': types,
+      'app.ts':
+        header +
+        `
+export function old(t: Rename<'x'>) { t['x'][0].run() }
+export function broad(t: Rename<string>) { t['x'][0].run() }
+export function empty(t: Guard<never>) { t['x']?.[0].run() }
+export function unguarded(t: Guard<'x'>) { t['x'][0].run() }
+export function late(t: Guard<'x'>) { t['x'][0]?.run() }
+export function earlier(t: Guard<'x'>) { t?.['x'][0].run() }
+export function grouped(t: Guard<'x'>) { (t['x']?.[0]).run() }
+export function key(t: Reindex<'x' | 'y', Item>) { t[0]?.[2].run() }
+export function numeric(t: Reindex<'x', Item>) { t[0][0].run() }
+export function direct(t: Direct<'x'>) { t['direct'].run() }
+export function dynamic(t: Rename<string>, key: string) { t[key][0].run() }
+export function under<K extends string>(t: Rename<K>, k: K) { t[k][0].run() }
+export function indexed(t: Maybe<1>) { t[1][0].run() }
+export function removed(t: Drop<'x'>) { t['x'][0].run() }
+export function copy(t: Copy<Model, 'a'>) { t['alias'][0].run() }
+export function indirect(t: Indirect<Model, 'a'>) { t[0].run() }`,
+    },
+    [],
+    ({ repoPath, usedWorkerPool }) => {
+      // TS can recover a method on an unsafe optional read. Require diagnostics
+      // at those accesses and no graph target for any invalid call.
+      if (!usedWorkerPool) return;
+      const { publishedCalls } = compilerReport(repoPath, [
+        'app.ts:10:41 TS2532',
+        'app.ts:11:41 TS2532',
+        'app.ts:12:61 TS2339',
+        'app.ts:13:49 TS2532',
+        'app.ts:14:41 TS2532',
+        'app.ts:15:58 TS7053',
+        'app.ts:16:62 TS2536',
+        'app.ts:17:39 TS2532',
+        'app.ts:18:40 TS7053',
+        'app.ts:19:44 TS2532',
+        'app.ts:20:52 TS2532',
+        'app.ts:5:38 TS7053',
+        'app.ts:6:43 TS7053',
+        'app.ts:7:41 TS7053',
+        'app.ts:8:43 TS2532',
+        'app.ts:9:38 TS2532',
+      ]);
+      assert.deepEqual(
+        publishedCalls.map(({ start }) => start),
+        ['8:43', '9:38', '10:41', '11:41', '13:49', '14:41', '17:39', '19:44', '20:52'],
+      );
+    },
+  );
+});
+
+it('guards the base and the selected field independently before indexing a mapped tuple', async () => {
+  const types = `class Item { run() {} }
+class Other { run() {} }
+export type Rename<K extends string> = { [P in K as 'alias']: [Item, Other] };
+export type Guard<K extends string> = { [P in K]?: [Item] };
+export type Dynamic<K extends string, T> = { [P in K as 'dynamic']: [T, Other] };`;
+  const header = `import type { Rename, Guard, Dynamic } from './types.js';
+class Item { run() {} }
+class Other { run() {} }`;
+  await assertCachedCalls(
+    {
+      'types.ts': types,
+      'app.ts':
+        header +
+        `
+export function local(t: Rename<'x'>) { t.alias[0].run() }
+export function substituted(t: Dynamic<'x', Other>) { t.dynamic[0].run() }
+export function privateOwner(t: Dynamic<'x', Other>) { t.dynamic[1].run() }
+export function field(t: Guard<'x'>) { t.x?.[0].run() }
+export function condition(t: Guard<'x'>) { if (t.x) t.x[0].run() }
+export function and(t: Guard<'x'>) { return t.x && t.x[0].run() }
+export function both(t?: Guard<'x'>) { t?.x?.[0].run() }
+export function base(t?: Rename<'x'>) { t?.['alias'][0].run() }
+export function early(t?: Rename<'x'>) { if (!t) return; t['alias'][0].run() }`,
+    },
+    [
+      ...['local', 'field', 'condition', 'and', 'both', 'base', 'early'].map(
+        (name) => 'Function:app.ts:' + name + ' -> Method:types.ts:Item.run#0',
+      ),
+      'Function:app.ts:substituted -> Method:app.ts:Other.run#0',
+      'Function:app.ts:privateOwner -> Method:types.ts:Other.run#0',
+    ],
+    assertCompilerCallSites,
+  );
+  await assertCachedCalls(
+    {
+      'types.ts': types,
+      'app.ts':
+        header +
+        `
+export function wrong(t: Rename<'x'>) { t.x[0].run() }
+export function optional(t: Guard<'x'>) { t.x[0].run() }
+export function late(t: Guard<'x'>) { t.x[0]?.run() }
+export function grouped(t: Guard<'x'>) { (t.x?.[0]).run() }
+export function outer(t: Guard<'x'>) { t?.x[0].run() }
+export function cleared(t: Guard<'x'>) { t.x=undefined; t.x?.[0].run() }
+export function other(t: Guard<'x'|'y'>) { if(t.y) t.x[0].run() }
+export function excess(t: Rename<'x','z'>) { t.alias[0].run() }
+export function unsafe(t?: Rename<'x'>) { t['alias'][0].run() }
+export function unsafeField(t?: Guard<'x'>) { t.x?.[0].run() }
+export function unsafeKey(t?: Guard<'x'>) { t['x']?.[0].run() }
+export function inverse(t?: Rename<'x'>) { if(!t) t?.alias[0].run() }
+export function resetBy(t?: Rename<'x'>) { t=undefined; t?.alias[0].run() }
+export function inverseBracket(t?: Rename<'x'>) { if(!t) t?.['alias'][0].run() }
+export function stale(t?: Rename<'x'>) { if(t) { t=undefined; t?.alias[0].run() } }`,
+    },
+    [],
+    ({ repoPath, usedWorkerPool }) => {
+      if (!usedWorkerPool) return;
+      const { publishedCalls } = compilerReport(repoPath, [
+        'app.ts:10:51 TS18048',
+        'app.ts:11:26 TS2314',
+        'app.ts:12:42 TS18048',
+        'app.ts:13:46 TS18048',
+        'app.ts:14:44 TS18048',
+        'app.ts:15:53 TS2339',
+        'app.ts:16:59 TS2339',
+        'app.ts:17:73 TS2339',
+        'app.ts:18:65 TS2339',
+        'app.ts:4:42 TS2339',
+        'app.ts:5:42 TS18048',
+        'app.ts:6:38 TS18048',
+        'app.ts:7:41 TS2532',
+        'app.ts:8:39 TS18048',
+        'app.ts:9:65 TS2339',
+      ]);
+      assert.deepEqual(
+        publishedCalls.map(({ start }) => start),
+        ['5:42', '6:38', '7:41', '8:39', '10:51', '12:42', '13:46', '14:44'],
+      );
+    },
+  );
+});
+
+it('requires valid type-argument counts before using an index alias', async () => {
+  const types = `class Item { run() {} }
+export type Named<K extends string> = { [P in K as 'alias']: [Item] };
+export type Direct<K extends string> = { [P in K as 'alias']: Item };
+export type Slots<K, V = Item> = { 0: [Item, V] };
+export type Tuple<K = 'x'> = [Item];
+export type Fixed<K> = [Item];
+export type Plain = [Item];`;
+  const header = `import type { Named, Direct, Slots, Tuple, Fixed, Plain } from './types.js';
+class Item { run() {} }`;
+  await assertCachedCalls(
+    {
+      'types.ts': types,
+      'app.ts':
+        header +
+        `
+export function named(t: Named<'a'>) { t['alias'][0].run() }
+export function direct(t: Direct<'x'|'y'>) { t['alias'].run() }
+export function required(t: Slots<Item>) { t[0][0].run() }
+export function explicit(t: Slots<Item, Item>) { t[0][1].run() }
+export function omitted(t: Tuple) { t[0].run() }
+export function ordinary(t: Plain) { t[0].run() }
+export function saved(t: Fixed<string>) { const s=t[0]; s.run() }
+export function split(t: Fixed<string>) { const [s]=t; s.run() }
+export function nested(t: Slots<Item>) { const s=t[0]; s[0].run() }`,
+    },
+    [
+      ...['named', 'direct', 'required', 'omitted', 'ordinary', 'saved', 'split', 'nested'].map(
+        (name) => 'Function:app.ts:' + name + ' -> Method:types.ts:Item.run#0',
+      ),
+      'Function:app.ts:explicit -> Method:app.ts:Item.run#0',
+    ],
+    assertCompilerCallSites,
+  );
+  await assertCachedCalls(
+    {
+      'types.ts': types,
+      'app.ts':
+        header +
+        `
+export function named(t: Named) { t['alias'][0].run() }
+export function extra(t: Named<'a', 'b'>) { t['alias'][0].run() }
+export function direct(t: Direct) { t['alias'].run() }
+export function required(t: Slots) { t[0][0].run() }
+export function excess(t: Tuple<1,2>) { t[0].run() }
+export function plain(t: Plain<1>) { t[0].run() }
+export function saved(t: Fixed) { const s=t[0]; s.run() }
+export function split(t: Fixed<1,2>) { const [s]=t; s.run() }
+export function nested(t: Slots) { const s=t[0]; s[0].run() }`,
+    },
+    [],
+    ({ repoPath, usedWorkerPool }) => {
+      if (!usedWorkerPool) return;
+      const report = compilerReport(repoPath, [
+        'app.ts:10:25 TS2314',
+        'app.ts:11:26 TS2707',
+        'app.ts:3:25 TS2314',
+        'app.ts:4:25 TS2314',
+        'app.ts:5:26 TS2314',
+        'app.ts:6:28 TS2707',
+        'app.ts:7:26 TS2707',
+        'app.ts:8:25 TS2315',
+        'app.ts:9:25 TS2314',
+      ]);
+      assert.deepEqual(report.publishedCalls, []);
+    },
   );
 });
 
@@ -2649,6 +3800,79 @@ function nullable(xs: [Hidden | null | undefined]) { if (xs[0] !== undefined) xs
   );
 });
 
+it('cleared local receivers cannot publish an earlier class member', async () => {
+  const callers = [
+    'direct',
+    'before',
+    'shadowed',
+    'other',
+    'after',
+    'scoped',
+    'uncertain',
+    'later',
+    'asserted',
+  ];
+  await assertCachedCalls(
+    {
+      'models.ts': `export class Item {read(){return 1} write(value:number){return value}}
+export class Row {maybe?:Item|null}`,
+      'app.ts': `import type {Item,Row} from './models.js'
+class Decoy {read(){return false} write(value:number){return ''}}
+export function direct(x:Row){const a=x.maybe;return a?.read()}
+export function cleared(x:Row){let a=x.maybe;a=undefined;return a?.read()}
+export function nullish(x:Row){let a=x.maybe;a=null;return a?.read()}
+export function voided(x:Row){let a=x.maybe;a=void 0;return a?.read()}
+export function arg(x:Row){let a=x.maybe;a=null;return a?.write(2)}
+export function nested(x:Row){let a=x.maybe;if(a!=null){a=undefined;return a?.read()}}
+export function optional(x:Row){let a=x.maybe;a=null;return a?.read?.()}
+export function bracket(x:Row){let a=x.maybe;a=null;return a?.['read']()}
+export function plain(x:Row){let a=x.maybe;a=null;return a.read()}
+export function before(x:Row){let a=x.maybe;a?.read();a=undefined;return a?.read()}
+export function shadowed(x:Row,undefined:Item){let a=x.maybe;a=undefined;return a?.read()}
+export function other(x:Row){const a=x.maybe;let b=x.maybe;b=undefined;return a?.read()}
+export function after(x:Row){let a=x.maybe;a=null;a=x.maybe;return a?.read()}
+export function scoped(x:Row){let a=x.maybe;a=null;{const a=x.maybe;return a?.read()}}
+export function uncertain(x:Row,flag:boolean){let a=x.maybe;if(flag)a=null;return a?.read()}
+export function later(x:Row){let a=x.maybe;a=undefined;return (a=x.maybe,a?.read())}
+export function grouped(x:Row){let a=x.maybe;a=null;return (a?.read())}
+export async function awaited(x:Row){let a=x.maybe;a=null;return await a?.read()}
+export function comment(x:Row){let a=x.maybe;a=null;/* a */ return a?.read()}
+export function parentheses(x:Row){let a=x.maybe;a=null;return (a)?.read()}
+export function prior(x:Row){let a=x.maybe;a=null;const limit=1;return a?.read()}
+export function asserted(x:Row){let a=x.maybe;a=null;return a!.read()}`,
+      'plain.ts': `import type {Item,Row} from './models.js'
+export function plain(x:Row){let a=x.maybe;a=null;return a.read()}
+export function voided(x:Row){let a=x.maybe;a=void 0;return a.write(1)}
+export function comment(x:Row){let a=x.maybe;a = /* absent */ undefined;return a.read()}
+export function present(x:Item){return x.read()}`,
+    },
+    [
+      ...callers.map((name) => 'Function:app.ts:' + name + ' -> Method:models.ts:Item.read#0'),
+      'Function:plain.ts:present -> Method:models.ts:Item.read#0',
+    ],
+    (result) =>
+      assertCompilerCallSites(result, [
+        'app.ts:4:67 TS2339',
+        'app.ts:5:62 TS2339',
+        'app.ts:6:63 TS2339',
+        'app.ts:7:58 TS2339',
+        'app.ts:8:78 TS2339',
+        'app.ts:9:63 TS2339',
+        'app.ts:10:59 TS2349',
+        'app.ts:11:57 TS18047',
+        'app.ts:12:76 TS2339',
+        'app.ts:19:63 TS2339',
+        'app.ts:20:74 TS2339',
+        'app.ts:21:70 TS2339',
+        'app.ts:22:68 TS2339',
+        'app.ts:23:74 TS2339',
+        'plain.ts:2:57 TS18047',
+        'plain.ts:3:60 TS18048',
+        'plain.ts:4:79 TS18048',
+      ]),
+  );
+});
+
 it('does not call a cleared literal slot through an optional chain', async () => {
   const callers = ['other', 'separate', 'shadow', 'replaced', 'assigned', 'asserted'];
   await assertCachedCalls(
@@ -2677,6 +3901,72 @@ function asserted(xs: Rows) { xs[0] = undefined; xs[0]!.get().save(); }`,
         'app.ts:5:69 TS2339',
         'app.ts:6:53 TS2339',
       ]);
+    },
+  );
+});
+
+it('checks a short-circuit index guard only on its own right operand', async () => {
+  const types = `class Item { run() {} }
+class Other { run() {} }
+export type Guard<K extends string> = { [P in K]?: [Item] };
+export type Slots = [Other?];`;
+  const header = `import type { Guard, Slots } from './types.js';
+class Item { run() {} }
+class Other { run() {} }`;
+  await assertCachedCalls(
+    {
+      'types.ts': types,
+      'app.ts':
+        header +
+        `
+export function and(t: Guard<'x'>) { return t['x'] && t['x'][0].run() }
+export function defined(t: Guard<'x'>) { return t['x'] !== undefined && (t['x'][0].run()) }
+export function or(t: Guard<'x'>) { return !t['x'] || t['x'][0].run() }
+export function tuple(t: Slots) { return t[0] == null || t[0].run() }
+export function both(t: Slots) { return t[0] !== undefined && t[0] !== null && t[0].run() }`,
+    },
+    [
+      ...['and', 'defined', 'or'].map(
+        (name) => 'Function:app.ts:' + name + ' -> Method:types.ts:Item.run#0',
+      ),
+      ...['tuple', 'both'].map(
+        (name) => 'Function:app.ts:' + name + ' -> Method:types.ts:Other.run#0',
+      ),
+    ],
+    assertCompilerCallSites,
+  );
+  await assertCachedCalls(
+    {
+      'types.ts': types,
+      'app.ts':
+        header +
+        `
+export function reversed(t: Guard<'x'>) { return !t['x'] && t['x'][0].run() }
+export function wrong(t: Guard<'x'>) { return t['x'] === undefined && t['x'][0].run() }
+export function or(t: Guard<'x'>) { return t['x'] || t['x'][0].run() }
+export function other(t: Guard<'x'>, b: Guard<'x'>) { return t['x'] && b['x'][0].run() }
+export function changed(t: Guard<'x'>) { return t['x'] && (t['x']=undefined, t['x'][0].run()) }
+export function slot(t: Guard<'x'|'y'>) { return t['x'] && t['y'][0].run() }
+export function shadow(t: Slots, undefined: Other) { return t[0] !== undefined && t[0].run() }
+export function partial(t: Slots) { return t[0] !== null && t[0].run() }`,
+    },
+    [],
+    ({ repoPath, usedWorkerPool }) => {
+      if (!usedWorkerPool) return;
+      const { publishedCalls } = compilerReport(repoPath, [
+        'app.ts:10:82 TS2532',
+        'app.ts:11:60 TS2532',
+        'app.ts:4:60 TS2532',
+        'app.ts:5:70 TS2532',
+        'app.ts:6:53 TS2532',
+        'app.ts:7:71 TS2532',
+        'app.ts:8:77 TS2532',
+        'app.ts:9:59 TS2532',
+      ]);
+      assert.deepEqual(
+        publishedCalls.map(({ start }) => start),
+        ['7:71', '9:59', '10:82', '11:60'],
+      );
     },
   );
 });

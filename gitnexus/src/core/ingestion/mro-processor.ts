@@ -21,6 +21,7 @@
 
 import {
   methodContractSignatures,
+  methodLookupKeys,
   nonInheritableMethods,
   type HeritageSubstitutions,
   type MethodContract,
@@ -217,8 +218,13 @@ function extendsParent(edge?: ParentRelation) {
 }
 type SpecializeMethod = ReturnType<HeritageSubstitutions['forClass']>;
 
+function methodLookupName(method: GraphNode) {
+  return methodLookupKeys.get(method) ?? method.properties.name;
+}
+
 function inheritedMethodKey(method: GraphNode, separate: boolean | undefined): string {
-  const { name, isStatic } = method.properties;
+  const name = methodLookupName(method);
+  const { isStatic } = method.properties;
   if (!separate) return name;
   return (isStatic ? 'S' : 'I') + name;
 }
@@ -315,15 +321,21 @@ function collectMroAmbiguities(
   for (const defs of inheritedMethodDefinitions(graph, bases, methodMap, separate).values()) {
     // Overloads in one ancestor do not compete in the inheritance order.
     if (defs.length < 2 || defs.every((def) => def.classId === defs[0].classId)) continue;
-    const inherited = graph.getNode(defs[0].methodId)?.properties;
+    const inherited = graph.getNode(defs[0].methodId);
     if (!inherited) continue;
-    const methodName = inherited.name;
+    const methodName = inherited.properties.name;
+    const key = methodLookupName(inherited);
     if (
       ownMethods?.some((mid) => {
-        const own = graph.getNode(mid)?.properties;
+        const own = graph.getNode(mid);
         return (
-          own?.name === methodName &&
-          compatibleMethodReceivers(separate, own.isStatic, inherited.isStatic)
+          own &&
+          methodLookupName(own) === key &&
+          compatibleMethodReceivers(
+            separate,
+            own.properties.isStatic,
+            inherited.properties.isStatic,
+          )
         );
       })
     )
@@ -408,9 +420,10 @@ function indexAncestorMethods(
     };
     if (provider.overrideSignature?.applies(paramTypes, props.returnType))
       entry.overrideSignature = props;
-    const bucket = methodsByName.get(props.name);
+    const key = methodLookupName(method);
+    const bucket = methodsByName.get(key);
     if (bucket) bucket.push(entry);
-    else methodsByName.set(props.name, [entry]);
+    else methodsByName.set(key, [entry]);
   }
   return methodsByName;
 }
@@ -537,10 +550,10 @@ function emitNearestOverride(
   ancestors: AncestorMethods[],
   emitted: Set<string>,
 ): number {
-  const methodName = own.properties.name;
+  const key = methodLookupName(own);
   const declared = (own.properties.parameterTypes as string[] | undefined) ?? [];
   for (const { ownerId, className, methodsByName } of ancestors) {
-    const sameName = methodsByName.get(methodName);
+    const sameName = methodsByName.get(key);
     if (!sameName) continue;
     const match = matchOverrideAtAncestor(context, own, declared, ownerId, sameName);
     if (match === undefined) continue;
@@ -550,7 +563,7 @@ function emitNearestOverride(
       context.classId,
       match,
       SINGLE_ANCESTOR_OVERRIDE_CONFIDENCE,
-      `single-ancestor override: ${className}::${methodName}()`,
+      `single-ancestor override: ${className}::${own.properties.name}()`,
       emitted,
     );
   }
@@ -880,7 +893,7 @@ function emitMethodImplementsEdges(
       if (!methodNode || methodNode.label === 'Property') continue;
       // Abstract methods don't satisfy interface contracts
       if (methodNode.properties.isAbstract === true) continue;
-      const name = methodNode.properties.name as string;
+      const name = methodLookupName(methodNode);
       let bucket = ownMethodsByName.get(name);
       if (!bucket) {
         bucket = [];
@@ -915,7 +928,7 @@ function emitMethodImplementsEdges(
         if (methodContractSignatures.get(ancestorMethodNode)?.signatures?.length === 0) continue;
 
         specialize ??= substitutions?.forClass(classId, parentMap);
-        const ancestorName = ancestorMethodNode.properties.name as string;
+        const ancestorName = methodLookupName(ancestorMethodNode);
         const declaredTypes =
           (ancestorMethodNode.properties.parameterTypes as string[] | undefined) ?? [];
         const ancestorParamTypes = specialize
@@ -1031,7 +1044,7 @@ function findInheritedMethod(
         // Abstract inherited methods don't count as concrete implementations
         if (mNode.properties.isAbstract === true) continue;
         if (
-          mNode.properties.name !== methodName ||
+          methodLookupName(mNode) !== methodName ||
           !compatibleMethodReceivers(separate, mNode.properties.isStatic, targetStatic)
         )
           continue;
@@ -1103,7 +1116,7 @@ function findInheritedMethod(
       if (!mNode || mNode.label === 'Property') continue;
       if (mNode.properties.isAbstract === true) continue;
       if (
-        mNode.properties.name !== methodName ||
+        methodLookupName(mNode) !== methodName ||
         !compatibleMethodReceivers(separate, mNode.properties.isStatic, targetStatic)
       )
         continue;

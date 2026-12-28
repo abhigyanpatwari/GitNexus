@@ -1289,13 +1289,15 @@ export interface ScopeResolver {
    * exactly selected callee and its declared return type, so the answer can
    * depend on what that return type meant where it was written. `undefined`,
    * or no hook, leaves the name unbound; such sites are skipped when no exact
-   * callee selection exists.
+   * callee selection exists. The assignment identifies the exact source use
+   * for routes that need evidence captured at the caller.
    */
   readonly callResultElementType?: (
     callee: SymbolDefinition,
     returned: TypeRef,
     route: string,
     scopes: ScopeResolutionIndexes,
+    assignment?: CallResultAssignmentSite,
   ) => TypeRef | undefined;
 
   /**
@@ -2857,6 +2859,23 @@ export interface ScopeResolver {
   }) => Set<string>;
 
   /**
+   * Read facts from additional scanned files without adding their declarations
+   * to this resolver's scope. Cached inputs take precedence, in store order.
+   * Keep the latest facts for each path. Uncached source is read in batches.
+   */
+  readonly inspectProjectFiles?: (options: {
+    readonly primaryFilePaths: readonly string[];
+    readonly preExtractedByPath: ReadonlyMap<string, ParsedFile>;
+    readonly allScannedPaths: ReadonlySet<string>;
+    readonly resolutionConfig: unknown;
+  }) =>
+    | {
+        readonly paths: readonly string[];
+        visit(filePath: string, parsed?: ParsedFile, source?: string): void;
+      }
+    | undefined;
+
+  /**
    * Optional post-resolution hook for emitting language-specific graph edges
    * that cannot be derived from scope captures or import resolution alone.
    *
@@ -2898,6 +2917,25 @@ export interface ScopeResolver {
 
   /** Select exact references whose binding is needed even when graph edges are streamed. */
   readonly postResolutionBindingSites?: (files: readonly ParsedFile[]) => Iterable<ReferenceSite>;
+
+  /** Bind property calls to supplied values before generic registrations.
+   * A private registration still records its value read. */
+  readonly resolveBoundPropertyCalls?: (
+    files: readonly ParsedFile[],
+    indexes: ScopeResolutionIndexes,
+    sourceBindings?: ReadonlyMap<ReferenceSite, SourceBindingResolution>,
+  ) =>
+    | {
+        readonly calls: ReadonlyMap<ReferenceSite, ReadonlyMap<string, SymbolDefinition>>;
+        readonly privateRegistrations: ReadonlyMap<ReferenceSite, { name: string }>;
+        /** Reuse candidates already selected by the registration pass. */
+        readonly register: (
+          filePath: string,
+          site: ReferenceSite,
+          candidates: readonly Pick<BindingRef, 'def'>[],
+        ) => void;
+      }
+    | undefined;
 
   /**
    * Optional post-resolution pass: emit CALLS edges for member-call sites

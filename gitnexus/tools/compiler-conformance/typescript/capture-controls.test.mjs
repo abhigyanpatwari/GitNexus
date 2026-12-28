@@ -234,6 +234,39 @@ async function replayClassCalls(pool, { ext, resolver }, caller) {
   return { resolve, cached };
 }
 
+test('checks arguments before following a named static factory without a method table', async (t) => {
+  const pool = createWorkerPool(bundledParseWorker, 1);
+  t.after(() => pool.terminate());
+  const library = `export class Item { read() {} }
+export class Owner { static make(key: string): Item { throw 1; } }
+export class Decoy { static make(key: number): Decoy { throw 2; } read() {} }`;
+  const caller = {
+    path: 'app.ts',
+    content: `import { Owner as Factory } from './lib.js';
+export function direct() { return Factory.make('a').read(); }
+export function saved() { const x = Factory.make('b'); return x.read(); }
+export function wrong() { return Factory.make(1).read(); }
+export function missing() { return Factory.make().read(); }`,
+  };
+  const { resolve, cached } = await replayClassCalls(
+    pool,
+    { ext: 'ts', resolver: typescriptScopeResolver },
+    caller,
+  );
+  const expected = [
+    '2:make:resolved:Owner.make',
+    '2:read:resolved:Item.read',
+    '3:make:resolved:Owner.make',
+    '3:read:resolved:Item.read',
+    '4:make:blocked:Owner.make',
+    '4:read:unresolved',
+    '5:make:blocked:Owner.make',
+    '5:read:unresolved',
+  ];
+  assert.deepEqual(resolve(library), expected);
+  assert.deepEqual(resolve(library, cached), expected);
+});
+
 test('refreshes static class targets when a cached namespace import changes owner', async (t) => {
   const pool = createWorkerPool(bundledParseWorker, 1);
   t.after(() => pool.terminate());
@@ -290,4 +323,39 @@ export function local() { payload.keep(); }`,
     assert.deepEqual(resolve(original, cached), fresh, ext);
     assert.deepEqual(resolve(replaced, cached), blocked, ext);
   }
+});
+
+test('refreshes typed member assignments when reusing a cached caller', async (t) => {
+  const pool = createWorkerPool(bundledParseWorker, 1);
+  t.after(() => pool.terminate());
+  const original = `export class Item { save() {} }
+export class Store {
+  optional?: (key: string) => Item[] = () => [];
+  plain: (key: string) => Item[] = () => [];
+}
+export function named(key: string): Item[] { return []; }`;
+  const caller = {
+    path: 'app.ts',
+    content: `import { Store, named } from './lib.js';
+export function method(s: Store) { s.optional = s.plain; return s.optional('a')[0].save(); }
+export function direct(s: Store) { s.optional = named; return s.optional('a')[0].save(); }
+export function choice(s: Store, flag: boolean) { s.optional = flag ? s.plain : named; return s.optional('a'); }`,
+  };
+  const { resolve, cached } = await replayClassCalls(
+    pool,
+    { ext: 'ts', resolver: typescriptScopeResolver },
+    caller,
+  );
+  const expected = (type) => [
+    '2:optional:resolved:Store.plain',
+    '2:save:resolved:' + type + '.save',
+    '3:optional:resolved:named',
+    '3:save:resolved:' + type + '.save',
+    '4:optional:blocked:Store.optional',
+  ];
+  const changed = original.replaceAll('Item', 'Other');
+  assert.deepEqual(resolve(original, cached), expected('Item'));
+  assert.deepEqual(resolve(changed), expected('Other'));
+  assert.deepEqual(resolve(changed, cached), expected('Other'));
+  assert.deepEqual(resolve(original, cached), expected('Item'));
 });

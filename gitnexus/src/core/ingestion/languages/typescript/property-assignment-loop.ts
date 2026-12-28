@@ -1,11 +1,17 @@
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
 import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
+import { literalPropertyKeyQuery } from './identifiers.js';
 
 export const propertyAssignmentQuery = `
 (assignment_expression
-  left: (member_expression
-    object: (_) @reference.property-owner
-    property: (property_identifier) @reference.property-key @reference.value-ref)
+  left: [
+    (member_expression
+      object: (_) @reference.property-owner
+      property: (property_identifier) @reference.property-key @reference.value-ref)
+    (subscript_expression
+      object: (_) @reference.property-owner
+      index: ${literalPropertyKeyQuery} @reference.property-key @reference.value-ref)
+  ]
   "=")`;
 
 /** Arithmetic and bitwise assignment compute a new primitive. Logical

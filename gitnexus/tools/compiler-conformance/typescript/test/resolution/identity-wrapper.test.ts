@@ -158,6 +158,80 @@ export function missing() { return indirect() }`,
   );
 });
 
+test('validates the call to a saved closure against the nearest written signature', async () => {
+  const fn = 'Function:app.ts:';
+  await assertCachedCalls(
+    {
+      'app.ts': `function make() { return (x:number) => x }
+const direct = make();
+const copied = direct;
+function flexible(){ return (...args:any[]) => args.length }
+const narrow:(x:number)=>number = flexible();
+export function valid(){direct(1); copied(2); narrow(3)}
+export function invalid(){direct(); copied('x'); narrow()}`,
+    },
+    [
+      'File:app.ts -> ' + fn + 'make',
+      'File:app.ts -> ' + fn + 'flexible',
+      fn + 'valid -> ' + fn + 'make.fn@0:25',
+      fn + 'valid -> ' + fn + 'make.fn@0:25',
+      fn + 'valid -> ' + fn + 'flexible.fn@3:28',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (!usedWorkerPool) return;
+      const { CALLS } = compilerReport(repoPath, [
+        'app.ts:7:26 TS2554',
+        'app.ts:7:43 TS2345',
+        'app.ts:7:49 TS2554',
+      ]);
+      assert.deepEqual(
+        CALLS.sites
+          .filter(({ start }) => start.startsWith('6:'))
+          .map(({ start, end, target }) => [start, end, target]),
+        [
+          ['6:24', '6:33', 'app.ts#1:25'],
+          ['6:35', '6:44', 'app.ts#1:25'],
+          ['6:46', '6:55', 'app.ts#5:13'],
+        ],
+      );
+    },
+  );
+});
+
+test('uses the public overloads when a forwarded implementation accepts any value', async () => {
+  const fn = 'Function:app.ts:';
+  await assertCachedCalls(
+    {
+      'app.ts': `function convert(n:number):string;
+function convert(s:string):number;
+function convert(v:any):any { return typeof v==='string'?1:'x' }
+function forward<T>(fn:T){return fn}
+const copy = forward(convert);
+export function valid(){copy(1);copy('s')}
+export function invalid(){copy(true);copy()}`,
+    },
+    [
+      'File:app.ts -> ' + fn + 'forward',
+      fn + 'valid -> ' + fn + 'convert',
+      fn + 'valid -> ' + fn + 'convert',
+    ],
+    ({ repoPath, usedWorkerPool, graph }) => {
+      assert.equal(graphDeclaration(graph.getNode(fn + 'convert')), 'app.ts#3:0');
+      if (!usedWorkerPool) return;
+      const { CALLS } = compilerReport(repoPath, ['app.ts:7:31 TS2769', 'app.ts:7:37 TS2554']);
+      assert.deepEqual(
+        CALLS.sites
+          .filter(({ start }) => start.startsWith('6:'))
+          .map(({ start, end, target }) => [start, end, target]),
+        [
+          ['6:24', '6:31', 'app.ts#1:0'],
+          ['6:32', '6:41', 'app.ts#2:0'],
+        ],
+      );
+    },
+  );
+});
+
 for (const file of ['app.js', 'app.ts']) {
   const fn = 'Function:' + file + ':';
   const moduleCall = 'File:' + file + ' -> ' + fn;
@@ -205,6 +279,107 @@ export function run() { lazy(); values(); replaced(); eager(); deferred() }`,
       if (ts) assert.equal((await compareWrappers(t, files)).counts.CALLS, 19);
     },
   );
+  test('binds saved closures through stable literal fields in ' + file, async (t) => {
+    const arg = ts ? ':()=>void' : '';
+    const files = {
+      [file]: `function one() {}
+function two() {}
+function ordinary() { return () => one() }
+function defer(a${arg},b${arg}) { return function*(){ a(); b() } }
+function both(a${arg},b${arg}) { return () => { a(); b() } }
+const obj = { ordinary, next: defer, both };
+const simple = obj.ordinary();
+const lazy = obj.next(() => one(), () => two());
+const eager = obj.both(() => one(), () => two());
+export function run() { simple(); lazy(); eager() }`,
+    };
+    await assertCachedCalls(files, [
+      ...['ordinary', 'next', 'both'].map(
+        (key) => 'File:' + file + ' -> Property:' + file + ':obj.' + key,
+      ),
+      ...['ordinary', 'defer', 'both'].map((name) => moduleCall + name),
+      fn + 'ordinary.fn@2:29 -> ' + fn + 'one',
+      fn + 'fn@7:22 -> ' + fn + 'one',
+      fn + 'fn@7:35 -> ' + fn + 'two',
+      fn + 'eager -> ' + fn + 'one',
+      fn + 'eager -> ' + fn + 'two',
+      fn + 'run -> ' + fn + 'eager',
+      fn + 'run -> ' + fn + 'ordinary.fn@2:29',
+      fn + 'run -> ' + fn + (ts ? 'defer.fn@3:47' : 'defer.fn@3:29'),
+      fn + 'run -> ' + fn + (ts ? 'both.fn@4:46' : 'both.fn@4:28'),
+    ]);
+    if (ts) assert.equal((await compareWrappers(t, files)).counts.CALLS, 11);
+  });
+
+  test('withholds saved closures after possible field writes in ' + file, async (t) => {
+    const property = 'File:' + file + ' -> Property:' + file + ':';
+    const files = {
+      [file]: `function make() { return () => 1 }
+function alternate() { return () => 2 }
+const changed = { make };
+const exposed = { make };
+if (Math.random()) {
+ changed.make = alternate;
+ const alias = exposed;
+ alias.make = alternate;
+}
+const one = changed.make();
+const two = exposed.make();
+export function run(){ one(); two() }`,
+    };
+    const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-conditional-field-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const compilerOptions = {
+      allowJs: true,
+      checkJs: true,
+      noEmit: true,
+      target: 'ES2022',
+      module: 'ESNext',
+      strict: true,
+      types: [],
+    };
+    writeFixtureRepo(root, { ...files, 'tsconfig.json': JSON.stringify({ compilerOptions }) });
+    // The signature still points at the initializer. Either write can
+    // replace the implementation, including the one through the alias.
+    const { publishedCalls } = compilerReport(root);
+    assert.deepEqual(
+      publishedCalls.map(({ start, end, target }) => [start, end, target]),
+      [
+        ['10:12', '10:26', file + '#1:0'],
+        ['11:12', '11:26', file + '#1:0'],
+        ['12:23', '12:28', file + '#1:25'],
+        ['12:30', '12:35', file + '#1:25'],
+      ],
+    );
+    await assertCachedCalls(
+      files,
+      [
+        property + 'changed.make',
+        property + 'exposed.make',
+        moduleCall + 'make',
+        moduleCall + 'make',
+        moduleCall + 'alternate',
+        moduleCall + 'alternate',
+      ],
+      ({ graph }) => {
+        assert.equal(graphDeclaration(graph.getNode(fn + 'make')), file + '#1:0');
+        assert.equal(graphDeclaration(graph.getNode(fn + 'alternate')), file + '#2:0');
+        for (const [line, owner] of [
+          [10, 'changed'],
+          [11, 'exposed'],
+        ] as const) {
+          const prefix = 'rel:CALLS:File:' + file + '->';
+          const span = ':' + line + ':12:' + line + ':26';
+          assert.ok(
+            graph.getRelationship(prefix + 'Property:' + file + ':' + owner + '.make' + span),
+          );
+          for (const target of ['make', 'alternate'])
+            assert.ok(graph.getRelationship(prefix + fn + target + span));
+        }
+      },
+    );
+  });
+
   test('keeps both callback bodies when only the second is returned in ' + file, async () => {
     const invoke = ts ? '<A extends ()=>number,B extends ()=>number>(a:A,b:B)' : '(a,b)';
     await assertCachedCalls(
@@ -443,6 +618,37 @@ export function shadow(api${ts ? ':typeof direct' : ''}) {
   });
 }
 
+test('checks the arguments of a literal member and of its saved closure separately', async () => {
+  const fn = 'Function:app.ts:';
+  const member = 'File:app.ts -> Property:app.ts:obj.make';
+  const factory = 'File:app.ts -> ' + fn + 'make';
+  await assertCachedCalls(
+    {
+      'app.ts': `function make(n:number){return (x:number)=>x+n}
+const obj={make};
+const selected=obj.make(1);
+const wrong=obj.make('bad');
+const missing=obj.make();
+export function valid(){selected(2)}
+export function invalid(){selected('bad');selected();wrong(1);missing(2)}`,
+    },
+    [member, member, member, factory, factory, factory, fn + 'valid -> ' + fn + 'make.fn@0:31'],
+    ({ repoPath, usedWorkerPool }) => {
+      if (!usedWorkerPool) return;
+      const { CALLS } = compilerReport(repoPath, [
+        'app.ts:4:21 TS2345',
+        'app.ts:5:18 TS2554',
+        'app.ts:7:35 TS2345',
+        'app.ts:7:42 TS2554',
+      ]);
+      assert.deepEqual(
+        CALLS.sites.filter(({ start }) => start === '6:24').map(({ end, target }) => [end, target]),
+        [['6:35', 'app.ts#1:31']],
+      );
+    },
+  );
+});
+
 test('retains a narrowed input signature through a local member result', async () => {
   await assertCachedCalls(
     {
@@ -476,4 +682,15 @@ export function bad() { return [through(), alternate()] }`,
         ]);
     },
   );
+});
+
+test('preserves selected overload declarations on immediate result calls', async (t) => {
+  const { counts } = await compareWrappers(t, {
+    'app.ts': `function read(v:string):string
+function read(v:number):number
+function read(v:number|string){return v}
+function pick(){return read}
+export function run(){return [pick()(1), pick()("s")]}`,
+  });
+  assert.equal(counts.CALLS, 4);
 });

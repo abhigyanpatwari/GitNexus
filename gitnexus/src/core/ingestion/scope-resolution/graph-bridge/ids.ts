@@ -145,14 +145,11 @@ function isCallerAnchorLabel(label: NodeLabel): boolean {
 function rangeContainsPoint(range: Range, at: SourcePosition & Partial<Range>): boolean {
   if (at.startLine < range.startLine || at.startLine > range.endLine) return false;
   if (at.startLine === range.startLine && at.startCol < range.startCol) return false;
-  if (at.startLine !== range.endLine) return true;
-  if (at.startCol !== range.endCol) return at.startCol < range.endCol;
-  // Match PositionIndex: only points and empty captures include a scope's end.
-  return (
-    at.endLine === undefined ||
-    at.endCol === undefined ||
-    (at.startLine === at.endLine && at.startCol === at.endCol)
-  );
+  if (at.startLine === range.endLine && at.startCol > range.endCol) return false;
+  // A call can start with its callee's declaration and continue outside it.
+  // Points and empty captures still include the end of a scope.
+  if (at.endLine === undefined || at.endCol === undefined) return true;
+  return at.endLine < range.endLine || (at.endLine === range.endLine && at.endCol <= range.endCol);
 }
 
 /**

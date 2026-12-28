@@ -202,6 +202,58 @@ try {} catch ({ Reason }) {}`,
   ]);
 });
 
+test('separates completed additions without changing Test262 grammar verdicts', async (t) => {
+  const root = mkdtempSync(path.join(tmpdir(), 'gitnexus-test262-profile-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(path.join(root, 'test/language'), { recursive: true });
+  mkdirSync(path.join(root, 'test/annexB'));
+  writeFileSync(
+    path.join(root, 'features.txt'),
+    'experimental\nimport-text\n## Standard language features\nexplicit-resource-management\nclass',
+  );
+  const modes = [
+    ['language/base.js', 'class'],
+    ['annexB/legacy.js', ''],
+    ['language/resource.js', 'explicit-resource-management'],
+    ['language/text.js', 'import-text'],
+    ['language/mixed.js', 'import-text, experimental'],
+  ];
+  for (const [file, flags] of modes) {
+    const source = '/*---\nfeatures: [' + flags + ']\nflags: [noStrict]\n---*/\nrun();';
+    writeFileSync(path.join(root, 'test', file), source);
+  }
+  writeFileSync(
+    path.join(root, 'test/language/negative.js'),
+    '/*---\nfeatures: [explicit-resource-management]\nflags: [onlyStrict]\nnegative: { phase: parse, type: SyntaxError }\n---*/\nwith ({}) {}',
+  );
+  const { profiles, variants } = await auditTest262(root);
+  assert.deepEqual(
+    variants.map(({ file, group, profile, verdict }) => [
+      path.basename(file),
+      group,
+      profile,
+      verdict,
+    ]),
+    [
+      ['legacy.js', 'annexB', 'legacy-script', 'PASS'],
+      ['base.js', 'language', 'no-later-flag', 'PASS'],
+      ['mixed.js', 'proposal', 'other-proposal', 'PASS'],
+      ['negative.js', 'language', 'completed-addition', 'FAIL'],
+      ['resource.js', 'language', 'completed-addition', 'PASS'],
+      ['text.js', 'proposal', 'completed-addition', 'PASS'],
+    ],
+  );
+  assert.deepEqual(profiles['completed-addition'], {
+    valid: 2,
+    rawAccepted: 2,
+    providerAccepted: 2,
+    matchingSpans: 2,
+    parseNegatives: 1,
+    negativesAccepted: 1,
+    failedChecks: 1,
+  });
+});
+
 test('checks member keys, modifiers and anonymous declarations in the original source', async (t) => {
   const root = mkdtempSync(path.join(tmpdir(), 'gitnexus-test262-declarations-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));

@@ -21,6 +21,7 @@ import {
   methodPropertyName,
   primitiveInitializerType,
 } from '../../languages/typescript/identifiers.js';
+import { declaredSymbolKey } from '../../languages/typescript/index-values.js';
 import { callableFlowName, callableKinds } from '../../languages/typescript/unbound-callables.js';
 
 // ---------------------------------------------------------------------------
@@ -276,7 +277,10 @@ const shared: Omit<MethodExtractionConfig, 'language'> = {
     return classNameAnchor(node)?.text;
   },
   extractLiteralName(node, filePath) {
-    if (!isClassField(node)) return methodPropertyName(node.childForFieldName('name'), filePath);
+    if (!isClassField(node)) {
+      const key = node.childForFieldName('name');
+      return methodPropertyName(key, filePath) ?? (declaredSymbolKey(key) ? key?.text : undefined);
+    }
     if (!closureFieldInitializer(node)) return;
     const key = node.childForFieldName('name') ?? node.childForFieldName('property');
     return (

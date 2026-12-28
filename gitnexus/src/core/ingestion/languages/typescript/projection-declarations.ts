@@ -8,9 +8,15 @@ import { namespaceFamilyOwner } from '../../scope-resolution/scope/published-nam
 export const INTERSECTION_LIMIT = 32;
 
 export type Workspace = {
+  program?: import('./tsconfig.js').TsconfigScope;
+  sourceOrder?: Map<string, number>;
+  nestedImports?: Map<string, import('gitnexus-shared').ImportEdge[]>;
   files: Map<string, NonNullable<ReturnType<typeof declarationScope>>>;
   importedResults?: Map<string, SymbolDefinition>;
   getters: boolean;
+  moduleQueries?: boolean;
+  callbackResults?: boolean;
+  documentedOverloads?: boolean;
   active: boolean;
 };
 const workspaces = new WeakMap<ScopeResolutionIndexes['scopeTree'], Workspace>();

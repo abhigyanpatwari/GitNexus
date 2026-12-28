@@ -100,7 +100,7 @@ const solutionMembersByIndex = new WeakMap<
   TsconfigIndex,
   ReadonlyMap<TsconfigScope, readonly TsconfigScope[]>
 >();
-const selectionByScope = new WeakMap<TsconfigScope, (file: string) => boolean>();
+const selectionByScope = new WeakMap<TsconfigScope, ReturnType<typeof compileFileSelection>>();
 
 const SCAN_MAX_DIRS = 20_000;
 const SCAN_MAX_DEPTH = 24;
@@ -174,13 +174,18 @@ export function projectTsconfigFor(
   return rest.every((other) => agree(first, other)) ? first : scope;
 }
 
-export function selectionOf(scope: TsconfigScope): (file: string) => boolean {
+/** Literal roots precede wildcard groups. A file outside the project has no rank. */
+export function projectSelection(scope: TsconfigScope) {
   let selected = selectionByScope.get(scope);
   if (!selected) {
-    selected = fileSelection(scope);
+    selected = compileFileSelection(scope);
     selectionByScope.set(scope, selected);
   }
   return selected;
+}
+
+export function selectionOf(scope: TsconfigScope): (file: string) => boolean {
+  return projectSelection(scope).matches;
 }
 
 /** Whether two projects resolve a bare specifier alike: same `baseUrl` and `paths`, in order. */
@@ -204,6 +209,10 @@ export function sameModuleKind(a: TsconfigScope, b: TsconfigScope): boolean {
 
 /** Whether a repo-relative path is one of the files a config's `files`/`include`/`exclude` select. */
 export function fileSelection(scope: TsconfigScope) {
+  return compileFileSelection(scope).matches;
+}
+
+function compileFileSelection(scope: TsconfigScope) {
   const descendants = (dir: string) => (dir ? `${dir}/**/*` : '**/*');
   const compile = (pattern: string, exclude: boolean) => {
     // TypeScript treats brackets, braces and parentheses literally. Only *, ** and ? are wildcards.
@@ -227,20 +236,22 @@ export function fileSelection(scope: TsconfigScope) {
   const include = patterns.map((p) => compile(p, false));
   const exclude = scope.exclude?.map((p) => compile(p, true)) ?? [];
   const allowJs = scope.allowJs ?? scope.checkJs;
-  return (file: string) => {
-    if (files.has(file)) return true;
-    if (!allowJs && /\.[cm]?jsx?$/i.test(file)) return false;
-    if (!include.some((pattern) => pattern.match(file))) return false;
+  const rank = (file: string) => {
+    if (files.has(file)) return -1;
+    if (!allowJs && /\.[cm]?jsx?$/i.test(file)) return;
+    const group = include.findIndex((pattern) => pattern.match(file));
+    if (group < 0) return;
     // An exclude matching a directory also excludes every descendant.
     for (
       let part = file;
       part && exclude.length;
       part = part.slice(0, Math.max(0, part.lastIndexOf('/')))
     ) {
-      if (exclude.some((pattern) => pattern.match(part))) return false;
+      if (exclude.some((pattern) => pattern.match(part))) return;
     }
-    return true;
+    return group;
   };
+  return { rank, matches: (file: string) => rank(file) !== undefined };
 }
 
 // Read lazily: a project can append previously unseen references to this same set.

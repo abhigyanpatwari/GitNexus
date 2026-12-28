@@ -84,6 +84,7 @@ function pendingDeclarations(filePath: string): DeclarationScope | undefined {
 
 export function recordAwaitedValue(filePath: string, facts: ReceiverFacts): void {
   if (
+    !facts.programImports &&
     !facts.exportedConstructors &&
     !facts.importedResults &&
     !facts.awaitedValues &&
@@ -92,6 +93,7 @@ export function recordAwaitedValue(filePath: string, facts: ReceiverFacts): void
     !facts.literalValues &&
     !facts.staticMemberBlockers &&
     !facts.nestedLiterals &&
+    !facts.changedLiteralCalls &&
     !facts.prototypeCalls &&
     !facts.prototypeEscapes &&
     !facts.wrappedReceiverCalls &&
@@ -153,15 +155,33 @@ export function withCommonJsModuleKind(emit: CaptureEmitter): CaptureEmitter {
   };
 }
 
-function leadingReferencePaths(statements: readonly SyntaxNode[], sourceText?: string): string[] {
+function referencePathDirective(comment: string): string | undefined {
+  const tag = /^\/\/\/[ \t]*<reference(?=[ \t])/iu.exec(comment);
+  if (!tag) return;
+  // Consume quoted attributes in order. A path inside another value is not a reference.
+  const attribute = /[ \t]*([A-Za-z-]+)[ \t]*=[ \t]*(?:"([^"]*)"|'([^']*)')/uy;
+  attribute.lastIndex = tag[0].length;
+  let path: string | undefined;
+  let noDefaultLib = false;
+  for (let match = attribute.exec(comment); match; match = attribute.exec(comment)) {
+    const key = match[1].toLowerCase();
+    const value = match[2] ?? match[3];
+    if (key === 'types' || key === 'lib') return;
+    if (key === 'no-default-lib') noDefaultLib = value === 'true';
+    if (key === 'path') path = value;
+  }
+  return noDefaultLib ? undefined : path;
+}
+
+function leadingReferencePaths(root: SyntaxNode, sourceText?: string): string[] {
   const paths: string[] = [];
-  if (!sourceText?.includes('<reference')) return paths;
-  for (const statement of statements) {
-    if (statement?.type !== 'comment' && statement?.type !== 'hash_bang_line') break;
-    const directive = /^\/\/\/\s*<reference\s+path\s*=\s*(?:"([^"]+)"|'([^']+)')\s*\/>/i.exec(
-      statement.text,
-    );
-    if (directive) paths.push(directive[1] ?? directive[2]);
+  if (!sourceText?.includes('///')) return paths;
+  for (let i = 0; i < root.namedChildCount; i++) {
+    const statement = root.namedChild(i);
+    if (statement?.type === 'hash_bang_line') continue;
+    if (statement?.type !== 'comment') break;
+    const path = referencePathDirective(sourceText.slice(statement.startIndex, statement.endIndex));
+    if (path !== undefined) paths.push(path);
   }
   return paths;
 }
@@ -313,9 +333,10 @@ function collectModuleDeclarations(
 ) {
   const ordinarySource = /\.[cm]?tsx?$/.test(filePath);
   const mayDeclareGlobals = sourceText?.includes('global');
-  if (!ordinarySource && (!externalModule || !mayDeclareGlobals)) return;
+  const referencePaths = leadingReferencePaths(root, sourceText);
+  if (!ordinarySource && (!externalModule || !mayDeclareGlobals))
+    return referencePaths.length ? { referencePaths } : undefined;
   const statements = root.namedChildren;
-  const referencePaths = leadingReferencePaths(statements, sourceText);
   const assignments =
     ordinarySource && externalModule ? moduleAssignments(statements, sourceText) : undefined;
   if (externalModule && !referencePaths.length && !mayDeclareGlobals) return assignments;
@@ -353,6 +374,9 @@ export function recordReceiverGuards(
     guards?.uses ||
     guards?.aliases ||
     guards?.assignments ||
+    guards?.optionalParameters ||
+    guards?.indexedAccess ||
+    guards?.instanceAccess ||
     guards?.optionalAccess;
   if (!guarded && !projections) return;
   const scope = pendingDeclarations(filePath);
@@ -419,6 +443,8 @@ export function recordIndexedInvocationFacts(filePath: string, facts: IndexedInv
   if (
     !facts.constructionSources &&
     !facts.receiverTypes &&
+    !facts.nullableMembers &&
+    !facts.callGuards &&
     !facts.contractOperands &&
     !facts.contractReceivers &&
     !facts.unionMethods &&
@@ -432,7 +458,10 @@ export function recordIndexedInvocationFacts(filePath: string, facts: IndexedInv
 
 export function recordReturnedCallables(filePath: string, facts: ReturnedCallables): void {
   if (
+    !facts.callbackArguments &&
+    !facts.callbackInvocations &&
     !facts.factories &&
+    !facts.returnedNames &&
     !facts.identityReturns &&
     !facts.calls &&
     !facts.dynamicScopes &&

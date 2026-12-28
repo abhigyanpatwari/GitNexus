@@ -282,6 +282,10 @@ describe('read-only name lookup navigation', () => {
     const cases: [SourcePosition | Range, string | undefined][] = [
       [{ startLine: 4, startCol: 0 }, 'File:test.dart'],
       [{ startLine: 5, startCol: 0 }, undefined],
+      [{ startLine: 5, startCol: 0, endLine: 11, endCol: 1 }, undefined],
+      [{ startLine: 5, startCol: 0, endLine: 11, endCol: 2 }, 'File:test.dart'],
+      [{ startLine: 5, startCol: 0, endLine: 12, endCol: 0 }, 'File:test.dart'],
+      [{ startLine: 6, startCol: 0, endLine: 7, endCol: 6 }, undefined],
       [end, undefined],
       [{ ...end, endLine: 11, endCol: 1 }, undefined],
       [{ ...end, endLine: 11, endCol: 2 }, 'File:test.dart'],

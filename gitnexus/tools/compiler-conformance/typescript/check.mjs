@@ -1,4 +1,9 @@
-import { callbackTypeFacts, observeCallbackTypes, checkSignature } from './declared-callbacks.mjs';
+import {
+  callbackTypeFacts,
+  observeCallbackTypes,
+  checkSignature,
+  suppliedCallbacks,
+} from './declared-callbacks.mjs';
 import { availableParallelism } from 'node:os';
 import { callbackObserver, callbackReports } from './callback-publication.mjs';
 import { runResolutionChecks } from '../check-resolution.mjs';
@@ -8,6 +13,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runPipelineFromRepo } from '../../../dist/core/ingestion/pipeline.js';
+import { tsAppliedName } from '../../../dist/core/ingestion/languages/typescript/interpret.js';
 import { lookupNameClaim } from '../../../dist/core/ingestion/scope-resolution/scope/walkers.js';
 import { resolveDefGraphId } from '../../../dist/core/ingestion/scope-resolution/graph-bridge/ids.js';
 import { buildGraphNodeLookup } from '../../../dist/core/ingestion/scope-resolution/graph-bridge/node-lookup.js';
@@ -202,11 +208,9 @@ function recordRelationship(result, graph, relation, edge, context) {
   assert.ok(from && to, 'Unpublished endpoint: ' + edge.id);
   const kind = reportedRelation(relation, edge, to);
   if (!kind) return;
-  const { graphIdentity, callableIdentity, boundRanges, parameterRanges } = context;
+  const { graphIdentity, callableIdentity, boundRanges } = context;
   const site = relationshipSite(relation, edge, from.properties.filePath);
   const key = site && siteKey(site);
-  // The checker binds an indirect invocation through a parameter to its signature.
-  if (edge.reason === 'callable-value-flow' && parameterRanges.has(key)) return;
   const endpoints = { from: callableIdentity(from, kind === 'CALLS'), to: callableIdentity(to) };
   if (kind === 'CALLS' && site) {
     endpoints.site = site;
@@ -241,7 +245,6 @@ function graphReport(graph, bindings, options) {
   const context = {
     ...identities,
     boundRanges: new Set(boundCalls.map(siteKey)),
-    parameterRanges: new Set(parameterCalls.map(siteKey)),
   };
   for (const relation of graphRelations) {
     for (const edge of graph.iterRelationshipsByType(relation)) {
@@ -256,6 +259,25 @@ function siteKey(site) {
   return JSON.stringify([site.file, site.start, site.end]);
 }
 
+function checkMethodDeclarations(reference, edges) {
+  const key = (site, target) => JSON.stringify([site.file, site.start, site.end, target]);
+  const pending = new Map(
+    reference.methodDeclarations?.map(({ site, target, declaration }) => [
+      key(site, target),
+      declaration,
+    ]),
+  );
+  for (const { site, to, declaration } of edges) {
+    if (!site) continue;
+    const at = key(site, to);
+    // Without a normalized receiver the published target is already the
+    // declaration, including each overload of a merged interface.
+    assert.equal(declaration, pending.get(at) ?? to, 'Published CALLS declaration at ' + at);
+    pending.delete(at);
+  }
+  assert.equal(pending.size, 0, 'Missing published method declaration');
+}
+
 // Only an exact match at an unchecked construction site is outside the compiler's call contract.
 function compareCallObservations(reference, calls, freeCallSites, failures) {
   const constructedTargets = new Map(
@@ -263,9 +285,9 @@ function compareCallObservations(reference, calls, freeCallSites, failures) {
       .filter((site) => site.constructedTarget)
       .map((site) => [siteKey(site), site.constructedTarget]),
   );
-  const edges = calls.edges.filter(
-    ({ site, declaration }) => !site || constructedTargets.get(siteKey(site)) !== declaration,
-  );
+  const constructed = (site, target) =>
+    site && target !== undefined && constructedTargets.get(siteKey(site)) === target;
+  const edges = calls.edges.filter(({ site, declaration }) => !constructed(site, declaration));
   // Publication and lexical binding are independent observations. A missing
   // graph edge must not hide unrelated discrepancies in the same project.
   try {
@@ -278,27 +300,31 @@ function compareCallObservations(reference, calls, freeCallSites, failures) {
       })),
       freeCallSites,
     );
+    checkMethodDeclarations(reference, edges);
   } catch (error) {
     failures.push(error);
   }
   return {
     edges: edges.map(({ from, to }) => ({ from, to })),
-    sites: calls.sites.filter((site) => constructedTargets.get(siteKey(site)) !== site.target),
+    sites: calls.sites.filter((site) => !constructed(site, site.target)),
   };
 }
 
 // Free calls publish one edge per caller/target pair. Verify each contributing
 // range before aggregation independently of the lexical binding at that site.
 export function comparePublishedCalls(expected, published, freeCallSites) {
-  // Member calls and local aliases can share a target with a direct call.
+  // A member, alias or returned function can share a target with a direct call.
   // Only separate their compiler-proven spans if every site contributing
   // to the direct aggregate can be verified independently.
-  const members = new Set(
-    freeCallSites && expected.filter((call) => call.member || call.alias).map(siteKey),
+  // A wrapper and its inline callback can execute at the same source span.
+  // The alias selects the wrapper, while its callback has a separate receipt.
+  const row = (call) => JSON.stringify([siteKey(call), call.caller, call.target]);
+  const locatedTargets = new Set(
+    freeCallSites &&
+      expected.filter((call) => call.member || call.alias || call.calledResult).map(row),
   );
   const pair = (call) =>
-    JSON.stringify([call.caller, call.target, !!call.start && members.has(siteKey(call))]);
-  const row = (call) => JSON.stringify([siteKey(call), call.caller, call.target]);
+    JSON.stringify([call.caller, call.target, !!call.start && locatedTargets.has(row(call))]);
   const remaining = new Map();
   for (const call of expected) {
     const endpoints = pair(call);
@@ -359,7 +385,13 @@ function publishedParameterCalls(graph, calls, owners = null) {
   return calls.map(({ formal, ...site }) => {
     const annotation = signatures.get(formal.owner)?.[formal.index];
     assert.ok(annotation, 'Missing published parameter type at ' + formal.declaration);
-    return { ...site, target: JSON.stringify([formal.declaration, annotation]) };
+    // The graph stores the nominal name for typed parameters. A complete
+    // application also needs the original arguments from that same formal.
+    const spelling =
+      formal.spelling && tsAppliedName(formal.spelling) === annotation
+        ? formal.spelling
+        : annotation;
+    return { ...site, target: JSON.stringify([formal.declaration, spelling]) };
   });
 }
 
@@ -414,7 +446,8 @@ function verifyOrigins(choices, observed, origins) {
 // Keep the selected signatures in the original compiler report. Only the
 // comparison of executable calls needs one record per possible declaration.
 export function executableCallReport(reference, observed, origins, evidence = null) {
-  if (!reference.callableChoices && !reference.declaredCallbacks) return reference;
+  if (!reference.callableChoices && !reference.declaredCallbacks && !reference.callbackInputs)
+    return reference;
   const choices = reference.callableChoices ?? [];
   if (choices.length) verifyOrigins(choices, observed, origins);
   const signatures = reference.declaredCallbacks ?? [];
@@ -464,6 +497,11 @@ export function executableCallReport(reference, observed, origins, evidence = nu
   }
   assert.equal(pending.size, 0, 'Missing declaration-only invocation');
   assert.equal(bySite.size, 0, 'Missing selected signature');
+  for (const { site, caller, form } of suppliedCallbacks(reference, observed, evidence)) {
+    publishedCalls.push({ ...site, caller, ...form });
+    CALLS.sites.push(site);
+    CALLS.edges.push({ from: caller, to: site.target });
+  }
   return { ...reference, publishedCalls, CALLS };
 }
 
@@ -482,7 +520,12 @@ function parameterInvocations(file, indexes, reports, declared) {
     );
     if (!owner?.parameterTypes?.[site.parameterIndex]) continue;
     const name = site.binding.atRange;
+    const binding = scope.typeBindings.get(site.binding.name);
     formals.set(JSON.stringify([scope.id, site.binding.name]), {
+      spelling:
+        binding?.source === 'parameter-annotation'
+          ? (binding.declaredSpelling ?? binding.rawName)
+          : undefined,
       declaration: file.filePath + '#' + name.startLine + ':' + name.startCol,
       owner: file.filePath + '#' + site.ownerRange.startLine + ':' + site.ownerRange.startCol,
       index: site.parameterIndex,
@@ -579,18 +622,15 @@ function recordBindings(observation, reports, classes, methodReturns) {
     reports.parameterCalls.push(
       ...parameterInvocations(file, observation.indexes, reports, declared),
     );
-    for (const site of file.referenceSites) {
-      declared?.call(site);
-      const binding = observation.referenceBindings.get(site);
-      recordReferenceBinding(
-        file.filePath,
-        site,
-        binding,
-        observation.indexes.scopeTree,
-        definitions,
-        reports,
-      );
-    }
+    if (declared) for (const site of file.referenceSites) declared.call(site);
+  }
+  // A provider can select a declaration for a call on a returned value after
+  // lexical binding. Its full invocation is absent from the original captures.
+  const { scopeTree, nameFallbackFiles } = observation.indexes;
+  for (const [site, binding] of observation.referenceBindings) {
+    const file = scopeTree.getScope(site.inScope)?.filePath;
+    if (!file || nameFallbackFiles?.has(file) === false) continue;
+    recordReferenceBinding(file, site, binding, scopeTree, definitions, reports);
   }
 }
 

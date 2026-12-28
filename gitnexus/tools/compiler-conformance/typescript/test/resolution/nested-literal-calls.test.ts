@@ -147,6 +147,13 @@ export function hoisted() {
   ${box}
   invoke();
   ${save}
+}
+export function reassigned() {
+  let f = next;
+  const box = {run:first, replace(){this.run = f}};
+  f = third;
+  box.replace();
+  ${save}
 }`;
   const files = { 'one.ts': source, 'two.js': source };
   const expected = Object.keys(files).flatMap((file) => [
@@ -156,8 +163,29 @@ export function hoisted() {
     `Method:${file}:delegated.reset@8:59#0 -> Method:${file}:delegated.replace@8:28#0`,
     `Method:${file}:delegatedRead.check@12:87#0 -> Method:${file}:delegatedRead.read@12:59#0`,
     `Function:${file}:hoisted -> Function:${file}:hoisted.invoke@48:2`,
+    `Function:${file}:changed -> Method:${file}:changed.replace@3:54#0`,
+    `Function:${file}:reassigned -> Method:${file}:reassigned.replace@55:26#0`,
+    `Function:${file}:grouped -> Method:${file}:grouped.replace@15:54#0`,
+    `Function:${file}:separate -> Method:${file}:separate.replace@38:30#0`,
+    `Function:${file}:independent -> Method:${file}:independent.change@43:38#0`,
+    `Function:${file}:changed -> Function:${file}:next`,
+    `Function:${file}:grouped -> Function:${file}:next`,
+    `Function:${file}:bound -> Function:${file}:next`,
     'Function:' + file + ':between -> Function:' + file + ':third',
     'Function:' + file + ':overwritten -> Function:' + file + ':third',
   ]);
-  await assertCachedCalls(files, expected);
+  await assertCachedCalls(files, expected, ({ graph }) => {
+    for (const file of Object.keys(files)) {
+      for (const [caller, method, span] of [
+        ['changed', 'replace@3:54#0', '4:88:4:101'],
+        ['reassigned', 'replace@55:26#0', '58:2:58:15'],
+        ['grouped', 'replace@15:54#0', '16:88:16:103'],
+        ['separate', 'replace@38:30#0', '40:2:40:17'],
+        ['independent', 'change@43:38#0', '45:2:45:14'],
+      ]) {
+        const id = `rel:CALLS:Function:${file}:${caller}->Method:${file}:${caller}.${method}:${span}`;
+        assert.ok(graph.getRelationship(id), id);
+      }
+    }
+  });
 });

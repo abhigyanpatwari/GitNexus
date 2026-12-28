@@ -126,6 +126,9 @@ const projectedAnnotation = `[
   (lookup_type) @type-binding.type
   (intersection_type) @type-binding.type
   ${projectedImportType}
+  ((type_query "typeof" @_module.marker
+    (call_expression function: (import))) @type-binding.type @type.projection
+    (#eq? @_module.marker "typeof"))
   ((type_query
     "typeof" @_import.marker
     (instantiation_expression function: ${projectedImportType}))
@@ -175,7 +178,7 @@ const callablePairName = `[
   ]`;
 
 const methodNamePatterns = `(property_identifier) (string) (number)
-  (computed_property_name ${methodPropertyKeyQuery})`;
+  (computed_property_name ${methodPropertyKeyQuery}) (computed_property_name (identifier))`;
 const returnTypePatterns = `(type_identifier) (nested_type_identifier) (generic_type)
   (array_type) (readonly_type) (union_type) (conditional_type)`;
 
@@ -925,6 +928,21 @@ ${['required_parameter', 'optional_parameter']
   name: (identifier) @type-binding.name
   type: (type_annotation ${projectedAnnotation})) @type-binding.annotation
 
+;; Keep constructor aliases on the value path. For ambient declarations and
+;; object initializers, a written query names the same type as a literal key.
+${['!value', 'value: (object)']
+  .map(
+    (value) => `((variable_declarator
+  name: (identifier) @type-binding.name
+  type: (type_annotation
+    (type_query "typeof" @_value.marker
+      (member_expression object: (call_expression function: (import))
+        property: (property_identifier) @type-binding.type) @type.projection))
+  ${value}) @type-binding.annotation
+  (#eq? @_value.marker "typeof"))`,
+  )
+  .join('\n')}
+
 (variable_declarator
   name: (identifier) @type-binding.name
   type: (type_annotation
@@ -1433,6 +1451,12 @@ ${computedMethodKeyQuery}
 (pair
   key: (property_identifier) @reference.property-key
   value: (identifier) @reference.name @reference.value-ref)
+
+;; The provider unwraps a grouped identifier before checking ownership,
+;; just as for a bare identifier. Other expressions are not registrations.
+(pair
+  key: (property_identifier) @reference.property-key
+  value: (parenthesized_expression) @reference.value-ref)
 
 (object
   (shorthand_property_identifier) @reference.name @reference.property-key @reference.value-ref)

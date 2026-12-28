@@ -1,5 +1,7 @@
 import {
+  declarationSlotsAt,
   makeScopeId,
+  type TypeBindingTakeover,
   soleBindingDefinition,
   type CallResultAssignmentSite,
   type IndexOperand,
@@ -147,6 +149,28 @@ function matchingDefault(
   );
 }
 
+// Keep the alias in its declaration scope. A matching initializer can
+// supply the undefined arm of a tuple element, never its null arm.
+function defaultedAliasSlot(
+  source: TypeRef,
+  actual: Extract<TupleDefault, object> | undefined,
+  indexes: ScopeResolutionIndexes,
+) {
+  if (!actual || actual.optional) return source;
+  const alias = projectedCollectionAlias(source.rawName, source, indexes);
+  if (alias?.kind === 'union') {
+    const matches = nonNullableArms(alias.source.rawName).some((rawName) =>
+      matchingDefault(actual.owner, { ...alias.source, rawName }, indexes, false),
+    );
+    if (!matches) return;
+  } else if (alias?.kind === 'nullable') {
+    if (!matchingDefault(actual.owner, alias.source, indexes, false)) return;
+    if ('undefinedOnly' in alias && alias.undefinedOnly)
+      return atSource(source, alias.source, alias.source.rawName);
+  } else return source;
+  return { ...source, definedTupleDefault: true };
+}
+
 function defaultedSlot(
   fallback: string,
   binding: TypeRef,
@@ -166,18 +190,7 @@ function defaultedSlot(
       normalizeDestructureParamType(spelling, actual?.optional === false, true) ?? spelling;
     return { ...source, declaredSpelling, nullableTuple: true };
   }
-  if (!inferred && !spelling) {
-    const alias = projectedCollectionAlias(source.rawName, source, indexes);
-    if (
-      actual?.optional === false &&
-      alias?.kind === 'nullable' &&
-      'undefinedOnly' in alias &&
-      alias.undefinedOnly &&
-      matchingDefault(actual.owner, alias.source, indexes, false)
-    )
-      return atSource(source, alias.source, alias.source.rawName);
-    return source;
-  }
+  if (!inferred && !spelling) return defaultedAliasSlot(source, actual, indexes);
   if (!actual || !matchingDefault(actual.owner, source, indexes, inferred)) return;
   return actual.optional ? source : { ...source, declaredSpelling: undefined };
 }
@@ -834,30 +847,93 @@ export function mapLookupResult(
   if (source) return mapLookupValue(source, indexes, key);
 }
 
-/** Only the original const declaration can carry a saved result. */
+function endsAtCall(binding: TypeRef, call: Range): boolean {
+  return (
+    binding.bindingRange?.endLine === call.endLine && binding.bindingRange.endCol === call.endCol
+  );
+}
+
+/** A propagated annotation belongs to the factory. Check its result against
+ * the local binding at the write, keeping the factory's type lookup scope. */
+function bindAssignedReturn(use: CallResultAssignmentSite, indexes: ScopeResolutionIndexes) {
+  if (use.element) return;
+  const scope = indexes.scopeTree.getScope(use.inScope);
+  const spans = scope?.typeBindingTakeovers?.get(use.lhs) as TypeBindingTakeover[] | undefined;
+  if (!spans) return;
+  const slots = declarationSlotsAt(spans, use.callSite);
+  if (!slots) return;
+  const binding = spans[slots[0]].type;
+  if (binding?.source !== 'return-annotation' || !endsAtCall(binding, use.callSite)) return;
+  const type: TypeRef = { ...binding, source: 'assignment-inferred' };
+  for (const i of slots) spans[i] = { ...spans[i], type };
+}
+
+/** Only the binding whose initializer ends at this call can carry its result. */
 export function saveMemberResult(
   use: CallResultAssignmentSite,
   site: ReferenceSite,
-  source: Pick<TypeRef, 'declaredAtScope' | 'lookupPosition'>,
+  source: Pick<TypeRef, 'declaredAtScope' | 'lookupPosition' | 'lookupPurpose'>,
   name: string,
   indexes: ScopeResolutionIndexes,
-) {
-  const bindings = indexes.scopeTree.getScope(use.inScope)?.typeBindings as Map<string, TypeRef>;
-  const binding = bindings?.get(use.lhs);
-  if (
-    binding?.source === 'assignment-inferred' &&
-    binding.rawName === site.explicitReceiver?.name + '.' + site.name &&
-    binding.bindingRange?.endLine === site.atRange.endLine &&
-    binding.bindingRange?.endCol === site.atRange.endCol
-  ) {
-    const result = atSource(binding, source, name);
-    bindings.set(
-      use.lhs,
-      binding.awaited ? { ...result, awaited: undefined, source: 'receiver-propagated' } : result,
-    );
-    return true;
+): TypeRef | undefined {
+  const scope = indexes.scopeTree.getScope(use.inScope);
+  if (!scope) return;
+  const bindings = scope.typeBindings as Map<string, TypeRef>;
+  const spans = scope.typeBindingTakeovers?.get(use.lhs) as TypeBindingTakeover[] | undefined;
+  const slots = spans && declarationSlotsAt(spans, site.atRange);
+  const slot = spans && slots && spans[slots[0]];
+  const binding = slot ? slot.type : bindings.get(use.lhs);
+  const result = memberResultBinding(binding, site, source, name, slot?.declaration);
+  if (!result) return;
+  if (spans && slots) {
+    for (const i of slots) spans[i] = { ...spans[i], type: result };
+  } else bindings.set(use.lhs, result);
+  return result;
+}
+
+function memberResultBinding(
+  binding: TypeRef | undefined,
+  site: ReferenceSite,
+  source: Pick<TypeRef, 'declaredAtScope' | 'lookupPosition' | 'lookupPurpose'>,
+  name: string,
+  declaration: Range | undefined,
+): TypeRef | undefined {
+  // A namespace call reserves its span without assuming the public member
+  // is a factory. Fill it only from the invocation selected at that span.
+  if (!binding) {
+    if (!declaration || !site.explicitReceiver) return;
+    const selected: TypeRef = {
+      rawName: name,
+      bindingRange: declaration,
+      declaredAtScope: source.declaredAtScope,
+      lookupPosition: source.lookupPosition,
+      source: 'assignment-inferred',
+      lookupPurpose: 'type',
+    };
+    return endsAtCall(selected, site.atRange) ? selected : undefined;
   }
-  return false;
+  if (!endsAtCall(binding, site.atRange)) return;
+  // A call through a parameter starts with the propagated type of the
+  // parameter itself. Only its initializer can supply a different result.
+  if (!site.explicitReceiver && binding.source === 'parameter-annotation')
+    return { ...atSource(binding, source, name), source: 'receiver-propagated' };
+  if (
+    binding.source !== 'assignment-inferred' ||
+    binding.rawName !==
+      (site.explicitReceiver ? site.explicitReceiver.name + '.' + site.name : site.name)
+  )
+    return;
+  const result = atSource(binding, source, name);
+  // The claim walker checks a write against the owner at its assignment.
+  // A receiver-propagated declaration would instead have to overlap the let.
+  if (declaration && !binding.awaited) {
+    // An inferred constructor argument is a value even when a type parameter
+    // with the same name supplies a different constraint.
+    return source.lookupPurpose === 'value' ? { ...result, lookupPurpose: 'value' } : result;
+  }
+  return binding.awaited || !site.explicitReceiver
+    ? { ...result, awaited: undefined, source: 'receiver-propagated' }
+    : result;
 }
 
 /** A proven built-in projection takes precedence. A custom receiver needs
@@ -929,15 +1005,27 @@ function savedField(
     slot === (source.declaredSpelling ?? source.rawName)
   )
     source = projectTuple(source.declaredAtScope, source, slot);
-  const result = source && projectedFieldType(source, key, indexes, binding.declaredAtScope);
-  if (result)
-    return {
-      ...binding,
-      rawName: result.declaredSpelling,
-      lookupPurpose: 'type' as const,
-      declaredAtScope: result.scope,
-      lookupPosition: result.position,
-    };
+  const result =
+    source &&
+    projectedFieldType(
+      source,
+      key,
+      indexes,
+      binding.declaredAtScope,
+      undefined,
+      binding.rawName.includes('?.'),
+    );
+  if (!result) return;
+  const { declaredSpelling } = result;
+  const rawName = stripNullableUnion(declaredSpelling);
+  return {
+    ...binding,
+    rawName,
+    ...(rawName !== declaredSpelling ? { declaredSpelling, nullableField: true } : {}),
+    lookupPurpose: 'type' as const,
+    declaredAtScope: result.scope,
+    lookupPosition: result.position,
+  };
 }
 
 function populateFileRangeBindings(file: ParsedFile, indexes: ScopeResolutionIndexes) {
@@ -955,7 +1043,9 @@ function populateFileRangeBindings(file: ParsedFile, indexes: ScopeResolutionInd
       inlineTuples,
     );
   }
+  let positional = false;
   for (const scope of file.scopes) {
+    positional ||= !!scope.typeBindingTakeovers;
     const bindings = scope.typeBindings as Map<string, TypeRef>;
     for (const [name, binding] of bindings) {
       const spelling = binding.declaredSpelling ?? binding.rawName;
@@ -975,6 +1065,8 @@ function populateFileRangeBindings(file: ParsedFile, indexes: ScopeResolutionInd
       }
     }
   }
+  if (positional)
+    file.callResultAssignmentSites?.forEach((use) => bindAssignedReturn(use, indexes));
 }
 
 /** Resolve positional binding facts once the iterable and type aliases have been bound. */

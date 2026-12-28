@@ -61,7 +61,7 @@
  * `import './polyfill'` as a module-reachability dependency only).
  */
 
-import type { Capture, CaptureMatch } from 'gitnexus-shared';
+import type { Capture, CaptureMatch, NameClaim } from 'gitnexus-shared';
 import type Parser from 'tree-sitter';
 import { afterTrivia, isModuleBinding, literalMethodName, unwrapLiteral } from './identifiers.js';
 import type { Change } from './syntax-recovery.js';
@@ -78,6 +78,12 @@ import {
   decodeIdentifierEscapes,
   decodeStringLiteral,
 } from '../../utils/ecmascript-literals.js';
+
+/** Erased imports cannot supply a runtime value, even through constructor fallback. */
+export function addImportClaim(claims: NameClaim[], claim: NameClaim): void {
+  claims.push(claim);
+  if (claim.purpose === 'type') claims.push({ ...claim, kind: 'blocked', purpose: 'value' });
+}
 
 type ImportKind =
   | 'default'
@@ -579,6 +585,10 @@ function resolutionMode(object: SyntaxNode | undefined | null): Capture | null {
   const value = entries[0].childForFieldName('value');
   if (key?.type !== 'string' || value?.type !== 'string') return null;
   if (decodeStringLiteral(key.text) !== 'resolution-mode') return null;
+  return resolutionModeValue(value);
+}
+
+function resolutionModeValue(value: SyntaxNode): Capture | null {
   const loader = decodeStringLiteral(value.text);
   if (loader === 'import' || loader === 'require') {
     return syntheticCapture('@import.loader', value, loader);
@@ -1060,20 +1070,7 @@ export function importTypeMember(call: SyntaxNode): boolean {
 }
 
 export function validImportTypeArguments(call: SyntaxNode): boolean {
-  const args = call.childForFieldName('arguments');
-  if (!args || args.hasError) return false;
-  const tokens = args.children.filter((node) => node.type !== 'comment');
-  const first = tokens[1];
-  if (first?.type !== 'string') return false;
-  if (tokens.length === 3) return true;
-  const options = tokens[3];
-  return (
-    tokens.length === 5 &&
-    tokens[2].type === ',' &&
-    options.type === 'object' &&
-    options.namedChildren.filter((node) => node.type !== 'comment').length === 1 &&
-    typeImportOptions(first) !== null
-  );
+  return typeImportOptions(call) !== null;
 }
 
 // Skip the remaining operands already grouped by the grammar. A comparison
@@ -1189,12 +1186,36 @@ function groupedImportType(call: SyntaxNode) {
   return token?.type === 'as' || token?.type === 'satisfies';
 }
 
+// The typed grammars allow import("m") directly in a type query, but
+// only a member of the call can take type arguments. A zero-width member
+// keeps the import and its arguments intact, with no source identifier.
+const unqualifiedImport = '._';
+
+function projectImportApplication(call: SyntaxNode, source: string, changes: Change[]) {
+  const parent = call.parent;
+  if (parent?.type === 'member_expression' || call.hasError) return false;
+  if (!parent?.isError && !importTypeMember(call)) return false;
+  const at = afterTrivia(call.tree.rootNode, source, call.endIndex);
+  const applied = source[at] === '<';
+  if (!applied && (source[at] !== '[' || parent?.type === 'type_query')) return false;
+  if (
+    /[\r\n\u2028\u2029]/u.test(source.slice(call.endIndex, at)) ||
+    !validImportTypeArguments(call)
+  )
+    return false;
+  if (parent?.type !== 'type_query')
+    changes.push({ at: call.startIndex, end: call.startIndex, token: 'typeof ' });
+  if (applied) changes.push({ at, end: at, token: unqualifiedImport });
+  return true;
+}
+
 function importTypeSuffixChange(
   call: SyntaxNode,
   source: string,
   checkPrefix: boolean,
   changes: Change[],
 ) {
+  if (projectImportApplication(call, source, changes)) return;
   if (checkPrefix && groupedImportType(call) && validImportTypeArguments(call)) {
     const at = call.startIndex;
     changes.push({ at, end: at, token: '|typeof ' });
@@ -1311,11 +1332,28 @@ function importTypeArgument(query: SyntaxNode, token: string) {
   return arg.parent?.type === 'rest_type' && query.firstNamedChild?.startIndex === query.startIndex;
 }
 
+function validImportApplication(marker: SyntaxNode) {
+  if (marker.type !== '<' || marker.parent?.type !== 'type_arguments') return false;
+  const application = marker.parent.parent;
+  const target = application?.childForFieldName('function');
+  const name = target?.lastNamedChild;
+  return (
+    application?.type === 'instantiation_expression' &&
+    application.parent?.type === 'type_query' &&
+    validImportTypeBoundary(application.parent) &&
+    target?.type === 'member_expression' &&
+    target.childForFieldName('object')?.childForFieldName('function')?.type === 'import' &&
+    name?.type === 'property_identifier' &&
+    name.startIndex === name.endIndex
+  );
+}
+
 // Reject unary expressions and require the synthetic marker to disappear
 // completely when the parser's offsets are restored.
 export function validImportTypeChanges(root: SyntaxNode, changes: readonly Change[]): boolean {
   return changes.every(({ at, token }) => {
     const marker = root.descendantForIndex(at);
+    if (token === unqualifiedImport) return validImportApplication(marker);
     const query = marker.parent;
     if (token === '|' || token === '|typeof ')
       return (
@@ -1338,12 +1376,41 @@ export function validImportTypeChanges(root: SyntaxNode, changes: readonly Chang
   });
 }
 
-function typeImportOptions(first: SyntaxNode): Capture | null | undefined {
-  let options = first.nextNamedSibling;
-  while (options?.type === 'comment') options = options.nextNamedSibling;
-  if (!options) return;
-  if (options.type !== 'object') return null;
-  return resolutionMode(moduleOption(options, 'with'));
+function typeImportOptions(call: SyntaxNode): Capture | null | undefined {
+  const args = call.childForFieldName('arguments');
+  if (!args || args.hasError) return null;
+  const tokens = args.children.filter((node) => node.type !== 'comment');
+  if (tokens[1]?.type !== 'string') return null;
+  if (tokens.length === 3) return;
+  const options = tokens[3];
+  if (tokens.length !== 5 || tokens[2].type !== ',' || options.type !== 'object') return null;
+  const [clause, extra] = options.namedChildren.filter((node) => node.type !== 'comment');
+  if (extra || clause?.type !== 'pair' || clause.childForFieldName('key')?.text !== 'with')
+    return null;
+  const attributes = clause.childForFieldName('value');
+  if (attributes?.type !== 'object') return null;
+  return inlineImportMode(attributes);
+}
+
+// Inline import types allow other string attributes. The first resolution-mode
+// chooses the loader. Without one, use the importing file's ordinary mode.
+function inlineImportMode(attributes: SyntaxNode) {
+  let mode: SyntaxNode | undefined;
+  for (const entry of attributes.namedChildren) {
+    if (entry.type === 'comment') continue;
+    const key = entry.childForFieldName('key');
+    const value = entry.childForFieldName('value');
+    if (entry.type !== 'pair' || value?.type !== 'string') return null;
+    if (key?.type === 'property_identifier') continue;
+    if (key?.type !== 'string') return null;
+    if (decodeStringLiteral(key.text) === 'resolution-mode') mode ??= value;
+  }
+  return mode && resolutionModeValue(mode);
+}
+
+/** Only a string or a template without substitutions denotes a fixed path. */
+export function literalModuleSpecifier(node: SyntaxNode): string | undefined {
+  if (node.type === 'string' || node.type === 'template_string') return literalMethodName(node);
 }
 
 function splitDynamicImport(callNode: SyntaxNode): CaptureMatch[] {
@@ -1351,10 +1418,7 @@ function splitDynamicImport(callNode: SyntaxNode): CaptureMatch[] {
   //   function: (import)                   — named leaf node in tree-sitter-typescript
   //   arguments: (arguments (string) ...)  — first arg is the path
   //
-  // When the argument is a string literal, preserve its value. When it's
-  // anything else (variable, template literal, member access), surface
-  // the raw text for diagnostics and let `interpretTsImport` emit
-  // `dynamic-unresolved` with a `targetRaw` hint.
+  // Keep the spelling of unresolved expressions for diagnostics.
   const args = callNode.childForFieldName('arguments');
   if (args === null) {
     return [
@@ -1380,10 +1444,10 @@ function splitDynamicImport(callNode: SyntaxNode): CaptureMatch[] {
     ];
   }
 
-  if (firstArg.type === 'string') {
-    const source = stripQuotes(firstArg.text);
+  const source = literalModuleSpecifier(firstArg);
+  if (source !== undefined) {
     if (importTypeMember(callNode)) {
-      const loader = typeImportOptions(firstArg);
+      const loader = typeImportOptions(callNode);
       if (loader === null) return [];
       const match = buildImportMatch(callNode, {
         kind: 'side-effect',
@@ -1422,26 +1486,10 @@ function splitDynamicImport(callNode: SyntaxNode): CaptureMatch[] {
 
 function extractSource(stmtNode: SyntaxNode): string | null {
   // Both `import_statement` and `export_statement` expose the module
-  // path through the `source:` field. It's typed as `string` in the
-  // grammar; we strip its surrounding quotes.
+  // path through the `source:` field. Resolution uses its string value.
   const sourceField = stmtNode.childForFieldName('source');
   if (sourceField === null || sourceField.type !== 'string') return null;
-  return stripQuotes(sourceField.text);
-}
-
-function stripQuotes(raw: string): string {
-  const trimmed = raw.trim();
-  if (trimmed.length < 2) return trimmed;
-  const first = trimmed.charAt(0);
-  const last = trimmed.charAt(trimmed.length - 1);
-  if (
-    (first === '"' && last === '"') ||
-    (first === "'" && last === "'") ||
-    (first === '`' && last === '`')
-  ) {
-    return trimmed.slice(1, -1);
-  }
-  return trimmed;
+  return decodeStringLiteral(sourceField.text);
 }
 
 export function buildImportMatch(stmtNode: SyntaxNode, spec: ImportSpec): CaptureMatch {

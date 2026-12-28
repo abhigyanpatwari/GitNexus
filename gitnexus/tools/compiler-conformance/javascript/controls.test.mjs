@@ -92,6 +92,52 @@ export function use() { open(); { const open = Tools.open; open(); } }
   );
 });
 
+test('checkJs follows saved and returned calls by declaration beside direct calls', async (t) => {
+  const root = mkdtempSync(path.join(tmpdir(), 'gitnexus-js-returned-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(
+    path.join(root, 'app.js'),
+    `function run(){ return 1; }
+function pick(){return run}
+export function execute(){const saved=pick();return run()+saved()+pick()()}
+export function copied(){const alias=run;return alias()}
+export function shadow(){function run(){return 2} return pick()()+run()}
+export function same(){const Alias=run; {const run=Alias; return run()}}`,
+  );
+  const names = new Set(['run', 'pick']);
+  const files = ['app.js'];
+  const fixture = { project: 'returned', root, names, files, sites: 10, edges: 7 };
+  const expected = javascriptReport(fixture);
+  const observed = await javascriptGraphReport(root, names, files);
+  checkReports(fixture, expected, observed);
+  checkJavaScriptPublications(expected, observed);
+  const indirect = expected.publishedCalls.filter((call) => call.alias || call.calledResult);
+  assert.deepEqual(
+    indirect.map(({ start, end, target, alias, calledResult }) => [
+      start,
+      end,
+      target,
+      alias?.start ?? calledResult.end,
+    ]),
+    [
+      ['3:58', '3:65', 'app.js#1:0', '3:32'],
+      ['3:66', '3:74', 'app.js#1:0', '3:72'],
+      ['4:48', '4:55', 'app.js#1:0', '4:31'],
+      ['5:57', '5:65', 'app.js#1:0', '5:63'],
+      ['6:65', '6:70', 'app.js#1:0', '6:47'],
+    ],
+  );
+  const check = (edges) => checkJavaScriptPublications(expected, { ...observed, edges });
+  const { edges } = observed;
+  const outer = edges.find((edge) => edge.site?.end === '3:74');
+  assert.ok(outer);
+  const rest = edges.filter((edge) => edge !== outer);
+  assert.throws(() => check(rest), /Missing published/);
+  assert.throws(() => check([...edges, outer]), /Duplicate published/);
+  assert.throws(() => check([...rest, { ...outer, to: 'app.js#5:25' }]), /Unexpected published/);
+  assert.throws(() => check([...rest, { ...outer, from: 'app.js#5:7' }]), /Unexpected published/);
+});
+
 test('checkJs separates a literal element alias from direct calls and runtime keys', async (t) => {
   const root = mkdtempSync(path.join(tmpdir(), 'gitnexus-js-bracket-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));

@@ -21,6 +21,7 @@ import type {
   ParsedImport,
   ParsedTypeBinding,
   ScopeId,
+  TypeParameter,
   TypeRef,
 } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
@@ -471,6 +472,32 @@ export function tsReceiverName(spelling: string): string | undefined {
   const base = stripNullableUnion(spelling);
   if (base !== spelling && (SIMPLE_IDENT_RE.test(base) || QUALIFIED_NAME.test(base))) return base;
   return tsAppliedName(base);
+}
+
+/** Resolve a named slot without turning an opaque argument into its default.
+ * A supplied type belongs to the application, a default to the declaration. */
+export function appliedTypeParameter(
+  parameters: readonly TypeParameter[],
+  spelling: string,
+  parameter: string,
+) {
+  const slot = parameters.findIndex((entry) => entry.name === parameter);
+  if (slot < 0) return;
+  const supplied = typeApplicationArguments(spelling);
+  if (supplied && supplied.length > parameters.length) return null;
+  // Defaults may refer to earlier slots. Walk back once and stop as soon
+  // as the caller supplied the argument, even for a same-spelled type.
+  let name = parameter;
+  for (let i = slot; i >= 0; i--) {
+    if (parameters[i].name !== name) continue;
+    const explicit = supplied?.[i];
+    if (explicit !== undefined) return explicit ? { text: explicit, defaulted: false } : null;
+    const fallback = parameters[i].defaultType;
+    if (!fallback) return null;
+    name = fallback;
+  }
+  if (parameters.some((entry) => entry.name === name)) return null;
+  return { text: name, defaulted: true };
 }
 
 /** Resolve only a complete application at member lookup. The class still owns

@@ -256,18 +256,20 @@ function executableCallbacks(reference, owners, results, callers) {
       assert.equal(edge.to, site.target);
       results.delete(key(call));
     }
+    // Project the callback from the invocation span. Member and alias
+    // evidence belongs to the callee selected by the checker alone.
     const target = result && declaration(result.bodies[0]);
     if (target && result.bodies.length === 1) {
       CALLS.sites.push({ ...site, target });
       CALLS.edges.push({ from: caller, to: target });
-      publishedCalls.push({ ...call, caller, target });
+      publishedCalls.push({ ...site, caller, target });
     } else {
       CALLS.sites.push(site);
       CALLS.edges.push({ ...edge, from: caller });
       publishedCalls.push({ ...call, caller });
       if (target) {
         CALLS.edges.push({ from: caller, to: target });
-        publishedCalls.push({ ...call, caller, target });
+        publishedCalls.push({ ...site, caller, target });
       }
     }
   }

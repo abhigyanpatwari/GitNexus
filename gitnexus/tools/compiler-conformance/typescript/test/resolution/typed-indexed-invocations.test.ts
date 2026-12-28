@@ -9,6 +9,8 @@ const source = `class User {
   save() { return this.marker; }
   pair(left: User, right: { id: number, name: string }) { return left.marker + right.id; }
   get reader() { return (x: number) => x; }
+  get nestedReader() { return (fn: (...values: number[]) => number) => fn(1); }
+  get tupleReader() { return ([first, ...rest]: number[]) => first + rest.length; }
   get typedReader(): (x: number) => number { return x => x; }
   get value() { return 1; }
 }
@@ -26,6 +28,8 @@ function missingReaderArg(v: User[]) { return v[0].reader(); }
 function wrongEmptyReader(v: User[]) { return v[0].reader(...[] as const); }
 function wrongSpareReader(v: User[]) { return v[0].reader(...([1, 2] as const)); }
 function wrongSparseReader(v: User[]) { return v[0].reader(...[1, ,] as const); }
+function wrongNestedReader(v: User[], fn: () => number) { return v[0].nestedReader(fn, fn); }
+function wrongTupleReader(v: User[]) { return v[0].tupleReader([1], [2]); }
 function wrongGetter(v: User[]) { return v[0].value(); }
 function wrongNoncallable(v: User[]) { return v[0].marker(); }
 function validInvoke(v: User[]) { return v[0].handler(); }
@@ -34,6 +38,8 @@ function validWritten(v: User[]) { return v[0].written('x'); }
 function validOptional(v: User[]) { return v[0].optional(); }
 function validRest(v: User[]) { return v[0].rest(1, 2); }
 function validSpread(v: User[], empty: []) { return v[0].save(...empty); }
+function validNestedReader(v: User[], fn: () => number) { return v[0].nestedReader(fn); }
+function validTupleReader(v: User[]) { return v[0].tupleReader([1,2]); }
 function validReader(v: User[]) { return v[0].reader(7); }
 function validTypedReader(v: User[]) { return v[0].typedReader(7); }
 function validReaderSpread(v: User[], one: [number]) { return v[0].reader(...one); }
@@ -69,6 +75,8 @@ for (const [file, text] of [
         ['wrongObjectSpread', 'pair'],
         ['wrongObjectCount', 'save'],
         ['wrongReader', 'reader'],
+        ['wrongNestedReader', 'nestedReader'],
+        ['wrongTupleReader', 'tupleReader'],
         ['missingReaderArg', 'reader'],
         ['wrongEmptyReader', 'reader'],
         ['wrongSpareReader', 'reader'],
@@ -86,6 +94,8 @@ for (const [file, text] of [
         ['validSpread', 'save'],
         ['validMerged', 'save'],
         ['validReader', 'reader'],
+        ['validNestedReader', 'nestedReader'],
+        ['validTupleReader', 'tupleReader'],
         ['validTypedReader', 'typedReader'],
         ['validReaderSpread', 'reader'],
         ['validReadonlySpread', 'reader'],

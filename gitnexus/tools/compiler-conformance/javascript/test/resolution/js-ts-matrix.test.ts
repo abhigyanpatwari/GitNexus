@@ -387,8 +387,29 @@ test('the matrix retains function type signatures separately from executable cal
   const row = await auditProject('lang-resolution/typescript-hof-callbacks');
   assert.equal(row.status, 'PASS', row.graphError);
   assert.equal(row.expected.CALLS.sites.length, 20);
-  assert.equal(row.actual.CALLS.sites.length, 15);
-  assert.equal(row.executableCalls.sites.length, 15);
+  const file = 'src/query-hook.ts';
+  const site = { file, start: '8:9', end: '8:23' };
+  const target = file + '#16:13';
+  const from = file + '#7:24';
+  // The signature on opts describes the call. The argument supplies its body.
+  for (const { sites } of [row.actual.CALLS, row.executableCalls]) {
+    const matches = sites.filter(
+      (s: { file: string; start: string }) => s.file === file && s.start === site.start,
+    );
+    assert.equal(sites.length - matches.length, 15);
+    assert.deepEqual(matches, [{ ...site, status: 'resolved', target }]);
+  }
+  assert.deepEqual(
+    row.publishedCalls.filter((edge: { from: string }) => edge.from === from),
+    [{ from, to: target, site, declaration: target }],
+  );
+  assert.deepEqual(
+    row.declaredEvidence.inputs.filter(
+      (item: { file: string; property?: string }) =>
+        item.file === file && item.property === 'queryFn',
+    ),
+    [{ file, source: '16:13-16:30', call: '15:2-18:4', index: 0, property: 'queryFn' }],
+  );
   assert.equal(row.actual.PARAMETER_CALLS.sites.length, 1);
   assert.deepEqual(
     row.expected.declaredCallbacks

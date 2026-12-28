@@ -534,6 +534,7 @@ test('callback ownership follows the named function and keeps adjacent actions s
     'src/control.ts#6:22 @6:45-6:57 -> src/helpers.ts#6:25',
     'src/promise-ctor.ts#7:20 @9:14-9:26 -> src/helpers.ts#6:25',
     'src/promise-map.ts#7:22 @8:35-8:47 -> src/helpers.ts#6:25',
+    'src/query-hook.ts#7:24 @8:9-8:23 -> src/query-hook.ts#16:13',
     'src/query-hook.ts#14:26 @15:2-18:4 -> src/query-hook.ts#7:24',
     'src/query-hook.ts#16:13 @16:19-16:30 -> src/helpers.ts#4:25',
     'src/store.ts @39:24-39:41 -> src/store.ts#12:22',

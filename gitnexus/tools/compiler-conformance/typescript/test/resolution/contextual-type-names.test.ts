@@ -161,3 +161,72 @@ export function outer<T extends number>(item: T): 'number' {
   assert.equal(warm.pipeline.parseCacheHitFileCount, 1);
   assert.deepEqual(warm.counts, cold.counts);
 });
+
+test('split lexical bindings and exported contextual let names retain exact callers', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-lexical-binding-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const repo = path.join(root, 'repo');
+  fs.mkdirSync(repo);
+  fs.writeFileSync(
+    path.join(repo, 'tsconfig.json'),
+    JSON.stringify({
+      compilerOptions: {
+        checkJs: true,
+        allowJs: true,
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        jsx: 'preserve',
+        noEmit: true,
+        strict: true,
+        types: [],
+      },
+    }),
+  );
+  for (const ext of ['js', 'ts', 'tsx']) {
+    fs.writeFileSync(
+      path.join(repo, 'line-' + ext + '.' + ext),
+      `function work(){return 1}
+function pick(){return 2}
+export function use(){
+ let
+ pick = () => work();
+ return pick();
+}
+export function outer(){return pick()}`,
+    );
+    fs.writeFileSync(
+      path.join(repo, 'trivia-' + ext + '.' + ext),
+      `function work(){return 1}
+export function use(){
+  let // line
+  pick = () => work();
+  return pick();
+}`,
+    );
+    fs.writeFileSync(
+      path.join(repo, 'lib-' + ext + '.' + ext),
+      `function work(){return 1}
+let as = () => work();
+let satisfies = () => work();
+export { as as start, satisfies };`,
+    );
+    fs.writeFileSync(
+      path.join(repo, 'app-' + ext + '.' + ext),
+      `import {start,satisfies as other} from './lib-${ext}.js';
+export function call(){return start()+other()}`,
+    );
+  }
+  const identity = await runtimeParseIdentity();
+  const cache = await loadParseCache(root, identity, root);
+  const cold = await compareProject(repo, { workerPoolSize: 1, parseCache: cache });
+  assert.equal(cold.pipeline.usedWorkerPool, true);
+  assert.equal(cold.counts.CALLS, 27);
+  await saveParseCache(root, cache);
+  const warm = await compareProject(repo, {
+    workerPoolSize: 1,
+    parseCache: await loadParseCache(root, identity, root),
+  });
+  assert.equal(warm.pipeline.usedWorkerPool, false);
+  assert.equal(warm.pipeline.parseCacheHitFileCount, 12);
+  assert.deepEqual(warm.counts, cold.counts);
+});

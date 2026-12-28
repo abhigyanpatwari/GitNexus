@@ -42,11 +42,15 @@ import {
   topLevelDeclarationsAreProgramGlobal,
   type ModuleConfig,
 } from './module-exports.js';
+import { NODE_TS_EXTENSIONS, NODE_TYPE_EXTENSIONS } from './file-candidates.js';
 import { owningPackage, type NodeWorkspacePackages } from './workspace-packages.js';
 
 // Declaration binding receives both indexes. Either can be null outside a configured project.
 type Projects = Required<ModuleConfig>;
-const projectsByFiles = new WeakMap<readonly ParsedFile[], Projects | undefined>();
+const projectsByFiles = new WeakMap<
+  readonly ParsedFile[],
+  { config: Projects | undefined; globals: boolean }
+>();
 // TypeScript 7 enables strict checking by default. Keep only files for which
 // resolution can differ, using the same program membership as global names.
 export type CallNullMode = 'loose' | 'strict' | 'exact';
@@ -235,7 +239,7 @@ export function rememberDeclarationProjects(
   files: readonly ParsedFile[],
   config: Projects | undefined,
 ) {
-  if (
+  const globals =
     config?.tsconfigs?.scopes.some(
       (scope) =>
         projectNullMode(scope) !== 'strict' || acceptsImplicitAny(scope) || checksIndexes(scope),
@@ -243,11 +247,34 @@ export function rememberDeclarationProjects(
     files.some((file) => {
       const scope = declarationScope(file.captureSideChannel);
       return scope && (scope.globalNames.length || scope.scriptNames?.length);
-    })
-  ) {
-    projectsByFiles.set(files, config);
-  } else {
-    projectsByFiles.delete(files);
+    });
+  projectsByFiles.set(files, { config, globals });
+}
+
+/** Different programs may assign different source orders to the same methods. */
+export function singleRootProgram(files: readonly ParsedFile[]) {
+  const scopes = projectsByFiles.get(files)?.config?.tsconfigs?.scopes;
+  if (scopes?.length === 1 && !scopes[0].dir) return scopes[0];
+}
+
+/** A path directive names a file. Only extensionless paths get probes.
+ * The compiler never tries package entries, an index, or JS-to-TS substitution. */
+export function referencePath(
+  file: string,
+  reference: string,
+  paths: Pick<ReadonlySet<string>, 'has'>,
+  project?: TsconfigScope,
+) {
+  if (!reference || /^(?:[/\\]|[a-z]:)/i.test(reference)) return;
+  const target = path.posix.join(path.posix.dirname(file), reference.replaceAll('\\', '/'));
+  const allowJs = project?.allowJs ?? project?.checkJs;
+  if (path.posix.basename(target).includes('.')) {
+    if (allowJs === false && /\.[cm]?jsx?$/i.test(target)) return;
+    return paths.has(target) ? target : undefined;
+  }
+  for (const extension of allowJs ? NODE_TS_EXTENSIONS : NODE_TYPE_EXTENSIONS) {
+    const candidate = target + extension;
+    if (paths.has(candidate)) return candidate;
   }
 }
 
@@ -288,15 +315,20 @@ function includeDependencies(
   members: Set<ParsedFile>,
   byPath: ReadonlyMap<string, ParsedFile>,
   indexes: ScopeResolutionIndexes,
+  project: GlobalProject,
 ) {
   indexes.imports.forEachTarget(file.moduleScope, (target) => {
     const dependency = byPath.get(target);
     if (dependency) members.add(dependency);
   });
   for (const reference of declarationScope(file.captureSideChannel)?.referencePaths ?? []) {
-    const target = byPath.get(
-      path.posix.normalize(path.posix.join(path.posix.dirname(file.filePath), reference)),
+    const path = referencePath(
+      file.filePath,
+      reference,
+      byPath,
+      typeof project === 'string' ? undefined : project,
     );
+    const target = path && byPath.get(path);
     if (target) members.add(target);
   }
 }
@@ -332,7 +364,7 @@ function projectMembers(
     for (const file of members) {
       addMember(membership, file, project);
       if (followImports && members.size < files.length)
-        includeDependencies(file, members, byPath, indexes);
+        includeDependencies(file, members, byPath, indexes, project);
     }
   }
   return membership;
@@ -762,15 +794,26 @@ export function indexLocalNamespaceFamily(def: SymbolDefinition, scopes: ScopeRe
   if (members.length > 1) registerNamespaceFamily(id, members, scopes);
 }
 
+/** Resolve an export assignment in its declaring file. It cannot supply
+ * a named export or select a different file's class through a homonym. */
+export function assignedClass(
+  filePath: string,
+  moduleScope: ScopeId,
+  name: string,
+  indexes: ScopeResolutionIndexes,
+) {
+  const bindings = indexes.scopeTree.getScope(moduleScope)?.bindings.get(name);
+  const def = soleBindingDefinition(bindings ?? []);
+  return def?.type === 'Class' && def.filePath === filePath ? def : undefined;
+}
+
 function assignedClasses(files: readonly ParsedFile[], indexes: ScopeResolutionIndexes) {
   const classes = new Map<string, SymbolDefinition>();
   for (const file of files) {
     const name = declarationScope(file.captureSideChannel)?.assignedExport;
     if (!name) continue;
-    const bindings = indexes.scopeTree.getScope(file.moduleScope)?.bindings.get(name);
-    const def = soleBindingDefinition(bindings ?? []);
-    if (def?.type !== 'Class' || def.filePath !== file.filePath) continue;
-    classes.set(file.filePath, def);
+    const def = assignedClass(file.filePath, file.moduleScope, name, indexes);
+    if (def) classes.set(file.filePath, def);
   }
   return classes;
 }
@@ -885,10 +928,11 @@ export function bindGlobalDeclarations(
 ) {
   implicitIndexFiles.delete(indexes.scopeTree);
   ambientNamespaces.delete(indexes.scopeTree);
-  const config = projectsByFiles.get(files);
+  const declarations = projectsByFiles.get(files);
+  const config = declarations?.config;
   const nullModes = projectNullOverrides(indexes, config);
   const checked = checkedIndexOverrides(indexes, config);
-  if (!projectsByFiles.has(files)) return;
+  if (!declarations?.globals) return;
   const programs = declarationPrograms(files, indexes, config);
   const { projectOf, membership, standalone } = programs;
   const programIds = new Map(config?.tsconfigs?.scopes.map((scope, index) => [scope, index]));

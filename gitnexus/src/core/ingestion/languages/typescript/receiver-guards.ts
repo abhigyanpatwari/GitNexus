@@ -12,7 +12,7 @@ import {
 } from './identifiers.js';
 
 type Test =
-  | { kind: 'instanceof'; type: TypeRef }
+  | { kind: 'instanceof'; type: TypeRef; whenPresent?: 'null' | 'undefined' }
   | { kind: 'presence'; key: string }
   | { kind: 'tag'; key: string; value: string; samePrimitive?: boolean; tuple?: TupleTag }
   | {
@@ -41,6 +41,14 @@ export function combineGuardTests(saved: Tests, current: Tests) {
 export interface ReceiverGuards {
   /** The receiver itself was checked for nullishness at this property access. */
   optionalAccess?: Record<string, ParamAccessGuard>;
+  /** True for an instance test, otherwise the value written to the selected member. */
+  instanceAccess?: Record<string, ParamAccessGuard>;
+  /** An optional parameter may be absent even when its written type excludes undefined. */
+  optionalParameters?: Record<string, true>;
+  /** A nullable parameter can need a guard even when it is required. */
+  nullableParameters?: true;
+  /** Checking the slot in t.x?.[0] does not establish that t is present. */
+  indexedAccess?: Record<string, { base: ParamAccessGuard | false; field: boolean; key?: string }>;
   tags?: Record<string, string>;
   /** Null denotes a definite write without a usable instance. */
   assignments?: Record<string, (TypeRef & { construction?: Range }) | null>;
@@ -75,17 +83,23 @@ export function positionOf(node: SyntaxNode) {
 }
 
 // A nullish member cannot own a discriminant or supply an invoked method.
-function ignoredUnionArm(arm: SyntaxNode, skipNullish: boolean) {
+function consumeNonOwnerArm(
+  arm: SyntaxNode,
+  nullish: 'skip' | 'keep' | undefined,
+  names: string[],
+) {
   if (arm.type === 'comment') return true;
-  if (!skipNullish || arm.type !== 'literal_type') return false;
+  if (!nullish || arm.type !== 'literal_type') return false;
   const kind = arm.firstNamedChild?.type;
-  return kind === 'null' || kind === 'undefined';
+  if (kind !== 'null' && kind !== 'undefined') return false;
+  if (nullish === 'keep') names.push(kind);
+  return true;
 }
 
 export function namedUnion(
   annotation: SyntaxNode | undefined,
   includePrimitives = false,
-  skipNullish = false,
+  nullish?: 'skip' | 'keep',
 ): string[] | undefined {
   // Primitive evidence is serialized at each use. Leave oversized annotations unresolved.
   if (includePrimitives && annotation && annotation.endIndex - annotation.startIndex > 4096) return;
@@ -93,7 +107,7 @@ export function namedUnion(
   const names: string[] = [];
   const pending = [annotation];
   for (let arm = pending.pop(); arm; arm = pending.pop()) {
-    if (ignoredUnionArm(arm, skipNullish)) continue;
+    if (consumeNonOwnerArm(arm, nullish, names)) continue;
     if (arm.type === 'type_identifier') names.push(canonicalTypeScriptName(arm.text));
     else if (arm.type === 'union_type' || (includePrimitives && arm.type === 'parenthesized_type'))
       pending.push(...arm.namedChildren.reverse());
@@ -120,18 +134,26 @@ function tagValue(node: SyntaxNode | null): string | undefined {
 }
 
 function recordTag(facts: ReceiverGuards, property: SyntaxNode) {
-  if (property.type !== 'public_field_definition' && property.type !== 'property_signature') return;
-  const name = property.childForFieldName('name');
-  if (name?.type !== 'property_identifier') return;
+  const parameter = property.type === 'required_parameter';
+  if (
+    !parameter &&
+    property.type !== 'public_field_definition' &&
+    property.type !== 'property_signature'
+  )
+    return;
+  const name = property.childForFieldName(parameter ? 'pattern' : 'name');
+  if (name?.type !== (parameter ? 'identifier' : 'property_identifier')) return;
   const annotation = property.childForFieldName('type')?.lastNamedChild;
-  if (annotation && annotation.type !== 'literal_type') return;
+  // A readonly parameter default widens. Only a literal annotation fixes its value.
+  if ((annotation || parameter) && annotation?.type !== 'literal_type') return;
   const tokens = property.children;
   if (tokens.some((child) => child.type === 'static' || child.type === '?')) return;
   const initial = unwrapLiteral(property.childForFieldName('value'));
   const asserted = constAssertionOperand(initial);
   if (!annotation && !asserted && !tokens.some((child) => child.type === 'readonly')) return;
   const tag = tagValue(annotation ? annotation.firstNamedChild : (asserted ?? initial));
-  const owner = property.parent?.parent;
+  const container = property.parent?.parent;
+  const owner = parameter ? container?.parent?.parent : container;
   if (tag === undefined || !owner) return;
   facts.tags ??= {};
   facts.tags[positionOf(owner) + ':' + canonicalTypeScriptName(name.text)] = tag;
@@ -231,13 +253,20 @@ function recordUnionAlias(facts: ReceiverGuards, alias: SyntaxNode) {
   if (alias.childForFieldName('type_parameters')) return;
   const value = alias.childForFieldName('value');
   if (value?.type !== 'union_type' && value?.type !== 'readonly_type') return;
-  const union = namedUnion(value, false, true) ?? tupleUnion(value);
+  const union = namedUnion(value, false, 'keep') ?? tupleUnion(value);
   if (!union) return;
   facts.aliases ??= {};
   facts.aliases[positionOf(alias)] = union;
 }
 
 export function recordGuardDeclaration(facts: ReceiverGuards, nodes: Record<string, SyntaxNode>) {
+  const parameter = nodes['@type-binding.parameter'];
+  if (parameter?.type === 'optional_parameter') {
+    facts.optionalParameters ??= {};
+    facts.optionalParameters[positionOf(parameter)] = true;
+  }
+  if (parameter && nodes['@type-binding.type']?.type === 'union_type')
+    facts.nullableParameters = true;
   const alias = nodes['@declaration.type_alias'];
   if (alias) recordUnionAlias(facts, alias);
   const property = nodes['@declaration.property'];
@@ -345,8 +374,8 @@ export function recordGuardedUse(
   use: SyntaxNode,
   test: Test | null,
   negate = false,
+  position = guardUseKey(use),
 ) {
-  const position = guardUseKey(use);
   if (!position) return;
   facts.uses ??= {};
   if (facts.uses[position] === null) return;
@@ -356,6 +385,18 @@ export function recordGuardedUse(
   }
   const guard: Guard = { test, negate };
   const receiver = use.childForFieldName('object');
+  // The lexical pass already pairs each selected member with its guard
+  // up to the first write, including subsequent uses in the same block.
+  if (
+    test.kind === 'instanceof' &&
+    !negate &&
+    (receiver?.type === 'member_expression' || receiver?.type === 'subscript_expression')
+  ) {
+    facts.instanceAccess ??= {};
+    facts.instanceAccess[position] = true;
+    facts.optionalAccess ??= {};
+    facts.optionalAccess[position] = true;
+  }
   // An instanceof test names the selected value itself, not the tuple containing it.
   if (test.kind !== 'instanceof' && receiver?.type === 'subscript_expression') {
     const key = literalMethodName(receiver.childForFieldName('index'));

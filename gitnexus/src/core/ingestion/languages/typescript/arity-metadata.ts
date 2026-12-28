@@ -122,7 +122,9 @@ export function computeTsArityMetadata(
     parameterCount: hasRest ? undefined : params.length,
     requiredParameterCount: field || checkedRest ? prefix : minimum,
     parameterTypes,
-    ...(needsWrittenTypes || checkedRest
+    // An assigned field signature may have parameters the initializer omits.
+    // Its scope cannot supply their types during invocation validation.
+    ...(needsWrittenTypes || checkedRest || signature.id !== fnNode.id
       ? { declaredParameterTypes: params.map(overloadParameterType) }
       : {}),
   };

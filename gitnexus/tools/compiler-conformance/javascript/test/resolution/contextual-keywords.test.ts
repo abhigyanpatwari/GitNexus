@@ -535,3 +535,72 @@ function use() { tag\`\\x\${helper()}\\u{}\`; }`;
     ]);
   });
 }
+
+for (const ext of ['js', 'ts', 'tsx']) {
+  it('keeps split let declarations and their identifier ranges in ' + ext, async () => {
+    const provider = ext === 'js' ? javascriptProvider : typescriptProvider;
+    const parser = await createParserForLanguage(provider.id, 'app.' + ext);
+    for (const gap of ['\n', '\r\n', ' // π\n', ' /* note */\n', '\n/* note */ ', '\u2028']) {
+      const source = 'let' + gap + 'run = fn;';
+      assert.equal(
+        parse(source, { sourceType: 'module' }).program.body[0]?.type,
+        'VariableDeclaration',
+      );
+      const raw = parser.parse(source);
+      const tree = provider.recoverParseTree?.(raw, source) ?? raw;
+      const [binding] = tree.rootNode.descendantsOfType('variable_declarator');
+      const name = binding?.childForFieldName('name');
+      assert.equal(name?.startIndex, source.indexOf('run'), source);
+      assert.equal(name?.text, 'run');
+      assert.equal(binding?.parent?.firstChild?.type, 'let');
+      assert.equal(tree.rootNode.hasError, false);
+      assert.equal(provider.recoverParseTree?.(tree, source), tree);
+      if (gap.includes('/'))
+        assert.equal(tree.rootNode.descendantsOfType('comment')[0]?.text, gap.trim());
+    }
+    for (const source of [
+      'var let = 0; a + let\nrun = fn;',
+      'if (ready) let\nrun = fn;',
+      'let\n+ x;',
+      'let\n(fn);',
+    ]) {
+      parse(source, { sourceType: 'script' });
+      const raw = parser.parse(source);
+      const tree = provider.recoverParseTree?.(raw, source) ?? raw;
+      assert.equal(tree.rootNode.descendantsOfType('lexical_declaration').length, 0, source);
+    }
+  });
+}
+
+for (const ext of ['ts', 'tsx']) {
+  it('accepts contextual let names without changing assertions in ' + ext, async () => {
+    const parser = await createParserForLanguage(typescriptProvider.id, 'app.' + ext);
+    for (const name of ['as', 'satisfies', 'of']) {
+      for (const source of [
+        'let ' + name + ' = 100;',
+        'let ' + name + ': number;',
+        'for(let ' + name + ' of list) use(' + name + ');',
+        'for(let ' + name + ' in table) use(' + name + ');',
+        'for(let ' + name + ' = 0; ' + name + ' < 2; ' + name + '++) use(' + name + ');',
+      ]) {
+        const raw = parser.parse(source);
+        const tree = typescriptProvider.recoverParseTree?.(raw, source) ?? raw;
+        const at = source.indexOf('let ') + 4;
+        const word = tree.rootNode.descendantForIndex(at);
+        assert.equal(tree.rootNode.hasError, false, source);
+        assert.equal(word.type, 'identifier', source);
+        assert.equal(word.text, name);
+        assert.equal(typescriptProvider.recoverParseTree?.(tree, source), tree);
+      }
+    }
+    for (const source of [
+      'if (let as T) run();',
+      'if (let satisfies T) run();',
+      'let as = ;',
+      'a + let as = value;',
+    ]) {
+      const raw = parser.parse(source);
+      assert.equal(typescriptProvider.recoverParseTree?.(raw, source), raw, source);
+    }
+  });
+}

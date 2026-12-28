@@ -45,6 +45,31 @@ export function ordinary(object: Other) { return object.create().run(); }`,
   );
 });
 
+for (const service of ['lib.ts', 'lib.d.ts']) {
+  test('an invalid ambient static call cannot supply the next receiver in ' + service, async () => {
+    await assertCachedCalls(
+      {
+        [service]: `export declare class Item { read(): void; }
+export declare class Owner { static make(key: string): Item; }
+export declare class Decoy { static make(key: number): Decoy; read(): void; }`,
+        'app.ts': `import { Owner as Factory, Decoy } from './lib.js';
+export function direct() { return Factory.make('a').read(); }
+export function saved() { const x = Factory.make('b'); return x.read(); }
+export function wrong() { return Factory.make(1).read(); }
+export function missing() { return Factory.make().read(); }
+export function replaced(next: any) { Decoy.make = next; return Decoy.make(1).read(); }`,
+      },
+      ['direct', 'saved'].flatMap((name) => [
+        'Function:app.ts:' + name + ' -> Method:' + service + ':Owner.make#1',
+        'Function:app.ts:' + name + ' -> Method:' + service + ':Item.read#0',
+      ]),
+      ({ repoPath, usedWorkerPool }) => {
+        if (usedWorkerPool) compilerReport(repoPath, ['app.ts:4:46 TS2345', 'app.ts:5:43 TS2554']);
+      },
+    );
+  });
+}
+
 test('a JS class can declare its instance factory first', async () => {
   const local = 'Method:legacy.js:Factory.create#0@4:2';
   const shared = 'Method:legacy.js:Factory.create#0@5:2';
@@ -185,6 +210,238 @@ export class Child extends Factory {
         'Method:use.ts:Child.' + name + ' -> Method:models.ts:A.run#0',
       ]),
     ],
+  );
+});
+
+test('callable fields use the public signature for both the call and its result', async () => {
+  await assertCachedCalls(
+    {
+      'service.ts': `class Item { save() {} }
+class Other { save() {} }
+export class Store {
+  read = (keys: string[]): Item[] => [];
+  pick: (keys: string[]) => Item[] = (): Other[] => [];
+  cast = ((): Other[] => []) as (key: string) => Item[];
+  load = async (key: string): Promise<Item> => { throw 1; };
+  static read = (key: string): Other[] => [];
+  plain = (key: string) => true;
+}`,
+      'app.ts': `import { Store } from './service.js';
+class Item { save() {} }
+class Other { save() {} }
+export function direct(s: Store, keys: string[]) { s.read(keys)[0].save() }
+export function saved(s: Store, keys: string[]) { const item = s.pick(keys)[0]; item.save() }
+export function asserted(s: Store) { s.cast('a')[0].save() }
+export async function awaited(s: Store) { (await s.load('a')).save() }
+export function onClass() { Store.read('a')[0].save() }
+export function plain(s: Store) { s.plain('a') }
+export function scalar(s: Store, key: string) { s.read(key)[0].save() }
+export function invalid(s: Store, key: string) { s.pick(key)[0].save() }
+export function array(s: Store, keys: string[]) { s.cast(keys)[0].save() }
+export async function wrong(s: Store) { (await s.load(1)).save() }
+export function badStatic() { Store.read(42)[0].save() }
+export function missing(s: Store) { s.pick()[0].save() }
+export function badPlain(s: Store, n: number) { s.plain(n) }
+export function alias() { const Parent = Store; Parent.read('a')[0].save() }`,
+    },
+    [
+      'Function:app.ts:direct -> Method:service.ts:Store.read#1@4:2',
+      'Function:app.ts:direct -> Method:service.ts:Item.save#0',
+      'Function:app.ts:saved -> Method:service.ts:Store.pick',
+      'Function:app.ts:saved -> Method:service.ts:Item.save#0',
+      'Function:app.ts:asserted -> Method:service.ts:Store.cast',
+      'Function:app.ts:asserted -> Method:service.ts:Item.save#0',
+      'Function:app.ts:awaited -> Method:service.ts:Store.load',
+      'Function:app.ts:awaited -> Method:service.ts:Item.save#0',
+      'Function:app.ts:onClass -> Method:service.ts:Store.read#1@8:2',
+      'Function:app.ts:onClass -> Method:service.ts:Other.save#0',
+      'Function:app.ts:alias -> Method:service.ts:Store.read#1@8:2',
+      'Function:app.ts:alias -> Method:service.ts:Other.save#0',
+      'Function:app.ts:plain -> Method:service.ts:Store.plain',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:10:55 TS2345',
+          'app.ts:11:56 TS2345',
+          'app.ts:12:57 TS2345',
+          'app.ts:13:54 TS2345',
+          'app.ts:14:41 TS2345',
+          'app.ts:15:38 TS2554',
+          'app.ts:16:56 TS2345',
+        ]);
+    },
+  );
+});
+
+test('optional fields require a guard on the callee before publishing a result', async () => {
+  await assertCachedCalls(
+    {
+      'service.ts': `class Item { save() {} }
+class Wrong { save() {} }
+export class Store {
+  optional?: (key: string) => Item[] = (): Wrong[] => [];
+  maybe = (() => []) as ((key: string) => Item[]) | undefined;
+  nullable: null | ((key: string) => Item[]) = () => [];
+  static read?: (key: string) => Wrong[] = () => [];
+  zero?: () => Item[] = () => [];
+}
+export class Child extends Store {}`,
+      'app.ts': `import { Store, Child } from './service.js';
+class Item { save() {} }
+export function guarded(s: Store) { s.optional?.('a')[0].save() }
+export function direct(s: Child) { if (s.optional) s.optional('a')[0].save() }
+export function prior(s: Store) { if (!s.maybe) return; s.maybe('a')[0].save() }
+export function compared(s: Store) { if (s.nullable !== null) s.nullable('a')[0].save() }
+export function onClass() { Store.read?.('a')[0].save() }
+export function bare(s: Store) { s.optional('a')[0].save() }
+export function receiver(s: Store) { s?.optional('a')[0].save() }
+export function wrong(s: Store) { s.maybe?.(1)[0].save() }
+export function partial(s: Store) { if (s.nullable !== undefined) s.nullable('a')[0].save() }
+export function other(s: Store, t: Store) { if (s.optional) t.optional('a')[0].save() }
+export function unguarded() { Store.read('a')[0].save() }
+export function noArgs(s: Store) { s.zero?.()[0].save() }
+export function absent(s: Store) { s.zero()[0].save() }
+export function grouped(s: Store) { (s.optional?.('a'))?.[0].save() }
+export function afterGroup(s: Store) { (s.optional?.('a'))[0].save() }
+export function afterIndex(s: Store) { (s.optional?.('a')[0]).save() }
+export function cleared(s: Store) { s.optional = undefined; s.optional?.('a')[0].save() }
+export function removed(s: Store) { delete s.optional; s.optional?.('a')[0].save() }
+export function callable(s: Store) { if (typeof s.optional === 'function') s.optional('a')[0].save() }
+export function wrongCheck(s: Store) { if (typeof s.optional !== 'function') s.optional('a')[0].save() }
+export function branch(s: Store) {
+  if (s.optional) {
+    s.optional('a')[0].save();
+    delete s.optional;
+    s.optional?.('a')[0].save();
+  }
+}`,
+    },
+    [
+      'Function:app.ts:guarded -> Method:service.ts:Store.optional',
+      'Function:app.ts:guarded -> Method:service.ts:Item.save#0',
+      'Function:app.ts:direct -> Method:service.ts:Store.optional',
+      'Function:app.ts:direct -> Method:service.ts:Item.save#0',
+      'Function:app.ts:prior -> Method:service.ts:Store.maybe',
+      'Function:app.ts:prior -> Method:service.ts:Item.save#0',
+      'Function:app.ts:compared -> Method:service.ts:Store.nullable',
+      'Function:app.ts:compared -> Method:service.ts:Item.save#0',
+      'Function:app.ts:onClass -> Method:service.ts:Store.read',
+      'Function:app.ts:onClass -> Method:service.ts:Wrong.save#0',
+      'Function:app.ts:noArgs -> Method:service.ts:Store.zero',
+      'Function:app.ts:noArgs -> Method:service.ts:Item.save#0',
+      'Function:app.ts:grouped -> Method:service.ts:Store.optional',
+      'Function:app.ts:grouped -> Method:service.ts:Item.save#0',
+      'Function:app.ts:afterGroup -> Method:service.ts:Store.optional',
+      'Function:app.ts:afterIndex -> Method:service.ts:Store.optional',
+      'Function:app.ts:callable -> Method:service.ts:Store.optional',
+      'Function:app.ts:callable -> Method:service.ts:Item.save#0',
+      'Function:app.ts:branch -> Method:service.ts:Store.optional',
+      'Function:app.ts:branch -> Method:service.ts:Item.save#0',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:8:33 TS2722',
+          'app.ts:9:37 TS2722',
+          'app.ts:10:44 TS2345',
+          'app.ts:11:66 TS2721',
+          'app.ts:12:60 TS2722',
+          'app.ts:13:30 TS2722',
+          'app.ts:15:35 TS2722',
+          'app.ts:17:39 TS2532',
+          'app.ts:18:39 TS2532',
+          'app.ts:19:62 TS2349',
+          'app.ts:20:57 TS2349',
+          'app.ts:22:77 TS2722',
+          'app.ts:27:6 TS2349',
+        ]);
+    },
+  );
+});
+
+test('an optional call cannot restore an absent field or publish its result', async () => {
+  await assertCachedCalls(
+    {
+      'service.ts': `class Item { save() {} }
+export class Store {
+  optional?: (key: string) => Item[] = () => [];
+  zero?: () => Item[] = () => [];
+}`,
+      'app.ts': `import { Store } from './service.js';
+class Item { save() {} }
+export function present(s: Store) { if (s.optional) s.optional?.('a')[0].save() }
+export function prior(s: Store) { if (!s.optional) return; s.optional?.('a')[0].save() }
+export function other(s: Store, t: Store) { if (!s.optional) t.optional?.('a')[0].save() }
+export function different(s: Store, t: Store) {
+  delete s.optional;
+  const item = t.optional?.('a')[0];
+  item?.save();
+}
+export function absent(s: Store) { if (!s.optional) s.optional?.('a')[0].save() }
+export function empty(s: Store) { if (s.optional === undefined) s.optional?.('a')[0].save() }
+export function exit(s: Store) { if (s.optional) return; s.optional?.('a')[0].save() }
+export function otherwise(s: Store) { if (s.optional) {} else s.optional?.('a')[0].save() }
+export function cleared(s: Store) { s.optional = undefined; const x = s.optional?.('a')[0]; x?.save() }
+export function deleted(s: Store) { delete s.optional; const x = (s.optional)?.('a')[0]; x?.save() }
+export function short(s: Store) { s.optional || s.optional?.('a')[0].save() }
+export function ternary(s: Store) { return s.optional ? [] : s.optional?.('a')[0].save() }
+export function zero(s: Store) { if (!s.zero) s.zero?.()[0].save() }
+export function skipped(s: Store) { s.optional = undefined; const x = 1; s.optional?.('a')[0].save() }
+export function typed(s: Store) { if (typeof s.optional !== 'function') s.optional?.('a')[0].save() }
+export function fallback(s: Store) { s.optional ?? s.optional?.('a')[0].save() }
+export function literal(s: Store) { if (s['optional']) s.optional('a')[0].save() }
+export function accessed(s: Store) { if (s.optional) s['optional']('a')[0].save() }
+export function indexed(s: Store) { if (!s['optional']) s.optional?.('a')[0].save() }
+export function removed(s: Store) { delete s.optional; s['optional']?.('a')[0].save() }
+export function unknown(s: Store, key: 'optional' | 'zero') { if (s[key]) s.optional('a')[0].save() }
+export function shadow(s: Store, undefined: (key: string) => Item[]) {
+  if (s.optional === undefined) s.optional?.('a')[0].save();
+}
+export function replaced(s: Store, t: Store) {
+  delete s.optional;
+  const first = (s = t), item = s.optional?.('a')[0];
+  item?.save();
+}`,
+    },
+    [
+      'Function:app.ts:present -> Method:service.ts:Store.optional',
+      'Function:app.ts:present -> Method:service.ts:Item.save#0',
+      'Function:app.ts:prior -> Method:service.ts:Store.optional',
+      'Function:app.ts:prior -> Method:service.ts:Item.save#0',
+      'Function:app.ts:other -> Method:service.ts:Store.optional',
+      'Function:app.ts:other -> Method:service.ts:Item.save#0',
+      'Function:app.ts:different -> Method:service.ts:Store.optional',
+      'Function:app.ts:different -> Method:service.ts:Item.save#0',
+      'Function:app.ts:literal -> Method:service.ts:Store.optional',
+      'Function:app.ts:literal -> Method:service.ts:Item.save#0',
+      'Function:app.ts:accessed -> Method:service.ts:Store.optional',
+      'Function:app.ts:accessed -> Method:service.ts:Item.save#0',
+      'Function:app.ts:shadow -> Method:service.ts:Store.optional',
+      'Function:app.ts:shadow -> Method:service.ts:Item.save#0',
+      'Function:app.ts:replaced -> Method:service.ts:Store.optional',
+      'Function:app.ts:replaced -> Method:service.ts:Item.save#0',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:11:54 TS2349',
+          'app.ts:12:66 TS2349',
+          'app.ts:13:59 TS2349',
+          'app.ts:14:64 TS2349',
+          'app.ts:15:72 TS2349',
+          'app.ts:16:65 TS2349',
+          'app.ts:17:50 TS2349',
+          'app.ts:18:63 TS2349',
+          'app.ts:19:48 TS2349',
+          'app.ts:20:75 TS2349',
+          'app.ts:21:74 TS2349',
+          'app.ts:22:53 TS2349',
+          'app.ts:25:58 TS2349',
+          'app.ts:26:55 TS2349',
+          'app.ts:27:74 TS2722',
+        ]);
+    },
   );
 });
 
@@ -501,6 +758,53 @@ export function items(h: { users: User[] }) {
   );
 });
 
+test('single method signatures validate the argument before projecting their results', async () => {
+  await assertCachedCalls(
+    {
+      'service.ts': `type Name = string;
+class Item { save() {} }
+export interface Store {
+  list(key: Name): Item[];
+  load(key: Name): Promise<Item>;
+  generic<T extends Name>(key: T): Item[];
+}
+export declare class Catalog {
+  bucket(keys: string[]): Item[];
+}`,
+      'app.ts': `import type { Store, Catalog } from './service.js';
+type Name = number;
+class Item { save() {} }
+export function indexed(s: Store, key: string) { s.list(key)[0].save() }
+export async function awaited(s: Store) { (await s.load('a')).save() }
+export function saved(s: Catalog, keys: string[]) { const item = s.bucket(keys)[0]; item.save() }
+export function wrong(s: Store, key: Name) { s.list(key)[0].save() }
+export async function numeric(s: Store) { (await s.load(1)).save() }
+export function scalar(s: Catalog, key: string) { const item = s.bucket(key)[0]; item.save() }
+export function missing(s: Store) { s.list()[0].save() }
+export function generic(s: Store, key: string) { s.generic<string>(key)[0].save() }`,
+    },
+    [
+      'Function:app.ts:indexed -> Method:service.ts:Store.list#1',
+      'Function:app.ts:indexed -> Method:service.ts:Item.save#0',
+      'Function:app.ts:awaited -> Method:service.ts:Store.load#1',
+      'Function:app.ts:awaited -> Method:service.ts:Item.save#0',
+      'Function:app.ts:saved -> Method:service.ts:Catalog.bucket#1',
+      'Function:app.ts:saved -> Method:service.ts:Item.save#0',
+      'Function:app.ts:generic -> Method:service.ts:Store.generic#1',
+      'Function:app.ts:generic -> Method:service.ts:Item.save#0',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:7:52 TS2345',
+          'app.ts:8:56 TS2345',
+          'app.ts:9:72 TS2345',
+          'app.ts:10:38 TS2554',
+        ]);
+    },
+  );
+});
+
 test('index and await use the selected call and keep the delivered declaration', async () => {
   await assertCachedCalls(
     {
@@ -536,6 +840,105 @@ export function wrong(s: Store, key: number) { s.list(key)[0].save(); }`,
           'app.ts:6:56 TS2345',
           'app.ts:7:51 TS2554',
           'app.ts:8:54 TS2345',
+        ]);
+    },
+  );
+});
+
+test('saved indices use the selected method and distinguish private result declarations', async () => {
+  const service = `class Hidden { save() {} }
+class Other { save() {} }
+export class Store {
+  list(key: string): Hidden[] { return []; }
+  tuple(key: string): [Other, Hidden] { throw new Error(); }
+  matrix(key: string): Hidden[][] { return []; }
+  fixed(key: string): readonly Other[] { return []; }
+  read(): Hidden[] { return []; }
+  static rows(): Other[] { return []; }
+  choices(): [Hidden[]?] { return []; }
+}`;
+
+  await assertCachedCalls(
+    {
+      'service.ts': service,
+      'app.ts': `import { Store } from './service.js';
+class Hidden { save() {} }
+class Other { save() {} }
+export function saved(s: Store, key: string) { const x = s.list(key)[0]; x.save() }
+export function literal(s: Store) { const x = s.list('k')[1]; x.save() }
+export function tuple(s: Store) { const x = s.tuple('k')[0]; x.save() }
+export function position(s: Store) { const x = s.tuple('k')[1]; x.save() }
+export function nested(s: Store) { const x = s.matrix('k')[0][1]; x.save() }
+export function frozen(s: Store) { const x = s.fixed('k')[0]; x.save() }
+export function dynamic(s: Store, i: number) { const x = s.list('k')[i]; x.save() }
+export function staticList() { const x = Store.rows()[0]; x.save() }
+export function zero(s: Store) { const x = s.read()[0]; x.save() }`,
+    },
+    [
+      'Function:app.ts:saved -> Method:service.ts:Store.list#1',
+      'Function:app.ts:saved -> Method:service.ts:Hidden.save#0',
+      'Function:app.ts:literal -> Method:service.ts:Store.list#1',
+      'Function:app.ts:literal -> Method:service.ts:Hidden.save#0',
+      'Function:app.ts:tuple -> Method:service.ts:Store.tuple#1',
+      'Function:app.ts:tuple -> Method:service.ts:Other.save#0',
+      'Function:app.ts:position -> Method:service.ts:Store.tuple#1',
+      'Function:app.ts:position -> Method:service.ts:Hidden.save#0',
+      'Function:app.ts:nested -> Method:service.ts:Store.matrix#1',
+      'Function:app.ts:nested -> Method:service.ts:Hidden.save#0',
+      'Function:app.ts:frozen -> Method:service.ts:Store.fixed#1',
+      'Function:app.ts:frozen -> Method:service.ts:Other.save#0',
+      'Function:app.ts:dynamic -> Method:service.ts:Store.list#1',
+      'Function:app.ts:dynamic -> Method:service.ts:Hidden.save#0',
+      'Function:app.ts:staticList -> Method:service.ts:Store.rows#0',
+      'Function:app.ts:staticList -> Method:service.ts:Other.save#0',
+      'Function:app.ts:zero -> Method:service.ts:Store.read#0',
+      'Function:app.ts:zero -> Method:service.ts:Hidden.save#0',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool) compilerReport(repoPath, []);
+    },
+  );
+
+  await assertCachedCalls(
+    {
+      'service.ts': service,
+      'app.ts': `import { Store } from './service.js';
+class Hidden { save() {} }
+class Other { save() {} }
+export function numeric(s: Store) { const x = s.list(2)[0]; x.save() }
+export function wrong(s: Store, key: number) { const x = s.list(key)[0]; x.save() }
+export function missing(s: Store) { const x = s.list()[0]; x.save() }
+export function outside(s: Store) { const x = s.tuple('k')[2]; x.save() }
+export function text(s: Store) { const x = s.list('k')['abc']; x.save() }
+export function nested(s: Store) { const x = s.matrix('k')[0]['abc']; x.save() }
+export function maybe(s?: Store) { const x = s?.list('k')[0]; x.save() }
+export function nestedOptional(v?: { store: Store }) { const x = v?.store.list('k')[0]; x.save() }
+export function tupleSafe(s: Store) { const x = s.choices()[0]?.[0]; x?.save() }
+export function unsafeTuple(s: Store) { const x = s.choices()[0]?.[0]; x.save() }`,
+    },
+    [
+      'Function:app.ts:outside -> Method:service.ts:Store.tuple#1',
+      'Function:app.ts:text -> Method:service.ts:Store.list#1',
+      'Function:app.ts:nested -> Method:service.ts:Store.matrix#1',
+      'Function:app.ts:maybe -> Method:service.ts:Store.list#1',
+      'Function:app.ts:nestedOptional -> Method:service.ts:Store.list#1',
+      'Function:app.ts:tupleSafe -> Method:service.ts:Store.choices#0',
+      'Function:app.ts:tupleSafe -> Method:service.ts:Hidden.save#0',
+      'Function:app.ts:unsafeTuple -> Method:service.ts:Store.choices#0',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:4:53 TS2345',
+          'app.ts:5:64 TS2345',
+          'app.ts:6:48 TS2554',
+          'app.ts:7:59 TS2493',
+          'app.ts:7:63 TS18048',
+          'app.ts:8:55 TS7015',
+          'app.ts:9:62 TS7015',
+          'app.ts:10:62 TS18048',
+          'app.ts:11:88 TS18048',
+          'app.ts:13:71 TS18048',
         ]);
     },
   );

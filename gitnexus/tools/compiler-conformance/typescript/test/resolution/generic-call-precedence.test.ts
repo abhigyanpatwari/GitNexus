@@ -320,6 +320,113 @@ export function bare() { return load<import('./box.cjs')>(); }`,
     );
   });
 
+  test('keeps bare constructors separate from less-than comparisons in ' + file, async () => {
+    const parser = await createParserForLanguage(typescriptProvider.id, file);
+    // TypeScript parserConstructorAmbiguity1, 2 and 4 parse these as comparisons.
+    for (const source of [
+      'new Date<A;',
+      'new Date<A',
+      'new Date<A ? B : C',
+      'new Date /* stamp */ < limit()',
+      'new Date < get<number>()',
+      'new Date < (limit())',
+      'previous()\nnew Date < limit()',
+      'previous()\nnew Date < other',
+      'previous() // note\nnew Date < limit()',
+      'new Date < (() => limit())()',
+      "const π = '🕒'; new Date < limit()",
+      'new Date < other && new Date < next()',
+      'new Date</* gap */ limit()',
+      'new Date < /t/.test(text)',
+      ...(file.endsWith('.tsx') ? [] : ['new Date</t/.test(text)']),
+    ]) {
+      const raw = parser.parse(source);
+      const tree = typescriptProvider.recoverParseTree?.(raw, source) ?? raw;
+      assert.equal(tree.rootNode.hasError, false, source);
+      if (source.startsWith('previous'))
+        assert.equal(tree.rootNode.firstNamedChild?.firstNamedChild?.text, 'previous()', source);
+      const values = tree.rootNode.descendantsOfType('new_expression');
+      assert.deepEqual(
+        values.map((node) => [node.startIndex, node.endIndex, node.text]),
+        [...source.matchAll(/new Date/gu)].map(({ index }) => [index, index + 8, 'new Date']),
+        source,
+      );
+      for (const node of values) assert.equal(node.childForFieldName('arguments'), null, source);
+      assert.equal(typescriptProvider.recoverParseTree?.(tree, source), tree, source);
+    }
+    for (const source of [
+      'new Time<T>()',
+      'new Time < T > (value)',
+      'new Time<T>',
+      'new Time << bits',
+      'new Time <= other',
+      'new Time <',
+      'new Time < missing(',
+      'new Time < () => limit()',
+      'new Time < x *= limit()',
+      ...(file.endsWith('.tsx') ? ['new Time</t/.test(text)'] : []),
+      'previous() new Time < limit()',
+      'new Time < value; const bad = ;',
+    ]) {
+      const raw = parser.parse(source);
+      assert.equal(typescriptProvider.recoverParseTree?.(raw, source), raw, source);
+    }
+  });
+
+  test('resolves both sides of a constructor comparison after replay in ' + file, async () => {
+    const api = `export class Time { valueOf() { return 1 } }
+export function limit(): Time { throw 0 }
+export function early() { return 1 }
+export function late() { return 2 }`;
+    const source = `import { Time, limit, early, late } from './api.js';
+export function compare() {
+  return new Time < limit() ? early() : late();
+}
+export function choose(other:Time) {
+  return new Time < other ? early() : late();
+}`;
+    const parser = await createParserForLanguage(typescriptProvider.id, file);
+    const raw = parser.parse(source);
+    const tree = typescriptProvider.recoverParseTree?.(raw, source) ?? raw;
+    assert.equal(tree.rootNode.hasError, false);
+    const from = 'Function:' + file + ':';
+    await assertCachedCalls(
+      { 'api.ts': api, 'decoy.ts': api, [file]: source },
+      [
+        from + 'compare -> Function:api.ts:limit',
+        ...['compare', 'choose'].flatMap((name) => [
+          from + name + ' -> Class:api.ts:Time',
+          from + name + ' -> Function:api.ts:early',
+          from + name + ' -> Function:api.ts:late',
+        ]),
+      ],
+      ({ repoPath, usedWorkerPool }) => {
+        if (!usedWorkerPool) return;
+        const sites = compilerReport(repoPath).publishedCalls;
+        const calls = tree.rootNode.descendantsOfType(['new_expression', 'call_expression']);
+        assert.deepEqual(
+          calls.map(({ startPosition, endPosition }) => [
+            `${startPosition.row + 1}:${startPosition.column}`,
+            `${endPosition.row + 1}:${endPosition.column}`,
+          ]),
+          sites.map(({ start, end }) => [start, end]),
+        );
+        assert.deepEqual(
+          sites.map(({ caller, start, end, target }) => [caller, start, end, target]),
+          [
+            [file + '#2:7', '3:9', '3:17', 'api.ts#1:7'],
+            [file + '#2:7', '3:20', '3:27', 'api.ts#2:7'],
+            [file + '#2:7', '3:30', '3:37', 'api.ts#3:7'],
+            [file + '#2:7', '3:40', '3:46', 'api.ts#4:7'],
+            [file + '#5:7', '6:9', '6:17', 'api.ts#1:7'],
+            [file + '#5:7', '6:28', '6:35', 'api.ts#3:7'],
+            [file + '#5:7', '6:38', '6:44', 'api.ts#4:7'],
+          ],
+        );
+      },
+    );
+  });
+
   test('keeps the arguments of nested constructors with their owners in ' + file, async () => {
     const parser = await createParserForLanguage(typescriptProvider.id, file);
     // The compiler distinguishes every NewExpression from a call on its result.

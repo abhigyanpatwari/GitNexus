@@ -51,9 +51,9 @@ export function isConstVariable(node) {
   );
 }
 
-// Only a compiler-bound variable initialized from another named value
-// provides alias evidence. Keep the declaration range for control tests.
-export function aliasInvocation(node, project, root) {
+// A constant can name a callable directly or retain the result of a call.
+// Keep the declaration range so both cases can be checked independently.
+function aliasInvocation(node, project, root, selected) {
   if (node.kind === SyntaxKind.NewExpression) return;
   const target = unwrapExpression(node.tagName ?? node.tag ?? node.expression);
   if (target?.kind !== SyntaxKind.Identifier) return;
@@ -64,11 +64,34 @@ export function aliasInvocation(node, project, root) {
   const source = unwrapExpression(declaration.initializer);
   if (
     source?.kind === SyntaxKind.Identifier ||
+    // An inline callback selected inside the initializer defines this
+    // variable's callable. A separately declared result is an alias.
+    (source?.kind === SyntaxKind.CallExpression &&
+      (source.getSourceFile().fileName !== selected.getSourceFile().fileName ||
+        selected.getStart() < source.getStart() ||
+        selected.end > source.end)) ||
     source?.kind === SyntaxKind.PropertyAccessExpression ||
     (source?.kind === SyntaxKind.ElementAccessExpression &&
       computedLiteralName(source, project.checker) !== undefined)
   )
     return sourceRange(root, declaration.name);
+}
+
+// Both oracles call this with the declaration selected by the checker.
+// A returned value is called at the outer span, even if a bare call to the
+// same declaration is aggregated elsewhere in the same caller.
+export function invocationEvidence(
+  node,
+  project,
+  root,
+  selected,
+  callee = unwrapExpression(node.tagName ?? node.tag ?? node.expression),
+) {
+  if (isMemberInvocation(node, callee)) return { member: true };
+  if (node.kind === SyntaxKind.CallExpression && callee.kind === SyntaxKind.CallExpression)
+    return { calledResult: sourceRange(root, callee) };
+  const alias = aliasInvocation(node, project, root, selected);
+  if (alias) return { alias };
 }
 
 // A call in a field initializer belongs to the containing class member.

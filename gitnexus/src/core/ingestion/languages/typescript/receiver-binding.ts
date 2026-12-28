@@ -62,6 +62,7 @@ import {
   decodeReceiverChain,
   type DecodedReceiverChain,
 } from '../../utils/receiver-chain-codec.js';
+import type { ReceiverFacts } from './awaited.js';
 import { CALL_TARGET_TYPES } from '../../model/symbol-table.js';
 import { classExpressionBinding } from '../../class-extractors/configs/typescript-javascript.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
@@ -288,7 +289,7 @@ function thisParameter(fn: SyntaxNode): string | null | undefined {
 
 const prototypeWrites = new WeakMap<
   ScopeResolutionIndexes['scopeTree'],
-  Map<string, Set<string | null>>
+  Map<string | null, Map<string, ReferenceSite | null>>
 >();
 
 /** Class.prototype selects the instance side. An object with a field named
@@ -322,8 +323,8 @@ function prototypeClass(
 
 type PrototypeOrigin = (claim: NameClaimResult) => NameClaimResult | undefined;
 
-/** The installation itself is local. A different file can replace a
- * particular method or the entire prototype, even through an import alias. */
+/** Constructors installed by this file's provider are already checked locally.
+ * Class methods and imported constructors can also change through an alias. */
 function externalInstallation(
   site: ReferenceSite,
   indexes: ScopeResolutionIndexes,
@@ -350,8 +351,9 @@ function externalInstallation(
     ? publishedImportMember(claim, field.name, indexes, 'value')
     : soleBindingDefinition(claim.bindings);
   if (
-    def?.type === 'Function' &&
-    def.filePath !== indexes.scopeTree.getScope(site.inScope)?.filePath
+    def?.type === 'Class' ||
+    (def?.type === 'Function' &&
+      def.filePath !== indexes.scopeTree.getScope(site.inScope)?.filePath)
   )
     return { def, key: member ? site.name : null };
 }
@@ -360,17 +362,71 @@ export function recordPrototypeWrite(
   site: ReferenceSite,
   indexes: ScopeResolutionIndexes,
   origin: PrototypeOrigin,
+  escape?: NonNullable<ReceiverFacts['prototypeEscapes']>[string],
 ) {
   const chain = decodeReceiverChain(site.receiverChain);
   const external = externalInstallation(site, indexes, origin, chain);
   const owner =
     external?.def ?? (site.kind === 'write' ? prototypeClass(site, indexes, chain) : undefined);
   if (!owner) return;
-  const writes = prototypeWrites.get(indexes.scopeTree) ?? new Map<string, Set<string | null>>();
-  const members = writes.get(owner.nodeId) ?? new Set<string | null>();
-  members.add(external ? external.key : site.name);
-  writes.set(owner.nodeId, members);
+  const writes =
+    prototypeWrites.get(indexes.scopeTree) ??
+    new Map<string | null, Map<string, ReferenceSite | null>>();
   prototypeWrites.set(indexes.scopeTree, writes);
+  const id = owner.nodeId;
+  function record(name: string | null) {
+    const owners = writes.get(name) ?? new Map<string, ReferenceSite | null>();
+    writes.set(name, owners);
+    const previous = owners.get(id);
+    if (previous === undefined) owners.set(id, site);
+    else if (previous?.inScope !== site.inScope) owners.set(id, null);
+  }
+  if (
+    escape &&
+    escape !== true &&
+    lookupNameClaim(site.inScope, escape.receiver, indexes, {
+      purpose: 'value',
+      position: site.atRange,
+    }).status === 'absent'
+  ) {
+    for (const key of escape.keys) record(key);
+  } else record(external ? external.key : site.name);
+}
+
+export function hasPrototypeWrite(indexes: ScopeResolutionIndexes, name: string) {
+  const writes = prototypeWrites.get(indexes.scopeTree);
+  return writes && (writes.has(name) || writes.has(null));
+}
+
+/** Only methods on a nearer prototype can hide a replacement. Preserve
+ * immediate module calls that finish before the first write. A deferred
+ * call in an earlier declaration may still run after that write. */
+export function unchangedPrototypePrefix(
+  owner: SymbolDefinition,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+) {
+  const writes = prototypeWrites.get(indexes.scopeTree);
+  if (!writes || owner.type !== 'Class' || site.kind !== 'call' || site.name.startsWith('#'))
+    return;
+  const keys = writes.get(site.name);
+  const all = writes.get(null);
+  if (!keys && !all) return;
+  function applies(write: ReferenceSite | null | undefined) {
+    if (write === undefined) return false;
+    if (
+      !write ||
+      site.inScope !== write.inScope ||
+      indexes.scopeTree.getScope(site.inScope)?.kind !== 'Module'
+    )
+      return true;
+    const { endLine, endCol } = site.atRange;
+    const { startLine, startCol } = write.atRange;
+    return endLine > startLine || (endLine === startLine && endCol > startCol);
+  }
+  const path = [owner.nodeId, ...indexes.methodDispatch.mroFor(owner.nodeId)];
+  const replaced = path.findIndex((id) => applies(keys?.get(id)) || applies(all?.get(id)));
+  if (replaced >= 0) return path.slice(0, replaced);
 }
 
 export function prototypeOwner(
@@ -386,16 +442,10 @@ export function prototypeOwner(
   if (site.kind !== 'call' || site.name.startsWith('#') || site.name === 'constructor') return;
   let def = prototypeClass(site, indexes, chain);
   if (!def) return;
-  const writes = prototypeWrites.get(indexes.scopeTree);
-  if (writes) {
-    // Only a nearer prototype method can hide a write. A write on that
-    // method's own prototype still replaces its original declaration.
-    const path = [def.nodeId, ...indexes.methodDispatch.mroFor(def.nodeId)];
-    const replaced = path.findIndex((id) => writes.get(id)?.has(site.name));
-    if (replaced >= 0) {
-      def = methodOwner(path.slice(0, replaced), site.name, indexes);
-      if (!def) return;
-    }
+  const nearer = unchangedPrototypePrefix(def, site, indexes);
+  if (nearer) {
+    def = methodOwner(nearer, site.name, indexes);
+    if (!def) return;
   }
   return { def, declaredSpelling: def.qualifiedName };
 }
@@ -476,8 +526,8 @@ export const rejectInstanceFieldInvocation: ScopeResolver['invocationRejection']
 ) => {
   const id = site.explicitReceiver?.typeId;
   if (id && scopes.defs.get(id)?.type === 'Function') {
-    const writes = prototypeWrites.get(scopes.scopeTree)?.get(id);
-    if (writes?.has(null) || writes?.has(site.name)) return 'inapplicable';
+    const writes = prototypeWrites.get(scopes.scopeTree);
+    if (writes?.get(null)?.has(id) || writes?.get(site.name)?.has(id)) return 'inapplicable';
   }
   if (!isCallableFieldDefinition(definition)) return;
   if (site.explicitReceiver?.name === 'super') {

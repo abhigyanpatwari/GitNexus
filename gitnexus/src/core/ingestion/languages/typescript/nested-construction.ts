@@ -1,4 +1,5 @@
 import type Parser from 'tree-sitter';
+import TS from 'tree-sitter-typescript';
 import { jsCachedTreeMatchesGrammar } from '../javascript/grammar.js';
 import { afterTrivia } from './identifiers.js';
 import type { Change, reparseWithGrammar } from './syntax-recovery.js';
@@ -8,7 +9,7 @@ interface Grouping {
   root: Node;
   source: string;
   edits: Change[];
-  constructors: [number, number][];
+  constructors: [start: number, end: number, lessThan?: number][];
 }
 
 function optionalConstructorCall({ root, source }: Grouping, end: number) {
@@ -20,7 +21,8 @@ function optionalConstructorCall({ root, source }: Grouping, end: number) {
 
 function constructorStatement(plan: Grouping, start: number) {
   // Grouping a statement-start constructor would continue the preceding call.
-  const statement = plan.root.descendantForIndex(start + 1).closest('expression_statement');
+  const token = plan.root.descendantForIndex(start + 1);
+  const statement = token.parent?.isError ? token.parent : token.closest('expression_statement');
   if (statement?.startIndex !== start) return;
   const parent = statement.parent?.type;
   if (
@@ -32,15 +34,48 @@ function constructorStatement(plan: Grouping, start: number) {
     return;
   let previous = statement.previousSibling;
   while (previous?.isExtra) previous = previous.previousSibling;
-  if (previous?.isNamed && previous.lastChild?.type !== ';') {
-    const at = previous.endIndex;
+  // Place the separator before a trailing line comment.
+  let tail = previous?.lastChild;
+  while (tail?.isExtra) tail = tail.previousSibling;
+  if (previous?.isNamed && tail?.type !== ';') {
+    const at = tail?.endIndex ?? previous.endIndex;
     plan.edits.push({ at, end: at, token: ';' });
   }
 }
 
-function directConstructorChange(plan: Grouping, start: number) {
+// In `new Clock < limit()` the typed grammars can treat '< limit' as
+// unfinished type arguments, consuming the call as constructor arguments.
+function constructorComparison(plan: Grouping, keyword: Node) {
+  if (keyword.type !== 'new') return false;
+  // In consecutive comparisons the second 'new' may be its own error node.
+  const parent = keyword.parent;
+  const head = parent?.isError && parent.endIndex === keyword.endIndex ? parent : keyword;
+  let name = head.nextNamedSibling;
+  while (name?.isExtra) name = name.nextNamedSibling;
+  if (!name || name.hasError) return false;
+  const at = afterTrivia(plan.root, plan.source, name.endIndex);
+  if (plan.source[at] !== '<') return false;
+  // TSX scans '</' as a closing tag, except before a block comment.
+  if (plan.source[at + 1] === '/' && plan.source[at + 2] !== '*') {
+    const grammar = (plan.root.tree as Parser.Tree & { language?: unknown }).language;
+    if (grammar !== TS.typescript) return false;
+  }
+  const operator = plan.root.descendantForIndex(at);
+  const owner = operator.parent;
+  if (
+    operator.type !== '<' ||
+    !(owner?.isError || (owner?.type === 'type_arguments' && owner.lastChild?.isMissing))
+  )
+    return false;
+  constructorBoundary(plan, keyword.startIndex, name.endIndex, 'outer', at);
+  return true;
+}
+
+function directConstructorChange(plan: Grouping, start: number, comparisons: boolean) {
   const { root, source } = plan;
-  const node = root.descendantForIndex(start + 1).parent;
+  const keyword = root.descendantForIndex(start + 1);
+  if (comparisons && constructorComparison(plan, keyword)) return;
+  const node = keyword.parent;
   if (node?.type !== 'new_expression' || node.startIndex !== start) return;
   if (node.childForFieldName('arguments')) {
     if (optionalConstructorCall(plan, node.endIndex)) {
@@ -183,10 +218,11 @@ function constructorBoundary(
   at: number,
   end: number,
   group: 'inner' | 'outer' | 'none' = 'inner',
+  lessThan?: number,
 ) {
   if (group === 'outer') constructorStatement(plan, at);
   if (group !== 'none') groupedConstructor(plan, at, end);
-  plan.constructors.push([at, end]);
+  plan.constructors.push([at, end, lessThan]);
 }
 
 function constructorArguments(
@@ -270,9 +306,11 @@ function collectNestedConstructors(plan: Grouping, runs: number[][], probe: Node
 }
 
 export function nestedNewChanges(root: Node, source: string, parse: typeof reparseWithGrammar) {
+  if (!source.includes('new')) return;
+  const comparisons = root.hasError && source.includes('<');
   if (
-    !source.includes('new') ||
-    (!source.includes('!') &&
+    (!comparisons &&
+      !source.includes('!') &&
       !source.includes('?.') &&
       !/\bnew(?:\s+new\b|\s*\/[/*])/u.test(source)) ||
     jsCachedTreeMatchesGrammar(root.tree)
@@ -281,7 +319,7 @@ export function nestedNewChanges(root: Node, source: string, parse: typeof repar
   const plan: Grouping = { root, source, edits: [], constructors: [] };
   const runs = constructorRuns(root, source).filter((run) => {
     if (run.length > 1) return true;
-    directConstructorChange(plan, run[0]);
+    directConstructorChange(plan, run[0], comparisons);
     return false;
   });
   if (!runs.length) return plan.edits.length ? plan : undefined;
@@ -290,12 +328,36 @@ export function nestedNewChanges(root: Node, source: string, parse: typeof repar
   if (plan.edits.length) return plan;
 }
 
+// A recovered comparison must not own a postfix call or split the right
+// operand's type arguments into a second, right-associative comparison.
+function validConstructorComparison(root: Node, source: string, lessThan: number) {
+  const operator = root.descendantForIndex(lessThan);
+  const binary = operator.parent;
+  if (operator.type !== '<' || binary?.type !== 'binary_expression') return false;
+  if (binary.parent && constructorOperand(binary.parent)?.id === binary.id) return false;
+  // A trailing assertion can also be attached to a larger binary chain.
+  const at = afterTrivia(root, source, binary.endIndex);
+  if (source[at] === '!' && root.descendantForIndex(at).parent?.type === 'non_null_expression')
+    return false;
+  const right = binary.childForFieldName('right');
+  if (!right || right.childForFieldName('operator')?.type === '<') return false;
+  // Assignment-level expressions require parentheses here.
+  return (
+    right.type !== 'arrow_function' &&
+    right.type !== 'assignment_expression' &&
+    right.type !== 'augmented_assignment_expression' &&
+    right.type !== 'yield_expression'
+  );
+}
+
 export function validNestedNewChanges(root: Node, plan?: Grouping) {
   if (!plan) return true;
-  return plan.constructors.every(([start, end]) => {
+  return plan.constructors.every(([start, end, lessThan]) => {
     const node = root.descendantForIndex(start + 1).parent;
     if (node?.type !== 'new_expression' || node.startIndex !== start || node.endIndex !== end)
       return false;
+    if (lessThan !== undefined)
+      return projectedConstruction(node) && validConstructorComparison(root, plan.source, lessThan);
     const args = node.childForFieldName('arguments');
     return (
       !args ||

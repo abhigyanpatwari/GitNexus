@@ -102,6 +102,29 @@ export function select() {
     },
   );
 
+  test('publishes one read per wrapped callback without a dispatch key in ' + file, () => {
+    const values = [
+      '({ run: ((selected)) }).run()',
+      '({ "run": (selected) }).run()',
+      "({ ['run']: (selected) }).run()",
+    ];
+    if (file !== 'app.js')
+      values.push('({run: selected!}).run()', '({ run: (selected as () => void) }).run()');
+    const lines = ['function selected() {}', ...values.map((x) => x + ';')];
+    const provider = getProviderForFile(file);
+    assert.ok(provider);
+    const parsed = extractParsedFile(provider, lines.join('\n'), file);
+    provider.collectCaptureSideChannel?.(file);
+    assert.ok(parsed);
+    const reads = parsed.referenceSites.filter(
+      (s) => s.kind === 'value-ref' && s.name === 'selected',
+    );
+    assert.deepEqual(
+      reads.map((s) => [s.atRange.startLine, s.atRange.startCol, s.atRange.endCol]).sort(),
+      values.map((text, i) => [i + 2, text.indexOf('selected'), text.indexOf('selected') + 8]),
+    );
+  });
+
   test('retains each literal value read after a conditional write in ' + file, async () => {
     const lines = [
       'function first() {} function second() {}',

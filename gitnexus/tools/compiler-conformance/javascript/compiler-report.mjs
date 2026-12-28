@@ -10,13 +10,12 @@ import { checkProjects, readProjects } from '../native/projects.mjs';
 import { compilerReport } from '../native/report.mjs';
 import { comparePublishedCalls } from '../typescript/check.mjs';
 import {
-  aliasInvocation,
   callableClassField,
   computedLiteralName,
   declarationKey,
   diagnosticKey,
   invocationBase,
-  isMemberInvocation,
+  invocationEvidence,
   position,
   programDiagnostics,
   relative,
@@ -47,14 +46,37 @@ function collect(project, { root, files, names }) {
   const definitions = new Map();
   const calls = [];
   const rejected = [];
+  function selectedInvocation(node, callee, spelling) {
+    if (!names.size) return;
+    const selected = names.has(spelling);
+    if (
+      !selected &&
+      callee.kind !== SyntaxKind.Identifier &&
+      callee.kind !== SyntaxKind.CallExpression
+    )
+      return;
+    const target = checker.getResolvedSignature(node)?.declaration?.resolve(project);
+    const evidence = target && invocationEvidence(node, project, root, target, callee);
+    // A saved alias or a call result can have a different spelling from
+    // the selected local declaration, including a later declaration.
+    if (evidence?.alias || evidence?.calledResult) {
+      const name = declarationKey((callableClassField(target) ?? target).name, checker);
+      if (names.has(name) && files.includes(relative(root, target.getSourceFile())))
+        return { name, target, evidence };
+    }
+    if (selected) return { name: spelling, target, evidence };
+  }
+
   function recordCall(node, from) {
     const callee = unwrapExpression(node.tagName ?? node.tag ?? node.expression);
     const key = callee.argumentExpression ?? callee.name ?? callee;
-    const name =
+    const spelling =
       callee.kind === SyntaxKind.ElementAccessExpression
         ? (computedLiteralName(callee, checker) ?? '[' + key.getText() + ']')
         : (key.text ?? key.getText());
-    if (!names.has(name)) return;
+    const selected = selectedInvocation(node, callee, spelling);
+    if (!selected) return;
+    const { name, target, evidence } = selected;
     const { file, start, end } = sourceRange(root, node);
     // A JSDoc @import is erased. checkJs can still return its signature after TS1361.
     if (diagnostics.length) {
@@ -67,11 +89,8 @@ function collect(project, { root, files, names }) {
         return;
       }
     }
-    const target = checker.getResolvedSignature(node)?.declaration?.resolve(project);
     if (target) {
-      const member = isMemberInvocation(node, callee);
-      const alias = !member && aliasInvocation(node, project, root);
-      calls.push({ file, start, end, name, from, id: address(target), member, alias });
+      calls.push({ file, start, end, name, from, id: address(target), evidence });
       return;
     }
     // A missing signature alone is inconclusive. The checker must reject the
@@ -118,14 +137,13 @@ function collect(project, { root, files, names }) {
   }
   const report = compilerReport('TypeScript checkJs', definitions, calls);
   report.sites.push(...rejected);
-  const publishedCalls = calls.map(({ file, start, end, from, id, member, alias }) => ({
+  const publishedCalls = calls.map(({ file, start, end, from, id, evidence }) => ({
     file,
     start,
     end,
     caller: from,
     target: id,
-    ...(member && { member }),
-    ...(alias && { alias }),
+    ...evidence,
   }));
   return { ...report, diagnostics, publishedCalls };
 }
@@ -167,7 +185,10 @@ export function javascriptReport(fixture) {
 }
 
 export function javascriptGraphReport(root, names, files) {
-  return graphReport(root, names, files, { includeSites: true });
+  return graphReport(root, names, files, {
+    includeSites: true,
+    indirectReasons: new Set(['returned-callable', 'callable-value-flow']),
+  });
 }
 
 export function checkJavaScriptPublications({ publishedCalls }, { edges, freeCallSites }) {

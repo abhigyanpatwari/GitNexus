@@ -13,6 +13,7 @@
 
 import { describe, it, expect } from 'vitest';
 import { emitJsScopeCaptures } from '../../../../src/core/ingestion/languages/javascript/captures.js';
+import { emitTsScopeCaptures } from '../../../../src/core/ingestion/languages/typescript/captures.js';
 import {
   collectCommonJsModuleKind,
   declarationScope,
@@ -31,6 +32,49 @@ function hasDecl(src: string, tag: string, name: string): boolean {
 function countTag(src: string, tag: string): number {
   return matchesFor(src).filter((m) => m[tag] !== undefined).length;
 }
+
+it('keeps adjacent JSDoc declarations inside their own source spans', () => {
+  const source =
+    "/** @import {Item, Other} from './model.js' @typedef {Item} Row @typedef {Other} Pair */\nexport const value=0;";
+  const declarations = matchesFor(source)
+    .filter((match) => match['@declaration.type_alias'])
+    .map((match) => [
+      match['@declaration.name'].text,
+      match['@declaration.type_alias'].range,
+      match['@declaration.name'].range,
+    ]);
+  expect(declarations).toEqual([
+    [
+      'Row',
+      { startLine: 1, startCol: 44, endLine: 1, endCol: 63 },
+      { startLine: 1, startCol: 60, endLine: 1, endCol: 63 },
+    ],
+    [
+      'Pair',
+      { startLine: 1, startCol: 64, endLine: 1, endCol: 85 },
+      { startLine: 1, startCol: 81, endLine: 1, endCol: 85 },
+    ],
+  ]);
+});
+
+it('does not put an empty callback inside the adjacent JSDoc declaration', () => {
+  const captures = matchesFor(
+    "/** @import {Item} from './model.js' @callback Make @typedef {Item} Row */\nexport const value=0;",
+  );
+  const aliases = captures
+    .filter((match) => match['@declaration.type_alias'])
+    .map((match) => [match['@declaration.name'].text, match['@declaration.type_alias'].range]);
+  expect(aliases).toEqual([
+    ['Make', { startLine: 1, startCol: 37, endLine: 1, endCol: 52 }],
+    ['Row', { startLine: 1, startCol: 52, endLine: 1, endCol: 71 }],
+  ]);
+  expect(
+    captures.some((match) => {
+      const scope = match['@scope.function'];
+      return scope?.text === 'Make' && scope.range.startCol >= 52;
+    }),
+  ).toBe(false);
+});
 
 it.each(['file.js', 'file.jsx'])('captures each exported lexical name once in %s', (file) => {
   const source = 'export const first = {}, second = 2;\nexport let third = 3;\nconst hidden = 4;';
@@ -511,6 +555,161 @@ it('captures local spread and literal arguments independently of import text', (
   expect(facts(source + '\n/* unrelated import */')).toEqual(script);
 });
 
+it.each(['js', 'ts'])('keeps leading reference paths in compiler order for .%s', (ext) => {
+  const file = 'test.' + ext;
+  const emit = ext === 'js' ? emitJsScopeCaptures : emitTsScopeCaptures;
+  const matches = emit(
+    [
+      '#!/usr/bin/env node',
+      '// leading comment',
+      "/// <reference path='./first.ts' />",
+      '/// <Reference preserve="true" PATH="./second" />',
+      '/// <reference path="./old.ts" path="./first.ts" preserve="true" />',
+      '/// <reference types="node" path="./types.ts" />',
+      '/// <reference path="./lib.ts" lib="dom" />',
+      '/// <reference path="./default.ts" no-default-lib="true" />',
+      '/// <reference\u00a0path="./non-directive.ts" />',
+      '/// <reference data-path="./data.ts" />',
+      '/// <reference other=\'path="./quoted.ts"\' />',
+      '//// <reference path="./extra-slash.ts" />',
+      '/* /// <reference path="./block.ts" /> */',
+      'export const marker = 1;',
+      '/// <reference path="./late.ts" />',
+    ].join('\n'),
+    file,
+  );
+  expect(declarationScope(collectCommonJsModuleKind(file))?.referencePaths).toEqual([
+    './first.ts',
+    './second',
+    './first.ts',
+  ]);
+  expect(matches.filter((match) => match['@import.statement'])).toEqual([]);
+});
+
+it.each([
+  { statement: 'var local = 1;', commonJs: false, script: true },
+  { statement: 'module.exports = 1;', commonJs: true, script: false },
+  { statement: 'export const global = 1;', commonJs: false, script: false },
+])(
+  'retains JavaScript module classification with a reference before $statement',
+  ({ statement, commonJs, script }) => {
+    const matches = matchesFor('/// <reference path="./model.ts" />\n' + statement);
+    const channel = declarationScope(collectCommonJsModuleKind('test.js'));
+    expect(channel).toMatchObject({
+      referencePaths: ['./model.ts'],
+      commonJs,
+      script: false,
+      globalNames: [],
+    });
+    expect(channel?.scriptUnlessConfigured).toBe(script || undefined);
+    expect(channel?.scriptNames).toBeUndefined();
+    expect(matches.filter((match) => match['@import.statement'])).toEqual([]);
+  },
+);
+
+it('keeps compiler visits to shadowed require calls and inline JSDoc types out of runtime imports', () => {
+  const matches = matchesFor(
+    [
+      "/** @typedef {import('./a').A} A */",
+      'function read(require) {',
+      "  return require(/* leading */ './b');",
+      '}',
+      "/** @type {import('./c').C} */",
+      'let value;',
+      "/** @returns {import('./d').D} */",
+      'function load(require) {',
+      '  return require?.(`./e`);',
+      '}',
+    ].join('\n'),
+  );
+  const channel = declarationScope(collectCommonJsModuleKind('test.js'));
+  expect(channel?.programImports).toEqual([
+    { specifier: './a', at: { startLine: 1, startCol: 14 } },
+    { specifier: './b', at: { startLine: 3, startCol: 9 }, loader: 'require' },
+    { specifier: './c', at: { startLine: 5, startCol: 11 } },
+    { specifier: './d', at: { startLine: 7, startCol: 14 } },
+    { specifier: './e', at: { startLine: 9, startCol: 9 }, loader: 'require' },
+  ]);
+  expect(matches.filter((match) => match['@import.statement'])).toEqual([]);
+});
+
+it('preserves the existing runtime binding for a nested direct require', () => {
+  const matches = matchesFor("function read() {\n  require('./f');\n}");
+  const channel = declarationScope(collectCommonJsModuleKind('test.js'));
+  expect(channel?.programImports).toEqual([
+    { specifier: './f', at: { startLine: 2, startCol: 2 }, loader: 'require' },
+  ]);
+  expect(matches.flatMap((match) => match['@import.source']?.text ?? [])).toEqual(['./f']);
+});
+
+it('retains source positions for bare types and properties of JSDoc object typedefs', () => {
+  const matches = matchesFor(
+    [
+      '/**',
+      " * @typedef {Object} T @property {import('./b').B} item",
+      ' */',
+      "/** @type import('./c').C */",
+      'let c;',
+      "/** @exception {import('./d').D} */",
+      'function check() {}',
+      "/** @type {typeof import('./g')} */",
+      'let moduleType;',
+      "let value; /** @type {import('./a').A} */ (value);",
+    ].join('\n'),
+  );
+  expect(declarationScope(collectCommonJsModuleKind('test.js'))?.programImports).toEqual([
+    { specifier: './b', at: { startLine: 2, startCol: 34 } },
+    { specifier: './c', at: { startLine: 4, startCol: 10 } },
+    { specifier: './d', at: { startLine: 6, startCol: 16 } },
+    { specifier: './g', at: { startLine: 8, startCol: 18 } },
+    { specifier: './a', at: { startLine: 10, startCol: 22 } },
+  ]);
+  expect(matches.filter((match) => match['@import.statement'])).toEqual([]);
+});
+
+it('excludes indirect or nonliteral requires and comment examples from compiler visits', () => {
+  matchesFor(
+    [
+      "/* @typedef {import('./a').A} A */",
+      "/** @example import('./b').B */",
+      "/** `@type {import('./c').C}` */",
+      '/** @type {\' @type {import("./quoted").B} \'} */',
+      "/** @typedef {string} Text @property {import('./wrong').B} item */",
+      "let previous; /** @typedef {import('./trailing').A} A */",
+      "let line; /** note */ /** @type {import('./later').A} */",
+      "function skip(/** @type {import('./empty').B} */) {}",
+      "skip(\n/** @type {import('./argument').B} */ x);",
+      'function read(require, obj, path) {',
+      "  new require('./ctor'); (require)('./wrapped'); obj.require('./member');",
+      "  require(('./argument')); require('./one', './two'); require('./' + path);",
+      "  req\\u0075ire('./escaped'); require(path); require(`./${path}`); require`./tag`;",
+      "  /** @typedef {import('./orphan').B} B */",
+      '}',
+      "/** @type {import('./end').B} */",
+    ].join('\n'),
+  );
+  expect(declarationScope(collectCommonJsModuleKind('test.js'))?.programImports).toBeUndefined();
+});
+
+it('requires a statement boundary after await or export before attaching a type import', () => {
+  matchesFor("function plain(await) { return await\n/** @type {import('./yes').Y} */ x; }");
+  expect(declarationScope(collectCommonJsModuleKind('test.js'))?.programImports).toEqual([
+    { specifier: './yes', at: { startLine: 2, startCol: 11 } },
+  ]);
+  matchesFor(
+    [
+      'export {};',
+      'async function load() { return await',
+      "/** @type {import('./async').A} */ x; }",
+      'export',
+      "/** @type {import('./export').B} */ const value = 1;",
+      'await',
+      "/** @type {import('./module').C} */ y;",
+    ].join('\n'),
+  );
+  expect(declarationScope(collectCommonJsModuleKind('test.js'))?.programImports).toBeUndefined();
+});
+
 it('anchors named JSDoc field types in the comment without adding function owners', () => {
   const matches = matchesFor(
     [
@@ -586,8 +785,25 @@ it('keeps nested names in the lexical scope of their annotation', () => {
       text: 'Local',
       range: { startLine: 6, startCol: 11, endLine: 6, endCol: 16 },
     },
+    {
+      name: '@reference.name',
+      text: 'User',
+      range: { startLine: 11, startCol: 17, endLine: 11, endCol: 21 },
+    },
+    {
+      name: '@reference.name',
+      text: 'User',
+      range: { startLine: 12, startCol: 35, endLine: 12, endCol: 39 },
+    },
   ]);
   expect(refs[0]['@reference.caller-scope']?.text).toContain('Function');
+  const shadow = matches.find((m) => m['@declaration.name']?.text === 'shadow');
+  expect(shadow?.['@declaration.type-parameters']?.text).toBe('<User>');
+  for (const ref of refs.slice(3)) {
+    const owner = 'scope:test.js#14:0-14:46:Function';
+    expect(ref['@reference.caller-scope']?.text).toBe(owner);
+    expect(ref['@reference.lookup-scope']?.text).toBe(owner);
+  }
 });
 
 it('retains nested names and rejects incomplete generic applications', () => {
@@ -622,7 +838,7 @@ it('retains nested names and rejects incomplete generic applications', () => {
   });
 });
 
-it('shadows only the local names from a multiline JSDoc import', () => {
+it('binds only the local names from a multiline JSDoc import and retains each reference', () => {
   const matches = matchesFor(
     [
       '/**',
@@ -640,7 +856,28 @@ it('shadows only the local names from a multiline JSDoc import', () => {
     ].join('\n'),
   );
   const refs = matches.filter((m) => m['@reference.type_reference']);
-  expect(refs.map((m) => m['@reference.name']?.text)).toEqual(['User']);
+  expect(
+    refs.map((m) => {
+      const { text, range } = m['@reference.name'];
+      return [text, range.startLine, range.startCol, range.endCol];
+    }),
+  ).toEqual([
+    ['Item', 7, 11, 15],
+    ['Local', 9, 11, 16],
+    ['User', 11, 11, 15],
+  ]);
+  const imports = matches.filter((m) => m['@import.statement']);
+  expect(
+    imports.map((m) => [
+      m['@import.name'].text,
+      m['@import.alias']?.text,
+      m['@import.source'].text,
+      m['@import.type-only'] !== undefined,
+    ]),
+  ).toEqual([
+    ['User', 'Local', './models.js', true],
+    ['Item', undefined, './models.js', true],
+  ]);
 });
 
 it('leaves only erased JSDoc receivers and their copies without a property owner', () => {

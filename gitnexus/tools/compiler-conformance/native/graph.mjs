@@ -67,7 +67,18 @@ function initializerName(site, binding, definitions) {
   return names.values().next().value ?? site.name;
 }
 
-function sourceBindings(observation, names, publications, graph) {
+function lexicalCallName(file, site, binding, definitions, indirect) {
+  const key = indirect?.size && JSON.stringify(span(file, site.atRange));
+  const located = key && indirect.get(key);
+  if (!located) return initializerName(site, binding, definitions);
+  // A lexical name can block direct dispatch while a separate flow
+  // proves its value. Never replace a competing declaration or ambiguity.
+  if (binding?.status === 'blocked' && binding.basis === 'lexical-name-claim') return;
+  indirect.delete(key);
+  return located.name;
+}
+
+function sourceBindings(observation, names, publications, graph, indirect) {
   const { parsedFiles, referenceBindings } = observation;
   const definitions = new Map(
     parsedFiles.flatMap((file) => file.localDefs.map((def) => [def.nodeId, def])),
@@ -77,7 +88,7 @@ function sourceBindings(observation, names, publications, graph) {
     for (const site of file.referenceSites) {
       if (site.kind !== 'call') continue;
       const binding = referenceBindings.get(site);
-      const name = initializerName(site, binding, definitions);
+      const name = lexicalCallName(file.filePath, site, binding, definitions, indirect);
       if (!names.has(name)) continue;
       sites.push(
         ...callSites(file.filePath, { ...site, name }, binding, definitions, publications, graph),
@@ -104,7 +115,7 @@ export function publishedFreeCalls(graph, calls, identity, names) {
   return sites;
 }
 
-function publishedCalls(graph, names, includeSites) {
+function publishedCalls(graph, names, includeSites, indirect) {
   const edges = [];
   for (const edge of graph.iterRelationshipsByType('CALLS')) {
     const target = graph.getNode(edge.targetId);
@@ -113,6 +124,16 @@ function publishedCalls(graph, names, includeSites) {
     if (names && !names.has(target.properties.name)) continue;
     const pair = { from: graphDeclaration(caller), to: graphDeclaration(target) };
     const site = includeSites && relationshipSite('CALLS', edge, caller.properties.filePath);
+    if (site && indirect?.reasons.has(edge.reason)) {
+      const key = JSON.stringify(site);
+      assert.ok(!indirect.sites.has(key), 'Conflicting indirect calls at ' + key);
+      indirect.sites.set(key, {
+        ...site,
+        name: target.properties.name,
+        status: 'resolved',
+        target: pair.to,
+      });
+    }
     edges.push(site ? { ...pair, site } : pair);
   }
   return edges;
@@ -128,8 +149,8 @@ export function locatedCalls(graph, names) {
 
 const callableLabels = new Set(['Method', 'Function', 'Constructor']);
 
-export async function graphReport(root, names, _files, { includeSites } = {}) {
-  return collectGraphReport(root, names, undefined, includeSites);
+export async function graphReport(root, names, _files, options) {
+  return collectGraphReport(root, names, undefined, options);
 }
 
 export async function workerGraphReport(root, names, files) {
@@ -141,7 +162,7 @@ export async function workerGraphReport(root, names, files) {
   });
 }
 
-async function collectGraphReport(root, names, worker, includeSites) {
+async function collectGraphReport(root, names, worker, { includeSites, indirectReasons } = {}) {
   const freeCalls = includeSites ? [] : undefined;
   const observations = [];
   const publications = new Map();
@@ -171,13 +192,18 @@ async function collectGraphReport(root, names, worker, includeSites) {
     if (callableLabels.has(node.label) && names.has(node.properties.name))
       declarations.push({ name: node.properties.name, at: graphDeclaration(node) });
   }
+  // An outer call on a returned value need not have its own lexical name.
+  const indirect = indirectReasons && { reasons: indirectReasons, sites: new Map() };
+  const edges = publishedCalls(graph, names, includeSites, indirect);
+  const sites = observations.flatMap((observation) =>
+    sourceBindings(observation, names, publications, graph, indirect?.sites),
+  );
+  if (indirect) sites.push(...indirect.sites.values());
   return {
     producer: 'GitNexus',
     declarations,
-    sites: observations.flatMap((observation) =>
-      sourceBindings(observation, names, publications, graph),
-    ),
-    edges: publishedCalls(graph, names, includeSites),
+    sites,
+    edges,
     ...(freeCalls && {
       freeCallSites: publishedFreeCalls(graph, freeCalls, graphDeclaration, names),
     }),

@@ -28,6 +28,8 @@ import {
 import path from 'path';
 import { getLanguageFromFilename, SupportedLanguages } from 'gitnexus-shared';
 import { declaredExpressFour } from './express-route-version.js';
+import type { TsPathMapping } from './tsconfig.js';
+import { declaredCompilerHost, versionedTypes } from './types-versions.js';
 import { createRequire, isBuiltin } from 'node:module';
 import type Parser from 'tree-sitter';
 
@@ -37,7 +39,11 @@ import { isArrayElementIndex } from '../../utils/ecmascript-literals.js';
 import {
   type FileResolutionOptions,
   NODE_REQUIRE_EXTENSIONS,
+  NODE_SCRIPT_EXTENSIONS,
+  NODE_TYPE_EXTENSIONS,
   NODE_TS_EXTENSIONS,
+  matchTsPath,
+  scriptExtension,
   resolveExtensionProbes,
   resolveFile,
 } from './file-candidates.js';
@@ -59,6 +65,12 @@ export interface PackageConditions {
   readonly resolvePackageJsonImports?: boolean;
   readonly resolvePackageJsonExports?: boolean;
   readonly selfReferenceFrom?: string;
+  /** Legacy projects still have a consumer. A blocked private redirect
+   * must also stop any subsequent fallback in the importing package. */
+  readonly compilerLookup?: {
+    readonly fromFile: string;
+    readonly redirects?: { incomplete: boolean };
+  };
 }
 
 const DEFAULT_PACKAGE_CONDITIONS: PackageConditions = {
@@ -85,6 +97,18 @@ type PackageTarget =
   | { readonly alternatives: readonly PackageTarget[] };
 type SubpathMap = ReadonlyMap<string, readonly PackageTarget[]>;
 
+type InstalledFile = { readonly source: string; readonly runtime: string | null } | null;
+
+// A directory may belong to the workspace only for TypeScript's physical lookup.
+type WorkspaceLink = boolean | 'compiler';
+
+/** An occupied directory can shadow the workspace. A sibling file can
+ * also be selected before directory lookup, including without a link. */
+interface InstalledEntry {
+  readonly workspace?: WorkspaceLink;
+  readonly files: ReadonlyMap<string, InstalledFile>;
+}
+
 /** One in-repo package. */
 export interface NodeWorkspacePackage {
   /** Repo-relative directory holding the `package.json` (`''` for the root). */
@@ -104,10 +128,14 @@ export interface NodeWorkspacePackage {
   readonly nodeMain?: string;
   /** TypeScript reads typings before types when resolving without exports. */
   readonly typings?: string;
+  /** Ordered compiler paths used only when no exports map is active. */
+  readonly typesVersions?: readonly TsPathMapping[];
   /** A root-only exports declaration still closes the package's other paths. */
   readonly declaresExports?: true;
   /** A direct node_modules link makes the repository root a dependency of child packages. */
   readonly linkedRoot?: true;
+  /** Importing scopes with files or directories that affect this package. */
+  readonly installations?: ReadonlyMap<string, InstalledEntry>;
   /**
    * Declared `exports` subpaths, specifier suffix -> repo-relative targets.
    * Keys are as written minus the leading `./`, so `"./nest"` is stored `nest`;
@@ -125,8 +153,12 @@ export interface NodeWorkspacePackages {
    * nearest declaring manifest decides, whichever manifests sit between it and the file.
    */
   readonly expressDirs?: ReadonlyMap<string, boolean>;
+  /** Nearest consumer declaration that constrains the package-resolution host. */
+  readonly compilerHosts?: ReadonlyMap<string, boolean>;
   /** Package name (`@repo/utils`, `utils`) -> that package. */
   readonly byName: ReadonlyMap<string, NodeWorkspacePackage>;
+  /** Importing directories with a linked installation parent we cannot inspect. */
+  readonly opaqueInstallations?: ReadonlySet<string>;
   /** Nearest package.json controls format. An unspecified type still ends the parent scope. */
   readonly packageModules?: ReadonlyMap<string, boolean | undefined>;
   /** Private imports belong to a directory, including unnamed and non-workspace packages. */
@@ -156,6 +188,7 @@ interface UnscannedPackage {
   readonly imports?: SubpathMap;
   /** The manifest's Express declaration, as `declaredExpressFour` reads it. */
   readonly express: boolean | undefined;
+  readonly compilerHost?: boolean;
 }
 const formatsBeyondScan = new WeakMap<NodeWorkspacePackages, PackageFormatFrontier>();
 
@@ -185,6 +218,7 @@ function readUnscannedPackage(repoRoot: string, directory: string): UnscannedPac
         main: directoryMain(contents, directory),
         ...declaredTypings(contents, directory),
         express: declaredExpressFour(contents),
+        compilerHost: declaredCompilerHost(contents),
         imports: collectImports(contents.imports, directory),
       };
     } finally {
@@ -234,10 +268,7 @@ function packageBeyondScan(
   return null;
 }
 
-function nearestPackageDirectory(
-  file: string,
-  modules: ReadonlyMap<string, boolean | undefined>,
-): string {
+function nearestPackageDirectory(file: string, modules: ReadonlyMap<string, unknown>): string {
   let directory = file;
   for (;;) {
     const slash = directory.lastIndexOf('/');
@@ -402,13 +433,24 @@ export function resolveNodeWorkspaceImport(
   const packageName = nodePackageNameOf(specifier);
   if (packageName === null || isNodeBuiltin(specifier, conditions)) return null;
   const pkg = packages.byName.get(packageName);
+  if (!pkg) return null;
   const suffix = specifier.slice(packageName.length);
-  if (!pkg || !packageVisible(pkg, packages, conditions, suffix)) return null;
+  const self =
+    (!pkg.dir ||
+      pkg.installations ||
+      packages.opaqueInstallations ||
+      conditions.resolvePackageJsonExports === false) &&
+    isSelfReference(pkg, packages, conditions.selfReferenceFrom);
+  const boundary = installationBoundary(
+    packageName,
+    conditions.compilerLookup?.fromFile ?? conditions.selfReferenceFrom ?? '',
+    packages.opaqueInstallations,
+  );
+  const installed = installedWorkspace(pkg, conditions, boundary);
+  const external = !self && installed === false;
+  const visible = packageVisible(pkg, conditions, suffix, self || installed === true);
 
-  const ignoreExports =
-    conditions.resolvePackageJsonExports === false &&
-    !isSelfReference(pkg, packages, conditions.selfReferenceFrom);
-  if (ignoreExports || (!pkg.declaresExports && (suffix.length < 2 || !pkg.subpathExports.size)))
+  if (!external && visible && useLegacyPackageEntry(pkg, suffix, conditions, self))
     return resolveLegacyPackage(
       pkg,
       packageName,
@@ -418,7 +460,31 @@ export function resolveNodeWorkspaceImport(
       conditions,
       projectFiles,
     );
-  const subpath = suffix.slice(1);
+  // A file in a nearer node_modules precedes the outer package. In
+  // the same directory, the exports map wins over any sibling.
+  const direct =
+    !self && pkg.installations && !suffix && (!conditions.node || conditions.loader === 'require');
+  const file = direct ? nearerLinkFile(pkg, conditions, allFiles, boundary) : undefined;
+  if (file !== undefined) return file;
+  // A closer direct file wins before an excluded installation, but an
+  // inferred script must not displace a possible outer declaration.
+  if (external) return blockedVersionedLookup(conditions);
+  const exported = visible
+    ? resolveWorkspaceExport(pkg, suffix.slice(1), allFiles, conditions, projectFiles)
+    : null;
+  if (!direct || !conditions.typescript || (exported && !/\.[cm]?jsx?$/.test(exported)))
+    return exported;
+  const script = nearerLinkFile(pkg, conditions, allFiles, boundary, NODE_SCRIPT_EXTENSIONS);
+  return script === undefined ? exported : script;
+}
+
+function resolveWorkspaceExport(
+  pkg: NodeWorkspacePackage,
+  subpath: string,
+  allFiles: ReadonlySet<string>,
+  conditions: PackageConditions,
+  projectFiles?: FileResolutionOptions,
+) {
   const stems = entryStemsFor(pkg, subpath, conditions);
   const selected = resolveExportStems(
     stems,
@@ -445,19 +511,127 @@ export function resolveNodeWorkspaceImport(
   return null;
 }
 
+function useLegacyPackageEntry(
+  pkg: NodeWorkspacePackage,
+  suffix: string,
+  conditions: PackageConditions,
+  self: boolean,
+) {
+  if (!self && conditions.resolvePackageJsonExports === false) return true;
+  return !pkg.declaresExports && (suffix.length < 2 || !pkg.subpathExports.size);
+}
+
 function packageVisible(
   pkg: NodeWorkspacePackage,
-  packages: NodeWorkspacePackages,
   conditions: PackageConditions,
   suffix: string,
+  linkedOrSelf: boolean,
 ) {
   // Workspace members are addressable from source. The root needs an
   // installed link unless its exports map supplies a self-reference.
-  if (!pkg.declaresExports) return pkg.dir !== '' || pkg.linkedRoot === true;
-  if (suffix === '/' && !conditions.typescript) return false;
-  // The root package is visible by self-name only within its own package scope.
-  if (pkg.dir || pkg.linkedRoot || !conditions.selfReferenceFrom) return true;
-  return isSelfReference(pkg, packages, conditions.selfReferenceFrom);
+  if (pkg.declaresExports && suffix === '/' && !conditions.typescript) return false;
+  if (pkg.dir || pkg.linkedRoot || linkedOrSelf) return true;
+  // Standalone lookups without an importer can still inspect root exports.
+  return (
+    pkg.declaresExports === true &&
+    !conditions.selfReferenceFrom &&
+    conditions.resolvePackageJsonExports !== false
+  );
+}
+
+// A linked node_modules or scope can hide an otherwise visible package.
+// Keep one marker for the parent and let verified nearer entries take priority.
+const opaqueInstallation: InstalledEntry = { workspace: false, files: new Map() };
+function installationBoundary(name: string, from: string, parents?: ReadonlySet<string>) {
+  if (!parents) return;
+  const scope = name.startsWith('@') ? name.slice(0, name.indexOf('/')) : '';
+  do {
+    from = from.slice(0, Math.max(0, from.lastIndexOf('/')));
+    const modules = from ? from + '/node_modules' : 'node_modules';
+    if (parents.has(modules) || (scope && parents.has(modules + '/' + scope))) return from.length;
+  } while (from);
+}
+
+function installedWorkspace(
+  pkg: NodeWorkspacePackage,
+  conditions: PackageConditions,
+  boundary?: number,
+) {
+  const owner = installedEntry(pkg, conditions, undefined, boundary)?.workspace;
+  return owner === 'compiler' ? conditions.typescript : owner;
+}
+
+// Search from the importer. A nearer package hides outer siblings, while
+// a folder containing only files matters only for direct file probes.
+function installedEntry(
+  pkg: NodeWorkspacePackage,
+  conditions: PackageConditions,
+  extensions?: readonly string[],
+  boundary?: number,
+) {
+  const entries = pkg.installations;
+  if (!entries) return boundary === undefined ? undefined : opaqueInstallation;
+  let from = conditions.compilerLookup?.fromFile ?? conditions.selfReferenceFrom ?? '';
+  do {
+    from = nearestPackageDirectory(from, entries);
+    if (boundary !== undefined && from.length <= boundary) return opaqueInstallation;
+    const entry = entries.get(from);
+    if (!entry || entry.workspace !== undefined) return entry;
+    if (
+      extensions &&
+      resolveExtensionProbes('', extensions, entry.files, conditions.moduleSuffixes)
+    )
+      return entry;
+  } while (from);
+}
+
+function nearerLinkFile(
+  pkg: NodeWorkspacePackage,
+  conditions: PackageConditions,
+  files: ReadonlySet<string>,
+  boundary: number | undefined,
+  extensions: readonly string[] = conditions.typescript ? NODE_TYPE_EXTENSIONS : nativeFiles,
+) {
+  const entry = installedEntry(pkg, conditions, extensions, boundary);
+  if (!entry || entry.workspace !== undefined) return;
+  const extension = resolveExtensionProbes('', extensions, entry.files, conditions.moduleSuffixes);
+  if (extension) return selectedLinkFile(entry.files.get(extension), files, conditions);
+}
+
+function selectedLinkFile(
+  file: InstalledFile | undefined,
+  files: ReadonlySet<string>,
+  conditions: PackageConditions,
+) {
+  const target = conditions.typescript ? file?.source : file?.runtime;
+  if (target && files.has(target)) return target;
+  return blockedVersionedLookup(conditions);
+}
+
+const nativeFiles = [...NODE_REQUIRE_EXTENSIONS, '.node'];
+
+function nativeLinkFile(
+  pkg: NodeWorkspacePackage,
+  main: string | undefined,
+  conditions: PackageConditions,
+  files: ReadonlySet<string>,
+) {
+  const loader = conditions.loader;
+  const siblings = installedEntry(
+    pkg,
+    conditions,
+    loader === 'require' ? nativeFiles : undefined,
+  )?.files;
+  if (!siblings) return;
+  const extension = resolveExtensionProbes('', nativeFiles, siblings);
+  if (!extension) return;
+  if (loader === 'require') return selectedLinkFile(siblings.get(extension), files, conditions);
+  // The ESM legacy-main algorithm appends the chosen suffix to the URL
+  // as written. A main of "." and a sibling .js select the URL .../..js.
+  if (main !== undefined && mainProbePath(main) === pkg.dir) {
+    const target = path.posix.normalize(main + extension);
+    return files.has(target) ? target : null;
+  }
 }
 
 function resolvePackageRootWithoutExports(
@@ -473,6 +647,8 @@ function resolvePackageRootWithoutExports(
     if (suffix && conditions.loader === 'import') return null;
     const main = packages.directoryMains?.get(pkg.dir);
     if (main === null) return null;
+    const selected = suffix ? undefined : nativeLinkFile(pkg, main, conditions, files);
+    if (selected !== undefined) return selected;
     return resolveNativePackageRoot(
       { dir: pkg.dir, nodeMain: main ?? pkg.nodeMain },
       files,
@@ -508,6 +684,20 @@ function isSelfReference(
   return nearestPackageDirectory(from, packages.packageModules) === pkg.dir;
 }
 
+function compatibleCompilerHost(packages: NodeWorkspacePackages, file = '') {
+  const hosts = packages.compilerHosts;
+  const frontier = formatsBeyondScan.get(packages);
+  const local =
+    frontier &&
+    packageBeyondScan(
+      path.posix.dirname(file),
+      frontier,
+      (found) => found.compilerHost !== undefined,
+    );
+  const host = local?.compilerHost ?? hosts?.get(nearestPackageDirectory(file, hosts));
+  return host !== false;
+}
+
 /** A package without an active exports map uses the importing host's file rules. */
 function resolveLegacyPackage(
   pkg: NodeWorkspacePackage,
@@ -518,8 +708,46 @@ function resolveLegacyPackage(
   conditions: PackageConditions,
   projectFiles?: FileResolutionOptions,
 ): string | null {
-  // A root package can be installed through a direct node_modules link.
-  if (!pkg.dir && !pkg.linkedRoot) return null;
+  const subpath = suffix.slice(1);
+  const overrides = conditions.typescript && (pkg.typesVersions || (!suffix && pkg.installations));
+  if (overrides) {
+    const consumer = conditions.compilerLookup?.fromFile ?? conditions.selfReferenceFrom;
+    if (pkg.typesVersions && !compatibleCompilerHost(packages, consumer))
+      return blockedVersionedLookup(conditions);
+    const preferred = resolveVersionedEntry(pkg, subpath, files, conditions, true, packages);
+    if (preferred !== undefined) return preferred;
+  }
+  const ordinary = resolvePackageEntry(
+    pkg,
+    name,
+    suffix,
+    packages,
+    files,
+    conditions,
+    projectFiles,
+  );
+  if (!overrides || (ordinary && !/\.[cm]?jsx?$/.test(ordinary))) return ordinary;
+  // Only after all typed paths miss does the compiler consult implicit
+  // scripts, using main instead of a declaration as the root key.
+  const script = resolveVersionedEntry(pkg, subpath, files, conditions, false, packages);
+  return script === undefined ? ordinary : script;
+}
+
+function blockedVersionedLookup(conditions: PackageConditions) {
+  const redirects = conditions.compilerLookup?.redirects;
+  if (redirects) redirects.incomplete = true;
+  return null;
+}
+
+function resolvePackageEntry(
+  pkg: NodeWorkspacePackage,
+  name: string,
+  suffix: string,
+  packages: NodeWorkspacePackages,
+  files: ReadonlySet<string>,
+  conditions: PackageConditions,
+  projectFiles?: FileResolutionOptions,
+) {
   const subpath = suffix.slice(1);
   if (!subpath) {
     if (conditions.resolvePackageJsonExports === false)
@@ -543,6 +771,186 @@ function compilerPackageSubpath(name: string, subpath: string) {
   const normalized = path.posix.join(name, subpath).replace(/\/$/, '');
   if (normalized === name) return '';
   if (normalized.startsWith(name + '/')) return normalized.slice(name.length + 1);
+}
+
+/** Only the declared path can select a literal declaration through a
+ * wildcard. The scan uses these same targets to retain conflicting siblings. */
+export function* versionedDirectoryTargets(
+  pkg: NodeWorkspacePackage,
+  dir: string,
+  declared?: string | null,
+  redirects?: ReturnType<typeof versionedIndex>,
+) {
+  if (!pkg.typesVersions?.length) return;
+  const specifier = declared ? path.posix.relative(dir, declared) : 'index';
+  if (specifier === '..' || specifier.startsWith('../')) return;
+  const match = redirects?.index ?? matchTsPath(specifier, pkg.typesVersions);
+  if (!match) return;
+  for (const target of match.targets) {
+    // Each alternative can reopen the entire index list. Count even
+    // rejected paths before normalizing the next substitution.
+    if (redirects && ++redirects.attempts > NESTED_PATH_LIMIT) return;
+    const entry = versionedSubpath(target, match.stem, pkg.dir, dir);
+    if (entry !== undefined)
+      yield {
+        entry,
+        literalFirst: scriptExtension(target) !== '' || scriptExtension(entry).startsWith('.d.'),
+      };
+  }
+}
+
+const NESTED_PATH_LIMIT = 256;
+
+function versionedOptions(
+  conditions: PackageConditions,
+  typescript: boolean,
+  esm: boolean | undefined,
+) {
+  return {
+    exact: esm && conditions.node && conditions.loader === 'import',
+    typescript,
+    substituteDeclarations: true,
+    moduleSuffixes: conditions.moduleSuffixes,
+    extensions: typescript ? NODE_TYPE_EXTENSIONS : NODE_SCRIPT_EXTENSIONS,
+  };
+}
+
+/** A directory mapping is a plain path inside its own package. Node's
+ * ESM extension rule applies when both the site and the package are ESM. */
+function resolveVersionedDirectory(
+  pkg: NodeWorkspacePackage,
+  dir: string,
+  files: ReadonlySet<string>,
+  conditions: PackageConditions,
+  options: ReturnType<typeof versionedOptions>,
+  redirects?: ReturnType<typeof versionedIndex>,
+) {
+  const root = options.typescript ? (pkg.typings ?? pkg.nodeMain) : pkg.nodeMain;
+  const declared = !redirects && dir === pkg.dir ? root : undefined;
+  for (const { entry, literalFirst } of versionedDirectoryTargets(pkg, dir, declared, redirects)) {
+    if (options.exact && (entry === pkg.dir || entry.endsWith('/'))) continue;
+    const hit = resolveCompilerEntry(entry, pkg.dir, files, { ...options, literalFirst });
+    if (hit) return hit;
+  }
+  if (redirects && redirects.attempts > NESTED_PATH_LIMIT)
+    return blockedVersionedLookup(conditions);
+}
+
+// A broad fallback list can multiply work at every missing directory. If a
+// small inventory is cheaper, prove which directories exist before trying
+// their indexes. Normal lookups and large repositories never scan the set.
+function versionedDirectories(files: ReadonlySet<string>, alternatives: number) {
+  if (alternatives <= NESTED_PATH_LIMIT || files.size > NESTED_PATH_LIMIT) return;
+  const directories = new Set<string>();
+  for (const file of files) {
+    let slash = file.lastIndexOf('/');
+    while (slash > 0) {
+      const directory = file.slice(0, slash);
+      if (directories.has(directory)) break;
+      directories.add(directory);
+      if (directories.size > NESTED_PATH_LIMIT) return;
+      slash = file.lastIndexOf('/', slash - 1);
+    }
+  }
+  return directories;
+}
+
+export function versionedSubpath(
+  target: string,
+  stem: string | null,
+  dir: string,
+  directory?: string,
+) {
+  const normalized = path.posix.join(
+    directory ?? dir,
+    stem === null ? target : substituteStar(target, stem),
+  );
+  const entry = directory === undefined ? normalized.replace(/\/$/u, '') : normalized;
+  if (dir) return entry === dir || entry.startsWith(dir + '/') ? entry : undefined;
+  if (entry !== '..' && !entry.startsWith('../') && !path.posix.isAbsolute(entry)) return entry;
+}
+
+// A file substitution wins immediately. A directory's mapped index precedes
+// its conventional index, even under NodeNext's exact ESM lookup.
+function shouldRedirectIndex(
+  entry: string,
+  hit: string | null,
+  redirects: ReturnType<typeof versionedIndex>,
+) {
+  if (!redirects) return false;
+  return hit
+    ? hit.startsWith(entry + '/')
+    : !redirects.directories || redirects.directories.has(entry);
+}
+
+function versionedIndex(
+  paths: readonly TsPathMapping[],
+  files: ReadonlySet<string>,
+  alternatives: number,
+) {
+  const index = matchTsPath('index', paths);
+  if (!index?.targets.length) return;
+  const directories = versionedDirectories(files, alternatives * index.targets.length);
+  return { attempts: 0, index, directories };
+}
+
+function resolveCompilerOverride(
+  pkg: NodeWorkspacePackage,
+  files: ReadonlySet<string>,
+  conditions: PackageConditions,
+  options: ReturnType<typeof versionedOptions>,
+) {
+  const direct = !conditions.node || conditions.loader === 'require';
+  const entry = options.typescript ? (pkg.typings ?? pkg.nodeMain) : pkg.nodeMain;
+  const siblings = installedEntry(pkg, conditions, direct ? options.extensions : undefined)?.files;
+  // A root manifest resolves "." to ".", whereas its repository directory
+  // is stored as "". Preserve "./" as an explicit directory request.
+  const probe =
+    siblings && (direct || (!options.exact && entry === (pkg.dir || '.')))
+      ? resolveExtensionProbes('', options.extensions, siblings, options.moduleSuffixes)
+      : null;
+  // A bare file wins before consulting the package. ESM can only reach
+  // the sibling via the declared entry, after any versioned mapping.
+  if (!direct || !probe) {
+    const mapped = resolveVersionedDirectory(pkg, pkg.dir, files, conditions, options);
+    if (mapped !== undefined) return mapped;
+  }
+  if (!probe) return;
+  return selectedLinkFile(siblings?.get(probe), files, conditions);
+}
+
+function resolveVersionedEntry(
+  pkg: NodeWorkspacePackage,
+  subpath: string,
+  files: ReadonlySet<string>,
+  conditions: PackageConditions,
+  typescript: boolean,
+  packages: NodeWorkspacePackages,
+) {
+  const directory = versionedOptions(conditions, typescript, packages.packageModules?.get(pkg.dir));
+  if (!subpath) return resolveCompilerOverride(pkg, files, conditions, directory);
+  if (!pkg.typesVersions?.length) return;
+  // Match the requested text before normalizing its substitution.
+  const match = matchTsPath(subpath, pkg.typesVersions);
+  if (!match) return;
+  const redirects = versionedIndex(pkg.typesVersions, files, match.targets.length);
+  const options = {
+    ...directory,
+    exact: conditions.node && conditions.loader === 'import',
+  };
+  for (const target of match.targets) {
+    const entry = versionedSubpath(target, match.stem, pkg.dir);
+    if (entry === undefined) continue;
+    const hit = resolveCompilerEntry(entry, pkg.dir, files, {
+      ...options,
+      literalFirst: scriptExtension(target) !== '',
+    });
+    if (shouldRedirectIndex(entry, hit, redirects)) {
+      const nested = resolveVersionedDirectory(pkg, entry, files, conditions, directory, redirects);
+      if (nested !== undefined) return nested;
+    }
+    if (hit) return hit;
+  }
 }
 
 function resolveCompilerEntry(
@@ -582,7 +990,15 @@ function resolveCompilerDirectory(
   // An out-of-package typings field blocks TypeScript substitution on main.
   // The runtime main is still eligible on the second, script-only pass.
   const { typings: entry = pkg.nodeMain } = pkg;
-  const primary = entry && resolveCompilerEntry(entry, linkedDir, files, options);
+  const declaration = entry && scriptExtension(entry).startsWith('.d.');
+  const primary =
+    entry &&
+    resolveCompilerEntry(
+      entry,
+      linkedDir,
+      files,
+      declaration ? { ...options, literalFirst: true, substituteDeclarations: true } : options,
+    );
   if (primary && !/\.[cm]?jsx?$/.test(primary)) return primary;
   const index = exact
     ? null
@@ -598,7 +1014,7 @@ function resolveCompilerDirectory(
     const main = resolveCompilerEntry(pkg.nodeMain, linkedDir, files, {
       typescript: false,
       moduleSuffixes,
-      extensions: ['.js', '.jsx'],
+      extensions: NODE_SCRIPT_EXTENSIONS,
     });
     if (main && /\.[cm]?jsx?$/.test(main)) return main;
   }
@@ -813,6 +1229,28 @@ function resolveUnmappedSubpath(
   const sibling = hit && hit[dir.length] !== '/' ? hit : undefined;
   if (sibling && !/\.[cm]?jsx?$/.test(sibling)) return sibling;
   const entry = compilerSubdirectory(dir, packages);
+  if (!entry && pkg.typesVersions) {
+    const esm = packages.packageModules?.get(pkg.dir);
+    const nested = resolveVersionedDirectory(
+      pkg,
+      dir,
+      files,
+      conditions,
+      versionedOptions(conditions, true, esm),
+    );
+    if (nested) return nested;
+    // A typed index and a sibling script both precede the mapped script index.
+    if (!sibling && (!hit || /\.[cm]?jsx?$/.test(hit)))
+      return (
+        resolveVersionedDirectory(
+          pkg,
+          dir,
+          files,
+          conditions,
+          versionedOptions(conditions, false, esm),
+        ) ?? hit
+      );
+  }
   if (!entry && (!sibling || options.exact)) return hit;
   // A script must wait for the first pass to look for a typed directory entry.
   return resolveCompilerDirectory(entry ?? { dir }, files, options, sibling, pkg.dir);
@@ -1138,8 +1576,9 @@ async function readDirSorted(dir: string): Promise<import('fs').Dirent[] | null>
     return (await fs.readdir(dir, { withFileTypes: true })).sort((a, b) =>
       a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
     );
-  } catch {
-    return null;
+  } catch (error) {
+    // ENOENT permits outer lookup. An unreadable directory may hide a nearer package.
+    return isMissingPath(error) ? [] : null;
   }
 }
 
@@ -1315,6 +1754,63 @@ export function loadNodeWorkspacePackages(
   return pending;
 }
 
+function recordDeclaration(
+  declarations: Map<string, boolean> | undefined,
+  directory: string,
+  declared: boolean | undefined,
+) {
+  if (declared !== undefined) declarations?.set(directory, declared);
+}
+
+function packageDirectories(files: readonly string[]) {
+  const directories = new Set<string>();
+  const manifests: string[] = [];
+  for (const file of files) {
+    // Vue scripts select the same conditional targets as standalone scripts.
+    const language = getLanguageFromFilename(file);
+    if (
+      language === SupportedLanguages.JavaScript ||
+      language === SupportedLanguages.TypeScript ||
+      language === SupportedLanguages.Vue
+    )
+      directories.add(path.posix.dirname(file));
+    else if (file.endsWith('/package.json')) manifests.push(path.posix.dirname(file));
+  }
+  return { directories, manifests };
+}
+
+// The bounded discovery scan can stop above a nearer installation. Check only
+// ancestors already captured for indexed sources, without walking the subtree.
+async function capturedInstallations(
+  packages: ReadonlyMap<string, NodeWorkspacePackage>,
+  capture: PackageFormatFrontier,
+  opaque: Set<string>,
+) {
+  if (!packages.size || !capture.declarations.size) return packages;
+  const owners = new Map<string, boolean>();
+  for (const directory of capture.declarations.keys()) {
+    const owner = path.join(capture.repoRoot, directory);
+    const modules = path.join(owner, 'node_modules');
+    try {
+      const entry = lstatSync(modules, { throwIfNoEntry: false });
+      if (entry?.isSymbolicLink()) owners.set(owner, true);
+      else if (entry?.isDirectory() && realpathSync.native(modules) === modules)
+        owners.set(owner, false);
+    } catch {
+      // The directory disappeared or is inaccessible, as in the normal scan.
+    }
+  }
+  if (!owners.size) return packages;
+  const byName = new Map(packages);
+  await collectLinkFiles(
+    capture.repoRoot,
+    byName,
+    new Map([...owners].sort(([a], [b]) => a.localeCompare(b))),
+    opaque,
+  );
+  return byName;
+}
+
 async function loadWorkspacePackageSnapshot(
   repoRoot: string,
   options?: PackageLoadOptions,
@@ -1334,39 +1830,37 @@ async function loadWorkspacePackageSnapshot(
     declarations: new Map<string, UnscannedPackage | null>(),
     cacheLimit: Infinity,
   };
-  const directories = new Set<string>();
-  for (const file of options.filePaths) {
-    // Vue scripts select the same conditional targets as standalone scripts.
-    const language = getLanguageFromFilename(file);
-    if (
-      language === SupportedLanguages.JavaScript ||
-      language === SupportedLanguages.TypeScript ||
-      language === SupportedLanguages.Vue ||
-      // A directory with only package.json may point at a sibling via main.
-      file.endsWith('/package.json')
-    )
-      directories.add(path.posix.dirname(file));
-  }
+  const { directories, manifests } = packageDirectories(options.filePaths);
   for (const directory of directories) {
     // Visit every ancestor once. The nearest manifest and the one declaring
     // Express need not be the same, and directory mains apply at their own path.
     packageBeyondScan(directory, capture, () => false);
   }
+  const opaqueInstallations = new Set(packages.opaqueInstallations);
+  const byName = await capturedInstallations(packages.byName, capture, opaqueInstallations);
+  // A directory with only package.json may point at a sibling via main,
+  // but has no importer that could observe its own installation.
+  for (const directory of manifests)
+    if (!directories.has(directory)) packageBeyondScan(directory, capture, () => false);
   const packageModules = new Map(packages.packageModules);
   const packageImports = new Map(packages.packageImports);
   const directoryMains = new Map(packages.directoryMains);
   const directoryTypings = new Map(packages.directoryTypings);
   const expressDirs = new Map(packages.expressDirs);
+  const compilerHosts = packages.compilerHosts && new Map(packages.compilerHosts);
   for (const [directory, declared] of capture.declarations) {
     if (declared === null) continue;
     packageModules.set(directory, declared.esm);
     recordDirectoryMain(directoryMains, directory, declared.main);
     recordDirectoryMain(directoryTypings, directory, declared.typings);
     if (declared.imports?.size) packageImports.set(directory, declared.imports);
-    if (declared.express !== undefined) expressDirs.set(directory, declared.express);
+    recordDeclaration(expressDirs, directory, declared.express);
+    recordDeclaration(compilerHosts, directory, declared.compilerHost);
   }
   return {
-    byName: packages.byName,
+    byName,
+    ...(opaqueInstallations.size && { opaqueInstallations }),
+    ...(compilerHosts && { compilerHosts }),
     packageModules,
     packageImports,
     directoryMains,
@@ -1400,20 +1894,23 @@ async function readWorkspaceDirectoryManifest(
   { dir, depth }: ScanDirectory,
   queue: ScanDirectory[],
   unscanned: Set<string>,
+  installations: Map<string, boolean>,
 ) {
   // Same-depth name collisions resolve first-wins, so use a stable directory order.
   const entries = await readDirSorted(dir);
   if (!entries) return;
   let hasManifest = false;
   for (const entry of entries) {
-    if (entry.isDirectory()) {
-      const childDir = path.join(dir, entry.name);
-      if (isHardcodedIgnoredDirectoryAtPath(repoRoot, childDir)) continue;
-      if (depth < SCAN_MAX_DEPTH) queue.push({ dir: childDir, depth: depth + 1 });
-      else unscanned.add(repoRelativeDir(repoRoot, childDir));
-    } else if (entry.isFile() && entry.name === 'package.json') {
-      hasManifest = true;
+    if (entry.name === 'package.json') hasManifest = entry.isFile();
+    if (entry.name === 'node_modules' && (entry.isDirectory() || entry.isSymbolicLink())) {
+      installations.set(dir, entry.isSymbolicLink());
+      continue;
     }
+    if (!entry.isDirectory()) continue;
+    const childDir = path.join(dir, entry.name);
+    if (isHardcodedIgnoredDirectoryAtPath(repoRoot, childDir)) continue;
+    if (depth < SCAN_MAX_DEPTH) queue.push({ dir: childDir, depth: depth + 1 });
+    else unscanned.add(repoRelativeDir(repoRoot, childDir));
   }
   if (!hasManifest) return;
   // A present but malformed package.json cannot inherit a parent's private imports.
@@ -1445,10 +1942,14 @@ function recordDirectoryMain<T extends string | null>(
 }
 
 // The next directory may be discovered by the preceding read. Yield one read at a time.
-async function* workspaceManifests(repoRoot: string, unscanned: Set<string>) {
+async function* workspaceManifests(
+  repoRoot: string,
+  unscanned: Set<string>,
+  installations: Map<string, boolean>,
+) {
   const queue: ScanDirectory[] = [{ dir: repoRoot, depth: 0 }];
   for (let i = 0; i < queue.length && i < SCAN_MAX_DIRS; i++)
-    yield readWorkspaceDirectoryManifest(repoRoot, queue[i], queue, unscanned);
+    yield readWorkspaceDirectoryManifest(repoRoot, queue[i], queue, unscanned, installations);
   if (queue.length > SCAN_MAX_DIRS) {
     for (let i = SCAN_MAX_DIRS; i < queue.length; i++)
       unscanned.add(repoRelativeDir(repoRoot, queue[i].dir));
@@ -1474,9 +1975,12 @@ async function loadNodeWorkspacePackagesUncached(
   const packageImports = new Map<string, SubpathMap>();
   const expressDirs = new Map<string, boolean>();
   const unscanned = new Set<string>();
+  const compilerHosts = new Map<string, boolean>();
+  let hasVersions = false;
   const directoryMains = new Map<string, string | null>();
   const directoryTypings = new Map<string, string>();
-  for await (const entry of workspaceManifests(repoRoot, unscanned)) {
+  const installations = new Map<string, boolean>();
+  for await (const entry of workspaceManifests(repoRoot, unscanned, installations)) {
     if (!entry) continue;
     const { dir } = entry;
     const manifest = entry.manifest ?? {};
@@ -1484,8 +1988,8 @@ async function loadNodeWorkspacePackagesUncached(
     packageModules.set(relDir, declaredModuleFormat(manifest.type));
     const imports = collectImports(manifest.imports, relDir);
     if (imports?.size) packageImports.set(relDir, imports);
-    const express = declaredExpressFour(manifest);
-    if (express !== undefined) expressDirs.set(relDir, express);
+    recordDeclaration(expressDirs, relDir, declaredExpressFour(manifest));
+    recordDeclaration(compilerHosts, relDir, declaredCompilerHost(manifest));
     const declarations = declaredTypings(manifest, relDir);
     recordDirectoryMain(directoryTypings, relDir, declarations.typings);
     // Directory entries are usable through a package subpath, even outside
@@ -1499,12 +2003,19 @@ async function loadNodeWorkspacePackagesUncached(
       directoryMain(entry.manifest, relDir, pkg?.package.nodeMain),
     );
     // BFS visits shallower directories first, so a top-level package outranks a nested duplicate.
-    if (pkg !== null && !byName.has(pkg.name)) byName.set(pkg.name, pkg.package);
+    if (pkg !== null && !byName.has(pkg.name)) {
+      byName.set(pkg.name, pkg.package);
+      hasVersions ||= pkg.package.typesVersions !== undefined;
+    }
   }
 
+  const opaqueInstallations = new Set<string>();
+  await collectLinkFiles(repoRoot, byName, installations, opaqueInstallations);
   await inheritRootFormats(repoRoot, packageModules, expressDirs);
   const packages = {
     byName,
+    ...(opaqueInstallations.size && { opaqueInstallations }),
+    ...(hasVersions && { compilerHosts }),
     packageModules,
     packageImports,
     directoryMains,
@@ -1521,7 +2032,14 @@ async function loadNodeWorkspacePackagesUncached(
     });
     return packages;
   }
-  if (packageImports.size || directoryMains.size || directoryTypings.size) return packages;
+  if (
+    hasVersions ||
+    opaqueInstallations.size ||
+    packageImports.size ||
+    directoryMains.size ||
+    directoryTypings.size
+  )
+    return packages;
   return completeWorkspacePackages(byName, packageModules, expressDirs);
 }
 
@@ -1549,15 +2067,256 @@ function declaredTypings(parsed: Record<string, unknown>, dir: string) {
   return {};
 }
 
-async function rootPackageLink(root: string, dir: string, name: string) {
-  if (dir || !/^(?:@[\w.-]+\/)?[\w-][\w.-]*$/.test(name)) return {};
-  const link = path.join(root, 'node_modules', name);
-  try {
-    const target = path.resolve(path.dirname(link), await fs.readlink(link));
-    return target === path.resolve(root) ? { linkedRoot: true as const } : {};
-  } catch {
-    return {};
+// Inspect directory entries in node_modules and declared scopes only.
+// Never descend into packages or read the contents of excluded files.
+async function collectLinkFiles(
+  root: string,
+  packages: Map<string, NodeWorkspacePackage>,
+  installations: ReadonlyMap<string, boolean>,
+  opaque: Set<string>,
+) {
+  if (!packages.size || !installations.size) return;
+  const scopes = new Set<string>();
+  for (const name of packages.keys()) if (name.startsWith('@')) scopes.add(name.split('/')[0]);
+  const links = new Map<string, Map<string, InstalledEntry>>();
+  const scan: LinkScan = { root, packages, installations, scopes, opaque, directories: new Map() };
+  for (const [owner, linked] of installations)
+    await queueInstallation(scan, path.join(owner, 'node_modules'), '', [owner], linked);
+  // All installation parents precede the scopes that they enqueue. Each
+  // physical directory has all of its importing owners before its one read.
+  for (const [dir, { scope, owners }] of scan.directories) {
+    const importers = owners.map((owner) => repoRelativeDir(root, owner));
+    const record = (name: string, entry: InstalledEntry) => {
+      // A nearer ordinary link can hide an outer installation's file.
+      const group = links.get(name) ?? new Map(packages.get(name)?.installations);
+      for (const importer of importers) group.set(importer, entry);
+      links.set(name, group);
+    };
+    await collectLinkDirectory(scan, dir, scope, owners, record);
   }
+  for (const [name, entries] of links) {
+    let pkg = packages.get(name);
+    if (!pkg) continue;
+    if (!pkg.dir && entries.get('')?.workspace === true) {
+      pkg = { ...pkg, linkedRoot: true };
+      packages.set(name, pkg);
+    }
+    // Keep closer links if an unverified parent could otherwise hide them.
+    if ((pkg.dir || pkg.linkedRoot) && hasOnlyWorkspaceLinks(name, entries, opaque)) continue;
+    packages.set(name, { ...pkg, installations: entries });
+  }
+}
+
+function hasOnlyWorkspaceLinks(
+  name: string,
+  entries: ReadonlyMap<string, InstalledEntry>,
+  opaque: ReadonlySet<string>,
+) {
+  for (const [dir, entry] of entries) {
+    if (entry.workspace !== true || entry.files.size) return false;
+    if (opaque.size && installationBoundary(name, dir, opaque) !== undefined) return false;
+  }
+  return true;
+}
+
+interface LinkScan {
+  readonly directories: Map<string, { scope: string; owners: string[] }>;
+  readonly root: string;
+  readonly packages: Map<string, NodeWorkspacePackage>;
+  readonly installations: ReadonlyMap<string, boolean>;
+  readonly scopes: ReadonlySet<string>;
+  readonly opaque: Set<string>;
+}
+
+// Only a collapsed parent can hide a path through another link.
+function preservesParentSegments(target: string) {
+  return !target.includes('..') || path.normalize(target) === target;
+}
+
+// Follow an alias only to a known, ordinary installation in this scan.
+// Both lookup orders must agree before inspecting its directory entries.
+async function verifiedInstallation(scan: LinkScan, dir: string, scope: string) {
+  const raw = await linkTarget(dir);
+  if (!raw) return;
+  const direct = path.resolve(path.dirname(dir), raw);
+  const modules = scope ? path.dirname(direct) : direct;
+  if (scope && path.basename(direct) + '/' !== scope) return;
+  if (
+    path.basename(modules) !== 'node_modules' ||
+    scan.installations.get(path.dirname(modules)) !== false
+  )
+    return;
+  // The parent directory is already known. Its scope may itself be a link.
+  if (!scope && preservesParentSegments(raw)) return direct;
+  const target = await fs.realpath(dir).catch(() => undefined);
+  return target === direct ? target : undefined;
+}
+
+function markOpaqueInstallation(scan: LinkScan, scope: string, owners: readonly string[]) {
+  for (const owner of owners)
+    scan.opaque.add(repoRelativeDir(scan.root, path.join(owner, 'node_modules', scope)));
+}
+
+async function queueInstallation(
+  scan: LinkScan,
+  dir: string,
+  scope: string,
+  owners: readonly string[],
+  linked: boolean,
+) {
+  const target = linked ? await verifiedInstallation(scan, dir, scope) : dir;
+  if (!target) return markOpaqueInstallation(scan, scope, owners);
+  const queued = scan.directories.get(target);
+  if (!queued) {
+    scan.directories.set(target, { scope, owners: [...owners] });
+    return;
+  }
+  for (const owner of owners) queued.owners.push(owner);
+}
+
+async function collectLinkDirectory(
+  scan: LinkScan,
+  dir: string,
+  scope: string,
+  owners: readonly string[],
+  record: (name: string, entry: InstalledEntry) => void,
+) {
+  const { root, packages, scopes } = scan;
+  const entries = await readDirSorted(dir);
+  if (entries === null) return markOpaqueInstallation(scan, scope, owners);
+  const links = new Map<string, WorkspaceLink>();
+  const files = new Map<string, Map<string, InstalledFile>>();
+  for (const item of entries) {
+    const symbolic = item.isSymbolicLink();
+    if (!scope && scopes.has(item.name) && (item.isDirectory() || symbolic))
+      await queueInstallation(scan, path.join(dir, item.name), item.name + '/', owners, symbolic);
+    const name = scope + item.name;
+    const pkg = packages.get(name);
+    if (pkg)
+      links.set(name, await workspaceLink(root, pkg.dir, symbolic && path.join(dir, item.name)));
+    if (item.isFile() || symbolic) await linkFiles(root, dir, scope, packages, files, item);
+  }
+  for (const [name, workspace] of links)
+    record(name, { workspace, files: files.get(name) ?? new Map() });
+  for (const [name, peers] of files) if (!links.has(name)) record(name, { files: peers });
+}
+
+async function linkFiles(
+  root: string,
+  dir: string,
+  scope: string,
+  packages: Map<string, NodeWorkspacePackage>,
+  files: Map<string, Map<string, InstalledFile>>,
+  item: import('fs').Dirent,
+) {
+  const name = scope + item.name;
+  const extension = /\.(?:[jt]sx?|json|node)$/.exec(name);
+  if (!extension) return;
+  // moduleSuffixes can contain punctuation and need not begin with a dot.
+  let target: InstalledFile | undefined;
+  for (let i = extension.index; i > scope.length; i--) {
+    const pkg = name.slice(0, i);
+    if (!packages.has(pkg)) continue;
+    if (target === undefined)
+      target = item.isSymbolicLink() ? await linkedSource(root, dir, item.name) : null;
+    if (target === undefined) return;
+    const peers = files.get(pkg) ?? new Map<string, InstalledFile>();
+    peers.set(name.slice(i), target);
+    files.set(pkg, peers);
+  }
+}
+
+async function linkTarget(link: string) {
+  return fs.readlink(link).catch(() => undefined);
+}
+
+function workspaceFile(root: string, target: string) {
+  const relative = repoRelativeDir(root, target);
+  if (relative === '..' || relative.startsWith('../') || path.isAbsolute(relative)) return null;
+  return relative;
+}
+
+// nodejs/node#65457 changed when Node follows parent components. Probe
+// only for indirect links. A module file cannot have a child: older hosts
+// collapse the parent first, whereas physical lookup fails with ENOTDIR.
+function nativeLinkOrder() {
+  try {
+    realpathSync(import.meta.filename + '/child/..');
+    return 'lexical';
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOTDIR' ? 'physical' : 'unknown';
+  }
+}
+let linkOrder: ReturnType<typeof nativeLinkOrder> | undefined;
+function nativeLinkTarget(root: string, direct: string, source: string) {
+  linkOrder ??= nativeLinkOrder();
+  if (linkOrder === 'physical') return source;
+  return linkOrder === 'lexical' ? runtimeLink(root, direct) : null;
+}
+
+// A physical path can exist while its normalized spelling loops. Keep the exceptional
+// walk bounded and inspect only link metadata inside the repository.
+async function runtimeLink(root: string, target: string, remaining = 40): Promise<string | null> {
+  const relative = workspaceFile(root, target);
+  if (relative === null || !remaining) return null;
+  let current = root;
+  const parts = relative.split('/');
+  for (const [index, part] of parts.entries()) {
+    current = path.join(current, part);
+    const stat = await fs.lstat(current).catch(() => undefined);
+    if (!stat) return null;
+    if (!stat.isSymbolicLink()) continue;
+    // Node verifies each link before normalizing its text. Otherwise a
+    // missing segment followed by ".." could select a same-named decoy.
+    if (!(await fs.stat(current).catch(() => undefined))) return null;
+    const raw = await linkTarget(current);
+    if (!raw) return null;
+    const next = path.resolve(path.dirname(current), raw, parts.slice(index + 1).join(path.sep));
+    return next === target ? null : runtimeLink(root, next, remaining - 1);
+  }
+  return relative;
+}
+
+async function workspaceLink(
+  root: string,
+  dir: string,
+  link: string | false,
+): Promise<WorkspaceLink> {
+  if (!link) return false;
+  const raw = await linkTarget(link);
+  if (!raw) return false;
+  const direct = path.resolve(path.dirname(link), raw);
+  const owner = path.resolve(root, dir);
+  // Direct workspace links have known parents. A collapsed parent segment
+  // can instead pass through an alias before reaching a different manifest.
+  if (direct === owner && preservesParentSegments(raw)) return true;
+  if (workspaceFile(root, direct) === null) return false;
+  const physical = await fs.realpath(link).catch(() => undefined);
+  if (physical !== owner) return false;
+  return (await nativeLinkTarget(root, direct, dir)) === dir ? true : 'compiler';
+}
+
+async function linkedSource(root: string, dir: string, name: string) {
+  const link = path.join(dir, name);
+  const raw = await linkTarget(link);
+  const direct = raw && path.resolve(dir, raw);
+  if (!direct || !workspaceFile(root, direct)) return null;
+  const target = await fs
+    .realpath(link)
+    .catch((error: NodeJS.ErrnoException) =>
+      error.code === 'ENOENT' || error.code === 'ENOTDIR' ? undefined : null,
+    );
+  if (!target) return target;
+  const source = workspaceFile(root, target);
+  if (!source) return null;
+  const stat = await fs.lstat(target).catch(() => null);
+  if (!stat) return null;
+  if (!stat.isFile()) return;
+  const runtime =
+    target !== direct && nativeFiles.some((extension) => name.endsWith(extension))
+      ? await nativeLinkTarget(root, direct, source)
+      : source;
+  return { source, runtime };
 }
 
 async function readManifest(
@@ -1624,12 +2383,12 @@ async function readManifest(
       dir: packageDir,
       entries: [...rootExports, ...entries],
       ...typings,
+      ...versionedTypes(parsed.typesVersions),
       ...(typeof parsed.main === 'string' &&
         parsed.main !== '' && {
           nodeMain: path.posix.join(packageDir, parsed.main),
         }),
       ...(declaresExports && { declaresExports: true }),
-      ...(await rootPackageLink(repoRoot, packageDir, name)),
       subpathExports,
       subpathImports: imports ?? new Map(),
     },

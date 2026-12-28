@@ -1896,7 +1896,10 @@ function pass5CollectReferences(
     // nothing at all — widening the kind would mint confident nonsense (#2912).
     const typeArguments =
       kind === 'inherits' ? heritageTypeArguments(match, anchor, nameCap) : undefined;
-    const inScopeId = scopeAtCapture(positionIndex, filePath, anchor.range);
+    // A property replacement executes in the receiver's scope. The value
+    // expression may introduce its own scope, but still supplies the write span.
+    const clobber = match['@reference.property-owner-clobber'];
+    const inScopeId = scopeAtCapture(positionIndex, filePath, (clobber ?? anchor).range);
     if (inScopeId === undefined) continue;
 
     const callForm =
@@ -1919,7 +1922,6 @@ function pass5CollectReferences(
     const propertyKeyCap = match['@reference.property-key'];
     // Object written on the left of a property assignment (`api.k = fn`).
     const propertyOwnerCap = match['@reference.property-owner'];
-    const clobber = match['@reference.property-owner-clobber'] !== undefined;
 
     // Compact receiver chain, when the emitter produced one. Validated HERE as
     // well as at the store boundary: bounds applied only on load are a
@@ -2310,13 +2312,7 @@ function pass6CollectCallableFlows(
         break;
       }
       case 'copy':
-      case 'alias': {
-        const source = callableFlowOperand(match, 'source', positionIndex, filePath);
-        const destination = callableFlowOperand(match, 'destination', positionIndex, filePath);
-        if (source === undefined || destination === undefined) continue;
-        out.push({ kind, source, destination });
-        break;
-      }
+      case 'alias':
       case 'address': {
         const source = callableFlowOperand(match, 'source', positionIndex, filePath);
         const destination = callableFlowOperand(match, 'destination', positionIndex, filePath);

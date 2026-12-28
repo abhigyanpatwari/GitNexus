@@ -2078,6 +2078,109 @@ export function wrapper<T extends string>(b: Box<Value>, a: [T[]]) { const [x] =
   );
 });
 
+it('projects static generic calls from the caller’s exact type argument', async () => {
+  const take = ['direct', 'saved', 'inherited', 'alias', 'namespace', 'iface', 'nested', 'unknown'];
+  const local = ['direct', 'inherited', 'alias', 'namespace', 'typed', 'second', 'keep'];
+  await assertCachedCalls(
+    {
+      'lib.ts': `export class First { read() {} }
+export class Factory {
+  static take<T>(): T { throw 0; }
+  take<T>(): First { throw 0; }
+  static pick<X, Y>(key: string): Y { throw 0; }
+  static need<T>(...args: [number]): T { throw 0; }
+  static keep<T>(value: T): T { return value; }
+  static narrow<T extends number>(): T { throw 0; }
+  private static hidden<T>(): T { throw 0; }
+}
+export class Child extends Factory {}`,
+      'app.ts': `import { Factory, Child, First as Imported } from './lib.js';
+import * as lib from './lib.js';
+class First { read() {} }
+interface Face { read(): void }
+class T { read() {} }
+export function direct() { Factory.take<First>().read(); }
+export function saved() { const n = Factory.take<Imported>(); n.read(); }
+export function inherited() { Child.take<First>().read(); }
+export function alias() { const F = Factory; F.take<First>().read(); }
+export function namespace() { lib.Factory.take<First>().read(); }
+export function typed() { Factory.need<First>(1).read(); }
+export function second() { Factory.pick<Imported, First>('a').read(); }
+export function keep(v: First) { Factory.keep<First>(v).read(); }
+export function iface() { Factory.take<Face>().read(); }
+export function nested() { class First { read() {} } Factory.take<First>().read(); }
+export function bad() { const n = Factory.need<First>('bad'); n.read(); }
+export function missing() { Factory.need<First>().read(); }
+export function hidden() { Factory.hidden<First>().read(); }
+export function bound() { Factory.narrow<First>().read(); }
+export function unknown() { Factory.take().read(); }
+export function instance(Factory: {take<T>(): Imported}) { Factory.take<First>().read(); }`,
+    },
+    [
+      ...take.map((name) => `Function:app.ts:${name} -> Method:lib.ts:Factory.take#0@3:2`),
+      ...local.map((name) => `Function:app.ts:${name} -> Method:app.ts:First.read#0`),
+      'Function:app.ts:saved -> Method:lib.ts:First.read#0',
+      'Function:app.ts:typed -> Method:lib.ts:Factory.need',
+      'Function:app.ts:second -> Method:lib.ts:Factory.pick#1',
+      'Function:app.ts:keep -> Method:lib.ts:Factory.keep#1',
+      'Function:app.ts:iface -> Method:app.ts:Face.read#0',
+      'Function:app.ts:nested -> Method:app.ts:First@14:27.read#0',
+      'Function:app.ts:bound -> Method:lib.ts:Factory.narrow#0',
+      'Function:app.ts:instance -> Method:app.ts:instance.take@20:35#0',
+      'Function:app.ts:instance -> Method:lib.ts:First.read#0',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:16:54 TS2345',
+          'app.ts:17:36 TS2554',
+          'app.ts:18:35 TS2341',
+          'app.ts:19:41 TS2344',
+          'app.ts:20:28 TS2571',
+        ]);
+    },
+  );
+});
+
+it('checks local and imported replacements before projecting static generic calls', async () => {
+  await assertCachedCalls(
+    {
+      'lib.ts': `export class Changed { static take<T>(): T { throw 0; } }
+export class Namespaced { static take<T>(): T { throw 0; } }
+export class Clean { static take<T>(): T { throw 0; } }`,
+      'mutate.ts': `import { Changed } from './lib.js';
+import * as lib from './lib.js';
+function replacement<T>(): T { throw 1; }
+Changed.take = replacement;
+lib.Namespaced.take = replacement;`,
+      'app.ts': `import './mutate.js';
+import { Changed, Namespaced, Clean } from './lib.js';
+class First { read() {} }
+class Local { static take<T>(): T { throw 0; } }
+class Indexed { static take<T>(): T { throw 0; } }
+function replacement<T>(): T { throw 2; }
+function decoy<T>(): T { throw 3; }
+export const unrelated = { take: decoy };
+Local.take = replacement;
+const key = 'take';
+Indexed[key] = replacement;
+export function changed() { Changed.take<First>().read(); }
+export function local() { Local.take<First>().read(); }
+export function alias() { const F = Changed; F.take<First>().read(); }
+export function named() { Namespaced.take<First>().read(); }
+export function indexed() { const value = Indexed.take<First>(); value.read(); }
+export function clean() { Clean.take<First>().read(); }`,
+    },
+    [
+      'Function:app.ts:clean -> Method:lib.ts:Clean.take#0',
+      'Function:app.ts:clean -> Method:app.ts:First.read#0',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool) compilerReport(repoPath, []);
+    },
+  );
+});
+
 it('checks variadic generic results before direct and saved receiver dispatch', async () => {
   const factory = ['empty', 'ready', 'grouped', 'alias', 'need', 'spread'];
   const reads = [...factory, 'saved', 'named', 'face', 'ambient'];
@@ -2359,5 +2462,131 @@ export function local(v: Ordinary) { return v.list()[0].read(); }`,
           'app.ts:12:65 TS2554',
         ]);
     },
+  );
+});
+
+const genericFactory = `export declare function make<T>(Ctor:new()=>T):T;
+export function keep<T>(value:T):T{return value}
+export declare function load<T>():T;
+export class First {run(){return 1}}
+export class Derived extends First {override run(){return 2}}`;
+
+it('selects generic results at the assignment seen by each receiver and saved copy', async () => {
+  const first = 'Method:factory.ts:First.run#0',
+    derived = 'Method:factory.ts:Derived.run#0';
+  const make = 'Function:factory.ts:make',
+    load = 'Function:factory.ts:load',
+    keep = 'Function:factory.ts:keep';
+  const base = 'Class:factory.ts:First',
+    child = 'Class:factory.ts:Derived';
+  const targets = {
+    evolving: [keep, base, first, child, derived],
+    otherWay: [child, derived, make, first],
+    both: [make, first, derived],
+    explicitSlot: [load, first, derived],
+    copies: [keep, base, make, first, derived],
+    fixedAnnotation: [make, first, load, first],
+    erased: [make, derived],
+    fixedCopy: [make, keep, child, first, first],
+    unrelated: [],
+    stale: [make, first],
+  };
+  await assertCachedCalls(
+    {
+      'factory.ts': genericFactory,
+      'app.ts': `import {First,Derived,keep,make,load} from './factory';
+export function evolving(){let x;x=keep(new First());x.run();x=new Derived();x.run()}
+export function otherWay(){let x;x=new Derived();x.run();x=make(First);x.run()}
+export function both(){let x;x=make(First);x.run();x=make(Derived);x.run()}
+export function explicitSlot(){let x;x=load<First>();x.run();x=load<Derived>();x.run()}
+export function copies(){let x;x=keep(new First()); const a=x;x=make(Derived);const b=x;a.run();b.run()}
+export function fixedAnnotation(){let x:First;x=make(Derived);x.run();x=load<First>();x.run()}
+export function erased(f:any){let x;x=make(Derived);x.run();x=f();x.run()}
+export function fixedCopy(){let x=make(First);x=keep(new Derived());const b=x;b.run();x.run()}
+export function unrelated(make:(arg:typeof First)=>any){let x;x=make(First);x.run()}
+export function stale(reset:any){let x;x=make(First);const copy=x;x=reset();copy.run();x.run()}`,
+    },
+    Object.entries(targets).flatMap(([caller, methods]) =>
+      methods.map((method) => 'Function:app.ts:' + caller + ' -> ' + method),
+    ),
+    compareGuardedMethods,
+  );
+});
+
+it('keeps value and type lookups distinct for saved generic calls and aliases', async () => {
+  const first = 'Method:factory.ts:First.run#0',
+    derived = 'Method:factory.ts:Derived.run#0';
+  const make = 'Function:factory.ts:make',
+    load = 'Function:factory.ts:load',
+    keep = 'Function:factory.ts:keep';
+  const base = 'Class:factory.ts:First',
+    child = 'Class:factory.ts:Derived';
+  const targets = {
+    shadow: [make, first, first],
+    keepShadow: [keep, base, first, first],
+    loadShadow: [load, derived, derived],
+    initial: [make, first, first],
+    initialKeep: [keep, base, first, first],
+    initialLoad: [load, derived, derived],
+    invert: [make, first, first],
+    twice: [make, load, first, derived],
+    mix: [keep, child, load, derived, first],
+    aliasDirect: [load, derived],
+    aliasInit: [load, derived],
+    aliasBound: [load, derived, derived],
+    peer: [load, first],
+    erase: [load, derived],
+  };
+  await assertCachedCalls(
+    {
+      'factory.ts': genericFactory,
+      'app.ts': `import {First,Derived,keep,make,load} from './factory';
+export function shadow<First extends Derived>(){let x;x=make(First);const y=x;return x.run()+y.run()}
+export function keepShadow<First extends Derived>(){let x;x=keep(new First());const y=x;return x.run()+y.run()}
+export function loadShadow<First extends Derived>(){let x;x=load<First>();const y=x;return x.run()+y.run()}
+export function initial<First extends Derived>(){let x=make(First);const y=x;return x.run()+y.run()}
+export function initialKeep<First extends Derived>(){const x=keep(new First());const y=x;return x.run()+y.run()}
+export function initialLoad<First extends Derived>(){const x=load<First>();const y=x;return x.run()+y.run()}
+export function invert(){type First=Derived;let x;x=make(First);const y=x;return x.run()+y.run()}
+export function twice(){type First=Derived;let x;x=make(First);const y=x;x=load<First>();return y.run()+x.run()}
+export function mix<Derived extends First>(){let x;x=keep(new Derived());x.run();x=load<Derived>();x.run()}
+export function aliasDirect(){type Alias = Derived;return load<Alias>().run()}
+export function aliasInit(){type Alias = Derived;const x=load<Alias>();return x.run()}
+export function aliasBound(){type Alias = Derived;type Peer=Alias;let x;x=load<Peer>();const y=x;return x.run()+y.run()}
+export function peer<Alias extends First>(){type Link=Alias;let x;x=load<Link>();return x.run()}
+export function erase(f:any){type First=Derived; let x;x=load<First>();const save=x;x=f();return x.run()+save.run()}`,
+    },
+    Object.entries(targets).flatMap(([caller, methods]) =>
+      methods.map((method) => 'Function:app.ts:' + caller + ' -> ' + method),
+    ),
+    compareGuardedMethods,
+  );
+});
+
+it('keeps concrete generic initializers on their declared result across writes and copies', async () => {
+  const first = 'Method:factory.ts:First.run#0';
+  const callers = ['factory', 'identity', 'explicit', 'copy', 'shadow'];
+  await assertCachedCalls(
+    {
+      'factory.ts': genericFactory,
+      'app.ts': `import {First,Derived,keep,make,load} from './factory';
+export function factory(){let x=make(First); x.run(); x=new Derived(); x.run()}
+export function identity(){let x=keep(new First()); x.run(); x=new Derived(); x.run()}
+export function explicit(){let x=load<First>(); x.run(); x=new Derived(); x.run()}
+export function copy(){let x=make(First); const a=x; x=new Derived();a.run();const b=x;b.run()}
+export function shadow(){let x=make(First);{let x=make(Derived);x.run()}x=new Derived();x.run()}`,
+    },
+    callers.flatMap((name, i) => {
+      const from = 'Function:app.ts:' + name + ' -> ';
+      const producer = ['make', 'keep', 'load', 'make', 'make'][i];
+      return [
+        from + 'Function:factory.ts:' + producer,
+        from + 'Class:factory.ts:Derived',
+        ...(name === 'identity' ? [from + 'Class:factory.ts:First'] : []),
+        from + (name === 'shadow' ? 'Method:factory.ts:Derived.run#0' : first),
+        from + first,
+      ];
+    }),
+    compareGuardedMethods,
   );
 });

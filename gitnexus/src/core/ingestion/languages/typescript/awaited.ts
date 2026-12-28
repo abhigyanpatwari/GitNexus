@@ -6,6 +6,7 @@ import {
   type ReferenceSite,
   type Scope,
   type ScopeId,
+  type SourcePosition,
   type SymbolDefinition,
   type TypeRef,
 } from 'gitnexus-shared';
@@ -26,8 +27,20 @@ import { nullablePromiseArm, PROMISE_APPLICATION } from './interpret.js';
 
 export { PROMISE_APPLICATION };
 
+export type CallableAnnotation =
+  | 'indirect'
+  | 'untyped'
+  | 'noncallable'
+  | {
+      range: ReferenceSite['atRange'];
+      arity: ReturnType<typeof import('./arity-metadata.js').computeTsArityMetadata>;
+      returned?: CallableAnnotation;
+    };
+
 export interface ReceiverFacts {
   callArguments?: import('./argument-evidence.js').CallEvidence;
+  /** JavaScript module specifiers used only to order compiler declarations. */
+  programImports?: { specifier: string; at: SourcePosition; loader?: 'require' }[];
   /** A direct named export that can be checked against its class shape after import. */
   exportedConstructors?: Record<string, string>;
   /** A direct, argument-free construction whose value declaration is in another file. */
@@ -41,16 +54,7 @@ export interface ReceiverFacts {
   /** A type application is syntax on the call, independent of its value arguments. */
   explicitCallTypes?: Record<string, true | readonly string[]>;
   /** Assignment annotations can expose a different callable signature from the initializer. */
-  annotatedCallables?: Record<
-    string,
-    | 'indirect'
-    | 'untyped'
-    | 'noncallable'
-    | {
-        range: ReferenceSite['atRange'];
-        arity: ReturnType<typeof import('./arity-metadata.js').computeTsArityMetadata>;
-      }
-  >;
+  annotatedCallables?: Record<string, CallableAnnotation>;
   /** Namespace import assignments can introduce both a type and a value.
    * Following them as instance assignments loses the type's declaration scope. */
   namespaceAliases?: {
@@ -78,18 +82,35 @@ export interface ReceiverFacts {
       origin?: ReferenceSite['atRange'];
     }
   >;
+  /** A receiver write displaced the initializer at this call. A null
+   * entry rules out the old target without claiming a replacement. */
+  changedLiteralCalls?: Record<
+    string,
+    {
+      name: string;
+      at: ReferenceSite['atRange'];
+      method?: ReferenceSite['atRange'];
+    } | null
+  >;
   /** Direct nested method invocation to the object literal that declares it. */
   nestedLiterals?: Record<string, ReferenceSite['atRange']>;
   /** Source identities of a local constructor and the installed method on its prototype. */
   prototypeCalls?: Record<string, { owner: string; method: string }>;
-  /** A read that exposes the prototype to a write without a named write site. */
-  prototypeEscapes?: Record<string, true>;
+  /** A prototype can escape through an alias or a call. Keep a known set
+   * of overwritten properties when the source is a plain object. */
+  prototypeEscapes?: Record<string, true | { receiver: string; keys: readonly string[] }>;
   /** Direct immutable value aliases by their source binding, before chain following. */
   valueAliases?: Record<string, string>;
   /** Identifier values selected by the source range of a private object and its data key. */
   literalValues?: Record<string, string>;
-  /** A getter, a computed key or a write during initialization can replace a static method. */
-  staticMemberBlockers?: { scope: ScopeId; key: string | null; write?: ReferenceSite['atRange'] }[];
+  /** An initialization belongs to its class. An indexed write names a
+   * receiver whose class can only be known after resolving imports. */
+  staticMemberBlockers?: {
+    scope: ScopeId;
+    key: string | null;
+    write?: ReferenceSite['atRange'];
+    receiver?: string;
+  }[];
   /** Bare operand name, or null for an awaited invocation. */
   awaitedValues?: Record<string, string | null>;
   /** Arguments of locally declared Promise types, indexed by the original binding. */
@@ -133,20 +154,16 @@ export function classMemberSide(
   owner: string,
   indexes: ReceiverContext['scopes'],
 ) {
-  if (
-    peer.type !== 'Method' ||
-    peer.ownerId !== owner ||
-    peer.isOverloadSignature ||
-    !peer.declarationRange
-  )
-    return;
+  if (peer.type !== 'Method' || peer.ownerId !== owner || !peer.declarationRange) return;
   const id = makeScopeId({
     filePath: peer.filePath,
     range: peer.declarationRange,
     kind: 'Function',
   });
   const fn = indexes.scopeTree.getScope(id);
-  if (fn) return fn.lookupPolicy?.ownsClassStaticReceiver ? 'static' : 'instance';
+  if (fn?.lookupPolicy?.ownsClassStaticReceiver) return 'static';
+  // A declaration can prove a static receiver without supplying an implementation.
+  if (fn && !peer.isOverloadSignature) return 'instance';
 }
 
 export function classScope(scopes: ReceiverContext['scopes'], id: SymbolDefinition['nodeId']) {

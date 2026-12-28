@@ -90,7 +90,7 @@ function functionAwaitRole(owner: Parser.SyntaxNode, node: Parser.SyntaxNode) {
 
 // Computed names and arrow parameters use the surrounding context.
 // Field initializers and plain function bodies reset Await.
-function awaitContext(node: Parser.SyntaxNode) {
+export function awaitContext(node: Parser.SyntaxNode) {
   let arrowParameter = false;
   const inside = (part: Parser.SyntaxNode | null) => part && node.startIndex >= part.startIndex;
   for (let owner = node.parent; owner; owner = owner.parent) {
@@ -306,6 +306,92 @@ function separatedDeclaration(word: Parser.SyntaxNode, source: string) {
   return declarationHeads.has(owner.type);
 }
 
+// A space already marks an exported assignment in the import projection.
+const bindingGap = '\t';
+
+// A lexical declaration permits a line break before the binding. The
+// grammar may end an expression named let at that break instead. Preserve
+// comments individually so their original ranges survive the projection.
+function joinLetTrivia(
+  root: Parser.SyntaxNode,
+  source: string,
+  from: number,
+  to: number,
+  changes: Change[],
+) {
+  for (let at = from; at < to; ) {
+    if (source[at] === '/') {
+      const comment = root.descendantForIndex(at);
+      if (source[at + 1] === '/') changes.push({ at, end: comment.endIndex, token: '/**/' });
+      at = comment.endIndex;
+      continue;
+    }
+    const start = at;
+    while (at < to && source[at] !== '/') at++;
+    if (/[\r\n\u2028\u2029]/u.test(source.slice(start, at)))
+      changes.push({ at: start, end: at, token: bindingGap });
+  }
+}
+
+const bindingToken = '__';
+
+function splitLexicalBinding(head: Parser.SyntaxNode, name: string): boolean {
+  if (name !== '{' && !isModuleBinding(name)) return false;
+  const statement = head.parent;
+  if (statement?.type !== 'expression_statement') return false;
+  const container = statement.parent?.type;
+  return (
+    container === 'program' ||
+    container === 'statement_block' ||
+    container === 'switch_case' ||
+    container === 'switch_default'
+  );
+}
+
+// The typed grammars can take these bindings for type assertions or a
+// loop operator. Only project a broken declaration. A valid assertion
+// on a value named let must stay an assertion.
+function ambiguousLetName(name: string, head: Parser.SyntaxNode, split: boolean) {
+  return (
+    (name === 'as' || name === 'satisfies' || name === 'of') && (split || head.parent?.hasError)
+  );
+}
+
+function letBindingChanges(root: Parser.SyntaxNode, source: string, changes: Change[]) {
+  if (!source.includes('let')) return;
+  const typed = !jsCachedTreeMatchesGrammar(root.tree);
+  for (const { index } of source.matchAll(/\blet(?=\s|\/[*/])/gu)) {
+    const at = afterTrivia(root, source, index + 3);
+    const separated = /[\r\n\u2028\u2029]/u.test(source.slice(index + 3, at));
+    if (!separated && !root.hasError) continue;
+    const head = root.descendantForIndex(index);
+    if (head.type !== 'identifier' || head.startIndex !== index || head.endIndex !== index + 3)
+      continue;
+    const word = root.descendantForIndex(at);
+    if (word.startIndex !== at) continue;
+    const name = word.text;
+    const split = separated && splitLexicalBinding(head, name);
+    if (split) joinLetTrivia(root, source, head.endIndex, at, changes);
+    if (typed && ambiguousLetName(name, head, split))
+      changes.push({ at, end: word.endIndex, token: bindingToken });
+  }
+}
+
+function validLetBinding(node: Parser.SyntaxNode) {
+  const parent = node.parent;
+  if (node.type !== 'identifier' || !parent) return false;
+  if (parent.type === 'for_in_statement')
+    return (
+      parent.childForFieldName('left')?.id === node.id &&
+      parent.childForFieldName('kind')?.type === 'let'
+    );
+  return (
+    parent.type === 'variable_declarator' &&
+    parent.childForFieldName('name')?.id === node.id &&
+    parent.parent?.firstChild?.type === 'let'
+  );
+}
+
 function declarationKeywordChanges(root: Parser.SyntaxNode, source: string, changes: Change[]) {
   const candidates =
     /\b(?:abstract|async|declare|interface|module|namespace|type)\b(?=[^\S\r\n\u2028\u2029]*(?:[\r\n\u2028\u2029]|\/[*/]))/gu;
@@ -392,6 +478,7 @@ export function keywordChanges(root: Parser.SyntaxNode, source: string): Change[
   importKeywordChanges(root, source, changes);
   scriptKeywords(root, source, changes);
   declarationKeywordChanges(root, source, changes);
+  letBindingChanges(root, source, changes);
   if (root.hasError && !jsCachedTreeMatchesGrammar(root.tree))
     typeNameChanges(root, source, changes);
   const arrow = root.hasError && source.includes('async') && source.includes('=>');
@@ -425,6 +512,16 @@ function validSeparatedKeyword(node: Parser.SyntaxNode, token: string) {
   );
 }
 
+function validAwaitOperand(root: Parser.SyntaxNode, at: number, end?: number) {
+  const word = root.descendantForIndex(at - 1);
+  return (
+    word.type === 'await' &&
+    word.endIndex === at &&
+    word.parent?.type === 'await_expression' &&
+    word.parent.endIndex === end
+  );
+}
+
 export function validKeywordChanges(
   root: Parser.SyntaxNode,
   changes: readonly Change[],
@@ -435,19 +532,14 @@ export function validKeywordChanges(
   return changes.every(({ at, end, token }, index) => {
     const imported = validateImportKeyword(root, source, changes[index]);
     if (imported !== undefined) return imported;
+    if (token === bindingGap) return root.descendantForIndex(at).type === 'lexical_declaration';
     if (token === ',') return validLoopBinding(root, at);
     if (token === ')') return changes[index - 1]?.token === ' (';
-    if (token === ' (') {
-      const word = root.descendantForIndex(at - 1);
-      return (
-        word.type === 'await' &&
-        word.endIndex === at &&
-        word.parent?.type === 'await_expression' &&
-        word.parent.endIndex === changes[index + 1]?.at
-      );
-    }
+    if (token === ' (') return validAwaitOperand(root, at, changes[index + 1]?.at);
     const node = root.descendantForIndex(at);
     if (node.startIndex !== at || node.endIndex !== end) return false;
+    if (token === '/**/') return node.type === 'comment';
+    if (token === bindingToken) return validLetBinding(node);
     if (token === typeNameToken) return validTypeName(node);
     if (token === escapedAbstract || token === escapedAccessor)
       return (

@@ -5,10 +5,120 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { writeFixtureRepo } from '../../../support/fixtures.js';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
-import { relationshipSite } from '../../../compare.mjs';
+import { compareReports, relationshipSite } from '../../../compare.mjs';
+import { graphDeclaration } from '../../../gitnexus-report.mjs';
 import { compilerReport } from '../../compiler-report.mjs';
+import { compareProject } from '../../check.mjs';
 
 for (const file of ['app.js', 'app.ts', 'app.tsx']) {
+  test('binds a block-local callable to its key and implementation in ' + file, async (t) => {
+    const files = {
+      [file]: `function first() { return 1; }
+function second() { return 2; }
+function make() { return () => first(); }
+const api = { first };
+export function top() { api.first(); }
+export function local() { const api = { first }; api.first(); }
+export function pair() { const api = { first: second }; api.first(); api.first(); }
+export function result() { const api = { make }; const saved = api.make(); saved(); }
+export function grouped() { const a = { take: ((first)) }; const b = { take: (second) }; a.take(); b.take(); }`,
+    };
+    const root = await mkdtemp(join(tmpdir(), 'gitnexus-local-callables-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const compilerOptions = {
+      allowJs: true,
+      checkJs: true,
+      noEmit: true,
+      target: 'ES2022',
+      module: 'ESNext',
+      jsx: 'preserve',
+      types: [],
+    };
+    writeFixtureRepo(root, { ...files, 'tsconfig.json': JSON.stringify({ compilerOptions }) });
+    const { counts } = await compareProject(root, { workerPoolSize: 1 });
+    assert.equal(counts.CALLS, 9);
+    assert.equal(counts.CALLABLE_PROPERTIES, 7);
+
+    const fn = 'Function:' + file + ':';
+    const invoke = (owner: string, key: string, target: string) => [
+      fn + owner + ' -> Property:' + file + ':' + key,
+      fn + owner + ' -> ' + fn + target,
+    ];
+    await assertCachedCalls(files, [
+      ...invoke('top', 'api.first', 'first'),
+      ...invoke('local', 'local.first@5:40', 'first'),
+      ...invoke('pair', 'pair.first@6:39', 'second'),
+      ...invoke('pair', 'pair.first@6:39', 'second'),
+      ...invoke('result', 'result.make@7:41', 'make'),
+      fn + 'result -> ' + fn + 'make.fn@2:25',
+      fn + 'make.fn@2:25 -> ' + fn + 'first',
+      ...invoke('grouped', 'grouped.take@8:40', 'first'),
+      ...invoke('grouped', 'grouped.take@8:71', 'second'),
+    ]);
+  });
+
+  test('never calls a displaced function or a local scalar namesake in ' + file, async () => {
+    const fn = 'Function:' + file + ':';
+    await assertCachedCalls(
+      {
+        [file]: `function first() { return 1; }
+function second() { return 2; }
+export function replace() { const api = { first }; api.first = second; api.first(); }
+export function scalar() { const first = 1; const api = { first }; api.first(); }
+export function shadow() { const first = 1; const api = { take: ((first)) }; api.take(); }`,
+      },
+      [fn + 'replace -> ' + fn + 'second'],
+      ({ graph }) => {
+        const [call] = [...graph.iterRelationshipsByType('CALLS')];
+        assert.ok(call);
+        assert.equal(graph.getNode(call.targetId)?.properties.startLine, 1);
+      },
+    );
+  });
+
+  test('binds copied literal fields to the original private object in ' + file, async (t) => {
+    const files: Record<string, string> = {};
+    const calls: string[] = [];
+    for (const name of ['first', 'second']) {
+      const source = name + file.slice(3);
+      files[source] = `function pair() { return '${name}' }
+const obj = { pair };
+const alias = obj;
+export function ${name}() { obj.pair(); alias.pair() }
+export function shadow() {
+ const obj = { pair: () => 'different' };
+ return alias.pair();
+}`;
+      const fn = 'Function:' + source + ':';
+      for (const caller of [name, name, 'shadow']) {
+        calls.push(
+          fn + caller + ' -> ' + fn + 'pair',
+          fn + caller + ' -> Property:' + source + ':obj.pair',
+        );
+      }
+    }
+    const root = await mkdtemp(join(tmpdir(), 'gitnexus-copied-fields-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const compilerOptions = { allowJs: true, checkJs: true, noEmit: true, types: [] };
+    writeFixtureRepo(root, { ...files, 'tsconfig.json': JSON.stringify({ compilerOptions }) });
+    const { CALLS, CALLABLE_PROPERTIES } = compilerReport(root);
+    const expected = [...CALLS.sites, ...CALLABLE_PROPERTIES.sites];
+    assert.equal(expected.length, 12);
+    await assertCachedCalls(files, calls, ({ graph }) => {
+      const sites = Array.from(graph.iterRelationshipsByType('CALLS'), (edge) => {
+        const from = graph.getNode(edge.sourceId);
+        const at = relationshipSite('CALLS', edge, from?.properties.filePath);
+        assert.ok(at, edge.id);
+        return {
+          ...at,
+          status: 'resolved',
+          target: graphDeclaration(graph.getNode(edge.targetId)),
+        };
+      });
+      compareReports({ sites: expected }, { sites });
+    });
+  });
+
   test('selects method keys from immutable lexical bindings in ' + file, async (t) => {
     const js = file === 'app.js';
     const library = js ? 'api.js' : 'api.ts';

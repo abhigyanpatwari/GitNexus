@@ -42,6 +42,7 @@ import {
   isValueIdentifier,
 } from './identifiers.js';
 import {
+  callStrictNullChecks,
   checksIndexedReads,
   globalArrayMembers,
   projectAugmentsArray,
@@ -50,7 +51,7 @@ import { classMemberBindings } from './projection-declarations.js';
 import { declaredClassKey } from './index-values.js';
 import { newExprConstructorName, normalizeDestructureParamType } from './param-destructuring.js';
 import { enumArgument } from './enum-arguments.js';
-import { isTypeKeyword } from './argument-evidence.js';
+import { isTypeKeyword, literalValue, primitiveAlternatives } from './argument-evidence.js';
 import { resolveTsTarget } from './import-target.js';
 import { indexedInvocationFiles, registerIndexedInvocations } from './indexed-invocations.js';
 import { declarationScope } from './module-kind.js';
@@ -96,6 +97,8 @@ export interface IndexSignature {
   key?: IndexKeyType;
   enumKeys?: readonly string[];
   mappedKey?: string;
+  /** Every property of an optional mapped type needs a guarded read. */
+  optional?: true;
   base?: string;
   value?: string;
   numericValue?: string;
@@ -178,7 +181,7 @@ function soleIndexSignature(declaration: SyntaxNode): IndexSignature | undefined
   );
   if (body.type === 'class_body') return declaredClassIndices(body, heritage);
   if (heritage) return inheritedIndexSignature(declaration, heritage, body);
-  const mapped = mappedIndexSignature(body);
+  const mapped = mappedIndexSignature(body, declaration);
   if (mapped) return mapped;
   return signatureFromMembers(body, declaration);
 }
@@ -215,20 +218,99 @@ function inheritedIndexSignature(
     return { base: canonicalTypeScriptName(name.text) };
 }
 
-function mappedIndexSignature(body: SyntaxNode): IndexSignature | undefined {
+// A key constraint such as K extends keyof T can inherit an optional
+// property from T. A literal remap does not remove that modifier. When
+// the source depends on a type parameter, require a guard or explicit -?.
+/** A plain mapped field preserves optionality. Only an explicit modifier changes it. */
+export function mappedOptionalModifier(annotation: string | undefined) {
+  if (annotation === 'opting_type_annotation' || annotation === 'adding_type_annotation')
+    return true;
+  if (annotation === 'omitting_type_annotation') return false;
+}
+
+function mappedOptionality(
+  declaration: SyntaxNode,
+  domain: string,
+  annotation: string | undefined,
+  alias: SyntaxNode | null | undefined,
+): true | undefined {
+  if (mappedOptionalModifier(annotation)) return true;
+  if (annotation !== 'type_annotation' || alias?.type !== 'literal_type') return;
+  const name = (parameter: SyntaxNode) =>
+    canonicalTypeScriptName(parameter.childForFieldName('name')?.text ?? '');
+  const key = declaration
+    .childForFieldName('type_parameters')
+    ?.namedChildren.find((p) => name(p) === domain);
+  const constraint = key?.childForFieldName('constraint');
+  if (!constraint || constraint.lastNamedChild?.type === 'predefined_type') return;
+  const referenced = new Set(
+    constraint.descendantsOfType('type_identifier').map((id) => canonicalTypeScriptName(id.text)),
+  );
+  if (!referenced.size) return;
+  for (let at: SyntaxNode | null = declaration; at; at = at.parent) {
+    if (at.childForFieldName('type_parameters')?.namedChildren.some((p) => referenced.has(name(p))))
+      return true;
+  }
+}
+
+function mappedIndexSignature(
+  body: SyntaxNode,
+  declaration: SyntaxNode,
+): IndexSignature | undefined {
   const members = body.namedChildren.filter((n) => !n.isExtra);
   if (members.length !== 1 || members[0].type !== 'index_signature') return;
   const item = members[0],
     clause = item.namedChildren.find((n) => n.type === 'mapped_type_clause');
   const domain = clause?.childForFieldName('type');
+  if (domain?.type !== 'type_identifier' || item.hasError) return;
+  const value = mappedResultSpelling(item, clause);
+  if (!value) return;
+  const mappedKey = canonicalTypeScriptName(domain.text);
+  const alias = unwrappedType(clause.childForFieldName('alias'));
+  const optional = mappedOptionality(
+    declaration,
+    mappedKey,
+    item.childForFieldName('type')?.type,
+    alias,
+  );
+  // A literal remap declares one property even when the source domain is
+  // never. The original keys must not fall through to a broad signature.
+  if (alias?.type === 'literal_type') {
+    const key = literalValue(alias.text);
+    if (typeof key === 'string' || typeof key === 'number')
+      return { namedProperties: [{ name: String(key), value, optional }] };
+    return;
+  }
   if (
-    domain?.type !== 'type_identifier' ||
-    clause.childForFieldName('alias') ||
-    item.childForFieldName('type')?.type !== 'type_annotation'
+    alias &&
+    (alias.type !== 'type_identifier' ||
+      canonicalTypeScriptName(alias.text) !==
+        canonicalTypeScriptName(clause.childForFieldName('name')?.text ?? ''))
   )
     return;
-  const value = resultSpelling(item);
-  if (value) return { mappedKey: canonicalTypeScriptName(domain.text), value };
+  return { mappedKey, value, optional };
+}
+
+// The iteration variable is not visible outside the mapped type. Preserve
+// the independent parts of a tuple or application, without resolving the
+// variable as a same-name class or changing a qualified name like NS.P.
+function mappedResultSpelling(item: SyntaxNode, clause: SyntaxNode) {
+  const annotation = item.childForFieldName('type');
+  const value = resultSpelling(item, annotation);
+  const name = canonicalTypeScriptName(clause.childForFieldName('name')?.text ?? '');
+  if (!annotation || !name || !value?.includes(name)) return value;
+  const type = unwrappedType(annotation.lastNamedChild);
+  if (!type) return;
+  const text = type.text;
+  let from = 0;
+  let result = '';
+  for (const id of annotation.descendantsOfType('type_identifier')) {
+    if (id.parent?.type === 'nested_type_identifier' || canonicalTypeScriptName(id.text) !== name)
+      continue;
+    result += text.slice(from, id.startIndex - type.startIndex) + 'unknown';
+    from = id.endIndex - type.startIndex;
+  }
+  return from ? canonicalTypeSpelling(result + text.slice(from)) : value;
 }
 
 function memberName(node: SyntaxNode, name = node.childForFieldName('name')): string | undefined {
@@ -251,12 +333,6 @@ function resultSpelling(
 ): string | undefined {
   const value = unwrappedType(annotation?.lastNamedChild);
   if (value?.type === 'predefined_type') return canonicalTypeScriptName(value.text);
-  if (
-    value?.type === 'tuple_type' ||
-    value?.type === 'array_type' ||
-    value?.type === 'readonly_type'
-  )
-    return canonicalTypeSpelling(value.text);
   return indexedResultType(value);
 }
 
@@ -282,10 +358,16 @@ function recordNamedProperty(
   fact.namedProperties.push(property);
 }
 
-// A numeric property can stand alone. Avoid retaining member lists for
-// ordinary object shapes that do not describe an index.
+// Index signatures and literal property names need explicit lookup. Keep
+// ordinary identifier-only shapes out of the index member list.
 function isIndexCandidate(member: SyntaxNode) {
-  return member.type === 'index_signature' || numericPropertyName(memberName(member));
+  if (member.type === 'index_signature') return true;
+  const node = member.childForFieldName('name');
+  const name = memberName(member, node);
+  if (name === undefined) return false;
+  return (
+    node?.type === 'string' || node?.type === 'computed_property_name' || numericPropertyName(name)
+  );
 }
 
 // TypeScript selects the getter on reads regardless of declaration order.
@@ -368,6 +450,12 @@ function arrayClassIndex(argumentsNode: SyntaxNode): string | undefined {
 
 function indexedResultType(node: SyntaxNode | null | undefined) {
   const element = unwrappedType(node);
+  if (
+    element?.type === 'tuple_type' ||
+    element?.type === 'array_type' ||
+    element?.type === 'readonly_type'
+  )
+    return canonicalTypeSpelling(element.text);
   if (element?.type !== 'generic_type') return indexedTypeName(element);
   const name = indexedTypeName(element.childForFieldName('name'));
   const application = element.childForFieldName('type_arguments');
@@ -1267,6 +1355,25 @@ export function boundIndexSignature(
   }
 }
 
+export function appliedIndexSignature(
+  container: string,
+  context: DeclarationContext,
+  token?: string,
+  numeric = false,
+  name = tsAppliedName(container) ?? container,
+) {
+  const applied = name !== container;
+  const signature = boundIndexSignature(name, context, token, numeric, applied);
+  if (signature?.def.type !== 'TypeAlias') return signature;
+  // An alias with missing or excess arguments has no resolved element,
+  // even when the selected property does not refer to any parameter.
+  const parameters = signature.def.typeParameters;
+  const count = applied ? typeApplicationArguments(container)?.length : 0;
+  if (count === undefined || count > (parameters?.length ?? 0)) return null;
+  if (parameters?.[count] && !parameters[count].defaultType) return null;
+  return signature;
+}
+
 export function builtInContainer(
   name: string,
   source: TypeRef,
@@ -1454,16 +1561,51 @@ function nullableSlot(
     return { ...atSource(binding, source, name), declaredSpelling: spelling };
 }
 
+/** A finite key union declares required properties. A broad application
+ * remains an index signature and can require an undefined check. */
+export function mappedIndexKey(signature: DeclaredSignature, spelling: string, token?: string) {
+  if (!signature.mappedKey) return;
+  const parameter = signatureParameterIndex(signature, signature.mappedKey);
+  const formals = signature.def.typeParameters;
+  const args = typeApplicationArguments(spelling);
+  if (!formals || !args || args.length !== formals.length || parameter < 0) return;
+  const domain = args[parameter];
+  const bound = formals[parameter].bound;
+  if (!domain || (bound !== 'string' && bound !== 'number')) return;
+  if (domain === bound) return bound;
+  if (!token) return;
+  let found = false;
+  for (const arm of primitiveAlternatives(domain)) {
+    const key = literalValue(arm);
+    if (typeof key !== bound) return;
+    if (propertyToken(String(key)) === token) found = true;
+  }
+  if (found) return 'property' as const;
+}
+
+function mappedNumericSlot(
+  signature: DeclaredSignature,
+  spelling: string,
+  selected: number | 'number' | undefined,
+  acceptsRepeat: (declared?: boolean) => boolean,
+) {
+  const token = typeof selected === 'number' ? 'p:' + selected : undefined;
+  const key = mappedIndexKey(signature, spelling, token);
+  if (key === 'property' || (key && acceptsRepeat(true))) return projectedPropertyValue(signature);
+}
+
 /** A declared numeric property replaces an array element at that position.
  * An opaque property also hides the wildcard. */
 function projectedSlots(
   signature: DeclaredSignature,
+  spelling: string,
   selected: number | 'number' | undefined,
   acceptsRepeat: (declared?: boolean) => boolean,
   indexed?: boolean,
 ) {
   if (signature.tuple) return signature.tuple;
   if (!signature.array && (!indexed || selected === undefined)) return;
+  if (signature.mappedKey) return mappedNumericSlot(signature, spelling, selected, acceptsRepeat);
   // A spread can change the position, and its own keys do not carry over.
   if (signature.namedProperties && selected === undefined) return;
   if (signature.namedProperties && typeof selected === 'number') {
@@ -1478,7 +1620,7 @@ function projectedSlots(
   return signature.numericValue ?? signature.value;
 }
 
-function projectedPropertyValue(member: IndexProperty) {
+function projectedPropertyValue(member: Pick<IndexProperty, 'value' | 'optional'>) {
   if (typeof member.value !== 'string') return;
   return member.optional ? member.value + '?' : member.value;
 }
@@ -1569,8 +1711,8 @@ export function projectedSlot(
     };
     // A tuple spread may change the index or select several positions.
     const selected = name === spelling ? position : undefined;
-    const signature = boundIndexSignature(
-      tsAppliedName(name) ?? name,
+    const signature = appliedIndexSignature(
+      name,
       context,
       typeof selected === 'number' ? 'p:' + selected : selected,
       selected !== undefined,
@@ -1581,7 +1723,7 @@ export function projectedSlot(
         !!signature.readonlyTuple ||
         !!signature.readonlyArray ||
         signature.array === 'ReadonlyArray';
-    const slots = projectedSlots(signature, selected, acceptsRepeat, indexed);
+    const slots = projectedSlots(signature, name, selected, acceptsRepeat, indexed);
     if (!slots) return;
     const exact = typeof selected === 'number' ? selected : undefined;
     const applications = projection?.applications;
@@ -1667,7 +1809,9 @@ function tuplePosition(
   step: MixedChainStep,
   site: Context['useSite'],
   indexes: ScopeResolutionIndexes,
+  guardedField: boolean,
 ) {
+  if (step.kind === 'field') return { key: propertyToken(step.name), guarded: guardedField };
   if (step.kind !== 'index' || step.operand?.kind !== 'literal') return;
   const token = step.operand.value;
   if (isNumberParameter(token)) {
@@ -1676,12 +1820,13 @@ function tuplePosition(
     return { index: widenedIndex(key) ? key : ('number' as const), guarded };
   }
   const member = enumIndexValue(token, site, indexes);
-  const index = tupleIndex(member ? 'p:' + member.name : token.replace(/^n:(?:optional:)?/u, ''));
-  if (index !== undefined)
-    return { index, guarded: member?.optional ?? token.startsWith('n:optional:') };
-  const key = member ? propertyToken(member.name) : token.replace(/^optional:/u, '');
-  if (/^[ph]:/u.test(key))
-    return { key, guarded: member?.optional ?? token.startsWith('optional:') };
+  // A negative or fractional number names a property rather than an array slot.
+  const literal = token.startsWith('n:') ? token.slice(2) : token;
+  const guarded = member?.optional ?? literal.startsWith('optional:');
+  const key = member ? propertyToken(member.name) : literal.replace(/^optional:/u, '');
+  const index = tupleIndex(key);
+  if (index !== undefined) return { index, guarded };
+  if (/^[ph]:/u.test(key)) return { key, guarded };
 }
 
 /** An alias can forward a caller's argument through another private alias.
@@ -1719,8 +1864,8 @@ function keyedSlot(
   applications: AliasApplication[],
   needsGuard: boolean,
 ) {
-  const signature = boundIndexSignature(
-    tsAppliedName(spelling) ?? spelling,
+  const signature = appliedIndexSignature(
+    spelling,
     {
       scope: source.declaredAtScope,
       position: source.lookupPosition,
@@ -1730,10 +1875,14 @@ function keyedSlot(
   );
   if (!signature) return;
   const member = classProperty(signature, token, false);
+  const mapped = mappedIndexKey(signature, spelling, token);
   let value: string | undefined;
   if (typeof member === 'object') value = projectedPropertyValue(member);
-  else if (!needsGuard && signature.key === 'string' && !objectProperties.has(token))
-    value = signature.value;
+  else if (
+    mapped === 'property' ||
+    (!needsGuard && (signature.key ?? mapped) === 'string' && !objectProperties.has(token))
+  )
+    value = projectedPropertyValue(signature);
   if (!value) return;
   applications.push({ signature, source, spelling });
   return atSource(
@@ -1753,6 +1902,7 @@ export function declaredTupleOwner(
   steps: readonly MixedChainStep[],
   indexes: ScopeResolutionIndexes,
   site: Context['useSite'],
+  guardedField = false,
 ) {
   const spelling = receiver.declaredSpelling ?? receiver.rawName;
   const name = tsAppliedName(spelling) ?? receiver.rawName;
@@ -1766,7 +1916,7 @@ export function declaredTupleOwner(
   let source = receiver;
   let container = spelling;
   for (const step of steps) {
-    const position = tuplePosition(step, site, indexes);
+    const position = tuplePosition(step, site, indexes, guardedField);
     if (!position) return;
     const next =
       position.key === undefined
@@ -1777,9 +1927,17 @@ export function declaredTupleOwner(
             position.key,
             indexes,
             applications,
-            !!projection.checked && !position.guarded,
+            // A dotted name must be a declared property. The project may
+            // prohibit property access through a string index signature.
+            step.kind === 'field' || (!!projection.checked && !position.guarded),
           );
-    if (!next || (next.declaredSpelling?.endsWith('?') && !position.guarded)) return;
+    if (!next) return;
+    if (
+      next.declaredSpelling?.endsWith('?') &&
+      !position.guarded &&
+      callStrictNullChecks(site, indexes) !== false
+    )
+      return;
     const current = appliedSlot(applications, next, indexes);
     if (!current) return;
     source = current;

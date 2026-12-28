@@ -812,6 +812,12 @@ ${computedMethodKeyQuery}
   key: (property_identifier) @reference.property-key
   value: (identifier) @reference.name @reference.value-ref)
 
+;; The provider unwraps a grouped identifier before checking ownership,
+;; just as for a bare identifier. Other expressions are not registrations.
+(pair
+  key: (property_identifier) @reference.property-key
+  value: (parenthesized_expression) @reference.value-ref)
+
 (object
   (shorthand_property_identifier) @reference.name @reference.property-key @reference.value-ref)
 

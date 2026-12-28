@@ -117,6 +117,44 @@ export function acceptsConstructionTypes(
   });
 }
 
+/** Infer a TypeScript argument expression's static type from literal
+ *  shapes. Returns `''` when the arg has no statically-derivable type
+ *  (identifiers, member accesses, etc.) — consumers treat unknown as
+ *  any-match during overload narrowing. */
+export function inferArgType(argNode: SyntaxNode): string {
+  switch (argNode.type) {
+    case 'number':
+      return numericType(argNode.text);
+    case 'unary_expression': {
+      const number = signedNumericLiteral(argNode);
+      if (number === undefined) return '';
+      return numericType(number);
+    }
+    case 'string':
+    case 'template_string':
+      return 'string';
+    case 'true':
+    case 'false':
+      return 'boolean';
+    case 'null':
+      return 'null';
+    case 'undefined':
+      return 'undefined';
+    case 'array':
+      return 'Array';
+    case 'object':
+      return 'object';
+    case 'regex':
+      return 'RegExp';
+    case 'new_expression': {
+      const ctor = argNode.childForFieldName('constructor');
+      return ctor?.text ?? '';
+    }
+    default:
+      return '';
+  }
+}
+
 /** A tag receives a template object, then one value per direct substitution.
  * Keep the template node in slot zero so callable-flow indices agree with arity. */
 export function tsJsCallArguments(call: SyntaxNode): SyntaxNode[] {
@@ -475,7 +513,7 @@ function acceptsArrow(annotation: string, arity: number): boolean | undefined {
   return arity <= parameters.length;
 }
 
-function objectProperty(field: string) {
+export function objectProperty(field: string) {
   const colon = field.indexOf(':');
   if (colon === -1) return undefined;
   const key = /^(?:readonly\s+)?([\w$]+)(\?)?$/u.exec(field.slice(0, colon).trim());

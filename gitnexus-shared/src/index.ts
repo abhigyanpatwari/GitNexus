@@ -215,6 +215,7 @@ export {
   ScopeTreeInvariantError,
 } from './scope-resolution/scope-tree.js';
 export type { ScopeTree } from './scope-resolution/scope-tree.js';
+export { partitionPoint } from './scope-resolution/partition-point.js';
 export { buildPositionIndex, buildRangeLookup } from './scope-resolution/position-index.js';
 export type { PositionIndex } from './scope-resolution/position-index.js';
 

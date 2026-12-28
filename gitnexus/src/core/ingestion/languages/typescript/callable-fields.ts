@@ -141,6 +141,17 @@ export function castTarget(node: SyntaxNode): SyntaxNode | undefined {
   return args?.namedChildren.find((child) => !!child && !child.isExtra) ?? undefined;
 }
 
+// Only one function arm and one nullish literal can share a single signature.
+export function nullableCallable(type: SyntaxNode | undefined) {
+  if (type?.type !== 'union_type') return;
+  const arms = type.namedChildren.filter((part) => !part.isExtra).map(unwrappedType);
+  if (arms.length !== 2) return;
+  const signature = arms.find((part) => part?.type === 'function_type');
+  const missing = arms.find((part) => part?.type === 'literal_type')?.firstNamedChild?.type;
+  if (signature && (missing === 'undefined' || missing === 'null'))
+    return { signature, missing } as const;
+}
+
 /** An assigned function may ignore arguments required by its field or assertion.
  * An indirect type needs checker evidence. JavaScript accepts extra arguments. */
 export function callableFieldSignature(
@@ -150,5 +161,5 @@ export function callableFieldSignature(
   if (field.type !== 'public_field_definition') return;
   const type = assignedCallableType(field, initializer);
   if (!type) return initializer;
-  return type.type === 'function_type' ? type : undefined;
+  return type.type === 'function_type' ? type : nullableCallable(type)?.signature;
 }

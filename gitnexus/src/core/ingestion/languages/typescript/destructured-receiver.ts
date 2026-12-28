@@ -38,17 +38,33 @@ function projectedSpelling(
   return resolved?.declaredSpelling ?? resolved?.def.qualifiedName;
 }
 
-function unsafeDereference(
-  spelling: string,
+export function unsafeDereference(
+  spelling: string | readonly string[],
   defaulted: boolean,
   guard: ParamAccessGuard | undefined,
 ): boolean {
   if (guard === true) return false;
-  const arms = new Set(spelling.split('|').map((arm) => arm.trim()));
+  const arms =
+    typeof spelling === 'string' ? spelling.split('|').map((arm) => arm.trim()) : spelling;
   return (
-    (guard !== 'null' && arms.has('null')) ||
-    (guard !== 'undefined' && !defaulted && arms.has('undefined'))
+    (guard !== 'null' && arms.includes('null')) ||
+    (guard !== 'undefined' && !defaulted && arms.includes('undefined'))
   );
+}
+
+// A guard on the initializer narrows every saved use. A later guard
+// applies only at its own call, and may remove the other nullish arm.
+function savedPropertyGuard(
+  binding: TypeRef,
+  site: LookupContext['site'],
+  guards?: Record<string, ParamAccessGuard>,
+): ParamAccessGuard | undefined {
+  if (!guards) return;
+  const selected = binding.bindingRange;
+  const call = site.nameRange;
+  const before = selected ? guards[selected.startLine + ':' + selected.startCol] : undefined;
+  const current = call ? guards[call.startLine + ':' + call.startCol] : undefined;
+  return before && current && before !== current ? true : (before ?? current);
 }
 
 function unsafeProjection(
@@ -76,10 +92,12 @@ export const suppressDestructuredReceiver: Lookup = (binding, ctx) => {
   const name = ctx.site.explicitReceiver?.name;
   const optionalSlot =
     binding.declaredSpelling?.endsWith('?') && binding.declaredSpelling === binding.rawName + '?';
-  const tupleSlot = optionalSlot || 'nullableTuple' in binding;
+  const field = 'nullableField' in binding;
+  const projectedSlot = optionalSlot || 'nullableTuple' in binding || field;
   if (
     !name ||
-    (!tupleSlot && !ctx.scopes.scopeTree.getScope(binding.declaredAtScope)?.lexicalNames?.has(name))
+    (!projectedSlot &&
+      !ctx.scopes.scopeTree.getScope(binding.declaredAtScope)?.lexicalNames?.has(name))
   )
     return false;
   if (
@@ -91,10 +109,12 @@ export const suppressDestructuredReceiver: Lookup = (binding, ctx) => {
     })
   )
     return true;
-  if (tupleSlot && callStrictNullChecks(ctx.site, ctx.scopes) === false) return false;
+  if (projectedSlot && callStrictNullChecks(ctx.site, ctx.scopes) === false) return false;
   const facts = declarationScope(ctx.parsed.captureSideChannel);
   const range = ctx.site.atRange;
-  const guard = facts?.safeParamAccesses?.[`${range.startLine}:${range.startCol}`];
+  const guard = field
+    ? savedPropertyGuard(binding, ctx.site, facts?.receiverGuards?.optionalAccess)
+    : facts?.safeParamAccesses?.[`${range.startLine}:${range.startCol}`];
   if (optionalSlot) return guard !== true && guard !== 'undefined';
   if (!binding.rawName.startsWith('__destruct_param_:')) {
     return unsafeDereference(binding.declaredSpelling ?? binding.rawName, false, guard);

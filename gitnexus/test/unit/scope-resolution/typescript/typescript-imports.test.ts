@@ -372,6 +372,26 @@ describe('interpretTsImport — dynamic imports', () => {
     expect((imp as { targetRaw: string | null }).targetRaw).toBe('x');
   });
 
+  it('decodes string escapes and fixed templates without evaluating substitutions', () => {
+    for (const literal of [
+      "'./l\\u0069b.js'",
+      '"./l\\x69b.js"',
+      '`./lib.js`',
+      '`./l\\u{69}b.js`',
+    ]) {
+      const [binding] = importsFor('const p = import(' + literal + ');');
+      expect(binding).toEqual({ kind: 'dynamic-resolved', targetRaw: './lib.js' });
+    }
+    const [fixed] = importsFor('const p = import(`./\\${lib}.js`);');
+    expect(fixed).toEqual({ kind: 'dynamic-resolved', targetRaw: './${lib}.js' });
+    const [binding] = importsFor('const p = import(`./${lib}.js`);');
+    expect(binding).toEqual({
+      kind: 'dynamic-unresolved',
+      localName: '',
+      targetRaw: '`./${lib}.js`',
+    });
+  });
+
   it('templated argument keeps the source text for diagnostics', () => {
     const [imp] = importsFor('const p = import(`./m/${name}`);');
     expect(imp?.kind).toBe('dynamic-unresolved');

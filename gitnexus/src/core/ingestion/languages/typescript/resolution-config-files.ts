@@ -60,11 +60,17 @@ function* jsSettings({ tsconfigs, nodeWorkspacePackages }: JsResolutionInputs) {
   if (tsconfigs) yield tsconfigResolutionSettings(tsconfigs);
   yield* keyedSettings('directory-main', nodeWorkspacePackages?.directoryMains);
   yield* keyedSettings('directory-typings', nodeWorkspacePackages?.directoryTypings);
+  yield* keyedSettings('compiler-host', nodeWorkspacePackages?.compilerHosts);
+  for (const dir of nodeWorkspacePackages?.opaqueInstallations ?? [])
+    yield ['opaque-installation', dir];
   for (const [name, pkg] of nodeWorkspacePackages?.byName ?? []) {
     yield [name, pkg.dir, pkg.declaresExports, pkg.entries, [...pkg.subpathExports]];
     if (pkg.nodeMain) yield ['main', name, pkg.nodeMain];
     if (pkg.typings) yield ['typings', name, pkg.typings];
+    if (pkg.typesVersions) yield ['types-versions', name, pkg.typesVersions];
     if (pkg.linkedRoot) yield ['linked-root', name];
+    for (const [dir, entry] of pkg.installations ?? [])
+      yield ['installed-entry', name, dir, entry.workspace, [...entry.files]];
   }
   for (const [dir, imports] of nodeWorkspacePackages?.packageImports ?? []) {
     yield ['imports', dir, [...imports]];

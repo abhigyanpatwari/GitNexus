@@ -762,9 +762,9 @@ export function extractMixedChain(
         current.childForFieldName?.('function') ??
         current.childForFieldName?.('name') ??
         current.childForFieldName?.('method');
-      // Rust's turbofish wraps the whole field access, so peel it before
-      // reading either the name or the receiver.
-      const funcNode = callee ? stripTypeArguments(callee) : null;
+      // A transparent wrapper around the callee preserves both its
+      // member name and its receiver. Casts can replace the signature.
+      const funcNode = callee ? stripTypeArguments(unwrapTransparentReceiver(callee)) : null;
       let methodName: string | undefined;
       let innerReceiver: SyntaxNode | null = null;
 

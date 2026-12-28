@@ -1,36 +1,75 @@
-import { EdgeConfidence, type Capture, type CaptureMatch, type Range } from 'gitnexus-shared';
+import {
+  EdgeConfidence,
+  makeScopeId,
+  type ParsedFile,
+  type Capture,
+  type CaptureMatch,
+  type Range,
+  type TypeParameter,
+} from 'gitnexus-shared';
+import { appliedTypeParameter, tsAppliedName } from '../typescript/interpret.js';
 import type { LanguageProvider } from '../../language-provider.js';
-import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
+import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { INTERSECTION_LIMIT } from '../typescript/projection-declarations.js';
 import { JS_IDENT_PART } from '../typescript/identifiers.js';
+import { declarationScope } from '../typescript/module-kind.js';
+import type { TypeProjections } from '../typescript/type-projections.js';
 
-// Accept only complete tags. Never infer a unique type from part of a union,
-// example, optional field or nested property path.
-const TYPE_TAG = new RegExp(
-  String.raw`^[ \t]*(?:\*[ \t]*)?(@(typedef|property|prop)[ \t]*\{[ \t]*(${JS_IDENT_PART})((?:\[\])*)[ \t]*\}[ \t]+(${JS_IDENT_PART}))[ \t\r]*$`,
-  'u',
-);
+// Keep a property tag indivisible. A prefix of a union or property path
+// cannot establish a unique field type.
+const TYPE_NAME = new RegExp(String.raw`^(${JS_IDENT_PART})(?:\[\])*$`, 'u');
+export type InlineRecordMember = {
+  path: readonly string[];
+  type: string;
+  typeStart?: number;
+  optional?: boolean;
+  record?: { start: number; text: string };
+};
 
-function docTag(line: string, row: number, column: number) {
-  const tag = TYPE_TAG.exec(line);
-  if (!tag) return;
-  const [, text, kind, type, suffix, name] = tag;
-  function token(key: string, value: string, offset: number): Capture {
-    const startCol = column + offset;
-    const range = { startLine: row, startCol, endLine: row, endCol: startCol + value.length };
-    return { name: key, text: value, range };
-  }
-  const offset = line.indexOf(type, line.indexOf('{') + 1);
+// An applied argument can be an array of another documented type.
+function argumentName(text: string) {
+  const end = text.lastIndexOf('>') + 1;
+  if (!end) return TYPE_NAME.exec(text)?.[1];
+  if (/^(?:\[\])*$/u.test(text.slice(end))) return tsAppliedName(text.slice(0, end));
+}
+
+/** Arguments are scoped at the application, defaults at the declaration. */
+export function docArgument(parameters: readonly TypeParameter[], spelling: string, field: string) {
+  const type = TYPE_NAME.exec(field)?.[1];
+  if (!type) return;
+  const argument = appliedTypeParameter(parameters, spelling, type);
+  if (argument === null) return null;
+  if (!argument) return;
+  const name = argumentName(argument.text);
+  if (!name) return null;
+  return { text: argument.text + field.slice(type.length), name, defaulted: argument.defaulted };
+}
+
+type Location = (offset: number, text: string) => Range;
+function token(name: string, text: string, range: Range): Capture {
+  return { name, text, range };
+}
+
+function docTag(
+  text: string,
+  name: string,
+  type: string,
+  anchor: Range,
+  at: Range,
+  field: Range,
+  path = name,
+) {
+  const ref = TYPE_NAME.exec(type)?.[1] ?? type;
   return {
-    kind,
-    name: token('@declaration.name', name, line.lastIndexOf(name)),
-    type: token('@declaration.field-type', type + suffix, offset),
-    ref: token('@reference.name', type, offset),
-    anchor: token('@declaration.property', text, line.indexOf('@')),
+    path,
+    name: token('@declaration.name', name, at),
+    type: token('@declaration.field-type', type, field),
+    ref: token('@reference.name', ref, { ...field, endCol: field.startCol + ref.length }),
+    anchor: token('@declaration.property', text, anchor),
   };
 }
 
-type Tag = NonNullable<ReturnType<typeof docTag>>;
+type Tag = ReturnType<typeof docTag> & { record?: Range };
 export type DocType = {
   kind: 'binding';
   owner: SyntaxNode;
@@ -38,43 +77,202 @@ export type DocType = {
   qualifiedName: string;
   head: Tag;
   fields: Tag[];
+  callback?: { parameters: Tag[]; range: Range };
+  templates?: { parameters: TypeParameter[]; list: string; references: Capture[] };
 };
 
-function docTags(doc: SyntaxNode) {
+const PARAMETER_TAG = new RegExp(
+  String.raw`@(?:param|arg(?:ument)?)\s*\{\s*(${JS_IDENT_PART}(?:\[\])*)\s*\}\s+(${JS_IDENT_PART})(?=\s|$)`,
+  'uy',
+);
+const RESULT_TAG = new RegExp(String.raw`@returns?\s*\{\s*(${JS_IDENT_PART})\s*\}$`, 'u');
+
+type ReadTag = (
+  text: string,
+  start: number,
+) => { type: string; path: string; end: number; members?: InlineRecordMember[] } | undefined;
+const readCallbackParameter: ReadTag = (text, start) => {
+  PARAMETER_TAG.lastIndex = start;
+  const tag = PARAMETER_TAG.exec(text);
+  if (tag) return { type: tag[1], path: tag[2], end: PARAMETER_TAG.lastIndex };
+};
+
+// An object tag owns only consecutive dotted children. Extend its scope
+// through the last child's name so each nested tag remains in source order.
+function attachProperty(entry: Tag, parents: Tag[], split: number) {
+  const { path, name, type } = entry;
+  while (parents.length && !path.startsWith(parents[parents.length - 1].path + '.')) parents.pop();
+  if (split >= 0 && parents.at(-1)?.path !== path.slice(0, split)) return false;
+  for (const parent of parents) {
+    const { endLine: startLine, endCol: startCol } = parent.name.range;
+    const { endLine, endCol } = name.range;
+    parent.record = { startLine, startCol, endLine, endCol };
+  }
+  if (type.text === 'Object' || type.text === 'object') parents.push(entry);
+  return true;
+}
+
+function docTags(text: string, start: number, location: Location, readTag: ReadTag) {
   const tags: Tag[] = [];
-  const { row, column } = doc.startPosition;
-  const seen = new Set<string>();
-  for (const [index, line] of doc.text.slice(3, -2).split('\n').entries()) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed === '*') continue;
-    const tag = docTag(line, row + index + 1, index ? 0 : column + 3);
-    if (!tag || tags.length > INTERSECTION_LIMIT) return;
-    if ((tag.kind === 'typedef') !== (tags.length === 0)) return;
-    if (seen.has(tag.name.text)) return;
-    if (tags.length) seen.add(tag.name.text);
-    tags.push(tag);
+  const parents: Tag[] = [];
+  while (start < text.length) {
+    if (/\s/u.test(text[start])) {
+      start++;
+      continue;
+    }
+    const tag = readTag(text, start);
+    if (!tag || (!tag.members && !TYPE_NAME.test(tag.type))) return;
+    const { type, path, end, members } = tag;
+    const raw = text.slice(start, end);
+    const anchor = location(start, raw.slice(0, raw.indexOf('{')).trimEnd());
+    const offset = start + raw.indexOf(type, raw.indexOf('{') + 1);
+    const field = location(offset, type);
+    const children = members && inlineFields(type, offset, members, location);
+    if (members && !children?.length) return;
+    const split = path.lastIndexOf('.');
+    const name = path.slice(split + 1);
+    const at = location(end - name.length, name);
+    const entry = docTag(
+      raw,
+      name,
+      type,
+      { ...anchor, endLine: at.endLine, endCol: at.endCol },
+      at,
+      field,
+      path,
+    );
+    if (!attachProperty(entry, parents, split)) return;
+    tags.push(entry, ...(children ?? []));
+    if (tags.length > INTERSECTION_LIMIT) return;
+    start = end;
   }
   return tags;
+}
+
+function inlineFields(
+  value: string,
+  start: number,
+  members: InlineRecordMember[],
+  location: Location,
+) {
+  if (members.length > INTERSECTION_LIMIT) return;
+  const fields: Tag[] = [];
+  for (const member of members) {
+    const { path, record } = member;
+    const typeStart = record?.start ?? member.typeStart;
+    const type = record?.text ?? member.type;
+    if (member.optional || typeStart === undefined || (!record && !TYPE_NAME.test(type))) return;
+    const name = path[path.length - 1];
+    const nameStart = value.lastIndexOf(name, typeStart - 1);
+    const at = location(start + nameStart, name);
+    const field = location(start + typeStart, type);
+    const anchor = { ...at, endLine: field.endLine, endCol: field.endCol };
+    fields.push(
+      docTag(
+        value.slice(nameStart, typeStart + type.length),
+        name,
+        type,
+        anchor,
+        at,
+        field,
+        path.join('.'),
+      ),
+    );
+  }
+  return fields;
+}
+
+type AliasHeader = {
+  text: string;
+  location: Location;
+  range: Range;
+  templates?: DocType['templates'];
+};
+
+function aliasDeclaration(doc: SyntaxNode, alias: string, owner: SyntaxNode, header: AliasHeader) {
+  const { range, templates } = header;
+  const { startLine, startCol } = range;
+  const qualifiedName =
+    doc.parent?.type === 'program' ? alias : alias + '@' + startLine + ':' + startCol;
+  return { kind: 'binding' as const, owner, range, qualifiedName, templates };
+}
+
+/** A callback describes the result of invoking a value. It supplies no implementation. */
+export function localCallback(
+  doc: SyntaxNode,
+  alias: string,
+  owner: SyntaxNode,
+  header: AliasHeader,
+): DocType | undefined {
+  const { text, location, range } = header;
+  const afterTag = '@callback'.length;
+  const nameStart = text.indexOf(alias, afterTag);
+  const tail = nameStart + alias.length;
+  if (
+    nameStart < 0 ||
+    !/^\s+$/u.test(text.slice(afterTag, nameStart)) ||
+    (tail < text.length && !/\s/u.test(text[tail]))
+  )
+    return;
+  const result = RESULT_TAG.exec(text);
+  const declaration = aliasDeclaration(doc, alias, owner, header);
+  const at = location(nameStart, alias);
+  const callback = docTags(text.slice(0, result?.index), tail, location, readCallbackParameter);
+  if (!callback || new Set(callback.map((p) => p.name.text)).size !== callback.length) return;
+  // Without parameters or an explicit result, TS places an empty signature
+  // at the end of the tag. The next tag cannot supply a result type.
+  const first = callback[0]?.anchor.range ?? (result && location(result.index, '@return'));
+  const signature = {
+    ...range,
+    startLine: first?.startLine ?? range.endLine,
+    startCol: first?.startCol ?? range.endCol,
+  };
+  const field = result
+    ? location(result.index + result[0].lastIndexOf(result[1]), result[1])
+    : signature;
+  const head = docTag(text.slice(0, tail), alias, result?.[1] ?? '', range, at, field);
+  return {
+    ...declaration,
+    head,
+    fields: [],
+    callback: { parameters: callback, range: signature },
+  };
 }
 
 export function localDocType(
   doc: SyntaxNode,
   alias: string,
   owner: SyntaxNode,
+  syntax: AliasHeader & {
+    group: { content: string; end: number };
+    members?: InlineRecordMember[];
+    readPropertyTag: ReadTag;
+  },
 ): DocType | undefined {
-  if (!doc.text.includes('@typedef')) return;
-  const [head, ...fields] = docTags(doc) ?? [];
-  if (head?.name.text !== alias || head.type.text === alias) return;
-  const object = head.type.text === 'Object' || head.type.text === 'object';
-  if (object !== !!fields.length) return;
-  const { startLine, startCol } = head.anchor.range;
-  const range = { ...syntheticCapture('', doc, '').range, startLine, startCol };
-  const qualifiedName =
-    doc.parent?.type === 'program' ? alias : alias + '@' + startLine + ':' + startCol;
-  return { kind: 'binding', owner, range, qualifiedName, head, fields };
+  const { text, group, location, members } = syntax;
+  const { content: written, end } = group;
+  const content = written.replace(/^[?!]\s*/u, '');
+  const nameStart = text.indexOf(alias, end);
+  if (nameStart < 0 || !/^\s+$/u.test(text.slice(end, nameStart)) || alias === content) return;
+  const declaration = aliasDeclaration(doc, alias, owner, syntax);
+  const offset = text.indexOf(content, '@typedef'.length + 1);
+  const type = location(offset, content);
+  const fields = members && inlineFields(content, offset, members, location);
+  const at = location(nameStart, alias);
+  const tail = nameStart + alias.length;
+  const object = tail < text.length && (content === 'Object' || content === 'object');
+  const tagged = object ? docTags(text, tail, location, syntax.readPropertyTag) : fields;
+  if (object || members) {
+    if (!tagged?.length || new Set(tagged.map((field) => field.path)).size !== tagged.length)
+      return;
+  } else if (content !== '*' && !TYPE_NAME.test(content)) return;
+  if (!object && text.slice(tail).trim()) return;
+  const head = docTag(text.slice(0, tail), alias, content, declaration.range, at, type);
+  return { ...declaration, head, fields: tagged ?? [] };
 }
 
 export interface DocTypes {
+  projections?: TypeProjections;
   out: CaptureMatch[];
   filePath: string;
   project?: (capture: Capture, node: SyntaxNode) => CaptureMatch | undefined;
@@ -85,16 +283,55 @@ export interface DocTypes {
 // only source evidence, without parsing the comment a second time.
 const documented = new WeakMap<SyntaxNode['tree'], DocType[]>();
 
+function recordAliasType(type: DocType, next: Range | undefined, context: DocTypes) {
+  const { head, range, callback, templates } = type;
+  if (head.ref.text) context.typeRef(head.ref, range);
+  const key = range.startLine + ':' + range.startCol;
+  if (callback) {
+    // A zero-width signature on a shared boundary has two possible parents.
+    // Keep its alias without putting the function inside the next declaration.
+    if (
+      !head.type.text &&
+      !callback.parameters.length &&
+      next?.startLine === range.endLine &&
+      next.startCol === range.endCol
+    )
+      return;
+    for (const p of callback.parameters) context.typeRef(p.ref, range);
+    context.out.push({
+      '@scope.function': token('@scope.function', head.name.text, callback.range),
+    });
+    context.projections ??= {};
+    context.projections[key] = {
+      kind: 'signature',
+      range: callback.range,
+      parameters: callback.parameters.map((p) => p.name.text),
+      result: head.type.text || undefined,
+    };
+  } else if (!templates && head.type.text === head.ref.text) {
+    context.projections ??= {};
+    context.projections[key] = { kind: 'alias', type: head.ref.text };
+  }
+}
+
 export function recordDocTypes(root: SyntaxNode, types: DocType[], context: DocTypes) {
   if (!types.length) return;
   documented.set(root.tree, types);
   const { out, typeRef } = context;
-  for (const { head, qualifiedName, fields, range, owner } of types) {
+  for (const [i, type] of types.entries()) {
+    const { head, qualifiedName, fields, range, owner, templates } = type;
     const alias = { ...head.anchor, range, name: '@declaration.type_alias' };
     out.push(
       { '@scope.class': { ...alias, name: '@scope.class' } },
       {
         '@declaration.type_alias': alias,
+        ...(templates && {
+          '@declaration.type-parameters': token(
+            '@declaration.type-parameters',
+            templates.list,
+            range,
+          ),
+        }),
         '@declaration.name': head.name,
         '@declaration.qualified_name': {
           ...head.name,
@@ -108,26 +345,83 @@ export function recordDocTypes(root: SyntaxNode, types: DocType[], context: DocT
         },
       },
     );
-    if (!fields.length) typeRef(head.ref, range);
-    for (const field of fields) {
-      out.push(
-        {
-          '@declaration.property': field.anchor,
-          '@declaration.name': field.name,
-          '@declaration.field-type': field.type,
-        },
-        {
-          '@type-binding.name': { ...field.name, name: '@type-binding.name' },
-          '@type-binding.class-field': {
-            ...field.name,
-            name: '@type-binding.class-field',
-            text: '1',
-          },
-          '@type-binding.type': { ...field.type, name: '@type-binding.type' },
-          ...context.project?.(field.type, owner),
-        },
-      );
-      typeRef(field.ref, range);
+    for (const ref of templates?.references ?? []) typeRef(ref, range);
+    if (!fields.length) recordAliasType(type, types[i + 1]?.range, context);
+    for (const field of fields)
+      recordDocField(field, owner, qualifiedName, templates, range, context);
+  }
+}
+
+function recordDocField(
+  field: Tag,
+  owner: SyntaxNode,
+  qualifiedName: string,
+  templates: DocType['templates'],
+  range: Range,
+  context: DocTypes,
+) {
+  const { out, typeRef } = context;
+  const nested = field.path !== field.name.text;
+  const record = field.record ?? (field.type.text.startsWith('{') ? field.type.range : undefined);
+  const kind = nested ? '@type-binding.annotation' : '@type-binding.class-field';
+  out.push(
+    {
+      '@declaration.property': field.anchor,
+      '@declaration.name': field.name,
+      '@declaration.field-type': field.type,
+      ...(nested && {
+        '@declaration.qualified_name': token(
+          '@declaration.qualified_name',
+          qualifiedName + '.' + field.path,
+          field.name.range,
+        ),
+      }),
+    },
+    {
+      '@type-binding.name': { ...field.name, name: '@type-binding.name' },
+      [kind]: token(kind, '1', field.name.range),
+      '@type-binding.type': token(
+        '@type-binding.type',
+        field.record ? '{}' : field.type.text,
+        field.type.range,
+      ),
+      ...(!record &&
+        !templates?.parameters.some((p) => p.name === field.ref.text) &&
+        context.project?.(field.type, owner)),
+    },
+  );
+  if (record) {
+    const at = field.name.range;
+    context.projections ??= {};
+    context.projections['object:' + at.startLine + ':' + at.startCol] = {
+      kind: 'object-methods',
+      range: record,
+    };
+    out.push({ '@scope.object': token('@scope.object', field.type.text, record) });
+  } else typeRef(field.ref, range);
+}
+
+/** Nested record fields belong to the property declaring the record.
+ * Assign the same owner to lookup and graph nodes, including cache replay. */
+export function populateDocOwners(parsed: ParsedFile) {
+  const projections = declarationScope(parsed.captureSideChannel)?.projections;
+  if (!projections) return;
+  let owners: Map<string, string> | undefined;
+  for (const field of parsed.localDefs) {
+    const at = field.nameRange;
+    if (field.type !== 'Property' || !at) continue;
+    const fact = projections['object:' + at.startLine + ':' + at.startCol];
+    if (fact?.kind !== 'object-methods') continue;
+    const id = makeScopeId({ filePath: parsed.filePath, range: fact.range, kind: 'Object' });
+    owners ??= new Map();
+    owners.set(id, field.nodeId);
+  }
+  if (!owners) return;
+  for (const scope of parsed.scopes) {
+    const owner = owners.get(scope.id);
+    if (!owner) continue;
+    for (const field of scope.ownedDefs) {
+      if (field.type === 'Property') (field as { ownerId?: string }).ownerId = owner;
     }
   }
 }
@@ -184,8 +478,12 @@ export const synthesizeDocMembers: NonNullable<LanguageProvider['synthesizeStruc
   for (const { head, fields, qualifiedName, range } of documented.get(tree) ?? []) {
     const owner = add(docMember(filePath, head, qualifiedName, range));
     for (const tag of fields) {
-      const qualified = qualifiedName + '.' + tag.name.text;
-      add(docMember(filePath, tag, qualified, tag.anchor.range, owner));
+      const qualified = qualifiedName + '.' + tag.path;
+      const parent =
+        tag.path === tag.name.text
+          ? owner
+          : 'Property:' + filePath + ':' + qualified.slice(0, -tag.name.text.length - 1);
+      add(docMember(filePath, tag, qualified, tag.anchor.range, parent));
     }
   }
   return { nodes, symbols, relationships };

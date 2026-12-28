@@ -1396,19 +1396,28 @@ test('an unchecked call and a typed call to the same method keep distinct source
   );
 });
 
+function matchesCallSite(site, { file, start, end }) {
+  return site?.file === file && site.start === start && site.end === end;
+}
+
 // These casts leave the checker without a selected signature. The compiler
 // comparison excludes the constructed method, so verify the raw graph as well.
-function assertConstructedSaveSites(expected, { reference, publishedCalls }) {
+function assertConstructedSaveSites(expected, { reference, observed, publishedCalls }) {
   assert.deepEqual(
     reference.uncheckedMemberSites,
     expected.map(({ site, declaration }) => ({ ...site, constructedTarget: declaration })),
   );
   for (const edge of expected) {
-    const { file, start, end } = edge.site;
-    const atSite = publishedCalls.filter(
-      ({ site }) => site?.file === file && site.start === start && site.end === end,
+    const atSite = (site) => matchesCallSite(site, edge.site);
+    assert.deepEqual(
+      publishedCalls.filter(({ site }) => atSite(site)),
+      [edge],
     );
-    assert.deepEqual(atSite, [edge]);
+    assert.deepEqual(
+      observed.CALLS.sites.filter(atSite),
+      [{ ...edge.site, status: 'resolved', target: edge.declaration }],
+      'Constructed receiver binding at ' + edge.site.start,
+    );
   }
 }
 
@@ -1436,6 +1445,23 @@ test('cast receivers publish one save call per site with the exact owner and cal
     });
     assert.ok(reports, name);
     assertConstructedSaveSites(expected, reports);
+    const { sites } = reports.observed.CALLS;
+    for (const { site } of expected) {
+      const binding = sites.find((value) => matchesCallSite(value, site));
+      const others = sites.filter((value) => value !== binding);
+      for (const replacement of [
+        [],
+        [binding, binding],
+        [{ ...binding, status: 'unresolved' }],
+        [{ ...binding, target: 'decoy.ts#2:2' }],
+      ]) {
+        const observed = { CALLS: { sites: [...others, ...replacement] } };
+        assert.throws(
+          () => assertConstructedSaveSites(expected, { ...reports, observed }),
+          /Constructed receiver binding/,
+        );
+      }
+    }
   }
 });
 
@@ -1821,6 +1847,132 @@ test('a publication mismatch preserves independent binding and type failures', a
   );
 });
 
+test('receiver endpoints keep the implementation separate from the selected overload', async (t) => {
+  const project = mkdtempSync(path.join(tmpdir(), 'gitnexus-receiver-endpoint-'));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  writeFileSync(
+    path.join(project, 'app.ts'),
+    `class Subject {
+  read(x: string): string;
+  read(x: number): number;
+  read(x: string | number) { return x }
+}
+class Other { read(x:number){return x} static read(x:number){return x} }
+export function run(v:Subject, other:Other) {
+  return [v.read(5), other.read(3), Other.read(2)]
+}`,
+  );
+  const compare = (change) =>
+    compareProject(project, { workerPoolSize: 1 }, [], ({ reference, publishedCalls }) => {
+      const byStart = new Map(publishedCalls.map((edge) => [edge.site.start, edge]));
+      const edges = ['8:10', '8:21', '8:36'].map((start) => byStart.get(start));
+      assert.deepEqual(
+        edges.map((e) => e.declaration),
+        ['app.ts#4:2', 'app.ts#6:14', 'app.ts#6:39'],
+      );
+      assert.equal(reference.CALLS.sites[0].target, 'app.ts#3:2');
+      change?.(edges, reference);
+    });
+  await compare();
+  await assert.rejects(
+    compare(([call]) => {
+      call.declaration = 'app.ts#3:2';
+    }),
+    /Published CALLS declaration/,
+  );
+  await assert.rejects(
+    compare(([, instance, staticCall]) => {
+      [instance.declaration, staticCall.declaration] = [
+        staticCall.declaration,
+        instance.declaration,
+      ];
+    }),
+    /Published CALLS declaration/,
+  );
+  await assert.rejects(
+    compare(([call]) => {
+      delete call.declaration;
+    }),
+    /Published CALLS declaration/,
+  );
+  await assert.rejects(
+    compare((_, reference) => {
+      delete reference.methodDeclarations;
+    }),
+    /Published CALLS declaration/,
+  );
+});
+
+test('overloads share published positions only within the same method arity', async (t) => {
+  const project = mkdtempSync(path.join(tmpdir(), 'gitnexus-overload-position-'));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  writeFileSync(
+    path.join(project, 'app.ts'),
+    `class Key {
+  constructor();
+  constructor(n: number);
+  constructor(n?: number) {}
+  pick(): string;
+  pick(n: number): number;
+  pick(n?: number): string | number { return n ?? "x" }
+  read(this: Key): string;
+  read(this: Key, n: number): string;
+  read(this: Key, ...args: number[]) { return "" }
+}
+class Child extends Key { constructor(){ super() } }
+class Other extends Key { constructor(){ super(1) } }
+export function use(x: Key){return [x.pick(), x.pick(1), x.read(), x.read(1)]}`,
+  );
+  const compare = (change) =>
+    compareProject(project, { workerPoolSize: 1 }, [], ({ reference, publishedCalls }) => {
+      const byStart = new Map(publishedCalls.map((edge) => [edge.site.start, edge]));
+      assert.deepEqual(
+        reference.CALLS.sites.map(({ start, target }) => [
+          start,
+          target,
+          byStart.get(start)?.declaration,
+        ]),
+        [
+          ['12:41', 'app.ts#2:2', 'app.ts#2:2'],
+          ['13:41', 'app.ts#3:2', 'app.ts#4:2'],
+          ['14:36', 'app.ts#5:2', 'app.ts#5:2'],
+          ['14:46', 'app.ts#6:2', 'app.ts#7:2'],
+          ['14:57', 'app.ts#8:2', 'app.ts#8:2'],
+          ['14:67', 'app.ts#9:2', 'app.ts#9:2'],
+        ],
+      );
+      change?.(byStart);
+    });
+  await compare();
+  for (const [start, wrong] of [
+    ['12:41', 'app.ts#4:2'],
+    ['13:41', 'app.ts#3:2'],
+    ['14:36', 'app.ts#7:2'],
+    ['14:57', 'app.ts#10:2'],
+  ]) {
+    await assert.rejects(
+      compare((edges) => {
+        edges.get(start).declaration = wrong;
+      }),
+      /Published CALLS declaration/,
+    );
+  }
+});
+
+test('merged interface signatures keep their own receiver endpoints', async () => {
+  const project = path.resolve(root, '../typescript-merged-interface-overloads');
+  const compare = (swap) =>
+    compareProject(project, { workerPoolSize: 1 }, [], ({ publishedCalls }) => {
+      const first = publishedCalls.find((edge) => edge.site?.start === '6:49');
+      const second = publishedCalls.find((edge) => edge.site?.start === '7:52');
+      assert.equal(first.declaration, 'index.ts#5:17');
+      assert.equal(second.declaration, 'index.ts#2:2');
+      if (swap) first.declaration = second.declaration;
+    });
+  await compare(false);
+  await assert.rejects(compare(true), /Published CALLS declaration/);
+});
+
 test('comparison preserves the raw call sites and declaration identities retained by the audit', async (t) => {
   const project = mkdtempSync(path.join(tmpdir(), 'gitnexus-ts-audit-'));
   t.after(() => rmSync(project, { recursive: true, force: true }));
@@ -2182,6 +2334,223 @@ export function invoke() { copied(); grouped(); }`,
   );
 });
 
+for (const [kind, parameter, invocation, supplied, expected = 'app.ts#1:0'] of [
+  ['direct', 'cb: () => number', 'cb()', 'return invoke(input)'],
+  ['grouped argument', 'cb: () => number', 'cb()', 'return invoke(((input)))'],
+  ['named arrow', 'cb: () => number', 'cb()', 'const cb=()=>1;return invoke(cb)', 'app.ts#5:31'],
+  [
+    'named expression',
+    'cb: () => number',
+    'cb()',
+    'const cb=function(){return 1};return invoke(cb)',
+    'app.ts#5:31',
+  ],
+  ['alias', 'cb: Task<number>', 'cb()', 'return invoke(input)'],
+  ['parentheses', 'o: {fn:()=>number}', 'o.fn()', 'return invoke({fn:((input))})'],
+  ['local object', 'o: {fn:()=>number}', 'o.fn()', 'const args = {fn:input}; return invoke(args)'],
+]) {
+  test('requires an executable callback for a proven input through ' + kind, async (t) => {
+    const project = mkdtempSync(path.join(tmpdir(), 'gitnexus-supplied-callback-'));
+    t.after(() => rmSync(project, { recursive: true, force: true }));
+    writeFileSync(
+      path.join(project, 'app.ts'),
+      `function input(){return 1}
+function unrelated(){return 2}
+type Task<T> = () => T;
+function invoke(${parameter}){return ${invocation}}
+export function run(){${supplied}}
+export function unknown(cb: () => number){return cb()}`,
+    );
+    let reports;
+    const { executableCalls } = await compareProject(
+      project,
+      { workerPoolSize: 1 },
+      [],
+      (value) => {
+        reports = value;
+      },
+    );
+    const { reference, observed, declaredEvidence, publishedCalls, freeCallSites } = reports;
+    const calls = publishedCalls.map(({ site, from, to }) => ({
+      ...site,
+      caller: from,
+      target: to,
+    }));
+    const nested = calls.filter(({ caller }) => caller === 'app.ts#4:0');
+    assert.deepEqual(
+      nested.map(({ target }) => target),
+      [expected],
+    );
+    assert.equal(calls.length, 2);
+    assert.equal(executableCalls.publishedCalls.length, 2);
+    assert.equal(
+      reference.publishedCalls.some(({ target }) => target === expected),
+      false,
+    );
+    const check = (values) =>
+      comparePublishedCalls(executableCalls.publishedCalls, values, freeCallSites);
+    const [body] = nested;
+    const others = calls.filter((value) => value !== body);
+    check(calls);
+    assert.throws(() => check(others), /Missing/);
+    assert.throws(() => check([...others, { ...body, target: 'app.ts#2:0' }]), /Unexpected/);
+    assert.throws(() => check([...calls, body]), /Duplicate/);
+    const wrong = structuredClone(observed);
+    wrong.CALLS.sites.find((site) => site.start.startsWith('5:')).target = 'app.ts#2:0';
+    assert.throws(
+      () => executableCallReport(reference, wrong, [], declaredEvidence),
+      /Callback consumer/,
+    );
+    const { call, property } = reference.callbackInputs[0];
+    const entries = declaredEvidence.inputs.filter(
+      (input) => input.call === call.start + '-' + call.end && input.property === property,
+    );
+    assert.equal(entries.length, 1);
+    const [arg] = entries;
+    const misplaced = { ...arg, source: '1:0-1:1' };
+    for (const inputs of [[], [{ ...arg, index: 1 }], [misplaced], [arg, arg], [arg, misplaced]])
+      assert.throws(
+        () => executableCallReport(reference, observed, [], { ...declaredEvidence, inputs }),
+        /Callback input/,
+      );
+    const unknown = reference.PARAMETER_CALLS.sites.find((s) => s.start.startsWith('6:'));
+    assert.ok(unknown);
+    assert.throws(
+      () => check([...calls, { ...unknown, caller: 'app.ts#6:7', target: 'app.ts#1:0' }]),
+      /Unexpected/,
+    );
+  });
+}
+
+test('one supplied callback can have two branch targets and a separate fallback', async () => {
+  const project = 'compiler-conformance/typescript-callback-assignment';
+  let reports;
+  const { executableCalls } = await compareProject(
+    path.resolve(root, '../..', project),
+    { workerPoolSize: 1 },
+    diagnostics[project],
+    (value) => {
+      reports = value;
+    },
+  );
+  const { reference, declaredEvidence } = reports;
+  assert.deepEqual(
+    reference.callbackInputs.map(({ supplied, targets }) => [supplied, targets]),
+    [
+      [true, ['index.ts#2:0', 'index.ts#3:0']],
+      [false, ['index.ts#1:0']],
+    ],
+  );
+  assert.equal(declaredEvidence.inputs.filter((arg) => !arg.call).length, 3);
+  assert.deepEqual(
+    executableCalls.publishedCalls
+      .filter((site) => site.start === '7:2' && site.caller === 'index.ts#5:0')
+      .map((site) => site.target)
+      .sort(),
+    ['index.ts#1:0', 'index.ts#2:0', 'index.ts#3:0'],
+  );
+});
+
+test('direct callback invocations require the selected formal, signature and caller', async (t) => {
+  const project = mkdtempSync(path.join(tmpdir(), 'gitnexus-direct-callback-'));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  writeFileSync(
+    path.join(project, 'app.ts'),
+    `function first(){return 1}
+function second(){return 2}
+function invoke(other:()=>number,cb:()=>number){return cb()}
+export function run(){return invoke(second,first)}`,
+  );
+  let reports;
+  const { executableCalls } = await compareProject(project, { workerPoolSize: 1 }, [], (value) => {
+    reports = value;
+  });
+  const { reference, observed, declaredEvidence } = reports;
+  const selected = executableCalls.publishedCalls.find((site) => site.start === '3:55');
+  assert.equal(selected.caller, 'app.ts#3:0');
+  assert.equal(selected.target, 'app.ts#1:0');
+  const rejects = (change, reason) => {
+    const facts = structuredClone(declaredEvidence);
+    change(facts);
+    assert.throws(() => executableCallReport(reference, observed, [], facts), reason);
+  };
+  rejects((facts) => facts.calls.pop(), /parameter invocation/);
+  rejects((facts) => facts.calls.push(facts.calls[0]), /parameter invocation/);
+  rejects((facts) => {
+    facts.calls[0].name = 'other';
+  }, /Parameter name/);
+  rejects((facts) => {
+    facts.calls[0].caller.start = '2:0';
+  }, /Callback caller/);
+  rejects((facts) => {
+    facts.parameters[1].name = 'other';
+  }, /Formal name/);
+  rejects((facts) => facts.functions.pop(), /selected function type/);
+  rejects((facts) => {
+    facts.functions[1].parent.start = '2:0';
+  }, /Function type parent/);
+  rejects((facts) => facts.owners.clear(), /Published annotation/);
+  rejects(
+    (facts) => facts.owners.set('app.ts#3:0', ['()=>number', '()=>string']),
+    /Published annotation/,
+  );
+});
+
+test('named callback invocations require the exact alias, formal, arguments and signature', async (t) => {
+  const project = mkdtempSync(path.join(tmpdir(), 'gitnexus-callback-alias-'));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  writeFileSync(path.join(project, 'api.ts'), 'export type Run<T> = (arg: T) => T;');
+  writeFileSync(
+    path.join(project, 'app.ts'),
+    `import type { Run as Apply } from './api';
+export function use(cb: Apply<string>) { return cb('text'); }`,
+  );
+  let reports;
+  const { counts, executableCalls } = await compareProject(
+    project,
+    { workerPoolSize: 1 },
+    [],
+    (value) => {
+      reports = value;
+    },
+  );
+  assert.equal(counts.CALLS, 1);
+  assert.equal(counts.PARAMETER_CALLS, 1);
+  assert.deepEqual(executableCalls, { sites: [], edges: [], publishedCalls: [] });
+  const { reference, observed, declaredEvidence } = reports;
+  const snapshot = structuredClone(reports);
+  const verify = (facts, graph) => executableCallReport(reference, graph, [], facts);
+  verify(declaredEvidence, observed);
+  assert.deepEqual(reports, snapshot);
+  assert.throws(
+    () => comparePublishedCalls([], reference.publishedCalls, reports.freeCallSites),
+    /unexpected/i,
+  );
+  const rejects = (change, reason) => {
+    const { declaredEvidence: facts, observed: graph } = structuredClone(reports);
+    change(facts, graph);
+    assert.throws(() => verify(facts, graph), reason);
+  };
+  rejects((facts) => {
+    facts.functions[0].range.end = '1:36';
+  }, /selected function type/);
+  rejects((facts) => {
+    facts.functions[0].parent.start = '1:0';
+  }, /Function type parent/);
+  rejects((facts) => {
+    facts.parameters[0].position.start = '2:21';
+  }, /formal declaration/);
+  rejects((facts) => {
+    facts.owners.set('app.ts#2:7', ['Run']);
+  }, /Published annotation/);
+  rejects((_, graph) => {
+    graph.USES.sites[0].target = 'app.ts#1:7';
+  }, /Alias reference target/);
+  rejects((_, graph) => {
+    graph.PARAMETER_CALLS.sites[0].target = JSON.stringify(['app.ts#2:20', 'Apply<number>']);
+  }, /Callback parameter target/);
+});
+
 test('declaration-only callbacks require the indexed signature and parameter at the invocation', async () => {
   const project = 'lang-resolution/typescript-hof-callbacks';
   let reports;
@@ -2199,11 +2568,15 @@ test('declaration-only callbacks require the indexed signature and parameter at 
   const { expected: projected } = callbackReports(verified, observed, reports.callbackEvidence);
   assert.deepEqual(reports, snapshot);
   assert.equal(reference.publishedCalls.length, 20);
-  assert.equal(projected.publishedCalls.length, 15);
+  assert.equal(projected.publishedCalls.length, 16);
+  const query = (call) => call.file === 'src/query-hook.ts' && call.start === '8:9';
+  assert.equal(reference.publishedCalls.find(query).target, 'src/query-hook.ts#7:45');
+  assert.equal(projected.publishedCalls.find(query).target, 'src/query-hook.ts#16:13');
   const calls = publishedCalls.map(({ site, from, to }) => ({ ...site, caller: from, target: to }));
   const check = (values) => comparePublishedCalls(projected.publishedCalls, values, freeCallSites);
   check(calls);
   assert.throws(() => check(calls.slice(1)), /missing/i);
+  assert.throws(() => check(calls.filter((call) => !query(call))), /missing/i);
   for (const proof of reference.declaredCallbacks) {
     const extra = reference.publishedCalls.find(
       (call) =>
@@ -2224,6 +2597,9 @@ test('declaration-only callbacks require the indexed signature and parameter at 
   const producer = (facts) =>
     facts.parameters.find((p) => p.scope.file === 'src/store.ts' && p.scope.start === '20:23');
   const invoke = (facts) => facts.calls.find((c) => c.name === 'set');
+  rejects((_, result) => {
+    result.CALLS.sites.find((s) => s.target === 'src/query-hook.ts#7:24').target = owner;
+  }, /Callback consumer/);
   rejects((facts) => {
     producer(facts).scope.end = '20:79';
   }, /Callback producer/);
@@ -2288,4 +2664,77 @@ export function run(){lazy(); changed(); eager()}`,
     [['7:41', '3:54']],
   );
   await compareProject(project, { workerPoolSize: 1 });
+});
+
+test('a returned function and a saved result require their own spans beside a direct call', async (t) => {
+  const project = mkdtempSync(path.join(tmpdir(), 'gitnexus-returned-calls-'));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  writeFileSync(
+    path.join(project, 'app.ts'),
+    `function run(){return 1}
+function pick(){return run}
+function begin(){return pick}
+export function execute(){
+  const saved=pick()
+  return run()+saved()+pick()()+begin()()()
+}
+export function shadow(){function run(){return 2};return begin()()()+run()}
+export function local(){function pick(){function run(){return 3};return run} return pick()()}`,
+  );
+  let reports;
+  const { counts } = await compareProject(project, { workerPoolSize: 1 }, [], (value) => {
+    reports = value;
+  });
+  assert.equal(counts.CALLS, 14);
+  const target = 'app.ts#1:0',
+    caller = 'app.ts#4:7';
+  const expected = reports.reference.publishedCalls.filter(
+    (call) => call.target === target && call.caller === caller,
+  );
+  assert.deepEqual(
+    expected.map((call) => [call.start, call.end, call.alias?.start, call.calledResult?.end]),
+    [
+      ['6:9', '6:14', undefined, undefined],
+      ['6:15', '6:22', '5:8', undefined],
+      ['6:23', '6:31', undefined, '6:29'],
+      ['6:32', '6:43', undefined, '6:41'],
+    ],
+  );
+  const [direct, alias, first, second] = expected;
+  const aggregate = { target, caller };
+  const check = (edges, receipts = [direct]) => comparePublishedCalls(expected, edges, receipts);
+  check([aggregate, alias, first, second]);
+  assert.throws(() => check([aggregate, alias, first], [direct, second]), /Missing published/);
+  assert.throws(() => check([aggregate, alias, first, second], []), /Missing aggregated/);
+  assert.throws(() => check([aggregate, alias, first, second, first]), /Duplicate published/);
+  assert.throws(
+    () => check([aggregate, alias, first, { ...second, end: '6:41' }]),
+    /Unexpected published/,
+  );
+  assert.throws(
+    () => check([aggregate, alias, first, { ...second, caller: 'app.ts#8:7' }]),
+    /Unexpected published/,
+  );
+  assert.throws(
+    () => check([aggregate, alias, first, { ...second, target: 'app.ts#2:0' }]),
+    /Unexpected published/,
+  );
+});
+
+test('a saved wrapper and its input at one span require distinct publication evidence', () => {
+  const pair = { caller: 'app.ts#10:7', target: 'app.ts#9:23' };
+  const body = { ...pair, file: 'app.ts', start: '10:42', end: '10:49' };
+  const wrapper = { ...body, target: 'app.ts#5:46' };
+  const alias = { file: 'app.ts', start: '9:6', end: '9:11' };
+  const check = (edges, receipts) =>
+    comparePublishedCalls([{ ...wrapper, alias }, body], edges, receipts);
+  check([wrapper, pair], [body]);
+  assert.throws(() => check([wrapper, pair], []), /Missing aggregated/);
+  assert.throws(() => check([wrapper, pair], [wrapper]), /Unexpected aggregated/);
+  assert.throws(() => check([pair], [body]), /Missing published/);
+  assert.throws(
+    () => check([wrapper, pair, { ...pair, target: wrapper.target }], [body]),
+    /Unexpected published/,
+  );
+  assert.throws(() => check([wrapper, pair, body], [body]), /Mixed located and positionless/);
 });

@@ -14,10 +14,12 @@ import type Parser from 'tree-sitter';
 import {
   blockCallableIdentity,
   callableKinds,
+  groupedCallableOwner,
   pairKeyName,
   unboundCallableName,
 } from './typescript/unbound-callables.js';
 import { methodPropertyName, unwrapLiteral } from './typescript/identifiers.js';
+import { declaredSymbolKey } from './typescript/index-values.js';
 import { closureFieldInitializer, isClassField } from './typescript/callable-fields.js';
 import { linkMiniProgramCalls } from './typescript/mini-program.js';
 import type { CaptureMatch, NodeLabel, ParsedFile } from 'gitnexus-shared';
@@ -37,7 +39,9 @@ import type { SyntaxNode } from '../utils/ast-helpers.js';
 import { positionQualifiedCallableName } from '../workers/callable-id.js';
 import {
   CLASS_CONTAINER_TYPES,
+  LOCAL_SCOPE_BODY_NODE_TYPES,
   createLeadingDocDescriptionExtractor,
+  findAncestorBeforeBoundary,
   isCjsDefaultExportAssignment,
   isPrototypeMemberAssignmentNode,
   outerParenthesizedExpression,
@@ -146,6 +150,7 @@ import {
 } from './typescript/index.js';
 import {
   emitJsScopeCaptures,
+  extractJsParameters,
   interpretJsImport,
   interpretJsTypeBinding,
   jsBindingScopeFor,
@@ -261,12 +266,30 @@ function nestProject(
 const extractJsTsTextRoutes = (path: string, content: string) =>
   shouldScanForTrpcRoutes(path) ? extractTrpcRoutes(path, content) : [];
 
-// A private name in an unbound wrapper argument must not claim a same-name
-// module declaration. Keep the default export's stable public name.
+// An immediate function's private name can match a sibling or a module
+// declaration. Nested callables already get their position from the worker.
 function unboundIdentity(node: SyntaxNode, name: string) {
   if (name === 'default') return;
   if (!node.childForFieldName('name')) return null;
-  if (isDetachedCallback(node)) return positionQualifiedCallableName(name, node.startPosition);
+  const owner = groupedCallableOwner(node);
+  if (
+    isDetachedCallback(node) ||
+    owner?.type === 'decorator' ||
+    (owner?.type === 'call_expression' &&
+      !findAncestorBeforeBoundary(node, LOCAL_SCOPE_BODY_NODE_TYPES, CLASS_CONTAINER_TYPES))
+  )
+    return positionQualifiedCallableName(name, node.startPosition);
+}
+
+// Publish the written alias, but qualify the graph ID with its proven key.
+// A string named "[key]" must retain a separate ID on the same owner.
+function literalMethod(node: SyntaxNode, filePath?: string) {
+  const key = node.childForFieldName('name') ?? node.childForFieldName('property');
+  const identityName = declaredSymbolKey(key);
+  const label = 'Method' as const;
+  if (identityName && key) return { funcName: key.text, identityName, label };
+  const funcName = methodPropertyName(key, filePath);
+  return funcName === undefined ? null : { funcName, label };
 }
 
 /**
@@ -305,9 +328,7 @@ const tsExtractFunctionName = (
     node.type === 'abstract_method_signature' ||
     closureFieldInitializer(node)
   ) {
-    const nameNode = node.childForFieldName('name') ?? node.childForFieldName('property');
-    const funcName = methodPropertyName(nameNode, filePath);
-    return funcName === undefined ? null : { funcName, label: 'Method' };
+    return literalMethod(node, filePath);
   }
   if (
     node.type === 'function_declaration' ||
@@ -921,6 +942,7 @@ export const javascriptProvider = defineLanguage({
   methodExtractor: withMergedInterfaceMethodIds(
     createMethodExtractor({
       ...javascriptMethodConfig,
+      extractParameters: extractJsParameters,
       extractFunctionName: tsExtractFunctionName,
     }),
   ),

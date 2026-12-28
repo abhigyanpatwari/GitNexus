@@ -1,4 +1,17 @@
-import { describe, expect, it, getRelationships, useFixture } from '../../../support/fixtures.js';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { loadParseCache, saveParseCache } from '../../../../../dist/storage/parse-cache.js';
+import { runtimeParseIdentity } from '../../../bundled-worker.mjs';
+import { compareProject } from '../../check.mjs';
+import {
+  describe,
+  expect,
+  it,
+  getRelationships,
+  useFixture,
+  writeFixtureRepo,
+} from '../../../support/fixtures.js';
 import { emitTsScopeCaptures } from '../../../../../dist/core/ingestion/languages/typescript/captures.js';
 
 const owners = [
@@ -123,6 +136,210 @@ describe('TypeScript literal method return types', () => {
     }
     expect(calls.filter((edge) => edge.sourceId === 'Function:use.ts:dynamicKey')).toEqual([]);
   });
+});
+
+it('resolves typed symbol aliases separately from same-spelled string methods on replay', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'gitnexus-symbol-key-'));
+  const repo = path.join(root, 'repo');
+  const storage = path.join(root, 'store');
+  try {
+    writeFixtureRepo(repo, {
+      'tsconfig.json': JSON.stringify({
+        compilerOptions: {
+          strict: true,
+          target: 'ES2023',
+          module: 'ESNext',
+          types: [],
+          noEmit: true,
+        },
+      }),
+      'owners.ts': `export class User { save() {} }
+const key: typeof Symbol.hasInstance = Symbol.hasInstance;
+function isUser(x: unknown): x is User { return x instanceof User }
+export class Opaque { static [key](x: unknown): x is User { return isUser(x) } }
+export class Dual {
+  static [key](x: unknown): x is User { return isUser(x) }
+  static "[key]"(v: unknown) { return !!v }
+}
+export function byAlias(v: unknown) { return [Opaque[key](v), Dual[key](v)]; }
+const iterator: typeof Symbol.iterator = Symbol.iterator;
+export class Factory { [iterator](): User { return new User() } }
+export function chain(f: Factory) { return f[iterator]().save() }
+export function wide(f: Factory) { const k = Symbol.iterator; return f[k]() }
+export function copied(f: Factory) { const k = iterator; return f[k]() }
+export function exact(f: Factory) { const k: typeof Symbol.iterator = iterator; return f[k]() }
+export function masked(f: Factory) {
+  const Symbol = {iterator};
+  const k: typeof Symbol.iterator = iterator;
+  return f[k]();
+}`,
+      'app.ts': `import { Opaque, Dual, Factory } from "./owners.js";
+export function direct(v: unknown) { return [Opaque[Symbol.hasInstance](v), Dual[Symbol.hasInstance](v), Dual["[key]"](v)]; }
+export function shadow(v: unknown) { const key = "[key]"; return Dual[key](v) }
+export function nested(f: Factory) { return f[Symbol.iterator]().save() }
+export function unknown(v: unknown) { return Opaque["[key]"](v) }
+export function masked(v: unknown) { const key = "[key]"; return Opaque[key](v) }`,
+      'base.ts': `const key: typeof Symbol.iterator = Symbol.iterator;
+const other: typeof Symbol.iterator = Symbol.iterator;
+class Base { [key]() {} }
+export class Quoted extends Base { "[key]"() {} }
+export class Direct extends Base { [Symbol.iterator]() {} }
+export class Alias extends Base { [other]() {} }
+class Strings { "[key]"() {} "[Symbol.iterator]"() {} }
+export class Separate extends Strings { [key]() {} }
+export class Builtin extends Strings { [Symbol.iterator]() {} }
+export class Sides { static [key]() {} [other]() {} }
+export class Spelling { static [key]() {} "[key]"() {} }
+export function use(a: Sides, b: Spelling) {
+  a[key](); Sides[key](); b["[key]"](); Spelling[other]();
+}
+class Getter { get [key]() { return Math.random } }
+class StaticGetter { static get [key]() { return Math.random } }
+export function read(g: Getter) { g[key](); StaticGetter[key](); }`,
+      'overloads.ts': `const key: typeof Symbol.iterator = Symbol.iterator;
+const other: typeof Symbol.iterator = Symbol.iterator;
+export interface Shape { [key](x: number): number }
+export interface Shape { [other](x: string): string }
+export class Provider implements Shape {
+  [key](x: number): number;
+  [key](x: string): string;
+  [key](x: number | string) { return x }
+}
+export class Derived extends Provider implements Shape {
+  [other](x: number): number;
+  [other](x: string): string;
+  [other](x: number | string) { return x }
+}
+export class Mixed {
+  [key](x: number): number;
+  [other](x: string): string;
+  [Symbol.iterator](x: number | string) { return x }
+}
+export function calls(a: Shape, p: Provider, d: Derived, m: Mixed) {
+  a[key](1); a[other]("s"); p[key](2); d[other]("t"); m[key](3); m[other]("u");
+}`,
+    });
+    // The two string accesses are absent on Opaque. Neither an unannotated
+    // copy nor a shadowed Symbol object preserves the unique symbol type.
+    const diagnostics = [
+      'app.ts:5:45 TS7053',
+      'app.ts:6:65 TS7053',
+      'owners.ts:13:69 TS7053',
+      'owners.ts:14:64 TS7053',
+      'owners.ts:19:9 TS7053',
+    ];
+    const identity = await runtimeParseIdentity();
+    for (const replay of [false, true]) {
+      const parseCache = await loadParseCache(storage, identity, storage);
+      const { pipeline, counts } = await compareProject(
+        repo,
+        { parseCache, workerPoolSize: 1 },
+        diagnostics,
+      );
+      expect(pipeline.usedWorkerPool).toBe(!replay);
+      expect(counts.CALLS).toBe(24);
+      expect(counts.USES).toBe(17);
+      expect(counts.METHOD_OVERRIDES).toBe(5);
+      expect(counts.METHOD_IMPLEMENTS).toBe(3);
+      for (const [id, name] of [
+        ['owners.ts:Dual.[Symbol.hasInstance]#1', '[key]'],
+        ['base.ts:Spelling.[key]#0', '[key]'],
+        ['base.ts:Spelling.[Symbol.iterator]#0', '[key]'],
+        ['base.ts:Strings.["[Symbol.iterator]"]#0', '["[Symbol.iterator]"]'],
+        ['base.ts:Sides.[Symbol.iterator]#0@10:21', '[key]'],
+        ['base.ts:Sides.[Symbol.iterator]#0@10:39', '[other]'],
+      ])
+        expect(pipeline.graph.getNode('Method:' + id)?.properties.name, id).toBe(name);
+      if (replay) expect(pipeline.parseCacheHitFileCount).toBe(4);
+      else await saveParseCache(storage, parseCache);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it('keeps local Symbol values from selecting a well-known method', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'gitnexus-symbol-shadow-'));
+  const repo = path.join(root, 'repo');
+  const storage = path.join(root, 'store');
+  try {
+    writeFixtureRepo(repo, {
+      'tsconfig.json': JSON.stringify({
+        compilerOptions: {
+          target: 'ESNext',
+          module: 'Preserve',
+          allowJs: true,
+          checkJs: true,
+          strict: true,
+          types: [],
+          noEmit: true,
+        },
+      }),
+      'keys.ts': `export class Keys { [Symbol.iterator](){} }
+export function direct(v:Keys){v[Symbol.iterator]()}`,
+      'mask.ts': 'export const iterator = "toString";',
+      'loader.ts': `import {Keys} from "./keys";
+import Symbol = require("./mask");
+export function load(v:Keys){v[Symbol.iterator]()}`,
+      'alias.ts': `import {Keys} from "./keys";
+namespace Host { export const iterator = "toString" }
+import Symbol = Host;
+export function alias(v:Keys){v[Symbol.iterator]()}`,
+      'resources.js': `class Receiver { [Symbol.iterator](){} }
+class Resource {
+  /** @type {"toString"} */ iterator="toString";
+  [Symbol.dispose](){}
+}
+/** @param {Receiver} v @param {Resource} r */
+export function block(v,r){ using Symbol=r;v[Symbol.iterator]() }
+/** @param {Receiver} v @param {Resource} r */
+export async function wait(v,r){ await using Symbol=r;v[Symbol.iterator]() }
+/** @param {Receiver} v @param {Resource} r */
+export function loop(v,r){ for(using Symbol of [r])v[Symbol.iterator]() }
+/** @param {Receiver} v @param {Resource} r */
+export async function loopAsync(v,r){ for(await using Symbol of [r])v[Symbol.iterator]() }
+/** @param {Receiver} v */
+export function outside(v){v[Symbol.iterator]()}`,
+    });
+    // Each shadow selects Object.toString from the host library. Only the
+    // two unshadowed calls may reach an application method.
+    const identity = await runtimeParseIdentity();
+    for (const replay of [false, true]) {
+      const parseCache = await loadParseCache(storage, identity, storage);
+      const { counts, pipeline } = await compareProject(
+        repo,
+        { parseCache, workerPoolSize: 1 },
+        [],
+      );
+      expect(counts.CALLS).toBe(2);
+      expect(pipeline.usedWorkerPool).toBe(!replay);
+      if (replay) expect(pipeline.parseCacheHitFileCount).toBe(5);
+      else await saveParseCache(storage, parseCache);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it('keeps shadowed, late and opaque keys separate from proven symbol aliases', () => {
+  const alias = 'const key: typeof Symbol.iterator = Symbol.iterator;';
+  const method = 'class Bag { [key]() {} }';
+  const names = (source: string) =>
+    emitTsScopeCaptures(source, 'controls.ts')
+      .filter((capture) => capture['@declaration.method'])
+      .map((capture) => capture['@declaration.name'].text);
+  const shadow = 'function local(Symbol: any) { class Local { [Symbol.iterator]() {} } }';
+  expect(names(alias + method + shadow)).toEqual(['[Symbol.iterator]']);
+  for (const source of [
+    'const Symbol = {iterator: "run"} as const;' + alias + method,
+    alias + 'function local(key: symbol) {' + method + '}',
+    method + alias,
+    'let key: typeof Symbol.iterator = Symbol.iterator;' + method,
+    'const key: symbol = Symbol.iterator;' + method,
+    'const key: typeof Symbol.iterator = Symbol.asyncIterator;' + method,
+    'declare const key: typeof Symbol.iterator;' + method,
+  ])
+    expect(names(source), source).toEqual([]);
 });
 
 describe('grouping parentheses around TypeScript member uses', () => {
