@@ -1,5 +1,5 @@
 # release-drafter config — used only for PR autolabeling by
-# `.github/workflows/pr-labeler.yml` (the workflow runs the `autolabeler` action,
+# `.github/workflows/labeler.yml` (the workflow runs the `autolabeler` action,
 # so the draft-release side of release-drafter never runs).
 #
 # The labels applied here are the same ones `.github/release.yml` maps to

@@ -1,11 +1,11 @@
 /**
  * Types and resolution for the value-flow check (U10, R9, KTD11 "Checker (TypeScript)", design
- * §5.3a step 2), through TypeScript 7's unstable native API (`typescript/unstable/sync`).
+ * §5.3a step 2), through TypeScript 7's native API (`typescript/sync`).
  *
  * The checker opens one project from a tsconfig path given by the caller: `gitnexus/tsconfig.test.json`
  * by default ({@link DEFAULT_TSCONFIG}; `tsconfig.json` covers `src/` only, so test files would get
  * no project), the fixture's own `tsconfig.json` in `controls` mode. It refuses to run unless
- * `typescript` resolves to exactly {@link PINNED_TYPESCRIPT}: the API is unstable and Dependabot
+ * `typescript` resolves to exactly {@link PINNED_TYPESCRIPT}: the API can change and Dependabot
  * can bump the lockfile, so a mismatch is the run-level degraded flag `checker-version` and every
  * value-differing pair is unknown (pdg-walk.ts). Any other API failure, including a native panic
  * (the API throws on, for example, `getAliasedSymbol` of a non-alias symbol, so aliases are
@@ -32,21 +32,14 @@
  */
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import type { Node } from 'typescript/unstable/ast';
-import type {
-  API,
-  Checker,
-  Project,
-  Signature,
-  Symbol as TsSymbol,
-  Type,
-} from 'typescript/unstable/sync';
+import type { Node } from 'typescript/ast';
+import type { API, Checker, Project, Signature, Symbol as TsSymbol, Type } from 'typescript/sync';
 import { readJsonFile } from '../../mutation/shared/fs.js';
 import { toPosixRelative } from '../util.js';
 import type { CalleeInfo } from './sinks.js';
 
-/** The only TypeScript version the unstable API is trusted at. */
-export const PINNED_TYPESCRIPT = '7.0.2';
+/** The exact native API version verified by the scenario-map controls. */
+export const PINNED_TYPESCRIPT = '7.1.2';
 /** Default project, relative to the repo root. */
 export const DEFAULT_TSCONFIG = 'gitnexus/tsconfig.test.json';
 
@@ -137,12 +130,10 @@ export async function openChecker(options: OpenCheckerOptions): Promise<OpenChec
   let api: API | undefined;
   try {
     const require = createRequire(path.join(repoRoot, 'gitnexus', 'package.json'));
-    const mod = (await import(
-      require.resolve('typescript/unstable/sync')
-    )) as typeof import('typescript/unstable/sync');
+    const mod = (await import(require.resolve('typescript/sync'))) as SyncModule;
     const opened = new mod.API({ cwd: path.dirname(tsconfig) });
     api = opened;
-    const snapshot = opened.updateSnapshot({ openProjects: [tsconfig] });
+    const snapshot = opened.createSnapshot({ openProjects: [tsconfig] });
     const checker = new TsValueFlowChecker(
       repoRoot,
       version,
@@ -162,7 +153,7 @@ export async function openChecker(options: OpenCheckerOptions): Promise<OpenChec
   }
 }
 
-type SyncModule = typeof import('typescript/unstable/sync');
+type SyncModule = typeof import('typescript/sync');
 
 class TsValueFlowChecker implements ValueFlowChecker {
   constructor(

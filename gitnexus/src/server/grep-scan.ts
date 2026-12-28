@@ -61,7 +61,7 @@ export async function scanGrepFiles(
       continue;
     }
 
-    const lines = content.split('\n');
+    const lines = content.split(/\r?\n/);
     for (let i = 0; i < lines.length; i++) {
       if (results.length >= input.limit) break files;
       if ((i & 255) === 0 && Date.now() > input.deadlineMs) {

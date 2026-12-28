@@ -22,6 +22,18 @@ export function splitIntegerLiteral(text: string): { digits: string; suffix: str
   return { digits, suffix };
 }
 
+/** The sign is a unary operator. Keep it on the expression while parsing
+ * the literal itself, including digit separators and the type suffix. */
+export function splitIntegerArgument(text: string) {
+  if (!/^[+-]?\d/.test(text)) return;
+  // A separator must occur strictly between digits, including in hex.
+  if (text.includes("'")) {
+    const invalid = /^[+-]?0x/i.test(text) ? /[^\da-f]'|'(?![\da-f])/i : /\D'|'(?!\d)/;
+    if (invalid.test(text)) return;
+  }
+  return splitIntegerLiteral(text.replace(/^[+-]/, '').replaceAll("'", ''));
+}
+
 export function integerLiteralValue(digits: string): bigint | undefined {
   // Bound bigint work by significant digits. Keep the radix prefix and at least one digit.
   if (digits.length > 66) digits = digits.replace(/^(0[xb]?)0+(?=.)/i, '$1');
@@ -29,8 +41,186 @@ export function integerLiteralValue(digits: string): bigint | undefined {
   return BigInt(/^0[0-7]+$/.test(digits) ? `0o${digits.slice(1)}` : digits);
 }
 
+// Ordinary numeric escapes in the non-negative range of every char.
+// Other characters depend on the execution encoding or signedness.
+export function characterId(text: string, deduced: boolean): string | undefined {
+  const escape = /^'\\(?:x([\da-fA-F]+)|([0-7]{1,3}))'$/.exec(text);
+  if (!escape) return;
+  const value = escape[1] ? Number.parseInt(escape[1], 16) : Number.parseInt(escape[2], 8);
+  if (value > 127) return;
+  return deduced ? String.raw`'\x${value.toString(16)}'` : String(value);
+}
+
+const UINT32_MAX = 0xffffffffn;
+const INT64_MAX = 0x7f_ff_ff_ff_ff_ff_ff_ffn;
+const UINT64_MAX = 0xff_ff_ff_ff_ff_ff_ff_ffn;
+
+// [lex.icon] Both LP64 and LLP64 select unsigned int for an unsuffixed
+// non-decimal literal in this range, before trying signed long.
+function implicitUnsignedInt(digits: string, value: bigint) {
+  return digits.startsWith('0') && value > 0x7fffffffn && value <= UINT32_MAX;
+}
+
+function literalSuffix(literal: { digits: string; suffix: string }, value: bigint) {
+  const suffix = literal.suffix.toLowerCase().replace(/^(l{1,2}|z)u$/, 'u$1');
+  if (!suffix && implicitUnsignedInt(literal.digits, value)) return 'u';
+  // Past int (and unsigned int for non-decimal forms), unsuffixed and
+  // L have the same candidate sequence on LP64 and LLP64.
+  if (!suffix && value > 0x7fffffffn && value <= INT64_MAX) return 'l';
+  if (value <= UINT32_MAX || value > UINT64_MAX) return suffix;
+  // Above UINT32_MAX a U suffix already selects unsigned long on
+  // LP64 and unsigned long long on LLP64. Keep the spelling parseable.
+  if (suffix === 'u' || suffix === 'ul') return 'u';
+  // [lex.icon] A non-decimal literal can select an unsigned type even
+  // without a U suffix. LL always tries unsigned long long last.
+  if (!literal.digits.startsWith('0') || value <= INT64_MAX) return suffix;
+  if (suffix === 'z') return 'uz';
+  if (suffix === 'll') return 'ull';
+  return !suffix || suffix === 'l' ? 'u' : suffix;
+}
+
+// A long can still have different widths. Preserve the radix category
+// if the type or the result of unary minus depends on that choice.
+function mayWrapBeforeConversion(digits: string, suffix: string, value: bigint) {
+  if (!digits.startsWith('0')) return false;
+  // At 2^32 and above even a 32-bit unsigned long cannot hold the
+  // operand, so both models select a signed 64-bit type up to INT64_MAX.
+  if (suffix === 'l' || suffix === 'z') return value > 0x7fffffffn && value <= UINT32_MAX;
+  return value > INT64_MAX;
+}
+
+// Keep the literal type for a deduced parameter. Large literals without
+// an unsigned suffix can deduce different types in different radices.
+export function integerId(
+  text: string,
+  deduced: boolean,
+  literal = splitIntegerArgument(text),
+): string {
+  if (!literal) return nonIntegerId(text, deduced);
+  const value = integerLiteralValue(literal.digits);
+  if (value === undefined) return text;
+  const suffix = literalSuffix(literal, value);
+  const unsigned = suffix.startsWith('u');
+  const negative = value !== 0n && text.startsWith('-');
+  // Non-decimal forms share the same candidate types. Keep them distinct
+  // from decimal, but ignore digit separators, case and leading zeroes.
+  if (
+    !unsigned &&
+    (negative || deduced) &&
+    mayWrapBeforeConversion(literal.digits, suffix, value)
+  ) {
+    return (negative ? '-0x' : '0x') + value.toString(16) + suffix;
+  }
+  if (negative && unsigned) return negateUnsigned(value, suffix, deduced);
+  return (negative ? '-' : '') + value + (deduced ? suffix : '');
+}
+
+// [expr.unary.op] Negation happens before conversion to the parameter
+// type. LP64 and LLP64 agree on unsigned int and unsigned long long.
+function negateUnsigned(value: bigint, suffix: string, deduced: boolean) {
+  if (suffix === 'u' && value <= UINT32_MAX) {
+    return BigInt.asUintN(32, -value).toString() + (deduced ? suffix : '');
+  }
+  // A size literal above UINT32_MAX requires a 64-bit size_t on the
+  // supported data models. Retain its type for a deduced parameter.
+  const wide = suffix === 'ull' || suffix === 'u' || (suffix === 'uz' && value > UINT32_MAX);
+  if (wide && value <= UINT64_MAX) {
+    const result = BigInt.asUintN(64, -value);
+    // Writing a small result as 1u would narrow its deduced type.
+    if (deduced && suffix === 'u' && result <= UINT32_MAX) return '-' + value + suffix;
+    return result.toString() + (deduced ? suffix : '');
+  }
+  // Preserve the suffix when the operand's width is target-dependent.
+  return '-' + value + suffix;
+}
+
+function nonIntegerId(text: string, deduced: boolean) {
+  if (!deduced && text.includes('\0')) return text.slice(0, text.indexOf('\0'));
+  if (!deduced && text === 'true') return '1';
+  if (!deduced && text === 'false') return '0';
+  return characterId(text, deduced) ?? text;
+}
+
+// A value forwarded to template<auto> has the parameter's declared type,
+// even when the caller wrote a literal of a different type.
+const PARAMETER_SUFFIXES = {
+  // These parameter types have no integer-literal suffix. An internal
+  // tag survives forwarding to auto until the next integral conversion.
+  short: '\0short',
+  'unsigned short': '\0unsigned short',
+  'signed char': '\0signed char',
+  'unsigned char': '\0unsigned char',
+  wchar_t: '\0wchar_t',
+  char8_t: '\0char8_t',
+  char16_t: '\0char16_t',
+  char32_t: '\0char32_t',
+  unsigned: 'u',
+  long: 'l',
+  'unsigned long': 'ul',
+  'long long': 'll',
+  'unsigned long long': 'ull',
+};
+export type CppParameterKind =
+  | { readonly typeName: string }
+  | 'type'
+  | 'value'
+  | 'auto'
+  | 'bool'
+  | 'char'
+  | keyof typeof PARAMETER_SUFFIXES;
+
+export function isCppParameterKind(kind: unknown): kind is CppParameterKind {
+  if (kind !== null && typeof kind === 'object')
+    return 'typeName' in kind && typeof kind.typeName === 'string';
+  return (
+    typeof kind === 'string' &&
+    (kind === 'type' ||
+      kind === 'value' ||
+      kind === 'auto' ||
+      kind === 'bool' ||
+      kind === 'char' ||
+      Object.hasOwn(PARAMETER_SUFFIXES, kind))
+  );
+}
+
+const SIGNED_INTEGERS = ['value', 'long', 'long long'] as const;
+const UNSIGNED_INTEGERS = ['unsigned', 'unsigned long', 'unsigned long long'] as const;
+
+export function valueParameterKind(text: string | undefined): CppParameterKind {
+  if (!text) return { typeName: '' };
+  if (text === 'int') return 'value';
+  if (isCppParameterKind(text) && text !== 'type' && text !== 'value') return text;
+  const words = text.split(/\s+/);
+  if (!words.every((word) => ['signed', 'unsigned', 'long', 'short', 'int', 'char'].includes(word)))
+    return { typeName: text };
+  const unsigned = words.includes('unsigned');
+  if (words.includes('short')) return unsigned ? 'unsigned short' : 'short';
+  if (words.includes('char')) return unsigned ? 'unsigned char' : 'signed char';
+  const width = words.filter((word) => word === 'long').length;
+  const kinds = unsigned ? UNSIGNED_INTEGERS : SIGNED_INTEGERS;
+  return kinds[width] ?? 'value';
+}
+
+export function boundIntegerId(text: string, kind: (CppParameterKind & string) | undefined) {
+  const id = integerId(text, kind === 'auto');
+  if (!kind || kind === 'auto' || kind === 'type') return id;
+  // sizeof has type size_t. A fixed parameter converts it before forwarding
+  // it to auto, even when we cannot compute the target-dependent value.
+  if (id.startsWith('sizeof(')) return id + '\0' + kind;
+  if (kind === 'value' || !/^-?\d+$/.test(id)) return id;
+  if (kind === 'bool') return id === '0' ? 'false' : 'true';
+  if (kind === 'char') {
+    const code = Number(id);
+    return code >= 0 && code <= 127 ? String.raw`'\x${code.toString(16)}'` : id;
+  }
+  return id + PARAMETER_SUFFIXES[kind];
+}
+
 /** Equivalent literal extents denote one array type in declarations and calls. */
 export function canonicalArrayExtent(text: string): string {
-  const literal = splitIntegerLiteral(text.replaceAll("'", ''));
+  if (text === 'true') return '1';
+  if (text.startsWith("'")) return characterId(text, false) ?? text;
+  if (text.startsWith('-') || text.includes('\0')) return integerId(text, false);
+  const literal = splitIntegerArgument(text);
   return (literal && integerLiteralValue(literal.digits)?.toString()) ?? text;
 }
