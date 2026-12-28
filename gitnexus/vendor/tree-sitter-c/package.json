@@ -1,12 +1,12 @@
 {
   "name": "tree-sitter-c",
-  "version": "0.24.2-gb780e47",
+  "version": "0.24.2-gd15369a",
   "description": "C grammar for tree-sitter",
   "repository": "https://github.com/tree-sitter/tree-sitter-c",
   "license": "MIT",
   "main": "bindings/node/index.js",
   "types": "bindings/node/index.d.ts",
-  "_vendoredBy": "gitnexus — upstream generated src/ and bindings/node/binding.cc copied byte-for-byte from https://github.com/tree-sitter/tree-sitter-c@b780e47fc780ddc8da13afa35a3f4ed5c157823d. GitNexus keeps its synchronous CommonJS loader and hardened binding.gyp. Prebuilds are rebuilt from these sources by build-tree-sitter-prebuilds.yml. Do not edit generated C by hand.",
+  "_vendoredBy": "gitnexus - re-vendored from tree-sitter/tree-sitter-c@d15369af3cb6031badc69eb02c809f5894bd6234 by grammar-update-monitor on ABI 15. Source-build inputs (parser.c/scanner.c/src/) refreshed; the GitNexus-hardened binding.gyp + synchronous loader + vendor README + prebuilds are preserved (prebuilds are rebuilt by build-tree-sitter-prebuilds.yml on this version change). No scripts/dependencies here (#836/#1728).",
   "peerDependencies": {
     "tree-sitter": "0.25.1"
   },
@@ -15,5 +15,5 @@
       "optional": true
     }
   },
-  "_upstreamCommit": "b780e47fc780ddc8da13afa35a3f4ed5c157823d"
+  "_upstreamCommit": "d15369af3cb6031badc69eb02c809f5894bd6234"
 }
