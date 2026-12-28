@@ -352,7 +352,7 @@ function resolveWithOptions(
   }
 
   if (!ctx.workspacePackages) return null;
-  if (internal) return resolveSubpathImport(specifier, ctx, conditions, project, redirects);
+  if (internal) return resolveSubpathImport(specifier, ctx, conditions, project, files, redirects);
   return resolveNodeWorkspaceImport(
     specifier,
     ctx.workspacePackages,
@@ -492,6 +492,7 @@ function resolveSubpathImport(
   ctx: TsModuleResolutionContext,
   conditions: PackageConditions,
   config: TsconfigScope | null,
+  files: FileResolutionOptions,
   redirects?: ImportRedirects,
 ): string | null {
   const packages = ctx.workspacePackages;
@@ -508,6 +509,7 @@ function resolveSubpathImport(
       resolved = resolveFile(stem, ctx.allFilePaths, {
         typescript: conditions.typescript,
         moduleSuffixes: conditions.moduleSuffixes,
+        sourceFallback: files.sourceFallback,
         exact: packages.packageImports !== undefined,
       });
     } else if (conditions.typescript) {
@@ -516,7 +518,13 @@ function resolveSubpathImport(
       // An incomplete walk gives no evidence that a later alternative is reachable.
       if (redirects.incomplete) return null;
     } else {
-      resolved = resolveNodeWorkspaceImport(stem.package, packages, ctx.allFilePaths, conditions);
+      resolved = resolveNodeWorkspaceImport(
+        stem.package,
+        packages,
+        ctx.allFilePaths,
+        conditions,
+        files,
+      );
     }
     if (resolved !== null) return resolved;
   }

@@ -2494,3 +2494,97 @@ export function use() { return a() + b(); }`,
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it.each([node, { module: 'Node16', moduleResolution: 'Node16' }, bundler])(
+  'keeps $module root entry probes inside linked package directories',
+  async (mode) => {
+    const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-package-own-root-'));
+    try {
+      const fixture = await createFileResultsFixture(
+        root,
+        {
+          'tsconfig.json': JSON.stringify({ compilerOptions: { ...options, ...mode } }),
+          'package.json': JSON.stringify({ type: 'module', workspaces: ['packages/*'] }),
+          'use.ts': `import {draw as one} from 'one';
+import {draw as two} from 'two';
+import {draw as real} from './packages/one.js';
+export function paint(){ return one()+two()+real() }
+import {draw as inner} from 'one/child';
+export function nested(){return inner()+dot()+slash()+folder()}
+import {draw as absent} from 'empty';
+export function wrong(){return absent()}
+import {draw as dot} from 'one/dot';
+import {draw as slash} from 'one/slash';
+import {draw as folder} from 'one/folder';`,
+          'packages/one/package.json': JSON.stringify({ name: 'one', main: '.' }),
+          'packages/one.ts': draw,
+          'packages/one/index.ts': draw,
+          'packages/one/child/package.json': JSON.stringify({ main: '.' }),
+          'packages/one/child.ts': draw,
+          'packages/one/child/index.ts': draw,
+          'packages/one/dot/package.json': JSON.stringify({ types: '.' }),
+          'packages/one/dot.ts': draw,
+          'packages/one/dot/index.ts': draw,
+          'packages/one/slash/package.json': JSON.stringify({ types: './' }),
+          'packages/one/slash.ts': draw,
+          'packages/one/slash/index.ts': draw,
+          'packages/one/folder/package.json': JSON.stringify({ main: './' }),
+          'packages/one/folder.ts': draw,
+          'packages/one/folder/index.ts': draw,
+          'packages/empty/package.json': JSON.stringify({ name: 'empty', types: '.' }),
+          'packages/empty.ts': draw,
+          'packages/empty/index/index.ts': draw,
+          'packages/two/package.json': JSON.stringify({
+            name: 'two',
+            types: '.',
+            main: './other.js',
+          }),
+          'packages/two.ts': draw,
+          'packages/two/index.ts': draw,
+          'packages/two/other.ts': draw,
+        },
+        bundledParseWorker,
+      );
+      const diagnostics = ['use.ts:7:29 TS2307'];
+      const { counts } = await compareProject(fixture.repo, {}, diagnostics);
+      assert.equal(counts.IMPORTS, 7);
+      assert.equal(counts.CALLS, 7);
+      // Bundler can probe the sibling directly before consulting the nested manifest.
+      const suffix = mode.moduleResolution === 'Bundler' ? '.ts' : '/index.ts';
+      assert.deepEqual(
+        compilerReport(fixture.repo, diagnostics).publishedCalls.map(({ start, end, target }) => [
+          start,
+          end,
+          target,
+        ]),
+        [
+          ['4:32', '4:37', 'packages/one/index.ts#1:7'],
+          ['4:38', '4:43', 'packages/two/index.ts#1:7'],
+          ['4:44', '4:50', 'packages/one.ts#1:7'],
+          ['6:32', '6:39', 'packages/one/child.ts#1:7'],
+          ['6:40', '6:45', 'packages/one/dot.ts#1:7'],
+          ['6:46', '6:53', 'packages/one/slash' + suffix + '#1:7'],
+          ['6:54', '6:62', 'packages/one/folder' + suffix + '#1:7'],
+        ],
+      );
+      for (const state of ['cold', 'reuse'] as const) {
+        const result = await fixture.run(state);
+        assert.deepEqual(
+          Array.from(result.graph.iterRelationshipsByType('CALLS'), (e) => e.id).sort(),
+          [
+            'rel:CALLS:Function:use.ts:nested->Function:packages/one/child.ts:draw',
+            'rel:CALLS:Function:use.ts:nested->Function:packages/one/dot.ts:draw',
+            'rel:CALLS:Function:use.ts:nested->Function:packages/one/folder' + suffix + ':draw',
+            'rel:CALLS:Function:use.ts:nested->Function:packages/one/slash' + suffix + ':draw',
+            'rel:CALLS:Function:use.ts:paint->Function:packages/one.ts:draw',
+            'rel:CALLS:Function:use.ts:paint->Function:packages/one/index.ts:draw',
+            'rel:CALLS:Function:use.ts:paint->Function:packages/two/index.ts:draw',
+          ],
+        );
+        if (state === 'reuse') assert.equal(result.reparsedFileCount, 0);
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);

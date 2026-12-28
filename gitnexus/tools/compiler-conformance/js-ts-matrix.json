@@ -295,6 +295,8 @@
         {
           "test": "javascript/test/resolution/conditional-modules.test.ts",
           "cases": [
+            "keeps emitted-name fallback for unmanaged JavaScript in legacy packages",
+            "keeps emitted-name fallback for unmanaged JavaScript in mapped packages",
             "selects a Node URL before looking for any indexed implementation",
             "uses root exports across a package boundary only through an explicit link",
             "keeps Node package URLs distinct from direct require paths",
@@ -326,6 +328,9 @@
             "stops cyclic and expanding private redirects without guessing an alternative",
             "uses declarations and main before module in Preserve dependencies without exports",
             "uses declarations and main before module in NodeNext dependencies without exports",
+            "keeps NodeNext root entry probes inside linked package directories",
+            "keeps Node16 root entry probes inside linked package directories",
+            "keeps Preserve root entry probes inside linked package directories",
             "resolves workspace subpaths without exports by the NodeNext import site",
             "resolves workspace subpaths without exports by the Node16 import site",
             "resolves workspace subpaths without exports by the Preserve import site",

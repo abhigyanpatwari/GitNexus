@@ -712,11 +712,11 @@ function stricterPredicateMember(name: string, member: string, peer: string | un
   if (peer === member) return false;
   if (!peer) return Object.hasOwn(Object.prototype, name) ? undefined : true;
   // A required method satisfies the corresponding optional signature.
-  if (member[0] === '?' && member.slice(1) === peer) return false;
-  if (peer[0] === '?' && peer.slice(1) === member) return true;
+  if (member.startsWith('?') && member.slice(1) === peer) return false;
+  if (peer.startsWith('?') && peer.slice(1) === member) return true;
   if (peer === 'void' && member.startsWith(':')) return true;
   const kind = member[0];
-  if ((kind === '=' || kind === '#') && peer[0] === kind) return true;
+  if ((kind === '=' || kind === '#') && peer.startsWith(kind)) return true;
 }
 
 /** A candidate may already match the tested shape without naming its class.

@@ -1934,3 +1934,118 @@ it('rejects array-index conditions only in selected maps under both Node loaders
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it.each(['legacy', 'mapped'])(
+  'keeps emitted-name fallback for unmanaged JavaScript in %s packages',
+  async (kind) => {
+    const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-source-package-'));
+    const repo = path.join(root, 'repo');
+    const storage = path.join(root, 'store');
+    try {
+      const mapped = kind === 'mapped';
+      const target = 'packages/palette/' + (mapped ? 'selected' : 'feature') + '.ts';
+      const actual = 'packages/palette/actual.js';
+      const draw = 'export function draw(){return 1}';
+      const request = `import { draw } from 'palette/feature.js';
+import { draw as other } from 'palette/actual.js';
+import { draw as missing } from 'palette/missing.js';
+export function render(){ return draw() + other() + missing() }`;
+      const privateRequest = `import {draw as feature} from '#feature';
+import {draw as local} from '#local';
+import {draw as blocked} from '#exact';
+export function render(){return feature()+local()+blocked()}`;
+      await mkdir(repo);
+      writeFixtureRepo(repo, {
+        'package.json': JSON.stringify({
+          workspaces: ['packages/*'],
+          imports: {
+            '#feature': 'palette/feature.js',
+            '#local': './local.js',
+            '#exact': './unwritten',
+          },
+        }),
+        'via.js': privateRequest,
+        'via.mjs': privateRequest,
+        'unwritten.ts': draw,
+        'local.ts': draw,
+        'packages/palette/package.json': JSON.stringify({
+          name: 'palette',
+          exports: mapped
+            ? {
+                './feature.js': './selected.js',
+                './actual.js': './actual.js',
+                './missing.js': './missing.js',
+              }
+            : undefined,
+        }),
+        [target]: draw,
+        [actual]: draw,
+        'packages/palette/actual.ts': draw,
+        'packages/palette/missing.d.ts': 'export declare function draw():number;',
+        'entry.js': request,
+        'native.mjs': request,
+      });
+      withWorkspacePackages(repo, (linked: string) => {
+        assert.deepEqual(
+          nodeTargets(linked, ['palette/feature.js', 'palette/actual.js', 'palette/missing.js']),
+          [
+            [null, 'MODULE_NOT_FOUND'],
+            [actual, actual],
+            [null, 'MODULE_NOT_FOUND'],
+          ],
+        );
+      });
+      const identity = await runtimeParseIdentity();
+      for (const reuse of [false, true]) {
+        const parseCache = await loadParseCache(storage, identity, storage);
+        const bindings: string[] = [];
+        const result = await assertModuleCalls(
+          repo,
+          [
+            ['entry.js', target],
+            ['entry.js', actual],
+            ['via.js', target],
+            ['via.js', 'local.ts'],
+            ['native.mjs', actual],
+          ],
+          {
+            workerPoolSize: 1,
+            parseCache,
+            onScopeResolved({ parsedFiles, referenceBindings }) {
+              for (const file of parsedFiles) {
+                if (file.filePath !== 'entry.js' && file.filePath !== 'via.js') continue;
+                for (const site of file.referenceSites) {
+                  if (site.kind !== 'call') continue;
+                  const binding = referenceBindings.get(site);
+                  if (binding?.status !== 'resolved') continue;
+                  const { startLine, startCol, endLine, endCol } = site.atRange;
+                  bindings.push(
+                    [
+                      file.filePath,
+                      startLine,
+                      startCol,
+                      endLine,
+                      endCol,
+                      binding.targetDefIds.join(),
+                    ].join(':'),
+                  );
+                }
+              }
+            },
+          },
+        );
+        assert.equal(result.usedWorkerPool, !reuse);
+        assert.deepEqual(bindings.sort(), [
+          'entry.js:4:33:4:39:def:' + target + '#1:7:Function:draw',
+          'entry.js:4:42:4:49:def:' + actual + '#1:7:Function:draw',
+          'via.js:4:32:4:41:def:' + target + '#1:7:Function:draw',
+          'via.js:4:42:4:49:def:local.ts#1:7:Function:draw',
+        ]);
+        if (reuse) assert.equal(result.reparsedFileCount, 0);
+        else await saveParseCache(storage, parseCache);
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);

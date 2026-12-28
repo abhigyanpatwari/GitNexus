@@ -420,7 +420,13 @@ export function resolveNodeWorkspaceImport(
     );
   const subpath = suffix.slice(1);
   const stems = entryStemsFor(pkg, subpath, conditions);
-  const selected = resolveExportStems(stems, pkg.declaresExports === true, allFiles, conditions);
+  const selected = resolveExportStems(
+    stems,
+    pkg.declaresExports === true,
+    allFiles,
+    conditions,
+    projectFiles,
+  );
   // Native loaders select the exported URL even when the file is missing from the index.
   // Only source workspaces may use a discovered entry for an active root export.
   if (
@@ -460,6 +466,7 @@ function resolvePackageRootWithoutExports(
   files: ReadonlySet<string>,
   conditions: PackageConditions,
   suffix: string,
+  projectFiles?: FileResolutionOptions,
 ) {
   if (conditions.nativeScript) {
     // import 'pkg/' requests a directory, not the package entry point.
@@ -479,8 +486,13 @@ function resolvePackageRootWithoutExports(
     const target = resolveCompilerDirectory(pkg, files, conditions);
     if (target !== null) return target;
   }
-  const stems = pkg.entries.filter((entry): entry is string => typeof entry === 'string');
-  return resolveExportStems(stems, false, files, conditions) ?? null;
+  // The compiler already probed the implicit index as a file. Reusing it
+  // as a directory stem would accept an undeclared index/index.ts.
+  const index = conditions.typescript ? joinRepoPath(pkg.dir, 'index') : undefined;
+  const stems = pkg.entries.filter(
+    (entry): entry is string => typeof entry === 'string' && entry !== index,
+  );
+  return resolveExportStems(stems, false, files, conditions, projectFiles) ?? null;
 }
 
 /** Bundler still consults the nearest package's own exports by name. */
@@ -512,11 +524,12 @@ function resolveLegacyPackage(
   if (!subpath) {
     if (conditions.resolvePackageJsonExports === false)
       return resolveCompilerDirectory(pkg, files, conditions);
-    return resolvePackageRootWithoutExports(pkg, packages, files, conditions, suffix);
+    return resolvePackageRootWithoutExports(pkg, packages, files, conditions, suffix, projectFiles);
   }
   if (conditions.nativeScript)
     return resolveNativeSubpath(pkg, subpath, packages, files, conditions);
-  if (!conditions.typescript) return resolveFile(joinRepoPath(pkg.dir, subpath), files, conditions);
+  if (!conditions.typescript)
+    return resolveFile(joinRepoPath(pkg.dir, subpath), files, projectFiles ?? conditions);
   // The compiler normalizes filesystem segments under node_modules. Only
   // the same linked package can establish the resulting file's ownership.
   const relative = compilerPackageSubpath(name, subpath);
@@ -532,18 +545,24 @@ function compilerPackageSubpath(name: string, subpath: string) {
   if (normalized.startsWith(name + '/')) return normalized.slice(name.length + 1);
 }
 
-// A manifest pointing back to the directory requests its index directly.
-// The probe must not descend again into index/index.ts.
-type CompilerDirectoryEntry = string | { readonly index: string };
-
 function resolveCompilerEntry(
-  entry: CompilerDirectoryEntry,
+  entry: string,
+  linkedDir: string,
   files: ReadonlySet<string>,
   options: FileResolutionOptions & { extensions: readonly string[] },
 ) {
-  return typeof entry === 'string'
-    ? resolveFile(entry, files, options)
-    : resolveExtensionProbes(entry.index, options.extensions, files, options.moduleSuffixes);
+  // A link exposes its own index, never a sibling of the physical package.
+  // Inside the link, "./" requires a directory while "." permits a file.
+  if (linkedDir && entry !== linkedDir && !entry.startsWith(linkedDir + '/')) return null;
+  if (entry === linkedDir || entry.endsWith('/')) {
+    return resolveExtensionProbes(
+      path.posix.join(entry, 'index'),
+      options.extensions,
+      files,
+      options.moduleSuffixes,
+    );
+  }
+  return resolveFile(entry, files, options);
 }
 
 /** A declared entry gets its own extension search even for an ESM subpath.
@@ -551,18 +570,19 @@ function resolveCompilerEntry(
 function resolveCompilerDirectory(
   pkg: {
     dir: string;
-    typings?: CompilerDirectoryEntry | null;
-    nodeMain?: CompilerDirectoryEntry | null;
+    typings?: string | null;
+    nodeMain?: string | null;
   },
   files: ReadonlySet<string>,
   { moduleSuffixes, exact }: FileResolutionOptions,
   sibling?: string,
+  linkedDir = pkg.dir,
 ) {
   const options = { typescript: true, moduleSuffixes, extensions: NODE_TS_EXTENSIONS };
   // An out-of-package typings field blocks TypeScript substitution on main.
   // The runtime main is still eligible on the second, script-only pass.
-  const entry = pkg.typings === undefined ? pkg.nodeMain : pkg.typings;
-  const primary = entry && resolveCompilerEntry(entry, files, options);
+  const { typings: entry = pkg.nodeMain } = pkg;
+  const primary = entry && resolveCompilerEntry(entry, linkedDir, files, options);
   if (primary && !/\.[cm]?jsx?$/.test(primary)) return primary;
   const index = exact
     ? null
@@ -575,7 +595,7 @@ function resolveCompilerDirectory(
   if (index && !/\.[cm]?jsx?$/.test(index)) return index;
   if (sibling) return sibling;
   if (pkg.nodeMain) {
-    const main = resolveCompilerEntry(pkg.nodeMain, files, {
+    const main = resolveCompilerEntry(pkg.nodeMain, linkedDir, files, {
       typescript: false,
       moduleSuffixes,
       extensions: ['.js', '.jsx'],
@@ -592,6 +612,7 @@ function resolveExportStems(
   declaresExports: boolean,
   allFiles: ReadonlySet<string>,
   conditions: PackageConditions,
+  projectFiles?: FileResolutionOptions,
 ): string | null | undefined {
   const nativeSubpath = conditions.nativeScript && !declaresExports;
   // The compiler searches exports for a source or declaration first when
@@ -603,6 +624,7 @@ function resolveExportStems(
     const hit = resolveFile(stem, allFiles, {
       typescript: conditions.typescript,
       moduleSuffixes: conditions.moduleSuffixes,
+      sourceFallback: !conditions.nativeScript && projectFiles?.sourceFallback,
       exact: declaresExports || (nativeSubpath && conditions.loader === 'import'),
       extensions: nativeSubpath ? NODE_REQUIRE_EXTENSIONS : undefined,
     });
@@ -790,13 +812,13 @@ function resolveUnmappedSubpath(
   // File substitutions change the extension. Only an index lookup adds a separator.
   const sibling = hit && hit[dir.length] !== '/' ? hit : undefined;
   if (sibling && !/\.[cm]?jsx?$/.test(sibling)) return sibling;
-  const entry = compilerSubdirectory(dir, pkg.dir, packages);
+  const entry = compilerSubdirectory(dir, packages);
   if (!entry && (!sibling || options.exact)) return hit;
   // A script must wait for the first pass to look for a typed directory entry.
-  return resolveCompilerDirectory(entry ?? { dir }, files, options, sibling);
+  return resolveCompilerDirectory(entry ?? { dir }, files, options, sibling, pkg.dir);
 }
 
-function compilerSubdirectory(dir: string, linkedDir: string, packages: NodeWorkspacePackages) {
+function compilerSubdirectory(dir: string, packages: NodeWorkspacePackages) {
   let typings = packages.directoryTypings?.get(dir);
   let main = packages.directoryMains?.get(dir);
   const frontier = formatsBeyondScan.get(packages);
@@ -808,15 +830,9 @@ function compilerSubdirectory(dir: string, linkedDir: string, packages: NodeWork
   if (!typings && !main) return;
   return {
     dir,
-    typings: linkedEntry(typings, dir, linkedDir),
-    nodeMain: linkedEntry(main && mainProbePath(main), dir, linkedDir),
+    typings,
+    nodeMain: main && path.posix.normalize(main),
   };
-}
-
-function linkedEntry(entry: string | null | undefined, dir: string, linkedDir: string) {
-  if (!entry) return;
-  if (entry === dir || entry === linkedDir) return { index: joinRepoPath(entry, 'index') };
-  return !linkedDir || entry.startsWith(linkedDir + '/') ? entry : null;
 }
 
 const directoryRequest = /(?:^|\/)\.{0,2}$/;
@@ -1527,7 +1543,7 @@ function declaredTypings(parsed: Record<string, unknown>, dir: string) {
     const value = parsed[field];
     if (typeof value === 'string' && value !== '') {
       if (path.isAbsolute(value)) return { typings: value };
-      return { typings: path.posix.join(dir, value).replace(/\/$/, '') };
+      return { typings: path.posix.join(dir, value) };
     }
   }
   return {};
