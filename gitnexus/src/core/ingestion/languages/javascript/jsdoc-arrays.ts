@@ -37,34 +37,44 @@ const VALUE_LITERALS = new Set([
   'unary_expression',
 ]);
 
-/** Parameters and literal-valued locals do not declare a JSDoc type of that name. */
-function claimsArrayType(root: SyntaxNode, claim: NameClaim): boolean {
-  if (claim.purpose !== 'value') return true;
-  if (claim.isParameter) return false;
+// Generic declarations and imports can own methods. A non-generic class
+// blocks the array spelling, but Array<T> cannot denote that invalid type.
+type ArrayClaim = 'owner' | 'opaque';
+
+function documentedTemplate(doc: SyntaxNode | null | undefined) {
+  const text = templateText(doc);
+  return text !== undefined && !templateParameters(text).next().done;
+}
+
+function claimsArrayType(root: SyntaxNode, claim: NameClaim): ArrayClaim | undefined {
+  if (claim.kind === 'import') return 'owner';
+  if (claim.isParameter) return;
   const { startLine, startCol, endLine, endCol } = claim.range;
   const node = root.namedDescendantForPosition(
     { row: startLine - 1, column: startCol },
     { row: endLine - 1, column: endCol },
   );
+  if (node.type === 'class_declaration')
+    return documentedTemplate(documentationNode(node)) ? 'owner' : 'opaque';
   const declarator = node.namedChildren.find(
     (child) => child.childForFieldName('name')?.text === claim.name,
   );
   const value = declarator?.childForFieldName('value');
   if (value?.type === 'class') {
-    // A non-generic class expression supplies only a value for this generic type reference.
-    return [node.previousNamedSibling, value.previousNamedSibling].some((doc) => {
-      const text = templateText(doc);
-      return text !== undefined && !templateParameters(text).next().done;
-    });
+    if ([node.previousNamedSibling, value.previousNamedSibling].some(documentedTemplate))
+      return 'opaque';
+    return;
   }
-  return !VALUE_LITERALS.has(value?.type ?? '');
+  if (!VALUE_LITERALS.has(value?.type ?? '')) return 'opaque';
 }
 
-function* lexicalArrayNames(text: string, root: SyntaxNode): Iterable<string> {
+function* lexicalArrayNames(text: string, root: SyntaxNode) {
   if (!text.includes('Array') && !text.includes('\\')) return;
   for (const claim of JSON.parse(text) as NameClaim[]) {
     const name = canonicalTypeScriptName(claim.name);
-    if ((name === 'Array' || name === 'ReadonlyArray') && claimsArrayType(root, claim)) yield name;
+    if (name !== 'Array' && name !== 'ReadonlyArray') continue;
+    const kind = claimsArrayType(root, claim);
+    if (kind) yield { name, kind };
   }
 }
 
@@ -144,13 +154,13 @@ function* importNamesInTags(text: string): Iterable<string> {
 }
 
 /** Reuse the lexical ownership captured for ECMAScript declarations and imports. */
-function arrayContainerShadows(matches: readonly CaptureMatch[], root: SyntaxNode): Set<string> {
-  const scopes = new Set<string>();
+function arrayContainerShadows(matches: readonly CaptureMatch[], root: SyntaxNode) {
+  const scopes = new Map<string, ArrayClaim>();
   for (const match of matches) {
     const capture = match['@scope.name-claims'];
     if (!capture) continue;
-    for (const name of lexicalArrayNames(capture.text, root)) {
-      scopes.add(`${name}:${sourceRangeKey(capture.range)}`);
+    for (const { name, kind } of lexicalArrayNames(capture.text, root)) {
+      scopes.set(`${name}:${sourceRangeKey(capture.range)}`, kind);
     }
   }
   return scopes;
@@ -367,7 +377,7 @@ export function jsDocTypeShadows(nodes?: readonly SyntaxNode[], imports?: DocImp
     node: SyntaxNode,
     names: readonly string[],
     container?: string,
-    containers?: Set<string>,
+    containers?: ReadonlyMap<string, ArrayClaim>,
   ) => {
     const fileAliases = (aliases ??= jsDocAliasShadows(
       node.tree.rootNode.descendantsOfType('comment'),
@@ -375,13 +385,14 @@ export function jsDocTypeShadows(nodes?: readonly SyntaxNode[], imports?: DocImp
     const typeNames = new Set(names);
     for (let scope: SyntaxNode | null = node; scope; scope = scope.parent) {
       const scopeKey = sourceRangeKey(syntheticCapture('', scope, '').range);
-      const shadowsContainer = container && containers?.has(`${container}:${scopeKey}`);
+      const shadowsContainer = container && containers?.get(`${container}:${scopeKey}`);
       // A forwarded type is a valid lexical owner. Its spelling still
       // overrides the built-in Array or ReadonlyArray container.
       const local = fileAliases.get(scopeKey);
       const shadowsAlias =
         local && names.some((name) => local.has(name) && (container === name || !local.get(name)));
-      if (shadowsContainer || shadowsAlias || hasTemplateParameter(scope, typeNames)) return true;
+      if (shadowsContainer) return shadowsContainer;
+      if (shadowsAlias || hasTemplateParameter(scope, typeNames)) return true;
     }
     return false;
   };
@@ -451,10 +462,10 @@ export function jsDocTemplateBound(
       result = capture(node, projected, origin);
       // A local Array class owns its methods even inside a built-in array.
       // A JSDoc alias does not prove the identity of a same-named class.
-      if (container && result['@jsdoc.shadowed-array']) {
-        projected = shadowed(declaration, [container]) ? 'unknown' : container;
-        result = undefined;
-      }
+      if (!container || !result['@jsdoc.shadowed-array']) continue;
+      if (result['@type-binding.untyped']) return result;
+      projected = shadowed(declaration, [container]) ? 'unknown' : container;
+      result = undefined;
     }
     if (target === 'unknown' && result) return;
     return result ?? capture(node, projected, origin);
@@ -478,21 +489,19 @@ export function jsDocArrayTypeCaptures(
   matches: readonly CaptureMatch[],
   shadowed = jsDocTypeShadows(),
 ) {
-  let containers: Set<string> | undefined;
+  let containers: ReadonlyMap<string, ArrayClaim> | undefined;
   return (node: SyntaxNode, type: string, scope = node): CaptureMatch => {
     const capture = syntheticCapture('@type-binding.type', node, type);
     const result = { '@type-binding.type': capture };
     if (!jsDocArrayElement(type)) return result;
     const container = ARRAY_APPLICATION.exec(type.replace(/\s+/gu, ''))?.[1];
     if (container) containers ??= arrayContainerShadows(matches, node.tree.rootNode);
-    if (!shadowed(scope, type.match(TYPE_NAMES) ?? [], container, containers)) return result;
+    const shadow = shadowed(scope, type.match(TYPE_NAMES) ?? [], container, containers);
+    if (!shadow) return result;
     // A local container owns the call. Normalizing ReadonlyArray<Item>
     // as a built-in would transfer its methods to Item.
-    if (
-      container &&
-      shadowed(scope, [container], container, containers) &&
-      !shadowed(scope, [container])
-    ) {
+    const owner = container && shadowed(scope, [container], container, containers);
+    if (container && owner && owner !== 'opaque' && !shadowed(scope, [container])) {
       return {
         '@type-binding.type': { ...capture, text: container },
         '@jsdoc.shadowed-array': syntheticCapture('@jsdoc.shadowed-array', node, '1'),
@@ -503,9 +512,7 @@ export function jsDocArrayTypeCaptures(
       '@jsdoc.shadowed-array': syntheticCapture('@jsdoc.shadowed-array', node, '1'),
       // A template can be declared on an enclosing function. Preserve its
       // annotation, but never promote a hidden element to the array's owner.
-      ...((!container || !shadowed(scope, [], container, containers)) && {
-        '@type-binding.untyped': syntheticCapture('@type-binding.untyped', node, '1'),
-      }),
+      '@type-binding.untyped': syntheticCapture('@type-binding.untyped', node, '1'),
     };
   };
 }

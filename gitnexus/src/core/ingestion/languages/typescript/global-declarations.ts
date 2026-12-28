@@ -71,11 +71,11 @@ function acceptsImplicitAny(project: TsconfigScope | string): boolean {
 
 /** A permissive program may read an undeclared property with result type `any`. */
 export function allowsImplicitIndex(scope: ScopeId, indexes: ScopeResolutionIndexes): boolean {
-  return (
-    implicitIndexFiles
-      .get(indexes.scopeTree)
-      ?.has(indexes.scopeTree.getScope(scope)?.filePath ?? '') ?? false
-  );
+  return allowsImplicitAny(indexes.scopeTree.getScope(scope)?.filePath ?? '', indexes);
+}
+
+export function allowsImplicitAny(file: string, indexes: ScopeResolutionIndexes): boolean {
+  return implicitIndexFiles.get(indexes.scopeTree)?.has(file) ?? false;
 }
 
 /** Preserve the code-unit order of the serialized IDs, including numeric program indices. */

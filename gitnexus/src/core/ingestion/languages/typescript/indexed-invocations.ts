@@ -156,8 +156,10 @@ function getterShape(member: SyntaxNode): Shape | undefined {
 function invocationShape(member: SyntaxNode): Shape | undefined {
   const body = member.parent?.type;
   if (body === 'interface_body' && member.type === 'property_signature') {
-    const type = member.childForFieldName('type')?.lastNamedChild;
-    if (type?.type === 'predefined_type') return annotatedFieldShape(type);
+    const type = unwrappedType(member.childForFieldName('type')?.lastNamedChild);
+    // Both typed grammars parse bigint as a type identifier. Only primitive spellings qualify.
+    if (type?.type === 'predefined_type' || type?.type === 'type_identifier')
+      return annotatedFieldShape(type);
   }
   if (body !== 'class_body') return;
   if (member.type === 'method_definition') {

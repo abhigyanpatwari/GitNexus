@@ -51,6 +51,7 @@ import {
 import { decodeReceiverChain, hasRejectedIndexOperand } from '../../utils/receiver-chain-codec.js';
 import { sourceRangeKey } from '../../utils/ast-helpers.js';
 import {
+  allowsImplicitAny,
   callNullModes,
   callStrictNullChecks,
   classValue,
@@ -2456,6 +2457,7 @@ function coversOverload(candidate: SpecializedMethodContract, contract: Speciali
   // the declared result. A void contract discards the result entirely.
   if (
     contract.result !== 'void' &&
+    contract.result !== 'any' &&
     (!result ||
       !contract.result ||
       (result !== contract.result &&
@@ -2499,7 +2501,14 @@ function addMethodContract(
   }
   if (isInterface && group.declarations.length === 1) group.representative = group.declarations[0];
   group.declarations.push(node);
-  group.signatures.push(contractSignature(method, indexes));
+  // A bodyless interface signature has no implementation from which to infer
+  // a return. Only a project that permits implicit any supplies that default.
+  const signature = contractSignature(method, indexes);
+  group.signatures.push(
+    isInterface && method.returnType === undefined && allowsImplicitAny(method.filePath, indexes)
+      ? { ...signature, returnType: 'any' }
+      : signature,
+  );
 }
 
 function contractOwner(

@@ -51,7 +51,12 @@ import {
   tsQualifiedTypeLookupSpelling,
 } from './interpret.js';
 import { ITERABLE_FIELD_PREFIX, ITERATOR_ALIAS_PREFIX, iterableContainer } from './iteration.js';
-import { TUPLE_BINDING_PREFIX, tupleElements, writtenArrayElement } from './tuple-elements.js';
+import {
+  TUPLE_BINDING_PREFIX,
+  tupleElements,
+  writtenArrayElement,
+  widenedIndex,
+} from './tuple-elements.js';
 
 function slotOwner(source: TypeRef, indexes: ScopeResolutionIndexes) {
   if (bindsTypeParameter(source.declaredAtScope, source.rawName, indexes)) return;
@@ -175,7 +180,9 @@ function projectedBinding(
   const indexed = marker.startsWith('@');
   const [positions, fallback] = marker.slice(rest || indexed ? 1 : 0, colon).split('=');
   const path = positions
-    ? positions.split(',').map((part) => (part === 'number' ? part : Number(part)))
+    ? positions
+        .split(',')
+        .map((part) => (part === 'number' || widenedIndex(part) ? part : Number(part)))
     : [];
   const name = canonicalTypeScriptName(marker.slice(colon + 1));
   const byValue = binding.source === 'assignment-inferred';

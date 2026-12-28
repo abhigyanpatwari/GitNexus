@@ -411,9 +411,15 @@ export function resolveNodeWorkspaceImport(
     return resolveNativeSubpath(pkg, subpath, packages, allFiles, conditions);
   const stems = entryStemsFor(pkg, subpath, conditions);
   const selected = resolveExportStems(stems, pkg.declaresExports === true, allFiles, conditions);
-  // A published build may have an explicitly discovered source entry.
-  // Never use it to bypass an absent, inactive or blocked root export.
-  if (selected !== undefined || !pkg.declaresExports || subpath !== '' || !stems.length)
+  // Native loaders select the exported URL even when the file is missing from the index.
+  // Only source workspaces may use a discovered entry for an active root export.
+  if (
+    selected !== undefined ||
+    conditions.nativeScript ||
+    !pkg.declaresExports ||
+    subpath !== '' ||
+    !stems.length
+  )
     return selected ?? null;
   for (const entry of pkg.entries.slice(1)) {
     if (typeof entry !== 'string') continue;

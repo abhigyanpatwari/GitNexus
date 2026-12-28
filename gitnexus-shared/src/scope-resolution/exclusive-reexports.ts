@@ -90,7 +90,11 @@ function preferredDeclaration(previous: PublishedExport, next: PublishedExport) 
   return compareCodeUnits(previous.def.nodeId, next.def.nodeId) <= 0 ? previous : next;
 }
 
-function merge(previous: ExportState | undefined, next: ExportState): ExportState {
+function merge(
+  previous: ExportState | undefined,
+  next: ExportState,
+  conflictedCopies?: ReadonlySet<string>,
+): ExportState {
   if (previous === undefined) return next;
   if (!!previous.typeOnly !== !!next.typeOnly) return previous.typeOnly ? next : previous;
   if (
@@ -106,7 +110,7 @@ function merge(previous: ExportState | undefined, next: ExportState): ExportStat
   if (weakPrevious && weakNext) return preferredDeclaration(previous, next);
   if (weakPrevious || weakNext) return weakPrevious ? next : previous;
 
-  return mergeAmbiguity(previous, next);
+  return mergeAmbiguity(previous, next, conflictedCopies);
 }
 
 /** A copied name can become ambiguous upstream. Prefer the source's
@@ -120,14 +124,26 @@ function compareWitnesses(a: PublishedExport, b: PublishedExport): number {
 }
 
 /** Keep two binding identities until their declarations have converged. */
-function mergeAmbiguity(previous: ExportState, next: ExportState): ExportState {
+function mergeAmbiguity(
+  previous: ExportState,
+  next: ExportState,
+  conflictedCopies?: ReadonlySet<string>,
+): ExportState {
   const witnesses = new Map<string, PublishedExport>();
   for (const value of [...witnessesOf(previous), ...witnessesOf(next)]) {
     const key = identity(value);
     const known = witnesses.get(key);
     witnesses.set(key, known ? preferredDeclaration(known, value) : value);
   }
-  const [first, second] = [...witnesses.values()].sort(compareWitnesses);
+  // A provisional copy can already be downstream when its source conflicts.
+  // Prefer live witnesses, retaining two identities even in a cycle.
+  const ranked = [...witnesses.values()].sort(compareWitnesses);
+  const current =
+    conflictedCopies &&
+    ranked.filter((value) => !value.bindingKey || !conflictedCopies.has(value.bindingKey));
+  const candidates = current && current.length >= 2 ? current : ranked;
+  const [first, fallback] = candidates;
+  const second = candidates.find((value) => value.def.nodeId !== first.def.nodeId) ?? fallback;
   if (
     'candidates' in previous &&
     previous.candidates[0] === first &&
@@ -160,6 +176,7 @@ export function buildExclusiveModuleExports(
   const byName = new Map<string, Map<string, Forwarding[]>>();
   const states = new Map<string, Map<string, ExportState>>();
   const changes: Array<readonly [string, string]> = [];
+  let conflictedCopies: Set<string> | undefined;
 
   const read = (file: string, name: string): ExportState | undefined => {
     const state = states.get(file)?.get(name);
@@ -170,7 +187,7 @@ export function buildExclusiveModuleExports(
   const publish = (file: string, name: string, next: ExportState) => {
     const names = getOrCreate(states, file, () => new Map<string, ExportState>());
     const previous = names.get(name);
-    const picked = merge(previous, next);
+    const picked = merge(previous, next, conflictedCopies);
     if (picked === previous) return;
     names.set(name, picked);
     if (byStar.has(file) || byName.get(file)?.has(name)) changes.push([file, name]);
@@ -265,8 +282,15 @@ export function buildExclusiveModuleExports(
     const deliver = (reader: Forwarding, exported: string) => {
       let next = forwarded;
       if (reader.typeOnly && !forwarded.typeOnly) next = { ...next, typeOnly: true };
-      if (reader.bindingKey && !('candidates' in next))
-        next = { ...next, bindingKey: reader.bindingKey };
+      if (reader.bindingKey) {
+        if ('candidates' in next) {
+          conflictedCopies ??= new Set();
+          conflictedCopies.add(reader.bindingKey);
+        } else {
+          conflictedCopies?.delete(reader.bindingKey);
+          next = { ...next, bindingKey: reader.bindingKey };
+        }
+      }
       publish(reader.file, exported, next);
     };
     for (const reader of byName.get(source)?.get(name) ?? []) deliver(reader, reader.exported!);

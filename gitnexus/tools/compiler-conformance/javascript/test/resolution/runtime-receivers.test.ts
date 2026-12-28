@@ -1,3 +1,9 @@
+import { compilerReport } from '../../../typescript/compiler-report.mjs';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createFileResultsFixture } from '../../../../../test/helpers/file-results-fixture.js';
+import { bundledParseWorker } from '../../../bundled-worker.mjs';
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
 import { locatedCalls } from '../../../native/graph.mjs';
@@ -1198,4 +1204,54 @@ export function defaulted(x) { if (x instanceof Textual && x) x.check(); }`,
       'Function:app.js:defaulted -> Method:app.js:Defaulted.check#1',
     ],
   );
+});
+
+it('resolves generic array owners and keeps invalid JSDoc applications opaque', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-jsdoc-arrays-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const read = `class Entry { save() {} }
+/** @param {Array<Entry>} xs */
+export function read(xs) { xs.save(); xs[0].save(); }
+/** @template {Entry} T @param {Array<T>} xs */
+export function bound(xs) { xs.save(); xs[0].save(); }`;
+  const declaration = 'class Array { save() {} get 0() { return 1; } }';
+  const files = {
+    'generic.js': ['/** @template V */', declaration, read].join('\n'),
+    'invalid.js': [declaration, read].join('\n'),
+  };
+  const fixture = await createFileResultsFixture(
+    root,
+    {
+      ...files,
+      'tsconfig.json': JSON.stringify({
+        compilerOptions: {
+          allowJs: true,
+          checkJs: true,
+          strict: true,
+          types: [],
+          target: 'ES2022',
+          module: 'ESNext',
+          noEmit: true,
+        },
+      }),
+    },
+    bundledParseWorker,
+  );
+  const report = compilerReport(fixture.repo, [
+    'generic.js:5:44 TS2339',
+    'generic.js:7:45 TS2339',
+    'invalid.js:3:12 TS2315',
+    'invalid.js:5:32 TS2315',
+  ]);
+  assert.equal(report.publishedCalls.length, 2);
+  assert.equal(report.CALLS.sites.length, 2);
+  const expected = report.CALLS.sites.map((site, i) => ({
+    ...site,
+    caller: report.publishedCalls[i].caller,
+  }));
+  for (const pass of ['cold', 'reuse'] as const) {
+    const result = await fixture.run(pass);
+    if (pass === 'reuse') assert.equal(result.parseCacheHitFileCount, 2);
+    comparePublishedCalls(expected, locatedCalls(result.graph), []);
+  }
 });

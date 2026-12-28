@@ -8,9 +8,18 @@ import {
   resolveNodeWorkspaceImport,
 } from '../../../../../dist/core/ingestion/languages/typescript/workspace-packages.js';
 import { readJsResolutionInputs } from '../../../../../dist/core/ingestion/languages/typescript/resolution-config-files.js';
-import { it, runPipelineFromRepo, writeFixtureRepo } from '../../../support/fixtures.js';
+import { loadParseCache, saveParseCache } from '../../../../../dist/storage/parse-cache.js';
+import { runtimeParseIdentity } from '../../../bundled-worker.mjs';
+import {
+  it,
+  runPipelineFromRepo,
+  writeFixtureRepo,
+  type PipelineOptions,
+  type PipelineResult,
+} from '../../../support/fixtures.js';
 import { compilerPath } from '../../../toolchain.mjs';
 import { compareProject } from '../../../typescript/check.mjs';
+import { compilerImportTrace } from '../../../typescript/import-trace.mjs';
 import { withWorkspacePackages } from '../../../typescript/workspace.mjs';
 
 // Ask the installed Node host about both loader forms without executing the fixture.
@@ -42,6 +51,13 @@ function nodeTargets(root: string, specifiers: string[]) {
       encoding: 'utf8',
     }),
   );
+}
+
+function moduleEdges({ graph }: PipelineResult, kind: 'CALLS' | 'IMPORTS') {
+  return Array.from(graph.iterRelationshipsByType(kind), (edge) => [
+    edge.sourceId,
+    edge.targetId,
+  ]).sort();
 }
 
 it.each(['imports', 'exports'])('uses Node %s conditions at each import site', async (field) => {
@@ -113,13 +129,8 @@ async function lazy() {
       ['src/public.mjs', 'src/public.mjs'],
       ['chosen.js', 'chosen.js'],
     ]);
-    const { graph } = await runPipelineFromRepo(root, () => {});
-    const edges = (kind: 'CALLS' | 'IMPORTS') =>
-      Array.from(graph.iterRelationshipsByType(kind), (edge) => [
-        edge.sourceId,
-        edge.targetId,
-      ]).sort();
-    assert.deepEqual(edges('IMPORTS'), [
+    const result = await runPipelineFromRepo(root, () => {});
+    assert.deepEqual(moduleEdges(result, 'IMPORTS'), [
       ['File:consumer.cjs', 'File:forward.cjs'],
       ['File:entry.cjs', 'File:chosen.js'],
       ['File:entry.cjs', 'File:paint.cjs'],
@@ -128,7 +139,7 @@ async function lazy() {
       ['File:entry.mjs', 'File:paint.mjs'],
       ['File:forward.cjs', 'File:paint.cjs'],
     ]);
-    assert.deepEqual(edges('CALLS'), [
+    assert.deepEqual(moduleEdges(result, 'CALLS'), [
       ['Function:consumer.cjs:first', 'Function:paint.cjs:draw'],
       ['Function:consumer.cjs:second', 'Function:paint.cjs:draw'],
       ['Function:entry.cjs:first', 'Function:chosen.js:draw'],
@@ -1196,24 +1207,106 @@ it('uses root exports across a package boundary only through an explicit link', 
   }
 });
 
-async function assertModuleCalls(root: string, selected: [string, string][]) {
-  const { graph } = await runPipelineFromRepo(root, () => {});
-  const edges = (kind: 'IMPORTS' | 'CALLS') =>
-    Array.from(graph.iterRelationshipsByType(kind), (edge) => [
-      edge.sourceId,
-      edge.targetId,
-    ]).sort();
+async function assertModuleCalls(
+  root: string,
+  selected: [string, string][],
+  options: PipelineOptions = {},
+) {
+  const result = await runPipelineFromRepo(root, () => {}, options);
   assert.deepEqual(
-    edges('IMPORTS'),
+    moduleEdges(result, 'IMPORTS'),
     selected.map(([from, to]) => ['File:' + from, 'File:' + to]).sort(),
   );
   assert.deepEqual(
-    edges('CALLS'),
+    moduleEdges(result, 'CALLS'),
     selected
       .map(([from, to]) => ['Function:' + from + ':render', 'Function:' + to + ':draw'])
       .sort(),
   );
+  return result;
 }
+
+it('keeps discovered sources out of native package exports on cold and replayed graphs', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-node-source-'));
+  const repo = path.join(root, 'repo');
+  const storage = path.join(root, 'store');
+  try {
+    await mkdir(repo);
+    const source = 'packages/palette/src/index.js';
+    const output = 'packages/palette/dist/index.js';
+    const common = 'exports.draw = function draw() { return 1; };';
+    const draw = 'export function draw() { return 2; }';
+    writeFixtureRepo(repo, {
+      'package.json': '{"workspaces":["packages/*"]}',
+      'packages/palette/package.json': JSON.stringify({
+        name: 'palette',
+        type: 'commonjs',
+        exports: './dist/index.js',
+        source: 'src/index.js',
+      }),
+      [source]: common,
+      'packages/ready/package.json': JSON.stringify({
+        name: 'ready',
+        exports: { types: './typed.ts', import: './actual.mjs', require: './actual.cjs' },
+      }),
+      'packages/ready/actual.mjs': draw,
+      'packages/ready/actual.cjs': common,
+      'packages/ready/typed.ts': draw,
+      'tsconfig.json': JSON.stringify({
+        compilerOptions: { module: 'NodeNext', types: [], noEmit: true },
+        files: ['entry.ts'],
+      }),
+      'entry.ts': "import { draw } from 'ready'; export function render() { return draw(); }",
+      'workspace.js': "import { draw } from 'palette'; export function render() { return draw(); }",
+      'entry.mjs': `import { draw } from 'ready';
+import { draw as absent } from 'palette';
+export function render() { return draw() + absent(); }`,
+      'entry.cjs': `const { draw } = require('ready');
+const { draw: absent } = require('palette');
+function render() { return draw() + absent(); }`,
+    });
+    // Workspace discovery still supplies the explicitly declared source entry.
+    const packages = await loadNodeWorkspacePackages(repo);
+    assert.equal(resolveNodeWorkspaceImport('palette', packages, new Set([source])), source);
+    const identity = await runtimeParseIdentity();
+    for (const replay of [false, true]) {
+      // Node can select a build output the repository walker does not index.
+      if (replay) {
+        await mkdir(path.join(repo, 'packages/palette/dist'));
+        await writeFile(path.join(repo, output), common);
+      }
+      withWorkspacePackages(repo, (linked: string) => {
+        assert.deepEqual(nodeTargets(linked, ['palette', 'ready']), [
+          replay ? [output, output] : [null, 'MODULE_NOT_FOUND'],
+          ['packages/ready/actual.mjs', 'packages/ready/actual.cjs'],
+        ]);
+        const trace = compilerImportTrace(linked, 'tsconfig.json');
+        assert.equal(
+          trace.get(path.join(linked, 'entry.ts'))?.get('ready'),
+          path.join(linked, 'packages/ready/typed.ts'),
+        );
+      });
+      const parseCache = await loadParseCache(storage, identity, storage);
+      const result = await assertModuleCalls(
+        repo,
+        [
+          ['entry.mjs', 'packages/ready/actual.mjs'],
+          ['entry.cjs', 'packages/ready/actual.cjs'],
+          ['entry.ts', 'packages/ready/typed.ts'],
+          ['workspace.js', source],
+        ],
+        { workerPoolSize: 1, parseCache },
+      );
+      assert.equal(result.usedWorkerPool, !replay);
+      assert.deepEqual(result.scopeExtractionFailures, []);
+      assert.equal(result.graph.getNode('File:' + output), undefined);
+      if (replay) assert.equal(result.parseCacheHitFileCount, 8);
+      else await saveParseCache(storage, parseCache);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 it('decodes only native ESM subpaths inside a package without exports', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-package-subpaths-'));

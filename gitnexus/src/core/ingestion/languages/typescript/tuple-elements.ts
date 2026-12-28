@@ -64,13 +64,24 @@ export function writtenArrayElement(spelling: string): string | undefined {
   if (isNamedType(leaf) || tupleElements(leaf)) return item;
 }
 
-// A numeric parameter and its unmodified aliases can select any slot.
-// A widened initializer or later assignment can hide a known invalid index.
+// A numeric parameter and an unmodified copy can select any slot. A mutable
+// literal has type number, but its position still rules out an invalid read.
+type WidenedIndex = `number@${string}`;
+export type TupleIndex = number | 'number' | WidenedIndex;
+export function widenedIndex(value: string | number | undefined): value is WidenedIndex {
+  return typeof value === 'string' && value.startsWith('number@');
+}
+
 export const NUMBER_PARAMETER = 'parameter:number';
 export const GUARDED_NUMBER_PARAMETER = 'optional:number';
 
 export function isNumberParameter(value: string | undefined) {
-  return value === NUMBER_PARAMETER || value === GUARDED_NUMBER_PARAMETER;
+  return (
+    value === NUMBER_PARAMETER ||
+    value === GUARDED_NUMBER_PARAMETER ||
+    widenedIndex(value) ||
+    value?.startsWith('optional:number@') === true
+  );
 }
 
 function presentTupleType(value: string, guarded: boolean) {
@@ -81,9 +92,22 @@ function presentTupleType(value: string, guarded: boolean) {
   return type;
 }
 
+function outsideTuple(slots: readonly string[], key: string | number | undefined) {
+  if (typeof key === 'string' && key.startsWith('optional:')) key = key.slice('optional:'.length);
+  if (!widenedIndex(key) || key === 'number@*') return false;
+  const position = Number(key.slice('number@'.length));
+  if (!Number.isSafeInteger(position) || position < 0) return true;
+  return position >= slots.length && !slots.at(-1)?.startsWith('...');
+}
+
 // A number can select any position. Optional and absent elements
 // require a guarded read, even if every present slot has the same owner.
-export function numericTupleElement(slots: readonly string[], guarded = false) {
+export function numericTupleElement(
+  slots: readonly string[],
+  guarded = false,
+  key?: string | number,
+) {
+  if (outsideTuple(slots, key)) return;
   let common: string | undefined;
   let optional = false;
   for (const slot of slots) {
@@ -143,7 +167,7 @@ export const TUPLE_BINDING_PREFIX = '__ts_tuple_:';
 
 export function tupleBinding(
   source: string,
-  path: readonly (number | 'number')[],
+  path: readonly TupleIndex[],
   rest: boolean | 'index',
   defaulted: string | undefined,
 ): string {

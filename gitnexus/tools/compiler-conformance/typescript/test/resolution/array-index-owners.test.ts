@@ -1210,25 +1210,31 @@ export function hashed(b: Bag) { b['odd-key']?.run() }
 export function asserted(r: Row) { r['item']!.run() }
 export function indirect(b: Bag) { const key = 'foo'; b[key]?.run() }
 export function narrow(xs: [Item, Item]) { let i = 0; xs[i]?.run() }
-export function unsafe(xs: [Item, Item]) { let i = 0; xs[i].run() }`,
+export function unsafe(xs: [Item, Item]) { let i = 0; xs[i].run() }
+export function copy(xs: [Item, Item], i: number) { const k=i; const row=xs[k]; row.run() }
+export function safeCopy(xs: [Item, Item], i: number) { const k=i; const row=xs[k]; row?.run() }
+export function safeLocal(xs: [Item, Item]) { let k=0; const row=xs[k]; row?.run() }
+export function local(xs: [Item, Item]) { let k=0; const row=xs[k]; row.run() }`,
     },
     bundledParseWorker,
   );
   // TypeScript still selects the method at an unsafe read. Require a
-  // diagnostic at exactly those four receivers and no graph edge for them.
+  // diagnostic at exactly those six receivers and no graph edge for them.
   const calls = arrayCallSites(
     compilerReport(fixture.repo, [
       'app.ts:4:34 TS2532',
       'app.ts:7:36 TS2532',
       'app.ts:9:46 TS2532',
       'app.ts:16:54 TS2532',
+      'app.ts:17:80 TS18048',
+      'app.ts:20:68 TS18048',
     ]),
   );
-  assert.equal(calls.length, 13);
+  assert.equal(calls.length, 17);
   const expected = calls.filter(({ start }) =>
-    [5, 6, 8, 10, 11, 12, 13, 14, 15].includes(Number(start.split(':')[0])),
+    [5, 6, 8, 10, 11, 12, 13, 14, 15, 18, 19].includes(Number(start.split(':')[0])),
   );
-  assert.equal(expected.length, 9);
+  assert.equal(expected.length, 11);
   for (const pass of ['cold', 'reuse'] as const) {
     const result = await fixture.run(pass);
     if (pass === 'reuse') {
@@ -1237,4 +1243,83 @@ export function unsafe(xs: [Item, Item]) { let i = 0; xs[i].run() }`,
     }
     comparePublishedCalls(expected, locatedCalls(result.graph), []);
   }
+});
+
+it('retains the numeric domain of a copied parameter independently of later guards', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Entry { save() {} }
+class Selected extends Entry { override save() {} }
+class Rows { [n: number]: Entry; [0]!: Selected }
+export function after(rows: Rows, index: number) {
+  if (index === 0) { const key = index; return rows[key].save() }
+  const key = index;
+  return rows[key].save();
+}
+export function before(rows: Rows, index: number) {
+  const key = index;
+  if (index === 0) return rows[key].save();
+  return rows[key].save();
+}
+export function tuple(rows: [Entry, Entry], index: number) {
+  const key = index;
+  return rows[key].save();
+}
+export function wide(rows: [Entry, Entry]) {
+  let key = 0;
+  const row = rows[key];
+  return row.save();
+}
+export function captured(rows: [Entry, Entry], index: number) {
+  const key = index;
+  const row = rows[key];
+  return row.save();
+}`,
+    },
+    [
+      'Function:app.ts:after -> Method:app.ts:Selected.save#0',
+      ...['after', 'before', 'before', 'tuple', 'captured', 'wide'].map(
+        (name) => 'Function:app.ts:' + name + ' -> Method:app.ts:Entry.save#0',
+      ),
+    ],
+    (result) => {
+      if (result.usedWorkerPool) assert.equal(verifyArrayCalls(result).length, 7);
+    },
+  );
+});
+
+it('keeps a widened numeric key in its domain and rejects known invalid tuple positions', async () => {
+  const files = {
+    'app.ts': `class Entry { save() {} }
+class Other { save() {} }
+export function valid(xs: [Entry]) { let i: number = 0; const row = xs[i]; row.save() }
+export function copied(xs: [Entry]) { let i = 0; const k = i; i = 2; xs[k]?.save() }
+export function indirect(xs: [Entry]) { const i = 0; let k = i; const row = xs[k]; row.save() }
+export function assigned(xs: [Entry], i: number) { i = 0; xs[i].save() }
+export function restored(xs: [Entry]) { let i = 2; i = 0; const row = xs[i]; row.save() }
+export function broad(xs: [Entry, Other]) { let i = 0; xs[i].save() }
+export function outside(xs: [Entry]) { let i: number = 1; xs[i].save() }
+export function negative(xs: [Entry]) { let i = -1; xs[i].save() }
+export function fractional(xs: [Entry]) { let i = 0.5; const row = xs[i]; row.save() }
+export function stale(xs: [Entry], i: number) { i = 2; const row = xs[i]; row?.save() }
+export function reassigned(xs: [Entry]) { let i = 0; i = 1; const k = i; xs[k]?.save() }
+export function widened(xs: [Entry]) { const i = 1; let k = i; xs[k]?.save() }
+export function asserted(xs: [Entry]) { const i = 2 as number; xs[i]?.save() }`,
+  };
+  await assertCachedCalls(
+    files,
+    ['valid', 'copied', 'indirect', 'assigned', 'restored'].map(
+      (name) => 'Function:app.ts:' + name + ' -> Method:app.ts:Entry.save#0',
+    ),
+    ({ graph, repoPath, usedWorkerPool }) => {
+      if (!usedWorkerPool) return;
+      // The checker accepts all these number indexes. Only the first five
+      // have one declared method and no evidence of an absent position.
+      const calls = arrayCallSites(compilerReport(repoPath));
+      assert.equal(calls.length, 13);
+      const valid = calls.filter(({ start }) => Number(start.split(':')[0]) <= 7);
+      assert.equal(valid.length, 5);
+      comparePublishedCalls(valid, locatedCalls(graph), []);
+    },
+  );
 });

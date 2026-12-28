@@ -21,7 +21,13 @@ import { decodeStringLiteral } from '../../utils/ecmascript-literals.js';
 import { recordParamGuards, type ParamAccessGuard } from './module-kind.js';
 import { reducesToContainedType } from './interpret.js';
 import { namedUnion } from './receiver-guards.js';
-import { NUMBER_PARAMETER, TUPLE_BINDING_PREFIX, tupleBinding } from './tuple-elements.js';
+import {
+  NUMBER_PARAMETER,
+  TUPLE_BINDING_PREFIX,
+  tupleBinding,
+  type TupleIndex,
+  widenedIndex,
+} from './tuple-elements.js';
 
 const MAX_DESTRUCTURE_DEPTH = 6;
 export { JS_IDENT_PART } from './identifiers.js';
@@ -519,6 +525,7 @@ function emitArrayBinding(local: SyntaxNode, type: string, marker: string, out: 
 function savedIndex(source: SyntaxNode, operand?: IndexOperand) {
   const token = operand?.kind === 'literal' ? operand.value : undefined;
   if (token === NUMBER_PARAMETER) return 'number';
+  if (widenedIndex(token)) return token;
   const key = token?.startsWith('n:p:')
     ? token.slice(4)
     : literalMethodName(source.childForFieldName('index'));
@@ -540,7 +547,7 @@ export function captureIndexedBinding(
     declaration.childForFieldName('type')
   )
     return;
-  const path: (number | 'number')[] = [];
+  const path: TupleIndex[] = [];
   let source = value;
   while (source.type === 'subscript_expression') {
     if (path.length === MAX_DESTRUCTURE_DEPTH) return;

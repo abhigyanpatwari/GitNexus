@@ -55,6 +55,7 @@ import {
   isReadonlySequence,
   numericTupleElement,
   isNumberParameter,
+  widenedIndex,
   NUMBER_PARAMETER,
   GUARDED_NUMBER_PARAMETER,
   TUPLE_BINDING_PREFIX,
@@ -247,6 +248,13 @@ function initialParameter(
 // value started as a numeric-looking string. Keep computed templates separate.
 const WIDENED_STRING = 'widened-string';
 
+// Numeric properties with a sign, fraction or exponent use a hashed token.
+// Such a property cannot name a fixed tuple slot.
+function widenedNumericKey(key: string) {
+  if (key === 'number') return key;
+  return key.startsWith('n:p:') ? 'number@' + key.slice(4) : 'number@invalid';
+}
+
 // A primitive in the same domain subsumes a literal. Unknown constituents
 // can change the result, so require a closed set of directly written types.
 function literalUnionKey(type: SyntaxNode, value: SyntaxNode): string | undefined {
@@ -265,7 +273,7 @@ function literalUnionKey(type: SyntaxNode, value: SyntaxNode): string | undefine
       broad ||= part.text === domain;
     else return;
   }
-  if (broad) return isText ? WIDENED_STRING : 'number';
+  if (broad) return isText ? WIDENED_STRING : widenedNumericKey(key);
   if (exact) return key;
 }
 
@@ -281,7 +289,7 @@ function inferredIndexType(value: SyntaxNode, exact: boolean, fresh = false) {
   if (exact || !key || key === 'string') return key;
   let widened = key;
   if (value.type === 'string' || value.type === 'template_string') widened = WIDENED_STRING;
-  else if (key.startsWith('n:')) widened = 'number';
+  else if (key.startsWith('n:')) widened = widenedNumericKey(key);
   // A const literal stays exact until it enters a mutable binding.
   return fresh && key !== widened ? { literal: key, widened } : widened;
 }
@@ -306,6 +314,7 @@ function localIndexType(
   }
   if (type.type === 'union_type' || type.type === 'parenthesized_type')
     return literalUnionKey(type, node) ?? false;
+  if (type.text === 'number') return literalUnionKey(type, node) ?? true;
   if (type.text !== 'string') return true;
   if (node.type === 'identifier')
     return initialParameter(
@@ -436,10 +445,14 @@ function assignedIndexKey(declaration: SyntaxNode, value: SyntaxNode): string | 
   const initial = indexInitializer(declaration.childForFieldName('value'));
   if (!initial || initial.exact) return false;
   const domain = inferredIndexType(initial.node, false);
-  return (domain === 'number' || domain === WIDENED_STRING) &&
-    inferredIndexType(value, false) === domain
-    ? domain
-    : false;
+  const next = inferredIndexType(value, false);
+  if (domain === WIDENED_STRING) return next === domain && domain;
+  if (typeof next !== 'string' || typeof domain !== 'string') return false;
+  return (
+    (domain === 'number' || widenedIndex(domain)) &&
+    (next === 'number' || widenedIndex(next)) &&
+    next
+  );
 }
 
 function mutableIndex(state: IndexState) {
@@ -599,8 +612,8 @@ function visibleIndexKey(
 ) {
   if (!statement) return false;
   let widen = false;
+  let guard: ReturnType<typeof priorIndexGuard>;
   for (let depth = 0; depth < MAX_CHAIN_DEPTH; depth++) {
-    const guard = depth > 0 ? priorIndexGuard(statement) : undefined;
     const key = indexKeyAt(
       guard?.test ?? statement,
       name,
@@ -609,14 +622,18 @@ function visibleIndexKey(
       invoked && depth === 0,
       widen,
     );
-    if (typeof key !== 'object' || !('statement' in key)) {
-      if (guard) return guardedIndexKey(guard.test, name, key, guard.positive, widen) ?? false;
-      return key;
+    if (typeof key === 'object' && 'statement' in key) {
+      if (guard) return false;
+      widen ||= key.statement.firstChild?.type !== 'const';
+      statement = key.statement;
+      guard = priorIndexGuard(statement);
+      name = key.name;
+      continue;
     }
-    if (guard) return false;
-    widen ||= key.statement.firstChild?.type !== 'const';
-    statement = key.statement;
-    name = key.name;
+    // A copy has the numeric domain but no parameter binding of its own.
+    const value = depth > 0 && key === NUMBER_PARAMETER ? 'number@*' : key;
+    if (guard) return guardedIndexKey(guard.test, name, value, guard.positive, widen) ?? false;
+    return value;
   }
   return false;
 }
@@ -674,7 +691,7 @@ function guardedIndexKey(
   // The guard may confirm an exact property key instead of narrowing a primitive.
   if (equal && key === expected) return key;
   // Loose equality has the same effect here only within one primitive type.
-  const domain = key === NUMBER_PARAMETER ? 'number' : key;
+  const domain = isNumberParameter(key) ? 'number' : key;
   if (domain !== (literal.type === 'string' ? WIDENED_STRING : 'number')) return;
   return equal && !widen ? expected : key;
 }
@@ -1250,6 +1267,7 @@ function namedElement(
 function numericOperand(key: string | undefined) {
   return (
     key === NUMBER_PARAMETER ||
+    widenedIndex(key) ||
     key === 'number' ||
     key?.startsWith('n:p:') ||
     key?.startsWith('n:h:')
@@ -1321,7 +1339,8 @@ function indexedTupleElement(
   if (!via.operand) return;
   const index = tupleIndex(exactProperty(via.operand));
   const guarded =
-    via.operand.value === GUARDED_NUMBER_PARAMETER || via.operand.value.startsWith('n:optional:');
+    via.operand.value.startsWith(GUARDED_NUMBER_PARAMETER) ||
+    via.operand.value.startsWith('n:optional:');
   const context = via.declarationContext;
   const unchecked = unguardedNumericRead(via);
   if (index === undefined && unchecked) return;
@@ -1369,7 +1388,8 @@ function indexedTupleElement(
   // Only the latter reads the destination tuple's array interface.
   const element =
     index === undefined
-      ? tsOperandType(via.operand.value, via) === 'number' && numericTupleElement(slots, guarded)
+      ? tsOperandType(via.operand.value, via) === 'number' &&
+        numericTupleElement(slots, guarded, via.operand.value)
       : tupleElement(
           slots,
           index,

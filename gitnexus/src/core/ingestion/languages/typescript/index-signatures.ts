@@ -55,6 +55,8 @@ import {
   numericTupleElement,
   isNumberParameter,
   GUARDED_NUMBER_PARAMETER,
+  type TupleIndex,
+  widenedIndex,
   tupleElement,
   tupleElements,
   writtenArrayElement,
@@ -1491,7 +1493,7 @@ export function projectedSlot(
   binding: TypeRef,
   source: TypeRef,
   spelling: string,
-  index: number | 'number',
+  operand: TupleIndex,
   rest: boolean,
   indexes: ScopeResolutionIndexes,
   projection?: {
@@ -1503,6 +1505,7 @@ export function projectedSlot(
     applications?: AliasApplication[];
   },
 ): TypeRef | undefined {
+  const index = widenedIndex(operand) ? 'number' : operand;
   const inlineTuples = projection?.inlineTuples;
   const indexed = projection?.indexed;
   // Each applied spread creates a fresh array. A recursive alias can evade
@@ -1572,7 +1575,7 @@ export function projectedSlot(
   if (!slots) return;
   function selectedElement() {
     if (typeof slots === 'string') return rest ? spelling : slots;
-    if (index === 'number') return numericTupleElement(slots);
+    if (index === 'number') return numericTupleElement(slots, false, operand);
     return tupleElement(slots, index, rest, projectedTuple, acceptsRepeat);
   }
   let element = selectedElement();
@@ -1632,8 +1635,11 @@ function tuplePosition(
 ) {
   if (step.kind !== 'index' || step.operand?.kind !== 'literal') return;
   const token = step.operand.value;
-  if (isNumberParameter(token))
-    return { index: 'number' as const, guarded: token === GUARDED_NUMBER_PARAMETER };
+  if (isNumberParameter(token)) {
+    const guarded = token.startsWith(GUARDED_NUMBER_PARAMETER);
+    const key = guarded ? token.slice('optional:'.length) : token;
+    return { index: widenedIndex(key) ? key : ('number' as const), guarded };
+  }
   const member = enumIndexValue(token, site, indexes);
   const index = tupleIndex(member ? 'p:' + member.name : token.replace(/^n:(?:optional:)?/u, ''));
   if (index !== undefined)

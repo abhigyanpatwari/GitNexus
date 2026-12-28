@@ -1,3 +1,8 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createFileResultsFixture } from '../../../../../test/helpers/file-results-fixture.js';
+import { bundledParseWorker } from '../../../bundled-worker.mjs';
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { useFixture } from '../../../support/fixtures.js';
@@ -2216,4 +2221,70 @@ class Missing implements Value { f(x: number | string) {} }`,
       );
     },
   );
+});
+
+it('defaults a missing interface return only where the project allows implicit any', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-implicit-contracts-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const source = `interface Contract {
+  f(x:number);
+  f(x:string);
+}
+class Full implements Contract { f(x:number | string): number { return 42; } }
+class Explicit implements Contract {
+  f(x:string): string;
+  f(x:number): number;
+  f(x:string|number){return x}
+}
+class Inferred implements Contract { f(x:number|string) { return x; } }`;
+  await assertContracts({ 'app.ts': source }, ['app.ts:2:2 TS7010', 'app.ts:3:2 TS7010'], []);
+  const fixture = await createFileResultsFixture(
+    root,
+    {
+      'base.json': JSON.stringify({
+        compilerOptions: { strict: true, noImplicitAny: false, types: [], noEmit: true },
+      }),
+      'tsconfig.json': JSON.stringify({ extends: './base.json' }),
+      'app.ts':
+        source +
+        `
+interface Result {
+  f(x:number): string;
+  f(x:string): string;
+}
+class Missing implements Contract {
+  f(x:number): number;
+  f(x:boolean): boolean;
+  f(x:string|number|boolean) {return x}
+}
+class Wrong implements Result {
+  f(x:number|string): number {return 42}
+}
+class Narrow implements Contract {
+  f(x:number): number {return 1}
+}`,
+    },
+    bundledParseWorker,
+  );
+  compilerReport(fixture.repo, [
+    'app.ts:17:2 TS2416',
+    'app.ts:18:2 TS2416',
+    'app.ts:19:2 TS2416',
+    'app.ts:22:2 TS2416',
+    'app.ts:25:2 TS2416',
+  ]);
+  const expected = ['Explicit', 'Full', 'Inferred'].map((owner) => [
+    'Method:app.ts:' + owner + '.f#1',
+    'Method:app.ts:Contract.f#1@2:2',
+  ]);
+  for (const pass of ['cold', 'reuse'] as const) {
+    const result = await fixture.run(pass);
+    if (pass === 'reuse') assert.equal(result.parseCacheHitFileCount, 1);
+    assert.deepEqual(
+      [...result.graph.iterRelationshipsByType('METHOD_IMPLEMENTS')]
+        .map(({ sourceId, targetId }) => [sourceId, targetId])
+        .sort(),
+      expected,
+    );
+  }
 });

@@ -1,4 +1,6 @@
 import { it } from 'node:test';
+import { locatedCalls } from '../../../native/graph.mjs';
+import { comparePublishedCalls } from '../../check.mjs';
 import { compilerReport } from '../../compiler-report.mjs';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 
@@ -88,6 +90,62 @@ export function bigint(x: Large) { if (x instanceof Count) id(x).run(); }`,
       'Function:app.ts:annotated -> Method:app.ts:Label.run#0',
       'Function:app.ts:bigint -> Method:app.ts:Large.run#0',
     ],
+  );
+});
+
+it('checks bigint properties inherited from merged interfaces on both typed grammars', async () => {
+  const source = `const bigint = 0;
+type BigInt = number;
+class Count { value = 1; run() {} }
+class Large { value = 2n; run() {} }
+class BigBase {}
+interface BigBase { value: bigint; }
+class Wide extends BigBase { run() {} }
+class NumBase {}
+interface NumBase { value: number; }
+class Plain extends NumBase { run() {} }
+class OtherBase {}
+interface OtherBase { value: BigInt; }
+class Named extends OtherBase { run() {} }
+class GroupBase {}
+interface GroupBase { value: (bigint); }
+class Grouped extends GroupBase { run() {} }
+function id<T>(x: T): T { return x; }
+export function conflict(x: Count) { if (x instanceof Wide) id(x).run(); }
+export function matching(x: Large) { if (x instanceof Wide) id(x).run(); }
+export function reverse(x: Large) { if (x instanceof Plain) id(x).run(); }
+export function numeric(x: Count) { if (x instanceof Plain) id(x).run(); }
+export function opaque(x: Count) { if (x instanceof Named) x.run(); }
+export function grouped(x: Count) { if (x instanceof Grouped) x.run(); }
+export function shadow(x: Count, bigint: number) { if (x instanceof Wide) x.run(); }`;
+  const files = { 'app.ts': source, 'view.tsx': source };
+  const methods = {
+    conflict: 'Count',
+    matching: 'Wide',
+    reverse: 'Large',
+    numeric: 'Plain',
+    opaque: 'Named',
+    grouped: 'Count',
+    shadow: 'Count',
+  };
+  await assertCachedCalls(
+    files,
+    Object.keys(files).flatMap((file) => [
+      ...['conflict', 'matching', 'reverse', 'numeric'].map(
+        (name) => `Function:${file}:${name} -> Function:${file}:id`,
+      ),
+      ...Object.entries(methods).map(
+        ([name, owner]) => `Function:${file}:${name} -> Method:${file}:${owner}.run#0`,
+      ),
+    ]),
+    ({ graph, repoPath, usedWorkerPool }) => {
+      if (!usedWorkerPool) return;
+      const { CALLS, publishedCalls } = compilerReport(repoPath);
+      const selected = CALLS.sites.flatMap((site, i) =>
+        publishedCalls[i].member ? [{ ...site, caller: publishedCalls[i].caller }] : [],
+      );
+      comparePublishedCalls(selected, locatedCalls(graph, new Set(['run'])), []);
+    },
   );
 });
 
