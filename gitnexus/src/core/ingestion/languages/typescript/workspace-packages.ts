@@ -35,6 +35,7 @@ import { isHardcodedIgnoredDirectoryAtPath } from '../../../../config/ignore-ser
 import { logger } from '../../../logger.js';
 import { isArrayElementIndex } from '../../utils/ecmascript-literals.js';
 import {
+  type FileResolutionOptions,
   NODE_REQUIRE_EXTENSIONS,
   NODE_TS_EXTENSIONS,
   resolveExtensionProbes,
@@ -132,6 +133,8 @@ export interface NodeWorkspacePackages {
   readonly packageImports?: ReadonlyMap<string, SubpathMap>;
   /** CommonJS directory entries, including unnamed packages. A null entry blocks a malformed manifest. */
   readonly directoryMains?: ReadonlyMap<string, string | null>;
+  /** TypeScript can select an unnamed nested package's typings before its main. */
+  readonly directoryTypings?: ReadonlyMap<string, string>;
 }
 
 const SCAN_MAX_DIRS = 20_000;
@@ -149,6 +152,7 @@ interface PackageFormatFrontier {
 interface UnscannedPackage {
   readonly esm: boolean | undefined;
   readonly main?: string | null;
+  readonly typings?: string;
   readonly imports?: SubpathMap;
   /** The manifest's Express declaration, as `declaredExpressFour` reads it. */
   readonly express: boolean | undefined;
@@ -179,6 +183,7 @@ function readUnscannedPackage(repoRoot: string, directory: string): UnscannedPac
       return {
         esm: declaredModuleFormat(contents.type),
         main: directoryMain(contents, directory),
+        ...declaredTypings(contents, directory),
         express: declaredExpressFour(contents),
         imports: collectImports(contents.imports, directory),
       };
@@ -391,6 +396,7 @@ export function resolveNodeWorkspaceImport(
   packages: NodeWorkspacePackages | null | undefined,
   allFiles: ReadonlySet<string>,
   conditions: PackageConditions = DEFAULT_PACKAGE_CONDITIONS,
+  projectFiles?: FileResolutionOptions,
 ): string | null {
   if (!packages) return null;
   const packageName = nodePackageNameOf(specifier);
@@ -399,17 +405,20 @@ export function resolveNodeWorkspaceImport(
   const suffix = specifier.slice(packageName.length);
   if (!pkg || !packageVisible(pkg, packages, conditions, suffix)) return null;
 
-  const subpath = suffix.slice(1);
-  if (
+  const ignoreExports =
     conditions.resolvePackageJsonExports === false &&
-    !isSelfReference(pkg, packages, conditions.selfReferenceFrom)
-  ) {
-    return resolveLegacyPackage(pkg, subpath, allFiles, conditions);
-  }
-  if (!pkg.declaresExports && subpath === '')
-    return resolvePackageRootWithoutExports(pkg, packages, allFiles, conditions, suffix);
-  if (conditions.nativeScript && !pkg.declaresExports && !pkg.subpathExports.size)
-    return resolveNativeSubpath(pkg, subpath, packages, allFiles, conditions);
+    !isSelfReference(pkg, packages, conditions.selfReferenceFrom);
+  if (ignoreExports || (!pkg.declaresExports && (suffix.length < 2 || !pkg.subpathExports.size)))
+    return resolveLegacyPackage(
+      pkg,
+      packageName,
+      suffix,
+      packages,
+      allFiles,
+      conditions,
+      projectFiles,
+    );
+  const subpath = suffix.slice(1);
   const stems = entryStemsFor(pkg, subpath, conditions);
   const selected = resolveExportStems(stems, pkg.declaresExports === true, allFiles, conditions);
   // Native loaders select the exported URL even when the file is missing from the index.
@@ -467,7 +476,7 @@ function resolvePackageRootWithoutExports(
   // With no map to consult, the compiler uses the same directory lookup
   // as when exports are disabled. A workspace may only have source files.
   if (conditions.typescript) {
-    const target = resolveLegacyPackage(pkg, '', files, conditions);
+    const target = resolveCompilerDirectory(pkg, files, conditions);
     if (target !== null) return target;
   }
   const stems = pkg.entries.filter((entry): entry is string => typeof entry === 'string');
@@ -487,25 +496,86 @@ function isSelfReference(
   return nearestPackageDirectory(from, packages.packageModules) === pkg.dir;
 }
 
-/** A linked dependency without exports lookup uses TypeScript's directory search.
- * A typed index precedes the second pass for a JavaScript main. */
+/** A package without an active exports map uses the importing host's file rules. */
 function resolveLegacyPackage(
   pkg: NodeWorkspacePackage,
-  subpath: string,
+  name: string,
+  suffix: string,
+  packages: NodeWorkspacePackages,
   files: ReadonlySet<string>,
-  { moduleSuffixes }: PackageConditions,
+  conditions: PackageConditions,
+  projectFiles?: FileResolutionOptions,
 ): string | null {
   // A root package can be installed through a direct node_modules link.
   if (!pkg.dir && !pkg.linkedRoot) return null;
+  const subpath = suffix.slice(1);
+  if (!subpath) {
+    if (conditions.resolvePackageJsonExports === false)
+      return resolveCompilerDirectory(pkg, files, conditions);
+    return resolvePackageRootWithoutExports(pkg, packages, files, conditions, suffix);
+  }
+  if (conditions.nativeScript)
+    return resolveNativeSubpath(pkg, subpath, packages, files, conditions);
+  if (!conditions.typescript) return resolveFile(joinRepoPath(pkg.dir, subpath), files, conditions);
+  // The compiler normalizes filesystem segments under node_modules. Only
+  // the same linked package can establish the resulting file's ownership.
+  const relative = compilerPackageSubpath(name, subpath);
+  if (relative === undefined) return null;
+  if (!relative) return resolveCompilerDirectory(pkg, files, conditions);
+  return resolveUnmappedSubpath(pkg, relative, packages, files, conditions, projectFiles);
+}
+
+function compilerPackageSubpath(name: string, subpath: string) {
+  if (!/(?:^|\/)\.{0,2}(?:\/|$)/.test(subpath)) return subpath;
+  const normalized = path.posix.join(name, subpath).replace(/\/$/, '');
+  if (normalized === name) return '';
+  if (normalized.startsWith(name + '/')) return normalized.slice(name.length + 1);
+}
+
+// A manifest pointing back to the directory requests its index directly.
+// The probe must not descend again into index/index.ts.
+type CompilerDirectoryEntry = string | { readonly index: string };
+
+function resolveCompilerEntry(
+  entry: CompilerDirectoryEntry,
+  files: ReadonlySet<string>,
+  options: FileResolutionOptions & { extensions: readonly string[] },
+) {
+  return typeof entry === 'string'
+    ? resolveFile(entry, files, options)
+    : resolveExtensionProbes(entry.index, options.extensions, files, options.moduleSuffixes);
+}
+
+/** A declared entry gets its own extension search even for an ESM subpath.
+ * Only an implicit index needs an extensionless lookup at the import site. */
+function resolveCompilerDirectory(
+  pkg: {
+    dir: string;
+    typings?: CompilerDirectoryEntry | null;
+    nodeMain?: CompilerDirectoryEntry | null;
+  },
+  files: ReadonlySet<string>,
+  { moduleSuffixes, exact }: FileResolutionOptions,
+  sibling?: string,
+) {
   const options = { typescript: true, moduleSuffixes, extensions: NODE_TS_EXTENSIONS };
-  if (subpath) return resolveFile(joinRepoPath(pkg.dir, subpath), files, options);
-  const entry = pkg.typings ?? pkg.nodeMain;
-  const primary = entry && resolveFile(entry, files, options);
+  // An out-of-package typings field blocks TypeScript substitution on main.
+  // The runtime main is still eligible on the second, script-only pass.
+  const entry = pkg.typings === undefined ? pkg.nodeMain : pkg.typings;
+  const primary = entry && resolveCompilerEntry(entry, files, options);
   if (primary && !/\.[cm]?jsx?$/.test(primary)) return primary;
-  const index = resolveFile(joinRepoPath(pkg.dir, 'index'), files, options);
+  const index = exact
+    ? null
+    : resolveExtensionProbes(
+        joinRepoPath(pkg.dir, 'index'),
+        NODE_TS_EXTENSIONS,
+        files,
+        moduleSuffixes,
+      );
   if (index && !/\.[cm]?jsx?$/.test(index)) return index;
+  if (sibling) return sibling;
   if (pkg.nodeMain) {
-    const main = resolveFile(pkg.nodeMain, files, {
+    const main = resolveCompilerEntry(pkg.nodeMain, files, {
       typescript: false,
       moduleSuffixes,
       extensions: ['.js', '.jsx'],
@@ -695,22 +765,58 @@ function entryStemsFor(
 ): readonly PackageStem[] {
   if (subpath === '') return selectTargets(pkg.entries.slice(0, 1), conditions);
 
-  const declared = matchSubpathMap(pkg.subpathExports, subpath, conditions);
-  if (declared !== null) return declared;
+  return matchSubpathMap(pkg.subpathExports, subpath, conditions) ?? [];
+}
 
-  // A package with NO `exports` map is not restricted: Node resolves any
-  // subpath against the package DIRECTORY, and only against it. A package WITH
-  // one exposes only what it lists, so an unlisted subpath resolves to nothing.
-  //
-  // Both restrictions are real, and neither is softened here. An earlier draft
-  // also tried `<dir>/src/<subpath>`, on the theory that a workspace package is
-  // consumed from source — but nothing declares that mapping, so it is the same
-  // kind of guess this module exists to remove: it would resolve
-  // `@repo/utils/deep/thing` to `packages/utils/src/deep/thing.ts` for a
-  // package whose manifest never said `deep/thing` lives under `src/`, and the
-  // import would be broken in the real project too.
-  if (pkg.declaresExports || pkg.subpathExports.size > 0) return [];
-  return [joinRepoPath(pkg.dir, subpath)];
+/** With no exports map, resolve against the package directory alone.
+ * The importing project's regular file rules still apply. An ESM import
+ * can substitute feature.ts for feature.js, but cannot append .ts. */
+function resolveUnmappedSubpath(
+  pkg: NodeWorkspacePackage,
+  subpath: string,
+  packages: NodeWorkspacePackages,
+  files: ReadonlySet<string>,
+  conditions: PackageConditions,
+  projectFiles?: FileResolutionOptions,
+) {
+  const options = projectFiles ?? {
+    typescript: true,
+    moduleSuffixes: conditions.moduleSuffixes,
+    extensions: NODE_TS_EXTENSIONS,
+    exact: conditions.node && conditions.loader === 'import',
+  };
+  const dir = joinRepoPath(pkg.dir, subpath);
+  const hit = resolveFile(dir, files, options);
+  // File substitutions change the extension. Only an index lookup adds a separator.
+  const sibling = hit && hit[dir.length] !== '/' ? hit : undefined;
+  if (sibling && !/\.[cm]?jsx?$/.test(sibling)) return sibling;
+  const entry = compilerSubdirectory(dir, pkg.dir, packages);
+  if (!entry && (!sibling || options.exact)) return hit;
+  // A script must wait for the first pass to look for a typed directory entry.
+  return resolveCompilerDirectory(entry ?? { dir }, files, options, sibling);
+}
+
+function compilerSubdirectory(dir: string, linkedDir: string, packages: NodeWorkspacePackages) {
+  let typings = packages.directoryTypings?.get(dir);
+  let main = packages.directoryMains?.get(dir);
+  const frontier = formatsBeyondScan.get(packages);
+  if (frontier && !typings && main === undefined) {
+    const entry = packageBeyondScan(dir, frontier, (_, candidate) => candidate === dir);
+    typings = entry?.typings;
+    main = entry?.main;
+  }
+  if (!typings && !main) return;
+  return {
+    dir,
+    typings: linkedEntry(typings, dir, linkedDir),
+    nodeMain: linkedEntry(main && mainProbePath(main), dir, linkedDir),
+  };
+}
+
+function linkedEntry(entry: string | null | undefined, dir: string, linkedDir: string) {
+  if (!entry) return;
+  if (entry === dir || entry === linkedDir) return { index: joinRepoPath(entry, 'index') };
+  return !linkedDir || entry.startsWith(linkedDir + '/') ? entry : null;
 }
 
 const directoryRequest = /(?:^|\/)\.{0,2}$/;
@@ -1233,15 +1339,24 @@ async function loadWorkspacePackageSnapshot(
   const packageModules = new Map(packages.packageModules);
   const packageImports = new Map(packages.packageImports);
   const directoryMains = new Map(packages.directoryMains);
+  const directoryTypings = new Map(packages.directoryTypings);
   const expressDirs = new Map(packages.expressDirs);
   for (const [directory, declared] of capture.declarations) {
     if (declared === null) continue;
     packageModules.set(directory, declared.esm);
     recordDirectoryMain(directoryMains, directory, declared.main);
+    recordDirectoryMain(directoryTypings, directory, declared.typings);
     if (declared.imports?.size) packageImports.set(directory, declared.imports);
     if (declared.express !== undefined) expressDirs.set(directory, declared.express);
   }
-  return { byName: packages.byName, packageModules, packageImports, directoryMains, expressDirs };
+  return {
+    byName: packages.byName,
+    packageModules,
+    packageImports,
+    directoryMains,
+    directoryTypings,
+    expressDirs,
+  };
 }
 
 function cachedWorkspacePackages(repoRoot: string): Promise<NodeWorkspacePackages | null> {
@@ -1303,11 +1418,12 @@ function directoryMain(manifest: Record<string, unknown> | null, dir: string, no
   return directoryRequest.test(value) ? joinRepoPath(dir, value) : target;
 }
 
-// Keep missing entries cheap while preserving a malformed manifest's null marker.
-function recordDirectoryMain(
-  mains: Map<string, string | null>,
+// Both scripts and declarations can provide directory entry points.
+// Only native main lookup retains a malformed manifest's null marker.
+function recordDirectoryMain<T extends string | null>(
+  mains: Map<string, T>,
   directory: string,
-  main: string | null | undefined,
+  main: T | undefined,
 ) {
   if (main !== undefined) mains.set(directory, main);
 }
@@ -1343,6 +1459,7 @@ async function loadNodeWorkspacePackagesUncached(
   const expressDirs = new Map<string, boolean>();
   const unscanned = new Set<string>();
   const directoryMains = new Map<string, string | null>();
+  const directoryTypings = new Map<string, string>();
   for await (const entry of workspaceManifests(repoRoot, unscanned)) {
     if (!entry) continue;
     const { dir } = entry;
@@ -1353,9 +1470,12 @@ async function loadNodeWorkspacePackagesUncached(
     if (imports?.size) packageImports.set(relDir, imports);
     const express = declaredExpressFour(manifest);
     if (express !== undefined) expressDirs.set(relDir, express);
-    // A manifest outside the declared workspace supplies its format but is not addressable.
+    const declarations = declaredTypings(manifest, relDir);
+    recordDirectoryMain(directoryTypings, relDir, declarations.typings);
+    // Directory entries are usable through a package subpath, even outside
+    // the declared workspace. Only admitted packages are visible by name.
     const pkg = admits(scope, relDir)
-      ? await readManifest(manifest, repoRoot, dir, relDir, imports)
+      ? await readManifest(manifest, repoRoot, dir, relDir, imports, declarations)
       : null;
     recordDirectoryMain(
       directoryMains,
@@ -1367,8 +1487,15 @@ async function loadNodeWorkspacePackagesUncached(
   }
 
   await inheritRootFormats(repoRoot, packageModules, expressDirs);
+  const packages = {
+    byName,
+    packageModules,
+    packageImports,
+    directoryMains,
+    directoryTypings,
+    expressDirs,
+  };
   if (unscanned.size > 0) {
-    const packages = { byName, packageModules, packageImports, directoryMains, expressDirs };
     formatsBeyondScan.set(packages, {
       repoRoot: await fs.realpath(repoRoot),
       roots: unscanned,
@@ -1378,8 +1505,7 @@ async function loadNodeWorkspacePackagesUncached(
     });
     return packages;
   }
-  if (packageImports.size || directoryMains.size)
-    return { byName, packageModules, packageImports, directoryMains, expressDirs };
+  if (packageImports.size || directoryMains.size || directoryTypings.size) return packages;
   return completeWorkspacePackages(byName, packageModules, expressDirs);
 }
 
@@ -1399,7 +1525,10 @@ function completeWorkspacePackages(
 function declaredTypings(parsed: Record<string, unknown>, dir: string) {
   for (const field of ['typings', 'types']) {
     const value = parsed[field];
-    if (typeof value === 'string' && value !== '') return { typings: path.posix.join(dir, value) };
+    if (typeof value === 'string' && value !== '') {
+      if (path.isAbsolute(value)) return { typings: value };
+      return { typings: path.posix.join(dir, value).replace(/\/$/, '') };
+    }
   }
   return {};
 }
@@ -1421,6 +1550,7 @@ async function readManifest(
   dir: string,
   packageDir: string,
   imports: SubpathMap | undefined,
+  typings: Pick<NodeWorkspacePackage, 'typings'>,
 ): Promise<{ name: string; package: NodeWorkspacePackage } | null> {
   const name = typeof parsed.name === 'string' ? parsed.name : '';
   if (name === '') return null;
@@ -1477,7 +1607,7 @@ async function readManifest(
     package: {
       dir: packageDir,
       entries: [...rootExports, ...entries],
-      ...declaredTypings(parsed, packageDir),
+      ...typings,
       ...(typeof parsed.main === 'string' &&
         parsed.main !== '' && {
           nodeMain: path.posix.join(packageDir, parsed.main),

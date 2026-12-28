@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { JS_TO_TS, scriptExtension } from './file-candidates.js';
 import type { ModuleConfig } from './module-exports.js';
+import { usesPackageExports } from './module-resolution.js';
 import {
   loadNodeWorkspacePackages,
   type NodeWorkspacePackage,
@@ -174,6 +175,43 @@ function wildcardDeclaration(target: string) {
   };
 }
 
+/** Only a linked package can expose an unexported directory entry. A
+ * workspace need not admit the nested package itself as a bare name. */
+function directoryRoots(packages: NodeWorkspacePackages, projects: readonly TsconfigScope[]) {
+  const legacy = projects.some((project) => !usesPackageExports(project));
+  const roots = new Set<string>();
+  for (const pkg of packages.byName.values())
+    if ((pkg.dir || pkg.linkedRoot) && (legacy || !pkg.declaresExports)) roots.add(pkg.dir);
+  return roots;
+}
+
+function linkedDeclaration(dir: string, file: string, roots: ReadonlySet<string>) {
+  while (dir) {
+    if (roots.has(dir) && file.startsWith(dir + '/')) return true;
+    dir = dir.slice(0, Math.max(0, dir.lastIndexOf('/')));
+  }
+  return roots.has('');
+}
+
+function* directoryDeclarations(
+  packages: NodeWorkspacePackages | null | undefined,
+  projects: readonly TsconfigScope[],
+  suffixes: ReadonlySet<string>,
+) {
+  if (!packages?.byName.size) return;
+  let roots: Set<string> | undefined;
+  for (const entries of [packages.directoryTypings, packages.directoryMains]) {
+    for (const [dir, file] of entries ?? []) {
+      if (!file?.includes('.d.')) continue;
+      // The compiler's script-only retry cannot select a declaration from main.
+      if (entries === packages.directoryMains && packages.directoryTypings?.has(dir)) continue;
+      roots ??= directoryRoots(packages, projects);
+      if (linkedDeclaration(dir, file, roots))
+        yield* declarationCandidates({ pattern: '.', targets: [file] }, suffixes);
+    }
+  }
+}
+
 function declarationAliases(
   projects: readonly TsconfigScope[],
   packages?: NodeWorkspacePackages | null,
@@ -187,6 +225,7 @@ function declarationAliases(
   }
   if (!projects.length) suffixes.add('');
   for (const target of packageDeclarations(packages, suffixes)) targets.add(target);
+  for (const target of directoryDeclarations(packages, projects, suffixes)) targets.add(target);
   if (!targets.size) return null;
   const patterns: Array<(file: string) => boolean> = [];
   for (const target of targets)

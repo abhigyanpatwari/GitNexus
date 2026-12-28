@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
-import { useFixture } from '../../../support/fixtures.js';
+import { useFixture, type PipelineResult } from '../../../support/fixtures.js';
+import { locatedCalls } from '../../../native/graph.mjs';
+import { comparePublishedCalls } from '../../check.mjs';
+import { compilerReport } from '../../compiler-report.mjs';
 import { emitTsScopeCaptures } from '../../../../../dist/core/ingestion/languages/typescript/captures.js';
 import { getTsParser } from '../../../../../dist/core/ingestion/languages/typescript/query.js';
 import {
@@ -91,17 +94,45 @@ function check(v: ${names.join(' | ')}) {
   );
 });
 
-test('guards apply both inside the grouped prefix and to its continuation on replay', async () => {
-  await assertCachedCalls(
-    {
-      'app.ts': `class First { ok() { return true; } }
+// Equal instance signatures make the negative branch unreachable. Keep
+// those source examples and add a discriminant where Second must survive.
+const grouped = `class First { ok() { return true; } }
 class Second { ok() { return false; } }
 function isFirst(v: First | Second): v is First { return v instanceof First; }
 function accept(v: First | Second) { ((/* group */ isFirst(v) && v.ok())) && v.ok(); }
 function reject(v: First | Second) { ((isFirst(v) || v.ok())) || v.ok(); }
 function inverted(v: First | Second) { !(!isFirst(v) || !v.ok()) && v.ok(); }
-function mixed(v: First | Second) { isFirst(v) || (v.ok() && v.ok()); }`,
-    },
+function mixed(v: First | Second) { isFirst(v) || (v.ok() && v.ok()); }`;
+const repeated = `${owners}
+export function consume(v: First | Second) {
+  ${'if (isFirst(v)) return;\n'.repeat(96)}
+  v.run();
+}`;
+
+function distinctOwners(source: string) {
+  return source
+    .replace('class First {', 'class First { readonly tag = 1;')
+    .replace('class Second {', 'class Second { readonly tag = 2;');
+}
+
+function assertGuardSites(
+  { graph, repoPath, usedWorkerPool }: PipelineResult,
+  diagnostics: string[] = [],
+) {
+  const sites = locatedCalls(graph, new Set(['ok', 'run']));
+  if (usedWorkerPool) {
+    const { CALLS, publishedCalls } = compilerReport(repoPath, diagnostics);
+    const members = CALLS.sites.flatMap((site, i) =>
+      publishedCalls[i].member ? [{ ...site, caller: publishedCalls[i].caller }] : [],
+    );
+    comparePublishedCalls(members, sites, []);
+  }
+  return sites;
+}
+
+test('guards apply both inside the grouped prefix and to its continuation on replay', async () => {
+  await assertCachedCalls(
+    { 'app.ts': distinctOwners(grouped) },
     [
       'Function:app.ts:accept -> Function:app.ts:isFirst',
       'Function:app.ts:accept -> Method:app.ts:First.ok#0',
@@ -116,8 +147,9 @@ function mixed(v: First | Second) { isFirst(v) || (v.ok() && v.ok()); }`,
       'Function:app.ts:reject -> Method:app.ts:Second.ok#0',
       'Function:app.ts:reject -> Method:app.ts:Second.ok#0',
     ],
-    ({ graph }) => {
-      const sites = [...graph.iterRelationshipsByType('CALLS')].filter((edge) =>
+    (result) => {
+      assertGuardSites(result);
+      const sites = [...result.graph.iterRelationshipsByType('CALLS')].filter((edge) =>
         edge.targetId.endsWith('.ok#0'),
       );
       assert.equal(new Set(sites.map((edge) => edge.id)).size, 8);
@@ -153,17 +185,45 @@ export function consume(v: First | Second) { ${pendingCalls(count, repeat)} }`;
 
 test('repeated tests of the same predicate keep the surviving receiver across replay', async () => {
   await assertCachedCalls(
-    {
-      'app.ts': `${owners}
-export function consume(v: First | Second) {
-  ${'if (isFirst(v)) return;\n'.repeat(96)}
-  v.run();
-}`,
-    },
+    { 'app.ts': distinctOwners(repeated) },
     [
       'Function:app.ts:consume -> Function:app.ts:isFirst',
       'Function:app.ts:consume -> Method:app.ts:Second.run#0',
     ],
+    (result) => assert.equal(assertGuardSites(result).length, 1),
+  );
+});
+
+test('equivalent grouped predicate arms leave no receiver in the negative branch', async () => {
+  await assertCachedCalls(
+    { 'app.ts': grouped },
+    [
+      'Function:app.ts:accept -> Function:app.ts:isFirst',
+      'Function:app.ts:accept -> Method:app.ts:First.ok#0',
+      'Function:app.ts:accept -> Method:app.ts:First.ok#0',
+      'Function:app.ts:inverted -> Function:app.ts:isFirst',
+      'Function:app.ts:inverted -> Method:app.ts:First.ok#0',
+      'Function:app.ts:inverted -> Method:app.ts:First.ok#0',
+      'Function:app.ts:mixed -> Function:app.ts:isFirst',
+      'Function:app.ts:reject -> Function:app.ts:isFirst',
+    ],
+    (result) => {
+      const sites = assertGuardSites(result, [
+        'app.ts:5:55 TS2339',
+        'app.ts:5:67 TS2339',
+        'app.ts:7:53 TS2339',
+        'app.ts:7:63 TS2339',
+      ]);
+      assert.equal(new Set(sites.map(({ start }) => start)).size, 4);
+    },
+  );
+});
+
+test('repeating an exhaustive predicate cannot restore an excluded receiver', async () => {
+  await assertCachedCalls(
+    { 'app.ts': repeated },
+    ['Function:app.ts:consume -> Function:app.ts:isFirst'],
+    (result) => assert.deepEqual(assertGuardSites(result, ['app.ts:102:4 TS2339']), []),
   );
 });
 

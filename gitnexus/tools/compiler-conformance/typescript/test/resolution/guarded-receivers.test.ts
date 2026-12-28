@@ -1,8 +1,14 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
+import { loadParseCache, saveParseCache } from '../../../../../dist/storage/parse-cache.js';
+import { runtimeParseIdentity } from '../../../bundled-worker.mjs';
 import { locatedCalls } from '../../../native/graph.mjs';
-import { comparePublishedCalls } from '../../check.mjs';
+import { compareProject, comparePublishedCalls } from '../../check.mjs';
 import { compilerReport } from '../../compiler-report.mjs';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
+import { writeFixtureRepo } from '../../../support/fixtures.js';
 
 test('uses the nearest written predicate or assertion through callable copies', async () => {
   const tests = [
@@ -491,4 +497,145 @@ function reset(x: Cat | Dog | null, dog: Dog) {
       'Function:app.ts:reset -> Method:pets.ts:Dog.speak#0',
     ],
   );
+});
+
+test('uses predicate subtype declarations and preserves compatible parent arms on replay', async (t) => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'gitnexus-union-guard-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = path.join(root, 'repo');
+  const storage = path.join(root, 'store');
+  writeFixtureRepo(repo, {
+    'owners.ts': `export class Base { readonly base = 0; save() {} }
+export class Child extends Base { readonly child = 0; save() {} }
+export class Grand extends Child { readonly grand = 0; save() {} }
+export class Twin extends Base { static marker = 0; save() {} }
+export class Extra extends Base { item?: number; save() {} }
+export class WithOption extends Base { help?(): void; save() {} }
+export function isOption(v: Choice): v is WithOption { return v instanceof WithOption; }
+export class Other { readonly other = 0; save() {} }
+export class Leaf extends Child { save() {} }
+export class Changed extends Base { save() { return 1; } }
+export function isLeaf(v: Choice): v is Leaf { return v instanceof Leaf; }
+export function isChanged(v: Choice): v is Changed { return v instanceof Changed; }
+export type Choice = Base | Other;
+export function isChild(v: Choice): v is Child { return v instanceof Child; }
+export function isBase(v: unknown): v is Base { return v instanceof Base; }
+export function isOther(v: Choice): v is Other { return v instanceof Other; }
+export function isTwin(v: Choice): v is Twin { return v instanceof Twin; }
+export function isExtra(v: Choice): v is Extra { return v instanceof Extra; }
+export function check(v: Choice): asserts v is Child { if (!(v instanceof Child)) throw 0; }`,
+    'app.ts': `import { Base as Root, Child as Actual, Grand, Other, Choice,
+  isChild as pick, isBase, isOther, isTwin, isExtra, isLeaf, isChanged, isOption, check } from './owners.js';
+class Child { save() {} }
+export function direct(v: Root | Other) { if (pick(v)) v.save(); }
+export function alias(v: Choice) { if (!pick(v)) return; v.save(); }
+export function assertion(v: Other | Root) { check(v); v.save(); }
+export function descendant(v: Grand | Other) { if (pick(v)) v.save(); }
+export function wider(v: Actual | Other) { if (isBase(v)) v.save(); }
+export function excluded(v: Actual | Other) { if (!isBase(v)) v.save(); }
+export function remaining(v: Root | Other) { if (!pick(v) && !isOther(v)) v.save(); }
+export function equivalent(v: Root | Other) { if (isTwin(v)) v.save(); }
+export function negated(v: Root | Other) { if (!isTwin(v)) v.save(); }
+export function optional(v: Root | Other) { if (isExtra(v)) v.save(); }
+export function maybe(v: Choice) { if (isOption(v)) v.save(); }
+export function stillParent(v: Choice) { if (!isOption(v)) v.save(); }
+export function inverse(v: Root | Other) { if (!pick(v)) v.save(); }
+export function exact(v: Grand | Actual | Other) { if (pick(v)) v.save(); }
+export function inherited(v: Root | Other) { if (isLeaf(v)) v.save(); }
+export function override(v: Root | Other) { if (isChanged(v)) v.save(); }
+class First { save() {} }
+class Peer { readonly child = 0; save() {} }
+class Parent { save() {} }
+class Identical extends Parent { save() {} }
+class Derived extends Parent { readonly child = 0; save() {} }
+class Last { readonly child = 0; save() {} }
+function same(v: unknown): v is Identical { return v instanceof Identical; }
+function derived(v: unknown): v is Derived { return v instanceof Derived; }
+export function left(v: First | Parent) { if (same(v)) v.save(); }
+export function right(v: Parent | First) { if (same(v)) v.save(); }
+export function implicit(v: Parent | Peer) { if (derived(v)) v.save(); }
+export function reversed(v: Peer | Parent) { if (derived(v)) v.save(); }
+export function explicit(v: Derived | Peer) { if (derived(v)) v.save(); }
+export function swapped(v: Peer | Derived) { if (derived(v)) v.save(); }
+export function declaredLast(v: Last | Parent) { if (derived(v)) v.save(); }
+export function excludedPeer(v: Peer | Parent) { if (!derived(v)) v.save(); }
+export function excludedLast(v: Last | Parent) { if (!derived(v)) v.save(); }
+class Earlier { score = 0; save() {} }
+class Different { score = 'none'; save() {} }
+class MaybeScore { score?: number; save() {} }
+class Scored extends Parent { score = 1; save() {} }
+class OptionalScore extends Parent { score?: number; save() {} }
+function scored(v: unknown): v is Scored { return v instanceof Scored; }
+function optionalScore(v: unknown): v is OptionalScore { return v instanceof OptionalScore; }
+export function mutable(v: Parent | Earlier) { if (scored(v)) v.save(); }
+export function mutableInverse(v: Parent | Earlier) { if (!scored(v)) v.save(); }
+export function mismatch(v: Parent | Different) { if (scored(v)) v.save(); }
+export function mismatchInverse(v: Scored | Different) { if (!scored(v)) v.save(); }
+export function optionalPeer(v: Parent | MaybeScore) { if (optionalScore(v)) v.save(); }
+export function optionalInverse(v: Parent | MaybeScore) { if (!optionalScore(v)) v.save(); }`,
+  });
+  const identity = await runtimeParseIdentity();
+  const cache = await loadParseCache(storage, identity, storage);
+  const cold = await compareProject(repo, { parseCache: cache, workerPoolSize: 1 });
+  t.assert.equal(cold.pipeline.usedWorkerPool, true);
+  t.assert.equal(cold.counts.CALLS, 63);
+  await saveParseCache(storage, cache);
+  const replay = await loadParseCache(storage, identity, storage);
+  const warm = await compareProject(repo, { parseCache: replay, workerPoolSize: 1 });
+  t.assert.equal(warm.pipeline.usedWorkerPool, false);
+  t.assert.equal(warm.pipeline.parseCacheHitFileCount, 2);
+  t.assert.deepEqual(warm.counts, cold.counts);
+});
+
+test('declines unrelated and conflicting predicates on a union receiver', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Base { readonly base = 0; save() {} }
+class Child extends Base { readonly child = 0; save() {} }
+class Other { readonly other = 0; save() {} }
+class Third { readonly third = 0; save() {} }
+function isChild(v: unknown): v is Child { return v instanceof Child; }
+function isOther(v: unknown): v is Other { return v instanceof Other; }
+function isThird(v: unknown): v is Third { return v instanceof Third; }
+export function unrelated(v: Base | Other) { if (isThird(v)) v.save(); }
+export function conflicting(v: Base | Other) { if (isChild(v) && isOther(v)) v.save(); }`,
+    },
+    [
+      'Function:app.ts:unrelated -> Function:app.ts:isThird',
+      'Function:app.ts:conflicting -> Function:app.ts:isChild',
+      'Function:app.ts:conflicting -> Function:app.ts:isOther',
+    ],
+  );
+});
+
+test('keeps required methods and private fields distinct in both predicate branches', async (t) => {
+  const repo = mkdtempSync(path.join(os.tmpdir(), 'gitnexus-predicate-peers-'));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  writeFixtureRepo(repo, {
+    'app.ts': `class Maybe { check?(): void; save() {} }
+class Checked { check() {} save() {} }
+interface MaybeApi { check?(): void; save(): void }
+interface CheckedApi { check(): void; save(): void }
+class First { readonly #id = 0; save() {} }
+class Second { readonly #id = 0; save() {} }
+class Origin { #id = 0; }
+class Left extends Origin { save() {} }
+class Right extends Origin { save() {} }
+class Shadow extends Origin { #id = 0; save() {} }
+class Other { readonly other = 0; save() {} }
+function checked(v: unknown): v is Checked { return v instanceof Checked; }
+function api(v: unknown): v is CheckedApi { return v instanceof Checked; }
+function maybe(v: unknown): v is Maybe { return v instanceof Maybe; }
+function second(v: unknown): v is Second { return v instanceof Second; }
+function right(v: unknown): v is Right { return v instanceof Right; }
+function shadow(v: unknown): v is Shadow { return v instanceof Shadow; }
+export function required(v: Maybe | Checked | Other) { if (checked(v)) v.save(); else v.save(); }
+export function structural(v: MaybeApi | CheckedApi | Other) { if (api(v)) v.save(); else v.save(); }
+export function optional(v: Checked | Maybe | Other) { if (maybe(v)) v.save(); else v.save(); }
+export function distinct(v: First | Second | Other) { if (second(v)) v.save(); else v.save(); }
+export function shared(v: Left | Right | Other) { if (right(v)) v.save(); else v.save(); }
+export function separate(v: Left | Shadow | Other) { if (shadow(v)) v.save(); else v.save(); }`,
+  });
+  const { counts } = await compareProject(repo);
+  t.assert.equal(counts.CALLS, 18);
 });

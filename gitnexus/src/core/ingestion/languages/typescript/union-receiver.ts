@@ -26,8 +26,14 @@ import {
   namespaceCallableSource,
 } from './callable-aliases.js';
 import { numericLiteralValue } from './identifiers.js';
-import { functionFamily, projectionDeclarations } from './projection-declarations.js';
-import type { declarationScope } from './module-kind.js';
+import { classScope } from './awaited.js';
+import {
+  functionFamily,
+  INTERSECTION_LIMIT,
+  projectionDeclarations,
+} from './projection-declarations.js';
+import { type declarationScope, memberShape } from './module-kind.js';
+import type { TypeProjections } from './type-projections.js';
 import { uniqueDeclaration } from './index-signatures.js';
 import { nonNullableArms } from './interpret.js';
 import { combineGuardTests, type Guard } from './receiver-guards.js';
@@ -56,6 +62,7 @@ type TagOwners = Map<string, SymbolDefinition | null>;
 interface GuardIndex {
   files: Workspace;
   sites: ReadonlyMap<string, readonly ReferenceSite[]>;
+  predicateShapes?: WeakMap<SymbolDefinition, Map<string, string>>;
   byTag?: WeakMap<SymbolDefinition | TypeRef, Map<string, TagOwners | null>>;
 }
 const workspaces = new WeakMap<ScopeResolutionIndexes['scopeTree'], GuardIndex>();
@@ -608,29 +615,178 @@ export function guardedAliasOwner(
   return owner;
 }
 
+interface PredicateContext {
+  indexes: ScopeResolutionIndexes;
+  state: GuardIndex;
+  staticOnly: (member: SymbolDefinition) => boolean;
+}
+
+function predicateMemberType(
+  owner: SymbolDefinition,
+  name: string,
+  member: SymbolDefinition,
+  shape: Extract<TypeProjections[string], { kind: 'shape' }>,
+  files: Workspace,
+) {
+  if (shape.restrictions?.[positionKey(member.declarationRange)]) return member.nodeId;
+  if (member.type === 'Property') {
+    const tag = declaredTag(owner, files, name);
+    if (tag !== undefined) return '=' + tag;
+    // Mutable initializers widen to primitive types. Keep optional fields
+    // distinct from required ones and from exact literal discriminants.
+    const field = memberShape(member, files.get(owner.filePath)?.indexedInvocations);
+    if (typeof field === 'string' && field !== 'object' && field !== 'primitive')
+      return (shape.nonRequired?.includes(name) ? '?' : '#') + field;
+  }
+  const result = member.returnType ?? shape.methodResults?.[':' + name];
+  if (member.parameterCount === 0 && (result === 'void' || result?.startsWith(':')))
+    return shape.nonRequired?.includes(name) ? '?' + result : result;
+  return member.nodeId;
+}
+
+// Private names denote their declaration. A subclass can introduce a
+// second #id while still carrying the one inherited from its parent.
+function predicateMemberKey(name: string, member: SymbolDefinition) {
+  return name.startsWith('#') ? member.nodeId : name;
+}
+
+/** A new instance key can make a subclass strictly narrower, including
+ * an optional member. A static member can never change the instance type. */
+function collectPredicateMembers(
+  owner: SymbolDefinition,
+  members: Map<string, string>,
+  { indexes, state: { files }, staticOnly }: PredicateContext,
+) {
+  if (!owner.declarationRange || owner.typeParameters?.length) return;
+  const shape = files.get(owner.filePath)?.projections?.[positionKey(owner.declarationRange)];
+  const bindings = classScope(indexes, owner.nodeId)?.bindings;
+  if (
+    shape?.kind !== 'shape' ||
+    bindings?.size !== shape.members ||
+    bindings.size > INTERSECTION_LIMIT
+  )
+    return;
+  for (const [name, entries] of bindings) {
+    if (name === 'constructor' || members.has(name)) continue;
+    const member = soleBindingDefinition(entries);
+    if (!member?.declarationRange) return;
+    if (
+      owner.type === 'Class' &&
+      shape.nonRequired?.includes(name) &&
+      (member.type === 'Method'
+        ? staticOnly(member)
+        : !shape.optionalFields?.[positionKey(member.declarationRange)])
+    )
+      continue;
+    members.set(
+      predicateMemberKey(name, member),
+      predicateMemberType(owner, name, member, shape, files),
+    );
+  }
+  for (const key in shape.parameterProperties) {
+    members.set(key.slice(1), owner.nodeId);
+    if (members.size > INTERSECTION_LIMIT) return;
+  }
+  return members.size <= INTERSECTION_LIMIT;
+}
+
+function predicateShape(owner: SymbolDefinition, context: PredicateContext) {
+  const { indexes, state } = context;
+  const cached = state.predicateShapes?.get(owner);
+  if (cached) return cached;
+  const path = indexes.methodDispatch.mroFor(owner.nodeId);
+  if (path.length >= INTERSECTION_LIMIT) return;
+  const members = new Map<string, string>();
+  if (!collectPredicateMembers(owner, members, context)) return;
+  for (const id of path) {
+    const base = indexes.defs.get(id);
+    if (!base || !collectPredicateMembers(base, members, context)) return;
+  }
+  state.predicateShapes ??= new WeakMap();
+  state.predicateShapes.set(owner, members);
+  return members;
+}
+
+/** True excludes this peer, false admits it. Missing evidence stays unknown. */
+function stricterPredicateMember(name: string, member: string, peer: string | undefined) {
+  if (peer === member) return false;
+  if (!peer) return Object.hasOwn(Object.prototype, name) ? undefined : true;
+  // A required method satisfies the corresponding optional signature.
+  if (member[0] === '?' && member.slice(1) === peer) return false;
+  if (peer[0] === '?' && peer.slice(1) === member) return true;
+  if (peer === 'void' && member.startsWith(':')) return true;
+  const kind = member[0];
+  if ((kind === '=' || kind === '#') && peer[0] === kind) return true;
+}
+
+/** A candidate may already match the tested shape without naming its class.
+ * Distinguish conflicting discriminants from incomplete member evidence. */
+function stricterPredicate(
+  target: SymbolDefinition,
+  owner: SymbolDefinition,
+  context: PredicateContext,
+) {
+  const child = predicateShape(target, context);
+  const base = predicateShape(owner, context);
+  if (!child || !base) return;
+  let strict: boolean | undefined = false;
+  for (const [name, member] of child) {
+    const narrower = stricterPredicateMember(name, member, base.get(name));
+    if (narrower) return true;
+    if (narrower === undefined) strict = undefined;
+  }
+  return strict;
+}
+
+function predicateMembers(
+  candidates: SymbolDefinition[],
+  target: SymbolDefinition,
+  negate: boolean,
+  context: PredicateContext,
+) {
+  const remaining: SymbolDefinition[] = [];
+  const { methodDispatch } = context.indexes;
+  const ancestry = methodDispatch.mroFor(target.nodeId);
+  for (const owner of candidates) {
+    const strict =
+      owner.nodeId !== target.nodeId &&
+      !methodDispatch.mroFor(owner.nodeId).includes(target.nodeId) &&
+      stricterPredicate(target, owner, context);
+    if (strict === undefined) return [];
+    if (strict === negate) remaining.push(owner);
+    else if (!negate && ancestry.includes(owner.nodeId)) remaining.push(target);
+  }
+  return remaining;
+}
+
 function narrowGuardedMembers(
   names: readonly string[],
   guards: readonly Guard[] | null,
-  workspace: Workspace,
+  state: GuardIndex,
   context: Parameters<typeof uniqueDeclaration>[1],
+  staticOnly: PredicateContext['staticOnly'],
 ) {
   const { indexes } = context;
+  const workspace = state.files;
   if (guards === null) return null;
   if (!names.every(simpleUnionArm)) return;
-  let candidates = names.map((name) => uniqueDeclaration(name, context));
-  if (
-    names.some((name) => bindsTypeParameter(context.scope, name, indexes)) ||
-    candidates.some((owner) => !owner || !isShapeLike(owner.type))
-  )
-    return null;
+  let candidates: SymbolDefinition[] = [];
+  for (const name of names) {
+    const owner = uniqueDeclaration(name, context);
+    if (!owner || !isShapeLike(owner.type) || bindsTypeParameter(context.scope, name, indexes))
+      return null;
+    candidates.push(owner);
+  }
   let narrowed = false;
+  let predicate = false;
   let unknownTag = false;
   function applyGuard({ test, negate }: Guard) {
     if (test.kind === 'predicate') {
       const target = predicateTarget(test, workspace, indexes)?.owner;
       // An ordinary boolean function contributes no type fact.
       if (!target) return;
-      candidates = candidates.filter((owner) => (owner?.nodeId === target.nodeId) !== negate);
+      candidates = predicateMembers(candidates, target, negate, { indexes, state, staticOnly });
+      predicate = true;
     } else if (test.kind === 'tag') {
       const tags = candidates.map((owner) => declaredTag(owner, workspace, test.key));
       // Abstract equality agrees with strict equality within one primitive type.
@@ -649,9 +805,9 @@ function narrowGuardedMembers(
   for (const guard of guards) applyGuard(guard);
   if (!narrowed) return unknownTag ? null : undefined;
   const [selected] = candidates;
-  return selected && candidates.every((owner) => owner?.nodeId === selected.nodeId)
-    ? selected
-    : null;
+  if (!selected) return null;
+  if (candidates.every((owner) => owner.nodeId === selected.nodeId)) return selected;
+  return predicate ? candidates : null;
 }
 
 /** A predicate is resolved in its own scope. The argument may use a different alias. */
@@ -660,6 +816,7 @@ export function guardedOwner(
   indexes: ScopeResolutionIndexes,
   receiver: TypeRef,
   spelling: string,
+  staticOnly: PredicateContext['staticOnly'],
 ) {
   const state = workspaces.get(indexes.scopeTree);
   if (!state) return;
@@ -676,12 +833,12 @@ export function guardedOwner(
       : undefined;
   if (spelling.includes('|')) {
     if (tag) return strictTagOwner(state, receiver, spelling, context, tag);
-    return narrowGuardedMembers(nonNullableArms(spelling), guards, workspace, context);
+    return narrowGuardedMembers(nonNullableArms(spelling), guards, state, context, staticOnly);
   }
   const declared = guardAliasUnion(spelling, context, workspace);
   if (!declared) return;
   if (tag) return strictTagOwner(state, declared.alias, declared.union, declared.context, tag);
-  return narrowGuardedMembers(declared.union, guards, workspace, declared.context);
+  return narrowGuardedMembers(declared.union, guards, state, declared.context, staticOnly);
 }
 
 export function guardAliasUnion(

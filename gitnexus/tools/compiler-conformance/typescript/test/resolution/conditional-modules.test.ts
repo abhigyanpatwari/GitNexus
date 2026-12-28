@@ -1709,6 +1709,208 @@ export function render() { return typed() + plain(); }
   },
 );
 
+it.each([node, { module: 'Node16', moduleResolution: 'Node16' }, bundler])(
+  'resolves workspace subpaths without exports by the $module import site',
+  async (mode) => {
+    const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-package-subpaths-'));
+    try {
+      const source = `import { draw as file } from 'pkg/feature';
+import { draw as path } from 'pkg/folder';
+export function render() { return file() + path(); }`;
+      writeFixtureRepo(root, {
+        'tsconfig.json': JSON.stringify({ compilerOptions: { ...options, ...mode } }),
+        'package.json': JSON.stringify({ type: 'module', workspaces: ['packages/*'] }),
+        'entry.mts': source,
+        'entry.cts': source,
+        'formats.cts':
+          "import { draw } from 'pkg/modern'; export function render() { return draw(); }",
+        'explicit.ts': `import { draw as file } from 'pkg/feature.js';
+import { draw as path } from 'pkg/folder/index.js';
+import { draw as mapped } from 'mapped/feature';
+export function render() { return file() + path() + mapped(); }`,
+        'packages/pkg/package.json': JSON.stringify({ name: 'pkg' }),
+        'packages/pkg/feature.ts': draw,
+        'packages/pkg/folder/index.ts': draw,
+        'packages/pkg/modern.mts': draw,
+        'packages/mapped/package.json': JSON.stringify({
+          name: 'mapped',
+          exports: { './feature': './selected.js' },
+        }),
+        'packages/mapped/selected.ts': draw,
+        'packages/mapped/feature.ts': draw,
+      });
+      const exact = mode.moduleResolution !== 'Bundler';
+      const diagnostics = ['formats.cts:1:21 TS2307'];
+      if (exact) diagnostics.push('entry.mts:1:29 TS2307', 'entry.mts:2:29 TS2307');
+      const { counts } = await compareProject(root, {}, diagnostics);
+      assert.equal(counts.IMPORTS, exact ? 5 : 7);
+      assert.equal(counts.CALLS, exact ? 5 : 7);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it.each([node, bundler])(
+  'uses nested manifests for $module package subpaths after direct files and paths',
+  async (mode) => {
+    const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-nested-package-'));
+    try {
+      const source = `import { draw as name } from 'pkg/theme';
+import { draw as twin } from 'pkg/sibling';
+import { draw as main } from 'pkg/tool';
+import { draw as path } from 'pkg/path';
+import { draw as move } from 'pkg/tool/../paint.js';
+import { draw as flat } from 'pkg/./direct.js';
+import { draw as miss } from 'pkg/empty';
+import { draw as exit } from 'pkg/../escape.js';
+import { draw as back } from 'pkg/../pkg/back.js';
+import { draw as loop } from 'pkg/loop';
+import { draw as away } from 'pkg/outside';
+import { draw as root } from 'pkg/absolute';
+import { draw as self } from 'pkg/self';
+import { draw as deep } from 'pkg/deep';
+import { draw as none } from 'pkg/none';
+export function render() { return name() + twin() + main() + path() + move() + flat() + miss() + exit() + back() + loop() + away() + root() + self() + deep() + none(); }`;
+      writeFixtureRepo(root, {
+        'tsconfig.json': JSON.stringify({
+          compilerOptions: { ...options, ...mode, paths: { 'pkg/path': ['./alias.ts'] } },
+        }),
+        'package.json': JSON.stringify({ type: 'module', workspaces: ['packages/*'] }),
+        'entry.mts': source,
+        'entry.cts': source,
+        'alias.ts': draw,
+        'packages/escape.ts': draw,
+        'packages/pkg/package.json': JSON.stringify({ name: 'pkg' }),
+        'packages/pkg/theme/package.json': JSON.stringify({
+          typings: './selected.ts',
+          types: './decoy.ts',
+          main: './runtime.js',
+        }),
+        'packages/pkg/theme/selected.ts': draw,
+        'packages/pkg/theme/decoy.ts': draw,
+        'packages/pkg/theme/runtime.ts': draw,
+        'packages/pkg/theme/index.ts': draw,
+        'packages/pkg/sibling.ts': draw,
+        'packages/pkg/sibling/package.json': JSON.stringify({ types: './selected.ts' }),
+        'packages/pkg/sibling/selected.ts': draw,
+        'packages/pkg/tool/package.json': JSON.stringify({ main: './selected.js' }),
+        'packages/pkg/tool/selected.ts': draw,
+        'packages/pkg/tool/index.ts': draw,
+        'packages/pkg/path/package.json': JSON.stringify({ types: './decoy.ts' }),
+        'packages/pkg/path/decoy.ts': draw,
+        'packages/pkg/paint.ts': draw,
+        'packages/pkg/back.ts': draw,
+        'packages/pkg/loop/package.json': JSON.stringify({ types: './' }),
+        'packages/pkg/loop/index.ts': draw,
+        'packages/pkg/loop.ts': draw,
+        'packages/pkg/self/package.json': JSON.stringify({ main: './' }),
+        'packages/pkg/self/index.ts': draw,
+        'packages/pkg/self.ts': draw,
+        'packages/pkg/deep/package.json': JSON.stringify({ main: './' }),
+        'packages/pkg/deep/index/index.ts': draw,
+        'packages/pkg/none/package.json': JSON.stringify({ types: './absent.ts' }),
+        'packages/pkg/none/index/index.ts': draw,
+        'packages/pkg/outside/package.json': JSON.stringify({
+          types: '../../escape.ts',
+          main: './runtime.js',
+        }),
+        'packages/pkg/outside/runtime.ts': draw,
+        'packages/pkg/outside/index.ts': draw,
+        'packages/pkg/absolute/package.json': JSON.stringify({
+          types: '/gitnexus-absent.ts',
+          main: './runtime.js',
+        }),
+        'packages/pkg/absolute/runtime.ts': draw,
+        'packages/pkg/absolute/index.ts': draw,
+        'packages/pkg/direct.ts': draw,
+        'packages/pkg/empty/package.json': JSON.stringify({ main: './absent.js' }),
+        'packages/pkg/empty/index.ts': draw,
+      });
+      const exact = mode.moduleResolution === 'NodeNext';
+      const diagnostics = ['entry.cts', 'entry.mts'].flatMap((file) =>
+        [8, 14, 15].map((line) => file + ':' + line + ':29 TS2307'),
+      );
+      if (exact)
+        diagnostics.push(
+          'entry.mts:7:29 TS2307',
+          'entry.mts:11:29 TS2307',
+          'entry.mts:12:29 TS2307',
+        );
+      const { counts } = await compareProject(root, {}, diagnostics);
+      assert.equal(counts.IMPORTS, exact ? 21 : 24);
+      assert.equal(counts.CALLS, exact ? 21 : 24);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it('rechecks nested types beyond the package scan without changing native loaders', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-deep-types-'));
+  try {
+    const subpath = 'pkg/' + 'd/'.repeat(24) + 'theme';
+    const folder = 'packages/' + subpath;
+    const manifest = (entry: string) =>
+      JSON.stringify({ types: './' + entry, main: './runtime.js' });
+    const files = {
+      'tsconfig.json': JSON.stringify({
+        compilerOptions: { ...options, ...bundler, resolvePackageJsonExports: false },
+      }),
+      'package.json': JSON.stringify({ workspaces: ['packages/*'] }),
+      'entry.ts': `import { draw } from '${subpath}'; export function paint() { return draw(); }`,
+      'packages/pkg/package.json': JSON.stringify({ name: 'pkg' }),
+      [folder + '/package.json']: manifest('first.ts'),
+      [folder + '/first.ts']: draw,
+      [folder + '/second.ts']: draw,
+      [folder + '/index.ts']: draw,
+      [folder + '/runtime.js']: 'exports.draw = () => 0;',
+    };
+    const fixture = await createFileResultsFixture(root, files, bundledParseWorker);
+    const allFilePaths = new Set(Object.keys(files));
+    const settings = async () =>
+      Array.from(
+        (
+          await readJsResolutionInputs(fixture.repo, undefined, {
+            files: Object.keys(files),
+            providers: [],
+          })
+        ).settings,
+      );
+    const before = await settings();
+    const check = async (cache: 'cold' | 'reuse', entry: string) => {
+      const ctx = {
+        allFilePaths,
+        tsconfigs: null,
+        workspacePackages: await loadNodeWorkspacePackages(fixture.repo, { fresh: true }),
+      };
+      assert.equal(resolveTsModule(subpath, { ...ctx, fromFile: 'app.mjs' }), null);
+      assert.equal(
+        resolveTsModule(subpath, { ...ctx, fromFile: 'app.cjs', loader: 'require' }),
+        folder + '/runtime.js',
+      );
+      assert.equal(
+        resolveTsModule(subpath, { ...ctx, fromFile: 'entry.ts' }),
+        folder + '/' + entry,
+      );
+      const { pipeline } = await compareProject(fixture.repo);
+      const replay = await fixture.run(cache);
+      for (const kind of ['IMPORTS', 'CALLS'] as const)
+        assert.deepEqual(edgeIds(replay.graph, kind), edgeIds(pipeline.graph, kind));
+      assert.deepEqual(edgeIds(replay.graph, 'CALLS'), [
+        ['Function:entry.ts:paint', 'Function:' + folder + '/' + entry + ':draw'],
+      ]);
+      if (cache === 'reuse') assert.equal(replay.reparsedFileCount, 0);
+    };
+    await check('cold', 'first.ts');
+    await writeFile(path.join(fixture.repo, folder, 'package.json'), manifest('second.ts'));
+    assert.notDeepEqual(await settings(), before);
+    await check('reuse', 'second.ts');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 it('uses legacy dependency entries without package maps for Node10', async () => {
   // TS7 removed Node10. Keep its historical resolution separate from TS5108 recovery.
   const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-node10-'));
@@ -1905,6 +2107,109 @@ export function refused() { return hidden(); }`,
       edgeIds(pipeline.graph, 'CALLS'),
       targets.map((stem) => ['Function:entry.ts:render', 'Function:' + stem + '.d.ts:draw']),
     );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it.each([node, bundler])(
+  'keeps $moduleResolution package directory declarations beside implementation siblings',
+  async (mode) => {
+    const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-directory-declarations-'));
+    try {
+      const suffix = mode.moduleResolution === 'Bundler' ? '.native' : '';
+      const theme = 'packages/pkg/theme';
+      const tool = 'packages/pkg/tool';
+      const files: Record<string, string> = {
+        'tsconfig.json': JSON.stringify({
+          compilerOptions: { ...options, ...mode, moduleSuffixes: [suffix] },
+        }),
+        'package.json': JSON.stringify({ type: 'module', workspaces: ['packages/*'] }),
+        'packages/pkg/package.json': JSON.stringify({ name: 'pkg' }),
+        [theme + '/package.json']: JSON.stringify({ types: './api.d.ts', main: './other.d.ts' }),
+        [tool + '/package.json']: JSON.stringify({ main: './api.d.mts' }),
+        'loose/package.json': JSON.stringify({ types: './api.d.ts' }),
+        'packages/closed/package.json': JSON.stringify({ name: 'closed', exports: './root.js' }),
+        'packages/closed/sub/package.json': JSON.stringify({ types: './api.d.ts' }),
+        'entry.ts': `import { draw } from 'pkg/theme';
+import { draw as paint } from 'pkg/tool';
+export function render() { return draw() + paint(); }`,
+        [theme + '/index' + suffix + '.ts']: draw,
+        [tool + '/index' + suffix + '.ts']: draw,
+      };
+      const targets = [theme + '/api' + suffix + '.d.ts', tool + '/api' + suffix + '.d.mts'];
+      for (const file of [
+        ...targets,
+        theme + '/api.d.ts',
+        theme + '/other' + suffix + '.d.ts',
+        theme + '/neighbor' + suffix + '.d.ts',
+        'loose/api' + suffix + '.d.ts',
+        'packages/closed/sub/api' + suffix + '.d.ts',
+      ]) {
+        files[file] = 'export declare function draw(): number;';
+        files[file.replace('.d.', '.')] = draw;
+      }
+      writeFixtureRepo(root, files);
+      const { pipeline } = await compareProject(root, { workerPoolSize: 1 });
+      assert.deepEqual(
+        edgeIds(pipeline.graph, 'IMPORTS'),
+        targets.map((file) => ['File:entry.ts', 'File:' + file]),
+      );
+      assert.deepEqual(
+        edgeIds(pipeline.graph, 'CALLS'),
+        targets.map((file) => ['Function:entry.ts:render', 'Function:' + file + ':draw']),
+      );
+      const walked = await walkRepositoryPaths(root);
+      assert.deepEqual(
+        walked
+          .map((file) => file.path)
+          .filter((file) => file.includes('.d.'))
+          .sort(),
+        targets,
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it('respects the loader when scanning directory declaration siblings behind exports', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-directory-visibility-'));
+  try {
+    const target = 'packages/pkg/tool/api.d.ts';
+    writeFixtureRepo(root, {
+      'package.json': JSON.stringify({ type: 'module', workspaces: ['packages/*'] }),
+      'packages/pkg/package.json': JSON.stringify({ name: 'pkg', exports: './root.js' }),
+      'packages/pkg/tool/package.json': JSON.stringify({ types: './api.d.ts' }),
+      [target]: 'export declare function draw(): number;',
+      'packages/pkg/tool/api.ts': draw,
+      'entry.ts':
+        "import { draw } from 'pkg/tool'; function base(){return 1;} export function render(){ return base() + draw(); }",
+    });
+    for (const mode of [bundler, node, { module: 'Node16', moduleResolution: 'Node16' }]) {
+      const compilerOptions = { ...options, ...mode, resolvePackageJsonExports: false };
+      await writeFile(path.join(root, 'tsconfig.json'), JSON.stringify({ compilerOptions }));
+      const visible = mode === bundler;
+      const { pipeline } = await compareProject(
+        root,
+        { workerPoolSize: 1 },
+        visible ? [] : ['entry.ts:1:21 TS2307'],
+      );
+      assert.deepEqual(
+        edgeIds(pipeline.graph, 'IMPORTS'),
+        visible ? [['File:entry.ts', 'File:' + target]] : [],
+      );
+      assert.deepEqual(edgeIds(pipeline.graph, 'CALLS'), [
+        ['Function:entry.ts:render', 'Function:entry.ts:base'],
+        ...(visible ? [['Function:entry.ts:render', 'Function:' + target + ':draw']] : []),
+      ]);
+      const walked = await walkRepositoryPaths(root);
+      assert.equal(
+        walked.some((file) => file.path === target),
+        visible,
+        mode.moduleResolution,
+      );
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }

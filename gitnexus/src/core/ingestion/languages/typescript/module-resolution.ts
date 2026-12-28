@@ -71,17 +71,28 @@ export interface TsModuleResolutionContext {
 
 const nodeModule = /^node(?:16|18|20|next)$/;
 
+function packageMode(config: TsconfigScope | null) {
+  const mode = config?.moduleResolution;
+  if (mode === 'node10' || mode === 'node') return 'legacy';
+  return nodeModule.test(mode ?? config?.module ?? '') ? 'node' : 'project';
+}
+
+/** Apply the same package visibility during scanning and module lookup. */
+export function usesPackageExports(config: TsconfigScope | null, mode = packageMode(config)) {
+  return mode === 'node' || (mode !== 'legacy' && config?.resolvePackageJsonExports !== false);
+}
+
 function packageConditions(
   ctx: TsModuleResolutionContext,
   config: TsconfigScope | null,
   typescript: boolean,
   nativeScript = false,
 ): PackageConditions {
-  const node = !typescript || nodeModule.test(config?.moduleResolution ?? config?.module ?? '');
+  const mode = typescript ? packageMode(config) : 'node';
+  const node = mode === 'node';
   // TS7 defaults CommonJS to Bundler. Only an explicit legacy compiler lookup
   // disables self-references. Native scripts still use their own package scope.
-  const node10 =
-    typescript && (config?.moduleResolution === 'node10' || config?.moduleResolution === 'node');
+  const node10 = mode === 'legacy';
   return {
     loader: ctx.loader ?? staticLoader(ctx, config, typescript, node),
     typescript,
@@ -93,7 +104,7 @@ function packageConditions(
     // Node16/Next use the loader's package maps even for explicit false.
     // Bundler can disable either lookup. Node10 has neither, including self-name lookup.
     resolvePackageJsonImports: node || (!node10 && config?.resolvePackageJsonImports !== false),
-    resolvePackageJsonExports: node || (!node10 && config?.resolvePackageJsonExports !== false),
+    resolvePackageJsonExports: usesPackageExports(config, mode),
     selfReferenceFrom: node10 ? undefined : ctx.fromFile,
   };
 }
@@ -342,7 +353,13 @@ function resolveWithOptions(
 
   if (!ctx.workspacePackages) return null;
   if (internal) return resolveSubpathImport(specifier, ctx, conditions, project, redirects);
-  return resolveNodeWorkspaceImport(specifier, ctx.workspacePackages, ctx.allFilePaths, conditions);
+  return resolveNodeWorkspaceImport(
+    specifier,
+    ctx.workspacePackages,
+    ctx.allFilePaths,
+    conditions,
+    files,
+  );
 }
 
 /** Direct require() looks up a literal path. Native import uses a file URL. */

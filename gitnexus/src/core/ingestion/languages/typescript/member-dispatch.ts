@@ -72,6 +72,12 @@ function unionMember(
   }
 }
 
+function unionArmNames(spelling: string) {
+  if (!spelling.includes('|')) return;
+  const names = nonNullableArms(spelling);
+  if (names.length >= 2 && names.every(simpleUnionArm)) return names;
+}
+
 /** The checker takes the first compatible signature from its ordered union of
  * member types. For equally named methods in one file, declaration position
  * determines that order, including methods inherited from a base class. */
@@ -84,12 +90,12 @@ export function representativeUnionOwner(
 ): SymbolDefinition | null | undefined {
   const spelling = receiver.declaredSpelling ?? receiver.rawName;
   if (site.kind !== 'call') return undefined;
-  const narrowed = guardedOwner(site, indexes, receiver, spelling);
-  if (narrowed !== undefined) return narrowed;
-  if (!spelling.includes('|')) return undefined;
-  const names = nonNullableArms(spelling);
-  // The decoration lookup covers a single remaining receiver.
-  if (names.length < 2 || !names.every(simpleUnionArm)) return undefined;
+  const narrowed = guardedOwner(site, indexes, receiver, spelling, staticOnly);
+  if (narrowed !== undefined && !Array.isArray(narrowed)) return narrowed;
+  // A predicate can retain several structural peers. Use the same signature
+  // order as an unguarded union without looking up their names at the use.
+  const names = Array.isArray(narrowed) ? narrowed : unionArmNames(spelling);
+  if (!names) return;
   let first: { owner: SymbolDefinition; method: SymbolDefinition } | undefined;
   const selected: SymbolDefinition[] = [];
   let hasOverloads = false;
@@ -113,7 +119,7 @@ export function representativeUnionOwner(
     return true;
   }
   for (const name of names) {
-    const owner = lookup(name);
+    const owner = typeof name === 'string' ? lookup(name) : name;
     if (!owner) return undefined;
     if (!acceptMember(owner)) return null;
   }

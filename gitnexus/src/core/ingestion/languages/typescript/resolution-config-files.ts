@@ -59,6 +59,7 @@ interface JsResolutionInputs {
 function* jsSettings({ tsconfigs, nodeWorkspacePackages }: JsResolutionInputs) {
   if (tsconfigs) yield tsconfigResolutionSettings(tsconfigs);
   yield* keyedSettings('directory-main', nodeWorkspacePackages?.directoryMains);
+  yield* keyedSettings('directory-typings', nodeWorkspacePackages?.directoryTypings);
   for (const [name, pkg] of nodeWorkspacePackages?.byName ?? []) {
     yield [name, pkg.dir, pkg.declaresExports, pkg.entries, [...pkg.subpathExports]];
     if (pkg.nodeMain) yield ['main', name, pkg.nodeMain];

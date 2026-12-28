@@ -55,6 +55,66 @@ describe('exclusive wildcard order independence', () => {
     });
 
   it.each([
+    ['a', 'b', 'opaque'],
+    ['a', 'opaque', 'b'],
+    ['b', 'a', 'opaque'],
+    ['b', 'opaque', 'a'],
+    ['opaque', 'a', 'b'],
+    ['opaque', 'b', 'a'],
+  ])('retains the proven conflict through %s, %s and %s', (first, second, third) => {
+    const sources = ['a', 'b'].map((name) =>
+      mkFile(name, { localDefs: [def(name + ':x', name, 'Function', 'x', true)] }),
+    );
+    const barrels = [
+      mkFile('opaque', {
+        parsedImports: [
+          {
+            kind: 'reexport',
+            targetRaw: 'expression',
+            importedName: 'default',
+            localName: 'x',
+            exportsOnly: true,
+          },
+        ],
+      }),
+      stars('barrel', first, second, third),
+      stars('downstream', 'barrel', 'back'),
+      stars('back', 'downstream'),
+      stars('partial', 'a', 'opaque'),
+      stars('duplicate', 'a', 'partial'),
+      stars('joined', 'partial', 'b'),
+      stars('delayed', 'a', 'b', 'late'),
+      // Let a copy reach its reader before the opaque path arrives.
+      // Its provisional binding must not count as an independent witness.
+      stars('only', 'a', 'late'),
+      copied('copy', 'only'),
+      stars('afterCopy', 'copy'),
+      stars('late', 'step1'),
+      stars('step1', 'step2'),
+      stars('step2', 'opaque'),
+    ];
+    const result = finalizeScopeModel([...sources, mkFile('expression'), ...barrels], {
+      hooks: {
+        resolveImportTarget: (name) => name,
+        namedImportsBindTopLevelOnly: true,
+        wildcardCollisionIsAmbiguous: true,
+        wildcardReexportExcludedNames: new Set(['default']),
+      },
+    });
+    for (const { filePath } of barrels) {
+      expect(result.moduleExports?.get(filePath, 'x')).toBeUndefined();
+      expect(result.moduleExports?.values(filePath).has('x')).toBe(false);
+    }
+    expect(result.stats.ambiguousWildcardExports).toEqual(
+      ['back', 'barrel', 'delayed', 'downstream', 'joined'].map((filePath) => ({
+        filePath,
+        name: 'x',
+        candidateDefIds: ['a:x', 'b:x'],
+      })),
+    );
+  });
+
+  it.each([
     ['b-source', 'b', ['b:x']],
     ['b-source', 'c', ['b:x', 'c:x']],
     ['weak', 'b', ['b:x']],

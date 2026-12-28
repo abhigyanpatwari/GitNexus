@@ -15,9 +15,9 @@ interface AmbiguousExport {
   readonly typeOnly?: true;
 }
 
-/** A reserved name whose value has no declaration to publish. */
+/** An opaque export can hide one known binding without proving a collision. */
 interface UnresolvedExport {
-  readonly candidates: readonly [];
+  readonly candidates: readonly [] | readonly [PublishedExport];
   readonly typeOnly?: true;
 }
 
@@ -149,15 +149,18 @@ function compareWitnesses(a: PublishedExport, b: PublishedExport): number {
   );
 }
 
+function hasOpaqueExport(state: ExportState) {
+  return 'candidates' in state && state.candidates.length < 2;
+}
+
 /** Keep two binding identities until their declarations have converged. */
 function mergeAmbiguity(
   previous: ExportState,
   next: ExportState,
   conflictedCopies?: ReadonlySet<string>,
 ): ExportState {
-  // Neither side can prove that an unrepresented value is the same binding.
-  if ('candidates' in previous && previous.candidates.length === 0) return previous;
-  if ('candidates' in next && next.candidates.length === 0) return next;
+  // Queued updates can deliver the same final state more than once.
+  if (previous === next && !conflictedCopies) return previous;
   const witnesses = new Map<string, PublishedExport>();
   for (const value of [...witnessesOf(previous), ...witnessesOf(next)]) {
     const key = identity(value);
@@ -170,7 +173,12 @@ function mergeAmbiguity(
   const current =
     conflictedCopies &&
     ranked.filter((value) => !value.bindingKey || !conflictedCopies.has(value.bindingKey));
-  const candidates = current && current.length >= 2 ? current : ranked;
+  // An opaque source may retract the copy's sole witness. The provisional
+  // binding and that witness cannot prove a second, independent export.
+  const candidates =
+    current && (current.length >= 2 || hasOpaqueExport(previous) || hasOpaqueExport(next))
+      ? current
+      : ranked;
   const [first, fallback] = candidates;
   const second = candidates.find((value) => value.def.nodeId !== first.def.nodeId) ?? fallback;
   if (
@@ -179,10 +187,8 @@ function mergeAmbiguity(
     previous.candidates[1] === second
   )
     return previous;
-  return {
-    candidates: [first, second],
-    typeOnly: previous.typeOnly,
-  };
+  if (!second) return { candidates: first ? [first] : [], typeOnly: previous.typeOnly };
+  return { candidates: [first, second], typeOnly: previous.typeOnly };
 }
 
 /**
@@ -381,7 +387,11 @@ function collectAmbiguities(
   const ambiguities: ExclusiveModuleExports['ambiguities'][number][] = [];
   for (const [filePath, names] of states) {
     for (const [name, state] of names) {
-      if ('candidates' in state && state.candidates.length && !explicit.get(filePath)?.has(name)) {
+      if (
+        'candidates' in state &&
+        state.candidates.length === 2 &&
+        !explicit.get(filePath)?.has(name)
+      ) {
         ambiguities.push({
           filePath,
           name,
