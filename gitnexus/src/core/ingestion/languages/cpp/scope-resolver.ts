@@ -46,6 +46,7 @@ import {
   findCallableBindingsAndAdlBlocker,
   populateCppIncludedOverloads,
 } from './callable-bindings.js';
+import { resolveCppArgumentCalls } from './argument-calls.js';
 import { applyCppCaptureSideChannel } from './capture-side-channel.js';
 import {
   clearCppInlineNamespaces,
@@ -253,7 +254,8 @@ export const cppScopeResolver: ScopeResolver = {
   },
 
   refineImportedReferences: refineCppImportedCallbacks,
-  resolveDependentReferences: resolveCppAliasReceivers,
+  resolveDependentReferences: (files, scopes, workspace) =>
+    resolveCppArgumentCalls(files, scopes, workspace, resolveCppAliasReceivers(files, scopes)),
 
   populateWorkspaceReferences: (parsedFiles, context) => {
     // All owners are known. Refine relative base names before the shared

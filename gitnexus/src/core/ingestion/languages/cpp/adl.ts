@@ -116,6 +116,8 @@ export interface CppAdlArgInfo {
 
 const argInfoBySite = new Map<string, readonly CppAdlArgInfo[]>();
 const noAdlSites = new Set<string>();
+/** By the start and the name of a call: `f(x) << y` starts where `f(x)` does. */
+const resultTypesByCall = new Map<string, CppAdlArgInfo[]>();
 const classToNamespaceQualifiedName = new Map<string, string>();
 type HeaderCallbacks = readonly [string, ParameterTypeClass][];
 const headerCallbacks = new Map<string, HeaderCallbacks>();
@@ -533,6 +535,36 @@ export function markCppAdlSiteArgs(
   argInfoBySite.set(key, args);
 }
 
+type AdlCall = Parameters<typeof pickCppAdlCandidates>[0];
+
+const callKey = (filePath: string, { name, atRange }: AdlCall) =>
+  siteKey(filePath, atRange.startLine, atRange.startCol) + ':' + name;
+
+/** Add the type returned by an argument that is itself a call, known only once
+ * its callee is linked. Its template arguments count as they do for a variable. */
+export function addCppAdlResultType(filePath: string, call: AdlCall, type: string): void {
+  const names = extractCppTypeNameTokens(type).filter(
+    ({ namespaceName }) => !isIgnoredCppAdlNamespace(namespaceName),
+  );
+  if (!names.length) return;
+  const key = callKey(filePath, call);
+  const known = resultTypesByCall.get(key) ?? [];
+  resultTypesByCall.set(key, [
+    ...known,
+    {
+      simpleClassName: '',
+      templateSimpleClassName: '',
+      templateNamespace: '',
+      templateArgClassNames: names.map(({ simpleName }) => simpleName),
+      templateArgNamespaces: names.map(({ namespaceName }) => namespaceName),
+    },
+  ]);
+}
+
+export function clearCppAdlResultTypes(filePath: string, call: AdlCall): void {
+  resultTypesByCall.delete(callKey(filePath, call));
+}
+
 /** Mark a call site as ADL-suppressed (function child wrapped in
  *  `parenthesized_expression`, e.g. `(f)(s)`). */
 export function markCppAdlSiteNoAdl(filePath: string, line: number, col: number): void {
@@ -626,6 +658,7 @@ export function clearCppAdlState(): void {
   headerCallbacks.clear();
   argInfoBySite.clear();
   noAdlSites.clear();
+  resultTypesByCall.clear();
   // Lockstep: the per-file site-key indexes mirror argInfoBySite/noAdlSites and
   // MUST be cleared together — a stale index would resurrect a prior pass's
   // (or prior file's, after a re-key) keys into the next snapshot.
@@ -702,8 +735,11 @@ export function pickCppAdlCandidates(
 ): readonly SymbolDefinition[] | undefined {
   const key = siteKey(callerParsed.filePath, site.atRange.startLine, site.atRange.startCol);
   if (noAdlSites.has(key)) return undefined;
-  const args = argInfoBySite.get(key);
-  if (args === undefined || args.length === 0) return undefined;
+  const args = [
+    ...(argInfoBySite.get(key) ?? []),
+    ...(resultTypesByCall.get(callKey(callerParsed.filePath, site)) ?? []),
+  ];
+  if (args.length === 0) return undefined;
 
   // Build the workspace-wide ADL candidate index once; reuse for every site.
   const idx = ensureAdlIndex(scopes, parsedFiles);

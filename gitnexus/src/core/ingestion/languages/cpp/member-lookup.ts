@@ -1439,6 +1439,11 @@ function introducedLookup(
   return { using, lookup };
 }
 
+/** Whether this class takes members with this name from a base by `using`. */
+export function cppHasMemberUsing(classId: string, name: string): boolean {
+  return memberUsingsByDefId.get(classId)?.some(({ memberName }) => memberName === name) ?? false;
+}
+
 function introducedAccess(
   foundIn: string,
   memberName: string,

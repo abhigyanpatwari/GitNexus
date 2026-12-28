@@ -1195,6 +1195,22 @@ function lookupType(
   return typeof def === 'string' ? undefined : def;
 }
 
+/** The alias that a type name in this scope refers to, if it is not a class. */
+export function cppAliasNamed(
+  name: string,
+  scopeId: ScopeId,
+  scopes: ScopeResolutionIndexes,
+): SymbolDefinition | undefined {
+  const aliases = byPass.get(scopes);
+  const scope = scopes.scopeTree.getScope(scopeId);
+  if (!aliases?.names.has(aliasLeafName(name)) || !scope) return;
+  const { filePath: file, range } = scope;
+  const point = { startLine: range.endLine, startCol: range.endCol };
+  const index = indexForTranslationUnit(aliases, file);
+  const type = lookupType(name, scope, { file, point, index });
+  if (type && !('tag' in type) && isAlias(type)) return type;
+}
+
 function normalizeSeparators(spelling: string): string {
   if (!/\s/.test(spelling)) return spelling;
   return spelling

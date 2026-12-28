@@ -176,6 +176,17 @@ export function normalizeCppParamType(raw: string): string {
   return STD_MAP[t] ?? t;
 }
 
+/** Normalize a type-specifier text for argument type matching.
+ *  Strips qualifiers (const, volatile), namespace prefixes (std::),
+ *  and pointer/reference markers. */
+export function normalizeCppTypeText(text: string): string {
+  let t = text.trim();
+  t = t.replaceAll(/\b(const|volatile|static|extern|mutable)\b/g, '').trim();
+  t = t.replace(/^.*::/, ''); // strip namespace prefix
+  t = t.replaceAll(/[*&]/g, '').trim();
+  return t;
+}
+
 function classifyParameterCv(source: string, pointerDepth: number): ParameterTypeClass['cv'] {
   const lastStar = pointerDepth > 0 ? source.lastIndexOf('*') : -1;
   // For pointer parameters passed by value (`int* const p` vs `const int* p`),

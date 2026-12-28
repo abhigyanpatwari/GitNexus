@@ -32,6 +32,7 @@ import {
   extractCppOperatorCastTargetType,
   findCppOperatorCast,
   normalizeCppParamType,
+  normalizeCppTypeText,
 } from './arity-metadata.js';
 import { markCppAnonymousNamespaceRange, markFileLocal } from './file-local-linkage.js';
 import {
@@ -71,6 +72,12 @@ import {
 } from './using-bindings.js';
 import { logger } from '../../../logger.js';
 import { recordCppIndexDeclaration } from './index-declarations.js';
+import {
+  recordCppArgumentCalls,
+  recordCppReturnType,
+  resetCppArgumentCalls,
+  type CppArgumentType,
+} from './argument-calls.js';
 import {
   cppIndexOperand,
   recordCppIndexSpecialization,
@@ -449,6 +456,7 @@ export function emitCppScopeCaptures(
   const objectFacts: CppImplicitObjectFacts = { methods: {}, receivers: {} };
   resetCppUsingDeclarations(filePath);
   resetCppIndexSpecializations(filePath);
+  resetCppArgumentCalls(filePath);
 
   // #2432: reset the per-file lookup index. The identifier-argument type
   // lookups below used to re-walk the AST per identifier (full-tree DFS in
@@ -617,6 +625,12 @@ export function emitCppScopeCaptures(
             fnNode,
             returnType,
           );
+          recordCppReturnType(
+            fnNode,
+            nodeMap['@declaration.name'],
+            grouped['@declaration.name']?.range,
+            filePath,
+          );
         }
         if (explicit === true) {
           grouped['@declaration.is-explicit'] = syntheticCapture(
@@ -771,6 +785,7 @@ export function emitCppScopeCaptures(
         'binary_expression',
       );
       if (cNode !== null) {
+        recordCppArgumentCalls(cNode, filePath, movedArgument);
         const argTypes =
           cNode.type === 'binary_expression'
             ? inferCppBinaryOperatorArgTypes(cNode, grouped['@reference.call.free'] !== undefined)
@@ -2063,6 +2078,28 @@ function builtinAddressType(node: SyntaxNode): ParameterTypeClass | undefined {
   };
 }
 
+/** `std::move(x)` is the variable `x` as an expiring value. Moving an array or
+ * a function needs the pointer conversions that only a plain name goes through. */
+function movedVariable(node: SyntaxNode): SyntaxNode | undefined {
+  if (node.type !== 'call_expression') return undefined;
+  const callee = node.childForFieldName('function')?.text;
+  if (callee !== 'std::move' && callee !== '::std::move') return undefined;
+  const args = node.childForFieldName('arguments')?.namedChildren.filter((arg) => !arg.isExtra);
+  if (args?.length !== 1 || args[0].type !== 'identifier') return undefined;
+  const shape = lookupDeclaredTypeClassForIdentifier(args[0]);
+  return shape.sourceArrayType || shape.pointeeKind ? undefined : args[0];
+}
+
+function movedArgument(node: SyntaxNode): CppArgumentType | undefined {
+  const variable = movedVariable(node);
+  if (!variable) return undefined;
+  const type = lookupDeclaredTypeForIdentifier(variable);
+  const shape = lookupDeclaredTypeClassForIdentifier(variable);
+  return type && shape.cv !== 'unknown'
+    ? { type, shape: { ...shape, valueCategory: 'rvalue' } }
+    : undefined;
+}
+
 function inferCppExpressionType(node: SyntaxNode): string {
   if (node.type === 'pointer_expression') return builtinAddressType(node)?.base ?? '';
   const litType = inferCppLiteralType(node);
@@ -2563,17 +2600,6 @@ function enclosingFunctionParametersFor(fnNode: SyntaxNode): Map<string, SyntaxN
   return index;
 }
 
-/** Normalize a type-specifier text for argument type matching.
- *  Strips qualifiers (const, volatile), namespace prefixes (std::),
- *  and pointer/reference markers. */
-function normalizeCppTypeText(text: string): string {
-  let t = text.trim();
-  t = t.replace(/\b(const|volatile|static|extern|mutable)\b/g, '').trim();
-  t = t.replace(/^.*::/, ''); // strip namespace prefix
-  t = t.replace(/[*&]/g, '').trim();
-  return t;
-}
-
 interface CppTypeNames {
   callbackAliases: Map<string, { at: number; shape: ParameterTypeClass }>;
   enumNames: Set<string>;
@@ -2880,6 +2906,8 @@ const EMPTY_ADL_ARG: CppAdlArgInfo = {
 };
 
 function classifyAdlArg(argNode: SyntaxNode): CppAdlArgInfo {
+  const moved = movedVariable(argNode);
+  if (moved) return classifyAdlArg(moved);
   // Literals and primitive-shaped expressions never have associated namespaces.
   if (
     argNode.type === 'number_literal' ||
