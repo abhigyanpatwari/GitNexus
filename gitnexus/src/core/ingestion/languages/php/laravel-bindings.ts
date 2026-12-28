@@ -69,9 +69,9 @@ function isPhpTypeNameNode(node: SyntaxNode | null | undefined): boolean {
 function extendsBaseFqn(decl: SyntaxNode, scopedImports: ScopedPhpImports): string | null {
   const baseClause = decl.namedChildren.find((child) => child.type === 'base_clause');
   if (!baseClause) return null;
-  const nameNode = baseClause.firstNamedChild;
-  if (!isPhpTypeNameNode(nameNode)) return null;
-  return resolveType(nameNode!.text, nameContextAt(decl, scopedImports));
+  const nameNode = baseClause.namedChildren.find(isPhpTypeNameNode);
+  if (!nameNode) return null;
+  return resolveType(nameNode.text, nameContextAt(decl, scopedImports));
 }
 
 function findClassDeclaration(

@@ -67,6 +67,25 @@ class AppServiceProvider extends ServiceProvider {
     expect(bindings).toHaveLength(3);
   });
 
+  it('resolves provider base class even with a comment between extends and base name', () => {
+    const source = `<?php namespace App\\Providers;
+use Illuminate\\Support\\ServiceProvider;
+class P extends /* framework base */ ServiceProvider {
+  public function register(): void {
+    $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Audit::class);
+  }
+}`;
+    const { bindings } = extractLaravelBindingsFromSource(
+      source,
+      'p.php',
+      parse,
+      'App.Providers.P',
+    );
+    expect(bindings.map((b) => [b.abstractFqn, b.implementationFqn])).toEqual([
+      ['App.Contracts.Logger', 'App.Services.Audit'],
+    ]);
+  });
+
   it('ignores opaque keys, factories, and lookalike receivers', () => {
     const source = `<?php namespace App\\Providers;
 use Illuminate\\Support\\ServiceProvider;
