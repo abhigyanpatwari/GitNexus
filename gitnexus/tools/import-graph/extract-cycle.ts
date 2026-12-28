@@ -46,19 +46,22 @@ function typeName(s: t.ImportDeclaration['specifiers'][number], statement: t.Imp
   return s.imported.name === s.local.name ? s.local.name : `${s.imported.name} as ${s.local.name}`;
 }
 
+function identifierNames(nodes: readonly t.Node[]) {
+  const names = new Set<string>();
+  for (const node of nodes) {
+    if (t.isIdentifier(node)) names.add(node.name);
+  }
+  return names;
+}
+
 function dependencies(body: t.Statement[], move: t.Statement, text: string) {
   const nodes = collectDescendants(move);
   if (nodes.some((n) => t.isMetaProperty(n) || t.isImportExpression(n))) return;
-  const used = new Set(nodes.filter(t.isIdentifier).map((n) => n.name));
+  const used = identifierNames(nodes);
   if (['eval', 'require', '__filename', '__dirname'].some((name) => used.has(name))) return;
   const others = body.filter((s) => s !== move && !t.isImportDeclaration(s));
   if (!others.every((s) => independent(s, used))) return;
-  const retained = new Set(
-    others
-      .flatMap(collectDescendants)
-      .filter(t.isIdentifier)
-      .map((n) => n.name),
-  );
+  const retained = identifierNames(others.flatMap((statement) => collectDescendants(statement)));
   const imports: string[] = [];
   const removals: Edit[] = [];
   for (const statement of body.filter((s) => t.isImportDeclaration(s))) {
@@ -76,7 +79,7 @@ function dependencies(body: t.Statement[], move: t.Statement, text: string) {
     )
       return;
     const end = nodeEnd(statement);
-    const newline = text.slice(end).match(/^\r?\n/)?.[0] ?? '';
+    const newline = /^\r?\n/.exec(text.slice(end))?.[0] ?? '';
     removals.push({ start: nodeStart(statement), end: end + newline.length, text: '' });
   }
   return { imports, removals, retained };
@@ -159,8 +162,8 @@ export function previewExtraction(
   graph: ReturnType<typeof diskGraph> = diskGraph(root),
 ): Map<string, string> {
   const before = analyse(root, graph.sourceFiles, graph.byFile);
-  const cycles = new Set([...before.cycles.keys()].map(describeCycle));
-  const violations = new Set(before.violations.map(describeEdge));
+  const cycles = new Set([...before.cycles.keys()].map((cycle) => describeCycle(cycle)));
+  const violations = new Set(before.violations.map((edge) => describeEdge(edge)));
   for (const cut of before.candidates) {
     if (cut.protected || cut.cycles.every((cycle) => before.cycles.get(cycle)?.edits)) continue;
     const changes = propose(root, graph, cut.source, cut.target);

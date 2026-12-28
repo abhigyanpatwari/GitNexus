@@ -92,7 +92,6 @@ function cacheEntry(
 
 export function diskGraph(root: string): DiskGraph {
   const previous = diskGraphs.get(root);
-  if (previous && Date.now() - previous.checkedAt <= REFRESH_MS) return previous;
   const names = scanner.listSourceFiles(root);
   const sameFiles =
     previous?.sourceFiles.size === names.length && names.every((f) => previous.sourceFiles.has(f));
@@ -231,7 +230,9 @@ export function importGraphFor(
   if (file.startsWith('../') || path.isAbsolute(file) || !scanner.SOURCE_FILE.test(file)) {
     return undefined;
   }
-  const graph = diskGraph(root);
+  // Only ESLint batches reads. A patch preview must see the previous extraction immediately.
+  const saved = diskGraphs.get(root);
+  const graph = saved && Date.now() - saved.checkedAt <= REFRESH_MS ? saved : diskGraph(root);
   if (scanner.isShadowedDeclaration(file, graph.sourceFiles)) return undefined;
   const previous = graph.results.get(source);
   if (previous?.file === file) return previous;

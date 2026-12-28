@@ -88,16 +88,16 @@ it('extracts an independent function once and preserves the old export and local
   expect(previewExtraction(after).size).toBe(0);
 });
 
-it('carries type imports into the new module without introducing runtime imports', (t) => {
+it.for(['\n', '\r\n'])('moves the type import and its %j line ending together', (eol, t) => {
+  const body = fixture['b.ts'].replace('function double(n: number)', 'const double = (n: N) =>');
   const root = project(t, {
     ...fixture,
     'type.ts': 'export type N = number;',
-    'b.ts':
-      "import { type N } from './type.js';\n" +
-      fixture['b.ts'].replace('function double(n: number)', 'const double = (n: N) =>'),
+    'b.ts': ("import { type N } from './type.js';\n" + body).replaceAll('\n', eol),
   });
   const changes = previewExtraction(root);
-  expect(changes.get('b-shared.ts')).toContain("import type { N } from './type.js';");
+  expect(changes.get('b-shared.ts')).toContain("import type { N } from './type.js';" + eol);
+  expect(changes.get('b.ts')).toMatch(/^import \{ run \}/);
   expect(changes.get('b.ts')).not.toContain('./type.js');
 });
 
@@ -182,4 +182,5 @@ it('prints a patch that applies from the repository root and removes the cycle',
   if (!git) throw new Error('Testing the generated patch requires Git');
   execFileSync(git, ['apply', '--whitespace=error', '-'], { cwd, input });
   expect(findInitializationCycles(scanSourceImports(root).edges)).toEqual([]);
+  expect(extractionPatch(root)).toBe('');
 });

@@ -198,13 +198,22 @@ const CASES: { name: string; from: string; files: Tree; expect: string[] }[] = [
     expect: ['a.cts:1 cycle', 'b.cts:1 cycle'],
   },
   {
-    name: 'a require() in an instance field runs on construction: a layer edge, never a cycle',
+    name: 'an unconstructed class adds a layer edge without a cycle',
     from: `${PR}5056109529`,
     files: {
       'core/a.cts': "class A { dep = require('../server/b.cjs'); }",
       'server/b.cts': "import '../core/a.cjs';",
     },
     expect: ['core/a.cts:1 layer'],
+  },
+  {
+    name: 'a class constructed during initialization closes a cycle through its instance field',
+    from: `${PR}5060272142`,
+    files: {
+      'a.cts': "class A { dep = require('./b.cjs'); }\nexport const a = new A();",
+      'b.cts': "require('./a.cjs');",
+    },
+    expect: ['a.cts:1 cycle', 'b.cts:1 cycle'],
   },
   {
     name: 'a createRequire() alias loads like require()',

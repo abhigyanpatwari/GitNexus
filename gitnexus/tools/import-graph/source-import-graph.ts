@@ -4,8 +4,9 @@
  * count for layer boundaries. Only loads that order initialization form cycles.
  *
  * This is a syntax check. It assumes createRequire(import.meta.url), treats
- * calls through its aliases file-wide, and follows neither promise values nor
- * call chains. An import() in a top-level await operand counts as static.
+ * calls through its aliases file-wide, and recognizes direct construction of
+ * local classes. It doesn't follow promise values or general call chains.
+ * An import() in a top-level await operand counts as static.
  * Package aliases, workers and child-process entry points are outside the graph.
  *
  * ESLint reuses the same import sites, resolution and layer traversal. It can
@@ -15,6 +16,8 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { isBuiltin } from 'node:module';
 import path from 'node:path';
 import { generate } from '@babel/generator';
+import type { ParseError } from '@babel/parser';
+import traverse from '@babel/traverse';
 import * as t from '@babel/types';
 import { findImportCycles, IMPORT_CYCLE_WORK_LIMIT } from '../../src/core/graph/import-cycles.js';
 import { compareCodeUnits } from '../../src/lib/utils.js';
@@ -209,7 +212,7 @@ function isTypeReference(parent: AstNode): boolean {
  * matter. With verbatimModuleSyntax off, tsc erases imports used only as types.
  * A possible value use anywhere in the file keeps the edge, even if shadowed.
  */
-function fileBindings(nodes: readonly AstNode[]) {
+function fileBindings(ast: t.File, nodes: readonly AstNode[]) {
   const requires = new Set(['require']);
   const modules = nodeModuleBindings(nodes);
   const types = new Set<string>();
@@ -229,7 +232,13 @@ function fileBindings(nodes: readonly AstNode[]) {
     else values.add(node.name);
   }
   for (const name of values) types.delete(name);
-  return { requires, modules, types };
+  // Only build lexical scopes for files that load a module in an instance initializer.
+  let classes: Set<t.Class> | undefined;
+  const constructed = (owner: t.Class) => {
+    classes ??= initializedClasses(ast);
+    return classes.has(owner);
+  };
+  return { requires, modules, types, constructed };
 }
 
 function isTypeOnly(
@@ -253,26 +262,46 @@ function isTypeOnly(
   );
 }
 
-/** Only `new class { ... }` makes construction visible without following a binding. */
-function constructedImmediately(member: AstNode): boolean {
+/** Resolve direct `new A()` sites by binding, so a shadowed name can't activate another class. */
+function initializedClasses(ast: t.File & { errors?: ParseError[] }) {
+  const classes = new Set<t.Class>();
+  // Babel cannot build lexical scopes for a recovered duplicate declaration.
+  if (ast.errors?.some((error) => error.reasonCode === 'VarRedeclaration')) return classes;
+  traverse(ast, {
+    NewExpression({ node, scope }) {
+      if (!t.isIdentifier(node.callee)) return;
+      const binding = scope.getBinding(node.callee.name);
+      if (!binding?.constant) return;
+      const decl = binding.path.node;
+      const owner = t.isVariableDeclarator(decl) && t.isIdentifier(decl.id) ? decl.init : decl;
+      if (t.isClass(owner) && loadKind(node) === 'static') classes.add(owner);
+    },
+  });
+  return classes;
+}
+
+type ConstructionCheck = (owner: t.Class) => boolean;
+
+function constructedImmediately(member: AstNode, constructed?: ConstructionCheck): boolean {
   const owner = member.parent?.parent;
-  return (
-    t.isClassExpression(owner) && t.isNewExpression(owner.parent) && owner.parent.callee === owner
-  );
+  if (!t.isClass(owner)) return false;
+  if (t.isNewExpression(owner.parent) && owner.parent.callee === owner) return true;
+  return constructed?.(owner) ?? false;
 }
 
 /** Decorators and computed keys run at definition time, instance fields at construction. */
-function runsLater(parent: AstNode, child: AstNode): boolean {
+function runsLater(parent: AstNode, child: AstNode, constructed?: ConstructionCheck): boolean {
   if (
     t.isClassProperty(parent) ||
     t.isClassPrivateProperty(parent) ||
     t.isClassAccessorProperty(parent)
   ) {
-    return !parent.static && parent.value === child && !constructedImmediately(parent);
+    return !parent.static && parent.value === child && !constructedImmediately(parent, constructed);
   }
   if (!t.isFunction(parent) || t.isDecorator(child)) return false;
   if ('key' in parent && parent.key === child) return false;
-  if (t.isClassMethod(parent, { kind: 'constructor' })) return !constructedImmediately(parent);
+  if (t.isClassMethod(parent, { kind: 'constructor' }))
+    return !constructedImmediately(parent, constructed);
   const call = parent.parent;
   return parent.generator || !isCall(call) || call.callee !== parent;
 }
@@ -324,14 +353,14 @@ function suspendsBefore(fn: t.Function, load: AstNode): boolean {
   });
 }
 
-/** Only inspect execution context for actual loads. Synchronous require needs no await. */
-function loadKind(node: AstNode): ImportKind {
+/** Synchronous require and construction need no await. */
+function loadKind(node: AstNode, constructed?: ConstructionCheck): ImportKind {
   let awaited = false;
   // After an await in an async IIFE, the rest runs once module initialization has moved on.
   let suspended = false;
   for (let child = node; child.parent; child = child.parent) {
     const parent = child.parent;
-    if (runsLater(parent, child)) return 'deferred';
+    if (runsLater(parent, child, constructed)) return 'deferred';
     // An await around the IIFE's call makes the module wait for all of it.
     if (t.isAwaitExpression(parent)) [awaited, suspended] = [true, false];
     // An await in an async IIFE suspends that function. The module must await its call.
@@ -341,12 +370,12 @@ function loadKind(node: AstNode): ImportKind {
     }
   }
   if (suspended) return 'deferred';
-  return isCall(node) || awaited ? 'static' : 'deferred';
+  return t.isImportExpression(node) && !awaited ? 'deferred' : 'static';
 }
 
 function rawImportOf(
   node: AstNode,
-  { types, requires, modules }: ReturnType<typeof fileBindings>,
+  { types, requires, modules, constructed }: ReturnType<typeof fileBindings>,
 ): RawImport | undefined {
   switch (node.type) {
     case 'ImportDeclaration':
@@ -367,7 +396,7 @@ function rawImportOf(
         commonJs: true,
       };
     case 'ImportExpression':
-      return { specifier: node.source, kind: loadKind(node), commonJs: false };
+      return { specifier: node.source, kind: loadKind(node, constructed), commonJs: false };
     case 'CallExpression':
     case 'OptionalCallExpression': {
       const { callee } = node;
@@ -377,7 +406,7 @@ function rawImportOf(
       if (!loads) return;
       return {
         specifier: node.arguments[0],
-        kind: loadKind(node),
+        kind: loadKind(node, constructed),
         commonJs: true,
       };
     }
@@ -541,13 +570,15 @@ function isNamedBarrel(program: t.Program) {
 
 function initialization(file: string, program: t.Program, packages: string[]) {
   // Only Node builtins have a known synchronous loader outside the graph.
-  const builtins = packages.filter(isBuiltin).map((name) => name.replace(/^node:/, ''));
+  const builtins = packages
+    .filter((name) => isBuiltin(name))
+    .map((name) => name.replace(/^node:/, ''));
   const declarationsOnly =
     builtins.length === packages.length &&
     !isCommonJsFile(file) &&
     !DECLARATION_FILE.test(file) &&
     !program.directives.length &&
-    program.body.every(declarationOnly);
+    program.body.every((statement) => declarationOnly(statement));
   return { builtins, declarationsOnly };
 }
 
@@ -564,7 +595,7 @@ export function parseImportSites(
   const nodes = collectDescendants(ast);
   const barrel = isNamedBarrel(ast.program);
   const declarationFile = DECLARATION_FILE.test(file);
-  const bindings = fileBindings(nodes);
+  const bindings = fileBindings(ast, nodes);
   for (const node of nodes) {
     const raw = rawImportOf(node, bindings);
     if (!raw) continue;
