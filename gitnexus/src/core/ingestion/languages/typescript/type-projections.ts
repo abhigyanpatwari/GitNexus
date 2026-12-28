@@ -1988,6 +1988,24 @@ function projectedIndexKey(via: Extract<ElementAccessRoute, { kind: 'index' }>) 
   });
 }
 
+// A nearer alias may shadow a type parameter, or be imported from a
+// module whose underlying class is private. Resolve it where it is declared.
+function indexedReceiverOwner(
+  slot: string,
+  scope: ScopeId,
+  indexes: ScopeResolutionIndexes,
+  member: string,
+) {
+  const constrained = constrainedReceiverOwner(slot, scope, indexes, member);
+  if (constrained !== undefined || !isNamedType(slot)) return constrained;
+  const projected = projectedMember(
+    { rawName: slot, source: 'annotation', declaredAtScope: scope },
+    member,
+    indexes,
+  );
+  if (projected?.key === member) return projected.owner;
+}
+
 export function validateProjectedElement(container: string, via: ElementAccessRoute) {
   if (via.kind !== 'index' || !via.selectedMember || !via.declarationContext)
     return validateTsIndexElement(container, via);
@@ -2004,7 +2022,7 @@ export function validateProjectedElement(container: string, via: ElementAccessRo
   // declaration before the ordinary element lookup discards the placeholder.
   if (!slot || (slot === 'unknown' && key !== null)) return slot;
   const at = item && owner ? owner.scope.id : scope;
-  let def = constrainedReceiverOwner(slot, at, indexes, via.selectedMember);
+  let def = indexedReceiverOwner(slot, at, indexes, via.selectedMember);
   if (item && owner && def === undefined) {
     def =
       declaration(tsAppliedName(slot) ?? qualifiedTypeHead(slot), {

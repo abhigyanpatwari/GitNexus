@@ -508,6 +508,193 @@ export function param(p: Resolver, [x]: string[]) { p.lookup(x).run() }`,
   assert.deepEqual(locatedCalls((await fixture.run('cold')).graph), stable);
 });
 
+it('requires the same receiver and key at an indexed read and its guard', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-index-guard-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fixture = await createFileResultsFixture(
+    root,
+    {
+      'tsconfig.json': JSON.stringify({
+        compilerOptions: { strict: true, noUncheckedIndexedAccess: true, types: [], noEmit: true },
+      }),
+      'app.ts': `class Item { run() {} }
+class Known extends Item { run() {} }
+interface Table { [key: string]: Item; ready: Known }
+class Indexed { static [i: number]: Item; static 0: Known }
+export function text(t: Table, key: string) { if (t[key]) t[key].run() }
+export function defined(t: Table, key: string) { if (t[key] !== undefined) t[key].run() }
+export function early(t: Table, key: string) { if (!t[key]) return; t[key].run() }
+export function staticKey(i: number) { if (Indexed[i]) Indexed[i].run() }
+export function staticExit(i: number) { if (!Indexed[i]) return; Indexed[i].run() }
+export function branch(t: Table, key: string) { if (t[key] != null) { t[key].run() } }
+export function fixed(t: Table) { const k = 'ready'; if (t[k]) t[k].run() }
+export function changed(t: Table, k: string, other: string) { if (t[k]) t[other].run() }
+export function written(t: Table, k: string) { if (!t[k]) return; k = 'missing'; t[k].run() }
+export function mutation(a: Table, b: Table, k: string) { if (a[k]) (a = b, a[k].run()) }
+export function partial(i: number) { if (Indexed[i] !== null) Indexed[i].run() }
+export function shadow(t: Table, k: string, undefined: Item) { if (t[k] !== undefined) t[k].run() }`,
+    },
+    bundledParseWorker,
+  );
+  const calls = arrayCallSites(
+    compilerReport(fixture.repo, [
+      'app.ts:12:72 TS2532',
+      'app.ts:13:81 TS2532',
+      'app.ts:14:76 TS2532',
+      'app.ts:15:62 TS2532',
+      'app.ts:16:87 TS2532',
+    ]),
+  );
+  assert.equal(calls.length, 12);
+  const guarded = calls.filter(({ start }) => Number(start.split(':')[0]) < 12);
+  assert.equal(guarded.length, 7);
+  for (const pass of ['cold', 'reuse'] as const) {
+    const result = await fixture.run(pass);
+    if (pass === 'reuse') assert.equal(result.parseCacheHitFileCount, 1);
+    comparePublishedCalls(guarded, locatedCalls(result.graph), []);
+  }
+});
+
+it('requires guards on open instance and static index signatures on replay', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-open-index-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const config = (noUncheckedIndexedAccess: boolean) =>
+    JSON.stringify({
+      compilerOptions: { strict: true, noUncheckedIndexedAccess, types: [], noEmit: true },
+    });
+  const fixture = await createFileResultsFixture(
+    root,
+    {
+      'tsconfig.json': config(true),
+      'app.ts': `class Item { run() {} }
+class Ready extends Item { run() {} }
+interface Table { [key: string]: Item; ready: Ready }
+class Indexed { static [key: number]: Item; static 0: Ready }
+class Bank { static [k: string]: Item; static ready: Ready }
+class Ledger { [key: string]: Item; ready!: Ready }
+interface Symbols { [k: symbol]: Item }
+export function missing(table: Table) { table['missing'].run() }
+export function dynamic(table: Table, key: string) { table[key].run() }
+export function unsafe(i: number) { Indexed[i].run() }
+export function outside() { Indexed[2].run() }
+export function text(k: string) { Bank[k].run() }
+export function prototype() { Ledger.prototype['missing'].run() }
+export function record(t: Record<string, Item>) { t['missing'].run() }
+export function computed(t: Symbols, s: symbol) { t[s].run() }
+export function partial(table: Table) { table['missing'].run?.() }
+export function wrong(table: Table) { if (table['ready']) table['missing'].run() }
+export function known(table: Table) { table['ready'].run() }
+export function guarded(table: Table) { table['missing']?.run() }
+export function asserted(table: Table, key: string) { table[key]!.run() }
+export function checked(table: Table) { if (table['missing']) table['missing'].run() }
+export function slot() { Indexed[0].run() }
+export function maybe(i: number) { Indexed[i]?.run() }
+export function certain() { Indexed[2]!.run() }
+export function named() { Bank['ready'].run() }
+export function string(k: string) { Bank[k]?.run() }
+export function field() { Ledger.prototype['ready'].run() }
+export function safe() { Ledger.prototype['missing']?.run() }
+export function mapped(t: Record<string, Item>) { t['x']?.run() }
+export function finite(t: Record<'ok', Item>) { t['ok'].run() }
+export function symbol(t: Symbols, s: symbol) { t[s]?.run() }
+export function generic<K extends string>(t: Table, k: K) { t[k]?.run() }
+export function typed(t: Table) { const k: string = 'missing'; t[k]?.run() }
+export function literal(t: Table) { const k: 'ready' = 'ready'; t[k]?.run() }
+export function genericUnsafe<K extends string>(t: Table, k: K) { t[k].run() }`,
+    },
+    bundledParseWorker,
+  );
+  // The compiler can still select a method on a possibly undefined receiver.
+  // Check all declarations, then exclude only the diagnosed reads.
+  const diagnostics = [
+    'app.ts:8:40 TS2532',
+    'app.ts:9:53 TS2532',
+    'app.ts:10:36 TS2532',
+    'app.ts:11:28 TS2532',
+    'app.ts:12:34 TS2532',
+    'app.ts:13:30 TS2532',
+    'app.ts:14:50 TS2532',
+    'app.ts:15:50 TS2532',
+    'app.ts:16:40 TS2532',
+    'app.ts:17:58 TS2532',
+    'app.ts:35:66 TS2532',
+  ];
+  const calls = arrayCallSites(compilerReport(fixture.repo, diagnostics));
+  assert.equal(calls.length, 28);
+  const unsafe = new Set(diagnostics.map((diagnostic) => diagnostic.split(' ', 1)[0]));
+  const checked = calls.filter(({ file, start }) => !unsafe.has(file + ':' + start));
+  assert.equal(checked.length, 17);
+  for (const pass of ['cold', 'reuse'] as const) {
+    const result = await fixture.run(pass);
+    if (pass === 'reuse') assert.equal(result.parseCacheHitFileCount, 1);
+    comparePublishedCalls(checked, locatedCalls(result.graph), []);
+  }
+  fs.writeFileSync(path.join(fixture.repo, 'tsconfig.json'), config(false));
+  const replay = await fixture.run('reuse');
+  assert.equal(replay.parseCacheHitFileCount, 1);
+  assert.deepEqual(arrayCallSites(compilerReport(fixture.repo)), calls);
+  comparePublishedCalls(calls, locatedCalls(replay.graph), []);
+});
+
+it('preserves optional static declarations before open or inherited indexes', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-optional-static-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fixture = await createFileResultsFixture(
+    root,
+    {
+      'tsconfig.json': JSON.stringify({
+        compilerOptions: {
+          strict: true,
+          exactOptionalPropertyTypes: true,
+          types: [],
+          noEmit: true,
+        },
+      }),
+      'app.ts': `class Item { run() {} }
+class Ready extends Item { run() {} }
+class Catalog { static [k: string]: Item; static ready?: Ready }
+class Indexed { static [n: number]: Item; static 0?: Ready }
+class Plain { static maybe?: Ready }
+class Derived extends Plain {}
+declare global { interface ArrayConstructor { maybe?: Ready; 42?: Ready } }
+class Rows extends Array<Item> {}
+export function text() { Catalog['ready']?.run() }
+export function numeric() { Indexed[0]!.run() }
+export function direct() { Plain['maybe']?.run() }
+export function inherited() { Derived['maybe']?.run() }
+export function unsafeText() { Catalog['ready'].run() }
+export function unsafeNumber() { Indexed[0].run() }
+export function unsafeDirect() { Plain['maybe'].run() }
+export function unsafeInherited() { Derived['maybe'].run() }
+export function arrayText() { Rows['maybe']?.run() }
+export function arrayKnown() { Rows[42]?.run() }
+export function arrayBadText() { Rows['maybe'].run() }
+export function arrayBadNumber() { Rows[42].run() }`,
+    },
+    bundledParseWorker,
+  );
+  const calls = arrayCallSites(
+    compilerReport(fixture.repo, [
+      'app.ts:13:31 TS2532',
+      'app.ts:14:33 TS2532',
+      'app.ts:15:33 TS2532',
+      'app.ts:16:36 TS2532',
+      'app.ts:19:33 TS2532',
+      'app.ts:20:35 TS2532',
+    ]),
+  );
+  assert.equal(calls.length, 12);
+  const guarded = calls.filter(({ start }) =>
+    [9, 10, 11, 12, 17, 18].includes(Number(start.split(':')[0])),
+  );
+  assert.equal(guarded.length, 6);
+  for (const pass of ['cold', 'reuse'] as const) {
+    const result = await fixture.run(pass);
+    if (pass === 'reuse') assert.equal(result.parseCacheHitFileCount, 1);
+    comparePublishedCalls(guarded, locatedCalls(result.graph), []);
+  }
+});
+
 it('selects exact declared numeric slots before checked index signatures on replay', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-named-index-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

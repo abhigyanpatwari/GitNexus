@@ -237,6 +237,12 @@ function lastTopLevelDot(text: string): number {
   return last;
 }
 
+function trailingIndexStart(steps: DecodedReceiverChain['steps']) {
+  let start = steps.length;
+  while (start > 0 && steps[start - 1]?.kind === 'index') start--;
+  return start;
+}
+
 /** The type a selected producer's result has after the receiver chain's
  *  trailing index steps (`make()[0][1]`): one {@link elementOfIndexStep} per
  *  step, each read where the previous type was declared. Undefined when a step
@@ -250,8 +256,7 @@ function elementAfterTrailingIndexSteps(
   const { site, chain, scopes, index, options } = input;
   if (chain?.truncated) return undefined;
   const steps = chain?.steps ?? [];
-  let start = steps.length;
-  while (start > 0 && steps[start - 1]?.kind === 'index') start--;
+  const start = trailingIndexStart(steps);
 
   let type: IndexedElement | undefined = {
     spelling: returned.declaredSpelling ?? returned.rawName,
@@ -345,6 +350,14 @@ interface SiteReceiverInput {
   readonly returned?: TypeRef;
 }
 
+// A producer proves the return type, but a grouped receiver may have
+// ended an optional chain. Validate indexes on its input independently.
+function indexedProducerInput(chain: DecodedReceiverChain) {
+  const end = trailingIndexStart(chain.steps) - 1;
+  if (end <= 0 || !chain.steps.some((step, i) => i < end && step.kind === 'index')) return;
+  return { ...chain, steps: chain.steps.slice(0, end) };
+}
+
 /** The validation pass observes intermediate types without choosing a
  * dispatch target. Only a proven rejection blocks normal member lookup. */
 function permitsIndexLookup(input: SiteReceiverInput): boolean {
@@ -352,11 +365,10 @@ function permitsIndexLookup(input: SiteReceiverInput): boolean {
   const check = options.indexOperandCheck;
   if (check?.rejected) return false;
   if (!check || !chain || !validate) return true;
-  if (returned) {
-    elementAfterTrailingIndexSteps(returned, input, true);
-  } else {
+  const prefix = returned ? indexedProducerInput(chain) : chain;
+  if (prefix) {
     foldReceiverChainPosition(
-      chain,
+      prefix,
       site.inScope,
       scopes,
       index,
@@ -369,6 +381,7 @@ function permitsIndexLookup(input: SiteReceiverInput): boolean {
       input.firstField ?? undefined,
     );
   }
+  if (returned && !check.blocksMemberLookup) elementAfterTrailingIndexSteps(returned, input, true);
   if (check.blocksMemberLookup) return false;
   check.finishValidation();
   return true;

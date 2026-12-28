@@ -777,9 +777,19 @@ export function recordParamAccessGuards(
 
 /** Only a stable identifier path can match a separate test. In particular,
  * two calls with the same source text need not return the same object. */
-function sameGuardValue(test: SyntaxNode | null, value: SyntaxNode) {
+function sameGuardValue(test: SyntaxNode | null, value: SyntaxNode): boolean {
   if (test?.type !== value.type) return false;
   if (value.type === 'identifier') return test.text === value.text;
+  if (value.type === 'subscript_expression') {
+    const object = value.childForFieldName('object');
+    if (object?.type !== 'identifier' || !sameGuardValue(test.childForFieldName('object'), object))
+      return false;
+    const index = value.childForFieldName('index');
+    const compared = test.childForFieldName('index');
+    if (index?.type === 'identifier') return sameGuardValue(compared, index);
+    const key = literalMethodName(index);
+    return key !== undefined && key === literalMethodName(compared);
+  }
   const name = qualifiedHeritageName(value);
   return name !== undefined && qualifiedHeritageName(test) === name;
 }
@@ -815,6 +825,16 @@ function nullishOperand(
   if (isUndefinedValue(other)) return strict ? 'undefined' : true;
 }
 
+/** A direct nullish write clears the same literal slot before the next statement. */
+export function clearsIndexedRead(previous: SyntaxNode | null | undefined, local: SyntaxNode) {
+  if (previous?.type !== 'expression_statement') return false;
+  const assignment = unwrapLiteral(previous.firstNamedChild);
+  if (assignment?.type !== 'assignment_expression') return false;
+  const target = unwrapLiteral(assignment.childForFieldName('left'));
+  const value = unwrapLiteral(assignment.childForFieldName('right'));
+  return !!nullishOperand(target, value, local, false);
+}
+
 function comparedWithNull(
   test: SyntaxNode,
   local: SyntaxNode,
@@ -830,7 +850,7 @@ function comparedWithNull(
 }
 
 /** Match only a direct test, or two tests of the same read without an intervening write. */
-function nullishGuard(
+export function nullishGuard(
   test: SyntaxNode | null,
   local: SyntaxNode,
   branch: boolean,

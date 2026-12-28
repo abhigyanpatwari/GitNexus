@@ -433,10 +433,15 @@ function isBracketedSubscriptCall(node: SyntaxNode): boolean {
  * separate call sites.
  */
 function isChainableReceiverNode(node: SyntaxNode): boolean {
-  // Keep grouped calls as bases. A grouped subscript needs an index step
-  // so the operand survives, for example in ((rows[0]))?.[1].save().
-  if (TRANSPARENT_RECEIVER_WRAPPERS.has(node.type))
-    return SUBSCRIPT_NODE_TYPES.has(unwrapTransparentReceiver(node).type);
+  // A group may end an optional chain. Preserve the subscript preceding
+  // the group in both ((rows[0]))?.[1] and (rows[0]?.items())[1].
+  if (TRANSPARENT_RECEIVER_WRAPPERS.has(node.type)) {
+    const inner = unwrapTransparentReceiver(node);
+    if (SUBSCRIPT_NODE_TYPES.has(inner.type)) return true;
+    if (!CALL_EXPRESSION_TYPES.has(inner.type)) return false;
+    const receiver = inner.childForFieldName?.('function')?.childForFieldName?.('object');
+    return !!receiver && SUBSCRIPT_NODE_TYPES.has(unwrapTransparentReceiver(receiver).type);
+  }
   return (
     CALL_EXPRESSION_TYPES.has(node.type) ||
     FIELD_ACCESS_NODE_TYPES.has(node.type) ||

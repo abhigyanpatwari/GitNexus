@@ -82,7 +82,7 @@ export interface IndexSignature {
   staticIndex?: {
     string?: string;
     number?: string;
-    properties?: Record<string, IndexValue | null>;
+    properties?: Record<string, IndexValue | { optional: IndexValue } | null>;
   };
   tuple?: readonly string[];
   readonlyTuple?: true;
@@ -160,7 +160,9 @@ function arrayAlias(value: SyntaxNode): IndexSignature | undefined {
 
 /** Index choices depend on declaration ownership and inherited members. */
 function soleIndexSignature(declaration: SyntaxNode): IndexSignature | undefined {
-  const body = declaration.childForFieldName('body') ?? declaration.childForFieldName('value');
+  const body = unwrappedType(
+    declaration.childForFieldName('body') ?? declaration.childForFieldName('value'),
+  );
   if (body?.type === 'tuple_type' || body?.type === 'readonly_type') {
     const tuple = tupleElements(body.text);
     if (tuple) return body.type === 'readonly_type' ? { tuple, readonlyTuple: true } : { tuple };
@@ -243,7 +245,7 @@ function resultSpelling(
   member: SyntaxNode,
   annotation = member.childForFieldName('type'),
 ): string | undefined {
-  const value = annotation?.lastNamedChild;
+  const value = unwrappedType(annotation?.lastNamedChild);
   if (value?.type === 'predefined_type') return canonicalTypeScriptName(value.text);
   if (
     value?.type === 'tuple_type' ||
@@ -258,6 +260,12 @@ function numericPropertyName(name: string | undefined) {
   return name !== undefined && String(Number(name)) === name;
 }
 
+function optionalIndexMember(member: SyntaxNode | undefined) {
+  return (
+    member?.type === 'optional_parameter' || member?.children.some((child) => child.type === '?')
+  );
+}
+
 function recordNamedProperty(
   fact: IndexSignature,
   name: string,
@@ -266,8 +274,7 @@ function recordNamedProperty(
 ) {
   fact.namedProperties ??= [];
   const property: IndexProperty = { name, value };
-  if (member?.type === 'optional_parameter' || member?.children.some((child) => child.type === '?'))
-    property.optional = true;
+  if (optionalIndexMember(member)) property.optional = true;
   fact.namedProperties.push(property);
 }
 
@@ -508,12 +515,19 @@ function indexPropertyValue(member: SyntaxNode): IndexValue | undefined {
     return resultSpelling(member, member.childForFieldName('return_type'));
 }
 
+// An optional static declaration still hides an index signature. Keep the
+// existing spelling for required fields and the opaque marker for unknowns.
+function staticIndexValue(value: IndexValue | undefined, optional?: boolean) {
+  if (value === undefined) return null;
+  return optional ? { optional: value } : value;
+}
+
 function recordStaticField(fact: IndexSignature, member: SyntaxNode, name: string) {
   const token = propertyToken(name);
   const fields = (fact.staticIndex ??= {});
   const properties = (fields.properties ??= {});
   if (token in properties) return hasMethodModifier(member, 'set');
-  properties[token] = indexPropertyValue(member) ?? null;
+  properties[token] = staticIndexValue(indexPropertyValue(member), optionalIndexMember(member));
   return true;
 }
 
@@ -1088,7 +1102,7 @@ function arrayConstructorIndex(
     selected = {
       def,
       scope: base.scope,
-      staticIndex: { properties: { [token]: property.value ?? null } },
+      staticIndex: { properties: { [token]: staticIndexValue(property.value, property.optional) } },
     };
   }
   return selected ?? signature;

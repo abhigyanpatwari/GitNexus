@@ -17,6 +17,8 @@ import { indexOnlyElementType } from '../../type-extractors/shared.js';
 import { decodeStringLiteral } from '../../utils/ecmascript-literals.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { MAX_CHAIN_DEPTH } from '../../utils/call-analysis.js';
+import { indexBindingDigest } from '../../utils/receiver-chain-codec.js';
+import { clearsIndexedRead, nullishGuard } from './param-destructuring.js';
 import { tsAwaitedType } from './awaited.js';
 import { isDirectEval } from './script-scope.js';
 import { terminatesBranch } from './write-paths.js';
@@ -247,6 +249,7 @@ function initialParameter(
 // A mutable string initializer widens to the string index, even when the
 // value started as a numeric-looking string. Keep computed templates separate.
 const WIDENED_STRING = 'widened-string';
+const GUARDED_KEY = 'optional:key:';
 
 // Numeric properties with a sign, fraction or exponent use a hashed token.
 // Such a property cannot name a fixed tuple slot.
@@ -698,8 +701,10 @@ function guardedIndexKey(
 
 // A guard can narrow a direct read or the initializer of a copied key.
 // Do not cross intervening statements that might change the binding.
-function priorIndexGuard(statement: SyntaxNode | undefined) {
-  const prior = statement?.previousNamedSibling;
+function priorIndexGuard(
+  statement: SyntaxNode | undefined,
+  prior = statement?.previousNamedSibling,
+) {
   if (
     prior?.type === 'if_statement' &&
     !prior.childForFieldName('alternative') &&
@@ -722,9 +727,21 @@ function indexExpressionParent(node: SyntaxNode, parent: SyntaxNode, name: strin
   if (parent.firstNamedChild?.id === node.id && RECEIVER_PATH.has(parent.type)) return parent;
 }
 
+function priorIndexEffect(
+  node: SyntaxNode,
+  name: string,
+  evidence: BindingEvidence | undefined,
+  guard: SyntaxNode | undefined,
+) {
+  // A slot guard cannot cross earlier expressions that may mutate the object.
+  if (!evidence) return;
+  const written = guard ? undefined : assignedIndexValue(node.previousNamedSibling, name);
+  return written ?? stableIndexBefore(node, name, evidence);
+}
+
 // Only follow an operand up to its first execution scope. A condition or
 // another expression evaluated first can narrow or replace the binding.
-function indexUse(subscript: SyntaxNode, name: string, evidence: BindingEvidence) {
+function indexUse(subscript: SyntaxNode, name: string, evidence?: BindingEvidence) {
   let guard: SyntaxNode | undefined;
   let written: SyntaxNode | undefined;
   let positive = false;
@@ -744,13 +761,9 @@ function indexUse(subscript: SyntaxNode, name: string, evidence: BindingEvidence
         break;
       case 'sequence_expression':
       case 'array': {
-        const value = !guard && assignedIndexValue(node.previousNamedSibling, name);
-        if (value) {
-          written ??= value;
-          break;
-        }
-        const effect = stableIndexBefore(node, name, evidence);
+        const effect = priorIndexEffect(node, name, evidence, guard);
         if (!effect) return;
+        if (typeof effect === 'object') written ??= effect;
         invoked ||= effect === 'call';
         break;
       }
@@ -760,8 +773,10 @@ function indexUse(subscript: SyntaxNode, name: string, evidence: BindingEvidence
     }
     node = parent;
   }
-  const prior = guard ? undefined : priorIndexGuard(node);
+  const previous = guard ? undefined : node?.previousNamedSibling;
+  const prior = guard ? undefined : priorIndexGuard(node, previous);
   return {
+    previous,
     statement: prior?.test ?? node,
     guard: guard ?? prior?.test,
     positive: prior?.positive ?? positive,
@@ -790,6 +805,8 @@ function indexOperandFromName(
     return literalIndexBinding(assignedIndexKey(prior.declaration, use.written) || undefined);
   }
   const value = visibleIndexKey(statement, name, evidence, !!guard || signed, invoked);
+  if (guard && typeof value === 'string' && checkedElement(subscript))
+    return literalIndexBinding(optionalOperand(value));
   if (guard) return literalIndexBinding(guardedIndexKey(guard, name, value, positive));
   if (typeof value === 'string') return literalIndexBinding(value);
   if (value === true || outerTsIndexParameter(subscript, name))
@@ -887,14 +904,30 @@ export function createTsIndexOperandClassifier(
   // An unannotated Vue script uses the TS grammar to parse JavaScript.
   if (scriptLanguage === '') return;
   const evidence: BindingEvidence = { parameters: new Map(), bindings: new Map() };
+  // Consecutive method calls can share an indexed prefix. Only the branch
+  // fact is invariant. Grouping still needs a separate check for each use.
+  let previous: SyntaxNode | undefined;
+  let checked: boolean | undefined;
   return (subscript, receiver) => {
     const node = unwrapLiteral(subscript.childForFieldName('index'));
     if (!node) return;
     const operand = tsIndexOperand(subscript, node, evidence);
+    // Resolve a guarded parameter at its use. Its type may be constrained,
+    // and a bare binding token carries no evidence of the guard.
+    if (operand?.kind === 'binding' && guardedElement(subscript, receiver)) {
+      const key = GUARDED_KEY + operand.value;
+      if (!indexBindingDigest(key)) return literalIndexBinding(key);
+    }
     if (operand?.kind !== 'literal') return operand;
     const { value } = operand;
-    if (!numericOperand(value) && !/^(?:[ph]:|<enum>\.)/u.test(value)) return operand;
-    if (guardedElement(subscript, receiver))
+    if (!numericOperand(value) && value !== WIDENED_STRING && !/^(?:[ph]:|<enum>\.)/u.test(value))
+      return operand;
+    if (previous !== subscript) {
+      checked = checkedElement(subscript, node);
+      previous = subscript;
+    }
+    if (checked === false) return;
+    if (checked || guardedElement(subscript, receiver))
       return { kind: 'literal', value: optionalOperand(value) };
     // The receiver chain can look up the parameter at the use site. A saved
     // subscript needs its numeric domain when the binding is captured.
@@ -902,6 +935,28 @@ export function createTsIndexOperandClassifier(
       return { kind: 'binding', value: canonicalTypeScriptName(node.text) };
     return operand;
   };
+}
+
+// A branch can establish the slot independently of optional chaining. Reuse
+// the same immediate, write-free paths as a narrowed index parameter.
+function checkedElement(subscript: SyntaxNode, node = subscript.childForFieldName('index')) {
+  if (node?.type !== 'number' && node?.type !== 'string' && node?.type !== 'identifier') return;
+  const object = subscript.childForFieldName('object');
+  if (object?.type !== 'identifier') return;
+  const use = indexUse(subscript, canonicalTypeScriptName(object.text));
+  if (!use?.guard) {
+    // TypeScript still checks an explicitly asserted receiver against its declared slot.
+    if (
+      clearsIndexedRead(use?.previous, subscript) &&
+      outerParenthesizedExpression(subscript).parent?.type !== 'non_null_expression'
+    )
+      return false;
+    return;
+  }
+  const condition = use.guard.childForFieldName('condition');
+  const guard = nullishGuard(condition, subscript, use.positive);
+  if (guard && guard !== 'null') return true;
+  if (!guard && nullishGuard(condition, subscript, !use.positive)) return false;
 }
 
 function followingAccess(receiver: SyntaxNode) {
@@ -929,7 +984,8 @@ function guardedElement(subscript: SyntaxNode, use?: SyntaxNode) {
   if (receiver.parent?.type === 'non_null_expression') return true;
   let access = followingAccess(receiver);
   if (!access || !optionalAccess(access)) return false;
-  for (let depth = 0; access && depth < MAX_CHAIN_DEPTH; depth++) {
+  // One method step spans two syntax nodes, the member access and its call.
+  for (let depth = 0; access && depth < 2 * MAX_CHAIN_DEPTH; depth++) {
     // The guard on the inner method is independent of how a caller uses its result.
     if (use && access.endIndex > use.endIndex) return true;
     const group = outerParenthesizedExpression(access);
@@ -1006,9 +1062,10 @@ type OperandType = IndexKeyType | 'numeric-string' | 'property-key' | 'invalid';
 
 function operandType(spelling: string): OperandType | undefined {
   if (isNumberParameter(spelling)) return 'number';
+  if (spelling.startsWith('optional:')) spelling = spelling.slice('optional:'.length);
   if (INVALID_INDEX_TYPE_NAMES.has(spelling)) return 'invalid';
   if (spelling === 'numeric-string' || spelling.startsWith('n:')) return 'numeric-string';
-  if (spelling === WIDENED_STRING || /^(?:optional:)?[ph]:/u.test(spelling)) return 'string';
+  if (spelling === WIDENED_STRING || /^[ph]:/u.test(spelling)) return 'string';
   const named = indexKeyType(spelling);
   if (named) return named;
   return stringKey(decodeStringLiteral(spelling) ?? undefined);
@@ -1107,6 +1164,7 @@ function prototypeElement(
   operand: string,
   token: string,
   kind: OperandType,
+  requiresGuard: boolean,
 ) {
   const member = mayNameProperty(
     signature.namedProperties,
@@ -1115,15 +1173,23 @@ function prototypeElement(
   );
   if (member === 'unknown') return;
   if (member) return guardedPropertyValue(member, operand);
-  if (signature.key && matchesIndex(signature.key, kind)) return indexedResult(signature, kind);
+  if (!requiresGuard && signature.key && matchesIndex(signature.key, kind))
+    return indexedResult(signature, kind);
 }
 
-function staticElement(signature: IndexSignature, token: string, kind: OperandType) {
+function staticElement(
+  signature: IndexSignature,
+  { key, token, kind }: NonNullable<ReturnType<typeof constructorIndexKey>>,
+  requiresGuard: boolean,
+) {
   const fields = signature.staticIndex;
   if (!fields) return;
   const named = fields.properties?.[token];
+  if (named === null) return;
+  if (typeof named === 'object' && 'optional' in named)
+    return guardedOperand(key) ? named.optional : undefined;
   if (named !== undefined) return named;
-  if (objectProperties.has(token) || constructorProperties.has(token)) return;
+  if (requiresGuard || objectProperties.has(token) || constructorProperties.has(token)) return;
   if (fields.number && matchesIndex('number', kind)) return fields.number;
   if (matchesIndex('string', kind)) return fields.string;
 }
@@ -1133,6 +1199,18 @@ function concreteIndex(
   site: { inScope: ScopeId; atRange?: SourcePosition },
   indexes: ScopeResolutionIndexes,
 ) {
+  if (value.startsWith(GUARDED_KEY)) {
+    const operand = { kind: 'binding' as const, value: value.slice(GUARDED_KEY.length) };
+    const route = indexAccessRoute(operand, site, indexes, {});
+    const type = route.operand?.value;
+    if (!type) return;
+    const literal = literalStringKey(decodeStringLiteral(type) ?? undefined);
+    if (literal) return optionalOperand(literal);
+    const domain = tsOperandType(type, route);
+    if (domain === 'string') return optionalOperand(WIDENED_STRING);
+    if (domain === 'symbol' || domain === 'number') return optionalOperand(domain);
+    return;
+  }
   if (!value.startsWith(INDEX_PREDICATE)) return value;
   if (!site.atRange) return;
   const key = assertedIndex(
@@ -1158,7 +1236,7 @@ function constructorIndexKey(
   if (!key) return;
   // A widened operand selects the index signature without naming a field.
   const token =
-    !prototype && key === WIDENED_STRING
+    !prototype && (key === WIDENED_STRING || key === 'optional:' + WIDENED_STRING)
       ? 'string'
       : exactProperty({ kind: 'literal', value: key });
   if (
@@ -1196,9 +1274,10 @@ export function staticIndexOwner(
   if (!owner) return;
   if (owner.member && !prototype) return namespaceElement(owner.member, indexes);
   const { signature } = owner;
+  const requiresGuard = needsIndexGuard(key, site.inScope, indexes);
   const value = prototype
-    ? prototypeElement(signature, key, token, kind)
-    : staticElement(signature, token, kind);
+    ? prototypeElement(signature, key, token, kind, requiresGuard)
+    : staticElement(signature, selected, requiresGuard);
   if (!value) return;
   if (typeof value !== 'string')
     return constructedIndexOwner(signature, value.constructed, indexes);
@@ -1430,7 +1509,11 @@ function indexedTupleSlot(
 }
 
 function linkedIndexOperand(via: IndexRoute): IndexRoute | undefined {
-  if (!via.operand?.value.startsWith(INDEX_PREDICATE)) return resolveEnumOperand(via);
+  if (
+    !via.operand?.value.startsWith(INDEX_PREDICATE) &&
+    !via.operand?.value.startsWith(GUARDED_KEY)
+  )
+    return resolveEnumOperand(via);
   const context = via.declarationContext;
   const value = context && concreteIndex(via.operand.value, context.useSite, context.indexes);
   if (value) return { ...via, operand: { kind: 'literal', value } };
@@ -1528,9 +1611,16 @@ function constrainedTuple(name: string, context: NonNullable<IndexRoute['declara
   if (tuple) return { tuple, readonlyTuple: isReadonlySequence(bound) };
 }
 
+function guardedOperand(operand?: string) {
+  return operand?.startsWith('n:optional:') || operand?.startsWith('optional:');
+}
+
+function needsIndexGuard(key: string, scope: ScopeId, indexes: ScopeResolutionIndexes) {
+  return !guardedOperand(key) && !!checksIndexedReads(scope, indexes);
+}
+
 function guardedPropertyValue(member: IndexProperty, operand?: string) {
-  if (!member.optional || operand?.startsWith('n:optional:') || operand?.startsWith('optional:'))
-    return member.value;
+  if (!member.optional || guardedOperand(operand)) return member.value;
 }
 
 function indexMemberElement(
@@ -1677,7 +1767,8 @@ function selectedTsElement(
   if (member && signature) return indexMemberElement(signature, member, container, via, context);
   if (!key) return unresolvedIndexDomain(container, via, previous, signature, mapped, token);
   if (!matchesIndex(key, operand)) return namedElement(container, name, via, token, previous);
-  if (unguardedNumericRead(via)) return via.rejectOperand?.();
+  if (needsIndexGuard(via.operand.value, context.useSite.inScope, context.indexes))
+    return via.rejectOperand?.();
   if (!signature?.value || (token && objectProperties.has(token))) return previous;
   return signatureElement(
     signature,

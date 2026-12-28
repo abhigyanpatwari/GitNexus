@@ -1286,11 +1286,14 @@ function direct(values) { values[0].save() }`,
   );
 });
 
-function assertCompilerCallSites({ graph, repoPath, usedWorkerPool }: PipelineResult) {
+function assertCompilerCallSites(
+  { graph, repoPath, usedWorkerPool }: PipelineResult,
+  diagnostics: string[] = [],
+) {
   if (!usedWorkerPool) return;
   // The published method identity groups overloads by owner and name. These
   // fixtures have one declaration per method, so compare its exact position.
-  const { CALLS, publishedCalls } = compilerReport(repoPath);
+  const { CALLS, publishedCalls } = compilerReport(repoPath, diagnostics);
   assert.equal(CALLS.sites.length, publishedCalls.length);
   const calls = publishedCalls.map(({ file, start, end, caller }, i) => {
     const site = CALLS.sites[i];
@@ -1299,6 +1302,84 @@ function assertCompilerCallSites({ graph, repoPath, usedWorkerPool }: PipelineRe
   });
   comparePublishedCalls(calls, locatedCalls(graph), []);
 }
+
+it('retains array and tuple owners through parentheses on index results and aliases', async () => {
+  await assertCachedCalls(
+    {
+      'types.ts': `class Item { run() {} }
+class Other { run() {} }
+export interface Rows { [row: number]: ([Other, Item]) }
+export interface Named { 0: (Item[]); 1: ([Other]); 2: (readonly [Item]) }
+export type Pair = ((readonly [Item, Other]));
+export type List = (Item[]);`,
+      'app.ts': `import type { Rows, Named, Pair, List } from './types.js';
+class Item { run() {} }
+class Other { run() {} }
+interface Table { [key: string]: (Item[]) }
+interface Frozen { [key: string]: ((readonly [Item, Other])) }
+class Dense { [row: number]: (/* result */ readonly Other[]) }
+export function array(t: Table) { t['key'][0].run() }
+export function tuple(t: Rows) { t[0][1].run() }
+export function frozen(t: Frozen) { t['key'][1].run() }
+export function member(t: Named) { t[0][1].run() }
+export function saved(t: Named) { const row = t[1]; row[0].run() }
+export function read(t: Named) { t[2][0].run() }
+export function pair(t: Pair) { t[1].run() }
+export function list(t: List) { t[0].run() }
+export function dense(t: Dense) { t[1][0].run() }`,
+    },
+    [
+      'Function:app.ts:array -> Method:app.ts:Item.run#0',
+      'Function:app.ts:frozen -> Method:app.ts:Other.run#0',
+      'Function:app.ts:dense -> Method:app.ts:Other.run#0',
+      ...['tuple', 'member', 'read', 'list'].map(
+        (name) => 'Function:app.ts:' + name + ' -> Method:types.ts:Item.run#0',
+      ),
+      ...['saved', 'pair'].map(
+        (name) => 'Function:app.ts:' + name + ' -> Method:types.ts:Other.run#0',
+      ),
+    ],
+    assertCompilerCallSites,
+  );
+  await assertCachedCalls(
+    {
+      'app.ts': `class Item { run() {} }
+class Other { run() {} }
+interface Rows { [row: number]: ([Other, Item]) }
+interface Frozen { [key: string]: ((readonly [Item, Other])) }
+interface Mixed { [key: number]: (Item[] | Other[]) }
+interface Nullable { [key: number]: ([Item?]) }
+interface Different { [key: string]: (string[]) }
+type Pair = ([Other, Item]);
+type PartialPair = ([Item?]);
+export function outside(r: Rows) { r[1][2].run() }
+export function invalid(r: Rows) { r['wrong'][1].run() }
+export function wrong(t: Frozen) { t['x'][5].run() }
+export function ambiguous(t: Mixed) { t[0][0].run() }
+export function unchecked(t: Nullable) { t[0][0].run() }
+export function scalar(t: Different) { t['x'][0].run() }
+export function alias(t: Pair) { t[4].run() }
+export function partial(t: PartialPair) { t[0].run() }`,
+    },
+    [],
+    ({ graph, repoPath, usedWorkerPool }) => {
+      assert.deepEqual(locatedCalls(graph, new Set(['run'])), []);
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:10:35 TS2532',
+          'app.ts:10:40 TS2493',
+          'app.ts:11:37 TS7015',
+          'app.ts:12:35 TS2532',
+          'app.ts:12:42 TS2493',
+          'app.ts:14:41 TS2532',
+          'app.ts:15:49 TS2339',
+          'app.ts:16:33 TS2532',
+          'app.ts:16:35 TS2493',
+          'app.ts:17:42 TS2532',
+        ]);
+    },
+  );
+});
 
 it('keeps indexed object aliases with unsafe property reads unresolved', async () => {
   await assertCachedCalls(
@@ -1465,6 +1546,58 @@ function notSame(x:Holder<Other>, y:Holder<Other>) { if(x.maybe) y.maybe.save() 
 function rebound(x:Holder<Other>) { if(x.optional) { x.optional = undefined; x.optional.save() } }`,
     },
     [],
+  );
+});
+
+it('resolves array and tuple element aliases at their declarations on replay', async () => {
+  await assertCachedCalls(
+    {
+      'lib.ts': `class Hidden { save() {} }
+export type Public = Hidden;
+export type Pair = [Public];`,
+      'app.ts': `import type { Public, Pair } from './lib.js';
+class Hidden { save() {} }
+class Other { save() {} }
+type Local = Other;
+type Second = Local;
+function local(xs: [Second]) { xs[0].save(); }
+function direct(xs: Local[]) { xs[0].save(); }
+function imported(xs: Public[]) { xs[0].save(); }
+function nested(xs: Pair) { xs[0].save(); }`,
+    },
+    [
+      ...['local', 'direct'].map((name) => `Function:app.ts:${name} -> Method:app.ts:Other.save#0`),
+      ...['imported', 'nested'].map(
+        (name) => `Function:app.ts:${name} -> Method:lib.ts:Hidden.save#0`,
+      ),
+    ],
+    (result) => {
+      assert.ok(result.graph.getNode('Method:app.ts:Hidden.save#0'));
+      assertCompilerCallSites(result);
+    },
+  );
+});
+
+it('rejects missing, wrapped and ambiguous indexed aliases on replay', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Item { save() {} }
+type Local = Item;
+type Mixed = Local | string;
+function absent(xs: [Local?]) { xs[0].save(); }
+function wrapped(xs: [[Local]]) { xs[0].save(); }
+function ambiguous(xs: Mixed[]) { xs[0].save(); }`,
+    },
+    [],
+    ({ graph, repoPath, usedWorkerPool }) => {
+      assert.ok(graph.getNode('Method:app.ts:Item.save#0'));
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:4:32 TS2532',
+          'app.ts:5:40 TS2339',
+          'app.ts:6:40 TS2339',
+        ]);
+    },
   );
 });
 
@@ -1836,6 +1969,8 @@ function inferred(pair: [A | null]) { const [x = empty()] = pair; x?.save(); }
 function missing(pair: [A | undefined]) { const [x = absent()] = pair; x?.save(); }
 function literal(pair: [A | undefined]) { const [x = undefined] = pair; x?.save(); }
 function unary(pair: [A | undefined]) { const [x = void 0] = pair; x?.save(); }
+function optional(pair: [A?]) { const [x = undefined] = pair; x?.save(); }
+function unguarded(pair: [A?]) { const [x = undefined] = pair; x.save(); }
 function unchecked(pair: [A | undefined]) { const [x = absent()] = pair; x.save(); }
 function ambiguous(pair: [A | undefined]) { const [x = maybe()] = pair; x?.save(); }
 function shadowed(pair: [A | undefined], undefined: B) {
@@ -1855,7 +1990,7 @@ function partial(pair: [A | null | undefined]) {
       'Function:app.ts:unchecked -> Function:app.ts:absent',
       'Function:app.ts:ambiguous -> Function:app.ts:maybe',
       'Function:app.ts:partial -> Function:app.ts:maybe',
-      ...['explicit', 'guarded', 'inferred', 'missing', 'literal', 'unary'].map(
+      ...['explicit', 'guarded', 'inferred', 'missing', 'literal', 'unary', 'optional'].map(
         (name) => 'Function:app.ts:' + name + ' -> Method:app.ts:A.save#0',
       ),
     ],
@@ -2273,6 +2408,196 @@ export function mixed(items: [Items?]) { (items[0]?.[0])!.save(); }`,
     ['asserted', 'grouped', 'checked', 'nested', 'mixed'].map(
       (caller) => 'Function:cases.ts:' + caller + ' -> Method:items.ts:Saved.save#0',
     ),
+  );
+});
+
+it('validates indexes on both sides of a grouped call on replay', async () => {
+  const valid = ['continuous', 'optionalIndex', 'required', 'groupedElement'];
+  const invalid = ['broken', 'optionalCall', 'outside', 'unsafeElement'];
+  await assertCachedCalls(
+    {
+      'app.ts': `class Item { save() {} }
+class Getter { all(): [Item] { throw 0; } }
+type Maybe = [Getter?];
+function continuous(xs: Maybe) { xs[0]?.all()[0].save(); }
+function optionalIndex(xs: Maybe) { (xs[0]?.all())?.[0].save(); }
+function required(xs: [Getter]) { (xs[0]?.all())[0].save(); }
+function broken(xs: Maybe) { (xs[0]?.all())[0].save(); }
+function optionalCall(xs: Maybe) { (xs[0]?.all?.())[0].save(); }
+function outside(xs: [Getter]) { (xs[0]?.all())[1].save(); }
+function groupedElement(xs: Maybe) { (xs[0]?.all()[0])?.save(); }
+function unsafeElement(xs: Maybe) { (xs[0]?.all()[0]).save(); }`,
+    },
+    [
+      ...[...valid, ...invalid].map(
+        (name) => `Function:app.ts:${name} -> Method:app.ts:Getter.all#0`,
+      ),
+      ...valid.map((name) => `Function:app.ts:${name} -> Method:app.ts:Item.save#0`),
+    ],
+    ({ graph, repoPath, usedWorkerPool }) => {
+      const sites = locatedCalls(graph, new Set(['save'])).map(
+        ({ start, end }) => start + '-' + end,
+      );
+      assert.deepEqual(
+        new Set(sites),
+        new Set(['4:33-4:55', '5:36-5:62', '6:34-6:58', '10:37-10:62']),
+      );
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:7:29 TS2532',
+          'app.ts:8:35 TS2532',
+          'app.ts:9:33 TS2532',
+          'app.ts:9:48 TS2493',
+          'app.ts:11:36 TS2532',
+        ]);
+    },
+  );
+});
+
+it('checks explicit undefined in a required tuple slot at the declared owner', async () => {
+  const library = `class Hidden { save() {} }
+export type Rows = [Hidden | undefined];
+export type Named = [first: undefined | Hidden];`;
+  await assertCachedCalls(
+    {
+      'lib.ts': library,
+      'app.ts': `import type { Rows, Named } from './lib.js';
+class Hidden { save() {} }
+function direct(xs: Rows) { xs[0]?.save(); }
+function checked(xs: Rows) { if (xs[0]) xs[0].save(); }
+function named(xs: Named) { xs[0]!.save(); }
+function shadow<Hidden>(xs: Rows) { if (xs[0] !== undefined) xs[0].save(); }
+function alias(xs: Rows) { const item = xs[0]; item?.save(); }`,
+    },
+    ['direct', 'checked', 'named', 'shadow', 'alias'].map(
+      (name) => `Function:app.ts:${name} -> Method:lib.ts:Hidden.save#0`,
+    ),
+    assertCompilerCallSites,
+  );
+  await assertCachedCalls(
+    {
+      'lib.ts': library,
+      'app.ts': `import type { Rows, Named } from './lib.js';
+class Hidden { save() {} }
+class Other { save() {} }
+function direct(xs: Rows) { xs[0].save(); }
+function partial(xs: Named) { if (xs[0] !== null) xs[0].save(); }
+function absent(xs: Rows) { if (!xs[0]) xs[0]?.save(); }
+function cleared(xs: Rows) { xs[0] = undefined; xs[0]?.save(); }
+function alias(xs: Rows) { const item = xs[0]; item.save(); }
+function mixed(xs: [Hidden | Other | undefined]) { xs[0]?.save(); }
+function nullable(xs: [Hidden | null | undefined]) { if (xs[0] !== undefined) xs[0].save(); }`,
+    },
+    [],
+    ({ graph, repoPath, usedWorkerPool }) => {
+      assert.deepEqual(locatedCalls(graph, new Set(['save'])), []);
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:4:28 TS2532',
+          'app.ts:5:50 TS2532',
+          'app.ts:6:47 TS2339',
+          'app.ts:7:55 TS2339',
+          'app.ts:8:47 TS18048',
+          'app.ts:10:78 TS2531',
+        ]);
+    },
+  );
+});
+
+it('does not call a cleared literal slot through an optional chain', async () => {
+  const callers = ['other', 'separate', 'shadow', 'replaced', 'assigned', 'asserted'];
+  await assertCachedCalls(
+    {
+      'app.ts': `class Item { save() {} }
+class Getter { get(): Item { throw 0; } }
+type Rows = [Getter?];
+function cleared(xs: Rows) { xs[0] = undefined; xs[0]?.get().save(); }
+function guarded(xs: Rows) { if (xs[0]) { xs[0] = undefined; (xs[0]?.get()).save(); } }
+function voided(xs: Rows) { xs['0'] = void 0; xs[0]?.get?.().save(); }
+function other(xs: Rows, ys: Rows) { ys[0] = undefined; xs[0]?.get().save(); }
+function separate(xs: [Getter?, Getter?]) { xs[1] = undefined; xs[0]?.get().save(); }
+function shadow(xs: Rows, undefined: Getter) { xs[0] = undefined; xs[0]?.get().save(); }
+function replaced(xs: Rows, ys: Rows) { xs[0] = undefined; xs = ys; xs[0]?.get().save(); }
+function assigned(xs: Rows, next: Getter) { xs[0] = next; xs[0]?.get().save(); }
+function asserted(xs: Rows) { xs[0] = undefined; xs[0]!.get().save(); }`,
+    },
+    callers.flatMap((name) => [
+      `Function:app.ts:${name} -> Method:app.ts:Getter.get#0`,
+      `Function:app.ts:${name} -> Method:app.ts:Item.save#0`,
+    ]),
+    (result) => {
+      assert.equal(locatedCalls(result.graph, new Set(['get'])).length, callers.length);
+      assertCompilerCallSites(result, [
+        'app.ts:4:55 TS2339',
+        'app.ts:5:69 TS2339',
+        'app.ts:6:53 TS2339',
+      ]);
+    },
+  );
+});
+
+it('preserves a checked tuple slot across a grouped call', async () => {
+  const callers = ['truth', 'direct', 'checked', 'early', 'alternate'];
+  await assertCachedCalls(
+    {
+      'app.ts': `class Item { save() {} }
+class Getter { get(): Item { throw 0; } }
+type Maybe = [Getter?];
+function truth(xs: Maybe) { if (xs[0]) (xs[0]?.get()).save(); }
+function direct(xs: Maybe) { if (xs[0]) xs[0].get().save(); }
+function checked(xs: Maybe) { if (xs[0] !== undefined) (xs[0]?.get()).save(); }
+function early(xs: Maybe) { if (!xs[0]) return; (xs[0]?.get()).save(); }
+function alternate(xs: Maybe) { return xs[0] ? (xs[0]?.get()).save() : null; }`,
+    },
+    callers.flatMap((name) => [
+      `Function:app.ts:${name} -> Method:app.ts:Getter.get#0`,
+      `Function:app.ts:${name} -> Method:app.ts:Item.save#0`,
+    ]),
+    (result) => {
+      assert.equal(locatedCalls(result.graph, new Set(['save'])).length, callers.length);
+      assertCompilerCallSites(result);
+    },
+  );
+});
+
+it('rejects unreachable slots and keeps guards local to the checked read', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Item { save() {} }
+class Getter { get(): Item { throw 0; } }
+type Maybe = [Getter?];
+function negative(xs: Maybe) { if (!xs[0]) (xs[0]?.get()).save(); }
+function absent(xs: Maybe) { if (xs[0]) return; (xs[0]?.get()).save(); }
+function other(xs: Maybe, ys: Maybe) { if (ys[0]) (xs[0]?.get()).save(); }
+function slot(xs: [Getter?, Getter?]) { if (xs[1]) (xs[0]?.get()).save(); }
+function stale(xs: Maybe, ys: Maybe) { if (xs[0]) { xs = ys; (xs[0]?.get()).save(); } }
+function nested(xs: Maybe, ys: Maybe) { if (xs[0]) { const xs = ys; (xs[0]?.get()).save(); } }
+function shadow(xs: Maybe, undefined: Getter) { if (xs[0] !== undefined) (xs[0]?.get()).save(); }
+function nullable(xs: Maybe) { if (xs[0] !== null) (xs[0]?.get()).save(); }`,
+    },
+    ['other', 'slot', 'stale', 'nested', 'shadow', 'nullable'].map(
+      (name) => `Function:app.ts:${name} -> Method:app.ts:Getter.get#0`,
+    ),
+    ({ graph, repoPath, usedWorkerPool }) => {
+      const sites = locatedCalls(graph, new Set(['get'])).map(
+        ({ start, end }) => start + '-' + end,
+      );
+      assert.deepEqual(
+        new Set(sites),
+        new Set(['6:51-6:63', '7:52-7:64', '8:62-8:74', '9:69-9:81', '10:74-10:86', '11:52-11:64']),
+      );
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:4:51 TS2339',
+          'app.ts:5:56 TS2339',
+          'app.ts:6:50 TS2532',
+          'app.ts:7:51 TS2532',
+          'app.ts:8:61 TS2532',
+          'app.ts:9:68 TS2532',
+          'app.ts:10:73 TS2532',
+          'app.ts:11:51 TS2532',
+        ]);
+    },
   );
 });
 

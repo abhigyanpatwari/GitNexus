@@ -146,6 +146,7 @@ function defaultedSlot(
   const actual = typeof value === 'object' ? value : undefined;
   // An inferred default can introduce another owner. A nullish-only
   // initializer contributes no competing member declarations.
+  if (value === 'undefined' && spelling?.endsWith('?')) return source;
   if (spelling?.includes('|')) {
     if (inferred && (typeof value !== 'string' || !spelling.split(' | ').includes(value))) return;
     const declaredSpelling =
@@ -164,8 +165,8 @@ function defaultedSlot(
       return atSource(source, alias.source, alias.source.rawName);
     return source;
   }
-  if (actual && matchingDefault(actual.owner, source, indexes, inferred))
-    return actual.optional ? source : { ...source, declaredSpelling: undefined };
+  if (!actual || !matchingDefault(actual.owner, source, indexes, inferred)) return;
+  return actual.optional ? source : { ...source, declaredSpelling: undefined };
 }
 
 function projectedBinding(

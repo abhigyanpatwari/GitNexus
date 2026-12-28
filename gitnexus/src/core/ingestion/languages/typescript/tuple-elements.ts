@@ -160,6 +160,12 @@ export function tupleElement(
 function tupleLeaf(slot: string | undefined) {
   if (!slot) return;
   const element = slot.endsWith('?') ? slot.slice(0, -1) : slot;
+  // A required slot can contain undefined. Its read needs the same
+  // presence check as an optional slot, without changing tuple arity.
+  if (element.includes('|')) {
+    const present = presentTupleType(element, false);
+    if (present && present !== element && isNamedType(present)) return present + '?';
+  }
   if (isNamedType(element) || tupleElements(element) || writtenArrayElement(element)) return slot;
 }
 
