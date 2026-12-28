@@ -60,12 +60,11 @@ rules:
       # and claude-code-action sandboxes execution. Header comment documents.
       - claude.yml
 
-      # pull_request_target on the autolabel job needs `pull-requests:write`
-      # to apply labels. Mitigated by: release-drafter's autolabeler
-      # reads only `.github/release-drafter.yml` from the default branch,
-      # and the validate-title job (which runs untrusted `pull_request`
-      # context) holds no write permissions. Header comment documents.
-      - pr-labeler.yml
+      # pull_request_target allows labeling fork PRs. Release Drafter reads
+      # the default branch config and checkout fetches only the labeler at
+      # the trusted github.sha. Title validation is read-only. No job runs
+      # code from the PR head.
+      - labeler.yml
 
       # pull_request_target is required for a label request on fork PRs to
       # call the protected evaluator on main. This hosted handler checks

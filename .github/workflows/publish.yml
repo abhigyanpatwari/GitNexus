@@ -190,11 +190,9 @@ jobs:
           # ── Skip when the merge commit corresponds to a release ───────────
           # A default RC request on a release-PR commit should leave that SHA
           # for the stable tag. Check the subject and the PR's label:
-          #   1. HEAD subject matches `chore: release vX.Y.Z` (the canonical
-          #      release-PR title). Anchored to require the bare title or the
-          #      squash-merge `(#NNNN)` suffix exactly. Case-insensitive so
-          #      `Chore: Release v1.2.3` (IDE auto-capitalization) still
-          #      matches — prior commit-author conventions left the door open.
+          #   1. HEAD subject matches `chore(release): vX.Y.Z` or the legacy
+          #      `chore: release vX.Y.Z`. Both accept the squash-merge
+          #      `(#NNNN)` suffix and ignore case for IDE auto-capitalization.
           #   2. Squash-merged PR carries the `release` label.
           # Either match suppresses the rc build — stable releases publish on
           # the v-tag instead.
@@ -203,7 +201,7 @@ jobs:
           # though %s strips newlines, a crafted subject containing `::error::`
           # could forge log annotations.
           HEAD_SUBJECT_SAFE="${HEAD_SUBJECT//::/__}"
-          RELEASE_SUBJECT_RE='^chore:[[:space:]]*release[[:space:]]+v[0-9]+\.[0-9]+\.[0-9]+([[:space:]]+\(#[0-9]+\))?$'
+          RELEASE_SUBJECT_RE='^chore(\(release\):|:[[:space:]]*release)[[:space:]]+v[0-9]+\.[0-9]+\.[0-9]+([[:space:]]+\(#[0-9]+\))?$'
           shopt -s nocasematch
           if [[ "$HEAD_SUBJECT" =~ $RELEASE_SUBJECT_RE ]]; then
             shopt -u nocasematch
