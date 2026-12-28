@@ -482,6 +482,29 @@ describe('B1 — one-level template argument deduction (#1896)', () => {
 });
 
 describe('B2 — template type unifier & partial specialization ordering (#1896)', () => {
+  it.each([
+    ['0x100000000U', '4294967296u'],
+    ['0xffffffffffffffff', '18446744073709551615u'],
+    ['-4294967296ul', '18446744069414584320u'],
+    ['-0xffffffffffffffffu', '-18446744073709551615u'],
+  ])('round trips a deduced wide argument %s through a type spelling', (source, expected) => {
+    const term = parseCppTypeTerm('Box<' + source + '>');
+    if (!term) throw new Error('Expected a template-id');
+    const spelling = canonicalCppTypeTerm(term);
+    expect(spelling).toBe('Box<' + expected + '>');
+    expect(parseCppTypeTerm(spelling)).toEqual(term);
+  });
+
+  it('keeps sizeof of a fundamental type symbolic in both source and specialization patterns', () => {
+    const term = parseCppTypeTerm('Tag<sizeof(int)>', 'source');
+    expect(term).not.toBeNull();
+    expect(parseCppTypeTerm('Tag<sizeof(int)>')).toEqual(term);
+    expect(parseCppTypeTerm('Tag<sizeof(signed)>', new Set(['T']))).toEqual(term);
+    expect(parseCppTypeTerm('Tag<sizeof(T)>', new Set(['T']))).toBeNull();
+    expect(parseCppTypeTerm('Tag<sizeof(unsignedint)>')).toBeNull();
+    expect(parseCppTypeTerm('Tag<4>')).not.toEqual(term);
+  });
+
   it('canonicalizes east-const and west-const pointees identically while keeping top-level pointer const distinct', () => {
     const west = parseCppTypeTerm('const int*');
     const east = parseCppTypeTerm('int const*');
@@ -513,6 +536,17 @@ describe('B2 — template type unifier & partial specialization ordering (#1896)
     expect(normalizeCppTypeName('const Outer<const int*>::Inner*')).toBe(
       'Outer<const int*>::Inner',
     );
+  });
+
+  it('deduces the outer bound first and preserves the inner array type', () => {
+    const bindings = new Map<string, CppTypeTerm>();
+    const matrix = parseCppTypeTerm('int[3][4]');
+    expect(matrix && canonicalCppTypeTerm(matrix)).toBe('int[3][4]');
+    expect(unifyCppTypePattern('T[N]', 'int[3][4]', new Set(['T', 'N']), bindings)).toBe(true);
+    const element = bindings.get('T');
+    const bound = bindings.get('N');
+    expect(element && canonicalCppTypeTerm(element)).toBe('int[4]');
+    expect(bound && canonicalCppTypeTerm(bound)).toBe('3');
   });
 
   it('unifies pointer, array-bound, nested container, and repeated-param patterns', () => {

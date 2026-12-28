@@ -25,8 +25,18 @@ import {
   getOsPageSize,
   isPageSizeAwareLadybug,
 } from '../core/lbug/lbug-config.js';
-import { diagnoseExtensionLoad, extractExtensionPath } from '../core/lbug/extension-load-error.js';
+import {
+  diagnoseExtensionLoad,
+  extractExtensionPath,
+  reportsMissingWindowsModule,
+} from '../core/lbug/extension-load-error.js';
 import { resolveFtsVersionPair } from '../core/lbug/vendored-extension-path.js';
+import {
+  appliesToHost,
+  probeWindowsOpenSsl3Bounded,
+  windowsDllSearchDirs,
+  windowsOpenSslCheckLine,
+} from '../core/lbug/windows-openssl-probe.js';
 import {
   getExtensionInstallPolicy,
   resolveAnalyzeInstallPolicy,
@@ -308,6 +318,24 @@ export const doctorCommand = async () => {
   console.log('');
   console.log(t('doctor.capabilities'));
   console.log(`  ${label('doctor.labels.graphStore', 18)}${capabilities.graph}`);
+  // Windows error 126 does not name the missing DLL. Check for the OpenSSL 3
+  // DLLs the extensions import and name what is missing (#4812). Printed
+  // before the shared remedy, which leads with the VC++ runtime, and at most
+  // once, under the first extension that needs it.
+  let openSslChecked = false;
+  const printOpenSslCheck = (reason: string) => {
+    if (openSslChecked || !appliesToHost()) return;
+    openSslChecked = true;
+    // The lookups run in a child process with a time limit, so an unreachable
+    // mapped network drive cannot block doctor.
+    const search = windowsDllSearchDirs();
+    const line = windowsOpenSslCheckLine(
+      probeWindowsOpenSsl3Bounded(search.dirs),
+      reportsMissingWindowsModule(reason),
+      search.skipped,
+    );
+    console.log(`  ${padDisplayEnd('', 18)}${line}`);
+  };
   // Live LOAD probe, not the static platform capability — the static value
   // said "available" while analyze failed to load the extension (#2374).
   const ftsProbe = nativeCheck.ok
@@ -330,6 +358,7 @@ export const doctorCommand = async () => {
           extractExtensionPath(ftsProbe.reason),
           resolveFtsVersionPair(extractExtensionPath(ftsProbe.reason)),
         );
+    if (kind === 'missing_dependency') printOpenSslCheck(ftsProbe.reason);
     if (kind !== 'unknown') {
       console.log(`  ${padDisplayEnd('', 18)}${remedy}`);
     }
@@ -348,6 +377,7 @@ export const doctorCommand = async () => {
   if (!vectorProbe.loaded && vectorProbe.reason) {
     console.log(`  ${padDisplayEnd('', 18)}${vectorProbe.reason}`);
     const { kind, remedy } = diagnoseExtensionLoad(vectorProbe.reason, 'VECTOR');
+    if (kind === 'missing_dependency') printOpenSslCheck(vectorProbe.reason);
     if (kind !== 'unknown') {
       console.log(`  ${padDisplayEnd('', 18)}${remedy}`);
     }

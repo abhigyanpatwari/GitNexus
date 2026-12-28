@@ -5,23 +5,7 @@ import type { FieldExtractionConfig } from '../generic.js';
 import { hasKeyword } from './helpers.js';
 import { extractSimpleTypeName } from '../../type-extractors/shared.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
-import type { FieldVisibility } from '../../field-types.js';
-
-/**
- * Detect C++ access specifier (public:/private:/protected:) by walking
- * backwards from the field node through siblings.
- */
-function cppAccessSpecifier(node: SyntaxNode): FieldVisibility | undefined {
-  let sibling = node.previousNamedSibling;
-  while (sibling) {
-    if (sibling.type === 'access_specifier') {
-      const text = sibling.text.replace(':', '').trim();
-      if (text === 'public' || text === 'private' || text === 'protected') return text;
-    }
-    sibling = sibling.previousNamedSibling;
-  }
-  return undefined;
-}
+import { extractCppVisibility } from '../../languages/cpp/member-visibility.js';
 
 function extractFieldName(node: SyntaxNode): string | undefined {
   // field_declaration > declarator:(field_identifier | pointer_declarator > field_identifier)
@@ -74,13 +58,7 @@ export const cppConfig: FieldExtractionConfig = {
   extractName: extractFieldName,
   extractType: extractFieldType,
 
-  extractVisibility(node) {
-    const access = cppAccessSpecifier(node);
-    if (access) return access;
-    // struct default = public, class default = private
-    const parent = node.parent?.parent;
-    return parent?.type === 'struct_specifier' ? 'public' : 'private';
-  },
+  extractVisibility: extractCppVisibility,
 
   isStatic(node) {
     return hasKeyword(node, 'static');
