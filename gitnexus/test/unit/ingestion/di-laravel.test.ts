@@ -292,6 +292,20 @@ return [
       ),
     ).toEqual([]);
 
+    expect(
+      parseRegisteredProvidersFromTree(
+        parse('<?php return ([App\\Good::class]);'),
+        'bootstrap/providers.php',
+      ),
+    ).toEqual(['App.Good']);
+
+    expect(
+      parseRegisteredProvidersFromTree(
+        parse("<?php return (['providers' => [App\\Good::class]]);"),
+        'config/app.php',
+      ),
+    ).toEqual(['App.Good']);
+
     const config = `<?php
 return [
   'providers' => [
@@ -476,9 +490,9 @@ class AppServiceProvider extends ServiceProvider {
     const source = `<?php namespace App\\Providers;
 use Illuminate\\Support\\ServiceProvider;
 class AppServiceProvider extends ServiceProvider {
-  public array $bindings = [
+  public array $bindings = ([
     \\App\\Contracts\\Logger::class => \\App\\Services\\Debug::class,
-  ];
+  ]);
   public $singletons = [
     'App\\\\Contracts\\\\Clock' => \\App\\Services\\OtherClock::class,
   ];

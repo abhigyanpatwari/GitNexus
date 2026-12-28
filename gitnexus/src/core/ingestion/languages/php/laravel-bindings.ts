@@ -765,7 +765,8 @@ function providersArrayFromConfigApp(
   scopedImports: ScopedPhpImports,
 ): SyntaxNode | null {
   for (const ret of topLevelReturnStatements(tree.rootNode)) {
-    const value = ret.namedChildren.find((child) => child.type !== 'comment');
+    const rawValue = ret.namedChildren.find((child) => child.type !== 'comment');
+    const value = rawValue ? unwrapParentheses(rawValue) : undefined;
     if (value?.type !== 'array_creation_expression') continue;
     for (const elem of value.namedChildren) {
       if (elem.type !== 'array_element_initializer') continue;
@@ -798,7 +799,8 @@ export function parseRegisteredProvidersFromTree(
 
   if (rel.endsWith('bootstrap/providers.php')) {
     for (const node of topLevelReturnStatements(tree.rootNode)) {
-      const value = node.namedChildren.find((child) => child.type !== 'comment');
+      const rawValue = node.namedChildren.find((child) => child.type !== 'comment');
+      const value = rawValue ? unwrapParentheses(rawValue) : undefined;
       if (value?.type === 'array_creation_expression') {
         return extractClassConstantFqns(value, nameContextAt(value, scopedImports));
       }
@@ -821,7 +823,8 @@ function collectProviderPropertyUncertainAbstracts(
       if (elem.type !== 'property_element') continue;
       const propName = elem.childForFieldName('name')?.text;
       if (propName !== '$bindings' && propName !== '$singletons') continue;
-      const defaultValue = elem.childForFieldName('default_value');
+      const rawDefault = elem.childForFieldName('default_value');
+      const defaultValue = rawDefault ? unwrapParentheses(rawDefault) : undefined;
       if (defaultValue?.type !== 'array_creation_expression') continue;
       for (const item of defaultValue.namedChildren) {
         if (item.type !== 'array_element_initializer') continue;
