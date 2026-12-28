@@ -33,6 +33,7 @@ import type Parser from 'tree-sitter';
 
 import { isHardcodedIgnoredDirectoryAtPath } from '../../../../config/ignore-service.js';
 import { logger } from '../../../logger.js';
+import { isArrayElementIndex } from '../../utils/ecmascript-literals.js';
 import {
   NODE_REQUIRE_EXTENSIONS,
   NODE_TS_EXTENSIONS,
@@ -585,6 +586,14 @@ function selectTargets(
       return !conditions.typescript;
     }
     if ('conditions' in entry) {
+      // Object.entries puts array indices first. Node rejects the whole map
+      // before testing any condition, even inside a fallback array.
+      const first = entry.conditions[0]?.[0];
+      const index = Number(first);
+      if (!conditions.typescript && isArrayElementIndex(index) && String(index) === first) {
+        selected.push(null);
+        return true;
+      }
       return entry.conditions.some(([key, child]) => {
         if (activeCondition(key, conditions)) return terminal(child);
         if (!conditions.typescript || !key.startsWith('types@')) return false;

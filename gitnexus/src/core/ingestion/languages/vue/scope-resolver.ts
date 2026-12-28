@@ -132,6 +132,7 @@ const vueScopeResolver: ScopeResolver = {
   moduleExports: typescriptModuleExports,
   resolveDependentReferences: typescriptScopeResolver.resolveDependentReferences,
   resolveUnqualifiedCall: typescriptScopeResolver.resolveUnqualifiedCall,
+  postResolutionBindingSites: typescriptScopeResolver.postResolutionBindingSites,
   resolveNamespaceCall: typescriptScopeResolver.resolveNamespaceCall,
   exclusiveWildcardReexports: true,
 

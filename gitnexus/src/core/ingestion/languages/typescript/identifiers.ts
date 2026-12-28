@@ -3,6 +3,8 @@ import { opaqueSpans } from '../../utils/type-parameters.js';
 import { legacyNumericPropertyValue } from '../javascript/numeric-properties.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 
+export { isArrayElementIndex } from '../../utils/ecmascript-literals.js';
+
 /** Skip only whitespace and comments recognized by the grammar. */
 export function afterTrivia(root: SyntaxNode, source: string, at: number) {
   while (at < source.length) {
@@ -210,11 +212,6 @@ export function numericLiteralValue(spelling: string): number | bigint | undefin
   }
   const value = Number(digits);
   return sign === '-' ? -value : value;
-}
-
-/** Numeric keys outside this range are ordinary properties on ECMAScript arrays. */
-export function isArrayElementIndex(value: number | bigint | undefined): boolean {
-  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value < 0xffffffff;
 }
 
 /**

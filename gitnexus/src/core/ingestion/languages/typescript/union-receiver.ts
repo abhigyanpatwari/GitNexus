@@ -16,6 +16,7 @@ import {
   findAllCallableBindingsInScope,
   findClassBindingInScope,
   findReceiverTypeBinding,
+  findValueBindingInScope,
   isShapeLike,
   lookupNameClaim,
 } from '../../scope-resolution/scope/walkers.js';
@@ -476,21 +477,38 @@ function literalScope(name: string, source: TypeRef, indexes: ScopeResolutionInd
     )
       literal = child;
   }
-  return literal;
+  return literal && { scope: literal, owner: def.nodeId, name };
+}
+
+// The initializer registers its own allocation before a const is readable.
+// Match the declaration as property dispatch does. A copy may still alias it.
+function differentLiteralOwner(
+  scope: ScopeId,
+  name: string,
+  owner: string,
+  indexes: ScopeResolutionIndexes,
+) {
+  const target = findValueBindingInScope(scope, name, indexes);
+  return target?.type === 'Const' && target.freshObject && target.nodeId !== owner;
 }
 
 function literalRegistration(
   refs: readonly ReferenceSite[],
-  scope: ScopeId,
-  name: string,
+  { scope, owner, name }: NonNullable<ReturnType<typeof literalScope>>,
+  indexes: ScopeResolutionIndexes,
   member: string,
   key?: string,
 ) {
   let selected: ReferenceSite | undefined;
   let excluded = false;
   for (const value of refs) {
-    if (value.propertyOwner?.name === name && value.propertyKey === member) return;
-    if (value.kind !== 'value-ref' || value.inScope !== scope || value.propertyOwner) continue;
+    if (
+      value.propertyOwner?.name === name &&
+      value.propertyKey === member &&
+      !differentLiteralOwner(value.inScope, name, owner, indexes)
+    )
+      return;
+    if (value.kind !== 'value-ref' || value.inScope !== scope.id || value.propertyOwner) continue;
     if (value.propertyKey === key) excluded = true;
     if (value.propertyKey === member) {
       if (selected || value.explicitReceiver) return;
@@ -512,9 +530,9 @@ export function guardedObjectMember(
 ) {
   const literal = literalScope(name, source, indexes);
   if (!literal) return;
-  const refs = guard.sites.get(literal.filePath);
+  const refs = guard.sites.get(literal.scope.filePath);
   if (!refs) return;
-  const selected = literalRegistration(refs, literal.id, name, site.name, guard.key);
+  const selected = literalRegistration(refs, literal, indexes, site.name, guard.key);
   if (selected === null) return null;
   if (!selected) return;
   const targets = findAllCallableBindingsInScope(selected.inScope, selected.name, indexes, {

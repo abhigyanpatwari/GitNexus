@@ -709,3 +709,28 @@ void handlers;
     assert.deepEqual(globalDispatch(component(), 'App.vue'), []);
   });
 });
+
+it('distinguishes shadowed object writes when narrowing a collection union', async () => {
+  const registry = `export function add(x: string) { return x; }
+function decoy(x: string) { return x; }
+export const handlers = { add };
+export type Both = Set<string> | typeof handlers;`;
+  const files = {
+    'lib.ts':
+      registry +
+      `
+export function update() {
+  const handlers = { add };
+  return () => { handlers.add = decoy; };
+}`,
+    'written.ts':
+      registry +
+      `
+export function update() { handlers.add = decoy; }`,
+    'app.ts': `import type { Both } from './lib';
+import type { Both as Written } from './written';
+export function valid(x: Both) { if ('size' in x) return; x.add('x'); }
+export function changed(x: Written) { if ('size' in x) return; x.add('x'); }`,
+  };
+  await assertCachedCalls(files, ['Function:app.ts:valid -> Function:lib.ts:add']);
+});

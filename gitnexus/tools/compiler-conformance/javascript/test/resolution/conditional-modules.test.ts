@@ -1865,3 +1865,72 @@ it('stops private imports at malformed package manifests inside and beyond the w
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it('rejects array-index conditions only in selected maps under both Node loaders', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-index-conditions-'));
+  try {
+    const target = './entry.js';
+    const bad = { '0': './other.js', default: target };
+    const maps = {
+      zero: bad,
+      last: { default: target, '4294967294': './other.js' },
+      nested: [{ node: bad }, './other.js'],
+      inactive: { unused: bad, default: target },
+      ordinary: {
+        '01': './other.js',
+        '-0': './other.js',
+        '4294967295': './other.js',
+        default: target,
+      },
+    };
+    const paths = (prefix: string) =>
+      Object.fromEntries(Object.entries(maps).map(([name, value]) => [prefix + name, value]));
+    const draw = 'exports.draw = function draw() {};';
+    const files: Record<string, string> = {
+      'package.json': JSON.stringify({
+        name: 'palette',
+        type: 'commonjs',
+        imports: paths('#'),
+        exports: paths('./'),
+      }),
+      'entry.js': draw,
+      'other.js': draw,
+    };
+    const expected: string[] = [];
+    const specs: string[] = [];
+    for (const [source, prefix] of [
+      ['internal', '#'],
+      ['self', 'palette/'],
+    ]) {
+      for (const key of Object.keys(maps)) {
+        const spec = prefix + key;
+        const file = source + '-' + key;
+        specs.push(spec);
+        files[file + '.mjs'] = `import {draw} from '${spec}'; export function render(){draw()}`;
+        files[file + '.cjs'] = `const {draw}=require('${spec}'); function render(){draw()}`;
+        if (key === 'inactive' || key === 'ordinary') expected.push(file + '.mjs', file + '.cjs');
+      }
+    }
+    writeFixtureRepo(root, files);
+    const invalid = ['ERR_INVALID_PACKAGE_CONFIG', 'ERR_INVALID_PACKAGE_CONFIG'];
+    const valid = ['entry.js', 'entry.js'];
+    const targets = [invalid, invalid, invalid, valid, valid];
+    assert.deepEqual(nodeTargets(root, specs), [...targets, ...targets]);
+    const { graph } = await runPipelineFromRepo(root, () => {});
+    const edges = (kind: 'IMPORTS' | 'CALLS') =>
+      Array.from(
+        graph.iterRelationshipsByType(kind),
+        (e) => e.sourceId + ' -> ' + e.targetId,
+      ).sort();
+    assert.deepEqual(
+      edges('IMPORTS'),
+      expected.map((f) => 'File:' + f + ' -> File:entry.js').sort(),
+    );
+    assert.deepEqual(
+      edges('CALLS'),
+      expected.map((f) => 'Function:' + f + ':render -> Function:entry.js:draw').sort(),
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

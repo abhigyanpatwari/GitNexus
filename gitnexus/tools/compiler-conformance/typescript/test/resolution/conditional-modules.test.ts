@@ -2164,3 +2164,28 @@ it('allows a bundler workspace to provide a bare builtin name while Node keeps i
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it('keeps the compiler fallback for array-index conditions in NodeNext', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-typed-index-conditions-'));
+  try {
+    const target = { '0': './other.js', default: './entry.js' };
+    writeFixtureRepo(root, {
+      'tsconfig.json': JSON.stringify({ compilerOptions: { ...options, ...node } }),
+      'package.json': JSON.stringify({
+        name: 'palette',
+        type: 'module',
+        exports: target,
+        imports: { '#api': target },
+      }),
+      'entry.ts': draw,
+      'other.ts': draw,
+      'app.mts': `import { draw as a } from 'palette';
+import { draw as b } from '#api';
+export function use() { return a() + b(); }`,
+    });
+    const { counts } = await compareProject(root, { workerPoolSize: 1 });
+    assert.equal(counts.CALLS, 2);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

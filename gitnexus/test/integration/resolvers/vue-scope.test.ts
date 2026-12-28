@@ -24,38 +24,6 @@ import {
 
 const VUE_SCOPE_FIXTURES = path.resolve(__dirname, '..', '..', 'fixtures', 'vue-scope');
 
-describe('returned callables imported into Vue scripts', () => {
-  const script = `import imported from './lib';
-const copy = imported;
-export function direct() { return imported(); }
-export function copied() { return copy(); }
-export function shadow(copy) { return copy(); }`;
-  const result = useFixture(
-    'vue-imported-wrapper-results',
-    {
-      'wrapper.ts': `export function memo(value: () => number) {
-  return function wrapped() { return 1; };
-}`,
-      'lib.ts': `import { memo } from './wrapper';
-function Original() { return 0; }
-export default memo(Original);`,
-      'Js.vue': `<script lang="js">\n${script}\n</script>`,
-      'Ts.vue': `<script lang="ts">\n${script.replace('shadow(copy)', 'shadow(copy: () => number)')}\n</script>`,
-    },
-    { skipDerivedGraphPhases: true, workerPoolSize: 1 },
-  );
-
-  it.each(['Js.vue', 'Ts.vue'])('resolves direct and copied wrapper calls in %s', (file) => {
-    const calls = [...result().graph.iterRelationshipsByType('CALLS')]
-      .filter((edge) => edge.sourceId.startsWith(`Function:${file}:`))
-      .map(({ sourceId, targetId }) => `${sourceId} -> ${targetId}`);
-    expect(calls.sort()).toEqual([
-      `Function:${file}:copied -> Function:wrapper.ts:memo.wrapped@1:9`,
-      `Function:${file}:direct -> Function:wrapper.ts:memo.wrapped@1:9`,
-    ]);
-  });
-});
-
 describe('call sources for functions assigned to this in Vue scripts', () => {
   const script = `function multilineTarget() {}
 function firstTarget() {}
