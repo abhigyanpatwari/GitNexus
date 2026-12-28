@@ -140,6 +140,49 @@ return [
     expect(
       parseRegisteredProvidersFromTree(parse(duplicateProvidersConfig), 'config/app.php'),
     ).toEqual(['App.Providers.NewProvider']);
+
+    const unpackedOverrideConfig = `<?php
+return [
+  'providers' => [
+    App\\Providers\\OldProvider::class,
+  ],
+  ...$overrides,
+];`;
+    expect(
+      parseRegisteredProvidersFromTree(parse(unpackedOverrideConfig), 'config/app.php'),
+    ).toEqual([]);
+
+    expect(
+      parseRegisteredProvidersFromTree(
+        parse('<?php return loadProviders(); return [App\\Providers\\OldProvider::class];'),
+        'bootstrap/providers.php',
+      ),
+    ).toEqual([]);
+
+    expect(
+      parseRegisteredProvidersFromTree(
+        parse(
+          "<?php return loadConfig(); return ['providers' => [App\\Providers\\OldProvider::class]];",
+        ),
+        'config/app.php',
+      ),
+    ).toEqual([]);
+
+    expect(
+      parseRegisteredProvidersFromTree(
+        parse(
+          '<?php return [0 => App\\Providers\\OldProvider::class, 0 => App\\Providers\\NewProvider::class];',
+        ),
+        'bootstrap/providers.php',
+      ),
+    ).toEqual(['App.Providers.NewProvider']);
+
+    expect(
+      parseRegisteredProvidersFromTree(
+        parse('<?php return [0 => App\\Providers\\OldProvider::class, 0 => null];'),
+        'bootstrap/providers.php',
+      ),
+    ).toEqual([]);
   });
 
   it('drops competing unconditional bindings for the same abstract', () => {

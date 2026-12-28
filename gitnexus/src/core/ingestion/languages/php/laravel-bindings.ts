@@ -671,25 +671,78 @@ function unwrapParentheses(node: SyntaxNode): SyntaxNode {
   return current;
 }
 
+function phpArrayEntryKey(
+  keyNode: SyntaxNode,
+): { readonly key: string; readonly intValue: number | null } | null {
+  const unwrapped = unwrapParentheses(keyNode);
+  if (unwrapped.type === 'integer') {
+    const n = Number(unwrapped.text);
+    if (!Number.isSafeInteger(n)) return null;
+    return { key: `i:${n}`, intValue: n };
+  }
+  if (
+    unwrapped.type === 'string' ||
+    (unwrapped.type === 'encapsed_string' &&
+      unwrapped.namedChildren.every(
+        (c) => c.type === 'string_content' || c.type === 'escape_sequence' || c.type === 'comment',
+      ))
+  ) {
+    const strKey = arrayKeyText(unwrapped);
+    if (strKey === null) return null;
+    if (/^(?:0|-?[1-9]\d*)$/.test(strKey)) {
+      const n = Number(strKey);
+      if (Number.isSafeInteger(n)) return { key: `i:${n}`, intValue: n };
+    }
+    return { key: `s:${strKey}`, intValue: null };
+  }
+  return null;
+}
+
 /** Extract unconditional `Foo::class` provider entries from a PHP array literal. */
 export function extractClassConstantFqns(arrayNode: SyntaxNode, context: PhpNameContext): string[] {
   if (arrayNode.type !== 'array_creation_expression') return [];
-  const fqns: string[] = [];
+  const byKey = new Map<string, string | null>();
+  let nextIntKey = 0;
   for (const elem of arrayNode.namedChildren) {
     if (elem.type !== 'array_element_initializer') continue;
     const parts = elem.namedChildren.filter((child) => child.type !== 'comment');
     if (parts.length === 0 || parts.length > 2) continue;
+    if (parts.length === 1 && parts[0]!.type === 'variadic_unpacking') {
+      byKey.clear();
+      continue;
+    }
+    let key: string;
+    if (parts.length === 1) {
+      key = `i:${nextIntKey}`;
+      nextIntKey++;
+    } else {
+      const parsedKey = phpArrayEntryKey(parts[0]!);
+      if (parsedKey === null) {
+        byKey.clear();
+        continue;
+      }
+      key = parsedKey.key;
+      if (parsedKey.intValue !== null && parsedKey.intValue >= nextIntKey) {
+        nextIntKey = parsedKey.intValue + 1;
+      }
+    }
     const rawValue = parts[parts.length - 1];
-    if (!rawValue) continue;
-    const value = unwrapParentheses(rawValue);
-    if (value.type !== 'class_constant_access_expression') continue;
-    const raw = classConstantReferenceText(value);
-    if (raw === null) continue;
-    const resolved = resolveType(raw, {
-      namespace: phpNamespaceOf(value),
-      imports: context.imports,
-    });
-    if (resolved !== null) fqns.push(resolved);
+    const value = rawValue ? unwrapParentheses(rawValue) : undefined;
+    let resolved: string | null = null;
+    if (value?.type === 'class_constant_access_expression') {
+      const raw = classConstantReferenceText(value);
+      if (raw !== null) {
+        resolved = resolveType(raw, {
+          namespace: phpNamespaceOf(value),
+          imports: context.imports,
+        });
+      }
+    }
+    byKey.set(key, resolved);
+  }
+  const fqns: string[] = [];
+  for (const fqn of byKey.values()) {
+    if (fqn !== null) fqns.push(fqn);
   }
   return fqns;
 }
@@ -786,26 +839,32 @@ function providersArrayFromConfigApp(
   tree: { rootNode: SyntaxNode },
   scopedImports: ScopedPhpImports,
 ): SyntaxNode | null {
-  for (const ret of topLevelReturnStatements(tree.rootNode)) {
-    const rawValue = ret.namedChildren.find((child) => child.type !== 'comment');
-    const value = rawValue ? unwrapParentheses(rawValue) : undefined;
-    if (value?.type !== 'array_creation_expression') continue;
-    let lastProvidersValue: SyntaxNode | null = null;
-    for (const elem of value.namedChildren) {
-      if (elem.type !== 'array_element_initializer') continue;
-      const parts = elem.namedChildren.filter((child) => child.type !== 'comment');
-      if (parts.length !== 2) continue;
-      const keyText = arrayKeyText(parts[0]!);
-      if (keyText !== 'providers') continue;
-      lastProvidersValue = unwrapParentheses(parts[1]!);
+  const firstReturn = topLevelReturnStatements(tree.rootNode)[0];
+  if (!firstReturn) return null;
+  const rawValue = firstReturn.namedChildren.find((child) => child.type !== 'comment');
+  const value = rawValue ? unwrapParentheses(rawValue) : undefined;
+  if (value?.type !== 'array_creation_expression') return null;
+  let lastProvidersValue: SyntaxNode | null = null;
+  for (const elem of value.namedChildren) {
+    if (elem.type !== 'array_element_initializer') continue;
+    const parts = elem.namedChildren.filter((child) => child.type !== 'comment');
+    if (parts.length === 1 && parts[0]!.type === 'variadic_unpacking') {
+      lastProvidersValue = null;
+      continue;
     }
-    if (lastProvidersValue !== null) {
-      if (lastProvidersValue.type === 'array_creation_expression') return lastProvidersValue;
-      return mergedProvidersArrayFromDefaultProviders(lastProvidersValue, scopedImports);
+    if (parts.length !== 2) continue;
+    const keyNode = unwrapParentheses(parts[0]!);
+    const keyText = arrayKeyText(keyNode);
+    if (keyText === null) {
+      if (keyNode.type !== 'integer') lastProvidersValue = null;
+      continue;
     }
-    break;
+    if (keyText !== 'providers') continue;
+    lastProvidersValue = unwrapParentheses(parts[1]!);
   }
-  return null;
+  if (lastProvidersValue === null) return null;
+  if (lastProvidersValue.type === 'array_creation_expression') return lastProvidersValue;
+  return mergedProvidersArrayFromDefaultProviders(lastProvidersValue, scopedImports);
 }
 
 export function parseRegisteredProvidersFromTree(
@@ -823,12 +882,12 @@ export function parseRegisteredProvidersFromTree(
   }
 
   if (rel.endsWith('bootstrap/providers.php')) {
-    for (const node of topLevelReturnStatements(tree.rootNode)) {
-      const rawValue = node.namedChildren.find((child) => child.type !== 'comment');
-      const value = rawValue ? unwrapParentheses(rawValue) : undefined;
-      if (value?.type === 'array_creation_expression') {
-        return extractClassConstantFqns(value, nameContextAt(value, scopedImports));
-      }
+    const firstReturn = topLevelReturnStatements(tree.rootNode)[0];
+    if (!firstReturn) return [];
+    const rawValue = firstReturn.namedChildren.find((child) => child.type !== 'comment');
+    const value = rawValue ? unwrapParentheses(rawValue) : undefined;
+    if (value?.type === 'array_creation_expression') {
+      return extractClassConstantFqns(value, nameContextAt(value, scopedImports));
     }
   }
 
