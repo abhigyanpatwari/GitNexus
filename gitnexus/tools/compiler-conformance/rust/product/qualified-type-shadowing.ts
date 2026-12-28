@@ -46,8 +46,8 @@ impl<const factory: usize> ConstHolder<factory> { fn struct_const_parameter() { 
           result.graph.getNode(edge.targetId)?.properties.name === 'm',
       )
       .map((edge) => edge.targetId);
-  it('does not borrow a module through a local type alias', () => {
-    expect(targets('type_alias')).toEqual([]);
+  it('resolves the local alias to Other instead of the shadowed factory module', () => {
+    expect(targets('type_alias')).toEqual(['Function:main.rs:Other.m#0']);
   });
   it('does not borrow a module through a type parameter', () => {
     expect(targets('type_parameter')).toEqual([]);

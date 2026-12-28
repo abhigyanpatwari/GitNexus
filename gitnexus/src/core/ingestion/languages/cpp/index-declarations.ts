@@ -1,9 +1,10 @@
-import type { ScopeId, SymbolDefinition } from 'gitnexus-shared';
+import type { ScopeId, SourcePosition, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 import {
   findClassBindingInScope,
   lookupNameClaim,
+  moduleScopeIdOf,
   resolveQualifiedClassSpelling,
 } from '../../scope-resolution/scope/walkers.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
@@ -15,7 +16,9 @@ import {
   CPP_FUNDAMENTAL_POINTEE,
   CPP_STANDARD_INDEX_CONTAINER,
   isCppIndexContainerLookalike,
+  stripCppSpecifiers,
 } from './interpret.js';
+import { cppSubscriptAlias, cppSubscriptApplication } from './type-aliases.js';
 import { cppClassScopeId, cppQualifiedTypeLookupSpelling } from './using-bindings.js';
 
 const INDEXABLE_MEMBER_DECLARATIONS = new Set([
@@ -29,7 +32,14 @@ type Route = Extract<ElementAccessRoute, { kind: 'index' }>;
 interface Subscript {
   readonly key: string;
   readonly result: string;
+  readonly resultAt?: SourcePosition;
   readonly isConst: boolean;
+}
+
+/** The declaring class is only needed for a fixed template result.
+ * Keep workspace-specific evidence out of the cached subscript facts. */
+interface CppIndexSubscript extends Subscript {
+  readonly fixedScope?: ScopeId;
 }
 
 export interface CppIndexDeclaration {
@@ -135,7 +145,13 @@ function valueSubscript(member: SyntaxNode, key: string): Subscript | undefined 
   )
     return;
   if (fn.namedChildren.some((n) => n.type === 'ref_qualifier' || n.text === 'volatile')) return;
-  return { key, result: result.text, isConst: fn.namedChildren.some((n) => n.text === 'const') };
+  const { row, column } = result.startPosition;
+  return {
+    key,
+    result: result.text,
+    resultAt: { startLine: row + 1, startCol: column },
+    isConst: fn.namedChildren.some((n) => n.text === 'const'),
+  };
 }
 
 function collectSubscript(
@@ -232,7 +248,9 @@ function indexableMembers(members: SyntaxNode) {
   let accessible = members.parent?.type === 'struct_specifier';
   const conversions: Conversion[] = [];
   for (const member of members.namedChildren) {
-    if (member.isExtra) continue;
+    // A type declaration contributes neither a conversion nor a subscript.
+    if (member.isExtra || member.type === 'alias_declaration' || member.type === 'type_definition')
+      continue;
     if (member.type === 'access_specifier') {
       accessible = member.text === 'public';
       continue;
@@ -424,8 +442,21 @@ function qualifiedIndexSite(name: string, via: Route) {
   );
   if (expanded === null) return;
   const spelling = expanded ?? rawName;
+  const separator = spelling.lastIndexOf('::');
+  const tail = spelling.slice(separator + 2);
+  // A leading :: with no namespace selects the global binding directly.
+  // Normalizing it as a qualified path would leave only the leaf.
+  if (separator === 0) {
+    const root = moduleScopeIdOf(scope, indexes);
+    if (!root) return;
+    const def = findClassBindingInScope(root, tail, indexes, undefined, {
+      purpose: 'type',
+      position,
+      uniqueQualifiedNameFallback: false,
+    });
+    return classIndexSite(tail, def, indexes);
+  }
   const def = resolveQualifiedClassSpelling(scope, spelling, indexes);
-  const tail = spelling.slice(spelling.lastIndexOf('::') + 2);
   return classIndexSite(tail, def, indexes);
 }
 
@@ -470,7 +501,10 @@ function templateIndexSite(head: string, via: Route, indexes: ScopeResolutionInd
 
 /** A fixed result has to name the same class at both sites. A bare template
  * parameter instead takes the argument written on this specialization. */
-export function cppIndexSubscripts(name: string, via: Route): readonly Subscript[] | undefined {
+export function cppIndexSubscripts(
+  name: string,
+  via: Route,
+): readonly CppIndexSubscript[] | undefined {
   const open = name.indexOf('<');
   if (open < 0) {
     const declaration = cppIndexDeclaration(name, via);
@@ -489,20 +523,77 @@ export function cppIndexSubscripts(name: string, via: Route): readonly Subscript
   if (entries?.some((entry) => entry.fact.kind === 'specialization')) return;
   const scope = cppClassScopeId(indexes, site.def.nodeId);
   if (!scope) return;
-  const resolved: Subscript[] = [];
-  for (const method of methods) {
-    const { result } = method;
-    const slot = parameters.findIndex((param) => param.name === result);
-    if (slot >= 0) {
-      resolved.push({ ...method, result: args[slot] });
-      continue;
-    }
-    const visible = resolveIndexSite(result, via);
-    if (!visible || !sameIndexSite(visible, findClassBindingInScope(scope, result, indexes)))
-      return;
-    resolved.push(method);
+  return methods.map((method) => {
+    const slot = parameters.findIndex((param) => param.name === method.result);
+    return slot < 0 ? { ...method, fixedScope: scope } : { ...method, result: args[slot] };
+  });
+}
+
+// Forward only a primary with a usable operator[]. Otherwise the generic
+// element heuristic could mistake the last argument for the return type.
+function indexApplication(
+  alias: NonNullable<ReturnType<typeof cppSubscriptAlias>>,
+  indexes: ScopeResolutionIndexes,
+) {
+  const { target, template, cv } = alias;
+  if (!template || target.templateArguments || cv?.includes('volatile')) return;
+  const application = cppSubscriptApplication(template, indexes);
+  if (!application) return;
+  const { scope, type } = application;
+  const open = type.indexOf('<');
+  if (open < 0) return;
+  const head = stripCppSpecifiers(type.slice(0, open));
+  const name = head.slice(head.lastIndexOf(':') + 1);
+  const methods = classIndexSite(name, target, indexes)?.fact.subscripts;
+  if (!methods?.some((entry) => cv !== 'const' || entry.isConst)) return;
+  const prefix = cv === 'const' ? 'const ' : '';
+  return { definition: target, scope, type: prefix + head + type.slice(open) };
+}
+
+// A following subscript needs the application as written at the alias.
+// For the final member, keep the concrete class even if a namesake is
+// visible at the call or the template argument was explicitly qualified.
+function indexValueBinding(
+  name: string,
+  alias: ReturnType<typeof cppSubscriptAlias>,
+  via: Route,
+  indexes: ScopeResolutionIndexes,
+) {
+  if (!via.selectedMember && alias?.template) return indexApplication(alias, indexes);
+  const definition = alias?.target ?? qualifiedIndexSite(name, via)?.def;
+  if (!definition) return;
+  const id = cppClassScopeId(indexes, definition.nodeId);
+  const scope = id && indexes.scopeTree.getScope(id)?.parent;
+  const type = definition.qualifiedName ?? name;
+  if (scope) return { definition, scope, type: type.slice(type.lastIndexOf('.') + 1) };
+}
+
+/** A fixed result is looked up at the selected overload's declaration.
+ * Spelling-only consumers still need proof at the container binding. */
+export function cppIndexValueType(
+  container: string,
+  name: string,
+  selected: CppIndexSubscript,
+  via: Route,
+) {
+  const ctx = via.declarationContext;
+  if (!ctx) return;
+  const { fixedScope, resultAt } = selected;
+  const alias = cppSubscriptAlias(name, container, fixedScope, ctx, resultAt);
+  if (alias === null || alias?.indirection) return;
+  if (via.elementResult && (alias || name.includes('::'))) {
+    const binding = indexValueBinding(name, alias, via, ctx.indexes);
+    if (!binding) return;
+    via.elementResult.binding = binding;
+    return { type: binding.type, cv: alias?.cv };
   }
-  return resolved;
+  const type = alias?.target.qualifiedName ?? name;
+  const visible = resolveIndexSite(type, via);
+  if (visible?.fact.kind !== 'class') return;
+  if (alias) return sameIndexSite(visible, alias.target) ? { type, cv: alias.cv } : undefined;
+  if (fixedScope && !sameIndexSite(visible, findClassBindingInScope(fixedScope, name, ctx.indexes)))
+    return;
+  return { type };
 }
 
 function resolveIndexSite(name: string, via: Route): IndexSite | undefined {
