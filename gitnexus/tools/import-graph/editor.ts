@@ -1,8 +1,16 @@
 /**
  * The two import rules share a snapshot of saved files per source root.
- * An unsaved edit only affects the results for its own source object.
+ * An unsaved edit only affects the results for its own lint pass.
  */
-import { closeSync, fstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
+import {
+  closeSync,
+  fstatSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  type BigIntStats,
+} from 'node:fs';
 import path from 'node:path';
 import { planCycleFixes, type Edit } from './cycle-fixes.js';
 import * as baseline from './import-boundary-baseline.js';
@@ -10,15 +18,20 @@ import * as scanner from './source-import-graph.js';
 import type { ImportKind, ImportSite, SourceImport } from './source-import-graph.js';
 
 const SOURCE_ROOT = path.resolve(import.meta.dirname, '../../src');
-const REFRESH_MS = 2000;
 
 /** The real path, so a checkout opened through a symlink matches the scan; a new file's folder is resolved instead. */
 function realPath(file: string): string {
-  try {
-    return realpathSync.native(file);
-  } catch {
-    const dir = path.dirname(file);
-    return dir === file ? file : path.join(realPath(dir), path.basename(file));
+  let current = file;
+  let missing = '';
+  for (;;) {
+    try {
+      return path.join(realpathSync.native(current), missing);
+    } catch {
+      const dir = path.dirname(current);
+      if (dir === current) return file;
+      missing = path.join(path.basename(current), missing);
+      current = dir;
+    }
   }
 }
 
@@ -34,27 +47,31 @@ interface CacheEntry extends FileImports {
 interface DiskGraph {
   byFile: Map<string, CacheEntry>;
   sourceFiles: Set<string>;
-  checkedAt: number;
   analysis?: Analysis;
-  results: WeakMap<object, ImportGraph>;
 }
 
 const diskGraphs = new Map<string, DiskGraph>();
+
+function fileVersion({ dev, ino, size, mtimeNs, ctimeNs }: BigIntStats) {
+  return `${dev}:${ino}:${size}:${mtimeNs}:${ctimeNs}`;
+}
 
 /** Read metadata and text from the same file, even if an editor replaces it.
  * Modification time alone misses a checkout that preserves timestamps.
  */
 function readSource(file: string, previous?: CacheEntry) {
+  if (previous?.version && fileVersion(statSync(file, { bigint: true })) === previous.version)
+    return previous;
   const fd = openSync(file, 'r');
   try {
-    const { dev, ino, size, mtimeNs, ctimeNs } = fstatSync(fd, { bigint: true });
-    const version = `${dev}:${ino}:${size}:${mtimeNs}:${ctimeNs}`;
-    if (previous?.version === version) return previous;
+    const stats = fstatSync(fd, { bigint: true });
     // Two quick writes can share even ctime. Re-read recent files on the next
     // refresh before trusting their metadata (https://git-scm.com/docs/racy-git).
-    const cutoff = performance.timeOrigin + performance.now() - REFRESH_MS;
-    const recent = Number(ctimeNs / 1_000_000n) >= cutoff;
-    return { version: recent ? undefined : version, text: readFileSync(fd, 'utf8') };
+    const cutoff = performance.timeOrigin + performance.now() - 2_000;
+    const recent = Number(stats.ctimeMs) >= cutoff;
+    const text = readFileSync(fd, 'utf8');
+    if (recent && previous?.text === text) return previous;
+    return { version: recent ? undefined : fileVersion(stats), text };
   } finally {
     closeSync(fd);
   }
@@ -105,8 +122,6 @@ export function diskGraph(root: string): DiskGraph {
     byFile,
     sourceFiles,
     analysis: unchanged ? previous.analysis : undefined,
-    checkedAt: Date.now(),
-    results: new WeakMap(),
   };
   diskGraphs.set(root, graph);
   return graph;
@@ -135,7 +150,6 @@ interface Finding {
 }
 
 interface ImportGraph {
-  file: string;
   layer: Finding[];
   cycles: Finding[];
 }
@@ -189,7 +203,7 @@ function findings(
       cycles.push({ site, messageId: 'cycle', data, edits });
     }
   }
-  return { file, layer, cycles };
+  return { layer, cycles };
 }
 
 /** Preview edits together. A new file can redirect any saved import, including a package main. */
@@ -230,13 +244,7 @@ export function importGraphFor(
   if (file.startsWith('../') || path.isAbsolute(file) || !scanner.SOURCE_FILE.test(file)) {
     return undefined;
   }
-  // Only ESLint batches reads. A patch preview must see the previous extraction immediately.
-  const saved = diskGraphs.get(root);
-  const graph = saved && Date.now() - saved.checkedAt <= REFRESH_MS ? saved : diskGraph(root);
+  const graph = diskGraph(root);
   if (scanner.isShadowedDeclaration(file, graph.sourceFiles)) return undefined;
-  const previous = graph.results.get(source);
-  if (previous?.file === file) return previous;
-  const result = liveImports(root, file, source.text, graph);
-  graph.results.set(source, result);
-  return result;
+  return liveImports(root, file, source.text, graph);
 }

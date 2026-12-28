@@ -1,6 +1,6 @@
 /** Adapt the shared import graph's findings to ESLint source locations. */
 import { createJiti } from 'jiti';
-import type { Rule } from 'eslint';
+import type { Rule, SourceCode } from 'eslint';
 import type * as Editor from '../gitnexus/tools/import-graph/editor.ts';
 
 // Load the NodeNext sources without wrapping each Babel helper in a proxy.
@@ -13,6 +13,13 @@ const editor = await createJiti(import.meta.url, { interopDefault: false })
         cause,
       }),
   );
+
+// ESLint creates every rule before visiting Program. Share the work for that
+// pass only, since Linter.verify can reuse a SourceCode after a dependency save.
+const pending = new WeakMap<
+  SourceCode,
+  { root?: string; graph: ReturnType<typeof Editor.importGraphFor> }
+>();
 
 export function importRule(
   check: 'layer' | 'cycles',
@@ -33,10 +40,15 @@ export function importRule(
       if (editor instanceof Error) throw editor;
       const root = (context.options[0] as { root?: string } | undefined)?.root;
       const source = context.sourceCode;
-      const reports = editor.importGraphFor(context.filename, source, root)?.[check];
-      if (!reports?.length) return {};
+      let result = pending.get(source);
+      if (!result || result.root !== root) {
+        result = { root, graph: editor.importGraphFor(context.filename, source, root) };
+        pending.set(source, result);
+      }
+      const reports = result.graph?.[check] ?? [];
       return {
         Program() {
+          pending.delete(source);
           for (const { site, messageId, data, edits } of reports) {
             const first = source.getNodeByRangeIndex(site.start);
             // Preserve the node type even for a folded string or a computed call.

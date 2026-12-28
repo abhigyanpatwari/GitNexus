@@ -125,11 +125,20 @@ it.for([
     'const multiplier = 2;\nexport function double(n: number) { return multiplier * n; }',
   ],
   ['reciprocal calls', 'export function double() { return run(); }'],
+  ['an @internal tag', '/** @internal */\nexport function double(n: number) { return n * 2; }'],
   ['module identity', 'export function double() { return import.meta.url; }'],
   ['top-level effects', 'start();\nexport function double(n: number) { return n * 2; }'],
 ])('does not move a declaration with %s', ([reason, declaration], t) => {
   const root = project(t, { ...fixture, 'b.ts': "import { run } from './a.js';\n" + declaration });
   expect(previewExtraction(root).size, reason).toBe(0);
+});
+
+it('leaves a locally used @internal export intact when another comment follows the tag', (t) => {
+  const root = project(t, {
+    ...fixture,
+    'b.ts': fixture['b.ts'].replace('/** Twice', '/** @internal */\n/** Twice'),
+  });
+  expect(previewExtraction(root).size).toBe(0);
 });
 
 it('never overwrites a sibling module', (t) => {

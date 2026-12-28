@@ -82,17 +82,17 @@ export const isShadowedDeclaration = (file: string, listed: ReadonlySet<string>)
 
 export function listSourceFiles(root: string): string[] {
   const files: string[] = [];
-  function visit(dir: string) {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const full = path.join(dir, entry.name);
+  const directories = [''];
+  for (const prefix of directories) {
+    for (const entry of readdirSync(path.join(root, prefix), { withFileTypes: true })) {
+      const file = prefix + entry.name;
       if (entry.isDirectory()) {
-        if (entry.name !== 'node_modules') visit(full);
+        if (entry.name !== 'node_modules') directories.push(file + '/');
       } else if (SOURCE_FILE.test(entry.name)) {
-        files.push(path.relative(root, full).split(path.sep).join('/'));
+        files.push(file);
       }
     }
   }
-  visit(root);
   const listed = new Set(files);
   return files.filter((file) => !isShadowedDeclaration(file, listed)).sort(compareCodeUnits);
 }
@@ -127,15 +127,24 @@ function moduleReference(
   node: t.Node | null | undefined,
   bindings: ReadonlyMap<string, ModuleBinding>,
 ): ModuleBinding | undefined {
-  if (t.isIdentifier(node)) return bindings.get(node.name);
-  if (loadsNodeModule(node)) return 'module';
-  if (t.isTSAsExpression(node) || t.isTSNonNullExpression(node) || t.isTSTypeAssertion(node)) {
-    return moduleReference(node.expression, bindings);
+  // Only the outermost member can be createRequire. Every receiver must be a module.
+  let selected: ModuleBinding | undefined;
+  while (node) {
+    if (t.isTSAsExpression(node) || t.isTSNonNullExpression(node) || t.isTSTypeAssertion(node)) {
+      node = node.expression;
+      continue;
+    }
+    if (!t.isMemberExpression(node) && !t.isOptionalMemberExpression(node)) break;
+    const member = nodeModuleImport(node.property, node.computed);
+    if (!member || (selected && member !== 'module')) return;
+    selected ??= member;
+    node = node.object;
   }
-  if (t.isMemberExpression(node) || t.isOptionalMemberExpression(node)) {
-    const binding = nodeModuleImport(node.property, node.computed);
-    if (binding && moduleReference(node.object, bindings) === 'module') return binding;
-  }
+  if (loadsNodeModule(node)) return selected ?? 'module';
+  if (!t.isIdentifier(node)) return;
+  const base = bindings.get(node.name);
+  if (!selected) return base;
+  return base === 'module' ? selected : undefined;
 }
 
 function recordModuleImport(node: t.ImportDeclaration, bindings: Map<string, ModuleBinding>) {
@@ -232,13 +241,7 @@ function fileBindings(ast: t.File, nodes: readonly AstNode[]) {
     else values.add(node.name);
   }
   for (const name of values) types.delete(name);
-  // Only build lexical scopes for files that load a module in an instance initializer.
-  let classes: Set<t.Class> | undefined;
-  const constructed = (owner: t.Class) => {
-    classes ??= initializedClasses(ast);
-    return classes.has(owner);
-  };
-  return { requires, modules, types, constructed };
+  return { requires, modules, types, constructed: constructionCheck(ast, nodes) };
 }
 
 function isTypeOnly(
@@ -263,24 +266,45 @@ function isTypeOnly(
 }
 
 /** Resolve direct `new A()` sites by binding, so a shadowed name can't activate another class. */
-function initializedClasses(ast: t.File & { errors?: ParseError[] }) {
+function initializedClasses(
+  ast: t.File & { errors?: ParseError[] },
+  immediate: ReadonlySet<t.NewExpression>,
+) {
   const classes = new Set<t.Class>();
   // Babel cannot build lexical scopes for a recovered duplicate declaration.
-  if (ast.errors?.some((error) => error.reasonCode === 'VarRedeclaration')) return classes;
+  if (!immediate.size || ast.errors?.some((error) => error.reasonCode === 'VarRedeclaration'))
+    return classes;
   traverse(ast, {
     NewExpression({ node, scope }) {
-      if (!t.isIdentifier(node.callee)) return;
+      if (!immediate.has(node) || !t.isIdentifier(node.callee)) return;
       const binding = scope.getBinding(node.callee.name);
       if (!binding?.constant) return;
       const decl = binding.path.node;
       const owner = t.isVariableDeclarator(decl) && t.isIdentifier(decl.id) ? decl.init : decl;
-      if (t.isClass(owner) && loadKind(node) === 'static') classes.add(owner);
+      if (t.isClass(owner)) classes.add(owner);
     },
   });
   return classes;
 }
 
 type ConstructionCheck = (owner: t.Class) => boolean;
+
+/** Classify construction sites before checking loads, so loadKind never re-enters itself.
+ * Build lexical scopes only if a load actually depends on instance initialization.
+ */
+function constructionCheck(ast: t.File, nodes: readonly AstNode[]): ConstructionCheck {
+  const immediate = new Set<t.NewExpression>();
+  for (const node of nodes) {
+    if (t.isNewExpression(node) && t.isIdentifier(node.callee) && loadKind(node) === 'static') {
+      immediate.add(node);
+    }
+  }
+  let classes: Set<t.Class> | undefined;
+  return (owner) => {
+    classes ??= initializedClasses(ast, immediate);
+    return classes.has(owner);
+  };
+}
 
 function constructedImmediately(member: AstNode, constructed?: ConstructionCheck): boolean {
   const owner = member.parent?.parent;
@@ -424,24 +448,29 @@ export function resolveRelative(
   return resolveWritten(root, written, sourceFiles, commonJs);
 }
 
+/** An explicit extension rules out CommonJS directory fallback even if no file matches. */
+function explicitTargets(written: string) {
+  if (EXPLICIT_TARGET.test(written)) return [written];
+  const extension = path.posix.extname(written);
+  const suffixes = TS_SUFFIXES_BY_JS_EXTENSION[extension];
+  if (!suffixes) return;
+  const base = written.slice(0, -extension.length);
+  return suffixes.map((suffix) => base + suffix);
+}
+
 function resolveWritten(
   root: string,
   written: string,
   sourceFiles: ReadonlySet<string>,
   commonJs: boolean,
 ): string | undefined {
-  if (EXPLICIT_TARGET.test(written)) {
-    const found =
-      sourceFiles.has(written) ||
-      (written.endsWith('.json') && existsSync(path.join(root, written)));
-    return found ? written : undefined;
-  }
-  const extension = path.posix.extname(written);
-  const suffixes = TS_SUFFIXES_BY_JS_EXTENSION[extension];
-  if (suffixes) {
-    const base = written.slice(0, -extension.length);
-    return suffixes.map((suffix) => base + suffix).find((file) => sourceFiles.has(file));
-  }
+  const firstMatch = (files: readonly string[]) =>
+    files.find(
+      (file) =>
+        sourceFiles.has(file) || (file.endsWith('.json') && existsSync(path.join(root, file))),
+    );
+  const targets = explicitTargets(written);
+  if (targets) return firstMatch(targets);
   if (!commonJs) return undefined;
   const asFile = (base: string) =>
     COMMONJS_FILE_SUFFIXES.map((suffix) => base + suffix).find((file) => sourceFiles.has(file)) ??
@@ -460,9 +489,7 @@ function resolveWritten(
     }
     if (typeof main === 'string') {
       const entry = path.posix.join(written, main);
-      // `false`: an extended `main` (./entry.js) maps to its source; a bare one falls to asFile.
-      const found =
-        resolveWritten(root, entry, sourceFiles, false) ?? asFile(entry) ?? asIndex(entry);
+      const found = firstMatch(explicitTargets(entry) ?? []) ?? asFile(entry) ?? asIndex(entry);
       if (found) return found;
     }
   }

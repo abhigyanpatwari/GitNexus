@@ -426,6 +426,28 @@ const tempDir = (t: TestContext, name = 'case') => {
   return dir;
 };
 
+// https://github.com/abhigyanpatwari/GitNexus/pull/4767#discussion_r5071606125
+it('rechecks an unchanged importer immediately when a save adds or removes a cycle', (t) => {
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const dir = tempDir(t);
+  const importer = { 'a.ts': "import './b.js';" };
+  writeTree(dir, { ...importer, 'b.ts': 'export {};' });
+  const linter = new Linter({ cwd: dir });
+  const lint = () => lintTree(linter, dir, importer);
+  assert.deepEqual(lint(), []);
+  const parsed = linter.getSourceCode();
+  writeTree(dir, { 'b.ts': "import './a.js';" });
+  const recheck = linter.verify(parsed, config(dir), path.join(dir, 'a.ts'));
+  assert.deepEqual(
+    recheck.map((m) => m.messageId),
+    ['cycle'],
+  );
+  assert.deepEqual(lint(), ['a.ts:1 cycle']);
+  writeTree(dir, { 'b.ts': 'export {};' });
+  assert.deepEqual(lint(), []);
+});
+
 it('relinks a package import when a new unsaved file takes priority over its main', (t) => {
   const dir = tempDir(t);
   const saved = {

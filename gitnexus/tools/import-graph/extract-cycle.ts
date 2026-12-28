@@ -19,6 +19,9 @@ import { canSkipInitialization, type Edit } from './cycle-fixes.js';
 
 function exportedFunction(statement: t.Statement, name: string) {
   if (!t.isExportNamedDeclaration(statement)) return false;
+  // stripInternal would erase the shared declaration and leave a dangling re-export.
+  if (statement.leadingComments?.some((comment) => comment.value.includes('@internal')))
+    return false;
   const decl = statement.declaration;
   if (t.isFunctionDeclaration(decl)) return decl.id?.name === name && !!decl.body;
   if (!t.isVariableDeclaration(decl, { kind: 'const' }) || decl.declarations.length !== 1)

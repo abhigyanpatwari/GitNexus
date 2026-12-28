@@ -270,6 +270,13 @@ describe('importsOfFile', () => {
     expect(imports(text).edges).toEqual([edge('a.ts', 'c.cts', kind)]);
   });
 
+  it('walks deep loader chains and concatenated specifiers without overflowing the stack', () => {
+    const receiver = 'module' + '.Module'.repeat(15_000);
+    const specifier = "'./'" + " + ''".repeat(15_000) + " + 'c.cjs'";
+    const source = `${receiver}.createRequire(import.meta.url)(${specifier});`;
+    expect(imports(source).edges).toEqual([edge('a.ts', 'c.cts')]);
+  });
+
   it('follows createRequire only when it comes from node:module', () => {
     const text =
       "import { createRequire as make } from './b.js'; const r = make(import.meta.url); r('./c.cjs');";
@@ -277,6 +284,7 @@ describe('importsOfFile', () => {
   });
 
   it.each([
+    "module.createRequire.createRequire(import.meta.url)('./c.cjs');",
     "const r = registry.createRequire(); r(name); r('./c.cjs');",
     "registry?.['createRequire']?.(import.meta.url)?.('./c.cjs');",
     "import * as module from 'other'; module.createRequire(import.meta.url)(name);",

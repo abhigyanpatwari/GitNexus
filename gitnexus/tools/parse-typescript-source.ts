@@ -48,14 +48,25 @@ export function forEachChild(node: Node, visit: (child: AstNode) => void): void 
   }
 }
 
-/** Direct descendants in source order (does not include `node` itself). */
+/** Push siblings in reverse so a depth-first walk preserves Babel's visitor order. */
+function walk(root: Node, visit: (node: AstNode, parent?: AstNode) => void) {
+  const pending: { node: AstNode; parent?: AstNode }[] = [{ node: root }];
+  const children: AstNode[] = [];
+  for (let frame = pending.pop(); frame; frame = pending.pop()) {
+    visit(frame.node, frame.parent);
+    forEachChild(frame.node, (child) => children.push(child));
+    for (let child = children.pop(); child; child = children.pop()) {
+      pending.push({ node: child, parent: frame.node });
+    }
+  }
+}
+
+/** Descendants in source order (does not include `node` itself). */
 export function collectDescendants(node: Node): AstNode[] {
   const out: AstNode[] = [];
-  const visit = (child: AstNode): void => {
-    out.push(child);
-    forEachChild(child, visit);
-  };
-  forEachChild(node, visit);
+  walk(node, (child, parent) => {
+    if (parent) out.push(child);
+  });
   return out;
 }
 
@@ -73,19 +84,22 @@ function templateLiteralText(node: TemplateLiteral): string | undefined {
 /** Compile-time string from a literal, template without holes, or `+` chain. */
 export function staticStringValue(node: Node | undefined | null): string | undefined {
   if (!node) return undefined;
-  if (isStringLiteral(node)) return node.value;
-  if (isTemplateLiteral(node)) return templateLiteralText(node);
-  if (isBinaryExpression(node) && node.operator === '+') {
-    const left = staticStringValue(node.left);
-    const right = staticStringValue(node.right);
-    if (left !== undefined && right !== undefined) return `${left}${right}`;
+  const pending = [node];
+  const parts: string[] = [];
+  for (let part = pending.pop(); part; part = pending.pop()) {
+    if (isBinaryExpression(part, { operator: '+' })) {
+      pending.push(part.right, part.left);
+    } else if (isStringLiteral(part)) {
+      parts.push(part.value);
+    } else if (isTemplateLiteral(part)) {
+      const text = templateLiteralText(part);
+      if (text === undefined) return undefined;
+      parts.push(text);
+    } else {
+      return undefined;
+    }
   }
-  return undefined;
-}
-
-function attachParents(node: AstNode, parent?: AstNode): void {
-  node.parent = parent;
-  forEachChild(node, (child) => attachParents(child, node));
+  return parts.join('');
 }
 
 export function parseTypeScript(
@@ -101,7 +115,9 @@ export function parseTypeScript(
     attachComment: true,
     ranges: true,
   }) as File & { parent?: AstNode };
-  attachParents(ast);
+  walk(ast, (node, parent) => {
+    node.parent = parent;
+  });
   return { ast, source, fileName };
 }
 
