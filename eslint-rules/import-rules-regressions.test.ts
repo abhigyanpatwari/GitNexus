@@ -94,6 +94,12 @@ const CASES: { name: string; from: string; files: Tree; expect: string[] }[] = [
     expect: ['broken.ts:1 parse-error', 'ok.ts:1 unparsed'],
   },
   {
+    name: 'disabling the layer rule leaves a cycle scan failure visible',
+    from: `${PR}5078545234`,
+    files: { 'a.ts': '/* eslint-disable gitnexus/layer */\nconst x = foo ?? bar && baz;' },
+    expect: ['a.ts:2 incomplete'],
+  },
+  {
     name: 'top-level require() between core and server',
     from: `${PR}5054501647`,
     files: {
@@ -398,11 +404,14 @@ const CASES: { name: string; from: string; files: Tree; expect: string[] }[] = [
   },
 ];
 
-const config = (root: string): Linter.Config => ({
+const config = (root: string, cycleRoot = root): Linter.Config => ({
   files: ['**/*.ts', '**/*.mts', '**/*.cts', '**/*.tsx'],
   languageOptions: { parser: tsParser },
   plugins: { gitnexus: { rules: { layer: layerRule, cycle: cycleRule } } },
-  rules: { 'gitnexus/layer': ['error', { root }], 'gitnexus/cycle': ['error', { root }] },
+  rules: {
+    'gitnexus/layer': ['error', { root }],
+    'gitnexus/cycle': ['error', { root: cycleRoot }],
+  },
 });
 
 const SOURCE = /\.([cm]?ts|tsx)$/;
@@ -445,25 +454,28 @@ it('rechecks an unchanged importer immediately when a save adds or removes a cyc
   assert.deepEqual(lint(), []);
 });
 
-it('keeps unrelated lint reports when the import parser rejects an editor buffer', (t) => {
+it('reports parser failures per rule and root alongside unrelated lint reports', (t) => {
   const dir = tempDir(t);
   const lint = new Linter({ cwd: dir });
   const text = 'debugger;\nconst x = foo ?? bar && baz;';
-  const settings = [
-    config(dir),
-    { files: ['**/*.ts'], rules: { 'no-debugger': 'error' } },
-  ] as Linter.Config[];
-  const file = path.join(dir, 'a.ts');
-  writeTree(dir, { 'a.ts': 'export {};' });
-  const verify = () =>
+  const file = path.join(dir, 'core/a.ts');
+  const other: Linter.Config = { files: ['**/*.ts'], rules: { 'no-debugger': 'error' } };
+  const verify = (cycleRoot = dir) =>
     lint
-      .verify(text, settings, file)
-      .map((m) => m.messageId ?? '')
+      .verify(text, [config(dir, cycleRoot), other], file)
+      .map((m) => `${m.ruleId} ${m.messageId}`)
       .toSorted(compareCodeUnits);
-  assert.deepEqual(verify(), ['incomplete', 'unexpected']);
-  writeTree(dir, { 'a.ts': text });
-  assert.deepEqual(verify(), ['incomplete', 'unexpected']);
-  assert.deepEqual(lint.verify('export {};', settings, file), []);
+  const expected = [
+    'gitnexus/cycle incomplete',
+    'gitnexus/layer incomplete',
+    'no-debugger unexpected',
+  ];
+  writeTree(dir, { 'core/a.ts': 'export {};' });
+  assert.deepEqual(verify(), expected);
+  writeTree(dir, { 'core/a.ts': text });
+  assert.deepEqual(verify(), expected);
+  assert.deepEqual(verify(path.dirname(file)), expected);
+  assert.deepEqual(lint.verify('export {};', [config(dir), other], file), []);
 });
 
 it('reports a bounded cycle search and still diagnoses layer violations', (t) => {

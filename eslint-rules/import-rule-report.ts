@@ -9,23 +9,25 @@ import type * as Editor from '../gitnexus/tools/import-graph/editor.ts';
 // Load the NodeNext sources without wrapping each Babel helper in a proxy.
 // Defer a missing CLI install error so other packages can lint with just the root install.
 async function loadEditor() {
-  // A root-only install can resolve a transitive Babel 7 parser. Its AST
-  // represents import() differently, which silently loses awaited imports.
-  const fromTools = createRequire(
-    new URL('../gitnexus/tools/parse-typescript-source.ts', import.meta.url),
-  );
-  const { version } = fromTools('@babel/parser/package.json') as { version: string };
-  if (!version.startsWith('8.')) throw new Error(`Expected Babel 8, found ${version}`);
-  return createJiti(import.meta.url, { interopDefault: false }).import<typeof Editor>(
-    '../gitnexus/tools/import-graph/editor.ts',
-  );
+  try {
+    // A root-only install can resolve a transitive Babel 7 parser. Its AST
+    // represents import() differently, which silently loses awaited imports.
+    const fromTools = createRequire(
+      new URL('../gitnexus/tools/parse-typescript-source.ts', import.meta.url),
+    );
+    const { version } = fromTools('@babel/parser/package.json') as { version: string };
+    if (!version.startsWith('8.')) throw new Error(`Expected Babel 8, found ${version}`);
+    return await createJiti(import.meta.url, { interopDefault: false }).import<typeof Editor>(
+      '../gitnexus/tools/import-graph/editor.ts',
+    );
+  } catch (cause) {
+    return new Error(
+      'Import boundary rules require the CLI dependencies. Run `npm ci` in gitnexus/.',
+      { cause },
+    );
+  }
 }
-const editor = await loadEditor().catch(
-  (cause: unknown) =>
-    new Error('Import boundary rules require the CLI dependencies. Run `npm ci` in gitnexus/.', {
-      cause,
-    }),
-);
+const editor = await loadEditor();
 
 // The ESLint CLI writes fixes after lintFiles finishes. Only its own entry
 // point can reuse the disk snapshot across files. Editors and API callers
@@ -109,9 +111,9 @@ export function importRule(
       const { graph } = result;
       return {
         Program(program) {
-          const firstRule = pending.delete(source);
-          const error =
-            graph instanceof Error ? firstRule && graph : check === 'cycles' && graph?.cycleError;
+          pending.delete(source);
+          // ESLint applies inline disables and severity separately to each rule.
+          const error = graph instanceof Error ? graph : check === 'cycles' && graph?.cycleError;
           if (error)
             context.report({
               node: program,

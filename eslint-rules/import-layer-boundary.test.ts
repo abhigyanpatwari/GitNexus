@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -154,9 +154,6 @@ new RuleTester({ languageOptions: { parser: tsParser } }).run('import-layer-boun
 
 describe('a long-running ESLint process', () => {
   it('refreshes an importer when a dependency appears and when its timestamp is preserved', (t) => {
-    // Force the metadata cache path, even for files just created by this test.
-    const future = performance.now() + 60_000;
-    t.mock.method(performance, 'now', () => future);
     // An editor keeps one process; a new file can change what an unchanged import resolves to.
     const dir = tempDir(t);
     mkdirSync(path.join(dir, 'core'));
@@ -173,15 +170,29 @@ describe('a long-running ESLint process', () => {
     mkdirSync(path.join(dir, 'cli'));
     const dependency = path.join(dir, 'neutral', 'n.ts');
     const timestamp = 1_700_000_000;
-    writeFileSync(dependency, "import '../cli/c.js';");
+    const importCli = "import '../cli/c.js';";
+    writeFileSync(dependency, importCli);
     utimesSync(dependency, timestamp, timestamp);
     writeFileSync(path.join(dir, 'cli', 'c.ts'), '');
     assert.deepEqual(lint(), ['layer']);
     assert.deepEqual(lint(), ['layer']);
 
+    // Same-size, in-place writes can share even ctime. Keep the real clock
+    // so the scanner re-reads recent files in that case.
     writeFileSync(dependency, 'export const n = 123;');
     utimesSync(dependency, timestamp, timestamp);
     assert.deepEqual(lint(), []);
+
+    // Warm the metadata cache, then simulate an editor's atomic save.
+    const future = performance.now() + 60_000;
+    t.mock.method(performance, 'now', () => future);
+    assert.deepEqual(lint(), []);
+    assert.deepEqual(lint(), []);
+    const replacement = `${dependency}.tmp`;
+    writeFileSync(replacement, importCli);
+    utimesSync(replacement, timestamp, timestamp);
+    renameSync(replacement, dependency);
+    assert.deepEqual(lint(), ['layer']);
   });
 
   // https://github.com/abhigyanpatwari/GitNexus/pull/4767#discussion_r5060445080
