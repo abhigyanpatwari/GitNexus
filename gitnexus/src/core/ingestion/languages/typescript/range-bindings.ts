@@ -5,6 +5,7 @@ import {
   type IndexOperand,
   type MixedChainStep,
   type ParsedFile,
+  type Range,
   type ReferenceSite,
   type ScopeId,
   type SymbolDefinition,
@@ -33,7 +34,7 @@ import {
   projectedFieldType,
   projectedMapAlias,
 } from './type-projections.js';
-import { INTERSECTION_LIMIT } from './projection-declarations.js';
+import { INTERSECTION_LIMIT, projectionDeclarations } from './projection-declarations.js';
 import { collectionGuard, guardedObjectMember } from './union-receiver.js';
 import { checksIndexedReads, projectAugmentsArray } from './global-declarations.js';
 import { validateTsIndexElement } from './index-operand.js';
@@ -51,7 +52,11 @@ import {
   tsAppliedName,
   tsQualifiedTypeLookupSpelling,
 } from './interpret.js';
-import { originalCallable } from './callable-aliases.js';
+import {
+  copiedCallableSource,
+  exportedCallableSource,
+  originalCallable,
+} from './callable-aliases.js';
 import {
   ITERABLE_FIELD_PREFIX,
   ITERATOR_ALIAS_PREFIX,
@@ -469,6 +474,29 @@ function declaredStep(
     return atSource(source, source, item);
 }
 
+/** Follow only immutable copies. A written callable annotation can change
+ * the apparent return type independently of the copied implementation. */
+function generatorDeclaration(
+  claim: ReturnType<typeof lookupNameClaim>,
+  indexes: ScopeResolutionIndexes,
+) {
+  if (claim.status === 'blocked') return;
+  let fn = originalCallable(claim.bindings);
+  if (fn?.type === 'Function') return fn;
+  const files = projectionDeclarations(indexes);
+  if (!files) return;
+  const inferred = (file: string, at: Range) =>
+    !files.get(file)?.annotatedCallables?.[sourceRangeKey(at)];
+  if (!claim.imports.length) {
+    const at = claim.typeBinding?.bindingRange;
+    if (!claim.scope || !at) return;
+    fn = copiedCallableSource(claim.scope, at, files.get(claim.scope.filePath), indexes, inferred);
+  }
+  if (fn?.type === 'Const' || fn?.type === 'Variable')
+    return exportedCallableSource(fn, files, indexes, inferred);
+  return fn;
+}
+
 export function generatorElement(
   scope: ScopeId,
   name: string,
@@ -481,12 +509,33 @@ export function generatorElement(
     purpose: 'value',
     position,
   });
-  const fn = originalCallable(claim.bindings);
+  return generatorValue(claim, asynchronous, indexes, read);
+}
+
+function generatorOrigin(
+  claim: ReturnType<typeof lookupNameClaim>,
+  indexes: ScopeResolutionIndexes,
+) {
+  const fn = generatorDeclaration(claim, indexes);
   if (fn?.type !== 'Function' || !fn.declarationRange || fn.isOverloadSignature) return;
   const id = makeScopeId({ filePath: fn.filePath, range: fn.declarationRange, kind: 'Function' });
   const results = indexes.scopeTree.getParent(id)?.typeBindings;
   if (!results) return;
-  const source = claim.typeBinding ?? results.get(fn.qualifiedName);
+  // A copied typeof query describes the function. Its return is written
+  // at the producer and may refer to declarations private to that scope.
+  const source = results.get(fn.qualifiedName) ?? claim.typeBinding;
+  return { fn, id, results, source };
+}
+
+function generatorValue(
+  claim: ReturnType<typeof lookupNameClaim>,
+  asynchronous: boolean,
+  indexes: ScopeResolutionIndexes,
+  read?: GeneratorRead,
+) {
+  const origin = generatorOrigin(claim, indexes);
+  if (!origin) return;
+  const { fn, id, results, source } = origin;
   if (read && source?.source === 'return-annotation') {
     const element = declaredStep(source, read, asynchronous, indexes);
     return element && { fn, element };
@@ -529,18 +578,27 @@ function iteratedBinding(
     position = source.lookupPosition;
   }
   const [operation, name] = rhs.split(':');
-  if (operation === 'call') {
-    const source = findReceiverTypeBinding(scope, name, indexes, { purpose: 'value', position });
-    if (source?.source === 'return-annotation')
-      return asIterationElement(binding, source, slot, '', indexes);
-    if (!source && slot.tupleIdx === undefined && !name.includes('.')) {
-      const result = generatorElement(scope, name, slot.asynchronous, indexes, position);
-      return result && { ...result.element, bindingRange: binding.bindingRange };
-    }
-    return;
+  if (operation !== 'call') {
+    const source = tsIterableSource(scope, name, position, indexes);
+    return source && asIterationElement(binding, source, slot, operation, indexes);
   }
-  const source = tsIterableSource(scope, name, position, indexes);
-  if (source) return asIterationElement(binding, source, slot, operation, indexes);
+  const claim = lookupNameClaim(scope, name, indexes, { purpose: 'value', position });
+  const source = claim.typeBinding;
+  if (source?.source === 'return-annotation') {
+    // Import propagation can copy a producer's return into an alias.
+    // A written signature on that alias still takes precedence.
+    const copy = claim.bindings.some(({ def }) => def.type === 'Variable' || def.type === 'Const');
+    const declared = copy ? generatorOrigin(claim, indexes)?.source : source;
+    return declared && asIterationElement(binding, declared, slot, '', indexes);
+  }
+  if (
+    (source && source.source !== 'assignment-inferred') ||
+    slot.tupleIdx !== undefined ||
+    name.includes('.')
+  )
+    return;
+  const result = generatorValue(claim, slot.asynchronous, indexes);
+  return result && { ...result.element, bindingRange: binding.bindingRange };
 }
 
 /** Preserve an alias's lexical scope unless the value comes from the

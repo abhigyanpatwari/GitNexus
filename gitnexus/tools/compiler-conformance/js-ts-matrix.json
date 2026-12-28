@@ -638,7 +638,7 @@
     {
       "feature": "Generator and iterator results",
       "reference": "iteratorResult",
-      "contract": "Bind a saved iterator to its producer. Select a yielded or returned value only when the guard or both arms prove its declaration. Reject an escaped iterator or a replaced next method.",
+      "contract": "Bind a saved iterator or immutable function alias to its producer. Respect written types on each copy. Select a yielded or returned value only when the guard or both arms prove its declaration. Use a declared JavaScript next result only for a fresh receiver with satisfied arguments. Reject an escaped iterator or a replaced next method.",
       "tests": [
         {
           "test": "typescript/test/resolution/generator-results.test.ts",
@@ -654,6 +654,8 @@
             "uses the return arm only when an iterator result is known to be done in js",
             "retains only proven iterator result owners in js",
             "distinguishes inferred yields from terminal values in js",
+            "follows saved generator functions at each immutable initializer in js",
+            "keeps the producer return through a matching typeof copy in js",
             "preserves the generator declaration when iterating a saved result in ts",
             "withholds a generator element after an escape, write or unknown shadow in ts",
             "resolves guarded and optional reads of the first generator value in ts",
@@ -664,6 +666,11 @@
             "uses the return arm only when an iterator result is known to be done in ts",
             "retains only proven iterator result owners in ts",
             "distinguishes inferred yields from terminal values in ts",
+            "follows saved generator functions at each immutable initializer in ts",
+            "keeps the producer return through a matching typeof copy in ts",
+            "retains the declared result of next on a fresh JavaScript call receiver",
+            "discards the saved field owner after an escape, replacement or explicit erasure",
+            "rejects the compiler recovery result when a documented next parameter is missing",
             "distinguishes yield and return in an explicit Iterator",
             "distinguishes yield and return in an explicit AsyncIterator",
             "distinguishes yield and return in an explicit IteratorObject",

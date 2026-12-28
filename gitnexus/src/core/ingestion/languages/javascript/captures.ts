@@ -47,6 +47,7 @@ import { synthesizeTsJsClassIdentity } from '../typescript/class-identity.js';
 import {
   findNodeAtRange,
   nodeToCapture,
+  sourceRangeKey,
   syntheticCapture,
   type SyntaxNode,
 } from '../../utils/ast-helpers.js';
@@ -116,7 +117,7 @@ import {
   dropRebindingFacts,
   tsJsScopeCapture,
 } from '../typescript/captures.js';
-import { reducesToContainedType } from '../typescript/interpret.js';
+import { qualifiedTypeHead, reducesToContainedType } from '../typescript/interpret.js';
 
 import { JS_CLASS_FIELD_DEFINITION_TYPES } from './class-elements.js';
 import { hasKeyword } from '../../field-extractors/configs/helpers.js';
@@ -1142,17 +1143,38 @@ function jsDocProducedType(
   return syntheticCapture('@jsdoc.constructed-result', expression, `Promise<${owner}>`);
 }
 
+/** Only an exact typeof query preserves the immutable initializer's signature. */
+function recordJsDocAlias(declaration: SyntaxNode, type: string, facts: ReceiverFacts) {
+  if (!facts.valueAliases || (type !== 'any' && !/^typeof\s/u.test(type))) return;
+  const key = sourceRangeKey(nodeToCapture('@type-binding.alias', declaration).range);
+  const source = facts.valueAliases[key];
+  if (!source) return;
+  if (type === 'any') {
+    // The ordinary binding pass drops any. Keep the same callable barrier
+    // as a TypeScript annotation so a copied value cannot restore its result.
+    facts.annotatedCallables ??= {};
+    facts.annotatedCallables[key] = 'untyped';
+    return;
+  }
+  return (
+    declaration.parent?.firstChild?.type === 'const' &&
+    qualifiedTypeHead(type.slice('typeof'.length).trim()) === source
+  );
+}
+
 function emitJsDocVariableTypes(
   node: SyntaxNode,
   text: string,
   out: CaptureMatch[],
   typeCaptures: TypeCaptures,
+  facts: ReceiverFacts,
 ): void {
   if (!DOC_VARIABLE_DECLARATIONS.has(node.type)) return;
   const type = parseJsDocType(text);
   if (!type) return;
   for (const declaration of node.namedChildren) {
     if (declaration?.type !== 'variable_declarator') continue;
+    if (recordJsDocAlias(declaration, type, facts)) continue;
     const name = declaration.childForFieldName('name');
     if (name?.type === 'identifier')
       out.push({
@@ -1373,6 +1395,7 @@ function synthesizeJsDocBindings(
   out: CaptureMatch[],
   emit: EmitParamField,
   filePath: string,
+  facts: ReceiverFacts,
 ): Set<number> {
   const documented = new Set<number>();
   const nodes = root.descendantsOfType([...DOC_DECLARATIONS, 'comment']);
@@ -1408,7 +1431,7 @@ function synthesizeJsDocBindings(
       documentedParamTypes(node, filePath, typeCaptures, text, shadowed),
     );
     emitJsDocReturnBinding(node, text, out, typeCaptures, shadowed);
-    emitJsDocVariableTypes(node, text, out, typeCaptures);
+    emitJsDocVariableTypes(node, text, out, typeCaptures, facts);
   }
   return documented;
 }
@@ -2119,7 +2142,13 @@ export function emitJsScopeCaptures(
   synthesizeCjsModuleExports(namedTree, filePath, out, localImports);
   capturePrototypeCalls(sourceText, namedTree, out, receiverFacts);
   const emitField = createParamFieldEmitter(out);
-  const documented = synthesizeJsDocBindings(tree.rootNode, out, emitField, filePath);
+  const documented = synthesizeJsDocBindings(
+    tree.rootNode,
+    out,
+    emitField,
+    filePath,
+    receiverFacts,
+  );
   synthesizeJsDestructuredParamDefaults(tree.rootNode, documented, emitField);
   recordCommonJsModuleKind(
     tree.rootNode,

@@ -1,6 +1,6 @@
 # JavaScript Ingestion Gaps
 
-The static-analysis results below compare the same projects on `ea43438b3` and `d97aab7fd` with TypeScript 7.0.2. The [receiver snapshot](receiver-resolution-audit.md) uses the earlier `c35806d24` benchmark. Neither measurement establishes language-wide coverage.
+The project audit compares `ea43438b3` and `728944f91` on the same inputs. The [receiver snapshot](receiver-resolution-audit.md) uses the earlier `c35806d24` benchmark. Both measurements cover specific fixtures.
 
 ## ECMAScript audit
 
@@ -8,7 +8,9 @@ The [project matrix and Test262 audit](../../gitnexus/tools/compiler-conformance
 
 On 16 JavaScript projects the graph matched the compiler in 6 at baseline and all 16 after the changes. The provider parsed all 16. The strict audit passed 15 because the installed grammar still needs recovery for `javascript-keyword-exports`.
 
-A repeat on `9869ae7a3` with TypeScript 7.1.2 produced the same project counts. All 205 distinct compiler calls matched the published caller and target, up from 84 at the same sites on `ea43438b3`. The comparison uses the project, file and full call span. An aggregate edge needs a matching source binding at each call. The [worker tests](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/constructor-assertions.test.ts) also check that adding an unrelated assignment leaves both branches of a JavaScript receiver call unchanged after cache replay.
+With TypeScript 7.1.2 and `checkJs`, all 205 distinct compiler calls matched the published caller and target, up from 84 at the same sites on `ea43438b3`. The comparison uses the project, file and full call span. An aggregate edge needs a matching source binding at each call. The [worker tests](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/constructor-assertions.test.ts) also check that adding an unrelated assignment leaves both branches of a JavaScript receiver call unchanged after cache replay.
+
+The [JSDoc tests](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/jsdoc-member-result.test.ts) check the declaration that owns each nested type reference. The [generator tests](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/generator-results.test.ts) check saved iterators, writes to `next` and the two branches of `IteratorResult` on cold indexing and replay. For a fresh call such as `const step = seq().next()`, a declared `next` result can also identify `step.value.save()` when the arguments satisfy the signature and the result stays private.
 
 The [Test262 run at `3bdf15a`](https://github.com/tc39/test262/tree/3bdf15a6e251c469fea90cc613486b84272785a7) covers 25,062 files and 46,370 mode variants, including both script modes of a metadata-bearing source without a `.js` suffix. Each row separates the installed grammar from the provider and the independent Babel span comparison on valid inputs. Groups follow this checkout's feature catalogue. Recovery means an error or missing token. It says nothing about which early error the parser recognized.
 

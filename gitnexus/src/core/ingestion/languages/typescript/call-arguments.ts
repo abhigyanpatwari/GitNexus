@@ -1535,6 +1535,19 @@ function generatorValueOwner(
   if (def?.type === 'Class') return { def, declaredSpelling: element.rawName };
 }
 
+function savedMethodResult(
+  step: NonNullable<ReceiverFacts['generatorValues']>[string],
+  indexes: ScopeResolutionIndexes,
+) {
+  if (step.origin || step.awaited) return false;
+  const claim = lookupNameClaim(step.scope, step.name, indexes, {
+    purpose: 'value',
+    position: step.at,
+  });
+  const producer = soleBindingDefinition(claim.bindings);
+  return producer?.type === 'Function' && producer.requiredParameterCount === 0;
+}
+
 function indexResultConsumers(
   file: ParsedFile,
   indexes: ScopeResolutionIndexes,
@@ -1548,6 +1561,7 @@ function indexResultConsumers(
     .statementsAt(file.moduleScope)
     ?.some((entry) => entry.kind === 'namespace' && !entry.typeOnly);
   const awaitedSteps = facts?.generatorValues && new Set<string>();
+  let documentedSteps: Set<string> | undefined;
   function recordClassReceiver(site: ReferenceSite) {
     // Bare object literals have already been refined in this pass. Class
     // targets and chained calls can still refer to a previous import.
@@ -1559,6 +1573,11 @@ function indexResultConsumers(
       if (owner) {
         memberCallReceivers.set(site, owner);
         awaitedSteps?.add(sourceRangeKey(step.at));
+      } else if (!isTypedSource(file) && savedMethodResult(step, indexes)) {
+        // A user-defined next() may return a named result. Let only the
+        // selected method supply its type, after the lexical escape checks.
+        documentedSteps ??= new Set();
+        documentedSteps.add(sourceRangeKey(step.at));
       }
     }
     if (!site.receiverChain) return writes.replacement?.(site);
@@ -1596,11 +1615,12 @@ function indexResultConsumers(
     if (key) add(key, site);
     record?.(site);
   }
-  for (const assignment of file.callResultAssignmentSites ?? []) {
-    memberResults.delete(assignment);
+  file.callResultAssignmentSites?.forEach((assignment) => {
+    if (documentedSteps?.has(sourceRangeKey(assignment.callSite))) memberResults.add(assignment);
+    else memberResults.delete(assignment);
     if (!recordAwaitedStep(assignment, awaitedSteps))
       add(callRangeKey(assignment.callSite), assignment);
-  }
+  });
   return consumers;
 }
 

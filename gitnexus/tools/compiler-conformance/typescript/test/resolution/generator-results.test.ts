@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { it, type TestContext } from 'node:test';
+import { javascriptReport } from '../../../javascript/compiler-report.mjs';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 import { writeFixtureRepo } from '../../../support/fixtures.js';
 import { compareProject } from '../../check.mjs';
@@ -502,6 +503,11 @@ export function fallback(){const s=mix().next(); if(s.done===false)return; s.val
       ],
     );
   });
+  const reads = (from: string, owner: string, names: string[]) =>
+    names.flatMap((name) => [
+      fn + name + ' -> ' + source + from,
+      fn + name + ' -> Method:' + owner + '.save#0',
+    ]);
   it('distinguishes inferred yields from terminal values in ' + ext, async (t) => {
     const model = 'model.' + ext;
     const input = {
@@ -545,11 +551,6 @@ export function unchanged(){same().next().value.save();}`,
       constructed('same', right),
       source + 'delegate -> ' + source + 'seq',
     ];
-    const reads = (from: string, owner: string, names: string[]) =>
-      names.flatMap((name) => [
-        fn + name + ' -> ' + source + from,
-        fn + name + ' -> Method:' + owner + '.save#0',
-      ]);
     await assertCachedCalls(input, [
       ...declarations,
       ...reads('seq', left, ['read', 'byLoop']),
@@ -575,6 +576,127 @@ export function delegated(){const s=delegate().next();if(s.done)s.value?.save();
         fn + 'unguarded -> ' + source + 'seq',
         fn + 'delegated -> ' + source + 'delegate',
       ],
+    );
+  });
+  it('follows saved generator functions at each immutable initializer in ' + ext, async (t) => {
+    const input = {
+      [producer]: `class Left{save(){}}
+class Right{save(){}}
+export function* seq(){yield new Left();return new Right();}
+export function* same(){yield new Left();return new Left();}
+export async function* stream(){yield new Right();}
+${ext === 'js' ? '/** @returns {Generator<Left,Right,unknown>} */\n' : ''}export function* typed()${ext === 'ts' ? ':Generator<Left,Right,unknown>' : ''}{yield new Left();return new Right();}
+export const copy=seq;`,
+      [app]: `import {seq,same,stream,copy,typed} from './producer.js';
+import * as api from './producer.js';
+class Left{save(){}}
+class Right{save(){}}
+const original=seq;
+export function alias(){const gen=seq;const n=gen().next();if(!n.done)n.value.save();}
+export function returned(){const seq=same;const gen=original;const n=gen().next();if(n.done)n.value.save();}
+export function loop(){const gen=seq;for(const n of gen())n.save();}
+export function direct(){const gen=same;gen().next().value.save();}
+export function saved(){const gen=same;const it=gen();const n=it.next();if(!n.done)n.value.save();}
+export function shadow(){const seq=same;const gen=seq;const n=gen().next();if(n.done)n.value.save();}
+export async function streaming(){const gen=stream;const n=await gen().next();if(!n.done)n.value.save();}
+export function named(){const gen=api.copy;const n=gen().next();if(n.done)n.value.save();}
+export function published(){const n=copy().next();if(!n.done)n.value.save();}
+export function declared(){const gen=typed;const n=gen().next();if(n.done)n.value.save();}`,
+    };
+    const counts = await compareGeneratorCalls(t, input);
+    assert.equal(counts.CALLS, 27);
+    const left = producer + ':Left',
+      right = producer + ':Right';
+    const declarations = [
+      ...['seq', 'same', 'typed'].map((name) => source + name + ' -> Class:' + left),
+      ...['seq', 'stream', 'typed'].map((name) => source + name + ' -> Class:' + right),
+    ];
+    await assertCachedCalls(input, [
+      ...declarations,
+      ...reads('seq', left, ['alias', 'loop', 'published']),
+      ...reads('seq', right, ['returned', 'named']),
+      ...reads('same', left, ['direct', 'saved', 'shadow']),
+      ...reads('stream', right, ['streaming']),
+      ...reads('typed', right, ['declared']),
+    ]);
+    await assertCachedCalls(
+      {
+        [producer]:
+          input[producer] +
+          `\n${ext === 'js' ? '/** @type {any} */\n' : ''}export const erased${ext === 'ts' ? ':any' : ''}=typed;`,
+        [app]: `import {seq,same,typed,erased} from './producer.js';
+export function written(){
+${ext === 'js' ? '/** @type {()=>any} */\n' : ''}const source${ext === 'ts' ? ':()=>any' : ''}=seq;const gen=source;const n=gen().next();if(n.done)n.value.save();}
+export function external(){for(const n of erased())n.save();}
+export function explicit(){
+${ext === 'js' ? '/** @type {any} */\n' : ''}const gen${ext === 'ts' ? ':any' : ''}=typed;for(const n of gen())n.save();}
+export function untyped(){
+${ext === 'js' ? '/** @type {any} */\n' : ''}const source${ext === 'ts' ? ':any' : ''}=seq;const gen=source;const n=gen().next();if(n.done)n.value.save();}
+${ext === 'js' ? '/** @param {boolean} flag */\n' : ''}export function changed(flag${ext === 'ts' ? ':boolean' : ''}){let gen=same;if(flag)gen=seq;const n=gen().next();if(n.done)n.value.save();}
+${ext === 'js' ? '/** @param {any} seq */\n' : ''}export function hidden(seq${ext === 'ts' ? ':any' : ''}){const gen=seq;const n=gen().next();if(!n.done)n.value.save();}`,
+      },
+      [
+        ...declarations,
+        ...['written', 'untyped', 'changed'].map((name) => fn + name + ' -> ' + source + 'seq'),
+        fn + 'changed -> ' + source + 'same',
+        ...['external', 'explicit'].map((name) => fn + name + ' -> ' + source + 'typed'),
+      ],
+    );
+  });
+
+  it('keeps the producer return through a matching typeof copy in ' + ext, async (t) => {
+    const query = (target: string, signature = target) =>
+      ext === 'js'
+        ? `/** @type {typeof\t ${signature}} */\nconst gen=${target};`
+        : `const gen:typeof ${signature}=${target};`;
+    const saved =
+      ext === 'js'
+        ? '/** @type {typeof typed} */\nexport const saved=typed;'
+        : 'export const saved:typeof typed=typed;';
+    const input = {
+      [producer]: `class Left{save(){}}
+class Right{save(){}}
+export function* seq(){yield new Left();return new Right();}
+export function* other(){yield new Right();return new Left();}
+${ext === 'js' ? '/** @returns {Generator<Left,Right,unknown>} */\n' : ''}export function* typed()${ext === 'ts' ? ':Generator<Left,Right,unknown>' : ''}{yield new Left();return new Right();}
+${saved}`,
+      [app]: `import {seq,typed,saved} from './producer.js';
+import * as api from './producer.js';
+class Left{save(){}}
+class Right{save(){}}
+export function local(){
+${query('seq')}const copy=gen;const n=copy().next();if(!n.done)n.value.save();}
+export function namespaced(){
+${query('api.seq', 'api . seq')}const n=gen().next();if(n.done)n.value.save();}
+export function annotated(){
+${query('typed')}const n=gen().next();if(n.done)n.value.save();}
+export function published(){const n=saved().next();if(n.done)n.value.save();}
+export function loop(){
+${query('typed')}for(const n of gen())n.save();}
+export function external(){for(const n of saved())n.save();}`,
+    };
+    const counts = await compareGeneratorCalls(t, input);
+    assert.equal(counts.CALLS, 18);
+    const left = producer + ':Left',
+      right = producer + ':Right';
+    const declarations = ['seq', 'typed', 'other'].flatMap((name) =>
+      [left, right].map((owner) => source + name + ' -> Class:' + owner),
+    );
+    await assertCachedCalls(input, [
+      ...declarations,
+      ...reads('seq', left, ['local']),
+      ...reads('seq', right, ['namespaced']),
+      ...reads('typed', right, ['annotated', 'published']),
+      ...reads('typed', left, ['loop', 'external']),
+    ]);
+    await assertCachedCalls(
+      {
+        [producer]: input[producer],
+        [app]: `import {seq,other} from './producer.js';
+export function mismatch(){
+${query('other', 'seq')}const n=gen().next();if(n.done)n.value.save();}`,
+      },
+      [...declarations, fn + 'mismatch -> ' + source + 'other'],
     );
   });
 }
@@ -645,6 +767,122 @@ export function grouped(){const s=b().next();if(!(s.done))s.value.save()}`,
       'Function:app.ts:' + name + ' -> Method:app.ts:Item.save#0',
     ]),
   ]);
+});
+
+const documentedCursor = `class Entry { save() {} }
+class Step { done=false; value=new Entry(); }
+export class Cursor {
+  /** @returns {Step} */
+  next(){return new Step();}
+}
+/** @returns {Cursor} */
+export function seq(){return new Cursor();}`;
+const cursorOwners = [
+  'Class:producer.js:Step -> Class:producer.js:Entry',
+  'Function:producer.js:seq -> Class:producer.js:Cursor',
+  'Method:producer.js:Cursor.next#0 -> Class:producer.js:Step',
+];
+
+it('retains the declared result of next on a fresh JavaScript call receiver', async (t) => {
+  const files = {
+    'producer.js': documentedCursor,
+    'app.js': `import {seq} from './producer.js';
+class Entry { save() {} }
+class Step {}
+class Cursor { next(){} }
+export function guarded(){const n=seq().next();if(!n.done)n.value.save();}
+export function early(){const n=seq().next();if(n.done)return;n.value.save();}
+export function shadow(){const n=seq().next();{const seq=0;n.value.save();}}
+export function grouped(){const n=(seq()).next();n.value.save();}
+export function checked(){const n=seq()?.next();if(n)n.value.save();}`,
+  };
+  assert.equal((await compareGeneratorCalls(t, files)).CALLS, 18);
+  await assertCachedCalls(files, [
+    ...cursorOwners,
+    ...['guarded', 'early', 'shadow', 'grouped', 'checked'].flatMap((name) => [
+      'Function:app.js:' + name + ' -> Function:producer.js:seq',
+      'Function:app.js:' + name + ' -> Method:producer.js:Cursor.next#0',
+      'Function:app.js:' + name + ' -> Method:producer.js:Entry.save#0',
+    ]),
+  ]);
+});
+
+it('discards the saved field owner after an escape, replacement or explicit erasure', async () => {
+  await assertCachedCalls(
+    {
+      'producer.js': documentedCursor,
+      'app.js': `import {seq} from './producer.js';
+class Entry { save() {} }
+class Step {}
+class Cursor { next(){} }
+class Other { save(){} }
+export function overwritten(){const n=seq().next();n.value=new Other();n.value.save();}
+export function escaped(){const n=seq().next();const a=n;a.value=new Other();n.value.save();}
+/** @param {'value'} key */
+export function computed(key){const n=seq().next();n[key]=new Other();n.value.save();}
+export function annotated(){
+  /** @type {any} */
+  const n=seq().next();n.value.save();
+}`,
+    },
+    [
+      ...cursorOwners,
+      ...['overwritten', 'escaped', 'computed', 'annotated'].flatMap((name) => [
+        'Function:app.js:' + name + ' -> Function:producer.js:seq',
+        'Function:app.js:' + name + ' -> Method:producer.js:Cursor.next#0',
+      ]),
+      ...['overwritten', 'escaped', 'computed'].map(
+        (name) => 'Function:app.js:' + name + ' -> Class:app.js:Other',
+      ),
+    ],
+    ({ graph }) => {
+      // All competing methods are indexed even when the field no longer has a stable owner.
+      for (const owner of ['producer.js:Entry', 'app.js:Entry', 'app.js:Other'])
+        assert.ok(graph.getNode('Method:' + owner + '.save#0'));
+    },
+  );
+});
+
+it('rejects the compiler recovery result when a documented next parameter is missing', async () => {
+  await assertCachedCalls(
+    {
+      'producer.js': `class Entry { save() {} }
+class Step { done=false; value=new Entry(); }
+export class Cursor {
+  /** @param {number} id @returns {Step} */
+  next(id){return new Step();}
+}
+/** @returns {Cursor} */
+export function seq(){return new Cursor();}`,
+      'app.js': `import {seq} from './producer.js';
+class Entry { save() {} }
+class Step {}
+class Cursor { next(){} }
+export function missing(){const n=seq().next();n.value.save();}`,
+    },
+    [
+      'Class:producer.js:Step -> Class:producer.js:Entry',
+      'Function:producer.js:seq -> Class:producer.js:Cursor',
+      'Method:producer.js:Cursor.next#1 -> Class:producer.js:Step',
+      'Function:app.js:missing -> Function:producer.js:seq',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (!usedWorkerPool) return;
+      const report = javascriptReport({
+        root: repoPath,
+        files: ['producer.js', 'app.js'],
+        names: new Set(['next', 'save']),
+      });
+      assert.deepEqual(report.diagnostics, ['app.js:5:40 TS2554']);
+      assert.deepEqual(
+        report.sites.map(({ start, end, target }) => [start, end, target]),
+        [
+          ['5:34', '5:46', 'producer.js#5:2'],
+          ['5:47', '5:61', 'producer.js#1:14'],
+        ],
+      );
+    },
+  );
 });
 
 it('does not discard a different nullish arm after a strict comparison', async () => {

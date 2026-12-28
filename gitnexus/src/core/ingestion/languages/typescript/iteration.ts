@@ -58,7 +58,7 @@ export function freshIteratorStep(node: SyntaxNode | null) {
   if (!call) return;
   const next = emptyInvocation(call);
   if (!next || iteratorProperty(next) !== 'next') return;
-  const producer = next.childForFieldName('object');
+  const producer = unwrapLiteral(next.childForFieldName('object'));
   if (producer?.type === 'identifier' || producer?.type === 'call_expression')
     return { producer, awaited, call };
 }
@@ -72,6 +72,9 @@ export function iterationAdvance(member: SyntaxNode | undefined) {
 }
 
 export function iterationResultRead(member: SyntaxNode | undefined) {
+  // A bare truthiness guard on the saved step cannot write or expose it.
+  if (member?.type === 'parenthesized_expression' && member.parent?.type === 'if_statement')
+    return true;
   if (member?.type !== 'member_expression' && member?.type !== 'subscript_expression') return false;
   const property = iteratorProperty(member);
   if (property !== 'value' && property !== 'done') return false;

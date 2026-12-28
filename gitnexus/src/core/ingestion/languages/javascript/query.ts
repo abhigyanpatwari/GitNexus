@@ -728,7 +728,7 @@ ${wrappedCallableDeclarationQueries(JS_INITIALIZER_WRAPPERS, { name: '@declarati
     name: (identifier) @call-result-assignment.lhs @call-result-assignment.scope
     value: (call_expression
       function: [(identifier)
-                 (member_expression object: [(super) (identifier) (new_expression) (member_expression)])
+                 (member_expression object: [(super) (identifier) (new_expression) (member_expression) (call_expression) (parenthesized_expression (call_expression))])
                  (subscript_expression object: (super))]) @call-result-assignment.call))
 
 ;; Await chain: const u = await getUser() / await svc.getUser()
