@@ -57,16 +57,22 @@ function typeName(s: t.ImportDeclaration['specifiers'][number], statement: t.Imp
   return s.imported.name === s.local.name ? s.local.name : `${s.imported.name} as ${s.local.name}`;
 }
 
-function dependencies(body: t.Statement[], move: t.Statement, text: string) {
+function dependencies(body: t.Statement[], move: t.Statement, text: string, name: string) {
   const nodes = collectDescendants(move);
   if (nodes.some((n) => t.isMetaProperty(n) || t.isImportExpression(n))) return;
   const used = identifierNames(nodes);
   if (['eval', 'require', '__filename', '__dirname'].some((name) => used.has(name))) return;
   const others = body.filter((s) => s !== move && !t.isImportDeclaration(s));
   if (!others.every((s) => independent(s, used))) return;
-  const retained = identifierNames(others.flatMap((statement) => collectDescendants(statement)));
-  // A re-export supplies no local binding for direct eval in the old module.
-  if (retained.has('eval')) return;
+  const remaining = others.flatMap(collectDescendants);
+  const retained = identifierNames(remaining);
+  // A re-export cannot serve direct eval. A local import is read-only, even
+  // when a nested function assigns through a pattern or a loop target.
+  const writes = remaining.filter(
+    (node) =>
+      t.isAssignmentExpression(node) || t.isUpdateExpression(node) || t.isForXStatement(node),
+  );
+  if (retained.has('eval') || Object.hasOwn(t.getAssignmentIdentifiers(writes), name)) return;
   const imports: string[] = [];
   const removals: Edit[] = [];
   for (const statement of body.filter((s) => t.isImportDeclaration(s))) {
@@ -102,7 +108,7 @@ function extract(file: string, text: string, name: string) {
     return;
   const move = program.body.find((s) => exportedFunction(s, name));
   if (!move) return;
-  const deps = dependencies(program.body, move, text);
+  const deps = dependencies(program.body, move, text, name);
   if (!deps) return;
   const comment = move.leadingComments?.at(-1);
   const start =
@@ -138,7 +144,7 @@ function propose(
   const [site] = sites;
   if (sites.length !== 1 || site.imported?.length !== 1 || !/^[\w./-]+\.js$/.test(site.specifier))
     return;
-  if (!canSkipInitialization(graph.byFile, target, source)) return;
+  if (!canSkipInitialization(graph.byFile, target, { file: source, before: site.start })) return;
   const result = extract(target, callee.text, site.imported[0]);
   if (!result || existsSync(path.join(root, result.shared.replace(/\.ts$/, '.js')))) return;
   if (resolveRelative(root, target, result.specifier, graph.sourceFiles)) return;
@@ -179,7 +185,7 @@ export function previewExtraction(
   if (before.cycleError) throw before.cycleError;
   const cycles = new Set([...before.cycles.keys()].map((cycle) => describeCycle(cycle)));
   const violations = new Set(before.violations.map((edge) => describeEdge(edge)));
-  for (const cut of before.candidates) {
+  for (const cut of before.extractionCandidates()) {
     if (cut.protected || cut.cycles.every((cycle) => before.cycles.get(cycle)?.edits)) continue;
     const changes = propose(root, graph, cut.source, cut.target);
     if (!changes) continue;

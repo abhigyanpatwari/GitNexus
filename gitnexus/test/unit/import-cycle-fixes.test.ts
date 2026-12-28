@@ -113,6 +113,36 @@ it.for(['\n', '\r\n'])('moves the type import and its %j line ending together', 
   expect(changes.get('b.ts')).not.toContain('./type.js');
 });
 
+it('keeps an arrow unavailable until its declaring module runs', (t) => {
+  // Enter through b. The body of a runs before b initializes double.
+  const root = project(t, {
+    'a.ts': fixture['a.ts'] + 'export const first = run();',
+    'b.ts': fixture['b.ts'].replace('function double(n: number)', 'const double = (n: number) =>'),
+  });
+  expect(previewExtraction(root).size).toBe(0);
+});
+
+it('keeps a transitive constant initialized before an observer on an overlapping cycle', (t) => {
+  // Enter through a. B loads c before the observer can call run and read n.
+  const root = project(t, {
+    'a.ts': [
+      "import { double } from './b.js';",
+      "import './observer.js';",
+      "import { n } from './c.js';",
+      'export function run() { return double(n); }',
+    ].join('\n'),
+    'b.ts': [
+      "import { n } from './c.js';",
+      'export function double(x: number) { return 2 * x; }',
+      'export function check() { return n; }',
+    ].join('\n'),
+    'c.ts':
+      "import { run } from './a.js'; export const n = 3; export function other() { return run(); }",
+    'observer.ts': "import { run } from './a.js'; export const first = run();",
+  });
+  expect(previewExtraction(root).size).toBe(0);
+});
+
 it('does not silently change the resolution mode of a moved type import', (t) => {
   const root = project(t, {
     ...fixture,
@@ -136,15 +166,13 @@ it.for([
   expect(previewExtraction(root).size).toBe(0);
 });
 
-it('keeps the only load of a Node builtin in the initialization path', (t) => {
-  const root = project(t, {
-    ...fixture,
-    'b.ts': `import { DatabaseSync } from 'node:sqlite';\n${fixture['b.ts']}export function database() { return DatabaseSync; }`,
-  });
-  expect(previewExtraction(root).size).toBe(0);
-});
+const withDatabase =
+  "import { DatabaseSync } from 'node:sqlite';\n" +
+  fixture['b.ts'] +
+  'export function database() { return DatabaseSync; }';
 
 it.for([
+  ['// No other load of the builtin.', false],
   ["import { DatabaseSync } from 'node:sqlite';", false],
   ["import {} from 'node:sqlite';", false],
   ["import { DatabaseSync } from 'node:sqlite'; type Database = typeof DatabaseSync;", false],
@@ -158,6 +186,7 @@ it.for([
     false,
   ],
   ["import 'node:sqlite';", true],
+  ["import './observer.js'; import 'node:sqlite';", true],
   [
     "import { DatabaseSync } from 'node:sqlite'; export function db() { return DatabaseSync; }",
     true,
@@ -165,12 +194,49 @@ it.for([
 ] as const)('requires an emitted replacement load for %s', ([caller, allowed], t) => {
   const root = project(t, {
     'a.ts': caller + '\n' + fixture['a.ts'],
-    'b.ts':
-      "import { DatabaseSync } from 'node:sqlite';\n" +
-      fixture['b.ts'] +
-      'export function database() { return DatabaseSync; }',
+    'observer.ts': 'observeStartup();',
+    'b.ts': withDatabase,
   });
   expect(previewExtraction(root).has('b-shared.ts')).toBe(allowed);
+});
+
+// https://github.com/abhigyanpatwari/GitNexus/pull/4767#discussion_r5078950697
+it.for([
+  "import 'node:sqlite';",
+  "import { DatabaseSync } from 'node:sqlite'; export function db() { return DatabaseSync; }",
+])('keeps a builtin ahead of an observer even when the caller later has %s', (load, t) => {
+  const root = project(t, {
+    'a.ts': fixture['a.ts'] + "import './observer.js';\n" + load,
+    'observer.ts': 'observeStartup();',
+    'b.ts': withDatabase,
+  });
+  expect(previewExtraction(root).size).toBe(0);
+});
+
+// https://github.com/abhigyanpatwari/GitNexus/pull/4767#discussion_r5078950708
+it.for([
+  'double = () => 0;',
+  '({ double } = { double: () => 0 });',
+  '[double] = [() => 0];',
+  'for (double of replacements) consume(double);',
+  'double ||= fallback;',
+  'double++;',
+])('declines to turn a writable function binding into an import (%s)', (write, t) => {
+  const root = project(t, {
+    ...fixture,
+    'b.ts': fixture['b.ts'] + `export function reset() { ${write} }`,
+  });
+  expect(previewExtraction(root).size).toBe(0);
+});
+
+it('preserves a reference used to write a property, leaving the binding intact', (t) => {
+  const root = project(t, {
+    ...fixture,
+    'b.ts':
+      fixture['b.ts'] +
+      'export function save(target: { double: typeof double }) { target.double = double; }',
+  });
+  expect(previewExtraction(root).has('b-shared.ts')).toBe(true);
 });
 
 it('preserves local bindings observed through direct eval in the original module', (t) => {

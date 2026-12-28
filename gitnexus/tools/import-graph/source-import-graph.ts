@@ -877,27 +877,29 @@ function isNamedBarrel(program: t.Program) {
   );
 }
 
+type StartupBuiltin = { name: string; start: number };
+
 // Only direct ESM imports can guarantee a replacement load. A require
 // may be conditional and TypeScript erases unused imports and `import {}`.
 function startupBuiltins(program: t.Program, text: string, nodes: readonly AstNode[]) {
-  const imports = new Map<string, string>();
-  const names = new Set<string>();
+  const imports = new Map<string, StartupBuiltin>();
+  const loads = new Set<StartupBuiltin>();
   for (const node of program.body) {
     if (!t.isImportDeclaration(node) || node.importKind === 'type' || !isBuiltin(node.source.value))
       continue;
-    const name = node.source.value.replace(/^node:/, '');
-    if (namedBindings(node, false, text)?.bareImport) names.add(name);
+    const load = { name: node.source.value.replace(/^node:/, ''), start: nodeStart(node) };
+    if (namedBindings(node, false, text)?.bareImport) loads.add(load);
     for (const s of node.specifiers) {
-      if (!t.isImportSpecifier(s, { importKind: 'type' })) imports.set(s.local.name, name);
+      if (!t.isImportSpecifier(s, { importKind: 'type' })) imports.set(s.local.name, load);
     }
   }
   if (imports.size) {
-    for (const name of emittedImports(imports, nodes)) names.add(name);
+    for (const load of emittedImports(imports, nodes)) loads.add(load);
   }
-  return [...names];
+  return [...loads];
 }
 
-function emittedImports(imports: Map<string, string>, nodes: readonly AstNode[]) {
+function emittedImports(imports: Map<string, StartupBuiltin>, nodes: readonly AstNode[]) {
   const used = new Set<string>();
   for (const node of nodes) {
     if (!t.isIdentifier(node) || !imports.has(node.name)) continue;
@@ -907,7 +909,7 @@ function emittedImports(imports: Map<string, string>, nodes: readonly AstNode[])
     if (t.isBinding(node, parent, parent.parent)) imports.delete(node.name);
     else if (t.isReferenced(node, parent, parent.parent) && emittedUse(parent)) used.add(node.name);
   }
-  return [...imports].filter(([local]) => used.has(local)).map(([, name]) => name);
+  return [...imports].filter(([local]) => used.has(local)).map(([, load]) => load);
 }
 
 function initialization(file: string, program: t.Program, packages: string[]) {

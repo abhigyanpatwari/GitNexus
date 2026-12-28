@@ -27,12 +27,20 @@ const key = (source: string, target: string) => `${source}\0${target}`;
 export function canSkipInitialization(
   files: ReadonlyMap<string, Imports>,
   target: string,
-  caller?: string,
+  caller?: { file: string; before: number },
 ) {
   const pending = new Set([target]);
-  const alreadyLoaded = caller ? new Set(files.get(caller)?.startupBuiltins) : undefined;
+  // A later import can move a builtin's first load past an intervening module.
+  const alreadyLoaded =
+    caller &&
+    new Set(
+      files
+        .get(caller.file)
+        ?.startupBuiltins.filter((load) => load.start < caller.before)
+        .map((load) => load.name),
+    );
   for (const file of pending) {
-    if (file === caller) continue;
+    if (file === caller?.file) continue;
     const entry = files.get(file);
     if (!entry?.declarationsOnly || entry.unresolvedSpecifiers.length) return false;
     // An extraction must not drop even a builtin's only load (e.g. node:sqlite).
@@ -165,5 +173,20 @@ export function planCycleFixes(
       for (const cycle of cut.cycles) counts.set(cycle, remaining(cycle) - 1);
     }
   }
-  return { cycles: chosen, candidates };
+
+  // An eager read can see a const earlier or later after extraction. Follow
+  // cyclic edges to cover the entire component, including accepted cycles.
+  function extractionCandidates() {
+    const eager = new Set<string>();
+    for (const { source } of edges.values()) {
+      if (!files.get(source)?.declarationsOnly) eager.add(source);
+    }
+    for (const file of eager) {
+      for (const { kind, target } of files.get(file)?.edges ?? []) {
+        if (kind === 'static' && edges.has(key(file, target))) eager.add(target);
+      }
+    }
+    return candidates.filter((cut) => !eager.has(cut.source));
+  }
+  return { cycles: chosen, extractionCandidates };
 }
