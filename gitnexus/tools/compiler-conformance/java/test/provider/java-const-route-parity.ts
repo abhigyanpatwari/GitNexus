@@ -1647,6 +1647,8 @@ public interface Derived { String ITEMS = Paths.ORDERS + "/items"; }`,
 public final class Paths { public static final String ORDERS = "/other"; }`,
     'src/main/java/api/own/Paths.java': `package api.own;
 class Paths { static final String ORDERS = "/own"; }`,
+    'src/main/java/api/hidden/Paths.java': `package api.hidden;
+/* not public */ final class Paths { public static final String ORDERS = "/hidden"; }`,
     'a/src/main/java/twice/Shared.java': `package twice;
 public class Shared { public static final String X = "/a"; }`,
     'b/src/main/java/twice/Shared.java': `package twice;
@@ -1692,6 +1694,14 @@ public class Shared { public static final String X = "/alone"; }`,
       'Paths.ORDERS',
       [],
     ],
+    [
+      'a package beside another whose class is not public',
+      'web',
+      'import api.hidden.*; import api.paths.*;',
+      'Paths.ORDERS',
+      ['GET /orders'],
+    ],
+    ['a package whose class is not public', 'web', 'import api.hidden.*;', 'Paths.ORDERS', []],
     ['a package that two modules declare', 'web', 'import twice.*;', 'Shared.X', []],
     [
       'a package that two modules declare, beside another one',

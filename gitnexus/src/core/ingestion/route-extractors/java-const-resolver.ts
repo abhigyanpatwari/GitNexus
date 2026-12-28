@@ -63,6 +63,8 @@ export interface JavaModuleConstants extends ModuleConstants {
   readonly javaPackage: string;
   /** Simple names of the file's top-level types: the members it adds to its package. */
   readonly javaTopLevelTypes: ReadonlySet<string>;
+  /** Those another package can import. */
+  readonly javaPublicTypes: ReadonlySet<string>;
   /** What `import a.b.*;` names, without `.*`: a package, or a type that matches none. */
   readonly javaPackageImports: readonly string[];
   /** The worker retains declaration-only entries under this shared key. */
@@ -84,11 +86,17 @@ const JAVA_TYPE_DECLARATIONS = new Set([
 interface JavaDeclarations {
   javaPackage: string;
   readonly javaTopLevelTypes: Set<string>;
+  readonly javaPublicTypes: Set<string>;
   readonly javaDeclaredTypes: Set<string>;
 }
 
 function newJavaDeclarations(): JavaDeclarations {
-  return { javaPackage: '', javaTopLevelTypes: new Set(), javaDeclaredTypes: new Set() };
+  return {
+    javaPackage: '',
+    javaTopLevelTypes: new Set(),
+    javaPublicTypes: new Set(),
+    javaDeclaredTypes: new Set(),
+  };
 }
 
 /** A package or import name consists only of identifier segments. Tree-sitter
@@ -118,7 +126,11 @@ function recordJavaDeclaration(
   const typeName = node.childForFieldName('name')?.text;
   if (!typeName) return;
   into.javaDeclaredTypes.add(typeName);
-  if (atTopLevel) into.javaTopLevelTypes.add(typeName);
+  if (atTopLevel) {
+    into.javaTopLevelTypes.add(typeName);
+    const modifiers = node.namedChildren.find((c) => c.type === 'modifiers');
+    if (modifiers?.children.some((c) => c.type === 'public')) into.javaPublicTypes.add(typeName);
+  }
   return typeName;
 }
 
@@ -499,6 +511,7 @@ function javaDeclarationsOf(mc: ModuleConstants | undefined): JavaModuleConstant
   if (
     typeof facts?.javaPackage !== 'string' ||
     !(facts.javaTopLevelTypes instanceof Set) ||
+    !(facts.javaPublicTypes instanceof Set) ||
     !(facts.javaDeclaredTypes instanceof Set) ||
     !(facts.javaTypes instanceof Map) ||
     !Array.isArray(facts.javaPackageImports)
@@ -529,7 +542,8 @@ function packageTypesOf(repo: RepoConstants): JavaConstantIndex['byPackage'] {
 
 /**
  * Match a declared package and top-level name, independent of the source path. A type of the
- * file's own package shadows one that a package import supplies (JLS 6.4.1).
+ * file's own package shadows one that a package import supplies (JLS 6.4.1), and that import
+ * supplies public types only (JLS 7.5.2).
  */
 function packageTypeFile(
   fileKey: string,
@@ -555,7 +569,9 @@ function packageTypeFile(
   const imported = new Set<string | null>();
   for (const name of facts.javaPackageImports) {
     const file = byPackage.get(name)?.get(typeName);
-    if (file !== undefined) imported.add(file);
+    if (file === undefined) continue;
+    const types = file === null ? null : javaDeclarationsOf(state.repo.get(file));
+    if (!types || types.javaPublicTypes.has(typeName)) imported.add(file);
   }
   return imported.size > 1 ? null : [...imported][0];
 }
