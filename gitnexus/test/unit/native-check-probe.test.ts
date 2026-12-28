@@ -128,7 +128,9 @@ describe('probeFtsExtensionLoad (#2374)', () => {
       probeFtsExtensionLoad(undefined, { vendoredPath, policy: 'load-only' }),
     ).resolves.toEqual({ loaded: true });
 
-    expect(h.query).toHaveBeenCalledWith(`LOAD EXTENSION '${path.resolve(vendoredPath)}'`);
+    expect(h.query).toHaveBeenCalledWith(
+      `LOAD EXTENSION '${escapeCypherString(path.resolve(vendoredPath))}'`,
+    );
     expect(h.query).not.toHaveBeenCalledWith('LOAD EXTENSION fts');
   });
 
@@ -145,7 +147,10 @@ describe('probeFtsExtensionLoad (#2374)', () => {
       }),
     ).resolves.toEqual({ loaded: true });
 
-    expect(h.query).toHaveBeenNthCalledWith(1, `LOAD EXTENSION '${path.resolve(vendoredPath)}'`);
+    expect(h.query).toHaveBeenNthCalledWith(
+      1,
+      `LOAD EXTENSION '${escapeCypherString(path.resolve(vendoredPath))}'`,
+    );
     expect(h.query).toHaveBeenNthCalledWith(2, 'LOAD EXTENSION fts');
   });
 
