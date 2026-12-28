@@ -19,7 +19,10 @@ import {
 } from '../../../src/core/ingestion/languages/php/laravel.js';
 import { laravelConfigPhase } from '../../../src/core/ingestion/languages/php/laravel-config.js';
 import { phpDiResolver } from '../../../src/core/ingestion/languages/php/php-di.js';
-import { SYMFONY_DI_PROVIDER_PROPERTY } from '../../../src/core/ingestion/languages/php/symfony.js';
+import {
+  SYMFONY_DI_CONSTRUCTOR_ENABLED_PROPERTY,
+  SYMFONY_DI_PROVIDER_PROPERTY,
+} from '../../../src/core/ingestion/languages/php/symfony.js';
 import { createKnowledgeGraph } from '../../../src/core/graph/graph.js';
 import { generateId } from '../../../src/lib/utils.js';
 import type {
@@ -65,13 +68,15 @@ class AppServiceProvider extends ServiceProvider {
 
   it('ignores opaque keys, factories, and lookalike receivers', () => {
     const source = `<?php namespace App\\Providers;
-class P {
+use Illuminate\\Support\\ServiceProvider;
+class P extends ServiceProvider {
   public function register(): void {
     $this->app->bind('opaque', \\App\\Services\\Audit::class);
     $this->app->bind(\\App\\Contracts\\Logger::class, fn () => new \\App\\Services\\Audit());
     $other = new \\stdClass();
     $other->app = $this;
-    $other->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Debug::class);
+    $other->app->bind(\\App\\Contracts\\Clock::class, \\App\\Services\\SystemClock::class);
+    $this->bind(\\App\\Contracts\\Config::class, \\App\\Services\\InlineConfig::class);
   }
 }`;
     expect(
@@ -100,10 +105,14 @@ class AppServiceProvider extends ServiceProvider {
     $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Debug::class);
   }
 }`;
-    expect(
-      extractLaravelBindingsFromSource(source, 'p.php', parse, 'App.Providers.AppServiceProvider')
-        .bindings,
-    ).toEqual([]);
+    const res = extractLaravelBindingsFromSource(
+      source,
+      'p.php',
+      parse,
+      'App.Providers.AppServiceProvider',
+    );
+    expect(res.bindings).toEqual([]);
+    expect(res.uncertainAbstracts.has('app.contracts.logger')).toBe(true);
   });
 
   it('P1: suppresses static binding when the same abstract has an opaque registration in another provider', () => {
@@ -264,7 +273,7 @@ return [
     const source = `<?php namespace App\\Providers;
 class Decoy {
   public function register(): void {
-    $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Debug::class);
+    $this->app->bind(\\App\\Contracts\\Clock::class, \\App\\Services\\SystemClock::class);
   }
 }
 use Illuminate\\Support\\ServiceProvider;
@@ -276,13 +285,100 @@ class AppServiceProvider extends ServiceProvider {
     $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Audit::class);
   }
 }`;
-    const { bindings } = extractLaravelBindingsFromSource(
+    const res = extractLaravelBindingsFromSource(
       source,
       'app/Providers/AppServiceProvider.php',
       parse,
       'App.Providers.AppServiceProvider',
     );
-    expect(bindings).toEqual([]);
+    expect(res.bindings).toEqual([]);
+    expect(res.uncertainAbstracts.has('app.contracts.clock')).toBe(false);
+  });
+
+  it('marks bindings after an early return in register() as uncertain without poisoning on closure returns', () => {
+    const earlyReturnSource = `<?php namespace App\\Providers;
+use Illuminate\\Support\\ServiceProvider;
+class AppServiceProvider extends ServiceProvider {
+  public function register(): void {
+    if ($this->app->environment('testing')) {
+      return;
+    }
+    $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Audit::class);
+  }
+}`;
+    const earlyRes = extractLaravelBindingsFromSource(
+      earlyReturnSource,
+      'app/Providers/AppServiceProvider.php',
+      parse,
+      'App.Providers.AppServiceProvider',
+    );
+    expect(earlyRes.bindings).toEqual([]);
+    expect(earlyRes.uncertainAbstracts.has('app.contracts.logger')).toBe(true);
+
+    const closureReturnSource = `<?php namespace App\\Providers;
+use Illuminate\\Support\\ServiceProvider;
+class ClosureProvider extends ServiceProvider {
+  public function register(): void {
+    $this->app->bind(\\App\\Contracts\\Cache::class, function () {
+      return new \\App\\Services\\ArrayCache();
+    });
+    $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Audit::class);
+  }
+}`;
+    const closureRes = extractLaravelBindingsFromSource(
+      closureReturnSource,
+      'app/Providers/ClosureProvider.php',
+      parse,
+      'App.Providers.ClosureProvider',
+    );
+    expect(closureRes.bindings.map((b) => [b.abstractFqn, b.implementationFqn])).toEqual([
+      ['App.Contracts.Logger', 'App.Services.Audit'],
+    ]);
+    expect(closureRes.uncertainAbstracts.has('app.contracts.logger')).toBe(false);
+  });
+
+  it('ignores return statements inside helper functions or closures in provider config files', () => {
+    const providersPhp = `<?php
+function defaults() {
+  return [App\\Providers\\DecoyProvider::class];
+}
+$fn = fn () => [App\\Providers\\OtherDecoy::class];
+return [App\\Providers\\RealProvider::class];`;
+    expect(
+      parseRegisteredProvidersFromTree(parse(providersPhp), 'bootstrap/providers.php'),
+    ).toEqual(['App.Providers.RealProvider']);
+
+    const configAppPhp = `<?php
+function helperProviders() {
+  return ['providers' => [App\\Providers\\DecoyProvider::class]];
+}
+return [
+  'providers' => [
+    App\\Providers\\RealProvider::class,
+  ],
+];`;
+    expect(parseRegisteredProvidersFromTree(parse(configAppPhp), 'config/app.php')).toEqual([
+      'App.Providers.RealProvider',
+    ]);
+  });
+
+  it('poisons ::class binding when a string-literal FQCN registration targets the same abstract', () => {
+    const source = `<?php namespace App\\Providers;
+use Illuminate\\Support\\ServiceProvider;
+class AppServiceProvider extends ServiceProvider {
+  public function register(): void {
+    $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Audit::class);
+    $this->app->bind('App\\\\Contracts\\\\Logger', \\App\\Services\\Debug::class);
+  }
+}`;
+    const res = extractLaravelBindingsFromSource(
+      source,
+      'app/Providers/AppServiceProvider.php',
+      parse,
+      'App.Providers.AppServiceProvider',
+    );
+    expect(res.bindings).toEqual([]);
+    expect(res.uncertainAbstracts.has('app.contracts.logger')).toBe(true);
   });
 
   it('scopes use imports per PHP namespace block and prevents cross-namespace alias leaks', () => {
@@ -593,6 +689,29 @@ describe('Laravel constructor matches', () => {
     expect(matches.map((m) => m.targetTypeName)).toEqual(['App.Contracts.Logger']);
     expect(matches.map((m) => m.reason)).toEqual([
       'Laravel DI: constructor autowire App.Contracts.Logger',
+    ]);
+  });
+
+  it('deduplicates constructor injection matches when both Symfony and Laravel DI are enabled', () => {
+    const graph = createKnowledgeGraph();
+    const methodId = generateId('Method', 'both-ctor');
+    graph.addNode({
+      id: methodId,
+      label: 'Method',
+      properties: {
+        name: '__construct',
+        filePath: 'app/Report.php',
+        language: 'php',
+        symfonyParameterTypes: ['App.Contracts.Logger', 'App.Contracts.Other'],
+        [SYMFONY_DI_CONSTRUCTOR_ENABLED_PROPERTY]: true,
+        [LARAVEL_DI_CONSTRUCTOR_ENABLED_PROPERTY]: true,
+        [LARAVEL_DI_BOUND_TYPES_PROPERTY]: ['App.Contracts.Logger'],
+      },
+    });
+    const matches = phpDiResolver.matchInjectionSites(graph.getNode(methodId)!);
+    expect(matches.map((m) => [m.targetTypeName, m.reason])).toEqual([
+      ['App.Contracts.Logger', 'Laravel DI: constructor autowire App.Contracts.Logger'],
+      ['App.Contracts.Other', 'Symfony DI: constructor autowire App.Contracts.Other'],
     ]);
   });
 
@@ -1094,6 +1213,105 @@ class SubBaseProvider extends ServiceProvider {
       expect(graph.getNode(configId)?.properties[LARAVEL_DI_PROVIDER_PROPERTY]).toBeDefined();
       expect(graph.getNode(clockId)?.properties[LARAVEL_DI_PROVIDER_PROPERTY]).toBeUndefined();
       expect(graph.getNode(cacheId)?.properties[LARAVEL_DI_PROVIDER_PROPERTY]).toBeUndefined();
+    } finally {
+      await fs.rm(repoPath, { recursive: true, force: true });
+    }
+  });
+
+  it('includes parent register() bindings when child calls parent::register() unconditionally, and poisons on conditional parent::register()', async () => {
+    const files = {
+      artisan: '',
+      'composer.json': JSON.stringify({ require: { 'laravel/framework': '^11.0' } }),
+      'bootstrap/providers.php': `<?php return [
+        App\\Providers\\ChildCallingParent::class,
+        App\\Providers\\ChildConditionalParent::class,
+      ];`,
+      'app/Providers/ParentWithRegister.php': `<?php
+namespace App\\Providers;
+use Illuminate\\Support\\ServiceProvider;
+abstract class ParentWithRegister extends ServiceProvider {
+  public function register(): void {
+    $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Audit::class);
+  }
+}`,
+      'app/Providers/ChildCallingParent.php': `<?php
+namespace App\\Providers;
+class ChildCallingParent extends ParentWithRegister {
+  public function register(): void {
+    parent::register();
+    $this->app->bind(\\App\\Contracts\\Config::class, \\App\\Services\\InlineConfig::class);
+  }
+}`,
+      'app/Providers/CondParent.php': `<?php
+namespace App\\Providers;
+use Illuminate\\Support\\ServiceProvider;
+abstract class CondParent extends ServiceProvider {
+  public function register(): void {
+    $this->app->bind(\\App\\Contracts\\Clock::class, \\App\\Services\\SystemClock::class);
+  }
+}`,
+      'app/Providers/ChildConditionalParent.php': `<?php
+namespace App\\Providers;
+class ChildConditionalParent extends CondParent {
+  public function register(): void {
+    if ($cond) {
+      parent::register();
+    }
+  }
+}`,
+    };
+    const repoPath = await writeRepo(files);
+    try {
+      const graph = createKnowledgeGraph();
+      for (const [name, qn, filePath] of [
+        [
+          'ParentWithRegister',
+          'App\\Providers\\ParentWithRegister',
+          'app/Providers/ParentWithRegister.php',
+        ],
+        [
+          'ChildCallingParent',
+          'App\\Providers\\ChildCallingParent',
+          'app/Providers/ChildCallingParent.php',
+        ],
+        ['CondParent', 'App\\Providers\\CondParent', 'app/Providers/CondParent.php'],
+        [
+          'ChildConditionalParent',
+          'App\\Providers\\ChildConditionalParent',
+          'app/Providers/ChildConditionalParent.php',
+        ],
+      ] as const) {
+        graph.addNode({
+          id: generateId('Class', `${filePath}:${name}`),
+          label: 'Class',
+          properties: { name, qualifiedName: qn, filePath, language: SupportedLanguages.PHP },
+        });
+      }
+      const auditId = generateId('Class', 'Audit');
+      const configId = generateId('Class', 'InlineConfig');
+      const clockId = generateId('Class', 'SystemClock');
+      for (const [id, name, qn, filePath] of [
+        [auditId, 'Audit', 'App\\Services\\Audit', 'app/Services/Audit.php'],
+        [configId, 'InlineConfig', 'App\\Services\\InlineConfig', 'app/Services/InlineConfig.php'],
+        [clockId, 'SystemClock', 'App\\Services\\SystemClock', 'app/Services/SystemClock.php'],
+      ] as const) {
+        graph.addNode({
+          id,
+          label: 'Class',
+          properties: { name, qualifiedName: qn, filePath, language: SupportedLanguages.PHP },
+        });
+      }
+      const allPaths = [
+        ...Object.keys(files),
+        'app/Services/Audit.php',
+        'app/Services/InlineConfig.php',
+        'app/Services/SystemClock.php',
+      ];
+      const out = await laravelConfigPhase.execute(ctxFor(graph, repoPath), runDeps(allPaths));
+      expect(out).toEqual({ bindingsFound: 2, bindingsApplied: 2 });
+      expect(graph.getNode(auditId)?.properties[LARAVEL_DI_PROVIDER_PROPERTY]).toBeDefined();
+      expect(graph.getNode(configId)?.properties[LARAVEL_DI_PROVIDER_PROPERTY]).toBeDefined();
+      expect(graph.getNode(clockId)?.properties[LARAVEL_DI_PROVIDER_PROPERTY]).toBeUndefined();
     } finally {
       await fs.rm(repoPath, { recursive: true, force: true });
     }

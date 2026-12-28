@@ -136,7 +136,7 @@ class AppServiceProvider extends ServiceProvider {
         '<?php namespace App\\Other; class Reader { public function __construct(Logger $log) {} }',
       'plain/vendor-app/composer.json': '{}',
       'plain/vendor-app/Client.php':
-        '<?php namespace Plain; class Client { public function __construct(Audit $a) {} }',
+        '<?php namespace Plain; class Client { public function __construct(\\App\\Contracts\\Logger $log) {} }',
       'plain/vendor-app/Audit.php': '<?php namespace Plain; class Audit {}',
     },
     { workerPoolSize: 1, parseWorkerUrl: bundledParseWorker },
@@ -151,6 +151,11 @@ class AppServiceProvider extends ServiceProvider {
 
   it('does not inject through unbound interfaces, nested plain apps, or lookalike receivers', () => {
     expect(injectSources()).toEqual(['Report']);
+    expect(
+      [...result().graph.iterRelationshipsByType('INJECTS')]
+        .filter((edge) => graphName(result, edge.sourceId) === 'Report')
+        .map((edge) => graphName(result, edge.targetId)),
+    ).toEqual(['Audit']);
     expect(
       [...result().graph.iterRelationshipsByType('INJECTS')].some(
         (edge) => graphName(result, edge.sourceId) === 'Reader',

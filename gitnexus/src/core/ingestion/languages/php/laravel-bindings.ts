@@ -95,6 +95,45 @@ function directRegisterMethods(decl: SyntaxNode): SyntaxNode[] {
   return methods;
 }
 
+export type ParentRegisterCallKind = 'none' | 'unconditional' | 'conditional';
+
+/** Whether `classFqn`'s direct `register()` calls `parent::register()`. */
+export function classRegisterCallsParent(
+  source: string,
+  classFqn: string,
+  parse: (source: string) => { rootNode: SyntaxNode },
+): ParentRegisterCallKind {
+  const tree = parse(source);
+  const scopedImports = scopedImportsFromTree(tree);
+  const decl = findClassDeclaration(tree, classFqn, scopedImports);
+  if (!decl) return 'none';
+  let result: ParentRegisterCallKind = 'none';
+  for (const method of directRegisterMethods(decl)) {
+    const body = method.childForFieldName('body');
+    if (!body) continue;
+    const stack: SyntaxNode[] = [body];
+    while (stack.length > 0) {
+      const node = stack.pop()!;
+      if (NESTED_SCOPE_BOUNDARIES.has(node.type)) continue;
+      if (node.type === 'scoped_call_expression') {
+        const scope = node.childForFieldName('scope');
+        const name = node.childForFieldName('name');
+        if (
+          scope &&
+          asciiLowerCase(scope.text) === 'parent' &&
+          name &&
+          asciiLowerCase(name.text) === 'register'
+        ) {
+          if (isDirectRegisterStatement(node)) return 'unconditional';
+          result = 'conditional';
+        }
+      }
+      for (const child of node.namedChildren) stack.push(child);
+    }
+  }
+  return result;
+}
+
 /** Whether `classFqn` in `source` declares its own direct `register()` method. */
 export function classHasDirectRegisterMethod(
   source: string,
@@ -276,8 +315,38 @@ function isUnderConditional(call: SyntaxNode): boolean {
   return false;
 }
 
+const EARLY_EXIT_STATEMENTS = new Set(['return_statement', 'throw_statement', 'exit_statement']);
+
+function containsEarlyExitInCurrentScope(node: SyntaxNode): boolean {
+  const stack: SyntaxNode[] = [node];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    if (NESTED_SCOPE_BOUNDARIES.has(current.type)) continue;
+    if (EARLY_EXIT_STATEMENTS.has(current.type)) return true;
+    for (const child of current.namedChildren) stack.push(child);
+  }
+  return false;
+}
+
+function hasPrecedingEarlyExit(call: SyntaxNode): boolean {
+  let child: SyntaxNode = call;
+  let current: SyntaxNode | null = call.parent;
+  while (current !== null) {
+    if (current.type === 'compound_statement') {
+      for (let prev = child.previousNamedSibling; prev; prev = prev.previousNamedSibling) {
+        if (prev.type === 'comment') continue;
+        if (containsEarlyExitInCurrentScope(prev)) return true;
+      }
+    }
+    if (NESTED_SCOPE_BOUNDARIES.has(current.type)) return false;
+    child = current;
+    current = current.parent;
+  }
+  return false;
+}
+
 function isDirectRegisterStatement(call: SyntaxNode): boolean {
-  return isInRegisterMethod(call) && !isUnderConditional(call);
+  return isInRegisterMethod(call) && !isUnderConditional(call) && !hasPrecedingEarlyExit(call);
 }
 
 function isThisVariable(node: SyntaxNode | null | undefined): boolean {
@@ -299,7 +368,7 @@ function containerCall(
 ): LaravelContainerMethod | null {
   const normalized = asciiLowerCase(method) as LaravelContainerMethod;
   if (!CONTAINER_METHODS.has(normalized)) return null;
-  if (isThisVariable(receiver) || isThisApp(receiver)) return normalized;
+  if (isThisApp(receiver)) return normalized;
   return null;
 }
 
@@ -371,6 +440,24 @@ function containerCallArguments(
   return { abstractNode, concreteNode: invalid ? null : concreteNode, invalid };
 }
 
+function opaqueStringAbstractKey(abstractNode: SyntaxNode | null): string | null {
+  if (!abstractNode) return null;
+  let raw: string | null = null;
+  if (abstractNode.type === 'string') {
+    raw = abstractNode.text.slice(1, -1);
+  } else if (
+    abstractNode.type === 'encapsed_string' &&
+    abstractNode.namedChildren.every(
+      (c) => c.type === 'string_content' || c.type === 'escape_sequence' || c.type === 'comment',
+    )
+  ) {
+    raw = abstractNode.text.slice(1, -1);
+  }
+  if (raw === null) return null;
+  const unescaped = raw.replace(/\\\\/g, '\\').replace(/^\\+/, '');
+  const normalized = normalizeQualifiedName(unescaped);
+  return normalized.length > 0 ? abstractBindingKeyFromFqn(normalized) : null;
+}
 function abstractFqnFromNode(
   abstractNode: SyntaxNode | null,
   context: PhpNameContext,
@@ -454,13 +541,17 @@ function collectRegisterBindings(
           (parsedArgs.invalid ||
             concreteNode === null ||
             isOpaqueConcrete(concreteNode, kind) ||
-            isUnderConditional(node));
+            isUnderConditional(node) ||
+            hasPrecedingEarlyExit(node));
         const binding =
           !opaque && isDirectRegisterStatement(node)
             ? bindingFromCall(node, context, filePath)
             : null;
         if (opaque || binding === null) uncertainAbstracts.add(abstractKey);
         else bindings.push(binding);
+      } else if (kind !== null && parsedArgs !== undefined) {
+        const stringKey = opaqueStringAbstractKey(parsedArgs.abstractNode);
+        if (stringKey !== null) uncertainAbstracts.add(stringKey);
       }
     }
     for (const child of node.namedChildren) stack.push(child);
@@ -509,8 +600,26 @@ function arrayKeyText(keyNode: SyntaxNode): string | null {
   return keyNode.text.replace(/['"]/g, '');
 }
 
+function topLevelReturnStatements(rootNode: SyntaxNode): SyntaxNode[] {
+  const returns: SyntaxNode[] = [];
+  const stack: SyntaxNode[] = [rootNode];
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (NESTED_SCOPE_BOUNDARIES.has(node.type)) continue;
+    if (node.type === 'return_statement') {
+      returns.push(node);
+      continue;
+    }
+    const children = node.namedChildren;
+    for (let i = children.length - 1; i >= 0; i--) {
+      stack.push(children[i]!);
+    }
+  }
+  return returns;
+}
+
 function providersArrayFromConfigApp(tree: { rootNode: SyntaxNode }): SyntaxNode | null {
-  for (const ret of tree.rootNode.descendantsOfType(['return_statement'])) {
+  for (const ret of topLevelReturnStatements(tree.rootNode)) {
     const value = ret.namedChildren.find((child) => child.type !== 'comment');
     if (value?.type !== 'array_creation_expression') continue;
     for (const elem of value.namedChildren) {
@@ -541,7 +650,7 @@ export function parseRegisteredProvidersFromTree(
   }
 
   if (rel.endsWith('bootstrap/providers.php')) {
-    for (const node of tree.rootNode.descendantsOfType(['return_statement'])) {
+    for (const node of topLevelReturnStatements(tree.rootNode)) {
       const value = node.namedChildren.find((child) => child.type !== 'comment');
       if (value?.type === 'array_creation_expression') {
         return extractClassConstantFqns(value, nameContextAt(value, scopedImports));

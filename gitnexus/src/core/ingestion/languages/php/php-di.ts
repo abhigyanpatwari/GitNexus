@@ -30,10 +30,22 @@ export const phpDiResolver: DiResolver & { readonly language: SupportedLanguages
   language: SupportedLanguages.PHP,
   typeNameKey: (name) => asciiLowerCase(normalizeQualifiedName(name)),
   matchInjectionSites(node): readonly DiInjectionMatch[] {
-    return [
-      ...symfonyResolverHooks.matchSymfonyInjectionSites(node),
-      ...laravelResolverHooks.matchLaravelInjectionSites(node),
-    ];
+    const byKey = new Map<string, DiInjectionMatch>();
+    for (const match of laravelResolverHooks.matchLaravelInjectionSites(node)) {
+      byKey.set(this.typeNameKey!(match.targetTypeName), match);
+    }
+    const merged: DiInjectionMatch[] = [];
+    const seen = new Set<string>();
+    for (const match of symfonyResolverHooks.matchSymfonyInjectionSites(node)) {
+      const key = this.typeNameKey!(match.targetTypeName);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(byKey.get(key) ?? match);
+    }
+    for (const [key, match] of byKey) {
+      if (!seen.has(key)) merged.push(match);
+    }
+    return merged;
   },
   matchProvider(node): DiProviderMatch | null {
     const symfony = symfonyResolverHooks.matchSymfonyProvider(node);
