@@ -198,33 +198,148 @@ export function invalid(Alias: unknown) {
   );
 });
 
-it('binds a qualified import through an ES module namespace re-export', async () => {
+const moduleBarrels: Record<string, Record<string, string>> = {
+  'namespace re-export': { 'barrel.ts': "export * as nested from './model.js';" },
+  'named import publication': {
+    'barrel.ts': "import * as inner from './model.js'; export { inner as nested };",
+  },
+  'declaration file': {
+    'barrel.d.ts': "import * as inner from './model.js'; export { inner as nested };",
+  },
+  'default re-export': {
+    'middle.d.ts': "import * as inner from './model.js'; export default inner;",
+    'barrel.ts': "export { default as nested } from './middle.js';",
+  },
+  'exported import alias': {
+    'barrel.ts': "import * as inner from './model.js'; export import nested = inner;",
+  },
+  'renamed import alias': {
+    'barrel.ts':
+      "import * as inner from './model.js'; import copy = inner; export { copy as nested };",
+  },
+  'chained import alias': {
+    'barrel.ts':
+      "import * as inner from './model.js'; import copy = inner; export import nested = copy;",
+  },
+  'external module assignment': {
+    'barrel.d.ts': "import inner = require('./model.js'); export import nested = inner;",
+  },
+};
+
+for (const [kind, barrel] of Object.entries(moduleBarrels)) {
+  it(`binds a qualified import through an ES module ${kind}`, async () => {
+    await assertCachedCalls(
+      {
+        ...barrel,
+        'model.ts': 'export class Task { run() {} }',
+        'client.ts': `import * as api from './barrel.js';
+import Box = api.nested.Task;
+export function launch(task: Box) { task.run(); return new Box().run(); }`,
+        'other.ts': 'export class Task { run() {} } export class Box { run() {} }',
+      },
+      [
+        'Function:client.ts:launch -> Class:model.ts:Task',
+        'Function:client.ts:launch -> Method:model.ts:Task.run#0',
+        'Function:client.ts:launch -> Method:model.ts:Task.run#0',
+      ],
+      ({ graph, repoPath, usedWorkerPool }) => {
+        if (usedWorkerPool)
+          assert.deepEqual(
+            compilerReport(repoPath).CALLS.sites.map(({ start, end, target }) => [
+              start,
+              end,
+              target,
+            ]),
+            [
+              ['3:36', '3:46', 'model.ts#1:20'],
+              ['3:55', '3:70', 'model.ts#1:20'],
+              ['3:55', '3:64', 'model.ts#1:7'],
+            ],
+          );
+        assert.deepEqual(
+          [...graph.iterRelationshipsByType('CALLS')]
+            .filter(({ targetId }) => targetId === 'Method:model.ts:Task.run#0')
+            .map(({ id }) => id)
+            .sort(),
+          [
+            'rel:CALLS:Function:client.ts:launch->Method:model.ts:Task.run#0:3:36:3:46',
+            'rel:CALLS:Function:client.ts:launch->Method:model.ts:Task.run#0:3:55:3:70',
+          ],
+        );
+        assert.deepEqual(
+          [...graph.iterRelationshipsByType('USES')].map(({ sourceId, targetId, id }) => [
+            sourceId,
+            targetId,
+            id,
+          ]),
+          [
+            [
+              'Function:client.ts:launch',
+              'Class:model.ts:Task',
+              'rel:USES:Function:client.ts:launch->Class:model.ts:Task:3:29:3:32',
+            ],
+          ],
+        );
+      },
+    );
+  });
+}
+
+it('does not turn hidden, erased or missing namespaces into value imports', async () => {
   await assertCachedCalls(
     {
       'model.ts': 'export class Task { run() {} }',
-      'barrel.ts': "export * as nested from './model.js';",
-      'client.ts': `import * as api from './barrel.js';
+      'hidden.ts':
+        "import * as inner from './model.js'; namespace Private { export import nested = inner; }",
+      'erased.ts':
+        "import * as inner from './model.js'; import alias = inner; export type { alias as nested };",
+      'missing.d.ts': "import * as inner from './missing-lib.js'; export { inner as nested };",
+      'client.ts': `import * as api from './hidden.js';
+import * as erased from './erased.js';
+import * as missing from './missing.js';
 import Box = api.nested.Task;
-export function launch(task: Box) { task.run(); return new Box().run(); }`,
-      'other.ts': 'export class Task { run() {} } export class Box { run() {} }',
+import Hidden = erased.nested.Task;
+import Absent = missing.nested.Task;
+export function launch() { new Box().run(); new Hidden().run(); new Absent().run(); }`,
     },
-    [
-      'Function:client.ts:launch -> Class:model.ts:Task',
-      'Function:client.ts:launch -> Method:model.ts:Task.run#0',
-      'Function:client.ts:launch -> Method:model.ts:Task.run#0',
-    ],
+    [],
     ({ graph, repoPath, usedWorkerPool }) => {
-      if (usedWorkerPool)
+      if (usedWorkerPool) {
+        // TS recovers the type of Hidden for diagnostics. TS1379 still
+        // rejects that value, so neither recovered call may be published.
+        const report = compilerReport(repoPath, [
+          'client.ts:4:17 TS2694',
+          'client.ts:5:16 TS1379',
+          'missing.d.ts:1:23 TS2307',
+        ]);
         assert.deepEqual(
-          compilerReport(repoPath).CALLS.sites.map(({ target }) => target),
-          ['model.ts#1:20', 'model.ts#1:20', 'model.ts#1:7'],
+          report.CALLS.sites.map(({ start, end, target }) => [start, end, target]),
+          [
+            ['7:44', '7:62', 'model.ts#1:20'],
+            ['7:44', '7:56', 'model.ts#1:7'],
+          ],
         );
-      assert.deepEqual(
-        [...graph.iterRelationshipsByType('USES')].map(({ sourceId, targetId }) => [
-          sourceId,
-          targetId,
-        ]),
-        [['Function:client.ts:launch', 'Class:model.ts:Task']],
+      }
+      assert.deepEqual([...graph.iterRelationshipsByType('USES')], []);
+    },
+  );
+});
+
+it('does not use a declaration barrel to supply a missing JavaScript module', async () => {
+  await assertCachedCalls(
+    {
+      'model.ts': 'export class Task { run() {} }',
+      'barrel.d.ts': "import * as inner from './model.js'; export { inner as nested };",
+      'client.js':
+        "import * as api from './barrel.js'; export function launch() { return new api.nested.Task().run(); }",
+    },
+    [],
+    ({ graph }) => {
+      assert.equal(
+        [...graph.iterRelationshipsByType('IMPORTS')].some(
+          (edge) => edge.sourceId === 'File:client.js',
+        ),
+        false,
       );
     },
   );

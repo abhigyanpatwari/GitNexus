@@ -27,8 +27,9 @@
  * ## Known limitations
  *
  *   1. **JSDoc coverage** — `@param {T} name`, `@returns {T}` / `@return {T}`,
- *      and `@type {T}` on variable declarations are synthesized. `@typedef`
- *      is not yet synthesized (tracked in #1646).
+ *      and `@type {T}` on variable declarations are synthesized. Local
+ *      `@typedef` supports named aliases and flat, required `@property`
+ *      declarations. Nested and optional property paths remain opaque.
  *   2. **CJS chained destructuring** — `const { X: { Y } } = require(...)`
  *      (nested destructuring) creates no imported alias; `Y` is not
  *      resolved.

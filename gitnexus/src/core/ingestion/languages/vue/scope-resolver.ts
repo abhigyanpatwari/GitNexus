@@ -127,6 +127,9 @@ const vueScopeResolver: ScopeResolver = {
 
   resolveImportTarget: makeVueResolveImportTarget(),
   moduleExports: typescriptModuleExports,
+  resolveDependentReferences: typescriptScopeResolver.resolveDependentReferences,
+  resolveNamespaceCall: typescriptScopeResolver.resolveNamespaceCall,
+  exclusiveWildcardReexports: true,
 
   // Vue projects universally use TypeScript — load tsconfig so path
   // aliases (`@/`, `~/`, `#/`) resolve through the standard branch.

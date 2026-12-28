@@ -70,6 +70,7 @@ import {
   boundStaticIndex,
   enumIndexValue,
   indexKeyType,
+  objectProperties,
   propertyToken,
   signatureElement,
   signatureTuple,
@@ -719,9 +720,21 @@ function priorIndexGuard(
     return { test, positive: test.childForFieldName('consequence')?.id === block.id };
 }
 
+function arrayInitializer(node: SyntaxNode, parent: SyntaxNode, name: string) {
+  const target = parent.childForFieldName('name');
+  if (target?.type !== 'array_pattern' || parent.childForFieldName('value')?.id !== node.id)
+    return false;
+  // The initializer runs before iteration and defaults, but the pattern's
+  // names already shadow outer keys. Avoid recursion on deeply nested slots.
+  return target
+    .descendantsOfType(INDEX_IDENTIFIERS)
+    .every((id) => id.type === 'call_expression' || canonicalTypeScriptName(id.text) !== name);
+}
+
 function indexExpressionParent(node: SyntaxNode, parent: SyntaxNode, name: string) {
   if (parent.type === 'variable_declarator')
-    return plainInitializer(node, name) && parent.parent?.namedChildCount === 1
+    return parent.parent?.namedChildCount === 1 &&
+      (plainInitializer(node, name) || arrayInitializer(node, parent, name))
       ? parent.parent
       : undefined;
   if (parent.firstNamedChild?.id === node.id && RECEIVER_PATH.has(parent.type)) return parent;
@@ -830,19 +843,6 @@ function stringKey(value: string | undefined): 'string' | 'numeric-string' | und
 }
 
 const mapProperties = new Set(Object.getOwnPropertyNames(Map.prototype).map(propertyToken));
-// The Object interface in lib.es5.d.ts takes precedence over a string
-// index. Legacy accessors on the host prototype need not be in that type.
-const objectProperties = new Set(
-  [
-    'constructor',
-    'toString',
-    'toLocaleString',
-    'valueOf',
-    'hasOwnProperty',
-    'isPrototypeOf',
-    'propertyIsEnumerable',
-  ].map(propertyToken),
-);
 const constructorProperties = new Set(
   [...Object.getOwnPropertyNames(Function.prototype), 'prototype'].map(propertyToken),
 );

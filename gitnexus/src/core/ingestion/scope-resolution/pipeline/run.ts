@@ -1225,24 +1225,6 @@ export function runScopeResolution(
       );
     }
   }
-  const requestedSites = provider.postResolutionBindingSites
-    ? new Set(provider.postResolutionBindingSites(parsedFiles))
-    : undefined;
-  const providerBindings = requestedSites?.size
-    ? new Map<ReferenceSite, SourceBindingResolution>()
-    : undefined;
-  // A provider-only recorder copies requested bindings into its own map, so
-  // it must not cost every reference in the pass its cached name lookups.
-  const recordSourceBinding: SourceBindingRecorder | undefined =
-    referenceBindings === undefined
-      ? providerBindings &&
-        indexSafeSourceBindingRecorder((site, binding) => {
-          if (requestedSites?.has(site)) providerBindings.set(site, binding);
-        })
-      : (site, binding) => {
-          referenceBindings.set(site, binding);
-          if (providerBindings && requestedSites?.has(site)) providerBindings.set(site, binding);
-        };
   if (PROF && preExtracted !== undefined) {
     logger.warn(`[scope-resolution prof] pre-extracted hits: ${preExtractedHits}/${files.length}`);
   }
@@ -1453,6 +1435,26 @@ export function runScopeResolution(
     },
   });
   const finalized = refineImportedReferences(parsedFiles, extracted, provider, getFileContents);
+  // Providers request exact site objects. Refinement can replace a receiver
+  // and its site, so take these identities from the finalized files.
+  const requestedSites = provider.postResolutionBindingSites
+    ? new Set(provider.postResolutionBindingSites(parsedFiles))
+    : undefined;
+  const providerBindings = requestedSites?.size
+    ? new Map<ReferenceSite, SourceBindingResolution>()
+    : undefined;
+  // A provider-only recorder copies requested bindings into its own map, so
+  // it must not cost every reference in the pass its cached name lookups.
+  const recordSourceBinding: SourceBindingRecorder | undefined =
+    referenceBindings === undefined
+      ? providerBindings &&
+        indexSafeSourceBindingRecorder((site, binding) => {
+          if (requestedSites?.has(site)) providerBindings.set(site, binding);
+        })
+      : (site, binding) => {
+          referenceBindings.set(site, binding);
+          if (providerBindings && requestedSites?.has(site)) providerBindings.set(site, binding);
+        };
   // Import-visible namespaces are bindings: publish them before the first pass
   // that reads one (inheritance resolution below).
   provider.populateImportNamespaces?.(parsedFiles, finalized);
@@ -1614,7 +1616,16 @@ export function runScopeResolution(
 
   const providerFiles = indexes.nameFallbackFiles;
   const dependentSites = provider.resolveDependentReferences?.(
-    providerFiles ? parsedFiles.filter((file) => providerFiles.has(file.filePath)) : parsedFiles,
+    // Context files also emit calls in this pass. Apply the same hook to
+    // them only when their owning resolver registered that exact hook.
+    providerFiles
+      ? parsedFiles.filter(
+          (file) =>
+            providerFiles.has(file.filePath) ||
+            sourceResolverForFile?.(file.filePath)?.resolveDependentReferences ===
+              provider.resolveDependentReferences,
+        )
+      : parsedFiles,
     indexes,
     workspaceIndex,
     allFilePaths,

@@ -1,8 +1,10 @@
-import type { ParsedFile, ScopeId, SymbolDefinition } from 'gitnexus-shared';
+import type { ParsedFile, ReferenceSite, ScopeId, SymbolDefinition } from 'gitnexus-shared';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { indexTopLevelExportsByName, makeScopeId, soleBindingDefinition } from 'gitnexus-shared';
 import { sourceRangeKey } from '../../utils/ast-helpers.js';
 import { canonicalModuleExportName, canonicalTypeScriptName } from './identifiers.js';
 import { declarationScope } from './module-kind.js';
+import type { ReceiverFacts } from './awaited.js';
 import type { ConditionalEsmExports } from '../../ts-js-export-marker.js';
 import {
   projectTsconfigFor,
@@ -18,6 +20,44 @@ const DEFAULT_EXPORT_NAME = 'default';
 
 type NativeModule = { format: 'esm' | 'commonjs'; definitions: readonly SymbolDefinition[] };
 const formatExports = new WeakMap<ParsedFile, NativeModule>();
+
+// Live imports still name a declaration, but a later write prevents us
+// from selecting its initializer at an arbitrary invocation in another file.
+const changedExports = new WeakSet<SymbolDefinition>();
+
+/** The written signature can differ from the declaration that owns the body. */
+export interface PublishedCallable {
+  readonly definition: SymbolDefinition;
+  readonly annotation?: NonNullable<ReceiverFacts['annotatedCallables']>[string];
+  readonly reason: 'import-resolved' | 'returned-callable';
+}
+
+/** A publication can forward a function or return a distinct closure. */
+export interface WrappedCalls {
+  readonly exports: Map<SymbolDefinition, PublishedCallable | null>;
+  readonly direct: Map<ReferenceSite, PublishedCallable>;
+  readonly copies: Map<ReferenceSite, PublishedCallable>;
+}
+export const wrappedCallTargets = new WeakMap<ScopeResolutionIndexes, WrappedCalls>();
+
+export function isChangedModuleValue(def: SymbolDefinition): boolean {
+  return changedExports.has(def);
+}
+
+function markChangedExports(
+  exports: Map<string, SymbolDefinition>,
+  writes: readonly string[] | 'dynamic',
+) {
+  const names = writes === 'dynamic' ? undefined : new Set(writes);
+  for (const [name, def] of exports) {
+    if (def.type !== 'Function' || def.independentExport === name) continue;
+    if (names && !names.has(canonicalTypeScriptName(def.qualifiedName))) continue;
+    // A snapshot and a live export can share the identical declaration ID.
+    const live = { ...def };
+    changedExports.add(live);
+    exports.set(name, live);
+  }
+}
 
 /** A guarded reference to module.exports can also occur in a native ES module. */
 export function hasCommonJsWrapper(file: ParsedFile): boolean {
@@ -207,7 +247,9 @@ export function typescriptModuleExports(parsed: ParsedFile): ReadonlyMap<string,
   const values = erased.length
     ? definitions.filter((def) => !isErasedDeclaration(def))
     : definitions;
-  const exports = publishedNames(values, aliases?.values);
+  const exports = publishedNames(values, aliases?.values, !!scope?.defaultWrappers);
+  const writes = scope?.returnedCallables?.moduleWrites;
+  if (writes && !scope.commonJs) markChangedExports(exports, writes);
   if (erased.length || aliases?.types.length) {
     for (const [name, def] of publishedNames(erased, aliases?.types)) {
       if (!exports.has(name)) exports.set(name, { ...def, typeOnlyExports: [name] });
@@ -226,6 +268,7 @@ function isErasedDeclaration(def: SymbolDefinition): boolean {
 function publishedNames(
   definitions: readonly SymbolDefinition[],
   aliases?: readonly NamespaceExport[],
+  wrapped = false,
 ): Map<string, SymbolDefinition> {
   const exports = new Map<string, SymbolDefinition>();
   const ambiguous = new Set<string>();
@@ -251,17 +294,22 @@ function publishedNames(
     publish(name, { ...def, namedExports: [name], isExported: true }),
   );
   for (const name of ambiguous) exports.delete(name);
-  const defaultExport = findDefaultExport(definitions);
+  const defaultExport = findDefaultExport(definitions, wrapped);
   if (defaultExport) exports.set(DEFAULT_EXPORT_NAME, defaultExport);
   return exports;
 }
 
-function findDefaultExport(definitions: readonly SymbolDefinition[]): SymbolDefinition | undefined {
+function findDefaultExport(
+  definitions: readonly SymbolDefinition[],
+  wrapped: boolean,
+): SymbolDefinition | undefined {
   // Indexing only the marked defs picks the same callable winner a named import
   // gets for overloads and `const f = () => …`; two differently named defaults
   // (invalid input) publish none. Most files have no default: skip the index.
   const marked = definitions.filter((definition) => definition.isDefaultExport === true);
   if (marked.length === 0) return undefined;
   const defaults = indexTopLevelExportsByName(marked);
-  return defaults.size === 1 ? defaults.values().next().value : undefined;
+  const only = defaults.size === 1 ? defaults.values().next().value : undefined;
+  // A wrapper's result must not redirect its argument's named exports.
+  return only && wrapped ? { ...only } : only;
 }

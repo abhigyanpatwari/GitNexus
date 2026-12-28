@@ -32,10 +32,11 @@ import {
   literalPropertyKeyQuery,
 } from './languages/typescript/identifiers.js';
 
-// An anonymous default class takes its ESM export name in both grammars.
+// The provider preserves grouped defaults and immutable class initializers.
 const anonymousDefaultClassQuery = `
 (export_statement "default" @name value: (class !name) @definition.class)
 (parenthesized_expression (class !name) @definition.class)
+(variable_declarator value: (class !name) @definition.class)
 `;
 
 const wrappedDefinitions = wrappedCallableDeclarationQueries(TS_INITIALIZER_WRAPPERS, {

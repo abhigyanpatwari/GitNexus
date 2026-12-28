@@ -63,6 +63,131 @@ describe('#2723 CommonJS export assignment emits a Function node', () => {
   });
 });
 
+it('dispatches fresh constructions to their own installed prototype methods', async () => {
+  await assertCachedCalls(
+    {
+      'app.js': `export function Desk() {}
+Desk.prototype.install = function() { return helper(); };
+export function direct() { return new Desk().install(); }
+export function saved() { const desk = new Desk(); return desk.install(); }
+export class Base { install() { return 0; } }
+export function control() { return new Base().install(); }
+export function Bench() {}
+Bench.prototype.install = () => 2;
+export function second() { return new Bench().install(); }
+export function install() { return 3; }
+export function bare() { return install(); }
+function helper() { return 1; }
+export function hidden(Desk) { return new Desk().install(); }
+export function shadow() { class Desk { install() { return false; } } return new Desk().install(); }
+export function typed() {
+  /** @type {Base} */
+  const desk = new Desk();
+  return desk.install();
+}
+export function Spare() {}
+Spare.prototype.idle = function() { return helper(); };`,
+      'negative.js': String.raw`export function Replaced() {}
+Replaced.prototype.install = function () {};
+Replaced.prototype.install = function () {};
+export function ambiguous() { return new Replaced().install(); }
+export function Opaque() {}
+Opaque.prototype.install = function () {};
+Object.assign(Opaque.prototype, { install() {} });
+export function detached() { return new Opaque().install(); }
+export function Desk() {}
+Desk.prototype.install = function () {};
+export function changed() { const saved = new Desk(); saved.install = () => 0; return saved.install(); }
+export function Dynamic() {}
+Dynamic.prototype.install = function () {};
+export function compute(key) { return new Dynamic()[key](); }
+export function Escaped() {}
+Escaped.prototype.install = function () {};
+Escaped.prototype.in\u0073tall = () => 0;
+export function duplicate() { return new Escaped().install(); }
+export function Exposed() {}
+Exposed.prototype.install = function () {};
+Object.assign(Object.getPrototypeOf(new Exposed()), { install() {} });
+export function exposed() { return new Exposed().install(); }`,
+      'ev.js': `export function Desk() {}
+Desk.prototype.install = function () {};
+export function ev(source) { eval(source); return new Desk().install(); }`,
+    },
+    [
+      'File:negative.js -> Function:negative.js:Exposed',
+      'Function:app.js:bare -> Function:app.js:install',
+      'Function:app.js:control -> Class:app.js:Base',
+      'Function:app.js:control -> Method:app.js:Base.install#0',
+      'Function:app.js:direct -> Function:app.js:Desk',
+      'Function:app.js:direct -> Method:app.js:Desk.install',
+      'Function:app.js:saved -> Function:app.js:Desk',
+      'Function:app.js:saved -> Method:app.js:Desk.install',
+      'Function:app.js:second -> Function:app.js:Bench',
+      'Function:app.js:second -> Method:app.js:Bench.install',
+      'Function:app.js:shadow -> Class:app.js:Desk',
+      'Function:app.js:shadow -> Method:app.js:Desk.install#0',
+      'Function:app.js:typed -> Function:app.js:Desk',
+      'Function:app.js:typed -> Method:app.js:Base.install#0',
+      'Function:ev.js:ev -> Function:ev.js:Desk',
+      'Function:negative.js:ambiguous -> Function:negative.js:Replaced',
+      'Function:negative.js:changed -> Function:negative.js:Desk',
+      'Function:negative.js:compute -> Function:negative.js:Dynamic',
+      'Function:negative.js:detached -> Function:negative.js:Opaque',
+      'Function:negative.js:duplicate -> Function:negative.js:Escaped',
+      'Function:negative.js:exposed -> Function:negative.js:Exposed',
+      'Method:app.js:Desk.install -> Function:app.js:helper',
+      'Method:app.js:Spare.idle -> Function:app.js:helper',
+    ],
+  );
+});
+
+it('withholds replaced prototype targets across imports and keeps untouched keys', async () => {
+  await assertCachedCalls(
+    {
+      'constructors.js': `export function Desk() {}
+Desk.prototype.install = function() { return 1; };
+Desk.prototype.other = function() { return 2; };
+export function call() { return new Desk().install(); }
+export function stable() { return new Desk().other(); }
+export function Bag() {}
+Bag.prototype.install = function() {};
+export function saved() { const bag = new Bag(); return bag.install(); }
+export function Tray() {}
+Tray.prototype.install = function() {};
+export function replaced() { return new Tray().install(); }
+export function Panel() {}
+Panel.prototype.install = function() {};
+export function escaped() { return new Panel().install(); }
+export function Frame() {}
+Frame.prototype.install = function() {};
+export function dynamic() { return new Frame().install(); }
+export function Board() {}
+Board.prototype.install = function() {};
+export function removed() { return new Board().install(); }`,
+      'changes.js': `import { Desk as Table, Tray, Panel, Frame, Board } from './constructors.js';
+import * as local from './constructors.js';
+const Alias = Table;
+Alias.prototype.install = function() {};
+local.Bag.prototype['install'] = function() {};
+Tray.prototype = { install() {} };
+Object.assign(Panel.prototype, { install() {} });
+const key = 'install';
+Frame.prototype[key] = function() {};
+delete Board.prototype.install;`,
+    },
+    [
+      'Function:constructors.js:call -> Function:constructors.js:Desk',
+      'Function:constructors.js:stable -> Function:constructors.js:Desk',
+      'Function:constructors.js:stable -> Method:constructors.js:Desk.other',
+      'Function:constructors.js:saved -> Function:constructors.js:Bag',
+      'Function:constructors.js:replaced -> Function:constructors.js:Tray',
+      'Function:constructors.js:escaped -> Function:constructors.js:Panel',
+      'Function:constructors.js:dynamic -> Function:constructors.js:Frame',
+      'Function:constructors.js:removed -> Function:constructors.js:Board',
+    ],
+  );
+});
+
 describe('#2723 follow-up: callable member assignments', () => {
   const nodesFor = async (
     path: string,

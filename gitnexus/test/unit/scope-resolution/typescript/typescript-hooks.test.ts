@@ -282,6 +282,21 @@ describe('synthesizeTsReceiverBinding — class methods', () => {
     const m = synthesizeTsReceiverBinding(fn);
     expect(m).toBeNull();
   });
+
+  it('ignores this in a string or comment in an anonymous class', () => {
+    const src = 'const C = class { save() { /* this */ return "this"; } };';
+    expect(synthesizeTsReceiverBinding(parseFirstFunction(src, 'method_definition'))).toBeNull();
+  });
+
+  it.each([
+    ['method_definition', 'save() { return () => this; }'],
+    ['arrow_function', 'save = () => this;'],
+  ])('binds lexical this in a class expression %s to its immutable value', (kind, member) => {
+    const fn = parseFirstFunction(`const C = class { ${member} };`, kind);
+    const match = synthesizeTsReceiverBinding(fn);
+    expect(match?.['@type-binding.type'].text).toBe('C');
+    expect(match?.['@type-binding.value-owner']).toBeDefined();
+  });
 });
 
 describe('synthesizeTsReceiverBinding — interface/abstract signatures', () => {

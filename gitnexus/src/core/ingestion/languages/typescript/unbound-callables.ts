@@ -296,21 +296,21 @@ export function unboundCallableQuery(
 `;
 }
 
-/** A function expression's private name occupies its own function scope.
- * Its public binding (variable or object key) still names the sole definition. */
+/** A named function or class expression binds its private name inside itself.
+ * The public binding still names the sole definition. */
 export function bindFunctionExpressionNames(
   files: readonly ParsedFile[],
   indexes: ScopeResolutionIndexes,
 ) {
   const additions = indexes.bindingAugmentations as Map<ScopeId, Map<string, BindingRef[]>>;
   function bind(scope: Scope) {
-    if (scope.kind !== 'Function' || !scope.ownedDefs.length) return;
+    if ((scope.kind !== 'Function' && scope.kind !== 'Class') || !scope.ownedDefs.length) return;
     // Local loaders record parameters at the same range. A parameter or
     // declaration with this spelling shadows the expression's name.
     const self = scope.nameClaims?.find(
       (claim) =>
         claim.kind === 'binding' &&
-        claim.purpose === 'value' &&
+        claim.purpose === (scope.kind === 'Class' ? 'both' : 'value') &&
         claim.hoisted &&
         !claim.isParameter &&
         sourceRangeKey(claim.range) === sourceRangeKey(scope.range),
@@ -319,7 +319,7 @@ export function bindFunctionExpressionNames(
       return;
     const defs = scope.ownedDefs.filter(
       (def) =>
-        def.type === 'Function' &&
+        def.type === scope.kind &&
         def.declarationRange &&
         sourceRangeKey(def.declarationRange) === sourceRangeKey(scope.range),
     );

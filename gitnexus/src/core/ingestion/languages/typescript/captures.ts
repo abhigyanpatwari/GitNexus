@@ -81,6 +81,7 @@ import { synthesizeTsJsClassIdentity } from './class-identity.js';
 import {
   findNodeAtRange,
   nodeToCapture,
+  outerParenthesizedExpression,
   syntheticCapture,
   type SyntaxNode,
   sourceRangeKey,
@@ -116,6 +117,7 @@ import {
   canonicalTypeScriptName,
   canonicalTypeSpelling,
   unwrappedType,
+  unwrapLiteral,
   qualifiedHeritageName,
   isSymbolShadowed,
   isValueIdentifier,
@@ -1599,6 +1601,28 @@ function captureAwaitedValue(
   }
 }
 
+function exposesPrototype(member: SyntaxNode | undefined, property?: Capture) {
+  if (!member || property?.text !== 'prototype') return false;
+  const parent = outerParenthesizedExpression(member).parent;
+  if (!parent) return false;
+  if (
+    parent.type === 'arguments' ||
+    parent.type === 'variable_declarator' ||
+    parent.type === 'assignment_expression'
+  )
+    return true;
+  if (parent.type !== 'member_expression' && parent.type !== 'subscript_expression') return false;
+  const group = outerParenthesizedExpression(parent);
+  const operation = group.parent;
+  if (operation?.type === 'unary_expression' && operation.firstChild?.type === 'delete')
+    return true;
+  return (
+    parent.type === 'subscript_expression' &&
+    operation?.childForFieldName('left')?.id === group.id &&
+    methodPropertyName(parent.childForFieldName('index')) === undefined
+  );
+}
+
 /** Keep the receiver's written range and use the operand for lookup. A grouped
  * bare name like `(s)` or `s!` has no chain steps to identify the binding. */
 export function captureTsJsReceiver(
@@ -1615,6 +1639,10 @@ export function captureTsJsReceiver(
   if (queried && parameter) recordValueAlias(queried, parameter, facts);
   captureAwaitedValue(grouped, alias, facts);
   if (!receiver || !grouped['@reference.receiver']) return;
+  if (exposesPrototype(nodes['@reference.read.member'], grouped['@reference.name'])) {
+    facts.prototypeEscapes ??= {};
+    facts.prototypeEscapes[sourceRangeKey(grouped['@reference.read.member'].range)] = true;
+  }
   const operand = unwrapTransparentReceiver(receiver);
   const constructed =
     operand.type === 'new_expression' ? groupedConstructionReceiver(operand) : undefined;
@@ -1814,12 +1842,13 @@ export function emitTsScopeCaptures(
   const definiteBodies = new Map<number, boolean>();
   const rawMatches = getTsScopeQueryForTree(grammarPath, tree.rootNode).matches(tree.rootNode);
   // Export evidence, read once per file (see `ts-js-export-marker.ts`).
-  const exportEvidence = collectEsmExportEvidence(
+  const importEvidence = collectEsmExportEvidence(
     tree.rootNode,
     filePath,
     sourceText,
     fixedNodeModuleFormat(filePath),
   );
+  const exportEvidence = filePath.endsWith('.d.ts') ? undefined : importEvidence;
   const returnedDefault = sourceText.includes('default')
     ? defaultFactoryResult(tree.rootNode)
     : undefined;
@@ -1998,7 +2027,7 @@ export function emitTsScopeCaptures(
         findNodeAtRange(tree.rootNode, stmtCapture.range, 'import_statement') ??
         findNodeAtRange(tree.rootNode, stmtCapture.range, 'export_statement');
       if (stmtNode !== null) {
-        const decomposed = splitImportStatement(stmtNode, exportEvidence);
+        const decomposed = splitImportStatement(stmtNode, importEvidence);
         for (const d of decomposed) out.push(d);
       }
       // If decomposition yielded nothing (malformed/bare anchor), drop
@@ -2527,6 +2556,7 @@ export function emitTsScopeCaptures(
   // — the "found, zero callers" state this work exists to remove (#2729 F7).
   const localImports = synthesizeTsLocalImports(namedTree, filePath, out, {
     wrappedConstructors: true,
+    exportSpecifiers: importEvidence?.localSpecifiers,
     onModuleBindingWrite:
       returnedDefault && defaultDeclaration
         ? (written, write) => {
@@ -2575,6 +2605,13 @@ export function emitTsScopeCaptures(
       value,
       'true',
     );
+    // The default is the result of this invocation. Later factory writes
+    // cannot replace an already exported function.
+    defaultDeclaration['@declaration.independent-export'] = syntheticCapture(
+      '@declaration.independent-export',
+      value,
+      'default',
+    );
     defaultDeclaration['@declaration.is-default-export'] = syntheticCapture(
       '@declaration.is-default-export',
       value,
@@ -2606,7 +2643,7 @@ export function emitTsScopeCaptures(
   recordParamAccessGuards(tree.rootNode, filePath, out);
   synthesizeCjsModuleExports(namedTree, filePath, out, localImports);
 
-  recordConditionalEsmExports(filePath, exportEvidence?.conditionalEsmExports, out);
+  recordConditionalEsmExports(filePath, exportEvidence, out);
   dropOpaqueParameterWrites(
     out,
     localImports.opaqueParameterWrites,
@@ -2840,9 +2877,8 @@ function captureIndexedAssignment(
  *
  * For array patterns, record immutable slots alongside the positional bindings.
  *
- * Destructuring patterns require a bare identifier on the right. For a
- * single binding such as `const item = items[0]`, record the indexed read
- * separately so resolution can follow the selected element.
+ * For a saved subscript, retain the indexed read before projecting any
+ * position selected by an array pattern.
  */
 function synthesizeDestructuringBindings(
   root: SyntaxNode,
@@ -2854,13 +2890,19 @@ function synthesizeDestructuringBindings(
     const nameNode = node.childForFieldName('name');
     const valueNode = node.childForFieldName('value');
     if (nameNode === null || valueNode === null) continue;
-    if (nameNode.type === 'identifier' && valueNode.type === 'subscript_expression') {
+    const kind = nameNode.type;
+    if (kind === 'identifier' && valueNode.type === 'subscript_expression') {
       captureIndexedAssignment(nameNode, valueNode, out, facts, index);
-      continue;
-    }
-    if (valueNode.type !== 'identifier') continue;
-    if (nameNode.type === 'object_pattern' || nameNode.type === 'array_pattern')
+    } else if (
+      valueNode.type === 'identifier' &&
+      (kind === 'object_pattern' || kind === 'array_pattern')
+    ) {
       captureDestructuredAliases(node, nameNode, valueNode.text, facts, out);
+    } else if (kind === 'array_pattern' && index) {
+      const source = unwrapLiteral(valueNode);
+      if (source?.type === 'subscript_expression')
+        captureIndexedBinding(nameNode, source, out, index);
+    }
   }
 }
 
@@ -2882,8 +2924,8 @@ function captureDestructuredAliases(
   // The positional pass binds mutable locals too. Retain the exact source
   // of an immutable slot before its binding is replaced by the element type.
   if (!immutable) return;
-  for (const { local, path, rest, defaulted } of arrayBindings(pattern)) {
-    if (path.length !== 1 || rest || defaulted !== undefined) continue;
+  for (const { local, path, rest, defaulted, parentDefaults } of arrayBindings(pattern)) {
+    if (rest || defaulted !== undefined || parentDefaults?.some(Boolean)) continue;
     const anchor = nodeToCapture('@type-binding.destructured', local);
     facts.valueAliases ??= {};
     facts.valueAliases[sourceRangeKey(anchor.range)] = tupleBinding(source, path, false, undefined);

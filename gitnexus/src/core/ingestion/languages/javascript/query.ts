@@ -47,7 +47,7 @@
  */
 
 import Parser from 'tree-sitter';
-import { methodPropertyKeyQuery } from '../typescript/identifiers.js';
+import { computedMethodKeyQuery, methodPropertyKeyQuery } from '../typescript/identifiers.js';
 import { bareIdentifierReadQuery } from '../typescript/identifier-read-query.js';
 import { callableFieldQuery } from '../typescript/callable-fields.js';
 import { unboundCallableQuery } from '../typescript/unbound-callables.js';
@@ -119,6 +119,7 @@ ${unboundCallableQuery('declaration.function')}
 
 (export_statement "default" @declaration.name value: (class !name) @declaration.class)
 (parenthesized_expression (class !name) @declaration.class)
+(variable_declarator value: (class !name) @declaration.class)
 
 ;; Declarations — methods (inside class bodies), including private \`#name\` ones
 (method_definition
@@ -789,6 +790,8 @@ ${forOfQuery}
 (subscript_expression
   object: (_) @reference.receiver
   index: ${methodPropertyKeyQuery} @reference.name @literal.key) @reference.read.member
+
+${computedMethodKeyQuery}
 
 (member_expression
   object: (_) @reference.receiver

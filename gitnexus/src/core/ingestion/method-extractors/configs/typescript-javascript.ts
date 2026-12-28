@@ -8,6 +8,7 @@ import type {
   MethodVisibility,
 } from '../../method-types.js';
 import { extractSimpleTypeName } from '../../type-extractors/shared.js';
+import { classNameAnchor } from '../../class-extractors/configs/typescript-javascript.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { memoizeDeclarationFact } from '../declaration-facts.js';
 import {
@@ -270,6 +271,10 @@ const shared: Omit<MethodExtractionConfig, 'language'> = {
   ],
   bodyNodeTypes: ['class_body', 'interface_body'],
 
+  // Static and instance methods on a bound class can share the same signature.
+  extractOwnerName(node) {
+    return classNameAnchor(node)?.text;
+  },
   extractLiteralName(node, filePath) {
     if (!isClassField(node)) return methodPropertyName(node.childForFieldName('name'), filePath);
     if (!closureFieldInitializer(node)) return;

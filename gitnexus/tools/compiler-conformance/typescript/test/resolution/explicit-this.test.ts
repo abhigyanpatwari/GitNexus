@@ -79,3 +79,40 @@ class Wrapped<Wrapped extends Other> {
     ],
   );
 });
+
+it('checks applied this overloads on direct, saved and indexed receivers', async () => {
+  await assertCachedCalls(
+    {
+      'target.ts': `export class TextResult { run() {} }
+export class NumericResult { run() {} }
+export class Box<T> {
+  value!: T;
+  select(this: Box<string>): TextResult;
+  select(this: Box<number>): NumericResult;
+  select(): TextResult | NumericResult { throw 0; }
+}
+export interface Strings { [i: number]: Box<string> }
+export interface Numbers { [i: number]: Box<number> }`,
+      'app.ts': `import { Box as Imported, Numbers, Strings } from './target';
+class Box<T> { value!: T; select() {} }
+class NumericResult { run() {} }
+export function exact(xs: Imported<number>) { xs.select().run(); }
+export function saved(xs: Numbers) { const box = xs[0]; box.select().run(); }
+export function numeric(xs: Numbers) { xs[0].select().run(); }
+export function text(xs: Strings) { xs[0].select().run(); }
+export function invalid(xs: Imported<boolean>) { xs.select().run(); }
+export function open<T>(xs: Imported<T>) { xs.select().run(); }
+export function wrongArity(xs: Imported<number>) { xs.select(1).run(); }`,
+    },
+    [
+      'Function:app.ts:exact -> Method:target.ts:Box.select#0',
+      'Function:app.ts:exact -> Method:target.ts:NumericResult.run#0',
+      'Function:app.ts:saved -> Method:target.ts:Box.select#0',
+      'Function:app.ts:saved -> Method:target.ts:NumericResult.run#0',
+      'Function:app.ts:numeric -> Method:target.ts:Box.select#0',
+      'Function:app.ts:numeric -> Method:target.ts:NumericResult.run#0',
+      'Function:app.ts:text -> Method:target.ts:Box.select#0',
+      'Function:app.ts:text -> Method:target.ts:TextResult.run#0',
+    ],
+  );
+});

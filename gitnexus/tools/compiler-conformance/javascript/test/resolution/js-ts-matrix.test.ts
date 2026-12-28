@@ -38,6 +38,49 @@ test('JSX call evidence retains full ranges, owner positions and the parsed sour
   }
 });
 
+test('the matrix retains both selected signatures and verified executable alternatives', async () => {
+  const row = await auditProject('lang-resolution/typescript-callable-alternatives');
+  assert.equal(row.status, 'PASS', row.graphError);
+  assert.equal(row.expected.CALLS.sites.length, 9);
+  assert.equal(row.expected.publishedCalls.length, 9);
+  assert.equal(row.callableOrigins.length, 11);
+  assert.equal(row.executableCalls.publishedCalls.length, 10);
+  assert.equal(row.publishedCalls.length, 10);
+  const targets = (sites: { start: string; target: string }[]) =>
+    sites
+      .filter((site) => site.start === '33:8')
+      .map((site) => site.target)
+      .sort();
+  assert.equal(targets(row.expected.CALLS.sites).length, 1);
+  assert.deepEqual(targets(row.executableCalls.sites), [
+    'sweep/index.ts#4:7',
+    'sweep/index.ts#5:7',
+  ]);
+});
+
+test('the matrix retains wrapper signatures, lexical callers and object keys', async () => {
+  const row = await auditProject('lang-resolution/typescript-hoc-wrapped');
+  assert.equal(row.status, 'PASS', row.graphError);
+  assert.equal(row.expected.publishedCalls.length, 60);
+  assert.equal(row.executableCalls.publishedCalls.length, 63);
+  assert.equal(row.callbackEvidence.definitions.length, 12);
+  assert.equal(row.callbackEvidence.callers.length, 15);
+  const target = (sites: { file: string; start: string; target: string }[]) =>
+    sites.find((site) => site.file === 'src/block-callables.ts' && site.start === '9:2')?.target;
+  assert.equal(target(row.expected.CALLS.sites), 'src/block-callables.ts#4:18');
+  assert.equal(target(row.executableCalls.sites), 'src/block-callables.ts#8:26');
+  assert.equal(row.actual.CALLABLE_PROPERTIES.sites.length, 1);
+  assert.equal(row.callbackProperties.sites.length, 2);
+  assert.deepEqual(row.callbackProperties.sites.at(-1), {
+    file: 'src/forward-ref.tsx',
+    start: '23:22',
+    end: '29:1',
+    owner: 'src/forward-ref.tsx',
+    target: 'src/forward-ref.tsx#15:2',
+    status: 'resolved',
+  });
+});
+
 test('the matrix separates repeated JavaScript calls from the one stored edge', async () => {
   const row = await auditProject('compiler-conformance/javascript-promise-receivers');
   assert.equal(row.status, 'PASS', row.graphError);
@@ -338,4 +381,33 @@ test('malformed product receipts cannot satisfy a contract', () => {
     const report = productEvidence([{ results: [result], failures: [] }]);
     assert.equal(report.contracts[0].status, 'FAIL');
   }
+});
+
+test('the matrix retains function type signatures separately from executable calls', async () => {
+  const row = await auditProject('lang-resolution/typescript-hof-callbacks');
+  assert.equal(row.status, 'PASS', row.graphError);
+  assert.equal(row.expected.CALLS.sites.length, 20);
+  assert.equal(row.actual.CALLS.sites.length, 15);
+  assert.equal(row.executableCalls.sites.length, 15);
+  assert.equal(row.actual.PARAMETER_CALLS.sites.length, 1);
+  assert.deepEqual(
+    row.expected.declaredCallbacks
+      .map(
+        ({ signature }: { signature: { file: string; start: string } }) =>
+          signature.file + '#' + signature.start,
+      )
+      .sort(),
+    [
+      'src/query-hook.ts#7:45',
+      'src/store.ts#10:23',
+      'src/store.ts#10:29',
+      'src/store.ts#10:29',
+      'src/store.ts#10:29',
+    ],
+  );
+  assert.deepEqual(row.declaredEvidence.owners['src/store.ts#20:23'], ['StateCreator']);
+  assert.equal(
+    row.declaredEvidence.calls.filter(({ name }: { name: string }) => name === 'set').length,
+    3,
+  );
 });

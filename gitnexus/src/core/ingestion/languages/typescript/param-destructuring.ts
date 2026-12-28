@@ -539,7 +539,7 @@ export function captureIndexedBinding(
   local: SyntaxNode,
   value: SyntaxNode,
   out: CaptureMatch[],
-  operands: readonly IndexOperand[],
+  operands: readonly IndexOperand[] | ((node: SyntaxNode) => IndexOperand | undefined),
 ): void {
   const declaration = local.parent;
   if (
@@ -551,16 +551,23 @@ export function captureIndexedBinding(
   let source = value;
   while (source.type === 'subscript_expression') {
     if (path.length === MAX_DESTRUCTURE_DEPTH) return;
-    const index = savedIndex(source, operands[path.length]);
+    const operand = typeof operands === 'function' ? operands(source) : operands[path.length];
+    const index = savedIndex(source, operand);
     if (index === undefined) return;
     path.push(index);
-    source = source.childForFieldName('object');
+    source = unwrapLiteral(source.childForFieldName('object'));
     if (!source) return;
   }
   if (source.type !== 'identifier') return;
   path.reverse();
   const slot = tupleBinding(source.text, path, 'index', undefined);
-  emitArrayBinding(local, slot, '@type-binding.destructured', out);
+  if (local.type !== 'array_pattern')
+    return emitArrayBinding(local, slot, '@type-binding.destructured', out);
+  for (const item of arrayBindings(local)) {
+    if (item.parentDefaults?.some(Boolean)) continue;
+    const type = tupleBinding(slot, item.path, item.rest, tupleDefault(item));
+    emitArrayBinding(item.local, type, '@type-binding.destructured', out);
+  }
 }
 
 // Only a written tuple slot is guaranteed to exist. Array elements

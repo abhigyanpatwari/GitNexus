@@ -7,6 +7,34 @@ import { assertCachedCalls } from '../../../support/cached-calls.js';
 import { writeFixtureRepo } from '../../../support/fixtures.js';
 import { compareProject } from '../../check.mjs';
 
+it('resolves inferred generator elements in the lexical scope of the producer', async (t) => {
+  const files = {
+    'producer.ts': `class User { save() {} }
+export function* users() { yield new User(); }
+export async function* stream() { yield new User(); }`,
+    'app.ts': `import { users as source, stream } from './producer.js';
+class User { save() {} }
+export function sync() { for (const item of source()) item.save(); }
+export async function asyncItems() { for await (const item of stream()) item.save(); }
+export async function adapted() { for await (const item of source()) item.save(); }`,
+  };
+  await assertCachedCalls(files, [
+    'Function:producer.ts:users -> Class:producer.ts:User',
+    'Function:producer.ts:stream -> Class:producer.ts:User',
+    'Function:app.ts:sync -> Function:producer.ts:users',
+    'Function:app.ts:asyncItems -> Function:producer.ts:stream',
+    'Function:app.ts:adapted -> Function:producer.ts:users',
+    ...['sync', 'asyncItems', 'adapted'].map(
+      (fn) => 'Function:app.ts:' + fn + ' -> Method:producer.ts:User.save#0',
+    ),
+  ]);
+  const root = mkdtempSync(path.join(os.tmpdir(), 'gitnexus-generator-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFixtureRepo(root, files);
+  const { counts } = await compareProject(root, { workerPoolSize: 1 });
+  assert.equal(counts.CALLS, 8);
+});
+
 it('keeps qualified value lookup across an import, a namespace and a shadowing parameter', async () => {
   await assertCachedCalls(
     {

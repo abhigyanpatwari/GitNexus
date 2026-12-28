@@ -870,12 +870,27 @@ function declarationOpenedScope(def: SymbolDefinition, scope: Scope): boolean {
   return position.line === scope.range.startLine && position.column === scope.range.startCol;
 }
 
+/** A hoisted type declaration hides an inherited parameter for this
+ * scope and its descendants. Copy only on a match so siblings retain the
+ * original set. Value bindings leave type lookup unchanged. */
+function unshadowedTypeParameters(scope: Scope | undefined, inherited: ReadonlySet<string>) {
+  if (!inherited.size || !scope?.lookupPolicy?.nameClaimsComplete) return;
+  let visible: Set<string> | undefined;
+  for (const claim of scope.nameClaims ?? []) {
+    if (!claim.hoisted || claim.kind !== 'binding') continue;
+    if (claim.purpose !== 'type' && claim.purpose !== 'both') continue;
+    if (!inherited.has(claim.name)) continue;
+    visible ??= new Set(inherited);
+    visible.delete(claim.name);
+  }
+  return visible;
+}
+
 /**
- * Every name the scope chain above `scopeId` (inclusive) binds as a declared
- * TYPE PARAMETER.
+ * Every name still visible as a declared TYPE PARAMETER at `scopeId`.
  *
  * Memoized per scope, and each scope's answer is built from its PARENT's, so a
- * chain is walked once and every scope on it is O(own defs) rather than
+ * chain is walked once and every scope on it is O(own defs + claims) rather than
  * O(depth × defs). That matters because the caller runs on every class-binding
  * lookup, and a module scope's `ownedDefs` is the whole file.
  *
@@ -916,9 +931,9 @@ function typeParameterNamesInScope(
   for (let i = chain.length - 1; i >= 0; i -= 1) {
     const id = chain[i]!;
     const scope = scopes.scopeTree.getScope(id);
-    let own: Set<string> | undefined;
+    let own = unshadowedTypeParameters(scope, inherited);
     if (scope?.typeParameters?.length) {
-      own = new Set(inherited);
+      own ??= new Set(inherited);
       for (const parameter of scope.typeParameters) own.add(parameter.name);
     }
     for (const def of scope?.ownedDefs ?? []) {
@@ -983,6 +998,7 @@ export function typeParameterAt(
   name: string,
   scopes: ScopeResolutionIndexes,
 ): { parameter: TypeParameter; scope: Scope } | undefined {
+  if (!bindsTypeParameter(scopeId, name, scopes)) return;
   let cursor: ScopeId | null = scopeId;
   const seen = new Set<ScopeId>();
   while (cursor !== null && !seen.has(cursor)) {

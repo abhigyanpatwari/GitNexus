@@ -92,11 +92,22 @@ async function compare(root, row) {
       row.diagnostics = row.expectedDiagnostics;
     },
   };
-  await compareProject(root, options, row.expectedDiagnostics, (reports) => {
+  const verification = await compareProject(root, options, row.expectedDiagnostics, (reports) => {
     row.actual = reports.observed;
     row.publishedCalls = reports.publishedCalls;
     row.freeCallSites = reports.freeCallSites;
+    if (reports.reference.callableChoices) row.callableOrigins = reports.callableOrigins;
+    if (reports.callbackEvidence) row.callbackEvidence = reports.callbackEvidence;
+    if (reports.declaredEvidence)
+      row.declaredEvidence = {
+        ...reports.declaredEvidence,
+        owners: Object.fromEntries(reports.declaredEvidence.owners),
+      };
   });
+  // Keep the checker-selected signatures in expected. One call can have
+  // several independently verified executable declarations.
+  if (verification.executableCalls) row.executableCalls = verification.executableCalls;
+  if (verification.callbackProperties) row.callbackProperties = verification.callbackProperties;
 }
 
 export function assertEvidence(expected, checks) {

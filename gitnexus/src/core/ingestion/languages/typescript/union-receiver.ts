@@ -1,11 +1,9 @@
 import {
-  importNameFiltersAllow,
   makeScopeId,
   rangesOverlap,
   soleBindingDefinition,
   type Range,
   type ReferenceSite,
-  type Scope,
   type ScopeId,
   type SourcePosition,
   type SymbolDefinition,
@@ -21,7 +19,11 @@ import {
   isShapeLike,
   lookupNameClaim,
 } from '../../scope-resolution/scope/walkers.js';
-import { immutableAliasTarget } from './callable-aliases.js';
+import {
+  copiedCallableSource,
+  exportedCallableSource,
+  namespaceCallableSource,
+} from './callable-aliases.js';
 import { numericLiteralValue } from './identifiers.js';
 import { functionFamily, projectionDeclarations } from './projection-declarations.js';
 import type { declarationScope } from './module-kind.js';
@@ -66,28 +68,6 @@ export function indexReceiverGuards(
   workspaces.set(indexes.scopeTree, { files, sites });
 }
 
-function namespacePredicateTarget(
-  name: string,
-  scope: ScopeId,
-  position: SourcePosition,
-  indexes: ScopeResolutionIndexes,
-) {
-  const [root, member, nested] = name.split('.');
-  if (nested) return;
-  const claim = lookupNameClaim(scope, root, indexes, { position, purpose: 'value' });
-  const edge = claim.imports.length === 1 ? claim.imports[0] : undefined;
-  if (
-    edge?.kind !== 'namespace' ||
-    edge.typeOnly ||
-    claim.bindings.some((b) => b.origin === 'local')
-  )
-    return;
-  const file = edge.namespaceTargetFile ?? edge.targetFile;
-  if (!file || !importNameFiltersAllow(edge.nameFilters, member)) return;
-  const published = indexes.moduleExports?.get(file, member);
-  if (published && !published.typeOnly) return published.def;
-}
-
 type PredicateUse = { name: string; scope: ScopeId; position: SourcePosition };
 
 function declaredPredicateTarget(
@@ -97,7 +77,7 @@ function declaredPredicateTarget(
   visit: (file: string, at: Range) => boolean,
 ) {
   const { name, scope, position } = test;
-  if (name.includes('.')) return namespacePredicateTarget(name, scope, position, indexes);
+  if (name.includes('.')) return namespaceCallableSource(name, scope, position, indexes);
   const options = { position, purpose: 'value' as const, callee: true };
   const visible = findAllCallableBindingsInScope(scope, name, indexes, options);
   if (visible.length) return visible.length === 1 ? visible[0] : undefined;
@@ -107,28 +87,14 @@ function declaredPredicateTarget(
   if (claim.status === 'blocked') return;
   if (claim.imports.length) return soleBindingDefinition(claim.bindings);
   const at = claim.typeBinding?.bindingRange;
-  if (at && claim.scope) return copiedPredicateTarget(claim.scope, at, workspace, indexes, visit);
-}
-
-function copiedPredicateTarget(
-  scope: Scope,
-  at: Range,
-  workspace: Workspace,
-  indexes: ScopeResolutionIndexes,
-  visit: (file: string, at: Range) => boolean,
-) {
-  const file = scope.filePath;
-  const aliases = workspace.get(file)?.valueAliases;
-  if (!aliases) return;
-  const original = immutableAliasTarget(scope.id, at, indexes, file, aliases, (_, position) =>
-    visit(file, position),
-  );
-  if (!original) return;
-  if ('qualified' in original) {
-    if (!visit(file, original.at)) return;
-    return namespacePredicateTarget(original.qualified, original.scope, original.at, indexes);
-  }
-  return soleBindingDefinition(original.bindings);
+  if (at && claim.scope)
+    return copiedCallableSource(
+      claim.scope,
+      at,
+      workspace.get(claim.scope.filePath),
+      indexes,
+      visit,
+    );
 }
 
 // A written signature takes precedence over the copied implementation.
@@ -147,15 +113,8 @@ function predicateSignature(
     return true;
   };
   let fn = declaredPredicateTarget(test, workspace, indexes, visit);
-  if (fn?.type === 'Variable' && fn.nameRange) {
-    // Imported alias ranges belong to the exporter. Verify the published
-    // declaration before following a module-local copy at that position.
-    const id = indexes.moduleScopes.get(fn.filePath);
-    const scope = id && indexes.scopeTree.getScope(id);
-    const at = scope && scope.typeBindings.get(fn.qualifiedName)?.bindingRange;
-    if (!scope || !at || !rangesOverlap(at, fn.nameRange)) return;
-    fn = copiedPredicateTarget(scope, at, workspace, indexes, visit);
-  }
+  if (fn?.type === 'Variable' || fn?.type === 'Const')
+    fn = exportedCallableSource(fn, workspace, indexes, visit) ?? undefined;
   if (fn?.type !== 'Function' || !fn.declarationRange || !visit(fn.filePath, fn.declarationRange))
     return;
   const family = !written && functionFamily(fn, indexes);

@@ -3,6 +3,7 @@ import { locatedCalls } from '../../../native/graph.mjs';
 import { comparePublishedCalls } from '../../check.mjs';
 import { compilerReport } from '../../compiler-report.mjs';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
+import type { PipelineResult } from '../../../support/fixtures.js';
 
 it('retains derived generic inputs when a guard tests their own base', async () => {
   const child = ['derived', 'alias', 'predicate', 'property', 'optional', 'staticKey'];
@@ -93,6 +94,15 @@ export function bigint(x: Large) { if (x instanceof Count) id(x).run(); }`,
   );
 });
 
+function compareGuardedMethods({ graph, repoPath, usedWorkerPool }: PipelineResult) {
+  if (!usedWorkerPool) return;
+  const { CALLS, publishedCalls } = compilerReport(repoPath);
+  const selected = CALLS.sites.flatMap((site, i) =>
+    publishedCalls[i].member ? [{ ...site, caller: publishedCalls[i].caller }] : [],
+  );
+  comparePublishedCalls(selected, locatedCalls(graph, new Set(['run', 'own'])), []);
+}
+
 it('checks bigint properties inherited from merged interfaces on both typed grammars', async () => {
   const source = `const bigint = 0;
 type BigInt = number;
@@ -138,14 +148,169 @@ export function shadow(x: Count, bigint: number) { if (x instanceof Wide) x.run(
         ([name, owner]) => `Function:${file}:${name} -> Method:${file}:${owner}.run#0`,
       ),
     ]),
-    ({ graph, repoPath, usedWorkerPool }) => {
-      if (!usedWorkerPool) return;
-      const { CALLS, publishedCalls } = compilerReport(repoPath);
-      const selected = CALLS.sites.flatMap((site, i) =>
-        publishedCalls[i].member ? [{ ...site, caller: publishedCalls[i].caller }] : [],
-      );
-      comparePublishedCalls(selected, locatedCalls(graph, new Set(['run'])), []);
+    compareGuardedMethods,
+  );
+});
+
+it('keeps an interface signature without dispatching to unrelated implementors after instanceof', async () => {
+  const identity = [
+    'clash',
+    'same',
+    'reverse',
+    'child',
+    'alias',
+    'saved',
+    'own',
+    'first',
+    'empty',
+    'generic',
+    'matching',
+    'quantity',
+  ];
+  const methods = {
+    clash: 'Big.run#0',
+    direct: 'Big.run#0',
+    same: 'Large.run#0',
+    reverse: 'Num.run#0',
+    reverseDirect: 'Num.run#0',
+    number: 'Count.run#0',
+    child: 'Big.run#0',
+    inherited: 'Big.run#0',
+    alias: 'Big.run#0',
+    saved: 'Big.run#0',
+    own: 'Count.own#0',
+    first: 'First.run#1',
+    second: 'Other.run#1',
+    empty: 'Big.run#0',
+    concrete: 'BigImpl.run#0',
+    generic: 'Generic.run#0',
+    genericDirect: 'Generic.run#0',
+    matching: 'Count.run#0',
+    quantity: 'Exact.run#0',
+    equal: 'Large.run#0',
+    lexical: 'Count.run#0',
+  };
+  await assertCachedCalls(
+    {
+      'model.ts': `export interface Big { value: bigint; run(): void; }
+export interface Num { value: number; run(): void; }
+export interface Generic<T> { value: T; run(): void; }
+export interface Parent extends Big {}
+export interface First { value: bigint; run(n: number): void; }
+export type Alias = Big;
+export class Count { value = 1; run() {} own() {} }
+export class Large { value = 1n; run() {} }
+export class Child extends Count {}
+export class Other { value = 1; run(n: string) {} }
+export class BigImpl implements Big { value = 2n; run() {} }
+export class NumImpl implements Num { value = 2; run() {} }
+export class Empty {}
+export type Quantity = bigint;
+export interface Exact { value: Quantity; run(): void; }`,
+      'app.ts': `import { Big, Num, Exact, Generic, Parent, Alias, Count, Large, Child, Other, First, Empty, BigImpl } from './model.js';
+function id<T>(x: T): T { return x; }
+export function clash(x: Big) { if (x instanceof Count) id(x).run(); }
+export function direct(x: Big) { if (x instanceof Count) x.run(); }
+export function same(x: Big) { if (x instanceof Large) id(x).run(); }
+export function reverse(x: Num) { if (x instanceof Large) id(x).run(); }
+export function reverseDirect(x: Num) { if (x instanceof Large) x.run(); }
+export function number(x: Num) { if (x instanceof Count) x.run(); }
+export function child(x: Big) { if (x instanceof Child) id(x).run(); }
+export function inherited(x: Parent) { if (x instanceof Count) x.run(); }
+export function alias(x: Alias) { if (x instanceof Count) id(x).run(); }
+export function saved(x: Big) { if (x instanceof Count) { const y = id(x); y.run(); } }
+export function own(x: Big) { if (x instanceof Count) { const y = id(x); y.own(); } }
+export function first(x: First) { if (x instanceof Other) id(x).run(1); }
+export function second(x: First) { if (x instanceof Other) x.run("s"); }
+export function empty(x: Big) { if (x instanceof Empty) id(x).run(); }
+export function concrete(x: Big) { if (x instanceof BigImpl) x.run(); }
+export function generic(x: Generic<bigint>) { if (x instanceof Count) id(x).run(); }
+export function genericDirect(x: Generic<bigint>) { if (x instanceof Count) x.run(); }
+export function matching(x: Generic<number>) { if (x instanceof Count) id(x).run(); }
+export function quantity(x: Exact) { if (x instanceof Count) id(x).run(); }
+export function equal(x: Exact) { if (x instanceof Large) x.run(); }
+export function lexical(x: Big) { if (x instanceof Count) { const x = new Count(); x.run(); } }`,
+      'decoy.ts': `export class Count { value = 3n; run() {} own() {} }
+export interface Big { value: number; run(): void; }`,
     },
+    [
+      ...identity.map((name) => `Function:app.ts:${name} -> Function:app.ts:id`),
+      ...Object.entries(methods).map(
+        ([name, method]) => `Function:app.ts:${name} -> Method:model.ts:${method}`,
+      ),
+      'Function:app.ts:lexical -> Class:model.ts:Count',
+    ],
+    compareGuardedMethods,
+  );
+});
+
+it('compares optional fields and method returns on guarded interface receivers', async () => {
+  const cases = [
+    ['conflict', 'Partial', 'Count', 'Partial'],
+    ['matching', 'Partial', 'Large', 'Large'],
+    ['option', 'Partial', 'OptionalCount', 'Partial'],
+    ['both', 'Partial', 'OptionalLarge', 'OptionalLarge'],
+    ['missing', 'Partial', 'Missing', 'Partial'],
+    ['different', 'Partial', 'Extra', 'Extra'],
+    ['method', 'Partial', 'ExtraMethod', 'ExtraMethod'],
+    ['changed', 'Partial', 'Numeric', 'Numeric'],
+    ['staticKey', 'Partial', 'Static', 'Partial'],
+    ['parameter', 'Partial', 'Parameter', 'Partial'],
+    ['parameterConflict', 'Partial', 'OptionalParameter', 'Partial'],
+    ['parameterMatch', 'OptionalNumber', 'OptionalParameter', 'OptionalParameter'],
+    ['optionalMethod', 'Reader', 'OptionalReader', 'OptionalReader'],
+    ['derived', 'Inherited', 'Count', 'Partial'],
+    ['alias', 'Named', 'Count', 'Named'],
+    ['result', 'Numbered', 'TextResult', 'Numbered'],
+    ['unknownResult', 'Numbered', 'Opaque', 'Numbered'],
+    ['additional', 'Numbered', 'OpaqueTag', 'OpaqueTag'],
+    ['equal', 'Numbered', 'Numeric', 'Numeric'],
+    ['discard', 'Discard', 'Numeric', 'Numeric'],
+    ['override', 'Override', 'Numeric', 'Override'],
+    ['parent', 'Same', 'Numeric', 'Numeric'],
+  ];
+  const assertions = cases.map(
+    ([name, type, tested]) =>
+      `export function ${name}(x: ${type}) { if (x instanceof ${tested}) x.run(); }
+export function ${name}ID(x: ${type}) { if (x instanceof ${tested}) id(x).run(); }`,
+  );
+  await assertCachedCalls(
+    {
+      'app.ts': `interface Partial { value?: bigint; run(): void; }
+interface Inherited extends Partial {}
+interface OptionalNumber { value?: number; run(): void; }
+interface Reader { read?(): void; run(): void; }
+type Quantity = bigint;
+interface Named { value?: Quantity; run(): void; }
+interface Numbered { run(): number; }
+interface Discard { run(): void; }
+class Count { value = 1; run() {} }
+class Large { value = 1n; run() {} }
+class OptionalCount { value?: number; run() {} }
+class OptionalLarge { value?: bigint; run() {} }
+class Missing { run() {} }
+class Extra { tag = 1; run() {} }
+class ExtraMethod { run() {} other() {} }
+class Static { static value = 1; run() {} }
+class Parameter { constructor(public value: number) {} run() {} }
+class OptionalParameter { constructor(public value?: number) {} run() {} }
+class OptionalReader { read?(): void; run() {} }
+class Opaque { run(): any { return 1; } }
+class OpaqueTag { tag = 1; run(): any { return 1; } }
+class Numeric { run(): number { return 1; } }
+class TextResult { run() { return "s"; } }
+class Decoy implements Numbered { run() { return 2; } }
+interface Override extends Numeric { run(): number; }
+interface Same extends Numeric {}
+function id<T>(x:T):T {return x;}
+${assertions.join('\n')}`,
+    },
+    cases.flatMap(([name, , , target]) => [
+      `Function:app.ts:${name} -> Method:app.ts:${target}.run#0`,
+      `Function:app.ts:${name}ID -> Method:app.ts:${target}.run#0`,
+      `Function:app.ts:${name}ID -> Function:app.ts:id`,
+    ]),
+    compareGuardedMethods,
   );
 });
 
@@ -1604,6 +1769,10 @@ export function literal(v: Box<Value>) { return v.pass<'x'>('x').run(); }
 export function guarded<T extends string>(v: Box<Value>, s?: T) { if (s !== undefined) return v.pass<T>(s).run(); }
 export function optional<T extends string>(v: Box<Value>, s?: T) { return v.maybe<T>(s).run(); }
 export function known<T extends string>(v: Box<Value>, s: T) { const a: T = s; return v.pass<T>(a).run(); }
+export function choice(v: Box<Value>) { return v.pass<Letters>('x').run(); }
+export function inline(v: Box<Value>) { return v.pass<'x' | 'y'>('y').run(); }
+export function same<T extends string>(v: Box<Value>) { return v.related<T, T>().run(); }
+export function depends<T extends string, K extends T>(v: Box<Value>) { return v.related<T, K>().run(); }
 export function exact(v: Box<Value>, s: Word) { return v.pass<Word>(s).run(); }
 export function own(v: Box<Value>) { return v.make<Word, Item>().run(); }
 export function copy(v: Box<Value>) { const x = v.make<Label, Item>(); return x.run(); }`,
@@ -1611,11 +1780,11 @@ export function copy(v: Box<Value>) { const x = v.make<Label, Item>(); return x.
     [
       ...reads.map((name) => `Function:app.ts:${name} -> Method:lib.ts:Box.get#0`),
       'Function:app.ts:bound -> Method:lib.ts:Box.via#0',
-      ...['pair', 'aliases', 'narrow'].map(
+      ...['pair', 'aliases', 'narrow', 'same', 'depends'].map(
         (name) => `Function:app.ts:${name} -> Method:lib.ts:Box.related#0`,
       ),
       'Function:app.ts:optional -> Method:lib.ts:Box.maybe#1',
-      ...['exact', 'literal', 'guarded', 'known'].map(
+      ...['exact', 'literal', 'guarded', 'known', 'choice', 'inline'].map(
         (name) => `Function:app.ts:${name} -> Method:lib.ts:Box.pass#1`,
       ),
       ...['fixed', 'retain', 'byKey'].map(
@@ -1635,6 +1804,10 @@ export function copy(v: Box<Value>) { const x = v.make<Label, Item>(); return x.
         'guarded',
         'optional',
         'known',
+        'choice',
+        'inline',
+        'same',
+        'depends',
       ].map((name) => `Function:app.ts:${name} -> Method:lib.ts:Item.run#0`),
       ...['own', 'copy'].flatMap((name) => [
         `Function:app.ts:${name} -> Method:lib.ts:Box.make#0`,
@@ -1673,18 +1846,21 @@ export function wrongPass(v: Box<Value>, n: number) { return v.pass<string>(n).r
 export function wrongFixed(v: Box<Value>, n: number) { return v.fixed<string>(n).run(); }
 export function literal(v: Box<Value>) { return v.pass<'x'>('y').run(); }
 export function narrow(v: Box<Value>) { return v.related<'x', 'y'>().run(); }
-export function missing<T extends string>(v: Box<Value>, s?: T) { return v.pass<T>(s).run(); }`,
+export function missing<T extends string>(v: Box<Value>, s?: T) { return v.pass<T>(s).run(); }
+export function choice(v: Box<Value>) { return v.pass<'x' | 'y'>('z').run(); }
+export function unrelated<T extends string, K extends string>(v: Box<Value>) { return v.related<T, K>().run(); }
+export function reversed<T extends string, K extends T>(v: Box<Value>) { return v.related<K, T>().run(); }`,
     },
     [
       ...['incompatible', 'unbounded', 'shadow', 'inner', 'object', 'union'].map(
         (name) => `Function:app.ts:${name} -> Method:lib.ts:Box.get#0`,
       ),
-      ...['wrong', 'narrower', 'wrongPass', 'literal', 'missing'].map(
+      ...['wrong', 'narrower', 'wrongPass', 'literal', 'missing', 'choice'].map(
         (name) => `Function:app.ts:${name} -> Method:lib.ts:Box.pass#1`,
       ),
       'Function:app.ts:copy -> Method:lib.ts:Box.make#0',
       'Function:app.ts:bound -> Method:lib.ts:Box.via#0',
-      ...['related', 'pair', 'narrow'].map(
+      ...['related', 'pair', 'narrow', 'unrelated', 'reversed'].map(
         (name) => `Function:app.ts:${name} -> Method:lib.ts:Box.related#0`,
       ),
       ...['keyword', 'wrongFixed'].map(
@@ -1708,12 +1884,326 @@ export function missing<T extends string>(v: Box<Value>, s?: T) { return v.pass<
           'app.ts:21:60 TS2345',
           'app.ts:22:62 TS2344',
           'app.ts:23:83 TS2345',
+          'app.ts:24:65 TS2345',
+          'app.ts:25:99 TS2344',
+          'app.ts:26:93 TS2344',
           'app.ts:6:59 TS2344',
           'app.ts:7:62 TS2344',
           'app.ts:8:75 TS2344',
           'app.ts:9:89 TS2344',
         ]);
     },
+  );
+});
+
+it('checks the whole value type before accepting a matching type parameter', async () => {
+  await assertCachedCalls(
+    {
+      'lib.ts': constrainedMethods,
+      'app.ts': `import { Box, Item } from './lib.js';
+export function plain<T extends string>(v: Box<Item>, x: T) { return v.pass<T>(x).run(); }
+export function guarded<T extends string>(v: Box<Item>, s?: T) { const x: T | undefined = s; if (x !== undefined) return v.pass<T>(x).run(); }
+export function union<T extends string>(v: Box<Item>, s?: T) { const x: T | undefined = s; return v.pass<T>(x).run(); }
+export function array<T extends string>(v: Box<Item>, x: T[]) { return v.pass<T>(x).run(); }
+export function frozen<T extends string>(v: Box<Item>, x: readonly T[]) { return v.pass<T>(x).run(); }
+export function nested<T extends string>(v: Box<Item>, x: Set<T>) { return v.pass<T>(x).run(); }`,
+    },
+    [
+      ...['plain', 'guarded', 'union', 'array', 'frozen', 'nested'].map(
+        (name) => `Function:app.ts:${name} -> Method:lib.ts:Box.pass#1`,
+      ),
+      'Function:app.ts:plain -> Method:lib.ts:Item.run#0',
+      'Function:app.ts:guarded -> Method:lib.ts:Item.run#0',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:4:108 TS2345',
+          'app.ts:5:81 TS2345',
+          'app.ts:6:91 TS2345',
+          'app.ts:7:85 TS2345',
+        ]);
+    },
+  );
+});
+
+it('checks method bounds against the applied receiver before projecting a result', async () => {
+  const valid = ['direct', 'base', 'fallback', 'inline', 'forward', 'opaque'];
+  await assertCachedCalls(
+    {
+      'lib.ts': `type Word = string;
+export class Item { run() { return 1; } }
+export class Box<V, U = Word> {
+  read<K extends U>(): V { throw 0; }
+  pass<K extends U>(x: K): V { throw 0; }
+}
+export class Child<V> extends Box<V, Word> {}`,
+      'app.ts': `import { Box, Child, Item as Value } from './lib.js';
+type Word = number;
+class Item { run() { return 2; } }
+export function direct(v: Box<Value, string>) { return v.read<string>().run(); }
+export function base(v: Child<Value>) { return v.read<string>().run(); }
+export function fallback(v: Box<Value>) { return v.read<string>().run(); }
+export function inline() { return new Box<Value, 'x'>().read<'x'>().run(); }
+export function forward<T extends string, K extends T>(v: Box<Value, T>) { return v.read<K>().run(); }
+export function opaque(v: Box<Value, unknown>) { return v.read<Item>().run(); }
+export function valid(v: Box<Value, string>, s: string) { return v.pass<string>(s).run(); }
+export function wrong(v: Box<Value, string>) { return v.read<number>().run(); }
+export function shadow(v: Child<Value>) { return v.read<Word>().run(); }
+export function missing(v: Box<Value>) { return v.read<number>().run(); }
+export function mismatch() { return new Box<Value, 'x'>().read<'y'>().run(); }
+export function unrelated<T extends string, K extends string>(v: Box<Value, T>) { return v.read<K>().run(); }
+export function invalid(v: Box<Value, string>, n: number) { return v.pass<string>(n).run(); }`,
+    },
+    [
+      ...[...valid, 'wrong', 'shadow', 'missing', 'mismatch', 'unrelated'].map(
+        (name) => `Function:app.ts:${name} -> Method:lib.ts:Box.read#0`,
+      ),
+      ...['valid', 'invalid'].map((name) => `Function:app.ts:${name} -> Method:lib.ts:Box.pass#1`),
+      ...['inline', 'mismatch'].map((name) => `Function:app.ts:${name} -> Class:lib.ts:Box`),
+      ...[...valid, 'valid'].map((name) => `Function:app.ts:${name} -> Method:lib.ts:Item.run#0`),
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:11:61 TS2344',
+          'app.ts:12:56 TS2344',
+          'app.ts:13:55 TS2344',
+          'app.ts:14:63 TS2344',
+          'app.ts:15:96 TS2344',
+          'app.ts:16:82 TS2345',
+        ]);
+    },
+  );
+});
+
+it('checks never and any independently at the type argument and the operand', async () => {
+  const reads = ['bottom', 'forward', 'wildcard'];
+  const passes = ['unreachable', 'top', 'bottomAlias'];
+  await assertCachedCalls(
+    {
+      'lib.ts': `export class Item { run() { return 1; } }
+export class Box<V, U> {
+  read<K extends U>(): V { throw 0; }
+  pass<K extends U>(value: K): V { throw 0; }
+}`,
+      'app.ts': `import { Box, Item } from './lib.js';
+type Empty = never;
+type Wild = any;
+export function bottom(x: Box<Item, Empty>) { return x.read<Empty>().run(); }
+export function forward<T>(x: Box<Item, T>) { return x.read<never>().run(); }
+export function wildcard(x: Box<Item, string>) { return x.read<Wild>().run(); }
+export function unreachable(x: Box<Item, never>, v: never) { return x.pass<never>(v).run(); }
+export function top(x: Box<Item, unknown>) { return x.pass<unknown>(1).run(); }
+export function bottomAlias(x: Box<Item, Empty>, v: Empty) { return x.pass<Empty>(v).run(); }
+export function wrong(x: Box<Item, never>) { return x.read<any>().run(); }
+export function aliasWrong(x: Box<Item, Empty>) { return x.read<Wild>().run(); }
+export function value(x: Box<Item, never>) { return x.pass<never>(1).run(); }
+export function optional(x: Box<Item, never>, v?: never) { return x.pass<never>(v).run(); }
+export function array(x: Box<Item, never>, v: never[]) { return x.pass<never>(v).run(); }`,
+    },
+    [
+      ...[...reads, 'wrong', 'aliasWrong'].map(
+        (name) => `Function:app.ts:${name} -> Method:lib.ts:Box.read#0`,
+      ),
+      ...[...passes, 'value', 'optional', 'array'].map(
+        (name) => `Function:app.ts:${name} -> Method:lib.ts:Box.pass#1`,
+      ),
+      ...[...reads, ...passes].map((name) => `Function:app.ts:${name} -> Method:lib.ts:Item.run#0`),
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:10:59 TS2344',
+          'app.ts:11:64 TS2344',
+          'app.ts:12:66 TS2345',
+          'app.ts:13:80 TS2345',
+          'app.ts:14:78 TS2345',
+        ]);
+    },
+  );
+});
+
+it('checks copied and destructured arguments against their original type parameters', async () => {
+  const valid = [
+    'copy',
+    'constrained',
+    'field',
+    'slot',
+    'nested',
+    'tail',
+    'indexed',
+    'guarded',
+    'alias',
+  ];
+  const rejected = ['optional', 'changed', 'absent', 'shadow.inner@15:81', 'wrapper'];
+  await assertCachedCalls(
+    {
+      'lib.ts': `export class Item { run() { return 1; } }
+export class Box<V> { pass<T extends string>(value: T): V { throw 0; } }`,
+      'app.ts': `import { Box, Item as Value } from './lib.js';
+class Item { run() { return 2; } }
+type Args<S> = [S];
+export function copy<T extends string>(b: Box<Value>, v: T) { let x: T | undefined = v; return b.pass<T>(x).run(); }
+export function constrained<T extends string, K extends T>(b: Box<Value>, v: K) { const x: T | null = v; return b.pass<T>(x).run(); }
+export function field<T extends string>(b: Box<Value>, a: { value: T }) { const { value: x } = a; return b.pass<T>(x).run(); }
+export function slot<T extends string>(b: Box<Value>, a: [T]) { const [x] = a; return b.pass<T>(x).run(); }
+export function nested<T extends string>(b: Box<Value>, a: [[T]]) { const [[x]] = a; return b.pass<T>(x).run(); }
+export function tail<T extends string>(b: Box<Value>, ...a: T[]) { const [x] = a; return b.pass<T>(x).run(); }
+export function indexed<T extends string>(b: Box<Value>, a: [T]) { const x = a[0]; return b.pass<T>(x).run(); }
+export function guarded<T extends string>(b: Box<Value>, a: [T?]) { const [x] = a; if (x !== undefined) return b.pass<T>(x).run(); }
+export function alias<T extends string>(b: Box<Value>, ...a: Args<T>) { const [x] = a; return b.pass<T>(x).run(); }
+export function optional<T extends string>(b: Box<Value>, v?: T) { let x: T | undefined = v; return b.pass<T>(x).run(); }
+export function changed<T extends string>(b: Box<Value>, v: T) { let x: T | undefined = v; x = undefined; return b.pass<T>(x).run(); }
+export function absent<T extends string>(b: Box<Value>, a: { x?: T }) { const { x } = a; return b.pass<T>(x).run(); }
+export function shadow<T extends string>(b: Box<Value>, a: [T]) { const [x] = a; function inner<T extends string>() { return b.pass<T>(x).run(); } }
+export function wrapper<T extends string>(b: Box<Value>, a: [T[]]) { const [x] = a; return b.pass<T>(x).run(); }`,
+    },
+    [
+      ...[...valid, ...rejected].map(
+        (name) => `Function:app.ts:${name} -> Method:lib.ts:Box.pass#1`,
+      ),
+      ...valid.map((name) => `Function:app.ts:${name} -> Method:lib.ts:Item.run#0`),
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:13:110 TS2345',
+          'app.ts:14:123 TS2345',
+          'app.ts:15:106 TS2345',
+          'app.ts:16:135 TS2345',
+          'app.ts:17:101 TS2345',
+        ]);
+    },
+  );
+});
+
+it('checks variadic generic results before direct and saved receiver dispatch', async () => {
+  const factory = ['empty', 'ready', 'grouped', 'alias', 'need', 'spread'];
+  const reads = [...factory, 'saved', 'named', 'face', 'ambient'];
+  await assertCachedCalls(
+    {
+      'lib.ts': `type Done = void | string;
+export class First { read() {} }
+export class Factory {
+  empty<T>(...args: []): T { throw 0; }
+  ready<T>(done: void | string, ...args: []): T { throw 0; }
+  grouped<T>(done: (void), ...args: string[]): T { throw 0; }
+  alias<T>(done: Done, ...args: []): T { throw 0; }
+  absent<T>(done: undefined, ...args: []): T { throw 0; }
+  need<T>(...args: [number]): T { throw 0; }
+  spread<T>(...args: number[]): T { throw 0; }
+  same<T>(...args: [T]): T { throw 0; }
+  fixed<T>(value: number): T { throw 0; }
+  narrow<T extends number>(...args: []): T { throw 0; }
+}
+export interface Face { need<T>(...args: [number]): T }
+export declare class Ambient { need<T>(...args: [number]): T }`,
+      'app.ts': `import { Factory, Face, Ambient } from './lib.js';
+class First { read() {} }
+export function empty(x: Factory) { x.empty<First>().read(); }
+export function ready(x: Factory) { x.ready<First>().read(); }
+export function grouped(x: Factory) { x.grouped<First>().read(); }
+export function alias(x: Factory) { x.alias<First>().read(); }
+export function saved(x: Factory) { const n = x.alias<First>(); n.read(); }
+export function need(x: Factory) { x.need<First>(1).read(); }
+export function spread(x: Factory) { x.spread<First>(1, 2).read(); }
+export function bad(x: Factory) { x.ready<First>(1).read(); }
+export function absent(x: Factory) { x.absent<First>().read(); }
+export function missing(x: Factory) { const n = x.need<First>(); n.read(); }
+export function extra(x: Factory) { const n = x.need<First>(1, 2); n.read(); }
+export function wrong(x: Factory) { const n = x.need<First>('x'); n.read(); }
+export function bound(x: Factory) { x.narrow<First>().read(); }
+export function array(x: Factory) { const n = x.spread<First>('x'); n.read(); }
+export function named(x: Factory, t: First) { x.same<First>(t).read(); }
+export function badNamed(x: Factory) { const n = x.same<First>(1); n.read(); }
+export function fixed(x: Factory) { const n = x.fixed<First>('x'); n.read(); }
+export function face(x: Face) { const n = x.need<First>(1); n.read(); }
+export function ambient(x: Ambient) { x.need<First>(1).read(); }
+export function badFace(x: Face) { const n = x.need<First>(); n.read(); }`,
+    },
+    [
+      ...factory.map((name) => `Function:app.ts:${name} -> Method:lib.ts:Factory.${name}`),
+      ...reads.map((name) => `Function:app.ts:${name} -> Method:app.ts:First.read#0`),
+      'Function:app.ts:saved -> Method:lib.ts:Factory.alias',
+      'Function:app.ts:named -> Method:lib.ts:Factory.same',
+      'Function:app.ts:face -> Method:lib.ts:Face.need',
+      'Function:app.ts:ambient -> Method:lib.ts:Ambient.need',
+      // A directly bound generic method can still have a rejected result.
+      'Function:app.ts:badNamed -> Method:lib.ts:Factory.same',
+      'Function:app.ts:fixed -> Method:lib.ts:Factory.fixed#1',
+      'Function:app.ts:badFace -> Method:lib.ts:Face.need',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:10:49 TS2345',
+          'app.ts:11:39 TS2554',
+          'app.ts:12:50 TS2554',
+          'app.ts:13:63 TS2554',
+          'app.ts:14:60 TS2345',
+          'app.ts:15:45 TS2344',
+          'app.ts:16:62 TS2345',
+          'app.ts:18:63 TS2345',
+          'app.ts:19:61 TS2345',
+          'app.ts:22:47 TS2554',
+        ]);
+    },
+  );
+});
+
+it('selects the element of a rest parameter without treating its array as the element', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Item { run() {} }
+export function array(...args: Item[]) { const [item] = args; item.run(); }
+export function tuple(...args: [Item]) { args[0].run(); }
+export function wrong(...args: Item[]) { args.run(); }`,
+    },
+    ['array', 'tuple'].map((name) => `Function:app.ts:${name} -> Method:app.ts:Item.run#0`),
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool) compilerReport(repoPath, ['app.ts:4:46 TS2339']);
+    },
+  );
+});
+
+it('checks nested method results against the selected function overload', async () => {
+  const numeric = ['numeric', 'typed', 'saved'];
+  const text = ['text', 'shadow'];
+  await assertCachedCalls(
+    {
+      'target.ts': `export class TextResult { run() {} }
+export class NumericResult { run() {} }
+export class Box<T> {
+  get(): T { throw 0; }
+  shadow<T>(): T { throw 0; }
+  private hidden(): T { throw 0; }
+}
+export interface Strings { [i: number]: Box<string> }
+export interface Numbers { [i: number]: Box<number> }
+export declare function pick(value: string): TextResult;
+export declare function pick(value: number): NumericResult;`,
+      'app.ts': `import { Box as Imported, Numbers, Strings, pick as choose } from './target';
+class Box<T> { get(): string { throw 0; } }
+class NumericResult { run() {} }
+export function numeric(xs: Numbers) { choose(xs[0].get()).run(); }
+export function text(xs: Strings) { choose(xs[0].get()).run(); }
+export function typed(xs: Imported<number>) { choose(xs.get()).run(); }
+export function saved(xs: Numbers) { const result = choose(xs[0].get()); result.run(); }
+export function hidden(xs: Numbers) { choose(xs[0].hidden()).run(); }
+export function wrong(xs: Numbers) { choose(xs[0].get(1)).run(); }
+export function unknown(xs: Imported<unknown>) { choose(xs.get()).run(); }
+export function shadow(xs: Numbers) { choose(xs[0].shadow<string>()).run(); }`,
+    },
+    [
+      ...[...numeric, 'text', 'unknown'].map(
+        (name) => `Function:app.ts:${name} -> Method:target.ts:Box.get#0`,
+      ),
+      'Function:app.ts:shadow -> Method:target.ts:Box.shadow#0',
+      ...[...numeric, ...text].map((name) => `Function:app.ts:${name} -> Function:target.ts:pick`),
+      ...numeric.map((name) => `Function:app.ts:${name} -> Method:target.ts:NumericResult.run#0`),
+      ...text.map((name) => `Function:app.ts:${name} -> Method:target.ts:TextResult.run#0`),
+    ],
   );
 });
 

@@ -1381,6 +1381,151 @@ export function partial(t: PartialPair) { t[0].run() }`,
   );
 });
 
+it('destructures indexed arrays without recursive pattern lookups', () => {
+  const pattern = '['.repeat(4096) + 'item' + ']'.repeat(4096);
+  const source = 'function read(rows: Rows, i: number) { const ' + pattern + ' = rows[i] }';
+  const bindings = emitTsScopeCaptures(source, 'read.ts').filter(
+    (match) => match['@type-binding.name']?.text === 'item',
+  );
+  assert.equal(bindings.length, 1);
+  assert.ok(bindings[0]['@type-binding.destructured']);
+});
+
+it('destructures indexed arrays and tuples at the declaration that owns each slot', async () => {
+  await assertCachedCalls(
+    {
+      'types.ts': `class Item { run() {} }
+class Other { run() {} }
+export interface Table { 0: Item[]; 1: [Other, Item]; 2: readonly [Item, Other]; 3: [[Item, Other]] }
+export interface Rows { [key: number]: ([Item, Other]) }
+export interface Matrix { 0: Table }`,
+      'app.ts': `import type { Table, Rows, Matrix } from './types.js';
+class Item { run() {} }
+class Other { run() {} }
+export function first(t: Table) { const [x] = t[0]; x.run() }
+export function skip(t: Table) { const [, x] = t[1]; x.run() }
+export function readonly(t: Table) { const [x, y] = t[2]; x.run(); y.run() }
+export function nested(t: Table) { const [[, x]] = t[3]; x.run() }
+export function matrix(t: Matrix) { const [x] = t[0][1]; x.run() }
+export function many(t: Rows, i: number) { const [x, y] = t[i]; x.run(); y.run() }
+export function indexed(t: Table) { const i = 1; const [x] = t[i]; x.run() }
+export function inner(t: Table) { const i = 1; { const i = 0; const [x] = t[i]; x.run() } }
+export function rest(t: Table) { const [, ...xs] = t[1]; xs[0].run() }`,
+    },
+    [
+      ...['first', 'skip', 'readonly', 'many', 'rest', 'inner'].map(
+        (name) => 'Function:app.ts:' + name + ' -> Method:types.ts:Item.run#0',
+      ),
+      ...['readonly', 'nested', 'matrix', 'many', 'indexed'].map(
+        (name) => 'Function:app.ts:' + name + ' -> Method:types.ts:Other.run#0',
+      ),
+    ],
+    assertCompilerCallSites,
+  );
+  await assertCachedCalls(
+    {
+      'app.ts': `class Item { run() {} }
+class Other { run() {} }
+interface Table { 0: Item[]; 1: [Other, Item]; 2: readonly [Item, Other]; 3: [[Item, Other], Item] }
+interface Rows { [key:number]: [Item, Other] }
+interface List { [key:number]: Item[] }
+interface Matrix { 0: Table }
+interface NonIterable { 0: { 0: Item } }
+interface Bad { 0: [Item?]; 1?: [Other]; 2: [Item] | undefined }
+export function object(t: NonIterable) { const [x] = t[0]; x.run() }
+export function bad(t: Table) { const [x] = t[4]; x.run() }
+export function short(t: Table) { const [,, x] = t[1]; x.run() }
+export function optional(t: Bad) { const [x] = t[0]; x.run() }
+export function optionalSource(t: Bad) { const [x] = t[1]; x.run() }
+export function maybe(t: Bad) { const [x] = t[2]; x.run() }
+export function masked(t: Rows, i: number) { { const [i] = t[i]; i.run() } }`,
+    },
+    [],
+    ({ graph, repoPath, usedWorkerPool }) => {
+      assert.deepEqual(locatedCalls(graph, new Set(['run'])), []);
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:9:47 TS2488',
+          'app.ts:10:44 TS7053',
+          'app.ts:11:44 TS2493',
+          'app.ts:11:55 TS18048',
+          'app.ts:12:53 TS18048',
+          'app.ts:13:47 TS2488',
+          'app.ts:14:38 TS2488',
+          'app.ts:15:54 TS7022',
+          'app.ts:15:61 TS2448',
+        ]);
+    },
+  );
+});
+
+it('anchors string index results to private declarations at each subsequent slot', async () => {
+  const types = `class Item { run() {} }
+class Other { run() {} }
+type Pair = [Other, Item];
+export interface Table { [key: string]: (Item[]); special: [Other]; 'x-y': Other[]; opaque: any }
+export interface Rows { [key: string]: Pair }
+export interface Frozen { [key: string]: (readonly [Item, Other]) }
+export interface Generic<T> { [key: string]: [T, Item] }
+export interface Mixed { [key: string]: Item[]; [position: number]: Other[] }
+export interface Outer { [key: string]: Table }`;
+  const header = `import type { Table, Rows, Frozen, Generic, Mixed, Outer } from './types.js';
+class Item { run() {} }
+class Other { run() {} }`;
+  await assertCachedCalls(
+    {
+      'types.ts': types,
+      'app.ts':
+        header +
+        `
+export function array(t: Table) { t['key'][0].run() }
+export function frozen(t: Frozen) { t['key'][1].run() }
+export function pair(t: Rows) { t['key'][0].run() }
+export function special(t: Table) { t['special'][0].run() }
+export function hashed(t: Table) { t['x-y'][0].run() }
+export function typed(t: Generic<Other>) { t['key'][0].run() }
+export function privateSlot(t: Generic<Other>) { t['key'][1].run() }
+export function numeric(t: Mixed) { t['0'][0].run() }
+export function key(t: Mixed) { t['key'][0].run() }
+export function twice(t: Outer) { t['key']['special'][0].run() }`,
+    },
+    [
+      'Function:app.ts:typed -> Method:app.ts:Other.run#0',
+      ...['array', 'privateSlot', 'key'].map(
+        (name) => 'Function:app.ts:' + name + ' -> Method:types.ts:Item.run#0',
+      ),
+      ...['frozen', 'pair', 'special', 'hashed', 'numeric', 'twice'].map(
+        (name) => 'Function:app.ts:' + name + ' -> Method:types.ts:Other.run#0',
+      ),
+    ],
+    assertCompilerCallSites,
+  );
+  await assertCachedCalls(
+    {
+      'types.ts': types,
+      'app.ts':
+        header +
+        `
+export function object(t: Table) { t['toString'][0].run() }
+export function constructorKey(t: Table) { t['constructor'][0].run() }
+export function opaque(t: Table) { t['opaque'][0].run() }
+export function short(t: Table) { t['special'][1].run() }
+export function outside(t: Frozen) { t['key'][2].run() }
+export function hidden(t: Outer) { t['key']['opaque'][0].run() }`,
+    },
+    [],
+    (result) =>
+      assertCompilerCallSites(result, [
+        'app.ts:4:35 TS7053',
+        'app.ts:5:43 TS7053',
+        'app.ts:7:34 TS2532',
+        'app.ts:7:47 TS2493',
+        'app.ts:8:37 TS2532',
+        'app.ts:8:46 TS2493',
+      ]),
+  );
+});
+
 it('keeps indexed object aliases with unsafe property reads unresolved', async () => {
   await assertCachedCalls(
     {

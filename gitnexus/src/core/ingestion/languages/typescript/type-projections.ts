@@ -71,7 +71,12 @@ import {
 } from './interpret.js';
 import { TUPLE_BINDING_PREFIX } from './tuple-elements.js';
 import { namedUnion } from './receiver-guards.js';
-import { isLiteralParameter, isTypeKeyword, literalValue } from './argument-evidence.js';
+import {
+  isAnyOrNever,
+  isLiteralParameter,
+  isTypeKeyword,
+  literalValue,
+} from './argument-evidence.js';
 import { declarationScope, memberShape, type ParamAccessGuard } from './module-kind.js';
 import {
   INTERSECTION_LIMIT,
@@ -597,7 +602,7 @@ function typeAliasApplication(type: SyntaxNode): Projection | undefined {
   if (
     type.type === 'literal_type' ||
     (type.type === 'predefined_type' &&
-      (type.text === 'any' || type.text === 'unknown' || type.text === 'void'))
+      (isAnyOrNever(type.text) || type.text === 'unknown' || type.text === 'void'))
   )
     return { kind: 'opaque', argumentType: type.text };
   if (type.type === 'predefined_type' && primitives.has(type.text))
@@ -1200,7 +1205,7 @@ export function importedConstructionResults(indexes: ScopeResolutionIndexes) {
   return projectionWorkspace(indexes)?.importedResults;
 }
 
-function at(workspace: Workspace | undefined, file: string, range?: SourcePosition) {
+function at(workspace: Pick<Workspace, 'files'> | undefined, file: string, range?: SourcePosition) {
   return range && workspace?.files.get(file)?.projections?.[range.startLine + ':' + range.startCol];
 }
 
@@ -1441,10 +1446,15 @@ export function primitiveResultAlias(
   spelling: string | SymbolDefinition,
   context: Context,
   argument = false,
+  source?: Pick<Workspace, 'files'>,
 ) {
   const owner = typeof spelling === 'string' ? declaration(spelling, context) : spelling;
   if (owner?.type !== 'TypeAlias' || owner.typeParameters?.length) return;
-  const fact = at(projectionWorkspace(context.indexes), owner.filePath, owner.declarationRange);
+  const fact = at(
+    source ?? projectionWorkspace(context.indexes),
+    owner.filePath,
+    owner.declarationRange,
+  );
   if (argument && fact?.kind === 'opaque') return fact.argumentType;
   if (fact?.kind === 'alias' && primitives.has(fact.type)) return fact.type;
 }
@@ -1818,12 +1828,12 @@ function boundArrayElement(base: string, receiver: TypeRef, context: Context) {
   });
 }
 
-function inlineFieldType(
+export function inlineFieldBinding(
   receiver: TypeRef,
   key: string,
   indexes: ScopeResolutionIndexes,
+  memberRead: FieldGuard,
   constraint?: string,
-  memberRead: FieldGuard = true,
 ) {
   const body = annotatedObjectScope(receiver, indexes, key, constraint);
   const field = body?.typeBindings.get(key);
@@ -1833,6 +1843,18 @@ function inlineFieldType(
     at(projectionWorkspace(indexes), body.filePath, field.bindingRange)?.kind === 'optional'
   )
     return;
+  return field;
+}
+
+function inlineFieldType(
+  receiver: TypeRef,
+  key: string,
+  indexes: ScopeResolutionIndexes,
+  constraint?: string,
+  memberRead: FieldGuard = true,
+) {
+  const field = inlineFieldBinding(receiver, key, indexes, memberRead, constraint);
+  if (!field) return;
   const scope = field.declaredAtScope;
   const position = field.lookupPosition;
   const def = declaration(field.rawName, { scope, position, indexes });

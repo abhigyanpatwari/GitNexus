@@ -1,5 +1,11 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
+import { loadParseCache, saveParseCache } from '../../../../../dist/storage/parse-cache.js';
+import { runtimeParseIdentity } from '../../../bundled-worker.mjs';
+import { compareProject } from '../../check.mjs';
 import { createParserForLanguage } from '../../../../../dist/core/tree-sitter/parser-loader.js';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 import { typescriptProvider } from '../../../../../dist/core/ingestion/languages/typescript.js';
@@ -113,4 +119,45 @@ function missing(input: number.Local) { input.run(); }`,
       ]);
     },
   );
+});
+
+test('a nearer type declaration masks a generic parameter only in its own scope', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-parameter-ownership-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const repo = path.join(root, 'repo');
+  fs.mkdirSync(repo);
+  fs.writeFileSync(
+    path.join(repo, 'app.ts'),
+    `class Letters { read() { return 'word' as const; } }
+class Digits { read() { return 'number' as const; } }
+function pick(s: string): Letters;
+function pick(n: number): Digits;
+function pick(x: number | string): Digits | Letters { throw x; }
+export function outer<T extends number>(item: T): 'number' {
+  {
+    let earlier: T;
+    type T = string;
+    function nested(value: T): 'word' { return pick(value).read(); }
+    function own<T>(x: T): T { return x; }
+  }
+  { const T = false; let unchanged: T; }
+  { class T {} let instance: T; }
+  { interface T { name: string; } let shape: T; }
+  { let early: T; enum T { A } let later: T; }
+  return pick(item).read();
+}`,
+  );
+  const identity = await runtimeParseIdentity();
+  const cache = await loadParseCache(root, identity, root);
+  const cold = await compareProject(repo, { workerPoolSize: 1, parseCache: cache });
+  assert.equal(cold.pipeline.usedWorkerPool, true);
+  assert.equal(cold.counts.TYPE_PARAMETER_USES, 4);
+  assert.equal(cold.counts.USES, 10);
+  assert.equal(cold.counts.CALLS, 4);
+  await saveParseCache(root, cache);
+  const replay = await loadParseCache(root, identity, root);
+  const warm = await compareProject(repo, { workerPoolSize: 1, parseCache: replay });
+  assert.equal(warm.pipeline.usedWorkerPool, false);
+  assert.equal(warm.pipeline.parseCacheHitFileCount, 1);
+  assert.deepEqual(warm.counts, cold.counts);
 });

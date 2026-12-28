@@ -27,6 +27,7 @@ import { canonicalTypeScriptName } from './identifiers.js';
 import { declarationScope } from './module-kind.js';
 import {
   classArgumentMatch,
+  inlineFieldBinding,
   MAP_APPLICATION,
   projectedCollectionAlias,
   projectedFieldType,
@@ -50,7 +51,12 @@ import {
   tsAppliedName,
   tsQualifiedTypeLookupSpelling,
 } from './interpret.js';
-import { ITERABLE_FIELD_PREFIX, ITERATOR_ALIAS_PREFIX, iterableContainer } from './iteration.js';
+import {
+  ITERABLE_FIELD_PREFIX,
+  ITERATOR_ALIAS_PREFIX,
+  generatorResultKey,
+  iterableContainer,
+} from './iteration.js';
 import {
   TUPLE_BINDING_PREFIX,
   tupleElements,
@@ -169,12 +175,42 @@ function defaultedSlot(
   return actual.optional ? source : { ...source, declaredSpelling: undefined };
 }
 
+function assignedTupleSource(
+  scope: ScopeId,
+  binding: TypeRef,
+  name: string,
+  indexed: boolean,
+  indexes: ScopeResolutionIndexes,
+  inlineTuples: Map<string, readonly string[]>,
+): TypeRef | undefined {
+  // In `const [x] = table[i]`, only the initializer can use an index
+  // signature. The pattern still requires an iterable. The inner marker
+  // is always indexed, so this projection can nest only once.
+  if (!indexed && name.startsWith(TUPLE_BINDING_PREFIX + '@')) {
+    const value = projectedBinding(
+      scope,
+      binding,
+      name.slice(TUPLE_BINDING_PREFIX.length),
+      indexes,
+      inlineTuples,
+    );
+    return value?.declaredSpelling?.endsWith('?') ? undefined : value;
+  }
+  return parseMapTupleSentinel(name)
+    ? iteratedBinding(scope, { ...binding, rawName: name }, indexes)
+    : findReceiverTypeBinding(scope, name, indexes, {
+        purpose: 'value',
+        position: binding.lookupPosition,
+      });
+}
+
 function projectedBinding(
   scope: ScopeId,
   binding: TypeRef,
   marker: string,
   indexes: ScopeResolutionIndexes,
-  inlineTuples: Map<string, readonly string[]>,
+  inlineTuples?: Map<string, readonly string[]>,
+  parameter?: string,
 ): TypeRef | undefined {
   const colon = marker.indexOf(':');
   const rest = marker.startsWith('*');
@@ -187,15 +223,9 @@ function projectedBinding(
     : [];
   const name = canonicalTypeScriptName(marker.slice(colon + 1));
   const byValue = binding.source === 'assignment-inferred';
-  let source = binding;
-  if (byValue) {
-    source = parseMapTupleSentinel(name)
-      ? iteratedBinding(scope, { ...binding, rawName: name }, indexes)
-      : findReceiverTypeBinding(scope, name, indexes, {
-          purpose: 'value',
-          position: binding.lookupPosition,
-        });
-  }
+  let source = byValue
+    ? assignedTupleSource(scope, binding, name, indexed, indexes, inlineTuples)
+    : binding;
   if (!source) return;
   let spelling = byValue ? (source.declaredSpelling ?? source.rawName) : name;
   const projection = {
@@ -203,6 +233,7 @@ function projectedBinding(
     indexed,
     nullable: false,
     checked: checksIndexedReads(scope, indexes),
+    parameter,
   };
   for (const [depth, index] of path.entries()) {
     projection.nullable = fallback !== undefined && depth === path.length - 1;
@@ -220,6 +251,36 @@ function projectedBinding(
   }
   if (fallback !== undefined) return defaultedSlot(fallback, binding, source, indexes);
   return storedTupleReceiver(source);
+}
+
+// A destructured value can retain a type parameter even though it cannot
+// identify a concrete receiver. Its declaration is checked at the call.
+export function destructuredArgument(
+  binding: TypeRef,
+  parameter: string,
+  indexes: ScopeResolutionIndexes,
+  alias: string | undefined,
+  guarded: boolean,
+) {
+  const { declaredAtScope: scope, rawName } = binding;
+  // Indexed bindings are recorded only for unannotated const declarations.
+  if (rawName !== alias && !rawName.startsWith(TUPLE_BINDING_PREFIX + '@')) return;
+  if (rawName.startsWith(TUPLE_BINDING_PREFIX))
+    return projectedBinding(
+      scope,
+      binding,
+      rawName.slice(TUPLE_BINDING_PREFIX.length),
+      indexes,
+      undefined,
+      parameter,
+    );
+  const [name, key, suffix] = rawName.split('.');
+  if (!key || suffix) return;
+  const source = findReceiverTypeBinding(scope, name, indexes, {
+    purpose: 'value',
+    position: binding.lookupPosition,
+  });
+  return source && inlineFieldBinding(source, key, indexes, guarded);
 }
 
 // Keep the lookup name separate from the application, which belongs to the
@@ -367,6 +428,29 @@ function tsIterableSource(
   return indexes.scopeTree.getScope(id)?.typeBindings.get(member);
 }
 
+function generatorElement(
+  scope: ScopeId,
+  name: string,
+  binding: TypeRef,
+  asynchronous: boolean,
+  indexes: ScopeResolutionIndexes,
+) {
+  const claim = lookupNameClaim(scope, name, indexes, {
+    purpose: 'value',
+    position: binding.lookupPosition,
+  });
+  const fn = soleBindingDefinition(claim.bindings);
+  if (fn?.type !== 'Function' || !fn.declarationRange || fn.isOverloadSignature) return;
+  const id = makeScopeId({ filePath: fn.filePath, range: fn.declarationRange, kind: 'Function' });
+  const results = indexes.scopeTree.getParent(id)?.typeBindings;
+  const item =
+    results?.get(generatorResultKey(id, false)) ??
+    (asynchronous && results?.get(generatorResultKey(id, true)));
+  if (!item) return;
+  const element = { ...item, bindingRange: binding.bindingRange };
+  return asynchronous ? awaitedBinding(element, indexes) : element;
+}
+
 function iteratedBinding(
   scope: ScopeId,
   binding: TypeRef,
@@ -390,6 +474,8 @@ function iteratedBinding(
     const source = findReceiverTypeBinding(scope, name, indexes, { purpose: 'value', position });
     if (source?.source === 'return-annotation')
       return asIterationElement(binding, source, slot, '', indexes);
+    if (!source && slot.tupleIdx === undefined && !name.includes('.'))
+      return generatorElement(scope, name, binding, slot.asynchronous, indexes);
     return;
   }
   const source = tsIterableSource(scope, name, position, indexes);

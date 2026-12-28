@@ -1,9 +1,131 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
+import { writeFixtureRepo } from '../../../support/fixtures.js';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 import { relationshipSite } from '../../../compare.mjs';
+import { compilerReport } from '../../compiler-report.mjs';
 
 for (const file of ['app.js', 'app.ts', 'app.tsx']) {
+  test('selects method keys from immutable lexical bindings in ' + file, async (t) => {
+    const js = file === 'app.js';
+    const library = js ? 'api.js' : 'api.ts';
+    const user = js ? 'user' : 'user: User';
+    const doc = js ? '/** @param {User} user */' : '';
+    const method = 'Method:' + library + ':';
+    const caller = 'Function:' + file + ':';
+    const save = method + 'User.save#0';
+    const load = method + 'User.load#0';
+    const read = method + 'Result.read#0';
+    const files = {
+      [library]: `export class Result { read() { return 1; } }
+export class Wrong { read() { return false; } }
+export class User {
+  /** @returns {Result} */
+  save() { return new Result(); }
+  load() { return 2; }
+  /** @returns {Wrong} */
+  key() { return new Wrong(); }
+}
+export class Other { save() {} }`,
+      [file]: `import { User } from './api.js';
+const key = 'save';
+${doc}
+export function literal(${user}) { return user['save']().read(); }
+${doc}
+export function chained(${user}) { return user[key]().read(); }
+${doc}
+export function grouped(${user}) { const copy = key; return (user[copy])(); }
+${doc}
+export function shadow(${user}) { const key = 'load'; return user?.[key]?.(); }
+${doc}
+export function local(${user}) { const save = 'load'; return user[save](); }
+${doc}
+export function other(${user}) { user.load = () => 0; return user[key](); }
+${js ? "/** @param {User} user @param {'save'|'key'} key */" : ''}
+export function runtime(${user}, key${js ? '' : ": 'save'|'key'"}) { return user[key]().read(); }
+${js ? '/** @param {User} user @param {boolean} swap */' : ''}
+export function mutable(${user}, swap${js ? '' : ': boolean'}) {
+  ${js ? "/** @type {'save'|'load'} */ " : ''}let key${js ? '' : ": 'save'|'load'"} = 'save'; if (swap) key = 'load'; return user[key]();
+}
+${doc}
+export function replace(${user}) { user[key] = replacement; return user[key](); }
+${doc}
+export function previous(${user}) { user[key](); user.save = replacement; return user[key](); }
+${doc}
+export function indirect(${user}) { const alias = user; alias.save = replacement; return user[key](); }
+${doc}
+export function repeated(${user}) { for (let n=0; n<2; ++n) { user[key](); user.save = replacement; } }
+${doc}
+export function reflected(${user}) { Object.assign(user, {save: replacement}); return user[key](); }
+${doc}
+export function explicit(${user}) { return user.key().read(); }
+function replacement() { return {read() { return 0; }}; }
+${js ? '/** @param {any} user */ ' : ''}export function opaque(user${js ? '' : ': any'}) { return user[key](); }
+export function save() { return 0; }
+export function plain() { return save(); }`,
+    };
+    // checkJs uses a project file. Only source files have replayable scope packs.
+    const root = await mkdtemp(join(tmpdir(), 'gitnexus-method-keys-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    writeFixtureRepo(root, {
+      ...files,
+      'tsconfig.json': JSON.stringify({
+        compilerOptions: {
+          allowJs: true,
+          checkJs: true,
+          strict: true,
+          module: 'esnext',
+          moduleResolution: 'bundler',
+          noEmit: true,
+          types: [],
+        },
+      }),
+    });
+    const sites = compilerReport(root).CALLS.sites;
+    await assertCachedCalls(
+      files,
+      [
+        save + ' -> Class:' + library + ':Result',
+        method + 'User.key#0 -> Class:' + library + ':Wrong',
+        caller + 'literal -> ' + save,
+        caller + 'literal -> ' + read,
+        caller + 'chained -> ' + save,
+        caller + 'chained -> ' + read,
+        caller + 'grouped -> ' + save,
+        caller + 'shadow -> ' + load,
+        caller + 'local -> ' + load,
+        caller + 'other -> ' + save,
+        caller + 'previous -> ' + save,
+        caller + 'explicit -> ' + method + 'User.key#0',
+        caller + 'explicit -> ' + method + 'Wrong.read#0',
+        caller + 'plain -> ' + caller + 'save',
+      ],
+      ({ graph }) => {
+        // A union or an overwritten method can retain a signature without
+        // identifying one implementation. Check each published method call.
+        const declarations = new Map([
+          [save, library + '#5:2'],
+          [load, library + '#6:2'],
+          [read, library + '#1:22'],
+          [method + 'User.key#0', library + '#8:2'],
+          [method + 'Wrong.read#0', library + '#2:21'],
+        ]);
+        for (const edge of graph.iterRelationshipsByType('CALLS')) {
+          if (!edge.targetId.startsWith(method)) continue;
+          const at = relationshipSite('CALLS', edge, file);
+          assert.ok(at);
+          const site = sites.find(
+            (s) => s.file === file && s.start === at.start && s.end === at.end,
+          );
+          assert.equal(site?.target, declarations.get(edge.targetId), edge.id);
+        }
+      },
+    );
+  });
+
   test('resolves immediate object calls at their value declarations in ' + file, async () => {
     const library =
       'export function first() {return 1} export function second() {return 2} export let changed = () => 3; if (Math.random()) changed = first; export let deferred = () => 4; export function replace() { deferred = second }';

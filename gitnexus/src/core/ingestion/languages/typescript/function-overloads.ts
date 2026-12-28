@@ -14,6 +14,7 @@ import {
   resolveTsOverloadSet,
 } from './call-arguments.js';
 import { functionFamily } from './projection-declarations.js';
+import { isChangedModuleValue, wrappedCallTargets } from './module-exports.js';
 
 /** The public name can be an alias. Only the selected declaration's siblings
  * are eligible, and argument evidence belongs to the original consumer. */
@@ -22,6 +23,14 @@ export function resolveTsNamespaceCall(
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
 ): ReceiverMemberResolution | undefined {
+  const calls = wrappedCallTargets.get(scopes);
+  const result = calls?.exports.get(published);
+  if (result === null || isChangedModuleValue(published))
+    return { kind: 'unknown', candidateIds: [published.nodeId] };
+  if (result) {
+    if (result.annotation) calls?.direct.set(site, result);
+    return { kind: 'resolved', definition: result.definition };
+  }
   if (site.callForm !== 'member' || !isTypedNamespaceFunction(published)) return;
   const family = functionFamily(published, scopes);
   if (family) return resolveTsOverloadSet(family.signatures, site, scopes);
@@ -31,6 +40,8 @@ export const resolveTsFunctionOverload: ScopeResolver['resolveUnqualifiedCall'] 
   site,
   scopes,
 ) => {
+  const wrapped = wrappedCallTargets.get(scopes)?.direct.get(site)?.definition;
+  if (wrapped) return { kind: 'resolved', definition: wrapped };
   if (!mayCallTsFunctionOverload(site.name, scopes)) return undefined;
   // Resolve the lexical/imported name first. An overload in a different module
   // or an outer scope cannot contribute a signature to that declaration.

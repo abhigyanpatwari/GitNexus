@@ -6,9 +6,11 @@ import {
   rangesEqual,
   rangesOverlap,
   soleBindingDefinition,
+  type ImportEdge,
   type ParsedFile,
   type Range,
   type ReferenceSite,
+  type ScopeId,
   type SymbolDefinition,
 } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
@@ -35,17 +37,28 @@ import {
   type SyntaxNode,
 } from '../../utils/ast-helpers.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
-import { immutableAliasTarget } from './callable-aliases.js';
+import {
+  publishedImportMember,
+  publishedNamespaceMember,
+} from '../../scope-resolution/scope/published-namespace-member.js';
+import { exportedCallableSource, immutableAliasTarget } from './callable-aliases.js';
 
 import { immediateArgumentInvocation, immediateInvocation } from './unbound-callables.js';
 import { directFactoryReturn, factoryResultUse } from './default-factory.js';
 
 import { declarationScope } from './module-kind.js';
 import { beforeEval } from './script-scope.js';
-import { hasCommonJsWrapper } from './module-exports.js';
+import {
+  hasCommonJsWrapper,
+  isChangedModuleValue,
+  wrappedCallTargets,
+  type PublishedCallable,
+  type WrappedCalls,
+} from './module-exports.js';
 import { recordCommonJsMember } from './cjs-export-receiver.js';
 import type { ReceiverFacts } from './awaited.js';
 import { rejectsFunctionCall } from './call-arguments.js';
+import { projectionDeclarations } from './projection-declarations.js';
 
 /** Store source spans only. The inner call and the returned closure can live in different files. */
 export interface ReturnedCallables {
@@ -53,6 +66,8 @@ export interface ReturnedCallables {
   memberCalls?: Record<string, Range>;
   /** Names a different module can import but cannot treat as stable call targets. */
   moduleWrites?: readonly string[] | 'dynamic';
+  /** Bindings with one write, inside a named module function. */
+  deferredModuleWrites?: readonly (readonly [string, string])[];
   /** Module-body calls by property range, including wrapped callees.
    * A null value withholds dispatch when the property had no proven callable. */
   commonJsCalls?: Record<string, { key: string; range: Range; local?: string } | null>;
@@ -61,7 +76,12 @@ export interface ReturnedCallables {
   /** Returned expression to its immutable factory. */
   factories?: Record<string, string>;
   /** Synchronous wrappers and stable local function arguments, by implementation range. */
-  identityReturns?: { parameters: Record<string, number>; targets: Record<string, true> };
+  identityReturns?: {
+    parameters: Record<string, number>;
+    targets: Record<string, true>;
+    /** A private literal method forwards a binding at this exact invocation. */
+    members?: Record<string, number>;
+  };
   /** Inner call to the full invocation or the name range of an immutable result. */
   calls?: Record<string, Range | string>;
   /** A with body or a sloppy function whose direct eval can introduce local names. */
@@ -144,8 +164,12 @@ function indexReturnedCallables(files: readonly ParsedFile[]) {
   const targets = new Map<string, SymbolDefinition>();
   for (const file of files) {
     const facts = declarationScope(file.captureSideChannel)?.returnedCallables;
-    if (facts?.calls)
-      calls.set(file.filePath, { file, uses: facts.calls, identityReturns: facts.identityReturns });
+    if (facts?.calls || facts?.identityReturns)
+      calls.set(file.filePath, {
+        file,
+        uses: facts.calls ?? {},
+        identityReturns: facts.identityReturns,
+      });
     if (!facts?.factories) continue;
     for (const def of file.localDefs) {
       if (def.type !== 'Function' || !def.declarationRange) continue;
@@ -317,20 +341,310 @@ function uninitializedCommonJsCalls(file: ParsedFile, scopes: ScopeResolutionInd
   };
 }
 
+function wrapperFactory(file: ParsedFile, site: ReferenceSite, indexes: ScopeResolutionIndexes) {
+  const name = site.callForm === 'free' ? site.name : site.explicitReceiver?.name;
+  if (!name || site.receiverChain) return;
+  const claim = lookupNameClaim(site.inScope, name, indexes, {
+    purpose: 'value',
+    position: site.atRange,
+  });
+  const facts = declarationScope(file.captureSideChannel);
+  const writes = facts?.returnedCallables?.moduleWrites;
+  if (writes === 'dynamic' || writes?.includes(name)) return null;
+  const edge = claim.imports[0];
+  if (edge?.targetFile && (edge.typeOnly || claim.imports.length !== 1)) return null;
+  if (site.callForm !== 'free') {
+    const key = sourceRangeKey(site.atRange);
+    if (!edge && claim.bindings.length)
+      return facts?.returnedCallables?.identityReturns?.members?.[key] === 0 ? undefined : null;
+    return publishedImportMember(claim, site.name, indexes, 'value') ?? undefined;
+  }
+  if (edge?.targetFile)
+    return indexes.moduleExports?.get(edge.targetFile, edge.targetExportedName)?.def;
+  const local = savedDeclaration(site, file, indexes, true)?.def;
+  return !local && !edge && claim.bindings.length ? null : local;
+}
+
+function wrappedClosure(
+  factory: SymbolDefinition,
+  indexed: ReturnType<typeof indexReturnedCallables>,
+) {
+  if (/\.d\.[cm]?ts$/.test(factory.filePath)) return;
+  if (factory.type !== 'Function' || !factory.declarationRange || isChangedModuleValue(factory))
+    return null;
+  const key = sourceRangeKey(factory.declarationRange);
+  const target = indexed.targets.get(factory.filePath + '\0' + key);
+  if (target) return target;
+  // Only a first-argument forwarder confirms the conventional component edge.
+  return indexed.calls.get(factory.filePath)?.identityReturns?.parameters[key] === 0
+    ? undefined
+    : null;
+}
+
+/** An inner factory can disprove the component target. Only the outer one
+ * establishes the actual closure the module exports. */
+function wrapperResult(
+  file: ParsedFile,
+  indexes: ScopeResolutionIndexes,
+  keys: readonly string[],
+  targets: () => ReturnType<typeof indexReturnedCallables>,
+) {
+  const inner = keys.length > 1 ? new Set(keys) : undefined;
+  let fallback: null | undefined;
+  for (const site of file.referenceSites) {
+    if (site.kind !== 'call') continue;
+    const key = sourceRangeKey(site.atRange);
+    if (key !== keys[0] && !inner?.has(key)) continue;
+    const factory = wrapperFactory(file, site, indexes);
+    if (factory === null) return null;
+    if (!factory) continue;
+    const closure = wrappedClosure(factory, targets());
+    if (closure === undefined) continue;
+    if (key === keys[0]) return closure;
+    fallback = null;
+  }
+  return fallback;
+}
+
+/** A named export of the result can own a distinct declaration from a default expression. */
+function recordSavedWrapper(
+  wrappers: WrappedCalls,
+  file: ParsedFile,
+  saved: Range | string | undefined,
+  result: PublishedCallable | null,
+) {
+  if (typeof saved !== 'string') return;
+  for (const def of file.localDefs)
+    if (def.isExported && def.nameRange && sourceRangeKey(def.nameRange) === saved)
+      wrappers.exports.set(def, result);
+}
+
+function exportedFunctionCopy(
+  def: SymbolDefinition,
+  indexes: ScopeResolutionIndexes,
+): PublishedCallable | null | undefined {
+  if (!def.isExported || (def.type !== 'Variable' && def.type !== 'Const')) return;
+  const files = projectionDeclarations(indexes);
+  let annotation: PublishedCallable['annotation'];
+  const alias = exportedCallableSource(def, files, indexes, (file, at) => {
+    annotation ??= files?.get(file)?.annotatedCallables?.[sourceRangeKey(at)];
+    return true;
+  });
+  if (alias === null) return null;
+  if (!alias || alias.isOverloadSignature) return;
+  if (isChangedModuleValue(alias)) return null;
+  return { definition: alias, annotation, reason: 'import-resolved' };
+}
+
+function bindWrappedDefaults(files: readonly ParsedFile[], indexes: ScopeResolutionIndexes) {
+  let targets: ReturnType<typeof indexReturnedCallables> | undefined;
+  function factories() {
+    targets ??= indexReturnedCallables(files);
+    return targets;
+  }
+  let wrappers: WrappedCalls | undefined;
+  function calls() {
+    wrappers ??= { exports: new Map(), direct: new Map(), copies: new Map() };
+    return wrappers;
+  }
+  function recordCopies(file: ParsedFile, facts: NonNullable<ReturnType<typeof declarationScope>>) {
+    if (!facts.valueAliases && !facts.returnedCallables?.moduleWrites) return;
+    for (const def of file.localDefs) {
+      const copy = exportedFunctionCopy(def, indexes);
+      if (copy !== undefined) calls().exports.set(def, copy);
+    }
+  }
+  for (const file of files) {
+    const facts = declarationScope(file.captureSideChannel);
+    if (facts) recordCopies(file, facts);
+    const keys = facts?.defaultWrappers;
+    if (!keys) continue;
+    const published = indexes.moduleExports?.get(file.filePath, 'default')?.def;
+    if (published?.filePath !== file.filePath) continue;
+    const result = wrapperResult(file, indexes, keys, factories);
+    if (result === undefined) continue;
+    const target: PublishedCallable | null = result && {
+      definition: result,
+      reason: 'returned-callable',
+    };
+    calls().exports.set(published, target);
+    recordSavedWrapper(calls(), file, facts.returnedCallables?.calls?.[keys[0]], target);
+  }
+  if (wrappers) wrappedCallTargets.set(indexes, wrappers);
+  return wrappers;
+}
+
+function changedNamespaceCopy(
+  source: { qualified: string; scope: ScopeId; at: Range },
+  indexes: ScopeResolutionIndexes,
+) {
+  const [name, ...members] = source.qualified.split('.');
+  const claim = lookupNameClaim(source.scope, name, indexes, {
+    purpose: 'value',
+    position: source.at,
+  });
+  return members.length === 1
+    ? publishedImportMember(claim, members[0], indexes, 'value')
+    : publishedNamespaceMember(claim.bindings, members, indexes, 'value', claim.imports)?.def;
+}
+
+/** Follow a saved import in its own lexical scope, including its original public spelling. */
+function changedImportCalls(
+  file: ParsedFile,
+  indexes: ScopeResolutionIndexes,
+  wrappers: ReturnType<typeof bindWrappedDefaults>,
+  declared: ReturnType<typeof uncalledWriters>,
+) {
+  const exports = indexes.moduleExports;
+  if (!exports || !file.parsedImports.length) return;
+  let changed: Map<ImportEdge, SymbolDefinition> | undefined;
+  let namespace = false;
+  for (const edge of indexes.imports.edgesAt(file.moduleScope) ?? []) {
+    if (edge.typeOnly) continue;
+    namespace ||= edge.kind === 'namespace';
+    if (!edge.targetFile || !edge.targetDefId) continue;
+    const target = exports.get(edge.targetFile, edge.targetExportedName);
+    if (!target || !(isChangedModuleValue(target.def) || wrappers?.exports.has(target.def)))
+      continue;
+    changed ??= new Map();
+    changed.set(edge, target.def);
+  }
+  const facts = declarationScope(file.captureSideChannel);
+  const aliases = facts?.valueAliases;
+  if (!changed && !(aliases && namespace)) return;
+  const changedName = (edge: ImportEdge) => changed?.has(edge);
+  const changedValue = (imports: readonly ImportEdge[]) => {
+    const edge = imports.find(changedName);
+    return edge && changed?.get(edge);
+  };
+  function handle(
+    site: ReferenceSite,
+    target: SymbolDefinition | null | undefined,
+    copied = false,
+    annotation?: PublishedCallable['annotation'],
+  ) {
+    if (!target) return false;
+    if (isChangedModuleValue(target)) {
+      // A possible write never proves a copied value or a returned receiver.
+      if (
+        copied ||
+        !target.nameRange ||
+        !target.declarationRange ||
+        !rangesOverlap(target.nameRange, target.declarationRange)
+      )
+        return true;
+      const pending = declared?.get(target.filePath);
+      const writer = pending?.bindings.get(target.qualifiedName);
+      return !writer || !pending.unused.has(writer);
+    }
+    const closure = wrappers?.exports.get(target);
+    if (!closure) return closure === null;
+    if (!copied && target.type !== 'Const' && target.type !== 'Variable') {
+      wrappers?.direct.set(site, closure);
+      return false;
+    }
+    if (
+      getLanguageFromFilename(file.filePath) === SupportedLanguages.TypeScript &&
+      rejectsFunctionCall(
+        closure.definition,
+        site,
+        indexes,
+        file.filePath,
+        annotation ?? closure.annotation,
+      )
+    )
+      return true;
+    wrappers?.copies.set(site, closure);
+    return true;
+  }
+  return (site: ReferenceSite) => {
+    if (site.callForm !== 'free') return false;
+    const claim = lookupNameClaim(site.inScope, site.name, indexes, {
+      purpose: 'value',
+      position: site.atRange,
+    });
+    if (claim.imports.length) return handle(site, changedValue(claim.imports));
+    const at = claim.typeBinding?.bindingRange;
+    if (!aliases || !at || claim.scope?.filePath !== file.filePath) return false;
+    const types = facts?.annotatedCallables;
+    let annotation: PublishedCallable['annotation'];
+    const source = immutableAliasTarget(
+      claim.scope.id,
+      at,
+      indexes,
+      file.filePath,
+      aliases,
+      types &&
+        ((_, pos) => {
+          annotation ??= types[sourceRangeKey(pos)];
+          return true;
+        }),
+    );
+    if (!source) return false;
+    if ('qualified' in source) annotation ??= types?.[sourceRangeKey(source.at)];
+    const target =
+      'qualified' in source ? changedNamespaceCopy(source, indexes) : changedValue(source.imports);
+    return handle(site, target, true, annotation);
+  };
+}
+
+// A named declaration can be called directly when its only writer is an
+// unused function. A reference, import or namespace escape defeats that proof.
+function uncalledWriters(files: readonly ParsedFile[], indexes: ScopeResolutionIndexes) {
+  let producers: Map<string, { bindings: Map<string, string>; unused: Set<string> }> | undefined;
+  for (const file of files) {
+    const writes = declarationScope(file.captureSideChannel)?.returnedCallables
+      ?.deferredModuleWrites;
+    if (!writes) continue;
+    const unused = new Set(writes.map(([, writer]) => writer));
+    for (const site of file.referenceSites) unused.delete(site.name);
+    if (!unused.size) continue;
+    producers ??= new Map();
+    producers.set(file.filePath, { bindings: new Map(writes), unused });
+  }
+  if (!producers) return;
+  for (const scope of indexes.imports.scopes()) {
+    for (const edge of indexes.imports.edgesAt(scope) ?? []) {
+      if (!edge.typeOnly) markImportedWriter(producers, edge, indexes);
+    }
+  }
+  return producers;
+}
+
+function markImportedWriter(
+  producers: ReadonlyMap<string, { unused: Set<string> }>,
+  edge: ImportEdge,
+  indexes: ScopeResolutionIndexes,
+) {
+  if (edge.kind === 'namespace') {
+    if (edge.targetFile) producers.get(edge.targetFile)?.unused.clear();
+    return;
+  }
+  const def = edge.targetDefId && indexes.defs.get(edge.targetDefId);
+  if (def) producers.get(def.filePath)?.unused.delete(def.qualifiedName);
+  if (edge.targetFile) producers.get(edge.targetFile)?.unused.delete(edge.targetExportedName);
+}
+
 /** Preserve cached sites and withhold uncertain calls from both resolution paths. */
 export const blockDynamicCalls: NonNullable<ScopeResolver['resolveDependentReferences']> = (
   files,
   indexes,
 ) => {
   const replacements = new Map<string, readonly ReferenceSite[]>();
+  const wrappers = bindWrappedDefaults(files, indexes);
+  const declared = uncalledWriters(files, indexes);
   for (const file of files) {
     const lookup = dynamicScopesAt(file);
     const pending = uninitializedCommonJsCalls(file, indexes);
-    if (!lookup && !pending) continue;
+    // The filtered files are consumers. Their imports can come from another provider.
+    const changed = changedImportCalls(file, indexes, wrappers, declared);
+    if (!lookup && !pending && !changed) continue;
     const remaining = file.referenceSites.filter(
       (site) =>
         site.kind !== 'call' ||
-        (!pending?.(site) && !(lookup && dynamicLookup(lookup, file, site, indexes))),
+        (!pending?.(site) &&
+          !(lookup && dynamicLookup(lookup, file, site, indexes)) &&
+          !changed?.(site)),
     );
     if (remaining.length !== file.referenceSites.length) replacements.set(file.filePath, remaining);
   }
@@ -439,7 +753,7 @@ function forwardedArgumentTarget(
   slot: number,
   indexes: ScopeResolutionIndexes,
 ) {
-  if (site.callForm !== 'free' || site.spreadArguments) return;
+  if (site.spreadArguments) return;
   const id = sourceRangeKey(site.atRange);
   const { file, uses, identityReturns } = consumer;
   if (
@@ -475,7 +789,13 @@ function returnedTarget(
   calls: ReadonlyMap<string, Consumer>,
 ) {
   if (binding.status !== 'resolved' || binding.targetDefIds.length !== 1) return;
-  if (site.callForm === 'member' && binding.basis !== 'receiver') return;
+  if (site.callForm === 'member') {
+    if (binding.basis !== 'receiver') return;
+    const file = indexes.scopeTree.getScope(site.inScope)?.filePath;
+    const local = file ? calls.get(file) : undefined;
+    const member = local?.identityReturns?.members?.[sourceRangeKey(site.atRange)];
+    if (local && member !== undefined) return forwardedArgumentTarget(site, local, member, indexes);
+  }
   const factory = indexes.defs.get(binding.targetDefIds[0]);
   if (factory?.type !== 'Function' || !factory.declarationRange) return;
   const key = sourceRangeKey(factory.declarationRange);
@@ -618,6 +938,9 @@ export const emitReturnedCalls: NonNullable<ScopeResolver['emitPostResolutionEdg
     }
   }
   for (const file of files) emitLocalInvocations(file);
+  wrappedCallTargets.get(indexes)?.copies.forEach((target, site) => {
+    tryEmitEdge(graph, indexes, lookup, site, target.definition, target.reason, seen);
+  });
   if (!sourceBindings?.size) return;
   const { calls, targets } = indexReturnedCallables(files);
 

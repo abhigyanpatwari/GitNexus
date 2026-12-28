@@ -206,7 +206,7 @@ export const lexicalHocDefinitionQuery = `
 ; A sibling of the returned callback may need its own caller identity.
 (lexical_declaration
   (variable_declarator name: (identifier)
-    value: (call_expression function: (identifier)
+    value: (call_expression function: [(identifier) (member_expression)]
       arguments: (arguments [(arrow_function) (function_expression)] @definition.function @wrapper.argument))))
 
 (lexical_declaration
@@ -488,11 +488,15 @@ export function isHelperOnlyWrapper(
  * parentheses / `!`: `(memo(forwardRef(x)) as T)` → `x`. Undefined at any
  * other call, which may build a different value.
  */
-export function unwrapComponentWrappers(node: SyntaxNode): SyntaxNode | undefined {
+export function unwrapComponentWrappers(
+  node: SyntaxNode,
+  calls?: SyntaxNode[],
+): SyntaxNode | undefined {
   let current = unwrapTransparentExpression(node);
   while (current.type === 'call_expression') {
     const first = componentWrapperInput(current, true);
     if (first === undefined) return undefined;
+    calls?.push(current);
     current = unwrapTransparentExpression(first);
   }
   return current;

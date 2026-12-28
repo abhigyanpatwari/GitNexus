@@ -163,6 +163,48 @@ for (const file of ['app.js', 'app.ts']) {
   const moduleCall = 'File:' + file + ' -> ' + fn;
   const ts = file === 'app.ts';
 
+  test(
+    'keeps generator and reassigned callbacks separate from immediate closures in ' + file,
+    async (t) => {
+      const arg = ts ? ':()=>void' : '';
+      const files = {
+        [file]: `function one() {}
+function two() {}
+function defer(a${arg},b${arg}) { return function*(){ a(); b() } }
+function stream(a${arg},b${arg}) { return async function*(){ a(); b() } }
+function mutate(a${arg},b${arg}) { return (x = (a = b)) => { a(); b() } }
+function both(a${arg},b${arg}) { return async () => { a(); b() } }
+function delay(a${arg}) { return function*(){ a() } }
+const lazy = defer(() => one(), () => two());
+const values = stream(() => one(), () => two());
+const replaced = mutate(() => one(), () => two());
+const eager = both(() => one(), () => two());
+const deferred = delay(() => one());
+export function run() { lazy(); values(); replaced(); eager(); deferred() }`,
+      };
+      const fromRun = (name: string) => fn + 'run -> ' + fn + name;
+      const out = (source: string, target: string) => fn + source + ' -> ' + fn + target;
+      await assertCachedCalls(files, [
+        ...['defer', 'stream', 'mutate', 'both', 'delay'].map((name) => moduleCall + name),
+        fromRun(ts ? 'defer.fn@2:47' : 'defer.fn@2:29'),
+        fromRun(ts ? 'stream.fn@3:48' : 'stream.fn@3:30'),
+        fromRun(ts ? 'mutate.fn@4:48' : 'mutate.fn@4:30'),
+        fromRun(ts ? 'both.fn@5:46' : 'both.fn@5:28'),
+        fromRun(ts ? 'delay.fn@6:36' : 'delay.fn@6:27'),
+        fromRun('eager'),
+        out('fn@7:19', 'one'),
+        out('fn@7:32', 'two'),
+        out('fn@8:22', 'one'),
+        out('fn@8:35', 'two'),
+        out('fn@9:24', 'one'),
+        out('fn@9:37', 'two'),
+        out('eager', 'one'),
+        out('eager', 'two'),
+        out('fn@11:23', 'one'),
+      ]);
+      if (ts) assert.equal((await compareWrappers(t, files)).counts.CALLS, 19);
+    },
+  );
   test('keeps both callback bodies when only the second is returned in ' + file, async () => {
     const invoke = ts ? '<A extends ()=>number,B extends ()=>number>(a:A,b:B)' : '(a,b)';
     await assertCachedCalls(
@@ -318,4 +360,120 @@ export function change(source${signature}) {
       [moduleCall + 'rest', fn + 'read -> ' + fn + 'good'],
     );
   });
+
+  test('forwards the exact local member input across wrapper siblings in ' + file, async (t) => {
+    const params = ts ? '<A,B>(a:A,b:B)' : '(a,b)';
+    const files = {
+      [file]: `function good() { return 1 }
+function decoy() { return 2 }
+function pick${params} { return b }
+const api = {pick};
+const alias = {choose:pick};
+const other = {pick${params} { return a }};
+const one = api.pick(() => decoy(), () => good());
+const two = alias.choose(() => decoy(), good);
+const three = other.pick(good, decoy);
+export function run() { return [one(), two(), three()] }`,
+    };
+    if (ts) {
+      const { counts } = await compareWrappers(t, files);
+      assert.equal(counts.CALLS, 9);
+      assert.equal(counts.CALLABLE_PROPERTIES, 2);
+    }
+    const root = 'File:' + file + ' -> ';
+    await assertCachedCalls(
+      files,
+      [
+        root + 'Property:' + file + ':api.pick',
+        root + 'Property:' + file + ':alias.choose',
+        root + 'Method:' + file + ':other.pick#2',
+        moduleCall + 'pick',
+        moduleCall + 'pick',
+        fn + 'fn@6:21 -> ' + fn + 'decoy',
+        fn + 'one -> ' + fn + 'good',
+        fn + 'fn@7:25 -> ' + fn + 'decoy',
+        fn + 'run -> ' + fn + 'one',
+        fn + 'run -> ' + fn + 'good',
+        fn + 'run -> ' + fn + 'good',
+      ],
+      ({ graph }) => {
+        assert.equal(graphDeclaration(graph.getNode(fn + 'one')), file + '#7:36');
+        assert.equal(graphDeclaration(graph.getNode(fn + 'fn@6:21')), file + '#7:21');
+        assert.equal(graphDeclaration(graph.getNode(fn + 'fn@7:25')), file + '#8:25');
+      },
+    );
+  });
+
+  test('withholds member results after writes and shadowing in ' + file, async () => {
+    const pick = ts ? 'pick<T>(a:T,b:T) { return b }' : 'pick(a,b) { return b }';
+    const method = 'File:' + file + ' -> Method:' + file + ':';
+    await assertCachedCalls(
+      {
+        [file]: `function good() { return 1 }
+function decoy() { return 2 }
+const api = {${pick}};
+const direct = {${pick}};
+const escaped = {${pick}};
+const indirect = {${pick}, edit() { this.pick = (a,b) => a }};
+if (Math.random()) {
+ direct.pick = (a,b) => a;
+ const copy = escaped;
+ copy.pick = (a,b) => a;
+ indirect.edit();
 }
+const live = api.pick(decoy,good);
+const fromWrite = direct.pick(decoy,good);
+const fromAlias = escaped.pick(decoy,good);
+const fromMethod = indirect.pick(decoy,good);
+export function run() { return [live(),fromWrite(),fromAlias(),fromMethod()] }
+export function shadow(api${ts ? ':typeof direct' : ''}) {
+ const hidden = api.pick(decoy,good);
+ return hidden();
+}`,
+      },
+      [
+        method + 'indirect.edit#0',
+        method + 'api.pick#2',
+        method + 'direct.pick#2',
+        method + 'escaped.pick#2',
+        method + 'indirect.pick#2',
+        fn + 'run -> ' + fn + 'good',
+      ],
+    );
+  });
+}
+
+test('retains a narrowed input signature through a local member result', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `function good() { return 1 }
+function pick<T>(fn:T) { return fn }
+const api = {pick};
+const callback:(x:number)=>number = good;
+const selected = api.pick(callback);
+export function valid() { return selected(1) }
+export function invalid() { return selected() }
+const narrowed = {choose(input:(x:number)=>number) { return input }};
+const through = narrowed.choose(good);
+const signature:(fn:()=>number)=>(x:number)=>number = pick;
+const alias = {choose:signature};
+const alternate = alias.choose(good);
+export function bad() { return [through(), alternate()] }`,
+    },
+    [
+      'File:app.ts -> Property:app.ts:api.pick',
+      'File:app.ts -> Method:app.ts:narrowed.choose#1',
+      'File:app.ts -> Property:app.ts:alias.choose',
+      'File:app.ts -> Function:app.ts:pick',
+      'Function:app.ts:valid -> Function:app.ts:good',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:7:35 TS2554',
+          'app.ts:13:32 TS2554',
+          'app.ts:13:43 TS2554',
+        ]);
+    },
+  );
+});

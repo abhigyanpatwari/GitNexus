@@ -133,6 +133,14 @@ export const literalPropertyKeyQuery = `[${literalKeys}]`;
 export const methodPropertyKeyQuery = `[${literalKeys}
   (member_expression object: (identifier) property: (property_identifier))]`;
 
+// A computed call can share the normal member capture once the lexical pass
+// proves the value of its key. Other computed reads stay with index projection.
+const computedMethod = `(subscript_expression
+  object: (identifier) @reference.receiver
+  index: (identifier) @reference.name @computed.key)`;
+export const computedMethodKeyQuery = `(call_expression
+  function: [${computedMethod} (parenthesized_expression ${computedMethod})]) @reference.call.member`;
+
 // Only escaped identifiers and literal keys need the graph's name decoder.
 // Both negative predicates allow the alternative where their capture is absent.
 export const graphMethodKeyQuery = String.raw`[

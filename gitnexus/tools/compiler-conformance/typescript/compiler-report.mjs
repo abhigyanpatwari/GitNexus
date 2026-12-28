@@ -1,4 +1,6 @@
+import { declaredCallback } from './declared-callbacks.mjs';
 import { compilerPath } from '../toolchain.mjs';
+import { callbackEvidence } from './callback-publication.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { compareCodeUnits } from '../compare.mjs';
@@ -24,7 +26,7 @@ import { existsSync, globSync, mkdtempSync, rmSync, statSync, writeFileSync } fr
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { API, SymbolFlags } from 'typescript/sync';
+import { API, SignatureKind, SymbolFlags, TypeFlags } from 'typescript/sync';
 import { SyntaxKind } from 'typescript/ast';
 
 export { sourceRange };
@@ -128,6 +130,36 @@ function callableDeclaration(node, project) {
   if (!bodies.length && functions.length && enclosingCaller(node).kind === SyntaxKind.SourceFile)
     return functions[0];
   return node;
+}
+
+// A conditional can select two structurally identical functions. The checker
+// chooses one signature for the call, even if both bodies are reachable.
+function callableBranches(initializer, checker) {
+  const value = unwrapExpression(initializer);
+  if (value?.kind === SyntaxKind.ConditionalExpression) {
+    const condition = unwrapExpression(value.condition);
+    if (condition.kind !== SyntaxKind.Identifier) return;
+    const test = checker.getTypeAtLocation(condition);
+    if (test?.flags & TypeFlags.Boolean) return [value.whenTrue, value.whenFalse];
+    return;
+  }
+  if (value?.kind !== SyntaxKind.BinaryExpression) return;
+  const arms = [];
+  let left = value;
+  while (left.kind === SyntaxKind.BinaryExpression) {
+    const op = left.operatorToken.kind;
+    if (op !== SyntaxKind.QuestionQuestionToken && op !== SyntaxKind.BarBarToken) return;
+    const type = checker.getTypeAtLocation(left.left);
+    if (
+      !type?.isUnionType() ||
+      !type.getTypes().some((part) => part.flags & (TypeFlags.Null | TypeFlags.Undefined))
+    )
+      return;
+    arms.push(left.right);
+    left = unwrapExpression(left.left);
+  }
+  arms.push(left);
+  return arms;
 }
 
 function enclosingCaller(node) {
@@ -330,6 +362,100 @@ function reportProject(
       }
     }
 
+    // A bodyless type may describe the optional override. Its declaration
+    // must be selected by the checker and used by the exact property.
+    function optionalCallback(arm, selected) {
+      if (
+        arm.kind !== SyntaxKind.PropertyAccessExpression ||
+        selected.kind !== SyntaxKind.FunctionType ||
+        selected.parent.kind !== SyntaxKind.TypeAliasDeclaration
+      )
+        return;
+      const symbol = checker.getSymbolAtLocation(arm.name);
+      const property = resolveAliasDeclaration(symbol);
+      if (
+        property?.kind !== SyntaxKind.PropertySignature ||
+        !(symbol.flags & SymbolFlags.Optional) ||
+        property.type?.kind !== SyntaxKind.TypeReference
+      )
+        return;
+      const name = property.type.typeName;
+      const alias = resolveAliasDeclaration(checker.getSymbolAtLocation(name), SymbolFlags.Type);
+      if (!alias || identity(root, alias) !== identity(root, selected.parent)) return;
+      return { ...sourceRange(root, name), target: identity(root, alias) };
+    }
+
+    function branchFunction(arm) {
+      if (arm.kind !== SyntaxKind.Identifier || isErasedValueUse(arm)) return;
+      const fn = resolveAliasDeclaration(checker.getSymbolAtLocation(arm));
+      if (
+        fn?.kind !== SyntaxKind.FunctionDeclaration ||
+        !fn.body ||
+        !files.has(fn.getSourceFile().fileName)
+      )
+        return;
+      const type = checker.getTypeAtLocation(arm);
+      const signatures = type && checker.getSignaturesOfType(type, SignatureKind.Call);
+      const declaration = signatures?.length === 1 && signatures[0].declaration?.resolve(project);
+      if (declaration && identity(root, declaration) === identity(root, fn))
+        return identity(root, fn);
+    }
+
+    function recordCallableChoice(node, variable, selected) {
+      if (
+        variable.type ||
+        variable.name.kind !== SyntaxKind.Identifier ||
+        !files.has(selected.getSourceFile().fileName)
+      )
+        return;
+      const branches = callableBranches(variable.initializer, checker);
+      if (!branches) return;
+      const alias = sourceRange(root, variable.name);
+      const site = sourceRange(root, node);
+      const signature = identity(root, selected);
+      const targets = new Set();
+      const origins = [];
+      const uses = [];
+      for (const branch of branches) {
+        const arm = unwrapExpression(branch);
+        const target = branchFunction(arm);
+        if (target) targets.add(target);
+        else {
+          const use = optionalCallback(arm, selected);
+          if (!use) return;
+          uses.push(use);
+        }
+        const name = target ? arm : arm.name;
+        origins.push({
+          site,
+          alias,
+          source: sourceRange(root, name),
+          name: name.text,
+          kind: target ? 'binding' : 'property',
+        });
+      }
+      if (!targets.size || (!targets.has(signature) && !uses.length)) return;
+      result.callableChoices ??= [];
+      result.callableChoices.push({ site, alias, signature, origins, uses, targets: [...targets] });
+    }
+
+    const callback = callbackEvidence(root, project, (body) =>
+      graphIdentity(root, enclosingCaller(body), project, true),
+    );
+    function recordCallback(node, caller, variable, selected, member, signatureCallee) {
+      if (!selected || !files.has(selected.getSourceFile().fileName)) return;
+      if (signatureCallee && selected.kind === SyntaxKind.FunctionType) {
+        const declaration = declaredCallback(root, project, node, signatureCallee, selected);
+        if (declaration) {
+          result.declaredCallbacks ??= [];
+          result.declaredCallbacks.push(declaration);
+        }
+      }
+      const evidence = callback(node, caller, variable, selected, member);
+      if (!evidence) return;
+      result.callbacks ??= [];
+      result.callbacks.push(evidence);
+    }
     function call(node, callee) {
       const caller = enclosingCaller(node);
       const selected = checker.getResolvedSignature(node)?.declaration?.resolve(project);
@@ -337,6 +463,7 @@ function reportProject(
         callee.kind === SyntaxKind.Identifier
           ? symbolDeclaration(checker.getSymbolAtLocation(callee), project)
           : undefined;
+      if (selected && isConstVariable(parameter)) recordCallableChoice(node, parameter, selected);
       if (parameter?.kind === SyntaxKind.Parameter && parameter.type) {
         result.PARAMETER_CALLS.sites.push({
           ...sourceRange(root, node),
@@ -360,7 +487,10 @@ function reportProject(
         selected?.kind === SyntaxKind.FunctionType || selected?.kind === SyntaxKind.CallSignature
           ? callableFieldBody(member)
           : undefined;
-      if (!parameterSignature) edge('CALLS', caller, body ?? selected, node);
+      if (!parameterSignature) {
+        edge('CALLS', caller, body ?? selected, node);
+        recordCallback(node, caller, parameter, selected, property && member, !body && callee);
+      }
       if (
         property &&
         (member?.kind === SyntaxKind.ShorthandPropertyAssignment ||

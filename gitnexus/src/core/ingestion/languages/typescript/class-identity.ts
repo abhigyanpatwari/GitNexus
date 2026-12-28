@@ -1,6 +1,7 @@
 import type { Capture } from 'gitnexus-shared';
 import {
   anonymousDefaultKeyword,
+  classExpressionBinding,
   resolveTsJsContainerTypeOwner,
 } from '../../class-extractors/configs/typescript-javascript.js';
 import {
@@ -13,6 +14,28 @@ import {
   immediateArgumentInvocation,
   pairKeyName,
 } from './unbound-callables.js';
+import { unwrapLiteral } from './identifiers.js';
+
+type ClassAnnotation = (expression: SyntaxNode) => boolean;
+
+function boundClassIdentity(
+  type: SyntaxNode | undefined,
+  captures: Record<string, Capture>,
+  nodes: Record<string, SyntaxNode>,
+  annotation?: ClassAnnotation,
+) {
+  const variable = nodes['@declaration.variable'] ?? nodes['@declaration.const'];
+  const value = variable && nodes['@declaration.name']?.parent?.childForFieldName('value');
+  const expression = type ?? (value && unwrapLiteral(value));
+  const name = expression && classExpressionBinding(expression);
+  if (!name || annotation?.(expression)) return true;
+  // Publish the class itself, without a competing variable binding.
+  if (variable) return false;
+  nodes['@declaration.name'] = name;
+  captures['@declaration.name'] = syntheticCapture('@declaration.name', name, name.text);
+  delete captures['@class.expression'];
+  return true;
+}
 
 function enclosingMemberOwner(member: SyntaxNode) {
   for (let parent = member.parent; parent !== null; parent = parent.parent) {
@@ -60,17 +83,33 @@ function markImmediateInvocation(
   return true;
 }
 
+function qualifyDeclaration(
+  captures: Record<string, Capture>,
+  declaration: SyntaxNode,
+  owner: string | undefined,
+  member?: string,
+) {
+  if (owner !== undefined)
+    captures['@declaration.qualified_name'] = syntheticCapture(
+      '@declaration.qualified_name',
+      declaration,
+      member === undefined ? owner : `${owner}.${member}`,
+    );
+}
+
 /** Keep class scope declarations on the graph's owner/member IDs. Parentheses
  * preserve the export or object key that names an anonymous callable. */
 export function synthesizeTsJsClassIdentity(
   captures: Record<string, Capture>,
   nodes: Record<string, SyntaxNode>,
+  annotation?: ClassAnnotation,
 ): boolean {
   const type =
     nodes['@declaration.class'] ??
     nodes['@declaration.interface'] ??
     nodes['@declaration.enum'] ??
     nodes['@declaration.type_alias'];
+  if (!boundClassIdentity(type, captures, nodes, annotation)) return false;
   const candidate = type ?? nodes['@declaration.function'];
   if (
     !type &&
@@ -99,14 +138,7 @@ export function synthesizeTsJsClassIdentity(
     captures['@declaration.name'] = syntheticCapture('@declaration.name', name, text);
   }
   if (type !== undefined) {
-    const owner = resolveTsJsContainerTypeOwner(type);
-    if (owner !== null) {
-      captures['@declaration.qualified_name'] = syntheticCapture(
-        '@declaration.qualified_name',
-        type,
-        owner.name,
-      );
-    }
+    qualifyDeclaration(captures, type, resolveTsJsContainerTypeOwner(type)?.name);
     return true;
   }
   const member =
@@ -115,13 +147,6 @@ export function synthesizeTsJsClassIdentity(
     nodes['@declaration.property'];
   const name = captures['@declaration.name'];
   if (member === undefined || name === undefined) return true;
-  const owner = enclosingMemberOwner(member);
-  if (owner !== null) {
-    captures['@declaration.qualified_name'] = syntheticCapture(
-      '@declaration.qualified_name',
-      member,
-      `${owner.name}.${name.text}`,
-    );
-  }
+  qualifyDeclaration(captures, member, enclosingMemberOwner(member)?.name, name.text);
   return true;
 }

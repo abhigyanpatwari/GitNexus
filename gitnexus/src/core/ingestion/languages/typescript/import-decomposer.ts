@@ -72,7 +72,7 @@ import {
   type SyntaxNode,
 } from '../../utils/ast-helpers.js';
 
-import type { EsmExportEvidence } from '../../ts-js-export-marker.js';
+import type { EsmExportEvidence, LocalExportSpecifier } from '../../ts-js-export-marker.js';
 import {
   canonicalModuleExportName,
   decodeIdentifierEscapes,
@@ -638,7 +638,7 @@ function dataModuleMatches(statement: SyntaxNode, matches: CaptureMatch[]): Capt
 }
 
 /** A local export of an imported binding forwards the original module entry. */
-function forwardedImportMatches(
+export function forwardedImportMatches(
   imports: readonly CaptureMatch[],
   specifiers: NonNullable<EsmExportEvidence['localSpecifiers']>,
 ): CaptureMatch[] {
@@ -868,7 +868,15 @@ function rememberAssignmentAliases(
   const source = clause && extractSource(clause);
   if (!aliases || source === null) return;
   const erased = hasTypeKeyword(statement);
-  assignmentExports(statement).aliases = aliases.flatMap(({ publicName, typeOnly }) =>
+  assignmentExports(statement).aliases = forwardedAssignmentMatches(aliases, source, erased);
+}
+
+export function forwardedAssignmentMatches(
+  aliases: readonly LocalExportSpecifier[],
+  source: string,
+  erased: boolean,
+) {
+  return aliases.flatMap(({ publicName, typeOnly }) =>
     assignmentNamespace(publicName, publicName, source, erased || typeOnly),
   );
 }

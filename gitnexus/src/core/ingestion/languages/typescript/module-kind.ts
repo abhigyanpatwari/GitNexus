@@ -1,11 +1,15 @@
 import type { CaptureMatch, SymbolDefinition } from 'gitnexus-shared';
 import type { LanguageProvider } from '../../language-provider.js';
-import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
+import { sourceRangeKey, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { assertCloneable } from '../../workers/clone-safety.js';
 import { hasCompilerCommonJsIndicator, isCommonJsModule } from './cjs-export-assignment.js';
 import { canonicalTypeScriptName } from './identifiers.js';
 import { boundNames } from './local-loaders.js';
-import { hasEsmSyntax, type ConditionalEsmExports } from '../../ts-js-export-marker.js';
+import {
+  hasEsmSyntax,
+  type ConditionalEsmExports,
+  type EsmExportEvidence,
+} from '../../ts-js-export-marker.js';
 import type { CallEvidence } from './argument-evidence.js';
 import type { EnumValues } from './enum-arguments.js';
 import type { IndexedInvocations } from './indexed-invocations.js';
@@ -45,6 +49,7 @@ type DeclarationScope = ReceiverFacts & {
   requireAssignments?: Record<string, true>;
   possibleCommonJsDefaults?: string[];
   conditionalEsmExports?: ConditionalEsmExports;
+  defaultWrappers?: string[];
 };
 
 export function declarationScope(channel: unknown): DeclarationScope | undefined {
@@ -87,6 +92,8 @@ export function recordAwaitedValue(filePath: string, facts: ReceiverFacts): void
     !facts.literalValues &&
     !facts.staticMemberBlockers &&
     !facts.nestedLiterals &&
+    !facts.prototypeCalls &&
+    !facts.prototypeEscapes &&
     !facts.wrappedReceiverCalls &&
     !facts.awaitedReceiverCalls &&
     !facts.indexedResults &&
@@ -119,16 +126,23 @@ export function recordPossibleCommonJsDefault(filePath: string, node: SyntaxNode
   scope.possibleCommonJsDefaults.push(`${node.startPosition.row + 1}:${node.startPosition.column}`);
 }
 
-/** Workers serialize only explicit ESM publications for files with conflicting CommonJS evidence. */
+/** Persist the wrapper span and only the declarations whose format still depends on configuration. */
 export function recordConditionalEsmExports(
   filePath: string,
-  evidence: ConditionalEsmExports | undefined,
+  evidence: EsmExportEvidence | undefined,
   captures: readonly CaptureMatch[],
 ): void {
-  // A file with no local declarations publishes the same empty local surface in either format.
-  if (!evidence || !captures.some((match) => match['@declaration.name'])) return;
+  if (!evidence) return;
+  const conditional = evidence.conditionalEsmExports;
+  const hasDeclarations = conditional && captures.some((match) => match['@declaration.name']);
+  if (!evidence.defaultWrappers?.length && !hasDeclarations) return;
   const scope = pendingDeclarations(filePath);
-  if (scope) scope.conditionalEsmExports = evidence;
+  if (!scope) return;
+  if (evidence.defaultWrappers)
+    scope.defaultWrappers = evidence.defaultWrappers.map((call) =>
+      sourceRangeKey(syntheticCapture('@reference.call.free', call, '').range),
+    );
+  if (hasDeclarations) scope.conditionalEsmExports = conditional;
 }
 
 export function withCommonJsModuleKind(emit: CaptureEmitter): CaptureEmitter {
@@ -418,6 +432,7 @@ export function recordIndexedInvocationFacts(filePath: string, facts: IndexedInv
 export function recordReturnedCallables(filePath: string, facts: ReturnedCallables): void {
   if (
     !facts.factories &&
+    !facts.identityReturns &&
     !facts.calls &&
     !facts.dynamicScopes &&
     !facts.commonJsCalls &&
@@ -431,7 +446,7 @@ export function recordReturnedCallables(filePath: string, facts: ReturnedCallabl
 }
 
 export function recordGenericResults(filePath: string, facts: GenericResults): void {
-  if (!facts.signatures && !facts.calls) return;
+  if (!facts.signatures && !facts.calls && !facts.argumentSources) return;
   const scope = pendingDeclarations(filePath);
   if (scope) scope.genericResults = facts;
 }

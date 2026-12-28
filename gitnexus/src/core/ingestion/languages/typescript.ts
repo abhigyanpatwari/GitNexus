@@ -157,6 +157,7 @@ import {
 import { extractDispatchGuardRoutes } from '../route-extractors/dispatch-guard.js';
 import { tsElementType } from './typescript/index-operand.js';
 import { jsArrayElementType } from './javascript/jsdoc-arrays.js';
+import { synthesizeDocMembers } from './javascript/jsdoc-typedefs.js';
 import { extractDataRouteTableRoutes } from '../route-extractors/data-route-table.js';
 import {
   extractNestInheritanceFacts,
@@ -870,6 +871,7 @@ export const typescriptProvider = defineLanguage({
 });
 
 export const javascriptProvider = defineLanguage({
+  synthesizeStructureMembers: synthesizeDocMembers,
   socketIoEndpoints: findTypeScriptEndpoints,
   id: SupportedLanguages.JavaScript,
   recoverParseTree: recoverJsTsSyntax,

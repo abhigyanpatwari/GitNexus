@@ -41,7 +41,11 @@ import {
   isArrayElementIndex,
   isValueIdentifier,
 } from './identifiers.js';
-import { globalArrayMembers, projectAugmentsArray } from './global-declarations.js';
+import {
+  checksIndexedReads,
+  globalArrayMembers,
+  projectAugmentsArray,
+} from './global-declarations.js';
 import { classMemberBindings } from './projection-declarations.js';
 import { declaredClassKey } from './index-values.js';
 import { newExprConstructorName, normalizeDestructureParamType } from './param-destructuring.js';
@@ -339,6 +343,20 @@ export function propertyToken(name: string): string {
   if (name.length <= 64 && /^[$\w]+$/.test(name)) return 'p:' + name;
   return 'h:' + createHash('sha256').update(name, 'utf16le').digest('hex');
 }
+
+// The Object interface in lib.es5.d.ts takes precedence over a string
+// index. Legacy accessors on the host prototype need not be in that type.
+export const objectProperties = new Set(
+  [
+    'constructor',
+    'toString',
+    'toLocaleString',
+    'valueOf',
+    'hasOwnProperty',
+    'isPrototypeOf',
+    'propertyIsEnumerable',
+  ].map(propertyToken),
+);
 
 // A local value or global augmentation can replace the built-in Array.
 // Confirm that binding when scope indexes are available.
@@ -1517,6 +1535,8 @@ export function projectedSlot(
     nullable?: boolean;
     slots?: readonly string[] | string;
     applications?: AliasApplication[];
+    // A call argument may be checked against its original type parameter.
+    parameter?: string;
   },
 ): TypeRef | undefined {
   const index = widenedIndex(operand) ? 'number' : operand;
@@ -1618,6 +1638,7 @@ export function projectedSlot(
   // An exact chain substitutes its formals before checking for a shadow.
   if (
     projection?.applications ||
+    projection?.parameter === result.rawName ||
     !bindsTypeParameter(source.declaredAtScope, result.rawName, indexes)
   )
     return result;
@@ -1658,6 +1679,9 @@ function tuplePosition(
   const index = tupleIndex(member ? 'p:' + member.name : token.replace(/^n:(?:optional:)?/u, ''));
   if (index !== undefined)
     return { index, guarded: member?.optional ?? token.startsWith('n:optional:') };
+  const key = member ? propertyToken(member.name) : token.replace(/^optional:/u, '');
+  if (/^[ph]:/u.test(key))
+    return { key, guarded: member?.optional ?? token.startsWith('optional:') };
 }
 
 /** An alias can forward a caller's argument through another private alias.
@@ -1684,6 +1708,44 @@ function appliedSlot(
   if (!bindsTypeParameter(slot.declaredAtScope, slot.rawName, indexes)) return slot;
 }
 
+// A named slot can override the wildcard, including with an opaque type.
+// Carry the raw spelling in the signature's own scope so later subscripts
+// can select a private type without exposing it at the call site.
+function keyedSlot(
+  source: TypeRef,
+  spelling: string,
+  token: string,
+  indexes: ScopeResolutionIndexes,
+  applications: AliasApplication[],
+  needsGuard: boolean,
+) {
+  const signature = boundIndexSignature(
+    tsAppliedName(spelling) ?? spelling,
+    {
+      scope: source.declaredAtScope,
+      position: source.lookupPosition,
+      indexes,
+    },
+    token,
+  );
+  if (!signature) return;
+  const member = classProperty(signature, token, false);
+  let value: string | undefined;
+  if (typeof member === 'object') value = projectedPropertyValue(member);
+  else if (!needsGuard && signature.key === 'string' && !objectProperties.has(token))
+    value = signature.value;
+  if (!value) return;
+  applications.push({ signature, source, spelling });
+  return atSource(
+    source,
+    {
+      declaredAtScope: signature.scope,
+      lookupPosition: signature.def.declarationRange,
+    },
+    value,
+  );
+}
+
 /** Nested indexes may select a type private to the tuple declaration. A public
  * spelling at the call site cannot identify it. Follow only exact positions. */
 export function declaredTupleOwner(
@@ -1696,15 +1758,27 @@ export function declaredTupleOwner(
   const name = tsAppliedName(spelling) ?? receiver.rawName;
   if (bindsTypeParameter(receiver.declaredAtScope, name, indexes)) return;
   const applications: AliasApplication[] = [];
+  const projection = {
+    indexed: true,
+    applications,
+    checked: checksIndexedReads(site.inScope, indexes),
+  };
   let source = receiver;
   let container = spelling;
   for (const step of steps) {
     const position = tuplePosition(step, site, indexes);
     if (!position) return;
-    const next = projectedSlot(receiver, source, container, position.index, false, indexes, {
-      indexed: true,
-      applications,
-    });
+    const next =
+      position.key === undefined
+        ? projectedSlot(receiver, source, container, position.index, false, indexes, projection)
+        : keyedSlot(
+            source,
+            container,
+            position.key,
+            indexes,
+            applications,
+            !!projection.checked && !position.guarded,
+          );
     if (!next || (next.declaredSpelling?.endsWith('?') && !position.guarded)) return;
     const current = appliedSlot(applications, next, indexes);
     if (!current) return;

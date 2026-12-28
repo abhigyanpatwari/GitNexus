@@ -173,6 +173,7 @@ describe('class_static_block scope isolation (#1646)', () => {
       expect(res.failures).toBe(0);
       expect(res.calls).toEqual(
         [
+          `Class:${file}:Outer.ExprBox@4:20 -> Method:${file}:Outer.ExprBox@4:20.setup#0`,
           `Class:${file}:Outer.ExprNamed@14:22 -> Method:${file}:Outer.ExprNamed@14:22.setup#0`,
           `Class:${file}:default@27:15 -> Method:${file}:default@27:15.setup#0`,
         ].sort(),
@@ -378,6 +379,7 @@ describe('class_static_block scope isolation (#1646)', () => {
           '        this.leak();',
           '      }',
           '    };',
+          '    new Helper().work();',
           '    return [Holder, ExprBox, NamedExpr];',
           '  }',
           '}',
@@ -386,6 +388,8 @@ describe('class_static_block scope isolation (#1646)', () => {
       expect(res.failures).toBe(0);
       expect(res.calls).toEqual(
         [
+          `Class:${file}:Outer.ExprBox@17:20 -> Class:${file}:Helper`,
+          `Class:${file}:Outer.ExprBox@17:20 -> Method:${file}:Helper.work#0`,
           `Class:${file}:Outer.ExprNamed@24:22 -> Class:${file}:Helper`,
           `Class:${file}:Outer.ExprNamed@24:22 -> Method:${file}:Helper.work#0`,
           `Class:${file}:Outer.Holder -> Class:${file}:Helper`,

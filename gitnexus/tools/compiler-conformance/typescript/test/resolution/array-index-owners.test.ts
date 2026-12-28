@@ -555,6 +555,53 @@ export function shadow(t: Table, k: string, undefined: Item) { if (t[k] !== unde
   }
 });
 
+it('checks each subscript before selecting a private element on replay', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-private-index-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fixture = await createFileResultsFixture(
+    root,
+    {
+      'tsconfig.json': JSON.stringify({
+        compilerOptions: { strict: true, noUncheckedIndexedAccess: true, types: [], noEmit: true },
+      }),
+      'types.ts': `class Item { run() {} }
+class Other { run() {} }
+export interface Matrix { [name: string]: Item[]; fixed: [Other] }
+export interface Rows { [name: string]: readonly [Other, Item] }`,
+      'app.ts': `import type { Matrix, Rows } from './types.js';
+class Item { run() {} }
+class Other { run() {} }
+export function checked(t: Matrix) { t['row']?.[0]?.run() }
+export function pair(t: Rows) { t['row']?.[1].run() }
+export function exact(t: Matrix) { t['fixed'][0].run() }
+export function branch(t: Rows) { if (t['row']) t['row'][0].run() }
+export function unguarded(t: Matrix) { t['row'][0].run() }
+export function partial(t: Matrix) { t['row']?.[0].run() }
+export function absent(t: Rows) { t['row'][0].run() }
+export function other(t: Rows) { if (t['else']) t['row'][1].run() }`,
+    },
+    bundledParseWorker,
+  );
+  const calls = arrayCallSites(
+    compilerReport(fixture.repo, [
+      'app.ts:8:39 TS2532',
+      'app.ts:8:39 TS2532',
+      'app.ts:9:37 TS2532',
+      'app.ts:10:34 TS2532',
+      'app.ts:11:48 TS2532',
+    ]),
+  );
+  // The compiler also selects a recovery signature after each TS2532.
+  assert.equal(calls.length, 8);
+  const safe = calls.filter(({ start }) => Number(start.split(':')[0]) < 8);
+  assert.equal(safe.length, 4);
+  for (const pass of ['cold', 'reuse'] as const) {
+    const result = await fixture.run(pass);
+    if (pass === 'reuse') assert.equal(result.parseCacheHitFileCount, 2);
+    comparePublishedCalls(safe, locatedCalls(result.graph), []);
+  }
+});
+
 it('requires guards on open instance and static index signatures on replay', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-open-index-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

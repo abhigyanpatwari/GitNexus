@@ -32,12 +32,13 @@
  * data through the same configuration readers as TypeScript.
  */
 
-import type { ParsedFile } from 'gitnexus-shared';
+import type { ParsedFile, ReferenceSite } from 'gitnexus-shared';
 import { soleBindingDefinition, SupportedLanguages } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
 import {
+  findReceiverTypeBinding,
   lookupNameClaim,
   populateClassOwnedMembers,
 } from '../../scope-resolution/scope/walkers.js';
@@ -53,6 +54,7 @@ import { javascriptParseContext } from './parse-context.js';
 import { jsMergeBindings } from './merge-bindings.js';
 import { jsArrayElementType, jsDocArrayElement } from './jsdoc-arrays.js';
 import {
+  classScope,
   isAwaitedAssignment,
   tsAwaitedResult,
   suppressAwaitedReceiver,
@@ -119,6 +121,7 @@ import { collectJsFamilyScopeContextPaths } from '../js-family-scope-context.js'
 import { scriptProjectWorklist } from '../typescript/module-resolution.js';
 import { selectJsUnionReceiverOwner } from './union-receiver.js';
 import {
+  contractDeclaration,
   documentedMethodRejection,
   guardedReceiverBinding,
   indexTypeProjections,
@@ -197,6 +200,45 @@ const suppressJsQualifiedResult: NonNullable<ScopeResolver['suppressReceiverLook
   thenableResults.set(site, constructed);
   return false;
 };
+
+/** A typedef can own fields but cannot participate in a class hierarchy.
+ * Read each property annotation where it was written, before dispatch. */
+function documentedPropertyOwner(site: ReferenceSite, indexes: ScopeResolutionIndexes) {
+  const chain = decodeReceiverChain(site.receiverChain);
+  const prototype = prototypeOwner(site, indexes, prototypeMethod, chain);
+  if (prototype || !chain || chain.truncated || !chain.steps.some((step) => step.kind === 'field'))
+    return prototype;
+  const base = findReceiverTypeBinding(site.inScope, chain.baseReceiverName, indexes, {
+    position: site.atRange,
+    purpose: 'value',
+  });
+  if (base?.lookupPurpose !== 'type') return;
+  let type = base;
+  let spelling = base.declaredSpelling ?? base.rawName;
+  const declaration = () =>
+    contractDeclaration(spelling, {
+      scope: type.declaredAtScope,
+      position: type.lookupPosition,
+      indexes,
+    });
+  for (const step of chain.steps) {
+    if (step.kind === 'index') {
+      const element = jsDocArrayElement(spelling);
+      if (!element) return;
+      spelling = element;
+      continue;
+    }
+    if (step.kind !== 'field') return;
+    const owner = declaration();
+    const field =
+      owner?.type === 'TypeAlias' && classScope(indexes, owner.nodeId)?.typeBindings.get(step.name);
+    if (!field || field.source !== 'annotation') return;
+    type = field;
+    spelling = field.declaredSpelling ?? field.rawName;
+  }
+  const def = !jsDocArrayElement(spelling) && declaration();
+  if (def) return { def, declaredSpelling: spelling };
+}
 
 const javascriptScopeResolver: ScopeResolver = {
   resolveDependentReferences: blockDynamicCalls,
@@ -328,7 +370,7 @@ const javascriptScopeResolver: ScopeResolver = {
     thenableResults.get(site) ??
     memberCallReceivers.get(site) ??
     narrowedCallResult(site, scopes) ??
-    prototypeOwner(site, scopes, prototypeMethod),
+    documentedPropertyOwner(site, scopes),
   resolveNamespaceCall: resolveTsNamespaceCall,
   resolveUnqualifiedCall: resolveTsFunctionOverload,
   receiverCallSite: tsReceiverCallSite,

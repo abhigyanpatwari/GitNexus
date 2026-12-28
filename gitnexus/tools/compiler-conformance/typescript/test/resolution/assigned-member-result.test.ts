@@ -94,3 +94,28 @@ export function changed() { return mutable().run(); }`,
     );
   });
 }
+
+for (const extension of ['js', 'ts']) {
+  test('keeps an uncalled writer separate from a live import in .' + extension, async () => {
+    const source = 'function current() { return 1; }\nfunction next() { return 2; }\n';
+    const exported = 'export ' + source + 'export function set() { current = next; }\n';
+    const module = 'binding.' + extension;
+    const site = 'use.' + extension;
+    const call = 'Function:' + site + ':read -> Function:' + module + ':';
+    const use =
+      "import { current } from './binding.js';\nexport function read() { return current(); }";
+    await assertCachedCalls({ [module]: exported, [site]: use }, [call + 'current']);
+    await assertCachedCalls({ [module]: exported + 'set();', [site]: use }, [
+      'File:' + module + ' -> Function:' + module + ':set',
+    ]);
+    await assertCachedCalls(
+      {
+        [module]: exported,
+        [site]:
+          "import { current, set as replace } from './binding.js';\nexport function read() { replace(); return current(); }",
+      },
+      [call + 'set'],
+    );
+    await assertCachedCalls({ [module]: exported + 'current = next;', [site]: use }, []);
+  });
+}

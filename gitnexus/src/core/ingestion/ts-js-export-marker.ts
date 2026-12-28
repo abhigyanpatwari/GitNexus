@@ -40,7 +40,7 @@ import { canonicalModuleExportName, decodeIdentifierEscapes } from './utils/ecma
 import { sourceRangeKey, syntheticCapture, type SyntaxNode } from './utils/ast-helpers.js';
 import { unwrapComponentWrappers, unwrapTransparentExpression } from './ts-js-hoc-utils.js';
 
-interface LocalExportSpecifier {
+export interface LocalExportSpecifier {
   readonly publicName: SyntaxNode;
   readonly createsBinding?: true;
   readonly typeOnly: boolean;
@@ -73,6 +73,8 @@ export interface EsmExportEvidence {
    *  wrapper call (`export default memo(<id>)`): exported as a runtime value,
    *  so a type of the same name stays private. */
   readonly wrappedDefaultLocal?: string;
+  /** Outermost first, excluding unrelated calls and comparator arguments. */
+  readonly defaultWrappers?: readonly SyntaxNode[];
   /** The local an aliased default names (`const Wrapped = memo(Card); export
    *  default Wrapped`): exported, as the default's value, but under no name. */
   readonly defaultAlias?: string;
@@ -263,28 +265,79 @@ function writeTargets(root: SyntaxNode): [write: SyntaxNode, target: SyntaxNode 
  * write to a nested binding of the same name (a parameter, a local `let`, a
  * catch parameter, a function's `var`) is not one.
  */
-function isReassigned(root: SyntaxNode, name: string, declaration: SyntaxNode): boolean {
-  return writeTargets(root).some(
-    ([write, target]) =>
-      write.id !== declaration.id &&
-      target !== null &&
-      bindsReceiver(unwrapTransparentExpression(target), name) &&
-      !isExportReceiverShadowed(write, name, true),
+function isReassigned(
+  [write, target]: [SyntaxNode, SyntaxNode | null],
+  name: string,
+  declaration?: SyntaxNode,
+): boolean {
+  return (
+    write.id !== declaration?.id &&
+    target !== null &&
+    bindsReceiver(unwrapTransparentExpression(target), name) &&
+    !isExportReceiverShadowed(write, name, true)
   );
 }
 
+/** Undefined if outside the snapshot interval, null if the write is opaque. */
+function assignedIdentifier(
+  [write, target]: [SyntaxNode, SyntaxNode | null],
+  start: number,
+  end: number,
+): string | null | undefined {
+  if (write.parent?.type !== 'expression_statement' || write.parent.parent?.type !== 'program')
+    return null;
+  if (write.startIndex < start || write.startIndex > end) return;
+  if (write.type !== 'assignment_expression' || target?.type !== 'identifier') return null;
+  const right = write.childForFieldName('right');
+  return (right && exportedIdentifier(right)) ?? null;
+}
+
+/** An expression snapshots the current value. Only sequential top-level
+ * assignments of an unchanged identifier provide a replacement we can name. */
+function snapshotReplacement(
+  writes: ReturnType<typeof writeTargets>,
+  name: string,
+  declaration: SyntaxNode,
+  statement: SyntaxNode,
+): string | null | undefined {
+  // A var declaration is hoisted, its initializer is not. An earlier
+  // assignment is overwritten only if we have reached the initializer.
+  const initial = declaration.childForFieldName('value');
+  const initialized = initial && initial.endIndex <= statement.startIndex;
+  let replacement: string | null | undefined = initial && !initialized ? null : undefined;
+  for (const pair of writes) {
+    if (!isReassigned(pair, name, declaration)) continue;
+    const value = assignedIdentifier(
+      pair,
+      initialized ? initial.endIndex : 0,
+      statement.startIndex,
+    );
+    if (value === null) return null;
+    if (value && value !== name) replacement = value;
+  }
+  const candidate = replacement;
+  if (candidate && writes.some((pair) => isReassigned(pair, candidate))) return null;
+  return replacement;
+}
+
 /** The top-level function / class declaration or variable declarator binding `name`. */
-function topLevelDeclaration(root: SyntaxNode, name: string): SyntaxNode | undefined {
+function topLevelDeclaration(
+  root: SyntaxNode,
+  name: string,
+  allowImport = false,
+): SyntaxNode | undefined {
   for (const stmt of root.namedChildren) {
     const declaration =
       stmt.type === 'export_statement' ? stmt.childForFieldName('declaration') : stmt;
     if (declaration === null) continue;
-    if (CALLABLE_DECLARATIONS.has(declaration.type)) {
-      if (declaresName(declaration, name)) return declaration;
-    } else if (
-      declaration.type === 'lexical_declaration' ||
-      declaration.type === 'variable_declaration'
-    ) {
+    if (
+      (allowImport &&
+        declaration.type === 'import_statement' &&
+        statementDeclares(declaration, name, false)) ||
+      (CALLABLE_DECLARATIONS.has(declaration.type) && declaresName(declaration, name))
+    )
+      return declaration;
+    if (declaration.type === 'lexical_declaration' || declaration.type === 'variable_declaration') {
       const declarator = declaration.namedChildren.find((child) => {
         const binding = child.childForFieldName('name');
         return binding?.type === 'identifier' && decodeIdentifierEscapes(binding.text) === name;
@@ -293,6 +346,19 @@ function topLevelDeclaration(root: SyntaxNode, name: string): SyntaxNode | undef
     }
   }
   return undefined;
+}
+
+/** An opaque initializer still names a variable. A displaced arrow cannot
+ * stand for an unknown value just because it shared its name. */
+function displacedComponent(declaration: SyntaxNode, replacement: string | null) {
+  const initial = declaration.childForFieldName('value');
+  if (
+    replacement === null &&
+    initial &&
+    !CALLABLE_VALUES.has(unwrapTransparentExpression(initial).type)
+  )
+    return;
+  return { name: replacement ?? undefined };
 }
 
 /**
@@ -306,21 +372,33 @@ function topLevelDeclaration(root: SyntaxNode, name: string): SyntaxNode | undef
 function resolveLocalComponent(
   root: SyntaxNode,
   name: string,
+  wrappers: SyntaxNode[],
+  snapshot?: SyntaxNode,
   seen: Set<string> = new Set(),
-): string | undefined {
+  writes?: ReturnType<typeof writeTargets>,
+): { name: string | undefined } | undefined {
   if (seen.has(name)) return undefined;
   seen.add(name);
-  const declaration = topLevelDeclaration(root, name);
-  // A reassigned binding has no single component: its value at the export is
-  // not its initializer. Refuse it rather than guess (`let C = memo(A); C = memo(B)`).
-  if (declaration === undefined || isReassigned(root, name, declaration)) return undefined;
-  if (declaration.type !== 'variable_declarator') return name;
+  const declaration = topLevelDeclaration(root, name, snapshot?.type === 'variable_declarator');
+  if (declaration === undefined) return;
+  writes ??= writeTargets(root);
+  if (!snapshot && writes.some((pair) => isReassigned(pair, name, declaration))) return;
+  const replacement = snapshot && snapshotReplacement(writes, name, declaration, snapshot);
+  if (replacement !== undefined) return displacedComponent(declaration, replacement);
+  if (declaration.type !== 'variable_declarator') return { name };
   const value = declaration.childForFieldName('value');
-  const target = value === null ? undefined : unwrapComponentWrappers(value);
-  if (CALLABLE_VALUES.has(target?.type ?? '')) return name;
-  return target?.type === 'identifier'
-    ? resolveLocalComponent(root, decodeIdentifierEscapes(target.text), seen)
-    : undefined;
+  if (!value) return;
+  const target = unwrapComponentWrappers(value, wrappers);
+  if (CALLABLE_VALUES.has(target?.type ?? '')) return { name };
+  if (target?.type !== 'identifier') return;
+  return resolveLocalComponent(
+    root,
+    decodeIdentifierEscapes(target.text),
+    wrappers,
+    snapshot && !wrappers.length ? declaration : undefined,
+    seen,
+    writes,
+  );
 }
 
 /**
@@ -330,19 +408,24 @@ function resolveLocalComponent(
  * through nested component wrappers and local aliases. An inline first
  * argument is not a name: the synthesized HOC default owns it.
  */
-function wrappedDefaultLocal(call: SyntaxNode, root: SyntaxNode): string | undefined {
-  const wrapped = unwrapComponentWrappers(call);
-  return wrapped?.type === 'identifier'
-    ? resolveLocalComponent(root, decodeIdentifierEscapes(wrapped.text))
-    : undefined;
+function wrappedDefaultLocal(call: SyntaxNode, root: SyntaxNode): PublishedDefault | undefined {
+  const wrappers: SyntaxNode[] = [];
+  const wrapped = unwrapComponentWrappers(call, wrappers);
+  if (!wrappers.length) return;
+  const local =
+    wrapped?.type === 'identifier'
+      ? resolveLocalComponent(root, decodeIdentifierEscapes(wrapped.text), wrappers)?.name
+      : undefined;
+  return { local, wrapped: local !== undefined, wrappers };
 }
 
 /** A local published as the default. `wrapped`: only its runtime value is. */
 interface PublishedDefault {
-  readonly local: string;
+  readonly local: string | undefined;
   readonly wrapped: boolean;
   /** The spelled local when it is an alias of `local`. */
   readonly alias?: string;
+  readonly wrappers?: SyntaxNode[];
 }
 
 /**
@@ -350,11 +433,13 @@ interface PublishedDefault {
  * default }`) publishes the local component it is an alias of
  * (`const Wrapped = memo(Card)` → `Card`), or else `name` itself.
  */
-function namedDefault(root: SyntaxNode, name: string): PublishedDefault {
-  const component = resolveLocalComponent(root, name);
-  return component === undefined || component === name
-    ? { local: name, wrapped: false }
-    : { local: component, wrapped: true, alias: name };
+function namedDefault(root: SyntaxNode, name: string, snapshot?: SyntaxNode): PublishedDefault {
+  const wrappers: SyntaxNode[] = [];
+  const component = resolveLocalComponent(root, name, wrappers, snapshot);
+  const calls = wrappers.length ? wrappers : undefined;
+  return component === undefined || component.name === name
+    ? { local: name, wrapped: false, wrappers: calls }
+    : { local: component.name, wrapped: true, alias: name, wrappers: calls };
 }
 
 /** `f` in `export default f`, `(f)`, `f as T` and TS `export = f`. */
@@ -372,12 +457,9 @@ function defaultExportLocal(stmt: SyntaxNode, root: SyntaxNode): PublishedDefaul
   const value = stmt.childForFieldName('value');
   if (value === null || !isDefaultExportStatement(stmt)) return undefined;
   const target = unwrapTransparentExpression(value);
-  if (target.type === 'call_expression') {
-    const local = wrappedDefaultLocal(target, root);
-    return local === undefined ? undefined : { local, wrapped: true };
-  }
+  if (target.type === 'call_expression') return wrappedDefaultLocal(target, root);
   const name = exportedIdentifier(target);
-  return name === undefined ? undefined : namedDefault(root, name);
+  return name === undefined ? undefined : namedDefault(root, name, stmt);
 }
 
 /** Static dot and bracket spellings of the same CommonJS export object. */
@@ -521,8 +603,8 @@ export function* localExportSpecifiers(statement: SyntaxNode, clause: SyntaxNode
 }
 
 /**
- * Scan a file's top level once. `undefined` means the file's export surface
- * cannot be read at all (ambient `.d.ts`), so no marker should be emitted.
+ * Ambient declarations do not imply private names. Explicit re-exports of
+ * imported bindings in a declaration file still describe module forwarding.
  */
 export function collectEsmExportEvidence(
   root: SyntaxNode,
@@ -530,7 +612,11 @@ export function collectEsmExportEvidence(
   sourceText?: string,
   format?: 'commonjs' | 'esm',
 ): EsmExportEvidence | undefined {
-  if (filePath.endsWith('.d.ts')) return undefined;
+  if (
+    filePath.endsWith('.d.ts') &&
+    !(sourceText?.includes('import') && sourceText.includes('export'))
+  )
+    return undefined;
   const namedLocals = new Set<string>();
   let localSpecifiers: Map<string, LocalExportSpecifier[]> | undefined;
   const addSpecifier = (name: string, specifier: LocalExportSpecifier) => {
@@ -542,6 +628,23 @@ export function collectEsmExportEvidence(
   let defaultToken: SyntaxNode | undefined;
   // Every local named as the default; two different ones (invalid input) name none.
   const defaults: PublishedDefault[] = [];
+  const collectClause = (stmt: SyntaxNode, clause: SyntaxNode) => {
+    for (const { name, publicName, typeOnly } of localExportSpecifiers(stmt, clause)) {
+      namedLocals.add(name);
+      if (!typeOnly && canonicalModuleExportName(publicName.text) === 'default') {
+        const published = namedDefault(root, name);
+        defaults.push(published);
+        // A copied value has its own binding. All names of that copy
+        // must agree with its default, including in a star diamond.
+        if (published.alias) {
+          defaultToken = publicName;
+          addSpecifier(name, { publicName, typeOnly, createsBinding: true });
+          continue;
+        }
+      }
+      addSpecifier(name, { publicName, typeOnly });
+    }
+  };
   // Any CommonJS export surface anywhere in the file — a direct `module.exports
   // = …`, an alias (`const m = module.exports; m.x = …`), an `exports.x` — means
   // "not under `export`" says nothing.
@@ -554,12 +657,7 @@ export function collectEsmExportEvidence(
       if (stmt.childForFieldName('source') !== null) continue;
       for (const child of stmt.namedChildren) {
         if (child.type === 'export_clause') {
-          for (const { name, publicName, typeOnly } of localExportSpecifiers(stmt, child)) {
-            namedLocals.add(name);
-            addSpecifier(name, { publicName, typeOnly });
-            if (!typeOnly && canonicalModuleExportName(publicName.text) === 'default')
-              defaults.push(namedDefault(root, name));
-          }
+          collectClause(stmt, child);
         } else {
           // `export default f;` and TS `export = f;`. Only the former names a
           // default: `export =` binds `import X from` only under esModuleInterop.
@@ -585,15 +683,17 @@ export function collectEsmExportEvidence(
   if (defaultLocal !== undefined && defaultToken) {
     addSpecifier(defaultLocal, { publicName: defaultToken, typeOnly: false, createsBinding: true });
   }
-  const wrapped = defaults.find(
-    (published) => published.wrapped && published.local === defaultLocal,
-  );
+  const selected = defaults.find((published) => published.local === defaultLocal);
   return {
     namedLocals,
     localSpecifiers,
     commonJs,
     defaultLocal,
-    ...(wrapped && { wrappedDefaultLocal: wrapped.local, defaultAlias: wrapped.alias }),
+    defaultWrappers: selected?.wrappers,
+    ...(selected?.wrapped && {
+      wrappedDefaultLocal: selected.local,
+      defaultAlias: selected.alias,
+    }),
     ...(commonJs &&
       format !== 'commonjs' && {
         conditionalEsmExports: {
@@ -766,6 +866,16 @@ export function recordEsmDefault(evidence: EsmExportEvidence | undefined, name?:
   }
 }
 
+/** A position-qualified class ID cannot supply the public spelling of its binding. */
+function classPublication(
+  grouped: Record<string, Capture>,
+  nameNode?: SyntaxNode,
+): ReturnType<typeof namedEsmPublications> {
+  if (grouped['@class.expression']) return { namedExports: [] };
+  if (grouped['@declaration.class'] && nameNode?.parent?.type === 'variable_declarator')
+    return { namedExports: [nameNode.text] };
+}
+
 /** Attach the same module export evidence to both grammar providers' declarations. */
 export function addEsmExportMarkerCaptures(
   grouped: Record<string, Capture>,
@@ -774,6 +884,7 @@ export function addEsmExportMarkerCaptures(
 ): void {
   if (!evidence) return;
   const name = grouped['@declaration.name'];
+  const binding = classPublication(grouped, nameNode);
   const esm = evidence.conditionalEsmExports;
   if (esm?.hasModuleSyntax && name) {
     if (grouped['@declaration.is-default-export']?.text === 'true') {
@@ -782,7 +893,7 @@ export function addEsmExportMarkerCaptures(
       const isDefault = isEsmDefaultExport(nameNode, evidence);
       esm.declarations[sourceRangeKey(name.range)] = {
         ...(isDefault && { isDefaultExport: true }),
-        ...namedEsmPublications(nameNode, evidence, isDefault),
+        ...(namedEsmPublications(nameNode, evidence, isDefault) ?? binding),
       };
     }
   }
@@ -802,7 +913,7 @@ export function addEsmExportMarkerCaptures(
       nameNode,
       'true',
     );
-  const names = namedEsmPublications(nameNode, evidence, isDefault);
+  const names = namedEsmPublications(nameNode, evidence, isDefault) ?? binding;
   if (names === undefined) return;
   grouped['@declaration.named-exports'] = syntheticCapture(
     '@declaration.named-exports',

@@ -186,20 +186,40 @@ export function anonymousDefaultKeyword(node: SyntaxNode): SyntaxNode | undefine
   return defaultKeyword(outerParenthesizedExpression(node).parent);
 }
 
-/** A named class expression or anonymous default export has its own graph owner. */
+/** Mutable and explicitly typed variables do not identify this exact class. */
+function classInitializerName(declarator: SyntaxNode | null): SyntaxNode | undefined {
+  if (declarator?.type !== 'variable_declarator') return defaultKeyword(declarator);
+  if (declarator.parent?.firstChild?.type !== 'const' || declarator.childForFieldName('type'))
+    return;
+  const name = declarator.childForFieldName('name');
+  if (name?.type === 'identifier') return name;
+}
+
+export function classExpressionBinding(node: SyntaxNode): SyntaxNode | undefined {
+  const name = classExpressionName(node);
+  return name?.type === 'identifier' ? name : undefined;
+}
+
+/** Preserve the private name of a named class expression. */
 export function classNameAnchor(node: SyntaxNode): SyntaxNode | undefined {
-  return node.childForFieldName('name') ?? anonymousDefaultClassKeyword(node);
+  return node.childForFieldName('name') ?? classExpressionName(node);
 }
 
 export function anonymousDefaultClassKeyword(node: SyntaxNode): SyntaxNode | undefined {
   if (node.type !== 'class' || node.childForFieldName('name')) return;
+  const name = classExpressionName(node);
+  return name?.type === 'default' ? name : undefined;
+}
+
+function classExpressionName(node: SyntaxNode): SyntaxNode | undefined {
+  if (node.type !== 'class') return;
   const parent = node.parent;
-  if (parent?.type !== 'parenthesized_expression') return defaultKeyword(parent);
+  if (parent?.type !== 'parenthesized_expression') return classInitializerName(parent);
   // Extraction asks for the enclosing class of each member. Follow deep grouping once per class.
   const tree = node.tree;
   let keywords = tree && groupedClassKeywords.get(tree);
   if (keywords?.has(node.id)) return keywords.get(node.id);
-  const keyword = defaultKeyword(outerParenthesizedExpression(parent).parent);
+  const keyword = classInitializerName(outerParenthesizedExpression(parent).parent);
   if (tree) {
     if (!keywords) {
       keywords = new Map();
@@ -211,7 +231,8 @@ export function anonymousDefaultClassKeyword(node: SyntaxNode): SyntaxNode | und
 }
 
 function anonymousDefaultClassName(node: SyntaxNode): string | undefined {
-  return anonymousDefaultClassKeyword(node)?.text;
+  if (node.type === 'class' && !node.childForFieldName('name'))
+    return classExpressionName(node)?.text;
 }
 
 export const typescriptClassConfig: ClassExtractionConfig = {

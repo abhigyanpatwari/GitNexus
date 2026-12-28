@@ -76,6 +76,68 @@ ${bodies.join('\n')}`,
   );
 });
 
+test('follows published immutable callable copies without confusing equal source ranges', async () => {
+  const owners = {
+    local: 'isRed',
+    direct: 'isBlue',
+    copied: 'isBlue',
+    named: 'isBlue',
+    namespace: 'isBlue',
+    saved: 'isBlue',
+    twice: 'isBlue',
+    again: 'isBlue',
+    lambda: 'more',
+  };
+  await assertCachedCalls(
+    {
+      'owners.ts': `export class Red { readonly tag='r'; save() {} }
+export class Blue { readonly tag='b'; save() {} }
+export function isBlue(x: Red | Blue): x is Blue { return x.tag === 'b'; }
+export const selected = isBlue;
+export function isRed(x: Red | Blue): x is Red { return x.tag === 'r'; }
+export const second = selected;
+const internal = selected;
+export { internal as renamed };
+export const more = (x: Red | Blue): x is Blue => x.tag === 'b';
+export const arrow = more;`,
+      'barrel.ts': "export { selected as visible, second, renamed, arrow } from './owners.js';",
+      'app.ts': `import { Red, Blue, isRed, selected } from './owners.js';
+import { visible, second, renamed, arrow } from './barrel.js';
+import * as ns from './barrel.js';
+export const unrelated = isRed;
+const copy = selected;
+const alias = ns.visible;
+export function local(x: Red | Blue) { if (unrelated(x)) x.save(); }
+export function direct(x: Red | Blue) { if (selected(x)) x.save(); }
+export function copied(x: Red | Blue) { if (copy(x)) x.save(); }
+export function named(x: Red | Blue) { if (visible(x)) x.save(); }
+export function namespace(x: Red | Blue) { if (ns.visible(x)) x.save(); }
+export function saved(x: Red | Blue) { if (alias(x)) x.save(); }
+export function twice(x: Red | Blue) { if (second(x)) x.save(); }
+export function again(x: Red | Blue) { if (renamed(x)) x.save(); }
+export function lambda(x: Red | Blue) { if (arrow(x)) x.save(); }
+export function shadow(x: Red | Blue, selected: (y: Red | Blue) => boolean) { if (selected(x)) x.save(); }`,
+    },
+    [
+      ...Object.entries(owners).flatMap(([name, target]) => [
+        `Function:app.ts:${name} -> Function:owners.ts:${target}`,
+        `Function:app.ts:${name} -> Method:owners.ts:${target === 'isRed' ? 'Red' : 'Blue'}.save#0`,
+      ]),
+      'Function:app.ts:shadow -> Method:owners.ts:Red.save#0',
+    ],
+    ({ graph, repoPath, usedWorkerPool }) => {
+      if (!usedWorkerPool) return;
+      const { CALLS, publishedCalls } = compilerReport(repoPath);
+      const calls = CALLS.sites.map((site, i) => ({ ...site, caller: publishedCalls[i].caller }));
+      comparePublishedCalls(
+        calls,
+        locatedCalls(graph, new Set(['isBlue', 'isRed', 'more', 'save'])),
+        [],
+      );
+    },
+  );
+});
+
 test('receiver guards survive file-result replay and do not leak to unguarded uses', async () => {
   await assertCachedCalls(
     {

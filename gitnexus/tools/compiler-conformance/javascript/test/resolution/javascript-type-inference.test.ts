@@ -14,6 +14,263 @@ import {
 import { compareCodeUnits } from '../../../compare.mjs';
 import { javascriptReport } from '../../compiler-report.mjs';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
+import { locatedCalls } from '../../../native/graph.mjs';
+import { comparePublishedCalls } from '../../../typescript/check.mjs';
+
+it('preserves local JSDoc alias and property identities across scopes and array reads', async () => {
+  const files = {
+    'people.js': `export class User { save() { return true; } }`,
+    'roles.ts': `export class Admin { grant() { return true; } }`,
+    'decoy.js': `export class User { save() { return false; } }
+export class Admin { grant() { return false; } }
+export class Item { save() { return false; } }`,
+    'app.js': `import { User } from './people.js';
+import { Admin } from './roles.js';
+/** @typedef {User} Item */
+/** @typedef {Item} Saved */
+/** @typedef {Item[]} Items */
+/**
+ * @typedef {Object} Context
+ * @property {Admin} admin
+ * @prop {Item} entry
+ * @property {Item[]} items
+ */
+/** @param {Item} item */
+export function alias(item) { return item.save(); }
+/** @param {Context} ctx */
+export function member(ctx) { return ctx.admin.grant(); }
+/** @param {Context} ctx */
+export function copied(ctx) { return ctx.entry.save(); }
+/** @param {Context} ctx */
+export function entries(ctx) { return ctx.items[0].save(); }
+/** @param {Context[]} list */
+export function selected(list) { return list[0].admin.grant(); }
+/** @param {Item[]} items */
+export function indexed(items) { return items[0].save(); }
+/** @param {Items} items */
+export function many(items) { return items[0].save(); }
+/** @param {ReadonlyArray<Item>} items */
+export function readonly(items) { return items[0].save(); }
+/** @param {Saved} item */
+export function shadow(item) {
+  class User { save() { return false; } }
+  return item.save();
+}
+/** @param {Context} ctx */
+export function local(ctx) {
+  class Admin { grant() { return false; } }
+  return ctx.admin.grant();
+}
+/** @type {Item} */
+const current = new User();
+/** @returns {Saved} */
+function get() { return current; }
+export function typed() { return current.save(); }
+export function wrapped() { return get().save(); }
+export function scope() {
+  const Item = 0;
+  /** @param {Item[]} items */
+  function inner(items) { return items[0].save(); }
+}
+/** @param {Item} item */
+export function body(item) {
+  class Item { save() { return false; } }
+  return item.save();
+}
+/** @param {User} user */
+export function named(user) {
+  class User { save() { return false; } }
+  return user.save();
+}
+/** @param {Item[][]} items */
+export function matrix(items) { return items[0][0].save(); }
+/** @param {Array<Item[]>} items */
+export function generic(items) { return items[0][0].save(); }`,
+  };
+  const save = [
+    'alias',
+    'copied',
+    'entries',
+    'indexed',
+    'many',
+    'readonly',
+    'shadow',
+    'typed',
+    'wrapped',
+    'scope.inner@46:2',
+    'body',
+    'named',
+    'matrix',
+    'generic',
+  ];
+  const grant = ['member', 'selected', 'local'];
+  await assertCachedCalls(
+    files,
+    [
+      ...save.map((name) => `Function:app.js:${name} -> Method:people.js:User.save#0`),
+      ...grant.map((name) => `Function:app.js:${name} -> Method:roles.ts:Admin.grant#0`),
+      'File:app.js -> Class:people.js:User',
+      'Function:app.js:wrapped -> Function:app.js:get',
+    ],
+    ({ repoPath, graph, usedWorkerPool }) => {
+      const uses = Array.from(graph.iterRelationshipsByType('USES'), (edge) => edge.id);
+      assert.deepEqual(
+        uses.filter((id) => id.startsWith('rel:USES:TypeAlias:app.js:')).sort(compareCodeUnits),
+        [
+          'rel:USES:TypeAlias:app.js:Context->Class:roles.ts:Admin:8:14:8:19',
+          'rel:USES:TypeAlias:app.js:Context->TypeAlias:app.js:Item:10:14:10:18',
+          'rel:USES:TypeAlias:app.js:Context->TypeAlias:app.js:Item:9:10:9:14',
+          'rel:USES:TypeAlias:app.js:Item->Class:people.js:User:3:14:3:18',
+          'rel:USES:TypeAlias:app.js:Items->TypeAlias:app.js:Item:5:14:5:18',
+          'rel:USES:TypeAlias:app.js:Saved->TypeAlias:app.js:Item:4:14:4:18',
+        ],
+      );
+      assert.ok(
+        uses.includes('rel:USES:Function:app.js:indexed->TypeAlias:app.js:Item:22:12:22:16'),
+      );
+      assert.ok(
+        uses.includes('rel:USES:Function:app.js:readonly->TypeAlias:app.js:Item:26:26:26:30'),
+      );
+      assert.ok(
+        uses.includes('rel:USES:Function:app.js:generic->TypeAlias:app.js:Item:61:18:61:22'),
+      );
+      const fields = Array.from(graph.iterRelationshipsByType('HAS_PROPERTY'), (edge) => edge.id);
+      assert.deepEqual(
+        fields.sort(compareCodeUnits),
+        ['admin', 'entry', 'items'].map(
+          (name) => 'HAS_PROPERTY:TypeAlias:app.js:Context->Property:app.js:Context.' + name,
+        ),
+      );
+      if (!usedWorkerPool) return;
+      const names = new Set(['save', 'grant']);
+      const reference = javascriptReport({ root: repoPath, files: Object.keys(files), names });
+      assert.deepEqual(reference.diagnostics, []);
+      assert.equal(reference.publishedCalls.length, 17);
+      comparePublishedCalls(reference.publishedCalls, locatedCalls(graph, names), []);
+    },
+  );
+});
+
+it('does not use unrelated exports for unresolved JSDoc aliases or properties', async () => {
+  const files = {
+    'app.js': `/** @typedef {Other} Item */
+/** @param {Item} x */
+export function read(x){return x.save();}
+/** @param {Item[]} xs */
+export function list(xs){return xs[0].save();}
+/**
+ * @typedef {Object} Ctx
+ * @property {Other} admin
+ * @property {Valid[]} users
+ */
+/** @param {Ctx} ctx */
+export function access(ctx) { return ctx.admin.grant(); }
+class User { save() {} }
+/** @typedef {User} Valid */
+/** @param {Ctx} ctx */
+export function missingIndex(ctx) { return ctx.users.save(); }
+/** @param {Ctx} ctx */
+export function unknownName(ctx) { return ctx.users[0].grant(); }`,
+    'decoy.js': `export class Other { save(){return false;} grant(){return false;} }
+export class Item { save(){return false;} }
+export class Ctx { admin = new Other(); }`,
+  };
+  await assertCachedCalls(
+    files,
+    ['Class:decoy.js:Ctx -> Class:decoy.js:Other'],
+    ({ repoPath, graph, usedWorkerPool }) => {
+      for (const edge of graph.iterRelationshipsByType('USES'))
+        assert.ok(!edge.targetId.includes(':decoy.js:'));
+      if (!usedWorkerPool) return;
+      const reference = javascriptReport({
+        root: repoPath,
+        files: Object.keys(files),
+        names: new Set(),
+      });
+      assert.deepEqual(reference.diagnostics, [
+        'app.js:1:14 TS2304',
+        'app.js:8:14 TS2304',
+        'app.js:16:53 TS2339',
+        'app.js:18:55 TS2339',
+      ]);
+    },
+  );
+});
+
+it('checks inferred generator elements against checkJs and replays the same calls', async () => {
+  await assertCachedCalls(
+    {
+      'app.js': `class User { save() {} }
+class Decoy { save() {} }
+function* users() { yield new User(); }
+async function* stream() { yield new User(); }
+export function sync() { for (const item of users()) item.save(); }
+export async function asyncItems() { for await (const item of stream()) item.save(); }
+/** @returns {Generator<Decoy>} */
+function* reported() { yield new User(); }
+export function declared() { for (const item of reported()) item.save(); }`,
+    },
+    [
+      'Function:app.js:users -> Class:app.js:User',
+      'Function:app.js:stream -> Class:app.js:User',
+      'Function:app.js:sync -> Function:app.js:users',
+      'Function:app.js:asyncItems -> Function:app.js:stream',
+      'Function:app.js:sync -> Method:app.js:User.save#0',
+      'Function:app.js:asyncItems -> Method:app.js:User.save#0',
+      'Function:app.js:reported -> Class:app.js:User',
+      'Function:app.js:declared -> Function:app.js:reported',
+      'Function:app.js:declared -> Method:app.js:Decoy.save#0',
+    ],
+    ({ repoPath, graph, usedWorkerPool }) => {
+      if (!usedWorkerPool) return;
+      const names = new Set(['save']);
+      const report = javascriptReport({ root: repoPath, files: ['app.js'], names });
+      assert.deepEqual(report.diagnostics, []);
+      assert.equal(report.publishedCalls.length, 3);
+      comparePublishedCalls(report.publishedCalls, locatedCalls(graph, names), []);
+    },
+  );
+});
+
+it('keeps inferred generator items off iterator objects and terminal returns', async () => {
+  await assertCachedCalls(
+    {
+      'app.js': `class User { save() {} }
+function* users() { yield new User(); }
+export function direct() { users().save(); }
+function* empty() { return new User(); }
+export function done() { for (const item of empty()) item.save(); }
+export function read() { for (const item of users()) item.save(); }`,
+    },
+    [
+      'Function:app.js:users -> Class:app.js:User',
+      'Function:app.js:empty -> Class:app.js:User',
+      'Function:app.js:direct -> Function:app.js:users',
+      'Function:app.js:done -> Function:app.js:empty',
+      'Function:app.js:read -> Function:app.js:users',
+      'Function:app.js:read -> Method:app.js:User.save#0',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (!usedWorkerPool) return;
+      const report = javascriptReport({
+        root: repoPath,
+        files: ['app.js'],
+        names: new Set(['save']),
+      });
+      assert.deepEqual(report.diagnostics, ['app.js:3:35 TS2339', 'app.js:5:58 TS2339']);
+      assert.deepEqual(
+        report.sites
+          .map(({ start, status }) => [start, status])
+          .sort(([a], [b]) => compareCodeUnits(a, b)),
+        [
+          ['3:27', 'rejected'],
+          ['5:53', 'rejected'],
+          ['6:53', 'resolved'],
+        ],
+      );
+    },
+  );
+});
 
 it('keeps JSDoc template shadows across intervening comments', async () => {
   await assertCachedCalls(

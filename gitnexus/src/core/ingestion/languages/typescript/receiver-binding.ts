@@ -51,16 +51,19 @@ import {
   soleBindingDefinition,
   type Capture,
   type CaptureMatch,
+  type NameClaimResult,
   type ReferenceSite,
   type SymbolDefinition,
 } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { findClassBindingInScope, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
+import { publishedImportMember } from '../../scope-resolution/scope/published-namespace-member.js';
 import {
   decodeReceiverChain,
   type DecodedReceiverChain,
 } from '../../utils/receiver-chain-codec.js';
 import { CALL_TARGET_TYPES } from '../../model/symbol-table.js';
+import { classExpressionBinding } from '../../class-extractors/configs/typescript-javascript.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { nodeToCapture, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import {
@@ -117,10 +120,7 @@ export function synthesizeTsReceiverBinding(
   const literalName = objectLiteralOwnerName(fnNode);
   if (literalName !== null) {
     const anchor = fnNode.childForFieldName('body') ?? fnNode;
-    return {
-      ...buildThisBinding(anchor, literalName),
-      '@type-binding.value-owner': syntheticCapture('@type-binding.value-owner', anchor, ''),
-    };
+    return buildThisBinding(anchor, literalName, true);
   }
 
   return classReceiverBinding(fnNode);
@@ -158,8 +158,11 @@ function classReceiverBinding(fnNode: SyntaxNode): CaptureMatch | null {
   // it to the function scope created by the `@scope.function`
   // anchor at the same range.
   const anchorNode = fnNode.childForFieldName('body') ?? fnNode;
-
-  return buildThisBinding(anchorNode, typeName);
+  const boundValue = enclosingType.type === 'class' && !enclosingType.childForFieldName('name');
+  // An anonymous class has no declared type name. Use its immutable
+  // initializer only for an actual receiver, including a nested arrow.
+  if (boundValue && !anchorNode.descendantsOfType('this').length) return null;
+  return buildThisBinding(anchorNode, typeName, boundValue);
 }
 
 /**
@@ -261,10 +264,7 @@ function buildDeclaredThisBinding(
   const name = declared ?? 'unknown';
   const anchor = fn.childForFieldName('parameters') ?? fn;
   return {
-    ...buildThisBinding(anchor, name),
-    ...(name.startsWith('typeof ') && {
-      '@type-binding.value-owner': syntheticCapture('@type-binding.value-owner', anchor, ''),
-    }),
+    ...buildThisBinding(anchor, name, name.startsWith('typeof ')),
     '@type.declared-this': syntheticCapture('@type.declared-this', fn, polymorphic ? 'this' : name),
   };
 }
@@ -288,7 +288,7 @@ function thisParameter(fn: SyntaxNode): string | null | undefined {
 
 const prototypeWrites = new WeakMap<
   ScopeResolutionIndexes['scopeTree'],
-  Map<string, Set<string>>
+  Map<string, Set<string | null>>
 >();
 
 /** Class.prototype selects the instance side. An object with a field named
@@ -320,12 +320,55 @@ function prototypeClass(
   if (owner?.type === 'Class') return owner;
 }
 
-export function recordPrototypeWrite(site: ReferenceSite, indexes: ScopeResolutionIndexes) {
-  const owner = prototypeClass(site, indexes, decodeReceiverChain(site.receiverChain));
+type PrototypeOrigin = (claim: NameClaimResult) => NameClaimResult | undefined;
+
+/** The installation itself is local. A different file can replace a
+ * particular method or the entire prototype, even through an import alias. */
+function externalInstallation(
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  origin: PrototypeOrigin,
+  chain?: DecodedReceiverChain,
+) {
+  if (chain?.truncated) return;
+  const last = chain?.steps.at(-1);
+  const member = last?.kind === 'field' && last.name === 'prototype';
+  if (!member && site.name !== 'prototype') return;
+  const base = chain?.baseReceiverName ?? site.explicitReceiver?.name;
+  const depth = (chain?.steps.length ?? 0) - (member ? 1 : 0);
+  if (!base || depth > 1) return;
+  const claim = origin(
+    lookupNameClaim(site.inScope, base, indexes, {
+      purpose: 'value',
+      position: site.atRange,
+    }),
+  );
+  if (!claim) return;
+  const field = depth === 1 && chain?.steps[0];
+  const def = field
+    ? field.kind === 'field' && publishedImportMember(claim, field.name, indexes, 'value')
+    : soleBindingDefinition(claim.bindings);
+  if (
+    def &&
+    def.type === 'Function' &&
+    def.filePath !== indexes.scopeTree.getScope(site.inScope)?.filePath
+  )
+    return { def, key: member ? site.name : null };
+}
+
+export function recordPrototypeWrite(
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  origin: PrototypeOrigin,
+) {
+  const chain = decodeReceiverChain(site.receiverChain);
+  const external = externalInstallation(site, indexes, origin, chain);
+  const owner =
+    external?.def ?? (site.kind === 'write' ? prototypeClass(site, indexes, chain) : undefined);
   if (!owner) return;
-  const writes = prototypeWrites.get(indexes.scopeTree) ?? new Map<string, Set<string>>();
-  const members = writes.get(owner.nodeId) ?? new Set<string>();
-  members.add(site.name);
+  const writes = prototypeWrites.get(indexes.scopeTree) ?? new Map<string, Set<string | null>>();
+  const members = writes.get(owner.nodeId) ?? new Set<string | null>();
+  members.add(external ? external.key : site.name);
   writes.set(owner.nodeId, members);
   prototypeWrites.set(indexes.scopeTree, writes);
 }
@@ -403,23 +446,23 @@ function findEnclosingType(node: SyntaxNode): SyntaxNode | null {
   return null;
 }
 
-/** Return the declared name of a class / interface / abstract-class.
- *  `class_expression` ( `const X = class { … }` ) may lack a name —
- *  in that case we return `null` and the caller skips synthesis (the
- *  outer variable's name is the usable handle, but wiring it would
- *  require a separate walk; defer to a follow-up). */
+/** Unbound anonymous classes do not borrow an enclosing receiver. */
 function getTypeDeclName(typeNode: SyntaxNode): string | null {
-  const nameField = typeNode.childForFieldName('name');
-  if (nameField === null) return null;
-  return nameField.text;
+  return typeNode.childForFieldName('name')?.text ?? classExpressionBinding(typeNode)?.text ?? null;
 }
 
-function buildThisBinding(anchorNode: SyntaxNode, typeText: string): CaptureMatch {
+function buildThisBinding(
+  anchorNode: SyntaxNode,
+  typeText: string,
+  valueOwner = false,
+): CaptureMatch {
   const m: Record<string, Capture> = {
     '@type-binding.this': nodeToCapture('@type-binding.this', anchorNode),
     '@type-binding.name': syntheticCapture('@type-binding.name', anchorNode, 'this'),
     '@type-binding.type': syntheticCapture('@type-binding.type', anchorNode, typeText),
   };
+  if (valueOwner)
+    m['@type-binding.value-owner'] = syntheticCapture('@type-binding.value-owner', anchorNode, '');
   return m;
 }
 
@@ -431,6 +474,11 @@ export const rejectInstanceFieldInvocation: ScopeResolver['invocationRejection']
   _filePath,
   scopes,
 ) => {
+  const id = site.explicitReceiver?.typeId;
+  if (id && scopes.defs.get(id)?.type === 'Function') {
+    const writes = prototypeWrites.get(scopes.scopeTree)?.get(id);
+    if (writes?.has(null) || writes?.has(site.name)) return 'inapplicable';
+  }
   if (!isCallableFieldDefinition(definition)) return;
   if (site.explicitReceiver?.name === 'super') {
     const owner = lookupNameClaim(site.inScope, 'this', scopes).scope;

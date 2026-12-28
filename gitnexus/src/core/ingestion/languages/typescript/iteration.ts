@@ -24,6 +24,11 @@ export function forAwait(loop: SyntaxNode): boolean {
   return false;
 }
 
+/** The yielded value belongs to iteration, never to the direct call result. */
+export function generatorResultKey(scope: string, asynchronous: boolean) {
+  return (asynchronous ? 'async yield ' : 'yield ') + scope;
+}
+
 export const ITERATOR_ALIAS_PREFIX = '__ITERATOR__:';
 export const ITERABLE_FIELD_PREFIX = '__ITERABLE_FIELD__:';
 export const iterableContainer =

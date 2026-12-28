@@ -58,6 +58,7 @@ import {
   narrowedCallResult,
   assignedUnionOwner,
   appliedClassParameter,
+  primitiveMethodArgument,
   selfResult,
   narrowedReceiverOwner,
   refineGenericResults,
@@ -251,7 +252,7 @@ const typescriptScopeResolver: ScopeResolver = {
     shareAmbientNamespaces(indexes, context?.model);
     populateTsRangeBindings(files, indexes);
     // Both MROs and saved element types must be available to distinguish a factory from its namesake.
-    indexClassReceivers(files, indexes, selfResult, appliedClassParameter);
+    indexClassReceivers(files, indexes, selfResult, appliedClassParameter, primitiveMethodArgument);
   },
   // One hook, both routes. TypeScript exposes collection views as METHOD calls
   // (`.values()`), which the call-expression branch already handles, so the

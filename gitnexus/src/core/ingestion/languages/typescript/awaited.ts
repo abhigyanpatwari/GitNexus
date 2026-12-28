@@ -60,6 +60,10 @@ export interface ReceiverFacts {
   indexedResults?: Record<string, IndexOperand[]>;
   /** Direct nested method invocation to the object literal that declares it. */
   nestedLiterals?: Record<string, ReferenceSite['atRange']>;
+  /** Source identities of a local constructor and the installed method on its prototype. */
+  prototypeCalls?: Record<string, { owner: string; method: string }>;
+  /** A read that exposes the prototype to a write without a named write site. */
+  prototypeEscapes?: Record<string, true>;
   /** Direct immutable value aliases by their source binding, before chain following. */
   valueAliases?: Record<string, string>;
   /** Identifier values selected by the source range of a private object and its data key. */
@@ -99,7 +103,7 @@ const FULFILLMENT =
 // Receiver validation runs before the simple and compound lookup hooks.
 export const thenableResults = new WeakMap<
   ReferenceSite,
-  { def: SymbolDefinition; declaredSpelling: string }
+  { def: SymbolDefinition; declaredSpelling: string; producer?: SymbolDefinition }
 >();
 
 type ReceiverContext = Parameters<NonNullable<ScopeResolver['suppressReceiverLookup']>>[1];
@@ -259,12 +263,13 @@ function checkAwaitedMember(
   singleStep: boolean,
 ) {
   const { site, scopes, index } = context;
+  let method: SymbolDefinition | undefined;
   if (member) {
     const members = awaitedMemberBindings(binding, spelling, member.name, context);
     if (!members) return false;
     if (member.kind === 'field') return members.some(({ def }) => def.type === 'Method');
     if (members.length !== 1 || members[0].def.type !== 'Method') return false;
-    const method = members[0].def;
+    method = members[0].def;
     const type = index.declaredReturnTypeByCallableId.get(method.nodeId);
     if (!type || !method.returnType) return false;
     binding = type;
@@ -276,7 +281,7 @@ function checkAwaitedMember(
   const { value: target } = awaitedDelivery(binding, spelling, scopes);
   if (target === undefined) return false;
   if (!target || !singleStep) return true;
-  thenableResults.set(site, target);
+  thenableResults.set(site, { ...target, producer: method });
   return false;
 }
 

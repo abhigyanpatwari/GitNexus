@@ -1,4 +1,4 @@
-import type { CaptureMatch, NameClaim } from 'gitnexus-shared';
+import { makeScopeId, type Capture, type CaptureMatch, type NameClaim } from 'gitnexus-shared';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 import { MAX_CHAIN_DEPTH } from '../../utils/call-analysis.js';
 import { tsAwaitedType } from '../typescript/awaited.js';
@@ -6,7 +6,8 @@ import { buildImportMatch } from '../typescript/import-decomposer.js';
 import { nonNullableArms } from '../typescript/interpret.js';
 import { stripOuterBalancedParens } from './union-receiver.js';
 import { sourceRangeKey, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
-import { canonicalTypeScriptName } from '../typescript/identifiers.js';
+import { canonicalTypeScriptName, JS_IDENT_PART as IDENTIFIER } from '../typescript/identifiers.js';
+import { localDocType, recordDocTypes, type DocType, type DocTypes } from './jsdoc-typedefs.js';
 
 const ARRAY_APPLICATION = /^(ReadonlyArray|Array)<(.+)>$/u;
 
@@ -78,7 +79,6 @@ function* lexicalArrayNames(text: string, root: SyntaxNode) {
   }
 }
 
-const IDENTIFIER = String.raw`[$_\p{ID_Start}][$\u200C\u200D\p{ID_Continue}]*`;
 // A tag may touch the opening comment or a line's leading star.
 // Punctuation and letters adjacent to an @ are part of the prose.
 const TAG_START = String.raw`(?:^/\*\*|^[ \t]*\*|^|\s)@`;
@@ -192,31 +192,102 @@ function forwardedType(doc: SyntaxNode, alias: string) {
   });
 }
 
-interface DocImportContext {
-  out: CaptureMatch[];
+interface DocImportContext extends DocTypes {
   owner: (block: SyntaxNode) => SyntaxNode | undefined;
 }
 
-type DocAliases = Map<string, CaptureMatch | undefined>;
+type DocAliases = Map<string, DocType | { kind: 'import'; match: CaptureMatch } | undefined>;
 
-function addDocImports(aliases: DocAliases, claims: NameClaim[], out: CaptureMatch[]) {
+function docTypeLookup(scopes: Map<string, DocAliases>, declared: Map<string, Set<string>>) {
+  return function lookup(origin: SyntaxNode, name: string) {
+    const names = new Set([name]);
+    for (let node: SyntaxNode | null = origin; node; node = node.parent) {
+      if (hasTemplateParameter(node, names)) return;
+      const key = sourceRangeKey(syntheticCapture('', node, '').range);
+      if (declared.get(key)?.has(name)) return true;
+      const aliases = scopes.get(key);
+      if (!aliases?.has(name)) continue;
+      const target = aliases.get(name);
+      return target?.kind === 'import' ? true : target;
+    }
+  };
+}
+
+function docProjection(filePath: string, lookup: ReturnType<typeof docTypeLookup>) {
+  return (capture: Capture, origin: SyntaxNode) => {
+    if (/[|?!()]/u.test(capture.text)) return;
+    const path = templateArrayPath(capture.text);
+    // The outer generic container was checked by jsDocArrayTypeCaptures.
+    // Further dimensions must be explicit [] before we can flatten them.
+    if (!path || path.dimensions.some((container, i) => i > 0 && container)) return;
+    let suffix = '[]'.repeat(path.dimensions.length);
+    let alias = lookup(origin, path.parameter);
+    for (
+      let depth = 0;
+      alias && alias !== true && !alias.fields.length && depth < MAX_CHAIN_DEPTH;
+      depth++
+    ) {
+      const { head, range, owner } = alias;
+      const next = lookup(owner, head.ref.text);
+      if (!next) return;
+      suffix += head.type.text.slice(head.ref.text.length);
+      if (next === true || next.fields.length) {
+        const scope = makeScopeId({ filePath, range, kind: 'Class' });
+        return {
+          '@type-binding.type': {
+            ...capture,
+            name: '@type-binding.type',
+            text: head.ref.text + suffix,
+          },
+          '@type.lookup-scope': { ...capture, name: '@type.lookup-scope', text: scope },
+        };
+      }
+      alias = next;
+    }
+  };
+}
+
+function addDocImports(
+  aliases: DocAliases,
+  claims: NameClaim[],
+  out: CaptureMatch[],
+  types: DocType[],
+  lookup: ReturnType<typeof docTypeLookup>,
+) {
   // A value can share a typedef's name. A second type in the same scope
   // makes the imported owner ambiguous, so leave its name shadowed.
   for (const claim of claims) {
     const name = canonicalTypeScriptName(claim.name);
-    if (claim.purpose !== 'value' && aliases.has(name)) aliases.set(name, undefined);
+    if (!claim.isParameter && claim.purpose !== 'value' && aliases.has(name))
+      aliases.set(name, undefined);
   }
   for (const [name, match] of aliases) {
     if (!match) continue;
-    const range = match['@import.statement'].range;
+    const range = match.kind === 'import' ? match.match['@import.statement'].range : match.range;
+    if (
+      match.kind === 'binding' &&
+      !match.fields.length &&
+      !lookup(match.owner, match.head.ref.text)
+    ) {
+      aliases.set(name, undefined);
+      continue;
+    }
     // The typedef still owns the name if its import cannot be resolved.
-    claims.push({ name, range, kind: 'import', purpose: 'type', hoisted: true });
-    out.push(match);
+    claims.push({ name, range, kind: match.kind, purpose: 'type', hoisted: true });
+    if (match.kind === 'binding') types.push(match);
+    else out.push(match.match);
   }
 }
 
-function registerDocImports(scopes: Map<string, DocAliases>, out: CaptureMatch[]) {
+function registerDocImports(
+  scopes: Map<string, DocAliases>,
+  context: DocImportContext,
+  root: SyntaxNode,
+) {
+  const { out } = context;
+  const types: DocType[] = [];
   const declared = new Map<string, Set<string>>();
+  const pending = [];
   for (const [index, capture] of out.entries()) {
     const entry = capture['@scope.name-claims'];
     if (!entry) continue;
@@ -228,34 +299,50 @@ function registerDocImports(scopes: Map<string, DocAliases>, out: CaptureMatch[]
     // locals cannot hide a typedef from the enclosing scope.
     for (const claim of claims) {
       if (claim.purpose === 'value' || claim.isParameter) continue;
-      const types = declared.get(key) ?? new Set<string>();
-      types.add(canonicalTypeScriptName(claim.name));
-      declared.set(key, types);
+      const names = declared.get(key) ?? new Set<string>();
+      names.add(canonicalTypeScriptName(claim.name));
+      declared.set(key, names);
     }
     if (!aliases) continue;
-    addDocImports(aliases, claims, out);
+    pending.push({ index, capture, entry, aliases, claims });
+  }
+  const lookup = docTypeLookup(scopes, declared);
+  for (const { index, capture, entry, aliases, claims } of pending) {
+    addDocImports(aliases, claims, out, types, lookup);
     out[index] = {
       ...capture,
       '@scope.name-claims': { ...entry, text: JSON.stringify(claims) },
     };
   }
+  if (types.length) {
+    context.project = docProjection(context.filePath, lookup);
+    recordDocTypes(root, types, context);
+  }
   return declared;
+}
+
+function docAlias(doc: SyntaxNode, name: string, owner: SyntaxNode) {
+  const match = forwardedType(doc, name);
+  return match ? { kind: 'import' as const, match } : localDocType(doc, name, owner);
 }
 
 function jsDocAliasShadows(nodes: readonly SyntaxNode[], imports?: DocImportContext) {
   const scopes = new Map<string, DocAliases>();
   for (const doc of nodes) {
     if (doc.type !== 'comment' || !doc.text.startsWith('/**') || !doc.parent) continue;
-    for (const name of jsDocArrayNames(doc.text)) {
-      const owner = imports?.owner(doc.parent);
-      const key = sourceRangeKey(syntheticCapture('', owner ?? doc.parent, '').range);
-      const aliases = scopes.get(key) ?? new Map<string, CaptureMatch | undefined>();
-      const alias = owner && !aliases.has(name) ? forwardedType(doc, name) : undefined;
-      aliases.set(name, alias);
-      scopes.set(key, aliases);
+    const names = Array.from(jsDocArrayNames(doc.text));
+    if (!names.length) continue;
+    const owner = imports?.owner(doc.parent);
+    const key = sourceRangeKey(syntheticCapture('', owner ?? doc.parent, '').range);
+    const aliases: DocAliases = scopes.get(key) ?? new Map();
+    const alias = owner && names.length === 1 ? docAlias(doc, names[0], owner) : undefined;
+    for (const name of names) {
+      aliases.set(name, aliases.has(name) ? undefined : alias);
     }
+    scopes.set(key, aliases);
   }
-  const declared = scopes.size && imports ? registerDocImports(scopes, imports.out) : undefined;
+  const declared =
+    scopes.size && imports ? registerDocImports(scopes, imports, nodes[0]) : undefined;
   return { scopes, declared };
 }
 
@@ -510,16 +597,17 @@ export function jsDocTemplateBound(
 export function jsDocArrayTypeCaptures(
   matches: readonly CaptureMatch[],
   shadowed = jsDocTypeShadows(),
+  context?: DocTypes,
 ) {
   let containers: ReadonlyMap<string, ArrayClaim> | undefined;
   return (node: SyntaxNode, type: string, scope = node): CaptureMatch => {
     const capture = syntheticCapture('@type-binding.type', node, type);
     const result = { '@type-binding.type': capture };
-    if (!jsDocArrayElement(type)) return result;
+    if (!jsDocArrayElement(type)) return context?.project?.(capture, scope) ?? result;
     const container = ARRAY_APPLICATION.exec(type.replace(/\s+/gu, ''))?.[1];
     if (container) containers ??= arrayContainerShadows(matches, node.tree.rootNode);
     const shadow = shadowed(scope, type.match(TYPE_NAMES) ?? [], container, containers);
-    if (!shadow) return result;
+    if (!shadow) return context?.project?.(capture, scope) ?? result;
     // A local container owns the call. Normalizing ReadonlyArray<Item>
     // as a built-in would transfer its methods to Item.
     const owner = container && shadowed(scope, [container], container, containers);

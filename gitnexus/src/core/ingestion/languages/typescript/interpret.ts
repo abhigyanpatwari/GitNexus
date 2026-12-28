@@ -273,6 +273,12 @@ function explicitReceiverType(captures: CaptureMatch, type: string): string | un
   if (captures['@type.declared-this']) return 'unknown';
   // A constructor names a value, even when an import is named any or unknown.
   if (captures['@type-binding.constructor']) return type;
+  // A declared never operand satisfies even a parameter of type never.
+  if (
+    type === 'never' &&
+    (captures['@type-binding.parameter'] || captures['@type-binding.annotation'])
+  )
+    return type;
   // A wildcard element cannot identify an owner, but the written array
   // still determines the arguments of a spread call.
   if (

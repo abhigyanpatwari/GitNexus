@@ -52,7 +52,7 @@
 
 import Parser from 'tree-sitter';
 import { unboundCallableQuery } from './unbound-callables.js';
-import { methodPropertyKeyQuery } from './identifiers.js';
+import { computedMethodKeyQuery, methodPropertyKeyQuery } from './identifiers.js';
 import { bareIdentifierReadQuery } from './identifier-read-query.js';
 import { callableFieldQuery } from './callable-fields.js';
 import { propertyAssignmentQuery } from './property-assignment-loop.js';
@@ -312,6 +312,8 @@ ${[`${inlineObject} @scope.object`, inlineObjectFields]
   value: (class !name
     type_parameters: (type_parameters)? @declaration.type-parameters) @declaration.class)
 (parenthesized_expression (class !name
+  type_parameters: (type_parameters)? @declaration.type-parameters) @declaration.class)
+(variable_declarator value: (class !name
   type_parameters: (type_parameters)? @declaration.type-parameters) @declaration.class)
 
 (abstract_class_declaration
@@ -825,15 +827,15 @@ ${['required_parameter', 'optional_parameter']
     ${inlineObjectType(`${inlineObject} @type.projection @type-binding.type @type-binding.annotation`)}))
 
 ;; Type bindings — parameter annotations: \`function f(u: User)\`
-${['function_signature', 'method_signature', 'abstract_method_signature']
-  .map(
-    (kind) => `(${kind} parameters: (formal_parameters
-    (required_parameter
-      pattern: (rest_pattern (identifier) @type-binding.name)
-      type: (type_annotation [(array_type) (tuple_type) (readonly_type)] @type-binding.type))
-      @type-binding.parameter))`,
-  )
-  .join('\n')}
+;; Rest parameters keep their written sequence type until an element is
+;; selected. A call on the array cannot dispatch to an element method.
+(formal_parameters
+  (required_parameter
+    pattern: (rest_pattern (identifier) @type-binding.name)
+    type: (type_annotation
+      [(array_type) (tuple_type) (readonly_type) (type_identifier) (nested_type_identifier) (generic_type)]
+      @type-binding.type @type.projection))
+    @type-binding.parameter)
 
 (required_parameter
   pattern: (identifier) @type-binding.name
@@ -1412,6 +1414,8 @@ ${forOfQuery}
 (subscript_expression
   object: (_) @reference.receiver
   index: ${methodPropertyKeyQuery} @reference.name @reference.literal-key) @reference.read.member
+
+${computedMethodKeyQuery}
 
 ;; References — value position (#2437): a function identifier assigned as an
 ;; object-literal property value (\`{ emitScopeCaptures: emitCppScopeCaptures }\`)

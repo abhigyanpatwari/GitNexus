@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { compilerReport } from '../../compiler-report.mjs';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 
 test('the selected static or instance method supplies the next receiver across imports', async () => {
@@ -436,5 +437,106 @@ export function e(m: Maker) { m.invalid().run(); }`,
       'Method:factory.ts:Maker.escaped#0 -> Class:factory.ts:Box',
       'Method:factory.ts:Maker.codePoint#0 -> Class:factory.ts:Alt',
     ],
+  );
+});
+
+test('rejected method calls cannot supply a receiver through a chain or saved result', async () => {
+  await assertCachedCalls(
+    {
+      'models.ts': `export class User { save() {} next(): User { return this; } }
+export class Store<T extends User> {
+  get(key: string): User { return new User(); }
+  value(key: string): T { throw new Error(); }
+  run(value: void): User { return new User(); }
+  none(): User { return new User(); }
+}
+export class Child extends Store<User> {}
+export class Decoy {
+  values(n: number): User { throw new Error(); }
+  entries(k: string): User { throw new Error(); }
+}`,
+      'use.ts': `import { Child, Store, User } from './models.js';
+export function good(s: Store<User>, key: string) { s.get(key).next().save(); }
+export function saved(s: Store<User>) { const user = s.value('k'); user.save(); }
+export function missing(s: Store<User>) { s.get().next().save(); }
+export function wrong(s: Store<User>) { s.get(3).save(); }
+export function typed(s: Store<User>, key: number) { const user = s.get(key); user.save(); }
+export function bound(s: Store<User>) { s.value(3).save(); }
+export function alone(s: Store<User>) { s.get(3); }
+export function omitted(s: Store<User>) { s.run().save(); }
+export function inherited(c: Child) { const u = c.run(); u.save(); }
+export function extra(c: Child) { const u = c.none(3); u.save(); }
+export function items(h: { users: User[] }) {
+  for (const user of h.users.values()) user.save();
+  for (const [, user] of h.users.entries()) user.save();
+}`,
+    },
+    [
+      'Function:use.ts:good -> Method:models.ts:Store.get#1',
+      'Function:use.ts:good -> Method:models.ts:User.next#0',
+      'Function:use.ts:good -> Method:models.ts:User.save#0',
+      'Function:use.ts:inherited -> Method:models.ts:Store.run#1',
+      'Function:use.ts:inherited -> Method:models.ts:User.save#0',
+      'Function:use.ts:items -> Method:models.ts:User.save#0',
+      'Function:use.ts:items -> Method:models.ts:User.save#0',
+      'Function:use.ts:omitted -> Method:models.ts:Store.run#1',
+      'Function:use.ts:omitted -> Method:models.ts:User.save#0',
+      'Function:use.ts:saved -> Method:models.ts:Store.value#1',
+      'Function:use.ts:saved -> Method:models.ts:User.save#0',
+      'Method:models.ts:Store.get#1 -> Class:models.ts:User',
+      'Method:models.ts:Store.none#0 -> Class:models.ts:User',
+      'Method:models.ts:Store.run#1 -> Class:models.ts:User',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'use.ts:11:51 TS2554',
+          'use.ts:4:44 TS2554',
+          'use.ts:5:46 TS2345',
+          'use.ts:6:72 TS2345',
+          'use.ts:7:48 TS2345',
+          'use.ts:8:46 TS2345',
+        ]);
+    },
+  );
+});
+
+test('index and await use the selected call and keep the delivered declaration', async () => {
+  await assertCachedCalls(
+    {
+      'payload.ts': `class Hidden { save() {} }
+export class Then { then(done: (item: Hidden) => void) {} }`,
+      'service.ts': `import { Then } from './payload.js';
+class Hidden { save() {} }
+export class Store {
+  load(key: string): Promise<Then> { throw new Error(); }
+  fetch(key: string): Promise<Hidden> { throw new Error(); }
+  list(key: string): Hidden[] { return []; }
+}`,
+      'app.ts': `import { Store } from './service.js';
+class Hidden { save() {} }
+export async function delivered(s: Store) { (await s.load('ok')).save(); }
+export async function plain(s: Store) { (await s.fetch('ok')).save(); }
+export function indexed(s: Store) { s.list('ok')[0].save(); }
+export async function invalid(s: Store) { (await s.load(2)).save(); }
+export async function missing(s: Store) { (await s.fetch()).save(); }
+export function wrong(s: Store, key: number) { s.list(key)[0].save(); }`,
+    },
+    [
+      'Function:app.ts:delivered -> Method:service.ts:Store.load#1',
+      'Function:app.ts:delivered -> Method:payload.ts:Hidden.save#0',
+      'Function:app.ts:plain -> Method:service.ts:Store.fetch#1',
+      'Function:app.ts:plain -> Method:service.ts:Hidden.save#0',
+      'Function:app.ts:indexed -> Method:service.ts:Store.list#1',
+      'Function:app.ts:indexed -> Method:service.ts:Hidden.save#0',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:6:56 TS2345',
+          'app.ts:7:51 TS2554',
+          'app.ts:8:54 TS2345',
+        ]);
+    },
   );
 });

@@ -1,8 +1,21 @@
 import { outerReference, singleReturnExpression } from './default-factory.js';
 import { MAX_CHAIN_DEPTH } from '../../utils/call-analysis.js';
-import type { Capture, CaptureMatch, Range, ScopeId } from 'gitnexus-shared';
+import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
+import {
+  rangesEqual,
+  rangesOverlap,
+  soleBindingDefinition,
+  type Capture,
+  type CaptureMatch,
+  type Range,
+  type Scope,
+  type ScopeId,
+  type SourcePosition,
+  type SymbolDefinition,
+} from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
+import { publishedImportMember } from '../../scope-resolution/scope/published-namespace-member.js';
 import {
   nodeToCapture,
   outerParenthesizedExpression,
@@ -18,6 +31,7 @@ import {
 import { propertyValueNode } from './property-assignment-loop.js';
 import { callableKinds } from './unbound-callables.js';
 import type { ReceiverFacts } from './awaited.js';
+import type { declarationScope } from './module-kind.js';
 import { argumentLiteral, literalValue } from './argument-evidence.js';
 
 // ECMA-262 §§13.13, 13.14. null denotes a nullish result, undefined means
@@ -55,6 +69,9 @@ export function literalCondition(node: SyntaxNode): boolean | null | undefined {
 
 type CallableConditions = (identifier: SyntaxNode) => boolean | null | undefined;
 export type CallableSelector = (node: SyntaxNode) => SyntaxNode;
+/** Presence suppresses a call to the receiver itself. A known key also
+ * supplies the method name for a call chained directly on the result. */
+export type IndexedCalls = Map<string, { name: string; call: SyntaxNode } | undefined>;
 
 export function choiceOperator(node: SyntaxNode) {
   if (node.type === 'ternary_expression') return '?';
@@ -214,6 +231,92 @@ export function immutableAliasTarget(
       return claim;
     scope = claim.scope.id;
     at = next;
+  }
+}
+
+export function namespaceCallableSource(
+  name: string,
+  scope: ScopeId,
+  position: SourcePosition,
+  indexes: ScopeResolutionIndexes,
+) {
+  const [root, member, nested] = name.split('.');
+  if (nested || !member) return;
+  const claim = lookupNameClaim(scope, root, indexes, { position, purpose: 'value' });
+  return publishedImportMember(claim, member, indexes, 'value') ?? undefined;
+}
+
+/** A const arrow may have both a Variable and a Function definition.
+ * Only the same written name can join those captures. */
+function originalCallable(claim: ReturnType<typeof lookupNameClaim>) {
+  const direct = soleBindingDefinition(claim.bindings);
+  if (direct) return direct;
+  const fn = soleBindingDefinition(claim.bindings.filter(({ def }) => def.type === 'Function'));
+  const name = fn?.nameRange;
+  if (
+    name &&
+    claim.bindings.every(
+      ({ def }) =>
+        def.filePath === fn.filePath && def.nameRange && rangesEqual(def.nameRange, name),
+    )
+  )
+    return fn;
+}
+
+type VisitAlias = (file: string, at: Range) => boolean;
+
+export function copiedCallableSource(
+  scope: Scope,
+  at: Range,
+  facts: ReceiverFacts | undefined,
+  indexes: ScopeResolutionIndexes,
+  visit: VisitAlias,
+) {
+  const aliases = facts?.valueAliases;
+  if (!aliases) return;
+  const file = scope.filePath;
+  const original = immutableAliasTarget(scope.id, at, indexes, file, aliases, (_, position) =>
+    visit(file, position),
+  );
+  if (!original) return;
+  if (!('qualified' in original)) return originalCallable(original);
+  if (visit(file, original.at))
+    return namespaceCallableSource(original.qualified, original.scope, original.at, indexes);
+}
+
+/** Imported alias ranges belong to the exporter. Verify the published
+ * declaration before following a module-local copy at that position. */
+function exportedCopy(
+  def: SymbolDefinition,
+  facts: ReturnType<typeof declarationScope>,
+  indexes: ScopeResolutionIndexes,
+  visit: VisitAlias,
+) {
+  if ((def.type !== 'Variable' && def.type !== 'Const') || !def.nameRange || !facts) return;
+  const writes = facts.returnedCallables?.moduleWrites;
+  if (writes === 'dynamic' || writes?.includes(def.qualifiedName)) return null;
+  if (!facts.valueAliases) return;
+  const id = indexes.moduleScopes.get(def.filePath);
+  if (!id) return;
+  const scope = indexes.scopeTree.getScope(id);
+  const at = scope?.typeBindings.get(def.qualifiedName)?.bindingRange;
+  if (!scope || !at || !rangesOverlap(at, def.nameRange)) return;
+  const source = copiedCallableSource(scope, at, facts, indexes, visit);
+  if (source?.filePath === def.filePath && writes?.includes(source.qualifiedName)) return null;
+  return source;
+}
+
+/** Follow only a bounded chain of module-local immutable copies. */
+export function exportedCallableSource(
+  def: SymbolDefinition,
+  files: ReadonlyMap<string, NonNullable<ReturnType<typeof declarationScope>>> | undefined,
+  indexes: ScopeResolutionIndexes,
+  visit: VisitAlias,
+) {
+  for (let depth = 0; depth < 8; depth++) {
+    const next = exportedCopy(def, files?.get(def.filePath), indexes, visit);
+    if (!next || next.type === 'Function') return next;
+    def = next;
   }
 }
 
@@ -626,6 +729,9 @@ function literalInvocation(member: SyntaxNode | null | undefined) {
 export interface LiteralReceivers<Scope> {
   readonly uses?: readonly LiteralUse<Scope>[];
   readonly names?: ReadonlySet<string>;
+  /** Candidate invocations. A stable private receiver supplies the method. */
+  readonly wrappers?: Map<number, SyntaxNode | undefined>;
+  readonly defaultWrapper?: { node: SyntaxNode; scope: Scope };
   changedMethods?: Map<string, Map<Scope, Set<string>>>;
 }
 
@@ -925,6 +1031,7 @@ export function localCallableAliases<Scope>(
     node: SyntaxNode;
     scope: Scope;
     name: SyntaxNode;
+    wrapper?: number;
     alias: NonNullable<ReturnType<typeof callableSource>>;
   };
   const aliases: Alias[] = [];
@@ -1019,6 +1126,13 @@ export function localCallableAliases<Scope>(
     fields.set(literal.id, methods);
   }
 
+  function recordWrapper(value: SyntaxNode, scope: Scope, node = value) {
+    const method = value.childForFieldName('function');
+    const member = method && callableSource(method, false);
+    if (member)
+      aliases.push({ node, scope, name: member.source, alias: member, wrapper: value.id });
+  }
+
   function recordAlias(
     node: SyntaxNode,
     scope: Scope,
@@ -1030,6 +1144,7 @@ export function localCallableAliases<Scope>(
       recordLiteralCopy(scope, name, value, !!change);
     const alias = callableSource(value, allowBind);
     if (alias) aliases.push({ node, scope, name, alias });
+    else if (literals?.wrappers?.has(value.id)) recordWrapper(value, scope, node);
     // An extracted callable can have its own bind property installed.
     if (!change || alias?.bound) return;
     const receiver =
@@ -1062,6 +1177,8 @@ export function localCallableAliases<Scope>(
     if (kind === 'const' && value.type !== 'object') recordAlias(node, scope, name, value, change);
   }
   for (const { node, scope } of declarations) collectDeclaration(node, scope);
+  const direct = literals?.defaultWrapper;
+  if (direct) recordWrapper(direct.node, direct.scope);
   const replaced =
     receiverFacts && literals?.uses && objects.size
       ? captureNestedLiterals(
@@ -1118,6 +1235,13 @@ export function localCallableAliases<Scope>(
     return aliasCopy(node, entry.name, alias.source, name, alias.key);
   }
 
+  function wrapperMethod(entry: Alias, literal: SyntaxNode | undefined, stable: boolean) {
+    if (!stable || !literal || literal.endIndex > entry.node.startIndex || !entry.alias.key) return;
+    const binding = unannotatedLiteral(literal, hasDeclaredType);
+    if (!binding || binding.parent.parent?.type === 'export_statement') return;
+    return literalCallable(fields.get(literal.id)?.get(entry.alias.key));
+  }
+
   function copiedCallable(entry: Alias, origin: Scope, literal: SyntaxNode | undefined) {
     const { node, scope, name, alias } = entry;
     const change = changed.get(origin)?.get(alias.receiver);
@@ -1132,6 +1256,12 @@ export function localCallableAliases<Scope>(
         !!(modified && change.write),
         scope === origin ? node.startIndex : Infinity,
       );
+    if (entry.wrapper !== undefined) {
+      // Check which method ran without treating its result as a copy of itself.
+      const stable = origin === scope && !invoked && !change;
+      literals?.wrappers?.set(entry.wrapper, wrapperMethod(entry, literal, stable));
+      return;
+    }
     if (modified || invoked) {
       // A stale member copy must not pick up a later, unrelated write.
       if (!literal) return;
@@ -1207,7 +1337,7 @@ export function escapesLiteral(
 export function applyCallableAliases(
   out: CaptureMatch[],
   aliases: ReturnType<typeof localCallableAliases>,
-  indexedCalls?: ReadonlySet<string>,
+  indexedCalls?: IndexedCalls,
   groupedChoices?: ReadonlyMap<Capture, SyntaxNode>,
   select?: CallableSelector,
 ) {
@@ -1225,6 +1355,31 @@ export function applyCallableAliases(
     return owner && !match['@reference.property-owner']
       ? { ...match, '@reference.property-owner': owner }
       : match;
+  }
+  function indexedMember(capture: CaptureMatch) {
+    if (capture['@computed.key']) {
+      const call = capture['@reference.call.member'];
+      const name = call && indexedCalls?.get(sourceRangeKey(call.range))?.name;
+      if (name === undefined) return;
+      const resolved = { ...capture };
+      delete resolved['@computed.key'];
+      resolved['@reference.name'] = { ...resolved['@reference.name'], text: name };
+      // A known key does not identify the receiver. Only an explicit owner
+      // can justify dispatch through a property registered elsewhere.
+      resolved['@reference.property-owner'] ??= {
+        ...resolved['@reference.receiver'],
+        name: '@reference.property-owner',
+        text: '',
+      };
+      return resolved;
+    }
+    const receiver = capture['@reference.receiver'];
+    if (!receiver?.text.includes('[') || capture['@reference.receiver-chain']) return capture;
+    const method = indexedCalls?.get(sourceRangeKey(receiver.range));
+    if (!method) return capture;
+    const match = { ...capture };
+    synthesizeReceiverChainCapture(match, method.call, () => method.name);
+    return match;
   }
   function replacement(capture: CaptureMatch) {
     const choice = groupedChoices?.size
@@ -1250,7 +1405,8 @@ export function applyCallableAliases(
   }
   let kept = 0;
   for (const capture of out) {
-    const match = replacement(capture);
+    const candidate = replacement(capture);
+    const match = candidate && indexedCalls ? indexedMember(candidate) : candidate;
     if (match) out[kept++] = match;
   }
   out.length = kept;
