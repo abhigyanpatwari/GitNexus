@@ -30,7 +30,7 @@ export function canSkipInitialization(
   caller?: string,
 ) {
   const pending = new Set([target]);
-  const alreadyLoaded = caller ? new Set(files.get(caller)?.builtins) : undefined;
+  const alreadyLoaded = caller ? new Set(files.get(caller)?.startupBuiltins) : undefined;
   for (const file of pending) {
     if (file === caller) continue;
     const entry = files.get(file);

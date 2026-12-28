@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
-import { expect, it, type TestContext } from 'vitest';
+import { expect, it, vi, type TestContext } from 'vitest';
 import { gitExecutableAbsolute } from '../../src/storage/git.js';
 import { writeImportGraphFixture } from '../fixtures/import-graph-fixture.js';
 import { planCycleFixes } from '../../tools/import-graph/cycle-fixes.js';
@@ -9,6 +9,7 @@ import { extractionPatch, previewExtraction } from '../../tools/import-graph/ext
 import {
   findInitializationCycles,
   scanSourceImports,
+  type SourceImport,
 } from '../../tools/import-graph/source-import-graph.js';
 
 const fixture = {
@@ -51,6 +52,18 @@ it('breaks five overlapping cycles at the two imports back to a', () => {
   expect(cuts).toEqual(new Set(['ba', 'da']));
 });
 
+// Independent check for tiny graphs. A graph with a cycle cannot be
+// emptied by repeatedly removing vertices that have no outgoing edges.
+function cyclic(edges: readonly SourceImport[]) {
+  while (edges.length) {
+    const sources = new Set(edges.map((edge) => edge.source));
+    const rest = edges.filter((edge) => sources.has(edge.target));
+    if (rest.length === edges.length) return true;
+    edges = rest;
+  }
+  return false;
+}
+
 it('breaks every cycle without a redundant cut in all 512 directed three-file graphs', () => {
   const files = ['a', 'b', 'c'];
   const possible = files.flatMap((source) =>
@@ -64,10 +77,9 @@ it('breaks every cycle without a redundant cut in all 512 directed three-file gr
     const remaining = edges.filter(
       (edge) => !cuts.some((cut) => cut.source === edge.source && cut.target === edge.target),
     );
-    expect(findInitializationCycles(remaining)).toEqual([]);
+    expect(cyclic(remaining)).toBe(false);
     for (const { source, target } of cuts) {
-      const restored = findInitializationCycles([...remaining, { source, target, kind: 'static' }]);
-      expect(restored.length).toBeGreaterThan(0);
+      expect(cyclic([...remaining, { source, target, kind: 'static' }])).toBe(true);
     }
   }
 });
@@ -128,6 +140,43 @@ it('keeps the only load of a Node builtin in the initialization path', (t) => {
   const root = project(t, {
     ...fixture,
     'b.ts': `import { DatabaseSync } from 'node:sqlite';\n${fixture['b.ts']}export function database() { return DatabaseSync; }`,
+  });
+  expect(previewExtraction(root).size).toBe(0);
+});
+
+it.for([
+  ["import { DatabaseSync } from 'node:sqlite';", false],
+  ["import {} from 'node:sqlite';", false],
+  ["import { DatabaseSync } from 'node:sqlite'; type Database = typeof DatabaseSync;", false],
+  ["import { DatabaseSync } from 'node:sqlite'; export const db = { DatabaseSync: 1 };", false],
+  [
+    "import { DatabaseSync } from 'node:sqlite'; export const read = (DatabaseSync: string) => DatabaseSync;",
+    false,
+  ],
+  [
+    "import { createRequire } from 'node:module'; const req = createRequire(import.meta.url); if (enabled) req('node:sqlite');",
+    false,
+  ],
+  ["import 'node:sqlite';", true],
+  [
+    "import { DatabaseSync } from 'node:sqlite'; export function db() { return DatabaseSync; }",
+    true,
+  ],
+] as const)('requires an emitted replacement load for %s', ([caller, allowed], t) => {
+  const root = project(t, {
+    'a.ts': caller + '\n' + fixture['a.ts'],
+    'b.ts':
+      "import { DatabaseSync } from 'node:sqlite';\n" +
+      fixture['b.ts'] +
+      'export function database() { return DatabaseSync; }',
+  });
+  expect(previewExtraction(root).has('b-shared.ts')).toBe(allowed);
+});
+
+it('preserves local bindings observed through direct eval in the original module', (t) => {
+  const root = project(t, {
+    ...fixture,
+    'b.ts': fixture['b.ts'].replace('double(3)', "eval('double(3)')"),
   });
   expect(previewExtraction(root).size).toBe(0);
 });
@@ -204,18 +253,39 @@ it('leaves an existing CommonJS resolution intact when a sibling would shadow JS
   expect(previewExtraction(root).size).toBe(0);
 });
 
-it('prints a patch that applies from the repository root and removes the cycle', (t) => {
+function runEmitted(cwd: string) {
+  const tsc = path.resolve(__dirname, '../../node_modules/typescript/lib/tsc.js');
+  execFileSync(
+    process.execPath,
+    [tsc, '--ignoreConfig', '--module', 'NodeNext', '--target', 'ES2022', 'b.ts'],
+    { cwd },
+  );
+  const program = "import { check, double } from './b.js'; console.log(check(), double(4));";
+  return execFileSync(process.execPath, ['--input-type=module', '-e', program], {
+    cwd,
+    encoding: 'utf8',
+  }).trim();
+}
+
+it('emits an applicable patch and preserves the compiled module and local call', (t) => {
   const cwd = project(t, {
     'gitnexus/src/a.ts': fixture['a.ts'],
     'gitnexus/src/b.ts': fixture['b.ts'],
   });
   const root = path.join(cwd, 'gitnexus/src');
+  const before = runEmitted(root);
+  expect(before).toBe('true 8');
+  vi.stubEnv('GIT_EXTERNAL_DIFF', 'missing-import-cycle-test-driver');
+  t.onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
   const input = extractionPatch(root);
   expect(input).toContain('b-shared.ts');
   expect(readFileSync(path.join(root, 'a.ts'), 'utf8')).toBe(fixture['a.ts']);
   const git = gitExecutableAbsolute();
   if (!git) throw new Error('Testing the generated patch requires Git');
   execFileSync(git, ['apply', '--whitespace=error', '-'], { cwd, input });
+  expect(runEmitted(root)).toBe(before);
   expect(findInitializationCycles(scanSourceImports(root).edges)).toEqual([]);
   expect(extractionPatch(root)).toBe('');
 });

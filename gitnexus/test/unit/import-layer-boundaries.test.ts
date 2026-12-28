@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { compareCodeUnits } from '../../src/lib/utils.js';
 import { diskGraph } from '../../tools/import-graph/editor.js';
 import {
   BASELINE_INITIALIZATION_CYCLES,
@@ -34,9 +35,9 @@ const edge = (source: string, target: string, kind: SourceImport['kind'] = 'stat
 // A sorted array diff shows new (+) and stale (-) entries, including duplicate calls.
 function expectBaseline(actual: readonly string[], accepted: readonly string[], fix: string) {
   expect(
-    [...actual].sort(),
+    [...actual].sort(compareCodeUnits),
     `+ ${fix}\n- Remove fixed entries from import-boundary-baseline.ts`,
-  ).toEqual([...accepted].sort());
+  ).toEqual([...accepted].sort(compareCodeUnits));
 }
 
 describe('import layer boundaries in gitnexus/src', () => {
@@ -167,6 +168,10 @@ describe('importsOfFile', () => {
     ["class A { @(require('./b.js').decorate) method() {} }", 'static'],
     ["function f() { class A { @(require('./b.js').decorate) method() {} } }", 'deferred'],
     ["new class { field = require('./b.js'); }();", 'static'],
+    ["new (class { field = require('./b.js'); } satisfies new () => object)();", 'static'],
+    ["const A = class { f = require('./b.js'); } satisfies new () => object; new A();", 'static'],
+    ["(async () => new class { f = require('./b.js'); }(await 0))();", 'deferred'],
+    ["(async () => [await 0, require('./b.js')])();", 'deferred'],
     ["new (class { constructor() { require('./b.js'); } })();", 'static'],
     ["new class { method() { require('./b.js'); } }();", 'deferred'],
     ["class A { field = import('./b.js'); } new A();", 'deferred'],
@@ -210,6 +215,8 @@ describe('importsOfFile', () => {
     ["class A { field = require('./c.cjs'); }", 'deferred'],
     ["class A { field = require('./c.cjs'); } export const a = new A();", 'static'],
     ["const A = class { constructor() { require('./c.cjs'); } }; new A();", 'static'],
+    ["class A { constructor(x = require('./c.cjs')) {} } new A(1);", 'deferred'],
+    ["class A { constructor(x = require('./c.cjs')) {} } new A(1); new A();", 'static'],
     ["class A { field = require('./c.cjs'); } (() => new A())();", 'static'],
     ["class A { field = require('./c.cjs'); } const later = () => new A();", 'deferred'],
     ["class A { field = require('./c.cjs'); } { class A {} new A(); }", 'deferred'],
@@ -299,6 +306,101 @@ describe('importsOfFile', () => {
     ["function f() { const r = createRequire(import.meta.url); return r('./c.cjs'); }", 'deferred'],
   ] as const)('classifies %s as %s', (text, kind) => {
     expect(imports(text).edges).toEqual([edge('a.ts', 'c.cts', kind)]);
+  });
+
+  // The loader must run during module initialization, even through nested
+  // instance initializers. Its edge still counts for layers when deferred.
+  it.each([
+    ['class B { constructor() { new A(); } } new B();', 'static'],
+    ['class B { child = new A(); } class C { b = new B(); } new C();', 'static'],
+    ['class B { child = new A(); }', 'deferred'],
+    ['class B { child = () => new A(); } new B();', 'deferred'],
+    ['class B { constructor() { const A = class {}; new A(); } } new B();', 'deferred'],
+    ['class B { child = new A(); } A = Other; new B();', 'deferred'],
+    ['class B { child = new A(); } new B(); A = Other;', 'static'],
+    ['class B { constructor() { A = Other; new A(); } } new B();', 'deferred'],
+    ['class B { a = new A() } if (flag) { A = Other; new B(); } new B();', 'static'],
+    ['class B { a = new A() } if (flag) { A = Other; new B(); } else new B();', 'static'],
+    [
+      'class B { a = new A() } class C { b = new B() } if (flag) { A = Other; new C(); } new C();',
+      'static',
+    ],
+    [
+      'class B extends Other { a = new A(); constructor(x = (A = Other)) { super(); } } new B();',
+      'deferred',
+    ],
+    [
+      'class B extends Other { a = new A(); constructor(x = (A = Other)) { super(); } } new B(1);',
+      'static',
+    ],
+    ['class B { a = new A(); constructor(x = (A = Other)) {} } new B();', 'static'],
+    ['class B { field = (A = Other); } if (flag) new B(); new B(); new A();', 'deferred'],
+    [
+      'class B { constructor(x = (A = Other)) { new A(); } } if (flag) new B(); new B(1);',
+      'static',
+    ],
+    [
+      'class B { constructor(x = (A = Other)) { new A(); } } class C extends B {} if (flag) new C(); new C(1);',
+      'static',
+    ],
+    ['class B { constructor(x = new A()) {} } new B(1);', 'deferred'],
+    ['class B { constructor(x = new A()) {} } new B(1); new B();', 'static'],
+    ['class B { constructor(x = new A()) {} } new B(...args);', 'static'],
+    ['class B extends A {} class C extends B {} new C();', 'static'],
+    ['class B extends A { constructor() { super(); } } new B();', 'static'],
+    ['class B extends A { constructor() { return {}; } } new B();', 'deferred'],
+    ['class B extends A {} A = Other; new B();', 'static'],
+    ['A = Other; class B extends A {} new B();', 'deferred'],
+    ['class B extends A {} const later = () => new B();', 'deferred'],
+    ['new (A as typeof A)();', 'static'],
+    ['new (A!)();', 'static'],
+    ['new (A satisfies typeof A)();', 'static'],
+    ['((_x: unknown) => { A = Other; })(new A());', 'static'],
+    ['((_x: unknown) => { new A(); })(A = Other);', 'deferred'],
+    ['(async () => new A(await 0))();', 'deferred'],
+    ['(async () => new A(false && await 0))();', 'static'],
+    ['(async () => [await 0, new A()])();', 'deferred'],
+    ['(async () => [new A(), await 0])();', 'static'],
+    ['(async () => [flag && await 0, new A()])();', 'static'],
+    ['(async () => consume(await 0, new A()))();', 'deferred'],
+    ['(async () => consume?.(await 0, new A()))();', 'deferred'],
+    ['(async () => { consume?.(await 0); new A(); })();', 'static'],
+    ['(async () => { switch (await 0) { case 0: new A(); } })();', 'deferred'],
+    ['(async () => { for (let n = await 0; n < 1; n++) new A(); })();', 'deferred'],
+    ['(async () => { for (; flag; await 0) new A(); })();', 'static'],
+    ['(async () => { const [x = new A()] = await ready; })();', 'deferred'],
+    ['(async () => { await (async () => { await ready; new A(); })(); })();', 'deferred'],
+    ['await (async () => { await (async () => { await ready; new A(); })(); })();', 'static'],
+    ['(async () => ({ x: await 0, y: new A() }))();', 'deferred'],
+    ['(async () => ((_x) => new A())(await 0))();', 'deferred'],
+    ['await (async () => new A(await 0))();', 'static'],
+  ] as const)('orders local construction in %s', (code, kind) => {
+    const source = `let A = class { dep = require('./c.cjs'); }; ${code}`;
+    expect(imports(source).edges).toEqual([edge('a.ts', 'c.cts', kind)]);
+  });
+
+  it('follows long and cyclic construction chains with bounded stack use', () => {
+    const chain = Array.from({ length: 5000 }, (_, i) => `class C${i} { next = new C${i + 1}(); }`);
+    chain.push("class C5000 { dep = require('./c.cjs'); next = new C0(); } new C0();");
+    expect(imports(chain.join('\n')).edges).toEqual([edge('a.ts', 'c.cts')]);
+  });
+
+  it('bounds branching construction without losing the shared load', () => {
+    // Each level reaches the same child with and without a different write.
+    const chain = Array.from(
+      { length: 32 },
+      (_, i) => `
+      let A${i} = class {};
+      class C${i} {
+        constructor() {
+          if (flag) { A${i} = Other; new C${i + 1}(); }
+          new A${i}();
+          new C${i + 1}();
+        }
+      }`,
+    );
+    chain.push("class C32 { dep = require('./c.cjs'); } new C0();");
+    expect(imports(chain.join('\n')).edges).toEqual([edge('a.ts', 'c.cts')]);
   });
 
   it('resolves a constructed field with deep loader and string chains without recursion', () => {
@@ -542,7 +644,8 @@ describe('scanSourceImports', () => {
       if (resolved) pairs.add(`${from} -> ${relative(resolved[1])}`);
     }
     expect(pairs.size).toBeGreaterThan(10);
-    expect(scanned.files).toEqual(included.sort());
+    included.sort(compareCodeUnits);
+    expect(scanned.files).toEqual(included);
     expect(new Set(scanned.edges.map((e) => `${e.source} -> ${e.target}`))).toEqual(pairs);
   });
 });

@@ -6,21 +6,14 @@
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import {
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync,
-} from 'node:fs';
-import os from 'node:os';
+import { readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, it, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import tsParser from '@typescript-eslint/parser';
 import { Linter } from 'eslint';
+import { compareCodeUnits } from '../gitnexus/src/lib/utils.ts';
+import { tempDir, writeTree } from '../gitnexus/test/fixtures/import-graph-fixture.ts';
 import layerRule from './import-layer-boundary.ts';
 import cycleRule from './no-static-import-cycle.ts';
 
@@ -414,13 +407,6 @@ const config = (root: string): Linter.Config => ({
 
 const SOURCE = /\.([cm]?ts|tsx)$/;
 
-function writeTree(dir: string, files: Tree): void {
-  for (const [file, text] of Object.entries(files)) {
-    mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
-    writeFileSync(path.join(dir, file), text);
-  }
-}
-
 /** Lints `files` as found under `dir`, scanning `root`, and returns the reports. */
 function lintTree(
   linter: Linter,
@@ -434,21 +420,13 @@ function lintTree(
       reports.push(`${file}:${m.line} ${m.fatal ? 'parse-error' : m.messageId}`);
     }
   }
-  return reports.sort();
+  return reports.sort(compareCodeUnits);
 }
-
-const tempDir = (t: TestContext, name = 'case') => {
-  const parent = realpathSync.native(mkdtempSync(path.join(os.tmpdir(), 'import-regress-')));
-  t.after(() => rmSync(parent, { recursive: true, force: true }));
-  const dir = path.join(parent, name);
-  mkdirSync(dir);
-  return dir;
-};
 
 // https://github.com/abhigyanpatwari/GitNexus/pull/4767#discussion_r5071606125
 it('rechecks an unchanged importer immediately when a save adds or removes a cycle', (t) => {
-  const now = Date.now();
-  t.mock.method(Date, 'now', () => now);
+  const now = performance.now();
+  t.mock.method(performance, 'now', () => now);
   const dir = tempDir(t);
   const importer = { 'a.ts': "import './b.js';" };
   writeTree(dir, { ...importer, 'b.ts': 'export {};' });
@@ -465,6 +443,49 @@ it('rechecks an unchanged importer immediately when a save adds or removes a cyc
   assert.deepEqual(lint(), ['a.ts:1 cycle']);
   writeTree(dir, { 'b.ts': 'export {};' });
   assert.deepEqual(lint(), []);
+});
+
+it('keeps unrelated lint reports when the import parser rejects an editor buffer', (t) => {
+  const dir = tempDir(t);
+  const lint = new Linter({ cwd: dir });
+  const text = 'debugger;\nconst x = foo ?? bar && baz;';
+  const settings = [
+    config(dir),
+    { files: ['**/*.ts'], rules: { 'no-debugger': 'error' } },
+  ] as Linter.Config[];
+  const file = path.join(dir, 'a.ts');
+  writeTree(dir, { 'a.ts': 'export {};' });
+  const verify = () =>
+    lint
+      .verify(text, settings, file)
+      .map((m) => m.messageId ?? '')
+      .toSorted(compareCodeUnits);
+  assert.deepEqual(verify(), ['incomplete', 'unexpected']);
+  writeTree(dir, { 'a.ts': text });
+  assert.deepEqual(verify(), ['incomplete', 'unexpected']);
+  assert.deepEqual(lint.verify('export {};', settings, file), []);
+});
+
+it('reports a bounded cycle search and still diagnoses layer violations', (t) => {
+  const dir = tempDir(t);
+  const names = Array.from({ length: 9 }, (_, i) => String(i));
+  const files: Tree = { 'server/api.ts': '' };
+  for (const name of names) {
+    files[`core/${name}.ts`] = names
+      .filter((n) => n !== name)
+      .map((n) => `import './${n}.js';`)
+      .join('\n');
+  }
+  files['core/0.ts'] += "\nimport '../server/api.js';";
+  writeTree(dir, files);
+  const lint = new Linter({ cwd: dir });
+  const result = lint.verifyAndFix(files['core/0.ts'], config(dir), path.join(dir, 'core/0.ts'));
+  assert.equal(result.fixed, false);
+  assert.deepEqual(
+    result.messages.map((m) => m.messageId),
+    ['incomplete', 'layer'],
+  );
+  assert.match(result.messages[0].message, /cycle search was/);
 });
 
 describe('an unchanged require of a directory in a long-running editor (#4838)', () => {
@@ -550,20 +571,50 @@ describe('cycle fixes', () => {
     assert.deepEqual(lintTree(new Linter({ cwd: saved }), saved, rewritten), []);
   });
 
-  it('reports a fixable cycle once during a CLI fix, even when the barrel comes first', (t) => {
-    const dir = tempDir(t);
-    const rule = new URL('./no-static-import-cycle.ts', import.meta.url).href;
-    writeTree(dir, {
-      ...files,
-      'eslint.config.mjs': `import cycle from '${rule}';
-        export default [{ files: ['**/*.ts'], plugins: { local: { rules: { cycle } } },
-          rules: { 'local/cycle': ['error', { root: process.cwd() }] } }];`,
-    });
-    const cli = fileURLToPath(
-      new URL('./bin/eslint.js', import.meta.resolve('eslint/package.json')),
-    );
-    const run = (...args: string[]) =>
-      spawnSync(
+  const cli = fileURLToPath(new URL('./bin/eslint.js', import.meta.resolve('eslint/package.json')));
+
+  for (const { name, args, input = consumer, extra = '', expected = false } of [
+    { name: 'barrel alone', args: ['src/index.ts'] },
+    { name: 'only layout fixes', args: ['.', '--fix-type', 'layout'] },
+    { name: 'cache location is not a target', args: ['--cache-location', '.', 'src/index.ts'] },
+    { name: 'ignored importer', args: ['.'], extra: "{ ignores: ['**/a.ts'] }" },
+    {
+      name: 'disabled by config',
+      args: ['.'],
+      extra: "{ files: ['**/a.ts'], rules: { 'local/cycle': 'off' } }",
+    },
+    {
+      name: 'disabled in source',
+      args: ['.'],
+      input: '/* eslint local/cycle: "off" */\n' + consumer,
+    },
+    { name: 'barrel first', args: ['src/index.ts', 'src/a.ts'], expected: true },
+    {
+      name: 'implicitly selected',
+      args: ['--fix-type', 'problem', '--format', 'json'],
+      expected: true,
+    },
+    {
+      name: 'option values',
+      args: ['--ext', '.ts', '--global', 'foo', '--rule', 'no-var:error'],
+      expected: true,
+    },
+    { name: 'symlink to a directory', args: ['link'], expected: true },
+    { name: 'symlink to a file', args: ['link/index.ts', 'link/a.ts'], expected: true },
+    { name: 'ignored symlink', args: ['link'], extra: "{ ignores: ['link/a.ts'] }" },
+  ]) {
+    it(`checks that the importer can receive the CLI fix (${name})`, (t) => {
+      const dir = tempDir(t);
+      const rule = new URL('./no-static-import-cycle.ts', import.meta.url).href;
+      const source = path.join(dir, 'src');
+      writeTree(source, { ...files, 'a.ts': input });
+      writeTree(dir, {
+        'eslint.config.mjs': `import cycle from '${rule}';
+          export default [{ files: ['**/*.ts'], plugins: { local: { rules: { cycle } } },
+            rules: { 'local/cycle': ['error', { root: process.cwd() + '/src' }] } }, ${extra}];`,
+      });
+      if (args[0].startsWith('link')) symlinkSync(source, path.join(dir, 'link'), 'junction');
+      const result = spawnSync(
         process.execPath,
         [
           ...process.execArgv.filter((arg) => arg === '--experimental-strip-types'),
@@ -573,21 +624,12 @@ describe('cycle fixes', () => {
         ],
         { cwd: dir, encoding: 'utf8' },
       );
-    const partial = run('index.ts');
-    assert.equal(partial.status, 1, partial.stderr);
-    assert.match(partial.stdout, /local\/cycle/);
-    const filtered = run('.', '--fix-type', 'layout');
-    assert.equal(filtered.status, 1, filtered.stderr);
-    assert.match(filtered.stdout, /index\.ts/);
-    const batch = run('index.ts', 'a.ts');
-    assert.equal(batch.status, 0, batch.stdout + batch.stderr);
-    assert.equal(readFileSync(path.join(dir, 'a.ts'), 'utf8'), direct);
-    assert.equal(readFileSync(path.join(dir, 'index.ts'), 'utf8'), barrel);
-    writeFileSync(path.join(dir, 'a.ts'), consumer);
-    const implicit = run('--fix-type', 'problem', '--format', 'json');
-    assert.equal(implicit.status, 0, implicit.stdout + implicit.stderr);
-    assert.equal(readFileSync(path.join(dir, 'a.ts'), 'utf8'), direct);
-  });
+      assert.equal(result.status, expected ? 0 : 1, result.stdout + result.stderr);
+      if (!expected) assert.match(result.stdout, /local\/cycle/);
+      assert.equal(readFileSync(path.join(source, 'a.ts'), 'utf8'), expected ? direct : input);
+      assert.equal(readFileSync(path.join(source, 'index.ts'), 'utf8'), barrel);
+    });
+  }
 
   it('chooses the edge shared by two cycles for a structural refactor', (t) => {
     const dir = tempDir(t);
@@ -704,7 +746,7 @@ const SETUPS: Record<string, (t: TestContext, files: Tree) => string[]> = {
     writeTree(dir, files);
     const linter = new Linter({ cwd: dir });
     lintTree(linter, dir, files);
-    return lintTree(linter, dir, files, { order: (names) => names.reverse() });
+    return lintTree(linter, dir, files, { order: (names) => names.toReversed() });
   },
 };
 

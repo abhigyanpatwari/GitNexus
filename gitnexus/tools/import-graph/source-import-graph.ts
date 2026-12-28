@@ -22,6 +22,8 @@ import { findImportCycles, IMPORT_CYCLE_WORK_LIMIT } from '../../src/core/graph/
 import { compareCodeUnits } from '../../src/lib/utils.js';
 import {
   collectDescendants,
+  forEachChild,
+  identifierNames,
   nodeEnd,
   nodeStart,
   nodeText,
@@ -100,6 +102,22 @@ export function listSourceFiles(root: string): string[] {
 const isCall = (node: t.Node | null | undefined) =>
   t.isCallExpression(node) || t.isOptionalCallExpression(node);
 
+/** These TypeScript wrappers disappear before the expression is evaluated. */
+function erasedWrapper(node: t.Node | null | undefined) {
+  return (
+    t.isTSAsExpression(node) ||
+    t.isTSNonNullExpression(node) ||
+    t.isTSTypeAssertion(node) ||
+    t.isTSSatisfiesExpression(node) ||
+    t.isTSInstantiationExpression(node)
+  );
+}
+
+function unwrap(node: t.Node | null | undefined) {
+  while (erasedWrapper(node)) node = node.expression;
+  return node;
+}
+
 const isNodeModule = (name?: string) => name === 'module' || name === 'node:module';
 
 function loadsNodeModule(node: t.Node | null | undefined): boolean {
@@ -129,16 +147,12 @@ function moduleReference(
 ): ModuleBinding | undefined {
   // Only the outermost member can be createRequire. Every receiver must be a module.
   let selected: ModuleBinding | undefined;
-  while (node) {
-    if (t.isTSAsExpression(node) || t.isTSNonNullExpression(node) || t.isTSTypeAssertion(node)) {
-      node = node.expression;
-      continue;
-    }
-    if (!t.isMemberExpression(node) && !t.isOptionalMemberExpression(node)) break;
+  node = unwrap(node);
+  while (t.isMemberExpression(node) || t.isOptionalMemberExpression(node)) {
     const member = nodeModuleImport(node.property, node.computed);
     if (!member || (selected && member !== 'module')) return;
     selected ??= member;
-    node = node.object;
+    node = unwrap(node.object);
   }
   if (loadsNodeModule(node)) return selected ?? 'module';
   if (!t.isIdentifier(node)) return;
@@ -216,6 +230,17 @@ function isTypeReference(parent: AstNode): boolean {
   );
 }
 
+// For a rewrite we need proof of an emitted reference. A computed key in
+// an interface or a value under a declare statement is insufficient.
+function emittedUse(parent: AstNode) {
+  if (!t.isExpression(parent) && !t.isReturnStatement(parent) && !t.isVariableDeclarator(parent))
+    return false;
+  for (let node: AstNode | undefined = parent; node; node = node.parent) {
+    if (t.isTypeScript(node) || ('declare' in node && node.declare)) return false;
+  }
+  return true;
+}
+
 /**
  * Collect bindings before classifying imports so declaration order does not
  * matter. With verbatimModuleSyntax off, tsc erases imports used only as types.
@@ -279,21 +304,34 @@ function declarationScope(node: AstNode) {
   }
 }
 
+// One bit per binding makes snapshots immutable and lets equal paths share results.
+type ClassBinding = { owner: t.Class; bit: bigint };
+
 /** Reuse the flat walk. Babel's scope traversal overflows on deep expressions.
  * A non-class binding shadows an outer class just as another class would.
  */
 function localClassLookup(nodes: readonly AstNode[]) {
-  type Bindings = Map<string, { owner: t.Class; writes: Map<t.Node, number> } | null>;
+  type Bindings = Map<string, ClassBinding | null>;
   const scopes = new Map<t.Node, Bindings>();
+  // Only names used by new or extends can affect construction.
+  const receivers = identifierNames(nodes, (node) => {
+    if (t.isNewExpression(node)) return unwrap(node.callee);
+    if (t.isClass(node)) return unwrap(node.superClass);
+  });
+  let bit = 1n;
   function bind(
     scope: t.Node,
     ids: Record<string, t.Identifier>,
     value: t.Node | null | undefined,
   ) {
     const bindings: Bindings = scopes.get(scope) ?? new Map();
+    const owner = unwrap(value);
     for (const name of Object.keys(ids)) {
-      const owner = t.isClass(value) && !bindings.has(name) ? value : null;
-      bindings.set(name, owner && { owner, writes: new Map() });
+      if (!receivers.has(name)) continue;
+      if (t.isClass(owner) && !bindings.has(name)) {
+        bindings.set(name, { owner, bit });
+        bit <<= 1n;
+      } else bindings.set(name, null);
     }
     scopes.set(scope, bindings);
   }
@@ -323,99 +361,236 @@ function localClassLookup(nodes: readonly AstNode[]) {
   };
 }
 
-/** Assignment takes effect after its operands. A loop writes the iteration
- * variable after evaluating the iterable, before entering the body.
- */
-function writePosition(node: AstNode) {
-  if (t.isForXStatement(node)) return nodeEnd(node.right);
-  if (t.isAssignmentExpression(node)) {
-    // A class binding is truthy and non-null until it has been replaced.
-    if (node.operator === '||=' || node.operator === '??=') return;
-    return nodeEnd(node);
-  }
-  if (t.isUpdateExpression(node)) return nodeEnd(node);
+function instanceField(
+  node: t.Node,
+): node is t.ClassProperty | t.ClassPrivateProperty | t.ClassAccessorProperty {
+  return (
+    (t.isClassProperty(node) ||
+      t.isClassPrivateProperty(node) ||
+      t.isClassAccessorProperty(node)) &&
+    !node.static
+  );
 }
 
-/** A conditional write only rules out constructions on that same branch. */
-function writeRegion(node: AstNode): t.Node {
-  if (t.isForXStatement(node)) return node.body;
-  while (node.parent && !maySkip(node.parent, node)) node = node.parent;
-  return node;
-}
-
-function hasPriorWrite(site: AstNode, writes: ReadonlyMap<t.Node, number>) {
-  if (!writes.size) return false;
-  for (let node: AstNode | undefined = site; node; node = node.parent) {
-    if ((writes.get(node) ?? Infinity) <= nodeStart(site)) return true;
-  }
-  return false;
-}
-
-/** Resolve direct `new A()` sites by binding, so a shadowed name can't activate another class. */
-function initializedClasses(
-  ast: t.File & { errors?: ParseError[] },
-  nodes: readonly AstNode[],
-  immediate: ReadonlyMap<AstNode, string>,
-) {
-  const classes = new Set<t.Class>();
-  // A recovered duplicate declaration has no unambiguous binding.
-  if (!immediate.size || ast.errors?.some((error) => error.reasonCode === 'VarRedeclaration'))
-    return classes;
-  const lookup = localClassLookup(nodes);
-  // A later write or one inside a deferred callback cannot undo an earlier load.
-  // Keep the write on the binding, since a named class can also refer to itself.
-  for (const node of nodes) {
-    const at = writePosition(node);
-    if (at === undefined) continue;
-    const region = writeRegion(node);
-    for (const name of Object.keys(t.getAssignmentIdentifiers(node))) {
-      const writes = lookup(node, name)?.writes;
-      if (writes && at < (writes.get(region) ?? Infinity) && loadKind(node) === 'static') {
-        writes.set(region, at);
-      }
-    }
-  }
-  for (const [site, name] of immediate) {
-    const binding = lookup(site, name);
-    if (binding && !hasPriorWrite(site, binding.writes)) classes.add(binding.owner);
-  }
-  return classes;
-}
-
-/** Classify construction sites before checking loads, so loadKind never re-enters itself. */
-function constructionCheck(ast: t.File, nodes: readonly AstNode[]): ReadonlySet<t.Class> {
-  if (!nodes.some((node) => t.isClass(node))) return new Set();
-  const immediate = new Map<AstNode, string>();
-  for (const node of nodes) {
-    if (t.isNewExpression(node) && t.isIdentifier(node.callee) && loadKind(node) === 'static') {
-      immediate.set(node, node.callee.name);
-    }
-  }
-  return initializedClasses(ast, nodes, immediate);
-}
-
-function constructedImmediately(member: AstNode, constructed?: ReadonlySet<t.Class>): boolean {
-  const owner = member.parent?.parent;
-  if (!t.isClass(owner)) return false;
-  if (t.isNewExpression(owner.parent) && owner.parent.callee === owner) return true;
-  return constructed?.has(owner) ?? false;
+function immediatelyCalled(fn: AstNode) {
+  let callee = fn;
+  while (erasedWrapper(callee.parent)) callee = callee.parent;
+  return isCall(callee.parent) && callee.parent.callee === callee;
 }
 
 /** Decorators and computed keys run at definition time, instance fields at construction. */
-function runsLater(parent: AstNode, child: AstNode, constructed?: ReadonlySet<t.Class>): boolean {
+function runsLater(parent: AstNode, child: AstNode, active?: ReadonlySet<t.Node>): boolean {
+  if (instanceField(parent)) return Object.is(parent.value, child) && !active?.has(parent);
   if (
-    t.isClassProperty(parent) ||
-    t.isClassPrivateProperty(parent) ||
-    t.isClassAccessorProperty(parent)
-  ) {
-    return !parent.static && parent.value === child && !constructedImmediately(parent, constructed);
-  }
+    active &&
+    t.isAssignmentPattern(parent) &&
+    parent.right === child &&
+    t.isClassMethod(parent.parent, { kind: 'constructor' })
+  )
+    return !active.has(parent);
   if (!t.isFunction(parent) || t.isDecorator(child)) return false;
-  if ('key' in parent && parent.key === child) return false;
-  if (t.isClassMethod(parent, { kind: 'constructor' }))
-    return !constructedImmediately(parent, constructed);
-  const call = parent.parent;
-  return parent.generator || !isCall(call) || call.callee !== parent;
+  if (t.isMethod(parent) && parent.key === child) return false;
+  if (t.isClassMethod(parent, { kind: 'constructor' })) return !active?.has(parent);
+  return parent.generator || !immediatelyCalled(parent);
+}
+
+type Construction = { construct: t.Class; args: readonly t.Node[] };
+type Step =
+  | AstNode
+  | Construction
+  | { required: AstNode }
+  | { fields: t.Class }
+  | { write: AstNode }
+  | { restore: bigint }
+  | { record: Map<string, bigint>; key: string };
+
+function enclosingClass(node: AstNode) {
+  for (let parent = node.parent; parent; parent = parent.parent) {
+    if (t.isClass(parent)) return parent;
+  }
+}
+
+function scheduleNodes(pending: Step[], nodes: readonly AstNode[]) {
+  for (let i = nodes.length - 1; i >= 0; i--) pending.push(nodes[i]);
+}
+
+function scheduleCall(
+  fn: t.Function,
+  args: readonly t.Node[],
+  pending: Step[],
+  active?: Set<t.Node>,
+) {
+  pending.push(fn.body);
+  const spread = args.findIndex((arg) => t.isSpreadElement(arg));
+  for (let i = fn.params.length - 1; i >= 0; i--) {
+    const param = fn.params[i];
+    if (!t.isAssignmentPattern(param)) {
+      pending.push(param);
+      continue;
+    }
+    // Only skip a default when the argument is known to be defined.
+    if ((spread < 0 || i < spread) && t.isLiteral(unwrap(args[i]))) {
+      pending.push(param.left);
+      continue;
+    }
+    active?.add(param);
+    const required = spread < 0 && i >= args.length;
+    pending.push(required ? { required: param.right } : param);
+  }
+}
+
+function scheduleSuper(
+  owner: t.Class,
+  base: t.Class | undefined,
+  args: readonly t.Node[],
+  pending: Step[],
+) {
+  pending.push({ fields: owner });
+  if (base) pending.push({ construct: base, args });
+}
+
+/** Base fields run before constructor parameters, derived fields after super(). */
+function scheduleInstance(
+  { construct: owner, args }: Construction,
+  base: t.Class | undefined,
+  active: Set<t.Node>,
+  pending: Step[],
+) {
+  const ctor = owner.body.body.find((member) => t.isClassMethod(member, { kind: 'constructor' }));
+  if (ctor) {
+    active.add(ctor);
+    scheduleCall(ctor, args, pending, active);
+    if (owner.superClass) return;
+  }
+  scheduleSuper(owner, base, args, pending);
+}
+
+function scheduleFields(owner: t.Class, active: Set<t.Node>, pending: Step[]) {
+  const members = owner.body.body;
+  for (let i = members.length - 1; i >= 0; i--) {
+    const field = members[i];
+    if (!instanceField(field) || !field.value) continue;
+    active.add(field);
+    pending.push(field.value);
+  }
+}
+
+function scheduleChildren(node: AstNode, pending: Step[]) {
+  // The body of an immediately invoked function follows all its arguments.
+  if (isCall(node)) {
+    const fn = unwrap(node.callee);
+    if (t.isFunction(fn)) {
+      if (!fn.generator) scheduleCall(fn, node.arguments, pending);
+      scheduleNodes(pending, node.arguments);
+      return;
+    }
+  }
+  const children: AstNode[] = [];
+  forEachChild(node, (child) => {
+    if (!runsLater(node, child)) children.push(child);
+  });
+  scheduleNodes(pending, children);
+}
+
+function writesBinding(node: AstNode) {
+  // A class binding is truthy and non-null until it has been replaced.
+  return (
+    t.isUpdateExpression(node) ||
+    (t.isAssignmentExpression(node) && node.operator !== '||=' && node.operator !== '??=')
+  );
+}
+
+/** A write on a branch only invalidates a binding on that branch. Two names
+ * for one class expression still have different binding identities. */
+function classBindings(nodes: readonly AstNode[]) {
+  const lookup = localClassLookup(nodes);
+  let written = 0n;
+  const calls = new Map<bigint, Map<string, bigint>>();
+  // Branching constructors can represent exponentially many assignment sets.
+  // Bound snapshots by the size of the input. Further writes are uncertain,
+  // so keep the original class as a possible receiver.
+  let remaining = nodes.length;
+  function expand({ construct, args }: Construction, pending: Step[]) {
+    // Constructor defaults depend on the arguments. An implicit super call
+    // forwards the original arguments to a different class.
+    const key = `${nodeStart(construct)}:${args.length ? nodeStart(args[0]) : ''}`;
+    const results = calls.get(written) ?? new Map<string, bigint>();
+    const previous = results.get(key);
+    if (previous !== undefined) {
+      written = previous;
+      return false;
+    }
+    // Mark in progress to stop mutual construction. Cache the writes when
+    // the body finishes so another branch can replay them without rewalking it.
+    calls.set(written, results);
+    results.set(key, written);
+    pending.push({ record: results, key });
+    return true;
+  }
+  function assign(node: AstNode) {
+    for (const name of Object.keys(t.getAssignmentIdentifiers(node))) {
+      const binding = lookup(node, name);
+      if (binding && !(written & binding.bit) && remaining > 0) {
+        remaining--;
+        written |= binding.bit;
+      }
+    }
+  }
+  function resolve(expr: AstNode) {
+    const value = unwrap(expr);
+    if (t.isClass(value)) return value;
+    if (!t.isIdentifier(value)) return;
+    const binding = lookup(expr, value.name);
+    return binding && !(written & binding.bit) ? binding.owner : undefined;
+  }
+  function restore(snapshot: bigint) {
+    written = snapshot;
+  }
+  return { assign, resolve, snapshot: () => written, restore, expand };
+}
+
+/** Follow direct construction in evaluation order with an explicit worklist. */
+function constructionCheck(ast: t.File & { errors?: ParseError[] }, nodes: readonly AstNode[]) {
+  const active = new Set<t.Node>();
+  if (!nodes.some((n) => t.isClass(n)) || !nodes.some((n) => t.isNewExpression(n))) return active;
+  if (ast.errors?.some((error) => error.reasonCode === 'VarRedeclaration')) return active;
+  const { assign, resolve, snapshot, restore, expand } = classBindings(nodes);
+  const bases = new Map<t.Class, t.Class>();
+  const pending: Step[] = [ast];
+  function scheduleEffect(node: AstNode) {
+    if (t.isClass(node) && node.superClass) {
+      // extends captures the current value, even if the name changes later.
+      const base = resolve(node.superClass);
+      if (base) bases.set(node, base);
+    } else if (t.isNewExpression(node) && loadKind(node, active) === 'static') {
+      // Read the constructor now, but run it only after the arguments.
+      const owner = resolve(node.callee);
+      if (owner) pending.push({ construct: owner, args: node.arguments });
+    } else if (t.isCallExpression(node) && t.isSuper(node.callee)) {
+      const owner = enclosingClass(node);
+      if (owner) scheduleSuper(owner, bases.get(owner), node.arguments, pending);
+    } else if (writesBinding(node) && loadKind(node, active) === 'static') {
+      pending.push({ write: node });
+    }
+  }
+  function visit(node: AstNode, required = false) {
+    const { parent } = node;
+    if (!required && parent && maySkip(parent, node)) pending.push({ restore: snapshot() });
+    if (t.isForXStatement(parent) && parent.body === node) assign(parent);
+    scheduleEffect(node);
+    scheduleChildren(node, pending);
+  }
+  for (let step = pending.pop(); step; step = pending.pop()) {
+    if ('construct' in step) {
+      if (expand(step, pending)) scheduleInstance(step, bases.get(step.construct), active, pending);
+    } else if ('fields' in step) scheduleFields(step.fields, active, pending);
+    else if ('required' in step) visit(step.required, true);
+    else if ('write' in step) assign(step.write);
+    else if ('restore' in step) restore(step.restore);
+    else if ('record' in step) step.record.set(step.key, snapshot());
+    else visit(step);
+  }
+  return active;
 }
 
 const within = (outer: t.Node, inner: t.Node) =>
@@ -424,6 +599,9 @@ const within = (outer: t.Node, inner: t.Node) =>
 /** Whether `parent` can run without running `child`. */
 function maySkip(parent: AstNode, child: AstNode): boolean {
   if (t.isIfStatement(parent) || t.isConditionalExpression(parent)) return parent.test !== child;
+  if (t.isSwitchStatement(parent)) return parent.discriminant !== child;
+  if (t.isForStatement(parent)) return parent.body === child || Object.is(parent.update, child);
+  if (t.isForXStatement(parent)) return parent.right !== child;
   if (t.isLogicalExpression(parent)) return parent.left !== child;
   if (t.isAssignmentPattern(parent)) return parent.right === child;
   if (t.isAssignmentExpression(parent)) {
@@ -431,25 +609,38 @@ function maySkip(parent: AstNode, child: AstNode): boolean {
   }
   return (
     t.isLoop(parent) ||
-    t.isSwitchStatement(parent) ||
     t.isTryStatement(parent) ||
     t.isOptionalCallExpression(parent) ||
     t.isOptionalMemberExpression(parent)
   );
 }
 
-/** An earlier statement or comma operand must run on every path to the load. */
+/** Only count earlier operands that must execute on the way to this load.
+ * A call or construction itself follows its arguments, including for an IIFE
+ * whose body appears before the arguments in the source.
+ */
 function precedesLoad(suspension: AstNode, load: AstNode): boolean {
   for (let child = suspension; child.parent; child = child.parent) {
     const parent = child.parent;
-    if (t.isFunction(parent) || maySkip(parent, child)) return false;
-    if (t.isBlockStatement(parent))
-      return within(parent, load) && nodeEnd(child) <= nodeStart(load);
-    if (t.isSequenceExpression(parent) && within(parent, load)) {
-      return nodeEnd(child) <= nodeStart(load);
-    }
+    // Earlier arguments of an optional call are required if a later argument runs.
+    if (t.isOptionalCallExpression(parent) && within(parent, load))
+      return beforeOperand(parent, child, load);
+    if (t.isFunction(parent) || maySkip(parent, child) || t.isLabeledStatement(parent))
+      return false;
+    if (!within(parent, load)) continue;
+    return beforeOperand(parent, child, load);
   }
   return false;
+}
+
+function beforeOperand(parent: AstNode, child: AstNode, load: AstNode) {
+  if (parent === load) return true;
+  if (isCall(parent) && t.isFunction(unwrap(parent.callee)) && within(parent.callee, load))
+    return true;
+  // Destructuring defaults follow evaluation of the source on the right.
+  if (t.isVariableDeclarator(parent)) return Object.is(parent.init, child);
+  if (t.isAssignmentExpression(parent) && t.isPattern(parent.left)) return parent.right === child;
+  return nodeEnd(child) <= nodeStart(load);
 }
 
 /** Whether every path through `fn` itself (not a nested function) to `load` first suspends it. */
@@ -466,23 +657,21 @@ function suspendsBefore(fn: t.Function, load: AstNode): boolean {
 }
 
 /** Synchronous require and construction need no await. */
-function loadKind(node: AstNode, constructed?: ReadonlySet<t.Class>): ImportKind {
+function loadKind(node: AstNode, constructed?: ReadonlySet<t.Node>): ImportKind {
   let awaited = false;
   // After an await in an async IIFE, the rest runs once module initialization has moved on.
   let suspended = false;
   for (let child = node; child.parent; child = child.parent) {
     const parent = child.parent;
     if (runsLater(parent, child, constructed)) return 'deferred';
-    // An await around the IIFE's call makes the module wait for all of it.
-    if (t.isAwaitExpression(parent)) [awaited, suspended] = [true, false];
-    // An await in an async IIFE suspends that function. The module must await its call.
-    if (t.isFunction(parent) && parent.body === child) {
-      awaited = false;
-      if (parent.async && suspendsBefore(parent, node)) suspended = true;
-    }
+    if (t.isAwaitExpression(parent)) awaited = true;
+    // Every enclosing invocation must await a suspended inner function.
+    if (!t.isFunction(parent) || parent.body !== child) continue;
+    if (suspended && !awaited) return 'deferred';
+    awaited = false;
+    suspended ||= parent.async && suspendsBefore(parent, node);
   }
-  if (suspended) return 'deferred';
-  return t.isImportExpression(node) && !awaited ? 'deferred' : 'static';
+  return !awaited && (suspended || t.isImportExpression(node)) ? 'deferred' : 'static';
 }
 
 function rawImportOf(
@@ -688,6 +877,39 @@ function isNamedBarrel(program: t.Program) {
   );
 }
 
+// Only direct ESM imports can guarantee a replacement load. A require
+// may be conditional and TypeScript erases unused imports and `import {}`.
+function startupBuiltins(program: t.Program, text: string, nodes: readonly AstNode[]) {
+  const imports = new Map<string, string>();
+  const names = new Set<string>();
+  for (const node of program.body) {
+    if (!t.isImportDeclaration(node) || node.importKind === 'type' || !isBuiltin(node.source.value))
+      continue;
+    const name = node.source.value.replace(/^node:/, '');
+    if (namedBindings(node, false, text)?.bareImport) names.add(name);
+    for (const s of node.specifiers) {
+      if (!t.isImportSpecifier(s, { importKind: 'type' })) imports.set(s.local.name, name);
+    }
+  }
+  if (imports.size) {
+    for (const name of emittedImports(imports, nodes)) names.add(name);
+  }
+  return [...names];
+}
+
+function emittedImports(imports: Map<string, string>, nodes: readonly AstNode[]) {
+  const used = new Set<string>();
+  for (const node of nodes) {
+    if (!t.isIdentifier(node) || !imports.has(node.name)) continue;
+    const parent = node.parent;
+    if (!parent || t.isImportDeclaration(parent.parent)) continue;
+    // Even one shadowing declaration makes a proof by name unreliable.
+    if (t.isBinding(node, parent, parent.parent)) imports.delete(node.name);
+    else if (t.isReferenced(node, parent, parent.parent) && emittedUse(parent)) used.add(node.name);
+  }
+  return [...imports].filter(([local]) => used.has(local)).map(([, name]) => name);
+}
+
 function initialization(file: string, program: t.Program, packages: string[]) {
   // Only Node builtins have a known synchronous loader outside the graph.
   const builtins = packages
@@ -734,14 +956,18 @@ export function parseImportSites(
       ...(mode === 'module' && raw.kind === 'static' && namedBindings(node, barrel, text)),
     });
   }
-  return { sites, ...initialization(file, ast.program, packages) };
+  return {
+    sites,
+    startupBuiltins: startupBuiltins(ast.program, text, nodes),
+    ...initialization(file, ast.program, packages),
+  };
 }
 
 /** Keep every report location even when several imports produce one graph edge. */
 export function linkImports(
   root: string,
   file: string,
-  { sites, declarationsOnly, builtins }: ReturnType<typeof parseImportSites>,
+  { sites, declarationsOnly, builtins, startupBuiltins }: ReturnType<typeof parseImportSites>,
   sourceFiles: ReadonlySet<string>,
 ) {
   const edges = new Map<string, SourceImport>();
@@ -765,6 +991,7 @@ export function linkImports(
     dependsOnDisk,
     declarationsOnly,
     builtins,
+    startupBuiltins,
   };
 }
 
@@ -811,15 +1038,27 @@ export function describeCycle(files: readonly string[]): string {
 
 /**
  * Cycles over `static` edges only, each as its files with the first repeated
- * last. Throws when the search hits its bound, since a partial list cannot
- * vouch for new cycles.
+ * last. Return the failure separately so editors can still check layers.
  */
-export function findInitializationCycles(edges: readonly SourceImport[]): string[][] {
+export function searchInitializationCycles(edges: readonly SourceImport[]): {
+  cycles: string[][];
+  error?: Error;
+} {
   const report = findImportCycles(edges.filter((e) => e.kind === 'static'));
   if (report.enumeration !== 'complete') {
-    throw new Error(`cycle search was ${report.enumeration}; it cannot vouch for new cycles`);
+    const error = new Error(
+      `cycle search was ${report.enumeration} (limit of ${report.limit} ${report.reason}). Cannot rule out new cycles.`,
+    );
+    return { cycles: [], error };
   }
-  return report.cycles.map((cycle) => [...cycle]);
+  return { cycles: report.cycles.map((cycle) => [...cycle]) };
+}
+
+/** Architecture checks must fail if the complete cycle set is unavailable. */
+export function findInitializationCycles(edges: readonly SourceImport[]): string[][] {
+  const { cycles, error } = searchInitializationCycles(edges);
+  if (error) throw error;
+  return cycles;
 }
 
 /** A file's layer: its top folder under the scanned root. */

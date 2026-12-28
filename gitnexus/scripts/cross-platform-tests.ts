@@ -418,6 +418,8 @@ const SPAWN_CLI = [
   // Spawns tsc and compares the paths it prints with the import scanner's, so
   // drive letters, separators and temp-dir forms must hold on every runner.
   'test/unit/import-layer-boundaries.test.ts',
+  // Emit the extracted module and apply a Git patch with platform-specific paths.
+  'test/unit/import-cycle-fixes.test.ts',
 ];
 
 // Worker threads tests — exercise real worker_threads which have

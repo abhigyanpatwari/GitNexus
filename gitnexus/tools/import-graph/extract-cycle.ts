@@ -1,13 +1,13 @@
 /** Generate a reviewable cross-file patch. ESLint fixes can only touch the linted file. */
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import * as t from '@babel/types';
 import { gitExecutableAbsolute } from '../../src/storage/git.js';
 import {
   collectDescendants,
+  identifierNames,
   nodeEnd,
   nodeStart,
   nodeText,
@@ -57,14 +57,6 @@ function typeName(s: t.ImportDeclaration['specifiers'][number], statement: t.Imp
   return s.imported.name === s.local.name ? s.local.name : `${s.imported.name} as ${s.local.name}`;
 }
 
-function identifierNames(nodes: readonly t.Node[]) {
-  const names = new Set<string>();
-  for (const node of nodes) {
-    if (t.isIdentifier(node)) names.add(node.name);
-  }
-  return names;
-}
-
 function dependencies(body: t.Statement[], move: t.Statement, text: string) {
   const nodes = collectDescendants(move);
   if (nodes.some((n) => t.isMetaProperty(n) || t.isImportExpression(n))) return;
@@ -73,6 +65,8 @@ function dependencies(body: t.Statement[], move: t.Statement, text: string) {
   const others = body.filter((s) => s !== move && !t.isImportDeclaration(s));
   if (!others.every((s) => independent(s, used))) return;
   const retained = identifierNames(others.flatMap((statement) => collectDescendants(statement)));
+  // A re-export supplies no local binding for direct eval in the old module.
+  if (retained.has('eval')) return;
   const imports: string[] = [];
   const removals: Edit[] = [];
   for (const statement of body.filter((s) => t.isImportDeclaration(s))) {
@@ -169,6 +163,7 @@ function keepsTargets(
   if (!shared) return false;
   // Exactly the redirected import and the original module's re-export may point here.
   for (const [file, entry] of live) {
+    if (changes.has(file) && entry.unresolvedSpecifiers.length) return false;
     const expected = changes.has(file) && file !== shared ? 1 : 0;
     if (entry.sites.filter((s) => s.target === shared).length !== expected) return false;
   }
@@ -181,6 +176,7 @@ export function previewExtraction(
   graph: ReturnType<typeof diskGraph> = diskGraph(root),
 ): Map<string, string> {
   const before = analyse(root, graph.sourceFiles, graph.byFile);
+  if (before.cycleError) throw before.cycleError;
   const cycles = new Set([...before.cycles.keys()].map((cycle) => describeCycle(cycle)));
   const violations = new Set(before.violations.map((edge) => describeEdge(edge)));
   for (const cut of before.candidates) {
@@ -188,10 +184,9 @@ export function previewExtraction(
     const changes = propose(root, graph, cut.source, cut.target);
     if (!changes) continue;
     const { analysis, live } = overlay(root, graph, changes);
-    if (analysis.cycles.size >= cycles.size) continue;
+    if (analysis.cycleError || analysis.cycles.size >= cycles.size) continue;
     if ([...analysis.cycles.keys()].some((c) => !cycles.has(describeCycle(c)))) continue;
     if (!keepsTargets(graph, changes, live)) continue;
-    if ([...changes.keys()].some((name) => live.get(name)?.unresolvedSpecifiers.length)) continue;
     if (!analysis.violations.some((e) => !violations.has(describeEdge(e)))) return changes;
   }
   return new Map();
@@ -219,7 +214,17 @@ export function extractionPatch(root: string): string {
     }
     const diff = spawnSync(
       git,
-      ['diff', '--no-index', '--no-prefix', '--no-color', 'before', 'after'],
+      [
+        'diff',
+        '--no-index',
+        '--no-ext-diff',
+        '--no-textconv',
+        '--no-renames',
+        '--no-prefix',
+        '--no-color',
+        'before',
+        'after',
+      ],
       {
         cwd: tmp,
         encoding: 'utf8',
@@ -232,7 +237,12 @@ export function extractionPatch(root: string): string {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+const entry = process.argv[1];
+if (
+  entry &&
+  existsSync(entry) &&
+  realpathSync.native(entry) === realpathSync.native(import.meta.filename)
+) {
   const patch = extractionPatch(path.resolve(import.meta.dirname, '../../src'));
   if (patch) process.stdout.write(patch);
   else console.error('No independent function to extract from a new cycle.');

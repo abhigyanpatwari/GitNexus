@@ -60,7 +60,7 @@ function fileVersion({ dev, ino, size, mtimeNs, ctimeNs }: BigIntStats) {
 /** Read metadata and text from the same file, even if an editor replaces it.
  * Modification time alone misses a checkout that preserves timestamps.
  */
-function readSource(file: string, previous?: CacheEntry) {
+function readSource(file: string, previous?: CacheEntry): Pick<CacheEntry, 'text' | 'version'> {
   if (previous?.version && fileVersion(statSync(file, { bigint: true })) === previous.version)
     return previous;
   const fd = openSync(file, 'r');
@@ -78,6 +78,10 @@ function readSource(file: string, previous?: CacheEntry) {
   }
 }
 
+function errorCode(error: unknown) {
+  return (error as NodeJS.ErrnoException | null)?.code;
+}
+
 function cacheEntry(
   root: string,
   file: string,
@@ -86,7 +90,7 @@ function cacheEntry(
   previous?: CacheEntry,
 ): CacheEntry {
   const saved = readSource(path.join(root, file), previous);
-  if (saved === previous) {
+  if (previous && saved === previous) {
     if (sameFiles && !previous.dependsOnDisk) return previous;
     const linked = scanner.linkImports(root, file, previous, sourceFiles);
     if (linked.sites.every((s, i) => s.target === previous.sites[i].target)) return previous;
@@ -97,12 +101,12 @@ function cacheEntry(
     parsed = scanner.parseImportSites(file, saved.text);
   } catch (error) {
     // ESLint reports the syntax error in the file. Warn its importers too.
-    if ((error as { code?: string } | null)?.code !== 'BABEL_PARSER_SYNTAX_ERROR') throw error;
+    if (errorCode(error) !== 'BABEL_PARSER_SYNTAX_ERROR') throw error;
   }
   const linked = scanner.linkImports(
     root,
     file,
-    parsed ?? { sites: [], declarationsOnly: false, builtins: [] },
+    parsed ?? { sites: [], declarationsOnly: false, builtins: [], startupBuiltins: [] },
     sourceFiles,
   );
   return { ...saved, unparsed: !parsed, ...linked };
@@ -140,10 +144,12 @@ export function analyse(
   const edges = [...files.values()].flatMap((entry) => entry.edges);
   const acceptedEdges = new Set(baseline.BASELINE_LAYER_VIOLATIONS);
   const layers = scanner.analyzeLayers(edges, baseline.LOWER_LAYER, baseline.UPPER_LAYERS);
+  const { cycles, error: cycleError } = scanner.searchInitializationCycles(edges);
   return {
     ...layers,
     violations: layers.violations.filter((e) => !acceptedEdges.has(scanner.describeEdge(e))),
-    ...planCycleFixes(scanner.findInitializationCycles(edges), files, root, sources),
+    cycleError,
+    ...planCycleFixes(cycles, files, root, sources),
   };
 }
 
@@ -159,6 +165,7 @@ interface Finding {
 interface ImportGraph {
   layer: Finding[];
   cycles: Finding[];
+  cycleError?: Error;
 }
 
 /** A missing target or an unparseable file can hide both layer violations and cycles. */
@@ -183,7 +190,8 @@ function uncheckedImports(graph: DiskGraph, file: string, own: FileImports): Fin
 function fixingImporter(graph: DiskGraph, file: string, { source, edits }: Cut) {
   if (!edits || source === file) return;
   const importer = graph.byFile.get(source);
-  if (importer && !importer.text.includes('eslint-disable')) return path.join(graph.root, source);
+  if (importer && !/\/[*/]\s*eslint(?:-disable|\s)/.test(importer.text))
+    return path.join(graph.root, source);
 }
 
 /** Match each finding to its original sites, including repeated imports of the same target. */
@@ -218,7 +226,7 @@ function findings(
       cycles.push({ site, messageId: 'cycle', data, edits, fixedBy });
     }
   }
-  return { layer, cycles };
+  return { layer, cycles, cycleError: analysis.cycleError };
 }
 
 /** Preview edits together. A new file can redirect any saved import, including a package main. */
@@ -240,6 +248,7 @@ export function overlay(root: string, graph: DiskGraph, changes: ReadonlyMap<str
 function liveImports(root: string, file: string, text: string, graph: DiskGraph) {
   const cached = graph.byFile.get(file);
   if (cached?.text === text) {
+    if (cached.unparsed) return parseFailure(file);
     graph.analysis ??= analyse(root, graph.sourceFiles, graph.byFile);
     return findings(graph, file, cached, graph.analysis);
   }
@@ -249,18 +258,32 @@ function liveImports(root: string, file: string, text: string, graph: DiskGraph)
   return findings(graph, file, own, analysis);
 }
 
+const parseFailure = (file: string) =>
+  new Error(`The import scanner could not parse ${file}. Check its syntax.`);
+
 export function importGraphFor(
   filename: string,
   source: { readonly text: string },
   rootPath = SOURCE_ROOT,
   mode?: LintMode,
-): ImportGraph | undefined {
+): ImportGraph | Error | undefined {
   const root = realPath(rootPath);
   const file = path.relative(root, realPath(filename)).split(path.sep).join('/');
   if (file.startsWith('../') || path.isAbsolute(file) || !scanner.SOURCE_FILE.test(file)) {
     return undefined;
   }
-  const graph = diskGraph(root, mode);
-  if (scanner.isShadowedDeclaration(file, graph.sourceFiles)) return undefined;
-  return liveImports(root, file, source.text, graph);
+  // An editor can rename or delete a file between directory listing and open.
+  // Retry with a fresh list once, never with a partially refreshed graph.
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const graph = diskGraph(root, mode);
+      if (scanner.isShadowedDeclaration(file, graph.sourceFiles)) return undefined;
+      return liveImports(root, file, source.text, graph);
+    } catch (error) {
+      const code = errorCode(error);
+      if (code === 'BABEL_PARSER_SYNTAX_ERROR') return parseFailure(file);
+      if (!['ENOENT', 'ENOTDIR', 'EISDIR'].includes(code ?? '')) throw error;
+      if (attempt) return new Error('Source files changed during import analysis. Retry linting.');
+    }
+  }
 }

@@ -44,7 +44,7 @@ jobs:
           cache: npm
           cache-dependency-path: package-lock.json
       - run: npm ci --ignore-scripts
-      # The import boundary rules load gitnexus's own scanner (tsx, Babel 8).
+      # The local ESLint rules load the CLI import scanner and its Babel 8 parser.
       - uses: ./.github/actions/setup-gitnexus
         with:
           lifecycle-scripts: 'false'
@@ -119,6 +119,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # Only the checker and workflow definitions are needed for this job.
+          sparse-checkout: |
+            .github/scripts
+            .github/workflows
       - name: Validate workflow concurrency convention
         shell: bash
         run: |

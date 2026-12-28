@@ -1,30 +1,18 @@
 import assert from 'node:assert/strict';
-import {
-  mkdirSync,
-  mkdtempSync,
-  realpathSync,
-  rmSync,
-  symlinkSync,
-  utimesSync,
-  writeFileSync,
-} from 'node:fs';
+import { mkdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { after, describe, it, type TestContext } from 'node:test';
+import { after, describe, it } from 'node:test';
 import tsParser from '@typescript-eslint/parser';
 import { Linter, RuleTester } from 'eslint';
-import { writeImportGraphFixture } from '../gitnexus/test/fixtures/import-graph-fixture.ts';
+import { ruleFixture, tempDir } from '../gitnexus/test/fixtures/import-graph-fixture.ts';
 import rule from './import-layer-boundary.ts';
 
 RuleTester.describe = describe;
 RuleTester.it = it;
 
 // core/entry.ts -> neutral/bridge.mjs (the .mts) -> cli/run.ts -> core, and more: see the fixture.
-const root = writeImportGraphFixture();
-after(() => rmSync(root, { recursive: true, force: true }));
-
-const options = [{ root }];
-const fixtureFile = (file: string) => path.join(root, file);
+const { root, options, fixtureFile } = ruleFixture(after);
 const layer = (line: number) => ({ messageId: 'layer', line });
 const unresolved = (line: number) => ({ messageId: 'unresolved', line });
 /** A flat config running only this rule on `scanRoot`, plus any `extraRules`. */
@@ -34,12 +22,6 @@ const lintConfig = (scanRoot: string, extraRules: Linter.RulesRecord = {}): Lint
   plugins: { gitnexus: { rules: { 'import-layer-boundary': rule } } },
   rules: { ...extraRules, 'gitnexus/import-layer-boundary': ['error', { root: scanRoot }] },
 });
-/** A new temp dir, in its long canonical form, deleted after test `t`. */
-const tempDir = (t: TestContext) => {
-  const dir = realpathSync.native(mkdtempSync(path.join(os.tmpdir(), 'import-rules-')));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  return dir;
-};
 
 new RuleTester({ languageOptions: { parser: tsParser } }).run('import-layer-boundary', rule, {
   valid: [
@@ -172,6 +154,9 @@ new RuleTester({ languageOptions: { parser: tsParser } }).run('import-layer-boun
 
 describe('a long-running ESLint process', () => {
   it('refreshes an importer when a dependency appears and when its timestamp is preserved', (t) => {
+    // Force the metadata cache path, even for files just created by this test.
+    const future = performance.now() + 60_000;
+    t.mock.method(performance, 'now', () => future);
     // An editor keeps one process; a new file can change what an unchanged import resolves to.
     const dir = tempDir(t);
     mkdirSync(path.join(dir, 'core'));
@@ -191,6 +176,7 @@ describe('a long-running ESLint process', () => {
     writeFileSync(dependency, "import '../cli/c.js';");
     utimesSync(dependency, timestamp, timestamp);
     writeFileSync(path.join(dir, 'cli', 'c.ts'), '');
+    assert.deepEqual(lint(), ['layer']);
     assert.deepEqual(lint(), ['layer']);
 
     writeFileSync(dependency, 'export const n = 123;');

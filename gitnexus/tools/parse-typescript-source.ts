@@ -9,6 +9,7 @@ import { parse, type ParserOptions } from '@babel/parser';
 import {
   VISITOR_KEYS,
   isBinaryExpression,
+  isIdentifier,
   isNode,
   isStringLiteral,
   isTemplateLiteral,
@@ -68,6 +69,19 @@ export function collectDescendants(node: Node): AstNode[] {
     if (parent) out.push(child);
   });
   return out;
+}
+
+/** Collect names in one pass, optionally selecting a child before checking its kind. */
+export function identifierNames(
+  nodes: readonly Node[],
+  select: (node: Node) => Node | null | undefined = (node) => node,
+) {
+  const names = new Set<string>();
+  for (const node of nodes) {
+    const id = select(node);
+    if (isIdentifier(id)) names.add(id.name);
+  }
+  return names;
 }
 
 export function staticMemberName(

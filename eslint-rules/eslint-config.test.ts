@@ -15,6 +15,16 @@ describe('the repo flat config', () => {
     assert.equal(await eslint.isPathIgnored(`.worktrees/other/${file}`), true);
   });
 
+  it('enables both import checks for every supported source extension', async () => {
+    for (const ext of ['ts', 'tsx', 'mts', 'cts', 'd.ts', 'd.mts', 'd.cts']) {
+      const file = `gitnexus/src/core/file.${ext}`;
+      const config = await eslint.calculateConfigForFile(file);
+      assert.equal(config?.rules['gitnexus/import-layer-boundary']?.[0], 2, file);
+      assert.equal(config?.rules['gitnexus/no-static-import-cycle']?.[0], 2, file);
+    }
+    assert.equal(await eslint.isPathIgnored('gitnexus/src/coverage/example.ts'), true);
+  });
+
   it('runs the import boundary rules on source declaration files', async () => {
     const [result] = await eslint.lintText(
       "export type { StartMessage } from '../server/analyze-worker-protocol.js';\n",

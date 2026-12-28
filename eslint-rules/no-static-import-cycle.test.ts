@@ -1,21 +1,15 @@
 import assert from 'node:assert/strict';
-import { rmSync } from 'node:fs';
-import path from 'node:path';
 import { after, describe, it } from 'node:test';
 import tsParser from '@typescript-eslint/parser';
 import { Linter, RuleTester } from 'eslint';
-import { writeImportGraphFixture } from '../gitnexus/test/fixtures/import-graph-fixture.ts';
+import { ruleFixture } from '../gitnexus/test/fixtures/import-graph-fixture.ts';
 import rule from './no-static-import-cycle.ts';
 
 RuleTester.describe = describe;
 RuleTester.it = it;
 
 // core/entry.ts -> neutral/bridge.mjs (the .mts) -> cli/run.ts -> core, and more: see the fixture.
-const root = writeImportGraphFixture();
-after(() => rmSync(root, { recursive: true, force: true }));
-
-const options = [{ root }];
-const fixtureFile = (file: string) => path.join(root, file);
+const { root, options, fixtureFile } = ruleFixture(after);
 const cycle = { messageId: 'cycle', line: 1 };
 
 new RuleTester({ languageOptions: { parser: tsParser } }).run('no-static-import-cycle', rule, {
