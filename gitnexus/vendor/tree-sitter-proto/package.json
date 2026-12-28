@@ -1,7 +1,7 @@
 {
   "name": "tree-sitter-proto",
   "version": "0.6.1-gd3bef82",
-  "description": "tree-sitter grammar for protobuf — ABI 14 build from coder3101/tree-sitter-proto latest grammar.js, compatible with tree-sitter 0.25",
+  "description": "Protocol Buffers grammar for tree-sitter",
   "repository": "https://github.com/coder3101/tree-sitter-proto",
   "license": "MIT",
   "main": "bindings/node",
