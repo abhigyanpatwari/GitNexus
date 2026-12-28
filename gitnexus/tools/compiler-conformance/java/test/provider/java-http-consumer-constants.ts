@@ -102,6 +102,41 @@ public class ConsumerService {
     );
   });
 
+  it('resolves a constant through a package import, with or without other classes in the package', async () => {
+    const consumer = (name: string) => `package com.example.web;
+import com.example.paths.*;
+import org.springframework.web.client.RestTemplate;
+public class ${name} {
+  String call(RestTemplate rest) { return rest.getForObject(Paths.ORDERS, String.class); }
+}
+`;
+    for (const sibling of [false, true]) {
+      const dir = path.join(tmpDir, `package-import-${sibling}`);
+      const write = (rel: string, source: string) => {
+        const file = path.join(dir, 'src/main/java/com/example', rel);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, source);
+      };
+      write(
+        'paths/Paths.java',
+        'package com.example.paths;\npublic class Paths { public static final String ORDERS = "/api/orders"; }\n',
+      );
+      write('web/Caller.java', consumer('Caller'));
+      // A constant of the package adds its class to the names the caller can use.
+      if (sibling)
+        write(
+          'web/Local.java',
+          'package com.example.web;\nclass Local { static final String X = "/x"; }\n',
+        );
+      const contracts = await extractHttpContracts(dir);
+      assert.deepEqual(
+        contracts.filter((c) => c.role === 'consumer').map((c) => c.contractId),
+        ['http::GET::/api/orders'],
+        `sibling: ${sibling}`,
+      );
+    }
+  });
+
   it('rejects unsupported runtime expressions and ambiguous partial concats conservatively', async () => {
     const dir = path.join(tmpDir, 'const-negative');
     fs.mkdirSync(path.join(dir, 'src'), { recursive: true });

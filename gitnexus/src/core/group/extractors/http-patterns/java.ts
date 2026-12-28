@@ -1176,10 +1176,10 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
       }
       const merged = new Map(base);
       merged.set(effectiveFileRel, {
+        ...mc,
         literals: mc?.literals ?? new Map(),
         exprs: mc?.exprs ?? new Map(),
         imports: extraImports,
-        wildcardImports: mc?.wildcardImports,
       });
       consumerFoldConstants = merged;
       return consumerFoldConstants;

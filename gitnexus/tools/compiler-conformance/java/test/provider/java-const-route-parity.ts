@@ -1632,6 +1632,143 @@ public class Mixed {
     assert.deepEqual(ingestionRoutes(files), expected);
   });
 
+  // `RequestMappingHandlerMapping` of Spring MVC 6.1.14 registers each non-empty list. javac 21
+  // rejects the sources of the empty ones, except the class that two modules declare.
+  const PACKAGE_IMPORTS = {
+    'src/main/java/api/paths/Paths.java': `package api.paths;
+public final class Paths {
+  public static final String ORDERS = "/orders";
+  public static final class V2 { public static final String ORDERS = "/v2/orders"; }
+}`,
+    'src/main/java/api/more/Derived.java': `package api.more;
+import api.paths.*;
+public interface Derived { String ITEMS = Paths.ORDERS + "/items"; }`,
+    'src/main/java/api/other/Paths.java': `package api.other;
+public final class Paths { public static final String ORDERS = "/other"; }`,
+    'src/main/java/api/own/Paths.java': `package api.own;
+class Paths { static final String ORDERS = "/own"; }`,
+    'a/src/main/java/twice/Shared.java': `package twice;
+public class Shared { public static final String X = "/a"; }`,
+    'b/src/main/java/twice/Shared.java': `package twice;
+public class Shared { public static final String X = "/b"; }`,
+    'src/main/java/alone/Shared.java': `package alone;
+public class Shared { public static final String X = "/alone"; }`,
+  };
+  for (const [label, pkg, imports, body, expected] of [
+    ['a class', 'web', 'import api.paths.*;', 'Paths.ORDERS', ['GET /orders']],
+    ['a nested class', 'web', 'import api.paths.*;', 'Paths.V2.ORDERS', ['GET /v2/orders']],
+    [
+      'an interface whose constant is built the same way',
+      'web',
+      'import api.more.*;',
+      'Derived.ITEMS',
+      ['GET /orders/items'],
+    ],
+    [
+      'one of two packages',
+      'web',
+      'import api.more.*; import api.paths.*;',
+      'Paths.ORDERS',
+      ['GET /orders'],
+    ],
+    [
+      'a package that a single-type import overrides',
+      'web',
+      'import api.paths.*; import api.other.Paths;',
+      'Paths.ORDERS',
+      ['GET /other'],
+    ],
+    [
+      'a package whose class the own package also declares',
+      'api.own',
+      'import api.paths.*;',
+      'Paths.ORDERS',
+      ['GET /own'],
+    ],
+    [
+      'two packages that both declare the class',
+      'web',
+      'import api.paths.*; import api.other.*;',
+      'Paths.ORDERS',
+      [],
+    ],
+    ['a package that two modules declare', 'web', 'import twice.*;', 'Shared.X', []],
+    [
+      'a package that two modules declare, beside another one',
+      'web',
+      'import alone.*; import twice.*;',
+      'Shared.X',
+      [],
+    ],
+    ['the parent package', 'web', 'import api.*;', 'Paths.ORDERS', []],
+    ['the member types of the class only', 'web', 'import api.paths.Paths.*;', 'Paths.ORDERS', []],
+  ] as const) {
+    it(`reads a constant through a package import: ${label}`, async () => {
+      await assertWorkerAndGroup(
+        {
+          ...PACKAGE_IMPORTS,
+          [`src/main/java/${pkg.replaceAll('.', '/')}/Ctl.java`]: `package ${pkg};
+import ${web}.*;
+${imports}
+@RestController
+public class Ctl { @GetMapping(${body}) public String get() { return ""; } }`,
+        },
+        [...expected],
+      );
+    });
+  }
+
+  it('joins a Kafka producer and listener whose topic comes through a package import', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'java-package-import-topic-'));
+    try {
+      writeFixtureRepo(root, {
+        'src/main/java/api/paths/Topics.java': `package api.paths;
+public final class Topics { public static final String CREATED = "orders.created"; }`,
+        'src/main/java/web/Listener.java': `package web;
+import api.paths.Topics;
+import org.springframework.kafka.annotation.KafkaListener;
+class Listener { @KafkaListener(topics = Topics.CREATED) void on(String order) {} }`,
+        'src/main/java/web/Producer.java': `package web;
+import api.paths.*;
+import org.springframework.kafka.core.KafkaTemplate;
+class Producer {
+  KafkaTemplate<String, String> kafkaTemplate;
+  void send(String order) { kafkaTemplate.send(Topics.CREATED, order); }
+}`,
+      });
+      const { graph } = await runPipelineFromRepo(root, () => {}, { workerPoolSize: 1 });
+      const topics = [...graph.iterNodes()].filter((n) => n.label === 'Destination');
+      assert.deepEqual(
+        topics.map((n) => n.properties.name),
+        ['orders.created'],
+      );
+      const linked = [...graph.iterRelationships()].filter((e) => e.targetId === topics[0].id);
+      assert.deepEqual(linked.map((e) => e.type).sort(compareCodeUnits), [
+        'CONSUMES_FROM',
+        'PUBLISHES_TO',
+      ]);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps a nested class ahead of the one a package import supplies', async () => {
+    await assertWorkerAndGroup(
+      {
+        ...PACKAGE_IMPORTS,
+        'src/main/java/web/Ctl.java': `package web;
+import ${web}.*;
+import api.paths.*;
+@RestController
+public class Ctl {
+  static class Paths { static final String ORDERS = "/nested"; }
+  @GetMapping(Paths.ORDERS) public String get() { return ""; }
+}`,
+      },
+      ['GET /nested'],
+    );
+  });
+
   it('never borrows a same-named class from an unrelated package', async () => {
     const files = {
       'src/main/java/probe8/Consts.java': `package probe8;

@@ -29,6 +29,7 @@
  * Import shapes consumed:
  *   import com.winning.opt.diagnosis.api.constants.ApiPathConstants;
  *   import static com.winning.opt.diagnosis.api.constants.ApiPathConstants.API_CIS_V1;
+ *   import com.winning.opt.diagnosis.api.constants.*;
  *
  * Keying (KTD4 parity with the Python binding): the repo map is keyed by
  * unique POSIX file path. A Java import `com.a.b.CONSTS` resolves to the file
@@ -62,6 +63,8 @@ export interface JavaModuleConstants extends ModuleConstants {
   readonly javaPackage: string;
   /** Simple names of the file's top-level types: the members it adds to its package. */
   readonly javaTopLevelTypes: ReadonlySet<string>;
+  /** What `import a.b.*;` names, without `.*`: a package, or a type that matches none. */
+  readonly javaPackageImports: readonly string[];
   /** The worker retains declaration-only entries under this shared key. */
   readonly topLevelDeclarations: ReadonlySet<string>;
   /** Simple names for callers without a reference site. */
@@ -306,6 +309,7 @@ export function extractJavaModuleConstants(tree: Parser.Tree): JavaModuleConstan
   // On-demand static imports (`import static a.b.C.*`) — expanded post-map
   // by expandJavaWildcardStaticImports below.
   const wildcardImports: string[] = [];
+  const javaPackageImports: string[] = [];
 
   const declarations = newJavaDeclarations();
   const javaTypes = new Map<string, Map<string, readonly Operand[] | null>>();
@@ -329,6 +333,8 @@ export function extractJavaModuleConstants(tree: Parser.Tree): JavaModuleConstan
           if (text.length > 0 && !wildcardImports.includes(text)) {
             wildcardImports.push(text);
           }
+        } else if (isWildcard) {
+          javaPackageImports.push(text);
         } else {
           const lastDot = text.lastIndexOf('.');
           const fqn = text.slice(0, lastDot);
@@ -443,6 +449,7 @@ export function extractJavaModuleConstants(tree: Parser.Tree): JavaModuleConstan
     wildcardImports,
     unfoldableDeclarations,
     ...declarations,
+    javaPackageImports,
     topLevelDeclarations: declarations.javaTopLevelTypes,
     javaTypes,
   };
@@ -493,7 +500,8 @@ function javaDeclarationsOf(mc: ModuleConstants | undefined): JavaModuleConstant
     typeof facts?.javaPackage !== 'string' ||
     !(facts.javaTopLevelTypes instanceof Set) ||
     !(facts.javaDeclaredTypes instanceof Set) ||
-    !(facts.javaTypes instanceof Map)
+    !(facts.javaTypes instanceof Map) ||
+    !Array.isArray(facts.javaPackageImports)
   ) {
     return null;
   }
@@ -519,8 +527,11 @@ function packageTypesOf(repo: RepoConstants): JavaConstantIndex['byPackage'] {
   return byPackage;
 }
 
-/** Match a declared package and top-level name, independent of the source path. */
-function samePackageTypeFile(
+/**
+ * Match a declared package and top-level name, independent of the source path. A type of the
+ * file's own package shadows one that a package import supplies (JLS 6.4.1).
+ */
+function packageTypeFile(
   fileKey: string,
   typeName: string,
   state: JavaFoldState,
@@ -538,7 +549,15 @@ function samePackageTypeFile(
       unfoldableDeclarationsOf(mc).has(typeName))
   )
     return undefined;
-  return state.index.byPackage.get(facts.javaPackage)?.get(typeName);
+  const { byPackage } = state.index;
+  const own = byPackage.get(facts.javaPackage)?.get(typeName);
+  if (own !== undefined) return own;
+  const imported = new Set<string | null>();
+  for (const name of facts.javaPackageImports) {
+    const file = byPackage.get(name)?.get(typeName);
+    if (file !== undefined) imported.add(file);
+  }
+  return imported.size > 1 ? null : [...imported][0];
 }
 
 /** An explicit import binds the head even when the member cannot be folded. */
@@ -557,7 +576,7 @@ function resolveImportedMember(
 }
 
 /** Keep the complete owner: Paths.Api.X and Paths.Internal.Api.X are distinct. */
-function resolveSamePackageMember(
+function resolvePackageMember(
   fileKey: string,
   head: string,
   tail: string,
@@ -565,7 +584,7 @@ function resolveSamePackageMember(
   depth: number,
   owner: string | undefined,
 ): string | null | undefined {
-  const target = samePackageTypeFile(fileKey, head, state, owner);
+  const target = packageTypeFile(fileKey, head, state, owner);
   if (target === undefined || target === null) return target;
   return resolveWithState(target, `${head}.${tail}`, state, depth + 1);
 }
@@ -657,8 +676,8 @@ function computeJavaFold(
     const tail = name.slice(dot + 1);
     const imported = resolveImportedMember(fileKey, head, tail, state, depth);
     if (imported !== undefined) return imported;
-    const samePackage = resolveSamePackageMember(fileKey, head, tail, state, depth, owner);
-    if (samePackage !== undefined) return samePackage;
+    const packaged = resolvePackageMember(fileKey, head, tail, state, depth, owner);
+    if (packaged !== undefined) return packaged;
 
     // Try the longest class prefix of a fully qualified reference.
     const parts = name.split('.');
