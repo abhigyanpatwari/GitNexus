@@ -9,6 +9,7 @@ import { interpretPhpImport } from './interpret.js';
 import { asciiLowerCase, type PhpNameContext } from './qualified-function.js';
 import { normalizeQualifiedName } from '../../utils/qualified-name.js';
 import { normalizeSymfonyInjectionType } from './symfony.js';
+import { staticPhpString } from './laravel-view-calls.js';
 
 type ScopedPhpImports = ReadonlyMap<number, readonly ParsedImport[]>;
 
@@ -524,20 +525,9 @@ function containerCallArguments(
 
 function opaqueStringAbstractKey(abstractNode: SyntaxNode | null): string | null {
   if (!abstractNode) return null;
-  let raw: string | null = null;
-  if (abstractNode.type === 'string') {
-    raw = abstractNode.text.slice(1, -1);
-  } else if (
-    abstractNode.type === 'encapsed_string' &&
-    abstractNode.namedChildren.every(
-      (c) => c.type === 'string_content' || c.type === 'escape_sequence' || c.type === 'comment',
-    )
-  ) {
-    raw = abstractNode.text.slice(1, -1);
-  }
+  const raw = staticPhpString(abstractNode);
   if (raw === null) return null;
-  const unescaped = raw.replace(/\\\\/g, '\\').replace(/^\\+/, '');
-  const normalized = normalizeQualifiedName(unescaped);
+  const normalized = normalizeQualifiedName(raw.replace(/^\\+/, ''));
   return normalized.length > 0 ? abstractBindingKeyFromFqn(normalized) : null;
 }
 function abstractFqnFromNode(
@@ -671,24 +661,36 @@ function unwrapParentheses(node: SyntaxNode): SyntaxNode {
   return current;
 }
 
+function parsePhpIntegerLiteral(raw: string): number | null {
+  const clean = raw.replaceAll('_', '');
+  let n: number;
+  if (/^0x[0-9a-f]+$/i.test(clean)) {
+    n = Number.parseInt(clean.slice(2), 16);
+  } else if (/^0b[01]+$/i.test(clean)) {
+    n = Number.parseInt(clean.slice(2), 2);
+  } else if (/^0o[0-7]+$/i.test(clean)) {
+    n = Number.parseInt(clean.slice(2), 8);
+  } else if (/^0[0-7]+$/.test(clean)) {
+    n = Number.parseInt(clean.slice(1), 8);
+  } else if (/^(?:0|[1-9]\d*)$/.test(clean)) {
+    n = Number.parseInt(clean, 10);
+  } else {
+    return null;
+  }
+  return Number.isSafeInteger(n) ? n : null;
+}
+
 function phpArrayEntryKey(
   keyNode: SyntaxNode,
 ): { readonly key: string; readonly intValue: number | null } | null {
   const unwrapped = unwrapParentheses(keyNode);
   if (unwrapped.type === 'integer') {
-    const n = Number(unwrapped.text);
-    if (!Number.isSafeInteger(n)) return null;
+    const n = parsePhpIntegerLiteral(unwrapped.text);
+    if (n === null) return null;
     return { key: `i:${n}`, intValue: n };
   }
-  if (
-    unwrapped.type === 'string' ||
-    (unwrapped.type === 'encapsed_string' &&
-      unwrapped.namedChildren.every(
-        (c) => c.type === 'string_content' || c.type === 'escape_sequence' || c.type === 'comment',
-      ))
-  ) {
-    const strKey = arrayKeyText(unwrapped);
-    if (strKey === null) return null;
+  const strKey = staticPhpString(unwrapped);
+  if (strKey !== null) {
     if (/^(?:0|-?[1-9]\d*)$/.test(strKey)) {
       const n = Number(strKey);
       if (Number.isSafeInteger(n)) return { key: `i:${n}`, intValue: n };
@@ -703,16 +705,19 @@ export function extractClassConstantFqns(arrayNode: SyntaxNode, context: PhpName
   if (arrayNode.type !== 'array_creation_expression') return [];
   const byKey = new Map<string, string | null>();
   let nextIntKey = 0;
+  let hasUnknownIntOffset = false;
   for (const elem of arrayNode.namedChildren) {
     if (elem.type !== 'array_element_initializer') continue;
     const parts = elem.namedChildren.filter((child) => child.type !== 'comment');
     if (parts.length === 0 || parts.length > 2) continue;
     if (parts.length === 1 && parts[0]!.type === 'variadic_unpacking') {
       byKey.clear();
+      hasUnknownIntOffset = true;
       continue;
     }
     let key: string;
     if (parts.length === 1) {
+      if (hasUnknownIntOffset) continue;
       key = `i:${nextIntKey}`;
       nextIntKey++;
     } else {
@@ -748,8 +753,7 @@ export function extractClassConstantFqns(arrayNode: SyntaxNode, context: PhpName
 }
 
 function arrayKeyText(keyNode: SyntaxNode): string | null {
-  if (keyNode.type !== 'string' && keyNode.type !== 'encapsed_string') return null;
-  return keyNode.text.replace(/['"]/g, '');
+  return staticPhpString(keyNode);
 }
 
 function topLevelReturnStatements(rootNode: SyntaxNode): SyntaxNode[] {

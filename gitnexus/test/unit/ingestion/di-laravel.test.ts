@@ -183,6 +183,31 @@ return [
         'bootstrap/providers.php',
       ),
     ).toEqual([]);
+
+    expect(
+      parseRegisteredProvidersFromTree(
+        parse(
+          '<?php return [010 => App\\Providers\\OldProvider::class, 8 => App\\Providers\\NewProvider::class];',
+        ),
+        'bootstrap/providers.php',
+      ),
+    ).toEqual(['App.Providers.NewProvider']);
+
+    expect(
+      parseRegisteredProvidersFromTree(
+        parse('<?php return [...$other, App\\Providers\\A::class, 1 => App\\Providers\\B::class];'),
+        'bootstrap/providers.php',
+      ),
+    ).toEqual(['App.Providers.B']);
+
+    const quotedKeyConfig = `<?php
+return [
+  'providers' => [App\\Providers\\RealProvider::class],
+  'provi"ders' => [App\\Providers\\DecoyProvider::class],
+];`;
+    expect(parseRegisteredProvidersFromTree(parse(quotedKeyConfig), 'config/app.php')).toEqual([
+      'App.Providers.RealProvider',
+    ]);
   });
 
   it('drops competing unconditional bindings for the same abstract', () => {
@@ -700,6 +725,8 @@ class AppServiceProvider extends ServiceProvider {
   public function register(): void {
     $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Audit::class);
     $this->app->bind('App\\\\Contracts\\\\Logger', \\App\\Services\\Debug::class);
+    $this->app->bind(\\App\\Contracts\\Clock::class, \\App\\Services\\SystemClock::class);
+    $this->app->bind("\\x41pp\\\\Contracts\\\\Clock", \\App\\Services\\OtherClock::class);
   }
 }`;
     const res = extractLaravelBindingsFromSource(
@@ -710,6 +737,7 @@ class AppServiceProvider extends ServiceProvider {
     );
     expect(res.bindings).toEqual([]);
     expect(res.uncertainAbstracts.has('app.contracts.logger')).toBe(true);
+    expect(res.uncertainAbstracts.has('app.contracts.clock')).toBe(true);
   });
 
   it('scopes use imports per PHP namespace block and prevents cross-namespace alias leaks', () => {
