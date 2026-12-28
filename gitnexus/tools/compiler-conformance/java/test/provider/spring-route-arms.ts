@@ -35,9 +35,16 @@ const HEAD = 'import org.springframework.web.bind.annotation.*;\n';
 const CLASS = (mapping: string, body = '@GetMapping("/m") String m() { return ""; }') =>
   `${HEAD}@RestController ${mapping} class A { ${body} }`;
 
+/** A prefix the parse phase still has to fold is shown by its reference, as `<P.X>`. */
 const ingestion = (source: string) =>
   extractSpringRoutes(parse(source), 'A.java')
-    .map((route) => `${route.httpMethod} ${route.prefix ?? ''}${route.routePath}`)
+    .map((route) => {
+      const references = route.prefixOperands?.map((op) =>
+        op.kind === 'ref' ? op.name : op.value,
+      );
+      const prefix = references ? `<${references.join('+')}>` : (route.prefix ?? '');
+      return `${route.httpMethod} ${prefix}${route.routePath}`;
+    })
     .sort(compareCodeUnits);
 
 describe('Spring class-prefix reader: ingestion routes and shared types', () => {
@@ -81,9 +88,9 @@ describe('Spring class-prefix reader: ingestion routes and shared types', () => 
     ],
     ['an empty array', CLASS('@RequestMapping({})'), ['GET /m'], [], false],
     [
-      'matching partial aliases keep readable arms',
+      'matching partial aliases keep one copy of each arm',
       CLASS('@RequestMapping(path={"/a", P.X}, value={"/a", P.X})'),
-      ['GET /a/m'],
+      ['GET /a/m', 'GET <P.X>/m'],
       ['/a'],
       true,
     ],
@@ -116,23 +123,23 @@ describe('Spring class-prefix reader: ingestion routes and shared types', () => 
       false,
     ],
     [
-      'a prefix array with a constant keeps the readable arm',
+      'a prefix array with a constant defers that arm',
       CLASS('@RequestMapping({"/a", P.X})'),
-      ['GET /a/m'],
+      ['GET /a/m', 'GET <P.X>/m'],
       ['/a'],
       true,
     ],
     [
-      'a prefix array with a constant first keeps the readable arm',
+      'a prefix array with a constant first defers that arm',
       CLASS('@RequestMapping({P.X, "/a"})'),
-      ['GET /a/m'],
+      ['GET /a/m', 'GET <P.X>/m'],
       ['/a'],
       true,
     ],
     [
-      'a prefix array of constants publishes nothing',
-      CLASS('@RequestMapping({P.X, P.Y})'),
-      [],
+      'a prefix array of constants defers every arm',
+      CLASS('@RequestMapping({P.X, P.Y + "/y"})'),
+      ['GET <P.X>/m', 'GET <P.Y+/y>/m'],
       [],
       true,
     ],
@@ -396,6 +403,28 @@ class P { static final String E = ""; }
       ['GET', '', '', 'file'],
     ]);
   });
+
+  // `A` serves "" under its array, `B` a constant that folds to "". Neither file nor annotation
+  // import says whose `@RequestMapping` it is, so `@Composed` can hide another prefix of `B`.
+  for (const [arms, ownPrefix, target] of [
+    ['{"/a", P.X}', '', 'file'],
+    ['{P.X, P.Y}', '', 'file'],
+    ['{"", P.X}', '', 'unresolved'],
+    ['{"/a", P.X}', '@RequestMapping("/b")', 'unresolved'],
+    ['{"/a", P.X}', '@RequestMapping(P.Y)', 'unresolved'],
+  ]) {
+    it(`leaves the empty constant path of ${ownPrefix || 'a type without prefix'} ${target} beside ${arms}`, () => {
+      const source = `@RestController @RequestMapping(${arms}) class A { @GetMapping("") String root() { return ""; } }
+@Composed @RestController ${ownPrefix} class B { @GetMapping(P.E) String n() { return ""; } }`;
+      const constantPaths = extractSpringRoutes(parse(source), 'A.java').filter(
+        (route) => route.routePathOperands,
+      );
+      assert.deepEqual(
+        constantPaths.map((route) => route.emptyPathTarget),
+        [target],
+      );
+    });
+  }
 });
 
 describe('Spring group provider scan: owners, bare mappings and constants', () => {
@@ -654,9 +683,14 @@ describe('Spring group provider scan: owners, bare mappings and constants', () =
     );
   });
 
-  it('publishes no route under a constant class prefix, or one that inherits it', async () => {
-    const mapped = CTL('@RequestMapping(P.X)', '@GetMapping("/m") String m() { return ""; }');
-    assert.deepEqual(await scan({ [SRC_A]: mapped, [SRC_P]: PATHS }), []);
+  it('folds a constant class prefix only with the repository constants it names', async () => {
+    const mapped = (constant: string) =>
+      CTL(`@RequestMapping(${constant})`, '@GetMapping("/m") String m() { return ""; }');
+    const files = { [SRC_A]: mapped('P.X'), [SRC_P]: PATHS };
+    assert.deepEqual(await scan(files), ['provider spring GET /x/m']);
+    assert.deepEqual(await scan(files, false), []);
+    assert.deepEqual(await scan({ [SRC_A]: mapped('P.Missing'), [SRC_P]: PATHS }), []);
+    // The project scan publishes what a controller inherits, so a file scan leaves it out.
     const inherited = `package com.example;\nimport com.example.P;\n${HEAD}@RequestMapping(P.X) interface Api { @GetMapping("/m") Object m(); }\n@RestController class C implements Api { public Object m() { return null; } }`;
     assert.deepEqual(await scan({ [SRC_A]: inherited, [SRC_P]: PATHS }), []);
   });

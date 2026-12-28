@@ -25,6 +25,10 @@ import {
   extractSpringRoutes,
   extractSpringTypes,
 } from '../../../../../dist/core/ingestion/languages/java/spring-routes.js';
+import {
+  extractJavaModuleConstants,
+  foldJavaOperands,
+} from '../../../../../dist/core/ingestion/route-extractors/java-const-resolver.js';
 import { resolveInheritedSpringRoutes } from '../../../../../dist/core/ingestion/route-extractors/spring-shared.js';
 import { JAVA_HTTP_PLUGIN } from '../../../../../dist/core/group/extractors/http-patterns/java.js';
 import { runProjectScan } from '../../../../../test/helpers/run-project-scan.js';
@@ -597,9 +601,77 @@ describe('Spring type collector: methods of nested and anonymous types', () => {
   });
 });
 
+describe('Spring type collector: class prefixes written through a constant (#4541)', () => {
+  // Spring MVC 6.1.14 registers the listed paths. A prefix this repository does not settle publishes
+  // nothing: no file declares `None`, and the placeholder of `HELD` needs the application's value.
+  const PATHS = `package api;
+public class Paths {
+  public static final String BASE = "/base";
+  public static final String OWN = "/own";
+  public static final String HELD = "\${api.base}";
+}`;
+  for (const [onApi, onController, expected] of [
+    ['@RequestMapping(Paths.BASE + "/v1")', '', ['GET /base/v1/items']],
+    ['@RequestMapping({"/a", Paths.BASE})', '', ['GET /a/items', 'GET /base/items']],
+    ['@RequestMapping(Paths.BASE)', '@RequestMapping(Paths.OWN)', ['GET /own/items']],
+    ['@RequestMapping("/lit")', '@RequestMapping(Paths.OWN)', ['GET /own/items']],
+    ['@RequestMapping(Paths.BASE)', '@RequestMapping(None.X)', []],
+    ['@RequestMapping(None.X)', '', []],
+    ['@RequestMapping(Paths.HELD)', '', []],
+  ] as const) {
+    it(`inherits ${expected.join(', ') || 'nothing'} from ${onApi} into ${onController || 'a plain controller'}`, async () => {
+      // Each file imports `Paths` for itself, so a prefix folds in the file that wrote it.
+      const file = (type: string) => `package example;
+import api.Paths;
+import org.springframework.web.bind.annotation.*;
+${type}`;
+      const files: Record<string, string> = {
+        'src/main/java/api/Paths.java': PATHS,
+        'src/main/java/example/Api.java': file(
+          `${onApi} interface Api { @GetMapping("/items") Object list(); }`,
+        ),
+        'src/main/java/example/Ctl.java': file(
+          `@RestController ${onController} class Ctl implements Api { public Object list() { return null; } }`,
+        ),
+      };
+      const inputs = Object.entries(files).map(([filePath, src]) => ({
+        filePath,
+        tree: parse(src),
+      }));
+      const constants = new Map(
+        inputs.map(({ filePath, tree }) => [filePath, extractJavaModuleConstants(tree)]),
+      );
+      const types = inputs.flatMap(({ filePath, tree }) => extractSpringTypes(tree, filePath));
+      const routes = resolveInheritedSpringRoutes(types, (filePath, operands) =>
+        foldJavaOperands(filePath, operands, constants),
+      );
+      assert.deepEqual(
+        routes.map((r) => `${r.method} ${r.path}`),
+        expected,
+      );
+      const { prepareRepo, projectScan } = JAVA_HTTP_PLUGIN;
+      assert.ok(prepareRepo && projectScan);
+      const context = await prepareRepo({
+        repoPath: '/repo',
+        files: Object.keys(files),
+        parser: new Parser(),
+        readFile: (path) => files[path] ?? null,
+        parseSource: (_parser, source) => parse(source),
+      });
+      const facts = inputs.map((input) => structuredClone(projectScan.collect(input, context)));
+      assert.deepEqual(
+        projectScan
+          .resolve(facts, context)
+          .flatMap((group) => group.detections.map((d) => `${d.method} ${d.path}`)),
+        expected,
+      );
+    });
+  }
+});
+
 describe('Spring type collector: class prefixes it cannot read', () => {
   // java reflection: `@RequestMapping(Paths.BASE)` is "/base" (PRRT_kwDOPXS5wc7BSp55 probe), so
-  // an inherited route cannot be published without it.
+  // an inherited route cannot be published without it. No file here declares `Paths`.
   const UNREADABLE = [
     ['a constant on the interface', '@RequestMapping(Paths.BASE)', ''],
     ['a placeholder on the interface', '@RequestMapping("${api.base}")', ''],

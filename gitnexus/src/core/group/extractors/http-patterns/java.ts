@@ -691,10 +691,14 @@ function collectDefaultMethodRoutes(type: Parser.SyntaxNode, scan: RouteAnnotati
   }
 }
 
-function scanRouteAnnotations(tree: Parser.Tree, lookup?: AnnotationLookup): RouteAnnotationScan {
+function scanRouteAnnotations(
+  tree: Parser.Tree,
+  lookup: AnnotationLookup | undefined,
+  foldConstant: (operands: readonly Operand[]) => string | null,
+): RouteAnnotationScan {
   const bind = springAnnotationBinder(tree.rootNode, lookup);
   const scan: RouteAnnotationScan = {
-    mappingFor: springTypeMappings(bind),
+    mappingFor: springTypeMappings(bind, foldConstant),
     bind,
     exchangeTypeAnnotations: new Map(),
     methodRoutes: [],
@@ -765,6 +769,19 @@ function fileRouteConstants(
   };
 }
 
+/** Fold a route constant of `fileRel`. Without the repository's constants it stays unknown. */
+function routeConstantFold(
+  fileRel: string | undefined,
+  javaCtx: JavaRouteContext | undefined,
+  constantsOf: () => RepoConstants | undefined,
+) {
+  return (operands: readonly Operand[]): string | null => {
+    if (!javaCtx || !fileRel) return null;
+    const constants = constantsOf();
+    return constants ? foldJavaOperands(fileRel, operands, constants, javaCtx.constantIndex) : null;
+  };
+}
+
 function routesForInheritance(scan: RouteAnnotationScan) {
   const routesByMethodId = new Map<number, SharedSpringType['methods'][number]['routes']>();
   for (const route of scan.methodRoutes) {
@@ -787,7 +804,12 @@ function collectSpringTypes(
   tree: Parser.Tree,
   context?: unknown,
 ): SharedSpringType[] {
-  const scan = scanRouteAnnotations(tree, annotationLookup(tree, filePath, context));
+  const javaCtx = context as JavaRouteContext | undefined;
+  const scan = scanRouteAnnotations(
+    tree,
+    annotationLookup(tree, filePath, context),
+    routeConstantFold(filePath, javaCtx, fileRouteConstants(tree, filePath, javaCtx)),
+  );
   const { bind, mappingFor } = scan;
   const routesByMethodId = routesForInheritance(scan);
   const out: SharedSpringType[] = [];
@@ -1114,18 +1136,6 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
     const out: HttpDetection[] = [];
     const javaCtx = repoContext as JavaRouteContext | undefined;
 
-    // ─── Spring providers + OpenFeign consumers (one query pass) ────
-    // `scanRouteAnnotations` resolves every route-defining annotation —
-    // class/interface prefixes, method shortcut/`@RequestMapping`s and native
-    // `@RequestLine`s — from a single `matches()` pass over the tree.
-    const { exchangeTypeAnnotations, mappingFor, methodRoutes, requestLines, exchangeRoutes } =
-      scanRouteAnnotations(tree, annotationLookup(tree, fileRel, repoContext));
-
-    // A `@(Get|...)Mapping` inside a `@FeignClient` interface is an OpenFeign
-    // *consumer* (it describes a remote call); the same annotation inside a
-    // class is a Spring *provider*. A mapping on a non-Feign interface has no
-    // enclosing class and is dropped here — interface→controller inheritance is
-    // handled by `projectScan`.
     // Lazy per-file constants view. prepareRepo only indexes constant-
     // DEFINING files (cheap gate); an importing controller is absent from
     // that map. When a route actually references a constant, extract THIS
@@ -1134,6 +1144,20 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
     // literal — the overwhelming majority — never pay this cost.
     const effectiveFileRel = fileRel ?? '__local__.java';
     const getFoldConstants = fileRouteConstants(tree, fileRel, javaCtx);
+    const foldRouteConstant = routeConstantFold(fileRel, javaCtx, getFoldConstants);
+
+    // ─── Spring providers + OpenFeign consumers (one query pass) ────
+    // `scanRouteAnnotations` resolves every route-defining annotation —
+    // class/interface prefixes, method shortcut/`@RequestMapping`s and native
+    // `@RequestLine`s — from a single `matches()` pass over the tree.
+    //
+    // A `@(Get|...)Mapping` inside a `@FeignClient` interface is an OpenFeign
+    // *consumer* (it describes a remote call); the same annotation inside a
+    // class is a Spring *provider*. A mapping on a non-Feign interface has no
+    // enclosing class and is dropped here — interface→controller inheritance is
+    // handled by `projectScan`.
+    const { exchangeTypeAnnotations, mappingFor, methodRoutes, requestLines, exchangeRoutes } =
+      scanRouteAnnotations(tree, annotationLookup(tree, fileRel, repoContext), foldRouteConstant);
 
     const getPackageName = (): string | null => {
       for (const child of tree.rootNode.namedChildren) {
@@ -1298,20 +1322,8 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
     ): string | null => boundedConsumerPath(resolveConstOrConcat(node, opts));
 
     for (const route of methodRoutes) {
-      let path = route.rawPath;
-      if (route.pathOperands) {
-        if (!javaCtx || !fileRel) continue;
-        const constants = getFoldConstants();
-        if (!constants) continue;
-        const resolved = foldJavaOperands(
-          fileRel,
-          route.pathOperands,
-          constants,
-          javaCtx.constantIndex,
-        );
-        if (resolved === null) continue;
-        path = resolved;
-      }
+      const path = route.pathOperands ? foldRouteConstant(route.pathOperands) : route.rawPath;
+      if (path === null) continue;
       out.push(...directSpringDetections(route, path, mappingFor));
     }
 

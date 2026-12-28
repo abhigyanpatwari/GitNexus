@@ -281,14 +281,28 @@ export function parseJavaConstOperands(
  * enclosing type on references, without changing other languages' operands. */
 type JavaOperand = Operand & { readonly javaOwner?: string };
 
-export function parseJavaRouteOperands(node: Parser.SyntaxNode | undefined): JavaOperand[] | null {
+export const SUPERTYPE_CLAUSES = new Set(['superclass', 'super_interfaces', 'extends_interfaces']);
+
+const hasSupertype = (type: Parser.SyntaxNode): boolean =>
+  type.namedChildren.some((child) => SUPERTYPE_CLAUSES.has(child.type));
+
+/**
+ * `annotatedType` is the type whose own annotation holds `node`. A type's members are in
+ * scope in its body only (JLS 6.3), so its annotation resolves names outside that type.
+ * An enclosing type with a supertype can inherit the name, and a prefix taken from the wrong
+ * declaration would move every route of the type, so that prefix stays unknown.
+ */
+export function parseJavaRouteOperands(
+  node: Parser.SyntaxNode | undefined,
+  annotatedType?: Parser.SyntaxNode,
+): JavaOperand[] | null {
   const operands = parseJavaConstOperands(node);
   if (!node || !operands?.some((op) => op.kind === 'ref')) return operands;
   const names: string[] = [];
   const types = [...JAVA_TYPE_DECLARATIONS];
-  for (let type = node.closest(types); type; type = type.closest(types)) {
+  for (let type = (annotatedType ?? node).closest(types); type; type = type.closest(types)) {
     const name = type.childForFieldName('name')?.text;
-    if (!name) return null;
+    if (!name || (annotatedType && hasSupertype(type))) return null;
     names.push(name);
   }
   names.reverse();
@@ -553,7 +567,7 @@ function resolveImportedMember(
   if (!imp) return undefined;
   const targetFile = state.index.byModule.get(imp.module);
   if (!targetFile) return null;
-  return resolveWithState(targetFile, `${head}.${tail}`, state, depth + 1);
+  return resolveWithState(targetFile, `${imp.originalName}.${tail}`, state, depth + 1);
 }
 
 /** Keep the complete owner: Paths.Api.X and Paths.Internal.Api.X are distinct. */

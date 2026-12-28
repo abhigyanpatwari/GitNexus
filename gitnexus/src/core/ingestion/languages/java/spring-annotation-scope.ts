@@ -2,7 +2,10 @@ import type Parser from 'tree-sitter';
 import { ParseTimeoutError, parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { getJavaParser } from './query.js';
 import { JAVA_IDENTIFIER, javaTypeText } from './type-spelling.js';
-import { javaRouteStringLiteral } from '../../route-extractors/java-const-resolver.js';
+import {
+  javaRouteStringLiteral,
+  SUPERTYPE_CLAUSES,
+} from '../../route-extractors/java-const-resolver.js';
 import {
   annotationFileFacts,
   trackAnnotationReads,
@@ -177,7 +180,6 @@ export type AnnotationBinder = ((annotation: Parser.SyntaxNode) => AnnotationBin
 };
 
 const TYPE_BODIES = new Set(['class_body', 'interface_body', 'enum_body', 'annotation_type_body']);
-const SUPERTYPE_CLAUSES = new Set(['superclass', 'super_interfaces', 'extends_interfaces']);
 
 interface Imports {
   /** Simple name to qualified name, for single-type imports. */

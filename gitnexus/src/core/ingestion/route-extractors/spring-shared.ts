@@ -333,6 +333,36 @@ export function springProviderPath(prefix: string, methodPath: string): string {
   return prefix.startsWith('/') ? prefix : `/${prefix}`;
 }
 
+/** Match the method reader's source spelling for escaped regexes in
+ * {variable:pattern}. Ordinary Java string escapes still need decoding. */
+function unsupportedPathEscape(path: string): boolean {
+  if (!path.includes('\\')) return false;
+  let depth = 0;
+  let pattern = false;
+  let i = 0;
+  while (i < path.length) {
+    const char = path[i++];
+    if (char === '{') depth++;
+    else if (char === '}' && depth > 0) {
+      depth--;
+      if (!depth) pattern = false;
+    } else if (char === ':' && depth === 1) pattern = true;
+    else if (char === '\\') {
+      if (!pattern || path[i] !== '\\') return true;
+      i++;
+    }
+  }
+  return depth !== 0;
+}
+
+/** A type-level path the index can publish routes under, or null when it cannot read it. */
+export function readableSpringPrefix(path: string | null | undefined): string | null {
+  // A property placeholder or SpEL expression needs the application's value resolver.
+  if (path == null || path.includes('${') || path.includes('#{') || unsupportedPathEscape(path))
+    return null;
+  return path;
+}
+
 /**
  * Language-agnostic view of a Spring class/interface that each extractor's
  * grammar-specific collector produces. The interface-based-controller
@@ -341,7 +371,7 @@ export function springProviderPath(prefix: string, methodPath: string): string {
  * share one algorithm and cannot drift.
  *
  * A method path can be a literal or constant operands scoped to the declaring
- * file. The project pass folds the operands before it joins the class prefixes.
+ * file, and so can a class prefix. The project pass folds the operands before it joins them.
  */
 export interface SharedSpringType {
   filePath: string;
@@ -351,11 +381,13 @@ export interface SharedSpringType {
   name: string;
   /** Class-level `@RequestMapping` prefixes — one per array element. */
   classPrefixes: string[];
+  /** Constant arms of that mapping, for the project pass to fold in the declaring file. */
+  classPrefixOperands?: readonly (readonly Operand[])[];
   /**
-   * The class-level mapping carries an arm the collector cannot read (a constant, a
-   * placeholder). `classPrefixes` holds the readable arms only: the type publishes
-   * inherited routes under those, and none when no arm is readable, since a route
-   * published without its prefix is one the application does not serve.
+   * The class-level mapping carries an arm that is not a readable literal (a constant, a
+   * placeholder). `classPrefixes` holds the readable arms, a folded constant among them: the
+   * type publishes inherited routes under those, and none when no arm is readable, since a
+   * route published without its prefix is one the application does not serve.
    */
   prefixUnreadable?: boolean;
   /** An explicit mapping settles the prefix. A composed mapping can hide
@@ -401,6 +433,17 @@ function noReadablePrefix(type: SharedSpringType): boolean {
 }
 
 type FoldInheritedPath = (declaringFile: string, operands: readonly Operand[]) => string | null;
+
+function withFoldedPrefixes(
+  type: SharedSpringType,
+  foldPath: FoldInheritedPath | undefined,
+): SharedSpringType {
+  if (!type.classPrefixOperands || !foldPath) return type;
+  const folded = type.classPrefixOperands
+    .map((operands) => readableSpringPrefix(foldPath(type.filePath, operands)))
+    .filter((path) => path !== null);
+  return { ...type, classPrefixes: [...type.classPrefixes, ...folded] };
+}
 
 function routesByInterfaceMethod(type: SharedSpringType, foldPath?: FoldInheritedPath) {
   const prefixes = type.classPrefixes.length ? type.classPrefixes : [''];
@@ -514,8 +557,9 @@ export function resolveInheritedSpringRoutes(
   types: SharedSpringType[],
   foldPath?: FoldInheritedPath,
 ): InheritedSpringRoute[] {
-  const interfaceRoutes = indexInterfaceRoutes(types, foldPath);
-  return types
+  const resolved = types.map((type) => withFoldedPrefixes(type, foldPath));
+  const interfaceRoutes = indexInterfaceRoutes(resolved, foldPath);
+  return resolved
     .filter((type) => type.kind === 'class' && type.isController && !noReadablePrefix(type))
     .flatMap((type) => inheritedControllerRoutes(type, interfaceRoutes));
 }
