@@ -163,20 +163,27 @@ const languages = {
   zig: 'Zig',
 };
 const languageScopes = { cpp: ['c++'], csharp: ['c#'], javascript: ['js'], typescript: ['ts'] };
+
+function issueLanguagePattern(id) {
+  if (id === 'cpp') return /\b(?:cpp\b|c\+\+)/i;
+  if (id === 'csharp') return /\b(?:csharp\b|c#)/i;
+  return id.length > 2
+    ? new RegExp(String.raw`\b${id}\b`, 'i')
+    : new RegExp(String.raw`(?:^|\s)${id} (?:grammar|language|parser|provider|support)\b`, 'i');
+}
+
 for (const [id, name] of Object.entries(languages)) {
+  // The Objective-C provider vendors its grammar as tree-sitter-objc.
+  const pathName = id === 'objective-c' ? '(?:objective-c|objc)' : id;
   triageRules['lang:' + id] = {
     description: 'Language support for ' + name,
     file: new RegExp(
       '^(?:gitnexus/(?:src/core/ingestion/languages/|test/unit/scope-resolution/|' +
         'tools/compiler-conformance/|vendor/tree-sitter-)|docs/languages/)' +
-        id +
-        '(?:/|\\.ts$|-(?:provider|ingestion-gaps)\\.md$)',
+        String.raw`${pathName}(?:/|\.ts$|-(?:provider|ingestion-gaps)\.md$)`,
     ),
     scopes: languageScopes[id],
-    issueText:
-      id.length > 2
-        ? new RegExp('\\b' + id + '\\b', 'i')
-        : new RegExp('(?:^|\\s)' + id + ' (?:grammar|language|parser|provider|support)\\b', 'i'),
+    issueText: issueLanguagePattern(id),
   };
 }
 
@@ -210,49 +217,60 @@ function readIssueFields(body) {
   return { areas, text: text.join('\n') };
 }
 
-function classifyTriageLabels({ title, body, files }) {
+function titleScopes(title) {
+  const scope = title.match(/^(?:\w+\(([^)]+)\)!?:|\[([^\]]+)\]|([\w+#/-]+):\s)/);
+  const value = scope?.[1] ?? scope?.[2] ?? scope?.[3] ?? '';
+  return new Set(
+    value
+      .toLowerCase()
+      .split(/[,/]/)
+      .map((id) => id.trim()),
+  );
+}
+
+// Every label accepts its own suffix as a scope, plus any configured aliases.
+function matchesScope(name, scopes) {
+  return scopes.has(name.split(':')[1]) || triageRules[name].scopes?.some((id) => scopes.has(id));
+}
+
+function collectTriageLabels({ title, body, files }, scopes) {
   // PRs have file evidence. Their template lists every package, including
   // unchecked options and example commands, so never scan the entire PR body.
   const issue = files ? undefined : readIssueFields(body);
   const text = issue ? title + '\n' + issue.text : title;
-  const scope = title.match(/^(?:\w+\(([^)]+)\)!?:|\[([^\]]+)\]|([\w+#/-]+):\s)/);
-  const scopes = (scope?.[1] ?? scope?.[2] ?? scope?.[3] ?? '')
-    .trim()
-    .toLowerCase()
-    .split(/\s*[,/]\s*/);
-  // Every label accepts its own suffix as a scope, plus any configured aliases.
-  const matchesScope = (name) =>
-    scopes.includes(name.split(':')[1]) ||
-    triageRules[name].scopes?.some((id) => scopes.includes(id));
   const labels = new Set(issue?.areas);
-  const hasFamily = (prefix) => [...labels].some((name) => name.startsWith(prefix));
   for (const [name, rule] of Object.entries(triageRules)) {
     if (issue?.areas.length && name.startsWith('area:')) continue;
     if (
       rule.text?.test(text) ||
-      matchesScope(name) ||
+      matchesScope(name, scopes) ||
       (issue && rule.issueText?.test(text)) ||
       files?.some((file) => rule.file.test(file))
     ) {
       labels.add(name);
     }
   }
-  if (issue && /\bC\+\+/i.test(title)) labels.add('lang:cpp');
-  if (issue && /\bC#/i.test(title)) labels.add('lang:csharp');
+  return labels;
+}
+
+function classifyTriageLabels(input) {
+  const scopes = titleScopes(input.title);
+  const labels = collectTriageLabels(input, scopes);
+  const hasFamily = (prefix) => [...labels].some((name) => name.startsWith(prefix));
   const providers = [...labels].filter((name) => name.startsWith('lang:'));
   if (providers.length) labels.add('topic:languages');
   // Broad migrations can touch every provider. Keep only explicitly scoped
   // languages in that case so a search for one language stays useful.
   if (providers.length > 4) {
     for (const name of providers) {
-      if (!matchesScope(name)) labels.delete(name);
+      if (!matchesScope(name, scopes)) labels.delete(name);
     }
   }
 
   if (labels.size && !hasFamily('area:')) {
     labels.add(labels.has('layer:ui') ? 'area:web' : 'area:gitnexus');
   }
-  if (issue && labels.has('area:gitnexus') && hasFamily('topic:') && !hasFamily('layer:')) {
+  if (!input.files && labels.has('area:gitnexus') && hasFamily('topic:') && !hasFamily('layer:')) {
     labels.add('layer:core');
   }
   return [...labels];

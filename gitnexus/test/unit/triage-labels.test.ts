@@ -54,10 +54,11 @@ it('runs the same trusted labeler under separate PR and issue write permissions'
   expect(issue.steps).toEqual(pr.steps.slice(1));
   const [checkout, labeler] = issue.steps;
   expect(checkout.uses).toMatch(/^actions\/checkout@[0-9a-f]{40}$/);
-  expect(checkout.with).toMatchObject({
-    ref: '${{ github.sha }}',
+  // Both events supply a trusted commit. Never override it with a PR ref or repository.
+  expect(checkout.with).toEqual({
     'persist-credentials': false,
     'sparse-checkout': '.github/scripts/triage-labels.cjs',
+    'sparse-checkout-cone-mode': false,
   });
   expect(labeler.uses).toMatch(/^actions\/github-script@[0-9a-f]{40}$/);
   expect(labeler.with.script).toContain("require('./.github/scripts/triage-labels.cjs')");
@@ -96,6 +97,14 @@ describe('triage rules', () => {
     expect(labels.sort()).toEqual(['area:docs', 'area:web', 'layer:server', 'layer:ui']);
   });
 
+  it('trims and deduplicates scopes around issue title separators', () => {
+    const labels = classifyTriageLabels({ title: '[ JS / TS, js ] missing definitions' });
+    expect(labels.filter((name) => name.startsWith('lang:')).sort()).toEqual([
+      'lang:javascript',
+      'lang:typescript',
+    ]);
+  });
+
   it('uses PR files and scope without matching the unchecked PR template', () => {
     const labels = classifyTriageLabels({
       title: 'fix(mcp)!: rank embedding results',
@@ -130,6 +139,14 @@ describe('triage rules', () => {
       expect(labels).toContain(label);
       expect(labels).toContain('topic:scope-resolution');
     }
+  });
+
+  it('maps the vendored objc grammar to the Objective-C provider', () => {
+    const labels = classifyTriageLabels({
+      title: 'chore(vendor): update grammar',
+      files: ['gitnexus/vendor/tree-sitter-objc/package.json'],
+    });
+    expect(labels.sort()).toEqual(['area:gitnexus', 'lang:objective-c', 'topic:languages']);
   });
 
   it('recognizes language-specific tests, provider docs and multiple scopes', () => {
@@ -221,6 +238,15 @@ describe('triage rules', () => {
       'topic:embeddings',
       'topic:search',
     ]);
+  });
+
+  it.each([
+    ['Summary', 'C++', 'lang:cpp'],
+    ['Problem or opportunity', 'C#', 'lang:csharp'],
+  ])('recognizes language names with punctuation in the %s field', (field, language, label) => {
+    const body = '### ' + field + '\n\n' + language + ' imports fail.\n\n### Logs\n\nC++ and C#';
+    const labels = classifyTriageLabels({ title: 'Imports fail', body });
+    expect(labels.filter((name) => name.startsWith('lang:'))).toEqual([label]);
   });
 
   it('handles blank issues and does not use arbitrary input as label names', () => {

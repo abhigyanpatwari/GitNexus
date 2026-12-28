@@ -100,10 +100,11 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      # For both events checkout defaults to the trusted workflow repository
+      # and commit. Never override either input with PR metadata.
       - &checkout-labeler
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
           persist-credentials: false
           sparse-checkout: .github/scripts/triage-labels.cjs
           sparse-checkout-cone-mode: false
