@@ -283,14 +283,37 @@ type JavaOperand = Operand & { readonly javaOwner?: string };
 
 export const SUPERTYPE_CLAUSES = new Set(['superclass', 'super_interfaces', 'extends_interfaces']);
 
-const hasSupertype = (type: Parser.SyntaxNode): boolean =>
-  type.namedChildren.some((child) => SUPERTYPE_CLAUSES.has(child.type));
+const MEMBER_SCOPES = new Set([
+  'program',
+  'class_body',
+  'interface_body',
+  'enum_body',
+  'enum_body_declarations',
+  'annotation_type_body',
+]);
+
+/**
+ * Whether every scope around `type` is a type declaration without a supertype. A supertype can
+ * pass on a member, and a local or anonymous class can see a variable, that hides the declaration
+ * found by name.
+ */
+function hasOnlyDeclaredNames(type: Parser.SyntaxNode): boolean {
+  for (let scope = type.parent; scope; scope = scope.parent) {
+    if (MEMBER_SCOPES.has(scope.type)) continue;
+    if (
+      !JAVA_TYPE_DECLARATIONS.has(scope.type) ||
+      scope.namedChildren.some((child) => SUPERTYPE_CLAUSES.has(child.type))
+    )
+      return false;
+  }
+  return true;
+}
 
 /**
  * `annotatedType` is the type whose own annotation holds `node`. A type's members are in
  * scope in its body only (JLS 6.3), so its annotation resolves names outside that type.
- * An enclosing type with a supertype can inherit the name, and a prefix taken from the wrong
- * declaration would move every route of the type, so that prefix stays unknown.
+ * A prefix taken from the wrong declaration would move every route of the type, so it stays
+ * unknown when a scope around the type can hide the name.
  */
 export function parseJavaRouteOperands(
   node: Parser.SyntaxNode | undefined,
@@ -298,11 +321,12 @@ export function parseJavaRouteOperands(
 ): JavaOperand[] | null {
   const operands = parseJavaConstOperands(node);
   if (!node || !operands?.some((op) => op.kind === 'ref')) return operands;
+  if (annotatedType && !hasOnlyDeclaredNames(annotatedType)) return null;
   const names: string[] = [];
   const types = [...JAVA_TYPE_DECLARATIONS];
   for (let type = (annotatedType ?? node).closest(types); type; type = type.closest(types)) {
     const name = type.childForFieldName('name')?.text;
-    if (!name || (annotatedType && hasSupertype(type))) return null;
+    if (!name) return null;
     names.push(name);
   }
   names.reverse();

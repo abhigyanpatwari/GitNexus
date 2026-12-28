@@ -408,7 +408,8 @@ class P { static final String E = ""; }
   // import says whose `@RequestMapping` it is, so `@Composed` can hide another prefix of `B`.
   for (const [arms, ownPrefix, target] of [
     ['{"/a", P.X}', '', 'file'],
-    ['{P.X, P.Y}', '', 'file'],
+    ['{P.X, P.Y}', '', 'unresolved'],
+    ['{P.X}', '', 'unresolved'],
     ['{"", P.X}', '', 'unresolved'],
     ['{"/a", P.X}', '@RequestMapping("/b")', 'unresolved'],
     ['{"/a", P.X}', '@RequestMapping(P.Y)', 'unresolved'],

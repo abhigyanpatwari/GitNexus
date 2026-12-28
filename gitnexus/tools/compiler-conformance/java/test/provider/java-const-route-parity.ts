@@ -1833,8 +1833,9 @@ class C${i} {
     await assertWorkerAndGroup(files, []);
   });
 
-  it('records no route when a supertype of the enclosing type can declare the prefix', async () => {
+  it('records no route when a scope around the controller can hide the prefix', async () => {
     // Spring serves `/inherited/a` and `/inherited/b`: the member `Outer` inherits hides the import.
+    // javac gives the local class `/inner` and the class of the anonymous body `/inherited`.
     const nested = (name: string, supertype: string) => `class ${name} ${supertype} {
   @RestController @RequestMapping(BASE) static class C { @GetMapping("/a") public void a() {} }
   @RestController @RequestMapping(Paths.API) static class D { @GetMapping("/b") public void b() {} }
@@ -1850,9 +1851,24 @@ import ${web}.*;
 import api.Paths;
 import static api.Paths.BASE;
 ${nested('Outer1', 'extends Super')}
-${nested('Outer2', 'implements Face')}`,
+${nested('Outer2', 'implements Face')}
+class Outer3 {
+  static final String BASE = "/outer";
+  Object local() {
+    final String BASE = "/inner";
+    @RestController @RequestMapping(BASE) class C { @GetMapping("/c") public void c() {} }
+    return new C();
+  }
+  Object anonymous = new Super() {
+    @RestController @RequestMapping(BASE) class D { @GetMapping("/d") public void d() {} }
+  };
+  enum Kind {
+    ONE;
+    @RestController @RequestMapping(BASE) static class E { @GetMapping("/e") public void e() {} }
+  }
+}`,
     };
-    await assertWorkerAndGroup(files, ['GET /lit/Outer1', 'GET /lit/Outer2']);
+    await assertWorkerAndGroup(files, ['GET /lit/Outer1', 'GET /lit/Outer2', 'GET /outer/e']);
   });
 
   it('publishes the Route nodes through the analysis pipeline', async () => {

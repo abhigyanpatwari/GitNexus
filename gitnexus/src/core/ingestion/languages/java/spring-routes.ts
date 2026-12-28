@@ -134,12 +134,15 @@ function springMethodContexts(bind: AnnotationBinder) {
     if (!ownerServes(owner, mappings)) return null;
     const prefixes = ingestionPrefixes(mapping.prefix);
     if (prefixes === null) return null;
+    // A constant arm can still fold to the root or to nothing, so it establishes no file root.
+    const literals = prefixes.filter((arm) => !arm.prefixOperands);
     return {
       ownerStart: owner.startIndex,
       prefixes,
       prefixedByArray:
         mapping.prefix?.fromArray === true &&
-        prefixes.every((arm) => arm.prefix || arm.prefixOperands),
+        literals.length > 0 &&
+        literals.every((arm) => arm.prefix),
       methods: typeRequestMethods(owner, bind),
       permitsEmptyFold: mapping.permitsEmptyFold,
     };
