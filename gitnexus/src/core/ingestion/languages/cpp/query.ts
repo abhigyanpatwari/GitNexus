@@ -814,10 +814,10 @@ const CPP_SCOPE_QUERY = `
     name: (identifier) @reference.name)) @reference.call.qualified
 
 ;; Nested qualified receivers have one qualified_identifier per component.
-;; The capture pass reads the terminal name and receiver at any depth.
+;; An explicit template argument wraps the final identifier in template_function.
 (call_expression
   function: (qualified_identifier
-    name: (qualified_identifier)) @reference.qualified-name) @reference.call.qualified
+    name: [(qualified_identifier) (template_function)]) @reference.qualified-name) @reference.call.qualified
 
 ;; ─── References — member calls (obj.method() / ptr->method()) ───────
 (call_expression
@@ -848,9 +848,6 @@ const CPP_SCOPE_QUERY = `
 (call_expression
   function: (template_function
     name: (identifier) @reference.name)) @reference.call.free
-
-;; Note: Ns::func<T>() is parsed as qualified_identifier by tree-sitter-cpp,
-;; already captured by the qualified calls pattern above.
 
 ;; ─── References — field reads ───────────────────────────────────────
 (field_expression

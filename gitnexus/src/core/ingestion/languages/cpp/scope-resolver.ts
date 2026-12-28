@@ -59,6 +59,7 @@ import {
   cppAliasFieldOwner,
   cppAliasReceiverOwner,
   cppAliasSpecializationMatcher,
+  cppNamespaceAliasCall,
   cppQualifiedMemberOwner,
   cppUniqueUsingBase,
   cppAccessCaller,
@@ -510,12 +511,13 @@ export const cppScopeResolver: ScopeResolver = {
       scopes,
       callsite,
       callerScope,
+      cppNamespaceAliasCall,
     ),
   // `auto x = rp::make(); x.m()` / `rp::make().m()`: map the callee text back
   // onto the receiver/member pair the call capture used, so the hook above
   // answers the factory's definition the way it answered the call.
   splitQualifiedCallee: (callee, callerScope, scopes, position) => {
-    // The namespace-member resolver does not bind aliases. Decline instead
+    // Factory return types do not follow namespace aliases yet. Decline instead
     // of treating an alias as an unrelated namespace with the same name.
     if (
       callerScope !== undefined &&
