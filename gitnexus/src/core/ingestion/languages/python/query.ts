@@ -171,6 +171,50 @@ export const PYTHON_SCOPE_QUERY = `
   left: (identifier) @type-binding.name
   right: (identifier) @type-binding.type) @type-binding.alias
 
+;; Comprehension target over an already-typed variable:
+;;   def f(users: list[User]):
+;;       [u.save() for u in users]   # u: users (chained via post-pass)
+(for_in_clause
+  left: (identifier) @type-binding.name
+  right: (identifier) @type-binding.type) @type-binding.alias
+
+(for_in_clause
+  left: (identifier) @type-binding.name
+  right: [
+    (call function: (identifier) @type-binding.type)
+    (await (call function: (identifier) @type-binding.type) @_awaited-call)
+  ]) @type-binding.alias
+
+;; Comprehension targets over enumerate(X), d.items() and d.values(), the same
+;; shapes the for-loop patterns below bind.
+(for_in_clause
+  left: (pattern_list
+    (identifier)
+    (identifier) @type-binding.name)
+  right: (call
+    function: (identifier) @_enum
+    arguments: (argument_list
+      (identifier) @type-binding.type))
+  (#eq? @_enum "enumerate")) @type-binding.alias
+
+(for_in_clause
+  left: (pattern_list
+    (identifier)
+    (identifier) @type-binding.name)
+  right: (call
+    function: (attribute
+      object: (identifier) @type-binding.type
+      attribute: (identifier) @_items))
+  (#eq? @_items "items")) @type-binding.alias
+
+(for_in_clause
+  left: (identifier) @type-binding.name
+  right: (call
+    function: (attribute
+      object: (identifier) @type-binding.type
+      attribute: (identifier) @_values))
+  (#eq? @_values "values")) @type-binding.alias
+
 ;; For-loop iterable of a free-call result:
 ;;   def get_users() -> list[User]: ...
 ;;   for u in get_users():   # u: get_users → User via chain follow

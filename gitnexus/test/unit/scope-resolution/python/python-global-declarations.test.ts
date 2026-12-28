@@ -151,8 +151,10 @@ def local_use():
     // The annotation survives, an untouched module variable keeps its inferred
     // type, and a function-local of the same name is not the module variable.
     // Every inferred value of a global-written name is withheld, including the
-    // comprehension walrus that binds in the module.
+    // comprehension walrus that binds in the module. The comprehension's own
+    // target `_` is not a module variable, so its binding stays.
     expect(typeBindings.sort()).toEqual([
+      'alias _@7',
       'annotation declared@3',
       'constructor current@15',
       'constructor stable@5',

@@ -191,6 +191,10 @@
     "captureGroups": 4,
     "digest": "d6ead25daf8f609f1ea2ce79ccf1a88ad3c0ee2d0c9ced0ab13e8f1e729eecb5"
   },
+  "python-comprehension-receiver/app.py": {
+    "captureGroups": 100,
+    "digest": "40e4d07a728cb6737bf38403c513d4f6f2aa2995cce47598f72d89b80368857d"
+  },
   "python-conditional-return-type/app.py": {
     "captureGroups": 72,
     "digest": "ea380568ac33dcc217e38063eef0fc71850e75e16a9b4b97b2ae516279144077"
