@@ -33,6 +33,7 @@ import type {
   Callsite,
   ParsedFile,
   ReferenceSite,
+  Scope,
   ScopeId,
   SymbolDefinition,
   TypeRef,
@@ -623,6 +624,27 @@ function producerSite(sites: readonly ReferenceSite[], binding: RangeKey) {
     return site;
 }
 
+// A stored initializer is looked up at its declaration, before the call.
+function indexBoundProducers(
+  scope: Scope,
+  sites: ReferenceSite[],
+  calls: Map<string, ReferenceSite>,
+) {
+  if (!scope.typeBindings.size) return;
+  sites.sort((a, b) => compareStart(a.atRange, b.atRange));
+  for (const ref of scope.typeBindings.values()) {
+    if (
+      !ref.bindingRange ||
+      !ref.lookupPosition ||
+      ref.lookupPurpose !== 'value' ||
+      !ref.rawName.includes('::')
+    )
+      continue;
+    const site = producerSite(sites, ref.bindingRange);
+    if (site) calls.set(producerKey(scope.id, ref.lookupPosition), site);
+  }
+}
+
 export function populateCppQualifiedProducers(
   files: readonly ParsedFile[],
   scopes: ScopeResolutionIndexes,
@@ -636,22 +658,9 @@ export function populateCppQualifiedProducers(
     if (group) group.push(site);
     else byScope.set(site.inScope, [site]);
   }
-  // Stored initializers carry the lookup position of their declaration.
   for (const [id, sites] of byScope) {
-    const bindings = scopes.scopeTree.getScope(id)?.typeBindings;
-    if (!bindings?.size) continue;
-    sites.sort((a, b) => compareStart(a.atRange, b.atRange));
-    for (const ref of bindings.values()) {
-      if (
-        !ref.bindingRange ||
-        !ref.lookupPosition ||
-        ref.lookupPurpose !== 'value' ||
-        !ref.rawName.includes('::')
-      )
-        continue;
-      const site = producerSite(sites, ref.bindingRange);
-      if (site) calls.set(producerKey(id, ref.lookupPosition), site);
-    }
+    const scope = scopes.scopeTree.getScope(id);
+    if (scope) indexBoundProducers(scope, sites, calls);
   }
   if (calls.size) qualifiedProducers.set(scopes, { index: qualifiedNsMemberIndex(files), calls });
 }
@@ -689,7 +698,18 @@ export function resolveCppQualifiedCallee(
   return producer === 'ambiguous' ? undefined : producer;
 }
 
-/** A producer needs a single viable callable after merging redeclarations. */
+// The call can rank overloads. Inferring its result class also requires
+// a single declaration after merging redeclarations.
+function uniqueProducer(
+  hits: SymbolDefinition[],
+  callsite: QualifiedCallsite | undefined,
+  viaAlias: boolean,
+) {
+  if (hits.length !== 1) return;
+  if (callsite && narrowQualifiedCall(hits, callsite, viaAlias) !== hits[0]) return;
+  return hits[0];
+}
+
 export function resolveCppQualifiedNamespaceMember(
   receiverName: string,
   memberName: string,
@@ -711,7 +731,10 @@ export function resolveCppQualifiedNamespaceMember(
       : undefined;
   if (alias === null) return 'ambiguous';
   const producer = 'producer' in source;
-  const direct = () =>
+  // The same visible alias determines both the call and its result.
+  // A namespace hidden by that alias contributes no overloads.
+  const members =
+    alias?.declarations ??
     qualifiedDeclarations(
       receiver,
       memberName,
@@ -719,10 +742,6 @@ export function resolveCppQualifiedNamespaceMember(
       scopes,
       callerScope,
     );
-  // A shadowed factory of the same spelling cannot supply the return type.
-  if (producer && alias && direct().some((def) => !alias.declarations.includes(def)))
-    return 'ambiguous';
-  const members = alias?.declarations ?? direct();
   const declarations = explicit
     ? members.filter((def) => def.templateConstraints || def.typeParameters?.length)
     : members;
@@ -735,13 +754,11 @@ export function resolveCppQualifiedNamespaceMember(
     alias?.visible,
   );
   if (!allHits.length) return 'ambiguous';
-  if (!callsite || producer) {
-    if (allHits.length !== 1) return 'ambiguous';
-    if (callsite && narrowQualifiedCall(allHits, callsite, alias !== undefined) !== allHits[0])
-      return 'ambiguous';
-    return visibleReturnDeclaration(declarations, allHits[0], callerScope, scopes);
-  }
-  return narrowQualifiedCall(allHits, callsite, alias !== undefined);
+  if (callsite && !producer) return narrowQualifiedCall(allHits, callsite, alias !== undefined);
+  const selected = uniqueProducer(allHits, callsite, alias !== undefined);
+  return selected
+    ? visibleReturnDeclaration(declarations, selected, callerScope, scopes)
+    : 'ambiguous';
 }
 
 function narrowQualifiedCall(

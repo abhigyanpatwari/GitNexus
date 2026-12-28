@@ -133,8 +133,8 @@ const capturedByFile = new Map<string, CppMemberLookupSideChannel>();
 const cppBaseAliases = new Map<string, Map<string, { id: string; templateArguments?: string }>>();
 
 function baseAliasKey(name: string, args = '') {
-  const base = name.replace(/^::/, '').replace(/\s*::\s*/g, '.');
-  return base + args.replace(/\s*([,<>])\s*/g, '$1');
+  const base = normalizeTemplateSpacing(name).replace(/^::/, '').replaceAll('::', '.');
+  return base + (templateArgumentsOf(args) ?? args);
 }
 
 function cppBaseAlias(child: SymbolDefinition, edge: CapturedBaseEdge | CapturedMemberUsing) {
@@ -1359,6 +1359,20 @@ function dependsOnAliasedBase(
   return false;
 }
 
+function needsBaseSubstitution(
+  owner: string,
+  methods: readonly SymbolDefinition[],
+  callsite: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+) {
+  if (!cppBaseAliases.size || callsite.arity === 0) return false;
+  return methods.some(
+    (method) =>
+      dependsOnAliasedBase(owner, method, scopes) &&
+      cppArityCompatibility(method, callsite) !== 'incompatible',
+  );
+}
+
 export function resolveCppReceiverMember(
   ownerDef: SymbolDefinition,
   memberName: string,
@@ -1374,10 +1388,10 @@ export function resolveCppReceiverMember(
     scopes,
   );
 
-  if (!memberUsingsByDefId.has(ownerDef.nodeId)) {
-    const own = model.methods.lookupAllByOwner(ownerDef.nodeId, memberName);
-    if (own.length) return chooseOverload(uniqueDefinitions(own), callsite, receiver);
-  }
+  const own = memberUsingsByDefId.has(ownerDef.nodeId)
+    ? undefined
+    : model.methods.lookupAllByOwner(ownerDef.nodeId, memberName);
+  if (own?.length) return chooseOverload(uniqueDefinitions(own), callsite, receiver);
 
   const walk = templateUsingNames.has(memberName)
     ? introducedTemplate(ownerDef, callsite, scopes, uniqueUsingBase)
@@ -1389,15 +1403,7 @@ export function resolveCppReceiverMember(
   // must not bypass the dependent-base lookup policy (#1634).
   if (ambiguousDependentReceiver(ownerDef, lookup.foundIn, callsite, scopes))
     return { kind: 'ambiguous', candidateIds: lookup.definitions.map((def) => def.nodeId) };
-  if (
-    cppBaseAliases.size &&
-    callsite.arity !== 0 &&
-    lookup.definitions.some(
-      (method) =>
-        dependsOnAliasedBase(ownerDef.nodeId, method, scopes) &&
-        cppArityCompatibility(method, callsite) !== 'incompatible',
-    )
-  )
+  if (needsBaseSubstitution(ownerDef.nodeId, lookup.definitions, callsite, scopes))
     return { kind: 'unknown', candidateIds: lookup.definitions.map((def) => def.nodeId) };
   const result = chooseOverload(lookup.definitions, callsite, receiver);
   if (result?.kind !== 'resolved') return result;
@@ -2446,6 +2452,16 @@ function matchingChildren(
   return global.length === 1 ? global : [];
 }
 
+function matchesCapturedBase(
+  definition: SymbolDefinition,
+  baseName: string,
+  baseQualifiedName: string | undefined,
+) {
+  if (baseQualifiedName === undefined) return simpleName(definition) === baseName;
+  const name = definitionQualifiedName(definition);
+  return name === baseQualifiedName || name.endsWith(`.${baseQualifiedName}`);
+}
+
 function findCapturedParent(
   parentIds: Iterable<string>,
   baseName: string,
@@ -2460,11 +2476,7 @@ function findCapturedParent(
       continue;
     }
     const definition = defById.get(id);
-    if (!definition) continue;
-    if (baseQualifiedName !== undefined) {
-      const name = definitionQualifiedName(definition);
-      if (name !== baseQualifiedName && !name.endsWith(`.${baseQualifiedName}`)) continue;
-    } else if (simpleName(definition) !== baseName) continue;
+    if (!definition || !matchesCapturedBase(definition, baseName, baseQualifiedName)) continue;
     if (match) return;
     match = definition;
   }

@@ -282,17 +282,21 @@ function templateArityOf(def: SymbolDefinition): AliasArity | undefined {
   };
 }
 
+function indexNamespaceQualifiers(scope: Scope, index: AliasIndex) {
+  // A C++17 namespace a::b has one scope and no standalone declaration
+  // for b. Route calls naming b through the same path lookup as aliases.
+  if (scope.kind === 'Namespace') {
+    const path = cppNamespaceName(scope);
+    if (path?.includes('.')) index.namespaceAliasNames.add(path.slice(path.lastIndexOf('.') + 1));
+  }
+  for (const name of cppNamespaceAliasesAt(index.scopes, scope.id)?.keys() ?? []) {
+    index.namespaceAliasNames.add(name.slice(name.lastIndexOf('.') + 1));
+  }
+}
+
 function indexFileAliases(file: ParsedFile, index: AliasIndex): void {
   for (const scope of file.scopes) {
-    // A C++17 namespace a::b has one scope and no standalone declaration
-    // for b. Route calls naming b through the same path lookup as aliases.
-    if (scope.kind === 'Namespace') {
-      const path = cppNamespaceName(scope);
-      if (path?.includes('.')) index.namespaceAliasNames.add(path.slice(path.lastIndexOf('.') + 1));
-    }
-    for (const name of cppNamespaceAliasesAt(index.scopes, scope.id)?.keys() ?? []) {
-      index.namespaceAliasNames.add(name.slice(name.lastIndexOf('.') + 1));
-    }
+    indexNamespaceQualifiers(scope, index);
     for (const def of scope.ownedDefs) {
       if (!isAlias(def) || !def.qualifiedName) continue;
       const name = def.qualifiedName.slice(def.qualifiedName.lastIndexOf('.') + 1);
