@@ -471,6 +471,16 @@ function collectRegisterBindings(
   };
 }
 
+function unwrapParentheses(node: SyntaxNode): SyntaxNode {
+  let current = node;
+  while (current.type === 'parenthesized_expression') {
+    const inner = current.namedChildren.find((child) => child.type !== 'comment');
+    if (!inner) break;
+    current = inner;
+  }
+  return current;
+}
+
 /** Extract unconditional `Foo::class` provider entries from a PHP array literal. */
 export function extractClassConstantFqns(arrayNode: SyntaxNode, context: PhpNameContext): string[] {
   if (arrayNode.type !== 'array_creation_expression') return [];
@@ -479,7 +489,9 @@ export function extractClassConstantFqns(arrayNode: SyntaxNode, context: PhpName
     if (elem.type !== 'array_element_initializer') continue;
     const parts = elem.namedChildren.filter((child) => child.type !== 'comment');
     if (parts.length === 0 || parts.length > 2) continue;
-    const value = parts[parts.length - 1]!;
+    const rawValue = parts[parts.length - 1];
+    if (!rawValue) continue;
+    const value = unwrapParentheses(rawValue);
     if (value.type !== 'class_constant_access_expression') continue;
     const raw = classConstantReferenceText(value);
     if (raw === null) continue;

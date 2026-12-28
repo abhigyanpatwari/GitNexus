@@ -228,6 +228,38 @@ return [
     ]);
   });
 
+  it('unwraps parenthesized provider entries while still rejecting parenthesized conditionals', () => {
+    expect(
+      parseRegisteredProvidersFromTree(
+        parse('<?php return [(App\\Good::class)];'),
+        'bootstrap/providers.php',
+      ),
+    ).toEqual(['App.Good']);
+
+    expect(
+      parseRegisteredProvidersFromTree(
+        parse('<?php return [((/* comment */ App\\Good::class))];'),
+        'bootstrap/providers.php',
+      ),
+    ).toEqual(['App.Good']);
+
+    expect(
+      parseRegisteredProvidersFromTree(
+        parse('<?php return [(false ? App\\Bad::class : App\\Good::class)];'),
+        'bootstrap/providers.php',
+      ),
+    ).toEqual([]);
+
+    const config = `<?php
+return [
+  'providers' => [
+    (App\\Good::class),
+    (false ? App\\Bad::class : App\\Other::class),
+  ],
+];`;
+    expect(parseRegisteredProvidersFromTree(parse(config), 'config/app.php')).toEqual(['App.Good']);
+  });
+
   it('ignores decoy register methods and conditional bindings', () => {
     const source = `<?php namespace App\\Providers;
 class Decoy {
