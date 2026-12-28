@@ -27,7 +27,7 @@
     "@tailwindcss/vite": "^4.3.5",
     "axios": "^1.23.0",
     "d3": "^7.9.2",
-    "dompurify": "^3.5.0",
+    "dompurify": "^3.5.2",
     "gitnexus-shared": "file:../gitnexus-shared",
     "graphology": "^0.26.0",
     "graphology-indices": "^0.17.1",
