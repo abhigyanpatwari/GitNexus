@@ -1769,6 +1769,8 @@ export function signatureElement(
     signature = outer.signature;
     outer = outer.outer;
   }
+  // Type keywords keep their identity across scopes without a declaration.
+  if (isTypeKeyword(value)) return value;
   if (outer !== context.outer) context = { ...context, outer };
   const array = arrayElement(value, signature, context.indexes);
   if (array) {

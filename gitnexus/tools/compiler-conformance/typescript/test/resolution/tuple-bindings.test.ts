@@ -1963,18 +1963,9 @@ function optionalParent(pair: [Pair?]) { const [[r]] = pair; r.save(); }`,
   );
 });
 
-it('refuses type parameters shadowing the only named class in optional tuple indices', async (t) => {
-  const source = `class Red { save() {} }
-type Optional<T> = [T?];
-function optionalShadow<Red>(pair: [Red?]) { pair[0]?.save(); }
-function optionalAliasShadow<Red>(pair: Optional<Red>) { pair[0]?.save(); }`;
-  await assertCachedCalls({ 'app.ts': source }, []);
-  // A later dispatch guard can mask a wrong type selected by the provider.
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-tuple-shadow-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  fs.writeFileSync(path.join(root, 'app.ts'), source);
+async function projectedIndexResults(root: string) {
   const projected: (string | undefined)[] = [];
-  await runPipelineFromRepo(root, () => {}, {
+  const result = await runPipelineFromRepo(root, () => {}, {
     workerPoolSize: 1,
     onScopeResolved({ parsedFiles, indexes }) {
       for (const site of parsedFiles[0].referenceSites) {
@@ -1987,6 +1978,20 @@ function optionalAliasShadow<Red>(pair: Optional<Red>) { pair[0]?.save(); }`;
       }
     },
   });
+  return { projected, result };
+}
+
+it('refuses type parameters shadowing the only named class in optional tuple indices', async (t) => {
+  const source = `class Red { save() {} }
+type Optional<T> = [T?];
+function optionalShadow<Red>(pair: [Red?]) { pair[0]?.save(); }
+function optionalAliasShadow<Red>(pair: Optional<Red>) { pair[0]?.save(); }`;
+  await assertCachedCalls({ 'app.ts': source }, []);
+  // A later dispatch guard can mask a wrong type selected by the provider.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-tuple-shadow-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(root, 'app.ts'), source);
+  const { projected } = await projectedIndexResults(root);
   assert.deepEqual(projected, [undefined, undefined]);
 });
 
@@ -2304,5 +2309,40 @@ declare function wrap(item: Item | undefined): Item;`;
           'app.ts:11:30 TS2532',
         ]);
     },
+  );
+});
+
+it('preserves primitive arguments of generic index results through nested projections', async (t) => {
+  const source = `class Box<T> { value!: T; read(): T { return this.value; } }
+interface Text { [n: number]: Box<string> }
+interface Numeric { [n: number]: Box<number> }
+interface Nested { [n: number]: Box<Box<bigint>> }
+interface Flags { [n: number]: Box<boolean[]> }
+interface Opaque { [n: number]: Box<unknown> }
+interface Generic<T> { [n: number]: Box<T> }
+export function text(pair: Text): string { return pair[0].read() }
+export function numeric(pair: Numeric): number { return pair[0].read() }
+export function nested(pair: Nested): Box<bigint> { return pair[0].read() }
+export function flags(pair: Flags): boolean[] { return pair[0].read() }
+export function opaque(pair: Opaque): unknown { return pair[0].read() }
+export function scalar(pair: Generic<symbol>): symbol { return pair[0].read() }`;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-primitive-indices-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(root, 'app.ts'), source);
+  const { projected, result } = await projectedIndexResults(root);
+  assert.deepEqual(projected, [
+    'Box<string>',
+    'Box<number>',
+    'Box<Box<bigint>>',
+    'Box<boolean[]>',
+    'Box<unknown>',
+    'Box<symbol>',
+  ]);
+  const report = compilerReport(root);
+  assert.equal(report.CALLS.sites.length, 6);
+  comparePublishedCalls(
+    report.CALLS.sites.map((site, i) => ({ ...site, caller: report.publishedCalls[i].caller })),
+    locatedCalls(result.graph),
+    [],
   );
 });
