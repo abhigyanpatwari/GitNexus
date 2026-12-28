@@ -148,6 +148,42 @@ describe('probeFtsExtensionLoad (#2374)', () => {
     expect(h.query).toHaveBeenNthCalledWith(1, `LOAD EXTENSION '${path.resolve(vendoredPath)}'`);
     expect(h.query).toHaveBeenNthCalledWith(2, 'LOAD EXTENSION fts');
   });
+
+  // #4812: on a fresh Windows machine the bundled FTS fails with error 126 and
+  // the name-only fallback fails because nothing was ever installed. The
+  // second error would send doctor to a download remedy, so keep the first.
+  it('keeps the bundled load error when the fallback copy was never installed', async () => {
+    const vendoredPath = 'C:\\gn\\vendor\\libfts.lbug_extension';
+    const bundled =
+      `IO exception: Failed to load library: ${vendoredPath} which is needed by extension: ` +
+      'fts. Error: The specified module could not be found.';
+    h.query
+      .mockRejectedValueOnce(new Error(bundled))
+      .mockRejectedValueOnce(
+        new Error(
+          'Binder exception: Extension: fts is an official extension and has not been installed.',
+        ),
+      );
+
+    await expect(
+      probeFtsExtensionLoad(undefined, { vendoredPath, policy: 'load-only' }),
+    ).resolves.toEqual({ loaded: false, reason: bundled });
+  });
+
+  it('still reports "not installed" when the bundled file itself could not be opened', async () => {
+    const notInstalled =
+      'Binder exception: Extension: fts is an official extension and has not been installed.';
+    h.query
+      .mockRejectedValueOnce(new Error('IO exception: missing vendored file'))
+      .mockRejectedValueOnce(new Error(notInstalled));
+
+    await expect(
+      probeFtsExtensionLoad(undefined, {
+        vendoredPath: '/tmp/gn-fts-vendor/libfts.lbug_extension',
+        policy: 'load-only',
+      }),
+    ).resolves.toEqual({ loaded: false, reason: notInstalled });
+  });
 });
 
 describe('probeVectorExtensionLoad (#2623 follow-up)', () => {
