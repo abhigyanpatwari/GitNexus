@@ -302,6 +302,12 @@ function isUnderConditional(call: SyntaxNode): boolean {
   while (current !== null) {
     if (CONDITIONAL_ANCESTORS.has(current.type)) return true;
     if (
+      current.type === 'nullsafe_member_call_expression' &&
+      child.id === current.childForFieldName('arguments')?.id
+    ) {
+      return true;
+    }
+    if (
       current.type === 'binary_expression' ||
       current.type === 'augmented_assignment_expression'
     ) {
@@ -527,6 +533,12 @@ function bindingFromCall(
   return { abstractFqn, implementationFqn, method: kind, filePath };
 }
 
+const UNCERTAIN_CONTAINER_METHODS = new Set(['scoped', 'scopedif', 'bindif', 'singletonif']);
+
+function uncertainContainerCall(method: string, receiver: SyntaxNode | null | undefined): boolean {
+  return UNCERTAIN_CONTAINER_METHODS.has(asciiLowerCase(method)) && isThisApp(receiver);
+}
+
 function collectRegisterBindings(
   body: SyntaxNode,
   filePath: string,
@@ -544,30 +556,37 @@ function collectRegisterBindings(
       const method = nameNode?.text;
       const receiver = node.childForFieldName('object');
       const kind = method ? containerCall(method, receiver) : null;
-      const parsedArgs =
-        kind !== null
-          ? containerCallArguments(node.childForFieldName('arguments'), kind)
-          : undefined;
-      const abstractFqn = parsedArgs ? abstractFqnFromNode(parsedArgs.abstractNode, context) : null;
-      if (abstractFqn !== null && parsedArgs !== undefined) {
-        const abstractKey = abstractBindingKeyFromFqn(abstractFqn);
-        const concreteNode = parsedArgs.concreteNode;
-        const opaque =
-          kind !== null &&
-          (parsedArgs.invalid ||
+      if (kind !== null) {
+        const parsedArgs = containerCallArguments(node.childForFieldName('arguments'), kind);
+        const abstractFqn = abstractFqnFromNode(parsedArgs.abstractNode, context);
+        if (abstractFqn !== null) {
+          const abstractKey = abstractBindingKeyFromFqn(abstractFqn);
+          const concreteNode = parsedArgs.concreteNode;
+          const opaque =
+            parsedArgs.invalid ||
             concreteNode === null ||
             isOpaqueConcrete(concreteNode, kind) ||
             isUnderConditional(node) ||
-            hasPrecedingEarlyExit(node));
-        const binding =
-          !opaque && isDirectRegisterStatement(node)
-            ? bindingFromCall(node, context, filePath)
-            : null;
-        if (opaque || binding === null) uncertainAbstracts.add(abstractKey);
-        else bindings.push(binding);
-      } else if (kind !== null && parsedArgs !== undefined) {
-        const stringKey = opaqueStringAbstractKey(parsedArgs.abstractNode);
-        if (stringKey !== null) uncertainAbstracts.add(stringKey);
+            hasPrecedingEarlyExit(node);
+          const binding =
+            !opaque && isDirectRegisterStatement(node)
+              ? bindingFromCall(node, context, filePath)
+              : null;
+          if (opaque || binding === null) uncertainAbstracts.add(abstractKey);
+          else bindings.push(binding);
+        } else {
+          const stringKey = opaqueStringAbstractKey(parsedArgs.abstractNode);
+          if (stringKey !== null) uncertainAbstracts.add(stringKey);
+        }
+      } else if (method && uncertainContainerCall(method, receiver)) {
+        const parsedArgs = containerCallArguments(node.childForFieldName('arguments'), 'singleton');
+        const abstractFqn = abstractFqnFromNode(parsedArgs.abstractNode, context);
+        if (abstractFqn !== null) {
+          uncertainAbstracts.add(abstractBindingKeyFromFqn(abstractFqn));
+        } else {
+          const stringKey = opaqueStringAbstractKey(parsedArgs.abstractNode);
+          if (stringKey !== null) uncertainAbstracts.add(stringKey);
+        }
       }
     }
     for (const child of node.namedChildren) stack.push(child);
@@ -681,6 +700,38 @@ export function parseRegisteredProvidersFromTree(
   return [];
 }
 
+function collectProviderPropertyUncertainAbstracts(
+  decl: SyntaxNode,
+  scopedImports: ScopedPhpImports,
+  uncertainAbstracts: Set<string>,
+): void {
+  const classBody = decl.childForFieldName('body');
+  if (!classBody) return;
+  for (const member of classBody.namedChildren) {
+    if (member.type !== 'property_declaration') continue;
+    for (const elem of member.namedChildren) {
+      if (elem.type !== 'property_element') continue;
+      const propName = elem.childForFieldName('name')?.text;
+      if (propName !== '$bindings' && propName !== '$singletons') continue;
+      const defaultValue = elem.childForFieldName('default_value');
+      if (defaultValue?.type !== 'array_creation_expression') continue;
+      for (const item of defaultValue.namedChildren) {
+        if (item.type !== 'array_element_initializer') continue;
+        const parts = item.namedChildren.filter((child) => child.type !== 'comment');
+        if (parts.length !== 2) continue;
+        const keyNode = unwrapParentheses(parts[0]!);
+        const fqn = abstractFqnFromNode(keyNode, nameContextAt(keyNode, scopedImports));
+        if (fqn !== null) {
+          uncertainAbstracts.add(abstractBindingKeyFromFqn(fqn));
+        } else {
+          const stringKey = opaqueStringAbstractKey(keyNode);
+          if (stringKey !== null) uncertainAbstracts.add(stringKey);
+        }
+      }
+    }
+  }
+}
+
 function collectClassRegisterBindings(
   decl: SyntaxNode,
   filePath: string,
@@ -688,6 +739,7 @@ function collectClassRegisterBindings(
   bindings: LaravelStaticBinding[],
   uncertainAbstracts: Set<string>,
 ): void {
+  collectProviderPropertyUncertainAbstracts(decl, scopedImports, uncertainAbstracts);
   for (const method of directRegisterMethods(decl)) {
     const body = method.childForFieldName('body');
     if (!body) continue;
