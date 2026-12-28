@@ -25,6 +25,7 @@ import type { KnowledgeGraph } from '../../../graph/types.js';
 import { createIgnoreFilter } from '../../../../config/ignore-service.js';
 import { generateId } from '../../../../lib/utils.js';
 import { getMaxFileSizeBytes } from '../../utils/max-file-size.js';
+import { resolveGlobRoot } from '../../filesystem-walker.js';
 import type { GraphNodeLookup } from '../../scope-resolution/graph-bridge/node-lookup.js';
 import { resolveDefGraphId } from '../../scope-resolution/graph-bridge/ids.js';
 import { definitionIdPosition } from '../../scope-resolution/utils/definition-id.js';
@@ -817,7 +818,7 @@ export async function loadRazorViewComponentConfig(
 ): Promise<RazorViewComponentConfig> {
   const ignore = await createIgnoreFilter(repoRoot);
   const paths = await glob('**/*.cshtml', {
-    cwd: repoRoot,
+    cwd: await resolveGlobRoot(repoRoot),
     nodir: true,
     dot: false,
     ignore,

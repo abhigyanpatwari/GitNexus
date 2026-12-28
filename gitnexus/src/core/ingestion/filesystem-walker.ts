@@ -114,6 +114,16 @@ const assertWalkRootIsDirectory = async (repoPath: string): Promise<void> => {
   }
 };
 
+/**
+ * The directory to start a `**` glob from. glob does not walk `**` into a
+ * symbolic link, and a Windows directory junction or a symlinked repository
+ * root is one, so a glob started at such a root lists nothing (#4851). The real
+ * path is the same directory, so paths relative to it are unchanged. Falls back
+ * to the given path when it cannot be resolved.
+ */
+export const resolveGlobRoot = async (repoPath: string): Promise<string> =>
+  fs.realpath(repoPath).catch(() => repoPath);
+
 // ENOENT from stat alone cannot establish why a discovered entry vanished.
 // A successful lstat confirms the link still exists but stat could not resolve
 // its target. Other errors (or failure to confirm the link) remain incomplete.
@@ -138,20 +148,22 @@ export const walkRepositoryPaths = async (
   const requireCompleteEnumeration =
     options.failOnEnumerationError === true || options.onPathsDiscovered !== undefined;
   let enumerationError: NodeJS.ErrnoException | undefined;
+  const globRoot = await resolveGlobRoot(repoPath);
 
   const patterns = indexableGlobPatterns(includeDotDirs);
   // A listed dot directory may be absent from this repo; glob still reads its
   // root-level pattern, and that ENOENT means "no files", not lost metadata.
-  const optionalRoots = new Set(includeDotDirs.map((dir) => path.resolve(repoPath, dir)));
+  // glob reads directories under globRoot, so the comparison uses it too.
+  const optionalRoots = new Set(includeDotDirs.map((dir) => path.resolve(globRoot, dir)));
   const isAbsentListedRoot = (directory: unknown, error: NodeJS.ErrnoException): boolean =>
-    (error.code === 'ENOENT' && optionalRoots.has(path.resolve(repoPath, String(directory)))) ||
+    (error.code === 'ENOENT' && optionalRoots.has(path.resolve(globRoot, String(directory)))) ||
     // A dotfile can share a listed directory's name. Glob probes it as a
     // directory; ENOTDIR means no matching subtree, not an unreadable one.
     (error.code === 'ENOTDIR' && includeDotDirs.includes(path.basename(String(directory))));
 
   const candidates = (
     await glob(patterns, {
-      cwd: repoPath,
+      cwd: globRoot,
       nodir: true,
       dot: false,
       ignore: includeDotDirs.length > 0 ? dotDirectoryIgnoreFilter(ignoreFilter) : ignoreFilter,
@@ -301,7 +313,7 @@ export const countScanCandidates = async (
   const includeDotDirs = normalizeIncludeDotDirs(options.includeDotDirs ?? getIncludeDotDirs());
   let count = 0;
   for await (const _ of globIterate(indexableGlobPatterns(includeDotDirs), {
-    cwd: repoPath,
+    cwd: await resolveGlobRoot(repoPath),
     nodir: true,
     dot: false,
     ignore: includeDotDirs.length > 0 ? dotDirectoryIgnoreFilter(ignoreFilter) : ignoreFilter,

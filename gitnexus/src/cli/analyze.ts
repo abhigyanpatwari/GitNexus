@@ -73,6 +73,7 @@ import {
 import { hostGlibcVersion } from '../core/lbug/native-check.js';
 import { getRuntimeFingerprint } from '../core/platform/capabilities.js';
 import { getMaxFileSizeBannerMessage } from '../core/ingestion/utils/max-file-size.js';
+import { resolveGlobRoot } from '../core/ingestion/filesystem-walker.js';
 import {
   formatInvalidProcessDetectionOverride,
   formatProcessDetectionBudgetBanner,
@@ -1755,7 +1756,7 @@ const analyzeCommandImpl = async (
   try {
     const optionalGlobs = getOptionalGrammarExtensions().map((e) => `**/*${e}`);
     const matches = await glob(optionalGlobs, {
-      cwd: repoPath,
+      cwd: await resolveGlobRoot(repoPath),
       ignore: ['**/node_modules/**', '**/.git/**', '**/dist/**', '**/build/**'],
       dot: false,
       nodir: true,

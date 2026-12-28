@@ -1,5 +1,6 @@
 import { inSeries } from '../../../lib/utils.js';
 import { glob } from 'glob';
+import { resolveGlobRoot } from '../../ingestion/filesystem-walker.js';
 import Parser from 'tree-sitter';
 import { createIgnoreFilter } from '../../../config/ignore-service.js';
 import type { ContractExtractor, CypherExecutor } from '../contract-extractor.js';
@@ -72,7 +73,7 @@ export class TopicExtractor implements ContractExtractor {
       childrenIgnored: (p) => baseFilter.childrenIgnored(p),
     };
     const files = await glob(TOPIC_SCAN_GLOB, {
-      cwd: repoPath,
+      cwd: await resolveGlobRoot(repoPath),
       ignore: ignoreFilter,
       nodir: true,
     });

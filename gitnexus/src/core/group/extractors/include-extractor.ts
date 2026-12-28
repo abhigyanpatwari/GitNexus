@@ -2,6 +2,7 @@ import { inSeries } from '../../../lib/utils.js';
 import * as path from 'node:path';
 import * as fs from 'node:fs/promises';
 import { glob } from 'glob';
+import { resolveGlobRoot } from '../../ingestion/filesystem-walker.js';
 import Parser from 'tree-sitter';
 import Cpp from 'tree-sitter-cpp';
 import { requireVendoredGrammar } from '../../tree-sitter/vendored-grammars.js';
@@ -497,7 +498,7 @@ export class IncludeExtractor implements ContractExtractor {
     const patterns = indexableGlobPatterns(includeDotDirs);
 
     const candidates = await glob(patterns, {
-      cwd: repoPath,
+      cwd: await resolveGlobRoot(repoPath),
       nodir: true,
       dot: false,
       ignore: includeDotDirs.length > 0 ? dotDirectoryIgnoreFilter(ignoreFilter) : ignoreFilter,
