@@ -17,6 +17,7 @@ import {
   findInitializationCycles,
   findLayerViolations,
   importsOfFile,
+  parseImportSites,
   scanSourceImports,
   SOURCE_FILE,
   type SourceImport,
@@ -211,7 +212,14 @@ describe('importsOfFile', () => {
     ["class A { field = require('./c.cjs'); } (() => new A())();", 'static'],
     ["class A { field = require('./c.cjs'); } const later = () => new A();", 'deferred'],
     ["class A { field = require('./c.cjs'); } { class A {} new A(); }", 'deferred'],
+    ["class A { field = require('./c.cjs'); } ((A) => new A())(Other);", 'deferred'],
+    ["class A { field = require('./c.cjs'); } ((x = new A()) => { class A {} })();", 'static'],
+    ["class A { field = require('./c.cjs'); } switch (new A()) { case 0: class A {} }", 'static'],
+    ["for (const x of xs) { var A = class { field = require('./c.cjs'); }; new A(); }", 'deferred'],
+    ["class A { field = require('./c.cjs'); } { let A; A = Other; } new A();", 'static'],
     ["class A { field = require('./c.cjs'); } A = class {}; new A();", 'deferred'],
+    ["class A { field = require('./c.cjs'); } ({ A } = values); new A();", 'deferred'],
+    ["let A = class B { field = require('./c.cjs'); static a = new B(); }; A = Other;", 'static'],
     ["class A { field = require('./c.cjs'); } class A {} new A();", 'deferred'],
     [
       "class A { field = require('./c.cjs'); } (async () => { await ready; new A(); })();",
@@ -270,11 +278,19 @@ describe('importsOfFile', () => {
     expect(imports(text).edges).toEqual([edge('a.ts', 'c.cts', kind)]);
   });
 
-  it('walks deep loader chains and concatenated specifiers without overflowing the stack', () => {
+  it('resolves a constructed field with deep loader and string chains without recursion', () => {
     const receiver = 'module' + '.Module'.repeat(15_000);
     const specifier = "'./'" + " + ''".repeat(15_000) + " + 'c.cjs'";
-    const source = `${receiver}.createRequire(import.meta.url)(${specifier});`;
+    const source = `class A { field = ${receiver}.createRequire(import.meta.url)(${specifier}); } new A();`;
     expect(imports(source).edges).toEqual([edge('a.ts', 'c.cts')]);
+  });
+
+  it('keeps deep computed calls and table keys distinct in unresolved diagnostics', () => {
+    const key = 'config' + '.value'.repeat(15_000);
+    const call = `require(${key})`;
+    const text = `${call}; const loaders = { [${key}]: () => import( /* chunk */ entry ) };`;
+    const { sites } = parseImportSites('a.ts', text);
+    expect(sites.map((site) => site.specifier)).toEqual([call, `[${key}] import(entry)`]);
   });
 
   it('follows createRequire only when it comes from node:module', () => {
@@ -329,7 +345,7 @@ describe('importsOfFile', () => {
 });
 
 describe('scanSourceImports', () => {
-  let root: string;
+  let root = '';
   let scanned: ReturnType<typeof scanSourceImports>;
   beforeAll(() => {
     root = writeImportGraphFixture();
@@ -337,6 +353,13 @@ describe('scanSourceImports', () => {
   });
   afterAll(() => {
     if (root) rmSync(root, { recursive: true, force: true });
+  });
+
+  // A name filter can collect this suite and skip both hooks (#4838).
+  const rootAtCollection = root;
+  it('creates the fixture only when the suite runs', () => {
+    expect(rootAtCollection).toBeFalsy();
+    expect(root).toBeTruthy();
   });
 
   it('classifies static, type-only and deferred imports', () => {

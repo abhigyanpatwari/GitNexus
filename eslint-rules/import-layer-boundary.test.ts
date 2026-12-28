@@ -253,24 +253,6 @@ describe('a checkout opened through a symlink', () => {
 });
 
 describe('a long-running ESLint process, JSON imports', () => {
-  it('follows changes to package.json main under an unchanged importer', (t) => {
-    const dir = tempDir(t);
-    for (const folder of ['core', 'pkg', 'server']) mkdirSync(path.join(dir, folder));
-    const importer = "require('../pkg');";
-    const file = path.join(dir, 'core', 'a.ts');
-    const manifest = path.join(dir, 'pkg', 'package.json');
-    writeFileSync(file, importer);
-    writeFileSync(manifest, '{"main":"./safe.js"}');
-    writeFileSync(path.join(dir, 'pkg', 'safe.ts'), '');
-    writeFileSync(path.join(dir, 'pkg', 'bridge.ts'), "import '../server/run.js';");
-    writeFileSync(path.join(dir, 'server', 'run.ts'), '');
-    const linter = new Linter({ cwd: dir });
-    const lint = () => linter.verify(importer, lintConfig(dir), file).map((m) => m.messageId);
-    assert.deepEqual(lint(), []);
-    writeFileSync(manifest, '{"main":"./bridge.js"}');
-    assert.deepEqual(lint(), ['layer']);
-  });
-
   it('notices a JSON file deleted and restored under an unchanged importer', (t) => {
     const dir = tempDir(t);
     const importer = "import table from './table.json' with { type: 'json' };";

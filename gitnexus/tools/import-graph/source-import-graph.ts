@@ -17,7 +17,6 @@ import { isBuiltin } from 'node:module';
 import path from 'node:path';
 import { generate } from '@babel/generator';
 import type { ParseError } from '@babel/parser';
-import traverse from '@babel/traverse';
 import * as t from '@babel/types';
 import { findImportCycles, IMPORT_CYCLE_WORK_LIMIT } from '../../src/core/graph/import-cycles.js';
 import { compareCodeUnits } from '../../src/lib/utils.js';
@@ -25,6 +24,7 @@ import {
   collectDescendants,
   nodeEnd,
   nodeStart,
+  nodeText,
   parseTypeScript,
   staticStringValue,
   type AstNode,
@@ -265,25 +265,91 @@ function isTypeOnly(
   );
 }
 
+function declarationScope(node: AstNode) {
+  const hoisted = t.isVariableDeclaration(node.parent, { kind: 'var' });
+  let value = t.isVariableDeclarator(node) && t.isIdentifier(node.id) ? node.init : node;
+  for (let child = node; child.parent; child = child.parent) {
+    const scope = child.parent;
+    // Parameter defaults cannot see bindings declared in the function body.
+    if (t.isFunction(scope)) return { scope: scope.body, value };
+    if (t.isProgram(scope) || t.isFunctionParent(scope)) return { scope, value };
+    if (!hoisted && scope.parent && t.isScope(scope, scope.parent)) return { scope, value };
+    // A var initializer inside a loop can reassign the same binding.
+    if (t.isLoop(scope) && scope.body === child) value = null;
+  }
+}
+
+/** Reuse the flat walk. Babel's scope traversal overflows on deep expressions.
+ * A non-class binding shadows an outer class just as another class would.
+ */
+function localClassLookup(nodes: readonly AstNode[]) {
+  const scopes = new Map<t.Node, Map<string, t.Class | null>>();
+  function bind(
+    scope: t.Node,
+    ids: Record<string, t.Identifier>,
+    value: t.Node | null | undefined,
+  ) {
+    const bindings = scopes.get(scope) ?? new Map<string, t.Class | null>();
+    for (const name of Object.keys(ids)) {
+      bindings.set(name, t.isClass(value) && !bindings.has(name) ? value : null);
+    }
+    scopes.set(scope, bindings);
+  }
+  for (const node of nodes) {
+    if (t.isFunction(node) || t.isCatchClause(node) || t.isClassExpression(node)) {
+      bind(node, t.getBindingIdentifiers(node), node);
+      // A var declaration in the body can redeclare a parameter.
+      if (t.isFunction(node)) scopes.set(node.body, new Map(scopes.get(node)));
+    }
+    if (
+      t.isVariableDeclarator(node) ||
+      t.isClassDeclaration(node) ||
+      t.isFunctionDeclaration(node)
+    ) {
+      const slot = declarationScope(node);
+      if (slot) bind(slot.scope, t.getOuterBindingIdentifiers(node), slot.value);
+    }
+  }
+  return (site: AstNode, name: string) => {
+    for (let child = site; child.parent; child = child.parent) {
+      const parent = child.parent;
+      if ((t.isMethod(parent) && parent.key === child) || t.isDecorator(child)) continue;
+      if (t.isSwitchStatement(parent) && parent.discriminant === child) continue;
+      const bindings = scopes.get(parent);
+      if (bindings?.has(name)) return bindings;
+    }
+  };
+}
+
 /** Resolve direct `new A()` sites by binding, so a shadowed name can't activate another class. */
 function initializedClasses(
   ast: t.File & { errors?: ParseError[] },
-  immediate: ReadonlySet<t.NewExpression>,
+  nodes: readonly AstNode[],
+  immediate: ReadonlyMap<AstNode, string>,
 ) {
   const classes = new Set<t.Class>();
-  // Babel cannot build lexical scopes for a recovered duplicate declaration.
+  // A recovered duplicate declaration has no unambiguous binding.
   if (!immediate.size || ast.errors?.some((error) => error.reasonCode === 'VarRedeclaration'))
     return classes;
-  traverse(ast, {
-    NewExpression({ node, scope }) {
-      if (!immediate.has(node) || !t.isIdentifier(node.callee)) return;
-      const binding = scope.getBinding(node.callee.name);
-      if (!binding?.constant) return;
-      const decl = binding.path.node;
-      const owner = t.isVariableDeclarator(decl) && t.isIdentifier(decl.id) ? decl.init : decl;
-      if (t.isClass(owner)) classes.add(owner);
-    },
-  });
+  const lookup = localClassLookup(nodes);
+  // Invalidate the written binding only. A named class expression can still
+  // refer to itself after the outer variable has been reassigned.
+  for (const node of nodes) {
+    if (
+      !t.isAssignmentExpression(node) &&
+      !t.isUpdateExpression(node) &&
+      !t.isForXStatement(node) &&
+      !t.isUnaryExpression(node, { operator: 'delete' })
+    )
+      continue;
+    for (const name of Object.keys(t.getAssignmentIdentifiers(node))) {
+      lookup(node, name)?.set(name, null);
+    }
+  }
+  for (const [site, name] of immediate) {
+    const owner = lookup(site, name)?.get(name);
+    if (owner) classes.add(owner);
+  }
   return classes;
 }
 
@@ -293,15 +359,15 @@ type ConstructionCheck = (owner: t.Class) => boolean;
  * Build lexical scopes only if a load actually depends on instance initialization.
  */
 function constructionCheck(ast: t.File, nodes: readonly AstNode[]): ConstructionCheck {
-  const immediate = new Set<t.NewExpression>();
+  const immediate = new Map<AstNode, string>();
   for (const node of nodes) {
     if (t.isNewExpression(node) && t.isIdentifier(node.callee) && loadKind(node) === 'static') {
-      immediate.add(node);
+      immediate.set(node, node.callee.name);
     }
   }
   let classes: Set<t.Class> | undefined;
   return (owner) => {
-    classes ??= initializedClasses(ast, immediate);
+    classes ??= initializedClasses(ast, nodes, immediate);
     return classes.has(owner);
   };
 }
@@ -507,9 +573,14 @@ export interface SourceImportScan {
 const computedMarker = (call: AstNode) =>
   t.isImportExpression(call) ? COMPUTED_IMPORT : COMPUTED_REQUIRE;
 
-/** Ignore whitespace and comments. A computed table key distinguishes identical loaders. */
-function computedSite(node: AstNode): string {
-  const print = (part: t.Node) => generate(part, { comments: false, concise: true }).code;
+/** Normalize small expressions. A computed table key distinguishes identical loaders. */
+function computedSite(node: AstNode, text: string): string {
+  // Babel's printer recurses. Bound its input with the iterative walk and
+  // retain the exact expression for larger calls and keys.
+  const print = (part: t.Node) =>
+    collectDescendants(part).length > 128
+      ? nodeText(text, part)
+      : generate(part, { comments: false, concise: true }).code;
   const call = print(node);
   for (let parent = node.parent; parent; parent = parent.parent) {
     if (t.isObjectProperty(parent) && parent.computed) return `[${print(parent.key)}] ${call}`;
@@ -612,7 +683,7 @@ function initialization(file: string, program: t.Program, packages: string[]) {
 export function parseImportSites(
   file: string,
   text: string,
-  describeComputed: (node: AstNode) => string = computedSite,
+  describeComputed: typeof computedSite = computedSite,
 ) {
   const sites: ImportSite[] = [];
   const packages: string[] = [];
@@ -633,7 +704,7 @@ export function parseImportSites(
     }
     const location = specifier === undefined || !raw.specifier ? node : raw.specifier;
     sites.push({
-      specifier: specifier ?? describeComputed(node),
+      specifier: specifier ?? describeComputed(node, text),
       kind: declarationFile ? 'type-only' : raw.kind,
       commonJs: raw.commonJs,
       start: nodeStart(location),
@@ -680,7 +751,7 @@ export function importsOfFile(
   file: string,
   text: string,
   sourceFiles: ReadonlySet<string>,
-  describeComputed: (node: AstNode) => string = computedMarker,
+  describeComputed: typeof computedSite = computedMarker,
 ) {
   return linkImports(root, file, parseImportSites(file, text, describeComputed), sourceFiles);
 }

@@ -448,22 +448,61 @@ it('rechecks an unchanged importer immediately when a save adds or removes a cyc
   assert.deepEqual(lint(), []);
 });
 
-it('relinks a package import when a new unsaved file takes priority over its main', (t) => {
-  const dir = tempDir(t);
-  const saved = {
-    'core/a.ts': "require('../neutral/pkg');",
-    'neutral/pkg/package.json': '{"main":"./entry.js"}',
-    'neutral/pkg/entry.ts': 'export {};',
-    'server/b.ts': "import '../core/a.js';",
-  };
-  writeTree(dir, saved);
-  const linter = new Linter({ cwd: dir });
-  const live = { 'neutral/pkg.ts': "export {};\nimport '../server/b.js';" };
-  assert.deepEqual(lintTree(linter, dir, live), [
-    'neutral/pkg.ts:2 cycle',
-    'neutral/pkg.ts:2 layer',
-  ]);
-  assert.deepEqual(lintTree(linter, dir, saved), []);
+describe('an unchanged require of a directory in a long-running editor (#4838)', () => {
+  const importer = { 'core/a.cts': "require('../neutral/pkg');" };
+  const saved = { ...importer, 'server/b.ts': "import '../core/a.cjs';" };
+  const manifest = 'neutral/pkg/package.json';
+  const main = '{"main":"./entry.js"}';
+  const index = 'neutral/pkg/index.ts';
+  const entry = 'neutral/pkg/entry.ts';
+  const reports = ['core/a.cts:1 cycle', 'core/a.cts:1 layer'];
+
+  function returningThroughIndex(t: TestContext) {
+    const dir = tempDir(t);
+    writeTree(dir, { ...saved, [index]: "import '../../server/b.js';", [entry]: '' });
+    const linter = new Linter({ cwd: dir });
+    return { dir, lint: () => lintTree(linter, dir, importer) };
+  }
+
+  it('rechecks the index when a sibling JSON file appears or disappears', (t) => {
+    const { dir, lint } = returningThroughIndex(t);
+    const json = path.join(dir, 'neutral/pkg.json');
+    assert.deepEqual(lint(), reports);
+    writeFileSync(json, '{}');
+    assert.deepEqual(lint(), []);
+    rmSync(json);
+    assert.deepEqual(lint(), reports);
+  });
+
+  it('follows package.json creation, main changes and deletion', (t) => {
+    const { dir, lint } = returningThroughIndex(t);
+    const file = path.join(dir, manifest);
+    assert.deepEqual(lint(), reports);
+    writeFileSync(file, main);
+    assert.deepEqual(lint(), []);
+    writeFileSync(file, '{"main":"./index.js"}');
+    assert.deepEqual(lint(), reports);
+    writeFileSync(file, main);
+    assert.deepEqual(lint(), []);
+    rmSync(file);
+    assert.deepEqual(lint(), reports);
+  });
+
+  for (const [onDisk, unsaved, server] of [
+    [entry, 'neutral/pkg.ts', '../server/b.js'],
+    [index, entry, '../../server/b.js'],
+  ] as const) {
+    it(`lets unsaved ${unsaved} take priority over ${onDisk} for that lint only`, (t) => {
+      const dir = tempDir(t);
+      const files = { ...saved, [manifest]: main, [onDisk]: 'export {};' };
+      writeTree(dir, files);
+      const linter = new Linter({ cwd: dir });
+      assert.deepEqual(lintTree(linter, dir, files), []);
+      const live = { [unsaved]: `export {};\nimport '${server}';` };
+      assert.deepEqual(lintTree(linter, dir, live), [`${unsaved}:2 cycle`, `${unsaved}:2 layer`]);
+      assert.deepEqual(lintTree(linter, dir, files), []);
+    });
+  }
 });
 
 describe('cycle fixes', () => {
