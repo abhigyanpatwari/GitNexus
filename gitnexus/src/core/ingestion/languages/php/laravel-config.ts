@@ -28,6 +28,7 @@ import {
   classHasDirectRegisterMethod,
   classRegisterCallsParent,
   extractLaravelBindingsFromRegisteredProvider,
+  extractLaravelPropertyUncertainAbstracts,
   finalizeLaravelBindingsAcrossProviders,
   parseRegisteredProvidersFromTree,
   providerDirectBaseFqn,
@@ -271,6 +272,7 @@ interface ProviderRegisterChainEntry {
 interface ProviderInheritanceMemoEntry {
   readonly verified: boolean;
   readonly registerChain: readonly ProviderRegisterChainEntry[];
+  readonly propertyOwners: readonly ProviderRegisterTarget[];
 }
 
 async function resolveRegisteredProviderInApp(
@@ -292,6 +294,7 @@ async function resolveRegisteredProviderInApp(
   let currentFqn = startFqn;
   let verified = false;
   let tailChain: readonly ProviderRegisterChainEntry[] = [];
+  let tailPropertyOwners: readonly ProviderRegisterTarget[] = [];
 
   while (true) {
     const key = `${currentFilePath}\0${normalizeBindingKey(currentFqn)}`;
@@ -299,6 +302,7 @@ async function resolveRegisteredProviderInApp(
     if (cached !== undefined) {
       verified = cached.verified;
       tailChain = cached.registerChain;
+      tailPropertyOwners = cached.propertyOwners;
       break;
     }
     if (visited.has(key)) {
@@ -344,17 +348,24 @@ async function resolveRegisteredProviderInApp(
   }
 
   if (!verified) {
-    const failed: ProviderInheritanceMemoEntry = { verified: false, registerChain: [] };
+    const failed: ProviderInheritanceMemoEntry = {
+      verified: false,
+      registerChain: [],
+      propertyOwners: [],
+    };
     for (const node of pathNodes) memo.set(node.key, failed);
     return failed;
   }
 
   let chain = tailChain;
+  let propertyOwners = tailPropertyOwners;
   for (let i = pathNodes.length - 1; i >= 0; i--) {
     const node = pathNodes[i]!;
+    const target: ProviderRegisterTarget = { filePath: node.filePath, fqn: node.fqn };
+    propertyOwners = [target, ...propertyOwners];
     if (node.hasDirectRegister) {
       const selfEntry: ProviderRegisterChainEntry = {
-        target: { filePath: node.filePath, fqn: node.fqn },
+        target,
         conditional: false,
       };
       if (node.parentCall === 'unconditional') {
@@ -365,12 +376,12 @@ async function resolveRegisteredProviderInApp(
         chain = [selfEntry];
       }
     }
-    memo.set(node.key, { verified: true, registerChain: chain });
+    memo.set(node.key, { verified: true, registerChain: chain, propertyOwners });
   }
   const first = pathNodes[0];
   return first
-    ? (memo.get(first.key) ?? { verified: true, registerChain: chain })
-    : { verified: true, registerChain: chain };
+    ? (memo.get(first.key) ?? { verified: true, registerChain: chain, propertyOwners })
+    : { verified: true, registerChain: chain, propertyOwners };
 }
 
 export async function loadLaravelBindingsForProvider(
@@ -402,6 +413,7 @@ export const laravelConfigPhase: PipelinePhase<LaravelConfigOutput> = {
     const reader = createCachedPhpReader(ctx.repoPath);
     const inheritanceMemoByApp = new Map<string, Map<string, ProviderInheritanceMemoEntry>>();
     const extractedOwnersByApp = new Map<string, Set<string>>();
+    const extractedPropertyOwnersByApp = new Map<string, Set<string>>();
 
     ctx.graph.forEachNode((node) => {
       if (node.properties.language !== SupportedLanguages.PHP) return;
@@ -440,7 +452,26 @@ export const laravelConfigPhase: PipelinePhase<LaravelConfigOutput> = {
         reader,
         memo,
       );
-      if (!resolved.verified || resolved.registerChain.length === 0) continue;
+      if (!resolved.verified) continue;
+      let extractedPropertyOwners = extractedPropertyOwnersByApp.get(root);
+      if (!extractedPropertyOwners) {
+        extractedPropertyOwners = new Set();
+        extractedPropertyOwnersByApp.set(root, extractedPropertyOwners);
+      }
+      for (const owner of resolved.propertyOwners) {
+        const propOwnerKey = `${owner.filePath}\0${normalizeBindingKey(owner.fqn)}`;
+        if (extractedPropertyOwners.has(propOwnerKey)) continue;
+        extractedPropertyOwners.add(propOwnerKey);
+        const ownerRaw = await reader.readSource(owner.filePath);
+        if (ownerRaw === null) continue;
+        const propUncertain = extractLaravelPropertyUncertainAbstracts(ownerRaw, owner.fqn, () =>
+          reader.parseCached(owner.filePath, ownerRaw),
+        );
+        if (propUncertain.size > 0) {
+          project.providerExtractions.push({ bindings: [], uncertainAbstracts: propUncertain });
+        }
+      }
+      if (resolved.registerChain.length === 0) continue;
       let extractedOwners = extractedOwnersByApp.get(root);
       if (!extractedOwners) {
         extractedOwners = new Set();

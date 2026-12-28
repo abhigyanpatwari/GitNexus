@@ -357,13 +357,26 @@ const EARLY_EXIT_STATEMENTS = new Set([
   'goto_statement',
 ]);
 
+const ABORTING_IIFE_STATEMENTS = new Set(['throw_statement', 'throw_expression', 'exit_statement']);
+
 function containsEarlyExitInCurrentScope(node: SyntaxNode): boolean {
-  const stack: SyntaxNode[] = [node];
+  const stack: Array<{ readonly node: SyntaxNode; readonly inIife: boolean }> = [
+    { node, inIife: false },
+  ];
   while (stack.length > 0) {
-    const current = stack.pop()!;
-    if (NESTED_SCOPE_BOUNDARIES.has(current.type)) continue;
-    if (EARLY_EXIT_STATEMENTS.has(current.type)) return true;
-    for (const child of current.namedChildren) stack.push(child);
+    const { node: current, inIife } = stack.pop()!;
+    if (NESTED_SCOPE_BOUNDARIES.has(current.type)) {
+      if (isImmediatelyInvokedClosure(current)) {
+        for (const child of current.namedChildren) stack.push({ node: child, inIife: true });
+      }
+      continue;
+    }
+    if (
+      inIife ? ABORTING_IIFE_STATEMENTS.has(current.type) : EARLY_EXIT_STATEMENTS.has(current.type)
+    ) {
+      return true;
+    }
+    for (const child of current.namedChildren) stack.push({ node: child, inIife });
   }
   return false;
 }
@@ -395,10 +408,12 @@ function isThisVariable(node: SyntaxNode | null | undefined): boolean {
 
 /** `$this->app` member access used as the container receiver. */
 function isThisApp(node: SyntaxNode | null | undefined): boolean {
-  if (node?.type !== 'member_access_expression') return false;
+  const unwrapped = node ? unwrapParentheses(node) : undefined;
+  if (unwrapped?.type !== 'member_access_expression') return false;
+  const obj = unwrapped.childForFieldName('object');
   return (
-    isThisVariable(node.childForFieldName('object')) &&
-    node.childForFieldName('name')?.text === 'app'
+    isThisVariable(obj ? unwrapParentheses(obj) : undefined) &&
+    unwrapped.childForFieldName('name')?.text === 'app'
   );
 }
 
@@ -439,7 +454,8 @@ function containerCallArguments(
     if (child.type !== 'argument') continue;
 
     const nameNode = child.childForFieldName('name');
-    const value = child.namedChildren.find((n) => n.type !== 'comment' && n.id !== nameNode?.id);
+    const rawValue = child.namedChildren.find((n) => n.type !== 'comment' && n.id !== nameNode?.id);
+    const value = rawValue ? unwrapParentheses(rawValue) : undefined;
     if (!value || value.type === 'variadic_unpacking') {
       invalid = true;
       continue;
@@ -756,6 +772,19 @@ function collectProviderPropertyUncertainAbstracts(
       }
     }
   }
+}
+
+export function extractLaravelPropertyUncertainAbstracts(
+  source: string,
+  providerFqn: string,
+  parse: (source: string) => { rootNode: SyntaxNode },
+): ReadonlySet<string> {
+  const tree = parse(source);
+  const scopedImports = scopedImportsFromTree(tree);
+  const decl = findClassDeclaration(tree, providerFqn, scopedImports);
+  const uncertainAbstracts = new Set<string>();
+  if (decl) collectProviderPropertyUncertainAbstracts(decl, scopedImports, uncertainAbstracts);
+  return uncertainAbstracts;
 }
 
 function collectClassRegisterBindings(
