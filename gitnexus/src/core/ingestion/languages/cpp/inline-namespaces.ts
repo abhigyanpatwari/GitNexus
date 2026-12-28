@@ -121,6 +121,7 @@ export function clearCppInlineNamespaces(): void {
   inlineNamespaceScopeIds.clear();
   inlineNamespaceEpoch++;
   qualifiedNsIndexByPass = new WeakMap();
+  qualifiedProducers = new WeakMap();
 }
 
 /** Resolve captured ranges to actual ScopeIds by matching scope ranges
@@ -271,6 +272,13 @@ function simpleNameOf(def: SymbolDefinition): string {
  * survived nine later language passes plus emit (104.2 MB measured).
  */
 let qualifiedNsIndexByPass = new WeakMap<readonly ParsedFile[], MemoizedIndex>();
+
+// Return-type lookup receives the scope indexes but no parsed files.
+// Keep just the call evidence and the existing namespace index for that pass.
+let qualifiedProducers = new WeakMap<
+  ScopeResolutionIndexes,
+  { index: QualifiedNsMemberIndex; calls: Map<string, ReferenceSite> }
+>();
 
 /** Memo cell: the index plus the {@link inlineNamespaceEpoch} it was built under. */
 interface MemoizedIndex {
@@ -587,12 +595,105 @@ function qualifiedCallSpelling(receiver: string, member: string, raw?: string) {
   };
 }
 
-/** Qualified calls rank viable overloads. Return-type lookup has no argument
- * evidence and can only use a single callable after merging redeclarations. */
+function producerKey(scope: ScopeId, point: NonNullable<TypeRef['lookupPosition']>) {
+  return `${scope}\0${point.startLine}:${point.startCol}`;
+}
+
+function compareStart(a: RangeKey, b: RangeKey) {
+  return a.startLine - b.startLine || a.startCol - b.startCol;
+}
+
+// Find the outer call of an initializer without scanning all the calls
+// in the same block for every declaration.
+function producerSite(sites: readonly ReferenceSite[], binding: RangeKey) {
+  let lo = 0;
+  let hi = sites.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (compareStart(sites[mid].atRange, binding) < 0) lo = mid + 1;
+    else hi = mid;
+  }
+  const site = sites[lo];
+  if (!site) return;
+  const end = site.atRange;
+  if (
+    end.endLine < binding.endLine ||
+    (end.endLine === binding.endLine && end.endCol <= binding.endCol)
+  )
+    return site;
+}
+
+export function populateCppQualifiedProducers(
+  files: readonly ParsedFile[],
+  scopes: ScopeResolutionIndexes,
+) {
+  const calls = new Map<string, ReferenceSite>();
+  const byScope = new Map<ScopeId, ReferenceSite[]>();
+  for (const site of scopes.referenceSites) {
+    if (site.kind !== 'call' || site.callForm !== 'free' || !site.explicitReceiver) continue;
+    calls.set(producerKey(site.inScope, site.atRange), site);
+    const group = byScope.get(site.inScope);
+    if (group) group.push(site);
+    else byScope.set(site.inScope, [site]);
+  }
+  // Stored initializers carry the lookup position of their declaration.
+  for (const [id, sites] of byScope) {
+    const bindings = scopes.scopeTree.getScope(id)?.typeBindings;
+    if (!bindings?.size) continue;
+    sites.sort((a, b) => compareStart(a.atRange, b.atRange));
+    for (const ref of bindings.values()) {
+      if (
+        !ref.bindingRange ||
+        !ref.lookupPosition ||
+        ref.lookupPurpose !== 'value' ||
+        !ref.rawName.includes('::')
+      )
+        continue;
+      const site = producerSite(sites, ref.bindingRange);
+      if (site) calls.set(producerKey(id, ref.lookupPosition), site);
+    }
+  }
+  if (calls.size) qualifiedProducers.set(scopes, { index: qualifiedNsMemberIndex(files), calls });
+}
+
+export function resolveCppQualifiedCallee(
+  callee: string,
+  caller: ScopeId,
+  scopes: ScopeResolutionIndexes,
+  position: TypeRef['lookupPosition'],
+  lookupAlias: typeof cppNamespaceAliasCall,
+) {
+  if (!position || !callee.includes('::')) return;
+  const pass = qualifiedProducers.get(scopes);
+  const site = pass?.calls.get(producerKey(caller, position));
+  if (!pass || !site) return;
+  // A binding can enclose several calls. Check the whole spelling, keeping
+  // any leading global qualifier that type normalization stripped.
+  const written = site.rawQualifiedName ?? site.explicitReceiver?.name + '::' + site.name;
+  if (
+    written !== callee &&
+    written.replace(/^::/, '').replace(/\s/g, '') !== callee.replace(/\s/g, '')
+  )
+    return;
+  const parts = splitCppQualifiedCallee(written, caller, scopes, site.atRange);
+  if (!parts) return;
+  const producer = resolveCppQualifiedNamespaceMember(
+    parts.receiver,
+    parts.member,
+    { producer: pass.index },
+    scopes,
+    site,
+    caller,
+    lookupAlias,
+  );
+  return producer === 'ambiguous' ? undefined : producer;
+}
+
+/** A producer needs a single viable callable after merging redeclarations. */
 export function resolveCppQualifiedNamespaceMember(
   receiverName: string,
   memberName: string,
-  parsedFiles: readonly ParsedFile[],
+  source: readonly ParsedFile[] | { producer: QualifiedNsMemberIndex },
   scopes: ScopeResolutionIndexes,
   callsite?: QualifiedCallsite,
   callerScope?: ScopeId,
@@ -603,22 +704,25 @@ export function resolveCppQualifiedNamespaceMember(
     memberName,
     callsite?.rawQualifiedName,
   );
-  // Object access and return-type inference share this hook, but only
-  // a scope-qualified free call can use a namespace alias as its receiver.
+  // Object access (x.m() or x->m()) cannot name a namespace alias.
   const alias =
     callerScope !== undefined && callsite?.callForm === 'free'
       ? lookupAlias?.(receiver, memberName, callerScope, scopes, callsite.atRange)
       : undefined;
   if (alias === null) return 'ambiguous';
-  const members =
-    alias?.declarations ??
+  const producer = 'producer' in source;
+  const direct = () =>
     qualifiedDeclarations(
       receiver,
       memberName,
-      qualifiedNsMemberIndex(parsedFiles),
+      producer ? source.producer : qualifiedNsMemberIndex(source),
       scopes,
       callerScope,
     );
+  // A shadowed factory of the same spelling cannot supply the return type.
+  if (producer && alias && direct().some((def) => !alias.declarations.includes(def)))
+    return 'ambiguous';
+  const members = alias?.declarations ?? direct();
   const declarations = explicit
     ? members.filter((def) => def.templateConstraints || def.typeParameters?.length)
     : members;
@@ -631,10 +735,11 @@ export function resolveCppQualifiedNamespaceMember(
     alias?.visible,
   );
   if (!allHits.length) return 'ambiguous';
-  if (!callsite) {
-    return allHits.length === 1
-      ? visibleReturnDeclaration(declarations, allHits[0], callerScope, scopes)
-      : 'ambiguous';
+  if (!callsite || producer) {
+    if (allHits.length !== 1) return 'ambiguous';
+    if (callsite && narrowQualifiedCall(allHits, callsite, alias !== undefined) !== allHits[0])
+      return 'ambiguous';
+    return visibleReturnDeclaration(declarations, allHits[0], callerScope, scopes);
   }
   return narrowQualifiedCall(allHits, callsite, alias !== undefined);
 }
@@ -673,7 +778,7 @@ function narrowQualifiedCall(
 }
 
 /**
- * `ScopeResolver.splitQualifiedCallee` for C++: the receiver/member pair the
+ * Split a C++ callee into the receiver/member pair the
  * qualified-call captures produce for a callee spelling, so
  * {@link resolveCppQualifiedNamespaceMember} answers it exactly as it answers
  * the call. The full written qualifier is retained

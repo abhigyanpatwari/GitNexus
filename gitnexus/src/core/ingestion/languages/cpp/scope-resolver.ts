@@ -50,8 +50,9 @@ import { applyCppCaptureSideChannel } from './capture-side-channel.js';
 import {
   clearCppInlineNamespaces,
   populateCppInlineNamespaceScopes,
+  populateCppQualifiedProducers,
+  resolveCppQualifiedCallee,
   resolveCppQualifiedNamespaceMember,
-  splitCppQualifiedCallee,
 } from './inline-namespaces.js';
 import { populateCppRangeBindings } from './range-bindings.js';
 import { cppConstraintCompatibility } from './constraint-filter.js';
@@ -64,6 +65,7 @@ import {
   cppUniqueUsingBase,
   cppAccessCaller,
   populateCppTypeAliasScopes,
+  refineCppAliasBases,
   resolveCppAliasReceivers,
 } from './type-aliases.js';
 import { preferCppConstraint } from './constraint-order.js';
@@ -252,7 +254,11 @@ export const cppScopeResolver: ScopeResolver = {
     populateCppUserDefinedConversions(parsed);
   },
 
-  refineImportedReferences: refineCppImportedCallbacks,
+  refineImportedReferences: (files, scopes) => {
+    const replacements = refineCppImportedCallbacks(files, scopes);
+    refineCppAliasBases(files, scopes, replacements);
+    return replacements;
+  },
   resolveDependentReferences: resolveCppAliasReceivers,
 
   populateWorkspaceReferences: (parsedFiles, context) => {
@@ -295,6 +301,7 @@ export const cppScopeResolver: ScopeResolver = {
     }
     populateCppUsingBindings(parsedFiles, indexes);
     populateCppTypeAliasScopes(parsedFiles, indexes);
+    populateCppQualifiedProducers(parsedFiles, indexes);
     populateCppCtadBindings(parsedFiles, indexes);
     populateCppIncludedOverloads(indexes);
   },
@@ -513,25 +520,8 @@ export const cppScopeResolver: ScopeResolver = {
       callerScope,
       cppNamespaceAliasCall,
     ),
-  // `auto x = rp::make(); x.m()` / `rp::make().m()`: map the callee text back
-  // onto the receiver/member pair the call capture used, so the hook above
-  // answers the factory's definition the way it answered the call.
-  splitQualifiedCallee: (callee, callerScope, scopes, position) => {
-    // Factory return types do not follow namespace aliases yet. Decline instead
-    // of treating an alias as an unrelated namespace with the same name.
-    if (
-      callerScope !== undefined &&
-      cppQualifiedTypeLookupSpelling(
-        {
-          rawName: callee,
-          declaredAtScope: callerScope,
-          source: 'assignment-inferred',
-          lookupPosition: position,
-        },
-        scopes,
-      ) !== undefined
-    )
-      return undefined;
-    return splitCppQualifiedCallee(callee, callerScope, scopes, position);
-  },
+  // Follow the same producer for handle::make().m() and auto x = handle::make().
+  // Resolve the latter before its initializer is tried as a qualified class.
+  resolveQualifiedCallee: (callee, caller, scopes, _workspace, _files, _args, position) =>
+    resolveCppQualifiedCallee(callee, caller, scopes, position, cppNamespaceAliasCall),
 };

@@ -1,5 +1,11 @@
 [
   {
+    "project": "cpp-alias-lookup-paths",
+    "families": ["process", "read", "make", "m"],
+    "sites": 10,
+    "edges": 10
+  },
+  {
     "project": "cpp-namespace-alias-calls",
     "families": ["process", "pick", "work", "run", "trace", "convert"],
     "sites": 26,

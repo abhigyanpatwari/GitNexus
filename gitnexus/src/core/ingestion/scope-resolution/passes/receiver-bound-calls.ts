@@ -2738,6 +2738,8 @@ function emitReceiverBoundCallsInPass(
           index,
           options: {
             ...fileCompoundOpts,
+            // A shared namespace snapshot still needs the exact receiver position.
+            lookupPosition: site.atRange,
             receiverChain: site.receiverChain,
             subscriptSite: site,
             indexOperandPosition: site.atRange,

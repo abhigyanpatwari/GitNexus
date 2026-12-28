@@ -16,6 +16,7 @@ import {
   findReceiverTypeBinding,
   findEnclosingClassDef,
   isClassLike,
+  resolveInheritanceBaseInScope,
 } from '../../scope-resolution/scope/walkers.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import {
@@ -47,6 +48,7 @@ import type { CppParameterKind } from './integer-literal.js';
 import { mayContainCppCv } from './template-parameters.js';
 import {
   registerPositionalClass,
+  sameTemplateArguments,
   specializedBase,
   templateArgumentKeys,
   type ArgumentShapes,
@@ -68,6 +70,7 @@ import {
   cppNestedTemplatePath,
   cppTemplateFacts,
   cppTypeNameAt,
+  recordCppBaseAlias,
 } from './member-lookup.js';
 import {
   CPP_UNNAMED_NAMESPACE as ANONYMOUS,
@@ -78,6 +81,7 @@ import {
   cppNamespaceUsingFunctions,
   type CppNamespaceDirective,
   cppNamespaceName,
+  populateCppUsingBindings,
 } from './using-bindings.js';
 
 type Position = Pick<Range, 'startLine' | 'startCol'>;
@@ -280,6 +284,12 @@ function templateArityOf(def: SymbolDefinition): AliasArity | undefined {
 
 function indexFileAliases(file: ParsedFile, index: AliasIndex): void {
   for (const scope of file.scopes) {
+    // A C++17 namespace a::b has one scope and no standalone declaration
+    // for b. Route calls naming b through the same path lookup as aliases.
+    if (scope.kind === 'Namespace') {
+      const path = cppNamespaceName(scope);
+      if (path?.includes('.')) index.namespaceAliasNames.add(path.slice(path.lastIndexOf('.') + 1));
+    }
     for (const name of cppNamespaceAliasesAt(index.scopes, scope.id)?.keys() ?? []) {
       index.namespaceAliasNames.add(name.slice(name.lastIndexOf('.') + 1));
     }
@@ -1158,7 +1168,7 @@ function namespaceOverloads(path: string, member: string, use: Use) {
 
 /** Resolve a namespace-qualified call in its original lexical context. A
  * canonical path includes unnamed components and is never looked up again
- * relative to the caller. Leave object and factory lookups to their own hooks. */
+ * relative to the caller. A factory result uses the same lookup as its call. */
 export function cppNamespaceAliasCall(
   receiver: string,
   member: string,
@@ -1806,6 +1816,123 @@ function cppDetachedCallerId(site: Pick<ReferenceSite, 'inScope'>, scopes: Scope
 function classScope(id: DefId, scopes: ScopeResolutionIndexes) {
   const key = cppClassScopeId(scopes, id);
   return key === undefined ? undefined : scopes.scopeTree.getScope(key);
+}
+
+/** Recover the arguments of a fixed base, or keep the written arguments
+ * of a forwarding alias such as template<class T> using Handle = Base<T>. */
+function aliasBaseArguments(def: SymbolDefinition, site: ReferenceSite, from: Scope, use: Use) {
+  const template = use.index.templateAliases.get(def.nodeId);
+  if (!template) return site.typeArguments || def.typeParameters?.length ? null : undefined;
+  const spelling = template.declaredType;
+  if (!spelling) return null;
+  const args: string[] = [];
+  const count = aliasArgumentCount(spelling, spelling.indexOf('<'), (arg) => {
+    args.push(arg);
+    return true;
+  });
+  if (count === undefined) return null;
+  const params = def.typeParameters;
+  if (!params?.length) {
+    if (site.typeArguments) return null;
+    // Wrapper<int> can name Base<int*>. Keep the written arguments only
+    // when they describe the same specialization after substitution.
+    const instance = instantiateAlias(template, undefined, from, use);
+    const bound = instance?.applied;
+    if (!bound) return null;
+    const written = bound.argumentsOf(instance.target, '<' + args.join(',') + '>', template);
+    return sameTemplateArguments(bound.wanted, written) ? args : null;
+  }
+  if (
+    params.length !== count ||
+    site.typeArguments?.length !== count ||
+    !params.every((param, i) => param.name === args[i])
+  )
+    return null;
+  return site.typeArguments;
+}
+
+function resolveCppBaseAlias(
+  site: ReferenceSite,
+  index: AliasIndex,
+  scopes: ScopeResolutionIndexes,
+) {
+  const from = scopes.scopeTree.getScope(site.inScope);
+  if (!from) return;
+  const use = {
+    file: from.filePath,
+    point: site.atRange,
+    templateName: !!site.typeArguments,
+    index: indexForTranslationUnit(index, from.filePath),
+  };
+  const spelling = site.rawQualifiedName ?? site.name;
+  const alias = lookupType(spelling, from, use);
+  if (!alias || 'tag' in alias || !isAlias(alias)) return;
+  const target = chaseAlias(alias, use);
+  if (
+    !target?.qualifiedName ||
+    use.index.indirections.has(alias.nodeId) ||
+    !isAliasVisible(alias, target, use)
+  )
+    return null;
+  const typeArguments = aliasBaseArguments(alias, site, from, use);
+  if (typeArguments === null) return null;
+  // The inheritance walk can name the primary. Require the same answer
+  // from specialization selection before using that edge for a template.
+  if (
+    typeArguments &&
+    visibleSpecializations(target, use.file, use.point, use.index) !== undefined
+  ) {
+    const written = site.typeArguments
+      ? spelling + '<' + site.typeArguments.join(',') + '>'
+      : spelling;
+    const selected = resolveAlias(written, site.inScope, site.atRange, index);
+    if (selected?.target.nodeId !== target.nodeId) return null;
+  }
+  const name = aliasLeafName(target.qualifiedName);
+  const lookupScope = cppClassScopeId(index.scopes, target.nodeId);
+  const child = findEnclosingClassDef(site.inScope, scopes);
+  if (!child || !lookupScope) return null;
+  const resolved = resolveInheritanceBaseInScope(lookupScope, name, scopes, undefined, child, {
+    purpose: 'type',
+    position: site.atRange,
+  });
+  if (resolved?.nodeId !== target.nodeId) return null;
+  recordCppBaseAlias(child, site, target, typeArguments);
+  return { ...site, name, lookupScope, rawQualifiedName: undefined, typeArguments };
+}
+
+/** Inheritance runs before namespace siblings and inherited members exist.
+ * Only build a temporary view when a base can actually name an alias.
+ * Keep using-declaration bindings out of the shared pre-inheritance model. */
+export function refineCppAliasBases(
+  files: readonly ParsedFile[],
+  scopes: ScopeResolutionIndexes,
+  replacements: Map<ReferenceSite, ReferenceSite>,
+) {
+  const bases = scopes.referenceSites.filter(
+    (site) => site.kind === 'inherits' && !site.unresolvedInheritanceBase,
+  );
+  if (!bases.length) return;
+  const names = new Set(bases.map((site) => site.name));
+  if (
+    !files.some((file) =>
+      file.localDefs.some(
+        (def) => def.qualifiedName && isAlias(def) && names.has(aliasLeafName(def.qualifiedName)),
+      ),
+    )
+  )
+    return;
+  const early = { ...scopes, bindingAugmentations: new Map() };
+  populateCppUsingBindings(files, early);
+  populateCppTypeAliasScopes(files, early);
+  const index = byPass.get(early);
+  if (!index) return;
+  for (const site of bases) {
+    if (!index.names.has(site.name)) continue;
+    const base = resolveCppBaseAlias(site, index, scopes);
+    if (base !== undefined)
+      replacements.set(site, base ?? { ...site, unresolvedInheritanceBase: true });
+  }
 }
 
 function sameParameters(left: SymbolDefinition, right: SymbolDefinition): boolean {

@@ -21,6 +21,7 @@ import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { parameterShapeIdTag } from '../../utils/method-props.js';
 import { syntaxOffsets, withoutTypeComments } from '../../utils/type-parameters.js';
 import { cppInlineNamespaceNames } from './adl.js';
+import { cppArityCompatibility } from './arity.js';
 import { computeCppDeclarationArity } from './arity-metadata.js';
 import { conditionalFriends } from './friend-conditions.js';
 import {
@@ -127,6 +128,39 @@ interface CapturedTypeName extends CppTemplateFacts {
 }
 
 const capturedByFile = new Map<string, CppMemberLookupSideChannel>();
+// Captures keep the source spelling for access and virtual inheritance.
+// Associate it with the exact parent selected before EXTENDS emission.
+const cppBaseAliases = new Map<string, Map<string, { id: string; templateArguments?: string }>>();
+
+function baseAliasKey(name: string, args = '') {
+  const base = name.replace(/^::/, '').replace(/\s*::\s*/g, '.');
+  return base + args.replace(/\s*([,<>])\s*/g, '$1');
+}
+
+function cppBaseAlias(child: SymbolDefinition, edge: CapturedBaseEdge | CapturedMemberUsing) {
+  return cppBaseAliases
+    .get(child.nodeId)
+    ?.get(baseAliasKey(edge.baseQualifiedName ?? edge.baseName, edge.templateArguments));
+}
+
+export function recordCppBaseAlias(
+  child: SymbolDefinition,
+  site: ReferenceSite,
+  target: SymbolDefinition,
+  args: readonly string[] | undefined,
+) {
+  const written = site.typeArguments && '<' + site.typeArguments.join(',') + '>';
+  let aliases = cppBaseAliases.get(child.nodeId);
+  if (!aliases) {
+    aliases = new Map();
+    cppBaseAliases.set(child.nodeId, aliases);
+  }
+  aliases.set(baseAliasKey(site.rawQualifiedName ?? site.name, written), {
+    id: target.nodeId,
+    templateArguments: args && '<' + args.join(',') + '>',
+  });
+}
+
 const classFriendPairs = new Set<string>();
 const memberFriendClasses = new Set<string>();
 type FriendFiles = Map<string, string | null>;
@@ -766,6 +800,7 @@ type CachedInheritedLookup =
 export function clearCppMemberLookupState(): void {
   clearCppImplicitObjects();
   capturedByFile.clear();
+  cppBaseAliases.clear();
   classFriendPairs.clear();
   memberFriendClasses.clear();
   pendingClassFriends.length = 0;
@@ -1300,6 +1335,30 @@ function validInheritedMethod(method: SymbolDefinition, path: BaseAccess | undef
   return path.unique || !object || object.isStatic;
 }
 
+// Resolving the base proves its identity, but the primary's method signatures
+// still contain T. Ranking T as an unrelated class can make f(double) beat
+// f(T) on Base<int>. Leave such calls open until substitution is available.
+function dependsOnAliasedBase(
+  owner: string,
+  method: SymbolDefinition,
+  scopes: ScopeResolutionIndexes,
+) {
+  const declaring = method.ownerId;
+  if (!declaring || declaring === owner || !method.parameterTypes?.length) return false;
+  const parameters = scopes.defs.get(declaring)?.typeParameters;
+  if (!parameters?.some(({ name }) => method.parameterTypes?.includes(name))) return false;
+
+  const throughAlias = (child: string) => {
+    for (const { id } of cppBaseAliases.get(child)?.values() ?? []) {
+      if (id === declaring || isAncestor(declaring, id)) return true;
+    }
+    return false;
+  };
+  if (throughAlias(owner)) return true;
+  for (const base of ancestorsByDefId.get(owner) ?? []) if (throughAlias(base)) return true;
+  return false;
+}
+
 export function resolveCppReceiverMember(
   ownerDef: SymbolDefinition,
   memberName: string,
@@ -1330,6 +1389,16 @@ export function resolveCppReceiverMember(
   // must not bypass the dependent-base lookup policy (#1634).
   if (ambiguousDependentReceiver(ownerDef, lookup.foundIn, callsite, scopes))
     return { kind: 'ambiguous', candidateIds: lookup.definitions.map((def) => def.nodeId) };
+  if (
+    cppBaseAliases.size &&
+    callsite.arity !== 0 &&
+    lookup.definitions.some(
+      (method) =>
+        dependsOnAliasedBase(ownerDef.nodeId, method, scopes) &&
+        cppArityCompatibility(method, callsite) !== 'incompatible',
+    )
+  )
+    return { kind: 'unknown', candidateIds: lookup.definitions.map((def) => def.nodeId) };
   const result = chooseOverload(lookup.definitions, callsite, receiver);
   if (result?.kind !== 'resolved') return result;
   const method = result.definition;
@@ -1985,16 +2054,18 @@ function attachHierarchyAccess(
   templateUsingNames.clear();
 
   function addBase(child: SymbolDefinition, edge: CapturedBaseEdge) {
+    const alias = cppBaseAlias(child, edge);
     const parent = findCapturedParent(
       directParentsByDefId.get(child.nodeId) ?? [],
       edge.baseName,
       edge.baseQualifiedName,
       defById,
+      alias?.id,
     );
     const links = conversionParents.get(child.nodeId) ?? [];
     links.push({
       id: parent?.nodeId,
-      templateArguments: edge.templateArguments,
+      templateArguments: alias ? alias.templateArguments : edge.templateArguments,
       enclosingArguments: edge.enclosingArguments,
       isVirtual: edge.isVirtual === true,
       isPublic: edge.isPublic === true,
@@ -2075,11 +2146,13 @@ function resolveMemberUsing(
 ) {
   const constructor = using.memberName === using.baseName;
   const candidates = constructor ? directParentsByDefId : ancestorsByDefId;
+  const alias = cppBaseAlias(child, using);
   const base = findCapturedParent(
     candidates.get(child.nodeId) ?? [],
     using.baseName,
     using.baseQualifiedName,
     defById,
+    alias?.id,
   );
   if (!base) return;
   if (constructor) {
@@ -2087,7 +2160,7 @@ function resolveMemberUsing(
   }
   return {
     baseDefId: base.nodeId,
-    templateArguments: using.templateArguments,
+    templateArguments: alias ? alias.templateArguments : using.templateArguments,
     enclosingArguments: using.enclosingArguments,
     memberName: using.memberName,
     visibility: using.visibility,
@@ -2378,9 +2451,14 @@ function findCapturedParent(
   baseName: string,
   baseQualifiedName: string | undefined,
   defById: ReadonlyMap<string, SymbolDefinition>,
+  aliasId?: string,
 ): SymbolDefinition | undefined {
   let match: SymbolDefinition | undefined;
   for (const id of parentIds) {
+    if (aliasId) {
+      if (id === aliasId) return defById.get(id);
+      continue;
+    }
     const definition = defById.get(id);
     if (!definition) continue;
     if (baseQualifiedName !== undefined) {
