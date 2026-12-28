@@ -107,8 +107,11 @@ function cacheEntry(
   return { ...saved, unparsed: !parsed, ...linked };
 }
 
-export function diskGraph(root: string): DiskGraph {
+type LintMode = 'batch' | 'editor';
+
+export function diskGraph(root: string, mode: LintMode = 'editor'): DiskGraph {
   const previous = diskGraphs.get(root);
+  if (previous && mode === 'batch') return previous;
   const names = scanner.listSourceFiles(root);
   const sameFiles =
     previous?.sourceFiles.size === names.length && names.every((f) => previous.sourceFiles.has(f));
@@ -238,13 +241,14 @@ export function importGraphFor(
   filename: string,
   source: { readonly text: string },
   rootPath = SOURCE_ROOT,
+  mode?: LintMode,
 ): ImportGraph | undefined {
   const root = realPath(rootPath);
   const file = path.relative(root, realPath(filename)).split(path.sep).join('/');
   if (file.startsWith('../') || path.isAbsolute(file) || !scanner.SOURCE_FILE.test(file)) {
     return undefined;
   }
-  const graph = diskGraph(root);
+  const graph = diskGraph(root, mode);
   if (scanner.isShadowedDeclaration(file, graph.sourceFiles)) return undefined;
   return liveImports(root, file, source.text, graph);
 }

@@ -267,15 +267,15 @@ function isTypeOnly(
 
 function declarationScope(node: AstNode) {
   const hoisted = t.isVariableDeclaration(node.parent, { kind: 'var' });
-  let value = t.isVariableDeclarator(node) && t.isIdentifier(node.id) ? node.init : node;
+  // A loop can run the same class initializer multiple times. Each direct
+  // construction still runs its fields unless a different value was assigned.
+  const value = t.isVariableDeclarator(node) && t.isIdentifier(node.id) ? node.init : node;
   for (let child = node; child.parent; child = child.parent) {
     const scope = child.parent;
     // Parameter defaults cannot see bindings declared in the function body.
     if (t.isFunction(scope)) return { scope: scope.body, value };
     if (t.isProgram(scope) || t.isFunctionParent(scope)) return { scope, value };
     if (!hoisted && scope.parent && t.isScope(scope, scope.parent)) return { scope, value };
-    // A var initializer inside a loop can reassign the same binding.
-    if (t.isLoop(scope) && scope.body === child) value = null;
   }
 }
 

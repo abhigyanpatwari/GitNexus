@@ -17,11 +17,20 @@ import { analyse, diskGraph, overlay } from './editor.js';
 import { describeCycle, describeEdge, resolveRelative } from './source-import-graph.js';
 import { canSkipInitialization, type Edit } from './cycle-fixes.js';
 
+// stripInternal can erase a moved export. Rebuilding a type import can
+// also discard a suppression inside its specifier list or before its source.
+function hasDirective(statement: t.Statement, rebuiltText = '') {
+  const suppression = /@ts-(?:expect-error|ignore)\b/;
+  return (
+    suppression.test(rebuiltText) ||
+    statement.leadingComments?.some(
+      ({ value }) => value.includes('@internal') || suppression.test(value),
+    )
+  );
+}
+
 function exportedFunction(statement: t.Statement, name: string) {
-  if (!t.isExportNamedDeclaration(statement)) return false;
-  // stripInternal would erase the shared declaration and leave a dangling re-export.
-  if (statement.leadingComments?.some((comment) => comment.value.includes('@internal')))
-    return false;
+  if (!t.isExportNamedDeclaration(statement) || hasDirective(statement)) return false;
   const decl = statement.declaration;
   if (t.isFunctionDeclaration(decl)) return decl.id?.name === name && !!decl.body;
   if (!t.isVariableDeclaration(decl, { kind: 'const' }) || decl.declarations.length !== 1)
@@ -45,7 +54,6 @@ function independent(statement: t.Statement, used: Set<string>) {
 function typeName(s: t.ImportDeclaration['specifiers'][number], statement: t.ImportDeclaration) {
   if (!t.isImportSpecifier(s) || !t.isIdentifier(s.imported)) return;
   if (statement.importKind !== 'type' && s.importKind !== 'type') return;
-  if (statement.attributes?.length) return;
   return s.imported.name === s.local.name ? s.local.name : `${s.imported.name} as ${s.local.name}`;
 }
 
@@ -72,7 +80,12 @@ function dependencies(body: t.Statement[], move: t.Statement, text: string) {
     const needed = statement.specifiers.filter((s) => used.has(s.local.name));
     if (!needed.length) continue;
     const names = needed.map((s) => typeName(s, statement));
-    if (!names.every(Boolean)) return;
+    if (
+      !names.every(Boolean) ||
+      statement.attributes?.length ||
+      hasDirective(statement, nodeText(text, statement))
+    )
+      return;
     imports.push(`import type { ${names.join(', ')} } from ${nodeText(text, statement.source)};`);
     if (needed.every((s) => retained.has(s.local.name))) continue;
     // Leave a partially used import alone for a human to split.
@@ -90,6 +103,7 @@ function dependencies(body: t.Statement[], move: t.Statement, text: string) {
 
 function extract(file: string, text: string, name: string) {
   const { program } = parseTypeScript(file, text, 'module').ast;
+  if (program.body[0]?.leadingComments?.some(({ value }) => value.includes('@ts-nocheck'))) return;
   const move = program.body.find((s) => exportedFunction(s, name));
   if (!move) return;
   const deps = dependencies(program.body, move, text);

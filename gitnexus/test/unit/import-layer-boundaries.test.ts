@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { diskGraph } from '../../tools/import-graph/editor.js';
 import {
   BASELINE_INITIALIZATION_CYCLES,
   BASELINE_LAYER_VIOLATIONS,
@@ -215,7 +216,15 @@ describe('importsOfFile', () => {
     ["class A { field = require('./c.cjs'); } ((A) => new A())(Other);", 'deferred'],
     ["class A { field = require('./c.cjs'); } ((x = new A()) => { class A {} })();", 'static'],
     ["class A { field = require('./c.cjs'); } switch (new A()) { case 0: class A {} }", 'static'],
-    ["for (const x of xs) { var A = class { field = require('./c.cjs'); }; new A(); }", 'deferred'],
+    ["for (const x of xs) { var A = class { field = require('./c.cjs'); }; new A(); }", 'static'],
+    [
+      "for (const x of xs) { var A = class { field = require('./c.cjs'); }; queue(() => new A()); }",
+      'deferred',
+    ],
+    [
+      "for (const x of xs) { var A = class { field = require('./c.cjs'); }; A = Other; new A(); }",
+      'deferred',
+    ],
     ["class A { field = require('./c.cjs'); } { let A; A = Other; } new A();", 'static'],
     ["class A { field = require('./c.cjs'); } A = class {}; new A();", 'deferred'],
     ["class A { field = require('./c.cjs'); } ({ A } = values); new A();", 'deferred'],
@@ -353,6 +362,12 @@ describe('scanSourceImports', () => {
   });
   afterAll(() => {
     if (root) rmSync(root, { recursive: true, force: true });
+  });
+
+  it('shares one disk snapshot across a lint batch and refreshes it for an editor pass', () => {
+    const batch = diskGraph(root, 'batch');
+    expect(diskGraph(root, 'batch')).toBe(batch);
+    expect(diskGraph(root)).not.toBe(batch);
   });
 
   // A name filter can collect this suite and skip both hooks (#4838).

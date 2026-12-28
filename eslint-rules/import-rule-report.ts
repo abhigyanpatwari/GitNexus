@@ -1,4 +1,6 @@
 /** Adapt the shared import graph's findings to ESLint source locations. */
+import { createRequire } from 'node:module';
+import path from 'node:path';
 import { createJiti } from 'jiti';
 import type { Rule, SourceCode } from 'eslint';
 import type * as Editor from '../gitnexus/tools/import-graph/editor.ts';
@@ -13,6 +15,14 @@ const editor = await createJiti(import.meta.url, { interopDefault: false })
         cause,
       }),
   );
+
+// The ESLint CLI writes fixes after lintFiles finishes. Only its own entry
+// point can reuse the disk snapshot across files. Editors and API callers
+// may save dependencies between any two passes.
+const localRequire = createRequire(import.meta.url);
+const eslintRoot = path.dirname(localRequire.resolve('eslint/package.json'));
+const mode =
+  localRequire.main?.filename === path.join(eslintRoot, 'bin', 'eslint.js') ? 'batch' : 'editor';
 
 // ESLint creates every rule before visiting Program. Share the work for that
 // pass only, since Linter.verify can reuse a SourceCode after a dependency save.
@@ -42,7 +52,7 @@ export function importRule(
       const source = context.sourceCode;
       let result = pending.get(source);
       if (!result || result.root !== root) {
-        result = { root, graph: editor.importGraphFor(context.filename, source, root) };
+        result = { root, graph: editor.importGraphFor(context.filename, source, root, mode) };
         pending.set(source, result);
       }
       const reports = result.graph?.[check] ?? [];

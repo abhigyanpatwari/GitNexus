@@ -111,6 +111,19 @@ it('does not silently change the resolution mode of a moved type import', (t) =>
   expect(previewExtraction(root).size).toBe(0);
 });
 
+it.for([
+  '// @ts-nocheck',
+  "// @ts-expect-error missing package\nimport type { Missing } from 'missing';",
+  "import type {\n// @ts-expect-error missing export\nMissing,\n} from './a.js';",
+  "import type { Missing } from\n/* @ts-ignore */\n'missing';",
+])('preserves TypeScript directives on the file or a moved type import (%s)', (directive, t) => {
+  const root = project(t, {
+    ...fixture,
+    'b.ts': directive + '\n' + fixture['b.ts'].replace('n: number', 'n: Missing'),
+  });
+  expect(previewExtraction(root).size).toBe(0);
+});
+
 it('keeps the only load of a Node builtin in the initialization path', (t) => {
   const root = project(t, {
     ...fixture,
@@ -126,6 +139,11 @@ it.for([
   ],
   ['reciprocal calls', 'export function double() { return run(); }'],
   ['an @internal tag', '/** @internal */\nexport function double(n: number) { return n * 2; }'],
+  [
+    'a line directive',
+    '// @ts-expect-error missing type\nexport function double(n: Missing) { return n * 2; }',
+  ],
+  ['a block directive', '/* @ts-ignore */\nexport const double = (n: Missing) => n * 2;'],
   ['module identity', 'export function double() { return import.meta.url; }'],
   ['top-level effects', 'start();\nexport function double(n: number) { return n * 2; }'],
 ])('does not move a declaration with %s', ([reason, declaration], t) => {
