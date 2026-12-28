@@ -11,6 +11,7 @@ import type {
 } from '../../scope-resolution/contract/scope-resolver.js';
 import {
   RustLayoutCrateName,
+  type RustModuleLocation,
   rustCargoImportedModules,
   rustCargoMayImportCrate,
   rustIsExclusiveCargoRoot,
@@ -22,6 +23,7 @@ import { isStandardCrate, standardMacroAt } from './macro-evaluation.js';
 import {
   rustAmbiguousLayoutCrate,
   rustImportRestrictionKey,
+  rustMissingModule,
   rustModuleLocations,
 } from './module-tree.js';
 import {
@@ -447,6 +449,14 @@ export function rustModuleItemsNamed(
 
 const moduleKey = (file: string, module: string) => `${file}\0${module}`;
 
+/** The exact file or inline module that owns a binding in a qualified path. */
+export function rustModuleScope(
+  at: RustImportModule,
+  parsedFiles: readonly ParsedFile[],
+): Scope | undefined {
+  return projections(workspaceFor({ parsedFiles })).modules.get(moduleKey(at.file, at.module));
+}
+
 function moduleOf(workspace: ImportWorkspace, scopeId: string): string {
   return workspace.moduleOf(scopeId).split('::').map(canonicalRustIdent).join('::');
 }
@@ -574,6 +584,34 @@ function inlineProjection(context: ImportResolutionWorkspace): RustInlineImports
   return lookup;
 }
 
+/** Named uses retain the source path and restriction after import linking. */
+export function rustNamedImports(
+  scope: string,
+  name: string,
+  context: ImportResolutionWorkspace,
+): readonly ParsedImport[] | undefined {
+  const named = workspaceFor(context).importsByScope.get(scope);
+  if (!named) return;
+  const plain = named.get(name);
+  const raw = named.get(`r#${name}`);
+  // Both spellings bind the same Rust identifier (E0252).
+  return plain && raw ? [...plain, ...raw] : (plain ?? raw);
+}
+
+/** Check the visibility of each re-export, both for an alias and for
+ * the name on its right-hand side. These can have different viewers. */
+export function* rustVisibleAliasItems(
+  at: RustImportModule,
+  name: string,
+  viewer: string,
+  scope: string,
+  context: ImportResolutionWorkspace,
+): Generator<SymbolDefinition> {
+  for (const item of inlineProjection(context).named(at, canonicalRustIdent(name))) {
+    if (itemAdmitted(item, viewer, scope, undefined, context)) yield item.def;
+  }
+}
+
 export function rustNamedItems(
   source: ParsedImport,
   targetFile: string,
@@ -663,6 +701,7 @@ function namedModuleTarget(
   from: string,
   context: ImportResolutionWorkspace,
 ): RustImportTarget {
+  if (!context.allFilePaths.has(at.file)) return null;
   const workspace = workspaceFor(context);
   if (at.module !== '') {
     rememberModule(workspace, imported, at);
@@ -1014,8 +1053,28 @@ function uniqueTargets(targets: readonly string[]): RustImportTarget {
 }
 
 function hasValueHomonym(workspace: ImportWorkspace, at: RustImportModule, name: string): boolean {
-  return definitionsNamed(canonicalRustIdent(name), at.file, workspace).some(
-    (def) => def.type !== 'Namespace' && workspace.fileModuleItems.has(def.nodeId),
+  const scope = projections(workspace).modules.get(moduleKey(at.file, at.module));
+  return [name, 'r#' + name].some((spelling) =>
+    scope?.bindings
+      .get(spelling)
+      ?.some(({ origin, def }) => origin === 'local' && def.type !== 'Namespace'),
+  );
+}
+
+/** The declaration of an out-of-line module is a Namespace in its parent.
+ * If the selected source is ignored, the parent cannot stand in for it. */
+function declaresFileModule(
+  workspace: ImportWorkspace,
+  at: RustImportModule,
+  name: string,
+): boolean {
+  const file = workspace.files.get(at.file);
+  if (!file || !definitionsNamed(name, at.file, workspace).some((def) => def.type === 'Namespace'))
+    return false;
+  return (
+    rustMacroFactsOf(file).moduleDeclarations?.some(
+      (item) => item.owner === at.module && item.name === name && !item.inline,
+    ) === true
   );
 }
 
@@ -1050,24 +1109,71 @@ function itemAdmitted(
   );
 }
 
+/** An E0761 conflict belongs to one declaration. Two Cargo targets may
+ * deliberately select different spellings of the same module name. */
+function hasModuleConflict(locations: readonly RustModuleLocation[]): boolean {
+  return locations.some((at) => at.conflicting);
+}
+
+/** An explicit path to an omitted file is still a declaration. Its absence
+ * cannot authorize a layout guess or a glob from the other spelling. */
+function missingModule(
+  segments: readonly string[],
+  source: ParsedImport,
+  from: string,
+  context: ImportResolutionWorkspace,
+): boolean {
+  return rustMissingModule(
+    from,
+    rustInlineScopePath(source.declaredAtScope, context.parsedFiles),
+    segments,
+    source.targetRaw.startsWith('::'),
+    context,
+  );
+}
+
+/** A glob rejected for E0761 or an unscanned source cannot authorize a later
+ * bare-name guess. A path attribute can legitimately select one owner. */
+export function rustImportHasConflictingOwners(
+  source: ParsedImport,
+  from: string,
+  context: ImportResolutionWorkspace,
+): boolean {
+  const segments = source.targetRaw.split('::').filter(Boolean).map(canonicalRustIdent);
+  const locations = importModules(segments, source, from, context);
+  if (!locations?.length) return missingModule(segments, source, from, context);
+  return (
+    hasModuleConflict(locations) || locations.every((at) => !context.allFilePaths.has(at.file))
+  );
+}
+
+/** Different Cargo roots may point to different files. An inline import
+ * projection needs one specific scope within its file. */
+function ambiguousNamedParent(parent: readonly RustImportModule[]): boolean {
+  if (hasModuleConflict(parent)) return true;
+  const inline = parent.find((at) => at.module !== '');
+  return (
+    inline !== undefined &&
+    parent.some((at) => at.file !== inline.file || at.module !== inline.module)
+  );
+}
+
 function exactNamed(
   segments: readonly string[],
   from: string,
   source: ParsedImport & { importedName: string },
   context: ImportResolutionWorkspace,
 ): { target: RustImportTarget } | undefined {
-  const parent = importModules(segments.slice(0, -1), source, from, context);
+  const path = segments.slice(0, -1);
+  const parent = importModules(path, source, from, context);
+  if (!parent?.length && missingModule(path, source, from, context)) return { target: null };
   if (
     parent === undefined ||
     (parent.length === 0 &&
       rustUsesRelativeImportPaths(context.resolutionConfig, from) === undefined)
   )
     return undefined;
-  if (
-    parent.some((at) => at.module !== '') &&
-    new Set(parent.map((at) => moduleKey(at.file, at.module))).size > 1
-  )
-    return { target: null };
+  if (ambiguousNamedParent(parent)) return { target: null };
   const config = context.resolutionConfig;
   if (
     config instanceof RustLayoutCrateName &&
@@ -1078,13 +1184,17 @@ function exactNamed(
   )
     return { target: null };
   const modules = importModules(segments, source, from, context) ?? [];
+  if (hasModuleConflict(modules)) return { target: null };
   // A file module is itself an importable entity. Its parent can declare a
   // value of that same name, in which case both files are real targets.
   const children = modules.filter((at) => at.module === '').map((at) => at.file);
-  const targets = new Set(children);
+  const targets = new Set(children.filter((file) => context.allFilePaths.has(file)));
   const workspace = workspaceFor(context);
+  const name = canonicalRustIdent(source.importedName);
   for (const at of parent) {
-    if (children.length > 0 && !hasValueHomonym(workspace, at, source.importedName)) continue;
+    const external =
+      children.length > 0 || (modules.length === 0 && declaresFileModule(workspace, at, name));
+    if (external && !hasValueHomonym(workspace, at, name)) continue;
     for (const file of targetFiles(namedModuleTarget(at, source, from, context))) targets.add(file);
   }
   return { target: uniqueTargets([...targets]) };
@@ -1194,12 +1304,14 @@ function exactWildcard(
   if (!at?.length) {
     const enumTarget = enumGlobTarget(segments, from, source, context);
     if (enumTarget !== undefined) return { target: enumTarget };
+    if (missingModule(segments, source, from, context)) return { target: null };
   }
   if (at === undefined && !source.targetRaw.startsWith('::')) {
     at = importModules(['self', ...segments], source, from, context);
     if (at?.length === 0) return undefined;
   }
   if (at === undefined) return undefined;
+  if (hasModuleConflict(at)) return { target: null };
   const inline = at.filter((location) => location.module !== '');
   if (inline.length > 0) {
     if (!at.every((entry) => entry.file === inline[0]!.file && entry.module === inline[0]!.module))
@@ -1528,6 +1640,36 @@ function inlineModuleScope(
   );
 }
 
+/** A namespace's own binding is not a declaration of a child module. */
+function localModuleCount(scope: Scope, name: string): number {
+  const ownNamespace =
+    scope.kind === 'Namespace'
+      ? scope.ownedDefs.find((def) => def.type === 'Namespace')?.nodeId
+      : undefined;
+  const declarations = new Set<string>();
+  for (const { origin, def } of scope.bindings.get(name) ?? []) {
+    if (origin === 'local' && def.type === 'Namespace' && def.nodeId !== ownNamespace)
+      declarations.add(def.nodeId);
+  }
+  return declarations.size;
+}
+
+/** Resolve a bare use of a module in the nearest scope that declares it. */
+function relativeDeclarationOwner(
+  scope: Scope | undefined,
+  name: string,
+  workspace: ImportWorkspace,
+): string | null | undefined {
+  const visited = new Set<string>();
+  while (scope !== undefined && !visited.has(scope.id)) {
+    visited.add(scope.id);
+    const count = localModuleCount(scope, name);
+    if (count > 0) return count === 1 ? moduleOf(workspace, scope.id) : null;
+    scope = scope.parent === null ? undefined : workspace.scopes.get(scope.parent);
+  }
+  return undefined;
+}
+
 /** A declared module is evidence; a similarly named file elsewhere is not. */
 function declaredRelativeTarget(
   segments: readonly string[],
@@ -1539,39 +1681,37 @@ function declaredRelativeTarget(
   const workspace = workspaceFor(context);
   const parsed = workspace.files.get(fromFile);
   if (parsed === undefined) return undefined;
-  let scope = workspace.scopes.get(context.parsedImport?.declaredAtScope ?? parsed.moduleScope);
-  const visited = new Set<string>();
-  while (scope !== undefined && !visited.has(scope.id)) {
-    visited.add(scope.id);
-    const ownNamespace =
-      scope.kind === 'Namespace'
-        ? scope.ownedDefs.find((def) => def.type === 'Namespace')?.nodeId
-        : undefined;
-    const declarations = new Set(
-      (scope.bindings.get(segments[0]) ?? [])
-        .filter(
-          (binding) =>
-            binding.origin === 'local' &&
-            binding.def.type === 'Namespace' &&
-            binding.def.nodeId !== ownNamespace,
+  const scope = workspace.scopes.get(context.parsedImport?.declaredAtScope ?? parsed.moduleScope);
+  const owner = relativeDeclarationOwner(scope, segments[0], workspace);
+  if (owner === undefined) return undefined;
+  if (owner === null) return { target: null };
+  // A single-segment use has no parent for exactNamed to visit. Resolve
+  // the local declaration before considering either file layout.
+  if (segments.length === 1) {
+    const locations = rustModuleLocations(fromFile, owner, ['self', ...segments], false, {
+      parsedFiles: context.parsedFiles,
+      allFilePaths,
+      resolutionConfig,
+    });
+    if (locations?.every((at) => at.module === '')) {
+      if (hasModuleConflict(locations)) return { target: null };
+      const files = locations.map((at) => at.file).filter((file) => allFilePaths.has(file));
+      // The same use can import both the module and a local function in the value namespace.
+      if (
+        hasValueHomonym(
+          workspace,
+          { file: fromFile, module: owner },
+          canonicalRustIdent(segments[0]),
         )
-        .map((binding) => binding.def.nodeId),
-    );
-    if (declarations.size > 0) {
-      if (declarations.size !== 1) return { target: null };
-      const inline = moduleOf(workspace, scope.id).split('::').filter(Boolean);
-      return {
-        target: relativeModuleFiles(
-          fromFile,
-          [...inline, ...segments],
-          allFilePaths,
-          resolutionConfig,
-        ),
-      };
+      )
+        files.push(fromFile);
+      return { target: uniqueTargets(files) };
     }
-    scope = scope.parent === null ? undefined : workspace.scopes.get(scope.parent);
   }
-  return undefined;
+  const inline = owner.split('::').filter(Boolean);
+  return {
+    target: relativeModuleFiles(fromFile, [...inline, ...segments], allFilePaths, resolutionConfig),
+  };
 }
 
 function relativeModuleFiles(

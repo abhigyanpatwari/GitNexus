@@ -1,0 +1,64 @@
+import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import type { CppParameterKind } from './integer-literal.js';
+
+// A non-type parameter may itself have a parameter list or an array bound.
+// Follow just the declarator so a name inside either cannot become a binding.
+export function cppTemplateParameterName(param: SyntaxNode): string | undefined {
+  if (param.type === 'template_template_parameter_declaration') {
+    const inner = param.lastNamedChild;
+    return inner ? cppTemplateParameterName(inner) : undefined;
+  }
+  if (param.type.endsWith('type_parameter_declaration')) {
+    return param.type === 'optional_type_parameter_declaration'
+      ? param.childForFieldName('name')?.text
+      : param.namedChildren.find((c) => c.type === 'type_identifier')?.text;
+  }
+  let node = param.childForFieldName('declarator');
+  while (node) {
+    if (node.type === 'identifier' || node.type === 'type_identifier') return node.text;
+    if (node.type === 'qualified_identifier') node = node.childForFieldName('name');
+    else if (node.type === 'parenthesized_declarator' || node.type === 'reference_declarator')
+      node = node.namedChildren.find((child) => child.type !== 'comment') ?? null;
+    else node = node.childForFieldName('declarator');
+  }
+  return undefined;
+}
+
+/** A slot reserves an argument position even when it introduces no name. */
+export interface CppParameterSlot {
+  readonly name?: string;
+  readonly defaultType?: string;
+}
+
+export interface CppTemplateFacts {
+  readonly parameterKinds?: readonly CppParameterKind[];
+  readonly parameterSlots?: readonly CppParameterSlot[];
+  /** Preserve `const Int` versus `constInt` when the shared argument list loses spaces. */
+  readonly specializationArguments?: string;
+}
+
+// Whitespace removal can turn a qualifier and a name into one identifier.
+export function mayContainCppCv(text: string) {
+  return text.includes('const') || text.includes('volatile');
+}
+
+// The shared name list already covers simple declarators. Keep an ordered
+// override only if a parameter is unnamed or has a nested declarator.
+export function cppParameterSlots(params: readonly SyntaxNode[]): CppParameterSlot[] | undefined {
+  if (
+    !params.some(
+      (p) =>
+        (p.type === 'parameter_declaration' || p.type === 'optional_parameter_declaration') &&
+        p.childForFieldName('declarator')?.type !== 'identifier',
+    )
+  )
+    return;
+  const slots: CppParameterSlot[] = [];
+  for (const param of params) {
+    if (param.type === 'comment') continue;
+    const value =
+      param.childForFieldName('default_type') ?? param.childForFieldName('default_value');
+    slots.push({ name: cppTemplateParameterName(param), defaultType: value?.text });
+  }
+  return slots;
+}
