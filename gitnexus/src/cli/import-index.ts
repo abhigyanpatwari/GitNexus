@@ -1,5 +1,5 @@
 /**
- * Import a portable GitNexus index bundle into the canonical checkout (#3068).
+ * Import a portable GitNexus index bundle into the current checkout's index (#3068).
  */
 import path from 'node:path';
 import { getGitRoot } from '../storage/git.js';

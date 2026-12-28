@@ -15,7 +15,8 @@ import {
 } from '../../src/core/index-transfer.js';
 import { SCHEMA_FINGERPRINT } from '../../src/core/lbug/schema.js';
 import { CONTENT_RETENTION_SCHEMA_VERSION, type RepoMeta } from '../../src/storage/repo-meta.js';
-import { saveMeta } from '../../src/storage/repo-manager.js';
+import { loadMeta, saveMeta } from '../../src/storage/repo-manager.js';
+import { resolveGraphPath } from '../../src/storage/shared-store.js';
 import { LBUG_DIRECTORY } from '../../src/storage/storage-constants.js';
 
 const git = (cwd: string, ...args: string[]) =>
@@ -208,27 +209,34 @@ describe('exportIndexBundle / importIndexBundle', () => {
       remoteUrl: meta.remoteUrl,
     });
 
-    const imported = await importIndexBundle(target.repo, outDir, {
-      verifyGraph: verify,
-      acquireInitLock: async () => async () => undefined,
-    });
+    const imported = await importIndexBundle(target.repo, outDir, { verifyGraph: verify });
     expect(imported.commit).toBe(source.commit);
-    expect(await fs.readFile(oldGraph, 'utf8')).toBe('closed-graph-bytes');
-    const liveStat = await fs.stat(oldGraph);
-    const bundleStat = await fs.stat(path.join(outDir, INDEX_BUNDLE_GRAPH));
-    expect(liveStat.ino).not.toBe(bundleStat.ino);
-    await fs.writeFile(oldGraph, 'mutated-live-graph');
-    expect(await fs.readFile(path.join(outDir, INDEX_BUNDLE_GRAPH), 'utf8')).toBe(
-      'closed-graph-bytes',
+    // The verifier opened the staged copy under the slot lock, not the bundle file.
+    expect(verify).toHaveBeenLastCalledWith(
+      expect.stringMatching(/^.*[\\/]lbug\.generation\.[a-f0-9]{32}\.staging\.[a-f0-9-]{36}$/),
+      expect.anything(),
     );
     const after = JSON.parse(
       await fs.readFile(path.join(targetStorage, 'gitnexus.json'), 'utf8'),
     ) as RepoMeta;
+    const liveGraph = path.join(targetStorage, await publishedGraphFile(targetStorage));
+    expect(await fs.readFile(liveGraph, 'utf8')).toBe('closed-graph-bytes');
+    const liveStat = await fs.stat(liveGraph);
+    const bundleStat = await fs.stat(path.join(outDir, INDEX_BUNDLE_GRAPH));
+    expect(liveStat.ino).not.toBe(bundleStat.ino);
+    await fs.writeFile(liveGraph, 'mutated-live-graph');
+    expect(await fs.readFile(path.join(outDir, INDEX_BUNDLE_GRAPH), 'utf8')).toBe(
+      'closed-graph-bytes',
+    );
     expect(after.repoPath).toBe(path.resolve(target.repo));
     expect(after.storagePath).toBe(path.resolve(targetStorage));
     expect(after.lastCommit).toBe(source.commit);
-    expect(after.graphPath).toBeUndefined();
     expect(after.contentRetentionSchemaVersion).toBe(CONTENT_RETENTION_SCHEMA_VERSION);
+    // Older binaries open `lbug`, so that name is retired; its inode stays readable.
+    await expect(fs.lstat(oldGraph)).rejects.toMatchObject({ code: 'ENOENT' });
+    const retained = (await generationFiles(targetStorage)).filter((f) => f !== after.graphPath);
+    expect(retained).toHaveLength(1);
+    expect(await fs.readFile(path.join(targetStorage, retained[0]), 'utf8')).toBe('OLD-INDEX');
   });
 
   it('refuses export when the working tree is dirty', async () => {
@@ -307,17 +315,18 @@ describe('exportIndexBundle / importIndexBundle', () => {
       ...sampleMeta(target.repo, targetStorage, git(target.repo, 'rev-parse', 'HEAD')),
       remoteUrl: meta.remoteUrl,
     });
+    const before = await slotSnapshot(targetStorage);
 
     await expect(
       importIndexBundle(target.repo, outDir, {
         verifyGraph: async () => undefined,
-        acquireInitLock: async () => async () => undefined,
         rename: async () => {
           throw new Error('simulated rename failure');
         },
       }),
-    ).rejects.toThrow(/Import failed before promotion|simulated rename failure/);
+    ).rejects.toThrow(/Import failed before publication: simulated rename failure/);
     expect(await fs.readFile(live, 'utf8')).toBe('KEEP-ME');
+    expect(await slotSnapshot(targetStorage)).toEqual(before);
   });
 
   it('rejects a tampered graph digest before touching the live index', async () => {
@@ -351,7 +360,6 @@ describe('exportIndexBundle / importIndexBundle', () => {
     await expect(
       importIndexBundle(target.repo, outDir, {
         verifyGraph: async () => undefined,
-        acquireInitLock: async () => async () => undefined,
       }),
     ).rejects.toThrow(/sha256/);
     expect(await fs.readFile(live, 'utf8')).toBe('OLD');
@@ -416,7 +424,6 @@ describe('exportIndexBundle / importIndexBundle', () => {
     await expect(
       importIndexBundle(target.repo, outDir, {
         verifyGraph: async () => undefined,
-        acquireInitLock: async () => async () => undefined,
       }),
     ).rejects.toThrow(/contentRetentionSchemaVersion/);
     expect(await fs.readFile(live, 'utf8')).toBe('OLD');
@@ -449,7 +456,6 @@ describe('exportIndexBundle / importIndexBundle', () => {
     await expect(
       importIndexBundle(target.repo, outDir, {
         verifyGraph: async () => undefined,
-        acquireInitLock: async () => async () => undefined,
       }),
     ).rejects.toThrow(/lastCommit/);
   });
@@ -480,6 +486,8 @@ describe('exportIndexBundle / importIndexBundle', () => {
       ...sampleMeta(target.repo, targetStorage, priorCommit),
       remoteUrl: meta.remoteUrl,
     });
+    const before = await slotSnapshot(targetStorage);
+    const liveInode = (await fs.stat(live)).ino;
 
     const blockedHome = path.join(root, 'home-file');
     await fs.writeFile(blockedHome, 'not-a-directory');
@@ -488,17 +496,204 @@ describe('exportIndexBundle / importIndexBundle', () => {
     await expect(
       importIndexBundle(target.repo, outDir, {
         verifyGraph: async () => undefined,
-        acquireInitLock: async () => async () => undefined,
       }),
     ).rejects.toThrow(/ENOTDIR|registry/);
     expect(await fs.readFile(live, 'utf8')).toBe('KEEP-ME');
+    expect((await fs.stat(live)).ino).toBe(liveInode);
+    expect(await slotSnapshot(targetStorage)).toEqual(before);
     const restored = JSON.parse(
       await fs.readFile(path.join(targetStorage, 'gitnexus.json'), 'utf8'),
     ) as RepoMeta;
     expect(restored.lastCommit).toBe(priorCommit);
     expect(await fs.readFile(path.join(outDir, INDEX_BUNDLE_GRAPH), 'utf8')).toBe('NEW-GRAPH');
   });
+
+  async function preparedImport(
+    name: string,
+    targetMeta: (meta: RepoMeta) => RepoMeta = (meta) => meta,
+  ) {
+    const remote = `https://example.com/org/${name}`;
+    const source = await initRepo(path.join(root, `src-${name}`), remote);
+    const target = await initRepo(path.join(root, `dst-${name}`), remote);
+    const objects = path.join(root, `objects-${name}.bundle`);
+    git(source.repo, 'bundle', 'create', objects, 'HEAD');
+    git(target.repo, 'fetch', objects, 'HEAD:refs/heads/imported');
+
+    const sourceStorage = path.join(source.repo, '.gitnexus');
+    await fs.mkdir(sourceStorage, { recursive: true });
+    await fs.writeFile(path.join(sourceStorage, LBUG_DIRECTORY), 'NEW-GRAPH');
+    const meta = sampleMeta(source.repo, sourceStorage, source.commit);
+    meta.remoteUrl = getNormalizedRemote(remote);
+    await saveMeta(sourceStorage, meta);
+    const outDir = path.join(root, `bundle-${name}`);
+    await exportIndexBundle(source.repo, outDir, { verifyGraph: async () => undefined });
+
+    const targetStorage = path.join(target.repo, '.gitnexus');
+    await fs.mkdir(targetStorage, { recursive: true });
+    const priorCommit = git(target.repo, 'rev-parse', 'HEAD');
+    await saveMeta(
+      targetStorage,
+      targetMeta({
+        ...sampleMeta(target.repo, targetStorage, priorCommit),
+        remoteUrl: meta.remoteUrl,
+      }),
+    );
+    return { target, outDir, targetStorage, priorCommit, importedCommit: source.commit };
+  }
+
+  it('rejects a bundle graph rewritten after the pre-lock digest check', async () => {
+    const { target, outDir, targetStorage } = await preparedImport('rewritten');
+    await fs.writeFile(path.join(targetStorage, LBUG_DIRECTORY), 'OLD');
+    const before = await slotSnapshot(targetStorage);
+    const bundleGraph = path.join(outDir, INDEX_BUNDLE_GRAPH);
+    const copyFile = fs.copyFile.bind(fs);
+    const spy = vi.spyOn(fs, 'copyFile').mockImplementation(async (src, dest, mode) => {
+      if (src === bundleGraph) await fs.writeFile(bundleGraph, 'REWRITTEN-AFTER-CHECK');
+      return copyFile(src, dest, mode);
+    });
+    try {
+      await expect(
+        importIndexBundle(target.repo, outDir, { verifyGraph: async () => undefined }),
+      ).rejects.toThrow(/Staged graph sha256 does not match/);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await slotSnapshot(targetStorage)).toEqual(before);
+  });
+
+  it('never pairs recovery files of the previous graph with the imported graph', async () => {
+    const { target, outDir, targetStorage } = await preparedImport('sidecars');
+    await fs.writeFile(path.join(targetStorage, LBUG_DIRECTORY), 'OLD');
+    await fs.writeFile(path.join(targetStorage, `${LBUG_DIRECTORY}.wal`), 'STALE-WAL');
+    await fs.writeFile(path.join(targetStorage, `${LBUG_DIRECTORY}.shadow`), 'STALE-SHADOW');
+
+    await importIndexBundle(target.repo, outDir, { verifyGraph: async () => undefined });
+
+    const published = await publishedGraphFile(targetStorage);
+    expect(await fs.readFile(path.join(targetStorage, published), 'utf8')).toBe('NEW-GRAPH');
+    const entries = await fs.readdir(targetStorage);
+    expect(entries).not.toContain(`${published}.wal`);
+    expect(entries).not.toContain(`${published}.shadow`);
+    expect(entries).not.toContain(`${LBUG_DIRECTORY}.wal`);
+    expect(entries).not.toContain(`${LBUG_DIRECTORY}.shadow`);
+  });
+
+  it('rejects a bundle graph that still has recovery files', async () => {
+    const { target, outDir, targetStorage } = await preparedImport('bundle-sidecar');
+    await fs.writeFile(path.join(targetStorage, LBUG_DIRECTORY), 'OLD');
+    await fs.writeFile(path.join(outDir, `${INDEX_BUNDLE_GRAPH}.wal`), 'UNCONSOLIDATED');
+    const before = await slotSnapshot(targetStorage);
+
+    await expect(
+      importIndexBundle(target.repo, outDir, { verifyGraph: async () => undefined }),
+    ).rejects.toThrow(/residual recovery files/);
+    expect(await slotSnapshot(targetStorage)).toEqual(before);
+  });
+
+  it('keeps the previous index active until the metadata switch', async () => {
+    const { target, outDir, targetStorage, priorCommit, importedCommit } =
+      await preparedImport('switch');
+    await fs.writeFile(path.join(targetStorage, LBUG_DIRECTORY), 'OLD');
+    const seen: Array<{ commit?: string; graph: string }> = [];
+    const observe = async () => {
+      const current = await loadMeta(targetStorage);
+      seen.push({
+        commit: current?.lastCommit,
+        graph: await fs.readFile(resolveGraphPath(targetStorage, current ?? undefined), 'utf8'),
+      });
+    };
+
+    await importIndexBundle(target.repo, outDir, {
+      verifyGraph: observe,
+      rename: async (from, to) => {
+        await observe();
+        await fs.rename(from, to);
+        await observe();
+      },
+    });
+
+    expect(seen).toEqual(Array.from({ length: 3 }, () => ({ commit: priorCommit, graph: 'OLD' })));
+    const after = await loadMeta(targetStorage);
+    expect(after?.lastCommit).toBe(importedCommit);
+    expect(await fs.readFile(resolveGraphPath(targetStorage, after ?? undefined), 'utf8')).toBe(
+      'NEW-GRAPH',
+    );
+  });
+
+  it('publishes beside the previous generation without rewriting it', async () => {
+    const previous = `${LBUG_DIRECTORY}.generation.${'a'.repeat(32)}`;
+    const { target, outDir, targetStorage } = await preparedImport('generation', (meta) => ({
+      ...meta,
+      graphPath: previous,
+    }));
+    await fs.writeFile(path.join(targetStorage, previous), 'OLD-GENERATION');
+
+    await importIndexBundle(target.repo, outDir, { verifyGraph: async () => undefined });
+
+    const published = await publishedGraphFile(targetStorage);
+    expect(published).not.toBe(previous);
+    expect(await fs.readFile(path.join(targetStorage, published), 'utf8')).toBe('NEW-GRAPH');
+    // Open readers keep the previous generation; the next analysis reclaims it.
+    expect(await fs.readFile(path.join(targetStorage, previous), 'utf8')).toBe('OLD-GENERATION');
+    expect(await fs.readdir(targetStorage)).not.toContain(LBUG_DIRECTORY);
+  });
+
+  it('leaves the slot unchanged when a reader holds the legacy graph', async () => {
+    const { target, outDir, targetStorage } = await preparedImport('busy-legacy');
+    const live = path.join(targetStorage, LBUG_DIRECTORY);
+    await fs.writeFile(live, 'KEEP-ME');
+    const before = await slotSnapshot(targetStorage);
+    const unlink = fs.unlink.bind(fs);
+    const spy = vi.spyOn(fs, 'unlink').mockImplementation(async (file) => {
+      if (file === live) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+      return unlink(file);
+    });
+    try {
+      await expect(
+        importIndexBundle(target.repo, outDir, { verifyGraph: async () => undefined }),
+      ).rejects.toThrow(/Cannot retire the legacy graph/);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await slotSnapshot(targetStorage)).toEqual(before);
+  });
+
+  it('refuses import while a graph publication is pending', async () => {
+    const { target, outDir, targetStorage } = await preparedImport('pending');
+    await fs.writeFile(path.join(targetStorage, LBUG_DIRECTORY), 'OLD');
+    await fs.writeFile(path.join(targetStorage, 'analysis-publication.json'), '{}');
+    const before = await slotSnapshot(targetStorage);
+
+    await expect(
+      importIndexBundle(target.repo, outDir, { verifyGraph: async () => undefined }),
+    ).rejects.toThrow(/publication is pending/);
+    expect(await slotSnapshot(targetStorage)).toEqual(before);
+  });
 });
+
+const GENERATION_FILE = /^lbug\.generation\.[a-f0-9]{32}$/;
+
+async function publishedGraphFile(dir: string): Promise<string> {
+  const graphPath = (await loadMeta(dir))?.graphPath ?? '';
+  expect(graphPath).toMatch(GENERATION_FILE);
+  return graphPath;
+}
+
+async function generationFiles(dir: string): Promise<string[]> {
+  return (await fs.readdir(dir)).filter((name) => name.startsWith('lbug.generation.')).sort();
+}
+
+/** Graph-family and metadata bytes, ignoring lock artifacts. */
+async function slotSnapshot(dir: string): Promise<Record<string, string>> {
+  const snapshot: Record<string, string> = {};
+  for (const name of (await fs.readdir(dir)).sort()) {
+    if (!name.startsWith(LBUG_DIRECTORY) && name !== 'gitnexus.json' && name !== 'meta.json') {
+      continue;
+    }
+    snapshot[name] = await fs.readFile(path.join(dir, name), 'utf8');
+  }
+  return snapshot;
+}
 
 function getNormalizedRemote(url: string): string {
   // Mirror getRemoteUrl's trailing .git / slash strip for https remotes.

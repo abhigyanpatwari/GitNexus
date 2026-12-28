@@ -253,7 +253,7 @@ export const en = {
   'help.command.exportIndex.description':
     'Export a closed index from a pristine checkout into a portable bundle (graph + meta + manifest)',
   'help.command.importIndex.description':
-    "Validate a portable index bundle and replace this checkout's index. If a later step fails, restore the previous graph and metadata",
+    "Validate a portable index bundle, verify a private copy, and switch this checkout's index to it. The previous index stays active until that switch",
   'help.command.serve.description': 'Start local HTTP server for web UI connection',
   'help.command.mcp.description':
     'Start MCP server. Default: stdio. Use --http for a remote HTTP server (Streamable HTTP at POST /mcp + legacy SSE at GET /sse, POST /messages).',

@@ -1,13 +1,14 @@
 /**
  * Portable index export/import (#3068).
  *
- * First slice: build in an isolated pristine checkout, then promote a closed
- * graph into a canonical slot without mutating the live index until rename.
+ * First slice: build in an isolated pristine checkout, then publish the closed
+ * graph into another checkout's slot as a new private generation. The previous
+ * index stays active until one metadata write switches to the verified copy.
  * Embeddings, parse caches, shared-store publish, and `analyze --output` stay
  * out of this cut.
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream, promises as fsp, statSync } from 'node:fs';
+import { constants as fsConstants, createReadStream, promises as fsp, statSync } from 'node:fs';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { execFileSync } from 'node:child_process';
@@ -28,6 +29,8 @@ import {
   LEGACY_METADATA_FILE,
 } from '../storage/storage-constants.js';
 import { retryRename, writeFileAtomic } from '../storage/fs-atomic.js';
+import { syncEmbeddingJobDirectory } from '../storage/embedding-job.js';
+import { syncPublishedMetadata } from './analysis-publication.js';
 import { acquireAnalysisSlotLock } from '../storage/analysis-slot-lock.js';
 import { requireExclusiveIndexLock, type IndexLockHandle } from '../storage/index-lock.js';
 import {
@@ -74,10 +77,8 @@ const ABSOLUTE_META_KEYS = ['repoPath', 'storagePath', 'graphPath', 'runnerIdent
 
 const SETTLE_DELAYS_MS = [25, 50, 100] as const;
 
-async function acquireGraphInitLock(dbPath: string): Promise<() => Promise<void>> {
-  const { acquireInitLock } = await import('./lbug/lbug-adapter.js');
-  return acquireInitLock(dbPath);
-}
+const PUBLICATION_RECEIPT = 'analysis-publication.json';
+const METADATA_FILES = [INDEX_METADATA_FILE, LEGACY_METADATA_FILE] as const;
 
 function resolveGitExecutable(): string {
   const candidates =
@@ -493,7 +494,7 @@ function assertBundleIdentity(
   }
   if (!localRemote) {
     throw new IndexTransferError(
-      'Canonical checkout has no origin remote; cannot verify bundle remoteUrl',
+      'This checkout has no origin remote; cannot verify bundle remoteUrl',
     );
   }
   if (localRemote !== manifest.remoteUrl) {
@@ -503,17 +504,8 @@ function assertBundleIdentity(
   }
   if (!commitExistsLocally(repoPath, manifest.commit)) {
     throw new IndexTransferError(
-      `Bundle commit ${manifest.commit} is not present in the canonical checkout`,
+      `Bundle commit ${manifest.commit} is not present in this checkout`,
     );
-  }
-}
-
-async function graphDigestOrNull(filePath: string): Promise<string | null> {
-  try {
-    return await sha256File(filePath);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-    throw error;
   }
 }
 
@@ -527,61 +519,147 @@ async function fileExists(filePath: string): Promise<boolean> {
   }
 }
 
-async function promoteGraph(args: {
+async function isRegularFile(filePath: string): Promise<boolean> {
+  try {
+    const st = await fsp.lstat(filePath);
+    return st.isFile() && !st.isSymbolicLink();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+async function removeIfPresent(filePath: string): Promise<void> {
+  try {
+    await fsp.unlink(filePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+}
+
+async function removeGraphFamily(graphPath: string): Promise<void> {
+  for (const file of [graphPath, `${graphPath}.wal`, `${graphPath}.shadow`]) {
+    await removeIfPresent(file);
+  }
+}
+
+async function syncFile(filePath: string): Promise<void> {
+  // Windows FlushFileBuffers requires a writable descriptor.
+  const handle = await fsp.open(filePath, 'r+');
+  try {
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+function newGraphGeneration(): string {
+  return `${LBUG_DIRECTORY}.generation.${randomUUID().replaceAll('-', '')}`;
+}
+
+type MetadataSnapshot = ReadonlyArray<readonly [file: string, text: string | null]>;
+
+async function snapshotMetadata(storagePath: string): Promise<MetadataSnapshot> {
+  const snapshot: Array<readonly [string, string | null]> = [];
+  for (const name of METADATA_FILES) {
+    const file = path.join(storagePath, name);
+    try {
+      snapshot.push([file, await fsp.readFile(file, 'utf8')]);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      snapshot.push([file, null]);
+    }
+  }
+  return snapshot;
+}
+
+/**
+ * The bundle can change after the pre-lock digest check. Publish only bytes
+ * that were copied, hashed, and opened under the slot lock, under a fresh name
+ * that no recovery file from an earlier graph can share.
+ */
+async function stageVerifiedGraph(args: {
   graphSrc: string;
-  priorDigest: string | null;
-  liveGraph: string;
-  targetGraph: string;
+  storagePath: string;
+  manifest: IndexBundleManifest;
+  portableMeta: RepoMeta;
+  verify: GraphVerifier;
   rename: typeof retryRename;
-  takeInitLock: (dbPath: string) => Promise<() => Promise<void>>;
-}): Promise<void> {
-  const staging = `${args.targetGraph}.staging.${randomUUID()}`;
+}): Promise<string> {
+  const graphFile = newGraphGeneration();
+  const published = path.join(args.storagePath, graphFile);
+  const staging = `${published}.staging.${randomUUID()}`;
   try {
     // Copy so the live graph never shares an inode with the portable bundle.
-    await fsp.copyFile(args.graphSrc, staging);
-    await assertClosedGraphFile(staging);
-    const releaseInit = await args.takeInitLock(args.targetGraph);
-    try {
-      await args.rename(staging, args.targetGraph);
-    } finally {
-      await releaseInit();
+    await fsp.copyFile(args.graphSrc, staging, fsConstants.COPYFILE_EXCL);
+    await syncFile(staging);
+    if ((await sha256File(staging)) !== args.manifest.graphSha256) {
+      throw new IndexTransferError(
+        'Staged graph sha256 does not match manifest.graphSha256; the bundle changed during import',
+      );
     }
+    await args.verify(staging, args.portableMeta);
+    await args.rename(staging, published);
+    await syncEmbeddingJobDirectory(args.storagePath);
+    return graphFile;
   } catch (error) {
-    await fsp.unlink(staging).catch(() => {});
-    if (args.priorDigest !== null) {
-      const after = await graphDigestOrNull(args.liveGraph);
-      if (after && after !== args.priorDigest) {
-        throw new IndexTransferError(
-          `Import failed and the live graph changed unexpectedly: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-    }
+    await removeGraphFamily(staging).catch(() => {});
+    await removeGraphFamily(published).catch(() => {});
     if (error instanceof IndexTransferError) throw error;
     throw new IndexTransferError(
-      `Import failed before promotion: ${error instanceof Error ? error.message : String(error)}`,
+      `Import failed before publication: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
 }
 
-async function restoreImportedSlot(args: {
+/**
+ * Older binaries ignore `graphPath` and open `lbug`. Retire that name before
+ * the metadata switch, keeping its inode under a private generation for open
+ * readers and rollback, as analysis publication does.
+ */
+async function retireLegacyGraph(
+  storagePath: string,
+  priorMeta: RepoMeta | null,
+  retirement: { retained?: string },
+): Promise<void> {
+  const legacy = path.join(storagePath, LBUG_DIRECTORY);
+  if (!(await isRegularFile(legacy))) return;
+  const retainedFile = newGraphGeneration();
+  const retained = path.join(storagePath, retainedFile);
+  await fsp.link(legacy, retained);
+  retirement.retained = retained;
+  if (priorMeta && resolveGraphPath(storagePath, priorMeta) === legacy) {
+    await saveMeta(storagePath, { ...priorMeta, graphPath: retainedFile });
+  }
+  try {
+    await fsp.unlink(legacy);
+  } catch (error) {
+    if (['EBUSY', 'EPERM', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')) {
+      throw new IndexTransferError(
+        'Cannot retire the legacy graph while a reader holds it. Stop older MCP/serve processes and retry; the previous index stays active.',
+      );
+    }
+    throw error;
+  }
+  await syncEmbeddingJobDirectory(storagePath);
+}
+
+async function restorePriorSlot(args: {
   storagePath: string;
-  targetGraph: string;
-  backupGraph: string | null;
-  priorMeta: RepoMeta | null;
+  metadata: MetadataSnapshot;
+  retained?: string;
+  published: string;
 }): Promise<void> {
-  if (args.backupGraph) {
-    await fsp.copyFile(args.backupGraph, args.targetGraph);
-  } else {
-    await fsp.unlink(args.targetGraph).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== 'ENOENT') throw error;
-    });
+  if (args.retained) {
+    const legacy = path.join(args.storagePath, LBUG_DIRECTORY);
+    if (!(await fileExists(legacy))) await fsp.link(args.retained, legacy);
   }
-  if (args.priorMeta) {
-    await saveMeta(args.storagePath, args.priorMeta);
-    return;
+  for (const [file, text] of args.metadata) {
+    if (text === null) await removeIfPresent(file);
+    else await writeFileAtomic(file, text);
   }
-  await fsp.unlink(path.join(args.storagePath, INDEX_METADATA_FILE)).catch(() => {});
-  await fsp.unlink(path.join(args.storagePath, LEGACY_METADATA_FILE)).catch(() => {});
+  if (args.retained) await removeIfPresent(args.retained);
+  await removeGraphFamily(args.published);
 }
 
 export async function importIndexBundle(
@@ -590,12 +668,10 @@ export async function importIndexBundle(
   options: {
     verifyGraph?: GraphVerifier;
     rename?: typeof retryRename;
-    acquireInitLock?: (dbPath: string) => Promise<() => Promise<void>>;
   } = {},
 ): Promise<{ commit: string; storagePath: string }> {
   const verify = options.verifyGraph ?? verifyImportedGraph;
   const rename = options.rename ?? retryRename;
-  const takeInitLock = options.acquireInitLock ?? acquireGraphInitLock;
 
   const { manifest, portableMeta, graphSrc } = await loadBundle(bundleDir);
   await requireRegularFile(graphSrc, `Bundle graph missing at ${graphSrc}`);
@@ -603,72 +679,76 @@ export async function importIndexBundle(
   const localRemote = getRemoteUrl(repoPath);
   assertBundleIdentity(repoPath, manifest, portableMeta, localRemote);
 
+  // Fast fail before taking the lock; the staged copy is hashed and opened again under it.
   const digest = await sha256File(graphSrc);
   if (digest !== manifest.graphSha256) {
     throw new IndexTransferError('Bundle graph sha256 does not match manifest.graphSha256');
   }
-  await verify(graphSrc, portableMeta);
+  await assertClosedGraphFile(graphSrc);
 
   const storagePath = resolveStoragePath(repoPath);
   await fsp.mkdir(storagePath, { recursive: true });
 
   return withExclusiveSlotLock(storagePath, async () => {
+    if (await fileExists(path.join(storagePath, PUBLICATION_RECEIPT))) {
+      throw new IndexTransferError(
+        'A graph publication is pending in this slot; run analyze to recover it before importing',
+      );
+    }
     const priorMeta = await loadMeta(storagePath);
-    const liveGraph = resolveGraphPath(storagePath, priorMeta ?? undefined);
-    const targetGraph = path.join(storagePath, LBUG_DIRECTORY);
-    const priorDigest = await graphDigestOrNull(liveGraph);
-    const backupGraph = (await fileExists(targetGraph))
-      ? `${targetGraph}.rollback.${randomUUID()}`
-      : null;
-    if (backupGraph) await fsp.copyFile(targetGraph, backupGraph);
+    const metadata = await snapshotMetadata(storagePath);
+    const graphFile = await stageVerifiedGraph({
+      graphSrc,
+      storagePath,
+      manifest,
+      portableMeta,
+      verify,
+      rename,
+    });
+    const published = path.join(storagePath, graphFile);
 
-    let promoted = false;
+    const retirement: { retained?: string } = {};
     try {
-      await promoteGraph({
-        graphSrc,
-        priorDigest,
-        liveGraph,
-        targetGraph,
-        rename,
-        takeInitLock,
-      });
-      promoted = true;
-
+      await retireLegacyGraph(storagePath, priorMeta, retirement);
       const nextMeta: RepoMeta = {
         ...sanitizeRepoMetaForExport(portableMeta),
         repoPath: path.resolve(repoPath),
         storagePath: path.resolve(storagePath),
+        graphPath: graphFile,
         lastCommit: manifest.commit,
         remoteUrl: localRemote ?? portableMeta.remoteUrl,
         schemaFingerprint: SCHEMA_FINGERPRINT,
         contentRetentionSchemaVersion: manifest.contentRetentionSchemaVersion,
         indexedAt: portableMeta.indexedAt || new Date().toISOString(),
       };
-      delete nextMeta.graphPath;
-      delete nextMeta.graphGeneration;
-
+      // Readers move from the previous graph to the verified copy in this one write.
       await saveMeta(storagePath, nextMeta);
+      await syncPublishedMetadata(storagePath, nextMeta);
       await ensureGitNexusIgnored(repoPath);
       await registerRepo(repoPath, nextMeta, { storagePath });
-      return { commit: manifest.commit, storagePath };
-    } catch (error) {
-      if (promoted) {
-        try {
-          await restoreImportedSlot({
-            storagePath,
-            targetGraph,
-            backupGraph,
-            priorMeta,
-          });
-        } catch (restoreError) {
-          throw new IndexTransferError(
-            `Import failed and the previous index could not be restored: ${restoreError instanceof Error ? restoreError.message : String(restoreError)}`,
+      if (retirement.retained) {
+        // Recovery files of the retired name; a busy one is left for a later cleanup.
+        for (const suffix of ['.wal', '.shadow']) {
+          await removeIfPresent(path.join(storagePath, `${LBUG_DIRECTORY}${suffix}`)).catch(
+            () => {},
           );
         }
       }
+      return { commit: manifest.commit, storagePath };
+    } catch (error) {
+      try {
+        await restorePriorSlot({
+          storagePath,
+          metadata,
+          retained: retirement.retained,
+          published,
+        });
+      } catch (restoreError) {
+        throw new IndexTransferError(
+          `Import failed and the previous index could not be restored: ${restoreError instanceof Error ? restoreError.message : String(restoreError)}`,
+        );
+      }
       throw error;
-    } finally {
-      if (backupGraph) await fsp.unlink(backupGraph).catch(() => {});
     }
   });
 }
