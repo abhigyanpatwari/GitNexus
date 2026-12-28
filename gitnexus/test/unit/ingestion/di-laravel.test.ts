@@ -200,6 +200,15 @@ return [
       ),
     ).toEqual(['App.Providers.B']);
 
+    expect(
+      parseRegisteredProvidersFromTree(
+        parse(
+          '<?php return [$key => null, App\\Providers\\A::class, 1 => App\\Providers\\B::class];',
+        ),
+        'bootstrap/providers.php',
+      ),
+    ).toEqual(['App.Providers.B']);
+
     const quotedKeyConfig = `<?php
 return [
   'providers' => [App\\Providers\\RealProvider::class],

@@ -724,6 +724,7 @@ export function extractClassConstantFqns(arrayNode: SyntaxNode, context: PhpName
       const parsedKey = phpArrayEntryKey(parts[0]!);
       if (parsedKey === null) {
         byKey.clear();
+        hasUnknownIntOffset = true;
         continue;
       }
       key = parsedKey.key;
