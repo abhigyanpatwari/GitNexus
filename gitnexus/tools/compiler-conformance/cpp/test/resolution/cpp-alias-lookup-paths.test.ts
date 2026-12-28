@@ -173,6 +173,66 @@ void hidden(Mixed& d) { d.inner(); }
   });
 });
 
+describe('C++ template aliases in base and member using declarations', () => {
+  const result = useFixture('cpp-alias-base-arguments', {
+    'main.cpp': `template<class T> struct Base { void read(); };
+template<class A, class B> struct Pair { void read(); };
+template<class T> using Handle = Base<int>;
+template<class T, class U> using Flip = Pair<U, T>;
+template<class T> using Twice = Pair<T, T>;
+template<class T> using Relay = Twice<T>;
+using Reversed = Flip<int, double>;
+struct Fixed : Handle<double> {};
+struct Swapped : private Flip<int, double> { using Pair<double, int>::read; };
+struct Repeated : private Twice<double> { using Pair<double, double>::read; };
+struct Chained : private Relay<int> { using Pair<int, int>::read; };
+struct Concrete : private Reversed { using Pair<double, int>::read; };
+struct Exposed : private Base<int> { using Handle<double>::read; };
+struct Wrong : private Flip<int, double> { using Pair<int, double>::read; };
+struct Other : private Base<double> { using Handle<double>::read; };
+void chained(Chained& d) { d.read(); }
+void concrete(Concrete& d) { d.read(); }
+void other(Other& d) { d.read(); }
+void fixed(Fixed& d) { d.read(); }
+void swapped(Swapped& d) { d.read(); }
+void repeated(Repeated& d) { d.read(); }
+void exposed(Exposed& d) { d.read(); }
+void wrong(Wrong& d) { d.read(); }`,
+  });
+
+  it('records the primary classes behind the aliases', () => {
+    expect(
+      getRelationships(result(), 'EXTENDS')
+        .map(({ source, target }) => [source, target])
+        .sort(),
+    ).toEqual([
+      ['Chained', 'Pair'],
+      ['Concrete', 'Pair'],
+      ['Exposed', 'Base'],
+      ['Fixed', 'Base'],
+      ['Other', 'Base'],
+      ['Repeated', 'Pair'],
+      ['Swapped', 'Pair'],
+      ['Wrong', 'Pair'],
+    ]);
+  });
+
+  it('exposes read only through the matching specialization', () => {
+    expect(
+      getRelationships(result(), 'CALLS')
+        .map(({ source, rel }) => [source, rel.targetId.split('#')[0]])
+        .sort(),
+    ).toEqual([
+      ['chained', 'Method:main.cpp:Pair.read'],
+      ['concrete', 'Method:main.cpp:Pair.read'],
+      ['exposed', 'Method:main.cpp:Base.read'],
+      ['fixed', 'Method:main.cpp:Base.read'],
+      ['repeated', 'Method:main.cpp:Pair.read'],
+      ['swapped', 'Method:main.cpp:Pair.read'],
+    ]);
+  });
+});
+
 describe('C++ unproven alias bases', () => {
   const result = useFixture('cpp-unproven-alias-bases', {
     'main.cpp': `template<class T> struct Base { void read() {} };

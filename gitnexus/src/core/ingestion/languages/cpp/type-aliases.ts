@@ -1845,36 +1845,57 @@ function baseArguments(spelling: string) {
   return count === undefined ? null : args;
 }
 
-/** Recover the arguments of a fixed base, or keep the written arguments
- * of a forwarding alias such as template<class T> using Handle = Base<T>. */
+/** Reuse a spelling only if it denotes the argument selected by the C++ binder.
+ * An alias can reorder or repeat arguments, but T alone cannot spell T*. */
+function baseArgumentSpellings(
+  bound: BoundTemplate,
+  candidates: readonly string[],
+  origin?: SymbolDefinition,
+) {
+  const keys = bound.argumentsOf(undefined, '<' + candidates.join(',') + '>', origin);
+  if (!keys) return null;
+  const result: string[] = [];
+  for (const arg of bound.wanted) {
+    const slot = keys.findIndex((key) => sameTemplateArguments([arg], [key]));
+    if (slot < 0) return null;
+    result.push(candidates[slot]);
+  }
+  return result;
+}
+
 function aliasBaseArguments(
   def: SymbolDefinition,
   typeArguments: readonly string[] | undefined,
   from: Scope,
   use: Use,
+  instance?: AliasTarget,
 ) {
-  const template = use.index.templateAliases.get(def.nodeId);
+  const template = instance ? def : use.index.templateAliases.get(def.nodeId);
   if (!template) return typeArguments || def.typeParameters?.length ? null : undefined;
   const args = template.declaredType && baseArguments(template.declaredType);
   if (!args) return null;
-  const params = def.typeParameters;
-  if (!params?.length) {
-    if (typeArguments) return null;
-    // Wrapper<int> can name Base<int*>. Keep the written arguments only
-    // when they describe the same specialization after substitution.
-    const instance = instantiateAlias(template, undefined, from, use);
-    const bound = instance?.applied;
-    if (!bound) return null;
-    const written = bound.argumentsOf(instance.target, '<' + args.join(',') + '>', template);
-    return sameTemplateArguments(bound.wanted, written) ? args : null;
-  }
+  const params = cppTemplateFacts(def)?.parameterSlots ?? def.typeParameters ?? [];
+  if (params.length !== (typeArguments?.length ?? 0)) return null;
+  // Keep identity forwarding for dependent arguments like Handle<T>.
   if (
-    params.length !== args.length ||
-    typeArguments?.length !== args.length ||
-    !params.every((param, i) => param.name === args[i])
+    !instance &&
+    typeArguments &&
+    args.length === params.length &&
+    params.every((p, i) => p.name === args[i])
   )
-    return null;
-  return typeArguments;
+    return typeArguments;
+
+  const suffix = typeArguments && '<' + typeArguments.join(',') + '>';
+  instance ??= instantiateAlias(template, suffix, from, use);
+  const bound = instance?.applied;
+  if (!bound) return null;
+  if (typeArguments) return baseArgumentSpellings(bound, [...typeArguments, ...args]);
+
+  // A fixed alias can include defaults that aren't written in its declaration.
+  const written = bound.argumentsOf(instance.target, '<' + args.join(',') + '>', template);
+  return sameTemplateArguments(bound.wanted, written)
+    ? args
+    : baseArgumentSpellings(bound, args, template);
 }
 
 function baseAliasTarget(
@@ -1892,14 +1913,19 @@ function baseAliasTarget(
   };
   const alias = lookupType(spelling, from, use);
   if (!alias || 'tag' in alias || !isAlias(alias)) return;
-  const target = chaseAlias(alias, use);
+  const primary = chaseAlias(alias, use);
+  // A dependent alias chain may need its arguments to identify the primary.
+  const instance =
+    !primary && args ? instantiateAlias(alias, '<' + args.join(',') + '>', from, use) : undefined;
+  const target = primary ?? instance?.target;
   if (
     !target?.qualifiedName ||
+    instance?.indirection ||
     use.index.indirections.has(alias.nodeId) ||
     !isAliasVisible(alias, target, use)
   )
     return null;
-  const typeArguments = aliasBaseArguments(alias, args, from, use);
+  const typeArguments = aliasBaseArguments(alias, args, from, use, instance);
   if (typeArguments === null) return null;
   // The inheritance walk can name the primary. Require the same answer
   // from specialization selection before using that edge for a template.
