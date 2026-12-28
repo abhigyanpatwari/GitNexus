@@ -315,14 +315,36 @@ function isInRegisterMethod(call: SyntaxNode): boolean {
   return false;
 }
 
+function receiverChainHasNullsafe(receiver: SyntaxNode | null | undefined): boolean {
+  let current = receiver ? unwrapParentheses(receiver) : undefined;
+  while (current !== undefined) {
+    if (
+      current.type === 'nullsafe_member_call_expression' ||
+      current.type === 'nullsafe_member_access_expression'
+    ) {
+      return true;
+    }
+    if (current.type === 'member_call_expression' || current.type === 'member_access_expression') {
+      const obj = current.childForFieldName('object');
+      current = obj ? unwrapParentheses(obj) : undefined;
+      continue;
+    }
+    return false;
+  }
+  return false;
+}
+
 function isUnderConditional(call: SyntaxNode): boolean {
   let child: SyntaxNode = call;
   let current: SyntaxNode | null = call.parent;
   while (current !== null) {
     if (CONDITIONAL_ANCESTORS.has(current.type)) return true;
     if (
-      current.type === 'nullsafe_member_call_expression' &&
-      child.id === current.childForFieldName('arguments')?.id
+      (current.type === 'nullsafe_member_call_expression' ||
+        current.type === 'member_call_expression') &&
+      child.id === current.childForFieldName('arguments')?.id &&
+      (current.type === 'nullsafe_member_call_expression' ||
+        receiverChainHasNullsafe(current.childForFieldName('object')))
     ) {
       return true;
     }
@@ -768,15 +790,18 @@ function providersArrayFromConfigApp(
     const rawValue = ret.namedChildren.find((child) => child.type !== 'comment');
     const value = rawValue ? unwrapParentheses(rawValue) : undefined;
     if (value?.type !== 'array_creation_expression') continue;
+    let lastProvidersValue: SyntaxNode | null = null;
     for (const elem of value.namedChildren) {
       if (elem.type !== 'array_element_initializer') continue;
       const parts = elem.namedChildren.filter((child) => child.type !== 'comment');
       if (parts.length !== 2) continue;
       const keyText = arrayKeyText(parts[0]!);
       if (keyText !== 'providers') continue;
-      const providersValue = unwrapParentheses(parts[1]!);
-      if (providersValue.type === 'array_creation_expression') return providersValue;
-      return mergedProvidersArrayFromDefaultProviders(providersValue, scopedImports);
+      lastProvidersValue = unwrapParentheses(parts[1]!);
+    }
+    if (lastProvidersValue !== null) {
+      if (lastProvidersValue.type === 'array_creation_expression') return lastProvidersValue;
+      return mergedProvidersArrayFromDefaultProviders(lastProvidersValue, scopedImports);
     }
     break;
   }
