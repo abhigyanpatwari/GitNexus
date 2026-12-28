@@ -631,3 +631,110 @@ function rejectedPrefix(s: Site) { return s.required(undefined).save(); }`,
     },
   );
 });
+
+it('uses a void alias before an empty rest only when its declaration admits omission', async () => {
+  await assertCachedCalls(
+    {
+      'types.ts': `export type Result = void;`,
+      'api.ts': `import type { Result as Done } from './types.js';
+export class First { run() {} }
+export class Second { run() {} }
+type Required = number;
+type Exact = undefined;
+export function pick(done: Done, ...args: []): First;
+export function pick(): Second;
+export function pick(...args: unknown[]): First | Second { throw args }
+export class Site {
+  pick(done: Done, ...args: []): First;
+  pick(): Second;
+  pick(...args: unknown[]): First | Second { throw args }
+  count(done: Required, ...args: []): First;
+  count(): Second;
+  count(...args: unknown[]): First | Second { throw args }
+  exact(done: Exact, ...args: []): First;
+  exact(): Second;
+  exact(...args: unknown[]): First | Second { throw args }
+  optional(done: (Done | string), ...args: []): First;
+  optional(): Second;
+  optional(...args: unknown[]): First | Second { throw args }
+}`,
+      'app.ts': `import { pick, Site } from './api.js';
+type Done = string;
+type Required = void;
+export function free() { pick().run() }
+export function method(s: Site) { s.pick().run() }
+export function supplied(s: Site) { s.pick(undefined).run() }
+export function required(s: Site) { s.count().run() }
+export function omitted(s: Site) { s.exact().run() }
+export function explicit(s: Site) { s.exact(undefined).run() }
+export function wrong(s: Site) { s.count(undefined).run() }
+export function shadow(s: Site, undefined:number) { s.pick(undefined).run() }
+export function extra(s: Site) { s.pick(undefined, 1).run() }
+export function number(s: Site) { s.count(1).run() }
+export function optional(s: Site) { s.optional(undefined).run() }`,
+    },
+    [
+      'Function:app.ts:free -> Function:api.ts:pick',
+      'Function:app.ts:free -> Method:api.ts:First.run#0',
+      ...[
+        ['method', 'pick', 'First'],
+        ['supplied', 'pick', 'First'],
+        ['required', 'count#0', 'Second'],
+        ['omitted', 'exact#0', 'Second'],
+        ['explicit', 'exact', 'First'],
+        ['number', 'count', 'First'],
+        ['optional', 'optional', 'First'],
+      ].flatMap(([caller, method, owner]) => [
+        `Function:app.ts:${caller} -> Method:api.ts:Site.${method}`,
+        `Function:app.ts:${caller} -> Method:api.ts:${owner}.run#0`,
+      ]),
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (!usedWorkerPool)
+        compilerReport(repoPath, [
+          'app.ts:10:41 TS2345',
+          'app.ts:11:59 TS2345',
+          'app.ts:12:51 TS2554',
+        ]);
+    },
+  );
+});
+
+it('keeps the zero-argument overload when a prefix alias cannot be resolved', async () => {
+  await assertCachedCalls(
+    {
+      'api.ts': `export class First { run() {} }
+export class Second { run() {} }
+type Bad = Bad;
+type Missing = Absent;
+export class Site {
+  cycle(x: Bad, ...args: []): First;
+  cycle(): Second;
+  cycle(...args: unknown[]): First | Second { throw args }
+  missing(x: Missing, ...args: []): First;
+  missing(): Second;
+  missing(...args: unknown[]): First | Second { throw args }
+  unresolvedUnion(x: Missing | void, ...args: []): First;
+  unresolvedUnion(): Second;
+  unresolvedUnion(...args: unknown[]): First | Second { throw args }
+  cycleUnion(x: Bad | void, ...args: []): First;
+  cycleUnion(): Second;
+  cycleUnion(...args: unknown[]): First | Second { throw args }
+}`,
+      'app.ts': `import { Site } from './api.js';
+export function cycle(s: Site) { s.cycle().run() }
+export function missing(s: Site) { s.missing().run() }
+export function unresolvedUnion(s: Site) { s.unresolvedUnion().run() }
+export function cycleUnion(s: Site) { s.cycleUnion().run() }`,
+    },
+    [
+      ...['cycle', 'missing', 'unresolvedUnion', 'cycleUnion'].flatMap((method) => [
+        `Function:app.ts:${method} -> Method:api.ts:Site.${method}#0`,
+        `Function:app.ts:${method} -> Method:api.ts:Second.run#0`,
+      ]),
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (!usedWorkerPool) compilerReport(repoPath, ['api.ts:3:5 TS2456', 'api.ts:4:15 TS2304']);
+    },
+  );
+});

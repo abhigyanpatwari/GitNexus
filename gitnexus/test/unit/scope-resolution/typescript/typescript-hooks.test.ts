@@ -12,6 +12,14 @@
 
 import { describe, it, expect } from 'vitest';
 import {
+  buildDefIndex,
+  buildMethodRegistry,
+  buildModuleScopeIndex,
+  buildQualifiedNameIndex,
+  buildScopeTree,
+} from 'gitnexus-shared';
+import { typescriptScopeResolver } from '../../../../src/core/ingestion/languages/typescript/scope-resolver.js';
+import {
   tsBindingScopeFor,
   tsImportOwningScope,
   tsReceiverBinding,
@@ -625,6 +633,65 @@ describe('typescriptArityCompatibility', () => {
       expect(typescriptArityCompatibility(signature, callsite(2))).toBe('compatible');
     },
   );
+
+  it.each([
+    ['Done', '[]', 'unknown'],
+    ['Done', 'Args', 'unknown'],
+    ['Done', '[number]', 'incompatible'],
+    ['Done | string', '[]', 'unknown'],
+    ['Done | unknown', '[]', 'incompatible'],
+    ['() => Done', '[]', 'incompatible'],
+    ['undefined', '[]', 'incompatible'],
+  ] as const)(
+    'checks an omitted %s before %s without assuming an alias is void',
+    (prefix, rest, expected) => {
+      const node = parseFunctionNode(
+        `function pick(done: ${prefix}, ...args: ${rest}): First;`,
+        'function_signature',
+      );
+      const metadata = computeTsArityMetadata(node, true);
+      const signature = def({
+        ...metadata,
+        parameterTypes: metadata.parameterTypes?.slice(),
+        declaredParameterTypes: metadata.declaredParameterTypes?.slice(),
+      });
+      expect(typescriptArityCompatibility(signature, callsite(0))).toBe(expected);
+      expect(typescriptArityCompatibility(signature, callsite(1))).toBe('compatible');
+    },
+  );
+
+  it('retains a possible void alias beside an empty overload in the registry', () => {
+    const tree = getTsParser().parse(`type Done = void;
+function pick(done: Done, ...args: []): First;
+function pick(): Second;
+function pick(done: number, ...args: []): Third;`);
+    const defs = tree.rootNode.namedChildren
+      .filter((node) => node.type === 'function_signature')
+      .map((node, i) => {
+        const metadata = computeTsArityMetadata(node, true);
+        return def({
+          ...metadata,
+          nodeId: ['alias', 'empty', 'required'][i],
+          qualifiedName: 'pick',
+          isOverloadSignature: true,
+          parameterTypes: metadata.parameterTypes?.slice(),
+          declaredParameterTypes: metadata.declaredParameterTypes?.slice(),
+        });
+      });
+    const scope = fakeScope({ kind: 'Module' });
+    const bindings = new Map([['pick', defs.map((def): BindingRef => ({ def, origin: 'local' }))]]);
+    const registry = buildMethodRegistry({
+      scopes: buildScopeTree([{ ...scope, bindings }]),
+      defs: buildDefIndex(defs),
+      qualifiedNames: buildQualifiedNameIndex(defs),
+      moduleScopes: buildModuleScopeIndex([{ filePath: scope.filePath, moduleScopeId: scope.id }]),
+      ownedMembersByOwner: () => [],
+      providers: { arityCompatibility: typescriptScopeResolver.arityCompatibility },
+    });
+    const retained = registry.lookup('pick', scope.id, { callsite: callsite(0) });
+    expect(retained).toHaveLength(2);
+    expect(new Set(retained.map(({ def }) => def.nodeId))).toEqual(new Set(['alias', 'empty']));
+  });
 
   it('defers an omitted void union before a named tuple to scoped lookup', () => {
     const node = parseFunctionNode(

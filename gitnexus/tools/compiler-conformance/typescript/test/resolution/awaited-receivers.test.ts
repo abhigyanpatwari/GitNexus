@@ -308,3 +308,55 @@ export async function same(task: Promise<Service> | undefined) { if (task) (awai
     ],
   );
 });
+
+it('routes Vue awaits to the delivered class and keeps direct calls on the wrapper', async () => {
+  await assertCachedCalls(
+    {
+      'App.vue': `<script setup lang="ts">
+class Left { run() {} }
+class Right { run() {} }
+class Pair<T> { then(resolve: (item: T) => void) {} run() {} }
+class Opaque { then(resolve: (item: any) => void) {} run() {} }
+class Source { get(): Pair<Left> { throw 1 } }
+async function direct(pair: Pair<Left>) { (await pair).run() }
+function plain(pair: Pair<Left>) { pair.run() }
+async function saved(pair: Pair<Right>) { const v = await pair; v.run() }
+async function invoked(source: Source) { (await source.get()).run() }
+async function reject(pair: Pair<Left | Right>, opaque: Opaque) {
+  (await pair).run();
+  (await opaque).run();
+}
+</script>`,
+    },
+    [
+      'Function:App.vue:direct -> Method:App.vue:Left.run',
+      'Function:App.vue:plain -> Method:App.vue:Pair.run',
+      'Function:App.vue:saved -> Method:App.vue:Right.run',
+      'Function:App.vue:invoked -> Method:App.vue:Source.get',
+      'Function:App.vue:invoked -> Method:App.vue:Left.run',
+    ],
+  );
+});
+
+it('keeps the declaration scope of imported thenables in Vue', async () => {
+  await assertCachedCalls(
+    {
+      'box.ts': `export class Left { run() {} }
+export class Fixed<T> { then(resolve: (item: Left) => void) {} run() {} }
+export class Pair<T> { then(resolve: (item: T) => void) {} run() {} }`,
+      'App.vue': `<script setup lang="ts">
+import type { Fixed, Pair } from './box.js';
+class Left { run() {} }
+class Right { run() {} }
+async function direct(pair: Pair<Left>) { (await pair).run() }
+async function saved(fixed: Fixed<Right>) { const v = await fixed; v.run() }
+function plain(pair: Pair<Left>) { pair.run() }
+</script>`,
+    },
+    [
+      'Function:App.vue:direct -> Method:App.vue:Left.run',
+      'Function:App.vue:plain -> Method:box.ts:Pair.run#0',
+      'Function:App.vue:saved -> Method:box.ts:Left.run#0',
+    ],
+  );
+});

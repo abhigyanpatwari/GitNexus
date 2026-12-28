@@ -92,7 +92,10 @@ function projectNullMode(project: TsconfigScope | string): CallNullMode {
   return project.exactOptionalPropertyTypes ? 'exact' : 'strict';
 }
 
-export function callNullModes(site: ReferenceSite, indexes: ScopeResolutionIndexes) {
+export function callNullModes(
+  site: Pick<ReferenceSite, 'inScope'>,
+  indexes: ScopeResolutionIndexes,
+) {
   const overrides = nullModesByScopeTree.get(indexes.scopeTree);
   return (
     overrides?.get(indexes.scopeTree.getScope(site.inScope)?.filePath ?? '') ?? singleMode.strict
@@ -101,7 +104,7 @@ export function callNullModes(site: ReferenceSite, indexes: ScopeResolutionIndex
 
 /** Strict-null consumers need agreement independent of exact optional property checking. */
 export function callStrictNullChecks(
-  site: ReferenceSite,
+  site: Pick<ReferenceSite, 'inScope'>,
   indexes: ScopeResolutionIndexes,
 ): boolean | 'mixed' {
   const modes = callNullModes(site, indexes);
@@ -843,28 +846,34 @@ export function bindNamespaceAliases(
   }
 }
 
+function globalPrograms(owner: GlobalProject, visible: readonly GlobalProject[]) {
+  return visible.includes(owner) ? [owner] : visible;
+}
+
 /** Remember the programs of imported scripts without retaining their parsed files. */
 function indexAmbientNamespaces(
   tree: ScopeResolutionIndexes['scopeTree'],
   ambientNames: GlobalBindings['ambientNames'],
-  { membership, projectOf }: ReturnType<typeof declarationPrograms>,
+  { membership, projectOf, standalone }: ReturnType<typeof declarationPrograms>,
+  programs: readonly TsconfigScope[],
 ) {
   if (!ambientNames.size) return;
   const scripts = membership ? new Map<string, readonly GlobalProject[]>() : undefined;
   ambientNamespaces.set(tree, (scope, name) => {
     if (!scripts) return ambientNames.get(projectOf(scope))?.has(name) ?? false;
-    const projects = scripts.get(scope.filePath);
-    if (projects) return projects.some((project) => ambientNames.get(project)?.has(name));
-    // A JavaScript root can be absent from the TypeScript import closure.
-    for (const [project, names] of ambientNames) {
-      if (!names.has(name)) continue;
-      const included =
-        typeof project === 'string'
-          ? project === projectOf(scope)
-          : selectionOf(project)(scope.filePath);
-      if (included) return true;
+    let projects = scripts.get(scope.filePath);
+    if (!projects) {
+      // A JavaScript root can be absent from the TypeScript import closure.
+      // Include programs without declarations when testing agreement.
+      const owner = projectOf(scope);
+      const selected = new Set<GlobalProject>(
+        programs.filter((p) => selectionOf(p)(scope.filePath)),
+      );
+      if (typeof owner === 'string') selected.add(owner);
+      projects = globalPrograms(owner, visiblePrograms(owner, selected, standalone));
+      scripts.set(scope.filePath, projects);
     }
-    return false;
+    return projects.length > 0 && projects.every((project) => ambientNames.get(project)?.has(name));
   });
   return scripts;
 }
@@ -887,7 +896,12 @@ export function bindGlobalDeclarations(
   implicitIndexFiles.set(indexes.scopeTree, permissive);
   const bindings = new GlobalBindings(indexes, programIds, config?.nodeWorkspacePackages);
   for (const file of files) bindings.collect(file, membership, projectOf);
-  const scriptPrograms = indexAmbientNamespaces(indexes.scopeTree, bindings.ambientNames, programs);
+  const scriptPrograms = indexAmbientNamespaces(
+    indexes.scopeTree,
+    bindings.ambientNames,
+    programs,
+    effectivePrograms(config?.tsconfigs),
+  );
   for (const file of files) {
     visibleGlobals.delete(file);
     const owner = projectOf(file);
@@ -896,8 +910,9 @@ export function bindGlobalDeclarations(
     const visible = visiblePrograms(owner, projects, standalone);
     if (nullModes) recordProjectNullModes(file.filePath, visible, nullModes);
     recordIndexOptions(file.filePath, visible, checked, permissive);
+    const globals = globalPrograms(owner, visible);
     if (scriptPrograms && /\.[cm]?jsx?$/i.test(file.filePath))
-      scriptPrograms.set(file.filePath, visible);
-    bindings.publish(file, visible.includes(owner) ? [owner] : visible);
+      scriptPrograms.set(file.filePath, globals);
+    bindings.publish(file, globals);
   }
 }

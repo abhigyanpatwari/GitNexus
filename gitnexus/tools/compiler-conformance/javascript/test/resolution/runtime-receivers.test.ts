@@ -880,6 +880,74 @@ export async function valid() { (await concrete()).hidden(); }`,
   );
 });
 
+it('uses the owning program or agreement for ambient JSDoc qualifiers', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-jsdoc-programs-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const source = `import { User } from '../impl.js';
+/** @returns {Promise<models.User>} */
+async function load() { return new User(); }
+export async function chain() { (await load()).hidden(); }
+export async function assigned() { const u=await load(); u.hidden(); }`;
+  const consumers = ['app/from-import.js', 'app/root.js', 'other/root.js', 'shared/root.js'];
+  const config = (...extra: string[]) =>
+    JSON.stringify({
+      compilerOptions: {
+        allowJs: true,
+        checkJs: true,
+        types: [],
+        target: 'ES2022',
+        module: 'ESNext',
+        noEmit: true,
+      },
+      files: ['../index.ts', '../app/root.js', '../other/root.js', '../shared/root.js', ...extra],
+    });
+  const fixture = await createFileResultsFixture(
+    root,
+    {
+      ...Object.fromEntries(consumers.map((file) => [file, source])),
+      'index.ts': "import './app/from-import.js';",
+      'impl.js': 'export class User { run() {} hidden() {} }',
+      'other/global.d.ts': 'declare namespace models { interface User { run(): void } }',
+      'app/tsconfig.json': config(),
+      'other/tsconfig.json': config('global.d.ts'),
+    },
+    bundledParseWorker,
+  );
+  // The named constructor is the only evidence in app. The qualifier
+  // names a real declaration in other, whose contract excludes hidden.
+  compilerReport(
+    fixture.repo,
+    consumers.map((file) => file + ':2:22 TS2503'),
+    false,
+    {
+      projects: ['app/tsconfig.json'],
+    },
+  );
+  compilerReport(
+    fixture.repo,
+    consumers.flatMap((file) => [file + ':4:47 TS2339', file + ':5:59 TS2339']),
+    false,
+    { projects: ['other/tsconfig.json'] },
+  );
+  const expected = consumers.flatMap((file) => [
+    'Function:' + file + ':load -> Class:impl.js:User',
+    ...['assigned', 'chain'].flatMap((caller) => {
+      const from = 'Function:' + file + ':' + caller + ' -> ';
+      const load = from + 'Function:' + file + ':load';
+      return file === 'other/root.js' ? [load] : [load, from + 'Method:impl.js:User.hidden#0'];
+    }),
+  ]);
+  for (const pass of ['cold', 'reuse'] as const) {
+    const result = await fixture.run(pass);
+    if (pass === 'reuse') assert.equal(result.parseCacheHitFileCount, 7);
+    const calls = Array.from(
+      result.graph.iterRelationshipsByType('CALLS'),
+      (edge) => edge.sourceId + ' -> ' + edge.targetId,
+    );
+    assert.deepEqual(calls.sort(), expected.sort());
+  }
+});
+
 it('requires construction evidence for a JSDoc result with an unbound namespace', async () => {
   await assertCachedCalls(
     {

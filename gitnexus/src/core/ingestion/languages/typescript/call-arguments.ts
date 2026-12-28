@@ -18,6 +18,7 @@ import { compareCodeUnits } from '../../../../lib/utils.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type {
+  HeritageOperandResolver,
   ReceiverMemberResolution,
   ScopeResolver,
 } from '../../scope-resolution/contract/scope-resolver.js';
@@ -101,6 +102,7 @@ import {
   disputedIndexReads,
   indexedOwners,
   signatureElement,
+  uniqueDeclaration,
 } from './index-signatures.js';
 import { constrainedParameterAt } from './index-operand.js';
 import { isReadonlySequence, isWrittenTuple, tupleElements } from './tuple-elements.js';
@@ -2160,13 +2162,20 @@ function contractSpelling(text: string) {
     let end = i + 1;
     while (end < type.length && /\s/u.test(type[end])) end++;
     result += type.slice(start, i);
-    if (!'[{(:,|&<'.includes(type[i - 1]) && !']}):,|&>'.includes(type[end])) result += ' ';
+    if (
+      !'[{(:,|&<'.includes(type[i - 1]) &&
+      !']}):,|&>'.includes(type[end]) &&
+      !type.startsWith('[]', end)
+    )
+      result += ' ';
     start = end;
   }
   return result + type.slice(start);
 }
 
-type SignatureContext = Parameters<typeof contractDeclaration>[1];
+type SignatureContext = Parameters<typeof contractDeclaration>[1] & {
+  specializeDefault?: HeritageOperandResolver;
+};
 
 // A type parameter or unresolved import can shadow a built-in sequence even
 // when it has no declaration token. Never prove a match from two missing names.
@@ -2246,7 +2255,10 @@ function normalizeContractType(
   let result = '',
     last = 0;
   for (let i = 0; i < offsets.length; i += 2) {
-    result += type.slice(last, offsets[i]) + normalize(type.slice(offsets[i], offsets[i + 1]));
+    const name = type.slice(offsets[i], offsets[i + 1]);
+    const actual = context.specializeDefault?.(name, offsets[i]);
+    if (actual === null) return '';
+    result += type.slice(last, offsets[i]) + (actual ?? normalize(name));
     last = offsets[i + 1];
   }
   return unbound ? '' : contractSpelling(result + type.slice(last));
@@ -2829,8 +2841,7 @@ export const tsReceiverCallSite: ScopeResolver['receiverCallSite'] = (site, inde
   const file = indexes.scopeTree.getScope(site.inScope)?.filePath;
   if (!file) return source;
   const awaited = projectionDeclarations(indexes)?.get(file)?.awaitedReceiverCalls;
-  if (!awaited || awaited[sourceRangeKey(site.atRange)] !== sourceRangeKey(receiver.atRange))
-    return source;
+  if (awaited?.[sourceRangeKey(site.atRange)] !== sourceRangeKey(receiver.atRange)) return source;
   // A thenable can deliver a private class declared outside the promise's
   // scope. Keep that exact target once the producing method is applicable.
   const producer = thenableResults.get(site)?.producer;
@@ -2942,8 +2953,19 @@ type ParameterContext = Parameters<typeof primitiveResultAlias>[1] & {
 };
 
 function primitiveParameterAlias(type: string, context: ParameterContext) {
-  if (comparablePrimitive(type) || !isNamedType(type)) return;
-  return projectedParameterAlias(type, context) ?? undefined;
+  if (comparablePrimitive(type)) return;
+  if (isNamedType(type)) return projectedParameterAlias(type, context) ?? undefined;
+  if (!type.includes('|') && !type.startsWith('(')) return;
+  const arms = primitiveAlternatives(type);
+  if (arms.length > INTERSECTION_LIMIT) return;
+  for (const [i, arm] of arms.entries()) {
+    if (comparablePrimitive(arm)) continue;
+    if (!isNamedType(arm)) return;
+    const alias = projectedParameterAlias(arm, context);
+    if (!alias) return;
+    arms[i] = alias;
+  }
+  return arms.join(' | ');
 }
 
 function voidCandidates(type: string) {
@@ -2958,8 +2980,17 @@ function voidCandidates(type: string) {
 
 function admitsVoid(type: string, context: ParameterContext) {
   let present = false;
-  for (const part of voidCandidates(type)) {
+  const parts = voidCandidates(type);
+  for (const part of parts) {
     const alias = primitiveParameterAlias(part, context);
+    // A circular or missing alias target can absorb a sibling void arm.
+    if (
+      !alias &&
+      parts.length > 1 &&
+      uniqueDeclaration(part, context)?.type === 'TypeAlias' &&
+      !contractDeclaration(part, context, true)
+    )
+      return false;
     const members = alias ? nonNullableArms(alias) : [part];
     // Both top types absorb void, so neither reduces the minimum arity.
     if (members.includes('any') || members.includes('unknown')) return false;
@@ -3725,7 +3756,7 @@ function parameterArgument(
   const value = spreadBinding(arg.binding, site, indexes);
   const binding =
     value && appliedArgumentBinding(value, type, indexes, arg.exclude === 'undefined');
-  if (!binding || binding.rawName !== type) return;
+  if (binding?.rawName !== type) return;
   // Receiver inference can project T[] or Set<T> to the element name T.
   // The argument itself still has the full declared type.
   const spelling = binding.declaredSpelling;
@@ -3768,8 +3799,15 @@ function acceptsAnnotatedArgument(
     if (actual) return acceptsParameter(signature, scope, actual, index, check);
   }
   const slot = signature.typeParameters?.findIndex((param) => param.name === name);
-  if (slot === undefined || slot < 0)
-    return acceptsParameter(signature, scope, annotation, index, check);
+  if (slot === undefined || slot < 0) {
+    // Bind a primitive parameter alias in the signature, never in the caller.
+    const position = signature.declarationRange;
+    const alias =
+      position &&
+      primitiveTypes.has(check.call.types[index]) &&
+      primitiveParameterAlias(annotation, { scope, position, indexes: check.indexes });
+    return acceptsParameter(signature, scope, alias || annotation, index, check);
+  }
   if (omitted) return true;
   if (supplied === true) return;
   if (supplied && slot < supplied.length)
@@ -4296,7 +4334,7 @@ function resultBound(
   if (slot >= 0) return resultScalar(types[slot], site.inScope, site.atRange, indexes);
   const scope = signatureScope(method, indexes)?.id;
   const parameter = scope && typeParameterAt(scope, bound, indexes);
-  if (!parameter || parameter.scope.kind !== 'Class')
+  if (parameter?.scope.kind !== 'Class')
     return resultScalar(bound, scope, method.declarationRange, indexes);
   const selected = applied(parameter.scope.id, bound);
   if (!selected) return null;
@@ -5142,8 +5180,12 @@ function rejectsArgumentCount(
   count = site.arity,
 ) {
   const call = count === site.arity ? site : { ...site, arity: count };
+  // The registry deliberately leaves an alias before a rest unresolved.
+  // Prove every omitted position at the declaration before trimming the prefix.
+  const short =
+    count >= 0 && def.requiredParameterCount !== undefined && count < def.requiredParameterCount;
   return (
-    typescriptArityCompatibility(def, call) === 'incompatible' &&
+    (short || typescriptArityCompatibility(def, call) === 'incompatible') &&
     !omittedVoidParameters(def, count, indexes)
   );
 }

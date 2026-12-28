@@ -1,5 +1,8 @@
 import type { KnowledgeGraph } from '../graph/types.js';
-import type { ScopeResolver } from './scope-resolution/contract/scope-resolver.js';
+import type {
+  HeritageOperandResolver,
+  ScopeResolver,
+} from './scope-resolution/contract/scope-resolver.js';
 import type { GraphNode, SymbolDefinition } from 'gitnexus-shared';
 import { heritageTypeArgumentsKey } from './scope-resolution/utils/generic-instantiation.js';
 import { syntaxOffsets } from './utils/type-parameters.js';
@@ -137,26 +140,37 @@ function needsOperandGrouping(type: string, offset: number, name: string, actual
   );
 }
 
-function substituteOperands(
+function operandResolver(
   type: string,
-  sites: Iterable<RegExpExecArray>,
   bindings: Bindings,
   local?: ReadonlySet<string>,
   nullableOwner?: NullableOwner,
-): string | null {
+): HeritageOperandResolver {
   let length = type.length;
+  return (name, offset) => {
+    const actual = resolveOperand(name, bindings, local, nullableOwner);
+    if (actual === undefined || actual === null) return actual;
+    const group = needsOperandGrouping(type, offset, name, actual);
+    length += actual.length - name.length + (group ? 2 : 0);
+    if (length > maxExpandedTypeLength) return null;
+    return group ? `(${actual})` : actual;
+  };
+}
+
+function substituteOperands(
+  type: string,
+  sites: Iterable<RegExpExecArray>,
+  resolve: HeritageOperandResolver,
+): string | null {
   let end = 0;
   const parts: string[] = [];
   for (const match of sites) {
     const name = match[0];
     const offset = match.index;
-    const actual = resolveOperand(name, bindings, local, nullableOwner);
+    const actual = resolve(name, offset);
     if (actual === undefined) continue;
     if (actual === null) return null;
-    const group = needsOperandGrouping(type, offset, name, actual);
-    length += actual.length - name.length + (group ? 2 : 0);
-    if (length > maxExpandedTypeLength) return null;
-    parts.push(type.slice(end, offset), group ? `(${actual})` : actual);
+    parts.push(type.slice(end, offset), actual);
     end = offset + name.length;
   }
   if (!parts.length) return type;
@@ -185,7 +199,7 @@ function specializeType(
     if (!pattern) return type;
     sites = type.matchAll(pattern);
   }
-  return substituteOperands(type, sites, bindings, local, nullableOwner);
+  return substituteOperands(type, sites, operandResolver(type, bindings, local, nullableOwner));
 }
 
 interface ClassBindings {
@@ -318,7 +332,7 @@ export class HeritageSubstitutions {
     defaults?: {
       parameters: NonNullable<SymbolDefinition['typeParameters']>;
       supplied: number;
-      normalize: (type: string) => string | null;
+      normalize: (type: string, specializeDefault: HeritageOperandResolver) => string | null;
     },
   ) {
     const key = heritageTypeArgumentsKey(child, base);
@@ -332,9 +346,14 @@ export class HeritageSubstitutions {
       if (actual === null) continue;
       let scoped: string | null;
       if (defaults && index > defaults.supplied && parameter?.defaultType) {
-        // Resolve the declaration's own names before substituting earlier parameters.
-        const value = defaults.normalize(parameter.defaultType);
-        scoped = value === null ? null : specializeType(value, normalized ?? bindings);
+        // Structural defaults need the provider's original operand offsets,
+        // before namespace normalization changes the spelling.
+        const prior = normalized ?? bindings;
+        const value = defaults.normalize(
+          parameter.defaultType,
+          operandResolver(parameter.defaultType, prior),
+        );
+        scoped = value === null ? null : specializeType(value, prior);
       } else scoped = normalize(actual);
       if (scoped !== actual) {
         normalized ??= new Map(bindings);

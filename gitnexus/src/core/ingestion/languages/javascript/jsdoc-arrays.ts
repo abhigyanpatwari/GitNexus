@@ -6,7 +6,11 @@ import { buildImportMatch } from '../typescript/import-decomposer.js';
 import { nonNullableArms } from '../typescript/interpret.js';
 import { stripOuterBalancedParens } from './union-receiver.js';
 import { sourceRangeKey, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
-import { canonicalTypeScriptName, JS_IDENT_PART as IDENTIFIER } from '../typescript/identifiers.js';
+import {
+  canonicalTypeScriptName,
+  JS_IDENT_PART as IDENTIFIER,
+  SIMPLE_IDENT_RE,
+} from '../typescript/identifiers.js';
 import { localDocType, recordDocTypes, type DocType, type DocTypes } from './jsdoc-typedefs.js';
 
 const ARRAY_APPLICATION = /^(ReadonlyArray|Array)<(.+)>$/u;
@@ -552,7 +556,7 @@ export function jsDocTemplateBound(
   const bounds = new Map<string, string>();
   for (const { bound, names } of templateParameters(joinJsDocLines(text))) {
     const supported =
-      scope && bound && bound.match(TYPE_NAMES)?.[0] === bound && !shadowed(declaration, [bound]);
+      scope && bound && SIMPLE_IDENT_RE.test(bound) && !shadowed(declaration, [bound]);
     for (const [index, name] of names.entries())
       bounds.set(name, index === 0 && supported && !bounds.has(name) ? bound : 'unknown');
   }
@@ -606,7 +610,12 @@ export function jsDocArrayTypeCaptures(
     if (!jsDocArrayElement(type)) return context?.project?.(capture, scope) ?? result;
     const container = ARRAY_APPLICATION.exec(type.replace(/\s+/gu, ''))?.[1];
     if (container) containers ??= arrayContainerShadows(matches, node.tree.rootNode);
-    const shadow = shadowed(scope, type.match(TYPE_NAMES) ?? [], container, containers);
+    const shadow = shadowed(
+      scope,
+      Array.from(type.matchAll(TYPE_NAMES), (match) => match[0]),
+      container,
+      containers,
+    );
     if (!shadow) return context?.project?.(capture, scope) ?? result;
     // A local container owns the call. Normalizing ReadonlyArray<Item>
     // as a built-in would transfer its methods to Item.

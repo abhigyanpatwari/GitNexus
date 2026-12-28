@@ -8,6 +8,7 @@ import {
   foldReceiverChainPosition,
   resolveCompoundReceiverTyped,
 } from '../../scope-resolution/passes/compound-receiver.js';
+import { callStrictNullChecks } from './global-declarations.js';
 import { declarationScope, type ParamAccessGuard } from './module-kind.js';
 
 type Lookup = NonNullable<ScopeResolver['suppressReceiverLookup']>;
@@ -75,11 +76,10 @@ export const suppressDestructuredReceiver: Lookup = (binding, ctx) => {
   const name = ctx.site.explicitReceiver?.name;
   const optionalSlot =
     binding.declaredSpelling?.endsWith('?') && binding.declaredSpelling === binding.rawName + '?';
+  const tupleSlot = optionalSlot || 'nullableTuple' in binding;
   if (
     !name ||
-    (!optionalSlot &&
-      !('nullableTuple' in binding) &&
-      !ctx.scopes.scopeTree.getScope(binding.declaredAtScope)?.lexicalNames?.has(name))
+    (!tupleSlot && !ctx.scopes.scopeTree.getScope(binding.declaredAtScope)?.lexicalNames?.has(name))
   )
     return false;
   if (
@@ -91,6 +91,7 @@ export const suppressDestructuredReceiver: Lookup = (binding, ctx) => {
     })
   )
     return true;
+  if (tupleSlot && callStrictNullChecks(ctx.site, ctx.scopes) === false) return false;
   const facts = declarationScope(ctx.parsed.captureSideChannel);
   const range = ctx.site.atRange;
   const guard = facts?.safeParamAccesses?.[`${range.startLine}:${range.startCol}`];

@@ -221,6 +221,11 @@ function documentedPropertyOwner(site: ReferenceSite, indexes: ScopeResolutionIn
       position: type.lookupPosition,
       indexes,
     });
+  const documentedField = (name: string) => {
+    const owner = declaration();
+    if (owner?.type === 'TypeAlias')
+      return classScope(indexes, owner.nodeId)?.typeBindings.get(name);
+  };
   for (const step of chain.steps) {
     if (step.kind === 'index') {
       const element = jsDocArrayElement(spelling);
@@ -229,10 +234,8 @@ function documentedPropertyOwner(site: ReferenceSite, indexes: ScopeResolutionIn
       continue;
     }
     if (step.kind !== 'field') return;
-    const owner = declaration();
-    const field =
-      owner?.type === 'TypeAlias' && classScope(indexes, owner.nodeId)?.typeBindings.get(step.name);
-    if (!field || field.source !== 'annotation') return;
+    const field = documentedField(step.name);
+    if (field?.source !== 'annotation') return;
     type = field;
     spelling = field.declaredSpelling ?? field.rawName;
   }

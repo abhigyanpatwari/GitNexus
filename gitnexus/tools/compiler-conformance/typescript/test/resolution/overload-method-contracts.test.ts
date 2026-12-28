@@ -1755,6 +1755,82 @@ export class Decoy implements Items {
   );
 });
 
+it('specializes structural defaults for inherited overload implementations', async () => {
+  await assertContracts(
+    {
+      'api.ts': `export interface Read<T, U = { value: T }> {
+  take(x: U): void;
+  take(x: number): void;
+}
+export class Exact {
+  take(x: { value: string }): void;
+  take(x: number): void;
+  take(x: unknown): void {}
+}
+export class Decoy {
+  take(x: { value: boolean }): void;
+  take(x: number): void;
+  take(x: unknown): void {}
+}`,
+      'app.ts': `import { Read, Exact, Decoy } from './api.js';
+export class Positive extends Exact implements Read<string> {}
+export class Wrong extends Decoy implements Read<string> {}`,
+    },
+    ['app.ts:3:13 TS2420'],
+    [['Method:api.ts:Exact.take#1', 'Method:api.ts:Read.take#1@2:2']],
+  );
+});
+
+it('preserves structural labels, literals and declaration identity in generic defaults', async () => {
+  await assertContracts(
+    {
+      'api.ts': `export class Token { private tag = 1 }
+export interface Named<T, U = { T: T[]; role: 'T'; id: Token }> {
+  save(x: U): void;
+  save(x: boolean): void;
+}`,
+      'app.ts': `import type { Named, Token as Imported } from './api.js';
+class Token { private tag = 1 }
+export class Valid implements Named<number | string> {
+  save(x: { T: (number | string)[]; role: 'T'; id: Imported }): void;
+  save(x: boolean): void;
+  save(x: unknown): void {}
+}
+export class Decoy implements Named<number | string> {
+  save(x: { T: (number | string)[]; role: 'T'; id: Token }): void;
+  save(x: boolean): void;
+  save(x: unknown): void {}
+}`,
+    },
+    ['app.ts:9:2 TS2416', 'app.ts:10:2 TS2416', 'app.ts:11:2 TS2416'],
+    [['Method:app.ts:Valid.save#1', 'Method:api.ts:Named.save#1@3:2']],
+  );
+});
+
+it('specializes a captured default once when a supplied name matches another formal', async () => {
+  await assertContracts(
+    {
+      'api.ts': `export interface Read<A, B, C = { key: /* input */ A; list: A /* keep */ []; tag: "/*A*/" }> {
+  take(x: C): void;
+  take(x: number): void;
+}`,
+      'app.ts': `import type { Read } from './api.js';
+export class Valid<B> implements Read<B, string> {
+  take(x: { key: B; list: B[]; tag: "/*A*/" }): void;
+  take(x: number): void;
+  take(x: unknown): void {}
+}
+export class Decoy<B> implements Read<B, string> {
+  take(x: { key: string; list: string[]; tag: "/*A*/" }): void;
+  take(x: number): void;
+  take(x: unknown): void {}
+}`,
+    },
+    ['app.ts:8:2 TS2416', 'app.ts:9:2 TS2416', 'app.ts:10:2 TS2416'],
+    [['Method:app.ts:Valid.take#1', 'Method:api.ts:Read.take#1@2:2']],
+  );
+});
+
 it('resolves generic defaults in the base scope before substituting arguments', async () => {
   await assertContracts(
     {

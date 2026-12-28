@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { SyntaxKind as K } from 'typescript/ast';
+import { compareCodeUnits } from '../compare.mjs';
 import { isConstVariable, sourceRange } from '../native/typescript.mjs';
 
 const literal = (node) => node?.kind === K.ArrowFunction || node?.kind === K.FunctionExpression;
@@ -277,6 +278,10 @@ function executableCallbacks(reference, owners, results, callers) {
   const actual = callers
     .filter(({ site, body }) => selected.has(key(site)) && owners.has(declaration(body)))
     .map(({ site, body }) => key(site) + ' ' + key(body));
-  assert.deepEqual(actual.sort(), [...new Set(lexical)].sort(), 'Callback lexical callers');
+  assert.deepEqual(
+    actual.sort(compareCodeUnits),
+    [...new Set(lexical)].sort(compareCodeUnits),
+    'Callback lexical callers',
+  );
   return { ...reference, CALLS, publishedCalls };
 }

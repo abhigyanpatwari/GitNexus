@@ -94,7 +94,7 @@ function localBinding(
   const key = def.independentExport;
   if (key === undefined) return;
   const owner = definitions.get(key);
-  if (!owner || owner.independentExport !== key) return;
+  if (owner?.independentExport !== key) return;
   // The initializer keeps its own named exports. A second declaration
   // identifying the same binding supplies additional names of the copy.
   if (key !== name && owner.nodeId === def.nodeId) return;

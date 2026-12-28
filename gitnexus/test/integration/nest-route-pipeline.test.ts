@@ -625,43 +625,47 @@ describe('NestJS routes inherited from a base file written on one line', () => {
     return { handledBy: handlingMethods(result, url), responseKeys };
   };
 
-  it('retains each expression route without attaching a collapsed anonymous method', () => {
-    for (const url of ['/x/own', '/y/own']) {
-      let routeId: string | undefined;
-      result.graph.forEachNode((node) => {
-        if (node.label === 'Route' && node.properties.name === url) {
-          routeId = node.id;
-          expect(node.properties.handlerSymbolId).toBeUndefined();
-        }
-      });
-      expect(routeId).toBeDefined();
-      const sources: string[] = [];
-      result.graph.forEachRelationship((edge) => {
-        if (edge.type === 'HANDLES_ROUTE' && edge.targetId === routeId) sources.push(edge.sourceId);
-      });
-      expect(sources).toEqual(['File:src/expression.ts']);
-    }
+  function expectExpressionRoute(
+    url: string,
+    file: string,
+    owner: string,
+    member: string,
+    controller = file,
+  ) {
+    const routeId = 'Route:GET ' + url;
+    const handler = 'Method:src/' + file + ':' + owner + '.' + member;
+    expect(result.graph.getNode(routeId)?.properties.handlerSymbolId).toBe(handler);
+    const sources: string[] = [];
+    const owners: string[] = [];
+    result.graph.forEachRelationship((edge) => {
+      if (edge.type === 'HANDLES_ROUTE' && edge.targetId === routeId) sources.push(edge.sourceId);
+      if (edge.type === 'HAS_METHOD' && edge.targetId === handler) owners.push(edge.sourceId);
+    });
+    expect(sources).toHaveLength(2);
+    expect(new Set(sources)).toEqual(new Set(['File:src/' + controller, handler]));
+    expect(owners).toEqual(['Class:src/' + file + ':' + owner]);
+  }
+
+  it('keeps methods on separate class expressions with identical names and arity', () => {
+    expectExpressionRoute('/x/own', 'expression.ts', 'Built@2:21', 'own#0');
+    expectExpressionRoute('/y/own', 'expression.ts', 'Again@3:21', 'own#0');
     expect(route('/named-expression/single').handledBy).toEqual(['Inner.single']);
   });
 
   it('links an inherited handler to its undecorated exported class expression', () => {
-    const owners = new Map<string, unknown>();
-    result.graph.forEachNode((node) => {
-      if (node.label === 'Route')
-        owners.set(String(node.properties.name), node.properties.handlerSymbolId);
-    });
-    expect(owners.get('/plain-child/inherited')).toBe('Method:src/plain-expression.ts:read#0');
-    expect(owners.has('/inherited')).toBe(false);
+    expectExpressionRoute(
+      '/plain-child/inherited',
+      'plain-expression.ts',
+      'PlainBase@1:25',
+      'read#0',
+      'plain-child.ts',
+    );
+    expect(route('/inherited').responseKeys).toBe('no route');
   });
 
   it('attributes same-named methods with distinct graph identities to the exact expression', () => {
-    const handlers = new Map<string, unknown>();
-    result.graph.forEachNode((node) => {
-      if (node.label === 'Route')
-        handlers.set(String(node.properties.name), node.properties.handlerSymbolId);
-    });
-    expect(handlers.get('/zero')).toBe('Method:src/distinct-methods.ts:run#0');
-    expect(handlers.get('/one')).toBe('Method:src/distinct-methods.ts:run#1');
+    expectExpressionRoute('/zero', 'distinct-methods.ts', 'Zero@2:20', 'run#0');
+    expectExpressionRoute('/one', 'distinct-methods.ts', 'One@3:19', 'run#1');
   });
 
   it('inherits ordinary base handlers through the exported binding and respects overrides and shadowing', () => {

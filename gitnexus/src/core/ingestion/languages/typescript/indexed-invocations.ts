@@ -4,6 +4,7 @@ import { unwrapTransparentReceiver } from '../../utils/call-analysis.js';
 import { simpleQualifiedName } from '../../scope-resolution/graph-bridge/ids.js';
 import { tsJsCallArguments, type CallEvidence } from './argument-evidence.js';
 import { supportsNamedTypeOperands } from '../../heritage-substitutions.js';
+import { opaqueSpans, withoutTypeComments } from '../../utils/type-parameters.js';
 import { computeTsArityMetadata } from './arity-metadata.js';
 import {
   callableFieldSignature,
@@ -71,11 +72,29 @@ function maximumParameters(fn: SyntaxNode): number | undefined {
   ).length;
 }
 
+// Type-parameter defaults replace each comment with one space. Move both
+// ends of each operand into that spelling, leaving quoted text intact.
+function adjustDefaultOffsets(source: string, offsets: number[]) {
+  let next = 0;
+  let removed = 0;
+  for (const span of opaqueSpans(source, 0)) {
+    if (!span.comment) continue;
+    while (next < offsets.length && offsets[next] <= span.start) offsets[next++] -= removed;
+    removed += span.end - span.start - 1;
+  }
+  while (next < offsets.length) offsets[next++] -= removed;
+}
+
 // A property name or parameter in a structural type is not a type operand.
 // Use the grammar only for signatures the named-type substitution cannot read.
-function recordTypeOperands(type: SyntaxNode | null | undefined, facts: IndexedInvocations) {
+function recordTypeOperands(
+  type: SyntaxNode | null | undefined,
+  facts: IndexedInvocations,
+  defaultType = false,
+) {
   if (!type) return;
-  const text = type.text;
+  const source = type.text;
+  const text = defaultType ? withoutTypeComments(source) : source;
   if (supportsNamedTypeOperands(text) || facts.contractOperands?.[text] !== undefined) return;
   const sites = (facts.contractOperands ??= {});
   const offsets: number[] = [];
@@ -96,6 +115,7 @@ function recordTypeOperands(type: SyntaxNode | null | undefined, facts: IndexedI
     if (n.parent?.type !== 'nested_type_identifier')
       offsets.push(n.startIndex - type.startIndex, n.endIndex - type.startIndex);
   }
+  if (source !== text) adjustDefaultOffsets(source, offsets);
   sites[text] = offsets;
 }
 function recordSignatureOperands(member: SyntaxNode, facts: IndexedInvocations) {
@@ -123,7 +143,7 @@ function recordHeritageOperands(owner: SyntaxNode, facts: IndexedInvocations) {
   const parameters = owner.childForFieldName('type_parameters');
   if (parameters && !supportsNamedTypeOperands(parameters.text))
     for (const param of parameters.namedChildren)
-      recordTypeOperands(param.childForFieldName('value')?.lastNamedChild, facts);
+      recordTypeOperands(param.childForFieldName('value')?.lastNamedChild, facts, true);
   const clause = owner.namedChildren.find(
     (c) => c.type === 'class_heritage' || c.type === 'extends_type_clause',
   );

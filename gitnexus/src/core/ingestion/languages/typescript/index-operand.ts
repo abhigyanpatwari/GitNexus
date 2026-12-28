@@ -43,6 +43,7 @@ import {
 import { assertedIndex } from './union-receiver.js';
 import {
   allowsImplicitIndex,
+  callStrictNullChecks,
   checksIndexedReads,
   classValue,
   projectAugmentsArray,
@@ -1165,6 +1166,7 @@ function prototypeElement(
   token: string,
   kind: OperandType,
   requiresGuard: boolean,
+  acceptsOptional: boolean,
 ) {
   const member = mayNameProperty(
     signature.namedProperties,
@@ -1172,22 +1174,23 @@ function prototypeElement(
     token,
   );
   if (member === 'unknown') return;
-  if (member) return guardedPropertyValue(member, operand);
+  if (member) return guardedPropertyValue(member, acceptsOptional);
   if (!requiresGuard && signature.key && matchesIndex(signature.key, kind))
     return indexedResult(signature, kind);
 }
 
 function staticElement(
   signature: IndexSignature,
-  { key, token, kind }: NonNullable<ReturnType<typeof constructorIndexKey>>,
+  { token, kind }: NonNullable<ReturnType<typeof constructorIndexKey>>,
   requiresGuard: boolean,
+  acceptsOptional: boolean,
 ) {
   const fields = signature.staticIndex;
   if (!fields) return;
   const named = fields.properties?.[token];
   if (named === null) return;
   if (typeof named === 'object' && 'optional' in named)
-    return guardedOperand(key) ? named.optional : undefined;
+    return acceptsOptional ? named.optional : undefined;
   if (named !== undefined) return named;
   if (requiresGuard || objectProperties.has(token) || constructorProperties.has(token)) return;
   if (fields.number && matchesIndex('number', kind)) return fields.number;
@@ -1275,9 +1278,10 @@ export function staticIndexOwner(
   if (owner.member && !prototype) return namespaceElement(owner.member, indexes);
   const { signature } = owner;
   const requiresGuard = needsIndexGuard(key, site.inScope, indexes);
+  const acceptsOptional = guardedOperand(key) || callStrictNullChecks(site, indexes) === false;
   const value = prototype
-    ? prototypeElement(signature, key, token, kind, requiresGuard)
-    : staticElement(signature, selected, requiresGuard);
+    ? prototypeElement(signature, key, token, kind, requiresGuard, acceptsOptional)
+    : staticElement(signature, selected, requiresGuard, acceptsOptional);
   if (!value) return;
   if (typeof value !== 'string')
     return constructedIndexOwner(signature, value.constructed, indexes);
@@ -1417,10 +1421,8 @@ function indexedTupleElement(
 ): string | undefined {
   if (!via.operand) return;
   const index = tupleIndex(exactProperty(via.operand));
-  const guarded =
-    via.operand.value.startsWith(GUARDED_NUMBER_PARAMETER) ||
-    via.operand.value.startsWith('n:optional:');
   const context = via.declarationContext;
+  const guarded = acceptsOptionalIndex(via.operand.value, context);
   const unchecked = unguardedNumericRead(via);
   if (index === undefined && unchecked) return;
   let projection: ProjectionContext | undefined;
@@ -1619,8 +1621,16 @@ function needsIndexGuard(key: string, scope: ScopeId, indexes: ScopeResolutionIn
   return !guardedOperand(key) && !!checksIndexedReads(scope, indexes);
 }
 
-function guardedPropertyValue(member: IndexProperty, operand?: string) {
-  if (!member.optional || guardedOperand(operand)) return member.value;
+function acceptsOptionalIndex(
+  operand: string | undefined,
+  context: IndexRoute['declarationContext'],
+) {
+  if (guardedOperand(operand)) return true;
+  return !!context && callStrictNullChecks(context.useSite, context.indexes) === false;
+}
+
+function guardedPropertyValue(member: IndexProperty, acceptsOptional: boolean) {
+  if (!member.optional || acceptsOptional) return member.value;
 }
 
 function indexMemberElement(
@@ -1630,7 +1640,7 @@ function indexMemberElement(
   via: IndexRoute,
   context: NonNullable<IndexRoute['declarationContext']>,
 ) {
-  const value = guardedPropertyValue(member, via.operand?.value);
+  const value = guardedPropertyValue(member, acceptsOptionalIndex(via.operand?.value, context));
   if (!value && member.optional) return via.rejectOperand?.();
   if (typeof value !== 'object')
     return signatureElement(signature, container, context, value, via.selectedMember);

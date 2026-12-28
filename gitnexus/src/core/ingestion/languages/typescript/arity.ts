@@ -35,16 +35,30 @@
  */
 
 import type { Callsite, SymbolDefinition } from 'gitnexus-shared';
-import { writtenVoidParameter } from './argument-evidence.js';
+import { isLiteralParameter, isTypeKeyword, primitiveAlternatives } from './argument-evidence.js';
+import { isNamedType } from './interpret.js';
 import { writtenRestAllowsEmpty } from './tuple-elements.js';
+
+// Only a top-level alias or void arm can remove an otherwise required
+// parameter. Other uses such as a callback's return type do not count.
+function possibleVoidParameter(type: string) {
+  let possible = false;
+  for (const arm of primitiveAlternatives(type)) {
+    if (arm === 'unknown' || arm === 'any') return false;
+    if (isLiteralParameter(arm)) continue;
+    if (!isNamedType(arm)) return false;
+    possible ||= arm === 'void' || !isTypeKeyword(arm);
+  }
+  return possible;
+}
 
 // Keep the written prefix for full signature checks. An alias or an
 // Array<T> shadow may resolve to either an array or a nonempty tuple.
 function needsRestLookup(def: SymbolDefinition, supplied: number, minimum: number) {
   const types = def.declaredParameterTypes;
   if (!types || types.length <= minimum) return false;
-  for (let i = supplied; i < minimum; i++) if (!writtenVoidParameter(types[i])) return false;
-  return writtenRestAllowsEmpty(types[types.length - 1]) === undefined;
+  for (let i = supplied; i < minimum; i++) if (!possibleVoidParameter(types[i])) return false;
+  return writtenRestAllowsEmpty(types[types.length - 1]) !== false;
 }
 
 export function typescriptArityCompatibility(

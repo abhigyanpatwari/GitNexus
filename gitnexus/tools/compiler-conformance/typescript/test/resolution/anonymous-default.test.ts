@@ -275,6 +275,61 @@ export function unknown() { dynamic(); pattern(); opaque(); early?.(); uninitial
   );
 });
 
+it('keeps eager writes after a default snapshot separate from callable bodies', async () => {
+  const start = 'let f = () => 1; function next() { return 2; } ';
+  const later = 'if (Date.now()) f = next;';
+  await assertCachedCalls(
+    {
+      'branch.mjs': 'function f() {} function next() {} export default f; ' + later,
+      'typed.mts': start + 'export default f; ' + later,
+      'loop.mjs': start + 'export default f; for (f of [next]) {}',
+      'pattern.mjs': start + 'export default f; { ({ f } = { f: next }); }',
+      'saved.mjs': start + 'const saved = f; ' + later + ' export default saved;',
+      'replace.mjs': start + 'f = next; export default f; ' + later,
+      'copied.mjs':
+        'let f = () => 1, next = () => 2; f = next; export default f; if (Date.now()) next = () => 3;',
+      'initialized.mjs':
+        'let f = () => 1; var next = () => 2; f = next; next = () => 3; export default f;',
+      'block.mjs':
+        start + 'export default f; if (Date.now()) { function change() { f = next; } change(); }',
+      'early.mjs': 'let f = () => 1; f = next; export default f; var next = () => 2;',
+      'prior.mjs':
+        'let f = () => 1, next = () => 2; change(); f = next; export default f; function change() { next = () => 3; }',
+      'before.mjs': start + later + ' export default f;',
+      'hoisted.mjs': start + 'change(); export default f; export function change() { f = next; }',
+      'closure.mts': 'const change = () => { f = next; }; ' + start + 'change(); export default f;',
+      'entry.mts': `import branch from './branch.mjs';
+import typed from './typed.mjs';
+import loop from './loop.mjs';
+import pattern from './pattern.mjs';
+import saved from './saved.mjs';
+import replace from './replace.mjs';
+import copied from './copied.mjs';
+import initialized from './initialized.mjs';
+import block from './block.mjs';
+import prior from './prior.mjs';
+import early from './early.mjs';
+import before from './before.mjs';
+import hoisted from './hoisted.mjs';
+import closure from './closure.mjs';
+export function retained() { branch(); typed(); loop(); pattern(); saved(); replace(); copied(); initialized(); block(); }
+export function uncertain() { before(); hoisted(); closure(); early?.(); prior(); }`,
+    },
+    [
+      ...['branch.mjs', 'typed.mts', 'loop.mjs', 'pattern.mjs', 'saved.mjs', 'block.mjs'].map(
+        (file) => 'Function:entry.mts:retained -> Function:' + file + ':f',
+      ),
+      ...['replace.mjs', 'copied.mjs', 'initialized.mjs'].map(
+        (file) => 'Function:entry.mts:retained -> Function:' + file + ':next',
+      ),
+      'File:prior.mjs -> Function:prior.mjs:change',
+      'File:block.mjs -> Function:block.mjs:change',
+      'File:hoisted.mjs -> Function:hoisted.mjs:change',
+      'File:closure.mts -> Function:closure.mts:change',
+    ],
+  );
+});
+
 it('preserves a default snapshot across a cycle without guessing live calls', async () => {
   await assertCachedCalls(
     {

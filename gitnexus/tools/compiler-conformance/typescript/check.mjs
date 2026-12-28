@@ -346,18 +346,18 @@ export function comparePublishedCalls(expected, published, freeCallSites) {
 
 function publishedParameterCalls(graph, calls, owners = null) {
   if (!calls.length && !owners) return [];
-  owners ??= new Map();
+  const signatures = owners ?? new Map();
   for (const node of graph.iterNodes()) {
     if (
       (node.label === 'Method' || node.label === 'Function') &&
       Array.isArray(node.properties.parameterTypes) &&
       Number.isInteger(node.properties.startColumn)
     ) {
-      owners.set(graphDeclaration(node), node.properties.parameterTypes);
+      signatures.set(graphDeclaration(node), node.properties.parameterTypes);
     }
   }
   return calls.map(({ formal, ...site }) => {
-    const annotation = owners.get(formal.owner)?.[formal.index];
+    const annotation = signatures.get(formal.owner)?.[formal.index];
     assert.ok(annotation, 'Missing published parameter type at ' + formal.declaration);
     return { ...site, target: JSON.stringify([formal.declaration, annotation]) };
   });

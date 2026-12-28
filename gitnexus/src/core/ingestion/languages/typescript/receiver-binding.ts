@@ -345,12 +345,12 @@ function externalInstallation(
   );
   if (!claim) return;
   const field = depth === 1 && chain?.steps[0];
+  if (field && field.kind !== 'field') return;
   const def = field
-    ? field.kind === 'field' && publishedImportMember(claim, field.name, indexes, 'value')
+    ? publishedImportMember(claim, field.name, indexes, 'value')
     : soleBindingDefinition(claim.bindings);
   if (
-    def &&
-    def.type === 'Function' &&
+    def?.type === 'Function' &&
     def.filePath !== indexes.scopeTree.getScope(site.inScope)?.filePath
   )
     return { def, key: member ? site.name : null };

@@ -278,18 +278,55 @@ function isReassigned(
   );
 }
 
+/** Eager module code runs in source order. A later function declaration
+ * can be called before the snapshot, and an earlier closure or instance
+ * field can write after the initializer. Keep those writes opaque. */
+function outsideSnapshot(write: SyntaxNode, start: number, end: number): boolean {
+  const earlier = write.startIndex < start;
+  if (!earlier && write.startIndex <= end) return false;
+  for (let scope = write.parent; scope; scope = scope.parent) {
+    if (
+      (scope.type === 'function_declaration' || scope.type === 'generator_function_declaration') &&
+      (scope.parent?.type === 'program' || scope.parent?.type === 'export_statement')
+    )
+      return false;
+    if (earlier && (VAR_SCOPE_OWNERS.has(scope.type) || scope.type.endsWith('field_definition')))
+      return false;
+  }
+  return true;
+}
+
 /** Undefined if outside the snapshot interval, null if the write is opaque. */
 function assignedIdentifier(
   [write, target]: [SyntaxNode, SyntaxNode | null],
   start: number,
   end: number,
 ): string | null | undefined {
+  if (outsideSnapshot(write, start, end)) return;
   if (write.parent?.type !== 'expression_statement' || write.parent.parent?.type !== 'program')
     return null;
-  if (write.startIndex < start || write.startIndex > end) return;
   if (write.type !== 'assignment_expression' || target?.type !== 'identifier') return null;
   const right = write.childForFieldName('right');
   return (right && exportedIdentifier(right)) ?? null;
+}
+
+/** The assignment copies the source just once. A hoisted variable can
+ * still be undefined then, and later writes cannot change the copy. */
+function copiedIdentifier(
+  writes: ReturnType<typeof writeTargets>,
+  name: string,
+  write: SyntaxNode,
+) {
+  const source = topLevelDeclaration(write.tree.rootNode, name, true);
+  if (!source) return null;
+  const start = source.childForFieldName('value')?.endIndex ?? 0;
+  if (start > write.startIndex) return null;
+  return writes.some(
+    (pair) =>
+      isReassigned(pair, name, source) && !outsideSnapshot(pair[0], start, write.startIndex),
+  )
+    ? null
+    : name;
 }
 
 /** An expression snapshots the current value. Only sequential top-level
@@ -304,7 +341,8 @@ function snapshotReplacement(
   // assignment is overwritten only if we have reached the initializer.
   const initial = declaration.childForFieldName('value');
   const initialized = initial && initial.endIndex <= statement.startIndex;
-  let replacement: string | null | undefined = initial && !initialized ? null : undefined;
+  let replacement: { name: string; write: SyntaxNode } | null | undefined =
+    initial && !initialized ? null : undefined;
   for (const pair of writes) {
     if (!isReassigned(pair, name, declaration)) continue;
     const value = assignedIdentifier(
@@ -313,11 +351,9 @@ function snapshotReplacement(
       statement.startIndex,
     );
     if (value === null) return null;
-    if (value && value !== name) replacement = value;
+    if (value && value !== name) replacement = { name: value, write: pair[0] };
   }
-  const candidate = replacement;
-  if (candidate && writes.some((pair) => isReassigned(pair, candidate))) return null;
-  return replacement;
+  return replacement && copiedIdentifier(writes, replacement.name, replacement.write);
 }
 
 /** The top-level function / class declaration or variable declarator binding `name`. */

@@ -336,6 +336,10 @@ export type LinearizeStrategy = (
 /** Result of `ScopeResolver.arityCompatibility` — mirrors `RegistryProviders.arityCompatibility`. */
 export type ArityVerdict = 'compatible' | 'unknown' | 'incompatible';
 
+/** Resolve one free type operand at its source offset. Undefined leaves the
+ * declaration's own name intact. Null rejects an unprovable substitution. */
+export type HeritageOperandResolver = (name: string, offset: number) => string | null | undefined;
+
 export interface UnionReceiverContext {
   readonly declaredAtScope: ScopeId;
   readonly position: TypeRef['lookupPosition'];
@@ -2546,7 +2550,12 @@ export interface ScopeResolver {
   /** Canonical comparison spelling, or null when a declaration cannot establish its type identity. */
   readonly normalizeNullableHeritageSignature?: (
     type: string,
-    declaration?: { scope: ScopeId; indexes: ScopeResolutionIndexes },
+    declaration?: {
+      scope: ScopeId;
+      indexes: ScopeResolutionIndexes;
+      /** Only for captured operands in a default that refers to earlier formals. */
+      specializeDefault?: HeritageOperandResolver;
+    },
   ) => string | null;
 
   /**

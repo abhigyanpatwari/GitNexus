@@ -130,7 +130,11 @@ import {
   collectDeferredIndirectCollection,
   emitCallableValueFlow,
 } from '../passes/callable-value-flow.js';
-import type { ScopeResolver, UndecidedSatisfaction } from '../contract/scope-resolver.js';
+import type {
+  HeritageOperandResolver,
+  ScopeResolver,
+  UndecidedSatisfaction,
+} from '../contract/scope-resolver.js';
 import { buildsPdg } from './registry.js';
 import {
   findClassBindingInScope,
@@ -1697,7 +1701,8 @@ export function runScopeResolution(
           defaults = {
             parameters,
             supplied: edge.supplied,
-            normalize: (type: string) => normalizeArgument(type, { scope, indexes }),
+            normalize: (type: string, specializeDefault: HeritageOperandResolver) =>
+              normalizeArgument(type, { scope, indexes, specializeDefault }),
           };
         }
         input.heritageSubstitutions.normalizeBase(

@@ -508,6 +508,78 @@ export function param(p: Resolver, [x]: string[]) { p.lookup(x).run() }`,
   assert.deepEqual(locatedCalls((await fixture.run('cold')).graph), stable);
 });
 
+it('uses the caller strict null checks for optional slots on cache replay', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-optional-index-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const config = (options: Record<string, boolean>) =>
+    JSON.stringify({
+      compilerOptions: { types: [], noEmit: true, ...options },
+    });
+  const fixture = await createFileResultsFixture(
+    root,
+    {
+      'tsconfig.json': config({
+        strict: true,
+        strictNullChecks: false,
+        noUncheckedIndexedAccess: true,
+      }),
+      'service.ts': `class Item { run() {} }
+class Other { run() {} }
+export interface Table { optional?: Item; fixed: Other; [field: string]: Item | undefined }
+export type Pair = [Item?];
+export class Named { instance?: Item; static optional?: Item; static fixed: Other; static [key:string]: Item | undefined }`,
+      'app.ts': `import { Table, Pair, Named } from './service.js';
+class Item { run() {} }
+export function tuple(xs: [Item?]) { xs[0].run() }
+export function alias(xs: Pair) { xs[0].run() }
+export function field(t: Table) { t['optional'].run() }
+export function staticField() { Named['optional'].run() }
+export function guarded(xs: Pair, t: Table) { xs[0]?.run(); t['optional']?.run(); Named['optional']?.run() }
+export function exact(t: Table) { t['fixed'].run(); Named['fixed'].run() }
+export function dynamic(xs: Item[]) { xs[0].run() }
+export function viaPrototype() { Named.prototype['instance'].run() }
+export function numeric(xs: [Item?], i: number) { xs[i].run() }
+export function saved(xs: [Item?]) { const x=xs[0]; x.run() }
+export function guardedLocal(xs: Pair) { const x=xs[0]; x?.run() }`,
+    },
+    bundledParseWorker,
+  );
+  const all = arrayCallSites(compilerReport(fixture.repo, []));
+  assert.equal(all.length, 14);
+  comparePublishedCalls(all, locatedCalls((await fixture.run('cold')).graph), []);
+  const errors = [
+    'app.ts:3:37 TS2532',
+    'app.ts:4:34 TS2532',
+    'app.ts:5:34 TS2532',
+    'app.ts:6:32 TS2532',
+    'app.ts:10:33 TS2532',
+    'app.ts:11:50 TS2532',
+    'app.ts:12:52 TS18048',
+  ];
+  for (const checked of [false, true]) {
+    const options = checked
+      ? { strict: false, strictNullChecks: true, noUncheckedIndexedAccess: true }
+      : {};
+    fs.writeFileSync(path.join(fixture.repo, 'tsconfig.json'), config(options));
+    const strict = arrayCallSites(
+      compilerReport(
+        fixture.repo,
+        checked ? [...errors.slice(0, 4), 'app.ts:9:38 TS2532', ...errors.slice(4)] : errors,
+      ),
+    );
+    assert.equal(strict.length, 14);
+    const safe = strict.filter(({ start }) => {
+      const line = Number(start.split(':')[0]);
+      return line === 7 || line === 8 || line === 13 || (!checked && line === 9);
+    });
+    assert.equal(safe.length, checked ? 6 : 7);
+    const replay = await fixture.run('reuse');
+    assert.equal(replay.reparsedFileCount, 0);
+    assert.equal(replay.parseCacheHitFileCount, 2);
+    comparePublishedCalls(safe, locatedCalls(replay.graph), []);
+  }
+});
+
 it('requires the same receiver and key at an indexed read and its guard', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-index-guard-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
