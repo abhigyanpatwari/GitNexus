@@ -57,6 +57,7 @@ import {
 import { parseCppTypeTerm, type CppTypeTerm } from './template-specialization.js';
 import {
   bindCppClassFriends,
+  bindCppMemberUsings,
   type CppAccessContext,
   type BaseAccess,
   type QualifiedBaseTemplate,
@@ -569,6 +570,19 @@ export function populateCppTypeAliasScopes(
   }
   indexNamespaceDirectives(index);
   byPass.set(scopes, index);
+  bindCppMemberUsings(
+    scopes,
+    (child, { baseName, baseQualifiedName, templateArguments, position }) => {
+      if (!index.names.has(baseName)) return;
+      const from = classScope(child.nodeId, scopes);
+      if (!from) return;
+      const name = baseQualifiedName?.replaceAll('.', '::') ?? baseName;
+      const written =
+        templateArguments === undefined ? undefined : baseArguments(templateArguments);
+      if (written === null) return null;
+      return baseAliasTarget(name, written, from, position ?? from.range, index);
+    },
+  );
   if (cppHasQualifiedFriends()) {
     bindCppClassFriends(
       (host, spelling, member) => classFriendDefinition(host, spelling, index, member),
@@ -1822,22 +1836,30 @@ function classScope(id: DefId, scopes: ScopeResolutionIndexes) {
   return key === undefined ? undefined : scopes.scopeTree.getScope(key);
 }
 
-/** Recover the arguments of a fixed base, or keep the written arguments
- * of a forwarding alias such as template<class T> using Handle = Base<T>. */
-function aliasBaseArguments(def: SymbolDefinition, site: ReferenceSite, from: Scope, use: Use) {
-  const template = use.index.templateAliases.get(def.nodeId);
-  if (!template) return site.typeArguments || def.typeParameters?.length ? null : undefined;
-  const spelling = template.declaredType;
-  if (!spelling) return null;
+function baseArguments(spelling: string) {
   const args: string[] = [];
   const count = aliasArgumentCount(spelling, spelling.indexOf('<'), (arg) => {
     args.push(arg);
     return true;
   });
-  if (count === undefined) return null;
+  return count === undefined ? null : args;
+}
+
+/** Recover the arguments of a fixed base, or keep the written arguments
+ * of a forwarding alias such as template<class T> using Handle = Base<T>. */
+function aliasBaseArguments(
+  def: SymbolDefinition,
+  typeArguments: readonly string[] | undefined,
+  from: Scope,
+  use: Use,
+) {
+  const template = use.index.templateAliases.get(def.nodeId);
+  if (!template) return typeArguments || def.typeParameters?.length ? null : undefined;
+  const args = template.declaredType && baseArguments(template.declaredType);
+  if (!args) return null;
   const params = def.typeParameters;
   if (!params?.length) {
-    if (site.typeArguments) return null;
+    if (typeArguments) return null;
     // Wrapper<int> can name Base<int*>. Keep the written arguments only
     // when they describe the same specialization after substitution.
     const instance = instantiateAlias(template, undefined, from, use);
@@ -1847,28 +1869,27 @@ function aliasBaseArguments(def: SymbolDefinition, site: ReferenceSite, from: Sc
     return sameTemplateArguments(bound.wanted, written) ? args : null;
   }
   if (
-    params.length !== count ||
-    site.typeArguments?.length !== count ||
+    params.length !== args.length ||
+    typeArguments?.length !== args.length ||
     !params.every((param, i) => param.name === args[i])
   )
     return null;
-  return site.typeArguments;
+  return typeArguments;
 }
 
-function resolveCppBaseAlias(
-  site: ReferenceSite,
+function baseAliasTarget(
+  spelling: string,
+  args: readonly string[] | undefined,
+  from: Scope,
+  point: Position,
   index: AliasIndex,
-  scopes: ScopeResolutionIndexes,
 ) {
-  const from = scopes.scopeTree.getScope(site.inScope);
-  if (!from) return;
   const use = {
     file: from.filePath,
-    point: site.atRange,
-    templateName: !!site.typeArguments,
+    point,
+    templateName: !!args,
     index: indexForTranslationUnit(index, from.filePath),
   };
-  const spelling = site.rawQualifiedName ?? site.name;
   const alias = lookupType(spelling, from, use);
   if (!alias || 'tag' in alias || !isAlias(alias)) return;
   const target = chaseAlias(alias, use);
@@ -1878,7 +1899,7 @@ function resolveCppBaseAlias(
     !isAliasVisible(alias, target, use)
   )
     return null;
-  const typeArguments = aliasBaseArguments(alias, site, from, use);
+  const typeArguments = aliasBaseArguments(alias, args, from, use);
   if (typeArguments === null) return null;
   // The inheritance walk can name the primary. Require the same answer
   // from specialization selection before using that edge for a template.
@@ -1886,22 +1907,39 @@ function resolveCppBaseAlias(
     typeArguments &&
     visibleSpecializations(target, use.file, use.point, use.index) !== undefined
   ) {
-    const written = site.typeArguments
-      ? spelling + '<' + site.typeArguments.join(',') + '>'
-      : spelling;
-    const selected = resolveAlias(written, site.inScope, site.atRange, index);
+    const written = args ? spelling + '<' + args.join(',') + '>' : spelling;
+    const selected = resolveAlias(written, from.id, point, index);
     if (selected?.target.nodeId !== target.nodeId) return null;
   }
-  const name = aliasLeafName(target.qualifiedName);
-  const lookupScope = cppClassScopeId(index.scopes, target.nodeId);
+  return { id: target.nodeId, name: aliasLeafName(target.qualifiedName), typeArguments };
+}
+
+function resolveCppBaseAlias(
+  site: ReferenceSite,
+  index: AliasIndex,
+  scopes: ScopeResolutionIndexes,
+) {
+  const from = scopes.scopeTree.getScope(site.inScope);
+  if (!from) return;
+  const base = baseAliasTarget(
+    site.rawQualifiedName ?? site.name,
+    site.typeArguments,
+    from,
+    site.atRange,
+    index,
+  );
+  if (base === undefined) return;
+  if (base === null) return null;
+  const { id, name, typeArguments } = base;
+  const lookupScope = cppClassScopeId(index.scopes, id);
   const child = findEnclosingClassDef(site.inScope, scopes);
   if (!child || !lookupScope) return null;
   const resolved = resolveInheritanceBaseInScope(lookupScope, name, scopes, undefined, child, {
     purpose: 'type',
     position: site.atRange,
   });
-  if (resolved?.nodeId !== target.nodeId) return null;
-  recordCppBaseAlias(child, site, target, typeArguments);
+  if (resolved?.nodeId !== id) return null;
+  recordCppBaseAlias(child, site, base);
   return { ...site, name, lookupScope, rawQualifiedName: undefined, typeArguments };
 }
 

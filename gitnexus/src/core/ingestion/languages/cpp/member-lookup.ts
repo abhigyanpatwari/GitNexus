@@ -81,6 +81,7 @@ interface CapturedBaseEdge extends EnclosingTemplates {
 }
 
 interface CapturedMemberUsing extends EnclosingTemplates {
+  readonly position?: { readonly startLine: number; readonly startCol: number };
   readonly childName: string;
   readonly childQualifiedName?: string;
   readonly baseName: string;
@@ -130,35 +131,35 @@ interface CapturedTypeName extends CppTemplateFacts {
 const capturedByFile = new Map<string, CppMemberLookupSideChannel>();
 // Captures keep the source spelling for access and virtual inheritance.
 // Associate it with the exact parent selected before EXTENDS emission.
-const cppBaseAliases = new Map<string, Map<string, { id: string; templateArguments?: string }>>();
+interface BaseAlias {
+  readonly id: string;
+  readonly typeArguments?: readonly string[];
+}
+const cppBaseAliases = new Map<string, Map<string, BaseAlias>>();
+
+function templateArgumentList(args: readonly string[] | undefined) {
+  return args && '<' + args.join(',') + '>';
+}
 
 function baseAliasKey(name: string, args = '') {
-  const base = normalizeTemplateSpacing(name).replace(/^::/, '').replaceAll('::', '.');
+  const base = normalizeTemplateSpacing(name).replaceAll('::', '.');
   return base + (templateArgumentsOf(args) ?? args);
 }
 
-function cppBaseAlias(child: SymbolDefinition, edge: CapturedBaseEdge | CapturedMemberUsing) {
+function cppBaseAlias(child: SymbolDefinition, edge: CapturedBaseEdge) {
   return cppBaseAliases
     .get(child.nodeId)
     ?.get(baseAliasKey(edge.baseQualifiedName ?? edge.baseName, edge.templateArguments));
 }
 
-export function recordCppBaseAlias(
-  child: SymbolDefinition,
-  site: ReferenceSite,
-  target: SymbolDefinition,
-  args: readonly string[] | undefined,
-) {
-  const written = site.typeArguments && '<' + site.typeArguments.join(',') + '>';
+export function recordCppBaseAlias(child: SymbolDefinition, site: ReferenceSite, alias: BaseAlias) {
+  const written = templateArgumentList(site.typeArguments);
   let aliases = cppBaseAliases.get(child.nodeId);
   if (!aliases) {
     aliases = new Map();
     cppBaseAliases.set(child.nodeId, aliases);
   }
-  aliases.set(baseAliasKey(site.rawQualifiedName ?? site.name, written), {
-    id: target.nodeId,
-    templateArguments: args && '<' + args.join(',') + '>',
-  });
+  aliases.set(baseAliasKey(site.rawQualifiedName ?? site.name, written), alias);
 }
 
 const classFriendPairs = new Set<string>();
@@ -266,6 +267,7 @@ export function cppTypeNameAt(file: string, at: Pick<CapturedTypeName, 'startLin
 let directParentsByDefId = new Map<string, readonly string[]>();
 let virtualEdges = new Set<string>();
 let ancestorsByDefId = new Map<string, ReadonlySet<string>>();
+const pendingMemberUsings: { child: SymbolDefinition; declaration: CapturedMemberUsing }[] = [];
 let memberUsingsByDefId = new Map<string, readonly ResolvedMemberUsing[]>();
 const templateUsingNames = new Set<string>();
 let inheritedLookupCache = new Map<string, CachedInheritedLookup>();
@@ -283,7 +285,7 @@ const conversionParents = new Map<string, ConversionParent[]>();
 // A named using can select a specialization even if no call spells it.
 // Ordinary lookup needs the same binder only where inheritance paths join.
 export function cppNeedsTemplateLookup() {
-  if (templateUsingNames.size) return true;
+  if (pendingMemberUsings.length || templateUsingNames.size) return true;
   let joins = false;
   let templates = false;
   for (const edges of conversionParents.values()) {
@@ -812,6 +814,7 @@ export function clearCppMemberLookupState(): void {
   conversionClassIds.clear();
   conversionParents.clear();
   accessibleBaseCache.clear();
+  pendingMemberUsings.length = 0;
   memberUsingsByDefId = new Map();
   templateUsingNames.clear();
   inheritedLookupCache = new Map();
@@ -1155,6 +1158,11 @@ export function applyCppMemberLookupSideChannel(
     usings.every(
       (item) =>
         hasBaseNames(item) &&
+        (item.position === undefined ||
+          (Number.isSafeInteger(item.position?.startLine) &&
+            item.position.startLine > 0 &&
+            Number.isSafeInteger(item.position.startCol) &&
+            item.position.startCol >= 0)) &&
         (item.templateArguments === undefined || typeof item.templateArguments === 'string') &&
         typeof item.memberName === 'string' &&
         (item.visibility === undefined ||
@@ -1508,10 +1516,13 @@ function introducedLookup(
   model: SemanticModel,
   walk?: MethodLookupWalk,
 ) {
-  const using = walk?.bind ? walk.bind(owner, entry) : entry;
-  if (!using) return;
-  const lookup = inheritedLookupSet(using.baseDefId, using.memberName, model, walk);
-  return { using, lookup };
+  if (walk?.bind) {
+    const selected = walk.bind(owner, entry);
+    if (!selected) return;
+    entry = selected;
+  }
+  const lookup = inheritedLookupSet(entry.baseDefId, entry.memberName, model, walk);
+  return { using: entry, lookup };
 }
 
 function introducedAccess(
@@ -2056,7 +2067,8 @@ function attachHierarchyAccess(
   pendingClassFriends.length = 0;
   const exactHosts = new Map<string, SymbolDefinition[]>();
   const nextVirtualEdges = new Set<string>();
-  const nextUsings = new Map<string, ResolvedMemberUsing[]>();
+  pendingMemberUsings.length = 0;
+  memberUsingsByDefId = new Map();
   templateUsingNames.clear();
 
   function addBase(child: SymbolDefinition, edge: CapturedBaseEdge) {
@@ -2071,7 +2083,7 @@ function attachHierarchyAccess(
     const links = conversionParents.get(child.nodeId) ?? [];
     links.push({
       id: parent?.nodeId,
-      templateArguments: alias ? alias.templateArguments : edge.templateArguments,
+      templateArguments: alias ? templateArgumentList(alias.typeArguments) : edge.templateArguments,
       enclosingArguments: edge.enclosingArguments,
       isVirtual: edge.isVirtual === true,
       isPublic: edge.isPublic === true,
@@ -2080,15 +2092,6 @@ function attachHierarchyAccess(
     conversionParents.set(child.nodeId, links);
     if (parent && edge.isVirtual === true)
       nextVirtualEdges.add(`${child.nodeId}\0${parent.nodeId}`);
-  }
-
-  function addUsing(child: SymbolDefinition, using: CapturedMemberUsing) {
-    const entry = resolveMemberUsing(child, using, defById);
-    if (!entry) return;
-    if (entry.templateArguments) templateUsingNames.add(entry.memberName);
-    const bucket = nextUsings.get(child.nodeId);
-    if (bucket === undefined) nextUsings.set(child.nodeId, [entry]);
-    else bucket.push(entry);
   }
 
   // Resolve same-file declarations from the hierarchy's existing index.
@@ -2133,13 +2136,37 @@ function attachHierarchyAccess(
     for (const edge of captured.baseEdges) {
       for (const child of children(edge)) addBase(child, edge);
     }
-    for (const using of captured.memberUsings) {
-      for (const child of children(using)) addUsing(child, using);
+    for (const declaration of captured.memberUsings) {
+      for (const child of children(declaration)) pendingMemberUsings.push({ child, declaration });
     }
     if (captured.classFriends) attachClassFriends(filePath, captured.classFriends);
   }
   indexClassFriends(exactHosts, defById.values());
   virtualEdges = nextVirtualEdges;
+}
+
+/** In D : A { using B::read; }, B is looked up in D, independently of
+ * how the base was spelled. Type scopes become available after the MRO. */
+export function bindCppMemberUsings(
+  scopes: ScopeResolutionIndexes,
+  resolve: (
+    child: SymbolDefinition,
+    declaration: CapturedMemberUsing,
+  ) => BaseAlias | null | undefined,
+) {
+  if (!pendingMemberUsings.length) return;
+  const nextUsings = new Map<string, ResolvedMemberUsing[]>();
+  for (const { child, declaration } of pendingMemberUsings) {
+    const alias = resolve(child, declaration);
+    if (alias === null) continue;
+    const entry = resolveMemberUsing(child, declaration, scopes.defs.byId, alias);
+    if (!entry) continue;
+    if (entry.templateArguments) templateUsingNames.add(entry.memberName);
+    const bucket = nextUsings.get(child.nodeId);
+    if (bucket === undefined) nextUsings.set(child.nodeId, [entry]);
+    else bucket.push(entry);
+  }
+  pendingMemberUsings.length = 0;
   memberUsingsByDefId = nextUsings;
 }
 
@@ -2147,16 +2174,23 @@ function attachHierarchyAccess(
  * named through any unambiguous base of this class. */
 function resolveMemberUsing(
   child: SymbolDefinition,
-  using: CapturedMemberUsing,
+  {
+    baseName,
+    baseQualifiedName,
+    memberName,
+    templateArguments,
+    enclosingArguments,
+    visibility,
+  }: CapturedMemberUsing,
   defById: ReadonlyMap<string, SymbolDefinition>,
+  alias?: BaseAlias,
 ) {
-  const constructor = using.memberName === using.baseName;
+  const constructor = memberName === baseName;
   const candidates = constructor ? directParentsByDefId : ancestorsByDefId;
-  const alias = cppBaseAlias(child, using);
   const base = findCapturedParent(
     candidates.get(child.nodeId) ?? [],
-    using.baseName,
-    using.baseQualifiedName,
+    baseName,
+    baseQualifiedName,
     defById,
     alias?.id,
   );
@@ -2166,10 +2200,10 @@ function resolveMemberUsing(
   }
   return {
     baseDefId: base.nodeId,
-    templateArguments: alias ? alias.templateArguments : using.templateArguments,
-    enclosingArguments: using.enclosingArguments,
-    memberName: using.memberName,
-    visibility: using.visibility,
+    templateArguments: alias ? templateArgumentList(alias.typeArguments) : templateArguments,
+    enclosingArguments,
+    memberName,
+    visibility,
   };
 }
 
@@ -2240,12 +2274,15 @@ function baseNames(
   childQualifiedName: string,
   baseName: string,
   baseQualifiedName: string,
+  absolute: boolean,
 ) {
+  // A class can inherit from both ::Pick and Pick with different access.
+  const path = absolute ? '::' + baseQualifiedName : baseQualifiedName;
   return {
     childName,
     ...(childQualifiedName !== childName ? { childQualifiedName } : {}),
     baseName,
-    ...(baseQualifiedName !== baseName ? { baseQualifiedName } : {}),
+    ...(path !== baseName ? { baseQualifiedName: path } : {}),
   };
 }
 
@@ -2280,7 +2317,13 @@ function captureBaseEdges(
         const baseName = baseQualifiedName.split('.').at(-1) ?? '';
         if (!baseName) break;
         output.push({
-          ...baseNames(childName, childQualifiedName, baseName, baseQualifiedName),
+          ...baseNames(
+            childName,
+            childQualifiedName,
+            baseName,
+            baseQualifiedName,
+            child.text.startsWith('::'),
+          ),
           ...baseArguments(parts),
           isVirtual,
           isPublic: access === 'public',
@@ -2308,7 +2351,14 @@ function parseMemberUsing(
   if (baseName === '' || memberName === '') return undefined;
   const visibility = extractCppVisibility(node);
   return {
-    ...baseNames(childName, childQualifiedName, baseName, baseQualifiedName),
+    position: { startLine: node.startPosition.row + 1, startCol: node.startPosition.column },
+    ...baseNames(
+      childName,
+      childQualifiedName,
+      baseName,
+      baseQualifiedName,
+      qualified.text.startsWith('::'),
+    ),
     ...baseArguments(parts.slice(0, -1)),
     memberName,
     ...(visibility === 'private' || visibility === 'protected' ? { visibility } : {}),
@@ -2459,6 +2509,7 @@ function matchesCapturedBase(
 ) {
   if (baseQualifiedName === undefined) return simpleName(definition) === baseName;
   const name = definitionQualifiedName(definition);
+  if (baseQualifiedName.startsWith('::')) return name === baseQualifiedName.slice(2);
   return name === baseQualifiedName || name.endsWith(`.${baseQualifiedName}`);
 }
 

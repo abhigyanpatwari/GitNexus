@@ -81,27 +81,48 @@ namespace api = impl;
 using api::Base;
 template<class T> using Handle = Base<T>;
 using Alternative = decoy::Base<int>;
+using Equivalent = impl::Base<int>;
+using Different = impl::Base<long>;
 typedef Handle<int> Concrete;`,
     'main.cpp': `#include "lib.h"
 template<class T> struct Derived : Handle<T> {};
 struct Single : Concrete {};
 struct Private : private Concrete {};
 struct Exposed : private Concrete { using Concrete::read; };
+struct Reexposed : private Concrete { using Equivalent::read; };
+struct Spelled : private impl::Base<int> { using Here = Equivalent; using Here::read; };
+struct WrongArgs : private Concrete { using Different::read; };
+struct WrongOwner : private Concrete { using Alternative::read; };
 struct Other : Alternative {};
 struct Multiple : Single, Other {};
+namespace client {
+using Local = Concrete;
+struct Qualified : private client::Local { using Local::read; };
+struct Mid : protected Local {};
+struct Indirect : private Mid { using Local::read; };
+void qualified(Qualified& d) { d.read(); }
+void indirect(Indirect& d) { d.read(); }
+}
 void inherited(Derived<int>& d) { d.read(); }
 void single(Single& d) { d.read(); }
 void exposed(Exposed& d) { d.read(); }
+void reexposed(Reexposed& d) { d.read(); }
+void spelled(Spelled& d) { d.read(); }
+void wrongArgs(WrongArgs& d) { d.read(); }
+void wrongOwner(WrongOwner& d) { d.read(); }
 void inaccessible(Private& d) { d.read(); }
 void ambiguous(Multiple& d) { d.read(); }`,
   });
 
-  it.each(['inherited', 'single', 'exposed'])('%s selects the imported base', (caller) => {
-    const calls = getRelationships(result(), 'CALLS').filter(({ source }) => source === caller);
-    expect(calls.map(({ rel }) => rel.targetId)).toEqual([
-      expect.stringContaining('Method:lib.h:impl.Base.read#'),
-    ]);
-  });
+  it.each(['inherited', 'single', 'exposed', 'reexposed', 'spelled', 'qualified', 'indirect'])(
+    '%s selects the imported base',
+    (caller) => {
+      const calls = getRelationships(result(), 'CALLS').filter(({ source }) => source === caller);
+      expect(calls.map(({ rel }) => rel.targetId)).toEqual([
+        expect.stringContaining('Method:lib.h:impl.Base.read#'),
+      ]);
+    },
+  );
   it('retains both distinct bases before rejecting an ambiguous call', () => {
     const parents = getRelationships(result(), 'EXTENDS')
       .filter(({ source }) => source === 'Single' || source === 'Other')
@@ -112,10 +133,43 @@ void ambiguous(Multiple& d) { d.read(); }`,
       ['Single', 'Struct:lib.h:impl.Base'],
     ]);
   });
-  it.each(['inaccessible', 'ambiguous'])('%s leaves the inherited member unresolved', (caller) => {
-    expect(getRelationships(result(), 'CALLS').filter(({ source }) => source === caller)).toEqual(
-      [],
-    );
+  it.each(['inaccessible', 'ambiguous', 'wrongArgs', 'wrongOwner'])(
+    '%s leaves the inherited member unresolved',
+    (caller) => {
+      expect(getRelationships(result(), 'CALLS').filter(({ source }) => source === caller)).toEqual(
+        [],
+      );
+    },
+  );
+});
+
+describe('C++ global and local base aliases', () => {
+  const result = useFixture('cpp-qualified-base-aliases', {
+    'main.cpp': `struct Outer { void read(); void outer(); };
+struct Inner { void read(); void inner(); };
+using Pick = Outer;
+namespace client {
+using Pick = Inner;
+struct Global : private ::Pick, private Pick { using ::Pick::read; };
+struct Local : private ::Pick, private Pick { using Pick::read; };
+struct Mixed : public ::Pick, private Pick {};
+void global(Global& d) { d.read(); }
+void local(Local& d) { d.read(); }
+void visible(Mixed& d) { d.outer(); }
+void hidden(Mixed& d) { d.inner(); }
+}`,
+  });
+
+  it('preserves the qualifier on both the base and the using-declaration', () => {
+    const calls = getRelationships(result(), 'CALLS').map(({ source, rel }) => [
+      source,
+      rel.targetId.split('#')[0],
+    ]);
+    expect(calls.sort()).toEqual([
+      ['global', 'Method:main.cpp:Outer.read'],
+      ['local', 'Method:main.cpp:Inner.read'],
+      ['visible', 'Method:main.cpp:Outer.outer'],
+    ]);
   });
 });
 
