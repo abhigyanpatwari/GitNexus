@@ -5,11 +5,8 @@ import {
 } from './index-operators.js';
 import { kotlinIndexValues, simpleValue } from './index-values.js';
 import { captureLambdaType, setKotlinLambdaFacts, type KotlinLambdaFacts } from './lambda-types.js';
-import {
-  collectKotlinClassifier,
-  setKotlinClassifierEntries,
-  type KotlinClassifierEntry,
-} from './classifier-factories.js';
+import { collectKotlinClassifier } from './classifier-factories.js';
+import { setKotlinClassifierEntries, type KotlinClassifierEntry } from './classes.js';
 import { makeScopeId, type Capture, type CaptureMatch, type ScopeId } from 'gitnexus-shared';
 import {
   materializeClassAnnotationFacts,
@@ -566,13 +563,15 @@ export function emitKotlinScopeCaptures(
         if (name && fnNode.parent?.type === 'class_body' && extensionReceiverNode(fnNode))
           memberExtensions[declarationPosition(grouped['@declaration.name'].range)] =
             declarationVisibility(fnNode);
-        if (fnNode.parent?.type === 'source_file' && name) {
-          const visibility = packageFunctionVisibility(fnNode);
+        const isPrivateMember =
+          fnNode.parent?.type === 'class_body' && declarationVisibility(fnNode) === 'private';
+        if (isPrivateMember || (fnNode.parent?.type === 'source_file' && name)) {
+          const visibility = isPrivateMember ? undefined : packageFunctionVisibility(fnNode);
           if (visibility) {
             const range = grouped['@declaration.name'].range;
             packageFunctions[declarationPosition(range)] = visibility;
           } else {
-            // Keep file-private overloads available locally and out of imports.
+            // Keep private overloads available locally, out of imports and subclasses.
             grouped['@declaration.is-exported'] = syntheticCapture(
               '@declaration.is-exported',
               fnNode,

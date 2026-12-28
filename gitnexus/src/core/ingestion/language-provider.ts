@@ -45,6 +45,7 @@ import type { GraphNode, NodeLabel, ParameterTypeClass, RelationshipType } from 
 import type { KnowledgeGraph } from '../graph/types.js';
 import type { MutableSemanticModel } from './model/semantic-model.js';
 import type { ExtractedRoute } from './route-extractors/laravel.js';
+import type { RequestLocations } from './route-extractors/request-site.js';
 import type { SharedSpringType } from './route-extractors/spring-shared.js';
 import type {
   ModuleConstants,
@@ -52,6 +53,7 @@ import type {
   RepoConstants,
 } from './route-extractors/constant-resolver.js';
 import type Parser from 'tree-sitter';
+import type { Endpoint as SocketIoEndpoint } from './socketio-endpoint.js';
 import type {
   FetchWrapperCall,
   FetchWrapperFacts,
@@ -339,16 +341,21 @@ export interface TypeImportAttribution {
 /** Source declarations can identify individual members of a normally ignored directory. */
 export interface DeclaredSourceDirectory {
   readonly directoryName: string;
-  ownerFile(directory: string): string | undefined;
-  /** Each group lists the alternative file spellings of a single declaration. */
-  fileCandidates(
-    source: string,
-    context: {
-      readonly directory: string;
-      readonly readSource: (relativePath: string) => string | undefined;
-      readonly exists: (relativePath: string) => boolean;
-    },
-  ): readonly (readonly string[])[];
+  /** Map the directory or one of its possible owner files to the directory. */
+  directoryFor(relativePath: string, watching?: boolean): string | undefined;
+  /** Each group lists the alternative file spellings of a single declaration,
+   * relative to the ignored directory. Only read owners selected by the source. */
+  fileCandidates(context: {
+    readonly directory: string;
+    readonly readSource: (relativePath: string) => string | undefined;
+    /** Immediate names in a visible directory. Directory names end with a slash.
+     * Changes under this directory invalidate the declaration snapshot. */
+    readonly readDirectory?: (relativePath: string) => Iterable<string>;
+    /** A preliminary probe does not establish a declared owner for the watcher. */
+    readonly exists: (relativePath: string, mode?: 'probe') => boolean;
+    /** Creation or removal changes resolution even if the source is ignored. */
+    readonly watchPresence?: (relativePath: string) => void;
+  }): readonly (readonly string[])[];
 }
 
 /** Select independent first-pass captures when a provider cannot rescan a file. */
@@ -358,6 +365,13 @@ export interface RouteRetention {
 }
 
 interface LanguageProviderConfig {
+  /** Source-level endpoints used by opt-in Socket.IO group contract extraction. */
+  readonly socketIoEndpoints?: (
+    tree: Parser.Tree,
+    source: string,
+    filePath: string,
+    origin?: string,
+  ) => SocketIoEndpoint[];
   readonly callCompatibility?: CallCompatibilityProvider;
   // ── Identity ──────────────────────────────────────────────────────
   readonly id: SupportedLanguages;
@@ -419,6 +433,12 @@ interface LanguageProviderConfig {
   /** Tree-sitter query strings for definitions, imports, calls, heritage.
    *  Required for tree-sitter languages; empty string for standalone processors. */
   readonly treeSitterQueries: string;
+  /** Optional fixed subset for cold workers. Only opt in when the parsed root
+   * proves the omitted patterns cannot match. The full query always wins once cached. */
+  readonly compactTreeSitterQuery?: {
+    readonly source: string;
+    readonly appliesTo: (root: Parser.SyntaxNode) => boolean;
+  };
   /** Extract the terminal name from a nested `@name.declarator` in a definition query. */
   readonly declaratorName?: (declarator: SyntaxNode) => SyntaxNode | null;
 
@@ -579,6 +599,15 @@ interface LanguageProviderConfig {
    *  resolved by `ScopeResolver.populateWorkspaceOwners` after all files load.
    *  Default: undefined (owners are derived from lexical containers). */
   readonly resolveDetachedOwnerName?: (node: SyntaxNode) => string | undefined;
+
+  /** Key a type declaration in the per-tree owner index. When looking up
+   * a detached definition, the completed index is available to resolve
+   * each enclosing type. These keys never become graph IDs. */
+  readonly classOwnerKey?: (
+    node: SyntaxNode,
+    qualifiedName: string,
+    owners?: ReadonlyMap<string, SyntaxNode>,
+  ) => string;
 
   /**
    * The type a whole FILE declares, when the language makes the file itself
@@ -886,11 +915,13 @@ interface LanguageProviderConfig {
   ) => ExtractedDecoratorRoute[];
 
   /** JSON-safe provider-owned facts captured from the existing AST and lexical
-   * identities. Shared parsing transports these without interpreting them. */
+   * identities. Use the worker's client request locations when reporting
+   * registrations from embedded sources. */
   readonly extractRouteFacts?: (
     tree: Parser.Tree,
     parsedFile: ParsedFile,
     lineOffset: number,
+    locations?: RequestLocations,
   ) => unknown;
 
   /** Resolve project-wide provider facts before route winner selection. The

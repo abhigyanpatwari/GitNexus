@@ -2,12 +2,15 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { SyntaxKind } from 'typescript/unstable/ast';
-import { createVirtualFileSystem } from 'typescript/unstable/fs';
-import { API } from 'typescript/unstable/sync';
+import { SyntaxKind } from 'typescript/ast';
+import { createFileSystemWithLib } from 'typescript/fs';
+import { API } from 'typescript/sync';
 import { checkProjects, readProjects } from '../native/projects.mjs';
 import { compilerReport } from '../native/report.mjs';
 import {
+  callableClassField,
+  computedLiteralName,
+  declarationKey,
   diagnosticKey,
   position,
   programDiagnostics,
@@ -37,7 +40,7 @@ function collect(project, { root, files, names }) {
     const key = callee.argumentExpression ?? callee.name ?? callee;
     const name =
       callee.kind === SyntaxKind.ElementAccessExpression
-        ? '[' + key.getText() + ']'
+        ? (computedLiteralName(callee, checker) ?? '[' + key.getText() + ']')
         : key.getText();
     if (!names.has(name)) return;
     const { file, start, end } = sourceRange(root, node);
@@ -57,11 +60,13 @@ function collect(project, { root, files, names }) {
   }
 
   function visit(node, from) {
+    const field = callableClassField(node);
     if (
+      field ||
       node.kind === SyntaxKind.FunctionDeclaration ||
       node.kind === SyntaxKind.MethodDeclaration
     ) {
-      const name = node.name.getText();
+      const name = declarationKey((field ?? node).name, checker);
       from = address(node);
       if (names.has(name)) definitions.set(from, { name, at: from });
     }
@@ -100,9 +105,13 @@ export function javascriptReport(fixture) {
     const source = path.join(root, file);
     inputs[source] = readFileSync(source, 'utf8');
   }
-  const api = new API({ cwd: root, fs: createVirtualFileSystem(inputs) });
+  const api = new API({ cwd: root });
   try {
-    const project = api.updateSnapshot({ openProjects: [config] }).getProject(config);
+    const snapshot = api.createSnapshot({
+      openProjects: [config],
+      fileSystem: createFileSystemWithLib(Object.entries(inputs)),
+    });
+    const project = snapshot.getConfiguredProject(config);
     assert.ok(project, 'Failed to open ' + config);
     return collect(project, fixture);
   } finally {

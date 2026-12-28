@@ -108,7 +108,7 @@ function runJson<T>(args: string[]): T {
 /** Run a text-output tool command, asserting it exited 0. */
 function runText(args: string[]): string {
   const r = runCliRaw(args, MINI_REPO);
-  expect(r.status, `exit nonzero — stderr: ${r.stderr}`).toBe(0);
+  expect(r.status, `exit nonzero — stderr: ${r.stderr}\nstdout: ${r.stdout}`).toBe(0);
   return r.stdout;
 }
 
@@ -147,6 +147,10 @@ func Health(c *gin.Context) {
 
   // Initialize as git repo
   spawnSync('git', ['init'], { cwd: MINI_REPO, stdio: 'pipe' });
+  // The fixture is checked out with eol=lf. Keep Git's filtered pre-image
+  // identical to the bytes indexed in this new repository on Windows.
+  const config = spawnSync('git', ['config', 'core.autocrlf', 'false'], { cwd: MINI_REPO });
+  expect(config.status, config.stderr?.toString()).toBe(0);
   spawnSync('git', ['add', '-A'], { cwd: MINI_REPO, stdio: 'pipe' });
   spawnSync('git', ['commit', '-m', 'initial commit'], {
     cwd: MINI_REPO,

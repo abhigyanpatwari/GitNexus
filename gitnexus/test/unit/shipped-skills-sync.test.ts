@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -645,6 +646,31 @@ describe('standalone Cursor review skill stays in sync', () => {
   });
 });
 
+it('ships the review helper and guides in a clean checkout', () => {
+  // Mirrors can agree when they all omit the same file. Local untracked files
+  // can also hide a missing dependency until a contributor clones the repo.
+  const required = [
+    '.claude/skills/pr-tri-review/scripts/review.mjs',
+    '.claude/skills/pr-tri-review/scripts/review.test.mjs',
+    '.claude/skills/pr-tri-review/references/engines.md',
+    ...['.claude', 'gitnexus', 'gitnexus-claude-plugin', 'gitnexus-cursor-integration'].map(
+      (root) => `${root}/skills/gitnexus-review/references/specialists.md`,
+    ),
+  ];
+  if (fs.existsSync(path.join(REPO_ROOT, '.git'))) {
+    // Check for nonblank content in the index itself, including after `git add -N`.
+    const tracked = execFileSync(
+      'git',
+      ['grep', '--cached', '--no-color', '-Elz', '-e', '[^[:space:]]', '--', ...required],
+      { cwd: REPO_ROOT, encoding: 'utf8' },
+    );
+    expect(tracked.split('\0')).toEqual(expect.arrayContaining(required));
+  }
+  for (const file of required) {
+    expect(fs.readFileSync(path.join(REPO_ROOT, file), 'utf8').trim(), file).not.toBe('');
+  }
+});
+
 describe('gitnexus-review target contract', () => {
   const skill = fs.readFileSync(
     path.join(REPO_ROOT, '.claude', 'skills', 'gitnexus-review', 'SKILL.md'),
@@ -717,6 +743,7 @@ describe('skill-sync workflow contract', () => {
   const guardedPaths = [
     '.claude/skills/gitnexus-*/**',
     '.claude/skills/gitnexus/**',
+    '.claude/skills/pr-tri-review/**',
     'gitnexus/skills/**',
     'gitnexus-claude-plugin/skills/**',
     'gitnexus-cursor-integration/skills/**',
@@ -731,7 +758,8 @@ describe('skill-sync workflow contract', () => {
     expect(workflow.split(`- '${guardedPath}'`).length - 1).toBe(2);
   });
 
-  it('runs parity, steering, engineering, and provenance contracts in one blocking job', () => {
+  it('runs the skill contracts and offline review helper tests in one blocking job', () => {
+    expect(workflow).toContain('node --test .claude/skills/pr-tri-review/scripts/review.test.mjs');
     expect(workflow).toContain('npx vitest run');
     expect(workflow).toContain('test/unit/shipped-skills-sync.test.ts');
     expect(workflow).toContain('test/unit/skills-steering.test.ts');

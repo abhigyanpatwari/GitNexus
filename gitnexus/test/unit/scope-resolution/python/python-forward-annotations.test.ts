@@ -145,7 +145,7 @@ describe('Python forward-annotation deferral', () => {
         'def outer(Config, c):\n    while True:\n        if c:\n            Config = Other\n            return inner\n        else:\n            def inner(x: "Config"): return x\n',
       expected: true,
     },
-  ])('$label: deferred=$expected', ({ source, expected }) => {
+  ])('$label: deferred=$expected (case %#)', ({ source, expected }) => {
     expect(deferred(source, 'x')).toBe(expected);
   });
 

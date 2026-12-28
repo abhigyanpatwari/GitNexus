@@ -356,7 +356,8 @@ export class ThriftExtractor implements ContractExtractor {
     if (
       detection.role !== 'consumer' ||
       !detection.methodName ||
-      !detection.usesGeneratedServiceMember
+      !detection.usesGeneratedServiceMember ||
+      detection.confidenceWithoutIdl <= 0
     ) {
       return null;
     }

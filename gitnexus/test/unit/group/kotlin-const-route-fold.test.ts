@@ -461,6 +461,39 @@ class OrderController {
     ]);
   });
 
+  it.each(['ApiPaths.BASE', '"${ApiPaths.BASE}"'])(
+    'keeps the controller prefix %s unreadable even with a mapped interface',
+    (prefix) => {
+      const scan = plugin.projectScan;
+      if (!scan) throw new Error('Expected the Kotlin project scan');
+      const collect = (filePath: string, source: string) =>
+        scan.collect({ filePath, tree: parseSource(new Parser(), source) });
+      const api = collect(
+        'src/OrderApi.kt',
+        `
+@RequestMapping("/v1")
+interface OrderApi {
+    @GetMapping("/orders")
+    fun list()
+}
+`,
+      );
+      const controller = collect(
+        'src/OrderController.kt',
+        `
+@RestController
+@RequestMapping(${prefix})
+class OrderController : OrderApi {
+    override fun list() {}
+}
+`,
+      );
+      expect(controller).toMatchObject([{ classPrefixes: [], prefixUnreadable: true }]);
+      expect(controller).not.toHaveProperty('0.emptyFoldPrefix', 'resolved');
+      expect(scan.resolve([api, controller])).toEqual([]);
+    },
+  );
+
   it('keeps an inherited route under an EMPTY interface path array', () => {
     const files = {
       'src/OrderApi.kt': `package com.example.app
@@ -499,8 +532,8 @@ class OrderController : OrderApi {
     ['', '@RequestMapping("/api")', '/api', '/api/'],
     ['@RequestMapping("/api")', '', '/api', '/api/'],
     ['@RequestMapping("/api")', '@RequestMapping("/api")', '/api', '/api/'],
-    ['@RequestMapping("/orders")', '@RequestMapping("/api")', '/api/orders', '/api/orders/'],
-    ['@RequestMapping("/orders/")', '@RequestMapping("/api")', '/api/orders/', '/api/orders/'],
+    ['@RequestMapping("/orders")', '@RequestMapping("/api")', '/api', '/api/'],
+    ['@RequestMapping("/orders/")', '@RequestMapping("/api")', '/api', '/api/'],
     ['', '', '/', '/'],
   ])(
     'preserves inherited empty mappings for interface %s and controller %s',

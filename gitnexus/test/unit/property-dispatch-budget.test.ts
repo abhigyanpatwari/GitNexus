@@ -27,11 +27,8 @@ it.each([
   ['invalid', 5, null, true],
   ['5', '5', 5, true],
   [undefined, {}, null, true],
-] as const)(
-  'checks the recorded budget against the effective setting (%s, %s)',
-  (env, recorded, stamp, mismatch) => {
-    vi.stubEnv('GITNEXUS_MAX_PROPERTY_DISPATCH_EDGES_PER_KEY', env);
-    expect(propertyDispatchBudget()).toBe(stamp);
-    expect(propertyDispatchBudgetMismatch(recorded)).toBe(mismatch);
-  },
-);
+] as const)('checks budget %s against saved %s (%#)', (env, recorded, stamp, mismatch) => {
+  vi.stubEnv('GITNEXUS_MAX_PROPERTY_DISPATCH_EDGES_PER_KEY', env);
+  expect(propertyDispatchBudget()).toBe(stamp);
+  expect(propertyDispatchBudgetMismatch(recorded)).toBe(mismatch);
+});

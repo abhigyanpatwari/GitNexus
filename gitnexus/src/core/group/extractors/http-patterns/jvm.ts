@@ -1,4 +1,6 @@
 import Java from 'tree-sitter-java';
+import { possibleJavaTypeNames } from '../../../ingestion/languages/java/spring-routes.js';
+import { parseJavaRouteOperands } from '../../../ingestion/route-extractors/java-const-resolver.js';
 import {
   annotationHasRouteMember,
   annotationName,
@@ -31,6 +33,7 @@ import {
 /** Pair the HTTP scanner's grammar with the provider that reads its declaration nodes. */
 export const springRouteSyntax = {
   language: Java,
+  parseRouteOperands: parseJavaRouteOperands,
   annotationHasRouteMember,
   annotationName,
   controllerAnnotations: CONTROLLER_ANNOTATIONS,
@@ -58,6 +61,8 @@ export const springAnnotationBinders = {
 /** The project declarations and package identity used by both route readers. */
 export const springProjectSources = {
   java: {
+    isSource: (file: string) => file.endsWith('.java'),
+    possibleTypeNames: possibleJavaTypeNames,
     facts: javaAnnotationFacts,
     packageOf: javaAnnotationPackage,
     mayDefine: mayDefineJavaAnnotationMember,

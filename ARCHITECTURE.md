@@ -13,6 +13,15 @@ Monorepo: **CLI/MCP** (`gitnexus/`) + **browser UI** (`gitnexus-web/`).
 | `eval/`                                                               | Evaluation harnesses for benchmarking tool usage.                                                           |
 | `.github/`                                                            | CI workflows + composite actions (`setup-gitnexus/`, `setup-gitnexus-web/`).                                |
 
+### Import layers
+
+Inside `gitnexus/src`, the CLI, MCP server and HTTP server depend on the core engine. The [import boundary tests](gitnexus/test/unit/import-layer-boundaries.test.ts) enforce two rules.
+
+- **Layer dependencies.** No path from `core/` may enter `cli/`, `mcp/` or `server/`, even through another directory or a type-only or deferred import. Paths that share the same edge into an interface count as one violation.
+- **Initialization cycles.** Only static loads count. A deferred load or an import erased by TypeScript cannot close a cycle.
+
+The [baseline](gitnexus/tools/import-graph/import-boundary-baseline.ts) records each existing violation and each load the scanner cannot resolve. It identifies computed loads by their call expression and, for table entries, their computed key. When you fix a violation or remove a load, delete its entry. The test reports both additions and stale entries.
+
 ## End-to-end flow: index → graph → tools
 
 1. **Ingestion** — `analyze.ts` → `runFullAnalysis` (`run-analyze.ts`) → `runPipelineFromRepo` (`pipeline.ts`). The default DAG of 19 phases builds a `KnowledgeGraph` in memory, then loads into LadybugDB under `.gitnexus/`. Repo registered in `~/.gitnexus/registry.json` for MCP discovery.
@@ -188,9 +197,9 @@ converging on the routes phase's `(method, url)` registry:
 | Filesystem convention | path → URL, no parsing | Next.js `app/`, Expo, PHP |
 | Single-file framework route | `isRouteFile` + worker extraction | Laravel `routes/*.php` |
 | Cross-file framework route | `discoverRootRouteFiles` + `extractRoutes` | Django `urlpatterns` |
-| AST-level route in a normal file | `extractDecoratorRoutes` | Spring, FastAPI, NestJS (`@Controller` + `@Get`/`@Post`/…, including the handlers a controller inherits from a base class declared in the same file; URLs are controller-relative at this step — a global prefix is joined across files, and URI versioning and `RouterModule` paths are not applied), **JS/TS dispatch guards and static data route tables** |
+| AST-level route in a normal file | `extractDecoratorRoutes` | Spring, FastAPI, NestJS (`@Controller` + `@Get`/`@Post`/…, including the handlers a controller inherits from a base class declared in the same file; URLs are controller-relative at this step — a global prefix and the URI version segment are joined across files, and `RouterModule` paths are not applied), **JS/TS dispatch guards and static data route tables** |
 | Cross-file AST route facts | `extractRouteFacts` + `resolveRouteFacts` | Express apps/routers and their mount paths; directly proven Hono registrations; the handlers a NestJS controller inherits from a base class imported from another file |
-| Cross-file mount of routes a file already emitted | `extractRouteFacts` + `resolveRouteMounts` | The global prefix of a NestJS application, joined to the controllers its root module reaches |
+| Cross-file mount of routes a file already emitted | `extractRouteFacts` + `resolveRouteMounts` | NestJS global prefix and URI versioning for controllers reachable from the root module |
 
 The AST-level route hook is the one whose name undersells it. A route is DECLARED by a
 decorator, but it can also be **inferred** from a raw `node:http` server's own
@@ -221,17 +230,52 @@ both receivers are proven Express instances, mounting a router joins the literal
 prefix to its registered paths before handler selection. Nested and repeated
 mounts, literal path arrays, and middleware arrays share this composition.
 
-A NestJS `app.setGlobalPrefix()` joins its literal prefix to the controllers
-reachable from the application's root `@Module()`. A direct prefix statement
-must follow the application binding and precede any startup or alternate exit.
-Method exclusions use the lexically bound `RequestMethod` import. URI versioning,
-`RouterModule` paths and prefixes with repeated slashes retain the controller-relative
-URL. A private array literal used only in spreads can enumerate module members.
+For a Spring handler declared on an interface, a controller's own class-level
+`@RequestMapping` takes precedence, including an explicit root mapping. The
+interface supplies the prefix only when the controller has no mapping.
+
+For NestJS, each literal controller path combines with each method path.
+`app.setGlobalPrefix()` and `app.enableVersioning()` apply to the controllers
+reachable from the application's root `@Module()`. Each call must follow
+the application binding and precede any startup or alternate exit. A private
+array literal used only in spreads can enumerate module members.
+
+URI versioning inserts `/v<version>` before the controller path, after any
+global prefix. Without a global prefix, the version is the first segment.
+The `prefix` option replaces the `v`. The handler's `@Version()` takes
+precedence over the controller's `version`, followed by the application's
+`defaultVersion`. An empty version list drops the route. `VERSION_NEUTRAL` adds
+no segment. Other versioning types leave URLs unchanged. Global prefix exclusions
+keep the version and use the lexically bound `RequestMethod` import. Unreadable
+versions, doubled slashes in a version segment or prefix, and `RouterModule`
+paths retain the controller-relative URL.
 If another application's membership is incomplete, a known mounted controller
 also keeps its relative URL. A request template with an omitted leading base can
-match a mounted route through its original path. A literal base supplies its
-actual path. Newly mounted consumer edges require a matching HTTP method from
-the request or its bound wrapper. Ordinary routes match requests by URL.
+match a mounted route through its original path. A served path hides that
+alias only for methods it accepts. A literal base supplies the full URL, so
+mounted routes and prefix exclusions compete on the same path. Newly mounted
+consumer edges require a matching method from the request or its bound wrapper.
+A bootstrap change can swap handlers without moving a URL. Incremental indexing
+compares the handler ID as well as the URL, verb and owning file.
+
+The `FETCHES` matcher filters by known method before ranking paths. A plain
+`fetch()` defaults to GET. Dynamic options can leave the method unknown, in
+which case ordinary routes match by URL. Spring and Express GET handlers can
+serve HEAD. An explicit HEAD takes priority unless a separate Express GET
+was registered earlier on the same router in the same sequence of statements.
+The matcher cannot infer order across conditional branches. An Express
+`route()` builder occupies one position and prefers its own HEAD handler.
+The resolver excludes proven server registrations from client calls even
+when it withholds the path or a dynamic mount hides it. In Vue components,
+both kinds of calls use the original source rows and columns, even when
+`<script setup>` appears first or two script blocks share a line.
+
+A literal can fill a `:name` or `{name}` segment when the request spells every
+static segment of the route. Each optional Express 4 parameter can be omitted
+independently, including between required segments. An exact path wins over
+an otherwise equal match with omissions. For HEAD, OPTIONS and requests whose
+paths differ from the matched pattern, `FETCHES` records the request site,
+verb and caller so HTTP contracts can identify the client.
 
 Express receiver facts reuse the existing AST and `ParsedFile` lexical identities.
 They follow explicit ESM/CommonJS imports and exports through the configured

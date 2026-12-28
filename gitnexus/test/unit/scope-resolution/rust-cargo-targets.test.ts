@@ -1,15 +1,19 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, assert, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
+import { glob } from 'glob';
 import {
   cargoTargetRoots,
   loadRustCargoTargets,
+  loadRustManifestConfig,
   loadRustResolutionConfig,
   rustCargoImportedModules,
   rustCargoMayImportCrate,
   rustFilesShareCargoTarget,
   rustImportNamesCargoRoot,
+  rustResolutionSettings,
 } from '../../../src/core/ingestion/languages/rust/cargo-targets.js';
 import { emitRustScopeCaptures } from '../../../src/core/ingestion/languages/rust/captures.js';
 import { interpretRustImport } from '../../../src/core/ingestion/languages/rust/interpret.js';
@@ -33,6 +37,138 @@ function fixture(files: Record<string, string>): string {
 }
 
 describe('Cargo manifest target metadata', () => {
+  it.each(['target', 'target/debug', 'node_modules', '.gitnexus'])(
+    'prunes metadata and Cargo output relative to a checkout named %s',
+    async (checkout) => {
+      const skipped = [
+        'nested/.git',
+        'nested/.gitnexus',
+        'nested/node_modules',
+        ...['debug', 'release', 'incremental', 'doc', 'tmp', '.fingerprint'].map(
+          (name) => 'nested/target/' + name,
+        ),
+      ];
+      const visible = [
+        'debug',
+        'nested/target/CACHEDIR.TAG', // A directory with the marker's name is still traversable.
+        'nested/target/custom',
+        'nested/target/debugger',
+        'src/release',
+        'with-marker/target/custom',
+      ];
+      // A checkout named target does not turn its own debug/ into Cargo output.
+      const owners = (parent: string) => [parent + '/src/build.rs', parent + '/src/build/mod.rs'];
+      const dir = fixture({
+        [checkout + '/with-marker/target/CACHEDIR.TAG']:
+          'Signature: 8a477f597d28d172789f06886806bc55\n',
+        ...Object.fromEntries(
+          [...skipped, ...visible].flatMap(owners).map((file) => [checkout + '/' + file, '']),
+        ),
+      });
+      for (const load of [loadRustManifestConfig, loadRustResolutionConfig]) {
+        const records = [...rustResolutionSettings(await load(path.join(dir, checkout)))];
+        expect(
+          records.filter(([key]) => key === 'module-conflict').map(([, file]) => file),
+        ).toEqual(visible.flatMap(owners));
+      }
+    },
+  );
+
+  it('publishes a sorted snapshot even when manifest collection reaches its cap', async () => {
+    const dir = fixture({
+      'z/src/build.rs': '',
+      'z/src/build/mod.rs': '',
+      'a/src/build.rs': '',
+      'a/src/build/mod.rs': '',
+      'late/src/build.rs': '',
+      'late/src/build/mod.rs': '',
+    });
+    let visitLate: (() => Promise<void>) | undefined;
+    vi.spyOn(glob, 'iterate').mockImplementationOnce(async function* (_, options) {
+      assert.isDefined(options.fs?.readdir);
+      const read = promisify(options.fs.readdir);
+      const visit = async (name: string) => {
+        const src = path.join(fs.realpathSync(dir), name, 'src');
+        await read(src, { withFileTypes: true });
+        await read(path.join(src, 'build'), { withFileTypes: true });
+      };
+      await visit('z');
+      await visit('a');
+      visitLate = () => visit('late');
+      for (let i = 0; i <= 100_000; i++) yield i + '/Cargo.toml';
+    });
+    const config = await loadRustManifestConfig(dir);
+    assert.isDefined(visitLate);
+    await visitLate();
+    expect(
+      [...rustResolutionSettings(config)].filter(([key]) => key === 'module-conflict'),
+    ).toEqual([
+      ['module-conflict', 'a/src/build.rs'],
+      ['module-conflict', 'a/src/build/mod.rs'],
+      ['module-conflict', 'z/src/build.rs'],
+      ['module-conflict', 'z/src/build/mod.rs'],
+    ]);
+  });
+
+  it('keeps build owner pairs local to each src directory and stable across visits', async () => {
+    const dir = fixture({
+      'z/src/build.rs': '',
+      'z/src/build/mod.rs': '',
+      'a/src/build.rs': '',
+      'a/src/build/mod.rs': '',
+      'b/src/build.rs': '',
+      'c/src/build/mod.rs': '',
+      'build.rs': '',
+      'build/mod.rs': '',
+      'target/debug/demo/src/build.rs': '',
+      'target/debug/demo/src/build/mod.rs': '',
+    });
+    for (const load of [loadRustManifestConfig, loadRustResolutionConfig]) {
+      const records = [...rustResolutionSettings(await load(dir))];
+      expect(records.filter(([key]) => key === 'module-conflict')).toEqual([
+        ['module-conflict', 'a/src/build.rs'],
+        ['module-conflict', 'a/src/build/mod.rs'],
+        ['module-conflict', 'z/src/build.rs'],
+        ['module-conflict', 'z/src/build/mod.rs'],
+      ]);
+    }
+  });
+
+  it.each([
+    ['cargo', 'src', 'lib.rs'],
+    ['layout', 'src', 'lib.rs'],
+    ['unsupported', 'src', 'lib.rs'],
+    ['cargo', 'examples', 'demo.rs'],
+    ['cargo', 'tests', 'demo.rs'],
+    ['layout', 'custom', 'entry.rs'],
+    ['layout', '.', 'entry.rs'],
+  ])(
+    'tracks a second build module owner in both %s resolution receipts under %s',
+    async (mode, base, entry) => {
+      const dir = fixture({
+        [base + '/' + entry]: 'mod build;',
+        [base + '/build.rs']: 'pub fn entry() {}',
+        [base + '/build/unrelated.rs']: '',
+      });
+      if (mode !== 'layout')
+        fs.writeFileSync(path.join(dir, 'Cargo.toml'), mode === 'cargo' ? PACKAGE : '[invalid');
+      const settings = async () => {
+        const snapshot = [...rustResolutionSettings(await loadRustManifestConfig(dir))];
+        expect([...rustResolutionSettings(await loadRustResolutionConfig(dir))]).toEqual(snapshot);
+        return snapshot;
+      };
+      const initial = await settings();
+      const other = path.join(dir, base, 'build/mod.rs');
+      fs.writeFileSync(other, 'pub fn entry() {}');
+      const conflict = await settings();
+      expect(conflict).not.toEqual(initial);
+      fs.writeFileSync(other, '// Content is irrelevant to a filename collision.');
+      expect(await settings()).toEqual(conflict);
+      fs.unlinkSync(other);
+      expect(await settings()).toEqual(initial);
+    },
+  );
+
   it('keeps possible crate names without guessing module ownership after unknown expansion', async () => {
     const root = fixture({
       'Cargo.toml':

@@ -8,19 +8,39 @@
  *   - 0: identity
  *   - 1: T to T?, or a nullable type to `Any?`
  *   - 2, 3: an `Int` literal to `Long` or `Long?`, behind even `Int?`
- *   - Infinity: disjoint basic types or a nullable value to a non-null type
- *   - undefined: anything else (class types, `Any`, `Number`, a literal to
- *     `Short` or `Byte`, which depends on its value)
+ *   - 2: a class argument to a nullable or non-null ancestor parameter
+ *   - Infinity: disjoint basic types, a nullable value to a non-null type,
+ *     or two classes whose known supertypes show no relation
+ *   - undefined: anything else (a parameter below the argument's class, `Any`, `Number`, a literal to `Short` or
+ *     `Byte`, which depends on its value, or a class whose declaration is
+ *     not in scope)
  */
 
-import type { ReferenceSite, SymbolDefinition } from 'gitnexus-shared';
+import {
+  makeScopeId,
+  type ReferenceSite,
+  type ScopeId,
+  type SymbolDefinition,
+} from 'gitnexus-shared';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import {
   candidatesByArity,
+  narrowOverloads,
   type ConversionRankFn,
 } from '../../scope-resolution/passes/overload-narrowing.js';
+import { findClassBindingInScope, isClassLike } from '../../scope-resolution/scope/walkers.js';
 import { KOTLIN_LAMBDA, KOTLIN_UINT_LITERAL } from './argument-types.js';
-import { integerParameterTypes } from './integer-types.js';
+import {
+  inheritIntegerParameterTypes,
+  integerParameterTypes,
+  replaceIntegerParameterTypes,
+} from './integer-types.js';
+import { inheritLambdaTail } from './lambda-types.js';
 import { kotlinArityCompatibility } from './arity.js';
+import { isSameKotlinClass, kotlinStarImportedClass, onlyNominalBases } from './classes.js';
+import { BASIC_TYPES } from './standard-types.js';
+import { canonicalName } from './identifiers.js';
+import { kotlinNominalType } from './nullable-heritage.js';
 
 // Keep the original reference as the key so rename and call resolution
 // see the same site after named arguments have been linked.
@@ -34,25 +54,22 @@ export function kotlinNamedArgumentTypes(site: ReferenceSite) {
   return site.namedArguments?.length ? namedValues.get(site) : undefined;
 }
 
-export const BASIC_TYPES: ReadonlySet<string> = new Set([
-  'Byte',
-  'Short',
-  'Int',
-  'Long',
-  'Float',
-  'Double',
-  'Char',
-  'Boolean',
-  'String',
-  'UByte',
-  'UShort',
-  'UInt',
-  'ULong',
-]);
-
 function nullableRank(argument: string, paramType: string): number | undefined {
   if (!paramType.endsWith('?')) return Infinity;
-  if (paramType === 'Any?') return 1;
+  if (paramType === 'Any?') {
+    const base = argument.slice(0, -1);
+    // A matching ancestor is more specific than Any?. Keep Any? behind
+    // that rank so Child? still selects choose(Base?) over choose(Any?).
+    if (
+      !BASIC_TYPES.has(base) &&
+      base !== 'Any' &&
+      base !== 'kotlin.Int' &&
+      !base.startsWith('(') &&
+      !base.startsWith('<')
+    )
+      return 4;
+    return 1;
+  }
   // Identity was checked first. Sharing null does not make two distinct
   // basic types substitutable, even when both parameters accept null.
   return BASIC_TYPES.has(argument.slice(0, -1)) && BASIC_TYPES.has(paramType.slice(0, -1))
@@ -95,6 +112,183 @@ function rankKotlinConversion(argType: string, paramType: string): number | unde
   if (argType === 'Int' || argType === KOTLIN_UINT_LITERAL)
     return integerConstantRank(argType === KOTLIN_UINT_LITERAL, paramType);
   return BASIC_TYPES.has(argument) && BASIC_TYPES.has(parameter) ? Infinity : undefined;
+}
+
+function declarationTypeScope(
+  def: SymbolDefinition,
+  scopes: ScopeResolutionIndexes,
+): ScopeId | undefined {
+  const local =
+    def.declarationRange &&
+    makeScopeId({
+      filePath: def.filePath,
+      range: def.declarationRange,
+      kind: 'Function',
+    });
+  return (local && scopes.scopeTree.getScope(local)?.id) ?? scopes.moduleScopes.get(def.filePath);
+}
+
+function canonicalTypeName(name: string): string {
+  return name
+    .split('.')
+    .map((part) => canonicalName(part))
+    .join('.');
+}
+
+function lookupClassBinding(
+  name: string,
+  scope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+): SymbolDefinition | undefined {
+  const existing = scopes.defs.get(name);
+  if (existing && isClassLike(existing.type)) return existing;
+  const found = findClassBindingInScope(scope, name, scopes, undefined, {
+    purpose: 'type',
+    uniqueQualifiedNameFallback: name.includes('.'),
+  });
+  return (
+    found ?? nestedClassBinding(name, scope, scopes) ?? kotlinStarImportedClass(name, scope, scopes)
+  );
+}
+
+function kotlinClassBinding(
+  name: string,
+  scope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+): SymbolDefinition | undefined {
+  const direct = lookupClassBinding(name, scope, scopes);
+  if (direct) return direct;
+  // Simple escaped names are stored without backticks. Qualified spellings
+  // can still resolve with the source backticks intact.
+  const lookup = canonicalTypeName(name);
+  return lookup === name ? undefined : lookupClassBinding(lookup, scope, scopes);
+}
+
+// Outer.LogA is a nested classifier. Package-style lookup does not walk
+// into the owner class when the caller is outside that class.
+function nestedClassBinding(
+  name: string,
+  scope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+): SymbolDefinition | undefined {
+  const parts = name.split('.');
+  if (parts.length < 2 || parts.some((part) => !part)) return;
+  let owner = findClassBindingInScope(scope, parts[0]!, scopes, undefined, {
+    purpose: 'type',
+    uniqueQualifiedNameFallback: false,
+  });
+  if (!owner) return;
+  for (const part of parts.slice(1)) {
+    if (!owner.declarationRange) return;
+    const classScope = makeScopeId({
+      filePath: owner.filePath,
+      range: owner.declarationRange,
+      kind: 'Class',
+    });
+    const nested = scopes.scopeTree
+      .getScope(classScope)
+      ?.bindings.get(part)
+      ?.find((binding) => isClassLike(binding.def.type))?.def;
+    if (!nested || nested.ownerId !== owner.nodeId) return;
+    owner = nested;
+  }
+  return owner;
+}
+
+// Rank by the class a spelling denotes, not by the caller's import name.
+// Parameter types belong to the declaration; argument types belong to the call.
+function kotlinClassIdentity(
+  type: string,
+  scope: ScopeId | undefined,
+  scopes: ScopeResolutionIndexes,
+): string {
+  if (!type || !scope || type.startsWith('<')) return type;
+  const nullable = type.endsWith('?');
+  const base = nullable ? type.slice(0, -1) : type;
+  if (isClassLike(scopes.defs.get(base)?.type)) return type;
+  const nominal = kotlinNominalType(base);
+  if (
+    !nominal ||
+    BASIC_TYPES.has(nominal) ||
+    nominal === 'Any' ||
+    nominal === 'kotlin.Int' ||
+    nominal.includes('<')
+  )
+    return type;
+  const owner = kotlinClassBinding(nominal, scope, scopes);
+  if (!owner) return type;
+  return nullable ? owner.nodeId + '?' : owner.nodeId;
+}
+
+function kotlinRankedOverloadView(
+  methods: readonly SymbolDefinition[],
+  site: ReferenceSite,
+  named: readonly string[] | undefined,
+  scopes: ScopeResolutionIndexes,
+): {
+  readonly methods: readonly SymbolDefinition[];
+  readonly site: ReferenceSite;
+  readonly named: readonly string[] | undefined;
+} {
+  const argumentTypes = (named ?? site.argumentTypes)?.map((type) =>
+    kotlinClassIdentity(type, site.inScope, scopes),
+  );
+  let rankedSite = site;
+  if (argumentTypes !== undefined) {
+    rankedSite = named ? { ...site } : { ...site, argumentTypes };
+  }
+  if (named && argumentTypes) setKotlinNamedArgumentTypes(rankedSite, argumentTypes);
+  return {
+    methods: methods.map((def) => {
+      const types = integerParameterTypes(def) ?? def.declaredParameterTypes ?? def.parameterTypes;
+      if (!types) return def;
+      const scope = declarationTypeScope(def, scopes);
+      const declaredParameterTypes = types.map((type) => kotlinClassIdentity(type, scope, scopes));
+      if (declaredParameterTypes.every((type, index) => type === types[index])) return def;
+      const ranked = { ...def, declaredParameterTypes };
+      // Named and vararg views read the integer parameter list first.
+      // Copying the original spellings would drop declaration-scoped ids.
+      if (integerParameterTypes(def)) replaceIntegerParameterTypes(ranked, declaredParameterTypes);
+      else inheritIntegerParameterTypes(def, ranked);
+      inheritLambdaTail(def, ranked);
+      return ranked;
+    }),
+    site: rankedSite,
+    named: named ? argumentTypes : undefined,
+  };
+}
+
+// Class arguments convert to a matching nullable parameter. A different
+// class is inapplicable once both names resolve and neither is an ancestor.
+function kotlinNominalConversion(
+  argType: string,
+  paramType: string,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  smartCasts: boolean,
+): number | undefined {
+  const argument = argType.replace(/\?$/, '');
+  const parameter = paramType.replace(/\?$/, '');
+  const argumentName = kotlinNominalType(argument) ?? argument;
+  const parameterName = kotlinNominalType(parameter) ?? parameter;
+  if (!argumentName || !parameterName || argumentName === parameterName) return;
+  if (BASIC_TYPES.has(argumentName) || BASIC_TYPES.has(parameterName)) return;
+  if (argumentName === 'Any' || parameterName === 'Any') return;
+  const argClass = kotlinClassBinding(argumentName, site.inScope, scopes);
+  // The ranked view already resolved the parameter where it is declared. A spelling
+  // left there, such as a type parameter, may name an unrelated class at the call.
+  const paramClass = scopes.defs.get(parameterName);
+  if (!argClass || !paramClass) return;
+  if (isSameKotlinClass(argClass, paramClass)) return 1;
+  const isParameterClass = (id: string) => {
+    const ancestor = scopes.defs.get(id);
+    return ancestor !== undefined && isSameKotlinClass(ancestor, paramClass);
+  };
+  if (scopes.methodDispatch.mroFor(argClass.nodeId).some(isParameterClass)) return 2;
+  // A smart cast may have narrowed the argument to the parameter's subclass.
+  if (smartCasts && scopes.methodDispatch.mroFor(paramClass.nodeId).includes(argClass.nodeId))
+    return;
+  return onlyNominalBases(argClass, scopes) ? Infinity : undefined;
 }
 
 // Check the arity of simple callback types without inferring a result
@@ -261,9 +455,18 @@ export function kotlinParameterRank(arg: string, param: string) {
   return rankKotlinConversion(arg, param);
 }
 
-function conversionRank(trailingLambda: boolean, named?: ReferenceSite): ConversionRankFn {
-  const rank = (arg: string, param: string) =>
-    named ? kotlinParameterRank(arg, param) : rankKotlinConversion(arg, param);
+function conversionRank(
+  trailingLambda: boolean,
+  named?: ReferenceSite,
+  site?: ReferenceSite,
+  scopes?: ScopeResolutionIndexes,
+  smartCasts = true,
+): ConversionRankFn {
+  const rank = (arg: string, param: string) => {
+    const base = named ? kotlinParameterRank(arg, param) : rankKotlinConversion(arg, param);
+    if (base !== undefined || site === undefined || scopes === undefined) return base;
+    return kotlinNominalConversion(arg, param, site, scopes, smartCasts) ?? base;
+  };
   return Object.assign(rank, {
     ranksDeclaredParameterTypes: true,
     unknownArgumentsAreOpaque: true,
@@ -279,7 +482,36 @@ function conversionRank(trailingLambda: boolean, named?: ReferenceSite): Convers
 export const kotlinConversionRank = conversionRank(false);
 const trailingLambdaRank = conversionRank(true);
 
-export function kotlinCallRank(site: ReferenceSite, named = false): ConversionRankFn {
+export function kotlinCallRank(
+  site: ReferenceSite,
+  named = false,
+  scopes?: ScopeResolutionIndexes,
+  smartCasts = true,
+): ConversionRankFn {
+  if (scopes) {
+    const labeled = named ? site : undefined;
+    return conversionRank(site.hasTrailingLambda === true, labeled, site, scopes, smartCasts);
+  }
   if (named) return conversionRank(false, site);
   return site.hasTrailingLambda ? trailingLambdaRank : kotlinConversionRank;
+}
+
+/** Narrow by argument types. A smart cast explains the call only when no candidate fits without one. */
+export function narrowKotlinOverloads(
+  methods: readonly SymbolDefinition[],
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  rank?: ConversionRankFn,
+) {
+  const view = kotlinRankedOverloadView(methods, site, kotlinNamedArgumentTypes(site), scopes);
+  const args = kotlinOverloadArguments(view.methods, view.site, view.named);
+  const narrow = (smartCasts: boolean) =>
+    narrowOverloads(view.methods, view.site.arity, args, {
+      providerArity: (def) => kotlinArityCompatibility(def, view.site),
+      conversionRankFn:
+        rank ?? kotlinCallRank(view.site, view.named !== undefined, scopes, smartCasts),
+      incompatibleConversionsAreFinal: true,
+    });
+  const strict = narrow(false);
+  return { ...(strict.candidates.length ? strict : narrow(true)), args };
 }

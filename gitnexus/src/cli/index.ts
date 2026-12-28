@@ -3,6 +3,8 @@
 // Heap re-spawn removed — only analyze.ts needs the 8GB heap (via its own ensureHeap()).
 // Removing it from here improves MCP server startup time significantly.
 
+import { enableCompileCache, getCompileCacheDir } from 'node:module';
+import { join } from 'node:path';
 import { Command, Option } from 'commander';
 import { packageVersion } from '../core/package-version.js';
 import {
@@ -20,6 +22,23 @@ import { runProcessCliUpdateNotice } from './update-notice.js';
 import { memoryAutopilotDisabled } from '../core/ingestion/utils/effective-ram.js';
 
 const program = new Command();
+
+async function enableAnalyzeCompileCache(): Promise<void> {
+  // Leave embedded callers, coverage and operator-provided cache settings alone.
+  if (
+    !import.meta.main ||
+    process.env.NODE_V8_COVERAGE ||
+    process.env.NODE_DISABLE_COMPILE_CACHE ||
+    process.env.NODE_COMPILE_CACHE ||
+    getCompileCacheDir()
+  )
+    return;
+
+  const { defaultCacheDirectory } = await import('../core/analyzer-identity.js');
+  const dir = defaultCacheDirectory();
+  // Node reports cache failures in the return value. Analysis can proceed without it.
+  if (dir) enableCompileCache(join(dir, 'node-compile-cache'));
+}
 
 function collectCodingAgents(value: string, previous: string[] | undefined): string[] {
   return [...(previous ?? []), ...value.split(',')];
@@ -88,6 +107,14 @@ program
     '--embeddings [limit]',
     'Enable embedding generation for semantic search (off by default). ' +
       'Optional [limit] overrides the 50,000-node safety cap; pass 0 to disable the cap entirely.',
+  )
+  .option(
+    '--source-worktree <path>',
+    'Read a linked worktree and publish into the destination branch slot (requires --branch and --index-only)',
+  )
+  .option(
+    '--defer-embeddings',
+    'Publish the graph now and run gitnexus embeddings sync later. Above the node limit set by --embeddings <limit>, only embedding generation is skipped. Use --embeddings 0 to disable the limit.',
   )
   .option(
     '--drop-embeddings',
@@ -162,8 +189,9 @@ program
   .option(
     '--no-share',
     'Clones only: leave the shared index store, index into <repo>/.gitnexus again, and stop ' +
-      'joining sibling clones automatically until --share-with (linked worktrees always share; ' +
-      'set GITNEXUS_SHARED_STORE=off instead)',
+      'joining sibling clones automatically until --share-with. To disable sharing for linked worktrees, ' +
+      'set GITNEXUS_SHARED_STORE=off. A worktree locked with reason "gitnexus temporary index source" ' +
+      'does not trigger automatic sharing by itself.',
   )
   .option('-v, --verbose', 'Enable verbose ingestion warnings (default: false)')
   .option(
@@ -298,6 +326,7 @@ program
     }
   })
   .action(async (inputPath, options) => {
+    await enableAnalyzeCompileCache();
     // The connected continuation only publishes the writer's prepared graph
     // and embeds it. Its analyzer receipt is never used: the graph writer has
     // already finalized provenance. Keep the native check, without repeating
@@ -416,6 +445,12 @@ embeddings
 embeddings
   .command('sync [path]')
   .description(t('help.command.embeddings.sync.description'))
+  .option('--branch <name>', 'Select the published index for this branch')
+  .option('--generation <id>', 'Sync only this published graph generation')
+  .option(
+    '--node-limit <n>',
+    'Apply the node cap to the pinned deferred generation (0 is unlimited)',
+  )
   .addHelpText('after', () => t('help.analyze.environment'))
   .action(createLbugLazyAction(() => import('./embeddings-sync.js'), 'embeddingsSyncCommand'));
 

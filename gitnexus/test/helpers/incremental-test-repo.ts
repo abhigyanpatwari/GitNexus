@@ -47,14 +47,22 @@ export async function readWildcardServiceAnnotations(repoPath: string): Promise<
 }
 
 /** Sorted `CALLS` targets of one caller, read from the repository's persisted graph. */
-export async function readCallTargets(repoPath: string, caller: string): Promise<string[]> {
+export function readCallTargets(repoPath: string, caller: string): Promise<string[]> {
+  return readRelationTargets(repoPath, caller, 'CALLS');
+}
+
+export async function readRelationTargets(
+  repoPath: string,
+  caller: string,
+  type: 'CALLS' | 'IMPORTS',
+): Promise<string[]> {
   const adapter = await import('../../src/core/lbug/lbug-adapter.js');
   await adapter.initLbug(getStoragePaths(repoPath).lbugPath, { skipFts: true });
   try {
     const rows = await adapter.executePrepared(
-      "MATCH (a)-[r:CodeRelation]->(b) WHERE r.type = 'CALLS' AND a.id = $caller " +
+      'MATCH (a)-[r:CodeRelation]->(b) WHERE r.type = $type AND a.id = $caller ' +
         'RETURN b.id AS target ORDER BY target',
-      { caller },
+      { type, caller },
     );
     return rows.map((row) => String(row.target));
   } finally {

@@ -83,6 +83,7 @@ import type {
   TypeReferenceBinding,
 } from './scope-resolution/contract/scope-resolver.js';
 import {
+  canCacheLookupsWith,
   sourceBindingForDefinition,
   type SourceBindingRecorder,
 } from './scope-resolution/source-binding-resolution.js';
@@ -410,7 +411,7 @@ function qualifierOwnsDefinition(
  */
 export function resolveReferenceSites(input: ResolveReferencesInput): ResolveReferencesOutput {
   // Do not carry shortcuts across callbacks that could change the indexes.
-  return input.recordSourceBinding === undefined
+  return canCacheLookupsWith(input.recordSourceBinding)
     ? withCachedNameLookups(input.scopes, () => resolveReferenceSitesInPass(input))
     : resolveReferenceSitesInPass(input);
 }

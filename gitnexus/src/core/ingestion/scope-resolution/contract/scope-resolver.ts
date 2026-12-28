@@ -286,7 +286,10 @@
  */
 
 import type { DecorationStripper } from '../scope/walkers.js';
-import type { SourceBindingRecorder } from '../source-binding-resolution.js';
+import type {
+  SourceBindingRecorder,
+  SourceBindingResolution,
+} from '../source-binding-resolution.js';
 import type {
   NameLookupOptions,
   BindingRef,
@@ -432,6 +435,11 @@ export type ElementAccessRoute =
       readonly markMemberlessElement?: () => void;
       /** Member selected directly on this indexed value, when validating the final subscript. */
       readonly selectedMember?: string;
+      /** Per-step output for a subscript whose result is known by identity.
+       * Its spelling alone can select a different class at the container. */
+      readonly elementResult?: {
+        binding?: { readonly definition: SymbolDefinition; readonly scope: ScopeId };
+      };
       /** An independent walk already checked the operand using established
        * container types. A candidate from a heuristic cannot reject it again. */
       readonly operandChecked?: boolean;
@@ -802,6 +810,14 @@ export interface ScopeResolver {
     def: SymbolDefinition,
     ctx: ConstraintContext,
   ) => ArityVerdict;
+
+  /** Break a tie only after ordinary and argument-dependent lookup have
+   * combined their candidates and conversion ranking has completed.
+   * Return a member of this set, or undefined to preserve ambiguity. */
+  readonly selectMostConstrained?: (
+    candidates: readonly SymbolDefinition[],
+    ctx: ConstraintContext,
+  ) => SymbolDefinition | undefined;
 
   /**
    * Optional per-language specialization selector for parameterized class
@@ -1930,6 +1946,16 @@ export interface ScopeResolver {
   };
 
   /**
+   * After merging ordinary and argument-dependent lookup, let the provider
+   * combine declarations it can prove refer to one callable. Preserve
+   * overloads and ambiguous definitions for the normal narrowing pass.
+   */
+  readonly collapseCallableRedeclarations?: (
+    defs: readonly SymbolDefinition[],
+    scopes: ScopeResolutionIndexes,
+  ) => readonly SymbolDefinition[];
+
+  /**
    * Optional resolver for a module-qualified FREE call — a call written with
    * an explicit path but no value receiver (Rust `tools::dispatch(...)`, where
    * `tools` names a module, not a variable or a type).
@@ -2828,8 +2854,13 @@ export interface ScopeResolver {
       /** Observe the source declaration at the provider's actual decision,
        * before runtime target expansion or graph edge deduplication. */
       readonly recordSourceBinding?: SourceBindingRecorder;
+      /** Final declaration selection for the source sites this provider requested. */
+      readonly sourceBindings?: ReadonlyMap<ReferenceSite, SourceBindingResolution>;
     },
   ) => void;
+
+  /** Select exact references whose binding is needed even when graph edges are streamed. */
+  readonly postResolutionBindingSites?: (files: readonly ParsedFile[]) => Iterable<ReferenceSite>;
 
   /**
    * Optional post-resolution pass: emit CALLS edges for member-call sites

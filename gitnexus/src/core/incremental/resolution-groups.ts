@@ -30,6 +30,7 @@ export type ResolutionConfigReads = ReadonlyMap<string, ReadonlySet<string>>;
 export async function collectResolutionConfigReads(
   repoPath: string,
   changedFiles: readonly string[],
+  observed?: ResolutionConfigReads,
 ): Promise<ResolutionConfigReads> {
   const readers = Object.values(providers) as LanguageProvider[];
   const needed = new Set(
@@ -40,11 +41,19 @@ export async function collectResolutionConfigReads(
       .map((provider) => provider.readResolutionConfigFiles),
   );
   const shared = new Map<unknown, Promise<ReadonlySet<string>>>();
+  // Prefer paths observed during the pipeline. Unobserved family members
+  // using the same loader can share these instead of rereading the disk.
+  for (const provider of readers) {
+    const files = observed?.get(provider.id);
+    if (files && provider.readResolutionConfigFiles)
+      shared.set(provider.readResolutionConfigFiles, Promise.resolve(files));
+  }
   const pending: (readonly [string, Promise<ReadonlySet<string>>])[] = [];
   for (const provider of readers) {
     const read = provider.readResolutionConfigFiles;
     if (!read || !needed.has(read)) continue;
-    let files = shared.get(read);
+    const captured = observed?.get(provider.id);
+    let files = captured ? Promise.resolve(captured) : shared.get(read);
     if (!files) {
       files = read(repoPath).then((paths) => new Set(paths));
       shared.set(read, files);
@@ -73,8 +82,7 @@ export function collectResolutionGroupFiles(
   // is added or removed elsewhere. Row digests still bound the writes.
   const recheckSources = budgeted && changedFiles.some(affectsDispatchBudget);
   for (const filePath of changedFiles) {
-    const key = resolutionGroupKey(filePath);
-    if (key !== undefined) changedGroups.add(key);
+    for (const key of resolutionGroupKeys(filePath)) changedGroups.add(key);
   }
 
   const affected = new Set<string>();
@@ -89,17 +97,32 @@ export function collectResolutionGroupFiles(
   return affected;
 }
 
-function affectsDispatchBudget(filePath: string): boolean {
-  // Context files and extensionless sources can be recognized by the
-  // language registry even when a provider does not own the extension.
-  return getProviderForFile(filePath) !== null || getLanguageFromFilename(filePath) !== null;
+/**
+ * The providers that may own a file. Context files and extensionless sources can
+ * be recognized by the language registry even when a provider does not own the
+ * extension. Only its text names the language of any other extensionless script,
+ * and a changed path may be deleted, so such a file counts for every provider
+ * that classifies it by content.
+ */
+function sourceProviders(filePath: string): readonly LanguageProvider[] {
+  const language = getLanguageFromFilename(filePath);
+  const named = getProviderForFile(filePath) ?? (language && providers[language]);
+  if (named) return [named];
+  return Object.values(providers).filter((provider: LanguageProvider) =>
+    provider.shouldClassifyFileContent?.(filePath),
+  );
 }
 
-/** The provider and group a file belongs to, as one key; undefined outside every group. */
-function resolutionGroupKey(filePath: string): string | undefined {
-  const provider = getProviderForFile(filePath);
-  const group = provider?.incrementalResolutionGroup?.(filePath);
-  return group === undefined ? undefined : `${provider?.id}\0${group}`;
+function affectsDispatchBudget(filePath: string): boolean {
+  return sourceProviders(filePath).length > 0;
+}
+
+/** The provider and group a file may belong to, as one key each; none outside every group. */
+function resolutionGroupKeys(filePath: string): string[] {
+  return sourceProviders(filePath).flatMap((provider) => {
+    const group = provider.incrementalResolutionGroup?.(filePath);
+    return group === undefined ? [] : [`${provider.id}\0${group}`];
+  });
 }
 
 /** The providers whose import resolution reads one of the changed files by its name. */
@@ -116,11 +139,8 @@ function isAffectedFile(
   changedGroups: ReadonlySet<string>,
   configChanged: ReadonlySet<string>,
 ): boolean {
-  const provider = getProviderForFile(filePath);
-  if (!provider) return false;
-  if (configChanged.has(provider.id)) return true;
-  const key = resolutionGroupKey(filePath);
-  return key !== undefined && changedGroups.has(key);
+  if (sourceProviders(filePath).some(({ id }) => configChanged.has(id))) return true;
+  return resolutionGroupKeys(filePath).some((key) => changedGroups.has(key));
 }
 
 /**
@@ -131,15 +151,19 @@ export function collectResolutionConfigReadFiles(
   changedFiles: readonly string[],
   currentFiles: readonly string[],
   configReads: ResolutionConfigReads,
+  changedSettings: ReadonlySet<string> = new Set(),
 ): Set<string> {
-  const changed = new Set(changedFiles.map((filePath) => filePath.replaceAll('\\', '/')));
-  const providerIds = new Set<string>();
+  const changed = changedFiles.map((filePath) => filePath.replaceAll('\\', '/'));
+  const providerIds = new Set(changedSettings);
   for (const [id, files] of configReads) {
-    if ([...changed].some((filePath) => files.has(filePath))) providerIds.add(id);
+    if (changed.some((filePath) => files.has(filePath))) providerIds.add(id);
   }
-  return new Set(
-    currentFiles.filter((filePath) => isAffectedFile(filePath, new Set(), providerIds)),
-  );
+  const affected = new Set<string>();
+  if (!providerIds.size) return affected;
+  for (const file of currentFiles) {
+    if (sourceProviders(file).some(({ id }) => providerIds.has(id))) affected.add(file);
+  }
+  return affected;
 }
 
 /** Whether any current file belongs to a resolution group or is build

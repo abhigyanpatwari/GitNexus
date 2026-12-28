@@ -53,6 +53,13 @@ Typed return annotations make the plain/deep/nullsafe chains resolve. `indexElem
 
 Run `npm run test:conformance:php` from a built `gitnexus/` checkout.
 
+The [Composer tests](../../gitnexus/tools/compiler-conformance/php/test/resolution/incremental-resolution-config.test.ts)
+move a PSR-4 prefix between two directories that define the same class (#4544).
+An ordinary analysis must update both the import and the method call, even if
+the manifest exceeds the size limit or an ignore rule excludes it. The index
+records a digest of the effective autoload settings. Ignored manifests stay
+outside the graph.
+
 The [first-class callable tests](../../gitnexus/tools/compiler-conformance/php/test/resolution/callable-value-flow.test.ts) follow `target(...)` through a variable
 copy and a function parameter to the eventual invocation of `$callback()`.
 

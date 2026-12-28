@@ -22,13 +22,13 @@
       },
       {
         "language": "kotlin",
-        "facts": "32250ca227cb267e75efd4856184dd96e17ec08c23cdbdc61b8301b602efe071",
+        "facts": "b3f5cf9432ee9b5dc25257d52e753095c957d1cb0ec8597dc051e21df96b961d",
         "parameterArrays": 1,
         "parameterTypeArrays": 1
       },
       {
         "language": "csharp",
-        "facts": "e7158eb25c8b100ec6d835b32ca28df16246dbc32ac9a202e202e4bfc865ef30",
+        "facts": "f4155e686ab527631ab0f0c6f4e60969fba86729d9eb570b22127eb0cd58da60",
         "parameterArrays": 1,
         "parameterTypeArrays": 1
       },
@@ -296,8 +296,8 @@
             "scenario": "cold",
             "facts": {
               "nodes": 47,
-              "edges": 46,
-              "hash": "c0851950d107531dc1dd401ebf6bad9fa0ca567a1d2980e35376bf6a4bd6db63"
+              "edges": 47,
+              "hash": "f1be74f7124f6f3e6dc2ce39280fb376a45d6f4549bb0ea11a97668e4098b16d"
             },
             "reparsed": 9,
             "hits": 0
@@ -306,8 +306,8 @@
             "scenario": "warm",
             "facts": {
               "nodes": 47,
-              "edges": 46,
-              "hash": "c0851950d107531dc1dd401ebf6bad9fa0ca567a1d2980e35376bf6a4bd6db63"
+              "edges": 47,
+              "hash": "f1be74f7124f6f3e6dc2ce39280fb376a45d6f4549bb0ea11a97668e4098b16d"
             },
             "reparsed": 0,
             "hits": 9
@@ -316,8 +316,8 @@
             "scenario": "changed",
             "facts": {
               "nodes": 47,
-              "edges": 46,
-              "hash": "2e0e6f10ad9e50087711daf20c26ea75747a64a0fff3aa3d55afa57488f29d1d"
+              "edges": 47,
+              "hash": "8bf58f27b55cb86ea3743340f34566c7dfb161ecc1fdb89552b1f5ac27189644"
             },
             "reparsed": 1,
             "hits": 8

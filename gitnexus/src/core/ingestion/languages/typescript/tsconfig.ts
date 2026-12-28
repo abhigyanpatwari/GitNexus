@@ -346,6 +346,20 @@ function registerSolutionProjects(
   if (solutionMembers.size > 0) solutionMembersByIndex.set(index, solutionMembers);
 }
 
+/** Keep solution membership and program precedence without serializing full
+ * copies of every referenced scope. Positions follow the resolver's own order. */
+export function tsconfigResolutionSettings(index: TsconfigIndex) {
+  const positions = new Map(index.scopes.map((scope, position) => [scope, position]));
+  const positionOf = (scope: TsconfigScope) => positions.get(scope);
+  const solutions = solutionMembersByIndex.get(index);
+  return {
+    scopes: index.scopes,
+    programs: index.programs?.map(positionOf),
+    standalone: index.standalonePrograms?.map(positionOf),
+    references: index.scopes.map((scope) => solutions?.get(scope)?.map(positionOf)),
+  };
+}
+
 /**
  * Precedence among configs sharing a directory: the project config governs, and
  * everything else is a base or a variant that exists to be extended.

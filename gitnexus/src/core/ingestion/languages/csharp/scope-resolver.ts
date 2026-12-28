@@ -7,12 +7,14 @@
  */
 
 import { resolveCsharpIndexedInvocation } from './indexed-invocations.js';
+import { qualifiedAwaitedResult } from './interpret.js';
 import { reportExplicitInvocations } from './explicit-invocations.js';
-import type { ParsedFile, ScopeId } from 'gitnexus-shared';
-import { CLASS_KINDS, SupportedLanguages } from 'gitnexus-shared';
+import type { ParsedFile, ScopeId, TypeRef } from 'gitnexus-shared';
+import { CLASS_KINDS, makeScopeId, SupportedLanguages } from 'gitnexus-shared';
 import { csharpStorageMro, mirrorCsharpInheritedStorage } from './inherited-storage.js';
 import { compareCodeUnits } from '../../../../lib/utils.js';
 import type { KnowledgeGraph } from '../../../graph/types.js';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { GraphNodeLookup } from '../../scope-resolution/graph-bridge/node-lookup.js';
 import { resolveDefGraphId } from '../../scope-resolution/graph-bridge/ids.js';
 import {
@@ -22,6 +24,7 @@ import {
 } from '../../scope-resolution/scope/walkers.js';
 import {
   constructorNamesFor,
+  csharpTypeDeclarations,
   csharpQualifiedHeritageTypePattern,
   csharpTupleTypeOperands,
   csharpOverrideTypeNeedsScope,
@@ -136,6 +139,74 @@ function completePrimaryVisibility(
   }
 }
 
+type AwaitedOwner = { scope: ScopeId; spelling: string; uniqueMethod: boolean };
+const awaitedResultOwners = new WeakMap<
+  ScopeResolutionIndexes,
+  ReadonlyMap<string, AwaitedOwner>
+>();
+
+// Inferred locals copy the return binding, and disk scopes deserialize it.
+// Both preserve the producer's lookup position even when the local range changes.
+function returnDeclarationKey(ref: TypeRef): string | undefined {
+  const pos = ref.lookupPosition;
+  return pos && `${ref.declaredAtScope}:${pos.startLine}:${pos.startCol}`;
+}
+
+// The module has only one return slot per name. A local copied from that slot
+// does not prove which overload or declaring class supplied the return.
+function uniqueMethodNames(file: ParsedFile): Map<string, boolean> {
+  const names = new Map<string, boolean>();
+  for (const def of file.localDefs) {
+    if (def.type !== 'Method' || !def.qualifiedName) continue;
+    const name = canonicalName(def.qualifiedName.slice(def.qualifiedName.lastIndexOf('.') + 1));
+    names.set(name, !names.has(name));
+  }
+  return names;
+}
+
+// A missing or ambiguous owner must block the ordinary short-name fallback.
+function awaitedResultOwner(groups: ReturnType<typeof csharpTypeDeclarations>) {
+  if (groups?.length !== 1 || groups[0].length !== 1) return null;
+  const owner = groups[0][0];
+  const spelling = owner.qualifiedName?.split('.').at(-1);
+  if (!owner.declarationRange || !spelling) return null;
+  const scope = makeScopeId({
+    filePath: owner.filePath,
+    kind: 'Class',
+    range: owner.declarationRange,
+  });
+  return { scope, spelling };
+}
+
+/** Method returns are hoisted to the module. Resolve their written qualifiers
+ * at the declaration, where aliases and enclosing namespaces are visible. */
+function populateAwaitedResultTypes(
+  files: readonly ParsedFile[],
+  indexes: ScopeResolutionIndexes,
+  config: unknown,
+): void {
+  const owners = new Map<string, AwaitedOwner>();
+  for (const file of files) {
+    const module = file.scopes.find((scope) => scope.id === file.moduleScope);
+    if (!module) continue;
+    let unique: Map<string, boolean> | undefined;
+    for (const [name, ref] of module.typeBindings) {
+      const result = qualifiedAwaitedResult(ref);
+      if (result === undefined) continue;
+      const method =
+        ref.bindingRange &&
+        makeScopeId({ filePath: file.filePath, kind: 'Function', range: ref.bindingRange });
+      const groups = method && csharpTypeDeclarations(result, file, method, files, config);
+      const owner = awaitedResultOwner(groups);
+      const key = returnDeclarationKey(ref);
+      if (!key || !owner) continue;
+      unique ??= uniqueMethodNames(file);
+      owners.set(key, { ...owner, uniqueMethod: unique.get(name) === true });
+    }
+  }
+  if (owners.size) awaitedResultOwners.set(indexes, owners);
+}
+
 const csharpScopeResolver: ScopeResolver = {
   moduleExports: (parsed) => canonicalModuleExports(parsed, canonicalName),
   populateWorkspaceReferences: (parsedFiles, context) => {
@@ -216,6 +287,7 @@ const csharpScopeResolver: ScopeResolver = {
   // `namespace-siblings.ts` for the implementation.
   populateNamespaceSiblings: (files, indexes, inputs) => {
     prepareCsharpCallTypes(files, indexes, inputs);
+    populateAwaitedResultTypes(files, indexes, inputs.resolutionConfig);
     indexCsharpIndexerBases(files, indexes.scopeTree);
     indexCsharpStaticValues(files, indexes.scopeTree);
   },
@@ -325,6 +397,17 @@ const csharpScopeResolver: ScopeResolver = {
   // A module slot is shared by same-named methods. The declared result
   // must belong to the receiver at this particular step of a call chain.
   hoistedTypeBindingsRequireOwner: true,
+  qualifiedTypeLookupSpelling: (ref, indexes) => {
+    if (qualifiedAwaitedResult(ref) === undefined) return undefined;
+    const key = returnDeclarationKey(ref);
+    if (!key || !indexes) return null;
+    const owner = awaitedResultOwners.get(indexes)?.get(key);
+    if (!owner) return null;
+    const atDeclaration =
+      ref.bindingRange?.startLine === ref.lookupPosition?.startLine &&
+      ref.bindingRange?.startCol === ref.lookupPosition?.startCol;
+    return atDeclaration || owner.uniqueMethod ? owner : null;
+  },
 
   // `IValidator<string>` and `IValidator<String>` are one instantiation, so the
   // dispatch fan-out must not read them as two (#2912). See the alias table.

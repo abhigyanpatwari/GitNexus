@@ -15,6 +15,7 @@ vi.mock('../../src/core/run-analyze.js', () => ({
 }));
 vi.mock('../../src/core/analysis-host-resources.js', () => ({
   analysisMayEmbed: mocks.mayEmbed,
+  analysisMayExportLegacyVectors: vi.fn(async () => false),
   analysisSupervisorReservation: () => 192 * 1024 ** 2,
   resolveHostAnalysisResources: () => ({ mainHeapMb: 512 }),
 }));

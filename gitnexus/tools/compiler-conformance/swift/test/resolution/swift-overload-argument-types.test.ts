@@ -2820,15 +2820,23 @@ struct Unrelated {
 }
 `,
     },
-    picks: [],
-    declines: [
-      // the LogA overload is private to SameArity
-      ['topLevelCaller', 'project'],
-      // the LogA overload is private to Other's extension
-      ['topLevelExtCaller', 'build'],
-      // the LogA overload is private to SameArity
-      ['nestedCaller', 'project'],
+    // swiftc selects the accessible protocol overload in each caller.
+    picks: [
+      [
+        'topLevelCaller',
+        'project',
+        'Function:Input.swift:SameArity.project#2~Loggable,Int',
+        'Input.swift#5',
+      ],
+      ['topLevelExtCaller', 'build', 'Function:Input.swift:Other.build#2', 'Input.swift#10'],
+      [
+        'nestedCaller',
+        'project',
+        'Function:Input.swift:SameArity.project#2~Loggable,Int',
+        'Input.swift#5',
+      ],
     ],
+    declines: [],
   },
   curriedMember: {
     title: 'an instance method that a type receiver names curried',
@@ -2911,13 +2919,20 @@ func fileprivateCaller(h: Holder) {
         'Function:Input.swift:Holder.take#2~LogA,Int',
         'Input.swift#28',
       ],
+      [
+        'outside',
+        'project',
+        'Function:Input.swift:SameArity.project#2~Loggable,Int',
+        'Input.swift#5',
+      ],
+      [
+        'insideNested',
+        'project',
+        'Function:Input.swift:SameArity.project#2~LogA,Int',
+        'Input.swift#6',
+      ],
     ],
-    declines: [
-      // a nested type is not followed out to the private overload
-      ['insideNested', 'project'],
-      // the LogA overload is private to SameArity
-      ['outside', 'project'],
-    ],
+    declines: [],
   },
   inherited: {
     title: 'overloads that a subclass inherits',

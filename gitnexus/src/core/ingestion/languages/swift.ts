@@ -7,9 +7,11 @@
 
 import { SupportedLanguages } from 'gitnexus-shared';
 import { swiftRenameProvider } from './swift/rename.js';
+import { SWIFT_VERSIONED_MANIFEST_RE } from '../language-config.js';
 import type { NodeLabel, SymbolDefinition } from 'gitnexus-shared';
 import { swiftClassExtractor } from '../class-extractors/configs/swift.js';
 import { defineLanguage } from '../language-provider.js';
+import { shebangClassifier } from '../utils/shebang.js';
 import type { AstFrameworkPatternConfig } from '../language-provider.js';
 import { typeConfig as swiftConfig } from '../type-extractors/swift.js';
 import { swiftExportChecker } from '../export-detection.js';
@@ -189,7 +191,16 @@ export const swiftProvider = defineLanguage({
   overloadsFreeFunctions: true,
   rename: swiftRenameProvider,
   id: SupportedLanguages.Swift,
+  isResolutionConfigFile: (file) => {
+    const name = file.slice(Math.max(file.lastIndexOf('/'), file.lastIndexOf('\\')) + 1);
+    return (
+      name === 'Package.swift' ||
+      SWIFT_VERSIONED_MANIFEST_RE.test(name) ||
+      /\.xcodeproj[\\/]project\.pbxproj$/.test(file)
+    );
+  },
   extensions: ['.swift'],
+  ...shebangClassifier(/^swift$/),
   preprocessSource: preprocessSwiftConditionalDirectives,
   entryPointPatterns: [
     /^viewDidLoad$/,

@@ -196,6 +196,10 @@ describe('Dart typed postfix receivers', () => {
     expect(saves(fn)).toEqual(['Method:app.dart:User.save#0']);
   });
 
+  it('uses the operator result Other for Box<User>', () => {
+    expect(saves('custom')).toEqual(['Method:app.dart:Other.save#0']);
+  });
+
   it('keeps both cascade sections on the indexed element', () => {
     expect(saves('cascade')).toEqual([
       'Method:app.dart:User.save#0',
@@ -258,7 +262,6 @@ describe('Dart typed postfix receivers', () => {
     'rawContainer',
     'wrongTypeArg',
     'untyped',
-    'custom',
   ])('does not claim a save method for %s', (fn) => {
     expect(saves(fn)).toEqual([]);
   });
@@ -1255,6 +1258,180 @@ void denied(List<User> xs, Bad<int> key) { xs[key].save(); }`,
 }, 120_000);
 
 describe('a local class named List', () => {
+  it('requires a guard on a nullable operator result, independently of the container and key', async () => {
+    await assertCachedCalls(
+      {
+        'models.dart': 'class Address { void save() {} }',
+        'data.dart': `import 'models.dart' as model;
+part 'src/list.dart';`,
+        'src/list.dart': `part of '../data.dart';
+class List<T> { model.Address? operator [](String key) => throw 0; }`,
+        'client.dart': `import 'data.dart' show List;
+class User { void save() {} }
+class Address { void save() {} }
+void optional(List<User> xs) { xs['ok']?.save(); }
+void asserted(List<User> xs) { xs['ok']!.save(); }
+void bare(List<User> xs) { xs['ok'].save(); }
+void container(List<User>? xs) { xs?['ok'].save(); }
+void key(List<User> xs, String? name) { xs[name!].save(); }
+void wrong(List<User> xs) { xs[0]?.save(); }`,
+      },
+      [
+        'Function:client.dart:asserted -> Method:models.dart:Address.save#0',
+        'Function:client.dart:optional -> Method:models.dart:Address.save#0',
+      ],
+    );
+  }, 120_000);
+
+  it('accepts a Null key or its alias only for a nullable index parameter', async () => {
+    await assertCachedCalls(
+      {
+        'nullable.dart': `typedef Missing = Null;
+class User { void save() {} }
+class Address { void save() {} }
+class List<T> { Address operator [](int? key) => Address(); }
+void direct(List<User> users, Null key) { users[key].save(); }
+void alias(List<User> users, Missing key) { users[key].save(); }
+void unrelated(List<User> users, String key) { users[key].save(); }`,
+        'strict.dart': `typedef Missing = Null;
+class User { void save() {} }
+class Address { void save() {} }
+class List<T> { Address operator [](int key) => Address(); }
+void rejected(List<User> users, Null key) { users[key].save(); }
+void rejectedAlias(List<User> users, Missing key) { users[key].save(); }
+void ordinary(List<User> users, int key) { users[key].save(); }`,
+      },
+      [
+        'Function:nullable.dart:alias -> Method:nullable.dart:Address.save#0',
+        'Function:nullable.dart:direct -> Method:nullable.dart:Address.save#0',
+        'Function:strict.dart:ordinary -> Method:strict.dart:Address.save#0',
+      ],
+    );
+  }, 120_000);
+
+  it('checks Object and nominal supertypes without erasing nullable or generic keys on replay', async () => {
+    await assertCachedCalls(
+      {
+        'keys.dart': `class Entry { void save() {} }
+class Key {}
+class Named implements Key {}
+class Unrelated {}
+class Box { Entry operator [](Object key) => Entry(); }
+class Table { Entry operator [](Key key) => Entry(); }
+class Parent<T> {}
+class Child extends Parent<String> {}
+class Generic { Entry operator [](Parent<int> key) => Entry(); }
+void literal(Box b) { b['name'].save(); }
+void value(Box b, Key key) { b[key].save(); }
+void absent(Box b) { b[null].save(); }
+void nullable(Box b, String? key) { b[key].save(); }
+void subtype(Table t, Named key) { t[key].save(); }
+void asserted(Table t, Named? key) { t[key!].save(); }
+void unrelated(Table t, Unrelated key) { t[key].save(); }
+void mismatch(Generic g, Child key) { g[key].save(); }`,
+      },
+      [
+        'Function:keys.dart:asserted -> Method:keys.dart:Entry.save#0',
+        'Function:keys.dart:literal -> Method:keys.dart:Entry.save#0',
+        'Function:keys.dart:subtype -> Method:keys.dart:Entry.save#0',
+        'Function:keys.dart:value -> Method:keys.dart:Entry.save#0',
+      ],
+    );
+  }, 120_000);
+
+  it('keeps nullability and every nominal key argument when replaying operator []', async () => {
+    await assertCachedCalls(
+      {
+        'names.dart': `class Address { void save() {} }
+class List<T> { Address operator [](String? key) => throw 0; }
+void maybe(List<int> xs, String? key) { xs[key].save(); }
+void absent(List<int> xs) { xs[null].save(); }
+void missing(List<int> xs, Null key) { xs[key].save(); }
+void wrong(List<int> xs, bool? key) { xs[key].save(); }`,
+        'maps.dart': `class Entry { void save() {} }
+class List<T> { Entry operator [](Map<String, int> key) => throw 0; }`,
+        'app.dart': `import 'maps.dart';
+import 'dart:core' hide List;
+import 'dart:core' as sdk;
+typedef Name = String;
+void plain(List<int> xs, Map<String, int> key) { xs[key].save(); }
+void alias(List<int> xs, sdk.Map<Name, sdk.int> key) { xs[key].save(); }
+void checked(List<int> xs, Map<String, int>? key) { xs[key!].save(); }
+void reversed(List<int> xs, Map<int, String> key) { xs[key].save(); }
+void innerNull(List<int> xs, Map<String?, int> key) { xs[key].save(); }
+void nullable(List<int> xs, Map<String, int>? key) { xs[key].save(); }
+void literal(List<int> xs) { xs[null].save(); }
+void standard(sdk.List<Entry> xs, Map<String, int> key) { xs[key].save(); }`,
+        'shadow.dart': `import 'maps.dart' show List;
+class String {}
+void shadow(List<int> xs, Map<String, int> key) { xs[key].save(); }`,
+      },
+      [
+        'Function:app.dart:alias -> Method:maps.dart:Entry.save#0',
+        'Function:app.dart:checked -> Method:maps.dart:Entry.save#0',
+        'Function:app.dart:plain -> Method:maps.dart:Entry.save#0',
+        'Function:names.dart:absent -> Method:names.dart:Address.save#0',
+        'Function:names.dart:maybe -> Method:names.dart:Address.save#0',
+        'Function:names.dart:missing -> Method:names.dart:Address.save#0',
+      ],
+    );
+  }, 120_000);
+
+  it('matches declared subscript keys in their own libraries on replay', async () => {
+    await assertCachedCalls(
+      {
+        'custom.dart': `typedef Name = String;
+class Address { void save() {} }
+class List<T> { Address operator [](Name key) => throw 0; }`,
+        'app.dart': `import 'custom.dart';
+import 'dart:core' as sdk;
+import 'dart:core' hide List;
+class User { void save() {} }
+void literal(List<User> xs) { xs["key"].save(); }
+void byName(List<User> xs, String key) { xs[key].save(); }
+void checked(List<User> xs, String? key) { xs[key!].save(); }
+void wrong(List<User> xs) { xs[0].save(); }
+void wrongBinding(List<User> xs, bool key) { xs[key].save(); }
+void nullable(List<User> xs, String? key) { xs[key].save(); }
+void standard(sdk.List<User> xs) { xs["key"].save(); }`,
+        'shadow.dart': `import 'custom.dart' show List;
+class String {}
+class User { void save() {} }
+void shadow(List<User> xs, String key) { xs[key].save(); }`,
+      },
+      [
+        'Function:app.dart:literal -> Method:custom.dart:Address.save#0',
+        'Function:app.dart:byName -> Method:custom.dart:Address.save#0',
+        'Function:app.dart:checked -> Method:custom.dart:Address.save#0',
+      ],
+    );
+  }, 120_000);
+
+  it('follows a generic key alias in its declaring library and stops on a recursive alias', async () => {
+    await assertCachedCalls(
+      {
+        'types.dart': `class Key {}
+class Location { void save() {} }
+typedef Access<T> = Map<Key, T>;
+typedef Ids = Access<Set<int>>;
+class List<T> { Location operator [](Ids? key) => throw 0; }`,
+        'app.dart': `import 'types.dart';
+import 'dart:core' hide List;
+void direct(List<int> xs, Map<Key, Set<int>> key) { xs[key].save(); }
+void alias(List<int> xs, Access<Set<int>> key) { xs[key].save(); }
+void different(List<int> xs, Map<Key, Set<String>> key) { xs[key].save(); }`,
+        'cycle.dart': `typedef Bad = Map<Bad, Bad>;
+class Address { void save() {} }
+class List<T> { Address operator [](Bad key) => throw 0; }
+void recursive(List<int> xs, Bad key) { xs[key].save(); }`,
+      },
+      [
+        'Function:app.dart:alias -> Method:types.dart:Location.save#0',
+        'Function:app.dart:direct -> Method:types.dart:Location.save#0',
+      ],
+    );
+  }, 120_000);
+
   it('keeps an underscore prefix on dart:core through a cache replay', async () => {
     await assertCachedCalls(
       {
@@ -1266,13 +1443,107 @@ void prefixed(_models.List<Item> items) { items[0].save(); }`,
     );
   }, 120_000);
 
-  const run = useFixture('dart-shadow-list', {
-    'app.dart':
-      'class User { void save() {} }\nclass Other { void save() {} }\nclass List<T> { Other operator [](int i) => Other(); }\nvoid run(List<User> xs) { xs[0].save(); }',
-  });
-  it('never assumes the SDK index operation applies', () => {
-    expect(getRelationships(run(), 'CALLS').filter((e) => e.target === 'save')).toEqual([]);
-  });
+  it('keeps a shadowing List operator on its class across replay (#4461)', async () => {
+    await assertCachedCalls(
+      {
+        'app.dart': `import 'dart:core';
+import 'dart:core' as sdk;
+class User { void save() {} }
+class Other { void save() {} }
+class List<T> { Other operator [](int i) => throw 1; }
+class Decoy { User operator [](int i) => throw 2; }
+void run(List<User> xs) { xs[0].save(); }
+void qualified(sdk.List<User> xs) { xs[0].save(); }
+void badKey(List<User> xs) { xs["wrong"].save(); }
+void nullAware(List<User>? xs) { xs?[0].save(); }
+void checked(List<User>? xs) { if (xs != null) xs[0].save(); }
+void badGuardedKey(List<User>? xs) { xs?["wrong"].save(); }
+void nullable(List<User>? xs) { xs[0].save(); }`,
+      },
+      [
+        'Function:app.dart:run -> Method:app.dart:Other.save#0',
+        'Function:app.dart:nullAware -> Method:app.dart:Other.save#0',
+        'Function:app.dart:checked -> Method:app.dart:Other.save#0',
+        'Function:app.dart:qualified -> Method:app.dart:User.save#0',
+      ],
+    );
+  }, 120_000);
+
+  it('shares shadowing List declarations only between linked library parts on replay', async () => {
+    await assertCachedCalls(
+      {
+        'app.dart': `part 'model.dart';
+part 'src/caller.dart';
+class User { void save() {} }
+void direct(List<User> xs) { xs[0].save(); }`,
+        'model.dart': `part of 'app.dart';
+class Address { void save() {} }
+class List<T> { Address operator [](int key) => throw 0; }`,
+        'src/caller.dart': `part of '../app.dart';
+void sibling(List<User> xs) { xs[0].save(); }`,
+        'named.dart': `library sample.data;
+part 'part.dart';
+class Entry { void save() {} }
+class List<T> { Entry operator [](int key) => throw 0; }`,
+        'part.dart': `part of sample.data;
+class Person { void save() {} }
+void reverse(List<Person> xs) { xs[0].save(); }`,
+        'elsewhere.dart': `class Local { void save() {} }
+void sdk(List<Local> xs) { xs[0].save(); }`,
+        'importer.dart': `import 'app.dart' show List, User;
+void imported(List<User> xs) { xs[0].save(); }`,
+      },
+      [
+        'Function:app.dart:direct -> Method:model.dart:Address.save#0',
+        'Function:src/caller.dart:sibling -> Method:model.dart:Address.save#0',
+        'Function:part.dart:reverse -> Method:named.dart:Entry.save#0',
+        'Function:elsewhere.dart:sdk -> Method:elsewhere.dart:Local.save#0',
+        'Function:importer.dart:imported -> Method:model.dart:Address.save#0',
+      ],
+    );
+  }, 120_000);
+
+  it('checks both part directives and resolves int in the combined library', async () => {
+    await assertCachedCalls(
+      {
+        'app.dart': `part 'int.dart';
+class Address { void save() {} }
+class User { void save() {} }
+class List<T> { Address operator [](int key) => throw 0; }
+void invalid(List<User> xs) { xs[0].save(); }`,
+        'int.dart': "part of 'app.dart'; class int {}",
+        'other.dart': `part 'mismatch.dart';
+class Person { void save() {} }
+void ordinary(List<Person> xs) { xs[0].save(); }`,
+        'mismatch.dart': `part of 'app.dart';
+class List<T> { Address operator [](int key) => throw 0; }`,
+      },
+      ['Function:other.dart:ordinary -> Method:other.dart:Person.save#0'],
+    );
+  }, 120_000);
+
+  it('resolves int in the library declaring the subscript on replay', async () => {
+    await assertCachedCalls(
+      {
+        'custom.dart': `class int {}
+class Address { void save() {} }
+class List<T> { Address operator [](int key) => throw 0; }
+void local(List<Address> xs) { xs[0].save(); }`,
+        'caller.dart': `import 'custom.dart' show List;
+class User { void save() {} }
+void literal(List<User> xs) { xs[0].save(); }
+void typed(List<User> xs, int key) { xs[key].save(); }`,
+        'ordinary.dart': `class Address { void save() {} }
+class List<T> { Address operator [](int key) => throw 0; }`,
+        'shadow.dart': `import 'ordinary.dart' show List;
+class int {}
+class User { void save() {} }
+void valid(List<User> xs) { xs[0].save(); }
+void wrong(List<User> xs, int key) { xs[key].save(); }`,
+      },
+      ['Function:shadow.dart:valid -> Method:ordinary.dart:Address.save#0'],
+    );
+  }, 120_000);
 
   it('keeps the SDK prefix through a cache replay beside a shadowing class', async () => {
     await assertCachedCalls(

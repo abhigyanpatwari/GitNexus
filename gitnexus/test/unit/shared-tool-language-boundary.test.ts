@@ -18,7 +18,7 @@ import {
   parseTypeScript,
   staticStringValue,
   type AstNode,
-} from '../helpers/parse-typescript-source.js';
+} from '../../tools/parse-typescript-source.js';
 
 const root = path.resolve(__dirname, '../../..');
 const languages = Object.values(SupportedLanguages);

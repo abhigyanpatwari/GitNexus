@@ -369,8 +369,16 @@ describe('MCP repository policy', () => {
       expect(tools.tools.map((tool) => tool.name)).not.toContain('group_list');
       expect(tools.tools.map((tool) => tool.name)).not.toContain('group_sync');
       for (const tool of tools.tools) {
-        expect(tool.description).not.toMatch(/GROUP MODE|CROSS-REPO|@<groupName>/);
+        expect(tool.description).not.toMatch(/@<?group|GROUP MODE:|CROSS-REPO \(experimental\)/i);
       }
+      const trace = tools.tools.find((tool) => tool.name === 'trace');
+      expect(trace?.description).toContain('no_path');
+      expect(trace?.description).not.toMatch(/ContractLink|omit to\b/i);
+      expect(trace?.inputSchema.properties).toMatchObject({
+        to: { description: expect.not.stringMatching(/@group|omit/i) },
+        pdg: { description: expect.stringMatching(/ignored/i) },
+        limit: { description: expect.stringMatching(/ignored/i) },
+      });
 
       const templates = await client.listResourceTemplates();
       expect(

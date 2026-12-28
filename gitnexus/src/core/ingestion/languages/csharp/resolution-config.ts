@@ -21,6 +21,8 @@ import {
   loadCsharpConstructorProjects,
   type CsharpConstructorProjects,
 } from './constructor-projects.js';
+import { keyedSettings } from '../resolution-settings.js';
+import { compareCodeUnits } from '../../../../lib/utils.js';
 
 export interface CsharpResolutionConfig {
   /** Physical source files seen by the scan, including files omitted by the index. */
@@ -32,6 +34,19 @@ export interface CsharpResolutionConfig {
   readonly razorViewComponents?: RazorViewComponentConfig;
   /** Source-project ownership and statically known assembly reference aliases. */
   readonly constructorProjects?: CsharpConstructorProjects;
+}
+
+export function* csharpResolutionSettings(config: CsharpResolutionConfig) {
+  const { namespaces, constructorProjects } = config;
+  yield [namespaces?.truncated, constructorProjects?.opaque];
+  yield* config.csharpConfigs;
+  yield* keyedSettings('source', config.sources);
+  yield* keyedSettings('view', config.razorViewComponents?.views);
+  for (const name of [...(namespaces?.declaredNamespaces ?? [])].sort(compareCodeUnits))
+    yield ['declared', name];
+  for (const name of [...(namespaces?.rootNamespaces ?? [])].sort(compareCodeUnits))
+    yield ['root', name];
+  yield* constructorProjects?.resolutionSettings?.() ?? [];
 }
 
 export async function loadCsharpResolutionConfig(

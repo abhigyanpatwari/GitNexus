@@ -212,6 +212,26 @@ describe('NestJS global prefix', () => {
       ).toEqual(['GET /api', 'GET /api/ping']);
     });
 
+    it('mounts a controller under the prefix at each of its paths', () => {
+      expect(
+        served(
+          cats(application(`app.setGlobalPrefix('api');`), {
+            'crud.ts': `
+              import { Get } from '@nestjs/common';
+              export class Crud { @Get(':id') one() {} }
+            `,
+            'cats.controller.ts': `
+              import { Controller, Get } from '@nestjs/common';
+              import { Crud } from './crud';
+
+              @Controller(['cats', 'kittens'])
+              export class CatsController extends Crud { @Get() list() {} }
+            `,
+          }),
+        ),
+      ).toEqual(['GET /api/cats', 'GET /api/cats/:id', 'GET /api/kittens', 'GET /api/kittens/:id']);
+    });
+
     it('reads a generic create() call, which the grammar nests under its await', () => {
       const main = bootstrap(
         `const app = await NestFactory.create<NestExpressApplication>(AppModule, new ExpressAdapter(), {
@@ -384,6 +404,24 @@ describe('NestJS global prefix', () => {
       expect(served(withExclude(`['health/live']`))).toEqual(
         under('GET /health/live', 'POST /health/live'),
       );
+    });
+
+    it('excludes a route at the one path of its controller an entry names', () => {
+      expect(
+        served(
+          cats(application(`app.setGlobalPrefix('api', { exclude: ['kittens'] });`), {
+            'cats.controller.ts': `
+              import { Controller, Get } from '@nestjs/common';
+
+              @Controller(['cats', 'kittens'])
+              export class CatsController {
+                @Get() list() {}
+                @Get(':id') one() {}
+              }
+            `,
+          }),
+        ),
+      ).toEqual(['GET /api/cats', 'GET /api/cats/:id', 'GET /api/kittens/:id', 'GET /kittens']);
     });
 
     it('excludes only the method a { path, method } entry names', () => {
@@ -825,12 +863,6 @@ describe('NestJS global prefix', () => {
         `await NestFactory.create(AppModule).then((app) => { app.setGlobalPrefix('api'); });`,
       ],
       [
-        'URI versioning',
-        `const app = await NestFactory.create(AppModule);
-         app.setGlobalPrefix('api');
-         app.enableVersioning();`,
-      ],
-      [
         'a binding assigned again',
         `let app = await NestFactory.create(AppModule);
          app.setGlobalPrefix('api');
@@ -1078,35 +1110,43 @@ describe('NestJS global prefix', () => {
         `,
       );
       expect(
-        facts?.classes.map(({ name, controllerPrefix, module }) => ({
+        facts?.classes.map(({ name, controllerPrefixes, module }) => ({
           name,
-          controllerPrefix,
+          controllerPrefixes,
           module,
         })),
       ).toEqual([
-        { name: 'CatsController', controllerPrefix: 'cats', module: undefined },
+        { name: 'CatsController', controllerPrefixes: ['cats'], module: undefined },
         {
           name: 'CatsModule',
-          controllerPrefix: undefined,
+          controllerPrefixes: undefined,
           module: { controllers: [{ local: 'CatsController' }], imports: [], routed: true },
         },
       ]);
     });
 
-    it('record no prefix for a controller that declares several', () => {
-      // Its routes are not emitted, so no route may be tied to one of its paths.
+    it.each([
+      [
+        'every prefix of a controller that declares several',
+        `['cats', 'kittens']`,
+        ['cats', 'kittens'],
+      ],
+      ['no prefix for a controller with an empty list of paths', '[]', undefined],
+      ['no prefix for a controller with a path it cannot read', `['cats', PATH]`, undefined],
+    ])('record %s', (_label, paths, prefixes) => {
+      // One prefix per path its routes are emitted under, and none where they are not.
       const facts = factsOf(
         'cats.controller.ts',
         `
           import { Controller, Get } from '@nestjs/common';
           import { Crud } from './crud';
-          @Controller(['cats', 'kittens'])
+          @Controller(${paths})
           export class CatsController extends Crud { @Get() list() {} }
         `,
       );
-      expect(facts?.classes.map(({ name, controllerPrefix }) => [name, controllerPrefix])).toEqual([
-        ['CatsController', undefined],
-      ]);
+      expect(
+        facts?.classes.map(({ name, controllerPrefixes }) => [name, controllerPrefixes]),
+      ).toEqual([['CatsController', prefixes]]);
     });
 
     it('record an application without a prefix as an application all the same', () => {
@@ -1277,9 +1317,9 @@ describe('NestJS global prefix', () => {
         exportedAs: [`C${i}`],
         names: [],
         routes: [],
-        get controllerPrefix() {
+        get controllerPrefixes() {
           prefixReads++;
-          return `c${i}`;
+          return [`c${i}`];
         },
       }));
       const files: NestFile[] = [
@@ -1444,5 +1484,922 @@ describe('NestJS application startup and ownership', () => {
     } finally {
       scans.mockRestore();
     }
+  });
+});
+
+/** An application of one module listing `controllers`, set up with `setup`. */
+function versioned(setup: string, controllers: string, names: string, extra: Sources = {}) {
+  return {
+    'main.ts': application(
+      setup,
+      `import { VersioningType, VERSION_NEUTRAL } from '@nestjs/common';
+       const TYPE = VersioningType.URI;
+       const OPTIONS = { type: VersioningType.URI };
+       const PREFIX = 'v';
+       const DEFAULT = '1';`,
+    ),
+    'app.module.ts': `
+      import { Module } from '@nestjs/common';
+      import { ${names} } from './controllers';
+
+      @Module({ controllers: [${names}] })
+      export class AppModule {}
+    `,
+    'controllers.ts': controllers,
+    ...extra,
+  };
+}
+
+describe('NestJS URI versioning', () => {
+  it('keeps distinct versions of the same path through several imported classes and aliases', () => {
+    const sources = versioned(
+      'app.enableVersioning({ type: VersioningType.URI });',
+      `import { Controller, Get, Version } from '@nestjs/common';
+       import { Parent } from './base';
+       @Controller(['cats', 'kittens'])
+       export class Cats extends Parent {
+         @Version([]) @Get('list') disabled() {}
+         @Version('3') @Get('item') current() {}
+       }`,
+      'Cats',
+      {
+        'base.ts': `import { Get, Version } from '@nestjs/common';
+          class Base {
+            @Version('1') @Get('list') legacy() {}
+            @Version('1') @Get('item') first() {}
+          }
+          export class Parent extends Base {
+            @Version('2') @Get('item') second() {}
+          }`,
+      },
+    );
+    expect(
+      mountedRoutes(sources)
+        .map((r) => [url(r), r.handlerName])
+        .sort(),
+    ).toEqual([
+      ['GET /v1/cats/item', 'first'],
+      ['GET /v1/cats/list', 'legacy'],
+      ['GET /v1/kittens/item', 'first'],
+      ['GET /v1/kittens/list', 'legacy'],
+      ['GET /v2/cats/item', 'second'],
+      ['GET /v2/kittens/item', 'second'],
+      ['GET /v3/cats/item', 'current'],
+      ['GET /v3/kittens/item', 'current'],
+    ]);
+  });
+
+  it('serves no default versions even when a wildcard exclusion cannot be evaluated', () => {
+    const sources = versioned(
+      `app.enableVersioning({ type: VersioningType.URI, defaultVersion: [] });
+       app.setGlobalPrefix('api', { exclude: ['cats/{*rest}'] });`,
+      `import { Controller, Get } from '@nestjs/common';
+       @Controller(['cats', 'kittens'])
+       export class Cats { @Get('x') x() {} }`,
+      'Cats',
+    );
+    expect(served(sources)).toEqual([]);
+  });
+
+  // Every expected list below was checked against a running NestJS 12.5.0
+  // application: each URL answers, and the URL without the version does not.
+  const CATS_AND_DOGS = `
+    import { Controller, Get, Version, VERSION_NEUTRAL } from '@nestjs/common';
+
+    @Controller({ path: 'cats', version: '1' })
+    export class CatsController {
+      @Get('list') list() {}
+      @Version('2') @Get('list') listV2() {}
+      @Version(['3', '4']) @Get('many') many() {}
+      @Version(VERSION_NEUTRAL) @Get('health') health() {}
+    }
+
+    @Controller('dogs')
+    export class DogsController {
+      @Get('list') list() {}
+    }
+  `;
+
+  it('puts the version of the handler, else of the controller, else the default between prefix and path', () => {
+    const sources = versioned(
+      `app.setGlobalPrefix('api');
+       app.enableVersioning({ type: VersioningType.URI, defaultVersion: '9' });`,
+      CATS_AND_DOGS,
+      'CatsController, DogsController',
+    );
+    expect(served(sources)).toEqual([
+      'GET /api/cats/health',
+      'GET /api/v1/cats/list',
+      'GET /api/v2/cats/list',
+      'GET /api/v3/cats/many',
+      'GET /api/v4/cats/many',
+      'GET /api/v9/dogs/list',
+    ]);
+  });
+
+  it('tells apart two handlers of one path by their versions', () => {
+    const routes = mountedRoutes(
+      versioned(
+        `app.setGlobalPrefix('api');
+         app.enableVersioning();`,
+        CATS_AND_DOGS,
+        'CatsController, DogsController',
+      ),
+    );
+    const handlerOf = (target: string) =>
+      routes.filter((route) => url(route) === target).map((route) => route.handlerName);
+    expect([handlerOf('GET /api/v1/cats/list'), handlerOf('GET /api/v2/cats/list')]).toEqual([
+      ['list'],
+      ['listV2'],
+    ]);
+    // Without a default version, a controller that declares none keeps no segment.
+    expect(handlerOf('GET /api/dogs/list')).toEqual(['list']);
+  });
+
+  it('versions the routes of an application without a prefix', () => {
+    expect(
+      served(
+        versioned(
+          `app.enableVersioning();`,
+          `import { Controller, Get } from '@nestjs/common';
+           @Controller({ path: 'np', version: '1' })
+           export class NpController { @Get('x') x() {} }`,
+          'NpController',
+        ),
+      ),
+    ).toEqual(['GET /v1/np/x']);
+  });
+
+  it('distinguishes an omitted global prefix from an unreadable one under URI versioning', () => {
+    const enable = `app.enableVersioning({ type: VersioningType.URI, defaultVersion: '2' });`;
+    const sources = versioned(enable, CATS, 'CatsController');
+    expect(factsOf('main.ts', sources['main.ts'])?.applications).toEqual([
+      {
+        root: { source: './app.module', name: 'AppModule' },
+        versioning: { prefix: 'v', defaultVersions: ['2'] },
+      },
+    ]);
+    expect(served(sources)).toEqual(['GET /v2/cats', 'GET /v2/cats/:id', 'POST /v2/cats']);
+    const dynamic = versioned(
+      `app.setGlobalPrefix(process.env.BASE); ${enable}`,
+      CATS,
+      'CatsController',
+    );
+    expect(served(dynamic)).toEqual(CATS_RELATIVE);
+  });
+
+  it('reads empty versions as Nest does where they are written', () => {
+    expect(
+      served(
+        versioned(
+          `app.setGlobalPrefix('api');
+           app.enableVersioning({ type: VersioningType.URI, defaultVersion: '9' });`,
+          `import { Controller, Get, Version } from '@nestjs/common';
+           @Controller({ path: 'ea', version: [] })
+           export class EaController { @Get('x') x() {} @Version('3') @Get('y') y() {} }
+           @Controller({ path: 'es', version: '' })
+           export class EsController { @Get('x') x() {} }
+           @Controller({ path: 'eh', version: '1' })
+           export class EhController { @Version('') @Get('x') x() {} @Version([]) @Get('y') y() {} }
+           @Controller('ed')
+           export class EdController { @Get('x') x() {} }`,
+          'EaController, EsController, EhController, EdController',
+        ),
+      ),
+    ).toEqual([
+      // An empty string adds no segment on a controller and yields to the controller's
+      // version on a handler; an empty list serves nothing.
+      'GET /api/es/x',
+      'GET /api/v1/eh/x',
+      'GET /api/v3/ea/y',
+      'GET /api/v9/ed/x',
+    ]);
+  });
+
+  it.each([
+    ['an empty list', 'defaultVersion: []', ['GET /api/v2/dl/y']],
+    ['an empty string', "defaultVersion: ''", ['GET /api/dl/x', 'GET /api/v2/dl/y']],
+  ])('reads a default version that is %s', (_label, option, expected) => {
+    expect(
+      served(
+        versioned(
+          `app.setGlobalPrefix('api');
+           app.enableVersioning({ type: VersioningType.URI, ${option} });`,
+          `import { Controller, Get, Version } from '@nestjs/common';
+           @Controller('dl')
+           export class DlController { @Get('x') x() {} @Version('2') @Get('y') y() {} }`,
+          'DlController',
+        ),
+      ),
+    ).toEqual(expected);
+  });
+
+  it.each([
+    [
+      'a loop it breaks out of',
+      `for (const step of [1, 2]) { if (step > 1) break; if (step < 0) continue; }`,
+    ],
+    ['a switch it breaks out of', `switch (process.env.MODE) { case 'a': break; default: break; }`],
+    ['a labelled statement it leaves', `checks: { if (process.env.SKIP) break checks; }`],
+  ])('reads versioning enabled after %s', (_label, jump) => {
+    expect(
+      served(
+        versioned(
+          `app.setGlobalPrefix('api');
+           ${jump}
+           app.enableVersioning();`,
+          `import { Controller, Get } from '@nestjs/common';
+           @Controller({ path: 'lb', version: '1' })
+           export class LbController { @Get('x') x() {} }`,
+          'LbController',
+        ),
+      ),
+    ).toEqual(['GET /api/v1/lb/x']);
+  });
+
+  it('reads the bootstrap after a guard that returns before the application exists', () => {
+    const sources = versioned(
+      '',
+      `import { Controller, Get } from '@nestjs/common';
+       @Controller({ path: 'gr', version: '1' })
+       export class GrController { @Get('x') x() {} }`,
+      'GrController',
+    );
+    sources['main.ts'] = bootstrap(
+      `if (process.env.NO_SERVER) return;
+       const app = await NestFactory.create(AppModule);
+       app.setGlobalPrefix('api');
+       app.enableVersioning();
+       await app.listen(3000);`,
+    );
+    expect(served(sources)).toEqual(['GET /api/v1/gr/x']);
+  });
+
+  it('reads a prefix set after a loop it breaks out of, without versioning', () => {
+    expect(
+      served(
+        versioned(
+          `for (const step of [1, 2]) { if (step > 1) break; }
+           app.setGlobalPrefix('api');`,
+          `import { Controller, Get } from '@nestjs/common';
+           @Controller('pl')
+           export class PlController { @Get('x') x() {} }`,
+          'PlController',
+        ),
+      ),
+    ).toEqual(['GET /api/pl/x']);
+  });
+
+  it('reads Version, VERSION_NEUTRAL and VersioningType through a namespace import', () => {
+    const sources = versioned(
+      '',
+      `import { Controller, Get } from '@nestjs/common';
+       import * as common from '@nestjs/common';
+       @Controller({ path: 'ns', version: common.VERSION_NEUTRAL })
+       export class NsController { @common.Version('5') @Get('x') x() {} @Get('y') y() {} }
+       @Controller('nd')
+       export class NdController { @Get('x') x() {} }`,
+      'NsController, NdController',
+    );
+    sources['main.ts'] = application(
+      `app.setGlobalPrefix('api');
+       app.enableVersioning({
+         type: common.VersioningType.URI,
+         defaultVersion: common.VERSION_NEUTRAL,
+       });`,
+      `import * as common from '@nestjs/common';`,
+    );
+    expect(served(sources)).toEqual(['GET /api/nd/x', 'GET /api/ns/y', 'GET /api/v5/ns/x']);
+  });
+
+  it('keeps Nest versions when unrelated decorators also use the name Version', () => {
+    const sources = versioned(
+      `app.setGlobalPrefix('api');
+       app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });`,
+      `import { Controller, Get, Version as ApiVersion } from '@nestjs/common';
+       import * as common from '@nestjs/common';
+       import * as validation from 'validation-lib';
+       const local = { Version: (_mode: string) => () => {} };
+       @Controller('dogs')
+       export class DogsController {
+         @validation.Version('strict') @Get('list') list() {}
+       }
+       @Controller({ path: 'cats', version: '2' })
+       export class CatsController {
+         @local.Version('strict') @Get('list') list() {}
+         @validation.Version('strict') @common.Version('3') @Get('one') one() {}
+         @validation.Version('strict') @ApiVersion('4') @Get('two') two() {}
+       }`,
+      'DogsController, CatsController',
+    );
+    expect(served(sources)).toEqual([
+      'GET /api/v1/dogs/list',
+      'GET /api/v2/cats/list',
+      'GET /api/v3/cats/one',
+      'GET /api/v4/cats/two',
+    ]);
+  });
+
+  it.each([
+    `const common = require('@nestjs/common');`,
+    `import common = require('@nestjs/common');`,
+    String.raw`import * as common from '@nestjs/c\u006fmmon';`,
+  ])('recognizes a Nest namespace loaded with %s', (load) => {
+    const sources = versioned(
+      `app.setGlobalPrefix('api'); app.enableVersioning();`,
+      `import { Controller, Get } from '@nestjs/common';
+       ${load}
+       const local = { Version: (_mode: string) => () => {} };
+       function unrelated() { const local = require('@nestjs/common'); }
+       @Controller({ path: 'cats', version: '2' })
+       export class CatsController {
+         @local.Version('strict') @Get('list') list() {}
+         @common.Version('3') @Get('one') one() {}
+         @common.Version(common.VERSION_NEUTRAL) @Get('all') all() {}
+       }`,
+      'CatsController',
+    );
+    expect(served(sources)).toEqual([
+      'GET /api/cats/all',
+      'GET /api/v2/cats/list',
+      'GET /api/v3/cats/one',
+    ]);
+  });
+
+  it('recognizes a required VERSION_NEUTRAL without a handler override', () => {
+    const sources = versioned(
+      `app.setGlobalPrefix('api');
+       app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });`,
+      `import { Controller, Get } from '@nestjs/common';
+       const common = require('@nestjs/common');
+       @Controller({ path: 'cats', version: common.VERSION_NEUTRAL })
+       export class CatsController { @Get('all') all() {} }`,
+      'CatsController',
+    );
+    expect(served(sources)).toEqual(['GET /api/cats/all']);
+  });
+
+  it('reads versioning enabled before the prefix as after it', () => {
+    expect(
+      served(
+        versioned(
+          `app.enableVersioning({ type: VersioningType.URI });
+           app.setGlobalPrefix('api');`,
+          `import { Controller, Get } from '@nestjs/common';
+           @Controller({ path: 'cats', version: '1' })
+           export class CatsController { @Get('x') x() {} }`,
+          'CatsController',
+        ),
+      ),
+    ).toEqual(['GET /api/v1/cats/x']);
+  });
+
+  it.each([
+    ['without versioning', ''],
+    [
+      'under header versioning',
+      `app.enableVersioning({ type: VersioningType.HEADER, header: 'X-Api-Version' });`,
+    ],
+  ])('mounts two controllers of one file and one path %s, whatever their versions', (_l, call) => {
+    expect(
+      served(
+        versioned(
+          `app.setGlobalPrefix('api'); ${call}`,
+          `import { Controller, Get } from '@nestjs/common';
+           @Controller({ path: 'cats', version: '1' })
+           export class CatsV1Controller { @Get('x') x() {} }
+           @Controller({ path: 'cats', version: '2' })
+           export class CatsV2Controller { @Get('y') y() {} }`,
+          'CatsV1Controller, CatsV2Controller',
+        ),
+      ),
+    ).toEqual(['GET /api/cats/x', 'GET /api/cats/y']);
+  });
+
+  it('reads option keys written with escapes', () => {
+    expect(
+      served(
+        versioned(
+          String.raw`app.setGlobalPrefix('api', { \u0065xclude: ['esc/health'] });
+           app.enableVersioning({ type: VersioningType.URI, pr\u0065fix: false });`,
+          String.raw`import { Controller, Get } from '@nestjs/common';
+           @Controller({ \u0070ath: 'esc', \u0076ersion: '2' })
+           export class EscController {
+             @Get('x') x() {}
+             @Get('health') health() {}
+           }
+           // The path key written twice, once escaped: refused, as any repeated key is.
+           @Controller({ path: 'first', \u0070ath: 'second' })
+           export class TwiceController { @Get('x') x() {} }`,
+          'EscController, TwiceController',
+        ),
+      ),
+    ).toEqual(['GET /2/esc/health', 'GET /api/2/esc/x']);
+  });
+
+  it('versions an application that may return after enabling versioning', () => {
+    expect(
+      served(
+        versioned(
+          `app.enableVersioning();
+           if (process.env.SKIP) return;`,
+          `import { Controller, Get } from '@nestjs/common';
+           @Controller({ path: 'er', version: '1' })
+           export class ErController { @Get('x') x() {} }`,
+          'ErController',
+        ),
+      ),
+    ).toEqual(['GET /v1/er/x']);
+  });
+
+  it('reads @Version in a JavaScript controller', () => {
+    const { 'controllers.ts': _typescript, ...sources } = versioned(
+      `app.setGlobalPrefix('api'); app.enableVersioning();`,
+      '',
+      'JsController',
+    );
+    sources['controllers.js'] = `
+      import { Controller, Get, Version } from '@nestjs/common';
+      @Controller({ path: 'js', version: '1' })
+      export class JsController {
+        @Version('2')
+        @Get('x')
+        x() {}
+        @Get('y')
+        y() {}
+      }
+    `;
+    expect(served(sources)).toEqual(['GET /api/v1/js/y', 'GET /api/v2/js/x']);
+  });
+
+  it('serves a controller under the versioning of each application', () => {
+    const sources = versioned(
+      `app.setGlobalPrefix('api');
+       app.enableVersioning();`,
+      `import { Controller, Get } from '@nestjs/common';
+       @Controller({ path: 'cats', version: '1' })
+       export class CatsController { @Get('x') x() {} }`,
+      'CatsController',
+    );
+    // A second application of the same module, without versioning.
+    sources['worker.ts'] = bootstrap(
+      `const app = await NestFactory.create(AppModule);
+       app.setGlobalPrefix('api');
+       await app.listen(3001);`,
+    );
+    expect(served(sources)).toEqual(['GET /api/cats/x', 'GET /api/v1/cats/x']);
+  });
+
+  it.each([
+    ['a prefix of its own', `prefix: 'version-'`, 'GET /api/version-5/cats/x'],
+    ['no prefix', 'prefix: false', 'GET /api/5/cats/x'],
+  ])('writes the version with %s', (_label, option, expected) => {
+    expect(
+      served(
+        versioned(
+          `app.setGlobalPrefix('api');
+           app.enableVersioning({ type: VersioningType.URI, ${option} });`,
+          `import { Controller, Get } from '@nestjs/common';
+           @Controller({ path: 'cats', version: '5' })
+           export class CatsController { @Get('x') x() {} }`,
+          'CatsController',
+        ),
+      ),
+    ).toEqual([expected]);
+  });
+
+  it('keeps the version of an excluded route, without the prefix', () => {
+    expect(
+      served(
+        versioned(
+          `app.setGlobalPrefix('api', { exclude: ['cats/health'] });
+           app.enableVersioning({ type: VersioningType.URI });`,
+          `import { Controller, Get } from '@nestjs/common';
+           @Controller({ path: 'cats', version: '1' })
+           export class CatsController {
+             @Get('health') health() {}
+             @Get('other') other() {}
+           }`,
+          'CatsController',
+        ),
+      ),
+    ).toEqual(['GET /api/v1/cats/other', 'GET /v1/cats/health']);
+  });
+
+  it('records the path a client whose base URL holds the mount, version included, writes', () => {
+    const routes = mountedRoutes(
+      versioned(
+        `app.setGlobalPrefix('api', { exclude: ['cats/health'] });
+         app.enableVersioning();`,
+        `import { Controller, Get } from '@nestjs/common';
+         @Controller({ path: 'cats', version: '1' })
+         export class CatsController {
+           @Get('x') x() {}
+           @Get('health') health() {}
+         }`,
+        'CatsController',
+      ),
+    );
+    expect(routes.map((route) => [url(route), route.prefix, route.unmountedPrefix])).toEqual([
+      ['GET /api/v1/cats/x', 'api/v1/cats', 'cats'],
+      ['GET /v1/cats/health', 'v1/cats', 'cats'],
+    ]);
+  });
+
+  it('serves a version list with VERSION_NEUTRAL with and without the segment', () => {
+    expect(
+      served(
+        versioned(
+          `app.setGlobalPrefix('api');
+           app.enableVersioning({ type: VersioningType.URI, defaultVersion: ['1', VERSION_NEUTRAL] });`,
+          `import { Controller, Get, Version, VERSION_NEUTRAL } from '@nestjs/common';
+           @Controller('df')
+           export class DfController {
+             @Get('x') x() {}
+             @Version(VERSION_NEUTRAL) @Get('n') n() {}
+           }
+           @Controller({ path: 'dfn', version: VERSION_NEUTRAL })
+           export class DfnController { @Get('x') x() {} }
+           @Controller({ path: 'dfa', version: ['8', VERSION_NEUTRAL] })
+           export class DfaController { @Get('x') x() {} }`,
+          'DfController, DfnController, DfaController',
+        ),
+      ),
+    ).toEqual([
+      'GET /api/df/n',
+      'GET /api/df/x',
+      'GET /api/dfa/x',
+      'GET /api/dfn/x',
+      'GET /api/v1/df/x',
+      'GET /api/v8/dfa/x',
+    ]);
+  });
+
+  it.each([
+    ['header', `{ type: VersioningType.HEADER, header: 'X-Api-Version' }`],
+    ['media type', `{ type: VersioningType.MEDIA_TYPE, key: 'v=' }`],
+    ['custom', `{ type: VersioningType.CUSTOM, extractor: () => '1' }`],
+  ])('keeps the prefix and adds no segment under %s versioning', (_label, options) => {
+    expect(
+      served(
+        versioned(
+          `app.setGlobalPrefix('api');
+           app.enableVersioning(${options});`,
+          `import { Controller, Get } from '@nestjs/common';
+           @Controller({ path: 'cats', version: '1' })
+           export class CatsController { @Get('x') x() {} }`,
+          'CatsController',
+        ),
+      ),
+    ).toEqual(['GET /api/cats/x']);
+  });
+
+  it('gives an inherited handler its own version and the controller its version', () => {
+    expect(
+      served(
+        versioned(
+          `app.setGlobalPrefix('api');
+           app.enableVersioning({ type: VersioningType.URI });`,
+          `import { Controller, Get, Version as V } from '@nestjs/common';
+           import { BaseCrud } from './base';
+           @Controller({ path: 'inh', version: '6' })
+           export class InhController extends BaseCrud {
+             @V('9') @Get('own') own() {}
+           }`,
+          'InhController',
+          {
+            'base.ts': `
+              import { Get, Version } from '@nestjs/common';
+              export abstract class BaseCrud {
+                @Get('base-plain') basePlain() {}
+                @Version('7') @Get('base-seven') baseSeven() {}
+              }
+            `,
+          },
+        ),
+      ),
+    ).toEqual(['GET /api/v6/inh/base-plain', 'GET /api/v7/inh/base-seven', 'GET /api/v9/inh/own']);
+  });
+
+  it('reads @Version as Nest applies it', () => {
+    expect(
+      served(
+        versioned(
+          `app.setGlobalPrefix('api');
+           app.enableVersioning();`,
+          `import { Controller, Get, Version } from '@nestjs/common';
+           @Controller({ path: 'ed', version: '1' })
+           export class EdController {
+             @Version() @Get('empty') empty() {}
+             @Version @Get('bare') bare() {}
+             @Version('2') @Version('3') @Get('stacked') stacked() {}
+             @Version @Version('2') @Get('mixed') mixed() {}
+             @Version('2') @Get('dup') handler() {}
+             @Version('3') handler() {}
+             @Version('2') @Get('dup2') carried() {}
+             carried() {}
+             @Version('2') @Get('dup3') cleared() {}
+             @Version() cleared() {}
+           }
+           @Controller('plain')
+           export class PlainController { @Version('4') @Get('x') x() {} }`,
+          'EdController, PlainController',
+        ),
+      ),
+    ).toEqual([
+      // The later declaration of a method sets the version of the one Nest serves
+      // (`dup`), keeps the earlier one when it declares none (`dup2`), and clears
+      // it with an empty one (`dup3`).
+      'GET /api/v1/ed/bare',
+      'GET /api/v1/ed/dup3',
+      'GET /api/v1/ed/empty',
+      'GET /api/v2/ed/dup2',
+      'GET /api/v2/ed/mixed',
+      'GET /api/v2/ed/stacked',
+      'GET /api/v3/ed/dup',
+      'GET /api/v4/plain/x',
+    ]);
+  });
+
+  it('ignores versions when the application does not enable versioning', () => {
+    expect(
+      served(
+        versioned(
+          `app.setGlobalPrefix('api');`,
+          `import { Controller, Get, Version } from '@nestjs/common';
+           @Controller({ path: 'nv', version: '1' })
+           export class NvController { @Version('2') @Get('x') x() {} }`,
+          'NvController',
+        ),
+      ),
+    ).toEqual(['GET /api/nv/x']);
+  });
+
+  describe('keeps the URL it has when a version is not proven', () => {
+    const CATS_V1 = `
+      import { Controller, Get } from '@nestjs/common';
+      @Controller({ path: 'cats', version: '1' })
+      export class CatsController { @Get('x') x() {} }
+    `;
+
+    it.each([
+      ['a type held in a constant', `app.enableVersioning({ type: TYPE });`],
+      ['options held in a variable', `app.enableVersioning(OPTIONS);`],
+      ['options spread into the object', `app.enableVersioning({ ...OPTIONS });`],
+      ['a missing type', `app.enableVersioning({ prefix: 'v' });`],
+      ['an unknown kind', `app.enableVersioning({ type: VersioningType.OTHER });`],
+      [
+        'a prefix held in a constant',
+        `app.enableVersioning({ type: VersioningType.URI, prefix: PREFIX });`,
+      ],
+      ['a second call', `app.enableVersioning(); app.enableVersioning();`],
+      ['a call under a condition', `if (process.env.V) app.enableVersioning();`],
+      ['a call after startup', `await app.listen(3000); app.enableVersioning();`],
+      ['a call after a return', `if (process.env.X) return; app.enableVersioning();`],
+      [
+        'a call after a throw inside a loop',
+        `for (const x of [1]) { if (process.env.X) throw new Error('x'); } app.enableVersioning();`,
+      ],
+      [
+        'a call after a return inside a loop',
+        `for (const x of [1]) { if (process.env.X) return; } app.enableVersioning();`,
+      ],
+      ['a call chained on another', `app.useGlobalPipes().enableVersioning();`],
+      // Nest serves `/api//v1/cats/x`.
+      [
+        'a version prefix that doubles a slash',
+        `app.enableVersioning({ type: VersioningType.URI, prefix: '/v' });`,
+      ],
+    ])('for %s', (_label, call) => {
+      expect(
+        served(versioned(`app.setGlobalPrefix('api'); ${call}`, CATS_V1, 'CatsController')),
+      ).toEqual(['GET /cats/x']);
+    });
+
+    it.each([
+      [
+        'a continue of the loop around it',
+        `for (const port of [3000]) {
+           const app = await NestFactory.create(AppModule);
+           app.setGlobalPrefix('api');
+           if (process.env.SKIP) continue;
+           app.enableVersioning();
+           await app.listen(port);
+         }`,
+      ],
+      [
+        'a break out of the label around it',
+        `setup: {
+           const app = await NestFactory.create(AppModule);
+           app.setGlobalPrefix('api');
+           inner: { if (process.env.SKIP) break setup; }
+           app.enableVersioning();
+           await app.listen(3000);
+         }`,
+      ],
+      [
+        'a continue inside a switch',
+        `for (const port of [3000]) {
+           const app = await NestFactory.create(AppModule);
+           app.setGlobalPrefix('api');
+           switch (process.env.MODE) { case 'skip': continue; }
+           app.enableVersioning();
+           await app.listen(port);
+         }`,
+      ],
+    ])('for %s, which can skip the call', (_label, body) => {
+      const sources = versioned(`app.setGlobalPrefix('api');`, CATS_V1, 'CatsController');
+      sources['main.ts'] = bootstrap(body);
+      expect(served(sources)).toEqual(['GET /cats/x']);
+    });
+
+    it('for a versioning type of another namespace', () => {
+      const sources = versioned('', CATS_V1, 'CatsController');
+      sources['main.ts'] = application(
+        `app.setGlobalPrefix('api');
+         app.enableVersioning({ type: other.VersioningType.URI });`,
+        `import * as other from './other';`,
+      );
+      expect(served(sources)).toEqual(['GET /cats/x']);
+    });
+
+    it('for a versioning type the file declares itself', () => {
+      const sources = versioned(`app.setGlobalPrefix('api');`, CATS_V1, 'CatsController');
+      sources['main.ts'] = bootstrap(
+        `const VersioningType = { URI: 0 };
+         const app = await NestFactory.create(AppModule);
+         app.setGlobalPrefix('api');
+         app.enableVersioning({ type: VersioningType.URI });
+         await app.listen(3000);`,
+      );
+      expect(served(sources)).toEqual(['GET /cats/x']);
+    });
+
+    it('records an ambiguous decorator as an unreadable version before mounting', () => {
+      const file = 'cats.controller.ts';
+      const { tree } = parse(
+        file,
+        `import { Controller, Get } from '@nestjs/common';
+         import * as other from './other';
+         @Controller({ path: 'cats', version: '1' })
+         export class CatsController {
+           @other.Version('5') @Get('a') a() {}
+           @Get('b') b() {}
+         }`,
+      );
+      const [ambiguous, inherited] = extractNestRoutes(tree, file);
+      expect(ambiguous).toMatchObject({ handlerName: 'a', nestVersions: false });
+      expect(inherited).not.toHaveProperty('nestVersions');
+    });
+
+    it.each([
+      ['a handler version held in a constant', `@Version(V2) @Get('a') a() {}`, ['GET /cats/a']],
+      [
+        'an empty string in a version list',
+        `@Version(['2', '']) @Get('a') a() {}`,
+        ['GET /cats/a'],
+      ],
+      [
+        'one unreadable entry of a version list',
+        `@Version(['2', V2]) @Get('a') a() {}`,
+        ['GET /cats/a'],
+      ],
+      [
+        'a VERSION_NEUTRAL of another module',
+        `@Version(VERSION_NEUTRAL) @Get('a') a() {}`,
+        ['GET /cats/a'],
+      ],
+      // Either may re-export Nest's decorator.
+      ['a Version of another module', `@Other('5') @Get('a') a() {}`, ['GET /cats/a']],
+      ['a Version of another namespace', `@other.Version('5') @Get('a') a() {}`, ['GET /cats/a']],
+    ])('for %s, and only for that route', (_label, handler, kept) => {
+      expect(
+        served(
+          versioned(
+            `app.setGlobalPrefix('api'); app.enableVersioning();`,
+            `import { Controller, Get, Version } from '@nestjs/common';
+             import * as other from './other';
+             import { VERSION_NEUTRAL, Version as Other } from './other';
+             const V2 = '2';
+             @Controller({ path: 'cats', version: '1' })
+             export class CatsController {
+               ${handler}
+               @Get('b') b() {}
+             }`,
+            'CatsController',
+          ),
+        ),
+      ).toEqual([...kept, 'GET /api/v1/cats/b'].sort());
+    });
+
+    it('for a Version the file declares itself, and only for that route', () => {
+      expect(
+        served(
+          versioned(
+            `app.setGlobalPrefix('api'); app.enableVersioning();`,
+            `import { Controller, Get } from '@nestjs/common';
+             function Version(_version: string): MethodDecorator {
+               return () => undefined;
+             }
+             @Controller({ path: 'cats', version: '1' })
+             export class CatsController {
+               @Version('2') @Get('a') a() {}
+               @Get('b') b() {}
+             }`,
+            'CatsController',
+          ),
+        ),
+      ).toEqual(['GET /api/v1/cats/b', 'GET /cats/a']);
+    });
+
+    it('for a decorator imported as Version from another module', () => {
+      expect(
+        served(
+          versioned(
+            `app.setGlobalPrefix('api'); app.enableVersioning();`,
+            `import { Controller, Get } from '@nestjs/common';
+             import { ApiVersion as Version } from './other';
+             @Controller({ path: 'cats', version: '1' })
+             export class CatsController {
+               @Version('2') @Get('a') a() {}
+               @Get('b') b() {}
+             }`,
+            'CatsController',
+          ),
+        ),
+      ).toEqual(['GET /api/v1/cats/b', 'GET /cats/a']);
+    });
+
+    it('for a controller version held in a constant, and only for that controller', () => {
+      expect(
+        served(
+          versioned(
+            `app.setGlobalPrefix('api'); app.enableVersioning();`,
+            `import { Controller, Get, Version } from '@nestjs/common';
+             const V1 = '1';
+             @Controller({ path: 'cats', version: V1 })
+             export class CatsController {
+               @Get('x') x() {}
+               @Version('2') @Get('y') y() {}
+             }
+             @Controller({ path: 'dogs', version: '1' })
+             export class DogsController { @Get('x') x() {} }`,
+            'CatsController, DogsController',
+          ),
+        ),
+      ).toEqual(['GET /api/v1/dogs/x', 'GET /api/v2/cats/y', 'GET /cats/x']);
+    });
+
+    it('for a default version held in a constant, and only where it applies', () => {
+      expect(
+        served(
+          versioned(
+            `app.setGlobalPrefix('api');
+             app.enableVersioning({ type: VersioningType.URI, defaultVersion: DEFAULT });`,
+            `import { Controller, Get } from '@nestjs/common';
+             @Controller('cats')
+             export class CatsController { @Get('x') x() {} }
+             @Controller({ path: 'dogs', version: '3' })
+             export class DogsController { @Get('x') x() {} }`,
+            'CatsController, DogsController',
+          ),
+        ),
+      ).toEqual(['GET /api/v3/dogs/x', 'GET /cats/x']);
+    });
+
+    it('for a local VERSION_NEUTRAL that shadows the import inside bootstrap()', () => {
+      // versioned() places the setup inside bootstrap() and the import at module scope.
+      expect(
+        served(
+          versioned(
+            `const VERSION_NEUTRAL = '7';
+             app.setGlobalPrefix('api');
+             app.enableVersioning({ type: VersioningType.URI, defaultVersion: VERSION_NEUTRAL });`,
+            `import { Controller, Get } from '@nestjs/common';
+             @Controller('cats')
+             export class CatsController { @Get('x') x() {} }
+             @Controller({ path: 'dogs', version: '3' })
+             export class DogsController { @Get('x') x() {} }`,
+            'CatsController, DogsController',
+          ),
+        ),
+      ).toEqual(['GET /api/v3/dogs/x', 'GET /cats/x']);
+    });
+
+    it('for two controllers of one file and one path that declare different versions', () => {
+      expect(
+        served(
+          versioned(
+            `app.setGlobalPrefix('api'); app.enableVersioning();`,
+            `import { Controller, Get } from '@nestjs/common';
+             @Controller({ path: 'cats', version: '1' })
+             export class CatsV1Controller { @Get('x') x() {} }
+             @Controller({ path: 'cats', version: '2' })
+             export class CatsV2Controller { @Get('y') y() {} }`,
+            'CatsV1Controller, CatsV2Controller',
+          ),
+        ),
+      ).toEqual(['GET /cats/x', 'GET /cats/y']);
+    });
   });
 });

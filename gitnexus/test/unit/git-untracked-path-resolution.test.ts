@@ -5,7 +5,8 @@
  * reported a clean tree as partial/unknown (CLI exit 1) instead of exit 0.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { chmodSync, existsSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, existsSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { createTempDirPool } from '../helpers/temp-dir-pool.js';
 import { commitAll, initGitRepo } from '../helpers/temp-git-repo.js';
@@ -43,7 +44,7 @@ const seedRepo = (): string => {
 };
 
 // POSIX only: symlinks and mode bits do not model Windows `git.exe` lookup.
-describe.skipIf(process.platform === 'win32')('listUntrackedPaths git resolution', () => {
+describe.skipIf(process.platform === 'win32')('Git executable resolution', () => {
   afterEach(() => {
     process.env.PATH = originalPath;
   });
@@ -55,6 +56,33 @@ describe.skipIf(process.platform === 'win32')('listUntrackedPaths git resolution
     symlinkSync(realGit(), path.join(bin, 'git'));
     process.env.PATH = bin;
     expect(listUntrackedPaths(repo)).toEqual(['extra.ts']);
+  });
+
+  it('uses an absolute Git executable for linked worktree checks and rejects relative PATH entries', async () => {
+    const { linkedAnalysisSource } = await import('../../src/storage/git.js');
+    const repo = seedRepo();
+    const linked = path.join(tempDirs.dir(), 'linked');
+    const git = realGit();
+    execFileSync(git, ['worktree', 'add', '-q', '--detach', linked, 'HEAD'], { cwd: repo });
+    const bin = tempDirs.dir();
+    symlinkSync(git, path.join(bin, 'git'));
+    process.env.PATH = `"${bin}"`;
+    expect(linkedAnalysisSource(repo, linked)).toBe(realpathSync(linked));
+
+    process.env.PATH = path.relative(process.cwd(), bin);
+    expect(() => linkedAnalysisSource(repo, linked)).toThrow(/Git executable not found on PATH/);
+  });
+
+  it('rejects a source that is not a linked worktree of the repo', async () => {
+    const { linkedAnalysisSource } = await import('../../src/storage/git.js');
+    const repo = seedRepo();
+    const bin = tempDirs.dir();
+    symlinkSync(realGit(), path.join(bin, 'git'));
+    process.env.PATH = bin;
+    // same path as repo => not a linked worktree
+    expect(() => linkedAnalysisSource(repo, repo)).toThrow(
+      /Expected a linked source worktree of the destination repository/,
+    );
   });
 
   it('fails closed when PATH has no git', async () => {

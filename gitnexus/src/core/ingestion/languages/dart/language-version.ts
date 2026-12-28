@@ -1,5 +1,6 @@
 import type { ParsedFile, Range } from 'gitnexus-shared';
 import { nodeToCapture, sourceRangeKey, type SyntaxNode } from '../../utils/ast-helpers.js';
+import { dartPartDirectives, type DartPartDirectives } from './library-parts.js';
 
 /** A null check on the list and a check on its selected element are independent. */
 export interface DartIndexGuards {
@@ -12,6 +13,7 @@ export interface DartIndexGuards {
 /** Per-tree facts collected during capture and shared with the resolver. */
 interface DartLanguageVersionState {
   readonly override?: string;
+  readonly partDirectives?: DartPartDirectives;
   readonly wildcards: boolean;
   /** A `_` binder asked and no file override answered: the capture depends on
    * the language version supplied by the caller. */
@@ -31,6 +33,7 @@ let latestCapture: { readonly filePath: string; readonly state: DartLanguageVers
 /** Plain data carried on `ParsedFile.captureSideChannel`. */
 export interface DartCaptureSideChannel {
   readonly kind: 'dart';
+  readonly partDirectives?: DartPartDirectives;
   /** Explicit file version survives package changes and cached resolution. */
   readonly languageVersionOverride?: string;
   readonly packageLanguageVersionSensitive?: true;
@@ -77,6 +80,7 @@ function versionState(root: SyntaxNode, version: string): DartLanguageVersionSta
   const override = leadingVersion(root);
   return {
     override,
+    partDirectives: dartPartDirectives(root),
     wildcards: dartVersionHasWildcardVariables(override ?? version),
     packageSensitive: false,
   };
@@ -115,10 +119,13 @@ export function collectDartCaptureSideChannel(
   filePath: string,
 ): DartCaptureSideChannel | undefined {
   if (latestCapture?.filePath !== filePath) return undefined;
-  const { override, packageSensitive, indexedCalls, guardedIndexes } = latestCapture.state;
-  if (!override && !packageSensitive && !indexedCalls && !guardedIndexes) return undefined;
+  const { override, packageSensitive, indexedCalls, guardedIndexes, partDirectives } =
+    latestCapture.state;
+  if (!override && !packageSensitive && !indexedCalls && !guardedIndexes && !partDirectives)
+    return undefined;
   return {
     kind: 'dart',
+    ...(partDirectives && { partDirectives }),
     ...(override && { languageVersionOverride: override }),
     ...(packageSensitive && { packageLanguageVersionSensitive: true }),
     ...(indexedCalls && { indexedCalls }),

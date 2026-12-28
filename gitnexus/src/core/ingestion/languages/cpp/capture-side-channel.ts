@@ -4,7 +4,7 @@
  * `emitCppScopeCaptures` populates several MODULE-LEVEL maps as a side effect
  * that are NOT part of the returned `ParsedFile`'s scopes/defs:
  *
- *   - `argInfoBySite` / `noAdlSites`            (adl.ts)
+ *   - `argInfoBySite` / `noAdlSites` / `headerCallbacks` (adl.ts)
  *   - `inlineNamespaceRangesByFile`             (inline-namespaces.ts)
  *   - `fileLocalNames` / `anonymousNamespaceRangesByFile` (file-local-linkage.ts)
  *   - `dependentBasesByFile` / `dependentPackBaseClassesByFile` (two-phase-lookup.ts)
@@ -111,6 +111,7 @@ export function collectCppCaptureSideChannel(filePath: string): CppCaptureSideCh
     ctad.sites.length > 0 || ctad.classShapes.length > 0 || ctad.deductionGuides.length > 0;
 
   const isEmpty =
+    !adl.callbacks &&
     adl.argInfoBySite.length === 0 &&
     adl.noAdlSites.length === 0 &&
     inlineNamespaceRanges.length === 0 &&
@@ -120,6 +121,8 @@ export function collectCppCaptureSideChannel(filePath: string): CppCaptureSideCh
     twoPhase.dependentPackBaseClasses.length === 0 &&
     memberLookup.baseEdges.length === 0 &&
     memberLookup.memberUsings.length === 0 &&
+    !memberLookup.typeNames?.length &&
+    !memberLookup.classFriends?.length &&
     usingDeclarations.length + indexSpecializations.length + indexDeclarations.length === 0 &&
     implicitObjects === undefined &&
     !hasCtad;
