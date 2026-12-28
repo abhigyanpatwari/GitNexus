@@ -203,7 +203,15 @@ export function immutableAliasTarget(
     const claim = lookupNameClaim(scope, original, scopes, { purpose: 'value', position: at });
     if (claim.status === 'blocked' || (mayRead && !mayRead(scope, at, claim))) return;
     const next = claim.typeBinding?.bindingRange;
-    if (!next || claim.scope?.filePath !== file || !aliases[sourceRangeKey(next)]) return claim;
+    // Imported bindings can carry a range in the exporting file. Comparing
+    // that range to this file's aliases could match an unrelated declaration.
+    if (
+      !next ||
+      claim.imports.length ||
+      claim.scope?.filePath !== file ||
+      !aliases[sourceRangeKey(next)]
+    )
+      return claim;
     scope = claim.scope.id;
     at = next;
   }

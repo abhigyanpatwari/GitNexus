@@ -799,6 +799,58 @@ export function four() { undef().read() }`,
   );
 });
 
+it('applies omitted void prefixes to fluent calls and grouped overloads', async () => {
+  await assertCachedCalls(
+    {
+      'lib.ts': `type Done = void | string;
+export class Flow {
+  read() {}
+  union(done: void | string, ...xs: []) { return this; }
+  group(done: (void), ...xs: string[]) { return this; }
+  tuple(done: (void), ...xs: [void | number]) { return this; }
+  alias(done: Done, ...xs: []) { return this; }
+  later(done: void | string, ...xs: [number]) { return this; }
+  absorbed(done: void | unknown, ...xs: []) { return this; }
+  callback(done: () => void, ...xs: []) { return this; }
+}
+export class First { read() {} }
+export class Second { read() {} }
+export function pick(done: (void), ...xs: []): First;
+export function pick(): Second;
+export function pick(...xs: unknown[]): First | Second { throw 1; }`,
+      'app.ts': `import { Flow, pick } from './lib.js';
+export function union(f: Flow) { f.union().read(); }
+export function group(f: Flow) { f.group().read(); }
+export function tuple(f: Flow) { f.tuple().read(); }
+export function alias(f: Flow) { f.alias().read(); }
+export function later(f: Flow) { f.later().read(); }
+export function absorbed(f: Flow) { f.absorbed().read(); }
+export function callback(f: Flow) { f.callback().read(); }
+export function selected() { pick().read(); }`,
+    },
+    [
+      ...['union', 'group', 'tuple', 'alias'].flatMap((name) => [
+        `Function:app.ts:${name} -> Method:lib.ts:Flow.${name}`,
+        `Function:app.ts:${name} -> Method:lib.ts:Flow.read#0`,
+      ]),
+      'Function:app.ts:selected -> Function:lib.ts:pick',
+      'Function:app.ts:selected -> Method:lib.ts:First.read#0',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (!usedWorkerPool) return;
+      const { sites } = compilerReport(repoPath, [
+        'app.ts:6:35 TS2554',
+        'app.ts:7:38 TS2554',
+        'app.ts:8:38 TS2554',
+      ]).CALLS;
+      assert.deepEqual(
+        sites.filter(({ start }) => start === '9:29').map(({ target }) => target),
+        ['lib.ts#12:21', 'lib.ts#14:7'],
+      );
+    },
+  );
+});
+
 it('keeps fixed array parameters distinct from scalar overload contracts', async () => {
   await assertContracts(
     {

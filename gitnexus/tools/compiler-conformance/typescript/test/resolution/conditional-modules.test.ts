@@ -788,11 +788,21 @@ export function render() { return app() + api() + lib(); }
         exports: {
           '.': './public.mjs',
           './api': './two%20words.mjs',
+          './native': './dir\\draw.mjs',
+          './nested/*': './dir\\*.mjs',
+          './query-path': './dir\\draw.mjs?cache',
           './padded': ['./public.mjs ', './two%20words.mjs'],
           './files/*': './*.mjs',
         },
       }),
       'entry.mts': source,
+      'dir/draw.mts': draw,
+      'slash.mts': `import { draw } from '@demo/host/native';
+export function render() { return draw(); }`,
+      'star.mts': `import { draw } from '@demo/host/nested/draw';
+export function render() { return draw(); }`,
+      'unresolved.mts': `import { draw } from '@demo/host/query-path';
+export function render() { return draw(); }`,
       'pattern.mts': `import { draw } from '@demo/host/files/two%20words';
 export function render() { return draw(); }
 `,
@@ -810,6 +820,7 @@ export function render() { return draw(); }
     const { pipeline } = await compareProject(root, {}, [
       'nested/entry.mts:1:28 TS2307',
       'nested/entry.mts:2:28 TS2307',
+      'unresolved.mts:1:21 TS2307',
     ]);
     const targets = [
       ['entry.mts', 'packages/tool/index.mts'],
@@ -818,6 +829,8 @@ export function render() { return draw(); }
       ['literal.mts', 'two%20words.mts'],
       ['nested/entry.mts', 'packages/tool/index.mts'],
       ['pattern.mts', 'two%20words.mts'],
+      ['slash.mts', 'dir/draw.mts'],
+      ['star.mts', 'dir/draw.mts'],
     ];
     assert.deepEqual(
       edgeIds(pipeline.graph, 'IMPORTS'),

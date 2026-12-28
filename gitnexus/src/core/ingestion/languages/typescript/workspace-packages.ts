@@ -751,7 +751,7 @@ export function nativePackageSubpath(
   fromFile?: string,
 ) {
   const esm = loader === 'import';
-  const value = esm ? nodeUrlPath(subpath)?.replaceAll('\\', '/') : subpath;
+  const value = esm ? nodeUrlPath(subpath) : subpath;
   if (!value || (esm && directoryRequest.test(value))) return;
   if (fromFile && value.startsWith('/')) return value.slice(1);
   if (!fromFile && !value.includes('/') && value !== '.' && value !== '..') return value;
@@ -1513,7 +1513,7 @@ function collectImports(node: unknown, dir: string): SubpathMap | undefined {
 }
 
 const encodedSeparator = /%(?:2f|5c)/i;
-const urlSyntax = /[?#%\t\r\n]/;
+const urlSyntax = /[?#%\t\r\n\\]/;
 const invalidPackageSegment = /(?:^|\/)(?:\.{1,2}|node_modules)(?:\/|$)/i;
 
 function urlPathname(value: string) {
@@ -1521,7 +1521,7 @@ function urlPathname(value: string) {
   return suffix === -1 ? value : value.slice(0, suffix);
 }
 
-/** Node decodes a file URL once. TypeScript probes the literal target. */
+/** Node decodes a file URL once. TypeScript normalizes separators without URL decoding. */
 export function nodeUrlPath(value: string): string | null {
   // A relative URL follows a non-empty base. Strip trailing C0 and space
   // before the query split. Percent-encoded whitespace is part of the path.
@@ -1529,7 +1529,8 @@ export function nodeUrlPath(value: string): string | null {
   while (end && value.codePointAt(end - 1) <= 32) end--;
   const trimmed = value.slice(0, end);
   if (!urlSyntax.test(trimmed)) return trimmed;
-  const path = urlPathname(trimmed.replaceAll(/[\t\r\n]/g, ''));
+  // A file URL treats a literal backslash as a separator. Encoded separators remain invalid.
+  const path = urlPathname(trimmed.replaceAll(/[\t\r\n]/g, '')).replaceAll('\\', '/');
   if (!path.includes('%')) return path;
   if (encodedSeparator.test(path)) return null;
   try {
@@ -1552,7 +1553,8 @@ function canExpandDecodedPattern(entry: PackageFileTarget, stem: string) {
 function plainFileTarget(entry: string, conditions: PackageConditions, stem?: string) {
   if (stem === undefined || !entry.includes('*')) return entry;
   const target = substitutePackageStar(entry, stem);
-  if (conditions.typescript || plainPackageStem(stem)) return target;
+  if (plainPackageStem(stem)) return target;
+  if (conditions.typescript) return target.replaceAll('\\', '/');
   if (conditions.loader === 'require' && encodedSeparator.test(target)) return null;
   return nodeUrlPath(target);
 }
@@ -1566,7 +1568,8 @@ function selectedFileTarget(
 ) {
   let dir = entry.dir ?? '';
   let literal = entry.literal;
-  if (conditions.typescript) return joinRepoPath(dir, substitutePackageStar(literal, stem));
+  if (conditions.typescript)
+    return joinRepoPath(dir, substitutePackageStar(literal, stem).replaceAll('\\', '/'));
   let path = entry.urlPath;
   if (path === undefined) return undefined;
   if (stem !== undefined) {

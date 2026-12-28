@@ -1,6 +1,7 @@
 import type { TypeParameter } from 'gitnexus-shared';
 import type { CallNullMode } from './global-declarations.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { syntaxOffsets, withoutTypeComments } from '../../utils/type-parameters.js';
 import { unwrapTransparentReceiver } from '../../utils/call-analysis.js';
 import { decodeStringLiteral } from '../../utils/ecmascript-literals.js';
 import {
@@ -424,6 +425,39 @@ export function literalValue(spelling: string): string | number | bigint | boole
 export function isLiteralParameter(type: string): boolean {
   const annotation = type.trim();
   return annotation === 'null' || literalValue(annotation) !== undefined;
+}
+
+export function primitiveAlternatives(spelling: string) {
+  const text = withoutTypeComments(spelling).trim();
+  if (!text.includes('|') && !text.startsWith('(')) return [text];
+  // A primitive union allows initial pipes and arbitrary grouping. Split only
+  // at tokens outside literals. Callers check every arm before using the list.
+  const parts: string[] = [];
+  let start = 0;
+  for (const i of syntaxOffsets(text)) {
+    const ch = text[i];
+    if (ch !== '|' && ch !== '(' && ch !== ')') continue;
+    const part = text.slice(start, i).trim();
+    if (part) parts.push(part);
+    start = i + 1;
+  }
+  const tail = text.slice(start).trim();
+  if (tail || !parts.length) parts.push(tail);
+  return parts;
+}
+
+/** Before binding, an alias may absorb void through any or unknown. */
+export function writtenVoidParameter(type?: string | null): boolean {
+  if (type === 'void') return true;
+  if (!type?.includes('void')) return false;
+  const arms = primitiveAlternatives(type);
+  return (
+    arms.includes('void') &&
+    arms.every(
+      (arm) =>
+        arm !== 'any' && arm !== 'unknown' && (isTypeKeyword(arm) || isLiteralParameter(arm)),
+    )
+  );
 }
 
 function acceptsArrow(annotation: string, arity: number): boolean | undefined {

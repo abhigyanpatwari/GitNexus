@@ -35,6 +35,7 @@
  */
 
 import type { Callsite, SymbolDefinition } from 'gitnexus-shared';
+import { writtenVoidParameter } from './argument-evidence.js';
 import { writtenRestAllowsEmpty } from './tuple-elements.js';
 
 // Keep the written prefix for full signature checks. An alias or an
@@ -42,7 +43,7 @@ import { writtenRestAllowsEmpty } from './tuple-elements.js';
 function needsRestLookup(def: SymbolDefinition, supplied: number, minimum: number) {
   const types = def.declaredParameterTypes;
   if (!types || types.length <= minimum) return false;
-  for (let i = supplied; i < minimum; i++) if (types[i] !== 'void') return false;
+  for (let i = supplied; i < minimum; i++) if (!writtenVoidParameter(types[i])) return false;
   return writtenRestAllowsEmpty(types[types.length - 1]) === undefined;
 }
 

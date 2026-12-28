@@ -22,6 +22,13 @@ describe('JSDoc text helpers', () => {
     });
   });
 
+  it('declines a quoted constraint opened by an invalid escape and keeps Unicode names', () => {
+    const malformed = String.raw`{ \'a' } T`;
+    expect(extractBalancedBraces(malformed, 0)).toBeNull();
+    const name = String.raw`{\u0041} T`;
+    expect(extractBalancedBraces(name, 0)?.content).toBe(String.raw`\u0041`);
+  });
+
   it('keeps real import names after inline and fenced examples', () => {
     const text = [
       '/** Example `@import { Wrong } from "x"`',

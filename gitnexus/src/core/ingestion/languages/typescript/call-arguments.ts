@@ -77,6 +77,7 @@ import {
   isLiteralParameter,
   isTypeKeyword,
   literalValue,
+  primitiveAlternatives,
   type ArgumentCompatibility,
   type ArgumentEvidence,
   type CallEvidence,
@@ -1870,8 +1871,7 @@ function fluentDeclaration(
     const method = methods.byOwner.get(id)?.get(call.name);
     if (method === undefined) continue;
     if (!method || (method.parameterCount === 0 && call.arity === 0)) return;
-    const wrongCount =
-      !hasSpreadArguments(call) && typescriptArityCompatibility(method, call) === 'incompatible';
+    const wrongCount = !hasSpreadArguments(call) && rejectsArgumentCount(method, call, indexes);
     const selected = wrongCount ? null : selectProjectOverload([method], call, indexes);
     return { owner, method, selected };
   }
@@ -4363,25 +4363,6 @@ function bindingSpelling(
   if (arg.union?.length === 1) return resolveName(arg.union[0]);
   if (arg.union) return arg.union.map((part) => resolveName(part) ?? '');
   return resolveName(spelling);
-}
-
-function primitiveAlternatives(spelling: string) {
-  const text = withoutTypeComments(spelling).trim();
-  if (!text.includes('|') && !text.startsWith('(')) return [text];
-  // A primitive union allows initial pipes and arbitrary grouping. Split only
-  // at tokens outside literals. Callers check every arm before using the list.
-  const parts: string[] = [];
-  let start = 0;
-  for (const i of syntaxOffsets(text)) {
-    const ch = text[i];
-    if (ch !== '|' && ch !== '(' && ch !== ')') continue;
-    const part = text.slice(start, i).trim();
-    if (part) parts.push(part);
-    start = i + 1;
-  }
-  const tail = text.slice(start).trim();
-  if (tail || !parts.length) parts.push(tail);
-  return parts;
 }
 
 function unionArgument(parts: readonly string[], assigned: string) {

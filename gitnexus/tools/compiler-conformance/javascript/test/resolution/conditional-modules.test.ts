@@ -1608,6 +1608,7 @@ it('keeps Node package URLs distinct from direct require paths', async () => {
         type: 'module',
         name: 'palette',
         imports: {
+          '#nested': './dir\\paint.js',
           '#fragment': './paint.js#test',
           '#invalid': ['../escape.js', './fallback.js'],
           '#missing': ['./missing.js', './decoy.js'],
@@ -1629,6 +1630,8 @@ it('keeps Node package URLs distinct from direct require paths', async () => {
           './missing': ['./missing.js', './decoy.js'],
           './percent': './100%25.js',
           './controls': './pub\tlic.js\u001f',
+          './folder/*': './dir\\*.js?cache',
+          './malformed': ['./dir%5Cpaint.js', './decoy.js'],
           './before-fragment': './public.js #test',
           './mask/*': './%2A.js',
           './exact/node_modules': './public.js',
@@ -1654,6 +1657,8 @@ it('keeps Node package URLs distinct from direct require paths', async () => {
       'node%5Fmodules/item.js': draw,
     };
     const specifiers = [
+      '#nested',
+      'palette/folder/paint',
       '#fragment',
       '#invalid',
       '#missing',
@@ -1687,7 +1692,13 @@ it('keeps Node package URLs distinct from direct require paths', async () => {
       './paint.js/%2e',
       './paint.js/#extra',
     ];
-    const rejected = ['#malformed', 'palette/slash', '#files/node%5Fmodules', 'palette/'];
+    const rejected = [
+      '#malformed',
+      'palette/malformed',
+      'palette/slash',
+      '#files/node%5Fmodules',
+      'palette/',
+    ];
     for (const [i, name] of [...specifiers, ...rejected].entries()) {
       files['entry-' + i + '.mjs'] =
         `import { draw } from '${name}';\nexport function render() { return draw(); }\n`;
@@ -1697,6 +1708,8 @@ it('keeps Node package URLs distinct from direct require paths', async () => {
     writeFixtureRepo(root, files);
     const expected = nodeTargets(root, specifiers);
     assert.deepEqual(expected, [
+      ['dir/paint.js', 'dir/paint.js'],
+      ['dir/paint.js', 'dir/paint.js'],
       ['paint.js', 'paint.js'],
       ['fallback.js', 'fallback.js'],
       [null, 'MODULE_NOT_FOUND'],
@@ -1734,6 +1747,7 @@ it('keeps Node package URLs distinct from direct require paths', async () => {
       [null, null],
       ['ERR_INVALID_MODULE_SPECIFIER', 'ERR_INVALID_MODULE_SPECIFIER'],
       ['ERR_INVALID_MODULE_SPECIFIER', 'ERR_INVALID_MODULE_SPECIFIER'],
+      ['ERR_INVALID_MODULE_SPECIFIER', 'ERR_INVALID_MODULE_SPECIFIER'],
       ['ERR_PACKAGE_PATH_NOT_EXPORTED', 'ERR_PACKAGE_PATH_NOT_EXPORTED'],
     ]);
     const selected: [string, string][] = [];
@@ -1741,7 +1755,7 @@ it('keeps Node package URLs distinct from direct require paths', async () => {
       if (esm) selected.push(['entry-' + i + '.mjs', esm]);
       if (common !== 'MODULE_NOT_FOUND') selected.push(['entry-' + i + '.cjs', common]);
     }
-    assert.equal(selected.length, 37);
+    assert.equal(selected.length, 41);
     await assertModuleCalls(root, selected);
   } finally {
     await rm(root, { recursive: true, force: true });

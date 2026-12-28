@@ -452,3 +452,36 @@ describe('JavaScript call-result variable binding (Tier 2b)', () => {
     expect(saveCall).toBeDefined();
   });
 });
+
+it('keeps an inner class ahead of an outer JSDoc typedef for arrays and references', async () => {
+  await assertCachedCalls(
+    {
+      'app.js': `/** @typedef {string} User */
+export function outer() {
+  class User { save(){} }
+  /** @param {User[]} users */
+  function inner(users){ return users[0].save(); }
+  /** @param {User} user */
+  function one(user){ return user.save(); }
+}
+export function other() {
+  const User = { save() {} };
+  /** @param {User[]} users */
+  function read(users) { return users[0].trim(); }
+}`,
+    },
+    [
+      'Function:app.js:outer.inner@4:2 -> Method:app.js:User.save#0',
+      'Function:app.js:outer.one@6:2 -> Method:app.js:User.save#0',
+    ],
+    ({ graph }) => {
+      const owners = Array.from(graph.iterRelationshipsByType('USES'), (edge) => edge.id).filter(
+        (id) => id.includes('->Class:app.js:User:'),
+      );
+      assert.deepEqual(owners.sort(compareCodeUnits), [
+        'rel:USES:Function:app.js:outer.inner@4:2->Class:app.js:User:4:14:4:18',
+        'rel:USES:Function:app.js:outer.one@6:2->Class:app.js:User:6:14:6:18',
+      ]);
+    },
+  );
+});

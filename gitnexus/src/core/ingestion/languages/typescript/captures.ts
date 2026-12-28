@@ -1448,14 +1448,18 @@ function recordCallableType(
   } else facts.annotatedCallables[key] = 'indirect';
 }
 
+function valueAliasName(target: SyntaxNode) {
+  return target.type === 'identifier'
+    ? canonicalTypeScriptName(target.text)
+    : qualifiedHeritageName(target);
+}
+
 function recordValueAlias(target: SyntaxNode, anchor: Capture, facts: ReceiverFacts) {
-  const name =
-    target.type === 'identifier'
-      ? canonicalTypeScriptName(target.text)
-      : qualifiedHeritageName(target);
+  const name = valueAliasName(target);
   if (!name) return;
   facts.valueAliases ??= {};
   facts.valueAliases[sourceRangeKey(anchor.range)] = name;
+  return name;
 }
 
 function captureClassQuery(annotation: SyntaxNode, grouped: Record<string, Capture>) {
@@ -1490,26 +1494,20 @@ function captureValueAlias(
   if (kind !== 'const' && kind !== 'let') return;
   const value = declared.childForFieldName('value');
   const target = value?.type === 'instantiation_expression' ? codeChildren(value)[0] : value;
-  if (target) recordValueAlias(target, anchor, facts);
+  const alias = target && recordValueAlias(target, anchor, facts);
   const annotation = declared.childForFieldName('type');
   if (!annotation) return;
   const type = unwrappedType(annotation.lastNamedChild);
+  const source = type?.type === 'type_query' && codeChildren(type)[0];
   if (
+    source &&
     kind === 'const' &&
-    type?.type === 'type_query' &&
     (target?.type === 'identifier' || target?.type === 'member_expression')
   )
     captureClassQuery(type, grouped);
-  if (target?.type !== 'identifier' && target?.type !== 'call_expression') return;
+  if (!alias && target?.type !== 'call_expression') return;
   // `const copy: typeof fn = fn` preserves the source signature.
-  if (type?.type === 'type_query' && value?.type === 'identifier') {
-    const source = codeChildren(type)[0];
-    if (
-      source?.type === 'identifier' &&
-      canonicalTypeScriptName(source.text) === canonicalTypeScriptName(value.text)
-    )
-      return;
-  }
+  if (alias && target === value && source && alias === valueAliasName(source)) return;
   recordCallableType(type, anchor, facts);
 }
 

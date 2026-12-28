@@ -5,6 +5,7 @@ import {
   soleBindingDefinition,
   type Range,
   type ReferenceSite,
+  type Scope,
   type ScopeId,
   type SourcePosition,
   type SymbolDefinition,
@@ -84,7 +85,7 @@ function namespacePredicateTarget(
   const file = edge.namespaceTargetFile ?? edge.targetFile;
   if (!file || !importNameFiltersAllow(edge.nameFilters, member)) return;
   const published = indexes.moduleExports?.get(file, member);
-  if (published && !published.typeOnly && published.def?.type === 'Function') return published.def;
+  if (published && !published.typeOnly) return published.def;
 }
 
 type PredicateUse = { name: string; scope: ScopeId; position: SourcePosition };
@@ -93,7 +94,7 @@ function declaredPredicateTarget(
   test: PredicateUse,
   workspace: Workspace,
   indexes: ScopeResolutionIndexes,
-  visit?: (file: string, at: Range) => boolean,
+  visit: (file: string, at: Range) => boolean,
 ) {
   const { name, scope, position } = test;
   if (name.includes('.')) return namespacePredicateTarget(name, scope, position, indexes);
@@ -103,28 +104,36 @@ function declaredPredicateTarget(
   // Check the finalized name claim first. A hoisted local function can
   // shadow a const whose initializer copied a predicate from another file.
   const claim = lookupNameClaim(scope, name, indexes, options);
+  if (claim.status === 'blocked') return;
+  if (claim.imports.length) return soleBindingDefinition(claim.bindings);
   const at = claim.typeBinding?.bindingRange;
-  if (!at || !claim.scope || claim.status === 'blocked') return;
-  const file = claim.scope.filePath;
+  if (at && claim.scope) return copiedPredicateTarget(claim.scope, at, workspace, indexes, visit);
+}
+
+function copiedPredicateTarget(
+  scope: Scope,
+  at: Range,
+  workspace: Workspace,
+  indexes: ScopeResolutionIndexes,
+  visit: (file: string, at: Range) => boolean,
+) {
+  const file = scope.filePath;
   const aliases = workspace.get(file)?.valueAliases;
   if (!aliases) return;
-  const original = immutableAliasTarget(
-    claim.scope.id,
-    at,
-    indexes,
-    file,
-    aliases,
-    visit && ((_, position) => visit(file, position)),
+  const original = immutableAliasTarget(scope.id, at, indexes, file, aliases, (_, position) =>
+    visit(file, position),
   );
   if (!original) return;
-  if ('qualified' in original)
+  if ('qualified' in original) {
+    if (!visit(file, original.at)) return;
     return namespacePredicateTarget(original.qualified, original.scope, original.at, indexes);
+  }
   return soleBindingDefinition(original.bindings);
 }
 
-// The nearest written signature wins, even when an alias hides an
-// assertion on its implementation. Never guess among overloads.
-function assertionForIndex(
+// A written signature takes precedence over the copied implementation.
+// Keep its declaration scope for lookup of the predicate's target type.
+function predicateSignature(
   test: PredicateUse,
   workspace: Workspace,
   indexes: ScopeResolutionIndexes,
@@ -137,18 +146,26 @@ function assertionForIndex(
     if (annotation) written = { filePath, declarationRange: annotation.range };
     return true;
   };
-  const fn = declaredPredicateTarget(test, workspace, indexes, visit);
+  let fn = declaredPredicateTarget(test, workspace, indexes, visit);
+  if (fn?.type === 'Variable' && fn.nameRange) {
+    // Imported alias ranges belong to the exporter. Verify the published
+    // declaration before following a module-local copy at that position.
+    const id = indexes.moduleScopes.get(fn.filePath);
+    const scope = id && indexes.scopeTree.getScope(id);
+    const at = scope && scope.typeBindings.get(fn.qualifiedName)?.bindingRange;
+    if (!scope || !at || !rangesOverlap(at, fn.nameRange)) return;
+    fn = copiedPredicateTarget(scope, at, workspace, indexes, visit);
+  }
   if (fn?.type !== 'Function' || !fn.declarationRange || !visit(fn.filePath, fn.declarationRange))
     return;
   const family = !written && functionFamily(fn, indexes);
   if (family && family.signatures.length !== 1) return;
   const selected = written ?? (family ? family.signatures[0] : fn);
   if (!selected.declarationRange) return;
-  return (
-    workspace.get(selected.filePath)?.receiverGuards?.predicates?.[
-      positionKey(selected.declarationRange)
-    ] ?? null
-  );
+  const { filePath, declarationRange } = selected;
+  const predicate =
+    workspace.get(filePath)?.receiverGuards?.predicates?.[positionKey(declarationRange)];
+  return { filePath, declarationRange, predicate };
 }
 
 /** Unknown signatures and conflicting assertions cannot prove an index. */
@@ -163,8 +180,9 @@ export function assertedIndex(
   let narrowed: number | undefined;
   for (const call of calls.split(',')) {
     const [argument, name] = call.split(':');
-    const predicate = assertionForIndex({ name, scope, position }, workspace, indexes);
-    if (predicate === undefined) return;
+    const signature = predicateSignature({ name, scope, position }, workspace, indexes);
+    if (!signature) return;
+    const { predicate } = signature;
     if (!predicate?.assertion || predicate.argument !== Number(argument)) continue;
     const value = numericLiteralValue(predicate.target);
     if (typeof value !== 'number' || (narrowed !== undefined && narrowed !== value)) return;
@@ -178,10 +196,9 @@ export function predicateTarget(
   workspace: Workspace,
   indexes: ScopeResolutionIndexes,
 ) {
-  const fn = declaredPredicateTarget(test, workspace, indexes);
-  if (!fn?.declarationRange) return;
-  const guards = workspace.get(fn.filePath)?.receiverGuards;
-  const target = guards?.predicates?.[positionKey(fn.declarationRange)];
+  const fn = predicateSignature(test, workspace, indexes);
+  if (!fn) return;
+  const target = fn.predicate;
   if (target?.argument !== test.argument || target.assertion !== test.assertion) return;
   const scope = makeScopeId({
     filePath: fn.filePath,

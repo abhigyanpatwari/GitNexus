@@ -2,6 +2,7 @@ import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { withoutTypeComments } from '../../utils/type-parameters.js';
 import { isNamedType, stripNullableUnion } from './interpret.js';
 import { canonicalTypeSpelling, JS_IDENT_PART } from './identifiers.js';
+import { writtenVoidParameter } from './argument-evidence.js';
 
 const readonlyPrefix = /^readonly(?:\s+|(?=\[))/u;
 
@@ -183,7 +184,7 @@ export function writtenRestAllowsEmpty(rest: string): boolean | undefined {
   if (!slots) return;
   let unknown = false;
   for (const slot of slots) {
-    if (slot.endsWith('?') || slot === 'void') continue;
+    if (slot.endsWith('?') || writtenVoidParameter(slot)) continue;
     if (!slot.startsWith('...')) return false;
     if (!writtenArrayElement(slot.slice(3))) unknown = true;
   }

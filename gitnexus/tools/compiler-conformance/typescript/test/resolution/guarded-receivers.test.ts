@@ -1,5 +1,80 @@
 import { test } from 'node:test';
+import { locatedCalls } from '../../../native/graph.mjs';
+import { comparePublishedCalls } from '../../check.mjs';
+import { compilerReport } from '../../compiler-report.mjs';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
+
+test('uses the nearest written predicate or assertion through callable copies', async () => {
+  const tests = [
+    ['direct', 'isBlue', 'Blue'],
+    ['inferred', 'copy', 'Blue'],
+    ['predicate', 'written', 'Blue'],
+    ['erased', 'masked', 'Red'],
+    ['nested', 'twice', 'Red'],
+    ['outer', 'again', 'Red'],
+    ['indirect', 'named', 'Red'],
+    ['kept', 'query', 'Blue'],
+    ['qualified', 'fromNamespace', 'Red'],
+    ['qualifiedCopy', 'copiedNamespace', 'Red'],
+    ['qualifiedPlain', 'raw', 'Blue'],
+    ['defaultCopy', 'fromDefault', 'Red'],
+    ['positive', 'typedArrow', 'Blue', 'typedArrow'],
+    ['negative', 'plainArrow', 'Red', 'plainArrow'],
+  ];
+  const assertions = [
+    ['narrowed', 'check', 'Blue', 'log'],
+    ['discarded', 'ignored', 'Red', 'assertBlue'],
+  ];
+  const bodies = [
+    ...tests.map(
+      ([name, call]) => `export function ${name}(x: Red | Blue) { if (${call}(x)) x.save(); }`,
+    ),
+    ...assertions.map(
+      ([name, call]) => `export function ${name}(x: Red | Blue) { ${call}(x); x.save(); }`,
+    ),
+  ];
+  await assertCachedCalls(
+    {
+      'owners.ts': `export class Red { readonly tag = 'red'; save() {} }
+export class Blue { readonly tag = 'blue'; save() {} }
+export function isBlue(x: Red | Blue): x is Blue { return x.tag === 'blue'; }
+export function assertBlue(x: Red | Blue): asserts x is Blue { if (x.tag !== 'blue') throw 1; }
+export function log(x: Red | Blue) {}
+export const typedArrow: (x: Red | Blue) => x is Blue = x => x.tag === 'blue';
+export const plainArrow: (x: Red | Blue) => boolean = (x): x is Blue => x.tag === 'blue';
+export default isBlue;`,
+      'app.ts': `import choose, { Red, Blue, isBlue, assertBlue, log, typedArrow, plainArrow } from './owners.js';
+import * as owners from './owners.js';
+type Test = (x: Red | Blue) => boolean;
+const copy = isBlue;
+const written: (x: Red | Blue) => x is Blue = copy;
+const masked: (x: Red | Blue) => boolean = isBlue;
+const twice = masked;
+const again: (x: Red | Blue) => boolean = written;
+const named: Test = isBlue;
+const query: typeof isBlue = isBlue;
+const fromNamespace: (x: Red | Blue) => boolean = owners.isBlue;
+const copiedNamespace = fromNamespace;
+const raw = owners.isBlue;
+const fromDefault: (x: Red | Blue) => boolean = choose;
+const check: (x: Red | Blue) => asserts x is Blue = log;
+const ignored: (x: Red | Blue) => void = assertBlue;
+${bodies.join('\n')}`,
+    },
+    [...tests, ...assertions].flatMap(([name, , owner, target = 'isBlue']) => [
+      `Function:app.ts:${name} -> Function:owners.ts:${target}`,
+      `Function:app.ts:${name} -> Method:owners.ts:${owner}.save#0`,
+    ]),
+    ({ graph, repoPath, usedWorkerPool }) => {
+      if (!usedWorkerPool) return;
+      const { CALLS, publishedCalls } = compilerReport(repoPath);
+      const selected = CALLS.sites.flatMap((site, i) =>
+        publishedCalls[i].member ? [{ ...site, caller: publishedCalls[i].caller }] : [],
+      );
+      comparePublishedCalls(selected, locatedCalls(graph, new Set(['save'])), []);
+    },
+  );
+});
 
 test('receiver guards survive file-result replay and do not leak to unguarded uses', async () => {
   await assertCachedCalls(

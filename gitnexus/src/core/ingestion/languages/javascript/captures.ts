@@ -1152,7 +1152,7 @@ function emitJsDocVariableTypes(
 }
 
 const DOC_TYPE_NAME = new RegExp(
-  String.raw`(?:^|[\s*])@(?:(?:(returns?|param|arg(?:ument)?)|type)\s*\{\s*(${JS_IDENT_PART})\s*\}|type${BARE_TYPE_NAME})`,
+  String.raw`(?:^|[\s*])@(?:(?:(returns?|param|arg(?:ument)?)|type)\s*\{\s*(${JS_IDENT_PART})(?:\[\])*\s*\}|type${BARE_TYPE_NAME})`,
   'gu',
 );
 const DOC_INTRINSICS = new Set([

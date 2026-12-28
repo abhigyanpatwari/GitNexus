@@ -216,23 +216,34 @@ function addDocImports(aliases: DocAliases, claims: NameClaim[], out: CaptureMat
 }
 
 function registerDocImports(scopes: Map<string, DocAliases>, out: CaptureMatch[]) {
+  const declared = new Map<string, Set<string>>();
   for (const [index, capture] of out.entries()) {
     const entry = capture['@scope.name-claims'];
     if (!entry) continue;
-    const aliases = scopes.get(sourceRangeKey(entry.range));
-    if (!aliases) continue;
+    const key = sourceRangeKey(entry.range);
+    const aliases = scopes.get(key);
+    if (!aliases && entry.text === '[]') continue;
     const claims = JSON.parse(entry.text) as NameClaim[];
+    // A class or import ends the outward search for its type. Value-only
+    // locals cannot hide a typedef from the enclosing scope.
+    for (const claim of claims) {
+      if (claim.purpose === 'value' || claim.isParameter) continue;
+      const types = declared.get(key) ?? new Set<string>();
+      types.add(canonicalTypeScriptName(claim.name));
+      declared.set(key, types);
+    }
+    if (!aliases) continue;
     addDocImports(aliases, claims, out);
     out[index] = {
       ...capture,
       '@scope.name-claims': { ...entry, text: JSON.stringify(claims) },
     };
   }
+  return declared;
 }
 
 function jsDocAliasShadows(nodes: readonly SyntaxNode[], imports?: DocImportContext) {
   const scopes = new Map<string, DocAliases>();
-  let found = false;
   for (const doc of nodes) {
     if (doc.type !== 'comment' || !doc.text.startsWith('/**') || !doc.parent) continue;
     for (const name of jsDocArrayNames(doc.text)) {
@@ -240,13 +251,28 @@ function jsDocAliasShadows(nodes: readonly SyntaxNode[], imports?: DocImportCont
       const key = sourceRangeKey(syntheticCapture('', owner ?? doc.parent, '').range);
       const aliases = scopes.get(key) ?? new Map<string, CaptureMatch | undefined>();
       const alias = owner && !aliases.has(name) ? forwardedType(doc, name) : undefined;
-      found ||= !!alias;
       aliases.set(name, alias);
       scopes.set(key, aliases);
     }
   }
-  if (found && imports) registerDocImports(scopes, imports.out);
-  return scopes;
+  const declared = scopes.size && imports ? registerDocImports(scopes, imports.out) : undefined;
+  return { scopes, declared };
+}
+
+function aliasShadows(
+  names: Set<string>,
+  container: string | undefined,
+  aliases?: DocAliases,
+  declared?: Set<string>,
+) {
+  for (const name of names) {
+    if (aliases?.has(name)) {
+      // A forwarded type also shadows a built-in container of that name.
+      if (container === name || !aliases.get(name)) return true;
+      names.delete(name);
+    } else if (declared?.has(name)) names.delete(name);
+  }
+  return false;
 }
 
 function hasValidBraceCloseFollow(text: string, closeIdx: number): boolean {
@@ -283,18 +309,15 @@ export function extractBalancedBraces(
   let i = openIdx + 1;
   while (i < text.length) {
     const ch = text[i];
-    // A new tag cannot continue a broken type. Quoted paths and literal
-    // types can contain @ and are consumed as a unit below.
+    // Outside literals a new tag ends a broken type and only Unicode
+    // escapes are legal. An escaped quote must not open another string.
+    if (ch === '\\' && text[i + 1] !== 'u') return null;
     const after = skipQuotedLiteral(text, i);
     if (after === null || ch === '@') return null;
-    if (after !== i) {
-      i = after;
-      continue;
-    }
     if (ch === '{') depth++;
     else if (ch === '}') depth--;
     if (depth === 0) break;
-    i++;
+    i = Math.max(i + 1, after);
   }
   if (depth || !hasValidBraceCloseFollow(text, i)) return null;
   return { content: text.slice(openIdx + 1, i).trim(), end: i + 1 };
@@ -386,13 +409,12 @@ export function jsDocTypeShadows(nodes?: readonly SyntaxNode[], imports?: DocImp
     for (let scope: SyntaxNode | null = node; scope; scope = scope.parent) {
       const scopeKey = sourceRangeKey(syntheticCapture('', scope, '').range);
       const shadowsContainer = container && containers?.get(`${container}:${scopeKey}`);
-      // A forwarded type is a valid lexical owner. Its spelling still
-      // overrides the built-in Array or ReadonlyArray container.
-      const local = fileAliases.get(scopeKey);
-      const shadowsAlias =
-        local && names.some((name) => local.has(name) && (container === name || !local.get(name)));
       if (shadowsContainer) return shadowsContainer;
-      if (shadowsAlias || hasTemplateParameter(scope, typeNames)) return true;
+      if (hasTemplateParameter(scope, typeNames)) return true;
+      const local = fileAliases.scopes.get(scopeKey);
+      const declared = fileAliases.declared?.get(scopeKey);
+      if (aliasShadows(typeNames, container, local, declared)) return true;
+      if (!typeNames.size) return false;
     }
     return false;
   };

@@ -562,6 +562,15 @@ describe('typescriptArityCompatibility', () => {
 
   it.each([
     ['done: void, ...args: []', 0, 'compatible'],
+    ['done: void | string, ...args: []', 0, 'compatible'],
+    ['done: (void), ...args: string[]', 0, 'compatible'],
+    ['done: ((string | void)), ...args: [(void)]', 0, 'compatible'],
+    ['done: void, ...args: [void | number]', 0, 'compatible'],
+    ['done: void | unknown, ...args: []', 0, 'incompatible'],
+    ['done: any | void, ...args: []', 0, 'incompatible'],
+    ['done: (void), ...args: [number]', 0, 'incompatible'],
+    ['done: () => string | void, ...args: []', 0, 'incompatible'],
+    ["done: 'x|void', ...args: []", 0, 'incompatible'],
     ['x: number, done: void, ...args: []', 1, 'compatible'],
     ['a: void, b: void, ...args: []', 0, 'compatible'],
     ['done: void, ...args: string[]', 0, 'compatible'],
@@ -601,6 +610,20 @@ describe('typescriptArityCompatibility', () => {
       expect(typescriptArityCompatibility(signature, callsite(2))).toBe('compatible');
     },
   );
+
+  it('defers an omitted void union before a named tuple to scoped lookup', () => {
+    const node = parseFunctionNode(
+      'function f(done: (void | string), ...args: Args): void;',
+      'function_signature',
+    );
+    const metadata = computeTsArityMetadata(node, true);
+    const signature = def({
+      ...metadata,
+      parameterTypes: metadata.parameterTypes?.slice(),
+      declaredParameterTypes: metadata.declaredParameterTypes?.slice(),
+    });
+    expect(typescriptArityCompatibility(signature, callsite(0))).toBe('unknown');
+  });
 
   it('compatible inside [required, total]', () => {
     expect(

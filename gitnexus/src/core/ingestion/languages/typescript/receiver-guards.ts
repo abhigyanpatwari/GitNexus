@@ -258,16 +258,19 @@ export function recordGuardDeclaration(facts: ReceiverGuards, nodes: Record<stri
 }
 
 function recordPredicate(facts: ReceiverGuards, fn: SyntaxNode, result: SyntaxNode) {
-  const assertion = result.type === 'asserts_annotation' || result.type === 'asserts';
+  // A function type uses a bare return node after =>. Declarations wrap
+  // the same predicate or assertion in a colon annotation.
+  const value =
+    result.type === 'type_predicate_annotation' || result.type === 'asserts_annotation'
+      ? result.lastNamedChild
+      : result;
+  const assertion = value?.type === 'asserts';
+  const predicate = assertion ? value.lastNamedChild : value;
   if (
-    !assertion &&
-    (result.type !== 'type_predicate_annotation' || fn.childForFieldName('type_parameters'))
+    predicate?.type !== 'type_predicate' ||
+    (!assertion && fn.childForFieldName('type_parameters'))
   )
     return;
-  const predicate =
-    result.type === 'asserts_annotation'
-      ? result.lastNamedChild?.lastNamedChild
-      : result.lastNamedChild;
   const target = predicate?.childForFieldName('type');
   const name = predicate?.childForFieldName('name');
   if (!target || name?.type !== 'identifier') return;
