@@ -38,7 +38,7 @@ import {
 } from './laravel-bindings.js';
 import { normalizeSymfonyInjectionType } from './symfony.js';
 import { getPhpParser } from './query.js';
-import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
+import { ParseTimeoutError, parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { normalizeQualifiedName } from '../../utils/qualified-name.js';
 
 const MAX_CONFIG_FILE_BYTES = 2 * 1024 * 1024;
@@ -77,8 +77,13 @@ async function composerRequiresLaravel(repoPath: string): Promise<boolean> {
   }
 }
 
-function parsePhpFile(source: string) {
-  return parseSourceSafe(getPhpParser(), source);
+function parsePhpFile(source: string): ReturnType<typeof parseSourceSafe> | null {
+  try {
+    return parseSourceSafe(getPhpParser(), source);
+  } catch (error) {
+    if (error instanceof ParseTimeoutError) return null;
+    throw error;
+  }
 }
 
 async function readRegisteredProviders(
@@ -97,6 +102,7 @@ async function readRegisteredProviders(
     const raw = await readSafeBounded(repoPath, rel, MAX_CONFIG_FILE_BYTES);
     if (raw === null) continue;
     const tree = parsePhpFile(raw);
+    if (tree === null) continue;
     for (const fqn of parseRegisteredProvidersFromTree(tree, rel)) {
       providers.add(normalizeBindingKey(fqn));
     }
@@ -216,18 +222,17 @@ function createCachedPhpReader(repoPath: string) {
   }
 
   function parseCached(filePath: string, source: string) {
-    let tree = trees.get(filePath);
-    if (!tree) {
-      tree = parsePhpFile(source);
-      trees.set(filePath, tree);
-    }
+    if (trees.has(filePath)) return trees.get(filePath) ?? null;
+    const tree = parsePhpFile(source);
+    trees.set(filePath, tree);
     return tree;
   }
 
   function directBaseFqn(filePath: string, source: string, classFqn: string): string | null {
     const key = `${filePath}\0${asciiLowerCase(classFqn)}`;
     if (baseFqns.has(key)) return baseFqns.get(key) ?? null;
-    const base = providerDirectBaseFqn(source, classFqn, () => parseCached(filePath, source));
+    const tree = parseCached(filePath, source);
+    const base = tree === null ? null : providerDirectBaseFqn(source, classFqn, () => tree);
     baseFqns.set(key, base);
     return base;
   }
@@ -236,7 +241,8 @@ function createCachedPhpReader(repoPath: string) {
     const key = `${filePath}\0${asciiLowerCase(classFqn)}`;
     const cached = directRegisterCache.get(key);
     if (cached !== undefined) return cached;
-    const has = classHasDirectRegisterMethod(source, classFqn, () => parseCached(filePath, source));
+    const tree = parseCached(filePath, source);
+    const has = tree === null ? false : classHasDirectRegisterMethod(source, classFqn, () => tree);
     directRegisterCache.set(key, has);
     return has;
   }
@@ -249,7 +255,8 @@ function createCachedPhpReader(repoPath: string) {
     const key = `${filePath}\0${asciiLowerCase(classFqn)}`;
     const cached = parentRegisterCache.get(key);
     if (cached !== undefined) return cached;
-    const kind = classRegisterCallsParent(source, classFqn, () => parseCached(filePath, source));
+    const tree = parseCached(filePath, source);
+    const kind = tree === null ? 'none' : classRegisterCallsParent(source, classFqn, () => tree);
     parentRegisterCache.set(key, kind);
     return kind;
   }
@@ -391,8 +398,9 @@ export async function loadLaravelBindingsForProvider(
 ): Promise<LaravelProviderBindingExtraction> {
   const raw = await readSafeBounded(repoPath, filePath, MAX_CONFIG_FILE_BYTES);
   if (raw === null) return { bindings: [], uncertainAbstracts: new Set() };
-  const parse = (source: string) => parsePhpFile(source);
-  return extractLaravelBindingsFromRegisteredProvider(raw, filePath, providerFqn, parse);
+  const tree = parsePhpFile(raw);
+  if (tree === null) return { bindings: [], uncertainAbstracts: new Set() };
+  return extractLaravelBindingsFromRegisteredProvider(raw, filePath, providerFqn, () => tree);
 }
 
 export const laravelConfigPhase: PipelinePhase<LaravelConfigOutput> = {
@@ -464,8 +472,12 @@ export const laravelConfigPhase: PipelinePhase<LaravelConfigOutput> = {
         extractedPropertyOwners.add(propOwnerKey);
         const ownerRaw = await reader.readSource(owner.filePath);
         if (ownerRaw === null) continue;
-        const propUncertain = extractLaravelPropertyUncertainAbstracts(ownerRaw, owner.fqn, () =>
-          reader.parseCached(owner.filePath, ownerRaw),
+        const ownerTree = reader.parseCached(owner.filePath, ownerRaw);
+        if (ownerTree === null) continue;
+        const propUncertain = extractLaravelPropertyUncertainAbstracts(
+          ownerRaw,
+          owner.fqn,
+          () => ownerTree,
         );
         if (propUncertain.size > 0) {
           project.providerExtractions.push({ bindings: [], uncertainAbstracts: propUncertain });
@@ -486,11 +498,13 @@ export const laravelConfigPhase: PipelinePhase<LaravelConfigOutput> = {
         if (ownerRaw === null) continue;
         const ownerFilePath = entry.target.filePath;
         const ownerFqn = entry.target.fqn;
+        const ownerTree = reader.parseCached(ownerFilePath, ownerRaw);
+        if (ownerTree === null) continue;
         const extraction = extractLaravelBindingsFromRegisteredProvider(
           ownerRaw,
           ownerFilePath,
           ownerFqn,
-          () => reader.parseCached(ownerFilePath, ownerRaw),
+          () => ownerTree,
           { verifiedServiceProvider: true },
         );
         if (entry.conditional) {

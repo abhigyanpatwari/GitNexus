@@ -699,7 +699,71 @@ function topLevelReturnStatements(rootNode: SyntaxNode): SyntaxNode[] {
   return returns;
 }
 
-function providersArrayFromConfigApp(tree: { rootNode: SyntaxNode }): SyntaxNode | null {
+function hasZeroArgs(args: SyntaxNode | null | undefined): boolean {
+  if (!args) return true;
+  return args.namedChildren.every((child) => child.type === 'comment');
+}
+
+function singleMergeProvidersArrayArg(args: SyntaxNode | null | undefined): SyntaxNode | null {
+  if (!args) return null;
+  const argNodes = args.namedChildren.filter((child) => child.type === 'argument');
+  if (argNodes.length !== 1) return null;
+  const arg = argNodes[0]!;
+  const nameNode = arg.childForFieldName('name');
+  if (nameNode && nameNode.text !== 'providers') return null;
+  const rawValue = arg.namedChildren.find((n) => n.type !== 'comment' && n.id !== nameNode?.id);
+  const value = rawValue ? unwrapParentheses(rawValue) : undefined;
+  return value?.type === 'array_creation_expression' ? value : null;
+}
+
+function mergedProvidersArrayFromDefaultProviders(
+  node: SyntaxNode,
+  scopedImports: ScopedPhpImports,
+): SyntaxNode | null {
+  let current = unwrapParentheses(node);
+  if (
+    current.type === 'member_call_expression' &&
+    asciiLowerCase(current.childForFieldName('name')?.text ?? '') === 'toarray' &&
+    hasZeroArgs(current.childForFieldName('arguments'))
+  ) {
+    const obj = current.childForFieldName('object');
+    if (!obj) return null;
+    current = unwrapParentheses(obj);
+  }
+  if (
+    current.type !== 'member_call_expression' ||
+    asciiLowerCase(current.childForFieldName('name')?.text ?? '') !== 'merge'
+  ) {
+    return null;
+  }
+  const mergeArray = singleMergeProvidersArrayArg(current.childForFieldName('arguments'));
+  if (!mergeArray) return null;
+  const targetObj = current.childForFieldName('object');
+  if (!targetObj) return null;
+  const defaultCall = unwrapParentheses(targetObj);
+  if (
+    defaultCall.type !== 'scoped_call_expression' ||
+    asciiLowerCase(defaultCall.childForFieldName('name')?.text ?? '') !== 'defaultproviders' ||
+    !hasZeroArgs(defaultCall.childForFieldName('arguments'))
+  ) {
+    return null;
+  }
+  const scope = defaultCall.childForFieldName('scope');
+  if (!isPhpTypeNameNode(scope)) return null;
+  const resolved = resolveType(scope!.text, nameContextAt(scope!, scopedImports));
+  if (
+    resolved === null ||
+    asciiLowerCase(resolved) !== asciiLowerCase(ILLUMINATE_SUPPORT_SERVICE_PROVIDER_FQN)
+  ) {
+    return null;
+  }
+  return mergeArray;
+}
+
+function providersArrayFromConfigApp(
+  tree: { rootNode: SyntaxNode },
+  scopedImports: ScopedPhpImports,
+): SyntaxNode | null {
   for (const ret of topLevelReturnStatements(tree.rootNode)) {
     const value = ret.namedChildren.find((child) => child.type !== 'comment');
     if (value?.type !== 'array_creation_expression') continue;
@@ -709,7 +773,9 @@ function providersArrayFromConfigApp(tree: { rootNode: SyntaxNode }): SyntaxNode
       if (parts.length !== 2) continue;
       const keyText = arrayKeyText(parts[0]!);
       if (keyText !== 'providers') continue;
-      if (parts[1]!.type === 'array_creation_expression') return parts[1]!;
+      const providersValue = unwrapParentheses(parts[1]!);
+      if (providersValue.type === 'array_creation_expression') return providersValue;
+      return mergedProvidersArrayFromDefaultProviders(providersValue, scopedImports);
     }
     break;
   }
@@ -724,7 +790,7 @@ export function parseRegisteredProvidersFromTree(
   const scopedImports = scopedImportsFromTree(tree);
 
   if (rel.endsWith('config/app.php')) {
-    const providers = providersArrayFromConfigApp(tree);
+    const providers = providersArrayFromConfigApp(tree, scopedImports);
     return providers === null
       ? []
       : extractClassConstantFqns(providers, nameContextAt(providers, scopedImports));

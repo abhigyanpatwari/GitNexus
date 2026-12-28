@@ -52,6 +52,8 @@ describe('Laravel static container bindings', () => {
         .map((edge) => graph.getNode(edge.targetId)?.properties.name ?? '');
     }
     expect(targets('Report')).toEqual(['Audit']);
+    expect(targets('ClockUser')).toEqual(['SystemClock']);
+    expect(targets('ConfigUser')).toEqual(['InlineConfig']);
   });
 
   it('wires bind, singleton, and instance consumers without vendor stubs', () => {

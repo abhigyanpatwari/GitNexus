@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { SupportedLanguages } from 'gitnexus-shared';
 import {
   extractLaravelBindingsFromSource,
@@ -9,7 +9,8 @@ import {
   parseRegisteredProvidersFromTree,
 } from '../../../src/core/ingestion/languages/php/laravel-bindings.js';
 import { getPhpParser } from '../../../src/core/ingestion/languages/php/query.js';
-import { parseSourceSafe } from '../../../src/core/tree-sitter/safe-parse.js';
+import * as safeParseModule from '../../../src/core/tree-sitter/safe-parse.js';
+const { parseSourceSafe, ParseTimeoutError } = safeParseModule;
 import {
   createPhpBindingProvider,
   LARAVEL_DI_BOUND_TYPES_PROPERTY,
@@ -93,6 +94,19 @@ return [
 ];`;
     expect(parseRegisteredProvidersFromTree(parse(config), 'config/app.php')).toEqual([
       'App.Providers.LegacyServiceProvider',
+    ]);
+
+    const laravel10Config = `<?php
+use Illuminate\\Support\\ServiceProvider;
+return [
+  'providers' => ServiceProvider::defaultProviders()->merge([
+    App\\Providers\\AppServiceProvider::class,
+    App\\Providers\\EventServiceProvider::class,
+  ])->toArray(),
+];`;
+    expect(parseRegisteredProvidersFromTree(parse(laravel10Config), 'config/app.php')).toEqual([
+      'App.Providers.AppServiceProvider',
+      'App.Providers.EventServiceProvider',
     ]);
   });
 
@@ -1728,6 +1742,90 @@ class ChildWithPropertyProvider extends BasePropParent {
       expect(graph.getNode(auditId)?.properties[LARAVEL_DI_PROVIDER_PROPERTY]).toBeUndefined();
       expect(graph.getNode(clockId)?.properties[LARAVEL_DI_PROVIDER_PROPERTY]).toBeUndefined();
     } finally {
+      await fs.rm(repoPath, { recursive: true, force: true });
+    }
+  });
+
+  it('skips timed-out provider files without aborting laravelConfigPhase', async () => {
+    const files = {
+      artisan: '',
+      'composer.json': JSON.stringify({ require: { 'laravel/framework': '^11.0' } }),
+      'bootstrap/providers.php': `<?php return [
+        App\\Providers\\GoodProvider::class,
+        App\\Providers\\SlowProvider::class,
+      ];`,
+      'app/Providers/GoodProvider.php': `<?php
+namespace App\\Providers;
+use Illuminate\\Support\\ServiceProvider;
+class GoodProvider extends ServiceProvider {
+  public function register(): void {
+    $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Audit::class);
+  }
+}`,
+      'app/Providers/SlowProvider.php': `<?php
+namespace App\\Providers;
+use Illuminate\\Support\\ServiceProvider;
+class SlowProvider extends ServiceProvider {
+  public function register(): void {
+    /* SLOW_TIMEOUT_MARKER */
+    $this->app->bind(\\App\\Contracts\\Clock::class, \\App\\Services\\SystemClock::class);
+  }
+}`,
+    };
+    const repoPath = await writeRepo(files);
+    const spy = vi
+      .spyOn(safeParseModule, 'parseSourceSafe')
+      .mockImplementation((parser, source, ...rest) => {
+        if (source.includes('SLOW_TIMEOUT_MARKER')) {
+          throw new ParseTimeoutError(10, 'php');
+        }
+        return parseSourceSafe(parser, source, ...rest);
+      });
+    try {
+      const graph = createKnowledgeGraph();
+      for (const [name, qn, filePath] of [
+        ['GoodProvider', 'App\\Providers\\GoodProvider', 'app/Providers/GoodProvider.php'],
+        ['SlowProvider', 'App\\Providers\\SlowProvider', 'app/Providers/SlowProvider.php'],
+      ] as const) {
+        graph.addNode({
+          id: generateId('Class', `${filePath}:${name}`),
+          label: 'Class',
+          properties: { name, qualifiedName: qn, filePath, language: SupportedLanguages.PHP },
+        });
+      }
+      const auditId = generateId('Class', 'Audit');
+      const clockId = generateId('Class', 'SystemClock');
+      graph.addNode({
+        id: auditId,
+        label: 'Class',
+        properties: {
+          name: 'Audit',
+          qualifiedName: 'App\\Services\\Audit',
+          filePath: 'app/Services/Audit.php',
+          language: SupportedLanguages.PHP,
+        },
+      });
+      graph.addNode({
+        id: clockId,
+        label: 'Class',
+        properties: {
+          name: 'SystemClock',
+          qualifiedName: 'App\\Services\\SystemClock',
+          filePath: 'app/Services/SystemClock.php',
+          language: SupportedLanguages.PHP,
+        },
+      });
+      const allPaths = [
+        ...Object.keys(files),
+        'app/Services/Audit.php',
+        'app/Services/SystemClock.php',
+      ];
+      const out = await laravelConfigPhase.execute(ctxFor(graph, repoPath), runDeps(allPaths));
+      expect(out).toEqual({ bindingsFound: 1, bindingsApplied: 1 });
+      expect(graph.getNode(auditId)?.properties[LARAVEL_DI_PROVIDER_PROPERTY]).toBeDefined();
+      expect(graph.getNode(clockId)?.properties[LARAVEL_DI_PROVIDER_PROPERTY]).toBeUndefined();
+    } finally {
+      spy.mockRestore();
       await fs.rm(repoPath, { recursive: true, force: true });
     }
   });
