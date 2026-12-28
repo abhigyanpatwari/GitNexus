@@ -118,7 +118,9 @@ Commits within a PR may use any style — only the **merged PR title** shows up 
 
 ### Fixing a static import cycle
 
-The [cycle rule](eslint-rules/no-static-import-cycle.ts) suggests which import to change. When cycles overlap, it favors shared edges and drops redundant suggestions. Run `npx eslint --fix path/to/file.ts` on the suggested importing file, then lint again to check the saved graph. The rule can remove a bare self-import or bypass a module that only re-exports the caller and the destination. It keeps imports synchronous.
+The [cycle rule](eslint-rules/no-static-import-cycle.ts) suggests which import to change. When cycles overlap, it favors shared edges and drops redundant suggestions. Run `npx eslint --fix path/to/file.ts` on the suggested importing file, then lint again to check the saved graph. The rule can remove a bare self-import or bypass a module that only re-exports the destination and the caller, in that order. It keeps imports synchronous.
+
+The fixer and extraction preview follow static dependencies before proposing a change. If the change could reorder or skip startup work, such as a top-level `await` or an unknown package import, they leave the cycle for review.
 
 Both the rule and the extraction tool ignore [accepted cycles](gitnexus/tools/import-graph/import-boundary-baseline.ts). To fix one, remove just its entry before you start. Restore the entry if the cycle remains.
 

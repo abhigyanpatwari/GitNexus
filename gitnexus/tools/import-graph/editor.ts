@@ -70,20 +70,24 @@ function cacheEntry(
   const saved = readSource(path.join(root, file), previous);
   if (saved === previous) {
     if (sameFiles && !previous.dependsOnDisk) return previous;
-    const linked = scanner.linkImports(root, file, previous.sites, sourceFiles);
+    const linked = scanner.linkImports(root, file, previous, sourceFiles);
     if (linked.sites.every((s, i) => s.target === previous.sites[i].target)) return previous;
     return { ...previous, ...linked };
   }
-  let sites: ImportSite[] = [];
-  let unparsed = false;
+  let parsed;
   try {
-    sites = scanner.parseImportSites(file, saved.text);
+    parsed = scanner.parseImportSites(file, saved.text);
   } catch (error) {
     // ESLint reports the syntax error in the file. Warn its importers too.
     if ((error as { code?: string } | null)?.code !== 'BABEL_PARSER_SYNTAX_ERROR') throw error;
-    unparsed = true;
   }
-  return { ...saved, unparsed, ...scanner.linkImports(root, file, sites, sourceFiles) };
+  const linked = scanner.linkImports(
+    root,
+    file,
+    parsed ?? { sites: [], declarationsOnly: false, builtins: [] },
+    sourceFiles,
+  );
+  return { ...saved, unparsed: !parsed, ...linked };
 }
 
 export function diskGraph(root: string): DiskGraph {
@@ -196,7 +200,7 @@ export function overlay(root: string, graph: DiskGraph, changes: ReadonlyMap<str
   if (files.size !== graph.sourceFiles.size) {
     for (const [name, entry] of graph.byFile) {
       if (scanner.isShadowedDeclaration(name, files)) live.delete(name);
-      else if (!entry.unparsed) live.set(name, scanner.linkImports(root, name, entry.sites, files));
+      else if (!entry.unparsed) live.set(name, scanner.linkImports(root, name, entry, files));
     }
   }
   for (const [file, text] of changes) {
@@ -224,7 +228,7 @@ export function importGraphFor(
 ): ImportGraph | undefined {
   const root = realPath(rootPath);
   const file = path.relative(root, realPath(filename)).split(path.sep).join('/');
-  if (file.startsWith('..') || path.isAbsolute(file) || !scanner.SOURCE_FILE.test(file)) {
+  if (file.startsWith('../') || path.isAbsolute(file) || !scanner.SOURCE_FILE.test(file)) {
     return undefined;
   }
   const graph = diskGraph(root);

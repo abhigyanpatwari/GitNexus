@@ -15,7 +15,7 @@ import {
 } from '../parse-typescript-source.js';
 import { analyse, diskGraph, overlay } from './editor.js';
 import { describeCycle, describeEdge, resolveRelative } from './source-import-graph.js';
-import type { Edit } from './cycle-fixes.js';
+import { canSkipInitialization, type Edit } from './cycle-fixes.js';
 
 function exportedFunction(statement: t.Statement, name: string) {
   if (!t.isExportNamedDeclaration(statement)) return false;
@@ -27,42 +27,22 @@ function exportedFunction(statement: t.Statement, name: string) {
   return t.isIdentifier(binding.id, { name }) && t.isArrowFunctionExpression(binding.init);
 }
 
-/** Reject executable statements and local dependencies, including local types.
- * Overcounting an identifier only declines a preview.
- */
+/** Reject references to local bindings, including types Babel omits from its binding list. */
 function independent(statement: t.Statement, used: Set<string>) {
   const decl = t.isExportNamedDeclaration(statement) ? statement.declaration : statement;
   if (!decl) return false;
-  if (t.isVariableDeclaration(decl)) {
-    if (
-      decl.kind !== 'const' ||
-      decl.declarations.some(
-        ({ id, init }) =>
-          !t.isIdentifier(id) ||
-          (!t.isArrowFunctionExpression(init) &&
-            !t.isNumericLiteral(init) &&
-            !t.isStringLiteral(init) &&
-            !t.isBooleanLiteral(init) &&
-            !t.isNullLiteral(init)),
-      )
-    )
-      return false;
-  } else if (
-    !t.isFunctionDeclaration(decl) &&
-    !t.isTSInterfaceDeclaration(decl) &&
-    !t.isTSTypeAliasDeclaration(decl)
-  ) {
+  if (
+    (t.isTSInterfaceDeclaration(decl) || t.isTSTypeAliasDeclaration(decl)) &&
+    used.has(decl.id.name)
+  )
     return false;
-  } else if (decl.id && used.has(decl.id.name)) return false;
   return !Object.keys(t.getOuterBindingIdentifiers(decl)).some((id) => used.has(id));
 }
 
-function typeName(
-  s: t.ImportDeclaration['specifiers'][number],
-  kind: t.ImportDeclaration['importKind'],
-) {
+function typeName(s: t.ImportDeclaration['specifiers'][number], statement: t.ImportDeclaration) {
   if (!t.isImportSpecifier(s) || !t.isIdentifier(s.imported)) return;
-  if (kind !== 'type' && s.importKind !== 'type') return;
+  if (statement.importKind !== 'type' && s.importKind !== 'type') return;
+  if (statement.attributes?.length) return;
   return s.imported.name === s.local.name ? s.local.name : `${s.imported.name} as ${s.local.name}`;
 }
 
@@ -85,7 +65,7 @@ function dependencies(body: t.Statement[], move: t.Statement, text: string) {
     if (!statement.specifiers.length) return;
     const needed = statement.specifiers.filter((s) => used.has(s.local.name));
     if (!needed.length) continue;
-    const names = needed.map((s) => typeName(s, statement.importKind));
+    const names = needed.map((s) => typeName(s, statement));
     if (!names.every(Boolean)) return;
     imports.push(`import type { ${names.join(', ')} } from ${nodeText(text, statement.source)};`);
     if (needed.every((s) => retained.has(s.local.name))) continue;
@@ -104,7 +84,6 @@ function dependencies(body: t.Statement[], move: t.Statement, text: string) {
 
 function extract(file: string, text: string, name: string) {
   const { program } = parseTypeScript(file, text, 'module').ast;
-  if (program.directives.length) return;
   const move = program.body.find((s) => exportedFunction(s, name));
   if (!move) return;
   const deps = dependencies(program.body, move, text);
@@ -143,6 +122,7 @@ function propose(
   const [site] = sites;
   if (sites.length !== 1 || site.imported?.length !== 1 || !/^[\w./-]+\.js$/.test(site.specifier))
     return;
+  if (!canSkipInitialization(graph.byFile, target, source)) return;
   const result = extract(target, callee.text, site.imported[0]);
   if (!result || existsSync(path.join(root, result.shared.replace(/\.ts$/, '.js')))) return;
   if (resolveRelative(root, target, result.specifier, graph.sourceFiles)) return;

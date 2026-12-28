@@ -12,6 +12,7 @@
  * relink saved imports against an unsaved file without parsing the tree again.
  */
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { isBuiltin } from 'node:module';
 import path from 'node:path';
 import { generate } from '@babel/generator';
 import * as t from '@babel/types';
@@ -500,46 +501,96 @@ function namedBindings(node: AstNode, barrel: boolean, text: string) {
   }
 }
 
+/** Keep a conservative fact for structural fixes while the AST is available.
+ * The planner checks relative dependencies separately on the linked graph.
+ */
+function declarationOnly(statement: t.Statement): boolean {
+  if (t.isImportDeclaration(statement)) return true;
+  if (t.isExportNamedDeclaration(statement) && statement.source) return true;
+  const decl = t.isExportNamedDeclaration(statement) ? statement.declaration : statement;
+  if (!t.isVariableDeclaration(decl)) {
+    return (
+      t.isFunctionDeclaration(decl) ||
+      t.isTSInterfaceDeclaration(decl) ||
+      t.isTSTypeAliasDeclaration(decl)
+    );
+  }
+  return (
+    decl.kind === 'const' &&
+    decl.declarations.every(
+      ({ id, init }) =>
+        t.isIdentifier(id) &&
+        (t.isArrowFunctionExpression(init) ||
+          t.isNumericLiteral(init) ||
+          t.isStringLiteral(init) ||
+          t.isBooleanLiteral(init) ||
+          t.isNullLiteral(init)),
+    )
+  );
+}
+
+function isNamedBarrel(program: t.Program) {
+  return (
+    !program.directives.length &&
+    program.body.every(
+      (s) =>
+        t.isExportNamedDeclaration(s) && s.source?.value.startsWith('.') && !s.attributes?.length,
+    )
+  );
+}
+
+function initialization(file: string, program: t.Program, packages: string[]) {
+  // Only Node builtins have a known synchronous loader outside the graph.
+  const builtins = packages.filter(isBuiltin).map((name) => name.replace(/^node:/, ''));
+  const declarationsOnly =
+    builtins.length === packages.length &&
+    !isCommonJsFile(file) &&
+    !DECLARATION_FILE.test(file) &&
+    !program.directives.length &&
+    program.body.every(declarationOnly);
+  return { builtins, declarationsOnly };
+}
+
 export function parseImportSites(
   file: string,
   text: string,
   describeComputed: (node: AstNode) => string = computedSite,
-): ImportSite[] {
+) {
   const sites: ImportSite[] = [];
+  const packages: string[] = [];
   // Without an explicit ESM mode, Babel can parse `await (expr)` as a call to an identifier.
   const mode = isCommonJsFile(file) ? 'unambiguous' : 'module';
   const { ast } = parseTypeScript(file, text, mode);
   const nodes = collectDescendants(ast);
-  const barrel =
-    !ast.program.directives.length &&
-    ast.program.body.every(
-      (s) =>
-        t.isExportNamedDeclaration(s) && s.source?.value.startsWith('.') && !s.attributes?.length,
-    );
+  const barrel = isNamedBarrel(ast.program);
+  const declarationFile = DECLARATION_FILE.test(file);
   const bindings = fileBindings(nodes);
   for (const node of nodes) {
     const raw = rawImportOf(node, bindings);
     if (!raw) continue;
     const specifier = staticStringValue(raw.specifier);
-    if (specifier !== undefined && !specifier.startsWith('.')) continue;
+    if (specifier !== undefined && !specifier.startsWith('.')) {
+      if (raw.kind === 'static') packages.push(specifier);
+      continue;
+    }
     const location = specifier === undefined || !raw.specifier ? node : raw.specifier;
     sites.push({
       specifier: specifier ?? describeComputed(node),
-      kind: DECLARATION_FILE.test(file) ? 'type-only' : raw.kind,
+      kind: declarationFile ? 'type-only' : raw.kind,
       commonJs: raw.commonJs,
       start: nodeStart(location),
       end: nodeEnd(location),
-      ...(!isCommonJsFile(file) && raw.kind === 'static' && namedBindings(node, barrel, text)),
+      ...(mode === 'module' && raw.kind === 'static' && namedBindings(node, barrel, text)),
     });
   }
-  return sites;
+  return { sites, ...initialization(file, ast.program, packages) };
 }
 
 /** Keep every report location even when several imports produce one graph edge. */
 export function linkImports(
   root: string,
   file: string,
-  sites: readonly ImportSite[],
+  { sites, declarationsOnly, builtins }: ReturnType<typeof parseImportSites>,
   sourceFiles: ReadonlySet<string>,
 ) {
   const edges = new Map<string, SourceImport>();
@@ -556,7 +607,14 @@ export function linkImports(
     else unresolvedSpecifiers.push(specifier);
     return { ...site, target };
   });
-  return { edges: [...edges.values()], unresolvedSpecifiers, sites: linked, dependsOnDisk };
+  return {
+    edges: [...edges.values()],
+    unresolvedSpecifiers,
+    sites: linked,
+    dependsOnDisk,
+    declarationsOnly,
+    builtins,
+  };
 }
 
 export function importsOfFile(

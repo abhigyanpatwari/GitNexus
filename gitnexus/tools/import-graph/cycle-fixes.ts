@@ -8,17 +8,41 @@ import {
   type linkImports,
 } from './source-import-graph.js';
 
-type Imports = ReturnType<typeof linkImports> & { unparsed?: boolean };
+type Imports = ReturnType<typeof linkImports>;
 export type Edit = { start: number; end: number; text: string };
 export interface Cut {
   source: string;
   target: string;
   cycles: string[][];
+  shortestCycle: number;
   protected: boolean;
   edits?: Edit[];
 }
 
 const key = (source: string, target: string) => `${source}\0${target}`;
+
+/** Redirects can reorder initialization, even across a transitive top-level
+ * await. Extractions can drop it altogether. Stop at the caller if it still runs.
+ */
+export function canSkipInitialization(
+  files: ReadonlyMap<string, Imports>,
+  target: string,
+  caller?: string,
+) {
+  const pending = new Set([target]);
+  const alreadyLoaded = caller ? new Set(files.get(caller)?.builtins) : undefined;
+  for (const file of pending) {
+    if (file === caller) continue;
+    const entry = files.get(file);
+    if (!entry?.declarationsOnly || entry.unresolvedSpecifiers.length) return false;
+    // An extraction must not drop even a builtin's only load (e.g. node:sqlite).
+    if (alreadyLoaded && entry.builtins.some((name) => !alreadyLoaded.has(name))) return false;
+    for (const edge of entry.edges) {
+      if (edge.kind === 'static') pending.add(edge.target);
+    }
+  }
+  return true;
+}
 
 /** Redirect only through a module consisting entirely of named re-exports.
  * Its only runtime dependencies must be the importer and the new destination.
@@ -29,14 +53,17 @@ function redirect(
   cyclic: ReadonlyMap<string, Cut>,
 ) {
   const exports = files.get(target)?.sites.filter((s) => s.kind === 'static') ?? [];
-  const destination = exports.find((s) => s.target !== source)?.target;
-  if (!destination || !files.has(destination) || files.get(destination)?.unparsed) return;
+  // A consumer can enter through the barrel itself. If it loads the caller
+  // first, a direct import would reverse the two modules' initialization order.
+  const destination = exports[0]?.target;
+  if (!destination || destination === source) return;
   if (!/\.m?ts$/.test(destination) || /\.d\.m?ts$/.test(destination)) return;
   if (exports.some((s) => !s.forwarded || (s.target !== source && s.target !== destination)))
     return;
   // source -> target is cyclic. A return path from destination to source would
   // also put target -> destination on a cycle, including an accepted one.
   if (cyclic.has(key(target, destination))) return;
+  if (!canSkipInitialization(files, destination)) return;
   if ([target, destination].some((file) => UPPER_LAYERS.includes(layerOf(file)))) return;
   const names = new Set(
     exports.filter((s) => s.target === destination).flatMap((s) => s.forwarded),
@@ -83,17 +110,26 @@ function cyclicEdges(cycles: string[][]) {
       const source = cycle[i - 1];
       const target = cycle[i];
       const id = key(source, target);
-      const cut: Cut = edges.get(id) ?? { source, target, cycles: [], protected: false };
+      const cut: Cut = edges.get(id) ?? {
+        source,
+        target,
+        cycles: [],
+        shortestCycle: Infinity,
+        protected: false,
+      };
       if (baseline) cut.protected = true;
-      else cut.cycles.push(cycle);
+      else {
+        cut.cycles.push(cycle);
+        cut.shortestCycle = Math.min(cut.shortestCycle, cycle.length - 1);
+      }
       edges.set(id, cut);
     }
   }
   return edges;
 }
 
-/** Pick a feedback edge per new cycle. Prefer a verified rewrite, then the
- * edge shared by the most cycles. Stable ties keep every editor in agreement.
+/** Prefer verified rewrites and avoid accepted edges. Shorter cycles have
+ * fewer alternatives, so prioritize them before comparing total coverage.
  */
 export function planCycleFixes(
   cycles: string[][],
@@ -110,6 +146,7 @@ export function planCycleFixes(
     (a, b) =>
       Number(!!b.edits) - Number(!!a.edits) ||
       Number(a.protected) - Number(b.protected) ||
+      a.shortestCycle - b.shortestCycle ||
       b.cycles.length - a.cycles.length ||
       compareCodeUnits(a.source, b.source) ||
       compareCodeUnits(a.target, b.target),

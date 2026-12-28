@@ -43,6 +43,35 @@ it('drops a redundant cut when two other edges already break all four cycles', (
   }
 });
 
+it('breaks five overlapping cycles at the two imports back to a', () => {
+  // Cutting a -> c helps two long cycles but neither two-file cycle.
+  const cycles = ['aba', 'abda', 'acba', 'acbda', 'ada'].map((cycle) => [...cycle]);
+  const plan = planCycleFixes(cycles, new Map(), '.', new Set());
+  const cuts = new Set([...plan.cycles.values()].map(({ source, target }) => source + target));
+  expect(cuts).toEqual(new Set(['ba', 'da']));
+});
+
+it('breaks every cycle without a redundant cut in all 512 directed three-file graphs', () => {
+  const files = ['a', 'b', 'c'];
+  const possible = files.flatMap((source) =>
+    files.map((target) => ({ source, target, kind: 'static' as const })),
+  );
+  for (let mask = 0; mask < 2 ** possible.length; mask++) {
+    const edges = possible.filter((_, i) => mask & (1 << i));
+    const cycles = findInitializationCycles(edges);
+    const plan = planCycleFixes(cycles, new Map(), '.', new Set());
+    const cuts = [...new Set(plan.cycles.values())];
+    const remaining = edges.filter(
+      (edge) => !cuts.some((cut) => cut.source === edge.source && cut.target === edge.target),
+    );
+    expect(findInitializationCycles(remaining)).toEqual([]);
+    for (const { source, target } of cuts) {
+      const restored = findInitializationCycles([...remaining, { source, target, kind: 'static' }]);
+      expect(restored.length).toBeGreaterThan(0);
+    }
+  }
+});
+
 it('extracts an independent function once and preserves the old export and local alias', (t) => {
   const root = project(t, fixture);
   const changes = previewExtraction(root);
@@ -72,6 +101,24 @@ it('carries type imports into the new module without introducing runtime imports
   expect(changes.get('b.ts')).not.toContain('./type.js');
 });
 
+it('does not silently change the resolution mode of a moved type import', (t) => {
+  const root = project(t, {
+    ...fixture,
+    'b.ts':
+      "import type { N } from 'platform' with { 'resolution-mode': 'require' };\n" +
+      fixture['b.ts'].replace('n: number', 'n: N'),
+  });
+  expect(previewExtraction(root).size).toBe(0);
+});
+
+it('keeps the only load of a Node builtin in the initialization path', (t) => {
+  const root = project(t, {
+    ...fixture,
+    'b.ts': `import { DatabaseSync } from 'node:sqlite';\n${fixture['b.ts']}export function database() { return DatabaseSync; }`,
+  });
+  expect(previewExtraction(root).size).toBe(0);
+});
+
 it.for([
   [
     'a reference to a local binding',
@@ -87,6 +134,20 @@ it.for([
 
 it('never overwrites a sibling module', (t) => {
   const root = project(t, { ...fixture, 'b-shared.ts': 'export const mine = 1;' });
+  expect(previewExtraction(root).size).toBe(0);
+});
+
+it.for([
+  ['direct', './init.js', 'initialize(); export const state = 1;'],
+  ['transitive', './bridge.js', 'initialize(); export const state = 1;'],
+  ['external', 'some-package', ''],
+])('declines an extraction with %s initialization effects', ([, specifier, init], t) => {
+  const root = project(t, {
+    ...fixture,
+    'b.ts': `import { state } from '${specifier}';\n${fixture['b.ts']}export function read() { return state; }`,
+    'bridge.ts': "export { state } from './init.js';",
+    'init.ts': init,
+  });
   expect(previewExtraction(root).size).toBe(0);
 });
 

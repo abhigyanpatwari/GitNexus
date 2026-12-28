@@ -30,6 +30,15 @@ const loop = {
 /** `from` links to the review. `expect` lists every report as `file:line messageId`. */
 const CASES: { name: string; from: string; files: Tree; expect: string[] }[] = [
   {
+    name: 'two dots at the start of a filename or directory stay inside the root',
+    from: `${PR}5069059946`,
+    files: {
+      '..config.ts': "import './..generated/a.js';",
+      '..generated/a.ts': "import '../..config.js';\nimport './missing.js';",
+    },
+    expect: ['..config.ts:1 cycle', '..generated/a.ts:1 cycle', '..generated/a.ts:2 unresolved'],
+  },
+  {
     name: '.mjs import picks the .mts file over a .ts sibling',
     from: `${PR}5039079455`,
     files: {
@@ -394,7 +403,7 @@ it('relinks a package import when a new unsaved file takes priority over its mai
 
 describe('cycle fixes', () => {
   const consumer = "import { value as v } from './index.js';\nexport const result = v;";
-  const barrel = "export { result } from './a.js';\nexport { value } from './lib/value.js';";
+  const barrel = "export { value } from './lib/value.js';\nexport { result } from './a.js';";
   const files = {
     'a.ts': consumer,
     'index.ts': barrel,
@@ -447,6 +456,22 @@ describe('cycle fixes', () => {
   });
 
   for (const [name, overrides] of Object.entries<Tree>({
+    'a barrel that initializes the caller first': {
+      'index.ts': "export { result } from './a.js';\nexport { value } from './lib/value.js';",
+      'a.ts':
+        "import { value } from './index.js';\nconsole.log('caller');\nexport function result() { return value; }",
+      'lib/value.ts': "console.log('value');\nexport const value = 42;",
+    },
+    'a destination with top-level await': {
+      'lib/value.ts': 'export const value = await Promise.resolve(42);',
+    },
+    'an asynchronous transitive dependency': {
+      'lib/value.ts': "import './init.js';\nexport const value = 42;",
+      'lib/init.ts': 'await start();',
+    },
+    'a dependency outside the source graph': {
+      'lib/value.ts': "import 'setup';\nexport const value = 42;",
+    },
     'side effects': { 'index.ts': `${barrel}\nstart();` },
     'an additional dependency': {
       'index.ts': `${barrel}\nexport { other } from './other.js';`,
@@ -457,7 +482,7 @@ describe('cycle fixes', () => {
     },
     'a renamed export': {
       'index.ts':
-        "export { result } from './a.js';\nexport { value as renamed } from './lib/value.js';",
+        "export { value as renamed } from './lib/value.js';\nexport { result } from './a.js';",
       'a.ts': "import { renamed } from './index.js';\nexport const result = renamed;",
     },
     'a second load of the barrel': { 'a.ts': `${consumer}\nimport './index.js';` },
@@ -466,7 +491,7 @@ describe('cycle fixes', () => {
     },
     'a broken destination': { 'lib/value.ts': 'export function pending(' },
     'a wildcard export': {
-      'index.ts': "export { result } from './a.js';\nexport * from './lib/value.js';",
+      'index.ts': "export * from './lib/value.js';\nexport { result } from './a.js';",
     },
     'an imposed module directive': { 'index.ts': `'use client';\n${barrel}` },
   })) {
