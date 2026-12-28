@@ -39,7 +39,9 @@ jobs:
           - { provider: ruby, label: Ruby }
           - { provider: r, label: R }
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # TypeScript's fixture comparisons and LCOV merge can take 55 minutes
+    # before the bundled worker coverage check and artifact upload.
+    timeout-minutes: ${{ matrix.provider == 'typescript' && 90 || 60 }}
     env:
       PROVIDER: ${{ matrix.provider }}
       GITNEXUS_REQUIRE_FTS: '1'
