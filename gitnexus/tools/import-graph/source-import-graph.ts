@@ -16,7 +16,7 @@ import { isBuiltin } from 'node:module';
 import path from 'node:path';
 import { generate } from '@babel/generator';
 import * as t from '@babel/types';
-import { findImportCycles } from '../../src/core/graph/import-cycles.js';
+import { findImportCycles, IMPORT_CYCLE_WORK_LIMIT } from '../../src/core/graph/import-cycles.js';
 import { compareCodeUnits } from '../../src/lib/utils.js';
 import {
   collectDescendants,
@@ -688,6 +688,16 @@ export function findLayerViolations(
   return analyzeLayers(edges, lower, upper).violations;
 }
 
+type Parents = ReadonlyMap<string, string | undefined>;
+
+function repeatedFile(before: Parents, file: string, after: Parents, exit: string) {
+  const prefix = new Set<string>();
+  for (let at: string | undefined = file; at; at = before.get(at)) prefix.add(at);
+  for (let at: string | undefined = exit; at; at = after.get(at)) {
+    if (prefix.has(at)) return at;
+  }
+}
+
 /** ESLint also needs the paths to a violation to flag the import that connects them. */
 export function analyzeLayers(
   edges: readonly SourceImport[],
@@ -719,21 +729,41 @@ export function analyzeLayers(
     .filter((e) => fromLower.has(e.source) && upper.includes(layerOf(e.target)))
     .sort((a, b) => compareCodeUnits(a.source, b.source) || compareCodeUnits(a.target, b.target));
 
-  /** Exclude loops back through any file that every path from the lower layer must visit. */
+  /** A simple path through file -> start needs disjoint routes on either side.
+   * If the two routes share a file, at least one must avoid it. Try both choices.
+   */
+  function connects(file: string, start: string, exit: string, firstRoute: Parents) {
+    const pending = [{ before: new Set<string>(), after: new Set([file]) }];
+    let budget = IMPORT_CYCLE_WORK_LIMIT;
+    for (let skip = pending.pop(); skip; skip = pending.pop()) {
+      const before = skip.before.size ? reachable(lowerFiles, skip.before) : fromLower;
+      const after = skip.after.size > 1 ? reachable([start], skip.after) : firstRoute;
+      if (!before.has(file) || !after.has(exit)) continue;
+      const repeated = repeatedFile(before, file, after, exit);
+      if (!repeated) return true;
+      // Bound the extra editor locations on tangled graphs. The actual
+      // boundary edge is always reported independently of this search.
+      budget -= 2 * edges.length;
+      if (budget < 0) return false;
+      pending.push({ before: new Set(skip.before).add(repeated), after: skip.after });
+      if (repeated !== start && repeated !== exit) {
+        pending.push({ before: skip.before, after: new Set(skip.after).add(repeated) });
+      }
+    }
+    return false;
+  }
+
   function hopsToViolations(file: string, candidates: readonly SourceImport[]) {
     const hops: [string, SourceImport][] = [];
     if (!candidates.length || !fromLower.has(file)) return hops;
-    // Only ancestors on this path can be mandatory. An alternate route keeps a hop valid.
-    const skip = new Set([file]);
-    for (let via = fromLower.get(file); via; via = fromLower.get(via)) {
-      if (!reachable(lowerFiles, new Set([via])).has(file)) skip.add(via);
-    }
     for (const start of new Set(outgoing.get(file))) {
       const layer = layerOf(start);
       if (layer === lower || upper.includes(layer)) continue;
-      const reached = reachable([start], skip);
+      const reached = reachable([start], new Set([file]));
       for (const edge of candidates) {
-        if (reached.has(edge.source)) hops.push([start, edge]);
+        if (reached.has(edge.source) && connects(file, start, edge.source, reached)) {
+          hops.push([start, edge]);
+        }
       }
     }
     return hops;

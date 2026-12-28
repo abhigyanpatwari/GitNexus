@@ -271,6 +271,40 @@ const CASES: { name: string; from: string; files: Tree; expect: string[] }[] = [
     expect: ['core/a.ts:1 layer', 'neutral/x.ts:2 layer'],
   },
   {
+    name: 'every route through the import repeats one of two alternative ancestors',
+    from: `${PR}5069217599`,
+    files: {
+      'core/entry.ts': "import '../a.js';\nimport '../b.js';",
+      'a.ts': "import type { T } from './file.js';\nimport './b.js';",
+      'b.ts': "import type { T } from './file.js';\nimport './server/s.js';",
+      'file.ts': "import './a.js';\nexport type T = string;",
+      'server/s.ts': '',
+    },
+    expect: ['a.ts:2 layer', 'b.ts:2 layer', 'core/entry.ts:1 layer', 'core/entry.ts:2 layer'],
+  },
+  {
+    name: 'a different route after the import avoids the earlier file',
+    from: `${PR}5069217599`,
+    files: {
+      'core/entry.ts': "import '../a.js';",
+      'a.ts': "import type { T } from './file.js';\nimport './end.js';",
+      'file.ts': "import './start.js';\nexport type T = string;",
+      'start.ts': "import './a.js';\nimport './b.js';",
+      'b.ts': "import './end.js';",
+      'end.ts': "import './server/s.js';",
+      'server/s.ts': '',
+    },
+    expect: [
+      'a.ts:1 layer',
+      'a.ts:2 layer',
+      'b.ts:1 layer',
+      'core/entry.ts:1 layer',
+      'end.ts:1 layer',
+      'file.ts:1 layer',
+      'start.ts:2 layer',
+    ],
+  },
+  {
     name: 'a second way into the loop puts the same hop on a path to server',
     from: `${PR}5060445075`,
     files: {
