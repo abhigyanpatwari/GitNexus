@@ -552,6 +552,7 @@ export function jsDocTemplateBound(
   scope: string | undefined,
   shadowed: ReturnType<typeof jsDocTypeShadows>,
   capture: ReturnType<typeof jsDocArrayTypeCaptures>,
+  ordinary: ReturnType<typeof jsDocArrayTypeCaptures>,
 ): ReturnType<typeof jsDocArrayTypeCaptures> {
   const bounds = new Map<string, string>();
   for (const { bound, names } of templateParameters(joinJsDocLines(text))) {
@@ -586,7 +587,8 @@ export function jsDocTemplateBound(
   return (node, type) => {
     const path = templateArrayPath(type);
     const target = path && bounds.get(path.parameter);
-    if (!target) return capture(node, type);
+    // Only named template parameters can hide a type from the surrounding scope.
+    if (!target) return ordinary(node, type);
     if (!scope) return capture(node, path.dimensions.length ? type : 'unknown');
     const result = projectDimensions(node, target, path.dimensions);
     if (!result) return capture(node, type);

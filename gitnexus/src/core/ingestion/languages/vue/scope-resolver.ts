@@ -54,6 +54,7 @@
 import type { ParsedFile, ParsedImport } from 'gitnexus-shared';
 import { EdgeConfidence, SupportedLanguages, getLanguageFromFilename } from 'gitnexus-shared';
 import { generateId } from '../../../../lib/utils.js';
+import { emitReturnedCalls } from '../typescript/returned-callables.js';
 import { typescriptScopeResolver } from '../typescript/scope-resolver.js';
 import { populateClassOwnedMembers } from '../../scope-resolution/scope/walkers.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
@@ -130,6 +131,7 @@ const vueScopeResolver: ScopeResolver = {
   resolveImportTarget: makeVueResolveImportTarget(),
   moduleExports: typescriptModuleExports,
   resolveDependentReferences: typescriptScopeResolver.resolveDependentReferences,
+  resolveUnqualifiedCall: typescriptScopeResolver.resolveUnqualifiedCall,
   resolveNamespaceCall: typescriptScopeResolver.resolveNamespaceCall,
   exclusiveWildcardReexports: true,
 
@@ -274,6 +276,9 @@ const vueScopeResolver: ScopeResolver = {
    *      Source = the file's File node. Target = resolved variable node.
    */
   emitPostResolutionEdges(graph, parsedFiles, nodeLookup, indexes, ctx) {
+    // The shared script resolver defers copied wrapper results until publication.
+    emitReturnedCalls(graph, parsedFiles, nodeLookup, indexes, ctx);
+
     // Keep finalize order so the last resolved binding for a local name wins within its file.
     const importTargetsByFile = new Map<string, Map<string, string>>();
     for (const scopeId of indexes.imports.scopes()) {

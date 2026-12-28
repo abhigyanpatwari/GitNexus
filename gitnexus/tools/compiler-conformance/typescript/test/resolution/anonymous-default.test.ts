@@ -599,3 +599,36 @@ export function invalidMember() { return other(1); }`,
     ],
   );
 });
+
+it('keeps independent defaults of import assignments distinct through star exports', async () => {
+  const publish = "import api = require('./api.cjs'); export default api;";
+  const files = {
+    'api.cts': 'export function run() {}',
+    'first.mts': publish,
+    'second.mts': publish,
+    'left.mts': "export {default as choice} from './first.mjs';",
+    'right.mts': "export {default as choice} from './second.mjs';",
+    'same.mts': "export {default as choice} from './first.mjs';",
+    'diamond.mts': "export * from './left.mjs'; export * from './same.mjs';",
+    'ambiguous.mts': "export * from './left.mjs'; export * from './right.mjs';",
+    'reverse.mts': "export * from './right.mjs'; export * from './left.mjs';",
+    'read.mts': `import * as one from './diamond.mjs';
+import * as two from './ambiguous.mjs';
+import * as reverse from './reverse.mjs';
+import direct from './first.mjs';
+export function allowed() { return one.choice.run(); }
+export function conflict() { return two.choice.run(); }
+export function reversed() { return reverse.choice.run(); }
+export function selected() { return direct.run(); }`,
+  };
+  await assertCachedCalls(
+    files,
+    ['allowed', 'selected'].map((name) => 'Function:read.mts:' + name + ' -> Function:api.cts:run'),
+    ({ resolutionOutcomes }) => {
+      const collisions = resolutionOutcomes?.filter(
+        (o) => o.kind === 'reexport-ambiguous' && o.name === 'choice',
+      );
+      assert.deepEqual(collisions?.map((o) => o.filePath).sort(), ['ambiguous.mts', 'reverse.mts']);
+    },
+  );
+});

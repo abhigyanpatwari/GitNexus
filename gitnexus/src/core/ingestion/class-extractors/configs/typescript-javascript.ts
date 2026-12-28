@@ -12,6 +12,7 @@ import { createClassExtractor } from '../generic.js';
 import { positionQualifiedCallableName } from '../../workers/callable-id.js';
 import {
   beginNamespaceExports,
+  isDeclarationFileTree,
   namespacePublications,
 } from '../../languages/typescript/namespace-exports.js';
 
@@ -24,7 +25,7 @@ const localDeclarationSites = [
 ];
 const typeOwnerIndex = new WeakMap<
   SyntaxNode['tree'],
-  ReadonlyMap<number, SyntaxNode['startPosition']>
+  { declarationFile: boolean; positions: ReadonlyMap<number, SyntaxNode['startPosition']> }
 >();
 
 function localBlock(node: SyntaxNode): SyntaxNode | undefined {
@@ -108,8 +109,10 @@ function localDeclarationGroups(tree: SyntaxNode['tree']) {
 }
 
 function localDeclarationPositions(tree: SyntaxNode['tree']) {
+  // The first qualified-name lookup can precede registration of the file path.
+  const declarationFile = isDeclarationFileTree(tree);
   const cached = typeOwnerIndex.get(tree);
-  if (cached) return cached;
+  if (cached?.declarationFile === declarationFile) return cached.positions;
   const positions = new Map<number, SyntaxNode['startPosition']>();
   for (const scopes of localDeclarationGroups(tree).values()) {
     if (scopes.size === 1) continue;
@@ -119,7 +122,7 @@ function localDeclarationPositions(tree: SyntaxNode['tree']) {
       for (const decl of group) positions.set(decl.id, position);
     }
   }
-  typeOwnerIndex.set(tree, positions);
+  typeOwnerIndex.set(tree, { declarationFile, positions });
   return positions;
 }
 

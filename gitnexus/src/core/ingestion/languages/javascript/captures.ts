@@ -1294,9 +1294,11 @@ function documentedParamTypes(
   node: SyntaxNode,
   filePath: string,
   capture: TypeCaptures,
+  text: string,
+  shadowed: ReturnType<typeof jsDocTypeShadows>,
 ): TypeCaptures {
   let scope: string | undefined;
-  return (anchor, type) => {
+  const parameter: TypeCaptures = (anchor, type) => {
     const binding = capture(anchor, type, node.parent ?? node);
     if (binding['@type.lookup-scope']) return binding;
     scope ??= jsDocParameterScope(node, filePath);
@@ -1306,6 +1308,9 @@ function documentedParamTypes(
       '@type.lookup-scope': syntheticCapture('@type.lookup-scope', anchor, scope),
     };
   };
+  if (!text.includes('@template')) return parameter;
+  scope = jsDocParameterScope(node, filePath);
+  return jsDocTemplateBound(text, node, scope, shadowed, capture, parameter);
 }
 
 function synthesizeJsDocBindings(
@@ -1345,15 +1350,7 @@ function synthesizeJsDocBindings(
       out,
       documented,
       emit,
-      text.includes('@template')
-        ? jsDocTemplateBound(
-            text,
-            node,
-            jsDocParameterScope(node, filePath),
-            shadowed,
-            typeCaptures,
-          )
-        : documentedParamTypes(node, filePath, typeCaptures),
+      documentedParamTypes(node, filePath, typeCaptures, text, shadowed),
     );
     emitJsDocReturnBinding(node, text, out, typeCaptures, shadowed);
     emitJsDocVariableTypes(node, text, out, typeCaptures);

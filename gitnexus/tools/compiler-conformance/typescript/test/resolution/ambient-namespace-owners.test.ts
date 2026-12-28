@@ -204,3 +204,25 @@ export function after() {
     ],
   );
 });
+
+test('registering a declaration path invalidates earlier private namespace owners', () => {
+  const extractor = createTsJsClassExtractor(typescriptClassConfig);
+  const source = `export namespace N { interface I { a: string } }
+export namespace N { interface I { b: number } }
+export namespace P { interface J {} export { J as Left } }
+export namespace P { interface J {} export { J as Right } }`;
+  for (const ext of ['ts', 'mts', 'cts']) {
+    const filePath = 'mod.d.' + ext;
+    const tree = getTsParser(filePath).parse(source);
+    const nodes = tree.rootNode.descendantsOfType('interface_declaration');
+    const names = ['I', 'I', 'J', 'J'];
+    const qualified = () => nodes.map((node, i) => extractor.extractQualifiedName(node, names[i]));
+    assert.deepEqual(qualified(), ['N.I@0:21', 'N.I@1:21', 'P.J@2:21', 'P.J@3:21']);
+    const expected = ['N.I', 'N.I', 'P.J@2:21', 'P.J@3:21'];
+    assert.deepEqual(
+      nodes.map((node) => extractor.extract(node, { filePath })?.qualifiedName),
+      expected,
+    );
+    assert.deepEqual(qualified(), expected);
+  }
+});

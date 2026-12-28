@@ -829,6 +829,7 @@ function namespaceReexport(
   alias: SyntaxNode,
   source: string,
   typeOnly: boolean,
+  createsBinding?: true,
 ) {
   return [
     buildImportMatch(statement, {
@@ -837,6 +838,7 @@ function namespaceReexport(
       name: source,
       alias: alias.text,
       atNode: origin,
+      createsBinding,
       typeOnly,
     }),
     buildNamespaceDeclarationMatch(origin, alias),
@@ -848,8 +850,16 @@ function assignmentNamespace(
   name: SyntaxNode,
   source: string,
   typeOnly: boolean,
+  createsBinding?: true,
 ) {
-  const [match, declaration] = namespaceReexport(statement, name, name, source, typeOnly);
+  const [match, declaration] = namespaceReexport(
+    statement,
+    name,
+    name,
+    source,
+    typeOnly,
+    createsBinding,
+  );
   return [
     { ...match, '@import.loader': syntheticCapture('@import.loader', statement, 'require') },
     declaration,
@@ -876,8 +886,8 @@ export function forwardedAssignmentMatches(
   source: string,
   erased: boolean,
 ) {
-  return aliases.flatMap(({ publicName, typeOnly }) =>
-    assignmentNamespace(publicName, publicName, source, erased || typeOnly),
+  return aliases.flatMap(({ publicName, typeOnly, createsBinding }) =>
+    assignmentNamespace(publicName, publicName, source, erased || typeOnly, createsBinding),
   );
 }
 

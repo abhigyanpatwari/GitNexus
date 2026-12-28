@@ -23,7 +23,7 @@ function collectNamespaceAliases(
 
 /** Each ambient namespace block owns its export list, even when declarations merge. */
 function namespaceExportEvidence(body: SyntaxNode) {
-  const ambient = declarationFiles.has(body.tree) || body.closest('ambient_declaration') !== null;
+  const ambient = isDeclarationFileTree(body.tree) || body.closest('ambient_declaration') !== null;
   const aliases: NamespaceAliases = new Map();
   if (!ambient) return { implicit: false, aliases };
   let implicit = true;
@@ -44,9 +44,15 @@ const publicationsByTree = new WeakMap<
   Map<number, ReturnType<typeof namespaceExportEvidence>>
 >();
 
+export function isDeclarationFileTree(tree: SyntaxNode['tree']): boolean {
+  return declarationFiles.has(tree);
+}
+
 /** Declaration files can omit the declare keyword on exported namespaces. */
 export function beginNamespaceExports(tree: SyntaxNode['tree'], filePath: string) {
-  if (/\.d\.[cm]?ts$/i.test(filePath)) declarationFiles.add(tree);
+  if (!/\.d\.[cm]?ts$/i.test(filePath) || declarationFiles.has(tree)) return;
+  declarationFiles.add(tree);
+  publicationsByTree.delete(tree);
 }
 
 /** Scope captures and graph IDs must agree on the visibility of a bare member. */

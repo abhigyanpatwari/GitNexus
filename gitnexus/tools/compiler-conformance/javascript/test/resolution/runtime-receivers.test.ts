@@ -1323,3 +1323,51 @@ export function bound(xs) { xs.save(); xs[0].save(); }`;
     comparePublishedCalls(expected, locatedCalls(result.graph), []);
   }
 });
+
+it('keeps unrelated JSDoc parameter types outside the function when a template is present', async () => {
+  const files = {
+    'models.js': `export class User { send() {} }
+export class Owner { open() {} }`,
+    'app.js': `import { User, Owner } from './models.js';
+/** @template {Owner} T
+ * @param {User} user
+ * @param {T} owner
+ * @param {User[]} users */
+export function deliver(user, owner, users) {
+  class User { send() {} }
+  class Owner { open() {} }
+  user.send();
+  owner.open();
+  users[0].send();
+}
+/** @template T
+ * @param {User} user
+ * @param {T} extra */
+export const send = (user, extra) => {
+  class User { send() {} }
+  user.send();
+  return extra;
+};`,
+  };
+  const delivered = 'Function:app.js:deliver -> Method:models.js:';
+  await assertCachedCalls(
+    files,
+    [
+      delivered + 'User.send#0',
+      delivered + 'Owner.open#0',
+      delivered + 'User.send#0',
+      'Function:app.js:send -> Method:models.js:User.send#0',
+    ],
+    ({ repoPath, usedWorkerPool, graph }) => {
+      if (!usedWorkerPool) return;
+      const report = javascriptReport({
+        root: repoPath,
+        files: Object.keys(files),
+        names: new Set(['send', 'open']),
+      });
+      assert.deepEqual(report.diagnostics, []);
+      assert.equal(report.publishedCalls.length, 4);
+      comparePublishedCalls(report.publishedCalls, locatedCalls(graph), []);
+    },
+  );
+});
