@@ -6,7 +6,7 @@ by hand. JavaScript/TypeScript compatibility adapters belong in GitNexus.
 
 | Grammar | Version / snapshot | Upstream source commit |
 | --- | --- | --- |
-| c | `0.24.2-gb780e47` | [b780e47fc780](https://github.com/tree-sitter/tree-sitter-c/commit/b780e47fc780ddc8da13afa35a3f4ed5c157823d) |
+| c | `0.24.2-gd15369a` | [d15369af3cb6](https://github.com/tree-sitter/tree-sitter-c/commit/d15369af3cb6031badc69eb02c809f5894bd6234) |
 | dart | `1.0.0-gbe07cf7` | [be07cf7118d3](https://github.com/UserNobody14/tree-sitter-dart/commit/be07cf7118d3dba06236a3f19541685a68209934) |
 | proto | `0.6.0-gd7d1542` | [d7d15427321d](https://github.com/coder3101/tree-sitter-proto/commit/d7d15427321da271cb1c25c12735e180ef981473) |
 | kotlin | `0.4.0-g1852ea1` | [1852ea17b7f6](https://github.com/fwcd/tree-sitter-kotlin/commit/1852ea17b7f60fb3f9d84e0b1555d56b46b39fb1) |
