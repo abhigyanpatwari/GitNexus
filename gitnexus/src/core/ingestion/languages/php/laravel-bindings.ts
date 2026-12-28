@@ -62,12 +62,16 @@ const CONTAINER_METHODS = new Set<LaravelContainerMethod>(['bind', 'singleton', 
 
 export const ILLUMINATE_SUPPORT_SERVICE_PROVIDER_FQN = 'Illuminate.Support.ServiceProvider';
 
+function isPhpTypeNameNode(node: SyntaxNode | null | undefined): boolean {
+  return node?.type === 'name' || node?.type === 'qualified_name' || node?.type === 'relative_name';
+}
+
 function extendsBaseFqn(decl: SyntaxNode, scopedImports: ScopedPhpImports): string | null {
   const baseClause = decl.namedChildren.find((child) => child.type === 'base_clause');
   if (!baseClause) return null;
   const nameNode = baseClause.firstNamedChild;
-  if (nameNode?.type !== 'name' && nameNode?.type !== 'qualified_name') return null;
-  return resolveType(nameNode.text, nameContextAt(decl, scopedImports));
+  if (!isPhpTypeNameNode(nameNode)) return null;
+  return resolveType(nameNode!.text, nameContextAt(decl, scopedImports));
 }
 
 function findClassDeclaration(
@@ -118,7 +122,12 @@ export function classRegisterCallsParent(
       if (node.type === 'scoped_call_expression') {
         const scope = node.childForFieldName('scope');
         const name = node.childForFieldName('name');
+        const args = node.childForFieldName('arguments');
+        const isFirstClassCallable = args?.namedChildren.some(
+          (child) => child.type === 'variadic_placeholder',
+        );
         if (
+          !isFirstClassCallable &&
           scope &&
           asciiLowerCase(scope.text) === 'parent' &&
           name &&
@@ -214,14 +223,12 @@ export function finalizeLaravelBindingsAcrossProviders(
 function classConstantReferenceText(node: SyntaxNode): string | null {
   const [receiver, constant] = node.namedChildren.filter((child) => child.type !== 'comment');
   if (constant?.text.toLowerCase() !== 'class') return null;
-  return receiver?.type === 'name' || receiver?.type === 'qualified_name' ? receiver.text : null;
+  return isPhpTypeNameNode(receiver) ? receiver!.text : null;
 }
 
 function classFromCreation(node: SyntaxNode): string | null {
   if (node.type !== 'object_creation_expression') return null;
-  const classNode = node.namedChildren.find(
-    (child) => child.type === 'name' || child.type === 'qualified_name',
-  );
+  const classNode = node.namedChildren.find((child) => isPhpTypeNameNode(child));
   return classNode?.text ?? null;
 }
 
@@ -315,7 +322,12 @@ function isUnderConditional(call: SyntaxNode): boolean {
   return false;
 }
 
-const EARLY_EXIT_STATEMENTS = new Set(['return_statement', 'throw_statement', 'exit_statement']);
+const EARLY_EXIT_STATEMENTS = new Set([
+  'return_statement',
+  'throw_statement',
+  'throw_expression',
+  'exit_statement',
+]);
 
 function containsEarlyExitInCurrentScope(node: SyntaxNode): boolean {
   const stack: SyntaxNode[] = [node];
@@ -606,6 +618,10 @@ function topLevelReturnStatements(rootNode: SyntaxNode): SyntaxNode[] {
   while (stack.length > 0) {
     const node = stack.pop()!;
     if (NESTED_SCOPE_BOUNDARIES.has(node.type)) continue;
+    if (CONDITIONAL_ANCESTORS.has(node.type)) {
+      if (containsEarlyExitInCurrentScope(node)) return [];
+      continue;
+    }
     if (node.type === 'return_statement') {
       returns.push(node);
       continue;

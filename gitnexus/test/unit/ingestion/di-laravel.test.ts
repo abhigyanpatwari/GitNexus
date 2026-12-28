@@ -295,6 +295,64 @@ class AppServiceProvider extends ServiceProvider {
     expect(res.uncertainAbstracts.has('app.contracts.clock')).toBe(false);
   });
 
+  it('supports relative namespace (namespace\\Impl) in instance() bindings', () => {
+    const source = `<?php namespace App;
+use Illuminate\\Support\\ServiceProvider;
+class AppServiceProvider extends ServiceProvider {
+  public function register(): void {
+    $this->app->instance(Contracts\\Config::class, new namespace\\Services\\InlineConfig());
+  }
+}`;
+    const { bindings } = extractLaravelBindingsFromSource(
+      source,
+      'app/AppServiceProvider.php',
+      parse,
+      'App.AppServiceProvider',
+    );
+    expect(bindings.map((b) => [b.method, b.abstractFqn, b.implementationFqn])).toEqual([
+      ['instance', 'App.Contracts.Config', 'App.Services.InlineConfig'],
+    ]);
+  });
+
+  it('marks bindings after a conditional throw_expression in register() as uncertain', () => {
+    const source = `<?php namespace App\\Providers;
+use Illuminate\\Support\\ServiceProvider;
+class AppServiceProvider extends ServiceProvider {
+  public function register(): void {
+    if ($this->app->environment('testing')) {
+      throw new \\RuntimeException('skip');
+    }
+    $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Audit::class);
+  }
+}`;
+    const res = extractLaravelBindingsFromSource(
+      source,
+      'app/Providers/AppServiceProvider.php',
+      parse,
+      'App.Providers.AppServiceProvider',
+    );
+    expect(res.bindings).toEqual([]);
+    expect(res.uncertainAbstracts.has('app.contracts.logger')).toBe(true);
+  });
+
+  it('rejects conditional top-level returns in bootstrap/providers.php and config/app.php', () => {
+    const condProviders = `<?php
+if ($local) {
+  return [App\\Providers\\LocalProvider::class];
+}
+return [App\\Providers\\ProductionProvider::class];`;
+    expect(
+      parseRegisteredProvidersFromTree(parse(condProviders), 'bootstrap/providers.php'),
+    ).toEqual([]);
+
+    const condConfig = `<?php
+if ($local) {
+  return ['providers' => [App\\Providers\\LocalProvider::class]];
+}
+return ['providers' => [App\\Providers\\ProductionProvider::class]];`;
+    expect(parseRegisteredProvidersFromTree(parse(condConfig), 'config/app.php')).toEqual([]);
+  });
+
   it('marks bindings after an early return in register() as uncertain without poisoning on closure returns', () => {
     const earlyReturnSource = `<?php namespace App\\Providers;
 use Illuminate\\Support\\ServiceProvider;
@@ -702,7 +760,11 @@ describe('Laravel constructor matches', () => {
         name: '__construct',
         filePath: 'app/Report.php',
         language: 'php',
-        symfonyParameterTypes: ['App.Contracts.Logger', 'App.Contracts.Other'],
+        symfonyParameterTypes: [
+          'App.Contracts.Logger',
+          'App.Contracts.Logger',
+          'App.Contracts.Other',
+        ],
         [SYMFONY_DI_CONSTRUCTOR_ENABLED_PROPERTY]: true,
         [LARAVEL_DI_CONSTRUCTOR_ENABLED_PROPERTY]: true,
         [LARAVEL_DI_BOUND_TYPES_PROPERTY]: ['App.Contracts.Logger'],
@@ -710,6 +772,7 @@ describe('Laravel constructor matches', () => {
     });
     const matches = phpDiResolver.matchInjectionSites(graph.getNode(methodId)!);
     expect(matches.map((m) => [m.targetTypeName, m.reason])).toEqual([
+      ['App.Contracts.Logger', 'Laravel DI: constructor autowire App.Contracts.Logger'],
       ['App.Contracts.Logger', 'Laravel DI: constructor autowire App.Contracts.Logger'],
       ['App.Contracts.Other', 'Symfony DI: constructor autowire App.Contracts.Other'],
     ]);
@@ -1225,6 +1288,7 @@ class SubBaseProvider extends ServiceProvider {
       'bootstrap/providers.php': `<?php return [
         App\\Providers\\ChildCallingParent::class,
         App\\Providers\\ChildConditionalParent::class,
+        App\\Providers\\ChildCallableParent::class,
       ];`,
       'app/Providers/ParentWithRegister.php': `<?php
 namespace App\\Providers;
@@ -1259,6 +1323,21 @@ class ChildConditionalParent extends CondParent {
     }
   }
 }`,
+      'app/Providers/CallableParent.php': `<?php
+namespace App\\Providers;
+use Illuminate\\Support\\ServiceProvider;
+abstract class CallableParent extends ServiceProvider {
+  public function register(): void {
+    $this->app->bind(\\App\\Contracts\\Cache::class, \\App\\Services\\ArrayCache::class);
+  }
+}`,
+      'app/Providers/ChildCallableParent.php': `<?php
+namespace App\\Providers;
+class ChildCallableParent extends CallableParent {
+  public function register(): void {
+    $fn = parent::register(...);
+  }
+}`,
     };
     const repoPath = await writeRepo(files);
     try {
@@ -1280,6 +1359,12 @@ class ChildConditionalParent extends CondParent {
           'App\\Providers\\ChildConditionalParent',
           'app/Providers/ChildConditionalParent.php',
         ],
+        ['CallableParent', 'App\\Providers\\CallableParent', 'app/Providers/CallableParent.php'],
+        [
+          'ChildCallableParent',
+          'App\\Providers\\ChildCallableParent',
+          'app/Providers/ChildCallableParent.php',
+        ],
       ] as const) {
         graph.addNode({
           id: generateId('Class', `${filePath}:${name}`),
@@ -1290,10 +1375,12 @@ class ChildConditionalParent extends CondParent {
       const auditId = generateId('Class', 'Audit');
       const configId = generateId('Class', 'InlineConfig');
       const clockId = generateId('Class', 'SystemClock');
+      const cacheId = generateId('Class', 'ArrayCache');
       for (const [id, name, qn, filePath] of [
         [auditId, 'Audit', 'App\\Services\\Audit', 'app/Services/Audit.php'],
         [configId, 'InlineConfig', 'App\\Services\\InlineConfig', 'app/Services/InlineConfig.php'],
         [clockId, 'SystemClock', 'App\\Services\\SystemClock', 'app/Services/SystemClock.php'],
+        [cacheId, 'ArrayCache', 'App\\Services\\ArrayCache', 'app/Services/ArrayCache.php'],
       ] as const) {
         graph.addNode({
           id,
@@ -1306,12 +1393,14 @@ class ChildConditionalParent extends CondParent {
         'app/Services/Audit.php',
         'app/Services/InlineConfig.php',
         'app/Services/SystemClock.php',
+        'app/Services/ArrayCache.php',
       ];
       const out = await laravelConfigPhase.execute(ctxFor(graph, repoPath), runDeps(allPaths));
       expect(out).toEqual({ bindingsFound: 2, bindingsApplied: 2 });
       expect(graph.getNode(auditId)?.properties[LARAVEL_DI_PROVIDER_PROPERTY]).toBeDefined();
       expect(graph.getNode(configId)?.properties[LARAVEL_DI_PROVIDER_PROPERTY]).toBeDefined();
       expect(graph.getNode(clockId)?.properties[LARAVEL_DI_PROVIDER_PROPERTY]).toBeUndefined();
+      expect(graph.getNode(cacheId)?.properties[LARAVEL_DI_PROVIDER_PROPERTY]).toBeUndefined();
     } finally {
       await fs.rm(repoPath, { recursive: true, force: true });
     }

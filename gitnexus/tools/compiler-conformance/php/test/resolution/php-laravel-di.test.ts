@@ -56,15 +56,14 @@ describe('Laravel static container bindings', () => {
 
   it('wires bind, singleton, and instance consumers without vendor stubs', () => {
     const { graph } = result();
-    function targetFor(file: string): string | undefined {
-      const edge = [...graph.iterRelationshipsByType('INJECTS')].find(
-        (e) => graph.getNode(e.sourceId)?.properties.filePath === file,
-      );
-      return edge ? graph.getNode(edge.targetId)?.properties.name : undefined;
+    function targetsFor(file: string): string[] {
+      return [...graph.iterRelationshipsByType('INJECTS')]
+        .filter((e) => graph.getNode(e.sourceId)?.properties.filePath === file)
+        .map((e) => graph.getNode(e.targetId)?.properties.name ?? '');
     }
-    expect(targetFor('app/Report.php')).toBe('Audit');
-    expect(targetFor('app/ClockUser.php')).toBe('SystemClock');
-    expect(targetFor('app/ConfigUser.php')).toBe('InlineConfig');
+    expect(targetsFor('app/Report.php')).toEqual(['Audit']);
+    expect(targetsFor('app/ClockUser.php')).toEqual(['SystemClock']);
+    expect(targetsFor('app/ConfigUser.php')).toEqual(['InlineConfig']);
   });
 });
 

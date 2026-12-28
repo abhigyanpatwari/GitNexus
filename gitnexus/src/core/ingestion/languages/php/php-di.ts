@@ -30,20 +30,25 @@ export const phpDiResolver: DiResolver & { readonly language: SupportedLanguages
   language: SupportedLanguages.PHP,
   typeNameKey: (name) => asciiLowerCase(normalizeQualifiedName(name)),
   matchInjectionSites(node): readonly DiInjectionMatch[] {
-    const byKey = new Map<string, DiInjectionMatch>();
-    for (const match of laravelResolverHooks.matchLaravelInjectionSites(node)) {
-      byKey.set(this.typeNameKey!(match.targetTypeName), match);
+    const symfony = symfonyResolverHooks.matchSymfonyInjectionSites(node);
+    const laravel = laravelResolverHooks.matchLaravelInjectionSites(node);
+    if (symfony.length === 0) return laravel;
+    if (laravel.length === 0) return symfony;
+    const keyOf = this.typeNameKey!;
+    const laravelByKey = new Map<string, DiInjectionMatch[]>();
+    for (const match of laravel) {
+      const key = keyOf(match.targetTypeName);
+      const list = laravelByKey.get(key) ?? [];
+      list.push(match);
+      laravelByKey.set(key, list);
     }
     const merged: DiInjectionMatch[] = [];
-    const seen = new Set<string>();
-    for (const match of symfonyResolverHooks.matchSymfonyInjectionSites(node)) {
-      const key = this.typeNameKey!(match.targetTypeName);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      merged.push(byKey.get(key) ?? match);
+    for (const match of symfony) {
+      const queue = laravelByKey.get(keyOf(match.targetTypeName));
+      merged.push(queue && queue.length > 0 ? queue.shift()! : match);
     }
-    for (const [key, match] of byKey) {
-      if (!seen.has(key)) merged.push(match);
+    for (const remaining of laravelByKey.values()) {
+      merged.push(...remaining);
     }
     return merged;
   },
