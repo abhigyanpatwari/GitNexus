@@ -468,6 +468,66 @@ class AppServiceProvider extends ServiceProvider {
     expect(res.uncertainAbstracts.has('app.contracts.clock')).toBe(true);
   });
 
+  it('treats bindings after a goto statement in register() as uncertain', () => {
+    const source = `<?php namespace App\\Providers;
+use Illuminate\\Support\\ServiceProvider;
+class AppServiceProvider extends ServiceProvider {
+  public function register(): void {
+    goto done;
+    $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Audit::class);
+    done:
+  }
+}`;
+    const res = extractLaravelBindingsFromSource(
+      source,
+      'app/Providers/AppServiceProvider.php',
+      parse,
+      'App.Providers.AppServiceProvider',
+    );
+    expect(res.bindings).toEqual([]);
+    expect(res.uncertainAbstracts.has('app.contracts.logger')).toBe(true);
+  });
+
+  it('marks bindings as uncertain when overridden by a nullsafe container call', () => {
+    const source = `<?php namespace App\\Providers;
+use Illuminate\\Support\\ServiceProvider;
+class AppServiceProvider extends ServiceProvider {
+  public function register(): void {
+    $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Audit::class);
+    $this->app?->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Debug::class);
+  }
+}`;
+    const res = extractLaravelBindingsFromSource(
+      source,
+      'app/Providers/AppServiceProvider.php',
+      parse,
+      'App.Providers.AppServiceProvider',
+    );
+    expect(res.bindings).toEqual([]);
+    expect(res.uncertainAbstracts.has('app.contracts.logger')).toBe(true);
+  });
+
+  it('marks registrations inside immediately invoked closures in register() as uncertain', () => {
+    const source = `<?php namespace App\\Providers;
+use Illuminate\\Support\\ServiceProvider;
+class AppServiceProvider extends ServiceProvider {
+  public function register(): void {
+    $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Audit::class);
+    (function () {
+      $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Debug::class);
+    })();
+  }
+}`;
+    const res = extractLaravelBindingsFromSource(
+      source,
+      'app/Providers/AppServiceProvider.php',
+      parse,
+      'App.Providers.AppServiceProvider',
+    );
+    expect(res.bindings).toEqual([]);
+    expect(res.uncertainAbstracts.has('app.contracts.logger')).toBe(true);
+  });
+
   it('treats bindings inside nullsafe call arguments as uncertain', () => {
     const source = `<?php namespace App\\Providers;
 use Illuminate\\Support\\ServiceProvider;
@@ -1356,6 +1416,7 @@ class SubBaseProvider extends ServiceProvider {
         App\\Providers\\ChildConditionalParent::class,
         App\\Providers\\ChildCallableParent::class,
         App\\Providers\\ChildNullsafeParent::class,
+        App\\Providers\\ChildGotoParent::class,
       ];`,
       'app/Providers/ParentWithRegister.php': `<?php
 namespace App\\Providers;
@@ -1420,6 +1481,23 @@ class ChildNullsafeParent extends NullsafeParent {
     $hook?->notify(parent::register());
   }
 }`,
+      'app/Providers/GotoParent.php': `<?php
+namespace App\\Providers;
+use Illuminate\\Support\\ServiceProvider;
+abstract class GotoParent extends ServiceProvider {
+  public function register(): void {
+    $this->app->bind(\\App\\Contracts\\Env::class, \\App\\Services\\ProdEnv::class);
+  }
+}`,
+      'app/Providers/ChildGotoParent.php': `<?php
+namespace App\\Providers;
+class ChildGotoParent extends GotoParent {
+  public function register(): void {
+    goto done;
+    parent::register();
+    done:
+  }
+}`,
     };
     const repoPath = await writeRepo(files);
     try {
@@ -1453,6 +1531,8 @@ class ChildNullsafeParent extends NullsafeParent {
           'App\\Providers\\ChildNullsafeParent',
           'app/Providers/ChildNullsafeParent.php',
         ],
+        ['GotoParent', 'App\\Providers\\GotoParent', 'app/Providers/GotoParent.php'],
+        ['ChildGotoParent', 'App\\Providers\\ChildGotoParent', 'app/Providers/ChildGotoParent.php'],
       ] as const) {
         graph.addNode({
           id: generateId('Class', `${filePath}:${name}`),
@@ -1465,12 +1545,14 @@ class ChildNullsafeParent extends NullsafeParent {
       const clockId = generateId('Class', 'SystemClock');
       const cacheId = generateId('Class', 'ArrayCache');
       const otherId = generateId('Class', 'OtherImpl');
+      const envId = generateId('Class', 'ProdEnv');
       for (const [id, name, qn, filePath] of [
         [auditId, 'Audit', 'App\\Services\\Audit', 'app/Services/Audit.php'],
         [configId, 'InlineConfig', 'App\\Services\\InlineConfig', 'app/Services/InlineConfig.php'],
         [clockId, 'SystemClock', 'App\\Services\\SystemClock', 'app/Services/SystemClock.php'],
         [cacheId, 'ArrayCache', 'App\\Services\\ArrayCache', 'app/Services/ArrayCache.php'],
         [otherId, 'OtherImpl', 'App\\Services\\OtherImpl', 'app/Services/OtherImpl.php'],
+        [envId, 'ProdEnv', 'App\\Services\\ProdEnv', 'app/Services/ProdEnv.php'],
       ] as const) {
         graph.addNode({
           id,
@@ -1485,6 +1567,7 @@ class ChildNullsafeParent extends NullsafeParent {
         'app/Services/SystemClock.php',
         'app/Services/ArrayCache.php',
         'app/Services/OtherImpl.php',
+        'app/Services/ProdEnv.php',
       ];
       const out = await laravelConfigPhase.execute(ctxFor(graph, repoPath), runDeps(allPaths));
       expect(out).toEqual({ bindingsFound: 2, bindingsApplied: 2 });
@@ -1493,6 +1576,7 @@ class ChildNullsafeParent extends NullsafeParent {
       expect(graph.getNode(clockId)?.properties[LARAVEL_DI_PROVIDER_PROPERTY]).toBeUndefined();
       expect(graph.getNode(cacheId)?.properties[LARAVEL_DI_PROVIDER_PROPERTY]).toBeUndefined();
       expect(graph.getNode(otherId)?.properties[LARAVEL_DI_PROVIDER_PROPERTY]).toBeUndefined();
+      expect(graph.getNode(envId)?.properties[LARAVEL_DI_PROVIDER_PROPERTY]).toBeUndefined();
     } finally {
       await fs.rm(repoPath, { recursive: true, force: true });
     }

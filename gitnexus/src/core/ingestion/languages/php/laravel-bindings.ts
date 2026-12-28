@@ -118,7 +118,7 @@ export function classRegisterCallsParent(
     const stack: SyntaxNode[] = [body];
     while (stack.length > 0) {
       const node = stack.pop()!;
-      if (NESTED_SCOPE_BOUNDARIES.has(node.type)) continue;
+      if (NESTED_SCOPE_BOUNDARIES.has(node.type) && !isImmediatelyInvokedClosure(node)) continue;
       if (node.type === 'scoped_call_expression') {
         const scope = node.childForFieldName('scope');
         const name = node.childForFieldName('name');
@@ -284,13 +284,32 @@ const NESTED_SCOPE_BOUNDARIES = new Set([
   'enum_declaration',
 ]);
 
+function isImmediatelyInvokedClosure(node: SyntaxNode): boolean {
+  if (
+    node.type !== 'anonymous_function' &&
+    node.type !== 'anonymous_function_creation_expression' &&
+    node.type !== 'arrow_function'
+  ) {
+    return false;
+  }
+  let current: SyntaxNode | null = node.parent;
+  while (current?.type === 'parenthesized_expression') {
+    current = current.parent;
+  }
+  if (current?.type !== 'function_call_expression') return false;
+  const callee = current.childForFieldName('function');
+  return callee !== null && unwrapParentheses(callee).id === node.id;
+}
+
 function isInRegisterMethod(call: SyntaxNode): boolean {
   let current: SyntaxNode | null = call.parent;
   while (current !== null) {
     if (current.type === 'method_declaration') {
       return current.childForFieldName('name')?.text.toLowerCase() === 'register';
     }
-    if (NESTED_SCOPE_BOUNDARIES.has(current.type)) return false;
+    if (NESTED_SCOPE_BOUNDARIES.has(current.type) && !isImmediatelyInvokedClosure(current)) {
+      return false;
+    }
     current = current.parent;
   }
   return false;
@@ -321,7 +340,9 @@ function isUnderConditional(call: SyntaxNode): boolean {
         return true;
       }
     }
-    if (NESTED_SCOPE_BOUNDARIES.has(current.type)) return false;
+    if (NESTED_SCOPE_BOUNDARIES.has(current.type)) {
+      return isImmediatelyInvokedClosure(current);
+    }
     child = current;
     current = current.parent;
   }
@@ -333,6 +354,7 @@ const EARLY_EXIT_STATEMENTS = new Set([
   'throw_statement',
   'throw_expression',
   'exit_statement',
+  'goto_statement',
 ]);
 
 function containsEarlyExitInCurrentScope(node: SyntaxNode): boolean {
@@ -549,8 +571,11 @@ function collectRegisterBindings(
   const stack: SyntaxNode[] = [body];
   while (stack.length > 0) {
     const node = stack.pop()!;
-    if (NESTED_SCOPE_BOUNDARIES.has(node.type)) continue;
-    if (node.type === 'member_call_expression' && isInRegisterMethod(node)) {
+    if (NESTED_SCOPE_BOUNDARIES.has(node.type) && !isImmediatelyInvokedClosure(node)) continue;
+    if (
+      (node.type === 'member_call_expression' || node.type === 'nullsafe_member_call_expression') &&
+      isInRegisterMethod(node)
+    ) {
       const context = nameContextAt(node, scopedImports);
       const nameNode = node.childForFieldName('name');
       const method = nameNode?.text;
@@ -563,6 +588,7 @@ function collectRegisterBindings(
           const abstractKey = abstractBindingKeyFromFqn(abstractFqn);
           const concreteNode = parsedArgs.concreteNode;
           const opaque =
+            node.type === 'nullsafe_member_call_expression' ||
             parsedArgs.invalid ||
             concreteNode === null ||
             isOpaqueConcrete(concreteNode, kind) ||
