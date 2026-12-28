@@ -353,6 +353,53 @@ class C {
     expect(resolvePhpOrmQueries([traits, models, caller], ROOT)).toHaveLength(0);
   });
 
+  it('suppresses conventional table when a trait alias uses qualified Trait::method as getTable (with or without visibility)', () => {
+    const trait = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Traits;
+trait TenantTable {
+  public function actualTable() { return 'tenant_users'; }
+}
+`),
+      'app/Traits/TenantTable.php',
+    )!;
+    const models = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Models;
+use App\\Traits\\TenantTable;
+use Illuminate\\Database\\Eloquent\\Model;
+class QualifiedAliasUser extends Model {
+  use TenantTable { TenantTable::actualTable as getTable; }
+}
+class FqnVisibilityAliasUser extends Model {
+  use TenantTable { \\App\\Traits\\TenantTable::actualTable as public getTable; }
+}
+class VisibilityOnlyUser extends Model {
+  use TenantTable { TenantTable::actualTable as protected; }
+}
+`),
+      'app/Models/QualifiedAliasUsers.php',
+    )!;
+    const caller = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Http;
+use App\\Models\\QualifiedAliasUser;
+use App\\Models\\FqnVisibilityAliasUser;
+use App\\Models\\VisibilityOnlyUser;
+class C {
+  function x() {
+    QualifiedAliasUser::find(1);
+    FqnVisibilityAliasUser::find(1);
+    VisibilityOnlyUser::find(1);
+  }
+}
+`),
+      'app/Http/C.php',
+    )!;
+    const resolved = resolvePhpOrmQueries([trait, models, caller], ROOT);
+    expect(resolved.map((r) => r.model)).toEqual(['visibility_only_users']);
+  });
+
   it('uses literal $table from a trait and keeps external traits like HasFactory working', () => {
     const trait = extractPhpOrmFileFacts(
       parse(`<?php

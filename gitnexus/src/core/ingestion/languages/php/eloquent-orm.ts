@@ -128,11 +128,10 @@ const classMethodOverrides = (classNode: SyntaxNode): ReadonlySet<string> => {
       if (list.type !== 'use_list') continue;
       for (const clause of list.namedChildren) {
         if (clause.type !== 'use_as_clause') continue;
-        const nameNodes = clause.namedChildren.filter((c) => c.type === 'name');
-        if (nameNodes.length < 2) continue;
-        const alias = nameNodes[nameNodes.length - 1]?.text;
-        if (!alias) continue;
-        const canon = canonicalOverrideName(alias);
+        if (clause.namedChildren.length < 2) continue;
+        const aliasNode = clause.namedChildren[clause.namedChildren.length - 1];
+        if (aliasNode?.type !== 'name') continue;
+        const canon = canonicalOverrideName(aliasNode.text);
         if (canon) names.add(canon);
       }
     }
