@@ -1,0 +1,129 @@
+name: Labeler
+
+# Use one PR trigger so each head gets a single Validate PR title check.
+# A separate pull_request run would also register a skipped copy of the
+# same check. Allow pull_request_target and issues for this file under
+# Settings → Actions → Policies.
+#
+# The title validator reads PR metadata without checking out code. The two
+# writers load only the trusted labeler at github.sha. Never check out a
+# PR head or interpolate contributor text into a script. Release Drafter
+# syncs conventional labels from the default branch config. Triage uses
+# PR file names from the API or the issue title and form answers.
+#
+# Title format: <type>(<scope>)[!]: <subject>
+#   Allowed types: feat, fix, perf, refactor, docs, test, ci, build, chore, revert, deps
+#   A trailing ! after the scope marks a breaking change.
+# See CONTRIBUTING.md → "Pull request titles".
+
+on:
+  pull_request_target:
+    # A push changes the PR head that needs a title check and can change paths.
+    types: [opened, edited, reopened, synchronize]
+  issues:
+    types: [opened, edited, reopened]
+
+permissions:
+  contents: read
+
+# Concurrency convention: see CONTRIBUTING.md → "GitHub Actions — Concurrency Convention".
+# A push must let an in-flight title edit finish applying release labels.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: ${{ github.event.action != 'synchronize' }}
+
+jobs:
+  validate-title:
+    # This check runs for every PR, including Dependabot's.
+    name: Validate PR title
+    if: github.event_name == 'pull_request_target'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    steps:
+      # Verify the SHA with the tag beside the pin.
+      - uses: amannn/action-semantic-pull-request@66e72920af32222769c386d81f89656ebcb6d6d5 # v6.1.4
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          types: |
+            feat
+            fix
+            perf
+            refactor
+            docs
+            test
+            ci
+            build
+            chore
+            revert
+            deps
+          requireScope: true
+          # The action trims each comma-separated scope before testing it.
+          # Reject empty scopes and doubled parentheses such as (deps)(deps).
+          scopes: '[^(),\s]+'
+          # Subject must be non-empty. We DO allow capitalized proper nouns
+          # (MCP, GitHub, API, etc.) — the old `^(?![A-Z]).+$` pattern
+          # rejected legitimate titles like `fix(mcp): MCP tool schema`.
+          subjectPattern: ^\S.{2,}$
+          subjectPatternError: |
+            The subject "{subject}" in PR title "{title}" is invalid.
+            Subjects must be at least 3 characters and must not start with whitespace.
+          wip: false
+
+  autolabel:
+    # Privileged job — runs only on `pull_request_target` so it can write labels.
+    name: Apply PR labels
+    # Dependabot labels its own PRs; `sync-labels` would strip those labels.
+    if: >-
+      github.event_name == 'pull_request_target' &&
+      github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      # `contents: read` is required — release-drafter's context.config() reads
+      # `.github/release-drafter.yml` from the repo's default branch via the
+      # repo-contents API. Without it the job silently 403s and no labels are
+      # applied. Job-level permissions nullify all unlisted scopes, so an
+      # explicit grant is necessary here.
+      contents: read
+      pull-requests: write
+    steps:
+      # Pinned to v7.11.0. Verify SHA via:
+      #   gh api repos/release-drafter/release-drafter/git/refs/tags/v7.11.0
+      # Since v7 the root action only drafts releases; labels need /autolabeler.
+      - uses: release-drafter/release-drafter/autolabeler@d1a19e60e81a7e650d00a7de9277f87e439117ea # v7.11.0
+        if: github.event.action != 'synchronize'
+        with:
+          config-name: release-drafter.yml
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # For both events checkout defaults to the trusted workflow repository
+      # and commit. Never override either input with PR metadata.
+      - &checkout-labeler
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/triage-labels.cjs
+          sparse-checkout-cone-mode: false
+      - &triage-labels
+        name: Sync area, layer, topic and language labels
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { syncTriageLabels } = require('./.github/scripts/triage-labels.cjs');
+            await syncTriageLabels({ github, context, core });
+
+  label-issue:
+    name: Apply issue labels
+    if: github.event_name == 'issues'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - *checkout-labeler
+      - *triage-labels

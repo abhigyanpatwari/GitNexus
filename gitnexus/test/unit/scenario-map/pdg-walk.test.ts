@@ -8,9 +8,9 @@
  * regex uses veto; expected-only is unknown; an `any` entry parameter is unknown; a truncated
  * function query is unknown; a fifth call level hits the depth cap; the statement rule; a derived
  * binding walked under its own name; repo code outside the mutated files is unknown; CALL_SUMMARY
- * continues the walk in the caller; a TypeScript version other than 7.0.2 and a missing PDG layer
+ * continues the walk in the caller; a TypeScript version mismatch and a missing PDG layer
  * degrade the run; a PDG that misses a use is unknown; a checker whose project fails to open
- * closes its server (a fake `typescript/unstable/sync` in a temp package).
+ * closes its server (a fake `typescript/sync` in a temp package).
  */
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
@@ -23,6 +23,7 @@ import { encodeReachingDefReasonPairs } from '../../../src/core/ingestion/cfg/re
 import type { DiscardedValue } from '../../../tools/scenario-map/facet/input-facet.js';
 import type { BindSide } from '../../../tools/scenario-map/value-flow/bind.js';
 import {
+  installedTypescriptVersion,
   openChecker,
   PINNED_TYPESCRIPT,
   type OpenCheckerResult,
@@ -47,12 +48,12 @@ afterEach(() => {
 const FAKE_SYNC = `export const events = [];
 export class API {
   constructor() { events.push('open'); }
-  updateSnapshot() { throw new Error('project failed to open'); }
+  createSnapshot() { throw new Error('project failed to open'); }
   close() { events.push('close'); }
 }
 `;
 
-/** A temp repo whose gitnexus/ resolves `typescript/unstable/sync` to {@link FAKE_SYNC}. */
+/** A temp repo whose gitnexus/ resolves `typescript/sync` to {@link FAKE_SYNC}. */
 function fakeTypescript(): { repoRoot: string; syncFile: string } {
   const repoRoot = mkdtempSync(path.join(os.tmpdir(), 'scenario-checker-'));
   tempDirs.push(repoRoot);
@@ -64,7 +65,7 @@ function fakeTypescript(): { repoRoot: string; syncFile: string } {
     JSON.stringify({
       name: 'typescript',
       version: PINNED_TYPESCRIPT,
-      exports: { './package.json': './package.json', './unstable/sync': './sync.mjs' },
+      exports: { './package.json': './package.json', './sync': './sync.mjs' },
     }),
   );
   const syncFile = path.join(tsDir, 'sync.mjs');
@@ -149,7 +150,7 @@ function functionsOf(modules: Record<string, string>): FunctionInfo[] {
 }
 
 /** A checker that resolves names to the modules' functions, then to {@link LIBRARY}. */
-function fakeChecker(modules: Record<string, string>, version = '7.0.2'): ValueFlowChecker {
+function fakeChecker(modules: Record<string, string>): ValueFlowChecker {
   const functions = functionsOf(modules);
   const resolveAt = (_file: string, _offset: number, name: string): CalleeInfo => {
     const fn = functions.find((entry) => entry.name === name);
@@ -167,7 +168,7 @@ function fakeChecker(modules: Record<string, string>, version = '7.0.2'): ValueF
     return LIBRARY[name] ?? { ...library(name, null), origin: 'unresolved', reason: 'unknown' };
   };
   return {
-    version,
+    version: PINNED_TYPESCRIPT,
     tsconfig: 'gitnexus/tsconfig.test.json',
     resolveAt,
     resolveEntry: (file, offset, name, argIndex) => {
@@ -751,11 +752,16 @@ describe('staticValueFlow: unknown and degraded', () => {
     expect([result.pairs[0].status, result.degraded]).toEqual(['not-required', ['no-pdg-layer']]);
   });
 
-  it.each(['7.0.3', '7.1.0', '6.0.2'])(
+  it('pins the checker to the TypeScript version installed in gitnexus', () => {
+    const repoRoot = path.resolve(import.meta.dirname, '../../../..');
+    expect(installedTypescriptVersion(repoRoot)).toBe(PINNED_TYPESCRIPT);
+  });
+
+  it.each(['7.0.2', '7.1.0', '7.1.3', '6.0.2'])(
     'openChecker refuses TypeScript %s before starting the server',
     async (version) => {
       expect([PINNED_TYPESCRIPT, await openChecker({ repoRoot: '.', version })]).toEqual([
-        '7.0.2',
+        '7.1.2',
         { status: 'checker-version', version },
       ]);
     },

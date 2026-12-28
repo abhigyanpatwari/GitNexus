@@ -51,6 +51,7 @@ import { cppConstraintCompatibility } from './constraint-filter.js';
 import { collapseCppRedeclarations } from './callable-bindings.js';
 import { cppArityCompatibility } from './arity.js';
 import { cppHeaderVisibleBefore, cppIncludeClosure } from './include-closure.js';
+import type { cppNamespaceAliasCall } from './type-aliases.js';
 
 interface RangeKey {
   readonly startLine: number;
@@ -547,10 +548,7 @@ function qualifiedDeclarations(
   index: QualifiedNsMemberIndex,
   scopes: ScopeResolutionIndexes,
   callerScope?: ScopeId,
-  rawQualifiedName?: string,
 ) {
-  const written = rawQualifiedName ? splitCppQualifiedCallee(rawQualifiedName) : undefined;
-  if (written?.member === memberName) receiverName = written.receiver;
   const qualifier = receiverName
     .replace(/^::/, '')
     .split('::')
@@ -571,6 +569,24 @@ function qualifiedDeclarations(
   });
 }
 
+type QualifiedCallsite = Callsite &
+  Pick<OverloadNarrowingHookCtx, 'argumentTypeClasses'> &
+  Partial<Pick<ReferenceSite, 'rawQualifiedName' | 'atRange' | 'callForm'>>;
+
+/** Keep the whole written qualifier when the capture names this member.
+ * An explicit template argument list excludes non-template overloads. */
+function qualifiedCallSpelling(receiver: string, member: string, raw?: string) {
+  const written = raw ? splitCppQualifiedCallee(raw) : undefined;
+  if (!written) return { receiver, explicit: false };
+  const explicit =
+    written.member.startsWith(member) &&
+    written.member.slice(member.length).trimStart().startsWith('<');
+  return {
+    receiver: written.member === member || explicit ? written.receiver : receiver,
+    explicit,
+  };
+}
+
 /** Qualified calls rank viable overloads. Return-type lookup has no argument
  * evidence and can only use a single callable after merging redeclarations. */
 export function resolveCppQualifiedNamespaceMember(
@@ -578,41 +594,70 @@ export function resolveCppQualifiedNamespaceMember(
   memberName: string,
   parsedFiles: readonly ParsedFile[],
   scopes: ScopeResolutionIndexes,
-  callsite?: Callsite &
-    Pick<OverloadNarrowingHookCtx, 'argumentTypeClasses'> &
-    Pick<ReferenceSite, 'rawQualifiedName'>,
+  callsite?: QualifiedCallsite,
   callerScope?: ScopeId,
+  lookupAlias?: typeof cppNamespaceAliasCall,
 ): SymbolDefinition | 'ambiguous' | undefined {
-  const index = qualifiedNsMemberIndex(parsedFiles);
-  const declarations = qualifiedDeclarations(
+  const { receiver, explicit } = qualifiedCallSpelling(
     receiverName,
     memberName,
-    index,
-    scopes,
-    callerScope,
     callsite?.rawQualifiedName,
   );
-  if (declarations.length === 0) return undefined;
+  // Object access and return-type inference share this hook, but only
+  // a scope-qualified free call can use a namespace alias as its receiver.
+  const alias =
+    callerScope !== undefined && callsite?.callForm === 'free'
+      ? lookupAlias?.(receiver, memberName, callerScope, scopes, callsite.atRange)
+      : undefined;
+  if (alias === null) return 'ambiguous';
+  const members =
+    alias?.declarations ??
+    qualifiedDeclarations(
+      receiver,
+      memberName,
+      qualifiedNsMemberIndex(parsedFiles),
+      scopes,
+      callerScope,
+    );
+  const declarations = explicit
+    ? members.filter((def) => def.templateConstraints || def.typeParameters?.length)
+    : members;
+  if (declarations.length === 0) return alias ? 'ambiguous' : undefined;
   const caller = callerScope !== undefined ? scopes.scopeTree.getScope(callerScope) : undefined;
-  const allHits = collapseCppRedeclarations(declarations, scopes, caller);
+  const allHits = collapseCppRedeclarations(
+    declarations,
+    scopes,
+    caller && alias ? { filePath: caller.filePath, position: callsite?.atRange } : caller,
+    alias?.visible,
+  );
+  if (!allHits.length) return 'ambiguous';
   if (!callsite) {
     return allHits.length === 1
       ? visibleReturnDeclaration(declarations, allHits[0], callerScope, scopes)
       : 'ambiguous';
   }
+  return narrowQualifiedCall(allHits, callsite, alias !== undefined);
+}
+
+function narrowQualifiedCall(
+  allHits: SymbolDefinition[],
+  callsite: QualifiedCallsite,
+  viaAlias: boolean,
+): SymbolDefinition | 'ambiguous' | undefined {
   if (allHits.length === 1) {
     const [target] = allHits;
     if (cppArityCompatibility(target, callsite) === 'incompatible') return undefined;
-    // A single template must still satisfy its requirements. Use the same
-    // argument evidence and constraint filter as an overload set below.
-    if (!target.templateConstraints) return target;
+    // A single visible overload can still reject the arguments of an
+    // alias call. Keep the same conversion and constraint checks below.
+    if (!viaAlias && !target.templateConstraints) return target;
   }
 
   // A tie or an unresolved conversion must suppress the qualified fallback.
   // The string argument type can collapse long long to int. Preserve the
-  // original argument shape for constrained calls, as member lookup does.
+  // original argument shape when choosing between visible alias targets
+  // or checking a constrained call, as member lookup does.
   const hooks =
-    callsite.argumentTypeClasses && allHits.some((def) => def.templateConstraints)
+    callsite.argumentTypeClasses && (viaAlias || allHits.some((def) => def.templateConstraints))
       ? { ...CPP_NARROWING_HOOKS, argumentTypeClasses: callsite.argumentTypeClasses }
       : CPP_NARROWING_HOOKS;
   const narrowed = narrowOverloadCandidatesOrUnknown(
