@@ -5,6 +5,7 @@ import {
   rangesEqual,
   rangesOverlap,
   soleBindingDefinition,
+  type BindingRef,
   type Capture,
   type CaptureMatch,
   type Range,
@@ -246,16 +247,16 @@ export function namespaceCallableSource(
   return publishedImportMember(claim, member, indexes, 'value') ?? undefined;
 }
 
-/** A const arrow may have both a Variable and a Function definition.
+/** A const function expression may have both a Variable and a Function definition.
  * Only the same written name can join those captures. */
-function originalCallable(claim: ReturnType<typeof lookupNameClaim>) {
-  const direct = soleBindingDefinition(claim.bindings);
+export function originalCallable(bindings: readonly BindingRef[]) {
+  const direct = soleBindingDefinition(bindings);
   if (direct) return direct;
-  const fn = soleBindingDefinition(claim.bindings.filter(({ def }) => def.type === 'Function'));
+  const fn = soleBindingDefinition(bindings.filter(({ def }) => def.type === 'Function'));
   const name = fn?.nameRange;
   if (
     name &&
-    claim.bindings.every(
+    bindings.every(
       ({ def }) =>
         def.filePath === fn.filePath && def.nameRange && rangesEqual(def.nameRange, name),
     )
@@ -279,7 +280,7 @@ export function copiedCallableSource(
     visit(file, position),
   );
   if (!original) return;
-  if (!('qualified' in original)) return originalCallable(original);
+  if (!('qualified' in original)) return originalCallable(original.bindings);
   if (visit(file, original.at))
     return namespaceCallableSource(original.qualified, original.scope, original.at, indexes);
 }

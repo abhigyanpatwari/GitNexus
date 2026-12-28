@@ -51,10 +51,12 @@ import {
   tsAppliedName,
   tsQualifiedTypeLookupSpelling,
 } from './interpret.js';
+import { originalCallable } from './callable-aliases.js';
 import {
   ITERABLE_FIELD_PREFIX,
   ITERATOR_ALIAS_PREFIX,
   generatorResultKey,
+  type GeneratorRead,
   iterableContainer,
 } from './iteration.js';
 import {
@@ -428,27 +430,84 @@ function tsIterableSource(
   return indexes.scopeTree.getScope(id)?.typeBindings.get(member);
 }
 
-function generatorElement(
-  scope: ScopeId,
-  name: string,
-  binding: TypeRef,
+function absentStepType(type: string | undefined, read: GeneratorRead) {
+  if (type === 'null') return read === 'present' || read === 'non-null';
+  if (type === 'undefined' || type === 'void') return read === 'present' || read === 'defined';
+  return type === 'never';
+}
+
+/** A done guard selects one arm. Optional access can discard a nullish
+ * value, but it cannot distinguish two different concrete owners. */
+function stepType(args: readonly string[], read: GeneratorRead) {
+  const [item, returned] = args;
+  if (read === 'yield' || item === returned) return item;
+  if (read === 'return') return returned;
+  if (absentStepType(returned, read)) return item;
+  if (absentStepType(item, read)) return returned;
+}
+
+function declaredStep(
+  source: TypeRef,
+  read: GeneratorRead,
   asynchronous: boolean,
   indexes: ScopeResolutionIndexes,
 ) {
+  const spelling = source.declaredSpelling ?? source.rawName;
+  // An Iterator supports next() even when it has no iteration protocol.
+  const container = /^((?:Async)?(?:Generator|IterableIterator|Iterator(?:Object)?))\s*</u.exec(
+    spelling,
+  )?.[1];
+  if (
+    !container ||
+    (!asynchronous && container.startsWith('Async')) ||
+    !builtInContainer(container, source, indexes)
+  )
+    return;
+  const args = typeApplicationArguments(spelling);
+  const item = args && stepType(args, read);
+  if (item && !bindsTypeParameter(source.declaredAtScope, item, indexes))
+    return atSource(source, source, item);
+}
+
+export function generatorElement(
+  scope: ScopeId,
+  name: string,
+  asynchronous: boolean,
+  indexes: ScopeResolutionIndexes,
+  position: TypeRef['lookupPosition'],
+  read?: GeneratorRead,
+) {
   const claim = lookupNameClaim(scope, name, indexes, {
     purpose: 'value',
-    position: binding.lookupPosition,
+    position,
   });
-  const fn = soleBindingDefinition(claim.bindings);
+  const fn = originalCallable(claim.bindings);
   if (fn?.type !== 'Function' || !fn.declarationRange || fn.isOverloadSignature) return;
   const id = makeScopeId({ filePath: fn.filePath, range: fn.declarationRange, kind: 'Function' });
   const results = indexes.scopeTree.getParent(id)?.typeBindings;
-  const item =
-    results?.get(generatorResultKey(id, false)) ??
-    (asynchronous && results?.get(generatorResultKey(id, true)));
-  if (!item) return;
-  const element = { ...item, bindingRange: binding.bindingRange };
-  return asynchronous ? awaitedBinding(element, indexes) : element;
+  if (!results) return;
+  const source = claim.typeBinding ?? results.get(fn.qualifiedName);
+  if (read && source?.source === 'return-annotation') {
+    const element = declaredStep(source, read, asynchronous, indexes);
+    return element && { fn, element };
+  }
+  function item(asyncIterator: boolean) {
+    const slot = read === 'defined' ? 'present' : (read ?? 'yield');
+    const direct = results?.get(generatorResultKey(id, asyncIterator, slot));
+    if (direct || slot === 'unchecked') return direct;
+    // A yield is present when the implicit return is undefined. A uniform
+    // value can also be used without checking either arm.
+    if (slot === 'yield') {
+      const present = results?.get(generatorResultKey(id, asyncIterator, 'present'));
+      if (present) return present;
+    }
+    return results?.get(generatorResultKey(id, asyncIterator, 'unchecked'));
+  }
+  const sync = item(false);
+  const value = sync ?? (asynchronous && item(true));
+  if (!value) return;
+  const element = asynchronous && (!read || !sync) ? awaitedBinding(value, indexes) : value;
+  return element && { fn, element };
 }
 
 function iteratedBinding(
@@ -474,8 +533,10 @@ function iteratedBinding(
     const source = findReceiverTypeBinding(scope, name, indexes, { purpose: 'value', position });
     if (source?.source === 'return-annotation')
       return asIterationElement(binding, source, slot, '', indexes);
-    if (!source && slot.tupleIdx === undefined && !name.includes('.'))
-      return generatorElement(scope, name, binding, slot.asynchronous, indexes);
+    if (!source && slot.tupleIdx === undefined && !name.includes('.')) {
+      const result = generatorElement(scope, name, slot.asynchronous, indexes, position);
+      return result && { ...result.element, bindingRange: binding.bindingRange };
+    }
     return;
   }
   const source = tsIterableSource(scope, name, position, indexes);

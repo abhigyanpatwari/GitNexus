@@ -177,6 +177,7 @@ function enclosingCaller(node) {
         SyntaxKind.ClassDeclaration,
         SyntaxKind.InterfaceDeclaration,
         SyntaxKind.TypeAliasDeclaration,
+        SyntaxKind.JSTypeAliasDeclaration,
         SyntaxKind.SourceFile,
       ].includes(parent.kind)
     ) {

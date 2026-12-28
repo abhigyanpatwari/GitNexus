@@ -97,6 +97,7 @@ export function recordAwaitedValue(filePath: string, facts: ReceiverFacts): void
     !facts.wrappedReceiverCalls &&
     !facts.awaitedReceiverCalls &&
     !facts.indexedResults &&
+    !facts.generatorValues &&
     !facts.explicitCallTypes &&
     !facts.annotatedCallables &&
     !facts.namespaceAliases

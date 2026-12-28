@@ -7,6 +7,7 @@
     "finished": "https://github.com/tc39/proposals/blob/main/finished-proposals.md",
     "resourceBindings": "https://tc39.es/ecma262/#sec-let-and-const-declarations",
     "statements": "https://tc39.es/ecma262/2026/#sec-ecmascript-language-statements-and-declarations",
+    "iteratorResult": "https://www.typescriptlang.org/docs/handbook/release-notes/typescript-3-6.html#stricter-generators",
     "functions": "https://tc39.es/ecma262/2026/#sec-ecmascript-language-functions-and-classes",
     "modules": "https://tc39.es/ecma262/2026/#sec-ecmascript-language-scripts-and-modules",
     "object": "https://www.typescriptlang.org/docs/handbook/2/objects.html",
@@ -306,7 +307,8 @@
             "uses implicit Bundler resolution for included JavaScript under CommonJS",
             "applies the compiler jsconfig default before inherited options and honors an explicit override",
             "ignores JavaScript glob matches in a TS-only solution project",
-            "stops private imports at malformed package manifests inside and beyond the workspace scan"
+            "stops private imports at malformed package manifests inside and beyond the workspace scan",
+            "rejects array-index conditions only in selected maps under both Node loaders"
           ]
         },
         {
@@ -333,7 +335,8 @@
             "keeps source substitutions for compiler-selected CommonJS scripts under NodeNext",
             "uses the legacy main of a linked root with exports true when a nested project disables them",
             "uses the legacy main of a linked root with exports false when a nested project disables them",
-            "withholds transitive script targets when a second project reaches the shared importer later"
+            "withholds transitive script targets when a second project reaches the shared importer later",
+            "keeps the compiler fallback for array-index conditions in NodeNext"
           ]
         },
         {
@@ -628,6 +631,46 @@
             "keeps statement calls and real object access distinct on replay in main.js",
             "keeps statement calls and real object access distinct on replay in main.ts",
             "keeps statement calls and real object access distinct on replay in main.tsx"
+          ]
+        }
+      ]
+    },
+    {
+      "feature": "Generator and iterator results",
+      "reference": "iteratorResult",
+      "contract": "Bind a saved iterator to its producer. Select a yielded or returned value only when the guard or both arms prove its declaration. Reject an escaped iterator or a replaced next method.",
+      "tests": [
+        {
+          "test": "typescript/test/resolution/generator-results.test.ts",
+          "cases": [
+            "rejects a recovered generator signature when the first step lacks a required argument",
+            "preserves the generator declaration when iterating a saved result in js",
+            "withholds a generator element after an escape, write or unknown shadow in js",
+            "resolves guarded and optional reads of the first generator value in js",
+            "keeps unconsumed, replaced and completed iterator results opaque in js",
+            "separates generated values, iterator objects and final returns in js",
+            "rejects escaped, replaced and already advanced iterators in js",
+            "keeps generator mixtures and iterator objects separate in js",
+            "uses the return arm only when an iterator result is known to be done in js",
+            "retains only proven iterator result owners in js",
+            "distinguishes inferred yields from terminal values in js",
+            "preserves the generator declaration when iterating a saved result in ts",
+            "withholds a generator element after an escape, write or unknown shadow in ts",
+            "resolves guarded and optional reads of the first generator value in ts",
+            "keeps unconsumed, replaced and completed iterator results opaque in ts",
+            "separates generated values, iterator objects and final returns in ts",
+            "rejects escaped, replaced and already advanced iterators in ts",
+            "keeps generator mixtures and iterator objects separate in ts",
+            "uses the return arm only when an iterator result is known to be done in ts",
+            "retains only proven iterator result owners in ts",
+            "distinguishes inferred yields from terminal values in ts",
+            "distinguishes yield and return in an explicit Iterator",
+            "distinguishes yield and return in an explicit AsyncIterator",
+            "distinguishes yield and return in an explicit IteratorObject",
+            "distinguishes yield and return in an explicit AsyncIteratorObject",
+            "keeps a user Iterator independent of the built-in result type",
+            "checks each nullish guard against the actual iterator arm",
+            "does not discard a different nullish arm after a strict comparison"
           ]
         }
       ]
@@ -1104,7 +1147,10 @@
         "typescript/test/resolution/assigned-call-results.test.ts",
         {
           "test": "typescript/test/resolution/jsdoc-member-result.test.ts",
-          "cases": ["written types take precedence over the selected factory result in case.js"]
+          "cases": [
+            "written types take precedence over the selected factory result in case.js",
+            "attributes JSDoc alias targets and property types to their own declarations"
+          ]
         }
       ]
     },
@@ -1230,7 +1276,8 @@
             "requires a declared collection key before ruling out a receiver",
             "checks each collection alternative in the declaring module of its aliases",
             "keeps the surviving registration separate from other literals and later writes",
-            "checks the object that survives a JSDoc union guard before dispatch"
+            "checks the object that survives a JSDoc union guard before dispatch",
+            "distinguishes shadowed object writes when narrowing a collection union"
           ]
         },
         "typescript/test/resolution/hoisted-return-opt-in-boundaries.test.ts",
@@ -1278,7 +1325,15 @@
         "typescript/test/resolution/nuxt-scope.test.ts",
         "typescript/test/resolution/route-literal-params.test.ts",
         "typescript/test/resolution/vue-scope.test.ts",
-        "typescript/test/resolution/vue.test.ts"
+        {
+          "test": "typescript/test/resolution/vue.test.ts",
+          "cases": [
+            "resolves direct and copied wrapper calls in Js.vue",
+            "follows factory results without leaking to a shadow in Js.vue",
+            "resolves direct and copied wrapper calls in Ts.vue",
+            "follows factory results without leaking to a shadow in Ts.vue"
+          ]
+        }
       ]
     },
     {

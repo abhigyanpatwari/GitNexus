@@ -437,11 +437,13 @@ function* templateParameters(text: string) {
  * Join the continuation lines of a JSDoc block: from a line break, through the
  * indentation, to the leading `*` and one following space becomes one space.
  * Whitespace before the line break stays, as does whitespace without a `*`.
+ * Retain the full width when locating references in the original comment.
  */
-export function joinJsDocLines(text: string): string {
+export function joinJsDocLines(text: string, preserveOffsets = false): string {
   return text.replace(/(\s+)(\*\s?)?/gu, (match: string, space: string, star?: string) => {
     const lineBreak = space.indexOf('\n');
-    return star === undefined || lineBreak < 0 ? match : `${space.slice(0, lineBreak)} `;
+    if (star === undefined || lineBreak < 0) return match;
+    return preserveOffsets ? ' '.repeat(match.length) : `${space.slice(0, lineBreak)} `;
   });
 }
 

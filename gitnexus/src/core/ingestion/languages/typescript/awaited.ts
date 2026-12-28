@@ -1,5 +1,6 @@
 import {
   makeScopeId,
+  type CallResultAssignmentSite,
   type CaptureMatch,
   type IndexOperand,
   type ReferenceSite,
@@ -10,6 +11,7 @@ import {
 } from 'gitnexus-shared';
 import { sourceRangeKey, type SyntaxNode } from '../../utils/ast-helpers.js';
 import type { LocalImportFacts } from './local-loaders.js';
+import type { GeneratorRead } from './iteration.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import {
   bindsTypeParameter,
@@ -29,7 +31,13 @@ export interface ReceiverFacts {
   /** A direct named export that can be checked against its class shape after import. */
   exportedConstructors?: Record<string, string>;
   /** A direct, argument-free construction whose value declaration is in another file. */
-  importedResults?: { scope: ScopeId; name: string; at: ReferenceSite['atRange']; getter?: true }[];
+  importedResults?: {
+    scope: ScopeId;
+    name: string;
+    at: ReferenceSite['atRange'];
+    getter?: true;
+    iteration?: string;
+  }[];
   /** A type application is syntax on the call, independent of its value arguments. */
   explicitCallTypes?: Record<string, true | readonly string[]>;
   /** Assignment annotations can expose a different callable signature from the initializer. */
@@ -58,6 +66,18 @@ export interface ReceiverFacts {
   awaitedReceiverCalls?: Record<string, string>;
   /** Indices applied to an exact call result without a lexical chain. */
   indexedResults?: Record<string, IndexOperand[]>;
+  /** Exact producer and result branch for a member call on the first step. */
+  generatorValues?: Record<
+    string,
+    {
+      name: string;
+      scope: ScopeId;
+      at: ReferenceSite['atRange'];
+      awaited: boolean;
+      read: GeneratorRead;
+      origin?: ReferenceSite['atRange'];
+    }
+  >;
   /** Direct nested method invocation to the object literal that declares it. */
   nestedLiterals?: Record<string, ReferenceSite['atRange']>;
   /** Source identities of a local constructor and the installed method on its prototype. */
@@ -447,11 +467,27 @@ export function tsAwaitedType(
   if (!PROMISE_APPLICATION.test(type)) return type;
 }
 
+// A saved step is an iterator result. Its .value receiver already has
+// exact evidence and cannot wait for a declaration of the built-in next().
+const resolvedIteratorSteps = new WeakSet<CallResultAssignmentSite>();
+
+export function recordAwaitedStep(
+  site: CallResultAssignmentSite,
+  steps: ReadonlySet<string> | undefined,
+) {
+  const selected = steps?.has(sourceRangeKey(site.callSite));
+  if (site.element === 'await') {
+    if (selected) resolvedIteratorSteps.add(site);
+    else resolvedIteratorSteps.delete(site);
+  }
+  return selected;
+}
+
 export const isAwaitedAssignment: ScopeResolver['callResultAssignmentApplies'] = (
   site,
   indexes,
 ) => {
-  if (site.element !== 'await') return false;
+  if (site.element !== 'await' || resolvedIteratorSteps.has(site)) return false;
   const source = indexes.scopeTree.getScope(site.inScope)?.typeBindings.get(site.lhs)?.source;
   // The selected method may already have delivered a receiver-relative this.
   return source !== 'annotation' && source !== 'receiver-propagated';

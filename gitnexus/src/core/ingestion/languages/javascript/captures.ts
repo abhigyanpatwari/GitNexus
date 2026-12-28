@@ -92,6 +92,7 @@ import {
   jsDocArrayTypeCaptures,
   jsDocImportNames,
   jsDocTagText,
+  joinJsDocLines,
   jsDocTemplateBound,
   jsDocTypeShadows,
 } from './jsdoc-arrays.js';
@@ -1163,9 +1164,10 @@ function emitJsDocVariableTypes(
 }
 
 const DOC_TYPE_NAME = new RegExp(
-  String.raw`(?:^|[\s*])@(?:(?:(returns?|param|arg(?:ument)?)|type)\s*\{\s*(?:(?:Array|ReadonlyArray)\s*<\s*(${JS_IDENT_PART})(?:\[\])*\s*>|(${JS_IDENT_PART})(?:\[\])*)\s*\}|type${BARE_TYPE_NAME})`,
+  String.raw`(?:^|[\s*])@(?:(?:(returns?|param|arg(?:ument)?)|type)\s*\{([^{}]+)\}|type${BARE_TYPE_NAME})`,
   'gu',
 );
+const DOC_REFERENCE_TOKEN = new RegExp(String.raw`\s*(?:(${JS_IDENT_PART})|(\[\]|[<,>]))`, 'uy');
 const DOC_INTRINSICS = new Set([
   'any',
   'bigint',
@@ -1183,6 +1185,56 @@ const DOC_INTRINSICS = new Set([
   'void',
 ]);
 
+interface DocReference {
+  name: string;
+  start: number;
+}
+
+// A generic can open only after a name. A comma starts another
+// argument inside an open application, never a new top-level type.
+function nestedTypeDepth(mark: string | undefined, depth: number, canApply: boolean) {
+  if (mark === '<') return canApply ? depth + 1 : -1;
+  if (mark === '>') return depth - 1;
+  if (mark === ',' && !depth) return -1;
+  return depth;
+}
+
+// Sticky matches must cover the entire spelling. A label in a record or
+// a name inside a string or qualified path is not a local reference.
+// Count brackets once, even for deeply nested arrays of generic types.
+function collectDocReferences(value: string, start: number, out: DocReference[]) {
+  let depth = 0;
+  let end = 0;
+  let needsName = true;
+  let canApply = false;
+  while (end < value.length) {
+    DOC_REFERENCE_TOKEN.lastIndex = end;
+    const token = DOC_REFERENCE_TOKEN.exec(value);
+    if (!token) return false;
+    const [, name, mark] = token;
+    end = DOC_REFERENCE_TOKEN.lastIndex;
+    if (Boolean(name) !== needsName) return false;
+    if (name) out.push({ name, start: start + end - name.length });
+    depth = nestedTypeDepth(mark, depth, canApply);
+    if (depth < 0) return false;
+    canApply = Boolean(name);
+    needsName = mark === ',' || mark === '<';
+  }
+  return depth === 0 && !needsName;
+}
+
+function* docReferences(text: string) {
+  for (const match of text.matchAll(DOC_TYPE_NAME)) {
+    const raw = match[2] ?? match[3];
+    const spelling = raw.includes('\n') ? joinJsDocLines(raw, true) : raw;
+    const value = spelling.trim();
+    const start = match.index + match[0].lastIndexOf(raw) + spelling.indexOf(value);
+    const names: DocReference[] = [];
+    if (!collectDocReferences(value, start, names)) continue;
+    for (const { name, start: at } of names) yield { name, start: at, signature: !!match[1] };
+  }
+}
+
 /** Keep the exact type token in its comment's lexical scope. Parameter and
  * result references belong to the function even though its body starts later. */
 function emitDocTypeReferences(
@@ -1195,12 +1247,18 @@ function emitDocTypeReferences(
 ) {
   let { row, column } = position;
   let cursor = 0;
-  for (const match of text.matchAll(DOC_TYPE_NAME)) {
+  let caller: string | undefined;
+  function documentedOwner() {
+    if (caller) return caller;
+    const fn = documentedFunction(node);
+    if (!fn) return;
+    caller = makeScopeId({ filePath, kind: 'Function', range: syntheticCapture('', fn, '').range });
+    return caller;
+  }
+  for (const { name, start, signature } of docReferences(text)) {
     // A field has no function scope of its own for @param or @returns.
-    if (match[1] && node.type === 'field_definition') continue;
-    const name = match[2] ?? match[3] ?? match[4];
+    if (signature && node.type === 'field_definition') continue;
     if (DOC_INTRINSICS.has(name) || shadowed(node, [name])) continue;
-    const start = match.index + match[0].lastIndexOf(name);
     while (cursor < start) {
       if (text[cursor++] === '\n') {
         row++;
@@ -1213,10 +1271,7 @@ function emitDocTypeReferences(
       endLine: row + 1,
       endCol: column + name.length,
     };
-    const fn = match[1] && documentedFunction(node);
-    const caller =
-      fn && makeScopeId({ filePath, kind: 'Function', range: syntheticCapture('', fn, '').range });
-    out.push(docTypeReference(name, range, caller || undefined));
+    out.push(docTypeReference(name, range, signature ? documentedOwner() : undefined));
   }
 }
 

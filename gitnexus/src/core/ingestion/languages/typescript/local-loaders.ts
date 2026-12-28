@@ -11,7 +11,16 @@ import {
   type TypeRef,
 } from 'gitnexus-shared';
 import { parseJsConstOperands } from './js-const-operands.js';
-import { generatorResultKey } from './iteration.js';
+import {
+  emptyInvocation,
+  freshIteratorStep,
+  generatorResultKey,
+  type GeneratorRead,
+  iterationAdvance,
+  ITERATOR_ALIAS_PREFIX,
+  iterationResultRead,
+  iteratorValueReceiver,
+} from './iteration.js';
 import {
   nodeToCapture,
   outerParenthesizedExpression,
@@ -65,6 +74,7 @@ import {
   canonicalTypeScriptName,
   canonicalTypeSpelling,
   isValueIdentifier,
+  SIMPLE_IDENT_RE,
   constAssertionOperand,
   isArrayElementIndex,
   literalMethodName,
@@ -3415,8 +3425,13 @@ function plainResultOwner(node: SyntaxNode | null | undefined) {
 
 /** A const expression has a single implementation. An explicit variable
  * type would supply the public signature instead of the initializer. */
-function constFunctionBinding(value: SyntaxNode) {
-  if (value.type !== 'arrow_function' && value.type !== 'function_expression') return;
+function constFunctionBinding(value: SyntaxNode, allowGenerator = false) {
+  if (
+    value.type !== 'arrow_function' &&
+    value.type !== 'function_expression' &&
+    !(allowGenerator && value.type === 'generator_function')
+  )
+    return;
   const declarator = value.parent;
   if (
     declarator?.type !== 'variable_declarator' ||
@@ -3549,18 +3564,71 @@ function methodConstruction(value: SyntaxNode | undefined) {
   if (name) return { name, created };
 }
 
-/** One direct yield proves the element. A delegated source, a nested yield
- * in an argument or a second statement requires different evidence. */
-function singleYieldConstructor(fn: SyntaxNode) {
+function generatorFunction(node: SyntaxNode) {
+  return node.type === 'generator_function_declaration' || node.type === 'generator_function';
+}
+
+function delegatedProducer(fn: SyntaxNode) {
   const body = fn.childForFieldName('body');
-  const statements = body?.namedChildren.filter((node) => !node.isExtra);
-  if (statements?.length !== 1 || statements[0].type !== 'expression_statement') return;
-  const value = unwrapLiteral(statements[0].firstNamedChild);
-  if (value?.type !== 'yield_expression' || value.children.some((c) => c.type === '*')) return;
+  if (body?.namedChildCount !== 1 || body.firstNamedChild?.type !== 'expression_statement') return;
+  const value = unwrapLiteral(body.firstNamedChild.firstNamedChild);
+  if (value?.type !== 'yield_expression' || !value.children.some((c) => c.type === '*')) return;
+  const id = emptyInvocation(value.firstNamedChild);
+  if (id?.type === 'identifier') return canonicalTypeScriptName(id.text);
+}
+
+function yieldedConstructor(statement: SyntaxNode) {
+  const value = unwrapLiteral(statement.namedChildren.find((n) => !n.isExtra) ?? null);
+  if (statement.type === 'return_statement') return methodConstruction(value ?? undefined);
+  if (
+    statement.type !== 'expression_statement' ||
+    value?.type !== 'yield_expression' ||
+    value.children.some((c) => c.type === '*')
+  )
+    return;
   const created = unwrapLiteral(value.namedChildren.find((node) => !node.isExtra) ?? null);
   if (created?.type !== 'new_expression' || created.childForFieldName('arguments')?.namedChildCount)
     return;
   return methodConstruction(created);
+}
+
+type Construction = NonNullable<ReturnType<typeof methodConstruction>>;
+type FactoryResult = Construction & {
+  slot?: GeneratorRead;
+  terminal?: Construction;
+};
+
+/** Each yield must agree. A final return can name an independent constructor.
+ * Without a return only a guard or optional read can select the yielded value. */
+function singleYieldConstructor(fn: SyntaxNode): FactoryResult | undefined {
+  const statements = fn.childForFieldName('body')?.namedChildren.filter((node) => !node.isExtra);
+  if (statements?.[0]?.type !== 'expression_statement') return;
+  const first = yieldedConstructor(statements[0]);
+  if (!first) return;
+  for (let i = 1; i < statements.length; i++) {
+    const statement = statements[i];
+    const item = yieldedConstructor(statement);
+    if (!item) return;
+    const same = item.created.text === first.created.text;
+    if (statement.type === 'return_statement') {
+      if (
+        i !== statements.length - 1 ||
+        item.created.childForFieldName('arguments')?.namedChildCount
+      )
+        return;
+      return same ? { ...first, slot: 'unchecked' } : { ...first, slot: 'yield', terminal: item };
+    }
+    if (!same) return;
+  }
+  return { ...first, slot: 'present' };
+}
+
+function yieldBinding(node: SyntaxNode, scope: string, slot: GeneratorRead) {
+  return generatorResultKey(
+    scope,
+    node.children.some((token) => token.type === 'async'),
+    slot,
+  );
 }
 
 function methodConstructor(method: SyntaxNode) {
@@ -3607,14 +3675,11 @@ function recordConstructorResult(
   name: string,
   owner: LexicalScope,
   getter: boolean,
+  slot?: GeneratorRead,
 ) {
   const id = makeScopeId({ filePath, kind: 'Function', range: rangeOf(method) });
   let key = getter ? staticGetterKey(id) : id;
-  if (method.type === 'generator_function_declaration')
-    key = generatorResultKey(
-      id,
-      method.children.some((child) => child.type === 'async'),
-    );
+  if (slot) key = yieldBinding(method, id, slot);
   const lookup = makeScopeId({ filePath, kind: owner.kind, range: owner.anchor.range });
   out.push({
     '@type-binding.name': syntheticCapture('@type-binding.name', method, key),
@@ -4356,8 +4421,38 @@ export function synthesizeTsLocalImports(
   }
   const localClasses = new Map<LexicalScope, Map<string, SyntaxNode>>();
   let namespaceNames: Map<LexicalScope, Set<string>> | undefined;
+  const trackGeneratorValues = receiverFacts && text.includes('next') && text.includes('value');
+  type IteratorUse = 'loop' | 'advance' | 'opaque';
+  type IterationUses = {
+    declarations: Map<LexicalScope, SyntaxNode>;
+    reads: Map<LexicalScope, IteratorUse>;
+  };
+  function recordIteratorRead(
+    reads: Map<LexicalScope, IteratorUse>,
+    scope: LexicalScope,
+    kind: IteratorUse,
+  ) {
+    const prior = reads.get(scope);
+    reads.set(scope, !prior || (prior === 'loop' && kind === 'loop') ? kind : 'opaque');
+  }
+  let iterationSources: Map<string, IterationUses> | undefined;
+  function indexIterationSource(item: string) {
+    const name = item.slice(item.indexOf(':') + 1);
+    if (iterationSources?.has(name) || !SIMPLE_IDENT_RE.test(name)) return;
+    iterationSources ??= new Map();
+    iterationSources.set(name, { declarations: new Map(), reads: new Map() });
+  }
+
   function indexObjectBinding(i: number) {
     const match = out[i];
+    const iteration = match['@type.iteration'];
+    if (iteration) indexIterationSource(iteration.text);
+    if (
+      trackGeneratorValues &&
+      ((match['@reference.read.member'] && match['@reference.name']?.text === 'value') ||
+        (match['@reference.call.member'] && match['@reference.name']?.text === 'next'))
+    )
+      indexIterationSource(match['@reference.receiver']?.text ?? '');
     const allocation = match['@declaration.fresh-object']?.text;
     if (allocation === 'const' || allocation === 'let') {
       literals ??= new Set();
@@ -4515,6 +4610,37 @@ export function synthesizeTsLocalImports(
     return scope ?? parent;
   }
 
+  // A mutable iterator method can be replaced through an alias or an
+  // unknown computed key. Require an unescaped const initializer.
+  function recordIterationUse(uses: IterationUses, node: SyntaxNode, current: LexicalScope) {
+    const parent = parentById.get(node.id);
+    if (trackGeneratorValues && iterationResultRead(parent)) return;
+    if (parent?.type === 'for_in_statement' && parent.childForFieldName('right')?.id === node.id)
+      return recordIteratorRead(uses.reads, current, 'loop');
+    if (
+      parent?.type !== 'variable_declarator' ||
+      parent.childForFieldName('name')?.id !== node.id
+    ) {
+      recordIteratorRead(
+        uses.reads,
+        current,
+        trackGeneratorValues && iterationAdvance(parent) ? 'advance' : 'opaque',
+      );
+      return;
+    }
+    const call = parent.childForFieldName('value');
+    if (
+      parent.parent?.firstChild?.type === 'const' &&
+      !parent.childForFieldName('type') &&
+      !hasDeclaredType?.(parent.parent) &&
+      parent.parent.parent?.type !== 'export_statement' &&
+      ((call?.type === 'call_expression' &&
+        call.childForFieldName('function')?.type === 'identifier') ||
+        (trackGeneratorValues && freshIteratorStep(call)))
+    )
+      uses.declarations.set(current, parent);
+  }
+
   function recordLiteralUse(node: SyntaxNode, current: LexicalScope) {
     if (node.type === 'this' || node.type === 'super') {
       // A method can publish or replace members through its receiver.
@@ -4530,6 +4656,8 @@ export function synthesizeTsLocalImports(
     }
     if (!isValueIdentifier(node) && node.type !== 'shorthand_property_identifier') return;
     const name = canonicalTypeScriptName(node.text);
+    const uses = iterationSources?.get(name);
+    if (uses) recordIterationUse(uses, node, current);
     if (trackSetters && setterReads.has(name)) recordSetterRead(current, node, name);
     if (!literals?.has(name)) return;
     const owner = parentById.get(node.id);
@@ -4607,6 +4735,33 @@ export function synthesizeTsLocalImports(
     }
   }
 
+  type GeneratorSource = { scope: LexicalScope; result?: FactoryResult };
+  let generators: Map<LexicalScope, Map<string, GeneratorSource>> | undefined;
+  function rememberGenerator(
+    node: SyntaxNode,
+    scope: LexicalScope,
+    owner: LexicalScope,
+    name: SyntaxNode,
+  ) {
+    if (
+      node.type !== 'generator_function_declaration' ||
+      node.hasError ||
+      node.childForFieldName('parameters')?.namedChildCount ||
+      node.childForFieldName('return_type') ||
+      node.childForFieldName('type_parameters') ||
+      hasDeclaredType?.(node)
+    )
+      return;
+    generators ??= new Map();
+    const entries = generators.get(owner) ?? new Map<string, GeneratorSource>();
+    // A producer can appear in many yield* expressions. Inspect its body once.
+    entries.set(canonicalTypeScriptName(name.text), {
+      scope,
+      result: singleYieldConstructor(node),
+    });
+    generators.set(owner, entries);
+  }
+
   let blockFunctions: LocatedNode[] | undefined;
   function registerFunction(node: SyntaxNode, current: LexicalScope, parent: LexicalScope) {
     // A bare arrow uses the singular field. Only an explicit empty list
@@ -4653,7 +4808,10 @@ export function synthesizeTsLocalImports(
       scopes.set(scopeKey(range, 'Block'), owner);
       out.push({ '@scope.block': anchor });
     }
-    if (name) add(owner, node, [name], { hoisted: true });
+    if (name) {
+      add(owner, node, [name], { hoisted: true });
+      rememberGenerator(node, current, owner, name);
+    }
     if (
       owner.kind === 'Block' &&
       !parameterBodies?.has(owner.node?.id) &&
@@ -5098,7 +5256,7 @@ export function synthesizeTsLocalImports(
       const depth = depths[i];
       const parent = enclosing[depth];
       const current = enterScope(node, parent);
-      if (literals || trackSetters) recordLiteralUse(node, current);
+      if (literals || trackSetters || iterationSources) recordLiteralUse(node, current);
       if ((hasBind || computedCalls) && node.type === 'call_expression')
         recordBindOverride(node, current);
       enclosing[depth + 1] = current;
@@ -5211,6 +5369,81 @@ export function synthesizeTsLocalImports(
   // All lexical declarations and static imports are known. A name's identity
   // must not depend on whether an unrelated write or loader was observed.
   const escaped = text.includes('\\') ? indexEscapedNames(scopes.values()) : undefined;
+  function unescapedIteratorCalls(sources: Map<string, IterationUses>) {
+    const slots = new Set<string>();
+    for (const [name, uses] of sources) {
+      const reads = new Map<LexicalScope, IteratorUse>();
+      for (const [scope, kind] of uses.reads) {
+        const owner = bindingOwner(scope, name, escaped);
+        if (owner) recordIteratorRead(reads, owner, kind);
+      }
+      for (const [owner, kind] of reads) {
+        const node = uses.declarations.get(owner);
+        if (!node) continue;
+        if (
+          kind === 'opaque' ||
+          node.childForFieldName('value')?.childForFieldName('function')?.type !== 'identifier'
+        )
+          uses.declarations.delete(owner);
+        else if (kind === 'loop') slots.add(rangeKey(rangeOf(node)));
+      }
+    }
+    return slots;
+  }
+  function bindSavedIterators(sources: Map<string, IterationUses>) {
+    const slots = unescapedIteratorCalls(sources);
+    if (!slots.size) return;
+    for (const [i, match] of out.entries()) {
+      const alias = match['@type-binding.alias'];
+      if (!alias || !slots.has(rangeKey(alias.range))) continue;
+      const type = match['@type-binding.type'];
+      if (type)
+        out[i] = {
+          ...match,
+          '@type.iterator': {
+            ...type,
+            name: '@type.iterator',
+            text: ITERATOR_ALIAS_PREFIX + 'call:' + canonicalTypeScriptName(type.text),
+          },
+        };
+    }
+  }
+  if (iterationSources && !hasDirectEval) bindSavedIterators(iterationSources);
+
+  function savedIteration(node: SyntaxNode, scope: LexicalScope, before: number) {
+    if (node.type !== 'identifier') return { node, scope };
+    const name = canonicalTypeScriptName(node.text);
+    const owner = bindingOwner(scope, name, escaped);
+    const declared = owner && iterationSources?.get(name)?.declarations.get(owner);
+    if (!owner || !declared || declared.endIndex > before) return;
+    const value = declared.childForFieldName('value');
+    if (value) return { node: value, scope: owner };
+  }
+
+  function recordGeneratorValue({ node, scope }: LocatedNode) {
+    if (!receiverFacts) return;
+    const read = iteratorValueReceiver(node);
+    if (!read || (read.requiresUndefined && bindingOwner(scope, 'undefined', escaped))) return;
+    const result = savedIteration(read.receiver, scope, read.start);
+    const step = result && freshIteratorStep(result.node);
+    if (!result || !step) return;
+    const producer = savedIteration(step.producer, result.scope, step.call.startIndex);
+    const name = producer && emptyInvocation(producer.node);
+    if (!producer || name?.type !== 'identifier') return;
+    receiverFacts.generatorValues ??= {};
+    receiverFacts.generatorValues[rangeKey(rangeOf(node))] = {
+      name: canonicalTypeScriptName(name.text),
+      scope: makeScopeId({
+        filePath,
+        kind: producer.scope.kind,
+        range: producer.scope.anchor.range,
+      }),
+      ...(step.producer.type === 'identifier' && { origin: rangeOf(name) }),
+      at: rangeOf(step.call),
+      awaited: step.awaited,
+      read: read.kind,
+    };
+  }
   // Exported properties are published for qualified lookups. A bare spelling
   // still needs a lexical declaration, which may appear later in the file.
   wrapperProperties?.forEach(({ node, scope, name }) => {
@@ -5486,10 +5719,29 @@ export function synthesizeTsLocalImports(
     if (target && owner) return { name, owner, target };
   }
 
-  function freeFactoryResult(node: SyntaxNode, owner: LexicalScope | undefined) {
-    const generator = node.type === 'generator_function_declaration';
+  // Follow a single local yield* call. The callee must supply the
+  // constructor directly, so cycles and conditional paths stay unresolved.
+  function delegatedConstructor(scope: LexicalScope, node: SyntaxNode) {
+    if (!generators || hasDirectEval) return;
+    const name = delegatedProducer(node);
+    const owner = name && bindingOwner(scope, name, escaped);
+    if (!name || !owner || changedFactories?.get(owner)?.has(name)) return;
+    const producer = generators.get(owner)?.get(name);
+    if (!producer?.scope.node || !producer.result) return;
+    const { scope: target, result } = producer;
+    if (target.node?.firstChild?.type === 'async' && node.firstChild?.type !== 'async') return;
+    if (bindingOwner(scope, result.name, escaped) !== bindingOwner(target, result.name, escaped))
+      return;
+    // A bare yield* forwards yielded elements but discards the return.
+    return { name: result.name, created: result.created, slot: 'present' as const };
+  }
+
+  function freeFactoryResult(node: SyntaxNode, scope: LexicalScope) {
+    const owner = scope.parent;
     const declaration =
-      node.type === 'function_declaration' || generator ? node : constFunctionBinding(node);
+      node.type === 'function_declaration' || node.type === 'generator_function_declaration'
+        ? node
+        : constFunctionBinding(node, true);
     const name = declaration?.childForFieldName('name');
     if (
       !owner ||
@@ -5501,7 +5753,11 @@ export function synthesizeTsLocalImports(
       hasDeclaredType?.(node)
     )
       return;
-    if (generator) return singleYieldConstructor(node);
+    if (generatorFunction(node)) {
+      const producer = generators?.get(owner)?.get(canonicalTypeScriptName(name.text));
+      const result = producer?.scope === scope ? producer.result : singleYieldConstructor(node);
+      return result ?? delegatedConstructor(scope, node);
+    }
     if (node.children.some((child) => child.type === 'async')) return;
     const body = node.childForFieldName('body');
     return methodConstruction(
@@ -5510,21 +5766,23 @@ export function synthesizeTsLocalImports(
   }
   function recordImportedResult(
     scope: LexicalScope,
-    result: NonNullable<ReturnType<typeof methodConstruction>>,
+    result: Construction,
     getter: boolean,
+    slot?: GeneratorRead,
   ) {
     const { name, created } = result;
     const node = scope.node;
     if (!node) return;
     const member = node.type === 'method_definition' && scope.parent?.kind === 'Class';
-    const ordinary = node.type === 'function_declaration' && scope.parent === module;
+    const ordinary =
+      (node.type === 'function_declaration' || generatorFunction(node)) && scope.parent === module;
     if (
       !receiverFacts ||
       !importedConstructors?.has(name) ||
       (!ordinary && !member) ||
       node.childForFieldName('type_parameters') ||
       node.childForFieldName('parameters')?.namedChildCount ||
-      node.childForFieldName('body')?.namedChildCount !== 1 ||
+      (!slot && node.childForFieldName('body')?.namedChildCount !== 1) ||
       created.childForFieldName('constructor')?.type !== 'identifier' ||
       created.childForFieldName('type_arguments') ||
       created.childForFieldName('arguments')?.namedChildCount ||
@@ -5532,9 +5790,11 @@ export function synthesizeTsLocalImports(
     )
       return;
     if (member && (scope.parent?.parent !== module || explicitConstructor(node))) return;
+    const id = makeScopeId({ filePath, kind: 'Function', range: rangeOf(node) });
     receiverFacts.importedResults ??= [];
     receiverFacts.importedResults.push({
-      scope: makeScopeId({ filePath, kind: 'Function', range: rangeOf(node) }),
+      scope: id,
+      ...(slot && { iteration: yieldBinding(node, id, slot) }),
       name,
       at: rangeOf(created),
       ...(getter && { getter: true as const }),
@@ -5558,14 +5818,30 @@ export function synthesizeTsLocalImports(
   function resolveMethodResults() {
     if (!localClasses.size && !importedConstructors?.size) return;
     const constructors = new Map<SyntaxNode, ReturnType<typeof localResultClass>>();
+    function publish(
+      scope: LexicalScope,
+      result: Construction,
+      getter: boolean,
+      slot?: GeneratorRead,
+    ) {
+      if (!scope.node) return;
+      const origin = localResult(scope, result.name);
+      if (!origin) return recordImportedResult(scope, result, getter, slot) ? null : undefined;
+      const { name, owner, target } = origin;
+      if (!constructors.has(target)) constructors.set(target, localResultClass(target, typed));
+      if (!validConstruction(target, constructors.get(target), result.created, scope)) return;
+      recordConstructorResult(out, filePath, scope.node, name, owner, getter, slot);
+      recordFactory(scope, owner, name);
+      return origin;
+    }
     const infer = (i: number, tag: '@declaration.method' | '@declaration.function') => {
       const method = out[i][tag];
       const scope = scopes.get(scopeKey(method.range, 'Function'));
       if (!scope?.node) return;
-      const result =
+      const result: FactoryResult | undefined =
         tag === '@declaration.method'
           ? methodBodyResult(scope.node)
-          : freeFactoryResult(scope.node, scope.parent);
+          : freeFactoryResult(scope.node, scope);
       if (!result) return;
       const getter = tag === '@declaration.method' && hasMethodModifier(scope.node, 'get');
       if (getter) {
@@ -5574,15 +5850,9 @@ export function synthesizeTsLocalImports(
         if (!key || localResult(scope, canonicalTypeScriptName(key.text))?.target.id !== home?.id)
           return;
       }
-      const origin = localResult(scope, result.name);
-      if (origin) {
-        const { name, owner, target } = origin;
-        if (!constructors.has(target)) constructors.set(target, localResultClass(target, typed));
-        if (!validConstruction(target, constructors.get(target), result.created, scope)) return;
-        recordConstructorResult(out, filePath, scope.node, name, owner, getter);
-        recordFactory(scope, owner, name);
-      } else if (!recordImportedResult(scope, result, getter)) return;
-      if (getter || scope.node.type === 'generator_function_declaration') return;
+      const origin = publish(scope, result, getter, result.slot);
+      if (result.terminal) publish(scope, result.terminal, false, 'return');
+      if (origin === undefined || getter || result.slot) return;
       out[i] = {
         ...out[i],
         [tag]: {
@@ -6564,6 +6834,7 @@ export function synthesizeTsLocalImports(
 
   for (const call of calls) {
     if (call.node.type !== 'call_expression') continue;
+    if (trackGeneratorValues && !hasDirectEval) recordGeneratorValue(call);
     if (argumentConstants || hasTemplates) recordLiteralArgument(call);
     resolveCall(call);
   }

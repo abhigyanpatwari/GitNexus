@@ -536,6 +536,92 @@ it('anchors named JSDoc field types in the comment without adding function owner
   expect(refs[0]['@reference.caller-scope']).toBeUndefined();
 });
 
+it('keeps nested names in the lexical scope of their annotation', () => {
+  const matches = matchesFor(
+    [
+      '/** @returns {Promise<Array<Üser[]>>} */',
+      'async function list() { return []; }',
+      '/**',
+      ' * @param {Map<',
+      ' *   Local,',
+      ' *   Array<Local>',
+      ' * >} values',
+      ' */',
+      'function lookup(values) {}',
+      '/** @template User',
+      ' * @param {Array<User>} items',
+      ' * @returns {Promise<ReadonlyArray<User>>}',
+      ' */',
+      'async function shadow(items) { return items; }',
+      '/** @param {Array<"User">} values */',
+      'function literal(values) {}',
+      '/** @param {Array<{User:string}>} values */',
+      'function record(values) {}',
+      '/** @param {Map<namespace.Other, namespace.User>} values */',
+      'function qualified(values) {}',
+      '/** @param {Map<User,,Other>} values */',
+      'function invalid(values) {}',
+      '/** @param {Map<User,Array<Other>} values */',
+      'function missing(values) {}',
+    ].join('\n'),
+  );
+  const refs = matches.filter(
+    (m) =>
+      m['@reference.type_reference'] &&
+      ['Üser', 'Local', 'User', 'Other'].includes(m['@reference.name']?.text ?? ''),
+  );
+  expect(refs.map((m) => m['@reference.name'])).toEqual([
+    {
+      name: '@reference.name',
+      text: 'Üser',
+      range: { startLine: 1, startCol: 28, endLine: 1, endCol: 32 },
+    },
+    {
+      name: '@reference.name',
+      text: 'Local',
+      range: { startLine: 5, startCol: 5, endLine: 5, endCol: 10 },
+    },
+    {
+      name: '@reference.name',
+      text: 'Local',
+      range: { startLine: 6, startCol: 11, endLine: 6, endCol: 16 },
+    },
+  ]);
+  expect(refs[0]['@reference.caller-scope']?.text).toContain('Function');
+});
+
+it('retains nested names and rejects incomplete generic applications', () => {
+  const depth = 39;
+  const type = 'Array<'.repeat(depth) + 'User[]' + '>'.repeat(depth) + '[]';
+  const comment = '/** @type {' + type + '} */';
+  const matches = matchesFor(
+    [
+      comment,
+      'let nested;',
+      '/** @type {Array<User><Item>} */',
+      'let twice;',
+      '/** @type {Array<,User>} */',
+      'let before;',
+      '/** @type {User[]<Item>} */',
+      'let applied;',
+      '/** @type {User,Item} */',
+      'let loose;',
+      '/** @type {Array<User>>} */',
+      'let extra;',
+    ].join('\n'),
+  );
+  const references = matches
+    .filter((m) => m['@reference.type_reference'])
+    .map((m) => m['@reference.name']);
+  const start = comment.indexOf('User');
+  expect(references).toHaveLength(depth + 1);
+  expect(references.at(-1)).toEqual({
+    name: '@reference.name',
+    text: 'User',
+    range: { startLine: 1, startCol: start, endLine: 1, endCol: start + 4 },
+  });
+});
+
 it('shadows only the local names from a multiline JSDoc import', () => {
   const matches = matchesFor(
     [

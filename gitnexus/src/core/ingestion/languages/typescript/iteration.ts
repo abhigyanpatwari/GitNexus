@@ -1,6 +1,11 @@
 import type { Capture } from 'gitnexus-shared';
-import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
-import { canonicalTypeScriptName, methodPropertyName } from './identifiers.js';
+import {
+  outerParenthesizedExpression,
+  syntheticCapture,
+  type SyntaxNode,
+} from '../../utils/ast-helpers.js';
+import { canonicalTypeScriptName, methodPropertyName, unwrapLiteral } from './identifiers.js';
+import { terminatesBranch } from './write-paths.js';
 
 // A for-in variable receives a property name, never a collection element.
 export const forOfQuery = `
@@ -24,9 +29,170 @@ export function forAwait(loop: SyntaxNode): boolean {
   return false;
 }
 
-/** The yielded value belongs to iteration, never to the direct call result. */
-export function generatorResultKey(scope: string, asynchronous: boolean) {
-  return (asynchronous ? 'async yield ' : 'yield ') + scope;
+/** Store the weakest read that proves this constructor. The iterator object
+ * itself never has the type of a yielded or returned value. */
+export function generatorResultKey(scope: string, asynchronous: boolean, slot: GeneratorRead) {
+  return (asynchronous ? 'async ' : '') + slot + ' ' + scope;
+}
+
+function iteratorProperty(member: SyntaxNode) {
+  const key = member.childForFieldName('property');
+  return key?.type === 'property_identifier'
+    ? canonicalTypeScriptName(key.text)
+    : methodPropertyName(member.childForFieldName('index'));
+}
+
+export function emptyInvocation(node: SyntaxNode | null) {
+  if (node?.type !== 'call_expression' || node.childForFieldName('type_arguments')) return;
+  const args = node.childForFieldName('arguments');
+  if (args?.type === 'arguments' && !args.namedChildCount)
+    return node.childForFieldName('function');
+}
+
+/** A fresh iterator has not escaped or advanced. A later next() could
+ * instead produce the return value or invoke a replacement method. */
+export function freshIteratorStep(node: SyntaxNode | null) {
+  node = unwrapLiteral(node);
+  const awaited = node?.type === 'await_expression';
+  const call = awaited ? unwrapLiteral(node.firstNamedChild) : node;
+  if (!call) return;
+  const next = emptyInvocation(call);
+  if (!next || iteratorProperty(next) !== 'next') return;
+  const producer = next.childForFieldName('object');
+  if (producer?.type === 'identifier' || producer?.type === 'call_expression')
+    return { producer, awaited, call };
+}
+
+export function iterationAdvance(member: SyntaxNode | undefined) {
+  return (
+    member &&
+    iteratorProperty(member) === 'next' &&
+    emptyInvocation(member.parent)?.id === member.id
+  );
+}
+
+export function iterationResultRead(member: SyntaxNode | undefined) {
+  if (member?.type !== 'member_expression' && member?.type !== 'subscript_expression') return false;
+  const property = iteratorProperty(member);
+  if (property !== 'value' && property !== 'done') return false;
+  const use = member.parent;
+  if (use?.type === 'member_expression' || use?.type === 'subscript_expression')
+    return use.parent?.childForFieldName('function')?.id === use.id;
+  let condition = outerParenthesizedExpression(member);
+  if (condition.parent?.type === 'binary_expression')
+    condition = outerParenthesizedExpression(condition.parent);
+  while (condition.parent?.childForFieldName('operator')?.type === '!')
+    condition = outerParenthesizedExpression(condition.parent);
+  return (
+    condition.parent?.type === 'if_statement' &&
+    condition.parent.childForFieldName('condition')?.id === condition.id
+  );
+}
+
+function iteratorBranch(statement: SyntaxNode) {
+  const branch = statement.parent?.type === 'statement_block' ? statement.parent : statement;
+  const parent = branch.parent;
+  if (parent?.type === 'if_statement' && parent.childForFieldName('consequence')?.id === branch.id)
+    return { guard: parent, positive: true };
+  if (parent?.type === 'else_clause' && parent.parent?.type === 'if_statement')
+    return { guard: parent.parent, positive: false };
+  let guard = statement.previousNamedSibling;
+  while (guard?.isExtra || guard?.type === 'empty_statement') guard = guard.previousNamedSibling;
+  if (
+    guard?.type === 'if_statement' &&
+    !guard.childForFieldName('alternative') &&
+    terminatesBranch(guard.childForFieldName('consequence'))
+  )
+    return { guard, positive: false };
+}
+
+export type GeneratorRead = 'yield' | 'return' | 'present' | 'defined' | 'non-null' | 'unchecked';
+
+function comparedStep(
+  key: string | undefined,
+  literal: string | undefined,
+  equal: boolean,
+  strict: boolean,
+): GeneratorRead | null | undefined {
+  if (key === 'done') {
+    if (literal === 'true') return equal ? 'return' : 'yield';
+    // The yield discriminant is optional. Excluding false still admits undefined.
+    if (
+      equal &&
+      (literal === 'false' || literal === 'undefined' || (!strict && literal === 'null'))
+    )
+      return 'yield';
+  }
+  if (key !== 'value' || (literal !== 'null' && literal !== 'undefined')) return;
+  // A proven empty arm short-circuits even an optional member call.
+  if (equal) return null;
+  if (!strict) return 'present';
+  return literal === 'null' ? 'non-null' : 'defined';
+}
+
+function stepComparison(test: SyntaxNode, positive: boolean) {
+  const op = test.childForFieldName('operator')?.type;
+  if (op !== '===' && op !== '!==' && op !== '==' && op !== '!=') return;
+  const left = unwrapLiteral(test.childForFieldName('left'));
+  const right = unwrapLiteral(test.childForFieldName('right'));
+  if (!left || !right) return;
+  const direct = left.type === 'member_expression' || left.type === 'subscript_expression';
+  const member = direct ? left : right;
+  const value = (direct ? right : left).type;
+  const equal = (op === '===' || op === '==') === positive;
+  const kind = comparedStep(iteratorProperty(member), value, equal, op.length === 3);
+  if (kind !== undefined) return { member, kind, requiresUndefined: value === 'undefined' };
+}
+
+function stepCondition(test: SyntaxNode | null, positive: boolean) {
+  while (test?.childForFieldName('operator')?.type === '!') {
+    positive = !positive;
+    test = unwrapLiteral(test.childForFieldName('argument'));
+  }
+  if (!test) return;
+  if (test.type === 'binary_expression') return stepComparison(test, positive);
+  const property = iteratorProperty(test);
+  if (property === 'value')
+    return { member: test, kind: positive ? ('present' as const) : null, requiresUndefined: false };
+  if (property !== 'done') return;
+  const kind: GeneratorRead = positive ? 'return' : 'yield';
+  return { member: test, kind, requiresUndefined: false };
+}
+
+function stepGuard(statement: SyntaxNode, receiver: SyntaxNode) {
+  const branch = iteratorBranch(statement);
+  if (!branch) return;
+  const test = stepCondition(
+    unwrapLiteral(branch.guard.childForFieldName('condition')),
+    branch.positive,
+  );
+  if (!test || test.member.childForFieldName('object')?.text !== receiver.text) return;
+  return {
+    kind: test.kind,
+    start: branch.guard.startIndex,
+    requiresUndefined: test.requiresUndefined,
+  };
+}
+
+export function iteratorValueReceiver(call: SyntaxNode) {
+  const target = call.childForFieldName('function');
+  if (target?.type !== 'member_expression' && target?.type !== 'subscript_expression') return;
+  const member = target.childForFieldName('object');
+  if (!member || iteratorProperty(member) !== 'value') return;
+  const receiver = member.childForFieldName('object');
+  if (!receiver) return;
+  const guarded =
+    receiver.type === 'identifier' && call.parent ? stepGuard(call.parent, receiver) : undefined;
+  if (guarded?.kind === null) return;
+  let kind: GeneratorRead = guarded?.kind ?? 'unchecked';
+  if (kind !== 'yield' && kind !== 'return' && target.childForFieldName('optional_chain'))
+    kind = 'present';
+  return {
+    receiver,
+    kind,
+    start: guarded?.start ?? call.startIndex,
+    requiresUndefined: guarded?.requiresUndefined,
+  };
 }
 
 export const ITERATOR_ALIAS_PREFIX = '__ITERATOR__:';
@@ -75,11 +241,7 @@ function tsIteratorMember(object: SyntaxNode | null): string | undefined {
 function tsIteratorMethod(call: SyntaxNode): string | undefined {
   const callee = call.childForFieldName('function');
   if (callee?.type !== 'member_expression' && callee?.type !== 'subscript_expression') return;
-  const key = callee.childForFieldName('property');
-  const property =
-    key?.type === 'property_identifier'
-      ? canonicalTypeScriptName(key.text)
-      : methodPropertyName(callee.childForFieldName('index'));
+  const property = iteratorProperty(callee);
   if (
     property !== 'keys' &&
     property !== 'values' &&

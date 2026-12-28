@@ -48,6 +48,7 @@ import {
   classMemberSide,
   classScope,
   thenableResults,
+  recordAwaitedStep,
   type ReceiverFacts,
 } from './awaited.js';
 import {
@@ -133,7 +134,12 @@ import {
 } from './type-projections.js';
 import { INTERSECTION_LIMIT, projectionDeclarations } from './projection-declarations.js';
 import { wrappedCallTargets } from './module-exports.js';
-import { destructuredArgument, mapLookupResult, saveMemberResult } from './range-bindings.js';
+import {
+  destructuredArgument,
+  generatorElement,
+  mapLookupResult,
+  saveMemberResult,
+} from './range-bindings.js';
 import { acceptsEnum, enumArgument, indexEnumArguments } from './enum-arguments.js';
 import { typescriptArityCompatibility } from './arity.js';
 
@@ -1505,6 +1511,30 @@ function indexImportedClassReceiver(
   nestedLiteralTargets.set(site, { owner, member });
 }
 
+function generatorValueOwner(
+  source: NonNullable<ReceiverFacts['generatorValues']>[string],
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+) {
+  const result = generatorElement(
+    source.scope,
+    source.name,
+    source.awaited,
+    indexes,
+    source.origin ?? source.at,
+    source.read,
+  );
+  if (!result || (isTypedSource(result.fn) && rejectsArgumentCount(result.fn, site, indexes, 0)))
+    return;
+  const { element } = result;
+  const claim = lookupNameClaim(element.declaredAtScope, element.rawName, indexes, {
+    purpose: element.lookupPurpose ?? 'value',
+    position: element.lookupPosition,
+  });
+  const def = soleBindingDefinition(claim.bindings);
+  if (def?.type === 'Class') return { def, declaredSpelling: element.rawName };
+}
+
 function indexResultConsumers(
   file: ParsedFile,
   indexes: ScopeResolutionIndexes,
@@ -1517,11 +1547,20 @@ function indexResultConsumers(
   const namespaces = indexes.imports
     .statementsAt(file.moduleScope)
     ?.some((entry) => entry.kind === 'namespace' && !entry.typeOnly);
+  const awaitedSteps = facts?.generatorValues && new Set<string>();
   function recordClassReceiver(site: ReferenceSite) {
     // Bare object literals have already been refined in this pass. Class
     // targets and chained calls can still refer to a previous import.
     if (site.receiverChain || nestedLiteralTargets.get(site)?.owner.def.type === 'Class')
       nestedLiteralTargets.delete(site);
+    const step = facts?.generatorValues?.[sourceRangeKey(site.atRange)];
+    if (step) {
+      const owner = generatorValueOwner(step, site, indexes);
+      if (owner) {
+        memberCallReceivers.set(site, owner);
+        awaitedSteps?.add(sourceRangeKey(step.at));
+      }
+    }
     if (!site.receiverChain) return writes.replacement?.(site);
     if (namespaces) indexImportedClassReceiver(site, file, indexes, writes);
     if (getters) indexLiteralClassReceiver(file, site, indexes, writes, true);
@@ -1559,7 +1598,8 @@ function indexResultConsumers(
   }
   for (const assignment of file.callResultAssignmentSites ?? []) {
     memberResults.delete(assignment);
-    add(callRangeKey(assignment.callSite), assignment);
+    if (!recordAwaitedStep(assignment, awaitedSteps))
+      add(callRangeKey(assignment.callSite), assignment);
   }
   return consumers;
 }

@@ -85,7 +85,7 @@ import {
   type Workspace,
 } from './projection-declarations.js';
 import { hasMethodModifier, isCallableFieldDefinition } from './callable-fields.js';
-import { literalBindings } from './callable-aliases.js';
+import { literalBindings, originalCallable } from './callable-aliases.js';
 import { classMemberSide, classScope, type ReceiverFacts } from './awaited.js';
 import { returnAfterConst, singleReturnExpression } from './default-factory.js';
 import { newExprConstructorName, normalizeDestructureParamType } from './param-destructuring.js';
@@ -1002,7 +1002,13 @@ function exportedClassName(def: SymbolDefinition, workspace?: Workspace) {
 
 /** Look up the actual constructor in the producer, never by its name at the call. */
 function bindImportedResult(
-  { scope, name, at: position, getter }: NonNullable<ReceiverFacts['importedResults']>[number],
+  {
+    scope,
+    name,
+    at: position,
+    getter,
+    iteration,
+  }: NonNullable<ReceiverFacts['importedResults']>[number],
   workspace: Workspace,
   indexes: ScopeResolutionIndexes,
 ) {
@@ -1021,14 +1027,19 @@ function bindImportedResult(
   if (!fn || !parent || !producer || producer.isOverloadSignature) return;
   const member = simpleQualifiedName(producer);
   const peers = member ? parent.bindings.get(member) : undefined;
-  if (peers?.length !== 1 || peers[0].def.nodeId !== producer.nodeId) return;
-  if (!getter) {
+  if (
+    !peers ||
+    (!iteration && peers.length !== 1) ||
+    originalCallable(peers)?.nodeId !== producer.nodeId
+  )
+    return;
+  if (!getter && !iteration) {
     workspace.importedResults ??= new Map();
     workspace.importedResults.set(producer.nodeId, producer);
   }
   // Only the run's scope maps are writable. Reused declarations retain no import decision.
   const bindings = parent.typeBindings as Map<string, TypeRef>;
-  bindings.set(getter ? staticGetterKey(scope) : scope, {
+  bindings.set(iteration ?? (getter ? staticGetterKey(scope) : scope), {
     source: 'constructor-inferred',
     rawName: name,
     bindingRange: fn.range,
