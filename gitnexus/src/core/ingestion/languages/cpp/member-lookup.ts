@@ -1343,6 +1343,20 @@ function validInheritedMethod(method: SymbolDefinition, path: BaseAccess | undef
   return path.unique || !object || object.isStatic;
 }
 
+// Parameter types retain only the outer name of Box<T>. Inspect the argument
+// tokens separately so that neither Token nor a qualified q::T stands for T.
+function mentionsBaseParameter(argument: string, name: string) {
+  if (!argument.includes(name)) return false;
+  const text = withoutTypeComments(argument);
+  const code = Array.from(syntaxOffsets(text), (offset) => text[offset]).join('');
+  let qualified = false;
+  for (const token of code.matchAll(/::|[A-Za-z_]\w*|\S/g)) {
+    if (!qualified && token[0] === name) return true;
+    qualified = token[0] === '::';
+  }
+  return false;
+}
+
 // Resolving the base proves its identity, but the primary's method signatures
 // still contain T. Ranking T as an unrelated class can make f(double) beat
 // f(T) on Base<int>. Leave such calls open until substitution is available.
@@ -1354,7 +1368,14 @@ function dependsOnAliasedBase(
   const declaring = method.ownerId;
   if (!declaring || declaring === owner || !method.parameterTypes?.length) return false;
   const parameters = scopes.defs.get(declaring)?.typeParameters;
-  if (!parameters?.some(({ name }) => method.parameterTypes?.includes(name))) return false;
+  const dependent = parameters?.some(
+    ({ name }) =>
+      method.parameterTypes?.includes(name) ||
+      method.parameterTypeClasses?.some((type) =>
+        type?.templateArguments?.some((arg) => mentionsBaseParameter(arg, name)),
+      ),
+  );
+  if (!dependent) return false;
 
   const throughAlias = (child: string) => {
     for (const { id } of cppBaseAliases.get(child)?.values() ?? []) {
@@ -2478,7 +2499,7 @@ function simpleName(def: SymbolDefinition): string {
   return def.qualifiedName?.split('.').at(-1) ?? '';
 }
 
-function definitionQualifiedName(def: SymbolDefinition): string {
+export function definitionQualifiedName(def: SymbolDefinition): string {
   const name = def.qualifiedName ?? '';
   if (name === '' || def.namespacePrefix === undefined || def.namespacePrefix === '') return name;
   return name.startsWith(`${def.namespacePrefix}.`) ? name : `${def.namespacePrefix}.${name}`;

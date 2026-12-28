@@ -4,9 +4,19 @@ import {
   expect,
   getRelationships,
   it,
+  type PipelineResult,
   useFixture,
   useProject,
 } from '../../../support/fixtures.js';
+import { checkConfigChanges } from '../../../support/incremental.js';
+
+const baseRead = 'Method:main.cpp:Base.read#0';
+
+function callTargets(result: PipelineResult) {
+  return getRelationships(result, 'CALLS')
+    .map(({ source, rel }) => [source, rel.targetId.split('~')[0]])
+    .sort();
+}
 
 describe('C++ direct and aliased lookup paths (#1892)', () => {
   const result = useProject(
@@ -18,14 +28,16 @@ describe('C++ direct and aliased lookup paths (#1892)', () => {
     ),
   );
 
+  const plainRead = 'Method:Calls.cpp:Plain.read';
+  const factoryTargets = ['Function:Calls.cpp:make', 'Method:Calls.cpp:lib.S.m'] as const;
   it.each([
     ['aliased', ['Function:Calls.cpp:process']],
     ['direct', ['Function:Calls.cpp:process']],
-    ['fromAlias', ['Method:Calls.cpp:Plain.read']],
-    ['fromDirect', ['Method:Calls.cpp:Plain.read']],
-    ['fromObject', ['Method:Calls.cpp:Plain.read']],
-    ['chained', ['Function:Calls.cpp:make', 'Method:Calls.cpp:lib.S.m']],
-    ['inferred', ['Function:Calls.cpp:make', 'Method:Calls.cpp:lib.S.m']],
+    ['fromAlias', [plainRead]],
+    ['fromDirect', [plainRead]],
+    ['fromObject', [plainRead]],
+    ['chained', factoryTargets],
+    ['inferred', factoryTargets],
     ['declared', ['Method:Calls.cpp:lib.S.m']],
   ] as const)('%s reaches only the expected declarations', (caller, expected) => {
     const calls = getRelationships(result(), 'CALLS').filter(({ source }) => source === caller);
@@ -70,6 +82,59 @@ void wrong() { absent::b::process(); }`,
     expect(getRelationships(result(), 'CALLS').filter(({ source }) => source === 'wrong')).toEqual(
       [],
     );
+  });
+});
+
+describe('C++ namespace lookup with class templates', () => {
+  const result = useFixture('cpp-template-qualifiers', {
+    'main.cpp': `namespace app { namespace detail {
+template<class T> struct Registry { static void add(int); };
+struct Item {};
+void inside() { app::detail::Registry<int>::add(1); }
+} }
+namespace app { void relative() { detail::Registry<int>::add(1); } }
+namespace alt::detail {
+template<class T> struct Registry { static void add(int); };
+}
+namespace api = alt;
+template<class T> struct Holder { static void get(); };
+void outside() { app::detail::Registry<int>::add(1); }
+template<class T> void dependent() { app::detail::Registry<T>::add(1); }
+void alias() { api::detail::Registry<int>::add(1); }
+void direct() { alt::detail::Registry<int>::add(1); }
+void nested() { Holder<app::detail::Item>::get(); }
+void missing() { absent::detail::Registry<int>::add(1); }`,
+  });
+
+  it('keeps the selected class and ignores namespace names inside template arguments', () => {
+    const appAdd = 'Method:main.cpp:app.detail.Registry.add#1';
+    expect(callTargets(result())).toEqual([
+      ['alias', 'Method:main.cpp:alt.detail.Registry.add#1'],
+      ['dependent', appAdd],
+      ['direct', 'Method:main.cpp:alt.detail.Registry.add#1'],
+      ['inside', appAdd],
+      ['nested', 'Method:main.cpp:Holder.get#0'],
+      ['outside', appAdd],
+      ['relative', appAdd],
+    ]);
+  });
+});
+
+it('keeps the same class target when another file opens a namesake namespace', async () => {
+  const target = ['Method:main.cpp:app.detail.Registry.add#1~c:16619u1'];
+  await checkConfigChanges({
+    name: 'unrelated nested namespace',
+    files: {
+      'main.cpp': `namespace app { namespace detail {
+template<class T> struct Registry { static void add(int); };
+} }
+void call() { app::detail::Registry<int>::add(1); }`,
+      'other.cpp': 'namespace unrelated {}',
+    },
+    edit: { 'other.cpp': 'namespace unrelated::detail {}' },
+    caller: 'Function:main.cpp:call#0',
+    before: target,
+    after: target,
   });
 });
 
@@ -218,17 +283,140 @@ void wrong(Wrong& d) { d.read(); }`,
   });
 
   it('exposes read only through the matching specialization', () => {
+    const pairRead = 'Method:main.cpp:Pair.read';
     expect(
       getRelationships(result(), 'CALLS')
         .map(({ source, rel }) => [source, rel.targetId.split('#')[0]])
         .sort(),
     ).toEqual([
-      ['chained', 'Method:main.cpp:Pair.read'],
-      ['concrete', 'Method:main.cpp:Pair.read'],
+      ['chained', pairRead],
+      ['concrete', pairRead],
       ['exposed', 'Method:main.cpp:Base.read'],
       ['fixed', 'Method:main.cpp:Base.read'],
-      ['repeated', 'Method:main.cpp:Pair.read'],
-      ['swapped', 'Method:main.cpp:Pair.read'],
+      ['repeated', pairRead],
+      ['swapped', pairRead],
+    ]);
+  });
+});
+
+describe('C++ default arguments in base aliases', () => {
+  const result = useFixture('cpp-defaulted-base-aliases', {
+    'main.cpp': `template<class T> struct Base { void read(); };
+template<class T=int> using Handle = Base<T>;
+template<class T, class U=T> using Dependent = Base<U>;
+template<class A, class B> struct Pair { void read(); };
+template<class T, class U=int> using Flip = Pair<U, T>;
+struct Default : Handle<> {};
+struct Comment : Handle</* default */> {};
+struct Exposed : private Base<int> { using Handle<>::read; };
+struct Same : private Dependent<long> { using Base<long>::read; };
+struct Partial : private Flip<double> { using Pair<int, double>::read; };
+void empty(Default& d) { d.read(); }
+void comment(Comment& d) { d.read(); }
+void expose(Exposed& d) { d.read(); }
+void same(Same& d) { d.read(); }
+void partial(Partial& d) { d.read(); }`,
+  });
+
+  it('fills the missing arguments before matching the base and using-declaration', () => {
+    expect(callTargets(result())).toEqual([
+      ['comment', baseRead],
+      ['empty', baseRead],
+      ['expose', baseRead],
+      ['partial', 'Method:main.cpp:Pair.read#0'],
+      ['same', baseRead],
+    ]);
+  });
+});
+
+describe('C++ argument identity across base alias declarations', () => {
+  const result = useFixture('cpp-base-alias-scopes', {
+    'main.cpp': `struct Tag {};
+namespace lib {
+struct Tag {};
+template<class T> struct Base { void read(); };
+using Alias = Base<Tag>;
+template<class U> using Fixed = Base<Tag>;
+template<class T=Tag> using Default = Base<T>;
+}
+namespace other { struct Tag {}; using Alias = lib::Base<Tag>; }
+struct D : lib::Alias {};
+struct Match : private lib::Fixed<double> { using lib::Base<lib::Tag>::read; };
+struct Inherit : private lib::Default<> { using lib::Alias::read; };
+struct Wrong : private lib::Alias { using other::Alias::read; };
+void good(D& d) { d.lib::Base<lib::Tag>::read(); }
+void bad(D& d) { d.lib::Base<Tag>::read(); }
+void match(Match& d) { d.read(); }
+void inherit(Inherit& d) { d.read(); }
+void wrong(Wrong& d) { d.read(); }`,
+  });
+
+  it('keeps the Tag named at the alias declaration distinct from both namesakes', () => {
+    const libRead = 'Method:main.cpp:lib.Base.read#0';
+    expect(callTargets(result())).toEqual([
+      ['good', libRead],
+      ['inherit', libRead],
+      ['match', libRead],
+    ]);
+  });
+});
+
+describe('C++ argument kinds in forwarding base aliases', () => {
+  const result = useFixture('cpp-forwarded-base-kinds', {
+    'main.cpp': `template<class T> struct Base { void read(); };
+template<class T=int> using Handle = Base<T>;
+template<class T> using Required = Base<T>;
+template<int N> struct Sequence { void read(); };
+template<int N> using Index = Sequence<N>;
+template<class T, int N> struct Group { void read(); };
+template<class T, int N=3> using Batch = Group<T, N>;
+struct Kind {};
+constexpr int answer = 12;
+struct Named : Handle<Kind> {};
+struct Value : Index<answer> {};
+template<class U> struct Typed : Handle<U> {};
+template<int M> struct Valued : Index<M> {};
+template<class U> struct Mixed : Batch<U, 2> {};
+template<class U> struct Defaulted : Batch<U> {};
+template<class U> struct WrongKind : Batch<int, U> {};
+struct Bare : Handle {};
+struct Empty : Required<> {};
+struct Extra : Handle<int, int> {};
+struct Number : Handle<12> {};
+struct Variable : Handle<answer> {};
+struct Unknown : Handle<Missing> {};
+struct Type : Index<Kind> {};
+struct Builtin : Index<int> {};
+void named(Named& d) { d.read(); }
+void value(Value& d) { d.read(); }
+void typed(Typed<int>& d) { d.read(); }
+void valued(Valued<12>& d) { d.read(); }
+void mixed(Mixed<Kind>& d) { d.read(); }
+void defaulted(Defaulted<Kind>& d) { d.read(); }
+void number(Number& d) { d.read(); }
+void builtin(Builtin& d) { d.read(); }`,
+  });
+
+  it('rejects unproven arguments while preserving type and value parameters', () => {
+    expect(
+      getRelationships(result(), 'EXTENDS')
+        .map(({ source, target }) => [source, target])
+        .sort(),
+    ).toEqual([
+      ['Defaulted', 'Group'],
+      ['Mixed', 'Group'],
+      ['Named', 'Base'],
+      ['Typed', 'Base'],
+      ['Value', 'Sequence'],
+      ['Valued', 'Sequence'],
+    ]);
+    expect(callTargets(result())).toEqual([
+      ['defaulted', 'Method:main.cpp:Group.read#0'],
+      ['mixed', 'Method:main.cpp:Group.read#0'],
+      ['named', baseRead],
+      ['typed', baseRead],
+      ['value', 'Method:main.cpp:Sequence.read#0'],
+      ['valued', 'Method:main.cpp:Sequence.read#0'],
     ]);
   });
 });
@@ -257,14 +445,10 @@ void ordinary(D& d) { d.read(); }`,
   });
 
   it('uses the primary only for an application that matches it', () => {
-    const calls = getRelationships(result(), 'CALLS');
-    expect(
-      calls.filter(({ rel }) => rel.targetId.includes('Base.read')).map(({ source }) => source),
-    ).toEqual(['ordinary']);
+    expect(callTargets(result())).toEqual([['ordinary', baseRead]]);
     expect(
       getRelationships(result(), 'EXTENDS').map(({ source, target }) => [source, target]),
     ).toEqual([['D', 'Base']]);
-    expect(calls.filter(({ source }) => source === 'invalid' || source === 'cyclic')).toEqual([]);
   });
 });
 
@@ -288,14 +472,41 @@ void invalid(Other& d) { d.accept(1); }
 void ordinary(Child& d) { d.ready(1); }`,
   });
   it('never prefers a conversion by treating an unbound template parameter as a class', () => {
-    const calls = getRelationships(result(), 'CALLS');
-    expect(
-      calls.filter(({ source, rel }) => source === 'choose' && rel.targetId.includes('~double')),
-    ).toEqual([]);
-    expect(calls.filter(({ source }) => source === 'invalid')).toEqual([]);
-    expect(calls.filter(({ source }) => source === 'ordinary').map(({ target }) => target)).toEqual(
-      ['ready'],
-    );
+    expect(callTargets(result())).toEqual([['ordinary', 'Method:main.cpp:Base.ready#1']]);
+  });
+});
+
+describe('C++ dependent arguments nested in inherited parameters', () => {
+  const result = useFixture('cpp-alias-dependent-arguments', {
+    'main.cpp': `namespace q { struct T {}; }
+struct Token {};
+template<class> struct Box {};
+template<class T> struct Base {
+  void accept(Box<T>);
+  void nested(Box<Box<T>>);
+  void pointer(Box<T*>);
+  void literal(Box<Token>);
+  void qualified(Box<q::T>);
+  void plain(int);
+  void plain(Box<T>, Box<T>);
+};
+using Fixed = Base<int>;
+struct Child : Fixed {};
+struct Derived : Child {};
+void invalid(Child& d, Box<double> b) { d.accept(b); }
+void indirect(Derived& d, Box<Box<double>> b) { d.nested(b); }
+void pointer(Derived& d, Box<double*> b) { d.pointer(b); }
+void literal(Derived& d, Box<Token> b) { d.literal(b); }
+void qualified(Derived& d, Box<q::T> b) { d.qualified(b); }
+void direct(Derived& d) { d.plain(1); }`,
+  });
+
+  it('holds back only viable calls that require substitution', () => {
+    expect(callTargets(result())).toEqual([
+      ['direct', 'Method:main.cpp:Base.plain#1'],
+      ['literal', 'Method:main.cpp:Base.literal#1'],
+      ['qualified', 'Method:main.cpp:Base.qualified#1'],
+    ]);
   });
 });
 

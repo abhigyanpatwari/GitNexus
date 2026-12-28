@@ -23,6 +23,7 @@ import { ParseTimeoutError, parseSourceSafe } from '../../../tree-sitter/safe-pa
 import { stripUeMacros } from '../../cpp-ue-preprocessor.js';
 import { recoverCppMacroPragmas } from './pragma-recovery.js';
 import { normalizeQualifiedName } from '../../utils/qualified-name.js';
+import { withoutTypeComments } from '../../utils/type-parameters.js';
 import { splitCppInclude, splitCppUsingDecl } from './import-decomposer.js';
 import {
   classifyCppParameterDeclaration,
@@ -920,7 +921,7 @@ export function emitCppScopeCaptures(
                 // the match bound `x` to the literal type `auto`. The resolver
                 // types `x` from the class the spelling names, or from the
                 // return type the callee's definition declares
-                // (ScopeResolver.splitQualifiedCallee).
+                // (ScopeResolver.resolveQualifiedCallee).
                 grouped['@type-binding.constructor'] = anchor;
                 grouped['@type-binding.type'] = nodeToCapture('@type-binding.type', fnNode);
                 delete grouped['@type-binding.assignment'];
@@ -1512,12 +1513,8 @@ function isCppUnsupportedReturnTypeDeclarator(funcDeclarator: SyntaxNode): boole
 /**
  * Walk every C++ class/struct base clause and emit `@reference.inherits`
  * captures for each base so scope resolution can resolve them into EXTENDS
- * edges. Lookup names are normalized to bare class names (`Base<T>` → `Base`,
- * `outer::v1::Base<T>` → `Base`) to match the V1 simple-name
- * `findClassBindingInScope` contract. This intentionally preserves the
- * existing scope-chain tradeoff: qualified namespace context is discarded
- * here instead of introducing a C++-only name-resolution lane in shared
- * ingestion infrastructure.
+ * edges. Keep the simple lookup name alongside any written qualifier.
+ * An explicit empty argument list requests defaults, unlike a bare name.
  */
 function emitCppInheritanceCaptures(root: SyntaxNode, out: CaptureMatch[], filePath: string): void {
   const stack: SyntaxNode[] = [root];
@@ -1539,9 +1536,19 @@ function emitCppInheritanceCaptures(root: SyntaxNode, out: CaptureMatch[], fileP
           // bare `@reference.name` stays the V1 simple-name contract; the qualifier
           // is an additive sidecar resolution tries first (see resolveInheritanceBaseInScope).
           const qualifiedBaseName = extractQualifiedBaseName(base.node);
+          const args = findTemplateTypeNode(base.node)?.childForFieldName('arguments');
           out.push({
             '@reference.inherits': nodeToCapture('@reference.inherits', base.node),
             '@reference.name': syntheticCapture('@reference.name', base.node, baseName),
+            ...(args && /^<\s*>$/.test(withoutTypeComments(args.text))
+              ? {
+                  '@reference.type-arguments': syntheticCapture(
+                    '@reference.type-arguments',
+                    args,
+                    '',
+                  ),
+                }
+              : {}),
             ...(qualifiedBaseName.length > 0 && qualifiedBaseName !== baseName
               ? {
                   '@reference.qualified-name': syntheticCapture(

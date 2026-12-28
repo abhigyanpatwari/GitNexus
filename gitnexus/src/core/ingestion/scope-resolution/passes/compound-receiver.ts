@@ -279,11 +279,9 @@ interface ResolveCompoundReceiverOptions {
    *  return type (`rp::C`) that binds nothing is resolved through the precise
    *  qualified route. Absent ⇒ both lookups are exactly as before. */
   readonly qualifiedTypeSpellings?: boolean;
-  /** The definition a QUALIFIED callee (`rp::make`) names, through
-   *  `ScopeResolver.splitQualifiedCallee` + `resolveQualifiedReceiverMember`
-   *  — the same answer the qualified call itself got. Consulted for a
-   *  free-call head whose name binds no callable; absent ⇒ such a head types
-   *  nothing, exactly as before. */
+  /** Resolve a free-call head with no callable binding using the provider's
+   *  `resolveQualifiedCallee` hook. Providers can also supply a qualifier
+   *  splitter and member lookup as a fallback. */
   readonly resolveQualifiedCallee?: (
     callee: string,
     inScope: ScopeId,

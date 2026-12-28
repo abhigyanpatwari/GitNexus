@@ -544,6 +544,17 @@ describe('C++ member-lookup capture side-channel', () => {
       memberUsings: [],
     },
     { baseEdges: [], memberUsings: [{ childName: 'D', baseName: 'B', memberName: 1 }] },
+    {
+      baseEdges: [],
+      memberUsings: [
+        {
+          childName: 'D',
+          baseName: 'B',
+          memberName: 'run',
+          position: { startLine: 0, startCol: 1 },
+        },
+      ],
+    },
   ])('discards malformed worker inheritance evidence (%#)', (payload) => {
     const file = 'broken-hierarchy.cpp';
     const parsed = extractParsedFile(cppProvider, 'struct B {}; struct D : B {};', file)!;
@@ -568,6 +579,14 @@ describe('C++ member-lookup capture side-channel', () => {
     });
     clearCppMemberLookupState();
     applyCppCaptureSideChannel(copy);
+    expect(
+      copy.referenceSites
+        .filter((site) => site.kind === 'inherits' && ['Other', 'Plain'].includes(site.name))
+        .map((site) => [site.name, site.typeArguments]),
+    ).toEqual([
+      ['Other', []],
+      ['Plain', undefined],
+    ]);
     const { baseEdges } = collectCppMemberLookupSideChannel(file);
     expect(baseEdges.map((edge) => [edge.baseName, edge.templateArguments])).toEqual([
       ['Base', '<int>'],
@@ -597,6 +616,7 @@ describe('C++ member-lookup capture side-channel', () => {
           baseName: 'Base',
           baseQualifiedName: 'detail.Base',
           memberName: 'select',
+          position: { startLine: 7, startCol: 2 },
         },
       ],
     };
@@ -620,6 +640,7 @@ describe('C++ member-lookup capture side-channel', () => {
       JSON.stringify(collectCppCaptureSideChannel('main.cpp')),
     ) as CppCaptureSideChannel;
     expect(snapshot.memberLookup.memberUsings.map((using) => using.memberName)).toEqual(['run']);
+    expect(snapshot.memberLookup.memberUsings[0].position).toEqual({ startLine: 2, startCol: 2 });
     expect(snapshot.usingDeclarations).toEqual([
       {
         namespace: 'helpers',

@@ -71,6 +71,7 @@ import {
   cppNestedTemplatePath,
   cppTemplateFacts,
   cppTypeNameAt,
+  definitionQualifiedName,
   recordCppBaseAlias,
 } from './member-lookup.js';
 import {
@@ -1196,6 +1197,9 @@ export function cppNamespaceAliasCall(
 ) {
   const index = byPass.get(scopes);
   if (!index?.namespaceAliasNames.size) return;
+  // A template-id qualifies a class member. Even a namespace inside its
+  // arguments (Holder<app::detail::Item>) cannot be the call's receiver.
+  if (receiver.includes('<')) return;
   const spelling = normalizeSeparators(receiver);
   if (!spelling.split('::').some((part) => index.namespaceAliasNames.has(part))) return;
   const from = scopes.scopeTree.getScope(caller);
@@ -1850,17 +1854,81 @@ function baseArguments(spelling: string) {
 function baseArgumentSpellings(
   bound: BoundTemplate,
   candidates: readonly string[],
-  origin?: SymbolDefinition,
+  index: AliasIndex,
 ) {
-  const keys = bound.argumentsOf(undefined, '<' + candidates.join(',') + '>', origin);
+  const keys = bound.argumentsOf(undefined, '<' + candidates.join(',') + '>');
   if (!keys) return null;
   const result: string[] = [];
   for (const arg of bound.wanted) {
+    if (!arg) return null;
+    // The hierarchy rebinds arguments in the derived class. Qualify a
+    // declaration-scoped name and verify that it still selects the same type.
+    const type = index.scopes.defs.get(arg.id);
+    if (type?.qualifiedName) {
+      const name = '::' + definitionQualifiedName(type).replaceAll('.', '::');
+      const spelling = arg.cv === 'none' ? name : arg.cv + ' ' + name;
+      if (sameTemplateArguments([arg], bound.argumentsOf(undefined, '<' + spelling + '>'))) {
+        result.push(spelling);
+        continue;
+      }
+    }
     const slot = keys.findIndex((key) => sameTemplateArguments([arg], [key]));
     if (slot < 0) return null;
     result.push(candidates[slot]);
   }
   return result;
+}
+
+// A dependent parameter has no concrete argument identity yet. Only forward
+// it unchanged if the enclosing class declares a parameter of the right kind.
+function canForwardBaseArguments(
+  def: SymbolDefinition,
+  supplied: readonly string[],
+  writtenCount: number,
+  from: Scope,
+  use: Use,
+) {
+  const kinds = cppTemplateFacts(def)?.parameterKinds;
+  const child = findEnclosingClassDef(from.id, use.index.scopes);
+  if (!child || kinds?.length !== supplied.length) return false;
+  const { argumentsOf } = templateBindings(use.index, { inScope: from.id, atRange: use.point });
+  const keys = argumentsOf(undefined, '<' + supplied.join(',') + '>');
+  if (!keys) return false;
+  if (writtenCount < supplied.length) {
+    const defaults = '<' + supplied.slice(writtenCount).join(',') + '>';
+    if (!sameTemplateArguments(keys.slice(writtenCount), argumentsOf(undefined, defaults, def)))
+      return false;
+  }
+  const facts = cppTemplateFacts(child);
+  const params = facts?.parameterSlots ?? child.typeParameters;
+  return supplied.every((name, i) => {
+    const key = keys[i];
+    if (key) return !!key.isValue === (kinds[i] !== 'type');
+    const slot = params?.findIndex((param) => param.name === name) ?? -1;
+    const kind = slot >= 0 ? facts?.parameterKinds?.[slot] : undefined;
+    if (kind) return (kind === 'type') === (kinds[i] === 'type');
+    // Named values are not interned as integer literals by the type binder.
+    return (
+      kinds[i] !== 'type' &&
+      !!findReceiverTypeBinding(from.id, name, use.index.scopes, {
+        position: use.point,
+      })
+    );
+  });
+}
+
+function fixedBaseArguments(
+  instance: AliasTarget | undefined,
+  args: readonly string[],
+  index: AliasIndex,
+) {
+  const bound = instance?.applied;
+  if (!bound) return null;
+  // The primary may supply defaults omitted from the fixed alias.
+  const written = bound.argumentsOf(instance.target, '<' + args.join(',') + '>');
+  return sameTemplateArguments(bound.wanted, written)
+    ? args
+    : baseArgumentSpellings(bound, args, index);
 }
 
 function aliasBaseArguments(
@@ -1875,27 +1943,21 @@ function aliasBaseArguments(
   const args = template.declaredType && baseArguments(template.declaredType);
   if (!args) return null;
   const params = cppTemplateFacts(def)?.parameterSlots ?? def.typeParameters ?? [];
-  if (params.length !== (typeArguments?.length ?? 0)) return null;
-  // Keep identity forwarding for dependent arguments like Handle<T>.
-  if (
-    !instance &&
-    typeArguments &&
-    args.length === params.length &&
-    params.every((p, i) => p.name === args[i])
-  )
-    return typeArguments;
+  const isTemplate = params.length > 0;
+  if (isTemplate !== (typeArguments !== undefined)) return null;
 
   const suffix = typeArguments && '<' + typeArguments.join(',') + '>';
   instance ??= instantiateAlias(template, suffix, from, use);
-  const bound = instance?.applied;
-  if (!bound) return null;
-  if (typeArguments) return baseArgumentSpellings(bound, [...typeArguments, ...args]);
+  if (!typeArguments) return fixedBaseArguments(instance, args, use.index);
 
-  // A fixed alias can include defaults that aren't written in its declaration.
-  const written = bound.argumentsOf(instance.target, '<' + args.join(',') + '>', template);
-  return sameTemplateArguments(bound.wanted, written)
-    ? args
-    : baseArgumentSpellings(bound, args, template);
+  const defaults = params
+    .slice(typeArguments.length)
+    .flatMap((p) => (p.defaultType ? [p.defaultType] : []));
+  const supplied = [...typeArguments, ...defaults];
+  if (instance?.applied)
+    return baseArgumentSpellings(instance.applied, [...supplied, ...args], use.index);
+  if (args.length !== params.length || !params.every((p, i) => p.name === args[i])) return null;
+  return canForwardBaseArguments(def, supplied, typeArguments.length, from, use) ? supplied : null;
 }
 
 function baseAliasTarget(
@@ -2324,14 +2386,34 @@ export function cppQualifiedMemberOwner(
   return { target, nameOwner, specialization };
 }
 
+/** A qualified template-id names a class even when no template argument
+ * can be bound yet. Keep a dependent call on the primary only if there
+ * are no visible specializations that could change its owner. */
+function qualifiedTemplateOwner(
+  def: SymbolDefinition,
+  spelling: string,
+  angle: number,
+  from: Scope,
+  use: Use,
+) {
+  const target = nestedOwner(def, spelling, angle, from, use);
+  if (target) return target;
+  if (isAlias(def) || visibleSpecializations(def, use.file, use.point, use.index) !== undefined)
+    return null;
+  const args = baseArguments(spelling);
+  if (!args?.length || !args.every((name) => bindsTypeParameter(from.id, name, use.index.scopes)))
+    return null;
+  return matchesAliasArguments(spelling, angle, templateArityOf(def), from, use) ? def : null;
+}
+
 /** Keep all components of N::C::f. Short-name fallback must not bind a
  * different C when the qualifier is a namespace alias or a relative name. */
 function cppQualifiedClassOwner(spelling: string, site: ReferenceSite, index: AliasIndex): Lookup {
   if (!spelling.includes('::')) return;
   const angle = spelling.indexOf('<');
   const end = nestedMemberStart(spelling, angle);
-  if (angle >= 0 && end < 0) return;
   const base = aliasBaseName(spelling, angle);
+  if (end < 0 && !base.includes('::')) return;
   if (!TYPE_NAME.test(base)) return;
   const from = index.scopes.scopeTree.getScope(site.inScope);
   if (!from) return;
@@ -2340,12 +2422,14 @@ function cppQualifiedClassOwner(spelling: string, site: ReferenceSite, index: Al
     point: site.atRange ?? from.range,
     index: indexForTranslationUnit(index, from.filePath),
     qualifiedHeader: index.includedAt.has(from.filePath),
+    templateName: angle >= 0,
   };
   let def = lookupQualifier(base, from, use);
   // Namespace functions still use ordinary namespace-member resolution.
   if (typeof def === 'string') return;
   if (angle >= 0) {
-    if (!def || 'tag' in def) return;
+    if (!def || 'tag' in def) return null;
+    if (end < 0) return qualifiedTemplateOwner(def, spelling, angle, from, use);
     def = nestedAliasTarget(def, spelling, angle, end, from, use);
   }
   if (!def || 'tag' in def) return null;
