@@ -353,8 +353,8 @@ export interface PipelineOptions {
  *     → crossFile → scopeResolution → [springAutoConfiguration, springAop,
  *       springDestinations] → pruneLocalSymbols
  *     → mro → springAopInheritance → di → communities → processes
- *   parse → symfonyConfig → di
- *   [parse, scopeResolution, symfonyConfig] → laravelConfig → di
+ *   parse → symfonyConfig
+ *   [parse, scopeResolution, symfonyConfig] → laravelConfig
  *
  * To add a new phase: create a file in pipeline-phases/, export the phase
  * object, and `.register()` it at the appropriate position below. Opt-in

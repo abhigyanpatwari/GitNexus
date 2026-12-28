@@ -678,7 +678,7 @@ class AppServiceProvider extends ServiceProvider {
 use Illuminate\\Support\\ServiceProvider;
 class AppServiceProvider extends ServiceProvider {
   public function register(): void {
-    $this->app->bind(abstract: \\App\\Contracts\\Logger::class, concrete: \\App\\Services\\Audit::class);
+    $this->app->bind(abstract: \\App\\Contracts\\Logger::class, concrete: \\App\\Services\\Audit::class, shared: true);
     $this->app->singleton(concrete: \\App\\Services\\SystemClock::class, abstract: \\App\\Contracts\\Clock::class);
     $this->app->instance(instance: new \\App\\Services\\InlineConfig(), abstract: \\App\\Contracts\\Config::class);
   }

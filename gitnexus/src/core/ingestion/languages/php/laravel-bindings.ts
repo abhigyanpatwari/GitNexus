@@ -430,6 +430,8 @@ function containerCallArguments(
         abstractNode = value;
       } else if (paramName === secondParamName) {
         concreteNode = value;
+      } else if (paramName === 'shared' && kind === 'bind') {
+        // `bind($abstract, $concrete = null, $shared = false)` accepts `$shared`.
       } else {
         invalid = true;
       }
@@ -444,6 +446,8 @@ function containerCallArguments(
       } else if (positionalIndex === 1) {
         concreteNode = value;
         seenNames.add(secondParamName);
+      } else if (positionalIndex === 2 && kind === 'bind') {
+        seenNames.add('shared');
       }
       positionalIndex++;
     }
