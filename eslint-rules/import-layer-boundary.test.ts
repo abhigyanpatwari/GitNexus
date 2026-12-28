@@ -44,6 +44,7 @@ const tempDir = (t: TestContext) => {
 new RuleTester({ languageOptions: { parser: tsParser } }).run('import-layer-boundary', rule, {
   valid: [
     { filename: fixtureFile('main.ts'), code: "import { v } from './v.js';", options },
+    { filename: fixtureFile('main.ts'), code: "import('some-package');", options },
     { filename: path.join(os.tmpdir(), 'outside.ts'), code: "import '../cli/run.js';", options },
   ],
   invalid: [
@@ -164,7 +165,7 @@ new RuleTester({ languageOptions: { parser: tsParser } }).run('import-layer-boun
       filename: fixtureFile('core/entry.ts'),
       code: 'export const load = (name: string) =>\n  import(name);',
       options,
-      errors: [unresolved(2)],
+      errors: [{ line: 2, message: /literal.*package specifier/ }],
     },
   ],
 });

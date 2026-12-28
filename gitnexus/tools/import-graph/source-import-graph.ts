@@ -283,15 +283,17 @@ function declarationScope(node: AstNode) {
  * A non-class binding shadows an outer class just as another class would.
  */
 function localClassLookup(nodes: readonly AstNode[]) {
-  const scopes = new Map<t.Node, Map<string, t.Class | null>>();
+  type Bindings = Map<string, { owner: t.Class; writes: Map<t.Node, number> } | null>;
+  const scopes = new Map<t.Node, Bindings>();
   function bind(
     scope: t.Node,
     ids: Record<string, t.Identifier>,
     value: t.Node | null | undefined,
   ) {
-    const bindings = scopes.get(scope) ?? new Map<string, t.Class | null>();
+    const bindings: Bindings = scopes.get(scope) ?? new Map();
     for (const name of Object.keys(ids)) {
-      bindings.set(name, t.isClass(value) && !bindings.has(name) ? value : null);
+      const owner = t.isClass(value) && !bindings.has(name) ? value : null;
+      bindings.set(name, owner && { owner, writes: new Map() });
     }
     scopes.set(scope, bindings);
   }
@@ -316,9 +318,37 @@ function localClassLookup(nodes: readonly AstNode[]) {
       if ((t.isMethod(parent) && parent.key === child) || t.isDecorator(child)) continue;
       if (t.isSwitchStatement(parent) && parent.discriminant === child) continue;
       const bindings = scopes.get(parent);
-      if (bindings?.has(name)) return bindings;
+      if (bindings?.has(name)) return bindings.get(name);
     }
   };
+}
+
+/** Assignment takes effect after its operands. A loop writes the iteration
+ * variable after evaluating the iterable, before entering the body.
+ */
+function writePosition(node: AstNode) {
+  if (t.isForXStatement(node)) return nodeEnd(node.right);
+  if (t.isAssignmentExpression(node)) {
+    // A class binding is truthy and non-null until it has been replaced.
+    if (node.operator === '||=' || node.operator === '??=') return;
+    return nodeEnd(node);
+  }
+  if (t.isUpdateExpression(node)) return nodeEnd(node);
+}
+
+/** A conditional write only rules out constructions on that same branch. */
+function writeRegion(node: AstNode): t.Node {
+  if (t.isForXStatement(node)) return node.body;
+  while (node.parent && !maySkip(node.parent, node)) node = node.parent;
+  return node;
+}
+
+function hasPriorWrite(site: AstNode, writes: ReadonlyMap<t.Node, number>) {
+  if (!writes.size) return false;
+  for (let node: AstNode | undefined = site; node; node = node.parent) {
+    if ((writes.get(node) ?? Infinity) <= nodeStart(site)) return true;
+  }
+  return false;
 }
 
 /** Resolve direct `new A()` sites by binding, so a shadowed name can't activate another class. */
@@ -332,55 +362,47 @@ function initializedClasses(
   if (!immediate.size || ast.errors?.some((error) => error.reasonCode === 'VarRedeclaration'))
     return classes;
   const lookup = localClassLookup(nodes);
-  // Invalidate the written binding only. A named class expression can still
-  // refer to itself after the outer variable has been reassigned.
+  // A later write or one inside a deferred callback cannot undo an earlier load.
+  // Keep the write on the binding, since a named class can also refer to itself.
   for (const node of nodes) {
-    if (
-      !t.isAssignmentExpression(node) &&
-      !t.isUpdateExpression(node) &&
-      !t.isForXStatement(node) &&
-      !t.isUnaryExpression(node, { operator: 'delete' })
-    )
-      continue;
+    const at = writePosition(node);
+    if (at === undefined) continue;
+    const region = writeRegion(node);
     for (const name of Object.keys(t.getAssignmentIdentifiers(node))) {
-      lookup(node, name)?.set(name, null);
+      const writes = lookup(node, name)?.writes;
+      if (writes && at < (writes.get(region) ?? Infinity) && loadKind(node) === 'static') {
+        writes.set(region, at);
+      }
     }
   }
   for (const [site, name] of immediate) {
-    const owner = lookup(site, name)?.get(name);
-    if (owner) classes.add(owner);
+    const binding = lookup(site, name);
+    if (binding && !hasPriorWrite(site, binding.writes)) classes.add(binding.owner);
   }
   return classes;
 }
 
-type ConstructionCheck = (owner: t.Class) => boolean;
-
-/** Classify construction sites before checking loads, so loadKind never re-enters itself.
- * Build lexical scopes only if a load actually depends on instance initialization.
- */
-function constructionCheck(ast: t.File, nodes: readonly AstNode[]): ConstructionCheck {
+/** Classify construction sites before checking loads, so loadKind never re-enters itself. */
+function constructionCheck(ast: t.File, nodes: readonly AstNode[]): ReadonlySet<t.Class> {
+  if (!nodes.some((node) => t.isClass(node))) return new Set();
   const immediate = new Map<AstNode, string>();
   for (const node of nodes) {
     if (t.isNewExpression(node) && t.isIdentifier(node.callee) && loadKind(node) === 'static') {
       immediate.set(node, node.callee.name);
     }
   }
-  let classes: Set<t.Class> | undefined;
-  return (owner) => {
-    classes ??= initializedClasses(ast, nodes, immediate);
-    return classes.has(owner);
-  };
+  return initializedClasses(ast, nodes, immediate);
 }
 
-function constructedImmediately(member: AstNode, constructed?: ConstructionCheck): boolean {
+function constructedImmediately(member: AstNode, constructed?: ReadonlySet<t.Class>): boolean {
   const owner = member.parent?.parent;
   if (!t.isClass(owner)) return false;
   if (t.isNewExpression(owner.parent) && owner.parent.callee === owner) return true;
-  return constructed?.(owner) ?? false;
+  return constructed?.has(owner) ?? false;
 }
 
 /** Decorators and computed keys run at definition time, instance fields at construction. */
-function runsLater(parent: AstNode, child: AstNode, constructed?: ConstructionCheck): boolean {
+function runsLater(parent: AstNode, child: AstNode, constructed?: ReadonlySet<t.Class>): boolean {
   if (
     t.isClassProperty(parent) ||
     t.isClassPrivateProperty(parent) ||
@@ -444,7 +466,7 @@ function suspendsBefore(fn: t.Function, load: AstNode): boolean {
 }
 
 /** Synchronous require and construction need no await. */
-function loadKind(node: AstNode, constructed?: ConstructionCheck): ImportKind {
+function loadKind(node: AstNode, constructed?: ReadonlySet<t.Class>): ImportKind {
   let awaited = false;
   // After an await in an async IIFE, the rest runs once module initialization has moved on.
   let suspended = false;

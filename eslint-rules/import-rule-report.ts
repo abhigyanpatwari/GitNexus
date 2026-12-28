@@ -1,6 +1,7 @@
 /** Adapt the shared import graph's findings to ESLint source locations. */
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { parseArgs } from 'node:util';
 import { createJiti } from 'jiti';
 import type { Rule, SourceCode } from 'eslint';
 import type * as Editor from '../gitnexus/tools/import-graph/editor.ts';
@@ -23,6 +24,41 @@ const localRequire = createRequire(import.meta.url);
 const eslintRoot = path.dirname(localRequire.resolve('eslint/package.json'));
 const mode =
   localRequire.main?.filename === path.join(eslintRoot, 'bin', 'eslint.js') ? 'batch' : 'editor';
+
+// The CLI can lint either side of a cycle first. During a fix, report the
+// problem at the selected importer so the barrel cannot retain a stale error.
+// Keep all diagnostics when options could exclude that importer or its fix.
+function fixInputs(): string[] {
+  if (mode !== 'batch') return [];
+  const { values, positionals } = parseArgs({
+    strict: false,
+    options: {
+      config: { type: 'string', short: 'c' },
+      format: { type: 'string', short: 'f' },
+      'output-file': { type: 'string', short: 'o' },
+      'max-warnings': { type: 'string' },
+      'fix-type': { type: 'string', multiple: true },
+    },
+  });
+  if (!values.fix && !values['fix-dry-run']) return [];
+  if (values['no-fix'] || values.stdin || values.cache || values['ignore-pattern']) return [];
+  const types = values['fix-type'];
+  if (
+    types &&
+    !types.some((type) => typeof type === 'string' && type.split(',').includes('problem'))
+  )
+    return [];
+  if (positionals.some((arg) => arg.startsWith('!'))) return [];
+  return (positionals.length ? positionals : ['.']).map((arg) => path.resolve(arg));
+}
+
+const inputs = fixInputs();
+function batchFixes(file: string) {
+  return inputs.some(
+    (target) =>
+      file === target || file.startsWith(target + path.sep) || path.matchesGlob(file, target),
+  );
+}
 
 // ESLint creates every rule before visiting Program. Share the work for that
 // pass only, since Linter.verify can reuse a SourceCode after a dependency save.
@@ -59,7 +95,8 @@ export function importRule(
       return {
         Program() {
           pending.delete(source);
-          for (const { site, messageId, data, edits } of reports) {
+          for (const { site, messageId, data, edits, fixedBy } of reports) {
+            if (fixedBy && batchFixes(fixedBy)) continue;
             const first = source.getNodeByRangeIndex(site.start);
             // Preserve the node type even for a folded string or a computed call.
             const node =

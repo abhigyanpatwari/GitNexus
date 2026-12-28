@@ -144,6 +144,14 @@ it.for([
     '// @ts-expect-error missing type\nexport function double(n: Missing) { return n * 2; }',
   ],
   ['a block directive', '/* @ts-ignore */\nexport const double = (n: Missing) => n * 2;'],
+  [
+    'an ESLint line suppression',
+    '// eslint-disable-next-line no-console\nexport function double(n: number) { console.log(n); return n * 2; }',
+  ],
+  [
+    'an ESLint region',
+    '/* eslint-disable no-console */\nexport function double(n: number) { console.log(n); return n * 2; }\n/* eslint-enable no-console */',
+  ],
   ['module identity', 'export function double() { return import.meta.url; }'],
   ['top-level effects', 'start();\nexport function double(n: number) { return n * 2; }'],
 ])('does not move a declaration with %s', ([reason, declaration], t) => {

@@ -12,7 +12,7 @@ import {
   type BigIntStats,
 } from 'node:fs';
 import path from 'node:path';
-import { planCycleFixes, type Edit } from './cycle-fixes.js';
+import { planCycleFixes, type Cut, type Edit } from './cycle-fixes.js';
 import * as baseline from './import-boundary-baseline.js';
 import * as scanner from './source-import-graph.js';
 import type { ImportKind, ImportSite, SourceImport } from './source-import-graph.js';
@@ -45,6 +45,7 @@ interface CacheEntry extends FileImports {
 }
 
 interface DiskGraph {
+  root: string;
   byFile: Map<string, CacheEntry>;
   sourceFiles: Set<string>;
   analysis?: Analysis;
@@ -122,6 +123,7 @@ export function diskGraph(root: string, mode: LintMode = 'editor'): DiskGraph {
   }
   const unchanged = sameFiles && names.every((f) => byFile.get(f) === previous.byFile.get(f));
   const graph: DiskGraph = {
+    root,
     byFile,
     sourceFiles,
     analysis: unchanged ? previous.analysis : undefined,
@@ -150,6 +152,8 @@ interface Finding {
   messageId: 'layer' | 'unresolved' | 'unparsed' | 'cycle';
   data: Record<string, string>;
   edits?: Edit[];
+  /** Another file owns the automatic edit. All sites still report on ordinary lint passes. */
+  fixedBy?: string;
 }
 
 interface ImportGraph {
@@ -173,6 +177,13 @@ function uncheckedImports(graph: DiskGraph, file: string, own: FileImports): Fin
     }
   }
   return reports;
+}
+
+/** Do not rely on an edit in another file if that file can suppress the rule. */
+function fixingImporter(graph: DiskGraph, file: string, { source, edits }: Cut) {
+  if (!edits || source === file) return;
+  const importer = graph.byFile.get(source);
+  if (importer && !importer.text.includes('eslint-disable')) return path.join(graph.root, source);
 }
 
 /** Match each finding to its original sites, including repeated imports of the same target. */
@@ -201,9 +212,10 @@ function findings(
     const index = files.indexOf(file);
     if (index === -1) continue;
     const data = { cycle: scanner.describeCycle(files), cut: `${cut.source} -> ${cut.target}` };
+    const fixedBy = fixingImporter(graph, file, cut);
     for (const site of matching(files[index + 1], 'static')) {
       const edits = cut.source === file && cut.target === site.target ? cut.edits : undefined;
-      cycles.push({ site, messageId: 'cycle', data, edits });
+      cycles.push({ site, messageId: 'cycle', data, edits, fixedBy });
     }
   }
   return { layer, cycles };

@@ -102,8 +102,10 @@ function dependencies(body: t.Statement[], move: t.Statement, text: string) {
 }
 
 function extract(file: string, text: string, name: string) {
-  const { program } = parseTypeScript(file, text, 'module').ast;
-  if (program.body[0]?.leadingComments?.some(({ value }) => value.includes('@ts-nocheck'))) return;
+  const { program, comments } = parseTypeScript(file, text, 'module').ast;
+  // A directive can cover a single line or a region starting before the export.
+  if (comments?.some(({ value }) => value.includes('@ts-nocheck') || /^\s*eslint\b/.test(value)))
+    return;
   const move = program.body.find((s) => exportedFunction(s, name));
   if (!move) return;
   const deps = dependencies(program.body, move, text);

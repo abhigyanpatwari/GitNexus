@@ -5,10 +5,20 @@
  * order. A new review repro becomes one more CASES entry, not a new test.
  */
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it, type TestContext } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import tsParser from '@typescript-eslint/parser';
 import { Linter } from 'eslint';
 import layerRule from './import-layer-boundary.ts';
@@ -211,6 +221,15 @@ const CASES: { name: string; from: string; files: Tree; expect: string[] }[] = [
     from: `${PR}5060272142`,
     files: {
       'a.cts': "class A { dep = require('./b.cjs'); }\nexport const a = new A();",
+      'b.cts': "require('./a.cjs');",
+    },
+    expect: ['a.cts:1 cycle', 'b.cts:1 cycle'],
+  },
+  {
+    name: 'a later write cannot undo an instance-field load',
+    from: `${PR}5075250301`,
+    files: {
+      'a.cts': "let A = class { dep = require('./b.cjs'); }; new A(); A = Other;",
       'b.cts': "require('./a.cjs');",
     },
     expect: ['a.cts:1 cycle', 'b.cts:1 cycle'],
@@ -507,6 +526,7 @@ describe('an unchanged require of a directory in a long-running editor (#4838)',
 
 describe('cycle fixes', () => {
   const consumer = "import { value as v } from './index.js';\nexport const result = v;";
+  const direct = "import { value as v } from './lib/value.js';\nexport const result = v;";
   const barrel = "export { value } from './lib/value.js';\nexport { result } from './a.js';";
   const files = {
     'a.ts': consumer,
@@ -521,13 +541,52 @@ describe('cycle fixes', () => {
     const fix = (text: string) => lint.verifyAndFix(text, config(dir), path.join(dir, 'a.ts'));
     const { fixed, output, messages } = fix(consumer);
     assert.equal(fixed, true);
-    assert.equal(output, "import { value as v } from './lib/value.js';\nexport const result = v;");
+    assert.equal(output, direct);
     assert.deepEqual(messages, []);
     assert.equal(fix(output).fixed, false);
     const saved = tempDir(t);
     const rewritten = { ...files, 'a.ts': output };
     writeTree(saved, rewritten);
     assert.deepEqual(lintTree(new Linter({ cwd: saved }), saved, rewritten), []);
+  });
+
+  it('reports a fixable cycle once during a CLI fix, even when the barrel comes first', (t) => {
+    const dir = tempDir(t);
+    const rule = new URL('./no-static-import-cycle.ts', import.meta.url).href;
+    writeTree(dir, {
+      ...files,
+      'eslint.config.mjs': `import cycle from '${rule}';
+        export default [{ files: ['**/*.ts'], plugins: { local: { rules: { cycle } } },
+          rules: { 'local/cycle': ['error', { root: process.cwd() }] } }];`,
+    });
+    const cli = fileURLToPath(
+      new URL('./bin/eslint.js', import.meta.resolve('eslint/package.json')),
+    );
+    const run = (...args: string[]) =>
+      spawnSync(
+        process.execPath,
+        [
+          ...process.execArgv.filter((arg) => arg === '--experimental-strip-types'),
+          cli,
+          '--fix',
+          ...args,
+        ],
+        { cwd: dir, encoding: 'utf8' },
+      );
+    const partial = run('index.ts');
+    assert.equal(partial.status, 1, partial.stderr);
+    assert.match(partial.stdout, /local\/cycle/);
+    const filtered = run('.', '--fix-type', 'layout');
+    assert.equal(filtered.status, 1, filtered.stderr);
+    assert.match(filtered.stdout, /index\.ts/);
+    const batch = run('index.ts', 'a.ts');
+    assert.equal(batch.status, 0, batch.stdout + batch.stderr);
+    assert.equal(readFileSync(path.join(dir, 'a.ts'), 'utf8'), direct);
+    assert.equal(readFileSync(path.join(dir, 'index.ts'), 'utf8'), barrel);
+    writeFileSync(path.join(dir, 'a.ts'), consumer);
+    const implicit = run('--fix-type', 'problem', '--format', 'json');
+    assert.equal(implicit.status, 0, implicit.stdout + implicit.stderr);
+    assert.equal(readFileSync(path.join(dir, 'a.ts'), 'utf8'), direct);
   });
 
   it('chooses the edge shared by two cycles for a structural refactor', (t) => {
