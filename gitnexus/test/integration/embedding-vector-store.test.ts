@@ -1772,6 +1772,33 @@ describe('separate durable vector artifacts', () => {
     expect(query.mock.calls.filter(([sql]) => sql === 'BEGIN TRANSACTION')).toHaveLength(1);
     expect(query.mock.calls.filter(([sql]) => sql === 'COMMIT')).toHaveLength(1);
     query.mockRestore();
+    // Cross a hash-index batch boundary with both a repeated key and a fresh one.
+    const directory = path.join(options.directory, 'source');
+    await fs.mkdir(directory);
+    const source = await VectorStore.open({ ...options, directory, identity: 'e'.repeat(64) });
+    try {
+      const entry = (i: number, column: number) => ({
+        nodeId: `Function:a:plan${i}@1:${column}`,
+        contentHash: `hash${i}`,
+        sourceStartLine: 1,
+        sourceEndLine: 2,
+      });
+      const first = Array.from({ length: 64 }, (_, i) => entry(i, 0));
+      for (const batch of [first, [entry(0, 1), entry(64, 0)]]) {
+        await source.beginNodes(batch);
+        await source.appendBatch(batch.map((node) => ({ ...node, ...chunk(0) })));
+        await source.finishNodes(batch.map((node) => ({ ...node, chunks: 1 })));
+      }
+      const requests = [0, 64].map((i) => ({
+        ...entry(i, 2),
+        async *inputs() {
+          yield chunk(0);
+        },
+      }));
+      expect((await store.reusableByHash(source, requests)).size).toBe(2);
+    } finally {
+      await source.close();
+    }
     const statements = await Promise.all(prepare.mock.results.map((result) => result.value));
     const captured = prepare.mock.calls.map(([sql], i) => ({
       sql,
@@ -1801,6 +1828,7 @@ describe('separate durable vector artifacts', () => {
     }
     const matching = plans.filter(({ sql }) => sql.includes('MATCH'));
     expect(matching.length).toBeGreaterThanOrEqual(8);
+    expect(matching.some(({ sql }) => sql.includes('ReuseHashGroup'))).toBe(true);
     expect(
       matching
         .filter(({ plan }) => !plan.includes('QUERY_PRIMARY_KEY_LOOKUP'))

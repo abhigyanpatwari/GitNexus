@@ -893,8 +893,10 @@ export class VectorStore {
               signal?.throwIfAborted();
               const entries = [...b.entries()];
               b = new Map();
+              // Bind the key for a primary-key lookup (#3870). Keep the first
+              // receipt across batches without scanning the growing table.
               await this.query(
-                'UNWIND range(1, size($k)) AS i MERGE (g:ReuseHashGroup {hashKey:$k[i]}) ON CREATE SET g.nodeId=$v[i]',
+                'UNWIND range(1, size($k)) AS i WITH $k[i] AS hashKey, $v[i] AS nodeId OPTIONAL MATCH (g:ReuseHashGroup {hashKey:hashKey}) WITH hashKey, nodeId, g WHERE g IS NULL CREATE (:ReuseHashGroup {hashKey:hashKey, nodeId:nodeId})',
                 { k: entries.map(([k]) => k), v: entries.map(([, v]) => v) },
               );
             };
