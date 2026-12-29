@@ -31,6 +31,12 @@ describe('pythonDecoratorRouteMethods', () => {
       '@app.route("/x", methods=["GET", "PROPFIND"])',
       ['GET', '*'],
     ],
+    [
+      'methods around a variable',
+      '@app.route("/x", methods=["GET", EXTRA, "POST"])',
+      ['GET', '*', 'POST'],
+    ],
+    ['methods after an unpacked list', '@app.route("/x", methods=[*BASE, "POST"])', ['*', 'POST']],
   ])('reads %s', (_name, decorator, expected) => {
     expect(methodsOf(decorator)).toEqual(expected);
   });
@@ -44,7 +50,7 @@ describe('pythonDecoratorRouteMethods', () => {
 
   it.each([
     ['a variable', '@app.route("/x", methods=ALLOWED)'],
-    ['a variable inside the list', '@app.route("/x", methods=["GET", EXTRA])'],
+    ['a list of variables', '@app.route("/x", methods=[FIRST, SECOND])'],
     ['an f-string', '@app.route("/x", methods=[f"{verb}"])'],
     ['an empty list', '@app.route("/x", methods=[])'],
     ['unpacked options', '@app.route("/x", **{"methods": ["POST"]})'],

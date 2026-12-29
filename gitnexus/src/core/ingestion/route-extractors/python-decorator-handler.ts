@@ -9,7 +9,8 @@ import { normalizeRouteMethod } from './route-path.js';
  * Without `methods` (or with `None`) the route answers GET, the framework's own
  * default. A value the file does not spell out, such as a variable or `**options`,
  * yields `*`: the route exists, but claiming a single verb for it would be a guess.
- * A method the graph has no name for, such as `PROPFIND`, adds `*` to the others.
+ * A list entry that is not a literal, or that the graph has no name for, such as
+ * `PROPFIND`, adds `*` and keeps the methods around it.
  */
 export function pythonDecoratorRouteMethods(
   decoratorNode: SyntaxNode,
@@ -31,9 +32,7 @@ export function pythonDecoratorRouteMethods(
   const methods = new Set<string>();
   for (const element of value.namedChildren) {
     if (element.type === 'comment') continue;
-    const literal = pythonStringLiteral(element);
-    if (literal === undefined) return ['*'];
-    methods.add(normalizeRouteMethod(literal) ?? '*');
+    methods.add(normalizeRouteMethod(pythonStringLiteral(element)) ?? '*');
   }
   return methods.size > 0 ? [...methods] : ['*'];
 }
