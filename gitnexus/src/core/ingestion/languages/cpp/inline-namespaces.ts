@@ -752,7 +752,9 @@ function factoryResult(
   site: ReferenceSite,
 ) {
   if (!producer.returnType || producer.returnType === 'auto') return producer;
-  let rawName = normalizeCppTypeName(producer.returnType);
+  // A leading :: selects the global type even when the caller or producer
+  // declares a type with the same name.
+  let rawName = normalizeCppTypeName(producer.returnType, { preserveGlobal: true });
   // For a direct T return, make<Tag>() names Tag at the call. Resolving T
   // as an ordinary name could pick a different class in the namespace.
   const parameters = producer.typeParameters;
@@ -761,7 +763,7 @@ function factoryResult(
   if (slot >= 0) {
     const type = argument ?? parameters?.[slot].defaultType;
     if (!type) return;
-    rawName = normalizeCppTypeName(type);
+    rawName = normalizeCppTypeName(type, { preserveGlobal: true });
   }
   const returnAnnotation: TypeRef = {
     rawName,

@@ -91,6 +91,7 @@ type Lookup = SymbolDefinition | null | undefined;
 // A namespace has one logical path, possibly spread across many scopes.
 type Qualifier = Lookup | ForwardTag | string;
 const TYPE_NAME = /^(?:::)?[A-Za-z_]\w*(?:(?:::|\.)[A-Za-z_]\w*)*$/;
+const GLOBAL_TYPE = /^(?:(?:const|volatile)\s+)*::/;
 
 interface DeclarationPoint {
   readonly file: string;
@@ -447,7 +448,7 @@ function namespaceEntries<T>(
   return all.length ? { all } : undefined;
 }
 
-// Detached members and default arguments on a specialization need class
+// Detached members, specializations and global factory results need class
 // lookup even when the translation unit contains no aliases.
 function needsClassLookup(file: ParsedFile): boolean {
   return (
@@ -458,6 +459,8 @@ function needsClassLookup(file: ParsedFile): boolean {
     file.localDefs.some(
       (def) =>
         !!def.templateArguments ||
+        GLOBAL_TYPE.test(def.returnType ?? '') ||
+        def.typeParameters?.some((p) => GLOBAL_TYPE.test(p.defaultType ?? '')) ||
         (def.type === 'Method' && !def.ownerId && def.qualifiedName?.includes('.')),
     )
   );
@@ -1328,8 +1331,7 @@ function nestedOwner(
 ) {
   const binding = isAlias(owner)
     ? aliasTargetAtUse(owner, spelling, angle, scope, use, use)
-    : matchesAliasArguments(spelling, angle, templateArityOf(owner), scope, use) &&
-      appliedClassTarget(owner, spelling.slice(angle), scope, use);
+    : appliedClassTarget(owner, spelling, angle, scope, use);
   if (!binding || binding.indirection) return null;
   return aliasSpecialization(binding, scope, use, false)?.target;
 }
@@ -1461,7 +1463,7 @@ function cacheAliasChain(
 }
 
 function aliasBaseName(spelling: string, angle: number): string {
-  if (angle < 0) return spelling;
+  if (angle < 0) return normalizeSeparators(spelling);
   return normalizeSeparators(withoutTypeComments(spelling.slice(0, angle)).trimEnd());
 }
 
@@ -1752,21 +1754,18 @@ function isAliasVisible(def: SymbolDefinition, target: SymbolDefinition, call: U
   return visible(target.filePath, target.declarationRange, call, def.nodeId !== target.nodeId);
 }
 
-// Explicit <> supplies no terms to the shared specialization matcher.
-// Bind defaults in the primary's scope before selecting a specialization.
-function defaultClassTarget(def: SymbolDefinition, suffix: string, scope: Scope, use: Use) {
-  if (!def.typeParameters?.[0]?.defaultType || !/^<\s*>$/.test(withoutTypeComments(suffix))) return;
-  return appliedClassTarget(def, suffix, scope, use);
-}
-
+// Validate explicit arguments and bind defaults in the primary's scope
+// before selecting a specialization, including for a global factory result.
 function appliedClassTarget(
   def: SymbolDefinition,
-  suffix: string,
+  spelling: string,
+  angle: number,
   scope: Scope,
   use: Use,
 ): AliasTarget | undefined {
+  if (!matchesAliasArguments(spelling, angle, templateArityOf(def), scope, use)) return;
   const bindings = templateBindings(use.index, { inScope: scope.id, atRange: use.point });
-  const wanted = bindings.argumentsOf(def, suffix);
+  const wanted = bindings.argumentsOf(def, spelling.slice(angle));
   if (!wanted || wanted.includes(undefined)) return;
   return { target: def, applied: { ...bindings, wanted } };
 }
@@ -1803,8 +1802,7 @@ function resolveAlias(
   const call = site?.atRange ? { file, point: site.atRange, index } : use;
   let binding: AliasTarget | undefined;
   if (alias) binding = aliasTargetAtUse(def, spelling, angle, scope, use, call);
-  else if (!receiver && angle >= 0)
-    binding = defaultClassTarget(def, spelling.slice(angle), scope, use);
+  else if (!receiver && angle >= 0) binding = appliedClassTarget(def, spelling, angle, scope, use);
   else binding = { target: def };
   if (!binding || !isAliasVisible(def, binding.target, call)) return null;
   const result = aliasSpecialization(binding, scope, call, !!receiver);
@@ -2536,7 +2534,7 @@ function receiverAlias(
     (open < 0 && receiver.declaredSpelling?.includes('<'))
   )
     return;
-  const absolute = /^(?:(?:const|volatile)\s+)*::/.test(receiver.declaredSpelling ?? '');
+  const absolute = GLOBAL_TYPE.test(receiver.declaredSpelling ?? '');
   return resolveAlias(
     absolute && !raw.startsWith('::') ? '::' + raw : raw,
     receiver.declaredAtScope,
@@ -2625,19 +2623,26 @@ export function cppAliasFieldOwner(site: ReferenceSite, scopes: ScopeResolutionI
   return { def, declaredSpelling };
 }
 
-/** Preserve the declaration scope of an alias used as a factory result.
- * Chained calls have no local receiver binding to expand later. */
+/** Resolve aliases, qualified names and template applications in the result's
+ * own scope. A chained call has no local receiver binding to expand later. */
 export function cppReturnTypeAlias(ref: TypeRef, scopes?: ScopeResolutionIndexes) {
   if (ref.source !== 'return-annotation' || !scopes) return;
   const index = byPass.get(scopes);
   if (!index) return;
-  const alias = receiverAlias(ref, index);
+  const qualified = ref.rawName.includes('::');
+  const applied = ref.rawName.includes('<');
+  const alias = receiverAlias(ref, index, undefined, qualified || applied);
   if (alias === null) return null;
-  if (!alias) return;
+  // A global lookup already checked includes and declaration order. A
+  // workspace-wide retry could pick a type invisible at the call.
+  if (!alias) return ref.rawName.startsWith('::') ? null : undefined;
+  if (qualified && !applied && alias.definition.typeParameters?.length) return null;
   const target = alias.target;
   const scope = classScope(target.nodeId, scopes)?.parent;
-  const spelling = target.qualifiedName?.split('.').at(-1);
-  if (scope && spelling) return { scope, spelling };
+  const name = target.qualifiedName?.split('.').at(-1);
+  if (!scope || !name) return;
+  const args = target.templateArguments;
+  return { scope, spelling: args ? `${name}<${args.join(', ')}>` : name };
 }
 
 export function cppAliasReceiverOwner(

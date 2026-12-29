@@ -272,7 +272,10 @@ export function stripCppSpecifiers(text: string): string {
  * specialization-specific class defs first; non-template behavior is preserved
  * by base-name fallback in resolveClassBindingForName.
  */
-export function normalizeCppTypeName(text: string): string {
+export function normalizeCppTypeName(
+  text: string,
+  options?: { readonly preserveGlobal?: boolean },
+): string {
   if (!text.includes('<')) {
     let t = stripCppSpecifiers(text);
     // Strip pointer stars
@@ -284,9 +287,7 @@ export function normalizeCppTypeName(text: string): string {
     t = stripArrayBounds(t).trim();
     // Strip struct/union/enum/class prefixes
     t = t.replace(/^(struct|union|enum|class)\s+/, '');
-    // Strip leading :: (global namespace qualifier)
-    t = t.replace(/^::/, '');
-    return t;
+    return options?.preserveGlobal ? t : t.replace(/^::/, '');
   }
 
   const cleaned = cleanTemplateSpelling(text);
@@ -295,8 +296,7 @@ export function normalizeCppTypeName(text: string): string {
   while (t.endsWith('*') || t.endsWith('&')) t = t.slice(0, -1).trim();
   while (t.startsWith('*')) t = t.slice(1).trim();
   t = t.replace(/^(struct|union|enum|class)\s+/, '');
-  t = t.replace(/^::/, '').trim();
-  return t;
+  return options?.preserveGlobal ? t : t.replace(/^::/, '').trim();
 }
 
 function cleanTemplateSpelling(text: string): string | undefined {

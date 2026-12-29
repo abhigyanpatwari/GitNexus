@@ -432,10 +432,10 @@ export function bindQualifiedCalleeResolver(
 }
 
 /**
- * A callee only the provider can read (`rp::make`, #3498): the return
- * annotation of the callable it resolves to, read by definition identity like
- * the producer lookup in {@link followChainPostFinalize}. `undefined` when the
- * provider resolves nothing or the callable declares no return type.
+ * For a qualified call, {@link qualifiedProducerTypeRef} prefers the provider's
+ * return annotation and otherwise looks it up by definition identity. Return
+ * `undefined` if the provider resolves no callee or neither path supplies a
+ * return annotation.
  */
 export function qualifiedCalleeReturnType(
   calleeText: string,

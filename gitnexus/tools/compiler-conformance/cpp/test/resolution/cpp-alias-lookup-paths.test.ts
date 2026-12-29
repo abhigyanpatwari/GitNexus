@@ -513,9 +513,15 @@ void direct(Derived& d) { d.plain(1); }`,
 
 describe('C++ namespace factory result lookup', () => {
   const result = useFixture('cpp-alias-factories', {
-    'api.h': `namespace lib { struct S { void m(); }; S make(); S with_arg(int); }
+    'api.h': `namespace lib {
+struct S { void m(); };
+S make();
+S with_arg(int);
+template<class T> T typed();
+}
 namespace first = lib;
 namespace handle = first;`,
+    'unrelated.cpp': `namespace hidden { struct Product { void m(); }; }`,
     // No local bindings, so both calls share the file's namespace snapshot.
     'client.cpp': `#include "api.h"
 void imported() { handle::make().m(); }
@@ -536,6 +542,9 @@ void valid_initializer() {
   x.m();
 }
 void type_only() { handle::make x; x.m(); }
+void unrelated_file() { handle::typed<::hidden::Product>().m(); }
+void declared_later() { auto x = handle::typed<::later::Product>(); x.m(); }
+namespace later { struct Product { void m(); }; }
 namespace overloaded {
 struct A { void m(); };
 struct B { void m(); };
@@ -578,7 +587,9 @@ void unknown() { auto item = either::make(); item.m(); }`,
     'mixed',
     'type_only',
     'missing_arg',
-  ])('%s requires a valid call to a single producer', (caller) => {
+    'unrelated_file',
+    'declared_later',
+  ])('%s requires a single valid producer and a visible result type', (caller) => {
     expect(targets(caller)).toEqual([]);
   });
 });
@@ -651,21 +662,90 @@ void wrong() { handle::plain<int>().m(); }`,
 describe('C++ template argument used as a factory result', () => {
   const result = useFixture('cpp-factory-return-parameter', {
     'main.cpp': `struct T { void m(); };
+struct Product { void m(); };
+namespace data { struct Product { void m(); }; }
 namespace real { template<class T> T make(); }
 namespace handle = real;
 namespace client {
 struct Product { void m(); };
+namespace data { struct Product { void m(); }; }
 void chain() { handle::make<Product>().m(); }
 void stored() { auto x = handle::make<Product>(); x.m(); }
+void globalChain() { handle::make<::Product>().m(); }
+void globalStored() { auto x = handle::make<::Product>(); x.m(); }
+void globalType() { handle::make<::data::Product>().m(); }
+void localType() { handle::make<data::Product>().m(); }
 void missing() { handle::make().m(); }
 }`,
   });
 
-  it('resolves a returned parameter at the call and ignores an unrelated class named T', () => {
+  it('respects global and local arguments and ignores an unrelated class named T', () => {
     const method = 'Method:main.cpp:client.Product.m#0';
+    const globalMethod = 'Method:main.cpp:Product.m#0';
     expect(callTargets(result())).toEqual([
       ['chain', factory],
       ['chain', method],
+      ['globalChain', factory],
+      ['globalChain', globalMethod],
+      ['globalStored', factory],
+      ['globalStored', globalMethod],
+      ['globalType', factory],
+      ['globalType', 'Method:main.cpp:data.Product.m#0'],
+      ['localType', factory],
+      ['localType', 'Method:main.cpp:client.data.Product.m#0'],
+      ['stored', factory],
+      ['stored', method],
+    ]);
+  });
+});
+
+describe('C++ globally qualified factory results', () => {
+  const result = useFixture('cpp-global-factory-results', {
+    'main.cpp': `struct Product { void m(); };
+namespace api {
+struct Product { void m(); };
+template<class T = ::Product> T make();
+::Product create();
+}
+namespace client {
+struct Product { void m(); };
+void declared() { api::create().m(); }
+void defaults() { auto x = api::make<>(); x.m(); }
+}`,
+  });
+
+  it('keeps global defaults and return types in a file without aliases', () => {
+    const method = 'Method:main.cpp:Product.m#0';
+    expect(callTargets(result())).toEqual([
+      ['declared', 'Function:main.cpp:create#0'],
+      ['declared', method],
+      ['defaults', factory],
+      ['defaults', method],
+    ]);
+  });
+});
+
+describe('C++ factory result specializations', () => {
+  const result = useFixture('cpp-global-factory-templates', {
+    'main.cpp': `template<class T> struct Product { void m(); };
+template<> struct Product<int> { void m(); };
+namespace api { template<class T> T make(); }
+namespace handle = api;
+namespace client {
+template<class T> struct Product { void m(); };
+void chain() { handle::make<::Product<int>>().m(); }
+void local() { handle::make<Product<int>>().m(); }
+void stored() { auto x = handle::make<::Product<int>>(); x.m(); }
+}`,
+  });
+
+  it('keeps the selected global specialization distinct from the local primary', () => {
+    const method = 'Method:main.cpp:Product<int>.m#0';
+    expect(callTargets(result())).toEqual([
+      ['chain', factory],
+      ['chain', method],
+      ['local', factory],
+      ['local', 'Method:main.cpp:client.Product.m#0'],
       ['stored', factory],
       ['stored', method],
     ]);

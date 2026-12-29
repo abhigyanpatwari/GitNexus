@@ -417,7 +417,9 @@ export const cppScopeResolver: ScopeResolver = {
   resolveQualifiedTypeSpellings: true,
   qualifiedTypeLookupSpelling: (ref, scopes) => {
     const alias = cppReturnTypeAlias(ref, scopes);
-    return alias === undefined ? cppQualifiedTypeLookupSpelling(ref, scopes) : alias;
+    // A rejected alias must stop lookup. Only an absent alias can fall back.
+    if (alias === null) return null;
+    return alias ?? cppQualifiedTypeLookupSpelling(ref, scopes);
   },
   resolveReceiverChainOwner: cppAliasFieldOwner,
   selectReceiverTypeOwner: (receiver, site, scopes) =>
