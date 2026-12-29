@@ -460,6 +460,7 @@ template<class T> struct Base {
   void pick(T) {}
   void pick(double) {}
   void accept(T) {}
+  void update(T&) {}
   void ready(int) {}
   void ready(T, T) {}
 };
@@ -470,6 +471,7 @@ struct Derived : Child {};
 struct Other : Tokens {};
 void choose(Derived& d) { d.pick(1); }
 void invalid(Other& d) { d.accept(1); }
+void temporary(Child& d) { d.update(1); }
 void ordinary(Child& d) { d.ready(1); }`,
   });
   it('never prefers a conversion by treating an unbound template parameter as a class', () => {
@@ -507,6 +509,163 @@ void direct(Derived& d) { d.plain(1); }`,
       ['direct', 'Method:main.cpp:Base.plain#1'],
       ['literal', 'Method:main.cpp:Base.literal#1'],
       ['qualified', 'Method:main.cpp:Base.qualified#1'],
+    ]);
+  });
+});
+
+describe('C++ inherited members of an aliased specialization', () => {
+  const result = useFixture('cpp-alias-single-candidate', {
+    'main.cpp': `template<class> struct Box {};
+template<class T> struct B {
+  void f(T);
+  void boxed(Box<T>);
+  void wrapped(Box<Box<T>>);
+  void other(T);
+  void other(T,T);
+  void accept(const T&);
+  void ptr(T*);
+};
+using A = B<int>;
+struct D : A {};
+struct Indirect : D {};
+struct Cat {};
+using Cats = B<Cat>;
+struct Child : Cats {};
+template<class U> using Handle = B<U>;
+struct Via : Handle<int> {};
+void direct() { D d; d.f(42); }
+void indirect() { Indirect d; d.f(42); }
+void multiple() { D d; d.other(42); }
+void boxed() { D d; d.boxed(Box<int>{}); }
+void wrapped() { D d; d.wrapped(Box<Box<int>>{}); }
+void ref() { D d; d.accept(42); }
+void ptr() { D d; int* p = nullptr; d.ptr(p); }
+void typed() { Child d; d.f(Cat{}); }
+void via() { Via d; d.f(42); }
+template<class T, class Tag> struct Tagged { void send(T); };
+using Alias = Tagged<int, Cat>;
+struct Sender : Alias {};
+void partial() { Sender d; d.send(42); }`,
+  });
+
+  it('checks the arguments of the unique viable method against its base specialization', () => {
+    const f = 'Method:main.cpp:B.f#1';
+    expect(callTargets(result())).toEqual([
+      ['boxed', 'Method:main.cpp:B.boxed#1'],
+      ['direct', f],
+      ['indirect', f],
+      ['multiple', 'Method:main.cpp:B.other#1'],
+      ['partial', 'Method:main.cpp:Tagged.send#1'],
+      ['ptr', 'Method:main.cpp:B.ptr#1'],
+      ['ref', 'Method:main.cpp:B.accept#1'],
+      ['typed', f],
+      ['via', f],
+      ['wrapped', 'Method:main.cpp:B.wrapped#1'],
+    ]);
+  });
+});
+
+describe('C++ repeated pointer and reference parameters in factories', () => {
+  const result = useFixture('cpp-repeated-indirection', {
+    'main.cpp': `struct Dog { void run(); };
+struct Cat { void run(); };
+namespace api {
+template<class T = Dog> T join(const T&, const T&);
+template<class T = Dog> T mix(T, const T&);
+template<class T = Dog> T lvalue(T&, T&);
+template<class T = Dog> T ptr(T*, T*);
+template<class T = Dog> T nested(const T**, const T**);
+template<class T = Dog> T readonly(const T*, const T*);
+template<class T = Dog> T varied(const T&, T*);
+}
+void ref() { Cat cat; api::join(cat, cat).run(); }
+void temp() { api::join(Cat{}, Cat{}).run(); }
+void mixed() { Cat cat; auto x = api::mix(cat, cat); x.run(); }
+void lvalue() { Cat cat; api::lvalue(cat, cat).run(); }
+void pointer() { Cat* p = nullptr; api::ptr(p, p).run(); }
+void pointer2() { const Cat** p = nullptr; api::nested(p, p).run(); }
+void read() { const Cat* p = nullptr; api::readonly(p, p).run(); }
+void both() { Cat cat; Cat* p = nullptr; api::varied(cat, p).run(); }`,
+  });
+  const invalid = useFixture('cpp-conflicting-indirection', {
+    'main.cpp': `struct Dog { void run(); };
+struct Cat { void run(); };
+namespace api {
+template<class T = Dog> T join(const T&, const T&);
+template<class T = Dog> T ptr(T*, T*);
+template<class T = Dog> T modify(T&, T&);
+}
+void conflict() { api::join(Cat{}, Dog{}).run(); }
+void unknown() { Cat cat; api::join(cat, unindexed()).run(); }
+void temporary() { api::modify(Cat{}, Cat{}).run(); }
+void pointers(Cat* a, Dog* b) { api::ptr(a, b).run(); }`,
+  });
+
+  it('compares the deduced argument after unwrapping each occurrence', () => {
+    const cat = 'Method:main.cpp:Cat.run#0';
+    expect(callTargets(result())).toEqual([
+      ['both', 'Function:main.cpp:varied#2'],
+      ['both', cat],
+      ['lvalue', 'Function:main.cpp:lvalue#2'],
+      ['lvalue', cat],
+      ['mixed', 'Function:main.cpp:mix#2'],
+      ['mixed', cat],
+      ['pointer', 'Function:main.cpp:ptr#2'],
+      ['pointer', cat],
+      ['pointer2', 'Function:main.cpp:nested#2'],
+      ['pointer2', cat],
+      ['read', 'Function:main.cpp:readonly#2'],
+      ['read', cat],
+      ['ref', 'Function:main.cpp:join#2'],
+      ['ref', cat],
+      ['temp', 'Function:main.cpp:join#2'],
+      ['temp', cat],
+    ]);
+  });
+
+  it('suppresses defaults for conflicting, unknown or unbindable arguments', () => {
+    expect(callTargets(invalid()).filter(([, target]) => target.startsWith('Method:'))).toEqual([]);
+  });
+});
+
+describe('C++ integer literal suffixes in factory parameters', () => {
+  const result = useFixture('cpp-factory-integer-suffix', {
+    'main.cpp': `struct Product { void run(); };
+template<auto> struct Box {};
+template<class T> struct Wrap {};
+struct Actual { void run(); };
+template<class, class> struct Pair {};
+namespace api {
+template<class u = Product> u make(Box<5u>);
+template<class ull = Product> ull upper(Box<17ULL>);
+template<class u = Product> u nested(Wrap<Box<5u>>);
+template<class u = Product> u many(Box<1'024u>);
+template<class u = Product> u hex(Box<0x2Au>);
+template<class u = Product> u both(Pair<Box<5u>, u>);
+}
+void lower() { api::make(Box<5u>{}).run(); }
+void upper() { Box<17ULL> v; auto x = api::upper(v); x.run(); }
+void nested() { api::nested(Wrap<Box<5u>>{}).run(); }
+void sep() { api::many(Box<1'024u>{}).run(); }
+void hex() { api::hex(Box<0x2Au>{}).run(); }
+void actual() { api::both(Pair<Box<5u>, Actual>{}).run(); }`,
+  });
+
+  it('distinguishes a literal suffix from a parameter in the same type', () => {
+    const product = 'Method:main.cpp:Product.run#0';
+    expect(callTargets(result())).toEqual([
+      ['actual', 'Function:main.cpp:both#1'],
+      ['actual', 'Method:main.cpp:Actual.run#0'],
+      ['hex', 'Function:main.cpp:hex#1'],
+      ['hex', product],
+      ['lower', 'Function:main.cpp:make#1'],
+      ['lower', product],
+      ['nested', 'Function:main.cpp:nested#1'],
+      ['nested', product],
+      ['sep', 'Function:main.cpp:many#1'],
+      ['sep', product],
+      ['upper', 'Function:main.cpp:upper#1'],
+      ['upper', product],
     ]);
   });
 });

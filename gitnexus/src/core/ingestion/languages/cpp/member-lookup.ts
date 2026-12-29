@@ -49,7 +49,7 @@ import {
 } from './integer-literal.js';
 import { extractCppVisibility } from './member-visibility.js';
 import { cppUnresolvedQualifiedBase } from './two-phase-lookup.js';
-import { cppConstraintCompatibility } from './constraint-filter.js';
+import { cppConstraintCompatibility, cppDeducedTemplateArgument } from './constraint-filter.js';
 import { preferCppConstraint } from './constraint-order.js';
 import {
   clearCppImplicitObjects,
@@ -619,6 +619,8 @@ function receiverTemplateArguments(
 
 export interface QualifiedBaseTemplate extends EnclosingTemplates {
   readonly target: SymbolDefinition;
+  /** Check an inherited method against the receiver's bound base arguments. */
+  readonly method?: SymbolDefinition;
   /** Absent for ordinary lookup through more than one base path. */
   readonly qualifier?: string;
   /** A using-declaration binds arguments in the introducing class. */
@@ -656,11 +658,42 @@ function introducedArguments(
   return parent?.unique ? parent.args : undefined;
 }
 
+// A method can use only part of the class's argument list. Compare each
+// deduction in the same lookup scope and interning table as the base path.
+function matchesBaseArguments(
+  target: SymbolDefinition,
+  method: SymbolDefinition,
+  site: ReferenceSite,
+  actual: ArgumentList | undefined,
+  argumentsOf: TemplatePath['argumentsOf'],
+) {
+  if (!actual) return false;
+  const parameters = cppTemplateFacts(target)?.parameterSlots ?? target.typeParameters ?? [];
+  let checked = false;
+  for (const [i, { name }] of parameters.entries()) {
+    if (!name) continue;
+    const type = cppDeducedTemplateArgument(name, method, site);
+    if (type === undefined) continue;
+    if (!type || !sameTemplateArguments([actual[i]], argumentsOf(undefined, '<' + type + '>')))
+      return false;
+    checked = true;
+  }
+  return checked;
+}
+
 /** Keep the access result for the matched specialization. The primary
  * class alone cannot distinguish Base<int> from Base<float>. */
 export function cppMatchesClassTemplate(
   receiver: SymbolDefinition,
-  { target, qualifier, declaring, candidates, applied, enclosingArguments }: QualifiedBaseTemplate,
+  {
+    target,
+    qualifier,
+    declaring,
+    candidates,
+    applied,
+    enclosingArguments,
+    method,
+  }: QualifiedBaseTemplate,
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
   resolve: ResolveArgument,
@@ -690,11 +723,13 @@ export function cppMatchesClassTemplate(
     applied?.argumentsOf ?? templateArgumentKeys(scopes, resolve, cppTemplateFacts, shapes);
   const initial = receiverTemplateArguments(receiver, site, scopes, resolve, argumentsOf, shapes);
   if (qualifier === undefined) {
-    return inspectBasePaths(receiver.nodeId, target.nodeId, access, undefined, {
+    const path = inspectBasePaths(receiver.nodeId, target.nodeId, access, undefined, {
       initial,
       scopes,
       argumentsOf,
     });
+    if (method && !matchesBaseArguments(target, method, site, path?.args, argumentsOf)) return;
+    return path;
   }
   const wanted = declaring
     ? introducedArguments(receiver, declaring, target, written, { initial, scopes, argumentsOf })
@@ -1362,7 +1397,7 @@ function validInheritedMethod(method: SymbolDefinition, path: BaseAccess | undef
 
 // Resolving the base proves its identity, but the primary's method signatures
 // still contain T. Ranking T as an unrelated class can make f(double) beat
-// f(T) on Base<int>. Leave such calls open until substitution is available.
+// f(T) on Base<int>. Only a single viable signature can skip ranking.
 function dependsOnAliasedBase(
   owner: string,
   method: SymbolDefinition,
@@ -1392,17 +1427,27 @@ function dependsOnAliasedBase(
 }
 
 function needsBaseSubstitution(
-  owner: string,
+  owner: SymbolDefinition,
   methods: readonly SymbolDefinition[],
   callsite: ReferenceSite,
   scopes: ScopeResolutionIndexes,
+  select: UniqueUsingBase,
 ) {
   if (!cppBaseAliases.size || callsite.arity === 0) return false;
-  return methods.some(
-    (method) =>
-      dependsOnAliasedBase(owner, method, scopes) &&
-      cppArityCompatibility(method, callsite) !== 'incompatible',
+  const method = methods.find(
+    (candidate) =>
+      dependsOnAliasedBase(owner.nodeId, candidate, scopes) &&
+      cppArityCompatibility(candidate, callsite) !== 'incompatible',
   );
+  if (!method?.ownerId) return false;
+  if (
+    methods.some(
+      (other) => other !== method && cppArityCompatibility(other, callsite) !== 'incompatible',
+    )
+  )
+    return true;
+  const target = scopes.defs.get(method.ownerId);
+  return !target || !select(owner, { target, method }, callsite, scopes)?.unique;
 }
 
 export function resolveCppReceiverMember(
@@ -1435,7 +1480,7 @@ export function resolveCppReceiverMember(
   // must not bypass the dependent-base lookup policy (#1634).
   if (ambiguousDependentReceiver(ownerDef, lookup.foundIn, callsite, scopes))
     return { kind: 'ambiguous', candidateIds: lookup.definitions.map((def) => def.nodeId) };
-  if (needsBaseSubstitution(ownerDef.nodeId, lookup.definitions, callsite, scopes))
+  if (needsBaseSubstitution(ownerDef, lookup.definitions, callsite, scopes, uniqueUsingBase))
     return { kind: 'unknown', candidateIds: lookup.definitions.map((def) => def.nodeId) };
   const result = chooseOverload(lookup.definitions, callsite, receiver);
   if (result?.kind !== 'resolved') return result;

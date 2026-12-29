@@ -390,6 +390,18 @@ function resolveTemplateParamConstraintArg(
   return unwrapConstraintArg(unwrap, ctx, argIdx);
 }
 
+// Only a const, non-volatile lvalue reference can bind a temporary. Its
+// const may come from the pattern (const T&) or the argument (T = const U).
+function rejectsTemporary(param?: ParameterTypeClass, arg?: ParameterTypeClass) {
+  if (!param || arg?.valueCategory !== 'rvalue') return false;
+  if ((param.referenceKind ?? param.indirection) !== 'lvalue-ref') return false;
+  const cv = param.pointerDepth ? (param.pointerCv ?? 'none') : param.cv;
+  const actual = referenceQualifier(arg);
+  return (
+    cv.includes('volatile') || actual.includes('volatile') || (cv !== 'const' && actual !== 'const')
+  );
+}
+
 /** An omitted argument permits the template default (undefined). If an
  * argument was supplied but its type is unknown, suppress the default (null). */
 export function cppDeducedTemplateArgument(
@@ -401,7 +413,10 @@ export function cppDeducedTemplateArgument(
   if (!arity) return;
   const payload = def.templateConstraints as CppConstraintPayload | undefined;
   if (payload && Object.hasOwn(payload.paramArgIndex, name)) {
-    if (payload.paramArgIndex[name] >= arity) return;
+    const index = payload.paramArgIndex[name];
+    if (index >= arity) return;
+    if (rejectsTemporary(def.parameterTypeClasses?.[index], site.argumentTypeClasses?.[index]))
+      return null;
     return resolveTemplateParamConstraintArg(name, payload, site, def).templateArgument ?? null;
   }
 
@@ -421,15 +436,52 @@ function repeatedArgument(
     if (i >= arity) break;
     let type: string | undefined;
     if (param.base === name) {
-      const arg = shapeForTemplateParam(site, name, i, def);
-      type = arg && templateParamIdentity(arg, arg.pointerDepth, 'none');
+      type = directArgument(param, def, site, i);
     } else if (param.templateArguments?.some((part) => mentionsBaseParameter(part, name))) {
       type = nestedArgument(name, def, param, site.argumentTypeClasses?.[i]);
     } else continue;
-    if (!type || (found && type !== found)) return null;
+    if (
+      !type ||
+      (found && type !== found) ||
+      rejectsTemporary(param, site.argumentTypeClasses?.[i])
+    )
+      return null;
     found = type;
   }
   return found;
+}
+
+// The deduction index has no single unwrap for a parameter used more than
+// once. In f(const T&, T*) the two occurrences need different adjustments.
+function directArgument(
+  param: ParameterTypeClass,
+  def: SymbolDefinition,
+  site: ConstraintContext,
+  index: number,
+): string | undefined {
+  if (param.indirection === 'value') {
+    const arg = shapeForTemplateParam(site, param.base, index, def);
+    return arg && templateParamIdentity(arg, arg.pointerDepth, 'none');
+  }
+  const cv = param.pointerDepth ? pointeeCv(param, 0) : param.cv;
+  if (cv === 'unknown' || param.indirection === 'unknown' || param.pointeeKind) return;
+  const qualifiers: ('const' | 'volatile')[] = [];
+  if (cv.includes('const')) qualifiers.push('const');
+  if (cv.includes('volatile')) qualifiers.push('volatile');
+  if (param.indirection === 'pointer') {
+    return unwrapConstraintArg(
+      { kind: 'pointer', depth: param.pointerDepth, qualifiers },
+      site,
+      index,
+    ).templateArgument;
+  }
+  // A forwarding reference can bind an lvalue as U&.
+  if (
+    param.indirection === 'rvalue-ref' &&
+    site.argumentTypeClasses?.[index]?.valueCategory !== 'rvalue'
+  )
+    return;
+  return unwrapConstraintArg({ kind: 'lvalue-ref', qualifiers }, site, index).templateArgument;
 }
 
 function nestedArgument(
@@ -443,7 +495,9 @@ function nestedArgument(
   const actual = templateParamIdentity(arg, arg.pointerDepth, 'none');
   if (!pattern || !actual || Math.max(pattern.length, actual.length) > MAX_CPP_TEMPLATE_ARG_LENGTH)
     return;
-  const names = new Set(def.typeParameters?.map((p) => p.name));
+  // A non-template member can depend on its class's template parameters.
+  const payload = def.templateConstraints as CppConstraintPayload | undefined;
+  const names = new Set(def.typeParameters?.map((p) => p.name) ?? payload?.templateParams);
   const bindings = new Map<string, CppTypeTerm>();
   if (!unifyCppTypePattern(pattern, actual, names, bindings)) return;
   const bound = bindings.get(name);

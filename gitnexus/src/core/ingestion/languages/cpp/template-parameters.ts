@@ -9,7 +9,8 @@ export function mentionsBaseParameter(argument: string, name: string) {
   const text = withoutTypeComments(argument);
   const code = Array.from(syntaxOffsets(text), (offset) => text[offset]).join('');
   let qualified = false;
-  for (const token of code.matchAll(/::|[A-Za-z_]\w*|\S/g)) {
+  // Keep the suffix in the same token as the digits in e.g. Box<5u>.
+  for (const token of code.matchAll(/::|\w+|\S/g)) {
     if (!qualified && token[0] === name) return true;
     qualified = token[0] === '::';
   }
