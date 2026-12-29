@@ -1216,6 +1216,98 @@ void conflict() { api::join(Dog{}, Cat{}).run(); }`,
   });
 });
 
+describe('C++ nested factory deduction', () => {
+  const result = useFixture('cpp-nested-factory-deduction', {
+    'main.cpp': `struct Dog { void run(); };
+struct Cat { void run(); };
+template<class T> struct Wrap {};
+template<class T, class U> struct Pair {};
+namespace api {
+struct Cat { void run(); };
+template<class T = Dog> T make(Wrap<Wrap<T>> = {});
+template<class T = Dog, class U = T> U copy(const Wrap<Wrap<T>>&);
+template<class T = Dog> T same(Pair<Wrap<T>, Wrap<T>>);
+template<class T = Dog> T pointer(Wrap<T*>);
+}
+namespace client {
+struct Cat { void run(); };
+void chain() { api::make(Wrap<Wrap<Cat>>{}).run(); }
+void stored() { Wrap<Wrap<Cat>> w; auto x = api::make(w); x.run(); }
+void dependent() { Wrap<Wrap<Cat>> w; api::copy(w).run(); }
+void global() { api::make(Wrap<Wrap<::Cat>>{}).run(); }
+void repeated() { api::same(Pair<Wrap<Cat>, Wrap<Cat>>{}).run(); }
+void pointer() { api::pointer(Wrap<Cat*>{}).run(); }
+void omitted() { api::make().run(); }
+}`,
+  });
+
+  it('deduces nested types at the call site and defaults only on omission', () => {
+    const make = 'Function:main.cpp:make#1';
+    const cat = 'Method:main.cpp:client.Cat.run#0';
+    expect(callTargets(result())).toEqual([
+      ['chain', make],
+      ['chain', cat],
+      ['dependent', 'Function:main.cpp:copy#1'],
+      ['dependent', cat],
+      ['global', make],
+      ['global', 'Method:main.cpp:Cat.run#0'],
+      ['omitted', make],
+      ['omitted', 'Method:main.cpp:Dog.run#0'],
+      ['pointer', 'Function:main.cpp:pointer#1'],
+      ['pointer', cat],
+      ['repeated', 'Function:main.cpp:same#1'],
+      ['repeated', cat],
+      ['stored', make],
+      ['stored', cat],
+    ]);
+  });
+});
+
+describe('C++ nested factory deduction with unrelated or unknown types', () => {
+  const result = useFixture('cpp-nested-factory-defaults', {
+    'main.cpp': `struct Dog { void run(); };
+struct Cat { void run(); };
+struct Tag {};
+namespace lib { struct T {}; }
+template<class T> struct Wrap {};
+template<class T, class U> struct Pair {};
+namespace api {
+template<class T = Dog> T make(Wrap<Wrap<T>>);
+template<class T = Dog> T same(Pair<Wrap<T>, Wrap<T>>);
+template<class T = Dog> T other(Pair<Wrap<Tag>, Wrap<lib::T>>);
+}
+void unknown() { api::make(unindexed()).run(); }
+void conflict() { api::same(Pair<Wrap<Dog>, Wrap<Cat>>{}).run(); }
+void unrelated() { api::other(Pair<Wrap<Tag>, Wrap<lib::T>>{}).run(); }`,
+  });
+
+  it('distinguishes a missing binding from an unrelated name', () => {
+    expect(callTargets(result()).filter(([, target]) => target.startsWith('Method:'))).toEqual([
+      ['unrelated', 'Method:main.cpp:Dog.run#0'],
+    ]);
+  });
+});
+
+describe('C++ globally qualified deduced factory arguments', () => {
+  const result = useFixture('cpp-deduced-global-factory', {
+    'main.cpp': `struct Cat { void run(); };
+namespace api {
+template<class T> T make(T);
+}
+namespace client {
+struct Cat { void run(); };
+void call() { auto x = api::make(::Cat{}); x.run(); }
+}`,
+  });
+
+  it('enables global lookup without aliases or explicit template arguments', () => {
+    expect(callTargets(result())).toEqual([
+      ['call', 'Function:main.cpp:make#1'],
+      ['call', 'Method:main.cpp:Cat.run#0'],
+    ]);
+  });
+});
+
 describe('C++ qualified paths to standard factories', () => {
   const result = useFixture('cpp-qualified-std-alias', {
     'main.cpp': `#include <memory>

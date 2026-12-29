@@ -27,8 +27,18 @@ import type {
   ParameterTypeClass,
   SymbolDefinition,
 } from 'gitnexus-shared';
-import { classifyCppParameterType, normalizeCppTemplateArgType } from './arity-metadata.js';
+import {
+  classifyCppParameterType,
+  MAX_CPP_TEMPLATE_ARG_LENGTH,
+  normalizeCppTemplateArgType,
+} from './arity-metadata.js';
 import { CPP_FUNDAMENTAL_POINTEE, stripCppSpecifiers } from './interpret.js';
+import { mentionsBaseParameter } from './template-parameters.js';
+import {
+  canonicalCppTypeTerm,
+  unifyCppTypePattern,
+  type CppTypeTerm,
+} from './template-specialization.js';
 import { classifyType, type TypeClass } from './type-classifier.js';
 import { conceptSizeTest, type ConceptCondition } from './concept-conditions.js';
 import type {
@@ -398,8 +408,8 @@ export function cppDeducedTemplateArgument(
   return repeatedArgument(name, def, site, arity);
 }
 
-// The constraint index omits repeated parameters. For f(T, T) all
-// supplied arguments must agree before we can use their common type.
+// The constraint index omits repeated and nested parameters. Every supplied
+// occurrence must bind to the same type, including those in Wrap<Wrap<T>>.
 function repeatedArgument(
   name: string,
   def: SymbolDefinition,
@@ -409,15 +419,35 @@ function repeatedArgument(
   let found: string | undefined;
   for (const [i, param] of (def.parameterTypeClasses ?? []).entries()) {
     if (i >= arity) break;
-    if (param.templateArguments?.includes(name)) return null;
-    if (param.base !== name) continue;
-    const arg = shapeForTemplateParam(site, name, i, def);
-    if (!arg) return null;
-    const type = templateParamIdentity(arg, arg.pointerDepth, 'none');
+    let type: string | undefined;
+    if (param.base === name) {
+      const arg = shapeForTemplateParam(site, name, i, def);
+      type = arg && templateParamIdentity(arg, arg.pointerDepth, 'none');
+    } else if (param.templateArguments?.some((part) => mentionsBaseParameter(part, name))) {
+      type = nestedArgument(name, def, param, site.argumentTypeClasses?.[i]);
+    } else continue;
     if (!type || (found && type !== found)) return null;
     found = type;
   }
   return found;
+}
+
+function nestedArgument(
+  name: string,
+  def: SymbolDefinition,
+  param: ParameterTypeClass,
+  arg: ParameterTypeClass | undefined,
+): string | undefined {
+  if (!arg?.templateArguments) return;
+  const pattern = templateParamIdentity(param, param.pointerDepth, 'none');
+  const actual = templateParamIdentity(arg, arg.pointerDepth, 'none');
+  if (!pattern || !actual || Math.max(pattern.length, actual.length) > MAX_CPP_TEMPLATE_ARG_LENGTH)
+    return;
+  const names = new Set(def.typeParameters?.map((p) => p.name));
+  const bindings = new Map<string, CppTypeTerm>();
+  if (!unifyCppTypePattern(pattern, actual, names, bindings)) return;
+  const bound = bindings.get(name);
+  return bound && canonicalCppTypeTerm(bound);
 }
 
 /** Keep every surviving pointer level. The aggregate cv field alone cannot

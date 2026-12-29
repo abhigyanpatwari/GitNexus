@@ -750,7 +750,9 @@ function unknownTypeClass(base: string): ParameterTypeClass {
   };
 }
 
-function templateArgumentsFor(rawType: string): Pick<ParameterTypeClass, 'templateArguments'> {
+export function templateArgumentsFor(
+  rawType: string,
+): Pick<ParameterTypeClass, 'templateArguments'> {
   const args = parseTopLevelTemplateArguments(rawType);
   return args === undefined ? {} : { templateArguments: args };
 }
@@ -783,11 +785,13 @@ function parseTopLevelTemplateArguments(rawType: string): string[] | undefined {
   return undefined;
 }
 
+// Pointer and array layers recurse too, even without a nested template.
+export const MAX_CPP_TEMPLATE_ARG_LENGTH = 512;
+
 /** Template deduction must retain which pointer level owns each qualifier. */
 export function normalizeCppTemplateArgType(raw: string): string {
   const trimmed = raw.trim();
-  // Pointer and array layers recurse too, even without a nested template.
-  if (trimmed.length > 512) return trimmed;
+  if (trimmed.length > MAX_CPP_TEMPLATE_ARG_LENGTH) return trimmed;
   const term = parseCppTypeTerm(trimmed);
   return term ? canonicalCppTypeTerm(term) : trimmed;
 }

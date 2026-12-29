@@ -33,6 +33,7 @@ import {
   extractCppOperatorCastTargetType,
   findCppOperatorCast,
   normalizeCppParamType,
+  templateArgumentsFor,
 } from './arity-metadata.js';
 import { markCppAnonymousNamespaceRange, markFileLocal } from './file-local-linkage.js';
 import {
@@ -2075,7 +2076,10 @@ function inferCppExpressionTypeClass(node: SyntaxNode): ParameterTypeClass {
   if (tempType !== '') {
     const shape = valueTypeClass(tempType, temporaryValueCategory(node));
     if (isValueInitializedInteger(node)) shape.maybeNullPointerConstant = true;
-    return shape;
+    // Keep the same template arguments for Wrap<Cat>{} as for a named Wrap<Cat>.
+    const field = node.type === 'compound_literal_expression' ? 'type' : 'function';
+    const written = node.childForFieldName(field)?.text;
+    return written?.includes('<') ? { ...shape, ...templateArgumentsFor(written) } : shape;
   }
   return unknownTypeClass('unknown');
 }

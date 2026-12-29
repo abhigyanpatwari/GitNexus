@@ -1,5 +1,20 @@
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { syntaxOffsets, withoutTypeComments } from '../../utils/type-parameters.js';
 import type { CppParameterKind } from './integer-literal.js';
+
+// Parameter types retain only the outer name of Box<T>. Inspect the argument
+// tokens separately so that neither Token nor a qualified q::T stands for T.
+export function mentionsBaseParameter(argument: string, name: string) {
+  if (!argument.includes(name)) return false;
+  const text = withoutTypeComments(argument);
+  const code = Array.from(syntaxOffsets(text), (offset) => text[offset]).join('');
+  let qualified = false;
+  for (const token of code.matchAll(/::|[A-Za-z_]\w*|\S/g)) {
+    if (!qualified && token[0] === name) return true;
+    qualified = token[0] === '::';
+  }
+  return false;
+}
 
 // A non-type parameter may itself have a parameter list or an array bound.
 // Follow just the declarator so a name inside either cannot become a binding.

@@ -456,17 +456,31 @@ function namespaceEntries<T>(
   return all.length ? { all } : undefined;
 }
 
+function needsCallClassLookup(site: ReferenceSite): boolean {
+  const name = site.rawQualifiedName;
+  if (
+    name &&
+    (site.callForm === 'member' ||
+      name.indexOf('::') !== name.lastIndexOf('::') ||
+      STANDARD_FACTORY.test(name))
+  )
+    return true;
+  // For make(Wrap<::Cat>{}) the global qualifier is in the supplied
+  // argument, outside both the function name and the declared return type.
+  return (
+    site.callForm === 'free' &&
+    !!site.argumentTypeClasses?.some(
+      ({ base, templateArguments }) =>
+        base.startsWith('::') || templateArguments?.some((arg) => /(?:^|[<,\s])::/.test(arg)),
+    )
+  );
+}
+
 // Detached members, specializations and global factory results need class
 // lookup even when the translation unit contains no aliases.
 function needsClassLookup(file: ParsedFile): boolean {
   return (
-    file.referenceSites.some(
-      ({ rawQualifiedName: name, callForm }) =>
-        name &&
-        (callForm === 'member' ||
-          name.indexOf('::') !== name.lastIndexOf('::') ||
-          STANDARD_FACTORY.test(name)),
-    ) ||
+    file.referenceSites.some(needsCallClassLookup) ||
     file.localDefs.some(
       (def) =>
         !!def.templateArguments ||
