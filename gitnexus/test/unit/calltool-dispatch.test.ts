@@ -3359,21 +3359,45 @@ describe('LocalBackend impact mode (KTD1/KTD5/KTD12)', () => {
     },
   );
 
-  it('omitted direction walks upstream and reports it, like the CLI default', async () => {
-    resolveSingleTarget();
-    const bfsSpy = vi.spyOn(
-      backend as unknown as { _runImpactBFS: LocalBackend['_runImpactBFS'] },
-      '_runImpactBFS',
-    );
+  it('walks upstream by default and honors an explicit downstream direction (#4769)', async () => {
+    // caller → main → helper. Returning different neighbors catches a reversed
+    // walk even if the result reports the expected direction.
+    const main = { id: 'func:main', name: 'main', type: 'Function', filePath: 'src/index.ts' };
+    const edge = { sourceId: main.id, type: 'Function', relType: 'CALLS', confidence: 1 };
+    vi.mocked(executeParameterized).mockImplementation(async (_repo, cypher, params) => {
+      if (params.symName === main.name) return [main];
+      if (!params.frontierIds?.includes(main.id)) return [];
+      if (cypher.includes('(caller)-[r:CodeRelation]->(n)')) {
+        return [{ ...edge, id: 'func:caller', name: 'caller', filePath: 'src/caller.ts' }];
+      }
+      if (cypher.includes('(n)-[r:CodeRelation]->(callee)')) {
+        return [{ ...edge, id: 'func:helper', name: 'helper', filePath: 'src/helper.ts' }];
+      }
+      return [];
+    });
+    vi.mocked(executeQuery).mockResolvedValue([]);
+
     const omitted = await backend.callTool('impact', { target: 'main' });
-    expect(bfsSpy).toHaveBeenCalledTimes(1);
-    // The walk branches on direction === 'upstream'; an absent value ran the
-    // downstream walk and returned its count with no direction in the result.
-    expect(bfsSpy.mock.calls[0][3]).toBe('upstream');
     expect(omitted.error).toBeUndefined();
-    expect(omitted.direction).toBe('upstream');
+    expect(omitted).toMatchObject({
+      direction: 'upstream',
+      impactedCount: 1,
+      byDepth: { 1: [{ name: 'caller' }] },
+    });
+
     const upstream = await backend.callTool('impact', { target: 'main', direction: 'upstream' });
     expect(omitted).toEqual(upstream);
+
+    const downstream = await backend.callTool('impact', {
+      target: 'main',
+      direction: 'downstream',
+    });
+    expect(downstream.error).toBeUndefined();
+    expect(downstream).toMatchObject({
+      direction: 'downstream',
+      impactedCount: 1,
+      byDepth: { 1: [{ name: 'helper' }] },
+    });
   });
 
   it.each([['callgraph'], [undefined]])(
