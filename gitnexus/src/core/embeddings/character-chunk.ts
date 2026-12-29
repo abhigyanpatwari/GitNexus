@@ -62,13 +62,20 @@ export function* iterateCharacterChunks(
     return;
   }
   let offset = 0;
+  let previousEnd = 0;
   let chunkIndex = 0;
   let relativeStart = 0;
   let relativeEnd = 0;
   let nextStartNewline = content.indexOf('\n');
   let nextEndNewline = nextStartNewline;
-  while (offset < content.length) {
+  while (previousEnd < content.length) {
     const end = snapExclusiveEnd(content, offset, Math.min(offset + chunkSize, content.length));
+    // If the next pair cannot fit alongside the overlap, retry without the overlap.
+    if (end <= previousEnd) {
+      offset = previousEnd;
+      continue;
+    }
+    previousEnd = end;
     while (nextStartNewline >= 0 && nextStartNewline < offset) {
       relativeStart++;
       nextStartNewline = content.indexOf('\n', nextStartNewline + 1);
@@ -85,10 +92,8 @@ export function* iterateCharacterChunks(
       startLine: startLine + relativeStart,
       endLine: startLine + relativeEnd,
     };
-    const start = offset;
-    offset = snapInclusiveStart(content, end - overlap);
-    if (offset >= content.length || end >= content.length) break;
-    if (offset <= start) offset = end;
+    const next = snapInclusiveStart(content, end - overlap);
+    offset = next > offset ? next : end;
   }
 }
 
