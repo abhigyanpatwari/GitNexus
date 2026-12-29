@@ -2746,7 +2746,7 @@ describe('C++ two-phase template lookup — dependent-base inline-namespace vari
   });
 });
 
-describe('C++ two-phase template lookup — dependent-base deep nesting suppression', () => {
+describe('C++ two-phase template lookup — deeply qualified dependent base', () => {
   let result: PipelineResult;
 
   beforeAll(async () => {
@@ -2756,10 +2756,10 @@ describe('C++ two-phase template lookup — dependent-base deep nesting suppress
     );
   }, 60000);
 
-  it('Derived<T>::g() -> this->f() emits zero CALLS when Inner is two levels deep (ns.a.b) — one-level cap enforced', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const leaks = calls.filter((c) => c.source === 'g' && c.target === 'f');
-    expect(leaks.length).toBe(0);
+  it('selects ns::a::b::Inner for this->f() through the relative a::b qualifier', () => {
+    const calls = getRelationships(result, 'CALLS').filter((c) => c.source === 'g');
+    expect(calls).toHaveLength(1);
+    expect(calls[0].rel.targetId).toMatch(/^Method:lib\.h:ns\.a\.b\.Inner\.f#0/);
   });
 
   // The base is `ns::a::b::Inner`, and this fixture deliberately also declares a
@@ -2775,7 +2775,7 @@ describe('C++ two-phase template lookup — dependent-base deep nesting suppress
   });
 });
 
-describe('C++ two-phase template lookup — dependent-base sibling-namespace suppression', () => {
+describe('C++ two-phase template lookup — qualified dependent base in sibling namespaces', () => {
   let result: PipelineResult;
 
   beforeAll(async () => {
@@ -2785,10 +2785,10 @@ describe('C++ two-phase template lookup — dependent-base sibling-namespace sup
     );
   }, 60000);
 
-  it('Derived<T>::g() -> this->f_a() emits zero CALLS when detail::Inner and public_api::Inner are sibling namespaces (ambiguity suppressed)', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const suppressed = calls.filter((c) => c.source === 'g' && c.target === 'f_a');
-    expect(suppressed.length).toBe(0);
+  it('selects mylib::detail::Inner over mylib::public_api::Inner for this->f_a()', () => {
+    const calls = getRelationships(result, 'CALLS').filter((c) => c.source === 'g');
+    expect(calls).toHaveLength(1);
+    expect(calls[0].rel.targetId).toMatch(/^Method:lib\.h:mylib\.detail\.Inner\.f_a#0/);
   });
 });
 
