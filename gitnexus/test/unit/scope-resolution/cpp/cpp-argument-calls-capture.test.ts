@@ -30,6 +30,22 @@ describe('C++ facts about arguments that are calls', () => {
     });
   });
 
+  it('gives an argument the same position with and without comments', () => {
+    expect(facts('void run() { g(1, make(), h()); }')?.calls).toEqual({
+      'g(1, make(), h())': [null, 'make()', 'h()'],
+    });
+    const commented = 'g(/* a */ 1, /* b */ make() /* c */, h(/* d */) /* e */)';
+    expect(facts(`void run() { ${commented}; }`)?.calls).toEqual({
+      [commented]: [null, 'make()', 'h(/* d */)'],
+    });
+  });
+
+  it('keeps the position of an argument that cannot be parsed', () => {
+    expect(facts('void run() { g([fn name], make()); }')?.calls).toEqual({
+      'g([fn name], make())': [null, 'make()'],
+    });
+  });
+
   it('records nothing for a call without such an argument', () => {
     expect(facts('void run(int x) { g(x, 1); h(); }')).toBeUndefined();
   });

@@ -1,9 +1,9 @@
 [
   {
     "project": "cpp-argument-calls",
-    "families": ["bind", "print", "draw", "show", "add"],
-    "sites": 18,
-    "edges": 18
+    "families": ["bind", "print", "draw", "show", "add", "pair"],
+    "sites": 23,
+    "edges": 23
   },
   {
     "project": "cpp-namespace-alias-calls",

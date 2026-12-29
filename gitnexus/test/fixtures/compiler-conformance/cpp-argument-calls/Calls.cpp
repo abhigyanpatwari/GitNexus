@@ -26,3 +26,14 @@ void draw(solid::Point, int = 0, int = 0) {}
 void global_point() { draw(origin()); }
 void flat_point() { draw(flat::origin()); }
 void solid_point() { draw(solid::origin()); }
+
+void pair(int, Money) {}
+void pair(Money, int) {}
+void ordered() { pair(parse("1"), parse(1)); }
+void ordered_with_comments() { pair(/* left */ parse("1"), /* right */ parse(1) /* cents */); }
+void header_with_comment() { print(/* amount */ parse(/* cents */ 1)); }
+void item_with_comment() {
+  bind( // a new one
+      make());
+}
+void variable_with_comment(Money money) { print(money /* amount */); }

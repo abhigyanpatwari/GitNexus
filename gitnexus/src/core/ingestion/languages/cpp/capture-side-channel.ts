@@ -11,7 +11,8 @@
  *   - `capturedByFile`                         (member-lookup.ts)
  *   - `factsByFile` via `cppImplicitObjectFacts` (implicit-object.ts)
  *   - `declarationsByFile`                     (using-bindings.ts)
- *   - `factsByFile` via `cppArgumentCalls`      (argument-calls.ts)
+ *   - `factsByFile` via `cppArgumentCalls`      (argument-calls.ts), which
+ *     `resolveCppArgumentCalls` reads from the snapshot and never restores
  *
  * On the worker path those maps are filled in the WORKER process and lost
  * across the worker→main MessageChannel (and the disk-backed parsedfile-store),

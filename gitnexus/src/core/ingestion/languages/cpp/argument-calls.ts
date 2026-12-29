@@ -21,8 +21,12 @@ import {
 } from '../../scope-resolution/scope/walkers.js';
 import type { WorkspaceResolutionIndex } from '../../scope-resolution/workspace-index-types.js';
 import { nodeToCapture, sourceRangeKey, type SyntaxNode } from '../../utils/ast-helpers.js';
-import { addCppAdlResultType, clearCppAdlResultTypes, pickCppAdlCandidates } from './adl.js';
-import { classifyCppParameterType, normalizeCppTypeText } from './arity-metadata.js';
+import { addCppAdlResultClasses, clearCppAdlResultClasses, pickCppAdlCandidates } from './adl.js';
+import {
+  classifyCppParameterType,
+  cppCallArguments,
+  normalizeCppTypeText,
+} from './arity-metadata.js';
 import {
   collapseCppRedeclarations,
   findCallableBindingsAndAdlBlocker,
@@ -73,16 +77,13 @@ function factsOf(file: string): CppArgumentCalls {
 }
 
 const nodeKey = (node: SyntaxNode) => sourceRangeKey(nodeToCapture('', node).range);
-const PUNCTUATION = new Set(['(', ',', ')']);
 
 export function recordCppArgumentCalls(
   call: SyntaxNode,
   file: string,
   movedArgument: (arg: SyntaxNode) => CppArgumentType | undefined,
 ): void {
-  const args = call
-    .childForFieldName('arguments')
-    ?.children.filter((child) => !PUNCTUATION.has(child.type));
+  const args = cppCallArguments(call);
   if (!args?.some((arg) => arg.type === 'call_expression')) return;
   const { calls, moves } = factsOf(file);
   calls[nodeKey(call)] = args.map((arg) => (arg.type === 'call_expression' ? nodeKey(arg) : null));
@@ -217,6 +218,10 @@ function classNamed(scope: ScopeId, name: string, context: Context) {
 const isStandardClass = (name: string) =>
   name.startsWith('std::') && !/(?:_t|_type|::streamsize|::streamoff)$/.test(name);
 
+/** `std::byte` and the other enums, which drop a cv like any scalar. */
+const STANDARD_ENUM =
+  /::(?:byte|\w*errc|memory_order|launch|\w+_status|openmode|fmtflags|iostate|seekdir|perms|\w+_options|chars_format|float_\w+_style)$/;
+
 const isFixedType = (name: string) =>
   name === 'void' || isArithmeticType(name) || isStandardClass(name);
 
@@ -233,6 +238,8 @@ const bareArguments = (args: string) =>
     .replaceAll(/\s+/g, ' ')
     .replaceAll(/ ?([<>,*&]) ?/g, '$1');
 
+const TYPE_NAME = /[A-Za-z_][\w:]*/g;
+
 /** Template arguments with each class replaced by its declaration, or undefined
  * when one of them is not known. */
 function resolvedArguments(
@@ -240,7 +247,7 @@ function resolvedArguments(
   context: Context,
 ): string | undefined {
   let known = true;
-  const resolved = bareArguments(args).replaceAll(/[A-Za-z_][\w:]*/g, (word) => {
+  const resolved = bareArguments(args).replaceAll(TYPE_NAME, (word) => {
     if (word === 'const' || isFixedType(word)) return word;
     const target = classNamed(scope, word, context);
     known &&= target !== undefined;
@@ -500,21 +507,29 @@ function spellingFor(
   );
 }
 
-function argumentShape({ cv, args, target, declarator }: Result, name: string): ParameterTypeClass {
+function argumentShape(result: Result, name: string): ParameterTypeClass {
+  const { cv, args, target, declarator } = result;
+  // [expr.type] Only a class keeps the cv of a returned value.
+  const isScalar = target
+    ? !isClass(target)
+    : !isStandardClass(result.name) || STANDARD_ENUM.test(result.name);
+  const keepsCv = declarator || !isScalar;
   return {
-    // [expr.type] Only a class keeps the cv of a returned value.
-    ...classifyCppParameterType(
-      (isClass(target) || declarator ? cv : '') + name + args + declarator,
-    ),
+    ...classifyCppParameterType((keepsCv ? cv : '') + name + args + declarator),
     valueCategory: declarator.endsWith('&') && !declarator.endsWith('&&') ? 'lvalue' : 'rvalue',
   };
 }
 
-/** An unqualified call also looks in the namespace of its argument's class. */
-function associate(result: Result | undefined, call: ReferenceSite, file: ParsedFile) {
-  if (!result) return;
-  const name = result.target ? qualifiedName(result.target) : result.name;
-  addCppAdlResultType(file.filePath, call, name + result.args);
+/** An unqualified call also looks in the namespaces of its argument's class and
+ * of the classes given to it as template arguments. */
+function associate(result: Result, call: ReferenceSite, file: ParsedFile, context: Context) {
+  const names = result.args.match(TYPE_NAME) ?? [];
+  const classes = names.map((name) => classNamed(result.scope, name, context));
+  addCppAdlResultClasses(
+    file.filePath,
+    call,
+    [result.target, ...classes].filter((def) => def !== undefined),
+  );
 }
 
 /** The type of an argument in the spelling that `overloads` are compared by. */
@@ -578,7 +593,8 @@ function typeArguments(
   const { argumentTypes, argumentTypeClasses } = site;
   if (!argumentTypes || !argumentTypeClasses) return site;
   const results = inputs.map(({ call }) => call && resultOf(call, file, context));
-  if (!site.explicitReceiver) for (const result of results) associate(result, site, file);
+  if (!site.explicitReceiver)
+    for (const result of results) if (result) associate(result, site, file, context);
   if (!inputs.some(({ moved }, i) => moved || results[i])) return site;
   const overloads = overloadsOf(site, file, context);
   if (overloads.length < 2) return site;
@@ -587,7 +603,8 @@ function typeArguments(
     return results[i] && comparableType(results[i], overloads, i, context);
   });
   // Its other candidates cannot be compared: keep those of ordinary lookup.
-  if (results.some((result, i) => result && !types[i])) clearCppAdlResultTypes(file.filePath, site);
+  if (results.some((result, i) => result && !types[i]))
+    clearCppAdlResultClasses(file.filePath, site);
   const typed = {
     ...site,
     argumentTypes: argumentTypes.map((type, i) => types[i]?.type ?? type),

@@ -29,6 +29,7 @@ import {
   classifyCppDeclaredType,
   computeCppDeclarationArity,
   computeCppCallArity,
+  cppCallArguments,
   extractCppOperatorCastTargetType,
   findCppOperatorCast,
   normalizeCppParamType,
@@ -1922,45 +1923,29 @@ function getTypeIdentifierName(node: SyntaxNode): string {
  * temporaries; other complex expressions return empty string (unknown).
  */
 function inferCppCallArgTypes(node: SyntaxNode): string[] | undefined {
-  const argList = node.childForFieldName('arguments');
-  if (argList === null) return undefined;
-
-  const types: string[] = [];
-  for (let i = 0; i < argList.childCount; i++) {
-    const child = argList.child(i);
-    if (child === null) continue;
-    if (child.type === ',' || child.type === '(' || child.type === ')') continue;
-    types.push(inferCppExpressionType(child));
-  }
-  return types.length > 0 ? types : undefined;
+  const args = cppCallArguments(node);
+  return args?.length ? args.map((arg) => inferCppExpressionType(arg)) : undefined;
 }
 
 function inferCppCallArgTypeClasses(node: SyntaxNode): ParameterTypeClass[] | undefined {
-  const argList = node.childForFieldName('arguments');
-  if (argList === null) return undefined;
+  const args = cppCallArguments(node);
+  if (!args?.length) return undefined;
 
   const callee = node.childForFieldName('function');
   let calledName = callee;
   if (callee?.type === 'qualified_identifier') calledName = callee.childForFieldName('name');
   if (callee?.type === 'field_expression') calledName = callee.childForFieldName('field');
   const implicitUnary =
-    argList.namedChildCount === 1 &&
+    args.length === 1 &&
     (calledName?.type === 'identifier' || calledName?.type === 'field_identifier');
-  const classes: ParameterTypeClass[] = [];
-  for (let i = 0; i < argList.childCount; i++) {
-    const child = argList.child(i);
-    if (child === null) continue;
-    if (child.type === ',' || child.type === '(' || child.type === ')') continue;
-    const shape = inferCppExpressionTypeClass(child);
-    classes.push(
-      implicitUnary &&
-        (child.type === 'identifier' || child.type === 'number_literal') &&
-        shape.valueCategory
-        ? { ...shape, singleArgumentDeduction: true }
-        : shape,
-    );
-  }
-  return classes.length > 0 ? classes : undefined;
+  return args.map((arg) => {
+    const shape = inferCppExpressionTypeClass(arg);
+    return implicitUnary &&
+      (arg.type === 'identifier' || arg.type === 'number_literal') &&
+      shape.valueCategory
+      ? { ...shape, singleArgumentDeduction: true }
+      : shape;
+  });
 }
 
 function inferCppBinaryOperatorArgTypes(
@@ -2884,16 +2869,7 @@ function isParenthesizedFunctionCall(callNode: SyntaxNode): boolean {
  * not the return type.
  */
 function inferCppCallAdlArgs(callNode: SyntaxNode): CppAdlArgInfo[] {
-  const argList = callNode.childForFieldName('arguments');
-  if (argList === null) return [];
-  const out: CppAdlArgInfo[] = [];
-  for (let i = 0; i < argList.childCount; i++) {
-    const child = argList.child(i);
-    if (child === null) continue;
-    if (child.type === ',' || child.type === '(' || child.type === ')') continue;
-    out.push(classifyAdlArg(child));
-  }
-  return out;
+  return cppCallArguments(callNode)?.map((arg) => classifyAdlArg(arg)) ?? [];
 }
 
 const ADL_TEMPLATE_RECURSION_MAX_DEPTH = 8;

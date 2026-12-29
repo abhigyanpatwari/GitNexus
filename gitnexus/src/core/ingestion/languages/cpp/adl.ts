@@ -117,7 +117,7 @@ export interface CppAdlArgInfo {
 const argInfoBySite = new Map<string, readonly CppAdlArgInfo[]>();
 const noAdlSites = new Set<string>();
 /** By the start and the name of a call: `f(x) << y` starts where `f(x)` does. */
-const resultTypesByCall = new Map<string, CppAdlArgInfo[]>();
+const resultClassesByCall = new Map<string, readonly SymbolDefinition[]>();
 const classToNamespaceQualifiedName = new Map<string, string>();
 type HeaderCallbacks = readonly [string, ParameterTypeClass][];
 const headerCallbacks = new Map<string, HeaderCallbacks>();
@@ -540,29 +540,19 @@ type AdlCall = Parameters<typeof pickCppAdlCandidates>[0];
 const callKey = (filePath: string, { name, atRange }: AdlCall) =>
   siteKey(filePath, atRange.startLine, atRange.startCol) + ':' + name;
 
-/** Add the type returned by an argument that is itself a call, known only once
- * its callee is linked. Its template arguments count as they do for a variable. */
-export function addCppAdlResultType(filePath: string, call: AdlCall, type: string): void {
-  const names = extractCppTypeNameTokens(type).filter(
-    ({ namespaceName }) => !isIgnoredCppAdlNamespace(namespaceName),
-  );
-  if (!names.length) return;
+/** Add the classes in the type returned by an argument that is itself a call,
+ * known only once its callee is linked. */
+export function addCppAdlResultClasses(
+  filePath: string,
+  call: AdlCall,
+  classes: readonly SymbolDefinition[],
+): void {
   const key = callKey(filePath, call);
-  const known = resultTypesByCall.get(key) ?? [];
-  resultTypesByCall.set(key, [
-    ...known,
-    {
-      simpleClassName: '',
-      templateSimpleClassName: '',
-      templateNamespace: '',
-      templateArgClassNames: names.map(({ simpleName }) => simpleName),
-      templateArgNamespaces: names.map(({ namespaceName }) => namespaceName),
-    },
-  ]);
+  resultClassesByCall.set(key, [...(resultClassesByCall.get(key) ?? []), ...classes]);
 }
 
-export function clearCppAdlResultTypes(filePath: string, call: AdlCall): void {
-  resultTypesByCall.delete(callKey(filePath, call));
+export function clearCppAdlResultClasses(filePath: string, call: AdlCall): void {
+  resultClassesByCall.delete(callKey(filePath, call));
 }
 
 /** Mark a call site as ADL-suppressed (function child wrapped in
@@ -658,7 +648,7 @@ export function clearCppAdlState(): void {
   headerCallbacks.clear();
   argInfoBySite.clear();
   noAdlSites.clear();
-  resultTypesByCall.clear();
+  resultClassesByCall.clear();
   // Lockstep: the per-file site-key indexes mirror argInfoBySite/noAdlSites and
   // MUST be cleared together — a stale index would resurrect a prior pass's
   // (or prior file's, after a re-key) keys into the next snapshot.
@@ -735,11 +725,9 @@ export function pickCppAdlCandidates(
 ): readonly SymbolDefinition[] | undefined {
   const key = siteKey(callerParsed.filePath, site.atRange.startLine, site.atRange.startCol);
   if (noAdlSites.has(key)) return undefined;
-  const args = [
-    ...(argInfoBySite.get(key) ?? []),
-    ...(resultTypesByCall.get(callKey(callerParsed.filePath, site)) ?? []),
-  ];
-  if (args.length === 0) return undefined;
+  const args = argInfoBySite.get(key) ?? [];
+  const resultClasses = resultClassesByCall.get(callKey(callerParsed.filePath, site)) ?? [];
+  if (args.length + resultClasses.length === 0) return undefined;
 
   // Build the workspace-wide ADL candidate index once; reuse for every site.
   const idx = ensureAdlIndex(scopes, parsedFiles);
@@ -757,6 +745,11 @@ export function pickCppAdlCandidates(
         associatedNamespaces,
       );
     }
+  }
+  for (const def of resultClasses) {
+    // The map read below has no entry for a union or for an enum of a class.
+    if (def.namespacePrefix) associatedNamespaces.add(def.namespacePrefix);
+    addAssociatedNamespaces(def, scopes, associatedNamespaces);
   }
   if (associatedNamespaces.size === 0) return undefined;
 
@@ -830,15 +823,23 @@ function addAssociatedNamespaceForClassName(
   const classLookup = findCppClassDefBySimpleName(idx, simpleClassName);
   if (classLookup === undefined) return;
   const { classDef, ambiguous } = classLookup;
-  const nsQName = classToNamespaceQualifiedName.get(classDef.nodeId);
-  if (nsQName !== undefined) associatedNamespaces.add(nsQName);
   // Preserve V1 collision behavior for the direct class namespace, but avoid
   // amplifying a same-simple-name collision by walking an arbitrary class's
   // full MRO chain.
-  if (ambiguous) return;
-  for (const ancestorDefId of scopes.methodDispatch.mroFor(classDef.nodeId)) {
-    const ancestorNsQName = classToNamespaceQualifiedName.get(ancestorDefId);
-    if (ancestorNsQName !== undefined) associatedNamespaces.add(ancestorNsQName);
+  if (!ambiguous) return addAssociatedNamespaces(classDef, scopes, associatedNamespaces);
+  const nsQName = classToNamespaceQualifiedName.get(classDef.nodeId);
+  if (nsQName !== undefined) associatedNamespaces.add(nsQName);
+}
+
+/** Add the namespace of a class and those of its bases. */
+function addAssociatedNamespaces(
+  classDef: SymbolDefinition,
+  scopes: ScopeResolutionIndexes,
+  associatedNamespaces: Set<string>,
+): void {
+  for (const id of [classDef.nodeId, ...scopes.methodDispatch.mroFor(classDef.nodeId)]) {
+    const nsQName = classToNamespaceQualifiedName.get(id);
+    if (nsQName !== undefined) associatedNamespaces.add(nsQName);
   }
 }
 

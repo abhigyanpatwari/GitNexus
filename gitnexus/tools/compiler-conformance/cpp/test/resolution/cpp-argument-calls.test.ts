@@ -111,15 +111,127 @@ void first() { pair(parse(1), 2); }`,
   });
 });
 
+describe('C++ arguments with comments between them', () => {
+  // Each call is written without comments, then with them.
+  const pairs: [label: string, call: string, commented: string, name: string, target: string][] = [
+    ['result', 'print(make())', 'print(/* amount */ make())', 'print', 'void print(Money);'],
+    ['nested', 'print(only(1))', 'print(only(1 /* one */) /* two */)', 'print', 'void print(int);'],
+    [
+      'order',
+      'pair(count(), make())',
+      'pair(count() /* left */, /* right */ make())',
+      'pair',
+      'void pair(int, Money);',
+    ],
+    ['line', 'pair(make(), 1)', 'pair( // left\n  make(), 1)', 'pair', 'void pair(Money, int);'],
+    ['variable', 'print(money)', 'print(/* amount */ money)', 'print', 'void print(Money);'],
+    ['literal', 'print(1)', 'print(1 /* amount */)', 'print', 'void print(int);'],
+    [
+      'moved',
+      'keep(std::move(money))',
+      'keep(/* it */ std::move(money))',
+      'keep',
+      'void keep(Money&&);',
+    ],
+    ['lvalue', 'keep(money)', 'keep(money /* it */)', 'keep', 'void keep(Money&);'],
+    ['member', 'row.add(make())', 'row.add(/* amount */ make())', 'add', 'void add(Money);'],
+    [
+      'qualified',
+      'app::log(1, money)',
+      'app::log(/* id */ 1, money)',
+      'log',
+      'void log(int, Money);',
+    ],
+    ['associated', 'show(config)', 'show(/* all */ config)', 'show', 'void show(Config);'],
+    [
+      'deduced',
+      'store(count)',
+      'store(/* it */ count)',
+      'store',
+      'template <class T> void store(T&&);',
+    ],
+  ];
+  const callers = pairs.map(
+    ([
+      label,
+      call,
+      commented,
+    ]) => `void ${label}(Money money, Row& row, app::Config config, int count) {
+  ${call};
+}
+void ${label}_commented(Money money, Row& row, app::Config config, int count) {
+  ${commented};
+}`,
+  );
+  const files = {
+    'main.cpp': `#include <utility>
+struct Money {};
+struct Row {
+  void add(int);
+  void add(Money);
+};
+Money make();
+int only(int);
+void print(int);
+void print(Money);
+void print(int, Money);
+void pair(int, Money);
+void pair(Money, int);
+void keep(Money&);
+void keep(Money&&);
+template <class T> void store(T&&);
+template <class T> void store(const T&);
+namespace app {
+struct Config {};
+void show(Config);
+void log(int);
+void log(int, Money);
+}
+void show(int);
+${callers.join('\n')}`,
+  };
+  const result = useFixture('cpp-argument-comments', files);
+
+  it.each(pairs)('selects the same function for %s', (label, _call, _commented, name, target) => {
+    expect(selected(result(), files, label, name)).toEqual([target]);
+    expect(selected(result(), files, `${label}_commented`, name)).toEqual([target]);
+  });
+});
+
 describe('C++ argument calls and classes that share a name', () => {
   const files = {
     'shapes.h': `#pragma once
 namespace flat { struct Point {}; }
 namespace solid { struct Point {}; }`,
     'factories.h': `#pragma once
+#include <vector>
 #include "shapes.h"
-namespace flat { Point origin(); }
-namespace solid { Point origin(); Point center(); }`,
+namespace flat {
+Point origin();
+std::vector<Point> cloud();
+void mark(Point);
+void scan(std::vector<Point>);
+void join(Point, solid::Point);
+}
+namespace solid {
+Point origin();
+Point center();
+void mark(flat::Point);
+void scan(std::vector<flat::Point>);
+}
+namespace drawn {
+struct Dot : flat::Point {};
+Dot dot();
+union Word {};
+Word word();
+struct Pen {
+  enum class Tip { thin };
+  Tip tip();
+};
+void use(Word);
+void use(Pen::Tip, int = 0);
+}
+void use(int);`,
     'main.cpp': `#include "factories.h"
 struct Point {};
 Point origin();
@@ -144,7 +256,13 @@ struct Holder {
 struct Plane {
   flat::Point origin();
   void hides() { draw(origin()); }
-};`,
+};
+void own_namespace() { mark(flat::origin()); }
+void namespace_of_argument() { scan(flat::cloud()); }
+void namespace_of_base() { mark(drawn::dot()); }
+void namespaces_of_each() { join(flat::origin(), solid::origin()); }
+void namespace_of_union() { use(drawn::word()); }
+void namespace_of_nested_enum(drawn::Pen& pen) { use(pen.tip()); }`,
   };
   const result = useFixture('cpp-argument-call-classes', files);
 
@@ -155,6 +273,12 @@ struct Plane {
     ['reopened', 'trace', 'void trace(Point);'],
     ['nested', 'move', 'void move(Point);'],
     ['hides', 'draw', 'void draw(flat::Point, int = 0);'],
+    ['own_namespace', 'mark', 'void mark(Point);'],
+    ['namespace_of_argument', 'scan', 'void scan(std::vector<Point>);'],
+    ['namespace_of_base', 'mark', 'void mark(Point);'],
+    ['namespaces_of_each', 'join', 'void join(Point, solid::Point);'],
+    ['namespace_of_union', 'use', 'void use(Word);'],
+    ['namespace_of_nested_enum', 'use', 'void use(Pen::Tip, int = 0);'],
   ])('%s calls %s with the class its callee returns', (caller, name, declaration) => {
     expect(selected(result(), files, caller, name)).toEqual([declaration]);
   });
@@ -204,6 +328,13 @@ void enumeration() { flag(level()); }
 void template_parameter() { take(zero<S>(1)); }
 void not_declared() { take(unknown()); }
 void unknown_object(Missing& m) { take(m.make()); }
+struct Feed : Missing {
+  using Missing::next;
+  S next(int);
+  T last(int);
+};
+void unknown_overloads(Feed& feed) { take(feed.next('a')); }
+void own_overloads(Feed& feed) { take(feed.last('a')); }
 struct Owner {
   T make();
   void hidden() { auto make = [] { return S(); }; take(make()); }
@@ -232,12 +363,17 @@ void shifted() { check(app::load()) << 1; }`,
     ['template_parameter', 'take'],
     ['not_declared', 'take'],
     ['unknown_object', 'take'],
+    ['unknown_overloads', 'take'],
     ['hidden', 'take'],
     ['address', 'store'],
     ['moved_address', 'store'],
     ['shifted', 'operator<<'],
   ])('%s does not guess an overload of %s', (caller, name) => {
     expect(selected(result(), files, caller, name)).toEqual([]);
+  });
+
+  it('knows the overloads that a class does not take from an unknown base', () => {
+    expect(selected(result(), files, 'own_overloads', 'take')).toEqual(['void take(T);']);
   });
 });
 
@@ -328,7 +464,8 @@ struct Cache {
 
 describe('C++ argument calls and names with another meaning where they are written', () => {
   const files = {
-    'main.cpp': `#include <functional>
+    'main.cpp': `#include <cstddef>
+#include <functional>
 #include <string>
 #include <utility>
 struct Base {};
@@ -381,6 +518,24 @@ const Level level();
 void set(const Level&);
 void set(Level&&);
 void scalar() { set(level()); }
+const std::string title();
+void write(const std::string&);
+void write(std::string&&);
+void standard() { write(title()); }
+const std::byte first();
+void push(const std::byte&);
+void push(std::byte&&);
+void standard_enum() { push(first()); }
+const int* cells();
+void fill(int*);
+void fill(const int*);
+void constant_cells() { fill(cells()); }
+namespace text {
+struct string {};
+string make();
+void parse(string);
+}
+void named_as_standard() { parse(text::make()); }
 namespace app {
 struct Config {};
 Config load();
@@ -408,6 +563,10 @@ void moved_other(app::Config config) { on(std::move(config)); }`,
   it.each([
     ['dot', 'print', 'void print(int);'],
     ['scalar', 'set', 'void set(Level&&);'],
+    ['standard', 'write', 'void write(const std::string&);'],
+    ['standard_enum', 'push', 'void push(std::byte&&);'],
+    ['constant_cells', 'fill', 'void fill(const int*);'],
+    ['named_as_standard', 'parse', 'void parse(string);'],
     ['other_meaning', 'on', 'void on(const app::Config&);'],
     ['moved_other', 'on', 'void on(const app::Config&);'],
   ])('%s calls the overload of %s that takes the result', (caller, name, declaration) => {
