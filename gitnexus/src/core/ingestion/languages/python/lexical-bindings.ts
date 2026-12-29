@@ -801,8 +801,13 @@ export function applyPythonLexicalBindings(
         const site =
           byRange.get(key(inferred.range)) ??
           byStart.get(`${inferred.range.startLine}:${inferred.range.startCol}`);
-        if (site && ownerFor(outsideComprehension(environmentAt(site)), typeName) === module)
-          return false;
+        // Only a walrus leaves its comprehension: a `for` clause's own target
+        // stays inside, so it is not the module variable of that name.
+        if (site) {
+          const env = environmentAt(site);
+          const from = site.type === 'for_in_clause' ? env : outsideComprehension(env);
+          if (ownerFor(from, typeName) === module) return false;
+        }
       }
       const declaration = match['@declaration.variable'];
       const node = declaration && byRange.get(key(declaration.range));

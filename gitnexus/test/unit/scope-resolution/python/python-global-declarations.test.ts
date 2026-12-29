@@ -161,6 +161,25 @@ def local_use():
     ]);
   });
 
+  it('keeps a comprehension target that shares its name with a global-written variable', () => {
+    const source = `class Foo: pass
+class Bar: pass
+items: list[Foo] = []
+current = Foo()
+def refresh():
+    global current
+    current = Bar()
+[current for current in items]
+`;
+    const targets = emitPythonScopeCaptures(source, 'globals.py')
+      .filter((match) => match['@type-binding.alias'] !== undefined)
+      .map(
+        (match) =>
+          `${match['@type-binding.name']?.text}@${match['@type-binding.name']?.range.startLine}`,
+      );
+    expect(targets).toEqual(['current@8']);
+  });
+
   it('withholds a global-written for-loop target, whose anchor is the loop header', () => {
     const source = `class Foo: pass
 items: list[Foo] = []
