@@ -127,8 +127,14 @@ describe('LocalBackend.semanticSearch — missing-stack warning (#2372)', () => 
     );
     const backend = new LocalBackend();
     const cap = _captureLogger();
-    const first = { reason: undefined as string | undefined, semanticFailed: undefined as boolean | undefined };
-    const second = { reason: undefined as string | undefined, semanticFailed: undefined as boolean | undefined };
+    const first = {
+      reason: undefined as string | undefined,
+      semanticFailed: undefined as boolean | undefined,
+    };
+    const second = {
+      reason: undefined as string | undefined,
+      semanticFailed: undefined as boolean | undefined,
+    };
     try {
       expect(await callSemanticSearch(backend, first)).toEqual([]);
       expect(await callSemanticSearch(backend, second)).toEqual([]);
@@ -162,7 +168,10 @@ describe('LocalBackend.semanticSearch — missing-stack warning (#2372)', () => 
     );
     const backend = new LocalBackend();
     const cap = _captureLogger();
-    const degraded = { reason: undefined as string | undefined, semanticFailed: undefined as boolean | undefined };
+    const degraded = {
+      reason: undefined as string | undefined,
+      semanticFailed: undefined as boolean | undefined,
+    };
     try {
       expect(await callSemanticSearch(backend, degraded)).toEqual([]);
       const vectorLogs = cap

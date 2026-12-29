@@ -830,14 +830,6 @@ function logQueryError(context: string, err: unknown): void {
   logger.warn({ context, err: msg }, 'GitNexus query failed (degraded)');
 }
 
-/**
- * A "missing table/label/relation" prepare error is benign for the query tool's
- * best-effort enrichment: a repo analyzed without processes or communities simply
- * has no `Process`/`Community` tables, so the `STEP_IN_PROCESS` / `MEMBER_OF`
- * enrichment queries fail to prepare. That is a normal configuration, NOT a
- * degraded result — it must not raise the `partial` flag (which callers would
- * then learn to ignore). Real failures (timeouts, locks, native faults) do.
- */
 function classifySemanticSearchError(err: unknown): string {
   const name = err instanceof Error ? err.name : '';
   const msg = err instanceof Error ? err.message : '';
@@ -862,12 +854,22 @@ function classifySemanticSearchError(err: unknown): string {
     return 'publication-unverified';
   }
   if (isBenignMissingTableError(err)) return 'missing-table';
-  if (/ladybug|lbug|\bwal\b|corrupt|binder exception|catalog exception|runtime exception/i.test(msg)) {
+  if (
+    /ladybug|lbug|\bwal\b|corrupt|binder exception|catalog exception|runtime exception/i.test(msg)
+  ) {
     return 'database-error';
   }
   return 'unexpected-error';
 }
 
+/**
+ * A "missing table/label/relation" prepare error is benign for the query tool's
+ * best-effort enrichment: a repo analyzed without processes or communities simply
+ * has no `Process`/`Community` tables, so the `STEP_IN_PROCESS` / `MEMBER_OF`
+ * enrichment queries fail to prepare. That is a normal configuration, NOT a
+ * degraded result — it must not raise the `partial` flag (which callers would
+ * then learn to ignore). Real failures (timeouts, locks, native faults) do.
+ */
 function isBenignMissingTableError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err ?? '');
   // The `not (defined|found)` arm is scoped to a schema object (table/label/
@@ -4294,7 +4296,8 @@ export class LocalBackend {
     // over a single `current` phase slot.
     const searchLimit = processLimit * maxSymbolsPerProcess; // fetch enough raw results
     const ftsDisabledReason = getFtsDisabledReason(meta?.capabilities?.fts);
-    const vectorDegraded: { reason?: string; embeddingDims?: number; semanticFailed?: boolean } = {};
+    const vectorDegraded: { reason?: string; embeddingDims?: number; semanticFailed?: boolean } =
+      {};
     const [bm25Outcome, semanticOutcome] = await Promise.allSettled([
       timer.time('bm25', this.bm25Search(repo, searchQuery, searchLimit, ftsDisabledReason)),
       timer.time('vector', this.semanticSearch(repo, searchQuery, searchLimit, vectorDegraded)),

@@ -89,12 +89,7 @@ export function resolveVectorReaderPoolBytes(
   effectiveMemoryBytes: number = effectiveRamBytes(),
   maxResidentPools: number = getMaxResidentRepos(),
 ): number {
-  if (
-    !Number.isFinite(chunks) ||
-    chunks <= 0 ||
-    !Number.isFinite(dimensions) ||
-    dimensions <= 0
-  ) {
+  if (!Number.isFinite(chunks) || chunks <= 0 || !Number.isFinite(dimensions) || dimensions <= 0) {
     return MIN_VECTOR_READER_POOL_BYTES;
   }
   // 0.5x raw float32 footprint (2 bytes/dim) covers HNSW traversal working set
