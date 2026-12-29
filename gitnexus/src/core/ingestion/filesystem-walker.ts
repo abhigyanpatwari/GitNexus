@@ -146,11 +146,11 @@ export const walkRepositoryPaths = async (
   // root-level pattern, and that ENOENT means "no files", not lost metadata.
   // glob reads directories under globRoot, so the comparison uses it too.
   const optionalRoots = new Set(includeDotDirs.map((dir) => path.resolve(globRoot, dir)));
-  const isAbsentListedRoot = (directory: unknown, error: NodeJS.ErrnoException): boolean =>
-    (error.code === 'ENOENT' && optionalRoots.has(path.resolve(globRoot, String(directory)))) ||
+  const isAbsentListedRoot = (directory: string, error: NodeJS.ErrnoException): boolean =>
+    (error.code === 'ENOENT' && optionalRoots.has(path.resolve(globRoot, directory))) ||
     // A dotfile can share a listed directory's name. Glob probes it as a
     // directory; ENOTDIR means no matching subtree, not an unreadable one.
-    (error.code === 'ENOTDIR' && includeDotDirs.includes(path.basename(String(directory))));
+    (error.code === 'ENOTDIR' && includeDotDirs.includes(path.basename(directory)));
 
   const candidates = (
     await glob(patterns, {
