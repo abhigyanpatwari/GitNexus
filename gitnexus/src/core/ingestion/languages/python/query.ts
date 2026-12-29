@@ -273,17 +273,21 @@ export const PYTHON_SCOPE_QUERY = `
 
 ;; typing.cast: \`r = cast(User, x)\` / \`r = typing.cast(User, x)\` gives r the
 ;; first argument's type, written as a name, a forward reference
-;; (\`"User"\`) or a subscript (\`Optional[User]\`). The callee is not
-;; matched by name, so \`from typing import cast as narrow\` works too:
-;; lexical-bindings keeps the binding only when the callee is typing's (or
-;; typing_extensions') cast where the call runs.
+;; (\`"User"\`), a subscript (\`Optional[User]\`) or a union (\`User | None\`).
+;; Comments may come before it. The callee is not matched by name, so
+;; \`from typing import cast as narrow\` works too: lexical-bindings keeps
+;; the binding only when the callee is typing's (or typing_extensions') cast
+;; where the call runs. The walrus form \`(r := cast(User, x))\` binds the
+;; same way.
 (assignment
   left: (identifier) @type-binding.name
   right: (call
     function: (identifier) @_typing-cast
     arguments: (argument_list
       .
-      [(identifier) (attribute) (string) (subscript)] @type-binding.type
+      (comment)*
+      .
+      [(identifier) (attribute) (string) (subscript) (binary_operator)] @type-binding.type
       .
       (_)))) @type-binding.constructor
 
@@ -294,7 +298,35 @@ export const PYTHON_SCOPE_QUERY = `
       attribute: (identifier) @_cast-member) @_typing-cast
     arguments: (argument_list
       .
-      [(identifier) (attribute) (string) (subscript)] @type-binding.type
+      (comment)*
+      .
+      [(identifier) (attribute) (string) (subscript) (binary_operator)] @type-binding.type
+      .
+      (_)))
+  (#eq? @_cast-member "cast")) @type-binding.constructor
+
+(named_expression
+  name: (identifier) @type-binding.name
+  value: (call
+    function: (identifier) @_typing-cast
+    arguments: (argument_list
+      .
+      (comment)*
+      .
+      [(identifier) (attribute) (string) (subscript) (binary_operator)] @type-binding.type
+      .
+      (_)))) @type-binding.constructor
+
+(named_expression
+  name: (identifier) @type-binding.name
+  value: (call
+    function: (attribute
+      attribute: (identifier) @_cast-member) @_typing-cast
+    arguments: (argument_list
+      .
+      (comment)*
+      .
+      [(identifier) (attribute) (string) (subscript) (binary_operator)] @type-binding.type
       .
       (_)))
   (#eq? @_cast-member "cast")) @type-binding.constructor

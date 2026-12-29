@@ -59,3 +59,22 @@ def global_cast(value: object):
     global cast
     r = cast(Repo, value)
     return r.save()
+
+
+def union_cast(value: object):
+    r = cast(Repo | None, value)
+    return r.save()
+
+
+def commented_cast(value: object):
+    r = cast(
+        # expected type
+        Repo,
+        value,
+    )
+    return r.save()
+
+
+def walrus_cast(value: object):
+    if r := cast(Repo, value):
+        return r.save()

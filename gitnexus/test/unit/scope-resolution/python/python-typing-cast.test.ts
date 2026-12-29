@@ -167,4 +167,47 @@ class Service:
 `;
     expect(castBindings(source)).toEqual([]);
   });
+
+  it('keeps a union cast type and skips comments before it', () => {
+    const source = `from typing import cast
+class Repo: pass
+def use(value):
+    a = cast(Repo | None, value)
+    b = cast(
+        # expected type
+        Repo,
+        value,
+    )
+`;
+    expect(castBindings(source)).toEqual(['a@4 Repo | None', 'b@5 Repo']);
+  });
+
+  it('types a walrus target from cast, but not from a project cast', () => {
+    const source = `import typing
+from typing import cast
+from tools import cast as project_cast
+class Repo: pass
+def use(value):
+    if (a := cast(Repo, value)):
+        pass
+    if (b := typing.cast(Repo, value)):
+        pass
+    if (c := project_cast(Repo, value)):
+        pass
+`;
+    expect(castBindings(source)).toEqual(['a@6 Repo', 'b@8 Repo']);
+  });
+
+  it('does not keep a cast in a class body that a later line of the loop rebinds', () => {
+    const source = `from typing import cast
+from tools import project_cast
+class Repo: pass
+for value in [1]:
+    class C:
+        x = cast(Repo, value)
+    cast = project_cast
+`;
+    // The class body runs on every iteration; the second one calls project_cast.
+    expect(castBindings(source)).toEqual([]);
+  });
 });

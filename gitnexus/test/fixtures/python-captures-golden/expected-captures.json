@@ -936,8 +936,8 @@
     "digest": "54785435de8338abe79f0ea425d138a2dff0aeb20a3614be78c2706f02b7ffce"
   },
   "python-typing-cast/app.py": {
-    "captureGroups": 140,
-    "digest": "fa341400af8d50cc39b646f329b6c5f63a0628e7ffc39baeff4f925b14358a11"
+    "captureGroups": 182,
+    "digest": "76b92cf7a5634bbff6318bdd8da159c386f1ddac240ae3ef3c27a36e498057ff"
   },
   "python-union-receiver/app.py": {
     "captureGroups": 128,

@@ -658,11 +658,12 @@ export function applyPythonLexicalBindings(
    *  is compiled: a name it binds anywhere is unbound at the `def` until bound
    *  (NameError), and the enclosing binding is never read. */
   /** The bodies of the loops around `node`, up to its function: a binding
-   *  in one of them can run before `node` on a later iteration. */
+   *  in one of them can run before `node` on a later iteration. A class body
+   *  runs where it stands, so the walk goes on past it. */
   const loopBodiesAround = (node: SyntaxNode): Range[] => {
     const bodies: Range[] = [];
     for (let parent = node.parent; parent; parent = parent.parent) {
-      if (parent.type === 'function_definition' || parent.type === 'class_definition') break;
+      if (parent.type === 'function_definition') break;
       const body =
         parent.type === 'for_statement' || parent.type === 'while_statement'
           ? parent.childForFieldName('body')
