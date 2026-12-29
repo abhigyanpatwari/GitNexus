@@ -380,6 +380,46 @@ function resolveTemplateParamConstraintArg(
   return unwrapConstraintArg(unwrap, ctx, argIdx);
 }
 
+/** An omitted argument permits the template default (undefined). If an
+ * argument was supplied but its type is unknown, suppress the default (null). */
+export function cppDeducedTemplateArgument(
+  name: string,
+  def: SymbolDefinition,
+  site: Callsite & ConstraintContext,
+): string | null | undefined {
+  const arity = site.arity ?? site.argumentTypes?.length;
+  if (!arity) return;
+  const payload = def.templateConstraints as CppConstraintPayload | undefined;
+  if (payload && Object.hasOwn(payload.paramArgIndex, name)) {
+    if (payload.paramArgIndex[name] >= arity) return;
+    return resolveTemplateParamConstraintArg(name, payload, site, def).templateArgument ?? null;
+  }
+
+  return repeatedArgument(name, def, site, arity);
+}
+
+// The constraint index omits repeated parameters. For f(T, T) all
+// supplied arguments must agree before we can use their common type.
+function repeatedArgument(
+  name: string,
+  def: SymbolDefinition,
+  site: ConstraintContext,
+  arity: number,
+): string | null | undefined {
+  let found: string | undefined;
+  for (const [i, param] of (def.parameterTypeClasses ?? []).entries()) {
+    if (i >= arity) break;
+    if (param.templateArguments?.includes(name)) return null;
+    if (param.base !== name) continue;
+    const arg = shapeForTemplateParam(site, name, i, def);
+    if (!arg) return null;
+    const type = templateParamIdentity(arg, arg.pointerDepth, 'none');
+    if (!type || (found && type !== found)) return null;
+    found = type;
+  }
+  return found;
+}
+
 /** Keep every surviving pointer level. The aggregate cv field alone cannot
  * distinguish int* const from const int*. */
 function templateParamIdentity(

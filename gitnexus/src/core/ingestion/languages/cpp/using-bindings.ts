@@ -298,9 +298,7 @@ function aliasDestination(
   let parent = absolute ? '' : namespacePath(owner);
   const deferred = new Map<string, Set<string>>();
   const child = (path: string, part: string) => (path ? path + '.' + part : part);
-  // A namespace alias can name std even when system headers are not indexed.
-  const opened = (name: string) =>
-    name === 'std' || namespaces.get(name)?.some(({ scope }) => visible(scope));
+  const opened = (name: string) => namespaces.get(name)?.some(({ scope }) => visible(scope));
   // Inline namespaces contribute to the direct lookup set, even if an
   // enclosing namespace already contains a matching declaration.
   const inlineGroup = (path: string) => {
@@ -341,8 +339,9 @@ function aliasDestination(
       let found = false;
       for (const current of direct) {
         const name = child(current, part);
-        const target = alias(name) ?? name;
-        if (!opened(target)) continue;
+        const bound = alias(name);
+        const target = bound ?? name;
+        if (bound !== 'std' && !opened(target)) continue;
         if (selected !== undefined && selected !== target) return null;
         selected = target;
         found = true;
@@ -359,6 +358,9 @@ function aliasDestination(
     parent = parent.slice(0, Math.max(0, parent.lastIndexOf('.')));
     path = lookup(parent, parts[0], true);
   }
+  // System headers may be unindexed. Only fall back after looking through
+  // visible declarations and using-directives, preserving ambiguous results.
+  if (path === undefined && parts[0] === 'std') path = 'std';
   for (let i = 1; path && i < parts.length; i++) path = lookup(path, parts[i], false);
   return path ?? undefined;
 }

@@ -1066,3 +1066,244 @@ void local_std() { auto x = pets::make_shared<Dog>(); x->run(); }
     ]);
   });
 });
+
+describe('C++ alias templates with a non-template base', () => {
+  const result = useFixture('cpp-fixed-alias-base', {
+    'main.cpp': `struct Base { void run(); };
+template<class T> using Handle = Base;
+template<class T = int> using Default = Base;
+template<int N> using Count = Base;
+using Plain = Base;
+template<class T> using Chain = Plain;
+struct Chained : Chain<int> {};
+struct Direct : Handle<int> {};
+struct Empty : Default<> {};
+struct Value : Count<2> {};
+void direct() { Direct x; x.run(); }
+void empty() { Empty x; x.run(); }
+void value() { Value x; x.run(); }
+void chain() { Chained x; x.run(); }`,
+  });
+
+  it('checks arguments on the alias and inherits directly from the plain class', () => {
+    const base = 'Method:main.cpp:Base.run#0';
+    expect(
+      getRelationships(result(), 'EXTENDS')
+        .map(({ source, target }) => [source, target])
+        .sort(),
+    ).toEqual([
+      ['Chained', 'Base'],
+      ['Direct', 'Base'],
+      ['Empty', 'Base'],
+      ['Value', 'Base'],
+    ]);
+    expect(callTargets(result())).toEqual([
+      ['chain', base],
+      ['direct', base],
+      ['empty', base],
+      ['value', base],
+    ]);
+  });
+});
+
+describe('C++ malformed base alias applications', () => {
+  const result = useFixture('cpp-invalid-fixed-alias-base', {
+    'main.cpp': `struct Base { void run(); };
+using Plain = Base;
+template<class T> using Handle = Base;
+template<int N> using Count = Base;
+struct Missing : Handle {};
+struct Empty : Handle<> {};
+struct Extra : Handle<int, int> {};
+struct Value : Handle<1> {};
+struct Type : Count<int> {};
+struct Ordinary : Plain<int> {};`,
+  });
+
+  it('rejects missing, extra and mismatched arguments even when the base ignores them', () => {
+    expect(getRelationships(result(), 'EXTENDS')).toEqual([]);
+  });
+});
+
+describe('C++ deduction before factory defaults', () => {
+  const result = useFixture('cpp-deduced-factory-default', {
+    'main.cpp': `struct Dog { void run(); };
+struct Cat { void run(); };
+namespace api {
+template<class T = Dog> T make(T);
+template<class T = Dog, class U = T> U duplicate(const T&);
+template<class T, class U = Dog> U select(T, U);
+template<class T = Dog> T fetch(const T*);
+template<class A = Dog> A ordinary(A = {});
+}
+void chain() { api::make(Cat{}).run(); }
+void stored() { auto x = api::make(Cat{}); x.run(); }
+void explicit_arg() { api::make<Cat>(Cat{}).run(); }
+void implicit() { api::ordinary().run(); }
+void copy() { Cat c; api::duplicate(c).run(); }
+void variable() { Cat c; auto x = api::make(c); x.run(); }
+void partial() { api::select<int>(1, Cat{}).run(); }
+void pointer() { Cat c; Cat* p = &c; api::fetch(p).run(); }`,
+  });
+
+  it('uses deduced arguments for both direct and dependent return types', () => {
+    const make = 'Function:main.cpp:make#1';
+    const cat = 'Method:main.cpp:Cat.run#0';
+    expect(callTargets(result())).toEqual([
+      ['chain', make],
+      ['chain', cat],
+      ['copy', 'Function:main.cpp:duplicate#1'],
+      ['copy', cat],
+      ['explicit_arg', make],
+      ['explicit_arg', cat],
+      ['implicit', 'Function:main.cpp:ordinary#1'],
+      ['implicit', 'Method:main.cpp:Dog.run#0'],
+      ['partial', 'Function:main.cpp:select#2'],
+      ['partial', cat],
+      ['pointer', 'Function:main.cpp:fetch#1'],
+      ['pointer', cat],
+      ['stored', make],
+      ['stored', cat],
+      ['variable', make],
+      ['variable', cat],
+    ]);
+  });
+});
+
+describe('C++ deduction in the factory caller', () => {
+  const result = useFixture('cpp-repeated-deduction', {
+    'main.cpp': `namespace api {
+struct Dog { void run(); };
+struct Cat { void run(); };
+template<class T = Dog> T join(T, T);
+template<class T = Dog> T make(T);
+}
+namespace client {
+struct Cat : api::Dog { void run(); };
+void pair() { api::join(Cat{}, Cat{}).run(); }
+void forced() { api::make<api::Dog>(Cat{}).run(); }
+void stored() { auto x = api::make(Cat{}); x.run(); }
+}`,
+  });
+
+  it('keeps the caller scope for deduced types and honors explicit overrides', () => {
+    const cat = 'Method:main.cpp:client.Cat.run#0';
+    expect(callTargets(result())).toEqual([
+      ['forced', 'Function:main.cpp:make#1'],
+      ['forced', 'Method:main.cpp:api.Dog.run#0'],
+      ['pair', 'Function:main.cpp:join#2'],
+      ['pair', cat],
+      ['stored', 'Function:main.cpp:make#1'],
+      ['stored', cat],
+    ]);
+  });
+});
+
+describe('C++ unavailable or conflicting factory arguments', () => {
+  const result = useFixture('cpp-unknown-deduction', {
+    'main.cpp': `struct Dog { void run(); };
+struct Cat { void run(); };
+namespace api {
+template<class T = Dog> T make(T);
+template<class T = Dog> T join(T, T);
+}
+void unknown() { api::make(unindexed()).run(); }
+void conflict() { api::join(Dog{}, Cat{}).run(); }`,
+  });
+
+  it('does not guess a default receiver for supplied arguments', () => {
+    expect(callTargets(result()).filter(([, target]) => target.startsWith('Method:'))).toEqual([]);
+  });
+});
+
+describe('C++ qualified paths to standard factories', () => {
+  const result = useFixture('cpp-qualified-std-alias', {
+    'main.cpp': `#include <memory>
+#include <optional>
+struct Dog { void run(); };
+namespace api { namespace st = std; }
+namespace other = api;
+namespace nest::client { namespace lib = ::std; }
+void local() { auto x = api::st::make_shared<Dog>(); x->run(); }
+void absolute() { auto x = ::api::st::make_optional<Dog>(); x->run(); }
+void proxy() { auto x = other::st::make_unique<Dog>(); x->run(); }
+void inner() { auto x = nest::client::lib::make_shared<Dog>(); x->run(); }
+namespace client {
+namespace api::st { struct Cat { void run(); }; template<class T> Cat* make_shared(); }
+void shadow() { auto x = api::st::make_shared<Dog>(); x->run(); }
+void root() { auto x = ::api::st::make_shared<Dog>(); x->run(); }
+}`,
+  });
+
+  it('resolves every component including aliases, leading scope and local shadows', () => {
+    const dog = 'Method:main.cpp:Dog.run#0';
+    expect(callTargets(result())).toEqual([
+      ['absolute', dog],
+      ['inner', dog],
+      ['local', dog],
+      ['proxy', dog],
+      ['root', dog],
+      ['shadow', 'Function:main.cpp:make_shared#0'],
+      ['shadow', 'Method:main.cpp:client.api.st.Cat.run#0'],
+    ]);
+  });
+});
+
+describe('C++ namespace named std from a using-directive', () => {
+  const result = useFixture('cpp-nominated-std', {
+    'main.cpp': `struct Dog { void run(); };
+namespace lib { namespace std {
+void f();
+struct Cat { void run(); };
+template<class T> Cat* make_shared();
+} }
+using namespace lib;
+namespace api = std;
+void call() { api::f(); }
+void named() { auto x = api::make_shared<Dog>(); x->run(); }
+void written() { auto x = std::make_shared<Dog>(); x->run(); }`,
+  });
+
+  it('uses the visible declaration for both the alias and the written name', () => {
+    const cat = 'Method:main.cpp:lib.std.Cat.run#0';
+    const shared = 'Function:main.cpp:make_shared#0';
+    expect(callTargets(result())).toEqual([
+      ['call', 'Function:main.cpp:f#0'],
+      ['named', shared],
+      ['named', cat],
+      ['written', shared],
+      ['written', cat],
+    ]);
+  });
+});
+
+describe('C++ empty calls with defaulted function arguments', () => {
+  const result = useFixture('cpp-undeduced-default-overload', {
+    'main.cpp': `struct Dog { void run(); };
+struct Cat { void run(); };
+namespace ns {
+void f();
+template<class T> void f(int = 0);
+Cat create();
+template<class T> Dog create(T = {});
+}
+void call() { ns::f(); }
+void pick() { ns::create().run(); }
+void explicit_arg() { ns::create<int>().run(); }
+void stored() { auto x = ns::create(); x.run(); }`,
+  });
+
+  it('cannot deduce a required template argument from an omitted argument', () => {
+    const ordinary = 'Function:main.cpp:create#0';
+    const cat = 'Method:main.cpp:Cat.run#0';
+    expect(callTargets(result())).toEqual([
+      ['call', 'Function:main.cpp:f#0'],
+      ['explicit_arg', 'Function:main.cpp:create#1'],
+      ['explicit_arg', 'Method:main.cpp:Dog.run#0'],
+      ['pick', ordinary],
+      ['pick', cat],
+      ['stored', ordinary],
+      ['stored', cat],
+    ]);
+  });
+});

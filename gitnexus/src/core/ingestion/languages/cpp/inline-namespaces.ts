@@ -623,6 +623,7 @@ function qualifiedCallSpelling(receiver: string, member: string, raw?: string) {
 function acceptsExplicitArguments(
   def: SymbolDefinition,
   explicit: readonly string[] | undefined,
+  arity: number | undefined,
   lookup?: QualifiedLookup,
 ) {
   if (!def.typeParameters?.length && !def.templateConstraints) return explicit === undefined;
@@ -632,7 +633,7 @@ function acceptsExplicitArguments(
   const args = explicit ?? [];
   if (args.length > facts.templateArity) return false;
   const required = facts.requiredTemplateArity ?? facts.templateArity;
-  if (def.parameterCount === 0 && args.length < required) return false;
+  if ((arity ?? def.parameterCount) === 0 && args.length < required) return false;
   return args.every((arg, i) =>
     facts.parameterKinds?.[i] === 'type'
       ? !CPP_VALUE_ARGUMENT_PREFIX.test(arg)
@@ -765,14 +766,11 @@ function factoryResult(
     lookupPurpose: 'type',
     source: 'return-annotation',
   };
-  const parameters = producer.typeParameters;
-  if (!parameters?.length) return { ...producer, returnAnnotation: declared };
-
   const returnAnnotation = lookup.factoryTypeArgument(
-    parameters,
+    producer,
     typeApplicationArguments(member) ?? [],
     declared,
-    { ...declared, declaredAtScope: site.inScope, lookupPosition: site.atRange },
+    site,
   );
   if (returnAnnotation) return { ...producer, returnAnnotation };
 }
@@ -811,7 +809,7 @@ export function resolveCppQualifiedNamespaceMember(
     );
   const declarations =
     explicit || callsite?.arity === 0
-      ? members.filter((def) => acceptsExplicitArguments(def, explicit, lookup))
+      ? members.filter((def) => acceptsExplicitArguments(def, explicit, callsite?.arity, lookup))
       : members;
   if (declarations.length === 0) return alias ? 'ambiguous' : undefined;
   const caller = callerScope !== undefined ? scopes.scopeTree.getScope(callerScope) : undefined;

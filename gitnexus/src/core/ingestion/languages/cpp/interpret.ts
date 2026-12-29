@@ -43,9 +43,9 @@ const CPP_PLACEHOLDER_TYPES: ReadonlySet<string> = new Set(['auto', 'decltype(au
 export const CPP_STANDARD_INDEX_CONTAINER =
   /^(?:::\s*)?std\s*::\s*(vector|deque|array|span|map|unordered_map|tuple)\s*</;
 
-// Keep any leading :: so namespace lookup can start in the global scope.
+// Keep the entire qualifier, including any leading ::, for namespace lookup.
 export const STANDARD_FACTORY =
-  /^((?:::\s*)?[^:<\s]+)\s*::\s*(?:make_optional|(?:make_shared|make_unique|allocate_shared)(?:_for_overwrite)?)\s*</;
+  /^([^<]+)::\s*(?:make_optional|(?:make_shared|make_unique|allocate_shared)(?:_for_overwrite)?)\s*</;
 
 export function cppStandardFactoryElement(spelling: string, isStandard: (name: string) => boolean) {
   const ns = STANDARD_FACTORY.exec(spelling)?.[1]?.replace(/\s/g, '');

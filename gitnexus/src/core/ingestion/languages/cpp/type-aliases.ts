@@ -296,7 +296,9 @@ function indexNamespaceQualifiers(scope: Scope, index: AliasIndex) {
   // for b. Route calls naming b through the same path lookup as aliases.
   if (scope.kind === 'Namespace') {
     const path = cppNamespaceName(scope);
-    if (path?.includes('.')) index.namespaceAliasNames.add(path.slice(path.lastIndexOf('.') + 1));
+    // A visible namespace named std can also be reached through a using-directive.
+    if (path === 'std' || path?.includes('.'))
+      index.namespaceAliasNames.add(path.slice(path.lastIndexOf('.') + 1));
   }
   for (const name of cppNamespaceAliasesAt(index.scopes, scope.id)?.keys() ?? []) {
     index.namespaceAliasNames.add(name.slice(name.lastIndexOf('.') + 1));
@@ -1951,14 +1953,20 @@ function aliasBaseArguments(
   instance?: AliasTarget,
 ) {
   const template = instance ? def : use.index.templateAliases.get(def.nodeId);
-  if (!template) return typeArguments || def.typeParameters?.length ? null : undefined;
-  const args = template.declaredType && baseArguments(template.declaredType);
-  if (!args) return null;
   const params = cppTemplateFacts(def)?.parameterSlots ?? def.typeParameters ?? [];
   const isTemplate = params.length > 0;
   if (isTemplate !== (typeArguments !== undefined)) return null;
-
   const suffix = typeArguments && '<' + typeArguments.join(',') + '>';
+  if (!template) {
+    // In Handle<int> with "template<class T> using Handle = Base", the
+    // arguments belong to Handle alone. Base receives no arguments.
+    if (!suffix) return;
+    const arity = use.index.templateArities.get(def.nodeId);
+    return matchesAliasArguments(suffix, 0, arity, from, use) ? undefined : null;
+  }
+  const args = template.declaredType && baseArguments(template.declaredType);
+  if (!args) return null;
+
   instance ??= instantiateAlias(template, suffix, from, use);
   if (!typeArguments) return fixedBaseArguments(instance, args, use.index);
 

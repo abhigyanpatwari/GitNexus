@@ -14,6 +14,7 @@ import type {
   ParameterTypeClass,
   ParsedFile,
   Range,
+  ReferenceSite,
   Scope,
   ScopeId,
   SymbolDefinition,
@@ -23,6 +24,7 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { classifyCppParameterType } from './arity-metadata.js';
+import { cppDeducedTemplateArgument } from './constraint-filter.js';
 import { normalizeCppTypeName } from './interpret.js';
 import { compareCppConversions, cppStandardConversionRank } from './standard-conversions.js';
 import { characterLiteralType, stringLiteralElementType } from './string-literal.js';
@@ -1566,25 +1568,40 @@ function factoryDefaultRef(
   return { ...declared, rawName, typeArgs };
 }
 
+function factoryArgumentSpelling(
+  supplied: string | null | undefined,
+  defaultType: string | undefined,
+  names: ReadonlySet<string>,
+  bindings: ReadonlyMap<string, CppTypeTerm>,
+) {
+  if (supplied === null) return;
+  const raw = supplied ?? defaultType;
+  if (!raw) return;
+  const spelling = supplied ?? substituteBindingsInRawType(raw, names, bindings);
+  // As in fillTemplateArgs, cap defaults such as Pair<T, T> that double.
+  if (spelling && spelling.length <= 4096) return { raw, spelling };
+}
+
 /** Bind arguments in order. An earlier deduced parameter can be unknown
  * and still be irrelevant to the result, as in U = Product. */
 export function cppFactoryTypeArgument(
-  parameters: NonNullable<SymbolDefinition['typeParameters']>,
+  producer: SymbolDefinition,
   explicit: readonly string[],
   declared: TypeRef,
-  caller: TypeRef,
+  site: ReferenceSite,
 ): TypeRef | undefined {
+  const parameters = producer.typeParameters;
+  if (!parameters?.length) return declared;
   const names = new Set(parameters.map((p) => p.name));
   if (!names.has(declared.rawName) && !declared.rawName.includes('<')) return declared;
   const bindings = new Map<string, CppTypeTerm>();
   const origins = new Map<string, TypeRef>();
+  const caller = { ...declared, declaredAtScope: site.inScope, lookupPosition: site.atRange };
   for (const [i, { name, defaultType }] of parameters.entries()) {
-    const supplied = explicit[i];
-    const raw = supplied ?? defaultType;
-    if (!raw) continue;
-    const spelling = supplied ?? substituteBindingsInRawType(raw, names, bindings);
-    // As in fillTemplateArgs, cap defaults such as Pair<T, T> that double.
-    if (!spelling || spelling.length > 4096) continue;
+    const supplied = explicit[i] ?? cppDeducedTemplateArgument(name, producer, site);
+    const argument = factoryArgumentSpelling(supplied, defaultType, names, bindings);
+    if (!argument) continue;
+    const { raw, spelling } = argument;
     const ref = supplied
       ? { ...caller, rawName: normalizeCppTypeName(supplied, { preserveGlobal: true }) }
       : factoryDefaultRef(raw, spelling, declared, origins);
