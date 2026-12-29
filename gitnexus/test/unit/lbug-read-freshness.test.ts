@@ -104,6 +104,16 @@ describe('withLbugDb read freshness', () => {
     },
   );
 
+  it('replaces a connection `initLbug` opened, whose file may have changed since', async () => {
+    await adapter.initLbug(dbPath, { readOnly: true, skipFts: true });
+    const first = await native.open.mock.results[0].value;
+    await fs.writeFile(dbPath, 'second index');
+    await read(noop);
+    await read(noop);
+    expect(first.conn.close).toHaveBeenCalledTimes(1);
+    expect(native.open).toHaveBeenCalledTimes(2);
+  });
+
   it('lets a running read finish before it reopens', async () => {
     let finish = () => {};
     let started = () => {};

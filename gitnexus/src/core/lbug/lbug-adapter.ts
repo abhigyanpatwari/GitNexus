@@ -846,6 +846,9 @@ const readIdentities = new WeakMap<lbug.Connection, DbIdentity | null>();
  * `analyze` can write the live file in place and marks its metadata
  * `incrementalInProgress` until it is done. Until then the open connection keeps
  * serving the previous graph; a reopen would read a half-written one.
+ *
+ * A connection opened elsewhere, by `initLbug`, has no recorded identity. Its file
+ * may have changed since, so it is replaced once too.
  */
 const openForReading = async (dbPath: string, skipFts?: boolean): Promise<void> => {
   // Read before opening: a write that lands during the open is seen next time.
@@ -854,7 +857,8 @@ const openForReading = async (dbPath: string, skipFts?: boolean): Promise<void> 
     conn &&
     currentDbReadOnly &&
     currentDbPath === dbPath &&
-    dbIdentityChanged(readIdentities.get(conn) ?? null, identity) &&
+    identity &&
+    (!readIdentities.has(conn) || dbIdentityChanged(readIdentities.get(conn) ?? null, identity)) &&
     !(await loadMeta(path.dirname(dbPath)))?.incrementalInProgress
   ) {
     await safeClose();
