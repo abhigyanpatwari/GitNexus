@@ -212,10 +212,13 @@ function findMatchingParen(content: string, openIndex: number): number {
 const COMMENT_OR_STRING_RE =
   /#[^\n]*|"""(?:[^"\\]|\\[\s\S]|"(?!""))*(?:""")?|'''(?:[^'\\]|\\[\s\S]|'(?!''))*(?:''')?|"(?:[^"\\\n]|\\[\s\S])*"?|'(?:[^'\\\n]|\\[\s\S])*'?/g;
 
-/** Blank out comments and triple-quoted strings, which may quote old or example code. */
+/**
+ * Blank out comments and triple-quoted text, which may hold old or example code.
+ * A one-line triple-quoted value without a call, such as a prefix, is kept.
+ */
 function blankInactiveText(content: string): string {
   return content.replace(COMMENT_OR_STRING_RE, (text) =>
-    /^(?:#|"""|''')/.test(text) ? text.replace(/[^\n]/g, ' ') : text,
+    /^(?:#|(?:"""|''')[^\n(]*[\n(])/.test(text) ? text.replace(/[^\n]/g, ' ') : text,
   );
 }
 

@@ -349,6 +349,18 @@ describe('nested FastAPI router prefix resolution — edge cases', () => {
     expect(parsed.constructorPrefixes).toEqual([]);
   });
 
+  it.each(["''''''", '""""""'])('keeps a mount whose prefix is written %s', (prefix) => {
+    const { includes } = runFull('main.py', `app.include_router(router, prefix=${prefix})`);
+    expect(includes).toMatchObject([{ host: 'app', routerExpr: 'router', prefix: '' }]);
+  });
+
+  it.each([
+    ['a one-line docstring', '"""Use app.include_router(router, prefix=\'/old\')."""'],
+    ['an example in a variable', "EXAMPLE = '''\napp.include_router(router, prefix=\"/old\")\n'''"],
+  ])('does not read a mount from %s', (_name, text) => {
+    expect(runFull('main.py', `router = APIRouter()\n${text}`).includes).toEqual([]);
+  });
+
   it('scans an unclosed string full of escaped quotes in linear time', () => {
     const start = performance.now();
     runFull('main.py', `router = '''${"\\'".repeat(200_000)}`);
