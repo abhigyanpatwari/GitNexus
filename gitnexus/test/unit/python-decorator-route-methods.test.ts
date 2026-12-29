@@ -36,6 +36,10 @@ describe('pythonDecoratorRouteMethods', () => {
       '@app.route("/x", methods=["GET", EXTRA, "POST"])',
       ['GET', '*', 'POST'],
     ],
+    ['a parenthesized list', '@app.route("/x", methods=(["POST"]))', ['POST']],
+    ['a parenthesized entry', '@app.route("/x", methods=[("POST"), "GET"])', ['POST', 'GET']],
+    ['joined lists', '@app.route("/x", methods=["GET"] + ["PUT", "POST"])', ['GET', 'PUT', 'POST']],
+    ['a list joined to a variable', '@app.route("/x", methods=["GET"] + EXTRA)', ['GET', '*']],
     ['methods after an unpacked list', '@app.route("/x", methods=[*BASE, "POST"])', ['*', 'POST']],
   ])('reads %s', (_name, decorator, expected) => {
     expect(methodsOf(decorator)).toEqual(expected);
@@ -44,6 +48,7 @@ describe('pythonDecoratorRouteMethods', () => {
   it.each([
     ['no methods argument', '@app.route("/x")'],
     ['methods=None', '@app.route("/x", methods=None)'],
+    ['methods=(None)', '@app.route("/x", methods=(None))'],
   ])('defaults to GET with %s', (_name, decorator) => {
     expect(methodsOf(decorator)).toEqual(['GET']);
   });
@@ -51,6 +56,8 @@ describe('pythonDecoratorRouteMethods', () => {
   it.each([
     ['a variable', '@app.route("/x", methods=ALLOWED)'],
     ['a list of variables', '@app.route("/x", methods=[FIRST, SECOND])'],
+    ['another operator', '@app.route("/x", methods=["POST"] * count)'],
+    ['a conditional', '@app.route("/x", methods=["POST"] if writable else ["GET"])'],
     ['an f-string', '@app.route("/x", methods=[f"{verb}"])'],
     ['an empty list', '@app.route("/x", methods=[])'],
     ['unpacked options', '@app.route("/x", **{"methods": ["POST"]})'],

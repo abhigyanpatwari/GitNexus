@@ -26,15 +26,28 @@ export function pythonDecoratorRouteMethods(
     )
     ?.childForFieldName('value');
   if (!value) return [args.some((arg) => arg.type === 'dictionary_splat') ? '*' : 'GET'];
-  if (value.type === 'none') return ['GET'];
-  if (!['list', 'tuple', 'set'].includes(value.type)) return ['*'];
+  const methods = declaredMethods(value);
+  return methods.length > 0 ? [...new Set(methods)] : ['*'];
+}
 
-  const methods = new Set<string>();
-  for (const element of value.namedChildren) {
-    if (element.type === 'comment') continue;
-    methods.add(normalizeRouteMethod(pythonStringLiteral(element)) ?? '*');
+/** Methods of a `methods` value, with `*` for each part the file does not spell out. */
+function declaredMethods(value: SyntaxNode): string[] {
+  const parts = value.namedChildren.filter((child) => child.type !== 'comment');
+  switch (value.type) {
+    case 'none':
+      return ['GET'];
+    case 'parenthesized_expression':
+    case 'list':
+    case 'tuple':
+    case 'set':
+      return parts.flatMap(declaredMethods);
+    case 'binary_operator':
+      return value.childForFieldName('operator')?.text === '+'
+        ? parts.flatMap(declaredMethods)
+        : ['*'];
+    default:
+      return [normalizeRouteMethod(pythonStringLiteral(value)) ?? '*'];
   }
-  return methods.size > 0 ? [...methods] : ['*'];
 }
 
 /**
