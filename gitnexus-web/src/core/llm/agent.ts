@@ -34,8 +34,10 @@ import type {
   AgentStreamChunk,
   AgentHistoryMessage,
   MiniMaxThinkingMode,
+  TokenUsage,
 } from './types';
 import { getMiniMaxModelCapabilities, MINIMAX_ANTHROPIC_BASE_URLS } from './types';
+import { normalizeMaxIterations, normalizeTokenBudget } from './settings-service';
 import {
   type CodebaseContext,
   buildDynamicSystemPrompt,
@@ -417,13 +419,100 @@ export interface AgentRuntimeOptions {
   captureHistory?: boolean;
   /** When aborted (e.g. user clicked Stop), the stream ends with a `cancelled` chunk. */
   signal?: AbortSignal;
+  /** Maximum ReAct tool/reasoning iterations (converted to LangGraph recursionLimit). */
+  maxIterations?: number;
+  /** Maximum total tokens allowed for this turn; 0 or omitted means unlimited. */
+  tokenBudget?: number;
 }
+
+/**
+ * Translate user-facing maxIterations to LangGraph recursionLimit.
+ * Each ReAct loop executes an agent step + tool step, plus the final answer step.
+ */
+export const toRecursionLimit = (maxIterations?: number): number =>
+  normalizeMaxIterations(maxIterations) * 2 + 1;
+
+const toFiniteNonNegative = (value: unknown): number =>
+  typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+
+/**
+ * Extract normalized token usage from LangChain AIMessage / AIMessageChunk metadata.
+ */
+export const extractMessageUsage = (rawMessage: unknown): TokenUsage | null => {
+  if (!rawMessage || typeof rawMessage !== 'object') return null;
+  const msg = rawMessage as Record<string, any>;
+  const candidates = [
+    msg.usage_metadata,
+    msg.response_metadata?.tokenUsage,
+    msg.response_metadata?.usage,
+  ];
+
+  for (const raw of candidates) {
+    if (!raw || typeof raw !== 'object') continue;
+    const inputTokens = toFiniteNonNegative(
+      raw.input_tokens ?? raw.prompt_tokens ?? raw.promptTokens,
+    );
+    const outputTokens = toFiniteNonNegative(
+      raw.output_tokens ?? raw.completion_tokens ?? raw.completionTokens,
+    );
+    const explicitTotal = toFiniteNonNegative(raw.total_tokens ?? raw.totalTokens);
+    const totalTokens = Math.max(explicitTotal, inputTokens + outputTokens);
+    if (totalTokens > 0 || inputTokens > 0 || outputTokens > 0) {
+      return { inputTokens, outputTokens, totalTokens };
+    }
+  }
+  return null;
+};
+
+export const extractRawUsageObject = (rawMessage: unknown): object | null => {
+  if (!rawMessage || typeof rawMessage !== 'object') return null;
+  const msg = rawMessage as Record<string, any>;
+  const candidates = [
+    msg.usage_metadata,
+    msg.response_metadata?.tokenUsage,
+    msg.response_metadata?.usage,
+  ];
+
+  for (const raw of candidates) {
+    if (raw && typeof raw === 'object') {
+      return raw;
+    }
+  }
+  return null;
+};
+
+const isRecursionLimitError = (error: unknown): boolean => {
+  if (!error || typeof error !== 'object') return false;
+  const err = error as Record<string, any>;
+  if (err.name === 'GraphRecursionError' || err.lc_error_code === 'GRAPH_RECURSION_LIMIT') {
+    return true;
+  }
+  return typeof err.message === 'string' && /recursion limit/i.test(err.message);
+};
 
 const isAbortError = (error: unknown, signal?: AbortSignal): boolean => {
   if (error instanceof DOMException && error.name === 'AbortError') return true;
   if (error instanceof Error && error.name === 'AbortError') return true;
   if (signal?.aborted) return true;
   return false;
+};
+
+const sameUsage = (left: TokenUsage | undefined, right: TokenUsage): boolean =>
+  !!left &&
+  left.inputTokens === right.inputTokens &&
+  left.outputTokens === right.outputTokens &&
+  left.totalTokens === right.totalTokens;
+
+const sumUsage = (usageByMsgKey: Map<string, TokenUsage>): TokenUsage => {
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let totalTokens = 0;
+  for (const usage of usageByMsgKey.values()) {
+    inputTokens += usage.inputTokens;
+    outputTokens += usage.outputTokens;
+    totalTokens += usage.totalTokens;
+  }
+  return { inputTokens, outputTokens, totalTokens };
 };
 
 export const buildLangChainMessages = (messages: AgentMessage[]): BaseMessage[] =>
@@ -493,15 +582,111 @@ export async function* streamAgentResponse(
   messages: AgentMessage[],
   options: AgentRuntimeOptions = {},
 ): AsyncGenerator<AgentStreamChunk> {
+  const maxIterations = options.maxIterations;
+  const recursionLimit = toRecursionLimit(maxIterations);
+  const tokenBudget = normalizeTokenBudget(options.tokenBudget);
+
+  let budgetAbortController: AbortController | null = null;
+  let effectiveSignal = options.signal;
+  let budgetExceeded = false;
+  let budgetExceededYielded = false;
+  let cleanupAbortListener: (() => void) | null = null;
+
+  if (tokenBudget > 0) {
+    budgetAbortController = new AbortController();
+    if (options.signal) {
+      if (options.signal.aborted) {
+        budgetAbortController.abort();
+      } else {
+        const onParentAbort = () => budgetAbortController?.abort();
+        options.signal.addEventListener('abort', onParentAbort, { once: true });
+        cleanupAbortListener = () => options.signal?.removeEventListener('abort', onParentAbort);
+      }
+    }
+    effectiveSignal = budgetAbortController.signal;
+  }
+
+  // Track cumulative token usage across agent LLM steps, deduplicating across
+  // 'messages' chunks and 'values' snapshots by message key.
+  const usageByMsgKey = new Map<string, TokenUsage>();
+  const deltaStreamKeys = new Set<string>();
+  const lastRawUsageByMsgKey = new Map<string, object>();
+  const allModelStepKeys = new Set<string>();
+  let cumulativeUsage: TokenUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+
+  const recordUsageForMessage = (
+    msgKey: string,
+    rawUsageObj: object | null,
+    nextUsage: TokenUsage | null,
+    options: { isDelta?: boolean; isSnapshot?: boolean } = {},
+  ): boolean => {
+    if (!nextUsage) return false;
+    if (!options.isSnapshot && rawUsageObj && typeof rawUsageObj === 'object') {
+      const prevRaw = lastRawUsageByMsgKey.get(msgKey);
+      if (prevRaw && prevRaw === rawUsageObj) {
+        // Carried-over usage metadata reference from prior chunk that omitted usage (e.g. @langchain/google-genai adapter)
+        return false;
+      }
+      lastRawUsageByMsgKey.set(msgKey, rawUsageObj);
+    }
+    const prev = usageByMsgKey.get(msgKey);
+
+    let isDelta = Boolean(options.isDelta);
+    if (!options.isSnapshot && !isDelta && prev) {
+      // Auto-detect incremental deltas (e.g. Gemini chunks or providers emitting token deltas).
+      // If output tokens arrive with inputTokens=0 when prompt tokens were already established,
+      // or totalTokens is less than previously observed totalTokens, this stream emits deltas.
+      if (
+        (prev.inputTokens > 0 && nextUsage.inputTokens === 0 && nextUsage.outputTokens > 0) ||
+        nextUsage.totalTokens < prev.totalTokens
+      ) {
+        isDelta = true;
+      }
+    }
+
+    if (isDelta) {
+      deltaStreamKeys.add(msgKey);
+    }
+
+    let inputTokens: number;
+    let outputTokens: number;
+    let totalTokens: number;
+
+    if (options.isSnapshot || !deltaStreamKeys.has(msgKey)) {
+      // Reconcile once with final aggregate usage snapshot from 'values' mode
+      inputTokens = Math.max(prev?.inputTokens ?? 0, nextUsage.inputTokens);
+      outputTokens = Math.max(prev?.outputTokens ?? 0, nextUsage.outputTokens);
+      totalTokens = Math.max(
+        prev?.totalTokens ?? 0,
+        nextUsage.totalTokens,
+        inputTokens + outputTokens,
+      );
+    } else {
+      // Accumulate deltas for streaming chunks (e.g. Gemini provider adapter)
+      inputTokens = (prev?.inputTokens ?? 0) + nextUsage.inputTokens;
+      outputTokens = (prev?.outputTokens ?? 0) + nextUsage.outputTokens;
+      totalTokens = Math.max(
+        inputTokens + outputTokens,
+        (prev?.totalTokens ?? 0) +
+          (nextUsage.totalTokens || nextUsage.inputTokens + nextUsage.outputTokens),
+      );
+    }
+
+    const recordedUsage = { inputTokens, outputTokens, totalTokens };
+    if (sameUsage(prev, recordedUsage)) return false;
+    usageByMsgKey.set(msgKey, recordedUsage);
+    cumulativeUsage = sumUsage(usageByMsgKey);
+    return true;
+  };
+
   try {
     const formattedMessages = buildLangChainMessages(messages);
 
     // Use BOTH modes: 'values' for structure, 'messages' for token streaming
     const stream = await agent.stream({ messages: formattedMessages }, {
       streamMode: ['values', 'messages'] as any,
-      // Allow longer tool/reasoning loops (more Cursor-like persistence)
-      recursionLimit: 50,
-      signal: options.signal,
+      recursionLimit,
+      signal: effectiveSignal,
     } as any);
 
     // Track what we've yielded to avoid duplicates
@@ -517,6 +702,50 @@ export async function* streamAgentResponse(
     // Track the last set of messages so we can persist the raw assistant/tool
     // transcript for the next user turn.
     let lastStepMessages: any[] | null = null;
+
+    const triggerBudgetExceeded = (): AgentStreamChunk => {
+      budgetExceeded = true;
+      budgetAbortController?.abort();
+      budgetExceededYielded = true;
+      return {
+        type: 'budget_exceeded',
+        reason: 'token_budget',
+        limit: tokenBudget,
+        usage: cumulativeUsage,
+      };
+    };
+
+    function* emitToolResult(msg: any): Generator<AgentStreamChunk, boolean> {
+      const toolCallId = msg.tool_call_id || '';
+      if (!toolCallId || yieldedToolResults.has(toolCallId)) return false;
+
+      yieldedToolResults.add(toolCallId);
+      const result = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content);
+
+      const atBudgetLimit = tokenBudget > 0 && cumulativeUsage.totalTokens >= tokenBudget;
+      if (atBudgetLimit) {
+        budgetExceeded = true;
+        budgetAbortController?.abort();
+      }
+
+      yield {
+        type: 'tool_result',
+        toolCall: {
+          id: toolCallId,
+          name: msg.name || 'tool',
+          args: {},
+          result,
+          status: 'completed',
+        },
+      };
+      // After tool result, decrement pending count
+      pendingToolCalls = Math.max(0, pendingToolCalls - 1);
+      if (atBudgetLimit) {
+        yield triggerBudgetExceeded();
+        return true;
+      }
+      return false;
+    }
 
     for await (const event of stream) {
       if (options.signal?.aborted) {
@@ -559,8 +788,47 @@ export async function* streamAgentResponse(
 
         // AIMessageChunk - streaming text tokens
         if (msgType === 'ai' || msgType === 'AIMessage' || msgType === 'AIMessageChunk') {
-          const rawContent = msg.content;
+          const msgKey = msg.id ? String(msg.id) : `anon-ai-${lastProcessedMsgCount}`;
+          allModelStepKeys.add(msgKey);
+
+          // If a prior tool completed and remaining budget is zero, halt before another model turn can run
+          if (
+            tokenBudget > 0 &&
+            cumulativeUsage.totalTokens >= tokenBudget &&
+            hasSeenToolCallThisTurn &&
+            pendingToolCalls === 0
+          ) {
+            yield triggerBudgetExceeded();
+            return;
+          }
+
+          const rawUsageObj = extractRawUsageObject(msg);
+          const msgUsage = extractMessageUsage(msg);
+          const isDeltaProvider =
+            msg.response_metadata?.model_provider === 'google-genai' ||
+            msg.response_metadata?.model_provider === 'google_genai';
+          if (recordUsageForMessage(msgKey, rawUsageObj, msgUsage, { isDelta: isDeltaProvider })) {
+            yield { type: 'usage', usage: cumulativeUsage };
+            if (tokenBudget > 0 && cumulativeUsage.totalTokens > tokenBudget) {
+              yield triggerBudgetExceeded();
+              return;
+            }
+          }
+
           const toolCalls = msg.tool_calls || [];
+
+          // A tool call hands control back to the graph after this event. Abort before
+          // yielding it when the just-completed model step exhausted the budget: an
+          // async consumer may otherwise pause here while LangGraph starts the next
+          // model node.
+          const exhaustsBudgetBeforeToolCall =
+            toolCalls.length > 0 && tokenBudget > 0 && cumulativeUsage.totalTokens >= tokenBudget;
+          if (exhaustsBudgetBeforeToolCall) {
+            budgetExceeded = true;
+            budgetAbortController?.abort();
+          }
+
+          const rawContent = msg.content;
 
           // Handle content that can be string or array of content blocks
           let content: string = '';
@@ -603,7 +871,7 @@ export async function* streamAgentResponse(
             hasSeenToolCallThisTurn = true;
             pendingToolCalls += toolCalls.length;
             for (const tc of toolCalls) {
-              const toolId = tc.id || `tool-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+              const toolId = tc.id || `tool-${crypto.randomUUID()}`;
               if (!yieldedToolCalls.has(toolId)) {
                 yieldedToolCalls.add(toolId);
                 let parsedArgs: Record<string, any>;
@@ -623,29 +891,16 @@ export async function* streamAgentResponse(
                 };
               }
             }
+            if (exhaustsBudgetBeforeToolCall) {
+              yield triggerBudgetExceeded();
+              return;
+            }
           }
         }
 
         // ToolMessage in messages mode
-        if (msgType === 'tool' || msgType === 'ToolMessage') {
-          const toolCallId = msg.tool_call_id || '';
-          if (toolCallId && !yieldedToolResults.has(toolCallId)) {
-            yieldedToolResults.add(toolCallId);
-            const result =
-              typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content);
-            yield {
-              type: 'tool_result',
-              toolCall: {
-                id: toolCallId,
-                name: msg.name || 'tool',
-                args: {},
-                result: result,
-                status: 'completed',
-              },
-            };
-            // After tool result, decrement pending count
-            pendingToolCalls = Math.max(0, pendingToolCalls - 1);
-          }
+        if ((msgType === 'tool' || msgType === 'ToolMessage') && (yield* emitToolResult(msg))) {
+          return;
         }
       }
 
@@ -656,16 +911,38 @@ export async function* streamAgentResponse(
           lastStepMessages = stepMessages;
         }
 
-        // Process new messages for tool calls/results we might have missed
+        // Process new messages for tool calls/results/usage we might have missed
         for (let i = lastProcessedMsgCount; i < stepMessages.length; i++) {
           const msg = stepMessages[i];
           const msgType = msg._getType?.() || msg.type || 'unknown';
 
+          if (msgType === 'ai' || msgType === 'AIMessage' || msgType === 'AIMessageChunk') {
+            const msgKey = msg.id ? String(msg.id) : `anon-ai-${i}`;
+            allModelStepKeys.add(msgKey);
+            const rawUsageObj = extractRawUsageObject(msg);
+            const msgUsage = extractMessageUsage(msg);
+            if (recordUsageForMessage(msgKey, rawUsageObj, msgUsage, { isSnapshot: true })) {
+              yield { type: 'usage', usage: cumulativeUsage };
+              if (tokenBudget > 0 && cumulativeUsage.totalTokens > tokenBudget) {
+                yield triggerBudgetExceeded();
+                return;
+              }
+            }
+          }
+
           // Catch tool calls from values mode (backup)
           if ((msgType === 'ai' || msgType === 'AIMessage') && !yieldedToolCalls.size) {
             const toolCalls = msg.tool_calls || [];
+            if (
+              toolCalls.length > 0 &&
+              tokenBudget > 0 &&
+              cumulativeUsage.totalTokens >= tokenBudget
+            ) {
+              yield triggerBudgetExceeded();
+              return;
+            }
             for (const tc of toolCalls) {
-              const toolId = tc.id || `tool-${Date.now()}`;
+              const toolId = tc.id || `tool-${crypto.randomUUID()}`;
               if (!yieldedToolCalls.has(toolId)) {
                 pendingToolCalls++;
                 yieldedToolCalls.add(toolId);
@@ -683,24 +960,8 @@ export async function* streamAgentResponse(
           }
 
           // Catch tool results from values mode (backup)
-          if (msgType === 'tool' || msgType === 'ToolMessage') {
-            const toolCallId = msg.tool_call_id || '';
-            if (toolCallId && !yieldedToolResults.has(toolCallId)) {
-              yieldedToolResults.add(toolCallId);
-              const result =
-                typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content);
-              yield {
-                type: 'tool_result',
-                toolCall: {
-                  id: toolCallId,
-                  name: msg.name || 'tool',
-                  args: {},
-                  result: result,
-                  status: 'completed',
-                },
-              };
-              pendingToolCalls = Math.max(0, pendingToolCalls - 1);
-            }
+          if ((msgType === 'tool' || msgType === 'ToolMessage') && (yield* emitToolResult(msg))) {
+            return;
           }
         }
 
@@ -713,7 +974,28 @@ export async function* streamAgentResponse(
       return;
     }
 
+    if (budgetExceeded) {
+      if (!budgetExceededYielded) {
+        budgetExceededYielded = true;
+        yield {
+          type: 'budget_exceeded',
+          reason: 'token_budget',
+          limit: tokenBudget,
+          usage: cumulativeUsage,
+        };
+      }
+      return;
+    }
+
     debugLog('stream', 'stream completed normally, yielding done');
+
+    const hasMissingStepUsage =
+      allModelStepKeys.size > 0 &&
+      Array.from(allModelStepKeys).some((key) => !usageByMsgKey.has(key));
+
+    // Budget enforcement is unavailable only for budgeted turns. Usage
+    // completeness is separately reported below for honest UI totals.
+    const usageUnavailable = tokenBudget > 0 && hasMissingStepUsage;
 
     yield {
       type: 'done',
@@ -721,9 +1003,41 @@ export async function* streamAgentResponse(
         options.captureHistory && lastStepMessages
           ? serializeAgentHistoryMessages(lastStepMessages, formattedMessages.length)
           : undefined,
+      ...(cumulativeUsage.totalTokens > 0 ? { usage: cumulativeUsage } : {}),
+      ...(usageUnavailable ? { usageUnavailable: true } : {}),
+      ...(hasMissingStepUsage ? { usageIncomplete: true } : {}),
     };
   } catch (error) {
+    if (options.signal?.aborted) {
+      yield { type: 'cancelled' };
+      return;
+    }
+    if (budgetExceeded) {
+      if (!budgetExceededYielded) {
+        budgetExceededYielded = true;
+        yield {
+          type: 'budget_exceeded',
+          reason: 'token_budget',
+          limit: tokenBudget,
+          usage: cumulativeUsage,
+        };
+      }
+      return;
+    }
     if (isAbortError(error, options.signal)) {
+      yield { type: 'cancelled' };
+      return;
+    }
+    if (isRecursionLimitError(error)) {
+      yield {
+        type: 'budget_exceeded',
+        reason: 'max_iterations',
+        limit: normalizeMaxIterations(maxIterations),
+        usage: cumulativeUsage,
+      };
+      return;
+    }
+    if (isAbortError(error, effectiveSignal)) {
       yield { type: 'cancelled' };
       return;
     }
@@ -736,6 +1050,8 @@ export async function* streamAgentResponse(
       type: 'error',
       error: message,
     };
+  } finally {
+    cleanupAbortListener?.();
   }
 }
 
