@@ -684,8 +684,12 @@ export function applyPythonLexicalBindings(
    *  a method body skips its enclosing class bodies, and a `global` or
    *  `nonlocal` directive sends the name to the scope it names. Positions
    *  count only in the code that runs the read: once the walk leaves the
-   *  function that holds it, the outer scopes have finished running and
-   *  every binding there counts. */
+   *  function or generator expression that holds it, the outer scopes may
+   *  have run on, so every binding there counts. */
+  /** A function or generator expression runs its body when it is called or
+   *  advanced, not where it is written. */
+  const runsLater = (env: Environment): boolean =>
+    env.kind === 'Function' || env.node.type === 'generator_expression';
   const namesTypingMember = (
     from: Environment,
     written: string,
@@ -716,7 +720,7 @@ export function applyPythonLexicalBindings(
         }
         const owner = ownerFor(env, head);
         if (owner !== env) {
-          if (env.kind === 'Function') position = undefined;
+          if (runsLater(env)) position = undefined;
           env = owner;
         }
       }
@@ -730,7 +734,7 @@ export function applyPythonLexicalBindings(
       const named = claimsNamed(env, head);
       const claims = named?.filter(visible).length ?? 0;
       if (named === undefined || (claims === 0 && env.kind !== 'Function')) {
-        if (runtime && env.kind === 'Function') position = undefined;
+        if (runtime && runsLater(env)) position = undefined;
         env = env.parent;
         continue;
       }

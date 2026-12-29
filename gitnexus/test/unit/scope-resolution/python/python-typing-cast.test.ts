@@ -211,4 +211,31 @@ for value in [1, 2]:
     // The class body runs on every iteration; the second one calls project_cast.
     expect(castBindings(source)).toEqual([]);
   });
+
+  it('reads cast in a generator expression when it is advanced, not where it is written', () => {
+    const rebound = `from typing import cast
+from tools import project_cast
+class Repo: pass
+g = ((r := cast(Repo, x)) for x in [1])
+cast = project_cast
+l = [(s := cast(Repo, x)) for x in [1]]
+next(g)
+`;
+    // next(g) calls project_cast. The list comprehension runs where it stands,
+    // but by then cast is project_cast too.
+    expect(castBindings(rebound)).toEqual([]);
+    const imported = `class Repo: pass
+g = ((r := cast(Repo, x)) for x in [1])
+from typing import cast
+next(g)
+`;
+    expect(castBindings(imported)).toEqual(['r@2 Repo']);
+    const eager = `from typing import cast
+from tools import project_cast
+class Repo: pass
+l = [(r := cast(Repo, x)) for x in [1]]
+cast = project_cast
+`;
+    expect(castBindings(eager)).toEqual(['r@4 Repo']);
+  });
 });
