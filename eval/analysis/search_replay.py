@@ -59,10 +59,15 @@ def _file_set(values: list[str]) -> set[str]:
     return set(values)
 
 
-def score_search_replay(archive: dict) -> dict:
+def _display_index(paths: set[str]) -> dict[str, list[str]]:
     files: dict[str, list[str]] = {}
-    for path in _file_set(archive["files"]):
+    for path in paths:
         files.setdefault(_display_path(path), []).append(path)
+    return files
+
+
+def score_search_replay(archive: dict) -> dict:
+    files = _display_index(_file_set(archive["files"]))
     totals = {arm: {"top1": 0, "top5": 0, "stdout_bytes": 0} for arm in ("stock", "compact")}
     paired = {}
     missing = {}
