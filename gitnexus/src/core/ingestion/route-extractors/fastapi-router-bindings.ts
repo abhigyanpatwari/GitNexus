@@ -178,13 +178,16 @@ export function routerPrefixLiteral(node: Parser.SyntaxNode): string | undefined
   return /^(?:f|fr|rf)(["'])([^"'\\{}]*)\1$/i.exec(node.text)?.[2];
 }
 
+function keywordValue(call: Parser.SyntaxNode, name: string): Parser.SyntaxNode | undefined {
+  const keyword = argumentsOf(call).find(
+    (arg) => arg.type === 'keyword_argument' && arg.childForFieldName('name')?.text === name,
+  );
+  return keyword?.childForFieldName('value') ?? undefined;
+}
+
 /** Literal `prefix=` of a call: `''` without one, `undefined` when its value is not known. */
 function prefixOf(call: Parser.SyntaxNode): string | undefined {
-  const value = argumentsOf(call)
-    .find(
-      (arg) => arg.type === 'keyword_argument' && arg.childForFieldName('name')?.text === 'prefix',
-    )
-    ?.childForFieldName('value');
+  const value = keywordValue(call, 'prefix');
   return value ? routerPrefixLiteral(value) : '';
 }
 
@@ -214,10 +217,14 @@ function visibleScopes(node: Parser.SyntaxNode): (number | undefined)[] {
 /** Every import, assignment and parameter in the file, by name and in source order. */
 function collectBindings(root: Parser.SyntaxNode): Map<string, Binding[]> {
   const bindings = new Map<string, Binding[]>();
+  // Scope that a name belongs to after `global` or `nonlocal`, by scope and name.
+  const declared = new Map<string, number | undefined>();
   const bind = (name: string | undefined, node: Parser.SyntaxNode, value?: Partial<Binding>) => {
     if (!name) return;
     // `self.app` belongs to an object, so every function can reach it.
-    const scope = name.includes('.') ? undefined : visibleScopes(node)[0];
+    const own = name.includes('.') ? undefined : visibleScopes(node)[0];
+    const key = `${own}:${name}`;
+    const scope = declared.has(key) ? declared.get(key) : own;
     const known = bindings.get(name) ?? [];
     known.push({ index: node.startIndex, scope, ...value });
     bindings.set(name, known);
@@ -226,8 +233,14 @@ function collectBindings(root: Parser.SyntaxNode): Map<string, Binding[]> {
     'import_from_statement',
     'assignment',
     'parameters',
+    'global_statement',
+    'nonlocal_statement',
   ])) {
-    if (node.type === 'assignment') {
+    if (node.type === 'global_statement' || node.type === 'nonlocal_statement') {
+      const [own, around] = visibleScopes(node);
+      const owner = node.type === 'nonlocal_statement' ? around : undefined;
+      for (const name of node.namedChildren) declared.set(`${own}:${name.text}`, owner);
+    } else if (node.type === 'assignment') {
       const router = constructorCall(node, 'APIRouter');
       const isApp = constructorCall(node, 'FastAPI') !== undefined;
       bind(node.childForFieldName('left')?.text, node, { router, isApp });
@@ -288,7 +301,7 @@ export function routerConstructorPrefix(
 
 /** Text of the router a call includes: `<module>.router` or a bare name. */
 function includedRouter(call: Parser.SyntaxNode): string | undefined {
-  const [router] = argumentsOf(call);
+  const router = keywordValue(call, 'router') ?? argumentsOf(call)[0];
   if (router?.type === 'identifier') return router.text;
   if (router?.type !== 'attribute') return undefined;
   const owner = router.childForFieldName('object');

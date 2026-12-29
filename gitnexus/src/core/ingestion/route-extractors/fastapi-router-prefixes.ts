@@ -67,9 +67,9 @@ export function mergeMountPrefixes(
  * routers it includes, and resolution is per file rather than per variable:
  * `api_router = APIRouter(); api_router.include_router(x.router)` does not
  * pass through, and a prefixed `api_router.include_router(...)` is treated
- * as a root mount. An unprefixed include from any other host adds an empty
- * prefix when the same app also mounts that router with one; otherwise it only
- * lets the router's own `APIRouter(prefix=...)` reach its children.
+ * as a root mount. A router that one app serves both with and without a prefix,
+ * directly or through other routers, also gets an empty prefix. Any other
+ * unprefixed include only lets an `APIRouter(prefix=...)` reach the children.
  */
 export function resolveFastAPIRouterPrefixes(
   files: Iterable<string>,
@@ -112,8 +112,8 @@ export function resolveFastAPIRouterPrefixes(
     { target: string; prefix: string; include: ExtractedRouterInclude }[]
   >();
   const bareMounts = new Set<string>();
-  // Which kinds of mount a file's live apps, or any one other host, make of a target.
-  const mountKinds = new Map<string, { target: string; bare: boolean; prefixed: boolean }>();
+  // Direct mounts, grouped by the file's live apps or by any one other host.
+  const mountsByHost = new Map<string, { file: string; prefixed: boolean }[]>();
 
   for (const inc of includes) {
     const source = inc.filePath.replace(/\\/g, '/');
@@ -134,10 +134,10 @@ export function resolveFastAPIRouterPrefixes(
       continue;
     }
 
-    const mountKey = `${source}\0${inc.hostIsApp ? '' : inc.host}\0${target}`;
-    const kinds = mountKinds.get(mountKey) ?? { target, bare: false, prefixed: false };
-    kinds[inc.prefix ? 'prefixed' : 'bare'] = true;
-    mountKinds.set(mountKey, kinds);
+    const hostKey = `${source}\0${inc.hostIsApp ? '' : inc.host}`;
+    const mounts = mountsByHost.get(hostKey) ?? [];
+    mounts.push({ file: target, prefixed: inc.prefix !== '' });
+    mountsByHost.set(hostKey, mounts);
     if (inc.prefix) {
       const prefixes = prefixesByFile.get(target) ?? new Set<string>();
       prefixes.add(inc.prefix);
@@ -148,11 +148,27 @@ export function resolveFastAPIRouterPrefixes(
     }
   }
 
-  // Apps that mount a router both with and without a prefix serve both paths:
-  // record the bare mount as an empty prefix. A bare mount on another host, often
-  // a test app, still gives way to the prefixed one.
-  for (const { target, bare, prefixed } of mountKinds.values()) {
-    if (bare && prefixed) prefixesByFile.get(target)?.add('');
+  // A router that the same host serves both with and without a prefix keeps both
+  // paths: record the bare one as an empty prefix. A bare mount on another host,
+  // often a test app, still gives way to the prefixed one.
+  for (const mounts of mountsByHost.values()) {
+    const bare = new Set<string>();
+    const prefixed = new Set<string>();
+    const stack = [...mounts];
+    for (let mount = stack.pop(); mount; mount = stack.pop()) {
+      const seen = mount.prefixed ? prefixed : bare;
+      if (seen.has(mount.file)) continue;
+      seen.add(mount.file);
+      const below = mount.prefixed || Boolean(constructorPrefixByFile.get(mount.file));
+      for (const edge of childIncludes.get(mount.file) ?? [])
+        stack.push({ file: edge.target, prefixed: below || edge.prefix !== '' });
+    }
+    for (const file of bare) {
+      if (!prefixed.has(file)) continue;
+      const prefixes = prefixesByFile.get(file) ?? new Set<string>();
+      prefixes.add('');
+      prefixesByFile.set(file, prefixes);
+    }
   }
 
   // A router mounted without a prefix still seeds traversal (with an empty
@@ -160,17 +176,17 @@ export function resolveFastAPIRouterPrefixes(
   // own routes, it only does so when no prefixed mount targets the file.
   const roots = [
     ...[...prefixesByFile].flatMap(([file, prefixes]) =>
-      [...prefixes].map((prefix) => ({ file, prefix, keepBare: true })),
+      [...prefixes].map((prefix) => ({ file, prefix })),
     ),
     ...[...bareMounts]
       .filter((file) => !prefixesByFile.has(file))
-      .map((file) => ({ file, prefix: '', keepBare: false })),
+      .map((file) => ({ file, prefix: '' })),
   ];
   // `expanded` memoizes (file, prefix) frames so diamond-shaped include graphs
   // stay linear in distinct prefixes; the per-path `visited` set still stops
   // cycles whose edges keep growing the prefix.
   const expanded = new Set<string>();
-  for (const { file, prefix, keepBare } of roots) {
+  for (const { file, prefix } of roots) {
     const stack = [{ file, prefix, visited: new Set([file]) }];
     for (let current = stack.pop(); current; current = stack.pop()) {
       const frameKey = `${current.file}\0${current.prefix}`;
@@ -187,9 +203,8 @@ export function resolveFastAPIRouterPrefixes(
         const normalized = normalizeExtractedRoutePath(edge.prefix, parentPrefix);
         // An all-empty chain adds no prefix; record nothing so the child
         // keeps its legacy fallback, but keep walking for deeper prefixes.
-        // Below a router mounted both ways, the empty prefix is one of two.
         const joined = normalized === '/' ? '' : normalized;
-        if (joined || keepBare) {
+        if (joined) {
           const targetPrefixes = prefixesByFile.get(edge.target) ?? new Set<string>();
           targetPrefixes.add(joined);
           prefixesByFile.set(edge.target, targetPrefixes);

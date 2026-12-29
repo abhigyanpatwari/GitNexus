@@ -566,6 +566,73 @@ describe('nested FastAPI router prefix resolution — edge cases', () => {
     expect(resolved.prefixesByFile).toEqual(new Map([['main.py', new Set(['/v1'])]]));
   });
 
+  it.each([
+    'app.include_router(router=router, prefix="/v1")',
+    'app.include_router(prefix="/v1", tags=["x"], router=router)',
+    'app.include_router(router=users.router, prefix="/v1")',
+  ])('reads a router passed by keyword: %s', (call) => {
+    const resolved = resolveSources({
+      'main.py': `from api import users\nfrom api.users import router\n${call}`,
+      'api/users.py': 'router = APIRouter()',
+    });
+    expect(resolved.prefixesByFile).toEqual(new Map([['api/users.py', new Set(['/v1'])]]));
+  });
+
+  it.each([
+    [
+      'global',
+      ['def create():', '    global router', '    router = APIRouter()', 'create()'],
+      "app.include_router(router, prefix='/v1')",
+    ],
+    [
+      'nonlocal',
+      [
+        'def build(app):',
+        '    router = None',
+        '    def create():',
+        '        nonlocal router',
+        '        router = APIRouter()',
+        '    create()',
+        '    def mount():',
+      ],
+      "        app.include_router(router, prefix='/v1')",
+    ],
+  ])('follows a router created through a %s name', (_name, lines, call) => {
+    const resolved = resolveSources({
+      'main.py': ['from api.users import router', ...lines, call].join('\n'),
+      'api/users.py': 'router = APIRouter()',
+    });
+    expect(resolved.prefixesByFile).toEqual(new Map([['main.py', new Set(['/v1'])]]));
+  });
+
+  it.each([
+    [
+      'the app mounts it bare and another router includes it',
+      ['app.include_router(b.router)', "app.include_router(a.router, prefix='/v1')"],
+      ['router.include_router(b.router)'],
+      [
+        ['api/a.py', ['/v1']],
+        ['api/b.py', ['', '/v1']],
+      ],
+    ],
+    [
+      'a router includes it both ways',
+      ['app.include_router(a.router)'],
+      ['router.include_router(b.router)', "router.include_router(b.router, prefix='/x')"],
+      [['api/b.py', ['', '/x']]],
+    ],
+  ])('keeps the bare path of a router when %s', (_name, mounts, includes, expected) => {
+    const resolved = resolveSources({
+      'main.py': ['from api import a', 'from api import b', 'app = FastAPI()', ...mounts].join(
+        '\n',
+      ),
+      'api/a.py': ['from api import b', 'router = APIRouter()', ...includes].join('\n'),
+      'api/b.py': 'router = APIRouter()',
+    });
+    const actual = [...resolved.prefixesByFile].map(([file, set]) => [file, [...set].sort()]);
+    expect(actual.sort()).toEqual(expected);
+  });
+
   it('does not give a method the router of the class around it', () => {
     const resolved = resolveSources({
       'main.py': [
@@ -876,8 +943,8 @@ describe('extractFastAPIRouterBindings — negative cases', () => {
   });
 
   it('does not capture include_router calls with a non-string prefix', () => {
-    // Only a string literal can be read as the prefix value. Variables,
-    // f-strings and concatenations are not resolvable at parse time.
+    // Only fixed strings can be read. Variables, f-strings with placeholders
+    // and `+` expressions are not known at parse time.
     const { includes } = run(
       'main.py',
       ['app.include_router(users.router, prefix=PREFIX_USERS)', ''].join('\n'),
