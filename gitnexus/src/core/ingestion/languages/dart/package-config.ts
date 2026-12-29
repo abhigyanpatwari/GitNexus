@@ -156,7 +156,8 @@ function packageLanguageVersion(content: string): string | null {
  * be captured successfully before this config can be published.
  *
  * Acquisition assumes a stable, trusted workspace, like the source-file reader.
- * Static symlinks/junctions are excluded and observed file changes are rejected;
+ * The root may be a symlink/junction. Static ones below it are excluded, and
+ * observed file changes are rejected;
  * these checks do not provide a sandbox or an atomic view of a mutating tree.
  * Once returned, resolution uses only this compact map, on every operating system.
  */
