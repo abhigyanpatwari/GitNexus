@@ -21,8 +21,9 @@ def use(value):
     a = cast(Repo, value)
     b = typing.cast(Repo, value)
     c = t.cast(Repo, value)
+    d = cast_ext(Repo, value)
 `;
-    expect(castBindings(source)).toEqual(['a@7 Repo', 'b@8 Repo', 'c@9 Repo']);
+    expect(castBindings(source)).toEqual(['a@7 Repo', 'b@8 Repo', 'c@9 Repo', 'd@10 Repo']);
   });
 
   it('keeps typing_extensions.cast too', () => {
@@ -55,6 +56,95 @@ def cast(kind, value):
     return value
 def use(value):
     a = cast(Repo, value)
+`;
+    expect(castBindings(source)).toEqual([]);
+  });
+
+  it('follows a cast imported under another name, but not a project function of that name', () => {
+    const source = `from typing import cast as narrow
+from tools import narrowed
+class Repo: pass
+def use(value):
+    a = narrow(Repo, value)
+    b = narrowed(Repo, value)
+`;
+    expect(castBindings(source)).toEqual(['a@5 Repo']);
+  });
+
+  it('keeps a forward reference or a subscript as the cast type', () => {
+    const source = `from typing import Optional, cast
+class Repo: pass
+def use(value):
+    a = cast("Repo", value)
+    b = cast(Optional[Repo], value)
+`;
+    expect(castBindings(source)).toEqual(['a@4 "Repo"', 'b@5 Optional[Repo]']);
+  });
+
+  it('reads cast where the call runs, not after a later rebinding', () => {
+    const source = `from typing import cast
+class Repo: pass
+def use(value):
+    a = cast(Repo, value)
+    cast = None
+cast = len
+b = cast(Repo, value)
+`;
+    // Inside \`use\`, \`cast\` is local: the later assignment makes the call an
+    // UnboundLocalError, so no binding. At module level the call at line 7
+    // runs after \`cast = len\`, so no binding either.
+    expect(castBindings(source)).toEqual([]);
+  });
+
+  it('keeps a cast that a later module rebinding does not reach yet', () => {
+    const source = `from typing import cast
+class Repo: pass
+a = cast(Repo, 1)
+cast = len
+`;
+    expect(castBindings(source)).toEqual(['a@3 Repo']);
+  });
+
+  it('follows global and nonlocal directives to the typing import', () => {
+    const source = `from typing import cast
+class Repo: pass
+def use(value):
+    global cast
+    a = cast(Repo, value)
+def outer(value):
+    from typing import cast
+    def inner():
+        nonlocal cast
+        b = cast(Repo, value)
+`;
+    expect(castBindings(source)).toEqual(['a@5 Repo', 'b@10 Repo']);
+  });
+
+  it('skips the class body when a method reads cast', () => {
+    const source = `from typing import cast
+from tools import cast as project_cast
+class Repo: pass
+class Service:
+    cast = project_cast
+    def run(self, value):
+        a = cast(Repo, value)
+class Other:
+    from typing import cast
+    def run(self, value):
+        b = cast(Repo, value)
+`;
+    // \`Service.run\` reads the module's typing cast; \`Other.run\` cannot see the
+    // class-body import, and the module's cast is typing's too.
+    expect(castBindings(source)).toEqual(['a@7 Repo', 'b@11 Repo']);
+  });
+
+  it('does not use a class-body typing import from a method', () => {
+    const source = `from tools import cast
+class Repo: pass
+class Service:
+    from typing import cast
+    def run(self, value):
+        a = cast(Repo, value)
 `;
     expect(castBindings(source)).toEqual([]);
   });

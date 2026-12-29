@@ -36,3 +36,26 @@ def rebound_after_cast(value: object):
     r = Other()
     return r.run()
 
+
+from typing import Optional, cast as narrow
+
+
+def alias_cast(value: object):
+    r = narrow(Repo, value)
+    return r.save()
+
+
+def forward_ref_cast(value: object):
+    r = cast("Repo", value)
+    return r.save()
+
+
+def optional_cast(value: object):
+    r = cast(Optional[Repo], value)
+    return r.save()
+
+
+def global_cast(value: object):
+    global cast
+    r = cast(Repo, value)
+    return r.save()

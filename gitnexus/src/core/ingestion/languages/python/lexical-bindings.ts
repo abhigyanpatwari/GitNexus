@@ -661,20 +661,47 @@ export function applyPythonLexicalBindings(
     namesTypingMember(from, written, 'Self', at);
   /** Is `written` (`cast`, `typing.cast`, or an alias of either) the member
    *  `name` of typing or typing_extensions as seen from `from`? The same
-   *  import rule as `namesTypingSelf`. */
+   *  import rule as `namesTypingSelf`.
+   *
+   *  With `runtime`, `written` is a name read by running code, such as the
+   *  callee of `cast(...)`, so the lookup follows Python's runtime scoping:
+   *  a method body skips its enclosing class bodies, and a `global` or
+   *  `nonlocal` directive sends the name to the scope it names. Positions
+   *  count only in the code that runs the read: once the walk leaves the
+   *  function that holds it, the outer scopes have finished running and
+   *  every binding there counts. */
   const namesTypingMember = (
     from: Environment,
     written: string,
     name: string,
     at?: Range,
+    runtime = false,
   ): boolean => {
     const [head = '', member] = pythonAnnotationNames(written);
-    const visible = (claim: NameClaim) => at === undefined || availableAt(claim, at);
-    for (let env: Environment | undefined = from; env; env = env.parent) {
+    let position = at;
+    let env: Environment | undefined = from;
+    while (env) {
+      if (runtime) {
+        if (env !== from && env.kind === 'Class') {
+          env = env.parent;
+          continue;
+        }
+        const owner = ownerFor(env, head);
+        if (owner !== env) {
+          if (env.kind === 'Function') position = undefined;
+          env = owner;
+        }
+      }
+      const visibleAt = position;
+      const visible = (claim: NameClaim) =>
+        visibleAt === undefined || availableAt(claim, visibleAt);
       const named = claimsNamed(env, head);
-      if (named === undefined) continue;
-      const claims = named.filter(visible).length;
-      if (claims === 0 && env.kind !== 'Function') continue;
+      const claims = named?.filter(visible).length ?? 0;
+      if (named === undefined || (claims === 0 && env.kind !== 'Function')) {
+        if (runtime && env.kind === 'Function') position = undefined;
+        env = env.parent;
+        continue;
+      }
       const imports = (env.imports.get(head) ?? []).filter(({ claim }) => visible(claim));
       return (
         claims > 0 &&
@@ -801,7 +828,17 @@ export function applyPythonLexicalBindings(
       const castCallee = match['@_typing-cast'];
       if (castCallee !== undefined) {
         const site = byRange.get(key(castCallee.range));
-        if (!site || !namesTypingMember(environmentAt(site), castCallee.text, 'cast')) return false;
+        if (
+          !site ||
+          !namesTypingMember(
+            environmentAt(site),
+            castCallee.text,
+            'cast',
+            mapRange(castCallee.range),
+            true,
+          )
+        )
+          return false;
       }
       // Any function may have rebound a `global`-written module variable, so
       // no single assignment proves its value type. Annotations still apply.
