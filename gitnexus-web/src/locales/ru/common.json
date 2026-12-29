@@ -3,6 +3,8 @@
     "name": "GitNexus",
     "nexusAI": "Nexus AI"
   },
+  "updateBanner": "Доступен GitNexus {{latest}} — на этом сервере запущен {{installed}}.",
+  "updateBannerDismiss": "Не уведомлять об обновлениях",
   "actions": {
     "cancel": "Отменить",
     "dismiss": "Отклонить",
