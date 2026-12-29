@@ -97,6 +97,31 @@ describe('direct CLI tool commands', () => {
     process.exitCode = undefined;
   });
 
+  it.each([
+    ['queryCommand', ['auth']],
+    ['contextCommand', ['auth']],
+    ['impactCommand', ['auth']],
+    ['cypherCommand', ['MATCH (n) RETURN n']],
+    ['traceCommand', ['a', 'b']],
+    ['detectChangesCommand', []],
+    ['checkCommand', []],
+  ] as const)('%s resolves --repo . before calling the backend', async (command, args) => {
+    vi.doMock('../../src/cli/repo-option.js', () => ({
+      resolveRepoOption: async (repo?: string) => (repo === '.' ? '/work/shop' : repo),
+    }));
+    try {
+      callToolMock.mockResolvedValue({ cycles: [], cycleCount: 0 });
+      const tool = (await import('../../src/cli/tool.js')) as unknown as Record<
+        string,
+        (...input: unknown[]) => Promise<void>
+      >;
+      await tool[command](...args, { repo: '.', cycles: true });
+      expect(callToolMock.mock.calls[0][1]).toMatchObject({ repo: '/work/shop' });
+    } finally {
+      vi.doUnmock('../../src/cli/repo-option.js');
+    }
+  });
+
   it('dispatches circular-import checks and fails CI when cycles exist', async () => {
     callToolMock.mockResolvedValue({
       status: 'cycles_found',
