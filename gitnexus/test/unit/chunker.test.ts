@@ -5,6 +5,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
   characterChunk,
   iterateCharacterChunks,
+  sliceUtf16Overlap,
 } from '../../src/core/embeddings/character-chunk.js';
 
 const toWellFormed = (text: string): string =>
@@ -31,6 +32,7 @@ const assertUtf16SafeChunks = (
       startLine + content.slice(0, Math.max(chunk.endOffset, 1) - 1).split('\n').length - 1,
     );
     expect(chunk.startOffset).toBeLessThanOrEqual(covered);
+    expect(chunk.endOffset).toBeGreaterThan(covered);
     covered = chunk.endOffset;
   }
 };
@@ -241,10 +243,25 @@ describe('characterChunk', () => {
     const source = `${'x'.repeat(1079)}\u{1F600}-\u{1F60E}" }${'y'.repeat(800)}`;
     const chunks = [...iterateCharacterChunks(source, 1, 1, 1200, 120)];
     expect(chunks.length).toBeGreaterThan(1);
-    const firstCode = chunks[1].text.charCodeAt(0);
-    expect(firstCode >= 0xdc00 && firstCode <= 0xdfff).toBe(false);
-    expect(chunks[1].startOffset).toBeLessThanOrEqual(1079);
+    expect(chunks[1].startOffset).toBe(1079);
+    expect(chunks[1].text.startsWith('😀')).toBe(true);
     assertUtf16SafeChunks(source, chunks, 1);
+  });
+
+  it('extends an overlap only when its start splits a surrogate pair', () => {
+    expect(sliceUtf16Overlap('a😀";', 3)).toBe('😀";');
+    expect(sliceUtf16Overlap('a\uDE00";', 3)).toBe('\uDE00";');
+  });
+
+  it('keeps a lone high surrogate within a one-unit window', () => {
+    const chunks = characterChunk('\uD83Dx', 1, 1, 1, 0);
+    expect(chunks.map((chunk) => chunk.text)).toEqual(['\uD83D', 'x']);
+  });
+
+  it('skips an overlap-only window when the next character needs two units', () => {
+    const chunks = characterChunk('ab😀', 1, 1, 2, 1);
+    expect(chunks.map((chunk) => chunk.text)).toEqual(['ab', '😀']);
+    assertUtf16SafeChunks('ab😀', chunks, 1);
   });
 
   it.each([0, 1])(
