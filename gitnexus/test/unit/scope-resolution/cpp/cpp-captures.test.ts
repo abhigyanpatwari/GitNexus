@@ -19,6 +19,7 @@ import {
   splitIntegerLiteral,
 } from '../../../../src/core/ingestion/languages/cpp/integer-literal.js';
 import { emitCppScopeCaptures } from '../../../../src/core/ingestion/languages/cpp/captures.js';
+import { mentionsBaseParameter } from '../../../../src/core/ingestion/languages/cpp/template-parameters.js';
 import { decodeReceiverChain } from '../../../../src/core/ingestion/utils/receiver-chain-codec.js';
 import { cppIndexDeclarations } from '../../../../src/core/ingestion/languages/cpp/index-declarations.js';
 import { cppProvider } from '../../../../src/core/ingestion/languages/c-cpp.js';
@@ -45,6 +46,34 @@ function allMatches(src: string, predicate: (tags: string[]) => boolean, filePat
 }
 
 // ── Scopes ──────────────────────────────────────────────────────────────────
+
+describe('C++ template parameter tokens', () => {
+  it('distinguishes qualified names and literals from actual uses', () => {
+    for (const [argument, name] of [
+      ['q::template T<int>', 'T'],
+      ['q:: /* qualifier */ template T<int>', 'T'],
+      ['p->template T<int>()', 'T'],
+      ['sizeof(p->T)', 'T'],
+      ['v.template T<int>()', 'T'],
+      ["L'x'", 'L'],
+      ["u8'x'", 'u8'],
+      ["U'x'", 'U'],
+      ["u'x'", 'u'],
+      ['sizeof(u8"Cat")', 'u8'],
+      ['sizeof(R"(Cat)")', 'R'],
+      ["'x'_suffix", '_suffix'],
+      ['1.e3', 'e3'],
+      ['1.f', 'f'],
+      ['0xA.p2', 'p2'],
+      ["1'024u", 'u'],
+    ]) {
+      expect(mentionsBaseParameter(argument, name), argument).toBe(false);
+      expect(mentionsBaseParameter(`Pair<${argument}, ${name}>`, name), argument).toBe(true);
+    }
+    expect(mentionsBaseParameter('q::template Box<T>', 'T')).toBe(true);
+    expect(mentionsBaseParameter('p->template get<T>()', 'T')).toBe(true);
+  });
+});
 
 describe('C++ integer literal suffixes', () => {
   it('parses separated template arguments and preserves invalid or negative array bounds', () => {
@@ -1480,6 +1509,23 @@ describe('C++ argument value categories and multi-level qualifiers (#4418)', () 
           m['@reference.parameter-type-classes'] !== undefined,
       )
       .map((m) => JSON.parse(m['@reference.parameter-type-classes']?.text ?? '[]'));
+
+  it('captures only the terminal template arguments of a qualified type', () => {
+    const classes = argClasses(
+      `void probe() {
+        Outer<int>::Wrap<Cat> v;
+        target(v, Outer<int>::Wrap<Cat>{}, Outer<int>::Plain{}, Wrap<q::Cat>{});
+      }`,
+      'target',
+    );
+    expect(
+      classes[0].map((type: { templateArguments?: string[] }) => type.templateArguments),
+    ).toEqual([['Cat'], ['Cat'], undefined, ['q::Cat']]);
+    expect(classes[0].slice(0, 2)).toMatchObject([
+      { base: 'Outer<int>::Wrap' },
+      { base: 'Outer<int>::Wrap' },
+    ]);
+  });
 
   it('preserves the distinction between ordinary unary calls and explicit template arguments', () => {
     const classes = argClasses('void probe(int x) { forward(x); forward<long>(x); }', 'forward');

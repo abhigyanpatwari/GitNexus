@@ -7,14 +7,26 @@ import type { CppParameterKind } from './integer-literal.js';
 export function mentionsBaseParameter(argument: string, name: string) {
   if (!argument.includes(name)) return false;
   const text = withoutTypeComments(argument);
-  const code = Array.from(syntaxOffsets(text), (offset) => text[offset]).join('');
+  const code = new Set(syntaxOffsets(text));
   let qualified = false;
-  // Keep the suffix in the same token as the digits in e.g. Box<5u>.
-  for (const token of code.matchAll(/::|\w+|\S/g)) {
-    if (!qualified && token[0] === name) return true;
-    qualified = token[0] === '::';
+  // A preprocessing number includes dots, exponents and suffixes. Keep
+  // literal prefixes with their quotes even though their contents are opaque.
+  const tokens = /::|->|\.?\d(?:[eEpP][+-]|[\w.'])*|\w+|\S/g;
+  for (const { 0: token, index } of text.matchAll(tokens)) {
+    // syntaxOffsets hides -> so its > cannot close a template list. A
+    // member arrow follows an expression, unlike an arrow inside a quote.
+    const arrow = token === '->' && code.has(index - 1);
+    if (!arrow && !code.has(index)) continue;
+    if (qualified && token === 'template') continue;
+    if (!qualified && token === name && !literalAffix(text, index, token)) return true;
+    qualified = token === '::' || token === '.' || arrow;
   }
   return false;
+}
+
+function literalAffix(text: string, index: number, token: string) {
+  if (/["']/.test(text[index - 1])) return true;
+  return /["']/.test(text[index + token.length]) && /^(?:u8|[uUL])?R?$/.test(token);
 }
 
 // A non-type parameter may itself have a parameter list or an array bound.

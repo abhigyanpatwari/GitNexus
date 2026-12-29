@@ -670,6 +670,237 @@ void actual() { api::both(Pair<Box<5u>, Actual>{}).run(); }`,
   });
 });
 
+describe('C++ conversions in aliased base methods', () => {
+  const result = useFixture('cpp-bound-parameter-conversions', {
+    'main.cpp': `struct Shape {};
+struct Circle : Shape {};
+template<class T> struct B {
+  void f(T);
+  void byRef(const T&);
+  void ref(T&);
+  void ptr(T*);
+  void both(T, T);
+  void numeric(T, int);
+};
+using A = B<int>;
+struct D : A {};
+struct E : D {};
+using R = B<double>;
+struct F : R {};
+using C = B<const int>;
+struct G : C {};
+using S = B<Shape>;
+struct H : S {};
+using P = B<int*>;
+struct I : P {};
+using BasePtr = B<Shape*>;
+struct J : BasePtr {};
+template<class T> struct Reference { void ref(T&); };
+using Ref = Reference<const int&>;
+struct K : Ref {};
+void collapsed() { K k; k.ref(1.5); }
+void converted() { J j; Circle* p = nullptr; j.f(p); }
+void constant() { G g; g.ref(1.5); }
+void qualified() { G g; int x; g.ptr(&x); }
+void derived() { H h; h.byRef(Circle{}); }
+void pointer() { H h; Circle* p = nullptr; h.ptr(p); }
+void nullPointer() { I i; i.f(nullptr); }
+void temporary() { D{}.f(1.5); }
+void real() { D d; d.f(1.5); }
+void promotion() { D d; d.f('a'); }
+void widened() { F f; f.f(1); }
+void indirect() { E d; d.byRef(1.5); }
+void two() { D d; d.both(4, 1.5); }
+void last() { D d; d.numeric(1.5, 1); }`,
+  });
+
+  it('checks standard conversions against a fixed class parameter', () => {
+    const f = 'Method:main.cpp:B.f#1';
+    expect(callTargets(result())).toEqual([
+      ['collapsed', 'Method:main.cpp:Reference.ref#1'],
+      ['constant', 'Method:main.cpp:B.ref#1'],
+      ['converted', f],
+      ['derived', 'Method:main.cpp:B.byRef#1'],
+      ['indirect', 'Method:main.cpp:B.byRef#1'],
+      ['last', 'Method:main.cpp:B.numeric#2'],
+      ['nullPointer', f],
+      ['pointer', 'Method:main.cpp:B.ptr#1'],
+      ['promotion', f],
+      ['qualified', 'Method:main.cpp:B.ptr#1'],
+      ['real', f],
+      ['temporary', f],
+      ['two', 'Method:main.cpp:B.both#2'],
+      ['widened', f],
+    ]);
+  });
+});
+
+describe('C++ class parameters in inherited member templates', () => {
+  const result = useFixture('cpp-aliased-member-templates', {
+    'main.cpp': `template<class> struct Box {};
+template<class, class> struct Pair {};
+template<class T, class V> struct Base {
+  template<class U> void f(Box<T>, U);
+  template<class U> void nested(Box<Box<T>>, U);
+  template<class U> void mixed(Pair<T, U>, U);
+  template<class U> void combined(T, Pair<T, V>, U);
+};
+using A = Base<int, long>;
+struct D : A {};
+void combined() { D d; d.combined(1.5, Pair<int, long>{}, 2); }
+void direct() { D d; d.f(Box<int>{}, 1.5); }
+void named() { D d; Box<int> v; d.f(v, 1); }
+void deep() { D d; d.nested(Box<Box<int>>{}, 2); }
+void mix() { D d; d.mixed(Pair<int, double>{}, 1.5); }`,
+  });
+
+  it('binds both the enclosing parameter and the method parameter', () => {
+    expect(callTargets(result())).toEqual([
+      ['combined', 'Method:main.cpp:Base.combined#3'],
+      ['deep', 'Method:main.cpp:Base.nested#2'],
+      ['direct', 'Method:main.cpp:Base.f#2'],
+      ['mix', 'Method:main.cpp:Base.mixed#2'],
+      ['named', 'Method:main.cpp:Base.f#2'],
+    ]);
+  });
+});
+
+describe('C++ factory aliases and receiver scope', () => {
+  const result = useFixture('cpp-wrapped-receiver-scope', {
+    'main.cpp': `namespace factory {
+template<class T> struct B { void f(T); void read(); };
+template<class T> struct Carrier : B<T> {};
+template<class T> using Alias = Carrier<T>;
+template<class T> Alias<T> make();
+}
+namespace client {
+struct Cat {};
+template<class T> struct Other { void read(); };
+template<class T> using Alias = Other<T>;
+void call() { auto v = factory::make<Cat>(); v.read(); }
+void method() { auto v = factory::make<Cat>(); v.f(Cat{}); }
+void qualified() { auto v = factory::make<Cat>(); v.B<Cat>::read(); }
+void chain() { factory::make<Cat>().read(); }
+}`,
+  });
+
+  it('looks up Alias in the factory and Cat at the call site', () => {
+    const read = 'Method:main.cpp:factory.B.read#0';
+    expect(callTargets(result())).toEqual([
+      ['call', factory],
+      ['call', read],
+      ['chain', factory],
+      ['chain', read],
+      ['method', factory],
+      ['method', 'Method:main.cpp:factory.B.f#1'],
+      ['qualified', factory],
+      ['qualified', read],
+    ]);
+  });
+});
+
+describe('C++ qualified template arguments in factory calls', () => {
+  const result = useFixture('cpp-qualified-terminal-arguments', {
+    'main.cpp': `struct Cat { void run(); };
+struct Dog { void run(); };
+template<class T> struct Outer {
+   template<class U> struct Wrap {};
+   struct Plain {};
+};
+namespace api {
+template<class T = Dog> T make(Outer<int>::Wrap<T>);
+}
+void direct() { api::make(Outer<int>::Wrap<Cat>{}).run(); }
+void named() { Outer<int>::Wrap<Cat> v; api::make(v).run(); }
+void stored() { auto x = api::make(Outer<int>::Wrap<Cat>{}); x.run(); }`,
+  });
+
+  it('uses Wrap<Cat> inside Outer<int> for variables and temporaries', () => {
+    const make = 'Function:main.cpp:make#1';
+    const run = 'Method:main.cpp:Cat.run#0';
+    expect(callTargets(result())).toEqual([
+      ['direct', make],
+      ['direct', run],
+      ['named', make],
+      ['named', run],
+      ['stored', make],
+      ['stored', run],
+    ]);
+  });
+});
+
+describe('C++ incompatible template bindings', () => {
+  const result = useFixture('cpp-bound-parameter-conflicts', {
+    'main.cpp': `struct Cat { void run(); };
+struct Dog { void run(); };
+template<class T> struct Outer { template<class> struct Wrap {}; };
+template<class> struct Box {};
+template<class, class> struct Pair {};
+namespace api {
+template<class T = Dog> T make(Outer<int>::Wrap<T>);
+}
+template<class T> struct Base {
+  void f(T&);
+  void ptr(T*);
+  template<class U> void boxed(Box<T>, U);
+  void mixed(T, Box<T>);
+  template<class U> void repeated(Pair<T, U>, U);
+};
+using Numbers = Base<int>;
+struct D : Numbers {};
+void incompatibleOwner() { api::make(Outer<double>::Wrap<Cat>{}).run(); }
+void wrongRef() { D d; double y = 1.5; d.f(y); }
+void wrongPtr() { D d; double* p = nullptr; d.ptr(p); }
+void wrongTemplate() { D d; d.boxed(Box<double>{}, 1); }
+void mixed() { D d; d.mixed(1.5, Box<double>{}); }
+void conflict() { D d; d.repeated(Pair<int, double>{}, 1); }`,
+  });
+
+  it('rejects incompatible outer types, pointer types and reference bindings', () => {
+    expect(callTargets(result()).filter(([, target]) => target.startsWith('Method:'))).toEqual([]);
+  });
+});
+
+describe('C++ independent names in aliased overloads', () => {
+  const result = useFixture('cpp-independent-template-names', {
+    'main.cpp': `namespace q { template<class> struct T {}; }
+struct Obj { template<class> int T(); };
+extern Obj* p;
+template<class> struct Box {};
+template<auto> struct Lit {};
+template<class T, class L, class u8> struct B {
+  void take(Box<q::template T<int>>);
+  void take(int);
+  void other(Box<decltype(p->template T<int>())>);
+  void other(int);
+  void character(Lit<L'x'>);
+  void character(int);
+  void utf(Lit<u8'x'>);
+  void utf(int);
+};
+using A = B<int, int, int>;
+struct D : A {};
+void qualified() { D d; d.take(1); }
+void pointed() { D d; d.other(1); }
+void wide() { D d; d.character(1); }
+void eight() { D d; d.utf(1); }
+template<class e3> struct Number { void pick(Lit<1.e3>); void pick(int); };
+using Fixed = Number<int>;
+struct Real : Fixed {};
+void real() { Real d; d.pick(1); }`,
+  });
+
+  it('ignores the template disambiguator, character prefixes and floating exponents', () => {
+    expect(callTargets(result())).toEqual([
+      ['eight', 'Method:main.cpp:B.utf#1'],
+      ['pointed', 'Method:main.cpp:B.other#1'],
+      ['qualified', 'Method:main.cpp:B.take#1'],
+      ['real', 'Method:main.cpp:Number.pick#1'],
+      ['wide', 'Method:main.cpp:B.character#1'],
+    ]);
+  });
+});
+
 describe('C++ namespace factory result lookup', () => {
   const result = useFixture('cpp-alias-factories', {
     'api.h': `namespace lib {

@@ -1,4 +1,5 @@
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { parameterDelimiters, ungroupedOffsets } from '../../utils/type-parameters.js';
 import type { ParameterTypeClass } from 'gitnexus-shared';
 import { ParseTimeoutError, parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
@@ -320,7 +321,7 @@ export function classifyCppParameterType(
       ? { cvLevels: [cvLevelOf(outerType.slice(0, lastStar))] }
       : {}),
     ...(typeIdentity !== undefined ? { typeIdentity } : {}),
-    ...templateArgumentsFor(source),
+    ...templateArgumentsFor(bareType.includes('<') ? bareType : source),
   };
 }
 
@@ -750,39 +751,46 @@ function unknownTypeClass(base: string): ParameterTypeClass {
   };
 }
 
-export function templateArgumentsFor(
-  rawType: string,
-): Pick<ParameterTypeClass, 'templateArguments'> {
-  const args = parseTopLevelTemplateArguments(rawType);
-  return args === undefined ? {} : { templateArguments: args };
+// Only the final component owns the argument list. A scope separator in
+// Wrap<q::Cat> belongs to the argument, unlike the one in Outer<int>::Wrap.
+function terminalTemplateOpen(rawType: string): number {
+  const first = rawType.indexOf('<');
+  if (first < 0 || !rawType.includes('::', first)) return first;
+  let start = -1;
+  let depth = 0;
+  for (const i of ungroupedOffsets(rawType, first)) {
+    if (rawType[i] === '<') {
+      if (depth === 0) start = i;
+      depth++;
+    } else if (rawType[i] === '>') depth--;
+    else if (depth === 0 && rawType.startsWith('::', i)) start = -1;
+  }
+  return start;
 }
 
-function parseTopLevelTemplateArguments(rawType: string): string[] | undefined {
-  const start = rawType.indexOf('<');
-  if (start < 0) return undefined;
+export function templateArgumentsFor(
+  rawType: string,
+): Partial<Pick<ParameterTypeClass, 'templateArguments' | 'base'>> {
+  const start = terminalTemplateOpen(rawType);
+  if (start < 0) return {};
+  const templateArguments = parseTopLevelTemplateArguments(rawType, start);
+  if (!templateArguments) return {};
+  // Keep the specialized qualifier in the container name. The final arguments
+  // participate in deduction, so Wrap<T> can still match Wrap<Cat>.
+  return start === rawType.indexOf('<')
+    ? { templateArguments }
+    : { base: rawType.slice(0, start).trim(), templateArguments };
+}
 
+function parseTopLevelTemplateArguments(rawType: string, start: number) {
   const args: string[] = [];
-  let depth = 0;
   let argStart = start + 1;
-  for (let i = start + 1; i < rawType.length; i++) {
-    const ch = rawType[i];
-    if (ch === '<') {
-      depth++;
-    } else if (ch === '>') {
-      if (depth === 0) {
-        const finalArg = rawType.slice(argStart, i).trim();
-        if (finalArg.length > 0) args.push(normalizeCppTemplateArgType(finalArg));
-        return args.length > 0 ? args : undefined;
-      }
-      depth--;
-    } else if (ch === ',' && depth === 0) {
-      const arg = rawType.slice(argStart, i).trim();
-      if (arg.length > 0) args.push(normalizeCppTemplateArgType(arg));
-      argStart = i + 1;
-    }
+  for (const i of parameterDelimiters(rawType, argStart)) {
+    const arg = rawType.slice(argStart, i).trim();
+    if (arg.length > 0) args.push(normalizeCppTemplateArgType(arg));
+    if (rawType[i] === '>') return args.length ? args : undefined;
+    argStart = i + 1;
   }
-
-  return undefined;
 }
 
 // Pointer and array layers recurse too, even without a nested template.

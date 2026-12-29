@@ -1,4 +1,9 @@
-import type { ParsedFile, ReferenceSite, SymbolDefinition } from 'gitnexus-shared';
+import type {
+  ParameterTypeClass,
+  ParsedFile,
+  ReferenceSite,
+  SymbolDefinition,
+} from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import {
   AMBIGUOUS_POSITION,
@@ -49,10 +54,15 @@ import {
 } from './integer-literal.js';
 import { extractCppVisibility } from './member-visibility.js';
 import { cppUnresolvedQualifiedBase } from './two-phase-lookup.js';
-import { cppConstraintCompatibility, cppDeducedTemplateArgument } from './constraint-filter.js';
+import {
+  cppConstraintCompatibility,
+  cppDeducedTemplateArgument,
+  cppTemplateArgumentUses,
+} from './constraint-filter.js';
 import { preferCppConstraint } from './constraint-order.js';
 import {
   clearCppImplicitObjects,
+  combineCppCv,
   cppAliasAccess,
   cppCallObject,
   cppImplicitObjectFacts,
@@ -658,6 +668,70 @@ function introducedArguments(
   return parent?.unique ? parent.args : undefined;
 }
 
+function conversionTypeName(id: string, scopes: ScopeResolutionIndexes) {
+  const def = scopes.defs.get(id);
+  if (!def) return id;
+  const name = definitionQualifiedName(def).replaceAll('.', '::');
+  return conversionClassIds.get(name) === id ? name : undefined;
+}
+
+// A fixed T can itself be a reference. Qualifying a reference has no
+// effect, and only two rvalue references collapse to an rvalue reference.
+function boundIndirection(param: ParameterTypeClass, ref: ParameterTypeClass['referenceKind']) {
+  if (!ref) return param.indirection;
+  if (param.pointerDepth) return;
+  return param.indirection === 'lvalue-ref' ? 'lvalue-ref' : ref;
+}
+
+function boundParameter(
+  param: ParameterTypeClass,
+  bound: NonNullable<ArgumentList[number]>,
+  scopes: ScopeResolutionIndexes,
+  shapes?: ArgumentShapes,
+): ParameterTypeClass | undefined {
+  if (param.cv === 'unknown' || param.pointeeKind) return;
+  const indirection = boundIndirection(param, bound.reference);
+  if (!indirection || indirection === 'unknown') return;
+  const cv = bound.reference ? bound.cv : combineCppCv(param.cv, bound.cv);
+  const shape = shapes?.get(bound.id);
+  if (shape?.name !== '*' || param.pointerDepth) {
+    const base = conversionTypeName(bound.id, scopes);
+    return base ? { ...param, base, cv, indirection } : undefined;
+  }
+  // In f(const T&) with T = int*, const applies to the pointer.
+  const pointee = shape.args[0];
+  const base = pointee && conversionTypeName(pointee.id, scopes);
+  if (!base) return;
+  return {
+    base,
+    cv: pointee.cv,
+    pointerCv: cv,
+    pointerDepth: 1,
+    indirection: 'pointer',
+    referenceKind:
+      indirection === 'lvalue-ref' || indirection === 'rvalue-ref' ? indirection : undefined,
+  };
+}
+
+// B<int>::f(T) can accept a double. That conversion says nothing about
+// f(Box<T>) called with Box<double>.
+function acceptsFixedParameter(
+  param: ParameterTypeClass,
+  bound: ArgumentList[number],
+  site: ReferenceSite,
+  index: number,
+  scopes: ScopeResolutionIndexes,
+  shapes?: ArgumentShapes,
+) {
+  const arg = site.argumentTypeClasses?.[index];
+  if (!bound || !arg || arg.indirection === 'unknown') return false;
+  const fixed = boundParameter(param, bound, scopes, shapes);
+  if (!fixed) return false;
+  const rank = cppConversionRank(site.argumentTypes?.[index] ?? arg.base, fixed.base, arg, fixed);
+  // Ranks from 4 require a user-defined conversion or an ellipsis.
+  return rank < 4;
+}
+
 // A method can use only part of the class's argument list. Compare each
 // deduction in the same lookup scope and interning table as the base path.
 function matchesBaseArguments(
@@ -666,19 +740,37 @@ function matchesBaseArguments(
   site: ReferenceSite,
   actual: ArgumentList | undefined,
   argumentsOf: TemplatePath['argumentsOf'],
+  scopes: ScopeResolutionIndexes,
+  shapes?: ArgumentShapes,
 ) {
   if (!actual) return false;
   const parameters = cppTemplateFacts(target)?.parameterSlots ?? target.typeParameters ?? [];
+  const arity = site.arity ?? site.argumentTypes?.length ?? 0;
+  // In Base<T, V>::f(Pair<T, V>, U), the method lists only U.
+  const signature = {
+    ...method,
+    typeParameters: [...(target.typeParameters ?? []), ...(method.typeParameters ?? [])],
+  };
   let checked = false;
   for (const [i, { name }] of parameters.entries()) {
     if (!name) continue;
-    const type = cppDeducedTemplateArgument(name, method, site);
-    if (type === undefined) continue;
-    if (!type || !sameTemplateArguments([actual[i]], argumentsOf(undefined, '<' + type + '>')))
-      return false;
-    checked = true;
+    for (const { index, param, type } of cppTemplateArgumentUses(name, signature, site, arity)) {
+      checked = true;
+      if (type && sameTemplateArguments([actual[i]], argumentsOf(undefined, '<' + type + '>')))
+        continue;
+      if (
+        param.base !== name ||
+        !acceptsFixedParameter(param, actual[i], site, index, scopes, shapes)
+      )
+        return false;
+    }
   }
-  return checked;
+  return (
+    checked &&
+    !method.typeParameters?.some(
+      ({ name }) => cppDeducedTemplateArgument(name, signature, site) === null,
+    )
+  );
 }
 
 /** Keep the access result for the matched specialization. The primary
@@ -718,7 +810,8 @@ export function cppMatchesClassTemplate(
   )
     return baseAccess(receiver.nodeId, target.nodeId, access);
   const shapes: ArgumentShapes | undefined =
-    applied?.shapes ?? (candidates || receiver.typeParameters?.length ? new Map() : undefined);
+    applied?.shapes ??
+    (method || candidates || receiver.typeParameters?.length ? new Map() : undefined);
   const argumentsOf =
     applied?.argumentsOf ?? templateArgumentKeys(scopes, resolve, cppTemplateFacts, shapes);
   const initial = receiverTemplateArguments(receiver, site, scopes, resolve, argumentsOf, shapes);
@@ -728,7 +821,11 @@ export function cppMatchesClassTemplate(
       scopes,
       argumentsOf,
     });
-    if (method && !matchesBaseArguments(target, method, site, path?.args, argumentsOf)) return;
+    if (
+      method &&
+      !matchesBaseArguments(target, method, site, path?.args, argumentsOf, scopes, shapes)
+    )
+      return;
     return path;
   }
   const wanted = declaring

@@ -26,6 +26,11 @@ import {
 // An argument comes from the object declaration, a base specifier, or the
 // qualifier at the call site (no origin). Each has a different lookup scope.
 type Origin = TypeRef | SymbolDefinition | undefined;
+
+function nestedOrigins(origin: Origin) {
+  return origin && 'rawName' in origin ? origin.typeArgs : undefined;
+}
+
 // A compound alias must be expanded where it was declared, in the same
 // interning table as the written template arguments.
 export type ResolveArgument = (
@@ -192,6 +197,7 @@ export function templateArgumentKeys(
     list: string | readonly CppTypeTerm[],
     origin?: Origin,
     actual?: ArgumentList,
+    argumentOrigins?: TypeRef['typeArgs'],
   ): (Argument | undefined)[] | undefined {
     const parsed = typeof list === 'string' ? parseArguments(list, scopes) : list;
     if (!parsed) return;
@@ -209,8 +215,7 @@ export function templateArgumentKeys(
     }
     // A factory result can mix names from different scopes at any depth.
     // Bind the template where it was written and each argument at its origin.
-    function keys(terms: readonly Term[], at: Origin) {
-      const refs = at && 'rawName' in at ? at.typeArgs : undefined;
+    function keys(terms: readonly Term[], at: Origin, refs?: TypeRef['typeArgs']) {
       return terms.map((term, i) => key(term, refs?.[i] ?? at));
     }
     function key(term: Term, at: Origin): Argument | undefined {
@@ -223,7 +228,7 @@ export function templateArgumentKeys(
           const template = resolve(qualifiedName(term), at, 'template');
           if (!template) return;
           const owner = typeof template === 'string' ? scopes.defs.get(template) : template;
-          const args = complete(owner, keys(term.args, at));
+          const args = complete(owner, keys(term.args, at, nestedOrigins(at)));
           if (!args) return;
           const type =
             typeof template === 'string' ? compound(template, args) : aliasArgument(template, args);
@@ -246,7 +251,7 @@ export function templateArgumentKeys(
         }
       }
     }
-    return keys(parsed, origin);
+    return keys(parsed, origin, argumentOrigins);
   }
 
   // [temp.arg.nontype] A later default sees the converted parameter.
@@ -322,7 +327,9 @@ export function templateArgumentKeys(
     actual?: ArgumentList,
   ): ArgumentList | undefined => {
     if (!list) return;
-    const args = substitute(list, origin, actual);
+    // With no owner the list can wrap the receiver itself, <Alias<T>>.
+    // Alias belongs to the root reference and only T uses typeArgs[0].
+    const args = substitute(list, origin, actual, owner && nestedOrigins(origin));
     return args && complete(owner, args);
   };
 }

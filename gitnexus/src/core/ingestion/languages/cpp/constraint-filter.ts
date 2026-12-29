@@ -432,6 +432,21 @@ function repeatedArgument(
   arity: number,
 ): string | null | undefined {
   let found: string | undefined;
+  for (const { type } of cppTemplateArgumentUses(name, def, site, arity)) {
+    if (!type || (found && type !== found)) return null;
+    found = type;
+  }
+  return found;
+}
+
+// A function template must deduce the same type at all occurrences. A class
+// template has already fixed the type, so its direct uses can convert separately.
+export function* cppTemplateArgumentUses(
+  name: string,
+  def: SymbolDefinition,
+  site: ConstraintContext,
+  arity: number,
+) {
   for (const [i, param] of (def.parameterTypeClasses ?? []).entries()) {
     if (i >= arity) break;
     let type: string | undefined;
@@ -440,15 +455,9 @@ function repeatedArgument(
     } else if (param.templateArguments?.some((part) => mentionsBaseParameter(part, name))) {
       type = nestedArgument(name, def, param, site.argumentTypeClasses?.[i]);
     } else continue;
-    if (
-      !type ||
-      (found && type !== found) ||
-      rejectsTemporary(param, site.argumentTypeClasses?.[i])
-    )
-      return null;
-    found = type;
+    if (rejectsTemporary(param, site.argumentTypeClasses?.[i])) type = undefined;
+    yield { index: i, param, type };
   }
-  return found;
 }
 
 // The deduction index has no single unwrap for a parameter used more than
@@ -495,7 +504,7 @@ function nestedArgument(
   const actual = templateParamIdentity(arg, arg.pointerDepth, 'none');
   if (!pattern || !actual || Math.max(pattern.length, actual.length) > MAX_CPP_TEMPLATE_ARG_LENGTH)
     return;
-  // A non-template member can depend on its class's template parameters.
+  // Include variables from the enclosing class and the member template.
   const payload = def.templateConstraints as CppConstraintPayload | undefined;
   const names = new Set(def.typeParameters?.map((p) => p.name) ?? payload?.templateParams);
   const bindings = new Map<string, CppTypeTerm>();
