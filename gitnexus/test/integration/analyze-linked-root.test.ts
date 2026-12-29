@@ -51,7 +51,10 @@ it('keeps the index when the linked repository root cannot be resolved', async (
     const git = (...args: string[]) => execFileSync('git', args, { cwd: repo });
     git('init', '-q');
     git('add', '.');
-    git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'x');
+    git('config', 'user.name', 'Test');
+    git('config', 'user.email', 'test@example.invalid');
+    git('config', 'commit.gpgsign', 'false');
+    git('commit', '-qm', 'x');
     await fs.symlink(repo, link, process.platform === 'win32' ? 'junction' : 'dir');
     await fs.writeFile(
       preload,
