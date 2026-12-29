@@ -11,16 +11,12 @@ export interface Chunk {
   endLine: number;
 }
 
-const isHighSurrogate = (code: number): boolean => code >= 0xd800 && code <= 0xdbff;
-const isLowSurrogate = (code: number): boolean => code >= 0xdc00 && code <= 0xdfff;
+/** Only a complete pair starting just before the cut spans two UTF-16 units. */
+const splitsSurrogatePair = (content: string, offset: number): boolean =>
+  (content.codePointAt(offset - 1) ?? 0) > 0xffff;
 
-/** Inclusive start: step back when `offset` points at a trailing low surrogate. */
-const snapInclusiveStart = (content: string, offset: number): number => {
-  if (offset > 0 && offset < content.length && isLowSurrogate(content.charCodeAt(offset))) {
-    return offset - 1;
-  }
-  return offset;
-};
+const snapInclusiveStart = (content: string, offset: number): number =>
+  splitsSurrogatePair(content, offset) ? offset - 1 : offset;
 
 /**
  * Exclusive end: do not sit between a surrogate pair. Shrink to keep the window
@@ -29,7 +25,7 @@ const snapInclusiveStart = (content: string, offset: number): number => {
  */
 const snapExclusiveEnd = (content: string, offset: number, end: number): number => {
   if (end <= offset || end >= content.length) return end;
-  if (!isHighSurrogate(content.charCodeAt(end - 1))) return end;
+  if (!splitsSurrogatePair(content, end)) return end;
   return end - 1 > offset ? end - 1 : end + 1;
 };
 
