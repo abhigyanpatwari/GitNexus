@@ -175,7 +175,7 @@ return [
         ),
         'bootstrap/providers.php',
       ),
-    ).toEqual(['App.Providers.NewProvider']);
+    ).toEqual([]);
 
     expect(
       parseRegisteredProvidersFromTree(
@@ -191,14 +191,14 @@ return [
         ),
         'bootstrap/providers.php',
       ),
-    ).toEqual(['App.Providers.NewProvider']);
+    ).toEqual([]);
 
     expect(
       parseRegisteredProvidersFromTree(
         parse('<?php return [...$other, App\\Providers\\A::class, 1 => App\\Providers\\B::class];'),
         'bootstrap/providers.php',
       ),
-    ).toEqual(['App.Providers.B']);
+    ).toEqual([]);
 
     expect(
       parseRegisteredProvidersFromTree(
@@ -207,7 +207,7 @@ return [
         ),
         'bootstrap/providers.php',
       ),
-    ).toEqual(['App.Providers.B']);
+    ).toEqual([]);
 
     const quotedKeyConfig = `<?php
 return [

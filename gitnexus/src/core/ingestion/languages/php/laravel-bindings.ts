@@ -661,94 +661,24 @@ function unwrapParentheses(node: SyntaxNode): SyntaxNode {
   return current;
 }
 
-function parsePhpIntegerLiteral(raw: string): number | null {
-  const clean = raw.replaceAll('_', '');
-  let n: number;
-  if (/^0x[0-9a-f]+$/i.test(clean)) {
-    n = Number.parseInt(clean.slice(2), 16);
-  } else if (/^0b[01]+$/i.test(clean)) {
-    n = Number.parseInt(clean.slice(2), 2);
-  } else if (/^0o[0-7]+$/i.test(clean)) {
-    n = Number.parseInt(clean.slice(2), 8);
-  } else if (/^0[0-7]+$/.test(clean)) {
-    n = Number.parseInt(clean.slice(1), 8);
-  } else if (/^(?:0|[1-9]\d*)$/.test(clean)) {
-    n = Number.parseInt(clean, 10);
-  } else {
-    return null;
-  }
-  return Number.isSafeInteger(n) ? n : null;
-}
-
-function phpArrayEntryKey(
-  keyNode: SyntaxNode,
-): { readonly key: string; readonly intValue: number | null } | null {
-  const unwrapped = unwrapParentheses(keyNode);
-  if (unwrapped.type === 'integer') {
-    const n = parsePhpIntegerLiteral(unwrapped.text);
-    if (n === null) return null;
-    return { key: `i:${n}`, intValue: n };
-  }
-  const strKey = staticPhpString(unwrapped);
-  if (strKey !== null) {
-    if (/^(?:0|-?[1-9]\d*)$/.test(strKey)) {
-      const n = Number(strKey);
-      if (Number.isSafeInteger(n)) return { key: `i:${n}`, intValue: n };
-    }
-    return { key: `s:${strKey}`, intValue: null };
-  }
-  return null;
-}
-
-/** Extract unconditional `Foo::class` provider entries from a PHP array literal. */
+/** Extract unconditional `Foo::class` provider entries from a plain PHP list literal. */
 export function extractClassConstantFqns(arrayNode: SyntaxNode, context: PhpNameContext): string[] {
   if (arrayNode.type !== 'array_creation_expression') return [];
-  const byKey = new Map<string, string | null>();
-  let nextIntKey = 0;
-  let hasUnknownIntOffset = false;
+  const fqns: string[] = [];
   for (const elem of arrayNode.namedChildren) {
     if (elem.type !== 'array_element_initializer') continue;
     const parts = elem.namedChildren.filter((child) => child.type !== 'comment');
-    if (parts.length === 0 || parts.length > 2) continue;
-    if (parts.length === 1 && parts[0]!.type === 'variadic_unpacking') {
-      byKey.clear();
-      hasUnknownIntOffset = true;
-      continue;
-    }
-    let key: string;
-    if (parts.length === 1) {
-      if (hasUnknownIntOffset) continue;
-      key = `i:${nextIntKey}`;
-      nextIntKey++;
-    } else {
-      const parsedKey = phpArrayEntryKey(parts[0]!);
-      if (parsedKey === null) {
-        byKey.clear();
-        hasUnknownIntOffset = true;
-        continue;
-      }
-      key = parsedKey.key;
-      if (parsedKey.intValue !== null && parsedKey.intValue >= nextIntKey) {
-        nextIntKey = parsedKey.intValue + 1;
-      }
-    }
-    const rawValue = parts[parts.length - 1];
-    const value = rawValue ? unwrapParentheses(rawValue) : undefined;
-    let resolved: string | null = null;
-    if (value?.type === 'class_constant_access_expression') {
-      const raw = classConstantReferenceText(value);
-      if (raw !== null) {
-        resolved = resolveType(raw, {
-          namespace: phpNamespaceOf(value),
-          imports: context.imports,
-        });
-      }
-    }
-    byKey.set(key, resolved);
-  }
-  const fqns: string[] = [];
-  for (const fqn of byKey.values()) {
-    if (fqn !== null) fqns.push(fqn);
+    if (parts.length !== 1) return [];
+    const value = unwrapParentheses(parts[0]!);
+    if (value.type === 'variadic_unpacking') return [];
+    if (value.type !== 'class_constant_access_expression') continue;
+    const raw = classConstantReferenceText(value);
+    if (raw === null) continue;
+    const resolved = resolveType(raw, {
+      namespace: phpNamespaceOf(value),
+      imports: context.imports,
+    });
+    if (resolved !== null) fqns.push(resolved);
   }
   return fqns;
 }
