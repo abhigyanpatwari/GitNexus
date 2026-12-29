@@ -807,6 +807,9 @@ function findNamedChild(node: SyntaxNode, type: string): SyntaxNode | null {
 /** Pre-order walk over named children, invoking `cb` on each node. */
 // ─── PHP receiver normalization ──────────────────────────────────────────────
 
+/** The class and `::` of a static call that starts a receiver, as in `Kid::make()->next()`. */
+const PHP_STATIC_CALL_HEAD_RE = /^(\$?[\w\\\x80-\uffff]+)\s*::\s*(?=[\w\x80-\uffff]+\s*\()/;
+
 /**
  * Normalize a PHP receiver expression so the language-agnostic
  * compound-receiver resolver (which splits on `.`) can walk field-type chains.
@@ -817,7 +820,8 @@ function findNamedChild(node: SyntaxNode, type: string): SyntaxNode | null {
  *   - walks subsequent segments as field names (stored without `$` in the graph)
  *
  * Transformation:
- *   1. Replace `->` and `?->` with `.` so the resolver's splitter works
+ *   1. Replace `->`, `?->` and the `::` of a leading static call with `.` so the
+ *      resolver's splitter works
  *   2. Strip any bare `?` fragment left by null-safe chain ends
  *   3. Strip `$` from all segments EXCEPT the first (which is a variable
  *      and must keep `$` for typeBindings lookup — e.g. `$user → User`)
@@ -826,6 +830,7 @@ function findNamedChild(node: SyntaxNode, type: string): SyntaxNode | null {
  *   `$user`                 → `$user`         (bare variable — unchanged)
  *   `$user->address`        → `$user.address`
  *   `$user->address->city`  → `$user.address.city`
+ *   `Kid::make()->next()`   → `Kid.make().next()`
  *   `$user?`                → `$user`         (null-safe trailing `?` stripped)
  *   `$this`                 → `$this`         (receiverBinding uses `$this`)
  *   `parent`                → `parent`        (super-receiver check)
@@ -834,8 +839,9 @@ function normalizePhpReceiver(raw: string): string {
   // Keep `$this`, `parent`, and `self` as-is.
   if (raw === '$this' || raw === 'parent' || raw === 'self') return raw;
 
+  let text = raw.replace(PHP_STATIC_CALL_HEAD_RE, '$1.');
   // Replace `?->` (null-safe) and plain `->` with `.`.
-  let text = raw.replace(/\?->/g, '.').replace(/->/g, '.');
+  text = text.replace(/\?->/g, '.').replace(/->/g, '.');
   // Strip a trailing `?` (null-safe fragment on the last object node).
   text = text.replace(/\?$/, '');
   // Keep argument spelling, including the first-class callable placeholder `...`.

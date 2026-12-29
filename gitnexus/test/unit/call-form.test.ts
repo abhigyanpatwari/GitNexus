@@ -626,6 +626,33 @@ describe('extractMixedChain', () => {
 
   it.for(wrapperRows)('$label', expectChainRow);
 
+  // PHP static calls: the class sits in the call's `scope` field.
+  const staticCallRows: readonly ChainRow[] = [
+    {
+      label: 'PHP static call',
+      language: PHP.php_only,
+      code: '<?php Kid::make()->zed();',
+      member: 'zed',
+      expected: { chain: [call('make')], baseReceiverName: 'Kid' },
+    },
+    {
+      label: 'PHP static call on a relative scope',
+      language: PHP.php_only,
+      code: '<?php class A { function m() { self::make()->zed(); } }',
+      member: 'zed',
+      expected: { chain: [call('make')], baseReceiverName: 'self' },
+    },
+    {
+      label: 'PHP static call in parentheses',
+      language: PHP.php_only,
+      code: '<?php (Kid::make())->zed();',
+      member: 'zed',
+      expected: { chain: [call('make')], baseReceiverName: 'Kid' },
+    },
+  ];
+
+  it.for(staticCallRows)('$label', expectChainRow);
+
   // C# null-conditional access (#3498 RC5): the receiver sits in the
   // `condition` field and the member in a binding child, as a callee and as a
   // receiver.

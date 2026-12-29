@@ -17,6 +17,7 @@ export const CALL_EXPRESSION_TYPES = new Set([
   'method_invocation', // Java
   'member_call_expression', // PHP
   'nullsafe_member_call_expression', // PHP ?.
+  'scoped_call_expression', // PHP Foo::bar()
   'call', // Python/Ruby
   'invocation_expression', // C#
 ]);
@@ -532,6 +533,10 @@ export function extractCallChain(
     ) {
       innerReceiver = current.childForFieldName?.('object');
     }
+    // PHP scoped_call_expression: the class is in the `scope` field
+    if (!innerReceiver && current.type === 'scoped_call_expression') {
+      innerReceiver = current.childForFieldName?.('scope');
+    }
     // Ruby `call` node: receiver field is on the call node itself
     if (!innerReceiver && current.type === 'call') {
       innerReceiver = current.childForFieldName?.('receiver');
@@ -802,6 +807,9 @@ export function extractMixedChain(
           current.type === 'nullsafe_member_call_expression')
       ) {
         innerReceiver = current.childForFieldName?.('object') ?? null;
+      }
+      if (!innerReceiver && current.type === 'scoped_call_expression') {
+        innerReceiver = current.childForFieldName?.('scope') ?? null;
       }
       if (!innerReceiver && current.type === 'call') {
         innerReceiver = current.childForFieldName?.('receiver') ?? null;
