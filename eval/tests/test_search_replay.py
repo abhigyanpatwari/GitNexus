@@ -1,0 +1,77 @@
+import json
+import sys
+
+import pytest
+
+from analysis.search_replay import main, score_search_replay
+
+
+def archive():
+    stock = json.dumps(
+        {
+            "process_symbols": [{"filePath": "a.py"}, {"filePath": "a.py"}, {}],
+            "definitions": [{"filePath": f"{char}.py"} for char in "bcdef"],
+        }
+    )
+    return {
+        "files": [f"{char}.py" for char in "abcdef"] + ["src/two words.py"],
+        "cases": [
+            {"id": "first", "reference": ["e.py", "f.py"], "stock": stock, "compact": "f.py:11 café\ne.py:8 other\n"},
+            {
+                "id": "repeat",
+                "reference": ["f.py"],
+                "stock": stock,
+                "compact": "src/two words.py:4 name\na.py\na.py:2 bar\nf.py:7\n",
+            },
+            {"id": "unpaired", "reference": ["a.py"], "stock": stock},
+        ],
+    }
+
+
+def test_score_distinct_files_in_display_order_and_only_paired_bytes(tmp_path, monkeypatch, capsys):
+    data = archive()
+    path = tmp_path / "archive.json"
+    path.write_text(json.dumps(data))
+    monkeypatch.setattr(sys, "argv", ["search_replay", str(path)])
+    main()
+    report = json.loads(capsys.readouterr().out)
+    assert report["pairs"] == 2
+    assert report["missing"] == {"unpaired": ["compact"]}
+    assert report["ranks"] == {"first": {"stock": 5, "compact": 1}, "repeat": {"stock": 6, "compact": 3}}
+    first, repeat, _ = data["cases"]
+    assert report["totals"] == {
+        "stock": {"top1": 0, "top5": 1, "stdout_bytes": 2 * len(first["stock"].encode())},
+        "compact": {"top1": 1, "top5": 2, "stdout_bytes": len((first["compact"] + repeat["compact"]).encode())},
+    }
+
+
+def test_empty_results_are_misses_not_missing_trials():
+    data = archive()
+    case = data["cases"][0]
+    case.update(stock='{"process_symbols":[],"definitions":[]}', compact="No file pointers found.\n")
+    assert score_search_replay(data)["ranks"]["first"] == {"stock": None, "compact": None}
+
+
+@pytest.mark.parametrize(
+    "arm, value",
+    [
+        ("stock", '{"partial": true, "process_symbols": [], "definitions": []}'),
+        ("stock", '{"error":"no index"}'),
+        ("compact", "Partial results\na.py:3\n"),
+        ("compact", ""),
+        ("compact", "unknown.py:1 foo"),
+        ("id", "repeat"),
+    ],
+)
+def test_bad_capture_cannot_silently_improve_ranks(arm, value):
+    data = archive()
+    data["cases"][0][arm] = value
+    with pytest.raises(ValueError):
+        score_search_replay(data)
+
+
+def test_ambiguous_compact_location_is_rejected():
+    data = archive()
+    data["files"].append("f.py:11")
+    with pytest.raises(ValueError, match="ambiguous"):
+        score_search_replay(data)
