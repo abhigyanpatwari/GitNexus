@@ -180,7 +180,7 @@ jobs:
           # the apply workflow uses `git apply` + push, not the GitHub
           # review-comment API.
           ui_state="fixes-available"
-          prose="Found fixable formatting / unused-import issues across **${CHANGED}** changed lines. **Comment \`/autofix\` on this PR to apply them**, or run \`npm run lint:fix && npm run format\` locally."
+          prose="Prettier and ESLint propose **${CHANGED}** changed lines. These changes can include unused-import removal and static import cycle fixes. **Comment \`/autofix\` on this PR to apply them**, or run \`npm run lint:fix && npm run format\` locally."
 
           # Machine-readable JSON block — agents parse this instead of
           # regexing English. Fenced code-block info string is
@@ -273,7 +273,7 @@ jobs:
           else
             conclusion="neutral"
             title="Autofix available — comment /autofix to apply"
-            summary="Comment \`/autofix\` on this PR to apply formatter + unused-import fixes (works at any diff size). Or run \`npm run lint:fix && npm run format\` locally."
+            summary="Comment \`/autofix\` on this PR to apply Prettier and ESLint fixes, including eligible import cycle rewrites. Or run \`npm run lint:fix && npm run format\` locally."
           fi
 
           gh api -X POST "repos/${GH_REPO}/check-runs" \
