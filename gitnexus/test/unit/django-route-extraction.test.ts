@@ -43,6 +43,36 @@ urlpatterns = [
     });
   });
 
+  it('extracts a route whose path is empty', () => {
+    const child = `
+urlpatterns = [
+    path('', views.order_list, name='order-list'),
+    path("", views.order_create),
+]
+`;
+    const routes = extract(
+      `
+from django.urls import path, include
+from . import views
+
+urlpatterns = [
+    path('', views.home),
+    path('orders/', include('orders.urls')),
+    path(f'{BASE}', views.unknown),
+]
+`,
+      'urls.py',
+      (path) => (path === 'orders/urls.py' ? child : null),
+    );
+    expect(routes.map((r) => [r.controllerName, r.prefix, r.routePath])).toEqual([
+      ['views.home', null, ''],
+      ['views.order_list', 'orders/', ''],
+      ['views.order_create', 'orders/', ''],
+      // an interpolated path is unknown, not empty
+      ['views.unknown', null, null],
+    ]);
+  });
+
   it('extracts re_path() routes', () => {
     const routes = extract(`
 from django.urls import re_path
