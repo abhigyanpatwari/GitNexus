@@ -63,8 +63,11 @@ export function resetCppArgumentCalls(file: string): void {
   factsByFile.delete(file);
 }
 
-export function cppArgumentCalls(file: string): CppArgumentCalls | undefined {
-  return factsByFile.get(file);
+/** The resolver reads the snapshot of these facts, so none stay here. */
+export function takeCppArgumentCalls(file: string): CppArgumentCalls | undefined {
+  const facts = factsByFile.get(file);
+  factsByFile.delete(file);
+  return facts;
 }
 
 function factsOf(file: string): CppArgumentCalls {

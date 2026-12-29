@@ -6,7 +6,7 @@ import { extractParsedFile } from '../../../../src/core/ingestion/scope-extracto
 
 /** The recorded facts, with each range replaced by the source it covers. */
 function facts(source: string, file = 'main.cpp') {
-  extractParsedFile(cppProvider, source, file);
+  expect(extractParsedFile(cppProvider, source, file)).toBeDefined();
   const recorded = structuredClone(collectCppCaptureSideChannel(file))?.argumentCalls;
   if (!recorded) return undefined;
   const lines = source.split('\n');
@@ -66,7 +66,12 @@ describe('C++ facts about arguments that are calls', () => {
   });
 
   it('drops the facts of an earlier version of the file', () => {
-    expect(facts('void run() { g(make()); }')?.calls).toEqual({ 'g(make())': ['make()'] });
+    extractParsedFile(cppProvider, 'void run() { g(make()); }', 'main.cpp');
     expect(facts('void run() { g(1); }')).toBeUndefined();
+  });
+
+  it('keeps nothing in memory once the facts are collected', () => {
+    expect(facts('void run() { g(make()); }')?.calls).toEqual({ 'g(make())': ['make()'] });
+    expect(collectCppCaptureSideChannel('main.cpp')?.argumentCalls).toBeUndefined();
   });
 });

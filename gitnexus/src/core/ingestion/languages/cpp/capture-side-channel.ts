@@ -11,7 +11,7 @@
  *   - `capturedByFile`                         (member-lookup.ts)
  *   - `factsByFile` via `cppImplicitObjectFacts` (implicit-object.ts)
  *   - `declarationsByFile`                     (using-bindings.ts)
- *   - `factsByFile` via `cppArgumentCalls`      (argument-calls.ts), which
+ *   - `factsByFile` via `takeCppArgumentCalls`  (argument-calls.ts), which
  *     `resolveCppArgumentCalls` reads from the snapshot and never restores
  *
  * On the worker path those maps are filled in the WORKER process and lost
@@ -37,7 +37,7 @@ import {
   setCppImplicitObjects,
   type CppImplicitObjectFacts,
 } from './implicit-object.js';
-import { cppArgumentCalls, type CppArgumentCalls } from './argument-calls.js';
+import { takeCppArgumentCalls, type CppArgumentCalls } from './argument-calls.js';
 import { cppIndexDeclarations, type CppIndexDeclaration } from './index-declarations.js';
 import { cppIndexSpecializations, type CppIndexSpecialization } from './index-operand.js';
 import { collectCppUsingDeclarations, type CppUsingDeclaration } from './using-bindings.js';
@@ -111,7 +111,7 @@ export function collectCppCaptureSideChannel(filePath: string): CppCaptureSideCh
   const indexDeclarations = cppIndexDeclarations(filePath);
   const indexSpecializations = cppIndexSpecializations(filePath);
   const ctad = collectCppCtadSideChannel(filePath);
-  const argumentCalls = cppArgumentCalls(filePath);
+  const argumentCalls = takeCppArgumentCalls(filePath);
   const hasCtad =
     ctad.sites.length > 0 || ctad.classShapes.length > 0 || ctad.deductionGuides.length > 0;
 

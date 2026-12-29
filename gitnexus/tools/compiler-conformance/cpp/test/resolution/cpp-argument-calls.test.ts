@@ -118,8 +118,8 @@ describe('C++ arguments with comments between them', () => {
     ['nested', 'print(only(1))', 'print(only(1 /* one */) /* two */)', 'print', 'void print(int);'],
     [
       'order',
-      'pair(count(), make())',
-      'pair(count() /* left */, /* right */ make())',
+      'pair(only(1), make())',
+      'pair(only(1) /* left */, /* right */ make())',
       'pair',
       'void pair(int, Money);',
     ],
@@ -504,14 +504,14 @@ using Alias = S;
 void sink(const Base&);
 void sink(Alias&&);
 void moved(S s) { sink(std::move(s)); }
-const char* text();
+const char* label();
 namespace names {
 void put(char);
 void put(const std::string&);
 void edit(S&);
 void edit(const Base&);
 }
-void characters() { names::put(text()); }
+void characters() { names::put(label()); }
 void category() { names::edit(make()); }
 enum Level { low };
 const Level level();
