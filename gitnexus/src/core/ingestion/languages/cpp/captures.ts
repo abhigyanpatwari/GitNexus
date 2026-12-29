@@ -860,75 +860,11 @@ export function emitCppScopeCaptures(
       }
     }
 
-    // ── Post-process @type-binding.assignment for auto declarations ──
-    // The wildcard `type: (_)` in the @type-binding.assignment query
-    // pattern matches before the more specific @type-binding.alias and
-    // @type-binding.member-access patterns. When the type is `auto`
-    // (placeholder_type_specifier), we re-inspect the AST to synthesize
-    // the correct capture tags so interpret.ts can produce the right
-    // rawTypeName for compound-receiver chain resolution.
-    if (
-      grouped['@type-binding.assignment'] !== undefined &&
-      grouped['@type-binding.type']?.text === 'auto'
-    ) {
-      const anchor = grouped['@type-binding.assignment']!;
-      // `@type-binding.assignment` is captured directly on the `declaration` node.
-      const declNode = nodeIfType(nodeMap['@type-binding.assignment'], 'declaration');
-      if (declNode !== null) {
-        const declarator = declNode.childForFieldName('declarator');
-        if (declarator?.type === 'init_declarator') {
-          const valueNode = declarator.childForFieldName('value');
-          if (valueNode !== null) {
-            if (valueNode.type === 'identifier') {
-              // auto alias = existingVar → promote to @type-binding.alias
-              grouped['@type-binding.alias'] = anchor;
-              grouped['@type-binding.type'] = nodeToCapture('@type-binding.type', valueNode);
-              delete grouped['@type-binding.assignment'];
-            } else if (valueNode.type === 'field_expression') {
-              // auto addr = user.address → promote to @type-binding.member-access
-              const argNode = valueNode.childForFieldName('argument');
-              const fieldNode = valueNode.childForFieldName('field');
-              if (argNode !== null && fieldNode !== null) {
-                grouped['@type-binding.member-access'] = anchor;
-                grouped['@type-binding.member-access-receiver'] = nodeToCapture(
-                  '@type-binding.member-access-receiver',
-                  argNode,
-                );
-                grouped['@type-binding.type'] = nodeToCapture('@type-binding.type', fieldNode);
-                delete grouped['@type-binding.assignment'];
-              }
-            } else if (valueNode.type === 'call_expression') {
-              const fnNode = valueNode.childForFieldName('function');
-              if (fnNode?.type === 'field_expression') {
-                // auto city = addr.getCity() → promote to @type-binding.alias
-                // with dotted rawName "addr.getCity" for compound-receiver
-                const argNode = fnNode.childForFieldName('argument');
-                const fieldNode = fnNode.childForFieldName('field');
-                if (argNode !== null && fieldNode !== null) {
-                  grouped['@type-binding.member-access'] = anchor;
-                  grouped['@type-binding.member-access-receiver'] = nodeToCapture(
-                    '@type-binding.member-access-receiver',
-                    argNode,
-                  );
-                  grouped['@type-binding.type'] = nodeToCapture('@type-binding.type', fieldNode);
-                  delete grouped['@type-binding.assignment'];
-                }
-              } else if (fnNode !== null && isCppQualifiedCallee(fnNode)) {
-                // auto x = rp::make() / auto x = rp::C() → bind the QUALIFIED
-                // callee, as `auto x = make()` binds `make` (the constructor rule
-                // in query.ts matches only a bare identifier callee). Left alone,
-                // the match bound `x` to the literal type `auto`. The resolver
-                // types `x` from the class the spelling names, or from the
-                // return type the callee's definition declares
-                // (ScopeResolver.resolveQualifiedCallee).
-                grouped['@type-binding.constructor'] = anchor;
-                grouped['@type-binding.type'] = nodeToCapture('@type-binding.type', fnNode);
-                delete grouped['@type-binding.assignment'];
-              }
-            }
-          }
-        }
-      }
+    if (grouped['@type-binding.assignment'] && grouped['@type-binding.type']?.text === 'auto') {
+      // A declaration can contain several initializers. Start at the captured
+      // name so both the inferred type and its call range belong to this one.
+      const init = nodeMap['@type-binding.name']?.parent;
+      if (init?.type === 'init_declarator') captureCppAutoBinding(grouped, init);
     }
 
     // A prototype's return type (`D makeD();`) is a module-level fact only at
@@ -1304,6 +1240,38 @@ function inferCppMemberObject(receiver: SyntaxNode, arrow: boolean): CppImplicit
   }
   const category = named ? 'lvalue' : type.valueCategory;
   return type.pointerDepth === 0 && category ? { cv: type.cv, category } : undefined;
+}
+
+function captureCppAutoBinding(grouped: Record<string, Capture>, init: SyntaxNode) {
+  const value = init.childForFieldName('value');
+  if (!value) return;
+  const call = value.type === 'call_expression';
+  const rhs = call ? value.childForFieldName('function') : value;
+  if (!rhs) return;
+
+  if (rhs.type === 'field_expression') {
+    // Both obj.field and obj.method() use the receiver's member lookup.
+    const receiver = rhs.childForFieldName('argument');
+    const field = rhs.childForFieldName('field');
+    if (!receiver || !field) return;
+    grouped['@type-binding.member-access'] = grouped['@type-binding.assignment'];
+    grouped['@type-binding.member-access-receiver'] = nodeToCapture(
+      '@type-binding.member-access-receiver',
+      receiver,
+    );
+    grouped['@type-binding.type'] = nodeToCapture('@type-binding.type', field);
+  } else if (call && isCppQualifiedCallee(rhs)) {
+    // Keep the whole qualified callee for lookup by call site. A user
+    // factory can return a type unrelated to its template arguments.
+    grouped['@type-binding.constructor'] = nodeToCapture('@type-binding.constructor', init);
+    grouped['@type-binding.type'] = nodeToCapture('@type-binding.type', rhs);
+  } else if (!call && rhs.type === 'identifier') {
+    grouped['@type-binding.alias'] = grouped['@type-binding.assignment'];
+    grouped['@type-binding.type'] = nodeToCapture('@type-binding.type', rhs);
+  } else {
+    return;
+  }
+  delete grouped['@type-binding.assignment'];
 }
 
 /** A qualified function, function template or class used in an initializer. */

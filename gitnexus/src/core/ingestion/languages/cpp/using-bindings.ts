@@ -15,6 +15,7 @@ import { findClassBindingInScope, isClassLike } from '../../scope-resolution/sco
 import { isCppAnonymousNamespaceScope } from './file-local-linkage.js';
 import { isCppInlineNamespaceScope } from './inline-namespaces.js';
 import { cppTypeNameAt } from './member-lookup.js';
+import { cppStandardFactoryElement, normalizeCppTypeName } from './interpret.js';
 import {
   cppHeaderVisibleBefore,
   cppIncludeClosure,
@@ -298,7 +299,9 @@ function aliasDestination(
   let parent = absolute ? '' : namespacePath(owner);
   const deferred = new Map<string, Set<string>>();
   const child = (path: string, part: string) => (path ? path + '.' + part : part);
-  const opened = (name: string) => namespaces.get(name)?.some(({ scope }) => visible(scope));
+  // A namespace alias can name std even when system headers are not indexed.
+  const opened = (name: string) =>
+    name === 'std' || namespaces.get(name)?.some(({ scope }) => visible(scope));
   // Inline namespaces contribute to the direct lookup set, even if an
   // enclosing namespace already contains a matching declaration.
   const inlineGroup = (path: string) => {
@@ -830,6 +833,26 @@ function aliasContext(
   // namespace paths from inside out, including previous openings.
   const alias = visibleNamespaceAlias(head, owner, indexes, declaration.range, true);
   return !alias ? declaration : { ...declaration, namespace: `::${[alias, ...rest].join('::')}` };
+}
+
+export function cppStandardFactoryPointee(ref: TypeRef, indexes: ScopeResolutionIndexes) {
+  if (ref.source !== 'constructor-inferred') return;
+  const type = cppStandardFactoryElement(
+    ref.declaredSpelling ?? ref.rawName,
+    (ns) =>
+      visibleNamespaceAlias(
+        ns,
+        ref.declaredAtScope,
+        indexes,
+        ref.lookupPosition ?? ref.bindingRange,
+      ) === 'std',
+  );
+  if (!type) return;
+  return {
+    ...ref,
+    rawName: normalizeCppTypeName(type, { preserveGlobal: true }),
+    declaredSpelling: type + '*',
+  };
 }
 
 /** Expand only aliases visible from the binding's declaration scope. */

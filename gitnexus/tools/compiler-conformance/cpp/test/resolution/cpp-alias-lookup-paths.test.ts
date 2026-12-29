@@ -806,3 +806,151 @@ void pack() { auto x = handle::many<int, double>(); x.m(); }`,
     ]);
   });
 });
+
+describe('C++ dependent factory defaults', () => {
+  const result = useFixture('cpp-dependent-factory-defaults', {
+    'main.cpp': `struct Product { void m(); };
+template<class T> struct Box { void m(); };
+template<> struct Box<Product> { void m(); };
+namespace api {
+struct Product { void m(); };
+struct T { void m(); };
+struct U { void m(); };
+template<class T = Product, class U = T, class V = U> V make();
+template<class T, class U = Box<T>> U wrap();
+template<class V, class U = Product> U independent(V);
+}
+namespace client {
+struct Product { void m(); };
+void chain() { api::make<Product>().m(); }
+void deduced() { api::independent(1).m(); }
+void stored() { auto x = api::make<::Product>(); x.m(); }
+void defaults() { api::make<>().m(); }
+void override_arg() { api::make<::Product, Product>().m(); }
+void wrapped() { api::wrap<::Product>().m(); }
+}`,
+  });
+
+  it('substitutes earlier arguments, retaining their lookup scope through chained defaults', () => {
+    expect(callTargets(result())).toEqual([
+      ['chain', factory],
+      ['chain', 'Method:main.cpp:client.Product.m#0'],
+      ['deduced', 'Function:main.cpp:independent#1'],
+      ['deduced', 'Method:main.cpp:api.Product.m#0'],
+      ['defaults', factory],
+      ['defaults', 'Method:main.cpp:api.Product.m#0'],
+      ['override_arg', factory],
+      ['override_arg', 'Method:main.cpp:client.Product.m#0'],
+      ['stored', factory],
+      ['stored', 'Method:main.cpp:Product.m#0'],
+      ['wrapped', 'Function:main.cpp:wrap#0'],
+      ['wrapped', 'Method:main.cpp:Box<Product>.m#0'],
+    ]);
+  });
+});
+
+describe('C++ dependent factory arguments with identical spellings', () => {
+  const result = useFixture('cpp-factory-mixed-scopes', {
+    'main.cpp': `namespace client { struct Tag {}; }
+namespace api {
+struct Tag {};
+template<class T, class U> struct Box { void run(); };
+template<> struct Box<client::Tag,Tag> { void run(); };
+template<> struct Box<client::Tag,client::Tag> { void run(); };
+template<> struct Box<Tag,Tag> { void run(); };
+template<class T, class U = Box<T, Tag>> U make();
+}
+namespace client {
+void direct() { api::make<Tag>().run(); }
+void stored() { auto x = api::make<Tag>(); x.run(); }
+}`,
+  });
+
+  it('looks up the supplied Tag at the call and the second Tag at the declaration', () => {
+    const method = 'Method:main.cpp:api.Box<client::Tag,Tag>.run#0';
+    expect(callTargets(result())).toEqual([
+      ['direct', factory],
+      ['direct', method],
+      ['stored', factory],
+      ['stored', method],
+    ]);
+  });
+});
+
+describe('C++ standard wrapper factories without indexed headers', () => {
+  const result = useFixture('cpp-optional-factory', {
+    'main.cpp': `#include <optional>
+#include <memory>
+namespace st = std;
+struct Dog { void run(); };
+namespace pets { struct Dog { void run(); }; }
+namespace app {
+struct Cat { void run(); };
+template<class T> Cat* make_optional();
+}
+void aliased() { auto x = st::make_optional<Dog>(); x->run(); }
+void shared() { auto x = st::make_shared<Dog>(); x->run(); }
+void local() { auto x = app::make_optional<Dog>(); x->run(); }
+void optional() { auto x = std::make_optional<Dog>(); x->run(); }
+void qualified() { auto x = ::std::make_optional<pets::Dog>(); x->run(); }`,
+  });
+
+  it('uses the optional element and respects a user factory with the same name', () => {
+    expect(callTargets(result())).toEqual([
+      ['aliased', 'Method:main.cpp:Dog.run#0'],
+      ['local', 'Function:main.cpp:make_optional#0'],
+      ['local', 'Method:main.cpp:app.Cat.run#0'],
+      ['optional', 'Method:main.cpp:Dog.run#0'],
+      ['qualified', 'Method:main.cpp:pets.Dog.run#0'],
+      ['shared', 'Method:main.cpp:Dog.run#0'],
+    ]);
+  });
+});
+
+describe('C++ standard wrapper elements through a type alias', () => {
+  const result = useFixture('cpp-wrapper-alias', {
+    'Pets.hpp': `#pragma once
+namespace pets {
+struct Retriever { void run(); void reset(); void get(); };
+using Dog = Retriever;
+}`,
+    'main.cpp': `#include "Pets.hpp"
+#include <memory>
+#include <optional>
+namespace st = std;
+void shared() { auto x = st::make_shared<pets::Dog>(); x->run(); x.get(); }
+void optional() { auto x = std::make_optional<pets::Dog>(); x->run(); x.reset(); }`,
+  });
+
+  it('follows the alias for arrow access and keeps dot calls on the wrapper', () => {
+    const method = 'Method:Pets.hpp:pets.Retriever.run#0';
+    expect(callTargets(result())).toEqual([
+      ['optional', method],
+      ['shared', method],
+    ]);
+  });
+});
+
+describe('C++ auto with multiple declarators', () => {
+  const result = useFixture('cpp-multiple-factory-declarators', {
+    'main.cpp': `struct Widget { void m(); };
+struct Tag { void m(); };
+namespace api {
+template<class T> Widget make();
+Widget create();
+}
+void braces() { auto a = Widget{}, b = api::make<Tag>(); b.m(); }
+void calls() { auto a = api::create(), b = api::make<Tag>(); b.m(); }`,
+  });
+
+  it('uses the initializer belonging to each variable, including its own call site', () => {
+    const method = 'Method:main.cpp:Widget.m#0';
+    expect(callTargets(result())).toEqual([
+      ['braces', factory],
+      ['braces', method],
+      ['calls', 'Function:main.cpp:create#0'],
+      ['calls', factory],
+      ['calls', method],
+    ]);
+  });
+});

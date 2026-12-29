@@ -43,7 +43,11 @@ import {
   createIncludeClosure,
 } from './include-closure.js';
 import { isCppInlineNamespaceScope } from './inline-namespaces.js';
-import { CPP_FUNDAMENTAL_POINTEE, CPP_VALUE_ARGUMENT_PREFIX } from './interpret.js';
+import {
+  CPP_FUNDAMENTAL_POINTEE,
+  CPP_VALUE_ARGUMENT_PREFIX,
+  STANDARD_FACTORY,
+} from './interpret.js';
 import type { CppParameterKind } from './integer-literal.js';
 import { mayContainCppCv } from './template-parameters.js';
 import {
@@ -84,6 +88,7 @@ import {
   type CppNamespaceDirective,
   cppNamespaceName,
   populateCppUsingBindings,
+  cppStandardFactoryPointee,
 } from './using-bindings.js';
 
 type Position = Pick<Range, 'startLine' | 'startCol'>;
@@ -454,7 +459,10 @@ function needsClassLookup(file: ParsedFile): boolean {
   return (
     file.referenceSites.some(
       ({ rawQualifiedName: name, callForm }) =>
-        name && (callForm === 'member' || name.indexOf('::') !== name.lastIndexOf('::')),
+        name &&
+        (callForm === 'member' ||
+          name.indexOf('::') !== name.lastIndexOf('::') ||
+          STANDARD_FACTORY.test(name)),
     ) ||
     file.localDefs.some(
       (def) =>
@@ -1654,6 +1662,7 @@ function instantiateAlias(
   written: string | undefined,
   scope: Scope,
   use: Use,
+  application?: TypeRef,
 ) {
   if (!def.declaredType) return;
   const { index } = use;
@@ -1661,7 +1670,7 @@ function instantiateAlias(
     inScope: scope.id,
     atRange: use.point,
   });
-  const actual = written ? argumentsOf(def, written) : undefined;
+  const actual = written ? argumentsOf(def, written, application) : undefined;
   if (written && !actual) return;
   const result = argumentsOf(undefined, '<' + def.declaredType + '>', def, actual);
   const arg = result?.length === 1 && result[0];
@@ -1705,11 +1714,14 @@ function aliasTargetAtUse(
   scope: Scope,
   use: Use,
   call: Use,
+  application?: TypeRef,
 ): AliasTarget | undefined {
   const { index } = use;
   const arity = index.templateArities.get(def.nodeId);
   if (!arity && def.typeParameters?.length) {
-    return angle < 0 ? undefined : instantiateAlias(def, spelling.slice(angle), scope, use);
+    return angle < 0
+      ? undefined
+      : instantiateAlias(def, spelling.slice(angle), scope, use, application);
   }
   if (!matchesAliasArguments(spelling, angle, arity, scope, use)) return;
   const target = chaseAlias(def, call);
@@ -1762,10 +1774,11 @@ function appliedClassTarget(
   angle: number,
   scope: Scope,
   use: Use,
+  application?: TypeRef,
 ): AliasTarget | undefined {
   if (!matchesAliasArguments(spelling, angle, templateArityOf(def), scope, use)) return;
   const bindings = templateBindings(use.index, { inScope: scope.id, atRange: use.point });
-  const wanted = bindings.argumentsOf(def, spelling.slice(angle));
+  const wanted = bindings.argumentsOf(def, spelling.slice(angle), application);
   if (!wanted || wanted.includes(undefined)) return;
   return { target: def, applied: { ...bindings, wanted } };
 }
@@ -1775,7 +1788,7 @@ function resolveAlias(
   scopeId: ScopeId,
   position: Position | undefined,
   index: AliasIndex,
-  site?: { readonly inScope: ScopeId; readonly atRange?: Position },
+  site?: { readonly inScope: ScopeId; readonly atRange?: Position; readonly application?: TypeRef },
   receiver?: SymbolDefinition,
   includeClass = receiver !== undefined,
 ) {
@@ -1801,8 +1814,9 @@ function resolveAlias(
   if (!alias && (!includeClass || !isClassLike(def.type))) return;
   const call = site?.atRange ? { file, point: site.atRange, index } : use;
   let binding: AliasTarget | undefined;
-  if (alias) binding = aliasTargetAtUse(def, spelling, angle, scope, use, call);
-  else if (!receiver && angle >= 0) binding = appliedClassTarget(def, spelling, angle, scope, use);
+  if (alias) binding = aliasTargetAtUse(def, spelling, angle, scope, use, call, site?.application);
+  else if (!receiver && angle >= 0)
+    binding = appliedClassTarget(def, spelling, angle, scope, use, site?.application);
   else binding = { target: def };
   if (!binding || !isAliasVisible(def, binding.target, call)) return null;
   const result = aliasSpecialization(binding, scope, call, !!receiver);
@@ -2535,12 +2549,21 @@ function receiverAlias(
   )
     return;
   const absolute = GLOBAL_TYPE.test(receiver.declaredSpelling ?? '');
+  const supplied = receiver.typeArgs?.find(
+    (arg) => arg.declaredAtScope !== receiver.declaredAtScope,
+  );
   return resolveAlias(
     absolute && !raw.startsWith('::') ? '::' + raw : raw,
     receiver.declaredAtScope,
     receiver.lookupPosition ?? receiver.bindingRange,
     index,
-    site,
+    supplied
+      ? {
+          inScope: supplied.declaredAtScope,
+          atRange: supplied.lookupPosition,
+          application: receiver,
+        }
+      : site,
     undefined,
     includeClass,
   );
@@ -2652,16 +2675,18 @@ export function cppAliasReceiverOwner(
 ): Lookup {
   const index = byPass.get(scopes);
   if (!index) return;
-  const resolved = receiverAlias(receiver, index, site, receiver.rawName.endsWith('<>'));
-  if (resolved === null) return null;
+  const pointee = cppStandardFactoryPointee(receiver, scopes);
+  const type = pointee ?? receiver;
+  const resolved = receiverAlias(type, index, site, !!pointee || type.rawName.endsWith('<>'));
+  if (resolved === null || (pointee && !resolved)) return null;
   // A plain class can still have an alias qualifying its member.
   if (!resolved && (!site?.rawQualifiedName || site.callForm !== 'member')) return;
   const file = resolved?.file ?? (site && scopes.scopeTree.getScope(site.inScope)?.filePath);
   if (!file) return null;
   const arrow = site?.callForm === 'member' ? cppReceiverUsesArrow(file, site) : undefined;
-  if (!matchesAliasAccess(receiver.declaredSpelling, resolved?.indirection, arrow)) return null;
+  const spelling = type.declaredSpelling;
+  if (!matchesAliasAccess(spelling, resolved?.indirection, arrow)) return null;
   if (!resolved || !site) return resolved?.target;
-  const spelling = receiver.declaredSpelling;
   if (resolved.indirection || spelling?.endsWith('*')) {
     // A dereferenced pointer and a named reference (even T&&) are lvalues.
     // Qualifiers on an alias for a pointer qualify the pointer itself.

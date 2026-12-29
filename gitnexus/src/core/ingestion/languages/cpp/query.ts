@@ -545,26 +545,8 @@ const CPP_SCOPE_QUERY = `
     value: (new_expression
       type: (type_identifier) @type-binding.type))) @type-binding.constructor
 
-;; ─── Type bindings — auto + smart pointer factory (std::make_shared<Dog>()) ─
-;; A general qualified factory can return a different type from its template
-;; argument. The ordinary assignment capture keeps the callee for those calls.
-;; AST: declaration(1 > placeholder_type_specifier(2)2 > init_declarator(3 >
-;;   identifier(4)4 > call_expression(5 > qualified_identifier(6 >
-;;   template_function(7 > template_argument_list(8 > type_descriptor(9 >
-;;   type_identifier(10)10 )9 )8 )7 )6 )5 )3 )1
-(declaration
-  type: (placeholder_type_specifier)
-  declarator: (init_declarator
-    declarator: (identifier) @type-binding.name
-    value: (call_expression
-      function: (qualified_identifier
-        name: (template_function
-          name: (identifier) @_smart_factory
-          (#match? @_smart_factory "^(make_shared|make_unique|allocate_shared)(_for_overwrite)?$")
-          arguments: (template_argument_list
-            (type_descriptor
-              type: (type_identifier) @type-binding.type))))))) @type-binding.constructor
-
+;; Qualified factories use the assignment capture. The provider distinguishes
+;; standard wrapper constructors from calls returning a different type.
 ;; ─── Type bindings — auto + bare template factory (make_shared<Dog>()) ───────
 ;; Same but without qualified_identifier wrapper — one fewer nesting level
 (declaration

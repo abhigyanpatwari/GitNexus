@@ -1081,8 +1081,10 @@ describe('C++ deduced and prototype type bindings', () => {
     ['void f() { auto x = make(); }', 'x', 'make'],
     ['void f() { auto x = rp::make(); }', 'x', 'rp::make'],
     ['void f() { auto x = a::b::make(); }', 'x', 'a::b::make'],
-    // A template factory keeps its dedicated rule (the template argument).
+    // Standard wrappers expose the element. Other factories need return type lookup.
     ['void f() { auto x = std::make_shared<Dog>(); }', 'x', 'Dog'],
+    ['void f() { auto x = ::std::make_optional<pets::Dog>(); }', 'x', 'pets::Dog'],
+    ['void f() { auto x = app::make_optional<Dog>(); }', 'x', 'app::make_optional<Dog>'],
     // A prototype records its return type at namespace scope, through an
     // include guard, and never in a function body (the most vexing parse).
     ['D makeD();', 'makeD', 'D'],

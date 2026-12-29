@@ -98,7 +98,7 @@ import {
   populateCppUsingBindings,
   cppQualifiedTypeLookupSpelling,
 } from './using-bindings.js';
-import { clearCppCtadState, populateCppCtadBindings } from './ctad.js';
+import { clearCppCtadState, cppFactoryTypeArgument, populateCppCtadBindings } from './ctad.js';
 import { matchCppTemplateSpecializations } from './template-specialization.js';
 
 /** A pointee worth binding: a bare identifier, not `T**`, `T[]`, `A::B` or a
@@ -133,7 +133,11 @@ const augmentedFilePathsFor = perFileSet((allFilePaths: ReadonlySet<string>) =>
   }),
 );
 
-const qualifiedLookup = { namespaceAlias: cppNamespaceAliasCall, typeNameAt: cppTypeNameAt };
+const qualifiedLookup = {
+  namespaceAlias: cppNamespaceAliasCall,
+  typeNameAt: cppTypeNameAt,
+  factoryTypeArgument: cppFactoryTypeArgument,
+};
 
 /**
  * C++ `ScopeResolver` registered in `SCOPE_RESOLVERS` and consumed by

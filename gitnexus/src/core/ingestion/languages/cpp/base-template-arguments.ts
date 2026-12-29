@@ -189,12 +189,18 @@ export function templateArgumentKeys(
   }
 
   function substitute(
-    list: string | readonly CppTypeTerm[],
+    list: string | readonly Term[],
     origin?: Origin,
     actual?: ArgumentList,
   ): (Argument | undefined)[] | undefined {
     const parsed = typeof list === 'string' ? parseArguments(list, scopes) : list;
     if (!parsed) return;
+    // A substituted factory result can mix types from the caller and
+    // declaration. Keep positional origins even for identical spellings.
+    if (typeof list === 'string' && origin && 'rawName' in origin && origin.typeArgs) {
+      const refs = origin.typeArgs;
+      return parsed.map((term, i) => substitute([term], refs[i], actual)?.[0]);
+    }
     const owner = origin && 'nodeId' in origin ? origin : undefined;
     const info = owner && (owner.type === 'Typedef' ? facts(owner) : positional?.get(owner.nodeId));
     const params = info?.parameterSlots ?? owner?.typeParameters;

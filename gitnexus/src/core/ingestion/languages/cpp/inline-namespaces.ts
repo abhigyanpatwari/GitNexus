@@ -53,6 +53,7 @@ import { cppConstraintCompatibility } from './constraint-filter.js';
 import type { cppTypeNameAt } from './member-lookup.js';
 import { callableRedeclarationSignature, collapseCppRedeclarations } from './callable-bindings.js';
 import { cppArityCompatibility } from './arity.js';
+import type { cppFactoryTypeArgument } from './ctad.js';
 import {
   CPP_FUNDAMENTAL_POINTEE,
   CPP_VALUE_ARGUMENT_PREFIX,
@@ -594,11 +595,12 @@ type QualifiedCallsite = Callsite &
   Pick<OverloadNarrowingHookCtx, 'argumentTypeClasses'> &
   Partial<Pick<ReferenceSite, 'rawQualifiedName' | 'atRange' | 'callForm'>>;
 
-// Alias and member lookup both depend on inline namespaces. The provider
-// supplies these functions to keep the imports here type-only.
+// These lookups depend on inline namespaces. The provider supplies
+// the functions to keep the imports here type-only.
 interface QualifiedLookup {
   readonly namespaceAlias: typeof cppNamespaceAliasCall;
   readonly typeNameAt: typeof cppTypeNameAt;
+  readonly factoryTypeArgument: typeof cppFactoryTypeArgument;
 }
 
 /** Keep the whole written qualifier when the capture names this member.
@@ -740,7 +742,7 @@ export function resolveCppQualifiedCallee(
   );
   if (producer === 'ambiguous' || !producer) return;
   const owner = pass.index.ownerScopeByDefId.get(producer.nodeId);
-  return owner ? factoryResult(producer, owner, parts.member, site) : producer;
+  return owner ? factoryResult(producer, owner, parts.member, site, lookup) : producer;
 }
 
 // A name-keyed type binding cannot hold two return types for make.
@@ -750,30 +752,27 @@ function factoryResult(
   owner: ScopeId,
   member: string,
   site: ReferenceSite,
+  lookup: QualifiedLookup,
 ) {
   if (!producer.returnType || producer.returnType === 'auto') return producer;
-  // A leading :: selects the global type even when the caller or producer
-  // declares a type with the same name.
-  let rawName = normalizeCppTypeName(producer.returnType, { preserveGlobal: true });
-  // For a direct T return, make<Tag>() names Tag at the call. Resolving T
-  // as an ordinary name could pick a different class in the namespace.
-  const parameters = producer.typeParameters;
-  const slot = parameters?.findIndex((p) => p.name === rawName) ?? -1;
-  const argument = slot >= 0 ? typeApplicationArguments(member)?.[slot] : undefined;
-  if (slot >= 0) {
-    const type = argument ?? parameters?.[slot].defaultType;
-    if (!type) return;
-    rawName = normalizeCppTypeName(type, { preserveGlobal: true });
-  }
-  const returnAnnotation: TypeRef = {
-    rawName,
-    declaredAtScope: argument ? site.inScope : owner,
+  const declared: TypeRef = {
+    rawName: normalizeCppTypeName(producer.returnType, { preserveGlobal: true }),
+    declaredAtScope: owner,
     bindingRange: producer.declarationRange,
-    lookupPosition: argument ? site.atRange : producer.declarationRange,
+    lookupPosition: producer.declarationRange,
     lookupPurpose: 'type',
     source: 'return-annotation',
   };
-  return { ...producer, returnAnnotation };
+  const parameters = producer.typeParameters;
+  if (!parameters?.length) return { ...producer, returnAnnotation: declared };
+
+  const returnAnnotation = lookup.factoryTypeArgument(
+    parameters,
+    typeApplicationArguments(member) ?? [],
+    declared,
+    { ...declared, declaredAtScope: site.inScope, lookupPosition: site.atRange },
+  );
+  if (returnAnnotation) return { ...producer, returnAnnotation };
 }
 
 export function resolveCppQualifiedNamespaceMember(

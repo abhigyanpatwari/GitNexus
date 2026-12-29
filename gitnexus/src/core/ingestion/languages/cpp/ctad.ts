@@ -21,6 +21,7 @@ import type {
 } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { classifyCppParameterType } from './arity-metadata.js';
 import { normalizeCppTypeName } from './interpret.js';
 import { compareCppConversions, cppStandardConversionRank } from './standard-conversions.js';
@@ -1543,6 +1544,55 @@ function matchParamAgainstCtadArg(
   return unifyCppTypePattern(paramPattern, arg.typeSpelling, paramSet, bindings, {
     adjustCallParam: true,
   });
+}
+
+// Box<T, Tag> is written in the factory's scope. Its substituted T can
+// belong to the caller even when Tag and T end up with the same spelling.
+function factoryDefaultRef(
+  raw: string,
+  spelling: string,
+  declared: TypeRef,
+  origins: ReadonlyMap<string, TypeRef>,
+): TypeRef {
+  const normalized = (text: string) => normalizeCppTypeName(text, { preserveGlobal: true });
+  const source = (text: string) => origins.get(normalized(text)) ?? declared;
+  const rawName = normalized(spelling);
+  const args = typeApplicationArguments(raw);
+  if (!args) return { ...source(raw), rawName };
+  const types = typeApplicationArguments(rawName);
+  const typeArgs = args.map((arg, i) => ({ ...source(arg), rawName: types?.[i] ?? arg }));
+  return { ...declared, rawName, typeArgs };
+}
+
+/** Bind arguments in order. An earlier deduced parameter can be unknown
+ * and still be irrelevant to the result, as in U = Product. */
+export function cppFactoryTypeArgument(
+  parameters: NonNullable<SymbolDefinition['typeParameters']>,
+  explicit: readonly string[],
+  declared: TypeRef,
+  caller: TypeRef,
+): TypeRef | undefined {
+  const names = new Set(parameters.map((p) => p.name));
+  if (!names.has(declared.rawName) && !declared.rawName.includes('<')) return declared;
+  const bindings = new Map<string, CppTypeTerm>();
+  const origins = new Map<string, TypeRef>();
+  for (const [i, { name, defaultType }] of parameters.entries()) {
+    const supplied = explicit[i];
+    const raw = supplied ?? defaultType;
+    if (!raw) continue;
+    const spelling = supplied ?? substituteBindingsInRawType(raw, names, bindings);
+    // As in fillTemplateArgs, cap defaults such as Pair<T, T> that double.
+    if (!spelling || spelling.length > 4096) continue;
+    const ref = supplied
+      ? { ...caller, rawName: normalizeCppTypeName(supplied, { preserveGlobal: true }) }
+      : factoryDefaultRef(raw, spelling, declared, origins);
+    if (name === declared.rawName) return ref;
+    const term = parseCppTypeTerm(spelling);
+    if (term) bindings.set(name, term);
+    origins.set(name, ref);
+  }
+  const result = substituteBindingsInRawType(declared.rawName, names, bindings);
+  if (result) return factoryDefaultRef(declared.rawName, result, declared, origins);
 }
 
 function fillTemplateArgs(

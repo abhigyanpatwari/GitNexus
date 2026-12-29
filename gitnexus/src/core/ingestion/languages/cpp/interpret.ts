@@ -1,3 +1,4 @@
+import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { ungroupedOffsets } from '../../utils/type-parameters.js';
 import type { CaptureMatch, ParsedImport, ParsedTypeBinding, TypeRef } from 'gitnexus-shared';
 
@@ -41,6 +42,21 @@ const CPP_PLACEHOLDER_TYPES: ReadonlySet<string> = new Set(['auto', 'decltype(au
 
 export const CPP_STANDARD_INDEX_CONTAINER =
   /^(?:::\s*)?std\s*::\s*(vector|deque|array|span|map|unordered_map|tuple)\s*</;
+
+// System headers are usually outside the index. Recognize std at capture
+// time and allow visible aliases for std once the scope index is available.
+export const STANDARD_FACTORY =
+  /^(?:::\s*)?([^:<\s]+)\s*::\s*(?:make_optional|(?:make_shared|make_unique|allocate_shared)(?:_for_overwrite)?)\s*</;
+
+export function cppStandardFactoryElement(
+  spelling: string,
+  isStdAlias?: (name: string) => boolean,
+) {
+  const ns = STANDARD_FACTORY.exec(spelling)?.[1];
+  if (!ns || (ns !== 'std' && !isStdAlias?.(ns))) return;
+  const element = typeApplicationArguments(spelling)?.[0];
+  if (element && !/[*&\]]$/.test(element)) return element;
+}
 
 function cppFieldSpelling(type: string, effectiveType: string): string | undefined {
   if (type === effectiveType) return undefined;
@@ -87,6 +103,13 @@ export function interpretCppTypeBinding(captures: CaptureMatch): ParsedTypeBindi
     source = 'parameter-annotation';
   } else if (captures['@type-binding.constructor'] !== undefined) {
     source = 'constructor-inferred';
+    // Expose the element type and let the extractor retain the factory
+    // spelling so member lookup can distinguish x->method() from x.method().
+    const element = cppStandardFactoryElement(type);
+    if (element) {
+      const rawTypeName = normalizeCppTypeName(element, { preserveGlobal: true });
+      return { boundName: name, rawTypeName, source };
+    }
   } else if (captures['@type-binding.return'] !== undefined) {
     source = 'return-annotation';
   } else if (captures['@type-binding.field'] !== undefined) {
