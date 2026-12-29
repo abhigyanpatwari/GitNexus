@@ -8,13 +8,13 @@
   {
     "project": "dart-receivers",
     "families": ["getUser", "getTyped", "getUserAsync", "save"],
-    "sites": 58,
-    "edges": 54
+    "sites": 75,
+    "edges": 71
   },
   {
     "project": "dart-rejected",
     "families": ["write"],
-    "sites": 51,
+    "sites": 52,
     "edges": 0,
     "diagnostics": [
       "alias.dart:6:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
@@ -67,7 +67,8 @@
       "prefix.dart:24:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
       "shadow_int.dart:9:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
       "shadow_int.dart:14:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
-      "shadow_int.dart:18:10 ARGUMENT_TYPE_NOT_ASSIGNABLE"
+      "shadow_int.dart:18:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
+      "shadow_int.dart:26:10 ARGUMENT_TYPE_NOT_ASSIGNABLE"
     ]
   }
 ]

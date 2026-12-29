@@ -3,7 +3,12 @@ import { execFileSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { getCurrentBranch, getCurrentCheckout, getCurrentCommit } from '../../src/storage/git.js';
+import {
+  getCurrentBranch,
+  getCurrentCheckout,
+  getCurrentCommit,
+  linkedAnalysisSource,
+} from '../../src/storage/git.js';
 
 describe('getCurrentCheckout', () => {
   let root: string;
@@ -85,6 +90,16 @@ describe('getCurrentCheckout', () => {
     expect(getCurrentCheckout(linked)).toEqual({ commit, branch: 'linked' });
     expect(getCurrentCheckout(repo)).toEqual({ commit, branch: 'feature/checkout' });
   });
+
+  it.skipIf(process.platform === 'win32').each([' ', '\r'])(
+    'preserves trailing whitespace %j in a linked worktree path',
+    (suffix) => {
+      init();
+      const linked = path.join(root, 'linked' + suffix);
+      git('worktree', 'add', '--detach', linked, 'HEAD');
+      expect(linkedAnalysisSource(repo, linked)).toBe(fs.realpathSync(linked));
+    },
+  );
 
   it('preserves the results for an unborn branch', () => {
     git('init', '--initial-branch=unborn');

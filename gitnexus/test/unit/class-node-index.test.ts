@@ -9,7 +9,9 @@ import Parser from 'tree-sitter';
 import Cpp from 'tree-sitter-cpp';
 import { SupportedLanguages } from 'gitnexus-shared';
 import { classNodeIndex } from '../../src/core/ingestion/workers/class-node-index.js';
+import { findClassNodeByQualifiedName } from '../../src/core/ingestion/workers/member-owner.js';
 import { providers } from '../../src/core/ingestion/languages/index.js';
+import { cppNamespaceFunctionSuffix } from '../../src/core/ingestion/languages/cpp/namespace-function.js';
 
 const parser = new Parser();
 parser.setLanguage(Cpp);
@@ -50,8 +52,65 @@ struct Box {};
 `);
     const index = classNodeIndex(tree.rootNode, cpp);
     expect(index.byName.get('Box')?.startPosition.row).toBe(1);
-    expect(index.byQualified.get('N.Box')?.node.startPosition.row).toBe(1);
-    expect(index.byQualified.get('Box')?.node.startPosition.row).toBe(2);
+    expect(index.byQualified.get('N.Box')?.startPosition.row).toBe(1);
+    expect(index.byQualified.get('Box')?.startPosition.row).toBe(2);
+  });
+
+  it('finds the union that owns a detached method in the correct namespace', () => {
+    const tree = parser.parse(`
+      namespace A { union U { int a; }; }
+      namespace B { union U { int b; int read() const; }; }
+      int B::U::read() const { return b; }
+    `);
+    const definition = tree.rootNode.lastNamedChild;
+    if (!definition) throw new Error('Missing out-of-line method definition');
+    const owner = findClassNodeByQualifiedName(definition, cpp);
+    expect(owner?.type).toBe('union_specifier');
+    expect(owner?.id).toBe(classNodeIndex(tree.rootNode, cpp).byQualified.get('B.U')?.id);
+    expect(owner?.text).toContain('int b;');
+  });
+
+  it.each([true, false])(
+    'separates the primary from a specialization (specialization first: %s)',
+    (first) => {
+      const primary = 'template<class T> struct Box { T value; void read(); };';
+      const special = 'template<> struct Box<int> { int item; void read(); };';
+      const tree = parser.parse(`
+      namespace N {
+        template<class T> struct Box;
+        ${first ? special : primary}
+        ${first ? primary : special}
+        template<class T> void Box<T>::read() {}
+        void Box<int>::read() {}
+      }
+    `);
+      const [generic, concrete] = tree.rootNode.descendantsOfType('function_definition');
+      const owner = (node: Parser.SyntaxNode) => findClassNodeByQualifiedName(node, cpp);
+      expect(owner(generic)?.text).toContain('T value;');
+      expect(owner(concrete)?.text).toContain('int item;');
+    },
+  );
+
+  it('prefers a definition to an earlier declaration in both owner indexes', () => {
+    const tree = parser.parse(`
+      union U;
+      struct S;
+      class C;
+      union U { int value; int read() const; };
+      struct S {};
+      class C {};
+      union U;
+      int U::read() const { return value; }
+    `);
+    const index = classNodeIndex(tree.rootNode, cpp);
+    for (const name of ['U', 'S', 'C']) {
+      const node = index.byName.get(name);
+      expect(node?.childForFieldName('body')).toBeTruthy();
+      expect(index.byQualified.get(name)?.id).toBe(node?.id);
+    }
+    const definition = tree.rootNode.lastNamedChild;
+    if (!definition) throw new Error('Missing out-of-line method definition');
+    expect(findClassNodeByQualifiedName(definition, cpp)?.text).toContain('int value;');
   });
 
   it('is built once per tree, so repeated lookups add no child scans', () => {
@@ -72,5 +131,49 @@ struct Box {};
     };
     const [s100, s200, s400] = [scansFor(100), scansFor(200), scansFor(400)];
     expect(s400 - s200).toBe(2 * (s200 - s100));
+  });
+});
+
+describe('namespace function identities', () => {
+  const suffix = (node: Parser.SyntaxNode) =>
+    cppNamespaceFunctionSuffix(node, cpp.classExtractor?.qualifyScopeName);
+
+  it('separates equal signatures, preserving unrelated overloads and global functions', () => {
+    const tree = parser.parse(`
+      void read() {}
+      namespace A { void read() {} void read(int) {} }
+      namespace B::Inner {
+        void read() {}
+        void read(int) {}
+        void read(double) {}
+      }
+      namespace A { void read(char) {} }
+    `);
+    const functions = tree.rootNode.descendantsOfType('function_definition');
+    expect(functions.map(suffix)).toEqual([
+      undefined,
+      '#0~namespace:A',
+      '#1~int~namespace:A',
+      '#0~namespace:B.Inner',
+      '#1~int~namespace:B.Inner',
+      undefined,
+      undefined,
+    ]);
+  });
+
+  it('shares one namespace scan between callers without walking class or function bodies', () => {
+    const tree = parser.parse(`
+      #ifdef ENABLED
+      namespace A { void run() { struct Local { void run() {} }; } }
+      #endif
+      namespace B { void run() {} struct C { void run() {} }; }
+    `);
+    const [a, local, b, member] = tree.rootNode.descendantsOfType('function_definition');
+    const first = countingScans(tree.rootNode, () => suffix(a));
+    expect(first.result).toBe('#0~namespace:A');
+    expect(first.scans).toBeGreaterThan(0);
+    const repeat = countingScans(tree.rootNode, () => [b, member, local].map(suffix));
+    expect(repeat.result).toEqual(['#0~namespace:B', undefined, undefined]);
+    expect(repeat.scans).toBe(0);
   });
 });

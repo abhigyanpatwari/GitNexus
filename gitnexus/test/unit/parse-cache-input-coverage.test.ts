@@ -36,6 +36,8 @@ const builtins = new Set(builtinModules.flatMap((name) => [name, `node:${name}`]
 const infrastructure: Record<string, string> = {
   'core/ingestion/call-compatibility.ts:storage/git.ts':
     'Type-only diff contract used when checking callers of changed declarations.',
+  'core/ingestion/languages/php/symfony-config.ts:core/group/extractors/fs-utils.ts':
+    'The Symfony phase reads Composer and service files after parsing, including on cache hits.',
   'core/ingestion/languages/python/signature-changes.ts:storage/git.ts':
     'Selects Git images for query-time signature comparisons.',
   'core/ingestion/languages/python/signature-images.ts:core/group/extractors/fs-utils.ts':

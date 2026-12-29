@@ -9,7 +9,7 @@ import {
   describe as nodeDescribe,
   it as nodeIt,
 } from 'node:test';
-import { isDeepStrictEqual } from 'node:util';
+import { format, isDeepStrictEqual } from 'node:util';
 import type { PipelineOptions } from '../../../dist/core/ingestion/pipeline.js';
 import type { PipelineResult } from '../../../dist/types/pipeline.js';
 import { writeFixtureRepo } from '../../../test/helpers/resolution-graph.js';
@@ -86,9 +86,9 @@ export function after(fn: Parameters<typeof nodeAfter>[0], options?: SuiteTimeou
 
 export { before as beforeAll, after as afterAll };
 
-function formatTitle(template: string, args: readonly unknown[], index: number): string {
+export function formatTitle(template: string, args: readonly unknown[], index: number): string {
   let idx = 0;
-  return template.replace(/%[sdjfo%#]|\$(\w+)/g, (spec, key) => {
+  return template.replace(/%[sdijfo%#]|\$(\w+)/g, (spec, key) => {
     if (spec === '%%') return '%';
     if (spec === '%#') return String(index);
     if (key !== undefined) {
@@ -101,6 +101,7 @@ function formatTitle(template: string, args: readonly unknown[], index: number):
     }
     const val = args[idx++];
     if (spec === '%s') return String(val);
+    if (spec === '%i') return format('%i', val);
     if (spec === '%d' || spec === '%f') return String(Number(val));
     return JSON.stringify(val);
   });

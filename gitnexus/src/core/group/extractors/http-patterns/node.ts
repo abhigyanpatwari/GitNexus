@@ -108,8 +108,8 @@ const FETCH_WITH_OPTIONS_SPEC: PatternSpec<Record<string, never>> = {
 // whatever name the app chose) and passes the path by reference from a shared
 // route table (`api.get(API_ROUTE_PATH.LINKS)`). The query therefore matches
 // ANY identifier receiver with an HTTP-verb method and ANY first argument;
-// `scanBundle` admits a match only after PROVING the receiver is an axios
-// instance and resolving the argument to a path.
+// `scanBundle` requires a known client and a resolvable path. An explicit
+// group alias also admits calls with string and template literals.
 //
 // The proof gate is load-bearing: proven Express registrations such as
 // `router.get('/x', handler)` / `app.post(...)` are PROVIDERS. A
@@ -385,6 +385,7 @@ function buildImportMap(tree: Parser.Tree): Map<string, { name: string; module: 
 
 interface NodeRepoContext {
   readonly facts: JsRepoFacts;
+  readonly httpClientAliases?: ReadonlySet<string>;
   readonly resolutionConfig: unknown;
   readonly files: ReadonlySet<string>;
   readonly configurationAvailable: boolean;
@@ -427,12 +428,13 @@ function grammarForFile(rel: string): unknown | null {
 async function buildNodeRepoContext(args: {
   repoPath: string;
   files: string[];
+  httpClientAliases?: ReadonlySet<string>;
   readFile: (rel: string) => string | null;
   parseSource: (parser: Parser, src: string) => Parser.Tree | null;
   releaseTrees?: () => Promise<void>;
 }): Promise<NodeRepoContext> {
   const cached = REPO_CONTEXT_BY_FILE_LIST.get(args.files);
-  if (cached) return cached;
+  if (cached) return { ...cached, httpClientAliases: args.httpClientAliases };
 
   const byFile = new Map<string, JsModuleFacts>();
   const parsers = new Map<unknown, Parser>();
@@ -511,7 +513,7 @@ async function buildNodeRepoContext(args: {
     configurationAvailable,
   };
   REPO_CONTEXT_BY_FILE_LIST.set(args.files, ctx);
-  return ctx;
+  return { ...ctx, httpClientAliases: args.httpClientAliases };
 }
 
 /** Adapt exact lexical handler evidence without guessing from a missing name. */
@@ -832,17 +834,17 @@ function scanBundle(
     });
   }
 
-  // Consumer: <httpClient>.<verb>(url) — `axios` itself, or any receiver the
-  // repo pre-pass proves is an axios instance.
+  // Consumer: <httpClient>.<verb>(url). Aliases are local to this group.
+  const aliases = (repoContext as NodeRepoContext | undefined)?.httpClientAliases;
   for (const match of runCompiledPatterns(bundle.httpClient, tree)) {
     const methodNode = match.captures.http_method;
     const pathNode = match.captures.path;
     const objNode = match.captures.obj;
     if (!methodNode || !pathNode || !objNode) continue;
 
-    // Receiver gate. `axios.get(...)` needs no proof; anything else must be
-    // traced to an `axios.create(...)` binding, or it is not ours to claim.
     const receiver = objNode.text;
+    const literal = pathNode.type === 'string' || pathNode.type === 'template_string';
+    const isAlias = literal && aliases?.has(receiver);
 
     // Cross-file resolution is the only work in this file that walks a
     // repo-wide graph, and `HttpLanguagePlugin.scan` may not throw: a single
@@ -850,30 +852,22 @@ function scanBundle(
     // contract set (`sync.ts` catches a throw here as an unexplained "missing
     // repo", silently, for every contract type).
     try {
-      // The receiver is admitted when it IS the axios module — the bare
-      // spelling this pattern trusted before it was widened, or a declared
-      // import/require of 'axios' under any name — or when it traces to an
-      // `axios.create(...)` instance. Nothing else.
+      // Keep module and instance detection independent of the opt-in list.
       const isModule =
         facts === null || fileKey === undefined
           ? receiver === 'axios'
           : isAxiosNamespace(fileKey, receiver, facts);
-      if (!isModule) {
+      if (!isModule && !isAlias) {
         if (!facts || fileKey === undefined) continue;
         if (!isHttpClientRef(fileKey, receiver, facts)) continue;
       }
 
-      const path = resolveConsumerPath(
-        pathNode,
-        facts,
-        fileKey,
-        isModule && (pathNode.type === 'string' || pathNode.type === 'template_string'),
-      );
+      const path = resolveConsumerPath(pathNode, facts, fileKey, isModule && literal);
       if (path === null) continue;
 
       out.push({
         role: 'consumer',
-        framework: 'axios',
+        framework: isAlias ? receiver : 'axios',
         method: methodNode.text.toUpperCase(),
         path,
         name: null,

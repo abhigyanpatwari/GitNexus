@@ -106,8 +106,9 @@ const vueScopeResolver: ScopeResolver = {
     indexTsCallArguments(files, indexes);
     indexTsSignatures(files, indexes);
   },
-  indexValidationElementType: validateTsIndexElement,
+  indexValidationElementType: (type, via) => validateTsIndexElement(type, via, 'runtime'),
   resolveReceiverMember: typescriptScopeResolver.resolveReceiverMember,
+  resolveDeclaredReceiverMember: typescriptScopeResolver.resolveDeclaredReceiverMember,
   receiverCallSite: typescriptScopeResolver.receiverCallSite,
   callResultAssignmentApplies: typescriptScopeResolver.callResultAssignmentApplies,
   receiverMemberLookupCoversAllCalls: true,

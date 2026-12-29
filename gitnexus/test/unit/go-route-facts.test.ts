@@ -154,6 +154,28 @@ func R(a *core.First, b *core.Second) {
     expect(route.handlerWrapper).toBeUndefined();
   });
 
+  it.each(['example.com/infra/go-core', 'example.com/infra/core.go'])(
+    'matches an unaliased %s import by the name goimports gives it',
+    (importPath) => {
+      const facts = extractGoRouteCandidates(
+        parser.parse(`package routes
+import "${importPath}"
+func R(s *core.Engine) {
+  s.GET("/users", List)
+}`),
+      );
+      const routes = resolveGoRouteFacts([{ filePath: 'r.go', facts }], {
+        resolveImportTargets: () => [],
+        routeHookConfig: {
+          routeFrameworkAliases: [{ importPath, type: 'Engine', framework: 'gin' }],
+        },
+      });
+      expect(routes.map((route) => [route.routePath, route.handlerName])).toEqual([
+        ['/users', 'List'],
+      ]);
+    },
+  );
+
   it('drops every candidate whose root type is not declared', () => {
     expect(resolve([])).toEqual([]);
     expect(resolve([{ importPath: CORE_PATH, type: 'Router', framework: 'gin' }])).toEqual([]);

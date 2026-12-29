@@ -1,4 +1,21 @@
 {
+  "compiler-conformance/python-shadowed-list": {
+    "entry": "import shadow, ordinary, imported, descriptors, qualified\nusers = [shadow.User()]\nassert shadow.custom(shadow.Box()) == qualified.custom(shadow.Box()) == qualified.custom_alias(shadow.Box()) == 2\nassert shadow.local(shadow.list()) == imported.imported(shadow.list()) == shadow.upper(shadow.List()) == 2\nassert shadow.ordered(shadow.OrderedDict()) == shadow.inherited(shadow.DefaultDict()) == 2\nassert qualified.qualified(shadow.list()) == qualified.alias(shadow.list()) == 2\nassert qualified.annotated(users) == qualified.standard(users) == 1\nassert shadow.qualified(users) == ordinary.ordinary(users) == ordinary.annotated(users) == 1\nassert descriptors.static_key(descriptors.list()) == descriptors.class_key(descriptors.List()) == 2\ntry:\n    descriptors.wrong_arity(descriptors.OrderedDict())\nexcept TypeError:\n    pass\nelse:\n    raise AssertionError",
+    "sites": 23,
+    "edges": 23,
+    "negativeSites": [
+      { "file": "descriptors.py", "start": "5:4", "end": "5:17", "status": "external" },
+      { "file": "descriptors.py", "start": "11:4", "end": "11:16", "status": "external" },
+      { "file": "descriptors.py", "start": "25:4", "end": "25:17", "status": "external" },
+      {
+        "file": "descriptors.py",
+        "start": "31:11",
+        "end": "31:23",
+        "status": "raises",
+        "exception": "TypeError"
+      }
+    ]
+  },
   "compiler-conformance/python-descriptor-binding": {
     "driver": "descriptor-binding.py",
     "sites": 37,
@@ -716,6 +733,55 @@
       }
     ]
   },
+  "inline/awaited-call-results": {
+    "driver": "inline-awaited-call-results.py",
+    "sites": 66,
+    "edges": 66,
+    "negativeSites": [
+      {
+        "file": "app.py",
+        "start": "72:11",
+        "end": "72:23",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "88:11",
+        "end": "88:24",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "104:4",
+        "end": "104:16",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "111:11",
+        "end": "111:23",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "135:4",
+        "end": "135:15",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "147:11",
+        "end": "147:33",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "148:19",
+        "end": "148:30",
+        "status": "external"
+      }
+    ]
+  },
   "inline/bare-class-call": {
     "driver": "inline-bare-class-call.py",
     "sites": 14,
@@ -920,6 +986,21 @@
       }
     ]
   },
+  "inline/callable-copy": {
+    "entry": "import main",
+    "sites": 2,
+    "edges": 2
+  },
+  "inline/callable-nested-block": {
+    "entry": "from main import entry\nentry(True)",
+    "sites": 1,
+    "edges": 1
+  },
+  "inline/callable-source-spans": {
+    "entry": "from main import caller, Service\ncaller(Service())",
+    "sites": 1,
+    "edges": 1
+  },
   "inline/classmethod-alias": {
     "driver": "inline-classmethod-alias.py",
     "sites": 2,
@@ -988,6 +1069,76 @@
         "start": "37:4",
         "end": "37:16",
         "status": "external"
+      }
+    ]
+  },
+  "inline/generic-subscript-result": {
+    "entry": "import ast\nimport views as v\nimport imports as i\nv.standard([v.User()])\ni.standard_alias([i.Widget()])\ni.standard_named([i.Widget()])\nfor call, arg in ((v.missing, v.Box()), (v.unindexable, v.Box()), (i.custom, ast.List()), (i.unrelated, ast.List())):\n    try:\n        call(arg)\n    except TypeError:\n        continue\n    raise AssertionError(call.__name__)",
+    "sites": 3,
+    "edges": 3,
+    "negativeSites": [
+      {
+        "file": "imports.py",
+        "start": "8:34",
+        "end": "8:46",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "imports.py",
+        "start": "9:33",
+        "end": "9:45",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "views.py",
+        "start": "6:34",
+        "end": "6:46",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "views.py",
+        "start": "7:32",
+        "end": "7:44",
+        "status": "raises",
+        "exception": "TypeError"
+      }
+    ]
+  },
+  "inline/iterable-subscript": {
+    "entry": "import views as v\nitems = [v.User()]\nv.sequence(items)\nfor call, xs in ((v.iterable, iter(items)), (v.iterator, iter(items)), (v.unique, set(items)), (v.generated, (x for x in items))):\n    try:\n        call(xs)\n    except TypeError:\n        continue\n    raise AssertionError(call.__name__)",
+    "sites": 1,
+    "edges": 1,
+    "negativeSites": [
+      {
+        "file": "views.py",
+        "start": "5:34",
+        "end": "5:46",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "views.py",
+        "start": "6:34",
+        "end": "6:46",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "views.py",
+        "start": "7:27",
+        "end": "7:39",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "views.py",
+        "start": "8:36",
+        "end": "8:48",
+        "status": "raises",
+        "exception": "TypeError"
       }
     ]
   },
@@ -3303,6 +3454,37 @@
     "sites": 5,
     "edges": 5
   },
+  "lang-resolution/python-field-rebound": {
+    "driver": "field-rebound.py",
+    "sites": 17,
+    "edges": 17,
+    "declines": [
+      {
+        "file": "app.py",
+        "start": "19:15",
+        "end": "19:26",
+        "targets": ["app.py#2:4", "app.py#7:4"],
+        "reason": "The unannotated field is rebound to an object of another or unknown class outside the assignment that typed it, so the constructed class alone does not decide this call.",
+        "product": "product/constructor-field-receiver.ts#Python constructor-field receiver declines a field rebound elsewhere"
+      },
+      {
+        "file": "app.py",
+        "start": "29:15",
+        "end": "29:26",
+        "targets": ["app.py#2:4", "app.py#7:4"],
+        "reason": "The unannotated field is rebound to an object of another or unknown class outside the assignment that typed it, so the constructed class alone does not decide this call.",
+        "product": "product/constructor-field-receiver.ts#Python constructor-field receiver declines a field rebound elsewhere"
+      },
+      {
+        "file": "app.py",
+        "start": "40:15",
+        "end": "40:26",
+        "targets": ["app.py#2:4", "app.py#7:4"],
+        "reason": "The unannotated field is rebound to an object of another or unknown class outside the assignment that typed it, so the constructed class alone does not decide this call.",
+        "product": "product/constructor-field-receiver.ts#Python constructor-field receiver declines a field rebound elsewhere"
+      }
+    ]
+  },
   "lang-resolution/python-constructor-type-inference": {
     "entry": "from services.app import process_entities; process_entities()",
     "sites": 4,
@@ -3390,6 +3572,11 @@
     "entry": "from main import process_users, process_repos; process_users(); process_repos()",
     "sites": 6,
     "edges": 6
+  },
+  "lang-resolution/python-forward-field-type": {
+    "entry": "from holder import Holder, Later, Shadowed; h = Holder(Later()); h.use_built(); h.use_annotated(); h.use_param(); h.use_earlier(); Shadowed().use_shadowed()",
+    "sites": 9,
+    "edges": 8
   },
   "lang-resolution/python-from-module-alias": {
     "entry": "from pkg.app import inline_save, assigned_save, direct_save; inline_save('x'); assigned_save('x'); direct_save('x')",

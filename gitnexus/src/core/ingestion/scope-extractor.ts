@@ -798,8 +798,8 @@ function buildDefFromDeclarationMatch(
     match['@declaration.name'] ?? match[`@declaration.${kindStr}.name`] ?? match[anchor.name];
   if (nameCap === undefined) return undefined;
 
-  const qualifiedCap = match['@declaration.qualified_name'];
-  const qualifiedName = qualifiedCap?.text;
+  const facts = match[anchor.name]?.declaration;
+  const qualifiedName = facts?.qualifiedName ?? match['@declaration.qualified_name']?.text;
   const templateArguments =
     extractTemplateArguments(match['@declaration.template-arguments']?.text ?? '') ??
     extractTemplateArguments(qualifiedName ?? nameCap.text);
@@ -826,7 +826,8 @@ function buildDefFromDeclarationMatch(
   const declaredType = match['@declaration.field-type']?.text;
   const constantValue = match[constructionEvidenceTags.constantValue]?.text;
   const enumMembers = parseJsonStringArrayCapture(match[constructionEvidenceTags.enumMembers]);
-  const returnType = match['@declaration.return-type']?.text;
+  const returnType = facts?.returnType ?? match['@declaration.return-type']?.text;
+  const untypedReturnKind = facts?.untypedReturnKind;
   const templateConstraints = parseJsonCapture(match['@declaration.template-constraints']);
   // The DECLARED parameters, a different axis from `templateArguments` above:
   // that reads the arguments written on the name, this reads the list the
@@ -837,7 +838,8 @@ function buildDefFromDeclarationMatch(
   const isExplicit = parseBooleanCapture(match['@declaration.is-explicit']);
   const isDeleted = parseBooleanCapture(match['@declaration.is-deleted']);
   const isSynthetic = parseBooleanCapture(match['@declaration.is-synthetic']);
-  const restrictedVisibility = match['@declaration.restricted-visibility']?.text;
+  const restrictedVisibility =
+    facts?.restrictedVisibility ?? match['@declaration.restricted-visibility']?.text;
   const typeNamespaceOnly = match['@declaration.type-namespace-only'] !== undefined;
   const valueNamespaceRestrictions = parseJsonStringArrayCapture(
     match['@declaration.value-namespace-restrictions'],
@@ -875,6 +877,7 @@ function buildDefFromDeclarationMatch(
     ...(constantValue !== undefined && /^-?\d+$/u.test(constantValue) ? { constantValue } : {}),
     ...(enumMembers !== undefined ? { enumMembers } : {}),
     ...(returnType !== undefined ? { returnType } : {}),
+    ...(untypedReturnKind !== undefined ? { untypedReturnKind } : {}),
     ...(templateArguments !== undefined ? { templateArguments } : {}),
     ...(typeParameters !== undefined ? { typeParameters } : {}),
     ...(templateConstraints !== undefined ? { templateConstraints } : {}),

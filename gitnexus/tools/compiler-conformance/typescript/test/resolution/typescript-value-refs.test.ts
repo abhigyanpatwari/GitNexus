@@ -276,7 +276,7 @@ export function runJsBridge() {
     const capWarnings = logRecords.filter(
       (record) =>
         record.msg ===
-        'property-dispatch: keys over the fan-out cap were dropped (no CALLS synthesized for them)',
+        'property-dispatch: omitted candidate calls over the fan-out or per-key limit',
     );
     expect(capWarnings).toHaveLength(1);
     expect(capWarnings[0]).toMatchObject({

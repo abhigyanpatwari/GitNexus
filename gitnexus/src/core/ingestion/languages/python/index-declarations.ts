@@ -1,14 +1,113 @@
 import { indexOnlyElementType } from '../../type-extractors/shared.js';
-import type { IndexOperand, ParsedFile, ScopeTree, SymbolDefinition } from 'gitnexus-shared';
+import {
+  rangesOverlap,
+  type IndexOperand,
+  type ParsedFile,
+  type ParsedImport,
+  type ScopeTree,
+  type SymbolDefinition,
+} from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
+import { MAPPING_CONTAINERS, SINGLE_ARG_CONTAINERS } from './interpret.js';
+
+// Iteration alone cannot establish that xs[key] returns an element.
+// Workspace classes supply their own evidence through __getitem__.
+export const INDEXED_CONTAINERS: ReadonlySet<string> = new Set([
+  ...MAPPING_CONTAINERS,
+  'list',
+  'List',
+  'tuple',
+  'Tuple',
+  'Sequence',
+  'MutableSequence',
+  'deque',
+  'Deque',
+  'defaultdict',
+  'ChainMap',
+]);
+
+const ITERABLE_CONTAINERS = new Set([...INDEXED_CONTAINERS, ...SINGLE_ARG_CONTAINERS]);
+
+/** Any applied class can define __getitem__. Look it up before reading type arguments. */
+export function pythonIndexedTypeName(spelling: string): string | undefined {
+  const open = spelling.indexOf('[');
+  if (open > 0) return spelling.slice(0, open).trim() || undefined;
+}
 
 const LITERAL_MEMBER_VALUES = new Set(['integer', 'string', 'true', 'false']);
 
 type IndexRoute = Extract<ElementAccessRoute, { kind: 'index' }>;
 type Context = NonNullable<IndexRoute['declarationContext']>;
 type Use = Context['useSite'];
+const STANDARD_CONTAINER_MODULES = new Set([
+  'builtins',
+  'typing',
+  'typing_extensions',
+  'collections',
+  'collections.abc',
+]);
+// An unresolved named import retains its exported name but loses its module
+// on the finalized edge. Keep the source statement for the exact binding.
+type ContainerImport = Extract<ParsedImport, { kind: 'named' | 'alias' }>;
+const containerImports = new WeakMap<ScopeTree, Map<string, readonly ContainerImport[]>>();
+
+function isContainerImport(imp: ParsedImport): imp is ContainerImport {
+  return (
+    (imp.kind === 'named' || imp.kind === 'alias') &&
+    STANDARD_CONTAINER_MODULES.has(imp.targetRaw) &&
+    ITERABLE_CONTAINERS.has(imp.importedName)
+  );
+}
+
+type Annotation = Pick<Context, 'indexes' | 'scope' | 'position'>;
+
+/** Use the same import proof for qualified lookup and for the element fold. */
+export function pythonStandardContainer(
+  name: string,
+  context?: Annotation,
+  access: 'index' | 'iteration' = 'index',
+): string | undefined {
+  const allowed = access === 'iteration' ? ITERABLE_CONTAINERS : INDEXED_CONTAINERS;
+  const dot = name.lastIndexOf('.');
+  const leaf = name.slice(dot + 1);
+  if (dot >= 0 && !allowed.has(leaf)) return;
+  const unbound = allowed.has(name) ? name : undefined;
+  if (!context) return unbound;
+  const { scope, indexes, position } = context;
+  const claim = lookupNameClaim(scope, name.split('.', 1)[0], indexes, {
+    position,
+    purpose: 'type',
+  });
+  if (claim.claims.length === 0) return unbound;
+  const edge = claim.imports[0];
+  if (
+    claim.claims.length !== 1 ||
+    claim.claims[0].kind !== 'import' ||
+    claim.imports.length !== 1 ||
+    edge.targetFile !== null ||
+    !edge.targetExportedName
+  )
+    return;
+  if (dot >= 0) {
+    if (edge.kind !== 'namespace') return;
+    const module = edge.targetExportedName + name.slice(name.indexOf('.'), dot);
+    if (STANDARD_CONTAINER_MODULES.has(module)) return module + '.' + leaf;
+    return;
+  }
+  if (!claim.scope) return;
+  const imports = containerImports.get(indexes.scopeTree)?.get(claim.scope.filePath);
+  return imports?.find(
+    (imp) =>
+      imp.localName === name &&
+      imp.importedName === edge.targetExportedName &&
+      allowed.has(imp.importedName) &&
+      imp.atRange &&
+      rangesOverlap(imp.atRange, claim.claims[0].range),
+  )?.importedName;
+}
+
 type KeyFact = {
   line: number;
   name: string;
@@ -161,9 +260,12 @@ function mutatedClasses(parsed: readonly ParsedFile[]): Set<string> {
 }
 export function registerPythonKeyDefinitions(parsed: readonly ParsedFile[], tree: ScopeTree): void {
   const result = new Map<string, ReadonlyMap<number, KeyFact>>();
+  const imports = new Map<string, readonly ContainerImport[]>();
   const mutable = mutatedClasses(parsed);
   const modules = new Set(parsed.map((f) => f.filePath));
   for (const file of parsed) {
+    const standard = file.parsedImports.filter(isContainerImport);
+    if (standard.length) imports.set(file.filePath, standard);
     const keys = snapshot(file)?.definitions;
     if (!keys?.length) continue;
     const folder = file.filePath.slice(0, file.filePath.lastIndexOf('/') + 1);
@@ -176,6 +278,7 @@ export function registerPythonKeyDefinitions(parsed: readonly ParsedFile[], tree
     result.set(file.filePath, new Map(safe.map((k) => [k.line, k])));
   }
   workspaces.set(tree, result);
+  containerImports.set(tree, imports);
 }
 function factOf(def: SymbolDefinition | undefined, ctx: Context): KeyFact | undefined {
   const line = def?.declarationRange?.startLine;
@@ -215,6 +318,16 @@ export function pythonIndexedElement(
   container: string,
   via: ElementAccessRoute,
 ): string | undefined {
+  // Without a declaration, only known containers have a positional element type.
+  const name = pythonIndexedTypeName(container);
+  if (name) {
+    const origin = pythonStandardContainer(
+      name,
+      via.kind === 'index' ? via.declarationContext : undefined,
+    );
+    if (!origin) return;
+    if (origin !== name && !name.includes('.')) container = origin + container.slice(name.length);
+  }
   if (via.kind === 'index' && via.operand?.value === sequenceSliceOperand) {
     if (via.selectedMember) via.markMemberlessElement?.();
     return container;

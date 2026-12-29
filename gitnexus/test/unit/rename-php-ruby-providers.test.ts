@@ -99,6 +99,62 @@ describe('PHP and Ruby rename through the production parsing pipeline', () => {
     60000,
   );
 
+  it.each([
+    ['class', 'Class'],
+    ['interface', 'Interface'],
+    ['enum', 'Enum'],
+  ])(
+    'checks the namespace of a PHP %s before planning a rename',
+    async (declaration, kind) => {
+      const file = 'types.php';
+      const source = (group: string) =>
+        `<?php\nnamespace Shop\\${group} { ${declaration} Invoice {} }\n`;
+      const { root, nodes, symbol } = await fixture({ [file]: source('Billing') }, 'Invoice', kind);
+      const options = { new_name: 'Receipt', dry_run: true };
+      expect(await renameSymbol(root, symbol, options, nodes)).toMatchObject({
+        status: 'success',
+        applied: false,
+      });
+
+      // File, spelling and source coordinates still match the indexed declaration.
+      await fs.writeFile(path.join(root, file), source('Archive'));
+      expect(await renameSymbol(root, symbol, options, nodes)).toMatchObject({
+        status: 'error',
+        code: 'stale_graph',
+        applied: false,
+      });
+    },
+    60_000,
+  );
+
+  it('keeps PHP rename prefixes local to each semicolon-style namespace', async () => {
+    const resolver = SCOPE_RESOLVERS.get(SupportedLanguages.PHP)!;
+    const source = await phpRenameProvider.parseSource({
+      filePath: 'types.php',
+      content: [
+        '<?php',
+        'namespace Shop\\Billing;',
+        'class Invoice {}',
+        'interface Billable {}',
+        'namespace Shop\\Archive;',
+        'enum State {}',
+        'if ($enabled) { class Record {} }',
+      ].join('\n'),
+      languageProvider: resolver.languageProvider,
+      scopeResolver: resolver,
+    });
+    expect(
+      Object.fromEntries(
+        source.parsed.localDefs.map((def) => [def.qualifiedName, def.namespacePrefix]),
+      ),
+    ).toEqual({
+      Invoice: 'Shop.Billing',
+      Billable: 'Shop.Billing',
+      State: 'Shop.Archive',
+      Record: 'Shop.Archive',
+    });
+  });
+
   it('refuses PHP class imports that require an autoload filename change', async () => {
     const files = {
       'composer.json': '{"autoload":{"psr-4":{"Source\\\\":"Source/"}}}',

@@ -26,6 +26,7 @@ import { BRANCHES_DIR, branchSlug } from '../storage/branch-index.js';
 import { logger } from '../core/logger.js';
 import {
   analysisMayEmbed,
+  analysisMayExportLegacyVectors,
   analysisSupervisorReservation,
   resolveHostAnalysisResources,
 } from '../core/analysis-host-resources.js';
@@ -236,10 +237,15 @@ export function createLaunchAnalysisWorker(deps: LaunchDeps) {
     const jobStartMs = Date.now();
     const envHeapMb = Number(process.env.GITNEXUS_SERVER_ANALYZE_HEAP_MB);
     const includeEmbeddings = await analysisMayEmbed(targetPath, opts);
+    const includeVectorExport = await analysisMayExportLegacyVectors(targetPath, {
+      dropEmbeddings: opts.dropEmbeddings,
+      branch: opts.branch,
+    });
     if (launchAborted(job.id)) return;
     const resources = resolveHostAnalysisResources({
       mainHeapMb: Number.isInteger(envHeapMb) && envHeapMb > 0 ? envHeapMb + 48 : undefined,
       includeEmbeddings,
+      includeVectorExport,
       supervisorBytes: analysisSupervisorReservation(),
     });
     const analyzeLockKey = await requireStoragePath(

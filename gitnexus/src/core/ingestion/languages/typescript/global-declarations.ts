@@ -1,4 +1,3 @@
-import { Minimatch } from 'minimatch';
 import path from 'node:path';
 import { compareCodeUnits } from '../../../../lib/utils.js';
 import { lookupLexicalName, makeScopeId } from 'gitnexus-shared';
@@ -18,7 +17,7 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { declarationScope } from './module-kind.js';
 import { namespaceExportsForBindings } from '../../scope-resolution/scope/published-namespace-member.js';
-import { tsconfigFor, type TsconfigScope } from './tsconfig.js';
+import { fileSelection, tsconfigFor, type TsconfigScope } from './tsconfig.js';
 import {
   isProjectModule,
   topLevelDeclarationsAreProgramGlobal,
@@ -223,40 +222,6 @@ export function rememberDeclarationProjects(
   } else {
     projectsByFiles.delete(files);
   }
-}
-
-function fileSelection(scope: TsconfigScope) {
-  const compile = (pattern: string, exclude: boolean) => {
-    // TypeScript treats brackets, braces and parentheses literally. Only *, ** and ? are wildcards.
-    const tail = pattern.slice(pattern.lastIndexOf('/') + 1);
-    let glob = pattern;
-    if (!/[.*?]/.test(tail)) glob = pattern ? `${pattern}/**/*` : '**/*';
-    return new Minimatch(glob.replace(/[[\]\\]/g, String.raw`\$&`), {
-      nobrace: true,
-      noext: true,
-      nonegate: true,
-      nocomment: true,
-      platform: 'linux',
-      nocase: process.platform === 'win32',
-      dot: exclude,
-    });
-  };
-  const files = new Set(scope.files);
-  const include = (scope.include ?? (scope.files ? [] : [scope.dir])).map((p) => compile(p, false));
-  const exclude = scope.exclude?.map((p) => compile(p, true)) ?? [];
-  return (file: string) => {
-    if (files.has(file)) return true;
-    if (!include.some((pattern) => pattern.match(file))) return false;
-    // An exclude matching a directory also excludes every descendant.
-    for (
-      let part = file;
-      part && exclude.length;
-      part = part.slice(0, Math.max(0, part.lastIndexOf('/')))
-    ) {
-      if (exclude.some((pattern) => pattern.match(part))) return false;
-    }
-    return true;
-  };
 }
 
 function includeDirectory(pattern: string): string {

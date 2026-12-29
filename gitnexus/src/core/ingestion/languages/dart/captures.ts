@@ -69,6 +69,7 @@ import {
 } from './language-version.js';
 import { dartMethodConfig } from '../../method-extractors/configs/dart.js';
 import { hasKeyword } from '../../field-extractors/configs/helpers.js';
+import { classifyUntypedMethodReturn } from '../../utils/untyped-method-return.js';
 
 /**
  * `LanguageProvider.scopeOwnsReceivers` for Dart — the read side of
@@ -238,6 +239,89 @@ function dartLexicalFunctionOwner(input: SyntaxNode, links: DartTreeLinks): Synt
   return links.get(input.id)?.functionOwner;
 }
 
+const DART_NESTED_SCOPE_TYPES = new Set([
+  'function_expression',
+  'local_function_declaration',
+  'lambda_expression',
+  'class_definition',
+]);
+const DART_RETURN_BLOCKS = new Set(['block']);
+const DART_DEFERRED_BODIES = new Set(['async', 'sync*', 'async*']);
+
+function dartReturnExpression(node: SyntaxNode): SyntaxNode {
+  let value = node;
+  while (value.namedChildCount === 1) {
+    const inner = value.namedChild(0);
+    if (inner?.type !== 'parenthesized_expression') break;
+    value = inner;
+  }
+  return value;
+}
+
+function isDartSuperMethodCall(node: SyntaxNode, methodName: string | undefined): boolean {
+  // Both the arrow body and the block's return statement contain the same flat
+  // sequence. A fourth selector would call a member of the parent's result.
+  return (
+    methodName !== undefined &&
+    node.namedChildCount === 3 &&
+    node.namedChild(0)?.type === 'super' &&
+    node.namedChild(1)?.namedChild(0)?.text === methodName &&
+    node.namedChild(2)?.namedChild(0)?.type === 'argument_part'
+  );
+}
+
+function dartEnclosingClassName(declNode: SyntaxNode): string | undefined {
+  let cur = declNode.parent;
+  while (cur !== null && cur.type !== 'class_definition') cur = cur.parent;
+  return cur?.childForFieldName('name')?.text;
+}
+
+function dartConstructsOwner(node: SyntaxNode, name: string | undefined): boolean {
+  if (!name) return false;
+  const value = node.namedChild(0);
+  if (node.namedChildCount === 2) return isDirectConstruction(value) && value.text === name;
+  return (
+    node.namedChildCount === 1 &&
+    value?.type === 'new_expression' &&
+    value.namedChildCount === 2 &&
+    value.namedChild(0)?.text === name &&
+    value.namedChild(1)?.type === 'arguments'
+  );
+}
+
+function classifyDartUntypedMethodReturn(
+  declNode: SyntaxNode,
+  bodyNode: SyntaxNode | null,
+  methodName: string | undefined,
+) {
+  const declared = dartMethodConfig.extractReturnType?.(declNode);
+  const className = dartEnclosingClassName(declNode);
+  if (declared && declared !== className) return undefined;
+  const unknown = declared ? undefined : 'unknown';
+  if (!bodyNode || bodyNode.children.some((part) => DART_DEFERRED_BODIES.has(part.type)))
+    return unknown;
+  const first = bodyNode.namedChild(0);
+  const isBlock = first?.type === 'block';
+  const kind = classifyUntypedMethodReturn(isBlock ? first : dartReturnExpression(bodyNode), {
+    nestedScopeTypes: DART_NESTED_SCOPE_TYPES,
+    blockTypes: DART_RETURN_BLOCKS,
+    returnNodeType: 'return_statement',
+    isExpressionBody: !isBlock,
+    unwrapReturnExpr: dartReturnExpression,
+    isSelfExpr: (node) => node.namedChildCount === 1 && node.namedChild(0)?.type === 'this',
+    isSelfConstructionExpr: (node) => dartConstructsOwner(node, className),
+    isSuperCallExpr: (node) => isDartSuperMethodCall(node, methodName),
+    extractExhaustiveBranchArms: (stmt) => {
+      if (stmt.type !== 'if_statement') return null;
+      const consequence = stmt.childForFieldName('consequence');
+      const alternative = stmt.childForFieldName('alternative');
+      return consequence !== null && alternative !== null ? [consequence, alternative] : null;
+    },
+  });
+  if (declared && kind !== 'self') return undefined;
+  return kind ?? unknown;
+}
+
 export function emitDartScopeCaptures(
   sourceText: string,
   filePath: string,
@@ -357,6 +441,22 @@ export function emitDartScopeCaptures(
         declTag === '@dart.accessor' || declTag === '@dart.callable-body';
 
       attachArityMetadata(grouped, declNode);
+      const methodName = grouped['@declaration.name']?.text;
+      // The grammar also parses an unannotated method as a constructor
+      // signature. Only an actual constructor bears the declaring class name.
+      if (
+        declTag === '@declaration.method' ||
+        (declTag === '@declaration.constructor' && methodName !== dartEnclosingClassName(declNode))
+      ) {
+        const untypedKind = classifyDartUntypedMethodReturn(declNode, bodyNode, methodName);
+        const method = grouped[declTag];
+        if (method && untypedKind) {
+          grouped[declTag] = {
+            ...method,
+            declaration: { untypedReturnKind: untypedKind },
+          };
+        }
+      }
       // A callable's result type is distinct from a same-spelled value. Keep
       // `_()`'s annotation on its definition without lending it to `_.m()`.
       if (grouped['@declaration.name']?.text === '_') {
@@ -1448,7 +1548,45 @@ function implementedInteger(extension: SyntaxNode): Capture | undefined {
   }
 }
 
+/** Capture a candidate subscript on its owner. The resolver binds the
+ * formal's spelling in this library before comparing it with the key.
+ * Reuse the body capture so parameters and locals have exactly one scope. */
+function captureDartSubscript(
+  signature: SyntaxNode,
+  grouped: Record<string, Capture>,
+  nodes: Record<string, SyntaxNode>,
+) {
+  const children = signature.children.filter((child) => !child.isExtra);
+  const keyword = children.findIndex((child) => child.type === 'operator');
+  const name = children[keyword + 1];
+  if (keyword < 1 || name?.type !== '[]') return;
+  // The grammar separates a prefix, type arguments and the nullable
+  // suffix from the result name. Preserve them through cache replay.
+  const result = dartNominalType(
+    children
+      .slice(0, keyword)
+      .map((child) => child.text)
+      .join(' '),
+  );
+  if (!result) return;
+  const parameters = children[keyword + 2];
+  // Nullability, a library prefix and type arguments add children to one
+  // formal. Let the shared Dart parameter reader interpret that spelling.
+  const formals = parameters?.namedChildren.filter((child) => !child.isExtra);
+  if (formals?.length !== 1 || formals[0].type !== 'formal_parameter') return;
+  nodes['@declaration.method'] = signature;
+  grouped['@declaration.method'] = nodeToCapture('@declaration.method', signature);
+  grouped['@declaration.name'] = nodeToCapture('@declaration.name', name);
+  grouped['@declaration.return-type'] = syntheticCapture(
+    '@declaration.return-type',
+    children[0],
+    result,
+  );
+}
+
 function captureDartIndexType(grouped: Record<string, Capture>, nodes: Record<string, SyntaxNode>) {
+  const body = nodes['@dart.callable-body'];
+  if (body?.type === 'operator_signature') return captureDartSubscript(body, grouped, nodes);
   const alias = nodes['@declaration.type_alias'];
   const extension = nodes['@declaration.class'];
   let target: Capture | undefined;

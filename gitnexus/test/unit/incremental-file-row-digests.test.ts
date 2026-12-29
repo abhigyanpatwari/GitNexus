@@ -92,6 +92,35 @@ describe('computeFileRowDigests', () => {
   });
 });
 
+describe('computeFileRowDigests for selected files', () => {
+  const graph = createKnowledgeGraph();
+  nodes.forEach((entry) => graph.addNode(entry));
+  [edge('a', 'b'), edge('b', 'a'), edge('c', 'a')].forEach((entry) => graph.addRelationship(entry));
+  const full = computeFileRowDigests(graph);
+
+  it('gives a selected file its full digest and names the others without one', () => {
+    const selected = computeFileRowDigests(graph, new Set(['B.java', 'Gone.java']));
+    expect([...selected]).toEqual([
+      ['A.java', undefined],
+      ['B.java', full.get('B.java')],
+      ['C.java', undefined],
+    ]);
+  });
+
+  it.each([
+    ['the remaining files', new Set(['A.java', 'C.java'])],
+    ['every file', 'all' as const],
+  ])('adds %s to earlier digests and ends equal to a full pass', (_label, files) => {
+    const first = computeFileRowDigests(graph, new Set(['B.java']));
+    expect([...computeFileRowDigests(graph, files, first)]).toEqual([...full]);
+  });
+
+  it('keeps an earlier digest instead of hashing that file again', () => {
+    const known = new Map([['B.java', 'earlier']]);
+    expect(computeFileRowDigests(graph, 'all', known).get('B.java')).toBe('earlier');
+  });
+});
+
 describe('nextFileRowDigests', () => {
   const current = new Map([
     ['A.java', 'new-a'],
@@ -111,6 +140,16 @@ describe('nextFileRowDigests', () => {
     expect(
       nextFileRowDigests({ 'A.java': 'old-a', 'B.java': 'old-b' }, current, new Set(['A.java'])),
     ).toEqual({ 'A.java': 'new-a', 'B.java': 'old-b' });
+  });
+
+  it('drops a written file without a new digest, so the next run rewrites it', () => {
+    const partial = new Map([
+      ['A.java', undefined],
+      ['B.java', undefined],
+    ]);
+    expect(
+      nextFileRowDigests({ 'A.java': 'old-a', 'B.java': 'old-b' }, partial, new Set(['A.java'])),
+    ).toEqual({ 'B.java': 'old-b' });
   });
 
   it('records nothing for an unwritten file with no earlier digest', () => {

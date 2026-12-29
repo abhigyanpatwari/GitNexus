@@ -81,6 +81,11 @@ export interface Capture {
   readonly range: Range;
   /** The captured source text. */
   readonly text: string;
+  /** Provider facts attached to the declaration this capture anchors. */
+  readonly declaration?: Pick<
+    SymbolDefinition,
+    'untypedReturnKind' | 'returnType' | 'restrictedVisibility' | 'qualifiedName'
+  >;
 }
 
 /**

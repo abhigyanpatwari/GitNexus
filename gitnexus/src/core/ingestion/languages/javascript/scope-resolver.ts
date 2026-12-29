@@ -50,6 +50,7 @@ import { jsArityCompatibility } from './arity.js';
 import { makeJsResolveImportTarget } from './import-target.js';
 import { loadTsconfigIndex } from '../typescript/tsconfig.js';
 import { createGlobalReceiverLookup } from '../typescript/global-declarations.js';
+import { resolveLiteralReceiverMember } from '../typescript/receiver-binding.js';
 import {
   bindModuleFormatExports,
   ECMASCRIPT_WILDCARD_REEXPORT_EXCLUDED_NAMES,
@@ -62,6 +63,7 @@ import {
 } from '../typescript/workspace-packages.js';
 import { isJsSelfBoundCallableFallbackPlausible } from './callable-visibility.js';
 import { collectJsFamilyScopeContextPaths } from '../js-family-scope-context.js';
+import { selectJsUnionReceiverOwner } from './union-receiver.js';
 
 import { suppressDestructuredReceiver } from '../typescript/destructured-receiver.js';
 
@@ -98,6 +100,7 @@ const javascriptScopeResolver: ScopeResolver = {
   constructionSyntax: { keyword: 'new' },
   language: SupportedLanguages.JavaScript,
   languageProvider: javascriptProvider,
+  resolveDeclaredReceiverMember: resolveLiteralReceiverMember,
   suppressReceiverLookup: suppressDestructuredReceiver,
   importEdgeReason: 'javascript-scope: import',
   importsBindAtLexicalScope: true,
@@ -138,6 +141,8 @@ const javascriptScopeResolver: ScopeResolver = {
 
   // Adapter: jsArityCompatibility uses (def, callsite); contract is (callsite, def).
   arityCompatibility: (callsite, def) => jsArityCompatibility(def, callsite),
+
+  selectReceiverTypeOwner: selectJsUnionReceiverOwner,
 
   buildMro: (graph, parsedFiles, nodeLookup) =>
     buildMro(graph, parsedFiles, nodeLookup, defaultLinearize),

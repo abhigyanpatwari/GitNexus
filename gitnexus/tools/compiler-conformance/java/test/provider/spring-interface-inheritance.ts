@@ -211,7 +211,7 @@ public class OrderController implements OrderApi {
     ]);
   });
 
-  it('joins both the interface and controller class prefixes (no doubling)', () => {
+  it('uses the controller class prefix in place of the interface one', () => {
     const iface = {
       path: 'Api.java',
       src: `package com.example;
@@ -237,7 +237,7 @@ public class C implements Api {
     };
 
     const keys = new Set(inherited([iface, controller]).map((r) => r.key));
-    assert.deepEqual(keys, new Set(['GET /v1/api/list', 'POST /v1/api/a', 'POST /v1/api/b']));
+    assert.deepEqual(keys, new Set(['GET /v1/list', 'POST /v1/a', 'POST /v1/b']));
   });
 
   it('does NOT inherit a route the controller overrides with its own @*Mapping', () => {
@@ -352,7 +352,7 @@ public class C implements Api {
     const group = groupInheritedKeys(files);
     // Pin the expected set — this is the array-form fixture (the #2265 root),
     // so the parity assertion must not be vacuously true on two empty sets.
-    assert.deepEqual(group, new Set(['POST /v1/api/a', 'POST /v1/api/b', 'GET /v1/api/list']));
+    assert.deepEqual(group, new Set(['POST /v1/a', 'POST /v1/b', 'GET /v1/list']));
     assert.deepEqual(ingestionInheritedKeys(files), group);
   });
 
@@ -684,7 +684,7 @@ public interface Other { @GetMapping("/other") Object other(); }
       '@RequestMapping("/base")\npublic class Ok implements Other',
       'public Object other() { return null; }',
     );
-    assertBothSides([API, other, ctl, ok], ['GET /base/v2/other']);
+    assertBothSides([API, other, ctl, ok], ['GET /base/other']);
   });
 });
 
@@ -728,14 +728,14 @@ ${outer} class Outer {
       [PREFIXED_API],
       '@RequestMapping("/r") public record R(int id) implements Api',
       LIST,
-      ['GET /r/v1/items'],
+      ['GET /r/items'],
     ],
     [
       'a class with a prefix under a prefixed interface',
       [PREFIXED_API],
       '@RequestMapping("/r") public class R implements Api',
       LIST,
-      ['GET /r/v1/items'],
+      ['GET /r/items'],
     ],
     [
       'a record with a prefix under an unprefixed interface',
@@ -780,6 +780,34 @@ ${outer} class Outer {
     const inner = `@RestController enum E implements Api { ONE; ${LIST} }`;
     assertBothSides([API, nested('', inner)], []);
   });
+});
+
+describe('Spring type collector: a controller mapping replaces the interface mapping (#4541)', () => {
+  // Spring MVC takes the type-level mapping from the controller first and from the interface only
+  // when the controller has none (RequestMappingHandlerMapping#getMappingForMethod).
+  const OWN_API = {
+    path: 'Api.java',
+    src: `package com.example;
+import org.springframework.web.bind.annotation.*;
+@RequestMapping("/api")
+public interface Api { @GetMapping Object bare(); @DeleteMapping("/x") Object sub(); }
+`,
+  };
+  const BODY = 'public Object bare() { return null; }\npublic Object sub() { return null; }';
+  for (const [mapping, expected] of [
+    ['@RequestMapping("/ctl")', ['GET /ctl', 'DELETE /ctl/x']],
+    ['@RequestMapping("/api")', ['GET /api', 'DELETE /api/x']],
+    ['@RequestMapping({"/a", "/b"})', ['GET /a', 'GET /b', 'DELETE /a/x', 'DELETE /b/x']],
+    ['@RequestMapping', ['GET /', 'DELETE /x']],
+    ['@RequestMapping("")', ['GET /', 'DELETE /x']],
+    ['@RequestMapping(produces = "text/plain")', ['GET /', 'DELETE /x']],
+    ['', ['GET /api', 'DELETE /api/x']],
+  ] as const) {
+    it(`publishes ${expected.join(', ')} under ${mapping || 'no controller mapping'}`, () => {
+      const ctl = controller('Ctl.java', `${mapping}\npublic class Ctl implements Api`, BODY);
+      assertBothSides([OWN_API, ctl], [...expected]);
+    });
+  }
 });
 
 describe('Spring type collector: annotation names written with unicode escapes', () => {

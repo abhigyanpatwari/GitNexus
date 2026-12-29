@@ -231,8 +231,13 @@ describe('runScopeResolution reference sites added by a provider hook', () => {
     });
     const finalized = site('finalized', 1);
     const added = site('added', 2);
+    const snapshot = { ...parsed, referenceSites: [finalized] };
+    const enriched = new WeakSet<object>();
     const provider = {
       ...stubProvider,
+      populateNamespaceSiblings: (_files, indexes) => {
+        enriched.add(indexes);
+      },
       resolveDependentReferences: () => new Map([['a.py', [finalized, added]]]),
     } as ScopeResolver;
     const observed = new Map<string, unknown>();
@@ -241,8 +246,10 @@ describe('runScopeResolution reference sites added by a provider hook', () => {
         graph: createKnowledgeGraph(),
         model: createSemanticModel(),
         files: [{ path: 'a.py', content: 'finalized\nadded' }],
-        preExtractedParsedFiles: new Map([['a.py', { ...parsed, referenceSites: [finalized] }]]),
-        onResolved: ({ parsedFiles, referenceBindings }) => {
+        preExtractedParsedFiles: new Map([['a.py', snapshot]]),
+        onResolved: ({ indexes, parsedFiles, referenceBindings }) => {
+          expect(enriched.has(indexes)).toBe(true);
+          expect(indexes.referenceSites).toEqual([finalized, added]);
           for (const source of parsedFiles)
             for (const each of source.referenceSites)
               observed.set(each.name, referenceBindings.get(each));
@@ -251,6 +258,7 @@ describe('runScopeResolution reference sites added by a provider hook', () => {
       provider,
     );
     const unresolved = { status: 'unresolved', targetDefIds: [], basis: 'unresolved' };
+    expect(snapshot.referenceSites).toEqual([finalized]);
     expect([...observed.keys()]).toEqual(['finalized', 'added']);
     expect(observed.get('finalized')).toEqual(unresolved);
     expect(observed.get('added')).toEqual(unresolved);

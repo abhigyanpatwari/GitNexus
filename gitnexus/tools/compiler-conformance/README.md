@@ -58,12 +58,16 @@ The GitNexus adapters read source bindings, resolution outcomes and published ca
 
 ## Compiler selection
 
-All twelve providers and their controls use [toolchain.mjs](toolchain.mjs). The `compilerPath` helper resolves only the requested driver, so each job can run with just its own SDK. Each provider owns the compiler flags, project layout and interpretation of its compiler's output.
+Providers that launch a compiler use the `compilerPath` helper in [toolchain.mjs](toolchain.mjs). It resolves only the requested driver, so each job can run with just its own SDK. The JavaScript reporter uses the installed TypeScript compiler API directly. Each provider owns its compiler flags, project layout and interpretation of the results.
 
 | Provider | What selects the compiler |
 | --- | --- |
 | Java | `JAVA_HOME` must point to a JDK 21 installation. The Java launcher runs the javac reporter. |
 | TypeScript | The CLI comes from the same installed `typescript` package as the compiler API. |
+| JavaScript | The installed TypeScript compiler runs with `allowJs`, `checkJs` and `strict` enabled. |
+| PHP | `PHP_BIN` or `php` on `PATH` (PHP CLI 8.2 or newer) |
+| Ruby | `RUBY_BIN` or `ruby` on `PATH` (Ruby 3.2 or newer) |
+| R | `RSCRIPT_BIN` or `Rscript` on `PATH` (R 4.3 or newer) |
 | Python | `PYTHON_BIN` or `python3` |
 | Go | `GO` or `go` |
 | Rust | `RUSTC_BIN` or `rustc`, and `CARGO` or `cargo` |
@@ -74,14 +78,24 @@ All twelve providers and their controls use [toolchain.mjs](toolchain.mjs). The 
 | Dart | Dart SDK 3.10.7 on `PATH`. The reporter locks `analyzer` to 8.4.1. |
 | Objective-C | `clang` on `PATH` and the matching libclang headers and library under the same LLVM prefix |
 
-Use an absolute path for a trusted installation outside the checkout. Go, Rust and Python also accept an executable name on `PATH`. Automatic lookup skips relative directories, `node_modules` and, on Unix, world-writable tool directories and executables. Explicit paths allow hosted SDKs with permissive file modes. Both lookup modes check the launcher and its resolved symlink target and preserve the requested driver name, which matters for `clang++`, `swiftc` and Rustup. Run `node --test tools/compiler-conformance/toolchain.test.mjs` from `gitnexus/` to verify selection without installing every compiler.
+Use an absolute path for a trusted installation outside the checkout. Go, Rust, PHP, Ruby, R and Python also accept an executable name on `PATH`. Automatic lookup skips relative directories, `node_modules` and, on Unix, world-writable tool directories and executables. Explicit paths allow hosted SDKs with permissive file modes. Both lookup modes check the launcher and its resolved symlink target and preserve the requested driver name, which matters for `clang++`, `swiftc` and Rustup. Run `node --test tools/compiler-conformance/toolchain.test.mjs` from `gitnexus/` to verify selection without installing every compiler.
+
+## Adding a provider
+
+Keep compiler flags, runtime startup options, diagnostic rules and source coordinates in the provider. Register the driver in [toolchain.mjs](toolchain.mjs) and choose the parts of the harness it needs.
+
+- [The native runner](native/runner.mjs) reads the fixture manifest, compares reports and runs resolution tests. Supply a `report(project)` callback for a compiler invocation per project or a `build(directory)` callback that returns a reporter for the suite. The runner removes the temporary build directory even if compilation or comparison fails.
+- [The LLVM helper](native/llvm.mjs) reads a JSON syntax tree and the original source bytes. Clang and Swift each supply their own diagnostic parser.
+- [The TypeScript helper](native/typescript.mjs) collects compiler diagnostics and formats source ranges for TypeScript and JavaScript with `checkJs`. Each provider decides which diagnostics explain a rejected call.
+- [The dispatch helper](native/dispatch.mjs) compares calls observed by a runtime on fixed, checked-in examples. Ruby and R each own the trace script and the rules for locating declarations and calls.
+- [The Node test runner](test-runner.mjs) runs selected product and resolution files and checks that each actually ran tests. Pass a fixed list to `productFiles` for platform jobs. A full run discovers all product and provider tests.
 
 ## Resolution suites
 
 Build the CLI with `npm run build` from `gitnexus/`, then run `npm run test:conformance:<provider>`. Each command owns its compiler comparisons and its GitNexus resolution regressions. Compiler comparisons establish which declaration the compiler selects. The accompanying graph tests check evidence such as emitted edges, refusal reasons, worker parity and incremental results.
 
 - Add a compiler-comparable project to the provider's fixture manifest. Keep diagnostics and ambiguous or invalid calls explicit.
-- For C, C++, C#, Swift, Rust, Go, TypeScript, Kotlin, Dart and Objective-C, put graph regressions in `tools/compiler-conformance/<provider>/test/resolution/*.test.ts`. The [shared runner](check-resolution.mjs) discovers them on a full provider run and checks that every file executes tests. Use [the fixture helpers](support/fixtures.ts) to run the built CLI. Java uses [its resolution runner](java/check-resolution.mjs) and Python uses [its product checks](python/check-products.mjs).
+- For C, C++, C#, Swift, Rust, Go, TypeScript, JavaScript, PHP, Ruby, R, Kotlin, Dart and Objective-C, put graph regressions in `tools/compiler-conformance/<provider>/test/resolution/*.test.ts`. The [shared runner](check-resolution.mjs) discovers them on a full provider run and checks that every file executes tests. Use [the fixture helpers](support/fixtures.ts) to run the built CLI. Java uses [its resolution runner](java/check-resolution.mjs) and Python uses [its product checks](python/check-products.mjs).
 - For a cross-language matrix, share the assertions under `test/helpers/` and register each provider's rows once in its own job. Keep rows for languages without a compiler job in Vitest. Independent API, storage and framework integration tests can still use application files.
 
 To run one graph suite during development and then check fixture ownership, use these commands from `gitnexus/`.
@@ -91,7 +105,7 @@ node --import tsx --experimental-test-module-mocks --test tools/compiler-conform
 node tools/compiler-conformance/check-fixture-ownership.mjs --all
 ```
 
-The ownership scan also runs in CI when a Vitest change skips compiler jobs. On release builds, Windows and macOS exercise Dart package resolution and selected Swift and TypeScript worker and persistence regressions via `node tools/compiler-conformance/check-resolution.mjs --platform`.
+The ownership scan also runs in CI when a Vitest change skips compiler jobs. On release builds, Windows and macOS exercise Dart package resolution and selected Swift, TypeScript, JavaScript and PHP worker and persistence regressions via `node tools/compiler-conformance/check-resolution.mjs --platform`.
 
 ## Static compiler fixtures
 
@@ -100,7 +114,7 @@ Build the CLI with `npm run build` from `gitnexus/`. Run any provider independen
 | Command | Compiler and language version | What the compiler supplies |
 | --- | --- | --- |
 | `npm run test:conformance:c` | Clang with C17 | Declaration IDs, file-local or external linkage, calls through prototypes and argument-count diagnostics |
-| `npm run test:conformance:cpp` | Clang++ and G++ with C++20 | Overload and member selections, ambiguity, and a cross-compiler check for braced zero |
+| `npm run test:conformance:cpp` | Clang++ with C++20 and C++23, G++ with C++20 | Overload and member selections, ambiguity, and a cross-compiler check for braced zero. Only `cpp-template-size-literals` uses C++23. |
 | `npm run test:conformance:csharp` | .NET SDK 8 or newer with C# 12 | Roslyn symbols for calls, reduced extension methods, explicit constructors and compiler diagnostics |
 | `npm run test:conformance:swift` | Swift 6.4.3 with JSON AST output | Declaration identities and calls after type checking, including subscripts, shadowed bindings and imports between source modules |
 | `npm run test:conformance:kotlin` | Kotlin 2.2.21 and JDK 21 | K2 front-end symbols, overload selection and diagnostics |
@@ -235,6 +249,31 @@ To use the TypeScript producer with another analyzer, run the following from `gi
 node tools/compiler-conformance/typescript/compiler-report.mjs path/to/project CALLS > compiler.json
 node tools/compiler-conformance/compare.mjs compiler.json analyzer.json
 ```
+
+## JavaScript fixtures
+
+Run `npm run test:conformance:javascript` from a built `gitnexus/` checkout. The [reporter](javascript/compiler-report.mjs) reads each project as JavaScript and queries the locked TypeScript compiler for the declaration selected at each call. The source files stay on disk for GitNexus to index with the JavaScript grammar. The compiler uses a virtual `jsconfig.json` and emits no code.
+
+Add a `javascript-*` folder under [compiler-conformance](../../test/fixtures/compiler-conformance/) and register it in [fixtures.json](javascript/fixtures.json). List the function or method names to compare, the call and edge counts and any expected diagnostics. Use one entry per declaration family, including brackets for a computed name like `[Symbol.iterator]`. A missing signature counts as a rejected member only when TS2339 points at that exact member. [Controls](javascript/controls.test.mjs) check repeated calls whose source ranges differ even when their graph edge is the same.
+
+## PHP fixtures
+
+Run `npm run test:conformance:php` with PHP CLI 8.2 or newer. The runner checks [Dispatch.php](../../test/fixtures/compiler-conformance/php-dispatch/Dispatch.php) with `php -n -l`. PHP determines the selected implementation at runtime. The [reporter](php/report.php) loads only this checked-in program under `php -n`, records calls with `debug_backtrace`, and uses reflection to locate the caller and the declaring method. It also records the engine error for the rejected chain. GitNexus independently indexes the fixture with the bundled worker. The comparison checks declaration locations, call ranges, edges and the unresolved receiver.
+
+When extending the dispatch fixture, call `observe()` inside each measured method. Keep a single chain of zero-argument calls per line and each method name unique within the chain so the reporter can recover columns from the trace. Update the [manifest](php/fixtures.json) and the fixed driver in `php/report.php` together. For graph-only cases such as Symfony service aliases, add a [resolution test](php/test/resolution/) instead.
+
+## Ruby and R fixtures
+
+Run either command from a built `gitnexus/` checkout. Each launches only its own interpreter and then runs its resolution suites.
+
+| Command | What the runtime observes |
+| --- | --- |
+| `npm run test:conformance:ruby` | [TracePoint](ruby/report.rb) identifies the defining class of each method invoked by [dispatch.rb](../../test/fixtures/compiler-conformance/ruby-dispatch/dispatch.rb), including overrides and inherited methods. |
+| `npm run test:conformance:r` | [Rscript](r/report.R) reads source references from the entered closure, caller and call expression in [dispatch.R](../../test/fixtures/compiler-conformance/r-dispatch/dispatch.R). A nested function and the top-level function share a name. |
+
+Only these two fixed programs execute. The other projects are static inputs. The [comparison](native/dispatch.mjs) checks each call's source range and target, the published caller and callee pairs, and the declarations, including an unused same-name definition. It compares observed calls on this input. An unexecuted branch supplies no evidence of a rejected call.
+
+When extending either fixture, keep one zero-argument call per line and put each declaration on its own line. In R, call `observe()` inside each measured function and keep source references enabled. Update the [Ruby](ruby/fixtures.json) or [R](r/fixtures.json) manifest with the selected names, call sites and distinct edge count. For graph-only regressions, add a [Ruby](ruby/test/resolution/) or [R](r/test/resolution/) test.
 
 ## Go fixtures
 

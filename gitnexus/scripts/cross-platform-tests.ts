@@ -121,6 +121,13 @@ const PLATFORM_LOGIC = [
   // here does not claim Windows-specific behavioral coverage.
   'test/unit/extension-load-error.test.ts',
   'test/unit/fts-degraded-warning.test.ts',
+  // Windows OpenSSL 3 probe for doctor (#4812). Most cases inject the
+  // filesystem and use path.win32. Two start the real `node -e` lookup child
+  // on every runner: one checks an empty temp folder, one uses a 1 ms
+  // timeout, and both assert the same result everywhere. A third real-child
+  // case finds DLL files written to a temp folder and runs only on Windows.
+  'test/unit/windows-openssl-probe.test.ts',
+  'test/unit/doctor-openssl-check.test.ts',
   // Vendored-root symlink containment uses realpathSync + path.relative; a
   // prefix-only leak follows a Windows junction / POSIX symlink out of
   // vendor/. Ubuntu-only would leave that guard unverified on the OS matrix.
@@ -336,6 +343,8 @@ const SPAWN_CLI = [
   // check its real V8 nudge and the zero-fill flag spellings.
   'test/unit/tree-sitter/native-tree-release.test.ts',
   'test/integration/cli-e2e.test.ts',
+  'test/integration/deferred-graph-search.test.ts',
+  'test/integration/analyze-http-embedding-phases.test.ts',
   'test/integration/cli-limit-e2e.test.ts',
   'test/integration/hooks-e2e.test.ts',
   'test/integration/skills-e2e.test.ts',
@@ -406,6 +415,9 @@ const SPAWN_CLI = [
   // nocasematch semantics; bash availability/behavior differs on Windows and
   // macOS runners, so the suite must cover it beyond the Ubuntu full run.
   'test/unit/publish-rc-guard.test.ts',
+  // Spawns tsc and compares the paths it prints with the import scanner's, so
+  // drive letters, separators and temp-dir forms must hold on every runner.
+  'test/unit/import-layer-boundaries.test.ts',
 ];
 
 // Worker threads tests — exercise real worker_threads which have
@@ -420,7 +432,6 @@ const WORKER_THREADS = [
   'test/unit/community-processor.test.ts',
   'test/integration/worker-pool.test.ts',
   'test/integration/worker-pool-admission.test.ts',
-  'test/integration/class-expression-owners.test.ts',
   'test/integration/parse-impl-quarantine-cache-skip.test.ts',
   // Fetch-wrapper facts and their resolution through workers and both stores.
   'test/integration/resolvers/fetch-wrapper-persistence.test.ts',
@@ -444,12 +455,16 @@ const NATIVE_ADDON_SMOKE = [
 const FILESYSTEM = [
   // The deletion-guard cases in this file require real Windows path semantics.
   'test/unit/canonicalize-path-long-path-prefix.test.ts',
+  'test/unit/vector-generation.test.ts',
   'test/unit/storage-resolver.test.ts',
+  // The denied-directory case uses icacls and runs only on Windows.
+  'test/unit/storage-writable-preflight-os.test.ts',
   // Dart package metadata is captured during the shared scan on every platform.
   'test/unit/dart-package-imports.test.ts',
   // Cargo membership uses path normalization, descriptor validation, symlinks,
   // and Rust native parsing (including long Windows source strings).
   'test/unit/scope-resolution/rust-cargo-targets.test.ts',
+  'test/unit/declared-build-module-scan.test.ts',
   // The durable ParsedFile store's prune tolerates a chunk directory it cannot
   // delete (#3204). The failures that motivate it — held handles, read-only
   // mounts — are Windows- and macOS-flavored, and the permission-based case

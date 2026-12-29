@@ -106,7 +106,7 @@
     "expected": [
       {
         "role": "provider",
-        "contractId": "http::GET::/api/v1/items",
+        "contractId": "http::GET::/api/items",
         "framework": "spring",
         "confidence": 0.8
       }

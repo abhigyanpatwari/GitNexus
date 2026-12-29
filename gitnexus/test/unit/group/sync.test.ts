@@ -200,6 +200,32 @@ describe('syncGroup', () => {
     expect(result.missingRepos).toHaveLength(0);
   });
 
+  it('keeps a link for each caller without a symbol UID', async () => {
+    const contract = (role: 'provider' | 'consumer', name: string): StoredContract => ({
+      contractId: 'http::GET::/api/users',
+      type: 'http',
+      role,
+      symbolUid: '',
+      symbolRef: { filePath: `src/${role}.ts`, name },
+      symbolName: name,
+      confidence: 0.8,
+      meta: {},
+      repo: `app/${role}`,
+    });
+    const result = await syncGroup(
+      makeConfig({ 'app/provider': 'provider-repo', 'app/consumer': 'consumer-repo' }),
+      {
+        extractorOverride: async () => [
+          contract('provider', 'list'),
+          contract('consumer', 'load'),
+          contract('consumer', 'reload'),
+        ],
+        skipWrite: true,
+      },
+    );
+    expect(result.crossLinks.map((link) => link.from.symbolRef.name)).toEqual(['load', 'reload']);
+  });
+
   it('intra-repo matching works with service field via extractorOverride', async () => {
     const config = makeConfig({ 'platform/monorepo': 'monorepo' });
 

@@ -207,7 +207,7 @@ describe('MCP read-only mode', () => {
       const response = await session.client.listTools();
       expect(response.tools.map((tool) => tool.name).sort()).toEqual(READ_ONLY_TOOLS);
       for (const tool of response.tools) {
-        expect(tool.description).not.toMatch(/GROUP MODE|CROSS-REPO|@<groupName>/);
+        expect(tool.description).not.toMatch(/@<?group|GROUP MODE:|CROSS-REPO \(experimental\)/i);
         const properties = tool.inputSchema.properties as Record<
           string,
           { description?: string } | undefined
@@ -216,6 +216,13 @@ describe('MCP read-only mode', () => {
         if (repo) expect(repo.description).not.toContain('@group');
         expect(properties.subgroup).toBeUndefined();
         expect(properties.crossDepth).toBeUndefined();
+        if (tool.name === 'trace') {
+          expect(tool.description).toContain('no_path');
+          expect(tool.description).not.toMatch(/ContractLink|omit to\b/i);
+          expect(properties.to?.description).not.toMatch(/@group|omit/i);
+          expect(properties.pdg?.description).toMatch(/ignored/i);
+          expect(properties.limit?.description).toMatch(/ignored/i);
+        }
       }
     } finally {
       await session.close();
@@ -348,6 +355,21 @@ describe('MCP read-only mode', () => {
       expect(session.backend.callTool).toHaveBeenCalledWith('cypher', {
         statement: 'MATCH (n) RETURN n LIMIT 1',
       });
+    } finally {
+      await session.close();
+    }
+  });
+
+  it('includes group trace and HTTP destination instructions when routing is available', async () => {
+    const session = await connect();
+    try {
+      const { tools } = await session.client.listTools();
+      const trace = tools.find((tool) => tool.name === 'trace');
+      expect(trace?.description).toContain('@groupName');
+      expect(trace?.description).toContain('ContractLink');
+      expect(trace?.description).toMatch(/omit to\b/i);
+      expect(trace?.inputSchema.properties).toHaveProperty('pdg');
+      expect(trace?.inputSchema.properties).toHaveProperty('limit');
     } finally {
       await session.close();
     }

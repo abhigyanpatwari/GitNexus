@@ -51,6 +51,33 @@ void bare() { make().save(); }
   });
 });
 
+describe('Dart exports inside library parts', () => {
+  const run = useFixture('dart-part-exports', {
+    'api.dart': 'void hidden() {}\nvoid shared() {}',
+    'facade.dart': "export 'api.dart';",
+    'library.dart': `import 'api.dart' show shared;
+export 'facade.dart';
+part 'part.dart';
+void rootCaller() { hidden(); shared(); }`,
+    'part.dart': `part of 'library.dart';
+void partCaller() { hidden(); shared(); }`,
+    'client.dart': `import 'library.dart';
+void client() { hidden(); shared(); partCaller(); }`,
+  });
+
+  it('keeps re-exports visible to clients and only imports visible inside the library', () => {
+    const calls = getRelationships(run(), 'CALLS');
+    const targets = (name: string) =>
+      calls
+        .filter((e) => e.source === name)
+        .map((e) => e.target)
+        .sort();
+    expect(targets('rootCaller')).toEqual(['shared']);
+    expect(targets('partCaller')).toEqual(['shared']);
+    expect(targets('client')).toEqual(['hidden', 'partCaller', 'shared']);
+  });
+});
+
 describe('Dart export closure rules', () => {
   // `save` and `make` each have several owners, so every edge below is decided
   // by the export namespace of the library the prefix names.

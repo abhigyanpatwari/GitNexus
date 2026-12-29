@@ -1,3 +1,4 @@
+import { hash } from 'node:crypto';
 import {
   chmodSync,
   readFileSync,
@@ -12,6 +13,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SupportedLanguages } from 'gitnexus-shared';
 import {
   _clearAnalyzerIdentityProcessCacheForTests,
+  analyzerIdentityArtifacts,
   resolveAnalyzerRunnerIdentity,
 } from '../../src/core/analyzer-identity.js';
 import { finalizeParseCacheIdentity } from '../../src/core/parse-cache-identity.js';
@@ -215,6 +217,69 @@ describe('parse cache artifact identity', () => {
     reads = 0;
     f.identity({ onHashedInput: () => reads++ });
     expect(reads).toBe(0);
+  });
+
+  function bundledFixture() {
+    const f = fixture('distribution');
+    const worker = 'core/ingestion/workers/parse-worker.js';
+    const extra = 'storage/bundle-input.js';
+    const code = 'export const bundled = true;\n';
+    const receipt = {
+      bundle: hash('sha256', code),
+      inputs: { [worker]: hash('sha256', 'entry'), [extra]: hash('sha256', 'extra') },
+    };
+    f.write(`dist/${worker}`, 'entry');
+    f.write(`dist/${extra}`, 'extra');
+    f.write(
+      'dist/core/ingestion/workers/parse-worker.bundled.js',
+      `${code}// gitnexus-worker-receipt ${JSON.stringify(receipt)}\n`,
+    );
+    return { f, worker, extra };
+  }
+
+  it('rechecks bundled inputs inside and outside the parser inventory on a warm lookup', () => {
+    const { f, worker, extra } = bundledFixture();
+    const selected = () => {
+      const result = f.resolve();
+      if (result.ok === false) throw new Error(result.reason);
+      return path.basename(result.workerUrl.pathname);
+    };
+    expect(selected()).toBe('parse-worker.bundled.js');
+    expect(selected()).toBe('parse-worker.bundled.js');
+    // Only the receipt names this file. Its change must still invalidate selection.
+    f.write(`dist/${extra}`, 'other');
+    expect(selected()).toBe('parse-worker.js');
+    f.write(`dist/${extra}`, 'extra');
+    expect(selected()).toBe('parse-worker.bundled.js');
+    f.write(`dist/${worker}`, 'stale');
+    expect(selected()).toBe('parse-worker.js');
+    f.write(`dist/${worker}`, 'entry');
+    expect(selected()).toBe('parse-worker.bundled.js');
+  });
+
+  it('refuses publication when a rebuild changes a worker input during verification', () => {
+    const { f, worker } = bundledFixture();
+    const started = f.identity();
+    const snapshot = analyzerIdentityArtifacts.snapshotReadableFile;
+    let rebuilt = false;
+    const spy = vi
+      .spyOn(analyzerIdentityArtifacts, 'snapshotReadableFile')
+      .mockImplementation((file) => {
+        // The parser files have already been checked when the package walk starts.
+        if (!rebuilt && file.includes(`${path.sep}node_modules${path.sep}`)) {
+          rebuilt = true;
+          f.write(`dist/${worker}`, 'rebuilt');
+        }
+        return snapshot(file);
+      });
+    try {
+      expect(() => finalizeParseCacheIdentity(f.moduleUrl, started, f.options)).toThrow(
+        /changed during analysis/,
+      );
+      expect(rebuilt).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('reuses verified build and dependency bytes and rehashes each after a change', () => {

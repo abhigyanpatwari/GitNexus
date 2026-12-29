@@ -6,8 +6,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isExpressionStatement, isIdentifier } from 'typescript/unstable/ast';
-import { API } from 'typescript/unstable/sync';
+import { isExpressionStatement, isIdentifier } from 'typescript/ast';
+import { API } from 'typescript/sync';
 import {
   javascriptProvider,
   typescriptProvider,
@@ -95,7 +95,7 @@ function compilerGlobals(root: string, files: string[]) {
   const config = path.join(root, 'tsconfig.json');
   const api = new API({ cwd: root });
   try {
-    const project = api.updateSnapshot({ openProjects: [config] }).getProject(config);
+    const project = api.createSnapshot({ openProjects: [config] }).getConfiguredProject(config);
     assert.ok(project);
     const probe = project.program.getSourceFile(path.join(root, 'probe.ts'));
     assert.ok(probe);

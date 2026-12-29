@@ -5,12 +5,8 @@ import {
 } from './index-operators.js';
 import { kotlinIndexValues, simpleValue } from './index-values.js';
 import { captureLambdaType, setKotlinLambdaFacts, type KotlinLambdaFacts } from './lambda-types.js';
-import {
-  collectKotlinClassifier,
-  kotlinCompanionReturnType,
-  setKotlinClassifierEntries,
-  type KotlinClassifierEntry,
-} from './classifier-factories.js';
+import { collectKotlinClassifier } from './classifier-factories.js';
+import { setKotlinClassifierEntries, type KotlinClassifierEntry } from './classes.js';
 import { makeScopeId, type Capture, type CaptureMatch, type ScopeId } from 'gitnexus-shared';
 import {
   materializeClassAnnotationFacts,
@@ -556,7 +552,8 @@ export function emitKotlinScopeCaptures(
       if (fnNode !== null) {
         captureExtensionConstraints(grouped, fnNode);
         const name = groupedNodes['@declaration.name'];
-        const result = kotlinCompanionReturnType(fnNode);
+        // Use the exact declaration for overloaded operators such as `get` (#4461).
+        const result = returnTypes.byDeclaration.get(fnNode.id);
         if (result)
           grouped['@declaration.return-type'] = syntheticCapture(
             '@declaration.return-type',
@@ -566,13 +563,15 @@ export function emitKotlinScopeCaptures(
         if (name && fnNode.parent?.type === 'class_body' && extensionReceiverNode(fnNode))
           memberExtensions[declarationPosition(grouped['@declaration.name'].range)] =
             declarationVisibility(fnNode);
-        if (fnNode.parent?.type === 'source_file' && name) {
-          const visibility = packageFunctionVisibility(fnNode);
+        const isPrivateMember =
+          fnNode.parent?.type === 'class_body' && declarationVisibility(fnNode) === 'private';
+        if (isPrivateMember || (fnNode.parent?.type === 'source_file' && name)) {
+          const visibility = isPrivateMember ? undefined : packageFunctionVisibility(fnNode);
           if (visibility) {
             const range = grouped['@declaration.name'].range;
             packageFunctions[declarationPosition(range)] = visibility;
           } else {
-            // Keep file-private overloads available locally and out of imports.
+            // Keep private overloads available locally, out of imports and subclasses.
             grouped['@declaration.is-exported'] = syntheticCapture(
               '@declaration.is-exported',
               fnNode,
@@ -2010,6 +2009,7 @@ function collectKotlinFunctionReturn(fnNode: SyntaxNode, target: Map<string, str
 
 type KotlinLocals = Pick<ReadonlyMap<string, string>, 'get'>;
 interface KotlinReturns {
+  readonly byDeclaration: ReadonlyMap<number, string>;
   readonly common: ReadonlyMap<string, string | null>;
   readonly byParameters: ReadonlyMap<string, string | null>;
 }
@@ -2042,6 +2042,7 @@ function kotlinCallResult(
 }
 
 function collectKotlinReturnTypeTexts(rootNode: SyntaxNode): KotlinReturns {
+  const byDeclaration = new Map<number, string>();
   const common = new Map<string, string | null>();
   const byParameters = new Map<string, string | null>();
   const record = (map: Map<string, string | null>, key: string, value: string | null) => {
@@ -2049,21 +2050,21 @@ function collectKotlinReturnTypeTexts(rootNode: SyntaxNode): KotlinReturns {
     map.set(key, existing === undefined || existing === value ? value : null);
   };
   for (const fnNode of descendantsOfType(rootNode, 'function_declaration')) {
-    const name = fnNode.namedChildren.find((child) => child.type === 'simple_identifier');
-    const paramsIndex = fnNode.namedChildren.findIndex(
-      (child) => child.type === 'function_value_parameters',
-    );
+    const children = fnNode.namedChildren;
+    const name = children.find((child) => child.type === 'simple_identifier');
+    const paramsIndex = children.findIndex((child) => child.type === 'function_value_parameters');
     const type =
       paramsIndex < 0
         ? undefined
-        : fnNode.namedChildren.slice(paramsIndex + 1).find((child) => isKotlinTypeNode(child));
-    if (!name) continue;
+        : children.find((child, i) => i > paramsIndex && isKotlinTypeNode(child));
     const result = type?.text ?? null;
+    if (result) byDeclaration.set(fnNode.id, result.trim());
+    if (!name) continue;
     record(common, name.text, result);
     const types = kotlinFunctionParameters(fnNode).map((param) => param.type);
     record(byParameters, kotlinReturnKey(name.text, types), result);
   }
-  return { common, byParameters };
+  return { byDeclaration, common, byParameters };
 }
 
 function inferKotlinPropertyType(

@@ -1,27 +1,29 @@
+import { existsSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import {
   createCallableFixtures,
   callableCallSiteLines,
   callsFrom,
-  callableTargetIds,
 } from '../../helpers/callable-value-flow.js';
-import { describe, expect, it } from 'vitest';
+import { assert, describe, expect, it } from 'vitest';
 import { SupportedLanguages } from 'gitnexus-shared';
 import { providers } from '../../../src/core/ingestion/languages/index.js';
 import { getRelationships, runPipelineFromRepo } from '../../integration/resolvers/helpers.js';
-type CallableFlowCoverage = 'conformance' | 'matrix' | 'dedicated' | 'not-applicable';
+
+type CallableFlowCoverage = 'conformance' | 'matrix' | 'not-applicable';
 
 const CALLABLE_FLOW_PROVIDER_COVERAGE = {
-  [SupportedLanguages.JavaScript]: 'matrix',
-  [SupportedLanguages.TypeScript]: 'dedicated',
-  [SupportedLanguages.Python]: 'matrix',
-  [SupportedLanguages.Java]: 'dedicated',
-  [SupportedLanguages.C]: 'dedicated',
-  [SupportedLanguages.CPlusPlus]: 'dedicated',
+  [SupportedLanguages.JavaScript]: 'conformance',
+  [SupportedLanguages.TypeScript]: 'conformance',
+  [SupportedLanguages.Python]: 'conformance',
+  [SupportedLanguages.Java]: 'conformance',
+  [SupportedLanguages.C]: 'conformance',
+  [SupportedLanguages.CPlusPlus]: 'conformance',
   [SupportedLanguages.CSharp]: 'conformance',
   [SupportedLanguages.Go]: 'conformance',
-  [SupportedLanguages.Ruby]: 'matrix',
+  [SupportedLanguages.Ruby]: 'conformance',
   [SupportedLanguages.Rust]: 'conformance',
-  [SupportedLanguages.PHP]: 'matrix',
+  [SupportedLanguages.PHP]: 'conformance',
   [SupportedLanguages.Kotlin]: 'conformance',
   [SupportedLanguages.Swift]: 'conformance',
   [SupportedLanguages.Dart]: 'conformance',
@@ -38,60 +40,6 @@ const CALLABLE_FLOW_PROVIDER_COVERAGE = {
 } as const satisfies Record<SupportedLanguages, CallableFlowCoverage>;
 
 const PROVIDER_FLOW_CASES = [
-  {
-    language: SupportedLanguages.JavaScript,
-    extension: 'js',
-    caller: 'invoke',
-    target: 'target',
-    source: `
-function target() {}
-function invoke(callback) { callback(); }
-const first = target;
-const second = first;
-invoke(second);
-`,
-  },
-  {
-    language: SupportedLanguages.Python,
-    extension: 'py',
-    caller: 'invoke',
-    target: 'target',
-    source: `
-def target():
-    pass
-def invoke(callback):
-    callback()
-first = target
-second = first
-invoke(second)
-`,
-  },
-  {
-    language: SupportedLanguages.PHP,
-    extension: 'php',
-    caller: 'invoke',
-    target: 'target',
-    source: `<?php
-function target() {}
-function invoke($callback) { $callback(); }
-$first = target(...);
-$second = $first;
-invoke($second);
-`,
-  },
-  {
-    language: SupportedLanguages.Ruby,
-    extension: 'rb',
-    caller: 'invoke',
-    target: 'target',
-    source: `
-def target; end
-def invoke(callback); callback.call; end
-first = method(:target)
-second = first
-invoke(second)
-`,
-  },
   {
     language: SupportedLanguages.Vue,
     extension: 'vue',
@@ -177,6 +125,47 @@ end
 const { runSource } = createCallableFixtures(runPipelineFromRepo);
 
 describe('callable value flow', () => {
+  it('runs each applicable compiler provider in its conformance job', () => {
+    const load = createRequire(import.meta.url);
+    const registered = load('../../../../.github/scripts/conformance-providers.cjs') as {
+      id: SupportedLanguages;
+    }[];
+    const languages = registered
+      .map(({ id }) => id)
+      .filter((id) => id !== SupportedLanguages.R && id !== SupportedLanguages.ObjectiveC);
+    expect(
+      Object.entries(CALLABLE_FLOW_PROVIDER_COVERAGE)
+        .filter(([, coverage]) => coverage === 'conformance')
+        .map(([language]) => language)
+        .sort(),
+    ).toEqual(languages.sort());
+
+    // Java checks the copied method reference and its negative control in
+    // the dispatch observations. Python checks its inline cases with CPython.
+    const products: Partial<Record<SupportedLanguages, string>> = {
+      [SupportedLanguages.Java]: 'product/dispatch.ts',
+      [SupportedLanguages.Python]: 'product/callable-value-flow.ts',
+    };
+    for (const id of languages) {
+      const suite = products[id] ?? 'test/resolution/callable-value-flow.test.ts';
+      const file = new URL(`../../../tools/compiler-conformance/${id}/${suite}`, import.meta.url);
+      expect(existsSync(file), `Missing ${id} callable value flow suite: ${suite}`).toBe(true);
+    }
+
+    // The Java dispatch file also runs unrelated cases. Require both a
+    // positive observation and a negative control for this specific reason.
+    const java = load('../../fixtures/java-products/observations.json') as Record<
+      string,
+      unknown[]
+    >;
+    const observations = Object.values(java).flat();
+    for (const result of [{ includes: [expect.any(String)] }, { exact: [] }]) {
+      expect(observations).toContainEqual(
+        expect.objectContaining({ type: 'CALLS', reason: 'callable-value-flow', ...result }),
+      );
+    }
+  });
+
   it('governs every registered language provider', () => {
     expect(Object.keys(CALLABLE_FLOW_PROVIDER_COVERAGE).sort()).toEqual(
       Object.keys(providers).sort(),
@@ -212,22 +201,14 @@ describe('callable value flow', () => {
   );
 
   it('keeps template-first Vue source coordinates unverified', async () => {
-    const fixture = PROVIDER_FLOW_CASES.find(({ extension }) => extension === 'vue')!;
+    const fixture = PROVIDER_FLOW_CASES.find(({ extension }) => extension === 'vue');
+    assert.isDefined(fixture);
     const result = await runSource(
       'vue',
       '<template><div>Example</div></template>\n' + fixture.source,
     );
     expect(result.relationshipIntegrity?.unverifiedEdges).toBeGreaterThan(0);
     expect(result.relationshipIntegrity?.checkedSites).toBe(0);
-  }, 90_000);
-
-  it('verifies complete Python call spans in original source coordinates', async () => {
-    const result = await runSource(
-      'py',
-      'class Service:\n    def ping(self):\n        pass\n\ndef caller(service: Service):\n    service.ping()\n',
-    );
-    expect(result.relationshipIntegrity?.checkedSites).toBeGreaterThan(0);
-    expect(result.relationshipIntegrity?.unverifiedEdges).toBe(0);
   }, 90_000);
 
   it('resolves COBOL procedure pointers in sequence-numbered fixed format (#2522 review)', async () => {
@@ -328,133 +309,6 @@ END PROGRAM TARGET.
     // The dead SET in the comment must not add MAIN to the callee set.
     expect(callableCallSiteLines(result, 'INVOKE', 'MAIN')).toEqual([]);
     expect(callableCallSiteLines(result, 'INVOKE', 'TARGET')).toEqual([19]);
-  }, 60_000);
-
-  it('does not treat a bare Ruby identifier as a callable reference — it is a call (#2522 review)', async () => {
-    const result = await runSource(
-      'rb',
-      `
-def process
-  'done'
-end
-
-def dispatch(cb)
-  cb.call
-end
-
-action = process
-dispatch(action)
-`,
-    );
-
-    // `action` holds process's RETURN VALUE (a String); a CALLS edge from
-    // dispatch to process here is over-linking.
-    expect(callableCallSiteLines(result, 'dispatch', 'process')).toEqual([]);
-    expect(
-      getRelationships(result, 'CALLS').filter(
-        (edge) => edge.rel.reason === 'callable-value-flow' && edge.target === 'process',
-      ),
-    ).toEqual([]);
-  }, 60_000);
-
-  it('keeps the declaration as a target when a function is reassigned through its own name and the RHS is unresolvable (#2522 review)', async () => {
-    const result = await runSource(
-      'js',
-      `
-import { fancyGreet } from 'external-pkg';
-function greet() {}
-function entry() {
-  greet = fancyGreet;
-  greet();
-}
-`,
-    );
-
-    expect(callableCallSiteLines(result, 'entry', 'greet')).toEqual([6]);
-  }, 60_000);
-
-  it('unions the declaration with a resolvable reassignment target (inclusion semantics)', async () => {
-    const result = await runSource(
-      'js',
-      `
-function greet() {}
-function fancy() {}
-function entry() {
-  greet = fancy;
-  greet();
-}
-`,
-    );
-
-    expect(callableCallSiteLines(result, 'entry', 'greet')).toEqual([6]);
-    expect(callableCallSiteLines(result, 'entry', 'fancy')).toEqual([6]);
-  }, 60_000);
-
-  it.each([
-    {
-      language: 'Python',
-      extension: 'py',
-      source: `
-def target():
-    pass
-
-def entry(enabled):
-    if enabled:
-        callback = target
-    callback()
-`,
-    },
-    {
-      language: 'PHP',
-      extension: 'php',
-      source: `<?php
-function target() {}
-function entry($enabled) {
-    if ($enabled) {
-        $callback = target(...);
-    }
-    $callback();
-}
-`,
-    },
-    {
-      language: 'Ruby',
-      extension: 'rb',
-      source: `
-def target; end
-def entry(enabled)
-  if enabled
-    callback = method(:target)
-  end
-  callback.call
-end
-`,
-    },
-  ])(
-    'keeps function-scoped callable assignments visible outside nested $language blocks',
-    async ({ extension, source }) => {
-      const result = await runSource(extension, source);
-      expect(callsFrom(result, 'entry')).toContainEqual({
-        target: 'target',
-        reason: 'callable-value-flow',
-      });
-    },
-    60_000,
-  );
-
-  it('suppresses rather than partially emitting an over-cap candidate set', async () => {
-    const targets = Array.from({ length: 33 }, (_, index) => `target${index}`);
-    const result = await runSource(
-      'js',
-      [
-        ...targets.map((name) => `function ${name}() {}`),
-        `let callback = ${targets[0]};`,
-        ...targets.slice(1).map((name) => `callback = ${name};`),
-        'callback();',
-      ].join('\n'),
-    );
-
-    expect(callableTargetIds(result, 'main.js')).toEqual([]);
   }, 60_000);
 
   it('does not read a Zig member call `x.f(arg)` as a direct call named `f` (Zig PR review, F2)', async () => {

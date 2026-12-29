@@ -1,5 +1,7 @@
 import type { CaptureMatch, ParsedImport, ParsedTypeBinding, TypeRef } from 'gitnexus-shared';
-import { syntaxOffsets } from '../../utils/type-parameters.js';
+import { syntaxOffsets, withoutTypeComments } from '../../utils/type-parameters.js';
+import { canonicalName } from './identifiers.js';
+import { kotlinNominalType } from './nullable-heritage.js';
 
 export function interpretKotlinImport(captures: CaptureMatch): ParsedImport | null {
   const kind = captures['@import.kind']?.text;
@@ -108,4 +110,42 @@ function classifierEnd(type: string): number | undefined {
   }
   // An owner may have callback arguments even when the final class has none.
   return hasArguments ? end : type.length;
+}
+
+/**
+ * `indexedTypeName` for Kotlin (#4461): the type a container spelling names, so
+ * the index step can check whether the program declares that type itself.
+ * `List<User>` (or `List<User>?`, or a bare `List`) → `List`; `pkg.List<User>`
+ * → `pkg.List`. Undefined for a name qualified by the standard library
+ * (`kotlin.List`, `kotlin.collections.List`) — those cannot be taken over.
+ */
+export function kotlinIndexedTypeName(type: string): string | undefined {
+  let container = withoutTypeComments(type).trim();
+  while (container.endsWith('?')) container = container.slice(0, -1).trim();
+  if (kotlinNominalType(container) === null) return undefined;
+  const names = splitKotlinTypePath(container).map(canonicalName);
+  if (names.length > 1 && names[0] === 'kotlin') return undefined;
+  return names.join('.');
+}
+
+/** Read each classifier of a validated nominal path, skipping its type arguments. */
+function splitKotlinTypePath(container: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  let end: number | undefined;
+  let depth = 0;
+  for (const i of syntaxOffsets(container)) {
+    if (container[i] === '<') {
+      if (depth === 0) end = i;
+      depth++;
+    } else if (container[i] === '>') {
+      depth--;
+    } else if (depth === 0 && container[i] === '.') {
+      parts.push(container.slice(start, end ?? i).trim());
+      start = i + 1;
+      end = undefined;
+    }
+  }
+  parts.push(container.slice(start, end).trim());
+  return parts;
 }

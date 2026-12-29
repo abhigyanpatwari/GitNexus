@@ -46,6 +46,7 @@ export function computeDartArityMetadata(fnNode: SyntaxNode): DartArityMetadata 
     params.some(
       (p) =>
         p.nullableHeritageType?.endsWith('?') ||
+        (fnNode.type === 'operator_signature' && p.nullableHeritageType?.includes('<')) ||
         /(?:^|\.)FutureOr</.test(p.nullableHeritageType ?? ''),
     );
   const declaredParameterTypes = needsDeclaredTypes

@@ -125,7 +125,7 @@ repos:
    * must now say so.
    *
    * `unknown option` is asserted rather than just a nonzero exit because
-   * `group sync <missing-group>` ALSO exits nonzero (GroupNotFoundError), so
+   * `group sync <missing-group>` ALSO exits nonzero (no such group), so
    * the exit code alone cannot tell "the flag is rejected" from "the group is
    * not there". The control below is what makes that distinction visible.
    */
@@ -790,5 +790,67 @@ describe('group status of a name no group is configured under', () => {
     expect(r.status).toBe(0);
     expect(r.stdout).toContain('Group: fresh (never synced)');
     expect(r.stdout).toMatch(/^ +app\/backend +MISSING {3}\(no entry in the registry\)$/m);
+  });
+});
+
+/**
+ * `group list <name>`, `sync`, `add` and `remove` read the group's
+ * configuration themselves. For a name no group is configured under, the
+ * loader throws and nothing caught it: the command ended in a stack trace,
+ * where `group status` says the group was not found.
+ *
+ * Through the real CLI because what reaches the terminal is the deliverable.
+ */
+describe('group list, sync, add and remove of a name no group is configured under', () => {
+  let home: string;
+
+  beforeEach(() => {
+    home = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-group-unknown-'));
+    fs.writeFileSync(path.join(home, 'registry.json'), '[]', 'utf8');
+    writeGroupYaml(home, 'team', { 'app/backend': 'team-backend' });
+  });
+
+  afterEach(() => {
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  it.each([
+    { command: 'list', args: ['list', 'missing'] },
+    { command: 'sync', args: ['sync', 'missing'] },
+    { command: 'sync --json', args: ['sync', 'missing', '--json'] },
+    { command: 'add', args: ['add', 'missing', 'app/extra', 'extra-repo'] },
+    { command: 'remove', args: ['remove', 'missing', 'app/backend'] },
+  ])('$command says the group was not found, without a stack trace', ({ args }) => {
+    const r = runGroupIn(home, args);
+
+    expect(r.status).toBe(1);
+    // CLI logs JSON (pino): the quotes around the name are escaped in the byte stream.
+    expect(r.stderr).toContain('Group \\"missing\\" not found');
+    expect(r.stderr).not.toContain('GroupNotFoundError');
+    expect(r.stdout.trim()).toBe('');
+    // Nothing is created under the name.
+    expect(fs.existsSync(path.join(home, 'groups', 'missing'))).toBe(false);
+  });
+
+  it('control: list, add and remove still act on a configured group', () => {
+    // Without this, the cases above would also be satisfied by commands that
+    // failed for every group.
+    const added = runGroupIn(home, ['add', 'team', 'app/extra', 'extra-repo']);
+    expect(added.status).toBe(0);
+    const listed = runGroupIn(home, ['list', 'team']);
+    expect(listed.status).toBe(0);
+    expect(listed.stdout).toContain('app/backend -> team-backend');
+    expect(listed.stdout).toContain('app/extra -> extra-repo');
+
+    const removed = runGroupIn(home, ['remove', 'team', 'app/extra']);
+    expect(removed.status).toBe(0);
+    expect(runGroupIn(home, ['list', 'team']).stdout).not.toContain('app/extra');
+  });
+
+  it('control: remove still names a path the configured group does not hold', () => {
+    const r = runGroupIn(home, ['remove', 'team', 'app/absent']);
+
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('Repo path \\"app/absent\\" not found in group \\"team\\"');
   });
 });

@@ -22,6 +22,8 @@ import { skipsReferenceSite } from '../reference-site-skip.js';
 import { makeScopeId, type Reference, type ScopeId } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import { CALL_TARGET_TYPES } from '../../model/symbol-table.js';
+import { selectedCallKey } from '../passes/provider-call-outcome.js';
 import { resolveCallerGraphId, resolveDefGraphId } from '../graph-bridge/ids.js';
 import { mapReferenceKindToEdgeType, referenceEdgeKey } from '../graph-bridge/edges.js';
 import type { GraphNodeLookup } from '../graph-bridge/node-lookup.js';
@@ -38,6 +40,8 @@ import { isValueDefinitionLabel } from '../../utils/ast-helpers.js';
 type ReferenceSiteSkipSet = ReadonlySet<string>;
 
 export interface EmitReferencesOptions {
+  /** Full call ranges to exclude from property dispatch. */
+  readonly resolvedCallSites?: Set<string>;
   /** When true, a constructor-form call site's edge gets ` (constructor)`
    *  appended to its reason. See `ScopeResolver.markConstructionSites`. */
   readonly markConstructionSites?: boolean;
@@ -182,13 +186,11 @@ export function emitReferencesViaLookup(
       // skipped, and so are value-ref CALLS (#2437) — a property-value
       // reference is not a call site U1 could have stamped. `fromFilePath`
       // is the call-site (caller) file — the same file U1 stamps the site on.
-      if (
-        calleeIdSink !== undefined &&
-        edgeType === 'CALLS' &&
-        ref.kind === 'call' &&
-        fromFilePath !== undefined
-      ) {
-        calleeIdSink.add(fromFilePath, ref.atRange.startLine, ref.atRange.startCol, targetGraphId);
+      if (ref.kind === 'call' && fromFilePath !== undefined) {
+        calleeIdSink?.add(fromFilePath, ref.atRange.startLine, ref.atRange.startCol, targetGraphId);
+        if (options?.resolvedCallSites && CALL_TARGET_TYPES.has(targetDef.type)) {
+          options.resolvedCallSites.add(selectedCallKey(fromFilePath, ref.atRange));
+        }
       }
 
       const sourceId = ref.kind === 'type-reference' ? (aliasId ?? callerGraphId) : callerGraphId;

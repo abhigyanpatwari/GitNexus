@@ -412,7 +412,7 @@ const FLOAT_TYPES = [
   'CGFloat',
   'Decimal',
 ];
-const LITERAL_TYPES: Readonly<Record<string, readonly string[]>> = {
+export const LITERAL_TYPES: Readonly<Record<string, readonly string[]>> = {
   integer_literal: [...INTEGER_TYPES, 'UInt32', 'UInt64', ...FLOAT_TYPES],
   hex_literal: [...INTEGER_TYPES, 'UInt32', 'UInt64'],
   oct_literal: [...INTEGER_TYPES, 'UInt32', 'UInt64'],

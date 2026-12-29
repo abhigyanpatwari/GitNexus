@@ -1,15 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { copyFileSync } from 'node:fs';
 import path from 'node:path';
-import { runResolutionChecks } from '../check-resolution.mjs';
-import { checkProjects, readProjects } from '../native/projects.mjs';
+import { runNativeChecks } from '../native/runner.mjs';
 import { compilerReport } from '../native/report.mjs';
 import { compilerPath } from '../toolchain.mjs';
 
 const dart = compilerPath('dart');
-const projects = readProjects(new URL('./fixtures.json', import.meta.url), ['.dart']);
 
 function analyze(cwd, { root, files, names }) {
   const { definitions, calls, diagnostics } = JSON.parse(
@@ -46,8 +43,7 @@ function analyze(cwd, { root, files, names }) {
   return { ...report, diagnostics };
 }
 
-const temp = mkdtempSync(path.join(tmpdir(), 'gitnexus-dart-'));
-try {
+function buildReporter(temp) {
   for (const file of ['report.dart', 'pubspec.yaml', 'pubspec.lock']) {
     copyFileSync(new URL(file, import.meta.url), path.join(temp, file));
   }
@@ -55,8 +51,7 @@ try {
     cwd: temp,
     timeout: 120_000,
   });
-  await checkProjects(projects, (project) => analyze(temp, project));
-} finally {
-  rmSync(temp, { recursive: true, force: true });
+  return (project) => analyze(temp, project);
 }
-runResolutionChecks(import.meta.url);
+
+await runNativeChecks(import.meta.url, { extensions: ['.dart'], build: buildReporter });

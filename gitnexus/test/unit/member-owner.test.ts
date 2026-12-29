@@ -217,13 +217,104 @@ describe('findClassNodeByQualifiedName', () => {
     );
   });
 
-  it('takes the first of the exact and template-stripped matches', () => {
-    const primaryFirst =
-      'template <class T> struct Box {};\ntemplate <> struct Box<bool> {};\nvoid Box<bool>::f() {}';
-    const specializationFirst =
-      'template <> struct Box<bool> {};\ntemplate <class T> struct Box {};\nvoid Box<bool>::f() {}';
-    expect(ownerRow(primaryFirst, cpp)).toBe(0);
-    expect(ownerRow(specializationFirst, cpp)).toBe(0);
+  it('prefers the written specialization even when the primary comes first', () => {
+    const source = [
+      'template <class T, class U> struct Box {};',
+      'template <> struct Box<int, bool> { void f(); };',
+      'void Box<int,bool>::f() {}',
+    ].join('\n');
+    expect(ownerRow(source, cpp)).toBe(1);
+  });
+
+  it.each([
+    ['template<class T> void Box<T>::f() {}', 1],
+    ['void Box<T>::f() {}', 2],
+    ['template<class T> void Box<T*>::f() {}', 3],
+    ['void Box<T*>::f() {}', 4],
+    ['void Box<unsignedint>::f() {}', 5],
+    ['void Box<unsigned  int>::f() {}', 6],
+  ] as const)('distinguishes the owner in %s', (definition, row) => {
+    const source = [
+      'struct T {}; struct unsignedint {};',
+      'template<class U> struct Box { void f(); };',
+      'template<> struct Box<T> { void f(); };',
+      'template<class U> struct Box<U*> { void f(); };',
+      'template<> struct Box<T*> { void f(); };',
+      'template<> struct Box<unsignedint> { void f(); };',
+      'template<> struct Box<unsigned int> { void f(); };',
+      definition,
+    ].join('\n');
+    expect(ownerRow(source, cpp)).toBe(row);
+  });
+
+  it.each([
+    ['template<class U> void Box<U*>::Inner::f() {}', 3],
+    ['template<class U> template<class V> void Box<U*>::g() {}', 2],
+    ['template<class U> template<class V> void Box<U*>::Inner::h() {}', 3],
+    ['template<class U> void Box<U>::Inner::f() {}', 1],
+    ['template<class U> void Box<U>::Missing::f() {}', undefined],
+  ] as const)('keeps the enclosing template owner of %s', (definition, row) => {
+    const source = [
+      'template<class T> struct Box {',
+      '  struct Inner { void f(); }; };',
+      'template<class T> struct Box<T*> {',
+      '  struct Inner { void f(); template<class V> void h(); };',
+      '  template<class V> void g(); };',
+      definition,
+    ].join('\n');
+    expect(ownerRow(source, cpp)).toBe(row);
+  });
+
+  it.each(['类型', 'θVar'])('matches renamed template parameter %s', (name) => {
+    const source = [
+      'template<class T> struct Box { void f(); };',
+      `template<class ${name}> struct Box<${name}*> { void f(); };`,
+      'template<class U> void Box<U*>::f() {}',
+    ].join('\n');
+    expect(ownerRow(source, cpp)).toBe(1);
+  });
+
+  it('keeps a member template name when the enclosing parameter is renamed', () => {
+    const source = [
+      'template<class A, class B> struct X {};',
+      'template<class T> struct X<T, typename T::template T<int>> { void f(); };',
+      'template<class U> void X<U, typename U::template T<int>>::f() {}',
+    ].join('\n');
+    expect(ownerRow(source, cpp)).toBe(1);
+  });
+
+  it.each(['obj.N', 'ptr->N'])('preserves the member name in %s', (expr) => {
+    const source = [
+      'struct S { int N; }; constexpr S obj{4}; constexpr auto ptr = &obj;',
+      'template<int A, int B> struct Box { void f(); };',
+      `template<int N> struct Box<N, ${expr}> { void f(); };`,
+      `template<int M> void Box<M, ${expr}>::f() {}`,
+    ].join('\n');
+    expect(ownerRow(source, cpp)).toBe(2);
+  });
+
+  it.each([
+    ['void (*F)()', 'void (*G)()'],
+    ['void (*F)(int n)', 'void (*G)(int)'],
+    ['void (Widget::*F)()', 'void (Widget::*G)()'],
+    ['int (&F)[2]', 'int (&G)[2]'],
+  ])('uses the declarator name in a partial specialization for %s', (first, second) => {
+    const source = [
+      'struct Widget {};',
+      'template<auto, int> struct X;',
+      `template<${first}> struct X<F, 0> { void f(); };`,
+      `template<${second}> void X<G, 0>::f() {}`,
+    ].join('\n');
+    expect(ownerRow(source, cpp)).toBe(2);
+  });
+
+  it.each(["'.'", "' '", "'>'"])('keeps %s intact in an explicit owner', (literal) => {
+    const source = [
+      'template<char C> struct Token {};',
+      'template<> struct Token<' + literal + '> { void f(); };',
+      'void Token<' + literal + '>::f() {}',
+    ].join('\n');
+    expect(ownerRow(source, cpp)).toBe(1);
   });
 
   it('otherwise follows the declarator scope', () => {

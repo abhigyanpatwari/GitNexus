@@ -340,21 +340,14 @@ describe('analyzeCommand commander → runFullAnalysis noStats bridge (#1477)', 
   });
 
   it.each([{ skipAgentsMd: true }, { indexOnly: true }])(
-    'forwards context suppression to the fast-path refresh with %j',
+    'skips both fast-path instruction refreshes with %j',
     async (options) => {
       const { analyzeCommand } = await import('../../src/cli/analyze.js');
 
       await analyzeCommand(undefined, { ...options, stats: false });
 
-      expect(refreshStatsLineMock).toHaveBeenCalledWith(
-        '/repo',
-        {},
-        {
-          refreshCounts: true,
-          noStats: true,
-          skipAgentsMd: true,
-        },
-      );
+      expect(refreshStatsLineMock).not.toHaveBeenCalled();
+      expect(refreshBaseRefLineMock).not.toHaveBeenCalled();
     },
   );
 

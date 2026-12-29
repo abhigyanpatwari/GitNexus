@@ -62,6 +62,7 @@ export function kotlinFactoryOrConstructor(
       selectFactory(
         functions.map(({ def }) => def),
         call,
+        scopes,
       ).kind === 'inapplicable')
   )
     return classes[0].def;

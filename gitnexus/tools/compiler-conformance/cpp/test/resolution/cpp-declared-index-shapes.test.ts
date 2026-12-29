@@ -1,6 +1,28 @@
 import { expect, getRelationships, it, useFixture } from '../../../support/fixtures.js';
 import { assertIndexOperands } from '../../../../../test/helpers/assert-index-operands.js';
 
+const qualifiedResult = useFixture(
+  'cpp-subscript-result-object',
+  {
+    'Values.cpp': `struct User { void change(); void edit() &; void consume() &&; };
+template<class T> struct Values { T operator[](int); };
+void immutable(Values<User const>& xs) { xs[0].change(); }
+void unstable(Values<volatile User>& xs) { xs[0].change(); }
+void mutableValue(Values<User>& xs) { xs[0].change(); }
+void temporary(Values<User>& xs) { xs[0].edit(); }
+void consumed(Values<User>& xs) { xs[0].consume(); }`,
+  },
+  { workerPoolSize: 1, skipGraphPhases: true },
+);
+
+it('checks the implicit object of a method on a by-value subscript result', () => {
+  const calls = getRelationships(qualifiedResult(), 'CALLS');
+  expect(calls.map(({ source, target }) => `${source}.${target}`).sort()).toEqual([
+    'consumed.consume',
+    'mutableValue.change',
+  ]);
+});
+
 const declaredSource = `struct User { int save(); };
 struct Actual { int save(); };
 namespace lib { template<class T> struct vector { Actual operator[](int); }; }

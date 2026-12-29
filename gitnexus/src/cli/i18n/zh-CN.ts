@@ -142,6 +142,10 @@ export const zhCN = {
     '列表已截断：一个或多个结果列表未完整显示。计数涵盖全部已观测结果。',
   'tool.detectChanges.truncatedDegraded':
     '列表已截断：一个或多个结果列表未完整显示。本次运行不完整，因此计数为下限。',
+  'tool.detectChanges.processCoverageComplete': '流程覆盖：完整（记录的流程检测截断计数均为零）。',
+  'tool.detectChanges.processCoverageIncomplete': '流程覆盖不完整：流程检测触发了一个或多个限制。',
+  'tool.detectChanges.processCoverageUnknown':
+    '流程覆盖未知。请等待正在进行的分析完成后再重试。如果覆盖情况仍然未知，请重新运行 gitnexus analyze。',
   'tool.detectChanges.changesSummary': '变更：{{files}} 个文件，{{symbols}} 个符号',
   'tool.detectChanges.routeConsumers': '受影响的 HTTP 调用方',
   'tool.detectChanges.affectedProcesses': '受影响流程：{{count}}',
@@ -269,6 +273,10 @@ export const zhCN = {
   'help.option.analyze.repairFts': '修复/重建搜索 FTS 索引，不执行完整重新分析',
   'help.option.analyze.embeddings':
     '启用语义搜索的嵌入生成（默认关闭）。可选 [limit] 覆盖 50,000 节点安全上限；传 0 可完全禁用上限。',
+  'help.option.analyze.sourceWorktree':
+    '从关联工作树读取源码并发布到目标分支索引（需同时指定 --branch 和 --index-only）',
+  'help.option.analyze.deferEmbeddings':
+    '先发布图，向量待后续单独执行 gitnexus embeddings sync 生成。用 --embeddings <上限> 设置节点数上限，超限时仅跳过向量生成。--embeddings 0 可取消上限。',
   'help.option.analyze.dropEmbeddings':
     '重建时删除现有嵌入。默认情况下，未传 `--embeddings` 的 `analyze` 会保留索引中已有嵌入。',
   'help.option.analyze.skills':
@@ -290,7 +298,7 @@ export const zhCN = {
   'help.option.analyze.shareWith':
     '加入同一仓库已注册检出的共享索引存储（名称或路径）；远程 URL 必须一致。克隆会自动加入同源克隆的存储；此选项显式指定存储，并清除 --no-share 的退出设置。',
   'help.option.analyze.noShare':
-    '仅限克隆：离开共享索引存储，重新索引到 <repo>/.gitnexus，并在使用 --share-with 之前不再自动加入同源克隆（链接工作树始终共享；请改用 GITNEXUS_SHARED_STORE=off）',
+    '仅限克隆：离开共享索引存储，重新索引到 <repo>/.gitnexus，并在使用 --share-with 之前不再自动加入同源克隆。要禁用链接工作树的共享，请设置 GITNEXUS_SHARED_STORE=off。以 “gitnexus temporary index source” 为原因锁定的工作树不会单独触发自动共享。',
   'help.option.verbose': '启用详细输出',
   'help.option.analyze.maxFileSize':
     '跳过大于该值的文件（KB）。默认：512。硬上限：32768（tree-sitter 限制）。',
@@ -390,6 +398,9 @@ export const zhCN = {
   'help.option.evalServer.host':
     '绑定地址或可解析的主机名（默认：127.0.0.1；非回环绑定需要 GITNEXUS_AUTH_TOKEN；主机名解析为 IPv4）',
   'help.option.evalServer.idleTimeout': '空闲 N 秒后自动关闭（0 = 禁用）',
+  'help.option.embeddings.sync.branch': '选择该分支已发布的索引',
+  'help.option.embeddings.sync.generation': '仅为指定的已发布图版本生成向量',
+  'help.option.embeddings.sync.nodeLimit': '对指定的待补齐图版本应用节点上限，0 表示无限额',
   'help.option.embeddings.install.cuda':
     '同时下载 CUDA GPU 二进制文件（运行 onnxruntime-node 的 NuGet postinstall；代理后请设置 GLOBAL_AGENT_HTTPS_PROXY）',
   'help.option.embeddings.install.force': '即使嵌入组件已可解析，也强制安装到运行时目录',

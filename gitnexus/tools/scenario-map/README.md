@@ -84,10 +84,11 @@ annotation so their intentional overlap remains available for acceptance checks.
 The fingerprint report likewise retains existing table pairs in its `kept` list.
 The CI plan artifact includes `consolidation.html`, `consolidation.json`, and `fixtures.json`.
 
-Fixture text is compared locally with the pinned **jscpd 5.4.3** development
-dependency. Exact, consistently renamed, and near-miss fragments contribute to
-byte overlap; comments and whitespace are ignored by the clone engine. The
-coverage denominator conservatively includes all non-whitespace captured bytes.
+The scenario map compares fixture text locally using the **jscpd** version
+pinned in [`package.json`](../../package.json). Exact, consistently renamed,
+and near-miss fragments contribute to byte overlap. The clone engine ignores
+comments and whitespace. The coverage denominator conservatively includes all
+non-whitespace captured bytes.
 Overlapping fragments count once; near-miss scores discount their contribution.
 Representative exact/renamed clone links form families, so a missing direct link
 does not hide another member. When representative spans overlap with different
@@ -147,8 +148,9 @@ node --import tsx tools/scenario-map/consolidation/verify-controls.ts \
   /tmp/scenario-plan/consolidation.json
 ```
 
-Full-suite planning needs more than Node's default heap. The CI Plan step uses
-the same 8 GiB budget; allow additional RAM for native allocations and subprocesses.
+When running the full suite locally, set `NODE_OPTIONS=--max-old-space-size=8192`
+for both `plan` and `merge`, as CI does. Allow additional RAM for native allocations
+and subprocesses.
 
 The merge stage streams `scenario-map-report.json` one record at a time. Full-suite
 reports can exceed Node's single-string limit; use a streaming JSON reader instead

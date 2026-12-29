@@ -10,3 +10,5 @@ bf4fe7666212c1e2a82aea8309095f63e4b23dcc:gitnexus/tools/mutation/runner/protocol
 # Rcpp's public generator-token UUID in an R rename fixture (generated-rcpp-wrapper); no credential was present.
 ab0a3acf132b3a97f78d39a97988fb5b325ad3fc:gitnexus/test/fixtures/rename-integration/r/generated-rcpp-wrapper/before/R/RcppExports.R:generic-api-key:2
 ab0a3acf132b3a97f78d39a97988fb5b325ad3fc:gitnexus/test/fixtures/rename-integration/r/generated-rcpp-wrapper/after/R/RcppExports.R:generic-api-key:2
+# Ruby class names in the scope resolution test from PR #4506.
+b1f69f8d5ae541f883a27371c8040f27bc585c33:gitnexus/test/unit/scope-resolution/untyped-method-return.test.ts:generic-api-key:354
