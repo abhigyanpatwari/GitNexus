@@ -294,7 +294,14 @@ export const PYTHON_SCOPE_QUERY = `
         (string) @type-binding.type
         (subscript) @type-binding.type
         (binary_operator) @type-binding.type
-        (parenthesized_expression (binary_operator) @type-binding.type)
+        (parenthesized_expression
+          [
+            (identifier)
+            (attribute)
+            (string)
+            (subscript)
+            (binary_operator)
+          ] @type-binding.type)
       ]
       .
       (_)))) @type-binding.constructor
@@ -314,7 +321,14 @@ export const PYTHON_SCOPE_QUERY = `
         (string) @type-binding.type
         (subscript) @type-binding.type
         (binary_operator) @type-binding.type
-        (parenthesized_expression (binary_operator) @type-binding.type)
+        (parenthesized_expression
+          [
+            (identifier)
+            (attribute)
+            (string)
+            (subscript)
+            (binary_operator)
+          ] @type-binding.type)
       ]
       .
       (_)))
@@ -334,7 +348,14 @@ export const PYTHON_SCOPE_QUERY = `
         (string) @type-binding.type
         (subscript) @type-binding.type
         (binary_operator) @type-binding.type
-        (parenthesized_expression (binary_operator) @type-binding.type)
+        (parenthesized_expression
+          [
+            (identifier)
+            (attribute)
+            (string)
+            (subscript)
+            (binary_operator)
+          ] @type-binding.type)
       ]
       .
       (_)))) @type-binding.constructor
@@ -354,7 +375,14 @@ export const PYTHON_SCOPE_QUERY = `
         (string) @type-binding.type
         (subscript) @type-binding.type
         (binary_operator) @type-binding.type
-        (parenthesized_expression (binary_operator) @type-binding.type)
+        (parenthesized_expression
+          [
+            (identifier)
+            (attribute)
+            (string)
+            (subscript)
+            (binary_operator)
+          ] @type-binding.type)
       ]
       .
       (_)))

@@ -726,11 +726,18 @@ export function applyPythonLexicalBindings(
       }
       const visibleAt = position;
       // At run time a binding later in a loop body that also holds the read
-      // is live on the next iteration, so it counts too.
+      // is live on the next iteration, so it counts too. Only loops inside
+      // this scope count: a class body or comprehension around which the loop
+      // runs starts with a fresh namespace on every iteration.
+      const scope = mapRange(range(env.node));
+      const inside = (body: Range) =>
+        within(body, scope) &&
+        (body.startLine > scope.startLine ||
+          (body.startLine === scope.startLine && body.startCol > scope.startCol));
       const visible = (claim: NameClaim) =>
         visibleAt === undefined ||
         availableAt(claim, visibleAt) ||
-        loops.some((body) => within(claim.range, body));
+        loops.some((body) => inside(body) && within(claim.range, body));
       const named = claimsNamed(env, head);
       const claims = named?.filter(visible).length ?? 0;
       if (named === undefined || (claims === 0 && env.kind !== 'Function')) {

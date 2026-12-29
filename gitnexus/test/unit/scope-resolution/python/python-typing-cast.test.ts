@@ -238,4 +238,47 @@ cast = project_cast
 `;
     expect(castBindings(eager)).toEqual(['r@4 Repo']);
   });
+
+  it('keeps a cast in a class body that a loop runs again, unless the class has its own loop', () => {
+    const fresh = `from typing import cast
+from tools import project_cast
+class Repo: pass
+for x in [1, 2]:
+    class C:
+        r = cast(Repo, x)
+        cast = project_cast
+`;
+    // Each iteration runs a new class body, which starts without its own cast.
+    expect(castBindings(fresh)).toEqual(['r@6 Repo']);
+    const kept = `from typing import cast
+from tools import project_cast
+class Repo: pass
+class C:
+    for x in [1, 2]:
+        r = cast(Repo, x)
+        cast = project_cast
+`;
+    // One class body: the second iteration calls project_cast.
+    expect(castBindings(kept)).toEqual([]);
+  });
+
+  it('keeps any cast type written in parentheses', () => {
+    const source = `from typing import cast, Optional
+class User: pass
+def use(x):
+    a = cast((User), x)
+    b = cast(("User"), x)
+    c = cast((Optional[User]), x)
+    d = cast((User | None), x)
+    if (e := cast((User), x)):
+        pass
+`;
+    expect(castBindings(source)).toEqual([
+      'a@4 User',
+      'b@5 "User"',
+      'c@6 Optional[User]',
+      'd@7 User | None',
+      'e@8 User',
+    ]);
+  });
 });
