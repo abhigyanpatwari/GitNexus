@@ -46,6 +46,8 @@ import { isCppInlineNamespaceScope } from './inline-namespaces.js';
 import {
   CPP_FUNDAMENTAL_POINTEE,
   CPP_VALUE_ARGUMENT_PREFIX,
+  cppStandardFactoryElement,
+  normalizeCppTypeName,
   STANDARD_FACTORY,
 } from './interpret.js';
 import type { CppParameterKind } from './integer-literal.js';
@@ -88,7 +90,6 @@ import {
   type CppNamespaceDirective,
   cppNamespaceName,
   populateCppUsingBindings,
-  cppStandardFactoryPointee,
 } from './using-bindings.js';
 
 type Position = Pick<Range, 'startLine' | 'startCol'>;
@@ -2532,6 +2533,21 @@ function matchesAliasAccess(
   return arrow === (pointer || indirect === 'pointer');
 }
 
+// The caller may supply only a nested argument, as in Box<Wrap<T>>.
+// Its translation unit also determines which specializations are visible.
+function suppliedArgument(ref: TypeRef): TypeRef | undefined {
+  for (const arg of ref.typeArgs ?? []) {
+    if (
+      arg.declaredAtScope !== ref.declaredAtScope ||
+      arg.lookupPosition?.startLine !== ref.lookupPosition?.startLine ||
+      arg.lookupPosition?.startCol !== ref.lookupPosition?.startCol
+    )
+      return arg;
+    const nested = suppliedArgument(arg);
+    if (nested) return nested;
+  }
+}
+
 /** The normalized name strips cv/ref and pointer declarators. Keep the
  * leading global qualifier and reject erased container specializations. */
 function receiverAlias(
@@ -2549,9 +2565,7 @@ function receiverAlias(
   )
     return;
   const absolute = GLOBAL_TYPE.test(receiver.declaredSpelling ?? '');
-  const supplied = receiver.typeArgs?.find(
-    (arg) => arg.declaredAtScope !== receiver.declaredAtScope,
-  );
+  const supplied = suppliedArgument(receiver);
   return resolveAlias(
     absolute && !raw.startsWith('::') ? '::' + raw : raw,
     receiver.declaredAtScope,
@@ -2668,6 +2682,28 @@ export function cppReturnTypeAlias(ref: TypeRef, scopes?: ScopeResolutionIndexes
   return { scope, spelling: args ? `${name}<${args.join(', ')}>` : name };
 }
 
+function cppStandardFactoryPointee(ref: TypeRef, index: AliasIndex) {
+  if (ref.source !== 'constructor-inferred') return;
+  const type = cppStandardFactoryElement(ref.declaredSpelling ?? ref.rawName, (ns) => {
+    const from = index.scopes.scopeTree.getScope(ref.declaredAtScope);
+    if (!from) return false;
+    const path = lookupQualifier(ns, from, {
+      file: from.filePath,
+      point: ref.lookupPosition ?? ref.bindingRange ?? from.range,
+      index: indexForTranslationUnit(index, from.filePath),
+    });
+    // Library headers may be absent. A nearer declaration or an ambiguous
+    // lookup must still prevent fallback to the global standard namespace.
+    return path === 'std' || (path === undefined && (ns === 'std' || ns === '::std'));
+  });
+  if (!type) return;
+  return {
+    ...ref,
+    rawName: normalizeCppTypeName(type, { preserveGlobal: true }),
+    declaredSpelling: type + '*',
+  };
+}
+
 export function cppAliasReceiverOwner(
   receiver: TypeRef,
   scopes: ScopeResolutionIndexes,
@@ -2675,7 +2711,7 @@ export function cppAliasReceiverOwner(
 ): Lookup {
   const index = byPass.get(scopes);
   if (!index) return;
-  const pointee = cppStandardFactoryPointee(receiver, scopes);
+  const pointee = cppStandardFactoryPointee(receiver, index);
   const type = pointee ?? receiver;
   const resolved = receiverAlias(type, index, site, !!pointee || type.rawName.endsWith('<>'));
   if (resolved === null || (pointee && !resolved)) return null;

@@ -58,6 +58,7 @@ import {
   CPP_FUNDAMENTAL_POINTEE,
   CPP_VALUE_ARGUMENT_PREFIX,
   normalizeCppTypeName,
+  STANDARD_FACTORY,
 } from './interpret.js';
 import { cppHeaderVisibleBefore, cppIncludeClosure } from './include-closure.js';
 import type { cppNamespaceAliasCall } from './type-aliases.js';
@@ -675,14 +676,15 @@ function indexBoundProducers(
 ) {
   if (!scope.typeBindings.size) return;
   sites.sort((a, b) => compareStart(a.atRange, b.atRange));
-  for (const ref of scope.typeBindings.values()) {
-    if (
-      !ref.bindingRange ||
-      !ref.lookupPosition ||
-      ref.lookupPurpose !== 'value' ||
-      !ref.rawName.includes('::')
-    )
-      continue;
+  for (const [name, ref] of scope.typeBindings) {
+    if (!ref.bindingRange || !ref.lookupPosition || ref.lookupPurpose !== 'value') continue;
+    // Extraction cannot distinguish std from client::std. Give a visible
+    // producer its normal return-type lookup before inferring an element.
+    const written = ref.declaredSpelling;
+    if (ref.source === 'constructor-inferred' && written && STANDARD_FACTORY.test(written)) {
+      const bindings = scope.typeBindings as Map<string, TypeRef>;
+      bindings.set(name, { ...ref, rawName: written });
+    } else if (!ref.rawName.includes('::')) continue;
     const site = producerSite(sites, ref.bindingRange);
     if (site) calls.set(producerKey(scope.id, ref.lookupPosition), site);
   }

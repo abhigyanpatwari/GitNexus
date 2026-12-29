@@ -954,3 +954,115 @@ void calls() { auto a = api::create(), b = api::make<Tag>(); b.m(); }`,
     ]);
   });
 });
+
+describe('C++ nested factory defaults', () => {
+  const result = useFixture('cpp-nested-factory-defaults', {
+    'main.cpp': `namespace client { struct Tag {}; }
+namespace api {
+struct Tag {};
+template<class T> struct Wrap {};
+template<class A, class B> struct Box { void run(); };
+template<> struct Box<Wrap<client::Tag>,client::Tag> { void run(); };
+template<> struct Box<Wrap<client::Tag>,Tag> { void run(); };
+template<> struct Box<Wrap<Tag>,client::Tag> { void run(); };
+template<> struct Box<Wrap<Tag>,Tag> { void run(); };
+template<class T, class U = Wrap<T>> Box<U,T> make();
+template<class T, class U = Box<Wrap<T>,Tag>> U build();
+}
+namespace client {
+struct Wrap {};
+void chained() { api::make<Tag>().run(); }
+void stored() { auto x = api::make<Tag>(); x.run(); }
+void direct() { api::build<Tag>().run(); }
+void named() { auto x = api::build<Tag>(); x.run(); }
+}`,
+  });
+
+  it('keeps the origin of T inside a substituted argument and a nested default', () => {
+    const both = 'Method:main.cpp:api.Box<Wrap<client::Tag>,client::Tag>.run#0';
+    const mixed = 'Method:main.cpp:api.Box<Wrap<client::Tag>,Tag>.run#0';
+    const build = 'Function:main.cpp:build#0';
+    expect(callTargets(result())).toEqual([
+      ['chained', factory],
+      ['chained', both],
+      ['direct', build],
+      ['direct', mixed],
+      ['named', build],
+      ['named', mixed],
+      ['stored', factory],
+      ['stored', both],
+    ]);
+  });
+});
+
+describe('C++ factory argument declared after its default', () => {
+  const result = useFixture('cpp-factory-argument-order', {
+    'main.cpp': `namespace api {
+template<class T> struct Wrap {};
+template<class A> struct Box { void run(); };
+template<class T, class U = Box<Wrap<T>>> U make();
+struct Tag {};
+template<> struct Box<Wrap<Tag>> { void run(); };
+auto var = api::make<Tag>();
+void inside() { var.run(); }
+void local() { auto x = api::make<Tag>(); x.run(); }
+}`,
+  });
+
+  it('looks up Tag at the call even in the namespace that declared make', () => {
+    const method = 'Method:main.cpp:api.Box<Wrap<Tag>>.run#0';
+    expect(callTargets(result())).toEqual([
+      ['inside', method],
+      ['local', factory],
+      ['local', method],
+      ['main.cpp', factory],
+    ]);
+  });
+});
+
+describe('C++ standard factory namespace lookup', () => {
+  const result = useFixture('cpp-factory-namespace-shadowing', {
+    'main.cpp': `#include <memory>
+#include <optional>
+struct Dog { void run(); };
+namespace client {
+struct Cat { void run(); };
+namespace std {
+template<class T> Cat* make_shared();
+template<class T> Cat* make_optional();
+}
+}
+namespace st = std;
+namespace pets = client::std;
+namespace client {
+namespace st = std;
+namespace pets = ::std;
+void hidden() { auto x = std::make_shared<Dog>(); x->run(); }
+void optional() { auto x = std::make_optional<Dog>(); x->run(); }
+void real() { auto x = ::std::make_shared<Dog>(); x->run(); }
+void global_std() { auto x = ::st::make_shared<Dog>(); x->run(); }
+void global_user() { auto x = ::pets::make_shared<Dog>(); x->run(); }
+void local_user() { auto x = st::make_shared<Dog>(); x->run(); }
+void local_std() { auto x = pets::make_shared<Dog>(); x->run(); }
+}`,
+  });
+
+  it('resolves the written qualifier before inferring a standard wrapper element', () => {
+    const cat = 'Method:main.cpp:client.Cat.run#0';
+    const dog = 'Method:main.cpp:Dog.run#0';
+    const shared = 'Function:main.cpp:make_shared#0';
+    expect(callTargets(result())).toEqual([
+      ['global_std', dog],
+      ['global_user', shared],
+      ['global_user', cat],
+      ['hidden', shared],
+      ['hidden', cat],
+      ['local_std', dog],
+      ['local_user', shared],
+      ['local_user', cat],
+      ['optional', 'Function:main.cpp:make_optional#0'],
+      ['optional', cat],
+      ['real', dog],
+    ]);
+  });
+});

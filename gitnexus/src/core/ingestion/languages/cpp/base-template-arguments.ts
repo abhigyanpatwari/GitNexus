@@ -189,64 +189,64 @@ export function templateArgumentKeys(
   }
 
   function substitute(
-    list: string | readonly Term[],
+    list: string | readonly CppTypeTerm[],
     origin?: Origin,
     actual?: ArgumentList,
   ): (Argument | undefined)[] | undefined {
     const parsed = typeof list === 'string' ? parseArguments(list, scopes) : list;
     if (!parsed) return;
-    // A substituted factory result can mix types from the caller and
-    // declaration. Keep positional origins even for identical spellings.
-    if (typeof list === 'string' && origin && 'rawName' in origin && origin.typeArgs) {
-      const refs = origin.typeArgs;
-      return parsed.map((term, i) => substitute([term], refs[i], actual)?.[0]);
-    }
     const owner = origin && 'nodeId' in origin ? origin : undefined;
     const info = owner && (owner.type === 'Typedef' ? facts(owner) : positional?.get(owner.nodeId));
     const params = info?.parameterSlots ?? owner?.typeParameters;
-    function lookup(name: string): Argument | undefined {
+    function lookup(name: string, at: Origin): Argument | undefined {
       if (CPP_FUNDAMENTAL_POINTEE.test(name)) return { id: name, cv: 'none' };
       if (VALUE_ARGUMENT.test(name)) return { id: name, cv: 'none', isValue: true };
       const position = params?.findIndex((param) => param.name === name) ?? -1;
       if (position >= 0) return actual?.[position];
-      const resolved = resolve(name, origin);
+      const resolved = resolve(name, at);
       if (!resolved) return;
       return typeof resolved === 'string' ? { id: resolved, cv: 'none' } : aliasArgument(resolved);
     }
-    function key(term: Term): Argument | undefined {
+    // A factory result can mix names from different scopes at any depth.
+    // Bind the template where it was written and each argument at its origin.
+    function keys(terms: readonly Term[], at: Origin) {
+      const refs = at && 'rawName' in at ? at.typeArgs : undefined;
+      return terms.map((term, i) => key(term, refs?.[i] ?? at));
+    }
+    function key(term: Term, at: Origin): Argument | undefined {
       switch (term.kind) {
         case 'constant':
           return { id: term.text, cv: 'none', isValue: true };
         case 'named':
-          return qualify(lookup(qualifiedName(term)), term.cv);
+          return qualify(lookup(qualifiedName(term), at), term.cv);
         case 'app': {
-          const template = resolve(qualifiedName(term), origin, 'template');
+          const template = resolve(qualifiedName(term), at, 'template');
           if (!template) return;
           const owner = typeof template === 'string' ? scopes.defs.get(template) : template;
-          const args = complete(owner, term.args.map(key));
+          const args = complete(owner, keys(term.args, at));
           if (!args) return;
           const type =
             typeof template === 'string' ? compound(template, args) : aliasArgument(template, args);
           return qualify(type, term.cv);
         }
         case 'pointer':
-          return qualify(compound('*', [key(term.pointee)]), term.cv);
+          return qualify(compound('*', [key(term.pointee, at)]), term.cv);
         case 'lvalue-ref':
         case 'rvalue-ref': {
           // [dcl.ref] Only an rvalue reference to an rvalue reference stays one.
-          const target = key(term.target);
+          const target = key(term.target, at);
           if (!target || target.reference === 'lvalue-ref') return target;
           return { ...target, reference: term.kind };
         }
         case 'array': {
-          const element = key(term.element);
+          const element = key(term.element, at);
           if (!term.bound) return array(element);
-          const bound = lookup(term.bound);
+          const bound = lookup(term.bound, at);
           return bound && array(element, bound);
         }
       }
     }
-    return parsed.map(key);
+    return keys(parsed, origin);
   }
 
   // [temp.arg.nontype] A later default sees the converted parameter.

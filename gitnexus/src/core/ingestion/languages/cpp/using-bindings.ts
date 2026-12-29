@@ -15,7 +15,6 @@ import { findClassBindingInScope, isClassLike } from '../../scope-resolution/sco
 import { isCppAnonymousNamespaceScope } from './file-local-linkage.js';
 import { isCppInlineNamespaceScope } from './inline-namespaces.js';
 import { cppTypeNameAt } from './member-lookup.js';
-import { cppStandardFactoryElement, normalizeCppTypeName } from './interpret.js';
 import {
   cppHeaderVisibleBefore,
   cppIncludeClosure,
@@ -833,26 +832,6 @@ function aliasContext(
   // namespace paths from inside out, including previous openings.
   const alias = visibleNamespaceAlias(head, owner, indexes, declaration.range, true);
   return !alias ? declaration : { ...declaration, namespace: `::${[alias, ...rest].join('::')}` };
-}
-
-export function cppStandardFactoryPointee(ref: TypeRef, indexes: ScopeResolutionIndexes) {
-  if (ref.source !== 'constructor-inferred') return;
-  const type = cppStandardFactoryElement(
-    ref.declaredSpelling ?? ref.rawName,
-    (ns) =>
-      visibleNamespaceAlias(
-        ns,
-        ref.declaredAtScope,
-        indexes,
-        ref.lookupPosition ?? ref.bindingRange,
-      ) === 'std',
-  );
-  if (!type) return;
-  return {
-    ...ref,
-    rawName: normalizeCppTypeName(type, { preserveGlobal: true }),
-    declaredSpelling: type + '*',
-  };
 }
 
 /** Expand only aliases visible from the binding's declaration scope. */

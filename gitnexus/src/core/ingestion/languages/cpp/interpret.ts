@@ -43,19 +43,25 @@ const CPP_PLACEHOLDER_TYPES: ReadonlySet<string> = new Set(['auto', 'decltype(au
 export const CPP_STANDARD_INDEX_CONTAINER =
   /^(?:::\s*)?std\s*::\s*(vector|deque|array|span|map|unordered_map|tuple)\s*</;
 
-// System headers are usually outside the index. Recognize std at capture
-// time and allow visible aliases for std once the scope index is available.
+// Keep any leading :: so namespace lookup can start in the global scope.
 export const STANDARD_FACTORY =
-  /^(?:::\s*)?([^:<\s]+)\s*::\s*(?:make_optional|(?:make_shared|make_unique|allocate_shared)(?:_for_overwrite)?)\s*</;
+  /^((?:::\s*)?[^:<\s]+)\s*::\s*(?:make_optional|(?:make_shared|make_unique|allocate_shared)(?:_for_overwrite)?)\s*</;
 
-export function cppStandardFactoryElement(
-  spelling: string,
-  isStdAlias?: (name: string) => boolean,
-) {
-  const ns = STANDARD_FACTORY.exec(spelling)?.[1];
-  if (!ns || (ns !== 'std' && !isStdAlias?.(ns))) return;
+export function cppStandardFactoryElement(spelling: string, isStandard: (name: string) => boolean) {
+  const ns = STANDARD_FACTORY.exec(spelling)?.[1]?.replace(/\s/g, '');
+  if (!ns || !isStandard(ns)) return;
   const element = typeApplicationArguments(spelling)?.[0];
   if (element && !/[*&\]]$/.test(element)) return element;
+}
+
+// Extraction can expose a provisional element type. The qualified call
+// spelling survives for finalization, where namespace bindings are visible.
+function cppBindingTypeName(type: string, source: TypeRef['source']) {
+  if (source === 'constructor-inferred') {
+    const element = cppStandardFactoryElement(type, (ns) => ns === 'std' || ns === '::std');
+    if (element) return normalizeCppTypeName(element, { preserveGlobal: true });
+  }
+  return normalizeCppTypeName(type);
 }
 
 function cppFieldSpelling(type: string, effectiveType: string): string | undefined {
@@ -103,13 +109,6 @@ export function interpretCppTypeBinding(captures: CaptureMatch): ParsedTypeBindi
     source = 'parameter-annotation';
   } else if (captures['@type-binding.constructor'] !== undefined) {
     source = 'constructor-inferred';
-    // Expose the element type and let the extractor retain the factory
-    // spelling so member lookup can distinguish x->method() from x.method().
-    const element = cppStandardFactoryElement(type);
-    if (element) {
-      const rawTypeName = normalizeCppTypeName(element, { preserveGlobal: true });
-      return { boundName: name, rawTypeName, source };
-    }
   } else if (captures['@type-binding.return'] !== undefined) {
     source = 'return-annotation';
   } else if (captures['@type-binding.field'] !== undefined) {
@@ -168,14 +167,10 @@ export function interpretCppTypeBinding(captures: CaptureMatch): ParsedTypeBindi
     captures['@type-binding.declared-spelling']?.text ??
     cppPointerSpelling(captures, effectiveType, name) ??
     cppFieldSpelling(type, effectiveType);
+  const rawTypeName = cppBindingTypeName(effectiveType, source);
   return declaredSpelling === undefined
-    ? { boundName: name, rawTypeName: normalizeCppTypeName(effectiveType), source }
-    : {
-        boundName: name,
-        rawTypeName: normalizeCppTypeName(effectiveType),
-        declaredSpelling,
-        source,
-      };
+    ? { boundName: name, rawTypeName, source }
+    : { boundName: name, rawTypeName, declaredSpelling, source };
 }
 
 /**

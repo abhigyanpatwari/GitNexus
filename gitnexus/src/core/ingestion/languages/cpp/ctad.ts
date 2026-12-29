@@ -1555,12 +1555,14 @@ function factoryDefaultRef(
   origins: ReadonlyMap<string, TypeRef>,
 ): TypeRef {
   const normalized = (text: string) => normalizeCppTypeName(text, { preserveGlobal: true });
-  const source = (text: string) => origins.get(normalized(text)) ?? declared;
+  const original = normalized(raw);
   const rawName = normalized(spelling);
-  const args = typeApplicationArguments(raw);
-  if (!args) return { ...source(raw), rawName };
+  const args = typeApplicationArguments(original);
+  if (!args) return { ...(origins.get(original) ?? declared), rawName };
   const types = typeApplicationArguments(rawName);
-  const typeArgs = args.map((arg, i) => ({ ...source(arg), rawName: types?.[i] ?? arg }));
+  const typeArgs = args.map((arg, i) =>
+    factoryDefaultRef(arg, types?.[i] ?? arg, declared, origins),
+  );
   return { ...declared, rawName, typeArgs };
 }
 
@@ -1592,7 +1594,8 @@ export function cppFactoryTypeArgument(
     origins.set(name, ref);
   }
   const result = substituteBindingsInRawType(declared.rawName, names, bindings);
-  if (result) return factoryDefaultRef(declared.rawName, result, declared, origins);
+  if (result === null) return;
+  if (result.length <= 4096) return factoryDefaultRef(declared.rawName, result, declared, origins);
 }
 
 function fillTemplateArgs(
