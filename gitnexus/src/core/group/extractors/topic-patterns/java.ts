@@ -6,8 +6,8 @@ import type { TopicMeta } from './types.js';
  * Java topic extraction patterns.
  *
  * Detects Kafka and RabbitMQ (Spring conventions) producer/consumer APIs:
- *   - `@KafkaListener(topics = "xxx")`
- *   - `@RabbitListener(queues = "xxx")`
+ *   - `@KafkaListener(topics = "xxx")` / `@KafkaListener(topics = {"xxx", "yyy"})`
+ *   - `@RabbitListener(queues = "xxx")` / `@RabbitListener(queues = {"xxx", "yyy"})`
  *   - `kafkaTemplate.send("xxx", ...)`
  *   - `rabbitTemplate.convertAndSend("xxx", ...)`
  *
@@ -30,7 +30,10 @@ const JAVA_TOPIC_SPEC: LanguagePatterns<TopicMeta> = {
           arguments: (annotation_argument_list
             (element_value_pair
               key: (identifier) @key (#eq? @key "topics")
-              value: (string_literal) @value)))
+              value: [
+                (string_literal) @value
+                (element_value_array_initializer (string_literal) @value)
+              ])))
       `,
     },
     {
@@ -46,7 +49,10 @@ const JAVA_TOPIC_SPEC: LanguagePatterns<TopicMeta> = {
           arguments: (annotation_argument_list
             (element_value_pair
               key: (identifier) @key (#eq? @key "queues")
-              value: (string_literal) @value)))
+              value: [
+                (string_literal) @value
+                (element_value_array_initializer (string_literal) @value)
+              ])))
       `,
     },
     {

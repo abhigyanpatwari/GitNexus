@@ -5,8 +5,10 @@ import type { TopicMeta } from './types.js';
 /**
  * Python topic extraction patterns.
  *
- * Detects kafka-python, pika (RabbitMQ), and nats-py producer/consumer APIs:
- *   - `KafkaConsumer('topic', ...)`
+ * Detects kafka-python, confluent-kafka, pika (RabbitMQ), and nats-py
+ * producer/consumer APIs:
+ *   - `KafkaConsumer('topic', 'topic2', ...)`
+ *   - `consumer.subscribe(['topic', 'topic2'], ...)`
  *   - `producer.send('topic', ...)` / `producer.produce('topic', ...)`
  *   - `channel.basic_consume(queue='xxx', ...)`
  *   - `channel.basic_publish(exchange='xxx', ...)`
@@ -29,7 +31,22 @@ const PYTHON_TOPIC_SPEC: LanguagePatterns<TopicMeta> = {
       query: `
         (call
           function: (identifier) @func (#eq? @func "KafkaConsumer")
-          arguments: (argument_list . (string) @value))
+          arguments: (argument_list (string) @value))
+      `,
+    },
+    {
+      meta: {
+        role: 'consumer',
+        broker: 'kafka',
+        confidence: 0.7,
+        symbolName: 'consumer.subscribe',
+      },
+      query: `
+        (call
+          function: (attribute
+            object: (identifier) @obj (#eq? @obj "consumer")
+            attribute: (identifier) @method (#eq? @method "subscribe"))
+          arguments: (argument_list . (list (string) @value)))
       `,
     },
     {
