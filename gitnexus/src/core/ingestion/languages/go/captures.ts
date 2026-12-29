@@ -411,7 +411,9 @@ function synthesizeGoInheritanceReferences(root: SyntaxNode): CaptureMatch[] {
           // lost. An embedded field has no name, so a leading `*` can only be
           // the pointer marker.
           const embeddedAsPointer = field.text.trimStart().startsWith('*');
-          emitGoEmbedInheritance(field.childForFieldName('type'), out, embeddedAsPointer);
+          const embeddedType = field.childForFieldName('type');
+          emitGoEmbedInheritance(embeddedType, out, embeddedAsPointer);
+          emitGoEmbedFieldType(embeddedType, out, embeddedAsPointer);
         }
       } else if (typeNode.type === 'interface_type') {
         for (const elem of typeNode.namedChildren) {
@@ -453,6 +455,27 @@ function emitGoEmbedInheritance(
     // Added ONLY for the pointer form, so a value embed's capture set is
     // byte-identical to what it was before this marker existed.
     ...(embeddedAsPointer ? { '@reference.embedded-pointer': EMBEDDED_POINTER_MARKER } : {}),
+  });
+}
+
+/**
+ * An embedded type is also a field named after the type (`Base` for
+ * `*pkg.Base`). Bind its type like a named field's, so `s.Base.Run()` resolves.
+ */
+function emitGoEmbedFieldType(
+  typeNode: SyntaxNode | null,
+  out: CaptureMatch[],
+  embeddedAsPointer: boolean,
+): void {
+  if (typeNode === null) return;
+  const base = goEmbedBaseNameNode(typeNode);
+  const name = base?.type === 'qualified_type' ? base.childForFieldName('name') : base;
+  if (!name) return;
+  const type = nodeToCapture('@type-binding.type', typeNode);
+  out.push({
+    '@type-binding.field': nodeToCapture('@type-binding.field', typeNode),
+    '@type-binding.name': nodeToCapture('@type-binding.name', name),
+    '@type-binding.type': embeddedAsPointer ? { ...type, text: `*${type.text}` } : type,
   });
 }
 
