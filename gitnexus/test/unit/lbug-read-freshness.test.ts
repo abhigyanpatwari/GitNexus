@@ -82,6 +82,28 @@ describe('withLbugDb read freshness', () => {
     expect(native.open).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['during the open', 'after the open'])(
+    'follows later rewrites when the file first appears %s',
+    async (when) => {
+      await fs.rm(dbPath);
+      const open = native.open.getMockImplementation()!;
+      native.open.mockImplementationOnce(async () => {
+        if (when === 'during the open') await fs.writeFile(dbPath, 'first');
+        return open();
+      });
+      await read(noop);
+      if (when === 'after the open') {
+        await fs.writeFile(dbPath, 'first');
+        await read(noop);
+      }
+      expect(native.open).toHaveBeenCalledTimes(1);
+
+      await fs.writeFile(dbPath, 'second index');
+      await read(noop);
+      expect(native.open).toHaveBeenCalledTimes(2);
+    },
+  );
+
   it('lets a running read finish before it reopens', async () => {
     let finish = () => {};
     let started = () => {};

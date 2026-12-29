@@ -861,7 +861,10 @@ const openForReading = async (dbPath: string, skipFts?: boolean): Promise<void> 
     resetOpenConnectionState();
   }
   await ensureLbugInitialized(dbPath, { readOnly: true, skipFts });
-  if (conn && !readIdentities.has(conn)) readIdentities.set(conn, identity);
+  // No file yet at the first `stat`: ask again until the identity is known.
+  if (conn && !readIdentities.get(conn)) {
+    readIdentities.set(conn, identity ?? (await statDbIdentity(dbPath)));
+  }
 };
 
 /**
