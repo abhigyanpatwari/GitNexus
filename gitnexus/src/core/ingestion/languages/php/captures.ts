@@ -432,8 +432,7 @@ export function emitPhpScopeCaptures(
     //
     // Transformation applied to `@reference.receiver` captures:
     //   1. Replace `->` with `.`           ($user->address → $user.address)
-    //   2. Strip leading `$` from each segment ($user.address → user.address)
-    //   3. Strip trailing `?` on null-safe receivers ($user? → user)
+    //   2. Strip trailing `?` on null-safe receivers ($user? → $user)
     //
     // This is a PHP-local normalization — no shared pipeline code is changed.
     if (grouped['@reference.receiver'] !== undefined) {
@@ -823,8 +822,10 @@ const PHP_STATIC_CALL_HEAD_RE = /^(\$?[\w\\\x80-\uffff]+)\s*::\s*(?=[\w\x80-\uff
  *   1. Replace `->`, `?->` and the `::` of a leading static call with `.` so the
  *      resolver's splitter works
  *   2. Strip any bare `?` fragment left by null-safe chain ends
- *   3. Strip `$` from all segments EXCEPT the first (which is a variable
- *      and must keep `$` for typeBindings lookup — e.g. `$user → User`)
+ *
+ * Every `$` stays. The first segment is a variable, which typeBindings key with
+ * its `$` (`$user → User`). A later one is a member chosen at run time
+ * (`$user->$name()`), and with its `$` it matches no declared member.
  *
  * Examples:
  *   `$user`                 → `$user`         (bare variable — unchanged)
@@ -846,17 +847,7 @@ function normalizePhpReceiver(raw: string): string {
   text = text.replace(/\?$/, '');
   // Keep argument spelling, including the first-class callable placeholder `...`.
   // Strip trailing dot.
-  text = text.replace(/\.$/, '');
-
-  // Split on `.` and strip `$` from all segments EXCEPT the first.
-  // The first segment is a PHP variable (typeBinding key includes `$`).
-  // Subsequent segments are property/method names (stored without `$`).
-  const segments = text.split('.');
-  for (let i = 1; i < segments.length; i++) {
-    const s = segments[i];
-    if (s !== undefined && s.startsWith('$')) segments[i] = s.slice(1);
-  }
-  return segments.join('.');
+  return text.replace(/\.$/, '');
 }
 
 function recordPhpMethodResult(

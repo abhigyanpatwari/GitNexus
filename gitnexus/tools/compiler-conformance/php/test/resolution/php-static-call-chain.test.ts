@@ -62,6 +62,13 @@ function property() { Kid::make()->pal->zed(); }
 function scalarResult() { Kid::count()->zed(); }
 function unknownClass() { Missing::make()->zed(); }
 function unknownVariable($c) { $c::make()->zed(); }
+function dynamicStatic($make) { Kid::$make()->zed(); }
+function dynamicBraces($make) { Kid::{$make}()->zed(); }
+function dynamicStep($next) { Kid::make()->$next()->zed(); }
+function dynamicLongChain($next) { Kid::make()->next()->next()->$next()->next()->zed(); }
+function dynamicProperty($pal) { Kid::make()->$pal->zed(); }
+function dynamicMember(Kid $k, $next) { $k->$next()->zed(); }
+function dynamicMemberProperty(Kid $k, $pal) { $k->$pal->zed(); }
 `,
   });
 
@@ -107,4 +114,16 @@ function unknownVariable($c) { $c::make()->zed(); }
       expect(zedTargets(caller)).toEqual([]);
     },
   );
+
+  it.each([
+    'dynamicStatic',
+    'dynamicBraces',
+    'dynamicStep',
+    'dynamicLongChain',
+    'dynamicProperty',
+    'dynamicMember',
+    'dynamicMemberProperty',
+  ])('links nothing when a variable names the member: %s', (caller) => {
+    expect(zedTargets(caller)).toEqual([]);
+  });
 });

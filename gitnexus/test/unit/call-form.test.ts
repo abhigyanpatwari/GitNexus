@@ -649,6 +649,20 @@ describe('extractMixedChain', () => {
       member: 'zed',
       expected: { chain: [call('make')], baseReceiverName: 'Kid' },
     },
+    {
+      label: 'PHP static call whose method name is a variable',
+      language: PHP.php_only,
+      code: '<?php Kid::$make()->zed();',
+      member: 'zed',
+      expected: undefined,
+    },
+    {
+      label: 'PHP member call whose method name is a variable',
+      language: PHP.php_only,
+      code: '<?php $kid->next()->$step()->zed();',
+      member: 'zed',
+      expected: undefined,
+    },
   ];
 
   it.for(staticCallRows)('$label', expectChainRow);

@@ -708,10 +708,11 @@ function stripTypeArguments(node: SyntaxNode): SyntaxNode {
 
 /**
  * The member a call's callee names, without type arguments. An element
- * binding (`handlers?[0]()`) names no member.
+ * binding (`handlers?[0]()`) names no member, and neither does a PHP variable
+ * (`$svc->$method()`), whose value picks the method at run time.
  */
 function calleeMemberName(funcNode: SyntaxNode): string | undefined {
-  if (funcNode.type === ELEMENT_BINDING) return undefined;
+  if (funcNode.type === ELEMENT_BINDING || funcNode.type === 'variable_name') return undefined;
   const member = funcNode.lastNamedChild;
   return member === null ? funcNode.text : stripTypeArguments(member).text;
 }
