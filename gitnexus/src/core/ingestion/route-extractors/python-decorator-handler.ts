@@ -7,8 +7,9 @@ import { normalizeRouteMethod } from './route-path.js';
  * `undefined` for a decorator whose name is the verb (`@app.post`).
  *
  * Without `methods` (or with `None`) the route answers GET, the framework's own
- * default. A value the file does not spell out, such as a variable, yields `*`:
- * the route exists, but claiming a single verb for it would be a guess.
+ * default. A value the file does not spell out, such as a variable or `**options`,
+ * yields `*`: the route exists, but claiming a single verb for it would be a guess.
+ * A method the graph has no name for, such as `PROPFIND`, adds `*` to the others.
  */
 export function pythonDecoratorRouteMethods(
   decoratorNode: SyntaxNode,
@@ -17,13 +18,14 @@ export function pythonDecoratorRouteMethods(
   if (call?.childForFieldName('function')?.childForFieldName('attribute')?.text !== 'route')
     return undefined;
 
-  const value = call
-    .childForFieldName('arguments')
-    ?.namedChildren.find(
+  const args = call.childForFieldName('arguments')?.namedChildren ?? [];
+  const value = args
+    .find(
       (arg) => arg.type === 'keyword_argument' && arg.childForFieldName('name')?.text === 'methods',
     )
     ?.childForFieldName('value');
-  if (!value || value.type === 'none') return ['GET'];
+  if (!value) return [args.some((arg) => arg.type === 'dictionary_splat') ? '*' : 'GET'];
+  if (value.type === 'none') return ['GET'];
   if (!['list', 'tuple', 'set'].includes(value.type)) return ['*'];
 
   const methods = new Set<string>();
@@ -31,8 +33,7 @@ export function pythonDecoratorRouteMethods(
     if (element.type === 'comment') continue;
     const literal = pythonStringLiteral(element);
     if (literal === undefined) return ['*'];
-    const method = normalizeRouteMethod(literal);
-    if (method !== undefined) methods.add(method);
+    methods.add(normalizeRouteMethod(literal) ?? '*');
   }
   return methods.size > 0 ? [...methods] : ['*'];
 }

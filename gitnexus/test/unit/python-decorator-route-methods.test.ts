@@ -25,6 +25,12 @@ describe('pythonDecoratorRouteMethods', () => {
     ['another argument first', '@app.route("/x", endpoint="e", methods=["POST"])', ['POST']],
     ['a comment in the list', '@app.route("/x", methods=[\n  # write\n  "POST",\n])', ['POST']],
     ['a blueprint receiver', '@users.route("/x", methods=["POST"])', ['POST']],
+    ['methods next to unpacked options', '@app.route("/x", methods=["POST"], **opts)', ['POST']],
+    [
+      'a method the graph cannot name',
+      '@app.route("/x", methods=["GET", "PROPFIND"])',
+      ['GET', '*'],
+    ],
   ])('reads %s', (_name, decorator, expected) => {
     expect(methodsOf(decorator)).toEqual(expected);
   });
@@ -41,6 +47,7 @@ describe('pythonDecoratorRouteMethods', () => {
     ['a variable inside the list', '@app.route("/x", methods=["GET", EXTRA])'],
     ['an f-string', '@app.route("/x", methods=[f"{verb}"])'],
     ['an empty list', '@app.route("/x", methods=[])'],
+    ['unpacked options', '@app.route("/x", **{"methods": ["POST"]})'],
   ])('does not guess a method for %s', (_name, decorator) => {
     expect(methodsOf(decorator)).toEqual(['*']);
   });
