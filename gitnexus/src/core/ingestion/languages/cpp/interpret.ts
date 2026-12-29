@@ -1,5 +1,5 @@
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
-import { ungroupedOffsets } from '../../utils/type-parameters.js';
+import { ungroupedOffsets, withoutTypeComments } from '../../utils/type-parameters.js';
 import type { CaptureMatch, ParsedImport, ParsedTypeBinding, TypeRef } from 'gitnexus-shared';
 
 /**
@@ -44,13 +44,22 @@ export const CPP_STANDARD_INDEX_CONTAINER =
   /^(?:::\s*)?std\s*::\s*(vector|deque|array|span|map|unordered_map|tuple)\s*</;
 
 // Keep the entire qualifier, including any leading ::, for namespace lookup.
-export const STANDARD_FACTORY =
+const STANDARD_FACTORY =
   /^([^<]+)::\s*(?:make_optional|(?:make_shared|make_unique|allocate_shared)(?:_for_overwrite)?)\s*</;
 
+// Use the same spelling for detection, namespace lookup and argument parsing.
+// Comments may contain angle brackets of their own.
+export function cppStandardFactory(spelling: string) {
+  if (!spelling.includes('<')) return;
+  const text = withoutTypeComments(spelling);
+  const ns = STANDARD_FACTORY.exec(text)?.[1];
+  if (ns) return { namespace: ns.replace(/\s/g, ''), text };
+}
+
 export function cppStandardFactoryElement(spelling: string, isStandard: (name: string) => boolean) {
-  const ns = STANDARD_FACTORY.exec(spelling)?.[1]?.replace(/\s/g, '');
-  if (!ns || !isStandard(ns)) return;
-  const element = typeApplicationArguments(spelling)?.[0];
+  const factory = cppStandardFactory(spelling);
+  if (!factory || !isStandard(factory.namespace)) return;
+  const element = typeApplicationArguments(factory.text)?.[0];
   if (element && !/[*&\]]$/.test(element)) return element;
 }
 

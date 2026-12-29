@@ -1910,7 +1910,10 @@ function inferCppCallArgTypeClasses(node: SyntaxNode): ParameterTypeClass[] | un
     const shape = inferCppExpressionTypeClass(child);
     classes.push(
       implicitUnary &&
-        (child.type === 'identifier' || child.type === 'number_literal') &&
+        (child.type === 'identifier' ||
+          child.type === 'number_literal' ||
+          child.type === 'compound_literal_expression' ||
+          child.type === 'call_expression') &&
         shape.valueCategory
         ? { ...shape, singleArgumentDeduction: true }
         : shape,

@@ -6,7 +6,7 @@ import type { CppParameterKind } from './integer-literal.js';
 // tokens separately so that neither Token nor a qualified q::T stands for T.
 export function mentionsBaseParameter(argument: string, name: string) {
   if (!argument.includes(name)) return false;
-  const text = withoutTypeComments(argument);
+  const text = withoutTypeComments(maskRawStrings(argument));
   const code = new Set(syntaxOffsets(text));
   let qualified = false;
   // A preprocessing number includes dots, exponents and suffixes. Keep
@@ -27,6 +27,32 @@ export function mentionsBaseParameter(argument: string, name: string) {
 function literalAffix(text: string, index: number, token: string) {
   if (/["']/.test(text[index - 1])) return true;
   return /["']/.test(text[index + token.length]) && /^(?:u8|[uUL])?R?$/.test(token);
+}
+
+// Raw text can contain quotes and comment markers. Locate the opener in
+// code, then resume the ordinary scanner after the matching )delimiter".
+function nextRawString(text: string, start: number) {
+  const opener = /R"([^\s()\\]{0,16})\(/y;
+  for (const i of syntaxOffsets(text, start)) {
+    if (text[i] !== 'R') continue;
+    opener.lastIndex = i;
+    const match = opener.exec(text);
+    if (!match) continue;
+    const closing = ')' + match[1] + '"';
+    const end = text.indexOf(closing, opener.lastIndex);
+    if (end !== -1) return { quote: i + 1, end: end + closing.length };
+  }
+}
+
+function maskRawStrings(text: string) {
+  if (!text.includes('R"')) return text;
+  let start = 0;
+  let result = '';
+  for (let raw = nextRawString(text, start); raw; raw = nextRawString(text, start)) {
+    result += text.slice(start, raw.quote) + '""';
+    start = raw.end;
+  }
+  return result + text.slice(start);
 }
 
 // A non-type parameter may itself have a parameter list or an array bound.

@@ -699,7 +699,7 @@ export function classifyCppParameterDeclaration(
 }
 
 /** The sole plain type parameter supplies the entire signature's deduction.
- * Constraints, dependent return types, and other template parameters need more evidence. */
+ * Returning that same parameter adds no lookup, unlike typename T::member. */
 function simpleForwardingTemplate(param: SyntaxNode): boolean {
   const args = param.parent;
   const fn = args?.parent;
@@ -708,8 +708,11 @@ function simpleForwardingTemplate(param: SyntaxNode): boolean {
   if (args?.namedChildCount !== 1 || template?.type !== 'template_declaration') return false;
   const parameters = template.childForFieldName('parameters')?.namedChildren;
   if (parameters?.length !== 1 || parameters[0].type !== 'type_parameter_declaration') return false;
+  const result = declaration?.childForFieldName('type');
   return (
-    declaration?.childForFieldName('type')?.type === 'primitive_type' &&
+    (result?.type === 'primitive_type' ||
+      (result?.type === 'type_identifier' &&
+        result.text === param.childForFieldName('type')?.text)) &&
     fn?.childForFieldName('declarator')?.type === 'identifier' &&
     fn.namedChildren.every(
       (child) => child.type === 'identifier' || child.type === 'parameter_list',

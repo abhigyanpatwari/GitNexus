@@ -61,6 +61,10 @@ describe('C++ template parameter tokens', () => {
       ["u'x'", 'u'],
       ['sizeof(u8"Cat")', 'u8'],
       ['sizeof(R"(Cat)")', 'R'],
+      ['sizeof(R"(a" T)")', 'T'],
+      ['sizeof(u8R"tag(text" T ) hello)tag")', 'T'],
+      ['sizeof(LR"q(" // T)q")', 'T'],
+      ['sizeof(R"q(" /* T)q")', 'T'],
       ["'x'_suffix", '_suffix'],
       ['1.e3', 'e3'],
       ['1.f', 'f'],
@@ -72,6 +76,9 @@ describe('C++ template parameter tokens', () => {
     }
     expect(mentionsBaseParameter('q::template Box<T>', 'T')).toBe(true);
     expect(mentionsBaseParameter('p->template get<T>()', 'T')).toBe(true);
+    expect(mentionsBaseParameter('sizeof(R"(a" T)") + sizeof(T)', 'T')).toBe(true);
+    expect(mentionsBaseParameter('/* R"( */ T /* )" */', 'T')).toBe(true);
+    expect(mentionsBaseParameter('sizeof(R"tag(" T)tag" R"(T)")', 'T')).toBe(false);
   });
 });
 
@@ -1532,6 +1539,16 @@ describe('C++ argument value categories and multi-level qualifiers (#4418)', () 
     expect(classes[0]).toMatchObject([{ base: 'int', singleArgumentDeduction: true }]);
     expect(classes[1]).toHaveLength(1);
     expect(classes[1][0]).not.toHaveProperty('singleArgumentDeduction');
+  });
+
+  it('accepts a constructed temporary for deduction, but not a bare initializer list', () => {
+    const classes = argClasses(
+      'struct W {}; void probe() { forward(W{}); forward(W()); forward({}); }',
+      'forward',
+    );
+    expect(classes[0]).toMatchObject([{ base: 'W', singleArgumentDeduction: true }]);
+    expect(classes[1]).toMatchObject([{ base: 'W', singleArgumentDeduction: true }]);
+    expect(classes[2][0]).not.toHaveProperty('singleArgumentDeduction');
   });
 
   it('uses the outer declaration in a default argument before a later parameter', () => {

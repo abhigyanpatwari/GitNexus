@@ -46,6 +46,7 @@ import {
 } from '../../scope-resolution/passes/overload-narrowing.js';
 import { isOverloadableCallable } from '../../utils/callable-labels.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
+import { withoutTypeComments } from '../../utils/type-parameters.js';
 import { isSemanticModelValidatorEnabled } from '../../utils/env.js';
 import { CPP_CONVERSION_ONLY_ARG_TYPE_PREFIXES, cppConversionRank } from './conversion-rank.js';
 import { preferCppConstraint } from './constraint-order.js';
@@ -58,7 +59,7 @@ import {
   CPP_FUNDAMENTAL_POINTEE,
   CPP_VALUE_ARGUMENT_PREFIX,
   normalizeCppTypeName,
-  STANDARD_FACTORY,
+  cppStandardFactory,
 } from './interpret.js';
 import { cppHeaderVisibleBefore, cppIncludeClosure } from './include-closure.js';
 import type { cppNamespaceAliasCall } from './type-aliases.js';
@@ -682,7 +683,7 @@ function indexBoundProducers(
     // Extraction cannot distinguish std from client::std. Give a visible
     // producer its normal return-type lookup before inferring an element.
     const written = ref.declaredSpelling;
-    if (ref.source === 'constructor-inferred' && written && STANDARD_FACTORY.test(written)) {
+    if (ref.source === 'constructor-inferred' && written && cppStandardFactory(written)) {
       const bindings = scope.typeBindings as Map<string, TypeRef>;
       bindings.set(name, { ...ref, rawName: written });
     } else if (!ref.rawName.includes('::')) continue;
@@ -876,6 +877,9 @@ export function splitCppQualifiedCallee(
   scopes?: ScopeResolutionIndexes,
   position?: TypeRef['lookupPosition'],
 ): { readonly receiver: string; readonly member: string } | undefined {
+  // A comment can separate the name from its explicit arguments, or
+  // contain a misleading separator. Both call and result use this split.
+  callee = withoutTypeComments(callee);
   if (callerScope !== undefined && scopes !== undefined && !/^\s*::/.test(callee)) {
     const root = callee.trim().split('::')[0]?.trim();
     if (root !== undefined) {

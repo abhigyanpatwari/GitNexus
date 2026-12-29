@@ -48,7 +48,7 @@ import {
   CPP_VALUE_ARGUMENT_PREFIX,
   cppStandardFactoryElement,
   normalizeCppTypeName,
-  STANDARD_FACTORY,
+  cppStandardFactory,
 } from './interpret.js';
 import type { CppParameterKind } from './integer-literal.js';
 import { mayContainCppCv } from './template-parameters.js';
@@ -462,7 +462,7 @@ function needsCallClassLookup(site: ReferenceSite): boolean {
     name &&
     (site.callForm === 'member' ||
       name.indexOf('::') !== name.lastIndexOf('::') ||
-      STANDARD_FACTORY.test(name))
+      cppStandardFactory(name))
   )
     return true;
   // For make(Wrap<::Cat>{}) the global qualifier is in the supplied
@@ -2023,17 +2023,37 @@ function baseAliasTarget(
     return null;
   const typeArguments = aliasBaseArguments(alias, args, from, use, instance);
   if (typeArguments === null) return null;
-  // The inheritance walk can name the primary. Require the same answer
-  // from specialization selection before using that edge for a template.
+  // Select at the base specifier: a specialization can appear between the
+  // alias and the derived class. Its injected name starts the inheritance walk.
+  let id = target.nodeId;
   if (
     typeArguments &&
     visibleSpecializations(target, use.file, use.point, use.index) !== undefined
   ) {
     const written = args ? spelling + '<' + args.join(',') + '>' : spelling;
     const selected = resolveAlias(written, from.id, point, index);
-    if (selected?.target.nodeId !== target.nodeId) return null;
+    if (!selected) return null;
+    id = selected.target.nodeId;
   }
-  return { id: target.nodeId, name: aliasLeafName(target.qualifiedName), typeArguments };
+  return { id, name: aliasLeafName(target.qualifiedName), typeArguments };
+}
+
+// [temp.local] Within a specialization, the injected class name denotes
+// that specialization. Without a local binding the shared heritage walk
+// would climb to the enclosing namespace and bind the primary instead.
+function bindSpecializedBase(
+  scopes: ScopeResolutionIndexes,
+  scope: ScopeId,
+  name: string,
+  def: SymbolDefinition,
+) {
+  const additions = scopes.bindingAugmentations as Map<ScopeId, Map<string, BindingRef[]>>;
+  let local = additions.get(scope);
+  if (!local) {
+    local = new Map();
+    additions.set(scope, local);
+  }
+  if (!local.has(name)) local.set(name, [{ def, origin: 'local' }]);
 }
 
 function resolveCppBaseAlias(
@@ -2056,6 +2076,8 @@ function resolveCppBaseAlias(
   const lookupScope = cppClassScopeId(index.scopes, id);
   const child = findEnclosingClassDef(site.inScope, scopes);
   if (!child || !lookupScope) return null;
+  const definition = scopes.defs.get(id);
+  if (definition?.templateArguments) bindSpecializedBase(scopes, lookupScope, name, definition);
   const resolved = resolveInheritanceBaseInScope(lookupScope, name, scopes, undefined, child, {
     purpose: 'type',
     position: site.atRange,
@@ -2284,15 +2306,16 @@ function aliasTemplateArgument(type: SymbolDefinition, use: Use, role?: 'receive
   return index.templateAliases.get(type.nodeId) ?? target.nodeId;
 }
 
-// Inheritance identifies the primary. Only specializations visible at
-// the use site can replace its member declarations.
+// A direct base can still identify the primary. An alias base may already
+// have selected the specialization at its declaration.
 function visibleSpecializations(
   primary: SymbolDefinition,
   file: string,
   point: Position | undefined,
   index: AliasIndex,
 ) {
-  if (!index.specializations.size || !point || !primary.qualifiedName) return;
+  if (!index.specializations.size || !point || !primary.qualifiedName || primary.templateArguments)
+    return;
   const scope = classScope(primary.nodeId, index.scopes);
   if (!scope) return;
   const name = classSpecializationKey(scope, aliasLeafName(primary.qualifiedName), index);
@@ -2388,15 +2411,21 @@ export function cppQualifiedMemberOwner(
   if (!alias || alias.indirection) return;
   let { target } = alias;
   const angle = path.indexOf('<');
+  const applied = alias.applied || (angle >= 0 && !isAlias(alias.definition));
+  const specs = applied
+    ? visibleSpecializations(target, alias.file, site.atRange, index)
+    : undefined;
+  if (specs === null) return;
+  // For a template-id the path check below can select a different class
+  // from the primary. Its identity, arguments and access must all agree.
   if (
+    !specs &&
     owner.nodeId !== target.nodeId &&
     !scopes.methodDispatch.mroFor(owner.nodeId).includes(target.nodeId)
   )
     return;
   let specialization: BaseAccess | undefined;
-  if (alias.applied || (angle >= 0 && !isAlias(alias.definition))) {
-    const specs = visibleSpecializations(target, alias.file, site.atRange, index);
-    if (specs === null) return;
+  if (applied) {
     const matched = cppMatchesClassTemplate(
       owner,
       {

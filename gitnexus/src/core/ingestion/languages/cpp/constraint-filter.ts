@@ -484,13 +484,17 @@ function directArgument(
       index,
     ).templateArgument;
   }
-  // A forwarding reference can bind an lvalue as U&.
-  if (
-    param.indirection === 'rvalue-ref' &&
-    site.argumentTypeClasses?.[index]?.valueCategory !== 'rvalue'
-  )
-    return;
-  return unwrapConstraintArg({ kind: 'lvalue-ref', qualifiers }, site, index).templateArgument;
+  const type = unwrapConstraintArg(
+    { kind: 'lvalue-ref', qualifiers },
+    site,
+    index,
+  ).templateArgument;
+  if (param.indirection !== 'rvalue-ref') return type;
+  const category = site.argumentTypeClasses?.[index]?.valueCategory;
+  if (category === 'rvalue') return type;
+  // Only a deduced T&& binds an lvalue as T = U&. A fixed class parameter
+  // and const T&& are ordinary rvalue references.
+  if (type && param.forwardingReference && category === 'lvalue') return type + '&';
 }
 
 function nestedArgument(

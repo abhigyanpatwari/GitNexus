@@ -794,7 +794,8 @@ export function cppMatchesClassTemplate(
   const written = applied || !qualifier ? undefined : templateArgumentsOf(qualifier);
   if (
     qualifier !== undefined &&
-    ((!written && !applied && !declaring) || !target.typeParameters?.length)
+    ((!written && !applied && !declaring) ||
+      (!target.typeParameters?.length && !target.templateArguments))
   )
     return;
   // The ordinary access cache suffices for a single, fixed direct base.
@@ -832,21 +833,29 @@ export function cppMatchesClassTemplate(
     ? introducedArguments(receiver, declaring, target, written, { initial, scopes, argumentsOf })
     : (applied?.wanted ?? argumentsOf(target, written));
   if (!wanted || wanted.includes(undefined)) return;
-  const path = inspectBasePaths(receiver.nodeId, target.nodeId, access, undefined, {
+  const template = {
     initial,
     scopes,
     argumentsOf,
     wanted,
     enclosing: enclosingArguments?.map((args) => argumentsOf(undefined, args, declaring, initial)),
-  });
-  if (!path || !candidates || !shapes) return path;
+  };
+  if (!candidates || !shapes)
+    return inspectBasePaths(receiver.nodeId, target.nodeId, access, undefined, template);
   const selected = specializedBase(
     target,
     candidates,
     { wanted, argumentsOf, shapes },
     cppTemplateFacts,
   );
-  return selected && { ...path, selected };
+  if (!selected) return;
+  // A base introduced through an alias has an edge to the selected
+  // declaration. Direct template-ids can still have an edge to the primary.
+  const id = scopes.methodDispatch.mroFor(receiver.nodeId).includes(selected.nodeId)
+    ? selected.nodeId
+    : target.nodeId;
+  const path = inspectBasePaths(receiver.nodeId, id, access, undefined, template);
+  return path && { ...path, selected };
 }
 
 type CppMemberSelection = ReceiverMemberResolution & {

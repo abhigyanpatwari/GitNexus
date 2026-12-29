@@ -14,8 +14,18 @@ const baseRead = 'Method:main.cpp:Base.read#0';
 const factory = 'Function:main.cpp:make#0';
 
 function callTargets(result: PipelineResult) {
+  // An unambiguous target needs only its owner, name and arity. If that
+  // prefix names several overloads, check the entire ID, including cv and types.
+  const unique = new Map<string, string | null>();
+  for (const { id } of result.graph.iterNodes()) {
+    const key = id.split('~', 1)[0];
+    unique.set(key, unique.has(key) ? null : id);
+  }
   return getRelationships(result, 'CALLS')
-    .map(({ source, rel }) => [source, rel.targetId.split('~')[0]])
+    .map(({ source, rel }) => {
+      const key = rel.targetId.split('~', 1)[0];
+      return [source, unique.get(key) === rel.targetId ? key : rel.targetId];
+    })
     .sort();
 }
 
@@ -422,6 +432,54 @@ void builtin(Builtin& d) { d.read(); }`,
   });
 });
 
+describe('C++ base aliases with visible specializations', () => {
+  const result = useFixture('cpp-specialized-base-aliases', {
+    'base.h': `template<class T> struct Base { void read(); };
+using Special = Base<int>;
+using Ordinary = Base<double>;
+template<class T> using Via = Base<T>;`,
+    'main.cpp': `#include "base.h"
+template<> struct Base<int> { void read(); void only(); };
+template<class T> struct Base<T*> { void read(); };
+struct A : Special {};
+struct B : Ordinary {};
+struct C : Via<int> {};
+struct D : Via<double*> {};
+struct E : Special { using Special::only; };
+void specialized() { A a; a.read(); }
+void inherited() { A a; a.only(); }
+void ordinary() { B b; b.read(); }
+void forwarded() { C c; c.read(); }
+void partial() { D d; d.read(); }
+void qualified() { A a; a.Special::only(); }
+void introduced() { E e; e.only(); }
+void pointer() { D d; d.Base<double*>::read(); }`,
+  });
+  it('uses the selected specialization for both inheritance and calls', () => {
+    expect(
+      getRelationships(result(), 'EXTENDS')
+        .map(({ source, rel }) => [source, rel.targetId])
+        .sort(),
+    ).toEqual([
+      ['A', 'Struct:main.cpp:Base~int'],
+      ['B', 'Struct:base.h:Base'],
+      ['C', 'Struct:main.cpp:Base~int'],
+      ['D', 'Struct:main.cpp:Base~T*'],
+      ['E', 'Struct:main.cpp:Base~int'],
+    ]);
+    expect(callTargets(result())).toEqual([
+      ['forwarded', 'Method:main.cpp:Base<int>.read#0'],
+      ['inherited', 'Method:main.cpp:Base<int>.only#0'],
+      ['introduced', 'Method:main.cpp:Base<int>.only#0'],
+      ['ordinary', 'Method:base.h:Base.read#0'],
+      ['partial', 'Method:main.cpp:Base<T*>.read#0'],
+      ['pointer', 'Method:main.cpp:Base<T*>.read#0'],
+      ['qualified', 'Method:main.cpp:Base<int>.only#0'],
+      ['specialized', 'Method:main.cpp:Base<int>.read#0'],
+    ]);
+  });
+});
+
 describe('C++ unproven alias bases', () => {
   const result = useFixture('cpp-unproven-alias-bases', {
     'main.cpp': `template<class T> struct Base { void read() {} };
@@ -439,6 +497,7 @@ template<class T> using Wrapped = Base<T*>;
 using WrappedNumber = Wrapped<double>;
 struct E : WrappedNumber {};
 void specialized(A& a) { a.read(); }
+void wrong(A& a) { a.Base<double>::read(); }
 void invalid(B& b) { b.read(); }
 void cyclic(C& c) { c.read(); }
 void mismatched(E& e) { e.Base<double>::read(); }
@@ -446,10 +505,18 @@ void ordinary(D& d) { d.read(); }`,
   });
 
   it('uses the primary only for an application that matches it', () => {
-    expect(callTargets(result())).toEqual([['ordinary', baseRead]]);
+    expect(callTargets(result())).toEqual([
+      ['ordinary', baseRead],
+      ['specialized', 'Method:main.cpp:Base<int>.read#0'],
+    ]);
     expect(
-      getRelationships(result(), 'EXTENDS').map(({ source, target }) => [source, target]),
-    ).toEqual([['D', 'Base']]);
+      getRelationships(result(), 'EXTENDS')
+        .map(({ source, target }) => [source, target])
+        .sort(),
+    ).toEqual([
+      ['A', 'Base'],
+      ['D', 'Base'],
+    ]);
   });
 });
 
@@ -892,12 +959,32 @@ void real() { Real d; d.pick(1); }`,
 
   it('ignores the template disambiguator, character prefixes and floating exponents', () => {
     expect(callTargets(result())).toEqual([
-      ['eight', 'Method:main.cpp:B.utf#1'],
-      ['pointed', 'Method:main.cpp:B.other#1'],
-      ['qualified', 'Method:main.cpp:B.take#1'],
-      ['real', 'Method:main.cpp:Number.pick#1'],
-      ['wide', 'Method:main.cpp:B.character#1'],
+      ['eight', 'Method:main.cpp:B.utf#1~int~c:fpx8fa'],
+      ['pointed', 'Method:main.cpp:B.other#1~int~c:fpx8fa'],
+      ['qualified', 'Method:main.cpp:B.take#1~int~c:fpx8fa'],
+      ['real', 'Method:main.cpp:Number.pick#1~int~c:gklvy3'],
+      ['wide', 'Method:main.cpp:B.character#1~int~c:fpx8fa'],
     ]);
+  });
+});
+
+describe('C++ forwarding reference factory results', () => {
+  const result = useFixture('cpp-forwarding-factory', {
+    'main.cpp': `struct Widget { void run() const; };
+namespace api { template<class T> T make(T&&); }
+void chain() { Widget w; api::make(w).run(); }
+void stored() { Widget w; auto x = api::make(w); x.run(); }
+void pointer(Widget* p) { api::make(p)->run(); }
+void temporary() { api::make(Widget{}).run(); }
+void constant() { const Widget w{}; api::make(w).run(); }`,
+  });
+  it('preserves pointer access and distinguishes lvalues from temporaries', () => {
+    expect(callTargets(result())).toEqual(
+      ['chain', 'constant', 'pointer', 'stored', 'temporary'].flatMap((name) => [
+        [name, 'Function:main.cpp:make#1'],
+        [name, 'Method:main.cpp:Widget.run#0'],
+      ]),
+    );
   });
 });
 
@@ -1279,15 +1366,27 @@ struct Cat { void run(); };
 template<class T> Cat* make_optional();
 }
 void aliased() { auto x = st::make_optional<Dog>(); x->run(); }
+void adjacent() { auto x = st/* A */::/* B */make_shared/* C */<Dog>(); x->run(); }
+void block() { auto x = std::make_shared /* factory */ <Dog>(); x->run(); }
+void line() { auto x = st::make_unique // factory
+  <Dog>(); x->run(); }
+void angle() { auto x = ::std::make_optional/* <Cat> */<Dog>(); x->run(); }
 void shared() { auto x = st::make_shared<Dog>(); x->run(); }
 void local() { auto x = app::make_optional<Dog>(); x->run(); }
+void commented() { auto x = app::make_optional /* <Cat> */ <Dog>(); x->run(); }
 void optional() { auto x = std::make_optional<Dog>(); x->run(); }
 void qualified() { auto x = ::std::make_optional<pets::Dog>(); x->run(); }`,
   });
 
   it('uses the optional element and respects a user factory with the same name', () => {
     expect(callTargets(result())).toEqual([
+      ['adjacent', 'Method:main.cpp:Dog.run#0'],
       ['aliased', 'Method:main.cpp:Dog.run#0'],
+      ['angle', 'Method:main.cpp:Dog.run#0'],
+      ['block', 'Method:main.cpp:Dog.run#0'],
+      ['commented', 'Function:main.cpp:make_optional#0'],
+      ['commented', 'Method:main.cpp:app.Cat.run#0'],
+      ['line', 'Method:main.cpp:Dog.run#0'],
       ['local', 'Function:main.cpp:make_optional#0'],
       ['local', 'Method:main.cpp:app.Cat.run#0'],
       ['optional', 'Method:main.cpp:Dog.run#0'],

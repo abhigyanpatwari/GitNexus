@@ -3,6 +3,7 @@ import { parse } from '@babel/parser';
 import { afterEach, describe, expect, expectTypeOf, it } from 'vitest';
 import type { ParameterTypeClass, SymbolDefinition } from 'gitnexus-shared';
 import { classifyCppParameterType } from '../../../../src/core/ingestion/languages/cpp/arity-metadata.js';
+import { cppDeducedTemplateArgument } from '../../../../src/core/ingestion/languages/cpp/constraint-filter.js';
 import { cppInlineNamespaceNames } from '../../../../src/core/ingestion/languages/cpp/adl.js';
 import {
   clearCppInlineNamespaces,
@@ -939,6 +940,7 @@ describe('C++ reference binding by value category (g++ -std=c++20)', () => {
 
   it.each([
     ['template<class T> int f(T&&);', true],
+    ['template<class T> T f(T&&);', true],
     ['template<class T> int f(T&&, T&&);', false],
     ['template<class T, class U> int f(T&&);', false],
     ['template<class T> requires false int f(T&&);', false],
@@ -950,6 +952,26 @@ describe('C++ reference binding by value category (g++ -std=c++20)', () => {
       ?.parameterTypeClasses?.[0];
     expect(parameter?.forwardingReference).toBe(true);
     expect(Boolean(parameter?.singleArgumentDeduction)).toBe(supported);
+  });
+
+  it('keeps the reference and cv of a forwarded lvalue but not of a temporary', () => {
+    const file = extractParsedFile(cppProvider, 'template<class T> T make(T&&);', 'deduction.cpp');
+    const make = file?.localDefs.find((d) => d.qualifiedName === 'make');
+    if (!make) throw new Error('Missing make declaration');
+    const deduce = (
+      shape: ParameterTypeClass,
+      valueCategory?: ParameterTypeClass['valueCategory'],
+    ) =>
+      cppDeducedTemplateArgument('T', make, {
+        argumentTypes: [shape.base],
+        argumentTypeClasses: [{ ...shape, valueCategory }],
+      });
+    expect(deduce(value('Widget'), 'lvalue')).toBe('Widget&');
+    expect(deduce(constValue('Widget'), 'lvalue')).toBe('const Widget&');
+    expect(deduce(pointer('Widget'), 'lvalue')).toBe('Widget*&');
+    expect(deduce(lvalueRef('Widget'), 'lvalue')).toBe('Widget&');
+    expect(deduce(value('Widget'), 'rvalue')).toBe('Widget');
+    expect(deduce(value('Widget'))).toBeNull();
   });
 
   it('does not guess when the category is unknown', () => {

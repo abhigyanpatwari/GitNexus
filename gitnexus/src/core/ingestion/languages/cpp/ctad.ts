@@ -1602,8 +1602,15 @@ export function cppFactoryTypeArgument(
     const argument = factoryArgumentSpelling(supplied, defaultType, names, bindings);
     if (!argument) continue;
     const { raw, spelling } = argument;
-    const ref = supplied
-      ? { ...caller, rawName: normalizeCppTypeName(supplied, { preserveGlobal: true }) }
+    // T can be Widget*& after forwarding. Lookup needs Widget, while
+    // member access needs the expression type Widget* to check the arrow.
+    const declaredSpelling = supplied && stripReferenceSuffix(supplied);
+    const ref = declaredSpelling
+      ? {
+          ...caller,
+          declaredSpelling,
+          rawName: normalizeCppTypeName(declaredSpelling, { preserveGlobal: true }),
+        }
       : factoryDefaultRef(raw, spelling, declared, origins);
     if (name === declared.rawName) return ref;
     const term = parseCppTypeTerm(spelling);
