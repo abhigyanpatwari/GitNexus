@@ -646,6 +646,68 @@ describe('bounded durable embedding runner', () => {
     }
   });
 
+  it('re-embeds moved nodes when whitespace shifts text across raw chunk boundaries', async () => {
+    const { contentHashForNode } = await import('../../src/core/embeddings/embedding-pipeline.js');
+    const config = resolveEmbeddingConfig({ chunkSize: 80, chunkStrategy: 'fixed', overlap: 0 });
+    const node = (line: number, space: string): EmbeddableNode => ({
+      id: `Function:source.ts:cb@${line}:4`,
+      name: 'cb',
+      label: 'Function',
+      filePath: 'source.ts',
+      content: `function cb() {${space}\n  return "${'abcdef1234'.repeat(10)}";\n}`,
+      startLine: line,
+      endLine: line + 2,
+      isExported: false,
+    });
+    const original = node(10, ' ');
+    const moved = node(40, '');
+    expect(contentHashForNode(original, config)).toBe(contentHashForNode(moved, config));
+    const provider = vi.fn(async (texts: string[]) =>
+      texts.map(() => new Float32Array([0.1, 0.2, 0.3, 0.4])),
+    );
+    const run = async (input: EmbeddableNode, reuse?: VectorStore) => {
+      const { directory, identity } = store.options;
+      const source = {
+        async *scan(label: string) {
+          if (label === input.label)
+            yield { id: input.id, contentBytes: input.content.length, metadataBytes: 1024 };
+        },
+        fetch: async () => [input],
+      };
+      const manifest = await createEmbeddingWorkManifest(directory, 'source', source);
+      const journal = await EmbeddingJobJournal.create(directory, identity, manifest);
+      return runEmbeddingJob({
+        directory,
+        manifest,
+        source,
+        journal,
+        store,
+        reuse,
+        provider,
+        config,
+        queueBytes: 32 * 1024 * 1024,
+      });
+    };
+    const options = await setup();
+    expect((await run(original)).state.chunks).toBe(2);
+    const before = provider.mock.calls.flatMap(([texts]) => texts);
+    provider.mockClear();
+    const previous = store;
+    const directory = path.join(options.directory, 'next-generation');
+    await fs.mkdir(directory);
+    store = await VectorStore.open({ ...options, directory, identity: 'b'.repeat(64) });
+    try {
+      const result = await run(moved, previous);
+      expect(result.state).toMatchObject({ reusedNodes: 0, completedNodes: 1, chunks: 2 });
+      const after = provider.mock.calls.flatMap(([texts]) => texts);
+      expect(after).toHaveLength(2);
+      expect(after[0]).not.toEqual(before[0]);
+      expect(after[1]).not.toEqual(before[1]);
+    } finally {
+      await previous.close();
+    }
+  });
+
   it('reuses moved positional-id vectors by content hash and chunk layout', async () => {
     const body = 'const x = 1;\n'.repeat(12);
     const oldId = 'Function:source.ts:cb@10:4';

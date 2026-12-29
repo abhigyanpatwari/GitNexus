@@ -512,10 +512,13 @@ export async function runEmbeddingJob(
       }));
       for (const { input, node, baseHash } of pending)
         if (!reusableNodes.has(node.id)) input.contentHash = baseHash;
+      // The whole-node hash covers normalized text. Splitting raw source first
+      // can shift text between chunks without changing the hash or line ranges.
       const miss = pending.filter(
         (p) =>
           !reusableNodes.has(p.node.id) &&
-          !sourceAware(p.node) &&
+          p.node.label !== 'File' &&
+          !needsEmbeddingSource(p.node, config) &&
           !STRUCTURAL_LABELS.has(p.node.label) &&
           positionalNodeStem(p.node.id) !== null,
       );
