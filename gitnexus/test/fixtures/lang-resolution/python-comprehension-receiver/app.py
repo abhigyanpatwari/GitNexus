@@ -64,3 +64,7 @@ def tuple_enumerate_target(repos: list[Repo]):
 
 def tuple_items_target(by_name: dict[str, Repo]):
     return [r.save() for (name, r) in by_name.items()]
+
+
+def enumerate_start_target(repos: list[Repo], start: int):
+    return [r.save() for i, r in enumerate(repos, start)]

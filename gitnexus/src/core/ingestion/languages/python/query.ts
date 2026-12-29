@@ -199,6 +199,7 @@ export const PYTHON_SCOPE_QUERY = `
   right: (call
     function: (identifier) @_enum
     arguments: (argument_list
+      .
       (identifier) @type-binding.type))
   (#eq? @_enum "enumerate")) @type-binding.alias
 
