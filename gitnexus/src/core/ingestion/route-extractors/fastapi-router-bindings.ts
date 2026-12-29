@@ -207,6 +207,18 @@ function findMatchingParen(content: string, openIndex: number): number {
   return -1;
 }
 
+// A comment, or a string literal (so that a `#` inside one is not a comment).
+// The closing quote is optional: every opening quote matches, so scanning stays linear.
+const COMMENT_OR_STRING_RE =
+  /#[^\n]*|"""(?:[^"\\]|\\[\s\S]|"(?!""))*(?:""")?|'''(?:[^'\\]|\\[\s\S]|'(?!''))*(?:''')?|"(?:[^"\\\n]|\\[\s\S])*"?|'(?:[^'\\\n]|\\[\s\S])*'?/g;
+
+/** Blank out comments and triple-quoted strings, which may quote old or example code. */
+function blankInactiveText(content: string): string {
+  return content.replace(COMMENT_OR_STRING_RE, (text) =>
+    /^(?:#|"""|''')/.test(text) ? text.replace(/[^\n]/g, ' ') : text,
+  );
+}
+
 /**
  * Scan a single Python file's source text for FastAPI router
  * `include_router` sites and `from <module> import router` imports,
@@ -222,13 +234,14 @@ function findMatchingParen(content: string, openIndex: number): number {
  */
 export function extractFastAPIRouterBindings(
   filePath: string,
-  content: string,
+  source: string,
   outIncludes: ExtractedRouterInclude[],
   outImports: ExtractedRouterImport[],
   outModuleAliases?: ExtractedRouterModuleAlias[],
   outConstructorPrefixes?: ExtractedRouterConstructorPrefix[],
 ): void {
-  if (!content.includes('include_router') && !content.includes('router')) return;
+  if (!source.includes('router')) return;
+  const content = blankInactiveText(source);
 
   // `from <module> import router [as <alias>]`. We capture every name
   // in the import list. `router` (with or without an `as` alias) maps

@@ -151,6 +151,14 @@ describe('FastAPI include_router(prefix=…) — ingestion pipeline', () => {
     expect(names).toContain('/single-health');
   });
 
+  it('keeps both paths of a router mounted with and without a prefix', () => {
+    expect(
+      routeNames()
+        .filter((name) => name.endsWith('/reports/daily'))
+        .sort(),
+    ).toEqual(['/reports/daily', '/v2/reports/daily']);
+  });
+
   it('does NOT bleed `/users` prefix onto the same-name `admin/users.py`', () => {
     // FINDING 3: `api/users.py` and `admin/users.py` collide on the
     // short module key `users`. main.py only mounts the `api/users`

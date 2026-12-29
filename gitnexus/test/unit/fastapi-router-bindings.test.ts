@@ -295,6 +295,74 @@ describe('nested FastAPI router prefix resolution — edge cases', () => {
     expect(resolved.prefixesByFile.get('main.py')).toEqual(new Set(['/v1', '/v2']));
   });
 
+  it.each([
+    ['defined in the same file', 'router = APIRouter()', 'main.py'],
+    ['imported from another file', 'from api.users import router', 'api/users.py'],
+  ])('keeps the bare mount next to a prefixed one for a router %s', (_name, binding, file) => {
+    const resolved = resolveSources({
+      'main.py': [
+        binding,
+        'app.include_router(router)',
+        "app.include_router(router, prefix='/v1')",
+      ].join('\n'),
+      'api/users.py': 'router = APIRouter()',
+    });
+    expect(resolved.prefixesByFile).toEqual(new Map([[file, new Set(['/v1', ''])]]));
+  });
+
+  it('passes both mounts of a router on to its child routers', () => {
+    const resolved = resolveSources({
+      'main.py': [
+        'from api.users import router as users_router',
+        'from api.items import router as items_router',
+        'router = APIRouter()',
+        'router.include_router(users_router)',
+        "router.include_router(items_router, prefix='/items')",
+        'app.include_router(router)',
+        "app.include_router(router, prefix='/v1')",
+      ].join('\n'),
+      'api/users.py': 'router = APIRouter()',
+      'api/items.py': 'router = APIRouter()',
+    });
+    expect(resolved.prefixesByFile.get('api/users.py')).toEqual(new Set(['/v1', '']));
+    expect(resolved.prefixesByFile.get('api/items.py')).toEqual(new Set(['/v1/items', '/items']));
+  });
+
+  it('lets a prefixed mount win over a bare one in another file', () => {
+    const resolved = resolveSources({
+      'main.py': "from api.users import router\napp.include_router(router, prefix='/v1')",
+      'tests/app.py': 'from api.users import router\napp.include_router(router)',
+      'api/users.py': 'router = APIRouter()',
+    });
+    expect(resolved.prefixesByFile).toEqual(new Map([['api/users.py', new Set(['/v1'])]]));
+  });
+
+  it.each([
+    ['a comment', "# app.include_router(router, prefix='/old')"],
+    ['a trailing comment', "x = 1  # app.include_router(router, prefix='/old')"],
+    ['a commented argument', "app.include_router(\n  router,\n  # prefix='/old',\n)"],
+    ['a docstring', '"""Usage:\n\napp.include_router(router, prefix=\'/old\')\n"""'],
+    ['a commented constructor', "# router = APIRouter(prefix='/old')"],
+  ])('does not read a mount from %s', (_name, text) => {
+    const parsed = runFull('main.py', `router = APIRouter()\napp.include_router(router)\n${text}`);
+    expect(parsed.includes.map((inc) => inc.prefix).filter(Boolean)).toEqual([]);
+    expect(parsed.constructorPrefixes).toEqual([]);
+  });
+
+  it('scans an unclosed string full of escaped quotes in linear time', () => {
+    const start = performance.now();
+    runFull('main.py', `router = '''${"\\'".repeat(200_000)}`);
+    expect(performance.now() - start).toBeLessThan(5_000);
+  });
+
+  it('keeps strings with a # and the line numbers of real mounts', () => {
+    const { includes } = runFull(
+      'main.py',
+      "# note\ncolor = '#fff'; app.include_router(router, tags=['#1'], prefix='/v1')  # mounted",
+    );
+    expect(includes).toMatchObject([{ prefix: '/v1', lineNumber: 2 }]);
+  });
+
   it('carries a same-file mount and its APIRouter(prefix=...) to the child routers', () => {
     const resolved = resolveSources({
       'main.py': [
