@@ -1,7 +1,6 @@
 import path from 'node:path';
 import { compareCodeUnits } from '../../src/lib/utils.js';
-import { UPPER_LAYERS } from './import-boundary-baseline.js';
-import { layerOf, resolveRelative, type linkImports } from './source-import-graph.js';
+import { layerOf, resolveRelative, UPPER_LAYERS, type linkImports } from './source-import-graph.js';
 
 type Imports = ReturnType<typeof linkImports>;
 export type Edit = { start: number; end: number; text: string };

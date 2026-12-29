@@ -12,7 +12,7 @@
  * flags) and `analyze-config.ts` (which maps `.gitnexusrc` keys onto them)
  * need it, and `analyze.ts` already imports the config loader — a type import
  * back the other way put the two files, plus `core/run-analyze.ts`, in an
- * import cycle. `analyze.ts` re-exports the type for existing importers.
+ * import cycle. Import this type directly from this module.
  */
 import type { RouteFrameworkAlias } from '../core/ingestion/language-provider.js';
 import type { InstructionFile } from '../instructions/instruction-files.js';

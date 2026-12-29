@@ -12,7 +12,7 @@
  * ESLint reuses the same import sites, resolution and layer traversal. It can
  * relink saved imports against an unsaved file without parsing the tree again.
  */
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { isBuiltin } from 'node:module';
 import path from 'node:path';
 import { generate } from '@babel/generator';
@@ -31,6 +31,9 @@ import {
   staticStringValue,
   type AstNode,
 } from '../parse-typescript-source.js';
+
+export const LOWER_LAYER = 'core';
+export const UPPER_LAYERS: readonly string[] = ['cli', 'mcp', 'server'];
 
 export type ImportKind = 'static' | 'deferred' | 'type-only';
 
@@ -840,6 +843,19 @@ function explicitTargets(written: string) {
   return suffixes.map((suffix) => base + suffix);
 }
 
+/** The package ships CommonJS assets beside src/ and dist/. A .cjs path
+ * inside src/ must still resolve to a scanned TypeScript module. */
+function resolvePackageAsset(root: string, written: string): string | undefined {
+  const file = path.resolve(root, written);
+  // The normalized path must leave the source tree by exactly one level.
+  if (!/^\.\.[/\\](?!\.\.[/\\])/.test(path.relative(root, file))) return;
+  try {
+    return statSync(file).isFile() ? written : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function resolveWritten(
   root: string,
   written: string,
@@ -851,6 +867,10 @@ function resolveWritten(
       (file) =>
         sourceFiles.has(file) || (file.endsWith('.json') && existsSync(path.join(root, file))),
     );
+  if (commonJs && path.posix.extname(written) === '.cjs') {
+    const asset = resolvePackageAsset(root, written);
+    if (asset) return asset;
+  }
   const targets = explicitTargets(written);
   if (targets) return firstMatch(targets);
   if (!commonJs) return undefined;
@@ -1112,7 +1132,7 @@ export function importsOfFile(
   return linkImports(root, file, parseImportSites(file, text, describeComputed), sourceFiles);
 }
 
-/** One baseline line for an import the scan cannot follow: `importer: specifier`. */
+/** Identify an import the scan cannot follow. */
 export const describeUnresolved = (file: string, specifier: string): string =>
   `${file}: ${specifier}`;
 
@@ -1131,10 +1151,10 @@ export function scanSourceImports(root: string): SourceImportScan {
   return { files, edges, unresolved };
 }
 
-/** One baseline line for an edge: `importer -> imported (kind)`. */
+/** Render an edge as `importer -> imported (kind)`. */
 export const describeEdge = (e: SourceImport): string => `${e.source} -> ${e.target} (${e.kind})`;
 
-/** Name a shared directory once so long cycles stay readable in baseline diffs. */
+/** Name a shared directory once so long cycles stay readable. */
 export function describeCycle(files: readonly string[]): string {
   const dir = path.posix.dirname(files[0]);
   if (dir !== '.' && files.every((file) => path.posix.dirname(file) === dir)) {

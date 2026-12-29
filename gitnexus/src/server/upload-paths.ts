@@ -13,8 +13,8 @@
 
 import path from 'path';
 import { sanitizeRepoName } from '../storage/git.js';
-import { REPO_NAME_PATTERN } from '../core/git-clone.js';
-import { getGlobalDir } from '../storage/repo-manager.js';
+import { REMOTE_REPO_NAME_PATTERN } from '../core/auto-sync/config.js';
+import { getGlobalDir } from '../storage/global-dir.js';
 
 /**
  * Root directory for all uploaded repositories. Targets must resolve inside this.
@@ -43,7 +43,7 @@ export function getUploadDir(repoName: string): string {
     repoName === '..' ||
     repoName === 'unknown' ||
     repoName.startsWith('.') ||
-    !REPO_NAME_PATTERN.test(repoName)
+    !REMOTE_REPO_NAME_PATTERN.test(repoName)
   ) {
     throw new Error('Invalid repository name');
   }

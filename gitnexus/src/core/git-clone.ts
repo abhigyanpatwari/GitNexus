@@ -11,7 +11,7 @@ import fs from 'fs/promises';
 import os from 'node:os';
 import { promisify } from 'node:util';
 import { logger } from './logger.js';
-import { getGlobalDir } from '../storage/repo-manager.js';
+import { getGlobalDir } from '../storage/global-dir.js';
 import { branchSlug } from '../storage/branch-index.js';
 import { sanitizeRepoName, stripUrlCredentials } from '../storage/git.js';
 import { validateGitUrl } from './net/url-guard.js';
@@ -25,8 +25,6 @@ import {
   getAutoSyncRepoIdentity,
   validateAutoSyncRemoteUrl,
 } from './auto-sync/config.js';
-
-export { REPO_NAME_PATTERN, validateGitUrl };
 
 /**
  * Root directory for all cloned repositories. Targets must resolve inside this.

@@ -310,9 +310,6 @@ export function pluginFileTarget(id: EditorId, home?: string): PluginFileTarget 
   return t;
 }
 
-// Setup and uninstall must surface permission and I/O failures when reading editor configs.
-export { isEnoent } from '../lib/utils.js';
-
 /**
  * Detect indentation style from file content so JSONC edits preserve the file's
  * existing formatting. Shared by setup (writes) and uninstall (removes).

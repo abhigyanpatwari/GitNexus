@@ -13,7 +13,6 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 import { planCycleFixes, type Cut, type Edit } from './cycle-fixes.js';
-import * as baseline from './import-boundary-baseline.js';
 import * as scanner from './source-import-graph.js';
 import type { ImportKind, ImportSite, SourceImport } from './source-import-graph.js';
 
@@ -142,7 +141,7 @@ export function analyse(
   files: ReadonlyMap<string, FileImports>,
 ) {
   const edges = [...files.values()].flatMap((entry) => entry.edges);
-  const layers = scanner.analyzeLayers(edges, baseline.LOWER_LAYER, baseline.UPPER_LAYERS);
+  const layers = scanner.analyzeLayers(edges, scanner.LOWER_LAYER, scanner.UPPER_LAYERS);
   const { cycles, error: cycleError } = scanner.searchInitializationCycles(edges);
   const plan = planCycleFixes(cycles, files, root, sources);
   // A batch can lint a barrel first. Only these importers need a parser check.
@@ -177,14 +176,10 @@ interface ImportGraph {
 /** A missing target or an unparseable file can hide both layer violations and cycles. */
 function uncheckedImports(graph: DiskGraph, file: string, own: FileImports): Finding[] {
   const reports: Finding[] = [];
-  const accepted = [...baseline.BASELINE_UNRESOLVED];
   for (const site of own.sites) {
     const { specifier, target } = site;
     if (!target) {
-      // One baseline entry excuses one occurrence, in source order.
-      const index = accepted.indexOf(scanner.describeUnresolved(file, specifier));
-      if (index !== -1) accepted.splice(index, 1);
-      else reports.push({ site, messageId: 'unresolved', data: { specifier } });
+      reports.push({ site, messageId: 'unresolved', data: { specifier } });
     } else if (target !== file && graph.byFile.get(target)?.unparsed) {
       reports.push({ site, messageId: 'unparsed', data: { file: target } });
     }

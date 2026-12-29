@@ -206,8 +206,6 @@ import {
   reconcileMetaDir,
   ensureStoragePathWritable,
   isMissingFilesystemError,
-  INDEX_METADATA_FILE,
-  CONTENT_RETENTION_SCHEMA_VERSION,
   type AnalyzerRunnerIdentity,
   type ContentRetention,
   type RepoMeta,
@@ -223,7 +221,11 @@ import {
   storeRootOfCheckoutSlot,
   type SharedStoreLayout,
 } from '../storage/shared-store.js';
-import { LBUG_DIRECTORY } from '../storage/storage-constants.js';
+import {
+  CONTENT_RETENTION_SCHEMA_VERSION,
+  INDEX_METADATA_FILE,
+  LBUG_DIRECTORY,
+} from '../storage/storage-constants.js';
 import {
   ensurePrivateSharedGraph,
   leaveSharedStore,

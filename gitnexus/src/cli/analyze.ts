@@ -1055,15 +1055,6 @@ const restoreAnalyzeEnv = (snap: AnalyzeEnvSnapshot): void => {
 };
 
 /**
- * CLI `analyze` flag shape. Defined in `./analyze-options.js` so
- * `analyze-config.ts` can reference it without importing this module back —
- * that type import closed a cycle over `analyze` → `analyze-config` and
- * `analyze` → `run-analyze` → `analyze-config`. Re-exported here because this
- * is where callers have always imported it from.
- */
-export type { AnalyzeOptions };
-
-/**
  * Whether the post-index skill step should run.
  *
  * The gated block does two things in sequence: (1) generates the community

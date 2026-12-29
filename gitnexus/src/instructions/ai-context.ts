@@ -23,8 +23,6 @@ import {
 } from './tool-usage-policy.js';
 import { logger } from '../core/logger.js';
 
-export { markdownSafeBranch } from './tool-usage-policy.js';
-
 // ESM equivalent of __dirname
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -98,10 +96,16 @@ function findSectionMarkerIndex(content: string, marker: string, startFrom = 0):
   return -1;
 }
 
+function instructionBlockRange(content: string) {
+  const start = findSectionMarkerIndex(content, GITNEXUS_START_MARKER);
+  if (start < 0) return;
+  const end = findSectionMarkerIndex(content, GITNEXUS_END_MARKER, start);
+  if (end > start) return { start, end: end + GITNEXUS_END_MARKER.length };
+}
+
 export async function hasInstructionBlock(filePath: string): Promise<boolean> {
   const content = await fs.readFile(filePath, 'utf8').catch(() => '');
-  const start = findSectionMarkerIndex(content, GITNEXUS_START_MARKER);
-  return start >= 0 && findSectionMarkerIndex(content, GITNEXUS_END_MARKER, start) >= 0;
+  return instructionBlockRange(content) !== undefined;
 }
 
 /**
@@ -1275,6 +1279,33 @@ export async function generateAIContextFiles(
   return { files: createdFiles };
 }
 
+/** Refresh only existing, complete blocks and preserve the surrounding user text. */
+async function refreshInstructionBlocks(
+  repoPath: string,
+  instructionFile: InstructionFile | undefined,
+  update: (block: string) => string,
+): Promise<{ files: string[] }> {
+  const files: string[] = [];
+  for (const name of selectedInstructionFiles(instructionFile)) {
+    const filePath = path.join(repoPath, name);
+    if (!(await fileExists(filePath))) continue;
+    const content = await fs.readFile(filePath, 'utf-8').catch(() => '');
+    const range = instructionBlockRange(content);
+    if (!range) continue;
+    const block = content.slice(range.start, range.end);
+    const replacement = update(block);
+    if (replacement === block) continue;
+    const next = content.slice(0, range.start) + replacement + content.slice(range.end);
+    try {
+      await fs.writeFile(filePath, next, 'utf-8');
+      files.push(name);
+    } catch {
+      // A failed refresh must not interrupt analysis or skip the next instruction file.
+    }
+  }
+  return { files };
+}
+
 /**
  * Refresh the regression-review target inside the GitNexus block of an
  * already-generated AGENTS.md / CLAUDE.md, in place (#1996 P2, #3509).
@@ -1296,22 +1327,7 @@ export async function refreshBaseRefLine(
   options?: Pick<AIContextOptions, 'skipAgentsMd' | 'instructionFile'>,
 ): Promise<{ files: string[] }> {
   if (options?.skipAgentsMd) return { files: [] };
-  const updated: string[] = [];
-  for (const name of selectedInstructionFiles(options?.instructionFile)) {
-    const filePath = path.join(repoPath, name);
-    if (!(await fileExists(filePath))) continue;
-    let content: string;
-    try {
-      content = await fs.readFile(filePath, 'utf-8');
-    } catch {
-      continue;
-    }
-    const startIdx = findSectionMarkerIndex(content, GITNEXUS_START_MARKER);
-    if (startIdx === -1) continue;
-    const endIdx = findSectionMarkerIndex(content, GITNEXUS_END_MARKER, startIdx);
-    if (endIdx === -1 || endIdx <= startIdx) continue;
-    const blockEnd = endIdx + GITNEXUS_END_MARKER.length;
-    const block = content.substring(startIdx, blockEnd);
+  return refreshInstructionBlocks(repoPath, options?.instructionFile, (block) => {
     // Use the managed header as evidence of the former generated alias.
     // Explicit cross-repo references and blocks without a header stay scoped as written.
     const header = instructionHeader(block);
@@ -1349,16 +1365,8 @@ export async function refreshBaseRefLine(
     }
     if (header?.remember && previousName !== undefined)
       newBlock = rememberHeaderName(newBlock, previousName);
-    if (newBlock === block) continue;
-    const newContent = content.substring(0, startIdx) + newBlock + content.substring(blockEnd);
-    try {
-      await fs.writeFile(filePath, newContent, 'utf-8');
-      updated.push(name);
-    } catch {
-      // best-effort — never fail analyze over a context refresh
-    }
-  }
-  return { files: updated };
+    return newBlock;
+  });
 }
 
 /**
@@ -1400,22 +1408,7 @@ export async function refreshStatsLine(
       : undefined;
   if (!noStats && counts === undefined) return { files: [] };
   const skillCountPattern = /^(\| Work in the .+? area) \(\d+ symbols\)(?=[ \t]*\|)/gm;
-  const updated: string[] = [];
-  for (const name of selectedInstructionFiles(options?.instructionFile)) {
-    const filePath = path.join(repoPath, name);
-    if (!(await fileExists(filePath))) continue;
-    let content: string;
-    try {
-      content = await fs.readFile(filePath, 'utf-8');
-    } catch {
-      continue;
-    }
-    const startIdx = findSectionMarkerIndex(content, GITNEXUS_START_MARKER);
-    if (startIdx === -1) continue;
-    const endIdx = findSectionMarkerIndex(content, GITNEXUS_END_MARKER, startIdx);
-    if (endIdx === -1 || endIdx <= startIdx) continue;
-    const blockEnd = endIdx + GITNEXUS_END_MARKER.length;
-    const block = content.substring(startIdx, blockEnd);
+  return refreshInstructionBlocks(repoPath, options?.instructionFile, (block) => {
     const header = instructionHeader(block);
     let newBlock = block;
     if (header) {
@@ -1437,14 +1430,6 @@ export async function refreshStatsLine(
     }
     if (noStats)
       newBlock = mapInstructionProse(newBlock, (line) => line.replace(skillCountPattern, '$1'));
-    if (newBlock === block) continue;
-    const newContent = content.substring(0, startIdx) + newBlock + content.substring(blockEnd);
-    try {
-      await fs.writeFile(filePath, newContent, 'utf-8');
-      updated.push(name);
-    } catch {
-      // best-effort — never fail analyze over a context refresh
-    }
-  }
-  return { files: updated };
+    return newBlock;
+  });
 }

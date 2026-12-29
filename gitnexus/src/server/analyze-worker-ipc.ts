@@ -34,8 +34,6 @@
 import type { AnalyzeResult } from '../core/run-analyze.js';
 import type { AnalyzeResultIpc } from '../core/analyze-worker-protocol.js';
 
-export type { AnalyzeResultIpc } from '../core/analyze-worker-protocol.js';
-
 /**
  * Project an `AnalyzeResult` down to the JSON-safe fields the parent consumes,
  * dropping `pipelineResult` (the live `KnowledgeGraph`) and any other field not

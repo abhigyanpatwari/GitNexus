@@ -19,7 +19,6 @@ import {
   extractRepoName,
   extractWebRepoName,
   getCloneDir,
-  validateGitUrl,
   cloneOrPull,
   buildCloneArgs,
   buildBranchCloneArgs,
@@ -32,6 +31,7 @@ import {
   withWindowsLongPaths,
   getRemoteOriginUrl as serverGetRemoteOriginUrl,
 } from '../../src/core/git-clone.js';
+import { validateGitUrl } from '../../src/core/net/url-guard.js';
 import path from 'node:path';
 import os from 'node:os';
 import fs from 'node:fs/promises';
@@ -39,7 +39,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { pathToFileURL } from 'node:url';
 import { getRemoteOriginUrl } from '../../src/storage/git.js';
-import { getGlobalDir } from '../../src/storage/repo-manager.js';
+import { getGlobalDir } from '../../src/storage/global-dir.js';
 
 // CLONE_ROOT now derives from getGlobalDir() (GITNEXUS_HOME || ~/.gitnexus), so
 // assertions must mirror that derivation rather than hardcoding ~/.gitnexus —

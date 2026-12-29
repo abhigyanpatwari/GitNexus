@@ -17,10 +17,7 @@
  * the shared read primitives moved DOWN here, where both layers can import them
  * and neither imports the other back.
  *
- * `repo-manager.ts` re-exports the public names (`RepoMeta`,
- * `AnalyzerRunnerIdentity`, `getStoragePath`, `loadMeta`, `INDEX_METADATA_FILE`,
- * `isMissingFilesystemError`) so every existing import site keeps working
- * unchanged.
+ * Import filenames and schema versions directly from `storage-constants.ts`.
  *
  * Imports `node:fs`/`node:path` and a few type-only summary shapes. Keep it that way: a
  * value import here would land in every consumer of `storage/`.
@@ -38,13 +35,6 @@ import { resolveStoragePath } from './storage-resolver.js';
 import type { ScopeExtractionFailureSummary } from '../core/ingestion/scope-resolution/scope-extraction-failures.js';
 import type { StoredRebuildReason } from '../core/rebuild-reasons.js';
 import { INDEX_METADATA_FILE, LEGACY_METADATA_FILE } from './storage-constants.js';
-
-export {
-  CONTENT_RETENTION_SCHEMA_VERSION,
-  GITNEXUS_DIR,
-  INDEX_METADATA_FILE,
-  LEGACY_METADATA_FILE,
-} from './storage-constants.js';
 
 /** How much source text an index is allowed to persist. */
 export type ContentRetention = 'full' | 'symbol' | 'none';

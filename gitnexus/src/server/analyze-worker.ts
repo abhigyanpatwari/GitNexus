@@ -18,15 +18,6 @@ import { reapEmbeddingSidecar } from '../core/embeddings/embedding-sidecar-clien
 type BoundedCheckpointBeforeExit =
   typeof import('../core/lbug/shutdown-helpers.js').boundedCheckpointBeforeExit;
 
-// The message shapes live in `analyze-worker-protocol.ts` — a declarations-only
-// leaf neither this entry module nor `analyze-worker-core.ts` sits downstream
-// of, which is what breaks the entry ⇄ core import cycle. The two shapes that
-// are imported from HERE are re-exported (as types, so the re-export is erased
-// at runtime): `WorkerMessage` by `analyze-launch.ts`, `CompleteMessage` by
-// `analyze-launch-collapse.test.ts`. Everything else imports the protocol module
-// directly, so nothing else belongs in this list.
-export type { CompleteMessage, WorkerMessage } from '../core/analyze-worker-protocol.js';
-
 function exitReapingSidecar(code: number): never {
   reapEmbeddingSidecar();
   process.exit(code);

@@ -16,7 +16,7 @@ import { existsSync, statSync } from 'node:fs';
 import { fork } from 'child_process';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { createRequire } from 'node:module';
-import { INDEX_METADATA_FILE } from '../storage/repo-manager.js';
+import { INDEX_METADATA_FILE } from '../storage/storage-constants.js';
 import {
   ANALYZE_FORCE_STORAGE_REQUIREMENTS,
   ANALYZE_STORAGE_REQUIREMENTS,
@@ -31,11 +31,14 @@ import {
   resolveHostAnalysisResources,
 } from '../core/analysis-host-resources.js';
 import { projectPreparedAnalysisHandoff } from '../core/analysis-phase-supervisor.js';
-import type { ContinueMessage, GraphPreparedMessage } from '../core/analyze-worker-protocol.js';
+import type {
+  ContinueMessage,
+  GraphPreparedMessage,
+  WorkerMessage,
+} from '../core/analyze-worker-protocol.js';
 import { loadAnalyzeConfig } from '../cli/analyze-config.js';
 import type { RouteHookConfig } from '../core/ingestion/language-provider.js';
 import { isTerminalJobStatus, type JobManager } from './analyze-job.js';
-import type { WorkerMessage } from './analyze-worker.js';
 import { projectAnalysisPhaseProgress } from '../core/analysis-progress.js';
 
 const _require = createRequire(import.meta.url);

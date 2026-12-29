@@ -5,11 +5,6 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { compareCodeUnits } from '../../src/lib/utils.js';
 import { diskGraph } from '../../tools/import-graph/editor.js';
 import {
-  BASELINE_UNRESOLVED,
-  LOWER_LAYER,
-  UPPER_LAYERS,
-} from '../../tools/import-graph/import-boundary-baseline.js';
-import {
   COMPUTED_IMPORT,
   COMPUTED_REQUIRE,
   describeCycle,
@@ -17,9 +12,11 @@ import {
   findInitializationCycles,
   findLayerViolations,
   importsOfFile,
+  LOWER_LAYER,
   parseImportSites,
   scanSourceImports,
   SOURCE_FILE,
+  UPPER_LAYERS,
   type SourceImport,
 } from '../../tools/import-graph/source-import-graph.js';
 import { writeImportGraphFixture } from '../fixtures/import-graph-fixture.js';
@@ -36,15 +33,12 @@ describe('import layer boundaries in gitnexus/src', () => {
     scan = scanSourceImports(path.resolve(__dirname, '../../src'));
   });
 
-  it('scans real sources and accounts for every unresolved load', () => {
+  it('resolves every relative and computed load in the source tree', () => {
     const { files, edges, unresolved } = scan;
     expect(files.length).toBeGreaterThan(0);
     expect(edges.length).toBeGreaterThan(1000);
     expect(new Set(edges.map((e) => e.kind))).toEqual(new Set(['static', 'deferred', 'type-only']));
-    expect(
-      [...unresolved].sort(compareCodeUnits),
-      'Use a resolvable literal import and remove fixed entries from import-boundary-baseline.ts.',
-    ).toEqual([...BASELINE_UNRESOLVED].sort(compareCodeUnits));
+    expect(unresolved, 'Use a resolvable literal import.').toEqual([]);
   });
 
   it('keeps core independent of cli, mcp and server', () => {
@@ -593,6 +587,37 @@ describe('scanSourceImports', () => {
     expect(findInitializationCycles(scanned.edges)).toEqual([
       ['cli/run.ts', 'core/entry.ts', 'neutral/bridge.mts', 'cli/run.ts'],
     ]);
+  });
+
+  it('checks package-local CommonJS assets outside src without accepting missing files or directories', () => {
+    const tree = writeImportGraphFixture({
+      'pkg/src/cli/entry.ts': `
+        require('../../hooks/run.cjs');
+        require('../../hooks/missing.cjs');
+        require('../../hooks/dir.cjs');
+        require('../../../outside.cjs');
+        require('./unchecked.cjs');
+        require('../../src/cli/unchecked.cjs');
+      `,
+      'pkg/hooks/run.cjs': 'module.exports = {};',
+      'pkg/hooks/dir.cjs/index.js': '',
+      'outside.cjs': '',
+      'pkg/src/cli/unchecked.cjs': '',
+    });
+    try {
+      const src = path.join(tree, 'pkg/src');
+      const { edges, unresolved } = scanSourceImports(src);
+      expect(edges).toEqual([edge('cli/entry.ts', '../hooks/run.cjs')]);
+      expect(unresolved).toEqual([
+        'cli/entry.ts: ../../hooks/missing.cjs',
+        'cli/entry.ts: ../../hooks/dir.cjs',
+        'cli/entry.ts: ../../../outside.cjs',
+        'cli/entry.ts: ./unchecked.cjs',
+        'cli/entry.ts: ../../src/cli/unchecked.cjs',
+      ]);
+    } finally {
+      rmSync(tree, { recursive: true, force: true });
+    }
   });
 
   it('resolves CommonJS JSON indexes in an isolated NodeNext fixture', () => {
