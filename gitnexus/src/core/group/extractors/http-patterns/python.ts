@@ -11,7 +11,7 @@ import { normalizeExtractedRoutePath } from '../../../ingestion/route-extractors
 import { createTreeReleaser } from '../../../tree-sitter/native-tree-release.js';
 import {
   extractFastAPIRouterBindings,
-  routerConstructorPrefixes,
+  routerConstructorPrefix,
   type ExtractedRouterConstructorPrefix,
   type ExtractedRouterImport,
   type ExtractedRouterInclude,
@@ -28,6 +28,7 @@ import {
   type ModuleConstants,
   type Operand,
 } from '../../../ingestion/route-extractors/python-const-resolver.js';
+import { pythonStringLiteral } from '../../../ingestion/languages/python/string-literal.js';
 import type { HttpDetection, HttpLanguagePlugin, RepoContext } from './types.js';
 
 /**
@@ -1071,8 +1072,9 @@ function pendingMount(
   moduleShort: string,
   moduleLong?: string,
 ): PendingMount[] {
-  const prefix = unquoteLiteral(prefixNode.text);
-  if (prefix === null) return [];
+  // Decoded like the include records, so that both give the same key.
+  const prefix = pythonStringLiteral(prefixNode);
+  if (prefix === undefined) return [];
   return [{ includeKey: includeKey(rel, expression, prefix), prefix, moduleShort, moduleLong }];
 }
 
@@ -1308,7 +1310,7 @@ export const PYTHON_HTTP_PLUGIN: HttpLanguagePlugin = {
     // Same-file `router = APIRouter(prefix="/x")` (router-only). Read from this
     // file's own tree, so there is no cross-file map and no prefix bleed across
     // same-stem files; it stacks under any include_router(prefix=...) below.
-    const constructorPrefix = routerConstructorPrefixes(tree.rootNode).at(-1);
+    const constructorPrefix = routerConstructorPrefix(tree.rootNode);
 
     // Providers: FastAPI @router.<verb>("/path") — must be joined
     // with the prefix(es) declared at the include_router site. When

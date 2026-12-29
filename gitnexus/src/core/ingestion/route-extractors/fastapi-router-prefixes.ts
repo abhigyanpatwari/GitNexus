@@ -67,7 +67,9 @@ export function mergeMountPrefixes(
  * routers it includes, and resolution is per file rather than per variable:
  * `api_router = APIRouter(); api_router.include_router(x.router)` does not
  * pass through, and a prefixed `api_router.include_router(...)` is treated
- * as a root mount. Unprefixed includes from any other host are ignored.
+ * as a root mount. An unprefixed include from any other host adds an empty
+ * prefix when the same app also mounts that router with one; otherwise it only
+ * lets the router's own `APIRouter(prefix=...)` reach its children.
  */
 export function resolveFastAPIRouterPrefixes(
   files: Iterable<string>,

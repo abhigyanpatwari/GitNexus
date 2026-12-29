@@ -496,6 +496,61 @@ describe('nested FastAPI router prefix resolution — edge cases', () => {
     expect(resolved.prefixesByFile).toEqual(new Map([['main.py', new Set(['/v1'])]]));
   });
 
+  it.each([
+    [
+      'a function has its own router',
+      ['def helper():', '    router = APIRouter()', '', "app.include_router(router, prefix='/v1')"],
+      'api/users.py',
+    ],
+    [
+      'the router is replaced before the mounting function runs',
+      [
+        'def create(app):',
+        "    app.include_router(router, prefix='/v1')",
+        '',
+        'router = APIRouter()',
+        'create(app)',
+      ],
+      'main.py',
+    ],
+    [
+      'the mounting function creates its own router',
+      [
+        'def create(app):',
+        '    router = APIRouter()',
+        "    app.include_router(router, prefix='/v1')",
+      ],
+      'main.py',
+    ],
+  ])('picks the right router after an import when %s', (_name, lines, file) => {
+    const resolved = resolveSources({
+      'main.py': ['from api.users import router', ...lines].join('\n'),
+      'api/users.py': 'router = APIRouter()',
+    });
+    expect(resolved.prefixesByFile).toEqual(new Map([[file, new Set(['/v1'])]]));
+  });
+
+  it.each(['router', 'router: APIRouter', 'router=None'])(
+    'does not claim a router passed in as the parameter `%s`',
+    (parameter) => {
+      const resolved = resolveSources({
+        'main.py': `router = APIRouter()\ndef mount(app, ${parameter}):\n    app.include_router(router, prefix='/v1')`,
+      });
+      expect(resolved.prefixesByFile.size).toBe(0);
+    },
+  );
+
+  it.each(["APIRouter(prefix='')", 'APIRouter()'])(
+    'uses the module router `%s` over a prefixed one in a function',
+    (constructor) => {
+      const { constructorPrefixes } = runFull(
+        'main.py',
+        `router = ${constructor}\ndef helper():\n    router = APIRouter(prefix='/old')\n`,
+      );
+      expect(constructorPrefixes).toEqual([]);
+    },
+  );
+
   it('finds a router created below the function that mounts it', () => {
     const resolved = resolveSources({
       'main.py':

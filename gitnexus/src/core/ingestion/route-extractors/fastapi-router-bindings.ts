@@ -178,13 +178,46 @@ function prefixOf(call: Parser.SyntaxNode): string | undefined {
   return value ? pythonStringLiteral(value) : '';
 }
 
-/** Prefixes of every `router = APIRouter(prefix='/x')` in a file. */
-export function routerConstructorPrefixes(root: Parser.SyntaxNode): string[] {
-  return root.descendantsOfType('assignment').flatMap((assignment) => {
+/** The function or class body a node belongs to, or `undefined` at module level. */
+function scopeOf(node: Parser.SyntaxNode): number | undefined {
+  for (let up = node.parent; up; up = up.parent) {
+    if (up.type === 'function_definition' || up.type === 'class_definition') return up.id;
+  }
+  return undefined;
+}
+
+/**
+ * Prefix of the file's own `router = APIRouter(prefix='/x')`, when it has one.
+ * The last one at module level counts; one inside a function only without it.
+ */
+export function routerConstructorPrefix(root: Parser.SyntaxNode): string | undefined {
+  const created = root.descendantsOfType('assignment').flatMap((assignment) => {
     if (assignment.childForFieldName('left')?.text !== 'router') return [];
     const call = routerConstructor(assignment);
-    return (call && prefixOf(call)) || [];
+    return call ? [{ call, scope: scopeOf(assignment) }] : [];
   });
+  const own = created.filter((entry) => entry.scope === undefined).at(-1) ?? created.at(-1);
+  return (own && prefixOf(own.call)) || undefined;
+}
+
+/** One place that binds the name `router`. */
+interface RouterBinding {
+  index: number;
+  scope: number | undefined;
+  /** False for an import, a parameter, or any value but `APIRouter(...)`. */
+  created: boolean;
+}
+
+/** The binding of `router` that `call` sees. */
+function bindingFor(
+  call: Parser.SyntaxNode,
+  bindings: readonly RouterBinding[],
+): RouterBinding | undefined {
+  const scope = scopeOf(call);
+  const local = bindings.filter((entry) => entry.scope === scope && entry.index < call.startIndex);
+  if (scope === undefined || local.length > 0) return local.at(-1);
+  // A function runs after the module has loaded, so it sees the last module binding.
+  return bindings.filter((entry) => entry.scope === undefined).at(-1);
 }
 
 /** Text of the router a call includes: `<module>.router` or a bare name. */
@@ -255,22 +288,19 @@ export function extractFastAPIRouterBindings(
 ): void {
   if (!content.includes('router')) return;
 
-  // What the name `router` is bound to, in source order.
-  const routerBindings: { index: number; created: boolean }[] = [];
+  const routerBindings: RouterBinding[] = [];
+  const bind = (node: Parser.SyntaxNode, created: boolean): void => {
+    routerBindings.push({ index: node.startIndex, scope: scopeOf(node), created });
+  };
   for (const statement of root.descendantsOfType('import_from_statement')) {
     const known = outImports.length;
     collectImport(filePath, statement, outImports, outModuleAliases);
-    if (outImports.slice(known).some((imp) => imp.localName === 'router'))
-      routerBindings.push({ index: statement.startIndex, created: false });
+    if (outImports.slice(known).some((imp) => imp.localName === 'router')) bind(statement, false);
   }
   const apps = new Set<string>();
   for (const assignment of root.descendantsOfType('assignment')) {
     const name = assignment.childForFieldName('left')?.text ?? '';
-    if (name === 'router')
-      routerBindings.push({
-        index: assignment.startIndex,
-        created: routerConstructor(assignment) !== undefined,
-      });
+    if (name === 'router') bind(assignment, routerConstructor(assignment) !== undefined);
     const value = assignment.childForFieldName('right');
     if (
       value?.type === 'call' &&
@@ -278,9 +308,13 @@ export function extractFastAPIRouterBindings(
     )
       apps.add(name);
   }
+  for (const parameters of root.descendantsOfType('parameters')) {
+    const parameter = parameters.namedChildren.find((child) => /^router\b/.test(child.text));
+    if (parameter) bind(parameter, false);
+  }
   routerBindings.sort((a, b) => a.index - b.index);
-  for (const prefix of routerConstructorPrefixes(root))
-    outConstructorPrefixes?.push({ filePath, prefix });
+  const ownPrefix = routerConstructorPrefix(root);
+  if (ownPrefix) outConstructorPrefixes?.push({ filePath, prefix: ownPrefix });
 
   if (!content.includes('include_router')) return;
   for (const call of root.descendantsOfType('call')) {
@@ -291,16 +325,15 @@ export function extractFastAPIRouterBindings(
     const routerExpr = includedRouter(call);
     const prefix = prefixOf(call);
     if (!/^[A-Za-z_][\w.]*$/.test(host) || !routerExpr || prefix === undefined) continue;
-    // The binding before the call, or a later one when a function defined first uses it.
-    const binding =
-      routerBindings.filter((entry) => entry.index < call.startIndex).at(-1) ?? routerBindings[0];
     outIncludes.push({
       filePath,
       host,
       routerExpr,
       prefix,
       lineNumber: call.startPosition.row + 1,
-      ...(routerExpr === 'router' && binding?.created ? { definedInFile: true } : {}),
+      ...(routerExpr === 'router' && bindingFor(call, routerBindings)?.created
+        ? { definedInFile: true }
+        : {}),
       ...(apps.has(host) ? { hostIsApp: true } : {}),
     });
   }
