@@ -476,6 +476,7 @@ const FILESYSTEM = [
   // link, so the scan starts from the real path.
   'test/unit/filesystem-walker-linked-root.test.ts',
   'test/integration/analyze-directory-symlinks.test.ts',
+  'test/integration/analyze-linked-root.test.ts',
   'test/integration/watch-filesystem.test.ts',
   'test/unit/watch-external-config.test.ts',
   'test/integration/server-route-hook-config.test.ts',
