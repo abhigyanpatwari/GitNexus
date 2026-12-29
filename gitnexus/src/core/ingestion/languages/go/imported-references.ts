@@ -18,7 +18,7 @@ import {
   prepareGoConstantBindings,
   type GoConstantFileEvidence,
 } from './constant-bindings.js';
-import { goNamespaceFilesAreUnique } from './declaration-packages.js';
+import { goNamespaceFilesAreUnique, indexGoDeclarationPackages } from './declaration-packages.js';
 import { namespaceTargets } from './namespace-mirror.js';
 import { createGoTypeConversionRefiner, findGoPackageDeclaration } from './type-conversions.js';
 
@@ -73,6 +73,8 @@ function indexedFreeRead(
   site: ReferenceSite,
   source: { content: string },
   offset: ReturnType<typeof createOffsetLookup>,
+  packageFiles: ReadonlySet<string> | undefined,
+  modules: Modules,
   indexes: ScopeResolutionIndexes,
 ): ReferenceSite | undefined {
   if (site.kind !== 'call' || site.callForm !== 'free' || !site.nameRange) return;
@@ -85,11 +87,17 @@ function indexedFreeRead(
     indexes,
     'value',
   );
-  if (selected && selected !== 'predeclared' && selected.def.type === 'Function') {
+  // Names of sibling files enter the scopes after this pass, so a name that this
+  // file does not declare is looked up among the declarations of its package.
+  const declared =
+    selected === 'predeclared'
+      ? packageFiles && findGoPackageDeclaration(site.name, packageFiles, modules)
+      : selected?.def;
+  if (declared?.type === 'Function') {
     const end = offset(source, site.atRange.endLine, site.atRange.endCol);
     const args = goWithoutComments(source.content.slice(open, end - 1)).trimEnd();
     const spread = (args.endsWith(',') ? args.slice(0, -1).trimEnd() : args).endsWith('...');
-    if (indexedCallArity(selected.def, site.arity ?? -1, spread) !== 'incompatible') return;
+    if (indexedCallArity(declared, site.arity ?? -1, spread) !== 'incompatible') return;
   }
   return {
     ...site,
@@ -164,6 +172,7 @@ export function refineGoImportedReferences(
   fileContents: ReadonlyMap<string, string>,
 ): ReadonlyMap<ReferenceSite, ReferenceSite> {
   const modules = moduleScopes(parsedFiles, indexes);
+  const packages = indexGoDeclarationPackages(indexes, modules, fileContents);
   const refineConversions = createGoTypeConversionRefiner(indexes, modules, fileContents);
   const replacements = new Map<ReferenceSite, ReferenceSite>();
   const evidence = new Map<string, GoConstantFileEvidence>();
@@ -187,12 +196,13 @@ export function refineGoImportedReferences(
     const targets = evidence.get(file.filePath)?.namespaces;
     if (!targets) continue;
     const source = { content: fileContents.get(file.filePath) ?? '' };
+    const packageFiles = packages.filesFor(file.filePath);
     for (const site of file.referenceSites) {
       // Preserve the conversion pass's exact ReferenceSite and its associated type evidence.
       if (replacements.has(site)) continue;
       const typed =
         qualifiedEmbed(site, targets, modules, indexes) ??
-        indexedFreeRead(site, source, offset, indexes) ??
+        indexedFreeRead(site, source, offset, packageFiles, modules, indexes) ??
         indexedPackageRead(site, source, offset, targets, modules, indexes) ??
         constantReceiver(site, targets, modules, indexes);
       if (typed) replacements.set(site, typed);
