@@ -41,7 +41,7 @@ export const BASELINE_INITIALIZATION_CYCLES: readonly string[] = [
 const grammar = (key: string, call = '_require(this.packageName)') =>
   ['core/tree-sitter/grammar-sources.ts', COMPUTED_REQUIRE, `[${key}] ${call}`] as const;
 
-// File, unresolved specifier or editor marker, and the exact computed call for CI.
+// File, unresolved specifier or computed marker, and the exact computed call that lint and CI match.
 const unresolved = [
   ['cli/resolve-invocation.ts', '../../hooks/claude/resolve-analyze-cmd.cjs'],
   ['cli/watch-backend.ts', COMPUTED_IMPORT, 'import(entry)'],
@@ -74,9 +74,4 @@ const unresolved = [
 
 export const BASELINE_UNRESOLVED = unresolved.map(([file, specifier, call]) =>
   describeUnresolved(file, call ?? specifier),
-);
-
-/** The editor places reports by marker, one per call in source order. */
-export const BASELINE_COMPUTED_IMPORTS = unresolved.map(([file, specifier]) =>
-  describeUnresolved(file, specifier),
 );
