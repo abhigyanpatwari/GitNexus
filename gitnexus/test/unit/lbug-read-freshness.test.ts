@@ -114,6 +114,19 @@ describe('withLbugDb read freshness', () => {
     expect(native.open).toHaveBeenCalledTimes(2);
   });
 
+  it('replaces an `initLbug` connection after the in-place write it was read during', async () => {
+    await adapter.initLbug(dbPath, { readOnly: true, skipFts: true });
+    await writeMeta({ incrementalInProgress: { startedAt: 1, toWriteCount: 0 } });
+    await fs.writeFile(dbPath, 'second index');
+    await read(noop);
+    expect(native.open).toHaveBeenCalledTimes(1);
+
+    await writeMeta({});
+    await read(noop);
+    await read(noop);
+    expect(native.open).toHaveBeenCalledTimes(2);
+  });
+
   it('lets a running read finish before it reopens', async () => {
     let finish = () => {};
     let started = () => {};

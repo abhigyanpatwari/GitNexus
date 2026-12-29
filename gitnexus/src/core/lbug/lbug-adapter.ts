@@ -853,6 +853,7 @@ const readIdentities = new WeakMap<lbug.Connection, DbIdentity | null>();
 const openForReading = async (dbPath: string, skipFts?: boolean): Promise<void> => {
   // Read before opening: a write that lands during the open is seen next time.
   const identity = await statDbIdentity(dbPath);
+  const previous = conn;
   if (
     conn &&
     currentDbReadOnly &&
@@ -865,8 +866,9 @@ const openForReading = async (dbPath: string, skipFts?: boolean): Promise<void> 
     resetOpenConnectionState();
   }
   await ensureLbugInitialized(dbPath, { readOnly: true, skipFts });
-  // No file yet at the first `stat`: ask again until the identity is known.
-  if (conn && !readIdentities.get(conn)) {
+  // Record what a new connection reads. If there was no file at the first `stat`,
+  // ask again. An older connection without a record keeps none until it is replaced.
+  if (conn && (conn !== previous || readIdentities.get(conn) === null)) {
     readIdentities.set(conn, identity ?? (await statDbIdentity(dbPath)));
   }
 };
