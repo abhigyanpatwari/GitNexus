@@ -3,7 +3,7 @@
 import argparse
 import json
 import re
-from pathlib import Path
+import sys
 
 
 def _stock_paths(stdout: str) -> list[str]:
@@ -24,7 +24,15 @@ def _stock_paths(stdout: str) -> list[str]:
     return paths
 
 
-def _compact_paths(stdout: str, files: set[str]) -> list[str]:
+def _display_path(path: str) -> str:
+    # Mirror formatPathForTerminal and compact-query's singleLine. A literal
+    # filename can look like a JSON string, so decoding the reply is ambiguous.
+    if re.search(r"[\x00-\x1f\x7f-\x9f]", path):
+        path = json.dumps(path, ensure_ascii=False)
+    return re.sub(r"[\x7f-\x9f\u2028\u2029]", lambda m: f"\\u{ord(m[0]):04x}", path)
+
+
+def _compact_paths(stdout: str, files: dict[str, list[str]]) -> list[str]:
     if stdout.rstrip("\r\n") == "No file pointers found.":
         return []
     if not stdout.strip():
@@ -33,8 +41,8 @@ def _compact_paths(stdout: str, files: set[str]) -> list[str]:
     for line in stdout.splitlines():
         # A file name can itself contain spaces or ":123". Never silently
         # choose one interpretation or drop a line and improve later ranks.
-        candidates = [line[: m.start()] for m in re.finditer(r"(?= |:[1-9][0-9]*(?: |$)|$)", line)]
-        matches = files.intersection(candidates)
+        candidates = [line[: m.start()] for m in re.finditer(r"(?= |:[1-9]\d*(?: |$)|$)", line, re.ASCII)]
+        matches = [path for candidate in candidates for path in files.get(candidate, ())]
         if len(matches) != 1:
             raise ValueError(f"unknown or ambiguous compact pointer: {line!r}")
         paths.append(matches.pop())
@@ -52,7 +60,9 @@ def _file_set(values: list[str]) -> set[str]:
 
 
 def score_search_replay(archive: dict) -> dict:
-    files = _file_set(archive["files"])
+    files: dict[str, list[str]] = {}
+    for path in _file_set(archive["files"]):
+        files.setdefault(_display_path(path), []).append(path)
     totals = {arm: {"top1": 0, "top5": 0, "stdout_bytes": 0} for arm in ("stock", "compact")}
     paired = {}
     missing = {}
@@ -81,14 +91,14 @@ def score_search_replay(archive: dict) -> dict:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("archive", type=Path)
-    args = parser.parse_args()
+    parser = argparse.ArgumentParser(description=__doc__, epilog="Read a JSON archive from stdin.")
+    parser.parse_args()
     try:
-        report = score_search_replay(json.loads(args.archive.read_text(encoding="utf-8")))
+        report = score_search_replay(json.load(sys.stdin.buffer))
     except (OSError, ValueError, KeyError, TypeError) as exc:
         parser.error(f"invalid search archive: {exc}")
-    print(json.dumps(report, indent=2))
+    else:
+        print(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":

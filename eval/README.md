@@ -108,7 +108,12 @@ python -m analysis.analyze_results summary results/ --swebench-eval
 
 ### Replay saved CLI search results (#4757)
 
-From `eval/`, run `python -m analysis.search_replay tests/fixtures/search-replay.json`.
+From `eval/`, pipe a JSON archive to the scorer:
+
+```bash
+python -m analysis.search_replay < tests/fixtures/search-replay.json
+```
+
 The example is synthetic. It exercises the scorer, not a performance claim.
 No index, network, model, or credentials are needed.
 

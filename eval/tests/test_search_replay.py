@@ -1,3 +1,4 @@
+import io
 import json
 import sys
 
@@ -28,11 +29,11 @@ def archive():
     }
 
 
-def test_score_distinct_files_in_display_order_and_only_paired_bytes(tmp_path, monkeypatch, capsys):
+def test_score_distinct_files_in_display_order_and_only_paired_bytes(monkeypatch, capsys):
     data = archive()
-    path = tmp_path / "archive.json"
-    path.write_text(json.dumps(data))
-    monkeypatch.setattr(sys, "argv", ["search_replay", str(path)])
+    raw = json.dumps(data, ensure_ascii=False).encode()
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(raw)))
+    monkeypatch.setattr(sys, "argv", ["search_replay"])
     main()
     report = json.loads(capsys.readouterr().out)
     assert report["pairs"] == 2
@@ -75,3 +76,36 @@ def test_ambiguous_compact_location_is_rejected():
     data["files"].append("f.py:11")
     with pytest.raises(ValueError, match="ambiguous"):
         score_search_replay(data)
+
+
+@pytest.mark.parametrize(
+    "raw, displayed",
+    [
+        ("a\nb.ts", r'"a\nb.ts"'),
+        ('a\t"b".ts', r'"a\t\"b\".ts"'),
+        ("x\x85 y.ts", r'"x\u0085 y.ts"'),
+        ("a\u2028b.ts", r"a\u2028b.ts"),
+    ],
+)
+def test_compact_terminal_escapes_resolve_to_raw_paths(raw, displayed):
+    data = archive()
+    data["files"].append(raw)
+    data["cases"][0].update(reference=[raw], compact=f"{displayed}:3 name\n")
+    assert score_search_replay(data)["ranks"]["first"]["compact"] == 1
+
+
+def test_escaped_and_literal_file_name_collision_is_ambiguous():
+    data = archive()
+    data["files"].extend(["a\nb.ts", r'"a\nb.ts"'])
+    data["cases"][0]["compact"] = r'"a\nb.ts":3'
+    with pytest.raises(ValueError, match="ambiguous"):
+        score_search_replay(data)
+
+
+def test_invalid_archive_exits_without_a_report(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"{}")))
+    monkeypatch.setattr(sys, "argv", ["search_replay"])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2
+    assert capsys.readouterr().out == ""
