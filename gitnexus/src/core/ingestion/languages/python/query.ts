@@ -273,7 +273,8 @@ export const PYTHON_SCOPE_QUERY = `
 
 ;; typing.cast: \`r = cast(User, x)\` / \`r = typing.cast(User, x)\` gives r the
 ;; first argument's type, written as a name, a forward reference
-;; (\`"User"\`), a subscript (\`Optional[User]\`) or a union (\`User | None\`).
+;; (\`"User"\`), a subscript (\`Optional[User]\`) or a union (\`User | None\`),
+;; with or without parentheses around it.
 ;; Comments may come before it. The callee is not matched by name, so
 ;; \`from typing import cast as narrow\` works too: lexical-bindings keeps
 ;; the binding only when the callee is typing's (or typing_extensions') cast
@@ -287,7 +288,14 @@ export const PYTHON_SCOPE_QUERY = `
       .
       (comment)*
       .
-      [(identifier) (attribute) (string) (subscript) (binary_operator)] @type-binding.type
+      [
+        (identifier) @type-binding.type
+        (attribute) @type-binding.type
+        (string) @type-binding.type
+        (subscript) @type-binding.type
+        (binary_operator) @type-binding.type
+        (parenthesized_expression (binary_operator) @type-binding.type)
+      ]
       .
       (_)))) @type-binding.constructor
 
@@ -300,7 +308,14 @@ export const PYTHON_SCOPE_QUERY = `
       .
       (comment)*
       .
-      [(identifier) (attribute) (string) (subscript) (binary_operator)] @type-binding.type
+      [
+        (identifier) @type-binding.type
+        (attribute) @type-binding.type
+        (string) @type-binding.type
+        (subscript) @type-binding.type
+        (binary_operator) @type-binding.type
+        (parenthesized_expression (binary_operator) @type-binding.type)
+      ]
       .
       (_)))
   (#eq? @_cast-member "cast")) @type-binding.constructor
@@ -313,7 +328,14 @@ export const PYTHON_SCOPE_QUERY = `
       .
       (comment)*
       .
-      [(identifier) (attribute) (string) (subscript) (binary_operator)] @type-binding.type
+      [
+        (identifier) @type-binding.type
+        (attribute) @type-binding.type
+        (string) @type-binding.type
+        (subscript) @type-binding.type
+        (binary_operator) @type-binding.type
+        (parenthesized_expression (binary_operator) @type-binding.type)
+      ]
       .
       (_)))) @type-binding.constructor
 
@@ -326,7 +348,14 @@ export const PYTHON_SCOPE_QUERY = `
       .
       (comment)*
       .
-      [(identifier) (attribute) (string) (subscript) (binary_operator)] @type-binding.type
+      [
+        (identifier) @type-binding.type
+        (attribute) @type-binding.type
+        (string) @type-binding.type
+        (subscript) @type-binding.type
+        (binary_operator) @type-binding.type
+        (parenthesized_expression (binary_operator) @type-binding.type)
+      ]
       .
       (_)))
   (#eq? @_cast-member "cast")) @type-binding.constructor

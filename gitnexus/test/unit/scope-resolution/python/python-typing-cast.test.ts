@@ -178,8 +178,9 @@ def use(value):
         Repo,
         value,
     )
+    c = cast((Repo | None), value)
 `;
-    expect(castBindings(source)).toEqual(['a@4 Repo | None', 'b@5 Repo']);
+    expect(castBindings(source)).toEqual(['a@4 Repo | None', 'b@5 Repo', 'c@10 Repo | None']);
   });
 
   it('types a walrus target from cast, but not from a project cast', () => {
@@ -202,7 +203,7 @@ def use(value):
     const source = `from typing import cast
 from tools import project_cast
 class Repo: pass
-for value in [1]:
+for value in [1, 2]:
     class C:
         x = cast(Repo, value)
     cast = project_cast
