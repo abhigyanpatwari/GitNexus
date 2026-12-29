@@ -52,3 +52,15 @@ def shadowed_target(repos: list[Repo]):
     saved = [r.save() for r in repos]
     r.run()
     return saved
+
+
+def same_name_target(repos: list[Repo]):
+    return [repos.save() for repos in repos]
+
+
+def tuple_enumerate_target(repos: list[Repo]):
+    return [r.save() for (i, r) in enumerate(repos)]
+
+
+def tuple_items_target(by_name: dict[str, Repo]):
+    return [r.save() for (name, r) in by_name.items()]

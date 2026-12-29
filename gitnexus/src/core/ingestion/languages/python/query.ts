@@ -186,11 +186,16 @@ export const PYTHON_SCOPE_QUERY = `
   ]) @type-binding.alias
 
 ;; Comprehension targets over enumerate(X), d.items() and d.values(), the same
-;; shapes the for-loop patterns below bind.
+;; shapes the for-loop patterns below bind, with or without parentheses.
 (for_in_clause
-  left: (pattern_list
-    (identifier)
-    (identifier) @type-binding.name)
+  left: [
+    (pattern_list
+      (identifier)
+      (identifier) @type-binding.name)
+    (tuple_pattern
+      (identifier)
+      (identifier) @type-binding.name)
+  ]
   right: (call
     function: (identifier) @_enum
     arguments: (argument_list
@@ -198,9 +203,14 @@ export const PYTHON_SCOPE_QUERY = `
   (#eq? @_enum "enumerate")) @type-binding.alias
 
 (for_in_clause
-  left: (pattern_list
-    (identifier)
-    (identifier) @type-binding.name)
+  left: [
+    (pattern_list
+      (identifier)
+      (identifier) @type-binding.name)
+    (tuple_pattern
+      (identifier)
+      (identifier) @type-binding.name)
+  ]
   right: (call
     function: (attribute
       object: (identifier) @type-binding.type
