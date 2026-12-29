@@ -43,7 +43,7 @@ import {
   createIncludeClosure,
 } from './include-closure.js';
 import { isCppInlineNamespaceScope } from './inline-namespaces.js';
-import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
+import { CPP_FUNDAMENTAL_POINTEE, CPP_VALUE_ARGUMENT_PREFIX } from './interpret.js';
 import type { CppParameterKind } from './integer-literal.js';
 import { mayContainCppCv } from './template-parameters.js';
 import {
@@ -1553,8 +1553,7 @@ function writtenTypeArgument(argument: string): boolean | undefined {
     /^(?:typename|class|struct|union|enum|const|volatile)\b/.test(argument)
   )
     return true;
-  if (/^(?:[\d'"(+-]|(?:true|false|nullptr|sizeof|alignof|noexcept)\b)/.test(argument))
-    return false;
+  if (CPP_VALUE_ARGUMENT_PREFIX.test(argument)) return false;
   if (/[*&]$/.test(argument)) return true;
 }
 
@@ -2409,7 +2408,6 @@ function qualifiedTemplateOwner(
 /** Keep all components of N::C::f. Short-name fallback must not bind a
  * different C when the qualifier is a namespace alias or a relative name. */
 function cppQualifiedClassOwner(spelling: string, site: ReferenceSite, index: AliasIndex): Lookup {
-  if (!spelling.includes('::')) return;
   const angle = spelling.indexOf('<');
   const end = nestedMemberStart(spelling, angle);
   const base = aliasBaseName(spelling, angle);
@@ -2625,6 +2623,21 @@ export function cppAliasFieldOwner(site: ReferenceSite, scopes: ScopeResolutionI
     cv: combineCppCv(inherited, combineCppCv(direct, alias?.cv ?? 'none')),
   });
   return { def, declaredSpelling };
+}
+
+/** Preserve the declaration scope of an alias used as a factory result.
+ * Chained calls have no local receiver binding to expand later. */
+export function cppReturnTypeAlias(ref: TypeRef, scopes?: ScopeResolutionIndexes) {
+  if (ref.source !== 'return-annotation' || !scopes) return;
+  const index = byPass.get(scopes);
+  if (!index) return;
+  const alias = receiverAlias(ref, index);
+  if (alias === null) return null;
+  if (!alias) return;
+  const target = alias.target;
+  const scope = classScope(target.nodeId, scopes)?.parent;
+  const spelling = target.qualifiedName?.split('.').at(-1);
+  if (scope && spelling) return { scope, spelling };
 }
 
 export function cppAliasReceiverOwner(

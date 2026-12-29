@@ -519,12 +519,11 @@ export function emitCppScopeCaptures(
       }
     }
 
-    const callable = nodeIfType(
-      nodeMap['@declaration.function'] ?? nodeMap['@declaration.method'],
-      'function_definition',
-    );
-    // Alias templates need the parameter names and defaults at the point
-    // of declaration, just as functions and class templates do.
+    // A prototype and its definition need the same template parameter names
+    // and defaults when the return type names one of those parameters.
+    const callable =
+      nodeMap['@declaration.function'] ??
+      nodeIfType(nodeMap['@declaration.method'], 'function_definition');
     const template = (callable ?? nodeMap['@declaration.union'] ?? nodeMap['@declaration.typedef'])
       ?.parent;
     const parameters =
@@ -1307,15 +1306,11 @@ function inferCppMemberObject(receiver: SyntaxNode, arrow: boolean): CppImplicit
   return type.pointerDepth === 0 && category ? { cv: type.cv, category } : undefined;
 }
 
-/**
- * A `qualified_identifier` callee naming a plain function or class — `rp::make`,
- * `a::b::make`, `rp::C` — as opposed to a template call (`std::make_shared<T>`,
- * typed by its own rule in query.ts), an operator or a destructor.
- */
+/** A qualified function, function template or class used in an initializer. */
 function isCppQualifiedCallee(node: SyntaxNode): boolean {
-  return (
-    node.type === 'qualified_identifier' && unwrapCppQualifiedNameNode(node)?.type === 'identifier'
-  );
+  if (node.type !== 'qualified_identifier') return false;
+  const terminal = unwrapCppQualifiedNameNode(node);
+  return terminal?.type === 'identifier' || terminal?.type === 'template_function';
 }
 
 /** Nodes a namespace-scope declaration may sit inside without leaving namespace

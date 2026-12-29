@@ -545,7 +545,9 @@ const CPP_SCOPE_QUERY = `
     value: (new_expression
       type: (type_identifier) @type-binding.type))) @type-binding.constructor
 
-;; ─── Type bindings — auto + qualified template factory (std::make_shared<Dog>()) ─
+;; ─── Type bindings — auto + smart pointer factory (std::make_shared<Dog>()) ─
+;; A general qualified factory can return a different type from its template
+;; argument. The ordinary assignment capture keeps the callee for those calls.
 ;; AST: declaration(1 > placeholder_type_specifier(2)2 > init_declarator(3 >
 ;;   identifier(4)4 > call_expression(5 > qualified_identifier(6 >
 ;;   template_function(7 > template_argument_list(8 > type_descriptor(9 >
@@ -557,6 +559,8 @@ const CPP_SCOPE_QUERY = `
     value: (call_expression
       function: (qualified_identifier
         name: (template_function
+          name: (identifier) @_smart_factory
+          (#match? @_smart_factory "^(make_shared|make_unique|allocate_shared)(_for_overwrite)?$")
           arguments: (template_argument_list
             (type_descriptor
               type: (type_identifier) @type-binding.type))))))) @type-binding.constructor

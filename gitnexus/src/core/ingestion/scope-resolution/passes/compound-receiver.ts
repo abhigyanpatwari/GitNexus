@@ -54,6 +54,8 @@ import {
   namespaceCallReturnType,
   producerTypeRef,
   qualifiedCalleeReturnType,
+  qualifiedProducerTypeRef,
+  type QualifiedCalleeResolver,
 } from './imported-return-types.js';
 import type { ClassBindingLookup, DecorationStripper } from '../scope/walkers.js';
 import {
@@ -282,12 +284,7 @@ interface ResolveCompoundReceiverOptions {
   /** Resolve a free-call head with no callable binding using the provider's
    *  `resolveQualifiedCallee` hook. Providers can also supply a qualifier
    *  splitter and member lookup as a fallback. */
-  readonly resolveQualifiedCallee?: (
-    callee: string,
-    inScope: ScopeId,
-    position?: TypeRef['lookupPosition'],
-    argumentsText?: string,
-  ) => SymbolDefinition | undefined;
+  readonly resolveQualifiedCallee?: QualifiedCalleeResolver;
   /** `ScopeResolver.qualifiedTypeLookupSpelling`, tried before `rawName` by
    *  declared and returned receiver types (member, head and fold lookups).
    *  Absent ⇒ `rawName` alone, exactly as before. */
@@ -2195,8 +2192,7 @@ export function resolveCompoundReceiverClass(
           options.lookupPosition,
           workingText.slice(openIdx + 1, -1),
         );
-        const retType =
-          qualifiedDef === undefined ? undefined : producerTypeRef(qualifiedDef.nodeId, scopes);
+        const retType = qualifiedProducerTypeRef(qualifiedDef, scopes);
         const viaReturn =
           retType === undefined ? undefined : classOfReturnType(retType, scopes, options);
         if (viaReturn !== undefined) return viaReturn;

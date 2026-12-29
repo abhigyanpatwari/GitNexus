@@ -61,6 +61,7 @@ import {
   cppAliasReceiverOwner,
   cppAliasSpecializationMatcher,
   cppNamespaceAliasCall,
+  cppReturnTypeAlias,
   cppQualifiedMemberOwner,
   cppUniqueUsingBase,
   cppAccessCaller,
@@ -131,6 +132,8 @@ const augmentedFilePathsFor = perFileSet((allFilePaths: ReadonlySet<string>) =>
     return set;
   }),
 );
+
+const qualifiedLookup = { namespaceAlias: cppNamespaceAliasCall, typeNameAt: cppTypeNameAt };
 
 /**
  * C++ `ScopeResolver` registered in `SCOPE_RESOLVERS` and consumed by
@@ -412,7 +415,10 @@ export const cppScopeResolver: ScopeResolver = {
   // candidate's namespace, refuse on a tie — rather than by its tail, which
   // binds the nearer same-named class the qualifier was written to exclude.
   resolveQualifiedTypeSpellings: true,
-  qualifiedTypeLookupSpelling: cppQualifiedTypeLookupSpelling,
+  qualifiedTypeLookupSpelling: (ref, scopes) => {
+    const alias = cppReturnTypeAlias(ref, scopes);
+    return alias === undefined ? cppQualifiedTypeLookupSpelling(ref, scopes) : alias;
+  },
   resolveReceiverChainOwner: cppAliasFieldOwner,
   selectReceiverTypeOwner: (receiver, site, scopes) =>
     cppAliasReceiverOwner(receiver, scopes, site),
@@ -518,10 +524,10 @@ export const cppScopeResolver: ScopeResolver = {
       scopes,
       callsite,
       callerScope,
-      cppNamespaceAliasCall,
+      qualifiedLookup,
     ),
   // Follow the same producer for handle::make().m() and auto x = handle::make().
   // Resolve the latter before its initializer is tried as a qualified class.
   resolveQualifiedCallee: (callee, caller, scopes, _workspace, _files, _args, position) =>
-    resolveCppQualifiedCallee(callee, caller, scopes, position, cppNamespaceAliasCall),
+    resolveCppQualifiedCallee(callee, caller, scopes, position, qualifiedLookup),
 };

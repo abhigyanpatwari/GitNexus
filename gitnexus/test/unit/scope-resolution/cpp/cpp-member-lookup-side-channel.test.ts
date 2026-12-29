@@ -313,6 +313,32 @@ describe('C++ member-lookup capture side-channel', () => {
     ]);
   });
 
+  it('replays fixed factory template parameters without assigning an arity to a pack', () => {
+    const file = 'factory.cpp';
+    const source = `template<class T, int N = 0>
+T make();
+template<class T>
+T* build() { return nullptr; }
+template<class... Ts>
+int many();`;
+    const parsed = extractParsedFile(cppProvider, source, file);
+    if (!parsed) throw new Error('Missing C++ factory captures');
+    const snapshot = structuredClone(collectCppCaptureSideChannel(file));
+    clearCppMemberLookupState();
+    applyCppCaptureSideChannel({ ...parsed, captureSideChannel: snapshot });
+    expect(cppTypeNameAt(file, { startLine: 2, startCol: 0 })).toMatchObject({
+      name: 'make',
+      templateArity: 2,
+      requiredTemplateArity: 1,
+      parameterKinds: ['type', 'value'],
+    });
+    expect(cppTypeNameAt(file, { startLine: 4, startCol: 0 })).toMatchObject({
+      name: 'build',
+      templateArity: 1,
+    });
+    expect(cppTypeNameAt(file, { startLine: 6, startCol: 0 })).toBeUndefined();
+  });
+
   it('replays sparse type names and invalidates positions when the file changes', () => {
     const file = 'types.cpp';
     const at = (startLine: number) => ({ startLine, startCol: 0 });

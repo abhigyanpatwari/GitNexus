@@ -515,6 +515,10 @@ export interface StructuralImplementationResult {
   readonly undecided: readonly UndecidedSatisfaction[];
 }
 
+/** A qualified call may select a more specific return type than the
+ * scope's binding for the callable name. */
+export type QualifiedCallee = SymbolDefinition & { readonly returnAnnotation?: TypeRef };
+
 export interface ScopeResolver {
   /** Identity for telemetry + per-language flag check. */
   readonly language: SupportedLanguages;
@@ -2033,8 +2037,9 @@ export interface ScopeResolver {
    *
    * Return the callable the path names, or `undefined` when the text is not a
    * qualified path in this language, names nothing in the workspace, or is
-   * ambiguous. The shared side reads that callable's `return-annotation` type
-   * fact by definition identity, so a callable without one types nothing.
+   * ambiguous. The shared side reads the callable's return annotation by
+   * definition identity. A provider can supply the selected declaration's
+   * annotation when a name-keyed binding cannot represent its overloads.
    * Refusal must be cheap: the hook is asked about every name these sites fail
    * to resolve.
    *
@@ -2057,7 +2062,7 @@ export interface ScopeResolver {
      *  only part of a scope (`Scope.typeBindingTakeovers`) is placed against
      *  the call. Absent ⇒ the provider cannot place the call. */
     lookupPosition?: TypeRef['lookupPosition'],
-  ) => SymbolDefinition | undefined;
+  ) => QualifiedCallee | undefined;
 
   /**
    * Optional resolver for qualified-receiver member calls where the

@@ -22,7 +22,7 @@ import { parameterShapeIdTag } from '../../utils/method-props.js';
 import { syntaxOffsets, withoutTypeComments } from '../../utils/type-parameters.js';
 import { cppInlineNamespaceNames } from './adl.js';
 import { cppArityCompatibility } from './arity.js';
-import { computeCppDeclarationArity } from './arity-metadata.js';
+import { computeCppDeclarationArity, findFuncDeclarator } from './arity-metadata.js';
 import { conditionalFriends } from './friend-conditions.js';
 import {
   cppParameterSlots,
@@ -113,8 +113,8 @@ export interface CppMemberLookupSideChannel {
   readonly classFriends?: readonly CapturedClassFriend[];
   readonly baseEdges: readonly CapturedBaseEdge[];
   readonly memberUsings: readonly CapturedMemberUsing[];
-  /** Names absent from the ordinary scope declarations. The start of the
-   * syntax node identifies its class, namespace or alias declaration. */
+  /** Names and template parameter facts keyed by the start of each
+   * class, namespace, alias or function template declaration. */
   readonly typeNames?: readonly CapturedTypeName[];
 }
 
@@ -1028,6 +1028,18 @@ export function captureCppMemberLookupFacts(root: SyntaxNode, filePath: string):
     }
   }
 
+  // The constraint payload contributes to the graph ID. Keep arity and
+  // argument kinds with the other lookup facts so they survive worker replay
+  // without changing the identity of existing functions.
+  function captureFunctionTemplate(node: SyntaxNode) {
+    const template = node.parent;
+    if (template?.type !== 'template_declaration') return;
+    const name = findFuncDeclarator(node)?.childForFieldName('declarator');
+    if (name?.type !== 'identifier') return;
+    const facts = templateParameterFacts(template, '');
+    if (facts) record(node, name.text, facts);
+  }
+
   function captureTypeName(node: SyntaxNode) {
     const name = node.childForFieldName('name');
     if (!name) return;
@@ -1064,6 +1076,10 @@ export function captureCppMemberLookupFacts(root: SyntaxNode, filePath: string):
       case 'namespace_definition':
       case 'alias_declaration':
         captureTypeName(node);
+        break;
+      case 'function_definition':
+      case 'declaration':
+        captureFunctionTemplate(node);
         break;
     }
     for (let i = 0; i < node.childCount; i++) {

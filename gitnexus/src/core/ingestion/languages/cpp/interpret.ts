@@ -197,6 +197,10 @@ const CPP_WHOLE_DECLARATION_ANCHORS = [
 export const CPP_FUNDAMENTAL_POINTEE =
   /^(?:(?:signed|unsigned|short|long|char|wchar_t|char8_t|char16_t|char32_t|int|bool|float|double|void)(?:\s+|$))+$/;
 
+/** Unambiguous value expressions in a template argument list. */
+export const CPP_VALUE_ARGUMENT_PREFIX =
+  /^(?:[\d'"(+-]|(?:true|false|nullptr|sizeof|alignof|noexcept)\b)/;
+
 const squeezeWhitespace = (text: string): string => text.replace(/\s+/g, '');
 
 /**

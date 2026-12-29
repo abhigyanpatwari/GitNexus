@@ -282,7 +282,7 @@ function callableParameters(def: SymbolDefinition, types: readonly string[]) {
 
 /** Top-level parameter cv is already absent. Pointee cv, namespace,
  * internal linkage and associated constraints still distinguish candidates. */
-function callableRedeclarationSignature(
+export function callableRedeclarationSignature(
   def: SymbolDefinition,
   scopes: ScopeResolutionIndexes,
 ): string | undefined {

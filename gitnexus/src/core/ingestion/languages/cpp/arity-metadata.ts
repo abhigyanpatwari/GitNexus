@@ -792,35 +792,26 @@ export function normalizeCppTemplateArgType(raw: string): string {
   return term ? canonicalCppTypeTerm(term) : trimmed;
 }
 
-function findFuncDeclarator(node: SyntaxNode): SyntaxNode | null {
-  let decl = node.childForFieldName('declarator');
-  if (decl === null) {
-    for (let i = 0; i < node.childCount; i++) {
-      const c = node.child(i);
-      if (c?.type === 'function_declarator') return c;
-    }
-    return null;
-  }
+export function findFuncDeclarator(node: SyntaxNode): SyntaxNode | null {
+  let parent = node;
+  let decl = parent.childForFieldName('declarator');
   // Unwrap declarator wrappers. Deleted free functions are represented as
   // `init_declarator(function_declarator, delete_expression)` by
   // tree-sitter-cpp 0.23.
   while (
-    decl.type === 'pointer_declarator' ||
-    decl.type === 'reference_declarator' ||
-    decl.type === 'init_declarator'
+    decl?.type === 'pointer_declarator' ||
+    decl?.type === 'reference_declarator' ||
+    decl?.type === 'init_declarator'
   ) {
-    const next = decl.childForFieldName('declarator');
-    if (next === null) {
-      // reference_declarator may not use field name
-      for (let i = 0; i < decl.childCount; i++) {
-        const c = decl.child(i);
-        if (c?.type === 'function_declarator') return c;
-      }
-      break;
-    }
-    decl = next;
+    parent = decl;
+    decl = parent.childForFieldName('declarator');
   }
-  if (decl.type === 'function_declarator') return decl;
+  if (decl) return decl.type === 'function_declarator' ? decl : null;
+  // Both a declaration and a reference wrapper can omit the field name.
+  for (let i = 0; i < parent.childCount; i++) {
+    const child = parent.child(i);
+    if (child?.type === 'function_declarator') return child;
+  }
   return null;
 }
 

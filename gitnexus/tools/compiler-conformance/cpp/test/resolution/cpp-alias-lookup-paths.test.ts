@@ -11,6 +11,7 @@ import {
 import { checkConfigChanges } from '../../../support/incremental.js';
 
 const baseRead = 'Method:main.cpp:Base.read#0';
+const factory = 'Function:main.cpp:make#0';
 
 function callTargets(result: PipelineResult) {
   return getRelationships(result, 'CALLS')
@@ -542,8 +543,17 @@ A make(int);
 B make(double);
 }
 namespace many = overloaded;
-void uncertain() { many::make(1).m(); }
-void unknown() { auto item = many::make(1); item.m(); }`,
+void integer() { many::make(1).m(); }
+void decimal() { auto item = many::make(1.5); item.m(); }
+namespace tied {
+struct A { void m(); };
+struct B { void m(); };
+A make(int = 0);
+B make();
+}
+namespace either = tied;
+void uncertain() { either::make().m(); }
+void unknown() { auto item = either::make(); item.m(); }`,
   });
   function targets(caller: string) {
     return getRelationships(result(), 'CALLS')
@@ -556,6 +566,10 @@ void unknown() { auto item = many::make(1); item.m(); }`,
       expect(targets(caller)).toEqual(['Method:api.h:lib.S.m#0']);
     },
   );
+  it('follows the overload selected by the argument type', () => {
+    expect(targets('integer')).toEqual(['Method:main.cpp:overloaded.A.m#0']);
+    expect(targets('decimal')).toEqual(['Method:main.cpp:overloaded.B.m#0']);
+  });
   it.each([
     'uncertain',
     'unknown',
@@ -566,5 +580,149 @@ void unknown() { auto item = many::make(1); item.m(); }`,
     'missing_arg',
   ])('%s requires a valid call to a single producer', (caller) => {
     expect(targets(caller)).toEqual([]);
+  });
+});
+
+describe('C++ overloaded factory results', () => {
+  const result = useFixture('cpp-overloaded-factory-results', {
+    'main.cpp': `namespace real {
+struct A { void m(); };
+struct B { void m(); };
+A make();
+B make(int);
+}
+namespace handle = real;
+void empty() { handle::make().m(); }
+void stored() { auto x = handle::make(1); x.m(); }
+void extra() { auto x = handle::make(1, 2); x.m(); }`,
+  });
+
+  it('uses the same overload for the call and its result', () => {
+    expect(callTargets(result())).toEqual([
+      ['empty', factory],
+      ['empty', 'Method:main.cpp:real.A.m#0'],
+      ['stored', 'Function:main.cpp:make#1'],
+      ['stored', 'Method:main.cpp:real.B.m#0'],
+    ]);
+  });
+});
+
+describe('C++ explicit template factory results', () => {
+  const result = useFixture('cpp-explicit-factory-results', {
+    // Separate files distinguish the two zero-argument overloads in callTargets.
+    'product.h': `namespace real {
+struct Product { void m(); };
+template<class T> Product make();
+}`,
+    'main.cpp': `#include "product.h"
+struct Tag { void m(); };
+namespace real {
+struct Other { void m(); };
+Other make();
+Other plain();
+}
+namespace handle = real;
+void chain() { handle::make<int>().m(); }
+void stored() { auto x = handle::make<int>(); x.m(); }
+void named() { auto x = handle::make<Tag>(); x.m(); }
+void ordinary() { handle::make().m(); }
+void empty() { handle::make<>().m(); }
+void extra() { auto x = handle::make<int, double>(); x.m(); }
+void value() { handle::make<7>().m(); }
+void wrong() { handle::plain<int>().m(); }`,
+  });
+
+  it('keeps the declared return type distinct from the argument and non-template overload', () => {
+    const template = 'Function:product.h:make#0';
+    const method = 'Method:product.h:real.Product.m#0';
+    expect(callTargets(result())).toEqual([
+      ['chain', template],
+      ['chain', method],
+      ['named', template],
+      ['named', method],
+      ['ordinary', factory],
+      ['ordinary', 'Method:main.cpp:real.Other.m#0'],
+      ['stored', template],
+      ['stored', method],
+    ]);
+  });
+});
+
+describe('C++ template argument used as a factory result', () => {
+  const result = useFixture('cpp-factory-return-parameter', {
+    'main.cpp': `struct T { void m(); };
+namespace real { template<class T> T make(); }
+namespace handle = real;
+namespace client {
+struct Product { void m(); };
+void chain() { handle::make<Product>().m(); }
+void stored() { auto x = handle::make<Product>(); x.m(); }
+void missing() { handle::make().m(); }
+}`,
+  });
+
+  it('resolves a returned parameter at the call and ignores an unrelated class named T', () => {
+    const method = 'Method:main.cpp:client.Product.m#0';
+    expect(callTargets(result())).toEqual([
+      ['chain', factory],
+      ['chain', method],
+      ['stored', factory],
+      ['stored', method],
+    ]);
+  });
+});
+
+describe('C++ factory results across translation units', () => {
+  const result = useFixture('cpp-factory-return-headers', {
+    'api.h': `namespace lib { struct A { void m(); }; struct B { void m(); }; }
+namespace real {
+using First = lib::A;
+using Second = lib::B;
+First make();
+Second make(int);
+}
+namespace handle = real;`,
+    'impl.cpp': `#include "api.h"
+namespace real {
+lib::A make() { return {}; }
+lib::B make(int) { return {}; }
+}`,
+    'main.cpp': `#include "api.h"
+struct First { void m(); };
+void chain() { handle::make().m(); }
+void stored() { auto x = handle::make(1); x.m(); }`,
+  });
+
+  it('uses the body for each call and its matching prototype for the return alias', () => {
+    expect(callTargets(result())).toEqual([
+      ['chain', 'Function:impl.cpp:make#0'],
+      ['chain', 'Method:api.h:lib.A.m#0'],
+      ['stored', 'Function:impl.cpp:make#1'],
+      ['stored', 'Method:api.h:lib.B.m#0'],
+    ]);
+  });
+});
+
+describe('C++ default and variadic factory results', () => {
+  const result = useFixture('cpp-default-factory-results', {
+    'main.cpp': `namespace api {
+struct Product { void m(); };
+template<class T = Product> T make();
+template<class... Args> Product many();
+}
+namespace handle = api;
+struct Product { void m(); };
+void defaults() { handle::make<>().m(); }
+void pack() { auto x = handle::many<int, double>(); x.m(); }`,
+  });
+
+  it('looks up defaults at the declaration and permits multiple arguments for a pack', () => {
+    const method = 'Method:main.cpp:api.Product.m#0';
+    expect(callTargets(result())).toEqual([
+      ['defaults', factory],
+      ['defaults', method],
+      ['pack', 'Function:main.cpp:many#0'],
+      ['pack', method],
+    ]);
   });
 });
