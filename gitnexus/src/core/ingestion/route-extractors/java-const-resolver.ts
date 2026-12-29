@@ -73,6 +73,15 @@ export interface JavaModuleConstants extends ModuleConstants {
   readonly javaDeclaredTypes: ReadonlySet<string>;
   /** Full type path → fields. A non-constant field still shadows an outer field. */
   readonly javaTypes: ReadonlyMap<string, ReadonlyMap<string, readonly Operand[] | null>>;
+  /** Full type path → what decides which member types it has and hands down. */
+  readonly javaHierarchy: ReadonlyMap<string, JavaTypeHeader>;
+}
+
+interface JavaTypeHeader {
+  /** Superclass and interfaces as written, without type arguments. */
+  readonly supertypes: readonly string[];
+  /** Whether a subtype inherits it as a member type (JLS 8.5). */
+  readonly inherited: 'always' | 'same-package' | 'never';
 }
 
 const JAVA_TYPE_DECLARATIONS = new Set([
@@ -99,14 +108,37 @@ function newJavaDeclarations(): JavaDeclarations {
   };
 }
 
-/** A package or import name consists only of identifier segments. Tree-sitter
- * excludes comments and gaps around the dots from those segments. */
+const NAME_PARTS = new Set([
+  'identifier',
+  'type_identifier',
+  'scoped_identifier',
+  'scoped_type_identifier',
+  'generic_type',
+]);
+
+/** The dotted name of a package, an import or a type, without the comments,
+ * annotations and type arguments that can stand between its segments. */
 function qualifiedName(node: Parser.SyntaxNode): string {
-  if (node.type !== 'scoped_identifier' && node.type !== 'scoped_type_identifier') return node.text;
-  return node
-    .descendantsOfType(['identifier', 'type_identifier'])
-    .map((part) => part.text)
-    .join('.');
+  const parts = node.namedChildren.filter((child) => NAME_PARTS.has(child.type));
+  return parts.length ? parts.map((part) => qualifiedName(part)).join('.') : node.text;
+}
+
+const JAVA_SUPERTYPE_CLAUSES = new Set(['superclass', 'super_interfaces', 'extends_interfaces']);
+
+function javaTypeHeader(type: Parser.SyntaxNode): JavaTypeHeader {
+  const supertypes = type.namedChildren
+    .filter((clause) => JAVA_SUPERTYPE_CLAUSES.has(clause.type))
+    .flatMap((clause) => clause.namedChildren)
+    .flatMap((child) => (child.type === 'type_list' ? child.namedChildren : [child]))
+    .filter((child) => !child.isExtra)
+    .map((child) => qualifiedName(child));
+  const outer = type.parent?.type;
+  const modifiers = type.namedChildren.find((c) => c.type === 'modifiers')?.children ?? [];
+  const has = (...names: string[]) => modifiers.some((c) => names.includes(c.type));
+  let inherited: JavaTypeHeader['inherited'] = has('private') ? 'never' : 'same-package';
+  if (outer === 'interface_body' || outer === 'annotation_type_body' || has('public', 'protected'))
+    inherited = 'always';
+  return { supertypes, inherited };
 }
 
 /** Only declarations directly under the compilation unit contribute to its package. */
@@ -325,6 +357,7 @@ export function extractJavaModuleConstants(tree: Parser.Tree): JavaModuleConstan
 
   const declarations = newJavaDeclarations();
   const javaTypes = new Map<string, Map<string, readonly Operand[] | null>>();
+  const javaHierarchy = new Map<string, JavaTypeHeader>();
 
   // Imports are direct children of the compilation unit.
   const walkImports = (node: Parser.SyntaxNode): void => {
@@ -442,6 +475,7 @@ export function extractJavaModuleConstants(tree: Parser.Tree): JavaModuleConstan
       const owner = enclosing ? `${enclosing}.${name}` : name;
       const fields = new Map<string, readonly Operand[] | null>();
       javaTypes.set(owner, fields);
+      javaHierarchy.set(owner, javaTypeHeader(child));
       const members = body.namedChildren.find((c) => c.type === 'enum_body_declarations') ?? body;
       for (const member of members.namedChildren) {
         if (member.type === 'field_declaration' || member.type === 'constant_declaration') {
@@ -464,6 +498,7 @@ export function extractJavaModuleConstants(tree: Parser.Tree): JavaModuleConstan
     javaPackageImports,
     topLevelDeclarations: declarations.javaTopLevelTypes,
     javaTypes,
+    javaHierarchy,
   };
 }
 
@@ -491,6 +526,14 @@ interface JavaFoldState {
   readonly index: JavaConstantIndex;
   readonly visited: Set<string>;
   readonly memo: Map<string, string>;
+  /** Member types looked up so far. An entry is null while its own lookup runs. */
+  readonly memberTypes: Map<string, JavaTypeRef | null | undefined>;
+}
+
+/** A type declaration: its file and its full path there. */
+interface JavaTypeRef {
+  readonly file: string;
+  readonly path: string;
 }
 
 // An index belongs to one prepared snapshot. An unprepared map may still gain
@@ -501,7 +544,7 @@ function newFoldState(
   repo: RepoConstants,
   index = preparedIndexes.get(repo) ?? buildJavaConstantIndex(repo),
 ): JavaFoldState {
-  return { repo, index, visited: new Set(), memo: new Map() };
+  return { repo, index, visited: new Set(), memo: new Map(), memberTypes: new Map() };
 }
 
 /** Missing facts mean unknown. Kotlin requires its own `packageName` before
@@ -514,6 +557,7 @@ function javaDeclarationsOf(mc: ModuleConstants | undefined): JavaModuleConstant
     !(facts.javaPublicTypes instanceof Set) ||
     !(facts.javaDeclaredTypes instanceof Set) ||
     !(facts.javaTypes instanceof Map) ||
+    !(facts.javaHierarchy instanceof Map) ||
     !Array.isArray(facts.javaPackageImports)
   ) {
     return null;
@@ -540,11 +584,150 @@ function packageTypesOf(repo: RepoConstants): JavaConstantIndex['byPackage'] {
   return byPackage;
 }
 
+/** The type that encloses `path`, or `''` for a top-level one. */
+const enclosingType = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf('.')));
+
+/** Whether a subtype declared in `javaPackage` inherits `member`. */
+function handsDown(member: JavaTypeRef, javaPackage: string, state: JavaFoldState): boolean {
+  const facts = javaDeclarationsOf(state.repo.get(member.file));
+  const inherited = facts?.javaHierarchy.get(member.path)?.inherited;
+  return (
+    inherited === 'always' || (inherited === 'same-package' && facts?.javaPackage === javaPackage)
+  );
+}
+
+/**
+ * The member type `name` that `type` inherits (JLS 8.5). Null when it cannot be told: two
+ * supertypes hand down different ones, or a supertype is not indexed while some indexed type has a
+ * member of that name.
+ */
+function inheritedType(
+  type: JavaTypeRef,
+  name: string,
+  state: JavaFoldState,
+): JavaTypeRef | null | undefined {
+  if (!state.index.memberTypeNames.has(name)) return undefined;
+  const facts = javaDeclarationsOf(state.repo.get(type.file));
+  const header = facts?.javaHierarchy.get(type.path);
+  if (!facts || !header) return null;
+  let found: JavaTypeRef | undefined;
+  let unknown = false;
+  for (const written of header.supertypes) {
+    const supertype = typeNamed(type.file, enclosingType(type.path), written, state);
+    const member = supertype ? memberType(supertype, name, state) : null;
+    if (member === null) unknown = true;
+    if (!member || !handsDown(member, facts.javaPackage, state)) continue;
+    if (found && (found.file !== member.file || found.path !== member.path)) return null;
+    found = member;
+  }
+  return found ?? (unknown ? null : undefined);
+}
+
+/** The member type `name` of `type`: its own, else the one it inherits. */
+function memberType(
+  type: JavaTypeRef,
+  name: string,
+  state: JavaFoldState,
+): JavaTypeRef | null | undefined {
+  const path = `${type.path}.${name}`;
+  if (javaDeclarationsOf(state.repo.get(type.file))?.javaHierarchy.has(path)) {
+    return { file: type.file, path };
+  }
+  const key = `${type.file}::${path}`;
+  if (state.memberTypes.has(key)) return state.memberTypes.get(key);
+  state.memberTypes.set(key, null);
+  const inherited = inheritedType(type, name, state);
+  state.memberTypes.set(key, inherited);
+  return inherited;
+}
+
+/** The type a supertype clause names, seen from inside `scope`. */
+function typeNamed(
+  file: string,
+  scope: string,
+  name: string,
+  state: JavaFoldState,
+): JavaTypeRef | null | undefined {
+  const facts = javaDeclarationsOf(state.repo.get(file));
+  if (!facts) return undefined;
+  const [head, ...members] = name.split('.');
+  let type: JavaTypeRef | null | undefined;
+  for (let at = scope; at && type === undefined; at = enclosingType(at)) {
+    type = memberType({ file, path: at }, head, state);
+  }
+  if (type === undefined && facts.javaTopLevelTypes.has(head)) type = { file, path: head };
+  if (type !== undefined) return memberPath(type, members, state);
+  const imported = facts.imports.get(head);
+  if (imported) {
+    // A static import names the member after its class: `a.b.C` and `C.Member`.
+    const member = imported.originalName.indexOf('.');
+    const suffix = member < 0 ? '' : imported.originalName.slice(member);
+    return typeOfFullName(`${imported.module}${suffix}.${members.join('.')}`, state);
+  }
+  const packaged = packageType(facts, head, state);
+  if (packaged === undefined) return typeOfFullName(name, state);
+  return packaged && memberPath({ file: packaged, path: head }, members, state);
+}
+
+/** Follow `members` from `type`, inherited ones included. */
+function memberPath(
+  type: JavaTypeRef | null | undefined,
+  members: readonly string[],
+  state: JavaFoldState,
+): JavaTypeRef | null | undefined {
+  return members.reduce((outer, name) => outer && memberType(outer, name, state), type);
+}
+
+function typeOfFullName(name: string, state: JavaFoldState): JavaTypeRef | null | undefined {
+  const parts = name.split('.').filter(Boolean);
+  for (let cut = 1; cut < parts.length; cut++) {
+    const types = state.index.byPackage.get(parts.slice(0, cut).join('.'));
+    const file = types?.get(parts[cut]);
+    if (file === undefined) continue;
+    return file && memberPath({ file, path: parts[cut] }, parts.slice(cut + 1), state);
+  }
+  return undefined;
+}
+
+/** Whether a type around the name may inherit `head`, which would come before a package import. */
+function mayInherit(
+  fileKey: string,
+  facts: JavaModuleConstants,
+  owner: string | undefined,
+  head: string,
+  state: JavaFoldState,
+): boolean {
+  // Without a lexical site, the name can be in any type of the file.
+  const around = owner === undefined ? [...facts.javaHierarchy.keys()] : [];
+  for (let scope = owner; scope; scope = enclosingType(scope)) around.push(scope);
+  return around.some((path) => inheritedType({ file: fileKey, path }, head, state) !== undefined);
+}
+
 /**
  * Match a declared package and top-level name, independent of the source path. A type of the
  * file's own package shadows one that a package import supplies (JLS 6.4.1), and that import
  * supplies public types only (JLS 7.5.2).
  */
+function packageType(
+  facts: JavaModuleConstants,
+  typeName: string,
+  state: JavaFoldState,
+): string | null | undefined {
+  // Types of the unnamed package are not indexed, so a competing one would go unseen.
+  if (facts.javaPackage === '') return undefined;
+  const { byPackage } = state.index;
+  const own = byPackage.get(facts.javaPackage)?.get(typeName);
+  if (own !== undefined) return own;
+  const imported = new Set<string | null>();
+  for (const name of facts.javaPackageImports) {
+    const file = byPackage.get(name)?.get(typeName);
+    if (file === undefined) continue;
+    const types = file === null ? null : javaDeclarationsOf(state.repo.get(file));
+    if (!types || types.javaPublicTypes.has(typeName)) imported.add(file);
+  }
+  return imported.size > 1 ? null : [...imported][0];
+}
+
 function packageTypeFile(
   fileKey: string,
   typeName: string,
@@ -563,17 +746,9 @@ function packageTypeFile(
       unfoldableDeclarationsOf(mc).has(typeName))
   )
     return undefined;
-  const { byPackage } = state.index;
-  const own = byPackage.get(facts.javaPackage)?.get(typeName);
-  if (own !== undefined) return own;
-  const imported = new Set<string | null>();
-  for (const name of facts.javaPackageImports) {
-    const file = byPackage.get(name)?.get(typeName);
-    if (file === undefined) continue;
-    const types = file === null ? null : javaDeclarationsOf(state.repo.get(file));
-    if (!types || types.javaPublicTypes.has(typeName)) imported.add(file);
-  }
-  return imported.size > 1 ? null : [...imported][0];
+  const target = packageType(facts, typeName, state);
+  const own = state.index.byPackage.get(facts.javaPackage)?.has(typeName);
+  return target && !own && mayInherit(fileKey, facts, owner, typeName, state) ? null : target;
 }
 
 /** An explicit import binds the head even when the member cannot be folded. */
@@ -610,18 +785,22 @@ function resolvePackageMember(
  * Only an unbound name (undefined) can be looked up outside these scopes.
  */
 function localFieldOwner(
+  fileKey: string,
   facts: JavaModuleConstants,
   owner: string | undefined,
   name: string,
-): string | null | undefined {
+  state: JavaFoldState,
+): JavaTypeRef | null | undefined {
   const dot = name.indexOf('.');
   const head = dot < 0 ? name : name.slice(0, dot);
   const qualifier = name.slice(0, name.lastIndexOf('.'));
-  for (let scope = owner; scope; scope = scope.slice(0, Math.max(0, scope.lastIndexOf('.')))) {
-    if (facts.javaTypes.get(scope)?.has(head)) return dot < 0 ? scope : null;
-    if (dot > 0 && facts.javaTypes.has(`${scope}.${head}`)) return `${scope}.${qualifier}`;
+  for (let scope = owner; scope; scope = enclosingType(scope)) {
+    const type = { file: fileKey, path: scope };
+    if (facts.javaTypes.get(scope)?.has(head)) return dot < 0 ? type : null;
+    const member = dot > 0 && memberType(type, head, state);
+    if (member) return { ...member, path: member.path + qualifier.slice(head.length) };
   }
-  if (dot > 0 && facts.javaTopLevelTypes.has(head)) return qualifier;
+  if (dot > 0 && facts.javaTopLevelTypes.has(head)) return { file: fileKey, path: qualifier };
   return undefined;
 }
 
@@ -675,14 +854,15 @@ function computeJavaFold(
   const mc = state.repo.get(fileKey);
   const facts = javaDeclarationsOf(mc);
   if (facts) {
-    const declaring = localFieldOwner(facts, owner, name);
+    const declaring = localFieldOwner(fileKey, facts, owner, name, state);
     if (declaring === null) return null;
     if (declaring !== undefined) {
+      const { file, path } = declaring;
       const field = name.slice(name.lastIndexOf('.') + 1);
-      const operands = facts.javaTypes.get(declaring)?.get(field);
+      const operands = javaDeclarationsOf(state.repo.get(file))?.javaTypes.get(path)?.get(field);
       if (!operands) return null;
       if (operands.length === 1 && operands[0].kind === 'literal') return operands[0].value;
-      return foldOperands(fileKey, operands, state, depth + 1, declaring);
+      return foldOperands(file, operands, state, depth + 1, path);
     }
   }
 
@@ -800,6 +980,8 @@ function directJavaMembers(target: ModuleConstants, classSimple: string): Set<st
 export interface JavaConstantIndex {
   readonly keys: ReadonlySet<string>;
   readonly byPackage: ReadonlyMap<string, ReadonlyMap<string, string | null>>;
+  /** Simple names of the types declared inside another one. */
+  readonly memberTypeNames: ReadonlySet<string>;
   /** Every resolvable path suffix as a dotted module name; null means ambiguous. */
   readonly byModule: ReadonlyMap<string, string | null>;
   /** Direct members by constant-defining file, built once for all importers. */
@@ -831,7 +1013,24 @@ export function buildJavaConstantIndex(repo: RepoConstants): JavaConstantIndex {
       else if (existing !== key) byModule.set(moduleName, null);
     }
   }
-  return { keys, byModule, membersByFile, byPackage: packageTypesOf(repo) };
+  return {
+    keys,
+    byModule,
+    membersByFile,
+    byPackage: packageTypesOf(repo),
+    memberTypeNames: memberTypeNamesOf(repo),
+  };
+}
+
+function memberTypeNamesOf(repo: RepoConstants): Set<string> {
+  const names = new Set<string>();
+  for (const mc of repo.values()) {
+    for (const path of javaDeclarationsOf(mc)?.javaHierarchy.keys() ?? []) {
+      const dot = path.lastIndexOf('.');
+      if (dot > 0) names.add(path.slice(dot + 1));
+    }
+  }
+  return names;
 }
 
 export function expandJavaWildcardStaticImports(

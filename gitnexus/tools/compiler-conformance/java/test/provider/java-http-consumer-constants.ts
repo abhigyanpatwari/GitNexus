@@ -137,6 +137,36 @@ public class ${name} {
     }
   });
 
+  it('leaves out a call whose class can inherit a type of the imported name', async () => {
+    const root = path.join(tmpDir, 'src/main/java/com/example');
+    const files = {
+      'paths/Paths.java':
+        'package com.example.paths;\npublic class Paths { public static final String ORDERS = "/imported"; }\n',
+      'web/Base.java':
+        'package com.example.web;\nclass Base { static class Paths { static final String ORDERS = "/inherited"; } }\n',
+    };
+    const caller = (name: string, header: string) => `package com.example.web;
+import com.example.paths.*;
+import org.springframework.web.client.RestTemplate;
+class ${name} ${header} {
+  String call(RestTemplate rest) { return rest.getForObject(Paths.ORDERS, String.class); }
+}
+`;
+    for (const [rel, source] of Object.entries({
+      ...files,
+      'web/Free.java': caller('Free', ''),
+      'web/Sub.java': caller('Sub', 'extends Base'),
+    })) {
+      fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
+      fs.writeFileSync(path.join(root, rel), source);
+    }
+    const consumers = (await extractHttpContracts(tmpDir)).filter((c) => c.role === 'consumer');
+    assert.deepEqual(
+      consumers.map((c) => [c.contractId, path.basename(c.symbolRef.filePath)]),
+      [['http::GET::/imported', 'Free.java']],
+    );
+  });
+
   it('rejects unsupported runtime expressions and ambiguous partial concats conservatively', async () => {
     const dir = path.join(tmpDir, 'const-negative');
     fs.mkdirSync(path.join(dir, 'src'), { recursive: true });

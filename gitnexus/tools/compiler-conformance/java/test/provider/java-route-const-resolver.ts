@@ -1391,6 +1391,24 @@ public class Consts { static final String X = Objects.toString(null); }`,
     }
   });
 
+  it('floors to skip without a lexical site when a type of the file can inherit the name', () => {
+    const imported = 'src/main/java/shared/Consts.java';
+    const other = 'src/main/java/probe7/Other.java';
+    for (const [header, value] of [
+      ['public class B3', '/shared'],
+      ['public class B3 {} class C extends Other', null],
+    ] as const) {
+      const repo = repoOf({
+        [imported]:
+          'package shared; public class Consts { public static final String X = "/shared"; }',
+        [other]:
+          'package probe7; class Other { static class Consts { static final String X = "/other"; } }',
+        [CTL]: `package probe7;\nimport shared.*;\n${header} {}`,
+      });
+      assert.equal(resolveJavaConstant(CTL, 'Consts.X', repo), value);
+    }
+  });
+
   it('lets a type declared in the referring file shadow the package type', () => {
     const shadowing = (field: string) =>
       repoOf({

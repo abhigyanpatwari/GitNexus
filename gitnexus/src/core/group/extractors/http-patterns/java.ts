@@ -1094,9 +1094,10 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
 
     // Only the AST can distinguish top-level types from a nested class or a
     // mention in a comment. Confirm potential collisions regardless of file order.
+    // A type without constants counts too: a class can inherit one through it.
     const check = new Set<string>();
     for (const mc of constants.values()) {
-      if (!mc.javaPackage || (!mc.literals.size && !mc.exprs.size)) continue;
+      if (!mc.javaPackage) continue;
       for (const type of mc.javaTopLevelTypes) {
         for (const path of candidates.get(type) ?? []) check.add(path);
         candidates.delete(type);
