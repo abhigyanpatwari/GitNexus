@@ -450,6 +450,7 @@ describe('switching repos while a reply streams (#432 review)', () => {
   });
 
   it('switchRepo aborts the reply before connecting, so nothing of it lands meanwhile', async () => {
+    stream.chunkAfterAbort = true;
     const historyB = turn('question for b', 'answer for b', 10);
     save(REPO_B, historyB);
     let finishConnect: () => void = () => {};

@@ -7,7 +7,12 @@ import {
   UPDATE_DISMISSED_VERSION_KEY,
   UPDATE_INFO_REFETCH_MS,
 } from '../../src/config/ui-constants';
-import type { ConnectResult, ServerInfo } from '../../src/services/backend-client';
+import {
+  getBackendUrl,
+  setBackendUrl,
+  type ConnectResult,
+  type ServerInfo,
+} from '../../src/services/backend-client';
 
 const appStateConfig = vi.hoisted(() => ({
   initialViewMode: 'onboarding' as 'onboarding' | 'loading' | 'exploring',
@@ -103,7 +108,7 @@ vi.mock('../../src/components/DropZone', () => ({
   }: {
     onServerConnect: (result: ConnectResult, serverUrl: string) => Promise<void>;
   }) => (
-    <button onClick={() => void onServerConnect(connectResult, 'http://localhost:4747')}>
+    <button onClick={() => void onServerConnect(connectResult, getBackendUrl())}>
       Connect test backend
     </button>
   ),
@@ -374,18 +379,23 @@ describe('chat history on connect (#432)', () => {
   });
 
   it('restores the history of the connected index, branch included (#3199)', async () => {
-    render(<App />);
-    await connectBackend();
+    const previousUrl = getBackendUrl();
+    const serverUrl = 'https://index.example.test';
+    // The mock DropZone skips connectToServer, which normally sets this URL.
+    setBackendUrl(serverUrl);
+    try {
+      render(<App />);
+      await connectBackend();
 
-    // Two indexes of one repo path differ only by branch, so the branch must
-    // reach the key here as it does on a repo switch. The server URL is pinned
-    // too: an empty one yields an empty key, which disables chat history.
-    await waitFor(() =>
-      expect(chatMocks.restoreChatHistory).toHaveBeenCalledWith(
-        'http://localhost:4747',
-        '/workspace/demo',
-        'release',
-      ),
-    );
+      await waitFor(() =>
+        expect(chatMocks.restoreChatHistory).toHaveBeenCalledWith(
+          serverUrl,
+          '/workspace/demo',
+          'release',
+        ),
+      );
+    } finally {
+      setBackendUrl(previousUrl);
+    }
   });
 });
