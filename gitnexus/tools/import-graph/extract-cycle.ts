@@ -64,7 +64,7 @@ function dependencies(body: t.Statement[], move: t.Statement, text: string, name
   if (['eval', 'require', '__filename', '__dirname'].some((name) => used.has(name))) return;
   const others = body.filter((s) => s !== move && !t.isImportDeclaration(s));
   if (!others.every((s) => independent(s, used))) return;
-  const remaining = others.flatMap(collectDescendants);
+  const remaining = others.flatMap((statement) => collectDescendants(statement));
   const retained = identifierNames(remaining);
   // A re-export cannot serve direct eval. A local import is read-only, even
   // when a nested function assigns through a pattern or a loop target.
