@@ -66,6 +66,7 @@ this path to preserve signature-specific call edges across cache serialization.
 | Java        | Interface/override families, overloads, deep public fields, reserved names                         |
 | JavaScript  | Inheritance, inferred deep fields, escaped exports, aliases and shorthand                          |
 | Kotlin      | Override families, typed callable references, escaped overloads, property writes                   |
+| Lua         | Local function call chains; comments and table keys of the same spelling stay untouched            |
 | Objective-C | Protocol selectors, accessors, deep chains, ivars and same-named C symbols                         |
 | PHP         | Case-insensitive methods/functions, case-sensitive properties, grouped imports                     |
 | Python      | Override families, deep fields, aliases, Unicode names, dynamic attribute safety                   |
@@ -76,7 +77,7 @@ this path to preserve signature-specific call edges across cache serialization.
 | Vue         | Script/template/CSS references, components, cross-file calls, opaque raw blocks                    |
 | Zig         | Typed container fields, import aliases and call chains                                             |
 
-C, COBOL and Zig do not have class polymorphism matching the OO cases. Their
+C, COBOL, Lua and Zig do not have class polymorphism matching the OO cases. Their
 fixtures exercise their own callable, program, or container semantics. Vue
 fixtures additionally cover its embedded and template name surfaces.
 

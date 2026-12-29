@@ -33,6 +33,7 @@ describe('Query compilation smoke tests', () => {
     [SupportedLanguages.Kotlin]: 'Test.kt',
     [SupportedLanguages.Swift]: 'test.swift',
     [SupportedLanguages.Dart]: 'test.dart',
+    [SupportedLanguages.Lua]: 'test.lua',
     [SupportedLanguages.R]: 'test.R',
   };
 

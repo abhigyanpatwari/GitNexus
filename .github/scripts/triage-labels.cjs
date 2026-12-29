@@ -151,6 +151,7 @@ const languages = {
   java: 'Java',
   javascript: 'JavaScript',
   kotlin: 'Kotlin',
+  lua: 'Lua',
   'objective-c': 'Objective-C',
   php: 'PHP',
   python: 'Python',

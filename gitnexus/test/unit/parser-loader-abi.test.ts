@@ -15,7 +15,7 @@ import { isOptionalGrammarRequired } from '../helpers/optional-grammar.js';
  *
  *   - Required grammars MUST load and parse — an ABI-incompatible native
  *     binding (the #1242-class failure) fails here loudly.
- *   - Optional / vendored grammars (swift/dart/kotlin) must either load OR
+ *   - Optional / vendored grammars (swift/dart/kotlin/zig/lua) must either load OR
  *     cleanly report unavailable — never hard-crash the process.
  *
  * Swift is prebuilt-only (no introspectable parser.c) so the static Python
@@ -114,6 +114,11 @@ const SMOKE_CASES: Record<string, SmokeCase> = {
     snippet: 'void main() {}\n',
     rootType: 'program',
   },
+  [SupportedLanguages.Lua]: {
+    language: SupportedLanguages.Lua,
+    snippet: 'local x = 1\n',
+    rootType: 'chunk',
+  },
   [SupportedLanguages.Kotlin]: {
     language: SupportedLanguages.Kotlin,
     snippet: 'fun main() {}\n',
@@ -182,4 +187,73 @@ describe('parser-loader ABI load-smoke (#1922)', () => {
       expect(tree.rootNode.type).toBe(testCase.rootType);
     });
   }
+
+  it('repeatedly creates and parses Lua parsers without stale scanner state', () => {
+    let grammar: unknown;
+    try {
+      grammar = getLanguageGrammar(SupportedLanguages.Lua);
+    } catch (err) {
+      // Lua is a user-skippable vendored grammar. Match the matrix contract:
+      // only skip when Lua is not marked required on this runner AND the
+      // loader reported the clean optional-unavailable error.
+      if (!isOptionalGrammarRequired(SupportedLanguages.Lua)) {
+        expect(err).toBeInstanceOf(Error);
+        expect((err as Error).message).toContain('Unsupported language: lua');
+        return;
+      }
+      throw err;
+    }
+
+    const longEquals = '='.repeat(300);
+    for (let i = 0; i < 16; i += 1) {
+      const parser = new Parser();
+      parser.setLanguage(grammar as Parameters<Parser['setLanguage']>[0]);
+      const snippet =
+        i % 2 === 0
+          ? 'local x = "lua"\n'
+          : `-- comment\nlocal x = [${longEquals}[lua]${longEquals}]\n`;
+      const tree = parser.parse(snippet);
+      expect(tree.rootNode.type).toBe('chunk');
+      expect(tree.rootNode.hasError).toBe(false);
+    }
+  });
+
+  it('accepts LF and CRLF newlines escaped inside short strings and CR-only short comments', () => {
+    let grammar: unknown;
+    try {
+      grammar = getLanguageGrammar(SupportedLanguages.Lua);
+    } catch (err) {
+      if (!isOptionalGrammarRequired(SupportedLanguages.Lua)) {
+        expect(err).toBeInstanceOf(Error);
+        expect((err as Error).message).toContain('Unsupported language: lua');
+        return;
+      }
+      throw err;
+    }
+
+    const lf = String.fromCharCode(10);
+    const cr = String.fromCharCode(13);
+    const crlf = String.fromCharCode(13, 10);
+    const snippets = [
+      `local value = "line\\${lf}continued"${lf}`,
+      `local value = 'line\\${lf}continued'${lf}`,
+      `local value = "line\\${crlf}continued"${crlf}`,
+      `local value = 'line\\${crlf}continued'${crlf}`,
+      `-- short comment with bare CR${cr}local after_cr = 1${cr}`,
+    ];
+    for (const snippet of snippets) {
+      const parser = new Parser();
+      parser.setLanguage(grammar as Parameters<Parser['setLanguage']>[0]);
+      const tree = parser.parse(snippet);
+      expect(tree.rootNode.type).toBe('chunk');
+      expect(tree.rootNode.hasError).toBe(false);
+    }
+    // Verify the statement after a CR-only short comment is parsed as code, not swallowed into the comment.
+    const crParser = new Parser();
+    crParser.setLanguage(grammar as Parameters<Parser['setLanguage']>[0]);
+    const crTree = crParser.parse(`-- comment${cr}local ok = 42${cr}`);
+    expect(crTree.rootNode.namedChildren.some((c) => c.type === 'local_variable_declaration')).toBe(
+      true,
+    );
+  });
 });

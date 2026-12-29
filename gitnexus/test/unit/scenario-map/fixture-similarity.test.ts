@@ -72,6 +72,7 @@ const LANGUAGE_FIXTURES: Record<
   ruby: ['rb', 'def twice(x)\n  return x + x\nend'],
   swift: ['swift', 'func twice(_ x: Int) -> Int { return x + x }'],
   dart: ['dart', 'int twice(int x) { return x + x; }'],
+  lua: ['lua', 'function twice(x)\n  return x + x\nend\n'],
   zig: ['zig', 'fn twice(x: i32) i32 { return x + x; }'],
   'objective-c': [
     'm',

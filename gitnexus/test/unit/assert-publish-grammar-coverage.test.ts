@@ -186,6 +186,7 @@ describe('real repo publish-safety (lean files + 6/6 prebuilds)', () => {
     'tree-sitter-c',
     'tree-sitter-dart',
     'tree-sitter-kotlin',
+    'tree-sitter-lua',
     'tree-sitter-objc',
     'tree-sitter-proto',
     'tree-sitter-swift',
