@@ -31,7 +31,7 @@ import {
   resolveHostAnalysisResources,
 } from '../core/analysis-host-resources.js';
 import { projectPreparedAnalysisHandoff } from '../core/analysis-phase-supervisor.js';
-import type { ContinueMessage, GraphPreparedMessage } from './analyze-worker-protocol.js';
+import type { ContinueMessage, GraphPreparedMessage } from '../core/analyze-worker-protocol.js';
 import { loadAnalyzeConfig } from '../cli/analyze-config.js';
 import type { RouteHookConfig } from '../core/ingestion/language-provider.js';
 import { isTerminalJobStatus, type JobManager } from './analyze-job.js';

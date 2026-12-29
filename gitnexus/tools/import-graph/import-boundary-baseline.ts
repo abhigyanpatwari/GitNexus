@@ -1,47 +1,12 @@
 import { COMPUTED_IMPORT, COMPUTED_REQUIRE, describeUnresolved } from './source-import-graph.js';
 
-// The tests compare each list exactly. Remove an entry when its cause is fixed.
 export const LOWER_LAYER = 'core';
 export const UPPER_LAYERS: readonly string[] = ['cli', 'mcp', 'server'];
-
-/** The edge entering an interface layer, even when several paths share it. */
-export const BASELINE_LAYER_VIOLATIONS: readonly string[] = [
-  'core/auto-sync/analysis-worker-launch.ts -> server/analyze-worker-protocol.ts (type-only)',
-  'core/auto-sync/repo.ts -> server/git-clone.ts (static)',
-  'core/auto-sync/runner.ts -> server/git-clone.ts (static)',
-  'core/lbug/pool-adapter.ts -> mcp/stdio-capture.ts (static)',
-  'core/lbug/query-memory-guard.ts -> mcp/stdio-capture.ts (static)',
-  'core/run-analyze.ts -> cli/ai-context.ts (deferred)',
-];
-
-/** Static initialization cycles, each rooted at its smallest file and closed back onto it. */
-export const BASELINE_INITIALIZATION_CYCLES: readonly string[] = [
-  'core/content-retention.ts > storage/repo-meta.ts > storage/storage-resolver.ts > core/content-retention.ts',
-  'core/ingestion/languages/cpp: adl.ts > callable-bindings.ts > file-local-linkage.ts > inline-namespaces.ts > conversion-rank.ts > standard-conversions.ts > member-lookup.ts > adl.ts',
-  'core/ingestion/languages/cpp: adl.ts > callable-bindings.ts > file-local-linkage.ts > inline-namespaces.ts > conversion-rank.ts > user-defined-conversions.ts > member-lookup.ts > adl.ts',
-  'core/ingestion/languages/cpp: adl.ts > callable-bindings.ts > file-local-linkage.ts > inline-namespaces.ts > conversion-rank.ts > user-defined-conversions.ts > standard-conversions.ts > member-lookup.ts > adl.ts',
-  'core/ingestion/languages/cpp: adl.ts > callable-bindings.ts > inline-namespaces.ts > conversion-rank.ts > standard-conversions.ts > member-lookup.ts > adl.ts',
-  'core/ingestion/languages/cpp: adl.ts > callable-bindings.ts > inline-namespaces.ts > conversion-rank.ts > user-defined-conversions.ts > member-lookup.ts > adl.ts',
-  'core/ingestion/languages/cpp: adl.ts > callable-bindings.ts > inline-namespaces.ts > conversion-rank.ts > user-defined-conversions.ts > standard-conversions.ts > member-lookup.ts > adl.ts',
-  'core/ingestion/languages/cpp: adl.ts > inline-namespaces.ts > conversion-rank.ts > standard-conversions.ts > member-lookup.ts > adl.ts',
-  'core/ingestion/languages/cpp: adl.ts > inline-namespaces.ts > conversion-rank.ts > user-defined-conversions.ts > member-lookup.ts > adl.ts',
-  'core/ingestion/languages/cpp: adl.ts > inline-namespaces.ts > conversion-rank.ts > user-defined-conversions.ts > standard-conversions.ts > member-lookup.ts > adl.ts',
-  'core/ingestion/languages/cpp: callable-bindings.ts > file-local-linkage.ts > inline-namespaces.ts > callable-bindings.ts',
-  'core/ingestion/languages/cpp: callable-bindings.ts > inline-namespaces.ts > callable-bindings.ts',
-  'core/ingestion/languages/cpp: conversion-rank.ts > standard-conversions.ts > member-lookup.ts > conversion-rank.ts',
-  'core/ingestion/languages/cpp: conversion-rank.ts > user-defined-conversions.ts > member-lookup.ts > conversion-rank.ts',
-  'core/ingestion/languages/cpp: conversion-rank.ts > user-defined-conversions.ts > standard-conversions.ts > member-lookup.ts > conversion-rank.ts',
-  'core/ingestion/languages/csharp: arity-metadata.ts > nullable-heritage.ts > qualified-type-names.ts > constructor-overload.ts > constructor-casts.ts > constructor-arguments.ts > arity-metadata.ts',
-  'core/ingestion/languages/r: import-target.ts > namespace-imports.ts > import-target.ts',
-  'core/ingestion/languages/r: import-target.ts > package-config.ts > namespace-imports.ts > import-target.ts',
-  'core/ingestion/languages/rust: import-target.ts > simple-hooks.ts > import-target.ts',
-  'core/ingestion/languages/typescript: local-loaders.ts > param-destructuring.ts > module-kind.ts > local-loaders.ts',
-];
 
 const grammar = (key: string, call = '_require(this.packageName)') =>
   ['core/tree-sitter/grammar-sources.ts', COMPUTED_REQUIRE, `[${key}] ${call}`] as const;
 
-// File, unresolved specifier or computed marker, and the exact computed call that lint and CI match.
+// Only unresolved loads have exceptions. CI matches every occurrence and rejects stale entries.
 const unresolved = [
   ['cli/resolve-invocation.ts', '../../hooks/claude/resolve-analyze-cmd.cjs'],
   ['cli/watch-backend.ts', COMPUTED_IMPORT, 'import(entry)'],

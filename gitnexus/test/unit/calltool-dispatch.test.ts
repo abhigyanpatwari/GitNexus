@@ -8,7 +8,7 @@
  * the dispatch and error handling logic in isolation.
  */
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from 'vitest';
-import { generateGitNexusContent } from '../../src/cli/ai-context.js';
+import { generateGitNexusContent } from '../../src/instructions/ai-context.js';
 import type { StalenessInfo } from '../../src/core/git-staleness.js';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import fsPromises from 'fs/promises';

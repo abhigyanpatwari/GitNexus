@@ -1384,7 +1384,7 @@ async function needsInstructionRefresh(
 ): Promise<boolean> {
   if (options.registryName) return true;
   if (!options.instructionFile || options.skipAgentsMd) return false;
-  const { hasInstructionBlock } = await import('../cli/ai-context.js');
+  const { hasInstructionBlock } = await import('../instructions/ai-context.js');
   return !(await hasInstructionBlock(path.join(repoPath, options.instructionFile)));
 }
 
@@ -3348,7 +3348,7 @@ async function runFullAnalysisInner(
         }
         if (!placement.branch && (await needsInstructionRefresh(repoPath, options))) {
           try {
-            const { generateAIContextFiles } = await import('../cli/ai-context.js');
+            const { generateAIContextFiles } = await import('../instructions/ai-context.js');
             await generateAIContextFiles(
               repoPath,
               storagePath,
@@ -6755,7 +6755,7 @@ async function runFullAnalysisInner(
     // must not churn the repo's committed AGENTS.md with branch-specific stats.
     if (!placement.branch) {
       try {
-        const { generateAIContextFiles } = await import('../cli/ai-context.js');
+        const { generateAIContextFiles } = await import('../instructions/ai-context.js');
         await generateAIContextFiles(
           repoPath,
           storagePath,

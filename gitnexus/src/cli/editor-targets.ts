@@ -310,15 +310,8 @@ export function pluginFileTarget(id: EditorId, home?: string): PluginFileTarget 
   return t;
 }
 
-/**
- * True when err is a Node fs error with code ENOENT (file/dir absent).
- * Shared by setup and uninstall: both must swallow ONLY absence when reading
- * editor configs — any other read/stat failure (EACCES, EIO) is surfaced so an
- * unreadable config is never treated as empty and rewritten gitnexus-only.
- */
-export function isEnoent(err: unknown): boolean {
-  return (err as NodeJS.ErrnoException)?.code === 'ENOENT';
-}
+// Setup and uninstall must surface permission and I/O failures when reading editor configs.
+export { isEnoent } from '../lib/utils.js';
 
 /**
  * Detect indentation style from file content so JSONC edits preserve the file's

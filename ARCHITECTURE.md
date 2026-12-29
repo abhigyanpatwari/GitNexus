@@ -20,7 +20,7 @@ Inside `gitnexus/src`, the CLI, MCP server and HTTP server depend on the core en
 - **Layer dependencies.** No path from `core/` may enter `cli/`, `mcp/` or `server/`, even through another directory or a type-only or deferred import. Paths that share the same edge into an interface count as one violation.
 - **Initialization cycles.** Only static loads count. A deferred load or an import erased by TypeScript cannot close a cycle.
 
-The [baseline](gitnexus/tools/import-graph/import-boundary-baseline.ts) records each existing violation and each load the scanner cannot resolve. It identifies computed loads by their call expression and, for table entries, their computed key. When you fix a violation or remove a load, delete its entry. The test reports both additions and stale entries.
+The rules allow no layer violations or static initialization cycles. The [baseline](gitnexus/tools/import-graph/import-boundary-baseline.ts) lists only loads the scanner cannot resolve. It identifies computed loads by their call expression and, for table entries, their computed key. Remove an entry when you make the load resolvable or delete it. The test reports both additions and stale entries.
 
 The editor rules `gitnexus/import-layer-boundary` and `gitnexus/no-static-import-cycle` share the [scanner](gitnexus/tools/import-graph/source-import-graph.ts) with these tests. They check unsaved text against the other files on disk. Install dependencies at the repository root and in `gitnexus/` before running ESLint.
 

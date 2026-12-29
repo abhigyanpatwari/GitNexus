@@ -31,7 +31,7 @@ import {
   runGitForTest,
   withWindowsLongPaths,
   getRemoteOriginUrl as serverGetRemoteOriginUrl,
-} from '../../src/server/git-clone.js';
+} from '../../src/core/git-clone.js';
 import path from 'node:path';
 import os from 'node:os';
 import fs from 'node:fs/promises';

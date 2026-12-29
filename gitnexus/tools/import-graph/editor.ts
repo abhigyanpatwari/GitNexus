@@ -142,7 +142,6 @@ export function analyse(
   files: ReadonlyMap<string, FileImports>,
 ) {
   const edges = [...files.values()].flatMap((entry) => entry.edges);
-  const acceptedEdges = new Set(baseline.BASELINE_LAYER_VIOLATIONS);
   const layers = scanner.analyzeLayers(edges, baseline.LOWER_LAYER, baseline.UPPER_LAYERS);
   const { cycles, error: cycleError } = scanner.searchInitializationCycles(edges);
   const plan = planCycleFixes(cycles, files, root, sources);
@@ -153,7 +152,6 @@ export function analyse(
   }
   return {
     ...layers,
-    violations: layers.violations.filter((e) => !acceptedEdges.has(scanner.describeEdge(e))),
     cycleError,
     ...plan,
     fixableImporters: [...candidates],

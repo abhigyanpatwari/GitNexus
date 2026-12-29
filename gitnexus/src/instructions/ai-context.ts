@@ -12,18 +12,18 @@ import { storeRootOfCheckoutSlot } from '../storage/shared-store.js';
 import fs from 'fs/promises';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { type GeneratedSkillInfo } from './generated-skill.js';
+import type { GeneratedSkillInfo } from './generated-skill.js';
 import { STANDARD_SKILL_CATALOG } from './standard-skills.js';
-import { isEnoent } from './editor-targets.js';
-import { selectedInstructionFiles, type InstructionFile } from './analyze-options.js';
+import { isEnoent } from '../lib/utils.js';
+import { selectedInstructionFiles, type InstructionFile } from './instruction-files.js';
 import {
   MCP_REPO_SELECTOR,
   regressionReviewGuidance,
   renderToolUsagePolicy,
-} from '../mcp/tool-usage-policy.js';
+} from './tool-usage-policy.js';
 import { logger } from '../core/logger.js';
 
-export { markdownSafeBranch } from '../mcp/tool-usage-policy.js';
+export { markdownSafeBranch } from './tool-usage-policy.js';
 
 // ESM equivalent of __dirname
 const __filename = fileURLToPath(import.meta.url);

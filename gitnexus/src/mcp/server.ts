@@ -35,7 +35,7 @@ import {
 import { installGlobalStdoutSentinel } from './stdio-context.js';
 import type { LocalBackend, McpToolCallContext } from './local/local-backend.js';
 import { getResourceDefinitions, getResourceTemplates, readResource } from './resources.js';
-import { mcpServerInstructions } from './tool-usage-policy.js';
+import { mcpServerInstructions } from '../instructions/tool-usage-policy.js';
 import {
   assertMcpReadOnlyResource,
   assertMcpReadOnlyToolCall,

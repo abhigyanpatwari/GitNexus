@@ -6,7 +6,7 @@
  * No longer depends on cwd — works from any directory.
  *
  * IMPORTANT: this module's static-import closure is intentionally tiny
- * (one chain: `mcp/stdio-context.js` → `mcp/stdio-capture.js`, which is a
+ * (one chain: `mcp/stdio-context.js` → `lib/stdio-capture.js`, which is a
  * leaf with zero non-`node:` imports). All heavy backend modules
  * (`startMCPServer`, `LocalBackend`, `warnMissingOptionalGrammars`) load
  * via `await import(...)` AFTER `installGlobalStdoutSentinel()` runs.

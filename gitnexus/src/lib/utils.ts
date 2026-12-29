@@ -251,3 +251,7 @@ export const inSeries = <T>(
     step();
   });
 };
+
+export function isEnoent(err: unknown): boolean {
+  return (err as NodeJS.ErrnoException)?.code === 'ENOENT';
+}

@@ -1,12 +1,7 @@
 import path from 'node:path';
 import { compareCodeUnits } from '../../src/lib/utils.js';
-import { BASELINE_INITIALIZATION_CYCLES, UPPER_LAYERS } from './import-boundary-baseline.js';
-import {
-  describeCycle,
-  layerOf,
-  resolveRelative,
-  type linkImports,
-} from './source-import-graph.js';
+import { UPPER_LAYERS } from './import-boundary-baseline.js';
+import { layerOf, resolveRelative, type linkImports } from './source-import-graph.js';
 
 type Imports = ReturnType<typeof linkImports>;
 export type Edit = { start: number; end: number; text: string };
@@ -15,7 +10,6 @@ export interface Cut {
   target: string;
   cycles: string[][];
   shortestCycle: number;
-  protected: boolean;
   edits?: Edit[];
 }
 
@@ -69,7 +63,7 @@ function redirect(
   if (exports.some((s) => !s.forwarded || (s.target !== source && s.target !== destination)))
     return;
   // source -> target is cyclic. A return path from destination to source would
-  // also put target -> destination on a cycle, including an accepted one.
+  // also put target -> destination on a cycle.
   if (cyclic.has(key(target, destination))) return;
   if (!canSkipInitialization(files, destination)) return;
   if ([target, destination].some((file) => UPPER_LAYERS.includes(layerOf(file)))) return;
@@ -110,10 +104,8 @@ function editsFor(
 }
 
 function cyclicEdges(cycles: string[][]) {
-  const accepted = new Set(BASELINE_INITIALIZATION_CYCLES);
   const edges = new Map<string, Cut>();
   for (const cycle of cycles) {
-    const baseline = accepted.has(describeCycle(cycle));
     for (let i = 1; i < cycle.length; i++) {
       const source = cycle[i - 1];
       const target = cycle[i];
@@ -123,20 +115,16 @@ function cyclicEdges(cycles: string[][]) {
         target,
         cycles: [],
         shortestCycle: Infinity,
-        protected: false,
       };
-      if (baseline) cut.protected = true;
-      else {
-        cut.cycles.push(cycle);
-        cut.shortestCycle = Math.min(cut.shortestCycle, cycle.length - 1);
-      }
+      cut.cycles.push(cycle);
+      cut.shortestCycle = Math.min(cut.shortestCycle, cycle.length - 1);
       edges.set(id, cut);
     }
   }
   return edges;
 }
 
-/** Prefer verified rewrites and avoid accepted edges. Shorter cycles have
+/** Prefer verified rewrites. Shorter cycles have
  * fewer alternatives, so prioritize them before comparing total coverage.
  */
 export function planCycleFixes(
@@ -146,14 +134,11 @@ export function planCycleFixes(
   sources: ReadonlySet<string>,
 ) {
   const edges = cyclicEdges(cycles);
-  const candidates = [...edges.values()].filter((edge) => edge.cycles.length);
-  for (const cut of candidates) {
-    if (!cut.protected) cut.edits = editsFor(cut, files, edges, root, sources);
-  }
+  const candidates = [...edges.values()];
+  for (const cut of candidates) cut.edits = editsFor(cut, files, edges, root, sources);
   candidates.sort(
     (a, b) =>
       Number(!!b.edits) - Number(!!a.edits) ||
-      Number(a.protected) - Number(b.protected) ||
       a.shortestCycle - b.shortestCycle ||
       b.cycles.length - a.cycles.length ||
       compareCodeUnits(a.source, b.source) ||
@@ -175,7 +160,7 @@ export function planCycleFixes(
   }
 
   // An eager read can see a const earlier or later after extraction. Follow
-  // cyclic edges to cover the entire component, including accepted cycles.
+  // cyclic edges to cover the entire component.
   function extractionCandidates() {
     const eager = new Set<string>();
     for (const { source } of edges.values()) {

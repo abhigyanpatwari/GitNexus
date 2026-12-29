@@ -226,7 +226,7 @@ function traceRss(event: 'init' | 'close', repoId: string): void {
 
 let idleTimer: ReturnType<typeof setInterval> | null = null;
 
-// Stdout-capture state lives in `gitnexus/src/mcp/stdio-capture.ts` — a leaf
+// Stdout-capture state lives in `gitnexus/src/lib/stdio-capture.ts` — a leaf
 // module with zero non-`node:` imports. We re-export the same symbols here
 // so the existing test mock seam (`gitnexus/src/mcp/core/lbug-adapter.ts`
 // re-exports * from this file, and 8+ test files use that path with
@@ -238,8 +238,8 @@ let idleTimer: ReturnType<typeof setInterval> | null = null;
 // `cli/mcp.ts`'s static-import closure (via stdio-context → pool-adapter →
 // @ladybugdb/core), corrupting stdout in the pre-sentinel window. Routing
 // through the leaf breaks that chain.
-export { realStdoutWrite, realStderrWrite, setActiveStdoutWrite } from '../../mcp/stdio-capture.js';
-import { getActiveStdoutWrite, realStderrWrite } from '../../mcp/stdio-capture.js';
+export { realStdoutWrite, realStderrWrite, setActiveStdoutWrite } from '../../lib/stdio-capture.js';
+import { getActiveStdoutWrite, realStderrWrite } from '../../lib/stdio-capture.js';
 
 let stdoutSilenceCount = 0;
 /** True while pre-warming connections — prevents watchdog from prematurely restoring stdout */

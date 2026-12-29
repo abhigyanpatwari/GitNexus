@@ -5,8 +5,6 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { compareCodeUnits } from '../../src/lib/utils.js';
 import { diskGraph } from '../../tools/import-graph/editor.js';
 import {
-  BASELINE_INITIALIZATION_CYCLES,
-  BASELINE_LAYER_VIOLATIONS,
   BASELINE_UNRESOLVED,
   LOWER_LAYER,
   UPPER_LAYERS,
@@ -32,14 +30,6 @@ const edge = (source: string, target: string, kind: SourceImport['kind'] = 'stat
   kind,
 });
 
-// A sorted array diff shows new (+) and stale (-) entries, including duplicate calls.
-function expectBaseline(actual: readonly string[], accepted: readonly string[], fix: string) {
-  expect(
-    [...actual].sort(compareCodeUnits),
-    `+ ${fix}\n- Remove fixed entries from import-boundary-baseline.ts`,
-  ).toEqual([...accepted].sort(compareCodeUnits));
-}
-
 describe('import layer boundaries in gitnexus/src', () => {
   let scan: ReturnType<typeof scanSourceImports>;
   beforeAll(() => {
@@ -51,24 +41,20 @@ describe('import layer boundaries in gitnexus/src', () => {
     expect(files.length).toBeGreaterThan(0);
     expect(edges.length).toBeGreaterThan(1000);
     expect(new Set(edges.map((e) => e.kind))).toEqual(new Set(['static', 'deferred', 'type-only']));
-    expectBaseline(unresolved, BASELINE_UNRESOLVED, 'Use a resolvable literal import.');
+    expect(
+      [...unresolved].sort(compareCodeUnits),
+      'Use a resolvable literal import and remove fixed entries from import-boundary-baseline.ts.',
+    ).toEqual([...BASELINE_UNRESOLVED].sort(compareCodeUnits));
   });
 
   it('keeps core independent of cli, mcp and server', () => {
     const violations = findLayerViolations(scan.edges, LOWER_LAYER, UPPER_LAYERS);
-    expectBaseline(
-      violations.map(describeEdge),
-      BASELINE_LAYER_VIOLATIONS,
-      'Move shared code below the interface layer.',
-    );
+    expect(violations.map(describeEdge), 'Move shared code below the interface layer.').toEqual([]);
   });
 
   it('prevents new static initialization cycles', () => {
-    expectBaseline(
-      findInitializationCycles(scan.edges).map(describeCycle),
-      BASELINE_INITIALIZATION_CYCLES,
-      'Break the cycle or load the dependency lazily.',
-    );
+    const cycles = findInitializationCycles(scan.edges);
+    expect(cycles.map(describeCycle), 'Break the cycle by extracting shared code.').toEqual([]);
   });
 });
 

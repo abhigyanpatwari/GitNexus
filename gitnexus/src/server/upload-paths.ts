@@ -13,7 +13,7 @@
 
 import path from 'path';
 import { sanitizeRepoName } from '../storage/git.js';
-import { REPO_NAME_PATTERN } from './git-clone.js';
+import { REPO_NAME_PATTERN } from '../core/git-clone.js';
 import { getGlobalDir } from '../storage/repo-manager.js';
 
 /**

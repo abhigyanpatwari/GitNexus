@@ -52,7 +52,8 @@ import {
   validateBranchName,
   GitNexusRcError,
 } from './analyze-config.js';
-import { selectedInstructionFiles, type AnalyzeOptions } from './analyze-options.js';
+import type { AnalyzeOptions } from './analyze-options.js';
+import { selectedInstructionFiles } from '../instructions/instruction-files.js';
 import {
   parseCliPreparedAnalysis,
   receiveCliAnalysisContinuation,
@@ -2074,7 +2075,8 @@ const analyzeCommandImpl = async (
       let statsRefreshed: string[] = [];
       if (!skipAgentsMd && result.isPrimaryBranch !== false) {
         try {
-          const { refreshBaseRefLine, refreshStatsLine } = await import('./ai-context.js');
+          const { refreshBaseRefLine, refreshStatsLine } =
+            await import('../instructions/ai-context.js');
           baseRefRefreshed = (
             await refreshBaseRefLine(repoPath, resolvedDefaultBranch, {
               skipAgentsMd,
@@ -2157,7 +2159,7 @@ const analyzeCommandImpl = async (
       updateBar(99, 'Generating skill files...');
       try {
         const { generateSkillFiles } = await import('./skill-gen.js');
-        const { generateAIContextFiles } = await import('./ai-context.js');
+        const { generateAIContextFiles } = await import('../instructions/ai-context.js');
         const skillResult = await generateSkillFiles(
           repoPath,
           result.repoName,

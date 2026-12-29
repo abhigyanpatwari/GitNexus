@@ -12,7 +12,7 @@
  *   Child -> Parent: { type: 'error', message: string }
  */
 
-import type { ParentMessage, WorkerMessage } from './analyze-worker-protocol.js';
+import type { ParentMessage, WorkerMessage } from '../core/analyze-worker-protocol.js';
 import { runWorkerAnalysis, createTerminalClaim } from './analyze-worker-core.js';
 import { reapEmbeddingSidecar } from '../core/embeddings/embedding-sidecar-client.js';
 type BoundedCheckpointBeforeExit =
@@ -25,7 +25,7 @@ type BoundedCheckpointBeforeExit =
 // at runtime): `WorkerMessage` by `analyze-launch.ts`, `CompleteMessage` by
 // `analyze-launch-collapse.test.ts`. Everything else imports the protocol module
 // directly, so nothing else belongs in this list.
-export type { CompleteMessage, WorkerMessage } from './analyze-worker-protocol.js';
+export type { CompleteMessage, WorkerMessage } from '../core/analyze-worker-protocol.js';
 
 function exitReapingSidecar(code: number): never {
   reapEmbeddingSidecar();

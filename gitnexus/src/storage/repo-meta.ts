@@ -39,12 +39,16 @@ import type { ScopeExtractionFailureSummary } from '../core/ingestion/scope-reso
 import type { StoredRebuildReason } from '../core/rebuild-reasons.js';
 import { INDEX_METADATA_FILE, LEGACY_METADATA_FILE } from './storage-constants.js';
 
-export { GITNEXUS_DIR, INDEX_METADATA_FILE, LEGACY_METADATA_FILE } from './storage-constants.js';
+export {
+  CONTENT_RETENTION_SCHEMA_VERSION,
+  GITNEXUS_DIR,
+  INDEX_METADATA_FILE,
+  LEGACY_METADATA_FILE,
+} from './storage-constants.js';
 
 /** How much source text an index is allowed to persist. */
 export type ContentRetention = 'full' | 'symbol' | 'none';
 export type FtsProfile = 'full' | 'symbol-no-file-content' | 'name-only';
-export const CONTENT_RETENTION_SCHEMA_VERSION = 1;
 
 /** Exact staged generation whose completed embedding groups can survive a retry. */
 export interface EmbeddingRecoveryReference {
