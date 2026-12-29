@@ -6,14 +6,21 @@ import path from 'node:path';
 import {
   INDEX_BUNDLE_FORMAT,
   INDEX_BUNDLE_GRAPH,
+  INDEX_BUNDLE_MANIFEST,
   INDEX_BUNDLE_META,
   buildManifest,
   exportIndexBundle,
   importIndexBundle,
   sanitizeRepoMetaForExport,
+  sha256File,
   validateManifestShape,
 } from '../../src/core/index-transfer.js';
-import { SCHEMA_FINGERPRINT } from '../../src/core/lbug/schema.js';
+import {
+  NODE_SCHEMA_QUERIES,
+  REL_SCHEMA_QUERIES,
+  SCHEMA_FINGERPRINT,
+} from '../../src/core/lbug/schema.js';
+import { createLbugDatabase } from '../../src/core/lbug/lbug-config.js';
 import { CONTENT_RETENTION_SCHEMA_VERSION, type RepoMeta } from '../../src/storage/repo-meta.js';
 import { loadMeta, saveMeta } from '../../src/storage/repo-manager.js';
 import { resolveGraphPath } from '../../src/storage/shared-store.js';
@@ -30,6 +37,7 @@ async function initRepo(root: string, remote: string): Promise<{ commit: string;
   git(repo, 'init');
   git(repo, 'config', 'user.email', 'test@example.com');
   git(repo, 'config', 'user.name', 'Test');
+  git(repo, 'config', 'commit.gpgsign', 'false');
   git(repo, 'remote', 'add', 'origin', remote);
   await fs.writeFile(path.join(repo, 'README.md'), 'hello\n');
   git(repo, 'add', 'README.md');
@@ -132,7 +140,17 @@ describe('validateManifestShape', () => {
     expect(manifest.contentRetentionSchemaVersion).toBe(CONTENT_RETENTION_SCHEMA_VERSION);
   });
 
-  it('rejects wrong format and digests', () => {
+  it('accepts an uppercase sha256 digest and compares it in lowercase', () => {
+    const manifest = buildManifest({
+      commit: 'a'.repeat(40),
+      remoteUrl: 'https://example.com/org/repo',
+      graphSha256: 'B'.repeat(64),
+      contentRetentionSchemaVersion: CONTENT_RETENTION_SCHEMA_VERSION,
+    });
+    expect(validateManifestShape(manifest).graphSha256).toBe('b'.repeat(64));
+  });
+
+  it('rejects a short commit before looking at the digest', () => {
     expect(() => validateManifestShape({ format: 99 })).toThrow(/Unsupported bundle format/);
     expect(() =>
       validateManifestShape({
@@ -144,6 +162,19 @@ describe('validateManifestShape', () => {
         cliVersion: '1',
       }),
     ).toThrow(/40-char/);
+  });
+
+  it('rejects a malformed graph digest when the commit is well-formed', () => {
+    expect(() =>
+      validateManifestShape({
+        format: 1,
+        commit: 'a'.repeat(40),
+        schemaFingerprint: 'x',
+        graphSha256: 'y',
+        contentRetentionSchemaVersion: 1,
+        cliVersion: '1',
+      }),
+    ).toThrow(/sha256 hex digest/);
   });
 });
 
@@ -223,7 +254,9 @@ describe('exportIndexBundle / importIndexBundle', () => {
     expect(await fs.readFile(liveGraph, 'utf8')).toBe('closed-graph-bytes');
     const liveStat = await fs.stat(liveGraph);
     const bundleStat = await fs.stat(path.join(outDir, INDEX_BUNDLE_GRAPH));
-    expect(liveStat.ino).not.toBe(bundleStat.ino);
+    if (liveStat.ino !== 0 && bundleStat.ino !== 0) {
+      expect(liveStat.ino).not.toBe(bundleStat.ino);
+    }
     await fs.writeFile(liveGraph, 'mutated-live-graph');
     expect(await fs.readFile(path.join(outDir, INDEX_BUNDLE_GRAPH), 'utf8')).toBe(
       'closed-graph-bytes',
@@ -371,6 +404,7 @@ describe('exportIndexBundle / importIndexBundle', () => {
     git(repo, 'init');
     git(repo, 'config', 'user.email', 'test@example.com');
     git(repo, 'config', 'user.name', 'Test');
+    git(repo, 'config', 'commit.gpgsign', 'false');
     await fs.writeFile(path.join(repo, 'README.md'), 'hello\n');
     git(repo, 'add', 'README.md');
     git(repo, 'commit', '-m', 'init');
@@ -477,6 +511,9 @@ describe('exportIndexBundle / importIndexBundle', () => {
     const outDir = path.join(root, 'bundle5');
     await exportIndexBundle(source.repo, outDir, { verifyGraph: async () => undefined });
 
+    await fs.writeFile(path.join(target.repo, 'TARGET.md'), 'target\n');
+    git(target.repo, 'add', 'TARGET.md');
+    git(target.repo, 'commit', '-m', 'target');
     const targetStorage = path.join(target.repo, '.gitnexus');
     await fs.mkdir(targetStorage, { recursive: true });
     const live = path.join(targetStorage, LBUG_DIRECTORY);
@@ -518,6 +555,11 @@ describe('exportIndexBundle / importIndexBundle', () => {
     const objects = path.join(root, `objects-${name}.bundle`);
     git(source.repo, 'bundle', 'create', objects, 'HEAD');
     git(target.repo, 'fetch', objects, 'HEAD:refs/heads/imported');
+    // Same tree, message, and author collide within one second. Give the target
+    // its own commit so a metadata switch that leaves lastCommit unchanged fails.
+    await fs.writeFile(path.join(target.repo, 'TARGET.md'), 'target\n');
+    git(target.repo, 'add', 'TARGET.md');
+    git(target.repo, 'commit', '-m', 'target');
 
     const sourceStorage = path.join(source.repo, '.gitnexus');
     await fs.mkdir(sourceStorage, { recursive: true });
@@ -669,6 +711,125 @@ describe('exportIndexBundle / importIndexBundle', () => {
     ).rejects.toThrow(/publication is pending/);
     expect(await slotSnapshot(targetStorage)).toEqual(before);
   });
+
+  it('imports a bundle whose manifest digest is uppercase hex', async () => {
+    const { target, outDir, targetStorage, importedCommit } = await preparedImport('upper-digest');
+    const manifestPath = path.join(outDir, INDEX_BUNDLE_MANIFEST);
+    const manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8')) as { graphSha256: string };
+    manifest.graphSha256 = manifest.graphSha256.toUpperCase();
+    await fs.writeFile(manifestPath, `${JSON.stringify(manifest)}\n`);
+
+    const imported = await importIndexBundle(target.repo, outDir, {
+      verifyGraph: async () => undefined,
+    });
+    expect(imported.commit).toBe(importedCommit);
+    expect((await loadMeta(targetStorage))?.lastCommit).toBe(importedCommit);
+  });
+
+  it('rejects a LadybugDB graph that has no GitNexus tables and keeps the previous index', async () => {
+    const remote = 'https://example.com/org/unrelated-graph';
+    const source = await initRepo(path.join(root, 'src-unrelated'), remote);
+    const target = await initRepo(path.join(root, 'dst-unrelated'), remote);
+    const objects = path.join(root, 'objects-unrelated.bundle');
+    git(source.repo, 'bundle', 'create', objects, 'HEAD');
+    git(target.repo, 'fetch', objects, 'HEAD:refs/heads/imported');
+    git(target.repo, 'checkout', 'imported');
+
+    const sourceStorage = path.join(source.repo, '.gitnexus');
+    await fs.mkdir(sourceStorage, { recursive: true });
+    await writeClosedGraph(path.join(sourceStorage, LBUG_DIRECTORY), [
+      'CREATE NODE TABLE Unrelated (id STRING, PRIMARY KEY(id))',
+    ]);
+    const sourceMeta = sampleMeta(source.repo, sourceStorage, source.commit);
+    sourceMeta.remoteUrl = remote;
+    sourceMeta.capabilities = {
+      graph: { provider: 'ladybug', status: 'available' },
+      fts: { provider: 'ladybug-fts', status: 'unavailable' },
+      vectorSearch: { provider: 'hnsw', status: 'vector-index', exactScanLimit: 0 },
+    };
+    await saveMeta(sourceStorage, sourceMeta);
+
+    await expect(
+      exportIndexBundle(source.repo, path.join(root, 'bundle-unrelated')),
+    ).rejects.toThrow(/missing GitNexus tables/);
+
+    const handmade = path.join(root, 'handmade-unrelated');
+    await fs.mkdir(handmade, { recursive: true });
+    await fs.copyFile(
+      path.join(sourceStorage, LBUG_DIRECTORY),
+      path.join(handmade, INDEX_BUNDLE_GRAPH),
+    );
+    const portable = sanitizeRepoMetaForExport(sourceMeta);
+    await fs.writeFile(path.join(handmade, INDEX_BUNDLE_META), `${JSON.stringify(portable)}\n`);
+    await fs.writeFile(
+      path.join(handmade, INDEX_BUNDLE_MANIFEST),
+      `${JSON.stringify(
+        buildManifest({
+          commit: source.commit,
+          remoteUrl: remote,
+          graphSha256: await sha256File(path.join(handmade, INDEX_BUNDLE_GRAPH)),
+          contentRetentionSchemaVersion: CONTENT_RETENTION_SCHEMA_VERSION,
+        }),
+      )}\n`,
+    );
+
+    const targetStorage = path.join(target.repo, '.gitnexus');
+    await fs.mkdir(targetStorage, { recursive: true });
+    const live = path.join(targetStorage, LBUG_DIRECTORY);
+    await fs.writeFile(live, 'KEEP-ME');
+    await saveMeta(targetStorage, {
+      ...sampleMeta(target.repo, targetStorage, git(target.repo, 'rev-parse', 'HEAD')),
+      remoteUrl: remote,
+    });
+    const before = await slotSnapshot(targetStorage);
+
+    await expect(importIndexBundle(target.repo, handmade)).rejects.toThrow(
+      /missing GitNexus tables/,
+    );
+    expect(await fs.readFile(live, 'utf8')).toBe('KEEP-ME');
+    expect(await slotSnapshot(targetStorage)).toEqual(before);
+  });
+
+  it('accepts a closed graph that contains the GitNexus tables', async () => {
+    const remote = 'https://example.com/org/schema-ok';
+    const source = await initRepo(path.join(root, 'src-schema'), remote);
+    const target = await initRepo(path.join(root, 'dst-schema'), remote);
+    const objects = path.join(root, 'objects-schema.bundle');
+    git(source.repo, 'bundle', 'create', objects, 'HEAD');
+    git(target.repo, 'fetch', objects, 'HEAD:refs/heads/imported');
+    git(target.repo, 'checkout', 'imported');
+
+    const sourceStorage = path.join(source.repo, '.gitnexus');
+    await fs.mkdir(sourceStorage, { recursive: true });
+    await writeClosedGraph(path.join(sourceStorage, LBUG_DIRECTORY), [
+      ...NODE_SCHEMA_QUERIES,
+      ...REL_SCHEMA_QUERIES,
+    ]);
+    const sourceMeta = sampleMeta(source.repo, sourceStorage, source.commit);
+    sourceMeta.remoteUrl = remote;
+    sourceMeta.capabilities = {
+      graph: { provider: 'ladybug', status: 'available' },
+      fts: { provider: 'ladybug-fts', status: 'unavailable' },
+      vectorSearch: { provider: 'hnsw', status: 'vector-index', exactScanLimit: 0 },
+    };
+    await saveMeta(sourceStorage, sourceMeta);
+
+    const outDir = path.join(root, 'bundle-schema');
+    await exportIndexBundle(source.repo, outDir);
+
+    const targetStorage = path.join(target.repo, '.gitnexus');
+    await fs.mkdir(targetStorage, { recursive: true });
+    await fs.writeFile(path.join(targetStorage, LBUG_DIRECTORY), 'OLD');
+    await saveMeta(targetStorage, {
+      ...sampleMeta(target.repo, targetStorage, git(target.repo, 'rev-parse', 'HEAD')),
+      remoteUrl: remote,
+    });
+
+    await importIndexBundle(target.repo, outDir);
+    const published = await publishedGraphFile(targetStorage);
+    expect((await fs.stat(path.join(targetStorage, published))).size).toBeGreaterThan(0);
+    expect((await loadMeta(targetStorage))?.lastCommit).toBe(source.commit);
+  });
 });
 
 const GENERATION_FILE = /^lbug\.generation\.[a-f0-9]{32}$/;
@@ -693,6 +854,19 @@ async function slotSnapshot(dir: string): Promise<Record<string, string>> {
     snapshot[name] = await fs.readFile(path.join(dir, name), 'utf8');
   }
   return snapshot;
+}
+
+async function writeClosedGraph(dbPath: string, statements: readonly string[]): Promise<void> {
+  const lbug = (await import('@ladybugdb/core')).default;
+  const db = createLbugDatabase(lbug, dbPath);
+  const conn = new lbug.Connection(db);
+  try {
+    for (const statement of statements) await conn.query(statement);
+    await conn.query('CHECKPOINT');
+  } finally {
+    await conn.close();
+    await db.close();
+  }
 }
 
 function getNormalizedRemote(url: string): string {

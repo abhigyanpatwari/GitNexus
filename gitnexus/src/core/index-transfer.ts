@@ -13,7 +13,12 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { execFileSync } from 'node:child_process';
 import { packageVersion } from './package-version.js';
-import { SCHEMA_FINGERPRINT, schemaFingerprintMismatch } from './lbug/schema.js';
+import {
+  NODE_TABLES,
+  REL_TABLE_NAME,
+  SCHEMA_FINGERPRINT,
+  schemaFingerprintMismatch,
+} from './lbug/schema.js';
 import { CONTENT_RETENTION_SCHEMA_VERSION, type RepoMeta } from '../storage/repo-meta.js';
 import {
   loadMeta,
@@ -246,6 +251,16 @@ export async function verifyImportedGraph(graphPath: string, meta: RepoMeta): Pr
   };
   try {
     await query('RETURN 1 AS ok');
+    // Opening the file is not enough: a digest and a claimed fingerprint can
+    // still describe an unrelated LadybugDB. Require the tables this build queries.
+    const tables = await query('CALL show_tables() RETURN name');
+    const present = new Set(tables.map((row) => String(row.name)));
+    const missing = [...NODE_TABLES, REL_TABLE_NAME].filter((name) => !present.has(name));
+    if (missing.length > 0) {
+      throw new IndexTransferError(`Graph is missing GitNexus tables: ${missing.join(', ')}`);
+    }
+    await query('MATCH (n:File) RETURN n.id LIMIT 1');
+    await query(`MATCH ()-[r:${REL_TABLE_NAME}]->() RETURN r.type LIMIT 1`);
     if (meta.capabilities?.fts.status === 'available') {
       const loaded = await new ExtensionManager().ensure(
         query,
@@ -431,6 +446,8 @@ export function validateManifestShape(value: unknown): IndexBundleManifest {
   if (typeof manifest.graphSha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(manifest.graphSha256)) {
     throw new IndexTransferError('manifest.graphSha256 must be a sha256 hex digest');
   }
+  // sha256File returns lowercase hex; accept the uppercase form the shape check allows.
+  manifest.graphSha256 = manifest.graphSha256.toLowerCase();
   if (
     typeof manifest.contentRetentionSchemaVersion !== 'number' ||
     !Number.isInteger(manifest.contentRetentionSchemaVersion)
