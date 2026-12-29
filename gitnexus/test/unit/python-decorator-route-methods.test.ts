@@ -58,6 +58,8 @@ describe('pythonDecoratorRouteMethods', () => {
     ['a list of variables', '@app.route("/x", methods=[FIRST, SECOND])'],
     ['another operator', '@app.route("/x", methods=["POST"] * count)'],
     ['a conditional', '@app.route("/x", methods=["POST"] if writable else ["GET"])'],
+    ['joined strings in the list', '@app.route("/x", methods=["GET" + "POST"])'],
+    ['joined strings', '@app.route("/x", methods="GET" + "POST")'],
     ['an f-string', '@app.route("/x", methods=[f"{verb}"])'],
     ['an empty list', '@app.route("/x", methods=[])'],
     ['unpacked options', '@app.route("/x", **{"methods": ["POST"]})'],

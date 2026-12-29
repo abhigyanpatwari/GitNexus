@@ -40,13 +40,15 @@ describe('Flask route methods (#4873)', () => {
         handlers.push(`${String(source.properties.name)} -> ${rel.targetId}`);
     });
 
-    expect(handlers).toEqual(
-      expect.arrayContaining([
-        'form -> Route:GET /form',
-        'form -> Route:POST /form',
-        'pay -> Route:POST /pay',
-      ]),
-    );
-    expect(handlers).toHaveLength(8);
+    expect(handlers.sort()).toEqual([
+      'dynamic -> Route:/dynamic',
+      'form -> Route:GET /form',
+      'form -> Route:POST /form',
+      'pay -> Route:POST /pay',
+      'plain -> Route:GET /plain',
+      'search -> Route:GET /search',
+      'search -> Route:POST /search',
+      'short -> Route:POST /short',
+    ]);
   });
 });

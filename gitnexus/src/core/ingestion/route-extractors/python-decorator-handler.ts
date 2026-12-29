@@ -36,18 +36,25 @@ function declaredMethods(value: SyntaxNode): string[] {
   switch (value.type) {
     case 'none':
       return ['GET'];
-    case 'parenthesized_expression':
     case 'list':
     case 'tuple':
     case 'set':
+      return parts.map(entryMethod);
+    case 'parenthesized_expression':
       return parts.flatMap(declaredMethods);
     case 'binary_operator':
       return value.childForFieldName('operator')?.text === '+'
         ? parts.flatMap(declaredMethods)
         : ['*'];
     default:
-      return [normalizeRouteMethod(pythonStringLiteral(value)) ?? '*'];
+      return ['*'];
   }
+}
+
+/** Method named by one entry of a list. An expression, even `"A" + "B"`, is not read. */
+function entryMethod(entry: SyntaxNode): string {
+  const [inner] = entry.type === 'parenthesized_expression' ? entry.namedChildren : [];
+  return inner ? entryMethod(inner) : (normalizeRouteMethod(pythonStringLiteral(entry)) ?? '*');
 }
 
 /**
