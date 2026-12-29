@@ -675,6 +675,18 @@ function markerPaths(
   return paths.length ? [...new Set(paths)] : [''];
 }
 
+// Superclass lookup needs only lexical declarations, never project annotation facts.
+const superclassScopes = new WeakMap<Parser.Tree, AnnotationScope>();
+
+export function localSpringSuperclass(type: Parser.SyntaxNode): Parser.SyntaxNode | undefined {
+  let scope = superclassScopes.get(type.tree);
+  if (!scope) {
+    scope = new AnnotationScope(type.tree.rootNode);
+    superclassScopes.set(type.tree, scope);
+  }
+  return scope.localSuperclass(type);
+}
+
 class AnnotationScope {
   private imports: Imports | undefined;
   private packageRead = false;
@@ -690,6 +702,17 @@ class AnnotationScope {
     private readonly root: Parser.SyntaxNode,
     private readonly project?: AnnotationLookup,
   ) {}
+
+  localSuperclass(type: Parser.SyntaxNode): Parser.SyntaxNode | undefined {
+    const clause = type.childForFieldName('superclass');
+    if (!clause || clause.hasError) return undefined;
+    const paths: string[][] = [];
+    collectTypePaths(clause, paths);
+    if (paths.length !== 1) return undefined;
+    const matches = this.typesNamed(type, paths[0], new Set());
+    if (matches.length === 1 && matches[0].type === 'class_declaration') return matches[0];
+    return undefined;
+  }
 
   /** Spring's reflective reader sees only runtime-retained annotations. */
   declaredMappingPaths(decl: Parser.SyntaxNode): AnnotationDefinition['mappingPaths'] {

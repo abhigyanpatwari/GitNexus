@@ -1147,6 +1147,15 @@ class Foreign {
     assert.deepEqual(await groupProviders(files), expected);
   });
 
+  it('folds an empty method path under a resolved local superclass mapping (#4541)', async () => {
+    const files = filesFor(`@RequestMapping("/super") class RootBase {}
+@RestController class SuperCtl extends RootBase {
+  @DeleteMapping(ApiPaths.EMPTY) public void superRoot() {}
+}`);
+    assert.deepEqual(await groupProviders(files), ['DELETE /super']);
+    assert.deepEqual(ingestionRoutes(files), ['DELETE /super']);
+  });
+
   for (const [label, source] of [
     [
       'aliased',
@@ -1169,7 +1178,7 @@ class Foreign {
     [
       'superclass',
       `@RequestMapping("/super") class RootBase {}
-@RestController class SuperCtl extends RootBase {
+@RestController class SuperCtl extends other.RootBase {
   @DeleteMapping(ApiPaths.EMPTY) public void superRoot() {}
 }`,
     ],

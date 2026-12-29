@@ -79,6 +79,42 @@ function groupPairs(tree: Parser.Tree): Set<string> {
 }
 
 describe('Spring route extractor parity (ingestion vs group)', () => {
+  it('uses the nearest local superclass mapping unless the controller has its own (#4541)', () => {
+    const tree = parse(`
+package sample;
+import org.springframework.web.bind.annotation.*;
+@RequestMapping("/outer") abstract class Outer {}
+@RequestMapping("/base") abstract class Base<T> extends Outer {}
+abstract class Mid extends Base<String> {}
+@RestController class Child extends Mid {
+    @GetMapping("/lit") public String lit() { return "ok"; }
+}
+@RestController @RequestMapping("/own") class Own extends Base<Integer> {
+    @PostMapping("/x") public void create() {}
+}
+@RestController @RequestMapping class Root extends Base<Integer> {
+    @GetMapping("/root") public void root() {}
+}
+@RestController class Other extends elsewhere.Base {
+    @GetMapping("/other") public void other() {}
+}`);
+    const expected = new Set(['GET /base/lit', 'POST /own/x', 'GET /root', 'GET /other']);
+    assert.deepEqual(ingestionPairs(tree), expected);
+    assert.deepEqual(groupPairs(tree), expected);
+  });
+
+  it('inherits the request method constraint along with the superclass prefix', () => {
+    const tree = parse(`
+import org.springframework.web.bind.annotation.*;
+@RequestMapping(path = "/v1", method = RequestMethod.POST) abstract class Api {}
+@RestController class Child extends Api {
+    @RequestMapping("/items") public void create() {}
+}`);
+    const expected = new Set(['POST /v1/items']);
+    assert.deepEqual(ingestionPairs(tree), expected);
+    assert.deepEqual(groupPairs(tree), expected);
+  });
+
   it('both extractors surface the same provider method/path combinations', () => {
     const tree = parse(SPRING_FIXTURE);
 
