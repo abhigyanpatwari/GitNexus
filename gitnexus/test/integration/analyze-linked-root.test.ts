@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import lbug from '@ladybugdb/core';
 import { expect, it } from 'vitest';
 import { cliAnalysisEnv, CLI_SPAWN_PREFIX } from '../helpers/cli-entry.js';
 
@@ -25,8 +26,25 @@ it('keeps the index when the linked repository root cannot be resolved', async (
       [...nodeArgs, ...CLI_SPAWN_PREFIX, 'analyze', link, '--index-only', '--no-share', '--force'],
       { cwd: root, env: { ...env, GN_TEST_LINK: link }, encoding: 'utf8', timeout: 90_000 },
     );
-  const stats = async () =>
-    JSON.parse(await fs.readFile(path.join(repo, '.gitnexus', 'gitnexus.json'), 'utf8')).stats;
+  // Cold read of the persisted graph, not only of its recorded statistics.
+  const indexedFunctions = async () => {
+    const db = new lbug.Database(path.join(repo, '.gitnexus/lbug'), 256 * 1024 * 1024, false, true);
+    const conn = new lbug.Connection(db);
+    try {
+      const result = await conn.query('MATCH (f:Function) RETURN f.filePath AS filePath');
+      const cursor = Array.isArray(result) ? result[0] : result;
+      const rows = await cursor.getAll();
+      cursor.close();
+      return rows.map((row) => row.filePath);
+    } finally {
+      await conn.close();
+      await db.close();
+    }
+  };
+  const index = async () => {
+    const meta = await fs.readFile(path.join(repo, '.gitnexus', 'gitnexus.json'), 'utf8');
+    return { stats: JSON.parse(meta).stats, functions: await indexedFunctions() };
+  };
   try {
     await fs.mkdir(path.join(repo, 'src'), { recursive: true });
     await fs.writeFile(path.join(repo, 'src', 'main.ts'), 'export function main() {}\n');
@@ -49,13 +67,13 @@ fs.realpath = async (target, options) => {
 
     const first = analyze();
     expect(first.status, first.stderr).toBe(0);
-    const indexed = await stats();
-    expect(indexed.files).toBe(1);
+    const indexed = await index();
+    expect(indexed).toMatchObject({ stats: { files: 1 }, functions: ['src/main.ts'] });
 
     const failed = analyze(['--import', pathToFileURL(preload).href]);
     expect(failed.status).not.toBe(0);
     expect(failed.stdout + failed.stderr).toContain('EIO: injected');
-    expect(await stats()).toEqual(indexed);
+    expect(await index()).toEqual(indexed);
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
