@@ -436,21 +436,24 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
   const [isAgentInitializing, setIsAgentInitializing] = useState(false);
   const [agentError, setAgentError] = useState<string | null>(null);
 
-  // Chat state
-  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
-  // Storage key the current chatMessages belong to. Only restoreChatHistory
-  // sets it, in the same update as the messages, so the save effect below
-  // never writes one repo's messages under another repo's (or server's) key.
-  const [chatStorageKey, setChatStorageKey] = useState<string | null>(null);
-  // Keep the selected key and its messages together for reconnects, repo
-  // switches and page exits.
-  const chatSnapshotRef = useRef<{ key: string | null; messages: ChatMessage[] }>({
-    key: null,
-    messages: [],
-  });
-  useEffect(() => {
-    chatSnapshotRef.current = { key: chatStorageKey, messages: chatMessages };
-  }, [chatStorageKey, chatMessages]);
+  // A switch, a send and a stream update can happen before React renders.
+  // Keep the storage key and its messages together for these callbacks.
+  const [chatSnapshot, setChatSnapshot] = useState<{ key: string | null; messages: ChatMessage[] }>(
+    {
+      key: null,
+      messages: [],
+    },
+  );
+  const { key: chatStorageKey, messages: chatMessages } = chatSnapshot;
+  const chatSnapshotRef = useRef(chatSnapshot);
+  const setChatMessages = useCallback(
+    (messages: ChatMessage[], key = chatSnapshotRef.current.key) => {
+      const next = { key, messages };
+      chatSnapshotRef.current = next;
+      setChatSnapshot(next);
+    },
+    [],
+  );
   const [isChatLoading, setIsChatLoading] = useState(false);
   const [currentToolCalls, setCurrentToolCalls] = useState<ToolCallInfo[]>([]);
 
@@ -730,6 +733,7 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
   // Agent state — agent runs on main thread now (I/O-bound, not CPU-bound)
   const agentRef = useRef<any>(null);
   const chatAbortRef = useRef<AbortController | null>(null);
+  const flushChatFrameRef = useRef<(() => void) | null>(null);
   const chatStateRef = useRef<'idle' | 'streaming' | 'aborting'>('idle');
 
   // Mirror graphMode into a ref so initializeAgent's deferred callers (lazy chat
@@ -825,9 +829,10 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
       clearAIToolHighlights();
 
       if (!isAgentReady) {
-        // Try to initialize first
+        // A reconnect or Clear can replace the conversation during setup.
+        const startingChat = chatSnapshotRef.current;
         await initializeAgent();
-        if (!agentRef.current) return;
+        if (!agentRef.current || chatSnapshotRef.current !== startingChat) return;
       }
 
       // Add user message
@@ -837,7 +842,8 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
         content: message,
         timestamp: Date.now(),
       };
-      setChatMessages((prev) => [...prev, userMessage]);
+      const conversation = [...chatSnapshotRef.current.messages, userMessage];
+      setChatMessages(conversation);
 
       // If embeddings are running and we're currently creating the vector index,
       // avoid a confusing "Embeddings not ready" error and give a clear wait message.
@@ -848,7 +854,7 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
           content: i18n.t('common:chat.waitForVectorIndex'),
           timestamp: Date.now(),
         };
-        setChatMessages((prev) => [...prev, assistantMessage]);
+        setChatMessages([...conversation, assistantMessage]);
         setAgentError(null);
         setIsChatLoading(false);
         setCurrentToolCalls([]);
@@ -866,7 +872,7 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
       const providerCapabilities = getProviderCapabilities(llmSettings.activeProvider);
 
       // Prepare message history for agent (convert our format to AgentMessage format)
-      const history: AgentMessage[] = [...chatMessages, userMessage].flatMap<AgentMessage>((m) => {
+      const history: AgentMessage[] = conversation.flatMap<AgentMessage>((m) => {
         if (m.role === 'user') {
           return [{ role: 'user', content: m.content }];
         }
@@ -882,7 +888,8 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
       });
 
       // Create placeholder for assistant response
-      const assistantMessageId = `assistant-${Date.now()}`;
+      const replyTimestamp = Date.now();
+      const assistantMessageId = `assistant-${replyTimestamp}`;
       // Use an ordered steps array to preserve execution order (reasoning → tool → reasoning → tool → answer)
       const stepsForMessage: MessageStep[] = [];
       // Keep toolCalls for backwards compat and currentToolCalls state
@@ -902,31 +909,31 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
           .filter(Boolean);
         const content = contentParts.join('\n\n');
 
-        setChatMessages((prev) => {
-          const existing = prev.find((m) => m.id === assistantMessageId);
-          const newMessage: ChatMessage = {
+        const messages: ChatMessage[] = [
+          ...conversation,
+          {
             id: assistantMessageId,
-            role: 'assistant' as const,
+            role: 'assistant',
             content,
             historyMessages: assistantHistoryMessages,
             steps: [...stepsForMessage],
             toolCalls: [...toolCallsForMessage],
-            timestamp: existing?.timestamp ?? Date.now(),
-          };
-          if (existing) {
-            return prev.map((m) => (m.id === assistantMessageId ? newMessage : m));
-          } else {
-            return [...prev, newMessage];
-          }
-        });
+            timestamp: replyTimestamp,
+          },
+        ];
+        setChatMessages(messages);
       };
-      let pendingUpdate = false;
       let rafHandle: number | null = null;
+      const flushMessageUpdate = () => {
+        if (rafHandle === null) return;
+        cancelAnimationFrame(rafHandle);
+        rafHandle = null;
+        updateMessage();
+      };
+      flushChatFrameRef.current = flushMessageUpdate;
       const scheduleMessageUpdate = () => {
-        if (pendingUpdate) return;
-        pendingUpdate = true;
+        if (rafHandle !== null) return;
         rafHandle = requestAnimationFrame(() => {
-          pendingUpdate = false;
           rafHandle = null;
           updateMessage();
         });
@@ -1236,10 +1243,8 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
           setAgentError(message);
         }
       } finally {
-        if (rafHandle != null) {
-          cancelAnimationFrame(rafHandle);
-          rafHandle = null;
-        }
+        flushMessageUpdate();
+        if (flushChatFrameRef.current === flushMessageUpdate) flushChatFrameRef.current = null;
         // Only the current reply returns the chat to idle. One that was
         // stopped (Stop, Clear, or leaving the conversation) may still be
         // unwinding after a new message went out, and must not end that one.
@@ -1253,7 +1258,7 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
       }
     },
     [
-      chatMessages,
+      setChatMessages,
       isAgentReady,
       initializeAgent,
       resolveFilePath,
@@ -1270,17 +1275,21 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
   const stopChatResponse = useCallback(() => {
     if (!chatAbortRef.current) return;
 
+    // Include chunks that arrived before Stop, then reject anything later.
+    flushChatFrameRef.current?.();
+    flushChatFrameRef.current = null;
     chatStateRef.current = 'aborting';
     chatAbortRef.current.abort();
     chatAbortRef.current = null;
 
     const stoppedLabel = i18n.t('chat:stopped');
     setCurrentToolCalls((prev) => prev.map((tc) => markToolCallStopped(tc, stoppedLabel)));
-    setChatMessages((prev) => markReplyStopped(prev, stoppedLabel));
+    setChatMessages(markReplyStopped(chatSnapshotRef.current.messages, stoppedLabel));
     setIsChatLoading(false);
-  }, []);
+  }, [setChatMessages]);
 
   const clearChat = useCallback(() => {
+    flushChatFrameRef.current = null;
     chatAbortRef.current?.abort();
     chatAbortRef.current = null;
     chatStateRef.current = 'idle';
@@ -1288,7 +1297,7 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
     setCurrentToolCalls([]);
     setAgentError(null);
     setIsChatLoading(false);
-  }, []);
+  }, [setChatMessages]);
 
   // The current conversation as it stands, saved under its own key, with a
   // reply still streaming saved as stopped. For leaving a conversation while
@@ -1296,6 +1305,7 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
   // once that reply settles, under whatever key is current by then.
   const saveStreamingChat = useCallback(() => {
     if (chatStateRef.current !== 'streaming') return;
+    flushChatFrameRef.current?.();
     const { key, messages } = chatSnapshotRef.current;
     if (key) saveChatHistory(key, markReplyStopped(messages, i18n.t('chat:stopped')));
   }, []);
@@ -1318,13 +1328,9 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
       // Re-analysis reconnects the same index. Its stored copy may be stale
       // or unavailable, so keep the live messages for a matching key.
       if (key && key === chatSnapshotRef.current.key) return;
-      const messages = loadChatHistory(key);
-      // A second restore can run before React renders the first selection.
-      chatSnapshotRef.current = { key, messages };
-      setChatStorageKey(key);
-      setChatMessages(messages);
+      setChatMessages(loadChatHistory(key), key);
     },
-    [leaveStreamingChat],
+    [leaveStreamingChat, setChatMessages],
   );
 
   // Save the conversation once each turn settles, so a long answer is
@@ -1341,7 +1347,7 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
   // latest text when the browser gives it the chance.
   const chatMessageCount = chatMessages.length;
   useEffect(() => {
-    if (!chatStorageKey || !isChatLoading) return;
+    if (!chatStorageKey || !isChatLoading || chatStorageKey !== chatSnapshotRef.current.key) return;
     saveChatHistory(
       chatStorageKey,
       markReplyStopped(chatSnapshotRef.current.messages, i18n.t('chat:stopped')),

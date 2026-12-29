@@ -390,6 +390,78 @@ describe('switching repos while a reply streams (#432 review)', () => {
     expect(hook.result.current.chatMessages).toEqual([]);
   });
 
+  it('uses the selected history when a switch and a send share a render', async () => {
+    save(REPO_A, turn('private question', 'private answer', 1));
+    const historyB = turn('question for b', 'answer for b', 10);
+    save(REPO_B, historyB);
+    const hook = renderAppState();
+    await startInRepoA(hook);
+    let sending = Promise.resolve();
+    act(() => {
+      hook.result.current.restoreChatHistory(SERVER, REPO_B);
+      sending = hook.result.current.sendChatMessage('follow-up');
+    });
+    await finishReply(sending);
+    const expected = [...contentsOf(historyB), 'follow-up'];
+    expect((stream.histories[0] as { content: string }[]).map((m) => m.content)).toEqual(expected);
+    expect(storedContents(REPO_B).slice(0, 3)).toEqual(expected);
+  });
+
+  // Hold the first frame until both the tool call and the text have arrived.
+  const sendBeforeFirstFrame = async () => {
+    stream.toolCallFirst = true;
+    stream.chunkAfterAbort = true;
+    const hook = renderAppState();
+    await startInRepoA(hook);
+    const frame = vi.spyOn(window, 'requestAnimationFrame').mockReturnValueOnce(0);
+    let sending = Promise.resolve();
+    try {
+      act(() => {
+        sending = hook.result.current.sendChatMessage('question for a');
+      });
+      await waitFor(() => expect(stream.waiting).not.toBeNull());
+      expect(frame).toHaveBeenCalled();
+    } finally {
+      frame.mockRestore();
+    }
+    return { result: hook.result, sending };
+  };
+
+  it.each(['stop', 'switch', 'pagehide'])(
+    'keeps chunks received before the next animation frame on %s',
+    async (action) => {
+      const { result, sending } = await sendBeforeFirstFrame();
+      act(() => {
+        if (action === 'stop') result.current.stopChatResponse();
+        else if (action === 'switch') result.current.restoreChatHistory(SERVER, REPO_B);
+        else window.dispatchEvent(new Event('pagehide'));
+      });
+      const saved = loadChatHistory(chatHistoryKey(SERVER, REPO_A));
+      await finishReply(sending);
+      expect(contentsOf(saved)).toEqual(['question for a', 'answer for a']);
+      expect(saved[1].steps?.[0].toolCall?.status).toBe('stopped');
+      if (action === 'stop')
+        expect(contentsOf(result.current.chatMessages)).toEqual(contentsOf(saved));
+      if (action === 'switch') expect(result.current.chatMessages).toEqual([]);
+    },
+  );
+
+  it('discards the pending frame on Clear', async () => {
+    const { result, sending } = await sendBeforeFirstFrame();
+    act(() => result.current.clearChat());
+    await finishReply(sending);
+    expect(result.current.chatMessages).toEqual([]);
+    expect(storedFor(REPO_A)).toBeNull();
+  });
+
+  it('keeps the full answer if the reply finishes before the first frame', async () => {
+    const { result, sending } = await sendBeforeFirstFrame();
+    await finishReply(sending);
+    expect(result.current.chatMessages).toHaveLength(2);
+    expect(result.current.chatMessages[1].content).toContain('answer for a (late part for a');
+    expect(storedContents(REPO_A)).toEqual(contentsOf(result.current.chatMessages));
+  });
+
   it('ignores a chunk of the old reply that arrives after the abort', async () => {
     stream.chunkAfterAbort = true;
 
