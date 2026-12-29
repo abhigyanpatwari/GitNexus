@@ -173,7 +173,10 @@ function uniqueClassInApp(
   return matches.length === 1 ? matches[0] : undefined;
 }
 
-function applyBindings(project: LaravelProject, root: string): { found: number; applied: number } {
+function applyBindings(
+  project: LaravelProject,
+  root: string,
+): { found: number; applied: number; appliedBindings: LaravelStaticBinding[] } {
   const byAbstract = new Map<string, LaravelStaticBinding[]>();
   for (const binding of project.bindings) {
     const key = normalizeBindingKey(binding.abstractFqn);
@@ -181,7 +184,7 @@ function applyBindings(project: LaravelProject, root: string): { found: number; 
     list.push(binding);
     byAbstract.set(key, list);
   }
-  let applied = 0;
+  const appliedBindings: LaravelStaticBinding[] = [];
   for (const [, bindings] of byAbstract) {
     if (bindings.length !== 1) continue;
     const binding = bindings[0]!;
@@ -202,9 +205,9 @@ function applyBindings(project: LaravelProject, root: string): { found: number; 
     if (!provider) continue;
     node.properties.diScope = root;
     node.properties[LARAVEL_DI_PROVIDER_PROPERTY] = provider;
-    applied++;
+    appliedBindings.push(binding);
   }
-  return { found: project.bindings.length, applied };
+  return { found: project.bindings.length, applied: appliedBindings.length, appliedBindings };
 }
 
 function createCachedPhpReader(repoPath: string) {
@@ -523,13 +526,13 @@ export const laravelConfigPhase: PipelinePhase<LaravelConfigOutput> = {
     for (const [root, project] of projects) {
       if (!project.enabled) continue;
       project.bindings = finalizeLaravelBindingsAcrossProviders(project.providerExtractions);
+      const counts = applyBindings(project, root);
       const map = new Map<string, string>();
-      for (const binding of project.bindings) {
+      for (const binding of counts.appliedBindings) {
         const abstractKey = normalizeBindingKey(binding.abstractFqn);
         map.set(abstractKey, binding.abstractFqn);
       }
       bindingsByApp.set(root, map);
-      const counts = applyBindings(project, root);
       output.bindingsFound += counts.found;
       output.bindingsApplied += counts.applied;
     }

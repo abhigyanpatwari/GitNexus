@@ -1957,4 +1957,84 @@ class SlowProvider extends ServiceProvider {
       await fs.rm(repoPath, { recursive: true, force: true });
     }
   });
+
+  it('does not enable constructor injection for unapplied bindings even when the abstract class is a provider', async () => {
+    const files = {
+      artisan: '',
+      'composer.json': JSON.stringify({ require: { 'laravel/framework': '^11.0' } }),
+      'bootstrap/providers.php': `<?php return [App\\Providers\\AppServiceProvider::class];`,
+      'app/Providers/AppServiceProvider.php': `<?php
+namespace App\\Providers;
+use Illuminate\\Support\\ServiceProvider;
+class AppServiceProvider extends ServiceProvider {
+  public function register(): void {
+    $this->app->bind(\\App\\Contracts\\Bar::class, \\App\\Services\\Foo::class);
+    $this->app->bind(\\App\\Services\\Foo::class, \\Vendor\\MissingSubFoo::class);
+  }
+}`,
+    };
+    const repoPath = await writeRepo(files);
+    try {
+      const graph = createKnowledgeGraph();
+      graph.addNode({
+        id: generateId('Class', 'AppServiceProvider'),
+        label: 'Class',
+        properties: {
+          name: 'AppServiceProvider',
+          qualifiedName: 'App\\Providers\\AppServiceProvider',
+          filePath: 'app/Providers/AppServiceProvider.php',
+          language: SupportedLanguages.PHP,
+        },
+      });
+      const fooId = generateId('Class', 'Foo');
+      graph.addNode({
+        id: fooId,
+        label: 'Class',
+        properties: {
+          name: 'Foo',
+          qualifiedName: 'App\\Services\\Foo',
+          filePath: 'app/Services/Foo.php',
+          language: SupportedLanguages.PHP,
+        },
+      });
+      const consumerId = generateId('Class', 'Consumer');
+      const consumerCtorId = generateId('Method', 'Consumer.__construct');
+      graph.addNode({
+        id: consumerId,
+        label: 'Class',
+        properties: {
+          name: 'Consumer',
+          qualifiedName: 'App\\Consumer',
+          filePath: 'app/Consumer.php',
+          language: SupportedLanguages.PHP,
+        },
+      });
+      graph.addNode({
+        id: consumerCtorId,
+        label: 'Method',
+        properties: {
+          name: '__construct',
+          filePath: 'app/Consumer.php',
+          language: SupportedLanguages.PHP,
+          symfonyParameterTypes: ['App.Services.Foo'],
+        },
+      });
+      graph.addRelationship({
+        id: generateId('HAS_METHOD', 'Consumer->ctor'),
+        sourceId: consumerId,
+        targetId: consumerCtorId,
+        type: 'HAS_METHOD',
+        confidence: 1,
+        reason: 'test',
+      });
+      const allPaths = [...Object.keys(files), 'app/Services/Foo.php', 'app/Consumer.php'];
+      const out = await laravelConfigPhase.execute(ctxFor(graph, repoPath), runDeps(allPaths));
+      expect(out).toEqual({ bindingsFound: 2, bindingsApplied: 1 });
+      expect(
+        graph.getNode(consumerCtorId)?.properties[LARAVEL_DI_CONSTRUCTOR_ENABLED_PROPERTY],
+      ).toBeUndefined();
+    } finally {
+      await fs.rm(repoPath, { recursive: true, force: true });
+    }
+  });
 });
