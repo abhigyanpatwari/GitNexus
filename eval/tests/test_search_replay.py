@@ -102,6 +102,23 @@ def test_escaped_and_literal_file_name_collision_is_ambiguous():
         score_search_replay(data)
 
 
+@pytest.mark.parametrize(
+    "stdout, path",
+    [
+        ("Partial results\nf.py:11\n", "Partial"),
+        ("Partial results\r\nf.py:11\r\n", "Partial results"),
+        ("No file pointers found.\n", "No file pointers found."),
+        ("No file pointers found.", "No"),
+    ],
+)
+def test_compact_status_cannot_be_scored_as_a_file(stdout, path):
+    data = archive()
+    data["files"].append(path)
+    data["cases"][0]["compact"] = stdout
+    with pytest.raises(ValueError):
+        score_search_replay(data)
+
+
 def test_invalid_archive_exits_without_a_report(monkeypatch, capsys):
     monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"{}")))
     monkeypatch.setattr(sys, "argv", ["search_replay"])

@@ -33,16 +33,19 @@ def _display_path(path: str) -> str:
 
 
 def _compact_paths(stdout: str, files: dict[str, list[str]]) -> list[str]:
-    if stdout.rstrip("\r\n") == "No file pointers found.":
-        return []
-    if not stdout.strip():
-        raise ValueError("blank compact reply")
+    lines = stdout.splitlines()
+    if not lines or lines[0] == "Partial results":
+        raise ValueError("expected a complete compact reply")
     paths = []
-    for line in stdout.splitlines():
+    for line in lines:
         # A file name can itself contain spaces or ":123". Never silently
         # choose one interpretation or drop a line and improve later ranks.
         candidates = [line[: m.start()] for m in re.finditer(r"(?= |:[1-9]\d*(?: |$)|$)", line, re.ASCII)]
         matches = [path for candidate in candidates for path in files.get(candidate, ())]
+        if line == "No file pointers found.":
+            if len(lines) == 1 and not matches:
+                return []
+            raise ValueError("ambiguous compact empty result")
         if len(matches) != 1:
             raise ValueError(f"unknown or ambiguous compact pointer: {line!r}")
         paths.append(matches.pop())
