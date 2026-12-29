@@ -1,6 +1,6 @@
 import { inSeries } from '../../../lib/utils.js';
 import { glob } from 'glob';
-import { resolveGlobRoot } from '../../ingestion/filesystem-walker.js';
+import { resolveGlobRoot } from '../../ingestion/utils/glob-root.js';
 import Parser from 'tree-sitter';
 import { createIgnoreFilter } from '../../../config/ignore-service.js';
 import type { ContractExtractor, CypherExecutor } from '../contract-extractor.js';

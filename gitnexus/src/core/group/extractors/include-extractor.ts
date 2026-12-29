@@ -2,7 +2,7 @@ import { inSeries } from '../../../lib/utils.js';
 import * as path from 'node:path';
 import * as fs from 'node:fs/promises';
 import { glob } from 'glob';
-import { resolveGlobRoot } from '../../ingestion/filesystem-walker.js';
+import { resolveGlobRoot } from '../../ingestion/utils/glob-root.js';
 import Parser from 'tree-sitter';
 import Cpp from 'tree-sitter-cpp';
 import { requireVendoredGrammar } from '../../tree-sitter/vendored-grammars.js';

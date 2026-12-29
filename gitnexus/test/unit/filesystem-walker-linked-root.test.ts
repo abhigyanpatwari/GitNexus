@@ -6,9 +6,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   countScanCandidates,
-  resolveGlobRoot,
   walkRepositoryPaths,
 } from '../../src/core/ingestion/filesystem-walker.js';
+import { resolveGlobRoot } from '../../src/core/ingestion/utils/glob-root.js';
+import { createWatchIgnorePredicate } from '../../src/config/ignore-service.js';
+import { loadDartPackageConfig } from '../../src/core/ingestion/languages/dart/package-config.js';
 import { loadRazorViewComponentConfig } from '../../src/core/ingestion/languages/csharp/razor-view-components.js';
 
 // #4851: glob does not walk `**` into a symbolic link, so a scan started at a
@@ -43,6 +45,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   await fs.rm(tempDir, { recursive: true, force: true });
 });
@@ -92,6 +95,57 @@ describe('scanning a repository root that is a junction or symlink (#4851)', () 
 
     expect([...views.keys()]).toEqual(['Views/Home/Index.cshtml']);
   });
+
+  it('reads Dart packages through the link, but not through a link inside it', async () => {
+    await write('pubspec.yaml', 'name: app\n');
+    await write('packages/core/pubspec.yaml', 'name: core\n');
+    await fs.symlink(
+      path.join(realRoot, 'packages'),
+      path.join(realRoot, 'linked-packages'),
+      process.platform === 'win32' ? 'junction' : 'dir',
+    );
+
+    const fromLink = await loadDartPackageConfig(linkedRoot);
+
+    expect(fromLink).toEqual(await loadDartPackageConfig(realRoot));
+    expect(fromLink.packages).toEqual(
+      new Map([
+        ['app', 'lib'],
+        ['core', 'packages/core/lib'],
+      ]),
+    );
+  });
+
+  it('keeps a declared Rust build module through the link', async () => {
+    await write('Cargo.toml', '[package]\nname = "demo"\n\n[lib]\npath = "lib.rs"\n');
+    await write('lib.rs', 'pub mod src;\n');
+    await write('src/mod.rs', 'pub mod build;\n');
+    await write('src/build/mod.rs', 'pub fn run() {}\n');
+
+    const fromReal = paths(await walkRepositoryPaths(realRoot, undefined, { quiet: true }));
+    expect(fromReal).toContain('src/build/mod.rs');
+    expect(paths(await walkRepositoryPaths(linkedRoot, undefined, { quiet: true }))).toEqual(
+      fromReal,
+    );
+    expect(await countScanCandidates(linkedRoot, 100)).toBe(
+      await countScanCandidates(realRoot, 100),
+    );
+    const ignoredByWatch = await createWatchIgnorePredicate(linkedRoot);
+    expect(ignoredByWatch('src/build/mod.rs')).toBe(false);
+  });
+
+  it.each([{}, { failOnEnumerationError: true }])(
+    'fails instead of scanning nothing when the link cannot be resolved: %o',
+    async (options) => {
+      const denied = Object.assign(new Error('read failed'), { code: 'EIO' });
+      vi.spyOn(fs, 'realpath').mockRejectedValue(denied);
+
+      await expect(
+        walkRepositoryPaths(linkedRoot, undefined, { quiet: true, ...options }),
+      ).rejects.toBe(denied);
+      await expect(countScanCandidates(linkedRoot, 100)).rejects.toBe(denied);
+    },
+  );
 });
 
 describe('resolveGlobRoot', () => {
@@ -99,7 +153,15 @@ describe('resolveGlobRoot', () => {
     await expect(resolveGlobRoot(linkedRoot)).resolves.toBe(await fs.realpath(realRoot));
   });
 
-  it('returns a path it cannot resolve unchanged', async () => {
+  it('leaves a root that is not itself a link as it was given', async () => {
+    const underLink = path.join(linkedRoot, 'src');
+    const realpath = vi.spyOn(fs, 'realpath');
+    await expect(resolveGlobRoot(realRoot)).resolves.toBe(realRoot);
+    await expect(resolveGlobRoot(underLink)).resolves.toBe(underLink);
+    expect(realpath).not.toHaveBeenCalled();
+  });
+
+  it('returns a missing path unchanged', async () => {
     const missing = path.join(tempDir, 'missing');
     await expect(resolveGlobRoot(missing)).resolves.toBe(missing);
   });

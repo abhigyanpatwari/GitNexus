@@ -2,7 +2,7 @@ import path from 'node:path';
 import { forEachSequential } from '../../../lib/for-each-sequential.js';
 import { compareCodeUnits } from '../../../lib/utils.js';
 import { glob } from 'glob';
-import { resolveGlobRoot } from '../../ingestion/filesystem-walker.js';
+import { resolveGlobRoot } from '../../ingestion/utils/glob-root.js';
 import Parser from 'tree-sitter';
 import { logger } from '../../logger.js';
 import { createIgnoreFilter } from '../../../config/ignore-service.js';

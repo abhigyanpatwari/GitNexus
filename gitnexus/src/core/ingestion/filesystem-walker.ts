@@ -10,6 +10,7 @@ import {
 import fs from 'fs/promises';
 import { readdir } from 'node:fs';
 import path from 'path';
+import { resolveGlobRoot } from './utils/glob-root.js';
 import { glob, globIterate } from 'glob';
 import { createIgnoreFilter } from '../../config/ignore-service.js';
 import { mapConcurrent } from '../../lib/utils.js';
@@ -113,16 +114,6 @@ const assertWalkRootIsDirectory = async (repoPath: string): Promise<void> => {
     throw new Error(`walkRepositoryPaths: not a directory: ${repoPath}`);
   }
 };
-
-/**
- * The directory to start a `**` glob from. glob does not walk `**` into a
- * symbolic link, and a Windows directory junction or a symlinked repository
- * root is one, so a glob started at such a root lists nothing (#4851). The real
- * path is the same directory, so paths relative to it are unchanged. Falls back
- * to the given path when it cannot be resolved.
- */
-export const resolveGlobRoot = async (repoPath: string): Promise<string> =>
-  fs.realpath(repoPath).catch(() => repoPath);
 
 // ENOENT from stat alone cannot establish why a discovered entry vanished.
 // A successful lstat confirms the link still exists but stat could not resolve
