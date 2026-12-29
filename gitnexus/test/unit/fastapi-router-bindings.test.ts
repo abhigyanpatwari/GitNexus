@@ -396,6 +396,11 @@ describe('nested FastAPI router prefix resolution — edge cases', () => {
     expect(includes).toMatchObject([{ routerExpr: 'router', prefix: '/v1' }]);
   });
 
+  it.each(['x = 1;# """', 'x = 1  # """', "x = 1;# '''"])('keeps a mount after `%s`', (line) => {
+    const { includes } = runFull('main.py', `${line}\napp.include_router(router, prefix='/v1')`);
+    expect(includes).toMatchObject([{ routerExpr: 'router', prefix: '/v1' }]);
+  });
+
   it('skips a comment after an f-string or without a space before it', () => {
     const text = [
       'name = f"{x["a"]}" # app.include_router(router, prefix="/old")',
@@ -438,6 +443,31 @@ describe('nested FastAPI router prefix resolution — edge cases', () => {
     });
     expect(resolved.prefixesByFile.get('api/users.py')).toEqual(new Set(['/v1/api/users']));
     expect(resolved.prefixesByFile.get('main.py')).toEqual(new Set(['/v1']));
+  });
+
+  it.each([
+    ['an import over several lines', 'from api.users import (\n    router,\n)'],
+    ['a wildcard import', 'from api.users import *'],
+    ['an unknown origin', 'router = users.router'],
+    ['an attribute of another object', 'state.router = APIRouter()'],
+  ])('does not claim a `router` from %s for the including file', (_name, binding) => {
+    const resolved = resolveSources({
+      'main.py': `${binding}\napp.include_router(router, prefix='/v1')`,
+      'api/users.py': 'router = APIRouter()',
+    });
+    expect(resolved.prefixesByFile.has('main.py')).toBe(false);
+    expect(resolved.resolvedIncludes.size).toBe(0);
+  });
+
+  it.each([
+    'router: APIRouter = APIRouter()',
+    'router = fastapi.APIRouter()',
+    'router = AuthRouter()',
+  ])('mounts the router the file creates with `%s`', (binding) => {
+    const resolved = resolveSources({
+      'main.py': `${binding}\napp.include_router(router, prefix='/v1')`,
+    });
+    expect(resolved.prefixesByFile).toEqual(new Map([['main.py', new Set(['/v1'])]]));
   });
 
   it('leaves an imported router to the file it comes from', () => {

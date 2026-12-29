@@ -119,10 +119,10 @@ export function resolveFastAPIRouterPrefixes(
       ? inc.routerExpr.slice(0, -'.router'.length)
       : inc.routerExpr;
     const modulePath = importsByFile.get(source)?.get(localName)?.modulePath;
-    // A bare `router` that no import binds is the including file's own (#4875).
+    // No import binds it, but the including file creates this router itself (#4875).
     const target = modulePath
       ? resolveModuleFile(source, modulePath, fileSet, absoluteModules)
-      : inc.routerExpr === 'router'
+      : inc.definedInFile
         ? source
         : undefined;
     if (!target) continue;

@@ -62,6 +62,8 @@ export interface ExtractedRouterInclude {
   routerExpr: string;
   prefix: string;
   lineNumber: number;
+  /** Set when `routerExpr` is a bare `router` that this file creates itself. */
+  definedInFile?: true;
 }
 
 /**
@@ -142,6 +144,8 @@ const INCLUDE_ROUTER_UNPREFIXED_RE =
 // a module stem.
 const FROM_IMPORT_ROUTER_RE = /^\s*from\s+(\.+|\.*[A-Za-z_][\w.]*)\s+import\s+([^#\n]+)/gm;
 const API_ROUTER_ASSIGN_RE = /\brouter\s*=\s*APIRouter\s*\(/g;
+// `router = APIRouter(...)`, also annotated, qualified, or a `...Router` subclass.
+const OWN_ROUTER_RE = /(?<![\w.])router\s*(?::[^=\n]*)?=\s*[\w.]*Router\s*\(/;
 const API_ROUTER_PREFIX_ARG_RE = /\bprefix\s*=\s*(['"])([^'"]*)\1/;
 
 /**
@@ -332,6 +336,7 @@ export function extractFastAPIRouterBindings(
   }
 
   if (!content.includes('include_router')) return;
+  const ownRouter = OWN_ROUTER_RE.test(content) ? ({ definedInFile: true } as const) : {};
 
   // Shape A: `<host>.include_router(<module>.router, prefix='/x')`.
   INCLUDE_ROUTER_ATTR_RE.lastIndex = 0;
@@ -364,6 +369,7 @@ export function extractFastAPIRouterBindings(
       routerExpr: m[2],
       prefix: m[4],
       lineNumber: content.substring(0, m.index).split('\n').length,
+      ...(m[2] === 'router' ? ownRouter : {}),
     });
   }
 
@@ -375,6 +381,7 @@ export function extractFastAPIRouterBindings(
       routerExpr: m[2],
       prefix: '',
       lineNumber: content.substring(0, m.index).split('\n').length,
+      ...(m[2] === 'router' ? ownRouter : {}),
     });
   }
 }
