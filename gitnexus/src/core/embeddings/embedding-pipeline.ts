@@ -23,7 +23,7 @@ import {
   splitEmbeddingText,
   withoutOverlappingContext,
 } from './text-generator.js';
-import { chunkNode, characterChunk, type EmbeddingChunk } from './chunker.js';
+import { chunkNode, characterChunk, sliceUtf16Overlap, type EmbeddingChunk } from './chunker.js';
 import { ensureAndParse } from './ast-utils.js';
 import { extractStructuralNames } from './structural-extractor.js';
 import {
@@ -1043,7 +1043,7 @@ export const runEmbeddingPipeline = async (
               contentHash: hash,
             });
           }
-          prevTail = overlap > 0 ? chunk.text.slice(-overlap) : '';
+          prevTail = sliceUtf16Overlap(chunk.text, overlap);
           previousEndOffset = chunk.endOffset;
         }
 
