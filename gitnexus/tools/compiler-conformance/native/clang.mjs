@@ -38,8 +38,8 @@ function declaration(node, source, state, isTemplate) {
   const entry = { name, at };
   if (state.declarations.has(at)) assert.deepEqual(state.declarations.get(at), entry);
   state.declarations.set(at, entry);
-  // Clang gives a primary function template no linker symbol. Its instances
-  // point to the same source declaration, even when none is instantiated.
+  // A primary function template or a method in a class template can lack
+  // a linker symbol. Its instances point to the same source declaration.
   if (isTemplate && !mangledName) return { at };
   assert.ok(mangledName, 'No linkage name for ' + name);
   const local = node.kind === 'FunctionDecl' && node.storageClass === 'static';
@@ -91,6 +91,7 @@ function collectTranslationUnit(project, file, compiler, flags, state) {
   const position = state.positions.get(file);
   // Declaration IDs are unique only within a single invocation of Clang.
   const symbols = new Map();
+  const memberDeclarations = new Map();
   const pending = [];
   let source = file;
 
@@ -100,13 +101,22 @@ function collectTranslationUnit(project, file, compiler, flags, state) {
     if (isTemplate && !node.range && symbols.has(node.id)) return from;
     if (project.names.has(node.name))
       symbols.set(node.id, declaration(node, source, state, isTemplate));
+    // A same-file out-of-line method shares its caller with the in-class
+    // declaration. Follow Clang's exact redeclaration ID across overloads.
+    // Delay position conversion until the body. Unrelated macro declarations
+    // can have expansion locations without a direct byte offset.
+    const offset = memberDeclarations.get(node.previousDecl) ?? node.range?.begin.offset;
+    if (node.kind === 'CXXMethodDecl' && source === file) memberDeclarations.set(node.id, offset);
     if (!isProjectDefinition(node, source, state)) return from;
     assert.equal(source, file, 'Put fixture definitions in source files');
-    return file + '#' + position(node.range.begin.offset);
+    return file + '#' + position(offset);
   }
 
   function visit(node, from, isTemplate = false) {
     if (node.loc?.file) source = normalize(node.loc.file);
+    // Clang 24 expands a using shadow with the nominated declaration and
+    // its body. The original declaration owns those calls and that ID.
+    if (node.kind === 'UsingShadowDecl') return;
     if (functions.has(node.kind) && !node.isImplicit) from = recordFunction(node, from, isTemplate);
     if (node.kind === 'RecoveryExpr') {
       const site = rejectedCall(node, file, project.names, position, diagnostics);
@@ -126,7 +136,14 @@ function collectTranslationUnit(project, file, compiler, flags, state) {
         });
       }
     }
-    for (const child of node.inner ?? []) visit(child, from, node.kind === 'FunctionTemplateDecl');
+    // A partial specialization is still a template. Its concrete instances
+    // use ClassTemplateSpecializationDecl and must still supply linkage.
+    const template =
+      node.kind === 'FunctionTemplateDecl' ||
+      node.kind === 'ClassTemplateDecl' ||
+      node.kind === 'ClassTemplatePartialSpecializationDecl' ||
+      (isTemplate && node.kind === 'CXXRecordDecl');
+    for (const child of node.inner ?? []) visit(child, from, template);
   }
 
   visit(ast);

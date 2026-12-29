@@ -6,9 +6,9 @@ by hand. JavaScript/TypeScript compatibility adapters belong in GitNexus.
 
 | Grammar | Version / snapshot | Upstream source commit |
 | --- | --- | --- |
-| c | `0.24.2-gb780e47` | [b780e47fc780](https://github.com/tree-sitter/tree-sitter-c/commit/b780e47fc780ddc8da13afa35a3f4ed5c157823d) |
+| c | `0.24.2-gd15369a` | [d15369af3cb6](https://github.com/tree-sitter/tree-sitter-c/commit/d15369af3cb6031badc69eb02c809f5894bd6234) |
 | dart | `1.0.0-gbe07cf7` | [be07cf7118d3](https://github.com/UserNobody14/tree-sitter-dart/commit/be07cf7118d3dba06236a3f19541685a68209934) |
-| proto | `0.6.0-gd7d1542` | [d7d15427321d](https://github.com/coder3101/tree-sitter-proto/commit/d7d15427321da271cb1c25c12735e180ef981473) |
+| proto | `0.6.1-gd3bef82` | [d3bef82b0049](https://github.com/coder3101/tree-sitter-proto/commit/d3bef82b0049d92d7f2f2b05870ff9b13c7f9eae) |
 | kotlin | `0.4.0-g1852ea1` | [1852ea17b7f6](https://github.com/fwcd/tree-sitter-kotlin/commit/1852ea17b7f60fb3f9d84e0b1555d56b46b39fb1) |
 | objc | `3.0.2-g181a81b` | [181a81b8f23a](https://github.com/tree-sitter-grammars/tree-sitter-objc/commit/181a81b8f23a2d593e7ab4259981f50122909fda) |
 | zig | `1.1.2-g6479aa1` | [6479aa13f32f](https://github.com/tree-sitter-grammars/tree-sitter-zig/commit/6479aa13f32f701c383083d8b28360ebd682fb7d) |
