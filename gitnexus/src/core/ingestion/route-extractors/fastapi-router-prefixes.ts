@@ -110,7 +110,7 @@ export function resolveFastAPIRouterPrefixes(
     { target: string; prefix: string; include: ExtractedRouterInclude }[]
   >();
   const bareMounts = new Set<string>();
-  // Which kinds of mount each including file makes of a target.
+  // Which kinds of mount each host (one app in one file) makes of a target.
   const mountKinds = new Map<string, { target: string; bare: boolean; prefixed: boolean }>();
 
   for (const inc of includes) {
@@ -134,7 +134,7 @@ export function resolveFastAPIRouterPrefixes(
       continue;
     }
 
-    const mountKey = `${source}\0${target}`;
+    const mountKey = `${source}\0${inc.host}\0${target}`;
     const kinds = mountKinds.get(mountKey) ?? { target, bare: false, prefixed: false };
     kinds[inc.prefix ? 'prefixed' : 'bare'] = true;
     mountKinds.set(mountKey, kinds);
@@ -148,8 +148,8 @@ export function resolveFastAPIRouterPrefixes(
     }
   }
 
-  // One file mounting a router both with and without a prefix serves both paths:
-  // record the bare mount as an empty prefix. A bare mount in another file, often
+  // An app mounting a router both with and without a prefix serves both paths:
+  // record the bare mount as an empty prefix. A bare mount on another host, often
   // a test app, still gives way to the prefixed one.
   for (const { target, bare, prefixed } of mountKinds.values()) {
     if (bare && prefixed) prefixesByFile.get(target)?.add('');

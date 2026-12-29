@@ -328,6 +328,17 @@ describe('nested FastAPI router prefix resolution — edge cases', () => {
     expect(resolved.prefixesByFile.get('api/items.py')).toEqual(new Set(['/v1/items', '/items']));
   });
 
+  it('does not pair the mounts of two hosts in one file', () => {
+    const resolved = resolveSources({
+      'main.py': [
+        'router = APIRouter()',
+        "app.include_router(router, prefix='/v1')",
+        'unused_router.include_router(router)',
+      ].join('\n'),
+    });
+    expect(resolved.prefixesByFile).toEqual(new Map([['main.py', new Set(['/v1'])]]));
+  });
+
   it('lets a prefixed mount win over a bare one in another file', () => {
     const resolved = resolveSources({
       'main.py': "from api.users import router\napp.include_router(router, prefix='/v1')",
@@ -349,10 +360,13 @@ describe('nested FastAPI router prefix resolution — edge cases', () => {
     expect(parsed.constructorPrefixes).toEqual([]);
   });
 
-  it.each(["''''''", '""""""'])('keeps a mount whose prefix is written %s', (prefix) => {
-    const { includes } = runFull('main.py', `app.include_router(router, prefix=${prefix})`);
-    expect(includes).toMatchObject([{ host: 'app', routerExpr: 'router', prefix: '' }]);
-  });
+  it.each(["''''''", '""""""', "'''\\\n'''"])(
+    'keeps a mount whose prefix is written %s',
+    (prefix) => {
+      const { includes } = runFull('main.py', `app.include_router(router, prefix=${prefix})`);
+      expect(includes).toMatchObject([{ host: 'app', routerExpr: 'router', prefix: '' }]);
+    },
+  );
 
   it.each([
     ['a one-line docstring', '"""Use app.include_router(router, prefix=\'/old\')."""'],
@@ -365,6 +379,27 @@ describe('nested FastAPI router prefix resolution — edge cases', () => {
     const start = performance.now();
     runFull('main.py', `router = '''${"\\'".repeat(200_000)}`);
     expect(performance.now() - start).toBeLessThan(5_000);
+  });
+
+  it('keeps a mount after an f-string that reuses its own quotes', () => {
+    const { includes } = runFull(
+      'main.py',
+      `app.include_router(router, tags=[f"{settings["#tag"]}"], prefix="/v1")`,
+    );
+    expect(includes).toMatchObject([{ routerExpr: 'router', prefix: '/v1' }]);
+  });
+
+  it('keeps a mount that has a call inside a triple-quoted argument', () => {
+    const { includes } = runFull(
+      'main.py',
+      "app.include_router(router, tags=['''a (b)\nc'''], prefix='/v1')",
+    );
+    expect(includes).toMatchObject([{ routerExpr: 'router', prefix: '/v1' }]);
+  });
+
+  it('does not read an import from a docstring', () => {
+    const text = '"""Usage:\n\nfrom api.users import router\n"""\nrouter = APIRouter()';
+    expect(runFull('main.py', text).imports).toEqual([]);
   });
 
   it('keeps strings with a # and the line numbers of real mounts', () => {

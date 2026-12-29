@@ -209,17 +209,22 @@ function findMatchingParen(content: string, openIndex: number): number {
 
 // A comment, or a string literal (so that a `#` inside one is not a comment).
 // The closing quote is optional: every opening quote matches, so scanning stays linear.
+// A comment follows a space or starts a line, unlike the `#` in `f"{colors["#1"]}"`,
+// where Python 3.12 lets an f-string reuse its own quote.
 const COMMENT_OR_STRING_RE =
-  /#[^\n]*|"""(?:[^"\\]|\\[\s\S]|"(?!""))*(?:""")?|'''(?:[^'\\]|\\[\s\S]|'(?!''))*(?:''')?|"(?:[^"\\\n]|\\[\s\S])*"?|'(?:[^'\\\n]|\\[\s\S])*'?/g;
+  /(?<!\S)#[^\n]*|"""(?:[^"\\]|\\[\s\S]|"(?!""))*(?:""")?|'''(?:[^'\\]|\\[\s\S]|'(?!''))*(?:''')?|"(?:[^"\\\n]|\\[\s\S])*"?|'(?:[^'\\\n]|\\[\s\S])*'?/g;
 
 /**
- * Blank out comments and triple-quoted text, which may hold old or example code.
- * A one-line triple-quoted value without a call, such as a prefix, is kept.
+ * Hide code that does not run from the patterns below, keeping every offset:
+ * blank out comments, and drop the call brackets and imports in triple-quoted text.
+ * The rest of a string stays, because it can be the value of a live argument.
  */
-function blankInactiveText(content: string): string {
-  return content.replace(COMMENT_OR_STRING_RE, (text) =>
-    /^(?:#|(?:"""|''')[^\n(]*[\n(])/.test(text) ? text.replace(/[^\n]/g, ' ') : text,
-  );
+function hideInactiveCode(content: string): string {
+  return content.replace(COMMENT_OR_STRING_RE, (text) => {
+    if (text.startsWith('#')) return ' '.repeat(text.length);
+    if (!/^(?:"""|''')/.test(text)) return text;
+    return text.replace(/[()]|\bimport\b/g, (code) => ' '.repeat(code.length));
+  });
 }
 
 /**
@@ -244,7 +249,7 @@ export function extractFastAPIRouterBindings(
   outConstructorPrefixes?: ExtractedRouterConstructorPrefix[],
 ): void {
   if (!source.includes('router')) return;
-  const content = blankInactiveText(source);
+  const content = hideInactiveCode(source);
 
   // `from <module> import router [as <alias>]`. We capture every name
   // in the import list. `router` (with or without an `as` alias) maps
