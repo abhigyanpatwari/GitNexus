@@ -426,19 +426,23 @@ function runsLater(parent: AstNode, child: AstNode, active?: ReadonlySet<t.Node>
 }
 
 type Construction = { construct: t.Class; args: readonly t.Node[] };
-type Step =
-  | AstNode
-  | Construction
-  | { required: AstNode }
-  | { fields: t.Class }
+type Snapshot = { restore: bigint };
+type BindingStep =
   | { write: AstNode }
-  | { restore: bigint }
+  | Snapshot
+  | { jump: Snapshot }
+  | { resume: Snapshot; outer: bigint }
   | { record: Map<string, bigint>; key: string };
+type Step = AstNode | Construction | { required: AstNode } | { fields: t.Class } | BindingStep;
+
+function enclosingScope<T extends t.Node>(node: AstNode, matches: (parent: t.Node) => parent is T) {
+  for (let parent = node.parent; parent; parent = parent.parent) {
+    if (matches(parent)) return parent;
+  }
+}
 
 function enclosingClass(node: AstNode) {
-  for (let parent = node.parent; parent; parent = parent.parent) {
-    if (t.isClass(parent)) return parent;
-  }
+  return enclosingScope(node, t.isClass);
 }
 
 function scheduleNodes(pending: Step[], nodes: readonly AstNode[]) {
@@ -530,6 +534,67 @@ function writesBinding(node: AstNode) {
   );
 }
 
+function loopBody(node: t.Node) {
+  while (t.isLabeledStatement(node)) node = node.body;
+  return t.isLoop(node) ? node.body : undefined;
+}
+
+/** A break resumes after its target. A continue still evaluates the loop test. */
+function jumpTarget(node: AstNode): t.Node | undefined {
+  if (t.isReturnStatement(node)) return enclosingScope(node, t.isFunction)?.body;
+  if (!t.isBreakStatement(node) && !t.isContinueStatement(node)) return;
+  const exits = t.isBreakStatement(node);
+  const label = node.label?.name;
+  for (let parent = node.parent; parent; parent = parent.parent) {
+    const matches = label
+      ? t.isLabeledStatement(parent) && parent.label.name === label
+      : t.isLoop(parent) || (exits && t.isSwitchStatement(parent));
+    if (matches) return exits ? parent : loopBody(parent);
+  }
+}
+
+/** An await yields after its operand, a for-await after evaluating its iterable. */
+function suspensionPoint(node: AstNode) {
+  if (t.isAwaitExpression(node)) return node;
+  if (t.isForOfStatement(node) && node.await) return node.right;
+}
+
+/** A caller that awaits the result stays on the same path. */
+function suspensionExit(node: AstNode) {
+  for (let fn = enclosingScope(node, t.isFunction); fn; fn = enclosingScope(fn, t.isFunction)) {
+    let call: AstNode | undefined = immediatelyCalled(fn);
+    if (!call) return;
+    while (erasedWrapper(call.parent)) call = call.parent;
+    if (!t.isAwaitExpression(call.parent)) return fn.body;
+  }
+}
+
+// Intersect writes when paths meet. An unreachable path leaves every bit unchanged.
+const NO_PATH = -1n;
+
+function jumpSteps(nodes: readonly AstNode[]) {
+  const arrivals = new Map<t.Node, Snapshot>();
+  const jumps = new Map<t.Node, Snapshot>();
+  for (const node of nodes) {
+    const pause = suspensionPoint(node);
+    const target = pause ? suspensionExit(node) : jumpTarget(node);
+    if (!target) continue;
+    const path = arrivals.get(target) ?? { restore: NO_PATH };
+    arrivals.set(target, path);
+    jumps.set(pause ?? node, path);
+  }
+  return (node: AstNode, pending: Step[]) => {
+    const path = arrivals.get(node);
+    if (path) {
+      // A constructor may reach this same loop again before the outer visit finishes.
+      pending.push({ resume: path, outer: path.restore });
+      path.restore = NO_PATH;
+    }
+    const jump = jumps.get(node);
+    if (jump) pending.push({ jump });
+  };
+}
+
 /** A write on a branch only invalidates a binding on that branch. Two names
  * for one class expression still have different binding identities. */
 function classBindings(nodes: readonly AstNode[]) {
@@ -573,10 +638,18 @@ function classBindings(nodes: readonly AstNode[]) {
     const binding = lookup(expr, value.name);
     return binding && !(written & binding.bit) ? binding.owner : undefined;
   }
-  function restore(snapshot: bigint) {
-    written = snapshot;
+  function applyBinding(step: BindingStep) {
+    if ('write' in step) assign(step.write);
+    else if ('restore' in step) written = step.restore;
+    else if ('jump' in step) {
+      step.jump.restore &= written;
+      written = NO_PATH;
+    } else if ('resume' in step) {
+      written &= step.resume.restore;
+      step.resume.restore = step.outer;
+    } else step.record.set(step.key, written);
   }
-  return { assign, resolve, snapshot: () => written, restore, expand };
+  return { assign, resolve, snapshot: () => written, applyBinding, expand };
 }
 
 /** Follow direct construction in evaluation order with an explicit worklist. */
@@ -584,7 +657,8 @@ function constructionCheck(ast: t.File & { errors?: ParseError[] }, nodes: reado
   const active = new Set<t.Node>();
   if (!nodes.some((n) => t.isClass(n)) || !nodes.some((n) => t.isNewExpression(n))) return active;
   if (ast.errors?.some((error) => error.reasonCode === 'VarRedeclaration')) return active;
-  const { assign, resolve, snapshot, restore, expand } = classBindings(nodes);
+  const { assign, resolve, snapshot, applyBinding, expand } = classBindings(nodes);
+  const scheduleJump = jumpSteps(nodes);
   const bases = new Map<t.Class, t.Class>();
   const pending: Step[] = [ast];
   function scheduleEffect(node: AstNode) {
@@ -607,6 +681,7 @@ function constructionCheck(ast: t.File & { errors?: ParseError[] }, nodes: reado
     const { parent } = node;
     if (!required && parent && maySkip(parent, node)) pending.push({ restore: snapshot() });
     if (t.isForXStatement(parent) && parent.body === node) assign(parent);
+    scheduleJump(node, pending);
     scheduleEffect(node);
     scheduleChildren(node, pending);
   }
@@ -615,10 +690,8 @@ function constructionCheck(ast: t.File & { errors?: ParseError[] }, nodes: reado
       if (expand(step, pending)) scheduleInstance(step, bases.get(step.construct), active, pending);
     } else if ('fields' in step) scheduleFields(step.fields, active, pending);
     else if ('required' in step) visit(step.required, true);
-    else if ('write' in step) assign(step.write);
-    else if ('restore' in step) restore(step.restore);
-    else if ('record' in step) step.record.set(step.key, snapshot());
-    else visit(step);
+    else if ('type' in step) visit(step);
+    else applyBinding(step);
   }
   return active;
 }
@@ -632,13 +705,14 @@ function maySkip(parent: AstNode, child: AstNode): boolean {
   if (t.isSwitchStatement(parent)) return parent.discriminant !== child;
   if (t.isForStatement(parent)) return parent.body === child || Object.is(parent.update, child);
   if (t.isForXStatement(parent)) return parent.right !== child;
+  // A do-while always enters its body. Both forms reach the test on fallthrough.
+  if (t.isWhileStatement(parent)) return parent.body === child;
   if (t.isLogicalExpression(parent)) return parent.left !== child;
   if (t.isAssignmentPattern(parent)) return parent.right === child;
   if (t.isAssignmentExpression(parent)) {
     return parent.right === child && ['||=', '&&=', '??='].includes(parent.operator);
   }
   return (
-    t.isLoop(parent) ||
     t.isTryStatement(parent) ||
     t.isOptionalCallExpression(parent) ||
     t.isOptionalMemberExpression(parent)
@@ -675,14 +749,15 @@ function beforeOperand(parent: AstNode, child: AstNode, load: AstNode) {
 
 /** Whether every path through `fn` itself (not a nested function) to `load` first suspends it. */
 function suspendsBefore(fn: t.Function, load: AstNode): boolean {
+  let skippedUntil = 0;
   return collectDescendants(fn.body).some((node: AstNode) => {
-    const forAwait = t.isForOfStatement(node) && node.await;
-    if (!forAwait && !t.isAwaitExpression(node)) return false;
-    let owner = node.parent;
-    while (owner && !t.isFunction(owner)) owner = owner.parent;
-    if (owner !== fn) return false;
+    const target = jumpTarget(node);
+    if (target && !within(target, load)) skippedUntil = Math.max(skippedUntil, nodeEnd(target));
+    if (!suspensionPoint(node)) return false;
+    if (nodeStart(node) < skippedUntil) return false;
+    if (enclosingScope(node, t.isFunction) !== fn) return false;
     // `for await` suspends before its first iteration, even over an empty iterable.
-    return (forAwait && within(node.body, load)) || precedesLoad(node, load);
+    return (t.isForOfStatement(node) && within(node.body, load)) || precedesLoad(node, load);
   });
 }
 
