@@ -428,14 +428,13 @@ function scheduleCall(
       pending.push(param);
       continue;
     }
-    // Only skip a default when the argument is known to be defined.
-    if ((spread < 0 || i < spread) && t.isLiteral(unwrap(args[i]))) {
-      pending.push(param.left);
-      continue;
-    }
+    // Bind the pattern even when the argument is omitted. The stack runs
+    // the outer default first, then computed keys and nested defaults.
+    pending.push(param.left);
+    if ((spread < 0 || i < spread) && t.isLiteral(unwrap(args[i]))) continue;
     active?.add(param);
     const required = spread < 0 && i >= args.length;
-    pending.push(required ? { required: param.right } : param);
+    pending.push(required ? { required: param.right } : param.right);
   }
 }
 

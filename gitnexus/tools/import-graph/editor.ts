@@ -155,7 +155,7 @@ export function analyse(
 
 interface Finding {
   site: ImportSite;
-  messageId: 'layer' | 'unresolved' | 'unparsed' | 'cycle';
+  messageId: 'layer' | 'unresolved' | 'unparsed' | 'cycle' | 'incomplete';
   data: Record<string, string>;
   edits?: Edit[];
   /** Another file owns the automatic edit. All sites still report on ordinary lint passes. */
@@ -202,7 +202,17 @@ function findings(
   analysis: Analysis,
 ): ImportGraph {
   const layer = uncheckedImports(graph, file, own);
-  const cycles: Finding[] = [];
+  // Only static loads can hide an initialization cycle. The layer rule can
+  // be disabled independently, so report these at the same import site.
+  const cycles: Finding[] = layer
+    .filter(({ site }) => site.kind === 'static')
+    .map(({ site, messageId, data }) => {
+      const detail =
+        messageId === 'unparsed'
+          ? `Cannot parse ${data.file} to check for cycles.`
+          : `Cannot resolve ${site.specifier} to check for cycles.`;
+      return { site, messageId: 'incomplete', data: { detail } };
+    });
   const matching = (target: string, kind?: ImportKind) =>
     own.sites.filter((site) => site.target === target && (!kind || site.kind === kind));
   function reportLayer(target: string, edge: SourceImport, kind?: ImportKind) {

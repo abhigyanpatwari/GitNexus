@@ -39,7 +39,12 @@ const CASES: { name: string; from: string; files: Tree; expect: string[] }[] = [
       '..config.ts': "import './..generated/a.js';",
       '..generated/a.ts': "import '../..config.js';\nimport './missing.js';",
     },
-    expect: ['..config.ts:1 cycle', '..generated/a.ts:1 cycle', '..generated/a.ts:2 unresolved'],
+    expect: [
+      '..config.ts:1 cycle',
+      '..generated/a.ts:1 cycle',
+      '..generated/a.ts:2 incomplete',
+      '..generated/a.ts:2 unresolved',
+    ],
   },
   {
     name: '.mjs import picks the .mts file over a .ts sibling',
@@ -91,7 +96,32 @@ const CASES: { name: string; from: string; files: Tree; expect: string[] }[] = [
     name: 'a file that does not parse: its importer is told, nothing aborts',
     from: `${PR}5054501644`,
     files: { 'broken.ts': 'export function pending(', 'ok.ts': "import './broken.js';" },
-    expect: ['broken.ts:1 parse-error', 'ok.ts:1 unparsed'],
+    expect: ['broken.ts:1 parse-error', 'ok.ts:1 incomplete', 'ok.ts:1 unparsed'],
+  },
+  {
+    name: 'the cycle rule checks unresolved and broken static dependencies independently',
+    from: `${PR}5079967018`,
+    files: {
+      'a.ts': [
+        '/* eslint-disable gitnexus/layer */',
+        "import './missing.js';",
+        "import './broken.js';",
+        "import type { T } from './types.js';",
+        "export const later = () => import('./later.js');",
+      ].join('\n'),
+      'broken.ts': 'export function pending(',
+    },
+    expect: ['a.ts:2 incomplete', 'a.ts:3 incomplete', 'broken.ts:1 parse-error'],
+  },
+  {
+    name: 'an omitted parameter constructs a class in its destructuring default',
+    from: `${PR}5079967015`,
+    files: {
+      'a.cts':
+        "class B { x = require('./b.cjs'); } class A { constructor({ x = new B() } = {}) {} } new A();",
+      'b.cts': "require('./a.cjs');",
+    },
+    expect: ['a.cts:1 cycle', 'b.cts:1 cycle'],
   },
   {
     name: 'disabling the layer rule leaves a cycle scan failure visible',
@@ -118,7 +148,7 @@ const CASES: { name: string; from: string; files: Tree; expect: string[] }[] = [
       'bare.ts': 'export {};',
       'esm.ts': '',
     },
-    expect: ['main.ts:2 unresolved'],
+    expect: ['main.ts:2 incomplete', 'main.ts:2 unresolved'],
   },
   {
     name: 'a computed import() the baseline does not pin is reported',
@@ -247,7 +277,7 @@ const CASES: { name: string; from: string; files: Tree; expect: string[] }[] = [
     name: 'a computed require() is reported, like a computed import()',
     from: `${SCANNER_PR}5056144577`,
     files: { 'a.cts': "const t = './b.cjs';\nrequire(t);" },
-    expect: ['a.cts:2 unresolved'],
+    expect: ['a.cts:2 incomplete', 'a.cts:2 unresolved'],
   },
   {
     name: 'a computed import() is reported on the import, not its argument',
@@ -355,7 +385,7 @@ const CASES: { name: string; from: string; files: Tree; expect: string[] }[] = [
       'a.cts':
         'const { resolve } = createRequire(import.meta.url);\nresolve(name);\nrequire(other);',
     },
-    expect: ['a.cts:3 unresolved'],
+    expect: ['a.cts:3 incomplete', 'a.cts:3 unresolved'],
   },
   {
     name: 'an optional require?.() loads like require()',
@@ -612,7 +642,12 @@ describe('cycle fixes', () => {
       expected: true,
     },
     { name: 'symlink to a directory', args: ['link'], expected: true },
-    { name: 'symlink to a file', args: ['link/index.ts', 'link/a.ts'], expected: true },
+    {
+      name: 'explicit files under a directory symlink',
+      args: ['link/index.ts', 'link/a.ts'],
+      expected: true,
+    },
+    { name: 'symlink to a file', args: ['src/index.ts', 'alias.ts'], expected: true },
     { name: 'ignored symlink', args: ['link'], extra: "{ ignores: ['link/a.ts'] }" },
   ]) {
     it(`checks that the importer can receive the CLI fix (${name})`, (t) => {
@@ -626,6 +661,15 @@ describe('cycle fixes', () => {
             rules: { 'local/cycle': ['error', { root: process.cwd() + '/src' }] } }, ${extra}];`,
       });
       if (args[0].startsWith('link')) symlinkSync(source, path.join(dir, 'link'), 'junction');
+      if (args.includes('alias.ts')) {
+        try {
+          symlinkSync(path.join(source, 'a.ts'), path.join(dir, 'alias.ts'), 'file');
+        } catch (error) {
+          if (process.platform === 'win32' && (error as NodeJS.ErrnoException).code === 'EPERM')
+            return t.skip('Creating file symlinks requires Developer Mode or elevated privileges.');
+          throw error;
+        }
+      }
       const result = spawnSync(
         process.execPath,
         [
