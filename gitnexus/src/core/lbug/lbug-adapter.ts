@@ -12,6 +12,7 @@ import { LBUG_QUERY_BATCH_SIZE, warnIfQueryTextUnbounded } from './query-batch.j
 import { escapeCypherString } from 'gitnexus-shared';
 import { GLOBAL_NAME_FALLBACK_REASON, MODULE_MEMBERSHIP_REASON } from '../graph/edge-reasons.js';
 import { withConnLock } from './conn-lock.js';
+import { type DbIdentity, dbIdentityChanged, statDbIdentity } from './db-identity.js';
 import { isWalDriverActive } from './wal-driver-state.js';
 import { KnowledgeGraph } from '../graph/types.js';
 import { loadMeta, type ContentRetention } from '../../storage/repo-meta.js';
@@ -834,9 +835,39 @@ export const initLbug = async (dbPath: string, options: LbugInitOptions = {}) =>
   });
 };
 
+/** Identity of the file behind each connection `withLbugDb` opened for reading. */
+const readIdentities = new WeakMap<lbug.Connection, DbIdentity | null>();
+
+/**
+ * Open `dbPath` for reading, replacing a connection whose file another process
+ * has rewritten since (#4874). Call it under the session lock: no query is
+ * running then, so closing the old connection is safe.
+ *
+ * `analyze` can write the live file in place and marks its metadata
+ * `incrementalInProgress` until it is done. Until then the open connection keeps
+ * serving the previous graph; a reopen would read a half-written one.
+ */
+const openForReading = async (dbPath: string, skipFts?: boolean): Promise<void> => {
+  // Read before opening: a write that lands during the open is seen next time.
+  const identity = await statDbIdentity(dbPath);
+  if (
+    conn &&
+    currentDbReadOnly &&
+    currentDbPath === dbPath &&
+    dbIdentityChanged(readIdentities.get(conn) ?? null, identity) &&
+    !(await loadMeta(path.dirname(dbPath)))?.incrementalInProgress
+  ) {
+    await safeClose();
+    resetOpenConnectionState();
+  }
+  await ensureLbugInitialized(dbPath, { readOnly: true, skipFts });
+  if (conn && !readIdentities.has(conn)) readIdentities.set(conn, identity);
+};
+
 /**
  * Execute multiple queries against one repo DB atomically.
  * While the callback runs, no other request can switch the active DB.
+ * A read-only call sees the index another process last finished writing.
  *
  * Automatically retries up to DB_LOCK_RETRY_ATTEMPTS times when the
  * database is busy (e.g. `gitnexus analyze` holds the write lock).
@@ -852,7 +883,8 @@ export const withLbugDb = async <T>(
   for (let attempt = 1; attempt <= DB_LOCK_RETRY_ATTEMPTS; attempt++) {
     try {
       return await runWithSessionLock(async () => {
-        await ensureLbugInitialized(dbPath, { readOnly, skipFts: options.skipFts });
+        if (readOnly) await openForReading(dbPath, options.skipFts);
+        else await ensureLbugInitialized(dbPath, { skipFts: options.skipFts });
         return operation();
       });
     } catch (err) {

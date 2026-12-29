@@ -55,4 +55,35 @@ withTestLbugDB('lbug-readonly-init', (handle) => {
 
     await adapter.closeLbug();
   });
+
+  it('reads the new graph after the index file is replaced (#4874)', async () => {
+    const adapter = await import('../../src/core/lbug/lbug-adapter.js');
+    await adapter.closeLbug();
+    const names = () =>
+      adapter.withLbugDb(
+        handle.dbPath,
+        () => adapter.executeQuery('MATCH (f:File) RETURN f.name AS name ORDER BY name'),
+        { readOnly: true },
+      );
+    expect(await names()).toEqual([]);
+
+    // Build the replacement aside, as another process would, while the reader
+    // keeps the original open.
+    const rebuilt = `${handle.dbPath}-rebuilt`;
+    await fs.copyFile(handle.dbPath, rebuilt);
+    const writer = await openLbugConnection(lbug, rebuilt);
+    try {
+      const result = await writer.conn.query(
+        "CREATE (:File {id: 'File:second.ts', name: 'second.ts', filePath: 'second.ts', content: ''})",
+      );
+      for (const cursor of Array.isArray(result) ? result : [result]) cursor.close();
+    } finally {
+      await closeLbugConnection(writer, { strict: true, databasePath: rebuilt });
+    }
+    await fs.rm(handle.dbPath);
+    await fs.rename(rebuilt, handle.dbPath);
+
+    expect(await names()).toEqual([{ name: 'second.ts' }]);
+    await adapter.closeLbug();
+  });
 });

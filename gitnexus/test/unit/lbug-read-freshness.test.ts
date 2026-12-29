@@ -1,0 +1,113 @@
+/**
+ * `withLbugDb` reads must follow an index another process rewrote (#4874).
+ *
+ * The native open is faked, so these pin WHEN the connection is replaced; the
+ * integration case in `lbug-readonly-init.test.ts` covers a real database.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+
+const native = vi.hoisted(() => ({ open: vi.fn() }));
+vi.mock('../../src/core/lbug/lbug-config.js', async (original) => ({
+  ...(await original<typeof import('../../src/core/lbug/lbug-config.js')>()),
+  openLbugConnection: native.open,
+}));
+
+describe('withLbugDb read freshness', () => {
+  let root: string;
+  let dbPath: string;
+  let adapter: typeof import('../../src/core/lbug/lbug-adapter.js');
+
+  const read = <T>(operation: () => Promise<T>) =>
+    adapter.withLbugDb(dbPath, operation, { readOnly: true, skipFts: true });
+  const noop = async () => {};
+  const writeMeta = (meta: object) =>
+    fs.writeFile(path.join(root, 'gitnexus.json'), JSON.stringify(meta));
+
+  beforeEach(async () => {
+    vi.resetModules();
+    vi.clearAllMocks();
+    root = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-read-fresh-'));
+    dbPath = path.join(root, 'lbug');
+    await fs.writeFile(dbPath, 'first');
+    native.open.mockImplementation(async () => ({
+      db: { close: vi.fn(async () => {}) },
+      conn: {
+        query: vi.fn(async () => ({ getAll: async () => [], close: () => {} })),
+        close: vi.fn(async () => {}),
+      },
+    }));
+    adapter = await import('../../src/core/lbug/lbug-adapter.js');
+  });
+  afterEach(async () => {
+    await adapter.closeLbug();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it('reuses the connection while the file is unchanged', async () => {
+    await read(noop);
+    await read(noop);
+    expect(native.open).toHaveBeenCalledTimes(1);
+  });
+
+  it('closes the old connection and reopens once after the file is rewritten', async () => {
+    await read(noop);
+    const first = await native.open.mock.results[0].value;
+    await fs.writeFile(dbPath, 'second index');
+    await read(noop);
+    await read(noop);
+    expect(first.conn.close).toHaveBeenCalledTimes(1);
+    expect(first.db.close).toHaveBeenCalledTimes(1);
+    expect(native.open).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the open connection until an in-place write is finished', async () => {
+    await read(noop);
+    await writeMeta({ incrementalInProgress: { startedAt: 1, toWriteCount: 0 } });
+    await fs.writeFile(dbPath, 'half written');
+    await read(noop);
+    expect(native.open).toHaveBeenCalledTimes(1);
+
+    await writeMeta({});
+    await read(noop);
+    expect(native.open).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the open connection while the file is missing', async () => {
+    await read(noop);
+    await fs.rm(dbPath);
+    await read(noop);
+    expect(native.open).toHaveBeenCalledTimes(1);
+  });
+
+  it('lets a running read finish before it reopens', async () => {
+    let finish = () => {};
+    let started = () => {};
+    const running = new Promise<void>((resolve) => (started = resolve));
+    const slow = read(() => {
+      started();
+      return new Promise<void>((resolve) => (finish = resolve));
+    });
+    await running;
+    const first = await native.open.mock.results[0].value;
+    await fs.writeFile(dbPath, 'second index');
+    const next = read(noop);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(first.conn.close).not.toHaveBeenCalled();
+
+    finish();
+    await Promise.all([slow, next]);
+    expect(first.conn.close).toHaveBeenCalledTimes(1);
+    expect(native.open).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not reopen a writable connection when its own file changes', async () => {
+    const write = () => adapter.withLbugDb(dbPath, noop, { skipFts: true });
+    await write();
+    await fs.writeFile(dbPath, 'own checkpoint');
+    await write();
+    expect(native.open).toHaveBeenCalledTimes(1);
+  });
+});
