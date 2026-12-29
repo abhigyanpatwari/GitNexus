@@ -12,13 +12,9 @@ import type { CodebaseContext } from '../../src/core/llm/context-builder';
 import type { ChatMessage } from '../../src/core/llm/types';
 import type { KnowledgeGraph } from '../../src/core/graph/types';
 
-// A stream the test drives: optionally a running tool call, then one chunk,
-// then it waits to be released. After release it yields `cancelled` if
-// aborted, unless `chunkAfterAbort` asks it to emit one more chunk first (a
-// frame already in flight at abort time). `waiting` is the release handle of
-// the stream that is waiting now, and null once it has been released, so a
-// test can wait for the next stream's own handle instead of calling a stale
-// one. Each stream records the history it was given.
+// The test releases the stream after the first chunk and, if requested,
+// again after a second chunk. An aborted stream normally yields `cancelled`.
+// `chunkAfterAbort` simulates one last chunk already in flight at abort time.
 const stream = vi.hoisted(() => ({
   waiting: null as (() => void) | null,
   chunkAfterAbort: false,
@@ -29,8 +25,12 @@ const stream = vi.hoisted(() => ({
 
 const nextFrame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
 
-// The release handle of the stream waiting now, once that stream has
-// installed it; taking it clears it, so the next call waits for a new stream.
+const waitForRelease = () =>
+  new Promise<void>((resolve) => {
+    stream.waiting = resolve;
+  });
+
+// Clear the handle as we take it so the next call waits for a fresh one.
 const nextRelease = async (): Promise<() => void> => {
   const release = await waitFor(() => {
     expect(stream.waiting).not.toBeNull();
@@ -56,14 +56,10 @@ vi.mock('../../src/core/llm/agent', () => ({
     }
     yield { type: 'content', content: 'answer for a' };
     if (stream.moreBeforeWait) {
-      // Arrives after the reply is already showing, so no message is added.
-      await nextFrame();
-      await nextFrame();
+      await waitForRelease();
       yield { type: 'content', content: ' and more' };
     }
-    await new Promise<void>((resolve) => {
-      stream.waiting = resolve;
-    });
+    await waitForRelease();
     if (options?.signal?.aborted && !stream.chunkAfterAbort) {
       yield { type: 'cancelled' };
       return;
@@ -280,14 +276,23 @@ const sendUntilReplyShows = async (
   act(() => {
     sending = hook.result.current.sendChatMessage(text);
   });
-  // `startsWith`: a stream that adds more text within a frame (`moreBeforeWait`)
-  // can go from no reply straight to 'answer for a and more' under load.
   await waitFor(() =>
-    expect(
-      contentsOf(hook.result.current.chatMessages).some((c) => c.startsWith('answer for a')),
-    ).toBe(true),
+    expect(contentsOf(hook.result.current.chatMessages)).toContain('answer for a'),
   );
   return { sending };
+};
+
+// The second chunk must arrive after the message-count effect saves the first.
+const sendTwoChunks = async (hook: AppStateHook) => {
+  stream.moreBeforeWait = true;
+  const reply = await sendUntilReplyShows(hook, 'question for a');
+  await waitFor(() => expect(storedContents(REPO_A)).toEqual(['question for a', 'answer for a']));
+  const release = await nextRelease();
+  release();
+  await waitFor(() =>
+    expect(contentsOf(hook.result.current.chatMessages)).toContain('answer for a and more'),
+  );
+  return reply;
 };
 
 // Let the waiting reply finish.
@@ -374,13 +379,9 @@ describe('switching repos while a reply streams (#432 review)', () => {
   });
 
   it('saves the reply so far under the repo being left', async () => {
-    stream.moreBeforeWait = true;
     const hook = renderAppState();
     await startInRepoA(hook);
-    const { sending } = await sendUntilReplyShows(hook, 'question for a');
-    await waitFor(() =>
-      expect(contentsOf(hook.result.current.chatMessages)).toContain('answer for a and more'),
-    );
+    const { sending } = await sendTwoChunks(hook);
 
     act(() => hook.result.current.restoreChatHistory(SERVER, REPO_B));
     await finishReply(sending);
@@ -613,13 +614,9 @@ describe('a reply in progress when the page goes away (#432 review)', () => {
 
   it('saves the reply so far, with running tool calls stopped, on pagehide', async () => {
     stream.toolCallFirst = true;
-    stream.moreBeforeWait = true;
     const hook = renderAppState();
     await startInRepoA(hook);
-    const { sending } = await sendUntilReplyShows(hook, 'question for a');
-    await waitFor(() =>
-      expect(contentsOf(hook.result.current.chatMessages)).toContain('answer for a and more'),
-    );
+    const { sending } = await sendTwoChunks(hook);
     // No message was added for the latest text, so only leaving saves it.
     expect(storedContents(REPO_A)).toEqual(['question for a', 'answer for a']);
 
