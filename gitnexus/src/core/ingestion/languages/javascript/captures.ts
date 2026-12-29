@@ -1541,6 +1541,7 @@ function emitInlineParamImport(
       '@import.kind': capture('@import.kind', 'side-effect'),
       '@import.source': capture('@import.source', source),
       '@import.type-only': capture('@import.type-only', ''),
+      ...(imported.loader && { '@import.loader': capture('@import.loader', imported.loader) }),
     },
     {
       ...docTypeReference(canonicalTypeScriptName(leaf), token, caller),
@@ -1967,10 +1968,14 @@ function synthesizeJsDocBindings(
     localType: documentedAlias,
     programImport(doc: SyntaxNode) {
       const locate = docTypeRange(doc.text, doc.startPosition);
-      return (specifier: string, start: number) => {
+      return (specifier: string, start: number, loader?: 'import' | 'require') => {
         const { startLine, startCol } = locate(start, '');
         facts.programImports ??= [];
-        facts.programImports.push({ specifier, at: { startLine, startCol } });
+        facts.programImports.push({
+          specifier,
+          at: { startLine, startCol },
+          ...(loader && { loader }),
+        });
       };
     },
     projections,

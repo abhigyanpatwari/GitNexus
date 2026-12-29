@@ -40,7 +40,7 @@ export type CallableAnnotation =
 export interface ReceiverFacts {
   callArguments?: import('./argument-evidence.js').CallEvidence;
   /** JavaScript module specifiers used only to order compiler declarations. */
-  programImports?: { specifier: string; at: SourcePosition; loader?: 'require' }[];
+  programImports?: { specifier: string; at: SourcePosition; loader?: 'import' | 'require' }[];
   /** A direct named export that can be checked against its class shape after import. */
   exportedConstructors?: Record<string, string>;
   /** A direct, argument-free construction whose value declaration is in another file. */

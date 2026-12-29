@@ -406,7 +406,8 @@
             "uses the legacy main of a linked root with exports true when a nested project disables them",
             "uses the legacy main of a linked root with exports false when a nested project disables them",
             "withholds transitive script targets when a second project reaches the shared importer later",
-            "keeps the compiler fallback for array-index conditions in NodeNext"
+            "keeps the compiler fallback for array-index conditions in NodeNext",
+            "prefers an exact CommonJS file link over workspace and extension candidates"
           ]
         },
         {

@@ -159,13 +159,15 @@ export { Row as "item from './decoy.js'", Row as "@named", Row as "odd-key" };`,
 export function keys(a,b,c,d) { a.run(); b.run(); c.run(); d.run(); }`,
     'escaped.js': "/** @import {It\\u0065m} from '#model' */\n" + consume,
     'plain.js': "/** @import {Item} from '#model' */\n" + consume,
+    'inline.js': `/** @param {import('#model', {with: {'resolution-mode': 'require'}}).Item} x */
+export function inline(x) { x.run(); }`,
     'explicit.js':
       "/** @import {Item} from '#model' with {'resolution-mode':'require'} */\n" + consume,
     'quoted.js': '/** @import {"item,key" as Item} from "#model" */\n' + consume,
   });
-  assert.equal(counts.IMPORTS, 5);
-  assert.equal(counts.CALLS, 8);
-  assert.equal(counts.USES, 8);
+  assert.equal(counts.IMPORTS, 6);
+  assert.equal(counts.CALLS, 9);
+  assert.equal(counts.USES, 9);
 });
 
 test('resolves inline JSDoc parameter imports without giving them a lexical value', async (t) => {

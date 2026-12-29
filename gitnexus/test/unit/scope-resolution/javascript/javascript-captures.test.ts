@@ -667,6 +667,114 @@ it('retains source positions for bare types and properties of JSDoc object typed
   expect(matches.filter((match) => match['@import.statement'])).toEqual([]);
 });
 
+it('visits nested JSDoc import types in source order without importing values', () => {
+  const first = "/** @type { Array<import('./item').Item> | typeof import('./other') } */";
+  const second =
+    "/** @param {{ item: import('./model').Item, key: \"import('./quoted')\" }} data */";
+  const third = "/** @returns {Promise<import('./result').Done>} */";
+  const matches = matchesFor(
+    [
+      first,
+      'let value;',
+      second,
+      'function inspect(data) {}',
+      third,
+      'function run() {}',
+      "/** @type {`import('./literal')`} */",
+      'let tag;',
+      '/** @type { { import(key: string): void } } */',
+      'let method;',
+      "/** @type {number} A reference to import('./description') */",
+      'let n;',
+      "/** @type number description import('./bare') */",
+      'let m;',
+    ].join('\n'),
+  );
+  expect(declarationScope(collectCommonJsModuleKind('test.js'))?.programImports).toEqual([
+    { specifier: './item', at: { startLine: 1, startCol: first.indexOf('import') } },
+    { specifier: './other', at: { startLine: 1, startCol: first.lastIndexOf('import') } },
+    { specifier: './model', at: { startLine: 3, startCol: second.indexOf('import') } },
+    { specifier: './result', at: { startLine: 5, startCol: third.indexOf('import') } },
+  ]);
+  expect(matches.filter((match) => match['@import.statement'])).toEqual([]);
+});
+
+it('keeps nested imports in bare, rest and explicitly resolved JSDoc types', () => {
+  const inputs = [
+    ["@type Array.<import('./a').A>", 'a'],
+    ["@type (import('./b').B | null)", 'b'],
+    ["@type [string, import('./c').C]", 'c'],
+    ["@type string | import('./d').D", 'd'],
+    ["@type keyof import('./e').E", 'e'],
+    ["@type (() => import('./f').F)", 'f'],
+    ["@param {...import('./g').G} x", 'g'],
+    ["@type {Array<import('./h',{ with: { 'resolution-mode': 'require' } }).H>}", 'h', 'require'],
+    ["@type {import('./i',{ with: { 'resolution-mode': 'import' } }).I}", 'i', 'import'],
+    ["@type {`x${keyof import('./j').J}`}", 'j'],
+    ["@type {import('./k').K}} description", 'k'],
+  ] as const;
+  for (const [tag, name, loader] of inputs) {
+    const doc = '/** ' + tag + ' */';
+    matchesFor(doc + '\n' + (tag.startsWith('@param') ? 'function read(...x) {}' : 'let v;'));
+    expect(declarationScope(collectCommonJsModuleKind('test.js'))?.programImports, tag).toEqual([
+      {
+        specifier: './' + name,
+        at: { startLine: 1, startCol: doc.indexOf('import') },
+        ...(loader && { loader }),
+      },
+    ]);
+  }
+});
+
+it('checks the enclosing JSDoc type before visiting an inline import', () => {
+  const valid = [
+    "/** @type {Array<\n * import(\n * './a'\n * ).A>} */",
+    "/** @type {import('./a',{with:{type:'json'}}).A} */",
+    "/** @type {import('./a',{with:{type:'json','resolution-mode':'import'}}).A} */",
+    "/** @type import('./a').A|import('./b').B */",
+    "/** @type import('./a').A[] | import('./b').B */",
+    "/** @type Array<()=>import('./a').A> */",
+  ];
+  for (const doc of valid) {
+    matchesFor(doc + '\nlet value;');
+    const visits = declarationScope(collectCommonJsModuleKind('test.js'))?.programImports;
+    expect(
+      visits?.map((v) => v.specifier),
+      doc,
+    ).toEqual(doc.includes('./b') ? ['./a', './b'] : ['./a']);
+    if (doc.includes('resolution-mode')) expect(visits?.[0].loader).toBe('import');
+  }
+  for (const type of [
+    'function(...T):void',
+    'function(T):void',
+    '(...T)',
+    '(function(...T))',
+    'Array<...T>',
+    "function('T'):T",
+    'a b T',
+    'm. T',
+    'function(t:T):void',
+    'Array<function(...T):void>',
+  ]) {
+    const value = type.replaceAll('T', "import('./a').A");
+    matchesFor('/** @type {' + value + '} */\nlet item;');
+    expect(
+      declarationScope(collectCommonJsModuleKind('test.js'))?.programImports,
+      value,
+    ).toBeUndefined();
+  }
+});
+
+it('anchors repeated import types on each attached comment', () => {
+  const doc = "/** @type {Array<import('./a').A>} */";
+  matchesFor([doc, 'let a; ' + doc, 'let b;', '  ' + doc, 'let c;'].join('\n'));
+  const column = doc.indexOf('import');
+  expect(declarationScope(collectCommonJsModuleKind('test.js'))?.programImports).toEqual([
+    { specifier: './a', at: { startLine: 1, startCol: column } },
+    { specifier: './a', at: { startLine: 4, startCol: column + 2 } },
+  ]);
+});
+
 it('excludes indirect or nonliteral requires and comment examples from compiler visits', () => {
   matchesFor(
     [

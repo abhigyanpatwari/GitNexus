@@ -1376,7 +1376,27 @@ export function validImportTypeChanges(root: SyntaxNode, changes: readonly Chang
   });
 }
 
-function typeImportOptions(call: SyntaxNode): Capture | null | undefined {
+/** Test same-width import placeholders against identifiers in a parsed type.
+ * A bare annotation can end in prose. Only its leading type is evidence. */
+export function importTypeNameMatcher(root: SyntaxNode, prefixLength: number, allowProse: boolean) {
+  const type = root.firstNamedChild?.childForFieldName('value');
+  if (!type || type.hasError) return;
+  if (allowProse) {
+    if (type.startIndex !== prefixLength || type.type === 'flow_maybe_type') return;
+  } else if (root.hasError) return;
+  return (start: number, length: number) => {
+    const at = prefixLength + start;
+    if (at < type.startIndex || at >= type.endIndex) return false;
+    const name = type.descendantForIndex(at);
+    return (
+      name.startIndex === at &&
+      name.endIndex === at + length &&
+      (name.type === 'identifier' || name.type === 'type_identifier')
+    );
+  };
+}
+
+export function typeImportOptions(call: SyntaxNode): Capture | null | undefined {
   const args = call.childForFieldName('arguments');
   if (!args || args.hasError) return null;
   const tokens = args.children.filter((node) => node.type !== 'comment');

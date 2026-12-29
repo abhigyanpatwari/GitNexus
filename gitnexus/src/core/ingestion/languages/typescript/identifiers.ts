@@ -113,6 +113,43 @@ export function isModuleBinding(spelling: string): boolean {
   );
 }
 
+// A template's literal portions are opaque, but each substitution contains
+// type syntax again. Object types can nest inside those substitutions.
+function templatePartEnd(text: string, start: number, substitutions: number[], depth: number) {
+  if (text[start] === '}') substitutions.pop();
+  let i = start + 1;
+  while (i < text.length) {
+    const ch = text[i++];
+    if (ch === '\\') i++;
+    else if (ch === '`') break;
+    else if (ch === '$' && text[i] === '{') {
+      substitutions.push(depth);
+      return i + 1;
+    }
+  }
+  return i;
+}
+
+function* typeLiteralSpans(text: string) {
+  const substitutions: number[] = [];
+  let depth = 0;
+  for (let i = 0; i < text.length; ) {
+    const start = i;
+    const ch = text[i++];
+    if (ch === '`' || (ch === '}' && substitutions.at(-1) === depth)) {
+      i = templatePartEnd(text, start, substitutions, depth);
+      yield { start, end: i };
+    } else if (ch === '{') depth++;
+    else if (ch === '}') depth--;
+    else if ('\'"/'.includes(ch)) {
+      const span = opaqueSpans(text, start).next().value;
+      if (!span || span.start !== start) return;
+      yield span;
+      i = span.end;
+    }
+  }
+}
+
 /** A type can contain both identifier escapes and literal source spellings.
  * The latter are decoded exactly once, when comparing literal values. */
 export function canonicalTypeSpelling(text: string) {
@@ -120,7 +157,9 @@ export function canonicalTypeSpelling(text: string) {
   if (!/['"`]/u.test(text)) return canonicalTypeScriptName(text);
   let result = '';
   let from = 0;
-  for (const { start, end } of opaqueSpans(text, 0)) {
+  const spans =
+    text.includes('`') && text.includes('${') ? typeLiteralSpans(text) : opaqueSpans(text, 0);
+  for (const { start, end } of spans) {
     result += canonicalTypeScriptName(text.slice(from, start)) + text.slice(start, end);
     from = end;
   }

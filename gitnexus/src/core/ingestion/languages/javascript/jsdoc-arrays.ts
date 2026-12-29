@@ -6,7 +6,14 @@ import { decodeStringLiteral } from '../../utils/ecmascript-literals.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { tsAwaitedType } from '../typescript/awaited.js';
 import { awaitContext } from '../typescript/contextual-keywords.js';
-import { addImportClaim, buildImportMatch } from '../typescript/import-decomposer.js';
+import {
+  addImportClaim,
+  buildImportMatch,
+  importTypeNameMatcher,
+  typeImportOptions,
+} from '../typescript/import-decomposer.js';
+import { getTsParser } from '../typescript/query.js';
+import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { isNamedType, nonNullableArms, tsAppliedName } from '../typescript/interpret.js';
 import { stripOuterBalancedParens } from './union-receiver.js';
 import { sourceRangeKey, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
@@ -191,15 +198,36 @@ function importTarget(path: string, end: number | null) {
 
 export const INLINE_PARAM_IMPORT = /^import\s*\(\s*/u;
 
-function jsDocImportCall(value: string) {
+// An attributed import uses the same loader rules as an inline TS type.
+function attributedImport(value: string) {
+  const group = docTypeGroup(value, value.indexOf('('), '(', ')');
+  if (!group) return;
+  const call = value.slice(0, group.end);
+  const tree = parseSourceSafe(getTsParser(), call);
+  const expr = tree.rootNode.firstNamedChild?.firstNamedChild;
+  if (expr?.type !== 'call_expression' || expr.hasError || expr.endIndex !== call.length) return;
+  const option = typeImportOptions(expr);
+  if (option === null) return;
+  if (!option) return { call };
+  const loader = option.text;
+  if (loader === 'require' || loader === 'import') return { call, loader } as const;
+}
+
+type DocTypeImport = { source: string; call: string; loader?: 'import' | 'require' };
+
+function jsDocImportCall(value: string): DocTypeImport | undefined {
   const start = INLINE_PARAM_IMPORT.exec(value)?.[0].length;
   if (!start || (value[start] !== '"' && value[start] !== "'")) return;
   const after = skipQuotedLiteral(value, start);
   if (!after) return;
-  const tail = /^\s*\)/u.exec(value.slice(after));
-  if (!tail) return;
   const source = decodeStringLiteral(value.slice(start, after));
-  if (source) return { source, call: value.slice(0, after + tail[0].length) };
+  if (!source) return;
+  const tail = value.slice(after);
+  const close = /^\s*\)/u.exec(tail);
+  if (close) return { source, call: value.slice(0, after + close[0].length) };
+  if (!/^\s*,/u.test(tail)) return;
+  const attributed = attributedImport(value);
+  if (attributed) return { source, ...attributed };
 }
 
 /** Read an import type without binding the qualified member or loading a value. */
@@ -243,6 +271,49 @@ const TYPE_TAG =
   /^(?:type(?:def)?|returns?|param|arg(?:ument)?|this|satisfies|template|throws|exception)$/u;
 const BARE_TYPE_TAG = /^(?:type|this|satisfies)$/u;
 
+const DOC_TYPE_PREFIX = 'type T=';
+function importContext(written: string, braced: boolean) {
+  // Preserve the width of the JSDoc generic dot, rest prefix, optional
+  // suffix and escapes. These cannot affect the position of a module.
+  if (braced) written = written.replace(/^\.\.\./u, '   ').replace(/=$/u, ' ');
+  written = written.replace(/\.(?=<)/gu, ' ').replace(/\\./gu, '__');
+  const tree = parseSourceSafe(getTsParser(), DOC_TYPE_PREFIX + written);
+  return importTypeNameMatcher(tree.rootNode, DOC_TYPE_PREFIX.length, !braced);
+}
+
+// A JSDoc import can occur inside another type. Check the context with the
+// provider's type grammar, using a same-width name for each verified import.
+// This also keeps examples in string and template literal text out of the graph.
+function* nestedImports(value: string, offset: number, braced: boolean) {
+  if (!value.includes('import')) return;
+  const candidates = [];
+  let written = '',
+    from = 0;
+  for (const match of value.matchAll(/\bimport\s*\(/gu)) {
+    if (match.index < from) continue;
+    const imported = jsDocImportCall(value.slice(match.index));
+    if (!imported) continue;
+    const start = match.index;
+    // An outermost import was already proven by its own syntax.
+    if (
+      (start === 0 || /^typeof\s+$/u.test(value.slice(0, start))) &&
+      !value.includes('import', start + imported.call.length)
+    ) {
+      yield { start: offset + start, imported };
+      return;
+    }
+    written += value.slice(from, start) + '_'.repeat(imported.call.length);
+    candidates.push({ start, imported });
+    from = start + imported.call.length;
+  }
+  if (!candidates.length) return;
+  const matches = importContext(written + value.slice(from), braced);
+  if (!matches) return;
+  for (const { start, imported } of candidates) {
+    if (matches(start, imported.call.length)) yield { start: offset + start, imported };
+  }
+}
+
 // Skip whole braced types, including quoted strings that look like new tags.
 // Only an object typedef owns a following sequence of property declarations.
 function* importTypeStarts(tags: string) {
@@ -252,14 +323,22 @@ function* importTypeStarts(tags: string) {
     if (tag.index < through) continue;
     const kind = tag[1];
     const start = tag.index + tag[0].length;
-    const group = extractBalancedBraces(tags, start);
+    // The compiler visits the balanced type even when the description
+    // starts with another brace. No binding is created by a visit.
+    const group = docTypeGroup(tags, start, '{', '}');
     through = group?.end ?? 0;
     const property = kind === 'prop' || kind === 'property';
     if (!property)
       object = kind === 'typedef' && (!group || /^[Oo]bject(?:\[\])?$/u.test(group.content));
     if (property ? !object : !TYPE_TAG.test(kind)) continue;
-    const value = group?.content ?? (BARE_TYPE_TAG.test(kind) ? tags.slice(start) : '');
-    if (/^(?:typeof\s+)?import\s*\(/u.test(value)) yield tags.indexOf('import', start);
+    if (group) yield* nestedImports(group.content, tags.indexOf(group.content, start + 1), true);
+    else if (BARE_TYPE_TAG.test(kind)) {
+      const tail = tags
+        .slice(start)
+        .split(/\s@|\*\//u, 1)[0]
+        .trimEnd();
+      yield* nestedImports(tail, start, false);
+    }
   }
 }
 
@@ -329,14 +408,14 @@ function attachedTypeImport(doc: SyntaxNode, tags: string, context: DocImportCon
 }
 
 function recordTypeImports(doc: SyntaxNode, tags: string, context: DocImportContext) {
-  let record;
-  for (const start of importTypeStarts(tags)) {
-    const imported = jsDocImportCall(tags.slice(start));
-    if (!imported) continue;
-    if (!record && !attachedTypeImport(doc, tags, context)) return;
-    record ??= context.programImport(doc);
-    record(imported.source, start);
-  }
+  // Repeated annotations share only offsets relative to the comment. Check
+  // attachment and compute source positions separately for every occurrence.
+  if (context.lastTypeImports?.tags !== tags)
+    context.lastTypeImports = { tags, visits: [...importTypeStarts(joinJsDocLines(tags, true))] };
+  const { visits } = context.lastTypeImports;
+  if (!visits.length || !attachedTypeImport(doc, tags, context)) return;
+  const record = context.programImport(doc);
+  for (const { start, imported } of visits) record(imported.source, start, imported.loader);
 }
 
 function jsDocArrayNames(doc: SyntaxNode, imports?: DocImportContext) {
@@ -455,7 +534,13 @@ function forwardedType(doc: SyntaxNode, alias: string) {
 
 interface DocImportContext extends DocTypes {
   moduleSyntax?: boolean;
-  programImport: (doc: SyntaxNode) => (specifier: string, start: number) => void;
+  lastTypeImports?: {
+    tags: string;
+    visits: readonly { start: number; imported: DocTypeImport }[];
+  };
+  programImport: (
+    doc: SyntaxNode,
+  ) => (specifier: string, start: number, loader?: 'import' | 'require') => void;
   localType: (
     doc: SyntaxNode,
     owner: SyntaxNode,

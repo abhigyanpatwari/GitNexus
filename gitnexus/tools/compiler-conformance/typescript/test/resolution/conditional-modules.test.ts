@@ -3181,6 +3181,53 @@ export function paint(){return root()+child()+nested()+feature()}`,
   },
 );
 
+it('prefers an exact CommonJS file link over workspace and extension candidates', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-exact-link-'));
+  try {
+    const script = 'function draw(){return 1}\nmodule.exports={draw};\n';
+    const call = (name: string) =>
+      `const {draw}=require('${name}');function paint(){return draw()}module.exports={paint};`;
+    const fixture = await createFileResultsFixture(
+      root,
+      {
+        'package.json': JSON.stringify({ workspaces: ['packages/*'] }),
+        'packages/owned/package.json': JSON.stringify({ name: 'owned', exports: './decoy.js' }),
+        'packages/owned/decoy.js': script,
+        'packages/hidden/package.json': JSON.stringify({ name: 'hidden', main: './decoy.js' }),
+        'packages/hidden/decoy.js': script,
+        'bridge.cjs': script,
+        'other.cjs': script,
+        'use.cjs': call('owned'),
+        'hidden.cjs': call('hidden'),
+        'esm.mjs': "import { draw } from 'owned'; export function paint(){return draw()}",
+      },
+      bundledParseWorker,
+    );
+    const file = (name: string) => path.join(fixture.repo, name);
+    await mkdir(file('node_modules'));
+    await symlink(file('bridge.cjs'), file('node_modules/owned'), 'file');
+    await writeFile(file('node_modules/hidden'), script);
+    for (const name of ['owned', 'hidden'])
+      await symlink(file('other.cjs'), file('node_modules/' + name + '.js'), 'file');
+    const req = createRequire(file('use.cjs'));
+    assert.equal(req.resolve('owned'), realpathSync(file('bridge.cjs')));
+    assert.equal(req.resolve('hidden'), realpathSync(file('node_modules/hidden')));
+    await assert.rejects(import(pathToFileURL(file('esm.mjs')).href), {
+      code: 'ERR_MODULE_NOT_FOUND',
+    });
+    for (const state of ['cold', 'reuse'] as const) {
+      const result = await fixture.run(state);
+      assert.deepEqual(edgeIds(result.graph, 'IMPORTS'), [['File:use.cjs', 'File:bridge.cjs']]);
+      assert.deepEqual(edgeIds(result.graph, 'CALLS'), [
+        ['Function:use.cjs:paint', 'Function:bridge.cjs:draw'],
+      ]);
+      if (state === 'reuse') assert.equal(result.reparsedFileCount, 0);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 it('keeps native linked files separate from legacy ESM main URLs', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-native-link-files-'));
   try {

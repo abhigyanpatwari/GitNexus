@@ -1098,6 +1098,31 @@ it('shares registration facts across a same-source grammar fallback and clears t
   expect(isRegistrationHandle(binding)).toBe(false);
 });
 
+it('canonicalizes escaped names only in template type substitutions', () => {
+  for (const [written, expected] of [
+    ['<T extends `x${F\\u006fo}`>', '<T extends `x${Foo}`>'],
+    [
+      '<T extends `raw\\u0061\\${F\\u006fo}${F\\u006fo | "F\\u006fo"}end`>',
+      '<T extends `raw\\u0061\\${F\\u006fo}${Foo | "F\\u006fo"}end`>',
+    ],
+    [
+      '<T extends `a${`b${F\\u{6f}o}`}c${{id: F\\u006fo}["id"]}`>',
+      '<T extends `a${`b${Foo}`}c${{id: Foo}["id"]}`>',
+    ],
+    ['<T extends `a${F\\u006fo /* } F\\u006fo */}c`>', '<T extends `a${Foo /* } F\\u006fo */}c`>'],
+  ] as const) {
+    const start = 'type Foo = "x"; class Box';
+    const capture = findMatch(start + written + ' {}', (tags) =>
+      tags.includes('@declaration.type-parameters'),
+    )?.['@declaration.type-parameters'];
+    expect(capture?.text).toBe(expected);
+    expect(capture?.range).toMatchObject({
+      startCol: start.length,
+      endCol: start.length + written.length,
+    });
+  }
+});
+
 describe('TypeScript index keys captured from module declarations', () => {
   const declarations = `
     class Box {}

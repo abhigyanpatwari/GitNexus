@@ -593,7 +593,12 @@ function nearerLinkFile(
   extensions: readonly string[] = conditions.typescript ? NODE_TYPE_EXTENSIONS : nativeFiles,
 ) {
   const entry = installedEntry(pkg, conditions, extensions, boundary);
-  if (!entry || entry.workspace !== undefined) return;
+  if (!entry) return;
+  // CommonJS tries the file as written before appending an extension.
+  // The compiler and native ESM never use this file probe for a package.
+  if (!conditions.typescript && conditions.loader === 'require' && entry.files.has(''))
+    return selectedLinkFile(entry.files.get(''), files, conditions);
+  if (entry.workspace !== undefined) return;
   const extension = resolveExtensionProbes('', extensions, entry.files, conditions.moduleSuffixes);
   if (extension) return selectedLinkFile(entry.files.get(extension), files, conditions);
 }
@@ -2194,7 +2199,8 @@ async function collectLinkDirectory(
     const pkg = packages.get(name);
     if (pkg)
       links.set(name, await workspaceLink(root, pkg.dir, symbolic && path.join(dir, item.name)));
-    if (item.isFile() || symbolic) await linkFiles(root, dir, scope, packages, files, item);
+    if (item.isFile() || symbolic)
+      await linkFiles(scan, dir, scope, files, item, symbolic && links.get(name) === false);
   }
   for (const [name, workspace] of links)
     record(name, { workspace, files: files.get(name) ?? new Map() });
@@ -2202,28 +2208,31 @@ async function collectLinkDirectory(
 }
 
 async function linkFiles(
-  root: string,
+  scan: LinkScan,
   dir: string,
   scope: string,
-  packages: Map<string, NodeWorkspacePackage>,
   files: Map<string, Map<string, InstalledFile>>,
   item: import('node:fs').Dirent,
+  exact: boolean,
 ) {
+  const { root, packages } = scan;
   const name = scope + item.name;
   const extension = /\.(?:[jt]sx?|json|node)$/.exec(name);
-  if (!extension) return;
+  if (!extension && !exact) return;
+  // An exact file can also be a sibling of another package. Resolve its
+  // link only once, including when it points at an unindexed file.
+  const matches = exact ? [name] : [];
   // moduleSuffixes can contain punctuation and need not begin with a dot.
-  let target: InstalledFile | undefined;
-  for (let i = extension.index; i > scope.length; i--) {
+  for (let i = extension?.index ?? 0; i > scope.length; i--) {
     const pkg = name.slice(0, i);
-    if (!packages.has(pkg)) continue;
-    // null records a non-source entry and must survive another matching package prefix.
-    if (target === undefined) {
-      target = item.isSymbolicLink() ? await linkedSource(root, dir, item.name) : null;
-      if (target === undefined) return;
-    }
+    if (packages.has(pkg)) matches.push(pkg);
+  }
+  if (!matches.length) return;
+  const target = item.isSymbolicLink() ? await linkedSource(root, dir, item.name) : null;
+  if (target === undefined) return;
+  for (const pkg of matches) {
     const peers = files.get(pkg) ?? new Map<string, InstalledFile>();
-    peers.set(name.slice(i), target);
+    peers.set(name.slice(pkg.length), target);
     files.set(pkg, peers);
   }
 }
@@ -2314,10 +2323,7 @@ async function linkedSource(root: string, dir: string, name: string) {
   const stat = await fs.lstat(target).catch(() => null);
   if (!stat) return null;
   if (!stat.isFile()) return;
-  const runtime =
-    target !== direct && nativeFiles.some((extension) => name.endsWith(extension))
-      ? await nativeLinkTarget(root, direct, source)
-      : source;
+  const runtime = target !== direct ? await nativeLinkTarget(root, direct, source) : source;
   return { source, runtime };
 }
 

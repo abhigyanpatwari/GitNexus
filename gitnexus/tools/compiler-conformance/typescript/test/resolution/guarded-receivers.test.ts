@@ -1352,6 +1352,9 @@ test('orders typed declarations through unbound script roots without publishing 
     'b.ts': 'export class B { save(){} }',
     'app.ts':
       "import {A} from './a'; import {B} from './b'; export function direct(v:B|A){v.save()}",
+    'package.json': JSON.stringify({
+      imports: { '#model': { import: './a.ts', require: './b.ts' } },
+    }),
     'tsconfig.json': JSON.stringify({
       compilerOptions: {
         strict: true,
@@ -1367,9 +1370,22 @@ test('orders typed declarations through unbound script roots without publishing 
     }),
   });
   const shadow = "function read(require){return require('./b')}";
+  const nested =
+    "/** @type {Array<import('./b').B>} */\nexport let items;\n/** @type {import('./a').A} */\nexport let item;";
   const cases = [
     [shadow, 'b'],
     [shadow, 'b'],
+    [nested, 'b'],
+    [nested, 'b'],
+    [
+      `/** @type {Array<import("#model", {with: {"resolution-mode":"import"}}).A>} */\nexport let items;`,
+      'a',
+    ],
+    [
+      `/** @type {Array<import("#model", {with: {"resolution-mode":"require"}}).B>} */\nexport let items;`,
+      'b',
+    ],
+    ['/** @type {"import(\'./b\').B"} */\nexport let key;', 'a'],
     ['export const x=1;', 'a'],
     ["/** @typedef {import('./b').B} B */\nexport const x=1;", 'b'],
     ["/** @typedef {import('./a').A} A */\nimport './b';", 'b'],
@@ -1395,8 +1411,9 @@ test('orders typed declarations through unbound script roots without publishing 
       ),
       [],
     );
-    t.assert.equal(result.usedWorkerPool, i !== 1);
-    if (i) t.assert.equal(result.parseCacheHitFileCount, i === 1 ? 4 : 3);
+    const replay = i === 1 || i === 3;
+    t.assert.equal(result.usedWorkerPool, !replay);
+    if (i) t.assert.equal(result.parseCacheHitFileCount, replay ? 4 : 3);
     await saveParseCache(storage, parseCache);
   }
 });
