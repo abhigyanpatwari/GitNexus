@@ -171,11 +171,11 @@ function argumentsOf(call: Parser.SyntaxNode): Parser.SyntaxNode[] {
   return list.filter((arg) => arg.type !== 'comment');
 }
 
-/** Value of a `prefix=` string. An f-string counts when it has nothing to fill in. */
+/** Value of a `prefix=` string. An f-string counts when it has no braces or escapes. */
 export function routerPrefixLiteral(node: Parser.SyntaxNode): string | undefined {
   const plain = pythonStringLiteral(node);
   if (plain !== undefined || node.type !== 'string') return plain;
-  return /^(?:f|fr|rf)(["'])([^"'\\{}]*)\1$/i.exec(node.text)?.[2];
+  return /^(?:f|fr|rf)("""|'''|"|')([^\\{}]*)\1$/i.exec(node.text)?.[2];
 }
 
 function keywordValue(call: Parser.SyntaxNode, name: string): Parser.SyntaxNode | undefined {
@@ -237,9 +237,15 @@ function collectBindings(root: Parser.SyntaxNode): Map<string, Binding[]> {
     'nonlocal_statement',
   ])) {
     if (node.type === 'global_statement' || node.type === 'nonlocal_statement') {
-      const [own, around] = visibleScopes(node);
-      const owner = node.type === 'nonlocal_statement' ? around : undefined;
-      for (const name of node.namedChildren) declared.set(`${own}:${name.text}`, owner);
+      const [own, ...outer] = visibleScopes(node);
+      for (const name of node.namedChildren) {
+        // `nonlocal` means the nearest function around that has the name.
+        const owner = outer.find((scope) =>
+          bindings.get(name.text)?.some((entry) => entry.scope === scope),
+        );
+        const isGlobal = node.type === 'global_statement';
+        declared.set(`${own}:${name.text}`, isGlobal ? undefined : owner);
+      }
     } else if (node.type === 'assignment') {
       const router = constructorCall(node, 'APIRouter');
       const isApp = constructorCall(node, 'FastAPI') !== undefined;

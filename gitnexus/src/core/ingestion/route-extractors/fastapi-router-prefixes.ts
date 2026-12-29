@@ -151,7 +151,14 @@ export function resolveFastAPIRouterPrefixes(
   // A router that the same host serves both with and without a prefix keeps both
   // paths: record the bare one as an empty prefix. A bare mount on another host,
   // often a test app, still gives way to the prefixed one.
-  for (const mounts of mountsByHost.values()) {
+  // Hosts with the same mounts, such as many test apps, need only one walk.
+  const distinctMounts = new Map(
+    [...mountsByHost.values()].map((mounts) => [
+      [...new Set(mounts.map((mount) => `${mount.prefixed}\0${mount.file}`))].sort().join('\0'),
+      mounts,
+    ]),
+  );
+  for (const mounts of distinctMounts.values()) {
     const bare = new Set<string>();
     const prefixed = new Set<string>();
     const stack = [...mounts];

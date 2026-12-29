@@ -605,6 +605,25 @@ describe('nested FastAPI router prefix resolution — edge cases', () => {
     expect(resolved.prefixesByFile).toEqual(new Map([['main.py', new Set(['/v1'])]]));
   });
 
+  it('gives a nonlocal router to the function that has the name', () => {
+    const resolved = resolveSources({
+      'main.py': [
+        'from api.users import router',
+        'def outer(app):',
+        '    router = None',
+        '    def middle():',
+        '        def build():',
+        '            nonlocal router',
+        '            router = APIRouter()',
+        '        build()',
+        '    def mount():',
+        "        app.include_router(router, prefix='/v1')",
+      ].join('\n'),
+      'api/users.py': 'router = APIRouter()',
+    });
+    expect(resolved.prefixesByFile).toEqual(new Map([['main.py', new Set(['/v1'])]]));
+  });
+
   it.each([
     [
       'the app mounts it bare and another router includes it',
@@ -695,6 +714,8 @@ describe('nested FastAPI router prefix resolution — edge cases', () => {
   it.each([
     ['f"/api"', ['/api']],
     ["rf'/api'", ['/api']],
+    ['f"/team\'s"', ["/team's"]],
+    ['f"""/api"""', ['/api']],
     ['f"/{name}"', []],
   ])('reads the constructor prefix %s only when it is fixed', (prefix, expected) => {
     const { constructorPrefixes } = runFull('main.py', `router = APIRouter(prefix=${prefix})`);
