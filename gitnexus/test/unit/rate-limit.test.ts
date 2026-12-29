@@ -234,6 +234,25 @@ describe('production routes — rate-limit middleware wiring', () => {
     );
   });
 
+  // #4612: the three heaviest read routes were the last expensive routes
+  // without a limiter. Graph gets the tightest budget (full-graph build +
+  // serialize per call, streaming included); query/search keep the 60 rpm
+  // default so interactive typing/searching does not trip it. Pin the exact
+  // budgets so a silent loosening fails here, not in production.
+  it('GET /api/graph is wired with a 10 rpm createRouteLimiter (#4612)', () => {
+    expect(apiSource).toMatch(
+      /app\.get\('\/api\/graph',\s*createRouteLimiter\(\{ limit: 10 \}\),/,
+    );
+  });
+
+  it('POST /api/query is wired with the default createRouteLimiter (#4612)', () => {
+    expect(apiSource).toMatch(/app\.post\('\/api\/query',\s*createRouteLimiter\(\),/);
+  });
+
+  it('POST /api/search is wired with the default createRouteLimiter (#4612)', () => {
+    expect(apiSource).toMatch(/app\.post\('\/api\/search',\s*createRouteLimiter\(\),/);
+  });
+
   it('GET /api/file is wired with createRouteLimiter', () => {
     expect(apiSource).toMatch(/app\.get\('\/api\/file',\s*createRouteLimiter\(/);
   });

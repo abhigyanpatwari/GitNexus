@@ -1540,8 +1540,11 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
     }
   });
 
-  // Get full graph
-  app.get('/api/graph', async (req, res) => {
+  // Get full graph. Tightest budget of the data routes (#4612): one call
+  // builds and serializes the entire graph, while the web UI loads it only
+  // on demand (roughly once per repo switch). Streaming shares this budget
+  // because its total work is likewise unbounded.
+  app.get('/api/graph', createRouteLimiter({ limit: 10 }), async (req, res) => {
     try {
       const entry = await resolveRepo(requestedRepo(req));
       if (!entry) {
@@ -1622,8 +1625,9 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
     }
   });
 
-  // Execute Cypher query
-  app.post('/api/query', async (req, res) => {
+  // Execute Cypher query. Default 60 rpm budget (#4612): caller-supplied
+  // Cypher has no cost ceiling, but interactive use stays well under it.
+  app.post('/api/query', createRouteLimiter(), async (req, res) => {
     await handleQueryRequest(req, res, resolveRepo);
   });
 
@@ -1665,7 +1669,9 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
   };
 
   // Search (supports mode: 'hybrid' | 'semantic' | 'bm25', and optional enrichment)
-  app.post('/api/search', async (req, res) => {
+  // Default 60 rpm budget (#4612): hybrid/semantic search does DB work plus
+  // embedding calls, while repeated interactive searches stay under it.
+  app.post('/api/search', createRouteLimiter(), async (req, res) => {
     try {
       const query = (req.body.query ?? '').trim();
       if (!query) {
