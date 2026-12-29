@@ -646,6 +646,339 @@ describe('bounded durable embedding runner', () => {
     }
   });
 
+  it('re-embeds moved nodes when whitespace shifts text across raw chunk boundaries', async () => {
+    const { contentHashForNode } = await import('../../src/core/embeddings/embedding-pipeline.js');
+    const config = resolveEmbeddingConfig({ chunkSize: 80, chunkStrategy: 'fixed', overlap: 0 });
+    const node = (line: number, space: string): EmbeddableNode => ({
+      id: `Function:source.ts:cb@${line}:4`,
+      name: 'cb',
+      label: 'Function',
+      filePath: 'source.ts',
+      content: `function cb() {${space}\n  return "${'abcdef1234'.repeat(10)}";\n}`,
+      startLine: line,
+      endLine: line + 2,
+      isExported: false,
+    });
+    const original = node(10, ' ');
+    const moved = node(40, '');
+    expect(contentHashForNode(original, config)).toBe(contentHashForNode(moved, config));
+    const provider = vi.fn(async (texts: string[]) =>
+      texts.map(() => new Float32Array([0.1, 0.2, 0.3, 0.4])),
+    );
+    const run = async (input: EmbeddableNode, reuse?: VectorStore) => {
+      const { directory, identity } = store.options;
+      const source = {
+        async *scan(label: string) {
+          if (label === input.label)
+            yield { id: input.id, contentBytes: input.content.length, metadataBytes: 1024 };
+        },
+        fetch: async () => [input],
+      };
+      const manifest = await createEmbeddingWorkManifest(directory, 'source', source);
+      const journal = await EmbeddingJobJournal.create(directory, identity, manifest);
+      return runEmbeddingJob({
+        directory,
+        manifest,
+        source,
+        journal,
+        store,
+        reuse,
+        provider,
+        config,
+        queueBytes: 32 * 1024 * 1024,
+      });
+    };
+    const options = await setup();
+    expect((await run(original)).state.chunks).toBe(2);
+    const before = provider.mock.calls.flatMap(([texts]) => texts);
+    provider.mockClear();
+    const previous = store;
+    const directory = path.join(options.directory, 'next-generation');
+    await fs.mkdir(directory);
+    store = await VectorStore.open({ ...options, directory, identity: 'b'.repeat(64) });
+    try {
+      const result = await run(moved, previous);
+      expect(result.state).toMatchObject({ reusedNodes: 0, completedNodes: 1, chunks: 2 });
+      const after = provider.mock.calls.flatMap(([texts]) => texts);
+      expect(after).toHaveLength(2);
+      expect(after[0]).not.toEqual(before[0]);
+      expect(after[1]).not.toEqual(before[1]);
+    } finally {
+      await previous.close();
+    }
+  });
+
+  it('reuses moved positional-id vectors by content hash and chunk layout', async () => {
+    const body = 'const x = 1;\n'.repeat(12);
+    const oldId = 'Function:source.ts:cb@10:4';
+    const id = 'Function:source.ts:cb@40:4';
+    const base = {
+      id: oldId,
+      name: 'cb',
+      label: 'Function' as const,
+      filePath: 'source.ts',
+      content: body,
+      startLine: 10,
+      endLine: 10,
+      isExported: false,
+    };
+    const f1 = await runnerFixture(1, body, 'Function');
+    const makeSource = (node: typeof base) => ({
+      async *scan(label: string) {
+        if (label === node.label)
+          yield { id: node.id, contentBytes: node.content.length, metadataBytes: 1024 };
+      },
+      fetch: async () => [node],
+    });
+    const extras: Array<{ store: VectorStore; temp?: TestDBHandle }> = [];
+    const nextSetup = async () => {
+      extras.push({ store, temp: temporary });
+      return setup();
+    };
+    try {
+      const initDir = await nextSetup();
+      const initSource = makeSource(base);
+      const initManifest = await createEmbeddingWorkManifest(initDir.directory, 'init', initSource);
+      const initJournal = await EmbeddingJobJournal.create(
+        initDir.directory,
+        initDir.identity,
+        initManifest,
+      );
+      const first = await f1.run({
+        directory: initDir.directory,
+        manifest: initManifest,
+        journal: initJournal,
+        source: initSource,
+        store,
+        config: { maxInputChars: 120 },
+      });
+      expect(first.state.chunks).toBe(2);
+      const reuse = store;
+      const runMoved = async (
+        reuseSelf: boolean,
+        node: typeof base = { ...base, id, startLine: 40, endLine: 40 },
+      ) => {
+        const { directory, identity } = await nextSetup();
+        const source = makeSource(node);
+        const manifest = await createEmbeddingWorkManifest(directory, 'moved', source);
+        const journal = await EmbeddingJobJournal.create(directory, identity, manifest);
+        f1.provider.mockClear();
+        return f1.run({
+          directory,
+          manifest,
+          journal,
+          source,
+          store,
+          reuse: reuseSelf ? store : reuse,
+          config: { maxInputChars: 120 },
+        });
+      };
+      const hit = await runMoved(false);
+      expect(hit.state).toMatchObject({ reusedNodes: 1, completedNodes: 0 });
+      expect(f1.provider).not.toHaveBeenCalled();
+      const copied = (await store.completedNodes([id])).get(id) as VectorNodeReceipt;
+      expect(copied).toMatchObject({ sourceStartLine: 40, chunks: 2 });
+      expect((await store.readChunks(copied, 0, 1))[0].startLine).toBe(40);
+      await expect(
+        (store as unknown as { query: (sql: string) => Promise<unknown> }).query(
+          'MATCH (g:ReuseHashGroup) RETURN count(g) AS n',
+        ),
+      ).rejects.toThrow();
+
+      await nextSetup();
+      const badLayout = await store.reusableByHash(reuse, [
+        {
+          nodeId: id,
+          contentHash: copied.contentHash,
+          sourceStartLine: 40,
+          sourceEndLine: 40,
+          inputs: async function* () {
+            yield { startLine: 40, endLine: 40 };
+            yield { startLine: 40, endLine: 41 };
+          },
+        },
+      ]);
+      expect(badLayout.size).toBe(0);
+
+      const sourceQuerySpy = vi.spyOn(
+        reuse as unknown as {
+          query: (sql: string, params?: Record<string, unknown>) => Promise<unknown[]>;
+        },
+        'query',
+      );
+      const batchRequests = Array.from({ length: 64 }, (_, i) => ({
+        nodeId: `Function:source.ts:cb@${40 + i}:4`,
+        contentHash: copied.contentHash,
+        sourceStartLine: 40 + i,
+        sourceEndLine: 40 + i,
+        inputs: async function* () {
+          yield { startLine: 40 + i, endLine: 40 + i };
+          yield { startLine: 40 + i, endLine: 40 + i };
+        },
+      }));
+      const batchHits = await store.reusableByHash(reuse, batchRequests);
+      expect(batchHits.size).toBe(64);
+      const chunkQueries = sourceQuerySpy.mock.calls.filter(([sql]) =>
+        String(sql).includes('MATCH (e:CodeEmbedding'),
+      );
+      expect(chunkQueries).toHaveLength(1);
+      sourceQuerySpy.mockRestore();
+
+      const sameStore = await runMoved(true, {
+        ...base,
+        id: 'Function:source.ts:cb@44:4',
+        startLine: 44,
+        endLine: 44,
+      });
+      expect(sameStore.state).toMatchObject({ reusedNodes: 0, completedNodes: 1 });
+      expect(f1.provider).toHaveBeenCalledTimes(1);
+
+      // Positional-ID TypeScript `declare interface` whose pre-AST contentHash matches across edits
+      // (`extractDeclarationOnly` skips `declare interface`, so only AST-extracted methodNames differ).
+      // This isolates the STRUCTURAL_LABELS exclusion in embedding-job-runner.ts.
+      const { contentHashForNode } =
+        await import('../../src/core/embeddings/embedding-pipeline.js');
+      const makeMovedInterface = (line: number, method16: string) => ({
+        id: `Interface:pkg/service.ts:Service@${line}:0`,
+        name: 'Service',
+        label: 'Interface' as const,
+        filePath: 'pkg/service.ts',
+        content:
+          'declare interface Service {\n' +
+          Array.from({ length: 15 }, (_, i) => `  m${i + 1}(): void;`).join('\n') +
+          `\n  ${method16}(): void;\n}`,
+        startLine: line,
+        endLine: line + 17,
+        isExported: true,
+      });
+      const ifaceOldSetup = await nextSetup();
+      const ifaceOldNode = makeMovedInterface(10, 'oldSixteenthMethod');
+      const ifaceOldSource = makeSource(ifaceOldNode as unknown as typeof base);
+      const ifaceOldManifest = await createEmbeddingWorkManifest(
+        ifaceOldSetup.directory,
+        'iface-old',
+        ifaceOldSource,
+      );
+      const ifaceOldJournal = await EmbeddingJobJournal.create(
+        ifaceOldSetup.directory,
+        ifaceOldSetup.identity,
+        ifaceOldManifest,
+      );
+      await f1.run({
+        directory: ifaceOldSetup.directory,
+        manifest: ifaceOldManifest,
+        journal: ifaceOldJournal,
+        source: ifaceOldSource,
+        store,
+      });
+      const ifaceReuse = store;
+      const ifaceNewSetup = await nextSetup();
+      const ifaceNewNode = makeMovedInterface(24, 'renamedSixteenthMethod');
+      expect(contentHashForNode(ifaceNewNode)).toBe(contentHashForNode(ifaceOldNode));
+      const ifaceNewSource = makeSource(ifaceNewNode as unknown as typeof base);
+      const ifaceNewManifest = await createEmbeddingWorkManifest(
+        ifaceNewSetup.directory,
+        'iface-new',
+        ifaceNewSource,
+      );
+      const ifaceNewJournal = await EmbeddingJobJournal.create(
+        ifaceNewSetup.directory,
+        ifaceNewSetup.identity,
+        ifaceNewManifest,
+      );
+      f1.provider.mockClear();
+      const ifaceMoved = await f1.run({
+        directory: ifaceNewSetup.directory,
+        manifest: ifaceNewManifest,
+        journal: ifaceNewJournal,
+        source: ifaceNewSource,
+        store,
+        reuse: ifaceReuse,
+      });
+      expect(ifaceMoved.state).toMatchObject({ reusedNodes: 0, completedNodes: 1 });
+      expect(f1.provider).toHaveBeenCalledTimes(1);
+      expect(f1.provider.mock.calls[0]?.[0]?.[0]).toContain('renamedSixteenthMethod');
+
+      // Multi-block (>256 chunks) hash reuse evicts prior blocks while supporting
+      // multiple candidates against the same receipt and rejecting block-2 mismatches.
+      const multiChunks = 260;
+      const multiHash = 'm'.repeat(64);
+      const multiSrcSetup = await nextSetup();
+      await store.beginNodes([
+        {
+          nodeId: 'Function:src/big.ts:run@10:0',
+          contentHash: multiHash,
+          sourceStartLine: 10,
+          sourceEndLine: 10 + multiChunks * 2 - 1,
+        },
+      ]);
+      for (let start = 0; start < multiChunks; start += 64) {
+        const len = Math.min(64, multiChunks - start);
+        await store.append(
+          'Function:src/big.ts:run@10:0',
+          multiHash,
+          Array.from({ length: len }, (_, j) => {
+            const i = start + j;
+            return {
+              chunkIndex: i,
+              startLine: 10 + i * 2,
+              endLine: 11 + i * 2,
+              embedding: [0.1, 0.2, 0.3, 0.4],
+            };
+          }),
+        );
+      }
+      await store.finishNode('Function:src/big.ts:run@10:0', multiHash, multiChunks);
+      expect(await store.seal(1, multiChunks)).toBe('exact');
+      await store.close();
+      const multiSrc = await VectorStore.open({ ...multiSrcSetup, mode: 'read' });
+      extras.push({ store: multiSrc });
+      await nextSetup();
+      const makeSpans = (baseLine: number, badIdx?: number) =>
+        async function* () {
+          for (let i = 0; i < multiChunks; i++)
+            yield {
+              startLine: baseLine + i * 2,
+              endLine: baseLine + i * 2 + (i === badIdx ? 2 : 1),
+            };
+        };
+      const multiHits = await store.reusableByHash(multiSrc, [
+        {
+          nodeId: 'Function:src/big.ts:run@20:0',
+          contentHash: multiHash,
+          sourceStartLine: 20,
+          sourceEndLine: 20 + multiChunks * 2 - 1,
+          inputs: makeSpans(20),
+        },
+        {
+          nodeId: 'Function:src/big.ts:run@30:0',
+          contentHash: multiHash,
+          sourceStartLine: 30,
+          sourceEndLine: 30 + multiChunks * 2 - 1,
+          inputs: makeSpans(30),
+        },
+        {
+          nodeId: 'Function:src/big.ts:run@40:0',
+          contentHash: multiHash,
+          sourceStartLine: 40,
+          sourceEndLine: 40 + multiChunks * 2 - 1,
+          inputs: makeSpans(40, 258),
+        },
+      ]);
+      expect([...multiHits.keys()].sort()).toEqual([
+        'Function:src/big.ts:run@20:0',
+        'Function:src/big.ts:run@30:0',
+      ]);
+    } finally {
+      for (const extra of [...extras].reverse()) {
+        await extra.store.close();
+      }
+      for (const extra of [...extras].reverse()) {
+        await extra.temp?.cleanup();
+      }
+    }
+  });
+
   it.each(['before', 'after'] as const)(
     'replaces an interrupted chunk group after a %s-write failure',
     async (when) => {
@@ -1439,6 +1772,33 @@ describe('separate durable vector artifacts', () => {
     expect(query.mock.calls.filter(([sql]) => sql === 'BEGIN TRANSACTION')).toHaveLength(1);
     expect(query.mock.calls.filter(([sql]) => sql === 'COMMIT')).toHaveLength(1);
     query.mockRestore();
+    // Cross a hash-index batch boundary with both a repeated key and a fresh one.
+    const directory = path.join(options.directory, 'source');
+    await fs.mkdir(directory);
+    const source = await VectorStore.open({ ...options, directory, identity: 'e'.repeat(64) });
+    try {
+      const entry = (i: number, column: number) => ({
+        nodeId: `Function:a:plan${i}@1:${column}`,
+        contentHash: `hash${i}`,
+        sourceStartLine: 1,
+        sourceEndLine: 2,
+      });
+      const first = Array.from({ length: 64 }, (_, i) => entry(i, 0));
+      for (const batch of [first, [entry(0, 1), entry(64, 0)]]) {
+        await source.beginNodes(batch);
+        await source.appendBatch(batch.map((node) => ({ ...node, ...chunk(0) })));
+        await source.finishNodes(batch.map((node) => ({ ...node, chunks: 1 })));
+      }
+      const requests = [0, 64].map((i) => ({
+        ...entry(i, 2),
+        async *inputs() {
+          yield chunk(0);
+        },
+      }));
+      expect((await store.reusableByHash(source, requests)).size).toBe(2);
+    } finally {
+      await source.close();
+    }
     const statements = await Promise.all(prepare.mock.results.map((result) => result.value));
     const captured = prepare.mock.calls.map(([sql], i) => ({
       sql,
@@ -1468,6 +1828,7 @@ describe('separate durable vector artifacts', () => {
     }
     const matching = plans.filter(({ sql }) => sql.includes('MATCH'));
     expect(matching.length).toBeGreaterThanOrEqual(8);
+    expect(matching.some(({ sql }) => sql.includes('ReuseHashGroup'))).toBe(true);
     expect(
       matching
         .filter(({ plan }) => !plan.includes('QUERY_PRIMARY_KEY_LOOKUP'))

@@ -2,7 +2,12 @@
 import { createHash } from 'node:crypto';
 import { CircuitOpenError } from 'gitnexus-shared';
 import { EmbeddingByteBudget } from '../analysis-resource-budget.js';
-import type { VectorNodeReceipt, VectorStore, VectorWriteChunk } from '../lbug/vector-store.js';
+import {
+  VectorStore,
+  positionalNodeStem,
+  type VectorNodeReceipt,
+  type VectorWriteChunk,
+} from '../lbug/vector-store.js';
 import {
   embeddingInputFailureKey,
   type EmbeddingJobJournal,
@@ -24,7 +29,7 @@ import {
   type EmbeddingSourceContext,
 } from './source-reader.js';
 import { resolveEmbeddingConfig } from './config.js';
-import { type EmbeddingConfig, type EmbeddableNode } from './types.js';
+import { STRUCTURAL_LABELS, type EmbeddingConfig, type EmbeddableNode } from './types.js';
 import type { embedBatch } from './embedder.js';
 
 export interface EmbeddingReuseSource {
@@ -507,6 +512,21 @@ export async function runEmbeddingJob(
       }));
       for (const { input, node, baseHash } of pending)
         if (!reusableNodes.has(node.id)) input.contentHash = baseHash;
+      // The whole-node hash covers normalized text. Splitting raw source first
+      // can shift text between chunks without changing the hash or line ranges.
+      const miss = pending.filter(
+        (p) =>
+          !reusableNodes.has(p.node.id) &&
+          p.node.label !== 'File' &&
+          !needsEmbeddingSource(p.node, config) &&
+          !STRUCTURAL_LABELS.has(p.node.label) &&
+          positionalNodeStem(p.node.id) !== null,
+      );
+      if (miss.length && options.reuse instanceof VectorStore && options.reuse !== store) {
+        const reqs = miss.map(({ input, node }) => ({ ...input, inputs: () => nodeInputs(node) }));
+        for (const [id, r] of await store.reusableByHash(options.reuse, reqs, signal))
+          reusableNodes.set(id, r);
+      }
       const missingInputs = options.revalidateStoredInputs
         ? inputs.filter((input) => !complete.has(input.nodeId))
         : inputs;
