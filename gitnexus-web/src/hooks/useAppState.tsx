@@ -442,9 +442,8 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
   // sets it, in the same update as the messages, so the save effect below
   // never writes one repo's messages under another repo's (or server's) key.
   const [chatStorageKey, setChatStorageKey] = useState<string | null>(null);
-  // The last rendered key and its messages, for the saves that happen outside
-  // a render: leaving a conversation (restoreChatHistory) and leaving the page.
-  // One object, so a key is never paired with another conversation's messages.
+  // Keep the selected key and its messages together for reconnects, repo
+  // switches and page exits.
   const chatSnapshotRef = useRef<{ key: string | null; messages: ChatMessage[] }>({
     key: null,
     messages: [],
@@ -1316,8 +1315,14 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
     (serverUrl: string, repoIdentity: string, branch?: string) => {
       leaveStreamingChat();
       const key = chatHistoryKey(serverUrl, repoIdentity, branch);
+      // Re-analysis reconnects the same index. Its stored copy may be stale
+      // or unavailable, so keep the live messages for a matching key.
+      if (key && key === chatSnapshotRef.current.key) return;
+      const messages = loadChatHistory(key);
+      // A second restore can run before React renders the first selection.
+      chatSnapshotRef.current = { key, messages };
       setChatStorageKey(key);
-      setChatMessages(loadChatHistory(key));
+      setChatMessages(messages);
     },
     [leaveStreamingChat],
   );

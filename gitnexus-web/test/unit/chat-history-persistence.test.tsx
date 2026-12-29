@@ -148,6 +148,39 @@ describe('chat history persistence (#432)', () => {
     ]);
   });
 
+  it.each(['unavailable', 'stale'])(
+    'keeps the live conversation when the same index reconnects with %s storage',
+    (storage) => {
+      const live = turn('current question', 'current answer', 10);
+      save(REPO_A, live);
+      const { result } = renderAppState();
+      act(() => result.current.restoreChatHistory(SERVER, REPO_A));
+
+      if (storage === 'unavailable') vi.stubGlobal('sessionStorage', undefined);
+      else save(REPO_A, turn('older question', 'older answer', 1));
+      try {
+        act(() => result.current.restoreChatHistory(SERVER, REPO_A));
+        expect(result.current.chatMessages).toEqual(live);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  it('shows the last selected index when React batches two restores', () => {
+    const historyA = turn('question for a', 'answer for a', 1);
+    save(REPO_A, historyA);
+    save(REPO_B, turn('question for b', 'answer for b', 10));
+    const { result } = renderAppState();
+    act(() => result.current.restoreChatHistory(SERVER, REPO_A));
+
+    act(() => {
+      result.current.restoreChatHistory(SERVER, REPO_B);
+      result.current.restoreChatHistory(SERVER, REPO_A);
+    });
+    expect(result.current.chatMessages).toEqual(historyA);
+  });
+
   it('switches between same-named repos without mixing their histories', () => {
     const historyA = turn('question for a', 'answer for a', 1);
     const historyB = turn('question for b', 'answer for b', 10);
