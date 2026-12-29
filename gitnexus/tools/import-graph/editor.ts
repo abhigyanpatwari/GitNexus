@@ -145,11 +145,18 @@ export function analyse(
   const acceptedEdges = new Set(baseline.BASELINE_LAYER_VIOLATIONS);
   const layers = scanner.analyzeLayers(edges, baseline.LOWER_LAYER, baseline.UPPER_LAYERS);
   const { cycles, error: cycleError } = scanner.searchInitializationCycles(edges);
+  const plan = planCycleFixes(cycles, files, root, sources);
+  // A batch can lint a barrel first. Only these importers need a parser check.
+  const candidates = new Set<string>();
+  for (const { source, target, edits } of plan.cycles.values()) {
+    if (edits && source !== target) candidates.add(path.join(root, source));
+  }
   return {
     ...layers,
     violations: layers.violations.filter((e) => !acceptedEdges.has(scanner.describeEdge(e))),
     cycleError,
-    ...planCycleFixes(cycles, files, root, sources),
+    ...plan,
+    fixableImporters: [...candidates],
   };
 }
 
@@ -166,6 +173,7 @@ interface ImportGraph {
   layer: Finding[];
   cycles: Finding[];
   cycleError?: Error;
+  fixableImporters: string[];
 }
 
 /** A missing target or an unparseable file can hide both layer violations and cycles. */
@@ -236,7 +244,12 @@ function findings(
       cycles.push({ site, messageId: 'cycle', data, edits, fixedBy });
     }
   }
-  return { layer, cycles, cycleError: analysis.cycleError };
+  return {
+    layer,
+    cycles,
+    cycleError: analysis.cycleError,
+    fixableImporters: analysis.fixableImporters,
+  };
 }
 
 /** Preview edits together. A new file can redirect any saved import, including a package main. */

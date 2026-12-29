@@ -301,14 +301,18 @@ it.for([
   expect(previewExtraction(root).size).toBe(0);
 });
 
-it('does not retarget a second load in the caller when adding the shared module', (t) => {
-  const root = project(t, {
-    ...fixture,
-    'a.ts': fixture['a.ts'] + "const data = require('./b-shared');",
-    'b-shared.json': '{}',
-  });
-  expect(previewExtraction(root).size).toBe(0);
-});
+it.for(['./b-shared', './b-shared.json'])(
+  'preserves a second load of %s in the caller',
+  (specifier, t) => {
+    const root = project(t, {
+      ...fixture,
+      'a.ts': fixture['a.ts'] + `export function read() { return require('${specifier}'); }`,
+      'b-shared.json': '{}',
+    });
+    // Only the extensionless load would switch from JSON to the new module.
+    expect(previewExtraction(root).has('b-shared.ts')).toBe(specifier.endsWith('.json'));
+  },
+);
 
 it('leaves an existing CommonJS resolution intact when a sibling would shadow JSON', (t) => {
   const root = project(t, {

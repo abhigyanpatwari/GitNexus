@@ -114,6 +114,15 @@ const CASES: { name: string; from: string; files: Tree; expect: string[] }[] = [
     expect: ['a.ts:2 incomplete', 'a.ts:3 incomplete', 'broken.ts:1 parse-error'],
   },
   {
+    name: 'a supplied argument skips the default of a constructor parameter property',
+    from: `${PR}5080405341`,
+    files: {
+      'a.cts': "class A { constructor(public x = require('./b.cjs')) {} } new A(1);",
+      'b.cts': "require('./a.cjs');",
+    },
+    expect: [],
+  },
+  {
     name: 'an omitted parameter constructs a class in its destructuring default',
     from: `${PR}5079967015`,
     files: {
@@ -614,9 +623,18 @@ describe('cycle fixes', () => {
   });
 
   const cli = fileURLToPath(new URL('./bin/eslint.js', import.meta.resolve('eslint/package.json')));
+  const typed = consumer.replace('result =', 'result: number =');
 
   for (const { name, args, input = consumer, extra = '', expected = false } of [
     { name: 'barrel alone', args: ['src/index.ts'] },
+    { name: 'importer fails to parse', args: ['src/index.ts', 'src/a.ts'], input: typed },
+    {
+      name: 'importer has its own TypeScript parser',
+      args: ['src/index.ts', 'src/a.ts'],
+      input: typed,
+      extra: `{ files: ['**/a.ts'], languageOptions: { parser: (await import('${import.meta.resolve('@typescript-eslint/parser')}')).default } }`,
+      expected: true,
+    },
     { name: 'only layout fixes', args: ['.', '--fix-type', 'layout'] },
     { name: 'cache location is not a target', args: ['--cache-location', '.', 'src/index.ts'] },
     { name: 'ignored importer', args: ['.'], extra: "{ ignores: ['**/a.ts'] }" },
@@ -681,8 +699,10 @@ describe('cycle fixes', () => {
         { cwd: dir, encoding: 'utf8' },
       );
       assert.equal(result.status, expected ? 0 : 1, result.stdout + result.stderr);
-      if (!expected) assert.match(result.stdout, /local\/cycle/);
-      assert.equal(readFileSync(path.join(source, 'a.ts'), 'utf8'), expected ? direct : input);
+      if (!expected) assert.match(result.stdout, /index\.ts[\s\S]*local\/cycle/);
+      if (input === typed && !expected) assert.match(result.stdout, /Parsing error/);
+      const output = expected ? input.replace('./index.js', './lib/value.js') : input;
+      assert.equal(readFileSync(path.join(source, 'a.ts'), 'utf8'), output);
       assert.equal(readFileSync(path.join(source, 'index.ts'), 'utf8'), barrel);
     });
   }

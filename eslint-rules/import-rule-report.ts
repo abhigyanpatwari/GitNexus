@@ -41,10 +41,16 @@ const mode =
 // barrel is linted before its importer. Missing evidence keeps the report.
 const batches = new Map<string, Set<string>>();
 
-function batchFixes(file: string, id: string, description: string, root?: string) {
+function batchFixes(
+  file: string,
+  candidates: string[],
+  id: string,
+  description: string,
+  root?: string,
+) {
   if (mode !== 'batch' || !process.argv.some((arg) => arg === '--fix' || arg === '--fix-dry-run'))
     return false;
-  const key = JSON.stringify({ id, description, root });
+  const key = JSON.stringify({ id, description, root, candidates });
   let owners = batches.get(key);
   if (!owners) {
     const script = path.resolve(
@@ -122,7 +128,11 @@ export function importRule(
             });
           if (!graph || graph instanceof Error) return;
           for (const { site, messageId, data, edits, fixedBy } of graph[check]) {
-            if (fixedBy && batchFixes(fixedBy, context.id, description, root)) continue;
+            if (
+              fixedBy &&
+              batchFixes(fixedBy, graph.fixableImporters, context.id, description, root)
+            )
+              continue;
             const first = source.getNodeByRangeIndex(site.start);
             // Preserve the node type even for a folded string or a computed call.
             const node =

@@ -307,6 +307,11 @@ function declarationScope(node: AstNode) {
 // One bit per binding makes snapshots immutable and lets equal paths share results.
 type ClassBinding = { owner: t.Class; bit: bigint };
 
+// TypeScript parameter properties wrap the actual binding and its optional default.
+function parameterBinding(param: t.Function['params'][number]) {
+  return t.isTSParameterProperty(param) ? param.parameter : param;
+}
+
 /** Reuse the flat walk. Babel's scope traversal overflows on deep expressions.
  * A non-class binding shadows an outer class just as another class would.
  */
@@ -337,7 +342,11 @@ function localClassLookup(nodes: readonly AstNode[]) {
   }
   for (const node of nodes) {
     if (t.isFunction(node) || t.isCatchClause(node) || t.isClassExpression(node)) {
-      bind(node, t.getBindingIdentifiers(node), node);
+      // Babel's binding lookup skips the TSParameterProperty wrapper.
+      const declaration = t.isClassMethod(node, { kind: 'constructor' })
+        ? { ...node, params: node.params.map(parameterBinding) }
+        : node;
+      bind(node, t.getBindingIdentifiers(declaration), node);
       // A var declaration in the body can redeclare a parameter.
       if (t.isFunction(node)) scopes.set(node.body, new Map(scopes.get(node)));
     }
@@ -375,19 +384,41 @@ function instanceField(
 function immediatelyCalled(fn: AstNode) {
   let callee = fn;
   while (erasedWrapper(callee.parent)) callee = callee.parent;
-  return isCall(callee.parent) && callee.parent.callee === callee;
+  return isCall(callee.parent) && callee.parent.callee === callee ? callee.parent : undefined;
+}
+
+const firstSpread = (args: readonly t.Node[]) => args.findIndex((arg) => t.isSpreadElement(arg));
+
+/** A default runs only for undefined. Leave unknown arguments and spread positions open. */
+function defaultUse(args: readonly t.Node[], index: number, spread = firstSpread(args)) {
+  if (spread >= 0 && index >= spread) return 'maybe';
+  const value = unwrap(args[index]);
+  if (!value || t.isUnaryExpression(value, { operator: 'void' })) return 'always';
+  if (
+    t.isLiteral(value) ||
+    t.isUnaryExpression(value) ||
+    t.isBinaryExpression(value) ||
+    t.isObjectExpression(value) ||
+    t.isArrayExpression(value) ||
+    t.isFunction(value) ||
+    t.isClassExpression(value) ||
+    t.isNewExpression(value)
+  )
+    return 'never';
+  return 'maybe';
 }
 
 /** Decorators and computed keys run at definition time, instance fields at construction. */
 function runsLater(parent: AstNode, child: AstNode, active?: ReadonlySet<t.Node>): boolean {
   if (instanceField(parent)) return Object.is(parent.value, child) && !active?.has(parent);
-  if (
-    active &&
-    t.isAssignmentPattern(parent) &&
-    parent.right === child &&
-    t.isClassMethod(parent.parent, { kind: 'constructor' })
-  )
-    return !active.has(parent);
+  if (active && t.isAssignmentPattern(parent) && parent.right === child) {
+    const fn = parent.parent;
+    if (t.isTSParameterProperty(fn) || t.isClassMethod(fn, { kind: 'constructor' }))
+      return !active.has(parent);
+    if (!t.isFunction(fn)) return false;
+    const call = immediatelyCalled(fn);
+    return !!call && defaultUse(call.arguments, fn.params.indexOf(parent)) === 'never';
+  }
   if (!t.isFunction(parent) || t.isDecorator(child)) return false;
   if (t.isMethod(parent) && parent.key === child) return false;
   if (t.isClassMethod(parent, { kind: 'constructor' })) return !active?.has(parent);
@@ -421,9 +452,9 @@ function scheduleCall(
   active?: Set<t.Node>,
 ) {
   pending.push(fn.body);
-  const spread = args.findIndex((arg) => t.isSpreadElement(arg));
+  const spread = firstSpread(args);
   for (let i = fn.params.length - 1; i >= 0; i--) {
-    const param = fn.params[i];
+    const param = parameterBinding(fn.params[i]);
     if (!t.isAssignmentPattern(param)) {
       pending.push(param);
       continue;
@@ -431,10 +462,10 @@ function scheduleCall(
     // Bind the pattern even when the argument is omitted. The stack runs
     // the outer default first, then computed keys and nested defaults.
     pending.push(param.left);
-    if ((spread < 0 || i < spread) && t.isLiteral(unwrap(args[i]))) continue;
+    const use = defaultUse(args, i, spread);
+    if (use === 'never') continue;
     active?.add(param);
-    const required = spread < 0 && i >= args.length;
-    pending.push(required ? { required: param.right } : param.right);
+    pending.push(use === 'always' ? { required: param.right } : param.right);
   }
 }
 

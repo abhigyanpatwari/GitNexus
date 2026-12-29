@@ -1,5 +1,5 @@
 /**
- * Configuration-only lookup for CLI fixes spanning several files.
+ * Check selection and parsing for CLI fixes spanning several files.
  * ESLint rules are synchronous, but discovery and config loading are async.
  * This process never lints a file, runs a rule, writes a cache or applies a fix.
  */
@@ -10,6 +10,7 @@ interface Check {
   id: string;
   description: string;
   root?: string;
+  candidates: string[];
 }
 
 // ESLint 9 exposes no public API for the files selected by its CLI. Keep the
@@ -18,13 +19,17 @@ interface Check {
 const fromRoot = createRequire(new URL('../../../eslint.config.mts', import.meta.url));
 const eslint = createRequire(fromRoot.resolve('eslint/package.json'));
 
-async function selectedImporters({ id, description, root }: Check) {
+async function selectedImporters({ id, description, root, candidates }: Check) {
   const args = eslint('./lib/options.js')(true).parse(process.argv);
   if ((!args.fix && !args.fixDryRun) || args.cache || args.stdin) return [];
   if (args.fixType && !args.fixType.includes('problem')) return [];
   const options = await eslint('./lib/shared/translate-cli-options.js')(args, 'flat');
   const helpers = eslint('./lib/eslint/eslint-helpers.js');
   const { WarningService } = eslint('./lib/services/warning-service.js');
+  const { VFile } = eslint('./lib/linter/vfile.js');
+  const { ParserService } = eslint('./lib/services/parser-service.js');
+  const parser = new ParserService();
+  const importers = new Set(candidates);
   const warnings = new WarningService();
   const settings = helpers.processOptions(options);
   const loader = helpers.createConfigLoader(
@@ -49,7 +54,12 @@ async function selectedImporters({ id, description, root }: Check) {
       config.getRuleDefinition(id)?.meta?.docs?.description !== description
     )
       continue;
-    result.push(realpathSync.native(file));
+    const physical = realpathSync.native(file);
+    if (!importers.has(physical)) continue;
+    // The scanner can accept TypeScript that the configured ESLint parser
+    // rejects. In that case the importer never reaches the cycle rule.
+    const input = new VFile(file, readFileSync(file, 'utf8'));
+    if (parser.parseSync(input, config).ok) result.push(physical);
   }
   return result;
 }
