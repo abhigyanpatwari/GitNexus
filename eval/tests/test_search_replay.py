@@ -119,6 +119,30 @@ def test_compact_status_cannot_be_scored_as_a_file(stdout, path):
         score_search_replay(data)
 
 
+def test_paired_notices_count_toward_bytes_but_not_rank():
+    data = archive()
+    data["files"].extend(["Warning", "Reindex"])
+    case = data["cases"][0]
+    data["cases"] = [case]
+    stock = json.loads(case["stock"])
+    stock.update(warning="Warning from CLI", staleness={"status": "behind", "hint": "Reindex"})
+    case.update(stock=json.dumps(stock), compact="Warning from CLI\nReindex\nf.py:11\n")
+    report = score_search_replay(data)
+    assert report["ranks"]["first"]["compact"] == 1
+    assert report["totals"]["compact"]["stdout_bytes"] == len(case["compact"].encode())
+
+
+@pytest.mark.parametrize("reply", ["a.py:2\n", "behind\n"])
+def test_mismatched_or_incomplete_compact_notices_are_rejected(reply):
+    data = archive()
+    case = data["cases"][0]
+    stock = json.loads(case["stock"])
+    stock.update(staleness={"status": "behind"})
+    case.update(stock=json.dumps(stock), compact=reply)
+    with pytest.raises(ValueError):
+        score_search_replay(data)
+
+
 def test_invalid_archive_exits_without_a_report(monkeypatch, capsys):
     monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"{}")))
     monkeypatch.setattr(sys, "argv", ["search_replay"])

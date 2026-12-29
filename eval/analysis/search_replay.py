@@ -6,8 +6,7 @@ import re
 import sys
 
 
-def _stock_paths(stdout: str) -> list[str]:
-    result = json.loads(stdout)
+def _stock_paths(result: dict) -> list[str]:
     if not isinstance(result, dict) or result.get("partial") or result.get("error"):
         raise ValueError("expected a complete stock query result")
     paths = []
@@ -32,10 +31,28 @@ def _display_path(path: str) -> str:
     return re.sub(r"[\x7f-\x9f\u2028\u2029]", lambda m: f"\\u{ord(m[0]):04x}", path)
 
 
-def _compact_paths(stdout: str, files: dict[str, list[str]]) -> list[str]:
+def _pointer_lines(stdout: str, stock: dict) -> list[str]:
     lines = stdout.splitlines()
     if not lines or lines[0] == "Partial results":
         raise ValueError("expected a complete compact reply")
+    # Only the paired response can distinguish diagnostics from file names.
+    notices = []
+    if stock.get("warning"):
+        notices.append(stock["warning"])
+    stale = stock.get("staleness")
+    if stale is not None:
+        if not isinstance(stale, dict) or not isinstance(stale.get("status"), str):
+            raise ValueError("invalid stock staleness")
+        if stale["status"] != "current":
+            notices.append(stale.get("hint") or stale["status"])
+    if not all(isinstance(note, str) for note in notices):
+        raise ValueError("invalid stock notice")
+    if lines[: len(notices)] != [_display_path(note) for note in notices] or len(lines) <= len(notices):
+        raise ValueError("mismatched or incomplete compact reply")
+    return lines[len(notices) :]
+
+
+def _compact_paths(lines: list[str], files: dict[str, list[str]]) -> list[str]:
     paths = []
     for line in lines:
         # A file name can itself contain spaces or ":123". Never silently
@@ -83,17 +100,18 @@ def score_search_replay(archive: dict) -> dict:
         if absent:
             missing[key] = absent
             continue
-        ranks = {}
-        for arm, summary in totals.items():
-            stdout = case[arm]
-            if not isinstance(stdout, str):
-                raise ValueError(f"{key}: expected {arm} stdout as text")
-            paths = _stock_paths(stdout) if arm == "stock" else _compact_paths(stdout, files)
-            rank = _rank(paths, reference)
-            ranks[arm] = rank
+        if not all(isinstance(case[arm], str) for arm in totals):
+            raise ValueError(f"{key}: expected stdout as text")
+        stock = json.loads(case["stock"])
+        ranks = {
+            "stock": _rank(_stock_paths(stock), reference),
+            "compact": _rank(_compact_paths(_pointer_lines(case["compact"], stock), files), reference),
+        }
+        for arm, rank in ranks.items():
+            summary = totals[arm]
             summary["top1"] += rank == 1
             summary["top5"] += rank is not None and rank <= 5
-            summary["stdout_bytes"] += len(stdout.encode("utf-8"))
+            summary["stdout_bytes"] += len(case[arm].encode("utf-8"))
         paired[key] = ranks
     return {"pairs": len(paired), "totals": totals, "ranks": paired, "missing": missing}
 
