@@ -209,10 +209,10 @@ function findMatchingParen(content: string, openIndex: number): number {
 
 // A comment, or a string literal (so that a `#` inside one is not a comment).
 // The closing quote is optional: every opening quote matches, so scanning stays linear.
-// A comment follows a space or starts a line, unlike the `#` in `f"{colors["#1"]}"`,
-// where Python 3.12 lets an f-string reuse its own quote.
+// Python 3.12 lets an f-string reuse its own quote inside `{...}`, as in
+// `f"{colors["#1"]}"`, so a one-line f-string takes each `{...}` as a unit.
 const COMMENT_OR_STRING_RE =
-  /(?<!\S)#[^\n]*|"""(?:[^"\\]|\\[\s\S]|"(?!""))*(?:""")?|'''(?:[^'\\]|\\[\s\S]|'(?!''))*(?:''')?|"(?:[^"\\\n]|\\[\s\S])*"?|'(?:[^'\\\n]|\\[\s\S])*'?/g;
+  /#[^\n]*|\b(?:f|fr|rf)(?:"(?!"")(?:[^"\\\n{]|\\[\s\S]|\{[^}\n]*\}?)*"?|'(?!'')(?:[^'\\\n{]|\\[\s\S]|\{[^}\n]*\}?)*'?)|"""(?:[^"\\]|\\[\s\S]|"(?!""))*(?:""")?|'''(?:[^'\\]|\\[\s\S]|'(?!''))*(?:''')?|"(?:[^"\\\n]|\\[\s\S])*"?|'(?:[^'\\\n]|\\[\s\S])*'?/gi;
 
 /**
  * Hide code that does not run from the patterns below, keeping every offset:

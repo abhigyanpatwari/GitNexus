@@ -381,12 +381,28 @@ describe('nested FastAPI router prefix resolution — edge cases', () => {
     expect(performance.now() - start).toBeLessThan(5_000);
   });
 
-  it('keeps a mount after an f-string that reuses its own quotes', () => {
+  it.each([
+    'f"{settings["#tag"]}"',
+    'f"{settings[" #tag"]}"',
+    "F'{settings['a #tag']}'",
+    'rf"{{#}} {settings[" #tag"]}"',
+    'f"{{ #1"',
+    'f"""{settings[" #tag"]}"""',
+  ])('keeps a mount after the f-string %s', (tag) => {
     const { includes } = runFull(
       'main.py',
-      `app.include_router(router, tags=[f"{settings["#tag"]}"], prefix="/v1")`,
+      `app.include_router(router, tags=[${tag}], prefix="/v1")`,
     );
     expect(includes).toMatchObject([{ routerExpr: 'router', prefix: '/v1' }]);
+  });
+
+  it('skips a comment after an f-string or without a space before it', () => {
+    const text = [
+      'name = f"{x["a"]}" # app.include_router(router, prefix="/old")',
+      'app.include_router(router,# prefix="/old"',
+      ')',
+    ].join('\n');
+    expect(runFull('main.py', text).includes).toMatchObject([{ prefix: '', lineNumber: 2 }]);
   });
 
   it('keeps a mount that has a call inside a triple-quoted argument', () => {
