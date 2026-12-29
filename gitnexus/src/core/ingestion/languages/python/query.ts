@@ -78,6 +78,70 @@ export const PYTHON_SCOPE_QUERY = `
     (await (call function: (attribute) @type-binding.type) @_awaited-call)
   ]) @type-binding.constructor
 
+;; Unpacking assignment of calls, two or three wide: \`a, b = Repo(), Other()\`,
+;; \`(a, b) = (...)\` or \`[a, b] = [...]\`. Each target takes the call in the
+;; same position. The anchors make both sides the same width, and every value
+;; must be a call, so a mixed \`a, b = Repo(), None\` binds nothing.
+(assignment
+  left: [
+    (pattern_list . (identifier) @type-binding.name . (_) .)
+    (tuple_pattern . (identifier) @type-binding.name . (_) .)
+    (list_pattern . (identifier) @type-binding.name . (_) .)
+  ]
+  right: [
+    (expression_list . (call function: [(identifier) (attribute)] @type-binding.type) . (call) .)
+    (tuple . (call function: [(identifier) (attribute)] @type-binding.type) . (call) .)
+    (list . (call function: [(identifier) (attribute)] @type-binding.type) . (call) .)
+  ]) @type-binding.constructor
+
+(assignment
+  left: [
+    (pattern_list . (_) . (identifier) @type-binding.name .)
+    (tuple_pattern . (_) . (identifier) @type-binding.name .)
+    (list_pattern . (_) . (identifier) @type-binding.name .)
+  ]
+  right: [
+    (expression_list . (call) . (call function: [(identifier) (attribute)] @type-binding.type) .)
+    (tuple . (call) . (call function: [(identifier) (attribute)] @type-binding.type) .)
+    (list . (call) . (call function: [(identifier) (attribute)] @type-binding.type) .)
+  ]) @type-binding.constructor
+
+(assignment
+  left: [
+    (pattern_list . (identifier) @type-binding.name . (_) . (_) .)
+    (tuple_pattern . (identifier) @type-binding.name . (_) . (_) .)
+    (list_pattern . (identifier) @type-binding.name . (_) . (_) .)
+  ]
+  right: [
+    (expression_list . (call function: [(identifier) (attribute)] @type-binding.type) . (call) . (call) .)
+    (tuple . (call function: [(identifier) (attribute)] @type-binding.type) . (call) . (call) .)
+    (list . (call function: [(identifier) (attribute)] @type-binding.type) . (call) . (call) .)
+  ]) @type-binding.constructor
+
+(assignment
+  left: [
+    (pattern_list . (_) . (identifier) @type-binding.name . (_) .)
+    (tuple_pattern . (_) . (identifier) @type-binding.name . (_) .)
+    (list_pattern . (_) . (identifier) @type-binding.name . (_) .)
+  ]
+  right: [
+    (expression_list . (call) . (call function: [(identifier) (attribute)] @type-binding.type) . (call) .)
+    (tuple . (call) . (call function: [(identifier) (attribute)] @type-binding.type) . (call) .)
+    (list . (call) . (call function: [(identifier) (attribute)] @type-binding.type) . (call) .)
+  ]) @type-binding.constructor
+
+(assignment
+  left: [
+    (pattern_list . (_) . (_) . (identifier) @type-binding.name .)
+    (tuple_pattern . (_) . (_) . (identifier) @type-binding.name .)
+    (list_pattern . (_) . (_) . (identifier) @type-binding.name .)
+  ]
+  right: [
+    (expression_list . (call) . (call) . (call function: [(identifier) (attribute)] @type-binding.type) .)
+    (tuple . (call) . (call) . (call function: [(identifier) (attribute)] @type-binding.type) .)
+    (list . (call) . (call) . (call function: [(identifier) (attribute)] @type-binding.type) .)
+  ]) @type-binding.constructor
+
 ;; Walrus operator: \`(u := User(...))\`. Python 3.8+ named expression.
 ;; Shares the constructor-inferred shape so the binding lands in the
 ;; enclosing function/module scope's typeBindings the same way a plain

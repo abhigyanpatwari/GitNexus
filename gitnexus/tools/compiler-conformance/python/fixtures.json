@@ -5166,6 +5166,11 @@
       }
     ]
   },
+  "lang-resolution/python-tuple-unpacking": {
+    "driver": "tuple-unpacking.py",
+    "sites": 23,
+    "edges": 21
+  },
   "lang-resolution/python-union-receiver": {
     "driver": "union-receiver.py",
     "sites": 133,

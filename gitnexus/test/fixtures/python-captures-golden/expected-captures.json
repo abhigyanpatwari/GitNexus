@@ -935,6 +935,10 @@
     "captureGroups": 33,
     "digest": "54785435de8338abe79f0ea425d138a2dff0aeb20a3614be78c2706f02b7ffce"
   },
+  "python-tuple-unpacking/app.py": {
+    "captureGroups": 60,
+    "digest": "f9caa66a2cfd7b74a463a85d30c6f1b9c1071223d53bcea4436119ea23d73b37"
+  },
   "python-union-receiver/app.py": {
     "captureGroups": 128,
     "digest": "b916031842b9ba9f1b0c8d977ca86829dc3486e6a4573fbc2ee46a89cea5a539"
