@@ -657,6 +657,21 @@ export function applyPythonLexicalBindings(
    *  `def` is read from further out. A function fixes its local names when it
    *  is compiled: a name it binds anywhere is unbound at the `def` until bound
    *  (NameError), and the enclosing binding is never read. */
+  /** The bodies of the loops around `node`, up to its function: a binding
+   *  in one of them can run before `node` on a later iteration. */
+  const loopBodiesAround = (node: SyntaxNode): Range[] => {
+    const bodies: Range[] = [];
+    for (let parent = node.parent; parent; parent = parent.parent) {
+      if (parent.type === 'function_definition' || parent.type === 'class_definition') break;
+      const body =
+        parent.type === 'for_statement' || parent.type === 'while_statement'
+          ? parent.childForFieldName('body')
+          : null;
+      if (body && body.startIndex <= node.startIndex && node.endIndex <= body.endIndex)
+        bodies.push(mapRange(range(body)));
+    }
+    return bodies;
+  };
   const namesTypingSelf = (from: Environment, written: string, at?: Range): boolean =>
     namesTypingMember(from, written, 'Self', at);
   /** Is `written` (`cast`, `typing.cast`, or an alias of either) the member
@@ -676,8 +691,20 @@ export function applyPythonLexicalBindings(
     name: string,
     at?: Range,
     runtime = false,
+    loops: readonly Range[] = [],
   ): boolean => {
     const [head = '', member] = pythonAnnotationNames(written);
+    const within = (inner: Range, outer: Range) =>
+      !after({ startLine: outer.startLine, startCol: outer.startCol }, inner) &&
+      !after(
+        { startLine: inner.endLine, startCol: inner.endCol },
+        {
+          startLine: outer.endLine,
+          startCol: outer.endCol,
+          endLine: outer.endLine,
+          endCol: outer.endCol,
+        },
+      );
     let position = at;
     let env: Environment | undefined = from;
     while (env) {
@@ -693,8 +720,12 @@ export function applyPythonLexicalBindings(
         }
       }
       const visibleAt = position;
+      // At run time a binding later in a loop body that also holds the read
+      // is live on the next iteration, so it counts too.
       const visible = (claim: NameClaim) =>
-        visibleAt === undefined || availableAt(claim, visibleAt);
+        visibleAt === undefined ||
+        availableAt(claim, visibleAt) ||
+        loops.some((body) => within(claim.range, body));
       const named = claimsNamed(env, head);
       const claims = named?.filter(visible).length ?? 0;
       if (named === undefined || (claims === 0 && env.kind !== 'Function')) {
@@ -836,6 +867,7 @@ export function applyPythonLexicalBindings(
             'cast',
             mapRange(castCallee.range),
             true,
+            loopBodiesAround(site),
           )
         )
           return false;

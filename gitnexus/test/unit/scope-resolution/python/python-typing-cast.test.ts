@@ -105,6 +105,25 @@ cast = len
     expect(castBindings(source)).toEqual(['a@3 Repo']);
   });
 
+  it('does not keep a cast that a later line of the same loop rebinds', () => {
+    const source = `from typing import cast
+from tools import project_cast
+class Repo: pass
+def use(values):
+    from typing import cast
+    for value in values:
+        a = cast(Repo, value)
+        cast = project_cast
+def keep(values):
+    for value in values:
+        b = cast(Repo, value)
+    cast_after = 1
+`;
+    // In \`use\` the second iteration calls project_cast. In \`keep\` nothing in
+    // the loop rebinds cast, so the module's typing cast holds.
+    expect(castBindings(source)).toEqual(['b@11 Repo']);
+  });
+
   it('follows global and nonlocal directives to the typing import', () => {
     const source = `from typing import cast
 class Repo: pass
