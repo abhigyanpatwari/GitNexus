@@ -18,6 +18,7 @@ import path from 'node:path';
 import { generate } from '@babel/generator';
 import type { ParseError } from '@babel/parser';
 import * as t from '@babel/types';
+import { minimatch } from 'minimatch';
 import { findImportCycles, IMPORT_CYCLE_WORK_LIMIT } from '../../src/core/graph/import-cycles.js';
 import { compareCodeUnits } from '../../src/lib/utils.js';
 import {
@@ -75,8 +76,7 @@ const TS_SUFFIXES_BY_JS_EXTENSION: Record<string, readonly string[]> = {
 };
 /** What CommonJS resolution tries for a path with no JS extension: files, then a directory. */
 const COMMONJS_FILE_SUFFIXES = ['.ts', '.tsx', '.d.ts'];
-/** A file whose imports TypeScript resolves by CommonJS rules (the package is `type: module`). */
-const isCommonJsFile = (file: string): boolean => file.endsWith('.cts');
+const isCommonJsFile = (file: string): boolean => file.endsWith('.cts') || file.endsWith('.cjs');
 
 /** A declaration file tsc skips because its implementation sits beside it in `listed`. */
 export const isShadowedDeclaration = (file: string, listed: ReadonlySet<string>): boolean =>
@@ -829,7 +829,10 @@ export function resolveRelative(
   sourceFiles: ReadonlySet<string>,
   commonJs = isCommonJsFile(from),
 ): string | undefined {
-  const written = path.posix.join(path.posix.dirname(from), specifier);
+  let written = path.posix.join(path.posix.dirname(from), specifier);
+  // Helpers beside dist/ load emitted files. Resolve those against their source
+  // owners even on a clean checkout or when an old build is present.
+  if (written.startsWith('../dist/')) written = written.slice('../dist/'.length);
   return resolveWritten(root, written, sourceFiles, commonJs);
 }
 
@@ -843,14 +846,31 @@ function explicitTargets(written: string) {
   return suffixes.map((suffix) => base + suffix);
 }
 
-/** The package ships CommonJS assets beside src/ and dist/. A .cjs path
- * inside src/ must still resolve to a scanned TypeScript module. */
+/** Check the package files list while linting. The pack integration test also
+ * checks npm's final selection, including nested ignore files. */
+function listedForPackaging(root: string, name: string): boolean {
+  const manifest = path.join(root, '../package.json');
+  if (!existsSync(manifest)) return true;
+  const { files } = JSON.parse(readFileSync(manifest, 'utf8'));
+  if (files === undefined) return true;
+  return (
+    Array.isArray(files) &&
+    files.some(
+      (pattern) =>
+        typeof pattern === 'string' &&
+        (name.startsWith(pattern + '/') || minimatch(name, pattern, { nonegate: true })),
+    )
+  );
+}
+
+/** A .cjs path inside src/ must still resolve to a scanned TypeScript module. */
 function resolvePackageAsset(root: string, written: string): string | undefined {
   const file = path.resolve(root, written);
   // The normalized path must leave the source tree by exactly one level.
-  if (!/^\.\.[/\\](?!\.\.[/\\])/.test(path.relative(root, file))) return;
+  const relative = path.relative(root, file).split(path.sep).join('/');
+  if (!relative.startsWith('../') || relative.startsWith('../../')) return;
   try {
-    return statSync(file).isFile() ? written : undefined;
+    if (statSync(file).isFile() && listedForPackaging(root, relative.slice(3))) return relative;
   } catch {
     return undefined;
   }
@@ -1132,21 +1152,37 @@ export function importsOfFile(
   return linkImports(root, file, parseImportSites(file, text, describeComputed), sourceFiles);
 }
 
-/** Identify an import the scan cannot follow. */
-export const describeUnresolved = (file: string, specifier: string): string =>
-  `${file}: ${specifier}`;
+/** Visit source files and only the package helpers they reach. Set iteration
+ * visits newly added helpers once, even when their imports form a cycle. */
+export function* walkImports<T extends { edges: readonly SourceImport[] }>(
+  sourceFiles: Iterable<string>,
+  read: (file: string) => T | undefined,
+) {
+  const pending = new Set(sourceFiles);
+  for (const file of pending) {
+    const entry = read(file);
+    if (!entry) throw new Error(`Missing imports for ${file}`);
+    yield [file, entry] as const;
+    for (const { target } of entry.edges) {
+      if (target.endsWith('.cjs')) pending.add(target);
+    }
+  }
+}
 
 /** Every relative import under `root`, one edge per (file, target, kind). */
 export function scanSourceImports(root: string): SourceImportScan {
-  const files = listSourceFiles(root);
-  const sourceFiles = new Set(files);
-  const edges: SourceImport[] = [];
-  const unresolved: string[] = [];
-  for (const file of files) {
+  const sourceFiles = new Set(listSourceFiles(root));
+  const entries = walkImports(sourceFiles, (file) => {
     const text = readFileSync(path.join(root, file), 'utf8');
-    const found = importsOfFile(root, file, text, sourceFiles, computedSite);
+    return importsOfFile(root, file, text, sourceFiles, computedSite);
+  });
+  const edges: SourceImport[] = [];
+  const files: string[] = [];
+  const unresolved: string[] = [];
+  for (const [file, found] of entries) {
+    files.push(file);
     edges.push(...found.edges);
-    unresolved.push(...found.unresolvedSpecifiers.map((s) => describeUnresolved(file, s)));
+    unresolved.push(...found.unresolvedSpecifiers.map((s) => `${file}: ${s}`));
   }
   return { files, edges, unresolved };
 }

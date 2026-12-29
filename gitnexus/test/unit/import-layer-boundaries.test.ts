@@ -1,9 +1,9 @@
 import { execFileSync } from 'node:child_process';
-import { readFileSync, rmSync } from 'node:fs';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, type TestContext } from 'vitest';
 import { compareCodeUnits } from '../../src/lib/utils.js';
-import { diskGraph } from '../../tools/import-graph/editor.js';
+import { diskGraph, importGraphFor } from '../../tools/import-graph/editor.js';
 import {
   COMPUTED_IMPORT,
   COMPUTED_REQUIRE,
@@ -49,6 +49,109 @@ describe('import layer boundaries in gitnexus/src', () => {
   it('prevents new static initialization cycles', () => {
     const cycles = findInitializationCycles(scan.edges);
     expect(cycles.map(describeCycle), 'Break the cycle by extracting shared code.').toEqual([]);
+  });
+});
+
+describe('package-local CommonJS imports', () => {
+  const entry = "require('../../hooks/start.cjs');";
+  const binding = "require('./helper.cjs');";
+  const back = "require('../dist/cli/run.cjs');";
+  const files = {
+    'package.json': JSON.stringify({ files: ['dist', 'hooks', 'vendor/leiden/utils.cjs'] }),
+    'src/core/entry.cts': entry,
+    'src/cli/run.cts': "require('../core/entry.cjs');",
+    'hooks/start.cjs': binding,
+    'hooks/helper.cjs': back,
+  };
+
+  function project(t: TestContext, overrides: Record<string, string> = {}) {
+    const tree = writeImportGraphFixture({ ...files, ...overrides });
+    t.onTestFinished(() => rmSync(tree, { recursive: true, force: true }));
+    const src = path.join(tree, 'src');
+    const lint = (text = entry) => importGraphFor(path.join(src, 'core/entry.cts'), { text }, src);
+    return { tree, src, lint };
+  }
+
+  it('follows shipped helpers back to the source owner before a build', (t) => {
+    const { tree, src, lint } = project(t);
+    const scan = scanSourceImports(src);
+    expect(scan.unresolved).toEqual([]);
+    expect(findLayerViolations(scan.edges, LOWER_LAYER, UPPER_LAYERS)).toEqual([
+      edge('../hooks/helper.cjs', 'cli/run.cts'),
+    ]);
+    expect(findInitializationCycles(scan.edges)).toHaveLength(1);
+    expect(lint()).toMatchObject({
+      layer: [{ messageId: 'layer' }],
+      cycles: [{ messageId: 'cycle' }],
+    });
+    const helper = path.join(tree, 'hooks/helper.cjs');
+    writeFileSync(helper, 'module.exports = 1;');
+    expect(lint()).toMatchObject({ layer: [], cycles: [] });
+    writeFileSync(helper, "module.exports = () => require('../dist/cli/run.cjs');");
+    expect(lint()).toMatchObject({ layer: [{ messageId: 'layer' }], cycles: [] });
+    writeFileSync(helper, 'require(unknown);');
+    expect(lint()).toMatchObject({
+      layer: [{ messageId: 'unresolved' }],
+      cycles: [{ messageId: 'incomplete' }],
+    });
+    writeFileSync(helper, 'require(');
+    expect(lint()).toMatchObject({
+      layer: [{ messageId: 'unparsed' }],
+      cycles: [{ messageId: 'incomplete' }],
+    });
+    rmSync(helper);
+    expect(lint()).toMatchObject({
+      layer: [{ data: { specifier: '../hooks/start.cjs: ./helper.cjs' } }],
+    });
+  });
+
+  it('reports a broken source file loaded from a helper', (t) => {
+    const { lint } = project(t, {
+      'hooks/helper.cjs': "require('../dist/lib/run.cjs');",
+      'src/lib/run.cts': 'require(',
+    });
+    expect(lint()).toMatchObject({
+      layer: [{ messageId: 'unparsed', data: { file: 'lib/run.cts' } }],
+      cycles: [{ messageId: 'incomplete' }],
+    });
+  });
+
+  it('keeps an unresolved deferred helper load out of the cycle rule', (t) => {
+    const { lint } = project(t, { 'hooks/helper.cjs': 'module.exports = () => require(unknown);' });
+    expect(lint()).toMatchObject({ layer: [{ messageId: 'unresolved' }], cycles: [] });
+  });
+
+  it('checks unsaved imports, including cycles confined to the imported helpers', (t) => {
+    const { tree, lint } = project(t, {
+      'src/core/entry.cts': '',
+      'hooks/helper.cjs': "require('./start.cjs');",
+    });
+    expect(lint(entry)).toMatchObject({ layer: [], cycles: [{ messageId: 'cycle' }] });
+    expect(lint('')).toMatchObject({ layer: [], cycles: [] });
+    writeFileSync(path.join(tree, 'hooks/helper.cjs'), back);
+    expect(lint(entry)).toMatchObject({
+      layer: [{ messageId: 'layer' }],
+      cycles: [{ messageId: 'cycle' }],
+    });
+  });
+
+  it('rejects an existing helper omitted by the package files list and relinks after a manifest edit', (t) => {
+    const text =
+      "require('../../vendor/leiden/utils.cjs'); require('../../vendor/leiden/extra.cjs');";
+    const { tree, src, lint } = project(t, {
+      'src/core/entry.cts': text,
+      'vendor/leiden/utils.cjs': '',
+      'vendor/leiden/extra.cjs': '',
+    });
+    expect(scanSourceImports(src).unresolved).toEqual([
+      'core/entry.cts: ../../vendor/leiden/extra.cjs',
+    ]);
+    expect(lint(text)).toMatchObject({ layer: [{ messageId: 'unresolved' }] });
+    writeFileSync(
+      path.join(tree, 'package.json'),
+      JSON.stringify({ files: ['vendor/leiden/*.cjs'] }),
+    );
+    expect(lint(text)).toMatchObject({ layer: [], cycles: [] });
   });
 });
 

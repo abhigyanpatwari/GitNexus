@@ -120,11 +120,15 @@ export function diskGraph(root: string, mode: LintMode = 'editor'): DiskGraph {
   const sameFiles =
     previous?.sourceFiles.size === names.length && names.every((f) => previous.sourceFiles.has(f));
   const sourceFiles = new Set(names);
-  const byFile = new Map<string, CacheEntry>();
-  for (const file of sourceFiles) {
-    byFile.set(file, cacheEntry(root, file, sourceFiles, sameFiles, previous?.byFile.get(file)));
-  }
-  const unchanged = sameFiles && names.every((f) => byFile.get(f) === previous.byFile.get(f));
+  const byFile = new Map(
+    scanner.walkImports(sourceFiles, (file) =>
+      cacheEntry(root, file, sourceFiles, sameFiles, previous?.byFile.get(file)),
+    ),
+  );
+  const unchanged =
+    sameFiles &&
+    byFile.size === previous.byFile.size &&
+    [...byFile].every(([file, entry]) => entry === previous.byFile.get(file));
   const graph: DiskGraph = {
     root,
     byFile,
@@ -173,18 +177,53 @@ interface ImportGraph {
   fixableImporters: string[];
 }
 
-/** A missing target or an unparseable file can hide both layer violations and cycles. */
-function uncheckedImports(graph: DiskGraph, file: string, own: FileImports): Finding[] {
-  const reports: Finding[] = [];
+/** Helpers outside src/ have no lint pass of their own. Attribute problems in
+ * the helper chain to the TypeScript site that imports it. */
+function helperSites(graph: DiskGraph, own: FileImports) {
+  const sites = new Map<string, FileImports['sites']>();
   for (const site of own.sites) {
-    const { specifier, target } = site;
-    if (!target) {
-      reports.push({ site, messageId: 'unresolved', data: { specifier } });
-    } else if (target !== file && graph.byFile.get(target)?.unparsed) {
-      reports.push({ site, messageId: 'unparsed', data: { file: target } });
+    if (!site.target?.endsWith('.cjs')) continue;
+    for (const [file] of scanner.walkImports([site.target], (name) => graph.byFile.get(name))) {
+      const importers = sites.get(file) ?? [];
+      importers.push(site);
+      sites.set(file, importers);
     }
   }
-  return reports;
+  return sites;
+}
+
+/** A missing target or an unparseable file can hide both layer violations and cycles. */
+function uncheckedImports(
+  graph: DiskGraph,
+  file: string,
+  own: FileImports,
+  helpers: ReadonlyMap<string, ImportSite[]>,
+) {
+  const layer: Finding[] = [];
+  const cycles: Finding[] = [];
+  function check(site: ImportSite, load: FileImports['sites'][number], helper?: string) {
+    const { target } = load;
+    let detail: string;
+    if (!target) {
+      const specifier = helper ? `${helper}: ${load.specifier}` : load.specifier;
+      layer.push({ site, messageId: 'unresolved', data: { specifier } });
+      detail = `Cannot resolve ${specifier} to check for cycles.`;
+    } else if (target !== file && graph.byFile.get(target)?.unparsed) {
+      layer.push({ site, messageId: 'unparsed', data: { file: target } });
+      detail = `Cannot parse ${target} to check for cycles.`;
+    } else return;
+    // The cycle rule can run alone. Only static loads affect initialization.
+    if (site.kind === 'static' && load.kind === 'static') {
+      cycles.push({ site, messageId: 'incomplete', data: { detail } });
+    }
+  }
+  for (const site of own.sites) check(site, site);
+  for (const [helper, sites] of helpers) {
+    for (const load of graph.byFile.get(helper)?.sites ?? []) {
+      for (const site of sites) check(site, load, helper);
+    }
+  }
+  return { layer, cycles };
 }
 
 /** Do not rely on an edit in another file if that file can suppress the rule. */
@@ -202,20 +241,16 @@ function findings(
   own: FileImports,
   analysis: Analysis,
 ): ImportGraph {
-  const layer = uncheckedImports(graph, file, own);
-  // Only static loads can hide an initialization cycle. The layer rule can
-  // be disabled independently, so report these at the same import site.
-  const cycles: Finding[] = layer
-    .filter(({ site }) => site.kind === 'static')
-    .map(({ site, messageId, data }) => {
-      const detail =
-        messageId === 'unparsed'
-          ? `Cannot parse ${data.file} to check for cycles.`
-          : `Cannot resolve ${site.specifier} to check for cycles.`;
-      return { site, messageId: 'incomplete', data: { detail } };
-    });
+  const helpers = helperSites(graph, own);
+  const { layer, cycles } = uncheckedImports(graph, file, own, helpers);
   const matching = (target: string, kind?: ImportKind) =>
     own.sites.filter((site) => site.target === target && (!kind || site.kind === kind));
+  function cycleSites(files: string[]) {
+    const index = files.indexOf(file);
+    if (index !== -1) return matching(files[index + 1], 'static');
+    // Only a cycle entirely outside src/ lacks a linted participant.
+    if (files.every((name) => helpers.has(name))) return helpers.get(files[0]);
+  }
   function reportLayer(target: string, edge: SourceImport, kind?: ImportKind) {
     for (const site of matching(target, kind)) {
       layer.push({ site, messageId: 'layer', data: { edge: scanner.describeEdge(edge) } });
@@ -228,11 +263,11 @@ function findings(
     reportLayer(start, edge);
   }
   for (const [files, cut] of analysis.cycles) {
-    const index = files.indexOf(file);
-    if (index === -1) continue;
+    const sites = cycleSites(files);
+    if (!sites?.length) continue;
     const data = { cycle: scanner.describeCycle(files), cut: `${cut.source} -> ${cut.target}` };
     const fixedBy = fixingImporter(graph, file, cut);
-    for (const site of matching(files[index + 1], 'static')) {
+    for (const site of sites) {
       const edits = cut.source === file && cut.target === site.target ? cut.edits : undefined;
       cycles.push({ site, messageId: 'cycle', data, edits, fixedBy });
     }
@@ -248,16 +283,23 @@ function findings(
 /** Preview edits together. A new file can redirect any saved import, including a package main. */
 export function overlay(root: string, graph: DiskGraph, changes: ReadonlyMap<string, string>) {
   const files = new Set([...graph.sourceFiles, ...changes.keys()]);
-  const live = new Map<string, FileImports>(graph.byFile);
-  if (files.size !== graph.sourceFiles.size) {
-    for (const [name, entry] of graph.byFile) {
-      if (scanner.isShadowedDeclaration(name, files)) live.delete(name);
-      else if (!entry.unparsed) live.set(name, scanner.linkImports(root, name, entry, files));
-    }
+  const sameFiles = files.size === graph.sourceFiles.size;
+  if (!sameFiles) {
+    for (const name of files) if (scanner.isShadowedDeclaration(name, files)) files.delete(name);
   }
-  for (const [file, text] of changes) {
-    live.set(file, scanner.linkImports(root, file, scanner.parseImportSites(file, text), files));
-  }
+  const live = new Map(
+    scanner.walkImports<CacheEntry>(files, (file) => {
+      const text = changes.get(file);
+      if (text !== undefined) {
+        const parsed = scanner.parseImportSites(file, text);
+        return { text, unparsed: false, ...scanner.linkImports(root, file, parsed, files) };
+      }
+      const saved = graph.byFile.get(file);
+      if (!saved) return cacheEntry(root, file, files, false);
+      if (sameFiles || saved.unparsed) return saved;
+      return { ...saved, ...scanner.linkImports(root, file, saved, files) };
+    }),
+  );
   return { live, analysis: analyse(root, files, live) };
 }
 
@@ -271,7 +313,7 @@ function liveImports(root: string, file: string, text: string, graph: DiskGraph)
   const { live, analysis } = overlay(root, graph, new Map([[file, text]]));
   const own = live.get(file);
   if (!own) throw new Error(`Missing imports for ${file}`);
-  return findings(graph, file, own, analysis);
+  return findings({ ...graph, byFile: live }, file, own, analysis);
 }
 
 const parseFailure = (file: string) =>

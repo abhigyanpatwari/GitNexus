@@ -7,7 +7,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { builtinModules } from 'node:module';
+import { builtinModules, createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -23,7 +23,12 @@ import { GRAMMAR_SOURCES } from '../../src/core/tree-sitter/grammar-sources.js';
 import { VENDORED_GRAMMAR_PACKAGES } from '../../src/core/tree-sitter/vendored-grammars.js';
 
 const sourceRoot = fileURLToPath(new URL('../../src/', import.meta.url));
-const vendoredImports = new Set(Array.from(VENDORED_GRAMMAR_PACKAGES, (name) => `#vendor/${name}`));
+const vendoredImports = new Map(
+  Array.from(VENDORED_GRAMMAR_PACKAGES, (name) => [
+    `#vendor/${name}`,
+    path.resolve(sourceRoot, '../vendor', name, 'bindings/node/index.js'),
+  ]),
+);
 const packageInputs = new Set<string>([
   ...PARSE_CACHE_PACKAGE_INPUTS,
   ...Object.values(GRAMMAR_SOURCES).map((source) => source.packageName),
@@ -92,7 +97,8 @@ const sourcePath = (file: string) =>
     .replace(/\.d\.(ts|mts|cts)$/, '.$1')
     .replace(/\.(js|jsx|mjs|cjs)$/, (extension) => extension.replace('js', 'ts'));
 
-function audit(relative: string, source: string): string[] {
+function audit(relative: string, source: string, root = sourceRoot): string[] {
+  const resolve = createRequire(path.join(root, relative)).resolve;
   relative = sourcePath(relative);
   const ast = parse(source, { sourceType: 'module', plugins: ['typescript'] });
   const text = (node: Node) => source.slice(node.start ?? 0, node.end ?? 0);
@@ -110,7 +116,13 @@ function audit(relative: string, source: string): string[] {
   });
   // Logging only: the logger never contributes parser facts.
   const check = (specifier: string) => {
-    if (builtins.has(specifier) || vendoredImports.has(specifier)) return;
+    if (builtins.has(specifier)) return;
+    const expected = vendoredImports.get(specifier);
+    if (expected) {
+      if (resolve(specifier) !== expected)
+        violations.push(`${relative} -> unexpected binding:${specifier}`);
+      return;
+    }
     if (specifier.startsWith('.')) {
       const resolved = path.posix.join(path.posix.dirname(relative), specifier);
       const target = resolved.startsWith('../') ? resolved : sourcePath(resolved);
@@ -210,7 +222,11 @@ describe('parse artifact input ownership', () => {
       const violations = [...files]
         .filter(existsSync)
         .flatMap((file) =>
-          audit(path.relative(root, file).split(path.sep).join('/'), readFileSync(file, 'utf8')),
+          audit(
+            path.relative(root, file).split(path.sep).join('/'),
+            readFileSync(file, 'utf8'),
+            root,
+          ),
         );
       expect([...new Set(violations)].sort()).toEqual([]);
     },
