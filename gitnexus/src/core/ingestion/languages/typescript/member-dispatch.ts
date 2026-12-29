@@ -165,7 +165,7 @@ function sourceDependencies(
   accept: (target: string) => boolean,
 ) {
   const scripts = workspace.program && scriptDependencies(workspace.program, file);
-  if (scripts !== undefined) return scripts !== null && scripts.every(accept);
+  if (scripts !== undefined) return scripts?.every(accept) ?? false;
   const imports = sourceImports(file, indexes, workspace);
   if (!imports) return false;
   for (const reference of workspace.files.get(file)?.referencePaths ?? []) {
@@ -206,7 +206,10 @@ function* programRoots(program: TsconfigScope) {
     const rank = projectRootRank(file, program, files);
     if (rank !== undefined && rank >= 0) roots[rank].push(file);
   }
-  for (const group of roots) yield* group.sort(rootOrder);
+  for (const group of roots) {
+    group.sort(rootOrder);
+    yield* group;
+  }
 }
 
 // The compiler visits references and imports before a root, cutting cycles at

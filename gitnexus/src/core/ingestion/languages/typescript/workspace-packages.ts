@@ -2207,7 +2207,7 @@ async function linkFiles(
   scope: string,
   packages: Map<string, NodeWorkspacePackage>,
   files: Map<string, Map<string, InstalledFile>>,
-  item: import('fs').Dirent,
+  item: import('node:fs').Dirent,
 ) {
   const name = scope + item.name;
   const extension = /\.(?:[jt]sx?|json|node)$/.exec(name);
@@ -2217,16 +2217,18 @@ async function linkFiles(
   for (let i = extension.index; i > scope.length; i--) {
     const pkg = name.slice(0, i);
     if (!packages.has(pkg)) continue;
-    if (target === undefined)
+    // null records a non-source entry and must survive another matching package prefix.
+    if (target === undefined) {
       target = item.isSymbolicLink() ? await linkedSource(root, dir, item.name) : null;
-    if (target === undefined) return;
+      if (target === undefined) return;
+    }
     const peers = files.get(pkg) ?? new Map<string, InstalledFile>();
     peers.set(name.slice(i), target);
     files.set(pkg, peers);
   }
 }
 
-async function linkTarget(link: string) {
+function linkTarget(link: string) {
   return fs.readlink(link).catch(() => undefined);
 }
 

@@ -101,8 +101,12 @@ const readCallbackParameter: ReadTag = (text, start) => {
 // through the last child's name so each nested tag remains in source order.
 function attachProperty(entry: Tag, parents: Tag[], split: number) {
   const { path, name, type } = entry;
-  while (parents.length && !path.startsWith(parents[parents.length - 1].path + '.')) parents.pop();
-  if (split >= 0 && parents.at(-1)?.path !== path.slice(0, split)) return false;
+  let nearest = parents.at(-1);
+  while (nearest && !path.startsWith(nearest.path + '.')) {
+    parents.pop();
+    nearest = parents.at(-1);
+  }
+  if (split >= 0 && nearest?.path !== path.slice(0, split)) return false;
   for (const parent of parents) {
     const { endLine: startLine, endCol: startCol } = parent.name.range;
     const { endLine, endCol } = name.range;
@@ -162,7 +166,8 @@ function inlineFields(
     const typeStart = record?.start ?? member.typeStart;
     const type = record?.text ?? member.type;
     if (member.optional || typeStart === undefined || (!record && !TYPE_NAME.test(type))) return;
-    const name = path[path.length - 1];
+    const name = path.at(-1);
+    if (name === undefined) return;
     const nameStart = value.lastIndexOf(name, typeStart - 1);
     const at = location(start + nameStart, name);
     const field = location(start + typeStart, type);
@@ -218,7 +223,8 @@ export function localCallback(
   const declaration = aliasDeclaration(doc, alias, owner, header);
   const at = location(nameStart, alias);
   const callback = docTags(text.slice(0, result?.index), tail, location, readCallbackParameter);
-  if (!callback || new Set(callback.map((p) => p.name.text)).size !== callback.length) return;
+  if (!callback) return;
+  if (new Set(callback.map((p) => p.name.text)).size !== callback.length) return;
   // Without parameters or an explicit result, TS places an empty signature
   // at the end of the tag. The next tag cannot supply a result type.
   const first = callback[0]?.anchor.range ?? (result && location(result.index, '@return'));

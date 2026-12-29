@@ -170,7 +170,7 @@ import {
 import { isDefinitePropertyBody, propertyValueNode } from './property-assignment-loop.js';
 import { hasMethodModifier, isClassField, isStaticField } from './callable-fields.js';
 
-const STATIC_METHOD_FORMS = ['method_definition', 'method_signature'];
+const STATIC_METHOD_FORMS = new Set(['method_definition', 'method_signature']);
 const FUNCTION_TYPES = new Set([
   'function_declaration',
   'generator_function_declaration',
@@ -4180,9 +4180,9 @@ function sameAssignedClass(writes: readonly SyntaxNode[], block: SyntaxNode) {
     )
       return false;
     const right = node.childForFieldName('right');
-    const ctor = right?.type === 'new_expression' && right.childForFieldName('constructor');
-    if (!ctor || ctor.type !== 'identifier' || (name !== undefined && name !== ctor.text))
-      return false;
+    const ctor =
+      right?.type === 'new_expression' ? right.childForFieldName('constructor') : undefined;
+    if (ctor?.type !== 'identifier' || (name !== undefined && name !== ctor.text)) return false;
     name = ctor.text;
   }
   return true;
@@ -4473,7 +4473,7 @@ export function synthesizeTsLocalImports(
     owners.set(owner, value);
     setters.set(name, owners);
   }
-  const mayAssign = text.includes('assign') || text.includes('\\u');
+  const mayAssign = text.includes('assign') || text.includes(String.raw`\u`);
   function installSource(target: SyntaxNode) {
     if (!mayAssign) return;
     const outer = outerParenthesizedExpression(target);
@@ -7741,7 +7741,7 @@ export function synthesizeTsLocalImports(
     const staticInitializer = scope.node && staticInitializers?.has(scope.node.id);
     const staticMethod =
       hasStatics &&
-      STATIC_METHOD_FORMS.includes(scope.node?.type) &&
+      STATIC_METHOD_FORMS.has(scope.node?.type) &&
       hasMethodModifier(scope.node, 'static');
     if (staticMethod) recordStaticMember(scope.node, scope);
     out[scope.matchIndex] = {

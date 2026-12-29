@@ -1099,8 +1099,8 @@ function applicationReceiver(site: ReferenceSite, indexes: ScopeResolutionIndexe
     position: site.atRange,
     purpose: 'value',
   });
-  const def = candidates.length === 1 && candidates[0].def;
-  if (def && def.type === 'Function' && def.declarationRange)
+  const def = candidates.length === 1 ? candidates[0].def : undefined;
+  if (def?.type === 'Function' && def.declarationRange)
     return makeScopeId({ filePath: def.filePath, kind: 'Function', range: def.declarationRange });
 }
 

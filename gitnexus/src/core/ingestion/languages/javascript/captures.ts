@@ -1933,7 +1933,7 @@ function parameterImportCaptures(
     // The module expression cannot collide with an ordinary lexical name.
     // Preserve the full spelling if the projection is unsupported.
     let root = type;
-    if (imported && imported.value === (type.includes('\n') ? joinJsDocLines(type, true) : type)) {
+    if (imported?.value === (type.includes('\n') ? joinJsDocLines(type, true) : type)) {
       root = imported.call;
       const { row, column } = anchor.startPosition;
       context.projections ??= {};

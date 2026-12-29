@@ -577,8 +577,8 @@ function visitLiteralFields(
       remember(name, field);
       continue;
     }
-    const literal = field.type === 'spread_element' && field.firstNamedChild;
-    const copied = literal && literal.type === 'object' && literalBindings(literal);
+    const literal = field.type === 'spread_element' ? field.firstNamedChild : undefined;
+    const copied = literal?.type === 'object' && literalBindings(literal);
     if (!copied) opaque = true;
     else for (const [property, member] of copied) remember(property, member);
   }
@@ -1168,15 +1168,21 @@ function unannotatedLiteral(
  * the root. A later write or escape can invalidate an earlier closure. */
 function captureNestedLiterals<Scope>(
   uses: readonly LiteralUse<Scope>[],
-  bodyOf: (scope: Scope) => Scope,
+  { bodyOf, indexedCalls }: LiteralReceivers<Scope>,
   lookup: (scope: Scope, name: string) => Scope | undefined,
-  objects: Map<string, Map<Scope, SyntaxNode>>,
-  fields: Map<number, ReturnType<typeof literalBindings>>,
+  {
+    objects,
+    fields,
+    changed,
+    copied,
+  }: {
+    objects: Map<string, Map<Scope, SyntaxNode>>;
+    fields: Map<number, ReturnType<typeof literalBindings>>;
+    changed: Map<Scope, Map<string, Change>>;
+    copied?: Map<number, LiteralCopy<Scope>>;
+  },
   facts: ReceiverFacts,
-  changed: Map<Scope, Map<string, Change>>,
   hasDeclaredType?: (declaration: SyntaxNode) => boolean,
-  indexedCalls?: IndexedCalls,
-  copied?: Map<number, LiteralCopy<Scope>>,
 ) {
   const unsafe = new Set<number>();
   type NamedWriter = NonNullable<ReturnType<typeof writtenMethod>>;
@@ -1890,15 +1896,11 @@ export function localCallableAliases<Scope>(
     receiverFacts && literals?.uses && objects.size
       ? captureNestedLiterals(
           literals.uses,
-          literals.bodyOf,
+          literals,
           lookup,
-          objects,
-          fields,
+          { objects, fields, changed, copied },
           receiverFacts,
-          changed,
           hasDeclaredType,
-          literals.indexedCalls,
-          copied,
         )
       : undefined;
   if (!aliases.length && !registrations.size) return;

@@ -147,7 +147,8 @@ function selectedJsUnionMember(
 
 export function selectJsUnionReceiverOwner(...args: Parameters<typeof selectedJsUnionMember>) {
   const selected = selectedJsUnionMember(...args);
-  return selected && selected.owner;
+  // null blocks fallback for an ambiguous union. undefined allows the ordinary lookup.
+  return selected === null ? null : selected?.owner;
 }
 
 export const resolveJsUnionResult: NonNullable<ScopeResolver['resolveDeclaredReceiverMember']> = (

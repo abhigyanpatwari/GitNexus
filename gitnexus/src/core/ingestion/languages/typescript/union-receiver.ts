@@ -1132,10 +1132,10 @@ function stricterNullableResult(target: string, context: PredicateContext) {
 }
 
 function stricterPrimitiveUnion(target: string, source: string, context: PredicateContext) {
-  const options = target.slice(1).split('|');
+  const options = new Set(target.slice(1).split('|'));
   let nullable = false;
   for (const arm of source.slice(1).split('|')) {
-    if (options.includes(arm)) continue;
+    if (options.has(arm)) continue;
     if (arm !== 'null' && arm !== 'undefined') return true;
     nullable = true;
   }

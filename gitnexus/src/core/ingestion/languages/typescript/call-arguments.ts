@@ -6238,7 +6238,7 @@ export const filterChangedLiteralCalls: ScopeResolver['callableValueFilter'] = (
   if (site.callForm !== 'member') return;
   if (prototypeReceiverChanged(site, indexes)) return () => false;
   const changes = projectionDeclarations(indexes)?.get(file)?.changedLiteralCalls;
-  if (changes && changes[sourceRangeKey(site.atRange)] !== undefined) return () => false;
+  if (changes?.[sourceRangeKey(site.atRange)] !== undefined) return () => false;
 };
 
 // The graph target of an assigned function can be its Variable definition.
