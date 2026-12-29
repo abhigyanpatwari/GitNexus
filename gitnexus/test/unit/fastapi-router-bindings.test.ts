@@ -605,6 +605,19 @@ describe('nested FastAPI router prefix resolution — edge cases', () => {
     expect(resolved.prefixesByFile).toEqual(new Map([['main.py', new Set(['/v1'])]]));
   });
 
+  it.each(['router', '_, router'])('does not claim the routers of a loop over `%s`', (target) => {
+    const resolved = resolveSources({
+      'main.py': [
+        'from api.users import router as users_router',
+        'router = APIRouter()',
+        `for ${target} in ROUTERS:`,
+        "    app.include_router(router, prefix='/v1')",
+      ].join('\n'),
+      'api/users.py': 'router = APIRouter()',
+    });
+    expect(resolved.prefixesByFile.size).toBe(0);
+  });
+
   it('gives a nonlocal router to the function that has the name', () => {
     const resolved = resolveSources({
       'main.py': [

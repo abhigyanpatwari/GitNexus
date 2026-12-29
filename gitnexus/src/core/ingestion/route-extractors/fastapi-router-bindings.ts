@@ -214,7 +214,7 @@ function visibleScopes(node: Parser.SyntaxNode): (number | undefined)[] {
   return [...scopes, undefined];
 }
 
-/** Every import, assignment and parameter in the file, by name and in source order. */
+/** Every import, assignment, parameter and `for` name in the file, by name and in source order. */
 function collectBindings(root: Parser.SyntaxNode): Map<string, Binding[]> {
   const bindings = new Map<string, Binding[]>();
   // Scope that a name belongs to after `global` or `nonlocal`, by scope and name.
@@ -233,6 +233,7 @@ function collectBindings(root: Parser.SyntaxNode): Map<string, Binding[]> {
     'import_from_statement',
     'assignment',
     'parameters',
+    'for_statement',
     'global_statement',
     'nonlocal_statement',
   ])) {
@@ -250,6 +251,8 @@ function collectBindings(root: Parser.SyntaxNode): Map<string, Binding[]> {
       const router = constructorCall(node, 'APIRouter');
       const isApp = constructorCall(node, 'FastAPI') !== undefined;
       bind(node.childForFieldName('left')?.text, node, { router, isApp });
+    } else if (node.type === 'for_statement') {
+      for (const name of node.childForFieldName('left')?.text.match(/\w+/g) ?? []) bind(name, node);
     } else if (node.type === 'parameters') {
       for (const child of node.namedChildren) bind(/^\w+/.exec(child.text)?.[0], node);
     } else {
