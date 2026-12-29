@@ -551,6 +551,89 @@ describe('nested FastAPI router prefix resolution — edge cases', () => {
     },
   );
 
+  it('finds the router of the function around the one that mounts it', () => {
+    const resolved = resolveSources({
+      'main.py': [
+        'from api.users import router',
+        'def create(app):',
+        '    router = APIRouter()',
+        '    def mount():',
+        "        app.include_router(router, prefix='/v1')",
+        '    mount()',
+      ].join('\n'),
+      'api/users.py': 'router = APIRouter()',
+    });
+    expect(resolved.prefixesByFile).toEqual(new Map([['main.py', new Set(['/v1'])]]));
+  });
+
+  it('does not give a method the router of the class around it', () => {
+    const resolved = resolveSources({
+      'main.py': [
+        'from api.users import router',
+        'class Api:',
+        '    router = APIRouter()',
+        '    def mount(self, app):',
+        "        app.include_router(router, prefix='/v1')",
+      ].join('\n'),
+      'api/users.py': 'router = APIRouter()',
+    });
+    expect(resolved.prefixesByFile).toEqual(new Map([['api/users.py', new Set(['/v1'])]]));
+  });
+
+  it('does not take a parameter named like the app for the app', () => {
+    const resolved = resolveSources({
+      'main.py': [
+        'app = FastAPI()',
+        'router = APIRouter()',
+        "app.include_router(router, prefix='/v1')",
+        'def mount(app):',
+        '    app.include_router(router)',
+      ].join('\n'),
+    });
+    expect(resolved.prefixesByFile).toEqual(new Map([['main.py', new Set(['/v1'])]]));
+  });
+
+  it('knows an app kept on an object in every method', () => {
+    const { includes } = runFull(
+      'main.py',
+      [
+        'class Server:',
+        '    def __init__(self):',
+        '        self.app = FastAPI()',
+        '    def mount(self):',
+        "        self.app.include_router(router, prefix='/v1')",
+      ].join('\n'),
+    );
+    expect(includes).toMatchObject([{ host: 'self.app', hostIsApp: true }]);
+  });
+
+  it.each([
+    ['only the one in the function', '', ['/api']],
+    ['both', "\n@router.get('/b')\ndef b(): ...\n", []],
+  ])('uses the prefix of the router that has the routes: %s', (_name, moduleRoute, expected) => {
+    const { constructorPrefixes } = runFull(
+      'main.py',
+      [
+        `router = APIRouter()${moduleRoute}`,
+        'def create(app):',
+        "    router = APIRouter(prefix='/api')",
+        "    @router.get('/a')",
+        '    def a(): ...',
+        "    app.include_router(router, prefix='/v1')",
+      ].join('\n'),
+    );
+    expect(constructorPrefixes.map((entry) => entry.prefix)).toEqual(expected);
+  });
+
+  it.each([
+    ['f"/api"', ['/api']],
+    ["rf'/api'", ['/api']],
+    ['f"/{name}"', []],
+  ])('reads the constructor prefix %s only when it is fixed', (prefix, expected) => {
+    const { constructorPrefixes } = runFull('main.py', `router = APIRouter(prefix=${prefix})`);
+    expect(constructorPrefixes.map((entry) => entry.prefix)).toEqual(expected);
+  });
+
   it('finds a router created below the function that mounts it', () => {
     const resolved = resolveSources({
       'main.py':

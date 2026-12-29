@@ -12,6 +12,7 @@ import { createTreeReleaser } from '../../../tree-sitter/native-tree-release.js'
 import {
   extractFastAPIRouterBindings,
   routerConstructorPrefix,
+  routerPrefixLiteral,
   type ExtractedRouterConstructorPrefix,
   type ExtractedRouterImport,
   type ExtractedRouterInclude,
@@ -28,7 +29,6 @@ import {
   type ModuleConstants,
   type Operand,
 } from '../../../ingestion/route-extractors/python-const-resolver.js';
-import { pythonStringLiteral } from '../../../ingestion/languages/python/string-literal.js';
 import type { HttpDetection, HttpLanguagePlugin, RepoContext } from './types.js';
 
 /**
@@ -1072,8 +1072,8 @@ function pendingMount(
   moduleShort: string,
   moduleLong?: string,
 ): PendingMount[] {
-  // Decoded like the include records, so that both give the same key.
-  const prefix = pythonStringLiteral(prefixNode);
+  // Read like the include records, so that both give the same key.
+  const prefix = routerPrefixLiteral(prefixNode);
   if (prefix === undefined) return [];
   return [{ includeKey: includeKey(rel, expression, prefix), prefix, moduleShort, moduleLong }];
 }

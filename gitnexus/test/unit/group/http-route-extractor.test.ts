@@ -4959,6 +4959,24 @@ async def assistant(req):
       expect(providers.find((c) => c.contractId === 'http::POST::/assistant')).toBeUndefined();
     });
 
+    it('reads f-string prefixes without placeholders', async () => {
+      const dir = path.join(tmpDir, 'fastapi-router-fstring-prefix');
+      fs.mkdirSync(path.join(dir, 'api'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'api', 'users.py'),
+        'from fastapi import APIRouter\nrouter = APIRouter(prefix=f"/users")\n\n@router.get("/me")\ndef me():\n    return 1\n',
+      );
+      fs.writeFileSync(
+        path.join(dir, 'main.py'),
+        'from fastapi import FastAPI\nfrom api import users\napp = FastAPI()\napp.include_router(users.router, prefix=f"/v1")\n',
+      );
+
+      const contracts = await extractor.extract(null, dir, makeRepo(dir));
+      const providers = contracts.filter((c) => c.role === 'provider').map((c) => c.contractId);
+
+      expect(providers).toEqual(['http::GET::/v1/users/me']);
+    });
+
     it('reads an escaped prefix once', async () => {
       const dir = path.join(tmpDir, 'fastapi-router-escaped-prefix');
       fs.mkdirSync(path.join(dir, 'api'), { recursive: true });
