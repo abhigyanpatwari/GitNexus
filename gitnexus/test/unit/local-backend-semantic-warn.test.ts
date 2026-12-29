@@ -46,10 +46,13 @@ interface SemanticSearchable {
     repo: { lbugPath: string },
     query: string,
     limit: number,
-    degraded?: { reason?: string },
+    degraded?: { reason?: string; semanticFailed?: boolean },
   ): Promise<unknown[]>;
 }
-const callSemanticSearch = (b: LocalBackend, degraded?: { reason?: string }): Promise<unknown[]> =>
+const callSemanticSearch = (
+  b: LocalBackend,
+  degraded?: { reason?: string; semanticFailed?: boolean },
+): Promise<unknown[]> =>
   (b as unknown as SemanticSearchable).semanticSearch({ lbugPath: '/tmp/x' }, 'q', 5, degraded);
 
 const stackWarns = (cap: LoggerCapture): number =>
@@ -124,24 +127,59 @@ describe('LocalBackend.semanticSearch — missing-stack warning (#2372)', () => 
     );
     const backend = new LocalBackend();
     const cap = _captureLogger();
-    const first = { reason: undefined as string | undefined };
-    const second = { reason: undefined as string | undefined };
+    const first = { reason: undefined as string | undefined, semanticFailed: undefined as boolean | undefined };
+    const second = { reason: undefined as string | undefined, semanticFailed: undefined as boolean | undefined };
     try {
       expect(await callSemanticSearch(backend, first)).toEqual([]);
       expect(await callSemanticSearch(backend, second)).toEqual([]);
       expect(stackWarns(cap)).toBe(0);
-      expect(
-        cap
-          .records()
-          .filter(
-            (r) =>
-              typeof r.msg === 'string' &&
-              r.msg.includes('query:vector') &&
-              r.msg.includes('semantic search failed'),
-          ).length,
-      ).toBe(1);
-      expect(first.reason).toContain('Semantic search failed; results are keyword-only');
-      expect(second.reason).toContain('Semantic search failed; results are keyword-only');
+      const vectorLogs = cap
+        .records()
+        .filter(
+          (r) =>
+            typeof r.msg === 'string' &&
+            r.msg.includes('query:vector') &&
+            r.msg.includes('semantic search failed'),
+        );
+      expect(vectorLogs).toHaveLength(1);
+      expect(vectorLogs[0].category).toBe('buffer-pool-exhausted');
+      expect(first.reason).toBe('Semantic search failed.');
+      expect(first.semanticFailed).toBe(true);
+      expect(second.reason).toBe('Semantic search failed.');
+      expect(second.semanticFailed).toBe(true);
+    } finally {
+      cap.restore();
+    }
+  });
+
+  it('logs only a safe error category so private HF_ENDPOINT URLs and query strings stay out of logs', async () => {
+    publishedGeneration();
+    const privateUrl = 'https://mirror.internal.example/hf?token=secret-token-123';
+    embedQueryMock.mockRejectedValue(
+      new Error(
+        `Embedding model download timed out after 120000ms.\nThe configured endpoint (${privateUrl}) may be unreachable.`,
+      ),
+    );
+    const backend = new LocalBackend();
+    const cap = _captureLogger();
+    const degraded = { reason: undefined as string | undefined, semanticFailed: undefined as boolean | undefined };
+    try {
+      expect(await callSemanticSearch(backend, degraded)).toEqual([]);
+      const vectorLogs = cap
+        .records()
+        .filter(
+          (r) =>
+            typeof r.msg === 'string' &&
+            r.msg.includes('query:vector') &&
+            r.msg.includes('semantic search failed'),
+        );
+      expect(vectorLogs).toHaveLength(1);
+      expect(vectorLogs[0].category).toBe('timeout');
+      const serialized = JSON.stringify(vectorLogs[0]);
+      expect(serialized).not.toContain('mirror.internal.example');
+      expect(serialized).not.toContain('secret-token-123');
+      expect(serialized).not.toContain('https://');
+      expect(degraded.semanticFailed).toBe(true);
     } finally {
       cap.restore();
     }
@@ -266,6 +304,119 @@ describe('LocalBackend.semanticSearch — missing-stack warning (#2372)', () => 
           .filter((r) => typeof r.msg === 'string' && r.msg.includes('no embedding vectors'))
           .length,
       ).toBe(1);
+    } finally {
+      cap.restore();
+    }
+  });
+
+  it('warns on a ready generation missing the required EmbeddingArtifact table instead of treating it as keyword-only', async () => {
+    publishedGeneration();
+    const backend = new LocalBackend();
+    const repo = {
+      id: 'repo-ready-broken',
+      name: 'demo',
+      repoPath: '/tmp/demo',
+      storagePath: '/tmp/demo/.gitnexus',
+      lbugPath: '/tmp/demo/.gitnexus/lbug',
+      indexedAt: '2026-12-25T00:00:00.000Z',
+      lastCommit: 'abc123',
+      stats: { nodes: 1, edges: 0 },
+    };
+    const internal = backend as unknown as {
+      readToolMetadata: (r: unknown) => Promise<unknown>;
+      bm25Search: (
+        r: unknown,
+        q: string,
+        limit: number,
+        disabledReason?: unknown,
+      ) => Promise<{ results: unknown[]; ftsUsed: boolean }>;
+      query: (
+        r: unknown,
+        params: { query: string; limit?: number },
+      ) => Promise<{ definitions: Array<{ name: string }>; warning?: string }>;
+    };
+    vi.spyOn(internal, 'readToolMetadata').mockResolvedValue(null);
+    vi.spyOn(internal, 'bm25Search').mockResolvedValue({
+      ftsUsed: true,
+      results: [
+        {
+          nodeId: 'Function:src/auth.ts:validateToken',
+          name: 'validateToken',
+          type: 'Function',
+          filePath: 'src/auth.ts',
+          score: 1.5,
+        },
+      ],
+    });
+    searchVectorGenerationMock.mockRejectedValue(
+      new Error('Binder exception: Table EmbeddingArtifact does not exist.'),
+    );
+
+    const cap = _captureLogger();
+    try {
+      const first = await internal.query(repo, { query: 'validateToken' });
+      const second = await internal.query(repo, { query: 'validateToken' });
+
+      expect(first.definitions.map((d) => d.name)).toContain('validateToken');
+      expect(second.definitions.map((d) => d.name)).toContain('validateToken');
+      expect(first.warning).toContain('Semantic search failed; results are keyword-only');
+      expect(second.warning).toContain('Semantic search failed; results are keyword-only');
+      expect(
+        cap
+          .records()
+          .filter((r) => typeof r.msg === 'string' && r.msg.includes('no embedding vectors')),
+      ).toHaveLength(0);
+      const vectorFailureLogs = cap
+        .records()
+        .filter(
+          (r) =>
+            typeof r.msg === 'string' &&
+            r.msg.includes('query:vector') &&
+            r.msg.includes('semantic search failed'),
+        );
+      expect(vectorFailureLogs).toHaveLength(1);
+      expect(vectorFailureLogs[0].category).toBe('missing-table');
+    } finally {
+      cap.restore();
+    }
+  });
+
+  it('does not claim keyword search is available when vector search fails on a --skip-fts index', async () => {
+    publishedGeneration();
+    const backend = new LocalBackend();
+    const repo = {
+      id: 'repo-skip-fts',
+      name: 'demo',
+      repoPath: '/tmp/demo',
+      storagePath: '/tmp/demo/.gitnexus',
+      lbugPath: '/tmp/demo/.gitnexus/lbug',
+      indexedAt: '2026-12-25T00:00:00.000Z',
+      lastCommit: 'abc123',
+      stats: { nodes: 1, edges: 0 },
+    };
+    const internal = backend as unknown as {
+      readToolMetadata: (r: unknown) => Promise<unknown>;
+      query: (
+        r: unknown,
+        params: { query: string; limit?: number },
+      ) => Promise<{ definitions: Array<{ name: string }>; warning?: string }>;
+    };
+    vi.spyOn(internal, 'readToolMetadata').mockResolvedValue({
+      capabilities: {
+        fts: { provider: 'ladybugdb', status: 'unavailable', skipReason: 'disabled-by-flag' },
+      },
+    });
+    searchVectorGenerationMock.mockRejectedValue(
+      new Error('Buffer manager exception: Unable to allocate memory!'),
+    );
+
+    const cap = _captureLogger();
+    try {
+      const result = await internal.query(repo, { query: 'validateToken' });
+      expect(result.warning).toContain('FTS disabled for this index');
+      expect(result.warning).toContain('Semantic search failed; graph search remains available.');
+      expect(result.warning).not.toContain('keyword-only');
+      expect(result.warning).not.toContain('Graph and keyword search remain available');
     } finally {
       cap.restore();
     }

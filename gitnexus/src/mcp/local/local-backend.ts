@@ -838,6 +838,36 @@ function logQueryError(context: string, err: unknown): void {
  * degraded result — it must not raise the `partial` flag (which callers would
  * then learn to ignore). Real failures (timeouts, locks, native faults) do.
  */
+function classifySemanticSearchError(err: unknown): string {
+  const name = err instanceof Error ? err.name : '';
+  const msg = err instanceof Error ? err.message : '';
+  if (/buffer pool|unable to allocate memory/i.test(msg)) return 'buffer-pool-exhausted';
+  if (/different resource reservation/i.test(msg)) return 'resource-reservation-mismatch';
+  if (
+    name === 'TimeoutError' ||
+    name === 'AbortError' ||
+    /timed?\s*out|\btimeout\b|\bETIMEDOUT\b/i.test(msg)
+  ) {
+    return 'timeout';
+  }
+  if (name === 'HttpEmbeddingError') return 'http-embedding-error';
+  if (
+    /ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|fetch failed|unreachable|socket hang up|\bnetwork\b/i.test(
+      msg,
+    )
+  ) {
+    return 'network-error';
+  }
+  if (/unverified|coverage does not match|vector dimensions/i.test(msg)) {
+    return 'publication-unverified';
+  }
+  if (isBenignMissingTableError(err)) return 'missing-table';
+  if (/ladybug|lbug|\bwal\b|corrupt|binder exception|catalog exception|runtime exception/i.test(msg)) {
+    return 'database-error';
+  }
+  return 'unexpected-error';
+}
+
 function isBenignMissingTableError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err ?? '');
   // The `not (defined|found)` arm is scoped to a schema object (table/label/
@@ -4264,7 +4294,7 @@ export class LocalBackend {
     // over a single `current` phase slot.
     const searchLimit = processLimit * maxSymbolsPerProcess; // fetch enough raw results
     const ftsDisabledReason = getFtsDisabledReason(meta?.capabilities?.fts);
-    const vectorDegraded: { reason?: string; embeddingDims?: number } = {};
+    const vectorDegraded: { reason?: string; embeddingDims?: number; semanticFailed?: boolean } = {};
     const [bm25Outcome, semanticOutcome] = await Promise.allSettled([
       timer.time('bm25', this.bm25Search(repo, searchQuery, searchLimit, ftsDisabledReason)),
       timer.time('vector', this.semanticSearch(repo, searchQuery, searchLimit, vectorDegraded)),
@@ -4972,7 +5002,13 @@ export class LocalBackend {
           'Keyword results are unaffected.',
       );
     }
-    if (vectorDegraded.reason) {
+    if (vectorDegraded.semanticFailed) {
+      warnings.push(
+        ftsUsed
+          ? 'Semantic search failed; results are keyword-only. Graph and keyword search remain available.'
+          : 'Semantic search failed; graph search remains available.',
+      );
+    } else if (vectorDegraded.reason) {
       warnings.push(vectorDegraded.reason);
     }
     if (enrichmentDegraded) {
@@ -5200,7 +5236,7 @@ export class LocalBackend {
     repo: RepoHandle,
     query: string,
     limit: number,
-    degraded?: { reason?: string; embeddingDims?: number },
+    degraded?: { reason?: string; embeddingDims?: number; semanticFailed?: boolean },
   ): Promise<any[]> {
     try {
       if (repo.generationUnknown) {
@@ -5279,10 +5315,20 @@ export class LocalBackend {
         // Check if embedding table exists before loading the model (avoids heavy model init when embeddings are off)
         // determinism: probe — aggregate singleton. COUNT(*) with no grouping key returns exactly one row, and only
         // the count is read, to decide whether to load the embedding model at all.
-        const tableCheck = await executeQuery(
-          repo.lbugPath,
-          `MATCH (e:${EMBEDDING_TABLE_NAME}) RETURN COUNT(*) AS cnt LIMIT 1`,
-        );
+        let tableCheck: any[];
+        try {
+          tableCheck = await executeQuery(
+            repo.lbugPath,
+            `MATCH (e:${EMBEDDING_TABLE_NAME}) RETURN COUNT(*) AS cnt LIMIT 1`,
+          );
+        } catch (err) {
+          rethrowSymbolIdentityError(err);
+          if (isBenignMissingTableError(err)) {
+            this.logKeywordOnlyEmbeddings();
+            return [];
+          }
+          throw err;
+        }
         if (!tableCheck.length || (tableCheck[0].cnt ?? tableCheck[0][0]) === 0) {
           this.logKeywordOnlyEmbeddings();
           return [];
@@ -5476,21 +5522,19 @@ export class LocalBackend {
           this.warnedMissingEmbeddingStack = true;
           logger.warn(`GitNexus [query:vector]: ${message}`);
         }
-      } else if (isBenignMissingTableError(err)) {
-        this.logKeywordOnlyEmbeddings();
       } else {
         if (degraded) {
-          degraded.reason =
-            'Semantic search failed; results are keyword-only. Graph and keyword search remain available.';
+          degraded.reason = 'Semantic search failed.';
+          degraded.semanticFailed = true;
         }
         if (!this.warnedSemanticSearchError) {
           this.warnedSemanticSearchError = true;
-          // Log only the sanitized top-level message (not the Error object with
-          // `.cause`) so HttpEmbeddingError parse causes cannot leak response
-          // body prefixes into logs.
+          // Log only a safe error category (never the raw Error, message, or
+          // `.cause`) so private mirror URLs (e.g. HF_ENDPOINT with query
+          // strings) or HTTP response bodies cannot leak into logs.
           logger.warn(
-            { err: message || String(err) },
-            'GitNexus [query:vector]: semantic search failed; returning keyword-only results',
+            { category: classifySemanticSearchError(err) },
+            'GitNexus [query:vector]: semantic search failed',
           );
         }
       }

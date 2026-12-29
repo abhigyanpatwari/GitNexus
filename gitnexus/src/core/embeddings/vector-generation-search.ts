@@ -14,6 +14,7 @@ import {
   executeParameterized,
   ensureVectorExtension,
   getMaxResidentRepos,
+  addPoolCloseListener,
 } from '../lbug/pool-adapter.js';
 import { VECTOR_STORE_SCHEMA } from '../lbug/vector-store.js';
 import { getExactScanLimit } from '../platform/capabilities.js';
@@ -26,6 +27,53 @@ import { logger } from '../logger.js';
 const MIB = 1024 * 1024;
 export const MIN_VECTOR_READER_POOL_BYTES = 64 * MIB;
 export const MAX_VECTOR_READER_POOL_BYTES = 2048 * MIB;
+
+interface ActiveVectorReservation {
+  bufferPoolBytes: number;
+  paths: Set<string>;
+}
+
+const activeVectorReservations = new Map<string, ActiveVectorReservation>();
+const activeArtifactByPath = new Map<string, string>();
+let poolCloseListenerRegistered = false;
+
+function releaseActiveVectorReservation(dbPath: string): void {
+  const artifactIdentity = activeArtifactByPath.get(dbPath);
+  if (!artifactIdentity) return;
+  activeArtifactByPath.delete(dbPath);
+  const entry = activeVectorReservations.get(artifactIdentity);
+  if (!entry) return;
+  entry.paths.delete(dbPath);
+  if (entry.paths.size === 0) {
+    activeVectorReservations.delete(artifactIdentity);
+  }
+}
+
+function recordActiveVectorReservation(
+  dbPath: string,
+  artifactIdentity: string,
+  bufferPoolBytes: number,
+): void {
+  const previousArtifact = activeArtifactByPath.get(dbPath);
+  if (previousArtifact && previousArtifact !== artifactIdentity) {
+    releaseActiveVectorReservation(dbPath);
+  }
+  let entry = activeVectorReservations.get(artifactIdentity);
+  if (!entry) {
+    entry = { bufferPoolBytes, paths: new Set() };
+    activeVectorReservations.set(artifactIdentity, entry);
+  }
+  entry.paths.add(dbPath);
+  activeArtifactByPath.set(dbPath, artifactIdentity);
+}
+
+function ensurePoolCloseListener(): void {
+  if (poolCloseListenerRegistered) return;
+  poolCloseListenerRegistered = true;
+  addPoolCloseListener((repoId) => {
+    releaseActiveVectorReservation(repoId);
+  });
+}
 
 /**
  * Size the read-only LadybugDB vector buffer pool for a published generation.
@@ -122,17 +170,23 @@ export async function searchVectorGeneration(
         path.basename(path.dirname(snapshot.metadataDirectory)) === 'branches'))
       ? snapshot.metadata
       : undefined;
-  const bufferPoolBytes = resolveVectorReaderPoolBytes(
-    selected.generation.chunks,
-    selected.generation.dimensions,
-  );
   const open = async () => {
     await assertOwnedVectorGeneration(snapshot.metadataDirectory, artifactIdentity);
+    ensurePoolCloseListener();
+    // Keep the reservation stable while this artifact handle (or a hard-linked
+    // sibling) remains resident in pool-adapter; dynamic cgroup memory-limit
+    // changes would otherwise fail initLbug's reservation equality check until
+    // the handle closes and reopens cleanly.
+    const existingReservation = activeVectorReservations.get(artifactIdentity);
+    const bufferPoolBytes =
+      existingReservation?.bufferPoolBytes ??
+      resolveVectorReaderPoolBytes(selected.generation.chunks, selected.generation.dimensions);
     await initLbug(dbPath, dbPath, {
       kind: 'vector',
       bufferPoolBytes,
       threads: 2,
     });
+    recordActiveVectorReservation(dbPath, artifactIdentity, bufferPoolBytes);
   };
   let unpin: (() => Promise<void>) | undefined;
   const release = pinRepo(dbPath);
