@@ -143,6 +143,14 @@ describe('FastAPI include_router(prefix=…) — ingestion pipeline', () => {
     expect(names.filter((n) => n === '/v1/{item_id}')).toHaveLength(0);
   });
 
+  it('applies include_router(prefix=…) to a router defined in the same file (#4875)', () => {
+    const names = routeNames();
+    expect(names).toContain('/shop/orders/latest');
+    expect(names).not.toContain('/orders/latest');
+    // A route on the app itself is not part of the mounted router.
+    expect(names).toContain('/single-health');
+  });
+
   it('does NOT bleed `/users` prefix onto the same-name `admin/users.py`', () => {
     // FINDING 3: `api/users.py` and `admin/users.py` collide on the
     // short module key `users`. main.py only mounts the `api/users`

@@ -275,6 +275,55 @@ describe('nested FastAPI router prefix resolution — edge cases', () => {
     );
   }
 
+  it('mounts a router on the file that defines and includes it (#4875)', () => {
+    const resolved = resolveSources({
+      'main.py': "router = APIRouter()\napp.include_router(router, prefix='/v1')",
+      'other.py': 'router = APIRouter()',
+    });
+    expect(resolved.prefixesByFile).toEqual(new Map([['main.py', new Set(['/v1'])]]));
+    expect(resolved.resolvedIncludes.size).toBe(1);
+  });
+
+  it('keeps every prefix of a router its own file mounts twice', () => {
+    const resolved = resolveSources({
+      'main.py': [
+        'router = APIRouter()',
+        "app.include_router(router, prefix='/v1')",
+        "app.include_router(router, prefix='/v2')",
+      ].join('\n'),
+    });
+    expect(resolved.prefixesByFile.get('main.py')).toEqual(new Set(['/v1', '/v2']));
+  });
+
+  it('carries a same-file mount and its APIRouter(prefix=...) to the child routers', () => {
+    const resolved = resolveSources({
+      'main.py': [
+        'from api.users import router as users_router',
+        "router = APIRouter(prefix='/api')",
+        "router.include_router(users_router, prefix='/users')",
+        "app.include_router(router, prefix='/v1')",
+      ].join('\n'),
+      'api/users.py': 'router = APIRouter()',
+    });
+    expect(resolved.prefixesByFile.get('api/users.py')).toEqual(new Set(['/v1/api/users']));
+    expect(resolved.prefixesByFile.get('main.py')).toEqual(new Set(['/v1']));
+  });
+
+  it('leaves an imported router to the file it comes from', () => {
+    const resolved = resolveSources({
+      'main.py': "from api.users import router\napp.include_router(router, prefix='/v1')",
+      'api/users.py': 'router = APIRouter()',
+    });
+    expect(resolved.prefixesByFile).toEqual(new Map([['api/users.py', new Set(['/v1'])]]));
+  });
+
+  it('ignores a same-file router under another name, whose routes take no prefix', () => {
+    const resolved = resolveSources({
+      'main.py': "items = APIRouter()\napp.include_router(items, prefix='/v1')",
+    });
+    expect(resolved.prefixesByFile.size).toBe(0);
+  });
+
   it('joins the parent APIRouter(prefix=...) between the mount and the child', () => {
     const resolved = resolveSources({
       'main.py':

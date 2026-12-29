@@ -4959,6 +4959,29 @@ async def assistant(req):
       expect(providers.find((c) => c.contractId === 'http::POST::/assistant')).toBeUndefined();
     });
 
+    it('joins include_router(prefix=...) for a router defined in the same file (#4875)', async () => {
+      const dir = path.join(tmpDir, 'fastapi-router-same-file');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'main.py'),
+        `from fastapi import APIRouter, FastAPI
+app = FastAPI()
+router = APIRouter(prefix="/items")
+
+@router.get("/one")
+def one():
+    return 1
+
+app.include_router(router, prefix="/v1")
+`,
+      );
+
+      const contracts = await extractor.extract(null, dir, makeRepo(dir));
+      const providers = contracts.filter((c) => c.role === 'provider').map((c) => c.contractId);
+
+      expect(providers).toEqual(['http::GET::/v1/items/one']);
+    });
+
     it('joins FastAPI @router.<verb> path with include_router(prefix=...) (named-import shape)', async () => {
       const dir = path.join(tmpDir, 'fastapi-router-named');
       fs.mkdirSync(path.join(dir, 'api'), { recursive: true });

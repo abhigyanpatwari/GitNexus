@@ -60,7 +60,8 @@ export function mergeMountPrefixes(
 }
 
 /**
- * Carry mounted prefixes through exact, import-resolved router includes.
+ * Carry mounted prefixes through exact router includes: import-resolved ones,
+ * and those of a `router` defined in the including file itself.
  *
  * Only a host literally named `router` passes its mounted prefix on to the
  * routers it includes, and resolution is per file rather than per variable:
@@ -116,8 +117,12 @@ export function resolveFastAPIRouterPrefixes(
       ? inc.routerExpr.slice(0, -'.router'.length)
       : inc.routerExpr;
     const modulePath = importsByFile.get(source)?.get(localName)?.modulePath;
-    if (!modulePath) continue;
-    const target = resolveModuleFile(source, modulePath, fileSet, absoluteModules);
+    // A bare `router` that no import binds is the including file's own (#4875).
+    const target = modulePath
+      ? resolveModuleFile(source, modulePath, fileSet, absoluteModules)
+      : inc.routerExpr === 'router'
+        ? source
+        : undefined;
     if (!target) continue;
 
     if (inc.host === 'router') {
