@@ -11,6 +11,30 @@ export interface Chunk {
   endLine: number;
 }
 
+/** Only a complete pair starting just before the cut spans two UTF-16 units. */
+const splitsSurrogatePair = (content: string, offset: number): boolean =>
+  (content.codePointAt(offset - 1) ?? 0) > 0xffff;
+
+const snapInclusiveStart = (content: string, offset: number): number =>
+  splitsSurrogatePair(content, offset) ? offset - 1 : offset;
+
+/**
+ * Exclusive end: do not sit between a surrogate pair. Shrink to keep the window
+ * within `chunkSize`; extend only when the window is a single high surrogate so
+ * `chunkSize = 1` still advances.
+ */
+const snapExclusiveEnd = (content: string, offset: number, end: number): number => {
+  if (end <= offset || end >= content.length) return end;
+  if (!splitsSurrogatePair(content, end)) return end;
+  return end - 1 > offset ? end - 1 : end + 1;
+};
+
+/** Last `overlap` UTF-16 units of `text`, snapped onto a code-point boundary. */
+export const sliceUtf16Overlap = (text: string, overlap: number): string => {
+  if (overlap <= 0 || text.length === 0) return '';
+  return text.slice(snapInclusiveStart(text, Math.max(0, text.length - overlap)));
+};
+
 /** Sliding windows with constant auxiliary memory, including line tracking. */
 export function* iterateCharacterChunks(
   content: string,
@@ -38,13 +62,20 @@ export function* iterateCharacterChunks(
     return;
   }
   let offset = 0;
+  let previousEnd = 0;
   let chunkIndex = 0;
   let relativeStart = 0;
   let relativeEnd = 0;
   let nextStartNewline = content.indexOf('\n');
   let nextEndNewline = nextStartNewline;
-  while (offset < content.length) {
-    const end = Math.min(offset + chunkSize, content.length);
+  while (previousEnd < content.length) {
+    const end = snapExclusiveEnd(content, offset, Math.min(offset + chunkSize, content.length));
+    // If the next pair cannot fit alongside the overlap, retry without the overlap.
+    if (end <= previousEnd) {
+      offset = previousEnd;
+      continue;
+    }
+    previousEnd = end;
     while (nextStartNewline >= 0 && nextStartNewline < offset) {
       relativeStart++;
       nextStartNewline = content.indexOf('\n', nextStartNewline + 1);
@@ -61,9 +92,8 @@ export function* iterateCharacterChunks(
       startLine: startLine + relativeStart,
       endLine: startLine + relativeEnd,
     };
-    offset = end - overlap;
-    if (offset >= content.length || end >= content.length) break;
-    if (offset <= (chunkIndex > 1 ? end - chunkSize : 0)) offset = end;
+    const next = snapInclusiveStart(content, end - overlap);
+    offset = next > offset ? next : end;
   }
 }
 
