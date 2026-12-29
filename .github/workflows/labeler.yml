@@ -90,10 +90,10 @@ jobs:
       contents: read
       pull-requests: write
     steps:
-      # Pinned to v7.11.0. Verify SHA via:
-      #   gh api repos/release-drafter/release-drafter/git/refs/tags/v7.11.0
+      # Verify the SHA using the tag beside the pin.
+      #   gh api repos/release-drafter/release-drafter/git/refs/tags/<tag>
       # Since v7 the root action only drafts releases; labels need /autolabeler.
-      - uses: release-drafter/release-drafter/autolabeler@d1a19e60e81a7e650d00a7de9277f87e439117ea # v7.11.0
+      - uses: release-drafter/release-drafter/autolabeler@219950ee989b0cc9e6515de35a006bb6686309b7 # v8.0.0
         if: github.event.action != 'synchronize'
         with:
           config-name: release-drafter.yml
