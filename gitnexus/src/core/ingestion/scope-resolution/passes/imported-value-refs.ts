@@ -22,7 +22,8 @@
  * of this one, so the file guard is what keeps this pass proportional.
  */
 
-import type { ParsedFile } from 'gitnexus-shared';
+import { skipsReferenceSite } from '../reference-site-skip.js';
+import { EdgeConfidence, type ParsedFile } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { GraphNodeLookup } from '../graph-bridge/node-lookup.js';
@@ -39,7 +40,7 @@ import {
  * This is a PRECISE resolution — the import names the def — so it carries the
  * ordinary emission confidence, not the reduced tier used for name inference.
  */
-const IMPORTED_VALUE_CONFIDENCE = 0.9;
+const IMPORTED_VALUE_CONFIDENCE = EdgeConfidence.importedValueReference;
 
 export interface ImportedValueRefStats {
   /** Cross-file value references resolved through finalized bindings. */
@@ -65,7 +66,7 @@ export function emitImportedValueReferences(
       // this pass exists for the BARE identifier an import binds.
       if (site.explicitReceiver !== undefined) continue;
       const siteKey = callableFlowSiteKey(parsed.filePath, site.atRange);
-      if (skipSites.has(siteKey)) continue;
+      if (skipsReferenceSite(skipSites, siteKey, site)) continue;
 
       const def = findValueBindingInScope(
         site.inScope,

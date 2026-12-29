@@ -10,7 +10,7 @@
  * receiver-bound pass cannot resolve because object literals are not
  * IMPLEMENTS-linked implementors. This pass closes that soundness gap the
  * field-based way (Feldthaus et al., ICSE'13; CodeQL `impliedReceiverStep`):
- * key registrations by property name and connect every member-call site
+ * key registrations by property name and connect each unresolved member call
  * `x.<key>(...)` to every function registered under `<key>`.
  *
  * This pass is the SINGLE owner of `value-ref` resolution. The shared
@@ -30,9 +30,9 @@
  *     entirely rather than truncating silently — property-name collisions
  *     across unrelated objects are the documented field-based failure mode.
  *
- * Ordering: runs AFTER the precise emit passes. `graph.addRelationship` is
- * first-write-wins on the position-keyed edge id, so a site that already
- * resolved precisely to the same target keeps its precise edge.
+ * Ordering: runs AFTER the precise emit passes. A call resolved to a
+ * callable needs no fallback. A call resolved only to a stored property
+ * still needs the function registered under that key.
  *
  * Language-neutral: consumes only `value-ref` sites (any language that
  * emits the capture participates) and generic member-call sites.
@@ -46,9 +46,11 @@ import type {
   ScopeId,
   SymbolDefinition,
 } from 'gitnexus-shared';
+import { EdgeConfidence } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { tryEmitEdge, type CalleeIdCaptureCtx } from '../graph-bridge/edges.js';
+import { selectedCallKey } from './provider-call-outcome.js';
 import type { GraphNodeLookup } from '../graph-bridge/node-lookup.js';
 import type { CalleeIdSink } from '../graph-bridge/callee-id-sink.js';
 import {
@@ -59,12 +61,14 @@ import {
   isNamespaceNameShadowed,
   isOwnerNameShadowedBySomethingElse,
   lookupBindingsAt,
+  lookupNameClaim,
 } from '../scope/walkers.js';
 import {
   collectNamespaceTargets,
   type NamespaceTargetOptions,
 } from '../scope/namespace-targets.js';
 import { VALUE_REF_EDGE_REASON } from '../value-ref-edges.js';
+import { propertyDispatchBudget } from '../property-dispatch-budget.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
 import { CALL_TARGET_TYPES } from '../../model/symbol-table.js';
 import {
@@ -91,7 +95,7 @@ export const MAX_PROPERTY_DISPATCH_FANOUT = (() => {
 })();
 
 /** Below the 0.85 resolved baseline; same discount idea as interface-dispatch. */
-export const PROPERTY_DISPATCH_CONFIDENCE = 0.7;
+export const PROPERTY_DISPATCH_CONFIDENCE = EdgeConfidence.propertyDispatch;
 
 /**
  * Resolve a `value-ref` site to the callable it names.
@@ -439,8 +443,8 @@ interface OwnerAssignments {
   observableDefs?: Set<SymbolDefinition>;
   ordered: boolean;
   consecutive: boolean;
-  overCap: boolean;
-  unionOverCap: boolean;
+  /** Distinct functions available through this receiver and the generic key together. */
+  candidateCount: number;
 }
 
 function makeExecutionScopeLookup(scopes: ScopeResolutionIndexes): (id: ScopeId) => ScopeId {
@@ -616,8 +620,7 @@ function makeOwnerAssignments(
     scope,
     ordered: true,
     consecutive: false,
-    overCap: false,
-    unionOverCap: false,
+    candidateCount: 0,
   };
 }
 
@@ -868,22 +871,51 @@ function indexBoundedOwner(
   group: OwnerAssignments,
   key: string,
   generic: ReadonlyMap<string, SymbolDefinition> | undefined,
-  droppedGeneric: ReadonlySet<string>,
   skippedKeys: Set<string>,
 ): void {
-  if (group.defs.size > MAX_PROPERTY_DISPATCH_FANOUT) {
-    group.overCap = true;
-    skippedKeys.add(key);
-    return;
-  }
+  if (group.defs.size > MAX_PROPERTY_DISPATCH_FANOUT) skippedKeys.add(key);
   let unionSize = generic?.size ?? 0;
-  for (const [id, def] of group.defs) {
-    group.ranks.set(def, group.ranks.size);
-    if (!generic?.has(id)) unionSize++;
+  for (const id of group.defs.keys()) if (!generic?.has(id)) unionSize++;
+  group.candidateCount = unionSize;
+  if (unionSize > MAX_PROPERTY_DISPATCH_FANOUT) return;
+  for (const def of group.defs.values()) group.ranks.set(def, group.ranks.size);
+  if (group.ordered) indexAssignmentHistory(group);
+}
+
+export interface PropertyDispatchOptions extends NamespaceTargetOptions {
+  /** Full call ranges that already resolved to a callable. */
+  readonly resolvedCallSites?: ReadonlySet<string>;
+  /** Values, namespaces and types supplied by the host or standard library. */
+  readonly externalReceiverNames?: ReadonlySet<string>;
+  /** A program-visible declaration that can replace the host receiver. */
+  readonly hasGlobalReceiver?: (caller: ParsedFile, name: string) => boolean;
+}
+
+/**
+ * Always check local bindings per call. Only the conservative fallback for
+ * providers without program boundaries can cache by receiver name alone.
+ */
+function isUnshadowedGlobalReceiver(
+  site: ReferenceSite,
+  caller: ParsedFile,
+  scopes: ScopeResolutionIndexes,
+  parsedFiles: readonly ParsedFile[],
+  options: PropertyDispatchOptions | undefined,
+  fileScopeDeclared: Map<string, boolean>,
+): boolean {
+  const name = site.explicitReceiver?.name;
+  if (name === undefined) return false;
+  if (options?.externalReceiverNames?.has(name) !== true) return false;
+  if (lookupNameClaim(site.inScope, name, scopes).status !== 'absent') return false;
+  if (options.hasGlobalReceiver) return !options.hasGlobalReceiver(caller, name);
+  let declared = fileScopeDeclared.get(name);
+  if (declared === undefined) {
+    declared = parsedFiles.some(
+      (file) => lookupNameClaim(file.moduleScope, name, scopes).status !== 'absent',
+    );
+    fileScopeDeclared.set(name, declared);
   }
-  group.unionOverCap = unionSize > MAX_PROPERTY_DISPATCH_FANOUT;
-  if (group.ordered && !group.unionOverCap && !droppedGeneric.has(key))
-    indexAssignmentHistory(group);
+  return !declared;
 }
 
 export function emitPropertyDispatchCalls(
@@ -900,7 +932,7 @@ export function emitPropertyDispatchCalls(
    * so the CALL and the REGISTRATION forms of `hub.fn` cannot disagree.
    */
   publishesImportedNames = false,
-  namespaceOptions?: NamespaceTargetOptions,
+  namespaceOptions?: PropertyDispatchOptions,
   recordSourceBinding?: SourceBindingRecorder,
   recordHandledCall?: (filePath: string, site: ReferenceSite) => void,
 ): {
@@ -908,8 +940,10 @@ export function emitPropertyDispatchCalls(
   callsEmitted: number;
   skippedKeys: number;
   skippedKeyNames: readonly string[];
+  skippedEdgePairs: number;
 } {
   const seen = new Set<string>();
+  const fileScopeDeclared = new Map<string, boolean>();
   let usesEmitted = 0;
   const executionScope = makeExecutionScopeLookup(scopes);
 
@@ -984,75 +1018,120 @@ export function emitPropertyDispatchCalls(
     collectHandledMemberCells(parsed, resolved, executionScope, handledCells);
   }
 
-  // Keep the dropped key NAMES (bounded) — an over-cap key means no CALLS
-  // are synthesized through it, and a count alone leaves the operator unable
-  // to tell WHICH hook table lost coverage (#2522 review).
+  // Keep a bounded sample of dropped names in the diagnostic (#2522).
   const skippedKeys = new Set<string>();
-  const droppedGeneric = new Set<string>();
   for (const [key, defs] of registrations) {
-    if (defs.size > MAX_PROPERTY_DISPATCH_FANOUT) {
-      registrations.delete(key);
-      droppedGeneric.add(key);
-      skippedKeys.add(key);
-    }
+    if (defs.size > MAX_PROPERTY_DISPATCH_FANOUT) skippedKeys.add(key);
   }
   // Owned registrations fan out only to one owner's functions, so the same cap
   // applies per owner and key: many objects may share a key, but one object
   // with too many functions under it is dropped like a promiscuous key.
   for (const [key, byOwner] of ownedRegistrations) {
     for (const group of byOwner.values()) {
-      indexBoundedOwner(group, key, registrations.get(key), droppedGeneric, skippedKeys);
+      indexBoundedOwner(group, key, registrations.get(key), skippedKeys);
     }
   }
 
-  // Sweep 2 — synthesize CALLS from member-call sites through registered keys.
-  let callsEmitted = 0;
-  if (registrations.size > 0 || ownedRegistrations.size > 0) {
+  // The budget and emission walks must agree about which receivers can
+  // dispatch. A resolved call or an unrelated owner costs no candidate pairs.
+  function dispatchSite(
+    parsed: ParsedFile,
+    site: ReferenceSite,
+    calleeCapture: CalleeIdCaptureCtx | undefined,
+  ) {
+    if (site.kind !== 'call' || site.callForm !== 'member') return undefined;
+    const generic = registrations.get(site.name);
+    const byOwner = ownedRegistrations.get(site.name);
+    if (!generic && !byOwner) return undefined;
+    if (namespaceOptions?.resolvedCallSites?.has(selectedCallKey(parsed.filePath, site.atRange)))
+      return undefined;
+    if (
+      isUnshadowedGlobalReceiver(
+        site,
+        parsed,
+        scopes,
+        parsedFiles,
+        namespaceOptions,
+        fileScopeDeclared,
+      )
+    ) {
+      return undefined;
+    }
+    const receiverName = site.propertyOwner?.name ?? site.explicitReceiver?.name;
+    const receiver =
+      byOwner && receiverName ? dispatchOwner(site, receiverName, scopes) : undefined;
+    const owned = receiver && byOwner?.get(dispatchOwnerKey(receiver));
+    const pairs = owned?.candidateCount ?? generic?.size ?? 0;
+    return { filePath: parsed.filePath, site, receiver, generic, owned, pairs, calleeCapture };
+  }
+
+  function* propertyDispatchSites() {
+    if (!registrations.size && !ownedRegistrations.size) return;
     for (const parsed of parsedFiles) {
       const calleeCapture: CalleeIdCaptureCtx | undefined =
         calleeIdSink !== undefined ? { sink: calleeIdSink, filePath: parsed.filePath } : undefined;
       for (const site of parsed.referenceSites) {
-        if (site.kind !== 'call' || site.callForm !== 'member') continue;
-        const generic = registrations.get(site.name);
-        const byOwner = ownedRegistrations.get(site.name);
-        if (!generic && !byOwner) continue;
-        const receiverName = site.propertyOwner?.name ?? site.explicitReceiver?.name;
-        let owned: OwnerAssignments | undefined;
-        if (byOwner !== undefined && receiverName) {
-          const receiver = dispatchOwner(site, receiverName, scopes);
-          owned = receiver !== undefined ? byOwner.get(dispatchOwnerKey(receiver)) : undefined;
-          if (receiver && handledCells.has(memberCell(executionScope(site.inScope), site.name)))
-            recordHandledCall?.(parsed.filePath, site);
-          if (owned?.overCap) continue;
-          if (owned?.unionOverCap) {
-            skippedKeys.add(site.name);
-            continue;
-          }
-        }
-        if (droppedGeneric.has(site.name) || (!generic && !owned)) continue;
-        const ownedTargets = owned && reachingAssignments(owned, site, scopes, executionScope);
-        for (const def of mergedTargets(generic, ownedTargets)) {
-          const ok = tryEmitEdge(
-            graph,
-            scopes,
-            nodeLookup,
-            site,
-            def,
-            'property-dispatch',
-            seen,
-            PROPERTY_DISPATCH_CONFIDENCE,
-            false,
-            calleeCapture,
-          );
-          if (ok) callsEmitted++;
-        }
+        const candidate = dispatchSite(parsed, site, calleeCapture);
+        if (candidate) yield candidate;
       }
+    }
+  }
+
+  const budget = propertyDispatchBudget();
+  const pairsByKey = new Map<string, number>();
+  if (budget !== null) {
+    // Count before emitting so file order can never decide which callbacks
+    // propagate. Sites already dropped by the fan-out cap cannot expand.
+    for (const { site, pairs } of propertyDispatchSites()) {
+      if (pairs > MAX_PROPERTY_DISPATCH_FANOUT) continue;
+      pairsByKey.set(site.name, (pairsByKey.get(site.name) ?? 0) + pairs);
+    }
+  }
+
+  let callsEmitted = 0;
+  let skippedEdgePairs = 0;
+  for (const {
+    filePath,
+    site,
+    receiver,
+    generic,
+    owned,
+    pairs,
+    calleeCapture,
+  } of propertyDispatchSites()) {
+    if (receiver && handledCells.has(memberCell(executionScope(site.inScope), site.name)))
+      recordHandledCall?.(filePath, site);
+    if (pairs === 0) continue;
+    if (
+      pairs > MAX_PROPERTY_DISPATCH_FANOUT ||
+      (budget !== null && (pairsByKey.get(site.name) ?? 0) > budget)
+    ) {
+      skippedKeys.add(site.name);
+      skippedEdgePairs += pairs;
+      continue;
+    }
+    const ownedTargets = owned && reachingAssignments(owned, site, scopes, executionScope);
+    for (const def of mergedTargets(generic, ownedTargets)) {
+      const ok = tryEmitEdge(
+        graph,
+        scopes,
+        nodeLookup,
+        site,
+        def,
+        'property-dispatch',
+        seen,
+        PROPERTY_DISPATCH_CONFIDENCE,
+        false,
+        calleeCapture,
+      );
+      if (ok) callsEmitted++;
     }
   }
   return {
     usesEmitted,
     callsEmitted,
     skippedKeys: skippedKeys.size,
+    skippedEdgePairs,
     skippedKeyNames: Array.from(skippedKeys).slice(0, 20),
   };
 }

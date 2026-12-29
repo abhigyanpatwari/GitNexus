@@ -1,12 +1,44 @@
-import type { Capture, CaptureMatch } from 'gitnexus-shared';
+import {
+  makeScopeId,
+  type Capture,
+  type CaptureMatch,
+  type SymbolDefinition,
+} from 'gitnexus-shared';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { nodeToCapture, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { normalizeKotlinType } from './interpret.js';
+import { declarationPosition, type declarationVisibility } from './package-facts.js';
 
 const TYPE_DECL_NODE_TYPES = new Set([
   'class_declaration',
   'object_declaration',
   'companion_object',
 ]);
+
+// Every ordinary method also has a synthetic 'this'. Only a receiver
+// written on the declaration makes it an extension of a second type.
+export type KotlinMemberExtensions = Record<string, ReturnType<typeof declarationVisibility>>;
+export const kotlinMemberExtensions = new Map<string, KotlinMemberExtensions>();
+
+export function setKotlinMemberExtensions(file: string, entries?: KotlinMemberExtensions) {
+  if (entries && Object.keys(entries).length) kotlinMemberExtensions.set(file, entries);
+  else kotlinMemberExtensions.delete(file);
+}
+
+export function memberExtensionVisibility(def: SymbolDefinition) {
+  if (def.type === 'Method' && def.nameRange)
+    return kotlinMemberExtensions.get(def.filePath)?.[declarationPosition(def.nameRange)];
+}
+
+export function isKotlinMemberExtension(def: SymbolDefinition): boolean {
+  return memberExtensionVisibility(def) !== undefined;
+}
+
+export function extensionReceiver(def: SymbolDefinition, scopes: ScopeResolutionIndexes) {
+  if (!def.declarationRange || (def.type !== 'Function' && !isKotlinMemberExtension(def))) return;
+  const id = makeScopeId({ filePath: def.filePath, range: def.declarationRange, kind: 'Function' });
+  return scopes.scopeTree.getScope(id)?.typeBindings.get('this');
+}
 
 export function synthesizeKotlinReceiverBinding(fnNode: SyntaxNode): CaptureMatch[] {
   if (fnNode.type !== 'function_declaration') return [];
@@ -39,17 +71,53 @@ function findFunctionBody(fnNode: SyntaxNode): SyntaxNode | null {
   return fnNode;
 }
 
-function extensionReceiverType(fnNode: SyntaxNode): string | null {
+export function extensionReceiverType(fnNode: SyntaxNode): string | null {
+  const receiver = extensionReceiverNode(fnNode);
+  if (!receiver) return null;
+  // (T)? and (T?) have the same receiver. Keep the parentheses around
+  // nullable function types, where moving '?' would change the result type.
+  let type = receiver;
+  while (type.type === 'nullable_type') {
+    const inner = type.namedChildren.find((child) => !child.isExtra);
+    const nested = inner && receiverTypeNode(inner);
+    if (!nested) break;
+    if (nested.type === 'user_type') return nested.text + '?';
+    type = nested;
+  }
+  return receiver.text;
+}
+
+function receiverTypeNode(receiver: SyntaxNode): SyntaxNode | null {
+  // Skip modifiers and grouping while retaining the nullable node itself.
+  let type: SyntaxNode | undefined = receiver;
+  while (type?.type === 'receiver_type' || type?.type === 'parenthesized_type') {
+    type = type.namedChildren.find(
+      (child) =>
+        child.type === 'user_type' ||
+        child.type === 'nullable_type' ||
+        child.type === 'parenthesized_type' ||
+        child.type === 'function_type',
+    );
+  }
+  return type ?? null;
+}
+
+/** Legacy grammars expose a bare type before the function's name. A type
+ * after the name is the return type, never the receiver. */
+export function extensionReceiverNode(fnNode: SyntaxNode): SyntaxNode | null {
+  const field = fnNode.childForFieldName('receiver');
+  if (field) return receiverTypeNode(field);
   for (let i = 0; i < fnNode.namedChildCount; i++) {
     const child = fnNode.namedChild(i);
     if (child === null) continue;
     if (child.type === 'simple_identifier') return null;
     if (
       child.type === 'receiver_type' ||
+      child.type === 'parenthesized_type' ||
       child.type === 'user_type' ||
       child.type === 'nullable_type'
     ) {
-      return normalizeKotlinType(child.text);
+      return receiverTypeNode(child);
     }
   }
   return null;

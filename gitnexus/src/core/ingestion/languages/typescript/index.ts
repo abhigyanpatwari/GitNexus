@@ -79,9 +79,8 @@
  *      identifiers are narrowed (`user instanceof User`). Member paths
  *      such as `user.address instanceof Address` remain unresolved.
  *
- * The `test/integration/resolvers/typescript.test.ts` resolver suite is
- * the authoritative signal for which of these matter in practice; it runs
- * in the standard CI test workflow, so a regression blocks the merge.
+ * The TypeScript conformance job runs the resolver regressions in
+ * `tools/compiler-conformance/typescript/test/resolution/typescript.test.ts`.
  */
 
 export { emitTsScopeCaptures } from './captures.js';

@@ -11,11 +11,13 @@ import type {
   CallableFlowOperand,
   CallableFlowSite,
   NodeLabel,
+  ParameterTypeClass,
   ParsedFile,
   ScopeId,
   SymbolDefinition,
   TypeRef,
 } from 'gitnexus-shared';
+import { EdgeConfidence, makeScopeId } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { GraphNodeLookup } from '../graph-bridge/node-lookup.js';
@@ -314,6 +316,8 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
     `${kind}\0${key}`;
   const watch = (kind: 'target' | 'address' | 'call', key: string): void => {
     if (activeWorkItem === undefined) return;
+    // Only deferred invokes can discover new callees and requeue their arguments.
+    if (kind === 'call' && !canonicalInvokeKeys.has(key)) return;
     const dependency = dependencyKey(kind, key);
     let bucket = watchers.get(dependency);
     if (bucket === undefined) {
@@ -804,7 +808,10 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
     const targets = dynamicCallees.get(key);
     if (targets === undefined || targets.size === 0) continue;
     resolvedInvokes++;
-    const confidence = targets.size === 1 ? 0.8 : 0.7;
+    const confidence =
+      targets.size === 1
+        ? EdgeConfidence.singleCallableValueTarget
+        : EdgeConfidence.multipleCallableValueTargets;
     for (const target of targets.values()) {
       if (
         tryEmitEdgeWithExplicitTargetId(
@@ -1085,7 +1092,11 @@ function declarationSignatureCompatible(
   }
   if (
     left.parameterTypeClasses !== undefined &&
-    !sameOptionalArray(left.parameterTypeClasses, right.parameterTypeClasses)
+    !sameOptionalArray(
+      left.parameterTypeClasses,
+      right.parameterTypeClasses,
+      sameParameterTypeClass,
+    )
   ) {
     return false;
   }
@@ -1293,7 +1304,9 @@ function resolveOperandCandidates(
     return [];
   }
   if (operand.expressionKind === 'binding') {
-    if (!allowBindingLookup) return [];
+    // Qualified cells get their targets from the owner's assignments.
+    // A lexical lookup here would seed them from a same-named local.
+    if (!allowBindingLookup || operand.qualifiedName !== undefined) return [];
     const lexical = lexicalCallableLookup(operand, scopes, graphTargets);
     const candidates = narrowTargetCandidates(lexical.targets, expected, graph);
     return isUnresolvedOverloadSet(candidates) ? [] : candidates;
@@ -1337,7 +1350,10 @@ function resolveBoundMemberCandidates(
     typeRef === undefined
       ? resolveInheritanceBaseInScope(inScope, receiverName, scopes)
       : classOfReceiverType(typeRef, inScope, scopes, targetIndexes);
-  if (receiverClass === undefined) return [];
+  if (receiverClass === undefined) {
+    if (typeRef !== undefined) return [];
+    return namespaceCallableTargets(normalized, memberName, inScope, scopes, graphTargets);
+  }
   const owners = [receiverClass.nodeId, ...scopes.methodDispatch.mroFor(receiverClass.nodeId)];
   const out: Target[] = [];
   for (const owner of owners) {
@@ -1365,13 +1381,86 @@ function lexicalCallableLookup(
   return { targets: dedupeTargets(targets), shadowed: claim.status !== 'absent' };
 }
 
-function canonicalBindingKey(
+/** A pointer initializer may itself name a namespace function. Require
+ * an exact member, even when an enclosing scope has the same name. */
+function namespaceCallableTargets(
+  qualified: string,
+  name: string,
+  inScope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+  graphTargets: ReadonlyMap<string, Target>,
+): Target[] {
+  const filePath = scopes.scopeTree.getScope(inScope)?.filePath;
+  if (!filePath) return [];
+  const owner = qualifiedBindingScope(filePath, { name, inScope }, qualified, scopes);
+  if (!owner) return [];
+  const claim = lookupNameClaim(owner, name, scopes, { purpose: 'value' });
+  if (claim.scope?.id !== owner) return [];
+  return claim.bindings
+    .map(({ def }) => targetForDef(def, graphTargets))
+    .filter((target): target is Target => target !== undefined);
+}
+
+/** A namespace can have several declaration blocks in the same file.
+ * Keep all of them until a later component identifies the owning block. */
+function matchingNamespaces(
+  scopes: ScopeResolutionIndexes,
   filePath: string,
+  owners: readonly ScopeId[],
+  name: string,
+  lexical: boolean,
+  position: CallableFlowOperand['atRange'] | undefined,
+): ScopeId[] {
+  const next = new Set<ScopeId>();
+  for (const owner of owners) {
+    const claim = lookupNameClaim(owner, name, scopes, { purpose: 'type', position });
+    if (!lexical && claim.scope?.id !== owner) continue;
+    if (claim.status !== 'resolved') return [];
+    for (const { def } of claim.bindings) {
+      if (def.type !== 'Namespace' || def.filePath !== filePath || !def.declarationRange) return [];
+      next.add(makeScopeId({ filePath, range: def.declarationRange, kind: 'Namespace' }));
+      if (next.size > MAX_CALLABLE_VALUE_TARGETS) return [];
+    }
+  }
+  return [...next];
+}
+
+/** Match a qualified value to the exact declaring scope. Only the first
+ * component can be looked up lexically. A leading separator starts at the
+ * file root. A missing or ambiguous scope never selects a local binding. */
+function qualifiedBindingScope(
+  filePath: string,
+  operand: { name: string; inScope: ScopeId; atRange?: CallableFlowOperand['atRange'] },
+  qualified: string,
+  scopes: ScopeResolutionIndexes,
+): ScopeId | undefined {
+  const parts = qualified.split('.').map((part) => part.trim());
+  if (parts.pop() !== operand.name || !parts.length) return;
+  let owners = [operand.inScope];
+  for (const [index, name] of parts.entries()) {
+    if (index === 0 && !name) {
+      const root = scopes.moduleScopes.get(filePath);
+      if (!root) return;
+      owners = [root];
+      continue;
+    }
+    owners = matchingNamespaces(scopes, filePath, owners, name, index === 0, operand.atRange);
+    if (!owners.length) return;
+  }
+  if (owners.length === 1) return owners[0];
+  const matches = owners.filter(
+    (owner) =>
+      lookupNameClaim(owner, operand.name, scopes, { purpose: 'value' }).scope?.id === owner,
+  );
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+function bindingLookupPosition(
   operand: CallableFlowOperand,
   scopes: ScopeResolutionIndexes,
-  destination = false,
-): string {
-  let position = operand.atRange.startLine > 0 ? operand.atRange : undefined;
+  destination: boolean,
+): CallableFlowOperand['atRange'] | undefined {
+  const position = operand.atRange.startLine > 0 ? operand.atRange : undefined;
   if (destination && position !== undefined) {
     const destinationPosition = position;
     // A declaration writes its own cell even before its initializer finishes.
@@ -1393,22 +1482,47 @@ function canonicalBindingKey(
             (claim.range.endLine === destinationPosition.startLine &&
               claim.range.endCol >= destinationPosition.startCol)),
       );
-      if (declaration !== undefined) {
-        if (declaration.availableFrom !== undefined) {
-          position = { ...operand.atRange, ...declaration.availableFrom };
-        }
-        break;
-      }
+      if (declaration) return { ...position, ...declaration.availableFrom };
       owner = scope.lookupPolicy?.parentScope ?? scope.parent;
     }
   }
+  return position;
+}
+
+function lexicalBindingScope(
+  filePath: string,
+  operand: CallableFlowOperand,
+  scopes: ScopeResolutionIndexes,
+  destination: boolean,
+): ScopeId | undefined {
   const claim = lookupNameClaim(operand.inScope, operand.name, scopes, {
-    position,
+    position: bindingLookupPosition(operand, scopes, destination),
     purpose: 'value',
   });
-  if (claim.scope !== undefined) {
-    return `${filePath}\0${claim.scope.id}\0${operand.name}`;
+  if (claim.scope?.kind !== 'Module' || claim.bindings.length !== 1) return claim.scope?.id;
+  // A reopened namespace can see a sibling's variable through a module
+  // augmentation. Match its declaration, keeping ordinary locals lexical.
+  const def = claim.bindings[0]?.def;
+  if (def?.type !== 'Variable' || def.filePath !== filePath || !def.namespacePrefix)
+    return claim.scope.id;
+  const qualified = `.${def.namespacePrefix}.${operand.name}`;
+  return qualifiedBindingScope(filePath, operand, qualified, scopes) ?? claim.scope.id;
+}
+
+function canonicalBindingKey(
+  filePath: string,
+  operand: CallableFlowOperand,
+  scopes: ScopeResolutionIndexes,
+  destination = false,
+): string {
+  if (operand.expressionKind === 'binding' && operand.qualifiedName !== undefined) {
+    const owner = qualifiedBindingScope(filePath, operand, operand.qualifiedName, scopes);
+    return owner === undefined
+      ? `${filePath}\0${operand.inScope}\0${operand.qualifiedName}`
+      : `${filePath}\0${owner}\0${operand.name}`;
   }
+  const lexical = lexicalBindingScope(filePath, operand, scopes, destination);
+  if (lexical !== undefined) return `${filePath}\0${lexical}\0${operand.name}`;
   let current: ScopeId | null = operand.inScope;
   const visited = new Set<ScopeId>();
   let enclosingFunction: ScopeId | undefined;
@@ -1810,15 +1924,51 @@ function sameCallableSignature(base: Target, candidate: Target, graph: Knowledge
     return false;
   }
   if (!sameOptionalArray(left.parameterTypes, right.parameterTypes)) return false;
-  if (!sameOptionalArray(left.parameterTypeClasses, right.parameterTypeClasses)) return false;
+  if (
+    !sameOptionalArray(
+      left.parameterTypeClasses,
+      right.parameterTypeClasses,
+      sameParameterTypeClass,
+    )
+  )
+    return false;
   const leftConst = graph.getNode(base.id)?.properties.isConst === true;
   const rightConst = graph.getNode(candidate.id)?.properties.isConst === true;
   return leftConst === rightConst;
 }
 
-function sameOptionalArray<T>(left: readonly T[] | undefined, right: readonly T[] | undefined) {
+function sameOptionalArray<T>(
+  left: readonly T[] | undefined,
+  right: readonly T[] | undefined,
+  same: (a: T, b: T) => boolean = (a, b) => a === b,
+): boolean {
   if (left === undefined || right === undefined) return left === right;
-  return JSON.stringify(left) === JSON.stringify(right);
+  return left.length === right.length && left.every((item, index) => same(item, right[index]));
+}
+
+/** The aggregate cv cannot locate qualifiers on a multilevel pointer or on
+ * a reference to a qualified pointer. Require level evidence for those types. */
+function sameParameterTypeClass(left: ParameterTypeClass, right: ParameterTypeClass): boolean {
+  const qualifiedPointerReference =
+    left.referenceKind !== undefined && (left.pointerCv ?? 'none') !== 'none';
+  const needsLevels = (left.pointerDepth > 1 && left.cv !== 'none') || qualifiedPointerReference;
+  if (needsLevels && (left.cvLevels === undefined || right.cvLevels === undefined)) return false;
+  return (
+    left.base === right.base &&
+    left.cv === right.cv &&
+    left.indirection === right.indirection &&
+    left.pointerDepth === right.pointerDepth &&
+    (left.typeIdentity ?? left.base) === (right.typeIdentity ?? right.base) &&
+    left.referenceKind === right.referenceKind &&
+    left.forwardingReference === right.forwardingReference &&
+    left.singleArgumentDeduction === right.singleArgumentDeduction &&
+    (left.pointerCv ?? 'none') === (right.pointerCv ?? 'none') &&
+    left.pointeeKind === right.pointeeKind &&
+    sameOptionalArray(left.templateArguments, right.templateArguments) &&
+    (left.cvLevels === undefined ||
+      right.cvLevels === undefined ||
+      sameOptionalArray(left.cvLevels, right.cvLevels))
+  );
 }
 
 function isUnresolvedOverloadSet(targets: readonly Target[]): boolean {

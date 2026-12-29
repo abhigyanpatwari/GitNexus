@@ -47,8 +47,24 @@ interface HttpConfig {
 
 export interface EmbeddingRequestOptions {
   signal?: AbortSignal;
+  beforeProviderBatch?: () => Promise<void>;
   /** Encoded successful response bound, reserved by the calling job. */
   maxResponseBytes?: number;
+}
+
+class EmbeddingAdmissionError extends DOMException {
+  constructor(error: unknown) {
+    super(error instanceof Error ? error.message : 'Embedding admission failed', 'AbortError');
+  }
+}
+
+/** An ownership failure terminates retries without counting against provider health. */
+export async function admitEmbeddingBatch(check: () => Promise<void>): Promise<void> {
+  try {
+    await check();
+  } catch (error) {
+    throw new EmbeddingAdmissionError(error);
+  }
 }
 
 // A local resource limit aborts the request without retrying or penalising
@@ -147,9 +163,36 @@ const abortableSleep = (ms: number, signal?: AbortSignal): Promise<void> => {
   });
 };
 
-const paceHttpRequest = async (minIntervalMs: number, signal?: AbortSignal): Promise<void> => {
+/** Stop waiting on cancellation without losing a later rejection from the
+ * underlying read-only admission check or the queued pacing turn. */
+export async function waitForAbortable(
+  pending: Promise<void>,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (!signal) return pending;
+  let onAbort!: () => void;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(cancelledError());
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    await Promise.race([pending, aborted]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
+const paceHttpRequest = async (
+  minIntervalMs: number,
+  { signal, beforeProviderBatch }: EmbeddingRequestOptions,
+): Promise<void> => {
   throwIfAborted(signal);
-  if (minIntervalMs <= 0) return;
+  if (minIntervalMs <= 0) {
+    if (beforeProviderBatch)
+      await waitForAbortable(admitEmbeddingBatch(beforeProviderBatch), signal);
+    return;
+  }
   const waitTurn = httpPaceQueue.then(async () => {
     throwIfAborted(signal);
     const waitMs =
@@ -158,10 +201,14 @@ const paceHttpRequest = async (minIntervalMs: number, signal?: AbortSignal): Pro
         : Math.max(0, lastHttpRequestStartedAt + minIntervalMs - Date.now());
     await abortableSleep(waitMs, signal);
     throwIfAborted(signal);
+    // Check the generation after waiting, and hold this turn until admission finishes.
+    if (beforeProviderBatch)
+      await waitForAbortable(admitEmbeddingBatch(beforeProviderBatch), signal);
+    throwIfAborted(signal);
     lastHttpRequestStartedAt = Date.now();
   });
   httpPaceQueue = waitTurn.catch(() => undefined);
-  await waitTurn;
+  await waitForAbortable(waitTurn, signal);
 };
 
 /**
@@ -451,11 +498,10 @@ const countMismatchMessage = (
  * @param model - Model name for the request body
  * @param apiKey - Bearer token (only used in Authorization header)
  * @param batchIndex - Logical batch number (for error context)
- * @param dimensions - Optional output-vector size. When provided, sent as
- *   the `dimensions` field in the request body. Endpoints that implement
- *   Matryoshka truncation (OpenAI text-embedding-3-*, Cohere embed-v3,
- *   Voyage) return a truncated vector at that size; endpoints that do not
- *   recognise the field may ignore it or return 400. Set
+ * @param dimensions - Optional output-vector size. Voyage uses its
+ *   `output_dimension` field; other OpenAI-compatible endpoints use
+ *   `dimensions`. Endpoints that do not recognise the field may ignore it or
+ *   return 400. Set
  *   `GITNEXUS_EMBEDDING_REQUEST_DIMS=omit` for strict backends while keeping
  *   `GITNEXUS_EMBEDDING_DIMS` set to the returned vector size.
  */
@@ -478,12 +524,27 @@ const httpEmbedBatch = async (
     (!Number.isSafeInteger(requestOptions.maxResponseBytes) || requestOptions.maxResponseBytes < 1)
   )
     throw new Error('Invalid embedding response byte limit');
-  const requestBody: { input: string[]; model: string; dimensions?: number } = {
+  const requestBody: {
+    input: string[];
+    model: string;
+    dimensions?: number;
+    output_dimension?: number;
+  } = {
     input: batch,
     model,
   };
   if (dimensions !== undefined) {
-    requestBody.dimensions = dimensions;
+    let hostname = '';
+    try {
+      hostname = new URL(url).hostname.toLowerCase().replace(/\.$/, '');
+    } catch {
+      // Fetch below owns malformed-URL reporting.
+    }
+    if (hostname === 'voyageai.com' || hostname.endsWith('.voyageai.com')) {
+      requestBody.output_dimension = dimensions;
+    } else {
+      requestBody.dimensions = dimensions;
+    }
   }
 
   // Built on demand, not up front. Both describe faults, so in a healthy run —
@@ -524,7 +585,7 @@ const httpEmbedBatch = async (
       },
       {
         fetchImpl: async (input, init) => {
-          await paceHttpRequest(minIntervalMs, requestOptions.signal);
+          await paceHttpRequest(minIntervalMs, requestOptions);
           throwIfAborted(requestOptions.signal);
           const timeoutSignal = AbortSignal.timeout(timeoutMs);
           const signal = requestOptions.signal
@@ -609,6 +670,7 @@ const httpEmbedBatch = async (
       },
     );
   } catch (err) {
+    if (err instanceof EmbeddingAdmissionError) throw err;
     if (err instanceof EmbeddingResponseBudgetError) {
       throw new HttpEmbeddingError(err.message, { cause: err });
     }

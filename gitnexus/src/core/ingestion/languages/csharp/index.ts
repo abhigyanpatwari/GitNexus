@@ -22,6 +22,8 @@
  *                                visibility (file/namespace attribution, no
  *                                regex; reuses orchestrator's treeCache)
  *   - `import-target.ts`       — `(ParsedImport, WorkspaceIndex) → file path` adapter
+ *   - `extension-methods.ts`   — `order.WithTax(rate)` → static
+ *                                `WithTax(this Order, …)` receiver dispatch
  *   - `scope-resolver.ts`      — `ScopeResolver` registered in `SCOPE_RESOLVERS`
  *   - `cache-stats.ts`         — PROF_SCOPE_RESOLUTION cache hit/miss counters
  *
@@ -51,9 +53,11 @@
  *      receiver-type heuristic.
  *   5. **`dynamic` typed expressions** — runtime dispatch through
  *      `dynamic` is not followed.
- *   6. **Preprocessor-conditional code** — `#if DEBUG` blocks parse
- *      as usual; branch selection is ignored, so both arms contribute
- *      bindings.
+ *   6. **Preprocessor-conditional code** — branch selection is ignored,
+ *      so every branch of an `#if` contributes bindings when it holds
+ *      whole declarations or statements. Where branches split one item
+ *      (two headers for one body), only the first is read. See
+ *      `conditional-directive-preprocess.ts`.
  *   7. **Global using propagation across files** — treated as a
  *      file-scoped using for the declaring file. Unit 7 parity gate
  *      will flag cases where this matters.
@@ -68,9 +72,8 @@
  *      `using static X = Y.Z;`, attributes, and preprocessor-gated
  *      declarations are all recognized correctly.
  *
- * The `test/integration/resolvers/csharp.test.ts` resolver suite is the
- * authoritative signal for which of these matter in practice; it runs in
- * the standard CI test workflow, so a regression blocks the merge.
+ * The C# conformance job runs the resolver regressions in
+ * `tools/compiler-conformance/csharp/test/resolution/csharp.test.ts`.
  */
 
 export { emitCsharpScopeCaptures } from './captures.js';

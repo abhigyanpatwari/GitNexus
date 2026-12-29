@@ -12,6 +12,7 @@ import {
 
 vi.mock('../../src/core/analysis-host-resources.js', () => ({
   analysisMayEmbed: vi.fn(async () => false),
+  analysisMayExportLegacyVectors: vi.fn(async () => false),
   analysisSupervisorReservation: () => 192 * 1024 ** 2,
   resolveHostAnalysisResources: vi.fn(() => ({ mainHeapMb: 512 })),
 }));
@@ -207,6 +208,46 @@ describe('watch path selection', () => {
     }
   });
 
+  it.each(['', '   ', '\t'])(
+    'rejects a blank --name %j before it changes the environment',
+    async (name) => {
+      const names = [
+        'GITNEXUS_MAX_FILE_SIZE',
+        'GITNEXUS_WORKER_SUB_BATCH_TIMEOUT_MS',
+        'GITNEXUS_VERBOSE',
+      ] as const;
+      for (const variable of names) vi.stubEnv(variable, process.env[variable]);
+      const baseline = { maxFileSize: undefined, workerTimeout: undefined, verbose: undefined };
+      try {
+        const before = names.map((variable) => process.env[variable]);
+
+        await expect(
+          resolveWatchOptions(repoPath, { name, maxFileSize: '2048' }, baseline),
+        ).rejects.toThrow('--name must not be empty.');
+
+        expect(names.map((variable) => process.env[variable])).toEqual(before);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  it('keeps a usable --name for the registry', async () => {
+    const names = [
+      'GITNEXUS_MAX_FILE_SIZE',
+      'GITNEXUS_WORKER_SUB_BATCH_TIMEOUT_MS',
+      'GITNEXUS_VERBOSE',
+    ] as const;
+    for (const variable of names) vi.stubEnv(variable, process.env[variable]);
+    const baseline = { maxFileSize: undefined, workerTimeout: undefined, verbose: undefined };
+    try {
+      const resolved = await resolveWatchOptions(repoPath, { name: 'api' }, baseline);
+      expect(resolved.registryName).toBe('api');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('ignores unsupported repository defaults but rejects explicit unsupported CLI flags', async () => {
     await fs.writeFile(
       path.join(repoPath, '.gitnexusrc'),
@@ -238,6 +279,8 @@ describe('watch path selection', () => {
 
     const unsupportedCliOptions: Array<[Parameters<typeof resolveWatchOptions>[1], string]> = [
       [{ embeddings: true }, '--embeddings'],
+      [{ dropEmbeddings: true }, '--drop-embeddings'],
+      [{ sourceWorktree: '/linked' }, '--source-worktree'],
       [{ defaultBranch: 'develop' }, '--default-branch'],
       [{ skipAgentsMd: true }, '--skip-agents-md'],
       [{ skipSkills: true }, '--skip-skills'],

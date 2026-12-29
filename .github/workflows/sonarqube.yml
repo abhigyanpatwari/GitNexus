@@ -60,8 +60,26 @@ jobs:
           ref: ${{ github.sha }}
           path: .sonar-settings
           persist-credentials: false
-          sparse-checkout: sonar-project.properties
+          sparse-checkout: |-
+            sonar-project.properties
+            gitnexus/tools/compiler-conformance/dart/pubspec.yaml
+            gitnexus/tools/compiler-conformance/dart/pubspec.lock
           sparse-checkout-cone-mode: false
+
+      # Resolve only the two manifests from the revision that owns the workflow.
+      # pub never sees the analysed checkout, including on workflow_run for forks.
+      - name: Resolve the Dart reporter dependencies from the workflow revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/sonar-dart"
+          install -m 0644 .sonar-settings/gitnexus/tools/compiler-conformance/dart/pubspec.{yaml,lock} "$RUNNER_TEMP/sonar-dart/"
+          cd "$RUNNER_TEMP/sonar-dart"
+          curl --proto "=https" --fail --silent --show-error --location --retry 3 -o dart.zip \
+            https://storage.googleapis.com/dart-archive/channels/stable/release/3.10.7/sdk/dartsdk-linux-x64-release.zip
+          echo '8a4eeacf4d7690e03389d6328241bc69a1b61cb980f23d50f62ebacb5920ec74  dart.zip' | sha256sum --check -
+          unzip -q dart.zip
+          PUB_CACHE="$RUNNER_TEMP/sonar-pub" ./dart-sdk/bin/dart pub get --enforce-lockfile --no-precompile
 
       - name: Move the settings out of the workspace
         shell: bash
@@ -119,12 +137,23 @@ jobs:
           done < <(find . -path ./.git -prune -o -type l -print0)
           exit "$outside"
 
+      - name: Supply the Dart package map to the scanner
+        shell: bash
+        run: |
+          set -euo pipefail
+          reporter=gitnexus/tools/compiler-conformance/dart
+          if [[ ! -f "$reporter/report.dart" ]]; then exit 0; fi
+          # Never follow a redirect or overwrite a file supplied by the checkout.
+          [[ "$(realpath "$reporter")" == "$(pwd -P)/$reporter" ]] || exit 1
+          mkdir "$reporter/.dart_tool"
+          install -m 0644 "$RUNNER_TEMP/sonar-dart/.dart_tool/package_config.json" "$reporter/.dart_tool/"
+
       - name: Authenticate to SonarQube Cloud
         uses: SonarSource/sonarqube-auth-action@b372e2c2930aadfcc4f4399446da1e12772709ad # v1.2
 
       # The action verifies the CLI signature and adds sonar-scanner to PATH.
       - name: Install SonarScanner
-        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
+        uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079 # v9.0.0
         with:
           args: --version
           projectBaseDir: ${{ runner.temp }}/sonar-empty

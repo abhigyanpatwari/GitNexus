@@ -10,7 +10,7 @@ import {
   resolveDetectChangesScope,
   type DetectChangesSelection,
 } from '../../core/detect-changes-scope.js';
-import { resolveGraphPath } from '../../storage/shared-store.js';
+import { resolveGraphPath, storeRootOfCheckoutSlot } from '../../storage/shared-store.js';
 import { BRANCHES_DIR, branchSlug } from '../../storage/branch-index.js';
 import { mapPool } from '../../storage/map-pool.js';
 import { DiscoveryMetadataCache } from '../../storage/storage-resolver.js';
@@ -47,6 +47,7 @@ import {
   mergeRepositoryQueries,
   type RepositoryQueryResult,
 } from './multi-repo-query.js';
+import { changedRouteConsumers, type ChangedRouteConsumer } from './changed-route-consumers.js';
 import { queryClassBeanMetadata } from './bean-metadata.js';
 import { GUARD_TAINT_LIMITATION } from '../taint-limitations.js';
 import { querySpringAopMetadata } from './aop-metadata.js';
@@ -67,7 +68,13 @@ import { shapeQueryProcessAttaches } from './query-process-attaches.js';
 import { LBUG_ID_PROBE_BATCH_SIZE, LBUG_QUERY_BATCH_SIZE } from '../../core/lbug/query-batch.js';
 import type { BM25SearchResult } from '../../core/search/bm25-index.js';
 import { chunk, mapConcurrent } from '../../lib/utils.js';
-import { pathSuffixOf } from './path-predicate.js';
+import {
+  pathInside,
+  pathSuffixOf,
+  repoRelativeHint,
+  type FileHintMatch,
+} from './path-predicate.js';
+import { processDetectionCoverageStatus } from '../../core/ingestion/process-detection-budget.js';
 import type {
   CallCompatibilityProvider,
   CallCompatibilityTarget,
@@ -75,18 +82,24 @@ import type {
 import { toOneBasedLine } from '../../core/ingestion/utils/line-base.js';
 import { isIndexedDocumentationPath } from '../../core/ingestion/utils/documentation-path.js';
 import { isTestFilePath } from '../../core/ingestion/utils/test-file-path.js';
+import {
+  isShebangCandidate,
+  readFileHead,
+  SHEBANG_HEAD_BYTES,
+} from '../../core/ingestion/utils/shebang.js';
 import { isWalCorruptionError, WAL_RECOVERY_SUGGESTION } from '../../core/lbug/lbug-config.js';
 // Embedding imports are lazy (dynamic import) to avoid loading onnxruntime-node
 // at MCP server startup — crashes on unsupported Node ABI versions (#89)
 // git utilities available if needed
 // import { isGitRepo, getCurrentCommit, getGitRoot } from '../../storage/git.js';
 import {
-  parseDiffHunksResult,
+  parseDiffWithPreImage,
   coalesceHunksByPath,
   hunksOverlapRange,
   findGitRootByDotGit,
   getCanonicalRepoRoot,
   getGitRoot,
+  listUntrackedPaths,
 } from '../../storage/git.js';
 import { realpathSync } from 'fs';
 import { parseGrepQuery, GREP_TIME_BUDGET_MS } from '../../server/grep-params.js';
@@ -136,7 +149,12 @@ import {
   embeddingDimsMismatch,
 } from '../../core/lbug/schema.js';
 import { getExactScanLimit } from '../../core/platform/capabilities.js';
-import { metadataMatchesGraph, selectVectorGeneration } from '../../storage/vector-generation.js';
+import {
+  metadataMatchesGraph,
+  selectVectorGeneration,
+  deferredFailure,
+} from '../../storage/vector-generation.js';
+import { classifyIndexedImages, loadIndexedFileHashes } from '../../storage/indexed-image.js';
 import { PhaseTimer } from '../../core/search/phase-timer.js';
 import { ftsDegradedWarning, ftsQueryFailedWarning } from '../../core/search/fts-indexes.js';
 import { getFtsDisabledReason, type FtsDisabledReason } from '../../core/search/fts-policy.js';
@@ -181,6 +199,7 @@ import {
   CONTEXT_CHAIN_MAX_DEPTH,
   CHECKOUT_SOURCE_TOOLS,
   READ_FILE_DEFAULT_MAX_LINES,
+  IMPACT_MAX_DEPTH,
 } from '../tools.js';
 import { renameSymbol } from './rename/rename-plan.js';
 import { foldNumericToolArgumentAliases } from '../tool-arguments.js';
@@ -611,6 +630,42 @@ export const VALID_RELATION_TYPES = new Set([
   'PUBLISHES_TO',
   'CONSUMES_FROM',
 ]);
+
+/** Relations an impact walk follows when the caller names none. */
+const IMPACT_RELATION_TYPES = [
+  'CALLS',
+  'IMPORTS',
+  'EXTENDS',
+  'IMPLEMENTS',
+  'USES',
+  'METHOD_OVERRIDES',
+  'OVERRIDES',
+  'METHOD_IMPLEMENTS',
+] as const;
+/** The same defaults for an impact walk that starts from a UID, which leaves `USES` out. */
+const UID_IMPACT_RELATION_TYPES = IMPACT_RELATION_TYPES.filter((type) => type !== 'USES');
+
+/**
+ * The relation types an impact walk follows. A list from the caller keeps only
+ * the supported names and may end up empty: an unsupported filter selects
+ * nothing rather than everything. No list, or an empty one, selects the
+ * defaults. The legacy `OVERRIDES` name also selects `METHOD_OVERRIDES`.
+ */
+function selectRelationTypes(
+  requested: readonly string[] | undefined,
+  defaults: readonly string[],
+): { relationTypes: string[]; hasExplicitRelationTypes: boolean } {
+  const mapped = requested?.flatMap((type) =>
+    type === 'OVERRIDES' ? ['OVERRIDES', 'METHOD_OVERRIDES'] : [type],
+  );
+  if (mapped === undefined || mapped.length === 0) {
+    return { relationTypes: [...defaults], hasExplicitRelationTypes: false };
+  }
+  return {
+    relationTypes: mapped.filter((type) => VALID_RELATION_TYPES.has(type)),
+    hasExplicitRelationTypes: true,
+  };
+}
 
 /**
  * Relation types the #1858 epistemic-boundary probe keys on. Kept as
@@ -1383,6 +1438,18 @@ interface RepoHandle {
   generationUnknown?: boolean;
 }
 
+export function needsBranchRefresh(
+  handle: RepoHandle,
+  branch: string,
+  flatBranch?: string,
+): boolean {
+  if (flatBranch === branch) return false;
+  // A readable, different label contradicts the cached owner. With no
+  // readable label, legacy flat slots still use the cached branch.
+  if (handle.branch === branch) return Boolean(flatBranch);
+  return !handle.branches?.some((summary) => summary.branch === branch);
+}
+
 /** Resolve symlinks for path comparison; falls back to path.resolve on error.
  * Uses `realpathSync.native` (not the pure-JS `realpathSync`) so that Windows
  * 8.3 short names (e.g. RUNNER~1 → runneradmin) are expanded to long form,
@@ -1393,6 +1460,66 @@ function tryRealpath(p: string): string {
   } catch {
     return path.resolve(p);
   }
+}
+
+/** The resolver's `file_path` filter for each kind of hint (path-predicate.ts). */
+const FILE_HINT_PREDICATE: Record<FileHintMatch, string> = {
+  exact: 'n.filePath = $filePath',
+  suffix: '(n.filePath = $filePath OR n.filePath ENDS WITH $fileSuffix)',
+  part: 'n.filePath CONTAINS $filePath',
+};
+
+/** The linked worktree the process runs in, per registered repository (resolveWorktreeCwd). */
+const worktreeRoots = new Map<string, string>();
+
+function worktreeRootOf(repoPath: string): string {
+  let root = worktreeRoots.get(repoPath);
+  if (root === undefined) {
+    // Runs git; process.cwd() does not change, so once per repository.
+    root = resolveWorktreeCwd(repoPath, process.cwd());
+    worktreeRoots.set(repoPath, root);
+  }
+  return root;
+}
+
+/**
+ * An absolute path's place in the repository: relative to the deepest of the
+ * registered path, the real path behind it and the linked worktree the process
+ * runs in, which can be nested in the checkout. The path's own real path is read only when none holds
+ * the path as written, and never for a network or device path (`\\host\…`,
+ * `//host/…`): resolving one would open a connection to that host.
+ * Exported so tests can pass the worktree root.
+ */
+export function pathInsideRepo(
+  repoPath: string,
+  absolutePath: string,
+  worktreeRoot: string = worktreeRootOf(repoPath),
+): string | undefined {
+  const realRepo = tryRealpath(repoPath);
+  const roots = [repoPath, realRepo, worktreeRoot];
+  // A nested worktree may have been discovered through either spelling of
+  // the checkout. Try its equivalent root without opening the supplied path.
+  if (realRepo !== repoPath && worktreeRoot !== repoPath) {
+    const physical = pathInside(realRepo, worktreeRoot);
+    const alias = pathInside(repoPath, worktreeRoot);
+    if (physical) roots.push(path.join(repoPath, physical));
+    if (alias) roots.push(path.join(realRepo, alias));
+  }
+  const deepest = (target: string) => {
+    let best: string | undefined;
+    for (const root of roots) {
+      const inside = pathInside(root, target);
+      if (inside !== undefined && (best === undefined || inside.length < best.length)) {
+        best = inside;
+      }
+    }
+    return best;
+  };
+  const asWritten = deepest(absolutePath);
+  // A foreign absolute path must never be opened relative to the server cwd.
+  if (asWritten !== undefined || !path.isAbsolute(absolutePath) || /^[\\/]{2}/.test(absolutePath))
+    return asWritten;
+  return deepest(tryRealpath(absolutePath));
 }
 
 /**
@@ -1471,6 +1598,64 @@ export function resolveWorktreeCwd(repoPath: string, launchCwd: string): string 
  */
 const DETECT_CHANGES_MAX_LISTED_SYMBOLS = 1000;
 
+/**
+ * Hard cap on `omitted_untracked_sources` returned by `detect_changes` in MCP
+ * and CLI payloads (mirrors the CLI's 10-path preview). When exceeded, the full
+ * total is still reported in `omitted_untracked_sources_count` so clients can
+ * render `… (+N)` without sending multi-kilobyte path arrays.
+ */
+const DETECT_CHANGES_MAX_OMITTED_UNTRACKED = 10;
+
+interface UntrackedProbeResult {
+  sources?: string[];
+  total?: number;
+  failed: boolean;
+}
+
+/**
+ * Shared untracked-source probe for `detect_changes` (`scope === 'all'`).
+ * Filters to indexed source files, sorts deterministically, and caps the
+ * listed array while preserving the full count. Fails closed (`failed: true`)
+ * when git status could not run.
+ */
+async function probeUntrackedSources(
+  diffCwd: string,
+  isIndexedSourceFile?: (filePath: string) => boolean,
+): Promise<UntrackedProbeResult> {
+  const untracked = listUntrackedPaths(diffCwd);
+  if (untracked === null) return { failed: true };
+  if (untracked.length === 0) return { failed: false };
+  const filterSource = isIndexedSourceFile ?? (await loadQueryProviders()).isIndexedSourceFile;
+  const scripts = await untrackedScripts(
+    diffCwd,
+    untracked.filter((file) => !filterSource(file) && isShebangCandidate(file)),
+  );
+  const matched = [...untracked.filter(filterSource), ...scripts].sort(compareCodeUnits);
+  if (matched.length === 0) return { failed: false };
+  return {
+    failed: false,
+    sources: matched.slice(0, DETECT_CHANGES_MAX_OMITTED_UNTRACKED),
+    total: matched.length,
+  };
+}
+
+/** The extensionless `files` that are source by content, or that cannot be read to tell. */
+async function untrackedScripts(cwd: string, files: readonly string[]): Promise<string[]> {
+  if (files.length === 0) return [];
+  const { getLanguageForFileContent } = await import('../../core/ingestion/languages/index.js');
+  // `listUntrackedPaths` names files from the repository root.
+  const root = getGitRoot(cwd) ?? cwd;
+  const heads = await mapConcurrent(
+    files,
+    (file) => readFileHead(path.join(root, file)).catch(() => null),
+    { concurrency: 16 },
+  );
+  return files.filter((file, i) => {
+    const head = heads[i];
+    return typeof head !== 'string' || getLanguageForFileContent(file, head) !== null;
+  });
+}
+
 /** One row of the `detect_changes` hunk→symbol query (see `detectChanges`). */
 interface ChangedSymbolRow {
   diffPath: string;
@@ -1537,8 +1722,137 @@ function detectChangesDiffArgs(selection: DetectChangesSelection): string[] {
     case 'compare':
       return [...args, '-U0', '--end-of-options', selection.baseRef, '--'];
     case 'unstaged':
-      return [...args, '-U0'];
+      // Preserve the exact staged blob for line mapping even if the index moves.
+      return [...args, '--full-index', '-U0'];
   }
+}
+
+/**
+ * The two sides of a detect_changes diff as Git object prefixes (`HEAD`, `:0`
+ * for the index, a commit), where `undefined` is the working tree. Compare
+ * ranges are resolved by Git itself, so `A..B`, `A...B` and `C^!` all match
+ * the diff it produced.
+ */
+function detectChangesImages(
+  selection: DetectChangesSelection,
+  cwd: string,
+  execFileSync: typeof import('node:child_process').execFileSync,
+): { before?: string; after?: string } {
+  switch (selection.scope) {
+    case 'unstaged':
+      return { before: ':0', after: undefined };
+    case 'staged':
+      return { before: 'HEAD', after: ':0' };
+    case 'all':
+      return { before: 'HEAD', after: undefined };
+    case 'compare': {
+      // `base_ref` never starts with `-` (resolveDetectChangesScope).
+      const revs = execFileSync('git', ['rev-parse', selection.baseRef], {
+        cwd,
+        encoding: 'utf-8',
+        maxBuffer: 1024 * 1024,
+        timeout: 15_000,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      })
+        .split('\n')
+        .filter(Boolean);
+      const negative = revs.find((rev) => rev.startsWith('^'));
+      const positive = revs.find((rev) => !rev.startsWith('^'));
+      return negative ? { before: negative.slice(1), after: positive } : { before: positive };
+    }
+  }
+}
+
+/** `<sha> <type> <size>` of a present object; undefined for `<name> missing` and the like. */
+function batchHeader(line: string): { blob: boolean; size: number } | undefined {
+  const header = /^[0-9a-f]{40,64} (\S+) (\d+)$/.exec(line);
+  return header ? { blob: header[1] === 'blob', size: Number(header[2]) } : undefined;
+}
+
+/** One `git cat-file --batch` reply body; keeps only the first SHEBANG_HEAD_BYTES of a blob. */
+class BatchBody {
+  /** The body is followed by a newline that is not part of the content. */
+  left: number;
+  private readonly parts: Buffer[] = [];
+  private kept = 0;
+  private readonly limit: number;
+
+  constructor(
+    private readonly blob: boolean,
+    size: number,
+  ) {
+    this.left = size + 1;
+    this.limit = Math.min(size, SHEBANG_HEAD_BYTES);
+  }
+
+  /** Consumes this body's bytes from the start of `data` and returns the rest. */
+  consume(data: Buffer): Buffer {
+    const take = Math.min(this.left, data.length);
+    if (this.blob && this.kept < this.limit) {
+      const part = data.subarray(0, Math.min(take, this.limit - this.kept));
+      this.parts.push(part);
+      this.kept += part.length;
+    }
+    this.left -= take;
+    return data.subarray(take);
+  }
+
+  head(): string | undefined {
+    return this.blob ? Buffer.concat(this.parts).toString('utf8') : undefined;
+  }
+}
+
+/**
+ * The first SHEBANG_HEAD_BYTES of each Git blob (`HEAD:path`, `:0:path`), read
+ * through one `git cat-file --batch`. `undefined` means Git reported no file
+ * there (an added or deleted side, a submodule); `null` means there was no
+ * answer (Git failed or was cut off), so the side is unknown.
+ */
+async function readGitBlobHeads(
+  cwd: string,
+  objects: readonly string[],
+): Promise<(string | null | undefined)[]> {
+  const heads: (string | null | undefined)[] = objects.map(() => null);
+  // The batch protocol is line-based; a name with a newline cannot be asked for.
+  const asked = objects.flatMap((object, i) => (object.includes('\n') ? [] : [i]));
+  if (asked.length === 0) return heads;
+  const { spawn } = await import('node:child_process');
+  return new Promise((resolve) => {
+    const git = spawn('git', ['cat-file', '--batch'], {
+      cwd,
+      stdio: ['pipe', 'pipe', 'ignore'],
+      windowsHide: true,
+      timeout: 60_000,
+    });
+    let pending: Buffer = Buffer.alloc(0);
+    let next = 0; // position in `asked` of the reply being read
+    let body: BatchBody | undefined;
+    git.stdout.on('data', (chunk: Buffer) => {
+      pending = Buffer.concat([pending, chunk]);
+      while (next < asked.length) {
+        if (!body) {
+          const end = pending.indexOf(0x0a);
+          if (end < 0) return;
+          const header = batchHeader(pending.subarray(0, end).toString());
+          pending = pending.subarray(end + 1);
+          if (!header) {
+            heads[asked[next++]] = undefined;
+            continue;
+          }
+          body = new BatchBody(header.blob, header.size);
+        }
+        pending = body.consume(pending);
+        if (body.left > 0) return;
+        heads[asked[next++]] = body.head();
+        body = undefined;
+      }
+    });
+    git.on('error', () => resolve(heads));
+    git.on('close', () => resolve(heads));
+    git.stdin.on('error', () => {});
+    git.stdin.end(asked.map((i) => objects[i]).join('\n') + '\n');
+  });
 }
 
 /**
@@ -1935,6 +2249,65 @@ interface PoolObservedState {
   metadata?: Awaited<ReturnType<typeof loadMeta>>;
 }
 
+export class BranchNotIndexedError extends Error {}
+
+/** The line fields of one symbol position in a `trace` result. */
+interface TraceLines {
+  startLine?: number | null;
+  endLine?: number | null;
+}
+
+/** Where a `trace` result carries symbol positions. */
+interface TraceLineFields {
+  from?: TraceLines;
+  to?: TraceLines;
+  hops?: TraceLines[];
+  furthest?: TraceLines | null;
+  candidates?: TraceLines[];
+}
+
+function withDisplayLines(position: TraceLines): TraceLines {
+  const shown: TraceLines = { ...position };
+  if (typeof shown.startLine === 'number') shown.startLine = toDisplayLine(shown.startLine);
+  if (typeof shown.endLine === 'number') shown.endLine = toDisplayLine(shown.endLine);
+  return shown;
+}
+
+/**
+ * `trace` reads symbol lines from the graph, where they are 0-based. Present
+ * them 1-based like `context`, `query` and `impact` (#2377): both endpoints,
+ * every hop, the furthest symbol of a no_path and the candidates of an
+ * ambiguous endpoint.
+ */
+function traceWithDisplayLines(result: TraceLineFields): TraceLineFields {
+  const shown: TraceLineFields = { ...result };
+  if (shown.from) shown.from = withDisplayLines(shown.from);
+  if (shown.to) shown.to = withDisplayLines(shown.to);
+  if (shown.furthest) shown.furthest = withDisplayLines(shown.furthest);
+  if (shown.hops) shown.hops = shown.hops.map((hop) => withDisplayLines(hop));
+  if (shown.candidates) {
+    shown.candidates = shown.candidates.map((candidate) => withDisplayLines(candidate));
+  }
+  return shown;
+}
+
+/**
+ * The text of one Markdown table cell. A literal `|` ends a cell, so one
+ * inside a column name or a value (a union type or `||` in a symbol's
+ * `content`) is written `\|`. Backslashes right before it are doubled: left
+ * alone, the last one would escape ours and the pipe would end the cell again.
+ */
+function escapeTablePipes(text: string): string {
+  if (!text.includes('|')) return text;
+  let escaped = '';
+  let backslashes = 0;
+  for (const char of text) {
+    escaped += char === '|' ? '\\'.repeat(backslashes) + String.raw`\|` : char;
+    backslashes = char === '\\' ? backslashes + 1 : 0;
+  }
+  return escaped;
+}
+
 export class LocalBackend {
   // A selected handle belongs to one request. Reuse its metadata across
   // freshness, retention and completeness checks without retaining it forever.
@@ -2067,20 +2440,12 @@ export class LocalBackend {
 
   /**
    * Adapt local `trace` to the group port. The assembled group/cross-repo trace
-   * presents 1-based endpoints (via resolveSymbolForGroup), so convert the hop
-   * lines here too — otherwise one response mixes 1-based endpoints with 0-based
-   * hops (#2380). Single-repo `trace` dispatches directly (not through this
-   * port) and stays 0-based (documented full-parity follow-up).
+   * presents 1-based endpoints (via resolveSymbolForGroup), and `trace` presents
+   * its hop lines 1-based too, so one response never mixes the two bases
+   * (#2380). The hops must not be converted a second time here.
    */
   private async traceForGroup(repo: RepoHandle, params: TraceParams): Promise<unknown> {
-    const result = await this.trace(repo, params);
-    const hops = (result as { hops?: Array<{ startLine?: number | null }> }).hops;
-    if (Array.isArray(hops)) {
-      for (const hop of hops) {
-        hop.startLine = toDisplayLine(hop.startLine);
-      }
-    }
-    return result;
+    return this.trace(repo, params);
   }
 
   /**
@@ -2639,12 +3004,25 @@ export class LocalBackend {
     // The flat slot's own metadata, not the graph's directory: a shared-store
     // checkout's graph sits in a commit directory whose metadata carries no
     // branch label (#3352).
-    const flatMeta = await loadMeta(handle.storagePath);
-    if (flatMeta?.branch && flatMeta.branch === branch) {
+    let flatMeta = await loadMeta(handle.storagePath);
+    if (needsBranchRefresh(handle, branch, flatMeta?.branch)) {
+      // A running server may have cached this repo before another process
+      // published its first pin. Use the fresh summary on this request.
+      await refreshOnce();
+      const current = this.repos.get(handle.id);
+      if (current?.repoPath === handle.repoPath && current.storagePath === handle.storagePath) {
+        handle = current;
+        // Publication can restamp the flat slot while the registry refresh is in flight.
+        flatMeta = await loadMeta(handle.storagePath);
+      }
+    }
+
+    if (flatMeta?.branch === branch) {
       // The disk meta decides routing, so it also supplies the metadata —
       // the cached handle's label/commit/stats can predate the restamp.
       return {
         ...handle,
+        lbugPath: resolveGraphPath(handle.storagePath, flatMeta),
         branch: flatMeta.branch,
         indexedAt: flatMeta.indexedAt ?? handle.indexedAt,
         lastCommit: flatMeta.lastCommit ?? handle.lastCommit,
@@ -2687,12 +3065,7 @@ export class LocalBackend {
       await refreshOnce();
     }
 
-    if (handle.branch && handle.branch === branch) {
-      // No readable flat meta (missing/corrupt — loadMeta → null): keep the
-      // pre-#2354 trust in the cached label (#2106 R4 legacy shapes). A
-      // readable meta that names another branch means the label is stale.
-      if (!flatMeta?.branch) return handle;
-    }
+    if (handle.branch === branch && !flatMeta?.branch) return handle;
 
     // Every miss refreshes once before erroring: newly-pinned branches and
     // restamped labels the cached handle predates become resolvable on the
@@ -2711,7 +3084,7 @@ export class LocalBackend {
     const available = indexed.length > 0 ? indexed.join(', ') : '(workspace only)';
     // Post-#2354 a bare `analyze --branch <X>` refuses to run unless X is
     // checked out, so the guidance must lead with the checkout (#2364 F6).
-    throw new Error(
+    throw new BranchNotIndexedError(
       `Branch "${branch}" is not indexed for "${handle.name}". ` +
         `Indexed branches: ${available}. The workspace index follows the ` +
         `checked-out branch — check out "${branch}" and re-run: gitnexus analyze ` +
@@ -4165,6 +4538,10 @@ export class LocalBackend {
           method?: string;
         }>
       >();
+      // The route's own `handlerSymbolId` names its handler. HANDLES_ROUTE also
+      // links the handler's File to every route (linkRouteOwner), so the edge
+      // list alone cannot tell a File from the Method a controller route runs.
+      const ownHandlerByRoute = new Map<string, string>();
       try {
         for (const ids of chunk(
           routeDefinitions.map((def) => def.id as string),
@@ -4176,7 +4553,9 @@ export class LocalBackend {
             MATCH (handler)-[r:CodeRelation {type: 'HANDLES_ROUTE'}]->(route:Route)
             WHERE route.id IN $routeIds
             RETURN route.id AS routeId, handler.id AS handlerId, handler.name AS handlerName,
-                   handler.filePath AS handlerFilePath, route.name AS url, route.method AS method
+                   handler.filePath AS handlerFilePath, route.name AS url, route.method AS method,
+                   route.handlerSymbolId AS ownHandlerId
+            ORDER BY routeId, handlerId
           `,
             { routeIds: ids },
           );
@@ -4186,11 +4565,14 @@ export class LocalBackend {
               ['handlerFilePath', 3],
               ['url', 4],
               ['method', 5],
+              ['ownHandlerId', 6],
             ]);
             assertSymbolIdentity(queryRowValue(row, 'handlerId', 1));
             const routeId = String(row.routeId ?? row[0] ?? '');
             const handlerId = String(row.handlerId ?? row[1] ?? '');
             if (!routeId || !handlerId) continue;
+            const ownHandlerId = row.ownHandlerId ?? row[6];
+            if (ownHandlerId) ownHandlerByRoute.set(routeId, String(ownHandlerId));
             const list = handlersByRoute.get(routeId) ?? [];
             list.push({
               handlerId,
@@ -4213,8 +4595,12 @@ export class LocalBackend {
           def.follow_up = { tool: 'route_map', route: url };
         }
         const handlers = handlersByRoute.get(def.id);
+        const ownHandlerId = ownHandlerByRoute.get(def.id);
         const preferred =
-          handlers?.find((h) => h.handlerId.startsWith('Function:')) ?? handlers?.[0];
+          handlers?.find((h) => h.handlerId === ownHandlerId) ??
+          handlers?.find((h) => h.handlerId.startsWith('Function:')) ??
+          handlers?.find((h) => !h.handlerId.startsWith('File:')) ??
+          handlers?.[0];
         if (preferred) {
           def.handlerSymbolId = preferred.handlerId;
           if (preferred.handlerName) def.handlerName = preferred.handlerName;
@@ -4665,6 +5051,10 @@ export class LocalBackend {
     // FTS supplies at most three exact symbol IDs per file. Fetch a bounded
     // batch of files together instead of scanning the graph once per file.
     // Keep the database's ORDER BY for each file, including null line values.
+    // `labels(n)`, not `labels(n)[0]`: LadybugDB returns the label as a scalar
+    // string, so `[0]` is always '' and no keyword hit would carry its type (#4442).
+    const symbolColumns =
+      'n.id AS id, n.name AS name, labels(n) AS type, n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine';
     const hydratedSymbols = new Map<BM25SearchResult, any[]>();
     for (const hit of bm25Results) {
       assertIdentityFields(hit.filePath);
@@ -4687,7 +5077,7 @@ export class LocalBackend {
           `
               MATCH (n)
               WHERE n.id IN $nodeIds
-              RETURN n.id AS id, n.name AS name, labels(n)[0] AS type, n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine
+              RETURN ${symbolColumns}
               ORDER BY startLine, id
             `,
           { nodeIds: [...hitsByNodeId.keys()] },
@@ -4723,7 +5113,7 @@ export class LocalBackend {
                 `
               MATCH (n)
               WHERE n.id IN $nodeIds
-              RETURN n.id AS id, n.name AS name, labels(n)[0] AS type, n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine
+              RETURN ${symbolColumns}
               ORDER BY startLine, id
             `,
                 { nodeIds },
@@ -4738,7 +5128,7 @@ export class LocalBackend {
               MATCH (n)
               WHERE n.filePath = $filePath
                 AND NOT n.id STARTS WITH 'BasicBlock:'
-              RETURN n.id AS id, n.name AS name, labels(n)[0] AS type, n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine
+              RETURN ${symbolColumns}
               ORDER BY startLine, id
               LIMIT 3
             `,
@@ -4818,7 +5208,25 @@ export class LocalBackend {
             'Semantic search is unavailable because the graph generation is unverified. Run gitnexus analyze; graph and keyword search remain available.';
         return [];
       }
-      const metadata = await this.readToolMetadata(repo);
+      let metadata = await this.readToolMetadata(repo);
+      let metadataDirectory = path.dirname(repo.lbugPath);
+      const storeRoot = repo.storagePath ? storeRootOfCheckoutSlot(repo.storagePath) : null;
+      if (
+        storeRoot &&
+        path.relative(path.join(storeRoot, 'commits'), path.dirname(metadataDirectory)) === ''
+      ) {
+        // The immutable graph can be shared while vector receipts belong to
+        // this checkout. Only use its receipt if it still names this graph.
+        const checkoutMeta = await loadOptionalMeta(repo.storagePath);
+        if (!checkoutMeta || !metadataMatchesGraph(repo.storagePath, checkoutMeta, repo.lbugPath)) {
+          if (degraded)
+            degraded.reason =
+              'Semantic search is unavailable because the checkout vector receipt is unverified. Graph and keyword search remain available.';
+          return [];
+        }
+        metadata = checkoutMeta;
+        metadataDirectory = repo.storagePath;
+      }
       if (repo.generationUnknown) {
         if (degraded)
           degraded.reason =
@@ -4826,16 +5234,24 @@ export class LocalBackend {
         return [];
       }
       const selection = selectVectorGeneration(
-        path.dirname(repo.lbugPath),
+        metadataDirectory,
         metadata,
         repo.lbugPath,
         getExactScanLimit(),
       );
       if (selection.kind === 'unavailable') {
-        if (degraded && selection.reason === 'embedding-pending')
-          degraded.reason =
-            'Semantic search is unavailable while embeddings are pending. Run gitnexus analyze to resume; graph and keyword search remain available.';
-        else if (degraded && selection.reason !== 'embeddings-unavailable')
+        if (degraded && selection.reason === 'embedding-pending') {
+          const failure = await deferredFailure(metadataDirectory, metadata);
+          if (failure) {
+            degraded.reason = `${failure} Graph and keyword search remain available.`;
+          } else if (metadata?.embeddingDeferred) {
+            degraded.reason =
+              'Embeddings are pending for this graph. Graph and keyword search remain available.';
+          } else {
+            degraded.reason =
+              'Semantic search is unavailable while embeddings are pending. Run gitnexus analyze to resume; graph and keyword search remain available.';
+          }
+        } else if (degraded && selection.reason !== 'embeddings-unavailable')
           degraded.reason = `Semantic search is unavailable (${selection.reason}). Run gitnexus analyze; graph and keyword search remain available.`;
         return [];
       }
@@ -4847,7 +5263,7 @@ export class LocalBackend {
         const { searchVectorGeneration } =
           await import('../../core/embeddings/vector-generation-search.js');
         const chunks = await searchVectorGeneration(
-          { metadataDirectory: path.dirname(repo.lbugPath), metadata, graphPath: repo.lbugPath },
+          { metadataDirectory, metadata, graphPath: repo.lbugPath },
           async () => {
             const { embedQuery, getEmbeddingDims } = await import('../core/embedder.js');
             const queryVec = await embedQuery(query);
@@ -4910,6 +5326,7 @@ export class LocalBackend {
         // extension is already reported by ExtensionManager; an index/query
         // failure below gets its own once-per-backend diagnostic before the exact
         // scan fallback.
+        let vectorLaneRan = false;
         if (vectorReady) {
           try {
             bestChunks = await collectBestChunks(limit, async (fetchLimit) => {
@@ -4934,6 +5351,7 @@ export class LocalBackend {
                 distance: row.distance ?? row[4],
               }));
             });
+            vectorLaneRan = true;
           } catch (err) {
             rethrowSymbolIdentityError(err);
             bestChunks = new Map();
@@ -4953,7 +5371,18 @@ export class LocalBackend {
         if (bestChunks.size === 0) {
           const embeddingCount = Number(tableCheck[0].cnt ?? tableCheck[0][0] ?? 0);
           const exactLimit = getExactScanLimit();
-          if (embeddingCount > exactLimit) return [];
+          if (embeddingCount > exactLimit) {
+            // #3014: an empty vector answer is a real "no matches". When the
+            // vector lane could not run, the empty result only means the exact
+            // scan was skipped, so say so instead of looking like no matches.
+            if (degraded && !vectorLaneRan) {
+              degraded.reason =
+                `Semantic search is unavailable (the vector index could not be used, and ${embeddingCount} ` +
+                `embeddings exceed the exact-scan limit of ${exactLimit}). Raise ` +
+                'GITNEXUS_SEMANTIC_EXACT_SCAN_LIMIT to allow the slower exact scan.';
+            }
+            return [];
+          }
 
           const rows = await executeQuery(
             repo.lbugPath,
@@ -5122,7 +5551,7 @@ export class LocalBackend {
     const keys = Object.keys(firstRow);
     if (keys.length === 0) return result;
 
-    const header = '| ' + keys.join(' | ') + ' |';
+    const header = '| ' + keys.map((key) => escapeTablePipes(key)).join(' | ') + ' |';
     const separator = '| ' + keys.map(() => '---').join(' | ') + ' |';
     const dataRows = result.map(
       (row: any) =>
@@ -5138,6 +5567,7 @@ export class LocalBackend {
             // CLI's `--limit` line-based slicing (#2310 review).
             return String(v).replace(/\r?\n/g, ' ');
           })
+          .map((text = '') => escapeTablePipes(text))
           .join(' | ') +
         ' |',
     );
@@ -5470,12 +5900,20 @@ export class LocalBackend {
 
     if (!name) return { kind: 'not_found' };
 
+    // An agent's absolute or `./` path is made repo-relative first and keeps its
+    // anchor; any other hint is matched as a part of the path (path-predicate.ts).
+    const fileHint = hints.file_path
+      ? repoRelativeHint(hints.file_path, (absolutePath) =>
+          pathInsideRepo(repo.repoPath, absolutePath),
+        )
+      : undefined;
     const isQualified = name.includes('/') || name.includes(':');
     let whereClause: string;
     const queryParams: Record<string, any> = { symName: name };
-    if (hints.file_path) {
-      whereClause = `WHERE n.name = $symName AND n.filePath CONTAINS $filePath`;
-      queryParams.filePath = hints.file_path;
+    if (fileHint) {
+      whereClause = `WHERE n.name = $symName AND ${FILE_HINT_PREDICATE[fileHint.match]}`;
+      queryParams.filePath = fileHint.path;
+      if (fileHint.match === 'suffix') queryParams.fileSuffix = pathSuffixOf(fileHint.path);
     } else if (isQualified) {
       // Parenthesised because the kind filter below is appended with AND, which
       // binds tighter than OR.
@@ -5691,7 +6129,10 @@ export class LocalBackend {
     // Score, sort desc, stable tiebreak on shorter filePath then lex uid.
     const scored = normalized.map((s) => ({
       ...s,
-      score: this.scoreCandidate({ kind: s.type, filePath: s.filePath || '' }, hints),
+      score: this.scoreCandidate(
+        { kind: s.type, filePath: s.filePath || '' },
+        { ...hints, file_path: fileHint?.path },
+      ),
     }));
     scored.sort((a, b) => {
       if (b.score !== a.score) return b.score - a.score;
@@ -7044,7 +7485,38 @@ export class LocalBackend {
   ): Promise<any> {
     const selection = resolveDetectChangesScope(params.scope, params.base_ref);
     if ('error' in selection) return selection;
+    // Pool initialization hides metadata during an in-place write. Keep the
+    // marker so we can explain why coverage is unavailable, but read the
+    // coverage itself only from the snapshot bound to the opened graph.
+    const analysisInProgress = Boolean((await this.readToolMetadata(repo))?.incrementalInProgress);
     await this.ensureInitialized(repo);
+
+    // The first open can race a rebuild at the same path. The bound metadata
+    // may have been cached at repo selection, before the new graph appeared.
+    // Compare it with a fresh read and use that same read for the file hashes.
+    const processMeta = await this.readToolMetadata(repo);
+    const published = await loadOptionalMeta(path.dirname(repo.lbugPath));
+    const sameGraph =
+      !repo.generationUnknown &&
+      published !== null &&
+      processMeta?.graphPath === published.graphPath &&
+      processMeta?.processGraphGeneration?.id === published.processGraphGeneration?.id &&
+      processMeta?.graphGeneration?.id === published.graphGeneration?.id;
+    const coverageStatus = processDetectionCoverageStatus({
+      processDetection: processMeta?.processDetection,
+      processGraphGeneration: sameGraph ? processMeta?.processGraphGeneration : undefined,
+      graphGeneration: processMeta?.graphGeneration,
+      analysisInProgress: analysisInProgress || Boolean(published?.incrementalInProgress),
+    });
+    const process_coverage =
+      coverageStatus.status === 'unknown'
+        ? { status: coverageStatus.status, reason: coverageStatus.reason }
+        : {
+            status: coverageStatus.status,
+            generation: coverageStatus.generation,
+            truncation: coverageStatus.truncation,
+            effective_limits: coverageStatus.effectiveLimits,
+          };
 
     const { execFileSync } = await import('child_process');
     // Ignore CR-only EOL differences without involving a shell.
@@ -7106,10 +7578,10 @@ export class LocalBackend {
         stdio: ['ignore', 'pipe', 'pipe'],
       });
     } catch (err: any) {
-      return { error: `Git diff failed: ${err.message}` };
+      return { error: `Git diff failed: ${err.message}`, process_coverage };
     }
 
-    const { files: fileDiffs, unparsedGitHeaders } = parseDiffHunksResult(diffOutput);
+    const { files: fileDiffs, unparsedGitHeaders, preImages } = parseDiffWithPreImage(diffOutput);
 
     if (fileDiffs.length === 0) {
       // Git printed a diff but none of it parsed: no `diff --git` / `+++`
@@ -7117,18 +7589,42 @@ export class LocalBackend {
       // and the clean branch below would report it to the pre-commit gate as
       // `risk_level:'none'`, no `partial`, exit 0 — a false all-clear (#2915).
       const parseFailed = diffOutput.trim().length > 0;
+      // Scope `all` is `git diff HEAD`: tracked staged+unstaged only. An
+      // untracked source never appears in that diff, so a clean result used to
+      // read as "nothing to review" while new code sat outside the gate (#4177).
+      // Keep the Git semantics; name the omission when the tracked tree is clean.
+      // Do not set `partial` for a successful probe that found untracked sources
+      // — those paths cannot land in a commit until staged. A failed probe
+      // (`null`) is different: `listUntrackedPaths` forbids treating that as an
+      // empty set, so fail closed rather than printing a bare all-clear.
+      const untracked: UntrackedProbeResult =
+        !parseFailed && selection.scope === 'all'
+          ? await probeUntrackedSources(diffCwd)
+          : { failed: false };
+      let emptyDiffMessage = 'No changes detected.';
+      if (parseFailed) {
+        emptyDiffMessage = 'Could not parse the git diff output — no file headers recognised.';
+      } else if (untracked.failed) {
+        emptyDiffMessage =
+          'No tracked changes vs HEAD. Could not list untracked sources (git status failed).';
+      } else if (untracked.sources?.length) {
+        emptyDiffMessage = 'No tracked changes vs HEAD.';
+      }
       return {
         summary: {
           changed_count: 0,
           affected_count: 0,
-          risk_level: parseFailed ? 'unknown' : 'none',
-          message: parseFailed
-            ? 'Could not parse the git diff output — no file headers recognised.'
-            : 'No changes detected.',
+          risk_level: parseFailed || untracked.failed ? 'unknown' : 'none',
+          message: emptyDiffMessage,
         },
         changed_symbols: [],
         affected_processes: [],
-        ...(parseFailed && { partial: true }),
+        process_coverage,
+        ...(untracked.sources?.length && {
+          omitted_untracked_sources: untracked.sources,
+          omitted_untracked_sources_count: untracked.total,
+        }),
+        ...((parseFailed || untracked.failed) && { partial: true }),
       };
     }
 
@@ -7150,19 +7646,50 @@ export class LocalBackend {
     // the gate look complete.
     let queryDegraded = unparsedGitHeaders > 0;
 
+    // Map each file with the side of the diff the index holds (#4136). After
+    // analyze-then-edit that is the OLD side: the post-image ranges would land
+    // every hunk below an inserted or removed line on the wrong symbol.
+    const fileHashes = sameGraph
+      ? await loadIndexedFileHashes(repo.lbugPath, published)
+      : undefined;
+    const indexedImages = fileHashes
+      ? await classifyIndexedImages(diffCwd, selection.scope, fileHashes, fileDiffs, preImages)
+      : undefined;
+    // An index that holds neither side (analyzed at a third revision) fits no
+    // ranges: either side's lines would name a wrong, real symbol. Leave such a
+    // file out of range mapping and withhold the verdict; other files still map.
+    const unmatched = new Set(indexedImages?.neither);
+    if (unmatched.size > 0) queryDegraded = true;
+    const rangeDiffs = fileDiffs
+      .filter((fileDiff) => !unmatched.has(fileDiff))
+      .map((fileDiff) => {
+        const hunks = indexedImages?.preImage.get(fileDiff);
+        return hunks ? { ...fileDiff, hunks } : fileDiff;
+      });
+
     // Hunks arrive grouped per path and already in the graph's 0-based line
     // space, so every comparison below is base-neutral (#2377).
-    const hunksByPath = coalesceHunksByPath(fileDiffs);
+    const hunksByPath = coalesceHunksByPath(rangeDiffs);
     // The graph may still use the pre-rename path, while the caller check
     // needs the destination in the selected post-image.
     const { getQueryProviderForFile, isIndexedSourceFile } = await loadQueryProviders();
+    const untracked: UntrackedProbeResult =
+      selection.scope === 'all'
+        ? await probeUntrackedSources(diffCwd, isIndexedSourceFile)
+        : { failed: false };
     const checkersByPath = new Map<string, CallCompatibilityProvider>();
     const renamedSourcePaths = new Map<string, string>();
-    for (const { filePath, oldFilePath } of fileDiffs) {
+    for (const file of fileDiffs) {
+      const { filePath } = file;
+      const stagedSource = indexedImages?.stagedRenameSources.get(filePath);
+      const oldFilePath = stagedSource ?? file.oldFilePath;
       const provider = getQueryProviderForFile(filePath);
       if (provider?.callCompatibility) checkersByPath.set(filePath, provider.callCompatibility);
       const hunks = hunksByPath.get(filePath);
       if (hunks && oldFilePath) {
+        // Only the original path has a verified graph image. A suffix match
+        // on the staged destination could pick up an unrelated sibling.
+        if (stagedSource) hunksByPath.delete(filePath);
         if (!provider || provider !== getQueryProviderForFile(oldFilePath)) continue;
         renamedSourcePaths.set(oldFilePath, filePath);
         if (!hunksByPath.has(oldFilePath)) hunksByPath.set(oldFilePath, hunks);
@@ -7408,6 +7935,75 @@ export class LocalBackend {
       }
     }
 
+    // Extensionless scripts are source by content, not path (#2707), so an
+    // unmapped edit to one must not be reported clean. Either side of the diff
+    // may be the script: a deletion has only its old image, a rename may drop
+    // the shebang path, and a staged diff's new image is the index.
+    const isContentCandidate = (file: string | undefined) =>
+      file !== undefined && !isIndexedSourceFile(file) && isShebangCandidate(file);
+    const contentCandidates = fileDiffs.filter(
+      ({ filePath, oldFilePath }) =>
+        !mappedPaths.has(filePath) &&
+        (isContentCandidate(filePath) || isContentCandidate(oldFilePath)),
+    );
+    const contentSourcePaths = new Set<string>();
+    if (contentCandidates.length > 0) {
+      const { getLanguageForFileContent } = await import('../../core/ingestion/languages/index.js');
+      let images: { before?: string; after?: string };
+      let root: string;
+      try {
+        images = detectChangesImages(selection, diffCwd, execFileSync);
+        root = execFileSync('git', ['rev-parse', '--show-toplevel'], {
+          cwd: diffCwd,
+          encoding: 'utf-8',
+          maxBuffer: 1024 * 1024,
+          timeout: 15_000,
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'ignore'],
+        }).trim();
+      } catch {
+        // Without the diff's images nothing can be proven clean.
+        images = {};
+        root = '';
+      }
+      const isScript = (file: string, head: string | null | undefined) =>
+        typeof head === 'string' && getLanguageForFileContent(file, head) !== null;
+      if (!root) {
+        for (const { filePath } of contentCandidates) contentSourcePaths.add(filePath);
+      } else {
+        // Classify the new side first; only files it does not claim need the old side.
+        // A null side (unreadable, or Git gave no answer) cannot prove a file is not source.
+        const after =
+          images.after !== undefined
+            ? await readGitBlobHeads(
+                diffCwd,
+                contentCandidates.map(({ filePath }) => `${images.after}:${filePath}`),
+              )
+            : await mapConcurrent(
+                contentCandidates,
+                ({ filePath }) => readFileHead(path.join(root, filePath)).catch(() => null),
+                { concurrency: 16 },
+              );
+        const undecided = contentCandidates.filter(({ filePath }, i) => {
+          if (after[i] === null || isScript(filePath, after[i])) {
+            contentSourcePaths.add(filePath);
+            return false;
+          }
+          return images.before !== undefined;
+        });
+        const before = await readGitBlobHeads(
+          diffCwd,
+          undecided.map(
+            ({ filePath, oldFilePath }) => `${images.before}:${oldFilePath ?? filePath}`,
+          ),
+        );
+        undecided.forEach(({ filePath, oldFilePath }, i) => {
+          if (before[i] === null || isScript(oldFilePath ?? filePath, before[i])) {
+            contentSourcePaths.add(filePath);
+          }
+        });
+      }
+    }
     // An empty successful query cannot prove a source diff is safe: its rows
     // may be missing, outside indexed spans, or not yet indexed. Keep ordinary
     // docs/config diffs measurable, but withhold a ranked source-risk verdict.
@@ -7418,6 +8014,7 @@ export class LocalBackend {
             ({ filePath, oldFilePath }) =>
               !mappedPaths.has(filePath) &&
               (isIndexedSourceFile(filePath) ||
+                contentSourcePaths.has(filePath) ||
                 (oldFilePath !== undefined && isIndexedSourceFile(oldFilePath))),
           )
           .map(({ filePath }) => filePath),
@@ -7495,6 +8092,24 @@ export class LocalBackend {
       }
     }
 
+    let routeConsumers: ChangedRouteConsumer[] = [];
+    let consumersTruncated = false;
+    try {
+      const ids = [...changedSymbols.values()]
+        .filter((symbol) => ['Function', 'Method', 'Constructor'].includes(symbol.type))
+        .map((symbol) => symbol.id);
+      const result = await changedRouteConsumers(
+        repo.lbugPath,
+        ids,
+        (batch) => this.fetchRequestFunctionCallers(repo.lbugPath, batch),
+        DETECT_CHANGES_MAX_LISTED_SYMBOLS,
+      );
+      routeConsumers = result.consumers;
+      consumersTruncated = result.truncated;
+    } catch (error) {
+      queryDegraded = true;
+      logQueryError('detect-changes:route-consumers', error);
+    }
     const processCount = affectedProcesses.size;
     const processRisk =
       processCount > 15
@@ -7509,7 +8124,11 @@ export class LocalBackend {
       // An observed incompatible call proves at least high risk even when
       // a new caller was discovered in an as-yet unindexed file.
       if (processRisk !== 'critical') risk = 'high';
-    } else if (queryDegraded || (keywordCheck?.complete === false && processCount <= 5)) {
+    } else if (
+      queryDegraded ||
+      untracked.failed ||
+      (keywordCheck?.complete === false && processCount <= 5)
+    ) {
       risk = 'unknown';
     }
 
@@ -7553,11 +8172,21 @@ export class LocalBackend {
         incompatible_calls: brokenCalls.slice(0, DETECT_CHANGES_MAX_LISTED_SYMBOLS),
       }),
       affected_processes: Array.from(affectedProcesses.values()),
+      process_coverage,
+      ...(routeConsumers.length && { affected_route_consumers: routeConsumers }),
       ...(unmappedFiles.length > 0 && { unmapped_files: unmappedFiles }),
+      ...(untracked.sources?.length && {
+        omitted_untracked_sources: untracked.sources,
+        omitted_untracked_sources_count: untracked.total,
+      }),
+      ...(untracked.failed && { untracked_probe_failed: true }),
       // Failed queries or unmapped source files leave counts/risk incomplete;
       // the safety gate must not treat that as a clean result (#2283).
-      ...((queryDegraded || keywordCheck?.complete === false) && { partial: true }),
+      ...((queryDegraded || keywordCheck?.complete === false || untracked.failed) && {
+        partial: true,
+      }),
       ...((listedSymbols.length < changedSymbols.size ||
+        consumersTruncated ||
         brokenCalls.length > DETECT_CHANGES_MAX_LISTED_SYMBOLS ||
         (keywordCheck?.skipped.length ?? 0) > DETECT_CHANGES_MAX_LISTED_SYMBOLS) && {
         truncated: true,
@@ -7613,13 +8242,21 @@ export class LocalBackend {
     // the consumed labels, so a definition label added later still reaches the
     // planner. labels(n) is the node's single label as a string on LadybugDB
     // (labels(n)[0] is unreliable); it also tolerates an index with no BasicBlock table.
+    // An extensionless File also carries the start of its indexed text, which
+    // classifies it if it cannot be read at rename time (#2707), with the time
+    // analyze began reading file contents: NaN, and so refused, if unrecorded.
+    const contentReadAfter = Date.parse(
+      (await this.readToolMetadata(repo))?.fileContentReadAfter ?? '',
+    );
     const rows = await executeQuery(
       repo.lbugPath,
       `MATCH (n) WHERE n.filePath IS NOT NULL AND n.filePath <> ''
          AND labels(n) <> 'BasicBlock'
        RETURN n.id AS id, n.name AS name, n.filePath AS filePath,
               n.startLine AS startLine, n.endLine AS endLine,
-              n.isExported AS isExported`,
+              n.isExported AS isExported,
+              CASE WHEN n.id STARTS WITH 'File:' AND NOT n.name CONTAINS '.'
+                THEN substring(n.content, 1, ${SHEBANG_HEAD_BYTES}) END AS indexedHead`,
     );
     const graphNodes: GraphNode[] = rows.map((row: any) => ({
       id: row.id,
@@ -7633,6 +8270,9 @@ export class LocalBackend {
         // The indexed export verdict, read by providers whose refinement lives outside the
         // indexed sources (R rename's second privacy check). Absent on tables without the column.
         ...(typeof row.isExported === 'boolean' ? { isExported: row.isExported } : {}),
+        ...(typeof row.indexedHead === 'string'
+          ? { indexedHead: row.indexedHead, indexedAtMs: contentReadAfter }
+          : {}),
       },
     }));
     const referenceRows = await executeParameterized(
@@ -7655,7 +8295,7 @@ export class LocalBackend {
 
   private async trace(repo: RepoHandle, params: TraceParams): Promise<any> {
     try {
-      return await this._traceImpl(repo, params);
+      return traceWithDisplayLines(await this._traceImpl(repo, params));
     } catch (err: any) {
       return {
         status: 'error',
@@ -8106,37 +8746,10 @@ export class LocalBackend {
     }
 
     const maxDepth = params.maxDepth || 3;
-    // Map legacy relation type names before filtering (backward compat for OVERRIDES → METHOD_OVERRIDES)
-    const mappedRelTypes = params.relationTypes?.flatMap((t: string) =>
-      t === 'OVERRIDES' ? ['OVERRIDES', 'METHOD_OVERRIDES'] : [t],
+    const { relationTypes, hasExplicitRelationTypes } = selectRelationTypes(
+      params.relationTypes,
+      IMPACT_RELATION_TYPES,
     );
-    const hasExplicitRelationTypes = mappedRelTypes !== undefined && mappedRelTypes.length > 0;
-    const rawRelTypes =
-      mappedRelTypes && mappedRelTypes.length > 0
-        ? mappedRelTypes.filter((t: string) => VALID_RELATION_TYPES.has(t))
-        : [
-            'CALLS',
-            'IMPORTS',
-            'EXTENDS',
-            'IMPLEMENTS',
-            'USES',
-            'METHOD_OVERRIDES',
-            'OVERRIDES',
-            'METHOD_IMPLEMENTS',
-          ];
-    const relationTypes =
-      rawRelTypes.length > 0
-        ? rawRelTypes
-        : [
-            'CALLS',
-            'IMPORTS',
-            'EXTENDS',
-            'IMPLEMENTS',
-            'USES',
-            'METHOD_OVERRIDES',
-            'OVERRIDES',
-            'METHOD_IMPLEMENTS',
-          ];
     const includeTests = params.includeTests ?? false;
     const minConfidence = params.minConfidence ?? 0;
 
@@ -8987,7 +9600,14 @@ export class LocalBackend {
       hasExplicitRelationTypes?: boolean;
     },
   ): Promise<any> {
-    const { maxDepth, relationTypes, includeTests, minConfidence } = opts;
+    const { relationTypes, includeTests, minConfidence } = opts;
+    // Every impact path lands here: callTool, impactByUid (group) and PDG's interprocedural
+    // walk. The inputSchema's 1..32 is advisory, and a negative or fractional depth would run
+    // zero hops and report no dependents, so apply the domain PDG impact and trace already use.
+    const maxDepth =
+      Number.isInteger(opts.maxDepth) && opts.maxDepth >= 1
+        ? Math.min(opts.maxDepth, IMPACT_MAX_DEPTH)
+        : 3;
     const skipPerSymbolEnrichment = opts.skipPerSymbolEnrichment ?? false;
     const skipEnrichment = opts.skipEnrichment ?? false;
     const hasExplicitLimit = typeof opts.limit === 'number' && Number.isFinite(opts.limit);
@@ -10331,34 +10951,7 @@ export class LocalBackend {
     const symType =
       typeof labelRaw === 'string' && labelRaw.trim().length > 0 ? labelRaw.trim() : '';
 
-    // Map legacy relation type names (backward compat for OVERRIDES → METHOD_OVERRIDES)
-    const mappedRelTypes = opts.relationTypes?.flatMap((t: string) =>
-      t === 'OVERRIDES' ? ['OVERRIDES', 'METHOD_OVERRIDES'] : [t],
-    );
-    const rawRelTypes =
-      mappedRelTypes && mappedRelTypes.length > 0
-        ? mappedRelTypes.filter((t: string) => VALID_RELATION_TYPES.has(t))
-        : [
-            'CALLS',
-            'IMPORTS',
-            'EXTENDS',
-            'IMPLEMENTS',
-            'METHOD_OVERRIDES',
-            'OVERRIDES',
-            'METHOD_IMPLEMENTS',
-          ];
-    const relationTypes =
-      rawRelTypes.length > 0
-        ? rawRelTypes
-        : [
-            'CALLS',
-            'IMPORTS',
-            'EXTENDS',
-            'IMPLEMENTS',
-            'METHOD_OVERRIDES',
-            'OVERRIDES',
-            'METHOD_IMPLEMENTS',
-          ];
+    const { relationTypes } = selectRelationTypes(opts.relationTypes, UID_IMPACT_RELATION_TYPES);
 
     try {
       assertSymbolIdentity(sym.id ?? sym[0], uid);
@@ -10816,10 +11409,11 @@ export class LocalBackend {
         `
         MATCH (caller)-[r:CodeRelation]->(via)
         WHERE r.type = 'CALLS' AND list_contains($viaIds, via.id)
+          AND (r.reason IS NULL OR r.reason <> $fallback)
         RETURN DISTINCT via.id AS viaId, via.name AS viaName,
                caller.name AS callerName, caller.filePath AS callerFile
       `,
-        { viaIds },
+        { viaIds, fallback: GLOBAL_NAME_FALLBACK_REASON },
       );
       for (const row of rows) {
         const viaId = row.viaId ?? row[0];

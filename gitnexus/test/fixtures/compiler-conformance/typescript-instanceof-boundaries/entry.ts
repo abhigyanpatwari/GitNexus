@@ -157,3 +157,39 @@ export function resetChain(repo: Key | Other | Value, replacement: Key | Other |
     else repo.save();
   }
 }
+// These assignments all leave the parameter typed as Base at the call site.
+// The compiler selects the declaration of Base.run even though the runtime
+// object can dispatch to Second.run. The conformance controls compare that
+// declaration with the GitNexus target for each assignment form.
+export function declaredWrite(value: Base) {
+  value = new Second();
+  value.run();
+}
+function makeSecond(): Second { return new Second(); }
+export function declaredCallWrite(value: Base) {
+  value = makeSecond();
+  value.run();
+}
+export function declaredAliasWrite(value: Base, other: Second) {
+  value = other;
+  value.run();
+}
+export function declaredBranchWrite(value: Base, flag: boolean) {
+  if (flag) {
+    value = new Second();
+  }
+  value.run();
+}
+export function declaredLoopWrite(value: Base, values: Second[]) {
+  for (value of values) {}
+  value.run();
+}
+// `var` redeclares the parameter: one variable, which keeps its declared Base.
+export function declaredVarRedeclare(value: Base) {
+  var value = new Second();
+  value.run();
+}
+export function declaredForVarRedeclare(value: Base, values: Second[]) {
+  for (var value of values) {}
+  value.run();
+}

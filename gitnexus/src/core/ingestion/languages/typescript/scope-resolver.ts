@@ -14,9 +14,10 @@
 
 import { indexPublishedNamespaceRoots } from '../../scope-resolution/scope/published-namespace-member.js';
 import type { NodeLabel, ParsedFile, ScopeId } from 'gitnexus-shared';
-import { SupportedLanguages } from 'gitnexus-shared';
+import { EdgeConfidence, SupportedLanguages } from 'gitnexus-shared';
 import {
   bindGlobalDeclarations,
+  createGlobalReceiverLookup,
   projectNameFallback,
   rememberDeclarationProjects,
 } from './global-declarations.js';
@@ -33,6 +34,8 @@ import {
 } from './call-arguments.js';
 import { resolveTsFunctionOverload } from './function-overloads.js';
 import { representativeUnionOwner } from './union-receiver.js';
+import { resolveLiteralReceiverMember } from './receiver-binding.js';
+import { suppressDestructuredReceiver } from './destructured-receiver.js';
 import { populateTsRangeBindings } from './range-bindings.js';
 import { canonicalizeEcmaWorkspaceBindings } from './canonicalize-bindings.js';
 import { tsQualifiedTypeLookupSpelling } from './interpret.js';
@@ -51,7 +54,9 @@ import {
   type NodeWorkspacePackages,
   type WorkspacePackageOptions,
 } from './workspace-packages.js';
-import { indexOnlyElementType } from '../../type-extractors/shared.js';
+import { tsElementType, validateTsIndexElement } from './index-operand.js';
+import { resolveIndexedInvocation } from './indexed-invocations.js';
+import { indexTsSignatures } from './index-signatures.js';
 import { typescriptArityCompatibility, typescriptMergeBindings, resolveTsTarget } from './index.js';
 import {
   getNuxtAutoImportEntry,
@@ -127,11 +132,16 @@ const typescriptScopeResolver: ScopeResolver = {
     bindGlobalDeclarations(files, indexes);
     indexPublishedNamespaceRoots(files, indexes);
     indexTsCallArguments(files, indexes);
+    indexTsSignatures(files, indexes);
   },
   isGlobalNameFallbackPlausible: projectNameFallback,
+  createGlobalReceiverLookup,
   selectReceiverTypeOwner: representativeUnionOwner,
+  resolveDeclaredReceiverMember: resolveLiteralReceiverMember,
   interfaceMembersAreTypeOnly: true,
-  resolveReceiverMember: resolveTsMemberArguments,
+  suppressReceiverLookup: suppressDestructuredReceiver,
+  resolveReceiverMember: (...args) =>
+    resolveIndexedInvocation(...args) ?? resolveTsMemberArguments?.(...args),
   receiverMemberLookupCoversAllCalls: true,
   receiverCallSite: tsReceiverCallSite,
   callResultAssignmentApplies: tsCallResultAssignmentApplies,
@@ -140,7 +150,8 @@ const typescriptScopeResolver: ScopeResolver = {
   // (`.values()`), which the call-expression branch already handles, so the
   // accessor route yields nothing here — but it is now the same hook rather
   // than a second one left undefined.
-  elementTypeOf: indexOnlyElementType,
+  elementTypeOf: tsElementType,
+  indexValidationElementType: validateTsIndexElement,
   qualifiedTypeLookupSpelling: tsQualifiedTypeLookupSpelling,
   qualifiedTypeMemberKind: (owner) => (owner.type === 'Enum' ? 'Property' : undefined),
 
@@ -343,7 +354,7 @@ const typescriptScopeResolver: ScopeResolver = {
               sourceId: fileId,
               targetId: targetFileId,
               type: 'IMPORTS',
-              confidence: 0.75,
+              confidence: EdgeConfidence.frameworkAutoImport,
               reason: 'nuxt-auto-import-file',
             });
           }
@@ -367,7 +378,7 @@ const typescriptScopeResolver: ScopeResolver = {
           sourceId: fileId,
           targetId: targetNodeId,
           type: 'CALLS',
-          confidence: 0.75,
+          confidence: EdgeConfidence.frameworkAutoImport,
           reason: 'nuxt-auto-import',
         });
       }

@@ -63,7 +63,7 @@
  * which this instrument provably cannot see (their headers say why) and which
  * were arm-for-arm the same suite written twice.
  */
-import { expect } from 'vitest';
+import assert from 'node:assert/strict';
 import type { ParsedFile, ParsedImport } from 'gitnexus-shared';
 import type { ScopeResolver } from '../../src/core/ingestion/scope-resolution/contract/scope-resolver.js';
 
@@ -244,15 +244,17 @@ export function expectDistinctFileSetsGetOwnIndex(arm: DistinctFileSetArm): void
     arm.resolveImportTarget(arm.targetRaw, arm.fromFile, b, arm.resolutionConfig);
   }
 
-  expect(arm.resolveImportTarget(arm.targetRaw, arm.fromFile, a, arm.resolutionConfig)).toEqual(
+  assert.deepEqual(
+    arm.resolveImportTarget(arm.targetRaw, arm.fromFile, a, arm.resolutionConfig),
     arm.expected,
   );
-  expect(arm.resolveImportTarget(arm.targetRaw, arm.fromFile, b, arm.resolutionConfig)).toEqual(
+  assert.deepEqual(
+    arm.resolveImportTarget(arm.targetRaw, arm.fromFile, b, arm.resolutionConfig),
     arm.expected,
   );
 
-  expect(a.scans).toBe(arm.expectedScans);
-  expect(b.scans).toBe(arm.expectedScans);
+  assert.equal(a.scans, arm.expectedScans);
+  assert.equal(b.scans, arm.expectedScans);
 }
 
 // ─── Python import shapes ────────────────────────────────────────────────────
@@ -414,13 +416,17 @@ export function expectOneChainPerImporterDir(
     resolved.push(...arm.drive(files, fromFile, perImporter));
   }
 
-  expect(arm.memoOf(files).size).toBe(CHAIN_MEMO_IMPORTER_DIRS.length);
-  expect(sortedStrings(arm.memoOf(files).keys())).toEqual(sortedStrings(CHAIN_MEMO_IMPORTER_DIRS));
+  assert.equal(arm.memoOf(files).size, CHAIN_MEMO_IMPORTER_DIRS.length);
+  assert.deepEqual(
+    sortedStrings(arm.memoOf(files).keys()),
+    sortedStrings(CHAIN_MEMO_IMPORTER_DIRS),
+  );
 
-  expect(resolved.filter((value) => value === arm.hitResult)).toHaveLength(
+  assert.equal(
+    resolved.filter((value) => value === arm.hitResult).length,
     CHAIN_MEMO_IMPORTERS.length,
   );
-  expect(resolved.filter((value) => value === null).length).toBeGreaterThan(0);
+  assert.ok(resolved.filter((value) => value === null).length > 0);
 }
 
 /**
@@ -437,13 +443,13 @@ export function expectSameChainObjectReused(arm: ChainMemoArm, files: Set<string
   const [firstImporter] = SHARED_DIR_IMPORTERS;
   arm.drive(files, firstImporter, 1);
   const first = arm.memoOf(files).get(SHARED_DIR);
-  expect(first).toEqual(arm.legacyChain(firstImporter));
+  assert.deepEqual(first, arm.legacyChain(firstImporter));
 
   for (const fromFile of SHARED_DIR_IMPORTERS) {
     arm.drive(files, fromFile, CHAIN_IDENTITY_REPEATS);
   }
 
-  expect(arm.memoOf(files).get(SHARED_DIR)).toBe(first);
+  assert.equal(arm.memoOf(files).get(SHARED_DIR), first);
 }
 
 /**
@@ -461,7 +467,7 @@ export function expectMemoizedChainMatchesLegacy(
   arm.drive(files, fromFile, 1);
 
   const chain = arm.memoOf(files).get(importerDirOf(fromFile));
-  expect(chain).toEqual(arm.legacyChain(fromFile));
+  assert.deepEqual(chain, arm.legacyChain(fromFile));
   return chain ?? [];
 }
 
@@ -485,9 +491,9 @@ export function expectDistinctFileSetsGetOwnChainMemo(
   const memoA = arm.memoOf(a);
   const memoB = arm.memoOf(b);
 
-  expect(memoA).not.toBe(memoB);
-  expect(memoA.get(SHARED_DIR)).not.toBe(memoB.get(SHARED_DIR));
-  expect(memoA.get(SHARED_DIR)).toEqual(memoB.get(SHARED_DIR));
-  expect(memoA.size).toBe(CHAIN_MEMO_IMPORTER_DIRS.length);
-  expect(memoB.size).toBe(CHAIN_MEMO_IMPORTER_DIRS.length);
+  assert.notEqual(memoA, memoB);
+  assert.notEqual(memoA.get(SHARED_DIR), memoB.get(SHARED_DIR));
+  assert.deepEqual(memoA.get(SHARED_DIR), memoB.get(SHARED_DIR));
+  assert.equal(memoA.size, CHAIN_MEMO_IMPORTER_DIRS.length);
+  assert.equal(memoB.size, CHAIN_MEMO_IMPORTER_DIRS.length);
 }

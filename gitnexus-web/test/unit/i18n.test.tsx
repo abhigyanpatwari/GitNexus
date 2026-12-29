@@ -37,6 +37,22 @@ describe('web i18n', () => {
     }
   });
 
+  it.each([
+    ['en', 'Graph view', 'browser', '346,136 indexed nodes'],
+    ['zh-CN', '图谱视图', '浏览器', '已索引 346,136 个节点'],
+  ])(
+    'describes the unloaded browser view and indexed count in %s',
+    async (lng, view, browser, indexed) => {
+      await i18nReady;
+      const t = i18n.getFixedT(lng, 'graph');
+      expect(t('canvas.chatOnly.title')).toContain(view);
+      expect(t('canvas.chatOnly.description')).toContain(browser);
+      const description = t('canvas.chatOnly.descriptionWithCount', { count: '346,136' });
+      expect(description).toContain(browser);
+      expect(description).toContain(indexed);
+    },
+  );
+
   it('switches to zh-CN, updates html lang, and returns Chinese translations', async () => {
     await i18nReady;
     await i18n.changeLanguage('zh-CN');

@@ -382,12 +382,12 @@ describe('hybrid graph writes (real LadybugDB)', () => {
           Array.from({ length: functions }, (_, i) => `export function f${i}() {}`).join('\n'),
         );
         commitAll(repo.dbPath, 'add one large source file');
-        await analyze('growth', functions);
+        await expect(analyze('growth', functions)).resolves.toBeUndefined();
 
         // Only the persisted rows can put the now-empty file over the threshold.
         await writeFile(source, 'export {};\n');
         commitAll(repo.dbPath, 'empty the large source file');
-        await analyze('shrink', 0);
+        await expect(analyze('shrink', 0)).resolves.toBeUndefined();
       } finally {
         await repo.cleanup();
       }

@@ -159,6 +159,18 @@ export function assertGraphParity(before, after, repo, revision) {
   return verifySpanMigration(before, after, repo, oldGraph, newGraph);
 }
 
+export function assertReferenceRemovals(revision, removals) {
+  // The old extractor attributed callbacks to the variables holding timer
+  // handles. Only the audited DEFINES edges may disappear with those nodes.
+  const timers = new Set(expectedReferenceAdditions(revision)?.removedTimerDefinitions);
+  for (const row of removals) {
+    const edge = JSON.parse(row);
+    if (edge.type === 'DEFINES' && timers.delete(edge.id)) continue;
+    assert(REFERENCE_TYPES.has(edge.type), `Removed a non-reference relationship: ${row}`);
+  }
+  assert.equal(timers.size, 0, 'Missing expected timer definition removals');
+}
+
 function verifyReferenceAdditions(before, after, revision, oldGraph, newGraph) {
   const remaining = new Set(oldGraph.edges);
   assert.equal(remaining.size, oldGraph.edges.length, 'Duplicate baseline graph row');
@@ -176,12 +188,7 @@ function verifyReferenceAdditions(before, after, revision, oldGraph, newGraph) {
   // A fix can also drop a wrong reference. The manifest pins the exact rows,
   // so any other removed or changed relationship still fails the receipt.
   const removals = [...remaining];
-  for (const row of removals) {
-    assert(
-      REFERENCE_TYPES.has(JSON.parse(row).type),
-      `Removed a non-reference relationship: ${row}`,
-    );
-  }
+  assertReferenceRemovals(revision, removals);
   const receipt = {
     version: 1,
     mode: 'added-references',

@@ -67,12 +67,15 @@ it('refuses a registry transaction without exclusive ownership', async () => {
 
 it('refuses analysis without exclusive ownership after the write slot moves', async () => {
   resolvePlacement.mockResolvedValueOnce({}).mockResolvedValueOnce({ branch: 'moved' });
-  acquire.mockResolvedValueOnce({ release }).mockResolvedValueOnce({ lockFree: true, release });
+  acquire
+    .mockResolvedValueOnce({ release })
+    .mockResolvedValueOnce({ release })
+    .mockResolvedValueOnce({ lockFree: true, release });
 
   await expect(
     runFullAnalysis(home, { branch: 'moved' }, { onProgress: () => {} }),
   ).rejects.toThrow('refusing an unlocked analysis');
-  expect(acquire).toHaveBeenCalledTimes(2);
+  expect(acquire).toHaveBeenCalledTimes(3);
   expect(pipeline).not.toHaveBeenCalled();
   expect(release).toHaveBeenCalled();
 });

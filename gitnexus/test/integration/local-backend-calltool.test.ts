@@ -617,6 +617,60 @@ withTestLbugDB(
         expect(result.target?.id).toBe('method:BaseService.authenticate');
       });
 
+      // The index stores repo-relative paths; the repo is registered at /test/repo.
+      it.each([path.join(path.resolve('/test/repo'), 'src', 'base.ts'), './src/base.ts'])(
+        'resolves the ambiguous target via file_path %s, as agents pass it',
+        async (filePath) => {
+          const impact = await backend.callTool('impact', {
+            target: 'authenticate',
+            file_path: filePath,
+            direction: 'upstream',
+          });
+          expect(impact).not.toHaveProperty('error');
+          expect(impact.target?.id).toBe('method:BaseService.authenticate');
+          const context = await backend.callTool('context', {
+            name: 'authenticate',
+            file_path: filePath,
+          });
+          expect(context.status).toBe('found');
+          expect(context.symbol?.uid).toBe('method:BaseService.authenticate');
+        },
+      );
+
+      it('keeps the anchor of an absolute or ./ file_path: ./s.ts does not name src/utils.ts', async () => {
+        // `hash` lives in src/utils.ts alone; as a part of a path, `s.ts` would match it.
+        const anchored = await Promise.all(
+          ['./s.ts', path.join(path.resolve('/test/repo'), 's.ts')].map((filePath) =>
+            backend.callTool('context', { name: 'hash', file_path: filePath }),
+          ),
+        );
+        for (const result of anchored) expect(result.error).toMatch(/not found/);
+        const unanchored = await backend.callTool('context', { name: 'hash', file_path: 's.ts' });
+        expect(unanchored.status).toBe('found');
+      });
+
+      it('scores an absolute file_path like the repo-relative one', async () => {
+        // `alpha` is a Function and a Tool in src/tools.py: the file bonus and
+        // the kind bonus together are what resolve it.
+        const results = await Promise.all(
+          ['src/tools.py', path.join(path.resolve('/test/repo'), 'src', 'tools.py')].map(
+            (filePath) =>
+              backend.callTool('impact', {
+                target: 'alpha',
+                file_path: filePath,
+                kind: 'Function',
+                direction: 'upstream',
+              }),
+          ),
+        );
+        expect(results[0].target?.id).toBe('func:alpha');
+        expect(results[1].status).toBe(results[0].status);
+        expect(results[1].target?.id).toBe(results[0].target?.id);
+        expect(results[1].candidates?.map((c: { score: number }) => c.score)).toEqual(
+          results[0].candidates?.map((c: { score: number }) => c.score),
+        );
+      });
+
       it('does not crash when a name collides across symbol and non-symbol labels', async () => {
         // 'alpha' exists as both a Function and a Tool sharing src/tools.py.
         // The Tool node table has no startLine/endLine columns, so the

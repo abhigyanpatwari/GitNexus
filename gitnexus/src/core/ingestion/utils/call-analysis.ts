@@ -1,8 +1,15 @@
-import type { MixedChainStep } from 'gitnexus-shared';
+import type { IndexOperand, MixedChainStep } from 'gitnexus-shared';
 
 import type { SyntaxNode } from './ast-helpers.js';
 import { CALL_ARGUMENT_LIST_TYPES } from './ast-helpers.js';
 import { subscriptBase } from './callable-flow-captures.js';
+import {
+  conditionalAccessResult,
+  conditionalBindingReceiver,
+  ELEMENT_BINDING,
+  isConditionalAccess,
+  MEMBER_BINDING,
+} from './conditional-access.js';
 
 /** Node types representing call expressions across supported languages. */
 export const CALL_EXPRESSION_TYPES = new Set([
@@ -250,13 +257,8 @@ export const extractReceiverName = (nameNode: SyntaxNode): string | undefined =>
     }
   }
 
-  // C# null-conditional: user?.Save() → conditional_access_expression wraps member_binding_expression
-  if (!receiver && parent.type === 'member_binding_expression') {
-    const condAccess = parent.parent;
-    if (condAccess?.type === 'conditional_access_expression') {
-      receiver = condAccess.firstNamedChild;
-    }
-  }
+  // C# null-conditional: user?.Save()
+  receiver ??= conditionalBindingReceiver(parent);
 
   // Kotlin/Swift: navigation_expression target is the first child
   if (!receiver && parent.type === 'navigation_suffix') {
@@ -347,12 +349,7 @@ export const extractReceiverNode = (nameNode: SyntaxNode): SyntaxNode | undefine
     }
   }
 
-  if (!receiver && parent.type === 'member_binding_expression') {
-    const condAccess = parent.parent;
-    if (condAccess?.type === 'conditional_access_expression') {
-      receiver = condAccess.firstNamedChild;
-    }
-  }
+  receiver ??= conditionalBindingReceiver(parent);
 
   if (!receiver && parent.type === 'navigation_suffix') {
     const navExpr = parent.parent;
@@ -393,6 +390,7 @@ const SUBSCRIPT_NODE_TYPES = new Set([
   'subscript', // Python
   'index_expression', // Go/Rust
   'element_access_expression', // C#
+  ELEMENT_BINDING, // C# null-conditional (repos?[0])
   'array_access', // Java
   'indexing_expression', // Kotlin
   'element_reference', // Ruby
@@ -440,7 +438,7 @@ function isChainableReceiverNode(node: SyntaxNode): boolean {
     FIELD_ACCESS_NODE_TYPES.has(node.type) ||
     AWAIT_EXPRESSION_NODE_TYPES.has(node.type) ||
     SUBSCRIPT_NODE_TYPES.has(node.type) ||
-    CONDITIONAL_ACCESS_NODE_TYPES.has(node.type)
+    isConditionalAccess(node)
   );
 }
 
@@ -452,36 +450,8 @@ const FIELD_ACCESS_NODE_TYPES = new Set([
   'field_access', // Java
   'attribute', // Python
   'navigation_expression', // Kotlin/Swift
-  'member_binding_expression', // C# null-conditional (user?.Address)
+  MEMBER_BINDING, // C# null-conditional (user?.Address)
 ]);
-
-/**
- * Null-conditional access, which splits one member access across two nodes.
- * C# parses `svc?.GetUser()` as
- * `conditional_access_expression(condition: svc, member_binding_expression)`:
- * the receiver sits in the outer node's `condition` field and the member name
- * in the binding child. Read like any other callee, the step was named
- * `.GetUser` and had no inner receiver, so no chain was built and the call was
- * lost without a drop. As a receiver (`svc?.Address.Save()`) the node stopped
- * the walk, and its whole text became the base.
- *
- * Keyed by node type; the value is the field that holds the receiver.
- */
-const CONDITIONAL_ACCESS_NODE_TYPES = new Map<string, string>([
-  ['conditional_access_expression', 'condition'], // C# `svc?.GetUser()`, `svc?.Address`, `repos?[0]`
-]);
-
-/** The binding child of a conditional access that names a member: C# `?.Name`. */
-const MEMBER_BINDING_NODE_TYPES = new Set(['member_binding_expression']);
-
-/** The binding child of a conditional access that is a subscript: C# `?[0]`. */
-const ELEMENT_BINDING_NODE_TYPES = new Set(['element_binding_expression']);
-
-/** The receiver of a conditional access, or `null` for any other node. */
-function conditionalAccessReceiver(node: SyntaxNode): SyntaxNode | null {
-  const field = CONDITIONAL_ACCESS_NODE_TYPES.get(node.type);
-  return field === undefined ? null : node.childForFieldName(field);
-}
 
 /**
  * One step in a mixed receiver chain.
@@ -732,24 +702,27 @@ function stripTypeArguments(node: SyntaxNode): SyntaxNode {
 }
 
 /**
- * The member a call's callee names, without type arguments. For a
- * null-conditional callee (`svc?.GetUser`) that is the name inside its member
- * binding; an element binding (`handlers?[0]()`) names no member.
+ * The member a call's callee names, without type arguments. An element
+ * binding (`handlers?[0]()`) names no member.
  */
 function calleeMemberName(funcNode: SyntaxNode): string | undefined {
+  if (funcNode.type === ELEMENT_BINDING) return undefined;
   const member = funcNode.lastNamedChild;
-  if (member === null) return funcNode.text;
-  if (!CONDITIONAL_ACCESS_NODE_TYPES.has(funcNode.type)) return stripTypeArguments(member).text;
-  const name = MEMBER_BINDING_NODE_TYPES.has(member.type) ? member.childForFieldName('name') : null;
-  return name === null ? undefined : stripTypeArguments(name).text;
+  return member === null ? funcNode.text : stripTypeArguments(member).text;
 }
 
-/**
- * Provider evidence that a subscript node selects exactly one element
- * (`repos[0]`), not a range or a named property. Absent, every subscript is
- * read as an element.
- */
-export type ElementIndexEvidence = (subscript: SyntaxNode) => boolean;
+/** False marks a subscript the provider cannot type as an element. A literal
+ * classification or binding name can be checked once the container is known. */
+export type ElementIndexEvidence = (subscript: SyntaxNode) => boolean | IndexOperand | undefined;
+
+function readIndexStep(
+  subscript: SyntaxNode,
+  evidence?: ElementIndexEvidence,
+): MixedChainStep | false {
+  const operand = evidence?.(subscript);
+  if (operand === false) return false;
+  return typeof operand === 'object' ? { kind: 'index', operand } : { kind: 'index' };
+}
 
 export function extractMixedChain(
   receiverNode: SyntaxNode,
@@ -766,6 +739,13 @@ export function extractMixedChain(
     // fell straight through to the base case with an empty chain and minted
     // nothing — the await step could never be reached.
     current = unwrapTransparentReceiver(current);
+    if (isConditionalAccess(current)) {
+      // The walk reads `svc?.GetUser()` from its result, `.GetUser()`, and
+      // reaches `svc` through the binding at the head of that result.
+      const result = conditionalAccessResult(current);
+      if (isConditionalAccess(result)) break;
+      current = result;
+    }
     const subscriptCall = isBracketedSubscriptCall(current);
     if (CALL_EXPRESSION_TYPES.has(current.type) && !subscriptCall) {
       // ── Call expression: extract method name + inner receiver ────────────
@@ -811,7 +791,7 @@ export function extractMixedChain(
           funcNode.childForFieldName?.('operand') ??
           funcNode.childForFieldName?.('argument') ?? // C/C++ field_expression
           funcNode.childForFieldName?.('expression') ??
-          conditionalAccessReceiver(funcNode);
+          conditionalBindingReceiver(funcNode);
       }
       if (!innerReceiver && current.type === 'method_invocation') {
         innerReceiver = current.childForFieldName?.('object') ?? null;
@@ -864,7 +844,7 @@ export function extractMixedChain(
           current.childForFieldName?.('operand') ??
           current.childForFieldName?.('argument') ?? // C/C++ field_expression
           current.childForFieldName?.('expression') ??
-          null;
+          conditionalBindingReceiver(current);
         propertyName = (
           current.childForFieldName?.('property') ??
           current.childForFieldName?.('field') ??
@@ -904,21 +884,16 @@ export function extractMixedChain(
         };
       }
     } else if (subscriptCall || SUBSCRIPT_NODE_TYPES.has(current.type)) {
-      // An index step carries no operand, so it reads as ONE element. Where the
-      // provider can tell, a subscript it cannot prove selects one (a range, a
-      // named key) ends the walk here; the capture layer then mints the chain
-      // marked unusable for typing, so the call is a recorded unresolved
-      // receiver rather than folding a slice or a property as the element.
-      if (isElementIndex !== undefined && !isElementIndex(current)) return undefined;
-      // Name-free: a subscript key is a VALUE, not an identifier the resolver
-      // could look up, so there is no member name to record.
-      chain.unshift({ kind: 'index' });
+      const step = readIndexStep(current, isElementIndex);
+      if (step === false) return undefined;
+      chain.unshift(step);
       // Shared per-grammar table — it knows Python's `value` and Java's `array`,
       // which a locally-written ladder omitted (they worked only because the
       // container happened to be the first named child, an ordering coincidence
       // rather than a contract). Falls back for grammars whose subscript node
       // carries no `index` field.
       const obj =
+        conditionalBindingReceiver(current) ??
         subscriptBase(current) ??
         current.childForFieldName?.('object') ??
         current.childForFieldName?.('argument') ??
@@ -933,28 +908,6 @@ export function extractMixedChain(
         return {
           chain,
           baseReceiverName: unwrapTransparentReceiver(obj).text || undefined,
-        };
-      }
-    } else if (CONDITIONAL_ACCESS_NODE_TYPES.has(current.type)) {
-      // ── Null-conditional access as a receiver: `svc?.Address`, `repos?[0]` ──
-      const binding = current.lastNamedChild;
-      if (binding !== null && MEMBER_BINDING_NODE_TYPES.has(binding.type)) {
-        const name = binding.childForFieldName('name')?.text;
-        if (!name) break;
-        chain.unshift({ kind: 'field', name });
-      } else if (binding !== null && ELEMENT_BINDING_NODE_TYPES.has(binding.type)) {
-        chain.unshift({ kind: 'index' });
-      } else {
-        break;
-      }
-      const inner = conditionalAccessReceiver(current);
-      if (!inner) break;
-      if (isChainableReceiverNode(inner)) {
-        current = inner;
-      } else {
-        return {
-          chain,
-          baseReceiverName: unwrapTransparentReceiver(inner).text || undefined,
         };
       }
     } else if (current.type === 'selector') {

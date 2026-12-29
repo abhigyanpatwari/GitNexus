@@ -553,6 +553,20 @@ describe('WikiGenerator.uniqueModuleName', () => {
     }) as unknown as GeneratorInternals;
   }
 
+  it.each([
+    ['Core', 'Core'],
+    ['Core,;:.—–-', 'Core'],
+    ['A-B : C  —', 'A-B : C'],
+    ['A\u00a0B.\t—', 'A B'],
+    ['A!—', 'A!'],
+    ['— , .', ''],
+    ['', ''],
+  ])('retains the page-name stem for %j when numbering a collision', async (name, stem) => {
+    const gen = await generator();
+    const taken = new Set([gen.slugify(`${name} — api`)]);
+    expect(gen.uniqueModuleName(name, 'api', taken)).toBe(stem ? `${stem} — api 2` : 'api 2');
+  });
+
   it('keeps the number inside the 60-character slug and stops at a free one', async () => {
     const gen = await generator();
     const taken = new Set<string>();
@@ -566,7 +580,7 @@ describe('WikiGenerator.uniqueModuleName', () => {
       range(11).map((i) => `main/entity ${i + 2}`),
     );
     // The first name keeps its slug cut at 60 characters; a numbered one fits.
-    expect(slugs[0].length).toBe(60);
+    expect(slugs[0]).toHaveLength(60);
     for (const slug of slugs.slice(1)) expect(slug.length).toBeLessThan(60);
     expect([...taken].sort()).toEqual([...slugs].sort());
   });

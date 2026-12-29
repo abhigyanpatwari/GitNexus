@@ -63,6 +63,7 @@
 
 import type { CaptureMatch, ParameterTypeClass } from 'gitnexus-shared';
 import { nodeToCapture, syntheticCapture, type SyntaxNode } from './ast-helpers.js';
+import type { NamedTree } from './named-tree.js';
 
 export interface CallableCaptureSignature {
   readonly parameterCount?: number;
@@ -147,6 +148,8 @@ export interface CallableFlowCaptureOptions {
    */
   readonly bareNamesAreCalls?: boolean;
   readonly callSiteNode?: (node: SyntaxNode) => SyntaxNode | undefined;
+  /** A call or construction whose result is the callable it was given, such as a cast. */
+  readonly returnsItsCallable?: (node: SyntaxNode) => boolean;
   /** Emit a canonical call ReferenceSite when the provider query omits variable calls. */
   readonly emitCanonicalInvokeReference?: boolean;
   readonly extractCallableReference?: (node: SyntaxNode) =>
@@ -178,6 +181,7 @@ interface OperandSyntax {
   readonly indirection: number;
   readonly addressOf: boolean;
   readonly qualifiedName?: string;
+  readonly wrapped?: boolean;
   readonly directDesignator: boolean;
   readonly callableReference: boolean;
   readonly anonymousCallable: boolean;
@@ -202,6 +206,9 @@ interface FunctionInfo {
 
 interface ValueBindingIndex {
   readonly assignmentRegionIdsByName: ReadonlyMap<string, ReadonlySet<number>>;
+  /** A qualified assignment can initialize a pointer from another function.
+   * Only the scope pass can decide which namespace owns that pointer. */
+  readonly qualifiedStoreNames: Set<string>;
   /**
    * Regions holding a store whose destination is a MEMBER path (`o->run =
    * handler`, `self.f = target`), keyed by the member name. Only these gate a
@@ -229,6 +236,8 @@ interface ValueBindingIndex {
    * spine to the root, so the chain cost grew quadratically in its length.
    */
   readonly nearestAnchorById: Map<number, SyntaxNode | null>;
+  /** Reuse ownership walks when qualifying a call past a local binding. */
+  readonly functionOwnerById: Map<number, SyntaxNode | null>;
   /**
    * Terminal identifier of every node a call argument's operand search
    * entered, memoized for the whole file (null: none). An argument that wraps
@@ -265,11 +274,10 @@ interface ValueBindingIndex {
  * `typescript-deep-chain` benchmark case guards that one).
  */
 export function synthesizeCallableFlowCaptures(
-  root: SyntaxNode,
+  source: SyntaxNode | NamedTree,
   options: CallableFlowCaptureOptions,
 ): readonly CaptureMatch[] {
-  const parentById = new Map<number, SyntaxNode>();
-  const nodes = collectNodes(root, parentById);
+  const { nodes, parentById } = 'nodes' in source ? source : collectNodes(source);
   const functions = collectFunctions(nodes, parentById, options);
   const knownCallableNames = new Set(functions.map((fn) => fn.name));
   const assignments = collectAssignments(nodes, options);
@@ -301,14 +309,15 @@ export function synthesizeCallableFlowCaptures(
   return out;
 }
 
-/** Every named node in document order; also records each one's parent into
- *  `parentById` (see `ValueBindingIndex.parentById`). */
-function collectNodes(root: SyntaxNode, parentById: Map<number, SyntaxNode>): SyntaxNode[] {
-  const out: SyntaxNode[] = [];
+/** Providers without a shared walk need only the nodes and parents. */
+function collectNodes(root: SyntaxNode) {
+  const nodes: SyntaxNode[] = [];
+  const parentById = new Map<number, SyntaxNode>();
   const stack: SyntaxNode[] = [root];
   while (stack.length > 0) {
     const node = stack.pop()!;
-    out.push(node);
+    nodes.push(node);
+    if (node.namedChildCount === 0) continue;
     const children = node.namedChildren;
     for (let i = children.length - 1; i >= 0; i--) {
       const child = children[i];
@@ -317,7 +326,7 @@ function collectNodes(root: SyntaxNode, parentById: Map<number, SyntaxNode>): Sy
       stack.push(child);
     }
   }
-  return out;
+  return { nodes, parentById };
 }
 
 function collectFunctions(
@@ -510,12 +519,14 @@ function buildValueBindingIndex(
   for (const owner of formalByOwner.keys()) if (owner !== undefined) anchorIds.add(owner);
   return {
     assignmentRegionIdsByName,
+    qualifiedStoreNames: new Set(),
     memberStoreRegionIdsByName,
     formalByOwner,
     formalNames,
     signatureByNameAndRegion,
     anchorIds,
     parentById,
+    functionOwnerById,
     nearestAnchorById: new Map(),
     terminalIdentifierById,
     identifierLeavesById: new Map(),
@@ -899,13 +910,25 @@ function emitAssignmentFact(
   options: CallableFlowCaptureOptions,
   out: CaptureMatch[],
 ): void {
-  const destination = operandSyntax(
+  const written = operandSyntax(
     assignment.destination,
     options,
     options.bindingNodeTypes.has(assignment.container.type),
   );
   const source = operandSyntax(assignment.source, options, false, undefined, valueBindings);
-  if (destination === undefined || source === undefined) return;
+  if (written === undefined || source === undefined) return;
+  // A write to a qualified variable and an invocation of it must share
+  // the declaring scope. An ordinary object field stays a member store.
+  const destination = asValueBinding(written, assignment.destination, options);
+  // An assignment (unlike a declaration) can write through a bare name
+  // to an enclosing namespace. The scope pass checks its exact owner.
+  if (
+    destination.expressionKind === 'binding' &&
+    options.assignmentNodeTypes.has(assignment.container.type) &&
+    options.callableReferenceNodeTypes
+  ) {
+    valueBindings.qualifiedStoreNames.add(destination.name);
+  }
 
   const signature =
     options.expectedSignature?.(assignment.container, assignment.destination) ??
@@ -985,6 +1008,7 @@ function emitAssignmentFact(
     const match: Record<string, ReturnType<typeof nodeToCapture>> = {
       '@callable-flow.seed': nodeToCapture('@callable-flow.seed', assignment.container),
       '@callable-flow.destination': operandCapture('@callable-flow.destination', destination),
+      ...(destination.callableReference ? operandMetadataCaptures('destination', destination) : {}),
       '@callable-flow.target': operandCapture('@callable-flow.target', flowSource),
       '@callable-flow.target-name': syntheticCapture(
         '@callable-flow.target-name',
@@ -1042,6 +1066,81 @@ function emitFormalFacts(
   }
 }
 
+/** Only nonlocal bindings can supply a qualified callee. Skip over
+ * unrelated locals and leave the exact owner lookup to the scope pass. */
+function hasCalleeBinding(
+  call: SyntaxNode,
+  callee: OperandSyntax,
+  bindings: ValueBindingIndex,
+  options: CallableFlowCaptureOptions,
+): boolean {
+  const { name } = callee;
+  if (!callee.callableReference) return isVisibleValueBinding(call, name, bindings, options);
+  if (bindings.qualifiedStoreNames.has(name)) return true;
+  const assignments = bindings.assignmentRegionIdsByName.get(name);
+  const signatures = bindings.signatureByNameAndRegion.get(name);
+  if (!assignments && !signatures) return false;
+  let node = nearestAnchor(call, bindings);
+  while (node !== null) {
+    if (countOperandNodeVisits) qualifiedAnchorVisits++;
+    const owner = nearestFunctionOwner(
+      node,
+      bindings.parentById,
+      bindings.functionOwnerById,
+      options,
+    );
+    if (!owner && (assignments?.has(node.id) || signatures?.has(node.id))) return true;
+    // No binding inside this function can supply a qualified name. Jump
+    // past the whole function, even when every block shadows the callee.
+    node = nearestAnchor(parentOf(owner ?? node, bindings), bindings);
+  }
+  return false;
+}
+
+/** Strip extras using the grammar's token boundaries. A comment can
+ * contain separators, and a separator can precede the first identifier. */
+function qualifiedTokens(node: SyntaxNode): string {
+  const parts: string[] = [];
+  const pending = [node];
+  for (let part = pending.pop(); part; part = pending.pop()) {
+    if (part.isExtra) continue;
+    if (part.childCount === 0) parts.push(part.text);
+    else {
+      const children = part.children;
+      for (let i = children.length - 1; i >= 0; i--) pending.push(children[i]);
+    }
+  }
+  return parts.join('');
+}
+
+function invokeBinding(
+  callee: OperandSyntax,
+  node: SyntaxNode,
+  options: CallableFlowCaptureOptions,
+  isBinding: boolean,
+  knownCallableNames: ReadonlySet<string>,
+): OperandSyntax {
+  if (!isBinding)
+    return knownCallableNames.has(callee.name) ? asCallableDesignator(callee) : callee;
+  return asValueBinding(callee, node, options);
+}
+
+function asValueBinding(
+  operand: OperandSyntax,
+  node: SyntaxNode,
+  options: CallableFlowCaptureOptions,
+): OperandSyntax {
+  if (!operand.callableReference) return operand;
+  // A root-qualified reference may have just one identifier leaf.
+  const written = operand.qualifiedName ?? coreOperandNode(node, options).text;
+  const raw = written.includes('/') ? qualifiedTokens(coreOperandNode(node, options)) : written;
+  return {
+    ...operand,
+    expressionKind: 'binding',
+    qualifiedName: (options.normalizeQualifiedName?.(raw) ?? raw).replace(/\s+/g, ''),
+  };
+}
+
 function emitCallFacts(
   call: SyntaxNode,
   knownCallableNames: ReadonlySet<string>,
@@ -1064,8 +1163,15 @@ function emitCallFacts(
     directCallMemberParts(call, valueBindings, options) ??
     memberParts(calleeNode, valueBindings, options);
   const callee = operandSyntax(calleeNode, options, false, undefined, valueBindings);
+  // A call/new/composite result is a produced value. Its terminal identifier
+  // may be a visible value binding (`f(v)(2)` → `v`) but is not the callee
+  // cell; treating it as one mints an outer invoke that shares a start
+  // position with the inner call and drops the inner CALLS edge (#4739).
+  // Subscripts (`tbl[i]()`) and identifier cells (`fn(2)`) stay eligible.
   const calleeIsValueBinding =
-    callee !== undefined && isVisibleValueBinding(call, callee.name, valueBindings, options);
+    callee !== undefined &&
+    hasCalleeBinding(call, callee, valueBindings, options) &&
+    !producesOtherValue(coreOperandNode(calleeNode, options), options);
   // A direct callee NAME exists only when the call spells its callee as a
   // designator (`f(x)`, `ns.f(x)`). A receiver-less member (Zig's decl
   // literal `.init(x)`, whose receiver is an inferred type) or a computed
@@ -1204,10 +1310,13 @@ function emitCallFacts(
 
   if (callee === undefined) return;
   if (callee.indirection > 0 || calleeIsValueBinding) {
-    const invokeCallee =
-      !calleeIsValueBinding && knownCallableNames.has(callee.name)
-        ? asCallableDesignator(callee)
-        : callee;
+    const invokeCallee = invokeBinding(
+      callee,
+      calleeNode,
+      options,
+      calleeIsValueBinding,
+      knownCallableNames,
+    );
     emitInvoke(callSite, invokeCallee, 'indirect', args.length, out, options);
   }
 }
@@ -1258,7 +1367,15 @@ function emitInvoke(
       '@reference.name': operandCapture('@reference.name', callee),
       '@reference.arity': syntheticCapture('@reference.arity', call, String(arity)),
     });
-  } else if (options.emitCanonicalInvokeReference === true) {
+  } else if (
+    options.emitCanonicalInvokeReference === true &&
+    (callee.expressionKind !== 'binding' ||
+      callee.wrapped ||
+      !callee.qualifiedName ||
+      callee.qualifiedName === '.' + callee.name)
+  ) {
+    // Only direct multi-segment callees already carry a qualified reference.
+    // A wrapper hides the designator from the ordinary call query.
     out.push({
       '@reference.call.free': nodeToCapture('@reference.call.free', call),
       '@reference.name': operandCapture('@reference.name', callee),
@@ -1451,15 +1568,13 @@ function operandSyntax(
   }
   const isQualified =
     id.id !== node.id && hasMultipleIdentifierLeaves(node, options, bindings?.identifierLeavesById);
-  const valueProducingExpression = /call|invocation|creation|new_expression|composite_literal/.test(
-    node.type,
-  );
+  const valueProducingExpression = isValueProducingExpression(node);
   return {
     name: id.text,
     node: id,
     indirection,
     addressOf,
-    ...(isQualified ? { qualifiedName: node.text } : {}),
+    ...(isQualified ? { qualifiedName: node.text, wrapped: node.id !== input.id } : {}),
     directDesignator:
       options.identifierNodeTypes.has(node.type) ||
       (!isQualified && singleNameText === id.text) ||
@@ -1479,12 +1594,37 @@ function asCallableDesignator(operand: OperandSyntax): OperandSyntax {
   return { ...operand, expressionKind: 'callable-designator' };
 }
 
+/** Strip paren/await/pointer wrappers so the remaining node is what
+ *  `operandSyntax` classifies as the callee expression. */
+function coreOperandNode(input: SyntaxNode, options: CallableFlowCaptureOptions): SyntaxNode {
+  let node = input;
+  for (let guard = 0; guard < 16; guard++) {
+    if (options.functionNodeTypes.has(node.type)) return node;
+    const wrapped = wrappedExpression(node);
+    if (wrapped === null) break;
+    node = wrapped;
+  }
+  return node;
+}
+
+/** A result that is not its own argument handed back, as a provider's cast or forward is. */
+function producesOtherValue(node: SyntaxNode, options: CallableFlowCaptureOptions): boolean {
+  return isValueProducingExpression(node) && options.returnsItsCallable?.(node) !== true;
+}
+
+/** Call/new/composite nodes yield a value; their inner identifier is not a callee cell. */
+function isValueProducingExpression(node: SyntaxNode): boolean {
+  return /call|invocation|creation|new_expression|composite_literal/.test(node.type);
+}
+
 function wrappedExpression(node: SyntaxNode): SyntaxNode | null {
-  const field =
-    node.childForFieldName('argument') ??
-    node.childForFieldName('expression') ??
-    node.childForFieldName('value');
-  if (field !== null && field.id !== node.id && node.namedChildCount === 1) return field;
+  if (node.namedChildCount === 1) {
+    const field =
+      node.childForFieldName('argument') ??
+      node.childForFieldName('expression') ??
+      node.childForFieldName('value');
+    if (field !== null && field.id !== node.id) return field;
+  }
   // `await` is a wrapper, not a callee: tree-sitter-typescript parses
   // `await f<T>(x)` as `call_expression(function: await_expression(f), …)`,
   // and `await_expression` carries its operand without a field name, so the
@@ -1504,10 +1644,18 @@ function wrappedExpression(node: SyntaxNode): SyntaxNode | null {
 }
 
 function unaryOperator(node: SyntaxNode): string | undefined {
-  for (const child of node.children) {
-    if (child.text === '&' || child.text === '*') return child.text;
+  // For short operands, skip child wrappers when no operator is present.
+  // Scanning entire nested arguments at every level would be quadratic.
+  const raw = node.text;
+  if (raw.length <= 64) {
+    if (countOperandNodeVisits) operatorScanLength += raw.length;
+    if (!raw.includes('&') && !raw.includes('*')) return undefined;
   }
-  const trimmed = node.text.trimStart();
+  for (const child of node.children) {
+    const text = child.text;
+    if (text === '&' || text === '*') return text;
+  }
+  const trimmed = raw.trimStart();
   if (trimmed.startsWith('&')) return '&';
   if (trimmed.startsWith('*')) return '*';
   return undefined;
@@ -1574,16 +1722,24 @@ function bindingIdentifier(
 
 /** Operation count for the depth-linearity test (test hook). */
 let operandNodeVisits = 0;
+let operatorScanLength = 0;
+let qualifiedAnchorVisits = 0;
 let countOperandNodeVisits = false;
 
-/** Subtree nodes the operand search has entered since the last reset. */
-export function getCallableFlowCaptureStats(): { operandNodeVisits: number } {
-  return { operandNodeVisits };
+/** Nodes visited and total length of the spans searched for unary operators. */
+export function getCallableFlowCaptureStats(): {
+  operandNodeVisits: number;
+  operatorScanLength: number;
+  qualifiedAnchorVisits: number;
+} {
+  return { operandNodeVisits, operatorScanLength, qualifiedAnchorVisits };
 }
 
 /** Clear counters; tests opt in with `true` and disable again in `finally`. */
 export function resetCallableFlowCaptureStats(enabled = false): void {
   operandNodeVisits = 0;
+  operatorScanLength = 0;
+  qualifiedAnchorVisits = 0;
   countOperandNodeVisits = enabled;
 }
 

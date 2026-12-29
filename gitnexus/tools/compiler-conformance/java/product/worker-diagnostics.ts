@@ -1,11 +1,10 @@
+import { bundledParseWorker } from '../../bundled-worker.mjs';
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-const DIST_WORKER = fileURLToPath(
-  new URL('../../../../dist/core/ingestion/workers/parse-worker.js', import.meta.url),
-);
+const DIST_WORKER = fileURLToPath(bundledParseWorker);
 it('includes the source path in embedded-NUL warnings', { timeout: 20_000 }, async () => {
   const filePath = 'src/NullByteDemo.java';
   const source = 'public interface Demo { /** embedded \0 */ void after(); }';

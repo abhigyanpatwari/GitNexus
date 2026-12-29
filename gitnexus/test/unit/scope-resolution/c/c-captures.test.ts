@@ -306,7 +306,7 @@ describe('emitCScopeCaptures — arity metadata', () => {
     expect(types).toEqual(['int', 'double']);
     expect(JSON.parse(m!['@declaration.parameter-type-classes'].text)).toEqual([
       { base: 'int', cv: 'none', indirection: 'value', pointerDepth: 0 },
-      { base: 'double', cv: 'none', indirection: 'value', pointerDepth: 0 },
+      { base: 'double', cv: 'none', indirection: 'value', pointerDepth: 0, typeIdentity: 'float' },
     ]);
   });
 

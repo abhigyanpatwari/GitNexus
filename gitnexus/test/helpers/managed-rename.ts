@@ -5,7 +5,7 @@ import path from 'node:path';
 import { runPipelineFromRepo } from '../../src/core/ingestion/pipeline.js';
 import { renameSymbol } from '../../src/mcp/local/rename/rename-plan.js';
 
-export function managedRename(roots: string[]) {
+export function managedRename(roots: string[], parseWorkerUrl?: URL) {
   async function fixture(
     files: Record<string, string>,
     name = 'target',
@@ -18,6 +18,7 @@ export function managedRename(roots: string[]) {
       Object.entries(files).map(([file, content]) => fs.writeFile(path.join(root, file), content)),
     );
     const result = await runPipelineFromRepo(root, () => undefined, {
+      parseWorkerUrl,
       workerPoolSize: 1,
       skipGraphPhases: true,
     });

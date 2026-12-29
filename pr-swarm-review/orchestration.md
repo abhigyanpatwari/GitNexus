@@ -52,6 +52,20 @@ Each lane's full spec is its persona file under `pr-swarm-review/personas/`.
 "Required corrections before posting" section is non-empty. Revise and re-run lane 7 until
 that section is empty.
 
+## Domain specialists
+
+After lanes 1–2, use the trusted [specialist briefs](../.claude/skills/gitnexus-review/references/specialists.md)
+to assign one owner per changed contract. Keep assignments made by a parent review.
+Give lanes 3–6 the briefs that fit their work. For example, lane 4 checks the compiler
+test oracle and lane 5 checks permissions.
+
+In Swarm mode, dispatch a fresh read-only reviewer for each remaining distinct question
+alongside lanes 3–6, such as language semantics for each changed provider. In Solo mode
+or when dispatch is unavailable, perform those checks within the closest lane.
+Use the pinned diff, related callers and neutral facts. Reconcile the evidence before
+synthesis and include verified effects and coverage gaps in sections 8–10. Lane 7
+checks those claims. The seven lanes and read-only rules apply throughout.
+
 ## Required repo docs
 
 Read these first when present; if missing, note it and use the closest available guidance:

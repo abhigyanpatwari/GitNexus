@@ -29,7 +29,10 @@ import {
   type HeritageSubstitutions,
 } from '../../heritage-substitutions.js';
 import {
+  EdgeConfidence,
+  declarationSlotsAt,
   makeScopeId,
+  typeBindingTakeoverAt,
   type CallResultAssignmentSite,
   type ParsedFile,
   type GroupedImportKind,
@@ -38,7 +41,9 @@ import {
   type Scope,
   type ScopeId,
   type SymbolDefinition,
+  type TypeBindingTakeover,
   type TypeRef,
+  type Range,
 } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import { GraphReferenceIntegrityError } from '../../../graph/relationship-integrity.js';
@@ -52,6 +57,8 @@ import { extractParsedFile } from '../../scope-extractor-bridge.js';
 import { finalizeScopeModel } from '../../finalize-orchestrator.js';
 import { resolveReferenceSites, type ResolveStats } from '../../resolve-references.js';
 import {
+  canCacheLookupsWith,
+  indexSafeSourceBindingRecorder,
   sourceBindingForDefinition,
   type SourceBindingRecorder,
   type SourceBindingResolution,
@@ -96,12 +103,14 @@ import {
   emitReceiverBoundCalls,
   MAX_INTERFACE_DISPATCH_FANOUT,
 } from '../passes/receiver-bound-calls.js';
-import { emitFreeCallFallback } from '../passes/free-call-fallback.js';
+import { emitFreeCallFallback, type PublishedFreeCallSite } from '../passes/free-call-fallback.js';
 import {
   emitPropertyDispatchCalls,
   MAX_PROPERTY_DISPATCH_FANOUT,
 } from '../passes/property-dispatch.js';
+import { propertyDispatchBudget } from '../property-dispatch-budget.js';
 import { emitReferencesViaLookup } from '../graph-bridge/references-to-edges.js';
+import { fromInheritanceSites } from '../reference-site-skip.js';
 import {
   buildPropertyNameIndex,
   emitUniqueNamePropertyAccesses,
@@ -145,28 +154,86 @@ import { isDebugHeapEnabled, logHeapProbe } from '../../utils/heap-probe.js';
 import { parseTruthyEnv } from '../../utils/env.js';
 import { callResultBindingKey, selectedCallKey } from '../passes/provider-call-outcome.js';
 
-function setCallResultBinding(scope: Scope, name: string, returned: TypeRef | undefined): boolean {
-  const bindings = scope.typeBindings as Map<string, TypeRef>;
-  if (returned === undefined) return bindings.delete(name);
-  const binding: TypeRef = {
-    rawName: returned.rawName,
-    ...(returned.declaredSpelling !== undefined
-      ? { declaredSpelling: returned.declaredSpelling }
-      : {}),
-    declaredAtScope: returned.declaredAtScope,
-    ...(returned.lookupPosition !== undefined ? { lookupPosition: returned.lookupPosition } : {}),
-    source: 'assignment-inferred',
-  };
-  const previous = bindings.get(name);
-  if (
+function sameCallResultBinding(previous: TypeRef | undefined, binding: TypeRef): boolean {
+  return (
     previous?.rawName === binding.rawName &&
     previous.declaredSpelling === binding.declaredSpelling &&
     previous.declaredAtScope === binding.declaredAtScope &&
     previous.source === binding.source &&
     previous.lookupPosition?.startLine === binding.lookupPosition?.startLine &&
     previous.lookupPosition?.startCol === binding.lookupPosition?.startCol
-  )
-    return false;
+  );
+}
+
+/**
+ * The assignment declares a name that owns only a span of its scope (#4483):
+ * its result is the fact of that declaration's takeover, never the scope's
+ * fact (a parameter's, say). Returns `undefined` when it is no such declaration.
+ */
+function setTakeoverCallResultBinding(
+  scope: Scope,
+  name: string,
+  callSite: Range,
+  binding: TypeRef | undefined,
+): boolean | undefined {
+  const takeovers = scope.typeBindingTakeovers?.get(name) as TypeBindingTakeover[] | undefined;
+  if (takeovers === undefined) return undefined;
+  const slots = declarationSlotsAt(takeovers, callSite);
+  if (slots === undefined) {
+    // No declaration holds the call. Inside a takeover's span the scope-wide
+    // fact is not what the name means there, so leave it alone rather than
+    // let the result leak to the rest of the scope; outside every span the
+    // scope-wide fact is the one to update.
+    const at = { startLine: callSite.startLine, startCol: callSite.startCol };
+    return typeBindingTakeoverAt(scope, name, at) === undefined ? undefined : false;
+  }
+  // Every span of that declaration takes the result: one confined to a branch
+  // arm also continues after the branch.
+  let changed = false;
+  for (const i of slots) {
+    const takeover = takeovers[i];
+    if (
+      binding === undefined
+        ? takeover.type === undefined
+        : sameCallResultBinding(takeover.type, binding)
+    )
+      continue;
+    takeovers[i] = {
+      from: takeover.from,
+      ...(takeover.until ? { until: takeover.until } : {}),
+      declaration: takeover.declaration,
+      ...(binding ? { type: { ...binding, bindingRange: takeover.declaration } } : {}),
+    };
+    changed = true;
+  }
+  return changed;
+}
+
+function setCallResultBinding(
+  scope: Scope,
+  name: string,
+  returned: TypeRef | undefined,
+  callSite: Range,
+): boolean {
+  const bindings = scope.typeBindings as Map<string, TypeRef>;
+  const binding: TypeRef | undefined =
+    returned === undefined
+      ? undefined
+      : {
+          rawName: returned.rawName,
+          ...(returned.declaredSpelling !== undefined
+            ? { declaredSpelling: returned.declaredSpelling }
+            : {}),
+          declaredAtScope: returned.declaredAtScope,
+          ...(returned.lookupPosition !== undefined
+            ? { lookupPosition: returned.lookupPosition }
+            : {}),
+          source: 'assignment-inferred',
+        };
+  const takeover = setTakeoverCallResultBinding(scope, name, callSite, binding);
+  if (takeover !== undefined) return takeover;
+  if (binding === undefined) return bindings.delete(name);
+  if (sameCallResultBinding(bindings.get(name), binding)) return false;
   bindings.set(name, binding);
   return true;
 }
@@ -189,7 +256,7 @@ function applySelectedCallResultBinding(
     selected == null || returned === undefined || assignment.element === undefined
       ? returned
       : elementType?.(selected, returned, assignment.element, indexes);
-  return setCallResultBinding(scope, assignment.lhs, bound);
+  return setCallResultBinding(scope, assignment.lhs, bound, assignment.callSite);
 }
 
 /**
@@ -313,11 +380,16 @@ export function applyPreciseCallResultBindings(
           continue;
       }
       if (
-        setCallResultBinding(scope, assignment.lhs, {
-          ...returned.type,
-          declaredAtScope: assignment.inScope,
-          lookupPosition: undefined,
-        })
+        setCallResultBinding(
+          scope,
+          assignment.lhs,
+          {
+            ...returned.type,
+            declaredAtScope: assignment.inScope,
+            lookupPosition: undefined,
+          },
+          assignment.callSite,
+        )
       )
         updated++;
     }
@@ -384,9 +456,26 @@ function emitInheritanceEdgeDirect(
     sourceId: callerGraphId,
     targetId: targetGraphId,
     type: edgeType,
-    confidence: 0.85,
+    confidence: EdgeConfidence.resolvedInheritance,
     reason: 'scope-resolution: inherits',
   });
+}
+
+function refineImportedReferences(
+  files: ParsedFile[],
+  scopes: ScopeResolutionIndexes,
+  provider: ScopeResolver,
+  fileContents: () => ReadonlyMap<string, string>,
+): ScopeResolutionIndexes {
+  const replacements = provider.refineImportedReferences?.(files, scopes, fileContents());
+  if (!replacements?.size) return scopes;
+  const refine = (site: ReferenceSite) => replacements.get(site) ?? site;
+  for (const [index, file] of files.entries()) {
+    if (file.referenceSites.some((site) => replacements.has(site))) {
+      files[index] = { ...file, referenceSites: file.referenceSites.map(refine) };
+    }
+  }
+  return { ...scopes, referenceSites: Object.freeze(scopes.referenceSites.map(refine)) };
 }
 
 /**
@@ -617,6 +706,29 @@ function preEmitInheritanceEdges(
   return handledSites;
 }
 
+function emitStructuralMethodImplementations(
+  graph: KnowledgeGraph,
+  nodeLookup: ReturnType<typeof buildGraphNodeLookup>,
+  matches: ReadonlyMap<SymbolDefinition, ReadonlySet<SymbolDefinition>> | undefined,
+): void {
+  matches?.forEach((contracts, method) => {
+    const sourceId = resolveDefGraphId(method.filePath, method, nodeLookup);
+    if (!sourceId) return;
+    for (const contract of contracts) {
+      const targetId = resolveDefGraphId(contract.filePath, contract, nodeLookup);
+      if (!targetId) continue;
+      graph.addRelationship({
+        id: generateId('METHOD_IMPLEMENTS', `${sourceId}->${targetId}`),
+        sourceId,
+        targetId,
+        type: 'METHOD_IMPLEMENTS',
+        confidence: EdgeConfidence.methodImplementationMatch,
+        reason: '',
+      });
+    }
+  });
+}
+
 /**
  * Emit language-inferred structural interface implementations before MRO and
  * interface dispatch are built. Languages such as Go do not declare
@@ -668,7 +780,7 @@ function emitDetectedInterfaceImplementations(
         sourceId,
         targetId,
         type: 'IMPLEMENTS',
-        confidence: 0.85,
+        confidence: EdgeConfidence.interfaceImplementation,
         // The receiver form rides in `reason` because relationships carry no
         // arbitrary properties — adding one would change the relation DDL and
         // move SCHEMA_FINGERPRINT, forcing a full re-analyze for a fact that a
@@ -683,6 +795,8 @@ function emitDetectedInterfaceImplementations(
       });
     }
   }
+
+  emitStructuralMethodImplementations(graph, nodeLookup, detected.methodImplementations);
 
   // The interfaces this provider could not decide. They mint no edges — they
   // exist so a query can report a lower bound instead of a confident zero
@@ -706,6 +820,7 @@ interface RunScopeResolutionInput {
     readonly indexes: ScopeResolutionIndexes;
     readonly referenceBindings: ReadonlyMap<ReferenceSite, SourceBindingResolution>;
   }) => void;
+  readonly onFreeCallSite?: (site: PublishedFreeCallSite) => void;
   readonly graph: KnowledgeGraph;
   /**
    * Semantic model populated by the legacy `parse` phase. Scope-
@@ -869,11 +984,12 @@ interface RunScopeResolutionStats {
   readonly referenceEdgesEmitted: number;
   readonly referenceSkipped: number;
   /**
-   * Property-dispatch keys dropped for exceeding the fan-out cap. Non-zero
-   * means member calls through those keys got NO synthesized CALLS — the
-   * #2437 false-safe gap for exactly those keys (names are in the warn log).
+   * Distinct property keys that exceeded the fan-out cap or per-key budget.
+   * Registrations alone can exceed the cap even if no call is eligible.
    */
   readonly propertyDispatchSkippedKeys: number;
+  /** Candidate call-target pairs omitted at eligible sites by either limit (#2437). */
+  readonly propertyDispatchSkippedEdgePairs: number;
   /** Cross-file value references resolved through finalized import bindings. */
   readonly importedValueRefEdges: number;
   /**
@@ -938,11 +1054,30 @@ interface RunScopeResolutionStats {
   readonly callSummaries: readonly CallSummary[];
 }
 
+/** What a reference site is recorded as until a pass binds it. */
+const unresolvedBinding = (): SourceBindingResolution => ({
+  status: 'unresolved',
+  targetDefIds: [],
+  basis: 'unresolved',
+});
+
 /** Leave room for call indexes and PDG rows after the last bulk scope read.
  * The rc.247 reproduction entered emission with over 75% of its 2 GiB heap in use. */
 function scopeEmitNeedsHeapHeadroom(): boolean {
   const { used_heap_size, heap_size_limit } = v8.getHeapStatistics();
   return used_heap_size >= heap_size_limit * 0.7;
+}
+
+/** Filter a recorder without losing whether it is safe under cached lookups. */
+function forwardSourceBindings(
+  record: SourceBindingRecorder | undefined,
+  accepts: (site: ReferenceSite) => boolean,
+): SourceBindingRecorder | undefined {
+  if (record === undefined) return undefined;
+  const forward: SourceBindingRecorder = (site, binding) => {
+    if (accepts(site)) record(site, binding);
+  };
+  return canCacheLookupsWith(record) ? indexSafeSourceBindingRecorder(forward) : forward;
 }
 
 export function runScopeResolution(
@@ -955,12 +1090,6 @@ export function runScopeResolution(
   const resolutionOutcomes: ResolutionOutcome[] = [];
   const referenceBindings =
     input.onResolved === undefined ? undefined : new Map<ReferenceSite, SourceBindingResolution>();
-  const recordSourceBinding: SourceBindingRecorder | undefined =
-    referenceBindings === undefined
-      ? undefined
-      : (site, binding) => {
-          referenceBindings.set(site, binding);
-        };
   const undecidedSatisfaction: UndecidedSatisfaction[] = [];
   const recordResolutionOutcome: ResolutionOutcomeRecorder = (outcome) => {
     resolutionOutcomes.push(outcome);
@@ -1075,6 +1204,24 @@ export function runScopeResolution(
       );
     }
   }
+  const requestedSites = provider.postResolutionBindingSites
+    ? new Set(provider.postResolutionBindingSites(parsedFiles))
+    : undefined;
+  const providerBindings = requestedSites?.size
+    ? new Map<ReferenceSite, SourceBindingResolution>()
+    : undefined;
+  // A provider-only recorder copies requested bindings into its own map, so
+  // it must not cost every reference in the pass its cached name lookups.
+  const recordSourceBinding: SourceBindingRecorder | undefined =
+    referenceBindings === undefined
+      ? providerBindings &&
+        indexSafeSourceBindingRecorder((site, binding) => {
+          if (requestedSites?.has(site)) providerBindings.set(site, binding);
+        })
+      : (site, binding) => {
+          referenceBindings.set(site, binding);
+          if (providerBindings && requestedSites?.has(site)) providerBindings.set(site, binding);
+        };
   if (PROF && preExtracted !== undefined) {
     logger.warn(`[scope-resolution prof] pre-extracted hits: ${preExtractedHits}/${files.length}`);
   }
@@ -1111,6 +1258,7 @@ export function runScopeResolution(
       referenceEdgesEmitted: 0,
       referenceSkipped: 0,
       propertyDispatchSkippedKeys: 0,
+      propertyDispatchSkippedEdgePairs: 0,
       importedValueRefEdges: 0,
       uniqueNamePropertyEdges: 0,
       uniqueNamePropertyAmbiguous: 0,
@@ -1149,6 +1297,7 @@ export function runScopeResolution(
       referenceEdgesEmitted: 0,
       referenceSkipped: 0,
       propertyDispatchSkippedKeys: 0,
+      propertyDispatchSkippedEdgePairs: 0,
       importedValueRefEdges: 0,
       uniqueNamePropertyEdges: 0,
       uniqueNamePropertyAmbiguous: 0,
@@ -1217,7 +1366,7 @@ export function runScopeResolution(
     scopeStorePath !== undefined &&
     input.onResolved === undefined &&
     !parseTruthyEnv(process.env.INGESTION_EMIT_SCOPES);
-  const finalized = finalizeScopeModel(parsedFiles, {
+  const extracted = finalizeScopeModel(parsedFiles, {
     spillableScopeTree: forceScopeSpill || allowPressureSpill,
     moduleExports: provider.moduleExports,
     hooks: {
@@ -1282,16 +1431,12 @@ export function runScopeResolution(
       wildcardReexportExcludedNames: provider.wildcardReexportExcludedNames,
     },
   });
+  const finalized = refineImportedReferences(parsedFiles, extracted, provider, getFileContents);
   // Import-visible namespaces are bindings: publish them before the first pass
   // that reads one (inheritance resolution below).
   provider.populateImportNamespaces?.(parsedFiles, finalized);
   if (referenceBindings !== undefined) {
-    for (const site of finalized.referenceSites)
-      referenceBindings.set(site, {
-        status: 'unresolved',
-        targetDefIds: [],
-        basis: 'unresolved',
-      });
+    for (const site of finalized.referenceSites) referenceBindings.set(site, unresolvedBinding());
   }
   logHeapProbe('sr-post-finalize', `lang=${provider.language}`);
   // `export *` collisions the shared finalize refused to bind (WS1 C2). Recorded
@@ -1413,14 +1558,13 @@ export function runScopeResolution(
 
   // Replace the empty MethodDispatchIndex that finalizeScopeModel
   // builds by design with the populated one derived from the
-  // language's MRO, and install the provider's namespace exports. Spread
-  // produces a fresh `ScopeResolutionIndexes` instead of mutating the
-  // finalized result through an `as` cast — every member is written here,
-  // once, and downstream passes get an object whose readonly guarantees
-  // match the type system.
+  // language's MRO, and install the provider's namespace exports. The
+  // run owns this copy. Keep its identity stable after providers attach
+  // facts keyed by the index, even when they add dependent references.
   const sourceResolverForFile = input.sourceResolverForFile;
-  const indexes: ScopeResolutionIndexes = {
+  const indexes = {
     ...finalized,
+    namespaceReceiverPaths: provider.namespaceReceiverPaths,
     // Keep all files available through lexical and import bindings. Name-only
     // guesses see the same file universe as the pass's own language.
     nameFallbackFiles:
@@ -1434,7 +1578,7 @@ export function runScopeResolution(
     ...(workspaceIndex.namespaceExportsByFile === undefined
       ? {}
       : { namespaceExportsByFile: workspaceIndex.namespaceExportsByFile }),
-  };
+  } satisfies ScopeResolutionIndexes;
 
   // Complete implicit namespace visibility and refine provider-owned type facts
   // before return propagation. New bindings use bindingAugmentations; existing
@@ -1445,6 +1589,27 @@ export function runScopeResolution(
       treeCache,
       resolutionConfig,
     });
+  }
+
+  const providerFiles = indexes.nameFallbackFiles;
+  const dependentSites = provider.resolveDependentReferences?.(
+    providerFiles ? parsedFiles.filter((file) => providerFiles.has(file.filePath)) : parsedFiles,
+    indexes,
+    workspaceIndex,
+    allFilePaths,
+  );
+  if (dependentSites?.size) {
+    for (const [i, file] of parsedFiles.entries()) {
+      const referenceSites = dependentSites.get(file.filePath);
+      if (!referenceSites) continue;
+      parsedFiles[i] = { ...file, referenceSites };
+      // A site the hook added is no finalized site: record it as every other site
+      // starts, so that a pass which leaves it unbound still leaves a record.
+      if (referenceBindings === undefined) continue;
+      for (const site of referenceSites)
+        if (!referenceBindings.has(site)) referenceBindings.set(site, unresolvedBinding());
+    }
+    indexes.referenceSites = parsedFiles.flatMap((file) => file.referenceSites);
   }
 
   const hasHeritageBindings = input.heritageSubstitutions?.hasBindings;
@@ -1619,16 +1784,17 @@ export function runScopeResolution(
   // chain can consume a selected result even without an assignment.
   const receiverCallSite = provider.receiverCallSite;
   const callResultFiles = new Set<string>();
-  if (receiverCallSite !== undefined) {
+  if (receiverCallSite !== undefined || provider.callResultElementType !== undefined) {
     for (const file of parsedFiles) {
       if (
         file.callResultAssignmentSites?.some((site) => !refusedCallResultSites.has(site)) ||
-        file.referenceSites.some(
-          (site) =>
-            site.kind === 'call' &&
-            site.explicitReceiver !== undefined &&
-            receiverCallSite(site, indexes) !== undefined,
-        )
+        (receiverCallSite !== undefined &&
+          file.referenceSites.some(
+            (site) =>
+              site.kind === 'call' &&
+              site.explicitReceiver !== undefined &&
+              receiverCallSite(site, indexes) !== undefined,
+          ))
       ) {
         callResultFiles.add(file.filePath);
       }
@@ -1656,6 +1822,19 @@ export function runScopeResolution(
       }
     }
   }
+  // An argument declaration can acquire a type before a call is rejected.
+  // Only release that declaration, never a binding for the call's return.
+  const onInferredArgument = (key: string, name: string, type: TypeRef): void => {
+    for (const assignment of assignmentsByProducer.get(key) ?? []) {
+      if (assignment.lhs !== name || assignment.element === undefined) continue;
+      const binding = callResultBindingKey(assignment.inScope, name);
+      if (callResultProducers?.get(binding) !== assignment) continue;
+      const scope = indexes.scopeTree.getScope(assignment.inScope);
+      if (!scope) continue;
+      setCallResultBinding(scope, name, type, assignment.callSite);
+      callResultProducers.delete(binding);
+    }
+  };
   const onSelectedCall =
     selectedCalls === undefined
       ? undefined
@@ -1696,17 +1875,20 @@ export function runScopeResolution(
     scopes: indexes,
     providers: registryProviders,
     qualifiedTypeMemberKind: provider.qualifiedTypeMemberKind,
+    typeReferenceBindings: provider.bindTypeReferences?.(
+      parsedFiles,
+      indexes,
+      input.resolutionConfig,
+    ),
+    recordResolutionOutcome,
     isNamespaceMemberVisible:
       memberVisibleToQualifier === undefined
         ? undefined
         : (member) => memberVisibleToQualifier({ member }),
-    recordSourceBinding:
-      recordSourceBinding === undefined
-        ? undefined
-        : (site, binding) => {
-            // Inheritance already passed through its qualified/provider-aware seam.
-            if (site.kind !== 'inherits') recordSourceBinding(site, binding);
-          },
+    recordSourceBinding: forwardSourceBindings(recordSourceBinding, (site) => {
+      // Inheritance already passed through its qualified/provider-aware seam.
+      return site.kind !== 'inherits';
+    }),
     ownedMembersByOwner: (ownerDefId, memberName) =>
       lookupOwnedMembersByOwner(readonlyModel, ownerDefId, memberName),
   });
@@ -1761,6 +1943,15 @@ export function runScopeResolution(
   }
 
   probeEmit('locals-end', `localValues=${functionLocalValueDefIds.size}`);
+  // Preserve the full call span before edge deduplication. Nested calls can
+  // share their start, and a collapsed edge has no position at all.
+  const resolvedCallSites =
+    !callableFlowOnly &&
+    indexes.referenceSites.some(
+      (site) => site.kind === 'value-ref' && site.propertyKey !== undefined,
+    )
+      ? new Set<string>()
+      : undefined;
   // ── Out-of-core scope seal boundary ─────────────────────────────────────
   // Drop resident scope payloads only after all emitters can read their shards.
   let emitParsedFiles: readonly ParsedFile[] = parsedFiles;
@@ -1790,7 +1981,7 @@ export function runScopeResolution(
 
   // ── Phase 4: emit graph edges (LOAD-BEARING ORDER — see I1) ────────────
   input.onProgress?.('linking symbols', files.length, files.length);
-  const handledSites = new Set<string>(preEmittedInheritanceSites);
+  const handledSites = fromInheritanceSites(preEmittedInheritanceSites);
   const deferredIndirectCollection = collectDeferredIndirectCollection(emitParsedFiles, indexes);
   const deferredIndirectSites = deferredIndirectCollection.sites;
   probeEmit(
@@ -1851,8 +2042,10 @@ export function runScopeResolution(
         {
           recordResolutionOutcome,
           recordSourceBinding,
+          resolvedCallSites,
           selectedCalls,
           onSelectedCall,
+          onInferredArgument,
           pendingCallReceivers,
           callResultProducers,
           allFilePaths,
@@ -1865,6 +2058,7 @@ export function runScopeResolution(
           isBuiltInName: provider.languageProvider.isBuiltInName,
           externalReceiverNames: provider.languageProvider.externalReceiverNames,
           isExternalModuleSpecifier: provider.languageProvider.isExternalModuleSpecifier,
+          resolutionConfig,
           // What each heritage clause instantiated its base with, so the
           // interface-dispatch fan-out can refuse an incompatible instantiation
           // (#2912). Empty under `callableFlowOnly`, which emits no dispatch.
@@ -1914,8 +2108,10 @@ export function runScopeResolution(
         {
           allowGlobalFallback: provider.allowGlobalFreeCallFallback === true,
           language: provider.language,
+          invocationRejection: provider.invocationRejection,
           isGlobalNameFallbackPlausible: provider.isGlobalNameFallbackPlausible,
           resolveQualifiedConstructor: provider.resolveQualifiedConstructor,
+          isBareConstructorCandidatePlausible: provider.isBareConstructorCandidatePlausible,
           resolutionConfig,
           sourceTextOf:
             provider.isGlobalNameFallbackPlausible !== undefined
@@ -1924,6 +2120,9 @@ export function runScopeResolution(
           constructorCallTargetsClass: provider.constructorCallTargetsClass === true,
           markConstructionSites: provider.markConstructionSites === true,
           bareCallConstructs: provider.constructionSyntax?.bare === true,
+          crossFileFunctionArity: provider.checkCrossFileFunctionArity
+            ? provider.arityCompatibility
+            : undefined,
           isFileLocalDef: provider.isFileLocalDef,
           isBuiltInName: provider.languageProvider.isBuiltInName,
           freeCallsRequireInstanceOwnership: provider.freeCallsRequireInstanceOwnership === true,
@@ -1932,6 +2131,7 @@ export function runScopeResolution(
           isNamespaceMemberVisible: provider.isNamespaceMemberVisible,
           resolveAdlCandidates: provider.resolveAdlCandidates,
           resolveOrdinaryCallables: provider.resolveOrdinaryCallables,
+          collapseCallableRedeclarations: provider.collapseCallableRedeclarations,
           resolveQualifiedFreeCall: provider.resolveQualifiedFreeCall,
           qualifiedFreeCallOutranksNameClaim: provider.qualifiedFreeCallOutranksNameClaim,
           resolveUnqualifiedCall: provider.resolveUnqualifiedCall,
@@ -1941,9 +2141,11 @@ export function runScopeResolution(
           conversionRankFn: provider.conversionRankFn,
           conversionOnlyArgTypePrefixes: provider.conversionOnlyArgTypePrefixes,
           constraintCompatibility: provider.constraintCompatibility,
+          selectMostConstrained: provider.selectMostConstrained,
           recordResolutionOutcome,
           recordSourceBinding,
           calleeIdSink: calleeIdAccumulator,
+          onFreeCallSite: input.onFreeCallSite,
           skipSites: deferredIndirectSites,
         },
       );
@@ -1982,13 +2184,16 @@ export function runScopeResolution(
         calleeIdSink: calleeIdAccumulator,
         recordSourceBinding,
         recordResolutionOutcome: selectedCalls === undefined ? undefined : recordResolutionOutcome,
+        resolvedCallSites,
         selectedCalls,
         onSelectedCall,
+        onInferredArgument,
         pendingCallReceivers,
         callResultProducers,
         isBuiltInName: provider.languageProvider.isBuiltInName,
         externalReceiverNames: provider.languageProvider.externalReceiverNames,
         isExternalModuleSpecifier: provider.languageProvider.isExternalModuleSpecifier,
+        resolutionConfig,
         allFilePaths,
         functionLocalValueDefIds,
         heritageTypeArguments,
@@ -2075,7 +2280,7 @@ export function runScopeResolution(
         // both correctly emit. See the build site above for why the earlier
         // allowlist could not be made safe this way.
         functionLocalValueDefIds,
-        { markConstructionSites: provider.markConstructionSites === true },
+        { markConstructionSites: provider.markConstructionSites === true, resolvedCallSites },
       );
   // Last-resort property resolution by workspace-unique name (A1/A5). Runs
   // after every precise pass and only sees what they left behind, so a
@@ -2138,7 +2343,8 @@ export function runScopeResolution(
         answeredAfterReceiverPass,
       );
 
-  const nameFallbackDisabled = provider.fieldFallbackOnMethodLookup === false;
+  const nameFallbackDisabled =
+    (provider.uniqueNamePropertyFallback ?? provider.fieldFallbackOnMethodLookup) === false;
   const uniqueNameProperties = callableFlowOnly
     ? {
         emitted: 0,
@@ -2168,8 +2374,7 @@ export function runScopeResolution(
   // functions registered under the same property key. This runs after the
   // ordinary precise passes but before callable-value-flow: property-dispatched
   // wrapper calls must populate the callee accumulator before actual→formal
-  // propagation. `graph.addRelationship` remains first-write-wins, so precise
-  // edges already emitted for a site retain ownership.
+  // propagation. Only sites without a callable target need this fallback.
   const handledPropertyCalls = new Set<string>();
   const recordHandledPropertyCall = deferredIndirectSites.size
     ? (filePath: string, site: ReferenceSite) => {
@@ -2183,6 +2388,7 @@ export function runScopeResolution(
         callsEmitted: 0,
         skippedKeys: 0,
         skippedKeyNames: [] as readonly string[],
+        skippedEdgePairs: 0,
       }
     : emitPropertyDispatchCalls(
         graph,
@@ -2196,26 +2402,36 @@ export function runScopeResolution(
         // resolves when CALLED and declines when REGISTERED.
         provider.namespaceExportsIncludeImportedNames === true,
         {
+          resolvedCallSites,
           receiverPaths: provider.namespaceReceiverPaths,
           bindingIdentity: provider.namespaceBindingIdentity,
           skipEnclosingClasses: provider.namespaceSkipsEnclosingClasses,
           moduleFileExists: (filePath) => indexes.moduleScopes.get(filePath) !== undefined,
+          externalReceiverNames: provider.languageProvider.externalReceiverNames,
+          hasGlobalReceiver: provider.createGlobalReceiverLookup?.(
+            emitParsedFiles,
+            indexes,
+            resolutionConfig,
+          ),
         },
         recordSourceBinding,
         recordHandledPropertyCall,
       );
   if (propertyDispatch.skippedKeys > 0) {
-    // Never drop dispatch coverage silently: a hook table larger than the
-    // fan-out cap means member calls through those keys get no synthesized
-    // CALLS — the #2437 false-safe gap reappears for exactly those keys.
+    // A registration set can exceed the cap even when nobody calls the key.
+    // Only a dropped candidate pair means dispatch coverage was lost (#2437).
     logger.warn(
       {
         lang: provider.language,
         skippedKeys: propertyDispatch.skippedKeys,
         skippedKeyNames: propertyDispatch.skippedKeyNames,
+        skippedEdgePairs: propertyDispatch.skippedEdgePairs,
         fanoutCap: MAX_PROPERTY_DISPATCH_FANOUT,
+        edgeBudget: propertyDispatchBudget() ?? undefined,
       },
-      'property-dispatch: keys over the fan-out cap were dropped (no CALLS synthesized for them)',
+      propertyDispatch.skippedEdgePairs > 0
+        ? 'property-dispatch: omitted candidate calls over the fan-out or per-key limit'
+        : 'property-dispatch: registrations exceeded the fan-out limit without eligible calls',
     );
   }
   probeEmit('property-dispatch-end');
@@ -2295,7 +2511,9 @@ export function runScopeResolution(
     provider.emitPostResolutionEdges(graph, emitParsedFiles, postHeritageNodeLookup, indexes, {
       fileContents: getFileContents(),
       resolutionConfig,
+      recordResolutionOutcome,
       recordSourceBinding,
+      sourceBindings: providerBindings,
     });
   }
   probeEmit('provider-end');
@@ -2796,6 +3014,7 @@ export function runScopeResolution(
       propertyDispatch.callsEmitted,
     referenceSkipped: skipped,
     propertyDispatchSkippedKeys: propertyDispatch.skippedKeys,
+    propertyDispatchSkippedEdgePairs: propertyDispatch.skippedEdgePairs,
     importedValueRefEdges: importedValueRefs.emitted,
     uniqueNamePropertyEdges: uniqueNameProperties.emitted,
     uniqueNamePropertyAmbiguous: uniqueNameProperties.ambiguous,

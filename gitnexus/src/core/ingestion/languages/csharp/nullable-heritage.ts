@@ -8,7 +8,13 @@ import {
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { specializeNamedNullableOperand } from '../../heritage-substitutions.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
-import { canonicalName, csharpSystemKeyword, isCsharpReservedTypeKeyword } from './identifiers.js';
+import { withoutTypeComments } from '../../utils/type-parameters.js';
+import {
+  canonicalName,
+  csharpSystemKeyword,
+  isCsharpNativeInteger,
+  isCsharpReservedTypeKeyword,
+} from './identifiers.js';
 
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { bindsTypeParameter, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
@@ -23,13 +29,43 @@ import {
 
 export { csharpParameterMode } from './heritage-type-shape.js';
 
-interface NullableConstraints {
+export interface NullableConstraints {
+  nominalBounds?: { parameter: string; type: string }[];
+  constructorParameters?: string[];
   valueParameters?: string[];
   referenceParameters?: string[];
   partial?: true;
 }
 
-function readConstraintClause(clause: SyntaxNode, constraints: NullableConstraints): void {
+/** A qualified source type can be resolved in the constraint's declaration scope. */
+export function csharpNominalConstraint(constraint: SyntaxNode): string | undefined {
+  const written = constraint.childForFieldName('type');
+  // The nullable annotation changes nullability diagnostics, not the
+  // nominal class or interface a type argument must satisfy.
+  const type = written?.type === 'nullable_type' ? written.childForFieldName('type') : written;
+  if (!type || !['identifier', 'qualified_name', 'alias_qualified_name'].includes(type.type))
+    return undefined;
+  const name = withoutTypeComments(type.text).trim();
+  if (name.includes('<') || name === 'notnull' || name === 'unmanaged') return undefined;
+  return name;
+}
+
+function recordNominalBound(
+  constraints: NullableConstraints,
+  name: string,
+  constraint: SyntaxNode,
+): void {
+  const type = csharpNominalConstraint(constraint);
+  if (!type) return;
+  constraints.nominalBounds ??= [];
+  constraints.nominalBounds.push({ parameter: canonicalName(name), type });
+}
+
+function readConstraintClause(
+  clause: SyntaxNode,
+  constraints: NullableConstraints,
+  includeBounds: boolean,
+): void {
   const children = clause.namedChildren;
   const name = children.find((node) => node.type === 'identifier');
   if (!name) return;
@@ -42,17 +78,35 @@ function readConstraintClause(clause: SyntaxNode, constraints: NullableConstrain
     } else if (keyword === 'class') {
       constraints.referenceParameters ??= [];
       constraints.referenceParameters.push(canonicalName(name.text));
+    } else if (includeBounds) {
+      recordConstructionBound(constraints, name.text, constraint);
     }
   }
 }
 
+function recordConstructionBound(
+  constraints: NullableConstraints,
+  name: string,
+  constraint: SyntaxNode,
+): void {
+  if (constraint.firstChild?.type !== 'constructor_constraint') {
+    recordNominalBound(constraints, name, constraint);
+    return;
+  }
+  constraints.constructorParameters ??= [];
+  constraints.constructorParameters.push(canonicalName(name));
+}
+
 /** Only a value constraint turns the declaration's T? into System.Nullable<T>. */
-export function csharpNullableConstraints(owner: SyntaxNode): NullableConstraints | undefined {
+export function csharpNullableConstraints(
+  owner: SyntaxNode,
+  includeBounds = false,
+): NullableConstraints | undefined {
   const constraints: NullableConstraints = {};
   for (const child of owner.namedChildren) {
     if (child.type === 'modifier' && child.text === 'partial') constraints.partial = true;
     if (child.type === 'type_parameter_constraints_clause')
-      readConstraintClause(child, constraints);
+      readConstraintClause(child, constraints, includeBounds);
   }
   return Object.keys(constraints).length ? constraints : undefined;
 }
@@ -177,8 +231,9 @@ function frameworkIdentity(
   keyword: string | undefined,
   arity: number,
 ): NominalName | undefined {
-  if (arity === 0 && keyword && isCsharpReservedTypeKeyword(keyword))
-    return keywordIdentity(keyword);
+  // The System name has already passed qualified lookup. This includes
+  // IntPtr and UIntPtr even though their short aliases are contextual.
+  if (arity === 0 && keyword) return keywordIdentity(keyword);
   if (absolute === 'System.ValueTuple' && arity >= 1 && arity <= 8)
     return { name: 'global::' + absolute, reference: false, projection: 'tuple' };
   if (absolute === 'System.Nullable' && arity === 1)
@@ -300,6 +355,8 @@ export const normalizeCsharpNullableSignature: NonNullable<
     const name = canonicalName(path);
     if (bindsTypeParameter(scope, name, indexes)) return undefined;
     const claim = lookupNameClaim(scope, name, indexes, { purpose: 'type' });
+    if (claim.status === 'absent' && arity === 0 && isCsharpNativeInteger(spelling))
+      return keywordIdentity(spelling);
     if (claim.status !== 'resolved' || !claim.bindings.length) return undefined;
     if (/[[(]/u.test(operand) && claim.imports.some((edge) => ambiguousTypeAlias(edge, indexes)))
       return undefined;

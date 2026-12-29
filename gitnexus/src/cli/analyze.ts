@@ -39,6 +39,7 @@ import {
 import {
   getGitRoot,
   hasGitDir,
+  linkedAnalysisSource,
   getDefaultBranch,
   selfCommitContextFiles,
   snapshotSelfCommitSafety,
@@ -61,6 +62,7 @@ import {
 import { AnalysisSupervisorRequired } from '../core/analysis-supervision.js';
 import {
   analysisMayEmbed,
+  analysisMayExportLegacyVectors,
   analysisSupervisorReservation,
   resolveHostAnalysisResources,
 } from '../core/analysis-host-resources.js';
@@ -205,6 +207,15 @@ const STACK_KB = 4096;
 const STACK_FLAG = `--stack-size=${STACK_KB}`;
 const RESPAWN_OUTPUT_TAIL_CHARS = 1024 * 1024;
 const RESPAWN_PROGRESS_ENV = 'GITNEXUS_RESPAWN_PROGRESS_TTY';
+/** How often analyze prints a progress line when stderr is not a terminal. */
+const PLAIN_PROGRESS_INTERVAL_MS = 10_000;
+
+/**
+ * A progress label is one line of text, yet it can carry a file name, and a
+ * file name can carry escapes or line breaks.
+ */
+const toProgressLabel = (label: string): string =>
+  label.replace(/[\r\n]+/g, ' ').replace(/[\x00-\x1f\x7f-\x9f]/g, '');
 
 interface CliProgressTerminal {
   cursorSave(): void;
@@ -382,8 +393,8 @@ const createAnsiPipeTerminal = (stream: NodeJS.WriteStream): CliProgressTerminal
   };
 };
 
-const shouldBridgeRespawnProgressTty = (): boolean =>
-  process.stderr.isTTY === true || process.stdout.isTTY === true;
+// The supervisor forwards the child's progress to its own stderr.
+const shouldBridgeRespawnProgressTty = (): boolean => process.stderr.isTTY === true;
 
 interface RespawnExit {
   prepared?: CliPreparedAnalysisMessage;
@@ -892,8 +903,38 @@ export async function ensureHeap(
   );
 }
 
+function applyRespawnExit(
+  childExit: RespawnExit,
+  oomGuidance: string,
+  options: { cleanForwardedTermination?: boolean },
+): void {
+  if (childExit.forwardedSignal !== undefined) {
+    process.exitCode = forwardedSignalExitCode(
+      childExit.forwardedSignal,
+      options.cleanForwardedTermination === true,
+    );
+    return;
+  }
+  if (childExit.status !== 0 || childExit.signal) {
+    if (childProcessLikelyOom(childExit)) {
+      cliError(oomGuidance, { recoveryHint: 'heap-oom-respawn' });
+    } else if (childProcessLikelyNativeAbort(childExit)) {
+      cliError(
+        `  Analysis aborted in a native worker or native binding path.\n` +
+          `  Try one of these recovery paths:\n` +
+          `    npm uninstall -g gitnexus && npm install -g gitnexus@latest (rebuilds native bindings)\n` +
+          `    Use Node 22 LTS if you are on a newer non-LTS runtime.\n`,
+        { recoveryHint: 'native-worker-abort' },
+      );
+    }
+    const status =
+      typeof childExit.status === 'number' && childExit.status !== 0 ? childExit.status : 1;
+    process.exitCode = status;
+  }
+}
+
 /** Run the analyze child with the given heap flags and map its exit onto this process. */
-async function respawnWithHeap(
+export async function respawnWithHeap(
   heapFlag: string | undefined,
   semiFlag: string | undefined,
   source: HeapLimitSource | undefined,
@@ -920,6 +961,9 @@ async function respawnWithHeap(
     NODE_OPTIONS: [nodeOpts, heapFlag, semiFlag].filter(Boolean).join(' ').trim(),
     [HEAP_LIMIT_SOURCE_ENV]: source,
     GITNEXUS_ANALYSIS_SUPERVISED: '1',
+    // The supervised child exits after analysis, so guard reads need no extra process.
+    GITNEXUS_ANALYZER_IDENTITY_IN_PROCESS_GUARDS:
+      process.env.GITNEXUS_ANALYZER_IDENTITY_IN_PROCESS_GUARDS ?? '1',
     GITNEXUS_ANALYSIS_MANUAL_HEAP: heapFlag === undefined ? '1' : '0',
     GITNEXUS_ANALYSIS_SUPERVISOR_BYTES:
       process.env.GITNEXUS_ANALYSIS_SUPERVISOR_BYTES ?? String(analysisSupervisorReservation()),
@@ -934,7 +978,10 @@ async function respawnWithHeap(
     childEnv.MALLOC_ARENA_MAX === undefined &&
     !/(?:^|:)glibc\.malloc\.arena_max=/.test(childEnv.GLIBC_TUNABLES ?? '') &&
     hostGlibcVersion() !== null;
+  // An inherited value must not make the child redraw in place into a stream
+  // the supervisor will not forward to a terminal.
   if (shouldBridgeRespawnProgressTty()) childEnv[RESPAWN_PROGRESS_ENV] = '1';
+  else delete childEnv[RESPAWN_PROGRESS_ENV];
   let childExit = await runRespawnedAnalyze(
     childArgs,
     limitWriterArenas ? { ...childEnv, MALLOC_ARENA_MAX: '2' } : childEnv,
@@ -952,29 +999,7 @@ async function respawnWithHeap(
       { type: 'continue-analysis', writerPid: childExit.writerPid, prepared: childExit.prepared },
     );
   }
-  if (childExit.forwardedSignal !== undefined) {
-    process.exitCode = forwardedSignalExitCode(
-      childExit.forwardedSignal,
-      options.cleanForwardedTermination === true,
-    );
-    return true;
-  }
-  if (childExit.status !== 0 || childExit.signal) {
-    if (childProcessLikelyOom(childExit)) {
-      cliError(oomGuidance, { recoveryHint: 'heap-oom-respawn' });
-    } else if (childProcessLikelyNativeAbort(childExit)) {
-      cliError(
-        `  Analysis aborted in a native worker or native binding path.\n` +
-          `  Try one of these recovery paths:\n` +
-          `    npm uninstall -g gitnexus && npm install -g gitnexus@latest (rebuilds native bindings)\n` +
-          `    Use Node 22 LTS if you are on a newer non-LTS runtime.\n`,
-        { recoveryHint: 'native-worker-abort' },
-      );
-    }
-    const status =
-      typeof childExit.status === 'number' && childExit.status !== 0 ? childExit.status : 1;
-    process.exitCode = status;
-  }
+  applyRespawnExit(childExit, oomGuidance, options);
   return true;
 }
 
@@ -1161,7 +1186,7 @@ const analyzeCommandImpl = async (
   // `.gitnexusrc`, which the user may not even have (#1996 tri-review).
   if (cliOptions?.defaultBranch !== undefined) {
     try {
-      validateBranchName(cliOptions.defaultBranch, '--default-branch');
+      cliOptions.defaultBranch = validateBranchName(cliOptions.defaultBranch, '--default-branch');
     } catch (err) {
       cliError(`  ${err instanceof Error ? err.message : String(err)}\n`, {
         recoveryHint: 'default-branch-invalid',
@@ -1186,31 +1211,57 @@ const analyzeCommandImpl = async (
     }
   }
 
+  // A blank `--name` would reach the registry as is, and the registry's strict
+  // reader refuses a row without a name together with the whole file: every
+  // later analyze, remove and query on this machine then fails until
+  // registry.json is edited by hand. `.gitnexusrc` already refuses an empty
+  // `name`; refuse the flag here, before any analysis runs.
+  if (cliOptions?.name?.trim() === '') {
+    cliError('  --name must not be empty.\n');
+    process.exitCode = 1;
+    return;
+  }
+
+  if (cliOptions?.sourceWorktree !== undefined) {
+    try {
+      if (cliOptions.sourceWorktree === '') throw new Error('--source-worktree must not be empty');
+      if (!cliOptions.branch || !cliOptions.indexOnly)
+        throw new Error('--source-worktree requires --branch and --index-only');
+      cliOptions.sourceWorktree = linkedAnalysisSource(repoPath, cliOptions.sourceWorktree);
+    } catch (err) {
+      cliError(
+        `  Invalid --source-worktree: ${err instanceof Error ? err.message : String(err)}\n`,
+      );
+      process.exitCode = 1;
+      return;
+    }
+  }
+
   // ── Load .gitnexusrc and merge: CLI flags override config (#243) ───
   // Parse/validate before the progress bar so a malformed config produces an
   // actionable error and exits before any expensive analysis starts.
   let options: AnalyzeOptions;
   let resolvedDefaultBranch: string;
   try {
-    const fileConfig = loadAnalyzeConfig(repoPath);
+    const fileConfig = loadAnalyzeConfig(cliOptions?.sourceWorktree ?? repoPath);
     options = mergeAnalyzeOptions(cliOptions ?? {}, fileConfig);
 
     // Resolve the default branch threaded into generated context:
     //   CLI --default-branch > .gitnexusrc defaultBranch/branch
     //     > auto-detected origin/HEAD > "main".
-    // Only shell out to git when no branch was configured AND the generated
-    // context will actually use it, keeping the common path free of an extra
-    // git call. Detection is best-effort and never blocks analyze.
+    // Detect only when generated context or an explicit index-only branch
+    // needs the default label to reserve the primary slot.
     const cliBranch = cliOptions?.defaultBranch;
     const configBranch = fileConfig?.defaultBranch;
     const willGenerateContext = !options.indexOnly && !options.skipAgentsMd;
+    const willReservePrimary = options.indexOnly && cliOptions?.branch !== undefined;
     let detectedBranch: string | null = null;
     if (
       cliBranch === undefined &&
       configBranch === undefined &&
       repoHasGit &&
       !cliOptions?.skipGit &&
-      willGenerateContext
+      (willGenerateContext || willReservePrimary)
     ) {
       try {
         detectedBranch = getDefaultBranch(repoPath);
@@ -1225,6 +1276,17 @@ const analyzeCommandImpl = async (
         ? err.message
         : `Invalid .gitnexusrc: ${err instanceof Error ? err.message : String(err)}`;
     cliError(`  ${msg}\n`, { recoveryHint: 'gitnexusrc-invalid' });
+    process.exitCode = 1;
+    return;
+  }
+
+  if (
+    options.deferEmbeddings &&
+    (cliOptions?.embeddings === true || options.dropEmbeddings || options.repairFts)
+  ) {
+    cliError(
+      '  --defer-embeddings conflicts with bare --embeddings, --drop-embeddings and --repair-fts. Use --embeddings <limit> to cap deferred work.\n',
+    );
     process.exitCode = 1;
     return;
   }
@@ -1253,8 +1315,9 @@ const analyzeCommandImpl = async (
       process.exitCode = 1;
       return;
     }
+    // Keep finite seconds finite in the environment so the pool can apply its timer limit.
     process.env.GITNEXUS_WORKER_SUB_BATCH_TIMEOUT_MS = String(
-      Math.round(workerTimeoutSeconds * 1000),
+      Math.min(Math.round(workerTimeoutSeconds * 1000), Number.MAX_SAFE_INTEGER),
     );
   }
 
@@ -1301,6 +1364,7 @@ const analyzeCommandImpl = async (
           noShare: options.share === false,
           shareWith: options.shareWith,
           branch: cliOptions?.branch,
+          sourceWorktree: cliOptions?.sourceWorktree,
           repoHasGit,
         },
         {
@@ -1357,6 +1421,10 @@ const analyzeCommandImpl = async (
   // sibling-validation pattern (exit before bar.start() — otherwise
   // process.exit() leaves the progress bar's hidden cursor uncleared).
   let embeddingsNodeLimit: number | undefined;
+  if (options.deferEmbeddings && options.embeddings === true) {
+    const { DEFAULT_EMBEDDING_NODE_LIMIT } = await import('../core/embedding-mode.js');
+    embeddingsNodeLimit = DEFAULT_EMBEDDING_NODE_LIMIT;
+  }
   if (typeof options.embeddings === 'string') {
     try {
       embeddingsNodeLimit = parseIntegerOption(options.embeddings, '--embeddings', {
@@ -1372,7 +1440,7 @@ const analyzeCommandImpl = async (
       return;
     }
   }
-  const embeddingsEnabled = !!options.embeddings;
+  const embeddingsEnabled = !options.deferEmbeddings && !!options.embeddings;
 
   const setPositiveEnv = (
     optionName: string,
@@ -1526,6 +1594,11 @@ const analyzeCommandImpl = async (
       includeEmbeddings: await analysisMayEmbed(repoPath, {
         embeddings: embeddingsEnabled,
         force: options.force,
+        deferEmbeddings: options.deferEmbeddings,
+        dropEmbeddings: options.dropEmbeddings,
+        branch: cliOptions?.branch,
+      }),
+      includeVectorExport: await analysisMayExportLegacyVectors(repoPath, {
         dropEmbeddings: options.dropEmbeddings,
         branch: cliOptions?.branch,
       }),
@@ -1729,13 +1802,27 @@ const analyzeCommandImpl = async (
     clearOnComplete: false,
     stopOnComplete: false,
   };
-  if (process.env[RESPAWN_PROGRESS_ENV] === '1' && process.stderr.isTTY !== true) {
+  const bridgesParentTty =
+    process.env[RESPAWN_PROGRESS_ENV] === '1' && process.stderr.isTTY !== true;
+  const redrawsInPlace = bridgesParentTty || process.stderr.isTTY === true;
+  if (bridgesParentTty) {
     // Heap respawn pipes stderr so the parent can classify native/OOM crashes.
     // The parent was a real TTY when it opted into this env var, so forward
     // ANSI cursor controls through the pipe instead of cli-progress' non-TTY
     // newline mode. That keeps one-line redraw UX while retaining stderr tail
     // capture for diagnostics.
     barOptions.terminal = createAnsiPipeTerminal(process.stderr);
+  }
+  if (!redrawsInPlace) {
+    // When neither stdout nor stderr is a terminal (Docker without -t, CI, both
+    // streams redirected), cli-progress prints nothing, so a long run looks
+    // hung. Print a plain line on a schedule instead; the phase's elapsed time
+    // shows it is alive. Without a line to clear, clearOnComplete only keeps
+    // stop() from ending the log on a blank line.
+    barOptions.format = '  {percentage}% | {phase}';
+    barOptions.noTTYOutput = true;
+    barOptions.notTTYSchedule = PLAIN_PROGRESS_INTERVAL_MS;
+    barOptions.clearOnComplete = true;
   }
   const bar = new cliProgress.SingleBar(barOptions, cliProgress.Presets.shades_grey);
 
@@ -1776,7 +1863,7 @@ const analyzeCommandImpl = async (
 
   // Route console output through bar.log() to prevent progress bar corruption.
   // This is a deliberate UI pattern (not a logging concern): analyze runs a
-  // long-lived progress bar on stdout; any concurrent console.* write would
+  // long-lived progress bar on stderr; any concurrent console.* write would
   // overwrite the bar mid-render. We capture originals, swap to barLog for
   // the lifetime of the run, and restore on completion/error/SIGINT.
   const origLog = console.log.bind(console);
@@ -1786,7 +1873,8 @@ const analyzeCommandImpl = async (
   const origError = console.error.bind(console);
   let barCurrentValue = 0;
   const barLog = (...args: unknown[]) => {
-    process.stdout.write('\x1b[2K\r');
+    // Clearing the bar's line only means something where the bar is redrawn.
+    if (redrawsInPlace) process.stdout.write('\x1b[2K\r');
     origLog(args.map((a) => (typeof a === 'string' ? a : String(a))).join(' '));
     bar.update(barCurrentValue);
   };
@@ -1801,7 +1889,8 @@ const analyzeCommandImpl = async (
   let lastPhaseLabel = 'Initializing...';
   let phaseStart = Date.now();
 
-  const updateBar = (value: number, phaseLabel: string) => {
+  const updateBar = (value: number, rawLabel: string) => {
+    const phaseLabel = toProgressLabel(rawLabel);
     barCurrentValue = value;
     if (phaseLabel !== lastPhaseLabel) {
       lastPhaseLabel = phaseLabel;
@@ -1847,6 +1936,9 @@ const analyzeCommandImpl = async (
       skipFts: options.skipFts,
       embeddings: embeddingsEnabled,
       embeddingsNodeLimit,
+      primaryWorktreeBranch: options.indexOnly ? resolvedDefaultBranch : undefined,
+      sourceWorktree: cliOptions?.sourceWorktree,
+      deferEmbeddings: options.deferEmbeddings,
       dropEmbeddings: options.dropEmbeddings,
       verbose: options.verbose,
       skipGit: options.skipGit,
@@ -1980,7 +2072,7 @@ const analyzeCommandImpl = async (
       // in-pipeline `if (!placement.branch)` gate around generateAIContextFiles.
       let baseRefRefreshed: string[] = [];
       let statsRefreshed: string[] = [];
-      if (result.isPrimaryBranch !== false) {
+      if (!skipAgentsMd && result.isPrimaryBranch !== false) {
         try {
           const { refreshBaseRefLine, refreshStatsLine } = await import('./ai-context.js');
           baseRefRefreshed = (
@@ -2268,12 +2360,19 @@ const analyzeCommandImpl = async (
     // erased by a leftover bar refresh on slow terminals.
     if (err instanceof AnalysisNotFinalizedError) {
       writeFatalToStderr('Analysis did not finalize', err);
+      // For a missing registry entry the message names the way out: a re-run
+      // fails the same way, and there is no aborted write to look for. Keep
+      // only the step for reporting it if that way out fails too.
       realStderrWrite(
-        `\n  Diagnostic checklist:\n` +
-          `    1. Re-run "gitnexus analyze" - transient native errors often clear on retry.\n` +
-          `    2. Inspect ${err.storagePath} - a leftover lbug.wal indicates an aborted write.\n` +
-          `    3. If the failure persists, run with NODE_OPTIONS="--max-old-space-size=8192 --trace-exit"\n` +
-          `       and attach the trace to the GitNexus issue tracker.\n\n`,
+        err.missing === 'registry-entry'
+          ? `\n  If that does not clear it, run with\n` +
+              `  NODE_OPTIONS="--max-old-space-size=8192 --trace-exit" and attach the trace\n` +
+              `  to the GitNexus issue tracker.\n\n`
+          : `\n  Diagnostic checklist:\n` +
+              `    1. Re-run "gitnexus analyze" - transient native errors often clear on retry.\n` +
+              `    2. Inspect ${err.storagePath} - a leftover lbug.wal indicates an aborted write.\n` +
+              `    3. If the failure persists, run with NODE_OPTIONS="--max-old-space-size=8192 --trace-exit"\n` +
+              `       and attach the trace to the GitNexus issue tracker.\n\n`,
       );
       process.exitCode = 1;
       return;

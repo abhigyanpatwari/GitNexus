@@ -1,3 +1,4 @@
+import { inSeries } from '../../../lib/utils.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { XMLParser } from 'fast-xml-parser';
@@ -548,10 +549,9 @@ export async function extractJavaWorkspaceLinks(
   const links: GroupManifestLink[] = [];
   const seen = new Set<string>();
 
-  for await (const { proj, imports } of projectImportScans(
-    projectsByGroupPath.values(),
-    projectsByKey,
-  )) {
+  const scans = projectImportScans(projectsByGroupPath.values(), projectsByKey);
+  await inSeries(scans, async ({ proj, scan }) => {
+    const imports = await scan;
     for (const imp of imports) {
       const providerProj = projectsByKey.get(imp.artifactKey);
       if (!providerProj) continue;
@@ -570,13 +570,13 @@ export async function extractJavaWorkspaceLinks(
       };
       links.push(link);
     }
-  }
+  });
 
   return { links, discoveredProjects: projectsByGroupPath };
 }
 
 // Start each repository scan on demand to bound filesystem and parser work.
-async function* projectImportScans(
+function* projectImportScans(
   projects: Iterable<JavaProjectMeta>,
   projectsByKey: ReadonlyMap<string, JavaProjectMeta>,
 ) {
@@ -591,6 +591,6 @@ async function* projectImportScans(
       if (depMeta) knownPackages.set(depMeta.basePackage, depMeta);
     }
 
-    yield { proj, imports: await scanJavaImports(proj.repoPath, knownPackages, isMemberType) };
+    yield { proj, scan: scanJavaImports(proj.repoPath, knownPackages, isMemberType) };
   }
 }

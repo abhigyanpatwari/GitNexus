@@ -1,8 +1,9 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
   javascriptProvider,
   typescriptProvider,
 } from '../../src/core/ingestion/languages/typescript.js';
+import { wellKnownSymbolMethodName } from '../../src/core/ingestion/languages/typescript/identifiers.js';
 import { createMethodExtractor } from '../../src/core/ingestion/method-extractors/generic.js';
 import {
   javaMethodConfig,
@@ -1920,6 +1921,57 @@ describe('C++ MethodExtractor', () => {
       expect(params[1].isOptional).toBe(true);
     });
 
+    // Access through parent can produce a new wrapper for the same native node.
+    function watchReads(tree: Parser.Tree, property: 'namedChildren' | 'previousNamedSibling') {
+      let proto = Object.getPrototypeOf(tree.rootNode);
+      while (proto && !Object.hasOwn(proto, property)) proto = Object.getPrototypeOf(proto);
+      if (!proto) throw new Error(`Tree-sitter getter not found for ${property}`);
+      return vi.spyOn(proto as Parser.SyntaxNode, property, 'get');
+    }
+
+    it('skips sibling scans outside class bodies, including namespace templates', () => {
+      const tree = parseCPP(`
+        struct T {};
+        void top() {}
+        namespace api { int n; void scoped() {} template<class U> void put() {} }
+      `);
+      const definitions = tree.rootNode.descendantsOfType('function_definition');
+      expect(definitions).toHaveLength(3);
+      const siblings = watchReads(tree, 'previousNamedSibling');
+      try {
+        for (const node of definitions) {
+          expect(cppMethodConfig.extractVisibility(node)).toBe('private');
+        }
+        expect(siblings).not.toHaveBeenCalled();
+      } finally {
+        siblings.mockRestore();
+      }
+    });
+
+    it('reads the access labels of a wide class once, including template members', () => {
+      const fields = Array.from({ length: 256 }, (_, i) => `int v${i};`).join(' ');
+      const tree = parseCPP(
+        `class T { public: ${fields} protected: template<class U> void f() {} };`,
+      );
+      const body = tree.rootNode.descendantsOfType('field_declaration_list')[0];
+      const declarations = tree.rootNode.descendantsOfType('field_declaration');
+      const method = tree.rootNode.descendantsOfType('function_definition')[0];
+      const siblings = watchReads(tree, 'previousNamedSibling');
+      const children = watchReads(tree, 'namedChildren');
+      try {
+        for (const field of declarations) {
+          expect(cppMethodConfig.extractVisibility(field)).toBe('public');
+        }
+        expect(cppMethodConfig.extractVisibility(method)).toBe('protected');
+        expect(siblings).not.toHaveBeenCalled();
+        const reads = children.mock.contexts as Parser.SyntaxNode[];
+        expect(reads.filter((n) => n.tree === tree && n.id === body.id)).toHaveLength(1);
+      } finally {
+        children.mockRestore();
+        siblings.mockRestore();
+      }
+    });
+
     it('extracts access specifier visibility correctly', () => {
       const tree = parseCPP(`
         class Account {
@@ -2092,6 +2144,28 @@ describe('C++ MethodExtractor', () => {
       expect(result!.methods).toHaveLength(3);
       expect(result!.methods.filter((method) => method.isDeleted)).toHaveLength(2);
       expect(result!.methods.find((method) => method.name === 'doWork')?.isDeleted).toBeUndefined();
+    });
+
+    it('marks deleted member templates and deleted conversion functions as unavailable', () => {
+      const tree = parseCPP(`
+        struct Guarded {
+          template <class T> void accept(T) = delete;
+          void accept(int);
+          explicit operator bool() const = delete;
+          operator int() const;
+          static void make(double) = delete;
+        };
+      `);
+      const classNode = tree.rootNode.child(0)!;
+      const result = extractor.extract(classNode, cppCtx);
+
+      expect(result!.methods.map((method) => [method.name, method.isDeleted === true])).toEqual([
+        ['accept', true],
+        ['accept', false],
+        ['operator bool() const', true],
+        ['operator int() const', false],
+        ['make', true],
+      ]);
     });
 
     it('retains = default special members as callable', () => {
@@ -4014,6 +4088,17 @@ describe('Rust MethodExtractor', () => {
       expect(result!.methods[0].visibility).toBe('private');
     });
 
+    it('keeps the reference impl distinct and excludes typed self from ordinary parameters', () => {
+      const tree = parseRust('impl Inspect for &Item { fn inspect(self: &Self, x: u8) {} }');
+      const result = extractor.extract(tree.rootNode.namedChildren[0], rustCtx);
+      expect(result?.ownerName).toBe('&Item');
+      expect(result?.methods[0]).toMatchObject({
+        isStatic: false,
+        receiverType: '&Self',
+        parameters: [{ name: 'x', rawType: 'u8' }],
+      });
+    });
+
     it('extracts &mut self receiver', () => {
       const code = ['impl Counter {', '  pub fn increment(&mut self) {}', '}'].join('\n');
       const tree = parseRust(code);
@@ -4876,5 +4961,66 @@ describe('createMethodExtractor — staticOwnerTypes guard (U5)', () => {
       staticOwnerTypes: new Set(), // explicit opt-out: "yes I know, I handle static-ness elsewhere"
     });
     expect(() => createMethodExtractor(config)).not.toThrow();
+  });
+});
+
+describe('wellKnownSymbolMethodName (Refs #1646)', () => {
+  const jsParser = new Parser();
+  jsParser.setLanguage(JavaScript);
+
+  const firstMethodNameNode = (code: string) => {
+    const tree = jsParser.parse(code);
+    const method = tree.rootNode.descendantsOfType('method_definition')[0];
+    return { method, nameNode: method?.childForFieldName('name') ?? null };
+  };
+
+  it.each([
+    ['class Range { [Symbol.iterator]() {} }', '[Symbol.iterator]'],
+    ['class Range { *[Symbol.asyncIterator]() {} }', '[Symbol.asyncIterator]'],
+    ['class Range { static [Symbol.hasInstance](x) { return false; } }', '[Symbol.hasInstance]'],
+    ['class Range { get [Symbol.toStringTag]() { return "Range"; } }', '[Symbol.toStringTag]'],
+    ['class Range { [Symbol.toPrimitive](hint) { return 0; } }', '[Symbol.toPrimitive]'],
+    ['const obj = { *[Symbol.iterator]() {} };', '[Symbol.iterator]'],
+    [
+      'function inner() { var Symbol = {}; } class Good { [Symbol.iterator]() {} }',
+      '[Symbol.iterator]',
+    ],
+    ['class C { [Symbol.iterator](Symbol) {} }', '[Symbol.iterator]'],
+    ['const C = class extends Symbol { [Symbol.iterator]() {} };', '[Symbol.iterator]'],
+  ])('normalizes %s to %s', (code, expected) => {
+    const { method, nameNode } = firstMethodNameNode(code);
+    expect(method).toBeDefined();
+    expect(wellKnownSymbolMethodName(nameNode)).toBe(expected);
+    if (method) {
+      expect(javascriptProvider.methodExtractor?.extractFunctionName?.(method)?.funcName).toBe(
+        expected,
+      );
+    }
+  });
+
+  it.each([
+    ["class Bad { [Symbol.for('x')]() {} }"],
+    ['class Bad { [obj.prop]() {} }'],
+    ['class Bad { [Symbol.notWellKnown]() {} }'],
+    ['class Bad { [sym]() {} }'],
+    ["const Symbol = { iterator: 'custom' }; class Bad { [Symbol.iterator]() {} }"],
+    ['function f(Symbol) { class Bad { [Symbol.iterator]() {} } }'],
+    ['function Symbol() { class Bad { [Symbol.iterator]() {} } }'],
+    ['function* Symbol() { class Bad { [Symbol.iterator]() {} } }'],
+    ['if (flag) function Symbol() { class Bad { [Symbol.iterator]() {} } }'],
+    ["import { Symbol } from './fake'; class Bad { [Symbol.iterator]() {} }"],
+    ['for (var Symbol of values) {} class Bad { [Symbol.iterator]() {} }'],
+    ['if (cond) { var Symbol = {}; } class Bad { [Symbol.iterator]() {} }'],
+    ['switch (x) { case 0: let Symbol = fake; class Bad { [Symbol.iterator]() {} } }'],
+    ['const C = class Symbol { [Symbol.iterator]() {} };'],
+    ['const f = function Symbol() { class Bad { [Symbol.iterator]() {} } };'],
+    ['const g = function* Symbol() { class Bad { [Symbol.iterator]() {} } };'],
+  ])('returns undefined for non-well-known or shadowed computed key %s', (code) => {
+    const { method, nameNode } = firstMethodNameNode(code);
+    expect(method).toBeDefined();
+    expect(wellKnownSymbolMethodName(nameNode)).toBeUndefined();
+    if (method) {
+      expect(javascriptProvider.methodExtractor?.extractFunctionName?.(method)).toBeNull();
+    }
   });
 });

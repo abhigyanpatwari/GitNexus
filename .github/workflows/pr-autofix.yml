@@ -19,8 +19,8 @@ name: PR Autofix
 #   code, we get the autofix UX for fork PRs without the supply-chain
 #   hole. (See autofix.ci for the same pattern.)
 #
-# Removes unused imports via `eslint-plugin-unused-imports`, already in
-# devDependencies and wired into the `lint` config.
+# ESLint removes unused imports and can rewrite imports that form static
+# cycles. Cross-file extraction previews are never applied by this job.
 
 on:
   pull_request:
@@ -59,7 +59,7 @@ jobs:
           repository: ${{ github.event.pull_request.head.repo.full_name }}
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -71,7 +71,12 @@ jobs:
       # which is the whole point of the split.
       - run: npm ci --ignore-scripts
 
-      - name: ESLint --fix (removes unused imports)
+      # The local ESLint rules load the CLI import scanner and its Babel 8 parser.
+      - uses: ./.github/actions/setup-gitnexus
+        with:
+          lifecycle-scripts: 'false'
+
+      - name: ESLint --fix (unused imports and eligible cycle fixes)
         run: npm run lint:fix
         # Lint errors that --fix can't auto-resolve must not block the
         # diff artifact — partial fixes are still useful as suggestions.

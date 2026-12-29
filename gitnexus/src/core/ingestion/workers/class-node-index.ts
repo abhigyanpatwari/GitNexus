@@ -6,17 +6,23 @@ import {
 import type { LanguageProvider } from '../language-provider.js';
 
 export interface ClassNodeIndex {
-  /** First class/struct specifier (DFS order) per bare name. */
+  /** First definition per bare name, falling back to the first declaration. */
   readonly byName: Map<string, SyntaxNode>;
-  /** First class/struct specifier per provider-qualified name, with its DFS order. */
-  readonly byQualified: Map<string, { readonly node: SyntaxNode; readonly order: number }>;
+  /** Same preference per qualified owner, preserving the written name. */
+  readonly byQualified: Map<string, SyntaxNode>;
 }
 
 const CLASS_SPECIFIER_TYPES = new Set(['class_specifier', 'struct_specifier']);
 const classNodeIndexByTree = new WeakMap<object, ClassNodeIndex>();
 
+function preferOwner(previous: SyntaxNode | undefined, candidate: SyntaxNode): boolean {
+  return (
+    !previous || (!previous.childForFieldName('body') && !!candidate.childForFieldName('body'))
+  );
+}
+
 /**
- * Every class/struct specifier outside executable bodies, including inside
+ * Each provider's type declarations outside executable bodies, including inside
  * namespace/template/nested-type containers. Built once per tree, so each
  * out-of-line method is a map lookup rather than a walk of the whole file.
  */
@@ -25,17 +31,24 @@ export function classNodeIndex(root: SyntaxNode, provider?: LanguageProvider): C
   const cached = classNodeIndexByTree.get(treeKey);
   if (cached) return cached;
   const index: ClassNodeIndex = { byName: new Map(), byQualified: new Map() };
-  let order = 0;
+  const extractor = provider?.classExtractor;
   const visit = (parent: SyntaxNode): void => {
     for (const child of parent.namedChildren) {
-      const name = CLASS_SPECIFIER_TYPES.has(child.type)
-        ? child.childForFieldName('name')?.text
-        : undefined;
+      const name =
+        (extractor?.isTypeDeclaration(child) ?? CLASS_SPECIFIER_TYPES.has(child.type))
+          ? child.childForFieldName('name')?.text
+          : undefined;
       if (name) {
-        if (!index.byName.has(name)) index.byName.set(name, child);
-        const qualified = provider?.classExtractor?.extractQualifiedName(child, name) ?? name;
-        if (!index.byQualified.has(qualified)) {
-          index.byQualified.set(qualified, { node: child, order: order++ });
+        if (preferOwner(index.byName.get(name), child)) index.byName.set(name, child);
+        // The provider can group declarations under one symbol name.
+        // Detached definitions need the exact owner within that group.
+        const qualified =
+          extractor?.qualifyScopeName?.(child, name) ??
+          extractor?.extractQualifiedName(child, name) ??
+          name;
+        const key = provider?.classOwnerKey?.(child, qualified) ?? qualified;
+        if (preferOwner(index.byQualified.get(key), child)) {
+          index.byQualified.set(key, child);
         }
       }
       if (

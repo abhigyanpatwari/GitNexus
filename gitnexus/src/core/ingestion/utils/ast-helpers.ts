@@ -142,6 +142,21 @@ type QueryMatchLike = {
   captures: Array<{ name: string; node: SyntaxNode }>;
 };
 
+/** Resolve a provider-owned declarator once per capture map, before computing labels or positions. */
+export function definitionCaptureMap(
+  match: QueryMatchLike,
+  provider: LanguageProvider,
+): Record<string, SyntaxNode> {
+  const captures: Record<string, SyntaxNode> = {};
+  for (const capture of match.captures) captures[capture.name] = capture.node;
+  const declarator = captures['name.declarator'];
+  if (declarator) {
+    const name = provider.declaratorName?.(declarator);
+    if (name) captures.name = name;
+  }
+  return captures;
+}
+
 const nodeRangeKey = (node: SyntaxNode): string =>
   `${node.startPosition.row}:${node.startPosition.column}:${node.endPosition.row}:${node.endPosition.column}`;
 
@@ -161,7 +176,7 @@ export const isSuppressedConcreteTypedefDuplicate = (
   return (
     definitionNode?.type === 'type_definition' &&
     captureMap['definition.typedef'] !== undefined &&
-    concreteTypedefRanges.has(nodeRangeKey(definitionNode))
+    concreteTypedefRanges.has(nodeRangeKey(captureMap.name ?? definitionNode))
   );
 };
 
@@ -205,7 +220,7 @@ export interface DefinitionPreScan {
    * `let f = { … }`) without being collapsible by its own claim.
    */
   readonly callable: ReadonlySet<string>;
-  /** Ranges of `type_definition` nodes that already emit a concrete struct/enum. */
+  /** Ranges of individual names already emitted as concrete types. */
   readonly concreteTypedefRanges: ReadonlySet<string>;
 }
 
@@ -272,17 +287,10 @@ export const buildDefinitionPreScan = (
     // ONE capture-map build per match feeds both suppression sets. These used
     // to be two independent passes over `matches` (each rebuilding this object)
     // on the hot per-file parse path.
-    const captureMap: Record<string, SyntaxNode> = {};
-    for (const capture of match.captures) {
-      captureMap[capture.name] = capture.node;
-    }
+    const captureMap = definitionCaptureMap(match, provider);
 
     const definitionNode = getDefinitionNodeFromCaptures(captureMap);
     if (definitionNode === null) continue;
-
-    if (isConcreteTypedefCapture(captureMap)) {
-      concreteTypedefRanges.add(nodeRangeKey(definitionNode));
-    }
 
     const nameNode = captureMap['name'];
     if (!nameNode && !provider.shouldSkipDefinitionCapture) continue;
@@ -292,6 +300,11 @@ export const buildDefinitionPreScan = (
       skippedMatches ??= new Set();
       skippedMatches.add(match);
       continue;
+    }
+    // A declaration can introduce several names. Only the concrete name
+    // retained by the provider suppresses its duplicate alias capture.
+    if (isConcreteTypedefCapture(captureMap)) {
+      concreteTypedefRanges.add(nodeRangeKey(nameNode ?? definitionNode));
     }
     recordNameClaim(definitionNode, nameNode, label);
   }
@@ -378,6 +391,7 @@ export const CLASS_CONTAINER_TYPES = new Set([
   'record_declaration',
   'class_specifier',
   'struct_specifier',
+  'union_specifier',
   'impl_item',
   'trait_item',
   'struct_item',
@@ -446,6 +460,7 @@ export const CONTAINER_TYPE_TO_LABEL: Record<string, string> = {
   type_alias_declaration: 'TypeAlias',
   struct_declaration: 'Struct',
   struct_specifier: 'Struct',
+  union_specifier: 'Union',
   class_specifier: 'Class',
   class_definition: 'Class',
   impl_item: 'Impl',
@@ -1092,7 +1107,13 @@ export const findEnclosingClassInfo = (
     // enum constant, and every C# `object_creation_expression`), so the
     // walk continues unchanged for those — including on to
     // `enum_declaration`, which sits in CLASS_CONTAINER_TYPES below.
-    if (isJavaAnonymousBodyNode(current) || JAVA_ANON_HOST_TYPES.has(current.type)) {
+    // The synthetic body owns its members. The declaration's own name
+    // still belongs to the surrounding type.
+    if (
+      JAVA_ANON_HOST_TYPES.has(current.type) ||
+      (isJavaAnonymousBodyNode(current) &&
+        current.childForFieldName?.('name')?.startIndex !== node.startIndex)
+    ) {
       const identity = synthesizeJavaTypeIdentity(current);
       if (identity !== undefined) {
         return {

@@ -9,6 +9,8 @@ void pick(T value) {}
 void run() {
   int n = 0;
   int& r = n;
-  pick(r);
+  // By-value deduction for both r and n gives int. Request the reference
+  // specialization explicitly to exercise the other overload.
+  pick<int&>(r);
   pick(n);
 }

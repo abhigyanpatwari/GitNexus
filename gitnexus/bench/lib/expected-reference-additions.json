@@ -101,5 +101,38 @@
       "count": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     }
+  },
+  "checkout-sha256:61900ec0d3b624a7d3c756d6be6dde2facc99c90c8c90809295e88c3ad5709f8": {
+    "_note": "The d02bbe64 corpus gains 12,545 property columns, 29 function columns, two enums with 25 members and two iterator methods. Six timer handles were incorrectly indexed as functions. Of 635 dropped property-dispatch calls, 611 sites have a resolved replacement, 23 are Object.values and one generic call now starts at the operand of await. Interface inheritance uses EXTENDS at all 27 sites. The /api route records two additional unverified consumers. #4751: four sites that call an optional hook through a non-null assertion gain 21 property-dispatch calls, and three of their property reads become calls. A call on the result of a function no longer counts as a second call of that function at four sites; the inner call at import-target.ts:69 is now a local call.",
+    "declarationPositions": {
+      "baseline": {
+        "count": 27089,
+        "sha256": "e40640234469ccfecbe0d7d4ed6024c0ee99c5c27620854cfd23168cff914814"
+      },
+      "candidate": {
+        "count": 27112,
+        "sha256": "c3aaad5b1f8a5f413b1a1cdfeb24680ceb2386ee2e6296e1a49dd4e510173b03"
+      }
+    },
+    "additions": {
+      "count": 4751,
+      "sha256": "ddb523c79f0b43b511fb188513c7514a33023e2c79d8a6cef7ccf177e4910d24"
+    },
+    "removals": {
+      "count": 1073,
+      "sha256": "acd3eed761856a4d320351d110b51492084bfb4c630a9c9d3ea14b60746441ba"
+    },
+    "removedTimerDefinitions": [
+      "DEFINES:File:docker-server.test.mjs->Function:docker-server.test.mjs:fn@889:80.fn@895:27.fn@901:60.guard@917:6",
+      "DEFINES:File:gitnexus/src/core/ingestion/community-processor.ts->Function:gitnexus/src/core/ingestion/community-processor.ts:runGraphologyLeiden.fn@520:60.timeout@539:6",
+      "DEFINES:File:gitnexus/src/core/ingestion/community-processor.ts->Function:gitnexus/src/core/ingestion/community-processor.ts:runIcebugWorker.fn@657:21.timeout@659:4",
+      "DEFINES:File:gitnexus/src/core/ingestion/workers/worker-pool.ts->Function:gitnexus/src/core/ingestion/workers/worker-pool.ts:createWorkerPool.settledWithin@1191:24.fn@1193:32.timer@1194:6",
+      "DEFINES:File:gitnexus/src/core/ingestion/workers/worker-pool.ts->Function:gitnexus/src/core/ingestion/workers/worker-pool.ts:startHeartbeatStallTracker.handle@1026:2",
+      "DEFINES:File:gitnexus/src/core/ingestion/workers/worker-pool.ts->Function:gitnexus/src/core/ingestion/workers/worker-pool.ts:waitForWorkerReady.fn@834:27.timer@880:4"
+    ],
+    "typeOnlyImports": {
+      "count": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
   }
 }

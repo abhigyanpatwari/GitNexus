@@ -32,6 +32,12 @@
 import type { Range } from 'gitnexus-shared';
 import { prototypePropertyKey } from '../utils/ecmascript-literals.js';
 import type { ExtractedDecoratorRoute } from '../workers/parse-worker.js';
+import type {
+  NestApplicationFacts,
+  NestDecoratorRoute,
+  NestModuleFacts,
+  NestVersions,
+} from './nest-global-prefix.js';
 import { indexNestStarChains } from './nest-star-chains.js';
 import { normalizeExtractedRoutePath } from './route-path.js';
 
@@ -50,9 +56,14 @@ export interface NestInheritableRoute {
   readonly httpMethod: string;
   readonly decoratorName: string;
   readonly routePath: string;
+  /** The handler's `@Version()` travels with it to each inheriting controller. */
+  readonly versions?: NestVersions;
 }
 
-/** A top-level class that declares routes or extends another class. */
+/**
+ * A top-level class that declares routes, extends another class, or is a
+ * `@Module()`.
+ */
 export interface NestClassFacts {
   /** Absent for `export default class { … }`, which only its export reaches. */
   readonly name?: string;
@@ -69,6 +80,21 @@ export interface NestClassFacts {
    */
   readonly names: readonly string[] | null;
   readonly routes: readonly NestInheritableRoute[];
+  /**
+   * The prefixes of a `@Controller()` class, one per mount path, as its routes
+   * carry them. With the file, each ties a route back to the class that mounts
+   * it.
+   */
+  readonly controllerPrefixes?: readonly string[];
+  /** The `version` option of that `@Controller()`, for URI versioning. */
+  readonly controllerVersions?: NestVersions;
+  /** What a `@Module()` class lists; see `nest-global-prefix.ts`. */
+  readonly module?: NestModuleFacts;
+}
+
+/** Keep distinct version declarations until the application supplies the served URLs. */
+export function nestRouteClaim(method: string, url: string, versions?: NestVersions): string {
+  return versions === undefined ? `${method} ${url}` : JSON.stringify([method, url, versions]);
 }
 
 /** A controller whose chain of same-file base classes ends at an import. */
@@ -80,7 +106,7 @@ export interface NestOpenController {
   readonly lineNumber: number;
   /** Names declared by the controller and the same-file classes already walked. */
   readonly redeclared: readonly string[];
-  /** `METHOD /url` of the routes its own file already emits for it. */
+  /** Claims of the routes its own file already emits, including any explicit versions. */
   readonly claimed: readonly string[];
   readonly base: { readonly source: string; readonly name: string };
 }
@@ -99,6 +125,8 @@ export interface NestInheritanceFacts {
   readonly starExports: readonly string[];
   /** Local runtime exports that take precedence over this file's star exports. */
   readonly explicitValueExports?: readonly string[];
+  /** The `NestFactory.create()` calls of the file; see `nest-global-prefix.ts`. */
+  readonly applications?: readonly NestApplicationFacts[];
 }
 
 interface ResolvedClass {
@@ -112,7 +140,7 @@ interface ExportBinding {
 
 type ExportResult = ExportBinding | null | undefined;
 type NamedExport = NestInheritanceFacts['reexports'][number];
-type InheritedRoute = ExtractedDecoratorRoute &
+type InheritedRoute = NestDecoratorRoute &
   NestInheritableRoute & {
     readonly handlerFilePath: string;
     readonly url: string;
@@ -230,7 +258,12 @@ interface NameSearch {
   edge: number;
 }
 
-class ClassLookup {
+/**
+ * Follows a class reference to its one declaration, through imports and
+ * `export … from` barrels. Every pass that joins NestJS facts shares one
+ * instance, so a barrel is indexed once for all of them.
+ */
+export class NestClassLookup {
   private readonly indexes = new Map<string, ReturnType<typeof indexClasses>>();
   private readonly targets = new Map<string, string | undefined>();
   private readonly exports = new Map<string, ExportResult>();
@@ -463,7 +496,7 @@ interface ClassRoot {
 /** Build the reachable inheritance forest, cutting one edge per class cycle. */
 function inheritanceForest(
   files: readonly { readonly filePath: string; readonly facts: NestInheritanceFacts }[],
-  lookup: ClassLookup,
+  lookup: NestClassLookup,
 ) {
   const nodes = new Map<ResolvedClass, ClassNode>();
   const roots: ClassRoot[] = [];
@@ -617,7 +650,11 @@ class VisibleRoutes {
     for (let i = facts.routes.length - 1; i >= 0; i--) {
       const route = facts.routes[i];
       const name = route.prototypeKey ?? prototypePropertyKey(route.handlerName);
-      const claim = route.httpMethod + ' ' + normalizeExtractedRoutePath(route.routePath, null);
+      const claim = nestRouteClaim(
+        route.httpMethod,
+        normalizeExtractedRoutePath(route.routePath, null),
+        route.versions,
+      );
       let group = this.methods.get(name);
       if (!group) {
         group = [];
@@ -849,7 +886,7 @@ class VisibleRoutes {
       const { route } = entry;
       const { httpMethod, routePath } = route;
       const url = normalizeExtractedRoutePath(routePath, prefix);
-      const claim = httpMethod + ' ' + url;
+      const claim = nestRouteClaim(httpMethod, url, route.versions);
       if (claimed.has(claim)) return;
       claimed.add(claim);
       const row: InheritedRoute = {
@@ -865,6 +902,8 @@ class VisibleRoutes {
         handlerFilePath: entry.filePath,
         handlerRange: route.handlerRange,
         url,
+        // The handler's version travels with it; the controller's is the mounting class's.
+        ...(route.versions === undefined ? {} : { nestVersions: route.versions }),
       };
       const key = originKey(row);
       // Forest traversal may visit an identical origin from a later controller first.
@@ -893,11 +932,11 @@ function mountTree({ root, cycle }: ClassRoot, routes: Map<string, InheritedRout
 export function resolveNestInheritedRoutes(
   files: readonly { readonly filePath: string; readonly facts: NestInheritanceFacts }[],
   resolveImportTargets: (fromFile: string, moduleSpecifier: string) => readonly string[],
-): ExtractedDecoratorRoute[] {
-  const lookup = new ClassLookup(
+  lookup = new NestClassLookup(
     new Map(files.map((file) => [file.filePath, file.facts])),
     resolveImportTargets,
-  );
+  ),
+): ExtractedDecoratorRoute[] {
   const routes = new Map<string, InheritedRoute>();
   for (const root of inheritanceForest(files, lookup)) mountTree(root, routes);
   // Keep distinct declarations through route selection, including controllers on

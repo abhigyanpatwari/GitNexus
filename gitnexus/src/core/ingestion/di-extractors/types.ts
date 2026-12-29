@@ -45,18 +45,45 @@ export interface DiProviderMatch {
   /** Optional type directly provided by a declaration node, such as a
    * framework factory method whose node is not itself a Class. */
   providedTypeName?: string;
+  /** Additional exact type names supplied by explicit container bindings. */
+  providedTypeAliases?: readonly string[];
   /** Graph node that declares this provider. The shared phase excludes a
    * provider from injection into its own declaration site without knowing the
    * framework-specific declaration model. */
   declaredByNodeId?: string;
-  /** Present when the framework marks this as its preferred candidate. The
-   *  value is appended to the emitted edge reason when it disambiguates. */
+  /** Global preference for every injectable type (e.g. Spring `@Primary`).
+   *  Used when `preferenceByType` is omitted, empty, or has no key for the
+   *  resolved injection type. */
   preferenceReason?: string;
+  /** Preferences keyed by the requested type or its resolved qualified name. */
+  preferenceByType?: Readonly<Record<string, string>>;
 }
 
 /** Per-language DI behavior. Matchers receive whole nodes so the shared phase
  * remains ignorant of language/framework-specific property shapes. */
 export interface DiResolver {
+  /** Canonical index key shared by declarations, type hints and service aliases. */
+  typeNameKey?(name: string): string;
   matchInjectionSites(node: GraphNode): readonly DiInjectionMatch[];
   matchProvider(node: GraphNode): DiProviderMatch | null;
+}
+
+export function isProviderMatch(value: unknown): value is DiProviderMatch {
+  if (value === null || typeof value !== 'object') return false;
+  const provider = value as Partial<DiProviderMatch>;
+  return (
+    Array.isArray(provider.names) &&
+    provider.names.every((name) => typeof name === 'string') &&
+    (provider.providedTypeName === undefined || typeof provider.providedTypeName === 'string') &&
+    (provider.providedTypeAliases === undefined ||
+      (Array.isArray(provider.providedTypeAliases) &&
+        provider.providedTypeAliases.every((name) => typeof name === 'string'))) &&
+    (provider.declaredByNodeId === undefined || typeof provider.declaredByNodeId === 'string') &&
+    (provider.preferenceReason === undefined || typeof provider.preferenceReason === 'string') &&
+    (provider.preferenceByType === undefined ||
+      (typeof provider.preferenceByType === 'object' &&
+        provider.preferenceByType !== null &&
+        !Array.isArray(provider.preferenceByType) &&
+        Object.values(provider.preferenceByType).every((reason) => typeof reason === 'string')))
+  );
 }

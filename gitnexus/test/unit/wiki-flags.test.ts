@@ -545,6 +545,22 @@ describe('wikiCommand provider switch persistence', () => {
     expect(saved.grokModel).toBe('grok-build');
     expect(saved.model).toBeUndefined();
   });
+
+  it.each(['antropic', 'OpenAI', 'gemini'])(
+    'rejects unknown --provider %s without touching the saved config',
+    async (provider) => {
+      const saveCLIConfig = await saveProviderSwitch(
+        { provider: 'anthropic', apiKey: 'saved-key', model: 'claude-x' },
+        { provider },
+      );
+
+      expect(saveCLIConfig).not.toHaveBeenCalled();
+      expect(process.exitCode).toBe(1);
+      expect(console.log).toHaveBeenCalledWith(
+        expect.stringMatching(/^ {2}Error: --provider must be one of openai, .*anthropic \(got "/),
+      );
+    },
+  );
 });
 
 // ─── --verbose flag ──────────────────────────────────────────────────
@@ -683,7 +699,7 @@ describe('wikiCommand --timeout validation', () => {
     process.exitCode = originalExitCode;
   });
 
-  it.each(['', '   ', '0', '-1', 'abc', '3.14', tooLargeTimeout])(
+  it.each(['', '   ', '0', '-1', 'abc', '3.14', '2147484', tooLargeTimeout])(
     'rejects invalid --timeout value %s before starting generation',
     async (timeout) => {
       const generatorCtor = vi.fn().mockImplementation(() => ({
@@ -746,7 +762,7 @@ describe('wikiCommand --timeout validation', () => {
       expect(process.exitCode).toBe(1);
       expect(generatorCtor).not.toHaveBeenCalled();
       const expectedMessage =
-        timeout === tooLargeTimeout
+        timeout === tooLargeTimeout || timeout === '2147484'
           ? '  Error: --timeout is too large\n'
           : '  Error: --timeout must be a positive integer\n';
       expect(consoleSpy).toHaveBeenCalledWith(expectedMessage);
@@ -943,6 +959,15 @@ describe('wikiCommand option mapping and validation', () => {
 
     expect(harness.generatorCtor).toHaveBeenCalledTimes(1);
     expect(harness.getCapturedConfig()?.requestTimeoutMs).toBe(120_000);
+  });
+
+  it('accepts the largest --timeout below Node’s timer delay limit', async () => {
+    const harness = await loadWikiCommandHarness();
+
+    await harness.wikiCommand('/tmp/repo', { timeout: '2147483' });
+
+    expect(harness.generatorCtor).toHaveBeenCalledTimes(1);
+    expect(harness.getCapturedConfig()?.requestTimeoutMs).toBe(2_147_483_000);
   });
 
   it('leaves requestTimeoutMs undefined when --timeout is omitted', async () => {
@@ -2131,6 +2156,7 @@ describe('WikiGenerator lang-mismatch cache guard', () => {
   async function seedMeta(wikiDir: string, meta: object) {
     await fs.mkdir(wikiDir, { recursive: true });
     await fs.writeFile(path.join(wikiDir, 'meta.json'), JSON.stringify(meta));
+    await fs.writeFile(path.join(wikiDir, 'overview.md'), '# Existing overview\n');
   }
 
   it('throws an actionable error when commit matches but lang differs', async () => {

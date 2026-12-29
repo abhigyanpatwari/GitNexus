@@ -1,5 +1,5 @@
 import type { ParameterTypeClass } from 'gitnexus-shared';
-import { classifyCppParameterType } from '../cpp/arity-metadata.js';
+import { classifyCppParameterDeclaration } from '../cpp/arity-metadata.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 
 export interface CArityInfo {
@@ -58,9 +58,7 @@ export function computeCDeclarationArity(node: SyntaxNode): CArityInfo {
       const typeNode = p.childForFieldName('type');
       const type = typeNode?.text ?? 'unknown';
       types.push(type);
-      typeClasses.push(
-        classifyCppParameterType(type, p.childForFieldName('declarator')?.text, p.text),
-      );
+      typeClasses.push(classifyCppParameterDeclaration(p, type));
     }
   }
 
@@ -84,7 +82,7 @@ export function computeCCallArity(node: SyntaxNode): number {
     const child = argList.child(i);
     if (child === null) continue;
     // Skip punctuation (commas, parens)
-    if (child.type !== ',' && child.type !== '(' && child.type !== ')') {
+    if (!child.isExtra && child.type !== ',' && child.type !== '(' && child.type !== ')') {
       count++;
     }
   }

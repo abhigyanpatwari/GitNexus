@@ -1,3 +1,6 @@
+import { javaAnnotationFacts, springAnnotationBinder } from './java/spring-annotation-scope.js';
+import { projectAnnotationRoutes } from '../route-extractors/spring-annotation-project.js';
+import { getJavaParser as annotationParser } from './java/query.js';
 /**
  * Java language provider.
  *
@@ -15,10 +18,10 @@ import { defineLanguage } from '../language-provider.js';
 import type { AstFrameworkPatternConfig } from '../language-provider.js';
 import { createLeadingDocDescriptionExtractor } from '../utils/ast-helpers.js';
 import { javaTypeConfig } from '../type-extractors/jvm.js';
-import { extractSpringRoutes, extractSpringTypes } from '../route-extractors/spring.js';
+import { extractSpringRoutes, extractSpringTypes } from './java/spring-routes.js';
 import {
   extractJavaModuleConstants,
-  foldJavaOperands,
+  foldPreparedJavaOperands,
   isJavaConstantFile,
   prepareJavaRouteConstants,
 } from '../route-extractors/java-const-resolver.js';
@@ -250,6 +253,17 @@ export const javaProvider = defineLanguage({
   orderSameNameTypeCandidates: orderJavaSameNameTypeCandidates,
 
   // ── Route extraction ──
+  extractRouteFacts: (tree, _file, lineOffset) => {
+    const facts = javaAnnotationFacts(tree.rootNode, lineOffset);
+    return facts.definitions.length || facts.requests.length ? facts : undefined;
+  },
+  resolveRouteFacts: projectAnnotationRoutes(annotationParser, (tree, file, lookup) => {
+    const bind = springAnnotationBinder(tree.rootNode, lookup);
+    return {
+      routes: extractSpringRoutes(tree, file, 0, bind),
+      inherited: extractSpringTypes(tree, file, bind),
+    };
+  }),
   extractDecoratorRoutes: extractSpringRoutes,
   extractRouteInheritanceTypes: extractSpringTypes,
 
@@ -262,19 +276,15 @@ export const javaProvider = defineLanguage({
   // classes are routinely named `ApiPaths`/`Routes`/`Paths`, which a
   // `*Constants`-style gate would silently drop (review round-2 High finding).
   extractModuleConstants: extractJavaModuleConstants,
-  // One gate, shared with the group side's `prepareRepo` pre-pass so the two
-  // subsystems cannot disagree about which files define constants (see
-  // JAVA_CONSTANT_FILE_RE — the previous divergence dropped constant
-  // INTERFACES on this side only, which cost the graph its Route nodes while
-  // the group still published the contract).
+  // Every named compilation unit can supply a competing top-level type, even
+  // an empty class. The worker already has a tree: read declarations directly
+  // instead of guessing where an annotation's arguments end from source text.
   moduleConstantHeuristic: (content) =>
+    /\bpackage\b/.test(content) ||
     isJavaConstantFile(content) ||
-    // Class imports and static (including on-demand) imports can bind a
-    // constant ref. Ordinary `import a.b.*;` is not a Java type import and is
-    // not expanded by extractJavaModuleConstants, so it must not harvest.
     /\bimport\s+(?:static\s+[\w.]+(?:\.\*)?|[\w.]+)\s*;/.test(content),
   prepareRouteConstants: prepareJavaRouteConstants,
-  foldRoutePathOperands: foldJavaOperands,
+  foldRoutePathOperands: foldPreparedJavaOperands,
   // Async messaging facts for the `springDestinations` phase. Both stores are
   // repopulated on the main thread by `applyJavaCaptureSideChannel`, so this
   // answers for cache hits and misses alike.

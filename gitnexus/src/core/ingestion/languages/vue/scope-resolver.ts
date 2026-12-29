@@ -52,12 +52,19 @@
  */
 
 import type { ParsedFile } from 'gitnexus-shared';
-import { SupportedLanguages, getLanguageFromFilename } from 'gitnexus-shared';
+import { EdgeConfidence, SupportedLanguages, getLanguageFromFilename } from 'gitnexus-shared';
 import { generateId } from '../../../../lib/utils.js';
 import { typescriptScopeResolver } from '../typescript/scope-resolver.js';
 import { populateClassOwnedMembers } from '../../scope-resolution/scope/walkers.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { canonicalizeEcmaWorkspaceBindings } from '../typescript/canonicalize-bindings.js';
+import {
+  createGlobalReceiverLookup,
+  indexEmbeddedProjectOptions,
+} from '../typescript/global-declarations.js';
+import { validateTsIndexElement } from '../typescript/index-operand.js';
+import { indexTsCallArguments } from '../typescript/call-arguments.js';
+import { indexTsSignatures } from '../typescript/index-signatures.js';
 import { simpleKey } from '../../scope-resolution/graph-bridge/node-lookup.js';
 import { vueProvider } from '../vue.js';
 import { loadTsconfigIndex } from '../typescript/tsconfig.js';
@@ -70,6 +77,7 @@ import { typescriptArityCompatibility, typescriptMergeBindings } from '../typesc
 import { makeVueResolveImportTarget } from './import-target.js';
 import { extractVueTemplateEdgeData } from '../../vue-sfc-extractor.js';
 import { extractParsedFile } from '../../scope-extractor-bridge.js';
+import { indexOnlyElementType } from '../../type-extractors/shared.js';
 
 // Languages whose files may be pulled into the Vue scope-resolution pass
 // as import-closure context (`.vue` → `.ts` / `.js` cross-file resolution).
@@ -92,6 +100,21 @@ async function loadResolutionConfig(repoPath: string, fresh = false) {
 
 const vueScopeResolver: ScopeResolver = {
   populateWorkspaceReferences: canonicalizeEcmaWorkspaceBindings,
+  populateNamespaceSiblings(files, indexes, context) {
+    const config = context?.resolutionConfig as Awaited<ReturnType<typeof loadResolutionConfig>>;
+    indexEmbeddedProjectOptions(files, indexes, config);
+    indexTsCallArguments(files, indexes);
+    indexTsSignatures(files, indexes);
+  },
+  indexValidationElementType: (type, via) => validateTsIndexElement(type, via, 'runtime'),
+  resolveReceiverMember: typescriptScopeResolver.resolveReceiverMember,
+  resolveDeclaredReceiverMember: typescriptScopeResolver.resolveDeclaredReceiverMember,
+  receiverCallSite: typescriptScopeResolver.receiverCallSite,
+  callResultAssignmentApplies: typescriptScopeResolver.callResultAssignmentApplies,
+  receiverMemberLookupCoversAllCalls: true,
+  // T[] has a built-in number index. A generic name (even Array) can instead
+  // declare an index signature whose result is unrelated to its type argument.
+  elementTypeOf: (type, via) => (type.endsWith('[]') ? indexOnlyElementType(type, via) : undefined),
   language: SupportedLanguages.Vue,
   languageProvider: vueProvider,
   importEdgeReason: 'vue-scope: import',
@@ -113,6 +136,8 @@ const vueScopeResolver: ScopeResolver = {
   arityCompatibility: (callsite, def) => typescriptArityCompatibility(def, callsite),
 
   buildMro: typescriptScopeResolver.buildMro,
+
+  createGlobalReceiverLookup,
 
   populateOwners: (parsed: ParsedFile) => populateClassOwnedMembers(parsed),
 
@@ -285,7 +310,7 @@ const vueScopeResolver: ScopeResolver = {
           sourceId: fileId,
           targetId: targetFileId,
           type: 'CALLS',
-          confidence: 0.9,
+          confidence: EdgeConfidence.namedComponentUse,
           reason: 'vue-template-component',
         });
       }
@@ -299,7 +324,7 @@ const vueScopeResolver: ScopeResolver = {
           sourceId: fileId,
           targetId: handlerNodeId,
           type: 'CALLS',
-          confidence: 0.9,
+          confidence: EdgeConfidence.templateEventHandler,
           reason: 'vue-template-callback',
         });
       }
@@ -319,7 +344,7 @@ const vueScopeResolver: ScopeResolver = {
           sourceId: handlerNodeId,
           targetId: targetFileId,
           type: 'BINDS_EVENT_HANDLER',
-          confidence: 0.9,
+          confidence: EdgeConfidence.componentEventBinding,
           reason: `vue-event: @${eventName}`,
         });
       }
@@ -331,7 +356,7 @@ const vueScopeResolver: ScopeResolver = {
           sourceId: fileId,
           targetId: fileId,
           type: 'EMITS_EVENT',
-          confidence: 0.9,
+          confidence: EdgeConfidence.emittedEvent,
           reason: `vue-emit: ${eventName}`,
         });
       }
@@ -345,7 +370,7 @@ const vueScopeResolver: ScopeResolver = {
           sourceId: fileId,
           targetId: varNodeId,
           type: 'ACCESSES',
-          confidence: 0.8,
+          confidence: EdgeConfidence.templateAttributeBinding,
           reason: 'vue-template-attribute',
         });
       }

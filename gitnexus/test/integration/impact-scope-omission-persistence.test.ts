@@ -3,7 +3,10 @@ import { LocalBackend } from '../../src/mcp/local/local-backend.js';
 import { listRegisteredRepos, saveMeta } from '../../src/storage/repo-manager.js';
 import { withTestLbugDB } from '../helpers/test-indexed-db.js';
 import { summarizeUnresolvedOverloads } from '../../src/core/ingestion/scope-resolution/unresolved-overloads.js';
-import { summarizeCompetingBindingDrops } from '../../src/core/ingestion/scope-resolution/competing-binding-drops.js';
+import {
+  competingBindingCoverageComplete,
+  summarizeCompetingBindingDrops,
+} from '../../src/core/ingestion/scope-resolution/competing-binding-drops.js';
 
 vi.mock('../../src/storage/repo-manager.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/storage/repo-manager.js')>();
@@ -39,8 +42,18 @@ withTestLbugDB(
         unresolvedOverloads: summarizeUnresolvedOverloads([]),
         competingBindingDrops: summarizeCompetingBindingDrops([]),
       };
+      // Built as run-analyze builds it: a failed extraction leaves the
+      // competing-binding receipt incomplete.
       await saveMeta(handle.tmpHandle.dbPath, {
         ...baseMeta,
+        competingBindingDrops: summarizeCompetingBindingDrops(
+          [],
+          competingBindingCoverageComplete({
+            resolutionOutcomes: [],
+            unavailableScopeLanguageFiles: 0,
+            scopeExtractionFailures: ['src/broken.ts'],
+          }),
+        ),
         scopeExtractionFailures: { total: 1, paths: ['src/broken.ts'] },
       });
 
@@ -54,14 +67,20 @@ withTestLbugDB(
         name: 'formatDate',
         file_path: 'src/util.ts',
       });
+      // The partial receipt adds its own note but no dropped-call count.
+      const partialCoverage = expect.arrayContaining([
+        expect.stringContaining('Competing-binding drop coverage is partial'),
+      ]);
       expect(impact).toMatchObject({
         epistemic: 'lower-bound',
-        causes: { scopeExtractionFiles: 1 },
+        boundaries: partialCoverage,
+        causes: { scopeExtractionFiles: 1, competingBindings: 0 },
       });
       expect(context).toMatchObject({
         status: 'found',
         epistemic: 'lower-bound',
-        causes: { scopeExtractionFiles: 1 },
+        boundaries: partialCoverage,
+        causes: { scopeExtractionFiles: 1, competingBindings: 0 },
       });
 
       await saveMeta(handle.tmpHandle.dbPath, baseMeta);

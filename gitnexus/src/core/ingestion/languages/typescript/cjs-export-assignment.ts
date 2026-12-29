@@ -35,6 +35,7 @@
  */
 
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { canonicalTypeScriptName, literalMethodName } from './identifiers.js';
 
 /**
  * Module-scope declared names per program root.
@@ -236,6 +237,77 @@ export function isCommonJsModule(root: SyntaxNode, filePath?: string): boolean {
   const result = !sawEsmSignal && sawCjsSignal;
   isCommonJsByRoot.set(root, result);
   return result;
+}
+
+/** The binder recognizes string and numeric literals, including untagged constant templates. */
+function isCompilerPropertyKey(key: SyntaxNode | null): boolean {
+  return (
+    key?.type === 'string' ||
+    (key?.type === 'number' && !key.text.endsWith('n')) ||
+    (key?.type === 'template_string' && literalMethodName(key) !== undefined)
+  );
+}
+
+/** `exports`, `module.exports` or a literal subscript naming the same object. */
+function isExportsObject(node: SyntaxNode | null): boolean {
+  if (node === null) return false;
+  if (node.type === 'identifier') return canonicalTypeScriptName(node.text) === 'exports';
+  if (node.type !== 'member_expression' && node.type !== 'subscript_expression') return false;
+  const object = node.childForFieldName('object');
+  if (object?.type !== 'identifier' || canonicalTypeScriptName(object.text) !== 'module')
+    return false;
+  if (node.type === 'member_expression')
+    return canonicalTypeScriptName(node.childForFieldName('property')?.text ?? '') === 'exports';
+  const key = node.childForFieldName('index');
+  return isCompilerPropertyKey(key) && literalMethodName(key) === 'exports';
+}
+
+/** The binder recognizes writes to `module.exports` or a literal property on an exports object. */
+function isCompilerCommonJsExportAssignment(node: SyntaxNode): boolean {
+  const left = node.childForFieldName('left');
+  if (left?.type !== 'member_expression' && left?.type !== 'subscript_expression') return false;
+  if (
+    left.type === 'subscript_expression' &&
+    !isCompilerPropertyKey(left.childForFieldName('index'))
+  )
+    return false;
+  return isExportsObject(left) || isExportsObject(left.childForFieldName('object'));
+}
+
+/** Is `node` one of the forms TypeScript's binder reads as CommonJS export or import? */
+function isCompilerCommonJsIndicator(node: SyntaxNode): boolean {
+  if (node.type === 'assignment_expression') return isCompilerCommonJsExportAssignment(node);
+  if (node.type !== 'call_expression') return false;
+  const callee = node.childForFieldName('function');
+  const requireCall =
+    callee?.type === 'identifier' && canonicalTypeScriptName(callee.text) === 'require';
+  if (!requireCall) {
+    if (callee?.type !== 'member_expression') return false;
+    const object = callee.childForFieldName('object');
+    if (object?.type !== 'identifier' || canonicalTypeScriptName(object.text) !== 'Object')
+      return false;
+    if (
+      canonicalTypeScriptName(callee.childForFieldName('property')?.text ?? '') !== 'defineProperty'
+    )
+      return false;
+  }
+  const args =
+    node.childForFieldName('arguments')?.namedChildren.filter((arg) => arg.type !== 'comment') ??
+    [];
+  if (requireCall) return args.length === 1;
+  return args.length === 3 && isExportsObject(args[0]) && isCompilerPropertyKey(args[1]);
+}
+
+/**
+ * The compiler looks for CommonJS calls and export assignments anywhere in
+ * JavaScript, even inside a function with shadowing parameters. Bare reads
+ * of `module` and `exports` only inform the separate wrapper check in
+ * {@link isCommonJsModule}.
+ */
+export function hasCompilerCommonJsIndicator(root: SyntaxNode): boolean {
+  return root
+    .descendantsOfType(['assignment_expression', 'call_expression'])
+    .some(isCompilerCommonJsIndicator);
 }
 
 /**

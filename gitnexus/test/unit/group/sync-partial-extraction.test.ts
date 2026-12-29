@@ -13,7 +13,7 @@ import {
   nodeText,
   parseTypeScript,
   staticMemberName,
-} from '../../helpers/parse-typescript-source.js';
+} from '../../../tools/parse-typescript-source.js';
 import type {
   ContractRegistry,
   ExtractedContract,

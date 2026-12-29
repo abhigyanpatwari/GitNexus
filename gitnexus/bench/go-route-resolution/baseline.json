@@ -5,7 +5,7 @@
     "spread": "One typed receiver and route per function.",
     "concentrated": "One receiver declaration with growing same-type writes and registrations in one function.",
     "lexical": "Captured writes, callable parameters, inner router shadowing and outer package handlers; exact identities include declines.",
-    "method_bucket": "Repeated type/function/method names across growing packages; type hits, absent methods, bare functions and constructors. Methods use sibling-file worker owner IDs.",
+    "method_bucket": "Repeated type/function/method names across growing packages; type hits, absent methods, bare functions and constructors. Workers record qualified method names in a sibling file before receiver ownership resolves.",
     "import_bindings": "Implicit package clauses across eight files and explicit aliases; exact callback counts guard unnecessary target/source reads."
   },
   "_triage": "Verify identities and counts before considering a timing failure. Re-run without competing CPU load. Budgets retain headroom above five observed runs while rejecting the pre-optimization quadratic paths. Do not update identities or raise budgets to hide missing symbols or repeated scans. The pre-optimization implementation was also run with --check: identities passed and the concentrated/method_bucket scaling gates failed. Isolated mutations rejected null/false/0/empty-string/array baselines, missing fingerprint/count/budget fields, and an extractor returning no routes.",

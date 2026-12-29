@@ -225,6 +225,17 @@ export function interpretTsTypeBinding(captures: CaptureMatch): ParsedTypeBindin
   const typeCap = captures['@type-binding.type'];
   if (nameCap === undefined || typeCap === undefined) return null;
 
+  // A literal owner is an identifier. Even `object` and `unknown` can name
+  // concrete values, so do not run them through annotation normalization.
+  if (captures['@type-binding.value-owner']) {
+    return {
+      boundName: canonicalTypeScriptName(nameCap.text),
+      rawTypeName: canonicalTypeScriptName(typeCap.text),
+      source: 'self',
+      lookupPurpose: 'value',
+    };
+  }
+
   // Readonly/array/nullable wrappers can stack; apply passes until a
   // fixed point (bounded by the text length since every strip monotonically
   // shrinks the string).
@@ -256,25 +267,36 @@ export function interpretTsTypeBinding(captures: CaptureMatch): ParsedTypeBindin
   // the next-best binding for the same name.
   if (UNINFORMATIVE_TYPES.has(rawType)) return null;
 
-  // Anchor captures distinguish the source of the binding. Order
-  // matters: more-specific anchors take precedence. `this` is a
-  // TypeScript-specific receiver synthesized in `receiver-binding.ts`
-  // (Unit 3); treat it as `self` for Registry.lookup parity with
-  // Python/C#.
-  let source: TypeRef['source'] = 'parameter-annotation';
-  if (captures['@type-binding.this'] !== undefined) source = 'self';
-  else if (captures['@type-binding.constructor'] !== undefined) source = 'constructor-inferred';
-  else if (captures['@type-binding.assertion'] !== undefined) source = 'annotation';
-  else if (captures['@type-binding.annotation'] !== undefined) source = 'annotation';
-  else if (captures['@type-binding.member-alias'] !== undefined) source = 'assignment-inferred';
-  else if (captures['@type-binding.alias'] !== undefined) source = 'assignment-inferred';
-  else if (captures['@type-binding.return'] !== undefined) source = 'return-annotation';
-  else if (captures['@type-binding.parameter-property'] !== undefined) source = 'annotation';
-  else if (captures['@type-binding.destructured'] !== undefined) source = 'assignment-inferred';
-  else if (captures['@type-binding.map-tuple-entry'] !== undefined) source = 'assignment-inferred';
-  else if (captures['@type-binding.instanceof-narrow'] !== undefined) source = 'annotation';
+  return {
+    boundName: canonicalTypeScriptName(nameCap.text),
+    rawTypeName: rawType,
+    source: bindingSource(captures),
+  };
+}
 
-  return { boundName: canonicalTypeScriptName(nameCap.text), rawTypeName: rawType, source };
+/** More specific anchors take precedence when a binding carries several captures. */
+function bindingSource(captures: CaptureMatch): TypeRef['source'] {
+  if (captures['@type-binding.this'] !== undefined) return 'self';
+  if (captures['@type-binding.constructor'] !== undefined) return 'constructor-inferred';
+  if (
+    captures['@type-binding.assertion'] !== undefined ||
+    captures['@type-binding.annotation'] !== undefined
+  )
+    return 'annotation';
+  if (
+    captures['@type-binding.member-alias'] !== undefined ||
+    captures['@type-binding.alias'] !== undefined
+  )
+    return 'assignment-inferred';
+  if (captures['@type-binding.return'] !== undefined) return 'return-annotation';
+  if (captures['@type-binding.parameter-property'] !== undefined) return 'annotation';
+  if (
+    captures['@type-binding.destructured'] !== undefined ||
+    captures['@type-binding.map-tuple-entry'] !== undefined
+  )
+    return 'assignment-inferred';
+  if (captures['@type-binding.instanceof-narrow'] !== undefined) return 'annotation';
+  return 'parameter-annotation';
 }
 
 function normalizeBindingType(text: string): string {

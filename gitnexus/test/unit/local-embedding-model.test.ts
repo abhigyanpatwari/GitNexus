@@ -97,6 +97,19 @@ describe('local embedding model selection', () => {
     expect(result.map((vec) => vec.length)).toEqual([768, 768]);
   });
 
+  it('resolves deferred publication identity without parsing embedding thread config', () => {
+    const previous = process.env.GITNEXUS_EMBEDDING_THREADS;
+    process.env.GITNEXUS_EMBEDDING_THREADS = 'not-a-number';
+    try {
+      expect(() => resolveEmbeddingIdentity()).not.toThrow();
+      expect(resolveEmbeddingIdentity().model).toBe(DEFAULT_EMBEDDING_CONFIG.modelId);
+      expect(resolveEmbeddingIdentity().provider).toBe('local');
+    } finally {
+      if (previous === undefined) delete process.env.GITNEXUS_EMBEDDING_THREADS;
+      else process.env.GITNEXUS_EMBEDDING_THREADS = previous;
+    }
+  });
+
   it('changes the content hash for a custom model only', () => {
     const node: EmbeddableNode = {
       id: 'Function:foo:src/main.ts',

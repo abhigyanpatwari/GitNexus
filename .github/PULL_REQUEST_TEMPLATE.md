@@ -47,6 +47,7 @@
 
 ## Checklist
 
+- [ ] PR title follows `type(scope): subject`, for example `fix(cli): handle empty input`
 - [ ] PR body meets repo minimum length (workflow may label short descriptions)
 - [ ] If `AGENTS.md` / overlays changed: headers, scope block, and changelog updated per project conventions
 - [ ] No secrets, tokens, or machine-specific paths committed

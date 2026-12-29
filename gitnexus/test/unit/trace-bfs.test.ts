@@ -940,3 +940,124 @@ describe('trace: BFS core', () => {
     expect(result.hopCount).toBe(1);
   });
 });
+
+describe('trace: line numbers', () => {
+  // Stored 0-based, as the graph holds them: Top is on the first line of its
+  // file, Mid on the 10th, End on the 42nd.
+  const TOP = {
+    id: 'func:Top',
+    name: 'Top',
+    type: 'Function',
+    filePath: 'src/top.ts',
+    startLine: 0,
+    endLine: 2,
+  };
+  const END = {
+    id: 'func:End',
+    name: 'End',
+    type: 'Function',
+    filePath: 'src/end.ts',
+    startLine: 41,
+    endLine: 58,
+  };
+  const toMid = {
+    sourceId: 'func:Top',
+    id: 'func:Mid',
+    name: 'Mid',
+    type: 'Function',
+    filePath: 'src/mid.ts',
+    startLine: 9,
+    edgeType: 'CALLS',
+    confidence: 1.0,
+  };
+  const toEnd = { ...toMid, sourceId: 'func:Mid', id: END.id, name: 'End', startLine: 41 };
+
+  let backend: LocalBackend;
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    backend = await makeBackend();
+  });
+
+  it('reports both endpoints and every hop 1-based', async () => {
+    vi.mocked(executeParameterized).mockImplementation(
+      makeResolveMock([TOP], [END], { 'func:Top': [toMid], 'func:Mid': [toEnd] }),
+    );
+
+    const result = await backend.callTool('trace', { from: 'Top', to: 'End' });
+
+    expect(result.status).toBe('ok');
+    expect(result.from.startLine).toBe(1); // stored 0: the first line of the file
+    expect(result.to.startLine).toBe(42); // stored 41
+    expect(result.hops.map((hop: { startLine: number }) => hop.startLine)).toEqual([1, 10, 42]);
+  });
+
+  it('reports a symbol traced to itself 1-based', async () => {
+    vi.mocked(executeParameterized).mockImplementation(makeResolveMock([END], [END]));
+
+    const result = await backend.callTool('trace', { from: 'End', to: 'End' });
+
+    expect(result.hopCount).toBe(0);
+    expect(result.from.startLine).toBe(42);
+    expect(result.to.startLine).toBe(42);
+    expect(result.hops).toStrictEqual([{ name: 'End', filePath: 'src/end.ts', startLine: 42 }]);
+  });
+
+  it('reports the furthest symbol of a no_path 1-based', async () => {
+    vi.mocked(executeParameterized).mockImplementation(
+      makeResolveMock([TOP], [END], { 'func:Top': [toMid] }),
+    );
+
+    const result = await backend.callTool('trace', { from: 'Top', to: 'End' });
+
+    expect(result.status).toBe('no_path');
+    expect(result.from.startLine).toBe(1);
+    expect(result.to.startLine).toBe(42);
+    expect(result.furthest).toEqual({
+      name: 'Mid',
+      filePath: 'src/mid.ts',
+      startLine: 10,
+      depth: 1,
+    });
+  });
+
+  it('reports the candidates of an ambiguous endpoint 1-based', async () => {
+    vi.mocked(executeParameterized).mockResolvedValue([
+      { ...TOP, id: 'func:Dup:1', name: 'Dup' },
+      { ...END, id: 'func:Dup:2', name: 'Dup' },
+    ]);
+
+    const result = await backend.callTool('trace', { from: 'Dup', to: 'End' });
+
+    expect(result.status).toBe('ambiguous');
+    expect(
+      result.candidates.map((c: { startLine: number; endLine: number }) => [
+        c.startLine,
+        c.endLine,
+      ]),
+    ).toEqual([
+      [1, 3],
+      [42, 59],
+    ]);
+  });
+
+  it('leaves a symbol that has no stored line without one', async () => {
+    // A node such as a File has no line. It must not come out as line 1.
+    vi.mocked(executeParameterized).mockImplementation(
+      makeResolveMock([{ ...TOP, startLine: null, endLine: null }], [END], {
+        'func:Top': [{ ...toMid, startLine: null }],
+        'func:Mid': [toEnd],
+      }),
+    );
+
+    const result = await backend.callTool('trace', { from: 'Top', to: 'End' });
+
+    expect(result.status).toBe('ok');
+    expect(result.from.startLine).toBeUndefined();
+    expect(result.hops.map((hop: { startLine?: number }) => hop.startLine)).toEqual([
+      undefined,
+      undefined,
+      42,
+    ]);
+  });
+});

@@ -7,6 +7,7 @@ import { stripWindowsLongPathPrefix } from '../lib/utils.js';
 import { getGlobalDir } from './global-dir.js';
 import type { ContentRetention, RepoMeta } from './repo-meta.js';
 import {
+  BRANCH_ADMISSION_DIR,
   GITNEXUS_DIR,
   INDEX_METADATA_FILE,
   LEGACY_METADATA_FILE,
@@ -26,6 +27,7 @@ export { STORAGE_PATH_ENV, STORAGE_ROOT_ENV };
 const INDEX_LOCK_ARTIFACTS = new Set([
   'analyze.lock',
   'analyze.lock.guard',
+  BRANCH_ADMISSION_DIR,
   // A shared-store checkout's pointer (#3352) and the ignore file beside it
   // are not index data either.
   SHARED_STORE_POINTER,
@@ -180,7 +182,7 @@ export const isUnusableIndexInspection = (
 const samePath = (left: string, right: string): boolean =>
   process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right;
 
-const isRepositoryLocalStoragePath = (repoPath: string, storagePath: string): boolean =>
+export const isRepositoryLocalStoragePath = (repoPath: string, storagePath: string): boolean =>
   samePath(comparablePath(defaultStoragePath(repoPath)), comparablePath(storagePath));
 
 const isMissingFilesystemError = (error: unknown): boolean => {

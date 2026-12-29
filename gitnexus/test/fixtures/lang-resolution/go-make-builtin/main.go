@@ -7,3 +7,9 @@ func main() {
 	m := make(map[string]User)
 	m["key"].Greet()
 }
+
+func pointerMapGreet() string {
+	m := make(map[string]*User)
+	m["key"] = &User{}
+	return m["key"].Greet()
+}
