@@ -38,6 +38,21 @@ describe('pythonDecoratorRouteMethods', () => {
     ],
     ['a parenthesized list', '@app.route("/x", methods=(["POST"]))', ['POST']],
     ['a parenthesized entry', '@app.route("/x", methods=[("POST"), "GET"])', ['POST', 'GET']],
+    [
+      'a comment in a parenthesized entry',
+      '@app.route("/x", methods=[( # write\n "POST")])',
+      ['POST'],
+    ],
+    [
+      'a comment in a parenthesized list',
+      '@app.route("/x", methods=( # write\n ["POST"]))',
+      ['POST'],
+    ],
+    [
+      'a comment between joined lists',
+      '@app.route("/x", methods=(["GET"] # read\n + ["POST"]))',
+      ['GET', 'POST'],
+    ],
     ['joined lists', '@app.route("/x", methods=["GET"] + ["PUT", "POST"])', ['GET', 'PUT', 'POST']],
     ['a list joined to a variable', '@app.route("/x", methods=["GET"] + EXTRA)', ['GET', '*']],
     ['methods after an unpacked list', '@app.route("/x", methods=[*BASE, "POST"])', ['*', 'POST']],

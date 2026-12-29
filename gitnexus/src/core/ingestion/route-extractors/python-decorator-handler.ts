@@ -30,9 +30,14 @@ export function pythonDecoratorRouteMethods(
   return methods.length > 0 ? [...new Set(methods)] : ['*'];
 }
 
+/** Parts of an expression; Python allows a comment between any two of them. */
+function partsOf(node: SyntaxNode): SyntaxNode[] {
+  return node.namedChildren.filter((child) => child.type !== 'comment');
+}
+
 /** Methods of a `methods` value, with `*` for each part the file does not spell out. */
 function declaredMethods(value: SyntaxNode): string[] {
-  const parts = value.namedChildren.filter((child) => child.type !== 'comment');
+  const parts = partsOf(value);
   switch (value.type) {
     case 'none':
       return ['GET'];
@@ -53,7 +58,7 @@ function declaredMethods(value: SyntaxNode): string[] {
 
 /** Method named by one entry of a list. An expression, even `"A" + "B"`, is not read. */
 function entryMethod(entry: SyntaxNode): string {
-  const [inner] = entry.type === 'parenthesized_expression' ? entry.namedChildren : [];
+  const [inner] = entry.type === 'parenthesized_expression' ? partsOf(entry) : [];
   return inner ? entryMethod(inner) : (normalizeRouteMethod(pythonStringLiteral(entry)) ?? '*');
 }
 
