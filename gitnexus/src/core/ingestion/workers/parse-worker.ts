@@ -2106,10 +2106,10 @@ const processFileGroupFiles = (
           const httpMethod = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH'].includes(method)
             ? method
             : 'GET';
+          const httpMethods = provider.decoratorRouteMethods?.(decoratorNode) ?? [httpMethod];
           const handlerName = provider.decoratorRouteHandlerName?.(decoratorNode);
           const base = {
             filePath: file.path,
-            httpMethod,
             decoratorName,
             lineNumber: mapRow(decoratorNode.startPosition.row),
             ...(decoratorReceiver ? { decoratorReceiver } : {}),
@@ -2119,7 +2119,9 @@ const processFileGroupFiles = (
             // String-literal path (the fast path, unchanged). Empty-string
             // literal `""` has no `string_content` → `decoratorArg` undefined →
             // routePath '' (a valid path under an APIRouter prefix).
-            result.decoratorRoutes.push({ ...base, routePath: decoratorArg ?? '' });
+            for (const httpMethod of httpMethods) {
+              result.decoratorRoutes.push({ ...base, httpMethod, routePath: decoratorArg ?? '' });
+            }
           } else if (decoratorArgExpr) {
             // #2391 non-literal path (imported/composed constant). Emit the raw
             // expression + its operands for cross-file resolution in parse-impl;
@@ -2128,12 +2130,15 @@ const processFileGroupFiles = (
               decoratorArgExpr.type === 'identifier'
                 ? [{ kind: 'ref', name: decoratorArgExpr.text }]
                 : parseConstOperands(decoratorArgExpr);
-            result.decoratorRoutes.push({
-              ...base,
-              routePath: '',
-              routePathExpr: decoratorArgExpr.text,
-              ...(operands ? { routePathOperands: operands } : {}),
-            });
+            for (const httpMethod of httpMethods) {
+              result.decoratorRoutes.push({
+                ...base,
+                httpMethod,
+                routePath: '',
+                routePathExpr: decoratorArgExpr.text,
+                ...(operands ? { routePathOperands: operands } : {}),
+              });
+            }
           }
           // Otherwise the first arg is absent or an unsupported shape
           // (attribute access, call, …) → skip; never a phantom `POST /`.

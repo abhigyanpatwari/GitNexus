@@ -45,7 +45,10 @@ import {
 import { extractDjangoRoutes } from '../route-extractors/django.js';
 import { discoverDjangoRootUrls } from '../route-extractors/django-root-discovery.js';
 import { extractPythonModuleConstants } from '../route-extractors/python-const-resolver.js';
-import { pythonDecoratorRouteHandlerName } from '../route-extractors/python-decorator-handler.js';
+import {
+  pythonDecoratorRouteHandlerName,
+  pythonDecoratorRouteMethods,
+} from '../route-extractors/python-decorator-handler.js';
 import { assertCloneable } from '../workers/clone-safety.js';
 import { collectPythonCaptureSideChannel } from './python/module-accessors.js';
 import { pythonRenameProvider } from './python/rename.js';
@@ -286,6 +289,7 @@ export const pythonProvider = defineLanguage({
   extractRoutes: (tree, filePath, reader, parser) =>
     parser ? extractDjangoRoutes(tree, filePath, parser, reader) : [],
   decoratorRouteHandlerName: pythonDecoratorRouteHandlerName,
+  decoratorRouteMethods: pythonDecoratorRouteMethods,
   labelOverride: pythonFunctionDefinitionLabel,
 
   // ── RFC #909 Ring 3: scope-based resolution hooks (RFC §5) ──────────
