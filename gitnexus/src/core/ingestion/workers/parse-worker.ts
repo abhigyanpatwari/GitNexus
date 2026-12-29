@@ -3358,6 +3358,7 @@ const processFileGroupFiles = (
       extractFastAPIRouterBindings(
         file.path,
         parseContent,
+        tree.rootNode,
         result.routerIncludes,
         result.routerImports,
         (result.routerModuleAliases ??= []),

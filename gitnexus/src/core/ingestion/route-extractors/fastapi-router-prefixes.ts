@@ -110,7 +110,7 @@ export function resolveFastAPIRouterPrefixes(
     { target: string; prefix: string; include: ExtractedRouterInclude }[]
   >();
   const bareMounts = new Set<string>();
-  // Which kinds of mount each host (one app in one file) makes of a target.
+  // Which kinds of mount a file's live apps, or any one other host, make of a target.
   const mountKinds = new Map<string, { target: string; bare: boolean; prefixed: boolean }>();
 
   for (const inc of includes) {
@@ -119,12 +119,10 @@ export function resolveFastAPIRouterPrefixes(
       ? inc.routerExpr.slice(0, -'.router'.length)
       : inc.routerExpr;
     const modulePath = importsByFile.get(source)?.get(localName)?.modulePath;
-    // No import binds it, but the including file creates this router itself (#4875).
-    const target = modulePath
-      ? resolveModuleFile(source, modulePath, fileSet, absoluteModules)
-      : inc.definedInFile
-        ? source
-        : undefined;
+    // A router the including file creates itself needs no import (#4875).
+    const target = inc.definedInFile
+      ? source
+      : modulePath && resolveModuleFile(source, modulePath, fileSet, absoluteModules);
     if (!target) continue;
 
     if (inc.host === 'router') {
@@ -134,7 +132,7 @@ export function resolveFastAPIRouterPrefixes(
       continue;
     }
 
-    const mountKey = `${source}\0${inc.host}\0${target}`;
+    const mountKey = `${source}\0${inc.hostIsApp ? '' : inc.host}\0${target}`;
     const kinds = mountKinds.get(mountKey) ?? { target, bare: false, prefixed: false };
     kinds[inc.prefix ? 'prefixed' : 'bare'] = true;
     mountKinds.set(mountKey, kinds);
@@ -148,7 +146,7 @@ export function resolveFastAPIRouterPrefixes(
     }
   }
 
-  // An app mounting a router both with and without a prefix serves both paths:
+  // Apps that mount a router both with and without a prefix serve both paths:
   // record the bare mount as an empty prefix. A bare mount on another host, often
   // a test app, still gives way to the prefixed one.
   for (const { target, bare, prefixed } of mountKinds.values()) {

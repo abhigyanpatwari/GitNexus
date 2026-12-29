@@ -1,3 +1,6 @@
+import type Parser from 'tree-sitter';
+import { pythonStringLiteral } from '../languages/python/string-literal.js';
+
 /**
  * FastAPI router-prefix detection — pure functions, no worker thread.
  *
@@ -64,6 +67,8 @@ export interface ExtractedRouterInclude {
   lineNumber: number;
   /** Set when `routerExpr` is a bare `router` that this file creates itself. */
   definedInFile?: true;
+  /** Set when this file creates the host with `FastAPI(...)`. */
+  hostIsApp?: true;
 }
 
 /**
@@ -116,38 +121,6 @@ export interface ExtractedRouterConstructorPrefix {
   prefix: string;
 }
 
-// `<host>.include_router(<module>.router, ..., prefix='/x')` (Shape A).
-// `<host>` is left unrestricted — common production names include
-// `app`, `api`, `application`, `asgi_app`. Pinning to the literal
-// `app` would silently drop these. Arguments before `prefix=` may hold one
-// level of nested calls (`dependencies=[Depends(auth)]`); the two
-// alternatives start on disjoint characters, so matching stays linear.
-const INCLUDE_ROUTER_ATTR_RE =
-  /\b([A-Za-z_][\w.]*)\.include_router\s*\(\s*([A-Za-z_][\w]*)\.router\b(?:[^()]|\([^()]*\))*?\bprefix\s*=\s*(['"])([^'"]*)\3/g;
-
-// `<host>.include_router(<local_name>, ..., prefix='/x')` (Shape B).
-const INCLUDE_ROUTER_NAME_RE =
-  /\b([A-Za-z_][\w.]*)\.include_router\s*\(\s*([A-Za-z_][\w]*)\b(?:[^()]|\([^()]*\))*?\bprefix\s*=\s*(['"])([^'"]*)\3/g;
-
-// A child router may be included without a local prefix and inherit the
-// prefix of its parent router when that parent is mounted elsewhere. Other
-// keyword arguments (with one level of nested calls, like the prefixed
-// patterns) and a trailing comma are allowed; a `prefix=` anywhere in the
-// call declines the match so it never double-fires with those patterns.
-const INCLUDE_ROUTER_UNPREFIXED_RE =
-  /\b([A-Za-z_][\w.]*)\.include_router\s*\(\s*([A-Za-z_]\w*(?:\.router)?)\s*(?:,(?!(?:[^()]|\([^()]*\))*?\bprefix\s*=)(?:[^()]|\([^()]*\))*)?\)/g;
-
-// Module path: a sequence of dots (`.`, `..`, `...`) for "current
-// package" imports, OR an optional leading-dot prefix followed by a
-// dotted identifier (`api.users`, `.api.users`, `..siblings.users`).
-// The latter is the common case and the only one we can map back to
-// a module stem.
-const FROM_IMPORT_ROUTER_RE = /^\s*from\s+(\.+|\.*[A-Za-z_][\w.]*)\s+import\s+([^#\n]+)/gm;
-const API_ROUTER_ASSIGN_RE = /\brouter\s*=\s*APIRouter\s*\(/g;
-// `router = APIRouter(...)`, also annotated, qualified, or a `...Router` subclass.
-const OWN_ROUTER_RE = /(?<![\w.])router\s*(?::[^=\n]*)?=\s*[\w.]*Router\s*\(/;
-const API_ROUTER_PREFIX_ARG_RE = /\bprefix\s*=\s*(['"])([^'"]*)\1/;
-
 /**
  * Last `.`-separated segment of a (possibly relative) Python module
  * path. Strips any leading dots first so `from .api.assistant import
@@ -182,206 +155,153 @@ export function lastTwoSegmentsAsPath(text: string): string {
   return `${parent}/${stem}`;
 }
 
-function findMatchingParen(content: string, openIndex: number): number {
-  let depth = 0;
-  let quote: string | null = null;
-  for (let i = openIndex; i < content.length; i++) {
-    const ch = content[i];
-    if (quote) {
-      if (ch === '\\') {
-        i++;
-        continue;
-      }
-      if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      continue;
-    }
-    if (ch === '(' || ch === '[' || ch === '{') {
-      depth++;
-      continue;
-    }
-    if (ch === ')' || ch === ']' || ch === '}') {
-      depth--;
-      if (depth === 0 && ch === ')') return i;
-    }
-  }
-  return -1;
+/** The call that creates this file's `router`, when `assignment` is one. */
+function routerConstructor(assignment: Parser.SyntaxNode): Parser.SyntaxNode | undefined {
+  const call = assignment.childForFieldName('right');
+  const factory = call?.type === 'call' ? call.childForFieldName('function') : null;
+  const name = factory?.type === 'attribute' ? factory.childForFieldName('attribute') : factory;
+  return call && name?.text === 'APIRouter' ? call : undefined;
 }
 
-// A comment, or a string literal (so that a `#` inside one is not a comment).
-// The closing quote is optional: every opening quote matches, so scanning stays linear.
-// Python 3.12 lets an f-string reuse its own quote inside `{...}`, as in
-// `f"{colors["#1"]}"`, so a one-line f-string takes each `{...}` as a unit.
-const COMMENT_OR_STRING_RE =
-  /#[^\n]*|\b(?:f|fr|rf)(?:"(?!"")(?:[^"\\\n{]|\\[\s\S]|\{[^}\n]*\}?)*"?|'(?!'')(?:[^'\\\n{]|\\[\s\S]|\{[^}\n]*\}?)*'?)|"""(?:[^"\\]|\\[\s\S]|"(?!""))*(?:""")?|'''(?:[^'\\]|\\[\s\S]|'(?!''))*(?:''')?|"(?:[^"\\\n]|\\[\s\S])*"?|'(?:[^'\\\n]|\\[\s\S])*'?/gi;
+function argumentsOf(call: Parser.SyntaxNode): Parser.SyntaxNode[] {
+  const list = call.childForFieldName('arguments')?.namedChildren ?? [];
+  return list.filter((arg) => arg.type !== 'comment');
+}
 
-/**
- * Hide code that does not run from the patterns below, keeping every offset:
- * blank out comments, and drop the call brackets and imports in triple-quoted text.
- * The rest of a string stays, because it can be the value of a live argument.
- */
-function hideInactiveCode(content: string): string {
-  return content.replace(COMMENT_OR_STRING_RE, (text) => {
-    if (text.startsWith('#')) return ' '.repeat(text.length);
-    if (!/^(?:"""|''')/.test(text)) return text;
-    return text.replace(/[()]|\bimport\b/g, (code) => ' '.repeat(code.length));
+/** Literal `prefix=` of a call: `''` without one, `undefined` when it is not a plain string. */
+function prefixOf(call: Parser.SyntaxNode): string | undefined {
+  const value = argumentsOf(call)
+    .find(
+      (arg) => arg.type === 'keyword_argument' && arg.childForFieldName('name')?.text === 'prefix',
+    )
+    ?.childForFieldName('value');
+  return value ? pythonStringLiteral(value) : '';
+}
+
+/** Prefixes of every `router = APIRouter(prefix='/x')` in a file. */
+export function routerConstructorPrefixes(root: Parser.SyntaxNode): string[] {
+  return root.descendantsOfType('assignment').flatMap((assignment) => {
+    if (assignment.childForFieldName('left')?.text !== 'router') return [];
+    const call = routerConstructor(assignment);
+    return (call && prefixOf(call)) || [];
   });
 }
 
+/** Text of the router a call includes: `<module>.router` or a bare name. */
+function includedRouter(call: Parser.SyntaxNode): string | undefined {
+  const [router] = argumentsOf(call);
+  if (router?.type === 'identifier') return router.text;
+  if (router?.type !== 'attribute') return undefined;
+  const owner = router.childForFieldName('object');
+  return owner?.type === 'identifier' && router.childForFieldName('attribute')?.text === 'router'
+    ? `${owner.text}.router`
+    : undefined;
+}
+
+function collectImport(
+  filePath: string,
+  statement: Parser.SyntaxNode,
+  outImports: ExtractedRouterImport[],
+  outModuleAliases: ExtractedRouterModuleAlias[] | undefined,
+): void {
+  const moduleNode = statement.childForFieldName('module_name');
+  const modulePath = moduleNode?.text.replace(/\s+/g, '') ?? '';
+  const moduleKey = lastDottedSegment(modulePath);
+  if (!moduleKey) return;
+  for (const child of statement.namedChildren.slice(1)) {
+    const name = child.type === 'aliased_import' ? child.childForFieldName('name') : child;
+    if (name?.type !== 'dotted_name') continue;
+    const localName = child.childForFieldName('alias')?.text ?? name.text;
+    if (name.text === 'router') {
+      // The key of the imported MODULE: `from api.users import router` → `api/users`.
+      const moduleKeyLong = lastTwoSegmentsAsPath(modulePath);
+      outImports.push({
+        filePath,
+        localName,
+        modulePath,
+        moduleKey,
+        ...(moduleKeyLong ? { moduleKeyLong } : {}),
+      });
+      continue;
+    }
+    // Any other name may be a module that owns `<name>.router`, so its key
+    // includes the name: `from api import users` → `api/users`.
+    const aliasPath = `${modulePath}.${name.text}`;
+    outModuleAliases?.push({
+      filePath,
+      localName,
+      modulePath: aliasPath,
+      moduleKeyLong: lastTwoSegmentsAsPath(aliasPath),
+    });
+  }
+}
+
 /**
- * Scan a single Python file's source text for FastAPI router
- * `include_router` sites and `from <module> import router` imports,
- * appending raw records to the supplied collectors.
+ * Collect a Python file's `include_router` calls, the `from <module> import`
+ * bindings they may use, and the prefixes of its own `APIRouter(...)`, appending
+ * raw records to the supplied collectors.
  *
- * `outModuleAliases` is optional: when supplied, every multi-segment
- * `from <pkg> import <name>` (other than `router` itself) is recorded
- * as a module alias so parse-impl can pin Shape-A
- * `<name>.include_router(...)` calls onto the exact module file. When
- * omitted, the function preserves the pre-existing behaviour and
- * skips the alias collection — this keeps the function signature
- * back-compat with older callers (and the parse-cache replay path).
+ * It reads the syntax tree, so comments, strings and layout cannot be mistaken
+ * for code. `content` only decides whether the tree is worth walking.
  */
 export function extractFastAPIRouterBindings(
   filePath: string,
-  source: string,
+  content: string,
+  root: Parser.SyntaxNode,
   outIncludes: ExtractedRouterInclude[],
   outImports: ExtractedRouterImport[],
   outModuleAliases?: ExtractedRouterModuleAlias[],
   outConstructorPrefixes?: ExtractedRouterConstructorPrefix[],
 ): void {
-  if (!source.includes('router')) return;
-  const content = hideInactiveCode(source);
+  if (!content.includes('router')) return;
 
-  // `from <module> import router [as <alias>]`. We capture every name
-  // in the import list. `router` (with or without an `as` alias) maps
-  // to outImports; every other name lands in outModuleAliases when a
-  // long key is available, so Shape-A `<name>.router` includes can be
-  // pinned to the exact module file.
-  if (content.includes(' import ')) {
-    FROM_IMPORT_ROUTER_RE.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = FROM_IMPORT_ROUTER_RE.exec(content)) !== null) {
-      const moduleText = m[1];
-      const importList = m[2];
-      const moduleShort = lastDottedSegment(moduleText);
-      if (!moduleShort) continue;
-      // Long key for the imported MODULE itself (used by router
-      // imports — `from api.users import router` sets
-      // `moduleKeyLong = api/users`).
-      const moduleLong = lastTwoSegmentsAsPath(moduleText);
-      // Strip surrounding parens / trailing whitespace; split on
-      // commas. (Multiline import groups already have their newlines
-      // present in the captured list.)
-      const cleaned = importList.replace(/[()]/g, '').trim();
-      for (const rawPart of cleaned.split(',')) {
-        const part = rawPart.trim();
-        if (!part) continue;
-
-        // `router` or `router as foo` → ExtractedRouterImport.
-        const routerAlias = /^router(?:\s+as\s+([A-Za-z_]\w*))?$/.exec(part);
-        if (routerAlias) {
-          const localName = routerAlias[1] ?? 'router';
-          outImports.push({
-            filePath,
-            localName,
-            modulePath: moduleText,
-            moduleKey: moduleShort,
-            ...(moduleLong ? { moduleKeyLong: moduleLong } : {}),
-          });
-          continue;
-        }
-
-        // Any other `<name>` or `<name> as <alias>` — recorded as a
-        // module alias so parse-impl can pin Shape-A includes. The
-        // long key here is computed against the IMPORTED MODULE PATH
-        // (`<moduleText>.<name>`), not the package path that `<name>`
-        // was imported FROM. `from api import users` therefore yields
-        // `api/users`, the same long key as the file it points at.
-        if (!outModuleAliases) continue;
-        const otherAlias = /^([A-Za-z_]\w*)(?:\s+as\s+([A-Za-z_]\w*))?$/.exec(part);
-        if (!otherAlias) continue;
-        const importedName = otherAlias[1];
-        const localName = otherAlias[2] ?? importedName;
-        const aliasLong = lastTwoSegmentsAsPath(`${moduleText}.${importedName}`);
-        if (!aliasLong) continue;
-        outModuleAliases.push({
-          filePath,
-          localName,
-          modulePath: `${moduleText}.${importedName}`,
-          moduleKeyLong: aliasLong,
-        });
-      }
-    }
+  // What the name `router` is bound to, in source order.
+  const routerBindings: { index: number; created: boolean }[] = [];
+  for (const statement of root.descendantsOfType('import_from_statement')) {
+    const known = outImports.length;
+    collectImport(filePath, statement, outImports, outModuleAliases);
+    if (outImports.slice(known).some((imp) => imp.localName === 'router'))
+      routerBindings.push({ index: statement.startIndex, created: false });
   }
-
-  if (outConstructorPrefixes && content.includes('APIRouter') && content.includes('prefix')) {
-    API_ROUTER_ASSIGN_RE.lastIndex = 0;
-    // Only `router = APIRouter(...)` is captured (the apply gate and the
-    // group-layer tree-sitter both pin to the literal name `router`).
-    while (API_ROUTER_ASSIGN_RE.exec(content) !== null) {
-      const openParen = API_ROUTER_ASSIGN_RE.lastIndex - 1;
-      const closeParen = findMatchingParen(content, openParen);
-      if (closeParen < 0) continue;
-      const args = content.slice(openParen + 1, closeParen);
-      const prefixMatch = API_ROUTER_PREFIX_ARG_RE.exec(args);
-      if (!prefixMatch) continue;
-      outConstructorPrefixes.push({
-        filePath,
-        prefix: prefixMatch[2],
+  const apps = new Set<string>();
+  for (const assignment of root.descendantsOfType('assignment')) {
+    const name = assignment.childForFieldName('left')?.text ?? '';
+    if (name === 'router')
+      routerBindings.push({
+        index: assignment.startIndex,
+        created: routerConstructor(assignment) !== undefined,
       });
-    }
+    const value = assignment.childForFieldName('right');
+    if (
+      value?.type === 'call' &&
+      /(?:^|\.)FastAPI$/.test(value.childForFieldName('function')?.text ?? '')
+    )
+      apps.add(name);
   }
+  routerBindings.sort((a, b) => a.index - b.index);
+  for (const prefix of routerConstructorPrefixes(root))
+    outConstructorPrefixes?.push({ filePath, prefix });
 
   if (!content.includes('include_router')) return;
-  const ownRouter = OWN_ROUTER_RE.test(content) ? ({ definedInFile: true } as const) : {};
-
-  // Shape A: `<host>.include_router(<module>.router, prefix='/x')`.
-  INCLUDE_ROUTER_ATTR_RE.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = INCLUDE_ROUTER_ATTR_RE.exec(content)) !== null) {
+  for (const call of root.descendantsOfType('call')) {
+    const callee = call.childForFieldName('function');
+    if (callee?.type !== 'attribute') continue;
+    if (callee.childForFieldName('attribute')?.text !== 'include_router') continue;
+    const host = callee.childForFieldName('object')?.text ?? '';
+    const routerExpr = includedRouter(call);
+    const prefix = prefixOf(call);
+    if (!/^[A-Za-z_][\w.]*$/.test(host) || !routerExpr || prefix === undefined) continue;
+    // The binding before the call, or a later one when a function defined first uses it.
+    const binding =
+      routerBindings.filter((entry) => entry.index < call.startIndex).at(-1) ?? routerBindings[0];
     outIncludes.push({
       filePath,
-      host: m[1],
-      routerExpr: `${m[2]}.router`,
-      prefix: m[4],
-      lineNumber: content.substring(0, m.index).split('\n').length,
-    });
-  }
-
-  // Shape B: `<host>.include_router(my_router, prefix='/x')`.
-  // Resolution to a module key happens in parse-impl using
-  // outImports from the same file.
-  INCLUDE_ROUTER_NAME_RE.lastIndex = 0;
-  while ((m = INCLUDE_ROUTER_NAME_RE.exec(content)) !== null) {
-    // Skip cases that already matched Shape A — INCLUDE_ROUTER_NAME_RE
-    // is intentionally permissive and would re-capture `<mod>.router`
-    // as the bare name `mod`. Discriminate by re-checking the
-    // immediate source around the captured argument position.
-    const argStart = m.index + m[0].indexOf(m[2], m[0].indexOf('(') + 1);
-    const dotProbe = content.slice(argStart + m[2].length, argStart + m[2].length + 8);
-    if (/^\s*\.\s*router/.test(dotProbe)) continue;
-    outIncludes.push({
-      filePath,
-      host: m[1],
-      routerExpr: m[2],
-      prefix: m[4],
-      lineNumber: content.substring(0, m.index).split('\n').length,
-      ...(m[2] === 'router' ? ownRouter : {}),
-    });
-  }
-
-  INCLUDE_ROUTER_UNPREFIXED_RE.lastIndex = 0;
-  while ((m = INCLUDE_ROUTER_UNPREFIXED_RE.exec(content)) !== null) {
-    outIncludes.push({
-      filePath,
-      host: m[1],
-      routerExpr: m[2],
-      prefix: '',
-      lineNumber: content.substring(0, m.index).split('\n').length,
-      ...(m[2] === 'router' ? ownRouter : {}),
+      host,
+      routerExpr,
+      prefix,
+      lineNumber: call.startPosition.row + 1,
+      ...(routerExpr === 'router' && binding?.created ? { definedInFile: true } : {}),
+      ...(apps.has(host) ? { hostIsApp: true } : {}),
     });
   }
 }

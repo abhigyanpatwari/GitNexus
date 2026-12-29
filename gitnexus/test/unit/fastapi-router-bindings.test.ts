@@ -1,12 +1,12 @@
 /**
  * Unit tests for {@link extractFastAPIRouterBindings} — the per-file
- * regex extractor that the parse worker calls on every Python file.
+ * syntax-tree extractor that the parse worker calls on every Python file.
  * The cross-file aggregation that turns these raw records into prefix
  * maps lives in parse-impl and is covered by
  * `fastapi-prefix-pipeline.test.ts` (integration) plus
  * `http-route-extractor.test.ts` (group layer). This file pins the
- * shape the worker emits, so a regression in either regex or in the
- * import-list parsing fails here first.
+ * shape the worker emits, so a regression in reading the calls or
+ * the imports fails here first.
  *
  * What this file is responsible for:
  *   • Shape A `app.include_router(<mod>.router, prefix=…)` and
@@ -25,6 +25,8 @@
  *     are not captured.
  */
 
+import Parser from 'tree-sitter';
+import Python from 'tree-sitter-python';
 import { describe, it, expect } from 'vitest';
 import {
   extractFastAPIRouterBindings,
@@ -37,10 +39,14 @@ import {
 } from '../../src/core/ingestion/route-extractors/fastapi-router-bindings.js';
 import { resolveFastAPIRouterPrefixes } from '../../src/core/ingestion/route-extractors/fastapi-router-prefixes.js';
 
+const parser = new Parser();
+parser.setLanguage(Python);
+
 function run(filePath: string, content: string) {
   const includes: ExtractedRouterInclude[] = [];
   const imports: ExtractedRouterImport[] = [];
-  extractFastAPIRouterBindings(filePath, content, includes, imports);
+  const root = parser.parse(content).rootNode;
+  extractFastAPIRouterBindings(filePath, content, root, includes, imports);
   return { includes, imports };
 }
 
@@ -52,6 +58,7 @@ function runFull(filePath: string, content: string) {
   extractFastAPIRouterBindings(
     filePath,
     content,
+    parser.parse(content).rootNode,
     includes,
     imports,
     moduleAliases,
@@ -370,15 +377,10 @@ describe('nested FastAPI router prefix resolution — edge cases', () => {
 
   it.each([
     ['a one-line docstring', '"""Use app.include_router(router, prefix=\'/old\')."""'],
+    ['a plain string', `text = "app.include_router(router, prefix='/old')"`],
     ['an example in a variable', "EXAMPLE = '''\napp.include_router(router, prefix=\"/old\")\n'''"],
   ])('does not read a mount from %s', (_name, text) => {
     expect(runFull('main.py', `router = APIRouter()\n${text}`).includes).toEqual([]);
-  });
-
-  it('scans an unclosed string full of escaped quotes in linear time', () => {
-    const start = performance.now();
-    runFull('main.py', `router = '''${"\\'".repeat(200_000)}`);
-    expect(performance.now() - start).toBeLessThan(5_000);
   });
 
   it.each([
@@ -387,6 +389,7 @@ describe('nested FastAPI router prefix resolution — edge cases', () => {
     "F'{settings['a #tag']}'",
     'rf"{{#}} {settings[" #tag"]}"',
     'f"{{ #1"',
+    `f"{ {'#tag': 1}["#tag"] }"`,
     'f"""{settings[" #tag"]}"""',
   ])('keeps a mount after the f-string %s', (tag) => {
     const { includes } = runFull(
@@ -408,6 +411,14 @@ describe('nested FastAPI router prefix resolution — edge cases', () => {
       ')',
     ].join('\n');
     expect(runFull('main.py', text).includes).toMatchObject([{ prefix: '', lineNumber: 2 }]);
+  });
+
+  it('does not read a prefix from inside another argument', () => {
+    const { includes } = runFull(
+      'main.py',
+      `app.include_router(router, tags=["""(prefix='/old')"""], prefix='/v1')`,
+    );
+    expect(includes).toMatchObject([{ routerExpr: 'router', prefix: '/v1' }]);
   });
 
   it('keeps a mount that has a call inside a triple-quoted argument', () => {
@@ -446,7 +457,6 @@ describe('nested FastAPI router prefix resolution — edge cases', () => {
   });
 
   it.each([
-    ['an import over several lines', 'from api.users import (\n    router,\n)'],
     ['a wildcard import', 'from api.users import *'],
     ['an unknown origin', 'router = users.router'],
     ['an attribute of another object', 'state.router = APIRouter()'],
@@ -460,15 +470,78 @@ describe('nested FastAPI router prefix resolution — edge cases', () => {
   });
 
   it.each([
-    'router: APIRouter = APIRouter()',
-    'router = fastapi.APIRouter()',
-    'router = AuthRouter()',
-  ])('mounts the router the file creates with `%s`', (binding) => {
+    [
+      'an import over several lines',
+      'from api.users import (\n    router,  # users\n    schemas,\n)',
+    ],
+    ['an import after an example', 'x = "router = APIRouter()"\nfrom api.users import router'],
+    ['an import that replaces a router', 'router = APIRouter()\nfrom api.users import router'],
+  ])('gives the mount to the imported file with %s', (_name, binding) => {
     const resolved = resolveSources({
       'main.py': `${binding}\napp.include_router(router, prefix='/v1')`,
+      'api/users.py': 'router = APIRouter()',
+    });
+    expect(resolved.prefixesByFile).toEqual(new Map([['api/users.py', new Set(['/v1'])]]));
+  });
+
+  it('gives the mount to a router created after an import of the same name', () => {
+    const resolved = resolveSources({
+      'main.py': [
+        'from api.users import router',
+        'router = APIRouter()',
+        "app.include_router(router, prefix='/v1')",
+      ].join('\n'),
+      'api/users.py': 'router = APIRouter()',
     });
     expect(resolved.prefixesByFile).toEqual(new Map([['main.py', new Set(['/v1'])]]));
   });
+
+  it('finds a router created below the function that mounts it', () => {
+    const resolved = resolveSources({
+      'main.py':
+        "def create(app):\n    app.include_router(router, prefix='/v1')\n\nrouter = APIRouter()",
+    });
+    expect(resolved.prefixesByFile).toEqual(new Map([['main.py', new Set(['/v1'])]]));
+  });
+
+  it('keeps the bare mount of one live app next to the prefixed mount of another', () => {
+    const resolved = resolveSources({
+      'main.py': [
+        'app = FastAPI()',
+        'admin = fastapi.FastAPI()',
+        'router = APIRouter()',
+        'app.include_router(router)',
+        "admin.include_router(router, prefix='/v1')",
+      ].join('\n'),
+    });
+    expect(resolved.prefixesByFile).toEqual(new Map([['main.py', new Set(['/v1', ''])]]));
+  });
+
+  it.each([
+    "router: APIRouter = APIRouter(prefix='/api')",
+    "router = fastapi.APIRouter(prefix='/api')",
+  ])('passes the prefix of `%s` to child routers', (binding) => {
+    const resolved = resolveSources({
+      'main.py': [
+        'from api.users import router as users_router',
+        binding,
+        'router.include_router(users_router)',
+        "app.include_router(router, prefix='/v1')",
+      ].join('\n'),
+      'api/users.py': 'router = APIRouter()',
+    });
+    expect(resolved.prefixesByFile.get('api/users.py')).toEqual(new Set(['/v1/api']));
+  });
+
+  it.each(['router: APIRouter = APIRouter()', 'router = fastapi.APIRouter()'])(
+    'mounts the router the file creates with `%s`',
+    (binding) => {
+      const resolved = resolveSources({
+        'main.py': `${binding}\napp.include_router(router, prefix='/v1')`,
+      });
+      expect(resolved.prefixesByFile).toEqual(new Map([['main.py', new Set(['/v1'])]]));
+    },
+  );
 
   it('leaves an imported router to the file it comes from', () => {
     const resolved = resolveSources({
@@ -665,9 +738,8 @@ describe('extractFastAPIRouterBindings — negative cases', () => {
   });
 
   it('does not capture include_router calls with a non-string prefix', () => {
-    // The current regex requires a string literal for the prefix
-    // value. Variables / f-strings / concatenations are not
-    // resolvable at parse time.
+    // Only a string literal can be read as the prefix value. Variables,
+    // f-strings and concatenations are not resolvable at parse time.
     const { includes } = run(
       'main.py',
       ['app.include_router(users.router, prefix=PREFIX_USERS)', ''].join('\n'),
