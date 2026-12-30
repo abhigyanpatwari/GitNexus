@@ -2,9 +2,20 @@
 # Exercise the published package on hosts where a node-gyp fallback must fail.
 set -euo pipefail
 tarballs=(gitnexus/gitnexus-*.tgz)
-test "${#tarballs[@]}" -eq 1 && test -f "${tarballs[0]}" || exit 1
+if [[ ${#tarballs[@]} != 1 || ! -f ${tarballs[0]} ]]; then
+  echo "Expected exactly one gitnexus tarball" >&2
+  exit 1
+fi
+# Check both prebuilds before postinstall has a chance to repair stale bytes.
+bundle=gitnexus/prebuilds/bundled
+version=$(jq -er '.version' "$bundle/runtime-manifest.json")
+for arch in x64 arm64; do
+  file="linux-$arch/tree-sitter.node"
+  tar -xOzf "${tarballs[0]}" "package/node_modules/tree-sitter/prebuilds/$file" |
+    cmp - "$bundle/tree-sitter@$version/$file"
+done
 node_dir=$(dirname "$(dirname "$(command -v node)")")
-ubuntu=$(jq -er '.build.image' gitnexus/prebuilds/bundled/runtime-manifest.json)
+ubuntu=$(jq -er '.build.image' "$bundle/runtime-manifest.json")
 debian=node:22.23.1-bookworm-slim@sha256:6c74791e557ce11fc957704f6d4fe134a7bc8d6f5ca4403205b2966bd488f6b3
 for image in "$ubuntu" "$debian"; do
   echo "Installing on $image"

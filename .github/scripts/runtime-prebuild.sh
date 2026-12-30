@@ -34,7 +34,7 @@ echo "$3  /tmp/node.tar.xz" | sha256sum -c -
 tar -xJf /tmp/node.tar.xz -C /opt
 export PATH="/opt/node-v$2-linux-$1/bin:$PATH"
 test "$(node -p 'process.arch')" = "$1"
-cp /manifest.json /src/gitnexus/prebuilds/bundled/runtime-manifest.json
+install -m 0644 /manifest.json /src/gitnexus/prebuilds/bundled/runtime-manifest.json
 node /src/gitnexus/scripts/rebuild-runtime-prebuild.cjs
 BUILD
 
