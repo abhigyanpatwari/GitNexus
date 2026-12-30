@@ -37,9 +37,8 @@ export const ALLOWED_CONFIG_DIFFS: readonly AllowedConfigDiff[] = Object.freeze(
     name: 'setupFiles',
     paths: ['project.setupFiles', 'global.setupFiles'],
     reason:
-      'The runner prepends its own setup file (tools/mutation/runner/setup.ts, loaded from the ' +
-      'prepared copy next to the plugin) for coverage and mutant activation (KTD4). The gate 1 ' +
-      'recorder is installed in both runs the same way.',
+      'The runner prepends tools/mutation/runner/setup.ts from the active sandbox for coverage ' +
+      'and mutant activation (KTD4). Both runs install the same gate 1 recorder.',
   },
   {
     name: 'maxWorkers',

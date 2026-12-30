@@ -1,11 +1,18 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SupportedLanguages } from '../../src/config/supported-languages.js';
+import { failGrammarLoad } from '../helpers/grammar-load-failure.js';
 
 describe('Objective-C parser-loader failure path', () => {
+  beforeEach(async () => {
+    await failGrammarLoad(
+      SupportedLanguages.ObjectiveC,
+      new Error('synthetic missing objc grammar'),
+    );
+  });
+
   afterEach(() => {
     vi.resetModules();
     vi.doUnmock('../../src/core/logger.js');
-    vi.doUnmock('../../src/core/tree-sitter/vendored-grammars.js');
   });
 
   it('reports a clean unavailable Objective-C grammar with an actionable diagnostic', async () => {
@@ -17,13 +24,6 @@ describe('Objective-C parser-loader failure path', () => {
         warn: warnLog,
       },
     }));
-    vi.doMock('../../src/core/tree-sitter/vendored-grammars.js', () => ({
-      requireVendoredGrammar: (name: string) => {
-        if (name === 'tree-sitter-objc') throw new Error('synthetic missing objc grammar');
-        return {};
-      },
-    }));
-
     const { getLanguageGrammar, isGrammarRuntimeSkipped, isLanguageAvailable } =
       await import('../../src/core/tree-sitter/parser-loader.js');
 
@@ -39,13 +39,6 @@ describe('Objective-C parser-loader failure path', () => {
   });
 
   it('keeps explicit Objective-C headers out of the C++ fallback when the grammar is unavailable', async () => {
-    vi.doMock('../../src/core/tree-sitter/vendored-grammars.js', () => ({
-      requireVendoredGrammar: (name: string) => {
-        if (name === 'tree-sitter-objc') throw new Error('synthetic missing objc grammar');
-        return {};
-      },
-    }));
-
     const { classifyObjectiveCFileContent } =
       await import('../../src/core/ingestion/languages/objective-c.js');
 

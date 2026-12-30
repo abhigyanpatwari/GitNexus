@@ -21,7 +21,6 @@ import {
   findRepo,
   reconcileMetadataFiles,
   AnalysisNotFinalizedError,
-  INDEX_METADATA_FILE,
   ensureGitNexusIgnored,
   readRegistry,
   readRegistryStrict,
@@ -45,6 +44,7 @@ import {
   type RegistryEntry,
   type RepoMeta,
 } from '../../src/storage/repo-manager.js';
+import { INDEX_METADATA_FILE } from '../../src/storage/storage-constants.js';
 import { acquireIndexLock } from '../../src/storage/index-lock.js';
 import { parseRepoNameFromUrl, getInferredRepoName } from '../../src/storage/git.js';
 import { compareCodeUnits } from '../../src/lib/utils.js';
@@ -1646,8 +1646,12 @@ describe('registerRepo branch nesting (#2106)', () => {
           });
         }
         expect(await recover(storage)).toEqual(failure === 'directory' ? [] : ['readable']);
-        expect(capture.text()).toContain('permission denied');
-        expect(capture.text()).toContain(failure === 'directory' ? path.dirname(dir) : dir);
+        expect(capture.records()).toContainEqual(
+          expect.objectContaining({
+            dir: failure === 'directory' ? path.dirname(dir) : dir,
+            err: expect.objectContaining({ code: 'EACCES', message: 'permission denied' }),
+          }),
+        );
       } finally {
         vi.restoreAllMocks();
         capture.restore();

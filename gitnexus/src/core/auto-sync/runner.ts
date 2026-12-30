@@ -14,7 +14,7 @@ import {
 import { embeddingsFromGitnexusRc } from '../gitnexus-rc-embeddings.js';
 import { getAutoSyncRepoIdentity } from './config.js';
 import { extractRepoNameFromRemoteUrl } from './repo.js';
-import { cloneOrPull, runGit } from '../../server/git-clone.js';
+import { cloneOrPull, runGit } from '../git-clone.js';
 import { resolveConfiguredCloneRoot } from './path-security.js';
 import {
   buildStateKey,

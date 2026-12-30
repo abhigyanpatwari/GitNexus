@@ -15,6 +15,29 @@ import {
 } from '../../../support/fixtures.js';
 import { readFileSync } from 'node:fs';
 
+describe('Vue object literal receivers', () => {
+  const result = useFixture(
+    'vue-object-literal-this',
+    {
+      'Widget.vue': `<script setup lang="ts">
+const object = {
+  inner() {},
+  closer() { const go = () => this.inner(); go(); },
+  isolated() { function nested() { this.inner(); } nested(); },
+};
+</script>`,
+    },
+    { skipDerivedGraphPhases: true, workerPoolSize: 1 },
+  );
+
+  it('inherits this only through the nested arrow function', () => {
+    const callers = [...result().graph.iterRelationshipsByType('CALLS')]
+      .filter((edge) => edge.targetId === 'Method:Widget.vue:object.inner')
+      .map((edge) => edge.sourceId.split('@')[0]);
+    expect(callers).toEqual(['Function:Widget.vue:object.closer.go']);
+  });
+});
+
 describe('ordinary overloads in Vue scripts', () => {
   const calls = `import { Api } from './api';
 export function text(api: Api) { return api.pick('word'); }

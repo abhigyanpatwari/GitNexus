@@ -1,9 +1,13 @@
 import { describe, expect, it } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { RENAMED_SKILL_DIRS } from '../../src/cli/setup.js';
-import { STANDARD_SKILL_CATALOG, type StandardSkillName } from '../../src/cli/standard-skills.js';
+import {
+  STANDARD_SKILL_CATALOG,
+  type StandardSkillName,
+} from '../../src/instructions/standard-skills.js';
 import { getResourceDefinitions, getResourceTemplates } from '../../src/mcp/resources.js';
 
 // The engineering skill family is authored once under .claude/skills/ and
@@ -163,11 +167,17 @@ describe('intended standard-skill improvements stay in every applicable copy', (
   // resolve-analyze-cmd.cjs can silently miss them. The
   // audience that most needs bunx documented — a bun-only machine with no npm,
   // npx or pnpm — is exactly the one an npx/pnpm-only bootstrap line strands.
-  it('documents the bunx runner and bootstrap in every CLI copy', () => {
+  it('pins the recovery commands in every CLI copy (#4655)', () => {
     for (const file of standardSkillCopies('gitnexus-cli')) {
       const content = fs.readFileSync(file, 'utf-8');
       expect(content).toContain('else `bunx`');
-      expect(content).toContain('bunx gitnexus@latest analyze');
+      const recovery = content.split('## Execution provenance')[0];
+      const pin = recovery.match(/npx (gitnexus@\d+\.\d+\.\d+) analyze/)?.[1];
+      expect(pin, file).toBeDefined();
+      expect(recovery, file).toContain(`bunx ${pin} analyze`);
+      expect(recovery, file).toContain(`dlx ${pin} analyze`);
+      expect(recovery, file).toContain(`npm install -g ${pin}`);
+      expect(recovery, file).not.toContain('gitnexus@latest');
     }
   });
 
@@ -499,7 +509,7 @@ describe('intended standard-skill improvements stay in every applicable copy', (
 /**
  * The body of the root AGENTS.md / CLAUDE.md machine-managed block
  * (`<!-- gitnexus:start -->` … `<!-- gitnexus:end -->`), which
- * generateGitNexusContent (src/cli/ai-context.ts) regenerates on every
+ * generateGitNexusContent (src/instructions/ai-context.ts) regenerates on every
  * `gitnexus analyze`. Shared by the policy guards below.
  */
 function extractManagedBlock(file: string): string {
@@ -605,7 +615,7 @@ describe('root AGENTS.md / CLAUDE.md managed block keeps the degraded-detect_cha
   });
 });
 
-// The checked-in blocks must agree with what src/cli/ai-context.ts generates for the
+// The checked-in blocks must agree with what src/instructions/ai-context.ts generates for the
 // one public rename tool: preview with dry_run:true first, then apply with dry_run:false.
 describe('root AGENTS.md / CLAUDE.md managed block teaches the single rename tool', () => {
   it.each(['AGENTS.md', 'CLAUDE.md'])('%s managed block previews before applying', (file) => {
@@ -643,6 +653,31 @@ describe('standalone Cursor review skill stays in sync', () => {
     );
     expect(cursor).toEqual(canonical);
   });
+});
+
+it('ships the review helper and guides in a clean checkout', () => {
+  // Mirrors can agree when they all omit the same file. Local untracked files
+  // can also hide a missing dependency until a contributor clones the repo.
+  const required = [
+    '.claude/skills/pr-tri-review/scripts/review.mjs',
+    '.claude/skills/pr-tri-review/scripts/review.test.mjs',
+    '.claude/skills/pr-tri-review/references/engines.md',
+    ...['.claude', 'gitnexus', 'gitnexus-claude-plugin', 'gitnexus-cursor-integration'].map(
+      (root) => `${root}/skills/gitnexus-review/references/specialists.md`,
+    ),
+  ];
+  if (fs.existsSync(path.join(REPO_ROOT, '.git'))) {
+    // Check for nonblank content in the index itself, including after `git add -N`.
+    const tracked = execFileSync(
+      'git',
+      ['grep', '--cached', '--no-color', '-Elz', '-e', '[^[:space:]]', '--', ...required],
+      { cwd: REPO_ROOT, encoding: 'utf8' },
+    );
+    expect(tracked.split('\0')).toEqual(expect.arrayContaining(required));
+  }
+  for (const file of required) {
+    expect(fs.readFileSync(path.join(REPO_ROOT, file), 'utf8').trim(), file).not.toBe('');
+  }
 });
 
 describe('gitnexus-review target contract', () => {
@@ -717,6 +752,7 @@ describe('skill-sync workflow contract', () => {
   const guardedPaths = [
     '.claude/skills/gitnexus-*/**',
     '.claude/skills/gitnexus/**',
+    '.claude/skills/pr-tri-review/**',
     'gitnexus/skills/**',
     'gitnexus-claude-plugin/skills/**',
     'gitnexus-cursor-integration/skills/**',
@@ -731,7 +767,8 @@ describe('skill-sync workflow contract', () => {
     expect(workflow.split(`- '${guardedPath}'`).length - 1).toBe(2);
   });
 
-  it('runs parity, steering, engineering, and provenance contracts in one blocking job', () => {
+  it('runs the skill contracts and offline review helper tests in one blocking job', () => {
+    expect(workflow).toContain('node --test .claude/skills/pr-tri-review/scripts/review.test.mjs');
     expect(workflow).toContain('npx vitest run');
     expect(workflow).toContain('test/unit/shipped-skills-sync.test.ts');
     expect(workflow).toContain('test/unit/skills-steering.test.ts');

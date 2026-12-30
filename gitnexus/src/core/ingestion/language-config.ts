@@ -1320,7 +1320,7 @@ export async function loadSwiftPackageConfig(
   return null;
 }
 
-const SWIFT_VERSIONED_MANIFEST_RE = /^Package@swift-(\d+)(?:\.(\d+))?(?:\.(\d+))?\.swift$/;
+export const SWIFT_VERSIONED_MANIFEST_RE = /^Package@swift-(\d+)(?:\.(\d+))?(?:\.(\d+))?\.swift$/;
 
 /**
  * The manifest SwiftPM would read in `pkgRoot`. A `Package@swift-X.Y.swift`

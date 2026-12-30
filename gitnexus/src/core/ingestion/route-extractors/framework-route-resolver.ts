@@ -8,10 +8,33 @@ import type {
   FrameworkRouteFacts,
   ResolvedFrameworkRoutes,
 } from './framework-route-types.js';
+import type { ExtractedFetchCall } from '../workers/parse-worker.js';
+import { registrationSiteKey } from './request-site.js';
 
-const VERBS = new Set(['get', 'post', 'put', 'delete', 'patch', 'all']);
+const VERBS = new Set(['get', 'head', 'options', 'post', 'put', 'delete', 'patch', 'all']);
 const EXPRESS_FACTORY_NAMES = new Set(['default', '*', 'require']);
 const NAMESPACE_NAMES = new Set(['*', 'require']);
+
+/** GET handlers that can serve HEAD when no explicit HEAD mapping takes priority. */
+export function servesHeadViaGet(source: string): boolean {
+  return (
+    source === 'decorator-express.get' ||
+    source === 'decorator-router.get' ||
+    source === 'decorator-GetMapping' ||
+    source === 'decorator-RequestMapping'
+  );
+}
+
+/** Both captures use the same source coordinates, even across embedded script blocks. */
+export function withoutRouteRegistrations(
+  calls: readonly ExtractedFetchCall[],
+  registrations: ReadonlySet<string>,
+): ExtractedFetchCall[] {
+  return calls.filter(
+    (call) =>
+      !call.requestSite || !registrations.has(registrationSiteKey(call.filePath, call.requestSite)),
+  );
+}
 
 function externalFrameworkImport(
   source: string,
@@ -57,7 +80,7 @@ type Value =
   | { kind: 'factory'; framework: 'express' | 'router' | 'hono'; optionalParameters?: true }
   | { kind: 'module'; filePath: string }
   | { kind: 'instance'; allocation: FrameworkAllocation }
-  | { kind: 'builder'; receiverId: string; paths: string[] }
+  | { kind: 'builder'; receiverId: string; id: string; paths: string[] }
   | { kind: 'array'; elements: (Value | undefined)[] }
   | { kind: 'handler'; fn?: string };
 
@@ -98,7 +121,7 @@ const keyOf = (value: Value): string => {
     case 'instance':
       return `instance:${value.allocation.id}`;
     case 'builder':
-      return `builder:${value.receiverId}:${JSON.stringify(value.paths)}`;
+      return `builder:${value.id}`;
     case 'array':
       return `array:${value.elements.map((element) => element && keyOf(element)).join(',')}`;
     case 'handler':
@@ -111,8 +134,19 @@ export function resolveFrameworkRouteFacts(
   files: readonly FrameworkRouteFacts[],
   resolveImportTargets: FrameworkImportResolver,
   acceptsOptionalParameters?: (importer: string) => boolean,
+  registrationSites?: Set<string>,
 ): ResolvedFrameworkRoutes {
   const byFile = new Map(files.map((file) => [file.filePath, file]));
+  const builders = new Map<
+    string,
+    { filePath: string; position: NonNullable<FrameworkCallFact['position']> }
+  >();
+  for (const file of files) {
+    for (const { method, position } of file.calls) {
+      if (method === 'route' && position)
+        builders.set(`${file.filePath}:${position.offset}`, { filePath: file.filePath, position });
+    }
+  }
   const bindings = new Map<string, { filePath: string; values: FrameworkExpression[] }>();
   const invalidBindings = new Set(files.flatMap((file) => file.invalidBindings));
   for (const file of files)
@@ -378,6 +412,7 @@ export function resolveFrameworkRouteFacts(
           ) {
             value = {
               kind: 'builder',
+              id: expression.id,
               receiverId: receiver.allocation.id,
               paths,
             };
@@ -594,6 +629,8 @@ export function resolveFrameworkRouteFacts(
     const builder = receiver.kind === 'builder';
     if (receiver.kind !== 'instance' && !builder) return;
     if (call.arguments.length < (builder ? 1 : 2)) return;
+    // A server registration stays a registration even if its path or mount is withheld.
+    if (call.methodSite) registrationSites?.add(registrationSiteKey(filePath, call.methodSite));
     const paths = builder ? receiver.paths : pathsFor(callPaths, receiver.allocation);
     if (!paths) return;
     const framework =
@@ -615,12 +652,27 @@ export function resolveFrameworkRouteFacts(
           evaluate(handler, filePath)?.kind === 'handler'))
         ? call.handlerName
         : undefined;
+    const receiverId = builder ? receiver.receiverId : receiver.allocation.id;
+    const site = builder ? builders.get(receiver.id) : { filePath, position: call.position };
+    // A saved builder reserves its slot on creation, but the verb may be guarded separately.
+    const headOrder =
+      framework === 'express' &&
+      (call.method === 'get' || call.method === 'head') &&
+      call.position &&
+      site?.filePath === filePath &&
+      site.position?.block === call.position.block
+        ? {
+            stack: `${receiverId}\0${site.filePath}\0${site.position.block}`,
+            offset: site.position.offset,
+          }
+        : undefined;
     for (const routePath of paths)
       result.registrations.push({
-        receiverId: builder ? receiver.receiverId : receiver.allocation.id,
+        receiverId,
         framework,
         route: {
           frameworkCall: call,
+          ...(headOrder && { headOrder }),
           filePath,
           routePath,
           httpMethod: call.method === 'all' ? '*' : call.method.toUpperCase(),

@@ -44,13 +44,14 @@ jobs:
           cache: npm
           cache-dependency-path: package-lock.json
       - run: npm ci --ignore-scripts
-      - run: npx eslint .
-      - run: node --test eslint-rules/*.test.mjs
-      # CLI coverage already executes this guard against the same first parent.
+      # The local ESLint rules load the CLI import scanner and its Babel 8 parser.
       - uses: ./.github/actions/setup-gitnexus
-        if: github.event_name == 'pull_request' && !fromJSON(inputs.plan).run.cli
         with:
           lifecycle-scripts: 'false'
+      - run: npx eslint .
+      - run: npm run typecheck:eslint
+      - run: node --test eslint-rules/*.test.ts
+      # CLI coverage already executes this guard against the same first parent.
       - name: Check shared language boundaries and tracked source files
         if: github.event_name == 'pull_request' && !fromJSON(inputs.plan).run.cli
         working-directory: gitnexus
@@ -118,6 +119,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # Only the checker and workflow definitions are needed for this job.
+          sparse-checkout: |
+            .github/scripts
+            .github/workflows
       - name: Validate workflow concurrency convention
         shell: bash
         run: |

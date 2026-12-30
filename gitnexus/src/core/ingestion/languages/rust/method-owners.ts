@@ -1,4 +1,4 @@
-import type { ParsedFile, ParsedImport, SymbolDefinition } from 'gitnexus-shared';
+import type { ParsedFile, ParsedImport, Scope, SymbolDefinition } from 'gitnexus-shared';
 import type { ImportResolutionWorkspace } from '../../scope-resolution/contract/scope-resolver.js';
 import { rustFilesShareCargoTarget } from './cargo-targets.js';
 import { resolveRustImportTarget, rustLayoutCrateRootOf, rustNamedItems } from './import-target.js';
@@ -143,9 +143,26 @@ function importedImplPaths(file: ParsedFile): Map<string, string | null> {
   return paths;
 }
 
+/** Qualified type names in signatures follow the same module, Cargo target
+ * and visibility rules as the owner of an inherent impl. Cache each spelling
+ * in the module that wrote it, including unsuccessful lookups. */
+export function rustTypePathLookup(workspace: ImportResolutionWorkspace) {
+  let files: Map<string, ParsedFile> | undefined;
+  const paths = new Map<string, SymbolDefinition | undefined>();
+  return (path: string, from: Scope) => {
+    const key = from.id + '\0' + path;
+    if (!paths.has(key)) {
+      files ??= new Map(workspace.parsedFiles.map((file) => [file.filePath, file]));
+      const caller = { filePath: from.filePath, moduleScope: from.id };
+      paths.set(key, resolveImplType(path, caller, files, workspace));
+    }
+    return paths.get(key);
+  };
+}
+
 function resolveImplType(
   typePath: string,
-  caller: ParsedFile,
+  caller: Pick<ParsedFile, 'filePath' | 'moduleScope'>,
   files: ReadonlyMap<string, ParsedFile>,
   workspace: ImportResolutionWorkspace,
 ): SymbolDefinition | undefined {

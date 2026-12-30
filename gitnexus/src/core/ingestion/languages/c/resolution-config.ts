@@ -17,6 +17,7 @@
 import { existsSync, readdirSync, readFileSync, type Dirent } from 'fs';
 import { isAbsolute, join, relative, resolve } from 'path';
 import { load as loadYaml } from 'js-yaml';
+import { keyedSettings } from '../resolution-settings.js';
 
 export const C_HEADER_EXTENSIONS: ReadonlySet<string> = new Set(['.h']);
 export const CPP_HEADER_EXTENSIONS: ReadonlySet<string> = new Set([
@@ -47,14 +48,12 @@ const SKIP_DIRECTORIES = new Set([
   'buck-out',
 ]);
 
-/** clangd's well-known locations. One file each — the build tree is not walked. */
+/** Probe the current directory first, then these locations in insertion
+ * order. The walk and the change detector use the same directory set. */
+const DATABASE_DIRECTORY_NAMES = new Set(['.vscode', 'build', 'out', 'debug', 'release']);
 const COMPILE_COMMANDS_CANDIDATES = [
   'compile_commands.json',
-  '.vscode/compile_commands.json',
-  'build/compile_commands.json',
-  'out/compile_commands.json',
-  'debug/compile_commands.json',
-  'release/compile_commands.json',
+  ...Array.from(DATABASE_DIRECTORY_NAMES, (dir) => `${dir}/compile_commands.json`),
 ];
 
 /** Include roots for one translation unit, or for files with no database entry. */
@@ -319,6 +318,25 @@ export function loadCFamilyResolutionConfig(
   };
 }
 
+/** A build tree can contain a database even when the scan ignores the tree.
+ * Stream the effective paths in lookup order, leaving header contents to
+ * the file scan. The two providers differ only in their header inventory. */
+function* includePathSettings(config: CFamilyResolutionConfig) {
+  if (config.headerSearchPaths.length || config.userHeaderSearchPaths.length)
+    yield ['roots', config.headerSearchPaths, config.userHeaderSearchPaths];
+  yield* keyedSettings('directory', config.directoryScopes);
+  yield* keyedSettings('unit', config.translationUnits);
+  yield* keyedSettings('target', config.cmakeLinkHeaders);
+}
+
+export function readCFamilyResolutionInputs(repoPath: string, loaded?: unknown) {
+  const config =
+    loaded === undefined
+      ? loadCFamilyResolutionConfig(repoPath, new Set())
+      : coerceCFamilyResolutionConfig(loaded);
+  return { configFiles: [], settings: config ? includePathSettings(config) : [] };
+}
+
 /** The scope of the deepest directory at or above `path`'s directory. */
 export function nearestScope<T>(scopes: ReadonlyMap<string, T>, path: string): T | undefined {
   let dir = parentDirectory(normalizeRepoPath(path));
@@ -359,7 +377,24 @@ const CONFIG_FILE_NAMES = new Set([
   '.clangd',
   'CMakeLists.txt',
 ]);
-const DATABASE_DIRECTORY_NAMES = new Set(['.vscode', 'build', 'out', 'debug', 'release']);
+
+/** Both C and C++ load these inputs when resolving header search paths. */
+export function isCFamilyResolutionConfigFile(filePath: string): boolean {
+  const name = filePath.slice(Math.max(filePath.lastIndexOf('/'), filePath.lastIndexOf('\\')) + 1);
+  if (
+    !CONFIG_FILE_NAMES.has(name) &&
+    !/(?:^|[\\/])\.vscode[\\/]c_cpp_properties\.json$/.test(filePath)
+  )
+    return false;
+  const directories = filePath.split(/[\\/]/).slice(0, -1);
+  // A walked directory also probes a few database locations without
+  // descending into them. Explicitly redirected databases are covered by
+  // the effective configuration snapshot, even outside the file inventory.
+  const parent = directories.at(-1);
+  if (name === 'compile_commands.json' && parent && DATABASE_DIRECTORY_NAMES.has(parent))
+    directories.pop();
+  return !directories.some(shouldSkipDirectory);
+}
 
 function walk(
   dir: string,

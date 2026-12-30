@@ -105,6 +105,11 @@ export function interpretPythonImport(captures: CaptureMatch): ParsedImport | nu
 
 // ─── interpretTypeBinding ─────────────────────────────────────────────────
 
+/** Keep the container and its arguments until we know how the value is used. */
+export function pythonResultType(spelling: string): string {
+  return stripNullable(stripForwardRefQuotes(spelling.trim()));
+}
+
 export function interpretPythonTypeBinding(captures: CaptureMatch): ParsedTypeBinding | null {
   // Synthesized `self` / `cls` captures carry `@type-binding.name` and
   // `@type-binding.type` directly — same shape as parameter annotations,
@@ -120,7 +125,7 @@ export function interpretPythonTypeBinding(captures: CaptureMatch): ParsedTypeBi
   // non-nullable ones.  Finally strip single-arg generic wrappers so
   // `list[User]` / `Iterable[User]` behave like `User` for iterable
   // for-loop chain propagation.
-  const rawType = stripGeneric(stripNullable(stripForwardRefQuotes(typeCap.text.trim())));
+  const rawType = stripGeneric(pythonResultType(typeCap.text));
 
   // Order matters: more specific anchor captures take precedence. `self`
   // and `cls` are synthesized with their own marker captures; the SCM

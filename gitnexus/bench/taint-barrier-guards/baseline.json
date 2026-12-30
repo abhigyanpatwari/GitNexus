@@ -12,6 +12,19 @@
       "fingerprint": "bf25396895a97489dbc9d7cb9334e25807f68025b76a68edd299513607bf43e2"
     }
   },
+  "reentrant": {
+    "scaling_budget": 2.5,
+    "small": {
+      "findings": 48,
+      "analyzed": 144,
+      "fingerprint": "43606170c2a7a2ab5b5231c8a875c1372c3358e811f781a6c92c5a86cf6d5830"
+    },
+    "large": {
+      "findings": 192,
+      "analyzed": 576,
+      "fingerprint": "e66d7e361f1f99bea76f7a737ba2cac42bb48a50d7af081433f08c6f199700c7"
+    }
+  },
   "unguarded": {
     "scaling_budget": 2.5,
     "small": {

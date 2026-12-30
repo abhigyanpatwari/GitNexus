@@ -20,6 +20,7 @@ import { dartRenameProvider } from './dart/rename.js';
 import { createClassExtractor } from '../class-extractors/generic.js';
 import { dartClassConfig } from '../class-extractors/configs/dart.js';
 import { defineLanguage } from '../language-provider.js';
+import { shebangClassifier } from '../utils/shebang.js';
 import type { AstFrameworkPatternConfig } from '../language-provider.js';
 import { typeConfig as dartConfig } from '../type-extractors/dart.js';
 import { dartExportChecker } from '../export-detection.js';
@@ -104,6 +105,7 @@ export const dartProvider = defineLanguage({
   rename: dartRenameProvider,
   id: SupportedLanguages.Dart,
   extensions: ['.dart'],
+  ...shebangClassifier(/^dart$/),
   entryPointPatterns: [
     /^main$/,
     /^build$/,
@@ -169,9 +171,8 @@ export const dartProvider = defineLanguage({
   // emit-side `ScopeResolver` lives in `dart/scope-resolver.ts`; the same
   // function references flow through both interfaces.
   emitScopeCaptures: emitDartScopeCaptures,
-  // Carries one capture-time fact past the worker boundary and the durable
-  // stores: whether a `_` parameter/local makes this file's capture depend on
-  // its package's language version (`dart/package-language-version.ts`).
+  // Keep package-version sensitivity and the calls that produce indexed
+  // receivers across worker serialization and durable cache replay.
   collectCaptureSideChannel: (filePath) => assertCloneable(collectDartCaptureSideChannel(filePath)),
   // Dart's `ownsReceivers` masks FIELD NAMES a member body rebinds, not `this`
   // (which Dart binds lexically in every closure form, so there is nothing to

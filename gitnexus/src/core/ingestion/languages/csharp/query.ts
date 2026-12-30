@@ -542,7 +542,8 @@ const CSHARP_SCOPE_QUERY = `
 (foreach_statement
   type: (implicit_type)
   left: (identifier) @type-binding.name
-  right: (member_access_expression) @type-binding.type) @type-binding.alias
+  right: [(member_access_expression)
+          (conditional_access_expression (member_access_expression) .)] @type-binding.type) @type-binding.alias
 
 (foreach_statement
   type: (implicit_type)
@@ -574,18 +575,14 @@ const CSHARP_SCOPE_QUERY = `
            (generic_name (identifier) @reference.name)])) @reference.call.member
 
 ;; References — null-conditional member calls: \`obj?.Method()\`
-;; conditional_access_expression wraps a receiver followed by a
-;; member_binding_expression. Capture the receiver explicitly so
-;; receiver-bound resolution doesn't silently downgrade the call to
-;; a free-call (which would misresolve to an imported \`Save\`).
-;; tree-sitter-c-sharp doesn't expose named fields here, so use
-;; positional wildcards.
+;; The call sits inside the conditional_access_expression that holds its
+;; receiver, any number of calls away. captures.ts adds the receiver, so
+;; receiver-bound resolution doesn't silently downgrade the call to a
+;; free call (which would misresolve to an imported \`Save\`).
 (invocation_expression
-  function: (conditional_access_expression
-    (_) @reference.receiver
-    (member_binding_expression
-      [(identifier) @reference.name
-       (generic_name (identifier) @reference.name)]))) @reference.call.member
+  function: (member_binding_expression
+    name: [(identifier) @reference.name
+           (generic_name (identifier) @reference.name)])) @reference.call.member
 
 ;; References — constructor calls: \`new User(...)\`
 (object_creation_expression

@@ -25,6 +25,19 @@
         "file": "worker.kt"
       },
       "to": {
+        "name": "Worker",
+        "kind": "Class",
+        "file": "worker.kt"
+      }
+    },
+    {
+      "type": "CALLS",
+      "from": {
+        "name": "run",
+        "kind": "Function",
+        "file": "worker.kt"
+      },
+      "to": {
         "name": "`read`",
         "kind": "Method",
         "file": "worker.kt"

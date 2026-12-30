@@ -284,13 +284,19 @@ function countFileDeclarations(
   names: ReadonlySet<string>,
   tally: DeclarationCounts,
 ): void {
-  const scopes = new Map(file.scopes.map((scope) => [scope.id, scope]));
+  // Most files declare no matching type, so build the scope lookup on demand.
+  let scopes: ReadonlyMap<ScopeId, Scope> | undefined;
   for (const scope of file.scopes) {
-    const host = (scope.kind === 'Class' && scope.parent && scopes.get(scope.parent)) || scope;
     for (const def of scope.ownedDefs) {
+      if (!signatureDeclarations.has(def.type)) continue;
       const name = simpleName(def);
-      if (name && names.has(name) && signatureDeclarations.has(def.type))
-        countDeclaration(tally, def, name, declarationSpace(file, host, def));
+      if (!name || !names.has(name)) continue;
+      let host = scope;
+      if (scope.kind === 'Class' && scope.parent) {
+        scopes ??= new Map(file.scopes.map((entry) => [entry.id, entry]));
+        host = scopes.get(scope.parent) ?? scope;
+      }
+      countDeclaration(tally, def, name, declarationSpace(file, host, def));
     }
   }
 }

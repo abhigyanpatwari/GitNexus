@@ -695,6 +695,55 @@ static int helper(void) { return 1; }
     ]);
   });
 
+  it('separates pointers to C tags from Objective-C ivars with the same name', () => {
+    const source = `struct Parcel { int value; };
+union Entry { int value; };
+@interface Parcel { @public int value; }
+@end
+@interface Entry { @public int value; }
+@end
+int sample(struct Parcel *p, Parcel *box, union Entry *u, Entry *record) {
+  struct Parcel *local = p;
+  union Entry *copy = u;
+  Parcel *real = box;
+  return p->value + local->value + u->value + copy->value
+       + box->value + record->value + real->value;
+}`;
+    const facts = collectObjectiveCFacts(parseSource(source), 'Tagged.m');
+    expect(facts.memberAccesses?.map((a) => [a.receiverText, a.accessKind, a.selector])).toEqual([
+      ['box', 'ivar', 'value'],
+      ['record', 'ivar', 'value'],
+      ['real', 'ivar', 'value'],
+    ]);
+  });
+
+  it('keeps C struct fields out of property bindings in functions', () => {
+    const source = `typedef struct Coordinate { int x; int y; } Coordinate;
+@interface Box
+@property int x;
+- (void)emit;
+@end
+int sample(Coordinate value, struct Coordinate direct, Box *box) {
+  Coordinate alias = value;
+  struct Coordinate local = value;
+  [box emit];
+  return value.x + alias.x + direct.y + local.y + box.x;
+}`;
+    const facts = collectObjectiveCFacts(parseSource(source), 'Fields.m');
+    expect(facts.cFieldOffsets).toEqual([
+      source.indexOf('value.x') + 'value.'.length,
+      source.indexOf('alias.x') + 'alias.'.length,
+      source.indexOf('direct.y') + 'direct.'.length,
+      source.indexOf('local.y') + 'local.'.length,
+    ]);
+    expect(facts.memberAccesses).toEqual([
+      expect.objectContaining({ receiverText: 'box', selector: 'x', accessKind: 'property' }),
+    ]);
+    expect(facts.messages).toEqual([
+      expect.objectContaining({ receiverText: 'box', selector: 'emit' }),
+    ]);
+  });
+
   it('preserves distinct method owners when implementations share a physical line', () => {
     const parsed = extractParsedFile(
       objectiveCProvider,

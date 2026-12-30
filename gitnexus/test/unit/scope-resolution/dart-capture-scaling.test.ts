@@ -5,7 +5,7 @@ import { getDartParser } from '../../../src/core/ingestion/languages/dart/query.
 import { isLanguageAvailable } from '../../../src/core/tree-sitter/parser-loader.js';
 import { SupportedLanguages } from '../../../src/config/supported-languages.js';
 
-/** Count real AST navigation, independent of scheduler and native-call latency. */
+/** Count child materialization separately from checking how many children exist. */
 function captureWork(depth: number, form: 'argument' | 'bound') {
   const source =
     'void f(Address cs, List<int> items) {\n' +
@@ -22,6 +22,7 @@ function captureWork(depth: number, form: 'argument' | 'bound') {
   const parent = vi.spyOn(prototype, 'parent', 'get');
   const child = vi.spyOn(prototype, 'namedChild');
   const children = vi.spyOn(prototype, 'namedChildren', 'get');
+  const childCount = vi.spyOn(prototype, 'namedChildCount', 'get');
   const get = Map.prototype.get;
   let mapReads = 0;
   vi.spyOn(Map.prototype, 'get').mockImplementation(function (
@@ -37,6 +38,7 @@ function captureWork(depth: number, form: 'argument' | 'bound') {
     const work = {
       parents: parent.mock.calls.length,
       children: child.mock.calls.length + children.mock.calls.length,
+      childCounts: childCount.mock.calls.length,
       mapReads,
     };
     expect(matches.filter((match) => match['@scope.function']).length).toBe(depth + 1);
@@ -47,19 +49,20 @@ function captureWork(depth: number, form: 'argument' | 'bound') {
 }
 
 describe.skipIf(!isLanguageAvailable(SupportedLanguages.Dart))('Dart nested capture work', () => {
-  // Per form: child reads and Map reads as slope * depth + constant.
   it.each([
-    ['argument', 121, 60, 56, 31],
-    ['bound', 94, 58, 47, 29],
+    { form: 'argument', children: [115, 53], childCounts: [74, 41], mapReads: [56, 31] },
+    { form: 'bound', children: [88, 51], childCounts: [65, 39], mapReads: [46, 29] },
   ] as const)(
-    'keeps %s closure work linear as nesting grows',
-    (form, childSlope, childBase, mapSlope, mapBase) => {
+    'keeps $form closure work linear as nesting grows',
+    ({ form, children, childCounts, mapReads }) => {
       for (const depth of [6, 24]) {
         const work = captureWork(depth, form);
+        const expected = ([slope, base]: readonly [number, number]) => slope * depth + base;
         // Native parent reads themselves cost depth, so their count must stay flat.
         expect(work.parents).toBe(3);
-        expect(work.children).toBe(childSlope * depth + childBase);
-        expect(work.mapReads).toBe(mapSlope * depth + mapBase);
+        expect(work.children).toBe(expected(children));
+        expect(work.childCounts).toBe(expected(childCounts));
+        expect(work.mapReads).toBe(expected(mapReads));
       }
     },
   );

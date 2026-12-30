@@ -32,6 +32,7 @@ import { rustCallConfig } from '../call-extractors/configs/rust.js';
 import { macroArgumentRange } from './rust/macro-argument-calls.js';
 import { createRustCfgVisitor } from '../cfg/visitors/rust.js';
 import { extractAxumRoutes } from './rust/axum.js';
+import { isRustResolutionConfigFile } from './rust/resolution-config-files.js';
 import {
   emitRustScopeCaptures,
   collectRustCaptureSideChannel,
@@ -133,6 +134,7 @@ export const rustProvider = defineLanguage({
   rename: rustRenameProvider,
   id: SupportedLanguages.Rust,
   extensions: ['.rs'],
+  isResolutionConfigFile: isRustResolutionConfigFile,
   entryPointPatterns: [/^(get|post|put|delete)_handler$/i, /^handle_/, /^new$/, /^run$/, /^spawn/],
   astFrameworkPatterns: [
     {

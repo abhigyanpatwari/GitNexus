@@ -2,6 +2,9 @@
  * Unit tests for route extractors, tool detection patterns, and response shape parsing.
  */
 import { describe, it, expect } from 'vitest';
+import Parser from 'tree-sitter';
+import TypeScript from 'tree-sitter-typescript';
+import { TYPESCRIPT_QUERIES } from '../../src/core/ingestion/tree-sitter-queries.js';
 import {
   nextjsFileToRouteURL,
   normalizeFetchURL,
@@ -197,6 +200,46 @@ describe('routeMatches', () => {
     expect(routeMatches('/api/orgs/[param]/grants', '/api/orgs/[slug]/grants')).toBe(true);
   });
 
+  it('can omit an Express 4 parameter before a required segment', () => {
+    expect(routeMatches('/users/posts', '/users/:id?/posts')).toBe(true);
+    expect(routeMatches('/users/posts', '/users/:id(\\d+)?/posts')).toBe(true);
+    expect(routeMatches('/users/42/posts', '/users/:id?/posts')).toBe(true);
+    expect(routeMatches('/users/replies', '/users/:id?/posts')).toBe(false);
+    expect(routeMatches('/users/posts', '/users/:id/posts')).toBe(false);
+    expect(routeMatches('/users/posts', '/users/:id.json?/posts')).toBe(false);
+    expect(routeMatches('/[param]/posts/42', '/users/:id?/posts/:post')).toBe(false);
+  });
+
+  it('keeps the alignment that spells the static segment when either parameter can be omitted', () => {
+    expect(routeMatches('/users/[param]', '/:team?/users/:id?')).toBe(true);
+    expect(routeMatches('/[param]/users', '/:team?/users/:id?')).toBe(true);
+    expect(routeMatches('/other/[param]', '/:team?/users/:id?')).toBe(false);
+  });
+
+  it('omits multiple whole parameters independently around required segments', () => {
+    expect(routeMatches('/users', '/users/:id?/:tab?')).toBe(true);
+    expect(routeMatches('/', '/:team?/:id?')).toBe(true);
+    const route = '/:org?/users/:id(\\d+)?/posts/:tab?';
+    expect(routeMatches('/users/posts', route)).toBe(true);
+    expect(routeMatches('/users/42/posts', route)).toBe(true);
+    expect(routeMatches('/[param]/users/posts', route)).toBe(true);
+    expect(routeMatches('/users/posts/recent', route)).toBe(true);
+    expect(routeMatches('/users', route)).toBe(false);
+    expect(routeMatches('/users/comments', route)).toBe(false);
+    expect(routeMatches('/[param]/42/posts', route)).toBe(false);
+    expect(routeMatches('/users', '/users/:id?/:tab.json?')).toBe(false);
+  });
+
+  it('only omits a segment made of one optional parameter with a complete constraint', () => {
+    expect(routeMatches('/trains', '/trains/:from([A-Z]+)-:to([A-Z]+)?')).toBe(false);
+    expect(routeMatches('/trains', '/trains/:from(a)(b)?')).toBe(false);
+    expect(routeMatches('/trains', '/trains/:from((a)?')).toBe(false);
+    expect(routeMatches('/trains', '/trains/:from([()A-Z]+)?')).toBe(true);
+    expect(routeMatches('/trains', '/trains/:from([)A-Z]+)?')).toBe(true);
+    expect(routeMatches('/trains', '/trains/:from(a\\)b)?')).toBe(true);
+    expect(routeMatches('/trains', '/trains/:from((?:AB|CD)+)?')).toBe(true);
+  });
+
   it('matches Axum colon dynamic segments against concrete and normalized fetches', () => {
     expect(
       routeMatches(
@@ -229,6 +272,49 @@ describe('routeMatches', () => {
   it('matches optional catch-all routes [[...slug]]', () => {
     expect(routeMatches('/api/docs/a/b', '/api/[[...slug]]')).toBe(true);
     expect(routeMatches('/api/proxy/x', '/api/[[...slug]]')).toBe(true);
+  });
+
+  it.each([
+    ['/users/42', '/users/:id'],
+    ['/users/42', '/users/{id}'],
+    ['/api/users/me/avatar', '/api/users/:userId/avatar'],
+    ['/api/a/b', '/api/:first/:second'],
+    ['/api/[param]/files/7', '/api/:repo/files/:file'],
+    ['/v2/items/x', '/v2/items/{item_id}'],
+    ['/users/42', '/users/:id?'],
+    ['/users/42', '/users/:id(\\d+)'],
+    ['/users/42', '/users/:id(\\d+)?'],
+    ['/users/42', '/users/{id:int}'],
+    ['/42', '/:id'],
+    ['/42/sessions', '/:projectId/sessions'],
+    ['/users', '/users/:id?'],
+    ['/users', '/users/:id(\\d+)?'],
+  ])('the literal %s fills a param of %s', (fetchURL, routeURL) => {
+    expect(routeMatches(fetchURL, routeURL)).toBe(true);
+  });
+
+  it.each([
+    ['/[param]/42', '/users/:id'],
+    ['/users/42/posts', '/users/:id/comments'],
+    ['/users/42', '/users/:id.json'],
+    ['/files/a', '/files/:name(\\w+).json'],
+    ['/users/42', '/users/{id}.json'],
+    ['/users/42', '/users/v:id'],
+    ['/users/42', '/users/v{id}'],
+    ['/items/42', '/items/{$}'],
+    ['/items/42', '/items/:$id'],
+    ['/users/42', '/users/*'],
+    ['/users', '/users/:id'],
+    ['/users', '/users/{id}'],
+    ['/users', '/users/:id?/posts'],
+  ])('the literal %s leaves alone %s', (fetchURL, routeURL) => {
+    expect(routeMatches(fetchURL, routeURL)).toBe(false);
+  });
+
+  it('keeps a request param matching any segment when no literal fills a param', () => {
+    expect(routeMatches('/[param]/sessions', '/:projectId/sessions')).toBe(true);
+    expect(routeMatches('/users/[param]', '/users/{id}')).toBe(true);
+    expect(routeMatches('/api/[param]/grants', '/api/orgs/grants')).toBe(true);
   });
 });
 
@@ -883,5 +969,34 @@ describe('PHP response shape extraction', () => {
     const shapes = extractPHPResponseShapes(content);
     expect(shapes.errorKeys).toEqual(['error', 'code']);
     expect(shapes.responseKeys).toBeUndefined();
+  });
+});
+
+describe('navigator.sendBeacon and WebSocket route query captures', () => {
+  it('captures sendBeacon as @route.fetch and WebSocket as @route.ws', () => {
+    const parser = new Parser();
+    parser.setLanguage(TypeScript.typescript);
+    const query = new Parser.Query(TypeScript.typescript, TYPESCRIPT_QUERIES);
+    const source = `
+      navigator.sendBeacon('/api/site/fail', payload);
+      navigator.sendBeacon?.('/api/room/seen', payload);
+      new WebSocket(\`\${proto}://\${location.host}/api/page/live\`);
+      new WebSocket('wss://example.com/api/voice/listen');
+    `;
+    const tree = parser.parse(source);
+    const hits = query
+      .matches(tree.rootNode)
+      .filter((m) => m.captures.some((c) => c.name === 'route.fetch' || c.name === 'route.ws'))
+      .map((m) => ({
+        kind: m.captures.find((c) => c.name === 'route.fetch' || c.name === 'route.ws')?.name,
+        url: m.captures.find((c) => c.name === 'route.url' || c.name === 'route.template_url')?.node
+          .text,
+      }));
+    expect(hits).toEqual([
+      { kind: 'route.fetch', url: '/api/site/fail' },
+      { kind: 'route.fetch', url: '/api/room/seen' },
+      { kind: 'route.ws', url: '`${proto}://${location.host}/api/page/live`' },
+      { kind: 'route.ws', url: 'wss://example.com/api/voice/listen' },
+    ]);
   });
 });

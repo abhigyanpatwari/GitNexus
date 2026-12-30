@@ -173,6 +173,8 @@ function extractDartReturnType(node: SyntaxNode): string | undefined {
  * - Optional named: `{int? x}` or `{required int x}` — wrapped in optional_formal_parameters with '{'
  */
 export interface DartParameterInfo extends ParameterInfo {
+  /** Only parameters in a brace-delimited group accept a label. */
+  isNamed?: true;
   /** A written nominal application or nullable type, or null for a non-nominal type. */
   nullableHeritageType?: string | null;
 }
@@ -220,16 +222,23 @@ function extractParamsFromList(
   isOptionalBlock: boolean,
 ): DartParameterInfo[] {
   const params: DartParameterInfo[] = [];
+  const named = isOptionalBlock && listNode.firstChild?.type === '{';
 
   for (let i = 0; i < listNode.namedChildCount; i++) {
     const child = listNode.namedChild(i);
     if (!child) continue;
 
     if (child.type === 'formal_parameter') {
-      params.push(extractSingleParam(child, isOptionalBlock));
+      const param = extractSingleParam(child, isOptionalBlock);
+      if (named) {
+        param.isNamed = true;
+        // Untyped labels are bare identifiers without a name field.
+        if (param.name === '<unknown>')
+          param.name =
+            child.namedChildren.find((part) => part.type === 'identifier')?.text ?? param.name;
+      }
+      params.push(param);
     } else if (child.type === 'optional_formal_parameters') {
-      // Determine if these are named ({}) or positional ([]) optional params
-      // by checking the surrounding delimiters
       params.push(...extractParamsFromList(child, true));
     }
   }
@@ -237,7 +246,7 @@ function extractParamsFromList(
   return params;
 }
 
-function skipTypeComments(node: SyntaxNode | null): SyntaxNode | null {
+export function skipTypeComments(node: SyntaxNode | null): SyntaxNode | null {
   while (node?.type === 'comment' || node?.type === 'documentation_comment')
     node = node.nextNamedSibling;
   return node;
@@ -251,6 +260,11 @@ function setParameterType(
   info.rawType = node.text?.trim() ?? null;
   info.type = extractSimpleTypeName(node) ?? info.rawType;
   if (node.type !== 'type_identifier') {
+    // The nullable suffix of a record can be a sibling of its type node.
+    if (skipTypeComments(next)?.type === 'nullable_type' && info.type && !info.type.endsWith('?')) {
+      info.type += '?';
+      info.rawType = info.type;
+    }
     info.nullableHeritageType = null;
     return;
   }
@@ -290,7 +304,29 @@ function extractSingleParam(param: SyntaxNode, isOptionalBlock: boolean): DartPa
     isOptional: isOptionalBlock && !hasRequiredModifier(param),
     isVariadic: false, // Dart has no variadic params
   };
-  for (let i = 0; i < param.namedChildCount; i++) {
+  // In a shorthand callback such as int key(), the identifier has no
+  // 'name' field. The type before it belongs to the callback's result.
+  const count = param.namedChildCount;
+  if (info.name === '<unknown>' && count > 1) {
+    const parts = param.namedChildren;
+    const name = parts.find((child) => child.type === 'identifier');
+    const signature = parts.find((child) => child.type === 'formal_parameter_list');
+    if (name && signature) {
+      // In int? f() the result is nullable. Only int f()? accepts null.
+      const callback =
+        skipTypeComments(signature.nextNamedSibling)?.type === 'nullable_type'
+          ? 'Function?'
+          : 'Function';
+      return {
+        ...info,
+        name: name.text,
+        type: callback,
+        rawType: callback,
+        nullableHeritageType: null,
+      };
+    }
+  }
+  for (let i = 0; i < count; i++) {
     const child = param.namedChild(i);
     if (child && TYPE_NODE_TYPES.has(child.type)) {
       setParameterType(info, child, param.namedChild(i + 1));

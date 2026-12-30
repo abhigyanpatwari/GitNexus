@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { afterAll, beforeAll, describe, expect, it } from './fixtures.js';
+import { afterAll, beforeAll, describe, expect, formatTitle, it } from './fixtures.js';
+
+test('integer offsets consume their own argument in parameterized case names', () => {
+  assert.equal(
+    formatTitle('%s +%i calls %s.m at %i:%i', ['conditionalExit', 2, 'A', 13, 14], 0),
+    'conditionalExit +2 calls A.m at 13:14',
+  );
+});
 
 test('membership checks sets and arrays by identity and strings by substring', () => {
   const value = { name: 'render' };

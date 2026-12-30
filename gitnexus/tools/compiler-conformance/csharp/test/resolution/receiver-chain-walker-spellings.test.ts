@@ -27,6 +27,65 @@ const CASES: readonly LanguageCase[] = [
   {
     language: SupportedLanguages.CSharp,
     files: {
+      'Entry.cs': `using System.Threading.Tasks;
+using Inventory = Vendor;
+public class Row { public void Render() {} }
+public class Table {
+    public Task<Vendor.Row> LoadAsync() => null;
+    public ValueTask<Vendor.Row> FindAsync() => default;
+    public Task<Row> LocalAsync() => null;
+    public Task<Missing.Row> AbsentAsync() => null;
+    public Task<global::Vendor.Row> GlobalAsync() => null;
+    public Task<Missing.Item> SuffixAsync() => null;
+    public Task<Inventory.Row> AliasAsync() => null;
+}
+public class Caller {
+    public async Task Load(Table t) { (await t.LoadAsync()).Render(); }
+    public async Task Find(Table t) { (await t.FindAsync()).Render(); }
+    public async Task Local(Table t) { (await t.LocalAsync()).Render(); }
+    public async Task Absent(Table t) { (await t.AbsentAsync()).Render(); }
+    public async Task Global(Table t) { (await t.GlobalAsync()).Render(); }
+    public async Task Suffix(Table t) { (await t.SuffixAsync()).Render(); }
+    public async Task Alias(Table t) { (await t.AliasAsync()).Render(); }
+}
+`,
+      'Vendor.cs': `namespace Vendor { public class Row { public void Render() {} } }
+namespace Other.Missing { public class Item { public void Render() {} } }`,
+    },
+    rows: [
+      ...['Load', 'Find', 'Global', 'Alias'].map((source) => ({
+        language: 'csharp',
+        source,
+        member: 'Render',
+        targets: ['Method:Vendor.cs:Row.Render#0'],
+        drops: [],
+      })),
+      {
+        language: 'csharp',
+        source: 'Local',
+        member: 'Render',
+        targets: ['Method:Entry.cs:Row.Render#0'],
+        drops: [],
+      },
+      {
+        language: 'csharp',
+        source: 'Absent',
+        member: 'Render',
+        targets: [],
+        drops: ['Entry.cs:17'],
+      },
+      {
+        language: 'csharp',
+        source: 'Suffix',
+        member: 'Render',
+        targets: [],
+        drops: ['Entry.cs:19'],
+      },
+    ],
+  },
+  {
+    language: SupportedLanguages.CSharp,
+    files: {
       'Models.cs': CSHARP_MODELS,
       'Main.cs': `public class Caller {
     void ExplicitTypeArgs(Service svc) {

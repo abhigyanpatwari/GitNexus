@@ -1,8 +1,61 @@
-import { afterAll, beforeAll, describe, expect, it } from '../../../support/fixtures.js';
+import {
+  afterAll,
+  beforeAll,
+  describe,
+  expect,
+  getRelationships,
+  it,
+  useFixture,
+} from '../../../support/fixtures.js';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { runPipelineFromRepo } from '../../../../../dist/core/ingestion/pipeline.js';
+
+const relativeNamespace = useFixture(
+  'cpp-detached-namespace',
+  {
+    'Global.hpp': `namespace visible { inline void locate() {} }
+namespace detail {
+  inline void run() {}
+  namespace nested { inline void work() {} }
+}`,
+    'Api.hpp': `namespace api {
+  inline namespace v1 {
+    namespace detail {
+      inline void run() {}
+      namespace nested { inline void work() {} }
+    }
+  }
+  struct Task { void resume(); void absolute(); };
+}`,
+    'Separate.cpp': 'namespace api { namespace visible { void locate() {} } }',
+    'Calls.cpp': `#include "Global.hpp"
+#include "Api.hpp"
+void api::Task::resume() { detail::run(); detail::nested::work(); }
+void api::Task::absolute() { ::detail::run(); }
+namespace api { void local() { detail::run(); visible::locate(); } }
+void outside() { detail::run(); detail::nested::work(); }
+void deep() { ::api::detail::nested::work(); }
+void versioned() { api::v1::detail::nested::work(); }`,
+  },
+  { workerPoolSize: 1, skipGraphPhases: true },
+);
+
+it('looks up the first namespace in the scope of an out-of-line method', () => {
+  const calls = getRelationships(relativeNamespace(), 'CALLS');
+  expect(calls.map(({ source, rel }) => `${source} -> ${rel.targetId}`).sort()).toEqual([
+    'absolute -> Function:Global.hpp:run#0',
+    'deep -> Function:Api.hpp:work#0',
+    'local -> Function:Api.hpp:run#0',
+    'local -> Function:Global.hpp:locate#0',
+    'outside -> Function:Global.hpp:run#0',
+    'outside -> Function:Global.hpp:work#0',
+    'resume -> Function:Api.hpp:run#0',
+    'resume -> Function:Api.hpp:work#0',
+    'versioned -> Function:Api.hpp:work#0',
+  ]);
+});
 
 describe('C++ namespace spelling and header order', () => {
   let root: string;

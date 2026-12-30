@@ -31,7 +31,7 @@ export function pythonModuleExports(parsed: ParsedFile): ReadonlyMap<string, Sym
 
 /** Restored side channels are plain data: anything but a Python snapshot's
  * string array is absent. */
-function readLiteralAll(parsed: ParsedFile): ReadonlySet<string> | undefined {
+export function readLiteralAll(parsed: ParsedFile): ReadonlySet<string> | undefined {
   const channel = parsed.captureSideChannel as Partial<PythonCaptureSideChannel> | undefined;
   if (channel?.kind !== 'python-capture') return undefined;
   const names = channel.literalAll;

@@ -948,6 +948,8 @@ function resolveBaseMessageReceiver(
       methodKind: '+',
     };
   if (message.receiverKind === 'self' || message.receiverKind === 'super') {
+    if (!message.sourceOwnerQualifiedName || !message.sourceOwnerName || !message.sourceMethodKind)
+      return undefined;
     const owner = workspace.containersByQualifiedName.get(message.sourceOwnerQualifiedName);
     const className = owner?.hostClass ?? owner?.name ?? message.sourceOwnerName;
     const name =
@@ -1011,7 +1013,8 @@ function resolveMemberReceiverType(
   message: ObjCMessageFact,
   workspace: ObjCWorkspaceFacts,
 ): ObjCTypeInfo | undefined {
-  if (message.receiverMemberName === undefined) return undefined;
+  if (message.receiverMemberName === undefined || message.sourceOwnerQualifiedName === undefined)
+    return undefined;
   const owner = workspace.containersByQualifiedName.get(message.sourceOwnerQualifiedName);
   let className = owner?.hostClass ?? owner?.name ?? message.sourceOwnerName;
   const seen = new Set<string>();

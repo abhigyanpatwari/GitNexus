@@ -72,9 +72,19 @@ export interface FetchWrapperContext {
 const firstNamed = (node: Node | null | undefined): Node | null =>
   node ? transparentInner(node) : null;
 
-function calleeName(node: Parser.SyntaxNode | null): string | undefined {
-  // The TS grammar puts `await f<T>(...)` inside the call's function field.
-  while (node?.type === 'await_expression') node = firstNamed(node);
+// For generic calls the grammar includes the prefix of `void f<T>()` or
+// `await f<T>()` in the callee. A void expression in a value position still drops its operand.
+function callPrefixOperand(node: Node | null): Node | null {
+  while (
+    node?.type === 'await_expression' ||
+    (node?.type === 'unary_expression' && node.childForFieldName('operator')?.text === 'void')
+  )
+    node = firstNamed(node);
+  return node;
+}
+
+function calleeName(node: Node | null): string | undefined {
+  node = callPrefixOperand(node);
   // Unlike constant names, configured wrapper names may start with this/super.
   const parts: string[] = [];
   while (node?.type === 'member_expression') {
@@ -251,10 +261,20 @@ const FETCH_EXPORTS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ['undici', new Set(['fetch'])],
 ]);
 
+interface CallEvidence {
+  readonly call: Node;
+  readonly region: Region;
+  readonly argument?: Node;
+  readonly callee: Node | null;
+  readonly name: string;
+  /** Resolved after the walk, once aliases and writes are known. */
+  seed: boolean;
+}
+
 interface Region {
   node: Node;
   edges: Set<Region>;
-  calls: Node[];
+  calls: CallEvidence[];
   returns: Node[];
 }
 /** A visited ancestor of the cursor. */
@@ -426,7 +446,7 @@ export function createFetchWrapperContext(
   // `atUse` is false for code that runs after the module body, where a later
   // declaration is already initialized.
   const targetOf = (callee: Node | null, atUse = true): CalleeTarget => {
-    const node = unwrap(callee);
+    const node = unwrap(callPrefixOperand(callee));
     if (!node) return { kind: 'blocked' };
     if (node.type === 'member_expression') return { kind: 'member' };
     if (node.type !== 'identifier') return { kind: 'blocked' };
@@ -541,11 +561,11 @@ export function createFetchWrapperContext(
   const defaultExports = new Set<number>();
   const declarators = new Map<number, Node>();
   const region = (node: Node): Region => {
-    const result = {
+    const result: Region = {
       node,
-      edges: new Set<Region>(),
-      calls: [] as Node[],
-      returns: [] as Node[],
+      edges: new Set(),
+      calls: [],
+      returns: [],
     };
     regions.push(result);
     return result;
@@ -745,9 +765,9 @@ export function createFetchWrapperContext(
     if (first && parentType === 'member_expression') requireMember = true;
     recordLoaderUse(at, active);
   };
-  const observeModuleCall = (call: Node, active: Region) => {
+  const observeModuleCall = (call: Node, callee: Node | null, active: Region) => {
     if (active === rootRegion) firstModuleCall = Math.min(firstModuleCall, call.startIndex);
-    if (isLoader(call.childForFieldName('function')) && !isBuiltin(moduleSpecifier(call) ?? '')) {
+    if (isLoader(callee) && !isBuiltin(moduleSpecifier(call) ?? '')) {
       recordLoaderUse(call.startIndex, active);
     }
   };
@@ -1188,10 +1208,27 @@ export function createFetchWrapperContext(
   const visitCall = (node: Node, frame: Frame) => {
     if (node.hasError) return;
     const { region: active, deferred } = frame;
-    observeModuleCall(node, active);
-    if (MEMBER_WRITERS.has(calleeName(node.childForFieldName('function')) ?? ''))
-      writtenThrough(firstNamed(node.childForFieldName('arguments')), active === rootRegion, true);
-    active.calls.push(node);
+    const raw = node.childForFieldName('function');
+    observeModuleCall(node, raw, active);
+    // Loader and mutation checks use the original syntax. Wrapper analysis
+    // also sees callees inside transparent expressions.
+    const rawName = calleeName(raw);
+    const callee = unwrap(raw);
+    const name = callee === raw ? rawName : calleeName(callee);
+    if (name || rawName) {
+      const argument = firstNamed(node.childForFieldName('arguments'));
+      if (rawName && MEMBER_WRITERS.has(rawName))
+        writtenThrough(argument, active === rootRegion, true);
+      if (name)
+        active.calls.push({
+          region: active,
+          call: node,
+          argument: argument ?? undefined,
+          callee,
+          name,
+          seed: false,
+        });
+    }
     allCalls.push(node);
     if (deferred) {
       deferredCalls.add(node);
@@ -1397,14 +1434,6 @@ export function createFetchWrapperContext(
   }
   const contains = (outer: Node, inner: Node) =>
     outer.startIndex <= inner.startIndex && inner.endIndex <= outer.endIndex;
-  interface CallEvidence {
-    call: Node;
-    region: Region;
-    argument?: Node;
-    callee: Node | null;
-    name: string;
-    seed: boolean;
-  }
   const directSeeds = new Set<Region>();
   const optionSinks = new Map<string, { region: Region; method?: string }[]>();
   const literalInitializer = (identifier: Node) => {
@@ -1420,14 +1449,11 @@ export function createFetchWrapperContext(
     if (origin) mutatedOptions.add(origin);
   }
   const parameterCalls = new Map<string, CallEvidence[]>();
-  const indexRegionCall = (owner: Region, call: Node) => {
-    const callee = unwrap(call.childForFieldName('function'));
-    const name = calleeName(callee);
-    if (!name) return;
-    const argument = firstNamed(call.childForFieldName('arguments')) ?? undefined;
+  const indexRegionCall = (evidence: CallEvidence) => {
+    const { region: owner, callee, argument } = evidence;
     const alias = callee?.type === 'identifier' ? stableBinding(callee) : undefined;
-    const seed = platformFetch(callee) || !!(alias && aliases.has(alias));
-    if (seed) directSeeds.add(owner);
+    evidence.seed = platformFetch(callee) || !!(alias && aliases.has(alias));
+    if (evidence.seed) directSeeds.add(owner);
     if (isPlatformRequest(callee, bindings)) {
       const options = forwardedOptions(argument, literalInitializer);
       const binding = options && stableBinding(options.receiver);
@@ -1437,7 +1463,6 @@ export function createFetchWrapperContext(
         optionSinks.set(binding, sinks);
       }
     }
-    const evidence = { region: owner, call, argument, callee, name, seed };
     for (const id of carried(argument)) {
       const bucket = parameterCalls.get(id);
       if (bucket) bucket.push(evidence);
@@ -1445,7 +1470,7 @@ export function createFetchWrapperContext(
     }
   };
   for (const owner of regions) {
-    for (const call of owner.calls) indexRegionCall(owner, call);
+    for (const call of owner.calls) indexRegionCall(call);
   }
   // A nested region's seed and outward references are reusable for every
   // enclosing definition. Sibling references escape a helper summary and are
@@ -1571,15 +1596,8 @@ export function createFetchWrapperContext(
     readUrl: ReturnType<typeof wrapperReadUrl>,
   ) => {
     const urlArguments: FetchUrlArgument[] = [];
-    const recordUrl = (
-      call: Node,
-      callee: Node | null,
-      argumentNode: Node | null | undefined,
-      fetch: boolean,
-    ) => {
-      const name = calleeName(callee);
-      if (!name) return;
-      const argument = readUrl(argumentNode);
+    const recordUrl = ({ call, callee, argument: input, name, seed: fetch }: CallEvidence) => {
+      const argument = readUrl(input);
       if (argument !== undefined && dependsOnParameter(argument)) {
         const httpMethod = fetch ? requestMethod?.(call).httpMethod : undefined;
         urlArguments.push({
@@ -1590,17 +1608,8 @@ export function createFetchWrapperContext(
         });
       }
     };
-    for (const call of root.calls) {
-      const callee = unwrap(call.childForFieldName('function'));
-      const name = calleeName(callee);
-      if (!name) continue;
-      const alias = callee?.type === 'identifier' ? stableBinding(callee) : undefined;
-      const fetch = platformFetch(callee) || !!(alias && aliases.has(alias));
-      recordUrl(call, callee, firstNamed(call.childForFieldName('arguments')), fetch);
-    }
-    for (const call of calls)
-      if (call.region !== root && reaches(call.region))
-        recordUrl(call.call, call.callee, call.argument, call.seed);
+    for (const call of root.calls) recordUrl(call);
+    for (const call of calls) if (call.region !== root && reaches(call.region)) recordUrl(call);
     return urlArguments;
   };
   const wrapperReturnNode = (fn: Node, root: Region) => {
@@ -2077,7 +2086,12 @@ export function createFetchWrapperContext(
   const requestArgument = (call: Node) => {
     const first = firstNamed(call.childForFieldName('arguments'));
     const options = first?.type === 'object' ? first : undefined;
-    const argument = options ? requestOption(options, 'url') : first;
+    let argument = options ? requestOption(options, 'url') : first;
+    // Follow only bindings whose initializer is stable at the read. Bound the
+    // walk for cyclic or exceptionally long alias chains.
+    for (let hops = 0; argument?.type === 'identifier' && hops < 32; hops++) {
+      argument = unwrap(literalInitializer(argument) ?? null);
+    }
     if (argument?.type !== 'string' && argument?.type !== 'template_string') return undefined;
     const fetchURL = options ? requestUrl(argument) : argument.text.slice(1, -1);
     if (!fetchURL || !stripLeadingTemplatePrefix(fetchURL)?.startsWith('/')) return undefined;
@@ -2114,7 +2128,11 @@ export function createFetchWrapperContext(
   };
   return {
     bindings,
-    miniProgram: () => miniProgramFacts(allCalls, bindings, literalInitializer, lineOffset),
+    // Both App and getApp contain "App" unless an identifier uses a Unicode escape.
+    miniProgram: () =>
+      /App|\\u/.test(rootNode.text)
+        ? miniProgramFacts(allCalls, bindings, literalInitializer, lineOffset)
+        : undefined,
     requestEvidence,
     facts,
     urlBase,

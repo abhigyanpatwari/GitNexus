@@ -106,11 +106,14 @@ async function fixture(arm, size) {
       result.close();
     }
   };
-  const labels = ['Function', 'Method', 'CodeElement'];
+  const labels = ['Function', 'Method', 'CodeElement', 'Constructor'];
   for (const label of labels) {
     await query(
       `CREATE NODE TABLE ${label}(id STRING, name STRING, filePath STRING, startLine INT64, endLine INT64, PRIMARY KEY(id))`,
     );
+    // The containing query reads all four tables. Keep the historical
+    // six-symbol workload per file, which has no constructors.
+    if (label === 'Constructor') continue;
     // Two symbols per label per unit. Handler is the second Function in its
     // unit, so dense files require progressively later lookups.
     await query(`UNWIND range(0, ${size * 2 - 1}) AS n

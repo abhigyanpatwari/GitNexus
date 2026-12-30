@@ -1,8 +1,7 @@
-import { readFileSync } from 'node:fs';
 import path from 'node:path';
+import { manifestProjects } from '../fixture-projects.mjs';
 
-function registeredProjects() {
-  const manifest = JSON.parse(readFileSync(new URL('./fixtures.json', import.meta.url), 'utf8'));
+function registeredProjects(manifest) {
   const names = new Set();
   const inlineNames = new Set();
   for (const id of Object.keys(manifest)) {
@@ -14,27 +13,21 @@ function registeredProjects() {
       names.add(name);
     }
   }
-  return { names, inlineNames };
-}
-
-let projects;
-function ownsProject(candidate) {
-  const normalized = path.posix.normalize(candidate.replaceAll('\\', '/'));
-  if (/(?:^|\/)(?:lang-resolution|compiler-conformance)\/python-[^/]+/.test(normalized))
-    return true;
-  projects ??= registeredProjects();
-  const parts = normalized.split('/');
-  return parts.some(
-    (name, index) =>
-      projects.names.has(name) || (parts[index - 1] === 'inline' && projects.inlineNames.has(name)),
-  );
+  return (parts) =>
+    parts.some(
+      (name, index) => names.has(name) || (parts[index - 1] === 'inline' && inlineNames.has(name)),
+    );
 }
 
 export const pythonFixtureRule = {
   label: 'Python',
   extension: '.py',
-  mentionsFixture: /python|py-cross-file|inline\/|FIXTURES|\.py\b/i,
-  ownsProject,
+  mentionsFixture: /python|py-cross-file|inline\/|FIXTURES|\bpy\b/i,
+  ownsProject: manifestProjects(
+    import.meta.url,
+    /(?:^|\/)(?:lang-resolution|compiler-conformance)\/python-[^/]+/,
+    registeredProjects,
+  ),
   source: /\b(?:def|class|from|import)\s+[\p{XID_Start}_]/u,
   inlineSuites: /(?:^|\/)(?:integration\/(?:resolvers\/|python[-.])|conformance\/python\/)/,
   // These shared suites own independent inputs. Registered projects remain reserved everywhere.

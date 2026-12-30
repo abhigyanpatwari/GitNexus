@@ -41,7 +41,6 @@ vi.mock('fs/promises', () => ({
 
 vi.mock('../../src/storage/repo-manager.js', () => ({
   getStoragePaths: mockGetStoragePaths,
-  INDEX_METADATA_FILE: 'gitnexus.json',
   loadMeta: mockLoadMeta,
   saveMeta: mockSaveMeta,
   registerRepo: mockRegisterRepo,

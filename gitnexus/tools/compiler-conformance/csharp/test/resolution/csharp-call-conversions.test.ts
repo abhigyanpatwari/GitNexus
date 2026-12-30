@@ -128,6 +128,52 @@ describeCsharp('compiler-rejected calls', () => {
   });
 });
 
+// #4465: an out-of-range int literal must not keep an instance Foo(byte) /
+// Foo(sbyte) applicable when an extension Foo(int) is the only runtime target.
+// Positive out-of-range already worked; unary minus must capture the value too.
+const instanceVsExtension = `public class Order {
+    public string Foo(byte b) => "instance Foo(byte)";
+    public string Bar(sbyte b) => "instance Bar(sbyte)";
+    public string Q(short s) => "instance Q(short)";
+}
+public static class Ext {
+    public static string Foo(this Order o, int i) => "extension Foo(int)";
+    public static string Bar(this Order o, int i) => "extension Bar(int)";
+    public static string Q(this Order o, int i) => "extension Q(int)";
+}
+public class Calls {
+    public static string OutOfRange() => new Order().Foo(1000);
+    public static string InRange() => new Order().Foo(5);
+    public static string PlusInRange() => new Order().Foo(+5);
+    public static string NegOutOfRange() => new Order().Bar(-200);
+    public static string ParenNegOutOfRange() => new Order().Bar((-200));
+    public static string MinusParenOutOfRange() => new Order().Bar(-(200));
+    public static string HexNegOutOfRange() => new Order().Bar(-0xC8);
+    public static string NegInRange() => new Order().Bar(-1);
+    public static string NegByte() => new Order().Foo(-1);
+    public static string ShortOutOfRange() => new Order().Q(40000);
+}
+`;
+describeCsharp('instance vs extension with integer-literal range (#4465)', () => {
+  const result = useFixture('csharp-instance-extension-literal-range', {
+    'Case.cs': instanceVsExtension,
+  });
+  it.each([
+    ['OutOfRange', 'Foo', 'Method:Case.cs:Ext.Foo#2'],
+    ['InRange', 'Foo', 'Method:Case.cs:Order.Foo#1'],
+    ['PlusInRange', 'Foo', 'Method:Case.cs:Order.Foo#1'],
+    ['NegOutOfRange', 'Bar', 'Method:Case.cs:Ext.Bar#2'],
+    ['ParenNegOutOfRange', 'Bar', 'Method:Case.cs:Ext.Bar#2'],
+    ['MinusParenOutOfRange', 'Bar', 'Method:Case.cs:Ext.Bar#2'],
+    ['HexNegOutOfRange', 'Bar', 'Method:Case.cs:Ext.Bar#2'],
+    ['NegInRange', 'Bar', 'Method:Case.cs:Order.Bar#1'],
+    ['NegByte', 'Foo', 'Method:Case.cs:Ext.Foo#2'],
+    ['ShortOutOfRange', 'Q', 'Method:Case.cs:Ext.Q#2'],
+  ])('%s links to %s', (caller, method, expected) => {
+    expect(callTargets(result(), caller, method)).toEqual([expected]);
+  });
+});
+
 const lookalike = `namespace Custom;
 public class A {}
 public class B {}

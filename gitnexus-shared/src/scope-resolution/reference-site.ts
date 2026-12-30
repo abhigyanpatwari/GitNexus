@@ -22,7 +22,7 @@
  */
 
 import type { ParameterTypeClass } from './symbol-definition.js';
-import type { DefId, Range, ScopeId, SourcePosition } from './types.js';
+import type { Callsite, DefId, Range, ScopeId, SourcePosition } from './types.js';
 
 /**
  * What kind of usage this reference represents — the graph-edge kind
@@ -146,6 +146,16 @@ export interface ReferenceSite {
   };
   /** Argument count at the call site; used by `provider.arityCompatibility`. */
   readonly arity?: number;
+  /** Explicit argument labels in source order. */
+  readonly namedArguments?: readonly string[];
+  /** Zero-based source positions of the labels in a mixed positional/named argument list. */
+  readonly namedArgumentPositions?: readonly number[];
+  /** A lambda outside the parentheses binds the final parameter. */
+  readonly hasTrailingLambda?: true;
+  /** The sole argument is a scalar literal, proving it cannot be a function value. */
+  readonly singleScalarLiteral?: true;
+  /** Placement of array spreads in the call's direct argument list. */
+  readonly spreadArguments?: NonNullable<Callsite['spreadArguments']>;
   /**
    * Object-literal key under which a `value-ref` site registers its value
    * (`{ emitScopeCaptures: emitHook }` → `'emitScopeCaptures'`; shorthand

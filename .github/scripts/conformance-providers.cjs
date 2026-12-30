@@ -23,4 +23,11 @@ module.exports = [
   { id: 'csharp', label: 'C#' },
   { id: 'swift', label: 'Swift' },
   { id: 'rust', label: 'Rust' },
+  { id: 'kotlin', label: 'Kotlin' },
+  { id: 'dart', label: 'Dart' },
+  { id: 'objective-c', label: 'Objective-C' },
+  { id: 'javascript', label: 'JavaScript' },
+  { id: 'php', label: 'PHP' },
+  { id: 'ruby', label: 'Ruby' },
+  { id: 'r', label: 'R' },
 ];

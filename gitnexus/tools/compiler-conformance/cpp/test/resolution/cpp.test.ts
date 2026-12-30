@@ -2746,7 +2746,7 @@ describe('C++ two-phase template lookup — dependent-base inline-namespace vari
   });
 });
 
-describe('C++ two-phase template lookup — dependent-base deep nesting suppression', () => {
+describe('C++ two-phase template lookup — deeply qualified dependent base', () => {
   let result: PipelineResult;
 
   beforeAll(async () => {
@@ -2756,10 +2756,10 @@ describe('C++ two-phase template lookup — dependent-base deep nesting suppress
     );
   }, 60000);
 
-  it('Derived<T>::g() -> this->f() emits zero CALLS when Inner is two levels deep (ns.a.b) — one-level cap enforced', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const leaks = calls.filter((c) => c.source === 'g' && c.target === 'f');
-    expect(leaks.length).toBe(0);
+  it('selects ns::a::b::Inner for this->f() through the relative a::b qualifier', () => {
+    const calls = getRelationships(result, 'CALLS').filter((c) => c.source === 'g');
+    expect(calls).toHaveLength(1);
+    expect(calls[0].rel.targetId).toMatch(/^Method:lib\.h:ns\.a\.b\.Inner\.f#0/);
   });
 
   // The base is `ns::a::b::Inner`, and this fixture deliberately also declares a
@@ -2775,7 +2775,7 @@ describe('C++ two-phase template lookup — dependent-base deep nesting suppress
   });
 });
 
-describe('C++ two-phase template lookup — dependent-base sibling-namespace suppression', () => {
+describe('C++ two-phase template lookup — qualified dependent base in sibling namespaces', () => {
   let result: PipelineResult;
 
   beforeAll(async () => {
@@ -2785,19 +2785,16 @@ describe('C++ two-phase template lookup — dependent-base sibling-namespace sup
     );
   }, 60000);
 
-  it('Derived<T>::g() -> this->f_a() emits zero CALLS when detail::Inner and public_api::Inner are sibling namespaces (ambiguity suppressed)', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const suppressed = calls.filter((c) => c.source === 'g' && c.target === 'f_a');
-    expect(suppressed.length).toBe(0);
+  it('selects mylib::detail::Inner over mylib::public_api::Inner for this->f_a()', () => {
+    const calls = getRelationships(result, 'CALLS').filter((c) => c.source === 'g');
+    expect(calls).toHaveLength(1);
+    expect(calls[0].rel.targetId).toMatch(/^Method:lib\.h:mylib\.detail\.Inner\.f_a#0/);
   });
 });
 
 // ---------------------------------------------------------------------------
-// U3 cross-file namespace variant: Base lives in a different file AND
-// inside a namespace. The fixture also contains a free function with the
-// same name inside the namespace — that candidate has no ownerId, so the
-// class-owned filter does NOT apply to it; it is instead suppressed by the
-// namespace-nesting filter. Both candidates must still yield zero edges.
+// A dependent base and a free function share a name in an included
+// namespace. Clang and GCC bind the bare call at template definition time.
 // ---------------------------------------------------------------------------
 
 describe('C++ two-phase template lookup — cross-file namespace variant', () => {
@@ -2810,10 +2807,15 @@ describe('C++ two-phase template lookup — cross-file namespace variant', () =>
     );
   }, 60000);
 
-  it('geom::Derived<T>::g() -> compute() does NOT bind to geom::Base<T>::compute (cross-file dependent base, class-owned)', () => {
+  it('binds compute() to the free declaration and this->compute() to the base method', () => {
     const calls = getRelationships(result, 'CALLS');
-    const leaks = calls.filter((c) => c.source === 'g' && c.target === 'compute');
-    expect(leaks.length).toBe(0);
+    const targets = (source: string) =>
+      calls.filter((edge) => edge.source === source).map((edge) => edge.rel.targetId);
+    expect(targets('g')).toEqual(['Function:base.h:compute#0']);
+    expect(targets('qualified')).toEqual([
+      expect.stringMatching(/^Method:base\.h:geom\.Base\.compute#0/),
+    ]);
+    expect(targets('missing')).toEqual([]);
   });
 
   it('geom::Derived<T>::h() -> area does NOT bind to geom::Base<T>::area (cross-file dependent base, class-owned)', () => {

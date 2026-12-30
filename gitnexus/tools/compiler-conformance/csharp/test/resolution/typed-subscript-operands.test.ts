@@ -36,6 +36,29 @@ namespace Other {
 namespace Shadow.System.Collections.Generic { class Dictionary<K, V> { public V this[bool k] => default; } }
 namespace Shadow { class Consumer { internal void RelativeCustom(System.Collections.Generic.Dictionary<string, User> d) { d[true].Save(); } } }`;
 
+describe('List shadowed by a local type (#4461)', () => {
+  const result = useFixture('cs-shadow-list', {
+    'Sample.cs': `public class User { public int save() => 1; }
+public class Address { public int save() => 2; }
+public class List<T> { public Address this[int key] => new Address(); }
+public class Test {
+    public static int shadow(List<User> xs) => xs[0].save();
+    public static int standard(System.Collections.Generic.List<User> xs) => xs[0].save();
+}`,
+  });
+
+  it('uses the declared index result and keeps the standard element type', () => {
+    const calls = getRelationships(result(), 'CALLS')
+      .filter((edge) => edge.target === 'save')
+      .map((edge) => [edge.source, edge.rel.targetId])
+      .sort(([a], [b]) => compareCodeUnits(a, b));
+    expect(calls).toEqual([
+      ['shadow', 'Method:Sample.cs:Address.save#0'],
+      ['standard', 'Method:Sample.cs:User.save#0'],
+    ]);
+  });
+});
+
 describe('C# index operands', () => {
   const result = useFixture('csharp-index-operands', { 'App.cs': cs });
   it('resolves integral, dictionary and overloaded indexers', () => {

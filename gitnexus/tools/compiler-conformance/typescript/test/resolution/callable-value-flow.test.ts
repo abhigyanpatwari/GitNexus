@@ -56,6 +56,27 @@ outer(second);
     });
   }, 60_000);
 
+  it('propagates an argument when its indirect callee resolves later', async () => {
+    const result = await runSource(
+      'ts',
+      `
+function action(): void {}
+function invoke(fn: () => void): void { fn(); }
+function forward(run: (fn: () => void) => void, effect: () => void): void {
+  run(effect);
+}
+function entry(): void { forward(invoke, action); }
+`,
+    );
+
+    expect(callsFrom(result, 'forward')).toEqual([
+      { target: 'invoke', reason: 'callable-value-flow' },
+    ]);
+    expect(callsFrom(result, 'invoke')).toEqual([
+      { target: 'action', reason: 'callable-value-flow' },
+    ]);
+  }, 30_000);
+
   it('propagates an imported callable through a cross-file wrapper without selecting a decoy', async () => {
     const result = await runSources({
       'target.ts': `export function target(): void {}`,

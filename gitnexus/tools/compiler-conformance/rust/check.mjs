@@ -1,17 +1,16 @@
 import { runResolutionChecks } from '../check-resolution.mjs';
-import { compilerPath } from '../toolchain.mjs';
+import { compilerPath, compilerVersion } from '../toolchain.mjs';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { compareCodeUnits, compareReports } from '../compare.mjs';
+import { fixturesRoot } from '../fixture-projects.mjs';
+import { runFixtureOwnership, runNode } from '../test-runner.mjs';
 import { runPipelineFromRepo } from '../../../dist/core/ingestion/pipeline.js';
 import { compareRustReports } from './rust-comparison.mjs';
 import { runRustcReport } from './rustc-report.mjs';
 
-const packageRoot = fileURLToPath(new URL('../../../', import.meta.url));
-const fixturesRoot = path.join(packageRoot, 'test', 'fixtures');
 const script = (name) => fileURLToPath(new URL(name, import.meta.url));
 
 function loadManifest(file = script('./fixtures.json')) {
@@ -67,19 +66,13 @@ async function* checkFixtures(entries) {
 }
 
 async function main() {
-  const version = execFileSync(compilerPath('rustc'), ['--version'], { encoding: 'utf8' }).trim();
-  execFileSync(process.execPath, ['--test', script('./rustc-report.test.mjs')], {
-    cwd: packageRoot,
-    stdio: 'inherit',
-  });
+  const version = compilerVersion(compilerPath('rustc')).trim();
+  runNode(['--test', script('./rustc-report.test.mjs')]);
   verifyNegativeControls();
 
   const targetArg = process.argv[2];
   if (targetArg) {
-    execFileSync(process.execPath, [script('../check-fixture-ownership.mjs'), 'rust'], {
-      cwd: packageRoot,
-      stdio: 'inherit',
-    });
+    runFixtureOwnership(import.meta.url);
     const dir = path.resolve(targetArg);
     const edgeCount = await checkRustProject(dir);
     console.log(`Rust conformance (${version}): ${dir} matched (${edgeCount} edges).`);
@@ -95,10 +88,7 @@ async function main() {
   console.log(
     `Rust conformance (${version}): ${entries.length} fixtures, ${totalEdges} edges matched.`,
   );
-  execFileSync(process.execPath, [script('./check-products.mjs')], {
-    cwd: packageRoot,
-    stdio: 'inherit',
-  });
+  runNode([script('./check-products.mjs')]);
   runResolutionChecks(import.meta.url);
 }
 

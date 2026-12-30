@@ -68,6 +68,24 @@ describe('JavaScript subscript receiver chains', () => {
 });
 
 describe('JSDoc array binding scope', () => {
+  it.each(['Array', 'ReadonlyArray'])(
+    'does not treat a shadowed %s as its union of elements',
+    (name) => {
+      const source = `class ${name} {}
+      /** @param {${name}<User | Admin>} xs */
+      function call(xs) { xs.save(); xs[0].save(); }`;
+      const match = emitJsScopeCaptures(source, 'shadow.js').find(
+        (entry) => entry['@type-binding.name']?.text === 'xs',
+      );
+      if (!match?.['@jsdoc.shadowed-array']) throw new Error('Expected a shadowed array binding');
+      const binding = interpretJsTypeBinding(match);
+      if (!binding) throw new Error('Missing binding for the shadowed type');
+      const spelling = binding.declaredSpelling ?? binding.rawTypeName;
+      expect(spelling).toBe(name);
+      expect(elementTypeOf?.(spelling, { kind: 'index' })).toBeUndefined();
+    },
+  );
+
   it('keeps the built-in array type beside a value parameter', () => {
     const captures = emitJsScopeCaptures(
       'function wrap(Array) { /** @param {Array<Item>} xs */ function call(xs) {} }',
