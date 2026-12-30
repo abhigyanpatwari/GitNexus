@@ -178,7 +178,7 @@ describe.skipIf(!dartAvailable)('Dart lexical names (DART-11)', () => {
     expect(parameterBindings(matches)).toEqual([
       'a:int@13:16-15:3',
       'cs:Address@1:41-10:1',
-      'items:List@1:41-10:1',
+      'items:List<dynamic>@1:41-10:1',
       'o:Other@5:22-7:3',
       'x:Other@9:20-9:24',
     ]);

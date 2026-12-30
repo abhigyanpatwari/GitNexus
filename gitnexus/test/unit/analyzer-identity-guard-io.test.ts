@@ -34,17 +34,14 @@ type Result = {
   symlinkTarget?: string;
 } | null;
 
-// Exercise the actual subprocess script captured through the public resolver.
-// A deterministic clock chooses the I/O route without timing-sensitive tests.
-async function runProbe(requests: Request[], slow: boolean, mutateDirectory?: string) {
+// Exercise the actual subprocess script captured through the public resolver. Its clock stands
+// still, as if every read were fast: the reads of the parent can have warmed the same paths.
+async function runProbe(requests: Request[], mutateDirectory?: string) {
   const { spawnSync } =
     await vi.importActual<typeof import('node:child_process')>('node:child_process');
   const instrumentation = `
     const probeFs = require('node:fs');
-    let ticks = 0;
-    Object.defineProperty(require('node:perf_hooks').performance, 'now', {
-      value: () => ticks++ * ${slow ? 100 : 0},
-    });
+    Object.defineProperty(require('node:perf_hooks').performance, 'now', { value: () => 0 });
     const counts = { sync: 0, async: 0 };
     const mutationDirectory = ${JSON.stringify(mutateDirectory ?? null)};
     let mutated = false;
@@ -58,9 +55,7 @@ async function runProbe(requests: Request[], slow: boolean, mutateDirectory?: st
       const originalSync = probeFs[name + 'Sync'];
       probeFs[name + 'Sync'] = (...args) => {
         counts.sync++;
-        const result = originalSync(...args);
-        if (name === 'readdir') afterRead(args[0]);
-        return result;
+        return originalSync(...args);
       };
       const originalAsync = probeFs.promises[name];
       probeFs.promises[name] = async (...args) => {
@@ -107,10 +102,14 @@ describe('identity guard subprocess I/O', () => {
     }
     file = path.join(directory, 'file-0.ts');
     vi.stubEnv('GITNEXUS_ANALYZER_IDENTITY_IN_PROCESS_GUARDS', '0');
+    // Only slow sampled reads start the subprocess whose script these tests run.
+    let now = 0;
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => (now += 100));
     _clearAnalyzerIdentityProcessCacheForTests();
     resolveAnalyzerRunnerIdentity(pathToFileURL(file).href, {
       cacheDirectory: path.join(fixture.dbPath, 'cache'),
     });
+    clock.mockRestore();
     expect(captured.script).not.toBe('');
   });
 
@@ -120,7 +119,7 @@ describe('identity guard subprocess I/O', () => {
     await fixture?.cleanup();
   });
 
-  it('returns identical ordered snapshots and failures across batch boundaries on both routes', async () => {
+  it('reads concurrently and returns ordered snapshots and failures across batch boundaries', async () => {
     const cases: Request[] = [
       { absolutePath: file, mode: 'link' },
       { absolutePath: directory, mode: 'directory-inventory' },
@@ -130,43 +129,32 @@ describe('identity guard subprocess I/O', () => {
       { absolutePath: file, mode: 'directory-inventory' },
     ];
     const requests = Array.from({ length: 529 }, (_, index) => cases[index % cases.length]);
-    const fast = await runProbe(requests, false);
-    const slow = await runProbe(requests, true);
-    expect(fast.counts.async).toBe(0);
-    expect(fast.counts.sync).toBeGreaterThan(requests.length);
-    // A slow first probe exhausts the sample budget; the rest stay concurrent.
-    expect(slow.counts.sync).toBe(1);
-    expect(slow.counts.async).toBeGreaterThan(512);
-    expect(slow.results).toEqual(fast.results);
-    expect(fast.results).toHaveLength(requests.length);
-    for (let index = 0; index < requests.length; index++) {
-      const result = fast.results[index];
-      if (index % cases.length >= 3) expect(result).toBeNull();
-      else
-        expect(result?.type).toBe(
-          ['file', 'directory-inventory', 'readable-file'][index % cases.length],
-        );
-    }
-    expect(fast.results[1]?.entriesDigest).toMatch(/^sha256:[a-f0-9]{64}$/);
+    const { results, counts } = await runProbe(requests);
+    expect(counts.sync).toBe(0);
+    expect(counts.async).toBeGreaterThan(requests.length);
+    const types = ['file', 'directory-inventory', 'readable-file', undefined, undefined, undefined];
+    expect(results.map((result) => result?.type)).toEqual(
+      requests.map((_, index) => types[index % cases.length]),
+    );
+    expect(results[1]?.entriesDigest).toMatch(/^sha256:[a-f0-9]{64}$/);
   });
 
-  it.each([false, true])('rejects an inventory changed during a probe (slow=%s)', async (slow) => {
-    const changing = path.join(fixture.dbPath, `changing-${slow}`);
+  it('rejects an inventory changed during a probe', async () => {
+    const changing = path.join(fixture.dbPath, 'changing');
     await mkdir(changing);
     const requests: Request[] = Array.from({ length: 529 }, () => ({
       absolutePath: file,
       mode: 'link',
     }));
-    // Index 1 is outside the distributed sample, exercising the selected route.
     requests[1] = { absolutePath: changing, mode: 'directory-inventory' };
-    const result = await runProbe(requests, slow, changing);
+    const result = await runProbe(requests, changing);
     expect(result.results[1]).toBeNull();
     expect(result.results[0]?.type).toBe('file');
     expect(result.results[528]?.type).toBe('file');
   });
 
   it.skipIf(process.platform === 'win32')(
-    'preserves symlink targets and dangling-link failures on both routes',
+    'preserves symlink targets and dangling-link failures',
     async () => {
       const link = path.join(fixture.dbPath, 'linked.ts');
       const dangling = path.join(fixture.dbPath, 'dangling.ts');
@@ -178,12 +166,10 @@ describe('identity guard subprocess I/O', () => {
         { absolutePath: dangling, mode: 'readable-file' },
       ];
       const requests = Array.from({ length: 140 }, (_, index) => cases[index % cases.length]);
-      const fast = await runProbe(requests, false);
-      const slow = await runProbe(requests, true);
-      expect(slow.results).toEqual(fast.results);
-      expect(fast.results[0]?.symlinkTarget).toBe(file);
-      expect(fast.results[1]?.state).toMatchObject({ symlinkTarget: file });
-      expect(fast.results[2]).toBeNull();
+      const { results } = await runProbe(requests);
+      expect(results[0]?.symlinkTarget).toBe(file);
+      expect(results[1]?.state).toMatchObject({ symlinkTarget: file });
+      expect(results[2]).toBeNull();
     },
   );
 });

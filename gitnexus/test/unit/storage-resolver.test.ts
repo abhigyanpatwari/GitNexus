@@ -269,6 +269,7 @@ describe('storage resolver', () => {
     await fs.mkdir(storagePath, { recursive: true });
     await fs.writeFile(path.join(storagePath, 'analyze.lock'), 'pid');
     await fs.writeFile(path.join(storagePath, 'analyze.lock.guard'), 'guard');
+    await fs.mkdir(path.join(storagePath, '.branch-admission', 'feature'), { recursive: true });
     delete process.env[STORAGE_PATH_ENV];
     delete process.env[STORAGE_ROOT_ENV];
 

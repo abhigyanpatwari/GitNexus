@@ -7,6 +7,7 @@
 import type { ParsedFile, ParsedImport, WorkspaceIndex } from 'gitnexus-shared';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { perFileSet } from '../../utils/per-file-set.js';
+import { isClassLike } from '../../scope-resolution/scope/walkers.js';
 import { getKotlinPackageFact } from './package-facts.js';
 import {
   buildKotlinPackageIndex,
@@ -51,12 +52,13 @@ export const kotlinImportedOverloads: NonNullable<ScopeResolver['namedItems']> =
   const refs = kotlinModuleBindings(workspace.parsedFiles)
     .get(targetFile)
     ?.get(source.importedName);
-  if (!refs || refs.length < 2) return undefined;
-  const functions = refs.filter(
-    ({ origin, def }) =>
-      origin === 'local' && def.filePath === targetFile && def.type === 'Function',
-  );
-  return functions.length > 1 ? functions.map(({ def }) => def) : undefined;
+  if (!refs) return undefined;
+  // Import the classifier alongside every factory. Selecting only the
+  // functions loses construction and the type of an aliased receiver.
+  const local = refs.filter(({ origin, def }) => origin === 'local' && def.filePath === targetFile);
+  if (!local.some(({ def }) => def.type === 'Function')) return;
+  if (local.some(({ def }) => def.type !== 'Function' && !isClassLike(def.type))) return;
+  return local.map(({ def }) => def);
 };
 
 export function resolveKotlinImportTarget(

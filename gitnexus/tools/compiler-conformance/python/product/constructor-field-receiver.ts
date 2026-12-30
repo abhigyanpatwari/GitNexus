@@ -321,3 +321,77 @@ describe('Python constructor-field receiver typing refuses a dotted callee (#280
     assert.ok(!targets.includes('Method:src/app.py:Outer.inner#0'));
   });
 });
+
+// `__init__` runs after the module body, so the class a field holds can be
+// defined further down the file. The field's type is read at module end, as a
+// deferred parameter annotation is.
+describe('Python instance fields typed by a class defined later in the file', () => {
+  const result = useDirectoryFixture('lang-resolution/python-forward-field-type');
+  const targetsOf = (method: string) =>
+    ordered(
+      getRelationships(result(), 'CALLS')
+        .filter((edge) => edge.rel.sourceId === `Method:holder.py:Holder.${method}#0`)
+        .map((edge) => edge.rel.targetId),
+    );
+
+  for (const method of ['use_built', 'use_annotated', 'use_param']) {
+    it(`${method} reaches Later.ping`, () => {
+      assert.deepEqual(targetsOf(method), ['Method:holder.py:Later.ping#0']);
+    });
+  }
+
+  it('a nested class of the same name does not capture the field', () => {
+    const targets = ordered(
+      getRelationships(result(), 'CALLS')
+        .filter((edge) => edge.rel.sourceId === 'Method:holder.py:Shadowed.use_shadowed#0')
+        .map((edge) => edge.rel.targetId),
+    );
+    assert.deepEqual(targets, ['Method:holder.py:Later.ping#0']);
+  });
+
+  it('a field whose class is imported above still resolves', () => {
+    assert.deepEqual(targetsOf('use_earlier'), ['Method:earlier.py:Earlier.pong#0']);
+  });
+});
+
+describe('Python constructor-field receiver declines a field rebound elsewhere', () => {
+  const result = useDirectoryFixture('lang-resolution/python-field-rebound');
+  const A_GO = 'Method:app.py:A.go#0';
+  const B_GO = 'Method:app.py:B.go#0';
+
+  function useTargets(owner: string): string[] {
+    return ordered([
+      ...new Set(
+        getRelationships(result(), 'CALLS')
+          .filter((edge) => edge.rel.sourceId === `Method:app.py:${owner}.use#0`)
+          .map((edge) => edge.rel.targetId),
+      ),
+    ]);
+  }
+
+  it('every use() caller exists', () => {
+    for (const owner of [
+      'RebuiltInMethod',
+      'RebuiltInBranch',
+      'RebuiltFromParameter',
+      'ClearedToNone',
+      'RebuiltSameClass',
+      'Annotated',
+    ]) {
+      assert.ok(result().graph.getNode(`Method:app.py:${owner}.use#0`), owner);
+    }
+  });
+
+  it('declines when another method, a branch or a parameter rebinds the field', () => {
+    assert.deepEqual(useTargets('RebuiltInMethod'), []);
+    assert.deepEqual(useTargets('RebuiltInBranch'), []);
+    assert.deepEqual(useTargets('RebuiltFromParameter'), []);
+  });
+
+  it('keeps the class when the other writes are None, the same class or annotated', () => {
+    assert.deepEqual(useTargets('ClearedToNone'), [A_GO]);
+    assert.deepEqual(useTargets('RebuiltSameClass'), [A_GO]);
+    assert.deepEqual(useTargets('Annotated'), [A_GO]);
+    assert.ok(!useTargets('Annotated').includes(B_GO));
+  });
+});

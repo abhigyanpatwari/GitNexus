@@ -22,6 +22,7 @@
     "go-field-types": 1,
     "go-for-call-expr": 4,
     "go-grouped-type-decl": 3,
+    "go-import-assumed-package-names": 2,
     "go-inc-dec-write-access": 0,
     "go-index-container-types": 20,
     "go-index-expression-evidence": 19,

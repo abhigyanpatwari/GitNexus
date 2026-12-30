@@ -168,6 +168,8 @@ export interface HttpLanguagePlugin {
     parser: Parser;
     readFile: (rel: string) => string | null;
     parseSource: (parser: Parser, src: string) => Parser.Tree | null;
+    /** Extra client identifiers configured for this group's HTTP consumers. */
+    httpClientAliases?: ReadonlySet<string>;
     /**
      * The extraction's tree releaser (see `createTreeReleaser`), so that the
      * pre-pass and the scans count their parses together. A caller without

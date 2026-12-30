@@ -1,6 +1,7 @@
 import { t } from './i18n/index.js';
 import { formatSymbolLine } from './format-symbol.js';
 import { formatPathForTerminal } from './format-path.js';
+import type { ProcessDetectionCoverage } from '../core/ingestion/process-detection-budget.js';
 
 type DetectChangesSummary = {
   changed_files?: number;
@@ -33,6 +34,11 @@ type DetectChangesResult = {
   error?: unknown;
   partial?: boolean;
   truncated?: boolean;
+  process_coverage?: {
+    status?: 'complete' | 'incomplete' | 'unknown';
+    truncation?: ProcessDetectionCoverage['truncation'];
+    effective_limits?: ProcessDetectionCoverage['effectiveLimits'];
+  };
   summary?: DetectChangesSummary;
   changed_symbols?: ChangedSymbol[];
   affected_processes?: AffectedProcess[];
@@ -50,6 +56,34 @@ function routeConsumerSymbols(changed: string, handler: string) {
   return symbols.map(formatPathForTerminal).join(' → ');
 }
 
+function processLimitDetails(
+  coverage: NonNullable<DetectChangesResult['process_coverage']>,
+): string[] {
+  const { truncation, effective_limits: limits } = coverage;
+  if (!truncation || !limits) return [];
+  const details: string[] = [];
+  // The entry gate limits collected traces, while each walk gets a budget
+  // derived from the branching limit. Show the setting that controls each.
+  for (const [counter, limit] of [
+    ['entryPointCandidatesDropped', 'maxEntryPointCandidates'],
+    ['entryPointsUnexplored', 'maxProcessTraces'],
+    ['walksCutByBudget', 'maxProcessBranching'],
+    ['tracesDepthCapped', 'maxProcessTraceDepth'],
+    ['calleesDropped', 'maxProcessBranching'],
+    ['processesDropped', 'maxProcesses'],
+  ] as const) {
+    const count = truncation[counter];
+    if (!Number.isSafeInteger(count) || count <= 0 || !Number.isSafeInteger(limits[limit]))
+      continue;
+    const setting =
+      limit === 'maxProcessTraces' && Number.isSafeInteger(limits.maxProcesses)
+        ? `, maxProcesses=${limits.maxProcesses}`
+        : '';
+    details.push(`  ${counter}=${count} (${limit}=${limits[limit]}${setting})`);
+  }
+  return details;
+}
+
 export function formatDetectChangesResult(result: unknown): string {
   const payload = (result ?? {}) as DetectChangesResult;
   if (payload.error) return t('common.error', { message: String(payload.error) });
@@ -62,6 +96,15 @@ export function formatDetectChangesResult(result: unknown): string {
   // LISTING (never the counts), so a short list is not proof of a short diff.
   // Both lead the output — a caveat printed after the summary is read too late.
   const notes: string[] = [];
+  if (payload.process_coverage?.status === 'complete')
+    notes.push(t('tool.detectChanges.processCoverageComplete'));
+  else if (payload.process_coverage?.status === 'incomplete')
+    notes.push(
+      t('tool.detectChanges.processCoverageIncomplete'),
+      ...processLimitDetails(payload.process_coverage),
+    );
+  else if (payload.process_coverage?.status === 'unknown')
+    notes.push(t('tool.detectChanges.processCoverageUnknown'));
   if (payload.partial)
     notes.push(
       t(

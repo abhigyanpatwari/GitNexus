@@ -114,6 +114,11 @@ describe('literal-collectors', () => {
       expect(hasNodeType(nodeTypes, 'parameter_declaration', SupportedLanguages.CPlusPlus)).toBe(
         true,
       );
+      const fields = nodeTypes.filter((n) => n.file.endsWith('callable-fields.ts'));
+      expect(fields.find((n) => n.literal === 'field_definition')?.languages).toEqual([
+        SupportedLanguages.TypeScript,
+        SupportedLanguages.JavaScript,
+      ]);
       // Tree-sitter's recovery node is uppercase. Keep collecting it and
       // continue rejecting semantic kinds such as Class and Struct.
       expect(hasNodeType(nodeTypes, 'ERROR', SupportedLanguages.TypeScript)).toBe(true);

@@ -1661,6 +1661,15 @@ function buildReexportClosures(
 ): ReadonlyMap<string, FileReexportClosure> {
   const closures = new Map<string, Map<string, ReexportClosureEntry>>();
   for (const file of files) closures.set(file.filePath, new Map());
+  const sources: PublicationSources = {
+    closures,
+    topLevelOnly,
+    itemsNamed,
+    excludedNames,
+    filterWildcardNames,
+    workspace,
+    directHops: new WeakMap(),
+  };
 
   // ── Step 1: build the re-export sub-graph (only resolvable wildcard /
   // reexport / flagged-named targets contribute edges). The per-file
@@ -1697,14 +1706,10 @@ function buildReexportClosures(
           filePath,
           byFilePath,
           edgeIndex,
-          closures,
+          closures.get(filePath),
           ambiguous,
-          topLevelOnly,
-          filterWildcardNames,
-          excludedNames,
-          workspace,
           namespacesOf,
-          itemsNamed,
+          sources,
         );
       }
       continue;
@@ -1724,14 +1729,10 @@ function buildReexportClosures(
             filePath,
             byFilePath,
             edgeIndex,
-            closures,
+            closures.get(filePath),
             ambiguous,
-            topLevelOnly,
-            filterWildcardNames,
-            excludedNames,
-            workspace,
             namespacesOf,
-            itemsNamed,
+            sources,
           )
         ) {
           progressed = true;
@@ -2185,6 +2186,7 @@ function collectAmbiguousReexports(
 
 interface PublicationSources {
   readonly closures: ReadonlyMap<string, FileReexportClosure>;
+  readonly directHops: WeakMap<SymbolDefinition, ClosureDef>;
   readonly topLevelOnly: boolean;
   readonly itemsNamed: ItemsNamed | undefined;
   readonly filterWildcardNames: FinalizeHooks['filterWildcardNames'];
@@ -2216,6 +2218,22 @@ function namedPublicationDefs(
 
 type PlaceClosureDefs = (name: string, defs: readonly ClosureDef[], draft: ImportEdgeDraft) => void;
 
+// Importers of the same wildcard can share the immutable first hop. Provider
+// metadata and visibility restrictions belong to a particular path.
+function wildcardHop(
+  file: string,
+  item: PublishedItem,
+  restriction: ClosureRestriction | undefined,
+  directHops: WeakMap<SymbolDefinition, ClosureDef>,
+): ClosureDef {
+  if (restriction || 'def' in item) return hopFrom(file, asClosureDef(item), restriction);
+  const cached = directHops.get(item);
+  if (cached?.via[0] === file) return cached;
+  const hop = hopFrom(file, asClosureDef(item));
+  directHops.set(item, hop);
+  return hop;
+}
+
 /** Publish the target's own module declarations before its inherited names. */
 function publishWildcardSurface(
   draft: ImportEdgeDraft,
@@ -2228,7 +2246,7 @@ function publishWildcardSurface(
   const publishOwn = (name: string, items: readonly PublishedItem[]) => {
     place(
       name,
-      items.map((item) => hopFrom(file, asClosureDef(item), draft.restriction)),
+      items.map((item) => wildcardHop(file, item, draft.restriction, sources.directHops)),
       draft,
     );
   };
@@ -2279,16 +2297,11 @@ function populateFileClosure(
   filePath: string,
   byFilePath: ReadonlyMap<string, FinalizeFile>,
   edgeIndex: DraftsByFile,
-  closures: Map<string, Map<string, ReexportClosureEntry>>,
+  myClosure: Map<string, ReexportClosureEntry> | undefined,
   ambiguousByFile: ReadonlyMap<string, ReadonlySet<string>>,
-  topLevelOnly: boolean,
-  filterWildcardNames: FinalizeHooks['filterWildcardNames'],
-  excludedNames: FinalizeHooks['wildcardReexportExcludedNames'],
-  workspace: WorkspaceIndex,
   namespacesOf: NamespacesOf,
-  itemsNamed: ItemsNamed | undefined,
+  sources: PublicationSources,
 ): boolean {
-  const myClosure = closures.get(filePath);
   if (myClosure === undefined) return false;
   const drafts = edgeIndex.get(filePath);
   if (drafts === undefined) return false;
@@ -2319,14 +2332,6 @@ function populateFileClosure(
       grew = true;
     }
     if (entry !== undefined) myClosure.set(name, entry);
-  };
-  const sources = {
-    closures,
-    topLevelOnly,
-    itemsNamed,
-    excludedNames,
-    filterWildcardNames,
-    workspace,
   };
   const targetOf = (draft: ImportEdgeDraft) =>
     draft.targetFile === null ? undefined : byFilePath.get(draft.targetFile);

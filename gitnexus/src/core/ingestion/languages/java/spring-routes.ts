@@ -27,7 +27,7 @@ import {
 } from '../../route-extractors/spring-shared.js';
 import {
   javaRouteStringLiteral,
-  parseJavaConstOperands,
+  parseJavaRouteOperands,
 } from '../../route-extractors/java-const-resolver.js';
 
 import {
@@ -51,6 +51,18 @@ import {
   springAnnotationBinder,
   type AnnotationBinder,
 } from './spring-annotation-scope.js';
+import { JAVA_IDENTIFIER } from './type-spelling.js';
+
+// A skipped source may still declare a competing type. A comment between the
+// keyword and name leaves its name unknown. Confirm both cases on the tree.
+const TYPE_HINT = new RegExp(
+  String.raw`\b(?:class|enum|record|interface)(?:\s+(${JAVA_IDENTIFIER})|\s*\/)`,
+  'gu',
+);
+
+export function* possibleJavaTypeNames(source: string): Iterable<string | undefined> {
+  for (const match of source.matchAll(TYPE_HINT)) yield match[1];
+}
 
 // One capture per method path. Read type-level prefix arrays once per owning declaration.
 const ROUTE_ANNOTATION_QUERY = `
@@ -144,7 +156,7 @@ function methodPath(captures: Record<string, Parser.SyntaxNode>, context: Method
     return path === null ? null : { routePath: path };
   }
   const expression = captures.value_expr;
-  const operands = parseJavaConstOperands(expression);
+  const operands = parseJavaRouteOperands(expression);
   if (!operands) return null;
   return {
     routePath: '',
@@ -305,7 +317,7 @@ function annotationPathArm(arm: Parser.SyntaxNode): SpringMethodPath | undefined
     const path = javaRouteStringLiteral(arm);
     return path === null ? undefined : { path };
   }
-  const pathOperands = parseJavaConstOperands(arm);
+  const pathOperands = parseJavaRouteOperands(arm);
   return pathOperands ? { pathOperands } : undefined;
 }
 

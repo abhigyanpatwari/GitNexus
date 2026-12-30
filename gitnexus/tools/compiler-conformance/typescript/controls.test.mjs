@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import Parser from 'tree-sitter';
 import TypeScript from 'tree-sitter-typescript';
-import { isFunctionLikeDeclaration, SyntaxKind } from 'typescript/unstable/ast';
+import { isFunctionLikeDeclaration, SyntaxKind } from 'typescript/ast';
 import { typescriptProvider } from '../../../dist/core/ingestion/languages/typescript.js';
 import { extractParsedFile } from '../../../dist/core/ingestion/scope-extractor-bridge.js';
 import { runPipelineFromRepo } from '../../../dist/core/ingestion/pipeline.js';
@@ -299,10 +299,16 @@ test('TypeScript module-kind evidence survives serialization and is consumed onc
     );
     assert.ok(parsed);
     const captureSideChannel = typescriptProvider.collectCaptureSideChannel(file);
-    assert.equal(captureSideChannel, commonJs);
-    assert.equal(
+    if (prefix) {
+      assert.equal(captureSideChannel, commonJs);
+    } else {
+      assert.equal(captureSideChannel.kind, 'typescript-declarations');
+      assert.equal(captureSideChannel.scriptUnlessConfigured, true);
+      assert.equal(captureSideChannel.commonJs, commonJs);
+    }
+    assert.deepEqual(
       JSON.parse(JSON.stringify({ ...parsed, captureSideChannel })).captureSideChannel,
-      commonJs,
+      captureSideChannel,
     );
     assert.equal(typescriptProvider.collectCaptureSideChannel(file), undefined);
   }

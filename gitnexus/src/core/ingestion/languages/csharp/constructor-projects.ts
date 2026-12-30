@@ -1,11 +1,15 @@
 import fs from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import path from 'node:path';
-import { XMLParser } from 'fast-xml-parser';
+import type { XMLParser } from 'fast-xml-parser';
 import type { CSharpProjectConfig } from './project-scan.js';
 import { readBuildUsings, type BuildUsing, type BuildUsings } from './msbuild-usings.js';
 import { mapConcurrent } from '../../../../lib/utils.js';
+import { sortedEntries } from '../resolution-settings.js';
 
 export interface CsharpConstructorProjects {
+  /** Effective project rules before any of the per-lookup caches are filled. */
+  resolutionSettings?(): Iterable<unknown>;
   /**
    * Repository-relative .csproj paths whose compilations certainly contain this file. A file is
    * compiled once per project that includes it, so the list is sorted by path; it is empty when no
@@ -61,15 +65,24 @@ const arrays = new Set([
   'Project.ItemGroup.ProjectReference',
   'Project.ItemGroup.Compile',
 ]);
-const xml = new XMLParser({
-  ignoreAttributes: false,
-  attributeNamePrefix: '@',
-  parseTagValue: false,
-  processEntities: false,
-  trimValues: false, // MSBuild compares a property value untrimmed.
-  removeNSPrefix: true,
-  isArray: (_name, xmlPath) => typeof xmlPath === 'string' && arrays.has(xmlPath),
-});
+const _require = createRequire(import.meta.url);
+let xmlParser: XMLParser | undefined;
+
+/** Loaded on first use, because every run and every parse worker imports this module. */
+function xml(): XMLParser {
+  if (xmlParser) return xmlParser;
+  const { XMLParser } = _require('fast-xml-parser') as typeof import('fast-xml-parser');
+  xmlParser = new XMLParser({
+    ignoreAttributes: false,
+    attributeNamePrefix: '@',
+    parseTagValue: false,
+    processEntities: false,
+    trimValues: false, // MSBuild compares a property value untrimmed.
+    removeNSPrefix: true,
+    isArray: (_name, xmlPath) => typeof xmlPath === 'string' && arrays.has(xmlPath),
+  });
+  return xmlParser;
+}
 
 function emptyManifest(): ProjectManifest {
   return {
@@ -410,7 +423,7 @@ async function readManifest(root: string, project: string): Promise<ProjectManif
     const text = await readManifestText(path.join(root, project));
     if (text === undefined) return manifest;
     // eslint-disable-next-line gitnexus/require-safe-parse -- This parser reads MSBuild XML.
-    const parsed = xml.parse(text, true).Project;
+    const parsed = xml().parse(text, true).Project;
     if (typeof parsed === 'object' && parsed !== null)
       fillManifest(root, project, manifest, parsed);
     else manifest.defaults = undefined;
@@ -430,7 +443,7 @@ async function projectsIn(
 ): Promise<{ projects: string[]; complete: boolean }> {
   try {
     const entries = await fs.readdir(path.join(root, dir), { withFileTypes: true });
-    const manifests = entries.filter((entry) => entry.name.endsWith('.csproj'));
+    const manifests = entries.filter((entry) => isProjectFile(entry.name, process.platform));
     const files = manifests.filter((entry) => entry.isFile());
     return {
       projects: files.map((entry) => repoPath(root, path.posix.join(dir, entry.name))),
@@ -446,6 +459,22 @@ async function projectsIn(
 const unmodelledUsingFiles = new Set(['Directory.Packages.props', 'Directory.Build.rsp']);
 const responseFile = 'Directory.Build.rsp';
 const propsFiles = ['Directory.Build.props', 'Directory.Build.targets', ...unmodelledUsingFiles];
+const windowsPropsFiles = new Set(propsFiles.map((name) => name.toLowerCase()));
+
+function isProjectFile(name: string, platform: NodeJS.Platform): boolean {
+  return (platform === 'win32' ? name.toLowerCase() : name).endsWith('.csproj');
+}
+
+export function isCsharpResolutionConfigFile(
+  filePath: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const name = path.win32.basename(filePath);
+  return (
+    isProjectFile(name, platform) ||
+    (platform === 'win32' ? windowsPropsFiles.has(name.toLowerCase()) : propsFiles.includes(name))
+  );
+}
 // `ProjectReference` also matches DisableTransitiveProjectReferences and item-definition metadata.
 const importedCompileInputs = /Compile|EnableDefault|ProjectReference|<Import\b/;
 
@@ -457,7 +486,7 @@ interface DirectoryBuildFile {
 function directoryBuildUsings(text: string): BuildUsings {
   try {
     // eslint-disable-next-line gitnexus/require-safe-parse -- This parser reads MSBuild XML.
-    const project = xml.parse(text, true).Project;
+    const project = xml().parse(text, true).Project;
     return project === undefined ? undefined : readBuildUsings(project, false);
   } catch {
     return undefined;
@@ -552,6 +581,7 @@ async function markImportedCompileInputs(
 
 /** Read only manifest directories found by the shared project/namespace scan, in bounded waves. */
 async function readProjects(root: string, configs: readonly CSharpProjectConfig[]) {
+  xml(); // Fail here on a broken install. The readers below treat an error as an unreadable file.
   const dirs = [...new Set(configs.map(({ projectDir }) => repoPath(root, projectDir)))];
   const listings = await mapConcurrent(dirs, (dir) => projectsIn(root, dir), {
     concurrency: READ_CONCURRENCY,
@@ -707,6 +737,21 @@ export async function loadCsharpConstructorProjects(
   const usings = new Map<string, BuildUsings>();
   return {
     opaque,
+    *resolutionSettings() {
+      for (const [name, project] of sortedEntries(manifests)) {
+        yield [
+          'project',
+          name,
+          project.defaults,
+          project.opaque,
+          project.transitive,
+          project.usings,
+          project.references,
+          project.removed.map((pattern) => pattern.source),
+        ];
+        for (const [file, included] of project.files) yield ['compile', file, included];
+      }
+    },
     globalUsings(owner) {
       if (!usings.has(owner)) {
         const unknown = hasUnknownInputs(manifests, owner, true);

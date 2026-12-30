@@ -5,6 +5,11 @@ import { simpleQualifiedName } from '../../scope-resolution/graph-bridge/ids.js'
 import type { CallEvidence } from './argument-evidence.js';
 import { expandedSpreadArity } from './call-arguments.js';
 import { computeTsArityMetadata } from './arity-metadata.js';
+import {
+  callableFieldSignature,
+  closureFieldInitializer,
+  enclosingCallableField,
+} from './callable-fields.js';
 import { receiverTypeIsOutOfScope } from './global-declarations.js';
 import { declarationScope } from './module-kind.js';
 
@@ -73,7 +78,15 @@ function invocationShape(member: SyntaxNode): Shape | undefined {
     if (member.children.some((child) => child.type === 'set')) return;
     return maximumParameters(member);
   }
-  if (member.type !== 'public_field_definition') return;
+  if (member.type === 'public_field_definition') return fieldInvocationShape(member);
+}
+
+function fieldInvocationShape(member: SyntaxNode): Shape | undefined {
+  const initializer = closureFieldInitializer(member);
+  if (initializer) {
+    const signature = callableFieldSignature(member, initializer);
+    return signature && maximumParameters(signature);
+  }
   const annotation = member.childForFieldName('type')?.lastNamedChild;
   if (annotation) {
     if (primitiveTypes.has(annotation.text)) return 'primitive';
@@ -83,16 +96,16 @@ function invocationShape(member: SyntaxNode): Shape | undefined {
   const value = member.childForFieldName('value');
   if (!value) return;
   if (primitiveInitializers.has(value.type)) return 'primitive';
-  if (functionNodes.has(value.type)) return maximumParameters(value);
 }
 
 export function recordIndexedInvocationMember(
   facts: IndexedInvocations,
   nodes: Readonly<Record<string, SyntaxNode>>,
 ): void {
-  const member = nodes['@declaration.property'] ?? nodes['@declaration.method'];
+  const member = nodes['@declaration.method'] ?? nodes['@declaration.property'];
   if (!member) return;
-  const shape = invocationShape(member);
+  // A closure-valued field is declared at its function; the field holds the written type.
+  const shape = invocationShape(enclosingCallableField(member) ?? member);
   if (shape !== undefined)
     facts.members[`${member.startPosition.row + 1}:${member.startPosition.column}`] = shape;
 }

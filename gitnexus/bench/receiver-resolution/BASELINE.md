@@ -1,5 +1,46 @@
 # Receiver-resolution baseline
 
+## Kotlin collection receivers and package fixtures (2026-12-15)
+
+The receiver keeps its collection type until indexing or iteration. For
+example, `users.forEach` is a call on a list. The `user.save()` inside the
+lambda belongs to the element. The list operations below have no declaration
+in these fixtures, so the resolver now records why they have no edge.
+
+| Files and resolver | Unresolved calls | All unresolved references |
+| --- | ---: | ---: |
+| Original corpus, `96ba9a46f` (main) | 396 | 640 |
+| Original corpus, `c93987d75` | 396 | 640 |
+| Original corpus, `71f6d72f7` | 402 | 649 |
+| Including the 22 files from #4197, `71f6d72f7` | 407 | 655 |
+
+On the original corpus, all 196 Kotlin call edges match `c93987d75`.
+Of these, 194 have a named caller and two have a file as the caller.
+Six calls gained a diagnostic (`first`, `map` and four `forEach` calls), as
+did three reads (`keys` and two uses of `values`). The outer `forEach` after
+`users.map` was already unresolved. Its receiver origin changed from
+`in-program` to `unknown`. Running the affected projects separately confirmed
+that the calls to the elements' methods still resolve.
+
+The new files add five calls (`dependencies`, `sum`, `abs`, `toString` and
+`padStart`) and one read (`size`). Measured against main, the combined
+difference is 11 calls and four reads. Applying just that difference to
+the checked-in counts moves them from 320 and 542 to 331 and 557. This
+preserves the existing discrepancy on main. The only changes among the
+168 receiver cases are the three Dart improvements below.
+
+## Dart compiler conformance (2026-12-14)
+
+Compared with `c2c3b1433`, three of 168 shapes changed. Dart
+`nonNullAssert` and `explicitTypeArgs` moved from VISIBLE-GAP to RESOLVES.
+Dart `indexElement` moved from INVISIBLE-GAP to RESOLVES. All three reach
+the expected method ID. Only these three expectations changed.
+
+Both runs recorded 341 call drops and 579 total drops with identical breakdowns.
+The checked-in counts (320 and 542) already differ on the base revision, with
+additional call drops in Go, Rust, C# and Swift. C# `awaitParen` also reports
+VISIBLE-GAP on both revisions. These differences remain visible in `--check`.
+
 ## Exact-target audit (2026-10-23)
 
 The [audit receipt](../../../docs/languages/receiver-resolution-audit.md) records a

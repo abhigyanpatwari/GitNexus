@@ -1,11 +1,10 @@
-import { runResolutionChecks } from '../check-resolution.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { clangReport } from '../native/clang.mjs';
-import { checkProjects, readProjects } from '../native/projects.mjs';
-import { compilerPath } from '../toolchain.mjs';
+import { runNativeChecks } from '../native/runner.mjs';
+import { compilerPath, compilerVersion } from '../toolchain.mjs';
 
 const flags = ['-std=c++20'];
 
@@ -34,16 +33,14 @@ function verifyOverloads(project, report) {
 }
 
 function cppReport(project) {
-  const report = clangReport(project, 'clang++', flags);
+  // Size suffixes are standard in C++23. Keep the other oracles in C++20.
+  const dialect = project.project === 'cpp-template-size-literals' ? ['-std=c++23'] : flags;
+  const report = clangReport(project, 'clang++', dialect);
   return project.project === 'cpp-compiler-disagreement'
     ? verifyOverloads(project, report)
     : report;
 }
 
 for (const compiler of ['clang++', 'g++'])
-  console.log(
-    execFileSync(compilerPath(compiler), ['--version'], { encoding: 'utf8' }).split('\n')[0],
-  );
-const projects = readProjects(new URL('./fixtures.json', import.meta.url), ['.cpp', '.hpp']);
-await checkProjects(projects, cppReport);
-runResolutionChecks(import.meta.url);
+  console.log(compilerVersion(compilerPath(compiler)).split('\n')[0]);
+await runNativeChecks(import.meta.url, { extensions: ['.cpp', '.hpp'], report: cppReport });

@@ -10,7 +10,7 @@ import type {
 } from '../../language-provider.js';
 import { nodeToCapture, walkNamedTree, type SyntaxNode } from '../../utils/ast-helpers.js';
 
-export const OBJECTIVE_C_PROVIDER_VERSION = '0.1.10';
+export const OBJECTIVE_C_PROVIDER_VERSION = '0.1.13';
 export const OBJECTIVE_C_GRAMMAR_PACKAGE = 'tree-sitter-objc';
 export const OBJECTIVE_C_GRAMMAR_VERSION = '3.0.2';
 
@@ -131,9 +131,10 @@ export interface ObjCMessageFact {
   readonly receiverMemberPath?: readonly string[];
   readonly sourceMethodQualifiedName: string;
   readonly sourceMethodId: string;
-  readonly sourceOwnerQualifiedName: string;
-  readonly sourceOwnerName: string;
-  readonly sourceMethodKind: ObjCMethodKind;
+  /** C functions can send messages but have no implicit Objective-C receiver. */
+  readonly sourceOwnerQualifiedName?: string;
+  readonly sourceOwnerName?: string;
+  readonly sourceMethodKind?: ObjCMethodKind;
   readonly filePath: string;
   readonly startLine: number;
   readonly startCol: number;
@@ -163,6 +164,8 @@ export interface ObjCFileFacts {
   readonly messages: readonly ObjCMessageFact[];
   readonly unresolvedMessages: readonly ObjCUnresolvedMessageFact[];
   readonly memberAccesses?: readonly ObjCMemberAccessFact[];
+  /** Field tokens with a statically known C record receiver, for rename. */
+  readonly cFieldOffsets?: readonly number[];
   readonly propertyImplementations?: readonly ObjCPropertyImplementationFact[];
 }
 
@@ -358,11 +361,16 @@ function cleanType(raw: string | undefined): string | undefined {
   return text;
 }
 
+const cTag = /^(?:struct|union|enum)\b/;
+
 export function parseObjCType(raw: string | undefined): ObjCTypeInfo | undefined {
   const text = cleanType(raw);
   if (text === undefined) return undefined;
   if (text === 'id' || text === 'instancetype') return { kind: 'dynamic', raw: text };
   if (text === 'Class') return { kind: 'class-object', raw: text };
+  // C tags live in a separate namespace. A pointer to struct Foo can
+  // coexist with an Objective-C class named Foo in the same file.
+  if (cTag.test(text)) return { kind: 'unknown', raw: text };
 
   const protocolMatch = text.match(/^id\s*<\s*([A-Za-z_][A-Za-z0-9_]*)\s*>/);
   if (protocolMatch !== null) {
@@ -580,6 +588,9 @@ function declaratorName(node: SyntaxNode): string | undefined {
 
 function firstTypeNode(node: SyntaxNode): SyntaxNode | undefined {
   if (
+    node.type === 'struct_specifier' ||
+    node.type === 'union_specifier' ||
+    node.type === 'enum_specifier' ||
     node.type === 'type_identifier' ||
     node.type === 'primitive_type' ||
     node.type === 'typedefed_specifier'
@@ -593,15 +604,49 @@ function firstTypeNode(node: SyntaxNode): SyntaxNode | undefined {
   return undefined;
 }
 
-function functionInfos(node: SyntaxNode): Array<{
+// A class pointer can be spelled at the use or in a typedef. Even an
+// unknown local still shadows a same-named class.
+function functionBindingType(
+  name: SyntaxNode,
+  type: ObjCTypeInfo,
+  aliases: ReturnType<typeof recordAliases> | undefined,
+): ObjCTypeInfo {
+  // Array parameters decay to pointers, and function declarators describe
+  // the return type. Neither is an instance of the written type.
+  let parent = name.parent;
+  let pointers = 0;
+  while (parent?.type === 'pointer_declarator' || parent?.type === 'parenthesized_declarator') {
+    if (parent.type === 'pointer_declarator') pointers++;
+    parent = parent.parent;
+  }
+  if (
+    parent?.type !== 'declaration' &&
+    parent?.type !== 'parameter_declaration' &&
+    parent?.type !== 'init_declarator'
+  )
+    return { kind: 'unknown', raw: type.raw };
+  if (type.kind !== 'class') return type;
+  const alias = aliases?.(type.name ?? type.raw, name.startIndex);
+  pointers += alias?.pointers ?? 0;
+  if (pointers === 1 && !alias) return type;
+  if (pointers === 1 && alias?.target) return alias.target;
+  return { kind: 'unknown', raw: type.raw };
+}
+
+function functionInfos(
+  node: SyntaxNode,
+  aliases?: ReturnType<typeof recordAliases>,
+): Array<{
   name: string;
   linkage: 'external' | 'internal';
   returnType?: string;
   parameterTypes: string[];
+  typeBindings: Map<string, ObjCTypeInfo>;
 }> {
   const declarators: SyntaxNode[] = [];
   const collect = (current: SyntaxNode): void => {
     for (const child of directNamedChildren(current)) {
+      if (child.type === 'compound_statement') continue;
       if (child.type === 'function_declarator') {
         declarators.push(child);
         continue;
@@ -634,18 +679,19 @@ function functionInfos(node: SyntaxNode): Array<{
     const name = declaratorName(declarator);
     if (name === undefined) return [];
     const parameterTypes: string[] = [];
-    walkNamedTree(declarator, (child) => {
-      if (child.type !== 'parameter_declaration') return;
-      const typeNode = directNamedChildren(child).find(
-        (n) =>
-          n.type === 'type_identifier' ||
-          n.type === 'primitive_type' ||
-          n.type === 'typedefed_specifier',
-      );
-      const typeText = cleanType(typeNode?.text);
+    const typeBindings = new Map<string, ObjCTypeInfo>();
+    // A nested callback prototype does not introduce names in this body.
+    const parameters = declarator.childForFieldName('parameters');
+    for (const child of parameters?.namedChildren ?? []) {
+      if (child?.type !== 'parameter_declaration') continue;
+      const typeText = cleanType(child.childForFieldName('type')?.text);
       if (typeText !== undefined) parameterTypes.push(typeText);
-    });
-    return [{ name, linkage, returnType, parameterTypes }];
+      const parameter = objectiveCDeclaratorName(child);
+      const type = parseObjCType(typeText);
+      if (parameter && type)
+        typeBindings.set(parameter.text, functionBindingType(parameter, type, aliases));
+    }
+    return [{ name, linkage, returnType, parameterTypes, typeBindings }];
   });
 }
 
@@ -759,6 +805,7 @@ function enclosingCompoundScope(node: SyntaxNode, methodBody: SyntaxNode): Synta
 function collectMethodBindings(
   methodNode: SyntaxNode,
   parameterTypes: ReadonlyMap<string, ObjCTypeInfo>,
+  aliases: ReturnType<typeof recordAliases>,
 ): ObjCBinding[] {
   const methodBody = directNamedChildren(methodNode).find(
     (child) => child.type === 'compound_statement',
@@ -796,7 +843,10 @@ function collectMethodBindings(
       if (!name) continue;
       bindings.push({
         name: name.text,
-        type,
+        type:
+          methodNode.type === 'function_definition'
+            ? functionBindingType(name, type, aliases)
+            : type,
         declarationIndex: name.endIndex,
         scopeStartIndex: scope.startIndex,
         scopeEndIndex: scope.endIndex,
@@ -810,7 +860,7 @@ function bindingAt(
   bindings: readonly ObjCBinding[],
   name: string,
   sourceIndex: number,
-): ObjCTypeInfo | undefined {
+): ObjCBinding | undefined {
   const matches = bindings.filter(
     (binding) =>
       binding.name === name &&
@@ -823,7 +873,7 @@ function bindingAt(
     const rightScope = right.scopeEndIndex - right.scopeStartIndex;
     return leftScope - rightScope || right.declarationIndex - left.declarationIndex;
   });
-  return matches[0]?.type;
+  return matches[0];
 }
 
 function isReflectionSelector(selector: string, receiverText: string): boolean {
@@ -851,7 +901,7 @@ function macroName(node: SyntaxNode): string | undefined {
 function classifyReceiver(
   receiver: SyntaxNode,
   selector: string,
-  method: ObjCMethodFact,
+  method: ObjCMethodFact | undefined,
   methodBindings: readonly ObjCBinding[],
   membersByOwner: ReadonlyMap<string, Map<string, ObjCTypeInfo>>,
   macroNames: ReadonlySet<string>,
@@ -859,6 +909,7 @@ function classifyReceiver(
 ): {
   kind: ObjCMessageFact['receiverKind'];
   type?: ObjCTypeInfo;
+  declarationIndex?: number;
   memberName?: string;
   memberPath?: readonly string[];
   unresolvedReason?: string;
@@ -884,10 +935,11 @@ function classifyReceiver(
     };
   }
   if (receiver.type === 'identifier') {
-    if (text === 'self') return { kind: 'self' };
-    if (text === 'super') return { kind: 'super' };
-    const bound = bindingAt(methodBindings, text, receiver.startIndex);
-    if (bound !== undefined) {
+    if (method && text === 'self') return { kind: 'self' };
+    if (method && text === 'super') return { kind: 'super' };
+    const binding = bindingAt(methodBindings, text, receiver.startIndex);
+    if (binding !== undefined) {
+      const bound = binding.type;
       if (bound.kind === 'dynamic' || bound.kind === 'class-object') {
         return {
           kind: 'dynamic',
@@ -895,14 +947,15 @@ function classifyReceiver(
           unresolvedReason: `${bound.raw} receiver is dynamic`,
         };
       }
-      return { kind: 'local', type: bound };
+      return { kind: 'local', type: bound, declarationIndex: binding.declarationIndex };
     }
-    const hostOwner =
-      method.hostClass !== undefined
+    if (method) {
+      const hostOwner = method.hostClass
         ? objcClassQualifiedName(method.hostClass)
         : method.ownerQualifiedName;
-    const memberType = membersByOwner.get(hostOwner)?.get(text);
-    if (memberType !== undefined) return { kind: 'ivar', type: memberType };
+      const memberType = membersByOwner.get(hostOwner)?.get(text);
+      if (memberType !== undefined) return { kind: 'ivar', type: memberType };
+    }
     if (classNames.has(text) || isPascalCaseLike(text)) {
       return { kind: 'class', type: { kind: 'class', name: text, raw: text } };
     }
@@ -912,7 +965,7 @@ function classifyReceiver(
   if (receiver.type === 'field_expression') {
     const base = receiver.childForFieldName('argument');
     const field = receiver.childForFieldName('field');
-    if (base?.text === 'self' && field) {
+    if (method && base?.text === 'self' && field) {
       const hostOwner = method.hostClass
         ? objcClassQualifiedName(method.hostClass)
         : method.ownerQualifiedName;
@@ -938,18 +991,86 @@ function classifyReceiver(
   };
 }
 
+interface CTypedef {
+  start: number;
+  end: number;
+  record: boolean;
+  pointers: number;
+  target?: ObjCTypeInfo;
+}
+
+// Count only pointers on the alias itself. A callback or array declarator
+// does not make its element type the receiver.
+function typedefDeclarator(node: SyntaxNode) {
+  let name: SyntaxNode | null = node;
+  let pointers = 0;
+  while (name?.type === 'pointer_declarator') {
+    pointers++;
+    name = name.childForFieldName('declarator');
+  }
+  if (name?.type === 'type_identifier') return { name, pointers };
+}
+
+// C aliases are lexical. A pointer to a record can itself have a typedef,
+// and an inner typedef for an Objective-C pointer can hide that name.
+function recordAliases(root: SyntaxNode) {
+  const aliases = new Map<string, CTypedef[]>();
+  const lookup = (name: string, at: number) =>
+    aliases.get(name)?.find(({ start, end }) => start <= at && at < end);
+  for (const node of root.descendantsOfType('type_definition')) {
+    const type = node.childForFieldName('type');
+    if (!type || node.hasError) continue;
+    const identifier = type.type === 'type_identifier' ? type.text : undefined;
+    const base = identifier ? lookup(identifier, node.startIndex) : undefined;
+    const record =
+      type.type === 'struct_specifier' || type.type === 'union_specifier' || base?.record === true;
+    const target = base ? base.target : parseObjCType(identifier);
+    const end = enclosingCompoundScope(node, root).endIndex;
+    for (const declarator of node.childrenForFieldName('declarator')) {
+      const alias = typedefDeclarator(declarator);
+      if (!alias) continue;
+      const { name, pointers } = alias;
+      const entries = aliases.get(name.text) ?? [];
+      entries.unshift({
+        start: name.endIndex,
+        end,
+        record,
+        pointers: (base?.pointers ?? 0) + pointers,
+        target,
+      });
+      aliases.set(name.text, entries);
+    }
+  }
+  return lookup;
+}
+
 function collectMethodMessages(
   methodNode: SyntaxNode,
-  method: ObjCMethodFact,
+  method: ObjCMethodFact | ObjCFunctionFact,
   parameterTypes: ReadonlyMap<string, ObjCTypeInfo>,
   membersByOwner: ReadonlyMap<string, Map<string, ObjCTypeInfo>>,
   macroNames: ReadonlySet<string>,
   classNames: ReadonlySet<string>,
   messages: ObjCMessageFact[],
   unresolvedMessages: ObjCUnresolvedMessageFact[],
-  memberAccesses: ObjCMemberAccessFact[],
+  fields: {
+    memberAccesses: ObjCMemberAccessFact[];
+    cFieldOffsets: number[];
+    aliases: ReturnType<typeof recordAliases>;
+  },
 ): void {
-  const methodBindings = collectMethodBindings(methodNode, parameterTypes);
+  const owner = 'methodKind' in method ? method : undefined;
+  const source = {
+    sourceMethodQualifiedName: method.qualifiedName,
+    sourceMethodId: method.nodeId,
+    ...(owner && {
+      sourceOwnerQualifiedName: owner.ownerQualifiedName,
+      sourceOwnerName: owner.ownerName,
+      sourceMethodKind: owner.methodKind,
+    }),
+    filePath: method.filePath,
+  };
+  const methodBindings = collectMethodBindings(methodNode, parameterTypes, fields.aliases);
   const methodBody = directNamedChildren(methodNode).find(
     (node) => node.type === 'compound_statement',
   );
@@ -959,7 +1080,7 @@ function collectMethodMessages(
       // Only instance methods have an implicit instance receiver. A class
       // method's bare C names cannot refer to an instance ivar.
       const bare =
-        method.methodKind === '-' &&
+        owner?.methodKind === '-' &&
         node.type === 'identifier' &&
         !['self', 'super'].includes(node.text);
       if (!field && !bare) return;
@@ -976,14 +1097,26 @@ function collectMethodMessages(
         ? classifyReceiver(
             receiver,
             token.text,
-            method,
+            owner,
             methodBindings,
             membersByOwner,
             macroNames,
             classNames,
           )
         : { kind: 'self' as const };
-      memberAccesses.push({
+      if (field && classified.kind === 'local' && classified.type) {
+        const type = classified.type;
+        const name = type.kind === 'class' ? (type.name ?? type.raw) : type.raw;
+        if (
+          cTag.test(type.raw) ||
+          fields.aliases(name, classified.declarationIndex ?? field.startIndex)?.record
+        ) {
+          fields.cFieldOffsets.push(field.startIndex);
+          return;
+        }
+        if (!owner && type.kind === 'unknown') return;
+      }
+      fields.memberAccesses.push({
         selector: token.text,
         receiverText: receiver?.text ?? 'self',
         receiverKind: classified.kind,
@@ -994,12 +1127,7 @@ function collectMethodMessages(
         ...('memberPath' in classified && classified.memberPath
           ? { receiverMemberPath: classified.memberPath }
           : {}),
-        sourceMethodQualifiedName: method.qualifiedName,
-        sourceMethodId: method.nodeId,
-        sourceOwnerQualifiedName: method.ownerQualifiedName,
-        sourceOwnerName: method.ownerName,
-        sourceMethodKind: method.methodKind,
-        filePath: method.filePath,
+        ...source,
         startLine: token.startPosition.row,
         startCol: token.startPosition.column,
         accessKind:
@@ -1015,7 +1143,7 @@ function collectMethodMessages(
     const classified = classifyReceiver(
       receiver,
       selector,
-      method,
+      owner,
       methodBindings,
       membersByOwner,
       macroNames,
@@ -1028,12 +1156,7 @@ function collectMethodMessages(
       ...(classified.type !== undefined ? { receiverType: classified.type } : {}),
       ...(classified.memberName !== undefined ? { receiverMemberName: classified.memberName } : {}),
       ...(classified.memberPath !== undefined ? { receiverMemberPath: classified.memberPath } : {}),
-      sourceMethodQualifiedName: method.qualifiedName,
-      sourceMethodId: method.nodeId,
-      sourceOwnerQualifiedName: method.ownerQualifiedName,
-      sourceOwnerName: method.ownerName,
-      sourceMethodKind: method.methodKind,
-      filePath: method.filePath,
+      ...source,
       startLine: messageNode.startPosition.row,
       startCol: messageNode.startPosition.column,
     };
@@ -1062,16 +1185,18 @@ export function collectObjectiveCFacts(tree: Parser.Tree, filePath: string): Obj
   const messages: ObjCMessageFact[] = [];
   const unresolvedMessages: ObjCUnresolvedMessageFact[] = [];
   const memberAccesses: ObjCMemberAccessFact[] = [];
+  const cFieldOffsets: number[] = [];
+  const fields = { memberAccesses, cFieldOffsets, aliases: recordAliases(tree.rootNode) };
   const propertyImplementations: ObjCPropertyImplementationFact[] = [];
   const membersByOwner = new Map<string, Map<string, ObjCTypeInfo>>();
   const macroNames = new Set<string>();
   const classNames = new Set<string>();
 
   const addFunctionFact = (node: SyntaxNode): void => {
-    for (const info of functionInfos(node)) {
+    for (const info of functionInfos(node, fields.aliases)) {
       const qualifiedName = objcFunctionQualifiedName(info.name, info.linkage, filePath);
       const { startLine, endLine } = range(node);
-      functions.push({
+      const fn: ObjCFunctionFact = {
         name: info.name,
         linkage: info.linkage,
         qualifiedName,
@@ -1081,7 +1206,21 @@ export function collectObjectiveCFacts(tree: Parser.Tree, filePath: string): Obj
         endLine,
         ...(info.returnType !== undefined ? { returnType: info.returnType } : {}),
         parameterTypes: info.parameterTypes,
-      });
+      };
+      functions.push(fn);
+      if (node.type === 'function_definition') {
+        collectMethodMessages(
+          node,
+          fn,
+          info.typeBindings,
+          membersByOwner,
+          macroNames,
+          classNames,
+          messages,
+          unresolvedMessages,
+          fields,
+        );
+      }
     }
   };
 
@@ -1218,7 +1357,7 @@ export function collectObjectiveCFacts(tree: Parser.Tree, filePath: string): Obj
             classNames,
             messages,
             unresolvedMessages,
-            memberAccesses,
+            fields,
           );
         } else if (inner.type === 'property_declaration') {
           const { startLine, endLine } = range(inner);
@@ -1327,7 +1466,7 @@ export function collectObjectiveCFacts(tree: Parser.Tree, filePath: string): Obj
               classNames,
               messages,
               unresolvedMessages,
-              memberAccesses,
+              fields,
             );
           }
         }
@@ -1353,6 +1492,7 @@ export function collectObjectiveCFacts(tree: Parser.Tree, filePath: string): Obj
     messages,
     unresolvedMessages,
     memberAccesses,
+    ...(cFieldOffsets.length && { cFieldOffsets }),
     propertyImplementations,
   };
 }

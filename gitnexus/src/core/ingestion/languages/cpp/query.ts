@@ -7,6 +7,9 @@ const CPP_SCOPE_QUERY = `
 (namespace_definition) @scope.namespace
 (class_specifier) @scope.class
 (struct_specifier) @scope.class
+(union_specifier name: [(type_identifier) (template_type)]) @scope.class
+(type_definition
+  type: (union_specifier !name body: (field_declaration_list)) @scope.class)
 (function_definition) @scope.function
 (lambda_expression) @scope.function
 (compound_statement) @scope.block
@@ -27,7 +30,7 @@ const CPP_SCOPE_QUERY = `
 ;; Anonymous namespace (no name child) — captured as scope only, names
 ;; inside are marked file-local by captures.ts.
 
-;; ─── Declarations — class / struct (named) ───────────────────────────
+;; ─── Declarations — class / struct / union (named) ───────────────────
 (class_specifier
   name: (type_identifier) @declaration.name
   body: (field_declaration_list)) @declaration.class
@@ -42,17 +45,21 @@ const CPP_SCOPE_QUERY = `
   name: (type_identifier) @declaration.name
   body: (field_declaration_list)) @declaration.struct
 
+(union_specifier
+  name: (type_identifier) @declaration.name
+  body: (field_declaration_list)) @declaration.union
+
 (struct_specifier
   name: (template_type
     (type_identifier) @declaration.name
     (template_argument_list) @declaration.template-arguments)
   body: (field_declaration_list)) @declaration.struct
 
-;; Declarations — struct (typedef struct { ... } Name)
-(type_definition
-  type: (struct_specifier
-    body: (field_declaration_list))
-  declarator: (type_identifier) @declaration.name) @declaration.struct
+(union_specifier
+  name: (template_type
+    (type_identifier) @declaration.name
+    (template_argument_list) @declaration.template-arguments)
+  body: (field_declaration_list)) @declaration.union
 
 ;; ─── Declarations — class / struct inside template_declaration ───────
 ;; \`parameters:\` is the DECLARED parameter list (\`template <class T>\`), which
@@ -98,12 +105,6 @@ const CPP_SCOPE_QUERY = `
 ;; ─── Declarations — enum ─────────────────────────────────────────────
 (enum_specifier
   name: (type_identifier) @declaration.name) @declaration.enum
-
-;; ─── Declarations — enum (typedef enum { ... } Name) ─────────────────
-(type_definition
-  type: (enum_specifier
-    body: (enumerator_list))
-  declarator: (type_identifier) @declaration.name) @declaration.enum
 
 ;; ─── Declarations — enum constants ───────────────────────────────────
 (enumerator
@@ -282,8 +283,29 @@ const CPP_SCOPE_QUERY = `
       declarator: (operator_name) @declaration.name))) @declaration.function
 
 ;; ─── Declarations — typedef ─────────────────────────────────────────
+;; Capture the tag alone for an inline definition, never its whole body.
+;; Keep the elaborated spelling on a declaration without a body, since
+;; it can introduce a previously undeclared class.
 (type_definition
-  declarator: (type_identifier) @declaration.name) @declaration.typedef
+  type: [
+    (struct_specifier name: (_) @declaration.field-type body: (_))
+    (class_specifier name: (_) @declaration.field-type body: (_))
+    (union_specifier name: (_) @declaration.field-type body: (_))
+    (enum_specifier name: (_) @declaration.field-type body: (_))
+    (_ !body) @declaration.field-type
+    ;; Use the first direct declarator as the owner, even after a pointer.
+    (class_specifier !name body: (_))
+    (struct_specifier !name body: (_))
+    (union_specifier !name body: (_))
+    (enum_specifier !name body: (_))
+  ]
+  declarator: [
+    (type_identifier) @declaration.name
+    (pointer_declarator) @declaration.name
+    (reference_declarator) @declaration.name
+    (function_declarator) @declaration.name
+    (array_declarator) @declaration.name
+  ]) @declaration.typedef
 
 (namespace_alias_definition
   name: (namespace_identifier) @import.name
@@ -291,7 +313,8 @@ const CPP_SCOPE_QUERY = `
 
 ;; ─── Declarations — type alias (using Name = Type) ──────────────────
 (alias_declaration
-  name: (type_identifier) @declaration.name) @declaration.typedef
+  name: (type_identifier) @declaration.name
+  type: (_) @declaration.field-type) @declaration.typedef
 
 ;; ─── Declarations — method prototype in class body (forward decl) ────
 ;; Covers: class User { void save(); std::string getName(); };
@@ -356,6 +379,21 @@ const CPP_SCOPE_QUERY = `
   declarator: (pointer_declarator
     declarator: (identifier) @declaration.name)) @declaration.variable
 
+;; A pointer declaration claims a variable, even without an initializer.
+(declaration
+  declarator: (function_declarator
+    declarator: (parenthesized_declarator
+      (pointer_declarator declarator: (identifier) @declaration.name)))) @declaration.variable
+
+;; The grammar reads int (*fp)(); as two calls. A primitive type cast
+;; cannot itself be called. Do not apply this rule to callable objects.
+(expression_statement
+  (call_expression
+    function: (call_expression
+      function: (primitive_type)
+      arguments: (argument_list . (pointer_expression
+        operator: "*" argument: (identifier) @declaration.name) .)))) @declaration.variable
+
 ;; ─── Declarations — macro definitions ───────────────────────────────
 (preproc_def
   name: (identifier) @declaration.name) @declaration.macro
@@ -377,6 +415,21 @@ const CPP_SCOPE_QUERY = `
 (parameter_declaration
   type: (_) @type-binding.type
   declarator: (identifier) @type-binding.name) @type-binding.parameter
+
+;; A function pointer or reference parameter owns its name. Capture only
+;; that claim. The function's return type is not the parameter's type.
+(parameter_declaration
+  declarator: (function_declarator
+    declarator: (parenthesized_declarator [
+      (pointer_declarator declarator: (identifier) @type-binding.name)
+      (reference_declarator (identifier) @type-binding.name)
+    ]))) @type-binding.parameter
+(optional_parameter_declaration
+  declarator: (function_declarator
+    declarator: (parenthesized_declarator [
+      (pointer_declarator declarator: (identifier) @type-binding.name)
+      (reference_declarator (identifier) @type-binding.name)
+    ]))) @type-binding.parameter
 
 ;; Type bindings — reference parameter (const std::string& name)
 (parameter_declaration
@@ -428,20 +481,23 @@ const CPP_SCOPE_QUERY = `
   type: (qualified_identifier) @type-binding.type
   declarator: (identifier) @type-binding.name) @type-binding.annotation
 
-;; ─── Type bindings — pointer variable declaration ───────────────────
-;; Covers: User* ptr = new User()
+;; A pointer or reference can be declared before its class is complete.
+;; Capture the written type even without an initializer (extern Handle& ref).
 (declaration
-  type: (type_identifier) @type-binding.type
-  declarator: (init_declarator
-    declarator: (pointer_declarator
-      declarator: (identifier) @type-binding.name))) @type-binding.annotation
+  type: [(type_identifier) (qualified_identifier) (template_type)] @type-binding.type
+  declarator: [
+    (pointer_declarator declarator: (identifier) @type-binding.name)
+    (reference_declarator (identifier) @type-binding.name)
+  ]) @type-binding.annotation
 
-;; Covers: rp::C* ptr = nullptr; (the qualified twin of the rule above)
+;; An initializer wraps the same declarator in init_declarator.
 (declaration
-  type: (qualified_identifier) @type-binding.type
+  type: [(type_identifier) (qualified_identifier) (template_type)] @type-binding.type
   declarator: (init_declarator
-    declarator: (pointer_declarator
-      declarator: (identifier) @type-binding.name))) @type-binding.annotation
+    declarator: [
+      (pointer_declarator declarator: (identifier) @type-binding.name)
+      (reference_declarator (identifier) @type-binding.name)
+    ])) @type-binding.annotation
 
 ;; ─── Type bindings — auto + constructor call ────────────────────────
 ;; Covers: auto user = User("alice")
@@ -757,30 +813,20 @@ const CPP_SCOPE_QUERY = `
     scope: (_) @reference.receiver
     name: (identifier) @reference.name)) @reference.call.qualified
 
-;; Nested qualified receiver: outer::v1::Base<T>::f()
-;; tree-sitter-cpp nests this as qualified_identifier(name:
-;; qualified_identifier(scope: qualified_identifier(...), name: identifier)).
-;; Capturing the innermost receiver still gives isSuperReceiverInContext
-;; enough text to strip qualifiers/template args down to Base.
+;; Nested qualified receivers have one qualified_identifier per component.
+;; An explicit template argument wraps the final identifier in template_function.
 (call_expression
   function: (qualified_identifier
-    name: (qualified_identifier
-      scope: (_) @reference.receiver
-      name: (identifier) @reference.name))) @reference.call.qualified
-
-;; Double-nested qualified receiver: outer::v1::Base<T>::f()
-(call_expression
-  function: (qualified_identifier
-    name: (qualified_identifier
-      name: (qualified_identifier
-        scope: (_) @reference.receiver
-        name: (identifier) @reference.name)))) @reference.call.qualified
+    name: [(qualified_identifier) (template_function)]) @reference.qualified-name) @reference.call.qualified
 
 ;; ─── References — member calls (obj.method() / ptr->method()) ───────
 (call_expression
   function: (field_expression
     argument: (_) @reference.receiver
-    field: (field_identifier) @reference.name)) @reference.call.member
+    field: [
+      (field_identifier) @reference.name
+      (qualified_identifier) @reference.qualified-name
+    ])) @reference.call.member
 
 ;; Conservative operator-call support (#1636): model a + b as a
 ;; member-style operator+ lookup, and lhs << rhs as a free
@@ -802,9 +848,6 @@ const CPP_SCOPE_QUERY = `
 (call_expression
   function: (template_function
     name: (identifier) @reference.name)) @reference.call.free
-
-;; Note: Ns::func<T>() is parsed as qualified_identifier by tree-sitter-cpp,
-;; already captured by the qualified calls pattern above.
 
 ;; ─── References — field reads ───────────────────────────────────────
 (field_expression

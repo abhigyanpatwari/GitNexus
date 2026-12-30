@@ -53,6 +53,48 @@ body:
       required: true
 
   - type: textarea
+    id: who-is-hurt
+    attributes:
+      label: Who is hurt
+      description: Who is affected and how many (for example, all CLI users on Windows, or only one language)?
+    validations:
+      required: true
+
+  - type: dropdown
+    id: severity
+    attributes:
+      label: Severity
+      description: Your best guess. Maintainers confirm it and apply the matching `sev:*` label during triage.
+      options:
+        - sev:1-critical — Data loss or corruption, or a widespread outage with no workaround.
+        - sev:2-high — A core workflow is blocked for affected users with no practical workaround.
+        - sev:3-medium — A workflow is impaired, but users can still complete it with a workaround.
+        - sev:4-low — A minor inconvenience or cosmetic issue with little impact on users.
+    validations:
+      required: true
+
+  - type: markdown
+    attributes:
+      value: |
+        **Note:** `fix-now` is a separate maintainer label. It prioritizes a fix ahead of planned work, regardless of severity. You do not need to pick it.
+
+  - type: textarea
+    id: why-severity
+    attributes:
+      label: Why this severity
+      description: One or two sentences that justify the level you picked, including any workaround.
+    validations:
+      required: true
+
+  - type: textarea
+    id: done-when
+    attributes:
+      label: Done when
+      description: How will we know this is fixed? State a check someone can run.
+    validations:
+      required: true
+
+  - type: textarea
     id: reproduce
     attributes:
       label: Steps to reproduce

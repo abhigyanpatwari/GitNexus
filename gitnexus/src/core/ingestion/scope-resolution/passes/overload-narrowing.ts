@@ -13,13 +13,10 @@
  *   2. Exact-required-match wins over variadic. Variadic is detected
  *      via a `parameterTypes` entry equal to `'params'` or starting
  *      with `'params '` (C# `params` / variadic marker).
- *   3. If the arity filter empties the set AND any candidate had
- *      unknown bounds (both `parameterCount` and `requiredParameterCount`
- *      undefined), fall back to the full overload list — the empty
- *      result may be due to missing metadata rather than a real mismatch.
- *      If EVERY rejected candidate had definite arity bounds, trust the
- *      filter and return empty — the call is genuinely arity-incompatible
- *      (e.g., PHP `f(int $req, ...$rest)` called with zero args).
+ *   3. If no candidate matches, exclude explicit provider rejections from
+ *      the fallback. Keep the remaining candidates if at least one of them
+ *      lacks both `parameterCount` and `requiredParameterCount`. Otherwise
+ *      the result is empty, even if a provider-rejected candidate lacked bounds.
  *   4. If `argTypes` is present, filter further by per-slot type
  *      equality. An empty string in `argTypes[i]` means "unknown" and
  *      counts as a match. Mismatches disqualify. A non-empty typed
@@ -116,14 +113,14 @@ export interface ConversionRankFn {
 }
 
 /**
- * Optional hook bundle for narrowing extension points. Threaded in
- * from `pickOverload` / `pickImplicitThisOverload` so per-language
- * narrowing can layer in conversion-rank scoring (#1606) and
- * constraint filtering (#1579) without changing the call signature
- * at every site. Each hook is independently optional — leaving both
- * undefined preserves the legacy arity + exact-type behavior.
+ * Providers can independently refine argument binding with `providerArity`,
+ * score conversions (#1606) and filter constraints (#1579). Without hooks,
+ * `pickOverload` and `pickImplicitThisOverload` use the default arity and
+ * exact-type checks.
  */
 export interface OverloadNarrowingHookCtx {
+  /** A language can resolve argument binding that a count alone cannot express. */
+  readonly providerArity?: (definition: SymbolDefinition) => ArityVerdict | undefined;
   /** Shape-preserving per-argument sidecar aligned with `argTypes`. */
   readonly argumentTypeClasses?: ConstraintContext['argumentTypeClasses'];
   /** Conversion-rank scoring fallback (step 4b). Engages when the
@@ -182,7 +179,7 @@ export function narrowOverloads(
   argTypes: readonly string[] | undefined,
   hookCtx?: OverloadNarrowingHookCtx,
 ): { candidates: readonly SymbolDefinition[]; unresolved: boolean } {
-  const candidates = candidatesByArity(overloads, argCount);
+  const candidates = candidatesByArity(overloads, argCount, hookCtx?.providerArity);
   const ranked: RankedCandidates = argTypes?.length
     ? rankArgumentViews(candidates, argTypes, hookCtx)
     : { candidates };
@@ -238,13 +235,22 @@ export function narrowOverloads(
 export function candidatesByArity(
   overloads: readonly SymbolDefinition[],
   argCount: number | undefined,
+  providerArity?: OverloadNarrowingHookCtx['providerArity'],
 ): readonly SymbolDefinition[] {
+  let providerRejected: Set<SymbolDefinition> | undefined;
   const arityMatches: readonly SymbolDefinition[] =
     argCount === undefined
       ? overloads
       : overloads.filter((d) => {
           const max = d.parameterCount;
           const min = d.requiredParameterCount;
+          const verdict = providerArity?.(d);
+          if (verdict === 'incompatible') {
+            providerRejected ??= new Set();
+            providerRejected.add(d);
+            return false;
+          }
+          if (verdict === 'compatible') return true;
           if (max !== undefined && argCount > max) {
             // Variadic marker check is C#-specific (the 'params' keyword).
             // Other languages use their own marker — PHP uses '...' (see
@@ -265,16 +271,15 @@ export function candidatesByArity(
           return true;
         });
 
-  // When the arity filter empties the set, only fall back to the full
-  // overload list if some candidate had unknown bounds — otherwise the
-  // empty result is authoritative (every candidate definitively failed
-  // arity, e.g., PHP variadic with required-prefix called with too few
-  // args).
-  const anyUnknownBounds = overloads.some(
+  if (arityMatches.length > 0) return arityMatches;
+  // Missing bounds cannot reinstate an explicit provider rejection.
+  const providerEligible = providerRejected
+    ? overloads.filter((candidate) => !providerRejected.has(candidate))
+    : overloads;
+  const anyUnknownBounds = providerEligible.some(
     (d) => d.parameterCount === undefined && d.requiredParameterCount === undefined,
   );
-  if (arityMatches.length > 0) return arityMatches;
-  return anyUnknownBounds ? overloads : [];
+  return anyUnknownBounds ? providerEligible : [];
 }
 
 function allConversionSlotsKnown(

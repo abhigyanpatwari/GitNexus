@@ -207,7 +207,7 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
         expected: 'Array<Item>',
       },
       { manifests: [], expected: '?' },
-    ])('qualifies the imported Array with manifests $manifests', ({ manifests, expected }) => {
+    ])('qualifies the imported Array with manifests $manifests (%#)', ({ manifests, expected }) => {
       const resolver = SCOPE_RESOLVERS.get(SupportedLanguages.Swift)!;
       const provider = resolver.languageProvider;
       const fileContents = new Map([

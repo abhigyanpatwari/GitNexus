@@ -90,12 +90,13 @@ export function reconcileOwnership(
   for (const parsed of parsedFiles) {
     for (const def of parsed.localDefs) {
       const ownerId = (def as { ownerId?: string }).ownerId;
+      // Only deleted free functions need a name to update the symbol table.
+      if (ownerId === undefined && def.isDeleted !== true) continue;
       const simple = simpleQualifiedName(def);
       if (simple === undefined) continue;
 
       if (def.type === 'Method' || def.type === 'Function' || def.type === 'Constructor') {
         if (ownerId === undefined) {
-          if (def.isDeleted !== true) continue;
           const existingDef = model.symbols
             .lookupExactAll(def.filePath, simple)
             .find((candidate) => callableSignatureMatches(candidate, def));

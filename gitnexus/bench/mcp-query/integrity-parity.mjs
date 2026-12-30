@@ -5,8 +5,18 @@ const verifiedNote =
 const unverifiedNote =
   'Some reference edges have only a caller/target identity, extracted-buffer coordinates, or incomplete source provenance. Their original source-site distinctness is unverified; query deduplication is not an integrity check.';
 
-/** Compare a new receipt with its own fixture metadata before bridging a legacy baseline. */
+/** Bridge legacy baseline fields only when the fixture provides independent evidence. */
 export function parityBody(body, variant, indexes) {
+  // Older query results encoded the definition type only in the ID. Require
+  // the candidate to supply that exact type, preserving row order and raw bytes.
+  if (variant === 'baseline' && body.definitions?.length) {
+    const definitions = body.definitions.map((row) => {
+      if (Object.hasOwn(row, 'type')) return row;
+      const type = /^(Function|File):/.exec(row.id)?.[1];
+      return type ? { ...row, type } : row;
+    });
+    body = { ...body, definitions };
+  }
   if (indexes.baseline.relationshipIntegrity !== undefined) return body;
   if (variant === 'baseline') {
     assert(

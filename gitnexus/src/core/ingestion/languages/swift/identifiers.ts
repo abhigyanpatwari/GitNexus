@@ -8,3 +8,13 @@ export const canonicalName = (name: string): string =>
  * `Größe`), which ASCII classes such as `[A-Za-z_]\w*` truncate or reject.
  */
 export const SWIFT_TYPE_IDENT = String.raw`[\p{ID_Start}_][\p{ID_Continue}]*`;
+
+/**
+ * Uppercase initial, a naming convention used for Swift type evidence.
+ * A capitalized identifier can also be the name of a function.
+ */
+export function startsUppercase(name: string): boolean {
+  const [first] = canonicalName(name);
+  if (!first) return false;
+  return first === first.toUpperCase() && first !== first.toLowerCase();
+}

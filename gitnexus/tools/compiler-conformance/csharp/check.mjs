@@ -1,10 +1,8 @@
-import { runResolutionChecks } from '../check-resolution.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { copyFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { checkProjects, readProjects } from '../native/projects.mjs';
+import { runNativeChecks } from '../native/runner.mjs';
 import { compilerPath } from '../toolchain.mjs';
 
 const dotnet = compilerPath('dotnet');
@@ -40,11 +38,4 @@ function buildReporter(cwd) {
   return ({ root, names }) => JSON.parse(run(path.join(output, 'Oracle.dll'), root, ...names));
 }
 
-const projects = readProjects(new URL('./fixtures.json', import.meta.url), ['.cs']);
-const temp = mkdtempSync(path.join(tmpdir(), 'gitnexus-roslyn-'));
-try {
-  await checkProjects(projects, buildReporter(temp));
-} finally {
-  rmSync(temp, { recursive: true, force: true });
-}
-runResolutionChecks(import.meta.url);
+await runNativeChecks(import.meta.url, { extensions: ['.cs'], build: buildReporter });

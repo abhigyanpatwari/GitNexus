@@ -125,6 +125,7 @@ try {
     pool,
     { LocalBackend },
     { summarizeUnresolvedReceivers },
+    { competingBindingCoverageComplete, summarizeCompetingBindingDrops },
     { summarizeUnresolvedOverloads },
     { taintModelVersion },
   ] = await Promise.all([
@@ -133,6 +134,7 @@ try {
     import('../../src/core/lbug/pool-adapter.js'),
     import('../../src/mcp/local/local-backend.js'),
     import('../../src/core/ingestion/scope-resolution/unresolved-receivers.js'),
+    import('../../src/core/ingestion/scope-resolution/competing-binding-drops.js'),
     import('../../src/core/ingestion/scope-resolution/unresolved-overloads.js'),
     import('../../src/core/ingestion/taint/typescript-model.js'),
   ]);
@@ -176,6 +178,10 @@ try {
     indexedAt: '2026-10-06T00:00:00.000Z',
     scopeExtractionReceipt: 1,
     unresolvedReceiverMembers: summarizeUnresolvedReceivers(pipeline.resolutionOutcomes),
+    competingBindingDrops: summarizeCompetingBindingDrops(
+      pipeline.resolutionOutcomes,
+      competingBindingCoverageComplete(pipeline),
+    ),
     unresolvedOverloads: summarizeUnresolvedOverloads(
       pipeline.resolutionOutcomes,
       pipeline.resolutionOutcomes !== undefined,

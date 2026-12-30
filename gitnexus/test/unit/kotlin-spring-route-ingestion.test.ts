@@ -778,7 +778,7 @@ class VendorController : Contract {
       expect.objectContaining({
         role: 'provider',
         method: 'GET',
-        path: '/impl/contract/items',
+        path: '/impl/items',
       }),
     ]);
   });

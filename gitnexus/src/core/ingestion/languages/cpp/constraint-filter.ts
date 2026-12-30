@@ -1,5 +1,5 @@
 /**
- * Kleene 3-valued evaluator + curated 4-predicate registry +
+ * Kleene 3-valued evaluator + curated predicate registry +
  * `cppConstraintCompatibility` hook export for SFINAE / `requires`-clause
  * filtering (issue #1579).
  *
@@ -30,6 +30,7 @@ import type {
 import { classifyCppParameterType, normalizeCppTemplateArgType } from './arity-metadata.js';
 import { CPP_FUNDAMENTAL_POINTEE, stripCppSpecifiers } from './interpret.js';
 import { classifyType, type TypeClass } from './type-classifier.js';
+import { conceptSizeTest, type ConceptCondition } from './concept-conditions.js';
 import type {
   ConstraintExpr,
   CppConstraintPayload,
@@ -71,7 +72,38 @@ function templateArgumentEquality(left: string, right: string): ArityVerdict {
   return knownBuiltinType(left) && knownBuiltinType(right) ? 'incompatible' : 'unknown';
 }
 
+/** A class-like spelling might be an alias. Only decide these traits for a
+ * proven type category, preserving the distinction between void and a scalar. */
+function categoryVerdict(
+  args: readonly ConstraintArgClass[],
+  trait: 'fundamental' | 'compound' | 'scalar',
+): ArityVerdict {
+  const arg = args[0];
+  if (!arg || arg.shape?.indirection === 'unknown') return 'unknown';
+  const { typeClass, shape } = arg;
+  const pointer = shape?.indirection === 'pointer';
+  const reference = shape?.indirection === 'lvalue-ref' || shape?.indirection === 'rvalue-ref';
+  const compound = pointer || reference || typeClass === 'enum';
+  if (!compound && !isIntegralClass(typeClass) && !['floating', 'void', 'null'].includes(typeClass))
+    return 'unknown';
+  if (trait === 'scalar') {
+    return reference || (!pointer && typeClass === 'void') ? 'incompatible' : 'compatible';
+  }
+  return compound === (trait === 'compound') ? 'compatible' : 'incompatible';
+}
+
 const REGISTRY = new Map<string, AtomicEvaluator>([
+  ['is_fundamental_v', (args) => categoryVerdict(args, 'fundamental')],
+  ['is_compound_v', (args) => categoryVerdict(args, 'compound')],
+  ['is_scalar_v', (args) => categoryVerdict(args, 'scalar')],
+  [
+    'is_lvalue_reference_v',
+    (args) => unaryShapeVerdict(args, (s) => s.indirection === 'lvalue-ref'),
+  ],
+  [
+    'is_rvalue_reference_v',
+    (args) => unaryShapeVerdict(args, (s) => s.indirection === 'rvalue-ref'),
+  ],
   [
     'is_void_v',
     (args) => unaryVerdict(args, (arg) => isPlainValue(arg) && arg.typeClass === 'void'),
@@ -189,8 +221,11 @@ function classifyConstraintArg(
 
 function tokenForArg(ctx: ConstraintContext, argIdx: number): string | undefined {
   const shape = ctx.argumentTypeClasses?.[argIdx];
+  // Calls can retain a width spelling such as "long". Classify it by the
+  // normalized base and keep typeIdentity for equality and sizeof.
   if (shape?.base.startsWith('enum:')) return shape.base;
-  return ctx.argumentTypes?.[argIdx];
+  const token = ctx.argumentTypes?.[argIdx];
+  return token && shape?.base === 'int' && token === shape.typeIdentity ? shape.base : token;
 }
 
 function shapeForTemplateParam(
@@ -204,8 +239,12 @@ function shapeForTemplateParam(
 
   const paramShape = def?.parameterTypeClasses?.[argIdx];
   if (paramShape === undefined) return argShape;
-  if (paramShape.base === paramName && paramShape.indirection === 'value') return argShape;
-  return undefined;
+  if (paramShape.base !== paramName || paramShape.indirection !== 'value') return;
+  // The declared type of x in f(x) may be const U&. When the call proves
+  // deduction for a by-value parameter, T is U. Preserve pointee qualifiers.
+  if (!argShape.singleArgumentDeduction || argShape.indirection === 'unknown') return argShape;
+  if (argShape.pointerDepth) return { ...argShape, indirection: 'pointer', pointerCv: 'none' };
+  return { ...argShape, indirection: 'value', cv: 'none' };
 }
 
 /** Public surface — registered as `ScopeResolver.constraintCompatibility`. */
@@ -216,7 +255,77 @@ export function cppConstraintCompatibility(
 ): ArityVerdict {
   const payload = def.templateConstraints as CppConstraintPayload | undefined;
   if (payload === undefined) return 'unknown';
+  // A false local concept rejects a candidate even when a non-type
+  // parameter prevents ordering. Raw trailing trait names lose their
+  // qualifiers in the payload and cannot establish a verdict by name.
+  if (
+    payload.trailingClause &&
+    evaluate(payload.trailingClause, payload, ctx, def, 'local') === 'incompatible'
+  )
+    return 'incompatible';
   return evaluate(payload.expr, payload, ctx, def);
+}
+
+/** Keeping a candidate with an unknown guard is safe. Promoting it because
+ * of that guard would claim, for example, to know a record's ABI layout. */
+export function hasUnknownConceptGuard(
+  def: SymbolDefinition,
+  payload: CppConstraintPayload,
+  ctx: ConstraintContext,
+): boolean {
+  const unknown = (expr: ConstraintExpr): boolean => {
+    // A proven alternative makes the other guards irrelevant, even inside
+    // a conjunction with a shared requirement we cannot evaluate.
+    if (expr.kind === 'or' && evaluate(expr, payload, ctx, def) === 'compatible') return false;
+    if (expr.kind === 'and' || expr.kind === 'or') return expr.children.some(unknown);
+    if (expr.kind !== 'atomic') return false;
+    const kind = expr.condition?.kind;
+    return (kind === 'size' || kind === 'trait') && evaluate(expr, payload, ctx, def) === 'unknown';
+  };
+  return unknown(payload.expr) || (!!payload.trailingClause && unknown(payload.trailingClause));
+}
+
+/** A disjunction can be proven even when one of its branches requires substitution. */
+export function provenCppConstraints(def: SymbolDefinition, ctx: ConstraintContext): boolean {
+  const data = def.templateConstraints as CppConstraintPayload;
+  if (!data.constraintOrder) return false;
+  const trailingOnly = data.expr.kind === 'unknown';
+  const proven = (expr: ConstraintExpr) => evaluate(expr, data, ctx, def) === 'compatible';
+  return (
+    (trailingOnly || proven(data.expr)) && (!data.trailingClause || proven(data.trailingClause))
+  );
+}
+
+function evaluateConceptCondition(
+  condition: ConceptCondition,
+  arg: ConstraintArgClass,
+): ArityVerdict {
+  if (condition.kind === 'opaque') return 'unknown';
+  if (condition.kind === 'trait') return REGISTRY.get(condition.name)?.([arg]) ?? 'unknown';
+  const result =
+    condition.kind === 'size' ? conceptSizeTest(condition, arg.shape) : condition.value;
+  if (result === undefined) return 'unknown';
+  return result ? 'compatible' : 'incompatible';
+}
+
+/** Short-circuit on decisive evidence, even if another operand is unknown. */
+function evaluateLogical(
+  expr: Extract<ConstraintExpr, { kind: 'and' | 'or' | 'not' }>,
+  verdict: (child: ConstraintExpr) => ArityVerdict,
+): ArityVerdict {
+  if (expr.kind === 'not') {
+    const value = verdict(expr.child);
+    if (value === 'unknown') return 'unknown';
+    return value === 'compatible' ? 'incompatible' : 'compatible';
+  }
+  const decisive = expr.kind === 'and' ? 'incompatible' : 'compatible';
+  let result: ArityVerdict = expr.kind === 'and' ? 'compatible' : 'incompatible';
+  for (const child of expr.children) {
+    const value = verdict(child);
+    if (value === decisive) return decisive;
+    if (value === 'unknown') result = 'unknown';
+  }
+  return result;
 }
 
 function evaluate(
@@ -224,42 +333,27 @@ function evaluate(
   payload: CppConstraintPayload,
   ctx: ConstraintContext,
   def?: SymbolDefinition,
+  predicates: 'all' | 'local' = 'all',
 ): ArityVerdict {
   switch (expr.kind) {
     case 'unknown':
       return 'unknown';
     case 'atomic': {
-      const evaluator = REGISTRY.get(expr.name);
+      if (expr.condition) {
+        const arg = resolveTemplateParamConstraintArg(expr.args[0], payload, ctx, def);
+        return evaluateConceptCondition(expr.condition, arg);
+      }
+      const evaluator = predicates === 'all' ? REGISTRY.get(expr.name) : undefined;
       if (evaluator === undefined) return 'unknown';
       const classes = expr.args.map((paramName) =>
         resolveTemplateParamConstraintArg(paramName, payload, ctx, def),
       );
       return evaluator(classes);
     }
-    case 'and': {
-      let result: ArityVerdict = 'compatible';
-      for (const child of expr.children) {
-        const v = evaluate(child, payload, ctx, def);
-        if (v === 'incompatible') return 'incompatible';
-        if (v === 'unknown') result = 'unknown';
-      }
-      return result;
-    }
-    case 'or': {
-      let result: ArityVerdict = 'incompatible';
-      for (const child of expr.children) {
-        const v = evaluate(child, payload, ctx, def);
-        if (v === 'compatible') return 'compatible';
-        if (v === 'unknown') result = 'unknown';
-      }
-      return result;
-    }
-    case 'not': {
-      const v = evaluate(expr.child, payload, ctx, def);
-      if (v === 'compatible') return 'incompatible';
-      if (v === 'incompatible') return 'compatible';
-      return 'unknown';
-    }
+    case 'and':
+    case 'or':
+    case 'not':
+      return evaluateLogical(expr, (child) => evaluate(child, payload, ctx, def, predicates));
   }
 }
 
@@ -344,6 +438,7 @@ function unwrapConstraintArg(
       const cv = qualifierAfterDeduction(pointeeCv(argShape, remDepth), unwrap.qualifiers);
       const peeledShape: ParameterTypeClass = {
         base: argShape.base,
+        typeIdentity: argShape.typeIdentity,
         cv,
         indirection: remDepth > 0 ? 'pointer' : 'value',
         pointerDepth: remDepth,
@@ -383,6 +478,7 @@ function unwrapReferenceArgument(
   return {
     ...classifyConstraintArg(token, {
       base: shape.base,
+      typeIdentity: shape.typeIdentity,
       cv,
       indirection: shape.pointerDepth ? 'pointer' : 'value',
       pointerDepth: shape.pointerDepth,

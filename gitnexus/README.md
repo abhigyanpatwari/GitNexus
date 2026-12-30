@@ -335,7 +335,10 @@ gitnexus update                  # Install the latest published GitNexus (`npm i
 
 # Direct graph queries — the same tools the MCP server exposes, no MCP daemon needed
 gitnexus query "<concept>"                                    # Process-grouped hybrid search
+gitnexus query "buffer flush" --compact -l 2                  # First two distinct files, one pointer each
 gitnexus context <symbol> [--uid <uid> | --file <path>]       # 360° symbol view; flags disambiguate a shared name
+gitnexus context FrameReader.flushBuffer --compact --file frame.ts  # Preview up to three entries per group
+gitnexus status --compact --repo example                      # Check the registered index and search capabilities
 gitnexus impact <symbol> [--uid <uid> | --file <path> | --kind <kind>]  # Blast radius; flags disambiguate a shared name
 gitnexus trace [from] [to] [--from-uid <uid>] [--to-uid <uid>]  # Shortest directed path; a UID flag replaces its name
 gitnexus detect-changes          # Map the working-tree diff to affected symbols and execution flows
@@ -408,6 +411,52 @@ projects:
 `sync_interval_minutes` must be an integer of at least `5`. `local_path` must be an absolute path without traversal; each remote is cloned below it as `host/namespace/repo`, preventing same-basename repositories from colliding. `remote_urls` may use SSH SCP form (`git@host:owner/repo.git`) or HTTPS (`https://host/owner/repo.git`). Hosts are limited to github.com, gitlab.com, and gitee.com unless listed in top-level `allowed_hosts` (exact DNS names, no wildcards). The published CLI image includes `openssh-client` so SSH remotes can clone; mount keys and `known_hosts` yourself. An invalid `watch_config.yml` skips auto-sync immediately with the validation error. `repo_git_timeout` applies to each repo clone/pull and defaults to `10s`; a bare number such as `10` is interpreted as seconds, while `10000ms`, `10s`, and `1m` keep their explicit units. It must not exceed one hour or `sync_interval_minutes`, whichever is smaller — so a bare `600000` is rejected, because it means 600000 seconds rather than milliseconds. `analyze_timeout` applies to each isolated analysis worker and defaults to half of `sync_interval_minutes`, but it is independent of polling and may be longer, up to Node's timer limit (`2147483647ms`). A `5` minute poll with `analyze_timeout: 30m` is valid. Auto-sync analysis honors the cloned repo's `.gitnexusrc` embeddings settings; the CLI image still needs `GITNEXUS_EMBEDDING_URL` or a bind-mounted embedding stack because npm is stripped. A tick that arrives while the previous loop is active never overlaps it: ticks coalesce into one immediate follow-up run, which pulls and analyzes the newest commit. If the parent times out and leaves that worker running, the follow-up is deferred to the next interval so a leftover lock holder is not counted as a hard analyze failure. Timeout and `auto-sync stop` request safe cancellation; a worker already in native work exits after it returns to a JS-visible safe point. While waiting, auto-sync reports `cancelling` or `stopping` and keeps its ownership files so another auto-sync cannot take over. The parent waits up to 5 seconds for the worker to exit; after that it stops waiting, releases its ownership files, and leaves the worker to finish and exit on its own rather than killing it mid-write. `auto-sync stop` uses this same control path on macOS and Windows.
 
 `pdg` is configured per project. `pdg: true` builds and maintains the full CFG, control-dependence, reaching-definition, and taint layers on both initial and incremental analyses. Auto-sync requests staged atomic incremental publication where the analyzer supports it: the old graph remains available to readers until the replacement succeeds, and analysis errors are recorded while the old graph remains intact. Unsupported paths retain the analyzer's existing in-place behavior. Untouched configs that omit `pdg` preserve the existing index mode and cannot silently strip PDG data. Do not paste `pdg: false` from this example onto an existing watch file unless you intend to drop PDG. An explicit `pdg: false` disables PDG and emits a warning before a successful rebuild removes those layers. `overwrite_local_changes` defaults to `false`; a dirty local clone is skipped with an error log, while `true` allows branch fallback to replace local changes and additionally discards untracked files and directories in the clone after checkout — ignored paths, including GitNexus's own `.gitnexus/` storage, are preserved. `max_concurrency` defaults to `1` and is capped at runtime by `floor(availableMemoryGB / 2)` with a minimum of `1`; the effective value is printed at the start of each loop. Each analysis worker's heap cap is the machine-wide cap divided by the number of repositories analyzed in parallel, so concurrent workers share one memory budget instead of each claiming the whole machine. `analyze_failure_threshold` defaults to `3`, must be at least `2`, and pauses repeated failures only for the same repo branch, commit, and requested PDG mode; a new commit, a PDG mode change, or `gitnexus auto-sync reset` clears the block and allows analysis again. Repositories are registered and added to groups by their full remote identity (`host/namespace/repo`), so repositories with the same basename remain distinct. Use `branches` to try branches in order; legacy `branch` remains supported, but the two fields cannot be set together. If all branches are unavailable or time out, watch logs an error, records the repo status, and skips that repo for the loop. Leave `group_name` empty or omit it to skip group add/sync for that project; otherwise create the group first with `gitnexus group create <name>`. `$GITNEXUS_HOME/watch/project_commit_info.txt` is for inspection only; GitNexus stores machine state separately in `$GITNEXUS_HOME/watch/auto-sync-state.json`.
+
+For JavaScript and TypeScript HTTP wrappers, list their identifiers in the group's `group.yaml`.
+The following setting lets `gitnexus group sync` match calls such as `request.get('/api/users')`
+and `http.post('/orders')` to routes in other repositories.
+
+```yaml
+detect:
+  http_client_aliases: [request, http]
+```
+
+The list defaults to empty. Aliases match by name across the group for `get`, `post`, `put`,
+`patch` and `delete` calls with a string or template literal. Choose names that are specific
+to HTTP clients to avoid counting unrelated calls. Built-in client detection still applies.
+
+Socket.IO detection is opt-in. In the group's `group.yaml`, map the JavaScript or TypeScript
+server source file (group member path + repo-relative file) to its public origin:
+
+```yaml
+detect:
+  socketio: true
+socketio_servers:
+  relay/src/server.ts: https://events.example
+```
+
+Run `gitnexus group sync <name>`. Incoming events link Python, JavaScript and TypeScript client emits to
+server-side socket listeners. Outgoing events link server broadcasts to JavaScript and TypeScript
+client listeners, including registrations in React effects. Each exact match
+uses the event name, direction, server origin and namespace. Group impact uses
+the indexed file UID for each endpoint.
+
+This detector supports literal event names, a single raw Socket.IO `Server`
+per configured server file (`new Server()`, `new Server(portLiteral)` or
+`new Server(httpServer)` with a stable Node HTTP(S) `createServer` binding),
+inline connection handlers, and the default namespace or literal `server.of('/jobs')`.
+The client origin comes from a literal Python `client.connect(...)` or TypeScript
+`io('https://events.example/jobs')`. An inline options object containing recognized
+options such as `{ reconnection: true }` also preserves this match. An unknown
+options object or a spread may change the transport path and leaves the contract
+unmatched. Ambiguous origins also leave the client contract
+unmatched. JavaScript and TypeScript support named and default client imports
+and treat `emitWithAck` as a send. Room sends via `.to(...)` and
+`socket.broadcast.emit` identify possible recipients within the namespace.
+The detector cannot establish room membership or actual delivery. It skips
+`connect`, `disconnect` and catch-all `onAny` handlers, which have no specific
+application event to match. Custom transport paths and NestJS decorators
+remain unsupported.
 
 GraphQL contract matching is opt-in in the group's `group.yaml`:
 
@@ -619,11 +668,18 @@ Installed automatically by both `gitnexus analyze` (per-repo) and `gitnexus setu
 
 ## Release candidates
 
-Stable releases publish to the default `latest` dist-tag. When a pull request
-with non-documentation changes merges into `main`, an automated workflow also
-publishes a prerelease build under the `rc` dist-tag, so early adopters can
-try in-flight fixes without waiting for the next stable cut. (Docs-only
-merges are skipped.)
+A merge to `main` does not publish a package. Run `npm view gitnexus dist-tags`
+to see which versions are available on npm.
+
+- **Stable (`latest`)** — Maintainers trigger a stable release by pushing a
+  `vX.Y.Z` tag. To check whether a fix has shipped, look up the version shown
+  under `latest` in the [release notes](https://github.com/abhigyanpatwari/GitNexus/releases).
+  To keep that version, replace `X.Y.Z` in `npm install -g gitnexus@X.Y.Z`
+  with the exact version number.
+- **Release candidate (`rc`)** — Maintainers manually start the
+  [Publish workflow](https://github.com/abhigyanpatwari/GitNexus/blob/main/.github/workflows/publish.yml)
+  on `main` to test changes before a stable release. Publishing an RC leaves
+  `latest` unchanged.
 
 ```bash
 # Try the latest release candidate (pre-stable — may change at any time)
@@ -632,13 +688,9 @@ npm install -g gitnexus@rc
 npx gitnexus@rc analyze
 ```
 
-Release-candidate versions follow the standard semver prerelease format
-`X.Y.Z-rc.N`, where `X.Y.Z` is the next stable target (bumped from the
-current `latest` by patch by default; `minor` or `major` when kicking off a
-bigger cycle) and `N` increments per published rc. Example sequence:
-`1.6.2-rc.1`, `1.6.2-rc.2`, …, then once `1.6.2` ships stable,
-`1.6.3-rc.1`. See the [Releases page](https://github.com/abhigyanpatwari/GitNexus/releases)
-for the full list; stable `latest` is unaffected.
+In `X.Y.Z-rc.N`, `X.Y.Z` is the target version and `N` identifies the candidate.
+The [release process](https://github.com/abhigyanpatwari/GitNexus/blob/main/CONTRIBUTING.md#releases)
+explains how maintainers select the target and which checks run before publication.
 
 ## Update notifications
 
@@ -847,6 +899,14 @@ runtime dependencies Windows does not ship by default:
    <https://aka.ms/vs/17/release/vc_redist.x64.exe>
 2. **OpenSSL 3** — install it as a system runtime so `libssl-3-x64.dll` and
    `libcrypto-3-x64.dll` resolve without borrowing them from another application.
+   It must be a **3.x** release: OpenSSL 4 ships `libssl-4-x64.dll` and
+   `libcrypto-4-x64.dll`, which the extension does not load. Check the package
+   version before you install it. For example, `winget install ShiningLight.OpenSSL.Light`
+   installs the latest release, which may be 4.x.
+
+To check, run `where.exe libssl-3-x64.dll libcrypto-3-x64.dll` in a new terminal:
+it should print a path for each file. `gitnexus doctor` runs the same check
+when the extension fails to load, and names any OpenSSL 3 DLL it cannot find.
 
 The redistributable alone is **not** sufficient. Do not prepend a third-party
 application directory (including Git for Windows) to `PATH` to pick up those DLLs.

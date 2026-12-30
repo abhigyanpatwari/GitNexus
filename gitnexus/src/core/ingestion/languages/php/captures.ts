@@ -50,6 +50,9 @@ import {
   synthesizeReceiverChainCapture,
 } from '../../utils/receiver-chain-captures.js';
 import { phpSubscriptSelectsElement } from './index-operand.js';
+import { unwrapTransparentReceiver } from '../../utils/call-analysis.js';
+import { asciiLowerCase } from './qualified-function.js';
+import { classifyUntypedMethodReturn } from '../../utils/untyped-method-return.js';
 import { splitNamespaceUseDeclaration } from './import-decomposer.js';
 import { computePhpArityMetadata } from './arity-metadata.js';
 import { phpMethodConfig } from '../../method-extractors/configs/php.js';
@@ -114,7 +117,135 @@ const PHP_CALLABLE_CAPTURE_OPTIONS = {
   },
 } as const;
 
-/** Declaration anchors that carry function-like arity metadata. */
+const PHP_NESTED_SCOPE_TYPES = new Set([
+  ...PHP_CALLABLE_CAPTURE_OPTIONS.functionNodeTypes,
+  'class_declaration',
+  'anonymous_class',
+]);
+
+const PHP_RETURN_BLOCKS = new Set(['compound_statement', 'colon_block']);
+const PHP_HERITAGE_DECLARATIONS = new Set([
+  'class_declaration',
+  'trait_declaration',
+  'interface_declaration',
+]);
+
+function phpEnclosingClassName(fnNode: SyntaxNode): SyntaxNode | null {
+  let cur = fnNode.parent;
+  while (cur !== null) {
+    if (cur.type === 'class_declaration') return cur.childForFieldName('name');
+    if (cur.type === 'anonymous_class' || cur.type === 'trait_declaration') return null;
+    cur = cur.parent;
+  }
+  return null;
+}
+
+export function phpNamespaceOf(node: SyntaxNode): string {
+  let root = node;
+  while (root.parent && root.parent.type !== 'program') {
+    root = root.parent;
+    if (root.type === 'namespace_definition') return root.childForFieldName('name')?.text ?? '';
+  }
+  for (let prev = root.previousNamedSibling; prev; prev = prev.previousNamedSibling) {
+    if (prev.type === 'namespace_definition') return prev.childForFieldName('name')?.text ?? '';
+  }
+  return '';
+}
+
+function phpConstructsOwner(expr: SyntaxNode, className: SyntaxNode | null): boolean {
+  if (!className || expr.type !== 'object_creation_expression') return false;
+  const ctor = expr.namedChild(0);
+  if (!ctor) return false;
+  const name = asciiLowerCase(ctor.text);
+  const local = asciiLowerCase(className.text);
+  if (ctor.type === 'name') return name === 'self' || name === local;
+  if (ctor.type === 'relative_name') return name === `namespace\\${local}`;
+  if (ctor.type !== 'qualified_name' || !name.startsWith('\\')) return false;
+  const namespace = asciiLowerCase(phpNamespaceOf(className));
+  return name.slice(1) === [namespace, local].filter(Boolean).join('\\');
+}
+
+function phpReturnsCurrentClass(expr: SyntaxNode, bound: boolean): boolean {
+  if (expr.type === 'variable_name') return bound && expr.text === '$this';
+  const ctor = expr.type === 'object_creation_expression' ? expr.namedChild(0) : null;
+  return ctor?.type === 'name' && asciiLowerCase(ctor.text) === 'static';
+}
+
+function phpDelegatesToParent(expr: SyntaxNode, methodName: string): boolean {
+  if (expr.type !== 'scoped_call_expression') return false;
+  const scope = expr.childForFieldName('scope');
+  const name = expr.childForFieldName('name');
+  return (
+    scope?.type === 'relative_scope' &&
+    asciiLowerCase(scope.text) === 'parent' &&
+    name?.type === 'name' &&
+    asciiLowerCase(name.text) === methodName &&
+    expr.childForFieldName('arguments')?.namedChild(0)?.type !== 'variadic_placeholder'
+  );
+}
+
+function phpReturnBranchArms(stmt: SyntaxNode): SyntaxNode[] | null {
+  if (stmt.type !== 'if_statement') return null;
+  const first = stmt.childForFieldName('body');
+  const arms = stmt.childrenForFieldName('alternative');
+  if (!first || arms.at(-1)?.type !== 'else_clause') return null;
+  const bodies = arms.map((arm) => arm.childForFieldName('body'));
+  return bodies.every((body) => body !== null) ? [first, ...bodies] : null;
+}
+
+function phpMethodYields(body: SyntaxNode): boolean {
+  return body.descendantsOfType('yield_expression').some((expr) => {
+    let owner = expr.parent;
+    while (owner && owner.id !== body.id && !PHP_NESTED_SCOPE_TYPES.has(owner.type))
+      owner = owner.parent;
+    return owner?.id === body.id;
+  });
+}
+
+function classifyPhpUntypedMethodReturn(fnNode: SyntaxNode, methodName: string | undefined) {
+  const native = fnNode.childForFieldName('return_type');
+  const className = phpEnclosingClassName(fnNode);
+  if (native && (!className || asciiLowerCase(native.text) !== asciiLowerCase(className.text)))
+    return undefined;
+  const unknown = native ? undefined : 'unknown';
+  const body = fnNode.childForFieldName('body');
+  if (!body || !methodName || phpMethodYields(body)) return unknown;
+  const name = asciiLowerCase(methodName);
+  const bound = !fnNode.namedChildren.some((child) => child.type === 'static_modifier');
+  const kind = classifyUntypedMethodReturn(body, {
+    nestedScopeTypes: PHP_NESTED_SCOPE_TYPES,
+    blockTypes: PHP_RETURN_BLOCKS,
+    returnNodeType: 'return_statement',
+    unwrapReturnExpr: (ret) => {
+      const value = ret.namedChild(0);
+      return value && unwrapTransparentReceiver(value);
+    },
+    isSelfExpr: (expr) => phpReturnsCurrentClass(expr, bound),
+    isSelfConstructionExpr: (expr) => phpConstructsOwner(expr, className),
+    isSuperCallExpr: (expr) => phpDelegatesToParent(expr, name),
+    extractExhaustiveBranchArms: phpReturnBranchArms,
+  });
+  if (native && kind !== 'self') return undefined;
+  return kind ?? unknown;
+}
+
+function attachPhpMethodReturn(grouped: Record<string, Capture>, fnNode: SyntaxNode): void {
+  const anchor = grouped['@declaration.method'];
+  const returnType = fnNode.childForFieldName('return_type')?.text;
+  const untypedReturnKind = classifyPhpUntypedMethodReturn(
+    fnNode,
+    grouped['@declaration.name']?.text,
+  );
+  if (!anchor || (!untypedReturnKind && !returnType)) return;
+  grouped['@declaration.method'] = {
+    ...anchor,
+    declaration: {
+      ...(returnType && { returnType }),
+      ...(untypedReturnKind && { untypedReturnKind }),
+    },
+  };
+}
+
 const FUNCTION_DECL_TAGS = ['@declaration.method', '@declaration.function'] as const;
 
 /** tree-sitter-php node types that the method extractor accepts. */
@@ -425,6 +556,7 @@ export function emitPhpScopeCaptures(
             JSON.stringify(arity.parameterTypes),
           );
         }
+        if (declTag === '@declaration.method') attachPhpMethodReturn(grouped, fnNode);
       }
     }
 
@@ -565,7 +697,7 @@ function synthesizePhpTreeWalkCaptures(root: SyntaxNode): {
   const docProperties: CaptureMatch[] = [];
   const docPropertyAnchorIds = new Set<number>();
   walkNamedTree(root, (node) => {
-    if (node.type === 'class_declaration' || node.type === 'trait_declaration') {
+    if (PHP_HERITAGE_DECLARATIONS.has(node.type)) {
       emitPhpHeritageReferences(node, inheritance);
     } else if (node.type === 'property_declaration') {
       emitPhpDocPropertyBinding(node, docProperties, docPropertyAnchorIds);
@@ -575,30 +707,20 @@ function synthesizePhpTreeWalkCaptures(root: SyntaxNode): {
 }
 
 /**
- * Emit `@reference.inherits` for the heritage of one `class_declaration` or
- * `trait_declaration`.
- *
- * Scope matches the legacy PHP heritage query (tree-sitter-queries.ts
- * PHP_QUERIES extends / implements / trait-use captures):
- *
- *   1. `class_declaration` > `base_clause` > [(name) (qualified_name)] — extends
- *   2. `class_declaration` > `class_interface_clause` > [(name) (qualified_name)] — implements
- *   3. `class_declaration` body `use_declaration` > [(name) (qualified_name)] — trait use
- *   4. `trait_declaration` body `use_declaration` > [(name) (qualified_name)] — trait use
- *
- * The EXTENDS-vs-IMPLEMENTS split is decided downstream from the resolved
- * target's symbol kind (`preEmitInheritanceEdges`: `Interface` → IMPLEMENTS,
- * else EXTENDS), so all bases emit the same `inherits` kind here. The base
- * lookup name is normalized to its bare simple identifier (`Foo\Bar\Base` →
- * `Base`) to match the V1 simple-name `findClassBindingInScope` contract.
- *
- * NOTE (#1951 trait-use parity): a PHP `use Trait;` is emitted as an IMPLEMENTS
- * edge — `preEmitInheritanceEdges` (run.ts) maps a
- * resolved `Interface` OR `Trait` target to IMPLEMENTS (`type === 'Interface'
- * || type === 'Trait' ? 'IMPLEMENTS' : 'EXTENDS'`), so `use Trait` resolves to
- * IMPLEMENTS on both the legacy and registry-primary paths.
+ * Interface parents use EXTENDS. For class and trait declarations, the
+ * inheritance pass selects EXTENDS or IMPLEMENTS from the resolved target.
  */
 function emitPhpHeritageReferences(node: SyntaxNode, out: CaptureMatch[]): void {
+  if (node.type === 'interface_declaration') {
+    const bases = findNamedChild(node, 'base_clause');
+    if (bases) {
+      const parents: CaptureMatch[] = [];
+      emitPhpBaseNames(bases, parents);
+      const kind = syntheticCapture('@reference.heritage-kind', bases, 'EXTENDS');
+      for (const parent of parents) out.push({ ...parent, '@reference.heritage-kind': kind });
+    }
+    return;
+  }
   if (node.type === 'class_declaration') {
     // extends: single base_clause child carrying one base name.
     const baseClause = findNamedChild(node, 'base_clause');

@@ -290,7 +290,7 @@ describe('Spring method-path reader: ingestion routes and shared types', () => {
       );
       assert.deepEqual(
         method.routes.flatMap((route) => (route.pathOperands ? [route.pathOperands] : [])),
-        reference ? [[{ kind: 'ref', name: reference }]] : [],
+        reference ? [[{ kind: 'ref', name: reference, javaOwner: 'A' }]] : [],
       );
     });
   }

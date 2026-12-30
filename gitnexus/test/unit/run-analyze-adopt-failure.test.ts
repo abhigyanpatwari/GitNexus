@@ -53,6 +53,7 @@ import { runFullAnalysis } from '../../src/core/run-analyze.js';
 import { resolveAnalyzerRunnerIdentity } from '../../src/core/analyzer-identity.js';
 import { resolveParseCacheIdentity } from '../../src/core/parse-cache-identity.js';
 import { createTempDir } from '../helpers/test-db.js';
+import { processCoverageFor } from '../helpers/process-coverage.js';
 import { CLASS_FRAMEWORK_ANNOTATIONS_FEATURE } from '../../src/core/analysis-features.js';
 
 describe('fast-path restamp failure modes (#2364 F3)', () => {
@@ -128,6 +129,7 @@ describe('fast-path restamp failure modes (#2364 F3)', () => {
       },
       runnerIdentity,
       parseCacheIdentity: { base: parseIdentity.identity.base },
+      ...processCoverageFor(),
       graphCompaction: { version: 1, compactBytes, incrementalWrites: 0 },
     });
     await rmCtx.realSaveMeta!(flat.storagePath, metaFor('main'));

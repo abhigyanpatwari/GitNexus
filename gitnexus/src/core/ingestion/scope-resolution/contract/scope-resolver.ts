@@ -286,7 +286,10 @@
  */
 
 import type { DecorationStripper } from '../scope/walkers.js';
-import type { SourceBindingRecorder } from '../source-binding-resolution.js';
+import type {
+  SourceBindingRecorder,
+  SourceBindingResolution,
+} from '../source-binding-resolution.js';
 import type {
   NameLookupOptions,
   BindingRef,
@@ -432,6 +435,11 @@ export type ElementAccessRoute =
       readonly markMemberlessElement?: () => void;
       /** Member selected directly on this indexed value, when validating the final subscript. */
       readonly selectedMember?: string;
+      /** Per-step output for a subscript whose result is known by identity.
+       * Its spelling alone can select a different class at the container. */
+      readonly elementResult?: {
+        binding?: { readonly definition: SymbolDefinition; readonly scope: ScopeId };
+      };
       /** An independent walk already checked the operand using established
        * container types. A candidate from a heuristic cannot reject it again. */
       readonly operandChecked?: boolean;
@@ -802,6 +810,14 @@ export interface ScopeResolver {
     def: SymbolDefinition,
     ctx: ConstraintContext,
   ) => ArityVerdict;
+
+  /** Break a tie only after ordinary and argument-dependent lookup have
+   * combined their candidates and conversion ranking has completed.
+   * Return a member of this set, or undefined to preserve ambiguity. */
+  readonly selectMostConstrained?: (
+    candidates: readonly SymbolDefinition[],
+    ctx: ConstraintContext,
+  ) => SymbolDefinition | undefined;
 
   /**
    * Optional per-language specialization selector for parameterized class
@@ -1389,6 +1405,18 @@ export interface ScopeResolver {
   readonly wildcardReexportExcludedNames?: ReadonlySet<string>;
 
   /**
+   * Check whether another file can replace a host receiver in the caller's
+   * program. Built once per pass, after the optional scope seal. Property
+   * dispatch checks lexical bindings first. Without this hook any top-level
+   * declaration keeps the receiver eligible for dispatch.
+   */
+  readonly createGlobalReceiverLookup?: (
+    files: readonly ParsedFile[],
+    indexes: ScopeResolutionIndexes,
+    resolutionConfig: unknown,
+  ) => (caller: ParsedFile, name: string) => boolean;
+
+  /**
    * Veto for a single `allowGlobalFreeCallFallback` guess.
    *
    * The fallback picks a callable because its SIMPLE NAME is unique in the
@@ -1466,6 +1494,10 @@ export interface ScopeResolver {
    * regression).
    */
   readonly freeCallsRequireInstanceOwnership?: boolean;
+
+  /** Apply the resolver's language-specific arity verdict to cross-file functions
+   * before selecting the target of a free call. */
+  readonly checkCrossFileFunctionArity?: boolean;
 
   /** Whether an unqualified call inside a type may dispatch to an inherited
    * instance method. Languages such as Swift allow implicit-self lookup,
@@ -1673,7 +1705,7 @@ export interface ScopeResolver {
    * Opting in is per-language ON PURPOSE rather than universal, for two
    * reasons. Correctness: `bare` would mistype `stat(&st).field` in C,
    * where a struct and a function may share a name and the free call is
-   * NOT a construction. Evidence: PHP, Swift, Dart and Kotlin already
+   * NOT a construction. Evidence: PHP, Swift and Dart already
    * resolve this shape through their own capture-side paths (verified
    * per language — the receiver typing here changed nothing for them),
    * so they stay unwired rather than carrying a redundant declaration.
@@ -1912,6 +1944,16 @@ export interface ScopeResolver {
     readonly nonCallableFound: boolean;
     readonly blockScopeDeclFound: boolean;
   };
+
+  /**
+   * After merging ordinary and argument-dependent lookup, let the provider
+   * combine declarations it can prove refer to one callable. Preserve
+   * overloads and ambiguous definitions for the normal narrowing pass.
+   */
+  readonly collapseCallableRedeclarations?: (
+    defs: readonly SymbolDefinition[],
+    scopes: ScopeResolutionIndexes,
+  ) => readonly SymbolDefinition[];
 
   /**
    * Optional resolver for a module-qualified FREE call — a call written with
@@ -2233,6 +2275,12 @@ export interface ScopeResolver {
     site: ReferenceSite,
     scopes: ScopeResolutionIndexes,
   ) => { readonly def: SymbolDefinition; readonly declaredSpelling: string } | undefined;
+  /** A rejected override cannot produce a value for a following member access. */
+  readonly isMethodReturnUnavailable?: (
+    method: SymbolDefinition,
+    scopes: ScopeResolutionIndexes,
+    model: SemanticModel,
+  ) => boolean;
 
   /** Source identity of a call whose result is this site's immediate receiver.
    * Captured from the AST, never inferred by comparing expression strings.
@@ -2806,8 +2854,13 @@ export interface ScopeResolver {
       /** Observe the source declaration at the provider's actual decision,
        * before runtime target expansion or graph edge deduplication. */
       readonly recordSourceBinding?: SourceBindingRecorder;
+      /** Final declaration selection for the source sites this provider requested. */
+      readonly sourceBindings?: ReadonlyMap<ReferenceSite, SourceBindingResolution>;
     },
   ) => void;
+
+  /** Select exact references whose binding is needed even when graph edges are streamed. */
+  readonly postResolutionBindingSites?: (files: readonly ParsedFile[]) => Iterable<ReferenceSite>;
 
   /**
    * Optional post-resolution pass: emit CALLS edges for member-call sites

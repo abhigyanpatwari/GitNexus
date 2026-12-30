@@ -17,6 +17,7 @@ import type { NodeLabel, ParsedFile, ScopeId } from 'gitnexus-shared';
 import { EdgeConfidence, SupportedLanguages } from 'gitnexus-shared';
 import {
   bindGlobalDeclarations,
+  createGlobalReceiverLookup,
   projectNameFallback,
   rememberDeclarationProjects,
 } from './global-declarations.js';
@@ -33,6 +34,7 @@ import {
 } from './call-arguments.js';
 import { resolveTsFunctionOverload } from './function-overloads.js';
 import { representativeUnionOwner } from './union-receiver.js';
+import { resolveLiteralReceiverMember } from './receiver-binding.js';
 import { suppressDestructuredReceiver } from './destructured-receiver.js';
 import { populateTsRangeBindings } from './range-bindings.js';
 import { canonicalizeEcmaWorkspaceBindings } from './canonicalize-bindings.js';
@@ -133,7 +135,9 @@ const typescriptScopeResolver: ScopeResolver = {
     indexTsSignatures(files, indexes);
   },
   isGlobalNameFallbackPlausible: projectNameFallback,
+  createGlobalReceiverLookup,
   selectReceiverTypeOwner: representativeUnionOwner,
+  resolveDeclaredReceiverMember: resolveLiteralReceiverMember,
   interfaceMembersAreTypeOnly: true,
   suppressReceiverLookup: suppressDestructuredReceiver,
   resolveReceiverMember: (...args) =>

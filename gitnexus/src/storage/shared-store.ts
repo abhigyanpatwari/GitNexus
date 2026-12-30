@@ -88,7 +88,14 @@ const hasLinkedWorktrees = (commonDir: string): boolean => {
   const rel = path.relative(parent, worktrees);
   if (rel.startsWith('..') || path.isAbsolute(rel)) return false;
   try {
-    return fs.readdirSync(worktrees).length > 0;
+    return fs.readdirSync(worktrees).some((entry) => {
+      const reason = readFileIn(path.join(worktrees, entry), 'locked');
+      return !(
+        reason &&
+        'text' in reason &&
+        reason.text.trim() === 'gitnexus temporary index source'
+      );
+    });
   } catch {
     return false;
   }

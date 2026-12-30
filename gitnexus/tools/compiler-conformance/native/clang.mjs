@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join, normalize } from 'node:path';
-import { compilerDiagnostics, diagnosticForCall, sourcePositions } from './positions.mjs';
+import { diagnosticForCall, sourcePositions } from './positions.mjs';
+import { readCompilerTree } from './llvm.mjs';
 import { compilerReport } from './report.mjs';
 import { compilerPath } from '../toolchain.mjs';
 
@@ -18,31 +18,48 @@ function callee(node) {
     return { name: expression.name, id: expression.referencedMemberDecl };
 }
 
+// System headers such as <type_traits> also contain definitions. Only
+// fixture files can contribute callers or linkage targets.
+function isProjectDefinition(node, source, state) {
+  return (
+    state.positions.has(source) &&
+    node.inner?.some((child) => child.kind === 'CompoundStmt' || child.kind === 'CXXTryStmt')
+  );
+}
+
 // Clang prints a file name only when it changes. Use its source offsets
 // for header prototypes as well as definitions and count each declaration
 // once even when the header occurs in several translation units.
-function declaration(node, source, positions, state) {
-  const position = positions.get(source);
+function declaration(node, source, state, isTemplate) {
+  const position = state.positions.get(source);
   assert.ok(position, 'Declaration outside the project in ' + source);
   const at = source + '#' + position(node.range.begin.offset);
   const { mangledName, name } = node;
-  assert.ok(mangledName, 'No linkage name for ' + name);
-  const local = node.kind === 'FunctionDecl' && node.storageClass === 'static';
-  const linkage = JSON.stringify([local ? source : '', mangledName]);
   const entry = { name, at };
   if (state.declarations.has(at)) assert.deepEqual(state.declarations.get(at), entry);
   state.declarations.set(at, entry);
-  if (node.inner?.some((child) => child.kind === 'CompoundStmt')) {
+  // A primary function template or a method in a class template can lack
+  // a linker symbol. Its instances point to the same source declaration.
+  if (isTemplate && !mangledName) return { at };
+  assert.ok(mangledName, 'No linkage name for ' + name);
+  const local = node.kind === 'FunctionDecl' && node.storageClass === 'static';
+  const linkage = JSON.stringify([local ? source : '', mangledName]);
+  if (isProjectDefinition(node, source, state)) {
     assert.ok(!state.definitions.has(linkage), 'Duplicate definition for ' + linkage);
     state.definitions.set(linkage, at);
   }
   return { at, linkage };
 }
 
-const supportedErrors = ['too few arguments', 'too many arguments', 'ambiguous'];
+const supportedErrors = [
+  'too few arguments',
+  'too many arguments',
+  'ambiguous',
+  'no matching function',
+];
 
 function compilerTree(root, file, compiler, flags) {
-  const result = spawnSync(
+  return readCompilerTree(
     compilerPath(compiler),
     [
       ...flags,
@@ -54,17 +71,8 @@ function compilerTree(root, file, compiler, flags) {
       '-ast-dump=json',
       file,
     ],
-    { cwd: root, encoding: 'utf8', timeout: 60_000, maxBuffer: 16 * 1024 * 1024 },
+    { root, file, identify: (line) => supportedErrors.find((text) => line.includes(text)) },
   );
-  if (result.error) throw result.error;
-  const diagnostics = compilerDiagnostics(
-    result.stderr,
-    file,
-    readFileSync(join(root, file)),
-    (line) => supportedErrors.find((text) => line.includes(text)),
-  );
-  assert.equal(result.status, diagnostics.length ? 1 : 0, result.stderr);
-  return { ast: JSON.parse(result.stdout), diagnostics };
 }
 
 function rejectedCall(node, file, names, position, diagnostics) {
@@ -79,23 +87,37 @@ function rejectedCall(node, file, names, position, diagnostics) {
 }
 
 function collectTranslationUnit(project, file, compiler, flags, state) {
-  const { ast, diagnostics } = compilerTree(project.root, file, compiler, flags);
+  const { tree: ast, diagnostics } = compilerTree(project.root, file, compiler, flags);
   const position = state.positions.get(file);
   // Declaration IDs are unique only within a single invocation of Clang.
   const symbols = new Map();
+  const memberDeclarations = new Map();
   const pending = [];
   let source = file;
 
-  function visit(node, from) {
+  function recordFunction(node, from, isTemplate) {
+    // Clang can repeat an instantiation by ID alone under a redeclared template.
+    // Require an earlier declaration with a real location in this translation unit.
+    if (isTemplate && !node.range && symbols.has(node.id)) return from;
+    if (project.names.has(node.name))
+      symbols.set(node.id, declaration(node, source, state, isTemplate));
+    // A same-file out-of-line method shares its caller with the in-class
+    // declaration. Follow Clang's exact redeclaration ID across overloads.
+    // Delay position conversion until the body. Unrelated macro declarations
+    // can have expansion locations without a direct byte offset.
+    const offset = memberDeclarations.get(node.previousDecl) ?? node.range?.begin.offset;
+    if (node.kind === 'CXXMethodDecl' && source === file) memberDeclarations.set(node.id, offset);
+    if (!isProjectDefinition(node, source, state)) return from;
+    assert.equal(source, file, 'Put fixture definitions in source files');
+    return file + '#' + position(offset);
+  }
+
+  function visit(node, from, isTemplate = false) {
     if (node.loc?.file) source = normalize(node.loc.file);
-    if (functions.has(node.kind) && !node.isImplicit) {
-      if (project.names.has(node.name))
-        symbols.set(node.id, declaration(node, source, state.positions, state));
-      if (node.inner?.some((child) => child.kind === 'CompoundStmt')) {
-        assert.equal(source, file, 'Put fixture definitions in source files');
-        from = file + '#' + position(node.range.begin.offset);
-      }
-    }
+    // Clang 24 expands a using shadow with the nominated declaration and
+    // its body. The original declaration owns those calls and that ID.
+    if (node.kind === 'UsingShadowDecl') return;
+    if (functions.has(node.kind) && !node.isImplicit) from = recordFunction(node, from, isTemplate);
     if (node.kind === 'RecoveryExpr') {
       const site = rejectedCall(node, file, project.names, position, diagnostics);
       if (site) state.rejected.push(site);
@@ -114,7 +136,14 @@ function collectTranslationUnit(project, file, compiler, flags, state) {
         });
       }
     }
-    for (const child of node.inner ?? []) visit(child, from);
+    // A partial specialization is still a template. Its concrete instances
+    // use ClassTemplateSpecializationDecl and must still supply linkage.
+    const template =
+      node.kind === 'FunctionTemplateDecl' ||
+      node.kind === 'ClassTemplateDecl' ||
+      node.kind === 'ClassTemplatePartialSpecializationDecl' ||
+      (isTemplate && node.kind === 'CXXRecordDecl');
+    for (const child of node.inner ?? []) visit(child, from, template);
   }
 
   visit(ast);
