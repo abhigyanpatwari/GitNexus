@@ -181,6 +181,9 @@ function forwardingReferenceRank(
 }
 
 function qualifiedConversionName(name: string, shape?: ParameterTypeClass): string {
+  // Compare the enclosing specialization even when the string path lost it.
+  // The terminal arguments can still contain slots to be deduced.
+  if (shape?.base.includes('>::')) return shape.base;
   return shape?.base.endsWith('::' + name) ? shape.base : name;
 }
 

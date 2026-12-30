@@ -613,6 +613,7 @@ function nestedArgument(
   // Compare before unification loses the reason it failed (mismatch
   // versus missing type evidence). Both spellings come from this argument.
   const matched = unifyCppTypePattern(pattern, actual, names, bindings, {
+    sourceSpelling: true,
     sameBinding: (a, b) => {
       const left = { type: canonicalCppTypeTerm(a), index };
       const right = { type: canonicalCppTypeTerm(b), index };

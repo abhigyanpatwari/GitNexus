@@ -83,6 +83,8 @@ function visibleReturnDeclaration(
   return available.length === 1 ? available[0] : selected;
 }
 
+type QualifiedTarget = SymbolDefinition | 'ambiguous' | undefined;
+
 type QualifiedCallsite = Callsite &
   Pick<OverloadNarrowingHookCtx, 'argumentTypeClasses'> &
   Partial<
@@ -121,7 +123,7 @@ export function explicitMemberArguments(site: ReferenceSite, name: string) {
   const member = parts?.member ?? raw;
   if (!member.startsWith(name) || !member.slice(name.length).trimStart().startsWith('<')) return;
   return {
-    supplied: qualifiedTemplateArguments(member).length,
+    supplied: qualifiedTemplateArguments(member),
     site: { ...site, rawQualifiedName: parts ? parts.receiver + '::' + name : undefined },
   };
 }
@@ -206,7 +208,10 @@ function acceptsExplicitArguments(
   if (args.length > facts.templateArity) return false;
   const required = facts.requiredTemplateArity ?? facts.templateArity;
   if ((site?.arity ?? def.parameterCount) === 0 && args.length < facts.templateArity) {
-    const params = facts.parameterSlots ?? def.typeParameters;
+    const params =
+      'inheritedDefaults' in def
+        ? def.typeParameters
+        : (facts.parameterSlots ?? def.typeParameters);
     if (
       params?.length === facts.templateArity
         ? params.slice(args.length).some((p) => !p.defaultType)
@@ -409,6 +414,20 @@ function factoryResult(
   if (returnAnnotation) return { ...producer, returnAnnotation };
 }
 
+// The shared reader can omit a non-ASCII slot. Restore the parser's names
+// before pairing redeclarations, including the source of each copied default.
+function namedTemplateSlots(def: SymbolDefinition, lookup?: QualifiedLookup) {
+  const at = def.declarationRange;
+  const slots = at && lookup?.typeNameAt(def.filePath, at)?.parameterSlots;
+  if (!slots) return def;
+  const typeParameters = [];
+  for (const slot of slots) {
+    if (!slot.name) return def;
+    typeParameters.push({ name: slot.name, defaultType: slot.defaultType });
+  }
+  return { ...def, typeParameters };
+}
+
 function eligibleMemberDeclarations(
   candidates: readonly SymbolDefinition[],
   explicit: readonly string[] | undefined,
@@ -421,7 +440,7 @@ function eligibleMemberDeclarations(
   const members =
     candidates.length > 1 && callsite?.arity === 0 && caller && callsite.atRange
       ? inheritedTemplateDefaults(
-          candidates,
+          candidates.map((def) => namedTemplateSlots(def, lookup)),
           explicit?.length ?? 0,
           caller,
           callsite.atRange,
@@ -442,7 +461,7 @@ export function resolveCppQualifiedNamespaceMember(
   callsite?: QualifiedCallsite,
   callerScope?: ScopeId,
   lookup?: QualifiedLookup,
-): SymbolDefinition | 'ambiguous' | undefined {
+): QualifiedTarget {
   const { receiver, explicit } = qualifiedCallSpelling(
     receiverName,
     memberName,
@@ -488,9 +507,61 @@ export function resolveCppQualifiedNamespaceMember(
   const viable = deductionCandidates(allHits, callsite, explicit, lookup, scopes);
   if (!viable.length) return 'ambiguous';
   const selected = narrowQualifiedCall(viable, callsite, alias !== undefined);
-  if (callsite && !producer) return selected;
+  if (callsite && !producer) return declarationAnchor(selected, members, scopes);
   if (!selected || selected === 'ambiguous') return 'ambiguous';
   return visibleReturnDeclaration(declarations, selected, callerScope, scopes);
+}
+
+// The graph keeps the first occurrence of a same-file function ID. Use its
+// location after overload selection so a later body cannot fall back to the
+// simple name of a function in a different namespace. Template bodies can
+// have distinct constraint IDs and must retain their own location.
+function declarationAnchor(
+  selected: QualifiedTarget,
+  members: readonly SymbolDefinition[],
+  scopes: ScopeResolutionIndexes,
+) {
+  if (!selected || selected === 'ambiguous' || members.length < 2 || selected.templateConstraints)
+    return selected;
+  const signature = callableRedeclarationSignature(selected, scopes);
+  if (!signature) return selected;
+  let first = selected;
+  for (const member of members) {
+    if (
+      member.filePath === selected.filePath &&
+      member.declarationRange &&
+      first.declarationRange &&
+      compareStart(member.declarationRange, first.declarationRange) < 0 &&
+      callableRedeclarationSignature(member, scopes) === signature
+    )
+      first = member;
+  }
+  return first;
+}
+
+// The enclosing specialization is part of the container name. Compare
+// known terminal arguments too, leaving unsupplied slots for deduction.
+function conflictingSpecialization(
+  def: SymbolDefinition,
+  site: QualifiedCallsite,
+  explicit?: readonly string[],
+) {
+  return def.parameterTypeClasses?.some((param, i) => {
+    const arg = site.argumentTypeClasses?.[i];
+    if (!param.base.includes('>::') || param.base !== arg?.base) return false;
+    return param.templateArguments?.some((raw, j) => {
+      const slot = def.typeParameters?.findIndex((p) => p.name === raw) ?? -1;
+      const expected = slot < 0 ? raw : explicit?.[slot];
+      const given = arg.templateArguments?.[j];
+      return (
+        expected &&
+        given &&
+        expected !== given &&
+        CPP_FUNDAMENTAL_POINTEE.test(expected) &&
+        CPP_FUNDAMENTAL_POINTEE.test(given)
+      );
+    });
+  });
 }
 
 function deductionCandidates(
@@ -507,7 +578,9 @@ function deductionCandidates(
       ? (a, b) => lookup.sameFactoryArgument(a, b, { inScope, atRange, argumentDetails }, scopes)
       : undefined;
   return candidates.filter(
-    (def) => !conflictingTemplateArguments(def, site, sameType, explicit?.length),
+    (def) =>
+      !conflictingSpecialization(def, site, explicit) &&
+      !conflictingTemplateArguments(def, site, sameType, explicit?.length),
   );
 }
 
@@ -515,10 +588,10 @@ function narrowQualifiedCall(
   allHits: SymbolDefinition[],
   callsite: QualifiedCallsite | undefined,
   viaAlias: boolean,
-): SymbolDefinition | 'ambiguous' | undefined {
+): QualifiedTarget {
   if (!callsite) return allHits.length === 1 ? allHits[0] : 'ambiguous';
-  const specializedOwner = callsite.argumentTypeClasses?.some((arg) =>
-    arg.typeIdentity?.includes('<'),
+  const specializedOwner = callsite.argumentTypeClasses?.some(
+    (arg) => arg.typeIdentity?.includes('<') || arg.base.includes('>::'),
   );
   if (allHits.length === 1) {
     const [target] = allHits;

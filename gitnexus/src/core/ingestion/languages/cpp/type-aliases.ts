@@ -506,7 +506,8 @@ function needsClassLookup(file: ParsedFile): boolean {
       (def) =>
         !!def.templateArguments ||
         GLOBAL_TYPE.test(def.returnType ?? '') ||
-        (def.typeParameters?.length && needsResultLookup(def.returnType)) ||
+        (def.typeParameters?.length &&
+          (needsResultLookup(def.returnType) || forwardTemplate(def))) ||
         def.typeParameters?.some((p) => needsResultLookup(p.defaultType)) ||
         (def.type === 'Method' && !def.ownerId && def.qualifiedName?.includes('.')),
     )
@@ -776,23 +777,55 @@ function visible(
   return true;
 }
 
+function forwardTemplate(def: SymbolDefinition) {
+  return def.declarationRange && cppTypeNameAt(def.filePath, def.declarationRange)?.templateForward;
+}
+
+// A declaration and a definition of the same primary may be in different
+// namespace openings or files. Never combine two bodies or imported names
+// belonging to different namespaces.
+function mergeTemplateDeclarations(
+  left: SymbolDefinition,
+  right: SymbolDefinition,
+  index: AliasIndex,
+) {
+  const forward = forwardTemplate(left) ? left : right;
+  if (forward === right && !forwardTemplate(right)) return null;
+  const other = forward === left ? right : left;
+  if (
+    !other.qualifiedName ||
+    other.templateArguments ||
+    !other.typeParameters?.length ||
+    other.typeParameters.length !== forward.typeParameters?.length ||
+    cppTemplateFacts(other)?.parameterKinds?.join(',') !==
+      cppTemplateFacts(forward)?.parameterKinds?.join(',')
+  )
+    return null;
+  const a = classScope(forward.nodeId, index.scopes);
+  const b = classScope(other.nodeId, index.scopes);
+  const name = aliasLeafName(other.qualifiedName);
+  if (!a || !b || classSpecializationKey(a, name, index) !== classSpecializationKey(b, name, index))
+    return null;
+  return other;
+}
+
 function merge(left: Lookup, right: Lookup, use: Use): Lookup {
   if (left === undefined) return right;
   if (right === undefined || left?.nodeId === right?.nodeId) return left;
+  if (!left || !right) return null;
+  if (!isAlias(left) && !isAlias(right)) return mergeTemplateDeclarations(left, right, use.index);
   // A repeated typedef can also share the tag's name (typedef struct X X).
   // Only merge equal types, including any qualifiers added by the alias.
-  if (left && right && (isAlias(left) || isAlias(right))) {
-    const target = isAlias(left) ? chaseAlias(left, use) : left;
-    const other = isAlias(right) ? chaseAlias(right, use) : right;
-    if (
-      target &&
-      target.nodeId === other?.nodeId &&
-      use.index.templateAliases.get(left.nodeId) === use.index.templateAliases.get(right.nodeId) &&
-      use.index.indirections.get(left.nodeId) === use.index.indirections.get(right.nodeId) &&
-      use.index.qualifiers.get(left.nodeId) === use.index.qualifiers.get(right.nodeId)
-    )
-      return isAlias(left) ? left : right;
-  }
+  const target = isAlias(left) ? chaseAlias(left, use) : left;
+  const other = isAlias(right) ? chaseAlias(right, use) : right;
+  if (
+    target &&
+    target.nodeId === other?.nodeId &&
+    use.index.templateAliases.get(left.nodeId) === use.index.templateAliases.get(right.nodeId) &&
+    use.index.indirections.get(left.nodeId) === use.index.indirections.get(right.nodeId) &&
+    use.index.qualifiers.get(left.nodeId) === use.index.qualifiers.get(right.nodeId)
+  )
+    return isAlias(left) ? left : right;
   return null;
 }
 
@@ -1673,8 +1706,32 @@ export function cppSameFactoryArgument(
   return sameDeducedType(templateBindings(index, site).argumentsOf, site, scopes, left, right);
 }
 
+// A lexical forward declaration supplies parameters but owns no methods.
+// Only complete it when every other primary names the same class and
+// exactly one has a body. An exact or partial specialization still wins.
+function completedPrimary(candidates: readonly SymbolDefinition[], index: AliasIndex) {
+  const declarations = candidates.filter((def) => !def.templateArguments);
+  if (declarations.length < 2) return;
+  const body = declarations.find((def) => !forwardTemplate(def));
+  const scope = body && classScope(body.nodeId, index.scopes);
+  if (
+    !scope ||
+    !body?.qualifiedName ||
+    declarations.some((def) => def !== body && !mergeTemplateDeclarations(def, body, index))
+  )
+    return;
+
+  // Imported bindings can contain just the two primary declarations.
+  // Let the workspace lookup consider any remaining specializations first.
+  const name = classSpecializationKey(scope, aliasLeafName(body.qualifiedName), index);
+  const group = index.specializations.get(name);
+  if (!group) return body;
+  const seen = new Set(candidates.map((def) => def.nodeId));
+  if (group.all.every(({ id }) => id && seen.has(id))) return body;
+}
+
 // A direct receiver such as Box<Value<1>> can match Box<Alias<N>>.
-// Bind arguments only for a possible alias or an omitted default.
+// Also bind the arguments before falling back to a completed primary.
 export function cppAliasSpecializationMatcher(
   primary: SymbolDefinition,
   candidates: readonly SymbolDefinition[],
@@ -1684,8 +1741,9 @@ export function cppAliasSpecializationMatcher(
   if (candidates.length < 2) return;
   const index = byPass.get(scopes);
   if (!index) return;
+  const body = completedPrimary(candidates, index);
   const missingDefault = primary.typeParameters?.[wanted.length]?.defaultType !== undefined;
-  if (!missingDefault) {
+  if (!missingDefault && !body) {
     if (!index.names.size) return;
     const mentionsAlias = (arg: string) =>
       index.names.has(arg) || arg.match(/[A-Za-z_]\w*/g)?.some((name) => index.names.has(name));
@@ -1709,7 +1767,8 @@ export function cppAliasSpecializationMatcher(
       cppTemplateFacts,
     );
     if (!selected) return 'ambiguous' as const;
-    return selected === primary ? [] : [selected];
+    if (selected !== primary) return [selected];
+    return body ? [body] : [];
   };
 }
 
@@ -2117,7 +2176,13 @@ function baseAliasTarget(
     if (!selected) return null;
     id = selected.target.nodeId;
   }
-  return { id, name: aliasLeafName(target.qualifiedName), typeArguments };
+  if (id === target.nodeId && forwardTemplate(target)) return null;
+  return {
+    id,
+    name: aliasLeafName(target.qualifiedName),
+    typeArguments,
+    primary: id === target.nodeId ? undefined : target,
+  };
 }
 
 // [temp.local] Within a specialization, the injected class name denotes

@@ -2,25 +2,43 @@ import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { syntaxOffsets, withoutTypeComments } from '../../utils/type-parameters.js';
 import type { CppParameterKind } from './integer-literal.js';
 
+export function isCppMemberTemplate(template: SyntaxNode): boolean {
+  if (template.type !== 'template_declaration') return false;
+  let owner = template.parent;
+  while (owner?.type.startsWith('preproc_')) owner = owner.parent;
+  return owner?.type === 'field_declaration_list';
+}
+
 // Parameter types retain only the outer name of Box<T>. Inspect the argument
 // tokens separately so that neither Token nor a qualified q::T stands for T.
 export function mentionsBaseParameter(argument: string, name: string) {
   if (!argument.includes(name)) return false;
-  const { masked: text } = maskRawStrings(argument);
+  for (const [token, bindable] of cppTemplateTokens(argument)) {
+    if (bindable && token === name) return true;
+  }
+  return false;
+}
+
+/** Retain literal spelling in signatures, but only rebind unqualified names in code. */
+export function* cppTemplateTokens(argument: string) {
+  const { masked: text, spelling } = maskRawStrings(argument);
   const code = new Set(syntaxOffsets(text));
   let qualified = false;
   // A preprocessing number includes dots, exponents and suffixes. Keep
   // literal prefixes with their quotes even though their contents are opaque.
-  const tokens = /::|->|\.?\d(?:[eEpP][+-]|[\p{XID_Continue}.'])*|\p{XID_Continue}+|\S/gu;
+  const tokens = /::|->|\.?\d(?:[eEpP][+-]|[\p{XID_Continue}.'])*|\p{XID_Continue}+|\s+|\S/gu;
   for (const { 0: token, index } of text.matchAll(tokens)) {
     // syntaxOffsets hides -> so its > cannot close a template list.
     const arrow = token === '->' && code.has(index - 1);
-    if (!arrow && !code.has(index)) continue;
+    if (!arrow && !code.has(index)) {
+      yield [spelling.slice(index, index + token.length), false] as const;
+      continue;
+    }
+    if (!token.trim()) continue;
+    yield [token, !qualified && !literalAffix(text, index, token)] as const;
     if (qualified && token === 'template') continue;
-    if (!qualified && token === name && !literalAffix(text, index, token)) return true;
     qualified = token === '::' || token === '.' || (arrow && !lambdaReturnArrow(text, code, index));
   }
-  return false;
 }
 
 // Skip an entire parameter list, attribute or generic lambda template list.
@@ -166,8 +184,12 @@ export function mayContainCppCv(text: string) {
 
 // The shared declaration reader can omit α or read éT as T. Keep the
 // parser's slots for those names, just as for nested declarators.
-export function cppParameterSlots(params: readonly SyntaxNode[]): CppParameterSlot[] | undefined {
+export function cppParameterSlots(
+  params: readonly SyntaxNode[],
+  all = false,
+): CppParameterSlot[] | undefined {
   if (
+    !all &&
     !params.some(
       (p) =>
         ((p.type === 'parameter_declaration' || p.type === 'optional_parameter_declaration') &&

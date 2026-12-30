@@ -1,6 +1,7 @@
 import { cppTypedefName, declaredCppMethodObject } from './cpp/captures.js';
 import { cppReceiverQualifier } from './cpp/implicit-object.js';
 import { cppNamespaceFunctionSuffix } from './cpp/namespace-function.js';
+import { isCppMemberTemplate } from './cpp/template-parameters.js';
 import { formatMemberOrParamSpelling } from './cpp/ctad.js';
 import {
   cppClassOwnerKey,
@@ -321,11 +322,7 @@ const cppLabelOverride: NonNullable<LanguageProvider['labelOverride']> = (
   // captured as an identifier under template_declaration. There is no sibling
   // method capture to keep. A friend declaration has a different parent.
   const template = functionNode.parent;
-  if (
-    template?.type === 'template_declaration' &&
-    template.parent?.type === 'field_declaration_list'
-  )
-    return 'Method';
+  if (template && isCppMemberTemplate(template)) return 'Method';
   return isCppInsideClassOrStruct(functionNode) ? null : defaultLabel;
 };
 

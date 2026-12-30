@@ -74,11 +74,12 @@ const CPP_SCOPE_QUERY = `
 ;; only this half can see the parameter list. The duplicate-declaration backfill
 ;; in scope-extractor.ts is what stops match order from deciding which twin
 ;; keeps the parameters.
+;; Keep the primary's parameters even when only a partial specialization
+;; has a body. Its omitted arguments still use the primary's defaults.
 (template_declaration
   parameters: (template_parameter_list) @declaration.type-parameters
   (class_specifier
-    name: (type_identifier) @declaration.name
-    body: (field_declaration_list)) @declaration.class)
+    name: (type_identifier) @declaration.name) @declaration.class)
 
 (template_declaration
   parameters: (template_parameter_list) @declaration.type-parameters
@@ -91,8 +92,7 @@ const CPP_SCOPE_QUERY = `
 (template_declaration
   parameters: (template_parameter_list) @declaration.type-parameters
   (struct_specifier
-    name: (type_identifier) @declaration.name
-    body: (field_declaration_list)) @declaration.struct)
+    name: (type_identifier) @declaration.name) @declaration.struct)
 
 (template_declaration
   parameters: (template_parameter_list) @declaration.type-parameters
@@ -273,10 +273,16 @@ const CPP_SCOPE_QUERY = `
 
 (declaration
   declarator: (pointer_declarator
-    declarator: [
-      (reference_declarator (function_declarator declarator: (identifier) @declaration.name))
-      (pointer_declarator declarator: (function_declarator declarator: (identifier) @declaration.name))
-    ])) @declaration.function
+    declarator: (reference_declarator
+      (function_declarator declarator: (identifier) @declaration.name)))) @declaration.function
+
+;; Match the graph's outer pointer column even when two namespaces share
+;; a line. Keep the whole declaration for type and parameter extraction.
+(declaration
+  declarator: (pointer_declarator
+    declarator: (pointer_declarator
+      declarator: (function_declarator
+        declarator: (identifier) @declaration.name))) @declaration.graph-position) @declaration.function
 
 ;; Free operator prototype with reference return.
 (declaration

@@ -9,6 +9,21 @@ import { findCppFunctionDeclarator } from './detached-member-owner.js';
 type Qualifier = (node: SyntaxNode, name: string) => string;
 const byTree = new WeakMap<object, ReadonlyMap<number, string>>();
 
+// The query captures each double-pointer prototype by its outer declarator.
+// Keep that node as the signature and cache key, including in multi-declarations.
+function* namespaceDeclarators(node: SyntaxNode) {
+  if (node.type === 'function_definition') yield node;
+  if (node.type !== 'declaration') return;
+  for (const [i, decl] of node.childrenForFieldName('declarator').entries()) {
+    if (
+      decl.type === 'pointer_declarator' &&
+      decl.childForFieldName('declarator')?.type === 'pointer_declarator'
+    )
+      yield decl;
+    else if (i === 0) yield node;
+  }
+}
+
 // Only visit namespace declarations. A class, function or lambda body
 // cannot contribute a competing namespace-scope function. Prototypes
 // can be the only declaration a caller sees in a header.
@@ -17,14 +32,15 @@ function namespaceFunctions(root: SyntaxNode) {
   const functions = new Map<string, SyntaxNode[]>();
   for (const container of pending) {
     for (const node of container.namedChildren) {
-      if (node.type === 'function_definition' || node.type === 'declaration') {
-        const name = findCppFunctionDeclarator(node)?.childForFieldName('declarator');
+      for (const entry of namespaceDeclarators(node)) {
+        const name = findCppFunctionDeclarator(entry)?.childForFieldName('declarator');
         if (name?.type !== 'identifier' && name?.type !== 'operator_name') continue;
         const spelling = name.text;
         const bucket = functions.get(spelling) ?? [];
-        bucket.push(node);
+        bucket.push(entry);
         functions.set(spelling, bucket);
-      } else if (
+      }
+      if (
         node.type === 'namespace_definition' ||
         node.type === 'declaration_list' ||
         CPP_NAMESPACE_SCOPE_WRAPPERS.has(node.type)
@@ -68,11 +84,12 @@ function sharedSignatures<T>(
 // disambiguate templates whose namespace, parameters and constraint
 // payload would otherwise produce a single graph node.
 function templateOverloadSignature(node: SyntaxNode, ns: string, key: string) {
-  if (node.parent?.type !== 'template_declaration') return;
+  const declaration = node.type === 'pointer_declarator' ? node.parent : node;
+  if (declaration?.parent?.type !== 'template_declaration') return;
   const declarator = findCppFunctionDeclarator(node);
-  const result = extractCppDeclarationReturnType(node, declarator);
+  const result = extractCppDeclarationReturnType(declaration, declarator);
   if (!result) return;
-  const constraints = extractCppTemplateConstraints(node.parent, declarator);
+  const constraints = extractCppTemplateConstraints(declaration.parent, declarator);
   return { key: JSON.stringify([ns, key, constraints]), value: result };
 }
 
@@ -113,12 +130,18 @@ function namespaceSuffixes(root: SyntaxNode, qualify: Qualifier) {
 /** Keep the ordinary overload ID unless it would merge two different
  * namespaces or template returns. The cached result contains no AST nodes. */
 export function cppNamespaceFunctionSuffix(node: SyntaxNode, qualify?: Qualifier) {
-  if (!qualify || (node.type !== 'function_definition' && node.type !== 'declaration')) return;
+  const declaration = node.type === 'pointer_declarator' ? node.parent : node;
+  if (
+    !qualify ||
+    (declaration?.type !== 'function_definition' && declaration?.type !== 'declaration')
+  )
+    return;
   const cached = byTree.get(node.tree);
   if (cached) return cached.get(node.id);
-  let parent = node.parent;
+  let parent = declaration.parent;
   while (parent && CPP_NAMESPACE_SCOPE_WRAPPERS.has(parent.type)) parent = parent.parent;
-  if (parent?.type !== 'declaration_list' && node.parent?.type !== 'template_declaration') return;
+  if (parent?.type !== 'declaration_list' && declaration.parent?.type !== 'template_declaration')
+    return;
   const suffixes = namespaceSuffixes(node.tree.rootNode, qualify);
   byTree.set(node.tree, suffixes);
   return suffixes.get(node.id);

@@ -815,7 +815,9 @@ export const MAX_CPP_TEMPLATE_ARG_LENGTH = 512;
 export function normalizeCppTemplateArgType(raw: string): string {
   const trimmed = raw.trim();
   if (trimmed.length > MAX_CPP_TEMPLATE_ARG_LENGTH) return trimmed;
-  const term = parseCppTypeTerm(trimmed);
+  // Declared types and argument shapes retain token boundaries, even in
+  // enclosing specializations such as Outer<constUser>::Wrap<int>.
+  const term = parseCppTypeTerm(trimmed, 'source');
   return term ? canonicalCppTypeTerm(term) : trimmed;
 }
 

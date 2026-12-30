@@ -3262,3 +3262,370 @@ void bad() { api::second(1); }`,
     expect(second?.properties.parameterTypes).toEqual(['double', 'double']);
   });
 });
+
+describe('C++ explicit member arguments with template packs', () => {
+  const result = useFixture('cpp-member-template-packs', {
+    'main.cpp': `struct S {
+  template<class... Ts> void f() {}
+  template<class T> void fixed() {}
+  template<int... Ns> void count() {}
+  template<class X, class... Ts> void run(int) {}
+};
+void first(S& s) { s.f<int, double>(); }
+void empty(S& s) { s.f<>(); }
+void plain(S& s) { s.f(); }
+void prefix(S& s) { s.run<int, double, char>(1); }
+void values(S& s) { s.count<1, 2>(); }
+void single(S& s) { s.fixed<int>(); }
+void excess(S& s) { s.fixed<int, double>(); }
+void wrongArity(S& s) { s.f<int, double>(1); }`,
+  });
+
+  it('distinguishes a template parameter pack from the function parameter list', () => {
+    expect(callTargets(result())).toEqual([
+      ['empty', 'Method:main.cpp:S.f#0'],
+      ['first', 'Method:main.cpp:S.f#0'],
+      ['plain', 'Method:main.cpp:S.f#0'],
+      ['prefix', 'Method:main.cpp:S.run#1'],
+      ['single', 'Method:main.cpp:S.fixed#0'],
+      ['values', 'Method:main.cpp:S.count#0'],
+    ]);
+  });
+});
+
+describe('C++ inherited methods with defaulted partial-specialization arguments', () => {
+  const result = useFixture('cpp-alias-partial-defaults', {
+    'main.cpp': `struct Token {};
+template<class T, class U = int> struct Base;
+template<class T> struct Base<T*> { void take(T); void ptr(T*); };
+using Parent = Base<Token*>;
+struct D : Parent {};
+void first(D& d, Token t) { d.take(t); }
+void second(D& d, Token* p) { d.ptr(p); }
+void named(D& d, Token t) { d.Parent::take(t); }
+void qualified(D& d, Token* p) { d.Base<Token*>::ptr(p); }
+void badValue(D& d, Token* p) { d.take(p); }
+void badPointer(D& d, Token t) { d.ptr(t); }`,
+  });
+
+  it('uses the forward-declared primary to complete the pattern and deduce T', () => {
+    const take = 'Method:main.cpp:Base<T*>.take#1';
+    const ptr = 'Method:main.cpp:Base<T*>.ptr#1';
+    expect(callTargets(result())).toEqual([
+      ['first', take],
+      ['named', take],
+      ['qualified', ptr],
+      ['second', ptr],
+    ]);
+    expect(getRelationships(result(), 'EXTENDS').map(({ rel }) => rel.targetId)).toEqual([
+      'Struct:main.cpp:Base~T*',
+    ]);
+  });
+});
+
+describe('C++ selection of a partial specialization with a fixed default', () => {
+  const result = useFixture('cpp-alias-partial-explicit', {
+    'main.cpp': `struct Token {};
+template<class T, class U = int> struct Base { void primary(); };
+template<class T> struct Base<T*> { void take(T); };
+using First = Base<Token*, int>;
+using Second = Base<Token*, double>;
+struct D : First {};
+struct E : Second {};
+void first(D& d, Token x) { d.take(x); }
+void second(E& e) { e.primary(); }
+void badFirst(D& d) { d.primary(); }
+void badSecond(E& e, Token x) { e.take(x); }`,
+  });
+
+  it('matches an explicit default and keeps a different second argument on the primary', () => {
+    expect(callTargets(result())).toEqual([
+      ['first', 'Method:main.cpp:Base<T*>.take#1'],
+      ['second', 'Method:main.cpp:Base.primary#0'],
+    ]);
+  });
+});
+
+describe('C++ identifiers in enclosing specializations', () => {
+  const result = useFixture('cpp-nested-source-spellings', {
+    'main.cpp': `struct User {};
+struct constUser {};
+template<class T> struct Outer { template<class> struct Wrap {}; };
+namespace api {
+  void take(Outer<constUser>::Wrap<int>);
+  void take(Outer<const User>::Wrap<int>);
+  template<class T> void call(Outer<constUser>::Wrap<T>);
+}
+void first(Outer<constUser>::Wrap<int> w) { api::take(w); }
+void second(Outer<const User>::Wrap<int> w) { api::take(w); }
+void valid(Outer<constUser>::Wrap<int> w) { api::call(w); }
+void exact(Outer<constUser>::Wrap<int> w) { api::call<int>(w); }
+void mismatch(Outer<constUser>::Wrap<double> w) { api::call<int>(w); }
+void wrong(Outer<const User>::Wrap<int> w) { api::call(w); }`,
+  });
+
+  it('keeps a cv-prefixed identifier distinct from a qualified type in source', () => {
+    expect(callTargets(result())).toEqual([
+      ['exact', 'Function:main.cpp:call#1'],
+      ['first', 'Function:main.cpp:take#1~Outer<constUser>::Wrap<int>'],
+      ['second', 'Function:main.cpp:take#1~Outer<const User>::Wrap<int>'],
+      ['valid', 'Function:main.cpp:call#1'],
+    ]);
+  });
+});
+
+describe('C++ template returns containing literals', () => {
+  const result = useFixture('cpp-template-literal-returns', {
+    'main.cpp': `template<class T, char C> struct Box { void run(); };
+namespace api {
+  template<class T = int> Box<T, 'T'> make();
+  template<class U> Box<U, 'T'> make() { return {}; }
+  template<class T> Box<T, 'T'> choose();
+  template<class U> Box<U, 'U'> choose() { return {}; }
+}
+void first() { api::make<int>(); }
+void second() { api::make(); }
+void chain() { api::make<int>().run(); }
+void stored() { auto value = api::make(); value.run(); }
+void ambiguous() { api::choose<int>(); }`,
+  });
+
+  it('renames template slots outside literal text and preserves distinct literals', () => {
+    const body = 'Function:main.cpp:make#0~c:1026u4m';
+    expect(callTargets(result())).toEqual([
+      ['chain', body],
+      ['chain', 'Method:main.cpp:Box.run#0'],
+      ['first', body],
+      ['second', body],
+      ['stored', body],
+      ['stored', 'Method:main.cpp:Box.run#0'],
+    ]);
+  });
+});
+
+describe('C++ namespaces with double-pointer prototypes', () => {
+  const result = useFixture('cpp-pointer-namespace-identity', {
+    'main.cpp': `namespace a { int **f(), **g(double); }
+namespace b { int **f(), **g(double); }
+void first() { a::f(); }
+void second() { b::f(); }
+void third() { a::g(1.0); }
+void fourth() { b::g(1.0); }
+void bad() { a::g(); }`,
+  });
+
+  it('distinguishes both declarators by namespace and applies their own arity', () => {
+    expect(callTargets(result())).toEqual([
+      ['first', 'Function:main.cpp:f#0~namespace:a'],
+      ['fourth', 'Function:main.cpp:g#1~double~namespace:b'],
+      ['second', 'Function:main.cpp:f#0~namespace:b'],
+      ['third', 'Function:main.cpp:g#1~double~namespace:a'],
+    ]);
+  });
+});
+
+describe('C++ double-pointer prototypes on the same line', () => {
+  const result = useFixture('cpp-pointer-prototype-columns', {
+    'api.h': 'namespace a { int **f(); } namespace b { int **f(); }',
+    'main.cpp': `#include "api.h"
+void first() { a::f(); }
+void second() { b::f(); }`,
+  });
+
+  it('uses the exact declarator column to distinguish same-line prototypes', () => {
+    expect(callTargets(result())).toEqual([
+      ['first', 'Function:api.h:f#0~namespace:a'],
+      ['second', 'Function:api.h:f#0~namespace:b'],
+    ]);
+  });
+});
+
+describe('C++ template defaults split over Unicode parameter lists', () => {
+  const result = useFixture('cpp-aliased-unicode-defaults', {
+    'main.cpp': `namespace api {
+  template<class α, class β = double> void f();
+  template<class γ = int, class δ> void f();
+}
+void both() { api::f(); }
+void empty() { api::f<>(); }
+void all() { api::f<int, double>(); }
+void wrong() { api::f<1>(); }`,
+  });
+
+  it('merges the captured slots before checking a zero-argument call', () => {
+    const f = 'Function:main.cpp:f#0~c:gwhu58';
+    expect(callTargets(result())).toEqual([
+      ['all', f],
+      ['both', f],
+      ['empty', f],
+    ]);
+  });
+});
+
+describe('C++ completed forward declarations of class templates', () => {
+  const result = useFixture('cpp-completed-class-template', {
+    'fwd.hpp': 'template<class T> struct Outer;',
+    'main.cpp': `#include "fwd.hpp"
+template<class T> struct Base;
+template<class T> struct Base { void read(); };
+template<class U> struct Outer { void visit(); };
+template<class U> struct Outer;
+using A = Base<int>;
+using B = Outer<double>;
+struct D : A, B {};
+void one(D& d) { d.read(); }
+void two(D& d) { d.visit(); }
+void three(Base<int>& b) { b.read(); }
+void other(D& d) { d.Outer<int>::visit(); }`,
+  });
+
+  it('finds the definition despite repeated declarations in both files', () => {
+    expect(callTargets(result())).toEqual([
+      ['one', 'Method:main.cpp:Base.read#0'],
+      ['three', 'Method:main.cpp:Base.read#0'],
+      ['two', 'Method:main.cpp:Outer.visit#0'],
+    ]);
+  });
+});
+
+describe('C++ fields with a forward-declared template and an included definition', () => {
+  const result = useFixture('cpp-template-primary-fields', {
+    'vec.hpp': `template<class U> struct Vec { void save() {} };
+template<> struct Vec<bool> { void save() {} };`,
+    'main.cpp': `template<class T = int> struct Vec;
+#include "vec.hpp"
+struct Store {
+  Vec<int> primary;
+  Vec<bool> specialized;
+  void first() { primary.save(); }
+  void second() { specialized.save(); }
+};`,
+  });
+
+  it('uses the definition for the primary and keeps the exact specialization', () => {
+    expect(callTargets(result())).toEqual([
+      ['first', 'Method:vec.hpp:Vec.save#0'],
+      ['second', 'Method:vec.hpp:Vec<bool>.save#0'],
+    ]);
+  });
+});
+
+describe('C++ template fields with separate declaration and definition headers', () => {
+  const result = useFixture('cpp-template-field-headers', {
+    'fwd.hpp': 'template<class T> struct Vec;',
+    'vec.hpp': `template<class T> struct Vec { void save() {} };
+template<> struct Vec<bool> { void save() {} };
+template<class U> struct Vec<U*> { void save() {} };`,
+    'main.cpp': `#include "fwd.hpp"
+#include "vec.hpp"
+struct Store {
+  Vec<int> primary;
+  Vec<bool> exact;
+  Vec<char*> partial;
+  void first() { primary.save(); }
+  void second() { exact.save(); }
+  void third() { partial.save(); }
+};`,
+  });
+
+  it('checks the specialization index before using the primary definition', () => {
+    expect(callTargets(result())).toEqual([
+      ['first', 'Method:vec.hpp:Vec.save#0'],
+      ['second', 'Method:vec.hpp:Vec<bool>.save#0'],
+      ['third', 'Method:vec.hpp:Vec<U*>.save#0'],
+    ]);
+  });
+});
+
+describe('C++ abbreviated and conditional member packs', () => {
+  const result = useFixture('cpp-template-pack-member-kinds', {
+    'main.cpp': `struct S {
+#if 1
+  template<class... Ts> void f();
+#endif
+  template<class T> void g(T, auto... args);
+  template<class T> void fixed(T, ...);
+  template<int... Is> void values();
+};
+void ok(S& s) { s.f<int, double>(); }
+void invented(S& s) { s.g<int, double>(1, 2.0); }
+void control(S& s) { s.fixed<int>(1, 2.0); }
+void over(S& s) { s.fixed<int, double>(1, 2.0); }
+void wrong(S& s) { s.f<1, 2>(); }
+void invalid(S& s) { s.values<int, double>(); }`,
+  });
+
+  it('checks the kind of a pack and retains invented template parameters', () => {
+    expect(callTargets(result())).toEqual([
+      ['control', 'Method:main.cpp:S.fixed'],
+      ['invented', 'Method:main.cpp:S.g'],
+      ['ok', 'Method:main.cpp:S.f#0'],
+    ]);
+  });
+});
+
+describe('C++ double-pointer prototypes followed by definitions', () => {
+  const result = useFixture('cpp-pointer-redeclarations', {
+    'main.cpp': `namespace a { int **f(); }
+namespace b { int **f(); }
+namespace a { int **f() { return nullptr; } }
+namespace b { int **f() { return nullptr; } }
+int **f();
+void first() { a::f(); }
+void second() { b::f(); }
+void third() { ::f(); }`,
+  });
+
+  it('keeps the second declaration linked to its own namespace', () => {
+    expect(callTargets(result())).toEqual([
+      ['first', 'Function:main.cpp:f#0~namespace:a'],
+      ['second', 'Function:main.cpp:f#0~namespace:b'],
+      ['third', 'Function:main.cpp:f#0'],
+    ]);
+  });
+});
+
+describe('C++ completed primary with earlier defaults', () => {
+  const result = useFixture('cpp-partial-earlier-default', {
+    'main.cpp': `struct Token {};
+template<class T, class U = int> struct Base;
+template<class X, class Y> struct Base { void other(Y); };
+template<class A> struct Base<A*> { void take(A); };
+using Parent = Base<Token*>;
+using Fallback = Base<Token>;
+struct D : Parent {};
+struct E : Fallback {};
+void first(D& d, Token t) { d.take(t); }
+void second(D& d, Token t) { d.Base<Token*>::take(t); }
+void fallback(E& e) { e.other(1); }
+void bad(D& d) { d.other(1); }`,
+  });
+
+  it('completes both specializations without introducing another class', () => {
+    expect(callTargets(result())).toEqual([
+      ['fallback', 'Method:main.cpp:Base.other#1'],
+      ['first', 'Method:main.cpp:Base<A*>.take#1'],
+      ['second', 'Method:main.cpp:Base<A*>.take#1'],
+    ]);
+  });
+});
+
+describe('C++ terminal arguments under a fixed enclosing specialization', () => {
+  const result = useFixture('cpp-nested-fixed-terminal', {
+    'main.cpp': `template<class T> struct Outer { template<class> struct Wrap {}; };
+namespace api {
+ void take(Outer<int>::Wrap<int>);
+ void take(Outer<int>::Wrap<double>);
+}
+void first(Outer<int>::Wrap<int> w) { api::take(w); }
+void second(Outer<int>::Wrap<double> w) { api::take(w); }
+void badOther(Outer<int>::Wrap<char> w) { api::take(w); }`,
+  });
+
+  it('selects the exact terminal argument and rejects other built-in types', () => {
+    expect(callTargets(result())).toEqual([
+      ['first', 'Function:main.cpp:take#1~Outer<int>::Wrap<int>'],
+      ['second', 'Function:main.cpp:take#1~Outer<int>::Wrap<double>'],
+    ]);
+  });
+});

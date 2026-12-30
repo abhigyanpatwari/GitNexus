@@ -450,6 +450,19 @@ function captureCppQualifiedDeclaration(
   return true;
 }
 
+function cppScopeMatches(root: SyntaxNode, filePath: string) {
+  const matches = getCppScopeQuery().matches(root);
+  const completed = captureCppMemberLookupFacts(root, filePath);
+  if (!completed.size) return matches;
+  return matches.filter(
+    ({ captures }) =>
+      !captures.some(
+        ({ name, node }) =>
+          (name === 'declaration.class' || name === 'declaration.struct') && completed.has(node.id),
+      ),
+  );
+}
+
 export function emitCppScopeCaptures(
   sourceText: string,
   filePath: string,
@@ -467,7 +480,7 @@ export function emitCppScopeCaptures(
     tree = recoverCppMacroPragmas(tree, parseText);
   }
 
-  const rawMatches = getCppScopeQuery().matches(tree.rootNode);
+  const rawMatches = cppScopeMatches(tree.rootNode, filePath);
   const out: CaptureMatch[] = [];
   const objectFacts: CppImplicitObjectFacts = { methods: {}, receivers: {} };
   resetCppUsingDeclarations(filePath);
@@ -992,7 +1005,6 @@ export function emitCppScopeCaptures(
   detectCppDependentBases(tree.rootNode, filePath);
   setCppHeaderCallbacks(filePath, fileCallbackTypes(tree.rootNode, sourceText));
   setCppImplicitObjects(filePath, objectFacts);
-  captureCppMemberLookupFacts(tree.rootNode, filePath);
   captureCppCtadFacts(ctad, filePath, lookupFullTypeSpellingForIdentifier, cppNumberLiteralClass);
 
   out.push(...synthesizeCallableFlowCaptures(tree.rootNode, CPP_CALLABLE_CAPTURE_OPTIONS));

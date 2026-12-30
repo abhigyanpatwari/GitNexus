@@ -20,6 +20,7 @@ import {
 import { enclosingNamespaces } from './inline-namespaces.js';
 import { cppHeaderVisibleBefore } from './include-closure.js';
 import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
+import { cppTemplateTokens } from './template-parameters.js';
 
 /** A literal include exposes every overload declared in the header's module scope. */
 export function populateCppIncludedOverloads(indexes: ScopeResolutionIndexes): void {
@@ -287,13 +288,10 @@ function valueTemplateSlots(def: SymbolDefinition, tokens: readonly string[]) {
 // A function template's return type participates in its signature. Match
 // renamed template parameters by position while keeping qualified names.
 function templateReturnTypeKey(type: string | undefined, slots: ReadonlyMap<string, number>) {
-  if (!type || /['"]/.test(type)) return type;
-  const tokens = type.match(/::|->|\p{XID_Continue}+|\S/gu);
-  return tokens?.map((token, i) => {
-    const previous = tokens[i - 1];
-    if (previous === '::' || previous === '.' || previous === '->') return token;
-    return slots.get(token) ?? token;
-  });
+  if (!type) return type;
+  return Array.from(cppTemplateTokens(type), ([token, bindable]) =>
+    bindable ? (slots.get(token) ?? token) : token,
+  );
 }
 
 /** Parameter names can differ between a template prototype and its body.

@@ -466,11 +466,12 @@ export function baseParameterBindings(
   argumentsOf: BoundTemplate['argumentsOf'],
   shapes: ArgumentShapes | undefined,
   facts: (owner: SymbolDefinition) => CppTemplateFacts | undefined,
+  primary?: SymbolDefinition,
 ) {
   if (!target.templateArguments || !target.typeParameters?.length) return actual;
   if (!actual || !shapes) return;
   const names = new Set(target.typeParameters.map((p) => p.name));
-  const patterns = specializationTerms(target, names, undefined, argumentsOf, shapes, facts);
+  const patterns = specializationTerms(target, names, primary, argumentsOf, shapes, facts);
   const args = argumentTerms(actual, shapes);
   const bindings = new Map<string, CppTypeTerm>();
   if (!patterns || !args || !canUnifyTermSequence(patterns, args, names, false, bindings)) return;
