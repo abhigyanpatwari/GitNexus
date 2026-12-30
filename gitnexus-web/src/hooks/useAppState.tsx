@@ -545,15 +545,33 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
       if (serverDisconnectedRef.current) return false;
       const probeId = ++queryProbeId.current;
       if (attempt === 0) setQueryReadiness('checking');
-      const ready =
-        (await probeBackendStatus()) === 'ok' && (await probeQueryService(repoRef.current));
+      const backendOk = (await probeBackendStatus()) === 'ok';
+      const queryProbe = backendOk
+        ? await probeQueryService(repoRef.current)
+        : ({ status: 'unavailable' } as const);
       if (probeId !== queryProbeId.current) return false;
-      setQueryReadiness(ready ? 'ready' : 'unavailable');
+      const ready = queryProbe.status === 'ready';
+      // A rate-limited probe is indeterminate, not verified-ready: the
+      // limiter rejected it before the repo was resolved. Stay in
+      // 'checking' and re-probe once the limit window resets (the
+      // server's Retry-After when sent, else the next scheduled delay),
+      // so a missing/broken repo is still caught after the limit.
+      const rateLimited = queryProbe.status === 'rate-limited';
+      setQueryReadiness(ready ? 'ready' : rateLimited ? 'checking' : 'unavailable');
       if (!ready && attempt < QUERY_READINESS_RETRY_DELAYS_MS.length) {
+        const scheduledDelay = QUERY_READINESS_RETRY_DELAYS_MS[attempt];
+        const delay =
+          rateLimited && queryProbe.retryAfterMs !== undefined
+            ? Math.max(scheduledDelay, queryProbe.retryAfterMs + 250)
+            : scheduledDelay;
         queryRetryTimer.current = setTimeout(() => {
           queryRetryTimer.current = null;
           void probe(attempt + 1);
-        }, QUERY_READINESS_RETRY_DELAYS_MS[attempt]);
+        }, delay);
+      } else if (rateLimited) {
+        // Bounded schedule exhausted while still throttled: readiness was
+        // never verified, so report unavailable rather than ready.
+        setQueryReadiness('unavailable');
       }
       return ready;
     };

@@ -623,6 +623,10 @@ const fetchWithTimeout = async (
       { ...init, headers, signal },
       {
         breakerKey,
+        // Route-level 429s (#4612) throttle one endpoint, not the origin:
+        // they must not open this shared per-origin breaker and block
+        // unrelated backend requests on a healthy server.
+        rateLimitBreakerNeutral: true,
         retry: { maxAttempts, baseDelayMs: 250, capDelayMs: 1500 },
       },
     );
@@ -831,28 +835,49 @@ export const probeBackendStatus = async (): Promise<BackendProbeStatus> => {
 };
 
 /**
+ * Outcome of a query-readiness probe:
+ * - `ready` — the trivial query ran; the repo is queryable.
+ * - `unavailable` — the repo cannot be queried (missing repo, broken
+ *   database, transport failure).
+ * - `rate-limited` — indeterminate: the per-IP limiter (#4612) rejected
+ *   the probe before repository resolution, so it proves neither that
+ *   the repo is queryable nor that it is unavailable. Callers must
+ *   re-probe after `retryAfterMs` (when the server sent one) instead of
+ *   treating this as a verified success or a failure.
+ */
+export type QueryProbeResult =
+  | { status: 'ready' }
+  | { status: 'unavailable' }
+  | { status: 'rate-limited'; retryAfterMs?: number };
+
+/**
  * Check that the backend can run a query against `repo`. `/api/health` only
  * answers liveness; this goes through `/api/query`, the same path user queries
  * take, so a missing repo or a graph database that cannot be opened reports as
  * unavailable. Never throws.
- *
- * A 429 is not evidence the database is unavailable: `/api/query` is
- * rate-limited per IP (#4612), and the probe shares that budget with user
- * queries, so an exhausted budget would otherwise mark a healthy database
- * unavailable and disable the query UI until the window resets. Rate
- * limiting is transient — report ready and let the actual query surface the
- * limit if it is still in force when the user runs it.
  */
-export const probeQueryService = async (repo?: string): Promise<boolean> => {
+export const probeQueryService = async (repo?: string): Promise<QueryProbeResult> => {
   try {
     const response = await fetchWithTimeout(`${_backendUrl}/api/query`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ cypher: 'RETURN 1', repo }),
     });
-    return response.ok || response.status === 429;
+    if (response.ok) return { status: 'ready' };
+    if (response.status === 429) {
+      const header = response.headers.get('retry-after');
+      const seconds = header === null ? Number.NaN : Number(header);
+      const retryAfterMs =
+        Number.isFinite(seconds) && seconds >= 0
+          ? seconds * 1000
+          : header !== null && Number.isFinite(Date.parse(header))
+            ? Math.max(0, Date.parse(header) - Date.now())
+            : undefined;
+      return { status: 'rate-limited', retryAfterMs };
+    }
+    return { status: 'unavailable' };
   } catch {
-    return false;
+    return { status: 'unavailable' };
   }
 };
 

@@ -40,6 +40,14 @@ export interface ResilientFetchOptions {
   };
   /** Clock override propagated into Retry-After HTTP-date math and breaker. */
   now?: () => number;
+  /**
+   * Treat an exhausted 429 as breaker-neutral instead of an origin failure.
+   * Opt in when 429 is a per-route budget signal from a healthy server
+   * (e.g. the web backend's route limiters): throttling one route must not
+   * open a breaker shared by unrelated routes on the same origin. The 429
+   * still retries per the retry budget and still surfaces to the caller.
+   */
+  rateLimitBreakerNeutral?: boolean;
 }
 
 /** Cap on any single Retry-After wait — protects CLI from a buggy registry. */
@@ -77,7 +85,12 @@ export function parseRetryAfter(value: string | null, now: () => number = Date.n
 type Outcome =
   | { kind: 'success'; resp: Response }
   | { kind: 'terminal-client'; resp: Response } // 4xx other than 429: no retry, breaker neutral
-  | { kind: 'retryable-status'; resp: Response; afterMs: number | undefined } // 5xx, 429
+  | {
+      kind: 'retryable-status';
+      resp: Response;
+      afterMs: number | undefined;
+      breakerNeutral?: boolean;
+    } // 5xx, 429
   | { kind: 'terminal-network'; err: unknown } // TimeoutError or AbortError: no retry, breaker neutral
   | { kind: 'retryable-network'; err: unknown }; // DNS, ECONNRESET, etc.
 
@@ -105,6 +118,7 @@ export function classifyOutcome(
   result: { kind: 'error'; err: unknown } | { kind: 'response'; resp: Response },
   now: () => number,
   retryAfterCapMs = RETRY_AFTER_CAP_MS,
+  rateLimitBreakerNeutral = false,
 ): Outcome {
   if (result.kind === 'error') {
     if (isTerminalNetworkError(result.err)) {
@@ -126,6 +140,7 @@ export function classifyOutcome(
       kind: 'retryable-status',
       resp,
       afterMs: parsed !== null ? Math.min(parsed, retryAfterCapMs) : undefined,
+      breakerNeutral: rateLimitBreakerNeutral,
     };
   }
   if (resp.status >= 500) return { kind: 'retryable-status', resp, afterMs: undefined };
@@ -217,7 +232,12 @@ export async function resilientFetch(
       result = { kind: 'error', err };
     }
 
-    const outcome = classifyOutcome(result, now, retryConfig.retryAfterCapMs);
+    const outcome = classifyOutcome(
+      result,
+      now,
+      retryConfig.retryAfterCapMs,
+      opts.rateLimitBreakerNeutral,
+    );
 
     switch (outcome.kind) {
       case 'success':
@@ -244,7 +264,10 @@ export async function resilientFetch(
 
       case 'retryable-status':
         if (attempt + 1 >= retryConfig.maxAttempts) {
-          breaker.recordFailure();
+          // A breaker-neutral 429 (per-route throttling on a healthy
+          // origin) must neither increment nor reset the failure count.
+          if (outcome.breakerNeutral) breaker.recordNeutral();
+          else breaker.recordFailure();
           throw new ResilientFetchExhaustedError(outcome.resp);
         }
         await sleep(

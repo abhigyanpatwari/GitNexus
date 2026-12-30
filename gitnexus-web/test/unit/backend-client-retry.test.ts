@@ -94,6 +94,38 @@ describe('backend-client retry budget (method-aware)', () => {
     expect(getBreaker(bKey).getConsecutiveFailures()).toBe(0);
   });
 
+  it('route-level 429s do not open the shared backend circuit breaker (#4612)', async () => {
+    // Three throttled POSTs (search/query budget exhausted) on a healthy
+    // server: each surfaces as rate_limited, none counts as an origin
+    // failure, and an unrelated request still goes through afterwards.
+    let n = 0;
+    const fetchMock = vi.fn(async () => {
+      n += 1;
+      if (n <= 3) {
+        return new Response(JSON.stringify({ error: 'Too many requests' }), {
+          status: 429,
+          headers: { 'Content-Type': 'application/json', 'Retry-After': '30' },
+        });
+      }
+      return new Response('[]', {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    for (let i = 0; i < 3; i++) {
+      await expect(startAnalyze({ path: '/tmp/repo' })).rejects.toMatchObject({
+        status: 429,
+        code: 'rate_limited',
+      });
+    }
+    expect(getBreaker(`web-backend:${BASE}`).getConsecutiveFailures()).toBe(0);
+    expect(getBreaker(`web-backend:${BASE}`).getState()).toBe('closed');
+
+    await expect(fetchRepos()).resolves.toEqual([]);
+  });
+
   it('maps an origin-blocked 403 to BackendError code "origin_blocked"', async () => {
     const fetchMock = vi.fn(
       async () =>

@@ -70,7 +70,7 @@ const openQuery = (query = 'RETURN 1') => {
 
 beforeEach(async () => {
   vi.mocked(probeBackendStatus).mockReset().mockResolvedValue('ok');
-  vi.mocked(probeQueryService).mockReset().mockResolvedValue(true);
+  vi.mocked(probeQueryService).mockReset().mockResolvedValue({ status: 'ready' });
   vi.mocked(runQuery).mockReset().mockResolvedValue([]);
   await i18nReady;
   await i18n.changeLanguage('en');
@@ -179,14 +179,14 @@ describe('query readiness', () => {
   });
 
   it('stays unavailable when the server is live but the repo cannot be queried', async () => {
-    vi.mocked(probeQueryService).mockResolvedValue(false);
+    vi.mocked(probeQueryService).mockResolvedValue({ status: 'unavailable' });
     start();
     const { run } = openQuery();
     expect(await screen.findByTestId('status-query-unavailable')).toBeInTheDocument();
     expect(probeQueryService).toHaveBeenCalledWith('repo-a');
     expect(run).toBeDisabled();
 
-    vi.mocked(probeQueryService).mockResolvedValue(true);
+    vi.mocked(probeQueryService).mockResolvedValue({ status: 'ready' });
     fireEvent.click(screen.getByRole('button', { name: 'Check again' }));
     expect(await screen.findByTestId('status-ready')).toBeInTheDocument();
     expect(run).toBeEnabled();
@@ -203,9 +203,9 @@ describe('automatic re-check', () => {
   it('recovers on the same connection after subsequent failed probes', async () => {
     vi.useFakeTimers();
     vi.mocked(probeQueryService)
-      .mockResolvedValueOnce(false)
-      .mockResolvedValueOnce(false)
-      .mockResolvedValue(true);
+      .mockResolvedValueOnce({ status: 'unavailable' })
+      .mockResolvedValueOnce({ status: 'unavailable' })
+      .mockResolvedValue({ status: 'ready' });
     start();
     const { run } = openQuery();
 
@@ -235,11 +235,11 @@ describe('automatic re-check', () => {
 
   it('recovers on the last retry in the bounded window', async () => {
     vi.useFakeTimers();
-    vi.mocked(probeQueryService).mockResolvedValue(false);
+    vi.mocked(probeQueryService).mockResolvedValue({ status: 'unavailable' });
     for (let attempt = 0; attempt < QUERY_READINESS_RETRY_DELAYS_MS.length; attempt += 1) {
-      vi.mocked(probeQueryService).mockResolvedValueOnce(false);
+      vi.mocked(probeQueryService).mockResolvedValueOnce({ status: 'unavailable' });
     }
-    vi.mocked(probeQueryService).mockResolvedValueOnce(true);
+    vi.mocked(probeQueryService).mockResolvedValueOnce({ status: 'ready' });
     start();
     const { run } = openQuery();
 
@@ -259,7 +259,7 @@ describe('automatic re-check', () => {
 
   it('stops after the bounded retry window', async () => {
     vi.useFakeTimers();
-    vi.mocked(probeQueryService).mockResolvedValue(false);
+    vi.mocked(probeQueryService).mockResolvedValue({ status: 'unavailable' });
     start();
     const { run } = openQuery();
 
@@ -285,7 +285,7 @@ describe('automatic re-check', () => {
 
   it('cancels the automatic re-check on disconnect', async () => {
     vi.useFakeTimers();
-    vi.mocked(probeQueryService).mockResolvedValueOnce(false).mockResolvedValue(true);
+    vi.mocked(probeQueryService).mockResolvedValueOnce({ status: 'unavailable' }).mockResolvedValue({ status: 'ready' });
     start();
     openQuery();
 
@@ -305,7 +305,7 @@ describe('automatic re-check', () => {
 
   it('cancels the automatic re-check when switching repos', async () => {
     vi.useFakeTimers();
-    vi.mocked(probeQueryService).mockResolvedValueOnce(false).mockResolvedValue(true);
+    vi.mocked(probeQueryService).mockResolvedValueOnce({ status: 'unavailable' }).mockResolvedValue({ status: 'ready' });
     start();
     openQuery();
 
@@ -331,7 +331,7 @@ describe('automatic re-check', () => {
 
   it('restarts the bounded schedule after Check again', async () => {
     vi.useFakeTimers();
-    vi.mocked(probeQueryService).mockResolvedValue(false);
+    vi.mocked(probeQueryService).mockResolvedValue({ status: 'unavailable' });
     start();
     openQuery();
 
@@ -360,4 +360,36 @@ describe('automatic re-check', () => {
     expect(probeQueryService).toHaveBeenCalledTimes(3 + QUERY_READINESS_RETRY_DELAYS_MS.length);
     expect(screen.getByTestId('status-query-unavailable')).toBeInTheDocument();
   });
+  it('stays checking after a rate-limited probe and re-probes after Retry-After', async () => {
+    vi.useFakeTimers();
+    vi.mocked(probeQueryService)
+      .mockResolvedValueOnce({ status: 'rate-limited', retryAfterMs: 45_000 })
+      .mockResolvedValueOnce({ status: 'unavailable' });
+    start();
+    const { run } = openQuery();
+
+    await act(async () => {});
+
+    // Indeterminate: neither falsely ready nor marked unavailable, and the
+    // retry is scheduled past the limit, not on the short first delay.
+    expect(screen.getByTestId('status-query-checking')).toBeInTheDocument();
+    expect(screen.queryByTestId('status-ready')).not.toBeInTheDocument();
+    expect(run).toBeDisabled();
+    expect(probeQueryService).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(QUERY_READINESS_RETRY_DELAYS_MS[0]);
+    });
+    expect(probeQueryService).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(45_250);
+    });
+
+    // The re-probe verifies for real: this repo cannot be queried.
+    expect(probeQueryService).toHaveBeenCalledTimes(2);
+    expect(screen.getByTestId('status-query-unavailable')).toBeInTheDocument();
+    expect(run).toBeDisabled();
+  });
+
 });

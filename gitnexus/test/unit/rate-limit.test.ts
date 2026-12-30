@@ -168,17 +168,14 @@ describe('createRouteLimiter — integration with a real route', () => {
   });
 });
 
-// Behavioral pin replacing the prior `expect(DEFAULT_RATE_LIMIT_RPM).toBe(60)`
-// constant assertion — that test pinned the magic number, this test pins the
-// observable contract that the production default does not 429 at typical
-// interactive load.
+// Behavioral pin of the production default budget: 60 requests pass and
+// request 61 is rejected within the window, so the default cannot drift.
 describe('createRouteLimiter — production default', () => {
-  it('default policy permits 60 requests in a minute (no opts override)', async () => {
+  it('default policy permits exactly 60 requests in a minute, then 429s (#4612)', async () => {
     // Build an app that uses the production-default limiter (no opts override).
-    // 60 requests is well under the default 60 rpm/IP, so all should pass.
-    // Going to 61 would 429 but takes the full window to test deterministically;
-    // the contract we want pinned here is "default does not throttle interactive
-    // use" — the 429 path is already covered by the integration tests above.
+    // Pin the promised 60 rpm budget itself, not just the route wiring:
+    // raising DEFAULT_RATE_LIMIT_RPM must fail here instead of silently
+    // loosening /api/query and /api/search, which use this default.
     const { server, baseUrl } = await startServer(
       (() => {
         const app = express();
@@ -197,7 +194,12 @@ describe('createRouteLimiter — production default', () => {
         if (res.status !== 200) {
           throw new Error(`request ${i}/60 returned ${res.status} under default policy`);
         }
+        if (i === 60) {
+          expect(res.headers.get('ratelimit')).toMatch(/limit=60/);
+        }
       }
+      const overLimit = await fetch(`${baseUrl}/test/file`);
+      expect(overLimit.status).toBe(429);
     } finally {
       await stopServer(server);
     }
