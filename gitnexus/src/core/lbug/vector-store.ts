@@ -26,10 +26,10 @@ export function positionalNodeStem(nodeId: string): string | null {
   return stem !== nodeId ? stem : null;
 }
 
-/** Legacy receipts without an input digest cannot prove a move. Distinct
- * provider inputs or relative chunk layouts need distinct lookup keys. */
+/** Only the SHA-256 digest includes relative ranges. Bare content hashes
+ * and absolute source digests cannot prove a move. */
 function movedReuseKey(nodeId: string, hash: string, span: number): string | null {
-  if (!/^[a-f0-9]{40}:[a-f0-9]{40}$/.test(hash)) return null;
+  if (!/^[a-f0-9]{40}:[a-f0-9]{64}$/.test(hash)) return null;
   const stem = positionalNodeStem(nodeId);
   return stem ? `${hash}:${span}:${stem}` : null;
 }
@@ -763,7 +763,8 @@ export class VectorStore {
           receipt.chunks !== node.chunks ||
           node.chunks < 1 ||
           (node.inputsDigest !== undefined &&
-            (!/^[a-f0-9]{40}$/.test(node.inputsDigest) || !/^[a-f0-9]{40}$/.test(node.contentHash)))
+            (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(node.inputsDigest) ||
+              !/^[a-f0-9]{40}$/.test(node.contentHash)))
         )
           throw new Error('Vector node coverage does not match its generated chunks');
         verified.push(receipt);

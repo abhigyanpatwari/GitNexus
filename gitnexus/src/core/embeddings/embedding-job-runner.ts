@@ -468,12 +468,16 @@ export async function runEmbeddingJob(
 
     const sourceAware = (node: EmbeddableNode) =>
       options.sourceContext?.contentRetention === 'full' && needsEmbeddingSource(node, config);
-    // Keep the existing absolute source digest intact. A movable group instead
-    // proves the ordered provider text and ranges relative to its own start.
+    // Match the existing absolute source digest written by the legacy pipeline.
+    const sourceInputHasher = () =>
+      createHash('sha1').update('embedding-inputs:v1\n').update(JSON.stringify(config.modelId));
+    // Movable groups use a distinct SHA-256 digest of provider text and relative ranges.
     const inputHasher = (input: ReuseCheck['input'], movable: boolean) => {
-      const hash = createHash('sha1')
-        .update(movable ? 'embedding-inputs:relative:v1\n' : 'embedding-inputs:v1\n')
-        .update(JSON.stringify(config.modelId));
+      const hash = movable
+        ? createHash('sha256')
+            .update('embedding-inputs:relative:v1\n')
+            .update(JSON.stringify(config.modelId))
+        : sourceInputHasher();
       const offset = movable ? input.sourceStartLine : 0;
       return {
         update: ({ text, startLine, endLine }: EmbeddingInput) => {
@@ -512,14 +516,16 @@ export async function runEmbeddingJob(
           return digest;
         };
         const matchesHash = async (previous: string): Promise<boolean> => {
-          if (!movable && !sourceAware(node)) return false;
-          if (!/^[a-f0-9]{40}:[a-f0-9]{40}$/.test(previous)) return false;
           const sameBase = previous.startsWith(`${baseHash}:`);
-          if (sameBase && !movable) {
+          if (movable) {
+            if (!sameBase || previous !== `${baseHash}:${await inputsDigest()}`) return false;
+          } else if (!sourceAware(node) || !/^[a-f0-9]{40}:[a-f0-9]{40}$/.test(previous)) {
+            return false;
+          }
+          if (sameBase) {
             input.contentHash = previous;
             return true;
           }
-          if (movable && !sameBase) return false;
           const current = await inputsDigest();
           if (!previous.endsWith(`:${current}`)) return false;
           input.contentHash = `${baseHash}:${current}`;

@@ -866,7 +866,7 @@ describe('bounded durable embedding runner', () => {
       expect(f1.provider).not.toHaveBeenCalled();
       const copied = (await store.completedNodes([id])).get(id) as VectorNodeReceipt;
       expect(copied).toMatchObject({ sourceStartLine: 40, chunks: 2 });
-      expect(copied.contentHash).toMatch(/^[a-f0-9]{40}:[a-f0-9]{40}$/);
+      expect(copied.contentHash).toMatch(/^[a-f0-9]{40}:[a-f0-9]{64}$/);
       expect(copied.contentHash).toBe(
         (await reuse.completedNodes([oldId])).get(oldId)?.contentHash,
       );
@@ -973,7 +973,7 @@ describe('bounded durable embedding runner', () => {
       // Multi-block (>256 chunks) hash reuse evicts prior blocks while supporting
       // multiple candidates against the same receipt and rejecting block-2 mismatches.
       const multiChunks = 260;
-      const multiHash = `${'a'.repeat(40)}:${'b'.repeat(40)}`;
+      const multiHash = `${'a'.repeat(40)}:${'b'.repeat(64)}`;
       const multiSrcSetup = await nextSetup();
       await store.beginNodes([
         {
@@ -1850,7 +1850,7 @@ describe('separate durable vector artifacts', () => {
     try {
       const entry = (i: number, column: number) => ({
         nodeId: `Function:a:plan${i}@1:${column}`,
-        contentHash: `${'a'.repeat(40)}:${'b'.repeat(40)}`,
+        contentHash: `${'a'.repeat(40)}:${'b'.repeat(64)}`,
         sourceStartLine: 1,
         sourceEndLine: 2,
       });
@@ -1866,13 +1866,22 @@ describe('separate durable vector artifacts', () => {
           yield chunk(0);
         },
       }));
-      const legacy = { ...entry(65, 0), contentHash: 'a'.repeat(40) };
-      await source.beginNodes([legacy]);
-      await source.appendBatch([{ ...legacy, ...chunk(0) }]);
-      await source.finishNodes([{ ...legacy, chunks: 1 }]);
-      expect(await source.reusable(legacy.nodeId, legacy.contentHash)).not.toBeNull();
-      requests.push({ ...requests[0], ...legacy, nodeId: entry(65, 1).nodeId });
-      expect((await store.reusableByHash(source, requests)).size).toBe(2);
+      // A bare hash or an absolute source digest still works for the exact ID only.
+      const legacy = [
+        { ...entry(65, 0), contentHash: 'a'.repeat(40) },
+        { ...entry(66, 0), contentHash: `${'a'.repeat(40)}:${'b'.repeat(40)}` },
+      ];
+      await source.beginNodes(legacy);
+      await source.appendBatch(legacy.map((node) => ({ ...node, ...chunk(0) })));
+      await source.finishNodes(legacy.map((node) => ({ ...node, chunks: 1 })));
+      expect((await source.reusableNodes(legacy)).size).toBe(2);
+      const moved = legacy.map((node, i) => ({
+        ...requests[0],
+        ...node,
+        nodeId: entry(65 + i, 1).nodeId,
+      }));
+      const hits = await store.reusableByHash(source, [...requests, ...moved]);
+      expect(new Set(hits.keys())).toEqual(new Set(requests.map((node) => node.nodeId)));
     } finally {
       await source.close();
     }
@@ -1957,16 +1966,20 @@ describe('separate durable vector artifacts', () => {
       }));
       await store.appendBatch(rows);
     }
+    const digests = ['3'.repeat(40), '4'.repeat(64), undefined];
+    await expect(
+      store.finishNodes([{ ...nodes[1], chunks: 300, inputsDigest: '4'.repeat(63) }]),
+    ).rejects.toThrow('Vector node coverage');
     const receipts = await store.finishNodes(
       nodes.map((node, i) => ({
         ...node,
         chunks: i < 2 ? 300 : 1,
-        inputsDigest: i < 2 ? String(i + 3).repeat(40) : undefined,
+        inputsDigest: digests[i],
       })),
     );
     expect(receipts.map((receipt) => receipt.contentHash)).toEqual([
       `${nodes[0].contentHash}:${'3'.repeat(40)}`,
-      `${nodes[1].contentHash}:${'4'.repeat(40)}`,
+      `${nodes[1].contentHash}:${'4'.repeat(64)}`,
       nodes[2].contentHash,
     ]);
     await store.checkpointUnit(receipts);
