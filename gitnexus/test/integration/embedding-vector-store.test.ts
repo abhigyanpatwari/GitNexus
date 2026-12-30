@@ -925,9 +925,7 @@ describe('bounded durable embedding runner', () => {
       expect(sameStore.state).toMatchObject({ reusedNodes: 0, completedNodes: 1 });
       expect(f1.provider).toHaveBeenCalledTimes(1);
 
-      // Positional-ID TypeScript `declare interface` whose pre-AST contentHash matches across edits
-      // (`extractDeclarationOnly` skips `declare interface`, so only AST-extracted methodNames differ).
-      // This isolates the STRUCTURAL_LABELS exclusion in embedding-job-runner.ts.
+      // Structural symbols stay on the exact-ID path even when their position is part of the ID.
       const { contentHashForNode } =
         await import('../../src/core/embeddings/embedding-pipeline.js');
       const makeMovedInterface = (line: number, method16: string) => ({
@@ -943,53 +941,34 @@ describe('bounded durable embedding runner', () => {
         endLine: line + 17,
         isExported: true,
       });
-      const ifaceOldSetup = await nextSetup();
+      const embedInterface = async (
+        node: ReturnType<typeof makeMovedInterface>,
+        reuse?: VectorStore,
+      ) => {
+        const { directory, identity } = await nextSetup();
+        const source = makeSource(node as unknown as typeof base);
+        const manifest = await createEmbeddingWorkManifest(directory, 'iface', source);
+        const journal = await EmbeddingJobJournal.create(directory, identity, manifest);
+        f1.provider.mockClear();
+        const result = await f1.run({ directory, manifest, journal, source, store, reuse });
+        expect(result.state).toMatchObject({ reusedNodes: 0, completedNodes: 1 });
+        expect(f1.provider).toHaveBeenCalledTimes(1);
+        return f1.provider.mock.calls[0]?.[0];
+      };
       const ifaceOldNode = makeMovedInterface(10, 'oldSixteenthMethod');
-      const ifaceOldSource = makeSource(ifaceOldNode as unknown as typeof base);
-      const ifaceOldManifest = await createEmbeddingWorkManifest(
-        ifaceOldSetup.directory,
-        'iface-old',
-        ifaceOldSource,
-      );
-      const ifaceOldJournal = await EmbeddingJobJournal.create(
-        ifaceOldSetup.directory,
-        ifaceOldSetup.identity,
-        ifaceOldManifest,
-      );
-      await f1.run({
-        directory: ifaceOldSetup.directory,
-        manifest: ifaceOldManifest,
-        journal: ifaceOldJournal,
-        source: ifaceOldSource,
-        store,
-      });
+      const originalInputs = await embedInterface(ifaceOldNode);
       const ifaceReuse = store;
-      const ifaceNewSetup = await nextSetup();
-      const ifaceNewNode = makeMovedInterface(24, 'renamedSixteenthMethod');
-      expect(contentHashForNode(ifaceNewNode)).toBe(contentHashForNode(ifaceOldNode));
-      const ifaceNewSource = makeSource(ifaceNewNode as unknown as typeof base);
-      const ifaceNewManifest = await createEmbeddingWorkManifest(
-        ifaceNewSetup.directory,
-        'iface-new',
-        ifaceNewSource,
-      );
-      const ifaceNewJournal = await EmbeddingJobJournal.create(
-        ifaceNewSetup.directory,
-        ifaceNewSetup.identity,
-        ifaceNewManifest,
-      );
-      f1.provider.mockClear();
-      const ifaceMoved = await f1.run({
-        directory: ifaceNewSetup.directory,
-        manifest: ifaceNewManifest,
-        journal: ifaceNewJournal,
-        source: ifaceNewSource,
-        store,
-        reuse: ifaceReuse,
-      });
-      expect(ifaceMoved.state).toMatchObject({ reusedNodes: 0, completedNodes: 1 });
-      expect(f1.provider).toHaveBeenCalledTimes(1);
-      expect(f1.provider.mock.calls[0]?.[0]?.[0]).toContain('renamedSixteenthMethod');
+
+      // Identical text and layout leave only the structural-label guard blocking reuse.
+      const moved = makeMovedInterface(24, 'oldSixteenthMethod');
+      expect(contentHashForNode(moved)).toBe(contentHashForNode(ifaceOldNode));
+      expect(await embedInterface(moved, ifaceReuse)).toEqual(originalInputs);
+
+      // A change beyond the first 15 methods can leave the pre-AST hash unchanged.
+      const renamed = makeMovedInterface(24, 'renamedSixteenthMethod');
+      expect(contentHashForNode(renamed)).toBe(contentHashForNode(ifaceOldNode));
+      const renamedInputs = await embedInterface(renamed, ifaceReuse);
+      expect(renamedInputs?.[0]).toContain('renamedSixteenthMethod');
 
       // Multi-block (>256 chunks) hash reuse evicts prior blocks while supporting
       // multiple candidates against the same receipt and rejecting block-2 mismatches.
