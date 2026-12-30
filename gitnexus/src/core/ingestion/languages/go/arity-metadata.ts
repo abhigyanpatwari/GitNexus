@@ -21,6 +21,7 @@ export function computeGoDeclarationArity(node: SyntaxNode): GoArityMetadata {
 function computeGoParameterMetadata(params: SyntaxNode): GoArityMetadata {
   let count = 0;
   let required = 0;
+  let variadic = false;
   const types: string[] = [];
 
   for (let i = 0; i < params.namedChildCount; i++) {
@@ -40,12 +41,18 @@ function computeGoParameterMetadata(params: SyntaxNode): GoArityMetadata {
     if (param.type === 'variadic_parameter_declaration') {
       const typeNode = param.childForFieldName('type');
       const typeName = typeNode === null ? '...' : `...${typeNode.text}`;
-      count++;
+      variadic = true;
       types.push(typeName);
     }
   }
 
-  return { parameterCount: count, requiredParameterCount: required, parameterTypes: types };
+  // A variadic function takes any number of arguments, so it has no maximum.
+  // Shared overload narrowing reads `parameterCount` as a hard limit.
+  return {
+    ...(variadic ? {} : { parameterCount: count }),
+    requiredParameterCount: required,
+    parameterTypes: types,
+  };
 }
 
 export function computeGoCallArity(callNode: SyntaxNode): number {

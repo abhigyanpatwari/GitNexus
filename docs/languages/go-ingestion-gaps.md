@@ -53,6 +53,8 @@ interface methods, fields and function locals stay out of the package namespace,
 even when a method shares a name with a package function.
 The [callback tests](../../gitnexus/tools/compiler-conformance/go/test/resolution/callable-value-flow.test.ts) check method parameters
 and multi-value assignments by position.
+The [variadic method fixture](../../gitnexus/test/fixtures/compiler-conformance/go-variadic-methods/) checks method calls that pass
+no value, one value or several to a `...` parameter, such as `root.AddCommand(a, b)`.
 
 - [Language provider directory](../../gitnexus/src/core/ingestion/languages/go/).
 - [Scope resolver](../../gitnexus/src/core/ingestion/languages/go/scope-resolver.ts).

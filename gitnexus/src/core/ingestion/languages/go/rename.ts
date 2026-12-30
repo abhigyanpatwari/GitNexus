@@ -212,7 +212,8 @@ export const goRenameProvider: RenameProvider = {
         !!left.ownerId &&
         !!right.ownerId &&
         simpleQualifiedName(left) === simpleQualifiedName(right) &&
-        left.parameterCount === right.parameterCount,
+        left.parameterCount === right.parameterCount &&
+        left.requiredParameterCount === right.requiredParameterCount,
     });
   },
   validateName(name) {
