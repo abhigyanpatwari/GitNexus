@@ -279,6 +279,20 @@ function classifyGroupedParameter(source: string): ParameterTypeClass {
   return unknownTypeClass('unknown');
 }
 
+// Strip only the outer declarator. Template arguments keep their own cv and pointers.
+function parameterBaseSpelling(rawType: string) {
+  const stripIndirection = (spelling: string) =>
+    spelling.replace(/\b(const|volatile|restrict)\b|[&*]/g, ' ');
+  const open = rawType.indexOf('<');
+  const close = rawType.lastIndexOf('>');
+  if (open < 0 || close <= open) return stripIndirection(rawType);
+  return (
+    stripIndirection(rawType.slice(0, open)) +
+    rawType.slice(open, close + 1) +
+    stripIndirection(rawType.slice(close + 1))
+  );
+}
+
 export function classifyCppParameterType(
   rawType: string,
   declaratorText?: string,
@@ -300,16 +314,7 @@ export function classifyCppParameterType(
   const referenceKind = reference === '&&' ? 'rvalue-ref' : 'lvalue-ref';
   const pointerCv = cvLevelOf(outerPointer);
   const base = normalizeCppParamType(rawType);
-  const stripIndirection = (spelling: string) =>
-    spelling.replace(/\b(const|volatile|restrict)\b|[&*]/g, ' ');
-  const open = rawType.indexOf('<');
-  const close = rawType.lastIndexOf('>');
-  const bareType =
-    open >= 0 && close > open
-      ? stripIndirection(rawType.slice(0, open)) +
-        rawType.slice(open, close + 1) +
-        stripIndirection(rawType.slice(close + 1))
-      : stripIndirection(rawType);
+  const bareType = parameterBaseSpelling(rawType);
   const typeIdentity = scalarIdentity(bareType, base);
 
   return {
@@ -778,8 +783,9 @@ export function templateArgumentsFor(
   rawType: string,
 ): Partial<Pick<ParameterTypeClass, 'templateArguments' | 'base' | 'typeIdentity'>> {
   const start = terminalTemplateOpen(rawType);
-  if (start < 0) {
-    // Outer<int>::Plain owns no arguments, but its enclosing class does.
+  if (start < 0 || (start !== rawType.indexOf('<') && /^<\s*>/.test(rawType.slice(start)))) {
+    // Outer<int>::Plain and Outer<int>::Inner<> have no written terminal
+    // arguments to deduce. Both still depend on the enclosing specialization.
     return rawType.includes('<') ? { typeIdentity: normalizeCppTemplateArgType(rawType) } : {};
   }
   const templateArguments = parseTopLevelTemplateArguments(rawType, start);
@@ -814,6 +820,7 @@ export function normalizeCppTemplateArgType(raw: string): string {
 }
 
 export function findFuncDeclarator(node: SyntaxNode): SyntaxNode | null {
+  if (node.type === 'function_declarator') return node;
   let parent = node;
   let decl = parent.childForFieldName('declarator');
   // Unwrap declarator wrappers. Deleted free functions are represented as

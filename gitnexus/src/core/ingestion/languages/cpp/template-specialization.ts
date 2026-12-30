@@ -588,8 +588,8 @@ export interface CppUnifyOptions {
    * `S<int>` does NOT match `S<const T&>` or `S<const T>`.
    */
   readonly adjustCallParam?: boolean;
-  /** A call may resolve distinct argument spellings to the same type. */
-  readonly sameBinding?: (a: CppTypeTerm, b: CppTypeTerm) => boolean;
+  /** Select the equivalent spelling that still resolves at the call site. */
+  readonly sameBinding?: (a: CppTypeTerm, b: CppTypeTerm) => CppTypeTerm | undefined;
 }
 
 export function unifyCppTypePattern(
@@ -743,9 +743,14 @@ function bindTemplateParam(
     if (existing.fromArrayBound) bindings.set(name, deduced);
     return true;
   }
-  if (existing !== undefined)
-    return termsEqual(existing, deduced) || !!sameBinding?.(existing, deduced);
-  bindings.set(name, deduced);
+  if (!existing) {
+    bindings.set(name, deduced);
+    return true;
+  }
+  if (termsEqual(existing, deduced)) return true;
+  const common = sameBinding?.(existing, deduced);
+  if (!common) return false;
+  bindings.set(name, common);
   return true;
 }
 

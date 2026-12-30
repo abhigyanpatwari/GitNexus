@@ -1586,10 +1586,56 @@ function factoryArgumentSpelling(
   if (spelling && spelling.length <= 4096) return { raw, spelling };
 }
 
+export interface CppDefaultSource {
+  readonly previous: SymbolDefinition;
+  readonly scope: TypeRef['declaredAtScope'] | undefined;
+}
+
+interface FactoryBindings {
+  readonly names: ReadonlySet<string>;
+  readonly bindings: ReadonlyMap<string, CppTypeTerm>;
+  readonly origins: ReadonlyMap<string, TypeRef>;
+  readonly declared: TypeRef;
+}
+
+// Two declarations can give the same slot different names. Evaluate a
+// default in the source declaration with earlier arguments bound by position.
+function factoryDefaultContext(
+  source: CppDefaultSource | undefined,
+  parameters: NonNullable<SymbolDefinition['typeParameters']>,
+  slot: number,
+  current: FactoryBindings,
+): FactoryBindings {
+  if (!source) return current;
+  const { previous, scope } = source;
+  const bindings = new Map<string, CppTypeTerm>();
+  const origins = new Map<string, TypeRef>();
+  const names = new Set<string>();
+  for (let i = 0; i < slot; i++) {
+    const name = previous.typeParameters?.[i]?.name;
+    if (!name) continue;
+    names.add(name);
+    const local = parameters[i].name;
+    const term = current.bindings.get(local);
+    if (term) bindings.set(name, term);
+    const origin = current.origins.get(local);
+    if (origin) origins.set(name, origin);
+  }
+  const declared = {
+    ...current.declared,
+    declaredAtScope: scope ?? current.declared.declaredAtScope,
+    bindingRange: previous.declarationRange,
+    lookupPosition: previous.declarationRange,
+  };
+  return { names, bindings, origins, declared };
+}
+
 /** Bind arguments in order. An earlier deduced parameter can be unknown
  * and still be irrelevant to the result, as in U = Product. */
 export function cppFactoryTypeArgument(
-  producer: SymbolDefinition,
+  producer: SymbolDefinition & {
+    readonly inheritedDefaults?: ReadonlyMap<number, CppDefaultSource>;
+  },
   explicit: readonly string[],
   declared: TypeRef,
   site: ReferenceSite,
@@ -1609,10 +1655,22 @@ export function cppFactoryTypeArgument(
     return declared;
   const bindings = new Map<string, CppTypeTerm>();
   const origins = new Map<string, TypeRef>();
+  const current = { names, bindings, origins, declared };
   const caller = { ...declared, declaredAtScope: site.inScope, lookupPosition: site.atRange };
   for (const [i, { name, defaultType }] of parameters.entries()) {
     const supplied = explicit[i] ?? cppDeducedTemplateArgument(name, producer, site, sameType);
-    const argument = factoryArgumentSpelling(supplied, defaultType, names, bindings);
+    const context = factoryDefaultContext(
+      producer.inheritedDefaults?.get(i),
+      parameters,
+      i,
+      current,
+    );
+    const argument = factoryArgumentSpelling(
+      supplied,
+      defaultType,
+      context.names,
+      context.bindings,
+    );
     if (!argument) continue;
     const { raw, spelling } = argument;
     // T can be Widget*& after forwarding. Lookup needs Widget, while
@@ -1624,7 +1682,7 @@ export function cppFactoryTypeArgument(
           declaredSpelling,
           rawName: normalizeCppTypeName(declaredSpelling, { preserveGlobal: true }),
         }
-      : factoryDefaultRef(raw, spelling, declared, origins);
+      : factoryDefaultRef(raw, spelling, context.declared, context.origins);
     if (name === resultType) return ref;
     const term = parseCppTypeTerm(spelling);
     if (term) bindings.set(name, term);

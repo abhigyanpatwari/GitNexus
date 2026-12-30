@@ -35,7 +35,7 @@ import {
 import { cppArityCompatibility } from './arity.js';
 import { cppHeaderVisibleBefore, cppIncludeClosure } from './include-closure.js';
 import type { cppTypeNameAt } from './member-lookup.js';
-import type { cppFactoryTypeArgument } from './ctad.js';
+import type { cppFactoryTypeArgument, CppDefaultSource } from './ctad.js';
 import {
   CPP_FUNDAMENTAL_POINTEE,
   CPP_VALUE_ARGUMENT_PREFIX,
@@ -112,6 +112,20 @@ function qualifiedTemplateArguments(member: string) {
   });
 }
 
+// A class qualifier can have a list of its own. Only the terminal list
+// supplies member arguments. Keep the qualifier intact for base lookup.
+export function explicitMemberArguments(site: ReferenceSite, name: string) {
+  const raw = site.rawQualifiedName;
+  if (site.callForm !== 'member' || name !== site.name || !raw?.includes('<')) return;
+  const parts = splitCppQualifiedCallee(raw);
+  const member = parts?.member ?? raw;
+  if (!member.startsWith(name) || !member.slice(name.length).trimStart().startsWith('<')) return;
+  return {
+    supplied: qualifiedTemplateArguments(member).length,
+    site: { ...site, rawQualifiedName: parts ? parts.receiver + '::' + name : undefined },
+  };
+}
+
 /** Keep the whole written qualifier when the capture names this member.
  * An explicit template argument list excludes non-template overloads. */
 function qualifiedCallSpelling(receiver: string, member: string, raw?: string) {
@@ -146,19 +160,32 @@ function inheritedTemplateDefaults(
       (other) => callableRedeclarationSignature(other, scopes) === signature,
     );
     const visible = visiblePrototypes(same, scopes, { filePath: caller.filePath, position });
+    const inheritedDefaults = new Map<number, CppDefaultSource>();
     const typeParameters = params.map((param, i) => {
       if (i < supplied || param.defaultType) return param;
-      for (const previous of visible) {
-        const source = previous.typeParameters;
-        const value = source?.[i]?.defaultType;
-        if (!value || !source) continue;
-        const slot = source.findIndex((p) => p.name === value);
-        if (slot >= 0 && slot < i) return { ...param, defaultType: params[slot].name };
-      }
-      return param;
+      const previous = visible.find((candidate) => candidate.typeParameters?.[i]?.defaultType);
+      const defaultType = previous?.typeParameters?.[i]?.defaultType;
+      if (!previous || !defaultType) return param;
+      // A copied default keeps its original parameter names and lookup scope.
+      const scope = qualifiedProducers.get(scopes)?.index.ownerScopeByDefId.get(previous.nodeId);
+      inheritedDefaults.set(i, { previous, scope });
+      return { ...param, defaultType };
     });
-    return { ...def, typeParameters };
+    return { ...def, typeParameters, inheritedDefaults };
   });
+}
+
+// The declaration providing an omitted argument has to be visible now.
+function templateDefaultsVisible(
+  def: SymbolDefinition,
+  site: QualifiedCallsite | undefined,
+  caller: Scope | undefined,
+  scopes: ScopeResolutionIndexes,
+) {
+  const at = def.declarationRange;
+  if (!caller || !site?.atRange || !at) return true;
+  if (caller.filePath === def.filePath) return compareStart(at, site.atRange) <= 0;
+  return cppHeaderVisibleBefore(scopes, caller.filePath, site.atRange.startLine, def.filePath);
 }
 
 // An empty call cannot deduce a missing parameter. An explicit template
@@ -186,15 +213,7 @@ function acceptsExplicitArguments(
         : args.length < required
     )
       return false;
-    // The declaration providing an omitted argument has to be visible now.
-    if (caller && site?.atRange && at) {
-      if (caller.filePath === def.filePath) {
-        if (compareStart(at, site.atRange) > 0) return false;
-      } else if (
-        !cppHeaderVisibleBefore(scopes, caller.filePath, site.atRange.startLine, def.filePath)
-      )
-        return false;
-    }
+    if (!templateDefaultsVisible(def, site, caller, scopes)) return false;
   }
   return args.every((arg, i) =>
     facts.parameterKinds?.[i] === 'type'
@@ -390,6 +409,31 @@ function factoryResult(
   if (returnAnnotation) return { ...producer, returnAnnotation };
 }
 
+function eligibleMemberDeclarations(
+  candidates: readonly SymbolDefinition[],
+  explicit: readonly string[] | undefined,
+  callsite: QualifiedCallsite | undefined,
+  caller: Scope | undefined,
+  scopes: ScopeResolutionIndexes,
+  lookup?: QualifiedLookup,
+) {
+  if (!explicit && callsite?.arity !== 0) return { members: candidates, declarations: candidates };
+  const members =
+    candidates.length > 1 && callsite?.arity === 0 && caller && callsite.atRange
+      ? inheritedTemplateDefaults(
+          candidates,
+          explicit?.length ?? 0,
+          caller,
+          callsite.atRange,
+          scopes,
+        )
+      : candidates;
+  const declarations = members.filter((def) =>
+    acceptsExplicitArguments(def, explicit, callsite, caller, scopes, lookup),
+  );
+  return { members, declarations };
+}
+
 export function resolveCppQualifiedNamespaceMember(
   receiverName: string,
   memberName: string,
@@ -423,22 +467,14 @@ export function resolveCppQualifiedNamespaceMember(
       callerScope,
     );
   const caller = callerScope !== undefined ? scopes.scopeTree.getScope(callerScope) : undefined;
-  const members =
-    candidates.length > 1 && callsite?.arity === 0 && caller && callsite.atRange
-      ? inheritedTemplateDefaults(
-          candidates,
-          explicit?.length ?? 0,
-          caller,
-          callsite.atRange,
-          scopes,
-        )
-      : candidates;
-  const declarations =
-    explicit || callsite?.arity === 0
-      ? members.filter((def) =>
-          acceptsExplicitArguments(def, explicit, callsite, caller, scopes, lookup),
-        )
-      : members;
+  const { members, declarations } = eligibleMemberDeclarations(
+    candidates,
+    explicit,
+    callsite,
+    caller,
+    scopes,
+    lookup,
+  );
   if (declarations.length === 0) return alias ? 'ambiguous' : undefined;
   // Check defaults on the visible prototype without discarding its body.
   // A single eligible declaration admits its whole redeclaration group.

@@ -2,7 +2,8 @@ import { declarationParameterTypes } from '../../method-extractors/declaration-f
 import { cppMethodConfig } from '../../method-extractors/configs/c-cpp.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { parameterShapeIdTag } from '../../utils/method-props.js';
-import { CPP_NAMESPACE_SCOPE_WRAPPERS } from './captures.js';
+import { CPP_NAMESPACE_SCOPE_WRAPPERS, extractCppDeclarationReturnType } from './captures.js';
+import { extractCppTemplateConstraints } from './constraint-extractor.js';
 import { findCppFunctionDeclarator } from './detached-member-owner.js';
 
 type Qualifier = (node: SyntaxNode, name: string) => string;
@@ -46,15 +47,55 @@ function signature(node: SyntaxNode) {
   return { suffix, key: suffix + tag };
 }
 
-function sharedSignatures(entries: readonly { ns: string; key: string }[]) {
+function sharedSignatures<T>(
+  entries: readonly T[],
+  select: (entry: T) => { key: string; value: string } | undefined,
+) {
   const first = new Map<string, string>();
   const shared = new Set<string>();
-  for (const { ns, key } of entries) {
-    const owner = first.get(key);
-    if (owner === undefined) first.set(key, ns);
-    else if (owner !== ns) shared.add(key);
+  for (const entry of entries) {
+    const selected = select(entry);
+    if (!selected) continue;
+    const { key, value } = selected;
+    const previous = first.get(key);
+    if (previous === undefined) first.set(key, value);
+    else if (previous !== value) shared.add(key);
   }
   return shared;
+}
+
+// Two function templates can differ solely in their return types. Only
+// disambiguate templates whose namespace, parameters and constraint
+// payload would otherwise produce a single graph node.
+function templateOverloadSignature(node: SyntaxNode, ns: string, key: string) {
+  if (node.parent?.type !== 'template_declaration') return;
+  const declarator = findCppFunctionDeclarator(node);
+  const result = extractCppDeclarationReturnType(node, declarator);
+  if (!result) return;
+  const constraints = extractCppTemplateConstraints(node.parent, declarator);
+  return { key: JSON.stringify([ns, key, constraints]), value: result };
+}
+
+function graphOverloads(
+  group: readonly SyntaxNode[],
+  qualify: Qualifier,
+  suffixes: Map<number, string>,
+) {
+  const entries = group.map((node) => {
+    // The class extractor numbers anonymous blocks separately. For free
+    // functions, each reopening in this file names the same namespace.
+    const ns = qualify(node, '').replace(/@anon\d+/g, '@anon1');
+    const { suffix, key } = signature(node);
+    return { id: node.id, ns, suffix, key, template: templateOverloadSignature(node, ns, key) };
+  });
+  const shared = sharedSignatures(entries, ({ key, ns }) => ({ key, value: ns }));
+  const returns = sharedSignatures(entries, ({ template }) => template);
+  for (const { ns, key, suffix, id, template } of entries) {
+    const owner = ns && shared.has(key) ? '~namespace:' + ns : '';
+    const result =
+      template && returns.has(template.key) ? '~return:' + encodeURIComponent(template.value) : '';
+    if (owner || result) suffixes.set(id, suffix + owner + result);
+  }
 }
 
 function namespaceSuffixes(root: SyntaxNode, qualify: Qualifier) {
@@ -64,30 +105,20 @@ function namespaceSuffixes(root: SyntaxNode, qualify: Qualifier) {
     // Ordinary overloads in one scope already have distinct signature IDs.
     const parent = group[0].parent?.id;
     if (group.every((node) => node.parent?.id === parent)) continue;
-    const entries = group.map((node) => ({
-      id: node.id,
-      // The class extractor numbers anonymous blocks separately. For free
-      // functions, each reopening in this file names the same namespace.
-      ns: qualify(node, '').replace(/@anon\d+/g, '@anon1'),
-      ...signature(node),
-    }));
-    const shared = sharedSignatures(entries);
-    for (const { ns, key, suffix, id } of entries) {
-      if (ns && shared.has(key)) suffixes.set(id, suffix + '~namespace:' + ns);
-    }
+    graphOverloads(group, qualify, suffixes);
   }
   return suffixes;
 }
 
 /** Keep the ordinary overload ID unless it would merge two different
- * namespaces. The cached result contains no AST nodes. */
+ * namespaces or template returns. The cached result contains no AST nodes. */
 export function cppNamespaceFunctionSuffix(node: SyntaxNode, qualify?: Qualifier) {
   if (!qualify || (node.type !== 'function_definition' && node.type !== 'declaration')) return;
   const cached = byTree.get(node.tree);
   if (cached) return cached.get(node.id);
   let parent = node.parent;
   while (parent && CPP_NAMESPACE_SCOPE_WRAPPERS.has(parent.type)) parent = parent.parent;
-  if (parent?.type !== 'declaration_list') return;
+  if (parent?.type !== 'declaration_list' && node.parent?.type !== 'template_declaration') return;
   const suffixes = namespaceSuffixes(node.tree.rootNode, qualify);
   byTree.set(node.tree, suffixes);
   return suffixes.get(node.id);

@@ -50,6 +50,22 @@ function allMatches(src: string, predicate: (tags: string[]) => boolean, filePat
 // ── Scopes ──────────────────────────────────────────────────────────────────
 
 describe('C++ template parameter tokens', () => {
+  it('skips subscripts in generic lambda template parameters before a trailing return', () => {
+    for (const prefix of [
+      '[]<int N = arr[0]>()',
+      '[]<int N = arr[0]>(auto)',
+      '[]<class U = Box<decltype(arr[0])>>()',
+      '1 > []<int N = arr[i[0]]>()',
+      '[]<int N = (arr[0] > 0)> [[nodiscard]] ()',
+    ]) {
+      const arg = `decltype(${prefix} -> T { return {}; })`;
+      expect(mentionsBaseParameter(arg, 'T'), arg).toBe(true);
+    }
+    for (const expr of ['values<Box<int>>[i]->T', 'a > b[i]->T', 'p[i]()->T', 'x < y[i]->T']) {
+      expect(mentionsBaseParameter(`decltype(${expr})`, 'T'), expr).toBe(false);
+    }
+  });
+
   it('finds trailing lambda return types across attributes, comparisons and shifts', () => {
     for (const prefix of [
       '[] [[nodiscard]] ()',

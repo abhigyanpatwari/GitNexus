@@ -68,6 +68,7 @@ import {
   cppTemplateArgumentUses,
   type CppSameType,
 } from './constraint-filter.js';
+import type { CppConstraintPayload } from './constraint-extractor.js';
 import { preferCppConstraint } from './constraint-order.js';
 import {
   clearCppImplicitObjects,
@@ -1060,35 +1061,47 @@ function pointerTypeDefault(param: SyntaxNode) {
   if (slot?.defaultType) return slot;
 }
 
-/** Only ordinary, fixed arities can be checked without instantiation. */
-function templateParameterFacts(template: SyntaxNode, target: string | ReadonlySet<string>) {
-  if (directChildOfType(template, 'requires_clause')) return;
-  const list = template.childForFieldName('parameters');
-  if (!list) return;
-  // A bare * or & after a type default can be a sibling ERROR node.
-  // Keep it in the preceding slot, never as an extra argument.
-  let suffixes: Map<number, string> | undefined;
-  const params = list.hasError
+// A bare * or & after a type default can be a sibling ERROR node.
+// Keep it in the preceding slot, never as an extra argument.
+function recoverTemplateParameters(list: SyntaxNode) {
+  const suffixes = list.hasError ? new Map<number, string>() : undefined;
+  const params = suffixes
     ? list.namedChildren.filter((param) => {
         if (param.type !== 'ERROR' || !/^(?:\*|&&?)$/.test(param.text)) return true;
         const previous = param.previousSibling;
         if (previous?.type !== 'optional_type_parameter_declaration') return true;
-        (suffixes ??= new Map()).set(previous.startIndex, param.text);
+        suffixes.set(previous.startIndex, param.text);
         return false;
       })
     : list.namedChildren;
   const parameterSlots = cppParameterSlots(params);
+  if (!suffixes?.size || !parameterSlots) return { params, parameterSlots };
+  let index = 0;
+  for (const param of params) {
+    if (param.type === 'comment') continue;
+    const suffix = suffixes.get(param.startIndex);
+    if (suffix) {
+      const slot = parameterSlots[index];
+      if (!slot?.defaultType) return;
+      parameterSlots[index] = { ...slot, defaultType: slot.defaultType + suffix };
+    }
+    index++;
+  }
+  return { params, parameterSlots };
+}
+
+/** Only ordinary, fixed arities can be checked without instantiation. */
+function templateParameterFacts(template: SyntaxNode, target: string | ReadonlySet<string>) {
+  const list = template.childForFieldName('parameters');
+  if (!list || directChildOfType(template, 'requires_clause')) return;
+  const recoveredParams = recoverTemplateParameters(list);
+  if (!recoveredParams) return;
+  const { params, parameterSlots } = recoveredParams;
   const parameterKinds: ReturnType<typeof parameterKind>[] = [];
   let required = 0;
   for (const param of params) {
     if (param.type === 'comment') continue;
     if (!permitsFixedTarget(param, target)) return;
-    const suffix = suffixes?.get(param.startIndex);
-    if (suffix && parameterSlots) {
-      const slot = parameterSlots[parameterKinds.length];
-      if (!slot?.defaultType) return;
-      parameterSlots[parameterKinds.length] = { ...slot, defaultType: slot.defaultType + suffix };
-    }
     const recovered = parameterSlots && pointerTypeDefault(param);
     if (recovered) {
       parameterSlots[parameterKinds.length] = recovered;
@@ -1737,9 +1750,17 @@ export function resolveCppReceiverMember(
   callsite: ReferenceSite,
   scopes: ScopeResolutionIndexes,
   model: SemanticModel,
-  uniqueUsingBase: UniqueUsingBase,
-  narrowing: typeof CPP_NARROWING_HOOKS,
-  sameType: CppSameType,
+  {
+    uniqueUsingBase,
+    narrowing,
+    sameType,
+    supplied,
+  }: {
+    supplied: number | undefined;
+    uniqueUsingBase: UniqueUsingBase;
+    narrowing: typeof CPP_NARROWING_HOOKS;
+    sameType: CppSameType;
+  },
 ): CppMemberSelection | undefined {
   if (callsite.kind !== 'call') return undefined;
   const receiver = cppCallObject(
@@ -1758,7 +1779,7 @@ export function resolveCppReceiverMember(
       callsite,
       scopes,
       uniqueUsingBase,
-      (candidates) => chooseOverload(candidates, callsite, receiver, narrowing, sameType),
+      (candidates) => chooseOverload(candidates, callsite, receiver, narrowing, sameType, supplied),
       specialization?.methods,
     );
   if (own?.length) return choose(uniqueDefinitions(own));
@@ -2277,19 +2298,29 @@ function memberRankingSignature(
   return { ...method, parameterTypes };
 }
 
+function acceptsMemberTemplateArguments(method: SymbolDefinition, supplied?: number) {
+  if (supplied === undefined) return true;
+  if (!method.typeParameters?.length) return false;
+  if (supplied <= method.typeParameters.length) return true;
+  // A trailing pack can receive several explicit types in one slot.
+  const constraints = method.templateConstraints as CppConstraintPayload | undefined;
+  return constraints?.emptyPackNeedsSelection !== undefined;
+}
+
 function chooseOverload(
   candidates: readonly SymbolDefinition[],
   callsite: ReferenceSite,
   receiver: CppImplicitObject | undefined,
   narrowing: typeof CPP_NARROWING_HOOKS,
   sameType: CppSameType,
+  supplied: number | undefined,
 ): ReceiverMemberResolution | undefined {
   if (candidates.length === 0) return undefined;
   const eligible = candidates.filter(
     (candidate) =>
       (!receiver || cppObjectCanBind(cppMethodObject(candidate), receiver)) &&
-      (callsite.rawQualifiedName?.includes('<') ||
-        !conflictingTemplateArguments(candidate, callsite, sameType)),
+      acceptsMemberTemplateArguments(candidate, supplied) &&
+      !conflictingTemplateArguments(candidate, callsite, sameType, supplied),
   );
   if (eligible.length === 0)
     return { kind: 'inapplicable', candidateIds: candidates.map((candidate) => candidate.nodeId) };
@@ -2313,7 +2344,7 @@ function chooseOverload(
     }
   }
   const ranked =
-    candidates.length > 1 && !callsite.rawQualifiedName?.includes('<')
+    candidates.length > 1 && !supplied
       ? eligible.map((method) => memberRankingSignature(method, callsite, sameType))
       : eligible;
   const { candidates: explicit, unresolved } = narrowOverloads(

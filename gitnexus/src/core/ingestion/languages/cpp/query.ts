@@ -814,6 +814,8 @@ const CPP_SCOPE_QUERY = `
     field: [
       (field_identifier) @reference.name
       (qualified_identifier) @reference.qualified-name
+      (template_method) @reference.qualified-name
+      (dependent_name (template_method) @reference.qualified-name)
     ])) @reference.call.member
 
 ;; Conservative operator-call support (#1636): model a + b as a

@@ -3041,3 +3041,224 @@ void stored() { auto x = ns::create(); x.run(); }`,
     ]);
   });
 });
+
+describe('C++ member arguments on a specialized qualifier', () => {
+  const result = useFixture('cpp-qualified-member-deductions', {
+    'main.cpp': `template<class, class> struct Pair {};
+struct Widget {};
+template<class A> struct Base {
+  template<class T> void f(Pair<T, Widget>, T);
+  template<class T, class U> void g(T, Pair<U, Widget>, U);
+};
+struct D : Base<int> {};
+void direct(D& d, Pair<int, Widget> p, int x) { d.Base<int>::f(p, x); }
+void plain(D& d, Pair<int, Widget> p, int x) { d.f(p, x); }
+void convert(D& d, Pair<int, Widget> p, double x) { d.Base<int>::f<int>(p, x); }
+void ordinary(D& d, Pair<int, Widget> p, double x) { d.f<int>(p, x); }
+void prefix(D& d, Pair<int, Widget> p, int x) { d.Base<int>::g<int>(1, p, x); }
+void bad(D& d, Pair<int, Widget> p, double x) { d.Base<int>::f(p, x); }
+void badEmpty(D& d, Pair<int, Widget> p, double x) { d.Base<int>::f<>(p, x); }
+void badPrefix(D& d, Pair<int, Widget> p, double x) { d.Base<int>::g<int>(1, p, x); }`,
+  });
+
+  it('skips only the explicitly supplied member slots during deduction', () => {
+    const f = 'Method:main.cpp:Base.f#2';
+    expect(callTargets(result())).toEqual([
+      ['convert', f],
+      ['direct', f],
+      ['ordinary', f],
+      ['plain', f],
+      ['prefix', 'Method:main.cpp:Base.g#3'],
+    ]);
+  });
+});
+
+describe('C++ explicit member calls in unevaluated operands', () => {
+  const result = useFixture('cpp-explicit-member-expression', {
+    'main.cpp': `struct Obj { template<class T> int get(T); };
+void direct(Obj& d, double x) { d.get<int>(x); }
+void named(Obj& d, double x) { d.template get<int>(x); }
+void type(Obj& d, double x) { using What = decltype(d.template get<int>(x)); }
+void sized(Obj& d, double x) { (void)sizeof(d.get<int>(x)); }
+void safe(Obj& d, double x) { (void)noexcept(d.get<int>(x)); }
+void needed(Obj& d, double x) { (void)requires { d.get<int>(x); }; }`,
+  });
+
+  it('emits only the two evaluated member calls', () => {
+    const get = 'Method:main.cpp:Obj.get#1';
+    expect(callTargets(result())).toEqual([
+      ['direct', get],
+      ['named', get],
+    ]);
+  });
+});
+
+describe('C++ explicit member template packs', () => {
+  const result = useFixture('cpp-explicit-member-pack', {
+    'main.cpp': `template<class... T> struct Binder { template<class... U> void run(U...); };
+void plain(Binder<int>& b){b.run(1,2);}
+void prefix(Binder<int>& b){b.run<int>(1,2);}
+void full(Binder<int>& b){b.run<int,int>(1,2);}
+void empty(Binder<int>& b){b.run<>(1,2);}`,
+  });
+
+  it('allows more than one explicit argument for a parameter pack', () => {
+    const run = 'Method:main.cpp:Binder.run';
+    expect(callTargets(result())).toEqual([
+      ['empty', run],
+      ['full', run],
+      ['plain', run],
+      ['prefix', run],
+    ]);
+  });
+});
+
+describe('C++ equivalent deductions after an alias is shadowed', () => {
+  const result = useFixture('cpp-repeated-shadowed-slot', {
+    'main.cpp': `struct Widget { void run(); };
+struct Wrong { void run(); };
+using Alias = Widget;
+template<class A, class B> struct Pair {};
+namespace api { template<class T> T make(Pair<T, T>); }
+void original(Pair<Alias, Widget> p) { api::make(p).run(); }
+void shadow(Pair<Alias, Widget> p) { using Alias = Wrong; api::make(p).run(); }
+void reverse(Pair<Widget, Alias> p) { using Alias = Wrong; api::make(p).run(); }
+void stored(Pair<Alias, Widget> p) { using Alias = Wrong; auto w = api::make(p); w.run(); }
+void bad(Pair<Alias, Wrong> p) { using Alias = Wrong; api::make(p).run(); }`,
+  });
+
+  it('reuses the spelling that still identifies the deduced type in the caller', () => {
+    expect(callTargets(result())).toEqual(
+      ['original', 'reverse', 'shadow', 'stored'].flatMap((name) => [
+        [name, 'Function:main.cpp:make#1'],
+        [name, 'Method:main.cpp:Widget.run#0'],
+      ]),
+    );
+  });
+});
+
+describe('C++ defaulted inner classes in distinct specializations', () => {
+  const result = useFixture('cpp-empty-inner-template', {
+    'main.cpp': `template<class T> struct Outer { template<class U = int> struct Inner {}; };
+struct Widget { void run(); };
+struct Other { void run(); };
+namespace api {
+  Widget make(Outer<int>::Inner<>);
+  Other make(Outer<double>::Inner<>);
+}
+void first(Outer<int>::Inner<> p) { api::make(p).run(); }
+void second(Outer<double>::Inner<> p) { api::make(p).run(); }
+void temp() { api::make(Outer<int>::Inner<>{}).run(); }
+void bad(Outer<float>::Inner<> p) { api::make(p).run(); }`,
+  });
+
+  it('distinguishes the enclosing argument even with an empty terminal list', () => {
+    const id = (type: string) =>
+      `Function:main.cpp:make#1~${type}~shape:Outer::Inner:none:value:0:` +
+      encodeURIComponent(type);
+    const intFactory = id('Outer<int>::Inner<>');
+    expect(callTargets(result())).toEqual([
+      ['first', intFactory],
+      ['first', 'Method:main.cpp:Widget.run#0'],
+      ['second', id('Outer<double>::Inner<>')],
+      ['second', 'Method:main.cpp:Other.run#0'],
+      ['temp', intFactory],
+      ['temp', 'Method:main.cpp:Widget.run#0'],
+    ]);
+  });
+});
+
+describe('C++ defaults split over template declarations', () => {
+  const result = useFixture('cpp-inherited-concrete-defaults', {
+    'main.cpp': `struct Widget { void run(); };
+struct Wrong { void run(); };
+namespace api {
+  using Value = Widget;
+  template<class T, class U = double> void f();
+  template<class T = int, class U> void f();
+  template<class T, class U = Value> U make();
+  template<class X = int, class Y> Y make();
+  template<class A, class B> B make() { return {}; }
+  template<class T, class U = T*> U get();
+  template<class X = Widget, class Y> Y get();
+  template<class A, class B> B get() { return {}; }
+}
+using Value = Wrong;
+void both() { api::f(); }
+void empty() { api::make<>().run(); }
+void first() { api::make().run(); }
+void pointer() { api::get()->run(); }
+void supplied() { api::make<int, Wrong>().run(); }
+void bad() { api::f<1>(); }`,
+  });
+
+  it('merges fixed and compound defaults and retains each declaration scope', () => {
+    const make = 'Function:main.cpp:make#0~c:1jplgs0';
+    const run = 'Method:main.cpp:Widget.run#0';
+    expect(callTargets(result())).toEqual([
+      ['both', 'Function:main.cpp:f#0'],
+      ['empty', make],
+      ['empty', run],
+      ['first', make],
+      ['first', run],
+      ['pointer', 'Function:main.cpp:get#0~c:1jplgs0'],
+      ['pointer', run],
+      ['supplied', make],
+      ['supplied', 'Method:main.cpp:Wrong.run#0'],
+    ]);
+  });
+});
+
+describe('C++ distinct template return types', () => {
+  const result = useFixture('cpp-different-template-returns', {
+    'main.cpp': `struct Widget { void run(); };
+struct Wrong { void run(); };
+namespace api {
+  template<class T = Widget> T make();
+  template<class U> Wrong make() { return {}; }
+  template<class T> long f() { return 0; }
+  template<class T = int> T f();
+}
+void deduced() { api::make().run(); }
+void empty() { api::make<>().run(); }
+void integer() { api::f<>(); }
+void bad() { api::make<Widget>().run(); }
+void badInt() { api::f<int>(); }`,
+  });
+
+  it('keeps the default on its own template and rejects ambiguous calls', () => {
+    const make = 'Function:main.cpp:make#0~c:16619u1';
+    expect(callTargets(result())).toEqual([
+      ['deduced', make],
+      ['deduced', 'Method:main.cpp:Widget.run#0'],
+      ['empty', make],
+      ['empty', 'Method:main.cpp:Widget.run#0'],
+      ['integer', 'Function:main.cpp:f#0~return:T~c:16619u1'],
+    ]);
+    const overloads = [...result().graph.iterNodes()]
+      .filter((node) => node.id.startsWith('Function:main.cpp:f#'))
+      .map((node) => node.properties.returnType)
+      .sort();
+    expect(overloads).toEqual(['T', 'long']);
+  });
+});
+
+describe('C++ multiple pointer-returning prototypes in a declaration', () => {
+  const result = useFixture('cpp-multi-pointer-declarators', {
+    'main.cpp': `namespace api { int **first(int), **second(double, double); }
+void one() { api::first(1); }
+void two() { api::second(1., 2.); }
+void bad() { api::second(1); }`,
+  });
+
+  it('uses the parameter list of the matched function declarator', () => {
+    expect(callTargets(result())).toEqual([
+      ['one', 'Function:main.cpp:first#1'],
+      ['two', 'Function:main.cpp:second#2'],
+    ]);
+    const second = [...result().graph.iterNodes()].find((node) =>
+      node.id.startsWith('Function:main.cpp:second#'),
+    );
+    expect(second?.properties.parameterTypes).toEqual(['double', 'double']);
+  });
+});

@@ -23,27 +23,40 @@ export function mentionsBaseParameter(argument: string, name: string) {
   return false;
 }
 
-// Skip the lambda's parameter list and noexcept expression. A subscript
-// follows an expression, whereas a capture list starts one.
-function lambdaReturnArrow(text: string, code: ReadonlySet<number>, arrow: number) {
-  let depth = 0;
-  let end = arrow;
-  for (let i = arrow - 1; i >= 0; i--) {
+// Skip an entire parameter list, attribute or generic lambda template list.
+// Comparisons inside parentheses or subscripts cannot close the template.
+function lambdaGroupStart(text: string, code: ReadonlySet<number>, end: number) {
+  let groups = 0;
+  let angles = 0;
+  for (let i = end; i >= 0; i--) {
     if (!code.has(i)) continue;
     const ch = text[i];
-    if (ch === ')' || ch === ']') {
-      if (!depth) end = i;
-      depth++;
-    } else if (ch === '(' || ch === '[') {
-      if (!depth) return false;
-      depth--;
-      if (!depth && ch === '[') {
-        // Front and back attributes can both intervene before the arrow.
-        const inside = text.slice(i + 1, end).trim();
-        if (inside.startsWith('[') && inside.endsWith(']')) continue;
-        return lambdaCanStart(text.slice(0, i).trimEnd(), text, arrow);
-      }
-    } else if (!depth && '{};.'.includes(ch)) return false;
+    if (')]'.includes(ch)) groups++;
+    else if ('(['.includes(ch)) groups--;
+    else if (!groups && ch === '>') angles++;
+    else if (!groups && ch === '<') angles--;
+    if (groups < 0) return -1;
+    if (!groups && !angles) return i;
+  }
+  return -1;
+}
+
+// A subscript follows an expression, whereas a capture list starts one.
+function lambdaReturnArrow(text: string, code: ReadonlySet<number>, arrow: number) {
+  let i = arrow;
+  while (i > 0) {
+    i--;
+    if (!code.has(i)) continue;
+    if ('([{};.'.includes(text[i])) return false;
+    if (!')]>'.includes(text[i])) continue;
+    const end = i;
+    i = lambdaGroupStart(text, code, end);
+    if (i < 0) return false;
+    if (text[i] !== '[') continue;
+    // Front and back attributes can both intervene before the arrow.
+    const inside = text.slice(i + 1, end).trim();
+    if (inside.startsWith('[') && inside.endsWith(']')) continue;
+    return lambdaCanStart(text.slice(0, i).trimEnd(), text, arrow);
   }
   return false;
 }

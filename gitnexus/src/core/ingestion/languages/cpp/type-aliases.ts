@@ -52,7 +52,7 @@ import {
   normalizeCppTypeName,
 } from './interpret.js';
 import type { CppParameterKind } from './integer-literal.js';
-import { mayContainCppCv } from './template-parameters.js';
+import { mayContainCppCv, type CppParameterSlot } from './template-parameters.js';
 import {
   argumentTerms,
   registerPositionalClass,
@@ -2046,10 +2046,20 @@ function aliasBaseArguments(
   if (instance?.applied)
     return baseArgumentSpellings(instance.applied, [...supplied, ...args], use.index);
   if (args.length !== params.length || !params.every((p, i) => p.name === args[i])) return null;
-  // In A<X> with U = T and V = U, both defaults denote X in the derived
-  // class. Only fixed defaults need to agree with lookup at the alias.
+  const fixedDefaults = expandForwardedDefaults(params, supplied, typeArguments.length);
+  if (!fixedDefaults) return null;
+  return canForwardBaseArguments(def, supplied, fixedDefaults, from, use) ? supplied : null;
+}
+
+// In A<X> with U = T and V = U, both defaults denote X in the derived
+// class. Only fixed defaults need to agree with lookup at the alias.
+function expandForwardedDefaults(
+  params: readonly CppParameterSlot[],
+  supplied: string[],
+  start: number,
+) {
   const fixedDefaults: number[] = [];
-  for (let i = typeArguments.length; i < supplied.length; i++) {
+  for (let i = start; i < supplied.length; i++) {
     const raw = supplied[i];
     const name = forwardedParameterName(raw);
     const slot = params.findIndex((p) => p.name && p.name === name);
@@ -2063,7 +2073,7 @@ function aliasBaseArguments(
       supplied[i] = spelling;
     }
   }
-  return canForwardBaseArguments(def, supplied, fixedDefaults, from, use) ? supplied : null;
+  return fixedDefaults;
 }
 
 function baseAliasTarget(
@@ -2875,14 +2885,29 @@ export function cppAliasReceiverOwner(
       cv: combineCppCv(resolved.cv ?? 'none', cv),
     });
   } else if (resolved.cv || decorated) {
-    const object = cppCallObject(resolved.file, site);
-    // A by-value auto copy has the qualifiers recorded on the local.
-    if (type.source === 'return-annotation' && object?.category === 'lvalue')
-      return resolved.target;
-    recordCppAliasObject(scopes, site.atRange, {
-      ...object,
-      cv: combineCppCv(resolved.cv ?? 'none', combineCppCv(writtenCv, object?.cv ?? 'none')),
-    });
+    recordAliasReceiverObject(
+      scopes,
+      site,
+      resolved,
+      writtenCv,
+      type.source === 'return-annotation',
+    );
   }
   return resolved.target;
+}
+
+function recordAliasReceiverObject(
+  scopes: ScopeResolutionIndexes,
+  site: ReferenceSite,
+  resolved: NonNullable<ReturnType<typeof receiverAlias>>,
+  writtenCv: CppImplicitObject['cv'],
+  fromReturn: boolean,
+) {
+  const object = cppCallObject(resolved.file, site);
+  // A by-value auto copy has the qualifiers recorded on the local.
+  if (fromReturn && object?.category === 'lvalue') return;
+  recordCppAliasObject(scopes, site.atRange, {
+    ...object,
+    cv: combineCppCv(resolved.cv ?? 'none', combineCppCv(writtenCv, object?.cv ?? 'none')),
+  });
 }

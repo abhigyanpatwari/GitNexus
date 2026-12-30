@@ -436,8 +436,7 @@ export function conflictingTemplateArguments(
   if (
     !def.typeParameters?.length ||
     supplied >= def.typeParameters.length ||
-    !site.argumentTypeClasses ||
-    !def.parameterTypeClasses?.some((p) => (p.templateArguments?.length ?? 0) > 1)
+    !site.argumentTypeClasses
   )
     return false;
   let conflict = false;
@@ -614,11 +613,13 @@ function nestedArgument(
   // Compare before unification loses the reason it failed (mismatch
   // versus missing type evidence). Both spellings come from this argument.
   const matched = unifyCppTypePattern(pattern, actual, names, bindings, {
-    sameBinding: (a, b) =>
-      !!sameType?.(
-        { type: canonicalCppTypeTerm(a), index },
-        { type: canonicalCppTypeTerm(b), index },
-      ),
+    sameBinding: (a, b) => {
+      const left = { type: canonicalCppTypeTerm(a), index };
+      const right = { type: canonicalCppTypeTerm(b), index };
+      const common = sameType?.(left, right);
+      if (!common) return;
+      return common.type === left.type ? a : b;
+    },
   });
   if (!matched) return;
   const bound = bindings.get(name);

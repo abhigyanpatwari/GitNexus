@@ -257,25 +257,43 @@ function callableDefinitionIndex(scopes: ScopeResolutionIndexes) {
 
 // Non-type parameters keep their declared type and position. Only omit
 // simple literal defaults. Preserve packs, constraints and complex defaults.
+function readValueSlot(tokens: readonly string[], start: number, name: string) {
+  const index = tokens.indexOf(name, start);
+  if (index <= start) return;
+  const kind = tokens.slice(start, index).join(' ');
+  if (!CPP_FUNDAMENTAL_POINTEE.test(kind) && !['class', 'typename', 'auto'].includes(kind)) return;
+  let end = index + 1;
+  if (tokens[end] === '=') {
+    if (!/^(?:\d+|true|false)$/.test(tokens[end + 1])) return;
+    end += 2;
+  }
+  return { kind: kind === 'class' ? 'typename' : kind, end };
+}
+
 function valueTemplateSlots(def: SymbolDefinition, tokens: readonly string[]) {
   if (tokens[0] !== '<' || !def.typeParameters?.length) return;
   const kinds: string[] = [];
   let start = 1;
   for (const param of def.typeParameters) {
-    const index = tokens.indexOf(param.name, start);
-    if (index <= start) return;
-    const kind = tokens.slice(start, index).join(' ');
-    if (!CPP_FUNDAMENTAL_POINTEE.test(kind) && !['class', 'typename', 'auto'].includes(kind))
-      return;
-    kinds.push(kind === 'class' ? 'typename' : kind);
-    start = index + 1;
-    if (tokens[start] === '=') {
-      if (!/^(?:[0-9]+|true|false)$/.test(tokens[start + 1])) return;
-      start += 2;
-    }
-    if (tokens[start++] !== (kinds.length === def.typeParameters.length ? '>' : ',')) return;
+    const slot = readValueSlot(tokens, start, param.name);
+    if (!slot) return;
+    kinds.push(slot.kind);
+    if (tokens[slot.end] !== (kinds.length === def.typeParameters.length ? '>' : ',')) return;
+    start = slot.end + 1;
   }
   if (start === tokens.length) return kinds;
+}
+
+// A function template's return type participates in its signature. Match
+// renamed template parameters by position while keeping qualified names.
+function templateReturnTypeKey(type: string | undefined, slots: ReadonlyMap<string, number>) {
+  if (!type || /['"]/.test(type)) return type;
+  const tokens = type.match(/::|->|\p{XID_Continue}+|\S/gu);
+  return tokens?.map((token, i) => {
+    const previous = tokens[i - 1];
+    if (previous === '::' || previous === '.' || previous === '->') return token;
+    return slots.get(token) ?? token;
+  });
 }
 
 /** Parameter names can differ between a template prototype and its body.
@@ -296,16 +314,18 @@ function callableParameters(def: SymbolDefinition, types: readonly string[]) {
       Object.keys(p).some((key) => key !== 'name' && key !== 'defaultType'),
     )
   )
-    return [types, def.parameterTypeClasses, def.typeParameters, template];
+    return [
+      types,
+      def.parameterTypeClasses,
+      def.typeParameters,
+      template,
+      def.typeParameters?.length && def.returnType,
+    ];
   const slots = new Map(template.templateParams.map((name, i) => [name, i]));
   const canonical = (token: string) => slots.get(token) ?? token;
-  // The capture records U = T as a dependent expression. A direct reference
-  // to a type parameter adds no constraint to the function signature.
-  const tokens = template.expr.defaultType;
-  const expr =
-    tokens?.length === 1 && slots.has(tokens[0])
-      ? { ...template.expr, defaultType: undefined }
-      : template.expr;
+  // Defaults, including expressions such as Box<T>, can be supplied
+  // by a different declaration. The default alone is not a constraint.
+  const expr = { ...template.expr, defaultType: undefined };
   return [
     types.map(canonical),
     def.parameterTypeClasses?.map((shape) => ({ ...shape, base: canonical(shape.base) })),
@@ -313,6 +333,7 @@ function callableParameters(def: SymbolDefinition, types: readonly string[]) {
     expr,
     template.constraintOrder,
     template.trailingClause?.tokens.map(canonical),
+    templateReturnTypeKey(def.returnType, slots),
   ];
 }
 

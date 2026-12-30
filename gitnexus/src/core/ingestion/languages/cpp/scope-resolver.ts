@@ -54,6 +54,7 @@ import {
   cppIndexedFactory,
   cppQualifiedResultAt,
   populateCppQualifiedProducers,
+  explicitMemberArguments,
   resolveCppQualifiedCallee,
   resolveCppQualifiedNamespaceMember,
 } from './qualified-namespace-call.js';
@@ -442,6 +443,8 @@ export const cppScopeResolver: ScopeResolver = {
     const result = cppQualifiedResultAt(site, scopes);
     if (result && cppAliasReceiverOwner(result, scopes, site) === null)
       return { kind: 'inapplicable', candidateIds: [] };
+    const args = explicitMemberArguments(site, name);
+    if (args) site = args.site;
     const explicit = site.rawQualifiedName && site.callForm === 'member' && site.name === name;
     const access = explicit ? cppAccessCaller(site.inScope, scopes) : undefined;
     const qualified = access ? cppQualifiedMemberOwner(owner, site, scopes, access) : undefined;
@@ -453,9 +456,12 @@ export const cppScopeResolver: ScopeResolver = {
       site,
       scopes,
       model,
-      cppUniqueUsingBase,
-      CPP_NARROWING_HOOKS,
-      (a, b) => cppSameFactoryArgument(a, b, site, scopes),
+      {
+        uniqueUsingBase: cppUniqueUsingBase,
+        narrowing: CPP_NARROWING_HOOKS,
+        supplied: args?.supplied,
+        sameType: (a, b) => cppSameFactoryArgument(a, b, site, scopes),
+      },
     );
     if (!member && qualified) return { kind: 'unknown', candidateIds: [] };
     if (member?.kind !== 'resolved' || (!qualified && !member.foundIn)) return member;

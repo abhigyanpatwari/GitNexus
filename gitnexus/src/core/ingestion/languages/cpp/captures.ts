@@ -380,6 +380,23 @@ function recoverAliasComparison(
   };
 }
 
+// A template-id can appear in a type or requirement without calling the
+// method. The grammar parses the noexcept operator as a call expression.
+function unevaluatedMember(call: SyntaxNode) {
+  for (let at = call.parent; at && at.type !== 'compound_statement'; at = at.parent) {
+    switch (at.type) {
+      case 'decltype':
+      case 'sizeof_expression':
+      case 'noexcept':
+      case 'requires_expression':
+        return true;
+      case 'call_expression':
+        if (at.childForFieldName('function')?.text === 'noexcept') return true;
+    }
+  }
+  return false;
+}
+
 /** Keep the written path for namespace lookup and the terminal receiver
  * for class and base lookup. Definitions keep their whole owning scope. */
 function captureCppQualifiedName(
@@ -390,8 +407,11 @@ function captureCppQualifiedName(
   if (callee) {
     const terminal = unwrapCppQualifiedNameNode(callee);
     const name =
-      terminal?.type === 'template_function' ? terminal.childForFieldName('name') : terminal;
+      terminal?.type === 'template_function' || terminal?.type === 'template_method'
+        ? terminal.childForFieldName('name')
+        : terminal;
     const member = nodeMap['@reference.call.member'];
+    if (member && unevaluatedMember(member)) return false;
     if (name?.type !== (member ? 'field_identifier' : 'identifier')) return false;
     nodeMap['@reference.name'] = name;
     grouped['@reference.name'] = nodeToCapture('@reference.name', name);
@@ -577,7 +597,8 @@ export function emitCppScopeCaptures(
       if (fnNode !== null) {
         const explicit = hasExplicitSpecifier(fnNode);
         recordCppMethodObject(fnNode, explicit, grouped, objectFacts);
-        const arity = computeCppDeclarationArity(fnNode);
+        const matched = selectedFunctionDeclarator(fnNode, nodeMap['@declaration.name']);
+        const arity = computeCppDeclarationArity(matched ?? fnNode);
         if (arity.parameterCount !== undefined) {
           grouped['@declaration.parameter-count'] = syntheticCapture(
             '@declaration.parameter-count',
@@ -612,7 +633,7 @@ export function emitCppScopeCaptures(
             ),
           );
         }
-        const returnType = extractCppDeclarationReturnType(fnNode);
+        const returnType = extractCppDeclarationReturnType(fnNode, matched);
         if (returnType !== undefined) {
           grouped['@declaration.return-type'] = syntheticCapture(
             '@declaration.return-type',
@@ -1472,16 +1493,21 @@ function cppFindDescendantOfType(root: SyntaxNode, type: string): SyntaxNode | n
   return null;
 }
 
-function extractCppDeclarationReturnType(fnNode: SyntaxNode): string | undefined {
+export function extractCppDeclarationReturnType(
+  fnNode: SyntaxNode,
+  funcDeclarator = findFunctionDeclarator(fnNode),
+): string | undefined {
   const opCast = findCppOperatorCast(fnNode);
   if (opCast !== null) return extractCppOperatorCastTargetType(opCast);
   const typeNode = fnNode.childForFieldName('type');
   if (typeNode === null) return undefined;
-  const funcDeclarator = findFunctionDeclarator(fnNode);
   if (funcDeclarator !== null && isCppUnsupportedReturnTypeDeclarator(funcDeclarator)) {
     return undefined;
   }
   const typeText = typeNode.text.trim();
+  const outer = funcDeclarator?.parent?.parent;
+  if (outer?.type === 'pointer_declarator' && outer.parent?.id === fnNode.id)
+    return formatMemberOrParamSpelling(fnNode, typeNode, outer);
   if (typeText !== 'auto' && fnNode.parent?.type === 'template_declaration') {
     // The type node of both const T and T* is just T. A selected factory
     // needs the complete declarator when substituting its template arguments.
@@ -1847,6 +1873,14 @@ function findEnclosingTemplateDeclaration(fnNode: SyntaxNode): SyntaxNode | null
     cur = cur.parent;
   }
   return null;
+}
+
+// A declaration can contain several functions. Follow the captured name
+// to its own declarator before falling back to the declaration's first one.
+function selectedFunctionDeclarator(node: SyntaxNode, name?: SyntaxNode) {
+  if (node.type !== 'declaration') return;
+  const fn = name?.parent;
+  return fn?.type === 'function_declarator' ? fn : undefined;
 }
 
 /**
