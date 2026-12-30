@@ -76,6 +76,24 @@ describe('group query CLI cleanup', () => {
     expect(JSON.parse(vi.mocked(console.log).mock.calls[0][0])).toEqual(result);
   });
 
+  it('prints ranked flows alongside warnings from other members', async () => {
+    groupQueryMock.mockResolvedValue({
+      results: [{ _repo: 'app/frontend', name: 'login', _rrf_score: 1 / 61 }],
+      per_repo: [
+        { repo: 'app/backend', count: 0, warning: 'Repository search failed.' },
+        { repo: 'app/frontend', count: 1 },
+      ],
+    });
+    const { registerGroupCommands } = await import('../../src/cli/group.js');
+    const program = new Command().exitOverride();
+    registerGroupCommands(program);
+
+    await program.parseAsync(['node', 'gitnexus', 'group', 'query', 'team', 'auth flow']);
+
+    expect(console.log).toHaveBeenCalledWith('  Warning [app/backend] Repository search failed.');
+    expect(console.log).toHaveBeenCalledWith('  [app/frontend] login (rrf: 0.0164)');
+  });
+
   it('handles a group query service error and disconnects the backend', async () => {
     const originalExitCode = process.exitCode;
     groupQueryMock.mockResolvedValue({ error: 'Group "team" not found.' });

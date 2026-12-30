@@ -56,6 +56,23 @@ async function loadConfiguredGroup(groupDir: string, name: string) {
   }
 }
 
+interface GroupQueryResult {
+  results: Array<Record<string, unknown> & { _repo: string; _rrf_score: number }>;
+  per_repo: Array<{ repo: string; count: number; warning?: string }>;
+}
+
+function printGroupQueryResults({ results, per_repo }: GroupQueryResult): void {
+  for (const { repo, warning } of per_repo) {
+    if (warning) console.log(`  Warning [${repo}] ${warning}`);
+  }
+  console.log(`Results (top ${results.length}):\n`);
+  for (const result of results) {
+    const label = result.summary || result.heuristicLabel || result.name || 'unnamed';
+    console.log(`  [${result._repo}] ${label} (rrf: ${result._rrf_score.toFixed(4)})`);
+  }
+  if (results.length === 0) console.log('  No matching execution flows found.');
+}
+
 export function registerGroupCommands(program: Command): void {
   const group = program
     .command('group')
@@ -567,25 +584,10 @@ export function registerGroupCommands(program: Command): void {
             return;
           }
 
-          const merged = raw as {
-            results: Array<Record<string, unknown>>;
-            per_repo: Array<{ repo: string; count: number; warning?: string }>;
-          };
-
           if (opts.json) {
             console.log(JSON.stringify(raw, null, 2));
           } else {
-            for (const { repo, warning } of merged.per_repo) {
-              if (warning) console.log(`  Warning [${repo}] ${warning}`);
-            }
-            console.log(`Results (top ${merged.results.length}):\n`);
-            for (const p of merged.results) {
-              const label = (p.summary || p.heuristicLabel || p.name || 'unnamed') as string;
-              console.log(`  [${p._repo}] ${label} (rrf: ${(p._rrf_score as number).toFixed(4)})`);
-            }
-            if (merged.results.length === 0) {
-              console.log('  No matching execution flows found.');
-            }
+            printGroupQueryResults(raw as GroupQueryResult);
           }
         } finally {
           await backend.disconnect().catch(() => {});
