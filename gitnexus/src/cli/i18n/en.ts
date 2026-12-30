@@ -1,3 +1,5 @@
+import { compactQueryEn } from './compact-query.js';
+
 export const en = {
   'common.notIndexed': 'No indexed repositories found.',
   'common.runAnalyze': 'Run `gitnexus analyze` in a git repo to index it.',
@@ -125,6 +127,7 @@ export const en = {
   'remove.failed': 'Failed to remove {{name}}: {{message}}',
   'tool.noIndexed': 'GitNexus: No indexed repositories found. Run: gitnexus analyze',
   'tool.usage.query': 'Usage: gitnexus query [search_query]  or  gitnexus query --query <text>',
+  ...compactQueryEn,
   'tool.usage.context': 'Usage: gitnexus context <symbol_name> [--uid <uid>] [--file <path>]',
   'tool.usage.impact':
     'Usage: gitnexus impact <symbol_name> [--uid <uid>] [--file <path>] [--kind <kind>] [--direction upstream|downstream]',
@@ -413,6 +416,9 @@ export const en = {
   'help.option.context.uid': 'Direct symbol UID (zero-ambiguity lookup)',
   'help.option.context.file': 'File path to disambiguate common names',
   'help.option.context.limit': 'Max callers/callees/processes to return',
+  'help.option.context.compact':
+    'Preview context with omitted counts (default 3 per group). --content takes precedence.',
+  'tool.context.full': 'Omit --compact and --limit for full context.',
   'help.option.query.flag': 'Search query (alias for positional argument)',
   'help.option.impact.kind':
     'Kind filter to disambiguate common names (e.g. Function, Class, Method)',
@@ -452,6 +458,12 @@ export const en = {
     'Skip wildcard service matching; cross-link on exact contract-id match only (manifest links still apply)',
   'help.option.group.sync.verbose': 'Show additional sync diagnostics',
   'help.option.status.json': 'Emit machine-readable index and analyzer provenance',
+  'help.option.status.compact':
+    'Preview index commit, search capabilities and runner state. --json takes precedence.',
+  'status.compact.select':
+    'Run gitnexus list, then gitnexus status --compact --repo example using a registered name.',
+  'status.compact.full':
+    'Run gitnexus status --json inside the checkout for working-tree freshness and provenance.',
   'help.option.json': 'JSON output',
   'help.option.group.impact.target': 'Symbol or file name to analyze',
   'help.option.group.impact.repo':

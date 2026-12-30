@@ -38,7 +38,7 @@ vi.mock('../../src/core/run-analyze.js', () => ({
   runFullAnalysis: runFullAnalysisMock,
 }));
 
-vi.mock('../../src/cli/ai-context.js', () => ({
+vi.mock('../../src/instructions/ai-context.js', () => ({
   generateAIContextFiles: generateAIContextFilesMock,
 }));
 

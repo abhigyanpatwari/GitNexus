@@ -12,6 +12,7 @@ import fs from 'fs/promises';
 import nodePath from 'path';
 import type { Path } from 'path-scurry';
 import { readRepoControlFile } from './repo-control-file.js';
+import { resolveGlobRoot } from '../core/ingestion/utils/glob-root.js';
 import { createDeclaredSourcePaths } from './declared-source-paths.js';
 import { logger } from '../core/logger.js';
 import { getCoreExcludesFilePath, getGitInfoExcludePath } from '../storage/git.js';
@@ -522,7 +523,9 @@ export const createWatchIgnorePredicate = async (repoPath: string, options?: Ign
   });
 };
 
-async function createPathPolicy(repoPath: string, options?: IgnoreOptions) {
+async function createPathPolicy(givenPath: string, options?: IgnoreOptions) {
+  // Declared-source checks reject linked directories, but the root may be one.
+  const repoPath = await resolveGlobRoot(givenPath);
   const ig = await loadIgnoreRules(repoPath, options);
   const skipGitignore = options?.noGitignore ?? !!process.env.GITNEXUS_NO_GITIGNORE;
   const nestedIgnores = skipGitignore ? null : createNestedGitignoreMatcher(repoPath, ig);

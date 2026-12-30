@@ -1,32 +1,41 @@
 /**
- * Analyze-worker IPC message protocol — the shapes that cross the
- * `child_process.fork()` boundary between `analyze-launch.ts` (parent) and
- * `analyze-worker.ts` (child).
- *
- * This module exists so the protocol has a home that neither participant sits
- * downstream of. The types previously lived in `analyze-worker.ts`, the fork
- * ENTRY module — which meant `analyze-worker-core.ts` (the entry's own
- * side-effect-free core) had to import them back from the entry, forming an
- * `analyze-worker ⇄ analyze-worker-core` import cycle. The edge was type-only
- * and therefore erased at runtime, but it still made the entry module a
- * dependency of its own core in every static reader of the graph (bundlers,
- * cycle detectors, `gitnexus check`).
- *
- * Declarations only — no values, no imports of anything that holds a value at
- * runtime. Every consumer reaches this module through `import type`, so the
- * emitted `analyze-worker-protocol.js` is never loaded by the running worker.
- * That matters here specifically: `analyze-worker.ts` is spawned by path from
- * build output (`dist/server/analyze-worker.js`, see `analyze-launch.ts`), so a
- * module-resolution mistake in this directory surfaces as a worker that never
- * sends `ready`, not as a compile error.
- *
- * `analyze-worker.ts` re-exports the child→parent types so existing import
- * sites (`analyze-launch.ts`, tests) keep working unchanged.
+ * Shared messages for the server and auto-sync launchers and their forked
+ * analysis worker. Keep this contract type-only so a parent can use it
+ * without importing the worker entry point or loading the analysis engine.
  */
-import type { AnalyzeOptions } from '../core/run-analyze.js';
-import type { AnalysisPhaseProgress } from '../core/analysis-progress.js';
-import type { AnalyzeResultIpc } from './analyze-worker-ipc.js';
-import type { PreparedAnalysisHandoff } from '../core/analysis-phase-supervisor.js';
+import type { AnalyzeOptions, AnalyzeResult } from './run-analyze.js';
+import type { AnalysisPhaseProgress } from './analysis-progress.js';
+import type { PreparedAnalysisHandoff } from './analysis-phase-supervisor.js';
+
+/**
+ * The JSON-safe subset of `AnalyzeResult` that crosses the analyze-worker IPC
+ * boundary. A `Pick` allowlist — NOT `Omit<…, 'pipelineResult'>`. With `Pick`
+ * the allowlist IS the type, so the projection is exhaustive by construction:
+ * `projectAnalyzeResultForIpc`'s return literal must name exactly these keys
+ * (omitting one is a compile error), and a new field added to `AnalyzeResult`
+ * is simply absent from the wire until it is *deliberately* added here. `Omit`
+ * couldn't give that guarantee — it kept every other field, including OPTIONAL
+ * ones (e.g. `isPrimaryBranch?`), so an optional non-serializable field could be
+ * advertised by the type yet silently dropped by the runtime allowlist.
+ *
+ * `isPrimaryBranch` IS on the wire, under exactly the rule this comment used to
+ * cite for excluding it: a server-side consumer now needs it. `analyze-launch.ts`
+ * settles the index the run actually wrote, and only the worker knows whether
+ * core chose the flat slot or a `branches/<slug>/` sub-slot. It is a boolean, so
+ * it is JSON-safe by construction.
+ */
+export type AnalyzeResultIpc = Pick<
+  AnalyzeResult,
+  | 'repoName'
+  | 'repoPath'
+  | 'stats'
+  | 'alreadyUpToDate'
+  | 'ftsRepairedOnly'
+  | 'ftsSkipped'
+  | 'graphWriteCollapsed'
+  | 'isPrimaryBranch'
+  | 'storagePath'
+>;
 
 /** Parent → child: start one analysis run. */
 export interface StartMessage {

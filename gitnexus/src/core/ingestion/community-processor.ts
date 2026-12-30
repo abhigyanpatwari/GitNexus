@@ -15,25 +15,20 @@ import Graph from 'graphology';
 import type { AbstractGraph, Attributes } from 'graphology-types';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
-import { fileURLToPath } from 'node:url';
-import { dirname, resolve } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import type { GraphNode, NodeLabel } from 'gitnexus-shared';
 import { KnowledgeGraph } from '../graph/types.js';
 import { isHeuristicEdgeReason } from '../graph/edge-reasons.js';
 import { spawnWithInheritedHeap } from './workers/worker-heap-limit.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
-// Navigate to package root (works from both src/ and dist/)
-const leidenPath = resolve(__dirname, '..', '..', '..', 'vendor', 'leiden', 'index.cjs');
 const _require = createRequire(import.meta.url);
 /** Graphology Graph instance type (AbstractGraph from graphology-types avoids CJS/ESM interop namespace issue) */
 type GraphInstance = AbstractGraph<Attributes, Attributes, Attributes>;
 
 // The Leiden worker loads its own copy; this load keeps a missing vendor/ asset
 // failing at import time and keeps it visible to dockerfile-runtime-asset-parity.
-_require(leidenPath);
+_require('../../../vendor/leiden/index.cjs');
+const leidenPath = _require.resolve('../../../vendor/leiden/index.cjs');
 
 /** Result returned by leiden.detailed() */
 interface LeidenDetailedResult {

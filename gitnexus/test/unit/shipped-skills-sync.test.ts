@@ -4,7 +4,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { RENAMED_SKILL_DIRS } from '../../src/cli/setup.js';
-import { STANDARD_SKILL_CATALOG, type StandardSkillName } from '../../src/cli/standard-skills.js';
+import {
+  STANDARD_SKILL_CATALOG,
+  type StandardSkillName,
+} from '../../src/instructions/standard-skills.js';
 import { getResourceDefinitions, getResourceTemplates } from '../../src/mcp/resources.js';
 
 // The engineering skill family is authored once under .claude/skills/ and
@@ -164,11 +167,17 @@ describe('intended standard-skill improvements stay in every applicable copy', (
   // resolve-analyze-cmd.cjs can silently miss them. The
   // audience that most needs bunx documented — a bun-only machine with no npm,
   // npx or pnpm — is exactly the one an npx/pnpm-only bootstrap line strands.
-  it('documents the bunx runner and bootstrap in every CLI copy', () => {
+  it('pins the recovery commands in every CLI copy (#4655)', () => {
     for (const file of standardSkillCopies('gitnexus-cli')) {
       const content = fs.readFileSync(file, 'utf-8');
       expect(content).toContain('else `bunx`');
-      expect(content).toContain('bunx gitnexus@latest analyze');
+      const recovery = content.split('## Execution provenance')[0];
+      const pin = recovery.match(/npx (gitnexus@\d+\.\d+\.\d+) analyze/)?.[1];
+      expect(pin, file).toBeDefined();
+      expect(recovery, file).toContain(`bunx ${pin} analyze`);
+      expect(recovery, file).toContain(`dlx ${pin} analyze`);
+      expect(recovery, file).toContain(`npm install -g ${pin}`);
+      expect(recovery, file).not.toContain('gitnexus@latest');
     }
   });
 
@@ -500,7 +509,7 @@ describe('intended standard-skill improvements stay in every applicable copy', (
 /**
  * The body of the root AGENTS.md / CLAUDE.md machine-managed block
  * (`<!-- gitnexus:start -->` … `<!-- gitnexus:end -->`), which
- * generateGitNexusContent (src/cli/ai-context.ts) regenerates on every
+ * generateGitNexusContent (src/instructions/ai-context.ts) regenerates on every
  * `gitnexus analyze`. Shared by the policy guards below.
  */
 function extractManagedBlock(file: string): string {
@@ -606,7 +615,7 @@ describe('root AGENTS.md / CLAUDE.md managed block keeps the degraded-detect_cha
   });
 });
 
-// The checked-in blocks must agree with what src/cli/ai-context.ts generates for the
+// The checked-in blocks must agree with what src/instructions/ai-context.ts generates for the
 // one public rename tool: preview with dry_run:true first, then apply with dry_run:false.
 describe('root AGENTS.md / CLAUDE.md managed block teaches the single rename tool', () => {
   it.each(['AGENTS.md', 'CLAUDE.md'])('%s managed block previews before applying', (file) => {

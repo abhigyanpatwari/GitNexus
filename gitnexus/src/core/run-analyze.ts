@@ -206,8 +206,6 @@ import {
   reconcileMetaDir,
   ensureStoragePathWritable,
   isMissingFilesystemError,
-  INDEX_METADATA_FILE,
-  CONTENT_RETENTION_SCHEMA_VERSION,
   type AnalyzerRunnerIdentity,
   type ContentRetention,
   type RepoMeta,
@@ -223,7 +221,11 @@ import {
   storeRootOfCheckoutSlot,
   type SharedStoreLayout,
 } from '../storage/shared-store.js';
-import { LBUG_DIRECTORY } from '../storage/storage-constants.js';
+import {
+  CONTENT_RETENTION_SCHEMA_VERSION,
+  INDEX_METADATA_FILE,
+  LBUG_DIRECTORY,
+} from '../storage/storage-constants.js';
 import {
   ensurePrivateSharedGraph,
   leaveSharedStore,
@@ -1384,7 +1386,7 @@ async function needsInstructionRefresh(
 ): Promise<boolean> {
   if (options.registryName) return true;
   if (!options.instructionFile || options.skipAgentsMd) return false;
-  const { hasInstructionBlock } = await import('../cli/ai-context.js');
+  const { hasInstructionBlock } = await import('../instructions/ai-context.js');
   return !(await hasInstructionBlock(path.join(repoPath, options.instructionFile)));
 }
 
@@ -3348,7 +3350,7 @@ async function runFullAnalysisInner(
         }
         if (!placement.branch && (await needsInstructionRefresh(repoPath, options))) {
           try {
-            const { generateAIContextFiles } = await import('../cli/ai-context.js');
+            const { generateAIContextFiles } = await import('../instructions/ai-context.js');
             await generateAIContextFiles(
               repoPath,
               storagePath,
@@ -6755,7 +6757,7 @@ async function runFullAnalysisInner(
     // must not churn the repo's committed AGENTS.md with branch-specific stats.
     if (!placement.branch) {
       try {
-        const { generateAIContextFiles } = await import('../cli/ai-context.js');
+        const { generateAIContextFiles } = await import('../instructions/ai-context.js');
         await generateAIContextFiles(
           repoPath,
           storagePath,

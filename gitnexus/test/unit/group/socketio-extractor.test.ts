@@ -52,6 +52,34 @@ it.each([
   }
 });
 
+// #4851: glob does not walk `**` into a link.
+it('finds the same contracts through a linked repository root', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-socketio-'));
+  const linked = `${dir}-link`;
+  try {
+    fs.writeFileSync(
+      path.join(dir, 'client.ts'),
+      "import { io } from 'socket.io-client';\nconst socket = io();\nsocket.on('progress', () => {});\n",
+    );
+    fs.symlinkSync(dir, linked, process.platform === 'win32' ? 'junction' : 'dir');
+    const ids = async (root: string) => {
+      const repo = {
+        id: 'test-client',
+        path: 'test/client',
+        repoPath: root,
+        storagePath: path.join(root, '.gitnexus'),
+      };
+      return (await new SocketIOExtractor().extract(null, root, repo)).map((c) => c.contractId);
+    };
+    const direct = await ids(dir);
+    expect(direct).toHaveLength(1);
+    expect(await ids(linked)).toEqual(direct);
+  } finally {
+    fs.rmSync(linked, { force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 it('recognizes a Python Socket.IO client emitting a named event', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-socketio-'));
   try {
