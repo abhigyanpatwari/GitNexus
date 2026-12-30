@@ -63,8 +63,19 @@ function shallowBoundary(cwd: string) {
 }
 
 // Fields can span arbitrary stream chunks. Never buffer an entire git log.
-async function streamGit(cwd: string, args: string[], consume: (field: string) => void) {
-  const child = spawn('git', args, { ...gitOptions, cwd, stdio: ['ignore', 'pipe', 'ignore'] });
+async function streamGit(
+  cwd: string,
+  args: string[],
+  signal: AbortSignal | undefined,
+  consume: (field: string) => void,
+) {
+  signal?.throwIfAborted();
+  const child = spawn('git', args, {
+    ...gitOptions,
+    cwd,
+    signal,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
   const done = new Promise<boolean>((resolve) => {
     child.once('error', () => resolve(false));
     child.once('close', (code) => resolve(code === 0));
@@ -72,11 +83,14 @@ async function streamGit(cwd: string, args: string[], consume: (field: string) =
   let pending = '';
   try {
     for await (const chunk of child.stdout.setEncoding('utf8')) {
+      signal?.throwIfAborted();
       const parts = (pending + chunk).split('\0');
       pending = parts.pop() ?? '';
       for (const part of parts) consume(part);
     }
-    if (!(await done) || pending) throw new Error('Incomplete Git history stream');
+    const complete = await done;
+    signal?.throwIfAborted();
+    if (!complete || pending) throw new Error('Incomplete Git history stream');
   } finally {
     if (child.exitCode === null) child.kill();
   }
@@ -91,17 +105,28 @@ function state(db: DatabaseSync) {
 const logArgs = ['log', '-z', '--no-show-signature', '--no-notes', '--no-color', '--no-patch'];
 const oid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
 
-async function applyDelta(db: DatabaseSync, cwd: string, tip: string, previous?: string) {
+async function applyDelta(
+  db: DatabaseSync,
+  cwd: string,
+  tip: string,
+  previous?: string,
+  signal?: AbortSignal,
+) {
   // Two revision ranges handle merges and rewritten branches without enumerating
   // the common history. On a fast-forward, tip..previous is empty.
   const remove = db.prepare('DELETE FROM commits WHERE hash=?');
   let removed = 0;
   let added = 0;
   if (previous) {
-    await streamGit(cwd, [...logArgs, '--format=%H', tip + '..' + previous, '--'], (hash) => {
-      if (!oid.test(hash)) throw new Error('Invalid Git object ID');
-      removed += Number(remove.run(hash).changes);
-    });
+    await streamGit(
+      cwd,
+      [...logArgs, '--format=%H', tip + '..' + previous, '--'],
+      signal,
+      (hash) => {
+        if (!oid.test(hash)) throw new Error('Invalid Git object ID');
+        removed += Number(remove.run(hash).changes);
+      },
+    );
   } else {
     removed = Number(db.prepare('DELETE FROM commits').run().changes);
   }
@@ -118,6 +143,7 @@ async function applyDelta(db: DatabaseSync, cwd: string, tip: string, previous?:
       previous ? previous + '..' + tip : tip,
       '--',
     ],
+    signal,
     (field) => {
       fields.push(field);
       if (fields.length !== 3) return;
@@ -141,11 +167,13 @@ function stillAvailable(cwd: string, hash: string) {
   }
 }
 
-export async function syncHistory(file: string, cwd: string, tip: string) {
+export async function syncHistory(file: string, cwd: string, tip: string, signal?: AbortSignal) {
+  signal?.throwIfAborted();
   if (!oid.test(tip)) throw new Error('Expected a Git commit');
   const db = new DatabaseSync(file);
   try {
-    db.exec('BEGIN IMMEDIATE');
+    // Existing MCP readers can finish on their snapshot while we publish the next tip.
+    db.exec('PRAGMA busy_timeout = 3000; PRAGMA journal_mode = WAL; BEGIN IMMEDIATE');
     db.exec(schema);
     const old = state(db);
     const boundary = shallowBoundary(cwd);
@@ -155,7 +183,8 @@ export async function syncHistory(file: string, cwd: string, tip: string) {
       return { added: 0, removed: 0 };
     }
     const from = sameBoundary && stillAvailable(cwd, old.tip) ? old.tip : undefined;
-    const delta = await applyDelta(db, cwd, tip, from);
+    const delta = await applyDelta(db, cwd, tip, from, signal);
+    signal?.throwIfAborted();
     if (shallowBoundary(cwd) !== boundary || git(cwd, 'rev-parse', 'HEAD') !== tip)
       throw new Error('Checkout changed during history indexing');
     db.prepare('INSERT OR REPLACE INTO state VALUES(1,?,?)').run(tip, boundary);
@@ -170,7 +199,7 @@ export async function syncHistory(file: string, cwd: string, tip: string) {
 export function searchHistory(file: string, text: string, limit: number) {
   const db = new DatabaseSync(file, { readOnly: true });
   try {
-    db.exec('BEGIN');
+    db.exec('PRAGMA busy_timeout = 3000; BEGIN');
     const snapshot = state(db);
     if (!snapshot) throw new Error('No complete history snapshot');
     const tokens = text
@@ -212,7 +241,7 @@ if (parentPort && workerData?.historyJob) {
   const job: HistoryJob = workerData.historyJob;
   const result =
     job.kind === 'index'
-      ? await syncHistory(job.file, job.cwd, job.tip)
+      ? await syncHistory(job.file, job.cwd, job.tip, workerData.signal)
       : searchHistory(job.file, job.text, job.limit);
   parentPort.postMessage(result);
 }

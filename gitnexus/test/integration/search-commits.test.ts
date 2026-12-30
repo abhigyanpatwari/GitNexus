@@ -97,6 +97,10 @@ it('opts in on a current graph and searches both histories via read-only MCP', a
     await backend.init();
     const [a, b] = InMemoryTransport.createLinkedPair();
     await Promise.all([client.connect(a), server.connect(b)]);
+    const { tools } = await client.listTools();
+    const schema = tools.find((tool) => tool.name === 'search_commits')?.inputSchema;
+    expect(schema?.properties?.branch).toMatchObject({ type: 'string' });
+    expect(schema?.required).not.toContain('branch');
     const request = async (limit: number, repo = ['alpha', 'beta', 'alpha']) => {
       const result = await client.callTool({
         name: 'search_commits',

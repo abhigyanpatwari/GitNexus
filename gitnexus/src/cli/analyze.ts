@@ -2061,7 +2061,9 @@ const analyzeCommandImpl = async (
         cliOptions?.sourceWorktree ?? repoPath,
         result.isPrimaryBranch === false ? options.branch : undefined,
         barLog,
+        cancellation.signal,
       );
+      cancellation.signal.throwIfAborted();
     }
 
     if (result.alreadyUpToDate) {

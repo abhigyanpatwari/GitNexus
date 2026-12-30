@@ -168,7 +168,8 @@ Opt in only if storing commit subjects and searchable body text locally and expo
 matching subjects to authorized MCP clients is acceptable. Code content retention
 settings do not redact commit messages. Omission skips sync and keeps existing
 history. To remove it, stop readers and writers and delete the slot's
-`commit-history.sqlite`. See [commit search](mcp-reference.md#commit-search).
+`commit-history.sqlite` and any matching `-wal` and `-shm` sidecars.
+See [commit search](mcp-reference.md#commit-search).
 
 `--skip-fts` (or `GITNEXUS_SKIP_FTS=1`) disables FTS extension loading and keyword-index construction for this analysis. Graph queries, communities, processes, and existing embeddings remain available. Status and search report "FTS disabled for this index". Remove both the flag and environment setting and run `analyze` again to restore keyword search, even at the same commit. Only the exact environment value `1` enables the opt-out; the flag takes precedence. It cannot be combined with `--repair-fts`. Disabling an existing FTS index may require one graph-store rebuild to avoid unsafe writes through native indexes.
 

@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { syncHistory, searchHistory } from '../../src/core/history/commit-store.js';
@@ -92,6 +93,35 @@ describe('commit history', () => {
     git('checkout', '-q', '--detach', a);
     expect(await syncHistory(file, cwd, a)).toEqual({ added: 0, removed: 3 });
   });
+  it('publishes an update while a reader keeps its previous snapshot', async () => {
+    const first = add('first');
+    await syncHistory(file, cwd, first);
+    const reader = new DatabaseSync(file, { readOnly: true });
+    try {
+      reader.exec('BEGIN');
+      const snapshot = reader.prepare('SELECT tip FROM state');
+      expect(snapshot.get()).toMatchObject({ tip: first });
+      const next = add('second');
+      await syncHistory(file, cwd, next);
+      expect(snapshot.get()).toMatchObject({ tip: first });
+      expect(searchHistory(file, 'second', 1)).toMatchObject({ tip: next, hits: [{ hash: next }] });
+    } finally {
+      reader.close();
+    }
+  });
+
+  it('rolls back an interrupted Git stream and allows a retry', async () => {
+    const first = add('stable');
+    await syncHistory(file, cwd, first);
+    const next = add('pending');
+    const controller = new AbortController();
+    const update = syncHistory(file, cwd, next, controller.signal);
+    controller.abort(new Error('Analysis cancelled'));
+    await expect(update).rejects.toThrow('Analysis cancelled');
+    expect(searchHistory(file, 'pending', 1)).toMatchObject({ tip: first, hits: [] });
+    expect(await syncHistory(file, cwd, next)).toEqual({ added: 1, removed: 0 });
+  });
+
   it('rolls back changes when the checkout moved before publication', async () => {
     const a = add('stable');
     await syncHistory(file, cwd, a);
@@ -138,16 +168,32 @@ describe('commit history', () => {
       per_repo: [{ error: expect.stringMatching(/out of date/) }],
     });
   });
-  it('skips non-Git folders and isolates history failures', async () => {
+  it('skips a non-Git folder without creating a history database', async () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-no-git-'));
+    try {
+      const dir = path.join(folder, '.gitnexus');
+      const log = vi.fn();
+      await indexCommitMessages(dir, folder, undefined, log);
+      expect(log).toHaveBeenCalledWith(expect.stringContaining('Skipping'));
+      expect(fs.existsSync(path.join(dir, 'commit-history.sqlite'))).toBe(false);
+    } finally {
+      fs.rmSync(folder, { recursive: true, force: true });
+    }
+  });
+
+  it('isolates history failures but propagates cancellation', async () => {
     const dir = path.join(cwd, '.gitnexus');
     const log = vi.fn();
-    await indexCommitMessages(dir, cwd, undefined, log);
-    expect(log).toHaveBeenCalledWith(expect.stringContaining('Skipping'));
     await saveMeta(dir, {
       repoPath: cwd,
       lastCommit: add('first'),
       indexedAt: new Date().toISOString(),
     });
+    const signal = AbortSignal.abort(new Error('Analysis cancelled'));
+    await expect(indexCommitMessages(dir, cwd, undefined, log, signal)).rejects.toThrow(
+      'Analysis cancelled',
+    );
+    expect(log).not.toHaveBeenCalled();
     fs.mkdirSync(path.join(dir, 'commit-history.sqlite'));
     await indexCommitMessages(dir, cwd, undefined, log);
     expect(log).toHaveBeenCalledWith(expect.stringContaining('unavailable'));

@@ -49,6 +49,7 @@ const LBUG_DB_TESTS = [
   'test/integration/query-symbol-integrity.test.ts',
   'test/integration/mcp-index-generation.test.ts',
   multiRepoQueryTest,
+  'test/integration/search-commits.test.ts',
   'test/integration/mcp-refresh-index-e2e.test.ts',
   'test/integration/fts-repair-warm-session.test.ts',
   'test/integration/fts-empty-tables.test.ts',
