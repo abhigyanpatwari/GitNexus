@@ -536,9 +536,6 @@ function normalizeToolParams(
   return { params: folded.params };
 }
 
-// AI context generation is CLI-only (gitnexus analyze)
-// import { generateAIContextFiles } from '../../cli/ai-context.js';
-
 /** Shared predicate; re-exported so MCP importers keep the old public name. */
 export { isTestFilePath };
 
@@ -5818,7 +5815,7 @@ export class LocalBackend {
    */
   private async resolveSymbolCandidates(
     repo: RepoHandle,
-    query: { uid?: string; name?: string; include_content?: boolean },
+    query: { uid?: string; name?: string; ownerName?: string; include_content?: boolean },
     hints: { file_path?: string; kind?: string },
   ): Promise<
     | {
@@ -5862,7 +5859,7 @@ export class LocalBackend {
       }
     | { kind: 'not_found' }
   > {
-    const { name, include_content } = query;
+    const { name, ownerName, include_content } = query;
     // A blank or non-string uid is omitted, not a lookup key — fall through to
     // the name instead of `not_found`, matching normalizeToolParams' impact
     // target_uid check.
@@ -5907,9 +5904,10 @@ export class LocalBackend {
           pathInsideRepo(repo.repoPath, absolutePath),
         )
       : undefined;
-    const isQualified = name.includes('/') || name.includes(':');
+    const isQualified = !ownerName && (name.includes('/') || name.includes(':'));
     let whereClause: string;
     const queryParams: Record<string, any> = { symName: name };
+    if (ownerName) queryParams.ownerName = ownerName;
     if (fileHint) {
       whereClause = `WHERE n.name = $symName AND ${FILE_HINT_PREDICATE[fileHint.match]}`;
       queryParams.filePath = fileHint.path;
@@ -5983,15 +5981,24 @@ export class LocalBackend {
     // resolves twice). Trade-off: the full-window (>= CANDIDATE_WINDOW
     // homonyms) minority path is now sequential instead of concurrent.
     const fetchWindow = async (where: string, params: Record<string, any>) => {
+      // Keep the CLI fallback on the normal candidate path. Duplicate edges
+      // must not fill the page or inflate the count of owner/callable pairs.
+      const match = ownerName
+        ? `MATCH (owner)-[r:CodeRelation]->(n) ${where}
+           AND r.type = 'HAS_METHOD' AND owner.name = $ownerName
+           AND labels(n) IN ['Method', 'Function', 'Constructor']
+           WITH DISTINCT owner.id AS ownerId, n`
+        : `MATCH (n) ${where}`;
+      const ownerColumn = ownerName ? ', ownerId' : '';
       const rows = await executeParameterized(
         repo.lbugPath,
-        `MATCH (n) ${where} RETURN ${selectClause} ORDER BY n.id LIMIT ${CANDIDATE_WINDOW}`,
+        `${match} RETURN ${selectClause}${ownerColumn} ORDER BY n.id${ownerColumn} LIMIT ${CANDIDATE_WINDOW}`,
         params,
       );
       if (rows.length < CANDIDATE_WINDOW) return { rows, countedTotal: rows.length };
       const countRows = await executeParameterized(
         repo.lbugPath,
-        `MATCH (n) ${where} RETURN COUNT(*) AS total`,
+        `${match} RETURN COUNT(*) AS total`,
         params,
       ).catch((e) => {
         // Never swallowed (#2787 review F3): a failed COUNT falls through to
@@ -6025,6 +6032,7 @@ export class LocalBackend {
     // Reject every raw candidate before narrowing/scoring can hide a corrupt row.
     for (const row of rows) {
       assertSymbolRowIdentity(row);
+      if (ownerName) assertSymbolIdentity(queryRowValue(row, 'ownerId', include_content ? 7 : 6));
     }
     // Normalise row shape across object / tuple returns from LadybugDB.
     let normalized = rows.map((r: any) => ({
@@ -6070,7 +6078,7 @@ export class LocalBackend {
     // for Class nodes — enrichment above handles the empty-type case, but
     // the `type === 'Constructor'` gate still correctly triggers when a
     // Class and its Constructor share the name.
-    if (!hints.kind && normalized.length > 1) {
+    if (!ownerName && !hints.kind && normalized.length > 1) {
       // A value candidate (`Const`/`Variable`/`Static`) used to reach here with
       // `type === ''`, which is what kept this gate true for a `class Foo` +
       // `const Foo` pair and let the collapse resolve it to the Class. Label
@@ -6159,7 +6167,12 @@ export class LocalBackend {
     // practice `scored` always has at least two elements by the time we get
     // here — keeping the guard means changes to the upstream early-return
     // logic cannot accidentally index out of bounds at `scored[1]`.
-    if (scored.length >= 2 && scored[0].score >= 0.95 && scored[0].score - scored[1].score > 0.09) {
+    if (
+      !ownerName &&
+      scored.length >= 2 &&
+      scored[0].score >= 0.95 &&
+      scored[0].score - scored[1].score > 0.09
+    ) {
       return { kind: 'ok', symbol: scored[0], resolvedLabel: scored[0].type };
     }
 
@@ -6209,6 +6222,7 @@ export class LocalBackend {
   private async _contextImpl(
     repo: RepoHandle,
     params: {
+      allow_qualified_method?: boolean;
       name?: string;
       uid?: string;
       file_path?: string;
@@ -6232,11 +6246,24 @@ export class LocalBackend {
       return { error: 'Either "name" or "uid" parameter is required.' };
     }
 
-    const outcome = await this.resolveSymbolCandidates(
+    let outcome = await this.resolveSymbolCandidates(
       repo,
       { uid, name, include_content: includeContent },
       { file_path, kind },
     );
+
+    // A failed query throws. Only a successful lookup with zero literal matches
+    // can opt into the second lookup, in the same selected branch and file.
+    if (outcome.kind === 'not_found' && params.allow_qualified_method && name && !uid && !kind) {
+      const parts = name.split('.');
+      if (parts.length === 2 && parts[0] && parts[1]) {
+        outcome = await this.resolveSymbolCandidates(
+          repo,
+          { ownerName: parts[0], name: parts[1], include_content: includeContent },
+          { file_path },
+        );
+      }
+    }
 
     if (outcome.kind === 'not_found') {
       return {
@@ -6247,10 +6274,13 @@ export class LocalBackend {
 
     if (outcome.kind === 'ambiguous') {
       const { atLeast, showing, fields } = ambiguityReport(outcome, outcome.candidates.length);
+      const selectors = params.allow_qualified_method
+        ? '--uid or --file'
+        : 'uid, file_path, or kind';
       return {
         status: 'ambiguous',
         ...(contentAvailability ? { contentAvailability } : {}),
-        message: `Found ${atLeast}${outcome.total} symbols matching '${name}'${showing}. Use uid, file_path, or kind to disambiguate.`,
+        message: `Found ${atLeast}${outcome.total} symbols matching '${name}'${showing}. Use ${selectors} to disambiguate.`,
         ...fields,
         candidates: outcome.candidates.map((c) => ({
           uid: c.id,

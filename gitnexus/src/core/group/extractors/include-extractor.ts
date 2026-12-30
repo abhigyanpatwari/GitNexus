@@ -7,7 +7,7 @@ import Parser from 'tree-sitter';
 import Cpp from 'tree-sitter-cpp';
 import { requireVendoredGrammar } from '../../tree-sitter/vendored-grammars.js';
 
-// `tree-sitter-c` is vendored (#2116), loaded from `vendor/` by absolute path
+// `tree-sitter-c` is vendored (#2116), loaded from `vendor/` via a package import
 // (NEVER copied into node_modules — see vendored-grammars.ts / #2111). Load it
 // via a guarded call rather than a top-level `import C from 'tree-sitter-c'`,
 // which would throw ERR_MODULE_NOT_FOUND at module-load and crash analyze

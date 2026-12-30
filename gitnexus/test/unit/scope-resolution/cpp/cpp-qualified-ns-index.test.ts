@@ -22,9 +22,9 @@ import {
   clearCppInlineNamespaces,
   markCppInlineNamespaceRange,
   populateCppInlineNamespaceScopes,
-  resolveCppQualifiedNamespaceMember,
   splitCppQualifiedCallee,
 } from '../../../../src/core/ingestion/languages/cpp/inline-namespaces.js';
+import { resolveCppQualifiedNamespaceMember } from '../../../../src/core/ingestion/languages/cpp/qualified-namespace-call.js';
 
 const NO_SCOPES = {} as unknown as ScopeResolutionIndexes;
 
@@ -168,6 +168,31 @@ describe('C++ qualified-namespace member index (#2788)', () => {
     expect(resolveCppQualifiedNamespaceMember('outer', 'foo', files, NO_SCOPES)).toMatchObject({
       nodeId: 'n:foo@v1',
     });
+  });
+
+  it('prefers promotion to int over conversion to double across an inline namespace', () => {
+    const integer = { ...fnDef('n:int', 'outer.v1.pick'), parameterTypes: ['int'] };
+    const floating = { ...fnDef('n:double', 'outer.pick'), parameterTypes: ['double'] };
+    const files = outerWithInlineChild('a.cpp', [floating], [integer]);
+    const call = { arity: 1, argumentTypes: ['short'], rawQualifiedName: 'outer::pick' };
+
+    expect(resolveCppQualifiedNamespaceMember('outer', 'pick', files, NO_SCOPES, call)).toBe(
+      integer,
+    );
+  });
+
+  it('checks arity and explicit template arguments even for a single qualified function', () => {
+    const make = { ...fnDef('n:make', 'outer.make'), parameterCount: 0 };
+    const files = outerWithInlineChild('a.cpp', [make], []);
+    const lookup = (arity: number, rawQualifiedName: string) =>
+      resolveCppQualifiedNamespaceMember('outer', 'make', files, NO_SCOPES, {
+        arity,
+        rawQualifiedName,
+      });
+
+    expect(lookup(0, 'outer::make')).toBe(make);
+    expect(lookup(1, 'outer::make')).toBeUndefined();
+    expect(lookup(0, 'outer::make<int>')).toBeUndefined();
   });
 
   it('returns undefined for an unknown namespace or member', () => {

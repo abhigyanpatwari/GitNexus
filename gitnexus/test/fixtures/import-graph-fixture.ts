@@ -4,7 +4,10 @@ import path from 'node:path';
 import type { TestContext } from 'node:test';
 
 const project = {
-  'package.json': JSON.stringify({ type: 'module' }),
+  'package.json': JSON.stringify({
+    type: 'module',
+    optionalDependencies: { 'chokidar-v6': 'npm:chokidar@^6.0.0' },
+  }),
   'tsconfig.json': JSON.stringify({
     compilerOptions: {
       module: 'nodenext',

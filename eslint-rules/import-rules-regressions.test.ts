@@ -160,13 +160,13 @@ const CASES: { name: string; from: string; files: Tree; expect: string[] }[] = [
     expect: ['main.ts:2 incomplete', 'main.ts:2 unresolved'],
   },
   {
-    name: 'a computed import() the baseline does not pin is reported',
+    name: 'a computed import() is reported regardless of its variable name or position',
     from: `${PR}5054501655`,
     files: {
       'cli/watch-backend.ts':
         'export const a = (entry: string) => import(entry);\nexport const b = (n: string) => import(n);',
     },
-    expect: ['cli/watch-backend.ts:2 unresolved'],
+    expect: ['cli/watch-backend.ts:1 unresolved', 'cli/watch-backend.ts:2 unresolved'],
   },
   {
     name: 'core reaching server through two neutral files: every hop',

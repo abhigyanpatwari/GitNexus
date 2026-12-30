@@ -163,21 +163,6 @@ function stripComments(content: string): string {
   return out;
 }
 
-/**
- * Vetted module-load requires whose target is a COMPUTED (non-literal) path the
- * scanner cannot resolve statically. Maps a source file (relative to `src/`) to
- * the package-relative asset it loads at module load. The asset is still run
- * through the COPY-coverage check like any literal — this allowlist only
- * suppresses the "unverifiable computed require" hard-fail; it never exempts the
- * asset from `isCovered` (so deleting the covering COPY still fails the guard,
- * enforced by the coverage-not-trust test below).
- */
-const KNOWN_COMPUTED_REQUIRES: { source: string; asset: string }[] = [
-  // community-processor.ts: `const leidenPath = resolve(__dirname,'..','..','..',
-  //  'vendor','leiden','index.cjs'); const leiden = _require(leidenPath);`
-  { source: 'core/ingestion/community-processor.ts', asset: 'vendor/leiden/index.cjs' },
-];
-
 const escapeRegExp = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /**
@@ -214,11 +199,9 @@ interface RequireScan {
  * What one source file require()s OUTSIDE `dist/` at module load:
  *  - `assets`: statically-resolvable relative literals (built-in `require`/
  *    `_require`, aliased `createRequire` bindings, and the `createRequire(...)
- *    ('…')` IIFE) plus the resolved asset of each vetted `KNOWN_COMPUTED_REQUIRES`
- *    entry.
+ *    ('…')` IIFE).
  *  - `unresolvedComputed`: MODULE-LOAD (brace-depth 0) requires with a computed /
- *    non-literal arg that are NOT in the allowlist — the guard fails closed on
- *    these for manual review.
+ *    non-literal arg. The guard fails on every such call.
  * The module-load gate applies ONLY to the computed branch: in-function computed
  * requires (e.g. `_require(g.pkg)`, `requireCJS(c)`) target `node_modules`/
  * `package.json`, are out of the "module-load" charter, and are ignored. Literal
@@ -256,9 +239,7 @@ function scanContent(relUnderSrc: string, rawContent: string): RequireScan {
   const computedRe = new RegExp(`(?<![.\\w$])(?:${idAlt})\\s*\\(\\s*([^'"\`)\\s][^)]*)\\)`, 'g');
   for (const m of content.matchAll(computedRe)) {
     if (braceDepthBefore(content, m.index ?? 0) !== 0) continue; // in-function → out of charter
-    const known = KNOWN_COMPUTED_REQUIRES.find((k) => k.source === relUnderSrc);
-    if (known) assets.push({ asset: known.asset, source: relUnderSrc });
-    else unresolvedComputed.push({ source: relUnderSrc, arg: m[1].trim() });
+    unresolvedComputed.push({ source: relUnderSrc, arg: m[1].trim() });
   }
 
   return { assets, unresolvedComputed };
@@ -357,25 +338,17 @@ describe('Dockerfile.cli runtime-stage asset parity (#2130)', () => {
     expect(copied).toContain('skills');
   });
 
-  it('sanity-checks the scanner sees both literal and vetted-computed module-load deps', () => {
+  it('finds both hook and vendor assets at module load', () => {
     const assets = requiredExternalAssets().assets.map((a) => a.asset);
-    // literal IIFE require (resolve-invocation.ts → hooks) …
     expect(assets).toContain('hooks/claude/resolve-analyze-cmd.cjs');
-    // … and the vetted COMPUTED require (community-processor.ts → vendor/leiden).
     expect(assets).toContain('vendor/leiden/index.cjs');
   });
 
-  it('copies every out-of-dist asset reached by a resolvable or vetted module-load require', () => {
-    // Coverage = statically-resolvable relative literals (built-in / aliased /
-    // IIFE createRequire) + vetted KNOWN_COMPUTED_REQUIRES; any UNRECOGNIZED
-    // module-load computed require fails closed for manual review. Truly dynamic
-    // requires (target assembled across functions / from config) are caught only
-    // via that fail-closed gate, never statically resolved.
+  it('copies every out-of-dist asset reached by a module-load require', () => {
     const { assets, unresolvedComputed } = requiredExternalAssets();
     expect(
       unresolvedComputed,
-      `Unverifiable module-load computed require(s) — statically confirm each target is ` +
-        `COPY'd into the image and add it to KNOWN_COMPUTED_REQUIRES:\n` +
+      `Use literal paths for module-load requires so Docker COPY coverage can be checked.\n` +
         unresolvedComputed.map((u) => `  - src/${u.source}: require(${u.arg})`).join('\n'),
     ).toEqual([]);
     const uncovered = assets.filter(({ asset }) => !isCovered(asset, copied));
@@ -388,11 +361,7 @@ describe('Dockerfile.cli runtime-stage asset parity (#2130)', () => {
     ).toEqual([]);
   });
 
-  it('coverage-checks allowlisted computed requires instead of trusting them', () => {
-    // vendor/leiden is contributed by KNOWN_COMPUTED_REQUIRES. Removing the
-    // `vendor` COPY must make it surface as uncovered — proving the allowlist
-    // suppresses only the unresolvable hard-fail, NOT the COPY check (else
-    // deleting a COPY would silently pass, recreating the #2130 class).
+  it('detects a missing vendor COPY for the Leiden worker', () => {
     const assets = requiredExternalAssets().assets.map((a) => a.asset);
     expect(assets).toContain('vendor/leiden/index.cjs');
     const copiedWithoutVendor = copied.filter((c) => c !== 'vendor');
