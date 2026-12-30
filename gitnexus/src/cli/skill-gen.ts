@@ -17,8 +17,8 @@ import {
 } from '../core/ingestion/community-processor.js';
 import { ProcessNode } from '../core/ingestion/process-processor.js';
 import { KnowledgeGraph } from '../core/graph/types.js';
-import { shouldMirrorSkillsToAgents } from './ai-context.js';
-import type { GeneratedSkillInfo } from './generated-skill.js';
+import { shouldMirrorSkillsToAgents } from '../instructions/ai-context.js';
+import type { GeneratedSkillInfo } from '../instructions/generated-skill.js';
 
 const GENERATED_SKILL_PREFIX = 'gitnexus-area-';
 const MAX_SKILL_NAME_LENGTH = 64;

@@ -155,6 +155,8 @@ export default [
   {
     files: [
       'gitnexus/src/mcp/**/*.ts',
+      'gitnexus/src/lib/stdio-capture.ts',
+      'gitnexus/src/instructions/tool-usage-policy.ts',
       'gitnexus/src/core/lbug/**/*.ts',
       'gitnexus/src/core/embeddings/**/*.ts',
       'gitnexus/src/core/tree-sitter/**/*.ts',
@@ -205,11 +207,9 @@ export default [
     },
   },
 
-  // core must not reach cli/mcp/server, and no new static import cycles.
-  // Both check the whole src graph; the baseline of accepted entries lives in
-  // gitnexus/tools/import-graph/import-boundary-baseline.ts. Local rules, because
-  // eslint-plugin-boundaries misses core -> neutral folder -> server paths.
-  // Stale baseline entries are checked only by the Vitest gate.
+  // Check the whole graph for static cycles and paths from core into cli, mcp or server.
+  // eslint-plugin-boundaries misses paths through an intermediate directory.
+  // The editor and full source scan both reject unresolved relative or computed loads.
   {
     files: ['gitnexus/src/**/*.{ts,tsx,mts,cts}'],
     // The base TypeScript block only covers .ts/.tsx; src's .mts/.cts need the parser too.

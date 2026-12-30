@@ -7,14 +7,16 @@ import { setupMiniRepo } from '../helpers/mini-repo.js';
 import { createTempDir } from '../helpers/test-db.js';
 import { analyzeRuntime, copyAnalysisRuntime } from '../helpers/parse-identity-runtime.js';
 
-async function fixture() {
+async function fixture(
+  probe = {
+    file: 'probe.ts',
+    text: 'export function parserProbe(value: number) { return value + 1; }\n',
+  },
+) {
   const artifacts = await createTempDir();
   const repo = await setupMiniRepo();
   const runtime = await copyAnalysisRuntime(artifacts.dbPath);
-  await writeFile(
-    path.join(repo.dbPath, 'src/probe.ts'),
-    'export function parserProbe(value: number) { return value + 1; }\n',
-  );
+  await writeFile(path.join(repo.dbPath, 'src', probe.file), probe.text);
   execFileSync('git', ['add', '-A'], { cwd: repo.dbPath });
   execFileSync(
     'git',
@@ -71,6 +73,40 @@ async function cacheKeys(cacheRoot: string, directory: string): Promise<string[]
 }
 
 describe('parser identity across real analysis processes', () => {
+  it('reparses after a grammar redirect and agrees with a cache-free run', async () => {
+    const f = await fixture({
+      file: 'probe.c',
+      text: 'int parserProbe(int n) { return n * 3; }\n',
+    });
+    try {
+      const initial = await f.run({ source: false });
+      expect(initial.error).toBeUndefined();
+      expect(initial.facts).toContainEqual({ kind: 'Function', name: 'parserProbe' });
+      const warm = await f.run({ source: false, options: { force: true } });
+      expect(warm.hits).toBeGreaterThan(0);
+      expect(warm.facts).toEqual(initial.facts);
+
+      const file = path.join(f.runtime, 'package.json');
+      const manifest = JSON.parse(await readFile(file, 'utf8'));
+      manifest.imports['#vendor/tree-sitter-c'] = './vendor/tree-sitter-zig/bindings/node/index.js';
+      await writeFile(file, JSON.stringify(manifest));
+      const redirected = await f.run({ source: false });
+      expect(redirected.error).toBeUndefined();
+      expect(redirected.hits).toBe(0);
+      expect(redirected.reparsed).toBeGreaterThan(0);
+      expect(redirected.meta?.parseCacheIdentity?.base).not.toBe(
+        initial.meta?.parseCacheIdentity?.base,
+      );
+
+      const cold = await f.run({ source: false, options: { force: true, useParseCache: false } });
+      expect(cold.error).toBeUndefined();
+      expect(cold.facts).not.toContainEqual({ kind: 'Function', name: 'parserProbe' });
+      expect(redirected.facts).toEqual(cold.facts);
+    } finally {
+      await f.cleanup();
+    }
+  }, 180_000);
+
   it('keeps unverifiable rebuilt parser facts private at an unchanged shared commit', async () => {
     const f = await fixture();
     try {

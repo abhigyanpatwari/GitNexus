@@ -536,9 +536,6 @@ function normalizeToolParams(
   return { params: folded.params };
 }
 
-// AI context generation is CLI-only (gitnexus analyze)
-// import { generateAIContextFiles } from '../../cli/ai-context.js';
-
 /** Shared predicate; re-exported so MCP importers keep the old public name. */
 export { isTestFilePath };
 

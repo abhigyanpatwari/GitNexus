@@ -10,22 +10,21 @@ import path from 'path';
 import fs from 'fs/promises';
 import os from 'node:os';
 import { promisify } from 'node:util';
-import { logger } from '../core/logger.js';
-import { getGlobalDir } from '../storage/repo-manager.js';
+import { logger } from './logger.js';
+import { getGlobalDir } from '../storage/global-dir.js';
 import { branchSlug } from '../storage/branch-index.js';
 import { sanitizeRepoName, stripUrlCredentials } from '../storage/git.js';
-import { validateGitUrl } from '../core/net/url-guard.js';
+import { validateGitUrl } from './net/url-guard.js';
 import {
   assertDirectoryOwnerAndPermissions,
   quarantineAutoSyncPartial,
-} from '../core/auto-sync/path-security.js';
+} from './auto-sync/path-security.js';
 import {
   absoluteAutoSyncRemoteUrl,
+  REMOTE_REPO_NAME_PATTERN as REPO_NAME_PATTERN,
   getAutoSyncRepoIdentity,
   validateAutoSyncRemoteUrl,
-} from '../core/auto-sync/config.js';
-
-export { validateGitUrl };
+} from './auto-sync/config.js';
 
 /**
  * Root directory for all cloned repositories. Targets must resolve inside this.
@@ -38,12 +37,6 @@ export { validateGitUrl };
  * env var is unset (CLI / local installs), matching the prior behavior exactly.
  */
 const CLONE_ROOT = path.resolve(path.join(getGlobalDir(), 'repos'));
-
-// A valid git repository name is filesystem-safe: alphanumerics plus `. _ -`.
-// Rejecting anything else (including `..`, `/`, `\`, shell metacharacters)
-// guarantees getCloneDir(repoName) cannot escape CLONE_ROOT regardless of
-// how the caller derived repoName.
-export const REPO_NAME_PATTERN = /^[a-zA-Z0-9._-]+$/;
 
 /**
  * Extract the repository name from a git URL (HTTPS or SSH).
