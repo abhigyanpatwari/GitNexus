@@ -195,10 +195,11 @@ describe('createRouteLimiter — production default', () => {
           throw new Error(`request ${i}/60 returned ${res.status} under default policy`);
         }
         if (i === 60) {
-          expect(res.headers.get('ratelimit')).toMatch(/limit=60/);
+          expect(res.headers.get('ratelimit')).toMatch(/limit=60(?![0-9])/);
           // Pin the window too, not just the count: 60 per 60s is the
           // promised budget; widening windowMs alone must fail here.
-          expect(res.headers.get('ratelimit-policy')).toMatch(/60;w=60/);
+          // (?![0-9]) so w=600 does not satisfy w=60.
+          expect(res.headers.get('ratelimit-policy')).toMatch(/60;w=60(?![0-9])/);
         }
       }
       const overLimit = await fetch(`${baseUrl}/test/file`);
@@ -256,6 +257,13 @@ describe('production routes — rate-limit middleware wiring', () => {
 
   it('POST /api/search is wired with the default createRouteLimiter (#4612)', () => {
     expect(apiSource).toMatch(/app\.post\('\/api\/search',\s*createRouteLimiter\(\),/);
+  });
+
+  it('CORS exposes the production rate-limit headers (#4612)', () => {
+    // The CORS stack test exercises CORS_EXPOSED_HEADERS behaviorally; this
+    // pins that createServer actually passes that constant to cors(), so
+    // removing the production option cannot leave the suite green.
+    expect(apiSource).toMatch(/exposedHeaders:\s*CORS_EXPOSED_HEADERS,/);
   });
 
   it('GET /api/file is wired with createRouteLimiter', () => {

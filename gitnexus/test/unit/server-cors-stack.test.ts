@@ -9,7 +9,7 @@ import express from 'express';
 import cors from 'cors';
 import http from 'node:http';
 import { afterEach, describe, expect, it } from 'vitest';
-import { isAllowedOrigin } from '../../src/server/api.js';
+import { CORS_EXPOSED_HEADERS, isAllowedOrigin } from '../../src/server/api.js';
 
 /** Mirrors createServer() trust proxy + PNA + cors + json stack. */
 const buildCreateServerCorsStack = (): express.Express => {
@@ -25,7 +25,7 @@ const buildCreateServerCorsStack = (): express.Express => {
       origin: (origin, callback) => {
         callback(null, isAllowedOrigin(origin));
       },
-      exposedHeaders: ['Retry-After', 'RateLimit', 'RateLimit-Policy'],
+      exposedHeaders: CORS_EXPOSED_HEADERS,
     }),
   );
   app.use(express.json({ limit: '10mb' }));
@@ -116,7 +116,11 @@ describe('createServer CORS/PNA stack — OPTIONS preflight', () => {
     });
 
     expect(res.status).toBe(200);
-    const exposed = res.headers.get('access-control-expose-headers') ?? '';
+    const exposed = (res.headers.get('access-control-expose-headers') ?? '')
+      .split(',')
+      .map((name) => name.trim());
+    // Exact names, not substrings: 'RateLimit' alone must not be satisfied
+    // by 'RateLimit-Policy'.
     expect(exposed).toContain('Retry-After');
     expect(exposed).toContain('RateLimit');
     expect(exposed).toContain('RateLimit-Policy');
