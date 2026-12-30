@@ -557,6 +557,62 @@ void ordinary(D& d) { d.read(); }`,
   });
 });
 
+describe('C++ omitted dependent parameters on an aliased base', () => {
+  const result = useFixture('cpp-aliased-base-defaults', {
+    'main.cpp': `struct Wrong {};
+template<class T> struct B {
+  void f(int, T = {});
+  void both(int, T, T = {});
+};
+using A = B<int>;
+struct D : A {};
+void omitted(D& d) { d.f(1); }
+void qualified(D& d) { d.A::f(1); }
+void supplied(D& d) { d.f(1, 2); }
+void some(D& d) { d.both(1, 2); }
+void missing(D& d) { d.both(1); }
+void wrong(D& d) { d.f(1, Wrong{}); }
+void wrongFirst(D& d) { d.f(Wrong{}); }`,
+  });
+  it('checks supplied arguments and allows the remaining parameters to use defaults', () => {
+    const f = 'Method:main.cpp:B.f#2';
+    expect(callTargets(result())).toEqual([
+      ['omitted', f],
+      ['qualified', f],
+      ['some', 'Method:main.cpp:B.both#3'],
+      ['supplied', f],
+    ]);
+  });
+});
+
+describe('C++ inherited overloads with dependent defaults', () => {
+  const result = useFixture('cpp-aliased-overload-defaults', {
+    'main.cpp': `template<class> struct Token {};
+template<class T> struct Base {
+  void f(int, T = {});
+  void f(double);
+  void g(int, Token<T> = {});
+  void g(double);
+  void h(int);
+  void h(int, T = {});
+};
+using Ints = Base<int>;
+struct Derived : Ints {};
+void one(Derived& d) { d.f(1); }
+void exact(Derived& d) { d.f(1.5); }
+void nested(Derived& d) { d.g(1); }
+void ambiguous(Derived& d) { d.h(1); }
+void bad(Derived& d, Token<double> t) { d.g(1, t); }`,
+  });
+  it('ranks the supplied conversions without breaking ties on the number of defaults', () => {
+    expect(callTargets(result())).toEqual([
+      ['exact', 'Method:main.cpp:Base.f#1'],
+      ['nested', 'Method:main.cpp:Base.g#2'],
+      ['one', 'Method:main.cpp:Base.f#2'],
+    ]);
+  });
+});
+
 describe('C++ inherited overloads with dependent parameters', () => {
   const result = useFixture('cpp-aliased-dependent-overloads', {
     'main.cpp': `struct Token {};
@@ -982,6 +1038,144 @@ void stored() { auto x = api::make(Outer<int>::Wrap<Cat>{}); x.run(); }`,
       ['direct', run],
       ['named', make],
       ['named', run],
+      ['stored', make],
+      ['stored', run],
+    ]);
+  });
+});
+
+describe('C++ factory deductions with fixed template arguments', () => {
+  const result = useFixture('cpp-factory-fixed-arguments', {
+    'main.cpp': `struct Widget { void run(); };
+template<class, class> struct Pair {};
+template<class> struct Box {};
+template<class, unsigned> struct Sized {};
+namespace api {
+template<class T> T make(Pair<T, int>);
+template<class T> T other(Pair<unsigned, T>);
+template<class T, class U> T both(Pair<T, U>);
+template<class T, class U> T repeated(Pair<T, U>, U);
+template<class T> T nested(Pair<T, Box<unsigned>>);
+template<class T> T sized(Sized<T, 4>);
+}
+void direct(Pair<Widget, int> p) { api::make(p).run(); }
+void stored(Pair<Widget, int> p) { auto w = api::make(p); w.run(); }
+void reversed(Pair<unsigned int, Widget> p) { api::other(p).run(); }
+void freeSlot(Pair<Widget, double> p) { api::both(p).run(); }
+void consistent(Pair<Widget, int> p) { api::repeated(p, 1).run(); }
+void converted(Pair<Widget, int> p) { api::repeated<Widget, int>(p, 1.5).run(); }
+void conflict(Pair<Widget, int> p) { api::repeated(p, 1.5).run(); }
+void inner(Pair<Widget, Box<unsigned int>> p) { api::nested(p).run(); }
+void wrongInner(Pair<Widget, Box<double>> p) { api::nested(p).run(); }
+void size(Sized<Widget, 0x4> p) { api::sized(p).run(); }
+void wrongSize(Sized<Widget, 5> p) { api::sized(p).run(); }
+void invalid(Pair<Widget, double> p) { api::make(p).run(); }
+void invalidStored(Pair<Widget, double> p) { auto w = api::make(p); w.run(); }
+void wrongFirst(Pair<int, Widget> p) { api::other(p).run(); }`,
+  });
+  it('checks the whole pattern before using the deduced element', () => {
+    const run = 'Method:main.cpp:Widget.run#0';
+    const make = 'Function:main.cpp:make#1';
+    const repeated = 'Function:main.cpp:repeated#2';
+    expect(callTargets(result())).toEqual([
+      ['consistent', repeated],
+      ['consistent', run],
+      ['converted', repeated],
+      ['converted', run],
+      ['direct', make],
+      ['direct', run],
+      ['freeSlot', 'Function:main.cpp:both#1'],
+      ['freeSlot', run],
+      ['inner', 'Function:main.cpp:nested#1'],
+      ['inner', run],
+      ['reversed', 'Function:main.cpp:other#1'],
+      ['reversed', run],
+      ['size', 'Function:main.cpp:sized#1'],
+      ['size', run],
+      ['stored', make],
+      ['stored', run],
+    ]);
+  });
+});
+
+describe('C++ alias lookup in fixed template arguments', () => {
+  const result = useFixture('cpp-fixed-argument-aliases', {
+    'main.cpp': `struct Widget { void run(); };
+template<class, class> struct Pair {};
+using I = int;
+namespace api {
+using Tag = int;
+template<class T> T make(Pair<T, Tag>);
+}
+using Tag = double;
+void underlying(Pair<Widget, int> p) { api::make(p).run(); }
+void qualified(Pair<Widget, api::Tag> p) { api::make(p).run(); }
+void local(Pair<Widget, I> p) { using I = double; api::make(p).run(); }
+void hidden(Pair<Widget, Tag> p) { api::make(p).run(); }
+void shadow() { using I = double; Pair<Widget, I> p; { using I = int; api::make(p).run(); } }`,
+  });
+  it('compares the declared parameter with the type at the variable declaration', () => {
+    const run = 'Method:main.cpp:Widget.run#0';
+    const make = 'Function:main.cpp:make#1';
+    expect(callTargets(result())).toEqual([
+      ['local', make],
+      ['local', run],
+      ['qualified', make],
+      ['qualified', run],
+      ['underlying', make],
+      ['underlying', run],
+    ]);
+  });
+});
+
+describe('C++ fixed arguments on inherited method parameters', () => {
+  const result = useFixture('cpp-fixed-argument-base-alias', {
+    'main.cpp': `struct Widget {};
+template<class, class> struct Pair {};
+using I = int;
+template<class T> struct Base {
+  void f(Pair<T, int>);
+  void g(Pair<T, I>);
+  template<class U> void independent(Pair<U, int>);
+};
+using B = Base<Widget>;
+struct D : B {};
+void plain(D& d, Pair<Widget, I> p) { d.f(p); }
+void qualified(D& d, Pair<Widget, int> p) { d.B::g(p); }
+void generic(D& d, Pair<double, int> p) { d.independent(p); }
+void badGeneric(D& d, Pair<double, double> p) { d.independent(p); }
+void wrong(D& d, Pair<Widget, double> p) { d.g(p); }`,
+  });
+  it('accepts equivalent aliases in either position and rejects different fixed arguments', () => {
+    expect(callTargets(result())).toEqual([
+      ['generic', 'Method:main.cpp:Base.independent#1'],
+      ['plain', 'Method:main.cpp:Base.f#1'],
+      ['qualified', 'Method:main.cpp:Base.g#1'],
+    ]);
+  });
+});
+
+describe('C++ equivalent enclosing template arguments', () => {
+  const result = useFixture('cpp-factory-equivalent-enclosing-types', {
+    'main.cpp': `struct Cat { void run(); };
+template<class> struct Outer { template<class> struct Wrap {}; };
+namespace api {
+template<class T> T make(Outer<unsigned int>::Wrap<T>);
+template<class T> T inverse(Outer<unsigned>::Wrap<T>);
+}
+void forward(Outer<unsigned>::Wrap<Cat> x) { api::make(x).run(); }
+void reverse(Outer<unsigned int>::Wrap<Cat> x) { api::inverse(x).run(); }
+void stored() { auto c = api::make(Outer<unsigned>::Wrap<Cat>{}); c.run(); }
+void wrong(Outer<int>::Wrap<Cat> x) { api::make(x).run(); }`,
+  });
+  it('matches unsigned int with unsigned while keeping int distinct', () => {
+    const make = 'Function:main.cpp:make#1';
+    const run = 'Method:main.cpp:Cat.run#0';
+    expect(callTargets(result())).toEqual([
+      ['forward', make],
+      ['forward', run],
+      ['reverse', 'Function:main.cpp:inverse#1'],
+      ['reverse', run],
       ['stored', make],
       ['stored', run],
     ]);

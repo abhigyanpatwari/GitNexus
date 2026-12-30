@@ -50,6 +50,18 @@ function allMatches(src: string, predicate: (tags: string[]) => boolean, filePat
 // ── Scopes ──────────────────────────────────────────────────────────────────
 
 describe('C++ template parameter tokens', () => {
+  it('recognizes a lambda after a unary operator without treating subscripts as captures', () => {
+    for (const op of ['+', '-', '!', '~', '*', '&', 'not ', 'compl ', 'sizeof ']) {
+      const argument = `decltype(${op}[]() -> T { return {}; }())`;
+      expect(mentionsBaseParameter(argument, 'T'), argument).toBe(true);
+    }
+    expect(mentionsBaseParameter('decltype(++[]() -> T& { return n; }())', 'T')).toBe(true);
+    expect(mentionsBaseParameter('decltype(ok and []() -> T { return {}; }())', 'T')).toBe(true);
+    for (const expr of ['+items[0]()->T', '(*items)[0]->T', 'items<Target>[0]()->T', 'p++[0]->T']) {
+      expect(mentionsBaseParameter(`decltype(${expr})`, 'T'), expr).toBe(false);
+    }
+  });
+
   it('separates trailing return types from arrow member names', () => {
     for (const lambda of [
       '[]() -> T { return {}; }',

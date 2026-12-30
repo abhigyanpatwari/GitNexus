@@ -226,7 +226,7 @@ function parseBaseTerm(text: string, knownParamNames?: TemplateSpelling): CppTyp
   if (core.length === 0) return null;
   const cv = baseCv;
 
-  const { qualifier, tail } = splitTopLevelQualifier(core);
+  const { qualifier, tail } = splitTopLevelQualifier(core, knownParamNames);
   const ltIdx = findTopLevelChar(tail, '<');
   if (ltIdx >= 0) return parseTemplateApplication(tail, ltIdx, qualifier, cv, knownParamNames);
 
@@ -382,24 +382,30 @@ function isPlausibleSqueezedTypeCore(
   return /^[A-Z]\w*$/.test(head);
 }
 
-function splitTopLevelQualifier(text: string): { qualifier: string; tail: string } {
+function splitTopLevelQualifier(text: string, knownParamNames?: TemplateSpelling) {
+  if (!text.includes('::')) return { qualifier: '', tail: text.trim() };
   let angleDepth = 0;
-  let lastSep = -1;
+  let start = 0;
+  const parts: string[] = [];
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
     if (ch === '<') angleDepth++;
     else if (ch === '>' && angleDepth > 0) angleDepth--;
     else if (angleDepth === 0 && ch === ':' && text[i + 1] === ':') {
-      lastSep = i;
+      // Parse each enclosing specialization before removing whitespace.
+      // Outer<unsigned int> denotes Outer<unsigned>, not Outer<unsignedint>.
+      const part = text.slice(start, i).trim();
+      const term = part.includes('<') && parseCppTypeTerm(part, knownParamNames);
+      parts.push(term ? canonicalCppTypeTerm(term) : part.replace(/\s+/g, ''));
+      start = i + 2;
       i++;
     }
   }
-  if (lastSep < 0) return { qualifier: '', tail: text.trim() };
   return {
     // The global namespace is itself a qualifier. Only a bare name
     // can bind a template parameter with the same spelling.
-    qualifier: lastSep === 0 ? '::' : text.slice(0, lastSep).replace(/\s+/g, ''),
-    tail: text.slice(lastSep + 2).trim(),
+    qualifier: start === 2 ? '::' : parts.join('::'),
+    tail: text.slice(start).trim(),
   };
 }
 

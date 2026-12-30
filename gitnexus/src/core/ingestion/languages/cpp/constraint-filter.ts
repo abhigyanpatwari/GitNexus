@@ -373,6 +373,7 @@ function resolveTemplateParamConstraintArg(
   payload: CppConstraintPayload,
   ctx: ConstraintContext,
   def?: SymbolDefinition,
+  sameType?: CppSameType,
 ): ConstraintArgClass {
   // JSON parsing restores Object.prototype on both deduction maps.
   if (!Object.hasOwn(payload.paramArgIndex, paramName)) return { typeClass: 'unknown' };
@@ -387,6 +388,12 @@ function resolveTemplateParamConstraintArg(
     // Deducing a by-value parameter discards top-level cv, not pointee cv.
     if (!shape) return arg;
     return { ...arg, templateArgument: templateParamIdentity(shape, shape.pointerDepth, 'none') };
+  }
+  // The index locates T in Pair<T, int>. Its slot alone cannot prove the
+  // fixed argument or a repeated occurrence of T matches the actual type.
+  const param = def?.parameterTypeClasses?.[argIdx];
+  if (unwrap.kind === 'template-arg' && def && param?.templateArguments) {
+    return classifyTemplateArgument(nestedArgument(paramName, def, param, ctx, argIdx, sameType));
   }
   return unwrapConstraintArg(unwrap, ctx, argIdx);
 }
@@ -406,10 +413,48 @@ function rejectsTemporary(param?: ParameterTypeClass, arg?: ParameterTypeClass) 
 export interface CppDeduction {
   readonly type: string;
   readonly index: number;
+  /** Fixed pattern components are looked up at the parameter declaration. */
+  readonly declaredBy?: SymbolDefinition;
 }
 
-/** Return a spelling of the common type that still denotes it at the call. */
-export type CppSameType = (left: CppDeduction, right: CppDeduction) => CppDeduction | undefined;
+/** A common spelling denotes the type at the call. Null proves a mismatch,
+ * while undefined means that lookup could not establish either verdict. */
+export type CppSameType = (
+  left: CppDeduction,
+  right: CppDeduction,
+) => CppDeduction | null | undefined;
+
+// A contradiction in any slot rules out implicit deduction, even if only T
+// contributes to the result of f(Pair<T, U>, U). Reuse the same comparisons
+// as return-type inference, but keep overloads on inconclusive evidence.
+export function conflictingTemplateArguments(
+  def: SymbolDefinition,
+  site: Callsite & ConstraintContext,
+  sameType?: CppSameType,
+) {
+  if (
+    !def.typeParameters?.length ||
+    !site.argumentTypeClasses ||
+    !def.parameterTypeClasses?.some((p) => (p.templateArguments?.length ?? 0) > 1)
+  )
+    return false;
+  let conflict = false;
+  const compare: CppSameType = (a, b) => {
+    if (CPP_FUNDAMENTAL_POINTEE.test(a.type) && CPP_FUNDAMENTAL_POINTEE.test(b.type)) {
+      if (a.type === b.type) return a;
+      conflict = true;
+      return null;
+    }
+    const common = sameType?.(a, b);
+    if (common === null) conflict = true;
+    return common;
+  };
+  for (const { name } of def.typeParameters) {
+    cppDeducedTemplateArgument(name, def, site, compare);
+    if (conflict) return true;
+  }
+  return false;
+}
 
 /** An omitted argument permits the template default (undefined). If an
  * argument was supplied but its type is unknown, suppress the default (null). */
@@ -427,7 +472,9 @@ export function cppDeducedTemplateArgument(
     if (index >= arity) return;
     if (rejectsTemporary(def.parameterTypeClasses?.[index], site.argumentTypeClasses?.[index]))
       return null;
-    return resolveTemplateParamConstraintArg(name, payload, site, def).templateArgument ?? null;
+    return (
+      resolveTemplateParamConstraintArg(name, payload, site, def, sameType).templateArgument ?? null
+    );
   }
 
   return repeatedArgument(name, def, site, arity, sameType);
@@ -443,10 +490,10 @@ function repeatedArgument(
   sameType?: CppSameType,
 ): string | null | undefined {
   let found: CppDeduction | undefined;
-  for (const { type, index } of cppTemplateArgumentUses(name, def, site, arity)) {
+  for (const { type, index } of cppTemplateArgumentUses(name, def, site, arity, sameType)) {
     if (!type) return null;
     if (!found) found = { type, index };
-    else if (sameType) found = sameType(found, { type, index });
+    else if (sameType) found = sameType(found, { type, index }) ?? undefined;
     else if (type !== found.type) return null;
     if (!found) return null;
   }
@@ -460,6 +507,7 @@ export function* cppTemplateArgumentUses(
   def: SymbolDefinition,
   site: ConstraintContext,
   arity: number,
+  sameType?: CppSameType,
 ) {
   for (const [i, param] of (def.parameterTypeClasses ?? []).entries()) {
     if (i >= arity) break;
@@ -467,7 +515,7 @@ export function* cppTemplateArgumentUses(
     if (param.base === name) {
       type = directArgument(param, def, site, i);
     } else if (param.templateArguments?.some((part) => mentionsBaseParameter(part, name))) {
-      type = nestedArgument(name, def, param, site.argumentTypeClasses?.[i]);
+      type = nestedArgument(name, def, param, site, i, sameType);
     } else continue;
     if (rejectsTemporary(param, site.argumentTypeClasses?.[i])) type = undefined;
     yield { index: i, param, type };
@@ -528,16 +576,35 @@ function nestedArgument(
   name: string,
   def: SymbolDefinition,
   param: ParameterTypeClass,
-  arg: ParameterTypeClass | undefined,
+  site: ConstraintContext,
+  index: number,
+  sameType?: CppSameType,
 ): string | undefined {
-  if (!arg?.templateArguments || !acceptsNestedPointer(param, arg)) return;
-  const pattern = templateParamIdentity(param, 0, 'none');
-  const actual = templateParamIdentity(arg, 0, 'none');
-  if (!pattern || !actual || Math.max(pattern.length, actual.length) > MAX_CPP_TEMPLATE_ARG_LENGTH)
+  const arg = site.argumentTypeClasses?.[index];
+  if (!arg?.templateArguments || !param.templateArguments || !acceptsNestedPointer(param, arg))
     return;
+  if (param.templateArguments.length !== arg.templateArguments.length) return;
   // Include variables from the enclosing class and the member template.
   const payload = def.templateConstraints as CppConstraintPayload | undefined;
   const names = new Set(def.typeParameters?.map((p) => p.name) ?? payload?.templateParams);
+  // Fixed slots can use aliases from two different scopes. Once equal,
+  // use the argument's spelling on both sides of structural deduction.
+  let patternShape = param;
+  if (sameType && param.templateArguments.length > 1) {
+    const variables = [...names];
+    const args = [...param.templateArguments];
+    for (const [i, type] of args.entries()) {
+      if (variables.some((variable) => mentionsBaseParameter(type, variable))) continue;
+      const given = arg.templateArguments[i];
+      if (!sameType({ type, index, declaredBy: def }, { type: given, index })) return;
+      args[i] = given;
+    }
+    patternShape = { ...param, templateArguments: args };
+  }
+  const pattern = templateParamIdentity(patternShape, 0, 'none');
+  const actual = templateParamIdentity(arg, 0, 'none');
+  if (!pattern || !actual || Math.max(pattern.length, actual.length) > MAX_CPP_TEMPLATE_ARG_LENGTH)
+    return;
   const bindings = new Map<string, CppTypeTerm>();
   if (!unifyCppTypePattern(pattern, actual, names, bindings)) return;
   const bound = bindings.get(name);
@@ -668,7 +735,10 @@ function unwrapContainerArgument(
   if (argShape.base.replaceAll(/\s+/g, '') !== unwrap.containerBase) {
     return { typeClass: 'unknown' };
   }
-  const rawElem = argShape.templateArguments?.[unwrap.argIndex];
+  return classifyTemplateArgument(argShape.templateArguments?.[unwrap.argIndex]);
+}
+
+function classifyTemplateArgument(rawElem: string | undefined): ConstraintArgClass {
   if (rawElem === undefined || rawElem === '' || rawElem === 'unknown') {
     return { typeClass: 'unknown' };
   }

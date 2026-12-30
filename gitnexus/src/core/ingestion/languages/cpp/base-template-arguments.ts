@@ -358,16 +358,19 @@ export function sameTemplateArguments(wanted: ArgumentList, actual?: ArgumentLis
   );
 }
 
+export type CppArgumentSite = Pick<ReferenceSite, 'inScope' | 'atRange' | 'argumentDetails'>;
+
 // Each spelling must resolve to one type in the same interning table.
 // In particular, two failed lookups cannot establish equality.
 export function sameDeducedType(
   argumentsOf: BoundTemplate['argumentsOf'],
-  site: ReferenceSite,
+  site: CppArgumentSite,
   scopes: ScopeResolutionIndexes,
   left: CppDeduction,
   right: CppDeduction,
 ) {
-  function bind({ type, index }: CppDeduction) {
+  function bind({ type, index, declaredBy }: CppDeduction) {
+    if (declaredBy) return argumentsOf(undefined, '<' + type + '>', declaredBy);
     const source = site.argumentDetails?.[index]?.lookup;
     const origin =
       source &&
@@ -375,9 +378,14 @@ export function sameDeducedType(
     if (source && !origin) return;
     return argumentsOf(undefined, '<' + type + '>', origin);
   }
-  if (left.type === right.type && !site.argumentDetails) return left;
+  if (!left.declaredBy && left.type === right.type && !site.argumentDetails) return left;
   const wanted = bind(left);
-  if (wanted?.length !== 1 || !sameTemplateArguments(wanted, bind(right))) return;
+  if (wanted?.length !== 1 || !wanted[0]) return;
+  const actual = bind(right);
+  if (actual?.length !== 1 || !actual[0]) return;
+  if (!sameTemplateArguments(wanted, actual)) return null;
+  // A fixed slot only checks equality. It produces no new spelling to resolve at the call.
+  if (left.declaredBy) return right;
   // A local alias may have hidden either spelling since the declaration.
   for (const candidate of [left, right]) {
     if (sameTemplateArguments(wanted, argumentsOf(undefined, '<' + candidate.type + '>')))

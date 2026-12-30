@@ -782,7 +782,7 @@ export function templateArgumentsFor(
   // participate in deduction, so Wrap<T> can still match Wrap<Cat>.
   return start === rawType.indexOf('<')
     ? { templateArguments }
-    : { base: rawType.slice(0, start).trim(), templateArguments };
+    : { base: normalizeCppTemplateArgType(rawType.slice(0, start)), templateArguments };
 }
 
 function parseTopLevelTemplateArguments(rawType: string, start: number) {

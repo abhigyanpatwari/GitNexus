@@ -63,6 +63,7 @@ import {
 import { extractCppVisibility } from './member-visibility.js';
 import { cppUnresolvedQualifiedBase } from './two-phase-lookup.js';
 import {
+  conflictingTemplateArguments,
   cppDeducedTemplateArgument,
   cppTemplateArgumentUses,
   type CppSameType,
@@ -798,23 +799,26 @@ function matchesBaseArguments(
       ...(method.typeParameters ?? []),
     ],
   };
-  let checked = false;
+  const sameType: CppSameType = (a, b) => sameDeducedType(argumentsOf, site, scopes, a, b);
+  // Only supplied arguments constrain a fixed class parameter. If every
+  // occurrence is defaulted, overload resolution already checked the arity.
   for (const [i, { name }] of parameters.entries()) {
     if (!name) continue;
-    for (const { index, param, type } of cppTemplateArgumentUses(name, signature, site, arity)) {
-      checked = true;
+    for (const { index, param, type } of cppTemplateArgumentUses(
+      name,
+      signature,
+      site,
+      arity,
+      sameType,
+    )) {
       if (type && sameTemplateArguments([bindings[i]], argumentsOf(undefined, '<' + type + '>')))
         continue;
       if (param.base !== name || !acceptsFixedParameter(param, bindings[i], site, index, context))
         return false;
     }
   }
-  const sameType: CppSameType = (a, b) => sameDeducedType(argumentsOf, site, scopes, a, b);
-  return (
-    checked &&
-    !method.typeParameters?.some(
-      ({ name }) => cppDeducedTemplateArgument(name, signature, site, sameType) === null,
-    )
+  return !method.typeParameters?.some(
+    ({ name }) => cppDeducedTemplateArgument(name, signature, site, sameType) === null,
   );
 }
 
@@ -2218,9 +2222,12 @@ function chooseOverload(
   narrowing: typeof CPP_NARROWING_HOOKS,
 ): ReceiverMemberResolution | undefined {
   if (candidates.length === 0) return undefined;
-  const eligible = receiver
-    ? candidates.filter((candidate) => cppObjectCanBind(cppMethodObject(candidate), receiver))
-    : candidates;
+  const eligible = candidates.filter(
+    (candidate) =>
+      (!receiver || cppObjectCanBind(cppMethodObject(candidate), receiver)) &&
+      (callsite.rawQualifiedName?.includes('<') ||
+        !conflictingTemplateArguments(candidate, callsite)),
+  );
   if (eligible.length === 0)
     return { kind: 'inapplicable', candidateIds: candidates.map((candidate) => candidate.nodeId) };
   const receiverFiltered = eligible.length !== candidates.length;

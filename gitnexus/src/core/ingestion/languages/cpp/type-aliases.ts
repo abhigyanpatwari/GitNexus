@@ -63,6 +63,7 @@ import {
   templateArgumentKeys,
   type ArgumentShapes,
   type BoundTemplate,
+  type CppArgumentSite,
 } from './base-template-arguments.js';
 import {
   canonicalCppTypeTerm,
@@ -316,6 +317,11 @@ function indexFileAliases(file: ParsedFile, index: AliasIndex): void {
   for (const scope of file.scopes) {
     indexNamespaceQualifiers(scope, index);
     for (const def of scope.ownedDefs) {
+      // Resolve the fixed slots in a parameter such as Pair<T, Tag>
+      // using aliases visible at the declaration of this function.
+      if (def.parameterTypeClasses?.some((param) => (param.templateArguments?.length ?? 0) > 1)) {
+        index.declaredIn.set(def.nodeId, scope.id);
+      }
       if (!isAlias(def) || !def.qualifiedName) continue;
       const name = def.qualifiedName.slice(def.qualifiedName.lastIndexOf('.') + 1);
       const owner = aliasScope(scope, name, def, index.scopes, index.corrected);
@@ -587,7 +593,9 @@ export function populateCppTypeAliasScopes(
   const index = createAliasIndex(scopes);
   for (const file of parsedFiles) indexFileAliases(file, index);
   if (
-    !index.names.size &&
+    // A fixed template argument can require declaration lookup even
+    // when the translation unit contains no aliases.
+    !index.declaredIn.size &&
     !index.namespaceAliasNames.size &&
     !cppHasQualifiedFriends() &&
     !cppNeedsTemplateLookup() &&
@@ -1648,7 +1656,7 @@ function templateBindings(
 export function cppSameFactoryArgument(
   left: CppDeduction,
   right: CppDeduction,
-  site: ReferenceSite,
+  site: CppArgumentSite,
   scopes: ScopeResolutionIndexes,
 ) {
   const index = byPass.get(scopes);

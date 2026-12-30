@@ -1891,14 +1891,14 @@ function inferCppCallArgTypes(node: SyntaxNode): string[] | undefined {
   return types.length > 0 ? types : undefined;
 }
 
-// A block-local alias can hide the type of an earlier parameter. Keep
-// names for the calls where two arguments may deduce the same parameter.
+// A block-local alias can hide a type used at a variable declaration.
+// Even one argument can contain a fixed template slot such as Pair<T, I>.
 function captureArgumentLookups(
   args: SyntaxNode,
   callee: SyntaxNode | null,
   match: Record<string, Capture>,
 ) {
-  if (args.namedChildCount < 2) return;
+  if (args.namedChildCount === 0) return;
   if (callee?.type !== 'qualified_identifier' && callee?.type !== 'field_expression') return;
   const values = args.namedChildren;
   if (!values.some((value) => value.type === 'identifier')) return;

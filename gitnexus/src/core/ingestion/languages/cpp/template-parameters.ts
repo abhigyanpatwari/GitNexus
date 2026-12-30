@@ -34,13 +34,23 @@ function lambdaReturnArrow(text: string, code: ReadonlySet<number>, arrow: numbe
     else if (ch === '(' || ch === '[') {
       if (!depth) return false;
       depth--;
-      if (!depth && ch === '[') {
-        const before = text.slice(0, i).trimEnd();
-        return !before || /[(<{=,:?;]$|\breturn$/.test(before);
-      }
+      if (!depth && ch === '[') return lambdaCanStart(text.slice(0, i).trimEnd());
     } else if (!depth && '{};.'.includes(ch)) return false;
   }
   return false;
+}
+
+function lambdaCanStart(prefix: string) {
+  // ++[]() -> T& starts with a prefix operator. In p++[0]->T the same
+  // token follows an expression and the brackets are a subscript.
+  const before = /(?:\+\+|--)$/.test(prefix) ? prefix.slice(0, -2).trimEnd() : prefix;
+  return (
+    !before ||
+    /[(<{=,:?;!~+*/%&|^-]$/.test(before) ||
+    /(?:^|[^\p{XID_Continue}])(?:return|co_return|co_yield|throw|co_await|sizeof|not|compl|bitand|and|or|xor)$/u.test(
+      before,
+    )
+  );
 }
 
 function literalAffix(text: string, index: number, token: string) {

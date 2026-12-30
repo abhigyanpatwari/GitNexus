@@ -21,6 +21,7 @@ import {
   type QualifiedNsMemberIndex,
 } from './inline-namespaces.js';
 import { CPP_NARROWING_HOOKS } from './overload-hooks.js';
+import { conflictingTemplateArguments, type CppSameType } from './constraint-filter.js';
 import { preferCppConstraint } from './constraint-order.js';
 import { callableRedeclarationSignature, collapseCppRedeclarations } from './callable-bindings.js';
 import { cppArityCompatibility } from './arity.js';
@@ -70,7 +71,9 @@ function visibleReturnDeclaration(
 
 type QualifiedCallsite = Callsite &
   Pick<OverloadNarrowingHookCtx, 'argumentTypeClasses'> &
-  Partial<Pick<ReferenceSite, 'rawQualifiedName' | 'atRange' | 'callForm'>>;
+  Partial<
+    Pick<ReferenceSite, 'rawQualifiedName' | 'atRange' | 'callForm' | 'inScope' | 'argumentDetails'>
+  >;
 
 // These lookups depend on inline namespaces. The provider supplies
 // the functions to keep the imports here type-only.
@@ -298,11 +301,29 @@ export function resolveCppQualifiedNamespaceMember(
     caller && alias ? { filePath: caller.filePath, position: callsite?.atRange } : caller,
     alias?.visible,
   );
-  if (!allHits.length) return 'ambiguous';
-  const selected = narrowQualifiedCall(allHits, callsite, alias !== undefined);
+  const viable = deductionCandidates(allHits, callsite, explicit, lookup, scopes);
+  if (!viable.length) return 'ambiguous';
+  const selected = narrowQualifiedCall(viable, callsite, alias !== undefined);
   if (callsite && !producer) return selected;
   if (!selected || selected === 'ambiguous') return 'ambiguous';
   return visibleReturnDeclaration(declarations, selected, callerScope, scopes);
+}
+
+function deductionCandidates(
+  candidates: SymbolDefinition[],
+  site: QualifiedCallsite | undefined,
+  explicit: readonly string[] | undefined,
+  lookup: QualifiedLookup | undefined,
+  scopes: ScopeResolutionIndexes,
+) {
+  // Supplying U explicitly allows a conversion where deducing it would fail.
+  if (explicit?.length || !site?.argumentTypeClasses) return candidates;
+  const { inScope, atRange, argumentDetails } = site;
+  const sameType: CppSameType | undefined =
+    lookup && inScope && atRange
+      ? (a, b) => lookup.sameFactoryArgument(a, b, { inScope, atRange, argumentDetails }, scopes)
+      : undefined;
+  return candidates.filter((def) => !conflictingTemplateArguments(def, site, sameType));
 }
 
 function narrowQualifiedCall(
