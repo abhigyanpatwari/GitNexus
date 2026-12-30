@@ -132,9 +132,10 @@ class GitNexusAgent(DefaultAgent):
 
     @staticmethod
     def _extract_search_pattern(command: str) -> str | None:
-        """Extract the search pattern from a grep, rg, or ag command."""
+        """Extract the search pattern from a grep-family, rg, or ag command."""
         # Match a tool name, not the end of another word such as "tag" or "--arg".
-        search = r"(?<![\w.-])(?:grep|rg|ag)\s+(?:-[a-zA-Z]*\s+)*"
+        grep = r"(?:bz|xz|z)?[ef]?grep"
+        search = rf"(?<![\w.-])(?:{grep}|rg|ag)\s+(?:-[a-zA-Z]*\s+)*"
         patterns = [
             search + r'["\']([^"\']+)["\']',
             search + r"(\S+)",

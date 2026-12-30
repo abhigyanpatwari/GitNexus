@@ -57,3 +57,19 @@ def test_quoted_and_escaped_searches_still_augment(command):
 )
 def test_search_tool_boundaries_in_shell_commands(command, expected):
     assert GitNexusAgent._extract_search_pattern(command) == expected
+
+
+@pytest.mark.parametrize(
+    ("tool", "expected"),
+    [
+        ("egrep", "needle"),
+        ("fgrep", "needle"),
+        ("zgrep", "needle"),
+        ("bzgrep", "needle"),
+        ("xzgrep", "needle"),
+        ("pgrep", None),
+        ("notgrep", None),
+    ],
+)
+def test_grep_variants_match_only_file_search_tools(tool, expected):
+    assert GitNexusAgent._extract_search_pattern(f"/usr/bin/{tool} -n needle file") == expected
