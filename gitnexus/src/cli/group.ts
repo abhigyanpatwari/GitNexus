@@ -103,6 +103,12 @@ export function registerGroupCommands(program: Command): void {
         return;
       }
       delete config.repos[repoPath];
+      if (config.consul_services) {
+        for (const [service, owner] of Object.entries(config.consul_services)) {
+          if (owner === repoPath) delete config.consul_services[service];
+        }
+        if (Object.keys(config.consul_services).length === 0) delete config.consul_services;
+      }
       await writeGroupConfig(groupDir, config);
       console.log(`Removed "${repoPath}" from group "${groupName}"`);
     });

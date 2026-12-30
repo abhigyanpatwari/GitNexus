@@ -16,76 +16,123 @@ function clientKind(node: Node): ClientKind | undefined {
   if (type === 'IConsulClient' || type === 'ConsulClient') return 'consul';
 }
 
-function clientFields(body: Node): Map<string, ClientKind> {
-  const fields = new Map<string, ClientKind>();
-  for (const field of body.namedChildren) {
-    if (field.type !== 'field_declaration') continue;
-    const declaration = field.namedChildren.find((child) => child.type === 'variable_declaration');
+type Binding = { client?: ClientKind; constant?: string };
+
+function scopeBindings(scope: Node): Map<string, Binding> {
+  const bindings = new Map<string, Binding>();
+  const parameters = scope.childForFieldName('parameters');
+  if (parameters?.type === 'implicit_parameter') bindings.set(parameters.text, {});
+  for (const parameter of parameters?.namedChildren ?? []) {
+    const name = parameter.childForFieldName('name');
+    if (name) bindings.set(name.text, { client: clientKind(parameter) });
+  }
+
+  if (scope.type === 'foreach_statement') {
+    const left = scope.childForFieldName('left');
+    if (left) bindings.set(left.text, {});
+  }
+  if (scope.type === 'catch_clause') {
+    const name = scope.namedChildren
+      .find((c) => c.type === 'catch_declaration')
+      ?.childForFieldName('name');
+    if (name) bindings.set(name.text, {});
+  }
+
+  if (!['block', 'declaration_list', 'for_statement', 'using_statement'].includes(scope.type))
+    return bindings;
+  for (const statement of scope.namedChildren) {
+    let declaration: Node | undefined;
+    if (
+      statement.type === 'field_declaration' ||
+      statement.type === 'local_declaration_statement'
+    ) {
+      declaration = statement.namedChildren.find((child) => child.type === 'variable_declaration');
+    } else if (statement.type === 'variable_declaration') {
+      declaration = statement;
+    }
     if (!declaration) continue;
-    const kind = clientKind(declaration);
-    if (!kind) continue;
+    const constant =
+      declaration.childForFieldName('type')?.text === 'string' &&
+      statement.namedChildren.some((child) => child.type === 'modifier' && child.text === 'const');
     for (const variable of declaration.namedChildren) {
       if (variable.type !== 'variable_declarator') continue;
       const name = variable.childForFieldName('name');
-      if (name) fields.set(name.text, kind);
+      if (!name) continue;
+      bindings.set(name.text, {
+        client: clientKind(declaration),
+        constant: constant ? literalName(variable.lastNamedChild) : undefined,
+      });
     }
   }
-  return fields;
+  return bindings;
 }
 
-function clientResolver() {
-  const fieldsByBody = new Map<number, Map<string, ClientKind>>();
-  const localsByMethod = new Map<number, Set<string>>();
-
-  return (receiver: Node): ClientKind | undefined => {
+// Resolve both clients and constants at the use site. An unknown inner binding
+// still hides the outer one, while callbacks can capture unshadowed names.
+function bindingResolver() {
+  const scopes = new Map<number, Map<string, Binding>>();
+  return (reference: Node): Binding | undefined => {
     const explicit =
-      receiver.type === 'member_access_expression' &&
-      receiver.childForFieldName('expression')?.type === 'this';
-    const name = explicit ? receiver.childForFieldName('name')?.text : receiver.text;
-    if (!name || (!explicit && receiver.type !== 'identifier')) return undefined;
+      reference.type === 'member_access_expression' &&
+      reference.childForFieldName('expression')?.type === 'this';
+    const name = explicit ? reference.childForFieldName('name')?.text : reference.text;
+    if (!name || (!explicit && reference.type !== 'identifier')) return;
 
-    for (let scope = receiver.parent; scope; scope = scope.parent) {
-      if (scope.type === 'declaration_list') {
-        let fields = fieldsByBody.get(scope.id);
-        if (!fields) {
-          fields = clientFields(scope);
-          fieldsByBody.set(scope.id, fields);
-        }
-        return fields.get(name);
-      }
-      if (explicit) continue;
-      if (scope.type === 'lambda_expression' || scope.type === 'anonymous_method_expression')
-        return undefined;
-      const parameters = scope.childForFieldName('parameters');
-      if (!parameters) continue;
-      const parameter = parameters.namedChildren.find(
-        (p) => p.childForFieldName('name')?.text === name,
-      );
-      if (parameter) return clientKind(parameter);
-
-      // Conservatively skip ambiguous bare references, including nested locals.
-      let locals = localsByMethod.get(scope.id);
-      if (!locals) {
-        locals = new Set<string>();
-        for (const variable of scope.descendantsOfType([
-          'variable_declarator',
-          'declaration_pattern',
-          'catch_declaration',
+    for (let scope = reference.parent; scope; scope = scope.parent) {
+      if (explicit && scope.type !== 'declaration_list') continue;
+      if (
+        scope.type === 'foreach_statement' &&
+        (scope.childForFieldName('right')?.endIndex ?? 0) >= reference.endIndex
+      )
+        continue;
+      if (
+        scope.type === 'if_statement' &&
+        scope
+          .childForFieldName('condition')
+          ?.descendantsOfType('declaration_pattern')
+          .some((p) => p.childForFieldName('name')?.text === name)
+      )
+        return;
+      if (
+        ![
+          'declaration_list',
+          'block',
+          'for_statement',
           'foreach_statement',
-        ])) {
-          const local = variable.childForFieldName('name') ?? variable.childForFieldName('left');
-          if (local) locals.add(local.text);
-        }
-        localsByMethod.set(scope.id, locals);
+          'catch_clause',
+          'using_statement',
+        ].includes(scope.type) &&
+        !scope.childForFieldName('parameters')
+      )
+        continue;
+      let bindings = scopes.get(scope.id);
+      if (!bindings) {
+        bindings = scopeBindings(scope);
+        scopes.set(scope.id, bindings);
       }
-      if (locals.has(name)) return undefined;
+      if (bindings.has(name) || scope.type === 'declaration_list') return bindings.get(name);
     }
-    return undefined;
   };
 }
 
 function literalName(value: Node | null): string | undefined {
-  if (value?.type !== 'string_literal' || value.namedChildCount !== 1) return;
+  if (!value || value.hasError) return;
+  if (value.type === 'verbatim_string_literal') {
+    const text = value.text.slice(2, -1).replaceAll('""', '"');
+    return text.trim() ? text : undefined;
+  }
+  if (value.type === 'raw_string_literal') {
+    const text = value.namedChildren.find((child) => child.type === 'raw_string_content')?.text;
+    if (!text?.trim()) return;
+    // A multiline raw literal can spell one service name on its own indented line.
+    if (/[\r\n]/.test(text)) {
+      const match = /^[ \t]*\r?\n([^\r\n]+)\r?\n([ \t]*)$/.exec(text);
+      if (!match || !match[1].startsWith(match[2])) return;
+      return match[1].slice(match[2].length);
+    }
+    return text;
+  }
+  if (value.type !== 'string_literal' || value.namedChildCount !== 1) return;
   const part = value.firstNamedChild;
   if (part?.type === 'string_literal_content' && part.text.trim()) return part.text;
 }
@@ -119,35 +166,10 @@ export const csharpConsulConfig = {
   },
 };
 
-function stringBindings(scope: Node) {
-  const bindings = new Map<string, string | undefined>();
-  for (const statement of scope.namedChildren) {
-    if (statement.type !== 'field_declaration' && statement.type !== 'local_declaration_statement')
-      continue;
-    const declaration = statement.namedChildren.find(
-      (child) => child.type === 'variable_declaration',
-    );
-    if (!declaration) continue;
-    const constant =
-      statement.namedChildren.some(
-        (child) => child.type === 'modifier' && child.text === 'const',
-      ) && declaration.childForFieldName('type')?.text === 'string';
-    for (const variable of declaration.namedChildren) {
-      if (variable.type !== 'variable_declarator') continue;
-      const name = variable.childForFieldName('name')?.text;
-      if (!name) continue;
-      // A non-constant binding hides an outer constant of the same name.
-      bindings.set(name, constant ? literalName(variable.lastNamedChild) : undefined);
-    }
-  }
-  return bindings;
-}
-
 function valueResolver(
-  resolveClient: ReturnType<typeof clientResolver>,
+  binding: ReturnType<typeof bindingResolver>,
   settings?: ReadonlyMap<string, string>,
 ) {
-  const scopes = new Map<number, ReturnType<typeof stringBindings>>();
   return (value: Node | null): string | undefined => {
     if (!value) return;
     if (value.type === 'element_access_expression') {
@@ -156,32 +178,14 @@ function valueResolver(
       if (
         !receiver ||
         subscript?.namedChildCount !== 1 ||
-        resolveClient(receiver) !== 'configuration'
+        binding(receiver)?.client !== 'configuration'
       )
         return;
       const key = literalName(subscript.firstNamedChild?.firstNamedChild ?? null);
       return key ? settings?.get(key.toLowerCase()) : undefined;
     }
     if (value.type !== 'identifier') return literalName(value);
-    const name = value.text;
-    for (let scope = value.parent; scope; scope = scope.parent) {
-      if (scope.type === 'block' || scope.type === 'declaration_list') {
-        let bindings = scopes.get(scope.id);
-        if (!bindings) {
-          bindings = stringBindings(scope);
-          scopes.set(scope.id, bindings);
-        }
-        if (bindings.has(name) || scope.type === 'declaration_list') return bindings.get(name);
-      }
-      if (scope.type === 'lambda_expression' || scope.type === 'anonymous_method_expression')
-        return;
-      if (
-        scope
-          .childForFieldName('parameters')
-          ?.namedChildren.some((p) => p.childForFieldName('name')?.text === name)
-      )
-        return;
-    }
+    return binding(value)?.constant;
   };
 }
 
@@ -196,16 +200,25 @@ function registrationName(
   return resolve(name?.childForFieldName('right') ?? null);
 }
 
-function firstArgument(call: Node): Node | null {
-  const argument = call
+function serviceArgument(call: Node, ...names: string[]): Node | null {
+  const args = call
     .childForFieldName('arguments')
-    ?.namedChildren.find((child) => child.type === 'argument');
-  return argument?.namedChildCount === 1 ? argument.firstNamedChild : null;
+    ?.namedChildren.filter((c) => c.type === 'argument');
+  if (!args?.length) return null;
+  const argument = args[0].childForFieldName('name')
+    ? args.find((arg) => names.includes(arg.childForFieldName('name')?.text ?? ''))
+    : args[0];
+  if (!argument) return null;
+  const name = argument.childForFieldName('name');
+  return (
+    argument.namedChildren.find((child) => child.id !== name?.id && child.type !== 'comment') ??
+    null
+  );
 }
 
 function discoveryRegistration(
   target: Node,
-  resolveClient: ReturnType<typeof clientResolver>,
+  resolveClient: (node: Node) => ClientKind | undefined,
   resolve: ReturnType<typeof valueResolver>,
 ): string | undefined {
   if (target.type !== 'invocation_expression') return;
@@ -213,7 +226,7 @@ function discoveryRegistration(
   if (registration?.childForFieldName('name')?.text !== 'AddHttpClient') return;
   const services = registration.childForFieldName('expression');
   if (!services || resolveClient(services) !== 'services') return;
-  return resolve(firstArgument(target));
+  return resolve(serviceArgument(target, 'name'));
 }
 
 export function csharpConsulEndpoints(tree: Parser.Tree, clients?: DiscoveryClients): Endpoint[] {
@@ -225,8 +238,9 @@ export function csharpConsulEndpoints(tree: Parser.Tree, clients?: DiscoveryClie
         directive.namedChildCount === 1 && directive.firstNamedChild?.text === 'Consul',
     );
 
-  const resolveClient = clientResolver();
-  const resolve = valueResolver(resolveClient, clients?.settings);
+  const binding = bindingResolver();
+  const resolveClient = (node: Node) => binding(node)?.client;
+  const resolve = valueResolver(binding, clients?.settings);
   const endpoints: Endpoint[] = [];
   for (const call of root.descendantsOfType('invocation_expression')) {
     if (call.hasError) continue;
@@ -242,7 +256,7 @@ export function csharpConsulEndpoints(tree: Parser.Tree, clients?: DiscoveryClie
       continue;
     }
     if (clients && operation === 'CreateClient' && resolveClient(target) === 'factory') {
-      const name = resolve(firstArgument(call));
+      const name = resolve(serviceArgument(call, 'name'));
       if (name) clients.lookups.add(name);
       continue;
     }
@@ -263,7 +277,11 @@ export function csharpConsulEndpoints(tree: Parser.Tree, clients?: DiscoveryClie
       if (!receiver || resolveClient(receiver) !== 'consul') continue;
     }
 
-    const value = firstArgument(call);
+    const value = kv
+      ? serviceArgument(call, 'key')
+      : register
+        ? serviceArgument(call, 'service', 'registration')
+        : serviceArgument(call, 'service', 'serviceName', 'name');
     if (!value) continue;
     let serviceName = register ? registrationName(value, resolve) : resolve(value);
     if (kv) {

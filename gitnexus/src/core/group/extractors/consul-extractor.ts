@@ -5,13 +5,14 @@ import { createIgnoreFilter } from '../../../config/ignore-service.js';
 import { generateId } from '../../../lib/utils.js';
 import { getTreeSitterBufferSize } from '../../ingestion/constants.js';
 import { getProviderForFile, providers } from '../../ingestion/languages/index.js';
+import { getMaxFileSizeBytes } from '../../ingestion/utils/max-file-size.js';
 import { createTreeReleaser } from '../../tree-sitter/native-tree-release.js';
 import { getLanguageGrammar } from '../../tree-sitter/parser-loader.js';
 import { ParseTimeoutError, parseSourceSafe } from '../../tree-sitter/safe-parse.js';
 import type { CypherExecutor } from '../contract-extractor.js';
 import { manifestSymbolUid } from './manifest-extractor.js';
 import type { ExtractedContract, RepoHandle } from '../types.js';
-import { readSafe, readSafeBounded } from './fs-utils.js';
+import { readSafeBounded } from './fs-utils.js';
 
 function fileContract(
   filePath: string,
@@ -65,6 +66,7 @@ export class ConsulExtractor {
         );
       }
     }
+    const maxFileSizeBytes = getMaxFileSizeBytes();
     const files = globIterate(patterns, options);
     const parser = new Parser();
     const releaseTrees = createTreeReleaser();
@@ -73,7 +75,7 @@ export class ConsulExtractor {
       const filePath = file.replaceAll('\\', '/');
       const provider = getProviderForFile(filePath);
       if (!provider?.consulEndpoints) continue;
-      const content = readSafe(repoPath, filePath);
+      const content = await readSafeBounded(repoPath, filePath, maxFileSizeBytes);
       if (!content) continue;
       await releaseTrees();
       parser.setLanguage(getLanguageGrammar(provider.id, filePath));

@@ -7,6 +7,7 @@ import {
   openBridgeDbReadOnly,
   queryBridge,
 } from '../../../src/core/group/bridge-db.js';
+import { ConsulExtractor } from '../../../src/core/group/extractors/consul-extractor.js';
 import { parseGroupConfig } from '../../../src/core/group/config-parser.js';
 import { GroupService } from '../../../src/core/group/service.js';
 import { syncGroup } from '../../../src/core/group/sync.js';
@@ -431,6 +432,27 @@ class Client {
       result.contracts.filter((c) => c.type === 'consul' && c.role === 'consumer'),
     ).toHaveLength(3);
   } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+it('skips oversized Consul sources and still extracts smaller files', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'group-consul-size-'));
+  vi.stubEnv('GITNEXUS_MAX_FILE_SIZE', '1');
+  try {
+    const source =
+      'using Consul; class A { void Run(IConsulClient client) { client.Health.Service("orders"); } }';
+    fs.writeFileSync(path.join(home, 'Small.cs'), source);
+    fs.writeFileSync(path.join(home, 'Large.cs'), source.padEnd(1025));
+    const contracts = await new ConsulExtractor().extract(null, home, {
+      id: 'orders',
+      path: 'orders',
+      repoPath: home,
+      storagePath: path.join(home, '.gitnexus'),
+    });
+    expect(contracts.map((c) => c.symbolRef.filePath)).toEqual(['Small.cs']);
+  } finally {
+    vi.unstubAllEnvs();
     fs.rmSync(home, { recursive: true, force: true });
   }
 });

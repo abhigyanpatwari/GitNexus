@@ -172,3 +172,73 @@ it('reads only service identifiers under ServiceUrls and skips malformed setting
   expect([...settings]).toEqual([['serviceurls:billing', 'payments']]);
   expect(csharpConsulConfig.readSettings('{"ServiceUrls":{"Billing":"payments"}').size).toBe(0);
 });
+
+it('reads verbatim and raw C# literals without accepting interpolation', () => {
+  expect(
+    endpoints(`
+    const string ServiceName = """payments""";
+    client.Health.Service(@"orders");
+    client.Catalog.Service(ServiceName);
+    client.Health.Service($@"{name}");
+    client.KV.Get("""services/users""");
+  `).map((e) => e.serviceName),
+  ).toEqual(['orders', 'payments', 'users']);
+});
+
+it('resolves captured clients and constants while respecting callback bindings', () => {
+  const tree = parser.parse(`
+    using Consul;
+    class Orders {
+      IConsulClient field;
+      const string ServiceName = "payments";
+      void Run(IConsulClient client) {
+        Task.Run(() => client.Health.Service(ServiceName));
+        Task.Run(delegate { field.Health.Service("captured"); });
+        Run(field => field.Health.Service("wrong"));
+        Run((OtherClient field) => field.Health.Service("wrong"));
+        Run(ServiceName => field.Health.Service(ServiceName));
+        Task.Run(() => { var field = new OtherClient(); field.Health.Service("wrong"); });
+      }
+    }
+  `);
+  expect(tree.rootNode.hasError).toBe(false);
+  expect(csharpConsulEndpoints(tree).map((e) => e.serviceName)).toEqual(['payments', 'captured']);
+});
+
+it('reads named service arguments without mistaking a tag for the service', () => {
+  const tree = parser.parse(`
+    using Consul;
+    class Startup {
+      void Setup(IServiceCollection services, IHttpClientFactory factory, IConsulClient client) {
+        services.AddHttpClient(name: "payments").AddServiceDiscovery();
+        factory.CreateClient(name: "payments");
+        client.Health.Service(tag: "wrong", service: "orders");
+        client.Health.Service(tag: "wrong");
+      }
+    }
+  `);
+  expect(tree.rootNode.hasError).toBe(false);
+  const clients = { registrations: new Set<string>(), lookups: new Set<string>() };
+  expect(csharpConsulEndpoints(tree, clients)).toEqual([
+    { serviceName: 'orders', role: 'consumer' },
+  ]);
+  expect([...clients.registrations]).toEqual(['payments']);
+  expect([...clients.lookups]).toEqual(['payments']);
+});
+
+it('respects loop variables that shadow constant fields only inside the loop', () => {
+  const tree = parser.parse(`
+    using Consul;
+    class Orders {
+      const string ServiceName = "payments";
+      void Run(IConsulClient client, string[] names) {
+        foreach (var ServiceName in names) client.Health.Service(ServiceName);
+        for (string ServiceName = Next(); ServiceName != null; ServiceName = Next())
+          client.Health.Service(ServiceName);
+        client.Health.Service(ServiceName);
+      }
+    }
+  `);
+  expect(tree.rootNode.hasError).toBe(false);
+  expect(csharpConsulEndpoints(tree)).toEqual([{ serviceName: 'payments', role: 'consumer' }]);
+});
