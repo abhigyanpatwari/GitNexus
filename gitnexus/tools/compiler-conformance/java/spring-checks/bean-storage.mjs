@@ -34,7 +34,7 @@ export async function verifyBeanMetadataRoundtrip() {
       const classCsv = await fsPromises.readFile(classCsvPath, 'utf8');
       assert.equal(
         classCsv.split('\n')[0],
-        'id,name,filePath,startLine,endLine,isExported,content,description,frameworkAnnotations',
+        'id,name,filePath,startLine,endLine,isExported,content,description,nameTerms,frameworkAnnotations',
       );
       assert.ok(classCsv.includes('org.springframework.stereotype.Service'));
       assert.ok(classCsv.includes(FRAMEWORK_MARKER));

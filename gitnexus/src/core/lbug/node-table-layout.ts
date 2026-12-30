@@ -11,7 +11,8 @@ export type CsvColumnEncoding =
   | 'number'
   | 'boolean'
   | 'content'
-  | 'description';
+  | 'description'
+  | 'name-terms';
 
 export interface NodeTableColumnSpec {
   name: string;
@@ -40,6 +41,8 @@ const CODE_ELEMENT_BASE = [
   column('isExported', 'BOOLEAN', 'boolean'),
   column('content', 'STRING', 'content'),
   column('description', 'STRING', 'description'),
+  // FTS-only: camelCase words of `name`, derived at CSV emission (#549).
+  column('nameTerms', 'STRING', 'name-terms'),
 ] as const;
 
 // Same base as code elements minus isExported (multi-language tables have none).

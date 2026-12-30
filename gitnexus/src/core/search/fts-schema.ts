@@ -22,8 +22,11 @@ export interface FTSIndexDefinition {
 // both keyword- and semantically-searchable. Route is the exception: it is
 // keyword-only (`NAME_ONLY_PROPERTIES`) and is not in EMBEDDABLE_LABELS, so
 // it is not semantically searchable.
-const FTS_PROPERTIES = ['name', 'content', 'description'] as const;
+// `nameTerms` holds the camelCase words of `name` (#549); empty for names with
+// no case boundary, so it adds no weight to a name the tokenizer already splits.
+const FTS_PROPERTIES = ['name', 'nameTerms', 'content', 'description'] as const;
 const NAME_ONLY_PROPERTIES = ['name'] as const;
+const NAME_PROPERTIES = ['name', 'nameTerms'] as const;
 
 export const FTS_INDEXES: readonly FTSIndexDefinition[] = [
   // File has no `description` column — keep it name+content only.
@@ -67,5 +70,8 @@ export const getFtsIndexes = (profile: FtsProfile = 'full'): readonly FTSIndexDe
       index.table === 'File' ? { ...index, properties: NAME_ONLY_PROPERTIES } : index,
     );
   }
-  return FTS_INDEXES.map((index) => ({ ...index, properties: NAME_ONLY_PROPERTIES }));
+  return FTS_INDEXES.map((index) => ({
+    ...index,
+    properties: index.properties.includes('nameTerms') ? NAME_PROPERTIES : NAME_ONLY_PROPERTIES,
+  }));
 };

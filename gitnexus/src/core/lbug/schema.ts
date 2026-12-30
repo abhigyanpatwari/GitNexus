@@ -54,6 +54,7 @@ CREATE NODE TABLE Class (
   isExported BOOLEAN,
   content STRING,
   description STRING,
+  nameTerms STRING,
   frameworkAnnotations STRING[],
   PRIMARY KEY (id)
 )`;
@@ -67,6 +68,7 @@ CREATE NODE TABLE Protocol (
   endLine INT64,
   content STRING,
   description STRING,
+  nameTerms STRING,
   PRIMARY KEY (id)
 )`;
 
@@ -79,6 +81,7 @@ CREATE NODE TABLE Category (
   endLine INT64,
   content STRING,
   description STRING,
+  nameTerms STRING,
   PRIMARY KEY (id)
 )`;
 
@@ -92,6 +95,7 @@ CREATE NODE TABLE Interface (
   isExported BOOLEAN,
   content STRING,
   description STRING,
+  nameTerms STRING,
   PRIMARY KEY (id)
 )`;
 
@@ -105,6 +109,7 @@ CREATE NODE TABLE Method (
   isExported BOOLEAN,
   content STRING,
   description STRING,
+  nameTerms STRING,
   parameterCount INT32,
   returnType STRING,
   PRIMARY KEY (id)
@@ -120,6 +125,7 @@ CREATE NODE TABLE CodeElement (
   isExported BOOLEAN,
   content STRING,
   description STRING,
+  nameTerms STRING,
   PRIMARY KEY (id)
 )`;
 
@@ -172,6 +178,7 @@ CREATE NODE TABLE \`${name}\` (
   endLine INT64,
   content STRING,
   description STRING,
+  nameTerms STRING,
   PRIMARY KEY (id)
 )`;
 
@@ -196,6 +203,7 @@ CREATE NODE TABLE \`Property\` (
   endLine INT64,
   content STRING,
   description STRING,
+  nameTerms STRING,
   declaredType STRING,
   /*
    * DETAIL SYMBOL — true when this property is a member of a shape that has no
