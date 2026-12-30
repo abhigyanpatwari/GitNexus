@@ -276,12 +276,13 @@ export async function contextCommand(
     content?: boolean;
   },
 ): Promise<void> {
+  const uid = options?.uid?.trim() || undefined;
   // Reject a `--`-prefixed uid swallowed from a following flag (see impactCommand).
-  if (options?.uid?.startsWith('--')) {
+  if (uid?.startsWith('--')) {
     cliErrorKey('tool.usage.context');
     process.exit(1);
   }
-  if (!name?.trim() && !options?.uid) {
+  if (!name?.trim() && !uid) {
     cliErrorKey('tool.usage.context');
     process.exit(1);
   }
@@ -291,8 +292,8 @@ export async function contextCommand(
   const singleRepo = !options?.repo?.startsWith('@');
   const result = await callToolOrError(backend, 'context', {
     name: name || undefined,
-    ...(singleRepo && !options?.uid && name?.includes('.') ? { allow_qualified_method: true } : {}),
-    uid: options?.uid,
+    ...(singleRepo && !uid && name?.includes('.') ? { allow_qualified_method: true } : {}),
+    uid,
     file_path: options?.file,
     include_content: options?.content ?? false,
     repo: options?.repo,

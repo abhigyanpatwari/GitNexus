@@ -24,7 +24,8 @@ import { t } from './i18n/index.js';
 
 /** Metadata only. Do not claim that a matching HEAD proves working-tree freshness. */
 async function compactStatus(repo?: string) {
-  const entry = repo ? resolveRegistryEntry(await readRegistryStrict(), repo) : undefined;
+  const entry =
+    repo !== undefined ? resolveRegistryEntry(await readRegistryStrict(), repo) : undefined;
   const root = entry?.path ?? getGitRoot(process.cwd());
   if (!root) return { error: 'not-git-repository', hint: t('status.compact.select') };
   let directory = entry

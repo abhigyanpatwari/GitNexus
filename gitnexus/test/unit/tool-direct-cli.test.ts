@@ -439,7 +439,11 @@ describe('direct CLI tool commands', () => {
     expect(JSON.parse(writeSyncMock.mock.calls[1][1]).hint).toContain('--compact and --limit');
     expect(callToolMock.mock.calls[1][1]).not.toHaveProperty('allow_qualified_method');
     expect(JSON.parse(writeSyncMock.mock.calls[1][1]).processes.omitted).toBe(3);
-    await contextCommand('Frame.flush', { file: 'frame.ts' });
+    await contextCommand('Frame.flush', { file: 'frame.ts', uid: '  ' });
+    expect(callToolMock.mock.calls[2][1]).toMatchObject({
+      allow_qualified_method: true,
+      uid: undefined,
+    });
     expect(JSON.parse(writeSyncMock.mock.calls[2][1])).toEqual(payload);
   });
 
