@@ -209,7 +209,7 @@ export default [
 
   // Check the whole graph for static cycles and paths from core into cli, mcp or server.
   // eslint-plugin-boundaries misses paths through an intermediate directory.
-  // Unresolved loads fail both the editor check and the full source scan.
+  // The editor and full source scan both reject unresolved relative or computed loads.
   {
     files: ['gitnexus/src/**/*.{ts,tsx,mts,cts}'],
     // The base TypeScript block only covers .ts/.tsx; src's .mts/.cts need the parser too.
