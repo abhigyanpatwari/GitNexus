@@ -43,7 +43,8 @@ import {
   type JSONPath,
 } from 'jsonc-parser';
 import { composeWin32Command } from '../core/embeddings/runtime-install.js';
-import { getEditorTargets, detectIndentation, isEnoent } from './editor-targets.js';
+import { getEditorTargets, detectIndentation } from './editor-targets.js';
+import { isEnoent } from '../lib/utils.js';
 import { LEGACY_SKILL_DIR_NAMES } from './setup.js';
 
 const __filename = fileURLToPath(import.meta.url);

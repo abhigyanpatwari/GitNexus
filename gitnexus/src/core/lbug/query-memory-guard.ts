@@ -17,7 +17,7 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
-import { realStderrWrite } from '../../mcp/stdio-capture.js';
+import { realStderrWrite } from '../../lib/stdio-capture.js';
 
 export const QUERY_MAX_RSS_ENV = 'GITNEXUS_QUERY_MAX_RSS_MB';
 export const QUERY_TRACE_ENV = 'GITNEXUS_QUERY_TRACE';

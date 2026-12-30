@@ -52,7 +52,8 @@ import {
   validateBranchName,
   GitNexusRcError,
 } from './analyze-config.js';
-import { selectedInstructionFiles, type AnalyzeOptions } from './analyze-options.js';
+import type { AnalyzeOptions } from './analyze-options.js';
+import { selectedInstructionFiles } from '../instructions/instruction-files.js';
 import {
   parseCliPreparedAnalysis,
   receiveCliAnalysisContinuation,
@@ -73,6 +74,7 @@ import {
 import { hostGlibcVersion } from '../core/lbug/native-check.js';
 import { getRuntimeFingerprint } from '../core/platform/capabilities.js';
 import { getMaxFileSizeBannerMessage } from '../core/ingestion/utils/max-file-size.js';
+import { resolveGlobRoot } from '../core/ingestion/utils/glob-root.js';
 import {
   formatInvalidProcessDetectionOverride,
   formatProcessDetectionBudgetBanner,
@@ -1054,15 +1056,6 @@ const restoreAnalyzeEnv = (snap: AnalyzeEnvSnapshot): void => {
 };
 
 /**
- * CLI `analyze` flag shape. Defined in `./analyze-options.js` so
- * `analyze-config.ts` can reference it without importing this module back —
- * that type import closed a cycle over `analyze` → `analyze-config` and
- * `analyze` → `run-analyze` → `analyze-config`. Re-exported here because this
- * is where callers have always imported it from.
- */
-export type { AnalyzeOptions };
-
-/**
  * Whether the post-index skill step should run.
  *
  * The gated block does two things in sequence: (1) generates the community
@@ -1755,7 +1748,7 @@ const analyzeCommandImpl = async (
   try {
     const optionalGlobs = getOptionalGrammarExtensions().map((e) => `**/*${e}`);
     const matches = await glob(optionalGlobs, {
-      cwd: repoPath,
+      cwd: await resolveGlobRoot(repoPath),
       ignore: ['**/node_modules/**', '**/.git/**', '**/dist/**', '**/build/**'],
       dot: false,
       nodir: true,
@@ -2074,7 +2067,8 @@ const analyzeCommandImpl = async (
       let statsRefreshed: string[] = [];
       if (!skipAgentsMd && result.isPrimaryBranch !== false) {
         try {
-          const { refreshBaseRefLine, refreshStatsLine } = await import('./ai-context.js');
+          const { refreshBaseRefLine, refreshStatsLine } =
+            await import('../instructions/ai-context.js');
           baseRefRefreshed = (
             await refreshBaseRefLine(repoPath, resolvedDefaultBranch, {
               skipAgentsMd,
@@ -2157,7 +2151,7 @@ const analyzeCommandImpl = async (
       updateBar(99, 'Generating skill files...');
       try {
         const { generateSkillFiles } = await import('./skill-gen.js');
-        const { generateAIContextFiles } = await import('./ai-context.js');
+        const { generateAIContextFiles } = await import('../instructions/ai-context.js');
         const skillResult = await generateSkillFiles(
           repoPath,
           result.repoName,

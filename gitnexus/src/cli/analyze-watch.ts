@@ -15,7 +15,7 @@ import { isIndexLockGuardTimeout } from '../storage/index-lock.js';
 import { getGitRoot, hasGitDir } from '../storage/git.js';
 import type { AnalyzerRunnerIdentity } from '../storage/repo-manager.js';
 import { ANALYZE_STORAGE_REQUIREMENTS, requireStoragePath } from '../storage/storage-resolver.js';
-import { GITNEXUS_DIR } from '../storage/repo-meta.js';
+import { GITNEXUS_DIR } from '../storage/storage-constants.js';
 import {
   GITNEXUS_RC_ENV,
   loadAnalyzeConfigStrict,

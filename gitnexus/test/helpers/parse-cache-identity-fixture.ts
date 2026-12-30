@@ -33,7 +33,13 @@ export function createParseIdentityFixture(kind: 'source' | 'distribution' = 'so
     write(`${name}/core/ingestion/languages/cobol/flow-source${ext}`);
     if (name === 'dist') write(`${name}/_shared/index.js`);
   };
-  write('package.json', '{"name":"gitnexus-fixture","version":"1.0.0","type":"module"}');
+  const manifest = {
+    name: 'gitnexus-fixture',
+    version: '1.0.0',
+    type: 'module',
+    imports: { '#vendor/tree-sitter-*': './vendor/tree-sitter-*/bindings/node/index.js' },
+  };
+  write('package.json', JSON.stringify(manifest));
   build(kind === 'source' ? 'src' : 'dist');
   write(
     'node_modules/gitnexus-shared/package.json',
@@ -49,6 +55,8 @@ export function createParseIdentityFixture(kind: 'source' | 'distribution' = 'so
     const location = `${VENDORED_GRAMMAR_PACKAGES.has(name) ? 'vendor' : 'node_modules'}/${name}`;
     write(`${location}/package.json`, JSON.stringify({ name, version: '1.0.0', dependencies }));
     write(`${location}/index.js`, 'throw new Error("identity evaluated a native loader");\n');
+    if (VENDORED_GRAMMAR_PACKAGES.has(name))
+      write(`${location}/bindings/node/index.js`, "module.exports = require('../../index.js');\n");
     write(`${location}/prebuilds/test/binding.node`, 'native fixture bytes');
     return location;
   };
@@ -76,6 +84,7 @@ export function createParseIdentityFixture(kind: 'source' | 'distribution' = 'so
   };
   return {
     root,
+    manifest,
     write,
     build,
     addPackage,

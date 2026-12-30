@@ -186,7 +186,7 @@ export function previewExtraction(
   const cycles = new Set([...before.cycles.keys()].map((cycle) => describeCycle(cycle)));
   const violations = new Set(before.violations.map((edge) => describeEdge(edge)));
   for (const cut of before.extractionCandidates()) {
-    if (cut.protected || cut.cycles.every((cycle) => before.cycles.get(cycle)?.edits)) continue;
+    if (cut.cycles.every((cycle) => before.cycles.get(cycle)?.edits)) continue;
     const changes = propose(root, graph, cut.source, cut.target);
     if (!changes) continue;
     const { analysis, live } = overlay(root, graph, changes);

@@ -689,7 +689,7 @@ function manifestLabel(manifest: PackageManifest): string {
  * `'D:\\other'`. That string does not start with `..`, so the `..` checks alone
  * would report an unrelated drive as *inside* the parent. This mirrors the
  * containment guards elsewhere in the repo (`server/api.ts`,
- * `server/git-clone.ts`, `group/extractors/fs-utils.ts`), which all pair the
+ * `core/git-clone.ts`, `group/extractors/fs-utils.ts`), which all pair the
  * `..` check with `path.isAbsolute`.
  *
  * `pathApi` is injectable so the win32 semantics are unit-testable from a POSIX
