@@ -1278,6 +1278,40 @@ jobs:
           GITNEXUS_REQUIRE_ZIG: '1'
         working-directory: gitnexus
 
+  # Verify both native outputs before packing the proposed runtime (#4165).
+  runtime-prebuilds:
+    if: fromJSON(inputs.plan).runtimePrebuilds
+    name: runtime prebuilds (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Reproduce the native runtime and verify its provenance
+        run: bash .github/scripts/runtime-prebuild.sh "$RUNNER_TEMP/runtime"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tree-sitter-runtime-${{ matrix.os }}
+          path: ${{ runner.temp }}/runtime/
+          if-no-files-found: error
+          retention-days: 14
+      - uses: ./.github/actions/setup-gitnexus
+        with:
+          lifecycle-scripts: 'false'
+      - name: Install web dependencies for prepack
+        run: npm ci
+        working-directory: gitnexus-web
+      - name: Pack gitnexus tarball
+        run: npm pack
+        working-directory: gitnexus
+      - name: Install tarball on Ubuntu 22.04 and Debian 12 without a toolchain
+        run: bash .github/scripts/runtime-install-smoke.sh
+
   # End-to-end smoke test for the #1728 packaging fix: pack the published
   # tarball, install it globally into a temp prefix, and assert no junction
   # creation (the EPERM root cause) plus working CLI plus vendor cleanliness
@@ -1338,38 +1372,9 @@ jobs:
         run: npm pack
         working-directory: gitnexus
 
-      # The runners' libstdc++ is newer than Ubuntu 22.04 and Debian 12
-      # (GLIBCXX_3.4.30), and they ship a compiler, so a native prebuild that
-      # needs a newer libstdc++ silently compiles here instead of failing (#4165).
-      # The base image has no compiler, make or Python, so a fallback fails.
-      - name: Install tarball on Ubuntu 22.04 without a toolchain
+      - name: Install tarball on Ubuntu 22.04 and Debian 12 without a toolchain
         if: runner.os == 'Linux'
-        shell: bash
-        env:
-          IMAGE: ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb
-        run: |
-          set -euo pipefail
-          TARBALL=$(find "$PWD" -maxdepth 1 -name 'gitnexus-*.tgz' -print -quit)
-          test -n "$TARBALL"
-          NODE_DIR=$(dirname "$(dirname "$(command -v node)")")
-          docker run --rm -e SCARF_ANALYTICS=false \
-            -v "$TARBALL:/gitnexus.tgz:ro" -v "$NODE_DIR:/opt/node:ro" "$IMAGE" bash -c '
-              set -euo pipefail
-              export PATH=/opt/node/bin:$PATH
-              for tool in cc gcc g++ make python3; do
-                if command -v "$tool"; then echo "Unexpected toolchain: $tool" >&2; exit 1; fi
-              done
-              LIBSTDCXX=$(find /usr/lib -name "libstdc++.so.6" -print -quit)
-              grep -q GLIBCXX_3.4.30 "$LIBSTDCXX"
-              if grep -q GLIBCXX_3.4.31 "$LIBSTDCXX"; then echo "libstdc++ is too new" >&2; exit 1; fi
-              mkdir /consumer && cd /consumer
-              cp /gitnexus.tgz gitnexus.tgz
-              echo "{\"private\":true,\"dependencies\":{\"gitnexus\":\"file:./gitnexus.tgz\"}}" > package.json
-              npm install --no-audit --no-fund
-              node node_modules/gitnexus/dist/cli/index.js --version
-              node node_modules/gitnexus/scripts/assert-native-parsers.mjs node_modules/gitnexus
-            '
-        working-directory: gitnexus
+        run: bash .github/scripts/runtime-install-smoke.sh
 
       - name: Index the PR tarball with npm, pnpm, and Bun
         if: matrix.os != 'ubuntu-24.04-arm'

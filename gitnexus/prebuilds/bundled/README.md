@@ -57,41 +57,41 @@ a non-executable stack. Each was built and validated natively (x86-64 and
 AArch64): the script loads the new runtime and parses JavaScript with it. A
 packed tarball installed without a compiler on Ubuntu 22.04 and Debian 12, on
 both architectures, loaded and parsed all 21 grammars, and `gitnexus analyze`
-completed. CI repeats that install on Ubuntu 22.04 for both Linux runners.
+completed. Relevant pull requests run the install on Ubuntu 22.04 and Debian 12
+without a compiler on both Linux runners. Release builds run the same check.
 
-To regenerate one architecture, run on a native Linux host of that
-architecture with Docker, from the repository root:
+### Verify or regenerate a runtime
+
+Run the following command from the repository root on each native Linux
+architecture. It needs Docker, Node.js, jq and a new output directory.
 
 ```sh
-docker run --rm -v "$PWD/gitnexus:/src/gitnexus" \
-  "$(node -p "require('./gitnexus/prebuilds/bundled/runtime-manifest.json').build.image")" \
-  bash -euc '
-    apt-get update -qq
-    apt-get install -y -qq --no-install-recommends ca-certificates curl xz-utils python3 make g++ binutils
-    arch=$(uname -m | sed "s/aarch64/arm64/;s/x86_64/x64/")
-    manifest=/src/gitnexus/prebuilds/bundled/runtime-manifest.json
-    read -r v sum < <(python3 -c "import json;b=json.load(open(\"$manifest\"))[\"build\"][\"node\"];print(b[\"version\"],b[\"sha256\"][\"linux-$arch\"])")
-    curl -fsSLo /tmp/node.tar.xz "https://nodejs.org/dist/v$v/node-v$v-linux-$arch.tar.xz"
-    echo "$sum  /tmp/node.tar.xz" | sha256sum -c -
-    tar -xJf /tmp/node.tar.xz -C /opt
-    PATH="/opt/node-v$v-linux-$arch/bin:$PATH" node /src/gitnexus/scripts/rebuild-runtime-prebuild.cjs
-  '
+bash .github/scripts/runtime-prebuild.sh /tmp/runtime-output
 ```
 
-The script verifies the tarball, headers and build helper hashes, rejects a
-binary for the wrong architecture or above the libstdc++ ceiling, and only
-then replaces that architecture's binary and manifest entry. Update the audit
-hash in `test/unit/prebuild-coverage.test.ts` after reviewing the changes.
+The build uses the Ubuntu image and Node archive hashes in the manifest,
+the Jammy updates snapshot from 20 November 2026, and the npm dependency tree
+in `.github/scripts/runtime-build/package-lock.json`. The snapshot matters
+because even a GCC packaging revision can change the ELF build ID.
+
+The container starts without either committed binary. It verifies the source,
+headers and build helpers, checks the architecture and ABI ceilings, and parses
+JavaScript with the result. The wrapper compares the output bytes and parsed
+manifest with the originals. CI uploads the verified binary, manifest and
+`SHA256SUMS` for each runner as a `tree-sitter-runtime-*` artifact.
+
+For intentional updates, review any differences in the output directory. Update
+the affected binary and its manifest entry together, then update the audit hash
+in `test/unit/prebuild-coverage.test.ts`. Rerun verification on each architecture.
 
 ## Packaging behavior
 
 Bundle preparation validates every repair before writing peer manifests or
 binary files. `prepack` supplies `--for-publication` to remove local
 `build/Release/*.node` and `build/Debug/*.node` outputs from repaired packages
-and the runtime,
-which would otherwise shadow their platform prebuilds. Normal consumer
-postinstall keeps legitimate source-built fallbacks intact. Repair assets are
-included in the npm package so postinstall remains self-contained.
+and the runtime. These outputs would otherwise shadow their platform prebuilds.
+Normal consumer postinstall keeps legitimate source-built fallbacks intact.
+Repair assets are included in the npm package so postinstall remains self-contained.
 
 Corrected bytes must exist before consumer child install scripts run. The
 upstream TypeScript and nested JavaScript builds share node-addon-api Makefile

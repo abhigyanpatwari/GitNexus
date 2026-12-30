@@ -110,7 +110,11 @@ async function main() {
         ),
       }),
     );
-    run('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--legacy-peer-deps']);
+    fs.copyFileSync(
+      path.resolve(__dirname, '../../.github/scripts/runtime-build/package-lock.json'),
+      path.join(work, 'package-lock.json'),
+    );
+    run('npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund', '--legacy-peer-deps']);
     const lock = readJson(path.join(work, 'package-lock.json'));
     for (const [name, entry] of Object.entries(installs)) {
       const installed = lock.packages[`node_modules/${name}`];

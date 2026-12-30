@@ -19,6 +19,7 @@ type Lane =
 type Plan = {
   coverage: boolean;
   release: boolean;
+  runtimePrebuilds: boolean;
   source: string;
   reused: Lane[];
   packages: string[];
@@ -64,6 +65,7 @@ it('reserves the release matrix for Publish', () => {
     expect(jobs[name]?.if, name).toBe('fromJSON(inputs.plan).release');
   }
   expect(jobs['compiler-conformance'].if).toBe('fromJSON(inputs.plan).run.conformance');
+  expect(jobs['runtime-prebuilds'].if).toBe('fromJSON(inputs.plan).runtimePrebuilds');
   expect(jobs.tests.if).toBe('fromJSON(inputs.plan).run.cli');
   expect(jobs['eval-tests'].if).toBe('fromJSON(inputs.plan).run.eval');
 });
@@ -346,10 +348,42 @@ describe('release reuse', () => {
     vi.stubEnv('PATH', path.join(cwd, 'no-executables'));
     const result = await api.select('pull_request');
     expect(result.release).toBe(false);
+    expect(result.runtimePrebuilds).toBe(false);
     expect(result.coverage).toBe(true);
     expect(result.packages).toEqual(['web']);
     expect(result.run).toMatchObject({ cli: false, web: true, browser: true, eval: false });
     expect(api.rest.repos.listPullRequestsAssociatedWithCommit).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['gitnexus/prebuilds/bundled/tree-sitter@0.25.1/linux-arm64/tree-sitter.node', true],
+    ['gitnexus/prebuilds/bundled/runtime-manifest.json', true],
+    ['gitnexus/package.json', true],
+    ['gitnexus/package-lock.json', true],
+    ['gitnexus/scripts/arm64-prebuild.cjs', true],
+    ['gitnexus/scripts/assert-native-parsers.mjs', true],
+    ['gitnexus/scripts/build.js', true],
+    ['gitnexus/scripts/prepare-tree-sitter-bundle.cjs', true],
+    ['gitnexus/scripts/rebuild-runtime-prebuild.cjs', true],
+    ['gitnexus/scripts/rebuild-bundled-grammar-prebuilds.cjs', true],
+    ['.github/scripts/runtime-build/package-lock.json', true],
+    ['.github/scripts/runtime-install-smoke.sh', true],
+    ['gitnexus/prebuilds/bundled/README.md', false],
+    ['.github/scripts/runtime-prebuild.sh', true],
+    ['.github/scripts/ci-plan.cjs', true],
+    ['.github/workflows/ci.yml', true],
+    ['.github/workflows/ci-tests.yml', true],
+    ['.github/actions/setup-gitnexus/action.yml', true],
+    ['gitnexus/scripts/execution-reporter.ts', false],
+    ['.github/workflows/ci-report.yml', false],
+  ] as const)('selects the PR-only runtime prebuild check for %s: %s', async (file, expected) => {
+    const target = path.join(cwd, file);
+    mkdirSync(path.dirname(target), { recursive: true });
+    writeFileSync(target, '');
+    git('add', file);
+    git('commit', '-qm', 'change one input', '--no-gpg-sign');
+    expect((await fixture().select('pull_request')).runtimePrebuilds).toBe(expected);
+    expect((await fixture().select()).runtimePrebuilds).toBe(false);
   });
 
   it('detects every affected package when a changed file moves into docs', async () => {
@@ -369,6 +403,7 @@ describe('release reuse', () => {
     git('commit', '-qm', 'docs', '--no-gpg-sign');
     const result = await fixture().select('pull_request');
     expect(result.coverage).toBe(false);
+    expect(result.runtimePrebuilds).toBe(false);
     expect(result.packages).toEqual([]);
   });
 
@@ -519,6 +554,7 @@ describe('release reuse', () => {
       Object.assign(new Error('unavailable'), { status: 503 }),
     );
     const result = await api.select();
+    expect(result.runtimePrebuilds).toBe(false);
     expect(result.reused).toEqual([]);
     expect(Object.values(result.run).every(Boolean)).toBe(true);
     expect(api.core.summary.addRaw).toHaveBeenCalledWith(expect.stringContaining('HTTP 503'), true);
@@ -550,6 +586,7 @@ describe('release reuse', () => {
     const api = fixture();
     vi.stubEnv('GITHUB_WORKSPACE', path.join(cwd, 'absent'));
     const result = await api.select('pull_request');
+    expect(result.runtimePrebuilds).toBe(true);
     expect(Object.values(result.run).every(Boolean)).toBe(true);
     expect(api.core.summary.addRaw).toHaveBeenCalledWith(
       expect.stringContaining('Git could not read'),

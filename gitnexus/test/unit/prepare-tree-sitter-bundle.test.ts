@@ -444,7 +444,7 @@ describe('audited Linux tree-sitter runtime repairs', () => {
     );
   });
 
-  it.each(['missing', 'corrupt', 'architecture', 'tuple', 'version', 'layout'])(
+  it.each(['missing', 'corrupt', 'architecture', 'tuple', 'version', 'layout', 'directory'])(
     'rejects %s runtime repair input before any manifest or binary writes',
     (failure) => {
       const root = fixture();
@@ -462,6 +462,11 @@ describe('audited Linux tree-sitter runtime repairs', () => {
       }
       if (failure === 'tuple') x64.tuple = 'linux-x64-musl';
       if (failure === 'version') manifest.version = '0.26.0';
+      if (failure === 'directory') {
+        const slot = runtimePrebuild(root, 'linux-x64');
+        rmSync(slot);
+        mkdirSync(slot);
+      }
       if (failure === 'layout') {
         writeFileSync(
           path.join(path.dirname(runtimePrebuild(root, 'linux-x64')), 'tree-sitter.musl.node'),
@@ -474,6 +479,7 @@ describe('audited Linux tree-sitter runtime repairs', () => {
       expect(() => prepareTreeSitterBundle(root)).toThrow();
       expect(readFileSync(peer)).toEqual(before);
       for (const tuple of Object.keys(runtimeTuples)) {
+        if (failure === 'directory' && tuple === 'linux-x64') continue;
         expect(readFileSync(runtimePrebuild(root, tuple), 'utf8')).toBe(
           `original runtime ${tuple}`,
         );

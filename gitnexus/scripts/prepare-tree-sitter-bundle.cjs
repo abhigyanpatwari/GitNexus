@@ -128,7 +128,11 @@ function assertSinglePrebuild(target, identity) {
   const candidates = fs.existsSync(dir)
     ? fs.readdirSync(dir).filter((name) => name.endsWith('.node'))
     : [];
-  if (candidates.length !== 1 || candidates[0] !== path.basename(target)) {
+  if (
+    candidates.length !== 1 ||
+    candidates[0] !== path.basename(target) ||
+    !fs.lstatSync(target).isFile()
+  ) {
     throw new Error(`Unexpected ${path.basename(dir)} prebuild layout for ${identity}`);
   }
 }
@@ -236,12 +240,13 @@ function prepareTreeSitterBundle(
 
   // Validate the complete set before writing, so dependency drift cannot leave
   // a partially prepared bundle behind. Repeated pack operations are idempotent.
+  const replacements = binaries.filter(
+    ({ target, bytes }) => !fs.readFileSync(target).equals(bytes),
+  );
   for (const { file, pkg } of patches) {
     fs.writeFileSync(file, JSON.stringify(pkg, null, 2) + '\n');
   }
-  for (const { target, bytes } of binaries) {
-    if (!fs.readFileSync(target).equals(bytes)) fs.writeFileSync(target, bytes);
-  }
+  for (const { target, bytes } of replacements) fs.writeFileSync(target, bytes);
   for (const file of shadows) fs.unlinkSync(file);
   return patches.map(({ pkg }) => `${pkg.name}@${pkg.version}`);
 }

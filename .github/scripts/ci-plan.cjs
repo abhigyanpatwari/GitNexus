@@ -109,6 +109,22 @@ function affected(paths) {
   return selected;
 }
 
+// Release builds already run the full matrix. This extra PR check is never reused.
+function runtimePrebuildInput(path) {
+  if (path.endsWith('/README.md')) return false;
+  return (
+    path.startsWith('gitnexus/prebuilds/') ||
+    /^gitnexus\/package(?:-lock)?\.json$/.test(path) ||
+    /^gitnexus\/scripts\/.*(?:runtime|prebuild|tree-sitter|native-parsers)/.test(path) ||
+    path === 'gitnexus/scripts/build.js' ||
+    /^\.github\/scripts\/.*runtime/.test(path) ||
+    path === '.github/scripts/ci-plan.cjs' ||
+    path === '.github/workflows/ci.yml' ||
+    path === '.github/workflows/ci-tests.yml' ||
+    path === '.github/actions/setup-gitnexus/action.yml'
+  );
+}
+
 // GitHub records the revision of a local reusable workflow, including the
 // synthetic PR merge SHA. run.head_sha alone identifies only the PR branch.
 async function successfulPR({ github, context, revision, tree, parent }) {
@@ -221,6 +237,7 @@ async function plan({ github, context, core }) {
       timeout: 15_000,
     });
   const release = context.eventName !== 'pull_request';
+  let paths = [];
   let changed = new Set(lanes);
   let source = '';
   let fallback = '';
@@ -228,9 +245,10 @@ async function plan({ github, context, core }) {
   const deadline = AbortSignal.timeout(60_000);
   try {
     const parent = git('rev-parse', '--verify', 'HEAD^1').trim();
-    changed = affected(
-      git('diff', '--name-only', '--no-renames', '-z', parent, 'HEAD').split('\0').filter(Boolean),
-    );
+    paths = git('diff', '--name-only', '--no-renames', '-z', parent, 'HEAD')
+      .split('\0')
+      .filter(Boolean);
+    changed = affected(paths);
     if (release) {
       // The pagination plugin rebuilds each page request. Set the shared deadline
       // at the transport so later pages and retries get the same remaining budget.
@@ -267,11 +285,13 @@ async function plan({ github, context, core }) {
     source,
     packages,
     coverage: packages.length > 0,
+    runtimePrebuilds: !release && (Boolean(fallback) || paths.some(runtimePrebuildInput)),
     release,
   };
   core.info(JSON.stringify(result));
   core.setOutput('plan', JSON.stringify(result));
   const selected = lanes.filter((lane) => run[lane]);
+  if (result.runtimePrebuilds) selected.push('runtime-prebuilds');
   core.summary.addHeading(release ? 'Release checks' : 'PR checks', 2);
   if (fallback) core.summary.addRaw(fallback + ' Running all checks.', true);
   core.summary.addRaw('Selected suites: ' + (selected.join(', ') || 'none') + '.', true);
