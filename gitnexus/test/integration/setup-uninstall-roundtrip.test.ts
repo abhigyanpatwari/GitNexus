@@ -10,7 +10,9 @@ import { getEditorTargets } from '../../src/cli/editor-targets.js';
 // miss so getMcpEntry uses the npx form. Mirrors the unit-test mocks.
 const execFileMock = vi.fn((...args: any[]) => {
   const callback = args.at(-1);
-  if (typeof callback === 'function') callback(new Error('not available'), '', '');
+  if (typeof callback === 'function') {
+    callback(Object.assign(new Error('editor CLI not found'), { code: 'ENOENT' }), '', '');
+  }
 });
 const execFileSyncMock = vi.fn(() => {
   throw new Error('not found');
@@ -19,6 +21,7 @@ vi.mock('child_process', () => ({
   execFile: execFileMock,
   execFileSync: execFileSyncMock,
 }));
+vi.mock('node:child_process', () => ({ execFile: execFileMock }));
 
 /** Read a value at a JSON key path, or undefined if any segment is missing. */
 function valueAtPath(obj: any, keyPath: string[]): unknown {
@@ -75,11 +78,13 @@ describe('setup → uninstall round-trip', () => {
     saved.HOME = process.env.HOME;
     saved.USERPROFILE = process.env.USERPROFILE;
     saved.SKILLS = process.env.GITNEXUS_TEST_SKILLS_ROOT;
+    saved.CODEX_HOME = process.env.CODEX_HOME;
     savedExitCode = process.exitCode;
 
     tempHome = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-roundtrip-'));
     process.env.HOME = tempHome;
     process.env.USERPROFILE = tempHome;
+    process.env.CODEX_HOME = path.join(tempHome, '.codex');
 
     // Mark every editor as "installed" so setup configures all of them.
     for (const dir of ['.cursor', '.claude', '.codex', '.codebuddy', '.qoder', '.factory']) {
@@ -110,6 +115,8 @@ describe('setup → uninstall round-trip', () => {
     vi.restoreAllMocks();
     process.env.HOME = saved.HOME;
     process.env.USERPROFILE = saved.USERPROFILE;
+    if (saved.CODEX_HOME === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = saved.CODEX_HOME;
     if (saved.SKILLS === undefined) delete process.env.GITNEXUS_TEST_SKILLS_ROOT;
     else process.env.GITNEXUS_TEST_SKILLS_ROOT = saved.SKILLS;
     process.exitCode = savedExitCode;

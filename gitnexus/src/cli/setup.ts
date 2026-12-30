@@ -28,6 +28,7 @@ import { packageVersion } from '../core/package-version.js';
 import { composeWin32Command } from '../core/embeddings/runtime-install.js';
 import { getGlobalDir } from '../storage/repo-manager.js';
 import { writeFileAtomic } from '../storage/fs-atomic.js';
+import { buildReasonixLauncher, manageReasonixMcp } from './reasonix-mcp.js';
 import {
   claudeConfigPaths,
   getEditorTargets,
@@ -109,6 +110,8 @@ interface SetupResult {
   errors: string[];
 }
 
+type CodingAgentId = EditorId | 'reasonix';
+
 const CODING_AGENT_IDS = {
   cursor: 'cursor',
   claude: 'claude',
@@ -118,18 +121,20 @@ const CODING_AGENT_IDS = {
   qoder: 'qoder',
   codex: 'codex',
   droid: 'droid',
-} as const satisfies Record<EditorId, EditorId>;
+  reasonix: 'reasonix',
+} as const satisfies Record<CodingAgentId, CodingAgentId>;
 const SUPPORTED_CODING_AGENTS = Object.values(CODING_AGENT_IDS);
 
-function selectedCodingAgents(values: string[] | string | undefined): Set<EditorId> | null {
-  if (values == null) return new Set(SUPPORTED_CODING_AGENTS);
+function selectedCodingAgents(values: string[] | string | undefined): Set<CodingAgentId> | null {
+  // Reasonix probes the local MCP process during registration, so opt in explicitly.
+  if (values == null) return new Set(SUPPORTED_CODING_AGENTS.filter((id) => id !== 'reasonix'));
   const rawValues = Array.isArray(values) ? values : [values];
   const requested = rawValues
     .flatMap((value) => value.split(','))
     .map((value) => value.trim().toLowerCase())
     .filter(Boolean);
   const invalid = requested.filter(
-    (value): value is string => !SUPPORTED_CODING_AGENTS.includes(value as EditorId),
+    (value): value is string => !SUPPORTED_CODING_AGENTS.includes(value as CodingAgentId),
   );
   if (requested.length === 0 || invalid.length > 0) {
     const detail =
@@ -140,7 +145,7 @@ function selectedCodingAgents(values: string[] | string | undefined): Set<Editor
     process.exitCode = 1;
     return null;
   }
-  return new Set(requested as EditorId[]);
+  return new Set(requested as CodingAgentId[]);
 }
 
 /**
@@ -1703,6 +1708,28 @@ async function installCodexSkills(result: SetupResult): Promise<void> {
 
 // ─── Main command ──────────────────────────────────────────────────
 
+async function setupReasonix(result: SetupResult): Promise<void> {
+  try {
+    const status = await manageReasonixMcp({
+      install: () => {
+        // Reasonix probes the server before saving it. Run the current package
+        // directly so a cold npm cache cannot exhaust Reasonix's startup budget
+        // and Windows never has to launch an npm batch shim.
+        return buildReasonixLauncher(__dirname);
+      },
+    });
+    if (status === 'unavailable') {
+      result.skipped.push('Reasonix (Reasonix CLI not on PATH)');
+      return;
+    }
+    result.configured.push(
+      status === 'existing' ? 'Reasonix (existing MCP entry kept)' : 'Reasonix',
+    );
+  } catch (error) {
+    result.errors.push(`Reasonix: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
 export const setupCommand = async (options?: { codingAgent?: string[] | string }) => {
   const explicitSelection = options?.codingAgent != null;
   const selected = selectedCodingAgents(options?.codingAgent);
@@ -1732,6 +1759,7 @@ export const setupCommand = async (options?: { codingAgent?: string[] | string }
   if (selected.has('qoder')) await setupQoder(result);
   if (selected.has('codex')) await setupCodex(result);
   if (selected.has('droid')) await setupDroid(result);
+  if (selected.has('reasonix')) await setupReasonix(result);
 
   // Capture MCP configuration results before installing skills and hooks.
   const mcpConfigured = [...result.configured];
