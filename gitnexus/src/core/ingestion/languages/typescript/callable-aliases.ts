@@ -5626,8 +5626,7 @@ function captureNestedLiterals<Scope>(
     const fn = body?.parent;
     if (
       fn?.type !== 'function_declaration' ||
-      !body ||
-      body.namedChildCount !== 1 ||
+      body?.namedChildCount !== 1 ||
       !(statement?.type === 'return_statement' || statement?.type === 'expression_statement')
     )
       return;
@@ -5843,8 +5842,7 @@ function captureNestedLiterals<Scope>(
       return;
     const store = adjacentStore(body.firstNamedChild);
     if (
-      store &&
-      store.receiver === canonicalTypeScriptName(param.text) &&
+      store?.receiver === canonicalTypeScriptName(param.text) &&
       canonicalTypeScriptName(store.value.text) !== store.receiver
     )
       return store;
@@ -5978,7 +5976,7 @@ function captureNestedLiterals<Scope>(
     let result = directReturnValue(method);
     if (result?.type === 'ternary_expression') {
       const guard = stableParameterGuard?.(owner, result.childForFieldName('condition'));
-      if (!guard || guard.name !== test.name) return false;
+      if (guard?.name !== test.name) return false;
       result = propertyValueNode(
         result.childForFieldName(guard.negated === test.negated ? 'alternative' : 'consequence') ??
           undefined,
