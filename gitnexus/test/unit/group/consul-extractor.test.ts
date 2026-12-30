@@ -242,3 +242,64 @@ it('respects loop variables that shadow constant fields only inside the loop', (
   expect(tree.rootNode.hasError).toBe(false);
   expect(csharpConsulEndpoints(tree)).toEqual([{ serviceName: 'payments', role: 'consumer' }]);
 });
+
+it('recognizes primary constructor clients without treating them as fields', () => {
+  const tree = parser.parse(`
+    using Consul;
+    class Orders(IConsulClient client, IServiceDiscovery discovery) {
+      void Load() {
+        client.Health.Service("payments");
+        discovery.GetServiceUrlAsync("users");
+        this.client.Health.Service("wrong");
+      }
+    }
+  `);
+  expect(tree.rootNode.hasError).toBe(false);
+  expect(csharpConsulEndpoints(tree).map((e) => e.serviceName)).toEqual(['payments', 'users']);
+});
+
+it('resolves verbatim identifiers and respects equivalent shadowing names', () => {
+  const tree = parser.parse(`
+    using Consul;
+    class Orders {
+      IConsulClient client;
+      void Load(IConsulClient @source, OtherClient @client) {
+        const string @Name = "payments";
+        source.Health.Service(Name);
+        client.Health.Service("wrong");
+        this.@client.Health.Service("explicit");
+      }
+    }
+  `);
+  expect(tree.rootNode.hasError).toBe(false);
+  expect(csharpConsulEndpoints(tree).map((e) => e.serviceName)).toEqual(['payments', 'explicit']);
+});
+
+it.each([
+  'if (obj is OtherClient client) { } else return; client.Health.Service("wrong");',
+  'switch (obj) { case OtherClient client: client.Health.Service("wrong"); break; }',
+  'var result = obj switch { OtherClient client => client.Health.Service("wrong"), _ => null };',
+])('keeps a pattern binding inside its enclosing scope: %s', (body) => {
+  const tree = parser.parse(`
+    using Consul;
+    class Orders {
+      IConsulClient client;
+      void Load(object obj) {
+        { ${body} }
+        client.Health.Service("correct");
+      }
+    }
+  `);
+  expect(tree.rootNode.hasError).toBe(false);
+  expect(csharpConsulEndpoints(tree)).toEqual([{ serviceName: 'correct', role: 'consumer' }]);
+});
+
+it('allows comments in namespace imports and excludes static and alias imports', () => {
+  const source = 'class Orders { void Load(IConsulClient c) { c.Health.Service("orders"); } }';
+  expect(
+    csharpConsulEndpoints(parser.parse('using /* discovery */ Consul;' + source)),
+  ).toHaveLength(1);
+  for (const directive of ['using static Consul;', 'using Alias = Consul;']) {
+    expect(csharpConsulEndpoints(parser.parse(directive + source))).toEqual([]);
+  }
+});

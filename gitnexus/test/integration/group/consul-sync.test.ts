@@ -456,3 +456,35 @@ it('skips oversized Consul sources and still extracts smaller files', async () =
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+it.each([
+  ['Startup.CS', 'using Consul;'],
+  ['Startup.cs', ''],
+])(
+  'recognizes %s and confines global imports to their own project',
+  async (filename, localImport) => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'group-consul-import-'));
+    try {
+      const source =
+        'class Orders { void Load(IConsulClient c) { c.Health.Service("payments"); } }';
+      for (const dir of ['app', 'other']) {
+        fs.mkdirSync(path.join(home, dir, 'src'), { recursive: true });
+        fs.writeFileSync(path.join(home, dir, dir + '.csproj'), '<Project />');
+      }
+      fs.writeFileSync(path.join(home, 'app/src', filename), localImport + source);
+      fs.writeFileSync(path.join(home, 'other/src/Other.cs'), source);
+      fs.writeFileSync(path.join(home, 'other/Usings.cs'), 'using Consul;');
+      if (!localImport)
+        fs.writeFileSync(path.join(home, 'app/Shared.cs'), 'global using /* shared */ Consul;');
+      const contracts = await new ConsulExtractor().extract(null, home, {
+        id: 'orders',
+        path: 'orders',
+        repoPath: home,
+        storagePath: path.join(home, '.gitnexus'),
+      });
+      expect(contracts.map((c) => c.symbolRef.filePath)).toEqual(['app/src/' + filename]);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  },
+);

@@ -4,6 +4,7 @@ import Parser from 'tree-sitter';
 import { createIgnoreFilter } from '../../../config/ignore-service.js';
 import { generateId } from '../../../lib/utils.js';
 import { getTreeSitterBufferSize } from '../../ingestion/constants.js';
+import type { ConsulEndpoint } from '../../ingestion/language-provider.js';
 import { getProviderForFile, providers } from '../../ingestion/languages/index.js';
 import { getMaxFileSizeBytes } from '../../ingestion/utils/max-file-size.js';
 import { createTreeReleaser } from '../../tree-sitter/native-tree-release.js';
@@ -46,7 +47,6 @@ export class ConsulExtractor {
   ): Promise<ExtractedContract[]> {
     const registered = new Set<string>();
     const registrations = new Set<string>();
-    const pendingClients = new Map<string, Set<string>>();
     const patterns = Object.values(providers).flatMap((provider) =>
       provider.consulEndpoints ? provider.extensions.map((ext) => `**/*${ext}`) : [],
     );
@@ -55,9 +55,18 @@ export class ConsulExtractor {
       nodir: true as const,
       ignore: await createIgnoreFilter(repoPath),
     };
+    const projectDirs = new Set<string>();
     const settingsByPath = new Map<string, ReadonlyMap<string, string>>();
     for (const { consulConfig } of Object.values(providers)) {
       if (!consulConfig) continue;
+      if (consulConfig.projectGlob) {
+        for await (const file of globIterate(consulConfig.projectGlob, {
+          ...options,
+          nocase: true,
+        })) {
+          projectDirs.add(posix.dirname(file.replaceAll('\\', '/')));
+        }
+      }
       for await (const file of globIterate(`**/${consulConfig.filename}`, options)) {
         const content = await readSafeBounded(repoPath, file, 1024 * 1024);
         settingsByPath.set(
@@ -67,10 +76,18 @@ export class ConsulExtractor {
       }
     }
     const maxFileSizeBytes = getMaxFileSizeBytes();
-    const files = globIterate(patterns, options);
+    const files = globIterate(patterns, { ...options, nocase: true });
     const parser = new Parser();
     const releaseTrees = createTreeReleaser();
     const contracts: ExtractedContract[] = [];
+    const globalImports = new Set<string>();
+    const candidates: Array<{
+      filePath: string;
+      project: string;
+      endpoints: ConsulEndpoint[];
+      pending: ConsulEndpoint[];
+      lookups: Set<string>;
+    }> = [];
     for await (const file of files) {
       const filePath = file.replaceAll('\\', '/');
       const provider = getProviderForFile(filePath);
@@ -94,20 +111,37 @@ export class ConsulExtractor {
       }
 
       let settings: ReadonlyMap<string, string> | undefined;
-      if (provider.consulConfig && settingsByPath.size) {
-        for (let dir = posix.dirname(filePath); ; dir = posix.dirname(dir)) {
-          settings = settingsByPath.get(posix.join(dir, provider.consulConfig.filename));
-          if (settings || dir === '.') break;
+      let projectDir: string | undefined;
+      for (let dir = posix.dirname(filePath); ; dir = posix.dirname(dir)) {
+        if (projectDirs.has(dir)) projectDir ??= dir;
+        if (provider.consulConfig) {
+          settings ??= settingsByPath.get(posix.join(dir, provider.consulConfig.filename));
         }
+        if (dir === '.') break;
       }
-      const providersInFile = new Set<string>();
-      const consumersInFile = new Set<string>();
+      const project = provider.id + ':' + (projectDir ?? '.');
       const lookups = new Set<string>();
-      for (const { serviceName, role } of provider.consulEndpoints(tree, {
+      const imports = { global: false, pending: [] as ConsulEndpoint[] };
+      const endpoints = provider.consulEndpoints(tree, {
         registrations,
         lookups,
         settings,
-      })) {
+        imports,
+      });
+      if (imports.global) globalImports.add(project);
+      if (endpoints.length || imports.pending.length || lookups.size) {
+        candidates.push({ filePath, project, endpoints, pending: imports.pending, lookups });
+      }
+    }
+
+    // Resolve project imports after all files were visited, retaining no syntax trees.
+    for (const { filePath, project, endpoints, pending, lookups } of candidates) {
+      const providersInFile = new Set<string>();
+      const consumersInFile = new Set<string>();
+      if (globalImports.has(project)) {
+        for (const endpoint of pending) endpoints.push(endpoint);
+      }
+      for (const { serviceName, role } of endpoints) {
         if (role === 'provider') {
           const owner = this.owners.get(serviceName);
           if (owner !== undefined && owner !== repo.path) continue;
@@ -122,12 +156,6 @@ export class ConsulExtractor {
         contracts.push(fileContract(filePath, name, 'consumer'));
         lookups.delete(name);
       }
-      if (lookups.size) pendingClients.set(filePath, lookups);
-    }
-
-    // Startup and usage can be in different files. Resolve after the scan so
-    // glob order cannot change which client calls count as dependencies.
-    for (const [filePath, lookups] of pendingClients) {
       for (const name of lookups) {
         if (registrations.has(name)) contracts.push(fileContract(filePath, name, 'consumer'));
       }
