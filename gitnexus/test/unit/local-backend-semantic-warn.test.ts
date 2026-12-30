@@ -358,26 +358,33 @@ describe('LocalBackend.semanticSearch — missing-stack warning (#2372)', () => 
     },
   );
 
-  it('logs once when the embedding table is missing (#3372)', async () => {
-    executeQueryMock.mockRejectedValue(
-      new Error('Binder exception: Table CodeEmbedding does not exist.'),
-    );
-    const backend = new LocalBackend();
-    const cap = _captureLogger();
-    const degraded = { reason: undefined as string | undefined };
-    try {
-      expect(await callSemanticSearch(backend, degraded)).toEqual([]);
-      expect(await callSemanticSearch(backend, degraded)).toEqual([]);
-      expect(degraded.reason).toBeUndefined();
-      expect(embedQueryMock).not.toHaveBeenCalled();
-      expect(
-        cap
-          .records()
-          .filter((r) => typeof r.msg === 'string' && r.msg.includes('no embedding vectors'))
-          .length,
-      ).toBe(1);
-    } finally {
-      cap.restore();
-    }
-  });
+  it.each([
+    'Binder exception: Table CodeEmbedding does not exist.',
+    'No such rel STEP_IN_PROCESS',
+    'No such relation STEP_IN_PROCESS',
+    'Relation STEP_IN_PROCESS does not exist',
+    'Relationship MEMBER_OF not found',
+  ])(
+    'logs once for missing optional schema without reporting a failed search (#3372): %s',
+    async (message) => {
+      executeQueryMock.mockRejectedValue(new Error(message));
+      const backend = new LocalBackend();
+      const cap = _captureLogger();
+      const degraded = { reason: undefined as string | undefined };
+      try {
+        expect(await callSemanticSearch(backend, degraded)).toEqual([]);
+        expect(await callSemanticSearch(backend, degraded)).toEqual([]);
+        expect(degraded.reason).toBeUndefined();
+        expect(embedQueryMock).not.toHaveBeenCalled();
+        expect(
+          cap
+            .records()
+            .filter((r) => typeof r.msg === 'string' && r.msg.includes('no embedding vectors'))
+            .length,
+        ).toBe(1);
+      } finally {
+        cap.restore();
+      }
+    },
+  );
 });

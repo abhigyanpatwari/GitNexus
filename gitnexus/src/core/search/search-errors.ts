@@ -58,8 +58,9 @@ export function isBenignMissingTableError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : err;
   if (typeof msg !== 'string') return false;
   // A missing file, executable, or symbol is an operational failure (#2283).
-  if (/\b(no such (table|label|rel)|unknown (table|label))\b/i.test(msg)) return true;
-  return /\b(table|label|rel|column|property)\b[^\n]*\b(does not exist|not defined|not found)\b/i.test(
+  if (/\bunknown (table|label)\b/i.test(msg)) return true;
+  if (/\bno such (table|label|rel|relation|relationship)\b/i.test(msg)) return true;
+  return /\b(table|label|rel|relation|relationship|column|property)\b[^\n]*\b(does not exist|not defined|not found)\b/i.test(
     msg,
   );
 }
