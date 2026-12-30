@@ -7,6 +7,61 @@ import {
   syncDeferredVectors,
 } from '../../src/core/embeddings/deferred-vector-publication.js';
 import type { RepoMeta } from '../../src/storage/repo-meta.js';
+import { saveMeta } from '../../src/storage/repo-manager.js';
+import { activeDeferredReaders } from '../../src/storage/deferred-vector-readers.js';
+import { embeddingVectorIdentity } from '../../src/core/embeddings/embedding-job-identity.js';
+import { searchVectorGeneration } from '../../src/core/embeddings/vector-generation-search.js';
+import { classifySemanticSearchError } from '../../src/core/search/search-errors.js';
+
+it('reports a missing current vector file but stays quiet once the publication is retired', async () => {
+  const slot = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-missing-vectors-'));
+  try {
+    const model = { provider: 'http:test', model: 'test', dimensions: 2 };
+    const generation = 'a'.repeat(32);
+    const artifact = 'b'.repeat(64);
+    const metadata: RepoMeta = {
+      repoPath: slot,
+      indexedAt: 'now',
+      lastCommit: 'abc',
+      graphGeneration: { version: 1, id: generation, coveredContent: 'c'.repeat(64) },
+      vectorGeneration: {
+        version: 1,
+        identity: 'd'.repeat(64),
+        artifactIdentity: artifact,
+        graphGeneration: generation,
+        vectorIdentity: embeddingVectorIdentity(model),
+        inputIdentity: 'e'.repeat(64),
+        dimensions: model.dimensions,
+        nodes: 1,
+        chunks: 1,
+        indexKind: 'exact',
+      },
+    };
+    await fs.mkdir(path.join(slot, 'embeddings', artifact), { recursive: true });
+    await saveMeta(slot, metadata);
+    const embed = vi.fn();
+    const search = () =>
+      searchVectorGeneration(
+        { metadataDirectory: slot, metadata, graphPath: path.join(slot, 'lbug') },
+        embed,
+        5,
+        1,
+        async () => model,
+      );
+
+    const failure = await search().catch((error: unknown) => error);
+    expect(classifySemanticSearchError(failure)).toBe('publication-unverified');
+    expect(String(failure)).not.toContain(slot);
+    expect(await activeDeferredReaders(slot)).toEqual([]);
+
+    await saveMeta(slot, { ...metadata, vectorGeneration: undefined });
+    await expect(search()).resolves.toEqual([]);
+    expect(embed).not.toHaveBeenCalled();
+    expect(await activeDeferredReaders(slot)).toEqual([]);
+  } finally {
+    await fs.rm(slot, { recursive: true, force: true });
+  }
+});
 
 describe('requireGraphGeneration', () => {
   it('passes when generation matches', () => {
