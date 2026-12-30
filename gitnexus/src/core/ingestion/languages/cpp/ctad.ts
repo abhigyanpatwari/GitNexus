@@ -28,6 +28,7 @@ import { cppDeducedTemplateArgument, type CppSameType } from './constraint-filte
 import { normalizeCppTypeName } from './interpret.js';
 import { compareCppConversions, cppStandardConversionRank } from './standard-conversions.js';
 import { characterLiteralType, stringLiteralElementType } from './string-literal.js';
+import { mentionsBaseParameter } from './template-parameters.js';
 import {
   canonicalCppTypeTerm,
   isCppPatternMoreSpecialized,
@@ -1597,7 +1598,14 @@ export function cppFactoryTypeArgument(
   const parameters = producer.typeParameters;
   if (!parameters?.length) return declared;
   const names = new Set(parameters.map((p) => p.name));
-  if (!names.has(declared.rawName) && !declared.rawName.includes('<')) return declared;
+  // A concrete result such as Box<decltype(1)> needs no substitution and
+  // can be meaningful even when the term parser cannot represent it.
+  if (
+    !names.has(declared.rawName) &&
+    (!declared.rawName.includes('<') ||
+      !parameters.some(({ name }) => mentionsBaseParameter(declared.rawName, name)))
+  )
+    return declared;
   const bindings = new Map<string, CppTypeTerm>();
   const origins = new Map<string, TypeRef>();
   const caller = { ...declared, declaredAtScope: site.inScope, lookupPosition: site.atRange };

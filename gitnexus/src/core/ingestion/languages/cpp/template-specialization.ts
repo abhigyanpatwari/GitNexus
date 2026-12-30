@@ -83,7 +83,7 @@ const FUNDAMENTAL_ALIASES: Readonly<Record<string, string>> = {
   'unsigned long long int': 'unsigned long long',
 };
 
-const VALID_SIMPLE_NAME_RE = /^[A-Za-z_]\w*$/;
+const VALID_SIMPLE_NAME_RE = /^[_\p{XID_Start}]\p{XID_Continue}*$/u;
 
 const SQUEEZED_FUNDAMENTAL_NAMES: ReadonlySet<string> = new Set([
   'void',

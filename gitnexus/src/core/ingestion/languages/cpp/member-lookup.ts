@@ -42,6 +42,7 @@ import {
   type CppTemplateFacts,
 } from './template-parameters.js';
 import {
+  argumentTerms,
   baseParameterBindings,
   sameDeducedType,
   sameTemplateArguments,
@@ -52,6 +53,7 @@ import {
   type BoundTemplate,
   type ResolveArgument,
 } from './base-template-arguments.js';
+import { canonicalCppTypeTerm } from './template-specialization.js';
 import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
 import {
   isCppParameterKind,
@@ -635,8 +637,6 @@ function receiverTemplateArguments(
 
 export interface QualifiedBaseTemplate extends EnclosingTemplates {
   readonly target: SymbolDefinition;
-  /** Check an inherited method against the receiver's bound base arguments. */
-  readonly method?: SymbolDefinition;
   /** Absent for ordinary lookup through more than one base path. */
   readonly qualifier?: string;
   /** A using-declaration binds arguments in the introducing class. */
@@ -681,6 +681,20 @@ function conversionTypeName(id: string, scopes: ScopeResolutionIndexes) {
   return conversionClassIds.get(name) === id ? name : undefined;
 }
 
+// A compound ID belongs to one lookup path. Rank Box<Cat> by its complete
+// spelling and leave it unresolved if any component has an ambiguous name.
+function boundTypeName(id: string, scopes: ScopeResolutionIndexes, shapes: ArgumentShapes) {
+  if (!shapes.has(id)) return conversionTypeName(id, scopes);
+  let ambiguous = false;
+  const terms = argumentTerms([{ id, cv: 'none' }], shapes, (key) => {
+    const name = conversionTypeName(key, scopes);
+    if (!name) ambiguous = true;
+    return name ?? key;
+  });
+  const term = terms?.[0];
+  return !ambiguous && term?.kind === 'app' ? canonicalCppTypeTerm(term) : undefined;
+}
+
 // A fixed T can itself be a reference. Qualifying a reference has no
 // effect, and only two rvalue references collapse to an rvalue reference.
 function boundIndirection(param: ParameterTypeClass, ref: ParameterTypeClass['referenceKind']) {
@@ -693,20 +707,21 @@ function boundParameter(
   param: ParameterTypeClass,
   bound: NonNullable<ArgumentList[number]>,
   scopes: ScopeResolutionIndexes,
-  shapes?: ArgumentShapes,
+  shapes: ArgumentShapes,
 ): ParameterTypeClass | undefined {
   if (param.cv === 'unknown' || param.pointeeKind) return;
   const indirection = boundIndirection(param, bound.reference);
   if (!indirection || indirection === 'unknown') return;
   const cv = bound.reference ? bound.cv : combineCppCv(param.cv, bound.cv);
-  const shape = shapes?.get(bound.id);
-  if (shape?.name !== '*' || param.pointerDepth) {
-    const base = conversionTypeName(bound.id, scopes);
+  const shape = shapes.get(bound.id);
+  if (shape?.name !== '*') {
+    const base = boundTypeName(bound.id, scopes, shapes);
     return base ? { ...param, base, cv, indirection } : undefined;
   }
+  if (param.pointerDepth) return;
   // In f(const T&) with T = int*, const applies to the pointer.
   const pointee = shape.args[0];
-  const base = pointee && conversionTypeName(pointee.id, scopes);
+  const base = pointee && boundTypeName(pointee.id, scopes, shapes);
   if (!base) return;
   return {
     base,
@@ -726,6 +741,22 @@ interface BaseArgumentContext {
   readonly conversionRankFn: typeof CPP_NARROWING_HOOKS.conversionRankFn;
 }
 
+interface BaseMethodContext extends BaseArgumentContext {
+  readonly receiver: SymbolDefinition;
+  readonly target: SymbolDefinition;
+  readonly actual?: ArgumentList;
+}
+
+interface BoundMethods extends BaseMethodContext {
+  /** Slots of the selected declaration, e.g. U = int for Base<U*> on Base<int*>. */
+  readonly bindings: ArgumentList;
+}
+
+export interface CppBaseMatch extends BaseAccess {
+  readonly selected?: SymbolDefinition;
+  readonly methods?: BaseMethodContext;
+}
+
 // B<int>::f(T) can accept a double. That conversion says nothing about
 // f(Box<T>) called with Box<double>.
 function acceptsFixedParameter(
@@ -740,37 +771,41 @@ function acceptsFixedParameter(
   const fixed = boundParameter(param, bound, scopes, shapes);
   if (!fixed) return false;
   const rank = conversionRankFn(site.argumentTypes?.[index] ?? arg.base, fixed.base, arg, fixed);
-  // Ranks from 4 require a user-defined conversion or an ellipsis.
-  return rank < 4;
+  // A fixed parameter permits one implicit user-defined conversion (rank 4).
+  // An ellipsis, an unresolved conversion and a mismatch cannot bind it.
+  return rank < 5;
+}
+
+function classParameterSlots(target: SymbolDefinition) {
+  return cppTemplateFacts(target)?.parameterSlots ?? target.typeParameters ?? [];
 }
 
 // A method can use only part of the class's argument list. Compare each
 // deduction in the same lookup scope and interning table as the base path.
 function matchesBaseArguments(
-  target: SymbolDefinition,
   method: SymbolDefinition,
   site: ReferenceSite,
-  actual: ArgumentList | undefined,
-  context: BaseArgumentContext,
+  context: BoundMethods,
 ) {
-  const { argumentsOf, scopes, shapes } = context;
-  actual = baseParameterBindings(target, actual, argumentsOf, shapes, cppTemplateFacts);
-  if (!actual) return false;
-  const parameters = cppTemplateFacts(target)?.parameterSlots ?? target.typeParameters ?? [];
+  const { target, argumentsOf, scopes, bindings } = context;
+  const parameters = classParameterSlots(target);
   const arity = site.arity ?? site.argumentTypes?.length ?? 0;
   // In Base<T, V>::f(Pair<T, V>, U), the method lists only U.
   const signature = {
     ...method,
-    typeParameters: [...(target.typeParameters ?? []), ...(method.typeParameters ?? [])],
+    typeParameters: [
+      ...parameters.flatMap(({ name }) => (name ? [{ name }] : [])),
+      ...(method.typeParameters ?? []),
+    ],
   };
   let checked = false;
   for (const [i, { name }] of parameters.entries()) {
     if (!name) continue;
     for (const { index, param, type } of cppTemplateArgumentUses(name, signature, site, arity)) {
       checked = true;
-      if (type && sameTemplateArguments([actual[i]], argumentsOf(undefined, '<' + type + '>')))
+      if (type && sameTemplateArguments([bindings[i]], argumentsOf(undefined, '<' + type + '>')))
         continue;
-      if (param.base !== name || !acceptsFixedParameter(param, actual[i], site, index, context))
+      if (param.base !== name || !acceptsFixedParameter(param, bindings[i], site, index, context))
         return false;
     }
   }
@@ -789,7 +824,7 @@ function canMatchBaseTemplate(
 ) {
   if (qualifier === undefined) return true;
   if (!written && !applied && !declaring) return false;
-  return !!(target.typeParameters?.length || target.templateArguments);
+  return !!(classParameterSlots(target).length || target.templateArguments);
 }
 
 /** Keep the access result for the matched specialization. The primary
@@ -802,13 +837,8 @@ export function cppMatchesClassTemplate(
   resolve: ResolveArgument,
   access: CppAccessContext,
   conversionRankFn: typeof CPP_NARROWING_HOOKS.conversionRankFn,
-):
-  | (BaseAccess & {
-      readonly selected?: SymbolDefinition;
-      readonly acceptsMethod?: (method: SymbolDefinition) => boolean;
-    })
-  | undefined {
-  const { target, qualifier, declaring, candidates, applied, enclosingArguments, method } = base;
+): CppBaseMatch | undefined {
+  const { target, qualifier, declaring, candidates, applied, enclosingArguments } = base;
   const written = applied || !qualifier ? undefined : templateArgumentsOf(qualifier);
   if (!canMatchBaseTemplate(base, written)) return;
   // The ordinary access cache suffices for a single, fixed direct base.
@@ -832,8 +862,7 @@ export function cppMatchesClassTemplate(
   const context = { initial, scopes, argumentsOf, shapes, conversionRankFn };
   if (qualifier === undefined) {
     const path = inspectBasePaths(receiver.nodeId, target.nodeId, access, undefined, context);
-    if (method && !matchesBaseArguments(target, method, site, path?.args, context)) return;
-    return path;
+    return path && { ...path, methods: { ...context, receiver, target, actual: path.args } };
   }
   const wanted = declaring
     ? introducedArguments(receiver, declaring, target, written, context)
@@ -856,13 +885,10 @@ export function cppMatchesClassTemplate(
     ? selected.nodeId
     : target.nodeId;
   const path = inspectBasePaths(receiver.nodeId, id, access, undefined, template);
-  // Qualified lookup starts at the selected class, so it bypasses the
-  // ordinary inherited-method check. Retain the arguments of this path.
-  const acceptsMethod = (member: SymbolDefinition) =>
-    member.ownerId !== selected.nodeId ||
-    !dependsOnAliasedBase(receiver.nodeId, member, scopes) ||
-    matchesBaseArguments(selected, member, site, wanted, context);
-  return path && { ...path, selected, acceptsMethod };
+  // Qualified lookup starts at the selected class. Retain the arguments
+  // of this particular path for ranking its overloads.
+  const methods = { ...context, receiver, target: selected, actual: wanted };
+  return path && { ...path, selected, methods };
 }
 
 type CppMemberSelection = ReceiverMemberResolution & {
@@ -1526,9 +1552,7 @@ function validInheritedMethod(method: SymbolDefinition, path: BaseAccess | undef
   return path.unique || !object || object.isStatic;
 }
 
-// Resolving the base proves its identity, but the primary's method signatures
-// still contain T. Ranking T as an unrelated class can make f(double) beat
-// f(T) on Base<int>. Only a single viable signature can skip ranking.
+// The primary's signatures still contain the class template parameters.
 function dependsOnAliasedBase(
   owner: string,
   method: SymbolDefinition,
@@ -1536,13 +1560,15 @@ function dependsOnAliasedBase(
 ) {
   const declaring = method.ownerId;
   if (!declaring || declaring === owner || !method.parameterTypes?.length) return false;
-  const parameters = scopes.defs.get(declaring)?.typeParameters;
-  const dependent = parameters?.some(
+  const target = scopes.defs.get(declaring);
+  if (!target) return false;
+  const dependent = classParameterSlots(target).some(
     ({ name }) =>
-      method.parameterTypes?.includes(name) ||
-      method.parameterTypeClasses?.some((type) =>
-        type?.templateArguments?.some((arg) => mentionsBaseParameter(arg, name)),
-      ),
+      name &&
+      (method.parameterTypes?.includes(name) ||
+        method.parameterTypeClasses?.some((type) =>
+          type?.templateArguments?.some((arg) => mentionsBaseParameter(arg, name)),
+        )),
   );
   if (!dependent) return false;
 
@@ -1558,31 +1584,128 @@ function dependsOnAliasedBase(
 }
 
 function needsBaseSubstitution(
+  method: SymbolDefinition,
+  receiver: SymbolDefinition,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+) {
+  return (
+    dependsOnAliasedBase(receiver.nodeId, method, scopes) &&
+    cppArityCompatibility(method, site) !== 'incompatible'
+  );
+}
+
+// Substitute only for ranking. The selected declaration keeps its original
+// identity, including the T in the graph ID for Base<int>::pick(T).
+function boundOverload(method: SymbolDefinition, context: BoundMethods) {
+  const { target, bindings, shapes, scopes } = context;
+  if (!method.parameterTypes || !method.parameterTypeClasses) return;
+  const slots = classParameterSlots(target);
+  const types = [...method.parameterTypes];
+  const classes = [...method.parameterTypeClasses];
+  let bound = false;
+  for (const [i, param] of classes.entries()) {
+    // Resolve Box<T> on the same path as Base<T>. Its complete identity
+    // matters both when ranking Box<int> and when rejecting Box<double>.
+    const args = param.templateArguments;
+    const nested = args?.some((arg) =>
+      slots.some(({ name }) => name && mentionsBaseParameter(arg, name)),
+    );
+    const slot = slots.findIndex(({ name }) => name === param.base);
+    if (!nested && slot < 0) continue;
+    const value = nested
+      ? context.argumentsOf(undefined, `<${param.base}<${args.join(',')}>>`, target, bindings)?.[0]
+      : bindings[slot];
+    const shape = nested ? { ...param, templateArguments: undefined } : param;
+    const fixed = value && boundParameter(shape, value, scopes, shapes);
+    if (!fixed) return;
+    types[i] = fixed.base;
+    classes[i] = fixed;
+    bound = true;
+  }
+  if (bound) return { ...method, parameterTypes: types, parameterTypeClasses: classes };
+}
+
+// A using-declaration can bring in overloads from several bases. Bind each
+// declaring class once for this call. Explicit qualification fixes the path.
+function baseMethodContexts(
   owner: SymbolDefinition,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  select: UniqueUsingBase,
+  qualified?: BaseMethodContext,
+) {
+  const contexts = new Map<string, BoundMethods>();
+  return (method: SymbolDefinition) => {
+    const id = method.ownerId;
+    if (!id) return;
+    const existing = contexts.get(id);
+    if (existing) return existing;
+    let context = qualified;
+    if (context?.target.nodeId !== id) {
+      const target = scopes.defs.get(id);
+      const path = target && select(owner, { target }, site, scopes);
+      if (!path?.unique || !path.methods) return;
+      context = path.methods;
+    }
+    const { target, actual, argumentsOf, shapes } = context;
+    const bindings = baseParameterBindings(target, actual, argumentsOf, shapes, cppTemplateFacts);
+    if (!bindings) return;
+    const bound = { ...context, bindings };
+    contexts.set(id, bound);
+    return bound;
+  };
+}
+
+function chooseBaseOverload(
   methods: readonly SymbolDefinition[],
+  owner: SymbolDefinition,
   callsite: ReferenceSite,
   scopes: ScopeResolutionIndexes,
   select: UniqueUsingBase,
-) {
-  if (!cppBaseAliases.size || callsite.arity === 0) return false;
-  const method = methods.find(
-    (candidate) =>
-      dependsOnAliasedBase(owner.nodeId, candidate, scopes) &&
-      cppArityCompatibility(candidate, callsite) !== 'incompatible',
+  choose: (candidates: readonly SymbolDefinition[]) => ReceiverMemberResolution | undefined,
+  qualified?: BaseMethodContext,
+): ReceiverMemberResolution | undefined {
+  if (!cppBaseAliases.size || callsite.arity === 0) return choose(methods);
+  const dependent = (method: SymbolDefinition) => {
+    const receiver =
+      qualified && qualified.target.nodeId === method.ownerId ? qualified.receiver : owner;
+    return needsBaseSubstitution(method, receiver, callsite, scopes);
+  };
+  const first = methods.find(dependent);
+  if (!first) return choose(methods);
+  const competing = methods.some(
+    (other) => other !== first && cppArityCompatibility(other, callsite) !== 'incompatible',
   );
-  if (!method?.ownerId) return false;
-  if (
-    methods.some(
-      (other) => other !== method && cppArityCompatibility(other, callsite) !== 'incompatible',
-    )
-  )
-    return true;
-  const target = scopes.defs.get(method.ownerId);
-  return !target || !select(owner, { target, method }, callsite, scopes)?.unique;
+  const unknown = () => ({ kind: 'unknown' as const, candidateIds: methods.map((m) => m.nodeId) });
+  const contextFor = baseMethodContexts(owner, callsite, scopes, select, qualified);
+  // A lone candidate can be checked directly, even for a nested Box<T>.
+  const ranked = [...methods];
+  for (const [i, method] of methods.entries()) {
+    if (!competing || !dependent(method)) continue;
+    const context = contextFor(method);
+    const signature = context && boundOverload(method, context);
+    if (!signature) return unknown();
+    ranked[i] = signature;
+  }
+  const result = choose(ranked);
+  if (result?.kind !== 'resolved') return result;
+  const original = methods.find((method) => method.nodeId === result.definition.nodeId);
+  if (!original || !dependent(original)) return result;
+  const context = contextFor(original);
+  return context && matchesBaseArguments(original, callsite, context)
+    ? { ...result, definition: original }
+    : unknown();
 }
 
 export function resolveCppReceiverMember(
-  ownerDef: SymbolDefinition,
+  {
+    target: ownerDef,
+    specialization,
+  }: {
+    target: SymbolDefinition;
+    specialization?: CppBaseMatch;
+  },
   memberName: string,
   callsite: ReferenceSite,
   scopes: ScopeResolutionIndexes,
@@ -1600,7 +1723,17 @@ export function resolveCppReceiverMember(
   const own = memberUsingsByDefId.has(ownerDef.nodeId)
     ? undefined
     : model.methods.lookupAllByOwner(ownerDef.nodeId, memberName);
-  if (own?.length) return chooseOverload(uniqueDefinitions(own), callsite, receiver, narrowing);
+  const choose = (methods: readonly SymbolDefinition[]) =>
+    chooseBaseOverload(
+      methods,
+      ownerDef,
+      callsite,
+      scopes,
+      uniqueUsingBase,
+      (candidates) => chooseOverload(candidates, callsite, receiver, narrowing),
+      specialization?.methods,
+    );
+  if (own?.length) return choose(uniqueDefinitions(own));
 
   const walk = templateUsingNames.has(memberName)
     ? introducedTemplate(ownerDef, callsite, scopes, uniqueUsingBase)
@@ -1612,9 +1745,7 @@ export function resolveCppReceiverMember(
   // must not bypass the dependent-base lookup policy (#1634).
   if (ambiguousDependentReceiver(ownerDef, lookup.foundIn, callsite, scopes))
     return { kind: 'ambiguous', candidateIds: lookup.definitions.map((def) => def.nodeId) };
-  if (needsBaseSubstitution(ownerDef, lookup.definitions, callsite, scopes, uniqueUsingBase))
-    return { kind: 'unknown', candidateIds: lookup.definitions.map((def) => def.nodeId) };
-  const result = chooseOverload(lookup.definitions, callsite, receiver, narrowing);
+  const result = choose(lookup.definitions);
   if (result?.kind !== 'resolved') return result;
   const method = result.definition;
   const foundIn = lookup.foundIn;

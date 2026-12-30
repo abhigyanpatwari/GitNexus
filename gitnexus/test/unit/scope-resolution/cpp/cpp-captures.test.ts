@@ -50,6 +50,28 @@ function allMatches(src: string, predicate: (tags: string[]) => boolean, filePat
 // ── Scopes ──────────────────────────────────────────────────────────────────
 
 describe('C++ template parameter tokens', () => {
+  it('separates trailing return types from arrow member names', () => {
+    for (const lambda of [
+      '[]() -> T { return {}; }',
+      '[value = 1](int) mutable noexcept -> T { return {}; }',
+      '[]<class U>(U) /* result */ -> T { return {}; }',
+      '[]() -> T* { return nullptr; }',
+    ]) {
+      expect(mentionsBaseParameter(`decltype(${lambda})`, 'T'), lambda).toBe(true);
+    }
+    for (const expr of [
+      '[]() -> q::T { return {}; }',
+      'p -> T',
+      'get()->T',
+      'items[0]->T',
+      'items[0]()->T',
+      '[]() { return get()->T; }',
+      '[]() { return p; }()->T',
+    ]) {
+      expect(mentionsBaseParameter(`decltype(${expr})`, 'T'), expr).toBe(false);
+    }
+  });
+
   it('matches whole Unicode identifiers, including non-ASCII parameter names', () => {
     for (const argument of ['éT', 'Tβ', 'T\u0301', '𐐀T', '1_éT', 'U"word"_éT']) {
       expect(mentionsBaseParameter(argument, 'T'), argument).toBe(false);
@@ -1106,6 +1128,29 @@ describe('C++ pointer parameter — declared spelling', () => {
 });
 
 describe('C++ factory template arguments', () => {
+  it('preserves the declaration of a template result without dependent arguments', () => {
+    const file = extractParsedFile(
+      cppProvider,
+      `template<class> struct Box {};
+template<class T> Box<decltype(1)> make(T);
+void f() { make(1); }`,
+      'returns.cpp',
+    );
+    const make = file?.localDefs.find((d) => d.qualifiedName === 'make');
+    const site = file?.referenceSites.find((s) => s.name === 'make');
+    if (!file || !make || !site) throw new Error('Missing factory declaration or call');
+    const result = (rawName: string) => ({
+      rawName,
+      declaredAtScope: file.moduleScope,
+      source: 'return-annotation' as const,
+    });
+    for (const spelling of ['Box<decltype(1)>', 'Box<decltype(q::T)>', 'Box<decltype("T")>']) {
+      const declared = result(spelling);
+      expect(cppFactoryTypeArgument(make, [], declared, site)).toBe(declared);
+    }
+    expect(cppFactoryTypeArgument(make, [], result('Box<decltype(T{})>'), site)).toBeUndefined();
+  });
+
   it.each(['T*', 'T*&', 'T*&&'])('keeps the origin of %s across defaults', (type) => {
     const file = extractParsedFile(
       cppProvider,

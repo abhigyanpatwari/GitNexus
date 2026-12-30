@@ -429,7 +429,7 @@ export const cppScopeResolver: ScopeResolver = {
     if (explicit && !qualified) return { kind: 'unknown', candidateIds: [] };
     const base = qualified?.target ?? owner;
     const member = resolveCppReceiverMember(
-      base,
+      qualified ?? { target: owner },
       name,
       site,
       scopes,
@@ -439,8 +439,6 @@ export const cppScopeResolver: ScopeResolver = {
     );
     if (!member && qualified) return { kind: 'unknown', candidateIds: [] };
     if (member?.kind !== 'resolved' || (!qualified && !member.foundIn)) return member;
-    if (site.arity && qualified?.specialization?.acceptsMethod?.(member.definition) === false)
-      return { kind: 'unknown', candidateIds: [member.definition.nodeId] };
     return cppCanAccessQualifiedMember(
       owner.nodeId,
       base.nodeId,

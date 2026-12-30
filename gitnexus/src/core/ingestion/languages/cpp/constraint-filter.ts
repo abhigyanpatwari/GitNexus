@@ -29,6 +29,7 @@ import type {
 } from 'gitnexus-shared';
 import {
   classifyCppParameterType,
+  cvConversionCost,
   MAX_CPP_TEMPLATE_ARG_LENGTH,
   normalizeCppTemplateArgType,
 } from './arity-metadata.js';
@@ -510,15 +511,28 @@ function directArgument(
   if (type && param.forwardingReference && category === 'lvalue') return type + '&';
 }
 
+// Function deduction permits qualification conversions on the outer pointer
+// chain. A qualifier inside the template argument list still has to match.
+function acceptsNestedPointer(param: ParameterTypeClass, arg: ParameterTypeClass) {
+  if (param.pointerDepth !== arg.pointerDepth) return false;
+  if (!param.pointerDepth) return true;
+  const pointee = (shape: ParameterTypeClass) =>
+    shape.pointerDepth === 1 ? { ...shape, cv: pointeeCv(shape, 0) } : shape;
+  if (pointeeCv(param, 0) === 'unknown' || pointeeCv(arg, 0) === 'unknown') return false;
+  const cost = cvConversionCost(pointee(arg), pointee(param));
+  if (cost && param.referenceKind === 'lvalue-ref' && param.pointerCv !== 'const') return false;
+  return Number.isFinite(cost);
+}
+
 function nestedArgument(
   name: string,
   def: SymbolDefinition,
   param: ParameterTypeClass,
   arg: ParameterTypeClass | undefined,
 ): string | undefined {
-  if (!arg?.templateArguments) return;
-  const pattern = templateParamIdentity(param, param.pointerDepth, 'none');
-  const actual = templateParamIdentity(arg, arg.pointerDepth, 'none');
+  if (!arg?.templateArguments || !acceptsNestedPointer(param, arg)) return;
+  const pattern = templateParamIdentity(param, 0, 'none');
+  const actual = templateParamIdentity(arg, 0, 'none');
   if (!pattern || !actual || Math.max(pattern.length, actual.length) > MAX_CPP_TEMPLATE_ARG_LENGTH)
     return;
   // Include variables from the enclosing class and the member template.

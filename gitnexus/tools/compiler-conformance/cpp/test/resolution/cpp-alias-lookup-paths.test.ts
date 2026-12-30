@@ -560,6 +560,7 @@ void ordinary(D& d) { d.read(); }`,
 describe('C++ inherited overloads with dependent parameters', () => {
   const result = useFixture('cpp-aliased-dependent-overloads', {
     'main.cpp': `struct Token {};
+template<class T> struct Box {};
 template<class T> struct Base {
   void pick(T) {}
   void pick(double) {}
@@ -570,16 +571,70 @@ template<class T> struct Base {
 };
 using Numbers = Base<int>;
 using Tokens = Base<Token>;
+using Wrapped = Base<Box<Token>>;
+using Longs = Base<long>;
 struct Child : Numbers {};
 struct Derived : Child {};
 struct Other : Tokens {};
+struct Holder : Wrapped {};
+struct Wide : Longs {};
 void choose(Derived& d) { d.pick(1); }
+void selectDouble(Derived& d) { d.pick(1.0); }
+void explicitBase(Derived& d) { d.Numbers::pick(1); }
+void boxed(Holder& d, Box<Token> b) { d.pick(b); }
+void fallback(Holder& d) { d.pick(1.0); }
+void different(Holder& d, Box<int> b) { d.pick(b); }
+void ambiguous(Wide& d) { d.Longs::pick(1); }
 void invalid(Other& d) { d.accept(1); }
 void temporary(Child& d) { d.update(1); }
 void ordinary(Child& d) { d.ready(1); }`,
   });
-  it('never prefers a conversion by treating an unbound template parameter as a class', () => {
-    expect(callTargets(result())).toEqual([['ordinary', 'Method:main.cpp:Base.ready#1']]);
+  it('ranks the inherited overloads with the fixed base argument and rejects invalid calls', () => {
+    expect(callTargets(result())).toEqual([
+      ['boxed', 'Method:main.cpp:Base.pick#1~T~c:132qlr3'],
+      ['choose', 'Method:main.cpp:Base.pick#1~T~c:132qlr3'],
+      ['explicitBase', 'Method:main.cpp:Base.pick#1~T~c:132qlr3'],
+      ['fallback', 'Method:main.cpp:Base.pick#1~double~c:16619u1'],
+      ['ordinary', 'Method:main.cpp:Base.ready#1'],
+      ['selectDouble', 'Method:main.cpp:Base.pick#1~double~c:16619u1'],
+    ]);
+  });
+});
+
+describe('C++ implicit conversions to fixed base parameters', () => {
+  const result = useFixture('cpp-aliased-fixed-conversions', {
+    'main.cpp': `struct X { operator int() const; };
+struct Explicit { explicit operator int() const; };
+struct Deleted { operator int() const = delete; };
+struct Input {};
+struct Target { Target(Input); Target(int); explicit Target(Explicit); };
+template<class T> struct Base { void take(T); };
+using Numbers = Base<int>;
+using Objects = Base<Target>;
+struct D : Numbers {};
+struct E : Objects {};
+void temporary(D& d) { d.take(X{}); }
+void known(D& d, X x) { d.take(x); }
+void qualified(D& d, X x) { d.Numbers::take(x); }
+void constructor(E& e, Input x) { e.take(x); }
+void qualifiedCtor(E& e, Input x) { e.Objects::take(x); }
+void number(E& e) { e.take(1); }
+void explicitOperator(D& d, Explicit x) { d.take(x); }
+void explicitCtor(E& e, Explicit x) { e.take(x); }
+void deleted(D& d, Deleted x) { d.take(x); }
+void missing(D& d, Input x) { d.take(x); }
+void twoSteps(E& e, X x) { e.take(x); }`,
+  });
+  it('accepts one viable user-defined conversion in ordinary and qualified calls', () => {
+    const take = 'Method:main.cpp:Base.take#1';
+    expect(callTargets(result())).toEqual([
+      ['constructor', take],
+      ['known', take],
+      ['number', take],
+      ['qualified', take],
+      ['qualifiedCtor', take],
+      ['temporary', take],
+    ]);
   });
 });
 
@@ -1026,6 +1081,40 @@ void suffix() { D d; d.last(1); }`,
     expect(callTargets(result())).toEqual([
       ['prefix', 'Method:main.cpp:B.first#1~int~c:16619u1'],
       ['suffix', 'Method:main.cpp:B.last#1~int~c:16619u1'],
+    ]);
+  });
+});
+
+describe('C++ non-ASCII class template parameters in base aliases', () => {
+  const result = useFixture('cpp-unicode-base-parameters', {
+    'main.cpp': `struct Token {};
+template<class> struct Box {};
+template<class α> struct Greek {
+  void pick(α);
+  void pick(double);
+  void nested(Box<α>);
+  void nested(int);
+};
+template<class éT> struct Latin { void take(éT); };
+using Ints = Greek<int>;
+using Tokens = Latin<Token>;
+struct Child : Ints {};
+struct Other : Tokens {};
+void ordinary(Child& d) { d.pick(1); }
+void qualified(Child& d) { d.Ints::pick(1); }
+void nested(Child& d, Box<int> x) { d.nested(x); }
+void scalar(Child& d) { d.nested(1); }
+void invalid(Child& d, Box<double> x) { d.nested(x); }
+void valid(Other& d, Token x) { d.take(x); }
+void different(Other& d) { d.take(1); }`,
+  });
+  it('uses the whole parameter name for substitution and overload ranking', () => {
+    expect(callTargets(result())).toEqual([
+      ['nested', 'Method:main.cpp:Greek.nested#1~Box<α>~c:1hkjq7f'],
+      ['ordinary', 'Method:main.cpp:Greek.pick#1~α~c:1dfkwoj'],
+      ['qualified', 'Method:main.cpp:Greek.pick#1~α~c:1dfkwoj'],
+      ['scalar', 'Method:main.cpp:Greek.nested#1~int~c:fyhoci'],
+      ['valid', 'Method:main.cpp:Latin.take#1'],
     ]);
   });
 });
@@ -1900,6 +1989,58 @@ void conflict() { api::join(Dog{}, Cat{}).run(); }`,
 
   it('does not guess a default receiver for supplied arguments', () => {
     expect(callTargets(result()).filter(([, target]) => target.startsWith('Method:'))).toEqual([]);
+  });
+});
+
+describe('C++ nested factory pointer qualification', () => {
+  const result = useFixture('cpp-nested-pointer-qualification', {
+    'main.cpp': `struct Cat { void run(); };
+template<class> struct Wrap {};
+namespace api {
+template<class T> T make(const Wrap<Wrap<T>>*);
+template<class T> T plain(Wrap<Wrap<T>>*);
+template<class T> T repeat(const Wrap<T>*, const Wrap<T>*);
+template<class T> T deep(const Wrap<Wrap<T>>* const*);
+template<class T> T unsafe(const Wrap<Wrap<T>>**);
+}
+void add(Wrap<Wrap<Cat>>* x) { api::make(x).run(); }
+void stored(Wrap<Wrap<Cat>>* x) { auto cat = api::make(x); cat.run(); }
+void exact(const Wrap<Wrap<Cat>>* x) { api::make(x).run(); }
+void twice(Wrap<Cat>* x, const Wrap<Cat>* y) { api::repeat(x, y).run(); }
+void deeper(Wrap<Wrap<Cat>>** x) { api::deep(x).run(); }
+void invalid(Wrap<Wrap<Cat>>** x) { api::unsafe(x).run(); }
+void lose(const Wrap<Wrap<Cat>>* x) { api::plain(x).run(); }
+void discard(volatile Wrap<Wrap<Cat>>* x) { api::make(x).run(); }
+void inner(Wrap<const Wrap<Cat>>* x) { api::make(x).run(); }`,
+  });
+  it('adds only legal pointee qualifiers and preserves nested template arguments', () => {
+    const cat = 'Method:main.cpp:Cat.run#0';
+    expect(callTargets(result()).filter(([, target]) => target.startsWith('Method:'))).toEqual([
+      ['add', cat],
+      ['deeper', cat],
+      ['exact', cat],
+      ['stored', cat],
+      ['twice', cat],
+    ]);
+  });
+});
+
+describe('C++ non-dependent template factory results', () => {
+  const result = useFixture('cpp-non-dependent-factory', {
+    'main.cpp': `template<class> struct Box { void run(); };
+namespace api { template<class T> Box<decltype(1)> make(T); }
+void direct() { api::make(1).run(); }
+void stored() { auto b = api::make(1); b.run(); }`,
+  });
+  it('keeps the declared result for qualified factory calls without substitution', () => {
+    const made = 'Function:main.cpp:make#1';
+    const run = 'Method:main.cpp:Box.run#0';
+    expect(callTargets(result())).toEqual([
+      ['direct', made],
+      ['direct', run],
+      ['stored', made],
+      ['stored', run],
+    ]);
   });
 });
 

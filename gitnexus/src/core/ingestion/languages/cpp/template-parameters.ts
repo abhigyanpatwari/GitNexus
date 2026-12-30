@@ -13,13 +13,32 @@ export function mentionsBaseParameter(argument: string, name: string) {
   // literal prefixes with their quotes even though their contents are opaque.
   const tokens = /::|->|\.?\d(?:[eEpP][+-]|[\p{XID_Continue}.'])*|\p{XID_Continue}+|\S/gu;
   for (const { 0: token, index } of text.matchAll(tokens)) {
-    // syntaxOffsets hides -> so its > cannot close a template list. A
-    // member arrow follows an expression, unlike an arrow inside a quote.
+    // syntaxOffsets hides -> so its > cannot close a template list.
     const arrow = token === '->' && code.has(index - 1);
     if (!arrow && !code.has(index)) continue;
     if (qualified && token === 'template') continue;
     if (!qualified && token === name && !literalAffix(text, index, token)) return true;
-    qualified = token === '::' || token === '.' || arrow;
+    qualified = token === '::' || token === '.' || (arrow && !lambdaReturnArrow(text, code, index));
+  }
+  return false;
+}
+
+// Skip the lambda's parameter list and noexcept expression. A subscript
+// follows an expression, whereas a capture list starts one.
+function lambdaReturnArrow(text: string, code: ReadonlySet<number>, arrow: number) {
+  let depth = 0;
+  for (let i = arrow - 1; i >= 0; i--) {
+    if (!code.has(i)) continue;
+    const ch = text[i];
+    if (ch === ')' || ch === ']') depth++;
+    else if (ch === '(' || ch === '[') {
+      if (!depth) return false;
+      depth--;
+      if (!depth && ch === '[') {
+        const before = text.slice(0, i).trimEnd();
+        return !before || /[(<{=,:?;]$|\breturn$/.test(before);
+      }
+    } else if (!depth && '{};.'.includes(ch)) return false;
   }
   return false;
 }
@@ -96,14 +115,15 @@ export function mayContainCppCv(text: string) {
   return text.includes('const') || text.includes('volatile');
 }
 
-// The shared name list already covers simple declarators. Keep an ordered
-// override only if a parameter is unnamed or has a nested declarator.
+// The shared declaration reader can omit α or read éT as T. Keep the
+// parser's slots for those names, just as for nested declarators.
 export function cppParameterSlots(params: readonly SyntaxNode[]): CppParameterSlot[] | undefined {
   if (
     !params.some(
       (p) =>
-        (p.type === 'parameter_declaration' || p.type === 'optional_parameter_declaration') &&
-        p.childForFieldName('declarator')?.type !== 'identifier',
+        ((p.type === 'parameter_declaration' || p.type === 'optional_parameter_declaration') &&
+          p.childForFieldName('declarator')?.type !== 'identifier') ||
+        /\P{ASCII}/u.test(cppTemplateParameterName(p) ?? ''),
     )
   )
     return;
