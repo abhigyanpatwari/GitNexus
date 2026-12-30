@@ -16,6 +16,7 @@ import { __resetBreakerRegistry__ } from 'gitnexus-shared/test-helpers';
 import {
   deleteRepo,
   fetchRepos,
+  search,
   setBackendUrl,
   startAnalyze,
 } from '../../src/services/backend-client';
@@ -95,9 +96,9 @@ describe('backend-client retry budget (method-aware)', () => {
   });
 
   it('route-level 429s do not open the shared backend circuit breaker (#4612)', async () => {
-    // Three throttled POSTs (search/query budget exhausted) on a healthy
-    // server: each surfaces as rate_limited, none counts as an origin
-    // failure, and an unrelated request still goes through afterwards.
+    // Three throttled POSTs to /api/search (its 60 rpm budget exhausted)
+    // on a healthy server: each surfaces as rate_limited, none counts as
+    // an origin failure, and an unrelated request still goes through.
     let n = 0;
     const fetchMock = vi.fn(async () => {
       n += 1;
@@ -115,10 +116,14 @@ describe('backend-client retry budget (method-aware)', () => {
     vi.stubGlobal('fetch', fetchMock);
 
     for (let i = 0; i < 3; i++) {
-      await expect(startAnalyze({ path: '/tmp/repo' })).rejects.toMatchObject({
+      await expect(search('needle')).rejects.toMatchObject({
         status: 429,
         code: 'rate_limited',
       });
+    }
+    // The throttled calls really were the rate-limited search route.
+    for (const call of fetchMock.mock.calls.slice(0, 3)) {
+      expect(String(call[0])).toContain('/api/search');
     }
     expect(getBreaker(`web-backend:${BASE}`).getConsecutiveFailures()).toBe(0);
     expect(getBreaker(`web-backend:${BASE}`).getState()).toBe('closed');

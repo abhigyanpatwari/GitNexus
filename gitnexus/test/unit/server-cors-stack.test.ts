@@ -25,9 +25,14 @@ const buildCreateServerCorsStack = (): express.Express => {
       origin: (origin, callback) => {
         callback(null, isAllowedOrigin(origin));
       },
+      exposedHeaders: ['Retry-After', 'RateLimit', 'RateLimit-Policy'],
     }),
   );
   app.use(express.json({ limit: '10mb' }));
+  app.get('/api/repos', (_req, res) => {
+    res.setHeader('Retry-After', '30');
+    res.json([]);
+  });
   return app;
 };
 
@@ -97,5 +102,23 @@ describe('createServer CORS/PNA stack — OPTIONS preflight', () => {
     expect(res.status).toBe(204);
     expect(res.headers.get('access-control-allow-origin')).toBe('http://localhost:5173');
     expect(res.headers.get('access-control-allow-private-network')).toBe('true');
+  });
+
+  // #4612: a cross-origin readiness probe must be able to read Retry-After
+  // on a 429, otherwise it re-probes on the short fallback delay while the
+  // limiter window is still closed.
+  it('GET exposes Retry-After and RateLimit headers to allowed origins', async () => {
+    const app = buildCreateServerCorsStack();
+    await start(app);
+
+    const res = await fetch(`${baseUrl}/api/repos`, {
+      headers: { Origin: 'https://gitnexus.vercel.app' },
+    });
+
+    expect(res.status).toBe(200);
+    const exposed = res.headers.get('access-control-expose-headers') ?? '';
+    expect(exposed).toContain('Retry-After');
+    expect(exposed).toContain('RateLimit');
+    expect(exposed).toContain('RateLimit-Policy');
   });
 });

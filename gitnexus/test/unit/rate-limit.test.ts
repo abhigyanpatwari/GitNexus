@@ -196,6 +196,9 @@ describe('createRouteLimiter — production default', () => {
         }
         if (i === 60) {
           expect(res.headers.get('ratelimit')).toMatch(/limit=60/);
+          // Pin the window too, not just the count: 60 per 60s is the
+          // promised budget; widening windowMs alone must fail here.
+          expect(res.headers.get('ratelimit-policy')).toMatch(/60;w=60/);
         }
       }
       const overLimit = await fetch(`${baseUrl}/test/file`);

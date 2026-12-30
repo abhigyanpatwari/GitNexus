@@ -1152,6 +1152,11 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
       origin: (origin, callback) => {
         callback(null, isAllowedOrigin(origin));
       },
+      // Cross-origin clients (the deployed web UI) must be able to read
+      // rate-limit timing: the query readiness probe honors Retry-After
+      // before re-probing, and RateLimit(-Policy) describes the budget.
+      // Without exposedHeaders the browser hides all three (#4612).
+      exposedHeaders: ['Retry-After', 'RateLimit', 'RateLimit-Policy'],
     }),
   );
   // Optional protocol-layer auth for the MCP route. Keep this before the
