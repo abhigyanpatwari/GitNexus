@@ -145,18 +145,21 @@ describe('compact status', () => {
     });
   });
 
-  it('rejects an unknown alias without reading another index', async () => {
-    const { statusCliCommand } = await import('../../src/cli/compact-status.js');
-    const previous = process.exitCode;
-    try {
-      await statusCliCommand({ compact: true, repo: 'missing' });
-      expect(JSON.parse(output()).error).toContain('No registered repo matches "missing"');
-      expect(loadMeta).not.toHaveBeenCalled();
-      expect(process.exitCode).toBe(1);
-    } finally {
-      process.exitCode = previous;
-    }
-  });
+  it.each(['missing', ''])(
+    'rejects the unknown target "%s" without reading another index',
+    async (repo) => {
+      const { statusCliCommand } = await import('../../src/cli/compact-status.js');
+      const previous = process.exitCode;
+      try {
+        await statusCliCommand({ compact: true, repo });
+        expect(JSON.parse(output()).error).toContain(`No registered repo matches "${repo}"`);
+        expect(loadMeta).not.toHaveBeenCalled();
+        expect(process.exitCode).toBe(1);
+      } finally {
+        process.exitCode = previous;
+      }
+    },
+  );
 
   it('prefers a pinned branch over a stale workspace index', async () => {
     const { statusCliCommand } = await import('../../src/cli/compact-status.js');
