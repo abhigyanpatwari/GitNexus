@@ -402,12 +402,21 @@ function rejectsTemporary(param?: ParameterTypeClass, arg?: ParameterTypeClass) 
   );
 }
 
+export interface CppDeduction {
+  readonly type: string;
+  readonly index: number;
+}
+
+/** Return a spelling of the common type that still denotes it at the call. */
+export type CppSameType = (left: CppDeduction, right: CppDeduction) => CppDeduction | undefined;
+
 /** An omitted argument permits the template default (undefined). If an
  * argument was supplied but its type is unknown, suppress the default (null). */
 export function cppDeducedTemplateArgument(
   name: string,
   def: SymbolDefinition,
   site: Callsite & ConstraintContext,
+  sameType?: CppSameType,
 ): string | null | undefined {
   const arity = site.arity ?? site.argumentTypes?.length;
   if (!arity) return;
@@ -420,7 +429,7 @@ export function cppDeducedTemplateArgument(
     return resolveTemplateParamConstraintArg(name, payload, site, def).templateArgument ?? null;
   }
 
-  return repeatedArgument(name, def, site, arity);
+  return repeatedArgument(name, def, site, arity, sameType);
 }
 
 // The constraint index omits repeated and nested parameters. Every supplied
@@ -430,13 +439,17 @@ function repeatedArgument(
   def: SymbolDefinition,
   site: ConstraintContext,
   arity: number,
+  sameType?: CppSameType,
 ): string | null | undefined {
-  let found: string | undefined;
-  for (const { type } of cppTemplateArgumentUses(name, def, site, arity)) {
-    if (!type || (found && type !== found)) return null;
-    found = type;
+  let found: CppDeduction | undefined;
+  for (const { type, index } of cppTemplateArgumentUses(name, def, site, arity)) {
+    if (!type) return null;
+    if (!found) found = { type, index };
+    else if (sameType) found = sameType(found, { type, index });
+    else if (type !== found.type) return null;
+    if (!found) return null;
   }
-  return found;
+  return found?.type;
 }
 
 // A function template must deduce the same type at all occurrences. A class

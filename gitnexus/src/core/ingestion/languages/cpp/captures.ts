@@ -789,7 +789,7 @@ export function emitCppScopeCaptures(
                 cNode,
                 grouped['@reference.call.free'] !== undefined,
               )
-            : inferCppCallArgTypeClasses(cNode);
+            : inferCppCallArgTypeClasses(cNode, grouped);
         if (argTypeClasses !== undefined && argTypeClasses.length > 0) {
           grouped['@reference.parameter-type-classes'] = syntheticCapture(
             '@reference.parameter-type-classes',
@@ -1891,11 +1891,33 @@ function inferCppCallArgTypes(node: SyntaxNode): string[] | undefined {
   return types.length > 0 ? types : undefined;
 }
 
-function inferCppCallArgTypeClasses(node: SyntaxNode): ParameterTypeClass[] | undefined {
+// A block-local alias can hide the type of an earlier parameter. Keep
+// names for the calls where two arguments may deduce the same parameter.
+function captureArgumentLookups(
+  args: SyntaxNode,
+  callee: SyntaxNode | null,
+  match: Record<string, Capture>,
+) {
+  if (args.namedChildCount < 2) return;
+  if (callee?.type !== 'qualified_identifier' && callee?.type !== 'field_expression') return;
+  const values = args.namedChildren;
+  if (!values.some((value) => value.type === 'identifier')) return;
+  const details = values.map((value) =>
+    value.type === 'identifier' ? { lookup: { kind: 'value', name: value.text } } : {},
+  );
+  const tag = '@reference.argument-details';
+  match[tag] = syntheticCapture(tag, args, JSON.stringify(details));
+}
+
+function inferCppCallArgTypeClasses(
+  node: SyntaxNode,
+  match: Record<string, Capture>,
+): ParameterTypeClass[] | undefined {
   const argList = node.childForFieldName('arguments');
   if (argList === null) return undefined;
 
   const callee = node.childForFieldName('function');
+  captureArgumentLookups(argList, callee, match);
   let calledName = callee;
   if (callee?.type === 'qualified_identifier') calledName = callee.childForFieldName('name');
   if (callee?.type === 'field_expression') calledName = callee.childForFieldName('field');

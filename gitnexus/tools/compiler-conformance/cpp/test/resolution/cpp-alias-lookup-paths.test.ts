@@ -480,6 +480,38 @@ void pointer() { D d; d.Base<double*>::read(); }`,
   });
 });
 
+describe('C++ inherited methods of an aliased partial specialization', () => {
+  const result = useFixture('cpp-alias-partial-arguments', {
+    'main.cpp': `struct Token {};
+template<class T> struct Base {};
+template<class U> struct Base<U*> {
+  void take(U);
+  void ptr(U*);
+};
+template<class V> using Wrapped = Base<V*>;
+using Parent = Wrapped<Token>;
+struct Child : Parent {};
+void ordinary(Child& d, Token t, Token* p) { d.take(t); d.ptr(p); }
+void qualified(Child& d, Token t, Token* p) { d.Parent::take(t); d.Base<Token*>::ptr(p); }
+void invalid(Child& d, Token* p, Token** pp) { d.take(p); d.ptr(pp); }
+void wrong(Child& d, Token* p, Token** pp) { d.Parent::take(p); d.Base<Token*>::ptr(pp); }`,
+  });
+
+  it('binds U to Token and keeps Token* as the identity of the base', () => {
+    expect(getRelationships(result(), 'EXTENDS').map(({ rel }) => rel.targetId)).toEqual([
+      'Struct:main.cpp:Base~U*',
+    ]);
+    const ptr = 'Method:main.cpp:Base<U*>.ptr#1';
+    const take = 'Method:main.cpp:Base<U*>.take#1';
+    expect(callTargets(result())).toEqual([
+      ['ordinary', ptr],
+      ['ordinary', take],
+      ['qualified', ptr],
+      ['qualified', take],
+    ]);
+  });
+});
+
 describe('C++ unproven alias bases', () => {
   const result = useFixture('cpp-unproven-alias-bases', {
     'main.cpp': `template<class T> struct Base { void read() {} };
@@ -500,22 +532,27 @@ void specialized(A& a) { a.read(); }
 void wrong(A& a) { a.Base<double>::read(); }
 void invalid(B& b) { b.read(); }
 void cyclic(C& c) { c.read(); }
+void wrapped(E& e) { e.read(); }
+void exact(E& e) { e.Base<double*>::read(); }
 void mismatched(E& e) { e.Base<double>::read(); }
 void ordinary(D& d) { d.read(); }`,
   });
 
   it('uses the primary only for an application that matches it', () => {
     expect(callTargets(result())).toEqual([
+      ['exact', baseRead],
       ['ordinary', baseRead],
       ['specialized', 'Method:main.cpp:Base<int>.read#0'],
+      ['wrapped', baseRead],
     ]);
     expect(
       getRelationships(result(), 'EXTENDS')
-        .map(({ source, target }) => [source, target])
+        .map(({ source, rel }) => [source, rel.targetId])
         .sort(),
     ).toEqual([
-      ['A', 'Base'],
-      ['D', 'Base'],
+      ['A', 'Struct:main.cpp:Base~int'],
+      ['D', 'Struct:main.cpp:Base'],
+      ['E', 'Struct:main.cpp:Base'],
     ]);
   });
 });
@@ -1338,6 +1375,41 @@ void wrong() { auto x = api::make<Alias>(); x.run(); }`,
   });
 });
 
+describe('C++ reference-to-pointer factory defaults', () => {
+  const result = useFixture('cpp-factory-pointer-reference', {
+    'main.cpp': `struct Widget { void run(); };
+using Alias = Widget;
+namespace api {
+struct Widget { void run(); };
+struct Alias { void run(); };
+template<class T, class U = T*&> U make();
+template<class T, typename U = T*&&> U temp();
+template<class T, class U = T*&, class V = U> V chain();
+}
+void direct() { api::make<Widget>()->run(); }
+void stored() { auto x = api::make<Alias>(); x->run(); }
+void nested() { auto x = api::chain<Alias>(); x->run(); }
+void rvalue() { api::temp<Widget>()->run(); }
+void wrong() { auto x = api::make<Alias>(); x.run(); }
+void missing() { api::make()->run(); }`,
+  });
+
+  it('resolves at the caller without dropping the pointer or defaulting T', () => {
+    const run = 'Method:main.cpp:Widget.run#0';
+    expect(callTargets(result())).toEqual([
+      ['direct', factory],
+      ['direct', run],
+      ['nested', 'Function:main.cpp:chain#0'],
+      ['nested', run],
+      ['rvalue', 'Function:main.cpp:temp#0'],
+      ['rvalue', run],
+      ['stored', factory],
+      ['stored', run],
+      ['wrong', factory],
+    ]);
+  });
+});
+
 describe('C++ dependent factory defaults', () => {
   const result = useFixture('cpp-dependent-factory-defaults', {
     'main.cpp': `struct Product { void m(); };
@@ -1738,6 +1810,78 @@ void stored() { auto x = api::make(Cat{}); x.run(); }
       ['pair', cat],
       ['stored', 'Function:main.cpp:make#1'],
       ['stored', cat],
+    ]);
+  });
+});
+
+describe('C++ repeated deductions through aliases', () => {
+  const result = useFixture('cpp-factory-deduction-aliases', {
+    'main.cpp': `struct W { void run(); };
+using Alias = W;
+using Chain = Alias;
+typedef W Other;
+namespace api {
+struct W { void run(); };
+template<class T> T make(T, T);
+template<class T> T copy(T*, T*);
+}
+void direct(W a, Alias b) { api::make(a, b).run(); }
+void stored(W a, Alias b) { auto x = api::make(b, a); x.run(); }
+void chained(Other a, Chain b) { api::make(a, b).run(); }
+void pointers(W* a, Alias* b) { api::copy(b, a).run(); }
+void different(W a, api::W b) { api::make(a, b).run(); }
+void depth(W* a, Alias b) { api::make(a, b).run(); }
+void qualified(W* a, const Alias* b) { api::copy(a, b).run(); }`,
+  });
+
+  it('compares the deduced types in caller scope, including indirection and cv', () => {
+    const run = 'Method:main.cpp:W.run#0';
+    expect(callTargets(result()).filter(([, target]) => target.startsWith('Method:'))).toEqual([
+      ['chained', run],
+      ['direct', run],
+      ['pointers', run],
+      ['stored', run],
+    ]);
+  });
+});
+
+describe('C++ repeated deductions in inherited member templates', () => {
+  const result = useFixture('cpp-member-deduction-aliases', {
+    'main.cpp': `struct W {};
+struct X {};
+using Alias = W;
+using Different = X;
+template<class T> struct Base { template<class U> void take(T, U, U); };
+using Fixed = Base<int>;
+struct D : Fixed {};
+void same(D& d, W a, Alias b) { d.take(3, a, b); }
+void mismatch(D& d, W a, Different b) { d.take(3, a, b); }`,
+  });
+
+  it('checks the method deduction separately from the fixed base argument', () => {
+    expect(callTargets(result())).toEqual([['same', 'Method:main.cpp:Base.take#3']]);
+  });
+});
+
+describe('C++ repeated deductions across type scopes', () => {
+  const result = useFixture('cpp-shadowed-deduction-alias', {
+    'main.cpp': `struct W { void run(); };
+struct X { void run(); };
+using Alias = X;
+namespace api { template<class T> T make(T, T); }
+void hidden(W a, Alias b) { using Alias = W; api::make(a, b).run(); }
+void conflict(Alias a) { using Alias = W; Alias b; api::make(a, b).run(); }
+void first(Alias a, X b) { using Alias = W; api::make(a, b).run(); }
+void second(Alias a, X b) { using Alias = W; api::make(b, a).run(); }
+void local(W a) { using Alias = W; Alias b; api::make(a, b).run(); }
+void outer(W a, Alias b) { api::make(b, a).run(); }`,
+  });
+
+  it('looks up a variable’s type where the variable was declared', () => {
+    expect(callTargets(result()).filter(([, target]) => target.startsWith('Method:'))).toEqual([
+      ['first', 'Method:main.cpp:X.run#0'],
+      ['local', 'Method:main.cpp:W.run#0'],
+      ['second', 'Method:main.cpp:X.run#0'],
     ]);
   });
 });

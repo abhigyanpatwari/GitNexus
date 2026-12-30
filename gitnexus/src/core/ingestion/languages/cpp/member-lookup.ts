@@ -24,7 +24,11 @@ import {
 import { findReceiverTypeBinding, isClassLike } from '../../scope-resolution/scope/walkers.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { parameterShapeIdTag } from '../../utils/method-props.js';
-import { syntaxOffsets, withoutTypeComments } from '../../utils/type-parameters.js';
+import {
+  parseTypeParameterList,
+  syntaxOffsets,
+  withoutTypeComments,
+} from '../../utils/type-parameters.js';
 import { cppInlineNamespaceNames } from './adl.js';
 import { cppArityCompatibility } from './arity.js';
 import { computeCppDeclarationArity, findFuncDeclarator } from './arity-metadata.js';
@@ -38,6 +42,8 @@ import {
   type CppTemplateFacts,
 } from './template-parameters.js';
 import {
+  baseParameterBindings,
+  sameDeducedType,
   sameTemplateArguments,
   specializedBase,
   templateArgumentKeys,
@@ -58,6 +64,7 @@ import {
   cppConstraintCompatibility,
   cppDeducedTemplateArgument,
   cppTemplateArgumentUses,
+  type CppSameType,
 } from './constraint-filter.js';
 import { preferCppConstraint } from './constraint-order.js';
 import {
@@ -743,6 +750,7 @@ function matchesBaseArguments(
   scopes: ScopeResolutionIndexes,
   shapes?: ArgumentShapes,
 ) {
+  actual = baseParameterBindings(target, actual, argumentsOf, shapes, cppTemplateFacts);
   if (!actual) return false;
   const parameters = cppTemplateFacts(target)?.parameterSlots ?? target.typeParameters ?? [];
   const arity = site.arity ?? site.argumentTypes?.length ?? 0;
@@ -765,10 +773,11 @@ function matchesBaseArguments(
         return false;
     }
   }
+  const sameType: CppSameType = (a, b) => sameDeducedType(argumentsOf, site, scopes, a, b);
   return (
     checked &&
     !method.typeParameters?.some(
-      ({ name }) => cppDeducedTemplateArgument(name, signature, site) === null,
+      ({ name }) => cppDeducedTemplateArgument(name, signature, site, sameType) === null,
     )
   );
 }
@@ -791,7 +800,12 @@ export function cppMatchesClassTemplate(
   scopes: ScopeResolutionIndexes,
   resolve: ResolveArgument,
   access: CppAccessContext,
-): (BaseAccess & { readonly selected?: SymbolDefinition }) | undefined {
+):
+  | (BaseAccess & {
+      readonly selected?: SymbolDefinition;
+      readonly acceptsMethod?: (method: SymbolDefinition) => boolean;
+    })
+  | undefined {
   const { target, qualifier, declaring, candidates, applied, enclosingArguments, method } = base;
   const written = applied || !qualifier ? undefined : templateArgumentsOf(qualifier);
   if (!canMatchBaseTemplate(base, written)) return;
@@ -807,9 +821,9 @@ export function cppMatchesClassTemplate(
     CPP_FUNDAMENTAL_POINTEE.test(written.slice(1, -1))
   )
     return baseAccess(receiver.nodeId, target.nodeId, access);
-  const shapes: ArgumentShapes | undefined =
-    applied?.shapes ??
-    (method || candidates || receiver.typeParameters?.length ? new Map() : undefined);
+  // A written qualifier can already name the partial specialization.
+  // Keep the shape of its arguments even without a candidate search.
+  const shapes: ArgumentShapes = applied?.shapes ?? new Map();
   const argumentsOf =
     applied?.argumentsOf ?? templateArgumentKeys(scopes, resolve, cppTemplateFacts, shapes);
   const initial = receiverTemplateArguments(receiver, site, scopes, resolve, argumentsOf, shapes);
@@ -837,14 +851,9 @@ export function cppMatchesClassTemplate(
     wanted,
     enclosing: enclosingArguments?.map((args) => argumentsOf(undefined, args, declaring, initial)),
   };
-  if (!candidates || !shapes)
-    return inspectBasePaths(receiver.nodeId, target.nodeId, access, undefined, template);
-  const selected = specializedBase(
-    target,
-    candidates,
-    { wanted, argumentsOf, shapes },
-    cppTemplateFacts,
-  );
+  const selected = candidates
+    ? specializedBase(target, candidates, { wanted, argumentsOf, shapes }, cppTemplateFacts)
+    : target;
   if (!selected) return;
   // A base introduced through an alias has an edge to the selected
   // declaration. Direct template-ids can still have an edge to the primary.
@@ -852,7 +861,13 @@ export function cppMatchesClassTemplate(
     ? selected.nodeId
     : target.nodeId;
   const path = inspectBasePaths(receiver.nodeId, id, access, undefined, template);
-  return path && { ...path, selected };
+  // Qualified lookup starts at the selected class, so it bypasses the
+  // ordinary inherited-method check. Retain the arguments of this path.
+  const acceptsMethod = (member: SymbolDefinition) =>
+    member.ownerId !== selected.nodeId ||
+    !dependsOnAliasedBase(receiver.nodeId, member, scopes) ||
+    matchesBaseArguments(selected, member, site, wanted, argumentsOf, scopes, shapes);
+  return path && { ...path, selected, acceptsMethod };
 }
 
 type CppMemberSelection = ReceiverMemberResolution & {
@@ -1003,22 +1018,40 @@ function fixedAliasArity(alias: SyntaxNode, template: SyntaxNode) {
   return templateParameterFacts(template, names);
 }
 
+// The grammar can recover "class U = T*&" as an unnamed non-type
+// parameter with an error at "= T". Read its full type default, just as
+// the declaration's typeParameters do, before checking explicit arity.
+function pointerTypeDefault(param: SyntaxNode) {
+  if (!param.hasError || param.type !== 'parameter_declaration') return;
+  if (param.childForFieldName('declarator')?.type !== 'abstract_pointer_declarator') return;
+  const kind = param.childForFieldName('type')?.type;
+  if (kind !== 'class_specifier' && kind !== 'dependent_type') return;
+  const slot = parseTypeParameterList('<' + param.text + '>')?.[0];
+  if (slot?.defaultType) return slot;
+}
+
 /** Only ordinary, fixed arities can be checked without instantiation. */
 function templateParameterFacts(template: SyntaxNode, target: string | ReadonlySet<string>) {
   if (directChildOfType(template, 'requires_clause')) return;
   const params = template.childForFieldName('parameters')?.namedChildren;
   if (!params) return;
+  const parameterSlots = cppParameterSlots(params);
   const parameterKinds: ReturnType<typeof parameterKind>[] = [];
   let required = 0;
   for (const param of params) {
     if (param.type === 'comment') continue;
     if (!permitsFixedTarget(param, target)) return;
+    const recovered = parameterSlots && pointerTypeDefault(param);
+    if (recovered) {
+      parameterSlots[parameterKinds.length] = recovered;
+      parameterKinds.push('type');
+      continue;
+    }
     parameterKinds.push(parameterKind(param));
     if (!param.type.startsWith('optional_')) required++;
   }
   const total = parameterKinds.length;
   if (!total) return;
-  const parameterSlots = cppParameterSlots(params);
   return {
     parameterKinds,
     ...(parameterSlots && { parameterSlots }),

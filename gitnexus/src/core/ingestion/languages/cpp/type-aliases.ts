@@ -42,6 +42,7 @@ import {
   cppIncludeClosure,
   createIncludeClosure,
 } from './include-closure.js';
+import type { CppDeduction } from './constraint-filter.js';
 import { isCppInlineNamespaceScope } from './inline-namespaces.js';
 import {
   CPP_FUNDAMENTAL_POINTEE,
@@ -53,19 +54,24 @@ import {
 import type { CppParameterKind } from './integer-literal.js';
 import { mayContainCppCv } from './template-parameters.js';
 import {
+  argumentTerms,
   registerPositionalClass,
+  sameDeducedType,
   sameTemplateArguments,
   specializedBase,
   templateArgumentKeys,
   type ArgumentShapes,
   type BoundTemplate,
 } from './base-template-arguments.js';
-import { parseCppTypeTerm, type CppTypeTerm } from './template-specialization.js';
+import {
+  canonicalCppTypeTerm,
+  parseCppTypeTerm,
+  type CppTypeTerm,
+} from './template-specialization.js';
 import {
   bindCppClassFriends,
   bindCppMemberUsings,
   type CppAccessContext,
-  type BaseAccess,
   type QualifiedBaseTemplate,
   cppCanNameInheritedAlias,
   cppHasQualifiedFriends,
@@ -1637,6 +1643,18 @@ function templateBindings(
   return { shapes, argumentsOf };
 }
 
+/** A qualified factory still deduces its arguments in the caller's scope. */
+export function cppSameFactoryArgument(
+  left: CppDeduction,
+  right: CppDeduction,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+) {
+  const index = byPass.get(scopes);
+  if (!index) return left.type === right.type ? left : undefined;
+  return sameDeducedType(templateBindings(index, site).argumentsOf, site, scopes, left, right);
+}
+
 // A direct receiver such as Box<Value<1>> can match Box<Alias<N>>.
 // Bind arguments only for a possible alias or an omitted default.
 export function cppAliasSpecializationMatcher(
@@ -1891,19 +1909,22 @@ function baseArgumentSpellings(
 ) {
   const keys = bound.argumentsOf(undefined, '<' + candidates.join(',') + '>');
   if (!keys) return null;
+  // Wrapped<T> = Base<T*> supplies T but the base needs T*. Qualify each
+  // declaration in the bound type before looking it up in the derived class.
+  const terms = argumentTerms(bound.wanted, bound.shapes, (id) => {
+    const type = index.scopes.defs.get(id);
+    return type?.qualifiedName ? '::' + definitionQualifiedName(type).replaceAll('.', '::') : id;
+  });
   const result: string[] = [];
-  for (const arg of bound.wanted) {
+  for (const [i, arg] of bound.wanted.entries()) {
     if (!arg) return null;
-    // The hierarchy rebinds arguments in the derived class. Qualify a
-    // declaration-scoped name and verify that it still selects the same type.
-    const type = index.scopes.defs.get(arg.id);
-    if (type?.qualifiedName) {
-      const name = '::' + definitionQualifiedName(type).replaceAll('.', '::');
-      const spelling = arg.cv === 'none' ? name : arg.cv + ' ' + name;
-      if (sameTemplateArguments([arg], bound.argumentsOf(undefined, '<' + spelling + '>'))) {
-        result.push(spelling);
-        continue;
-      }
+    const spelling = terms && canonicalCppTypeTerm(terms[i]);
+    if (
+      spelling &&
+      sameTemplateArguments([arg], bound.argumentsOf(undefined, '<' + spelling + '>'))
+    ) {
+      result.push(spelling);
+      continue;
     }
     const slot = keys.findIndex((key) => sameTemplateArguments([arg], [key]));
     if (slot < 0) return null;
@@ -2429,7 +2450,7 @@ export function cppQualifiedMemberOwner(
     !scopes.methodDispatch.mroFor(owner.nodeId).includes(target.nodeId)
   )
     return;
-  let specialization: BaseAccess | undefined;
+  let specialization: ReturnType<typeof cppMatchesClassTemplate>;
   if (applied) {
     const matched = cppMatchesClassTemplate(
       owner,

@@ -1,10 +1,12 @@
-import type { SymbolDefinition, TypeRef } from 'gitnexus-shared';
+import type { ReferenceSite, SymbolDefinition, TypeRef } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import { findReceiverTypeBinding } from '../../scope-resolution/scope/walkers.js';
 import {
   parameterDelimiters,
   syntaxOffsets,
   withoutTypeComments,
 } from '../../utils/type-parameters.js';
+import type { CppDeduction } from './constraint-filter.js';
 import { combineCppCv, type CppImplicitObject } from './implicit-object.js';
 import {
   boundIntegerId,
@@ -16,6 +18,7 @@ import {
 import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
 import { mayContainCppCv, type CppTemplateFacts } from './template-parameters.js';
 import {
+  canUnifyTermSequence,
   matchCppSpecializationTerms,
   parseCppTypeTerm,
   specializationPatterns,
@@ -198,6 +201,7 @@ export function templateArgumentKeys(
     origin?: Origin,
     actual?: ArgumentList,
     argumentOrigins?: TypeRef['typeArgs'],
+    resolveName = resolve,
   ): (Argument | undefined)[] | undefined {
     const parsed = typeof list === 'string' ? parseArguments(list, scopes) : list;
     if (!parsed) return;
@@ -209,7 +213,7 @@ export function templateArgumentKeys(
       if (VALUE_ARGUMENT.test(name)) return { id: name, cv: 'none', isValue: true };
       const position = params?.findIndex((param) => param.name === name) ?? -1;
       if (position >= 0) return actual?.[position];
-      const resolved = resolve(name, at);
+      const resolved = resolveName(name, at);
       if (!resolved) return;
       return typeof resolved === 'string' ? { id: resolved, cv: 'none' } : aliasArgument(resolved);
     }
@@ -225,7 +229,7 @@ export function templateArgumentKeys(
         case 'named':
           return qualify(lookup(qualifiedName(term), at), term.cv);
         case 'app': {
-          const template = resolve(qualifiedName(term), at, 'template');
+          const template = resolveName(qualifiedName(term), at, 'template');
           if (!template) return;
           const owner = typeof template === 'string' ? scopes.defs.get(template) : template;
           const args = complete(owner, keys(term.args, at, nestedOrigins(at)));
@@ -325,11 +329,12 @@ export function templateArgumentKeys(
     list: string | readonly CppTypeTerm[] | undefined,
     origin?: Origin,
     actual?: ArgumentList,
+    resolveName?: ResolveArgument,
   ): ArgumentList | undefined => {
     if (!list) return;
     // With no owner the list can wrap the receiver itself, <Alias<T>>.
     // Alias belongs to the root reference and only T uses typeArgs[0].
-    const args = substitute(list, origin, actual, owner && nestedOrigins(origin));
+    const args = substitute(list, origin, actual, owner && nestedOrigins(origin), resolveName);
     return args && complete(owner, args);
   };
 }
@@ -353,10 +358,41 @@ export function sameTemplateArguments(wanted: ArgumentList, actual?: ArgumentLis
   );
 }
 
-// Only a class with visible specializations needs a structural comparison.
-// Keep interned class identities and bound the walk even for an alias that
-// repeatedly doubles its argument (Pair<T, T>).
-function argumentTerms(args: ArgumentList, shapes: ArgumentShapes) {
+// Each spelling must resolve to one type in the same interning table.
+// In particular, two failed lookups cannot establish equality.
+export function sameDeducedType(
+  argumentsOf: BoundTemplate['argumentsOf'],
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  left: CppDeduction,
+  right: CppDeduction,
+) {
+  function bind({ type, index }: CppDeduction) {
+    const source = site.argumentDetails?.[index]?.lookup;
+    const origin =
+      source &&
+      findReceiverTypeBinding(site.inScope, source.name, scopes, { position: site.atRange });
+    if (source && !origin) return;
+    return argumentsOf(undefined, '<' + type + '>', origin);
+  }
+  if (left.type === right.type && !site.argumentDetails) return left;
+  const wanted = bind(left);
+  if (wanted?.length !== 1 || !sameTemplateArguments(wanted, bind(right))) return;
+  // A local alias may have hidden either spelling since the declaration.
+  for (const candidate of [left, right]) {
+    if (sameTemplateArguments(wanted, argumentsOf(undefined, '<' + candidate.type + '>')))
+      return candidate;
+  }
+}
+
+// Specializations compare interned identities. A base alias can instead
+// request spellings to rebind in the derived class. Bound the walk even
+// for an alias that repeatedly doubles its argument (Pair<T, T>).
+export function argumentTerms(
+  args: ArgumentList,
+  shapes: ArgumentShapes,
+  nameOf: (id: string) => string = (id) => id,
+) {
   let remaining = MAX_DECLARATION_EXPANSIONS;
   function term(arg: Argument): CppTypeTerm | undefined {
     if (--remaining < 0) return;
@@ -368,7 +404,7 @@ function argumentTerms(args: ArgumentList, shapes: ArgumentShapes) {
     const cv = new Set<CvFlag>();
     if (arg.cv.includes('const')) cv.add('const');
     if (arg.cv.includes('volatile')) cv.add('volatile');
-    if (!shape) return { kind: 'named', name: arg.id, qualifier: '', cv };
+    if (!shape) return { kind: 'named', name: nameOf(arg.id), qualifier: '', cv };
     const first = shape.args[0];
     if (first && shape.name === '[]') {
       const element = term({ id: first.id, cv: arg.cv });
@@ -379,7 +415,7 @@ function argumentTerms(args: ArgumentList, shapes: ArgumentShapes) {
       return pointee && { kind: 'pointer', pointee, cv };
     }
     const nested = list(shape.args);
-    return nested && { kind: 'app', name: shape.name, qualifier: '', args: nested, cv };
+    return nested && { kind: 'app', name: nameOf(shape.name), qualifier: '', args: nested, cv };
   }
   function list(items: ArgumentList): CppTypeTerm[] | undefined {
     const terms: CppTypeTerm[] = [];
@@ -393,6 +429,54 @@ function argumentTerms(args: ArgumentList, shapes: ArgumentShapes) {
   return list(args);
 }
 
+function specializationTerms(
+  def: SymbolDefinition,
+  paramNames: ReadonlySet<string> | undefined,
+  primary: SymbolDefinition | undefined,
+  argumentsOf: BoundTemplate['argumentsOf'],
+  shapes: ArgumentShapes,
+  facts: (owner: SymbolDefinition) => CppTemplateFacts | undefined,
+) {
+  const args = def.templateArguments;
+  // Plain explicit specializations need no extra declaration lookup.
+  const info = paramNames || args?.some(mayContainCppCv) ? facts(def) : undefined;
+  // A pattern variable keeps its kind when an alias substitutes it.
+  const params = def.typeParameters?.map(({ name }, i): Argument => {
+    const kind = info?.parameterKinds?.[i];
+    return { id: name, cv: 'none', isValue: kind && kind !== 'type' ? true : undefined };
+  });
+  const list = info?.specializationArguments ?? (args && specializationPatterns(args, paramNames));
+  const bound = argumentsOf(primary, list, def, params);
+  return bound && argumentTerms(bound, shapes);
+}
+
+// Base<Token*> identifies the subobject. A method declared by Base<U*>
+// instead sees U = Token. Deduce the whole pattern before reading any slot.
+export function baseParameterBindings(
+  target: SymbolDefinition,
+  actual: ArgumentList | undefined,
+  argumentsOf: BoundTemplate['argumentsOf'],
+  shapes: ArgumentShapes | undefined,
+  facts: (owner: SymbolDefinition) => CppTemplateFacts | undefined,
+) {
+  if (!target.templateArguments || !target.typeParameters?.length) return actual;
+  if (!actual || !shapes) return;
+  const names = new Set(target.typeParameters.map((p) => p.name));
+  const patterns = specializationTerms(target, names, undefined, argumentsOf, shapes, facts);
+  const args = argumentTerms(actual, shapes);
+  const bindings = new Map<string, CppTypeTerm>();
+  if (!patterns || !args || !canUnifyTermSequence(patterns, args, names, false, bindings)) return;
+  const terms: CppTypeTerm[] = [];
+  for (const { name } of target.typeParameters) {
+    const term = bindings.get(name);
+    if (!term) return;
+    terms.push(term);
+  }
+  // These leaves already carry definition IDs. Intern the compounds in
+  // the same table without looking up those IDs as source spellings.
+  return argumentsOf(undefined, terms, undefined, undefined, (id) => id);
+}
+
 export function specializedBase(
   primary: SymbolDefinition,
   candidates: readonly SymbolDefinition[],
@@ -403,18 +487,7 @@ export function specializedBase(
   if (!terms) return;
   let incomplete = false;
   const match = matchCppSpecializationTerms(candidates, terms, (def, paramNames) => {
-    const args = def.templateArguments;
-    // Plain explicit specializations need no extra declaration lookup.
-    const info = paramNames || args?.some(mayContainCppCv) ? facts(def) : undefined;
-    // A pattern variable keeps its kind when an alias substitutes it.
-    const params = def.typeParameters?.map(({ name }, i): Argument => {
-      const kind = info?.parameterKinds?.[i];
-      return { id: name, cv: 'none', isValue: kind && kind !== 'type' ? true : undefined };
-    });
-    const list =
-      info?.specializationArguments ?? (args && specializationPatterns(args, paramNames));
-    const bound = argumentsOf(primary, list, def, params);
-    const patterns = bound && argumentTerms(bound, shapes);
+    const patterns = specializationTerms(def, paramNames, primary, argumentsOf, shapes, facts);
     if (!patterns) incomplete = true;
     return patterns;
   });

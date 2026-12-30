@@ -773,14 +773,14 @@ function substituteSkolems(
   }
 }
 
-function canUnifyTermSequence(
+export function canUnifyTermSequence(
   patterns: readonly CppTypeTerm[],
   args: readonly CppTypeTerm[],
   paramNames: ReadonlySet<string>,
   adjustCallParam: boolean,
+  bindings = new Map<string, CppTypeTerm>(),
 ): boolean {
   if (patterns.length !== args.length) return false;
-  const bindings = new Map<string, CppTypeTerm>();
   for (let i = 0; i < patterns.length; i++) {
     if (!unifyTerms(patterns[i], args[i], paramNames, bindings, adjustCallParam)) {
       return false;

@@ -62,6 +62,7 @@ import {
   cppAliasSpecializationMatcher,
   cppNamespaceAliasCall,
   cppReturnTypeAlias,
+  cppSameFactoryArgument,
   cppQualifiedMemberOwner,
   cppUniqueUsingBase,
   cppAccessCaller,
@@ -137,6 +138,7 @@ const qualifiedLookup = {
   namespaceAlias: cppNamespaceAliasCall,
   typeNameAt: cppTypeNameAt,
   factoryTypeArgument: cppFactoryTypeArgument,
+  sameFactoryArgument: cppSameFactoryArgument,
 };
 
 /**
@@ -437,6 +439,8 @@ export const cppScopeResolver: ScopeResolver = {
     const member = resolveCppReceiverMember(base, name, site, scopes, model, cppUniqueUsingBase);
     if (!member && qualified) return { kind: 'unknown', candidateIds: [] };
     if (member?.kind !== 'resolved' || (!qualified && !member.foundIn)) return member;
+    if (site.arity && qualified?.specialization?.acceptsMethod?.(member.definition) === false)
+      return { kind: 'unknown', candidateIds: [member.definition.nodeId] };
     return cppCanAccessQualifiedMember(
       owner.nodeId,
       base.nodeId,

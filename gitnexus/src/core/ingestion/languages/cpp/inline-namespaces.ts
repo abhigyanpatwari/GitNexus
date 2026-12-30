@@ -62,7 +62,7 @@ import {
   cppStandardFactory,
 } from './interpret.js';
 import { cppHeaderVisibleBefore, cppIncludeClosure } from './include-closure.js';
-import type { cppNamespaceAliasCall } from './type-aliases.js';
+import type { cppNamespaceAliasCall, cppSameFactoryArgument } from './type-aliases.js';
 
 interface RangeKey {
   readonly startLine: number;
@@ -603,6 +603,7 @@ interface QualifiedLookup {
   readonly namespaceAlias: typeof cppNamespaceAliasCall;
   readonly typeNameAt: typeof cppTypeNameAt;
   readonly factoryTypeArgument: typeof cppFactoryTypeArgument;
+  readonly sameFactoryArgument: typeof cppSameFactoryArgument;
 }
 
 /** Keep the whole written qualifier when the capture names this member.
@@ -746,7 +747,7 @@ export function resolveCppQualifiedCallee(
   );
   if (producer === 'ambiguous' || !producer) return;
   const owner = pass.index.ownerScopeByDefId.get(producer.nodeId);
-  return owner ? factoryResult(producer, owner, parts.member, site, lookup) : producer;
+  return owner ? factoryResult(producer, owner, parts.member, site, lookup, scopes) : producer;
 }
 
 // A name-keyed type binding cannot hold two return types for make.
@@ -757,6 +758,7 @@ function factoryResult(
   member: string,
   site: ReferenceSite,
   lookup: QualifiedLookup,
+  scopes: ScopeResolutionIndexes,
 ) {
   if (!producer.returnType || producer.returnType === 'auto') return producer;
   const declared: TypeRef = {
@@ -772,6 +774,7 @@ function factoryResult(
     typeApplicationArguments(member) ?? [],
     declared,
     site,
+    (a, b) => lookup.sameFactoryArgument(a, b, site, scopes),
   );
   if (returnAnnotation) return { ...producer, returnAnnotation };
 }

@@ -1106,12 +1106,12 @@ describe('C++ pointer parameter — declared spelling', () => {
 });
 
 describe('C++ factory template arguments', () => {
-  it('keeps the substituted pointer and its origin through chained defaults', () => {
+  it.each(['T*', 'T*&', 'T*&&'])('keeps the origin of %s across defaults', (type) => {
     const file = extractParsedFile(
       cppProvider,
       `struct Widget {};
 template<class> struct Box {};
-template<class T, class U = T*, class V = U, class W = Box<T*>> V make();
+template<class T, class U = ${type}, class V = U, class W = Box<T*>> V make();
 void f() { make<Widget>(); }`,
       'defaults.cpp',
     );

@@ -24,7 +24,7 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { classifyCppParameterType } from './arity-metadata.js';
-import { cppDeducedTemplateArgument } from './constraint-filter.js';
+import { cppDeducedTemplateArgument, type CppSameType } from './constraint-filter.js';
 import { normalizeCppTypeName } from './interpret.js';
 import { compareCppConversions, cppStandardConversionRank } from './standard-conversions.js';
 import { characterLiteralType, stringLiteralElementType } from './string-literal.js';
@@ -1557,7 +1557,7 @@ function factoryDefaultRef(
   origins: ReadonlyMap<string, TypeRef>,
 ): TypeRef {
   const normalized = (text: string) => normalizeCppTypeName(text, { preserveGlobal: true });
-  const original = normalized(raw);
+  const original = normalized(stripReferenceSuffix(raw));
   // The origin supplies the lookup scope, but a default such as U = T*
   // adds indirection to the expression even when T itself is a value.
   const declaredSpelling = stripReferenceSuffix(spelling);
@@ -1592,6 +1592,7 @@ export function cppFactoryTypeArgument(
   explicit: readonly string[],
   declared: TypeRef,
   site: ReferenceSite,
+  sameType?: CppSameType,
 ): TypeRef | undefined {
   const parameters = producer.typeParameters;
   if (!parameters?.length) return declared;
@@ -1601,7 +1602,7 @@ export function cppFactoryTypeArgument(
   const origins = new Map<string, TypeRef>();
   const caller = { ...declared, declaredAtScope: site.inScope, lookupPosition: site.atRange };
   for (const [i, { name, defaultType }] of parameters.entries()) {
-    const supplied = explicit[i] ?? cppDeducedTemplateArgument(name, producer, site);
+    const supplied = explicit[i] ?? cppDeducedTemplateArgument(name, producer, site, sameType);
     const argument = factoryArgumentSpelling(supplied, defaultType, names, bindings);
     if (!argument) continue;
     const { raw, spelling } = argument;

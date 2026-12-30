@@ -410,9 +410,11 @@ function usingTarget(
   };
   while (true) {
     const unnamed = prefix ? prefix + '.' + CPP_UNNAMED_NAMESPACE : CPP_UNNAMED_NAMESPACE;
-    const direct = opened(prefix);
-    const target = direct === undefined ? opened(unnamed) : direct;
-    if (target !== undefined) return target ?? undefined;
+    // An unresolved alias (null) still hides the next scope.
+    for (const parent of [prefix, unnamed]) {
+      const target = opened(parent);
+      if (target !== undefined) return target ?? undefined;
+    }
     if (prefix === '') return;
     prefix = prefix.slice(0, Math.max(0, prefix.lastIndexOf('.')));
   }
