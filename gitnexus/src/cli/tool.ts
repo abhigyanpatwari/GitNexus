@@ -22,6 +22,7 @@ import { cliError, cliErrorKey, cliWarnKey } from './cli-message.js';
 import { formatDetectChangesResult } from './detect-changes-format.js';
 import { formatCompactQuery } from './compact-query.js';
 import { t } from './i18n/index.js';
+import { resolveRepoOption } from './repo-option.js';
 import { IntegerOptionError, parseIntegerOption } from './int-option.js';
 import {
   ImpactBudgetExceededError,
@@ -235,7 +236,8 @@ export async function queryCommand(
   try {
     // Bind the displayed paths and the query to the same checkout, including
     // when cwd selects one of several registered repositories.
-    const root = compact ? await selectQueryRoot(backend, options.repo, options.branch) : undefined;
+    const repo = await resolveRepoOption(options?.repo);
+    const root = compact ? await selectQueryRoot(backend, repo, options.branch) : undefined;
     if (compact && !root) return;
     const result = await callToolOrError(backend, 'query', {
       // #2175: canonical param is search_query; the backend still accepts legacy "query".
@@ -244,7 +246,7 @@ export async function queryCommand(
       goal: options?.goal,
       limit: compact ? undefined : parseLimit(options?.limit),
       include_content: options?.content ?? false,
-      repo: root ?? options?.repo,
+      repo: root ?? repo,
       branch: options?.branch,
     });
     if (root && !result.error) {
@@ -296,7 +298,7 @@ export async function contextCommand(
     uid,
     file_path: options?.file,
     include_content: options?.content ?? false,
-    repo: options?.repo,
+    repo: await resolveRepoOption(options?.repo),
     branch: options?.branch,
   });
   // Explicit source requests, group replies, errors and ambiguity keep the full contract.
@@ -410,7 +412,7 @@ export async function impactCommand(
       ...(line !== undefined ? { line } : {}),
       maxDepth,
       includeTests: options?.includeTests ?? false,
-      repo: options?.repo,
+      repo: await resolveRepoOption(options?.repo),
       branch: options?.branch,
       limit: parsedLimit,
       offset: parsedOffset,
@@ -468,7 +470,7 @@ export async function cypherCommand(
   const result = await callToolOrError(backend, 'cypher', {
     // #2175: canonical param is statement; the backend still accepts legacy "query".
     statement: query,
-    repo: options?.repo,
+    repo: await resolveRepoOption(options?.repo),
     branch: options?.branch,
   });
   if (limit !== undefined) {
@@ -510,7 +512,7 @@ export async function detectChangesCommand(options?: {
   const result = await callToolOrError(backend, 'detect_changes', {
     scope: selection.scope,
     base_ref: options?.baseRef,
-    repo: options?.repo,
+    repo: await resolveRepoOption(options?.repo),
     branch: options?.branch,
   });
   const coverageStatus = result.process_coverage?.status;
@@ -544,7 +546,7 @@ export async function checkCommand(options?: {
     const backend = await getBackend();
     const result = await backend.callTool('check', {
       cycles: true,
-      repo: options.repo,
+      repo: await resolveRepoOption(options.repo),
       branch: options.branch,
     });
     // A rendering guard, not an exit-code decision — `output()` owns that. An
@@ -636,7 +638,7 @@ export async function traceCommand(
       to_file: options?.toFile,
       maxDepth,
       includeTests: options?.includeTests ?? false,
-      repo: options?.repo,
+      repo: await resolveRepoOption(options?.repo),
       branch: options?.branch,
     });
     output(result);
