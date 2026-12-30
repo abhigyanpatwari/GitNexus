@@ -91,7 +91,7 @@ python run_eval.py matrix -m claude-sonnet -m claude-haiku --modes baseline --mo
 
 ```bash
 # Summary table
-python -m analysis.analyze_results results/
+python -m analysis.analyze_results summary results/
 
 # Compare modes for a specific model
 python -m analysis.analyze_results compare-modes results/ -m claude-sonnet
@@ -99,8 +99,9 @@ python -m analysis.analyze_results compare-modes results/ -m claude-sonnet
 # GitNexus tool usage analysis
 python -m analysis.analyze_results gitnexus-usage results/
 
-# Export as CSV for further analysis
+# Export just the data (empty runs produce a CSV header or an empty JSON object)
 python -m analysis.analyze_results summary results/ --format csv > results.csv
+python -m analysis.analyze_results summary results/ --format json > results.json
 
 # Run official SWE-bench test evaluation
 python -m analysis.analyze_results summary results/ --swebench-eval
