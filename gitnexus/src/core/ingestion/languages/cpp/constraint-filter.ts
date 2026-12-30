@@ -431,9 +431,11 @@ export function conflictingTemplateArguments(
   def: SymbolDefinition,
   site: Callsite & ConstraintContext,
   sameType?: CppSameType,
+  supplied = 0,
 ) {
   if (
     !def.typeParameters?.length ||
+    supplied >= def.typeParameters.length ||
     !site.argumentTypeClasses ||
     !def.parameterTypeClasses?.some((p) => (p.templateArguments?.length ?? 0) > 1)
   )
@@ -449,7 +451,9 @@ export function conflictingTemplateArguments(
     if (common === null) conflict = true;
     return common;
   };
-  for (const { name } of def.typeParameters) {
+  // Only a supplied parameter can convert instead of being deduced.
+  for (let i = supplied; i < def.typeParameters.length; i++) {
+    const { name } = def.typeParameters[i];
     cppDeducedTemplateArgument(name, def, site, compare);
     if (conflict) return true;
   }
@@ -606,7 +610,17 @@ function nestedArgument(
   if (!pattern || !actual || Math.max(pattern.length, actual.length) > MAX_CPP_TEMPLATE_ARG_LENGTH)
     return;
   const bindings = new Map<string, CppTypeTerm>();
-  if (!unifyCppTypePattern(pattern, actual, names, bindings)) return;
+  // A repeated parameter can occur twice inside the same argument.
+  // Compare before unification loses the reason it failed (mismatch
+  // versus missing type evidence). Both spellings come from this argument.
+  const matched = unifyCppTypePattern(pattern, actual, names, bindings, {
+    sameBinding: (a, b) =>
+      !!sameType?.(
+        { type: canonicalCppTypeTerm(a), index },
+        { type: canonicalCppTypeTerm(b), index },
+      ),
+  });
+  if (!matched) return;
   const bound = bindings.get(name);
   return bound && canonicalCppTypeTerm(bound);
 }

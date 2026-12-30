@@ -786,14 +786,44 @@ describe('C++ qualification conversion through pointer levels ([conv.qual], g++ 
     expect(cls('int const * volatile *').cvLevels).toEqual(['const', 'volatile']);
     expect(cls('const int* const* const').cvLevels).toEqual(['const', 'const']);
     expect(cls('int* const* volatile* const').cvLevels).toEqual(['none', 'const', 'volatile']);
+    expect(cls('int**&').cvLevels).toEqual(['none', 'none']);
+    expect(cls('const int* volatile* const&&')).toMatchObject({
+      cvLevels: ['const', 'volatile'],
+      referenceKind: 'rvalue-ref',
+      pointerCv: 'const',
+    });
     // `cv` is unchanged, so `int* const*` and `const int**` still share it.
     expect(cls('int* const*').cv).toBe('const');
     expect(cls('const int**').cv).toBe('const');
   });
 
-  it('leaves the levels out for shapes that are not a plain pointer chain', () => {
+  it('deduces a nested argument through a reference to a multi-level pointer', () => {
+    const written = 'Wrap<Wrap<T>>**&';
+    const file = extractParsedFile(
+      cppProvider,
+      `template<class T> T make(${written});`,
+      'deduction.cpp',
+    );
+    const make = file?.localDefs.find((d) => d.qualifiedName === 'make');
+    if (!make) throw new Error('Missing make declaration');
+    const param = classifyCppParameterType(written);
+    expect(param).toEqual(make.parameterTypeClasses?.[0]);
+    const deduce = (type: string) =>
+      cppDeducedTemplateArgument(
+        'T',
+        { ...make, parameterTypeClasses: [param] },
+        {
+          arity: 1,
+          argumentTypeClasses: [{ ...classifyCppParameterType(type), valueCategory: 'lvalue' }],
+        },
+      );
+    expect(deduce('Wrap<Wrap<Widget>>**')).toBe('Widget');
+    expect(deduce('const Wrap<Wrap<Widget>>**')).toBeNull();
+    expect(deduce('Wrap<Wrap<Widget>>*')).toBeNull();
+  });
+
+  it('leaves the levels out for shapes without a multi-level pointer chain', () => {
     expect(cls('int*').cvLevels).toBeUndefined();
-    expect(cls('int**&').cvLevels).toBeUndefined();
     expect(cls('int** a[]').cvLevels).toBeUndefined();
     expect(cls('int (**cb)(int)').cvLevels).toBeUndefined();
     expect(cls('std::map<int*, int*> *').cvLevels).toBeUndefined();

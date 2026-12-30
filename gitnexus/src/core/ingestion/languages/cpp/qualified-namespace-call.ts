@@ -9,11 +9,15 @@ import type {
   TypeRef,
 } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import type { QualifiedCallee } from '../../scope-resolution/contract/scope-resolver.js';
 import {
   narrowOverloadCandidatesOrUnknown,
   type OverloadNarrowingHookCtx,
 } from '../../scope-resolution/passes/overload-narrowing.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
+import { maskRawStrings } from './template-parameters.js';
+import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
+import { findReceiverTypeBinding } from '../../scope-resolution/scope/walkers.js';
 import {
   qualifiedDeclarations,
   qualifiedNsMemberIndex,
@@ -23,9 +27,13 @@ import {
 import { CPP_NARROWING_HOOKS } from './overload-hooks.js';
 import { conflictingTemplateArguments, type CppSameType } from './constraint-filter.js';
 import { preferCppConstraint } from './constraint-order.js';
-import { callableRedeclarationSignature, collapseCppRedeclarations } from './callable-bindings.js';
+import {
+  callableRedeclarationSignature,
+  collapseCppRedeclarations,
+  visiblePrototypes,
+} from './callable-bindings.js';
 import { cppArityCompatibility } from './arity.js';
-import { cppIncludeClosure } from './include-closure.js';
+import { cppHeaderVisibleBefore, cppIncludeClosure } from './include-closure.js';
 import type { cppTypeNameAt } from './member-lookup.js';
 import type { cppFactoryTypeArgument } from './ctad.js';
 import {
@@ -40,7 +48,11 @@ import type { cppNamespaceAliasCall, cppSameFactoryArgument } from './type-alias
 // Keep just the call evidence and the existing namespace index for that pass.
 let qualifiedProducers = new WeakMap<
   ScopeResolutionIndexes,
-  { index: QualifiedNsMemberIndex; calls: Map<string, ReferenceSite> }
+  {
+    index: QualifiedNsMemberIndex;
+    calls: Map<string, ReferenceSite>;
+    results: WeakMap<NonNullable<TypeRef['lookupPosition']>, TypeRef>;
+  }
 >();
 
 export function clearCppQualifiedProducers(): void {
@@ -56,11 +68,13 @@ function visibleReturnDeclaration(
   caller: ScopeId | undefined,
   scopes: ScopeResolutionIndexes,
 ): SymbolDefinition {
-  if (caller === undefined || declarations.length < 2) return selected;
+  if (caller === undefined || (declarations.length === 1 && declarations[0] === selected))
+    return selected;
   const file = scopes.scopeTree.getScope(caller)?.filePath;
   if (file === undefined) return selected;
   const visible = cppIncludeClosure(scopes)(file);
-  if (visible.has(selected.filePath)) return selected;
+  if (visible.has(selected.filePath) && declarations.some((d) => d.nodeId === selected.nodeId))
+    return selected;
   const signature = callableRedeclarationSignature(selected, scopes);
   if (!signature) return selected;
   const available = declarations.filter(
@@ -84,6 +98,20 @@ interface QualifiedLookup {
   readonly sameFactoryArgument: typeof cppSameFactoryArgument;
 }
 
+// Split on the masked spelling but look up each argument using the exact
+// literal. An embedded quote must not expose a comma or comment to the
+// shared scanner, and distinct raw strings can have the same length.
+function qualifiedTemplateArguments(member: string) {
+  if (!member.includes('R"')) return typeApplicationArguments(member) ?? [];
+  const { spelling, masked } = maskRawStrings(member);
+  let start = masked.indexOf('<') + 1;
+  return (typeApplicationArguments(masked) ?? []).map((argument) => {
+    const offset = masked.indexOf(argument, start);
+    start = offset + argument.length;
+    return spelling.slice(offset, start);
+  });
+}
+
 /** Keep the whole written qualifier when the capture names this member.
  * An explicit template argument list excludes non-template overloads. */
 function qualifiedCallSpelling(receiver: string, member: string, raw?: string) {
@@ -94,8 +122,43 @@ function qualifiedCallSpelling(receiver: string, member: string, raw?: string) {
     written.member.slice(member.length).trimStart().startsWith('<');
   return {
     receiver: written.member === member || explicit ? written.receiver : receiver,
-    explicit: explicit ? (typeApplicationArguments(written.member) ?? []) : undefined,
+    explicit: explicit ? qualifiedTemplateArguments(written.member) : undefined,
   };
+}
+
+// Defaults may be split across prototypes. Start from the declaration
+// supplying the first omitted argument so its names stay in scope. A later
+// slot can forward an earlier parameter even if the prototypes rename it.
+function inheritedTemplateDefaults(
+  members: readonly SymbolDefinition[],
+  supplied: number,
+  caller: Scope,
+  position: Range,
+  scopes: ScopeResolutionIndexes,
+) {
+  return members.map((def) => {
+    const params = def.typeParameters;
+    if (!params?.[supplied]?.defaultType || !params.slice(supplied).some((p) => !p.defaultType))
+      return def;
+    const signature = callableRedeclarationSignature(def, scopes);
+    if (!signature) return def;
+    const same = members.filter(
+      (other) => callableRedeclarationSignature(other, scopes) === signature,
+    );
+    const visible = visiblePrototypes(same, scopes, { filePath: caller.filePath, position });
+    const typeParameters = params.map((param, i) => {
+      if (i < supplied || param.defaultType) return param;
+      for (const previous of visible) {
+        const source = previous.typeParameters;
+        const value = source?.[i]?.defaultType;
+        if (!value || !source) continue;
+        const slot = source.findIndex((p) => p.name === value);
+        if (slot >= 0 && slot < i) return { ...param, defaultType: params[slot].name };
+      }
+      return param;
+    });
+    return { ...def, typeParameters };
+  });
 }
 
 // An empty call cannot deduce a missing parameter. An explicit template
@@ -103,7 +166,9 @@ function qualifiedCallSpelling(receiver: string, member: string, raw?: string) {
 function acceptsExplicitArguments(
   def: SymbolDefinition,
   explicit: readonly string[] | undefined,
-  arity: number | undefined,
+  site: QualifiedCallsite | undefined,
+  caller: Scope | undefined,
+  scopes: ScopeResolutionIndexes,
   lookup?: QualifiedLookup,
 ) {
   if (!def.typeParameters?.length && !def.templateConstraints) return explicit === undefined;
@@ -113,7 +178,24 @@ function acceptsExplicitArguments(
   const args = explicit ?? [];
   if (args.length > facts.templateArity) return false;
   const required = facts.requiredTemplateArity ?? facts.templateArity;
-  if ((arity ?? def.parameterCount) === 0 && args.length < required) return false;
+  if ((site?.arity ?? def.parameterCount) === 0 && args.length < facts.templateArity) {
+    const params = facts.parameterSlots ?? def.typeParameters;
+    if (
+      params?.length === facts.templateArity
+        ? params.slice(args.length).some((p) => !p.defaultType)
+        : args.length < required
+    )
+      return false;
+    // The declaration providing an omitted argument has to be visible now.
+    if (caller && site?.atRange && at) {
+      if (caller.filePath === def.filePath) {
+        if (compareStart(at, site.atRange) > 0) return false;
+      } else if (
+        !cppHeaderVisibleBefore(scopes, caller.filePath, site.atRange.startLine, def.filePath)
+      )
+        return false;
+    }
+  }
   return args.every((arg, i) =>
     facts.parameterKinds?.[i] === 'type'
       ? !CPP_VALUE_ARGUMENT_PREFIX.test(arg)
@@ -188,7 +270,53 @@ export function populateCppQualifiedProducers(
     const scope = scopes.scopeTree.getScope(id);
     if (scope) indexBoundProducers(scope, sites, calls);
   }
-  if (calls.size) qualifiedProducers.set(scopes, { index: qualifiedNsMemberIndex(files), calls });
+  if (calls.size)
+    qualifiedProducers.set(scopes, {
+      index: qualifiedNsMemberIndex(files),
+      calls,
+      results: new WeakMap(),
+    });
+}
+
+/** The compound receiver lookup returns a class. Keep the expression type
+ * at that same member site for the access operator and object qualifiers. */
+export function cppQualifiedResultAt(site: ReferenceSite, scopes: ScopeResolutionIndexes) {
+  return qualifiedProducers.get(scopes)?.results.get(site.atRange);
+}
+
+export function cppIndexedFactory(
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  lookup: QualifiedLookup,
+) {
+  if (site.callForm !== 'member') return;
+  const chain = decodeReceiverChain(site.receiverChain);
+  const index = chain?.steps.at(-1);
+  if (!chain || chain.truncated || index?.kind !== 'index' || index.operand?.kind === 'rejected')
+    return;
+  let type: TypeRef | undefined;
+  if (chain.steps.length === 1) {
+    // A stored result already carries the substituted return annotation.
+    type = findReceiverTypeBinding(site.inScope, chain.baseReceiverName, scopes, {
+      position: site.atRange,
+    });
+  } else if (chain.steps.length === 2 && chain.steps[0].kind === 'call') {
+    const producer = qualifiedProducers
+      .get(scopes)
+      ?.calls.get(producerKey(site.inScope, site.atRange));
+    if (!producer || producer.name !== chain.steps[0].name) return;
+    const callee =
+      producer.rawQualifiedName ?? producer.explicitReceiver?.name + '::' + producer.name;
+    type = resolveCppQualifiedCallee(
+      callee,
+      site.inScope,
+      scopes,
+      producer.atRange,
+      lookup,
+    )?.returnAnnotation;
+  }
+  if (type?.source === 'return-annotation' && type.declaredSpelling)
+    return { type, written: type.declaredSpelling, operand: index.operand };
 }
 
 export function resolveCppQualifiedCallee(
@@ -197,7 +325,7 @@ export function resolveCppQualifiedCallee(
   scopes: ScopeResolutionIndexes,
   position: TypeRef['lookupPosition'],
   lookup: QualifiedLookup,
-) {
+): QualifiedCallee | undefined {
   if (!position || !callee.includes('::')) return;
   const pass = qualifiedProducers.get(scopes);
   const site = pass?.calls.get(producerKey(caller, position));
@@ -225,7 +353,11 @@ export function resolveCppQualifiedCallee(
   );
   if (producer === 'ambiguous' || !producer) return;
   const owner = pass.index.ownerScopeByDefId.get(producer.nodeId);
-  return owner ? factoryResult(producer, owner, parts.member, site, lookup, scopes) : producer;
+  const selected: QualifiedCallee | undefined = owner
+    ? factoryResult(producer, owner, parts.member, site, lookup, scopes)
+    : producer;
+  if (selected?.returnAnnotation) pass.results.set(position, selected.returnAnnotation);
+  return selected;
 }
 
 // A name-keyed type binding cannot hold two return types for make.
@@ -241,6 +373,7 @@ function factoryResult(
   if (!producer.returnType || producer.returnType === 'auto') return producer;
   const declared: TypeRef = {
     rawName: normalizeCppTypeName(producer.returnType, { preserveGlobal: true }),
+    declaredSpelling: producer.returnType,
     declaredAtScope: owner,
     bindingRange: producer.declarationRange,
     lookupPosition: producer.declarationRange,
@@ -249,7 +382,7 @@ function factoryResult(
   };
   const returnAnnotation = lookup.factoryTypeArgument(
     producer,
-    typeApplicationArguments(member) ?? [],
+    qualifiedTemplateArguments(member),
     declared,
     site,
     (a, b) => lookup.sameFactoryArgument(a, b, site, scopes),
@@ -280,7 +413,7 @@ export function resolveCppQualifiedNamespaceMember(
   const producer = 'producer' in source;
   // The same visible alias determines both the call and its result.
   // A namespace hidden by that alias contributes no overloads.
-  const members =
+  const candidates =
     alias?.declarations ??
     qualifiedDeclarations(
       receiver,
@@ -289,17 +422,32 @@ export function resolveCppQualifiedNamespaceMember(
       scopes,
       callerScope,
     );
+  const caller = callerScope !== undefined ? scopes.scopeTree.getScope(callerScope) : undefined;
+  const members =
+    candidates.length > 1 && callsite?.arity === 0 && caller && callsite.atRange
+      ? inheritedTemplateDefaults(
+          candidates,
+          explicit?.length ?? 0,
+          caller,
+          callsite.atRange,
+          scopes,
+        )
+      : candidates;
   const declarations =
     explicit || callsite?.arity === 0
-      ? members.filter((def) => acceptsExplicitArguments(def, explicit, callsite?.arity, lookup))
+      ? members.filter((def) =>
+          acceptsExplicitArguments(def, explicit, callsite, caller, scopes, lookup),
+        )
       : members;
   if (declarations.length === 0) return alias ? 'ambiguous' : undefined;
-  const caller = callerScope !== undefined ? scopes.scopeTree.getScope(callerScope) : undefined;
+  // Check defaults on the visible prototype without discarding its body.
+  // A single eligible declaration admits its whole redeclaration group.
+  const accepted = declarations.length === members.length ? undefined : new Set(declarations);
   const allHits = collapseCppRedeclarations(
-    declarations,
+    members,
     scopes,
-    caller && alias ? { filePath: caller.filePath, position: callsite?.atRange } : caller,
-    alias?.visible,
+    caller && { filePath: caller.filePath, position: callsite?.atRange },
+    accepted ? (def) => accepted.has(def) && (!alias || alias.visible(def)) : alias?.visible,
   );
   const viable = deductionCandidates(allHits, callsite, explicit, lookup, scopes);
   if (!viable.length) return 'ambiguous';
@@ -316,14 +464,15 @@ function deductionCandidates(
   lookup: QualifiedLookup | undefined,
   scopes: ScopeResolutionIndexes,
 ) {
-  // Supplying U explicitly allows a conversion where deducing it would fail.
-  if (explicit?.length || !site?.argumentTypeClasses) return candidates;
+  if (!site?.argumentTypeClasses) return candidates;
   const { inScope, atRange, argumentDetails } = site;
   const sameType: CppSameType | undefined =
     lookup && inScope && atRange
       ? (a, b) => lookup.sameFactoryArgument(a, b, { inScope, atRange, argumentDetails }, scopes)
       : undefined;
-  return candidates.filter((def) => !conflictingTemplateArguments(def, site, sameType));
+  return candidates.filter(
+    (def) => !conflictingTemplateArguments(def, site, sameType, explicit?.length),
+  );
 }
 
 function narrowQualifiedCall(
@@ -332,12 +481,15 @@ function narrowQualifiedCall(
   viaAlias: boolean,
 ): SymbolDefinition | 'ambiguous' | undefined {
   if (!callsite) return allHits.length === 1 ? allHits[0] : 'ambiguous';
+  const specializedOwner = callsite.argumentTypeClasses?.some((arg) =>
+    arg.typeIdentity?.includes('<'),
+  );
   if (allHits.length === 1) {
     const [target] = allHits;
     if (cppArityCompatibility(target, callsite) === 'incompatible') return undefined;
     // A single visible overload can still reject the arguments of an
     // alias call. Keep the same conversion and constraint checks below.
-    if (!viaAlias && !target.templateConstraints) return target;
+    if (!viaAlias && !target.templateConstraints && !specializedOwner) return target;
   }
 
   // A tie or an unresolved conversion must suppress the qualified fallback.
@@ -345,7 +497,8 @@ function narrowQualifiedCall(
   // original argument shape when choosing between visible alias targets
   // or checking a constrained call, as member lookup does.
   const hooks =
-    callsite.argumentTypeClasses && (viaAlias || allHits.some((def) => def.templateConstraints))
+    callsite.argumentTypeClasses &&
+    (viaAlias || specializedOwner || allHits.some((def) => def.templateConstraints))
       ? { ...CPP_NARROWING_HOOKS, argumentTypeClasses: callsite.argumentTypeClasses }
       : CPP_NARROWING_HOOKS;
   const narrowed = narrowOverloadCandidatesOrUnknown(

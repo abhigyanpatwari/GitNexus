@@ -294,6 +294,9 @@ export function classifyCppParameterType(
   const lastStar = outerType.lastIndexOf('*');
   const outerPointer = lastStar < 0 ? '' : outerType.slice(lastStar + 1);
   const reference = /&&?/.exec(outerPointer)?.[0];
+  // Use the declared layers for **& and **&& too. The last pointer's
+  // qualifiers belong to the referenced object, outside the pointee levels.
+  if (reference && pointerDepth > 1) return classifyGroupedParameter(source);
   const referenceKind = reference === '&&' ? 'rvalue-ref' : 'lvalue-ref';
   const pointerCv = cvLevelOf(outerPointer);
   const base = normalizeCppParamType(rawType);
@@ -320,8 +323,8 @@ export function classifyCppParameterType(
     ...(reference !== undefined && pointerCv !== 'none' && pointerDepth === 1
       ? { cvLevels: [cvLevelOf(outerType.slice(0, lastStar))] }
       : {}),
-    ...(typeIdentity !== undefined ? { typeIdentity } : {}),
     ...templateArgumentsFor(bareType.includes('<') ? bareType : source),
+    ...(typeIdentity !== undefined ? { typeIdentity } : {}),
   };
 }
 
@@ -669,8 +672,8 @@ export function classifyCppDeclaredType(
     ...pointerFields(levels, referenceKind),
     ...(pointeeKind !== undefined ? { pointeeKind } : {}),
     ...(sourceArrayType !== undefined ? { sourceArrayType } : {}),
-    ...(typeIdentity !== undefined ? { typeIdentity } : {}),
     ...templateArgumentsFor(rawType),
+    ...(typeIdentity !== undefined ? { typeIdentity } : {}),
   };
 }
 
@@ -773,9 +776,12 @@ function terminalTemplateOpen(rawType: string): number {
 
 export function templateArgumentsFor(
   rawType: string,
-): Partial<Pick<ParameterTypeClass, 'templateArguments' | 'base'>> {
+): Partial<Pick<ParameterTypeClass, 'templateArguments' | 'base' | 'typeIdentity'>> {
   const start = terminalTemplateOpen(rawType);
-  if (start < 0) return {};
+  if (start < 0) {
+    // Outer<int>::Plain owns no arguments, but its enclosing class does.
+    return rawType.includes('<') ? { typeIdentity: normalizeCppTemplateArgType(rawType) } : {};
+  }
   const templateArguments = parseTopLevelTemplateArguments(rawType, start);
   if (!templateArguments) return {};
   // Keep the specialized qualifier in the container name. The final arguments

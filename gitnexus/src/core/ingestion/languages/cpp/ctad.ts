@@ -1598,6 +1598,7 @@ export function cppFactoryTypeArgument(
   const parameters = producer.typeParameters;
   if (!parameters?.length) return declared;
   const names = new Set(parameters.map((p) => p.name));
+  const resultType = stripReferenceSuffix(declared.declaredSpelling ?? declared.rawName);
   // A concrete result such as Box<decltype(1)> needs no substitution and
   // can be meaningful even when the term parser cannot represent it.
   if (
@@ -1624,14 +1625,16 @@ export function cppFactoryTypeArgument(
           rawName: normalizeCppTypeName(declaredSpelling, { preserveGlobal: true }),
         }
       : factoryDefaultRef(raw, spelling, declared, origins);
-    if (name === declared.rawName) return ref;
+    if (name === resultType) return ref;
     const term = parseCppTypeTerm(spelling);
     if (term) bindings.set(name, term);
     origins.set(name, ref);
   }
-  const result = substituteBindingsInRawType(declared.rawName, names, bindings);
+  // A return declarator such as const T* adds layers to the caller's T,
+  // just like a dependent default. Keep that argument's lookup scope.
+  const result = substituteBindingsInRawType(resultType, names, bindings);
   if (result === null) return;
-  if (result.length <= 4096) return factoryDefaultRef(declared.rawName, result, declared, origins);
+  if (result.length <= 4096) return factoryDefaultRef(resultType, result, declared, origins);
 }
 
 function fillTemplateArgs(
@@ -1663,7 +1666,7 @@ function fillTemplateArgs(
   return out;
 }
 
-function substituteBindingsInRawType(
+export function substituteBindingsInRawType(
   rawType: string,
   paramSet: ReadonlySet<string>,
   bindings: ReadonlyMap<string, CppTypeTerm>,

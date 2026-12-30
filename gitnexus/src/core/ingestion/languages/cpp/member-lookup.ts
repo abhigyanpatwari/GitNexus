@@ -717,7 +717,12 @@ function boundParameter(
   const shape = shapes.get(bound.id);
   if (shape?.name !== '*') {
     const base = boundTypeName(bound.id, scopes, shapes);
-    return base ? { ...param, base, cv, indirection } : undefined;
+    if (!base) return;
+    // Only pointers carry a separate referenceKind. A reference to a
+    // non-pointer is described by the collapsed indirection alone.
+    const result = { ...param, base, cv, indirection };
+    if (bound.reference) delete result.referenceKind;
+    return result;
   }
   if (param.pointerDepth) return;
   // In f(const T&) with T = int*, const applies to the pointer.
@@ -1058,14 +1063,32 @@ function pointerTypeDefault(param: SyntaxNode) {
 /** Only ordinary, fixed arities can be checked without instantiation. */
 function templateParameterFacts(template: SyntaxNode, target: string | ReadonlySet<string>) {
   if (directChildOfType(template, 'requires_clause')) return;
-  const params = template.childForFieldName('parameters')?.namedChildren;
-  if (!params) return;
+  const list = template.childForFieldName('parameters');
+  if (!list) return;
+  // A bare * or & after a type default can be a sibling ERROR node.
+  // Keep it in the preceding slot, never as an extra argument.
+  let suffixes: Map<number, string> | undefined;
+  const params = list.hasError
+    ? list.namedChildren.filter((param) => {
+        if (param.type !== 'ERROR' || !/^(?:\*|&&?)$/.test(param.text)) return true;
+        const previous = param.previousSibling;
+        if (previous?.type !== 'optional_type_parameter_declaration') return true;
+        (suffixes ??= new Map()).set(previous.startIndex, param.text);
+        return false;
+      })
+    : list.namedChildren;
   const parameterSlots = cppParameterSlots(params);
   const parameterKinds: ReturnType<typeof parameterKind>[] = [];
   let required = 0;
   for (const param of params) {
     if (param.type === 'comment') continue;
     if (!permitsFixedTarget(param, target)) return;
+    const suffix = suffixes?.get(param.startIndex);
+    if (suffix && parameterSlots) {
+      const slot = parameterSlots[parameterKinds.length];
+      if (!slot?.defaultType) return;
+      parameterSlots[parameterKinds.length] = { ...slot, defaultType: slot.defaultType + suffix };
+    }
     const recovered = parameterSlots && pointerTypeDefault(param);
     if (recovered) {
       parameterSlots[parameterKinds.length] = recovered;
@@ -1716,6 +1739,7 @@ export function resolveCppReceiverMember(
   model: SemanticModel,
   uniqueUsingBase: UniqueUsingBase,
   narrowing: typeof CPP_NARROWING_HOOKS,
+  sameType: CppSameType,
 ): CppMemberSelection | undefined {
   if (callsite.kind !== 'call') return undefined;
   const receiver = cppCallObject(
@@ -1734,7 +1758,7 @@ export function resolveCppReceiverMember(
       callsite,
       scopes,
       uniqueUsingBase,
-      (candidates) => chooseOverload(candidates, callsite, receiver, narrowing),
+      (candidates) => chooseOverload(candidates, callsite, receiver, narrowing, sameType),
       specialization?.methods,
     );
   if (own?.length) return choose(uniqueDefinitions(own));
@@ -2215,18 +2239,57 @@ function confirmSelectedMember(
   return { kind: 'resolved', definition: selected };
 }
 
+// The shared ranker sees Pair<int, Widget> on the argument but only Pair
+// on the parameter. Restore the full spelling for an exact match, after
+// checking every fixed slot in its declaration scope and every deduction.
+function memberRankingSignature(
+  method: SymbolDefinition,
+  site: ReferenceSite,
+  sameType: CppSameType,
+) {
+  const shapes = method.parameterTypeClasses;
+  if (!method.parameterTypes || !shapes?.some((p) => (p.templateArguments?.length ?? 0) > 1))
+    return method;
+  const bindings = new Map(
+    method.typeParameters?.map(({ name }) => [
+      name,
+      cppDeducedTemplateArgument(name, method, site, sameType),
+    ]),
+  );
+  const parameterTypes = method.parameterTypes.map((type, index) => {
+    const param = shapes[index];
+    const arg = site.argumentTypeClasses?.[index];
+    const written = site.argumentTypes?.[index];
+    if (!param || !arg || !written || param.indirection !== 'value' || param.typeIdentity)
+      return type;
+    const parts = param.templateArguments;
+    if (!parts) return bindings.get(param.base) ?? type;
+    const given = arg.templateArguments;
+    if (param.base !== arg.base || given?.length !== parts.length) return type;
+    const exact = parts.every((part, i) => {
+      const slot = { type: given[i], index };
+      if (!bindings.has(part)) return sameType({ type: part, index, declaredBy: method }, slot);
+      const bound = bindings.get(part);
+      return bound && sameType({ type: bound, index }, slot);
+    });
+    return exact ? written : type;
+  });
+  return { ...method, parameterTypes };
+}
+
 function chooseOverload(
   candidates: readonly SymbolDefinition[],
   callsite: ReferenceSite,
   receiver: CppImplicitObject | undefined,
   narrowing: typeof CPP_NARROWING_HOOKS,
+  sameType: CppSameType,
 ): ReceiverMemberResolution | undefined {
   if (candidates.length === 0) return undefined;
   const eligible = candidates.filter(
     (candidate) =>
       (!receiver || cppObjectCanBind(cppMethodObject(candidate), receiver)) &&
       (callsite.rawQualifiedName?.includes('<') ||
-        !conflictingTemplateArguments(candidate, callsite)),
+        !conflictingTemplateArguments(candidate, callsite, sameType)),
   );
   if (eligible.length === 0)
     return { kind: 'inapplicable', candidateIds: candidates.map((candidate) => candidate.nodeId) };
@@ -2249,8 +2312,12 @@ function chooseOverload(
       return { kind: 'unknown', candidateIds: possible.map((candidate) => candidate.nodeId) };
     }
   }
+  const ranked =
+    candidates.length > 1 && !callsite.rawQualifiedName?.includes('<')
+      ? eligible.map((method) => memberRankingSignature(method, callsite, sameType))
+      : eligible;
   const { candidates: explicit, unresolved } = narrowOverloads(
-    eligible,
+    ranked,
     callsite.arity,
     callsite.argumentTypes,
     hooks,
@@ -2260,7 +2327,8 @@ function chooseOverload(
   const narrowed = rankTiedMemberObjects(explicit, receiver, callsite, narrowing.conversionRankFn);
   const selected = narrowed.length === 1 ? narrowed[0] : preferCppConstraint(narrowed, callsite);
   if (selected) {
-    return confirmSelectedMember(selected, eligible, receiver, acceptsArguments, callsite);
+    const original = eligible[ranked.indexOf(selected)] ?? selected;
+    return confirmSelectedMember(original, eligible, receiver, acceptsArguments, callsite);
   }
   if (narrowed.length === 0)
     return { kind: 'inapplicable', candidateIds: eligible.map((candidate) => candidate.nodeId) };

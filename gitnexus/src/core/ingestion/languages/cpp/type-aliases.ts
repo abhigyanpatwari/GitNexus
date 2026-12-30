@@ -50,7 +50,6 @@ import {
   CPP_VALUE_ARGUMENT_PREFIX,
   cppStandardFactoryElement,
   normalizeCppTypeName,
-  cppStandardFactory,
 } from './interpret.js';
 import type { CppParameterKind } from './integer-literal.js';
 import { mayContainCppCv } from './template-parameters.js';
@@ -70,6 +69,7 @@ import {
   parseCppTypeTerm,
   type CppTypeTerm,
 } from './template-specialization.js';
+import { substituteBindingsInRawType } from './ctad.js';
 import {
   bindCppClassFriends,
   bindCppMemberUsings,
@@ -106,6 +106,8 @@ type Lookup = SymbolDefinition | null | undefined;
 type Qualifier = Lookup | ForwardTag | string;
 const TYPE_NAME = /^(?:::)?[A-Za-z_]\w*(?:(?:::|\.)[A-Za-z_]\w*)*$/;
 const GLOBAL_TYPE = /^(?:(?:const|volatile)\s+)*::/;
+// In T* const& the qualifiers follow the pointer. They do not qualify T.
+const POINTER_SUFFIX = /\*(?:\s*(?:const|volatile)){0,2}\s*&{0,2}$/;
 
 interface DeclarationPoint {
   readonly file: string;
@@ -474,8 +476,8 @@ function needsCallClassLookup(site: ReferenceSite): boolean {
   if (
     name &&
     (site.callForm === 'member' ||
-      name.indexOf('::') !== name.lastIndexOf('::') ||
-      cppStandardFactory(name))
+      name.includes('<') ||
+      name.indexOf('::') !== name.lastIndexOf('::'))
   )
     return true;
   // For make(Wrap<::Cat>{}) the global qualifier is in the supplied
@@ -489,8 +491,14 @@ function needsCallClassLookup(site: ReferenceSite): boolean {
   );
 }
 
-// Detached members, specializations and global factory results need class
-// lookup even when the translation unit contains no aliases.
+// Factory results need declaration lookup for ::Name and for the pointee
+// of T* (including a dependent default) even without any aliases.
+function needsResultLookup(type: string | undefined) {
+  return (
+    !!type && (GLOBAL_TYPE.test(type) || POINTER_SUFFIX.test(type) || pointeeCv(type) !== 'none')
+  );
+}
+
 function needsClassLookup(file: ParsedFile): boolean {
   return (
     file.referenceSites.some(needsCallClassLookup) ||
@@ -498,7 +506,8 @@ function needsClassLookup(file: ParsedFile): boolean {
       (def) =>
         !!def.templateArguments ||
         GLOBAL_TYPE.test(def.returnType ?? '') ||
-        def.typeParameters?.some((p) => GLOBAL_TYPE.test(p.defaultType ?? '')) ||
+        (def.typeParameters?.length && needsResultLookup(def.returnType)) ||
+        def.typeParameters?.some((p) => needsResultLookup(p.defaultType)) ||
         (def.type === 'Method' && !def.ownerId && def.qualifiedName?.includes('.')),
     )
   );
@@ -1944,10 +1953,20 @@ function baseArgumentSpellings(
 
 // A dependent parameter has no concrete argument identity yet. Only forward
 // it unchanged if the enclosing class declares a parameter of the right kind.
+// A forwarded parameter can be wrapped in cv, pointers or references.
+// Do not rebind a qualified name or an enclosing template in the child.
+function forwardedParameterName(spelling: string) {
+  if (!/[&*\s]/.test(spelling)) return spelling;
+  let term = parseCppTypeTerm(spelling);
+  while (term?.kind === 'lvalue-ref' || term?.kind === 'rvalue-ref') term = term.target;
+  while (term?.kind === 'pointer') term = term.pointee;
+  return term?.kind === 'named' && !term.qualifier ? term.name : undefined;
+}
+
 function canForwardBaseArguments(
   def: SymbolDefinition,
   supplied: readonly string[],
-  writtenCount: number,
+  fixedDefaults: readonly number[],
   from: Scope,
   use: Use,
 ) {
@@ -1957,17 +1976,18 @@ function canForwardBaseArguments(
   const { argumentsOf } = templateBindings(use.index, { inScope: from.id, atRange: use.point });
   const keys = argumentsOf(undefined, '<' + supplied.join(',') + '>');
   if (!keys) return false;
-  if (writtenCount < supplied.length) {
-    const defaults = '<' + supplied.slice(writtenCount).join(',') + '>';
-    if (!sameTemplateArguments(keys.slice(writtenCount), argumentsOf(undefined, defaults, def)))
-      return false;
+  if (fixedDefaults.length) {
+    const defaults = '<' + fixedDefaults.map((i) => supplied[i]).join(',') + '>';
+    const written = fixedDefaults.map((i) => keys[i]);
+    if (!sameTemplateArguments(written, argumentsOf(undefined, defaults, def))) return false;
   }
   const facts = cppTemplateFacts(child);
   const params = facts?.parameterSlots ?? child.typeParameters;
   return supplied.every((name, i) => {
     const key = keys[i];
     if (key) return !!key.isValue === (kinds[i] !== 'type');
-    const slot = params?.findIndex((param) => param.name === name) ?? -1;
+    const forwarded = kinds[i] === 'type' ? forwardedParameterName(name) : name;
+    const slot = forwarded ? (params?.findIndex((param) => param.name === forwarded) ?? -1) : -1;
     const kind = slot >= 0 ? facts?.parameterKinds?.[slot] : undefined;
     if (kind) return (kind === 'type') === (kinds[i] === 'type');
     // Named values are not interned as integer literals by the type binder.
@@ -2026,7 +2046,24 @@ function aliasBaseArguments(
   if (instance?.applied)
     return baseArgumentSpellings(instance.applied, [...supplied, ...args], use.index);
   if (args.length !== params.length || !params.every((p, i) => p.name === args[i])) return null;
-  return canForwardBaseArguments(def, supplied, typeArguments.length, from, use) ? supplied : null;
+  // In A<X> with U = T and V = U, both defaults denote X in the derived
+  // class. Only fixed defaults need to agree with lookup at the alias.
+  const fixedDefaults: number[] = [];
+  for (let i = typeArguments.length; i < supplied.length; i++) {
+    const raw = supplied[i];
+    const name = forwardedParameterName(raw);
+    const slot = params.findIndex((p) => p.name && p.name === name);
+    if (!name || slot < 0 || slot >= i) fixedDefaults.push(i);
+    else if (raw === name) supplied[i] = supplied[slot];
+    else {
+      const bound = parseCppTypeTerm(supplied[slot]);
+      if (!bound) return null;
+      const spelling = substituteBindingsInRawType(raw, new Set([name]), new Map([[name, bound]]));
+      if (!spelling || spelling.length > 4096) return null;
+      supplied[i] = spelling;
+    }
+  }
+  return canForwardBaseArguments(def, supplied, fixedDefaults, from, use) ? supplied : null;
 }
 
 function baseAliasTarget(
@@ -2609,16 +2646,23 @@ function matchesAliasAccess(
   spelling: string | undefined,
   indirect: Indirection | undefined,
   arrow: boolean | undefined,
+  indexed = false,
 ): boolean {
-  const pointer = spelling?.endsWith('*');
-  if (
-    pointer &&
-    (indirect || spelling.indexOf('*', spelling.lastIndexOf('>') + 1) !== spelling.length - 1)
-  )
+  // A built-in subscript consumes one pointer before the member access.
+  // The remaining object can itself be a pointer, as in make<T>()[0]->f().
+  let type = spelling ?? '';
+  if (indexed) {
+    const element = type.replace(POINTER_SUFFIX, '');
+    if (element !== type) type = element.trimEnd();
+    else if (indirect === 'pointer') indirect = undefined;
+    else return false;
+  }
+  const star = type.search(POINTER_SUFFIX);
+  if (star >= 0 && (indirect || type.indexOf('*', type.lastIndexOf('>') + 1) !== star))
     return false;
   // Owner-only queries have no access operator to check.
   if (arrow === undefined) return !indirect;
-  return arrow === (pointer || indirect === 'pointer');
+  return arrow === (star >= 0 || indirect === 'pointer');
 }
 
 // The caller may supply only a nested argument, as in Box<Wrap<T>>.
@@ -2796,34 +2840,48 @@ export function cppAliasReceiverOwner(
   receiver: TypeRef,
   scopes: ScopeResolutionIndexes,
   site?: ReferenceSite,
+  indexed = false,
 ): Lookup {
   const index = byPass.get(scopes);
   if (!index) return;
   const pointee = cppStandardFactoryPointee(receiver, index);
   const type = pointee ?? receiver;
-  const resolved = receiverAlias(type, index, site, !!pointee || type.rawName.endsWith('<>'));
+  const spelling = type.declaredSpelling ?? '';
+  const writtenCv = pointeeCv(spelling);
+  const pointer = POINTER_SUFFIX.test(spelling);
+  const decorated =
+    type.source === 'return-annotation' &&
+    (type.lookupPurpose === 'type' || pointer || writtenCv !== 'none');
+  const resolved = receiverAlias(
+    type,
+    index,
+    site,
+    indexed || decorated || !!pointee || type.rawName.endsWith('<>'),
+  );
   if (resolved === null || (pointee && !resolved)) return null;
   // A plain class can still have an alias qualifying its member.
   if (!resolved && (!site?.rawQualifiedName || site.callForm !== 'member')) return;
   const file = resolved?.file ?? (site && scopes.scopeTree.getScope(site.inScope)?.filePath);
   if (!file) return null;
   const arrow = site?.callForm === 'member' ? cppReceiverUsesArrow(file, site) : undefined;
-  const spelling = type.declaredSpelling;
-  if (!matchesAliasAccess(spelling, resolved?.indirection, arrow)) return null;
+  if (!matchesAliasAccess(spelling, resolved?.indirection, arrow, indexed)) return null;
   if (!resolved || !site) return resolved?.target;
-  if (resolved.indirection || spelling?.endsWith('*')) {
+  if (indexed || resolved.indirection || pointer) {
     // A dereferenced pointer and a named reference (even T&&) are lvalues.
     // Qualifiers on an alias for a pointer qualify the pointer itself.
-    const cv = resolved.indirection ? 'none' : pointeeCv(spelling);
+    const cv = resolved.indirection ? 'none' : writtenCv;
     recordCppAliasObject(scopes, site.atRange, {
       category: 'lvalue',
       cv: combineCppCv(resolved.cv ?? 'none', cv),
     });
-  } else if (resolved.cv) {
+  } else if (resolved.cv || decorated) {
     const object = cppCallObject(resolved.file, site);
+    // A by-value auto copy has the qualifiers recorded on the local.
+    if (type.source === 'return-annotation' && object?.category === 'lvalue')
+      return resolved.target;
     recordCppAliasObject(scopes, site.atRange, {
       ...object,
-      cv: combineCppCv(resolved.cv, object?.cv ?? 'none'),
+      cv: combineCppCv(resolved.cv ?? 'none', combineCppCv(writtenCv, object?.cv ?? 'none')),
     });
   }
   return resolved.target;

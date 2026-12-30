@@ -588,6 +588,8 @@ export interface CppUnifyOptions {
    * `S<int>` does NOT match `S<const T&>` or `S<const T>`.
    */
   readonly adjustCallParam?: boolean;
+  /** A call may resolve distinct argument spellings to the same type. */
+  readonly sameBinding?: (a: CppTypeTerm, b: CppTypeTerm) => boolean;
 }
 
 export function unifyCppTypePattern(
@@ -600,7 +602,14 @@ export function unifyCppTypePattern(
   const pattern = parseCppTypeTerm(patternRaw, paramNames);
   const arg = parseCppTypeTerm(argRaw);
   if (pattern === null || arg === null) return false;
-  return unifyTerms(pattern, arg, paramNames, bindings, options?.adjustCallParam === true);
+  return unifyTerms(
+    pattern,
+    arg,
+    paramNames,
+    bindings,
+    options?.adjustCallParam === true,
+    options?.sameBinding,
+  );
 }
 
 function unifyTerms(
@@ -609,6 +618,7 @@ function unifyTerms(
   paramNames: ReadonlySet<string>,
   bindings: Map<string, CppTypeTerm>,
   adjustCallParam: boolean,
+  sameBinding?: CppUnifyOptions['sameBinding'],
 ): boolean {
   let p = pattern;
   let a = arg;
@@ -624,7 +634,7 @@ function unifyTerms(
         // non-const `int` to `const T&` with `T = int`; if `p` is non-const `T&`
         // and `a` is `const int`, `T` deduces to `const int`.
         const deduced = stripTermTopLevelCv(a, target.cv);
-        return bindTemplateParam(target.name, deduced, bindings);
+        return bindTemplateParam(target.name, deduced, bindings, sameBinding);
       }
       // `const std::vector<T>&` -> strip outer ref + top-level cv on `P` and `A`.
       p = stripTermTopLevelCv(target, termTopLevelCv(target));
@@ -636,7 +646,7 @@ function unifyTerms(
     }
   }
 
-  return unifyTypeStructure(p, a, paramNames, bindings);
+  return unifyTypeStructure(p, a, paramNames, bindings, sameBinding);
 }
 
 function unifyArrayBounds(
@@ -658,13 +668,14 @@ function unifyTypeStructure(
   a: CppTypeTerm,
   paramNames: ReadonlySet<string>,
   bindings: Map<string, CppTypeTerm>,
+  sameBinding?: CppUnifyOptions['sameBinding'],
 ): boolean {
   // Template parameter leaf (`T`, `const T`, `volatile T`).
   if (p.kind === 'named' && p.qualifier === '' && paramNames.has(p.name)) {
     const argCv = termTopLevelCv(a);
     if (!cvSubset(p.cv, argCv)) return false;
     const deduced = stripTermTopLevelCv(a, p.cv);
-    return bindTemplateParam(p.name, deduced, bindings);
+    return bindTemplateParam(p.name, deduced, bindings, sameBinding);
   }
 
   if (p.kind !== a.kind) return false;
@@ -681,21 +692,23 @@ function unifyTypeStructure(
       return (
         a.kind === 'pointer' &&
         cvEqual(p.cv, a.cv) &&
-        unifyTypeStructure(p.pointee, a.pointee, paramNames, bindings)
+        unifyTypeStructure(p.pointee, a.pointee, paramNames, bindings, sameBinding)
       );
     case 'lvalue-ref':
       return (
-        a.kind === 'lvalue-ref' && unifyTypeStructure(p.target, a.target, paramNames, bindings)
+        a.kind === 'lvalue-ref' &&
+        unifyTypeStructure(p.target, a.target, paramNames, bindings, sameBinding)
       );
     case 'rvalue-ref':
       return (
-        a.kind === 'rvalue-ref' && unifyTypeStructure(p.target, a.target, paramNames, bindings)
+        a.kind === 'rvalue-ref' &&
+        unifyTypeStructure(p.target, a.target, paramNames, bindings, sameBinding)
       );
     case 'array':
       return (
         a.kind === 'array' &&
         unifyArrayBounds(p.bound, a.bound, paramNames, bindings) &&
-        unifyTypeStructure(p.element, a.element, paramNames, bindings)
+        unifyTypeStructure(p.element, a.element, paramNames, bindings, sameBinding)
       );
     case 'app':
       return (
@@ -704,7 +717,9 @@ function unifyTypeStructure(
         p.qualifier === a.qualifier &&
         cvEqual(p.cv, a.cv) &&
         p.args.length === a.args.length &&
-        p.args.every((sub, idx) => unifyTypeStructure(sub, a.args[idx], paramNames, bindings))
+        p.args.every((sub, idx) =>
+          unifyTypeStructure(sub, a.args[idx], paramNames, bindings, sameBinding),
+        )
       );
   }
 }
@@ -713,6 +728,7 @@ function bindTemplateParam(
   name: string,
   deduced: CppTypeTerm,
   bindings: Map<string, CppTypeTerm>,
+  sameBinding?: CppUnifyOptions['sameBinding'],
 ): boolean {
   const existing = bindings.get(name);
   // In Pair<Tag<N>, int[N]> either occurrence can be seen first.
@@ -727,7 +743,8 @@ function bindTemplateParam(
     if (existing.fromArrayBound) bindings.set(name, deduced);
     return true;
   }
-  if (existing !== undefined) return termsEqual(existing, deduced);
+  if (existing !== undefined)
+    return termsEqual(existing, deduced) || !!sameBinding?.(existing, deduced);
   bindings.set(name, deduced);
   return true;
 }

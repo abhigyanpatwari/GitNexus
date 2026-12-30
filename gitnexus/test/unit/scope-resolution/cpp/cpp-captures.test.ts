@@ -50,6 +50,22 @@ function allMatches(src: string, predicate: (tags: string[]) => boolean, filePat
 // ── Scopes ──────────────────────────────────────────────────────────────────
 
 describe('C++ template parameter tokens', () => {
+  it('finds trailing lambda return types across attributes, comparisons and shifts', () => {
+    for (const prefix of [
+      '[] [[nodiscard]] ()',
+      '[] () [[deprecated("test")]]',
+      '1 > []()',
+      '2 >> []()',
+      'n > [value = 2]()',
+    ]) {
+      const argument = `decltype(${prefix} -> T { return {}; }())`;
+      expect(mentionsBaseParameter(argument, 'T'), argument).toBe(true);
+    }
+    for (const expr of ['values<Target>[i]()->T', 'values<Box<Target>>[i]->T', 'p[i[j]]->T']) {
+      expect(mentionsBaseParameter(`decltype(${expr})`, 'T'), expr).toBe(false);
+    }
+  });
+
   it('recognizes a lambda after a unary operator without treating subscripts as captures', () => {
     for (const op of ['+', '-', '!', '~', '*', '&', 'not ', 'compl ', 'sizeof ']) {
       const argument = `decltype(${op}[]() -> T { return {}; }())`;
@@ -1643,16 +1659,19 @@ describe('C++ argument value categories and multi-level qualifiers (#4418)', () 
     const classes = argClasses(
       `void probe() {
         Outer<int>::Wrap<Cat> v;
-        target(v, Outer<int>::Wrap<Cat>{}, Outer<int>::Plain{}, Wrap<q::Cat>{});
+        target(v, Outer<int>::Wrap<Cat>{}, Outer<int>::Plain{}, Wrap<q::Cat>{}, Outer<double>::Plain{});
       }`,
       'target',
     );
     expect(
       classes[0].map((type: { templateArguments?: string[] }) => type.templateArguments),
-    ).toEqual([['Cat'], ['Cat'], undefined, ['q::Cat']]);
-    expect(classes[0].slice(0, 2)).toMatchObject([
+    ).toEqual([['Cat'], ['Cat'], undefined, ['q::Cat'], undefined]);
+    expect(classes[0]).toMatchObject([
       { base: 'Outer<int>::Wrap' },
       { base: 'Outer<int>::Wrap' },
+      { typeIdentity: 'Outer<int>::Plain' },
+      { base: 'Wrap' },
+      { typeIdentity: 'Outer<double>::Plain' },
     ]);
   });
 

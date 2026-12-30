@@ -365,6 +365,19 @@ describe('splitCppQualifiedCallee', () => {
     ['rp::make', { receiver: 'rp', member: 'make' }],
     ['a::b::make', { receiver: 'a::b', member: 'make' }],
     ['ns::Box<a::B>::make', { receiver: 'ns::Box<a::B>', member: 'make' }],
+    [
+      'Holder<sizeof(R"(a"//b)")>::make',
+      { receiver: 'Holder<sizeof(R"(a"//b)")>', member: 'make' },
+    ],
+    [
+      'Holder<sizeof(u8R"tag(a"/* <::b)tag")>/* :: */::make',
+      { receiver: 'Holder<sizeof(u8R"tag(a"/* <::b)tag")>', member: 'make' },
+    ],
+    ['Holder<sizeof(R"(> :: <)")>', undefined],
+    [
+      'ns::make<sizeof(R"tag(<"//::>)tag")>',
+      { receiver: 'ns', member: 'make<sizeof(R"tag(<"//::>)tag")>' },
+    ],
     ['make', undefined],
     ['::make', undefined],
     ['Box<a::B>', undefined],

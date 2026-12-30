@@ -19,6 +19,7 @@ import {
 } from './file-local-linkage.js';
 import { enclosingNamespaces } from './inline-namespaces.js';
 import { cppHeaderVisibleBefore } from './include-closure.js';
+import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
 
 /** A literal include exposes every overload declared in the header's module scope. */
 export function populateCppIncludedOverloads(indexes: ScopeResolutionIndexes): void {
@@ -254,27 +255,62 @@ function callableDefinitionIndex(scopes: ScopeResolutionIndexes) {
   return definitions;
 }
 
+// Non-type parameters keep their declared type and position. Only omit
+// simple literal defaults. Preserve packs, constraints and complex defaults.
+function valueTemplateSlots(def: SymbolDefinition, tokens: readonly string[]) {
+  if (tokens[0] !== '<' || !def.typeParameters?.length) return;
+  const kinds: string[] = [];
+  let start = 1;
+  for (const param of def.typeParameters) {
+    const index = tokens.indexOf(param.name, start);
+    if (index <= start) return;
+    const kind = tokens.slice(start, index).join(' ');
+    if (!CPP_FUNDAMENTAL_POINTEE.test(kind) && !['class', 'typename', 'auto'].includes(kind))
+      return;
+    kinds.push(kind === 'class' ? 'typename' : kind);
+    start = index + 1;
+    if (tokens[start] === '=') {
+      if (!/^(?:[0-9]+|true|false)$/.test(tokens[start + 1])) return;
+      start += 2;
+    }
+    if (tokens[start++] !== (kinds.length === def.typeParameters.length ? '>' : ',')) return;
+  }
+  if (start === tokens.length) return kinds;
+}
+
 /** Parameter names can differ between a template prototype and its body.
  * Only rebind direct type slots. Keep richer substitution evidence intact. */
 function callableParameters(def: SymbolDefinition, types: readonly string[]) {
   const template = def.templateConstraints as CppConstraintPayload | undefined;
+  const parameters = template?.parameterListTokens
+    ? valueTemplateSlots(def, template.parameterListTokens)
+    : template?.templateParams?.length;
   if (
-    !template?.templateParams?.length ||
-    template.parameterListTokens ||
-    template.expr?.kind !== 'unknown' ||
+    !parameters ||
+    template?.expr?.kind !== 'unknown' ||
     template.paramUnwraps ||
     template.emptyPackNeedsSelection !== undefined ||
     template.deducedPackSource !== undefined ||
-    def.typeParameters?.some((p) => Object.keys(p).length !== 1)
+    // A default can appear on just one declaration of the same function.
+    def.typeParameters?.some((p) =>
+      Object.keys(p).some((key) => key !== 'name' && key !== 'defaultType'),
+    )
   )
     return [types, def.parameterTypeClasses, def.typeParameters, template];
   const slots = new Map(template.templateParams.map((name, i) => [name, i]));
   const canonical = (token: string) => slots.get(token) ?? token;
+  // The capture records U = T as a dependent expression. A direct reference
+  // to a type parameter adds no constraint to the function signature.
+  const tokens = template.expr.defaultType;
+  const expr =
+    tokens?.length === 1 && slots.has(tokens[0])
+      ? { ...template.expr, defaultType: undefined }
+      : template.expr;
   return [
     types.map(canonical),
     def.parameterTypeClasses?.map((shape) => ({ ...shape, base: canonical(shape.base) })),
-    template.templateParams.length,
-    template.expr,
+    parameters,
+    expr,
     template.constraintOrder,
     template.trailingClause?.tokens.map(canonical),
   ];
@@ -335,7 +371,7 @@ function comparePositions(a: SourcePosition, b: SourcePosition) {
 /** The last visible prototype depends on include order in this translation
  * unit. Follow literal includes at their source positions, including through
  * forwarding headers. A body in another file cannot make a default visible. */
-function visiblePrototypes(
+export function visiblePrototypes(
   group: readonly SymbolDefinition[],
   scopes: ScopeResolutionIndexes,
   caller: LookupSite,

@@ -372,6 +372,517 @@ void wrong(Wrong& d) { d.read(); }`,
   });
 });
 
+describe('C++ alias lookup with collapsed references', () => {
+  const result = useFixture('cpp-alias-collapsed-reference', {
+    'main.cpp': `template<class T> struct Base { void take(T&&); void f(T&&); void f(double); };
+using A = Base<int&>;
+struct D : A {};
+void call(D& d, int& x) { d.take(x); }
+void exact(D& d, int& x) { d.A::take(x); }
+void ranked(D& d, int& x) { d.f(x); }
+void fallback(D& d) { d.f(1); }
+void bad(D& d) { d.take(1); }`,
+  });
+
+  it('binds T&& as int& and rejects temporaries on that path', () => {
+    expect(callTargets(result())).toEqual([
+      ['call', 'Method:main.cpp:Base.take#1'],
+      ['exact', 'Method:main.cpp:Base.take#1'],
+      ['fallback', 'Method:main.cpp:Base.f#1~double~c:16619u1'],
+      ['ranked', 'Method:main.cpp:Base.f#1~T~shape:T:none:rvalue-ref:0~c:16619u1'],
+    ]);
+  });
+});
+
+describe('C++ alias lookup with fixed member template slots', () => {
+  const result = useFixture('cpp-member-template-fixed-type', {
+    'main.cpp': `struct Widget {};
+template<class, class> struct Pair {};
+struct Host { template<class T> void f(Pair<T, Widget>, T); };
+using Tag = Widget;
+void good(Host& d, Pair<int, Widget> p, int x) { d.f(p, x); }
+void alias(Host& d, Pair<int, Tag> p, int x) { d.f(p, x); }
+void bad(Host& d, Pair<int, Widget> p, double x) { d.f(p, x); }
+void conflict(Host& d, Pair<int, Tag> p, double x) { d.f(p, x); }
+void wrong(Host& d, Pair<int, double> p, int x) { d.f(p, x); }`,
+  });
+
+  it('checks both the fixed type and repeated deduction at their own scopes', () => {
+    expect(callTargets(result())).toEqual([
+      ['alias', 'Method:main.cpp:Host.f#2'],
+      ['good', 'Method:main.cpp:Host.f#2'],
+    ]);
+  });
+});
+
+describe('C++ overloads with fixed and deduced member template slots', () => {
+  const result = useFixture('cpp-fixed-member-overloads', {
+    'main.cpp': `struct Widget {};
+template<class, class> struct Pair {};
+struct Host {
+  template<class T> void g(Pair<T, Widget>, T);
+  void g(Pair<int, Widget>, float);
+};
+void exact(Host& d, Pair<int, Widget> p, int x) { d.g(p, x); }
+void fallback(Host& d, Pair<int, Widget> p, double x) { d.g(p, x); }
+void wrong(Host& d, Pair<int, double> p, int x) { d.g(p, x); }`,
+  });
+
+  it('ranks the deduced match and retains a converting overload after a conflict', () => {
+    const method = 'Method:main.cpp:Host.g#2~';
+    expect(callTargets(result())).toEqual([
+      ['exact', method + 'Pair<T, Widget>,T~c:16619u1'],
+      [
+        'fallback',
+        method + 'Pair<int, Widget>,float~shape:Pair:none:value:0|double:none:value:0:float',
+      ],
+    ]);
+  });
+});
+
+describe('C++ raw strings in qualified factory arguments', () => {
+  const result = useFixture('cpp-qualified-raw-literal', {
+    'main.cpp': `struct Widget { void run(); };
+namespace api { template<int N> Widget make(); }
+void quoted() { api::make<sizeof(R"(a"//b)")>().run(); }
+void block() { api::make<sizeof(R"end(a"/*b)end")>().run(); }
+void angles() { api::make<sizeof(R"end(::>"// <)end")>().run(); }
+void bad() { api::make<sizeof(R"(a"//b)"), 1>().run(); }`,
+  });
+
+  it('counts arguments outside literals when selecting both the call and its result', () => {
+    const run = 'Method:main.cpp:Widget.run#0';
+    expect(callTargets(result())).toEqual([
+      ['angles', factory],
+      ['angles', run],
+      ['block', factory],
+      ['block', run],
+      ['quoted', factory],
+      ['quoted', run],
+    ]);
+  });
+});
+
+describe('C++ indexing a double pointer factory result', () => {
+  const result = useFixture('cpp-factory-double-pointer', {
+    'main.cpp': `struct Widget { void save(); void read() const; };
+namespace api {
+template<class T> T** make();
+template<class T> const T** get() { return {}; }
+}
+void chained() { api::make<Widget>()[0]->save(); }
+void stored() { auto p = api::make<Widget>(); p[0]->save(); }
+void readonly() { api::get<Widget>()[0]->read(); }
+void bad() { api::make<Widget>()[0].save(); }
+void badDirect() { api::make<Widget>()->save(); }
+void badConst() { api::get<Widget>()[0]->save(); }
+void badIndex() { api::make<Widget>()[1.5]->save(); }`,
+  });
+
+  it('consumes one pointer per built-in operator and keeps the object qualifiers', () => {
+    const get = 'Function:main.cpp:get#0';
+    const save = 'Method:main.cpp:Widget.save#0';
+    expect(callTargets(result())).toEqual([
+      ['bad', factory],
+      ['badConst', get],
+      ['badDirect', factory],
+      ['badIndex', factory],
+      ['chained', factory],
+      ['chained', save],
+      ['readonly', get],
+      ['readonly', 'Method:main.cpp:Widget.read#0'],
+      ['stored', factory],
+      ['stored', save],
+    ]);
+  });
+});
+
+describe('C++ alias lookup with partially explicit template arguments', () => {
+  const result = useFixture('cpp-partial-explicit-deduction', {
+    'main.cpp': `template<class, class> struct Pair {};
+template<class> struct Box {};
+namespace api {
+template<class T, class U> void f(T, Pair<U, U>);
+template<class T, class U> void g(T, Pair<T, U>, U);
+template<class T> void h(Pair<T, Box<T>>);
+}
+using Age = int;
+void good(Pair<int, int> p) { api::f<int>(1, p); }
+void temp() { api::f<int>(1, Pair<int, int>{}); }
+void convert(Pair<int, int> p, double d) { api::g<int, int>(1, p, d); }
+void nested(Pair<int, Box<Age>> p) { api::h(p); }
+void bad(Pair<int, double> p) { api::f<int>(1, p); }
+void badTemp() { api::f<int>(1, Pair<int, double>{}); }
+void badLast(Pair<int, int> p, double d) { api::g<int>(1, p, d); }
+void badNested(Pair<int, Box<double>> p) { api::h(p); }`,
+  });
+
+  it('permits conversions only for the parameters already supplied', () => {
+    expect(callTargets(result())).toEqual([
+      ['convert', 'Function:main.cpp:g#3'],
+      ['good', 'Function:main.cpp:f#2'],
+      ['nested', 'Function:main.cpp:h#1'],
+      ['temp', 'Function:main.cpp:f#2'],
+    ]);
+  });
+});
+
+describe('C++ references to cv-qualified factory pointers', () => {
+  const result = useFixture('cpp-factory-qualified-pointer', {
+    'main.cpp': `struct Widget { void run() &; void read() const; };
+namespace api {
+struct Widget { void run(); void read(); };
+template<class T, class U = T* const&> U make();
+template<class T, class U = const T* const&> U view();
+template<class T, class U = T* volatile&> U load();
+template<class T, class U = T* const* const&> U links();
+}
+void direct() { api::make<Widget>()->run(); }
+void stored() { auto p = api::make<Widget>(); p->run(); }
+void indexed() { api::make<Widget>()[0].run(); }
+void qualified() { api::view<Widget>()->read(); }
+void vol() { api::load<Widget>()->run(); }
+void indirect() { api::links<Widget>()[0]->run(); }
+void badDot() { api::make<Widget>().run(); }
+void badConst() { api::view<Widget>()->run(); }
+void badIndex() { api::links<Widget>()[0].run(); }
+void badDepth() { api::links<Widget>()->run(); }`,
+  });
+
+  it('keeps pointer qualifiers separate from the pointee through each access', () => {
+    const run = 'Method:main.cpp:Widget.run#0';
+    const view = 'Function:main.cpp:view#0';
+    const links = 'Function:main.cpp:links#0';
+    expect(callTargets(result())).toEqual([
+      ['badConst', view],
+      ['badDepth', links],
+      ['badDot', factory],
+      ['badIndex', links],
+      ['direct', factory],
+      ['direct', run],
+      ['indexed', factory],
+      ['indexed', run],
+      ['indirect', links],
+      ['indirect', run],
+      ['qualified', view],
+      ['qualified', 'Method:main.cpp:Widget.read#0'],
+      ['stored', factory],
+      ['stored', run],
+      ['vol', 'Function:main.cpp:load#0'],
+      ['vol', run],
+    ]);
+  });
+});
+
+describe('C++ alias lookup with factory result declarators', () => {
+  const result = useFixture('cpp-factory-result-declarators', {
+    'main.cpp': `struct Widget { void save(); void read() const; };
+using Alias = Widget;
+namespace api {
+template<class T> T* make();
+template<class T> const T* get();
+template<class T> T& value();
+template<class T> const T constant();
+}
+void at() { api::make<Widget>()[0].save(); }
+void arrow() { api::make<Alias>()->save(); }
+void indexed(int i) { api::make<Alias>()[i].save(); }
+void indexedConst() { api::get<Widget>()[0].read(); }
+void stored() { auto p = api::make<Widget>(); p[0].save(); }
+void readable() { api::get<Widget>()->read(); }
+void ref() { api::value<Widget>().save(); }
+void badIndex() { api::make<Widget>()[1.5].save(); }
+void badElement() { api::get<Widget>()[0].save(); }
+void badDot() { api::make<Widget>().save(); }
+void badConst() { api::get<Widget>()->save(); }
+void badTop() { api::constant<Widget>().save(); }`,
+  });
+
+  it('keeps pointers and cv when substituting a qualified factory return type', () => {
+    const save = 'Method:main.cpp:Widget.save#0';
+    const get = 'Function:main.cpp:get#0';
+    expect(callTargets(result())).toEqual([
+      ['arrow', factory],
+      ['arrow', save],
+      ['at', factory],
+      ['at', save],
+      ['badConst', get],
+      ['badDot', factory],
+      ['badElement', get],
+      ['badIndex', factory],
+      ['badTop', 'Function:main.cpp:constant#0'],
+      ['indexed', factory],
+      ['indexed', save],
+      ['indexedConst', get],
+      ['indexedConst', 'Method:main.cpp:Widget.read#0'],
+      ['readable', get],
+      ['readable', 'Method:main.cpp:Widget.read#0'],
+      ['ref', 'Function:main.cpp:value#0'],
+      ['ref', save],
+      ['stored', factory],
+      ['stored', save],
+    ]);
+  });
+});
+
+describe('C++ alias lookup with pointer factories and no aliases', () => {
+  const result = useFixture('cpp-pointer-factories-no-aliases', {
+    'main.cpp': `struct Widget { void save(); };
+namespace api {
+template<class T> T* make();
+template<class T> T* from(T);
+template<class T, class U = T*> U defaulted();
+}
+void at() { api::make<Widget>()[0].save(); }
+void deduced(Widget w) { api::from(w)[0].save(); }
+void byDefault() { api::defaulted<Widget>()[0].save(); }
+void bad() { api::make<Widget>().save(); }`,
+  });
+
+  it('retains a pointer and its pointee scope without an alias declaration', () => {
+    const save = 'Method:main.cpp:Widget.save#0';
+    expect(callTargets(result())).toEqual([
+      ['at', factory],
+      ['at', save],
+      ['bad', factory],
+      ['byDefault', 'Function:main.cpp:defaulted#0'],
+      ['byDefault', save],
+      ['deduced', 'Function:main.cpp:from#1'],
+      ['deduced', save],
+    ]);
+  });
+});
+
+describe('C++ alias lookup with stored factory results', () => {
+  const result = useFixture('cpp-factory-indexed-object', {
+    'main.cpp': `struct Widget { void act(); void act() const; };
+using Alias = Widget;
+using Ptr = Widget*;
+namespace api {
+template<class T> T make();
+template<class T> const T* read();
+template<class T> const T copy();
+}
+void copied() { auto x = api::copy<Widget>(); x.act(); }
+void temporary() { api::copy<Widget>().act(); }
+void stored() { auto p = api::read<Widget>(); p[0].act(); }
+void alias() { auto p = api::read<Alias>(); p[0].act(); }
+void indirect() { api::make<Ptr>()[0].act(); }
+void bad() { auto p = api::read<Alias>(); p[1.5].act(); }`,
+  });
+
+  it('drops top-level cv on auto copies and retains it on indexed pointees', () => {
+    const act = 'Method:main.cpp:Widget.act#0';
+    const read = 'Function:main.cpp:read#0';
+    const copy = 'Function:main.cpp:copy#0';
+    expect(callTargets(result())).toEqual([
+      ['alias', read],
+      ['alias', act + '$const'],
+      ['bad', read],
+      ['copied', copy],
+      ['copied', act],
+      ['indirect', factory],
+      ['indirect', act],
+      ['stored', read],
+      ['stored', act + '$const'],
+      ['temporary', copy],
+      ['temporary', act + '$const'],
+    ]);
+  });
+});
+
+describe('C++ alias lookup with enclosing specializations', () => {
+  const result = useFixture('cpp-enclosing-plain-overloads', {
+    'main.cpp': `template<class T> struct Outer { struct Plain {}; };
+struct First { void save(); };
+struct Second { void save(); };
+namespace api {
+First make(Outer<int>::Plain);
+Second make(Outer<double>::Plain);
+First only(Outer<int>::Plain);
+}
+void first(Outer<int>::Plain a) { api::make(a).save(); }
+void second(Outer<double>::Plain b) { api::make(b).save(); }
+void temp() { api::make(Outer<int>::Plain{}).save(); }
+void single(Outer<int>::Plain a) { api::only(a).save(); }
+void mismatch(Outer<double>::Plain b) { api::only(b).save(); }
+void bad(Outer<float>::Plain c) { api::make(c).save(); }`,
+  });
+
+  it('distinguishes nested non-template types by their enclosing specialization', () => {
+    const prefix = 'Function:main.cpp:make#1~Plain~shape:Outer::Plain:none:value:0:';
+    const first = prefix + encodeURIComponent('Outer<int>::Plain');
+    const second = prefix + encodeURIComponent('Outer<double>::Plain');
+    expect(callTargets(result())).toEqual([
+      ['first', first],
+      ['first', 'Method:main.cpp:First.save#0'],
+      ['second', second],
+      ['second', 'Method:main.cpp:Second.save#0'],
+      ['single', 'Function:main.cpp:only#1'],
+      ['single', 'Method:main.cpp:First.save#0'],
+      ['temp', first],
+      ['temp', 'Method:main.cpp:First.save#0'],
+    ]);
+  });
+});
+
+describe('C++ alias lookup with prototype template defaults', () => {
+  const result = useFixture('cpp-prototype-template-defaults', {
+    'api.h': `struct Dog { void run(); };
+namespace api {
+template<class T = int> Dog make();
+template<class T = Dog> T get();
+template<class T> T required();
+}`,
+    'api.cpp': `#include "api.h"
+namespace api {
+template<class U> Dog make() { return {}; }
+template<class U> U get() { return {}; }
+template<class U> U required() { return {}; }
+template Dog make<int>();
+template Dog get<Dog>();
+}`,
+    'main.cpp': `#include "api.h"
+void call() { api::make().run(); }
+void explicitCall() { api::make<int>().run(); }
+void result() { api::get().run(); }
+void bad() { api::required().run(); }`,
+  });
+
+  it('takes the default from the header and links the call to the definition', () => {
+    const run = 'Method:api.h:Dog.run#0';
+    expect(callTargets(result())).toEqual([
+      ['call', 'Function:api.cpp:make#0'],
+      ['call', run],
+      ['explicitCall', 'Function:api.cpp:make#0'],
+      ['explicitCall', run],
+      ['result', 'Function:api.cpp:get#0'],
+      ['result', run],
+    ]);
+  });
+});
+
+describe('C++ alias lookup before a template default', () => {
+  const result = useFixture('cpp-late-template-default', {
+    'main.cpp': `struct Dog { void run(); };
+namespace api { template<class T> Dog make() { return {}; } }
+void early() { api::make().run(); }
+namespace api { template<class T = int> Dog make(); }
+void late() { api::make().run(); }`,
+  });
+
+  it('only uses defaults declared before the call', () => {
+    expect(callTargets(result())).toEqual([
+      ['late', factory],
+      ['late', 'Method:main.cpp:Dog.run#0'],
+    ]);
+  });
+});
+
+describe('C++ dependent pointer arguments in forwarding base aliases', () => {
+  const result = useFixture('cpp-base-pointer-default', {
+    'main.cpp': `struct Token {};
+template<class T, class U> struct Pair { void take(U); };
+template<class T, class U=T*> using Alias = Pair<T, U>;
+template<class X> struct D : Alias<X> {};
+template<class X> struct E : Alias<X, X*> {};
+template<int X> struct Wrong : Alias<X> {};
+void implicitArg(D<Token>& d, Token* t) { d.take(t); }
+void explicitArg(E<Token>& d, Token* t) { d.take(t); }
+void bad(D<Token>& d, Token t) { d.take(t); }`,
+  });
+
+  it('substitutes the preceding type under a pointer without accepting a value parameter', () => {
+    expect(
+      getRelationships(result(), 'EXTENDS')
+        .map(({ source, target }) => [source, target])
+        .sort(),
+    ).toEqual([
+      ['D', 'Pair'],
+      ['E', 'Pair'],
+    ]);
+    expect(callTargets(result())).toEqual([
+      ['explicitArg', 'Method:main.cpp:Pair.take#1'],
+      ['implicitArg', 'Method:main.cpp:Pair.take#1'],
+    ]);
+  });
+});
+
+describe('C++ pointer arguments supplied to a value factory', () => {
+  const result = useFixture('cpp-plain-result-pointer', {
+    'main.cpp': `struct Widget { void save(); };
+namespace api { template<class T> T make(); }
+void at() { api::make<Widget*>()[0].save(); }
+void arrow() { api::make<Widget*>()->save(); }
+void bad() { api::make<Widget>()->save(); }
+void badDot() { api::make<Widget*>().save(); }`,
+  });
+
+  it('accepts subscripting and arrow only on the pointer instantiation', () => {
+    const save = 'Method:main.cpp:Widget.save#0';
+    expect(callTargets(result())).toEqual([
+      ['arrow', factory],
+      ['arrow', save],
+      ['at', factory],
+      ['at', save],
+      ['bad', factory],
+      ['badDot', factory],
+    ]);
+  });
+});
+
+describe('C++ template defaults across prototypes', () => {
+  const result = useFixture('cpp-merged-template-defaults', {
+    'main.cpp': `struct Dog { void run(); };
+namespace api { template<class A, class B=A> B make(); }
+void premature() { api::make().run(); }
+namespace api {
+template<class C=Dog, class D> D make();
+template<class T, class U> U make() { return {}; }
+}
+void both() { api::make().run(); }
+void one() { api::make<Dog>().run(); }
+void two() { api::make<int, Dog>().run(); }`,
+  });
+
+  it('collects the visible defaults by position before instantiating a renamed definition', () => {
+    const run = 'Method:main.cpp:Dog.run#0';
+    const body = factory + '~c:127fa7y';
+    expect(callTargets(result())).toEqual([
+      ['both', body],
+      ['both', run],
+      ['one', body],
+      ['one', run],
+      ['two', body],
+      ['two', run],
+    ]);
+  });
+});
+
+describe('C++ value defaults on a template prototype', () => {
+  const result = useFixture('cpp-prototype-value-default', {
+    'main.cpp': `struct Dog { void run(); };
+namespace api {
+template<int N=1> Dog make();
+template<int N> Dog make() { return {}; }
+}
+void call() { api::make().run(); }
+void complete() { api::make<2>().run(); }
+void bad() { api::make<int>().run(); }`,
+  });
+
+  it('keeps the value parameter kind and links both calls to the body', () => {
+    const run = 'Method:main.cpp:Dog.run#0';
+    const body = factory + '~c:gts41d';
+    expect(callTargets(result())).toEqual([
+      ['call', body],
+      ['call', run],
+      ['complete', body],
+      ['complete', run],
+    ]);
+  });
+});
+
 describe('C++ argument kinds in forwarding base aliases', () => {
   const result = useFixture('cpp-forwarded-base-kinds', {
     'main.cpp': `template<class T> struct Base { void read(); };
@@ -428,6 +939,41 @@ void builtin(Builtin& d) { d.read(); }`,
       ['typed', baseRead],
       ['value', 'Method:main.cpp:Sequence.read#0'],
       ['valued', 'Method:main.cpp:Sequence.read#0'],
+    ]);
+  });
+});
+
+describe('C++ dependent defaults in forwarded base aliases', () => {
+  const result = useFixture('cpp-forwarded-base-defaults', {
+    'main.cpp': `struct Token {};
+template<class T, class U> struct Pair { void take(U); };
+template<class T, class U=T> using A = Pair<T, U>;
+template<class T, class U, class V> struct Triple { void last(V); };
+template<class T, class U=T, class V=U> using B = Triple<T, U, V>;
+template<class X> struct Derived : A<X> {};
+template<class X> struct Chain : B<X> {};
+template<class X> struct Override : B<X, int> {};
+template<int N> struct WrongKind : A<N> {};
+void first(Derived<Token>& d, Token t) { d.take(t); }
+void chained(Chain<Token>& d, Token t) { d.last(t); }
+void explicitSlot(Override<Token>& d) { d.last(1); }
+void wrong(Derived<Token>& d, Override<Token>& e, Token t) { d.take(1); e.last(t); }`,
+  });
+
+  it('uses the preceding argument, including an explicit override, for each default', () => {
+    expect(
+      getRelationships(result(), 'EXTENDS')
+        .map(({ source, target }) => [source, target])
+        .sort(),
+    ).toEqual([
+      ['Chain', 'Triple'],
+      ['Derived', 'Pair'],
+      ['Override', 'Triple'],
+    ]);
+    expect(callTargets(result())).toEqual([
+      ['chained', 'Method:main.cpp:Triple.last#1'],
+      ['explicitSlot', 'Method:main.cpp:Triple.last#1'],
+      ['first', 'Method:main.cpp:Pair.take#1'],
     ]);
   });
 });

@@ -47,7 +47,7 @@ import {
   setCppHeaderCallbacks,
   type CppAdlArgInfo,
 } from './adl.js';
-import { markCppInlineNamespaceRange } from './inline-namespaces.js';
+import { markCppInlineNamespaceRange, splitCppQualifiedCallee } from './inline-namespaces.js';
 import { extractCppTemplateConstraints } from './constraint-extractor.js';
 import { captureCppMemberLookupFacts } from './member-lookup.js';
 import {
@@ -79,6 +79,7 @@ import {
   resetCppIndexSpecializations,
 } from './index-operand.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
+import { encodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import {
   synthesizeCallableFlowCaptures,
   type CallableCaptureSignature,
@@ -704,6 +705,7 @@ export function emitCppScopeCaptures(
     const receiver = nodeMap['@reference.receiver'];
     if (memberCall && receiver) {
       recordCppMemberObject(receiver, memberCall, objectFacts);
+      if (receiver.type === 'subscript_expression') captureIndexedFactory(grouped, receiver);
       const owner = temporaryReceiverName(receiver);
       if (owner) grouped['@reference.receiver'] = nodeToCapture('@reference.receiver', owner);
     }
@@ -1275,6 +1277,28 @@ function captureCppAutoBinding(grouped: Record<string, Capture>, init: SyntaxNod
   delete grouped['@type-binding.assignment'];
 }
 
+// The generic receiver walk stops at a namespace-qualified free function.
+// Keep the call and its index together so lookup can use the selected return.
+function captureIndexedFactory(grouped: Record<string, Capture>, receiver: SyntaxNode) {
+  const call = receiver.childForFieldName('argument');
+  if (call?.type !== 'call_expression') return;
+  const fn = call.childForFieldName('function');
+  if (!fn || !isCppQualifiedCallee(fn)) return;
+  const parts = splitCppQualifiedCallee(fn.text);
+  const operand = cppIndexOperand(receiver, cppNumberLiteralClass, inferCppLiteralType);
+  if (!parts || !operand) return;
+  const chain = encodeReceiverChain(parts.receiver, [
+    { kind: 'call', name: parts.member.split('<', 1)[0].trim() },
+    { kind: 'index', operand },
+  ]);
+  if (chain)
+    grouped['@reference.receiver-chain'] = syntheticCapture(
+      '@reference.receiver-chain',
+      receiver,
+      chain,
+    );
+}
+
 /** A qualified function, function template or class used in an initializer. */
 function isCppQualifiedCallee(node: SyntaxNode): boolean {
   if (node.type !== 'qualified_identifier') return false;
@@ -1458,6 +1482,11 @@ function extractCppDeclarationReturnType(fnNode: SyntaxNode): string | undefined
     return undefined;
   }
   const typeText = typeNode.text.trim();
+  if (typeText !== 'auto' && fnNode.parent?.type === 'template_declaration') {
+    // The type node of both const T and T* is just T. A selected factory
+    // needs the complete declarator when substituting its template arguments.
+    return formatMemberOrParamSpelling(fnNode, typeNode, fnNode.childForFieldName('declarator'));
+  }
   if (typeText !== 'auto') return typeText.length > 0 ? typeText : undefined;
   if (funcDeclarator === null) return typeText;
   for (let i = 0; i < funcDeclarator.namedChildCount; i++) {

@@ -6,7 +6,7 @@ import type { CppParameterKind } from './integer-literal.js';
 // tokens separately so that neither Token nor a qualified q::T stands for T.
 export function mentionsBaseParameter(argument: string, name: string) {
   if (!argument.includes(name)) return false;
-  const text = withoutTypeComments(maskRawStrings(argument));
+  const { masked: text } = maskRawStrings(argument);
   const code = new Set(syntaxOffsets(text));
   let qualified = false;
   // A preprocessing number includes dots, exponents and suffixes. Keep
@@ -27,20 +27,39 @@ export function mentionsBaseParameter(argument: string, name: string) {
 // follows an expression, whereas a capture list starts one.
 function lambdaReturnArrow(text: string, code: ReadonlySet<number>, arrow: number) {
   let depth = 0;
+  let end = arrow;
   for (let i = arrow - 1; i >= 0; i--) {
     if (!code.has(i)) continue;
     const ch = text[i];
-    if (ch === ')' || ch === ']') depth++;
-    else if (ch === '(' || ch === '[') {
+    if (ch === ')' || ch === ']') {
+      if (!depth) end = i;
+      depth++;
+    } else if (ch === '(' || ch === '[') {
       if (!depth) return false;
       depth--;
-      if (!depth && ch === '[') return lambdaCanStart(text.slice(0, i).trimEnd());
+      if (!depth && ch === '[') {
+        // Front and back attributes can both intervene before the arrow.
+        const inside = text.slice(i + 1, end).trim();
+        if (inside.startsWith('[') && inside.endsWith(']')) continue;
+        return lambdaCanStart(text.slice(0, i).trimEnd(), text, arrow);
+      }
     } else if (!depth && '{};.'.includes(ch)) return false;
   }
   return false;
 }
 
-function lambdaCanStart(prefix: string) {
+function lambdaCanStart(prefix: string, text: string, arrow: number) {
+  // A comparison or shift can precede a lambda. A template-id can also
+  // precede a subscript (items<T>[i]->m), but then there is no lambda body.
+  if (prefix.endsWith('>')) {
+    let depth = 0;
+    for (const i of syntaxOffsets(text, arrow + 2)) {
+      if (text[i] === '(') depth++;
+      else if (text[i] === ')' && --depth < 0) return false;
+      else if (!depth && '{};'.includes(text[i])) return text[i] === '{';
+    }
+    return false;
+  }
   // ++[]() -> T& starts with a prefix operator. In p++[0]->T the same
   // token follows an expression and the brackets are a subscript.
   const before = /(?:\+\+|--)$/.test(prefix) ? prefix.slice(0, -2).trimEnd() : prefix;
@@ -73,15 +92,22 @@ function nextRawString(text: string, start: number) {
   }
 }
 
-function maskRawStrings(text: string) {
-  if (!text.includes('R"')) return text;
+/** Remove comments outside raw strings. Keep offsets in the masked text
+ * aligned with the spelling so a qualified name can retain its literals. */
+export function maskRawStrings(text: string) {
   let start = 0;
-  let result = '';
-  for (let raw = nextRawString(text, start); raw; raw = nextRawString(text, start)) {
-    result += text.slice(start, raw.quote) + '""';
-    start = raw.end;
+  let spelling = '';
+  let masked = '';
+  if (text.includes('R"')) {
+    for (let raw = nextRawString(text, start); raw; raw = nextRawString(text, start)) {
+      const before = withoutTypeComments(text.slice(start, raw.quote));
+      spelling += before + text.slice(raw.quote, raw.end);
+      masked += before + '"' + ' '.repeat(raw.end - raw.quote - 2) + '"';
+      start = raw.end;
+    }
   }
-  return result + text.slice(start);
+  const tail = withoutTypeComments(text.slice(start));
+  return { spelling: spelling + tail, masked: masked + tail };
 }
 
 // A non-type parameter may itself have a parameter list or an array bound.

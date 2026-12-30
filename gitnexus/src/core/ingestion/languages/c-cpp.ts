@@ -466,6 +466,10 @@ export const cppProvider = defineLanguage({
     },
   ] satisfies AstFrameworkPatternConfig[],
   treeSitterQueries: `${CPP_QUERIES}
+    (declaration
+      declarator: (pointer_declarator
+        declarator: (pointer_declarator
+          declarator: (function_declarator declarator: (identifier) @name)))) @definition.function
     (type_definition
       type: [
         (union_specifier !name body: (field_declaration_list)) @definition.union

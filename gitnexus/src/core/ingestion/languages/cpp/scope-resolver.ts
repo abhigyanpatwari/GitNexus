@@ -9,6 +9,7 @@ import {
   tagNamespacePrefixes,
 } from '../../scope-resolution/scope/walkers.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
+import { indexAccessRoute } from '../../scope-resolution/passes/index-access.js';
 import { extractElementTypeFromString } from '../../type-extractors/shared.js';
 import { cppProvider } from '../c-cpp.js';
 import { cppArityCompatibility } from './arity.js';
@@ -50,6 +51,8 @@ import { applyCppCaptureSideChannel } from './capture-side-channel.js';
 import { clearCppInlineNamespaces, populateCppInlineNamespaceScopes } from './inline-namespaces.js';
 import {
   clearCppQualifiedProducers,
+  cppIndexedFactory,
+  cppQualifiedResultAt,
   populateCppQualifiedProducers,
   resolveCppQualifiedCallee,
   resolveCppQualifiedNamespaceMember,
@@ -419,10 +422,26 @@ export const cppScopeResolver: ScopeResolver = {
     if (alias === null) return null;
     return alias ?? cppQualifiedTypeLookupSpelling(ref, scopes);
   },
-  resolveReceiverChainOwner: cppAliasFieldOwner,
+  resolveReceiverChainOwner: (site, scopes) => {
+    const indexed = cppIndexedFactory(site, scopes, qualifiedLookup);
+    if (!indexed) return cppAliasFieldOwner(site, scopes);
+    const { type, written, operand } = indexed;
+    const def = cppAliasReceiverOwner(type, scopes, site, true);
+    if (!def) return;
+    // Owner lookup proved a single pointer, possibly hidden by an alias.
+    const declaredSpelling = written.endsWith('*')
+      ? written.slice(0, -1).trimEnd()
+      : (def.qualifiedName ?? type.rawName);
+    if (incompatibleCppKey(declaredSpelling + '*', indexAccessRoute(operand, site, scopes, type)))
+      return;
+    return { def, declaredSpelling };
+  },
   selectReceiverTypeOwner: (receiver, site, scopes) =>
     cppAliasReceiverOwner(receiver, scopes, site),
   resolveReceiverMember: (owner, name, site, scopes, model) => {
+    const result = cppQualifiedResultAt(site, scopes);
+    if (result && cppAliasReceiverOwner(result, scopes, site) === null)
+      return { kind: 'inapplicable', candidateIds: [] };
     const explicit = site.rawQualifiedName && site.callForm === 'member' && site.name === name;
     const access = explicit ? cppAccessCaller(site.inScope, scopes) : undefined;
     const qualified = access ? cppQualifiedMemberOwner(owner, site, scopes, access) : undefined;
@@ -436,6 +455,7 @@ export const cppScopeResolver: ScopeResolver = {
       model,
       cppUniqueUsingBase,
       CPP_NARROWING_HOOKS,
+      (a, b) => cppSameFactoryArgument(a, b, site, scopes),
     );
     if (!member && qualified) return { kind: 'unknown', candidateIds: [] };
     if (member?.kind !== 'resolved' || (!qualified && !member.foundIn)) return member;
