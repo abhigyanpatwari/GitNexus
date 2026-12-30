@@ -13,7 +13,7 @@ import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/sdk/types.js';
 import { CompatibleStdioServerTransport } from '../../src/mcp/compatible-stdio-transport.js';
 import { createStreamableHttpHandler } from '../../src/mcp/http-transport.js';
 import { createMCPServer } from '../../src/mcp/server.js';
-import { mcpServerInstructions } from '../../src/mcp/tool-usage-policy.js';
+import { mcpServerInstructions } from '../../src/instructions/tool-usage-policy.js';
 import { LocalBackend } from '../../src/mcp/local/local-backend.js';
 
 function initializeMessage(id = 1): Record<string, unknown> {

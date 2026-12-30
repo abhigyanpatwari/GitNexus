@@ -43,6 +43,7 @@ import {
   createIncludeClosure,
 } from './include-closure.js';
 import type { CppDeduction } from './constraint-filter.js';
+import { cppConversionRank } from './conversion-rank.js';
 import { isCppInlineNamespaceScope } from './inline-namespaces.js';
 import {
   CPP_FUNDAMENTAL_POINTEE,
@@ -2416,6 +2417,7 @@ export function cppUniqueUsingBase(
     scopes,
     (name, origin, role) => templateArgumentName(name, origin, site, index, role),
     cppAccessCaller(site.inScope, scopes),
+    cppConversionRank,
   );
 }
 
@@ -2465,6 +2467,7 @@ export function cppQualifiedMemberOwner(
       scopes,
       (argument, origin, role) => templateArgumentName(argument, origin, site, index, role),
       access ?? cppAccessCaller(site.inScope, scopes),
+      cppConversionRank,
     );
     if (!matched) return;
     specialization = matched;

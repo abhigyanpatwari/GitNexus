@@ -43,10 +43,8 @@ import {
   resolveBranchPlacement,
   type BranchSummary,
 } from './branch-index.js';
+import { GITNEXUS_DIR, INDEX_METADATA_FILE, LEGACY_METADATA_FILE } from './storage-constants.js';
 import {
-  GITNEXUS_DIR,
-  INDEX_METADATA_FILE,
-  LEGACY_METADATA_FILE,
   getStoragePath,
   isMissingFilesystemError,
   loadMeta,
@@ -80,11 +78,9 @@ export type { BranchSummary };
 // Re-export the metadata primitives (extracted to repo-meta.ts) for the same
 // reason. They moved DOWN a layer so `branch-index.ts` can read the flat slot's
 // metadata without importing back out of this module — see repo-meta.ts for the
-// cycle that made the extraction necessary. `LEGACY_METADATA_FILE` stays
-// module-private here, exactly as before.
-export { getStoragePath, INDEX_METADATA_FILE, isMissingFilesystemError, loadMeta };
+// cycle that made the extraction necessary.
+export { getStoragePath, isMissingFilesystemError, loadMeta };
 export { ensureStoragePathWritable, InvalidStoragePathError };
-export { CONTENT_RETENTION_SCHEMA_VERSION } from './repo-meta.js';
 export type { ContentRetention, FtsProfile } from './repo-meta.js';
 export type { AnalyzerRunnerIdentity, RepoMeta };
 export { getGlobalDir } from './global-dir.js';

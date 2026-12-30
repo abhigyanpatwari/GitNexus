@@ -12,7 +12,7 @@ import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolv
 import { extractElementTypeFromString } from '../../type-extractors/shared.js';
 import { cppProvider } from '../c-cpp.js';
 import { cppArityCompatibility } from './arity.js';
-import { CPP_CONVERSION_ONLY_ARG_TYPE_PREFIXES, cppConversionRank } from './conversion-rank.js';
+import { CPP_NARROWING_HOOKS } from './overload-hooks.js';
 import { cppMergeBindings } from './merge-bindings.js';
 import { resolveCppImportTarget } from './import-target.js';
 import { cIncludeLookupFromConfig } from '../c/import-target.js';
@@ -47,15 +47,14 @@ import {
   populateCppIncludedOverloads,
 } from './callable-bindings.js';
 import { applyCppCaptureSideChannel } from './capture-side-channel.js';
+import { clearCppInlineNamespaces, populateCppInlineNamespaceScopes } from './inline-namespaces.js';
 import {
-  clearCppInlineNamespaces,
-  populateCppInlineNamespaceScopes,
+  clearCppQualifiedProducers,
   populateCppQualifiedProducers,
   resolveCppQualifiedCallee,
   resolveCppQualifiedNamespaceMember,
-} from './inline-namespaces.js';
+} from './qualified-namespace-call.js';
 import { populateCppRangeBindings } from './range-bindings.js';
-import { cppConstraintCompatibility } from './constraint-filter.js';
 import {
   cppAliasFieldOwner,
   cppAliasReceiverOwner,
@@ -167,6 +166,7 @@ export const cppScopeResolver: ScopeResolver = {
     clearCppDependentBases();
     clearCppAdlState();
     clearCppInlineNamespaces();
+    clearCppQualifiedProducers();
     clearCppUserDefinedConversions();
     clearCppMemberLookupState();
     clearCppUsingDeclarations();
@@ -202,11 +202,8 @@ export const cppScopeResolver: ScopeResolver = {
   // (def, callsite). ScopeResolver contract is (callsite, def).
   arityCompatibility: (callsite, def) => cppArityCompatibility(def, callsite),
 
-  // SFINAE / `requires`-clause aware overload filter (issue #1579).
-  // Drops candidates whose template constraints (`enable_if_t<P, T>`,
-  // C++20 `requires P`) provably fail at the call site. Three-valued —
-  // `'unknown'` keeps the candidate, preserving "degrade not lie".
-  constraintCompatibility: cppConstraintCompatibility,
+  // Rank conversions (#1578) and check SFINAE and requires constraints (#1579).
+  ...CPP_NARROWING_HOOKS,
   selectMostConstrained: preferCppConstraint,
   matchTemplateSpecializations(candidates, wanted, context) {
     const primary = candidates.find((def) => !def.templateArguments && def.typeParameters?.length);
@@ -403,11 +400,6 @@ export const cppScopeResolver: ScopeResolver = {
   isGlobalNameFallbackPlausible: ({ candidate, site, scopes }) =>
     site.rawQualifiedName !== undefined ||
     cppUnqualifiedFunctionVisible(candidate, site.inScope, scopes),
-  // C++ standard-conversion-sequence ranking for overload resolution (#1578).
-  // Disambiguates `f(int)` vs `f(double)` called with `f(2.5)` by scoring
-  // each candidate's conversion cost; exact match wins over standard conversion.
-  conversionRankFn: cppConversionRank,
-  conversionOnlyArgTypePrefixes: CPP_CONVERSION_ONLY_ARG_TYPE_PREFIXES,
   // Range-for element type inference: for (auto& user : users) → bind user to User
   populateRangeBindings: populateCppRangeBindings,
   // Return bindings stay with their declaring class or namespace. An absent
@@ -436,7 +428,15 @@ export const cppScopeResolver: ScopeResolver = {
     const qualified = access ? cppQualifiedMemberOwner(owner, site, scopes, access) : undefined;
     if (explicit && !qualified) return { kind: 'unknown', candidateIds: [] };
     const base = qualified?.target ?? owner;
-    const member = resolveCppReceiverMember(base, name, site, scopes, model, cppUniqueUsingBase);
+    const member = resolveCppReceiverMember(
+      base,
+      name,
+      site,
+      scopes,
+      model,
+      cppUniqueUsingBase,
+      CPP_NARROWING_HOOKS,
+    );
     if (!member && qualified) return { kind: 'unknown', candidateIds: [] };
     if (member?.kind !== 'resolved' || (!qualified && !member.foundIn)) return member;
     if (site.arity && qualified?.specialization?.acceptsMethod?.(member.definition) === false)

@@ -1,7 +1,7 @@
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { SupportedLanguages } from 'gitnexus-shared';
-import { requireVendoredGrammar } from './vendored-grammars.js';
+import { vendoredGrammarSource } from './vendored-grammars.js';
 
 const _require = createRequire(import.meta.url);
 
@@ -80,46 +80,39 @@ export function isGrammarSkipped(
 
 const ISSUES_URL = 'https://github.com/abhigyanpatwari/GitNexus/issues';
 
+// TS, TSX and Vue share a package. Loading stays lazy even when all three are disabled.
+const typeScriptBinding = () => _require('tree-sitter-typescript');
+
 export const GRAMMAR_SOURCES: Record<string, GrammarSource> = {
   [SupportedLanguages.JavaScript]: {
     packageName: 'tree-sitter-javascript',
-    load() {
-      return _require(this.packageName);
-    },
+    load: () => _require('tree-sitter-javascript'),
     unavailableNote:
       'JavaScript parsing requires `tree-sitter-javascript`. ' +
       'Check that the package and its native binding installed cleanly (`npm ci`).',
   },
   [SupportedLanguages.TypeScript]: {
     packageName: 'tree-sitter-typescript',
-    load() {
-      return _require(this.packageName).typescript;
-    },
+    load: () => typeScriptBinding().typescript,
     unavailableNote:
       'TypeScript parsing requires `tree-sitter-typescript`. ' +
       'Check that the package and its native binding installed cleanly (`npm ci`).',
   },
   [`${SupportedLanguages.TypeScript}:tsx`]: {
     packageName: 'tree-sitter-typescript',
-    load() {
-      return _require(this.packageName).tsx;
-    },
+    load: () => typeScriptBinding().tsx,
     unavailableNote:
       'TSX parsing requires `tree-sitter-typescript` (re-uses the same native binding as TS).',
   },
   [SupportedLanguages.Python]: {
     packageName: 'tree-sitter-python',
-    load() {
-      return _require(this.packageName);
-    },
+    load: () => _require('tree-sitter-python'),
     unavailableNote:
       'Python parsing requires `tree-sitter-python`. Check the install and native binding.',
   },
   [SupportedLanguages.Java]: {
     packageName: 'tree-sitter-java',
-    load() {
-      return _require(this.packageName);
-    },
+    load: () => _require('tree-sitter-java'),
     unavailableNote:
       'Java parsing requires `tree-sitter-java`. Check the install and native binding.',
   },
@@ -128,9 +121,9 @@ export const GRAMMAR_SOURCES: Record<string, GrammarSource> = {
   [SupportedLanguages.CSharp]: {
     packageName: 'tree-sitter-c-sharp',
     load() {
-      const root = path.dirname(_require.resolve(`${this.packageName}/package.json`));
+      const root = path.dirname(_require.resolve('tree-sitter-c-sharp/package.json'));
       const grammar = _require('node-gyp-build')(root);
-      grammar.nodeTypeInfo = _require(path.join(root, 'src/node-types.json'));
+      grammar.nodeTypeInfo = _require('tree-sitter-c-sharp/src/node-types.json');
       return grammar;
     },
     unavailableNote:
@@ -139,17 +132,12 @@ export const GRAMMAR_SOURCES: Record<string, GrammarSource> = {
   },
   [SupportedLanguages.CPlusPlus]: {
     packageName: 'tree-sitter-cpp',
-    load() {
-      return _require(this.packageName);
-    },
+    load: () => _require('tree-sitter-cpp'),
     unavailableNote:
       'C++ parsing requires `tree-sitter-cpp`. Check the install and native binding.',
   },
   [SupportedLanguages.ObjectiveC]: {
-    packageName: 'tree-sitter-objc',
-    load() {
-      return requireVendoredGrammar(this.packageName);
-    },
+    ...vendoredGrammarSource('tree-sitter-objc'),
     optional: true,
     severity: 'error',
     unavailableNote:
@@ -161,49 +149,37 @@ export const GRAMMAR_SOURCES: Record<string, GrammarSource> = {
   },
   [SupportedLanguages.Go]: {
     packageName: 'tree-sitter-go',
-    load() {
-      return _require(this.packageName);
-    },
+    load: () => _require('tree-sitter-go'),
     unavailableNote: 'Go parsing requires `tree-sitter-go`. Check the install and native binding.',
   },
   [SupportedLanguages.Rust]: {
     packageName: 'tree-sitter-rust',
-    load() {
-      return _require(this.packageName);
-    },
+    load: () => _require('tree-sitter-rust'),
     unavailableNote:
       'Rust parsing requires `tree-sitter-rust`. Check the install and native binding.',
   },
   [SupportedLanguages.PHP]: {
     packageName: 'tree-sitter-php',
-    load() {
-      return _require(this.packageName).php_only;
-    },
+    load: () => _require('tree-sitter-php').php_only,
     unavailableNote:
       'PHP parsing requires `tree-sitter-php` (the `php_only` export). ' +
       'Check the install and native binding.',
   },
   [SupportedLanguages.Ruby]: {
     packageName: 'tree-sitter-ruby',
-    load() {
-      return _require(this.packageName);
-    },
+    load: () => _require('tree-sitter-ruby'),
     unavailableNote:
       'Ruby parsing requires `tree-sitter-ruby`. Check the install and native binding.',
   },
   [SupportedLanguages.R]: {
     packageName: '@eagleoutice/tree-sitter-r',
-    load() {
-      return _require(this.packageName);
-    },
+    load: () => _require('@eagleoutice/tree-sitter-r'),
     unavailableNote:
       'R parsing requires `@eagleoutice/tree-sitter-r`. Check the install and native binding.',
   },
   [SupportedLanguages.Vue]: {
     packageName: 'tree-sitter-typescript',
-    load() {
-      return _require(this.packageName).typescript;
-    },
+    load: () => typeScriptBinding().typescript,
     unavailableNote:
       'Vue parsing piggybacks on `tree-sitter-typescript`. Check the install and native binding.',
   },
@@ -218,10 +194,7 @@ export const GRAMMAR_SOURCES: Record<string, GrammarSource> = {
   // user-opt-out grammar like Swift/Dart/Kotlin: a failure here is always an
   // install/platform problem the user needs to see.
   [SupportedLanguages.C]: {
-    packageName: 'tree-sitter-c',
-    load() {
-      return requireVendoredGrammar(this.packageName);
-    },
+    ...vendoredGrammarSource('tree-sitter-c'),
     optional: true,
     severity: 'error',
     unavailableNote:
@@ -237,10 +210,7 @@ export const GRAMMAR_SOURCES: Record<string, GrammarSource> = {
   // optionalDependencies — may be absent on platforms without prebuilds
   // or when users skip optional installs.
   [SupportedLanguages.Swift]: {
-    packageName: 'tree-sitter-swift',
-    load() {
-      return requireVendoredGrammar(this.packageName);
-    },
+    ...vendoredGrammarSource('tree-sitter-swift'),
     optional: true,
     userSkippable: true,
     unavailableNote:
@@ -250,10 +220,7 @@ export const GRAMMAR_SOURCES: Record<string, GrammarSource> = {
       `See ${ISSUES_URL}/1130.`,
   },
   [SupportedLanguages.Dart]: {
-    packageName: 'tree-sitter-dart',
-    load() {
-      return requireVendoredGrammar(this.packageName);
-    },
+    ...vendoredGrammarSource('tree-sitter-dart'),
     optional: true,
     userSkippable: true,
     unavailableNote:
@@ -263,10 +230,7 @@ export const GRAMMAR_SOURCES: Record<string, GrammarSource> = {
       `See ${ISSUES_URL}/1125.`,
   },
   [SupportedLanguages.Kotlin]: {
-    packageName: 'tree-sitter-kotlin',
-    load() {
-      return requireVendoredGrammar(this.packageName);
-    },
+    ...vendoredGrammarSource('tree-sitter-kotlin'),
     optional: true,
     userSkippable: true,
     unavailableNote:
@@ -276,10 +240,7 @@ export const GRAMMAR_SOURCES: Record<string, GrammarSource> = {
       `See ${ISSUES_URL}/2107.`,
   },
   [SupportedLanguages.Zig]: {
-    packageName: 'tree-sitter-zig',
-    load() {
-      return requireVendoredGrammar(this.packageName);
-    },
+    ...vendoredGrammarSource('tree-sitter-zig'),
     optional: true,
     userSkippable: true,
     unavailableNote:

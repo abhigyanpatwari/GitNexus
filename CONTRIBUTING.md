@@ -141,8 +141,6 @@ The [cycle rule](eslint-rules/no-static-import-cycle.ts) suggests which import t
 
 The fixer and extraction preview follow static dependencies before proposing a change. If the change could reorder or skip startup work, such as a top-level `await` or an unknown package import, they leave the cycle for review.
 
-Both the rule and the extraction tool ignore [accepted cycles](gitnexus/tools/import-graph/import-boundary-baseline.ts). To fix one, remove just its entry before you start. Restore the entry if the cycle remains.
-
 For a cycle that needs a new module, preview one extraction at a time from the repository root.
 
 ```bash

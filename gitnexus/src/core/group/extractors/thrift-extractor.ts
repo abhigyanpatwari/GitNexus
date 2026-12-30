@@ -1,5 +1,6 @@
 import { inSeries } from '../../../lib/utils.js';
 import { glob } from 'glob';
+import { resolveGlobRoot } from '../../ingestion/utils/glob-root.js';
 import Parser from 'tree-sitter';
 import { createIgnoreFilter } from '../../../config/ignore-service.js';
 import type { ContractExtractor, CypherExecutor } from '../contract-extractor.js';
@@ -219,7 +220,7 @@ function makeContract(
 export async function buildThriftContext(repoPath: string): Promise<ThriftContext> {
   const thriftIgnoreFilter = await createIgnoreFilter(repoPath);
   const thriftFiles = await glob('**/*.thrift', {
-    cwd: repoPath,
+    cwd: await resolveGlobRoot(repoPath),
     absolute: false,
     nodir: true,
     ignore: thriftIgnoreFilter,
@@ -293,7 +294,7 @@ export class ThriftExtractor implements ContractExtractor {
 
     const sourceIgnoreFilter = await createIgnoreFilter(repoPath);
     const sourceFiles = await glob(THRIFT_SCAN_GLOB, {
-      cwd: repoPath,
+      cwd: await resolveGlobRoot(repoPath),
       absolute: false,
       nodir: true,
       ignore: sourceIgnoreFilter,

@@ -61,7 +61,6 @@ import {
 import { extractCppVisibility } from './member-visibility.js';
 import { cppUnresolvedQualifiedBase } from './two-phase-lookup.js';
 import {
-  cppConstraintCompatibility,
   cppDeducedTemplateArgument,
   cppTemplateArgumentUses,
   type CppSameType,
@@ -80,7 +79,7 @@ import {
   cppReceiverQualifier,
   type CppImplicitObject,
 } from './implicit-object.js';
-import { CPP_CONVERSION_ONLY_ARG_TYPE_PREFIXES, cppConversionRank } from './conversion-rank.js';
+import type { CPP_NARROWING_HOOKS } from './overload-hooks.js';
 
 interface EnclosingTemplates {
   /** In Outer<T>::Base<U>, T belongs to Outer. Keep it out of Base's arguments. */
@@ -720,6 +719,13 @@ function boundParameter(
   };
 }
 
+interface BaseArgumentContext {
+  readonly argumentsOf: TemplatePath['argumentsOf'];
+  readonly scopes: ScopeResolutionIndexes;
+  readonly shapes: ArgumentShapes;
+  readonly conversionRankFn: typeof CPP_NARROWING_HOOKS.conversionRankFn;
+}
+
 // B<int>::f(T) can accept a double. That conversion says nothing about
 // f(Box<T>) called with Box<double>.
 function acceptsFixedParameter(
@@ -727,14 +733,13 @@ function acceptsFixedParameter(
   bound: ArgumentList[number],
   site: ReferenceSite,
   index: number,
-  scopes: ScopeResolutionIndexes,
-  shapes?: ArgumentShapes,
+  { scopes, shapes, conversionRankFn }: BaseArgumentContext,
 ) {
   const arg = site.argumentTypeClasses?.[index];
   if (!bound || !arg || arg.indirection === 'unknown') return false;
   const fixed = boundParameter(param, bound, scopes, shapes);
   if (!fixed) return false;
-  const rank = cppConversionRank(site.argumentTypes?.[index] ?? arg.base, fixed.base, arg, fixed);
+  const rank = conversionRankFn(site.argumentTypes?.[index] ?? arg.base, fixed.base, arg, fixed);
   // Ranks from 4 require a user-defined conversion or an ellipsis.
   return rank < 4;
 }
@@ -746,10 +751,9 @@ function matchesBaseArguments(
   method: SymbolDefinition,
   site: ReferenceSite,
   actual: ArgumentList | undefined,
-  argumentsOf: TemplatePath['argumentsOf'],
-  scopes: ScopeResolutionIndexes,
-  shapes?: ArgumentShapes,
+  context: BaseArgumentContext,
 ) {
+  const { argumentsOf, scopes, shapes } = context;
   actual = baseParameterBindings(target, actual, argumentsOf, shapes, cppTemplateFacts);
   if (!actual) return false;
   const parameters = cppTemplateFacts(target)?.parameterSlots ?? target.typeParameters ?? [];
@@ -766,10 +770,7 @@ function matchesBaseArguments(
       checked = true;
       if (type && sameTemplateArguments([actual[i]], argumentsOf(undefined, '<' + type + '>')))
         continue;
-      if (
-        param.base !== name ||
-        !acceptsFixedParameter(param, actual[i], site, index, scopes, shapes)
-      )
+      if (param.base !== name || !acceptsFixedParameter(param, actual[i], site, index, context))
         return false;
     }
   }
@@ -800,6 +801,7 @@ export function cppMatchesClassTemplate(
   scopes: ScopeResolutionIndexes,
   resolve: ResolveArgument,
   access: CppAccessContext,
+  conversionRankFn: typeof CPP_NARROWING_HOOKS.conversionRankFn,
 ):
   | (BaseAccess & {
       readonly selected?: SymbolDefinition;
@@ -827,21 +829,14 @@ export function cppMatchesClassTemplate(
   const argumentsOf =
     applied?.argumentsOf ?? templateArgumentKeys(scopes, resolve, cppTemplateFacts, shapes);
   const initial = receiverTemplateArguments(receiver, site, scopes, resolve, argumentsOf, shapes);
+  const context = { initial, scopes, argumentsOf, shapes, conversionRankFn };
   if (qualifier === undefined) {
-    const path = inspectBasePaths(receiver.nodeId, target.nodeId, access, undefined, {
-      initial,
-      scopes,
-      argumentsOf,
-    });
-    if (
-      method &&
-      !matchesBaseArguments(target, method, site, path?.args, argumentsOf, scopes, shapes)
-    )
-      return;
+    const path = inspectBasePaths(receiver.nodeId, target.nodeId, access, undefined, context);
+    if (method && !matchesBaseArguments(target, method, site, path?.args, context)) return;
     return path;
   }
   const wanted = declaring
-    ? introducedArguments(receiver, declaring, target, written, { initial, scopes, argumentsOf })
+    ? introducedArguments(receiver, declaring, target, written, context)
     : (applied?.wanted ?? argumentsOf(target, written));
   if (!wanted || wanted.includes(undefined)) return;
   const template = {
@@ -866,7 +861,7 @@ export function cppMatchesClassTemplate(
   const acceptsMethod = (member: SymbolDefinition) =>
     member.ownerId !== selected.nodeId ||
     !dependsOnAliasedBase(receiver.nodeId, member, scopes) ||
-    matchesBaseArguments(selected, member, site, wanted, argumentsOf, scopes, shapes);
+    matchesBaseArguments(selected, member, site, wanted, context);
   return path && { ...path, selected, acceptsMethod };
 }
 
@@ -1593,6 +1588,7 @@ export function resolveCppReceiverMember(
   scopes: ScopeResolutionIndexes,
   model: SemanticModel,
   uniqueUsingBase: UniqueUsingBase,
+  narrowing: typeof CPP_NARROWING_HOOKS,
 ): CppMemberSelection | undefined {
   if (callsite.kind !== 'call') return undefined;
   const receiver = cppCallObject(
@@ -1604,7 +1600,7 @@ export function resolveCppReceiverMember(
   const own = memberUsingsByDefId.has(ownerDef.nodeId)
     ? undefined
     : model.methods.lookupAllByOwner(ownerDef.nodeId, memberName);
-  if (own?.length) return chooseOverload(uniqueDefinitions(own), callsite, receiver);
+  if (own?.length) return chooseOverload(uniqueDefinitions(own), callsite, receiver, narrowing);
 
   const walk = templateUsingNames.has(memberName)
     ? introducedTemplate(ownerDef, callsite, scopes, uniqueUsingBase)
@@ -1618,7 +1614,7 @@ export function resolveCppReceiverMember(
     return { kind: 'ambiguous', candidateIds: lookup.definitions.map((def) => def.nodeId) };
   if (needsBaseSubstitution(ownerDef, lookup.definitions, callsite, scopes, uniqueUsingBase))
     return { kind: 'unknown', candidateIds: lookup.definitions.map((def) => def.nodeId) };
-  const result = chooseOverload(lookup.definitions, callsite, receiver);
+  const result = chooseOverload(lookup.definitions, callsite, receiver, narrowing);
   if (result?.kind !== 'resolved') return result;
   const method = result.definition;
   const foundIn = lookup.foundIn;
@@ -2002,6 +1998,7 @@ function explicitArgumentsNoWorse(
   preferred: SymbolDefinition,
   other: SymbolDefinition,
   site: ReferenceSite,
+  cppConversionRank: typeof CPP_NARROWING_HOOKS.conversionRankFn,
 ): boolean {
   if (site.arity === 0) return true;
   if (site.arity === undefined || site.argumentTypes?.length !== site.arity) return false;
@@ -2026,6 +2023,7 @@ function rankTiedMemberObjects(
   candidates: readonly SymbolDefinition[],
   receiver: CppImplicitObject | undefined,
   site: ReferenceSite,
+  cppConversionRank: typeof CPP_NARROWING_HOOKS.conversionRankFn,
 ): readonly SymbolDefinition[] {
   if (!receiver || candidates.length < 2) return candidates;
   return candidates.filter((candidate) => {
@@ -2035,7 +2033,7 @@ function rankTiedMemberObjects(
       return (
         cppObjectNoWorse(otherObject, object, receiver) &&
         !cppObjectNoWorse(object, otherObject, receiver) &&
-        explicitArgumentsNoWorse(other, candidate, site)
+        explicitArgumentsNoWorse(other, candidate, site, cppConversionRank)
       );
     });
   });
@@ -2086,6 +2084,7 @@ function chooseOverload(
   candidates: readonly SymbolDefinition[],
   callsite: ReferenceSite,
   receiver: CppImplicitObject | undefined,
+  narrowing: typeof CPP_NARROWING_HOOKS,
 ): ReceiverMemberResolution | undefined {
   if (candidates.length === 0) return undefined;
   const eligible = receiver
@@ -2097,9 +2096,7 @@ function chooseOverload(
   const hooks = {
     incompatibleConversionsAreFinal: receiverFiltered,
     argumentTypeClasses: callsite.argumentTypeClasses,
-    conversionRankFn: cppConversionRank,
-    conversionOnlyArgTypePrefixes: CPP_CONVERSION_ONLY_ARG_TYPE_PREFIXES,
-    constraintCompatibility: cppConstraintCompatibility,
+    ...narrowing,
   };
   const acceptsArguments = (candidate: SymbolDefinition) =>
     narrowOverloadCandidates([candidate], callsite.arity, callsite.argumentTypes, {
@@ -2122,7 +2119,7 @@ function chooseOverload(
   );
   if (unresolved)
     return { kind: 'unknown', candidateIds: explicit.map((candidate) => candidate.nodeId) };
-  const narrowed = rankTiedMemberObjects(explicit, receiver, callsite);
+  const narrowed = rankTiedMemberObjects(explicit, receiver, callsite, narrowing.conversionRankFn);
   const selected = narrowed.length === 1 ? narrowed[0] : preferCppConstraint(narrowed, callsite);
   if (selected) {
     return confirmSelectedMember(selected, eligible, receiver, acceptsArguments, callsite);
