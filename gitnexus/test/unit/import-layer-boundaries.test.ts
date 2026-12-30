@@ -105,6 +105,42 @@ describe('package-local CommonJS imports', () => {
     });
   });
 
+  it('follows import() between shipped helpers without closing a static cycle', (t) => {
+    const { src, lint } = project(t, {
+      'hooks/start.cjs': "module.exports = () => import('./helper.cjs');",
+    });
+    const { edges, unresolved } = scanSourceImports(src);
+    expect(unresolved).toEqual([]);
+    expect(edges).toContainEqual(edge('../hooks/start.cjs', '../hooks/helper.cjs', 'deferred'));
+    expect(findLayerViolations(edges, LOWER_LAYER, UPPER_LAYERS)).toEqual([
+      edge('../hooks/helper.cjs', 'cli/run.cts'),
+    ]);
+    expect(findInitializationCycles(edges)).toEqual([]);
+    expect(lint()).toMatchObject({ layer: [{ messageId: 'layer' }], cycles: [] });
+  });
+
+  it('rechecks a static ES import of a helper when the package files list changes', (t) => {
+    const text = "import '../../hooks/start.cjs';";
+    const { tree, src } = project(t, {
+      'src/core/entry.cts': '',
+      'src/core/entry.mts': text,
+      'src/cli/run.cts': "require('../core/entry.mjs');",
+    });
+    const lint = () => importGraphFor(path.join(src, 'core/entry.mts'), { text }, src);
+    const { edges, unresolved } = scanSourceImports(src);
+    expect(unresolved).toEqual([]);
+    expect(edges).toContainEqual(edge('core/entry.mts', '../hooks/start.cjs'));
+    expect(lint()).toMatchObject({
+      layer: [{ messageId: 'layer' }],
+      cycles: [{ messageId: 'cycle' }],
+    });
+    writeFileSync(path.join(tree, 'package.json'), JSON.stringify({ files: ['dist'] }));
+    expect(lint()).toMatchObject({
+      layer: [{ messageId: 'unresolved', data: { specifier: '../../hooks/start.cjs' } }],
+      cycles: [{ messageId: 'incomplete' }],
+    });
+  });
+
   it('reports a broken source file loaded from a helper', (t) => {
     const { lint } = project(t, {
       'hooks/helper.cjs': "require('../dist/lib/run.cjs');",
@@ -119,6 +155,34 @@ describe('package-local CommonJS imports', () => {
   it('keeps an unresolved deferred helper load out of the cycle rule', (t) => {
     const { lint } = project(t, { 'hooks/helper.cjs': 'module.exports = () => require(unknown);' });
     expect(lint()).toMatchObject({ layer: [{ messageId: 'unresolved' }], cycles: [] });
+  });
+
+  it('requires a fully static path to a missing load, even when a deferred path is found first', (t) => {
+    const deferred = "module.exports = () => require('./helper.cjs');";
+    const { tree, lint } = project(t, {
+      'hooks/start.cjs': deferred,
+      'hooks/bridge.cjs': binding,
+      'hooks/helper.cjs': "require('./missing.cjs');",
+    });
+    const layer = [
+      { messageId: 'unresolved', data: { specifier: '../hooks/helper.cjs: ./missing.cjs' } },
+    ];
+    expect(lint()).toMatchObject({ layer, cycles: [] });
+    writeFileSync(path.join(tree, 'hooks/start.cjs'), `${deferred} require('./bridge.cjs');`);
+    expect(lint()).toMatchObject({ layer, cycles: [{ messageId: 'incomplete' }] });
+  });
+
+  it('reports incomplete cycles only at imports with a static path to a broken file', (t) => {
+    const { lint } = project(t, {
+      'hooks/start.cjs': "module.exports = () => import('./helper.cjs');",
+      'hooks/other.cjs': binding,
+      'hooks/helper.cjs': "require('../dist/lib/run.cjs');",
+      'src/lib/run.cts': 'require(',
+    });
+    expect(lint(`${entry} require('../../hooks/other.cjs');`)).toMatchObject({
+      layer: [{ messageId: 'unparsed' }, { messageId: 'unparsed' }],
+      cycles: [{ messageId: 'incomplete', site: { specifier: '../../hooks/other.cjs' } }],
+    });
   });
 
   it('checks unsaved imports, including cycles confined to the imported helpers', (t) => {

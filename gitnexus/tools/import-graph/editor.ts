@@ -179,11 +179,12 @@ interface ImportGraph {
 
 /** Helpers outside src/ have no lint pass of their own. Attribute problems in
  * the helper chain to the TypeScript site that imports it. */
-function helperSites(graph: DiskGraph, own: FileImports) {
+function helperSites(graph: DiskGraph, own: FileImports, onlyKind?: ImportKind) {
   const sites = new Map<string, FileImports['sites']>();
+  const read = (name: string) => graph.byFile.get(name);
   for (const site of own.sites) {
-    if (!site.target?.endsWith('.cjs')) continue;
-    for (const [file] of scanner.walkImports([site.target], (name) => graph.byFile.get(name))) {
+    if (!site.target?.endsWith('.cjs') || (onlyKind && site.kind !== onlyKind)) continue;
+    for (const [file] of scanner.walkImports([site.target], read, onlyKind)) {
       const importers = sites.get(file) ?? [];
       importers.push(site);
       sites.set(file, importers);
@@ -201,6 +202,7 @@ function uncheckedImports(
 ) {
   const layer: Finding[] = [];
   const cycles: Finding[] = [];
+  let staticHelpers: typeof helpers | undefined;
   function check(site: ImportSite, load: FileImports['sites'][number], helper?: string) {
     const { target } = load;
     let detail: string;
@@ -212,10 +214,13 @@ function uncheckedImports(
       layer.push({ site, messageId: 'unparsed', data: { file: target } });
       detail = `Cannot parse ${target} to check for cycles.`;
     } else return;
-    // The cycle rule can run alone. Only static loads affect initialization.
-    if (site.kind === 'static' && load.kind === 'static') {
-      cycles.push({ site, messageId: 'incomplete', data: { detail } });
+    if (site.kind !== 'static' || load.kind !== 'static') return;
+    if (helper) {
+      // A deferred path may reach the same helper before a fully static path.
+      staticHelpers ??= helperSites(graph, own, 'static');
+      if (!staticHelpers.get(helper)?.includes(site)) return;
     }
+    cycles.push({ site, messageId: 'incomplete', data: { detail } });
   }
   for (const site of own.sites) check(site, site);
   for (const [helper, sites] of helpers) {

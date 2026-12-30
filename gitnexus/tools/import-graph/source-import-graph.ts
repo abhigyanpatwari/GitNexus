@@ -887,7 +887,7 @@ function resolveWritten(
       (file) =>
         sourceFiles.has(file) || (file.endsWith('.json') && existsSync(path.join(root, file))),
     );
-  if (commonJs && path.posix.extname(written) === '.cjs') {
+  if (path.posix.extname(written) === '.cjs') {
     const asset = resolvePackageAsset(root, written);
     if (asset) return asset;
   }
@@ -1122,8 +1122,8 @@ export function linkImports(
   let dependsOnDisk = false;
   const linked = sites.map((site) => {
     const { specifier, kind, commonJs = isCommonJsFile(file) } = site;
-    // Only JSON and CommonJS resolution can consult files outside sourceFiles.
-    dependsOnDisk ||= commonJs || specifier.includes('.json');
+    // ES imports of JSON and packaged helpers also depend on files outside sourceFiles.
+    dependsOnDisk ||= commonJs || specifier.includes('.json') || specifier.endsWith('.cjs');
     const target = specifier.startsWith('.')
       ? resolveRelative(root, file, specifier, sourceFiles, commonJs)
       : undefined;
@@ -1157,13 +1157,15 @@ export function importsOfFile(
 export function* walkImports<T extends { edges: readonly SourceImport[] }>(
   sourceFiles: Iterable<string>,
   read: (file: string) => T | undefined,
+  onlyKind?: ImportKind,
 ) {
   const pending = new Set(sourceFiles);
   for (const file of pending) {
     const entry = read(file);
     if (!entry) throw new Error(`Missing imports for ${file}`);
     yield [file, entry] as const;
-    for (const { target } of entry.edges) {
+    for (const { target, kind } of entry.edges) {
+      if (onlyKind && kind !== onlyKind) continue;
       if (target.endsWith('.cjs')) pending.add(target);
     }
   }
