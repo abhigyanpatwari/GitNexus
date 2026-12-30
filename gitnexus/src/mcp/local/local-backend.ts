@@ -5773,6 +5773,8 @@ export class LocalBackend {
         MATCH (n:\`Variable\`) WHERE n.id IN $ids RETURN n.id AS id, 'Variable' AS label
         UNION ALL
         MATCH (n:\`Static\`) WHERE n.id IN $ids RETURN n.id AS id, 'Static' AS label
+        UNION ALL
+        MATCH (n:\`Property\`) WHERE n.id IN $ids RETURN n.id AS id, 'Property' AS label
         `,
         { ids },
       );
@@ -8924,7 +8926,10 @@ export class LocalBackend {
         probed.map(async (c) => {
           const cType = c.type || '';
           const cRelTypes =
-            (cType === 'Class' || cType === 'Interface') &&
+            (cType === 'Class' ||
+              cType === 'Interface' ||
+              cType === 'Method' ||
+              cType === 'Property') &&
             !hasExplicitRelationTypes &&
             !relationTypes.includes('ACCESSES')
               ? [...relationTypes, 'ACCESSES']
@@ -9139,7 +9144,10 @@ export class LocalBackend {
     }
 
     const effectiveRelationTypes =
-      (symType === 'Class' || symType === 'Interface') &&
+      (symType === 'Class' ||
+        symType === 'Interface' ||
+        symType === 'Method' ||
+        symType === 'Property') &&
       !hasExplicitRelationTypes &&
       !relationTypes.includes('ACCESSES')
         ? [...relationTypes, 'ACCESSES']
