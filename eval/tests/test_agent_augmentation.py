@@ -42,3 +42,18 @@ def test_quoted_and_escaped_searches_still_augment(command):
     env.execute.assert_called_once()
     assert env.execute.call_args.args[0]["command"].startswith('gitnexus-augment "needle"')
     assert agent.gitnexus_metrics.augmentation_hits == 1
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("echo `grep needle file`", "needle"),
+        ("echo $(rg needle file)", "needle"),
+        ("tool --rg needle", None),
+        ("other-grep needle", None),
+        ("tool.ag needle", None),
+        ("my_rg needle", None),
+    ],
+)
+def test_search_tool_boundaries_in_shell_commands(command, expected):
+    assert GitNexusAgent._extract_search_pattern(command) == expected
