@@ -103,6 +103,23 @@ describe('computeFileHash', () => {
     }
   });
 
+  it('retries Windows EACCES only briefly because it may be a permanent denial', async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+    const spy = vi.spyOn(fs, 'readFile').mockImplementation(async () => {
+      const err = new Error('permission denied') as NodeJS.ErrnoException;
+      err.code = 'EACCES';
+      throw err;
+    });
+    try {
+      expect(await computeFileHash('/denied/file.txt')).toBeNull();
+      expect(spy).toHaveBeenCalledTimes(3);
+    } finally {
+      spy.mockRestore();
+      Object.defineProperty(process, 'platform', platform);
+    }
+  });
+
   it('different content → different hash', async () => {
     const dir = await mkdtemp(path.join(tmpdir(), 'gnx-fh-'));
     try {
