@@ -21,15 +21,17 @@ import {
   Layers,
 } from '@/lib/lucide-icons';
 import { useAppState } from '../hooks/useAppState';
+import { useGraphRequest } from '../hooks/useGraphRequest';
 import { ProcessFlowModal } from './ProcessFlowModal';
-import type { ProcessData, ProcessStep } from '../lib/mermaid-generator';
+import type { ProcessData, ProcessEdge, ProcessStep } from '../lib/mermaid-generator';
 
 /** Validate that an ID contains only expected node identifier characters (no Cypher metacharacters or spaces) */
 const isSafeId = (id: string): boolean => /^[a-zA-Z0-9_:.\-/@]+$/.test(id);
 
 export const ProcessesPanel = () => {
   const { t } = useTranslation(['graph']);
-  const { graph, runQuery, setHighlightedNodeIds, highlightedNodeIds } = useAppState();
+  const { graph, currentRepo, runQuery, setHighlightedNodeIds, highlightedNodeIds } = useAppState();
+  const beginRequest = useGraphRequest();
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedProcess, setSelectedProcess] = useState<ProcessData | null>(null);
   const [expandedSections, setExpandedSections] = useState<Set<string>>(
@@ -93,8 +95,36 @@ export const ProcessesPanel = () => {
     });
   }, []);
 
+  const loadEdges = useCallback(
+    async (steps: ProcessStep[], isCurrent: () => boolean): Promise<ProcessEdge[]> => {
+      const ids = steps.map((step) => step.id).filter(isSafeId);
+      if (!ids.length) return [];
+      const list = ids.map((id) => `'${escapeCypherString(id)}'`).join(',');
+      try {
+        const rows = await runQuery(`
+          MATCH (from)-[r:CodeRelation {type: 'CALLS'}]->(to)
+          WHERE from.id IN [${list}] AND to.id IN [${list}]
+          RETURN from.id AS fromId, to.id AS toId, r.type AS type
+        `);
+        return rows
+          .map((row) => ({
+            from: row.fromId || row[0],
+            to: row.toId || row[1],
+            type: row.type || row[2] || 'CALLS',
+          }))
+          .filter((edge) => edge.from !== edge.to);
+      } catch (error) {
+        // The process diagram can still show a linear flow without edges.
+        if (isCurrent()) console.warn('Could not fetch process edges:', error);
+        return [];
+      }
+    },
+    [runQuery],
+  );
+
   // Load ALL processes and combine into one mega-diagram
   const handleViewAllProcesses = useCallback(async () => {
+    const isCurrent = beginRequest();
     setLoadingProcess('all');
 
     try {
@@ -106,10 +136,7 @@ export const ProcessesPanel = () => {
 
       // Collect all steps from all processes
       const allStepsMap = new Map<string, ProcessStep>();
-      const allEdges: Array<{ from: string; to: string; type: string }> = [];
 
-      // Fetch steps for all processes concurrently in batches if needed, but for now sequentially to be safe
-      // Optimization: Fetch all steps in one query if possible
       const allStepsQuery = `
                 MATCH (s)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process)
                 WHERE p.id IN [${allProcessIds.map((id) => `'${escapeCypherString(id)}'`).join(',')}]
@@ -117,6 +144,7 @@ export const ProcessesPanel = () => {
             `;
 
       const stepsResult = await runQuery(allStepsQuery);
+      if (!isCurrent()) return;
 
       for (const row of stepsResult) {
         const stepId = row.id || row[0];
@@ -131,33 +159,8 @@ export const ProcessesPanel = () => {
       }
 
       const allSteps = Array.from(allStepsMap.values());
-      const stepIds = allSteps.map((s) => s.id).filter(isSafeId);
-
-      // Query for all CALLS edges between the combined steps
-      if (stepIds.length > 0) {
-        // Batch query if too many steps
-        const edgesQuery = `
-                    MATCH (from)-[r:CodeRelation {type: 'CALLS'}]->(to)
-                    WHERE from.id IN [${stepIds.map((id) => `'${escapeCypherString(id)}'`).join(',')}]
-                      AND to.id IN [${stepIds.map((id) => `'${escapeCypherString(id)}'`).join(',')}]
-                    RETURN from.id AS fromId, to.id AS toId, r.type AS type
-                `;
-
-        try {
-          const edgesResult = await runQuery(edgesQuery);
-          allEdges.push(
-            ...edgesResult
-              .map((row: any) => ({
-                from: row.fromId || row[0],
-                to: row.toId || row[1],
-                type: row.type || row[2] || 'CALLS',
-              }))
-              .filter((edge) => edge.from !== edge.to),
-          );
-        } catch (err) {
-          console.warn('Could not fetch combined edges:', err);
-        }
-      }
+      const allEdges = await loadEdges(allSteps, isCurrent);
+      if (!isCurrent()) return;
 
       const combinedProcessData: ProcessData = {
         id: 'combined-all',
@@ -170,16 +173,17 @@ export const ProcessesPanel = () => {
 
       setSelectedProcess(combinedProcessData);
     } catch (error) {
-      console.error('Failed to load combined processes:', error);
+      if (isCurrent()) console.error('Failed to load combined processes:', error);
     } finally {
-      setLoadingProcess(null);
+      if (isCurrent()) setLoadingProcess(null);
     }
-  }, [processes, runQuery, t]);
+  }, [beginRequest, processes, runQuery, loadEdges, t]);
 
   // Load process steps and open modal
   const handleViewProcess = useCallback(
     async (processId: string, label: string, processType: string) => {
       if (!isSafeId(processId)) return;
+      const isCurrent = beginRequest();
       setLoadingProcess(processId);
 
       try {
@@ -191,41 +195,17 @@ export const ProcessesPanel = () => {
       `;
 
         const stepsResult = await runQuery(stepsQuery);
+        if (!isCurrent()) return;
 
-        const steps: ProcessStep[] = stepsResult.map((row: any) => ({
+        const steps: ProcessStep[] = stepsResult.map((row) => ({
           id: row.id || row[0],
           name: row.name || row[1] || t('graph:processes.unknownStep'),
           filePath: row.filePath || row[2],
           stepNumber: row.stepNumber || row.step || row[3] || 0,
         }));
 
-        // Get step IDs for edge query
-        const stepIds = steps.map((s) => s.id).filter(isSafeId);
-
-        // Query for CALLS edges between the steps in this process
-        let edges: Array<{ from: string; to: string; type: string }> = [];
-        if (stepIds.length > 0) {
-          const edgesQuery = `
-          MATCH (from)-[r:CodeRelation {type: 'CALLS'}]->(to)
-          WHERE from.id IN [${stepIds.map((id) => `'${escapeCypherString(id)}'`).join(',')}]
-            AND to.id IN [${stepIds.map((id) => `'${escapeCypherString(id)}'`).join(',')}]
-          RETURN from.id AS fromId, to.id AS toId, r.type AS type
-        `;
-
-          try {
-            const edgesResult = await runQuery(edgesQuery);
-            edges = edgesResult
-              .map((row: any) => ({
-                from: row.fromId || row[0],
-                to: row.toId || row[1],
-                type: row.type || row[2] || 'CALLS',
-              }))
-              .filter((edge) => edge.from !== edge.to); // Remove self-loops
-          } catch (err) {
-            console.warn('Could not fetch edges:', err);
-            // Continue with empty edges - will fallback to linear
-          }
-        }
+        const edges = await loadEdges(steps, isCurrent);
+        if (!isCurrent()) return;
 
         // Get clusters for this process
         const processNode = graph?.nodes.find((n) => n.id === processId);
@@ -242,16 +222,23 @@ export const ProcessesPanel = () => {
 
         setSelectedProcess(processData);
       } catch (error) {
-        console.error('Failed to load process steps:', error);
+        if (isCurrent()) console.error('Failed to load process steps:', error);
       } finally {
-        setLoadingProcess(null);
+        if (isCurrent()) setLoadingProcess(null);
       }
     },
-    [runQuery, graph, t],
+    [beginRequest, runQuery, loadEdges, graph, t],
   );
 
   // Cache for process steps (so we don't re-query when toggling focus)
   const [processStepsCache, setProcessStepsCache] = useState<Map<string, string[]>>(new Map());
+
+  useEffect(() => {
+    setProcessStepsCache(new Map());
+    setSelectedProcess(null);
+    setFocusedProcessId(null);
+    setLoadingProcess(null);
+  }, [graph, currentRepo]);
 
   // Toggle focus for any process - loads steps on demand
   const handleToggleFocusForProcess = useCallback(
@@ -265,14 +252,15 @@ export const ProcessesPanel = () => {
       }
 
       // Check if we have cached steps
-      if (processStepsCache.has(processId)) {
-        const stepIds = processStepsCache.get(processId)!;
-        setHighlightedNodeIds(new Set(stepIds));
+      const cachedSteps = processStepsCache.get(processId);
+      if (cachedSteps) {
+        setHighlightedNodeIds(new Set(cachedSteps));
         setFocusedProcessId(processId);
         return;
       }
 
       // Load steps for this process
+      const isCurrent = beginRequest();
       setLoadingProcess(processId);
       try {
         const stepsQuery = `
@@ -280,7 +268,8 @@ export const ProcessesPanel = () => {
                 RETURN s.id AS id
             `;
         const stepsResult = await runQuery(stepsQuery);
-        const stepIds = stepsResult.map((row: any) => row.id || row[0]);
+        if (!isCurrent()) return;
+        const stepIds = stepsResult.map((row) => row.id || row[0]);
 
         // Cache the result
         setProcessStepsCache((prev) => new Map(prev).set(processId, stepIds));
@@ -289,12 +278,12 @@ export const ProcessesPanel = () => {
         setHighlightedNodeIds(new Set(stepIds));
         setFocusedProcessId(processId);
       } catch (error) {
-        console.error('Failed to load process steps for focus:', error);
+        if (isCurrent()) console.error('Failed to load process steps for focus:', error);
       } finally {
-        setLoadingProcess(null);
+        if (isCurrent()) setLoadingProcess(null);
       }
     },
-    [focusedProcessId, processStepsCache, runQuery, setHighlightedNodeIds],
+    [beginRequest, focusedProcessId, processStepsCache, runQuery, setHighlightedNodeIds],
   );
 
   // Focus in graph callback - toggles highlight (used by modal)
@@ -365,7 +354,7 @@ export const ProcessesPanel = () => {
       </div>
 
       {/* Process list */}
-      <div className="scrollbar-thin flex-1 overflow-y-auto">
+      <div className="flex-1 scrollbar-thin overflow-y-auto">
         {/* View All Processes Card */}
         <div className="px-4 py-3">
           <button

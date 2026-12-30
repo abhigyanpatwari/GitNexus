@@ -10,6 +10,7 @@ import {
   Table,
 } from '@/lib/lucide-icons';
 import { useAppState } from '../hooks/useAppState';
+import { useGraphRequest } from '../hooks/useGraphRequest';
 import { useTranslation } from 'react-i18next';
 
 const EXAMPLE_QUERIES = [
@@ -43,11 +44,13 @@ export const QueryFAB = () => {
     queryResult,
     clearQueryHighlights,
     graph,
+    currentRepo,
     runQuery,
     isDatabaseReady,
     queryReadiness,
     serverDisconnected,
   } = useAppState();
+  const beginRequest = useGraphRequest();
 
   const [isExpanded, setIsExpanded] = useState(false);
   const [query, setQuery] = useState('');
@@ -55,6 +58,11 @@ export const QueryFAB = () => {
   const [error, setError] = useState<string | null>(null);
   const [showExamples, setShowExamples] = useState(false);
   const [showResults, setShowResults] = useState(true);
+
+  useEffect(() => {
+    setIsRunning(false);
+    setError(null);
+  }, [graph, currentRepo]);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -98,16 +106,20 @@ export const QueryFAB = () => {
       return;
     }
 
+    const isCurrent = beginRequest();
     setIsRunning(true);
     setError(null);
 
     try {
-      if (!(await isDatabaseReady())) {
+      const ready = await isDatabaseReady();
+      if (!isCurrent()) return;
+      if (!ready) {
         clearQueryHighlights();
         return;
       }
       const startTime = performance.now();
       const rows = await runQuery(query);
+      if (!isCurrent()) return;
       const executionTime = performance.now() - startTime;
 
       // Extract node IDs from results - handles various formats
@@ -152,17 +164,19 @@ export const QueryFAB = () => {
       setQueryResult({ rows, nodeIds, executionTime });
       setHighlightedNodeIds(new Set(nodeIds));
     } catch (err) {
+      if (!isCurrent()) return;
       setError(err instanceof Error ? err.message : t('graph:queryFab.executionFailed'));
       setQueryResult(null);
       setHighlightedNodeIds(new Set());
     } finally {
-      setIsRunning(false);
+      if (isCurrent()) setIsRunning(false);
     }
   }, [
     query,
     isRunning,
     queryReadiness,
     graph,
+    beginRequest,
     isDatabaseReady,
     clearQueryHighlights,
     runQuery,
@@ -362,7 +376,7 @@ export const QueryFAB = () => {
           </div>
 
           {showResults && queryResult.rows.length > 0 && (
-            <div className="scrollbar-thin max-h-48 overflow-auto border-t border-border-subtle">
+            <div className="max-h-48 scrollbar-thin overflow-auto border-t border-border-subtle">
               <table className="w-full text-xs">
                 <thead className="sticky top-0 bg-surface">
                   <tr>

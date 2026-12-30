@@ -23,6 +23,7 @@ vi.mock('../../src/services/backend-client', async (importOriginal) => ({
 const Harness = () => {
   const {
     highlightedNodeIds,
+    resetRepoState,
     setCurrentRepo,
     setGraph,
     setServerBaseUrl,
@@ -42,6 +43,7 @@ const Harness = () => {
       >
         Load repo
       </button>
+      <button onClick={resetRepoState}>Reset session</button>
       <button onClick={() => setCurrentRepo('repo-b')}>Switch repo</button>
       <button onClick={() => setQueryServerConnected(false)}>Disconnect</button>
       <button onClick={() => setQueryServerConnected(true)}>Reconnect</button>
@@ -77,6 +79,74 @@ beforeEach(async () => {
 });
 
 describe('query readiness', () => {
+  it('invalidates the old session before a replacement graph renders', async () => {
+    const pending = Promise.withResolvers<{ id: string }[]>();
+    vi.mocked(runQuery).mockReturnValueOnce(pending.promise);
+    start();
+    await screen.findByTestId('status-ready');
+    const { run } = openQuery();
+    await act(async () => {
+      fireEvent.click(run);
+    });
+    expect(runQuery).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Reset session' }));
+    await act(async () => pending.resolve([{ id: 'Function:old' }]));
+    expect(screen.getByTestId('query-highlight-ids')).toBeEmptyDOMElement();
+  });
+
+  it('discards a query response after replacing the graph at the same path', async () => {
+    const pending = Promise.withResolvers<{ id: string }[]>();
+    vi.mocked(runQuery).mockReturnValueOnce(pending.promise);
+    start();
+    await screen.findByTestId('status-ready');
+    const { run } = openQuery();
+    await act(async () => {
+      fireEvent.click(run);
+    });
+    expect(runQuery).toHaveBeenCalledWith('RETURN 1', 'repo-a');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Load repo' }));
+    await act(async () => pending.resolve([{ id: 'Function:old' }]));
+    expect(screen.getByTestId('query-highlight-ids')).toBeEmptyDOMElement();
+    expect(screen.queryByText('Function:old')).not.toBeInTheDocument();
+  });
+
+  it.each(['preflight', 'query'])(
+    'keeps the new repo result when the previous %s fails late',
+    async (stage) => {
+      start();
+      await screen.findByTestId('status-ready');
+      const { input, run } = openQuery();
+      const preflight = Promise.withResolvers<BackendProbeStatus>();
+      const query = Promise.withResolvers<never[]>();
+      if (stage === 'preflight')
+        vi.mocked(probeBackendStatus).mockReturnValueOnce(preflight.promise);
+      else vi.mocked(runQuery).mockReturnValueOnce(query.promise);
+      await act(async () => {
+        fireEvent.click(run);
+      });
+      expect(run).toBeDisabled();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Switch repo' }));
+      await screen.findByTestId('status-ready');
+      vi.mocked(runQuery).mockResolvedValueOnce([
+        { id: 'Function:new', message: 'current result' },
+      ]);
+      fireEvent.change(input, { target: { value: 'RETURN 2' } });
+      fireEvent.click(run);
+      expect(await screen.findByText('current result')).toBeInTheDocument();
+      expect(runQuery).toHaveBeenLastCalledWith('RETURN 2', 'repo-b');
+
+      await act(async () => {
+        if (stage === 'preflight') preflight.resolve('unreachable');
+        else query.reject(new Error('old error'));
+      });
+      expect(screen.getByText('current result')).toBeInTheDocument();
+      expect(screen.getByTestId('query-highlight-ids')).toHaveTextContent('Function:new');
+      expect(screen.queryByText('old error')).not.toBeInTheDocument();
+    },
+  );
+
   it('shows checking and disables both submission paths until the backend is available', async () => {
     const probe = Promise.withResolvers<BackendProbeStatus>();
     vi.mocked(probeBackendStatus).mockReturnValueOnce(probe.promise);

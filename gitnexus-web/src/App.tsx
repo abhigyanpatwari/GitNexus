@@ -78,12 +78,15 @@ const AppContent = () => {
     setAvailableRepos,
     switchRepo,
     setCurrentRepo,
+    resetRepoState,
+    getRepoSession,
     restoreChatHistory,
     serverDisconnected,
     setQueryServerConnected,
   } = useAppState();
 
   const graphCanvasRef = useRef<GraphCanvasHandle>(null);
+  const [repoSessionKey, setRepoSessionKey] = useState(0);
   const [serverInfo, setServerInfo] = useState<ServerInfo | null>(null);
   const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(() => {
     try {
@@ -127,7 +130,11 @@ const AppContent = () => {
   }, [serverInfo?.latestVersion]);
 
   const handleServerConnect = useCallback(
-    async (result: ConnectResult): Promise<void> => {
+    async (result: ConnectResult, opts?: { dropSkipGraph?: boolean }): Promise<boolean> => {
+      resetRepoState();
+      const session = getRepoSession();
+      setRepoSessionKey(session);
+
       // Use the canonical repo name from the server response so all subsequent
       // backend calls (queries, search, grep, readFile) scope to this repo.
       const repoPath = result.repoInfo.repoPath ?? result.repoInfo.path;
@@ -162,6 +169,10 @@ const AppContent = () => {
       if (repoPath) {
         urlObj.searchParams.set('repo', repoPath);
       }
+      // Only drop ?skipGraph when switching repos, not on initial F5 restore.
+      if (opts?.dropSkipGraph) {
+        urlObj.searchParams.delete('skipGraph');
+      }
       window.history.replaceState(null, '', urlObj.toString());
 
       // Transition directly to exploring view
@@ -173,12 +184,17 @@ const AppContent = () => {
         if (getActiveProviderConfig()) {
           await initializeAgent(projectName, { chatOnly: result.graphSkipped, repo: repoIdentity });
         }
+        // A later switch owns progress and embedding work, even at the same path.
+        if (session !== getRepoSession()) return false;
         startEmbeddingsWithFallback();
       } catch (err) {
         console.warn('Failed to initialize agent:', err);
       }
+      return session === getRepoSession();
     },
     [
+      resetRepoState,
+      getRepoSession,
       setViewMode,
       setGraph,
       setGraphMode,
@@ -268,7 +284,7 @@ const AppContent = () => {
         // loadGraphAnyway would silently no-op on a still-null serverBaseUrl.
         setServerBaseUrl(baseUrl);
         void refreshServerInfo();
-        await handleServerConnect(result);
+        if (!(await handleServerConnect(result))) return;
         setProgress(null);
         fetchRepos()
           .then((repos) => setAvailableRepos(repos))
@@ -348,7 +364,7 @@ const AppContent = () => {
           void refreshServerInfo();
           const repos = await fetchRepos().catch(() => [] as BackendRepo[]);
           setAvailableRepos(repos);
-          await handleServerConnect(result);
+          if (!(await handleServerConnect(result, { dropSkipGraph: true }))) return;
           setProgress(null);
           if (serverUrl) {
             const base = normalizeServerUrl(serverUrl);
@@ -389,7 +405,7 @@ const AppContent = () => {
               // ?skipGraph from a previously-viewed repo must NOT leak in here —
               // that would bypass the size guard and could re-trigger the hang.
               const result = await connectToServer(url, undefined, undefined, repoName);
-              await handleServerConnect(result);
+              if (!(await handleServerConnect(result, { dropSkipGraph: true }))) return;
               setServerBaseUrl(normalizeServerUrl(url));
               setProgress(null);
               return;
@@ -412,7 +428,7 @@ const AppContent = () => {
         }}
       />
 
-      <main className="flex min-h-0 flex-1">
+      <main key={repoSessionKey} className="flex min-h-0 flex-1">
         {/* Left Panel - File Tree */}
         <FileTreePanel onFocusNode={handleFocusNode} />
 

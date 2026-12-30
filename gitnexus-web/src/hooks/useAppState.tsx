@@ -196,6 +196,8 @@ interface AppState {
   setAvailableRepos: (repos: BackendRepo[]) => void;
   switchRepo: (repoName: string) => Promise<void>;
   setCurrentRepo: (repoName: string | undefined) => void;
+  resetRepoState: () => void;
+  getRepoSession: () => number;
   /** Download the full graph for the current repo after a chat-only connect (#2178). */
   loadGraphAnyway: () => Promise<void>;
 
@@ -732,6 +734,8 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
 
   // Agent state — agent runs on main thread now (I/O-bound, not CPU-bound)
   const agentRef = useRef<any>(null);
+  // Context building may finish after a newer connect, even for the same path.
+  const agentInitId = useRef(0);
   const chatAbortRef = useRef<AbortController | null>(null);
   const flushChatFrameRef = useRef<(() => void) | null>(null);
   const chatStateRef = useRef<'idle' | 'streaming' | 'aborting'>('idle');
@@ -757,8 +761,10 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
       overrideProjectName?: string,
       opts?: { chatOnly?: boolean; repo?: string },
     ): Promise<void> => {
+      const initId = ++agentInitId.current;
       const config = getActiveProviderConfig();
       if (!config) {
+        setIsAgentInitializing(false);
         setAgentError('Please configure an LLM provider in settings');
         return;
       }
@@ -789,6 +795,7 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
 
         const executeQuery = (cypher: string) => backendRunQuery(cypher, repo);
         const codebaseContext = await buildCodebaseContext(executeQuery, effectiveProjectName);
+        if (initId !== agentInitId.current) return;
 
         const backend = {
           executeQuery,
@@ -805,11 +812,12 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
         setAgentError(null);
         debugLog('agent', 'agent initialized successfully');
       } catch (error) {
+        if (initId !== agentInitId.current) return;
         const message = error instanceof Error ? error.message : String(error);
         setAgentError(message);
         setIsAgentReady(false);
       } finally {
-        setIsAgentInitializing(false);
+        if (initId === agentInitId.current) setIsAgentInitializing(false);
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -831,8 +839,15 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
       if (!isAgentReady) {
         // A reconnect or Clear can replace the conversation during setup.
         const startingChat = chatSnapshotRef.current;
-        await initializeAgent();
-        if (!agentRef.current || chatSnapshotRef.current !== startingChat) return;
+        const setup = initializeAgent();
+        const initId = agentInitId.current;
+        await setup;
+        if (
+          initId !== agentInitId.current ||
+          !agentRef.current ||
+          chatSnapshotRef.current !== startingChat
+        )
+          return;
       }
 
       // Add user message
@@ -1364,16 +1379,57 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
     };
   }, [saveStreamingChat]);
 
+  // Invalidate old requests synchronously, before React commits the new graph.
+  const repoSession = useRef(0);
+  const getRepoSession = useCallback(() => repoSession.current, []);
+
+  // End the old session before changing graph or repository identity.
+  // restoreChatHistory selects the next conversation, retaining live messages
+  // when re-analysis reconnects the same index.
+  const resetRepoState = useCallback(() => {
+    ++repoSession.current;
+    leaveStreamingChat();
+    ++agentInitId.current;
+    agentRef.current = null;
+    setIsAgentReady(false);
+    setIsAgentInitializing(false);
+    setAgentError(null);
+    setCurrentToolCalls([]);
+    setHighlightedNodeIds(new Set());
+    clearAIToolHighlights();
+    clearAICitationHighlights();
+    clearBlastRadius();
+    clearAnimations();
+    setSelectedNode(null);
+    setQueryResult(null);
+    setCodeReferences([]);
+    setCodePanelOpen(false);
+    setCodeReferenceFocus(null);
+    setGraphMode('full');
+    setChatOnlyNodeCount(null);
+  }, [
+    leaveStreamingChat,
+    setHighlightedNodeIds,
+    clearAIToolHighlights,
+    clearAICitationHighlights,
+    clearBlastRadius,
+    clearAnimations,
+    setSelectedNode,
+    setQueryResult,
+    setCodeReferences,
+    setCodePanelOpen,
+    setCodeReferenceFocus,
+    setGraphMode,
+    setChatOnlyNodeCount,
+  ]);
+
   // Switch to a different repo on the connected server
   const switchRepo = useCallback(
     async (repoName: string) => {
       if (!serverBaseUrl) return;
 
-      // Stop the old repo's reply (saving what it has so far) before anything
-      // else: the connect below can take a while (hold queue), and until the
-      // reply is aborted its late chunks would add citations and highlights
-      // again after they are cleared just below.
-      leaveStreamingChat();
+      // A queued connection can take a while. Stop the old reply immediately.
+      resetRepoState();
 
       setProgress({
         phase: 'extracting',
@@ -1385,24 +1441,6 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
         }),
       });
       setViewMode('loading');
-      setIsAgentReady(false);
-
-      // Clear stale graph state from previous repo (highlights, selections, blast radius)
-      // Without this, sigma reducers dim ALL nodes/edges because old node IDs don't match
-      setHighlightedNodeIds(new Set());
-      clearAIToolHighlights();
-      clearAICitationHighlights();
-      clearBlastRadius();
-      setSelectedNode(null);
-      setQueryResult(null);
-      setCodeReferences([]);
-      setCodePanelOpen(false);
-      setCodeReferenceFocus(null);
-      // Reset graph-load mode up front so a FAILED switch can't leave the
-      // previous repo's stale chat-only overlay showing (#2178). The success
-      // path re-derives the mode from the connect result below.
-      setGraphMode('full');
-      setChatOnlyNodeCount(null);
 
       let connectedRepo: BackendRepo | undefined;
       // Bare declarations: both are always assigned on the success path before
@@ -1504,11 +1542,6 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
         window.history.replaceState(null, '', urlObj.toString());
       }
 
-      // Reset the agent and show the new repo's own chat history (empty unless
-      // it was used earlier this session), keyed like handleServerConnect so
-      // a reload after a switch finds the same history (#432).
-      agentRef.current = null;
-      setIsAgentReady(false);
       // getBackendUrl() is the server connectToServer just loaded it from, and
       // `branch` tells apart two indexes of one repo path (#3199).
       restoreChatHistory(
@@ -1545,16 +1578,7 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
       setChatOnlyNodeCount,
       initializeAgent,
       startEmbeddingsWithFallback,
-      setHighlightedNodeIds,
-      clearAIToolHighlights,
-      clearAICitationHighlights,
-      clearBlastRadius,
-      setSelectedNode,
-      setQueryResult,
-      setCodeReferences,
-      setCodePanelOpen,
-      setCodeReferenceFocus,
-      leaveStreamingChat,
+      resetRepoState,
       restoreChatHistory,
       setCurrentRepo,
     ],
@@ -1755,6 +1779,8 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
     setAvailableRepos,
     switchRepo,
     setCurrentRepo,
+    resetRepoState,
+    getRepoSession,
     loadGraphAnyway,
     runQuery,
     isDatabaseReady,
