@@ -51,6 +51,27 @@ describe('GrpcExtractor', () => {
     storagePath: path.join(repoPath, '.gitnexus'),
   });
 
+  // #4851: glob does not walk `**` into a link, so a repository registered
+  // through a Windows junction (or a symlinked root) must still be scanned.
+  it('finds the same contracts through a linked repository root', async () => {
+    writeFile(
+      'proto/auth.proto',
+      'syntax = "proto3";\npackage auth;\nservice AuthService {\n  rpc Login (LoginRequest) returns (LoginResponse);\n}',
+    );
+    const linked = `${tmpDir}-link`;
+    fs.symlinkSync(tmpDir, linked, process.platform === 'win32' ? 'junction' : 'dir');
+    try {
+      const direct = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      const viaLink = await extractor.extract(null, linked, makeRepo(linked));
+      expect(direct.length).toBeGreaterThan(0);
+      expect(viaLink.map((c) => c.contractId).sort()).toEqual(
+        direct.map((c) => c.contractId).sort(),
+      );
+    } finally {
+      fs.rmSync(linked, { force: true });
+    }
+  });
+
   describe('proto file parsing', () => {
     it('loads the native proto grammar and preserves syntax fields and service queries', () => {
       expect(PROTO_GRPC_PLUGIN).not.toBeNull();

@@ -5,6 +5,7 @@ import { JSON_SCHEMA, load } from 'js-yaml';
 import { loadIgnoreRules } from '../../../../config/ignore-service.js';
 import { logger } from '../../../logger.js';
 import { walkRepositoryPaths } from '../../filesystem-walker.js';
+import { resolveGlobRoot } from '../../utils/glob-root.js';
 import { getMaxFileSizeBytes } from '../../utils/max-file-size.js';
 
 export interface DartPackageConfig {
@@ -155,7 +156,8 @@ function packageLanguageVersion(content: string): string | null {
  * be captured successfully before this config can be published.
  *
  * Acquisition assumes a stable, trusted workspace, like the source-file reader.
- * Static symlinks/junctions are excluded and observed file changes are rejected;
+ * The root may be a symlink/junction. Static ones below it are excluded, and
+ * observed file changes are rejected;
  * these checks do not provide a sandbox or an atomic view of a mutating tree.
  * Once returned, resolution uses only this compact map, on every operating system.
  */
@@ -191,8 +193,10 @@ export async function captureDartPackageConfig(
   // Cache static parent checks once per directory, not once per import/file.
   // This cache belongs only to this capture and never survives another analysis.
   const directories = new Map<string, boolean>();
-  const root = await lstat(repoPath).catch(() => null);
-  if (root === null || !root.isDirectory() || root.isSymbolicLink()) {
+  // The root may be reached through a link; directories inside it may not.
+  const rootPath = await resolveGlobRoot(repoPath).catch(() => null);
+  const root = rootPath === null ? null : await lstat(rootPath).catch(() => null);
+  if (rootPath === null || root === null || !root.isDirectory() || root.isSymbolicLink()) {
     return incomplete('read-directory');
   }
   const maxManifestSize = Math.min(1024 * 1024, getMaxFileSizeBytes());
@@ -204,7 +208,7 @@ export async function captureDartPackageConfig(
       parent = parent ? `${parent}/${part}` : part;
       let accepted = directories.get(parent);
       if (accepted === undefined) {
-        const info = await lstat(path.join(repoPath, parent)).catch(() => null);
+        const info = await lstat(path.join(rootPath, parent)).catch(() => null);
         if (info === null || (!info.isDirectory() && !info.isSymbolicLink())) {
           return incomplete('read-directory', parent);
         }
@@ -218,7 +222,7 @@ export async function captureDartPackageConfig(
     }
     if (linked) continue;
 
-    const read = await readManifestBounded(path.join(repoPath, manifestPath), maxManifestSize);
+    const read = await readManifestBounded(path.join(rootPath, manifestPath), maxManifestSize);
     if (read === null) continue;
     if (read.ok === false) return incomplete(read.reason, manifestPath);
     // Every readable manifest is a language-version boundary, also one whose
