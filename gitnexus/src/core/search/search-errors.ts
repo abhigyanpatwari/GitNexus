@@ -8,6 +8,13 @@ export interface SemanticSearchDiagnostics {
 export const SEMANTIC_METADATA_WARNING =
   'Semantic search is incomplete because a metadata lookup failed. Some matches may be missing.';
 
+/** A legacy embedding table is optional only when the receipt expects no vectors. */
+export function checkEmptyLegacyEmbeddings(recordedCount = 0): void {
+  if (Number.isSafeInteger(recordedCount) && recordedCount > 0) {
+    throw new Error('Legacy embedding coverage does not match the recorded count');
+  }
+}
+
 /** Only the initial legacy probe can treat a missing embedding table as an empty index. */
 export function isMissingLegacyEmbeddingTable(error: unknown): boolean {
   const message = error instanceof Error ? error.message : error;

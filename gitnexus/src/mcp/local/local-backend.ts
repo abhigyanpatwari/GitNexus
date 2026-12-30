@@ -156,6 +156,7 @@ import {
 } from '../../storage/vector-generation.js';
 import { classifyIndexedImages, loadIndexedFileHashes } from '../../storage/indexed-image.js';
 import {
+  checkEmptyLegacyEmbeddings,
   classifySemanticSearchError,
   isBenignMissingTableError,
   isMissingLegacyEmbeddingTable,
@@ -4997,7 +4998,10 @@ export class LocalBackend {
       timing,
       ...(contentAvailability ? { contentAvailability } : {}),
       ...(warnings.length > 0 && { warning: warnings.join(' ') }),
-      ...((enrichmentDegraded || ftsPartial || vectorDegraded.metadataErrorCategory) && {
+      ...((enrichmentDegraded ||
+        ftsPartial ||
+        vectorDegraded.semanticFailed ||
+        vectorDegraded.metadataErrorCategory) && {
         partial: true,
       }),
     };
@@ -5293,13 +5297,12 @@ export class LocalBackend {
           );
         } catch (err) {
           rethrowSymbolIdentityError(err);
-          if (isMissingLegacyEmbeddingTable(err)) {
-            this.logKeywordOnlyEmbeddings();
-            return [];
-          }
-          throw err;
+          if (!isMissingLegacyEmbeddingTable(err)) throw err;
+          tableCheck = [];
         }
-        if (!tableCheck.length || (tableCheck[0].cnt ?? tableCheck[0][0]) === 0) {
+        const count = tableCheck[0]?.cnt ?? tableCheck[0]?.[0];
+        if (count == null || count === 0 || count === 0n) {
+          checkEmptyLegacyEmbeddings(metadata?.stats?.embeddings);
           this.logKeywordOnlyEmbeddings();
           return [];
         }

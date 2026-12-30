@@ -194,7 +194,10 @@ describe('LocalBackend.semanticSearch — missing-stack warning (#2372)', () => 
     }
   });
 
-  function prepareQuery(skipFts = false) {
+  function prepareQuery(
+    skipFts = false,
+    metadata: { stats: { embeddings: number } } | null = null,
+  ) {
     publishedGeneration();
     const backend = new LocalBackend();
     const repo = {
@@ -227,7 +230,7 @@ describe('LocalBackend.semanticSearch — missing-stack warning (#2372)', () => 
               fts: { provider: 'ladybugdb', status: 'unavailable', skipReason: 'disabled-by-flag' },
             },
           }
-        : null,
+        : metadata,
     );
     if (!skipFts)
       vi.spyOn(internal, 'bm25Search').mockResolvedValue({
@@ -268,6 +271,7 @@ describe('LocalBackend.semanticSearch — missing-stack warning (#2372)', () => 
           const result = await query();
           expect(result.definitions.map((d) => d.name)).toContain('validateToken');
           expect(result.warning).toContain('Semantic search failed; results are keyword-only');
+          expect(result).toMatchObject({ partial: true });
         }
         const logs = cap
           .records()
@@ -278,7 +282,9 @@ describe('LocalBackend.semanticSearch — missing-stack warning (#2372)', () => 
         expect(JSON.stringify(logs)).not.toContain('SECRET_RESPONSE_BODY_PREFIX');
 
         searchVectorGenerationMock.mockResolvedValue([]);
-        expect((await query()).warning).toBeUndefined();
+        const recovered = await query();
+        expect(recovered.warning).toBeUndefined();
+        expect(recovered).not.toHaveProperty('partial');
       } finally {
         cap.restore();
       }
@@ -337,6 +343,31 @@ describe('LocalBackend.semanticSearch — missing-stack warning (#2372)', () => 
     },
   );
 
+  it.each(['missing', 'empty'])('warns when recorded legacy vectors are %s', async (state) => {
+    const query = prepareQuery(false, { stats: { embeddings: 12 } });
+    selectMock.mockReturnValue({ kind: 'legacy' });
+    if (state === 'missing') {
+      executeQueryMock.mockRejectedValue(
+        new Error('Binder exception: Table CodeEmbedding does not exist.'),
+      );
+    } else {
+      executeQueryMock.mockResolvedValue([{ cnt: 0 }]);
+    }
+    const log = _captureLogger();
+    try {
+      const result = await query();
+      expect(result).toMatchObject({ partial: true });
+      expect(result.warning).toContain('Semantic search failed; results are keyword-only');
+      expect(result.definitions.map((d) => d.name)).toContain('validateToken');
+      expect(log.records()).toContainEqual(
+        expect.objectContaining({ category: 'publication-unverified' }),
+      );
+      expect(embedQueryMock).not.toHaveBeenCalled();
+    } finally {
+      log.restore();
+    }
+  });
+
   it('logs once when the index has no embedding rows (#3372)', async () => {
     executeQueryMock.mockResolvedValue([{ cnt: 0 }]);
     const backend = new LocalBackend();
@@ -368,6 +399,7 @@ describe('LocalBackend.semanticSearch — missing-stack warning (#2372)', () => 
     try {
       const result = await query();
       expect(result.warning).toContain('FTS disabled for this index');
+      expect(result).toMatchObject({ partial: true });
       expect(result.warning).toContain('Semantic search failed; graph search remains available.');
       expect(result.warning).not.toContain('keyword-only');
       expect(result.warning).not.toContain('Graph and keyword search remain available');

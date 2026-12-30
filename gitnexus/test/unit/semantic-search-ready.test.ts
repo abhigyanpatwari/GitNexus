@@ -19,6 +19,10 @@ vi.mock('../../src/core/lbug/lbug-adapter.js', () => ({
   createVectorIndex: vi.fn(),
 }));
 
+vi.mock('../../src/core/embeddings/embedding-identity.js', () => ({
+  resolveEmbeddingIdentity: () => ({ provider: 'http:test', model: 'test', dimensions: 2 }),
+}));
+
 describe('semanticSearch ready-check (KTD11)', () => {
   beforeEach(() => {
     embedTextMock.mockReset();
@@ -65,6 +69,41 @@ describe('semanticSearch ready-check (KTD11)', () => {
     expect(embedTextMock).not.toHaveBeenCalled();
     expect(loadVectorExtensionMock).not.toHaveBeenCalled();
   });
+
+  it.each(['missing', 'empty'])(
+    'reports a mismatch when the recorded legacy table is %s',
+    async (state) => {
+      const executeQuery = vi.fn().mockResolvedValue([]);
+      if (state === 'missing') {
+        executeQuery.mockRejectedValue(
+          new Error('Binder exception: Table CodeEmbedding does not exist.'),
+        );
+      }
+      const { semanticSearch } = await import('../../src/core/embeddings/embedding-pipeline.js');
+      const snapshot = {
+        metadataDirectory: '/slot',
+        graphPath: '/slot/lbug',
+        metadata: {
+          repoPath: '/repo',
+          lastCommit: 'abc',
+          indexedAt: 'now',
+          graphGeneration: {
+            version: 1 as const,
+            id: 'a'.repeat(32),
+            coveredContent: 'b'.repeat(64),
+          },
+          legacyVectorSource: 'c'.repeat(64),
+          stats: { embeddings: 12 },
+          embeddingDims: 2,
+        },
+      };
+      await expect(semanticSearch(executeQuery, 'find auth', 5, 1, snapshot)).rejects.toThrow(
+        'Legacy embedding coverage does not match the recorded count',
+      );
+      expect(executeQuery).toHaveBeenCalledOnce();
+      expect(embedTextMock).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([
     'Table RequiredData does not exist during MATCH (e:CodeEmbedding)',

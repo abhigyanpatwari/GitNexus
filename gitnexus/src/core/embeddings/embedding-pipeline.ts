@@ -56,6 +56,7 @@ import { EMBEDDING_TABLE_NAME, EMBEDDING_INDEX_NAME, STALE_HASH_SENTINEL } from 
 import { loadVectorExtension, createVectorIndex } from '../lbug/lbug-adapter.js';
 import { rethrowSymbolIdentityError } from '../lbug/query-result-integrity.js';
 import {
+  checkEmptyLegacyEmbeddings,
   classifySemanticSearchError,
   isMissingLegacyEmbeddingTable,
   type SemanticSearchDiagnostics,
@@ -1370,14 +1371,18 @@ export const semanticSearch = async (
     if (chunks) bestChunks = new Map(chunks.map(({ nodeId, ...chunk }) => [nodeId, chunk]));
   }
   if (!generationSelected) {
+    let hasEmbeddings = false;
     try {
       // determinism: probe — existence only. Only `exists.length` is read; which
       // row LIMIT 1 returns cannot change whether the table is empty.
       const exists = await executeQuery(`MATCH (e:${EMBEDDING_TABLE_NAME}) RETURN 1 AS ok LIMIT 1`);
-      if (!exists.length) return [];
+      hasEmbeddings = exists.length > 0;
     } catch (error) {
-      if (isMissingLegacyEmbeddingTable(error)) return [];
-      throw error;
+      if (!isMissingLegacyEmbeddingTable(error)) throw error;
+    }
+    if (!hasEmbeddings) {
+      checkEmptyLegacyEmbeddings(snapshot?.metadata?.stats?.embeddings);
+      return [];
     }
 
     const queryVec = await queryVector();
