@@ -122,6 +122,47 @@ describe('TypeScriptFieldExtractor', () => {
   });
 
   describe('extract', () => {
+    it('extracts public static readonly fields from the enum object', () => {
+      const source = [
+        'enum Mode {',
+        '  Ready,',
+        '  // The parser also returns this comment as an enum body child.',
+        '  "auto-key",',
+        String.raw`  "esca\u0070ed" = 7,`,
+        '  FromRuntime = compute(),',
+        '}',
+      ].join('\n');
+      const declaration = parse(source).rootNode.namedChild(0)!;
+      expect(extractor.isTypeDeclaration(declaration)).toBe(true);
+      const metadata = {
+        type: null,
+        visibility: 'public',
+        isStatic: true,
+        isReadonly: true,
+        sourceFile: mockContext.filePath,
+        column: 2,
+      };
+      expect(extractor.extract(declaration, mockContext)).toEqual({
+        ownerFqn: 'Mode',
+        fields: [
+          { ...metadata, name: 'Ready', line: 2 },
+          { ...metadata, name: 'auto-key', line: 4 },
+          { ...metadata, name: 'escaped', line: 5 },
+          { ...metadata, name: 'FromRuntime', line: 6 },
+        ],
+        nestedTypes: [],
+      });
+    });
+
+    it('decodes literal keys and leaves computed identifiers and template substitutions unresolved', () => {
+      const source = 'obj[("item")]; obj[key]; obj[(key)]; obj[`item${key}`];';
+      const accesses = parse(source).rootNode.descendantsOfType('subscript_expression');
+      const names = accesses.map((access) =>
+        extractor.extractLiteralName(access.childForFieldName('index')),
+      );
+      expect(names).toEqual(['item', undefined, undefined, undefined]);
+    });
+
     it('extracts single field with type', () => {
       const tree = parse(`
         class User {
@@ -829,7 +870,7 @@ private:
     expect(pwField!.visibility).toBe('private');
   });
 
-  it('uses backward-sibling walk to find access specifier', () => {
+  it('uses the access label in effect at each field', () => {
     parser.setLanguage(Cpp);
     // protected section followed by more fields
     const tree = parser.parse(`class Base {
@@ -856,6 +897,28 @@ public:
     const zField = result!.fields.find((f) => f.name === 'z');
     expect(zField).toBeDefined();
     expect(zField!.visibility).toBe('public');
+  });
+
+  it('reads field access in one pass, including a union with no initial label', () => {
+    parser.setLanguage(Cpp);
+    const tree = parser.parse(
+      'union Bits { int a; private: int b; protected: int c; public: int d; };',
+    );
+    const fields = tree.rootNode.descendantsOfType('field_declaration');
+    expect(fields).toHaveLength(4);
+    for (const field of fields) {
+      Object.defineProperty(field, 'previousNamedSibling', {
+        get() {
+          throw new Error('Unexpected backwards field scan');
+        },
+      });
+    }
+    expect(fields.map((field) => cppConfig.extractVisibility(field))).toEqual([
+      'public',
+      'private',
+      'protected',
+      'public',
+    ]);
   });
 
   it('defaults to private for class without access specifiers', () => {

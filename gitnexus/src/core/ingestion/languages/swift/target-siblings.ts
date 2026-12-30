@@ -24,11 +24,60 @@
 import type { BindingRef, ParsedFile, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { isClassLike } from '../../scope-resolution/scope/walkers.js';
-import { groupSwiftFilesByModule } from './target-grouping.js';
+import { SWIFT_TYPE_IDENT, canonicalName } from './identifiers.js';
+import { skipBlockComment } from './comments.js';
+import {
+  DEFAULT_SWIFT_MODULE,
+  groupSwiftFilesByModule,
+  swiftModuleKeysOf,
+  swiftModuleSpecOf,
+  swiftModuleSpecs,
+} from './target-grouping.js';
 
 /** Namespace-channel key of a Swift module. */
 export function swiftModuleNamespace(moduleKey: string): string {
   return `swift-module:${moduleKey}`;
+}
+
+// A target with one source file has membership but needs no sibling namespace table.
+const workspaceConfigByIndex = new WeakMap<ScopeResolutionIndexes, unknown>();
+
+/** Module and import visibility for owner-scoped lookups. */
+export function swiftCanAccessFile(
+  callerFile: string,
+  targetFile: string,
+  indexes: ScopeResolutionIndexes,
+  visibility: 'module' | 'package' | 'imported' = 'imported',
+): boolean {
+  if (callerFile === targetFile) return true;
+  const config = workspaceConfigByIndex.get(indexes);
+  const callerModules = swiftModuleKeysOf(callerFile, config);
+  const targetModules = swiftModuleKeysOf(targetFile, config);
+  const callerUnknown = callerModules.includes(DEFAULT_SWIFT_MODULE);
+  const targetUnknown = targetModules.includes(DEFAULT_SWIFT_MODULE);
+  const sameModule =
+    callerUnknown || targetUnknown
+      ? callerUnknown && targetUnknown && (swiftModuleSpecs(config)?.length ?? 0) === 0
+      : targetModules.some((module) => callerModules.includes(module));
+  if (sameModule) return true;
+  if (visibility === 'module') return false;
+  if (visibility === 'package') {
+    const callerPackages = new Set(
+      callerModules.flatMap((module) => {
+        const root = swiftModuleSpecOf(module, config)?.packageRoot;
+        return root === undefined ? [] : [root];
+      }),
+    );
+    if (
+      !targetModules.some((module) => {
+        const root = swiftModuleSpecOf(module, config)?.packageRoot;
+        return root !== undefined && callerPackages.has(root);
+      })
+    )
+      return false;
+  }
+  const callerScope = indexes.moduleScopes.byFilePath.get(callerFile);
+  return callerScope !== undefined && indexes.imports.reaches(callerScope, targetFile);
 }
 
 /**
@@ -50,6 +99,20 @@ export function grantSwiftModuleAccess(
   }
 }
 
+/** Per run (`indexes`): each file's modules, as their file lists. One
+ *  shared array per module, so a file in several modules (Xcode targets)
+ *  shares each list with the module's other files. */
+const moduleFilesByRun = new WeakMap<object, Map<string, (readonly string[])[]>>();
+
+/** The file lists of the modules `filePath` belongs to in this run, itself
+ *  included in each; undefined before `populateSwiftTargetSiblings` ran. */
+export function swiftModuleFilesOf(
+  indexes: object,
+  filePath: string,
+): readonly (readonly string[])[] | undefined {
+  return moduleFilesByRun.get(indexes)?.get(filePath);
+}
+
 export function populateSwiftTargetSiblings(
   parsedFiles: readonly ParsedFile[],
   indexes: ScopeResolutionIndexes,
@@ -58,6 +121,7 @@ export function populateSwiftTargetSiblings(
     readonly resolutionConfig?: unknown;
   },
 ): void {
+  workspaceConfigByIndex.set(indexes, ctx.resolutionConfig);
   const augmentations = indexes.bindingAugmentations as Map<ScopeId, Map<string, BindingRef[]>>;
   for (const group of groupSwiftFilesByModule(
     parsedFiles,
@@ -74,18 +138,45 @@ export function populateSwiftTargetSiblings(
     ctx.resolutionConfig,
     { allMemberships: true },
   );
+  const moduleFiles = new Map<string, (readonly string[])[]>();
+  moduleFilesByRun.set(indexes, moduleFiles);
   for (const [moduleKey, members] of modules) {
+    recordModuleFiles(
+      moduleFiles,
+      members.map((parsed) => parsed.filePath),
+    );
     if (members.length < 2) continue; // no file siblings to share
     const namespace = swiftModuleNamespace(moduleKey);
-    let table = namespaceFqn.get(namespace);
-    if (table === undefined) {
-      table = new Map();
-      namespaceFqn.set(namespace, table);
-    }
-    for (const parsed of members) {
-      for (const def of parsed.localDefs) addTableBinding(table, def);
-    }
+    fillModuleTable(namespaceFqn, namespace, members);
     grantSwiftModuleAccess(members, namespace, indexes);
+  }
+}
+
+/** Add `files` as one module list of each of its files. */
+function recordModuleFiles(
+  moduleFiles: Map<string, (readonly string[])[]>,
+  files: readonly string[],
+): void {
+  for (const file of files) {
+    const lists = moduleFiles.get(file);
+    if (lists === undefined) moduleFiles.set(file, [files]);
+    else lists.push(files);
+  }
+}
+
+/** Bind the top-level definitions of `members` in the module's shared table. */
+function fillModuleTable(
+  namespaceFqn: Map<string, Map<string, BindingRef[]>>,
+  namespace: string,
+  members: readonly ParsedFile[],
+): void {
+  let table = namespaceFqn.get(namespace);
+  if (table === undefined) {
+    table = new Map();
+    namespaceFqn.set(namespace, table);
+  }
+  for (const parsed of members) {
+    for (const def of parsed.localDefs) addTableBinding(table, def);
   }
 }
 
@@ -204,13 +295,13 @@ function firstBoundDefinition(scope: Scope): SymbolDefinition | undefined {
  * Owner segments use Unicode identifier characters so `Café.Container`
  * is not truncated to `Caf`.
  */
-const SWIFT_TYPE_IDENT = String.raw`[\p{ID_Start}_][\p{ID_Continue}]*`;
+const OWNER_SEGMENT = '(?:`' + SWIFT_TYPE_IDENT + '`|' + SWIFT_TYPE_IDENT + ')';
 const EXTENSION_OWNER = new RegExp(
-  String.raw`\bextension\s+(${SWIFT_TYPE_IDENT}(?:\s*\.\s*${SWIFT_TYPE_IDENT})*)`,
+  String.raw`\bextension\s+(${OWNER_SEGMENT}(?:\s*\.\s*${OWNER_SEGMENT})*)`,
   'u',
 );
 
-function swiftExtensionOwner(
+export function swiftExtensionOwner(
   source: string,
   scope: Scope,
   lineStarts?: readonly number[],
@@ -218,7 +309,18 @@ function swiftExtensionOwner(
   const declaration = sliceScopeRange(source, scope.range, lineStarts ?? lineStartsOf(source));
   if (declaration === undefined) return undefined;
   const cleaned = cleanExtensionHeader(declaration);
-  return EXTENSION_OWNER.exec(cleaned)?.[1]?.replace(/\s+/g, '');
+  // The owner is identifier segments joined by dots, so trimming each piece
+  // drops exactly the whitespace around the dots.
+  return EXTENSION_OWNER.exec(cleaned)?.[1]
+    ?.split('.')
+    .map((part) => canonicalName(part.trim()))
+    .join('.');
+}
+
+/** Resolve several extension headers in one file using a single line index. */
+export function swiftExtensionOwnerReader(source: string): (scope: Scope) => string | undefined {
+  const starts = lineStartsOf(source);
+  return (scope) => swiftExtensionOwner(source, scope, starts);
 }
 
 /** `Scope.range` is 1-based on lines. Columns are Tree-sitter UTF-8 bytes. */
@@ -283,7 +385,7 @@ function cleanExtensionHeader(declaration: string): string {
       continue;
     }
     if (current === '/' && declaration[index + 1] === '*') {
-      const end = skipBlockComment(declaration, index);
+      const end = skipBlockComment(declaration, index) ?? declaration.length;
       blank(index, end);
       index = end;
       continue;
@@ -312,25 +414,6 @@ function cleanExtensionHeader(declaration: string): string {
 function skipLineComment(text: string, start: number): number {
   const newline = text.indexOf('\n', start);
   return newline === -1 ? text.length : newline + 1;
-}
-
-function skipBlockComment(text: string, start: number): number {
-  let index = start + 2;
-  let depth = 1;
-  while (index < text.length && depth > 0) {
-    if (text.startsWith('/*', index)) {
-      depth += 1;
-      index += 2;
-      continue;
-    }
-    if (text.startsWith('*/', index)) {
-      depth -= 1;
-      index += 2;
-      continue;
-    }
-    index += 1;
-  }
-  return index;
 }
 
 function leadingPounds(text: string, start: number): number {

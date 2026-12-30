@@ -24,6 +24,14 @@ import { queryMemoryGuard } from './query-memory-guard.js';
 import {
   createLbugDatabase,
   isWalCorruptionError,
+  keepPoolErrorAsIs,
+  pooledOpenErrorText,
+  thrownMessage,
+  readBufferPoolExhaustionRemedy,
+  withReadBufferPoolRemedy,
+  withReservedPoolError,
+  withWritableRecoveryPoolContext,
+  isPoolErrorSettled,
   sleep,
   throwIfStorageVersionMismatch,
   toNativeSafePath,
@@ -42,6 +50,7 @@ import {
   renameFailureMessage,
   statIfExists,
 } from './sidecar-recovery.js';
+import { getActiveStdoutWrite, realStderrWrite } from '../../lib/stdio-capture.js';
 
 /** Per-repo pool: one Database, many Connections */
 interface PoolEntry {
@@ -79,6 +88,9 @@ export interface VectorPoolOptions {
   kind: 'vector';
   bufferPoolBytes: number;
   threads: number;
+  /** For adaptive readers only. The requested size applies on a fresh open;
+   * a live handle keeps its original reservation until its last link closes. */
+  aggregateBudgetBytes?: number;
 }
 
 /** Filesystem identity used to detect an index rebuilt/mutated under a live
@@ -147,6 +159,8 @@ export function addPoolCloseListener(listener: PoolCloseListener): () => void {
  */
 interface SharedDB {
   db: lbug.Database;
+  /** A vector entry left at zero between locked operations failed to close.
+   * Its reservation remains charged, but the handle cannot be reused. */
   refCount: number;
   ftsLoaded: boolean;
   /** VECTOR loaded on this Database. Extension load scope is per-Database
@@ -217,21 +231,6 @@ function traceRss(event: 'init' | 'close', repoId: string): void {
 }
 
 let idleTimer: ReturnType<typeof setInterval> | null = null;
-
-// Stdout-capture state lives in `gitnexus/src/mcp/stdio-capture.ts` — a leaf
-// module with zero non-`node:` imports. We re-export the same symbols here
-// so the existing test mock seam (`gitnexus/src/mcp/core/lbug-adapter.ts`
-// re-exports * from this file, and 8+ test files use that path with
-// `vi.mock(...)`) continues to work without churn. The source of truth is
-// the leaf module; this re-export is a compatibility shim.
-//
-// Why the leaf module exists: Codex's adversarial review on PR #1383 found
-// that putting this state in pool-adapter.ts pulled `@ladybugdb/core` into
-// `cli/mcp.ts`'s static-import closure (via stdio-context → pool-adapter →
-// @ladybugdb/core), corrupting stdout in the pre-sentinel window. Routing
-// through the leaf breaks that chain.
-export { realStdoutWrite, realStderrWrite, setActiveStdoutWrite } from '../../mcp/stdio-capture.js';
-import { getActiveStdoutWrite, realStderrWrite } from '../../mcp/stdio-capture.js';
 
 let stdoutSilenceCount = 0;
 /** True while pre-warming connections — prevents watchdog from prematurely restoring stdout */
@@ -359,30 +358,70 @@ export const getMaxResidentRepos = (): number => MAX_POOL_SIZE;
  * entry is pinned, no eviction occurs and the pool transiently exceeds
  * MAX_POOL_SIZE (see the pinnedRepos docstring).
  */
-async function evictLRU(kind?: 'vector'): Promise<void> {
-  // A vector artifact must not halve the existing graph-cache capacity. Each
-  // lane has its own bounded allowance; vector handles reserve only 64 MiB.
+async function evictLRU(kind?: 'vector', incomingKey?: string): Promise<void> {
+  // A vector artifact must not halve the existing graph-cache capacity.
   let residents = 0;
   for (const entry of pool.values()) if (entry.artifactOptions?.kind === kind) residents++;
   if (residents < MAX_POOL_SIZE) return;
+  // Keep the last reference to a handle we are about to share. Other idle
+  // paths to the same inode are still eligible for connection cleanup.
+  const keepKey = incomingKey && dbCache.get(incomingKey)?.refCount === 1 ? incomingKey : undefined;
+  await evictOldest(kind, keepKey);
+}
 
+async function evictOldest(kind?: 'vector', keepKey?: string): Promise<boolean> {
   let oldestId: string | null = null;
   let oldestTime = Infinity;
   for (const [id, entry] of pool) {
     if (entry.artifactOptions?.kind !== kind) continue;
+    if (keepKey !== undefined && entry.dbCacheKey === keepKey) continue;
     if (pinnedRepos.has(id)) continue;
     if (entry.checkedOut === 0 && entry.lastUsed < oldestTime) {
       oldestTime = entry.lastUsed;
       oldestId = id;
     }
   }
-  if (oldestId) {
-    // Awaited: the caller opens a new connection right after evicting one, and
-    // closeOne's db.close() below triggers a checkpoint. A fire-and-forget close
-    // here let that new open race the still-in-flight checkpoint of the evicted
-    // repo, surfacing as "Cannot open database in read-only mode while checkpoint
-    // is in progress" on the read path.
-    await closeOne(oldestId);
+  if (oldestId === null) return false;
+  // Await the checkpoint before opening another database.
+  await closeOne(oldestId);
+  return true;
+}
+
+/** Called under the open lock, only for a new native vector database. A
+ * path eviction can leave another hard link resident, so count actual
+ * reservations again after each close. Never evict a pinned or busy reader. */
+async function admitVectorReader(bytes: number, budget: number): Promise<void> {
+  if (!Number.isSafeInteger(budget) || budget < bytes)
+    throw new Error('Invalid vector reader aggregate budget');
+  for (;;) {
+    let readers = 0;
+    let reserved = 0;
+    for (const { artifactOptions } of dbCache.values()) {
+      if (!artifactOptions) continue;
+      readers++;
+      reserved += artifactOptions.bufferPoolBytes;
+    }
+    if (readers < MAX_POOL_SIZE && reserved + bytes <= budget) return;
+    if (!(await evictOldest('vector')))
+      throw new Error('Vector buffer pool budget exhausted by active readers or pending closes');
+  }
+}
+
+/** Called under the pool lock on last release or prewarm rollback. */
+async function closeOwnedDatabase(cacheKey: string, shared: SharedDB): Promise<void> {
+  try {
+    await shared.db.close();
+  } catch {
+    if (shared.artifactOptions) return;
+    // Graph databases retain their existing best-effort close behavior.
+  }
+  dbCache.delete(cacheKey);
+}
+
+/** Retry each uncertain release once per new vector open, never in the eviction loop. */
+async function retryVectorCloses(): Promise<void> {
+  for (const [key, shared] of dbCache) {
+    if (shared.artifactOptions && shared.refCount === 0) await closeOwnedDatabase(key, shared);
   }
 }
 
@@ -465,8 +504,7 @@ async function closeOne(repoId: string): Promise<void> {
         // Database handle whose close() drives the checkpoint that the caller's
         // subsequent reopen (evictLRU / the "idle & changed" path below) must not
         // race. See the awaited call site in evictLRU for the full rationale.
-        await shared.db.close().catch(() => {});
-        dbCache.delete(cacheKey);
+        await closeOwnedDatabase(cacheKey, shared);
       }
     }
   }
@@ -666,13 +704,16 @@ async function replayShadowPagesWithWritableOpen(dbPath: string): Promise<void> 
       });
       return;
     }
-    throw err;
+    throw withWritableRecoveryPoolContext(err);
   } finally {
     if (db) await db.close().catch(() => {});
   }
 }
 
-async function openReadOnlyDatabase(dbPath: string): Promise<lbug.Database> {
+async function openReadOnlyDatabase(
+  dbPath: string,
+  safeDbPath: string = toNativeSafePath(dbPath),
+): Promise<lbug.Database> {
   let db: lbug.Database | undefined;
   silenceStdout();
   try {
@@ -682,7 +723,7 @@ async function openReadOnlyDatabase(dbPath: string): Promise<lbug.Database> {
       logger: poolSidecarLogger,
       allowQuarantine: true,
     });
-    db = createLbugDatabase(lbug, toNativeSafePath(dbPath), {
+    db = createLbugDatabase(lbug, safeDbPath, {
       readOnly: true,
       throwOnWalReplayFailure: false,
     });
@@ -708,7 +749,7 @@ async function openReadOnlyDatabase(dbPath: string): Promise<lbug.Database> {
           logger: poolSidecarLogger,
           allowQuarantine: true,
         });
-        db = createLbugDatabase(lbug, toNativeSafePath(dbPath), {
+        db = createLbugDatabase(lbug, safeDbPath, {
           readOnly: true,
           throwOnWalReplayFailure: false,
         });
@@ -722,7 +763,7 @@ async function openReadOnlyDatabase(dbPath: string): Promise<lbug.Database> {
       await db.close().catch(() => {});
       db = undefined;
       await replayShadowPagesWithWritableOpen(dbPath);
-      db = createLbugDatabase(lbug, toNativeSafePath(dbPath), {
+      db = createLbugDatabase(lbug, safeDbPath, {
         readOnly: true,
         throwOnWalReplayFailure: false,
       });
@@ -774,13 +815,141 @@ function withPoolLock<T>(fn: () => Promise<T>): Promise<T> {
   return run;
 }
 
-type InitLbugAttempt = { status: 'done'; reopened: boolean } | { status: 'retry'; error: Error };
+type InitLbugAttempt =
+  | { status: 'done'; reopened: boolean }
+  | { status: 'retry'; error: Error; effectiveDbPath?: string };
 
-function ladybugUnavailableError(repoId: string, err: Error | undefined): Error {
-  return new Error(
-    `LadybugDB unavailable for ${repoId}. Another process may be rebuilding the index. ` +
-      `Retry later. (${err?.message || 'unknown error'})`,
-  );
+const NON_ASCII_PATH_RE = /[^\x00-\x7F]/;
+const WINDOWS_CODE_PAGE_ERROR_RE =
+  /no mapping for the unicode character|ERROR_NO_UNICODE_TRANSLATION|target multi-byte code page/i;
+const LOCK_CONTENTION_RE =
+  /could not set lock|could not acquire lock|only one write transaction at a time|database is locked|lock timeout|file is locked|resource busy|being used by another process|another process has locked a portion of the file|lock is held|lock contention|lock conflict|database is busy|already in use by|deadlock detected/i;
+const LOCK_CONTENTION_GLOBAL_RE = new RegExp(LOCK_CONTENTION_RE.source, 'gi');
+const QUOTED_SEGMENT_RE = /"(?:[A-Za-z]:[\\/]|\\\\|\/)[^"]*"|'(?:[A-Za-z]:[\\/]|\\\\|\/)[^']*'/g;
+// The bounded scheme keeps the scan linear: an unbounded one restarts at every
+// letter of a long word. A longer scheme still loses its URL from a later start.
+const URL_RE = /[a-z][a-z0-9+.-]{0,31}:\/\/[^\s"')]+/gi;
+// `)/` starts path text because `)` before a separator is not a prose boundary.
+const PATH_START_RE = /(?:[A-Za-z]:[\\/]|\\\\|(?<=^|[\s"'():])\/(?!\/))/;
+// A parenthesis touching a path separator belongs to a path segment, `\(x)\`.
+const PROSE_BOUNDARY_RE = /(?:\r?\n|[:.;)]\s|(?<![\\/])\(|\)(?![\\/]))/g;
+
+const escapeRegExp = (value: string): string =>
+  value.replace(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`);
+
+const isPathSep = (ch: string | undefined): boolean => ch === '/' || ch === '\\';
+
+const stripDbPathVariants = (
+  message: string,
+  dbPath: string | undefined,
+  platform: NodeJS.Platform,
+): string => {
+  let stripped = message;
+  if (dbPath) {
+    const variants = Array.from(
+      new Set([dbPath, dbPath.replaceAll('\\', '/'), dbPath.replaceAll('\\', '\\\\')]),
+    )
+      .filter((v) => v.length > 0)
+      .sort((a, b) => b.length - a.length);
+    const flags = platform === 'win32' ? 'gi' : 'g';
+    for (const variant of variants) {
+      stripped = stripped.replace(new RegExp(escapeRegExp(variant), flags), ' ');
+    }
+  }
+  return stripped.replace(QUOTED_SEGMENT_RE, ' ').replace(URL_RE, ' ');
+};
+
+const lastProseBoundaryEnd = (text: string, limit: number): number => {
+  const prefix = text.slice(0, limit);
+  PROSE_BOUNDARY_RE.lastIndex = 0;
+  let lastEnd = 0;
+  let match = PROSE_BOUNDARY_RE.exec(prefix);
+  while (match !== null) {
+    lastEnd = match.index + match[0].length;
+    match = PROSE_BOUNDARY_RE.exec(prefix);
+  }
+  return lastEnd;
+};
+
+const nextProseBoundaryStart = (text: string, from: number): number => {
+  PROSE_BOUNDARY_RE.lastIndex = from;
+  const match = PROSE_BOUNDARY_RE.exec(text);
+  return match ? match.index : text.length;
+};
+
+const isMatchInsidePath = (text: string, start: number, end: number): boolean => {
+  if (isPathSep(text[start - 1]) && isPathSep(text[end])) {
+    return true;
+  }
+  const boundaryStart = lastProseBoundaryEnd(text, start);
+  const beforeMatch = text.slice(boundaryStart, start);
+  if (!PATH_START_RE.test(beforeMatch)) {
+    return false;
+  }
+  const boundaryEnd = nextProseBoundaryStart(text, end);
+  const afterMatch = text.slice(end, boundaryEnd);
+  return afterMatch.includes('/') || afterMatch.includes('\\');
+};
+
+export const isLbugLockContentionError = (
+  err: Error | undefined,
+  dbPath?: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean => {
+  if (!err) return false;
+  const candidate = stripDbPathVariants(err.message || '', dbPath, platform);
+  LOCK_CONTENTION_GLOBAL_RE.lastIndex = 0;
+  let match = LOCK_CONTENTION_GLOBAL_RE.exec(candidate);
+  while (match !== null) {
+    const start = match.index;
+    const end = start + match[0].length;
+    if (!isMatchInsidePath(candidate, start, end)) {
+      return true;
+    }
+    match = LOCK_CONTENTION_GLOBAL_RE.exec(candidate);
+  }
+  return false;
+};
+
+export function ladybugUnavailableError(
+  repoId: string,
+  err: Error | undefined,
+  dbPath?: string,
+  platform: NodeJS.Platform = process.platform,
+  originalError: unknown = err,
+  message = err ? thrownMessage(err) : '',
+): Error {
+  // A pool too small to open this index is not a rebuild in progress.
+  // (Opens with an explicit reservation rethrow raw before reaching here.)
+  const remedy = readBufferPoolExhaustionRemedy(message);
+  if (remedy) {
+    if (err && isPoolErrorSettled(err)) return err;
+    return keepPoolErrorAsIs(
+      new Error(`LadybugDB could not open ${repoId}: ${message} ${remedy}`, {
+        cause: originalError,
+      }),
+    );
+  }
+  const innerMessage = err?.message || 'unknown error';
+  if (isLbugLockContentionError(err, dbPath, platform)) {
+    return new Error(
+      `LadybugDB unavailable for ${repoId}. Another process may be rebuilding the index. ` +
+        `Retry later. (${innerMessage})`,
+    );
+  }
+  if (
+    platform === 'win32' &&
+    dbPath !== undefined &&
+    NON_ASCII_PATH_RE.test(dbPath) &&
+    WINDOWS_CODE_PAGE_ERROR_RE.test(innerMessage)
+  ) {
+    return new Error(
+      `LadybugDB unavailable for ${repoId}: ${innerMessage}. ` +
+        'This may be caused by a non-ASCII path under the Windows ANSI code page; ' +
+        'move the repo to an ASCII path or use an ASCII junction.',
+    );
+  }
+  return new Error(`LadybugDB unavailable for ${repoId}: ${innerMessage}`);
 }
 
 /**
@@ -800,11 +969,27 @@ function ladybugUnavailableError(repoId: string, err: Error | undefined): Error 
  * bookkeeping on "did the pool actually roll over" (LocalBackend) use the
  * return value; callers that only need the pool ready can ignore it.
  */
-export const initLbug = async (
+export const initLbug = (
   repoId: string,
   dbPath: string,
   artifactOptions?: VectorPoolOptions,
-): Promise<boolean> => {
+): Promise<boolean> => openPool(repoId, dbPath, artifactOptions, (reopened) => reopened);
+
+/** Lease the actual opened reader, including after replacement of an old inode.
+ * The lease must be in place before the next queued admission can evict it. */
+export function acquireVectorReader(
+  dbPath: string,
+  options: VectorPoolOptions,
+): Promise<() => void> {
+  return openPool(dbPath, dbPath, options, () => pinRepo(dbPath));
+}
+
+async function openPool<T>(
+  repoId: string,
+  dbPath: string,
+  artifactOptions: VectorPoolOptions | undefined,
+  onReady: (reopened: boolean) => T,
+): Promise<T> {
   if (
     artifactOptions &&
     (artifactOptions.kind !== 'vector' ||
@@ -816,15 +1001,21 @@ export const initLbug = async (
     throw new Error('Invalid vector reader resource reservation');
   const reservation = artifactOptions ? Object.freeze({ ...artifactOptions }) : undefined;
   let lastError: Error | undefined;
+  let lastEffectiveDbPath: string | undefined;
   for (let attempt = 1; attempt <= LOCK_RETRY_ATTEMPTS; attempt++) {
-    const result = await withPoolLock(() => initLbugInner(repoId, dbPath, reservation));
-    if (result.status === 'done') return result.reopened;
+    const result = await withPoolLock(async () => {
+      const opened = await initLbugInner(repoId, dbPath, reservation);
+      if (opened.status === 'retry') return opened;
+      return { status: 'done' as const, value: onReady(opened.reopened) };
+    });
+    if (result.status === 'done') return result.value;
     lastError = result.error;
+    lastEffectiveDbPath = result.effectiveDbPath;
     if (attempt === LOCK_RETRY_ATTEMPTS) break;
     await sleep(LOCK_RETRY_DELAY_MS * attempt);
   }
-  throw ladybugUnavailableError(repoId, lastError);
-};
+  throw ladybugUnavailableError(repoId, lastError, lastEffectiveDbPath ?? dbPath);
+}
 
 const initLbugInner = async (
   repoId: string,
@@ -847,6 +1038,10 @@ const initLbugInner = async (
     if (existing.dbPath === dbPath && !dbIdentityChanged(existing.dbIdentity, current)) {
       return { status: 'done', reopened: false }; // unchanged → reuse
     }
+    // A lease covers the embedding step. A native operation can outlive its
+    // lease after a timeout. Neither can safely serve a different generation.
+    if (existing.artifactOptions && (pinnedRepos.has(repoId) || existing.checkedOut > 0))
+      throw new Error('LadybugDB vector reader is still serving a previous generation');
     // A query is in flight on this entry; closing its connection (and the
     // shared Database at refCount 0) mid-use is a native use-after-free. Serve
     // the current handle for this dispatch — the next initLbug that finds the
@@ -880,8 +1075,14 @@ const initLbugInner = async (
 };
 
 function sameArtifactOptions(a?: VectorPoolOptions, b?: VectorPoolOptions): boolean {
+  // Both same-path opens and new links run this check under withPoolLock.
+  // Only adaptive callers may reuse a different size. Explicit reservations
+  // and execution thread counts must still match exactly.
+  const adaptive = a?.aggregateBudgetBytes !== undefined && b?.aggregateBudgetBytes !== undefined;
   return (
-    a?.kind === b?.kind && a?.bufferPoolBytes === b?.bufferPoolBytes && a?.threads === b?.threads
+    a?.kind === b?.kind &&
+    a?.threads === b?.threads &&
+    (adaptive || a?.bufferPoolBytes === b?.bufferPoolBytes)
   );
 }
 
@@ -927,6 +1128,8 @@ async function openVectorReadOnlyDatabase(
     await db.init();
     return db;
   } catch (error) {
+    // No native reader was initialized. Ladybug's close() can rethrow the
+    // rejected init promise forever, so it cannot serve as a release receipt.
     if (db) await db.close().catch(() => {});
     throw error;
   } finally {
@@ -951,6 +1154,16 @@ async function doInitLbug(
     throw new Error(`LadybugDB not found at ${dbPath}. Run: gitnexus analyze`);
   }
 
+  // Validate the incoming vector path before eviction so a hard link can
+  // share the last resident reference even after a RAM limit reduction.
+  const vectorKey = artifactOptions ? await vectorDatabaseKey(dbPath) : undefined;
+  const cacheKey = vectorKey ?? dbPath;
+  if (artifactOptions) {
+    await retryVectorCloses();
+    if (dbCache.get(cacheKey)?.refCount === 0)
+      throw new Error('Vector buffer pool release is still pending');
+  }
+
   // Awaited: without this, the connection opened just below could race the
   // checkpoint from the LRU victim's still-in-flight close (see evictLRU /
   // closeOne). The caller holds withPoolLock for this attempt, so this await
@@ -959,11 +1172,10 @@ async function doInitLbug(
   // evictLRU is a no-op unless the pool is full again (another repo may have
   // taken the slot we freed on a prior attempt). Skipping it on retry would
   // let a 6th native open race a still-resident victim's checkpoint.
-  await evictLRU(artifactOptions?.kind);
+  await evictLRU(artifactOptions?.kind, vectorKey);
 
   // Immutable vector aliases share the reservation even when their checkout
   // paths differ. Graph databases retain their existing path-based lifecycle.
-  const cacheKey = artifactOptions ? await vectorDatabaseKey(dbPath) : dbPath;
   let shared = dbCache.get(cacheKey);
   if (shared && !sameArtifactOptions(shared.artifactOptions, artifactOptions))
     throw new Error('A shared database has a different resource reservation');
@@ -985,14 +1197,21 @@ async function doInitLbug(
     }
   }
   if (!shared) {
+    if (artifactOptions?.aggregateBudgetBytes !== undefined) {
+      await admitVectorReader(
+        artifactOptions.bufferPoolBytes,
+        artifactOptions.aggregateBudgetBytes,
+      );
+    }
     // Open in read-only mode — MCP server never writes to the database.
     // This allows multiple MCP server instances to read concurrently, and
     // avoids lock conflicts when `gitnexus analyze` is writing. This attempt
     // is one native open; lock-retry backoff lives in initLbug.
+    const effectiveDbPath = toNativeSafePath(dbPath);
     try {
       const db = artifactOptions
         ? await openVectorReadOnlyDatabase(dbPath, artifactOptions)
-        : await openReadOnlyDatabase(dbPath);
+        : await openReadOnlyDatabase(dbPath, effectiveDbPath);
       shared = {
         db,
         refCount: 0,
@@ -1002,14 +1221,21 @@ async function doInitLbug(
       };
       dbCache.set(cacheKey, shared);
     } catch (err: unknown) {
-      const lastError = err instanceof Error ? err : new Error(String(err));
-      if (artifactOptions) throw lastError;
+      // Marked like reserved-lane query errors: the env knob does not resize
+      // the reservation, so an outer read-only wrapper must not blame it.
+      if (artifactOptions) {
+        const reservedError =
+          err instanceof Error ? err : new Error(thrownMessage(err), { cause: err });
+        throw keepPoolErrorAsIs(reservedError);
+      }
+      const { engine, diagnostic, nativeError } = pooledOpenErrorText(err);
+      const lastError = nativeError ?? new Error(engine, { cause: err });
 
       // Not retryable: the on-disk file's storage version doesn't change
       // on its own. Fail immediately with an actionable message.
       throwIfStorageVersionMismatch(lastError);
-      if (lastError instanceof FtsReaderUnrepairableError) {
-        throw lastError;
+      if (err instanceof FtsReaderUnrepairableError) {
+        throw err;
       }
 
       if (isWalCorruptionError(lastError)) {
@@ -1039,13 +1265,17 @@ async function doInitLbug(
         ) {
           throw lastError;
         }
-        if (
-          lastError.message.includes('Could not set lock') ||
-          /\block(\b|ed|ing)/i.test(lastError.message)
-        ) {
-          return { status: 'retry', error: lastError };
+        if (isLbugLockContentionError(lastError, effectiveDbPath)) {
+          return { status: 'retry', error: lastError, effectiveDbPath };
         }
-        throw ladybugUnavailableError(repoId, lastError);
+        throw ladybugUnavailableError(
+          repoId,
+          lastError,
+          effectiveDbPath,
+          process.platform,
+          err,
+          diagnostic,
+        );
       }
     }
   }
@@ -1068,8 +1298,8 @@ async function doInitLbug(
     await Promise.allSettled(available.map((connection) => connection.close()));
     shared.refCount--;
     if (shared.refCount === 0) {
-      dbCache.delete(cacheKey);
-      if (!shared.external) await db.close().catch(() => {});
+      if (shared.external) dbCache.delete(cacheKey);
+      else await closeOwnedDatabase(cacheKey, shared);
     }
     throw error;
   } finally {
@@ -1101,7 +1331,7 @@ async function doInitLbug(
     dbCacheKey: cacheKey,
     dbIdentity,
     closed: false,
-    artifactOptions,
+    artifactOptions: shared.artifactOptions,
   });
   ensureIdleTimer();
   traceRss('init', repoId);
@@ -1482,7 +1712,10 @@ export const executeParameterized = async (
           cause: err,
         });
       }
-      throw err;
+      // An explicit reservation (the vector lane) is not resized by the env
+      // knob the remedy names. Mark its errors so an outer read-only withLbugDb
+      // leaves them alone too.
+      throw entry.artifactOptions ? withReservedPoolError(err) : withReadBufferPoolRemedy(err);
     } finally {
       // Close the native QueryResult cursor(s) before returning the connection —
       // getAll() drains rows but does not release the native cursor, so without
@@ -1528,6 +1761,7 @@ export const closeLbug = async (repoId?: string): Promise<void> => {
   // to mean "pool is now empty" would find that new entry still resident
   // (review finding on PR #3187).
   await withPoolLock(async () => {
+    await retryVectorCloses();
     for (const id of [...pool.keys()]) {
       await closeOne(id);
     }

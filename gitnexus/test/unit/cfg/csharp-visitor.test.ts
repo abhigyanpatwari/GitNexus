@@ -435,6 +435,19 @@ describe('C# CfgVisitor — def/use harvest', () => {
     expect(hasDef(cfg, bindingIdx(cfg, 'a'))).toBe(true);
     expect(hasDef(cfg, bindingIdx(cfg, 'b'))).toBe(true);
   });
+
+  it.each([
+    ['nested deconstruction', 'var (a, (b, c)) = T(); use(a);'],
+    ['foreach deconstruction', 'foreach (var (a, (b, c)) in xs) use(a);'],
+    ['foreach over separate declarations', 'foreach ((var a, var b, int c) in xs) use(a);'],
+  ])('%s defines every name', (_, body) => {
+    const cfg = cs.cfgOf(`class C { void M(object xs) { ${body} } }`);
+    expect(['a', 'b', 'c'].map((name) => hasDef(cfg, bindingIdx(cfg, name)))).toEqual([
+      true,
+      true,
+      true,
+    ]);
+  });
 });
 
 describe('C# CfgVisitor — functionStartColumn', () => {
@@ -503,6 +516,16 @@ describe('C# CfgVisitor — call-site sites[] substrate', () => {
     expect(site?.callee).toBe('Foo');
     expect(site?.args?.[0]).toContainEqual(bindingIdx(cfg, 'x'));
     expect(site?.resultDefs).toContain(bindingIdx(cfg, 'p'));
+  });
+
+  it.each([
+    ['a null-conditional call', 'var p = db?.Query(x);', ['p']],
+    ['the last call of a null-conditional chain', 'var p = db?.Open()?.Query(x);', ['p']],
+    ['a deconstructed call', 'var (p, q) = Query(x);', ['p', 'q']],
+  ])('%s carries its result defs', (_, body, names) => {
+    const cfg = cfgOf(body);
+    const site = allSites(cfg).find((s) => s.args?.[0]?.includes(bindingIdx(cfg, 'x')));
+    expect(site?.resultDefs).toEqual(names.map((name) => bindingIdx(cfg, name)));
   });
 
   it('a nested invocation via-tags the inner site (sanitizer substrate)', () => {

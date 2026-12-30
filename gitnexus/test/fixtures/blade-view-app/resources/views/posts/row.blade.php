@@ -1,0 +1,1 @@
+<article>{{ $post->title }}</article>

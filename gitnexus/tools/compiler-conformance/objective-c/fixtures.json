@@ -1,0 +1,22 @@
+[
+  {
+    "project": "objective-c-messages",
+    "families": ["ping", "record:forKey:", "trace:", "run:"],
+    "sites": 10,
+    "edges": 9
+  },
+  {
+    "project": "objective-c-nested",
+    "families": ["ping", "consume:", "read"],
+    "sites": 3,
+    "edges": 2,
+    "diagnostics": ["Client.mm:16:27 'Reader' may not respond to 'read'"]
+  },
+  {
+    "project": "objective-c-rejected",
+    "families": ["write"],
+    "sites": 1,
+    "edges": 0,
+    "diagnostics": ["Client.m:14:10 'Reader' may not respond to 'write'"]
+  }
+]

@@ -1,7 +1,8 @@
 const { execFileSync } = require('node:child_process');
 const { gitExecutable } = require('./git-executable.cjs');
+const providers = require('./conformance-providers.cjs');
 
-// A lane can reuse its listed jobs. CLI and Java also share one LCOV report.
+// A lane can reuse its listed jobs. CLI and compiler conformance also share one LCOV report.
 const coverage = 'tests / ubuntu / coverage merge';
 const checks = {
   quality: ['quality / format', 'quality / lint'],
@@ -10,24 +11,49 @@ const checks = {
   eval: ['tests / eval / locked pytest'],
   docker: [coverage],
   browser: ['e2e / e2e (chromium)'],
-  abi: ['ubuntu-latest', 'windows-latest', 'macos-latest'].map(
+  abi: ['ubuntu-latest', 'windows-latest', 'macos-26'].map(
     (os) => `tests / tree-sitter ABI (${os})`,
   ),
-  java: ['tests / Java compiler conformance', coverage],
+  conformance: [...providers.map(({ label }) => `tests / ${label} compiler conformance`), coverage],
   workflows: ['quality / Workflow concurrency convention'],
 };
 const lanes = Object.keys(checks);
+const providerIds = providers.map(({ id }) => id).join('|');
+// Native product checks live beside each compiler runner and import shared test helpers.
+// Most fixture paths contain their provider ID. Some older projects use a
+// shorthand or the name of the feature under test instead.
+const conformanceInputs = new RegExp(
+  String.raw`^(src/|tools/compiler-conformance/|test/helpers/|test/.*\b(?:compiler-conformance|${providerIds})(?:\b|[A-Z])|scripts/|vendor/)`,
+);
+const conformanceFixtureRoots = [
+  'lang-resolution/field-types/',
+  'lang-resolution/member-call-producer/',
+  'lang-resolution/nuxt-auto-imports/',
+  'lang-resolution/parameter-producer/',
+  'lang-resolution/polyglot-property-isolation/',
+  'lang-resolution/spring-conditional-app/',
+  'lang-resolution/spring-constructor-bean-lookup/',
+  'lang-resolution/vue-basic/',
+  'mini-repo/src/',
+  'nullable-reference-heritage/',
+  'vue-scope/',
+];
+
+function conformanceFixture(file) {
+  if (!file.startsWith('test/fixtures/')) return false;
+  const project = file.slice('test/fixtures/'.length);
+  return (
+    /^(?:cross-file-binding|lang-resolution)\/(?:ts|tsx|js|rs|py|rb)-/.test(project) ||
+    conformanceFixtureRoots.some((root) => project.startsWith(root))
+  );
+}
 
 function cliLanes(file) {
   const selected = ['quality', 'cli'];
   const install = /^package(?:-lock)?\.json$/.test(file);
-  if (
-    install ||
-    /^(src\/|tools\/compiler-conformance\/java\/|test\/.*\bjava(?:\b|[A-Z])|scripts\/|vendor\/)/.test(
-      file,
-    )
-  )
-    selected.push('java');
+  if (install || conformanceInputs.test(file) || conformanceFixture(file)) {
+    selected.push('conformance');
+  }
   if (
     install ||
     /^(vendor\/|scripts\/|src\/core\/tree-sitter|.*(?:parser-loader|grpc-extractor))/.test(file)
@@ -64,7 +90,8 @@ function lanesForPath(path) {
     }
     return selected;
   }
-  if (path.startsWith('gitnexus-shared/')) return ['quality', 'cli', 'web', 'browser', 'java'];
+  if (path.startsWith('gitnexus-shared/'))
+    return ['quality', 'cli', 'web', 'browser', 'conformance'];
   if (path.startsWith('eval/')) return ['quality', 'eval'];
   if (path === 'Dockerfile.cli') return ['quality', 'docker', 'cli'];
   if (/^(docker-server(?:\.test)?\.mjs|Dockerfile\..+|docker-compose\.yaml)$/.test(path)) {
@@ -159,7 +186,8 @@ async function reusableLanes(github, repo, runId, changed) {
   if (!passed.has('CI Gate')) return reused;
   for (const lane of changed) {
     if (!checks[lane].every((name) => passed.has(name))) continue;
-    if (['cli', 'web', 'java'].includes(lane) && !available.has('coverage-reports')) continue;
+    if (['cli', 'web', 'conformance'].includes(lane) && !available.has('coverage-reports'))
+      continue;
     if (
       lane === 'eval' &&
       !['execution-pytest-locked', 'execution-preflight'].every((a) => available.has(a))
@@ -167,10 +195,10 @@ async function reusableLanes(github, repo, runId, changed) {
       continue;
     reused.add(lane);
   }
-  // Java LCOV travels inside the CLI report. If that report must be
+  // Compiler LCOV travels inside the CLI report. If that report must be
   // regenerated, so must the conformance coverage appended to it.
-  if (!reused.has('cli')) reused.delete('java');
-  if (changed.has('java') && !reused.has('java')) reused.delete('cli');
+  if (!reused.has('cli')) reused.delete('conformance');
+  if (changed.has('conformance') && !reused.has('conformance')) reused.delete('cli');
   return reused;
 }
 
@@ -262,4 +290,4 @@ async function plan({ github, context, core }) {
   }
 }
 
-module.exports = { affected, plan };
+module.exports = { affected, checks, plan };

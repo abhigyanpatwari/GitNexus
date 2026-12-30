@@ -173,6 +173,48 @@ public class BenchmarkAspect {
   );
 }
 
+async function runMixedPipelineBenchmark(serviceCount) {
+  const root = createRepoDir(serviceCount);
+  try {
+    writeMixedSpringAopRepo(root, serviceCount);
+    const startedAt = performance.now();
+    const result = await runPipelineFromRepo(root, () => {}, {
+      skipGraphPhases: true,
+      workerPoolSize: 1,
+    });
+    const elapsedMs = performance.now() - startedAt;
+    const advisedBy = [...result.graph.iterRelationshipsByType('ADVISED_BY')];
+    let behaviorEdges = 0;
+    let adviceEdges = 0;
+    for (const relationship of advisedBy) {
+      const kind = decodeSpringAopReason(relationship.reason)?.kind;
+      if (kind === 'behavior') behaviorEdges += 1;
+      if (kind === 'advice') adviceEdges += 1;
+    }
+    const adviceEdgeCount = (name) =>
+      advisedBy.filter(
+        (relationship) =>
+          decodeSpringAopReason(relationship.reason)?.kind === 'advice' &&
+          result.graph.getNode(relationship.targetId)?.properties.name === name,
+      ).length;
+    return {
+      services: serviceCount,
+      elapsedMs,
+      advisedBy: advisedBy.length,
+      behaviorEdges,
+      adviceEdges,
+      transactionalAdviceEdges: adviceEdgeCount('transactionalAdvice'),
+      kotlinAdviceEdges: adviceEdgeCount('kotlinServiceAdvice'),
+      javaAdviceEdges: adviceEdgeCount('javaReadAdvice'),
+    };
+  } finally {
+    fs.rmSync(root, {
+      recursive: true,
+      force: true,
+    });
+  }
+}
+
 export async function verifyAopBenchmark() {
   /**
    * Spring AOP candidate-selection and Kotlin capture benchmarks (#2416).
@@ -298,47 +340,6 @@ export async function verifyAopBenchmark() {
     };
   }
 
-  async function runMixedPipelineBenchmark(serviceCount) {
-    const root = createRepoDir(serviceCount);
-    try {
-      writeMixedSpringAopRepo(root, serviceCount);
-      const startedAt = performance.now();
-      const result = await runPipelineFromRepo(root, () => {}, {
-        skipGraphPhases: true,
-        workerPoolSize: 1,
-      });
-      const elapsedMs = performance.now() - startedAt;
-      const advisedBy = [...result.graph.iterRelationshipsByType('ADVISED_BY')];
-      let behaviorEdges = 0;
-      let adviceEdges = 0;
-      for (const relationship of advisedBy) {
-        const kind = decodeSpringAopReason(relationship.reason)?.kind;
-        if (kind === 'behavior') behaviorEdges += 1;
-        if (kind === 'advice') adviceEdges += 1;
-      }
-      const adviceEdgeCount = (name) =>
-        advisedBy.filter(
-          (relationship) =>
-            decodeSpringAopReason(relationship.reason)?.kind === 'advice' &&
-            result.graph.getNode(relationship.targetId)?.properties.name === name,
-        ).length;
-      return {
-        services: serviceCount,
-        elapsedMs,
-        advisedBy: advisedBy.length,
-        behaviorEdges,
-        adviceEdges,
-        transactionalAdviceEdges: adviceEdgeCount('transactionalAdvice'),
-        kotlinAdviceEdges: adviceEdgeCount('kotlinServiceAdvice'),
-        javaAdviceEdges: adviceEdgeCount('javaReadAdvice'),
-      };
-    } finally {
-      fs.rmSync(root, {
-        recursive: true,
-        force: true,
-      });
-    }
-  }
   // Spring AOP candidate-index regression tripwire (#2416)
 
   // preserves brute-force matches while reducing selective advice inspections by 10x

@@ -21,7 +21,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -38,18 +38,20 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 2
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: package-lock.json
       - run: npm ci --ignore-scripts
-      - run: npx eslint .
-      # CLI coverage already executes this guard against the same first parent.
+      # The local ESLint rules load the CLI import scanner and its Babel 8 parser.
       - uses: ./.github/actions/setup-gitnexus
-        if: github.event_name == 'pull_request' && !fromJSON(inputs.plan).run.cli
         with:
           lifecycle-scripts: 'false'
+      - run: npx eslint .
+      - run: npm run typecheck:eslint
+      - run: node --test eslint-rules/*.test.ts
+      # CLI coverage already executes this guard against the same first parent.
       - name: Check shared language boundaries and tracked source files
         if: github.event_name == 'pull_request' && !fromJSON(inputs.plan).run.cli
         working-directory: gitnexus
@@ -74,6 +76,11 @@ jobs:
         working-directory: gitnexus
       - name: Typecheck tests
         run: npm run typecheck:tests
+        working-directory: gitnexus
+      # Test-only PRs can add resolver fixtures without running any compiler jobs.
+      - name: Check compiler fixture ownership
+        if: ${{ !fromJSON(inputs.plan).run.conformance }}
+        run: node tools/compiler-conformance/check-fixture-ownership.mjs --all
         working-directory: gitnexus
 
   typecheck-web:
@@ -112,6 +119,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # Only the checker and workflow definitions are needed for this job.
+          sparse-checkout: |
+            .github/scripts
+            .github/workflows
       - name: Validate workflow concurrency convention
         shell: bash
         run: |

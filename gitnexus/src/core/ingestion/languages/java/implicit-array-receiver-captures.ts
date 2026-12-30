@@ -1,6 +1,7 @@
 import type { Capture, MixedChainStep } from 'gitnexus-shared';
 import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { MAX_CHAIN_DEPTH } from '../../utils/call-analysis.js';
+import { javaIndexOperand } from './index-operand.js';
 import { encodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 
 const NAMED_TYPES = new Set([
@@ -23,7 +24,8 @@ function implicitArrayChain(node: SyntaxNode): string | undefined {
   let current = unwrap(node);
   while (current?.type === 'array_access') {
     if (indices.length >= MAX_CHAIN_DEPTH) return undefined;
-    indices.push({ kind: 'index' });
+    const operand = javaIndexOperand(current);
+    indices.unshift(operand === undefined ? { kind: 'index' } : { kind: 'index', operand });
     current = unwrap(current.childForFieldName('array'));
   }
   if (

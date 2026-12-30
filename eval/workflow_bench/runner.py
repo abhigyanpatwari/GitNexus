@@ -1715,6 +1715,9 @@ def aggregate(records: list[dict[str, Any]]) -> dict[str, Any]:
         "review_severity_accuracy",
         "review_category_accuracy",
         "review_grounded_evidence",
+        "review_finding_span_median",
+        "review_finding_span_max",
+        "review_overbroad_findings",
     )
     # NOTE: a skill-not-invoked row still contributes to these medians. That is
     # a real measurement gap - an arm exists to measure a SKILL, and a cell

@@ -1,3 +1,5 @@
+import { compactQueryEn } from './compact-query.js';
+
 export const en = {
   'common.notIndexed': 'No indexed repositories found.',
   'common.runAnalyze': 'Run `gitnexus analyze` in a git repo to index it.',
@@ -125,6 +127,7 @@ export const en = {
   'remove.failed': 'Failed to remove {{name}}: {{message}}',
   'tool.noIndexed': 'GitNexus: No indexed repositories found. Run: gitnexus analyze',
   'tool.usage.query': 'Usage: gitnexus query [search_query]  or  gitnexus query --query <text>',
+  ...compactQueryEn,
   'tool.usage.context': 'Usage: gitnexus context <symbol_name> [--uid <uid>] [--file <path>]',
   'tool.usage.impact':
     'Usage: gitnexus impact <symbol_name> [--uid <uid>] [--file <path>] [--kind <kind>] [--direction upstream|downstream]',
@@ -143,13 +146,26 @@ export const en = {
   'tool.detectChanges.keywordCoverage': 'Call compatibility check incomplete: {{examples}}',
   'tool.detectChanges.unmappedSource':
     'No symbols mapped for changed source files: {{files}}. Rebuild the index and inspect the diff; retry alone may not resolve missing or out-of-range symbols.',
+  'tool.detectChanges.omittedUntracked':
+    'No tracked changes vs HEAD. Scope "all" covers tracked paths only; untracked source files are outside this diff (stage them or review separately): {{files}}.',
+  'tool.detectChanges.omittedUntrackedScope':
+    'Scope "all" covers tracked paths only; untracked source files are outside this diff (stage them or review separately): {{files}}.',
+  'tool.detectChanges.untrackedProbeFailed':
+    'Could not list untracked sources (git status failed).',
   'tool.detectChanges.truncated':
     'LISTING CAPPED: one or more result lists were shortened. Counts include all observed results.',
   // The reassurance above is only true on its own. When the run also degraded,
   // `changed_count` was summed from the batches that SUCCEEDED, so it is a floor.
   'tool.detectChanges.truncatedDegraded':
     'LISTING CAPPED: one or more result lists were shortened. The run was incomplete, so the counts are a lower bound.',
+  'tool.detectChanges.processCoverageComplete':
+    'Process coverage: complete (all recorded process-detection truncation counters are zero).',
+  'tool.detectChanges.processCoverageIncomplete':
+    'PROCESS COVERAGE INCOMPLETE: process detection hit one or more limits.',
+  'tool.detectChanges.processCoverageUnknown':
+    'PROCESS COVERAGE UNKNOWN. Wait for any active analysis to finish and retry. If coverage remains unknown, run gitnexus analyze again.',
   'tool.detectChanges.changesSummary': 'Changes: {{files}} files, {{symbols}} symbols',
+  'tool.detectChanges.routeConsumers': 'Affected HTTP consumers',
   'tool.detectChanges.affectedProcesses': 'Affected processes: {{count}}',
   'tool.detectChanges.riskLevel': 'Risk level: {{risk}}',
   'tool.detectChanges.unknownRisk': 'unknown',
@@ -288,6 +304,10 @@ export const en = {
   'help.option.analyze.repairFts': 'Repair/rebuild search FTS indexes without full re-analysis',
   'help.option.analyze.embeddings':
     'Enable embedding generation for semantic search (off by default). Optional [limit] overrides the 50,000-node safety cap; pass 0 to disable the cap entirely.',
+  'help.option.analyze.sourceWorktree':
+    'Read a linked worktree and publish into the destination branch slot (requires --branch and --index-only)',
+  'help.option.analyze.deferEmbeddings':
+    'Publish the graph now and run gitnexus embeddings sync later. Above the node limit set by --embeddings <limit>, only embedding generation is skipped. Use --embeddings 0 to disable the limit.',
   'help.option.analyze.dropEmbeddings':
     'Drop existing embeddings on rebuild. By default, an `analyze` without `--embeddings` preserves any embeddings already present in the index.',
   'help.option.analyze.skills':
@@ -312,7 +332,7 @@ export const en = {
   'help.option.analyze.shareWith':
     'Join the shared index store of a registered checkout of the same repository (name or path); the remote URL must match. Clones join a sibling clone’s store automatically; this names one explicitly and clears a --no-share opt-out.',
   'help.option.analyze.noShare':
-    'Clones only: leave the shared index store, index into <repo>/.gitnexus again, and stop joining sibling clones automatically until --share-with (linked worktrees always share; set GITNEXUS_SHARED_STORE=off instead)',
+    'Clones only: leave the shared index store, index into <repo>/.gitnexus again, and stop joining sibling clones automatically until --share-with. To disable sharing for linked worktrees, set GITNEXUS_SHARED_STORE=off. A worktree locked with reason "gitnexus temporary index source" does not trigger automatic sharing by itself.',
   'help.option.verbose': 'Enable verbose output',
   'help.option.analyze.maxFileSize':
     'Skip files larger than this (KB). Default: 512. Hard cap: 32768 (tree-sitter limit).',
@@ -376,6 +396,8 @@ export const en = {
   'help.option.wiki.retries': 'Max LLM retry attempts per request (default: 3)',
   'help.option.wiki.maxCompletionTokens':
     'Max completion tokens for each LLM request (default: 16384)',
+  'help.option.wiki.contextWindow':
+    'Model context window in tokens; wiki prompts are trimmed to fit (default: 128000)',
   'help.option.wiki.allowInsecureConnection':
     'Allow exact host(s) for http:// LLM base URLs (comma-separated; HTTPS is preferred)',
   'help.option.wiki.gist': 'Publish wiki as a public GitHub Gist after generation',
@@ -394,6 +416,9 @@ export const en = {
   'help.option.context.uid': 'Direct symbol UID (zero-ambiguity lookup)',
   'help.option.context.file': 'File path to disambiguate common names',
   'help.option.context.limit': 'Max callers/callees/processes to return',
+  'help.option.context.compact':
+    'Preview context with omitted counts (default 3 per group). --content takes precedence.',
+  'tool.context.full': 'Omit --compact and --limit for full context.',
   'help.option.query.flag': 'Search query (alias for positional argument)',
   'help.option.impact.kind':
     'Kind filter to disambiguate common names (e.g. Function, Class, Method)',
@@ -420,6 +445,10 @@ export const en = {
   'help.option.evalServer.host':
     'Bind address or resolvable hostname (default: 127.0.0.1; non-loopback requires GITNEXUS_AUTH_TOKEN; hostnames resolve to IPv4)',
   'help.option.evalServer.idleTimeout': 'Auto-shutdown after N seconds idle (0 = disabled)',
+  'help.option.embeddings.sync.branch': 'Select the published index for this branch',
+  'help.option.embeddings.sync.generation': 'Sync only this published graph generation',
+  'help.option.embeddings.sync.nodeLimit':
+    'Apply the node cap to the pinned deferred generation (0 is unlimited)',
   'help.option.embeddings.install.cuda':
     "Also download the CUDA GPU binaries (runs onnxruntime-node's NuGet postinstall; set GLOBAL_AGENT_HTTPS_PROXY behind a proxy)",
   'help.option.embeddings.install.force':
@@ -429,6 +458,12 @@ export const en = {
     'Skip wildcard service matching; cross-link on exact contract-id match only (manifest links still apply)',
   'help.option.group.sync.verbose': 'Show additional sync diagnostics',
   'help.option.status.json': 'Emit machine-readable index and analyzer provenance',
+  'help.option.status.compact':
+    'Preview index commit, search capabilities and runner state. --json takes precedence.',
+  'status.compact.select':
+    'Run gitnexus list, then gitnexus status --compact --repo example using a registered name.',
+  'status.compact.full':
+    'Run gitnexus status --json inside the checkout for working-tree freshness and provenance.',
   'help.option.json': 'JSON output',
   'help.option.group.impact.target': 'Symbol or file name to analyze',
   'help.option.group.impact.repo':

@@ -6,7 +6,7 @@
  */
 
 import path from 'path';
-import { realpathSync, statSync } from 'fs';
+import { realpathSync, statSync } from 'node:fs';
 import readline from 'readline';
 import { execSync, execFileSync } from 'child_process';
 import cliProgress from 'cli-progress';
@@ -25,8 +25,10 @@ import { WikiGenerator, type WikiOptions } from '../core/wiki/generator.js';
 import {
   ANTHROPIC_BASE_URL,
   ANTHROPIC_DEFAULT_MODEL,
+  LLM_PROVIDERS,
   MINIMAX_MODEL_IDS,
   MINIMAX_OPENAI_BASE_URLS,
+  OPENAI_WIKI_DEFAULT_MODEL,
   parseLLMAllowedInsecureHttpHosts,
   resolveLLMConfig,
   type LLMProvider,
@@ -36,6 +38,9 @@ import { detectGrokCLI } from '../core/wiki/grok-client.js';
 import { detectLocalCLI } from '../core/wiki/local-cli-client.js';
 import { logger } from '../core/logger.js';
 import { parseIntegerOption } from './int-option.js';
+
+// Node's maximum timer delay; AbortSignal.timeout resets larger values to 1 ms.
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
 export interface WikiCommandOptions {
   force?: boolean;
@@ -54,6 +59,7 @@ export interface WikiCommandOptions {
   lang?: string;
   allowInsecureConnection?: string;
   maxCompletionTokens?: string;
+  contextWindow?: string;
 }
 
 function isLocalProvider(
@@ -262,15 +268,35 @@ const wikiCommandImpl = async (inputPath?: string, options?: WikiCommandOptions)
   }
   const { lbugPath } = getStoragePaths(repoPath, undefined, storagePath);
 
+  let concurrency: number | undefined;
   let timeoutSeconds: number | undefined;
   let retries: number | undefined;
   let allowedInsecureHttpHosts: string[] | undefined;
   let maxCompletionTokens: number | undefined;
+  let contextWindow: number | undefined;
   try {
+    // Checked before anything is saved: a misspelled provider would otherwise
+    // be persisted and, as a provider switch, clear the saved key and model.
+    if (
+      options?.provider !== undefined &&
+      !(LLM_PROVIDERS as readonly string[]).includes(options.provider)
+    ) {
+      throw new Error(
+        `--provider must be one of ${LLM_PROVIDERS.join(', ')} (got ${JSON.stringify(options.provider)})`,
+      );
+    }
+    concurrency =
+      options?.concurrency === undefined
+        ? undefined
+        : parseIntegerOption(options.concurrency, '--concurrency', { minimum: 1 });
     timeoutSeconds =
       options?.timeout === undefined
         ? undefined
-        : parseIntegerOption(options.timeout, '--timeout', { minimum: 1, scale: 1000 });
+        : parseIntegerOption(options.timeout, '--timeout', {
+            minimum: 1,
+            scale: 1000,
+            maximum: Math.floor(MAX_TIMER_DELAY_MS / 1000),
+          });
     retries =
       options?.retries === undefined
         ? undefined
@@ -285,6 +311,10 @@ const wikiCommandImpl = async (inputPath?: string, options?: WikiCommandOptions)
         : parseIntegerOption(options.maxCompletionTokens, '--max-completion-tokens', {
             minimum: 1,
           });
+    contextWindow =
+      options?.contextWindow === undefined
+        ? undefined
+        : parseIntegerOption(options.contextWindow, '--context-window', { minimum: 1 });
   } catch (error) {
     console.log(`  Error: ${(error as Error).message}\n`);
     process.exitCode = 1;
@@ -373,6 +403,7 @@ const wikiCommandImpl = async (inputPath?: string, options?: WikiCommandOptions)
       isReasoningModel: options?.reasoningModel,
       allowedInsecureHttpHosts,
       maxTokens: maxCompletionTokens,
+      contextWindow,
     });
   } catch (error) {
     console.log(`  Error: ${(error as Error).message}\n`);
@@ -574,7 +605,7 @@ const wikiCommandImpl = async (inputPath?: string, options?: WikiCommandOptions)
           provider = 'anthropic';
         } else {
           baseUrl = 'https://api.openai.com/v1';
-          defaultModel = 'gpt-4o-mini';
+          defaultModel = OPENAI_WIKI_DEFAULT_MODEL;
           provider = 'openai';
         }
 
@@ -673,7 +704,7 @@ const wikiCommandImpl = async (inputPath?: string, options?: WikiCommandOptions)
   // ── Run generator ───────────────────────────────────────────────────
   const wikiOptions: WikiOptions = {
     force: options?.force,
-    concurrency: options?.concurrency ? parseInt(options.concurrency, 10) : undefined,
+    concurrency,
     reviewOnly: options?.review,
     lang: options?.lang,
   };

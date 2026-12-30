@@ -95,6 +95,8 @@ export interface MethodExtractionConfig {
   methodNodeTypes: string[];
   bodyNodeTypes: string[];
   extractName: (node: SyntaxNode) => string | undefined;
+  /** A decoded literal key may be empty. Undefined falls back to the ordinary name. */
+  extractLiteralName?: (node: SyntaxNode, filePath?: string) => string | undefined;
   extractReturnType: (node: SyntaxNode) => string | undefined;
   /** The optional `filePath` (the extractor context's) is passed to
    *  `extractParameters`, `isStatic` and `extractReceiverType` for languages
@@ -103,6 +105,8 @@ export interface MethodExtractionConfig {
    *  is a method only when the file is known. Same optional-trailing-argument
    *  shape as `extractOwnerName`; every other config ignores it. */
   extractParameters: (node: SyntaxNode, filePath?: string) => readonly Readonly<ParameterInfo>[];
+  /** Distinguish declarations that share an owner, name and arity. */
+  extractGraphIdSuffix?: (node: SyntaxNode, arity: number) => string | undefined;
   extractVisibility: (node: SyntaxNode) => MethodVisibility;
   isStatic: (node: SyntaxNode, filePath?: string) => boolean;
   isAbstract: (node: SyntaxNode, ownerNode: SyntaxNode) => boolean;

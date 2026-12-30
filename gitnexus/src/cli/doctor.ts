@@ -21,12 +21,22 @@ import {
   probeVectorExtensionLoad,
 } from '../core/lbug/native-check.js';
 import {
-  getEffectiveBufferPoolSize,
+  getEffectiveBufferPoolSizes,
   getOsPageSize,
   isPageSizeAwareLadybug,
 } from '../core/lbug/lbug-config.js';
-import { diagnoseExtensionLoad, extractExtensionPath } from '../core/lbug/extension-load-error.js';
+import {
+  diagnoseExtensionLoad,
+  extractExtensionPath,
+  reportsMissingWindowsModule,
+} from '../core/lbug/extension-load-error.js';
 import { resolveFtsVersionPair } from '../core/lbug/vendored-extension-path.js';
+import {
+  appliesToHost,
+  probeWindowsOpenSsl3Bounded,
+  windowsDllSearchDirs,
+  windowsOpenSslCheckLine,
+} from '../core/lbug/windows-openssl-probe.js';
 import {
   getExtensionInstallPolicy,
   resolveAnalyzeInstallPolicy,
@@ -177,15 +187,24 @@ export function pageSizeDoctorLines(
 /**
  * The hintless buffer-pool doctor line (#2631) — the pool the next Database
  * open in THIS process would get. Same plain-params testable-helper shape as
- * pageSizeDoctorLines above. `pool` is getEffectiveBufferPoolSize(): `0` is
- * the pass-through sentinel for LadybugDB's native 80%-of-RAM default, never
- * printed as "0 MiB". `envRaw` (the raw GITNEXUS_LBUG_BUFFER_POOL_SIZE value)
- * marks operator-supplied absolute values as "(env override)" — no scaling
- * suffix: the hintless default is deliberately unscaled (#2557), and an env
- * value is absolute, so a "×N" note would misdescribe both.
+ * pageSizeDoctorLines above. `pool` and `readPool` are the writable and
+ * read-only values from getEffectiveBufferPoolSizes(); when they differ, both
+ * are printed and named. `0` is the pass-through sentinel for LadybugDB's
+ * native 80%-of-RAM default, never printed as "0 MiB".
+ * `envRaw` (the raw GITNEXUS_LBUG_BUFFER_POOL_SIZE value) marks
+ * operator-supplied absolute values as "(env override)" — no scaling suffix:
+ * the hintless default is deliberately unscaled (#2557), and an env value is
+ * absolute, so a "×N" note would misdescribe both.
  */
-export function poolSizeDoctorLine(pool: number, envRaw: string | undefined): string {
-  const value = pool === 0 ? 'native 80% of RAM' : `${Math.round(pool / (1024 * 1024))} MiB`;
+export function poolSizeDoctorLine(
+  pool: number,
+  envRaw: string | undefined,
+  readPool: number = pool,
+): string {
+  const format = (bytes: number) =>
+    bytes === 0 ? 'native 80% of RAM' : `${Math.round(bytes / (1024 * 1024))} MiB`;
+  const value =
+    readPool === pool ? format(pool) : `${format(pool)} writers, ${format(readPool)} readers`;
   const envNote = envRaw !== undefined && envRaw.trim().length > 0 ? ' (env override)' : '';
   return `  ${padDisplayEnd('pool size', 10)}${value}${envNote}`;
 }
@@ -284,10 +303,11 @@ export const doctorCommand = async () => {
   for (const line of pageSizeDoctorLines(getOsPageSize(), fingerprint.ladybugdb)) {
     console.log(line);
   }
-  // Hintless buffer pool for the next DB open (#2631). Literal label like
-  // the page size line above (no i18n key).
+  // Hintless buffer pool for the next writable and read-only DB open (#2631).
+  // Literal label like the page size line above (no i18n key).
+  const pools = getEffectiveBufferPoolSizes();
   console.log(
-    poolSizeDoctorLine(getEffectiveBufferPoolSize(), process.env.GITNEXUS_LBUG_BUFFER_POOL_SIZE),
+    poolSizeDoctorLine(pools.write, process.env.GITNEXUS_LBUG_BUFFER_POOL_SIZE, pools.read),
   );
   const nativeCheck = checkLbugNative();
   console.log(nativeStatusLine(nativeCheck));
@@ -298,6 +318,24 @@ export const doctorCommand = async () => {
   console.log('');
   console.log(t('doctor.capabilities'));
   console.log(`  ${label('doctor.labels.graphStore', 18)}${capabilities.graph}`);
+  // Windows error 126 does not name the missing DLL. Check for the OpenSSL 3
+  // DLLs the extensions import and name what is missing (#4812). Printed
+  // before the shared remedy, which leads with the VC++ runtime, and at most
+  // once, under the first extension that needs it.
+  let openSslChecked = false;
+  const printOpenSslCheck = (reason: string) => {
+    if (openSslChecked || !appliesToHost()) return;
+    openSslChecked = true;
+    // The lookups run in a child process with a time limit, so an unreachable
+    // mapped network drive cannot block doctor.
+    const search = windowsDllSearchDirs();
+    const line = windowsOpenSslCheckLine(
+      probeWindowsOpenSsl3Bounded(search.dirs),
+      reportsMissingWindowsModule(reason),
+      search.skipped,
+    );
+    console.log(`  ${padDisplayEnd('', 18)}${line}`);
+  };
   // Live LOAD probe, not the static platform capability — the static value
   // said "available" while analyze failed to load the extension (#2374).
   const ftsProbe = nativeCheck.ok
@@ -320,6 +358,7 @@ export const doctorCommand = async () => {
           extractExtensionPath(ftsProbe.reason),
           resolveFtsVersionPair(extractExtensionPath(ftsProbe.reason)),
         );
+    if (kind === 'missing_dependency') printOpenSslCheck(ftsProbe.reason);
     if (kind !== 'unknown') {
       console.log(`  ${padDisplayEnd('', 18)}${remedy}`);
     }
@@ -338,6 +377,7 @@ export const doctorCommand = async () => {
   if (!vectorProbe.loaded && vectorProbe.reason) {
     console.log(`  ${padDisplayEnd('', 18)}${vectorProbe.reason}`);
     const { kind, remedy } = diagnoseExtensionLoad(vectorProbe.reason, 'VECTOR');
+    if (kind === 'missing_dependency') printOpenSslCheck(vectorProbe.reason);
     if (kind !== 'unknown') {
       console.log(`  ${padDisplayEnd('', 18)}${remedy}`);
     }

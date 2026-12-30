@@ -18,7 +18,7 @@ import {
   parseTypeScript,
   staticStringValue,
   type AstNode,
-} from '../helpers/parse-typescript-source.js';
+} from '../../tools/parse-typescript-source.js';
 
 const root = path.resolve(__dirname, '../../..');
 const languages = Object.values(SupportedLanguages);
@@ -32,6 +32,7 @@ const extensions = collectDescendants(
   .filter((value) => /^\.\w+$/.test(value) && getLanguageFromFilename('file' + value));
 const roots = [
   'gitnexus/src/core/analysis',
+  'gitnexus/src/instructions',
   'gitnexus/src/mcp',
   'gitnexus-web/src/core/llm',
   'gitnexus/src/cli',
@@ -272,6 +273,8 @@ describe('language ownership in shared tool entry points', () => {
   it('distinguishes declared implementation and composition sites from similarly named shared modules', () => {
     expect(inScope('gitnexus/src/core/ingestion/languages/python/references.ts')).toBe(false);
     expect(inScope('gitnexus/src/core/ingestion/languages/query-providers.ts')).toBe(false);
+    expect(inScope('gitnexus/src/core/ingestion/languages/fetch-wrapper-syntax.ts')).toBe(false);
+    expect(inScope('gitnexus/src/core/ingestion/languages/fetch-wrapper-helpers.ts')).toBe(true);
     expect(inScope('gitnexus/src/core/ingestion/languages/shared/python-impact.ts')).toBe(true);
     expect(inScope('gitnexus/src/core/analysis/python-impact.ts')).toBe(true);
     expect(inScope('gitnexus-shared/src/python-impact.ts')).toBe(true);

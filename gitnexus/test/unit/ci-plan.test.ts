@@ -14,7 +14,7 @@ type Lane =
   | 'docker'
   | 'browser'
   | 'abi'
-  | 'java'
+  | 'conformance'
   | 'workflows';
 type Plan = {
   coverage: boolean;
@@ -34,8 +34,8 @@ const { affected, plan } = createRequire(import.meta.url)(
 type WorkflowJob = {
   name?: string;
   if?: string;
-  steps?: { name?: string; with?: { name?: string } }[];
-  strategy?: { matrix?: { os?: string[] } };
+  steps?: { name?: string; run?: string; with?: { name?: string } }[];
+  strategy?: { matrix?: { os?: string[]; include?: { label: string }[] } };
 };
 function jobsFor(workflow: string) {
   const file = path.resolve(__dirname, '../../../.github/workflows', workflow + '.yml');
@@ -47,7 +47,7 @@ it('reserves the release matrix for Publish', () => {
   for (const name of [
     'cross-platform',
     'packaged-install-smoke',
-    'java-platform-conformance',
+    'platform-conformance',
     'benchmarks',
     'file-result-reuse-benchmark',
     'analyze-resume-benchmark',
@@ -63,27 +63,146 @@ it('reserves the release matrix for Publish', () => {
   ]) {
     expect(jobs[name]?.if, name).toBe('fromJSON(inputs.plan).release');
   }
+  expect(jobs['compiler-conformance'].if).toBe('fromJSON(inputs.plan).run.conformance');
   expect(jobs.tests.if).toBe('fromJSON(inputs.plan).run.cli');
   expect(jobs['eval-tests'].if).toBe('fromJSON(inputs.plan).run.eval');
 });
 
+it('runs the compiler platform product checks on the release hosts', () => {
+  const platform = jobsFor('ci-tests')['platform-conformance'];
+  expect(platform.strategy?.matrix?.os).toEqual(['windows-latest', 'macos-26']);
+  const commands = platform.steps?.map((step) => step.run);
+  expect(commands).toContain('node tools/compiler-conformance/check-resolution.mjs --platform');
+  for (const provider of ['go', 'java']) {
+    expect(commands).toContain(
+      `node tools/compiler-conformance/${provider}/check-products.mjs --platform`,
+    );
+  }
+});
+
+it('checks all compiler fixture owners when an ordinary CLI test changes', () => {
+  expect(affected(['gitnexus/test/unit/graph-metadata.test.ts'])).toContain('cli');
+  const typecheck = jobsFor('ci-quality').typecheck;
+  expect(typecheck.if).toBe('fromJSON(inputs.plan).run.cli');
+  expect(typecheck.steps).toContainEqual(
+    expect.objectContaining({
+      if: '${{ !fromJSON(inputs.plan).run.conformance }}',
+      'working-directory': 'gitnexus',
+      run: 'node tools/compiler-conformance/check-fixture-ownership.mjs --all',
+    }),
+  );
+});
+
 it.each([
   [['README.md', 'docs/guide.md'], []],
-  [['gitnexus/src/cli/doctor.ts'], ['quality', 'cli', 'java']],
-  [['gitnexus/src/storage/repo-manager.ts'], ['quality', 'cli', 'java']],
-  [['gitnexus/src/core/lbug/db.ts'], ['quality', 'cli', 'java']],
-  [['gitnexus/src/core/run-analyze.ts'], ['quality', 'cli', 'java']],
-  [['gitnexus/src/mcp/local/local-backend.ts'], ['quality', 'cli', 'java', 'browser']],
-  [['gitnexus/src/cli/index.ts'], ['quality', 'cli', 'java', 'browser']],
-  [['gitnexus/src/cli/serve.ts'], ['quality', 'cli', 'java', 'browser']],
-  [['gitnexus/src/core/group/extractors/grpc-extractor.ts'], ['quality', 'cli', 'java', 'abi']],
-  [['gitnexus/test/fixtures/javascript/example.js'], ['quality', 'cli']],
-  [['gitnexus/test/fixtures/java/Example.java'], ['quality', 'cli', 'java']],
+  [['gitnexus/src/cli/doctor.ts'], ['quality', 'cli', 'conformance']],
+  [['gitnexus/src/storage/repo-manager.ts'], ['quality', 'cli', 'conformance']],
+  [['gitnexus/src/core/lbug/db.ts'], ['quality', 'cli', 'conformance']],
+  [['gitnexus/src/core/run-analyze.ts'], ['quality', 'cli', 'conformance']],
+  [['gitnexus/src/mcp/local/local-backend.ts'], ['quality', 'cli', 'conformance', 'browser']],
+  [['gitnexus/src/cli/index.ts'], ['quality', 'cli', 'conformance', 'browser']],
+  [['gitnexus/src/cli/serve.ts'], ['quality', 'cli', 'conformance', 'browser']],
+  [
+    ['gitnexus/src/core/group/extractors/grpc-extractor.ts'],
+    ['quality', 'cli', 'conformance', 'abi'],
+  ],
+  [['gitnexus/test/fixtures/javascript/example.js'], ['quality', 'cli', 'conformance']],
+  [['gitnexus/test/fixtures/lang-resolution/js-calls/main.js'], ['quality', 'cli', 'conformance']],
+  [
+    ['gitnexus/test/fixtures/lang-resolution/php-calls/main.php'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [['gitnexus/test/fixtures/lang-resolution/ruby-calls/app.rb'], ['quality', 'cli', 'conformance']],
+  [
+    ['gitnexus/test/fixtures/cross-file-binding/rb-consumer-before-provider/a_consumer.rb'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [
+    ['gitnexus/test/fixtures/lang-resolution/r-packages/pkgA/NAMESPACE'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [['gitnexus/test/fixtures/lang-resolution/other-calls/main.txt'], ['quality', 'cli']],
+  [
+    ['gitnexus/test/fixtures/cross-file-binding/rs-cross-file/src/lib.rs'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [
+    ['gitnexus/test/fixtures/cross-file-binding/ts-simple/app.ts'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [
+    ['gitnexus/test/fixtures/lang-resolution/ts-cast-receiver/app.ts'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [
+    ['gitnexus/test/fixtures/lang-resolution/field-types/models.ts'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [
+    ['gitnexus/test/fixtures/lang-resolution/member-call-producer/src/consumer.js'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [
+    ['gitnexus/test/fixtures/lang-resolution/nuxt-auto-imports/app.ts'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [
+    ['gitnexus/test/fixtures/lang-resolution/parameter-producer/src/nested-block.js'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [
+    ['gitnexus/test/fixtures/lang-resolution/vue-basic/types.ts'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [['gitnexus/test/fixtures/mini-repo/src/index.ts'], ['quality', 'cli', 'conformance', 'browser']],
+  [
+    ['gitnexus/test/fixtures/vue-scope/vue-cross-file/src/models.ts'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [
+    ['gitnexus/test/fixtures/nullable-reference-heritage/Ref.cs'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [
+    ['gitnexus/test/fixtures/lang-resolution/spring-constructor-bean-lookup/pom.xml'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [['gitnexus/test/fixtures/java/Example.java'], ['quality', 'cli', 'conformance']],
+  [
+    ['gitnexus/test/fixtures/cross-file-binding/py-cross-file/src/app.py'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [['gitnexus/test/helpers/resolution-graph.ts'], ['quality', 'cli', 'conformance']],
+  [['gitnexus/test/helpers/test-db.ts'], ['quality', 'cli', 'conformance']],
+  [
+    ['gitnexus/test/fixtures/lang-resolution/go-calls/cmd/main.go'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [
+    ['gitnexus/tools/compiler-conformance/go/check-products.mjs'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [
+    ['gitnexus/test/fixtures/cross-file-binding/go-cross-file/models/user.go'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [
+    ['gitnexus/tools/compiler-conformance/typescript/compare.mjs'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [
+    ['gitnexus/test/fixtures/compiler-conformance/javascript-recursion/a.js'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [['gitnexus/tools/compiler-conformance/compare.mjs'], ['quality', 'cli', 'conformance']],
   [['Dockerfile.cli'], ['quality', 'cli', 'docker']],
   [['gitnexus-web/src/lib/upload-filter.ts'], ['quality', 'cli', 'web', 'browser']],
   [['gitnexus-web/tsconfig.app.json'], ['quality', 'cli', 'web', 'browser']],
   [['gitnexus-web/vercel.json'], ['quality', 'cli', 'web', 'browser']],
-  [['gitnexus/package-lock.json'], ['quality', 'cli', 'java', 'abi', 'web', 'browser', 'eval']],
+  [
+    ['gitnexus/package-lock.json'],
+    ['quality', 'cli', 'conformance', 'abi', 'web', 'browser', 'eval'],
+  ],
   [['gitnexus/.npmrc'], ['quality', 'cli', 'eval']],
   [
     ['AGENTS.md', 'CLAUDE.md'],
@@ -98,8 +217,8 @@ it.each([
     [],
   ],
   [['gitnexus-web/src/App.tsx'], ['quality', 'web', 'browser']],
-  [['gitnexus-shared/src/types.ts'], ['quality', 'cli', 'web', 'browser', 'java']],
-  [['gitnexus/src/server/api.ts'], ['quality', 'cli', 'java', 'browser']],
+  [['gitnexus-shared/src/types.ts'], ['quality', 'cli', 'web', 'browser', 'conformance']],
+  [['gitnexus/src/server/api.ts'], ['quality', 'cli', 'conformance', 'browser']],
   [['eval/tests/test_release.py'], ['quality', 'eval']],
   [['docker-server.mjs'], ['quality', 'docker']],
   [
@@ -108,7 +227,7 @@ it.each([
   ],
   [
     ['.github/workflows/ci.yml'],
-    ['quality', 'cli', 'web', 'eval', 'docker', 'browser', 'abi', 'java', 'workflows'],
+    ['quality', 'cli', 'web', 'eval', 'docker', 'browser', 'abi', 'conformance', 'workflows'],
   ],
 ])('selects checks for %j', (files, expected) => {
   expect(affected(files)).toEqual(new Set(expected));
@@ -283,6 +402,23 @@ describe('release reuse', () => {
     );
   });
 
+  it('reuses the ABI lane when PR jobs use the pinned macos-26 check name (#2483)', async () => {
+    mkdirSync(path.join(cwd, 'gitnexus', 'src', 'core', 'tree-sitter'), { recursive: true });
+    writeFileSync(path.join(cwd, 'gitnexus', 'src', 'core', 'tree-sitter', 'loader.ts'), '');
+    git('add', 'gitnexus');
+    git('commit', '-qm', 'touch tree-sitter', '--no-gpg-sign');
+    const api = fixture();
+    const abiJobs = jobsFor('ci-tests')['abi-assert'].strategy!.matrix!.os!.map(
+      (os) => `tests / tree-sitter ABI (${os})`,
+    );
+    expect(abiJobs).toContain('tests / tree-sitter ABI (macos-26)');
+    expect(abiJobs).not.toContain('tests / tree-sitter ABI (macos-latest)');
+    api.jobs.push(...abiJobs.map((name) => ({ name, conclusion: 'success' as const })));
+    const result = await api.select();
+    expect(result.reused).toContain('abi');
+    expect(result.run.abi).toBe(false);
+  });
+
   type Fixture = ReturnType<typeof fixture>;
 
   it('reruns after a newer failure on the same tested merge', async () => {
@@ -446,7 +582,8 @@ describe('release reuse', () => {
     ['execution-preflight', hoursFromNow(23), false, true],
     ['execution-preflight', hoursFromNow(25), false, false],
   ] as const)(
-    'checks expiry of %s (%s) before reusing its suite',
+    // Scenario replay matches titles across runs, so keep the live timestamp out of the title.
+    'checks expiry of %s before reusing its suite (case %#)',
     async (target, expires_at, web, evalSuite) => {
       writeFileSync(path.join(cwd, 'ci-input'), '');
       git('add', '.');
@@ -478,9 +615,12 @@ describe('release reuse', () => {
 
   it.each([
     [[], [], []],
-    [['quality / typecheck'], [], ['cli', 'java']],
-    [['tests / Java compiler conformance'], [], ['cli', 'java']],
-    [[], ['coverage-reports'], ['cli', 'java', 'web']],
+    [['quality / typecheck'], [], ['cli', 'conformance']],
+    [['tests / Go compiler conformance'], [], ['cli', 'conformance']],
+    [['tests / Java compiler conformance'], [], ['cli', 'conformance']],
+    [['tests / TypeScript compiler conformance'], [], ['cli', 'conformance']],
+    [['tests / Python compiler conformance'], [], ['cli', 'conformance']],
+    [[], ['coverage-reports'], ['cli', 'conformance', 'web']],
     [['quality / lint'], [], ['quality']],
   ] as const)(
     'schedules fresh checks with missing jobs %j and artifacts %j',
@@ -497,9 +637,11 @@ describe('release reuse', () => {
         ...['format', 'lint', 'typecheck', 'typecheck-web', 'workflow-convention'].map(
           (id) => 'quality / ' + (quality[id].name ?? id),
         ),
-        ...['coverage-merge', 'java-compiler-conformance', 'eval-tests'].map(
-          (id) => 'tests / ' + tests[id].name,
+        ...tests['compiler-conformance'].strategy!.matrix!.include!.map(
+          ({ label }) =>
+            'tests / ' + tests['compiler-conformance'].name!.replace('${{ matrix.label }}', label),
         ),
+        ...['coverage-merge', 'eval-tests'].map((id) => 'tests / ' + tests[id].name),
         ...tests['abi-assert'].strategy!.matrix!.os!.map(
           (os) => 'tests / ' + tests['abi-assert'].name!.replace('${{ matrix.os }}', os),
         ),

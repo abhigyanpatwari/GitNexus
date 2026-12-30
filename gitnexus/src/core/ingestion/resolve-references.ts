@@ -38,6 +38,7 @@
  *     branch-on-ambiguity behavior should consume the registries directly.
  */
 
+import { publishedNamespaceMember } from './scope-resolution/scope/published-namespace-member.js';
 import {
   buildClassRegistry,
   buildFieldRegistry,
@@ -53,6 +54,7 @@ import {
   type MacroRegistry,
   type MethodRegistry,
   type NameClaimResult,
+  type NameLookupOptions,
   type Reference,
   type ReferenceIndex,
   type ReferenceSite,
@@ -71,14 +73,22 @@ import {
   bindsTypeParameter,
   findClassBindingInScope,
   findEnclosingClassDef,
+  lookupBindingsAt,
   lookupNameClaim,
   resolveQualifiedInheritanceBase,
 } from './scope-resolution/scope/walkers.js';
 import { normalizeQualifiedName } from './utils/qualified-name.js';
+import type {
+  ScopeResolver,
+  TypeReferenceBinding,
+} from './scope-resolution/contract/scope-resolver.js';
 import {
+  canCacheLookupsWith,
   sourceBindingForDefinition,
   type SourceBindingRecorder,
 } from './scope-resolution/source-binding-resolution.js';
+
+import type { ResolutionOutcomeRecorder } from './scope-resolution/resolution-outcome.js';
 
 // ─── Public API ─────────────────────────────────────────────────────────────
 
@@ -89,6 +99,8 @@ export interface ResolveReferencesInput {
   /** Required owner-keyed member lookup used by Step 2 receiver/MRO walks. */
   readonly ownedMembersByOwner: RegistryContext['ownedMembersByOwner'];
   readonly recordSourceBinding?: SourceBindingRecorder;
+  readonly typeReferenceBindings?: ReadonlyMap<ReferenceSite, TypeReferenceBinding>;
+  readonly recordResolutionOutcome?: ResolutionOutcomeRecorder;
   /**
    * `ScopeResolver.isNamespaceMemberVisible`, bound to the provider. Consulted
    * for a type written through a namespace import (`x: ns.Type`): a declaration
@@ -96,6 +108,7 @@ export interface ResolveReferencesInput {
    * (the default) accepts whatever the namespace's target files declare.
    */
   readonly isNamespaceMemberVisible?: (def: SymbolDefinition) => boolean;
+  readonly qualifiedTypeMemberKind?: ScopeResolver['qualifiedTypeMemberKind'];
 }
 
 export interface ResolveStats {
@@ -113,6 +126,83 @@ export interface ResolveStats {
 export interface ResolveReferencesOutput {
   readonly referenceIndex: ReferenceIndex;
   readonly stats: ResolveStats;
+}
+
+function lookupOwnedTypeMember(
+  input: ResolveReferencesInput,
+  scope: ScopeId,
+  parts: readonly string[],
+  claim: NameClaimResult,
+  options: NameLookupOptions,
+): SymbolDefinition | undefined {
+  if (!input.qualifiedTypeMemberKind || parts.length < 2) return;
+  const owner =
+    parts.length === 2
+      ? claim.bindings[0]?.def
+      : findClassBindingInScope(scope, parts.slice(0, -1).join('.'), input.scopes, undefined, {
+          ...options,
+          uniqueQualifiedNameFallback: false,
+          namespaceMemberVisible: input.isNamespaceMemberVisible,
+        });
+  if (!owner) return;
+  const kind = input.qualifiedTypeMemberKind(owner);
+  if (!kind) return;
+  const sameOwner = (def?: SymbolDefinition) =>
+    def?.type === owner.type &&
+    def.filePath === owner.filePath &&
+    def.qualifiedName === owner.qualifiedName;
+  if (parts.length === 2 && claim.bindings.some(({ def }) => !sameOwner(def))) return;
+  const name = parts.at(-1)!;
+  const members = new Map<string, SymbolDefinition>();
+  // A qualified type can span declarations. Each fragment owns its own members.
+  for (const id of input.scopes.qualifiedNames.get(owner.qualifiedName)) {
+    const fragment = input.scopes.defs.get(id);
+    if (!sameOwner(fragment)) continue;
+    for (const def of input.ownedMembersByOwner(id, name)) {
+      if (def.type === kind) members.set(def.nodeId, def);
+    }
+  }
+  return members.size === 1 ? members.values().next().value : undefined;
+}
+
+function resolveBoundType(
+  input: ResolveReferencesInput,
+  site: ReferenceSite,
+  binding: TypeReferenceBinding,
+): readonly Resolution[] {
+  const phase = 'type-reference';
+  if ('definition' in binding) {
+    input.recordSourceBinding?.(site, sourceBindingForDefinition(binding.definition, phase));
+    return [
+      { def: binding.definition, confidence: 1, evidence: [{ kind: 'kind-match', weight: 1 }] },
+    ];
+  }
+  input.recordSourceBinding?.(site, { status: 'blocked', targetDefIds: [], basis: binding.detail });
+  const scope = input.scopes.scopeTree.getScope(site.inScope);
+  if (scope)
+    input.recordResolutionOutcome?.({
+      kind: 'suppressed',
+      reason: binding.reason,
+      detail: binding.detail,
+      candidateIds: binding.candidateIds ?? [],
+      phase,
+      siteKind: site.kind,
+      name: site.name,
+      filePath: scope.filePath,
+      range: site.atRange,
+    });
+  return [];
+}
+
+type ReferenceLookup = (site: ReferenceSite) => readonly Resolution[];
+
+function withBoundTypes(input: ResolveReferencesInput, lookup: ReferenceLookup): ReferenceLookup {
+  const bindings = input.typeReferenceBindings;
+  if (!bindings?.size) return lookup;
+  return (site) => {
+    const binding = bindings.get(site);
+    return binding ? resolveBoundType(input, site, binding) : lookup(site);
+  };
 }
 
 /** Preserve every candidate for callers that must reject ambiguous edits. */
@@ -145,6 +235,7 @@ export function createReferenceLookup(
             if (name === currentSite?.name) lexicalClaim = claim;
           },
     scopes: scopes.scopeTree,
+    bindingsAt: (scope, name) => lookupBindingsAt(scope, name, scopes),
     defs: scopes.defs,
     qualifiedNames: scopes.qualifiedNames,
     moduleScopes: scopes.moduleScopes,
@@ -160,7 +251,8 @@ export function createReferenceLookup(
     if (site.kind === 'type-reference' && site.rawQualifiedName !== undefined) {
       const scope = site.lookupScope ?? site.inScope;
       const qualified = normalizeQualifiedName(site.rawQualifiedName);
-      const root = qualified.split('.', 1)[0]!;
+      const parts = qualified.split('.');
+      const root = parts[0]!;
       const options = { position: site.atRange, purpose: site.lookupPurpose ?? ('type' as const) };
       const claim = lookupNameClaim(scope, root, scopes, options);
       if (
@@ -183,21 +275,35 @@ export function createReferenceLookup(
       // are owners. Preserve the former's file constraint and require the
       // latter to own the exact qualified declaration.
       const namespaceImport = claim.imports.some((edge) => edge.kind === 'namespace');
-      const definition = namespaceImport
-        ? findClassBindingInScope(scope, qualified, scopes, undefined, {
+      const ownedMember = lookupOwnedTypeMember(input, scope, parts, claim, options);
+      const member =
+        namespaceImport || ownedMember
+          ? undefined
+          : publishedNamespaceMember(claim.bindings, parts.slice(1), scopes, options.purpose);
+      let definition = ownedMember;
+      if (!ownedMember) {
+        if (namespaceImport) {
+          definition = findClassBindingInScope(scope, qualified, scopes, undefined, {
             ...options,
             uniqueQualifiedNameFallback: false,
             namespaceMemberVisible: input.isNamespaceMemberVisible,
-          })
-        : resolveQualifiedInheritanceBase(
+          });
+        } else if (member === undefined) {
+          definition = resolveQualifiedInheritanceBase(
             scope,
             site.rawQualifiedName,
             scopes,
             findEnclosingClassDef(scope, scopes),
           );
+        } else if (member && CLASS_KINDS.includes(member.def.type)) {
+          definition = member.def;
+        }
+      }
       if (
         definition === undefined ||
-        (!namespaceImport &&
+        (!ownedMember &&
+          !namespaceImport &&
+          !member &&
           ((claim.imports.length > 0 && claim.bindings.length === 0) ||
             !claim.bindings.every(({ def }) => qualifierOwnsDefinition(def, definition, scopes))))
       ) {
@@ -305,14 +411,14 @@ function qualifierOwnsDefinition(
  */
 export function resolveReferenceSites(input: ResolveReferencesInput): ResolveReferencesOutput {
   // Do not carry shortcuts across callbacks that could change the indexes.
-  return input.recordSourceBinding === undefined
+  return canCacheLookupsWith(input.recordSourceBinding)
     ? withCachedNameLookups(input.scopes, () => resolveReferenceSitesInPass(input))
     : resolveReferenceSitesInPass(input);
 }
 
 function resolveReferenceSitesInPass(input: ResolveReferencesInput): ResolveReferencesOutput {
   const { scopes } = input;
-  const lookup = createReferenceLookup(input);
+  const lookup = withBoundTypes(input, createReferenceLookup(input));
 
   // bySourceScope is the canonical index; byTargetDef is derived from it.
   const bySourceScope = new Map<ScopeId, Reference[]>();
@@ -417,9 +523,21 @@ function lookupForSite(
   };
   switch (site.kind) {
     case 'call': {
+      const { arity, namedArguments, namedArgumentPositions, hasTrailingLambda, spreadArguments } =
+        site;
       const opts: Parameters<MethodRegistry['lookup']>[2] = {
         ...lookupOptions,
-        ...(site.arity !== undefined ? { callsite: { arity: site.arity } } : {}),
+        ...(arity !== undefined
+          ? {
+              callsite: {
+                arity,
+                namedArguments,
+                namedArgumentPositions,
+                hasTrailingLambda,
+                spreadArguments,
+              },
+            }
+          : {}),
         ...(site.explicitReceiver !== undefined ? { explicitReceiver: site.explicitReceiver } : {}),
       };
       return methodRegistry.lookup(site.name, lookupScope, opts);
@@ -503,7 +621,11 @@ function lookupForSite(
         site.explicitReceiver === undefined
           ? fieldHits.filter((hit) => hit.def?.type !== 'Property')
           : fieldHits;
-      if (receiverlessFieldHits.length > 0) return receiverlessFieldHits;
+      // A selector used as the callee can read a function-valued field.
+      // Its call site owns method dispatch, including a refused receiver.
+      if (receiverlessFieldHits.length > 0 || site.inCalleePosition === true) {
+        return receiverlessFieldHits;
+      }
       const methodHits = methodRegistry.lookup(site.name, lookupScope, lookupOptions);
       if (methodHits.length > 0) return methodHits;
       return classRegistry.lookup(site.name, lookupScope, lookupOptions);

@@ -11,6 +11,8 @@ import type {
   SourcePosition,
   TypeRef,
 } from './types.js';
+import { importEdgeNamesFiles } from './import-visibility.js';
+import { typeBindingTakeoverAt } from './type-binding-takeovers.js';
 
 export interface ScopeClaimSelection {
   readonly status: 'absent' | 'blocked' | 'selected' | 'module';
@@ -20,6 +22,8 @@ export interface NameClaimResult {
   readonly status: 'absent' | 'blocked' | 'resolved';
   readonly scope?: Scope;
   readonly typeBinding?: TypeRef;
+  /** The selected value comes from the active position-ranged write. */
+  readonly fromTakeover?: true;
   readonly bindings: readonly BindingRef[];
   readonly imports: readonly ImportEdge[];
   readonly claims: readonly NameClaim[];
@@ -86,7 +90,7 @@ const compare = (a: SourcePosition, b: SourcePosition): number =>
 /** What a frozen binding array holds, scanned once: a frozen array never changes. */
 interface FrozenBindingFacts {
   readonly anyAvailableFrom: boolean;
-  readonly anyTypeOnly: boolean;
+  readonly anyImportRestriction: boolean;
 }
 const frozenBindingFacts = new WeakMap<readonly BindingRef[], FrozenBindingFacts>();
 
@@ -100,12 +104,12 @@ function frozenFacts(bindings: readonly BindingRef[]): FrozenBindingFacts | unde
   let facts = frozenBindingFacts.get(bindings);
   if (facts === undefined) {
     let anyAvailableFrom = false;
-    let anyTypeOnly = false;
+    let anyImportRestriction = false;
     for (const binding of bindings) {
       if (binding.availableFrom !== undefined) anyAvailableFrom = true;
-      if (binding.via?.typeOnly === true) anyTypeOnly = true;
+      if (binding.via?.typeOnly || binding.via?.bindingNamespaces) anyImportRestriction = true;
     }
-    facts = { anyAvailableFrom, anyTypeOnly };
+    facts = { anyAvailableFrom, anyImportRestriction };
     frozenBindingFacts.set(bindings, facts);
   }
   return facts;
@@ -116,7 +120,6 @@ function availableBindings(
   all: readonly BindingRef[],
   position: SourcePosition | undefined,
 ): readonly BindingRef[] {
-  if (all.length === 0) return NO_BINDINGS;
   const facts = frozenFacts(all);
   if (facts !== undefined && (position === undefined || !facts.anyAvailableFrom)) return all;
   return all.filter(
@@ -133,9 +136,42 @@ function usableBindings(
   purpose: NameLookupOptions['purpose'],
 ): readonly BindingRef[] {
   if (bindings.length === 0) return NO_BINDINGS;
-  if ((purpose ?? 'value') !== 'value' || frozenFacts(bindings)?.anyTypeOnly === false)
-    return bindings;
-  return bindings.filter((b) => b.via?.typeOnly !== true);
+  if (frozenFacts(bindings)?.anyImportRestriction === false) return bindings;
+  const namespace = purpose ?? 'value';
+  return bindings.filter(
+    ({ via }) =>
+      (namespace !== 'value' || !via?.typeOnly) &&
+      (via?.bindingNamespaces?.includes(namespace) ?? true),
+  );
+}
+
+/** An import claims only the namespaces its path retained. An unlinked claim
+ * still owns its spelling when no import evidence narrows that declaration. */
+function ownsImportOrBinding(
+  selected: ScopeClaimSelection,
+  bindings: readonly BindingRef[],
+  imports: readonly ImportEdge[],
+  visibleImports: readonly ImportEdge[],
+  purpose: NameLookupOptions['purpose'] = 'value',
+): boolean {
+  if (visibleImports.length > 0) return true;
+  if (imports.some((edge) => edge.ambiguousNamespaces?.includes(purpose))) return true;
+  if (selected.status === 'selected' && selected.claims.some((claim) => claim.kind !== 'import'))
+    return true;
+  return bindings.some(
+    ({ via }) =>
+      via?.ambiguousNamespaces?.includes(purpose) ||
+      (via?.bindingNamespaces?.includes(purpose) ?? true),
+  );
+}
+
+/** Expose provenance only in namespaces retained by the import path. */
+function usableImports(
+  imports: readonly ImportEdge[],
+  purpose: NonNullable<NameLookupOptions['purpose']> = 'value',
+): readonly ImportEdge[] {
+  if (!imports.some((edge) => edge.bindingNamespaces !== undefined)) return imports;
+  return imports.filter((edge) => edge.bindingNamespaces?.includes(purpose) ?? true);
 }
 
 export function rangesOverlap(a: Range, b: Range): boolean {
@@ -180,21 +216,43 @@ export function selectClaimsAtScope(
   name: string,
   options: NameLookupOptions = {},
 ): ScopeClaimSelection {
-  const candidates = visibleClaims(scope, name, options);
+  return selectVisibleClaims(
+    visibleClaims(scope, name, options),
+    options.position,
+    options.purpose,
+  );
+}
+
+function inactiveSelection(claim: NameClaim, claims: readonly NameClaim[]): ScopeClaimSelection {
+  if (claim.inactive === 'outer') return { status: 'absent', claims };
+  if (claim.inactive === 'module') return { status: 'module', claims };
+  return { status: 'blocked', claims };
+}
+
+function selectVisibleClaims(
+  candidates: readonly NameClaim[],
+  position: SourcePosition | undefined,
+  purpose: NonNullable<NameLookupOptions['purpose']> = 'value',
+): ScopeClaimSelection {
   if (candidates.length === 0) return NO_SELECTION;
-  const purpose = options.purpose ?? 'value';
+  if (candidates.length === 1) {
+    const claim = candidates[0];
+    if (claim.purpose !== undefined && claim.purpose !== 'both' && claim.purpose !== purpose)
+      return NO_SELECTION;
+    if (!isAvailableAt(claim, position)) return inactiveSelection(claim, [claim]);
+    return {
+      status: claim.kind === 'blocked' && claim.redirect === undefined ? 'blocked' : 'selected',
+      claims: [claim],
+    };
+  }
   const claims = candidates.filter(
     (c) => c.purpose === undefined || c.purpose === 'both' || c.purpose === purpose,
   );
   if (claims.length === 0) return NO_SELECTION;
-  const active = claims.filter((c) => isAvailableAt(c, options.position));
+  const active = claims.filter((c) => isAvailableAt(c, position));
   if (active.length === 0) {
     const first = claims.reduce((a, b) => (compareClaims(a, b) <= 0 ? a : b));
-    return {
-      status:
-        first.inactive === 'outer' ? 'absent' : first.inactive === 'module' ? 'module' : 'blocked',
-      claims,
-    };
+    return inactiveSelection(first, claims);
   }
   // Same-position alternatives retain ambiguity. Providers can mark uncertain
   // rebinding explicitly blocked rather than claiming a control-flow winner.
@@ -268,6 +326,61 @@ const isInferredWrite = (source: TypeRef['source']): boolean =>
 const isInferredFact = (source: TypeRef['source']): boolean =>
   isInferredWrite(source) || source === 'receiver-propagated';
 
+function blockedLexicalClaim(
+  scope: Scope,
+  name: string,
+  position: SourcePosition | undefined,
+  claims: readonly NameClaim[],
+): NameClaimResult {
+  const result = { ...ABSENT, status: 'blocked' as const, scope, claims };
+  const write = typeBindingTakeoverAt(scope, name, position);
+  // A blocking declaration can itself clear a value. A write from an earlier
+  // declaration cannot explain a later stop at a different source range.
+  if (write?.declaration === undefined || write.type !== undefined) return result;
+  const anchor = write.declaration;
+  if (claims.some((claim) => rangesOverlap(claim.range, anchor)))
+    return { ...result, fromTakeover: true };
+  return result;
+}
+
+function bindingsForSelection(
+  bindings: readonly BindingRef[],
+  selected: ScopeClaimSelection,
+  nameClaims: readonly NameClaim[],
+): readonly BindingRef[] {
+  if (bindings.length === 0) return bindings;
+  if (selected.status === 'selected') {
+    return bindings.filter((binding) =>
+      selected.claims.some((claim) =>
+        claim.kind === 'import'
+          ? binding.via !== undefined && matchesClaim(binding.via.atRange, claim)
+          : claim.kind === 'binding' &&
+            (binding.origin === 'local' || binding.declarationRange !== undefined) &&
+            matchesBindingClaim(binding.declarationRange, claim),
+      ),
+    );
+  }
+  if (nameClaims.length === 0) return bindings;
+  // An inactive declaration must not reappear through the legacy bindings.
+  return bindings.filter(
+    ({ availableFrom, declarationRange }) =>
+      availableFrom !== undefined &&
+      declarationRange !== undefined &&
+      !nameClaims.some((claim) => rangesOverlap(claim.range, declarationRange)),
+  );
+}
+
+function importsForSelection(
+  imports: readonly ImportEdge[],
+  selected: ScopeClaimSelection,
+  hasClaimsForName: boolean,
+): readonly ImportEdge[] {
+  if (selected.status !== 'selected') return hasClaimsForName ? NO_IMPORTS : imports;
+  return imports.filter((edge) =>
+    selected.claims.some((claim) => claim.kind === 'import' && matchesClaim(edge.atRange, claim)),
+  );
+}
+
 export function lookupLexicalName(
   startScope: ScopeId,
   name: string,
@@ -276,9 +389,6 @@ export function lookupLexicalName(
 ): NameClaimResult {
   let id: ScopeId | null = startScope;
   let position = options.position;
-  // Position is cleared when crossing deferred/redirected ownership. Reuse
-  // the caller's readonly options until that happens, then copy only once.
-  let selectionOptions = options;
   let forcedClaims: readonly NameClaim[] | undefined;
   let carriedConstructor: TypeRef | undefined;
   const visited = new Set<ScopeId>();
@@ -296,13 +406,21 @@ export function lookupLexicalName(
       id = scope.lookupPolicy?.parentScope ?? scope.parent;
       continue;
     }
-    if (selectionOptions.position !== position) selectionOptions = { ...options, position };
-    const selected: ScopeClaimSelection =
-      forcedClaims === undefined
-        ? selectClaimsAtScope(scope, name, selectionOptions)
-        : { status: 'selected', claims: forcedClaims };
-    forcedClaims = undefined;
-    const redirected = selected.claims.find((c) => c.redirect !== undefined);
+    // Visibility depends on the callee flag. Source position affects the
+    // selection within this group, so ownership can reuse the same group.
+    const nameClaims = visibleClaims(scope, name, options);
+    const hasClaimsForName = nameClaims.length > 0;
+    let selected: ScopeClaimSelection = NO_SELECTION;
+    if (forcedClaims !== undefined) {
+      selected = { status: 'selected', claims: forcedClaims };
+      forcedClaims = undefined;
+    } else if (hasClaimsForName) {
+      selected = selectVisibleClaims(nameClaims, position, options.purpose);
+    }
+    const redirected =
+      selected.claims.length === 0
+        ? undefined
+        : selected.claims.find((c) => c.redirect !== undefined);
     if (redirected !== undefined) {
       const target = redirectScope(scope, name, redirected, sources.scopes);
       if (target === undefined || target.id === id)
@@ -330,51 +448,38 @@ export function lookupLexicalName(
       continue;
     }
     if (selected.status === 'blocked')
-      return { ...ABSENT, status: 'blocked', scope, claims: selected.claims };
-    const nameClaims = visibleClaims(scope, name, options);
-    const hasClaimsForName = nameClaims.length > 0;
+      return blockedLexicalClaim(scope, name, position, selected.claims);
     const allBindings =
       sources.bindingsAt?.(scope, name) ?? scope.bindings.get(name) ?? NO_BINDINGS;
     const allImports = importsFor(sources.importsAt?.(scope) ?? scope.imports ?? NO_IMPORTS, name);
-    let bindings = availableBindings(allBindings, position);
-    let imports = allImports;
-    if (selected.status === 'selected') {
-      if (bindings.length > 0)
-        bindings = bindings.filter((b) =>
-          selected.claims.some((c) =>
-            c.kind === 'import'
-              ? b.via !== undefined && matchesClaim(b.via.atRange, c)
-              : c.kind === 'binding' &&
-                (b.origin === 'local' || b.declarationRange !== undefined) &&
-                matchesBindingClaim(b.declarationRange, c),
-          ),
-        );
-      imports =
-        allImports.length === 0
-          ? NO_IMPORTS
-          : allImports.filter((e) =>
-              selected.claims.some((c) => c.kind === 'import' && matchesClaim(e.atRange, c)),
-            );
-    } else if (hasClaimsForName) {
-      // A declaration in another namespace, or a not-yet-visible declaration,
-      // must not sneak back through the unfiltered legacy binding channels.
-      if (bindings.length > 0)
-        bindings = bindings.filter(
-          (b) =>
-            b.availableFrom !== undefined &&
-            b.declarationRange !== undefined &&
-            !nameClaims.some((c) => rangesOverlap(c.range, b.declarationRange!)),
-        );
-      imports = NO_IMPORTS;
-    }
-    const ownType = scope.typeBindings.get(name);
+    const bindings =
+      allBindings.length === 0
+        ? NO_BINDINGS
+        : bindingsForSelection(availableBindings(allBindings, position), selected, nameClaims);
+    const imports =
+      allImports.length === 0
+        ? NO_IMPORTS
+        : importsForSelection(allImports, selected, hasClaimsForName);
+    // A later declaration can take over a parameter's name in the
+    // parameter's own scope from its position on (#4483). Read it at the
+    // lookup's current position, which a redirect or a deferred parent clears.
+    const takeover = typeBindingTakeoverAt(scope, name, position);
+    const ownType = takeover !== undefined ? takeover.type : scope.typeBindings.get(name);
+    // A takeover whose value has no known type still owns the name over its
+    // span: the local holds that value, never an enclosing binding. Under
+    // complete claims a fact without a claim is a write, and an untyped write
+    // declares nothing.
     const typeFactOwnsName =
-      ownType !== undefined &&
-      !(scope.lookupPolicy?.nameClaimsComplete && isInferredWrite(ownType.source));
+      ownType !== undefined
+        ? !(scope.lookupPolicy?.nameClaimsComplete && isInferredWrite(ownType.source))
+        : takeover !== undefined && scope.lookupPolicy?.nameClaimsComplete !== true;
+    const visibleImports = imports.length === 0 ? imports : usableImports(imports, options.purpose);
+    const ownsDeclaration =
+      bindings.length === 0 && imports.length === 0
+        ? selected.status === 'selected'
+        : ownsImportOrBinding(selected, bindings, imports, visibleImports, options.purpose);
     const owns =
-      selected.status === 'selected' ||
-      bindings.length > 0 ||
-      imports.length > 0 ||
+      ownsDeclaration ||
       scope.ownsReceivers?.has(name) === true ||
       (!hasClaimsForName && (scope.lexicalNames?.has(name) === true || typeFactOwnsName));
     if (owns) {
@@ -418,20 +523,25 @@ export function lookupLexicalName(
       )
         typeBinding = carriedConstructor;
       const usable = usableBindings(bindings, options.purpose);
-      return {
+      const result: NameClaimResult = {
         status:
           usable.length > 0 ||
-          imports.some(
-            (e) => e.kind === 'namespace' && e.targetFile !== null && e.linkStatus !== 'unresolved',
+          visibleImports.some(
+            (e) =>
+              e.kind === 'namespace' && importEdgeNamesFiles(e) && e.linkStatus !== 'unresolved',
           )
             ? 'resolved'
             : 'blocked',
         scope,
         typeBinding,
         bindings: usable,
-        imports,
+        imports: visibleImports,
         claims: selected.claims,
       };
+      // Only the winning write contributes provenance, including a write with no type.
+      if (takeover !== undefined && takeover.type === typeBinding)
+        return { ...result, fromTakeover: true };
+      return result;
     }
     if (
       scope.lookupPolicy?.nameClaimsComplete &&

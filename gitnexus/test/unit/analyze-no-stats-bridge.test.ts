@@ -8,10 +8,11 @@ const {
   refreshBaseRefLineMock,
   refreshStatsLineMock,
   cliErrorMock,
+  installEmbeddingRuntimeMock,
 } = vi.hoisted(() => {
   const runFullAnalysisMock = vi.fn();
   const generateAIContextFilesMock = vi.fn<
-    typeof import('../../src/cli/ai-context.js').generateAIContextFiles
+    typeof import('../../src/instructions/ai-context.js').generateAIContextFiles
   >(async () => ({ files: [] as string[] }));
   const generateSkillFilesMock = vi.fn(async () => ({
     skills: [{ name: 'c', label: 'Community', symbolCount: 1, fileCount: 1 }],
@@ -24,6 +25,7 @@ const {
     }),
   );
   const cliErrorMock = vi.fn();
+  const installEmbeddingRuntimeMock = vi.fn(async () => {});
   return {
     runFullAnalysisMock,
     generateAIContextFilesMock,
@@ -31,14 +33,26 @@ const {
     refreshBaseRefLineMock,
     refreshStatsLineMock,
     cliErrorMock,
+    installEmbeddingRuntimeMock,
   };
 });
+
+// Only --embeddings runs reach these; they let a test see whether the CLI
+// would have downloaded the runtime.
+vi.mock('../../src/core/embeddings/runtime-support.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/core/embeddings/runtime-support.js')>()),
+  assessLocalEmbeddingRuntime: () => ({ status: 'needs-install' }),
+}));
+vi.mock('../../src/core/embeddings/runtime-install.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/core/embeddings/runtime-install.js')>()),
+  installEmbeddingRuntime: installEmbeddingRuntimeMock,
+}));
 
 vi.mock('../../src/core/run-analyze.js', () => ({
   runFullAnalysis: runFullAnalysisMock,
 }));
 
-vi.mock('../../src/cli/ai-context.js', () => ({
+vi.mock('../../src/instructions/ai-context.js', () => ({
   generateAIContextFiles: generateAIContextFilesMock,
   refreshBaseRefLine: refreshBaseRefLineMock,
   refreshStatsLine: refreshStatsLineMock,
@@ -215,6 +229,31 @@ describe('analyzeCommand commander → runFullAnalysis noStats bridge (#1477)', 
     expect(runFullAnalysisMock).not.toHaveBeenCalled();
   });
 
+  // --drop-embeddings forces a rebuild, so the FTS-only path would report a
+  // drop-embeddings rebuild that never ran (PR #4170 review).
+  it('rejects combining --repair-fts with --drop-embeddings', async () => {
+    const { analyzeCommand } = await import('../../src/cli/analyze.js');
+
+    await analyzeCommand(undefined, { repairFts: true, dropEmbeddings: true });
+
+    expect(process.exitCode).toBe(1);
+    expect(cliErrorMock).toHaveBeenCalledWith(
+      expect.stringMatching(/cannot combine `--repair-fts` with a full rebuild/i),
+    );
+    expect(runFullAnalysisMock).not.toHaveBeenCalled();
+  });
+
+  it('rejects --repair-fts with a full rebuild before installing the embedding runtime', async () => {
+    const { analyzeCommand } = await import('../../src/cli/analyze.js');
+    installEmbeddingRuntimeMock.mockClear();
+
+    await analyzeCommand(undefined, { repairFts: true, dropEmbeddings: true, embeddings: true });
+
+    expect(process.exitCode).toBe(1);
+    expect(installEmbeddingRuntimeMock).not.toHaveBeenCalled();
+    expect(runFullAnalysisMock).not.toHaveBeenCalled();
+  });
+
   it.each([{ skills: [] }, { skills: [{ name: 'a', label: 'A', symbolCount: 10, fileCount: 2 }] }])(
     'passes the regenerated inventory and --no-stats to the instruction writer ($skills)',
     async ({ skills }) => {
@@ -301,21 +340,14 @@ describe('analyzeCommand commander → runFullAnalysis noStats bridge (#1477)', 
   });
 
   it.each([{ skipAgentsMd: true }, { indexOnly: true }])(
-    'forwards context suppression to the fast-path refresh with %j',
+    'skips both fast-path instruction refreshes with %j',
     async (options) => {
       const { analyzeCommand } = await import('../../src/cli/analyze.js');
 
       await analyzeCommand(undefined, { ...options, stats: false });
 
-      expect(refreshStatsLineMock).toHaveBeenCalledWith(
-        '/repo',
-        {},
-        {
-          refreshCounts: true,
-          noStats: true,
-          skipAgentsMd: true,
-        },
-      );
+      expect(refreshStatsLineMock).not.toHaveBeenCalled();
+      expect(refreshBaseRefLineMock).not.toHaveBeenCalled();
     },
   );
 

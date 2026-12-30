@@ -10,6 +10,7 @@ import {
 } from '../../src/core/embeddings/embedding-pipeline.js';
 import { createKnowledgeGraph } from '../../src/core/graph/graph.js';
 import { EMBEDDING_DIMS } from '../../src/core/lbug/schema.js';
+import { LBUG_QUERY_BATCH_SIZE } from '../../src/core/lbug/query-batch.js';
 import * as adapter from '../../src/core/lbug/lbug-adapter.js';
 import { runFullAnalysis } from '../../src/core/run-analyze.js';
 import { getStoragePaths, loadMeta } from '../../src/storage/repo-manager.js';
@@ -106,6 +107,42 @@ describe('embedding identity integrity (#3569)', () => {
     }
   }, 180_000);
 
+  it('validates all chunk keys before bounded replacements and preserves siblings on retry', async () => {
+    tmp = await createTempDir('gitnexus-test-embedding-batches-');
+    const dbPath = path.join(tmp.dbPath, 'lbug');
+    await adapter.initLbug(dbPath, { skipFts: true });
+    const write = vi.fn(adapter.executeWithReusedStatement);
+    const rows = Array.from({ length: LBUG_QUERY_BATCH_SIZE + 1 }, (_, i) => ({
+      nodeId: 'Function:source.ts:multi',
+      chunkIndex: i,
+      startLine: i + 1,
+      endLine: i + 2,
+      embedding: Array<number>(EMBEDDING_DIMS).fill(i / 128),
+      contentHash: `hash-${i}`,
+    }));
+    await expect(batchInsertEmbeddings(write, [...rows, rows[0]])).rejects.toThrow(/duplicate/i);
+    expect(write).not.toHaveBeenCalled();
+    await batchInsertEmbeddings(write, rows);
+    // One execution per DELETE or CREATE, including the last single row.
+    expect(write.mock.calls.map(([, params]) => params.length)).toEqual([1, 1, 1, 1]);
+    expect(Object.values(write.mock.calls[1][1][0])).toHaveLength(LBUG_QUERY_BATCH_SIZE);
+    expect(Object.values(write.mock.calls[3][1][0])).toHaveLength(1);
+    const changed = {
+      ...rows[LBUG_QUERY_BATCH_SIZE],
+      contentHash: 'replacement',
+      embedding: Array<number>(EMBEDDING_DIMS).fill(-0.5),
+    };
+    await batchInsertEmbeddings(write, [changed]);
+    await adapter.closeLbug();
+    await adapter.initLbug(dbPath, { skipFts: true });
+    const persisted = await adapter.executeQuery(
+      'MATCH (e:CodeEmbedding) RETURN e.nodeId AS nodeId, e.chunkIndex AS chunkIndex, ' +
+        'e.startLine AS startLine, e.endLine AS endLine, e.embedding AS embedding, ' +
+        'e.contentHash AS contentHash ORDER BY e.chunkIndex',
+    );
+    expect(persisted).toEqual([...rows.slice(0, -1), changed]);
+  });
+
   it.each([
     '',
     '   ',
@@ -163,10 +200,11 @@ describe('embedding identity integrity (#3569)', () => {
     { limit: '2048', invalid: 'negative' },
     { limit: '0', invalid: 'negative' },
     { limit: '0', invalid: 'blank' },
+    { limit: '2048', invalid: 'blank', force: true },
     { limit: '2048', invalid: 'duplicate' },
   ])(
     'preserves healthy cached vectors before writeback ($invalid, limit=$limit)',
-    async ({ limit, invalid }) => {
+    async ({ limit, invalid, force = false }) => {
       tmp = await createTempDir('gitnexus-test-corrupt-cache-');
       const repo = path.join(tmp.dbPath, 'repo');
       await fs.mkdir(repo);
@@ -219,7 +257,7 @@ describe('embedding identity integrity (#3569)', () => {
       await fs.appendFile(source, '// incremental update\n');
       const failure = await runFullAnalysis(
         repo,
-        { skipFts: true },
+        { skipFts: true, force },
         { onProgress: () => {} },
       ).catch((error: unknown) => error);
       await adapter.closeLbug();
@@ -228,6 +266,11 @@ describe('embedding identity integrity (#3569)', () => {
       expect(await loadMeta(storagePath)).toEqual(oldMeta);
       expect(failure).toBeInstanceOf(Error);
       expect((failure as Error).message).toMatch(/embedding.*(identity|node.?id|key|chunk)/i);
+      if (invalid === 'blank') {
+        // --force also reads cached vectors. Retrying it cannot repair a blank key (#3818).
+        expect((failure as Error).message).toContain('GITNEXUS_STORAGE_PATH');
+        expect((failure as Error).message).not.toContain('analyze --force');
+      }
     },
     180_000,
   );

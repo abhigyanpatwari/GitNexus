@@ -1,38 +1,29 @@
-import { execFileSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+import { runFixtureOwnership, runNode } from '../test-runner.mjs';
 
-const packageRoot = fileURLToPath(new URL('../../../', import.meta.url));
-const spring = fileURLToPath(new URL('./spring-check.mjs', import.meta.url));
-const correctnessEnv = { ...process.env };
-delete correctnessEnv.GITNEXUS_BENCH;
-for (const args of [
+const script = (name) => path.join(import.meta.dirname, name);
+const spring = script('spring-check.mjs');
+const env = { ...process.env };
+delete env.GITNEXUS_BENCH;
+runNode(
   [
     '--test',
-    ...['fixture-ownership', 'native-reporter', 'platform-packages'].map((name) =>
-      fileURLToPath(new URL('./' + name + '.test.mjs', import.meta.url)),
-    ),
+    script('../fixture-ownership.test.mjs'),
+    script('../native-reporter.test.mjs'),
+    script('platform-packages.test.mjs'),
   ],
-  [fileURLToPath(new URL('./check-fixture-ownership.mjs', import.meta.url))],
-  [fileURLToPath(new URL('./check-compiler.mjs', import.meta.url)), ...process.argv.slice(2)],
-  [fileURLToPath(new URL('./check-resolution.mjs', import.meta.url))],
-  [spring],
-  [fileURLToPath(new URL('./check-products.mjs', import.meta.url))],
-]) {
-  execFileSync(process.execPath, args, { cwd: packageRoot, stdio: 'inherit', env: correctnessEnv });
-}
+  { env },
+);
+runFixtureOwnership(import.meta.url, env);
+runNode([script('check-compiler.mjs'), ...process.argv.slice(2)], { env });
+runNode([script('check-resolution.mjs')], { env });
+runNode([spring], { env });
+runNode([script('check-products.mjs')], { env });
 
 // Run timing assertions without V8 instrumentation. The ordinary Spring pass
 // checks correctness with coverage enabled on the same fixture families.
 if (process.env.GITNEXUS_BENCH === '1') {
   const timingEnv = { ...process.env };
   delete timingEnv.NODE_V8_COVERAGE;
-  execFileSync(
-    process.execPath,
-    [spring, 'annotation-scaling', 'aspect-scaling', 'route-scaling'],
-    {
-      cwd: packageRoot,
-      stdio: 'inherit',
-      env: timingEnv,
-    },
-  );
+  runNode([spring, 'annotation-scaling', 'aspect-scaling', 'route-scaling'], { env: timingEnv });
 }

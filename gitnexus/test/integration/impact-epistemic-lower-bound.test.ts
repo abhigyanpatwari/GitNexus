@@ -27,6 +27,7 @@ import {
   MAX_UNRESOLVED_RECEIVER_MEMBERS,
   summarizeUnresolvedReceivers,
 } from '../../src/core/ingestion/scope-resolution/unresolved-receivers.js';
+import { summarizeCompetingBindingDrops } from '../../src/core/ingestion/scope-resolution/competing-binding-drops.js';
 import type { ResolutionOutcome } from '../../src/core/ingestion/scope-resolution/resolution-outcome.js';
 import { summarizeUnresolvedOverloads } from '../../src/core/ingestion/scope-resolution/unresolved-overloads.js';
 import * as poolAdapter from '../../src/core/lbug/pool-adapter.js';
@@ -71,6 +72,19 @@ const SEED = [
   `CREATE (leaf:Function {id: 'Function:src/util.ts:formatDate', name: 'formatDate', filePath: 'src/util.ts', startLine: 1, endLine: 3, isExported: true, content: '', description: ''})`,
   `CREATE (caller:Function {id: 'Function:src/page.ts:renderHeader', name: 'renderHeader', filePath: 'src/page.ts', startLine: 1, endLine: 10, isExported: true, content: '', description: ''})`,
   `MATCH (a:Function {id:'Function:src/page.ts:renderHeader'}), (b:Function {id:'Function:src/util.ts:formatDate'}) CREATE (a)-[:CodeRelation {type:'CALLS', confidence:0.9, reason:'direct', step:0}]->(b)`,
+  // The competing-binding barrier leaves the real `speedy` with no caller.
+  `CREATE (:Function {id: 'Function:pkg/fast.py:speedy', name: 'speedy', filePath: 'pkg/fast.py', startLine: 1, endLine: 2, isExported: true, content: '', description: ''})`,
+  // A resolved caller of `hop_leaf` whose own caller the barrier dropped.
+  ...['hop_leaf', 'hop_run'].map(
+    (name) =>
+      `CREATE (:Function {id: 'Function:pkg/${name}.py:${name}', name: '${name}', filePath: 'pkg/${name}.py', startLine: 1, endLine: 2, isExported: true, content: '', description: ''})`,
+  ),
+  `MATCH (a:Function {id:'Function:pkg/hop_run.py:hop_run'}), (b:Function {id:'Function:pkg/hop_leaf.py:hop_leaf'}) CREATE (a)-[:CodeRelation {type:'CALLS', confidence:0.9, reason:'import-resolved', step:0}]->(b)`,
+  // A class whose constructor an upstream walk seeds structurally: the seed
+  // joins the frontier without entering the impacted list.
+  `CREATE (:Class {id: 'Class:pkg/gadget.py:Gadget', name: 'Gadget', filePath: 'pkg/gadget.py', startLine: 1, endLine: 6, isExported: true, content: '', description: ''})`,
+  `CREATE (:Constructor {id: 'Constructor:pkg/gadget.py:Gadget.__init__', name: '__init__', filePath: 'pkg/gadget.py', startLine: 2, endLine: 3, content: '', description: ''})`,
+  `MATCH (c:Class {id:'Class:pkg/gadget.py:Gadget'}), (k:Constructor {id:'Constructor:pkg/gadget.py:Gadget.__init__'}) CREATE (c)-[:CodeRelation {type:'HAS_METHOD', confidence:1, reason:'member', step:0}]->(k)`,
   ...['noKnownCallers', 'constructor', 'toString', '__proto__'].map(
     (name) =>
       `CREATE (:Function {id: 'Function:src/util.ts:${name}', name: '${name}', filePath: 'src/util.ts', startLine: 5, endLine: 7, isExported: true, content: '', description: ''})`,
@@ -105,6 +119,7 @@ withTestLbugDB(
       vi.mocked(loadMeta).mockResolvedValue({
         scopeExtractionReceipt: 1,
         unresolvedOverloads: summarizeUnresolvedOverloads([]),
+        competingBindingDrops: summarizeCompetingBindingDrops([]),
       } as Awaited<ReturnType<typeof loadMeta>>);
     });
 
@@ -135,6 +150,7 @@ withTestLbugDB(
         indexedAt: '',
         scopeExtractionReceipt: 1 as const,
         unresolvedOverloads: summarizeUnresolvedOverloads(outcomes),
+        competingBindingDrops: summarizeCompetingBindingDrops(outcomes),
       });
       const impact = (uid: string, params: Record<string, unknown> = {}) =>
         backend.callTool('impact', { target_uid: uid, direction: 'upstream', ...params });
@@ -341,6 +357,7 @@ withTestLbugDB(
           indexedAt: '',
           scopeExtractionReceipt: 1,
           unresolvedOverloads: summarizeUnresolvedOverloads([]),
+          competingBindingDrops: summarizeCompetingBindingDrops([]),
           unresolvedReceiverMembers: {
             counts: { anotherMember: 3 },
             totalSites: 10,
@@ -372,6 +389,7 @@ withTestLbugDB(
           indexedAt: '',
           scopeExtractionReceipt: 1,
           unresolvedOverloads: summarizeUnresolvedOverloads([]),
+          competingBindingDrops: summarizeCompetingBindingDrops([]),
           unresolvedReceiverMembers: {
             counts: { formatDate: 3 },
             totalSites: 10,
@@ -409,6 +427,7 @@ withTestLbugDB(
           indexedAt: '',
           scopeExtractionReceipt: 1,
           unresolvedOverloads: summarizeUnresolvedOverloads([]),
+          competingBindingDrops: summarizeCompetingBindingDrops([]),
           unresolvedReceiverMembers: summary,
         } as Awaited<ReturnType<typeof loadMeta>>);
 
@@ -452,6 +471,7 @@ withTestLbugDB(
           vi.mocked(loadMeta).mockResolvedValue({
             scopeExtractionReceipt: 1,
             unresolvedOverloads: summarizeUnresolvedOverloads(outcomes),
+            competingBindingDrops: summarizeCompetingBindingDrops(outcomes),
             unresolvedReceiverMembers: summary,
           } as Awaited<ReturnType<typeof loadMeta>>);
 
@@ -471,6 +491,7 @@ withTestLbugDB(
           vi.mocked(loadMeta).mockResolvedValue({
             scopeExtractionReceipt: 1,
             unresolvedOverloads: summarizeUnresolvedOverloads([]),
+            competingBindingDrops: summarizeCompetingBindingDrops([]),
             unresolvedReceiverMembers: { counts: {}, totalSites: 0, omittedNames },
           } as Awaited<ReturnType<typeof loadMeta>>);
 
@@ -488,6 +509,7 @@ withTestLbugDB(
           vi.mocked(loadMeta).mockResolvedValue({
             scopeExtractionReceipt: 1,
             unresolvedOverloads: summarizeUnresolvedOverloads([]),
+            competingBindingDrops: summarizeCompetingBindingDrops([]),
             unresolvedReceiverMembers: { counts: {}, totalSites: 3, omittedNames: 2 },
           } as Awaited<ReturnType<typeof loadMeta>>);
 
@@ -506,6 +528,7 @@ withTestLbugDB(
           vi.mocked(loadMeta).mockResolvedValue({
             scopeExtractionReceipt: 1,
             unresolvedOverloads: summarizeUnresolvedOverloads([]),
+            competingBindingDrops: summarizeCompetingBindingDrops([]),
             unresolvedReceiverMembers: JSON.parse(
               JSON.stringify({ counts: { [name]: 3 }, totalSites: 5, omittedNames: 2 }),
             ),
@@ -559,6 +582,7 @@ withTestLbugDB(
           vi.mocked(loadMeta).mockResolvedValue({
             scopeExtractionReceipt: 1,
             unresolvedOverloads: summarizeUnresolvedOverloads(analysed.resolutionOutcomes),
+            competingBindingDrops: summarizeCompetingBindingDrops(analysed.resolutionOutcomes),
             unresolvedReceiverMembers: summary,
           } as Awaited<ReturnType<typeof loadMeta>>);
 
@@ -577,6 +601,314 @@ withTestLbugDB(
       60000,
     );
 
+    // A competing-binding barrier withholds the edge on purpose, so the only
+    // trace of the lost caller is the recorded drop. Without it `impact` on the
+    // imported function reads exactly like an unused one.
+    it.each([
+      ['a `speedy = None` fallback', 'lower-bound', 'speedy = None', undefined],
+      ['an import fallback', 'lower-bound', 'from pkg.slow import speedy', undefined],
+      ['a local def fallback', 'lower-bound', 'def speedy():\n        return 0', undefined],
+      // The call site spells the alias; the drop must still reach `speedy`.
+      ['an aliased `None` fallback', 'lower-bound', 'fast_impl = None', 'fast_impl'],
+      ['no fallback', 'exact', undefined, undefined],
+    ] as const)(
+      'impact() on an import with %s is %s',
+      async (_label, epistemic, fallback, alias) => {
+        const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-epistemic-barrier-'));
+        try {
+          fs.mkdirSync(path.join(repoDir, 'pkg'), { recursive: true });
+          fs.writeFileSync(path.join(repoDir, 'pkg', '__init__.py'), '', 'utf8');
+          fs.writeFileSync(path.join(repoDir, 'pkg', 'fast.py'), 'def speedy():\n    return 1\n');
+          fs.writeFileSync(path.join(repoDir, 'pkg', 'slow.py'), 'def speedy():\n    return 2\n');
+          const imported = alias === undefined ? 'speedy' : `speedy as ${alias}`;
+          const binding =
+            fallback === undefined
+              ? `from pkg.fast import ${imported}\n`
+              : `try:\n    from pkg.fast import ${imported}\nexcept ImportError:\n    ${fallback}\n`;
+          fs.writeFileSync(
+            path.join(repoDir, 'app.py'),
+            `${binding}\ndef run():\n    return ${alias ?? 'speedy'}()\n`,
+            'utf8',
+          );
+          const analysed = await runPipelineFromRepo(repoDir, () => {}, {});
+          const drops = summarizeCompetingBindingDrops(analysed.resolutionOutcomes);
+          vi.mocked(loadMeta).mockResolvedValue({
+            scopeExtractionReceipt: 1,
+            unresolvedOverloads: summarizeUnresolvedOverloads(analysed.resolutionOutcomes),
+            unresolvedReceiverMembers: summarizeUnresolvedReceivers(analysed.resolutionOutcomes),
+            // Round-tripped like the persisted metadata the backend reads.
+            competingBindingDrops: JSON.parse(JSON.stringify(drops)),
+          } as Awaited<ReturnType<typeof loadMeta>>);
+
+          const result = await backend.callTool('impact', {
+            target: 'speedy',
+            file_path: 'pkg/fast.py',
+            direction: 'upstream',
+          });
+
+          expect(result).not.toHaveProperty('error');
+          expect(result.impactedCount).toBe(0);
+          expect(result.epistemic).toBe(epistemic);
+          if (epistemic === 'exact') {
+            expect(result.boundaries).toBeUndefined();
+          } else {
+            expect(result.causes).toMatchObject({ competingBindings: 1, receiverTyping: 0 });
+            expect(result.boundaries).toHaveLength(1);
+            expect(result.boundaries[0]).toContain(
+              '1 call site invoking `speedy` was dropped because the name has competing bindings',
+            );
+            expect(result.boundaries[0]).not.toContain("receiver's type");
+            // A lost caller says nothing about what `speedy` itself reaches.
+            const downstream = await backend.callTool('impact', {
+              target: 'speedy',
+              file_path: 'pkg/fast.py',
+              direction: 'downstream',
+            });
+            expect(downstream.epistemic).toBe('exact');
+          }
+          const context = await backend.callTool('context', {
+            name: 'speedy',
+            file_path: 'pkg/fast.py',
+          });
+          expect(context.epistemic).toBe(epistemic);
+          expect(context.causes?.competingBindings ?? 0).toBe(epistemic === 'exact' ? 0 : 1);
+        } finally {
+          fs.rmSync(repoDir, { recursive: true, force: true });
+        }
+      },
+      60000,
+    );
+
+    // The barrier can sit anywhere on the walk, not only at the target. Here
+    // `hop_leaf` has a resolved caller, `hop_run`, and it is `hop_run` whose own
+    // caller was dropped: `main` imports it behind a try/except fallback.
+    it('impact() reports a drop at a traversed caller beyond the target', async () => {
+      const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-epistemic-barrier-hop-'));
+      try {
+        fs.mkdirSync(path.join(repoDir, 'pkg'), { recursive: true });
+        fs.writeFileSync(path.join(repoDir, 'pkg', '__init__.py'), '', 'utf8');
+        fs.writeFileSync(
+          path.join(repoDir, 'pkg', 'hop_leaf.py'),
+          'def hop_leaf():\n    return 1\n',
+        );
+        fs.writeFileSync(
+          path.join(repoDir, 'pkg', 'hop_run.py'),
+          'from pkg.hop_leaf import hop_leaf\n\ndef hop_run():\n    return hop_leaf()\n',
+        );
+        fs.writeFileSync(
+          path.join(repoDir, 'app.py'),
+          'try:\n    from pkg.hop_run import hop_run\nexcept ImportError:\n    hop_run = None\n\n' +
+            'def main():\n    return hop_run()\n',
+          'utf8',
+        );
+        const analysed = await runPipelineFromRepo(repoDir, () => {}, {});
+        const drops = summarizeCompetingBindingDrops(analysed.resolutionOutcomes);
+        // The barrier sits one hop above the target, not at it.
+        expect(drops.counts).toEqual({ hop_run: 1 });
+        vi.mocked(loadMeta).mockResolvedValue({
+          scopeExtractionReceipt: 1,
+          unresolvedOverloads: summarizeUnresolvedOverloads(analysed.resolutionOutcomes),
+          unresolvedReceiverMembers: summarizeUnresolvedReceivers(analysed.resolutionOutcomes),
+          competingBindingDrops: JSON.parse(JSON.stringify(drops)),
+        } as Awaited<ReturnType<typeof loadMeta>>);
+
+        const walk = await backend.callTool('impact', {
+          target: 'hop_leaf',
+          file_path: 'pkg/hop_leaf.py',
+          direction: 'upstream',
+        });
+        expect(walk).not.toHaveProperty('error');
+        expect(walk.impactedCount).toBe(1);
+        expect(walk.epistemic).toBe('lower-bound');
+        expect(walk.causes).toMatchObject({ competingBindings: 1, receiverTyping: 0 });
+        expect(walk.boundaries).toEqual([
+          expect.stringContaining(
+            '1 call site invoking `hop_run` was dropped because the name has competing bindings',
+          ),
+        ]);
+
+        // A walk that stops at `hop_run` never asks for its callers, so the
+        // drop above it cannot shorten this answer.
+        const oneHop = await backend.callTool('impact', {
+          target: 'hop_leaf',
+          file_path: 'pkg/hop_leaf.py',
+          direction: 'upstream',
+          maxDepth: 1,
+        });
+        expect(oneHop.impactedCount).toBe(1);
+        expect(oneHop.epistemic).toBe('exact');
+        // context() reads one hop of the target itself, which lost nothing.
+        const context = await backend.callTool('context', {
+          name: 'hop_leaf',
+          file_path: 'pkg/hop_leaf.py',
+        });
+        expect(context.epistemic).toBe('exact');
+      } finally {
+        fs.rmSync(repoDir, { recursive: true, force: true });
+      }
+    }, 60000);
+
+    // `impact()` leaves test callers out unless `includeTests` is set, so a drop
+    // that only a test file made must not hedge its default answer. `context()`
+    // lists test callers too, so it counts every drop.
+    it.each([
+      ['only a test file', ['test_app.py'], 0, 1],
+      ['a test file and an app file', ['test_app.py', 'app.py'], 1, 2],
+    ] as const)(
+      'impact() counts a drop made in %s only when it includes tests',
+      async (_label, callers, excluded, included) => {
+        const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-epistemic-barrier-tests-'));
+        try {
+          fs.mkdirSync(path.join(repoDir, 'pkg'), { recursive: true });
+          fs.writeFileSync(path.join(repoDir, 'pkg', '__init__.py'), '', 'utf8');
+          fs.writeFileSync(path.join(repoDir, 'pkg', 'fast.py'), 'def speedy():\n    return 1\n');
+          for (const caller of callers) {
+            fs.writeFileSync(
+              path.join(repoDir, caller),
+              'try:\n    from pkg.fast import speedy\nexcept ImportError:\n    speedy = None\n\n' +
+                'def run():\n    return speedy()\n',
+              'utf8',
+            );
+          }
+          const analysed = await runPipelineFromRepo(repoDir, () => {}, {});
+          const drops = summarizeCompetingBindingDrops(analysed.resolutionOutcomes);
+          expect(drops.counts).toEqual({ speedy: included });
+          vi.mocked(loadMeta).mockResolvedValue({
+            scopeExtractionReceipt: 1,
+            unresolvedOverloads: summarizeUnresolvedOverloads(analysed.resolutionOutcomes),
+            unresolvedReceiverMembers: summarizeUnresolvedReceivers(analysed.resolutionOutcomes),
+            competingBindingDrops: JSON.parse(JSON.stringify(drops)),
+          } as Awaited<ReturnType<typeof loadMeta>>);
+          const impact = (includeTests?: boolean) =>
+            backend.callTool('impact', {
+              target: 'speedy',
+              file_path: 'pkg/fast.py',
+              direction: 'upstream',
+              ...(includeTests === undefined ? {} : { includeTests }),
+            });
+
+          const byDefault = await impact();
+          expect(byDefault).not.toHaveProperty('error');
+          expect(byDefault.epistemic).toBe(excluded === 0 ? 'exact' : 'lower-bound');
+          expect(byDefault.causes?.competingBindings ?? 0).toBe(excluded);
+          expect(await impact(false)).toMatchObject({ epistemic: byDefault.epistemic });
+
+          const withTests = await impact(true);
+          expect(withTests.epistemic).toBe('lower-bound');
+          expect(withTests.causes).toMatchObject({ competingBindings: included });
+
+          const context = await backend.callTool('context', {
+            name: 'speedy',
+            file_path: 'pkg/fast.py',
+          });
+          expect(context.epistemic).toBe('lower-bound');
+          expect(context.causes).toMatchObject({ competingBindings: included });
+        } finally {
+          fs.rmSync(repoDir, { recursive: true, force: true });
+        }
+      },
+      60000,
+    );
+
+    // A class target also seeds the walk with its constructor, which joins the
+    // frontier without entering the impacted list. A drop at the seed's name
+    // hides the seed's callers just as a drop at an impacted node would.
+    it('impact() reports a drop at a constructor seeded for a class target', async () => {
+      const drop = (name: string): ResolutionOutcome => ({
+        kind: 'suppressed',
+        reason: 'competing-binding-barrier',
+        candidateIds: [],
+        phase: 'free-call-fallback',
+        filePath: 'app.py',
+        name,
+        range: { startLine: 1, startCol: 0, endLine: 1, endCol: 8 },
+        siteKind: 'call',
+      });
+      const withDrops = (outcomes: ResolutionOutcome[]) =>
+        ({
+          scopeExtractionReceipt: 1,
+          unresolvedOverloads: summarizeUnresolvedOverloads([]),
+          competingBindingDrops: JSON.parse(
+            JSON.stringify(summarizeCompetingBindingDrops(outcomes)),
+          ),
+        }) as Awaited<ReturnType<typeof loadMeta>>;
+      const impact = () =>
+        backend.callTool('impact', {
+          target_uid: 'Class:pkg/gadget.py:Gadget',
+          direction: 'upstream',
+        });
+
+      vi.mocked(loadMeta).mockResolvedValue(withDrops([drop('__init__')]));
+      const seeded = await impact();
+      expect(seeded).not.toHaveProperty('error');
+      expect(seeded.epistemic).toBe('lower-bound');
+      expect(seeded.causes).toMatchObject({ competingBindings: 1 });
+      expect(seeded.boundaries).toEqual([
+        expect.stringContaining('1 call site invoking `__init__` was dropped'),
+      ]);
+
+      // A drop under a name the walk never examined leaves the answer exact.
+      vi.mocked(loadMeta).mockResolvedValue(withDrops([drop('unrelated')]));
+      const unrelated = await impact();
+      expect(unrelated.epistemic).toBe('exact');
+      expect(unrelated.boundaries).toBeUndefined();
+    });
+
+    // Only a complete receipt certifies that nothing was dropped. An index
+    // written before the receipt existed, metadata that fails validation, and
+    // a run that could not inspect its outcomes all report a lower bound.
+    it.each([
+      ['a complete empty receipt', 'exact', summarizeCompetingBindingDrops([]), undefined],
+      ['an older index with no receipt', 'lower-bound', undefined, 'was not recorded'],
+      [
+        'an invalid receipt',
+        'lower-bound',
+        { counts: { formatDate: 'one' }, totalSites: 1 },
+        'metadata is invalid',
+      ],
+      [
+        'a receipt without resolution outcomes',
+        'lower-bound',
+        summarizeCompetingBindingDrops([], false),
+        'coverage is partial',
+      ],
+    ] as const)('impact() and context() with %s are %s', async (_label, epistemic, drops, note) => {
+      vi.mocked(loadMeta).mockResolvedValue({
+        scopeExtractionReceipt: 1,
+        unresolvedOverloads: summarizeUnresolvedOverloads([]),
+        ...(drops === undefined
+          ? {}
+          : { competingBindingDrops: JSON.parse(JSON.stringify(drops)) }),
+      } as Awaited<ReturnType<typeof loadMeta>>);
+
+      const result = await backend.callTool('impact', {
+        target: 'formatDate',
+        file_path: 'src/util.ts',
+        direction: 'upstream',
+      });
+      const context = await backend.callTool('context', {
+        name: 'formatDate',
+        file_path: 'src/util.ts',
+      });
+      expect(result.impactedCount).toBe(1);
+      for (const answer of [result, context]) {
+        expect(answer.epistemic).toBe(epistemic);
+        if (note === undefined) {
+          expect(answer.boundaries).toBeUndefined();
+        } else {
+          expect(answer.boundaries).toEqual([expect.stringContaining(note)]);
+          expect(answer.causes).toMatchObject({ competingBindings: 0 });
+        }
+      }
+      // Dropped callers never bear on what a symbol reaches.
+      const downstream = await backend.callTool('impact', {
+        target: 'formatDate',
+        file_path: 'src/util.ts',
+        direction: 'downstream',
+      });
+      expect(downstream.epistemic).toBe('exact');
+    });
+
     it('marks impact as a lower bound when scope extraction omitted files', async () => {
       vi.mocked(loadMeta).mockResolvedValue({
         repoPath: '/test/repo',
@@ -584,6 +916,7 @@ withTestLbugDB(
         indexedAt: new Date().toISOString(),
         scopeExtractionReceipt: 1,
         unresolvedOverloads: summarizeUnresolvedOverloads([]),
+        competingBindingDrops: summarizeCompetingBindingDrops([]),
         scopeExtractionFailures: {
           total: 2,
           paths: ['src/broken-a.ts', 'src/broken-b.ts'],
@@ -607,6 +940,7 @@ withTestLbugDB(
         indexedAt: new Date().toISOString(),
         scopeExtractionReceipt: 1,
         unresolvedOverloads: summarizeUnresolvedOverloads([]),
+        competingBindingDrops: summarizeCompetingBindingDrops([]),
         scopeExtractionFailures: {
           total: 1,
           paths: ['src/`break`\n\u001b[31m\u202e\u200binject.ts'],
@@ -707,6 +1041,7 @@ withTestLbugDB(
         indexedAt: new Date().toISOString(),
         scopeExtractionReceipt: 1,
         unresolvedOverloads: summarizeUnresolvedOverloads([]),
+        competingBindingDrops: summarizeCompetingBindingDrops([]),
         scopeExtractionFailures: {
           total: 2,
           paths: ['src/broken-a.ts', 'src/broken-b.ts'],

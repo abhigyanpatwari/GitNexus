@@ -1,15 +1,24 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { createServer } from 'node:http';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createTempDir, type TestDBHandle } from '../helpers/test-db.js';
-import { saveMeta, loadMeta } from '../../src/storage/repo-manager.js';
+import {
+  getStoragePaths,
+  listRegisteredRepos,
+  saveMeta,
+  loadMeta,
+} from '../../src/storage/repo-manager.js';
 import type { RepoMeta } from '../../src/storage/repo-meta.js';
 import { runPublishedEmbeddingJob } from '../../src/core/embeddings/embedding-job.js';
+import { embeddingJobDirectory } from '../../src/storage/embedding-job.js';
 import type { EmbeddableNode } from '../../src/core/embeddings/types.js';
 import { VectorStore } from '../../src/core/lbug/vector-store.js';
+import { runFullAnalysis } from '../../src/core/run-analyze.js';
+import { EMBEDDING_DIMS } from '../../src/core/lbug/schema.js';
 import { resolveAnalysisResourceBudget } from '../../src/core/analysis-resource-budget.js';
 import { EmbeddingJobJournal } from '../../src/storage/embedding-job-journal.js';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
@@ -141,6 +150,51 @@ async function fixture(count = 130) {
 }
 
 describe('pending artifacts across graph generations', () => {
+  it('rebuilds unchanged inputs after local validation invalidates an old GPU publication', async () => {
+    const f = await fixture(3);
+    f.provider.mockImplementation(async (texts) => texts.map(() => Float32Array.of(0, 1, 0, 0)));
+    const old = await f.run();
+    const previous = old.metadata.vectorGeneration;
+    if (!previous) throw new Error('Expected old vector publication');
+    const oldFile = path.join(
+      f.root,
+      'embeddings',
+      previous.artifactIdentity ?? previous.identity,
+      'vectors',
+    );
+    const before = createHash('sha256')
+      .update(await fs.readFile(oldFile))
+      .digest('hex');
+    expect((await f.run()).alreadyComplete).toBe(true);
+
+    const { LOCAL_EMBEDDING_VALIDATION_VERSION } =
+      await import('../../src/core/embeddings/embedding-job-identity.js');
+    const cpuCompatible = {
+      provider: 'local',
+      model: 'test',
+      dimensions: 4,
+      runtimeVersion: LOCAL_EMBEDDING_VALIDATION_VERSION,
+    };
+    f.dependencies.identity.mockReturnValue(cpuCompatible);
+    f.provider.mockClear();
+    f.provider.mockImplementation(async (texts) => texts.map(() => Float32Array.of(1, 0, 0, 0)));
+    const rebuilt = await f.run();
+    expect(rebuilt.phase).toBe('ready');
+    expect(rebuilt.alreadyComplete).toBe(false);
+    expect(rebuilt.state).toMatchObject({ completedNodes: 3, reusedNodes: 0, totalNodes: 3 });
+    expect(f.provider.mock.calls.flatMap(([texts]) => texts)).toHaveLength(3);
+    expect(rebuilt.metadata.vectorGeneration?.vectorIdentity).not.toBe(previous.vectorIdentity);
+    expect(rebuilt.metadata.vectorGeneration?.artifactIdentity).not.toBe(previous.artifactIdentity);
+    expect(
+      createHash('sha256')
+        .update(await fs.readFile(oldFile))
+        .digest('hex'),
+    ).toBe(before);
+
+    f.provider.mockClear();
+    expect((await f.run()).alreadyComplete).toBe(true);
+    expect(f.provider).not.toHaveBeenCalled();
+  });
   it.each(['local', `http:${'a'.repeat(64)}`])(
     'keeps an injected %s provider serial despite the HTTP setting',
     async (provider) => {
@@ -884,6 +938,102 @@ describe('published graph embedding job controller', () => {
       f.options().resources.nativeThreads,
     );
   });
+
+  it('embeds aliased published graph paths across generations (#4808)', async () => {
+    temporary = await createTempDir();
+    const root = await fs.realpath(temporary.dbPath);
+    const marker = 'issue-4808-new-content';
+    const repo = path.join(root, 'repo');
+    const worktree = path.join(root, 'worktree');
+    const home = path.join(root, 'home');
+    const homeAlias = path.join(root, 'home-alias');
+    const submitted: string[] = [];
+    const server = createServer(async (request, response) => {
+      const pieces: Buffer[] = [];
+      for await (const piece of request) pieces.push(Buffer.from(piece));
+      const { input } = JSON.parse(Buffer.concat(pieces).toString()) as { input: string[] };
+      submitted.push(...input);
+      response.setHeader('content-type', 'application/json');
+      response.end(
+        JSON.stringify({
+          data: input.map((_, index) => ({
+            index,
+            embedding: Array<number>(EMBEDDING_DIMS).fill(0.125),
+          })),
+        }),
+      );
+    });
+    await fs.mkdir(home);
+    await fs.symlink(home, homeAlias, process.platform === 'win32' ? 'junction' : 'dir');
+    vi.stubEnv('GITNEXUS_HOME', homeAlias);
+    vi.stubEnv('GITNEXUS_SHARED_STORE', '');
+    vi.stubEnv('GITNEXUS_LBUG_EXTENSION_INSTALL', 'auto');
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('Expected loopback endpoint');
+      vi.stubEnv('GITNEXUS_EMBEDDING_URL', `http://127.0.0.1:${address.port}`);
+      vi.stubEnv('GITNEXUS_EMBEDDING_MODEL', 'issue-4808');
+
+      await fs.mkdir(repo);
+      const git = (...args: string[]) =>
+        execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: 'pipe' }).trim();
+      git('init', '-q', '-b', 'main');
+      git('config', 'core.autocrlf', 'false');
+      git('config', 'commit.gpgSign', 'false');
+      git('config', 'user.name', 't');
+      git('config', 'user.email', 't@t');
+      await fs.writeFile(path.join(repo, 'source.ts'), 'export const original = 1;\n');
+      git('add', '-A');
+      git('commit', '-qm', 'fixture');
+      git('worktree', 'add', worktree, 'HEAD');
+
+      const options = {
+        embeddings: true,
+        embeddingsNodeLimit: 0,
+        skipFts: true,
+        skipAgentsMd: true,
+        skipSkills: true,
+      };
+      await runFullAnalysis(repo, options, { onProgress: () => {}, onLog: () => {} });
+      submitted.length = 0;
+      await runFullAnalysis(worktree, options, { onProgress: () => {}, onLog: () => {} });
+
+      const repoRegistration = (await listRegisteredRepos()).find((entry) => entry.path === repo);
+      const worktreeRegistration = (await listRegisteredRepos()).find(
+        (entry) => entry.path === worktree,
+      );
+      expect(repoRegistration).toBeDefined();
+      expect(worktreeRegistration).toBeDefined();
+      const repoPaths = getStoragePaths(repo, undefined, repoRegistration!.storagePath);
+      const worktreePaths = getStoragePaths(worktree, undefined, worktreeRegistration!.storagePath);
+      expect(repoPaths.lbugPath).toBe(worktreePaths.lbugPath);
+      const worktreeMeta = await loadMeta(worktreePaths.storagePath);
+      expect(worktreeMeta).toBeDefined();
+      const recordedGraphPath = path.resolve(
+        worktreePaths.storagePath,
+        worktreeMeta!.graphPath ?? 'lbug',
+      );
+      const requestedGraphPath = path.join(
+        await embeddingJobDirectory(path.dirname(path.resolve(worktreePaths.lbugPath))),
+        path.basename(worktreePaths.lbugPath),
+      );
+      if (process.platform !== 'win32') expect(recordedGraphPath).not.toBe(requestedGraphPath);
+      expect(await fs.realpath(recordedGraphPath)).toBe(await fs.realpath(requestedGraphPath));
+      expect(submitted).toEqual([]);
+
+      await fs.writeFile(path.join(worktree, 'source.ts'), `export const changed = '${marker}';\n`);
+      execFileSync('git', ['add', '-A'], { cwd: worktree, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-qm', 'change'], { cwd: worktree, stdio: 'pipe' });
+      submitted.length = 0;
+      await runFullAnalysis(worktree, options, { onProgress: () => {}, onLog: () => {} });
+      expect(submitted.some((text) => text.includes(marker))).toBe(true);
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close((error) => (error ? reject(error) : resolve())),
+      );
+    }
+  }, 240_000);
 
   it('refuses a symlink job root before writing metadata or requesting vectors', async () => {
     const f = await fixture(5);

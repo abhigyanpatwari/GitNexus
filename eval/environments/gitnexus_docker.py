@@ -147,22 +147,21 @@ class GitNexusDockerEnvironment(DockerEnvironment):
         cache_key = self._make_cache_key(repo_info)
         cache_path = self.cache_dir / cache_key
 
-        if cache_path.exists():
-            logger.info(f"Restoring GitNexus index from cache: {cache_key}")
-            self._restore_cache(cache_path)
+        if cache_path.is_dir() and self._restore_cache(cache_path):
             return
 
         logger.info("Running gitnexus analyze...")
-        skip_flag = "--skip-embeddings" if self.skip_embeddings else ""
-        result = self.execute({
-            "command": f"cd /testbed && npx gitnexus analyze . {skip_flag} 2>&1",
-            "timeout": self.gitnexus_timeout,
-        })
+        embeddings = "" if self.skip_embeddings else " --embeddings"
+        # mini-swe-agent's DockerEnvironment.execute reads only "command" from the action.
+        # Its keyword-only timeout controls the Docker subprocess.
+        result = self.execute(
+            {"command": f"cd /testbed && npx gitnexus analyze . --index-only{embeddings} 2>&1"},
+            timeout=self.gitnexus_timeout,
+        )
 
         if result.get("returncode", 1) != 0:
             output = result.get("output", "")
-            if "error" in output.lower() and "indexed" not in output.lower():
-                raise RuntimeError(f"gitnexus analyze failed: {output[-500:]}")
+            raise RuntimeError(f"gitnexus analyze failed: {output[-500:]}")
 
         self._save_cache(cache_path, repo_info)
 
@@ -329,14 +328,12 @@ class GitNexusDockerEnvironment(DockerEnvironment):
             if cache_path.exists():
                 shutil.rmtree(cache_path, ignore_errors=True)
 
-    def _restore_cache(self, cache_path: Path):
-        """Restore a cached GitNexus index into the container."""
+    def _restore_cache(self, cache_path: Path) -> bool:
+        """Return whether the archive was restored; the caller owns cold indexing."""
         try:
             cache_tarball = cache_path / "index.tar.gz"
-            if not cache_tarball.exists():
-                logger.warning("Cache tarball not found, re-indexing")
-                self._index_repository()
-                return
+            if not cache_tarball.is_file():
+                return False
 
             container_id = getattr(self, "_container_id", None) or getattr(self, "container_id", None)
             if container_id:
@@ -354,11 +351,15 @@ class GitNexusDockerEnvironment(DockerEnvironment):
                     ["docker", "cp", str(cache_tarball), f"{container_id}:/tmp/gitnexus-cache.tar.gz"],
                     check=True, capture_output=True,
                 )
-                self.execute({
-                    "command": f"cd {storage_path} && tar xzf /tmp/gitnexus-cache.tar.gz",
-                    "timeout": 30,
-                })
+                restored = self.execute(
+                    {"command": f"cd {storage_path} && tar xzf /tmp/gitnexus-cache.tar.gz"},
+                    timeout=30,
+                )
+                if restored.get("returncode") != 0:
+                    logger.warning("Failed to extract cached index, re-indexing")
+                    return False
                 logger.info("GitNexus index restored from cache")
+                return True
 
         except Exception as e:
             log_safe_exception(
@@ -368,7 +369,7 @@ class GitNexusDockerEnvironment(DockerEnvironment):
                 include_debug=is_debug_enabled(),
                 level="warning",
             )
-            self._index_repository()
+        return False
 
     def stop(self) -> dict:
         """Stop the container, shutting down eval-server first."""

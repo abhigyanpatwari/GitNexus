@@ -1,3 +1,4 @@
+import { hash } from 'node:crypto';
 import {
   chmodSync,
   readFileSync,
@@ -12,6 +13,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SupportedLanguages } from 'gitnexus-shared';
 import {
   _clearAnalyzerIdentityProcessCacheForTests,
+  analyzerIdentityArtifacts,
   resolveAnalyzerRunnerIdentity,
 } from '../../src/core/analyzer-identity.js';
 import { finalizeParseCacheIdentity } from '../../src/core/parse-cache-identity.js';
@@ -50,12 +52,14 @@ describe('parse cache artifact identity', () => {
     'src/core/tree-sitter/query.scm',
     'src/core/ingestion/languages/new-provider.ts',
     'src/core/ingestion/preprocess.ts',
+    'src/core/ingestion/utils/receiver-chain-codec.ts',
     'src/core/ingestion/workers/helper.ts',
     'src/core/ingestion/taint/guard-refinement.ts',
     'src/core/ingestion/taint/value-refinement.ts',
     'src/core/ingestion/languages/cobol/flow-source.ts',
     'node_modules/gitnexus-shared/src/index.ts',
     'node_modules/gitnexus-shared/dist/index.js',
+    'node_modules/@babel/parser/lib/index.js',
     'node_modules/tree-sitter-javascript/prebuilds/test/binding.node',
     'vendor/tree-sitter-proto/src/node-types.json',
   ])('invalidates for changed input bytes: %s', (relative) => {
@@ -192,6 +196,51 @@ describe('parse cache artifact identity', () => {
     expect(f.identity().pdg).not.toBe(next.pdg);
   });
 
+  it.each(['source', 'distribution'] as const)('revalidates grammar imports in %s mode', (kind) => {
+    const f = fixture(kind);
+    const pkg = f.manifest;
+    const original = f.identity();
+    f.write('package.json', JSON.stringify({ ...pkg, description: 'unrelated' }));
+    expect(f.identity()).toEqual(original);
+
+    const imports = {
+      ...pkg.imports,
+      '#vendor/tree-sitter-c': './vendor/tree-sitter-zig/bindings/node/index.js',
+    };
+    f.write('package.json', JSON.stringify({ ...pkg, imports }));
+    expect(() => finalizeParseCacheIdentity(f.moduleUrl, original, f.options)).toThrow(
+      /changed during analysis/,
+    );
+    const redirected = f.identity();
+    expect(redirected.base).not.toBe(original.base);
+    expect(redirected.pdg).toBe(original.pdg);
+    f.write('package.json', JSON.stringify(pkg));
+    expect(f.identity()).toEqual(original);
+  });
+
+  it.each(['tree-sitter-c', 'tree-sitter-swift'])(
+    'declines cache reuse when %s resolves outside the inventoried bindings',
+    (name) => {
+      const f = fixture();
+      // An optional grammar's directory can be absent while its alias still resolves.
+      if (name === 'tree-sitter-swift')
+        rmSync(path.join(f.root, 'vendor', name), { recursive: true });
+      f.write('other.js');
+      const imports = { ...f.manifest.imports, [`#vendor/${name}`]: './other.js' };
+      f.write('package.json', JSON.stringify({ ...f.manifest, imports }));
+      expect(f.resolve()).toMatchObject({
+        ok: false,
+        reason: expect.stringContaining('Unverified vendored grammar'),
+      });
+    },
+  );
+
+  it('declines cache reuse when an installed grammar has no binding entry', () => {
+    const f = fixture();
+    rmSync(path.join(f.root, 'vendor/tree-sitter-c/bindings/node/index.js'));
+    expect(f.resolve()).toMatchObject({ ok: false });
+  });
+
   it('detects worker-selection and native-fallback changes after an initial resolution', () => {
     const f = fixture();
     const initial = f.identity();
@@ -215,6 +264,69 @@ describe('parse cache artifact identity', () => {
     expect(reads).toBe(0);
   });
 
+  function bundledFixture() {
+    const f = fixture('distribution');
+    const worker = 'core/ingestion/workers/parse-worker.js';
+    const extra = 'storage/bundle-input.js';
+    const code = 'export const bundled = true;\n';
+    const receipt = {
+      bundle: hash('sha256', code),
+      inputs: { [worker]: hash('sha256', 'entry'), [extra]: hash('sha256', 'extra') },
+    };
+    f.write(`dist/${worker}`, 'entry');
+    f.write(`dist/${extra}`, 'extra');
+    f.write(
+      'dist/core/ingestion/workers/parse-worker.bundled.js',
+      `${code}// gitnexus-worker-receipt ${JSON.stringify(receipt)}\n`,
+    );
+    return { f, worker, extra };
+  }
+
+  it('rechecks bundled inputs inside and outside the parser inventory on a warm lookup', () => {
+    const { f, worker, extra } = bundledFixture();
+    const selected = () => {
+      const result = f.resolve();
+      if (result.ok === false) throw new Error(result.reason);
+      return path.basename(result.workerUrl.pathname);
+    };
+    expect(selected()).toBe('parse-worker.bundled.js');
+    expect(selected()).toBe('parse-worker.bundled.js');
+    // Only the receipt names this file. Its change must still invalidate selection.
+    f.write(`dist/${extra}`, 'other');
+    expect(selected()).toBe('parse-worker.js');
+    f.write(`dist/${extra}`, 'extra');
+    expect(selected()).toBe('parse-worker.bundled.js');
+    f.write(`dist/${worker}`, 'stale');
+    expect(selected()).toBe('parse-worker.js');
+    f.write(`dist/${worker}`, 'entry');
+    expect(selected()).toBe('parse-worker.bundled.js');
+  });
+
+  it('refuses publication when a rebuild changes a worker input during verification', () => {
+    const { f, worker } = bundledFixture();
+    const started = f.identity();
+    const snapshot = analyzerIdentityArtifacts.snapshotReadableFile;
+    let rebuilt = false;
+    const spy = vi
+      .spyOn(analyzerIdentityArtifacts, 'snapshotReadableFile')
+      .mockImplementation((file) => {
+        // The parser files have already been checked when the package walk starts.
+        if (!rebuilt && file.includes(`${path.sep}node_modules${path.sep}`)) {
+          rebuilt = true;
+          f.write(`dist/${worker}`, 'rebuilt');
+        }
+        return snapshot(file);
+      });
+    try {
+      expect(() => finalizeParseCacheIdentity(f.moduleUrl, started, f.options)).toThrow(
+        /changed during analysis/,
+      );
+      expect(rebuilt).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('reuses verified build and dependency bytes and rehashes each after a change', () => {
     const standalone = fixture();
     const analyzed = fixture();
@@ -224,8 +336,7 @@ describe('parse cache artifact identity', () => {
       f.write(
         'package.json',
         JSON.stringify({
-          name: 'gitnexus-fixture',
-          version: '1.0.0',
+          ...f.manifest,
           dependencies: { [dependency]: '1.0.0' },
         }),
       );
@@ -325,7 +436,8 @@ describe('parse cache artifact identity', () => {
     let mutated = false;
     const result = f.resolve({
       onHashedInput: (input) => {
-        if (!mutated && input.path.endsWith('core/ingestion/input.ts')) {
+        // `input.path` is the native path, so it uses `\` on Windows.
+        if (!mutated && input.path.replaceAll('\\', '/').endsWith('core/ingestion/input.ts')) {
           mutated = true;
           f.write('src/core/ingestion/input.ts', 'changed during read');
         }

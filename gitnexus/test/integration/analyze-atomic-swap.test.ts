@@ -101,7 +101,7 @@ import {
   closeLbug as poolClose,
 } from '../../src/core/lbug/pool-adapter.js';
 import { runWorkerAnalysis } from '../../src/server/analyze-worker-core.js';
-import type { WorkerMessage } from '../../src/server/analyze-worker.js';
+import type { WorkerMessage } from '../../src/core/analyze-worker-protocol.js';
 import { createTempDir } from '../helpers/test-db.js';
 import { seedEmbeddingsForFiles, stampEmbeddingCount } from '../helpers/embedding-seed.js';
 

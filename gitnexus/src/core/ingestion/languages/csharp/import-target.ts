@@ -20,7 +20,7 @@
  */
 
 import type { ParsedImport, WorkspaceIndex } from 'gitnexus-shared';
-import type { CSharpProjectConfig, CSharpNamespaceEvidence } from '../../language-config.js';
+import type { CSharpProjectConfig, CSharpNamespaceEvidence } from './project-scan.js';
 import { resolveCSharpImportInternal } from './import-helpers.js';
 import {
   getWorkspaceFileIndex,

@@ -1,6 +1,6 @@
 ## GitNexus vendor notice
 
-This runtime package uses upstream sources at [`b780e47fc780ddc8da13afa35a3f4ed5c157823d`](https://github.com/tree-sitter/tree-sitter-c/commit/b780e47fc780ddc8da13afa35a3f4ed5c157823d)
+This runtime package uses upstream sources at [`d15369af3cb6031badc69eb02c809f5894bd6234`](https://github.com/tree-sitter/tree-sitter-c/commit/d15369af3cb6031badc69eb02c809f5894bd6234)
 with Tree-sitter **0.25.1**. The copied C sources, scanner (where present),
 headers, node metadata and native binding source are upstream-identical.
 GitNexus preserves its synchronous CommonJS loader and hardened `binding.gyp`.

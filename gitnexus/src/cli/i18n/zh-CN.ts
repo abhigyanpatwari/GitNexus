@@ -1,3 +1,4 @@
+import { compactQueryZhCN } from './compact-query.js';
 import { en } from './en.js';
 
 type EnglishMessages = Record<keyof typeof en, string>;
@@ -116,6 +117,7 @@ export const zhCN = {
   'remove.failed': '移除 {{name}} 失败：{{message}}',
   'tool.noIndexed': 'GitNexus：未找到已索引仓库。请运行：gitnexus analyze',
   'tool.usage.query': '用法：gitnexus query [搜索词]  或  gitnexus query --query <文本>',
+  ...compactQueryZhCN,
   'tool.usage.context': '用法：gitnexus context <符号名> [--uid <uid>] [--file <路径>]',
   'tool.usage.impact':
     '用法：gitnexus impact <符号名> [--uid <uid>] [--file <路径>] [--kind <类型>] [--direction upstream|downstream]',
@@ -133,11 +135,21 @@ export const zhCN = {
   'tool.detectChanges.keywordCoverage': '调用兼容性检查不完整：{{examples}}',
   'tool.detectChanges.unmappedSource':
     '变更源码文件未映射到符号：{{files}}。请重建索引并检查 diff；仅重试可能无法解决符号缺失或源码范围不匹配。',
+  'tool.detectChanges.omittedUntracked':
+    '相对 HEAD 无已跟踪变更。scope "all" 只覆盖已跟踪路径；未跟踪的源码文件不在此 diff 中（请先暂存或单独审查）：{{files}}。',
+  'tool.detectChanges.omittedUntrackedScope':
+    'scope "all" 只覆盖已跟踪路径；未跟踪的源码文件不在此 diff 中（请先暂存或单独审查）：{{files}}。',
+  'tool.detectChanges.untrackedProbeFailed': '无法列出未跟踪的源码文件（git status 失败）。',
   'tool.detectChanges.truncated':
     '列表已截断：一个或多个结果列表未完整显示。计数涵盖全部已观测结果。',
   'tool.detectChanges.truncatedDegraded':
     '列表已截断：一个或多个结果列表未完整显示。本次运行不完整，因此计数为下限。',
+  'tool.detectChanges.processCoverageComplete': '流程覆盖：完整（记录的流程检测截断计数均为零）。',
+  'tool.detectChanges.processCoverageIncomplete': '流程覆盖不完整：流程检测触发了一个或多个限制。',
+  'tool.detectChanges.processCoverageUnknown':
+    '流程覆盖未知。请等待正在进行的分析完成后再重试。如果覆盖情况仍然未知，请重新运行 gitnexus analyze。',
   'tool.detectChanges.changesSummary': '变更：{{files}} 个文件，{{symbols}} 个符号',
+  'tool.detectChanges.routeConsumers': '受影响的 HTTP 调用方',
   'tool.detectChanges.affectedProcesses': '受影响流程：{{count}}',
   'tool.detectChanges.riskLevel': '风险等级：{{risk}}',
   'tool.detectChanges.unknownRisk': '未知',
@@ -263,6 +275,10 @@ export const zhCN = {
   'help.option.analyze.repairFts': '修复/重建搜索 FTS 索引，不执行完整重新分析',
   'help.option.analyze.embeddings':
     '启用语义搜索的嵌入生成（默认关闭）。可选 [limit] 覆盖 50,000 节点安全上限；传 0 可完全禁用上限。',
+  'help.option.analyze.sourceWorktree':
+    '从关联工作树读取源码并发布到目标分支索引（需同时指定 --branch 和 --index-only）',
+  'help.option.analyze.deferEmbeddings':
+    '先发布图，向量待后续单独执行 gitnexus embeddings sync 生成。用 --embeddings <上限> 设置节点数上限，超限时仅跳过向量生成。--embeddings 0 可取消上限。',
   'help.option.analyze.dropEmbeddings':
     '重建时删除现有嵌入。默认情况下，未传 `--embeddings` 的 `analyze` 会保留索引中已有嵌入。',
   'help.option.analyze.skills':
@@ -284,7 +300,7 @@ export const zhCN = {
   'help.option.analyze.shareWith':
     '加入同一仓库已注册检出的共享索引存储（名称或路径）；远程 URL 必须一致。克隆会自动加入同源克隆的存储；此选项显式指定存储，并清除 --no-share 的退出设置。',
   'help.option.analyze.noShare':
-    '仅限克隆：离开共享索引存储，重新索引到 <repo>/.gitnexus，并在使用 --share-with 之前不再自动加入同源克隆（链接工作树始终共享；请改用 GITNEXUS_SHARED_STORE=off）',
+    '仅限克隆：离开共享索引存储，重新索引到 <repo>/.gitnexus，并在使用 --share-with 之前不再自动加入同源克隆。要禁用链接工作树的共享，请设置 GITNEXUS_SHARED_STORE=off。以 “gitnexus temporary index source” 为原因锁定的工作树不会单独触发自动共享。',
   'help.option.verbose': '启用详细输出',
   'help.option.analyze.maxFileSize':
     '跳过大于该值的文件（KB）。默认：512。硬上限：32768（tree-sitter 限制）。',
@@ -341,6 +357,8 @@ export const zhCN = {
   'help.option.wiki.timeout': 'LLM 请求超时时间（秒，默认：禁用）',
   'help.option.wiki.retries': '每个请求的最大 LLM 重试次数（默认：3）',
   'help.option.wiki.maxCompletionTokens': '每次 LLM 请求的最大 completion token 数（默认：16384）',
+  'help.option.wiki.contextWindow':
+    '用于裁剪 Wiki 提示词的模型上下文窗口大小（token 数，默认：128000）',
   'help.option.wiki.allowInsecureConnection':
     '允许 http:// LLM base URL 使用的精确主机（逗号分隔；推荐使用 HTTPS）',
   'help.option.wiki.gist': '生成后发布 Wiki 为公开 GitHub Gist',
@@ -357,6 +375,8 @@ export const zhCN = {
   'help.option.context.uid': '直接符号 UID（零歧义查找）',
   'help.option.context.file': '用于消除常见名称歧义的文件路径',
   'help.option.context.limit': '最多返回的调用者/被调用者/流程数',
+  'help.option.context.compact': '预览上下文及省略数量（默认每组 3 项）。--content 优先。',
+  'tool.context.full': '省略 --compact 和 --limit 以查看完整上下文。',
   'help.option.query.flag': '搜索词（位置参数的别名）',
   'help.option.impact.kind': '用于消除常见名称歧义的类型过滤（如 Function、Class、Method）',
   'help.option.impact.direction': 'upstream（依赖它的项）或 downstream（它依赖的项）',
@@ -382,6 +402,9 @@ export const zhCN = {
   'help.option.evalServer.host':
     '绑定地址或可解析的主机名（默认：127.0.0.1；非回环绑定需要 GITNEXUS_AUTH_TOKEN；主机名解析为 IPv4）',
   'help.option.evalServer.idleTimeout': '空闲 N 秒后自动关闭（0 = 禁用）',
+  'help.option.embeddings.sync.branch': '选择该分支已发布的索引',
+  'help.option.embeddings.sync.generation': '仅为指定的已发布图版本生成向量',
+  'help.option.embeddings.sync.nodeLimit': '对指定的待补齐图版本应用节点上限，0 表示无限额',
   'help.option.embeddings.install.cuda':
     '同时下载 CUDA GPU 二进制文件（运行 onnxruntime-node 的 NuGet postinstall；代理后请设置 GLOBAL_AGENT_HTTPS_PROXY）',
   'help.option.embeddings.install.force': '即使嵌入组件已可解析，也强制安装到运行时目录',
@@ -390,6 +413,10 @@ export const zhCN = {
     '跳过通配符服务匹配，仅按契约 ID 精确匹配建立跨仓链接（清单声明的链接仍然生效）',
   'help.option.group.sync.verbose': '显示额外的同步诊断信息',
   'help.option.status.json': '输出机器可读的索引和分析器来源信息',
+  'help.option.status.compact': '预览索引提交、搜索能力和运行器状态。--json 优先。',
+  'status.compact.select':
+    '运行 gitnexus list，再将 example 替换为已注册名称并运行 gitnexus status --compact --repo example。',
+  'status.compact.full': '在检出目录中运行 gitnexus status --json 查看工作树状态和来源信息。',
   'help.option.json': 'JSON 输出',
   'help.option.group.impact.target': '要分析的符号或文件名',
   'help.option.group.impact.repo': 'group.yaml 中的成员路径（如 app/backend），不是已索引仓库名称',

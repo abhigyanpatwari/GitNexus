@@ -15,11 +15,13 @@ import {
   type TypeRef,
 } from 'gitnexus-shared';
 import { createEagerImportVisibility } from 'gitnexus-shared';
+import { kotlinArityCompatibility } from '../../../src/core/ingestion/languages/kotlin/arity.js';
 import { resolveReferenceSites } from '../../../src/core/ingestion/resolve-references.js';
 import type { ScopeResolutionIndexes } from '../../../src/core/ingestion/model/scope-resolution-indexes.js';
 import { createKnowledgeGraph } from '../../../src/core/graph/graph.js';
 import { createSemanticModel } from '../../../src/core/ingestion/model/semantic-model.js';
 import { buildGraphNodeLookup } from '../../../src/core/ingestion/scope-resolution/graph-bridge/node-lookup.js';
+import { emitUniqueNamePropertyAccesses } from '../../../src/core/ingestion/scope-resolution/passes/unique-name-properties.js';
 import { emitReceiverBoundCalls } from '../../../src/core/ingestion/scope-resolution/passes/receiver-bound-calls.js';
 import { resolveCompoundReceiverClass } from '../../../src/core/ingestion/scope-resolution/passes/compound-receiver.js';
 import { buildWorkspaceResolutionIndex } from '../../../src/core/ingestion/scope-resolution/workspace-index.js';
@@ -715,6 +717,51 @@ describe('resolveReferenceSites', () => {
     expect(result.referenceIndex.bySourceScope.get('scope:call')?.[0]?.toDef).toBe('def:User.save');
   });
 
+  it('forwards Kotlin argument binding metadata to the registry arity filter', () => {
+    const owner = mkDef({ nodeId: 'User', type: 'Class', qualifiedName: 'User' });
+    const method = mkDef({
+      nodeId: 'User.save',
+      type: 'Method',
+      ownerId: 'User',
+      qualifiedName: 'User.save',
+      requiredParameterCount: 1,
+      variadicParameter: {
+        index: 0,
+        name: 'xs',
+        requiredAfter: ['done'],
+        trailingLambdaName: 'done',
+      },
+    });
+    const scope = mkScope({
+      id: 'scope:call',
+      parent: null,
+      typeBindings: { user: typeRef('User', 'scope:call') },
+    });
+    const shared: ReferenceSite = {
+      name: 'save',
+      atRange: range(1, 0, 1, 4),
+      inScope: scope.id,
+      kind: 'call',
+      explicitReceiver: { name: 'user' },
+      arity: 2,
+      spreadArguments: { count: 1, firstPositional: 0 },
+    };
+    const sites: ReferenceSite[] = [
+      { ...shared, namedArguments: ['done'] },
+      { ...shared, atRange: range(2, 0, 2, 4), hasTrailingLambda: true },
+      { ...shared, atRange: range(3, 0, 3, 4) },
+    ];
+    const result = resolveReferenceSites({
+      scopes: makeIndexes([scope], [owner], sites),
+      ownedMembersByOwner: () => [method],
+      providers: { arityCompatibility: (callsite, def) => kotlinArityCompatibility(def, callsite) },
+    });
+    expect(result.stats).toEqual({ sitesProcessed: 3, referencesEmitted: 2, unresolved: 1 });
+    expect(
+      result.referenceIndex.bySourceScope.get(scope.id)?.map((ref) => ref.atRange.startLine),
+    ).toEqual([1, 2]);
+  });
+
   it('threads providers.arityCompatibility through to filter hook-provided overloads', () => {
     const userClass = mkDef({ nodeId: 'def:User', type: 'Class', qualifiedName: 'User' });
     const saveOne = mkDef({
@@ -761,5 +808,53 @@ describe('resolveReferenceSites', () => {
     expect(result.referenceIndex.bySourceScope.get('scope:call')?.[0]?.toDef).toBe(
       'def:User.save#1',
     );
+  });
+});
+
+describe('shared property candidates across reference sites', () => {
+  it('checks enum eligibility once per property across repeated foreign-name reads', () => {
+    const count = 64;
+    const graph = createKnowledgeGraph();
+    const module = mkScope({ id: 'reader', parent: null, filePath: 'reader.ts' });
+    const sites: ReferenceSite[] = Array.from({ length: count }, (_, line) => ({
+      name: 'shared',
+      kind: 'read',
+      inScope: module.id,
+      atRange: range(line, 0, line, 10),
+      explicitReceiver: { name: 'obj' },
+    }));
+    const eligibilityReads = Array<number>(count).fill(0);
+    const definitions = Array.from({ length: count }, (_, i) => ({
+      id: `Property:owner${i}.js:shared`,
+      filePath: `owner${i}.js`,
+      fromReturnShape: false,
+      get enumMember() {
+        eligibilityReads[i]++;
+        return false;
+      },
+    }));
+    const result = emitUniqueNamePropertyAccesses(
+      graph,
+      makeIndexes([module], [], sites),
+      [
+        {
+          filePath: module.filePath,
+          moduleScope: module.id,
+          scopes: [module],
+          parsedImports: [],
+          localDefs: [],
+          referenceSites: sites,
+        },
+      ],
+      new Map(),
+      new Set(),
+      undefined,
+      new Map([['shared', definitions]]),
+      true,
+      undefined,
+      true,
+    );
+    expect(result).toMatchObject({ emitted: 0, crossLanguageOnly: count });
+    expect(eligibilityReads).toEqual(Array<number>(count).fill(1));
   });
 });

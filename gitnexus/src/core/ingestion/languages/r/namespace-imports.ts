@@ -43,7 +43,7 @@ import type { ParsedFile, ParsedImport, SymbolDefinition } from 'gitnexus-shared
 import type { RNamespaceInfo, RPackageConfig } from './package-config.js';
 import { unescapeRString } from './export-pattern.js';
 import { rBareName } from './bare-name.js';
-import { resolveRNamedImport } from './import-target.js';
+import type { resolveRNamedImport } from './import-target.js';
 
 /** One `importFrom(pkg, name)` pair, in NAMESPACE file order. */
 export interface RNamespaceImportFromEntry {
@@ -964,6 +964,7 @@ interface CallerPlan {
 export function populateRNamespaceImports(
   parsedFiles: ParsedFile[],
   ctx: { readonly resolutionConfig?: unknown },
+  resolveNamedImport: typeof resolveRNamedImport,
 ): void {
   const cfg = (ctx.resolutionConfig as RPackageConfig | null | undefined) ?? null;
   if (cfg === null || cfg.packages.size === 0) return;
@@ -1046,9 +1047,7 @@ export function populateRNamespaceImports(
       for (const spelling of spellingsByPackage.get(pkg)?.get(name) ?? [name]) {
         // `null` means the name can never bind. A synthesised import for it would stay unresolved
         // yet count as an explicit name claim, suppressing the documented `global-name-fallback`.
-        // (Importing the resolver forms a cycle with languages/r/import-target.ts; every use is deferred
-        // to call time, so it is safe at runtime.)
-        if (resolveRNamedImport(cfg, pkg, spelling, parsedFiles) === null) continue;
+        if (resolveNamedImport(cfg, pkg, spelling, parsedFiles) === null) continue;
         synthesised.push({
           kind: 'named',
           localName: spelling,

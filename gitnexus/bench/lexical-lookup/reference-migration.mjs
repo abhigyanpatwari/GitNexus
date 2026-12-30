@@ -7,6 +7,7 @@ import tsGrammar from 'tree-sitter-typescript';
 import jsGrammar from 'tree-sitter-javascript';
 import {
   assertReferenceAdditionReceipt,
+  assertSemanticNodes,
   expectedReferenceAdditions,
 } from '../lib/reference-additions.mjs';
 
@@ -41,13 +42,13 @@ function referenceSite(edge) {
   }
   const match = /^:(0|[1-9]\d*):(0|[1-9]\d*)(?::(0|[1-9]\d*):(0|[1-9]\d*))?$/.exec(tail);
   if (!match) return;
-  const coordinates = match
-    .slice(1)
-    .filter((v) => v !== undefined)
-    .map(Number);
+  const coordinates = match.slice(1).filter(Boolean).map(Number);
   if (!coordinates.every(Number.isSafeInteger)) return;
   const [line, col, endLine, endCol] = coordinates;
-  if (line < 1 || (endLine !== undefined && (endLine < line || (endLine === line && endCol < col))))
+  if (
+    line < 1 ||
+    (coordinates.length === 4 && (endLine < line || (endLine === line && endCol < col)))
+  )
     return;
   return { pointId: `${prefix}${access}:${line}:${col}`, line, col, endLine, endCol, access };
 }
@@ -120,7 +121,7 @@ function sitesAt(source, file, line, col) {
 
 /** Compare exact graphs with independently checked reference changes on pinned corpora. */
 export function assertGraphParity(before, after, repo, revision) {
-  assert.deepEqual(after.graph.nodes, before.graph.nodes, 'Semantic nodes differ');
+  assertSemanticNodes(revision, before.graph.nodes, after.graph.nodes);
   if (
     before.graph.edges.count === after.graph.edges.count &&
     before.graph.edges.sha256 === after.graph.edges.sha256
@@ -158,6 +159,18 @@ export function assertGraphParity(before, after, repo, revision) {
   return verifySpanMigration(before, after, repo, oldGraph, newGraph);
 }
 
+export function assertReferenceRemovals(revision, removals) {
+  // The old extractor attributed callbacks to the variables holding timer
+  // handles. Only the audited DEFINES edges may disappear with those nodes.
+  const timers = new Set(expectedReferenceAdditions(revision)?.removedTimerDefinitions);
+  for (const row of removals) {
+    const edge = JSON.parse(row);
+    if (edge.type === 'DEFINES' && timers.delete(edge.id)) continue;
+    assert(REFERENCE_TYPES.has(edge.type), `Removed a non-reference relationship: ${row}`);
+  }
+  assert.equal(timers.size, 0, 'Missing expected timer definition removals');
+}
+
 function verifyReferenceAdditions(before, after, revision, oldGraph, newGraph) {
   const remaining = new Set(oldGraph.edges);
   assert.equal(remaining.size, oldGraph.edges.length, 'Duplicate baseline graph row');
@@ -175,12 +188,7 @@ function verifyReferenceAdditions(before, after, revision, oldGraph, newGraph) {
   // A fix can also drop a wrong reference. The manifest pins the exact rows,
   // so any other removed or changed relationship still fails the receipt.
   const removals = [...remaining];
-  for (const row of removals) {
-    assert(
-      REFERENCE_TYPES.has(JSON.parse(row).type),
-      `Removed a non-reference relationship: ${row}`,
-    );
-  }
+  assertReferenceRemovals(revision, removals);
   const receipt = {
     version: 1,
     mode: 'added-references',

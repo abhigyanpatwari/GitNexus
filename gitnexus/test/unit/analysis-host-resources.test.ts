@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import {
   analysisMayEmbed,
+  analysisMayExportLegacyVectors,
   resolveHostAnalysisResources,
 } from '../../src/core/analysis-host-resources.js';
 
@@ -41,13 +42,77 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllEnvs());
 
 it('reserves local model capacity only for invocations that may embed', () => {
-  expect(resolveHostAnalysisResources({ includeEmbeddings: false }).embedding.modelBytes).toBe(0);
-  expect(resolveHostAnalysisResources({ includeEmbeddings: true }).embedding.modelBytes).toBe(
-    2048 * 1024 ** 2,
-  );
+  const idle = resolveHostAnalysisResources({ includeEmbeddings: false });
+  expect(idle.embedding.modelBytes).toBe(0);
+  expect(idle.embedding.vectorPoolBytes).toBe(0);
+  expect(idle.embedding.queueBytes).toBe(0);
+  expect(idle.embedding.reservedBytes).toBe(0);
+  const local = resolveHostAnalysisResources({ includeEmbeddings: true });
+  expect(local.embedding.modelBytes).toBe(2048 * 1024 ** 2);
+  expect(local.embedding.vectorPoolBytes).toBeGreaterThan(0);
+  expect(local.embedding.reservedBytes).toBeGreaterThan(local.mainHeapMb * 1024 ** 2);
   vi.stubEnv('GITNEXUS_EMBEDDING_URL', 'http://localhost:1234/v1');
   vi.stubEnv('GITNEXUS_EMBEDDING_MODEL', 'remote');
   expect(resolveHostAnalysisResources({ includeEmbeddings: true }).embedding.modelBytes).toBe(0);
+});
+
+it('reserves native export capacity without model or queue for a deferred legacy graph', async () => {
+  mocks.loadMeta.mockResolvedValue({ stats: { embeddings: 0 } });
+  const includeEmbeddings = await analysisMayEmbed('/repo', { deferEmbeddings: true, force: true });
+  const includeVectorExport = await analysisMayExportLegacyVectors('/repo', {});
+  const budget = resolveHostAnalysisResources({
+    includeEmbeddings,
+    includeVectorExport,
+  });
+  expect(budget.embedding.vectorPoolBytes).toBeGreaterThan(0);
+  expect(budget.embedding.modelBytes).toBe(0);
+  expect(budget.embedding.queueBytes).toBe(0);
+  expect(budget.embedding.reservedBytes).toBeGreaterThan(0);
+  mocks.loadMeta.mockResolvedValue(null);
+  const fresh = resolveHostAnalysisResources({
+    includeEmbeddings: await analysisMayEmbed('/repo', { deferEmbeddings: true }),
+    includeVectorExport: await analysisMayExportLegacyVectors('/repo', {}),
+  });
+  expect(fresh.embedding.vectorPoolBytes).toBe(0);
+  expect(fresh.embedding.reservedBytes).toBe(0);
+});
+
+it('does not reserve legacy vector export pool when a separate legacy source already exists', async () => {
+  mocks.loadMeta.mockResolvedValue({
+    legacyVectorSource: { graphPath: '/repo/.gitnexus/lbug' },
+    stats: { embeddings: 12 },
+  });
+  const includeEmbeddings = await analysisMayEmbed('/repo', { deferEmbeddings: true });
+  const includeVectorExport = await analysisMayExportLegacyVectors('/repo', {});
+  expect(includeEmbeddings).toBe(false);
+  expect(includeVectorExport).toBe(false);
+  const budget = resolveHostAnalysisResources({
+    includeEmbeddings,
+    includeVectorExport,
+  });
+  expect(budget.embedding.vectorPoolBytes).toBe(0);
+  expect(budget.embedding.modelBytes).toBe(0);
+  expect(budget.embedding.queueBytes).toBe(0);
+});
+
+it('ignores embedding thread configuration for a deferred legacy export', async () => {
+  vi.stubEnv('GITNEXUS_EMBEDDING_THREADS', '2');
+  mocks.loadMeta.mockResolvedValue({ stats: { embeddings: 1 } });
+  const request = {
+    includeEmbeddings: await analysisMayEmbed('/repo', { embeddings: true, deferEmbeddings: true }),
+    includeVectorExport: await analysisMayExportLegacyVectors('/repo', {}),
+  };
+  const budget = resolveHostAnalysisResources(request);
+  // Deferral does not read GITNEXUS_EMBEDDING_THREADS; native threads use the default cap.
+  expect(budget.embedding.nativeThreads).toBe(4);
+  expect(budget.embedding.vectorPoolBytes).toBeGreaterThan(0);
+  expect(budget.embedding.modelBytes).toBe(0);
+  // A malformed or over-limit thread value must not fail admission during deferral,
+  // since no embedding generation runs.
+  vi.stubEnv('GITNEXUS_EMBEDDING_THREADS', '17');
+  expect(() => resolveHostAnalysisResources(request)).not.toThrow();
+  vi.stubEnv('GITNEXUS_EMBEDDING_THREADS', 'not-a-number');
+  expect(() => resolveHostAnalysisResources(request)).not.toThrow();
 });
 
 it("charges each worker the main heap when this process's flags leave its cap unenforced", () => {
@@ -144,6 +209,69 @@ it.each([
   },
 );
 
+it('admits only the native export pool for a plain legacy refresh without embeddings', async () => {
+  mocks.loadMeta.mockResolvedValue({ stats: { embeddings: 1 } });
+  const includeEmbeddings = await analysisMayEmbed('/repo', {});
+  expect(includeEmbeddings).toBe(false);
+  const includeVectorExport = await analysisMayExportLegacyVectors('/repo', {});
+  expect(includeVectorExport).toBe(true);
+  vi.stubEnv('GITNEXUS_EMBEDDING_THREADS', 'not-a-number');
+  const budget = resolveHostAnalysisResources({ includeEmbeddings, includeVectorExport });
+  expect(budget.embedding.vectorPoolBytes).toBeGreaterThan(0);
+  expect(budget.embedding.modelBytes).toBe(0);
+  expect(budget.embedding.queueBytes).toBe(0);
+  expect(budget.embedding.reservedBytes).toBeGreaterThan(0);
+
+  mocks.loadMeta.mockResolvedValue({ graphGeneration: { id: 'a'.repeat(32) } });
+  expect(await analysisMayExportLegacyVectors('/repo', {})).toBe(false);
+  mocks.loadMeta.mockResolvedValue({
+    stats: { embeddings: 1 },
+    legacyVectorSource: { path: 'vectors' },
+  });
+  expect(await analysisMayExportLegacyVectors('/repo', {})).toBe(false);
+  mocks.loadMeta.mockResolvedValue({ stats: { embeddings: 1 } });
+  expect(await analysisMayExportLegacyVectors('/repo', { dropEmbeddings: true })).toBe(false);
+  mocks.loadMeta.mockResolvedValue(null);
+  expect(await analysisMayExportLegacyVectors('/repo', {})).toBe(false);
+});
+
+it('keeps a fresh watch heap admissible when a config reload sees the first graph', async () => {
+  const options = { branch: 'release', watch: true };
+  const request = { totalMb: 12288, workers: 1, includeEmbeddings: false };
+  const initial = resolveHostAnalysisResources({
+    ...request,
+    includeVectorExport: await analysisMayExportLegacyVectors('/repo', options),
+  });
+  mocks.loadMeta.mockResolvedValue({ stats: { embeddings: 0 } });
+  const reload = resolveHostAnalysisResources({
+    ...request,
+    mainHeapMb: initial.mainHeapMb,
+    includeVectorExport: await analysisMayExportLegacyVectors('/repo', options),
+  });
+  expect(reload.embedding.vectorPoolBytes).toBeGreaterThan(0);
+  expect(reload.embedding.modelBytes).toBe(0);
+  expect(reload.embedding.queueBytes).toBe(0);
+
+  mocks.loadMeta.mockResolvedValue({ graphGeneration: { id: 'a'.repeat(32) } });
+  expect(await analysisMayExportLegacyVectors('/repo', options)).toBe(false);
+});
+
+it.each([false, true])(
+  'reserves native export without model work for a zero-count legacy graph (force=%s)',
+  async (force) => {
+    mocks.loadMeta.mockResolvedValue({ stats: { embeddings: 0 } });
+    vi.stubEnv('GITNEXUS_EMBEDDING_THREADS', 'not-a-number');
+    const options = { force, branch: 'release' };
+    const budget = resolveHostAnalysisResources({
+      includeEmbeddings: await analysisMayEmbed('/repo', options),
+      includeVectorExport: await analysisMayExportLegacyVectors('/repo', options),
+    });
+    expect(budget.embedding.vectorPoolBytes).toBeGreaterThan(0);
+    expect(budget.embedding.modelBytes).toBe(0);
+    expect(budget.embedding.queueBytes).toBe(0);
+  },
+);
+
 it('keeps plain preservation free of model work and lets explicit drop abandon retries', async () => {
   mocks.loadMeta.mockResolvedValue({ stats: { embeddings: 100 } });
   expect(await analysisMayEmbed('/repo', {})).toBe(false);
@@ -151,3 +279,16 @@ it('keeps plain preservation free of model work and lets explicit drop abandon r
   expect(await analysisMayEmbed('/repo', { dropEmbeddings: true })).toBe(false);
   expect(await analysisMayEmbed('/repo', { dropEmbeddings: true, embeddings: true })).toBe(true);
 });
+
+it.each([{}, { stats: { embeddings: 0 } }])(
+  'admits the vector export pool for a deferred legacy rebuild with unverified counts: %o',
+  async (meta) => {
+    mocks.loadMeta.mockResolvedValue(meta);
+    expect(await analysisMayEmbed('/repo', { force: true, deferEmbeddings: true })).toBe(false);
+    expect(await analysisMayExportLegacyVectors('/repo')).toBe(true);
+    mocks.loadMeta.mockResolvedValue({ ...meta, graphGeneration: { id: 'a'.repeat(32) } });
+    expect(await analysisMayExportLegacyVectors('/repo')).toBe(false);
+    mocks.loadMeta.mockResolvedValue(null);
+    expect(await analysisMayExportLegacyVectors('/repo')).toBe(false);
+  },
+);

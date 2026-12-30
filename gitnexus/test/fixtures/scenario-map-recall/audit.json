@@ -3,68 +3,68 @@
   "method": "Independently generated callback candidates; source review of setup, helper targets, fixture paths, inputs and assertions. Hand-adjudicated subset, not an exhaustive semantic oracle.",
   "positives": [
     {
-      "a": "test/integration/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: Kotlin > detects User class with save and getName methods",
-      "b": "test/integration/resolvers/kotlin.test.ts#Kotlin cross-file binding propagation > detects User class with save and getName methods",
+      "a": "tools/compiler-conformance/kotlin/test/resolution/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: Kotlin > detects User class with save and getName methods",
+      "b": "tools/compiler-conformance/kotlin/test/resolution/kotlin.test.ts#Kotlin cross-file binding propagation > detects User class with save and getName methods",
       "category": "integration-same-fixture",
       "basis": "Same fixture directory or shared PipelineResult, identical runPipelineFromRepo setup and matching assertions. CROSS_FILE_FIXTURES resolves to the same directory through both definitions."
     },
     {
-      "a": "test/integration/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: JavaScript > detects User class with save and getName methods",
-      "b": "test/integration/resolvers/javascript.test.ts#JavaScript cross-file binding propagation > detects User class with save and getName methods",
+      "a": "tools/compiler-conformance/javascript/test/resolution/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: JavaScript > detects User class with save and getName methods",
+      "b": "tools/compiler-conformance/javascript/test/resolution/javascript.test.ts#JavaScript cross-file binding propagation > detects User class with save and getName methods",
       "category": "integration-same-fixture",
       "basis": "Same fixture directory or shared PipelineResult, identical runPipelineFromRepo setup and matching assertions. CROSS_FILE_FIXTURES resolves to the same directory through both definitions."
     },
     {
-      "a": "test/integration/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: PHP > detects User class with save and getName methods",
-      "b": "test/integration/resolvers/php.test.ts#PHP cross-file binding propagation > detects User class with save and getName methods",
+      "a": "tools/compiler-conformance/php/test/resolution/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: PHP > detects User class with save and getName methods",
+      "b": "tools/compiler-conformance/php/test/resolution/php.test.ts#PHP cross-file binding propagation > detects User class with save and getName methods",
       "category": "integration-same-fixture",
       "basis": "Same fixture directory or shared PipelineResult, identical runPipelineFromRepo setup and matching assertions. CROSS_FILE_FIXTURES resolves to the same directory through both definitions."
     },
     {
-      "a": "test/integration/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: Rust > resolves u.save() in process() to User#save via cross-file return type",
-      "b": "test/integration/resolvers/rust.test.ts#Rust cross-file binding propagation > resolves u.save() in process() to User#save via cross-file return type propagation",
+      "a": "tools/compiler-conformance/rust/test/resolution/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: Rust > resolves u.save() in process() to User#save via cross-file return type",
+      "b": "tools/compiler-conformance/rust/product/rust.ts#Rust cross-file binding propagation > resolves u.save() in process() to User#save via cross-file return type propagation",
       "category": "integration-same-fixture",
       "basis": "Same fixture directory or shared PipelineResult, identical runPipelineFromRepo setup and matching assertions. CROSS_FILE_FIXTURES resolves to the same directory through both definitions."
     },
     {
-      "a": "test/integration/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: Ruby > resolves user.save in process() to User#save via cross-file return type",
-      "b": "test/integration/resolvers/ruby.test.ts#Ruby cross-file binding propagation > resolves user.save in process to User#save via cross-file propagation",
+      "a": "test/fixtures/scenario-map-recall/retired-ruby-cross-file.ts#Phase 9 \u2014 Cross-File Call-Result Binding: Ruby > resolves user.save in process() to User#save via cross-file return type",
+      "b": "tools/compiler-conformance/ruby/test/resolution/ruby.test.ts#Ruby cross-file binding propagation > resolves user.save in process to User#save via cross-file propagation",
       "category": "integration-same-fixture",
       "basis": "Same fixture directory or shared PipelineResult, identical runPipelineFromRepo setup and matching assertions. CROSS_FILE_FIXTURES resolves to the same directory through both definitions."
     },
     {
-      "a": "test/integration/resolvers/rust-scope.test.ts#Rust scope: impl block method classification > classifies save as a function owned by User (HAS_METHOD edge)",
-      "b": "test/integration/resolvers/rust-scope.test.ts#Rust scope: impl block method classification > emits HAS_METHOD edge from User to save",
+      "a": "tools/compiler-conformance/rust/product/scope.ts#Rust scope: impl block method classification > classifies save as a function owned by User (HAS_METHOD edge)",
+      "b": "tools/compiler-conformance/rust/product/scope.ts#Rust scope: impl block method classification > emits HAS_METHOD edge from User to save",
       "category": "integration-same-fixture",
       "basis": "Same fixture directory or shared PipelineResult, identical runPipelineFromRepo setup and matching assertions. CROSS_FILE_FIXTURES resolves to the same directory through both definitions."
     },
     {
-      "a": "test/integration/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: Kotlin > resolves u.save() in run() to User#save via cross-file return type",
-      "b": "test/integration/resolvers/kotlin.test.ts#Kotlin cross-file binding propagation > resolves u.save() in run() to User#save via cross-file return type propagation",
+      "a": "tools/compiler-conformance/kotlin/test/resolution/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: Kotlin > resolves u.save() in run() to User#save via cross-file return type",
+      "b": "tools/compiler-conformance/kotlin/test/resolution/kotlin.test.ts#Kotlin cross-file binding propagation > resolves u.save() in run() to User#save via cross-file return type propagation",
       "category": "integration-same-fixture",
       "basis": "Same fixture directory or shared PipelineResult, identical runPipelineFromRepo setup and matching assertions. CROSS_FILE_FIXTURES resolves to the same directory through both definitions."
     },
     {
-      "a": "test/integration/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: Python > resolves u.save() in run() to User#save via cross-file return type",
-      "b": "test/integration/resolvers/python.test.ts#Python cross-file binding propagation > resolves u.save() in run() to User#save via cross-file return type propagation",
+      "a": "test/fixtures/scenario-map-recall/retired-python-cross-file.ts#Phase 9 \u2014 Cross-File Call-Result Binding: Python > resolves u.save() in run() to User#save via cross-file return type",
+      "b": "test/fixtures/scenario-map-recall/retired-python-cross-file.ts#Python cross-file binding propagation > resolves u.save() in run() to User#save via cross-file return type propagation",
       "category": "integration-same-fixture",
       "basis": "Same fixture directory or shared PipelineResult, identical runPipelineFromRepo setup and matching assertions. CROSS_FILE_FIXTURES resolves to the same directory through both definitions."
     },
     {
-      "a": "test/integration/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: JavaScript > resolves u.save() in run() to User#save via cross-file return type",
-      "b": "test/integration/resolvers/javascript.test.ts#JavaScript cross-file binding propagation > resolves u.save() in run() to User#save via cross-file return type propagation",
+      "a": "tools/compiler-conformance/javascript/test/resolution/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: JavaScript > resolves u.save() in run() to User#save via cross-file return type",
+      "b": "tools/compiler-conformance/javascript/test/resolution/javascript.test.ts#JavaScript cross-file binding propagation > resolves u.save() in run() to User#save via cross-file return type propagation",
       "category": "integration-same-fixture",
       "basis": "Same fixture directory or shared PipelineResult, identical runPipelineFromRepo setup and matching assertions. CROSS_FILE_FIXTURES resolves to the same directory through both definitions."
     },
     {
-      "a": "test/integration/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: C++ > detects User class with save and get_name methods",
-      "b": "test/integration/resolvers/cpp.test.ts#C++ cross-file binding propagation > detects User class with save and get_name methods",
+      "a": "tools/compiler-conformance/cpp/test/resolution/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: C++ > detects User class with save and get_name methods",
+      "b": "tools/compiler-conformance/cpp/test/resolution/cpp.test.ts#C++ cross-file binding propagation > detects User class with save and get_name methods",
       "category": "integration-same-fixture",
       "basis": "Same fixture directory or shared PipelineResult, identical runPipelineFromRepo setup and matching assertions. CROSS_FILE_FIXTURES resolves to the same directory through both definitions."
     },
     {
-      "a": "test/integration/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: Ruby > detects User class with save and get_name methods",
-      "b": "test/integration/resolvers/ruby.test.ts#Ruby cross-file binding propagation > detects User class with save and get_name methods",
+      "a": "test/fixtures/scenario-map-recall/retired-ruby-cross-file.ts#Phase 9 \u2014 Cross-File Call-Result Binding: Ruby > detects User class with save and get_name methods",
+      "b": "tools/compiler-conformance/ruby/test/resolution/ruby.test.ts#Ruby cross-file binding propagation > detects User class with save and get_name methods",
       "category": "integration-same-fixture",
       "basis": "Same fixture directory or shared PipelineResult, identical runPipelineFromRepo setup and matching assertions. CROSS_FILE_FIXTURES resolves to the same directory through both definitions."
     },
@@ -82,7 +82,7 @@
     },
     {
       "a": "test/unit/extract-element-type-from-string.test.ts#extractElementTypeFromString > edge cases \u2014 return undefined > bare [] prefix with spaces only \u2192 undefined",
-      "b": "test/unit/shared-type-extractors.test.ts#extractElementTypeFromString > returns undefined for just brackets: []",
+      "b": "test/fixtures/scenario-map-recall/retired-element-type.ts#extractElementTypeFromString > returns undefined for just brackets: []",
       "category": "pure-helper",
       "basis": "Same production function, literal inputs and expected values; source callbacks are identical. No enclosing hooks change the input."
     },
@@ -94,19 +94,19 @@
     },
     {
       "a": "test/unit/extract-element-type-from-string.test.ts#extractElementTypeFromString > edge cases \u2014 return undefined > empty array suffix \u2192 undefined",
-      "b": "test/unit/shared-type-extractors.test.ts#extractElementTypeFromString > returns undefined for just brackets: []",
+      "b": "test/fixtures/scenario-map-recall/retired-element-type.ts#extractElementTypeFromString > returns undefined for just brackets: []",
       "category": "pure-helper",
       "basis": "Same production function, literal inputs and expected values; source callbacks are identical. No enclosing hooks change the input."
     },
     {
       "a": "test/unit/extract-element-type-from-string.test.ts#extractElementTypeFromString > edge cases \u2014 return undefined > [] suffix with no base \u2192 undefined",
-      "b": "test/unit/shared-type-extractors.test.ts#extractElementTypeFromString > returns undefined for just brackets: []",
+      "b": "test/fixtures/scenario-map-recall/retired-element-type.ts#extractElementTypeFromString > returns undefined for just brackets: []",
       "category": "pure-helper",
       "basis": "Same production function, literal inputs and expected values; source callbacks are identical. No enclosing hooks change the input."
     },
     {
-      "a": "test/integration/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: Rust > detects get_user function and process function",
-      "b": "test/integration/resolvers/rust.test.ts#Rust cross-file binding propagation > detects get_user and process functions",
+      "a": "tools/compiler-conformance/rust/test/resolution/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: Rust > detects get_user function and process function",
+      "b": "tools/compiler-conformance/rust/product/rust.ts#Rust cross-file binding propagation > detects get_user and process functions",
       "category": "integration-same-fixture",
       "basis": "Same fixture directory or shared PipelineResult, identical runPipelineFromRepo setup and matching assertions. CROSS_FILE_FIXTURES resolves to the same directory through both definitions."
     },
@@ -129,62 +129,50 @@
       "basis": "Identical scenario body in one file, using the same helpers, input data and assertions. Enclosing setup has no relevant difference."
     },
     {
-      "a": "test/integration/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: Python > detects User class with save and get_name methods",
-      "b": "test/integration/resolvers/python.test.ts#Python cross-file binding propagation > detects User class with save and get_name methods",
+      "a": "test/fixtures/scenario-map-recall/retired-python-cross-file.ts#Phase 9 \u2014 Cross-File Call-Result Binding: Python > detects User class with save and get_name methods",
+      "b": "test/fixtures/scenario-map-recall/retired-python-cross-file.ts#Python cross-file binding propagation > detects User class with save and get_name methods",
       "category": "integration-same-fixture",
       "basis": "Same fixture directory or shared PipelineResult, identical runPipelineFromRepo setup and matching assertions. CROSS_FILE_FIXTURES resolves to the same directory through both definitions."
     },
     {
-      "a": "test/integration/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: Python > detects get_user function and run function",
-      "b": "test/integration/resolvers/python.test.ts#Python cross-file binding propagation > detects get_user and run functions",
+      "a": "test/fixtures/scenario-map-recall/retired-python-cross-file.ts#Phase 9 \u2014 Cross-File Call-Result Binding: Python > detects get_user function and run function",
+      "b": "test/fixtures/scenario-map-recall/retired-python-cross-file.ts#Python cross-file binding propagation > detects get_user and run functions",
       "category": "integration-same-fixture",
       "basis": "Same fixture directory or shared PipelineResult, identical runPipelineFromRepo setup and matching assertions. CROSS_FILE_FIXTURES resolves to the same directory through both definitions."
     },
     {
-      "a": "test/integration/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: Python > resolves u.get_name() in run() to User#get_name via cross-file return type",
-      "b": "test/integration/resolvers/python.test.ts#Python cross-file binding propagation > resolves u.get_name() in run() to User#get_name via cross-file return type propagation",
+      "a": "test/fixtures/scenario-map-recall/retired-python-cross-file.ts#Phase 9 \u2014 Cross-File Call-Result Binding: Python > resolves u.get_name() in run() to User#get_name via cross-file return type",
+      "b": "test/fixtures/scenario-map-recall/retired-python-cross-file.ts#Python cross-file binding propagation > resolves u.get_name() in run() to User#get_name via cross-file return type propagation",
       "category": "integration-same-fixture",
       "basis": "Same fixture directory or shared PipelineResult, identical runPipelineFromRepo setup and matching assertions. CROSS_FILE_FIXTURES resolves to the same directory through both definitions."
     },
     {
-      "a": "test/integration/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: Go > detects User struct with Save and GetName methods",
-      "b": "test/integration/resolvers/go.test.ts#Go cross-file binding propagation > detects User struct with Save and GetName methods",
+      "a": "tools/compiler-conformance/rust/test/resolution/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: Rust > detects User struct with save and get_name methods",
+      "b": "tools/compiler-conformance/rust/product/rust.ts#Rust cross-file binding propagation > detects User struct with save and get_name methods",
       "category": "integration-same-fixture",
       "basis": "Same fixture directory or shared PipelineResult, identical runPipelineFromRepo setup and matching assertions. CROSS_FILE_FIXTURES resolves to the same directory through both definitions."
     },
     {
-      "a": "test/integration/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: Go > resolves user.Save() in main() to User#Save via cross-file return type",
-      "b": "test/integration/resolvers/go.test.ts#Go cross-file binding propagation > resolves user.Save() in main() to User#Save via cross-file propagation",
+      "a": "tools/compiler-conformance/javascript/test/resolution/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: JavaScript > detects getUser factory and run function",
+      "b": "tools/compiler-conformance/javascript/test/resolution/javascript.test.ts#JavaScript cross-file binding propagation > detects getUser and run functions",
       "category": "integration-same-fixture",
       "basis": "Same fixture directory or shared PipelineResult, identical runPipelineFromRepo setup and matching assertions. CROSS_FILE_FIXTURES resolves to the same directory through both definitions."
     },
     {
-      "a": "test/integration/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: Rust > detects User struct with save and get_name methods",
-      "b": "test/integration/resolvers/rust.test.ts#Rust cross-file binding propagation > detects User struct with save and get_name methods",
+      "a": "tools/compiler-conformance/csharp/test/resolution/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: C# > detects User class with Save and GetName methods",
+      "b": "tools/compiler-conformance/csharp/test/resolution/csharp.test.ts#C# cross-file binding propagation > detects User class with Save and GetName methods",
       "category": "integration-same-fixture",
       "basis": "Same fixture directory or shared PipelineResult, identical runPipelineFromRepo setup and matching assertions. CROSS_FILE_FIXTURES resolves to the same directory through both definitions."
     },
     {
-      "a": "test/integration/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: JavaScript > detects getUser factory and run function",
-      "b": "test/integration/resolvers/javascript.test.ts#JavaScript cross-file binding propagation > detects getUser and run functions",
+      "a": "tools/compiler-conformance/javascript/test/resolution/javascript-object-properties.test.ts#JavaScript plain-object property access (A1/A5) > emits NOTHING when two objects share the key name",
+      "b": "tools/compiler-conformance/javascript/test/resolution/javascript-object-properties.test.ts#JavaScript plain-object property access (A1/A5) > scope narrowing for multi-candidate names (R2) > keeps refusing two same-named keys in the reading file",
       "category": "integration-same-fixture",
       "basis": "Same fixture directory or shared PipelineResult, identical runPipelineFromRepo setup and matching assertions. CROSS_FILE_FIXTURES resolves to the same directory through both definitions."
     },
     {
-      "a": "test/integration/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: C# > detects User class with Save and GetName methods",
-      "b": "test/integration/resolvers/csharp.test.ts#C# cross-file binding propagation > detects User class with Save and GetName methods",
-      "category": "integration-same-fixture",
-      "basis": "Same fixture directory or shared PipelineResult, identical runPipelineFromRepo setup and matching assertions. CROSS_FILE_FIXTURES resolves to the same directory through both definitions."
-    },
-    {
-      "a": "test/integration/resolvers/javascript-object-properties.test.ts#JavaScript plain-object property access (A1/A5) > emits NOTHING when two objects share the key name",
-      "b": "test/integration/resolvers/javascript-object-properties.test.ts#JavaScript plain-object property access (A1/A5) > scope narrowing for multi-candidate names (R2) > keeps refusing two same-named keys in the reading file",
-      "category": "integration-same-fixture",
-      "basis": "Same fixture directory or shared PipelineResult, identical runPipelineFromRepo setup and matching assertions. CROSS_FILE_FIXTURES resolves to the same directory through both definitions."
-    },
-    {
-      "a": "test/integration/resolvers/rust.test.ts#Rust qualified paths resolve against the module tree (#2730) > ignores a function-local fn of the same name in the target module (H3)",
-      "b": "test/integration/resolvers/rust.test.ts#Rust qualified paths resolve against the module tree (#2730) > follows a `pub use` re-export through to the original definition",
+      "a": "tools/compiler-conformance/rust/product/rust.ts#Rust qualified paths resolve against the module tree (#2730) > ignores a function-local fn of the same name in the target module (H3)",
+      "b": "tools/compiler-conformance/rust/product/rust.ts#Rust qualified paths resolve against the module tree (#2730) > follows a `pub use` re-export through to the original definition",
       "category": "integration-same-fixture",
       "basis": "Same fixture directory or shared PipelineResult, identical runPipelineFromRepo setup and matching assertions. CROSS_FILE_FIXTURES resolves to the same directory through both definitions."
     },
@@ -207,10 +195,10 @@
       "basis": "Both instantiate JobManager before each test, use identical URLs and job transitions, and assert the same result. Extra mock/timer restoration happens after the assertions."
     },
     {
-      "a": "test/unit/cobol-preprocessor.test.ts#extractCobolSymbolsWithRegex > Linkage & Data Flow > PROCEDURE DIVISION USING RETURNING excludes return value from USING list",
+      "a": "test/fixtures/scenario-map-recall/retired-cobol-preprocessor.ts#extractCobolSymbolsWithRegex > Linkage & Data Flow > PROCEDURE DIVISION USING RETURNING excludes return value from USING list",
       "b": "test/unit/cobol-preprocessor.test.ts#extractCobolSymbolsWithRegex > PROCEDURE DIVISION USING edge cases > excludes RETURNING value from USING parameter list",
-      "category": "same-file",
-      "basis": "Identical scenario body in one file, using the same helpers, input data and assertions. Enclosing setup has no relevant difference."
+      "category": "pure-helper",
+      "basis": "Originally in the same file. Both pass identical COBOL source and filename to extractCobolSymbolsWithRegex and expect only WS-INPUT in procedureUsing."
     },
     {
       "a": "test/unit/embedder.test.ts#embedder > getEmbeddingDims > returns 384 (MiniLM default)",
@@ -220,67 +208,67 @@
     },
     {
       "a": "test/unit/extract-element-type-from-string.test.ts#extractElementTypeFromString > array suffix (TypeScript / Java / C#) > User[] \u2192 User",
-      "b": "test/unit/shared-type-extractors.test.ts#extractElementTypeFromString > strips array suffix: User[] \u2192 User",
+      "b": "test/fixtures/scenario-map-recall/retired-element-type.ts#extractElementTypeFromString > strips array suffix: User[] \u2192 User",
       "category": "pure-helper",
       "basis": "Same production function, literal inputs and expected values; source callbacks are identical. No enclosing hooks change the input."
     },
     {
       "a": "test/unit/extract-element-type-from-string.test.ts#extractElementTypeFromString > array suffix (TypeScript / Java / C#) > string[] \u2192 string",
-      "b": "test/unit/shared-type-extractors.test.ts#extractElementTypeFromString > strips array suffix for primitive: string[] \u2192 string",
+      "b": "test/fixtures/scenario-map-recall/retired-element-type.ts#extractElementTypeFromString > strips array suffix for primitive: string[] \u2192 string",
       "category": "pure-helper",
       "basis": "Same production function, literal inputs and expected values; source callbacks are identical. No enclosing hooks change the input."
     },
     {
       "a": "test/unit/extract-element-type-from-string.test.ts#extractElementTypeFromString > Go slice prefix > []User \u2192 User",
-      "b": "test/unit/shared-type-extractors.test.ts#extractElementTypeFromString > strips Go slice prefix: []User \u2192 User",
+      "b": "test/fixtures/scenario-map-recall/retired-element-type.ts#extractElementTypeFromString > strips Go slice prefix: []User \u2192 User",
       "category": "pure-helper",
       "basis": "Same production function, literal inputs and expected values; source callbacks are identical. No enclosing hooks change the input."
     },
     {
       "a": "test/unit/extract-element-type-from-string.test.ts#extractElementTypeFromString > Go slice prefix > []string \u2192 string",
-      "b": "test/unit/shared-type-extractors.test.ts#extractElementTypeFromString > strips Go slice prefix for primitive: []string \u2192 string",
+      "b": "test/fixtures/scenario-map-recall/retired-element-type.ts#extractElementTypeFromString > strips Go slice prefix for primitive: []string \u2192 string",
       "category": "pure-helper",
       "basis": "Same production function, literal inputs and expected values; source callbacks are identical. No enclosing hooks change the input."
     },
     {
       "a": "test/unit/extract-element-type-from-string.test.ts#extractElementTypeFromString > Swift array sugar > [User] \u2192 User",
-      "b": "test/unit/shared-type-extractors.test.ts#extractElementTypeFromString > unwraps Swift array sugar: [User] \u2192 User",
+      "b": "test/fixtures/scenario-map-recall/retired-element-type.ts#extractElementTypeFromString > unwraps Swift array sugar: [User] \u2192 User",
       "category": "pure-helper",
       "basis": "Same production function, literal inputs and expected values; source callbacks are identical. No enclosing hooks change the input."
     },
     {
       "a": "test/unit/extract-element-type-from-string.test.ts#extractElementTypeFromString > generic angle-bracket containers > Array<User> \u2192 User",
-      "b": "test/unit/shared-type-extractors.test.ts#extractElementTypeFromString > unwraps single-arg generic angle: Array<User> \u2192 User",
+      "b": "test/fixtures/scenario-map-recall/retired-element-type.ts#extractElementTypeFromString > unwraps single-arg generic angle: Array<User> \u2192 User",
       "category": "pure-helper",
       "basis": "Same production function, literal inputs and expected values; source callbacks are identical. No enclosing hooks change the input."
     },
     {
       "a": "test/unit/extract-element-type-from-string.test.ts#extractElementTypeFromString > generic angle-bracket containers > Vec<User> \u2192 User (Rust)",
-      "b": "test/unit/shared-type-extractors.test.ts#extractElementTypeFromString > unwraps single-arg generic angle: Rust Vec<User> \u2192 User",
+      "b": "test/fixtures/scenario-map-recall/retired-element-type.ts#extractElementTypeFromString > unwraps single-arg generic angle: Rust Vec<User> \u2192 User",
       "category": "pure-helper",
       "basis": "Same production function, literal inputs and expected values; source callbacks are identical. No enclosing hooks change the input."
     },
     {
       "a": "test/unit/extract-element-type-from-string.test.ts#extractElementTypeFromString > generic angle-bracket containers > vector<User> \u2192 User (C++)",
-      "b": "test/unit/shared-type-extractors.test.ts#extractElementTypeFromString > unwraps single-arg generic angle: C++ vector<User> \u2192 User",
+      "b": "test/fixtures/scenario-map-recall/retired-element-type.ts#extractElementTypeFromString > unwraps single-arg generic angle: C++ vector<User> \u2192 User",
       "category": "pure-helper",
       "basis": "Same production function, literal inputs and expected values; source callbacks are identical. No enclosing hooks change the input."
     },
     {
       "a": "test/unit/extract-element-type-from-string.test.ts#extractElementTypeFromString > Python subscript-style generics > List[User] \u2192 User",
-      "b": "test/unit/shared-type-extractors.test.ts#extractElementTypeFromString > unwraps Python subscript: List[User] \u2192 User",
+      "b": "test/fixtures/scenario-map-recall/retired-element-type.ts#extractElementTypeFromString > unwraps Python subscript: List[User] \u2192 User",
       "category": "pure-helper",
       "basis": "Same production function, literal inputs and expected values; source callbacks are identical. No enclosing hooks change the input."
     },
     {
       "a": "test/unit/extract-element-type-from-string.test.ts#extractElementTypeFromString > multi-argument generics \u2014 default returns last (value) arg > Map<String, User> \u2192 User (default: last/value arg)",
-      "b": "test/unit/shared-type-extractors.test.ts#extractElementTypeFromString > returns last arg by default for Map<String, User>: \u2192 User",
+      "b": "test/fixtures/scenario-map-recall/retired-element-type.ts#extractElementTypeFromString > returns last arg by default for Map<String, User>: \u2192 User",
       "category": "pure-helper",
       "basis": "Same production function, literal inputs and expected values; source callbacks are identical. No enclosing hooks change the input."
     },
     {
       "a": "test/unit/extract-element-type-from-string.test.ts#extractElementTypeFromString > multi-argument generics \u2014 default returns last (value) arg > Map<String, User> \u2192 String (pos=first: key arg)",
-      "b": "test/unit/shared-type-extractors.test.ts#extractElementTypeFromString > returns first arg with pos=first for Map<String, User>: \u2192 String",
+      "b": "test/fixtures/scenario-map-recall/retired-element-type.ts#extractElementTypeFromString > returns first arg with pos=first for Map<String, User>: \u2192 String",
       "category": "pure-helper",
       "basis": "Same production function, literal inputs and expected values; source callbacks are identical. No enclosing hooks change the input."
     },
@@ -298,13 +286,13 @@
     },
     {
       "a": "test/unit/extract-element-type-from-string.test.ts#extractElementTypeFromString > edge cases \u2014 return undefined > empty string \u2192 undefined",
-      "b": "test/unit/shared-type-extractors.test.ts#extractElementTypeFromString > returns undefined for empty string",
+      "b": "test/fixtures/scenario-map-recall/retired-element-type.ts#extractElementTypeFromString > returns undefined for empty string",
       "category": "pure-helper",
       "basis": "Same production function, literal inputs and expected values; source callbacks are identical. No enclosing hooks change the input."
     },
     {
       "a": "test/unit/extract-element-type-from-string.test.ts#extractElementTypeFromString > edge cases \u2014 return undefined > plain type name (no container) \u2192 undefined",
-      "b": "test/unit/shared-type-extractors.test.ts#extractElementTypeFromString > returns undefined when no brackets are present: User",
+      "b": "test/fixtures/scenario-map-recall/retired-element-type.ts#extractElementTypeFromString > returns undefined when no brackets are present: User",
       "category": "pure-helper",
       "basis": "Same production function, literal inputs and expected values; source callbacks are identical. No enclosing hooks change the input."
     },
@@ -339,8 +327,8 @@
       "basis": "local-backend.ts imports and directly re-exports the same isTestFilePath function. Both tests pass undefined, null and empty string and assert false three times."
     },
     {
-      "a": "test/unit/shared-type-extractors.test.ts#extractElementTypeFromString > returns undefined when base is not a simple word: user model[]",
-      "b": "test/unit/shared-type-extractors.test.ts#extractElementTypeFromString > returns undefined for complex non-word base before []: user model[]",
+      "a": "test/fixtures/scenario-map-recall/retired-element-type.ts#extractElementTypeFromString > returns undefined when base is not a simple word: user model[]",
+      "b": "test/fixtures/scenario-map-recall/retired-element-type.ts#extractElementTypeFromString > returns undefined for complex non-word base before []: user model[]",
       "category": "pure-helper",
       "basis": "Same production function, literal inputs and expected values; source callbacks are identical. No enclosing hooks change the input."
     },
@@ -461,8 +449,8 @@
   ],
   "negatives": [
     {
-      "a": "test/integration/resolvers/swift.test.ts#Swift return type inference > resolves user.save() to User#save via return type of getUser() -> User",
-      "b": "test/integration/resolvers/swift.test.ts#Swift return-type inference via function return type > resolves user.save() to User#save via return type of getUser()",
+      "a": "tools/compiler-conformance/swift/test/resolution/swift.test.ts#Swift return type inference > resolves user.save() to User#save via return type of getUser() -> User",
+      "b": "tools/compiler-conformance/swift/test/resolution/swift.test.ts#Swift return-type inference via function return type > resolves user.save() to User#save via return type of getUser()",
       "audit": "distinct",
       "reason": "Different fixtures: swift-return-type versus swift-return-type-inference; latter tests competing methods."
     },

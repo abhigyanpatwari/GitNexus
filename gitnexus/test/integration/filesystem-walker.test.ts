@@ -55,6 +55,37 @@ describe('filesystem-walker', () => {
       expect(paths.some((p) => p.includes('src/utils.ts'))).toBe(true);
     });
 
+    it.each(['regular entry', 'failed lstat'])(
+      'rejects ENOENT on a previously indexed path that is not a verified link (%s)',
+      async (entry) => {
+        const relative = 'src/index.ts';
+        const absolute = path.join(tmpDir, relative);
+        const missing = Object.assign(new Error('fixture entry missing'), { code: 'ENOENT' });
+        const stat = fs.stat;
+        const lstat = fs.lstat;
+        const statSpy = vi
+          .spyOn(fs, 'stat')
+          .mockImplementation((target, options) =>
+            target === absolute ? Promise.reject(missing) : stat(target, options),
+          );
+        const lstatSpy = vi
+          .spyOn(fs, 'lstat')
+          .mockImplementation((target, options) =>
+            target === absolute && entry === 'failed lstat'
+              ? Promise.reject(missing)
+              : lstat(target, options),
+          );
+        try {
+          await expect(
+            walkRepositoryPaths(tmpDir, undefined, { failStatForPaths: new Set([relative]) }),
+          ).rejects.toBe(missing);
+        } finally {
+          lstatSpy.mockRestore();
+          statSpy.mockRestore();
+        }
+      },
+    );
+
     it('discovers nested files', async () => {
       const files = await walkRepositoryPaths(tmpDir);
       const paths = files.map((f) => f.path.replace(/\\/g, '/'));
@@ -647,6 +678,74 @@ describe('filesystem-walker', () => {
       // May return content or skip — should not throw
       expect(contents.size).toBeLessThanOrEqual(1);
     });
+
+    it('retries a briefly locked file instead of dropping it from the index', async () => {
+      const realReadFile = fs.readFile;
+      let failures = 2;
+      const spy = vi
+        .spyOn(fs, 'readFile')
+        .mockImplementation(async (...args: Parameters<typeof fs.readFile>) => {
+          if (failures > 0) {
+            failures--;
+            const err = new Error('resource busy') as NodeJS.ErrnoException;
+            err.code = 'EBUSY';
+            throw err;
+          }
+          return realReadFile(...args);
+        });
+      try {
+        const contents = await readFileContents(tmpDir, ['src/index.ts']);
+        expect(contents.get('src/index.ts')).toContain('main');
+        expect(spy).toHaveBeenCalledTimes(3);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it('does not retry missing files', async () => {
+      const realReadFile = fs.readFile;
+      const spy = vi
+        .spyOn(fs, 'readFile')
+        .mockImplementation(async (...args: Parameters<typeof fs.readFile>) => {
+          try {
+            return await realReadFile(...args);
+          } catch (err) {
+            (err as NodeJS.ErrnoException).code = 'ENOENT';
+            throw err;
+          }
+        });
+      try {
+        const contents = await readFileContents(tmpDir, ['nonexistent.ts']);
+        expect(contents.size).toBe(0);
+        expect(spy).toHaveBeenCalledTimes(1);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it.skipIf(process.platform === 'win32')(
+      'does not retry permanent permission errors on Unix',
+      async () => {
+        const realReadFile = fs.readFile;
+        const spy = vi
+          .spyOn(fs, 'readFile')
+          .mockImplementation(async (...args: Parameters<typeof fs.readFile>) => {
+            try {
+              return await realReadFile(...args);
+            } catch (err) {
+              (err as NodeJS.ErrnoException).code = 'EACCES';
+              throw err;
+            }
+          });
+        try {
+          const contents = await readFileContents(tmpDir, ['nonexistent.ts']);
+          expect(contents.size).toBe(0);
+          expect(spy).toHaveBeenCalledTimes(1);
+        } finally {
+          spy.mockRestore();
+        }
+      },
+    );
   });
 
   describe('large file skip threshold (#991)', () => {

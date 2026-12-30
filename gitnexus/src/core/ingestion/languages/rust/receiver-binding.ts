@@ -2,9 +2,30 @@ import type { CaptureMatch } from 'gitnexus-shared';
 import { syntheticCapture } from '../../utils/ast-helpers.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 
+/** The graph has no separate struct node for a borrow or a specific
+ * instantiation of a generic type. Preserve that receiver on the method. */
+export function specializedTraitReceiver(impl: SyntaxNode): SyntaxNode | undefined {
+  if (impl.type !== 'impl_item' || !impl.childForFieldName('trait')) return;
+  const receiver = impl.childForFieldName('type');
+  if (receiver?.type === 'reference_type' || receiver?.type === 'generic_type') return receiver;
+}
+
+/** Tree-sitter represents an explicit `self: Type` as a regular parameter. */
+export function isRustSelfParameter(node: SyntaxNode): boolean {
+  return (
+    node.type === 'self_parameter' ||
+    (node.type === 'parameter' && node.childForFieldName('pattern')?.type === 'self')
+  );
+}
+
+export function rustSelfParameter(fnNode: SyntaxNode): SyntaxNode | undefined {
+  return fnNode.childForFieldName('parameters')?.namedChildren.find(isRustSelfParameter);
+}
+
 /**
  * Given a function_item node that is inside an impl_item, synthesize a
- * self-type-binding capture if the function has a `self_parameter`.
+ * self-type-binding capture if the function has a `self_parameter`, or is an
+ * associated fn of the impl (`fn new() -> Self`).
  *
  * The impl_item structure:
  *   impl [TraitName for] TypeName { fn method(&self) { ... } }
@@ -19,21 +40,17 @@ export function synthesizeRustReceiverBinding(
   const params = fnNode.childForFieldName('parameters');
   if (params === null) return null;
 
-  let hasSelf = false;
-  for (let i = 0; i < params.namedChildCount; i++) {
-    if (params.namedChild(i)?.type === 'self_parameter') {
-      hasSelf = true;
-      break;
-    }
-  }
-  if (!hasSelf) return null;
+  const hasSelf = params.namedChildren.some(isRustSelfParameter);
+  // Direct associated functions still belong to the impl type. Only a method
+  // with a receiver introduces the value named `self`.
+  if (!hasSelf && fnNode.parent?.parent?.id !== implNode.id) return null;
 
   const implType = getImplTargetType(implNode);
   if (implType === null) return null;
 
   return {
     '@type-binding.self': syntheticCapture('@type-binding.self', fnNode, 'self'),
-    '@type-binding.name': syntheticCapture('@type-binding.name', fnNode, 'self'),
+    '@type-binding.name': syntheticCapture('@type-binding.name', fnNode, hasSelf ? 'self' : 'Self'),
     '@type-binding.type': syntheticCapture('@type-binding.type', fnNode, implType),
   };
 }

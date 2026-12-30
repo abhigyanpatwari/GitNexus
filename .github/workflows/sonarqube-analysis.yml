@@ -1,0 +1,46 @@
+name: SonarQube
+
+# Starts SonarQube Cloud analysis for every pull request and for main.
+#
+# A branch of this repository, and a push to main, can request an OIDC token,
+# so the scan runs here. A fork's run cannot: its job below only has to
+# complete, and sonarqube-fork.yml then analyses the pull request from
+# workflow_run. The two conditions are exclusive, so a pull request is
+# analysed once.
+#
+# This workflow runs on every pull request, including documentation changes:
+# CI Gate requires the SonarQube Cloud check on each head commit.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  repository:
+    name: Repository
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    uses: ./.github/workflows/sonarqube.yml
+    with:
+      head-sha: ${{ github.event.pull_request.head.sha || github.sha }}
+      pr-number: ${{ github.event.pull_request.number && format('{0}', github.event.pull_request.number) || '' }}
+      head-ref: ${{ github.event.pull_request.head.ref || '' }}
+      base-ref: ${{ github.event.pull_request.base.ref || '' }}
+    permissions:
+      contents: read
+      id-token: write
+
+  fork:
+    name: Fork handoff
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Hand over to the fork workflow
+        run: echo "Analysis continues in the 'SonarQube (fork pull requests)' workflow."

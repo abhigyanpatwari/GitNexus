@@ -10,15 +10,17 @@ Reads evaluation results and generates comparative analysis:
 - Augmentation hit rates
 
 Usage:
-    python -m analysis.analyze_results /path/to/results
-    python -m analysis.analyze_results /path/to/results --format markdown
-    python -m analysis.analyze_results /path/to/results --swebench-eval  # run actual test verification
+    python -m analysis.analyze_results summary /path/to/results
+    python -m analysis.analyze_results summary /path/to/results --format markdown
+    python -m analysis.analyze_results summary /path/to/results --swebench-eval  # run actual test verification
 """
 
+import csv
 import json
 import logging
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -95,45 +97,45 @@ def parse_run_id(run_id: str) -> tuple[str, str]:
     return run_id, "unknown"
 
 
+def _instance_metrics(run_data: dict) -> Iterator[tuple[float, int, dict]]:
+    """Prefer trajectory measurements and fill gaps from the same instance's summary."""
+    trajectories = dict(run_data.get("trajectories", {}))
+    pairs = [
+        (result, trajectories.pop(result.get("instance_id"), {}))
+        for result in run_data.get("summary", {}).get("results", [])
+    ]
+    # A resumed run's summary can omit earlier instances whose trajectories remain.
+    pairs.extend(({}, trajectory) for trajectory in trajectories.values())
+    for result, trajectory in pairs:
+        info = trajectory.get("info", {})
+        stats = info.get("model_stats", {})
+        yield (
+            stats.get("instance_cost", result.get("cost", 0)),
+            stats.get("api_calls", result.get("n_calls", 0)),
+            (result.get("gitnexus_metrics") or {}) | (info.get("gitnexus", {}).get("metrics") or {}),
+        )
+
+
 def compute_metrics(run_data: dict) -> dict:
     """Compute evaluation metrics for a single run."""
     preds = run_data.get("preds", {})
-    summary = run_data.get("summary", {})
-    trajectories = run_data.get("trajectories", {})
 
     n_instances = len(preds)
     n_with_patch = sum(1 for p in preds.values() if p.get("model_patch", "").strip())
 
-    # Cost and API call metrics from trajectories
     costs = []
     api_calls = []
     gn_tool_calls = []
     gn_augment_hits = []
     gn_augment_calls = []
 
-    for instance_id, traj in trajectories.items():
-        info = traj.get("info", {})
-        model_stats = info.get("model_stats", {})
-        costs.append(model_stats.get("instance_cost", 0))
-        api_calls.append(model_stats.get("api_calls", 0))
-
-        gn = info.get("gitnexus", {}).get("metrics", {})
+    for cost, calls, gn in _instance_metrics(run_data):
+        costs.append(cost)
+        api_calls.append(calls)
         if gn:
             gn_tool_calls.append(gn.get("total_tool_calls", 0))
             gn_augment_hits.append(gn.get("augmentation_hits", 0))
             gn_augment_calls.append(gn.get("augmentation_calls", 0))
-
-    # Also try summary-level metrics
-    if not costs and summary:
-        results = summary.get("results", [])
-        for r in results:
-            costs.append(r.get("cost", 0))
-            api_calls.append(r.get("n_calls", 0))
-            gn = r.get("gitnexus_metrics", {})
-            if gn:
-                gn_tool_calls.append(gn.get("total_tool_calls", 0))
-                gn_augment_hits.append(gn.get("augmentation_hits", 0))
-                gn_augment_calls.append(gn.get("augmentation_calls", 0))
 
     total_cost = sum(costs)
     total_calls = sum(api_calls)
@@ -215,11 +217,11 @@ def summary(
         raise typer.Exit(1)
 
     runs = load_run_results(results_path)
-    if not runs:
-        console.print("[yellow]No evaluation results found[/yellow]")
-        raise typer.Exit(0)
-
-    console.print(f"\n[bold]Found {len(runs)} evaluation runs[/bold]\n")
+    if format not in ("json", "csv"):
+        if not runs:
+            console.print("[yellow]No evaluation results found[/yellow]")
+            raise typer.Exit(0)
+        console.print(f"\n[bold]Found {len(runs)} evaluation runs[/bold]\n")
 
     # Compute metrics per run
     all_metrics = {}
@@ -243,7 +245,7 @@ def summary(
     elif format == "markdown":
         _print_markdown(all_metrics)
     elif format == "json":
-        console.print(json.dumps(all_metrics, indent=2))
+        print(json.dumps(all_metrics, indent=2))
     elif format == "csv":
         _print_csv(all_metrics)
 
@@ -363,19 +365,10 @@ def gitnexus_usage(
         if mode == "baseline":
             continue
 
-        # Aggregate tool calls across trajectories
         tool_totals: dict[str, int] = {key: 0 for key in TOOL_METRIC_KEYS}
         augment_hits = 0
 
-        for traj in run_data.get("trajectories", {}).values():
-            gn = traj.get("info", {}).get("gitnexus", {}).get("metrics", {})
-            for tool, count in gn.get("tool_calls", {}).items():
-                tool_totals[tool] = tool_totals.get(tool, 0) + count
-            augment_hits += gn.get("augmentation_hits", 0)
-
-        # Also check summary
-        for r in run_data.get("summary", {}).get("results", []):
-            gn = r.get("gitnexus_metrics", {})
+        for _, _, gn in _instance_metrics(run_data):
             for tool, count in gn.get("tool_calls", {}).items():
                 tool_totals[tool] = tool_totals.get(tool, 0) + count
             augment_hits += gn.get("augmentation_hits", 0)
@@ -439,14 +432,18 @@ def _print_markdown(all_metrics: dict):
 
 def _print_csv(all_metrics: dict):
     """Print CSV output."""
-    print("run_id,model,mode,n_instances,n_with_patch,patch_rate,total_cost,avg_cost,total_api_calls,avg_api_calls,total_gn_tool_calls,total_augment_hits,augment_hit_rate")
+    writer = csv.writer(sys.stdout, lineterminator="\n")
+    writer.writerow([
+        "run_id", "model", "mode", "n_instances", "n_with_patch", "patch_rate", "total_cost",
+        "avg_cost", "total_api_calls", "avg_api_calls", "total_gn_tool_calls", "total_augment_hits", "augment_hit_rate",
+    ])
     for run_id, m in sorted(all_metrics.items()):
-        print(
-            f"{run_id},{m['model']},{m['mode']},{m['n_instances']},{m['n_with_patch']},"
-            f"{m['patch_rate']:.4f},{m['total_cost']:.4f},{m['avg_cost']:.4f},"
-            f"{m['total_api_calls']},{m['avg_api_calls']:.1f},{m['total_gn_tool_calls']},"
-            f"{m['total_augment_hits']},{m['augment_hit_rate']:.4f}"
-        )
+        writer.writerow([
+            run_id, m["model"], m["mode"], m["n_instances"], m["n_with_patch"],
+            f"{m['patch_rate']:.4f}", f"{m['total_cost']:.4f}", f"{m['avg_cost']:.4f}",
+            m["total_api_calls"], f"{m['avg_api_calls']:.1f}", m["total_gn_tool_calls"],
+            m["total_augment_hits"], f"{m['augment_hit_rate']:.4f}",
+        ])
 
 
 if __name__ == "__main__":

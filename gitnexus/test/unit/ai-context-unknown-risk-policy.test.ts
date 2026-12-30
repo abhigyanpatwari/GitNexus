@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { generateGitNexusContent } from '../../src/cli/ai-context.js';
+import { generateGitNexusContent } from '../../src/instructions/ai-context.js';
 
 // Regression guard for #2899. The `risk: UNKNOWN` Always-Do bullet and its
 // Never-Do clause describe `impact`'s risk semantics, which are not
@@ -15,7 +15,7 @@ import { generateGitNexusContent } from '../../src/cli/ai-context.js';
 // unrelated fetch-parsing fix and also regressed the checked-in index stats
 // 248612/565510/918 -> 42853/135955/758, itself evidence the docs had been
 // regenerated from a stale local index rather than hand-edited). Moving the
-// two lines into generateGitNexusContent (src/cli/ai-context.ts) is the
+// two lines into generateGitNexusContent (src/instructions/ai-context.ts) is the
 // actual fix; this test is what keeps them there. A second, independent
 // guard reads the committed AGENTS.md/CLAUDE.md docs directly — see
 // "root AGENTS.md / CLAUDE.md managed block keeps the risk: UNKNOWN policy
@@ -34,14 +34,14 @@ describe('generateGitNexusContent keeps the risk: UNKNOWN policy unconditional (
         'never use `riskSharedAxes` to waive a HIGH/CRITICAL `risk` warning',
       );
       expect(content).toContain(
-        'callers are not resolvable by the index (plain-object property access, dynamic dispatch, cross-language calls)',
+        'The index may miss plain-object property access, dynamic dispatch, or cross-language calls.',
       );
-      expect(content).toContain('`impact` pairs `UNKNOWN` with a `riskNote` saying so');
+      expect(content).toContain(
+        "Read `impact`'s `riskNote` and confirm with text search before edits/deletes; zero alone is inconclusive.",
+      );
 
       expect(content).toContain('never read `UNKNOWN` as an all-clear');
-      expect(content).toContain(
-        'it means the walk could not answer, which is the one verdict that requires confirming by other means',
-      );
+      expect(content).toContain('as an all-clear: verify it by other means');
     },
   );
 

@@ -20,10 +20,12 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { glob } from 'glob';
 import type { ParsedFile } from 'gitnexus-shared';
+import { EdgeConfidence } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import { createIgnoreFilter } from '../../../../config/ignore-service.js';
 import { generateId } from '../../../../lib/utils.js';
 import { getMaxFileSizeBytes } from '../../utils/max-file-size.js';
+import { resolveGlobRoot } from '../../utils/glob-root.js';
 import type { GraphNodeLookup } from '../../scope-resolution/graph-bridge/node-lookup.js';
 import { resolveDefGraphId } from '../../scope-resolution/graph-bridge/ids.js';
 import { definitionIdPosition } from '../../scope-resolution/utils/definition-id.js';
@@ -816,7 +818,7 @@ export async function loadRazorViewComponentConfig(
 ): Promise<RazorViewComponentConfig> {
   const ignore = await createIgnoreFilter(repoRoot);
   const paths = await glob('**/*.cshtml', {
-    cwd: repoRoot,
+    cwd: await resolveGlobRoot(repoRoot),
     nodir: true,
     dot: false,
     ignore,
@@ -938,7 +940,7 @@ export function emitRazorViewComponentEdges(
         sourceId,
         targetId,
         type: 'CALLS',
-        confidence: 0.9,
+        confidence: EdgeConfidence.namedComponentUse,
         reason: 'aspnet-razor-view-component',
       });
     }

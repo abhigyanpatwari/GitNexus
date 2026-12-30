@@ -37,9 +37,26 @@ All receiver-shape cells are N/A. The benchmark calls through function-pointer f
 
 ## Code and regression entry points
 
+Run `npm run test:conformance:c` from a built `gitnexus/` checkout.
+
+The [configuration tests](../../gitnexus/tools/compiler-conformance/c/test/resolution/incremental-resolution-config.test.ts)
+exercise a `compile_flags.txt` search-path edit with two same-named headers.
+An unchanged `#include` must follow the new directory in both the incremental
+and rebuilt graph, even when Git ignores the flags file (#4544).
+Directory traversal order does not affect the snapshot. Reordering the
+search paths within one translation unit still triggers a refresh.
+Config changes below skipped directories such as `vendor/` do not by
+themselves invalidate every C and C++ file. The loader still probes
+`build/compile_commands.json` and its other direct database locations
+under each directory it walks.
+
+The [function pointer tests](../../gitnexus/tools/compiler-conformance/c/test/resolution/callable-value-flow.test.ts) follow copies and pointer-to-pointer loads.
+A cross-file call must reach the definition behind the prototype and exclude
+a file-local function with the same name.
+
 - [Language provider directory](../../gitnexus/src/core/ingestion/languages/c/).
 - [Scope resolver](../../gitnexus/src/core/ingestion/languages/c/scope-resolver.ts).
-- [c-coverage.test.ts](../../gitnexus/test/integration/resolvers/c-coverage.test.ts).
+- [c-coverage.test.ts](../../gitnexus/tools/compiler-conformance/c/test/resolution/c-coverage.test.ts).
 - [c-header-scan.test.ts](../../gitnexus/test/unit/scope-resolution/c/c-header-scan.test.ts).
 - [c-static-linkage-side-channel.test.ts](../../gitnexus/test/unit/c-static-linkage-side-channel.test.ts).
 

@@ -1,4 +1,5 @@
 import type { FetchWrapperCall, FetchWrapperReexport } from './route-extractors/fetch-wrapper.js';
+import type { FetchUrlConstant } from './route-extractors/fetch-url-base.js';
 import type { NodeLabel } from 'gitnexus-shared';
 import { KnowledgeGraph } from '../graph/types.js';
 import type { SymbolTableWriter } from './model/index.js';
@@ -20,6 +21,7 @@ import type {
   ExtractedDecoratorRoute,
   ExtractedModuleConstants,
   ExtractedToolDef,
+  ExtractedViewRenderCall,
   FileScopeBindings,
   ExtractedORMQuery,
   FetchWrapperDef,
@@ -31,6 +33,7 @@ import type {
   ExtractedRouterModuleAlias,
 } from './route-extractors/fastapi-router-bindings.js';
 import type { SharedSpringType } from './route-extractors/spring-shared.js';
+import type { ExtractedRouteRequireBinding } from './language-provider.js';
 
 export type FileProgressCallback = (current: number, total: number, filePath: string) => void;
 
@@ -40,6 +43,7 @@ export interface WorkerExtractedData {
   fetchWrapperDefs: FetchWrapperDef[];
   fetchWrapperCalls: FetchWrapperCall[];
   fetchWrapperReexports: FetchWrapperReexport[];
+  fetchUrlConstants: FetchUrlConstant[];
   decoratorRoutes: ExtractedDecoratorRoute[];
   routeFacts?: { filePath: string; facts: unknown; routePosition: number }[];
   routerIncludes: ExtractedRouterInclude[];
@@ -49,9 +53,11 @@ export interface WorkerExtractedData {
   /** Per-file Python module constants for cross-file route-path resolution (#2391). */
   moduleConstants: ExtractedModuleConstants[];
   toolDefs: ExtractedToolDef[];
+  viewRenderCalls: ExtractedViewRenderCall[];
   ormQueries: ExtractedORMQuery[];
   /** Project-wide Spring class/interface views for the #2288 inheritance pass. */
   springTypes: SharedSpringType[];
+  routeRequireBindings: ExtractedRouteRequireBinding[];
   fileScopeBindings: FileScopeBindings[];
   /**
    * Per-file `ParsedFile` artifacts from the new scope-based resolution
@@ -197,6 +203,7 @@ export const mergeChunkResults = (
   const allFetchWrapperDefs: FetchWrapperDef[] = [];
   const allFetchWrapperCalls: FetchWrapperCall[] = [];
   const allFetchWrapperReexports: FetchWrapperReexport[] = [];
+  const allFetchUrlConstants: FetchUrlConstant[] = [];
   const allDecoratorRoutes: ExtractedDecoratorRoute[] = [];
   const allRouteFacts: { filePath: string; facts: unknown; routePosition: number }[] = [];
   const allRouterIncludes: ExtractedRouterInclude[] = [];
@@ -205,10 +212,12 @@ export const mergeChunkResults = (
   const allRouterModuleAliases: ExtractedRouterModuleAlias[] = [];
   const allModuleConstants: ExtractedModuleConstants[] = [];
   const allSpringTypes: SharedSpringType[] = [];
+  const allRouteRequireBindings: ExtractedRouteRequireBinding[] = [];
   const allToolDefs: ExtractedToolDef[] = [];
   const allORMQueries: ExtractedORMQuery[] = [];
   const fileScopeBindingsByFile: FileScopeBindings[] = [];
   const allParsedFiles: ParsedFile[] = [];
+  const allViewRenderCalls: ExtractedViewRenderCall[] = [];
   const scopeExtractionFailures: string[] = [];
 
   // A chunk arrives either as a few batched worker results or as one result
@@ -273,6 +282,7 @@ export const mergeChunkResults = (
     for (const item of result.fetchWrapperDefs ?? []) allFetchWrapperDefs.push(item);
     for (const item of result.fetchWrapperCalls ?? []) allFetchWrapperCalls.push(item);
     for (const item of result.fetchWrapperReexports ?? []) allFetchWrapperReexports.push(item);
+    for (const item of result.fetchUrlConstants ?? []) allFetchUrlConstants.push(item);
     for (const item of result.routeFacts ?? []) allRouteFacts.push(item);
     for (const item of result.decoratorRoutes) allDecoratorRoutes.push(item);
     for (const item of result.routerIncludes ?? []) allRouterIncludes.push(item);
@@ -283,7 +293,9 @@ export const mergeChunkResults = (
     for (const item of result.routerModuleAliases ?? []) allRouterModuleAliases.push(item);
     for (const item of result.moduleConstants ?? []) allModuleConstants.push(item);
     for (const item of result.springTypes ?? []) allSpringTypes.push(item);
+    for (const item of result.routeRequireBindings ?? []) allRouteRequireBindings.push(item);
     for (const item of result.toolDefs) allToolDefs.push(item);
+    for (const item of result.viewRenderCalls ?? []) allViewRenderCalls.push(item);
     if (result.ormQueries) for (const item of result.ormQueries) allORMQueries.push(item);
     if (result.fileScopeBindings)
       for (const item of result.fileScopeBindings) fileScopeBindingsByFile.push(item);
@@ -312,6 +324,7 @@ export const mergeChunkResults = (
     fetchWrapperDefs: byFilePath(allFetchWrapperDefs),
     fetchWrapperCalls: byFilePath(allFetchWrapperCalls),
     fetchWrapperReexports: byFilePath(allFetchWrapperReexports),
+    fetchUrlConstants: byFilePath(allFetchUrlConstants),
     decoratorRoutes,
     routeFacts,
     routerIncludes: byFilePath(allRouterIncludes),
@@ -320,8 +333,10 @@ export const mergeChunkResults = (
     routerModuleAliases: byFilePath(allRouterModuleAliases),
     moduleConstants: byFilePath(allModuleConstants),
     toolDefs: byFilePath(allToolDefs),
+    viewRenderCalls: byFilePath(allViewRenderCalls),
     ormQueries: byFilePath(allORMQueries),
     springTypes: byFilePath(allSpringTypes),
+    routeRequireBindings: byFilePath(allRouteRequireBindings),
     fileScopeBindings: byFilePath(fileScopeBindingsByFile),
     parsedFiles: byFilePath(allParsedFiles),
     scopeExtractionFailures: inPathOrder(scopeExtractionFailures, (filePath) => filePath),
@@ -383,12 +398,7 @@ export const dispatchChunkParseRound = async (
     const items: ParseWorkerInput[] = [];
     for (const file of group.items) {
       const lang = getLanguageForFileContent(file.path, file.content);
-      if (lang)
-        items.push({
-          path: file.path,
-          content: file.content,
-          ...(file.cacheKey === undefined ? {} : { cacheKey: file.cacheKey }),
-        });
+      if (lang) items.push(file);
     }
     return { items, chunkHash: group.chunkHash };
   });

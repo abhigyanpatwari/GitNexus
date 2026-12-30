@@ -1,10 +1,6 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import {
-  silenceStdout,
-  restoreStdout,
-  realStdoutWrite,
-  realStderrWrite,
-} from '../../src/core/lbug/pool-adapter.js';
+import { silenceStdout, restoreStdout } from '../../src/core/lbug/pool-adapter.js';
+import { realStdoutWrite, realStderrWrite } from '../../src/lib/stdio-capture.js';
 
 afterEach(() => {
   // Safety: always restore in case a test fails mid-silence

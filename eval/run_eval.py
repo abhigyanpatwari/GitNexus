@@ -175,7 +175,11 @@ def _extract_submission(env, info: dict, run_id: str) -> str:
     """Pull the git diff patch from the container, falling back to the agent submission."""
     try:
         patch_output = env.execute({"command": "cd /testbed && git diff"})
-        return patch_output.get("output", "").strip()
+        if patch_output.get("returncode", 0) != 0:
+            logger.warning("[%s] git diff failed with exit code %s", run_id, patch_output["returncode"])
+            return info.get("submission", "")
+        # The final newline and any trailing hunk whitespace are part of the patch.
+        return patch_output.get("output", "")
     except Exception as patch_err:
         logger.warning(f"[{run_id}] Failed to extract patch: {patch_err}")
         return info.get("submission", "")
@@ -274,6 +278,11 @@ def _update_preds(preds_path: Path, instance_id: str, model_name: str, result: d
         preds_path.write_text(json.dumps(data, indent=2))
 
 
+def _count_completed(results: list[dict]) -> int:
+    """Count submitted patches, not exit statuses such as exception names."""
+    return sum(1 for result in results if result.get("submission"))
+
+
 def run_configuration(
     model_name: str,
     mode_name: str,
@@ -330,7 +339,7 @@ def run_configuration(
         "mode": mode_name,
         "config": config,
         "total_instances": len(results),
-        "completed": sum(1 for r in results if r["exit_status"] not in [None, "error"]),
+        "completed": _count_completed(results),
         "total_cost": sum(r.get("cost", 0) for r in results),
         "total_api_calls": sum(r.get("n_calls", 0) for r in results),
         "results": results,
@@ -384,6 +393,10 @@ def matrix(
     redo: bool = typer.Option(False, "--redo", help="Redo existing instances"),
 ):
     """Run the full evaluation matrix: all models x all modes."""
+    models = [name.strip() for option in models for name in option.split(",")]
+    if any(not name for name in models):
+        raise typer.BadParameter("Empty model name in list", param_hint="--models")
+
     output_dir = Path(output)
     instances = load_instances(subset, split, slice_spec, filter_spec)
 
@@ -489,7 +502,7 @@ def _print_summary(results: list[dict], model: str, mode: str):
     table.add_column("Value")
 
     total = len(results)
-    completed = sum(1 for r in results if r.get("submission"))
+    completed = _count_completed(results)
     total_cost = sum(r.get("cost", 0) for r in results)
     total_calls = sum(r.get("n_calls", 0) for r in results)
 
@@ -527,7 +540,7 @@ def _print_matrix_summary(all_results: dict[str, list[dict]]):
 
     for run_id, results in sorted(all_results.items()):
         total = len(results)
-        completed = sum(1 for r in results if r.get("submission"))
+        completed = _count_completed(results)
         cost = sum(r.get("cost", 0) for r in results)
         calls = sum(r.get("n_calls", 0) for r in results)
         gn_calls = sum(r.get("gitnexus_metrics", {}).get("total_tool_calls", 0) for r in results)

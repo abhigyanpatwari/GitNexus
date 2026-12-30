@@ -108,7 +108,7 @@ function runJson<T>(args: string[]): T {
 /** Run a text-output tool command, asserting it exited 0. */
 function runText(args: string[]): string {
   const r = runCliRaw(args, MINI_REPO);
-  expect(r.status, `exit nonzero — stderr: ${r.stderr}`).toBe(0);
+  expect(r.status, `exit nonzero — stderr: ${r.stderr}\nstdout: ${r.stdout}`).toBe(0);
   return r.stdout;
 }
 
@@ -147,6 +147,10 @@ func Health(c *gin.Context) {
 
   // Initialize as git repo
   spawnSync('git', ['init'], { cwd: MINI_REPO, stdio: 'pipe' });
+  // The fixture is checked out with eol=lf. Keep Git's filtered pre-image
+  // identical to the bytes indexed in this new repository on Windows.
+  const config = spawnSync('git', ['config', 'core.autocrlf', 'false'], { cwd: MINI_REPO });
+  expect(config.status, config.stderr?.toString()).toBe(0);
   spawnSync('git', ['add', '-A'], { cwd: MINI_REPO, stdio: 'pipe' });
   spawnSync('git', ['commit', '-m', 'initial commit'], {
     cwd: MINI_REPO,
@@ -387,6 +391,21 @@ describe('CLI --limit flag E2E', () => {
       const lines = (limited.markdown ?? '').split('\n');
       expect(lines).toHaveLength(5); // header + separator + 3 rows, no row spanning lines
       expect(limited.markdown ?? '').not.toMatch(/\n[^|]/);
+    });
+
+    it('keeps a pipe in a value inside its cell', () => {
+      // A `|` in a value used to end its cell: the row then had more cells than
+      // the header has columns.
+      const result = runJson<CypherTabular>([
+        'cypher',
+        "MATCH (n:Function) RETURN n.name AS name, 'a | b' AS note LIMIT 1",
+        '--repo',
+        'mini-repo',
+      ]);
+      expect(result.row_count).toBe(1);
+      const [header, , row] = (result.markdown ?? '').split('\n');
+      expect(header).toBe('| name | note |');
+      expect(row).toMatch(/^\| \w+ \| a \\\| b \|$/);
     });
 
     it('returns more rows without --limit (baseline exceeds the limit)', () => {

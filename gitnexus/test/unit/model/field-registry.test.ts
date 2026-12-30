@@ -1,9 +1,7 @@
 /**
  * Unit tests for FieldRegistry (SM-20).
  *
- * FieldRegistry is the simplest of the three owner-scoped registries —
- * one flat Map keyed on `ownerNodeId\0fieldName`. These tests pin the
- * basic register/lookup/clear contract and the owner-scope isolation.
+ * Pin registration order, lookups, clearing and owner isolation.
  */
 
 import { describe, it, expect } from 'vitest';
@@ -51,6 +49,23 @@ describe('FieldRegistry', () => {
 
     expect(reg.lookupFieldByOwner('class:User', 'name')?.nodeId).toBe('prop:User.name#first');
     expect(reg.lookupAllByOwner('class:User', 'name')).toEqual([first, second]);
+  });
+
+  it('keeps existing fields in order when another name is registered', () => {
+    const reg = createFieldRegistry();
+    const first = makeDef({ nodeId: 'prop:User.name' });
+    const second = makeDef({ nodeId: 'var:User.name', type: 'Variable' });
+    const email = makeDef({ nodeId: 'prop:User.email' });
+    reg.register('User', 'name', first);
+    const names = reg.lookupAllByOwner('User', 'name');
+    expect(reg.lookupFieldByOwner('User', 'email')).toBeUndefined();
+
+    reg.register('User', 'email', email);
+    reg.register('User', 'name', second);
+    expect(reg.lookupAllByOwner('User', 'name')).toBe(names);
+    expect(names).toEqual([first, second]);
+    expect(reg.lookupFieldByOwner('User', 'name')).toBe(first);
+    expect(reg.lookupFieldByOwner('User', 'email')).toBe(email);
   });
 
   it('clear() empties the registry', () => {

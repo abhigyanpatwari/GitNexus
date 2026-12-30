@@ -1,4 +1,6 @@
+import { inSeries } from '../../../lib/utils.js';
 import { glob } from 'glob';
+import { resolveGlobRoot } from '../../ingestion/utils/glob-root.js';
 import Parser from 'tree-sitter';
 import { createIgnoreFilter } from '../../../config/ignore-service.js';
 import type { ContractExtractor, CypherExecutor } from '../contract-extractor.js';
@@ -218,7 +220,7 @@ function makeContract(
 export async function buildThriftContext(repoPath: string): Promise<ThriftContext> {
   const thriftIgnoreFilter = await createIgnoreFilter(repoPath);
   const thriftFiles = await glob('**/*.thrift', {
-    cwd: repoPath,
+    cwd: await resolveGlobRoot(repoPath),
     absolute: false,
     nodir: true,
     ignore: thriftIgnoreFilter,
@@ -292,7 +294,7 @@ export class ThriftExtractor implements ContractExtractor {
 
     const sourceIgnoreFilter = await createIgnoreFilter(repoPath);
     const sourceFiles = await glob(THRIFT_SCAN_GLOB, {
-      cwd: repoPath,
+      cwd: await resolveGlobRoot(repoPath),
       absolute: false,
       nodir: true,
       ignore: sourceIgnoreFilter,
@@ -300,11 +302,11 @@ export class ThriftExtractor implements ContractExtractor {
 
     const parser = new Parser();
     const releaseTrees = createTreeReleaser();
-    for (const rel of sourceFiles) {
+    await inSeries(sourceFiles, async (rel) => {
       const plugin = getPluginForFile(rel);
-      if (!plugin) continue;
+      if (!plugin) return;
       const content = readSafe(repoPath, rel);
-      if (!content) continue;
+      if (!content) return;
 
       let detections: ThriftDetection[] = [];
       // Lets the previous files' dropped trees be freed (see native-tree-release.ts).
@@ -314,14 +316,14 @@ export class ThriftExtractor implements ContractExtractor {
         const tree = parseSourceSafe(parser, content);
         detections = plugin.scan(tree);
       } catch {
-        continue;
+        return;
       }
 
       for (const detection of detections) {
         const contract = this.detectionToContract(detection, rel, context);
         if (contract) out.push(contract);
       }
-    }
+    });
 
     return this.dedupe(out);
   }
@@ -355,7 +357,8 @@ export class ThriftExtractor implements ContractExtractor {
     if (
       detection.role !== 'consumer' ||
       !detection.methodName ||
-      !detection.usesGeneratedServiceMember
+      !detection.usesGeneratedServiceMember ||
+      detection.confidenceWithoutIdl <= 0
     ) {
       return null;
     }

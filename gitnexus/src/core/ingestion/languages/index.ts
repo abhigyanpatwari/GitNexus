@@ -33,6 +33,10 @@ import { rProvider } from './r.js';
 import { cobolProvider } from './cobol.js';
 import { zigProvider } from './zig.js';
 
+// Register framework-specific DI without exposing provider paths to the pipeline.
+export { symfonyDiResolver } from './php/symfony.js';
+export { symfonyConfigPhase, type SymfonyConfigOutput } from './php/symfony-config.js';
+
 export const providers = {
   [SupportedLanguages.JavaScript]: javascriptProvider,
   [SupportedLanguages.TypeScript]: typescriptProvider,

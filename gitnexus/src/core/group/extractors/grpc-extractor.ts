@@ -1,5 +1,7 @@
+import { inSeries } from '../../../lib/utils.js';
 import * as path from 'node:path';
 import { glob } from 'glob';
+import { resolveGlobRoot } from '../../ingestion/utils/glob-root.js';
 import Parser from 'tree-sitter';
 import { createIgnoreFilter } from '../../../config/ignore-service.js';
 import type { ContractExtractor, CypherExecutor } from '../contract-extractor.js';
@@ -269,7 +271,7 @@ async function buildProtoContext(repoPath: string): Promise<{
   // rest of `DEFAULT_IGNORE_LIST` are still excluded by default (#1185).
   const protoIgnoreFilter = await createIgnoreFilter(repoPath);
   const protoFiles = await glob('**/*.proto', {
-    cwd: repoPath,
+    cwd: await resolveGlobRoot(repoPath),
     absolute: false,
     nodir: true,
     ignore: protoIgnoreFilter,
@@ -463,18 +465,18 @@ export class GrpcExtractor implements ContractExtractor {
     // in `DEFAULT_IGNORE_LIST`, so default behaviour is preserved (#1185).
     const sourceIgnoreFilter = await createIgnoreFilter(repoPath);
     const sourceFiles = await glob(GRPC_SCAN_GLOB, {
-      cwd: repoPath,
+      cwd: await resolveGlobRoot(repoPath),
       ignore: sourceIgnoreFilter,
       nodir: true,
     });
 
     const parser = new Parser();
     const releaseTrees = createTreeReleaser();
-    for (const rel of sourceFiles) {
+    await inSeries(sourceFiles, async (rel) => {
       const plugin = getPluginForFile(rel);
-      if (!plugin) continue;
+      if (!plugin) return;
       const content = readSafe(repoPath, rel);
-      if (!content) continue;
+      if (!content) return;
       let detections: GrpcDetection[] = [];
       // Lets the previous files' dropped trees be freed (see native-tree-release.ts).
       await releaseTrees();
@@ -483,13 +485,13 @@ export class GrpcExtractor implements ContractExtractor {
         const tree = parseSourceSafe(parser, content);
         detections = plugin.scan(tree);
       } catch {
-        continue;
+        return;
       }
       for (const d of detections) {
         const contract = this.detectionToContract(d, rel, protoMap, javaPackageMap);
         if (contract) out.push(contract);
       }
-    }
+    });
 
     return this.dedupe(out);
   }

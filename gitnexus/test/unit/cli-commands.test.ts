@@ -238,7 +238,7 @@ describe('CLI commands', () => {
       // sourced from the tested upstream snapshot rather than an npm dependency.
       expect(pkg.default.dependencies['tree-sitter-c']).toBeUndefined();
       expect(pkg.default.scripts.postinstall).toContain('build-tree-sitter-grammars.cjs');
-      expect(cPkg.default.version).toBe('0.24.2-gb780e47');
+      expect(cPkg.default.version).toBe('0.24.2-gd15369a');
       expect(
         (cPkg.default as { scripts?: Record<string, string> }).scripts?.install,
       ).toBeUndefined();

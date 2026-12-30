@@ -2,7 +2,12 @@
 import { createHash } from 'node:crypto';
 import { CircuitOpenError } from 'gitnexus-shared';
 import { EmbeddingByteBudget } from '../analysis-resource-budget.js';
-import type { VectorNodeReceipt, VectorStore, VectorWriteChunk } from '../lbug/vector-store.js';
+import {
+  VectorStore,
+  positionalNodeStem,
+  type VectorNodeReceipt,
+  type VectorWriteChunk,
+} from '../lbug/vector-store.js';
 import {
   embeddingInputFailureKey,
   type EmbeddingJobJournal,
@@ -17,24 +22,31 @@ import {
   type EmbeddingWorkUnit,
 } from './embedding-work-manifest.js';
 import { contentHashForNode, embedInputRanges, isInputRejection } from './embedding-pipeline.js';
-import { iterateEmbeddingInputs, type EmbeddingReuseOptions } from './embedding-inputs.js';
+import {
+  iterateEmbeddingInputs,
+  type EmbeddingInput,
+  type EmbeddingReuseOptions,
+} from './embedding-inputs.js';
 import {
   EmbeddingSourceReader,
   needsEmbeddingSource,
   type EmbeddingSourceContext,
 } from './source-reader.js';
 import { resolveEmbeddingConfig } from './config.js';
-import { type EmbeddingConfig, type EmbeddableNode } from './types.js';
+import { STRUCTURAL_LABELS, type EmbeddingConfig, type EmbeddableNode } from './types.js';
 import type { embedBatch } from './embedder.js';
 
 export interface EmbeddingReuseSource {
   options: { batchBytes: number };
   requiresInputValidation?: boolean;
-  reusable(
-    nodeId: string,
-    contentHash: string,
-    options: EmbeddingReuseOptions,
-  ): Promise<VectorNodeReceipt | null>;
+  /** Complete groups the source can copy for one manifest unit. */
+  reusableNodes(
+    requests: ReadonlyArray<{
+      nodeId: string;
+      contentHash: string;
+      options: EmbeddingReuseOptions;
+    }>,
+  ): Promise<Map<string, VectorNodeReceipt>>;
   readChunks: VectorStore['readChunks'];
 }
 
@@ -66,6 +78,42 @@ export interface EmbeddingJobRunResult {
   peakQueueBytes: number;
   /** Absent while failed work remains. Publication is the controller's job. */
   indexKind?: 'hnsw' | 'exact';
+}
+
+interface ReuseCheck {
+  input: { nodeId: string; contentHash: string; sourceStartLine: number; sourceEndLine: number };
+  node: EmbeddableNode;
+  matchesHash(previous: string): Promise<boolean>;
+}
+
+/** Groups an adopted writer already holds for the current inputs. One receipt
+ * read, bounded verification and one relocation commit for the unit, rather
+ * than one of each per node (#3870). */
+async function retainStoredGroups(
+  store: VectorStore,
+  checks: readonly ReuseCheck[],
+): Promise<Map<string, VectorNodeReceipt>> {
+  const byNodeId = new Map(checks.map((check) => [check.input.nodeId, check]));
+  return store.reuseNodes(
+    checks.map((check) => check.input),
+    async (input, previous) =>
+      (await byNodeId.get(input.nodeId)?.matchesHash(previous)) ? input.contentHash : undefined,
+  );
+}
+
+/** Complete groups a reuse source can copy for the unit's remaining nodes. */
+async function findReusableGroups(
+  reuse: EmbeddingReuseSource | undefined,
+  checks: readonly ReuseCheck[],
+  inputOptions: (node: EmbeddableNode) => Omit<EmbeddingReuseOptions, 'node' | 'matchesHash'>,
+): Promise<Map<string, VectorNodeReceipt>> {
+  if (!reuse || !checks.length) return new Map();
+  const requests = checks.map(({ input, node, matchesHash }) => ({
+    nodeId: node.id,
+    contentHash: input.contentHash,
+    options: { node, matchesHash, ...inputOptions(node) },
+  }));
+  return reuse.reusableNodes(requests);
 }
 
 /** Caller owns the job lock and closes all handles, including on rejection. */
@@ -420,8 +468,27 @@ export async function runEmbeddingJob(
 
     const sourceAware = (node: EmbeddableNode) =>
       options.sourceContext?.contentRetention === 'full' && needsEmbeddingSource(node, config);
-    const inputHasher = () =>
+    // Match the existing absolute source digest written by the legacy pipeline.
+    const sourceInputHasher = () =>
       createHash('sha1').update('embedding-inputs:v1\n').update(JSON.stringify(config.modelId));
+    // Movable groups use a distinct SHA-256 digest of provider text and relative ranges.
+    const inputHasher = (input: ReuseCheck['input'], movable: boolean) => {
+      const hash = movable
+        ? createHash('sha256')
+            .update('embedding-inputs:relative:v1\n')
+            .update(JSON.stringify(config.modelId))
+        : sourceInputHasher();
+      const offset = movable ? input.sourceStartLine : 0;
+      return {
+        update: ({ text, startLine, endLine }: EmbeddingInput) => {
+          // Exact-ID relocation pins a terminal chunk to the new end line.
+          // A different ID must also match the original span in movedReuseKey.
+          const end = movable && endLine === input.sourceEndLine ? null : endLine - offset;
+          hash.update(JSON.stringify([text, startLine - offset, end]));
+        },
+        digest: () => hash.digest('hex'),
+      };
+    };
 
     try {
       // Hash once per fetched node; current-job complete groups never fetch/hash.
@@ -431,47 +498,69 @@ export async function runEmbeddingJob(
         sourceStartLine: node.startLine ?? 0,
         sourceEndLine: node.endLine ?? 0,
       }));
-      const reusableNodes = new Map<string, VectorNodeReceipt>();
-      for (let i = 0; i < inputs.length; i++) {
-        const input = inputs[i],
-          node = fetched.nodes[i];
+      const checks = inputs.map((input, i) => {
+        const node = fetched.nodes[i];
         const baseHash = input.contentHash;
+        const movable =
+          node.label !== 'File' &&
+          !needsEmbeddingSource(node, config) &&
+          !STRUCTURAL_LABELS.has(node.label) &&
+          positionalNodeStem(node.id) !== null;
         let digest: string | undefined;
+        const inputsDigest = async () => {
+          if (!digest) {
+            const hash = inputHasher(input, movable);
+            for await (const part of nodeInputs(node)) hash.update(part);
+            digest = hash.digest();
+          }
+          return digest;
+        };
         const matchesHash = async (previous: string): Promise<boolean> => {
-          if (!sourceAware(node) || !/^[a-f0-9]{40}:[a-f0-9]{40}$/.test(previous)) return false;
-          if (previous.startsWith(`${baseHash}:`)) {
+          const sameBase = previous.startsWith(`${baseHash}:`);
+          if (movable) {
+            if (!sameBase || previous !== `${baseHash}:${await inputsDigest()}`) return false;
+          } else if (!sourceAware(node) || !/^[a-f0-9]{40}:[a-f0-9]{40}$/.test(previous)) {
+            return false;
+          }
+          if (sameBase) {
             input.contentHash = previous;
             return true;
           }
-          if (!digest) {
-            const hash = inputHasher();
-            for await (const part of nodeInputs(node))
-              hash.update(JSON.stringify([part.text, part.startLine, part.endLine]));
-            digest = hash.digest('hex');
-          }
-          if (!previous.endsWith(`:${digest}`)) return false;
-          input.contentHash = `${baseHash}:${digest}`;
+          const current = await inputsDigest();
+          if (!previous.endsWith(`:${current}`)) return false;
+          input.contentHash = `${baseHash}:${current}`;
           return true;
         };
-        if (options.revalidateStoredInputs) {
-          const retained = await store.reuseNode(input, async (previous) =>
-            (await matchesHash(previous)) ? input.contentHash : undefined,
-          );
-          if (retained) {
-            complete.set(input.nodeId, retained);
-            reusedNodes++;
-            continue;
-          }
+        return { input, node, baseHash, matchesHash, movable, inputsDigest };
+      });
+      let pending = checks;
+      if (options.revalidateStoredInputs) {
+        const retained = await retainStoredGroups(store, checks);
+        for (const [nodeId, receipt] of retained) {
+          complete.set(nodeId, receipt);
+          reusedNodes++;
         }
-        const reusable = await options.reuse?.reusable(node.id, input.contentHash, {
-          node,
-          prepareInputValidation,
-          inputs: () => nodeInputs(node),
-          matchesHash,
-        });
-        if (reusable) reusableNodes.set(node.id, reusable);
-        else input.contentHash = baseHash;
+        pending = checks.filter((check) => !retained.has(check.input.nodeId));
       }
+      const reusableNodes = await findReusableGroups(options.reuse, pending, (node) => ({
+        prepareInputValidation,
+        inputs: () => nodeInputs(node),
+      }));
+      if (options.reuse instanceof VectorStore && options.reuse !== store) {
+        const requests = [];
+        // Expand at most one node at a time within the unit's scratch budget.
+        for (const { input, node, baseHash, movable, inputsDigest } of pending) {
+          if (!movable || reusableNodes.has(node.id)) continue;
+          input.contentHash = `${baseHash}:${await inputsDigest()}`;
+          requests.push({ ...input, inputs: () => nodeInputs(node) });
+        }
+        if (requests.length) {
+          const moved = await store.reusableByHash(options.reuse, requests, signal);
+          for (const [id, receipt] of moved) reusableNodes.set(id, receipt);
+        }
+      }
+      for (const { input, node, baseHash } of pending)
+        if (!reusableNodes.has(node.id)) input.contentHash = baseHash;
       const missingInputs = options.revalidateStoredInputs
         ? inputs.filter((input) => !complete.has(input.nodeId))
         : inputs;
@@ -547,17 +636,12 @@ export async function runEmbeddingJob(
           inputsDigest: undefined as string | undefined,
         };
         generated.set(node.id, state);
-        const hash = sourceAware(node) ? inputHasher() : undefined;
+        const { movable } = checks[i];
+        const hash = movable || sourceAware(node) ? inputHasher(input, movable) : undefined;
         try {
           for await (const generatedInput of nodeInputs(node)) {
             if (failed.has(node.id) || abort) break;
-            hash?.update(
-              JSON.stringify([
-                generatedInput.text,
-                generatedInput.startLine,
-                generatedInput.endLine,
-              ]),
-            );
+            hash?.update(generatedInput);
             const bytes = rowBytes(generatedInput.text.length, node.id.length);
             if (
               batch.length &&
@@ -580,7 +664,7 @@ export async function runEmbeddingJob(
           if (!abort || error !== abort) throw error;
         }
         state.ended = !failed.has(node.id) && !abort;
-        if (state.ended) state.inputsDigest = hash?.digest('hex');
+        if (state.ended) state.inputsDigest = hash?.digest();
         if (abort) break;
       }
       if (!abort) await flush();

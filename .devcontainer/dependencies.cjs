@@ -50,7 +50,9 @@ function fingerprint(directory, runtime = process) {
       ['ls-files', '-s', '--', ...nativeInputs],
       ['diff', 'HEAD', '--', ...nativeInputs],
     ]) {
-      hash.update(execFileSync('git', args, { cwd: directory, maxBuffer: 32 * 1024 * 1024 }));
+      hash.update(
+        execFileSync('/usr/bin/git', args, { cwd: directory, maxBuffer: 32 * 1024 * 1024 }),
+      );
     }
   }
   return hash.digest('hex');
@@ -78,7 +80,20 @@ function ensureDependencies(directory, { run = runNpm, force = false, runtime = 
   }
   // Invalidate before installing: a failed attempt must never leave a reusable receipt.
   fs.rmSync(marker, { force: true });
-  run(directory, ['ci']);
+  if (
+    runtime.platform === 'linux' &&
+    runtime.arch === 'arm64' &&
+    fs.existsSync(path.join(directory, 'scripts/prepare-tree-sitter-bundle.cjs'))
+  ) {
+    // Install the corrected grammar binaries before dependency install hooks
+    // can reject the upstream ARM64 prebuilds and fall back to source builds.
+    run(directory, ['ci', '--ignore-scripts']);
+    run(directory, ['run', 'postinstall']);
+    run(directory, ['rebuild']);
+    run(directory, ['run', 'prepare']);
+  } else {
+    run(directory, ['ci']);
+  }
   fs.mkdirSync(path.dirname(marker), { recursive: true });
   const temporary = `${marker}.tmp`;
   fs.writeFileSync(temporary, JSON.stringify({ fingerprint: fingerprint(directory, runtime) }));
@@ -86,8 +101,18 @@ function ensureDependencies(directory, { run = runNpm, force = false, runtime = 
   return true;
 }
 
-function runNpm(directory, args) {
-  execFileSync('npm', args, { cwd: directory, stdio: 'inherit' });
+function runNpm(directory, args, stdio = 'inherit') {
+  const nodeBin = path.dirname(process.execPath);
+  const npmCli = path.resolve(nodeBin, '../lib/node_modules/npm/bin/npm-cli.js');
+  return execFileSync(process.execPath, [npmCli, ...args], {
+    cwd: directory,
+    encoding: 'utf8',
+    stdio,
+    env: {
+      ...process.env,
+      PATH: [nodeBin, '/usr/local/bin', '/usr/bin', '/bin'].join(path.delimiter),
+    },
+  });
 }
 
 function timed(label, action) {
@@ -108,7 +133,7 @@ if (require.main === module) {
     versions: process.versions,
     platform: process.platform,
     arch: process.arch,
-    npmVersion: execFileSync('npm', ['--version'], { encoding: 'utf8' }).trim(),
+    npmVersion: runNpm(root, ['--version'], 'pipe').trim(),
   };
   const ensure = (directory) =>
     timed(`dependencies ${path.basename(directory)}`, () =>
