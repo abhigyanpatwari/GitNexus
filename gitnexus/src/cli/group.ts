@@ -67,7 +67,10 @@ function printGroupQueryResults({ results, per_repo }: GroupQueryResult): void {
   }
   console.log(`Results (top ${results.length}):\n`);
   for (const result of results) {
-    const label = result.summary || result.heuristicLabel || result.name || 'unnamed';
+    const label =
+      [result.summary, result.heuristicLabel, result.name].find(
+        (value): value is string => typeof value === 'string' && value.trim().length > 0,
+      ) ?? 'unnamed';
     console.log(`  [${result._repo}] ${label} (rrf: ${result._rrf_score.toFixed(4)})`);
   }
   if (results.length === 0) console.log('  No matching execution flows found.');

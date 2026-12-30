@@ -78,10 +78,19 @@ describe('group query CLI cleanup', () => {
 
   it('prints ranked flows alongside warnings from other members', async () => {
     groupQueryMock.mockResolvedValue({
-      results: [{ _repo: 'app/frontend', name: 'login', _rrf_score: 1 / 61 }],
+      results: [
+        {
+          _repo: 'app/frontend',
+          summary: {},
+          heuristicLabel: ' ',
+          name: 'login',
+          _rrf_score: 1 / 61,
+        },
+        { _repo: 'app/frontend', name: {}, _rrf_score: 1 / 62 },
+      ],
       per_repo: [
         { repo: 'app/backend', count: 0, warning: 'Repository search failed.' },
-        { repo: 'app/frontend', count: 1 },
+        { repo: 'app/frontend', count: 2 },
       ],
     });
     const { registerGroupCommands } = await import('../../src/cli/group.js');
@@ -92,6 +101,7 @@ describe('group query CLI cleanup', () => {
 
     expect(console.log).toHaveBeenCalledWith('  Warning [app/backend] Repository search failed.');
     expect(console.log).toHaveBeenCalledWith('  [app/frontend] login (rrf: 0.0164)');
+    expect(console.log).toHaveBeenCalledWith('  [app/frontend] unnamed (rrf: 0.0161)');
   });
 
   it('handles a group query service error and disconnects the backend', async () => {
