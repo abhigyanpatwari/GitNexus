@@ -949,8 +949,8 @@ export function mayCopyMutator(text: string) {
   return (
     text.includes('import') ||
     text.includes('require') ||
-    text.includes('\\u') ||
-    text.includes('\\x') ||
+    text.includes(String.raw`\u`) ||
+    text.includes(String.raw`\x`) ||
     (text.includes('Object') && (text.includes('assign') || text.includes('defineProperties')))
   );
 }

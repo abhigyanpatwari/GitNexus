@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { assertCachedCalls } from '../../../support/cached-calls.js';
+import { assertCachedCalls, assertCallAt } from '../../../support/cached-calls.js';
 import { it } from '../../../support/fixtures.js';
 
 it('retains the initial method when a later call uses a data callback', async () => {
@@ -1787,6 +1787,211 @@ let box={go:first,apply};const old=box;function run(){old.apply()}run();box={go:
       ['through.run@5:39', 'apply@4:0', '6:54:6:65', 'Function', 'through'],
       ['through', 'spare', '6:101:6:109'],
     ],
+  );
+});
+
+it('withholds a single saved action when a method can change receivers', async () => {
+  const source = (receiver: string) => `function save(){return 1}
+function print(){return 2}
+function action(){return 3}
+export function active(){
+  const button={active:true,click:save,setup(){const self=this;const action=self.click;if(self.active)return action();return 0}};
+  return button.setup()
+}
+export function copy(){
+  const button={active:false,click:save,setup(){const self=this;const action=self.click;if(self.active)return action();return 0}};
+  button.setup();
+  return {active:true,click:print,setup:button.setup}
+}
+export function spread(){
+  const button={click:save,setup(){const self=this;const action=self.click;return action()}};
+  button.setup();
+  return {...button,click:print}
+}
+export function explicit(){
+  const button={active:false,click:save,setup(){const self=this;const action=self.click;if(self.active)return action();return 0}};
+  button.setup();
+  return button.setup.call({active:true,click:print})
+}
+export function dynamic(flag=false){
+  const button={click:save,setup(){const self=this;const action=self.click;return action()}};
+  button.setup();
+  return button[flag?'click':'setup']
+}
+export function named(){
+  /** @this {{click:typeof save}} */ function setup(${receiver}){
+    const self=this;
+    const action=self.click;
+    return action()
+  }
+  const button={click:save,setup};
+  button.setup();
+  return setup.call({click:print})
+}`;
+  // A copied method still has the same declaration. Its action comes
+  // from the receiver at each invocation. Only active has a single use.
+  const files = { 'typed.ts': source('this:{click:typeof save}'), 'plain.js': source('') };
+  const sites = Object.keys(files).flatMap((file) => {
+    const fn = 'Function:' + file + ':';
+    const method = 'Method:' + file + ':';
+    return [
+      [fn + 'active', method + 'active.setup@4:39#0', '6:9:6:23'],
+      [method + 'active.setup@4:39#0', fn + 'save', '5:109:5:117'],
+      [fn + 'copy', method + 'copy.setup@8:40#0', '10:2:10:16'],
+      [fn + 'spread', method + 'spread.setup@13:27#0', '15:2:15:16'],
+      [fn + 'explicit', method + 'explicit.setup@18:40#0', '20:2:20:16'],
+      [fn + 'dynamic', method + 'dynamic.setup@23:27#0', '25:2:25:16'],
+      [fn + 'named', fn + 'named.setup@28:37', '35:2:35:16'],
+      [fn + 'named', 'Property:' + file + ':named.setup@33:27', '35:2:35:16'],
+    ] as const;
+  });
+  await assertCachedCalls(
+    files,
+    sites.map(([caller, target]) => caller + ' -> ' + target),
+    ({ graph }) => {
+      for (const [caller, target, span] of sites) assertCallAt(graph, caller, target, span);
+    },
+  );
+});
+
+it('keeps calls inside a copied method on the receiver used by its helper', async () => {
+  const source = `function save(){return 1}
+function print(){return 2}
+function action(){return 3}
+export function copied(){
+  let button={click:save,setup(){const self=this;const action=self.click;return action()}};
+  const old=button;
+  function run(){old.setup()}
+  run();
+  button={click:old.click,setup(){const self=this;const action=self.click;return action()}};
+  return button.click()
+}
+export function retained(){
+  let button={click:print,setup(){const self=this;const action=self.click;return action()}};
+  const old=button;
+  old.setup();
+  const selected=old.click;
+  return selected()
+}
+export function unknown(flag=false){
+  const button={get click(){return flag?save:print},setup(){const self=this;const action=self.click;return action()}};
+  return button.setup()
+}`;
+  // No other property is assigned in this file. Rebinding button must not
+  // transfer the original method's invocation to its uncalled replacement.
+  const files = { 'typed.ts': source, 'plain.js': source };
+  const sites = Object.keys(files).flatMap((file) => {
+    const fn = 'Function:' + file + ':';
+    const method = 'Method:' + file + ':';
+    return [
+      [fn + 'copied', fn + 'copied.run@6:2', 'local-call'],
+      [fn + 'copied.run@6:2', method + 'copied.setup@4:25#0', '7:17:7:28'],
+      [method + 'copied.setup@4:25#0', fn + 'save', '5:80:5:88'],
+      [fn + 'copied', fn + 'save', '10:9:10:23'],
+      [fn + 'retained', method + 'retained.setup@12:26#0', '15:2:15:13'],
+      [method + 'retained.setup@12:26#0', fn + 'print', '13:81:13:89'],
+      [fn + 'retained', fn + 'print', '17:9:17:19'],
+      [fn + 'unknown', method + 'unknown.setup@19:52#0', '21:9:21:23'],
+    ] as const;
+  });
+  await assertCachedCalls(
+    files,
+    sites.map(([caller, target]) => caller + ' -> ' + target),
+    ({ graph }) => {
+      for (const [caller, target, span] of sites) {
+        if (span === 'local-call')
+          assert.equal(graph.getRelationship('rel:CALLS:' + caller + '->' + target)?.reason, span);
+        else assertCallAt(graph, caller, target, span);
+      }
+    },
+  );
+});
+
+it('preserves a captured writer that can only change a different member', async () => {
+  const source = `function first(){return 1}
+function save(){return 2}
+function print(){return 3}
+export function kept(){
+  const button={click:first,set(){this.click=save;return 1}};
+  function run(action=first){return button.set()}
+  return run(save)
+}
+export function shadow(){
+  var button={click:first,set(){this.click=save;return 1}};
+  function run(action=first){return button.set()}
+  {const button={set:print};return run(button.set=save)}
+}
+export function changed(){
+  const button={click:first,set(){this.click=save;return 1}};
+  function run(action=first){return button.set()}
+  return run(button.set=print)
+}
+export function uncertain(flag=false){
+  const button={click:first,set(){this.click=save;return 1}};
+  function run(action=first){return button.set()}
+  const result=run(flag?(button.set=save):first);
+  button.set=print;
+  return result
+}
+export function later(flag=false){
+  const button={click:first};
+  function run(action=first){return button.click()}
+  const result=run(flag?(button.click=save):first);
+  button.click=print;
+  return result
+}
+export function opaque(flag=false){
+  const button={click:first,set(){this.click=save;return 1}};
+  function run(action=first){return button.set()}
+  button[flag?'set':'click']=print;
+  return run(save)
+}`;
+  // The two conditional arguments have two possible implementations each.
+  // Neither the original member nor a store after the call proves a target.
+  await assertLiteralSites({ 'typed.ts': source, 'plain.js': source }, [
+    ['kept', 'kept.run@5:2', 'local-call'],
+    ['kept.run@5:2', 'set@4:28#0', '6:36:6:48', 'Method', 'kept'],
+    ['shadow', 'shadow.run@10:2', 'local-call'],
+    ['shadow.run@10:2', 'set@9:26#0', '11:36:11:48', 'Method', 'shadow'],
+    ['changed', 'changed.run@15:2', 'local-call'],
+    ['changed.run@15:2', 'print', '16:36:16:48'],
+    ['uncertain', 'uncertain.run@20:2', 'local-call'],
+    ['later', 'later.run@27:2', 'local-call'],
+    ['opaque', 'opaque.run@34:2', 'local-call'],
+  ]);
+});
+
+it('resolves callbacks assigned by the caller through the original imports', async () => {
+  const source = `import { accept as save, print } from './ops.js';
+function first(){return 1}
+function accept(){return 13}
+export function dispatch(){
+  const button={click:first};
+  function run(print=first){return button.click()}
+  run(button.click=save);
+  return run(button.click=print)
+}`;
+  const files = {
+    'typed.ts': source,
+    'plain.js': source,
+    'ops.ts': `export function accept(){return 2}
+export function print(){return 3}
+export function first(){return 4}`,
+  };
+  const callers = ['typed.ts', 'plain.js'].map((file) => 'Function:' + file + ':dispatch');
+  await assertCachedCalls(
+    files,
+    callers.flatMap((caller) => [
+      caller + ' -> ' + caller + '.run@5:2',
+      caller + '.run@5:2 -> Function:ops.ts:accept',
+      caller + '.run@5:2 -> Function:ops.ts:print',
+    ]),
+    ({ graph }) => {
+      for (const caller of callers) {
+        for (const target of ['accept', 'print'])
+          assertCallAt(graph, caller + '.run@5:2', 'Function:ops.ts:' + target, '6:35:6:49');
+      }
+    },
   );
 });
 

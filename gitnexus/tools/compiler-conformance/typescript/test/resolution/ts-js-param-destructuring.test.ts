@@ -1,8 +1,46 @@
 import { describe, expect, it, getRelationships, useFixture } from '../../../support/fixtures.js';
+import { assertCachedCalls, assertCallAt } from '../../../support/cached-calls.js';
 import {
   expectRefusal,
   methodTargets,
 } from '../../../../../test/helpers/parameter-destructuring.js';
+
+it('resolves parameters and array bindings named undefined without leaking their types', async () => {
+  const widget = 'Method:model.ts:Widget.draw#0';
+  const other = 'Method:model.ts:Other.draw#0';
+  await assertCachedCalls(
+    {
+      'model.ts': `export class Widget { draw() {return 1} }
+export class Other { draw() {return 2} }`,
+      'app.ts': `import type { Widget, Other } from './model.js';
+export function direct([undefined]: [Widget]) { return undefined.draw() }
+export function nested([, [undefined]]: [Widget, [Other]]) { return undefined.draw() }
+export function shadow(undefined: Other) { return undefined.draw() }
+export function unknown(undefined: any) { return undefined.draw() }`,
+      'plain.js': `import { Widget } from './model.js';
+export function local() { const [undefined] = [new Widget()]; return undefined.draw() }
+/** @param {Widget} undefined */
+export function shadow(undefined) { return undefined.draw() }
+/** @param {*} undefined */
+export function unknown(undefined) { return undefined.draw() }`,
+    },
+    [
+      'Function:app.ts:direct -> ' + widget,
+      'Function:app.ts:nested -> ' + other,
+      'Function:app.ts:shadow -> ' + other,
+      'Function:plain.js:local -> Class:model.ts:Widget',
+      'Function:plain.js:local -> ' + widget,
+      'Function:plain.js:shadow -> ' + widget,
+    ],
+    ({ graph }) => {
+      assertCallAt(graph, 'Function:app.ts:direct', widget, '2:55:2:71');
+      assertCallAt(graph, 'Function:app.ts:nested', other, '3:68:3:84');
+      assertCallAt(graph, 'Function:app.ts:shadow', other, '4:50:4:66');
+      assertCallAt(graph, 'Function:plain.js:local', widget, '2:69:2:85');
+      assertCallAt(graph, 'Function:plain.js:shadow', widget, '4:43:4:59');
+    },
+  );
+});
 
 describe('TS destructured parameter type bindings (#1646)', () => {
   const result = useFixture('ts-param-destructuring', {

@@ -174,8 +174,10 @@ function classReceiverBinding(fnNode: SyntaxNode): CaptureMatch | null {
   return implicitClassReceiver(fnNode, enclosingType, binding);
 }
 
-// A type parameter can hide the class name only at the method. For body
-// declarations, skip the lexical check when even the spelling is absent.
+const unicodeEscape = String.raw`\u`;
+
+// resolveDeclaredReceivers in local-loaders.ts uses this marker to set
+// @type.lookup-scope when a type parameter or body declaration hides the class.
 function implicitClassReceiver(
   fn: SyntaxNode,
   owner: SyntaxNode,
@@ -187,7 +189,12 @@ function implicitClassReceiver(
   const generic =
     fn.childForFieldName('type_parameters') || owner.childForFieldName('type_parameters');
   const name = binding['@type-binding.type'].text;
-  if (generic || body.includes(name) || body.includes('\\u') || name.includes('\\u')) {
+  if (
+    generic ||
+    body.includes(name) ||
+    body.includes(unicodeEscape) ||
+    name.includes(unicodeEscape)
+  ) {
     binding['@type.class-this'] = syntheticCapture('@type.class-this', fn, generic ? 'this' : name);
   }
   return binding;

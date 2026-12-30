@@ -703,6 +703,16 @@ function reportProject(
       }
     }
 
+    // The checker exposes both accessors as one property. Only a
+    // declaration of the same kind overrides this particular body.
+    function baseOverrideTarget(method, member) {
+      if (isAccessor(method)) {
+        return member?.declarations.find(({ kind }) => kind === method.kind)?.resolve(project);
+      }
+      const target = symbolDeclaration(member, project);
+      if (isMethod(target)) return target;
+    }
+
     function recordBase(node, base, extendsBase) {
       const classBase = extendsBase && node.kind === SyntaxKind.ClassDeclaration;
       if (classBase && isErasedValueUse(base.expression)) return;
@@ -723,15 +733,8 @@ function reportProject(
           receiver,
           checker.getSymbolAtLocation(method.name)?.name,
         );
-        // The checker exposes both accessors as one property. Only a
-        // declaration of the same kind overrides this particular body.
-        if (isAccessor(method)) {
-          const matched = member?.declarations.find(({ kind }) => kind === method.kind);
-          if (matched) edge('METHOD_OVERRIDES', node, matched.resolve(project));
-        } else {
-          const target = symbolDeclaration(member, project);
-          if (isMethod(target)) edge('METHOD_OVERRIDES', node, target);
-        }
+        const target = baseOverrideTarget(method, member);
+        if (target) edge('METHOD_OVERRIDES', node, target);
       }
     }
 

@@ -5844,6 +5844,414 @@ async function assertInitialCallbackCalls(
   });
 }
 
+test('binds a saved receiver callback at the proved method invocation', async () => {
+  const source = (receiver: string) => `function first(){return 1}
+function save(){return 2}
+function print(){return 3}
+function action(){return 4}
+export function direct(){
+  /** @this {{click:typeof first}} */ function setup(${receiver}){
+    const self=this;
+    const action=self.click;
+    return action()
+  }
+  const button={click:save,setup};
+  return button.setup()
+}
+export function held(){
+  /** @this {{click:typeof first}} */ function setup(${receiver}){
+    const self=this;
+    const action=self.click;
+    return action()
+  }
+  let button={click:print,setup};
+  const old=button;
+  function run(){old.setup()}
+  run();
+  button={click:old.click,setup};
+  return button.click()
+}
+export function shadow(){
+  /** @this {{click:typeof first}} */ function setup(${receiver}){
+    const self=this;
+    const action=self.click;
+    const save=print;
+    return action()
+  }
+  const button={click:save,setup};
+  return button.setup()
+}
+export function competing(){
+  /** @this {{click:typeof first}} */ function setup(${receiver}){
+    const self=this;
+    const action=self.click;
+    return action()
+  }
+  const left={click:save,setup};
+  const right={click:print,setup};
+  left.setup();
+  return right.setup()
+}
+export function uncalled(){
+  /** @this {{click:typeof first}} */ function setup(${receiver}){
+    const self=this;
+    const action=self.click;
+    return action()
+  }
+  const button={click:save,setup};
+  return button.click()
+}
+export function changed(){
+  /** @this {{click:typeof first}} */ function setup(${receiver}){
+    const self=this;
+    const action=self.click;
+    return action()
+  }
+  const button={click:save,setup};
+  button.setup();
+  button.click=print;
+  return button.click()
+}`;
+  // The type of this.click supplies the signature at each action() call.
+  // Only a proved invocation on one receiver supplies the implementation.
+  await assertInitialCallbackCalls(
+    { 'typed.ts': source('this:{click:typeof first}'), 'plain.js': source('') },
+    [
+      ['direct.setup@5:38', '9:11', '9:19', 'save'],
+      ['direct', '12:9', '12:23', 'direct.setup@5:38', 'setup@10:27', '6:38'],
+      ['held.setup@14:38', '18:11', '18:19', 'print'],
+      ['held.run@21:2', '22:17', '22:28', 'held.setup@14:38', undefined, '15:38'],
+      ['held', '23:2', '23:7', { local: 'held.run@21:2' }, undefined, '22:2'],
+      ['held', '25:9', '25:23', 'print', undefined, '3:0'],
+      ['shadow.setup@27:38', '32:11', '32:19', 'save'],
+      ['shadow', '35:9', '35:23', 'shadow.setup@27:38', 'setup@33:27', '28:38'],
+      ['competing.setup@37:38', '41:11', '41:19'],
+      ['competing', '45:2', '45:14', 'competing.setup@37:38', 'setup@42:25', '38:38'],
+      ['competing', '46:9', '46:22', 'competing.setup@37:38', 'setup@43:27', '38:38'],
+      ['uncalled.setup@48:38', '52:11', '52:19'],
+      ['uncalled', '55:9', '55:23', 'save', 'click@53:16', '2:0'],
+      ['changed.setup@57:38', '61:11', '61:19', 'save'],
+      ['changed', '64:2', '64:16', 'changed.setup@57:38', undefined, '58:38'],
+      ['changed', '66:9', '66:23', 'print', undefined, '2:0'],
+    ],
+  );
+});
+
+test('checks saved setup calls before rebinding their original object', async () => {
+  const source = (receiver: string) => `function first(){return 1}
+function save(){return 2}
+function print(){return 3}
+function setup(){return 4}
+export function retained(){
+  /** @this {{click:typeof first}} */ function setup(${receiver}){const button=this;button.click=save;button.click=print}
+  let button={click:first,setup};
+  const saved=button;
+  function run(){saved.setup()}
+  run();
+  button={click:saved.click,setup};
+  return button
+}
+export function explicit(){
+  /** @this {{click:typeof first}} */ function change(${receiver}){this.click=save;this.click=print}
+  let button={click:first,setup:change};
+  const saved=button;
+  function run(){saved.setup()}
+  run();
+  button={click:saved.click,setup:change};
+  return button
+}
+export function changed(){
+  /** @this {{click:typeof first}} */ function setup(${receiver}){this.click=save;this.click=print}
+  let button={click:first,setup};
+  const saved=button;
+  function run(){saved.setup()}
+  saved.setup=print;
+  run();
+  button={click:saved.click,setup};
+  return button
+}
+export function maybe(flag=false){
+  /** @this {{click:typeof first}} */ function setup(${receiver}){this.click=save;this.click=print}
+  let button={click:first,setup};
+  const saved=button;
+  function run(){saved.setup()}
+  if(flag)saved.setup=print;
+  run();
+  button={click:saved.click,setup};
+  return button
+}
+export function later(){
+  /** @this {{click:typeof first}} */ function setup(${receiver}){this.click=save;this.click=print}
+  function run(){saved.setup()}
+  let button={click:first,setup};
+  const saved=button;
+  run();
+  saved.setup=print;
+  button={click:saved.click,setup};
+  return button
+}
+export function during(){
+  /** @this {{click:typeof first}} */ function setup(${receiver}){const button=this;button.click=save;button.click=print}
+  let button={click:first,setup};
+  const saved=button;
+  function run(unused=print){saved.setup()}
+  run(saved.setup=print);
+  button={click:saved.click,setup};
+  return button
+}`;
+  // The signature stays on the original function. A replacement before
+  // the call supplies print, while the conditional replacement proves
+  // neither function. A later write leaves the setup call intact.
+  await assertInitialCallbackCalls(
+    { 'typed.ts': source('this:{click:typeof first}'), 'plain.js': source('') },
+    [
+      ['retained.run@8:2', '9:17', '9:30', 'retained.setup@5:38', undefined, '6:38'],
+      ['retained', '10:2', '10:7', { local: 'retained.run@8:2' }, undefined, '9:2'],
+      ['explicit.run@17:2', '18:17', '18:30', 'explicit.change@14:38', undefined, '15:38'],
+      ['explicit', '19:2', '19:7', { local: 'explicit.run@17:2' }, undefined, '18:2'],
+      ['changed.run@26:2', '27:17', '27:30', 'print', undefined, '24:38'],
+      ['changed', '29:2', '29:7', { local: 'changed.run@26:2' }, undefined, '27:2'],
+      ['maybe.run@36:2', '37:17', '37:30', undefined, undefined, '34:38'],
+      ['maybe', '39:2', '39:7', { local: 'maybe.run@36:2' }, undefined, '37:2'],
+      ['later.run@44:2', '45:17', '45:30', 'later.setup@43:38', undefined, '44:38'],
+      ['later', '48:2', '48:7', { local: 'later.run@44:2' }, undefined, '45:2'],
+      ['during.run@56:2', '57:29', '57:42', 'print', undefined, '54:38'],
+      ['during', '58:2', '58:24', { local: 'during.run@56:2' }, undefined, '57:2'],
+    ],
+  );
+});
+
+test('orders direct calls and intervening writes between repeated helper invocations', async () => {
+  const source = `function first(){return 1}
+function save(){return 2}
+function print(){return 3}
+function decoy(){return 4}
+export function sequence(){
+  const button={click:first};
+  function run(action=first){return button.click()}
+  button.click();
+  const result=run(button.click=save);
+  button.click();
+  run(button.click=print);
+  return button.click()
+}
+export function scoped(){
+  const button={click:first};
+  function run(action=first){return button.click()}
+  run(button.click=save);
+  {
+    const print=decoy;
+    const value=run(button.click=print);
+    return [value,button.click()]
+  }
+}
+export function inactive(){
+  const button={click:first};
+  function run(action=first){return button.click()}
+  function unused(){return run(button.click=decoy)}
+  run(button.click=save);
+  return run(button.click=print)
+}
+export function written(){
+  const button={click:first,replace(){this.click=print}};
+  function run(action=first){return button.click()}
+  run(button.click=save);
+  button.replace();
+  return run()
+}
+export function separate(){
+  const button={click:first};
+  function run(action=first){return button.click()}
+  function replace(){button.click=print}
+  run(button.click=save);
+  replace();
+  return run()
+}
+export function optional(flag=false){
+  const button={click:first};
+  function run(action=first){return button.click()}
+  run(button.click=save);
+  if(flag)button.click=print;
+  return run()
+}
+export function branches(flag=false){
+  const button={click:first};
+  function run(action=first){return button.click()}
+  if(flag)run(button.click=save);
+  else run(button.click=print);
+  return run()
+}
+export function restore(){
+  const button={click:first,replace(){this.click=decoy}};
+  function run(action=first){return button.click()}
+  run(button.click=save);
+  button.replace();
+  return run(button.click=print)
+}
+export function saved(){
+  const button={click:first};
+  function run(action=first){return button.click()}
+  run(button.click=save);
+  const action=button.click=print;
+  return run(action)
+}`;
+  // Each direct use observes one value. The helper can observe several,
+  // but a call in an unused function cannot change what the helper sees.
+  // In optional, only the first invocation has a definite callback.
+  await assertInitialCallbackCalls({ 'typed.ts': source, 'plain.js': source }, [
+    ['sequence.run@6:2', '7:36', '7:50', ['save', 'print']],
+    ['sequence', '8:2', '8:16', 'first'],
+    ['sequence', '9:15', '9:37', { local: 'sequence.run@6:2' }, undefined, '7:2'],
+    ['sequence', '10:2', '10:16', 'save'],
+    ['sequence', '11:2', '11:25', undefined, undefined, '7:2'],
+    ['sequence', '12:9', '12:23', 'print'],
+    ['scoped.run@15:2', '16:36', '16:50', ['save', 'decoy']],
+    ['scoped', '17:2', '17:24', { local: 'scoped.run@15:2' }, undefined, '16:2'],
+    ['scoped', '20:16', '20:39', undefined, undefined, '16:2'],
+    ['scoped', '21:18', '21:32', 'decoy'],
+    ['inactive.run@25:2', '26:36', '26:50', ['save', 'print']],
+    ['inactive.unused@26:2', '27:27', '27:50', { local: 'inactive.run@25:2' }, undefined, '26:2'],
+    ['inactive', '28:2', '28:24', { local: 'inactive.run@25:2' }, undefined, '26:2'],
+    ['inactive', '29:9', '29:32', undefined, undefined, '26:2'],
+    ['written.run@32:2', '33:36', '33:50', ['save', 'print']],
+    ['written', '34:2', '34:24', { local: 'written.run@32:2' }, undefined, '33:2'],
+    ['written', '35:2', '35:18', undefined, { method: 'replace@31:28#0' }, '32:28'],
+    ['written', '36:9', '36:14', undefined, undefined, '33:2'],
+    ['separate.run@39:2', '40:36', '40:50', ['save', 'print']],
+    ['separate', '42:2', '42:24', { local: 'separate.run@39:2' }, undefined, '40:2'],
+    ['separate', '43:2', '43:11', { local: 'separate.replace@40:2' }, undefined, '41:2'],
+    ['separate', '44:9', '44:14', undefined, undefined, '40:2'],
+    ['optional.run@47:2', '48:36', '48:50', 'save'],
+    ['optional', '49:2', '49:24', { local: 'optional.run@47:2' }, undefined, '48:2'],
+    ['optional', '51:9', '51:14', undefined, undefined, '48:2'],
+    ['branches.run@54:2', '55:36', '55:50', ['save', 'print']],
+    ['branches', '56:10', '56:32', { local: 'branches.run@54:2' }, undefined, '55:2'],
+    ['branches', '57:7', '57:30', undefined, undefined, '55:2'],
+    ['branches', '58:9', '58:14', undefined, undefined, '55:2'],
+    ['restore.run@61:2', '62:36', '62:50', ['save', 'print']],
+    ['restore', '63:2', '63:24', { local: 'restore.run@61:2' }, undefined, '62:2'],
+    ['restore', '64:2', '64:18', undefined, { method: 'replace@60:28#0' }, '61:28'],
+    ['restore', '65:9', '65:32', undefined, undefined, '62:2'],
+    ['saved.run@68:2', '69:36', '69:50', ['save', 'print']],
+    ['saved', '70:2', '70:24', { local: 'saved.run@68:2' }, undefined, '69:2'],
+    ['saved', '72:9', '72:20', undefined, undefined, '69:2'],
+  ]);
+});
+
+test('tracks the callbacks installed at each invocation of the same helper', async () => {
+  const source = `function first(){return 1}
+function save(){return 2}
+function print(){return 3}
+function local(){return 4}
+export function both(){
+  const button={click:first};
+  function run(action=first){return button.click()}
+  run(button.click=save);
+  return run(button.click=print)
+}
+export function restored(){
+  let button={click(){return 1}};
+  function run(action=first){return button.click()}
+  run(button.click=save);
+  run(button.click=print);
+  return run(button.click=save)
+}
+export function earlier(){
+  const button={click:first};
+  function run(action=first){return button.click()}
+  button.click();
+  run(button.click=save);
+  return run(button.click=first)
+}
+export function shadow(){
+  const button={click:first};
+  function run(action=first){return button.click()}
+  run(button.click=save);
+  const print=local;
+  {const local=first;return run(button.click=print)}
+}
+export function alternate(){
+  const button={click:first};
+  function run(action=first){return button.click()}
+  run(button.click=save);
+  function again(){return run(button.click=print)}
+  return again()
+}
+export function guarded(flag=false){
+  const button={click:first};
+  function run(action=first){return button.click()}
+  run(button.click=save);
+  if (flag) return run((button.click=print));
+  return run()
+}
+export function reset(){
+  const button={click:first};
+  function run(action=first){return button.click()}
+  run(button.click=save);
+  button.click=first;
+  return run(/* again */button.click=print)
+}
+export function other(){
+  const button={click:first};
+  function run(action=first){return button.click()}
+  run(button.click=save);
+  {const button={click:first};return run(button.click=print)}
+}
+export function changed(){
+  const button={click:first};
+  function run(action=first){return button.click()}
+  run(button.click=save);
+  let print=local;
+  print=save;
+  return run(button.click=print)
+}
+export function unknown(flag=false){
+  const button={click:first};
+  function run(action=first){return button.click()}
+  run(button.click=save);
+  const uncertain=flag?print:local;
+  return run(button.click=uncertain)
+}`;
+  // The signature belongs to the initializer. Each invocation of run
+  // can install a different implementation at the same member call site.
+  await assertInitialCallbackCalls({ 'typed.ts': source, 'plain.js': source }, [
+    ['both.run@6:2', '7:36', '7:50', ['save', 'print']],
+    ['both', '8:2', '8:24', { local: 'both.run@6:2' }, undefined, '7:2'],
+    ['both', '9:9', '9:32', undefined, undefined, '7:2'],
+    ['restored.run@12:2', '13:36', '13:50', ['save', 'print'], undefined, '12:14'],
+    ['restored', '14:2', '14:24', { local: 'restored.run@12:2' }, undefined, '13:2'],
+    ['restored', '15:2', '15:25', undefined, undefined, '13:2'],
+    ['restored', '16:9', '16:31', undefined, undefined, '13:2'],
+    ['earlier.run@19:2', '20:36', '20:50', ['save', 'first']],
+    ['earlier', '21:2', '21:16', 'first'],
+    ['earlier', '22:2', '22:24', { local: 'earlier.run@19:2' }, undefined, '20:2'],
+    ['earlier', '23:9', '23:32', undefined, undefined, '20:2'],
+    ['shadow.run@26:2', '27:36', '27:50', ['save', 'local']],
+    ['shadow', '28:2', '28:24', { local: 'shadow.run@26:2' }, undefined, '27:2'],
+    ['shadow', '30:28', '30:51', undefined, undefined, '27:2'],
+    ['alternate.run@33:2', '34:36', '34:50', ['save', 'print']],
+    ['alternate', '35:2', '35:24', { local: 'alternate.run@33:2' }, undefined, '34:2'],
+    ['alternate.again@35:2', '36:26', '36:49', { local: 'alternate.run@33:2' }, undefined, '34:2'],
+    ['alternate', '37:9', '37:16', { local: 'alternate.again@35:2' }, undefined, '36:2'],
+    ['guarded.run@40:2', '41:36', '41:50', ['save', 'print']],
+    ['guarded', '42:2', '42:24', { local: 'guarded.run@40:2' }, undefined, '41:2'],
+    ['guarded', '43:19', '43:44', undefined, undefined, '41:2'],
+    ['guarded', '44:9', '44:14', undefined, undefined, '41:2'],
+    ['reset.run@47:2', '48:36', '48:50', ['save', 'print']],
+    ['reset', '49:2', '49:24', { local: 'reset.run@47:2' }, undefined, '48:2'],
+    ['reset', '51:9', '51:43', undefined, undefined, '48:2'],
+    ['other.run@54:2', '55:36', '55:50', 'save'],
+    ['other', '56:2', '56:24', { local: 'other.run@54:2' }, undefined, '55:2'],
+    ['other', '57:37', '57:60', undefined, undefined, '55:2'],
+    ['changed.run@60:2', '61:36', '61:50', 'save'],
+    ['changed', '62:2', '62:24', { local: 'changed.run@60:2' }, undefined, '61:2'],
+    ['changed', '65:9', '65:32', undefined, undefined, '61:2'],
+    ['unknown.run@68:2', '69:36', '69:50', 'save'],
+    ['unknown', '70:2', '70:24', { local: 'unknown.run@68:2' }, undefined, '69:2'],
+    ['unknown', '72:9', '72:36', undefined, undefined, '69:2'],
+  ]);
+});
+
 test('orders a helper write by invocation when a method returns the same object', async () => {
   const source = `function first(){return 1}
 function spare(){return 2}
@@ -5879,7 +6287,8 @@ export function possible(flag=false){const b={go:first,reset(){return this}};fun
     ['after', '9:98', '9:112', 'first', 'go@8:33'],
     ['after', '9:98', '9:107', undefined, { method: 'reset@8:42#0' }, '9:42'],
     ['after', '9:113', '9:118', { local: 'after.set@8:64' }, undefined, '9:64'],
-    ['unused', '10:98', '10:112', 'first'],
+    // The helper never runs. The property and its initializer both survive.
+    ['unused', '10:98', '10:112', 'first', 'go@9:34'],
     ['unused', '10:98', '10:107', undefined, { method: 'reset@9:43#0' }, '10:43'],
     ['direct', '11:91', '11:96', { local: 'direct.set@10:65' }, undefined, '11:65'],
     ['direct', '11:115', '11:129', 'spare', 'go@10:34'],
@@ -6234,10 +6643,10 @@ export function replace(flag = true){const menu={enter:save,setup(){return this}
   // The call signature can still name the method on the original object.
   // A copied method reads this.click on the object it was called on.
   await assertInitialCallbackCalls({ 'controls.ts': source, 'plain.js': source }, [
-    ['copied', '4:118', '4:140', 'save', undefined, '4:58'],
+    ['copied', '4:118', '4:140', 'save', 'click@3:99', '4:58'],
     ['copied', '4:118', '4:132', undefined, { method: 'setup@3:37#0' }, '4:37'],
     ['held', '5:121', '5:135', undefined, { method: 'setup@4:35#0' }, '5:35'],
-    ['held', '5:143', '5:156', 'save', undefined, '5:56'],
+    ['held', '5:143', '5:156', 'save', 'click@4:97', '5:56'],
     ['basic', '6:106', '6:128', undefined, { method: 'click@5:57#0' }, '6:57'],
     ['basic', '6:106', '6:120', undefined, { method: 'setup@5:36#0' }, '6:36'],
     ['returned', '7:79', '7:102', 'open', 'setup@6:41.launch@6:57'],
@@ -6258,6 +6667,750 @@ export function replace(flag = true){const menu={enter:save,setup(){return this}
     ['opaque', '14:129', '14:143', undefined, undefined, '14:33'],
     ['replace', '15:170', '15:192'],
     ['replace', '15:170', '15:184', undefined, undefined, '15:107'],
+  ]);
+});
+
+test('follows the object returned by a replacement setup method', async () => {
+  const source = `function save(){return 1}
+function print(){return 2}
+function wrong(){return 3}
+function click(){return 4}
+export function replace(){
+  const menu={click:print,setup(){return this}};
+  const button={click:save,setup(){return this}};
+  button.setup=()=>menu;
+  return button.setup().click()
+}
+export function reused(flag=false){
+  const menu={click:print,setup(){return this}};
+  const button={click:save,setup(){return flag?menu:this}};
+  button.setup=()=>{return menu};
+  return button.setup().click()
+}
+export function conditional(flag=false){
+  const menu={click:print,setup(){return this}};
+  const button={click:save,setup(){return this}};
+  button.setup=()=>flag?menu:button;
+  return button.setup().click()
+}
+export function overwritten(flag=false){
+  const menu={click:print,setup(){return this}};
+  const button={click:save,setup(){return this}};
+  button.setup=()=>menu;
+  if(flag)menu.click=wrong;
+  return button.setup().click()
+}
+export function changed(flag=false){
+  const menu={click:print,setup(){return this}};
+  const button={click:save,setup(){return menu},label:(menu.click=flag?wrong:save)};
+  button.setup=()=>menu;
+  return button.setup().click()
+}
+export function getter(flag=false){
+  const menu={get click(){return flag?print:save},setup(){return this}};
+  const button={click:save,setup(){return this}};
+  button.setup=()=>menu;
+  return button.setup().click()
+}`;
+  // The checker keeps the original setup signature. The call no longer
+  // runs that method. Only a definite replacement identifies the result.
+  await assertInitialCallbackCalls({ 'typed.ts': source, 'plain.js': source }, [
+    ['replace', '9:9', '9:31', 'print', 'click@5:14'],
+    ['replace', '9:9', '9:23', undefined, undefined, '7:27'],
+    ['reused', '15:9', '15:31', 'print', 'click@11:14'],
+    ['reused', '15:9', '15:23', undefined, undefined, '13:27'],
+    ['conditional', '21:9', '21:31'],
+    ['conditional', '21:9', '21:23', undefined, undefined, '19:27'],
+    ['overwritten', '28:9', '28:31'],
+    ['overwritten', '28:9', '28:23', undefined, undefined, '25:27'],
+    ['changed', '34:9', '34:31', undefined, undefined, '2:0'],
+    ['changed', '34:9', '34:23', undefined, undefined, '32:27'],
+    ['getter', '40:9', '40:31'],
+    ['getter', '40:9', '40:23', undefined, undefined, '38:27'],
+  ]);
+});
+
+test('reads the returned object in the factory scope across writes and shadows', async () => {
+  const source = `function save(){return 1}
+function print(){return 2}
+function wrong(){return 3}
+function click(){return 4}
+export function written(){
+  const menu={click:print};
+  const button={click:save,setup(){return menu}};
+  button.click=wrong;
+  return button.setup().click()
+}
+export function alias(){
+  const menu={click:print};
+  const button={click:save,setup(){return menu}};
+  const old=button;
+  old.click=wrong;
+  return button.setup().click()
+}
+export function guarded(flag=false){
+  const menu={click:print};
+  const button={click:save,setup(){return menu}};
+  if(flag)button.click=wrong;
+  return button.setup().click()
+}
+export function nested(){
+  const menu={click:print};
+  const button={click:save,setup(){return menu}};
+  {const print=wrong;return button.setup().click()}
+}
+export function hidden(){
+  const menu={click:print};
+  const button={click:save,setup(){return menu}};
+  {const menu={click:wrong};return button.setup().click()}
+}
+export function store(flag=false){
+  const menu={click:print};
+  const button={click:save,setup(){return menu}};
+  if(flag)menu.click=wrong;
+  return button.setup().click()
+}`;
+  // A store on button does not change menu. A shadow at the call site
+  // cannot select a different menu or change the callback captured there.
+  await assertInitialCallbackCalls({ 'typed.ts': source, 'plain.js': source }, [
+    ['written', '9:9', '9:31', 'print', 'click@5:14', '2:0'],
+    ['written', '9:9', '9:23', undefined, { method: 'setup@6:27#0' }, '7:27'],
+    ['alias', '16:9', '16:31', 'print', 'click@11:14', '2:0'],
+    ['alias', '16:9', '16:23', undefined, { method: 'setup@12:27#0' }, '13:27'],
+    ['guarded', '22:9', '22:31', 'print', 'click@18:14', '2:0'],
+    ['guarded', '22:9', '22:23', undefined, { method: 'setup@19:27#0' }, '20:27'],
+    ['nested', '27:28', '27:50', 'print', 'click@24:14', '2:0'],
+    ['nested', '27:28', '27:42', undefined, { method: 'setup@25:27#0' }, '26:27'],
+    ['hidden', '32:35', '32:57', 'print', 'click@29:14', '2:0'],
+    ['hidden', '32:35', '32:49', undefined, { method: 'setup@30:27#0' }, '31:27'],
+    ['store', '38:9', '38:31', undefined, undefined, '2:0'],
+    ['store', '38:9', '38:23', undefined, { method: 'setup@35:27#0' }, '36:27'],
+  ]);
+});
+
+test('keeps the common returned callback without choosing a property owner', async () => {
+  const source = `function save(){return 1}
+function print(){return 2}
+function click(){return 3}
+function wrong(){return 4}
+export function same(flag=false){
+  const menu={click:print};
+  const button={click:save,setup(){return flag?menu:this}};
+  button.click=print;
+  return button.setup().click()
+}
+export function alias(flag=false){
+  const menu={click:print};
+  const button={click:save,setup(){return flag?this:menu}};
+  const old=button;
+  old.click=print;
+  return button.setup().click()
+}
+export function different(flag=false){
+  const menu={click:print};
+  const button={click:save,setup(){return flag?menu:this}};
+  button.click=wrong;
+  return button.setup().click()
+}
+export function conditional(flag=false,edit=false){
+  const menu={click:print};
+  const button={click:save,setup(){return flag?menu:this}};
+  if(edit)button.click=print;
+  return button.setup().click()
+}
+export function shifted(flag=false){
+  const menu={click:print};
+  const button={click:save,setup(){return flag?menu:this}};
+  button.click=print;
+  menu.click=wrong;
+  return button.setup().click()
+}`;
+  // The compiler supplies the same call signature in all five functions.
+  // Only the first two install print on both possible receivers.
+  await assertInitialCallbackCalls({ 'typed.ts': source, 'plain.js': source }, [
+    ['same', '9:9', '9:31', 'print', undefined, '2:0'],
+    ['same', '9:9', '9:23', undefined, { method: 'setup@6:27#0' }, '7:27'],
+    ['alias', '16:9', '16:31', 'print', undefined, '2:0'],
+    ['alias', '16:9', '16:23', undefined, { method: 'setup@12:27#0' }, '13:27'],
+    ['different', '22:9', '22:31', undefined, undefined, '2:0'],
+    ['different', '22:9', '22:23', undefined, { method: 'setup@19:27#0' }, '20:27'],
+    ['conditional', '28:9', '28:31', undefined, undefined, '2:0'],
+    ['conditional', '28:9', '28:23', undefined, { method: 'setup@25:27#0' }, '26:27'],
+    ['shifted', '35:9', '35:31', undefined, undefined, '2:0'],
+    ['shifted', '35:9', '35:23', undefined, { method: 'setup@31:27#0' }, '32:27'],
+  ]);
+});
+
+test('preserves the returned property while its installed callback can change', async () => {
+  const source = `function save(){return 1}
+function print(){return 2}
+function click(){return 3}
+function wrong(){return 4}
+export function conditional(flag=false){
+  const button={click:save,setup(){return this}};
+  if(flag)button.click=print;
+  return button.setup().click()
+}
+export function shadow(flag=false){
+  const menu={click:wrong};
+  const button={click:save,setup(){return this}};
+  if(flag)button.click=print;
+  return (button.setup)().click()
+}
+export function saved(flag=false){
+  const button={click:save,setup(){return this}};
+  if(flag)button.click=print;
+  const item=button.setup();
+  return item.click()
+}
+export function switcher(flag=false){
+  const menu={click:wrong};
+  const button={click:save,setup(){return flag?menu:this}};
+  if(flag)button.click=print;
+  return button.setup().click()
+}
+export function alias(flag=false){
+  const button={click:save,setup(){return this}};
+  const other=button;
+  if(flag)other.click=print;
+  return button.setup().click()
+}
+export function multiple(flag=false){
+  const button={click:save,setup(){return this}};
+  button.click=wrong;
+  if(flag)button.click=print;
+  return button.setup().click()
+}`;
+  // Only switcher can return a different receiver. A guard can
+  // change the installed callback without changing its property.
+  await assertInitialCallbackCalls({ 'typed.ts': source, 'plain.js': source }, [
+    ['conditional', '8:9', '8:31', ['save', 'print'], 'click@5:16'],
+    ['conditional', '8:9', '8:23', undefined, { method: 'setup@5:27#0' }, '6:27'],
+    ['shadow', '14:9', '14:33', ['save', 'print'], 'click@11:16'],
+    ['shadow', '14:9', '14:25', undefined, { method: 'setup@11:27#0' }, '12:27'],
+    ['saved', '19:13', '19:27', undefined, { method: 'setup@16:27#0' }, '17:27'],
+    ['saved', '20:9', '20:21', ['save', 'print'], 'click@16:16'],
+    ['switcher', '26:9', '26:31', undefined, undefined, '4:0'],
+    ['switcher', '26:9', '26:23', undefined, { method: 'setup@23:27#0' }, '24:27'],
+    ['alias', '32:9', '32:31', ['save', 'print'], 'click@28:16'],
+    ['alias', '32:9', '32:23', undefined, { method: 'setup@28:27#0' }, '29:27'],
+    ['multiple', '38:9', '38:31', ['wrong', 'print'], 'click@34:16'],
+    ['multiple', '38:9', '38:23', undefined, { method: 'setup@34:27#0' }, '35:27'],
+  ]);
+});
+
+test('orders adjacent callback writes around a replaced setup method', async () => {
+  const source = `function save(){return 1}
+function print(){return 2}
+function open(){return 3}
+function click(){return 4}
+function setup(){return 5}
+export function before(){
+  const menu={click:print,setup(){return this}};
+  const button={click:save,setup(){return this}};
+  menu.click=open;
+  button.setup=()=>menu;
+  return button.setup().click()
+}
+export function after(){
+  const menu={click:print,setup(){return this}};
+  const button={click:save,setup(){return this}};
+  button.setup=()=>menu;
+  menu.click=open;
+  return button.setup().click()
+}
+export function old(){
+  const menu={click:print,setup(){return this}};
+  const button={click:save,setup(){return this}};
+  button.click=open;
+  button.setup=()=>menu;
+  return button.setup().click()
+}
+export function again(){
+  const menu={click:print,setup(){return this}};
+  const button={click:save,setup(){return this}};
+  button.setup=()=>menu;
+  button.setup=()=>button;
+  return button.setup().click()
+}
+export function latest(){
+  const menu={click:print,setup(){return this}};
+  const button={click:save,setup(){return this}};
+  button.setup=()=>button;
+  button.setup=()=>menu;
+  return button.setup().click()
+}
+export function saved(){
+  const menu={click:print,setup(){return this}};
+  const button={click:save,setup(){return this}};
+  button.setup=()=>menu;
+  menu.click=open;
+  const saved=button.setup();
+  return saved.click()
+}
+export function self(){
+  const menu={click:print,setup(){return this}};
+  const button={click:save,setup(){return this}};
+  button.setup=()=>button;
+  button.click=open;
+  return button.setup().click()
+}
+export function setter(){
+  const menu={get click(){return print},set click(value){void value},setup(){return this}};
+  const button={click:save,setup(){return this}};
+  button.setup=()=>menu;
+  menu.click=open;
+  return button.setup().click()
+}
+export function unknown(flag=false){
+  const menu={click:print,setup(){return this}};
+  const button={click:save,setup(){return this}};
+  button.setup=()=>menu;
+  if(flag)menu.click=open;
+  return button.setup().click()
+}`;
+  // Setup now has an anonymous implementation. Its initial method and
+  // the same-named free function must both stay out of the call graph.
+  await assertInitialCallbackCalls({ 'typed.ts': source, 'plain.js': source }, [
+    ['before', '11:9', '11:31', 'open', 'click@6:14'],
+    ['before', '11:9', '11:23', undefined, undefined, '8:27'],
+    ['after', '18:9', '18:31', 'open', 'click@13:14'],
+    ['after', '18:9', '18:23', undefined, undefined, '15:27'],
+    ['old', '25:9', '25:31', 'print', 'click@20:14'],
+    ['old', '25:9', '25:23', undefined, undefined, '22:27'],
+    ['again', '32:9', '32:31', 'save', 'click@28:16'],
+    ['again', '32:9', '32:23', undefined, undefined, '29:27'],
+    ['latest', '39:9', '39:31', 'print', 'click@34:14'],
+    ['latest', '39:9', '39:23', undefined, undefined, '36:27'],
+    ['saved', '46:14', '46:28', undefined, undefined, '43:27'],
+    ['saved', '47:9', '47:22', 'open', 'click@41:14'],
+    ['self', '54:9', '54:31', 'open', 'click@50:16'],
+    ['self', '54:9', '54:23', undefined, undefined, '51:27'],
+    ['setter', '61:9', '61:31'],
+    ['setter', '61:9', '61:23', undefined, undefined, '58:27'],
+    ['unknown', '68:9', '68:31'],
+    ['unknown', '68:9', '68:23', undefined, undefined, '65:27'],
+  ]);
+});
+
+test('uses the installed method’s bindings across a local alias or shadow', async () => {
+  const pair = `  const menu={click:print,setup(){return this}};
+  const button={click:save,setup(){return this}};`;
+  const source = `function save(){return 1}
+function print(){return 2}
+function open(){return 3}
+function click(){return 4}
+function setup(){return 5}
+export function alias(){
+${pair}
+  const old=menu;
+  old.click=open;
+  button.setup=()=>menu;
+  return button.setup().click()
+}
+export function between(){
+${pair}
+  button.setup=()=>menu;
+  const old=menu;
+  old.click=open;
+  return button.setup().click()
+}
+export function saved(){
+${pair}
+  const old=menu;
+  button.setup=()=>menu;
+  old.click=open;
+  const item=button.setup();
+  return item.click()
+}
+export function local(){
+${pair}
+  button.setup=()=>menu;
+  {const menu={click:open};
+  return button.setup().click()}
+}
+export function action(){
+${pair}
+  button.setup=()=>menu;
+  {const print=open;
+  return button.setup().click()}
+}
+export function store(){
+${pair}
+  const old=menu;
+  old.click=open;
+  button.setup=()=>menu;
+  {const open=save;
+  return button.setup().click()}
+}
+export function different(){
+${pair}
+  const old=button;
+  old.click=open;
+  button.setup=()=>menu;
+  return button.setup().click()
+}
+export function setter(){
+  const menu={get click(){return print},set click(value){void value},setup(){return this}};
+  const button={click:save,setup(){return this}};
+  const old=menu;
+  old.click=open;
+  button.setup=()=>menu;
+  return button.setup().click()
+}
+export function shadow(){
+${pair}
+  button.setup=()=>menu;
+  {const button={click:open,setup(){return this}};
+  return button.setup().click()}
+}
+export function uncertain(flag=false){
+${pair}
+  let old=menu;
+  if(flag)old=button;
+  old.click=open;
+  button.setup=()=>menu;
+  return button.setup().click()
+}`;
+  // A write through old still targets its original object. A local
+  // declaration at the call site cannot change what the arrow captured.
+  await assertInitialCallbackCalls({ 'typed.ts': source, 'plain.js': source }, [
+    ['alias', '12:9', '12:31', 'open', 'click@6:14'],
+    ['alias', '12:9', '12:23', undefined, undefined, '8:27'],
+    ['between', '20:9', '20:31', 'open', 'click@14:14'],
+    ['between', '20:9', '20:23', undefined, undefined, '16:27'],
+    ['saved', '28:13', '28:27', undefined, undefined, '24:27'],
+    ['saved', '29:9', '29:21', 'open', 'click@22:14'],
+    ['local', '36:9', '36:31', 'print', 'click@31:14'],
+    ['local', '36:9', '36:23', undefined, undefined, '33:27'],
+    ['action', '43:9', '43:31', 'print', 'click@38:14'],
+    ['action', '43:9', '43:23', undefined, undefined, '40:27'],
+    ['store', '52:9', '52:31', 'open', 'click@45:14'],
+    ['store', '52:9', '52:23', undefined, undefined, '47:27'],
+    ['different', '60:9', '60:31', 'print', 'click@54:14'],
+    ['different', '60:9', '60:23', undefined, undefined, '56:27'],
+    ['setter', '68:9', '68:31'],
+    ['setter', '68:9', '68:23', undefined, undefined, '64:27'],
+    ['shadow', '75:9', '75:31', 'open', 'click@73:17', '3:0'],
+    ['shadow', '75:9', '75:23', undefined, { method: 'setup@73:28#0' }, '74:28'],
+    ['uncertain', '84:9', '84:31'],
+    ['uncertain', '84:9', '84:23', undefined, undefined, '79:27'],
+  ]);
+});
+
+test('resolves a setup installed inside a block on the captured receiver', async () => {
+  const pair = `  const menu={click:print,side:save,setup(){return this}};
+  const button={click:save,side:print,setup(){return this}};`;
+  const source = `function save(){return 1}
+function print(){return 2}
+function open(){return 3}
+function click(){return 4}
+function setup(){return 5}
+export function same(){
+${pair}
+  {button.setup=()=>menu;
+  return button.setup().click()}
+}
+export function write(){
+${pair}
+  {const old=menu;old.click=open;button.setup=()=>menu;
+  return button.setup().click()}
+}
+export function after(){
+${pair}
+  {const old=menu;button.setup=()=>old;old.click=open;
+  return button.setup().click()}
+}
+export function between(){
+${pair}
+  {button.setup=()=>old;const old=menu;old.click=open;
+  return button.setup().click()}
+}
+export function back(){
+${pair}
+  {const menu=button;menu.click=open;button.setup=()=>menu;
+  return button.setup().click()}
+}
+export function hidden(){
+${pair}
+  {const print=menu;print.side=open;button.setup=()=>print;
+  return button.setup().click()}
+}
+export function outer(){
+${pair}
+  const old=menu;old.click=open;button.setup=()=>old;
+  return button.setup().click()
+}
+export function capture(edit=(item={click:save})=>{item.click=save}){
+${pair}
+  {const old=menu;old.click=open;button.setup=()=>old;edit(menu);
+  return button.setup().click()}
+}
+export function setter(){
+  const menu={get click(){return print},set click(value){void value},side:save,setup(){return this}};
+  const button={click:save,side:print,setup(){return this}};
+  {const old=menu;old.click=open;button.setup=()=>old;
+  return button.setup().click()}
+}
+export function change(flag=false){
+${pair}
+  {let old=menu;if(flag)old=button;old.click=open;button.setup=()=>old;
+  return button.setup().click()}
+}`;
+  // The arrow reads the alias on invocation. A property initialized
+  // outside the block retains its original lexical binding.
+  await assertInitialCallbackCalls({ 'typed.ts': source, 'plain.js': source }, [
+    ['same', '10:9', '10:31', 'print', 'click@6:14'],
+    ['same', '10:9', '10:23', undefined, undefined, '8:38'],
+    ['write', '16:9', '16:31', 'open', 'click@12:14'],
+    ['write', '16:9', '16:23', undefined, undefined, '14:38'],
+    ['after', '22:9', '22:31', 'open', 'click@18:14'],
+    ['after', '22:9', '22:23', undefined, undefined, '20:38'],
+    ['between', '28:9', '28:31', 'open', 'click@24:14'],
+    ['between', '28:9', '28:23', undefined, undefined, '26:38'],
+    ['back', '34:9', '34:31', 'open', 'click@31:16'],
+    ['back', '34:9', '34:23', undefined, undefined, '32:38'],
+    ['hidden', '40:9', '40:31', 'print', 'click@36:14'],
+    ['hidden', '40:9', '40:23', undefined, undefined, '38:38'],
+    ['outer', '46:9', '46:31', 'open', 'click@42:14'],
+    ['outer', '46:9', '46:23', undefined, undefined, '44:38'],
+    ['capture', '51:54', '51:64', undefined, undefined, '48:29'],
+    ['capture', '52:9', '52:31'],
+    ['capture', '52:9', '52:23', undefined, undefined, '50:38'],
+    ['setter', '58:9', '58:31'],
+    ['setter', '58:9', '58:23', undefined, undefined, '56:38'],
+    ['change', '64:9', '64:31'],
+    ['change', '64:9', '64:23', undefined, undefined, '62:38'],
+  ]);
+});
+
+test('keeps the exact callback across a helper call beside a setup assignment', async () => {
+  const source = (parameter: string) => `function save(){return 1}
+function print(){return 2}
+function open(){return 3}
+function click(){return 4}
+function setup(){return 5}
+/** @param {{click:typeof save}} target */
+function install(target${parameter}){target.click=open}
+/** @param {{click:typeof save}} target */
+function maybe(target${parameter},enabled=false){if(enabled)target.click=open}
+export function after(){
+  const menu={click:print,setup(){return this}};
+  const button={click:save,setup(){return this}};
+  button.setup=()=>menu;menu.setup();
+  return button.setup().click()
+}
+export function before(){
+  const menu={click:print,setup(){this.click=save;return this}};
+  const button={click:save,setup(){return this}};
+  menu.setup();button.setup=()=>menu;
+  return button.setup().click()
+}
+export function change(){
+  const menu={click:print,setup(){return this}};
+  const button={click:save,setup(){return this}};
+  install(menu);button.setup=()=>menu;
+  return button.setup().click()
+}
+export function late(){
+  const menu={click:print,setup(){return this}};
+  const button={click:save,setup(){return this}};
+  button.setup=()=>menu;install(menu);
+  return button.setup().click()
+}
+export function shadow(){
+  const open=save;
+  const menu={click:print,setup(){return this}};
+  const button={click:save,setup(){return this}};
+  install(menu);button.setup=()=>menu;
+  return button.setup().click()
+}
+export function uncertain(flag=false){
+  const menu={click:print,setup(){return this}};
+  const button={click:save,setup(){return this}};
+  button.setup=()=>menu;maybe(menu,flag);
+  return button.setup().click()
+}
+export function setter(flag=false){
+  const menu={get click(){return flag?print:save},set click(value){void value},setup(){return this}};
+  const button={click:save,setup(){return this}};
+  install(menu);button.setup=()=>menu;
+  return button.setup().click()
+}
+export function getter(flag=false){
+  const menu={click:print,get setup(){this.click=flag?save:print;return ()=>this}};
+  const button={click:save,setup(){return this}};
+  button.setup=()=>menu;menu.setup();
+  return button.setup().click()
+}`;
+  // The first two menu calls use the original menu method. The button
+  // calls use its replacement, even though the signature stays the same.
+  await assertInitialCallbackCalls(
+    { 'typed.ts': source(':{click:typeof save}'), 'plain.js': source('') },
+    [
+      ['after', '13:24', '13:36', undefined, { method: 'setup@10:26#0' }, '11:26'],
+      ['after', '14:9', '14:31', 'print', 'click@10:14'],
+      ['after', '14:9', '14:23', undefined, undefined, '12:27'],
+      ['before', '19:2', '19:14', undefined, { method: 'setup@16:26#0' }, '17:26'],
+      ['before', '20:9', '20:31', 'save', 'click@16:14'],
+      ['before', '20:9', '20:23', undefined, undefined, '18:27'],
+      ['change', '25:2', '25:15', { local: 'install' }, undefined, '7:0'],
+      ['change', '26:9', '26:31', 'open', 'click@22:14'],
+      ['change', '26:9', '26:23', undefined, undefined, '24:27'],
+      ['late', '31:24', '31:37', { local: 'install' }, undefined, '7:0'],
+      ['late', '32:9', '32:31', 'open', 'click@28:14'],
+      ['late', '32:9', '32:23', undefined, undefined, '30:27'],
+      ['shadow', '38:2', '38:15', { local: 'install' }, undefined, '7:0'],
+      ['shadow', '39:9', '39:31', 'open', 'click@35:14'],
+      ['shadow', '39:9', '39:23', undefined, undefined, '37:27'],
+      ['uncertain', '44:24', '44:40', { local: 'maybe' }, undefined, '9:0'],
+      ['uncertain', '45:9', '45:31'],
+      ['uncertain', '45:9', '45:23', undefined, undefined, '43:27'],
+      ['setter', '50:2', '50:15', { local: 'install' }, undefined, '7:0'],
+      ['setter', '51:9', '51:31'],
+      ['setter', '51:9', '51:23', undefined, undefined, '49:27'],
+      ['getter', '56:24', '56:36', undefined, undefined, '54:72'],
+      ['getter', '57:9', '57:31'],
+      ['getter', '57:9', '57:23', undefined, undefined, '55:27'],
+    ],
+  );
+});
+
+test('checks the reachable callback and original method separately after conditional setup', async () => {
+  const source = `function first(){return 1}
+function spare(){return 2}
+function other(){return 3}
+function go(){return 4}
+function reset(){return 5}
+export function choose(flag=false){
+  const btn={go:first,reset(){return this}};
+  btn.go=flag?first:spare;return btn.reset().go()
+}
+export function alias(flag=false){
+  const btn={go:first,reset(){return this}};
+  const copy=spare;btn.go=flag?copy:other;return btn.reset().go()
+}
+export function before(flag=false){
+  if(flag)return;
+  const btn={go:first,reset(){return this}};
+  btn.go=flag?first:spare;return btn.reset().go()
+}
+export function inside(flag=false){
+  if(flag){
+    const btn={go:first,reset(){return this}};
+    btn.go=flag?other:first;return btn.reset().go()
+  }
+}
+export function sibling(flag=false){
+  const alt={go:other,reset(){return this}};
+  const btn={go:first,reset(){return alt}};
+  btn.go=flag?first:spare;return btn.reset().go()
+}
+export function shared(flag=false){
+  const alt={go:other,reset(){return this}};
+  const btn={go:first,reset(){return alt}};
+  if(flag)btn.reset=()=>alt;return btn.reset().go()
+}
+export function joined(flag=false){
+  const alt={go:other,reset(){return this}};
+  const btn={go:first,reset(){return flag?{go:spare}:alt}};
+  if(flag)btn.reset=()=>alt;return btn.reset().go()
+}
+export function flipped(flag=false){
+  const alt={go:other,reset(){return this}};
+  const btn={go:first,reset(){return flag?alt:{go:spare}}};
+  if(!flag)btn.reset=()=>alt;return btn.reset().go()
+}
+export function split(flag=false){
+  const alt={go:other,reset(){return this}};
+  const btn={go:first,reset(){return flag?alt:{go:spare}}};
+  if(flag)btn.reset=()=>alt;return btn.reset().go()
+}
+export function update(flag=false){
+  const alt={go:other,reset(){return this}};
+  const btn={go:first,reset(){return alt}};
+  if(flag)btn.reset=()=>{alt.go=spare;return alt};
+  return btn.reset().go()
+}
+export function changed(flag=false){
+  const btn={go:first,reset(){return this}};
+  flag=false;btn.go=flag?first:spare;return btn.reset().go()
+}`;
+  // The property belongs to one object even when its callback can vary.
+  // Replacing reset can preserve that object without preserving the method.
+  await assertInitialCallbackCalls({ 'typed.ts': source, 'plain.js': source }, [
+    ['choose', '8:33', '8:49', ['first', 'spare'], 'go@6:13'],
+    ['choose', '8:33', '8:44', undefined, { method: 'reset@6:22#0' }, '7:22'],
+    ['alias', '12:49', '12:65', ['spare', 'other'], 'go@10:13'],
+    ['alias', '12:49', '12:60', undefined, { method: 'reset@10:22#0' }, '11:22'],
+    ['before', '17:33', '17:49', 'spare', 'go@15:13'],
+    ['before', '17:33', '17:44', undefined, { method: 'reset@15:22#0' }, '16:22'],
+    ['inside', '22:35', '22:51', 'other', 'go@20:15'],
+    ['inside', '22:35', '22:46', undefined, { method: 'reset@20:24#0' }, '21:24'],
+    ['sibling', '28:33', '28:49', 'other', 'go@25:13', '3:0'],
+    ['sibling', '28:33', '28:44', undefined, { method: 'reset@26:22#0' }, '27:22'],
+    ['shared', '33:35', '33:51', 'other', 'go@30:13', '3:0'],
+    ['shared', '33:35', '33:46', undefined, undefined, '32:22'],
+    ['joined', '38:35', '38:51', 'other', 'go@35:13', '2:0'],
+    ['joined', '38:35', '38:46', undefined, undefined, '37:22'],
+    ['flipped', '43:36', '43:52', 'other', 'go@40:13', '2:0'],
+    ['flipped', '43:36', '43:47', undefined, undefined, '42:22'],
+    ['split', '48:35', '48:51', undefined, undefined, '2:0'],
+    ['split', '48:35', '48:46', undefined, undefined, '47:22'],
+    ['update', '54:9', '54:25', undefined, undefined, '3:0'],
+    ['update', '54:9', '54:20', undefined, undefined, '52:22'],
+    ['changed', '58:44', '58:60', 'spare', 'go@56:13'],
+    ['changed', '58:44', '58:55', undefined, { method: 'reset@56:22#0' }, '57:22'],
+  ]);
+});
+
+test('does not assume both callback choices survive an earlier initializer', async () => {
+  const source = (result: string) => `function first(){return 1}
+function spare(){return 2}
+function other(){return 3}
+/** @returns {never} */ function stop()${result}{throw 1}
+export function thrown(flag=false){const check=flag?true:(()=>{throw 1})();const btn={go:other,reset(){return this}};btn.go=flag?first:spare;return btn.reset().go();}
+export function invoked(flag=false){const check=flag?true:stop();const btn={go:other,reset(){return this}};btn.go=flag?first:spare;return btn.reset().go();}
+export function copied(flag=false){const guard=flag;const check=guard?stop():false;const btn={go:other,reset(){return this}};btn.go=flag?first:spare;return btn.reset().go();}
+export function getter(flag=false){const obj={get v(){if(flag)throw 1;return 2}};const check=obj.v;const btn={go:other,reset(){return this}};btn.go=flag?first:spare;return btn.reset().go();}
+export function destructured(flag=false){const obj={get v(){if(!flag)throw 1;return 2}};const {v}=obj;const btn={go:other,reset(){return this}};btn.go=flag?first:spare;return btn.reset().go();}
+export function spread(flag=false){const check={...(flag?{}:stop())};const btn={go:other,reset(){return this}};btn.go=flag?first:spare;return btn.reset().go();}
+export function key(flag=false){const check={[flag?"pass":stop()]:true};const btn={go:other,reset(){return this}};btn.go=flag?first:spare;return btn.reset().go();}
+export function empty(flag=false){const btn={go:other,reset(){return this}};btn.go=flag?first:spare;return btn.reset().go();}
+export function plain(flag=false){const guard=flag;const btn={go:other,reset(){return this}};btn.go=flag?first:spare;return btn.reset().go();}
+export function alias(flag=false){const hold=spare;const btn={go:other,reset(){return this}};btn.go=flag?first:spare;return btn.reset().go();}
+export function mixed(flag=false){const check=1, stopIfFalse=flag?true:stop();const btn={go:other,reset(){return this}};btn.go=flag?first:spare;return btn.reset().go();}`;
+  // Only the three passive declarations let both inputs reach the call.
+  // The other initializers can exit before reset. Never infer the dead arm.
+  await assertInitialCallbackCalls({ 'typed.ts': source(':never'), 'plain.js': source('') }, [
+    ['thrown', '5:57', '5:74', 'thrown.fn@4:58', undefined, '5:58'],
+    ['thrown', '5:148', '5:164', undefined, undefined, '3:0'],
+    ['thrown', '5:148', '5:159', undefined, { method: 'reset@4:95#0' }, '5:95'],
+    ['invoked', '6:58', '6:64', { local: 'stop' }, undefined, '4:24'],
+    ['invoked', '6:138', '6:154', undefined, undefined, '3:0'],
+    ['invoked', '6:138', '6:149', undefined, { method: 'reset@5:85#0' }, '6:85'],
+    ['copied', '7:70', '7:76', { local: 'stop' }, undefined, '4:24'],
+    ['copied', '7:156', '7:172', undefined, undefined, '3:0'],
+    ['copied', '7:156', '7:167', undefined, { method: 'reset@6:103#0' }, '7:103'],
+    ['getter', '8:172', '8:188', undefined, undefined, '3:0'],
+    ['getter', '8:172', '8:183', undefined, { method: 'reset@7:119#0' }, '8:119'],
+    ['destructured', '9:175', '9:191', undefined, undefined, '3:0'],
+    ['destructured', '9:175', '9:186', undefined, { method: 'reset@8:122#0' }, '9:122'],
+    ['spread', '10:60', '10:66', { local: 'stop' }, undefined, '4:24'],
+    ['spread', '10:142', '10:158', undefined, undefined, '3:0'],
+    ['spread', '10:142', '10:153', undefined, { method: 'reset@9:89#0' }, '10:89'],
+    ['key', '11:58', '11:64', { local: 'stop' }, undefined, '4:24'],
+    ['key', '11:145', '11:161', undefined, undefined, '3:0'],
+    ['key', '11:145', '11:156', undefined, { method: 'reset@10:92#0' }, '11:92'],
+    ['empty', '12:107', '12:123', ['first', 'spare'], 'go@11:45', '3:0'],
+    ['empty', '12:107', '12:118', undefined, { method: 'reset@11:54#0' }, '12:54'],
+    ['plain', '13:124', '13:140', ['first', 'spare'], 'go@12:62', '3:0'],
+    ['plain', '13:124', '13:135', undefined, { method: 'reset@12:71#0' }, '13:71'],
+    ['alias', '14:124', '14:140', ['first', 'spare'], 'go@13:62', '3:0'],
+    ['alias', '14:124', '14:135', undefined, { method: 'reset@13:71#0' }, '14:71'],
+    ['mixed', '15:71', '15:77', { local: 'stop' }, undefined, '4:24'],
+    ['mixed', '15:151', '15:167', undefined, undefined, '3:0'],
+    ['mixed', '15:151', '15:162', undefined, { method: 'reset@14:98#0' }, '15:98'],
   ]);
 });
 

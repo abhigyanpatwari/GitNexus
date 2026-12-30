@@ -208,8 +208,8 @@ export function* returnedCallBindingSites(files: readonly ParsedFile[]): Iterabl
     const calls = factories || facts?.identityReturns ? facts?.calls : undefined;
     const args = callbacks || facts?.conditionalMembers ? facts : undefined;
     const stored = !!(
-      evidence?.nestedLiterals &&
-      (evidence.literalValues || evidence.changedLiteralCalls)
+      evidence?.invokedArgumentTargets ||
+      (evidence?.nestedLiterals && (evidence.literalValues || evidence.changedLiteralCalls))
     );
     if (
       !calls &&
@@ -232,7 +232,10 @@ function needsCallBinding(
 ) {
   if (site.kind !== 'call' || (site.callForm !== 'free' && site.callForm !== 'member'))
     return false;
-  if (stored && nestedLiteralTargets.get(site)?.savedFunction) return true;
+  if (stored) {
+    const target = nestedLiteralTargets.get(site);
+    if (target?.savedFunction || target?.argumentFunctions) return true;
+  }
   if (!calls && !args) return false;
   const key = sourceRangeKey(site.atRange);
   return (
@@ -1334,17 +1337,20 @@ function storedFunctionCalls(
   const calls = new Map<ReferenceSite, Map<string, SymbolDefinition>>();
   for (const [site, binding] of bindings) {
     const stored = nestedLiteralTargets.get(site);
-    const def = stored?.savedFunction;
     if (
-      !def ||
+      (!stored?.savedFunction && !stored?.argumentFunctions) ||
       stored.member?.kind !== 'resolved' ||
       binding.status !== 'resolved' ||
       binding.targetDefIds.length !== 1 ||
       binding.targetDefIds[0] !== stored.member.definition.nodeId
     )
       continue;
-    if (selectedInvocation({ def }, site, indexes, stored.owner.def.filePath))
-      calls.set(site, new Map([[def.nodeId, def]]));
+    const targets = new Map<string, SymbolDefinition>();
+    const defs = stored.argumentFunctions ?? [stored.savedFunction];
+    for (const def of defs)
+      if (def && selectedInvocation({ def }, site, indexes, stored.owner.def.filePath))
+        targets.set(def.nodeId, def);
+    if (targets.size) calls.set(site, targets);
   }
   return calls;
 }

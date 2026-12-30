@@ -453,6 +453,11 @@ function resolveViaPaths(
   return null;
 }
 
+function stopCompilerRedirect(redirects?: ImportRedirects) {
+  if (redirects) redirects.incomplete = true;
+  return null;
+}
+
 /** The compiler looks up non-relative imports targets again, including paths.
  * A wildcard may grow on every expansion without repeating an exact name. */
 function resolveCompilerRedirect(
@@ -462,10 +467,8 @@ function resolveCompilerRedirect(
   redirects: ImportRedirects,
 ): string | null {
   if (!target.startsWith('#') && nodePackageNameOf(target) === null) return null;
-  if (redirects.active.has(target) || redirects.attempts >= 64 || target.length > 4096) {
-    redirects.incomplete = true;
-    return null;
-  }
+  if (redirects.active.has(target) || redirects.attempts >= 64 || target.length > 4096)
+    return stopCompilerRedirect(redirects);
   redirects.attempts++;
   redirects.active.add(target);
   const resolved = resolveInProject(target, ctx, config, redirects);
@@ -494,8 +497,12 @@ function resolveSubpathImport(
   redirects?: ImportRedirects,
 ): string | null {
   const packages = ctx.workspacePackages;
-  if (packages === null || conditions.resolvePackageJsonImports === false) return null;
-  if (!validPrivateName(specifier, config, conditions)) return null;
+  if (
+    packages === null ||
+    conditions.resolvePackageJsonImports === false ||
+    !validPrivateName(specifier, config, conditions)
+  )
+    return null;
   const imports = nodePackageImports(ctx.fromFile, packages);
   if (!imports) return null;
   // `imports` takes pattern keys (`"#internal/*"`) exactly like `exports`, so
@@ -510,6 +517,8 @@ function resolveSubpathImport(
         sourceFallback: files.sourceFallback,
         exact: packages.packageImports !== undefined,
       });
+    } else if ('incomplete' in stem) {
+      return stopCompilerRedirect(redirects);
     } else if (conditions.typescript) {
       redirects ??= { active: new Set([specifier]), attempts: 0, incomplete: false };
       resolved = resolveCompilerRedirect(stem.package, ctx, config, redirects);

@@ -368,7 +368,7 @@ interface ArrayBinding {
 
 export function* arrayBindings(pattern: SyntaxNode): Generator<ArrayBinding> {
   for (const { path, child, local, parentDefaults } of arrayPositions(pattern)) {
-    if (local?.type !== 'identifier') continue;
+    if (!isValueIdentifier(local)) continue;
     const value = child.type === 'assignment_pattern' && child.childForFieldName('right');
     yield {
       local,

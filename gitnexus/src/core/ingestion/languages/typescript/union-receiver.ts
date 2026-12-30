@@ -2418,7 +2418,7 @@ function optionalPresence(
   const def = typeof member === 'string' ? indexes.defs.get(member) : 'nodeId' in member && member;
   if (!def) return false;
   const owner = isShapeLike(def.type) ? def : def.ownerId && indexes.defs.get(def.ownerId);
-  if (!owner || !owner.declarationRange) return false;
+  if (!owner?.declarationRange) return false;
   const shape = state.files.get(owner.filePath)?.projections?.[positionKey(owner.declarationRange)];
   if (shape?.kind !== 'shape') return false;
   if (shape.optionalParameterProperties?.[':' + key] !== undefined) return true;

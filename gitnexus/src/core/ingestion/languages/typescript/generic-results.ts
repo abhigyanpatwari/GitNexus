@@ -2424,8 +2424,9 @@ function assignmentAlias(
 function resolveAssignmentList(
   terms: TypeRef[],
   context: AssignmentContext,
-  budget = { remaining: INTERSECTION_LIMIT },
+  budget: { remaining: number } | undefined,
 ): ResolvedSlot | undefined {
+  budget ??= { remaining: INTERSECTION_LIMIT };
   if (!terms.length || terms.length > budget.remaining) return;
   budget.remaining -= terms.length;
   const all: ResolvedAssignment[] = [];

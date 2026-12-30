@@ -110,6 +110,11 @@ export interface ReceiverFacts {
       origin?: ReferenceSite['atRange'];
     }
   >;
+  /** Reads in the caller that install the member invoked in a shared closure. */
+  invokedArgumentTargets?: Record<
+    string,
+    readonly Pick<ReferenceSite, 'name' | 'inScope' | 'atRange'>[]
+  >;
   /** A receiver write displaced the initializer at this call. A null
    * entry rules out the old target. A null name retains a verified copy
    * of this even when the replacement itself is unknown. */

@@ -80,7 +80,7 @@ const DEFAULT_PACKAGE_CONDITIONS: PackageConditions = {
 };
 
 /** A private import can point to a package. Such a name is never a local file path. */
-type PackageStem = string | { readonly package: string } | null;
+type PackageStem = string | { readonly package: string } | null | { readonly incomplete: true };
 type PackageFileTarget = {
   readonly dir?: string;
   readonly literal: string;
@@ -1041,7 +1041,8 @@ function resolveExportStems(
   const deferJs = declaresExports && conditions.typescript && !conditions.allowJs;
   let runtime: string | undefined;
   for (const stem of stems) {
-    if (typeof stem !== 'string') return null;
+    if (stem === null) return null;
+    if (typeof stem !== 'string') return blockedVersionedLookup(conditions);
     const hit = resolveFile(stem, allFiles, {
       typescript: conditions.typescript,
       moduleSuffixes: conditions.moduleSuffixes,
@@ -1084,6 +1085,12 @@ function selectTargets(
       selected.push(plainFileTarget(entry, conditions, stem));
       return !conditions.typescript;
     }
+    // A truncated branch may have selected a file. Unlike an invalid or null
+    // target, it cannot be skipped to reach a later array alternative.
+    if ('incomplete' in entry) {
+      selected.push(entry);
+      return true;
+    }
     if ('package' in entry) {
       selected.push(
         stem === undefined ? entry : { package: substitutePackageStar(entry.package, stem) },
@@ -1098,25 +1105,27 @@ function selectTargets(
       if (target !== undefined) selected.push(target);
       return !conditions.typescript;
     }
-    if ('conditions' in entry) {
-      // Object.entries puts array indices first. Node rejects the whole map
-      // before testing any condition, even inside a fallback array.
-      const first = entry.conditions[0]?.[0];
-      const index = Number(first);
-      if (!conditions.typescript && isArrayElementIndex(index) && String(index) === first) {
-        selected.push(null);
-        return true;
-      }
-      return entry.conditions.some(([key, child]) => {
-        if (activeCondition(key, conditions)) return terminal(child);
-        if (!conditions.typescript || !key.startsWith('types@')) return false;
-        // The index has no project compiler version. Keep earlier choices,
-        // but stop before selecting a fallback that may be shadowed.
-        selected.push(null);
-        return true;
-      });
-    }
+    if ('conditions' in entry) return selectConditions(entry.conditions);
     return selectAlternatives(entry.alternatives);
+  }
+
+  function selectConditions(branches: readonly [string, PackageTarget][]) {
+    // Object.entries puts array indices first. Node rejects the whole map
+    // before testing any condition, even inside a fallback array.
+    const first = branches[0]?.[0];
+    const index = Number(first);
+    if (!conditions.typescript && isArrayElementIndex(index) && String(index) === first) {
+      selected.push(null);
+      return true;
+    }
+    return branches.some(([key, child]) => {
+      if (activeCondition(key, conditions)) return terminal(child);
+      if (!conditions.typescript || !key.startsWith('types@')) return false;
+      // The index has no project compiler version. Keep earlier choices,
+      // but stop before selecting a fallback that may be shadowed.
+      selected.push(null);
+      return true;
+    });
   }
 
   function selectAlternatives(alternatives: readonly PackageTarget[]) {
@@ -2524,16 +2533,20 @@ function packageFileTarget(relative: string, dir: string): PackageTarget {
   return { dir, literal: relative, urlPath };
 }
 
+// Bound both construction and later traversal of nested conditions and arrays.
+const PACKAGE_TARGET_MAX_DEPTH = 128;
+
 /** Record the manifest once. Loader choice belongs to the importing site.
  * Retain emitted extensions, since foo.mjs and foo.cjs have distinct sources. */
-function packageTarget(node: unknown, dir: string, imports = false): PackageTarget {
+function packageTarget(node: unknown, dir: string, imports = false, depth = 0): PackageTarget {
+  if (depth >= PACKAGE_TARGET_MAX_DEPTH) return { incomplete: true };
   if (Array.isArray(node))
-    return { alternatives: node.map((item) => packageTarget(item, dir, imports)) };
+    return { alternatives: node.map((item) => packageTarget(item, dir, imports, depth + 1)) };
   if (node !== null && typeof node === 'object') {
     return {
       conditions: Object.entries(node).map(([key, value]) => [
         key,
-        packageTarget(value, dir, imports),
+        packageTarget(value, dir, imports, depth + 1),
       ]),
     };
   }

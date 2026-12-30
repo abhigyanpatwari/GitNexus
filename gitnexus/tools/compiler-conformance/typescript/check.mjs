@@ -18,7 +18,7 @@ import { tsAppliedName } from '../../../dist/core/ingestion/languages/typescript
 import { lookupNameClaim } from '../../../dist/core/ingestion/scope-resolution/scope/walkers.js';
 import { resolveDefGraphId } from '../../../dist/core/ingestion/scope-resolution/graph-bridge/ids.js';
 import { buildGraphNodeLookup } from '../../../dist/core/ingestion/scope-resolution/graph-bridge/node-lookup.js';
-import { compareReports, relationshipSite } from '../compare.mjs';
+import { compareCodeUnits, compareReports, relationshipSite } from '../compare.mjs';
 import { graphDeclaration } from '../gitnexus-report.mjs';
 import { publishedFreeCalls } from '../native/graph.mjs';
 import { compilerReport, emptyReport, graphRelations, relations } from './compiler-report.mjs';
@@ -442,17 +442,18 @@ function verifyOrigins(choices, observed, origins) {
       .map(({ site, alias, source, name, kind }) =>
         JSON.stringify([siteKey(site), siteKey(alias), siteKey(source), name, kind]),
       )
-      .sort();
+      .sort(compareCodeUnits);
   assert.deepEqual(
     rows(origins),
     rows(choices.flatMap((choice) => choice.origins)),
     'Callable origins',
   );
+  calls.sort(compareCodeUnits);
   assert.deepEqual(
-    calls.sort(),
+    calls,
     choices
       .flatMap(({ site, targets }) => targets.map((target) => key(site, 'resolved', target)))
-      .sort(),
+      .sort(compareCodeUnits),
     'Callable bindings',
   );
   return bySite;

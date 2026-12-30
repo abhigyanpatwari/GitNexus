@@ -841,7 +841,7 @@ ${['required_parameter', 'optional_parameter']
     @type-binding.parameter)
 
 (required_parameter
-  pattern: (identifier) @type-binding.name
+  pattern: [(identifier) (undefined)] @type-binding.name
   type: (type_annotation
     [(type_identifier) (nested_type_identifier)] @type-binding.type)) @type-binding.parameter
 

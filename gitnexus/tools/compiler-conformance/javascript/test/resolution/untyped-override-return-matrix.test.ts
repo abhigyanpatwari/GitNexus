@@ -126,7 +126,15 @@ function useDocumented() {
   return x.step().run();
 }`,
     });
+    expectCallsClassMethod(result, calls, 'useDocumented', 'Documented', 'step');
     expectDeclined(result, calls, 'useDocumented');
+    assert.deepEqual(
+      calls
+        .filter((edge) => edge.source === 'useDocumented')
+        .map((edge) => edge.target)
+        .sort(compareCodeUnits),
+      ['Documented', 'step'],
+    );
   });
 
   it('declines a member absent from a named JavaScript return contract', async () => {
@@ -142,7 +150,15 @@ function useExternal() {
   return subject.step().run();
 }`,
     });
+    expectCallsClassMethod(result, calls, 'useExternal', 'Documented', 'step');
     expectDeclined(result, calls, 'useExternal', 'run', 'overload-inapplicable');
+    assert.deepEqual(
+      calls
+        .filter((edge) => edge.source === 'useExternal')
+        .map((edge) => edge.target)
+        .sort(compareCodeUnits),
+      ['Documented', 'step'],
+    );
   });
 
   it('retains the method declared by a named JavaScript return contract', async () => {
@@ -159,6 +175,14 @@ function useExternal() {
   return subject.step().run();
 }`,
     });
+    expectCallsClassMethod(result, calls, 'useExternal', 'Documented', 'step');
     expectCallsClassMethod(result, calls, 'useExternal', 'ExternalType', 'run');
+    assert.deepEqual(
+      calls
+        .filter((edge) => edge.source === 'useExternal')
+        .map((edge) => edge.target)
+        .sort(compareCodeUnits),
+      ['Documented', 'run', 'step'],
+    );
   });
 });

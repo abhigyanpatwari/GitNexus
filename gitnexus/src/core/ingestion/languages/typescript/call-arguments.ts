@@ -1032,6 +1032,8 @@ export const nestedLiteralTargets = new WeakMap<
     member?: ReceiverMemberResolution;
     /** Captured implementation behind a Property. Null blocks stale registrations. */
     savedFunction?: SymbolDefinition | null;
+    /** Other invocations of the same member can receive a callback in an argument. */
+    argumentFunctions?: readonly SymbolDefinition[];
   }
 >();
 
@@ -1078,6 +1080,13 @@ function mutatorMethod(name: string, host?: string) {
   if (name === 'defineProperty') return true;
   if (name === 'set' || name === 'deleteProperty') return host !== 'Object';
   return host !== 'Reflect' && (name === 'assign' || name === 'defineProperties');
+}
+
+function copiedMutatorName(path: string) {
+  const dot = path.indexOf('.');
+  if (dot <= 0) return;
+  const method = path.slice(dot + 1);
+  if (mutatorMethod(method)) return method;
 }
 
 function globalMutator(path: string | undefined) {
@@ -1189,12 +1198,6 @@ function literalClassWrites(
     )
       return;
     return type;
-  }
-  function copiedMutatorName(path: string) {
-    const dot = path.indexOf('.');
-    if (dot <= 0) return;
-    const method = path.slice(dot + 1);
-    if (mutatorMethod(method)) return method;
   }
   function mutationPath(file: ParsedFile, site: ReferenceSite) {
     const receiver = site.explicitReceiver?.name;
@@ -2508,16 +2511,26 @@ function changedStoredWriter(
   write: NonNullable<ReceiverFacts['changedLiteralCalls']>[string],
   indexes: ScopeResolutionIndexes,
 ) {
-  if (!range || (!range.savedValue && !(range.returnedReceiver && write)))
+  const choices =
+    range?.returnedReceiver &&
+    !write &&
+    suppliedFunctions(
+      declarationScope(file.captureSideChannel),
+      sourceRangeKey(site.atRange),
+      indexes,
+    );
+  const stored = write ?? choices;
+  if (!range?.savedValue && !(range?.returnedReceiver && stored))
     return changedLiteralMember(file, site, name, write, indexes);
-  const slot = literalMethodOwner(file, site, range, indexes, name, undefined, !!write);
-  if (slot?.member?.kind === 'resolved' && slot.member.definition.type === 'Property') {
-    const implementation = write && changedLiteralTarget(file, site, write, indexes);
-    if (!implementation) return range.savedValue ? { ...slot, savedFunction: null } : undefined;
-    if (implementation.kind === 'resolved')
-      return { ...slot, savedFunction: implementation.definition };
-  }
-  if (write) return changedLiteralMember(file, site, name, write, indexes);
+  const slot = literalMethodOwner(file, site, range, indexes, name, undefined, !!stored);
+  if (slot?.member?.kind !== 'resolved' || slot.member.definition.type !== 'Property')
+    return write ? changedLiteralMember(file, site, name, write, indexes) : undefined;
+  if (choices) return { ...slot, argumentFunctions: choices };
+  const implementation = write && changedLiteralTarget(file, site, write, indexes);
+  if (!implementation) return range.savedValue ? { ...slot, savedFunction: null } : undefined;
+  if (implementation.kind === 'resolved')
+    return { ...slot, savedFunction: implementation.definition };
+  return changedLiteralMember(file, site, name, write, indexes);
 }
 
 // A literal with methods carries its own inferred value type. A copy may
@@ -2572,7 +2585,11 @@ function changedLiteralMember(
   if (!write && claim?.typeBinding?.source !== 'self') return;
   const owner = freshLiteralOwner(claim, site, indexes);
   if (!owner?.freshObject) return;
-  return { owner: { def: owner, declaredSpelling: name }, member };
+  const facts = write ? declarationScope(file.captureSideChannel) : undefined;
+  const argumentFunctions = facts?.invokedArgumentTargets
+    ? suppliedFunctions(facts, sourceRangeKey(site.atRange), indexes)
+    : undefined;
+  return { owner: { def: owner, declaredSpelling: name }, member, argumentFunctions };
 }
 
 /** A pending computed call is distinct from a method whose literal key is ''.
@@ -2643,6 +2660,24 @@ function refineComputedResults(
   }
 }
 
+function literalReceiverResult(
+  site: ReferenceSite,
+  facts: NonNullable<ReturnType<typeof declarationScope>>,
+  replacements: Map<ReferenceSite, ReferenceSite>,
+): ReferenceSite {
+  if (!site.receiverChain && site.propertyOwner?.name !== '') return site;
+  const name = facts.nestedLiterals?.[sourceRangeKey(site.atRange)]?.returnedReceiver;
+  if (!name) return site;
+  const result = {
+    ...site,
+    receiverChain: undefined,
+    explicitReceiver: { name },
+    propertyOwner: { name },
+  };
+  replacements.set(site, result);
+  return result;
+}
+
 /** Attach the receiver selected by a literal method or construction.
  * A copied class value remains distinct from a constructed instance. */
 export function refineLiteralConstructions(
@@ -2707,23 +2742,9 @@ export function refineLiteralConstructions(
         );
     }
 
-    function literalReceiverResult(site: ReferenceSite): ReferenceSite {
-      if (!site.receiverChain && site.propertyOwner?.name !== '') return site;
-      const name = facts.nestedLiterals?.[sourceRangeKey(site.atRange)]?.returnedReceiver;
-      if (!name) return site;
-      const result = {
-        ...site,
-        receiverChain: undefined,
-        explicitReceiver: { name },
-        propertyOwner: { name },
-      };
-      replacements.set(site, result);
-      return result;
-    }
-
     function refineLiteralCall(site: ReferenceSite) {
       const original = site;
-      site = literalReceiverResult(site);
+      site = literalReceiverResult(site, facts, replacements);
       const receiver = site.explicitReceiver;
       if (site.kind !== 'call' || !receiver?.name) return;
       // A bare receiver has no chain to project. Keep its literal member
@@ -2738,7 +2759,16 @@ export function refineLiteralConstructions(
       if (write !== undefined)
         target = changedStoredWriter(file, site, receiver.name, range, write, indexes);
       else if (range?.delegated) target = literalDelegateMember(file, site, range, indexes);
-      else if (range) target = literalMethodOwner(file, site, range, indexes, receiver.name);
+      else if (range)
+        target = literalMethodOwner(
+          file,
+          site,
+          range,
+          indexes,
+          receiver.name,
+          undefined,
+          !!range.returnedReceiver,
+        );
       else target = installed?.(site);
       const owner =
         target?.owner.def ??
@@ -2982,7 +3012,9 @@ function indexResultConsumers(
     if (!owner?.qualifiedName) return;
     const own = values.get(owner.nodeId);
     const inherited = own ? undefined : inheritedInstallation(owner, site, values);
-    const value = own ?? (inherited && inherited.installation);
+    // An explicitly blocked prototype lookup (null) must suppress ordinary
+    // dispatch. Missing evidence (undefined) leaves it available.
+    const value = inherited === null ? null : (own ?? inherited?.installation);
     if (value === undefined || replacedField(site, indexes)) return;
     const at = sourceRangeKey(site.atRange);
     const changed = facts?.changedReceivers?.[at];
@@ -7763,6 +7795,21 @@ function blocksMemberRegistration(
   return !!write && !prototypeMethod(path, site.name, indexes);
 }
 
+function suppliedFunctions(
+  facts: ReceiverFacts | undefined,
+  at: string,
+  indexes: ScopeResolutionIndexes,
+) {
+  const inputs = facts?.invokedArgumentTargets?.[at];
+  if (!inputs) return;
+  const defs: SymbolDefinition[] = [];
+  for (const { inScope, name, atRange } of inputs) {
+    const def = assignedFunctionBinding(inScope, name, atRange, indexes);
+    if (def) defs.push(def);
+  }
+  return defs;
+}
+
 // A dispatch registration represents the initializer. A later write cannot
 // reuse it even when the concrete replacement remains unknown.
 export const filterChangedLiteralCalls: ScopeResolver['callableValueFilter'] = (
@@ -7785,7 +7832,11 @@ export const filterChangedLiteralCalls: ScopeResolver['callableValueFilter'] = (
     if (!nestedLiteralTargets.has(site)) return;
   }
   if (changes?.[sourceRangeKey(site.atRange)] !== undefined) {
-    const active = nestedLiteralTargets.get(site)?.savedFunction;
+    const stored = nestedLiteralTargets.get(site);
+    const allowed =
+      stored?.argumentFunctions ?? suppliedFunctions(facts, sourceRangeKey(site.atRange), indexes);
+    if (allowed) return (candidate) => allowed.some((target) => target.nodeId === candidate.nodeId);
+    const active = stored?.savedFunction;
     return active ? (candidate) => candidate.nodeId === active.nodeId : () => false;
   }
 };

@@ -98,6 +98,7 @@ import {
   SIMPLE_IDENT_RE,
   qualifiedHeritageName,
   isSymbolShadowed,
+  isValueIdentifier,
   methodPropertyName,
   numericLiteralValue,
 } from '../typescript/identifiers.js';
@@ -596,7 +597,8 @@ function parseSingleJsDocHeritageType(
 
   const lt = trimmed.indexOf('<');
   const fullPath = lt === -1 ? trimmed : trimmed.slice(0, lt).trim();
-  // In an unbraced @extends tag, whitespace starts the description.
+  // In @extends and @augments, a space before '<' starts a description
+  // without braces and causes TS1005 inside braces.
   if (heritageKind === 'EXTENDS' && lt > fullPath.length) return null;
   const typeArguments = lt === -1 ? '' : trimmed.slice(lt).trim();
   if (!JSDOC_IDENT_PATH_RE.test(fullPath)) return null;
@@ -854,7 +856,7 @@ function extractJsParamSlot(node: SyntaxNode): JsParamSlot {
   const pattern = node.childForFieldName('left') ?? node;
   return {
     node,
-    plainName: pattern.type === 'identifier' ? canonicalTypeScriptName(pattern.text) : undefined,
+    plainName: isValueIdentifier(pattern) ? canonicalTypeScriptName(pattern.text) : undefined,
     fields: collectObjectPatternFields(pattern),
     defaultValue: node.childForFieldName('right'),
   };

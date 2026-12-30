@@ -1031,8 +1031,7 @@ function receiverBranchSource(
 ) {
   const write = latestWrite(writes, use);
   if (
-    !write ||
-    write.type !== 'assignment_expression' ||
+    write?.type !== 'assignment_expression' ||
     !isValueIdentifier(write.childForFieldName('left'))
   )
     return;
@@ -5009,7 +5008,12 @@ export function synthesizeTsLocalImports(
   let uncertainCopies: Set<string> | undefined;
   let identicalMemberWrites: Set<number> | undefined;
   let selectedMemberValues: Map<number, SyntaxNode> | undefined;
-  type FunctionUse = { reads: SyntaxNode[]; escaped?: true; allReads?: SyntaxNode[] };
+  type FunctionUse = {
+    reads: SyntaxNode[];
+    escaped?: true;
+    allReads?: SyntaxNode[];
+    otherBodies?: SyntaxNode[];
+  };
   const setterReads = new Map<string, Map<LexicalScope, FunctionUse> | undefined>();
   let mergedWrites: Set<Range[]> | undefined;
   type MemberInvocation = NonNullable<
@@ -5311,8 +5315,9 @@ export function synthesizeTsLocalImports(
     scope: LexicalScope,
   ) {
     const outer = parameterGuard(scope, guard.childForFieldName('condition'));
-    const inner = outer && parameterGuard(scope, repeated.childForFieldName('condition'));
-    if (!outer || inner?.name !== outer.name) return;
+    if (!outer) return;
+    const inner = parameterGuard(scope, repeated.childForFieldName('condition'));
+    if (inner?.name !== outer.name) return;
     return alternate ? inner.negated !== outer.negated : inner.negated === outer.negated;
   }
   function selectedMemberArm(node: SyntaxNode, scope: LexicalScope) {
@@ -5538,7 +5543,7 @@ export function synthesizeTsLocalImports(
     const binding = constructed?.get(scope)?.get(name);
     if (binding?.childForFieldName('value')?.type !== 'new_expression') return false;
     const declaration = binding.parent;
-    if (!declaration || declaration.namedChildCount !== 1) return false;
+    if (declaration?.namedChildCount !== 1) return false;
     // An earlier operand of this same expression may already have exposed the object.
     let parent = outerParenthesizedExpression(read).parent;
     while (parent?.type === 'binary_expression' && parent.id !== node.id)
@@ -6472,9 +6477,7 @@ export function synthesizeTsLocalImports(
     const name =
       declaration?.type === 'variable_declarator' && declaration.childForFieldName('name');
     accessorNames ??= new Set();
-    accessorNames.add(
-      name && name.type === 'identifier' ? canonicalTypeScriptName(name.text) : undefined,
-    );
+    accessorNames.add(name?.type === 'identifier' ? canonicalTypeScriptName(name.text) : undefined);
   }
   // This is only a candidate filter. The write still has to resolve to
   // the exact object after lexical claims and assignments are known.
@@ -7084,7 +7087,16 @@ export function synthesizeTsLocalImports(
       (text.includes('new') ||
         ((hasPropertyWrites || untypedMethods.length) && text.includes('this')))
     );
+  let mayCopyThis: boolean | undefined;
+  function canCopyReceiver() {
+    mayCopyThis ??= text.includes('this') && text.includes('const');
+    return mayCopyThis;
+  }
   const trackSetters = hasPropertyWrites && setterReads.size > 0;
+  // A helper can run a receiver's callback even in a file with no
+  // member assignments. Only its activation is needed in that case.
+  const trackClosureReads =
+    trackSetters || (!!literals && setterReads.size > 0 && canCopyReceiver());
   const module = scopes.get(scopeKey(rangeOf(root), 'Module'));
   if (!module)
     return {
@@ -7315,7 +7327,7 @@ export function synthesizeTsLocalImports(
     const name = canonicalTypeScriptName(node.text);
     const uses = iterationSources?.get(name);
     if (uses) recordIterationUse(uses, node, current);
-    if (trackSetters && setterReads.has(name)) recordSetterRead(current, node, name);
+    if (trackClosureReads && setterReads.has(name)) recordSetterRead(current, node, name);
     // A declared function used as a data property can return the next
     // receiver. Keep its existing binding record for local object calls.
     if (
@@ -7995,11 +8007,8 @@ export function synthesizeTsLocalImports(
   }
 
   let copyConstructions: LocatedNode[] | undefined;
-  let mayCopyThis: boolean | undefined;
   function recordConstructionInputs(node: SyntaxNode, scope: LexicalScope) {
-    if (!node.childForFieldName('arguments')?.namedChildCount) return;
-    mayCopyThis ??= text.includes('this') && text.includes('const');
-    if (!mayCopyThis) return;
+    if (!node.childForFieldName('arguments')?.namedChildCount || !canCopyReceiver()) return;
     copyConstructions ??= [];
     copyConstructions.push({ node, scope });
   }
@@ -9494,7 +9503,7 @@ export function synthesizeTsLocalImports(
     if (!importedNamespaces || target.type !== 'subscript_expression') return;
     const receiver = target.childForFieldName('object');
     const source = receiver?.type === 'identifier' && stableBinding(receiver, scope);
-    if (source && source.owner === module && importedNamespaces.has(source.name)) return source;
+    if (source?.owner === module && importedNamespaces.has(source.name)) return source;
   }
   function indexConstructorAlias(entry: LocatedNode, value: SyntaxNode) {
     if (!mayIndex || !receiverFacts || (!indexedAliases && !importedNamespaces)) return;
@@ -10090,6 +10099,34 @@ export function synthesizeTsLocalImports(
     const key = api === 'defineProperty' || api === 'set' ? staticKey(arg ?? null) : undefined;
     blockStaticMember(owner, key ?? null, rangeOf(call));
   }
+  function unreadLocalFunction(body: LexicalScope) {
+    const name = body.node?.childForFieldName('name');
+    return !!(
+      body.parent &&
+      name &&
+      unreadLocalDeclaration(body, propertyBody(body.parent)) &&
+      !setterReads.get(canonicalTypeScriptName(name.text))
+    );
+  }
+
+  // A nested call has no common execution order with the other uses.
+  // Only its own argument writes can still establish a callback.
+  function deferredClosureUse(
+    prior: FunctionUse | undefined,
+    use: FunctionUse,
+    reader: LexicalScope,
+  ): FunctionUse {
+    if (!prior) return { reads: use.reads, escaped: true };
+    prior.escaped = true;
+    const extra = (prior.otherBodies ??= []);
+    if (!unreadLocalFunction(propertyBody(reader))) {
+      for (const read of use.reads) {
+        if (extra.length >= 8) break;
+        extra.push(read);
+      }
+    }
+    return prior;
+  }
   // Nested blocks share the enclosing execution order. A read in a
   // different function can occur later, even when it appears first.
   function groupClosureReads(name: string, reads: Map<LexicalScope, FunctionUse>) {
@@ -10099,9 +10136,7 @@ export function synthesizeTsLocalImports(
       if (!owner || reader === owner) continue;
       const prior = reads.get(owner);
       if (propertyBody(reader) !== propertyBody(owner)) {
-        const deferred = prior ?? { reads: use.reads };
-        deferred.escaped = true;
-        reads.set(owner, deferred);
+        reads.set(owner, deferredClosureUse(prior, use, reader));
         continue;
       }
       if (!prior) {
@@ -10197,7 +10232,9 @@ export function synthesizeTsLocalImports(
       if (nested) for (const next of nested.reads) reads.push(next);
     }
     // An alias may be declared before another direct call but invoked after it.
-    return reads ? { reads: reads.sort((a, b) => a.startIndex - b.startIndex) } : use;
+    if (!reads) return use;
+    reads.sort((a, b) => a.startIndex - b.startIndex);
+    return { reads };
   }
 
   // Creating a generator does not execute the body. The first direct
@@ -10339,7 +10376,7 @@ export function synthesizeTsLocalImports(
 
   function setterEffects(body: SyntaxNode, call: SyntaxNode, owner: LexicalScope) {
     const scope = body.parent && scopes.get(scopeKey(rangeOf(body.parent), 'Function'));
-    if (!scope || scope.parent !== owner) return null;
+    if (scope?.parent !== owner) return null;
     const last = new Map<string, number>();
     for (const statement of body.namedChildren) {
       if (statement.isExtra || setterCopy(statement)) continue;
@@ -10613,7 +10650,7 @@ export function synthesizeTsLocalImports(
     use: FunctionUse,
   ) {
     const rhs = node.type === 'assignment_expression' && node.childForFieldName('right');
-    if (!rhs || rhs.type !== 'identifier') return null;
+    if (rhs?.type !== 'identifier') return null;
     if (!bindingWrites.length) return;
     literalWrites ??= indexBindingWrites(bindingWrites);
     const value = setterOperand(rhs, scope, owner);
@@ -10971,7 +11008,12 @@ export function synthesizeTsLocalImports(
     if (first) return rangeOf(first);
   }
 
-  let firstReads: Map<LexicalScope, { at: number; reads?: readonly SyntaxNode[] }> | undefined;
+  let firstReads:
+    | Map<
+        LexicalScope,
+        { at: number; reads?: readonly SyntaxNode[]; inputs?: readonly SyntaxNode[] }
+      >
+    | undefined;
   type ReceiverBinding = NonNullable<ReturnType<typeof stableBinding>>;
   type ReceiverStore = {
     node: SyntaxNode;
@@ -11310,7 +11352,7 @@ export function synthesizeTsLocalImports(
     literalWrites ??= indexBindingWrites(bindingWrites);
     const { node, scope } = write;
     const rhs = node.type === 'assignment_expression' && node.childForFieldName('right');
-    const right = rhs && rhs.type === 'identifier' ? rhs : undefined;
+    const right = rhs?.type === 'identifier' ? rhs : undefined;
     const store = { node, key, value: at ? right : undefined };
     if (value?.type === 'ternary_expression')
       return recordAliasMutation([{ node: value, scope: owner }], store, true);
@@ -11461,12 +11503,7 @@ export function synthesizeTsLocalImports(
     const body = propertyBody(write.scope);
     if (!body.parent || body.node?.childForFieldName('body')?.lastNamedChild?.id !== statement.id)
       return false;
-    const name = body.node?.childForFieldName('name');
-    return (
-      !!name &&
-      unreadLocalDeclaration(body, propertyBody(body.parent)) &&
-      !setterReads.get(canonicalTypeScriptName(name.text))
-    );
+    return unreadLocalFunction(body);
   }
   function namespaceWrite(
     target: SyntaxNode,
@@ -12019,12 +12056,9 @@ export function synthesizeTsLocalImports(
       const writes = literalWrites.get(scope)?.get(name);
       if (writes) {
         const sequence = writes.get(propertyBody(scope));
-        if (
-          writes.size !== 1 ||
-          !sequence ||
-          sequence.length !== callableWrites?.get(scope)?.[name]?.length
-        )
-          return;
+        if (writes.size !== 1 || !sequence) return;
+        const recorded = callableWrites?.get(scope)?.[name];
+        if (sequence.length !== recorded?.length) return;
         parameterResets ??= { cursors: new Map(), seen: new Set() };
         const end = partitionPoint(
           parameterResets,
@@ -12275,7 +12309,7 @@ export function synthesizeTsLocalImports(
     if (!prior || prior.statement.id === binding.id)
       return receiver ? undefined : previousWriteStatement(statement);
     const spread = prior.value.type === 'identifier' ? priorMemberBinding(prior.statement) : prior;
-    if (!spread || spread.value.type !== 'object' || spread.value.namedChildCount !== 1) return;
+    if (spread?.value.type !== 'object' || spread.value.namedChildCount !== 1) return;
     if (receiver && receiver !== prior.name && receiver !== spread.name) return;
     const field = spread.value.firstNamedChild;
     if (field?.type !== 'spread_element' || field.firstNamedChild?.text !== id.text) return;
@@ -12988,7 +13022,7 @@ export function synthesizeTsLocalImports(
     return use.reads.filter((read) => closureActivation(fn, read) !== null);
   }
   function literalReads(scope: LexicalScope, owner: LexicalScope) {
-    if (!trackSetters || !scope.parent || functionOwner(scope.parent) !== owner) return;
+    if (!trackClosureReads || !scope.parent || functionOwner(scope.parent) !== owner) return;
     const known = firstReads?.get(scope);
     if (known) return known;
     const use = closureUses(scope);
@@ -12998,7 +13032,10 @@ export function synthesizeTsLocalImports(
       at = Infinity;
       for (const read of reads) at = Math.min(at, read.startIndex);
     }
-    const result = { at, reads };
+    const extra = use?.otherBodies;
+    const inputs =
+      use && extra && use.reads.length + extra.length <= 8 ? use.reads.concat(extra) : reads;
+    const result = { at, reads, inputs };
     firstReads ??= new Map();
     firstReads.set(scope, result);
     return result;
@@ -13092,14 +13129,21 @@ export function synthesizeTsLocalImports(
     filePath,
     changedMethods: importedChanges,
     omitRegistration,
+    stableParameterGuard,
+    argumentSource(scope, right, selected) {
+      if (selected && selected.id !== right.id) registerSelectedMember(right, right, selected);
+      const read = selected ?? right;
+      return {
+        inScope: makeScopeId({ filePath, range: scope.anchor.range, kind: scope.kind }),
+        name: canonicalTypeScriptName(read.text),
+        atRange: rangeOf(read),
+      };
+    },
     uses: literalUses,
     returned: options.returnedCallables,
     bodyOf: functionOwner,
     firstLiteralRead: (scope, owner) => literalReads(scope, owner)?.at ?? 0,
-    soleLiteralRead(scope, owner) {
-      const reads = literalReads(scope, owner)?.reads;
-      return reads?.length === 1 ? reads[0] : undefined;
-    },
+    argumentReads: (scope, owner) => literalReads(scope, owner)?.inputs,
     literalActivation,
     stableBinding,
     writtenKey,

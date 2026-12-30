@@ -146,6 +146,21 @@ export function fresh(){return new Admins(new Admin()).get().save()}`,
   const counts = await compareDocumentation(t, files);
   assert.equal(counts.CALLS, 11);
   assert.equal(counts.USES, 4);
+  // Braces do not make a separated type argument valid. TypeScript still resolves
+  // the runtime base method, but the malformed tag cannot specialize its result.
+  const spaced = await compareDocumentation(
+    t,
+    {
+      'base.js': files['base.js'],
+      'app.js': `import {Box as Base, Admin} from './base.js';
+/** @extends {Base <Admin>} */
+export class Braced extends Base { read(){return this.get().save()} }`,
+    },
+    ['app.js:2:19 TS1005'],
+  );
+  assert.equal(spaced.EXTENDS, 1);
+  assert.equal(spaced.CALLS, 1);
+  assert.equal(spaced.USES, 0);
   await assertCachedCalls(
     {
       ...files,

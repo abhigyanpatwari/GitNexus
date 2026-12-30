@@ -15,6 +15,7 @@ import { describe, it, expect, afterAll } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { resolveTsModule } from '../../src/core/ingestion/languages/typescript/module-resolution.js';
 import {
   importsExpressFour,
   loadNodeWorkspacePackages,
@@ -69,6 +70,50 @@ describe('workspace boundary', () => {
     expect(await load(root, true)).toMatchObject(configured(false));
     expect(await load(root)).toMatchObject(configured(true));
   });
+  it('bounds deeply nested private targets outside the workspace without guessing a fallback', async () => {
+    // Build the JSON directly so the serializer never has to recurse through the fixture.
+    const depth = 10_000;
+    const arrays = '['.repeat(depth) + '"./first.js"' + ']'.repeat(depth);
+    const conditions = '{"default":'.repeat(depth) + '"./first.js"' + '}'.repeat(depth);
+    const root = repo({
+      'package.json': '{"workspaces":["packages/*"]}',
+      'packages/member/package.json': `{"name":"member","exports":{
+        "./unknown":[${arrays},"./decoy.js"],"./ok":"./ok.js"
+      }}`,
+      'other/package.json': `{"name":"excluded","imports":{
+        "#array":[${arrays},"./decoy.js"],
+        "#conditions":{"import":${conditions},"default":"./decoy.js"},
+        "#ok":{"unused":${conditions},"default":[{"import":"./ok.js"}]},
+        "#indirect":["#array","./decoy.js"],
+        "#export":["member/unknown","./decoy.js"],
+        "#prior":["./ok.js",${arrays}],
+        "#redirect":"#prior"
+      }}`,
+    });
+    const workspacePackages = await loadNodeWorkspacePackages(root);
+    expect(workspacePackages?.byName.has('member')).toBe(true);
+    expect(workspacePackages?.byName.has('excluded')).toBe(false);
+    const allFilePaths = new Set([
+      'other/first.js',
+      'other/decoy.js',
+      'other/ok.js',
+      'packages/member/first.js',
+      'packages/member/decoy.js',
+      'packages/member/ok.js',
+    ]);
+    for (const fromFile of ['other/index.mjs', 'other/index.ts']) {
+      const ctx = { fromFile, allFilePaths, workspacePackages, tsconfigs: null };
+      expect(resolveTsModule('#ok', ctx)).toBe('other/ok.js');
+      expect(resolveTsModule('#array', ctx)).toBeNull();
+      expect(resolveTsModule('#conditions', ctx)).toBeNull();
+      expect(resolveTsModule('#indirect', ctx)).toBeNull();
+    }
+    const ctx = { fromFile: 'other/index.ts', allFilePaths, workspacePackages, tsconfigs: null };
+    expect(resolveTsModule('#redirect', ctx)).toBe('other/ok.js');
+    expect(resolveTsModule('member/ok', ctx)).toBe('packages/member/ok.js');
+    expect(resolveTsModule('#export', ctx)).toBeNull();
+  });
+
   it('uses the nearest package format beyond the workspace discovery depth', async () => {
     const deep = Array.from({ length: 25 }, (_, i) => `d${i}`).join('/');
     const root = repo({
