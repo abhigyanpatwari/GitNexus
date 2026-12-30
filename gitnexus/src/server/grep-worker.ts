@@ -5,8 +5,7 @@ if (!parentPort) {
   throw new Error('grep-worker must run as a worker_threads worker');
 }
 
-const ext = import.meta.url.endsWith('.ts') ? '.ts' : '.js';
-const { scanGrepFiles } = await import(new URL(`./grep-scan${ext}`, import.meta.url).href);
+const { scanGrepFiles } = await import('./grep-scan.js');
 
 const port = parentPort;
 const input = workerData as GrepScanInput;

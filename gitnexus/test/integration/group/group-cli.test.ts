@@ -14,7 +14,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import os from 'node:os';
-import { INDEX_METADATA_FILE } from '../../../src/storage/repo-meta.js';
+import { INDEX_METADATA_FILE } from '../../../src/storage/storage-constants.js';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(testDir, '../../..');

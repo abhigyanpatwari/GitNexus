@@ -25,9 +25,24 @@ describe('the repo flat config', () => {
     assert.equal(await eslint.isPathIgnored('gitnexus/src/coverage/example.ts'), true);
   });
 
+  it('guards stdout in shared modules used by MCP', async () => {
+    for (const filePath of [
+      'gitnexus/src/lib/stdio-capture.ts',
+      'gitnexus/src/instructions/tool-usage-policy.ts',
+    ]) {
+      const [result] = await eslint.lintText("process.stdout.write('accidental log');\n", {
+        filePath,
+      });
+      assert.ok(
+        result.messages.some((message) => message.ruleId === 'no-restricted-syntax'),
+        filePath,
+      );
+    }
+  });
+
   it('runs the import boundary rules on source declaration files', async () => {
     const [result] = await eslint.lintText(
-      "export type { StartMessage } from '../server/analyze-worker-protocol.js';\n",
+      "export type { WorkerMessage } from '../server/analyze-worker.js';\n",
       { filePath: path.join(repoRoot, 'gitnexus/src/core/only.d.ts') },
     );
     assert.deepEqual(

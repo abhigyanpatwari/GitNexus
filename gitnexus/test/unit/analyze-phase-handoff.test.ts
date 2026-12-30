@@ -48,7 +48,7 @@ vi.mock('../../src/core/run-analyze.js', () => ({
   runFullAnalysis: mocks.run,
   continuePreparedAnalysis: vi.fn(async () => ({ stats: {} })),
 }));
-vi.mock('../../src/cli/ai-context.js', () => ({ generateAIContextFiles: mocks.context }));
+vi.mock('../../src/instructions/ai-context.js', () => ({ generateAIContextFiles: mocks.context }));
 vi.mock('../../src/cli/skill-gen.js', () => ({ generateSkillFiles: mocks.skills }));
 vi.mock('../../src/core/lbug/lbug-adapter.js', () => ({
   closeLbug: vi.fn(),
