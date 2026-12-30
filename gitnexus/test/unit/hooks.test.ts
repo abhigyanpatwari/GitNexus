@@ -462,8 +462,8 @@ describe('windowsHide regression', () => {
       path.resolve(__dirname, '..', '..', 'src', 'mcp', 'local', 'local-backend.ts'),
     ],
     [
-      'gitnexus/src/server/git-clone.ts',
-      path.resolve(__dirname, '..', '..', 'src', 'server', 'git-clone.ts'),
+      'gitnexus/src/core/git-clone.ts',
+      path.resolve(__dirname, '..', '..', 'src', 'core', 'git-clone.ts'),
     ],
     // New post-upstream-merge (May 2026 sync):
     [

@@ -22,9 +22,9 @@ import {
   registerRepo,
   saveMeta,
   getStoragePaths,
-  INDEX_METADATA_FILE,
   type RepoMeta,
 } from '../../src/storage/repo-manager.js';
+import { INDEX_METADATA_FILE } from '../../src/storage/storage-constants.js';
 import { createTempDir } from '../helpers/test-db.js';
 import {
   STORAGE_PATH_ENV,

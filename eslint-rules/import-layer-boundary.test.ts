@@ -129,18 +129,11 @@ new RuleTester({ languageOptions: { parser: tsParser } }).run('import-layer-boun
       errors: [unresolved(1), unresolved(2)],
     },
     {
-      name: 'a new computed import() before the one the baseline accepts',
+      name: 'a literal optional dependency leaves both computed imports subject to the rule',
       filename: fixtureFile('cli/watch-backend.ts'),
-      code: 'export const a = (n: string) => import(n);\nexport const b = (entry: string) => import(entry);',
+      code: "export const watch = () => import('chokidar-v6');\nexport const a = (n: string) => import(n);\nexport const b = (entry: string) => import(entry);",
       options,
-      errors: [unresolved(1)],
-    },
-    {
-      name: 'the baseline-accepted computed import() swapped for another',
-      filename: fixtureFile('cli/watch-backend.ts'),
-      code: 'export const a = (n: string) => import(n);',
-      options,
-      errors: [unresolved(1)],
+      errors: [unresolved(2), unresolved(3)],
     },
     {
       name: 'a computed import()',

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { generateGitNexusContent } from '../../src/cli/ai-context.js';
+import { generateGitNexusContent } from '../../src/instructions/ai-context.js';
 
 // Regression guard for #3076. The Explore/Use Always-Do lines were advisory, so
 // read-only sessions had no MUST to call query/context/impact. The replacement

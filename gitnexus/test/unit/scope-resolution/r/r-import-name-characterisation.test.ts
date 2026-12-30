@@ -136,7 +136,7 @@ describe('unbackticked R import and name lookups (characterisation)', () => {
       }
     }
 
-    populateRNamespaceImports(files, { resolutionConfig: cfg });
+    populateRNamespaceImports(files, { resolutionConfig: cfg }, resolveRNamedImport);
     const imports = Object.fromEntries(files.map((f) => [f.filePath, namedImports(f)]));
     const recorded = Object.fromEntries(
       [...(rRecordedPackageTopLevelNames(cfg) ?? [])].map(([pkg, names]) => [pkg, sorted(names)]),

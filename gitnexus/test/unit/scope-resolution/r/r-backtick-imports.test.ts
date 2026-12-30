@@ -132,12 +132,16 @@ describe('populateRNamespaceImports with backtick-quoted definitions', () => {
 
   it('synthesises the import with the spelling the definition and the call site use', () => {
     const files = [caller(), parse('`%||%` <- function(a, b) a', 'prov/R/ops.R')];
-    populateRNamespaceImports(files, {
-      resolutionConfig: config({
-        consumer: { importFrom: [{ pkg: 'prov', name: '%||%' }] },
-        prov: { namedExports: new Set(['%||%']) },
-      }),
-    });
+    populateRNamespaceImports(
+      files,
+      {
+        resolutionConfig: config({
+          consumer: { importFrom: [{ pkg: 'prov', name: '%||%' }] },
+          prov: { namedExports: new Set(['%||%']) },
+        }),
+      },
+      resolveRNamedImport,
+    );
     expect(importsOf(files[0])).toEqual(['`%||%`<-prov::`%||%`']);
   });
 
@@ -147,9 +151,13 @@ describe('populateRNamespaceImports with backtick-quoted definitions', () => {
       parse('f <- function() 1', 'prov/R/a.R'),
       parse('`f` <- function() 2', 'prov/R/b.R'),
     ];
-    populateRNamespaceImports(files, {
-      resolutionConfig: config({ consumer: { importFrom: [{ pkg: 'prov', name: 'f' }] } }),
-    });
+    populateRNamespaceImports(
+      files,
+      {
+        resolutionConfig: config({ consumer: { importFrom: [{ pkg: 'prov', name: 'f' }] } }),
+      },
+      resolveRNamedImport,
+    );
     // Two files of the package define the function: the name is ambiguous and binds nowhere.
     expect(importsOf(files[0]).sort()).toEqual([]);
   });
@@ -160,9 +168,13 @@ describe('populateRNamespaceImports with backtick-quoted definitions', () => {
       parse('`op` <- function() 0', 'consumer/R/own.R'),
       parse('`op` <- function() 1', 'prov/R/ops.R'),
     ];
-    populateRNamespaceImports(files, {
-      resolutionConfig: config({ consumer: { importFrom: [{ pkg: 'prov', name: 'op' }] } }),
-    });
+    populateRNamespaceImports(
+      files,
+      {
+        resolutionConfig: config({ consumer: { importFrom: [{ pkg: 'prov', name: 'op' }] } }),
+      },
+      resolveRNamedImport,
+    );
     expect(files.map(importsOf)).toEqual([[], [], []]);
   });
 });
@@ -178,7 +190,7 @@ describe('isRGlobalNameFallbackPlausible with backtick-quoted names', () => {
       parse('`%||%` <- function(a, b) a', 'prov/R/ops.R'),
       parse('`%||%` <- function(a, b) b', 'decoy/R/ops.R'),
     ];
-    populateRNamespaceImports(files, { resolutionConfig: cfg });
+    populateRNamespaceImports(files, { resolutionConfig: cfg }, resolveRNamedImport);
     return isRGlobalNameFallbackPlausible({
       callerParsed: { filePath: 'consumer/R/use.R' },
       candidate: { filePath: candidate },

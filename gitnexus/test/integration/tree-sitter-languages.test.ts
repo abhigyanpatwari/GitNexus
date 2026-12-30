@@ -12,6 +12,7 @@ import { getProvider } from '../../src/core/ingestion/languages/index.js';
 import { definitionCaptureMap } from '../../src/core/ingestion/utils/ast-helpers.js';
 import Parser from 'tree-sitter';
 import { vendoredGrammarDir } from '../../src/core/tree-sitter/vendored-grammars.js';
+import { failGrammarLoad } from '../helpers/grammar-load-failure.js';
 
 const fixturesDir = path.resolve(__dirname, '..', 'fixtures', 'sample-code');
 
@@ -719,10 +720,8 @@ describe('Tree-sitter multi-language parsing', () => {
       // Exercise the loader's real absent-binding branch (the `source.load()`
       // catch in `loadGrammar`), not the `GITNEXUS_SKIP_OPTIONAL_GRAMMARS`
       // opt-out, which is a separate code path with its own test
-      // (parser-loader-skip-optional.test.ts). Zig loads through
-      // `requireVendoredGrammar`, so stand in for that helper and report the
-      // grammar missing. A fresh module copy is needed because the loader
-      // memoizes load results.
+      // (parser-loader-skip-optional.test.ts). A fresh module copy is needed
+      // because the loader memoizes results.
       //
       // The fresh copy also re-reads `GITNEXUS_SKIP_OPTIONAL_GRAMMARS` (parsed
       // lazily once per module). Under `=zig` / `=all` — a supported way to
@@ -733,27 +732,17 @@ describe('Tree-sitter multi-language parsing', () => {
       const SKIP_ENV = 'GITNEXUS_SKIP_OPTIONAL_GRAMMARS';
       const savedSkip = process.env[SKIP_ENV];
       delete process.env[SKIP_ENV];
-      vi.doMock('../../src/core/tree-sitter/vendored-grammars.js', async (importOriginal) => {
-        const actual =
-          await importOriginal<typeof import('../../src/core/tree-sitter/vendored-grammars.js')>();
-        return {
-          ...actual,
-          requireVendoredGrammar: (packageName: string) => {
-            if (packageName === 'tree-sitter-zig') {
-              const err = new Error(`Cannot find module '${packageName}'`) as NodeJS.ErrnoException;
-              err.code = 'MODULE_NOT_FOUND';
-              throw err;
-            }
-            return actual.requireVendoredGrammar(packageName);
-          },
-        };
-      });
       vi.resetModules();
       try {
+        const error = Object.assign(new Error("Cannot find module 'tree-sitter-zig'"), {
+          code: 'MODULE_NOT_FOUND',
+        });
+        const load = await failGrammarLoad(SupportedLanguages.Zig, error);
         const fresh = await import('../../src/core/tree-sitter/parser-loader.js');
         // Not the opt-out path: the variable was cleared above.
         expect(fresh.isGrammarRuntimeSkipped(SupportedLanguages.Zig)).toBe(false);
         expect(fresh.isLanguageAvailable(SupportedLanguages.Zig)).toBe(false);
+        expect(load).toHaveBeenCalledOnce();
         await expect(fresh.loadLanguage(SupportedLanguages.Zig)).rejects.toThrow(
           /Unsupported language/,
         );
@@ -762,7 +751,6 @@ describe('Tree-sitter multi-language parsing', () => {
       } finally {
         if (savedSkip === undefined) delete process.env[SKIP_ENV];
         else process.env[SKIP_ENV] = savedSkip;
-        vi.doUnmock('../../src/core/tree-sitter/vendored-grammars.js');
         vi.resetModules();
       }
     });

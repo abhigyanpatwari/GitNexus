@@ -32,6 +32,7 @@ const extensions = collectDescendants(
   .filter((value) => /^\.\w+$/.test(value) && getLanguageFromFilename('file' + value));
 const roots = [
   'gitnexus/src/core/analysis',
+  'gitnexus/src/instructions',
   'gitnexus/src/mcp',
   'gitnexus-web/src/core/llm',
   'gitnexus/src/cli',
