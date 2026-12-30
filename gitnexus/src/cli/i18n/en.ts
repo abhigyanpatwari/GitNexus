@@ -302,6 +302,7 @@ export const en = {
   'help.option.analyze.noParseCache':
     'Re-parse every source file instead of replaying cached parser output',
   'help.option.analyze.repairFts': 'Repair/rebuild search FTS indexes without full re-analysis',
+  'help.option.analyze.indexCommits': 'Index reachable Git commit messages for MCP search_commits',
   'help.option.analyze.embeddings':
     'Enable embedding generation for semantic search (off by default). Optional [limit] overrides the 50,000-node safety cap; pass 0 to disable the cap entirely.',
   'help.option.analyze.sourceWorktree':

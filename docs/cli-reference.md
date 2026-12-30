@@ -153,9 +153,11 @@ gitnexus analyze --wal-checkpoint-threshold 67108864  # LadybugDB WAL auto-check
 Pass `--max-file-size` as a positive whole number of KiB: use `1024`, not `1MB`. An invalid flag value stops analysis; `0` does not disable the limit. Above 32768 KiB, one-shot analysis clamps the threshold but `--watch` rejects the flag value. When using `GITNEXUS_MAX_FILE_SIZE` instead, an invalid value such as `1MB` produces a warning and falls back to 512 KiB.
 
 Pass `--index-commits` on each analyze that should sync the optional commit-message index,
-including an otherwise up-to-date run. Watch mode rejects `--index-commits`,
+including an otherwise up-to-date run. Both `--watch` and `--repair-fts` reject `--index-commits`,
 so run a separate `gitnexus analyze --index-commits` to refresh history.
 The index covers locally reachable commits at the indexed revision.
+With `--source-worktree`, GitNexus reads history from the linked worktree and
+stores the index in the target repository's branch slot.
 A shallow clone has partial history. The first run populates
 `commit-history.sqlite` beside the slot metadata. Subsequent runs apply the
 difference in reachable commits, rebuilding the history if the old tip disappears

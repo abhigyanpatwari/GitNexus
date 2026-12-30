@@ -56,6 +56,7 @@ const OPTION_DESCRIPTION_KEYS = {
   'analyze|-f, --force': 'help.option.analyze.force',
   'analyze|--no-parse-cache': 'help.option.analyze.noParseCache',
   'analyze|--repair-fts': 'help.option.analyze.repairFts',
+  'analyze|--index-commits': 'help.option.analyze.indexCommits',
   'analyze|--embeddings [limit]': 'help.option.analyze.embeddings',
   'analyze|--source-worktree <path>': 'help.option.analyze.sourceWorktree',
   'analyze|--defer-embeddings': 'help.option.analyze.deferEmbeddings',

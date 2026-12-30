@@ -15,7 +15,11 @@ describe('commit history', () => {
   let file: string;
   const git = (...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
   const add = (title: string, body = '') => {
-    git('commit', '--allow-empty', '-qm', title, '-m', body);
+    // Keep long messages off the command line on Windows.
+    execFileSync('git', ['commit', '--allow-empty', '-q', '-F', '-'], {
+      cwd,
+      input: `${title}\n\n${body}`,
+    });
     return git('rev-parse', 'HEAD');
   };
   beforeEach(() => {

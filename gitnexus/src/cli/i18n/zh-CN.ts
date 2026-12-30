@@ -273,6 +273,7 @@ export const zhCN = {
   'help.option.analyze.force': '强制重建图和 FTS；未更改的解析器输出可能被复用',
   'help.option.analyze.noParseCache': '重新解析每个源文件，不重放缓存的解析器输出',
   'help.option.analyze.repairFts': '修复/重建搜索 FTS 索引，不执行完整重新分析',
+  'help.option.analyze.indexCommits': '为可达的 Git 提交消息建立索引，供 MCP search_commits 检索',
   'help.option.analyze.embeddings':
     '启用语义搜索的嵌入生成（默认关闭）。可选 [limit] 覆盖 50,000 节点安全上限；传 0 可完全禁用上限。',
   'help.option.analyze.sourceWorktree':
