@@ -35,7 +35,8 @@ describe('bounded embedding text preserves existing vectors', () => {
       'fixed',
       'full',
       15,
-      '718690efd94d6ec0ff458b80280751b16aa57ad285ea5541bbe4f0128ab0999d',
+      // Overlap windows that previously started on a low surrogate now snap back (#4806).
+      'a5a8049fe681aae7035f67b17fdf60cd2663df7a26c1cafd153dd5024afaa270',
     ],
     [
       'Class',
@@ -151,6 +152,27 @@ describe('bounded embedding text preserves existing vectors', () => {
     },
   );
 
+  it('keeps generated embedding inputs well-formed when overlap tails sit on a surrogate (#4806)', async () => {
+    const content = `${'x'.repeat(9)}\u{1F600}${'y'.repeat(40)}`;
+    const node = fingerprintNode('Function', content);
+    const config = resolveEmbeddingConfig({
+      chunkSize: 12,
+      overlap: 2,
+      maxInputChars: 4096,
+      chunkStrategy: 'fixed',
+    });
+    const toWellFormed = (text: string): string =>
+      (String.prototype as unknown as { toWellFormed(this: string): string }).toWellFormed.call(
+        text,
+      );
+    const texts: string[] = [];
+    for await (const input of iterateEmbeddingInputs(node, config)) {
+      texts.push(input.text);
+      expect(input.text).toBe(toWellFormed(input.text));
+    }
+    expect(texts.length).toBeGreaterThan(1);
+  });
+
   it.each([
     [
       'Function',
@@ -175,10 +197,15 @@ describe('bounded embedding text preserves existing vectors', () => {
 
   it('retains every character and exact line spans across Unicode and unusual overlaps', () => {
     const content = '\n😀漢\r\n a\n'.repeat(70);
+    const toWellFormed = (text: string): string =>
+      (String.prototype as unknown as { toWellFormed(this: string): string }).toWellFormed.call(
+        text,
+      );
     for (const overlap of [0, 1, 7, 8, 20]) {
       let covered = 0;
       for (const chunk of iterateCharacterChunks(content, 13, 999, 8, overlap)) {
         expect(chunk.text).toBe(content.slice(chunk.startOffset, chunk.endOffset));
+        expect(chunk.text).toBe(toWellFormed(chunk.text));
         expect(chunk.startLine).toBe(
           13 + content.slice(0, chunk.startOffset).split('\n').length - 1,
         );

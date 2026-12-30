@@ -16,8 +16,10 @@
 
 import type { Range } from 'gitnexus-shared';
 import { sourceRangeKey, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
+import { withoutTypeComments } from '../../utils/type-parameters.js';
 import { simpleValue } from './index-values.js';
 import { qualifiedKotlinInt } from './identifiers.js';
+import { kotlinNominalType } from './nullable-heritage.js';
 
 // Only inferred variables consult the lexical binding. An explicit but
 // unusable annotation (e.g. List<T>) must stay unknown even if it hides an Int.
@@ -243,6 +245,22 @@ function variableArgumentType(node: SyntaxNode, type: string): string {
   return hasLocalInt(node) ? KOTLIN_LOCAL_INT : KOTLIN_INT_REFERENCE;
 }
 
+// Backtick identifiers may contain spaces. Drop trivia only outside them.
+function typeTextWithoutTrivia(text: string): string {
+  let spelling = '';
+  let escaped = false;
+  for (const char of text) {
+    if (char === '`') {
+      escaped = !escaped;
+      spelling += char;
+      continue;
+    }
+    if (!escaped && /\s/.test(char)) continue;
+    spelling += char;
+  }
+  return spelling;
+}
+
 function variableTypeSpelling(typeNode: SyntaxNode | undefined): string {
   if (typeNode?.type === 'nullable_type') {
     const inner = typeChild(typeNode);
@@ -251,7 +269,14 @@ function variableTypeSpelling(typeNode: SyntaxNode | undefined): string {
     return (type === KOTLIN_INT_REFERENCE ? 'Int' : type) + '?';
   }
   if (typeNode?.type !== 'user_type') return '';
-  if (typeNode.namedChildCount !== 1) return qualifiedKotlinInt(typeNode.text) ?? '';
+  if (typeNode.namedChildCount !== 1) {
+    // Comments are trivia too. `withoutTypeComments` leaves backtick spans intact.
+    const spelling = withoutTypeComments(typeNode.text);
+    const qualified = qualifiedKotlinInt(spelling);
+    if (qualified) return qualified;
+    const nominal = kotlinNominalType(typeTextWithoutTrivia(spelling));
+    return nominal && !nominal.includes('<') ? nominal : '';
+  }
   const name = typeNode.namedChild(0);
   return name?.type === 'type_identifier' ? variableArgumentType(name, name.text) : '';
 }

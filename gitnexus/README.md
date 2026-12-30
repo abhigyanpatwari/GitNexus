@@ -335,7 +335,10 @@ gitnexus update                  # Install the latest published GitNexus (`npm i
 
 # Direct graph queries — the same tools the MCP server exposes, no MCP daemon needed
 gitnexus query "<concept>"                                    # Process-grouped hybrid search
+gitnexus query "buffer flush" --compact -l 2                  # First two distinct files, one pointer each
 gitnexus context <symbol> [--uid <uid> | --file <path>]       # 360° symbol view; flags disambiguate a shared name
+gitnexus context FrameReader.flushBuffer --compact --file frame.ts  # Preview up to three entries per group
+gitnexus status --compact --repo example                      # Check the registered index and search capabilities
 gitnexus impact <symbol> [--uid <uid> | --file <path> | --kind <kind>]  # Blast radius; flags disambiguate a shared name
 gitnexus trace [from] [to] [--from-uid <uid>] [--to-uid <uid>]  # Shortest directed path; a UID flag replaces its name
 gitnexus detect-changes          # Map the working-tree diff to affected symbols and execution flows
@@ -421,6 +424,39 @@ detect:
 The list defaults to empty. Aliases match by name across the group for `get`, `post`, `put`,
 `patch` and `delete` calls with a string or template literal. Choose names that are specific
 to HTTP clients to avoid counting unrelated calls. Built-in client detection still applies.
+
+Socket.IO detection is opt-in. In the group's `group.yaml`, map the JavaScript or TypeScript
+server source file (group member path + repo-relative file) to its public origin:
+
+```yaml
+detect:
+  socketio: true
+socketio_servers:
+  relay/src/server.ts: https://events.example
+```
+
+Run `gitnexus group sync <name>`. Incoming events link Python, JavaScript and TypeScript client emits to
+server-side socket listeners. Outgoing events link server broadcasts to JavaScript and TypeScript
+client listeners, including registrations in React effects. Each exact match
+uses the event name, direction, server origin and namespace. Group impact uses
+the indexed file UID for each endpoint.
+
+This detector supports literal event names, a single raw Socket.IO `Server`
+per configured server file (`new Server()`, `new Server(portLiteral)` or
+`new Server(httpServer)` with a stable Node HTTP(S) `createServer` binding),
+inline connection handlers, and the default namespace or literal `server.of('/jobs')`.
+The client origin comes from a literal Python `client.connect(...)` or TypeScript
+`io('https://events.example/jobs')`. An inline options object containing recognized
+options such as `{ reconnection: true }` also preserves this match. An unknown
+options object or a spread may change the transport path and leaves the contract
+unmatched. Ambiguous origins also leave the client contract
+unmatched. JavaScript and TypeScript support named and default client imports
+and treat `emitWithAck` as a send. Room sends via `.to(...)` and
+`socket.broadcast.emit` identify possible recipients within the namespace.
+The detector cannot establish room membership or actual delivery. It skips
+`connect`, `disconnect` and catch-all `onAny` handlers, which have no specific
+application event to match. Custom transport paths and NestJS decorators
+remain unsupported.
 
 GraphQL contract matching is opt-in in the group's `group.yaml`:
 
@@ -863,6 +899,14 @@ runtime dependencies Windows does not ship by default:
    <https://aka.ms/vs/17/release/vc_redist.x64.exe>
 2. **OpenSSL 3** — install it as a system runtime so `libssl-3-x64.dll` and
    `libcrypto-3-x64.dll` resolve without borrowing them from another application.
+   It must be a **3.x** release: OpenSSL 4 ships `libssl-4-x64.dll` and
+   `libcrypto-4-x64.dll`, which the extension does not load. Check the package
+   version before you install it. For example, `winget install ShiningLight.OpenSSL.Light`
+   installs the latest release, which may be 4.x.
+
+To check, run `where.exe libssl-3-x64.dll libcrypto-3-x64.dll` in a new terminal:
+it should print a path for each file. `gitnexus doctor` runs the same check
+when the extension fails to load, and names any OpenSSL 3 DLL it cannot find.
 
 The redistributable alone is **not** sufficient. Do not prepend a third-party
 application directory (including Git for Windows) to `PATH` to pick up those DLLs.

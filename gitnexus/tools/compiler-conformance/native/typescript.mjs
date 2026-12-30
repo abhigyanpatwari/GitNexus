@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { SyntaxKind } from 'typescript/unstable/ast';
+import { SyntaxKind } from 'typescript/ast';
 
 const fieldWrappers = new Set([
   SyntaxKind.ParenthesizedExpression,

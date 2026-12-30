@@ -97,6 +97,7 @@ import {
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
+import { indexNamedTree } from '../../utils/named-tree.js';
 import {
   callableAssignment,
   type PropertyLoopContext,
@@ -1763,13 +1764,8 @@ export function emitJsScopeCaptures(
   }
 
   // Post-query synthesis passes.
-  const localImports = synthesizeTsLocalImports(
-    tree.rootNode,
-    filePath,
-    out,
-    undefined,
-    cachedTree,
-  );
+  const namedTree = indexNamedTree(tree.rootNode);
+  const localImports = synthesizeTsLocalImports(namedTree, filePath, out, undefined, cachedTree);
   synthesizeCjsModuleExports(tree.rootNode, filePath, out, localImports);
   const emitField = createParamFieldEmitter(out);
   const documented = synthesizeJsDocBindings(tree.rootNode, out, emitField);
@@ -1779,7 +1775,7 @@ export function emitJsScopeCaptures(
   synthesizeDestructuringBindings(tree.rootNode, out);
   synthesizeForOfMapTupleBindings(tree.rootNode, out);
   synthesizeJsInheritanceReferences(tree.rootNode, out);
-  out.push(...synthesizeCallableFlowCaptures(tree.rootNode, JS_CALLABLE_CAPTURE_OPTIONS));
+  out.push(...synthesizeCallableFlowCaptures(namedTree, JS_CALLABLE_CAPTURE_OPTIONS));
 
   recordConditionalEsmExports(filePath, exportEvidence?.conditionalEsmExports, out);
   return out;

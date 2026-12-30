@@ -58,18 +58,24 @@ describe('tree-sitter queries', () => {
       const parser = new Parser();
       parser.setLanguage(grammar);
       // Identifier names use the generic extractor. Literal names use the provider.
-      const source = `class Form { ['data'] = ${value}; ['submit'] = ${fn}; }`;
+      const source = `class Form { ['data'] = ${value}; ['submit'] = ${fn}; reset = () => clear(); }`;
       const root = parser.parse(source).rootNode;
       expect(root.hasError).toBe(false);
       const fields = root.namedChild(0)?.childForFieldName('body')?.namedChildren ?? [];
       expect(
         fields.map((field) => provider.methodExtractor?.extractFunctionName?.(field, file)),
-      ).toEqual([null, { funcName: 'submit', label: 'Method' }]);
+      ).toEqual([null, { funcName: 'submit', label: 'Method' }, null]);
       const methods = new Parser.Query(grammar, provider.treeSitterQueries)
         .matches(root)
         .filter((m) => m.captures.some((c) => c.name === 'definition.method'))
-        .map((m) => m.captures.find((c) => c.name === 'name')?.node.text);
-      expect(methods).toEqual(["['submit']"]);
+        .map((m) => [
+          m.captures.find((c) => c.name === 'name')?.node.text,
+          m.captures.some((c) => c.name === 'name.literal'),
+        ]);
+      expect(methods).toEqual([
+        ["['submit']", true],
+        ['reset', false],
+      ]);
       const declarations = provider
         .emitScopeCaptures?.(source, file)
         .filter((match) => match['@declaration.method'] || match['@declaration.property'])
@@ -80,6 +86,7 @@ describe('tree-sitter queries', () => {
       expect(declarations).toEqual([
         ['data', 'Property'],
         ['submit', 'Method'],
+        ['reset', 'Method'],
       ]);
     },
   );

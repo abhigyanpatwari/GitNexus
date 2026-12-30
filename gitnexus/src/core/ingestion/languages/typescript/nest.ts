@@ -300,8 +300,12 @@ function decoratorImports(tree: Parser.Tree, filePath: string, source: string) {
     hasController: false,
     hasMethod: false,
   };
+  // Comments and string literals can match every text hint. Only a decorator
+  // can use a required namespace here, and collecting one rebuilds file scopes.
+  if (checkRequires && tree.rootNode.descendantsOfType('decorator').length > 0) {
+    collectRequiredNamespaces(tree, filePath, imports);
+  }
   // Read ESM imports last so their decoded module names win over raw scope captures.
-  if (checkRequires) collectRequiredNamespaces(tree, filePath, imports);
   for (const statement of tree.rootNode.namedChildren) {
     if (statement.type === 'import_statement') collectDecoratorImports(statement, imports);
   }

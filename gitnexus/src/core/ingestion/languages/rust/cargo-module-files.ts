@@ -1,12 +1,25 @@
 import path from 'node:path';
 import type Parser from 'tree-sitter';
 import { splitRustUseDeclaration } from './import-decomposer.js';
-import { canonicalRustIdent, cfgOperands, isExcludedRustItem } from './visibility.js';
+import { rustStringValue } from './string-literal.js';
+import {
+  canonicalRustIdent,
+  cfgOperands,
+  cfgPredicate,
+  isExcludedRustItem,
+  outerAttributes,
+  rustAttributesExcludeItem,
+  rustVisibilityTokens,
+} from './visibility.js';
 
 export interface RustModuleLink {
   readonly module: string;
   readonly file: string;
   readonly inline: boolean;
+  /** The out-of-line mod item in its declaring file. */
+  readonly declarationStart?: number;
+  /** Both conventional paths existed for this one implicit declaration. */
+  readonly conflicting?: true;
 }
 
 // Built-in attributes cannot expand to new module declarations. cfg is a union:
@@ -100,14 +113,14 @@ function moduleName(node: Parser.SyntaxNode): string | undefined {
 /** Visit every item of a file's modules: its own and its inline `mod` blocks'. */
 function forEachModuleItem(
   root: Parser.SyntaxNode,
-  visit: (item: Parser.SyntaxNode, module: string) => void,
+  visit: (item: Parser.SyntaxNode, module: string, container: Parser.SyntaxNode) => void,
 ): void {
   const pending = [{ node: root, module: '' }];
   while (pending.length > 0) {
     const { node, module } = pending.pop()!;
     for (const child of node.namedChildren) {
       if (isExcludedRustItem(child)) continue;
-      visit(child, module);
+      visit(child, module, node);
       if (child.type !== 'mod_item') continue;
       const body = child.childForFieldName('body');
       const name = moduleName(child);
@@ -193,80 +206,188 @@ export interface RustGlobCheck {
   readonly names: ReadonlySet<string>;
 }
 
-/** Decode a literal path without mistaking strings/comments for Rust syntax. */
-function literalPath(text: string): string | undefined {
-  const raw = /^r(#+)?"([\s\S]*)"\1$/.exec(text);
-  if (raw) return raw[2];
-  // Escape forms beyond JSON's subset remain unknown, never a guessed path.
-  try {
-    const value: unknown = JSON.parse(text);
-    return typeof value === 'string' ? value : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 export interface RustModuleDeclaration {
   readonly owner: string;
   readonly name: string;
   readonly inline: boolean;
+  /** A null offset means multiple declarations led to the same Cargo link. */
+  readonly declarationStart?: number | null;
+  /** A single direct cfg predicate, including its outer parentheses. */
+  readonly cfg?: string;
+  /** File-local body offsets for scanning cfg alternatives. Multiple paths
+   * can select one body, and distinct bodies can have the same module name. */
+  readonly parentStart?: number;
+  readonly bodyStart?: number;
   readonly path?: string;
   readonly resolvedFile?: string;
+  readonly conflicting?: true;
 }
 
-/** Whether the conditional attributes leave this module and its file in place. */
-function cfgAttrPreservesModule(args: Parser.SyntaxNode | null): boolean {
+/** A plain declaration searches the module directory. A path attribute
+ * starts at the containing file or the enclosing inline module. */
+export function childFiles(
+  declaration: RustModuleDeclaration,
+  childDir: string,
+  attributeDir: string,
+): string[] {
+  if (declaration.resolvedFile !== undefined) return [declaration.resolvedFile];
+  // An absolute attribute on this item or an enclosing inline module
+  // cannot select a repository-relative file. Keep the declaration itself.
+  if (path.isAbsolute(attributeDir)) return [];
+  if (declaration.path !== undefined) {
+    if (path.isAbsolute(declaration.path)) return [];
+    return [path.posix.join(attributeDir, declaration.path)];
+  }
+  const dir = path.posix.join(childDir, declaration.name);
+  return [`${dir}.rs`, path.posix.join(dir, 'mod.rs')];
+}
+
+export function inlineDirectory(
+  decl: RustModuleDeclaration,
+  at: { readonly childDir: string; readonly attributeDir: string },
+): string {
+  // Inline items are still in this file. Preserve an unavailable base so
+  // their external children cannot fall back to the declaring directory.
+  if (path.isAbsolute(at.attributeDir)) return at.attributeDir;
+  if (decl.path === undefined) return path.posix.join(at.childDir, decl.name);
+  if (path.isAbsolute(decl.path)) return decl.path;
+  return path.posix.join(at.attributeDir, decl.path);
+}
+
+interface ModulePaths {
+  explicit?: string;
+  conditional?: string[];
+  cfg?: string | null;
+}
+
+function addModulePath(
+  paths: ModulePaths,
+  value: Parser.SyntaxNode | null,
+  conditional = false,
+): boolean {
+  if (!value || value.hasError) return false;
+  const spec = rustStringValue(value);
+  if (spec === undefined) return false;
+  if (conditional) {
+    paths.conditional ??= [];
+    paths.conditional.push(spec);
+  } else if (paths.explicit === undefined) paths.explicit = spec;
+  else return false;
+  return true;
+}
+
+/** Only a predicate known to be true can replace the default file. */
+function collectCfgPaths(
+  args: Parser.SyntaxNode | null,
+  paths: ModulePaths,
+  conditional = false,
+): boolean {
   if (args === null) return false;
   const [predicate, ...attributes] = cfgOperands(args);
   if (!predicate?.length || attributes.length === 0) return false;
-  return attributes.every(([name, value]) => {
+  const enabled = cfgPredicate(predicate);
+  if (enabled === false) return true;
+  // When selecting this branch removes the item, only the unselected
+  // branch can supply a source. Discard sibling paths in either order.
+  if (enabled === undefined && rustAttributesExcludeItem(attributes)) return true;
+  const uncertain = conditional || enabled === undefined;
+  return attributes.every((tokens) => {
+    const [name, value, literal] = tokens;
     if (!name) return false;
-    if (name.text === 'cfg_attr')
-      return value?.type === 'token_tree' && cfgAttrPreservesModule(value);
+    const key = canonicalRustIdent(name.text);
+    if (key === 'cfg_attr')
+      return value?.type === 'token_tree' && collectCfgPaths(value, paths, uncertain);
+    if (key === 'cfg')
+      return value?.type === 'token_tree' && cfgPredicate(cfgOperands(value)[0] ?? []) !== false;
+    if (key === 'path')
+      return tokens.length === 3 && value.text === '=' && addModulePath(paths, literal, uncertain);
     return (
-      name.text !== 'path' &&
-      name.text !== 'cfg' &&
-      NON_EXPANDING_ATTRIBUTES.has(name.text) &&
+      NON_EXPANDING_ATTRIBUTES.has(key) &&
       (value === undefined || value.type === 'token_tree' || value.text === '=')
     );
   });
 }
 
-/** Module discovery facts retained by the single-file parser. A dynamic or
- * malformed path cannot establish a relationship to a conventional file. */
-export function rustModuleDeclarations(root: Parser.SyntaxNode): readonly RustModuleDeclaration[] {
+function modulePaths(item: Parser.SyntaxNode): ModulePaths | undefined {
+  const paths: ModulePaths = {};
+  for (const attr of outerAttributes(item)) {
+    const key = canonicalRustIdent(attr.firstNamedChild?.text ?? '');
+    if (key === 'path' && !addModulePath(paths, attr.childForFieldName('value'))) return;
+    if (key === 'cfg_attr') {
+      if (!collectCfgPaths(attr.childForFieldName('arguments'), paths)) return;
+      paths.cfg = null;
+    } else if (key === 'cfg') {
+      const args = attr.childForFieldName('arguments');
+      // Multiple gates are a conjunction, not a single invertible predicate.
+      paths.cfg = paths.cfg === undefined && args ? rustVisibilityTokens(args) : null;
+    }
+  }
+  return paths;
+}
+
+/** The scanner may cover several possible files for an unknown build configuration.
+ * Resolution requires a single path, so it skips those ambiguous declarations. */
+export function rustModuleDeclarations(
+  root: Parser.SyntaxNode,
+  { includeConditionalPaths = false } = {},
+): readonly RustModuleDeclaration[] {
   const declarations: RustModuleDeclaration[] = [];
-  forEachModuleItem(root, (item, owner) => {
+  forEachModuleItem(root, (item, owner, container) => {
     if (item.type !== 'mod_item') return;
     const name = moduleName(item);
     if (name === undefined) return;
-    const attrs: Parser.SyntaxNode[] = [];
-    for (let node = item.previousNamedSibling; node; node = node.previousNamedSibling) {
-      if (node.type === 'line_comment' || node.type === 'block_comment') continue;
-      if (node.type !== 'attribute_item') break;
-      const attribute = node.namedChildren[0];
-      if (attribute !== undefined) attrs.push(attribute);
-    }
-    if (
-      attrs.some(
-        (attr) =>
-          attr.firstNamedChild?.text === 'cfg_attr' &&
-          !cfgAttrPreservesModule(attr.childForFieldName('arguments')),
-      )
-    )
-      return;
-    const overrides = attrs.filter((attr) => attr.namedChildren[0]?.text === 'path');
-    const value = overrides[0]?.childForFieldName('value')?.text;
-    const override = value === undefined ? undefined : literalPath(value);
-    if (overrides.length > 1 || (overrides.length === 1 && override === undefined)) return;
-    declarations.push({
+    const paths = modulePaths(item);
+    if (!paths) return;
+    const body = item.childForFieldName('body');
+    const declaration = {
       owner,
       name,
-      inline: item.childForFieldName('body') !== null,
-      ...(override === undefined ? {} : { path: override }),
-    });
+      inline: body !== null,
+      declarationStart: body ? undefined : item.startIndex,
+      ...(!body && paths.cfg && { cfg: paths.cfg }),
+      ...(includeConditionalPaths && {
+        parentStart: container === root ? undefined : container.startIndex,
+        bodyStart: body?.startIndex,
+      }),
+    };
+    if (paths.conditional) {
+      if (!includeConditionalPaths) return;
+      for (const path of paths.conditional) declarations.push({ ...declaration, path });
+    }
+    declarations.push(
+      paths.explicit === undefined ? declaration : { ...declaration, path: paths.explicit },
+    );
   });
   return declarations;
+}
+
+/** A target or an explicit path may have populated just one spelling. On the
+ * discovery pass, batch its sibling with the other missing paths. A conflict
+ * observed during the manifest walk already proves E0761 without opening it. */
+function existingModules(
+  candidates: readonly string[],
+  files: ReadonlySet<string>,
+  missingFiles?: Set<string>,
+  conflictingFiles?: ReadonlySet<string>,
+): string[] {
+  const existing = candidates.filter((candidate) => files.has(candidate));
+  if (!missingFiles || existing.length === candidates.length) return existing;
+  if (existing.length === 1 && conflictingFiles?.has(existing[0])) return existing;
+  for (const candidate of candidates) {
+    if (!files.has(candidate)) missingFiles.add(candidate);
+  }
+  return [];
+}
+
+/** Only an implicit declaration is subject to E0761. */
+function moduleConflict(
+  existing: readonly string[],
+  override: string | undefined,
+  conflictingFiles?: ReadonlySet<string>,
+): boolean {
+  return (
+    override === undefined && (existing.length > 1 || conflictingFiles?.has(existing[0]) === true)
+  );
 }
 
 /** External modules reachable from one source file; undefined is incomplete. */
@@ -279,11 +400,13 @@ export function rustModuleFiles(
     missingFiles,
     isCrateRoot = false,
     moduleLinks,
+    conflictingFiles,
     globChecks,
   }: {
     readonly missingFiles?: Set<string>;
     readonly isCrateRoot?: boolean;
     readonly moduleLinks?: RustModuleLink[];
+    readonly conflictingFiles?: ReadonlySet<string>;
     readonly globChecks?: RustGlobCheck[];
   } = {},
 ): readonly { file: string; ownsDirectory: boolean }[] | undefined {
@@ -465,8 +588,8 @@ export function rustModuleFiles(
         if (attribute.namedChildren[0]?.text !== 'path') continue;
         const value = attribute.childForFieldName('value');
         if (!value || override !== undefined) return undefined;
-        override = literalPath(value.text);
-        if (override === undefined || path.posix.isAbsolute(override) || override.includes('\\'))
+        override = rustStringValue(value);
+        if (override === undefined || path.isAbsolute(override) || override.includes('\\'))
           return undefined;
       }
       const body = node.childForFieldName('body');
@@ -493,10 +616,9 @@ export function rustModuleFiles(
               path.posix.join(context.moduleDir, `${name}.rs`),
               path.posix.join(context.moduleDir, name, 'mod.rs'),
             ];
-      const existing = candidates.filter((candidate) => files.has(candidate));
+      const existing = existingModules(candidates, files, missingFiles, conflictingFiles);
       if (existing.length === 0) {
         if (!missingFiles) return undefined;
-        for (const candidate of candidates) missingFiles.add(candidate);
         unresolved = true;
         continue;
       }
@@ -505,7 +627,16 @@ export function rustModuleFiles(
       // a crate root; its children do NOT acquire the file stem as a prefix.
       result.push(...existing.map((file) => ({ file, ownsDirectory: override !== undefined })));
       if (!context.lexical) {
-        moduleLinks?.push(...existing.map((file) => ({ module, file, inline: false })));
+        const conflicting = moduleConflict(existing, override, conflictingFiles);
+        for (const file of existing) {
+          moduleLinks?.push({
+            module,
+            file,
+            inline: false,
+            declarationStart: node.startIndex,
+            ...(conflicting && { conflicting }),
+          });
+        }
       }
     }
   }

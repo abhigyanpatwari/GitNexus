@@ -16,7 +16,7 @@ import { existsSync, statSync } from 'node:fs';
 import { fork } from 'child_process';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { createRequire } from 'node:module';
-import { INDEX_METADATA_FILE } from '../storage/repo-manager.js';
+import { INDEX_METADATA_FILE } from '../storage/storage-constants.js';
 import {
   ANALYZE_FORCE_STORAGE_REQUIREMENTS,
   ANALYZE_STORAGE_REQUIREMENTS,
@@ -26,15 +26,19 @@ import { BRANCHES_DIR, branchSlug } from '../storage/branch-index.js';
 import { logger } from '../core/logger.js';
 import {
   analysisMayEmbed,
+  analysisMayExportLegacyVectors,
   analysisSupervisorReservation,
   resolveHostAnalysisResources,
 } from '../core/analysis-host-resources.js';
 import { projectPreparedAnalysisHandoff } from '../core/analysis-phase-supervisor.js';
-import type { ContinueMessage, GraphPreparedMessage } from './analyze-worker-protocol.js';
+import type {
+  ContinueMessage,
+  GraphPreparedMessage,
+  WorkerMessage,
+} from '../core/analyze-worker-protocol.js';
 import { loadAnalyzeConfig } from '../cli/analyze-config.js';
 import type { RouteHookConfig } from '../core/ingestion/language-provider.js';
 import { isTerminalJobStatus, type JobManager } from './analyze-job.js';
-import type { WorkerMessage } from './analyze-worker.js';
 import { projectAnalysisPhaseProgress } from '../core/analysis-progress.js';
 
 const _require = createRequire(import.meta.url);
@@ -236,10 +240,15 @@ export function createLaunchAnalysisWorker(deps: LaunchDeps) {
     const jobStartMs = Date.now();
     const envHeapMb = Number(process.env.GITNEXUS_SERVER_ANALYZE_HEAP_MB);
     const includeEmbeddings = await analysisMayEmbed(targetPath, opts);
+    const includeVectorExport = await analysisMayExportLegacyVectors(targetPath, {
+      dropEmbeddings: opts.dropEmbeddings,
+      branch: opts.branch,
+    });
     if (launchAborted(job.id)) return;
     const resources = resolveHostAnalysisResources({
       mainHeapMb: Number.isInteger(envHeapMb) && envHeapMb > 0 ? envHeapMb + 48 : undefined,
       includeEmbeddings,
+      includeVectorExport,
       supervisorBytes: analysisSupervisorReservation(),
     });
     const analyzeLockKey = await requireStoragePath(

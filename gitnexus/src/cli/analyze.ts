@@ -39,6 +39,7 @@ import {
 import {
   getGitRoot,
   hasGitDir,
+  linkedAnalysisSource,
   getDefaultBranch,
   selfCommitContextFiles,
   snapshotSelfCommitSafety,
@@ -51,7 +52,8 @@ import {
   validateBranchName,
   GitNexusRcError,
 } from './analyze-config.js';
-import { selectedInstructionFiles, type AnalyzeOptions } from './analyze-options.js';
+import type { AnalyzeOptions } from './analyze-options.js';
+import { selectedInstructionFiles } from '../instructions/instruction-files.js';
 import {
   parseCliPreparedAnalysis,
   receiveCliAnalysisContinuation,
@@ -61,6 +63,7 @@ import {
 import { AnalysisSupervisorRequired } from '../core/analysis-supervision.js';
 import {
   analysisMayEmbed,
+  analysisMayExportLegacyVectors,
   analysisSupervisorReservation,
   resolveHostAnalysisResources,
 } from '../core/analysis-host-resources.js';
@@ -71,6 +74,7 @@ import {
 import { hostGlibcVersion } from '../core/lbug/native-check.js';
 import { getRuntimeFingerprint } from '../core/platform/capabilities.js';
 import { getMaxFileSizeBannerMessage } from '../core/ingestion/utils/max-file-size.js';
+import { resolveGlobRoot } from '../core/ingestion/utils/glob-root.js';
 import {
   formatInvalidProcessDetectionOverride,
   formatProcessDetectionBudgetBanner,
@@ -932,7 +936,7 @@ function applyRespawnExit(
 }
 
 /** Run the analyze child with the given heap flags and map its exit onto this process. */
-async function respawnWithHeap(
+export async function respawnWithHeap(
   heapFlag: string | undefined,
   semiFlag: string | undefined,
   source: HeapLimitSource | undefined,
@@ -959,6 +963,9 @@ async function respawnWithHeap(
     NODE_OPTIONS: [nodeOpts, heapFlag, semiFlag].filter(Boolean).join(' ').trim(),
     [HEAP_LIMIT_SOURCE_ENV]: source,
     GITNEXUS_ANALYSIS_SUPERVISED: '1',
+    // The supervised child exits after analysis, so guard reads need no extra process.
+    GITNEXUS_ANALYZER_IDENTITY_IN_PROCESS_GUARDS:
+      process.env.GITNEXUS_ANALYZER_IDENTITY_IN_PROCESS_GUARDS ?? '1',
     GITNEXUS_ANALYSIS_MANUAL_HEAP: heapFlag === undefined ? '1' : '0',
     GITNEXUS_ANALYSIS_SUPERVISOR_BYTES:
       process.env.GITNEXUS_ANALYSIS_SUPERVISOR_BYTES ?? String(analysisSupervisorReservation()),
@@ -1047,15 +1054,6 @@ const restoreAnalyzeEnv = (snap: AnalyzeEnvSnapshot): void => {
     else process.env[k] = v;
   }
 };
-
-/**
- * CLI `analyze` flag shape. Defined in `./analyze-options.js` so
- * `analyze-config.ts` can reference it without importing this module back —
- * that type import closed a cycle over `analyze` → `analyze-config` and
- * `analyze` → `run-analyze` → `analyze-config`. Re-exported here because this
- * is where callers have always imported it from.
- */
-export type { AnalyzeOptions };
 
 /**
  * Whether the post-index skill step should run.
@@ -1181,7 +1179,7 @@ const analyzeCommandImpl = async (
   // `.gitnexusrc`, which the user may not even have (#1996 tri-review).
   if (cliOptions?.defaultBranch !== undefined) {
     try {
-      validateBranchName(cliOptions.defaultBranch, '--default-branch');
+      cliOptions.defaultBranch = validateBranchName(cliOptions.defaultBranch, '--default-branch');
     } catch (err) {
       cliError(`  ${err instanceof Error ? err.message : String(err)}\n`, {
         recoveryHint: 'default-branch-invalid',
@@ -1217,31 +1215,46 @@ const analyzeCommandImpl = async (
     return;
   }
 
+  if (cliOptions?.sourceWorktree !== undefined) {
+    try {
+      if (cliOptions.sourceWorktree === '') throw new Error('--source-worktree must not be empty');
+      if (!cliOptions.branch || !cliOptions.indexOnly)
+        throw new Error('--source-worktree requires --branch and --index-only');
+      cliOptions.sourceWorktree = linkedAnalysisSource(repoPath, cliOptions.sourceWorktree);
+    } catch (err) {
+      cliError(
+        `  Invalid --source-worktree: ${err instanceof Error ? err.message : String(err)}\n`,
+      );
+      process.exitCode = 1;
+      return;
+    }
+  }
+
   // ── Load .gitnexusrc and merge: CLI flags override config (#243) ───
   // Parse/validate before the progress bar so a malformed config produces an
   // actionable error and exits before any expensive analysis starts.
   let options: AnalyzeOptions;
   let resolvedDefaultBranch: string;
   try {
-    const fileConfig = loadAnalyzeConfig(repoPath);
+    const fileConfig = loadAnalyzeConfig(cliOptions?.sourceWorktree ?? repoPath);
     options = mergeAnalyzeOptions(cliOptions ?? {}, fileConfig);
 
     // Resolve the default branch threaded into generated context:
     //   CLI --default-branch > .gitnexusrc defaultBranch/branch
     //     > auto-detected origin/HEAD > "main".
-    // Only shell out to git when no branch was configured AND the generated
-    // context will actually use it, keeping the common path free of an extra
-    // git call. Detection is best-effort and never blocks analyze.
+    // Detect only when generated context or an explicit index-only branch
+    // needs the default label to reserve the primary slot.
     const cliBranch = cliOptions?.defaultBranch;
     const configBranch = fileConfig?.defaultBranch;
     const willGenerateContext = !options.indexOnly && !options.skipAgentsMd;
+    const willReservePrimary = options.indexOnly && cliOptions?.branch !== undefined;
     let detectedBranch: string | null = null;
     if (
       cliBranch === undefined &&
       configBranch === undefined &&
       repoHasGit &&
       !cliOptions?.skipGit &&
-      willGenerateContext
+      (willGenerateContext || willReservePrimary)
     ) {
       try {
         detectedBranch = getDefaultBranch(repoPath);
@@ -1256,6 +1269,17 @@ const analyzeCommandImpl = async (
         ? err.message
         : `Invalid .gitnexusrc: ${err instanceof Error ? err.message : String(err)}`;
     cliError(`  ${msg}\n`, { recoveryHint: 'gitnexusrc-invalid' });
+    process.exitCode = 1;
+    return;
+  }
+
+  if (
+    options.deferEmbeddings &&
+    (cliOptions?.embeddings === true || options.dropEmbeddings || options.repairFts)
+  ) {
+    cliError(
+      '  --defer-embeddings conflicts with bare --embeddings, --drop-embeddings and --repair-fts. Use --embeddings <limit> to cap deferred work.\n',
+    );
     process.exitCode = 1;
     return;
   }
@@ -1333,6 +1357,7 @@ const analyzeCommandImpl = async (
           noShare: options.share === false,
           shareWith: options.shareWith,
           branch: cliOptions?.branch,
+          sourceWorktree: cliOptions?.sourceWorktree,
           repoHasGit,
         },
         {
@@ -1389,6 +1414,10 @@ const analyzeCommandImpl = async (
   // sibling-validation pattern (exit before bar.start() — otherwise
   // process.exit() leaves the progress bar's hidden cursor uncleared).
   let embeddingsNodeLimit: number | undefined;
+  if (options.deferEmbeddings && options.embeddings === true) {
+    const { DEFAULT_EMBEDDING_NODE_LIMIT } = await import('../core/embedding-mode.js');
+    embeddingsNodeLimit = DEFAULT_EMBEDDING_NODE_LIMIT;
+  }
   if (typeof options.embeddings === 'string') {
     try {
       embeddingsNodeLimit = parseIntegerOption(options.embeddings, '--embeddings', {
@@ -1404,7 +1433,7 @@ const analyzeCommandImpl = async (
       return;
     }
   }
-  const embeddingsEnabled = !!options.embeddings;
+  const embeddingsEnabled = !options.deferEmbeddings && !!options.embeddings;
 
   const setPositiveEnv = (
     optionName: string,
@@ -1558,6 +1587,11 @@ const analyzeCommandImpl = async (
       includeEmbeddings: await analysisMayEmbed(repoPath, {
         embeddings: embeddingsEnabled,
         force: options.force,
+        deferEmbeddings: options.deferEmbeddings,
+        dropEmbeddings: options.dropEmbeddings,
+        branch: cliOptions?.branch,
+      }),
+      includeVectorExport: await analysisMayExportLegacyVectors(repoPath, {
         dropEmbeddings: options.dropEmbeddings,
         branch: cliOptions?.branch,
       }),
@@ -1714,7 +1748,7 @@ const analyzeCommandImpl = async (
   try {
     const optionalGlobs = getOptionalGrammarExtensions().map((e) => `**/*${e}`);
     const matches = await glob(optionalGlobs, {
-      cwd: repoPath,
+      cwd: await resolveGlobRoot(repoPath),
       ignore: ['**/node_modules/**', '**/.git/**', '**/dist/**', '**/build/**'],
       dot: false,
       nodir: true,
@@ -1895,6 +1929,9 @@ const analyzeCommandImpl = async (
       skipFts: options.skipFts,
       embeddings: embeddingsEnabled,
       embeddingsNodeLimit,
+      primaryWorktreeBranch: options.indexOnly ? resolvedDefaultBranch : undefined,
+      sourceWorktree: cliOptions?.sourceWorktree,
+      deferEmbeddings: options.deferEmbeddings,
       dropEmbeddings: options.dropEmbeddings,
       verbose: options.verbose,
       skipGit: options.skipGit,
@@ -2039,9 +2076,10 @@ const analyzeCommandImpl = async (
       // in-pipeline `if (!placement.branch)` gate around generateAIContextFiles.
       let baseRefRefreshed: string[] = [];
       let statsRefreshed: string[] = [];
-      if (result.isPrimaryBranch !== false) {
+      if (!skipAgentsMd && result.isPrimaryBranch !== false) {
         try {
-          const { refreshBaseRefLine, refreshStatsLine } = await import('./ai-context.js');
+          const { refreshBaseRefLine, refreshStatsLine } =
+            await import('../instructions/ai-context.js');
           baseRefRefreshed = (
             await refreshBaseRefLine(repoPath, resolvedDefaultBranch, {
               skipAgentsMd,
@@ -2124,7 +2162,7 @@ const analyzeCommandImpl = async (
       updateBar(99, 'Generating skill files...');
       try {
         const { generateSkillFiles } = await import('./skill-gen.js');
-        const { generateAIContextFiles } = await import('./ai-context.js');
+        const { generateAIContextFiles } = await import('../instructions/ai-context.js');
         const skillResult = await generateSkillFiles(
           repoPath,
           result.repoName,

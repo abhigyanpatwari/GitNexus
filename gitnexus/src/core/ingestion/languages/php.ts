@@ -20,6 +20,7 @@ import {
 } from './php/index.js';
 
 import { SupportedLanguages } from 'gitnexus-shared';
+import { shebangClassifier } from '../utils/shebang.js';
 import { phpRenameProvider } from './php/rename.js';
 import { extractLaravelViewCalls } from './php/laravel-view-calls.js';
 import { bladeTemplateLinker } from './php/blade-views.js';
@@ -296,6 +297,7 @@ export const phpProvider = defineLanguage({
   id: SupportedLanguages.PHP,
   extensions: ['.php', '.phtml', '.php3', '.php4', '.php5', '.php8'],
   isResolutionConfigFile: isPhpResolutionConfigFile,
+  ...shebangClassifier(/^php[\d.]*$/),
   entryPointPatterns: [
     /Controller$/,
     /^handle$/,

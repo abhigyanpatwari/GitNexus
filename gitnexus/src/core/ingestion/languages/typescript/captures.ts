@@ -94,6 +94,7 @@ import { hasKeyword } from '../../field-extractors/configs/helpers.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
+import { indexNamedTree } from '../../utils/named-tree.js';
 import { synthesizeCjsModuleExports } from './cjs-module-exports.js';
 import { synthesizeTsLocalImports } from './local-loaders.js';
 import {
@@ -442,7 +443,10 @@ const MEMBER_TARGETS = new Map<
   ['jsx_opening_element', ['name', null]],
 ]);
 
-/** Classify the access by the operation using its value. Grouping preserves a member reference. */
+/**
+ * Classify the access by the operation using its value. Grouping and a non-null
+ * assertion preserve a member reference: `(s.run)()` and `this.onChange!(v)` call it.
+ */
 function classifyMemberAccess(
   grouped: Record<string, Capture>,
   nodes: Record<string, SyntaxNode>,
@@ -450,7 +454,7 @@ function classifyMemberAccess(
   let operand = nodes['@reference.read.member'];
   if (!operand) return true;
   let parent = operand.parent;
-  while (parent?.type === 'parenthesized_expression') {
+  while (parent?.type === 'parenthesized_expression' || parent?.type === 'non_null_expression') {
     operand = parent;
     parent = parent.parent;
   }
@@ -1529,7 +1533,8 @@ export function emitTsScopeCaptures(
   synthesizeTsDestructuredParamBindings(tree.rootNode, out);
   synthesizeForOfMapTupleBindings(tree.rootNode, out);
   synthesizeTsInheritanceReferences(tree.rootNode, out);
-  const callableFlows = synthesizeCallableFlowCaptures(tree.rootNode, TS_CALLABLE_CAPTURE_OPTIONS);
+  const namedTree = indexNamedTree(tree.rootNode);
+  const callableFlows = synthesizeCallableFlowCaptures(namedTree, TS_CALLABLE_CAPTURE_OPTIONS);
   if (awaitedCalls || bracketReceivers) {
     // Argument and invocation facts join the reference by its entire call range.
     for (const match of callableFlows) {
@@ -1556,7 +1561,7 @@ export function emitTsScopeCaptures(
   // without this the default-export NODE was emitted with nothing declaring it
   // — the "found, zero callers" state this work exists to remove (#2729 F7).
   const localImports = synthesizeTsLocalImports(
-    tree.rootNode,
+    namedTree,
     filePath,
     out,
     returnedDefault && defaultDeclaration

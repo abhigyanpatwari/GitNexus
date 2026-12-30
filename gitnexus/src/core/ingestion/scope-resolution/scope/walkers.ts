@@ -54,7 +54,7 @@ import {
 } from '../../utils/template-arguments.js';
 import { parameterDelimiters } from '../../utils/type-parameters.js';
 import { definitionIdPosition } from '../utils/definition-id.js';
-import { cachedNameLookupStart } from './name-lookup-cache.js';
+import { cachedNameClaim, cachedNameLookupStart } from './name-lookup-cache.js';
 
 const EMPTY_BINDINGS: readonly BindingRef[] = Object.freeze([]);
 
@@ -84,6 +84,19 @@ export function lookupNameClaim(
   name: string,
   scopes: ScopeResolutionIndexes,
   options: IndexedNameLookupOptions = {},
+): NameClaimResult {
+  if (options.classCandidateFilter || options.expandLocalBindings)
+    return resolveIndexedName(startScope, name, scopes, options);
+  return cachedNameClaim(scopes, startScope, name, options, () =>
+    resolveIndexedName(startScope, name, scopes, options),
+  );
+}
+
+function resolveIndexedName(
+  startScope: ScopeId,
+  name: string,
+  scopes: ScopeResolutionIndexes,
+  options: IndexedNameLookupOptions,
 ): NameClaimResult {
   return lookupLexicalName(
     cachedNameLookupStart(startScope, name, scopes, options.skipEnclosingClasses),
@@ -1158,11 +1171,8 @@ export function findClassBindingInScope(
           candidates.set(def.nodeId, def);
       }
       for (const spelling of [receiverName, memberName]) {
-        for (const id of scopes.qualifiedNames.get(spelling)) {
-          const def = scopes.defs.get(id);
+        for (const def of classDefsByQualifiedName(spelling, scopes)) {
           if (
-            def !== undefined &&
-            isClassLike(def.type) &&
             targetFiles.has(def.filePath) &&
             scopes.moduleExports === undefined &&
             !scopes.namespaceExportsByFile?.has(def.filePath) &&
@@ -1299,19 +1309,38 @@ function carriesOwnTemplateArguments(def: SymbolDefinition): boolean {
   return def.templateArguments !== undefined && def.templateArguments.length > 0;
 }
 
+const classDefsByName = new WeakMap<
+  ScopeResolutionIndexes['qualifiedNames'],
+  Map<string, readonly SymbolDefinition[]>
+>();
+const NO_DEFS: readonly SymbolDefinition[] = [];
+
 /** Class-like defs registered in the workspace-wide qualified-name index under
  *  `name`. Workspace-WIDE: no scope filtering, so a caller must treat this as
- *  the weaker source and prefer lexically visible candidates. */
+ *  the weaker source and prefer lexically visible candidates.
+ *
+ *  Thousands of fields and methods can share one name, and each access to such
+ *  a member asks here. The index never changes, so scan each name once. */
 function classDefsByQualifiedName(
   name: string,
   scopes: ScopeResolutionIndexes,
 ): readonly SymbolDefinition[] {
-  const out: SymbolDefinition[] = [];
-  for (const id of scopes.qualifiedNames.get(name)) {
-    const def = scopes.defs.get(id);
-    if (def !== undefined && isClassLike(def.type)) out.push(def);
+  const ids = scopes.qualifiedNames.get(name);
+  if (ids.length === 0) return NO_DEFS;
+  let byName = classDefsByName.get(scopes.qualifiedNames);
+  if (byName === undefined) {
+    byName = new Map();
+    classDefsByName.set(scopes.qualifiedNames, byName);
   }
-  return out;
+  let found = byName.get(name);
+  if (found === undefined) {
+    found = ids.flatMap((id) => {
+      const def = scopes.defs.get(id);
+      return def !== undefined && isClassLike(def.type) ? [def] : [];
+    });
+    byName.set(name, found);
+  }
+  return found;
 }
 
 function extractRawTemplateArguments(rawClassName: string): readonly string[] | undefined {
@@ -2004,8 +2033,8 @@ export function resolveAmbiguousInheritanceBaseViaImports(
   // class qualifiedName IS the simple name (C++, C#, etc.) this is the full
   // candidate set. A single candidate is not "ambiguous" — leave it to the
   // existing single-match fast path (this fallback shouldn't have been called).
+  if (classDefsByQualifiedName(baseName, scopes).length < 2) return undefined;
   const candidateIds = qualifiedNameFallbackIds(baseName, startScope, scopes);
-  if (candidateIds.length < 2) return undefined;
   const candidates: SymbolDefinition[] = [];
   for (const id of candidateIds) {
     const def = scopes.defs.get(id);
@@ -2492,7 +2521,11 @@ export function populateClassOwnedMembers(parsed: ParsedFile): void {
  */
 export function tagNamespacePrefixes(
   parsed: ParsedFile,
-  options: { readonly qualifiedNamesCarryNamespace?: boolean } = {},
+  options: {
+    readonly qualifiedNamesCarryNamespace?: boolean;
+    /** A provider can identify a scope that declares several path segments at once. */
+    readonly namespaceName?: (scope: ParsedFile['scopes'][number]) => string | undefined;
+  } = {},
 ): void {
   // Whether a def's `qualifiedName` may ALREADY encode its enclosing namespace.
   // Where it can (C++, C#), a name equal to — or prefixed by — the namespace path
@@ -2507,6 +2540,13 @@ export function tagNamespacePrefixes(
   const scopesById = new Map<ScopeId, ParsedFile['scopes'][number]>();
   for (const scope of parsed.scopes) scopesById.set(scope.id, scope);
 
+  const namespaceName =
+    options.namespaceName ??
+    ((scope: ParsedFile['scopes'][number]) => {
+      const name = scope.ownedDefs.find((d) => d.type === 'Namespace')?.qualifiedName;
+      return name?.slice(name.lastIndexOf('.') + 1);
+    });
+
   // Enclosing-namespace prefix for a scope: the dotted path of each ancestor
   // Namespace scope's name, outermost-first (`['Outer','Inner'] → 'Outer.Inner'`).
   const namespacePrefixOf = (scope: ParsedFile['scopes'][number]): string => {
@@ -2516,12 +2556,8 @@ export function tagNamespacePrefixes(
       const parent = scopesById.get(parentId);
       if (parent === undefined) break;
       if (parent.kind === 'Namespace') {
-        const nsDef = parent.ownedDefs.find((d) => d.type === 'Namespace');
-        const nsQ = nsDef?.qualifiedName;
-        if (nsQ !== undefined && nsQ.length > 0) {
-          const dot = nsQ.lastIndexOf('.');
-          segments.unshift(dot === -1 ? nsQ : nsQ.slice(dot + 1));
-        }
+        const name = namespaceName(parent);
+        if (name) segments.unshift(name);
       }
       parentId = parent.parent;
     }
@@ -2549,10 +2585,8 @@ export function tagNamespacePrefixes(
   // tail) so the two agree; still sidecar-only (`qualifiedName` untouched).
   for (const scope of parsed.scopes) {
     if (scope.kind !== 'Namespace') continue;
-    const ownNsDef = scope.ownedDefs.find((d) => d.type === 'Namespace');
-    const ownQ = ownNsDef?.qualifiedName;
-    if (ownQ === undefined || ownQ.length === 0) continue;
-    const ownTail = ownQ.slice(ownQ.lastIndexOf('.') + 1);
+    const ownTail = namespaceName(scope);
+    if (!ownTail) continue;
     const parentPrefix = namespacePrefixOf(scope);
     const fullPrefix = parentPrefix.length > 0 ? `${parentPrefix}.${ownTail}` : ownTail;
     for (const def of scope.ownedDefs) {

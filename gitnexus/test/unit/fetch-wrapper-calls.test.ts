@@ -136,6 +136,23 @@ for (const [name, grammar, provider] of grammars) {
       expect(app.calls().map(({ ownerLine }) => ownerLine)).toEqual([4, 5]);
     });
 
+    it('recognizes escaped Mini Program globals without a literal App in the source', () => {
+      const { context: app } = context(
+        String.raw`\u0041pp({ refresh() {} });
+get\u{41}pp().refresh();`,
+        'app.js',
+      );
+      expect(app.miniProgram()).toEqual({
+        appMethods: [{ name: 'refresh', line: 0 }],
+        calls: [{ name: 'refresh', line: 1, column: 0 }],
+      });
+    });
+
+    it('leaves ordinary method calls out of Mini Program facts', () => {
+      const { context: page } = context('session().refresh();');
+      expect(page.miniProgram()).toBeUndefined();
+    });
+
     it('decodes the literal parts of interpolated URLs while preserving substitutions', () => {
       const source = 'wx.request({url: `\\x2Fapi/${id}\\x2Fdetail`})';
       expect(extract(source)).toMatchObject([{ fetchURL: '/api/${id}/detail' }]);

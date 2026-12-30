@@ -27,8 +27,6 @@ import {
   type NominalName,
 } from './heritage-type-shape.js';
 
-export { csharpParameterMode } from './heritage-type-shape.js';
-
 export interface NullableConstraints {
   nominalBounds?: { parameter: string; type: string }[];
   constructorParameters?: string[];

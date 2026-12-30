@@ -12,12 +12,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { generateAIContextFiles, generateGitNexusContent } from '../../src/cli/ai-context.js';
+import {
+  generateAIContextFiles,
+  generateGitNexusContent,
+} from '../../src/instructions/ai-context.js';
 import {
   mcpServerInstructions,
   regressionReviewGuidance,
   renderToolUsagePolicy,
-} from '../../src/mcp/tool-usage-policy.js';
+} from '../../src/instructions/tool-usage-policy.js';
 
 const DEFAULT_POLICY_RUNNER_PATH = '.gitnexus/run.cjs';
 const DEFAULT_POLICY_RUNNER = `node ${DEFAULT_POLICY_RUNNER_PATH}`;
@@ -158,8 +161,8 @@ describe('tool-usage policy source', () => {
   it('keeps the policy bullets in the shared module only', () => {
     // The generator recognizes old bullet prefixes when migrating retained blocks.
     const bullet = 'Never substitute grep for graph analysis. Docs-only exempt.';
-    const policy = readFileSync(path.join(SRC, 'mcp/tool-usage-policy.ts'), 'utf8');
-    const aiContext = readFileSync(path.join(SRC, 'cli/ai-context.ts'), 'utf8');
+    const policy = readFileSync(path.join(SRC, 'instructions/tool-usage-policy.ts'), 'utf8');
+    const aiContext = readFileSync(path.join(SRC, 'instructions/ai-context.ts'), 'utf8');
     const server = readFileSync(path.join(SRC, 'mcp/server.ts'), 'utf8');
 
     expect(policy).toContain('## Always Do');
@@ -169,8 +172,8 @@ describe('tool-usage policy source', () => {
     expect(aiContext).not.toContain('## Never Do');
     expect(aiContext).not.toContain(bullet);
     expect(server).not.toContain(bullet);
-    expect(aiContext).toContain("from '../mcp/tool-usage-policy.js'");
-    expect(server).toContain("from './tool-usage-policy.js'");
+    expect(aiContext).toContain("from './tool-usage-policy.js'");
+    expect(server).toContain("from '../instructions/tool-usage-policy.js'");
     expect(server).toContain('instructions: mcpServerInstructions(readOnly)');
   });
 

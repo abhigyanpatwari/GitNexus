@@ -286,7 +286,10 @@
  */
 
 import type { DecorationStripper } from '../scope/walkers.js';
-import type { SourceBindingRecorder } from '../source-binding-resolution.js';
+import type {
+  SourceBindingRecorder,
+  SourceBindingResolution,
+} from '../source-binding-resolution.js';
 import type {
   NameLookupOptions,
   BindingRef,
@@ -432,6 +435,11 @@ export type ElementAccessRoute =
       readonly markMemberlessElement?: () => void;
       /** Member selected directly on this indexed value, when validating the final subscript. */
       readonly selectedMember?: string;
+      /** Per-step output for a subscript whose result is known by identity.
+       * Its spelling alone can select a different class at the container. */
+      readonly elementResult?: {
+        binding?: { readonly definition: SymbolDefinition; readonly scope: ScopeId };
+      };
       /** An independent walk already checked the operand using established
        * container types. A candidate from a heuristic cannot reject it again. */
       readonly operandChecked?: boolean;
@@ -2846,8 +2854,13 @@ export interface ScopeResolver {
       /** Observe the source declaration at the provider's actual decision,
        * before runtime target expansion or graph edge deduplication. */
       readonly recordSourceBinding?: SourceBindingRecorder;
+      /** Final declaration selection for the source sites this provider requested. */
+      readonly sourceBindings?: ReadonlyMap<ReferenceSite, SourceBindingResolution>;
     },
   ) => void;
+
+  /** Select exact references whose binding is needed even when graph edges are streamed. */
+  readonly postResolutionBindingSites?: (files: readonly ParsedFile[]) => Iterable<ReferenceSite>;
 
   /**
    * Optional post-resolution pass: emit CALLS edges for member-call sites

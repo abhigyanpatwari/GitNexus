@@ -582,7 +582,8 @@ describe('release reuse', () => {
     ['execution-preflight', hoursFromNow(23), false, true],
     ['execution-preflight', hoursFromNow(25), false, false],
   ] as const)(
-    'checks expiry of %s (%s) before reusing its suite',
+    // Scenario replay matches titles across runs, so keep the live timestamp out of the title.
+    'checks expiry of %s before reusing its suite (case %#)',
     async (target, expires_at, web, evalSuite) => {
       writeFileSync(path.join(cwd, 'ci-input'), '');
       git('add', '.');

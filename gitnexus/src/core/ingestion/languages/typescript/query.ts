@@ -1295,6 +1295,11 @@ ${nullTernaryQuery('typescript')}
 (call_expression
   function: (identifier) @reference.name) @reference.call.free
 
+;; Non-null asserted free call: \`fn!(args)\`, for an optional callback.
+(call_expression
+  function: (non_null_expression
+    (identifier) @reference.name)) @reference.call.free
+
 ;; Awaited free call with generics: \`await fn<T>(...)\` — re-associated
 ;; by tree-sitter as \`call_expression(function: await_expression(identifier))\`.
 (call_expression

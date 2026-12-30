@@ -53,6 +53,16 @@ describe('incremental resolution groups', () => {
     },
   );
 
+  it('includes extensionless scripts, whose language only their text names', () => {
+    const files = ['app.py', 'bin/tool', 'web.ts', 'README.md'];
+    const python = new Set(['app.py', 'bin/tool']);
+    expect(collectResolutionGroupFiles(['bin/removed'], files)).toEqual(python);
+    expect(collectResolutionGroupFiles(['lib.py'], files)).toEqual(python);
+    expect(collectResolutionGroupFiles(['tsconfig.json'], files)).toEqual(
+      new Set(['web.ts', 'bin/tool']),
+    );
+  });
+
   const files = [
     'pkg/value_linux.go',
     'pkg/method.go',
@@ -97,7 +107,8 @@ describe('incremental resolution groups', () => {
     ['a Go file', ['pkg/method.go'], true],
     ['a C# file', ['web/app.ts', 'App/Client.cs'], true],
     ['a Kotlin file', ['web/app.ts', 'app/Client.kt'], true],
-    ['only languages without a group', ['web/app.ts', 'models/other.py', 'README.md'], false],
+    ['a Python file', ['web/app.ts', 'models/other.py'], true],
+    ['only languages without a group', ['web/app.ts', 'models/other.rb', 'README.md'], false],
     ['Rust sources but no Cargo manifest', ['src/main.rs', 'src/lib.rs'], false],
     ['no files', [], false],
   ])('reports whether a repository with %s has a resolution group', (_label, paths, expected) => {

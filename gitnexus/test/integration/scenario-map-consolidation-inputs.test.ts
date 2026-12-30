@@ -22,6 +22,14 @@ async function ingest(source: string, extension = 'ts'): Promise<void> {
   }
 }
 
+// Start with the other language so the exact pair differs only in grammar loading.
+// A shared setup fixture would become part of every recorded input.
+// dupe-ok: intentional detector control; preserve fixture and capture ground truth
+it('equivalent Python scenario', async () => {
+  await ingest('def calculate(value):\n    return value + 1\n', 'py');
+  expect(count).toBeGreaterThan(0);
+});
+
 // dupe-ok: intentional detector control; preserve fixture and capture ground truth
 it('exact A', async () => {
   await ingest(BASE);
@@ -56,10 +64,5 @@ it('unrelated assertion', async () => {
 // dupe-ok: intentional detector control; preserve fixture and capture ground truth
 it('unrelated fixture', async () => {
   await ingest(UNRELATED);
-  expect(count).toBeGreaterThan(0);
-});
-// dupe-ok: intentional detector control; preserve fixture and capture ground truth
-it('equivalent Python scenario', async () => {
-  await ingest('def calculate(value):\n    return value + 1\n', 'py');
   expect(count).toBeGreaterThan(0);
 });

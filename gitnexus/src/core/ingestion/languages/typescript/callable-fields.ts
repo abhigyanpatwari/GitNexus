@@ -43,14 +43,18 @@ export function callableFieldQuery(kind: FieldKind, phase: 'graph' | 'scope'): s
       chain.reduceRight((value, wrapper) => wrapInitializer(value, wrapper), inner),
     ),
   ];
-  const pattern = (names: string) =>
-    `(${kind} ${key}: ${names} value: [${values.join(' ')}])${outer}`;
+  // Capture the key in each alternative so the grammar compiles the
+  // initializer chains once, while only literal keys get the extra tag.
+  const callableKeys = `[
+    (property_identifier) ${name}
+    (private_property_identifier) ${name}
+    (string) ${name}${literal}
+    (number) ${name}${literal}
+    (computed_property_name ${methodPropertyKeyQuery}) ${name}${literal}
+  ]`;
   return [
     `(${kind} ${key}: ${dataKey} ${name}${literal}) ${property}`,
-    pattern(`[(property_identifier) (private_property_identifier)] ${name}`),
-    pattern(
-      `[(string) (number) (computed_property_name ${methodPropertyKeyQuery})] ${name}${literal}`,
-    ),
+    `(${kind} ${key}: ${callableKeys} value: [${values.join(' ')}])${outer}`,
   ].join('\n');
 }
 

@@ -12,8 +12,10 @@ const fsCtx = vi.hoisted(() => ({
   realRm: null as ((...args: unknown[]) => Promise<unknown>) | null,
 }));
 
-vi.mock('fs/promises', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('fs/promises')>();
+// Use the same built-in specifier as removeIdleBranchDirectory. Vitest also
+// normalizes the older fs/promises spelling used by repo-manager.
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
   const d = actual;
   fsCtx.realRm = d.rm.bind(d);
   fsCtx.rmMock.mockImplementation((...args) => fsCtx.realRm!(...args));
@@ -28,7 +30,7 @@ vi.mock('fs/promises', async (importOriginal) => {
   };
 });
 
-import fs from 'fs/promises';
+import fs from 'node:fs/promises';
 import {
   adoptFlatBranchLabel,
   registerRepo,
@@ -43,6 +45,18 @@ import { branchSlug } from '../../src/storage/branch-index.js';
 import { initGitRepo, commitAll } from '../helpers/temp-git-repo.js';
 import { _captureLogger } from '../../src/core/logger.js';
 import { createTempDir } from '../helpers/test-db.js';
+
+/** Fail the branch directory removal itself, not earlier lock-file cleanup. */
+function failBranchRemovalOnce(directory: string) {
+  let failed = false;
+  fsCtx.rmMock.mockImplementation(async (target, options) => {
+    if (!failed && String(target) === directory) {
+      failed = true;
+      throw Object.assign(new Error('mock busy'), { code: 'EBUSY' });
+    }
+    return fsCtx.realRm!(target, options);
+  });
+}
 
 describe('adoptFlatBranchLabel — rm failure keeps the branch summary (#2364 F4)', () => {
   let tmpHome: Awaited<ReturnType<typeof createTempDir>>;
@@ -80,7 +94,7 @@ describe('adoptFlatBranchLabel — rm failure keeps the branch summary (#2364 F4
     await saveMeta(path.dirname(metaPath), metaFor('feature/x', 'bbb2222'));
 
     const cap = _captureLogger();
-    fsCtx.rmMock.mockRejectedValueOnce(Object.assign(new Error('mock busy'), { code: 'EBUSY' }));
+    failBranchRemovalOnce(path.dirname(metaPath));
     try {
       await adoptFlatBranchLabel(tmpRepo.dbPath, 'feature/x');
     } finally {
@@ -94,6 +108,10 @@ describe('adoptFlatBranchLabel — rm failure keeps the branch summary (#2364 F4
     expect(entry.branches?.map((b) => b.branch)).toEqual(['feature/x']);
     // …which is still on disk.
     await expect(fs.access(path.dirname(metaPath))).resolves.toBeUndefined();
+    expect(fsCtx.rmMock).toHaveBeenCalledWith(path.dirname(metaPath), {
+      recursive: true,
+      force: true,
+    });
     expect(
       cap
         .records()
@@ -113,9 +131,10 @@ describe('adoptFlatBranchLabel — rm failure keeps the branch summary (#2364 F4
     const { metaPath } = getStoragePaths(tmpRepo.dbPath, 'feature/x');
     await saveMeta(path.dirname(metaPath), metaFor('feature/x', 'bbb2222'));
 
-    fsCtx.rmMock.mockRejectedValueOnce(Object.assign(new Error('mock busy'), { code: 'EBUSY' }));
+    failBranchRemovalOnce(path.dirname(metaPath));
     await adoptFlatBranchLabel(tmpRepo.dbPath, 'feature/x');
-    // Retry with the real rm restored: cleanup completes.
+    await expect(fs.access(path.dirname(metaPath))).resolves.toBeUndefined();
+    // Retry after the one injected branch-directory failure: cleanup completes.
     await adoptFlatBranchLabel(tmpRepo.dbPath, 'feature/x');
 
     const [entry] = await listRegisteredRepos();
@@ -173,7 +192,7 @@ describe('removeBranchSlot — rm failure keeps the branch summary (#3331)', () 
     const dir = path.dirname(metaPath);
     await saveMeta(dir, metaFor('feature/x', 'bbb2222'));
 
-    fsCtx.rmMock.mockRejectedValueOnce(Object.assign(new Error('mock busy'), { code: 'EBUSY' }));
+    failBranchRemovalOnce(dir);
     const result = await removeBranchSlot({
       repoPath: tmpRepo.dbPath,
       storagePath,
@@ -184,6 +203,7 @@ describe('removeBranchSlot — rm failure keeps the branch summary (#3331)', () 
     expect(result.ok).toBe(false);
     expect(result.keptRegistry).toBe(true);
     expect(result.emptiedBranchesDir).toBe(false);
+    expect(fsCtx.rmMock).toHaveBeenCalledWith(dir, { recursive: true, force: true });
     const [entry] = await listRegisteredRepos();
     expect(entry.branches?.map((b) => b.branch)).toEqual(['feature/x']);
     await expect(fs.access(dir)).resolves.toBeUndefined();

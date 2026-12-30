@@ -31,6 +31,7 @@ function verifyStaticCoverage(receipts) {
 const receipts = platform ? '' : mkdtempSync(path.join(tmpdir(), 'gitnexus-python-static-sites-'));
 try {
   runTestFiles(files, {
+    nodeArgs: ['--import', 'tsx', '--experimental-test-module-mocks'],
     env: {
       ...process.env,
       GITNEXUS_PYTHON_PLATFORM_CHECK: platform ? '1' : '0',

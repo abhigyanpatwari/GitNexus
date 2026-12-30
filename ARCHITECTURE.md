@@ -13,6 +13,19 @@ Monorepo: **CLI/MCP** (`gitnexus/`) + **browser UI** (`gitnexus-web/`).
 | `eval/`                                                               | Evaluation harnesses for benchmarking tool usage.                                                           |
 | `.github/`                                                            | CI workflows + composite actions (`setup-gitnexus/`, `setup-gitnexus-web/`).                                |
 
+### Import layers
+
+Inside `gitnexus/src`, the CLI, MCP server and HTTP server depend on the core engine. The [import boundary tests](gitnexus/test/unit/import-layer-boundaries.test.ts) enforce two rules.
+
+- **Layer dependencies.** No path from `core/` may enter `cli/`, `mcp/` or `server/`, even through another directory or a type-only or deferred import. Paths that share the same edge into an interface count as one violation.
+- **Initialization cycles.** Only static loads count. A deferred load or an import erased by TypeScript cannot close a cycle.
+
+Every relative or computed load must resolve. Use literal specifiers, including for lazy imports. The scanner follows package-local CommonJS helpers and maps their imports from `dist/` back to source files. ESLint checks the package's `files` list and reports problems at the importing site. The package integration test verifies that npm includes every reachable helper in the archive.
+
+The editor rules `gitnexus/import-layer-boundary` and `gitnexus/no-static-import-cycle` share the [scanner](gitnexus/tools/import-graph/source-import-graph.ts) with these tests. They check unsaved text against the other files on disk. Install dependencies at the repository root and in `gitnexus/` before running ESLint.
+
+`eslint --fix`, including lint-staged and PR Autofix, can remove a bare self-import or bypass a re-export when the scanner can preserve initialization order. A partial lint can edit only the selected importers. Review the resulting diff. For cycles that need a new module, run `node --import tsx tools/import-graph/extract-cycle.ts` from `gitnexus/` to preview a patch. It never writes to the source tree.
+
 ## End-to-end flow: index → graph → tools
 
 1. **Ingestion** — `analyze.ts` → `runFullAnalysis` (`run-analyze.ts`) → `runPipelineFromRepo` (`pipeline.ts`). The default DAG of 19 phases builds a `KnowledgeGraph` in memory, then loads into LadybugDB under `.gitnexus/`. Repo registered in `~/.gitnexus/registry.json` for MCP discovery.
@@ -826,8 +839,9 @@ semantic version. The boundary is intentionally conservative:
 | Runtime and dependencies | The actual selected worker, shared source/compiled runtime or packaged `dist/_shared`, grammar/parser/native/loader dependency closure, and effective runtime/loader options    |
 
 Source execution covers both source inputs and the compiled worker when that
-is the selected entry. Editing source invalidates identity immediately; it
-does not compile that worker. Run `npm run build` before expecting changed
+is the selected entry. The base identity includes the package's `imports`
+map and the native grammar bindings it selects. Editing source invalidates
+identity immediately. Run `npm run build` before expecting changed
 worker facts. Installed packages derive identity from their shipped runtime
 without requiring source, Git metadata, or a development compiler. Native
 binary bytes and loader fallback candidates are covered even when package

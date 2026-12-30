@@ -57,6 +57,8 @@ import { extractParsedFile } from '../../scope-extractor-bridge.js';
 import { finalizeScopeModel } from '../../finalize-orchestrator.js';
 import { resolveReferenceSites, type ResolveStats } from '../../resolve-references.js';
 import {
+  canCacheLookupsWith,
+  indexSafeSourceBindingRecorder,
   sourceBindingForDefinition,
   type SourceBindingRecorder,
   type SourceBindingResolution,
@@ -108,6 +110,7 @@ import {
 } from '../passes/property-dispatch.js';
 import { propertyDispatchBudget } from '../property-dispatch-budget.js';
 import { emitReferencesViaLookup } from '../graph-bridge/references-to-edges.js';
+import { fromInheritanceSites } from '../reference-site-skip.js';
 import {
   buildPropertyNameIndex,
   emitUniqueNamePropertyAccesses,
@@ -1065,6 +1068,18 @@ function scopeEmitNeedsHeapHeadroom(): boolean {
   return used_heap_size >= heap_size_limit * 0.7;
 }
 
+/** Filter a recorder without losing whether it is safe under cached lookups. */
+function forwardSourceBindings(
+  record: SourceBindingRecorder | undefined,
+  accepts: (site: ReferenceSite) => boolean,
+): SourceBindingRecorder | undefined {
+  if (record === undefined) return undefined;
+  const forward: SourceBindingRecorder = (site, binding) => {
+    if (accepts(site)) record(site, binding);
+  };
+  return canCacheLookupsWith(record) ? indexSafeSourceBindingRecorder(forward) : forward;
+}
+
 export function runScopeResolution(
   input: RunScopeResolutionInput,
   provider: ScopeResolver,
@@ -1075,12 +1090,6 @@ export function runScopeResolution(
   const resolutionOutcomes: ResolutionOutcome[] = [];
   const referenceBindings =
     input.onResolved === undefined ? undefined : new Map<ReferenceSite, SourceBindingResolution>();
-  const recordSourceBinding: SourceBindingRecorder | undefined =
-    referenceBindings === undefined
-      ? undefined
-      : (site, binding) => {
-          referenceBindings.set(site, binding);
-        };
   const undecidedSatisfaction: UndecidedSatisfaction[] = [];
   const recordResolutionOutcome: ResolutionOutcomeRecorder = (outcome) => {
     resolutionOutcomes.push(outcome);
@@ -1195,6 +1204,24 @@ export function runScopeResolution(
       );
     }
   }
+  const requestedSites = provider.postResolutionBindingSites
+    ? new Set(provider.postResolutionBindingSites(parsedFiles))
+    : undefined;
+  const providerBindings = requestedSites?.size
+    ? new Map<ReferenceSite, SourceBindingResolution>()
+    : undefined;
+  // A provider-only recorder copies requested bindings into its own map, so
+  // it must not cost every reference in the pass its cached name lookups.
+  const recordSourceBinding: SourceBindingRecorder | undefined =
+    referenceBindings === undefined
+      ? providerBindings &&
+        indexSafeSourceBindingRecorder((site, binding) => {
+          if (requestedSites?.has(site)) providerBindings.set(site, binding);
+        })
+      : (site, binding) => {
+          referenceBindings.set(site, binding);
+          if (providerBindings && requestedSites?.has(site)) providerBindings.set(site, binding);
+        };
   if (PROF && preExtracted !== undefined) {
     logger.warn(`[scope-resolution prof] pre-extracted hits: ${preExtractedHits}/${files.length}`);
   }
@@ -1858,13 +1885,10 @@ export function runScopeResolution(
       memberVisibleToQualifier === undefined
         ? undefined
         : (member) => memberVisibleToQualifier({ member }),
-    recordSourceBinding:
-      recordSourceBinding === undefined
-        ? undefined
-        : (site, binding) => {
-            // Inheritance already passed through its qualified/provider-aware seam.
-            if (site.kind !== 'inherits') recordSourceBinding(site, binding);
-          },
+    recordSourceBinding: forwardSourceBindings(recordSourceBinding, (site) => {
+      // Inheritance already passed through its qualified/provider-aware seam.
+      return site.kind !== 'inherits';
+    }),
     ownedMembersByOwner: (ownerDefId, memberName) =>
       lookupOwnedMembersByOwner(readonlyModel, ownerDefId, memberName),
   });
@@ -1957,7 +1981,7 @@ export function runScopeResolution(
 
   // ── Phase 4: emit graph edges (LOAD-BEARING ORDER — see I1) ────────────
   input.onProgress?.('linking symbols', files.length, files.length);
-  const handledSites = new Set<string>(preEmittedInheritanceSites);
+  const handledSites = fromInheritanceSites(preEmittedInheritanceSites);
   const deferredIndirectCollection = collectDeferredIndirectCollection(emitParsedFiles, indexes);
   const deferredIndirectSites = deferredIndirectCollection.sites;
   probeEmit(
@@ -2489,6 +2513,7 @@ export function runScopeResolution(
       resolutionConfig,
       recordResolutionOutcome,
       recordSourceBinding,
+      sourceBindings: providerBindings,
     });
   }
   probeEmit('provider-end');

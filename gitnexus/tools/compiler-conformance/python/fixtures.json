@@ -733,6 +733,55 @@
       }
     ]
   },
+  "inline/awaited-call-results": {
+    "driver": "inline-awaited-call-results.py",
+    "sites": 66,
+    "edges": 66,
+    "negativeSites": [
+      {
+        "file": "app.py",
+        "start": "72:11",
+        "end": "72:23",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "88:11",
+        "end": "88:24",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "104:4",
+        "end": "104:16",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "111:11",
+        "end": "111:23",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "135:4",
+        "end": "135:15",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "147:11",
+        "end": "147:33",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "148:19",
+        "end": "148:30",
+        "status": "external"
+      }
+    ]
+  },
   "inline/bare-class-call": {
     "driver": "inline-bare-class-call.py",
     "sites": 14,
@@ -3405,6 +3454,37 @@
     "sites": 5,
     "edges": 5
   },
+  "lang-resolution/python-field-rebound": {
+    "driver": "field-rebound.py",
+    "sites": 17,
+    "edges": 17,
+    "declines": [
+      {
+        "file": "app.py",
+        "start": "19:15",
+        "end": "19:26",
+        "targets": ["app.py#2:4", "app.py#7:4"],
+        "reason": "The unannotated field is rebound to an object of another or unknown class outside the assignment that typed it, so the constructed class alone does not decide this call.",
+        "product": "product/constructor-field-receiver.ts#Python constructor-field receiver declines a field rebound elsewhere"
+      },
+      {
+        "file": "app.py",
+        "start": "29:15",
+        "end": "29:26",
+        "targets": ["app.py#2:4", "app.py#7:4"],
+        "reason": "The unannotated field is rebound to an object of another or unknown class outside the assignment that typed it, so the constructed class alone does not decide this call.",
+        "product": "product/constructor-field-receiver.ts#Python constructor-field receiver declines a field rebound elsewhere"
+      },
+      {
+        "file": "app.py",
+        "start": "40:15",
+        "end": "40:26",
+        "targets": ["app.py#2:4", "app.py#7:4"],
+        "reason": "The unannotated field is rebound to an object of another or unknown class outside the assignment that typed it, so the constructed class alone does not decide this call.",
+        "product": "product/constructor-field-receiver.ts#Python constructor-field receiver declines a field rebound elsewhere"
+      }
+    ]
+  },
   "lang-resolution/python-constructor-type-inference": {
     "entry": "from services.app import process_entities; process_entities()",
     "sites": 4,
@@ -3492,6 +3572,11 @@
     "entry": "from main import process_users, process_repos; process_users(); process_repos()",
     "sites": 6,
     "edges": 6
+  },
+  "lang-resolution/python-forward-field-type": {
+    "entry": "from holder import Holder, Later, Shadowed; h = Holder(Later()); h.use_built(); h.use_annotated(); h.use_param(); h.use_earlier(); Shadowed().use_shadowed()",
+    "sites": 9,
+    "edges": 8
   },
   "lang-resolution/python-from-module-alias": {
     "entry": "from pkg.app import inline_save, assigned_save, direct_save; inline_save('x'); assigned_save('x'); direct_save('x')",

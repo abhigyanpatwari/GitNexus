@@ -53,9 +53,11 @@
  *      receiver-type heuristic.
  *   5. **`dynamic` typed expressions** — runtime dispatch through
  *      `dynamic` is not followed.
- *   6. **Preprocessor-conditional code** — `#if DEBUG` blocks parse
- *      as usual; branch selection is ignored, so both arms contribute
- *      bindings.
+ *   6. **Preprocessor-conditional code** — branch selection is ignored,
+ *      so every branch of an `#if` contributes bindings when it holds
+ *      whole declarations or statements. Where branches split one item
+ *      (two headers for one body), only the first is read. See
+ *      `conditional-directive-preprocess.ts`.
  *   7. **Global using propagation across files** — treated as a
  *      file-scoped using for the declaring file. Unit 7 parity gate
  *      will flag cases where this matters.

@@ -27,6 +27,9 @@
     "codebase-indexing"
   ],
   "type": "module",
+  "imports": {
+    "#vendor/tree-sitter-*": "./vendor/tree-sitter-*/bindings/node/index.js"
+  },
   "bin": {
     "gitnexus": "dist/cli/index.js",
     "gitnexus-hook": "hooks/claude/gitnexus-hook.cjs"
@@ -134,7 +137,7 @@
     "proxy-addr": "^2.0.7",
     "smol-toml": "^1.8.0",
     "tree-sitter": "0.25.1",
-    "tree-sitter-c-sharp": "0.24.0",
+    "tree-sitter-c-sharp": "0.25.1",
     "tree-sitter-cpp": "0.23.4",
     "tree-sitter-go": "0.25.0",
     "tree-sitter-java": "0.23.5",
@@ -166,8 +169,8 @@
     "@jridgewell/sourcemap-codec": "1.6.0",
     "@mermaid-js/tiny": "12.4.1",
     "@streamparser/json": "0.0.26",
-    "@stryker-mutator/api": "10.1.1",
-    "@stryker-mutator/core": "10.1.1",
+    "@stryker-mutator/api": "10.2.0",
+    "@stryker-mutator/core": "10.2.0",
     "@types/busboy": "^1.5.4",
     "@types/cli-progress": "^3.11.6",
     "@types/cors": "^2.8.17",
@@ -179,10 +182,10 @@
     "c8": "12.0.0",
     "esbuild": "^0.28.1",
     "gitnexus-shared": "file:../gitnexus-shared",
-    "jscpd": "5.4.3",
-    "jsdom": "31.2.0",
+    "jscpd": "5.4.4",
+    "jsdom": "31.3.0",
     "tsx": "^4.0.0",
-    "typescript": "^7.0.2",
+    "typescript": "^7.1.2",
     "vitest": "^5.0.0",
     "vitest-shard-balancer": "0.1.0"
   },

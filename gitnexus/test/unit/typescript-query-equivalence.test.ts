@@ -90,6 +90,13 @@ it.each(['sample.ts', 'sample.tsx'])(
       const text = '🦊', value = text as string, next = value!;
       export const Render = () => ${view};
       const Plain = memo(() => Render());
+      const handlers = {
+        save: memo(wrap(function () {}, x => x)),
+        'open': api.mutation(wrap(x => x, function () {})),
+        "create": handler(() => 1),
+        update: api.wrap(function () {}),
+        ignored: items.map(x => x),
+      };
       function f() { return (value); }
     `).rootNode;
     const wrapped = parser.parse(`
@@ -120,6 +127,11 @@ it.each(['sample.ts', 'sample.tsx'])(
     const definitions = new Parser.Query(parser.getLanguage(), TYPESCRIPT_QUERIES);
     const subset = new Parser.Query(parser.getLanguage(), compact.source);
     expect(captures(subset, ordinary)).toEqual(captures(definitions, ordinary));
+    // A single call can contain both callback forms. Each has its own match.
+    const handlerNames = captures(definitions, ordinary)
+      .filter((group) => group.some((c) => c.name === 'definition.function' && c.type === 'pair'))
+      .map((group) => group.find((c) => c.name === 'name')?.text);
+    expect(handlerNames).toEqual(['save', 'save', 'open', 'open', 'create', 'update']);
     for (const [query, tag, name] of [
       [definitions, 'definition.function', 'name'],
       [full, 'declaration.function', 'declaration.name'],

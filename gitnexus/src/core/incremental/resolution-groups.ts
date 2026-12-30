@@ -82,8 +82,7 @@ export function collectResolutionGroupFiles(
   // is added or removed elsewhere. Row digests still bound the writes.
   const recheckSources = budgeted && changedFiles.some(affectsDispatchBudget);
   for (const filePath of changedFiles) {
-    const key = resolutionGroupKey(filePath);
-    if (key !== undefined) changedGroups.add(key);
+    for (const key of resolutionGroupKeys(filePath)) changedGroups.add(key);
   }
 
   const affected = new Set<string>();
@@ -98,21 +97,32 @@ export function collectResolutionGroupFiles(
   return affected;
 }
 
-function sourceProviderId(filePath: string): string | null {
-  // Context files and extensionless sources can be recognized by the
-  // language registry even when a provider does not own the extension.
-  return getProviderForFile(filePath)?.id ?? getLanguageFromFilename(filePath);
+/**
+ * The providers that may own a file. Context files and extensionless sources can
+ * be recognized by the language registry even when a provider does not own the
+ * extension. Only its text names the language of any other extensionless script,
+ * and a changed path may be deleted, so such a file counts for every provider
+ * that classifies it by content.
+ */
+function sourceProviders(filePath: string): readonly LanguageProvider[] {
+  const language = getLanguageFromFilename(filePath);
+  const named = getProviderForFile(filePath) ?? (language && providers[language]);
+  if (named) return [named];
+  return Object.values(providers).filter((provider: LanguageProvider) =>
+    provider.shouldClassifyFileContent?.(filePath),
+  );
 }
 
 function affectsDispatchBudget(filePath: string): boolean {
-  return sourceProviderId(filePath) !== null;
+  return sourceProviders(filePath).length > 0;
 }
 
-/** The provider and group a file belongs to, as one key; undefined outside every group. */
-function resolutionGroupKey(filePath: string): string | undefined {
-  const provider = getProviderForFile(filePath);
-  const group = provider?.incrementalResolutionGroup?.(filePath);
-  return group === undefined ? undefined : `${provider?.id}\0${group}`;
+/** The provider and group a file may belong to, as one key each; none outside every group. */
+function resolutionGroupKeys(filePath: string): string[] {
+  return sourceProviders(filePath).flatMap((provider) => {
+    const group = provider.incrementalResolutionGroup?.(filePath);
+    return group === undefined ? [] : [`${provider.id}\0${group}`];
+  });
 }
 
 /** The providers whose import resolution reads one of the changed files by its name. */
@@ -129,11 +139,8 @@ function isAffectedFile(
   changedGroups: ReadonlySet<string>,
   configChanged: ReadonlySet<string>,
 ): boolean {
-  const id = sourceProviderId(filePath);
-  if (!id) return false;
-  if (configChanged.has(id)) return true;
-  const key = resolutionGroupKey(filePath);
-  return key !== undefined && changedGroups.has(key);
+  if (sourceProviders(filePath).some(({ id }) => configChanged.has(id))) return true;
+  return resolutionGroupKeys(filePath).some((key) => changedGroups.has(key));
 }
 
 /**
@@ -154,8 +161,7 @@ export function collectResolutionConfigReadFiles(
   const affected = new Set<string>();
   if (!providerIds.size) return affected;
   for (const file of currentFiles) {
-    const id = sourceProviderId(file);
-    if (id && providerIds.has(id)) affected.add(file);
+    if (sourceProviders(file).some(({ id }) => providerIds.has(id))) affected.add(file);
   }
   return affected;
 }

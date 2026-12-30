@@ -71,7 +71,9 @@ describe.skipIf(!swiftAvailable)('swift scope-capture scaling (O(n) tripwire)', 
     expect(matches.length).toBeGreaterThan(250);
   });
 
-  it('per-entity cost stays roughly flat from 250 to 1000 entities', () => {
+  // Twelve captures take 15-20 s on most CI runners and over 30 s on slow
+  // ones, so the default limit fails runs whose scaling is fine.
+  it('per-entity cost stays roughly flat from 250 to 1000 entities', { timeout: 60_000 }, () => {
     const reps = 5;
     const tSmall = timeEmit(250, reps);
     const tLarge = timeEmit(1000, reps);

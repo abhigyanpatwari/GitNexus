@@ -52,9 +52,29 @@ const CONTEXTS = `
 
 let contextQuery: Parser.Query | undefined;
 /** Per parse tree, by node id: ANNOTATED for every identifier and attribute
- * inside a `type` node, otherwise the access kinds of every attribute that is
- * not a plain read. */
+ * inside a `type` node, otherwise the access kinds of the attribute and
+ * subscript nodes the CONTEXTS patterns capture: assignment targets, and
+ * call callees and decorators, which are recorded with no access kind. */
 const accessMemo = new WeakMap<Parser.Tree, Map<number, AccessKinds>>();
+
+/** A captured target can wrap several destinations, as in tuple unpacking. */
+function recordTargetKinds(
+  kinds: Map<number, AccessKinds>,
+  node: SyntaxNode,
+  targetKinds: AccessKinds,
+) {
+  const pending = [node];
+  for (let target = pending.pop(); target !== undefined; target = pending.pop()) {
+    if (TARGET_WRAPPERS.has(target.type)) {
+      for (const child of target.namedChildren) pending.push(child);
+      continue;
+    }
+    if (target.type !== 'attribute' && target.type !== 'subscript') continue;
+    // Both assignment patterns capture `obj.x: T`. Annotation-only wins in either order.
+    const previous = kinds.get(target.id);
+    if (previous !== ANNOTATED && previous !== NOT_ASSIGNED) kinds.set(target.id, targetKinds);
+  }
+}
 
 /**
  * tree-sitter nodes have no parent pointer: each `.parent` walks down from the
@@ -87,20 +107,7 @@ function accessKindsFor(tree: Parser.Tree): Map<number, AccessKinds> {
         kinds.set(inner.id, ANNOTATED);
       continue;
     }
-    // The captured node is the target, or wraps the targets.
-    const pending = [node];
-    for (let target = pending.pop(); target !== undefined; target = pending.pop()) {
-      const type = target.type;
-      if (type === 'attribute') {
-        // An annotation names a type; it does not read that instance's field.
-        // Both assignment patterns capture the target of `obj.x: T`; the
-        // annotation-only one wins whatever the order.
-        const previous = kinds.get(target.id);
-        if (previous !== ANNOTATED && previous !== NOT_ASSIGNED) kinds.set(target.id, targetKinds);
-      } else if (TARGET_WRAPPERS.has(type)) {
-        for (const child of target.namedChildren) pending.push(child);
-      }
-    }
+    recordTargetKinds(kinds, node, targetKinds);
   }
   accessMemo.set(tree, kinds);
   return kinds;
@@ -114,4 +121,9 @@ export function isPythonTypeAnnotation(node: SyntaxNode): boolean {
 /** How an `attribute` node accesses its field: nothing, a read, a write or both. */
 export function pythonAttributeAccessKinds(node: SyntaxNode): AccessKinds {
   return accessKindsFor(node.tree).get(node.id) ?? READ;
+}
+
+/** A subscription can be read even when it is part of a larger assignment target. */
+export function isPythonSubscriptWrite(node: SyntaxNode): boolean {
+  return accessKindsFor(node.tree).get(node.id)?.includes('write') === true;
 }

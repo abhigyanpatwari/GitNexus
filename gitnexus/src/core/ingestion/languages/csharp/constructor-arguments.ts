@@ -415,7 +415,6 @@ function addName(
 
 function addStatementNames(names: LexicalNames, node: SyntaxNode): void {
   switch (node.type) {
-    case 'tuple_pattern':
     case 'parenthesized_variable_designation':
       for (const name of node.namedChildren)
         if (name.type === 'identifier') addName(names, node, name);
@@ -919,7 +918,7 @@ export class CsharpConstructorArguments {
           type: spelling(node.childForFieldName('type')),
           variable: node.type === 'foreach_statement' ? 'readonly' : 'writable',
         };
-      case 'tuple_pattern':
+      case 'parenthesized_variable_designation':
         return binding.staticContext ? unknown : this.tupleBinding(node, use, key, depth);
       case 'declaration_pattern':
       case 'var_pattern':
@@ -966,10 +965,11 @@ export class CsharpConstructorArguments {
     key: string,
     depth: number,
   ): ExpressionType {
-    const declaration = pattern.parent;
-    if (declaration?.type !== 'variable_declarator' || declaration.endIndex > use.startIndex)
+    // `var (a, b) = (1, 2)` assigns to a declaration that holds the pattern.
+    const assignment = pattern.parent?.parent;
+    if (assignment?.type !== 'assignment_expression' || assignment.endIndex > use.startIndex)
       return unknown;
-    const tuple = variableInitializer(declaration);
+    const tuple = lastExpression(assignment);
     if (tuple?.type !== 'tuple_expression') return unknown;
     const names = pattern.namedChildren.filter((node) => node.type !== 'comment');
     if (!names.every((n) => n.type === 'identifier' || n.type === 'discard')) return unknown;
