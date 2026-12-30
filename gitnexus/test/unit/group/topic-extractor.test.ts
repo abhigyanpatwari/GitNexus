@@ -32,6 +32,27 @@ describe('TopicExtractor', () => {
     storagePath: path.join(repoPath, '.gitnexus'),
   });
 
+  // #4851: glob does not walk `**` into a link, so a repository registered
+  // through a Windows junction (or a symlinked root) must still be scanned.
+  it('finds the same contracts through a linked repository root', async () => {
+    writeFile(
+      'src/consumer.ts',
+      "await consumer.subscribe({ topic: 'order.placed', fromBeginning: true });",
+    );
+    const linked = `${tmpDir}-link`;
+    fs.symlinkSync(tmpDir, linked, process.platform === 'win32' ? 'junction' : 'dir');
+    try {
+      const direct = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      const viaLink = await extractor.extract(null, linked, makeRepo(linked));
+      expect(direct.length).toBeGreaterThan(0);
+      expect(viaLink.map((c) => c.contractId).sort()).toEqual(
+        direct.map((c) => c.contractId).sort(),
+      );
+    } finally {
+      fs.rmSync(linked, { force: true });
+    }
+  });
+
   describe('Kafka — Node', () => {
     it('test_extract_kafkajs_subscribe_returns_consumer', async () => {
       writeFile(

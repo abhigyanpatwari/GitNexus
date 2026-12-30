@@ -87,7 +87,7 @@ import {
   cloneOrPull,
   warnIfInsecureAzureConfig,
   GITHUB_TOKEN_HOSTS,
-} from './git-clone.js';
+} from '../core/git-clone.js';
 import { createAnalyzeUploadHandler } from './analyze-upload.js';
 import { checkStalenessAsync } from '../core/git-staleness.js';
 import { projectRepoDetail, projectRepoListEntry, resolveLastCommit } from './repo-projection.js';

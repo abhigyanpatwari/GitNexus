@@ -14,7 +14,7 @@ import {
   type SyntaxNode,
 } from '../../utils/ast-helpers.js';
 import { indexNamedTree, type NamedTree } from '../../utils/named-tree.js';
-import { canonicalTypeScriptName } from './identifiers.js';
+import { boundNames, canonicalTypeScriptName } from './identifiers.js';
 import { typedParameterElements } from './param-destructuring.js';
 import {
   clearRegistrationHandles,
@@ -96,34 +96,6 @@ const atEnd = (node: SyntaxNode) => ({
 function addImportClaim(scope: LexicalScope, claim: NameClaim): void {
   scope.claims.push(claim);
   if (claim.purpose === 'type') scope.claims.push({ ...claim, kind: 'blocked', purpose: 'value' });
-}
-
-/** Binding patterns, not arbitrary descendants: object keys and default RHSs do not bind. */
-export function boundNames(node: SyntaxNode | null): SyntaxNode[] {
-  if (node === null) return [];
-  switch (node.type) {
-    case 'identifier':
-    case 'undefined': // Both grammars use this node for a parameter named undefined.
-    case 'type_identifier':
-    case 'shorthand_property_identifier_pattern':
-      return [node];
-    case 'required_parameter':
-    case 'optional_parameter':
-      return boundNames(node.childForFieldName('pattern'));
-    case 'pair_pattern':
-      return boundNames(node.childForFieldName('value'));
-    case 'assignment_pattern':
-    case 'object_assignment_pattern':
-      return boundNames(node.childForFieldName('left'));
-    case 'rest_pattern':
-      return boundNames(node.firstNamedChild);
-    case 'object_pattern':
-    case 'array_pattern':
-    case 'formal_parameters':
-      return node.namedChildren.flatMap(boundNames);
-    default:
-      return [];
-  }
 }
 
 function functionOwner(scope: LexicalScope): LexicalScope {

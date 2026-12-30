@@ -26,12 +26,15 @@ export interface RuntimeCapabilities {
   reason?: string;
 }
 
+const readManifest = (file: string): { name?: string; version?: string } =>
+  JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+
 const packageVersion = (name: string): string | undefined => {
   try {
-    return require(`${name}/package.json`).version;
+    return readManifest(require.resolve(`${name}/package.json`)).version;
   } catch {
     // Packages whose `exports` map omits ./package.json (e.g. @ladybugdb/core)
-    // reject the direct require with ERR_PACKAGE_PATH_NOT_EXPORTED, which made
+    // reject direct resolution with ERR_PACKAGE_PATH_NOT_EXPORTED, which made
     // doctor print "LadybugDB: unknown" on every platform (#2374). Resolve the
     // entry point instead and walk up to the package's own package.json.
     try {
@@ -41,10 +44,7 @@ const packageVersion = (name: string): string | undefined => {
       for (let hops = 0; hops < 5; hops++) {
         const candidate = path.join(dir, 'package.json');
         if (fs.existsSync(candidate)) {
-          const pkg = JSON.parse(fs.readFileSync(candidate, 'utf8')) as {
-            name?: string;
-            version?: string;
-          };
+          const pkg = readManifest(candidate);
           if (pkg.name === name) return pkg.version;
         }
         const parent = path.dirname(dir);

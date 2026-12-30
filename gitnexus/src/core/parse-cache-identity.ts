@@ -341,6 +341,7 @@ class ParseArtifactInventory {
   }
 
   manifest(root: string): {
+    imports?: Record<string, unknown>;
     dependencies?: Record<string, string>;
     optionalDependencies?: Record<string, string>;
     peerDependencies?: Record<string, string>;
@@ -405,6 +406,42 @@ class ParseArtifactInventory {
     );
   }
 
+  /** Resolve without executing the native loaders. Only bindings in the
+   * inventoried package trees can contribute reusable parser facts. */
+  private grammarBindings(
+    from: string,
+    prefix: string,
+    roots: ReadonlyMap<string, { root: string | null }>,
+  ): void {
+    const bindings = new Map<string, string>();
+    for (const name of VENDORED_GRAMMAR_PACKAGES) {
+      const root = roots.get(name)?.root;
+      if (root) bindings.set(path.join(root, 'bindings/node/index.js'), name);
+    }
+    const resolve = createRequire(path.join(from, 'vendored-grammars.js')).resolve;
+    for (const name of VENDORED_GRAMMAR_PACKAGES) {
+      const lookup = () => {
+        try {
+          return resolve(`#vendor/${name}`);
+        } catch (error) {
+          // A missing optional tree is safe only if its alias is absent too.
+          if (
+            !roots.get(name)?.root &&
+            (error as NodeJS.ErrnoException).code === 'MODULE_NOT_FOUND'
+          )
+            return null;
+          throw error;
+        }
+      };
+      const file = lookup();
+      this.guard(`grammar:${prefix}/${name}`, lookup, file);
+      if (file === null) continue;
+      const target = bindings.get(file);
+      if (!target) throw new Error(`Unverified vendored grammar binding: ${file}`);
+      this.frames.base.push(['grammar-binding', prefix, name, target]);
+    }
+  }
+
   dependencyTrees(packageRoot: string, from: string, prefix: string): void {
     const roots = new Map<string, { root: string | null; optional: boolean }>();
     for (const name of PARSE_CACHE_PACKAGE_INPUTS)
@@ -428,6 +465,7 @@ class ParseArtifactInventory {
         optional: true,
       });
     }
+    this.grammarBindings(from, prefix, roots);
     const pending = [...roots]
       .sort(([a], [b]) => compare(a, b))
       .map(([name, input]) => ({ ...input, name, parent: prefix }));
@@ -618,6 +656,10 @@ export function resolveParseCacheIdentity(
     const workerBuild = artifacts.resolveBuildRoot(workerPath);
     if (workerBuild.packageRoot !== build.packageRoot)
       throw new Error('Parser worker resolved outside its installation');
+    // Node may cache package imports for this process. Guard the mapping on
+    // disk as well so edits invalidate the memo and block stale publication.
+    const { imports } = inventory.manifest(build.packageRoot);
+    inventory.frames.base.push(['package-imports', JSON.stringify(imports ?? null)]);
     collectBuild(inventory, build.buildRoot, 'parent', build.kind);
     collectShared(inventory, build.buildRoot, 'parent', build.kind);
     if (workerBuild.buildRoot !== build.buildRoot) {

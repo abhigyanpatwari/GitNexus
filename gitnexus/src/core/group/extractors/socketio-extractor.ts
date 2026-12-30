@@ -3,6 +3,7 @@ import { getProviderForFile } from '../../ingestion/languages/index.js';
 import { getLanguageGrammar } from '../../tree-sitter/parser-loader.js';
 import { globIterate } from 'glob';
 import { generateId } from '../../../lib/utils.js';
+import { resolveGlobRoot } from '../../ingestion/utils/glob-root.js';
 import { createIgnoreFilter } from '../../../config/ignore-service.js';
 import { createTreeReleaser } from '../../tree-sitter/native-tree-release.js';
 import { getTreeSitterBufferSize } from '../../ingestion/constants.js';
@@ -50,7 +51,7 @@ export class SocketIOExtractor {
     repo: RepoHandle,
   ): Promise<ExtractedContract[]> {
     const files = globIterate('**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs,py}', {
-      cwd: repoPath,
+      cwd: await resolveGlobRoot(repoPath),
       nodir: true,
       ignore: await createIgnoreFilter(repoPath),
     });

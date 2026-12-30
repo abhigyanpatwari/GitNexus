@@ -196,6 +196,51 @@ describe('parse cache artifact identity', () => {
     expect(f.identity().pdg).not.toBe(next.pdg);
   });
 
+  it.each(['source', 'distribution'] as const)('revalidates grammar imports in %s mode', (kind) => {
+    const f = fixture(kind);
+    const pkg = f.manifest;
+    const original = f.identity();
+    f.write('package.json', JSON.stringify({ ...pkg, description: 'unrelated' }));
+    expect(f.identity()).toEqual(original);
+
+    const imports = {
+      ...pkg.imports,
+      '#vendor/tree-sitter-c': './vendor/tree-sitter-zig/bindings/node/index.js',
+    };
+    f.write('package.json', JSON.stringify({ ...pkg, imports }));
+    expect(() => finalizeParseCacheIdentity(f.moduleUrl, original, f.options)).toThrow(
+      /changed during analysis/,
+    );
+    const redirected = f.identity();
+    expect(redirected.base).not.toBe(original.base);
+    expect(redirected.pdg).toBe(original.pdg);
+    f.write('package.json', JSON.stringify(pkg));
+    expect(f.identity()).toEqual(original);
+  });
+
+  it.each(['tree-sitter-c', 'tree-sitter-swift'])(
+    'declines cache reuse when %s resolves outside the inventoried bindings',
+    (name) => {
+      const f = fixture();
+      // An optional grammar's directory can be absent while its alias still resolves.
+      if (name === 'tree-sitter-swift')
+        rmSync(path.join(f.root, 'vendor', name), { recursive: true });
+      f.write('other.js');
+      const imports = { ...f.manifest.imports, [`#vendor/${name}`]: './other.js' };
+      f.write('package.json', JSON.stringify({ ...f.manifest, imports }));
+      expect(f.resolve()).toMatchObject({
+        ok: false,
+        reason: expect.stringContaining('Unverified vendored grammar'),
+      });
+    },
+  );
+
+  it('declines cache reuse when an installed grammar has no binding entry', () => {
+    const f = fixture();
+    rmSync(path.join(f.root, 'vendor/tree-sitter-c/bindings/node/index.js'));
+    expect(f.resolve()).toMatchObject({ ok: false });
+  });
+
   it('detects worker-selection and native-fallback changes after an initial resolution', () => {
     const f = fixture();
     const initial = f.identity();
@@ -291,8 +336,7 @@ describe('parse cache artifact identity', () => {
       f.write(
         'package.json',
         JSON.stringify({
-          name: 'gitnexus-fixture',
-          version: '1.0.0',
+          ...f.manifest,
           dependencies: { [dependency]: '1.0.0' },
         }),
       );

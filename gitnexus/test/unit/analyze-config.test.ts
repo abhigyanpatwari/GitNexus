@@ -15,7 +15,7 @@ import {
   GITNEXUS_RC_FILENAME,
   DEFAULT_BRANCH_FALLBACK,
 } from '../../src/cli/analyze-config.js';
-import type { AnalyzeOptions } from '../../src/cli/analyze.js';
+import type { AnalyzeOptions } from '../../src/cli/analyze-options.js';
 import {
   MAX_REPO_CONTROL_FILE_BYTES,
   readRepoControlFile,
