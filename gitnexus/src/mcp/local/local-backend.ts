@@ -2880,7 +2880,6 @@ export class LocalBackend {
     // already refreshed above unless a same-snapshot caller opted out.
     if (!result && mayRefresh && !refreshed) {
       await this.refreshRepos();
-      refreshed = true;
       result = this.resolveRepoFromCache(repoParam, allowCwdDefault);
     }
 

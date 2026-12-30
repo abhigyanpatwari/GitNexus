@@ -6,6 +6,8 @@ import { classScope } from './awaited.js';
 import { namespaceFamilyOwner } from '../../scope-resolution/scope/published-namespace-member.js';
 
 export const INTERSECTION_LIMIT = 32;
+/** A zero-argument callback's scalar result, stored as data in a method projection. */
+export const CALLBACK_RESULT_PREFIX = ':callback:';
 
 export type Workspace = {
   program?: import('./tsconfig.js').TsconfigScope;

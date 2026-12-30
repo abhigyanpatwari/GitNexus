@@ -3,7 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { loadParseCache, saveParseCache } from '../../../../../dist/storage/parse-cache.js';
-import { runtimeParseIdentity } from '../../../bundled-worker.mjs';
+import { bundledParseWorker, runtimeParseIdentity } from '../../../bundled-worker.mjs';
+import { createFileResultsFixture } from '../../../../../test/helpers/file-results-fixture.js';
 import { locatedCalls } from '../../../native/graph.mjs';
 import { compareProject, comparePublishedCalls } from '../../check.mjs';
 import { compilerReport } from '../../compiler-report.mjs';
@@ -4514,6 +4515,64 @@ export function guarded(v:Pair){if(yes(v))v.save()}`,
     comparePublishedCalls(expected, locatedCalls(graph, new Set(['save'])), []);
   }
 });
+
+for (const ext of ['ts', 'js']) {
+  test(`checks receiver presence after a predicate can rebind a captured parameter (${ext})`, async (t) => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'gitnexus-predicate-closure-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const file = 'app.' + ext;
+    const typed = ext === 'ts';
+    const cases = [
+      ['stale', 'x = undefined', 'if (x && predicate(x)) x.run()'],
+      ['early', 'x = undefined', 'if (!x) return; if (predicate(x)) x.run()'],
+      ['negative', 'x = undefined', 'if (!x || !predicate(x)) return; x.run()'],
+      ['post', 'x = undefined', 'if (predicate(x) && x) x.run()'],
+      ['checked', 'x = undefined', 'if (!predicate(x) || !x) return; x.run()'],
+      ['stable', '', 'if (x && predicate(x)) x.run()'],
+      ['shadow', 'x = undefined', 'if (x && predicate(x)) x.run()'],
+      ['inactive', '', 'if (x && predicate(x)) x.run()'],
+      ['later', '', 'if (x && predicate(x)) x.run(); x = undefined'],
+      ['arrow', 'x = undefined', 'if (x && predicate(x)) x.run()'],
+      ['optional', 'x = undefined', 'if (x && predicate(x)) x?.run()'],
+    ];
+    const source = cases.map(([name, write, branch]) => {
+      const doc = typed ? '' : '/** @param {Item | undefined} x */\n';
+      const arg = (name === 'shadow' ? 'x' : 'arg') + (typed ? ': unknown' : '');
+      const fn = name === 'arrow' ? `const predicate = (${arg}) =>` : `function predicate(${arg})`;
+      return `${doc}export function ${name}(${typed ? 'x: Item | undefined' : 'x'}) {
+        ${name === 'inactive' ? 'function reset(){ x = undefined }' : ''}
+        ${fn} { ${write}; return true }
+        ${branch}
+      }`;
+    });
+    const fixture = await createFileResultsFixture(
+      root,
+      {
+        [file]: ['class Item { run(){} } class Other { run(){} }', ...source].join('\n'),
+        'tsconfig.json': JSON.stringify({
+          compilerOptions: { strict: true, allowJs: true, checkJs: true, types: [] },
+        }),
+      },
+      bundledParseWorker,
+    );
+    for (const mode of ['cold', 'reuse'] as const) {
+      const run = await fixture.run(mode);
+      if (mode === 'reuse') t.assert.equal(run.parseCacheHitFileCount, 1);
+      const calls = [...run.graph.iterRelationshipsByType('CALLS')].filter(({ targetId }) =>
+        targetId.startsWith('Method:'),
+      );
+      t.assert.deepEqual(
+        calls
+          .map(({ sourceId, targetId }) => [sourceId, targetId])
+          .sort(([left], [right]) => left.localeCompare(right)),
+        ['checked', 'inactive', 'later', 'optional', 'post', 'shadow', 'stable'].map((name) => [
+          `Function:${file}:${name}`,
+          `Method:${file}:Item.run#0`,
+        ]),
+      );
+    }
+  });
+}
 
 test('requires independent null checks after negative predicates and instanceof guards', async (t) => {
   const repo = mkdtempSync(path.join(os.tmpdir(), 'gitnexus-negative-guards-'));

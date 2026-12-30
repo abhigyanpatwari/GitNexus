@@ -2431,18 +2431,18 @@ export function runScopeResolution(
   const sharedPropertyIndex = input.prebuiltPropertyNameIndex ?? buildPropertyNameIndex(graph);
   probeEmit('imported-values-end', `skipSites=${uniqueNameSkipSites.size}`);
   const answeredAfterReceiverPass = new Set<string>();
-  const returnShapeMembers = callableFlowOnly
-    ? { emitted: 0, memberNotOnShape: 0 }
-    : emitReturnShapeMemberAccesses(
-        graph,
-        indexes,
-        emitParsedFiles,
-        postHeritageNodeLookup,
-        uniqueNameSkipSites,
-        sharedPropertyIndex,
-        uniqueNameSkipSites,
-        answeredAfterReceiverPass,
-      );
+  if (!callableFlowOnly) {
+    emitReturnShapeMemberAccesses(
+      graph,
+      indexes,
+      emitParsedFiles,
+      postHeritageNodeLookup,
+      uniqueNameSkipSites,
+      sharedPropertyIndex,
+      uniqueNameSkipSites,
+      answeredAfterReceiverPass,
+    );
+  }
 
   const nameFallbackDisabled =
     (provider.uniqueNamePropertyFallback ?? provider.fieldFallbackOnMethodLookup) === false;
@@ -2480,7 +2480,8 @@ export function runScopeResolution(
   const recordHandledPropertyCall = deferredIndirectSites.size
     ? (filePath: string, site: ReferenceSite) => {
         const key = callableFlowSiteKey(filePath, site.atRange);
-        if (deferredIndirectSites.has(key)) handledPropertyCalls.add(key);
+        if (deferredIndirectSites.has(key))
+          handledPropertyCalls.add(selectedCallKey(filePath, site.atRange));
       }
     : undefined;
   const propertyDispatch = callableFlowOnly
@@ -2509,6 +2510,8 @@ export function runScopeResolution(
           skipEnclosingClasses: provider.namespaceSkipsEnclosingClasses,
           moduleFileExists: (filePath) => indexes.moduleScopes.get(filePath) !== undefined,
           externalReceiverNames: provider.languageProvider.externalReceiverNames,
+          separateStaticAndInstanceMethods:
+            provider.languageProvider.separateStaticAndInstanceMethods,
           declaredReceiverType: provider.declaredReceiverType,
           boundCalls: provider.resolveBoundPropertyCalls?.(
             emitParsedFiles,

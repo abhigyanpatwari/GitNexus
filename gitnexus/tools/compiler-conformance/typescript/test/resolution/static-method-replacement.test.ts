@@ -2,6 +2,30 @@ import { test } from 'node:test';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 
 for (const ext of ['js', 'ts']) {
+  test('only class-side members hide an inherited static assignment in .' + ext, async () => {
+    const app = 'app.' + ext;
+    const source = `class Base {static run(){return 0}}
+function next(){return 1}
+class Child extends Base {run(){return 2}}
+class Grandchild extends Child {}
+class Field extends Base {run = 4}
+class Own extends Base {static run(){return 3}}
+class Both extends Base {run(){return 1} static run(){return 3}}
+class Defined extends Base {static run = () => 4}
+class Plain extends Base {}`;
+    const inherited = ['Child', 'Grandchild', 'Field', 'Plain', 'Base'];
+    const receivers = [...inherited, 'Own', 'Both', 'Defined'];
+    const calls = receivers.map(
+      (name) => `export function use${name}(){Base.run=next; return ${name}.run()}`,
+    );
+    await assertCachedCalls({ [app]: [source, ...calls].join('\n') }, [
+      ...inherited.map((name) => `Function:${app}:use${name} -> Function:${app}:next`),
+      `Function:${app}:useOwn -> Method:${app}:Own.run#0`,
+      `Function:${app}:useBoth -> Method:${app}:Both.run#0@7:41`,
+      `Function:${app}:useDefined -> Method:${app}:Defined.run`,
+    ]);
+  });
+
   test(
     'excludes replaced members through qualified and copied static mutators .' + ext,
     async () => {

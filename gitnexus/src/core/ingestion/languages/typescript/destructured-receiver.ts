@@ -92,6 +92,15 @@ function unsafeProjection(
  */
 export const suppressDestructuredReceiver: Lookup = (binding, ctx) => {
   const name = ctx.site.explicitReceiver?.name;
+  const facts = declarationScope(ctx.parsed.captureSideChannel);
+  const member = ctx.site.nameRange;
+  // A reassignment at this use can invalidate even a receiver whose
+  // annotation was reduced to a single class before union dispatch.
+  if (
+    member &&
+    facts?.receiverGuards?.assignments?.[member.startLine + ':' + member.startCol] === null
+  )
+    return true;
   const optionalSlot =
     binding.declaredSpelling?.endsWith('?') && binding.declaredSpelling === binding.rawName + '?';
   const field = 'nullableField' in binding;
@@ -112,7 +121,6 @@ export const suppressDestructuredReceiver: Lookup = (binding, ctx) => {
   )
     return true;
   if (projectedSlot && callStrictNullChecks(ctx.site, ctx.scopes) === false) return false;
-  const facts = declarationScope(ctx.parsed.captureSideChannel);
   const range = ctx.site.atRange;
   const guard = field
     ? savedPropertyGuard(binding, ctx.site, facts?.receiverGuards?.optionalAccess)

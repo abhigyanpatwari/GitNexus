@@ -18,6 +18,7 @@ import {
 } from './identifiers.js';
 import { isArrayElementIndex, decodeStringLiteral } from '../../utils/ecmascript-literals.js';
 import { boundNames } from './write-paths.js';
+import { stablePredicateReceiver } from './receiver-stability.js';
 import { recordParamGuards, type ParamAccessGuard } from './module-kind.js';
 import { reducesToContainedType } from './interpret.js';
 import {
@@ -1021,9 +1022,7 @@ function comparedWithNull(
   );
 }
 
-// These tests can follow a presence check without writing the local.
-// Do not carry the check across arbitrary calls or assignment expressions.
-function directReceiverTest(test: SyntaxNode | null, local: SyntaxNode) {
+function directReceiverTest(test: SyntaxNode | null, local: SyntaxNode, invalidated?: () => void) {
   test = unwrapLiteral(test);
   while (test?.type === 'unary_expression' && test.firstChild?.type === '!')
     test = unwrapLiteral(test.childForFieldName('argument'));
@@ -1036,28 +1035,37 @@ function directReceiverTest(test: SyntaxNode | null, local: SyntaxNode) {
   if (test?.type !== 'call_expression' || test.childForFieldName('function')?.type !== 'identifier')
     return false;
   const args = test.childForFieldName('arguments');
-  return args?.namedChildCount === 1 && sameGuardValue(unwrapLiteral(args.firstNamedChild), local);
+  if (args?.namedChildCount !== 1 || !sameGuardValue(unwrapLiteral(args.firstNamedChild), local))
+    return false;
+  const stable = stablePredicateReceiver(test, local);
+  if (stable === false) invalidated?.();
+  return stable === true;
 }
 
-// Evaluate the presence part in either order, including !x || predicate(x).
+function presenceTest(test: SyntaxNode | null, local: SyntaxNode, branch: boolean) {
+  while (test?.type === 'unary_expression' && test.firstChild?.type === '!') {
+    test = unwrapLiteral(test.childForFieldName('argument'));
+    branch = !branch;
+  }
+  if (!test) return;
+  if (branch && sameGuardValue(test, local)) return true;
+  return comparedWithNull(test, local, branch);
+}
+
+// A fresh test after the call is sufficient. A test before it requires
+// evidence that the callee cannot replace the captured binding.
 function guardedIdentifier(
   first: SyntaxNode | null,
   second: SyntaxNode | null,
   local: SyntaxNode,
   branch: boolean,
+  invalidated?: () => void,
 ) {
   if (local.type !== 'identifier' || !first || !second) return;
-  const last = comparedWithNull(second, local, branch);
+  const last = presenceTest(second, local, branch);
   if (last) return last;
-  if (branch && sameGuardValue(second, local)) return true;
-  if (!directReceiverTest(second, local)) return;
-  while (first?.type === 'unary_expression' && first.firstChild?.type === '!') {
-    first = unwrapLiteral(first.childForFieldName('argument'));
-    branch = !branch;
-  }
-  if (!first) return;
-  if (branch && sameGuardValue(first, local)) return true;
-  return comparedWithNull(first, local, branch);
+  const earlier = presenceTest(first, local, branch);
+  if (earlier && directReceiverTest(second, local, invalidated)) return earlier;
 }
 
 /** Match only a direct test, or two tests of the same read without an intervening write. */
@@ -1065,6 +1073,7 @@ export function nullishGuard(
   test: SyntaxNode | null,
   local: SyntaxNode,
   branch: boolean,
+  invalidated?: () => void,
 ): ParamAccessGuard | undefined {
   test = unwrapLiteral(test);
   while (test?.type === 'unary_expression' && test.firstChild?.type === '!') {
@@ -1083,7 +1092,7 @@ export function nullishGuard(
   const a = first && comparedWithNull(first, local, branch);
   const b = second && comparedWithNull(second, local, branch);
   if (a && b) return a === b ? a : true;
-  return guardedIdentifier(first, second, local, branch);
+  return guardedIdentifier(first, second, local, branch, invalidated);
 }
 
 export type PreviousStatement = (statement: SyntaxNode) => SyntaxNode | null | undefined;
@@ -1165,16 +1174,13 @@ function priorReceiverCheck(
   test: SyntaxNode | null,
   object: SyntaxNode,
   previous?: PreviousStatement,
+  invalidated?: () => void,
 ) {
   const statement = test?.parent;
-  if (
-    object.type !== 'identifier' ||
-    statement?.type !== 'if_statement' ||
-    !directReceiverTest(test, object)
-  )
-    return;
+  if (object.type !== 'identifier' || statement?.type !== 'if_statement') return;
   const earlier = statementGuard(statement, previous);
-  if (earlier) return nullishGuard(earlier.condition, object, earlier.positive);
+  const checked = earlier && nullishGuard(earlier.condition, object, earlier.positive);
+  if (checked && directReceiverTest(test, object, invalidated)) return checked;
 }
 
 export function guardedAccess(
@@ -1199,11 +1205,18 @@ export function guardedAccess(
   )
     return true;
   if (optional) return true;
-  if (guard && object.type !== 'subscript_expression')
+  if (guard && object.type !== 'subscript_expression') {
+    const invalidated = () => {
+      const key = facts && guardUseKey(access);
+      if (!key || !facts) return;
+      facts.assignments ??= {};
+      facts.assignments[key] = null;
+    };
     return (
-      nullishGuard(guard.condition, object, guard.positive) ??
-      priorReceiverCheck(guard.condition, object, previous)
+      nullishGuard(guard.condition, object, guard.positive, invalidated) ??
+      priorReceiverCheck(guard.condition, object, previous, invalidated)
     );
+  }
 }
 
 // The first initializer, a return operand or an expression statement can

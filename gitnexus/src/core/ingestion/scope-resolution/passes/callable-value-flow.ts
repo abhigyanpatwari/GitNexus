@@ -45,6 +45,7 @@ import {
 } from '../scope/published-namespace-member.js';
 import { definitionIdPosition } from '../utils/definition-id.js';
 import { narrowOverloadCandidates } from './overload-narrowing.js';
+import { selectedCallKey } from './provider-call-outcome.js';
 import { classOfQualifiedTypeSpelling } from './compound-receiver.js';
 import type { ScopeResolver } from '../contract/scope-resolver.js';
 
@@ -116,12 +117,11 @@ export interface EmitCallableValueFlowInput {
   readonly separateStaticAndInstanceMethods?: boolean;
 }
 
-interface InvocationFilter {
-  readonly range: Range;
-  readonly accepts: (definition: SymbolDefinition) => boolean;
-}
+type InvocationFilter = (definition: SymbolDefinition) => boolean;
 
 export interface DeferredIndirectCollection {
+  /** The free/reference skip set uses start positions. Call evidence below
+   * belongs to a single expression, including its end position. */
   readonly sites: ReadonlySet<string>;
   readonly invocationFilters?: ReadonlyMap<string, InvocationFilter>;
   readonly callSignaturesBySite: ReadonlyMap<string, CallableFlowExpectedSignature>;
@@ -183,23 +183,26 @@ export function collectDeferredIndirectCollection(
       if (site.kind === 'invoke')
         invokeKeys.add(callableFlowSiteKey(parsed.filePath, site.callSite));
       if (site.kind === 'argument')
-        argumentKeys.add(callableFlowSiteKey(parsed.filePath, site.callSite));
+        argumentKeys.add(selectedCallKey(parsed.filePath, site.callSite));
     }
     if (invokeKeys.size === 0 && argumentKeys.size === 0) continue;
     const canonical = new Set<string>();
     for (const site of parsed.referenceSites) {
       if (site.kind !== 'call') continue;
-      const key = callableFlowSiteKey(parsed.filePath, site.atRange);
-      const invocation = invokeKeys.has(key);
+      // A callable wrapper and its synthesized invoke can end at different
+      // columns. Join them at the start, but keep each call's evidence separate.
+      const start = callableFlowSiteKey(parsed.filePath, site.atRange);
+      const invocation = invokeKeys.has(start);
+      const key = selectedCallKey(parsed.filePath, site.atRange);
       const argument = argumentKeys.has(key);
       if (!invocation && !argument) continue;
-      if (invocation) canonical.add(key);
+      if (invocation) canonical.add(start);
       // A direct function can receive a callback without having an indirect
       // invocation fact. Its arguments still depend on the same call check.
       const accepts = scopes && filter?.(site, parsed.filePath, scopes);
       if (accepts) {
         invocationFilters ??= new Map();
-        invocationFilters.set(key, { range: site.atRange, accepts });
+        invocationFilters.set(key, accepts);
       }
       if (!argument) continue;
       const signature: CallableFlowExpectedSignature = {
@@ -306,7 +309,8 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
     for (const site of parsed.callableFlowSites ?? []) {
       if (site.kind === 'invoke') {
         const key = callableFlowSiteKey(parsed.filePath, site.callSite);
-        if (input.handledPropertyCalls?.has(key)) continue;
+        if (input.handledPropertyCalls?.has(selectedCallKey(parsed.filePath, site.callSite)))
+          continue;
         if (canonicalInvokeKeys.has(key)) invokes.push({ filePath: parsed.filePath, site });
         else unmatchedInvokes++;
       } else {
@@ -397,8 +401,6 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
     `${kind}\0${key}`;
   const watch = (kind: 'target' | 'address' | 'call', key: string): void => {
     if (activeWorkItem === undefined) return;
-    // Only deferred invokes can discover new callees and requeue their arguments.
-    if (kind === 'call' && !canonicalInvokeKeys.has(key)) return;
     const dependency = dependencyKey(kind, key);
     let bucket = watchers.get(dependency);
     if (bucket === undefined) {
@@ -667,13 +669,6 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
     aliasesByTargetId,
   );
   const callSignaturesBySite = input.callSignaturesBySite ?? indexCallSignatures(input.parsedFiles);
-  // Call expressions can start at the same offset. Restrict only the expression
-  // whose complete range was checked by the provider.
-  function invocationFilter(key: string, range: Range) {
-    const filter = input.invocationFilters?.get(key);
-    if (filter && filter.range.endLine === range.endLine && filter.range.endCol === range.endCol)
-      return filter.accepts;
-  }
 
   const dynamicCallees = new Map<string, Map<string, Target>>();
   const dynamicOverflow = new Set<string>();
@@ -738,8 +733,8 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
   }
 
   for (const invoke of invokes) {
-    const callKey = callableFlowSiteKey(invoke.filePath, invoke.site.callSite);
-    const accepts = invocationFilter(callKey, invoke.site.callSite);
+    const callKey = selectedCallKey(invoke.filePath, invoke.site.callSite);
+    const accepts = input.invocationFilters?.get(callKey);
     addWorkItem(() => {
       const targets = operandTargets(invoke.filePath, invoke.site.callee);
       if (targets.overflow || targets.targets.size > MAX_CALLABLE_VALUE_TARGETS) {
@@ -780,15 +775,21 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
   for (const fact of facts) {
     if (fact.site.kind !== 'argument') continue;
     const site = fact.site;
+    const callKey = selectedCallKey(fact.filePath, site.callSite);
+    const accepts = input.invocationFilters?.get(callKey);
+    const deferred = canonicalInvokeKeys.has(callableFlowSiteKey(fact.filePath, site.callSite));
     addWorkItem(() => {
-      const callKey = callableFlowSiteKey(fact.filePath, site.callSite);
       const callSignature = callSignaturesBySite.get(callKey);
-      const indexedFormals = (targetId: string): readonly IndexedFormal[] =>
-        narrowIndexedFormals(
-          formalsByGraphId.get(targetId)?.get(site.parameterIndex) ?? [],
-          callSignature,
-        );
-      watch('call', callKey);
+      const indexedFormals = (targetId: string): readonly IndexedFormal[] => {
+        const formals = formalsByGraphId.get(targetId)?.get(site.parameterIndex) ?? [];
+        // The direct-callee accumulator is position-only. Recheck its owners
+        // against this expression before propagating an argument to them.
+        const allowed = accepts
+          ? formals.filter(({ ownerDef }) => ownerDef === undefined || accepts(ownerDef))
+          : formals;
+        return narrowIndexedFormals(allowed, callSignature);
+      };
+      if (deferred) watch('call', callKey);
       const targetIds = new Set<string>();
       for (const id of input.calleeIds.get(fact.filePath)?.get(posKey(site.callSite)) ?? []) {
         targetIds.add(id);
@@ -796,7 +797,6 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
       for (const id of dynamicCallees.get(callKey)?.keys() ?? []) targetIds.add(id);
       let hasIndexedFormal = [...targetIds].some((id) => indexedFormals(id).length > 0);
       if (!hasIndexedFormal && site.directCalleeName !== undefined) {
-        const accepts = invocationFilter(callKey, site.callSite);
         for (const target of resolveSeedCandidates(
           fact.filePath,
           site.source.inScope,
@@ -916,7 +916,7 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
   let ambiguousInvokes = 0;
   const seen = new Set<string>();
   for (const invoke of invokes) {
-    const key = callableFlowSiteKey(invoke.filePath, invoke.site.callSite);
+    const key = selectedCallKey(invoke.filePath, invoke.site.callSite);
     if (dynamicOverflow.has(key)) {
       ambiguousInvokes++;
       continue;
@@ -2364,7 +2364,7 @@ function indexCallSignatures(
           ? { parameterTypeClasses: site.argumentTypeClasses }
           : {}),
       };
-      const key = callableFlowSiteKey(parsed.filePath, site.atRange);
+      const key = selectedCallKey(parsed.filePath, site.atRange);
       const previous = out.get(key);
       if (previous === undefined || signatureEvidence(signature) > signatureEvidence(previous)) {
         out.set(key, signature);

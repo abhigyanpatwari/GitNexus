@@ -2382,10 +2382,16 @@ function synthesizeJsInheritanceReferences(
 
 // ─── Main emitter ──────────────────────────────────────────────────────────
 
-// Only a documented record or a class check can narrow a selected field.
+// Documented parameters can be rebound by a predicate even in a file
+// without record declarations or instanceof checks.
 function jsGuardEvidence(sourceText: string, previous: PreviousStatement) {
   const records = sourceText.includes('@typedef');
-  if (!records && !sourceText.includes('instanceof')) return;
+  if (
+    !records &&
+    !sourceText.includes('instanceof') &&
+    !(sourceText.includes('@param') && /\bif\b|&&|\|\||\?/.test(sourceText))
+  )
+    return;
   const guards = {};
   return {
     guards,

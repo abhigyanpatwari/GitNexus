@@ -321,12 +321,12 @@ const shared: Omit<MethodExtractionConfig, 'language'> = {
   },
 
   isAbstract(node, ownerNode) {
-    // Explicit abstract keyword on the method itself
-    if (hasMethodModifier(node, 'abstract')) return true;
-    // Interface methods are implicitly abstract — TS interfaces never have method bodies
-    // (unlike Java default methods), so no !body check needed
-    if (ownerNode.type === 'interface_declaration') return true;
-    return false;
+    // Both interfaces and object type aliases declare methods without implementations.
+    return (
+      hasMethodModifier(node, 'abstract') ||
+      ownerNode.type === 'interface_declaration' ||
+      ownerNode.type === 'type_alias_declaration'
+    );
   },
 
   isFinal(_node) {

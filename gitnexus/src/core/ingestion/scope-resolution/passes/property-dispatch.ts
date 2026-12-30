@@ -55,6 +55,7 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import type { ScopeResolver } from '../contract/scope-resolver.js';
 import { tryEmitEdge, type CalleeIdCaptureCtx } from '../graph-bridge/edges.js';
+import { resolveDefGraphId } from '../graph-bridge/ids.js';
 import { stripCallParens } from './compound-receiver.js';
 import { selectedCallKey } from './provider-call-outcome.js';
 import type { GraphNodeLookup } from '../graph-bridge/node-lookup.js';
@@ -907,6 +908,7 @@ function indexBoundedOwner(
 }
 
 export interface PropertyDispatchOptions extends NamespaceTargetOptions {
+  readonly separateStaticAndInstanceMethods?: boolean;
   readonly boundCalls?: ReturnType<NonNullable<ScopeResolver['resolveBoundPropertyCalls']>>;
   /** Full call ranges that already resolved to a callable. */
   readonly resolvedCallSites?: ReadonlySet<string>;
@@ -1254,6 +1256,12 @@ export function emitPropertyDispatchCalls(
     }
   }
 
+  function hidesClassAssignment(member: SymbolDefinition) {
+    const id = resolveDefGraphId(member.filePath, member, nodeLookup);
+    // Only a proven instance member can be skipped during class lookup.
+    return id === undefined || graph.getNode(id)?.properties.isStatic !== false;
+  }
+
   function ownerAssignments(
     byOwner: ReadonlyMap<string, OwnerAssignments>,
     receiver: DispatchOwner,
@@ -1261,10 +1269,17 @@ export function emitPropertyDispatchCalls(
   ) {
     const direct = byOwner.get(dispatchOwnerKey(receiver));
     if (direct || receiver.type !== 'Class') return direct;
-    // A closer declaration hides both a base method and a write on that base.
+    // An instance method or field cannot shadow an inherited class-side write.
     for (const id of [receiver.nodeId, ...scopes.methodDispatch.mroFor(receiver.nodeId)]) {
       const assigned = byOwner.get(id);
-      if (assigned || findOwnedMember(id, name, model)) return assigned;
+      if (assigned) return assigned;
+      if (!namespaceOptions?.separateStaticAndInstanceMethods) {
+        if (findOwnedMember(id, name, model)) return;
+      } else if (
+        model.methods.lookupAllByOwner(id, name).some(hidesClassAssignment) ||
+        model.fields.lookupAllByOwner(id, name).some(hidesClassAssignment)
+      )
+        return;
     }
   }
 

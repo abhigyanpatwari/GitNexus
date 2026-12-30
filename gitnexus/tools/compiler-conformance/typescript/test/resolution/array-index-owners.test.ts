@@ -1405,6 +1405,61 @@ export function getterUndefined(x:Optional,c:boolean){if(c)x.field=undefined;els
   }
 });
 
+for (const ext of ['ts', 'js']) {
+  it(`invalidates a field clear when a called closure restores the saved value (${ext})`, async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-field-closure-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const typed = ext === 'ts';
+    const cases = [
+      ['restored', 'function restore(){box.item = item}', 'restore()'],
+      ['arrow', 'const restore = () => {box.item = item}', 'restore()'],
+      ['computed', 'function restore(){box["item"] = item}', 'restore()'],
+      ['delegated', 'function write(){box.item = item} function restore(){write()}', 'restore()'],
+      ['method', 'const ops = {restore(){box.item = item}}', 'ops.restore()'],
+      ['alias', 'const target = box; function restore(){target.item = item}', 'restore()'],
+      ['independent', 'const target = {item}; function log(){target.item = item}', 'log()'],
+      ['quiet', 'const log = () => {}', 'log()'],
+      ['other', 'function restore(){box.other = item}', 'restore()'],
+      ['shadow', 'function restore(){const box = {item}; box.item = item}', 'restore()'],
+      ['inactive', 'function restore(){box.item = item} function log(){}', 'log()'],
+      ['late', 'function restore(){box.item = item}', '', 'restore()'],
+    ];
+    const source = [
+      'class Item { run(){} } class Another { run(){} }',
+      typed
+        ? 'interface Box {item:Item|undefined;other?:Item}'
+        : '/** @typedef {{item:Item|undefined,other?:Item}} Box */',
+      ...cases.map(([name, fn, invoke, late = '']) => {
+        const params = typed ? 'box: Box, item: Item' : 'box, item';
+        const doc = typed ? '' : '/** @param {Box} box @param {Item} item */\n';
+        return `${doc}export function ${name}(${params}) {
+          ${fn};
+          ${name === 'computed' ? "box[('item')]" : 'box.item'} = undefined;
+          ${invoke && invoke + ';'}
+          const saved = box.item;
+          ${late && late + ';'}
+          saved?.run();
+        }`;
+      }),
+    ].join('\n');
+    const file = 'app.' + ext;
+    const fixture = await createFileResultsFixture(root, { [file]: source }, bundledParseWorker);
+    for (const mode of ['cold', 'reuse'] as const) {
+      const run = await fixture.run(mode);
+      if (mode === 'reuse') assert.equal(run.parseCacheHitFileCount, 1);
+      const edges = [...run.graph.iterRelationshipsByType('CALLS')].filter(({ targetId }) =>
+        targetId.includes('.run#'),
+      );
+      assert.deepEqual(
+        edges.map(({ sourceId, targetId }) => sourceId + ' -> ' + targetId).sort(compareCodeUnits),
+        ['alias', 'arrow', 'computed', 'delegated', 'method', 'restored'].map(
+          (name) => `Function:${file}:${name} -> Method:${file}:Item.run#0`,
+        ),
+      );
+    }
+  });
+}
+
 it('keeps an earlier clear across direct tests and literal calls', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-prior-read-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

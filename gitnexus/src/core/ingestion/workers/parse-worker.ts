@@ -2847,7 +2847,6 @@ const processFileGroupFiles = (
       if (nodeLabel === 'Function' || nodeLabel === 'Method' || nodeLabel === 'Constructor') {
         // Use MethodExtractor for method metadata — provides parameterCount, parameterTypes,
         // returnType, isAbstract/isFinal/annotations, visibility, and more.
-        let enrichedByMethodExtractor = false;
         if (provider.methodExtractor && definitionNode) {
           const classNode =
             findEnclosingClassNodeOrFileOwner(definitionNode, provider, file.path) ??
@@ -2862,7 +2861,6 @@ const processFileGroupFiles = (
               methodInfoKey(nodeName, defLine, definitionNode.startPosition.column),
             );
             if (info) {
-              enrichedByMethodExtractor = true;
               arityForId = arityForIdFromInfo(info);
               methodProps = buildMethodProps(info);
               defMethodMap = methodMap;
@@ -2873,17 +2871,12 @@ const processFileGroupFiles = (
 
         // A declaration can wrap a callable. Its signature belongs to the
         // captured expression, while definition identity stays on the wrapper.
-        if (
-          !enrichedByMethodExtractor &&
-          provider.methodExtractor?.extractFromNode &&
-          callableNode
-        ) {
+        if (!defMethodInfo && provider.methodExtractor?.extractFromNode && callableNode) {
           const info = provider.methodExtractor.extractFromNode(callableNode, {
             filePath: file.path,
             language,
           });
           if (info) {
-            enrichedByMethodExtractor = true;
             arityForId = arityForIdFromInfo(info);
             methodProps = buildMethodProps(info);
             defMethodInfo = info;

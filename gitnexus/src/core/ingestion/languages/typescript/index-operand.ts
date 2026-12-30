@@ -35,9 +35,15 @@ import { projectionDeclarations } from './projection-declarations.js';
 import { positionOf, type ReceiverGuards } from './receiver-guards.js';
 import { tsAwaitedType } from './awaited.js';
 import { isDirectEval } from './script-scope.js';
+import { preservesClearedField, stablePredicateReceiver } from './receiver-stability.js';
 import { terminatesBranch } from './write-paths.js';
 import { outerParenthesizedExpression, type SyntaxNode } from '../../utils/ast-helpers.js';
-import { canonicalTypeScriptName, literalMethodName, unwrapLiteral } from './identifiers.js';
+import {
+  canonicalTypeScriptName,
+  literalMethodName,
+  patternDeclaresName,
+  unwrapLiteral,
+} from './identifiers.js';
 import {
   INDEX_PREDICATE,
   indexInitializer,
@@ -1169,9 +1175,7 @@ function priorReadStatement(statement: SyntaxNode) {
   return statement;
 }
 
-// A literal argument cannot replace or expose the tested receiver.
-// An inline writer or an assignment in the argument list can.
-function stableCallStatement(statement: SyntaxNode) {
+function stableCallStatement(statement: SyntaxNode, field: SyntaxNode) {
   const call = statement.firstNamedChild;
   if (call?.type !== 'call_expression' || isDirectEval(call)) return false;
   const args = call.childForFieldName('arguments');
@@ -1181,15 +1185,36 @@ function stableCallStatement(statement: SyntaxNode) {
     args.namedChildren.some((arg) => arg.type === 'identifier' || !CONSTANT_ARGUMENTS.has(arg.type))
   )
     return false;
-  return simpleReceiver(call.childForFieldName('function'));
+  const callee = call.childForFieldName('function');
+  if (callee?.type === 'identifier') return preservesClearedField(statement.parent, callee, field);
+  if (callee?.type !== 'member_expression' || !simpleReceiver(callee)) return false;
+  const object = callee.childForFieldName('object');
+  // Repeating a short-circuited call cannot restore the skipped receiver.
+  if (callee.childForFieldName('optional_chain') && object?.text === field.text) return true;
+  if (object?.type !== 'identifier' || object.text === field.childForFieldName('object')?.text)
+    return false;
+  // Only an independent argument is outside the local closure environment.
+  const fn = statement.parent?.parent;
+  return (
+    !!fn &&
+    stablePredicateReceiver(call, object) &&
+    patternDeclaresName(
+      fn.childForFieldName('parameters') ?? fn.childForFieldName('parameter'),
+      canonicalTypeScriptName(object.text),
+    )
+  );
 }
 
-function priorFieldClear(statement: SyntaxNode, previous: PreviousStatement, skipCalls: boolean) {
-  let prior = previous(skipCalls ? priorReadStatement(statement) : statement);
+function priorFieldClear(statement: SyntaxNode, previous: PreviousStatement, field?: SyntaxNode) {
+  let prior = previous(field ? priorReadStatement(statement) : statement);
   for (let depth = 0; depth < MAX_CHAIN_DEPTH && prior; depth++) {
     if (prior.type === 'lexical_declaration') {
       if (prior.namedChildren.some(mayCaptureLocal)) return;
-    } else if (!skipCalls || prior.type !== 'expression_statement' || !stableCallStatement(prior))
+    } else if (
+      !field ||
+      prior.type !== 'expression_statement' ||
+      !stableCallStatement(prior, field)
+    )
       break;
     prior = previous(prior);
   }
@@ -1226,7 +1251,7 @@ export function recordEarlierFieldClear(
   group = field,
 ) {
   const statement = leadingStatement(group);
-  const prior = statement && priorFieldClear(statement, previous, true);
+  const prior = statement && priorFieldClear(statement, previous, field);
   if (prior) recordClearedField(prior, field, use, guards);
 }
 
@@ -1248,7 +1273,7 @@ function clearedInvocation(
   const prior = priorFieldClear(
     statement,
     previous,
-    receiverWrite && receiver?.type === 'member_expression',
+    receiverWrite && receiver?.type === 'member_expression' ? receiver : undefined,
   );
   if (!prior) return false;
   // A reset of the receiver also invalidates a non-optional method. Do

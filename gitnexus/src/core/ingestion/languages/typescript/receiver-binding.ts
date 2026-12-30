@@ -104,8 +104,9 @@ const CLASS_MEMBER_FUNCTION_TYPES = new Set([
  *
  *   - `null` — function has no synthetic `this` (free / static /
  *     not-in-class / no name on enclosing type).
- *   - One match — anchor on the function body so the synthetic binding
- *     attaches to the function's scope (not the outer class scope).
+ *   - Declared receivers anchor on the parameter list so default arguments
+ *     can use `this`. Inferred receivers anchor on the body. Each falls
+ *     back to the function node when its preferred anchor is absent.
  *
  * The caller is responsible for passing a `fnNode` whose type is one
  * of the scope function nodes the scope query emits.

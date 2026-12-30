@@ -188,6 +188,131 @@ function runReverseChain(length: number) {
 }
 
 describe('callable-value-flow dependency worklist', () => {
+  it.each([
+    { outerFirst: false, acceptInner: false, direct: false },
+    { outerFirst: true, acceptInner: false, direct: true },
+    { outerFirst: false, acceptInner: true, direct: false },
+    { outerFirst: true, acceptInner: true, direct: false },
+  ])(
+    'isolates nested invocations and callback arguments %o',
+    ({ outerFirst, acceptInner, direct }) => {
+      const inner = range(10);
+      const outer = { ...inner, endLine: 11 };
+      const target = { ...targetDef, parameterCount: 1 };
+      const owner = 'scope:target' as ScopeId;
+      const bindings = new Map<string, readonly BindingRef[]>([
+        ['target', [{ def: target, origin: 'local' }]],
+        ['entry', [{ def: entryDef, origin: 'local' }]],
+      ]);
+      const scopes = [
+        {
+          ...scope(MODULE, null, 'Module', [target, entryDef], bindings),
+          range: { ...range(1), endLine: 12 },
+        },
+        {
+          ...scope(ENTRY_SCOPE, MODULE, 'Function', [entryDef]),
+          range: { ...range(2), endLine: 11 },
+        },
+        scope(owner, MODULE, 'Function', [target]),
+      ];
+      const localDefs = [target, entryDef];
+      const model = {
+        ...indexes(scopes),
+        defs: buildDefIndex(localDefs),
+        qualifiedNames: buildQualifiedNameIndex(localDefs),
+      };
+      const callback = { ...operand('callback', 1), inScope: owner };
+      const parsed: ParsedFile = {
+        filePath: FILE,
+        moduleScope: MODULE,
+        scopes,
+        parsedImports: [],
+        localDefs,
+        referenceSites: [
+          ...(outerFirst ? [outer, inner] : [inner, outer]).map((atRange) => ({
+            name: 'dispatch',
+            kind: 'call' as const,
+            atRange,
+            inScope: ENTRY_SCOPE,
+            arity: 1,
+          })),
+          { name: 'callback', kind: 'call', atRange: range(1), inScope: owner },
+        ],
+        callableFlowSites: [
+          {
+            kind: 'seed',
+            destination: operand('dispatch', 3),
+            targetName: 'target',
+            targetRange: range(1),
+          },
+          ...[inner, outer].map((callSite) => ({
+            kind: 'invoke' as const,
+            callSite,
+            inScope: ENTRY_SCOPE,
+            callee: operand('dispatch', 10),
+            invocationKind: 'indirect' as const,
+          })),
+          {
+            kind: 'formal',
+            binding: callback,
+            ownerName: 'target',
+            ownerRange: range(1),
+            parameterIndex: 0,
+            passingMode: 'value',
+          },
+          {
+            kind: 'argument',
+            callSite: inner,
+            parameterIndex: 0,
+            source: operand('entry', 10),
+            directCalleeName: 'target',
+          },
+          {
+            kind: 'invoke',
+            callSite: range(1),
+            inScope: owner,
+            callee: callback,
+            invocationKind: 'indirect',
+          },
+        ],
+      };
+      const graph = createKnowledgeGraph();
+      for (const name of ['target', 'entry']) {
+        graph.addNode({
+          id: `Function:${FILE}:${name}`,
+          label: 'Function',
+          properties: { name, qualifiedName: name, filePath: FILE },
+        });
+      }
+      const collected = collectDeferredIndirectCollection([parsed], model, (site) =>
+        site.name === 'dispatch'
+          ? () => (site.atRange.endLine === inner.endLine) === acceptInner
+          : undefined,
+      );
+      const calleeIds = createCalleeIdAccumulator();
+      if (direct) calleeIds.add(FILE, inner.startLine, inner.startCol, `Function:${FILE}:target`);
+      const result = emitCallableValueFlow({
+        graph,
+        scopes: model,
+        parsedFiles: [parsed],
+        nodeLookup: buildGraphNodeLookup(graph),
+        calleeIds,
+        language: 'typescript',
+        deferredIndirectSites: collected.sites,
+        invocationFilters: collected.invocationFilters,
+        callSignaturesBySite: collected.callSignaturesBySite,
+      });
+      const calls = [...graph.iterRelationshipsByType('CALLS')];
+      expect(
+        calls.filter((call) => call.sourceId.endsWith(':entry')).map((call) => call.id),
+      ).toEqual([expect.stringContaining(`:target:10:0:${acceptInner ? 10 : 11}:8`)]);
+      expect(calls.filter((call) => call.targetId.endsWith(':entry'))).toHaveLength(
+        acceptInner ? 1 : 0,
+      );
+      expect(result.resolvedInvokes).toBe(acceptInner ? 2 : 1);
+    },
+  );
+
   it('scales linearly for reverse-ordered chains and resolves the terminal call', () => {
     const n = runReverseChain(128);
     const twoN = runReverseChain(256);
@@ -387,7 +512,7 @@ describe('collectDeferredIndirectCollection', () => {
     const collected = collectDeferredIndirectCollection([direct, indirect]);
     expect([...collected.sites]).toEqual([`${FILE}:3:0`]);
     expect([...collected.callSignaturesBySite]).toEqual([
-      ['caller.ts:1:0', { parameterCount: 1, parameterTypes: ['Handler'] }],
+      ['caller.ts:1:0:1:8', { parameterCount: 1, parameterTypes: ['Handler'] }],
     ]);
     const unmatched = collectDeferredIndirectCollection([
       direct,

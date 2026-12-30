@@ -41,6 +41,7 @@ import { numericLiteralValue } from './identifiers.js';
 import { classMemberSide, classScope, type ReceiverFacts } from './awaited.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import {
+  CALLBACK_RESULT_PREFIX,
   classMemberBindings,
   functionFamily,
   interfaceSiblings,
@@ -1048,6 +1049,13 @@ function freeUndefined(member: SymbolDefinition, { indexes }: PredicateContext) 
   );
 }
 
+function callbackResult(signature: string) {
+  if (signature.startsWith(CALLBACK_RESULT_PREFIX))
+    return signature.slice(CALLBACK_RESULT_PREFIX.length);
+  // Older parse caches stored a function-type spelling.
+  if (signature.startsWith(':()=>')) return signature.slice(5);
+}
+
 /** A getter and a method can have identical parameter and return metadata.
  * Use only instance calls, keeping an explicit signature ahead of the body. */
 function predicateMethodResult(
@@ -1060,7 +1068,7 @@ function predicateMethodResult(
   if (member.type !== 'Method' || input === undefined) return;
   const at = positionKey(member.declarationRange);
   const captured = shape.methodResults?.[at];
-  if (captured?.startsWith(':()=>') || captured?.startsWith(':this is '))
+  if (captured && (callbackResult(captured) !== undefined || captured.startsWith(':this is ')))
     return predicateField(shape, name, captured, shape.optionalFields?.[at]);
   const result = member.returnType || (captured?.endsWith('>') && captured);
   if (result) {
@@ -1498,11 +1506,11 @@ function stricterPredicateResult(target: string, source: string, context: Predic
   }
   // Both outer methods return callables. The inner return follows normal
   // function compatibility, including a consumer that discards it.
-  if (target.startsWith(':()=>') && source.startsWith(':()=>')) {
-    target = ':' + target.slice(5);
-    source = ':' + source.slice(5);
-  }
-  if (target === ':object' && source.startsWith(':()=>')) return false;
+  const want = callbackResult(target);
+  const got = callbackResult(source);
+  if (want !== undefined && got !== undefined)
+    return compareMethodResult(':' + want, ':' + got, context);
+  if (target === ':object' && got !== undefined) return false;
   return compareMethodResult(target, source, context);
 }
 

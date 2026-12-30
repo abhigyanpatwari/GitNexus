@@ -98,6 +98,7 @@ import {
 } from './argument-evidence.js';
 import { declarationScope, memberShape, type ParamAccessGuard } from './module-kind.js';
 import {
+  CALLBACK_RESULT_PREFIX,
   INTERSECTION_LIMIT,
   classMemberBindings,
   projectionWorkspace,
@@ -449,7 +450,7 @@ function recordReturnedFunction(
   const result = scalarFunctionResult(value);
   if (!result) return;
   shape.methodResults ??= {};
-  shape.methodResults[memberPosition(member)] = ':()=>' + result;
+  shape.methodResults[memberPosition(member)] = CALLBACK_RESULT_PREFIX + result;
 }
 
 // A method returning a type predicate promises more than a boolean.
