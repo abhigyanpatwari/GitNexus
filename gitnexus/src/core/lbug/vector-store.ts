@@ -26,6 +26,14 @@ export function positionalNodeStem(nodeId: string): string | null {
   return stem !== nodeId ? stem : null;
 }
 
+/** Legacy receipts without an input digest cannot prove a move. Distinct
+ * provider inputs or relative chunk layouts need distinct lookup keys. */
+function movedReuseKey(nodeId: string, hash: string, span: number): string | null {
+  if (!/^[a-f0-9]{40}:[a-f0-9]{40}$/.test(hash)) return null;
+  const stem = positionalNodeStem(nodeId);
+  return stem ? `${hash}:${span}:${stem}` : null;
+}
+
 export interface StoredVectorChunk {
   chunkIndex: number;
   startLine: number;
@@ -859,8 +867,8 @@ export class VectorStore {
     const spanOf = (r: VectorNodeInput) => (r.sourceEndLine ?? 0) - (r.sourceStartLine ?? 0);
     const keyed = requests
       .map((req) => {
-        const stem = positionalNodeStem(req.nodeId);
-        return stem ? { req, key: `${req.contentHash}:${spanOf(req)}:${stem}` } : null;
+        const key = movedReuseKey(req.nodeId, req.contentHash, spanOf(req));
+        return key ? { req, key } : null;
       })
       .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
     if (!keyed.length) return new Map();
@@ -883,10 +891,8 @@ export class VectorStore {
             const addReceipt = ({ id: nodeId, h: hash, span }: Row) => {
               if (typeof nodeId !== 'string' || typeof hash !== 'string' || !hash)
                 throw new Error('Corrupt vector node receipt');
-              const stem = positionalNodeStem(nodeId);
-              if (!stem) return;
-              const key = `${hash}:${count(span)}:${stem}`;
-              if (!b.has(key)) b.set(key, nodeId);
+              const key = movedReuseKey(nodeId, hash, count(span));
+              if (key && !b.has(key)) b.set(key, nodeId);
             };
             const flush = async () => {
               if (!b.size) return;

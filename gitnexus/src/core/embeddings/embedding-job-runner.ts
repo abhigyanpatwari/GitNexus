@@ -22,7 +22,11 @@ import {
   type EmbeddingWorkUnit,
 } from './embedding-work-manifest.js';
 import { contentHashForNode, embedInputRanges, isInputRejection } from './embedding-pipeline.js';
-import { iterateEmbeddingInputs, type EmbeddingReuseOptions } from './embedding-inputs.js';
+import {
+  iterateEmbeddingInputs,
+  type EmbeddingInput,
+  type EmbeddingReuseOptions,
+} from './embedding-inputs.js';
 import {
   EmbeddingSourceReader,
   needsEmbeddingSource,
@@ -464,8 +468,23 @@ export async function runEmbeddingJob(
 
     const sourceAware = (node: EmbeddableNode) =>
       options.sourceContext?.contentRetention === 'full' && needsEmbeddingSource(node, config);
-    const inputHasher = () =>
-      createHash('sha1').update('embedding-inputs:v1\n').update(JSON.stringify(config.modelId));
+    // Keep the existing absolute source digest intact. A movable group instead
+    // proves the ordered provider text and ranges relative to its own start.
+    const inputHasher = (input: ReuseCheck['input'], movable: boolean) => {
+      const hash = createHash('sha1')
+        .update(movable ? 'embedding-inputs:relative:v1\n' : 'embedding-inputs:v1\n')
+        .update(JSON.stringify(config.modelId));
+      const offset = movable ? input.sourceStartLine : 0;
+      return {
+        update: ({ text, startLine, endLine }: EmbeddingInput) => {
+          // Exact-ID relocation pins a terminal chunk to the new end line.
+          // A different ID must also match the original span in movedReuseKey.
+          const end = movable && endLine === input.sourceEndLine ? null : endLine - offset;
+          hash.update(JSON.stringify([text, startLine - offset, end]));
+        },
+        digest: () => hash.digest('hex'),
+      };
+    };
 
     try {
       // Hash once per fetched node; current-job complete groups never fetch/hash.
@@ -478,24 +497,35 @@ export async function runEmbeddingJob(
       const checks = inputs.map((input, i) => {
         const node = fetched.nodes[i];
         const baseHash = input.contentHash;
+        const movable =
+          node.label !== 'File' &&
+          !needsEmbeddingSource(node, config) &&
+          !STRUCTURAL_LABELS.has(node.label) &&
+          positionalNodeStem(node.id) !== null;
         let digest: string | undefined;
+        const inputsDigest = async () => {
+          if (!digest) {
+            const hash = inputHasher(input, movable);
+            for await (const part of nodeInputs(node)) hash.update(part);
+            digest = hash.digest();
+          }
+          return digest;
+        };
         const matchesHash = async (previous: string): Promise<boolean> => {
-          if (!sourceAware(node) || !/^[a-f0-9]{40}:[a-f0-9]{40}$/.test(previous)) return false;
-          if (previous.startsWith(`${baseHash}:`)) {
+          if (!movable && !sourceAware(node)) return false;
+          if (!/^[a-f0-9]{40}:[a-f0-9]{40}$/.test(previous)) return false;
+          const sameBase = previous.startsWith(`${baseHash}:`);
+          if (sameBase && !movable) {
             input.contentHash = previous;
             return true;
           }
-          if (!digest) {
-            const hash = inputHasher();
-            for await (const part of nodeInputs(node))
-              hash.update(JSON.stringify([part.text, part.startLine, part.endLine]));
-            digest = hash.digest('hex');
-          }
-          if (!previous.endsWith(`:${digest}`)) return false;
-          input.contentHash = `${baseHash}:${digest}`;
+          if (movable && !sameBase) return false;
+          const current = await inputsDigest();
+          if (!previous.endsWith(`:${current}`)) return false;
+          input.contentHash = `${baseHash}:${current}`;
           return true;
         };
-        return { input, node, baseHash, matchesHash };
+        return { input, node, baseHash, matchesHash, movable, inputsDigest };
       });
       let pending = checks;
       if (options.revalidateStoredInputs) {
@@ -510,23 +540,21 @@ export async function runEmbeddingJob(
         prepareInputValidation,
         inputs: () => nodeInputs(node),
       }));
+      if (options.reuse instanceof VectorStore && options.reuse !== store) {
+        const requests = [];
+        // Expand at most one node at a time within the unit's scratch budget.
+        for (const { input, node, baseHash, movable, inputsDigest } of pending) {
+          if (!movable || reusableNodes.has(node.id)) continue;
+          input.contentHash = `${baseHash}:${await inputsDigest()}`;
+          requests.push({ ...input, inputs: () => nodeInputs(node) });
+        }
+        if (requests.length) {
+          const moved = await store.reusableByHash(options.reuse, requests, signal);
+          for (const [id, receipt] of moved) reusableNodes.set(id, receipt);
+        }
+      }
       for (const { input, node, baseHash } of pending)
         if (!reusableNodes.has(node.id)) input.contentHash = baseHash;
-      // The whole-node hash covers normalized text. Splitting raw source first
-      // can shift text between chunks without changing the hash or line ranges.
-      const miss = pending.filter(
-        (p) =>
-          !reusableNodes.has(p.node.id) &&
-          p.node.label !== 'File' &&
-          !needsEmbeddingSource(p.node, config) &&
-          !STRUCTURAL_LABELS.has(p.node.label) &&
-          positionalNodeStem(p.node.id) !== null,
-      );
-      if (miss.length && options.reuse instanceof VectorStore && options.reuse !== store) {
-        const reqs = miss.map(({ input, node }) => ({ ...input, inputs: () => nodeInputs(node) }));
-        for (const [id, r] of await store.reusableByHash(options.reuse, reqs, signal))
-          reusableNodes.set(id, r);
-      }
       const missingInputs = options.revalidateStoredInputs
         ? inputs.filter((input) => !complete.has(input.nodeId))
         : inputs;
@@ -602,17 +630,12 @@ export async function runEmbeddingJob(
           inputsDigest: undefined as string | undefined,
         };
         generated.set(node.id, state);
-        const hash = sourceAware(node) ? inputHasher() : undefined;
+        const { movable } = checks[i];
+        const hash = movable || sourceAware(node) ? inputHasher(input, movable) : undefined;
         try {
           for await (const generatedInput of nodeInputs(node)) {
             if (failed.has(node.id) || abort) break;
-            hash?.update(
-              JSON.stringify([
-                generatedInput.text,
-                generatedInput.startLine,
-                generatedInput.endLine,
-              ]),
-            );
+            hash?.update(generatedInput);
             const bytes = rowBytes(generatedInput.text.length, node.id.length);
             if (
               batch.length &&
@@ -635,7 +658,7 @@ export async function runEmbeddingJob(
           if (!abort || error !== abort) throw error;
         }
         state.ended = !failed.has(node.id) && !abort;
-        if (state.ended) state.inputsDigest = hash?.digest('hex');
+        if (state.ended) state.inputsDigest = hash?.digest();
         if (abort) break;
       }
       if (!abort) await flush();
