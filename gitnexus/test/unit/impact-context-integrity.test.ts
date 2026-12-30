@@ -216,10 +216,10 @@ beforeEach(async () => {
 
 describe('qualified method lookup for the CLI', () => {
   const request = { name: 'Frame.flush', allow_qualified_method: true, file_path: 'frame.ts' };
-  const owner = { ownerId: 'Class:frame.ts:Frame', methodId: 'Method:frame.ts:Frame.flush' };
   const method = {
     ...TARGET,
-    id: owner.methodId,
+    ownerId: 'Class:frame.ts:Frame',
+    id: 'Method:frame.ts:Frame.flush',
     name: 'flush',
     type: 'Method',
     filePath: 'frame.ts',
@@ -227,31 +227,93 @@ describe('qualified method lookup for the CLI', () => {
   const ownershipCalls = () => db.executeParameterized.mock.calls.filter(([, , p]) => p?.ownerName);
 
   it('resolves a unique ownership edge only after an empty literal lookup', async () => {
-    db.executeParameterized
-      .mockResolvedValueOnce([])
-      .mockResolvedValueOnce([owner])
-      .mockResolvedValueOnce([method]);
+    db.executeParameterized.mockResolvedValueOnce([]).mockResolvedValueOnce([method]);
     const result = await context(request);
-    expect(result.symbol.uid).toBe(owner.methodId);
+    expect(result.symbol.uid).toBe(method.id);
     expect(ownershipCalls()[0][2]).toMatchObject({
       ownerName: 'Frame',
-      methodName: 'flush',
+      symName: 'flush',
       filePath: 'frame.ts',
     });
   });
 
-  it('does not guess between duplicate methods or owners', async () => {
+  it('reports the candidate UIDs for overloads and owners with the same name', async () => {
     for (const other of [
-      { ...owner, methodId: 'overload' },
-      { ownerId: 'Class:other.ts:Frame', methodId: 'other' },
-      { ownerId: 'Struct:frame.ts:Frame', methodId: 'other' },
-      { ownerId: 'Trait:frame.ts:Frame', methodId: 'Function:frame.ts:Frame.flush' },
+      { ...method, id: 'Method:frame.ts:Frame.flush#1', startLine: 7 },
+      {
+        ...method,
+        id: 'Method:other/frame.ts:Frame.flush',
+        ownerId: 'Struct:other/frame.ts:Frame',
+        filePath: 'other/frame.ts',
+      },
+      {
+        ...method,
+        id: 'Function:frame.ts:Frame.flush',
+        ownerId: 'Trait:frame.ts:Frame',
+        type: 'Function',
+      },
     ]) {
-      db.executeParameterized.mockResolvedValueOnce([]).mockResolvedValueOnce([owner, other]);
+      db.executeParameterized.mockResolvedValueOnce([]).mockResolvedValueOnce([method, other]);
       const result = await context(request);
-      expect(result.error).toContain('not found');
+      expect(result).toMatchObject({ status: 'ambiguous', totalCandidates: 2 });
+      expect(result.message).toContain('Frame.flush');
+      expect(result.message).toContain('Use --uid or --file to disambiguate.');
+      expect(result.candidates).toEqual(
+        expect.arrayContaining(
+          [method, other].map(({ id, filePath, type }) =>
+            expect.objectContaining({ uid: id, filePath, kind: type }),
+          ),
+        ),
+      );
       expect(result.symbol).toBeUndefined();
     }
+  });
+
+  it('counts the same distinct ownership pairs as the bounded candidate page', async () => {
+    const page = Array.from({ length: 20 }, (_, i) => ({ ...method, id: method.id + '#' + i }));
+    db.executeParameterized
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce(page)
+      .mockResolvedValueOnce([{ total: 31 }]);
+    const result = await context(request);
+    expect(result).toMatchObject({
+      status: 'ambiguous',
+      totalCandidates: 31,
+      candidatesTruncated: true,
+    });
+    expect(result.candidates).toHaveLength(20);
+    const [window, count] = ownershipCalls();
+    expect(count[2]).toEqual(window[2]);
+    for (const [, query] of [window, count]) {
+      expect(query).toContain('HAS_METHOD');
+      expect(query).toContain('DISTINCT');
+      expect(query).toContain('$filePath');
+    }
+    expect(count[1]).toContain('COUNT(*)');
+  });
+
+  it('keeps a lower bound when the ownership count fails', async () => {
+    const page = Array.from({ length: 20 }, (_, i) => ({ ...method, id: method.id + '#' + i }));
+    db.executeParameterized
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce(page)
+      .mockRejectedValueOnce(new Error('count failed'));
+    expect(await context(request)).toMatchObject({
+      status: 'ambiguous',
+      totalCandidates: 20,
+      totalIsLowerBound: true,
+    });
+  });
+
+  it('rejects invalid owner identities and surfaces ownership query errors', async () => {
+    db.executeParameterized
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([method, { ...method, ownerId: BAD }]);
+    expectIntegrityError(await context(request));
+    db.executeParameterized
+      .mockResolvedValueOnce([])
+      .mockRejectedValueOnce(new Error('ownership failed'));
+    await expect(context(request)).rejects.toThrow('ownership failed');
   });
 
   it('preserves literal names, explicit UIDs and database failures', async () => {
@@ -260,6 +322,10 @@ describe('qualified method lookup for the CLI', () => {
     rows.target = [];
     expect((await context({ ...request, uid: 'missing' })).error).toContain('not found');
     expect((await context({ name: request.name })).error).toContain('not found');
+    for (const name of ['flush', 'Frame.', '.flush', 'pkg.Frame.flush']) {
+      expect((await context({ ...request, name })).error).toContain('not found');
+    }
+    expect((await context({ ...request, kind: 'Function' })).error).toContain('not found');
     failedSeam = 'target';
     await expect(context(request)).rejects.toThrow('ordinary unavailable query');
     expect(ownershipCalls()).toHaveLength(0);
