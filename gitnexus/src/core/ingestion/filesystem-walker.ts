@@ -10,6 +10,7 @@ import {
 import fs from 'fs/promises';
 import { readdir } from 'node:fs';
 import path from 'path';
+import { resolveGlobRoot } from './utils/glob-root.js';
 import { glob, globIterate } from 'glob';
 import { createIgnoreFilter } from '../../config/ignore-service.js';
 import { mapConcurrent } from '../../lib/utils.js';
@@ -141,20 +142,22 @@ export const walkRepositoryPaths = async (
   const requireCompleteEnumeration =
     options.failOnEnumerationError === true || options.onPathsDiscovered !== undefined;
   let enumerationError: NodeJS.ErrnoException | undefined;
+  const globRoot = await resolveGlobRoot(repoPath);
 
   const patterns = indexableGlobPatterns(includeDotDirs);
   // A listed dot directory may be absent from this repo; glob still reads its
   // root-level pattern, and that ENOENT means "no files", not lost metadata.
-  const optionalRoots = new Set(includeDotDirs.map((dir) => path.resolve(repoPath, dir)));
-  const isAbsentListedRoot = (directory: unknown, error: NodeJS.ErrnoException): boolean =>
-    (error.code === 'ENOENT' && optionalRoots.has(path.resolve(repoPath, String(directory)))) ||
+  // glob reads directories under globRoot, so the comparison uses it too.
+  const optionalRoots = new Set(includeDotDirs.map((dir) => path.resolve(globRoot, dir)));
+  const isAbsentListedRoot = (directory: string, error: NodeJS.ErrnoException): boolean =>
+    (error.code === 'ENOENT' && optionalRoots.has(path.resolve(globRoot, directory))) ||
     // A dotfile can share a listed directory's name. Glob probes it as a
     // directory; ENOTDIR means no matching subtree, not an unreadable one.
-    (error.code === 'ENOTDIR' && includeDotDirs.includes(path.basename(String(directory))));
+    (error.code === 'ENOTDIR' && includeDotDirs.includes(path.basename(directory)));
 
   const candidates = (
     await glob(patterns, {
-      cwd: repoPath,
+      cwd: globRoot,
       nodir: true,
       dot: false,
       ignore: includeDotDirs.length > 0 ? dotDirectoryIgnoreFilter(ignoreFilter) : ignoreFilter,
@@ -301,7 +304,7 @@ export const countScanCandidates = async (
   const includeDotDirs = normalizeIncludeDotDirs(options.includeDotDirs ?? getIncludeDotDirs());
   let count = 0;
   for await (const _ of globIterate(indexableGlobPatterns(includeDotDirs), {
-    cwd: repoPath,
+    cwd: await resolveGlobRoot(repoPath),
     nodir: true,
     dot: false,
     ignore: includeDotDirs.length > 0 ? dotDirectoryIgnoreFilter(ignoreFilter) : ignoreFilter,

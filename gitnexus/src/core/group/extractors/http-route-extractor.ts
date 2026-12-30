@@ -2,6 +2,7 @@ import { inSeries } from '../../../lib/utils.js';
 import * as path from 'node:path';
 import { glob } from 'glob';
 import Parser from 'tree-sitter';
+import { resolveGlobRoot } from '../../ingestion/utils/glob-root.js';
 import { createIgnoreFilter } from '../../../config/ignore-service.js';
 import type { ContractExtractor, CypherExecutor } from '../contract-extractor.js';
 import type { ExtractedContract, RepoHandle } from '../types.js';
@@ -1032,7 +1033,7 @@ export class HttpRouteExtractor implements ContractExtractor {
     // default behaviour is preserved (#1185).
     const ignoreFilter = await createIgnoreFilter(repoPath);
     return glob(HTTP_SCAN_GLOB, {
-      cwd: repoPath,
+      cwd: await resolveGlobRoot(repoPath),
       ignore: ignoreFilter,
       nodir: true,
     });
