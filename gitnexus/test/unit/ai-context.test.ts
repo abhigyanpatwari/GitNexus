@@ -7,8 +7,8 @@ import {
   generateGitNexusContent,
   refreshBaseRefLine,
   refreshStatsLine,
-  markdownSafeBranch,
-} from '../../src/cli/ai-context.js';
+} from '../../src/instructions/ai-context.js';
+import { markdownSafeBranch } from '../../src/instructions/tool-usage-policy.js';
 import { _captureLogger } from '../../src/core/logger.js';
 
 const checkoutGuidance =

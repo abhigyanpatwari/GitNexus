@@ -4,6 +4,7 @@ import { access, cp, mkdir, readFile, symlink, writeFile } from 'node:fs/promise
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { scanSourceImports } from '../../tools/import-graph/source-import-graph.js';
 import { setupMiniRepo } from '../helpers/mini-repo.js';
 import { createTempDir } from '../helpers/test-db.js';
 import { analyzeRuntime, PACKAGE_ROOT } from '../helpers/parse-identity-runtime.js';
@@ -32,7 +33,13 @@ describe('automatic parser identity in the installed distribution', () => {
           timeout: 120_000,
           maxBuffer: 8 * 1024 * 1024,
         }),
-      ) as Array<{ filename: string }>;
+      ) as Array<{ filename: string; files: { path: string }[] }>;
+      const shipped = new Set(packed[0].files.map((file) => file.path));
+      const { files, unresolved } = scanSourceImports(path.join(PACKAGE_ROOT, 'src'));
+      expect(unresolved).toEqual([]);
+      for (const file of files) {
+        if (file.startsWith('../')) expect(shipped.has(file.slice(3)), file).toBe(true);
+      }
       execFileSync('tar', [
         '-xzf',
         path.join(artifacts.dbPath, packed[0].filename),

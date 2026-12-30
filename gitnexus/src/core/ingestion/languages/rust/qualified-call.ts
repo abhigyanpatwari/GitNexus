@@ -39,8 +39,8 @@ import {
 import type { ImportResolutionWorkspace } from '../../scope-resolution/contract/scope-resolver.js';
 import { rustRestrictionAdmits, rustWildcardCollisionNamespaces } from './simple-hooks.js';
 import { rustModuleLocations } from './module-tree.js';
+import { rustInlineScopePath } from './module-layout.js';
 import {
-  rustInlineScopePath,
   rustMacroFactsOf,
   rustModuleScope,
   rustNamedImports,

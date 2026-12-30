@@ -473,7 +473,12 @@ const FILESYSTEM = [
   // skips itself where chmod cannot block a delete, so run it everywhere.
   'test/unit/parsedfile-store.test.ts',
   'test/integration/filesystem-walker.test.ts',
+  // A repository root reached through a link (#4851): a directory junction on
+  // Windows, a directory symlink elsewhere. glob does not walk `**` into a
+  // link, so the scan starts from the real path.
+  'test/unit/filesystem-walker-linked-root.test.ts',
   'test/integration/analyze-directory-symlinks.test.ts',
+  'test/integration/analyze-linked-root.test.ts',
   'test/integration/watch-filesystem.test.ts',
   'test/unit/watch-external-config.test.ts',
   'test/integration/server-route-hook-config.test.ts',

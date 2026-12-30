@@ -30,6 +30,7 @@ import {
   withImpactAgentDefaults,
 } from '../mcp/impact-agent-output.js';
 import { resolveMcpMaxTokens } from '../mcp/output-budget.js';
+import { formatCompactContext } from './compact-context.js';
 
 let _backend: LocalBackend | null = null;
 
@@ -268,6 +269,7 @@ export async function queryCommand(
 export async function contextCommand(
   name: string,
   options?: {
+    compact?: boolean;
     repo?: string;
     branch?: string;
     file?: string;
@@ -276,26 +278,40 @@ export async function contextCommand(
     content?: boolean;
   },
 ): Promise<void> {
+  const uid = options?.uid?.trim() || undefined;
   // Reject a `--`-prefixed uid swallowed from a following flag (see impactCommand).
-  if (options?.uid?.startsWith('--')) {
+  if (uid?.startsWith('--')) {
     cliErrorKey('tool.usage.context');
     process.exit(1);
   }
-  if (!name?.trim() && !options?.uid) {
+  if (!name?.trim() && !uid) {
     cliErrorKey('tool.usage.context');
     process.exit(1);
   }
 
   const limit = parseLimit(options?.limit);
   const backend = await getBackend();
+  const singleRepo = !options?.repo?.startsWith('@');
   const result = await callToolOrError(backend, 'context', {
     name: name || undefined,
-    uid: options?.uid,
+    ...(singleRepo && !uid && name?.includes('.') ? { allow_qualified_method: true } : {}),
+    uid,
     file_path: options?.file,
     include_content: options?.content ?? false,
     repo: await resolveRepoOption(options?.repo),
     branch: options?.branch,
   });
+  // Explicit source requests, group replies, errors and ambiguity keep the full contract.
+  if (
+    singleRepo &&
+    options?.compact &&
+    !options.content &&
+    result.status === 'found' &&
+    !result.error
+  ) {
+    output(result, (data) => formatCompactContext(data, limit ?? 3));
+    return;
+  }
   if (limit !== undefined) {
     // Bound every array-valued category under incoming/outgoing (calls, accesses,
     // imports, extends, uses, …) — categorize() buckets by relType, so the prior

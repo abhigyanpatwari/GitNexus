@@ -12,7 +12,7 @@ const {
 } = vi.hoisted(() => {
   const runFullAnalysisMock = vi.fn();
   const generateAIContextFilesMock = vi.fn<
-    typeof import('../../src/cli/ai-context.js').generateAIContextFiles
+    typeof import('../../src/instructions/ai-context.js').generateAIContextFiles
   >(async () => ({ files: [] as string[] }));
   const generateSkillFilesMock = vi.fn(async () => ({
     skills: [{ name: 'c', label: 'Community', symbolCount: 1, fileCount: 1 }],
@@ -52,7 +52,7 @@ vi.mock('../../src/core/run-analyze.js', () => ({
   runFullAnalysis: runFullAnalysisMock,
 }));
 
-vi.mock('../../src/cli/ai-context.js', () => ({
+vi.mock('../../src/instructions/ai-context.js', () => ({
   generateAIContextFiles: generateAIContextFilesMock,
   refreshBaseRefLine: refreshBaseRefLineMock,
   refreshStatsLine: refreshStatsLineMock,

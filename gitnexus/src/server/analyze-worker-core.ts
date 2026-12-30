@@ -18,7 +18,7 @@ import { projectAnalysisPhaseProgress } from '../core/analysis-progress.js';
 // `analyze-worker.ts` entry module: importing it from the entry made this
 // module depend on the very module that depends on it (#cycle). Erased at
 // runtime either way; this way the graph is acyclic too.
-import type { WorkerMessage, ContinueMessage } from './analyze-worker-protocol.js';
+import type { WorkerMessage, ContinueMessage } from '../core/analyze-worker-protocol.js';
 import type { AnalyzerRunnerIdentity } from '../storage/repo-manager.js';
 import { projectAnalyzeResultForIpc } from './analyze-worker-ipc.js';
 import { projectPreparedAnalysisHandoff } from '../core/analysis-phase-supervisor.js';
