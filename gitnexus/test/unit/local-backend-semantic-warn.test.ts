@@ -338,6 +338,24 @@ describe('LocalBackend.semanticSearch — missing-stack warning (#2372)', () => 
     }
   });
 
+  it.each(['File does not exist', 'Executable does not exist', 'Symbol not found'])(
+    'reports a failed legacy probe for a non-schema error: %s',
+    async (message) => {
+      executeQueryMock.mockRejectedValue(new Error(message));
+      const degraded = { semanticFailed: false };
+      const cap = _captureLogger();
+      try {
+        expect(await callSemanticSearch(new LocalBackend(), degraded)).toEqual([]);
+        expect(degraded.semanticFailed).toBe(true);
+        expect(cap.records()).toContainEqual(
+          expect.objectContaining({ category: 'unexpected-error' }),
+        );
+      } finally {
+        cap.restore();
+      }
+    },
+  );
+
   it('logs once when the embedding table is missing (#3372)', async () => {
     executeQueryMock.mockRejectedValue(
       new Error('Binder exception: Table CodeEmbedding does not exist.'),

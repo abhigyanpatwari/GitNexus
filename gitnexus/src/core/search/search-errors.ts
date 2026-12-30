@@ -1,5 +1,17 @@
+/** Preserve a failed checkout's category without passing native error details to HTTP callers. */
+export class VectorExtensionLoadError extends Error {
+  readonly category: string;
+
+  constructor(reason: unknown) {
+    super('Published VECTOR extension could not load');
+    const category = classifySemanticSearchError(reason);
+    this.category = category === 'unexpected-error' ? 'vector-extension-unavailable' : category;
+  }
+}
+
 /** Classify semantic failures without exposing the error message, stack, or cause. */
 export function classifySemanticSearchError(err: unknown): string {
+  if (err instanceof VectorExtensionLoadError) return err.category;
   if (!(err instanceof Error) && typeof err !== 'string') return 'unexpected-error';
   const name = err instanceof Error ? err.name : '';
   const msg = err instanceof Error ? err.message : err;
@@ -42,13 +54,11 @@ export function classifySemanticSearchError(err: unknown): string {
  * then learn to ignore). Real failures (timeouts, locks, native faults) do.
  */
 export function isBenignMissingTableError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err ?? '');
-  // The `not (defined|found)` arm is scoped to a schema object (table/label/
-  // rel/column/property), mirroring lbug-adapter's isMissingColumnError
-  // (`/(table|column|property).*not found/i`): an unscoped "not found" matched
-  // operation failures like `rg: not found` (ripgrep absent) or `Symbol not
-  // found`, which this helper would then silently demote to `debug` (#2283).
-  return /does not exist|no such (table|label|rel)|unknown (table|label)|(table|label|rel|column|property)[^\n]*\bnot (defined|found)\b/i.test(
+  const msg = err instanceof Error ? err.message : err;
+  if (typeof msg !== 'string') return false;
+  // A missing file, executable, or symbol is an operational failure (#2283).
+  if (/\b(no such (table|label|rel)|unknown (table|label))\b/i.test(msg)) return true;
+  return /\b(table|label|rel|column|property)\b[^\n]*\b(does not exist|not defined|not found)\b/i.test(
     msg,
   );
 }

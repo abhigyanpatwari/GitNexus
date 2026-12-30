@@ -4273,8 +4273,7 @@ export class LocalBackend {
     if (ftsQueryErrors) {
       // tri-review NEW-5: these strings are already classified non-benign by
       // classifyFtsQueryError — do NOT route them through logQueryError,
-      // whose own broader, unanchored isBenignMissingTableError regex (any
-      // "does not exist" substring, anywhere) could disagree and silently
+      // whose isBenignMissingTableError check could disagree and silently
       // demote an already-flagged real error to debug, undercutting the
       // severity signal this classification exists to preserve.
       for (const err of ftsQueryErrors) {

@@ -36,6 +36,7 @@ import {
 } from '../../src/core/embeddings/vector-generation-search.js';
 import { embeddingVectorIdentity } from '../../src/core/embeddings/embedding-job-identity.js';
 import { _captureLogger } from '../../src/core/logger.js';
+import { classifySemanticSearchError } from '../../src/core/search/search-errors.js';
 import { VECTOR_STORE_SCHEMA } from '../../src/core/lbug/vector-store.js';
 
 const MIB = 1024 * 1024;
@@ -139,6 +140,20 @@ describe('published vector reader (#4807)', () => {
     });
     expect(embed).toHaveBeenCalledOnce();
     expect(mocks.executeParameterized.mock.calls[1][1]).toContain('QUERY_VECTOR_INDEX');
+  });
+
+  it('preserves a rejected checkout category without exposing its details', async () => {
+    mocks.ensureVectorExtension.mockRejectedValueOnce(
+      new Error('Connection pool exhausted: timed out at private-path', {
+        cause: new Error('private-cause'),
+      }),
+    );
+    const failure = await search().catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(Error);
+    expect(classifySemanticSearchError(failure)).toBe('timeout');
+    expect((failure as Error).message).not.toContain('private-path');
+    expect((failure as Error).cause).toBeUndefined();
+    expect(embed).not.toHaveBeenCalled();
   });
 
   it.each(['unavailable', 'rejected'])(
