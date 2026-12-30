@@ -53,6 +53,7 @@ export const PARSE_CACHE_PACKAGE_INPUTS = [
   'tree-sitter',
   'node-gyp-build',
   'js-yaml',
+  'jsonc-parser',
   'smol-toml',
   'fast-xml-parser',
   'glob',

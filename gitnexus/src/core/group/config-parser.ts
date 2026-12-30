@@ -34,6 +34,7 @@ const DEFAULT_DETECT = {
   graphql: false,
   grpc: true,
   thrift: true,
+  consul: false,
   dubbo: false,
   topics: true,
   socketio: false,
@@ -72,6 +73,25 @@ function parseDetect(rawDetect: unknown) {
     }
   });
   return detect;
+}
+
+function parseConsulServices(input: unknown, members: Set<string>): Record<string, string> {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error('consul_services must map service names to group members');
+  }
+  const services: Record<string, string> = Object.create(null);
+  for (const [name, member] of Object.entries(input)) {
+    if (
+      !name.trim() ||
+      name !== name.trim() ||
+      typeof member !== 'string' ||
+      !members.has(member)
+    ) {
+      throw new Error(`Invalid consul_services entry for "${name}": expected a group member path`);
+    }
+    services[name] = member;
+  }
+  return services;
 }
 
 function parseServerOrigins(input: unknown, repos: Record<string, string>) {
@@ -167,6 +187,9 @@ export function parseGroupConfig(yamlContent: string): GroupConfig {
   const packages = (raw.packages as Record<string, Record<string, string>>) || {};
 
   return {
+    ...(raw.consul_services === undefined
+      ? {}
+      : { consul_services: parseConsulServices(raw.consul_services, repoPaths) }),
     ...(raw.socketio_servers === undefined
       ? {}
       : { socketio_servers: parseServerOrigins(raw.socketio_servers, repos) }),

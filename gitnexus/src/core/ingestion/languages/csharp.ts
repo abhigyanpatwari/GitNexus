@@ -10,6 +10,7 @@ import { CSHARP_INVOCABLE_FIELD_QUERIES, skipEventHandlerDefinition } from './cs
 import { SupportedLanguages } from 'gitnexus-shared';
 import { collectExtensionFacts } from './csharp/extension-facts.js';
 import { preprocessCsharpConditionalDirectives } from './csharp/conditional-directive-preprocess.js';
+import { csharpConsulConfig, csharpConsulEndpoints } from './csharp/consul.js';
 import { csharpTupleOverride } from './csharp/tuple-overrides.js';
 import { withCsharpConstructorIds } from './csharp/constructor-signatures.js';
 import { csharpRenameProvider } from './csharp/rename.js';
@@ -171,6 +172,8 @@ export const csharpProvider = defineLanguage({
   overrideSignature: csharpTupleOverride,
   rename: csharpRenameProvider,
   id: SupportedLanguages.CSharp,
+  consulConfig: csharpConsulConfig,
+  consulEndpoints: csharpConsulEndpoints,
   isResolutionConfigFile: isCsharpResolutionConfigFile,
   extensions: ['.cs'],
   // Same-namespace types are visible without a `using`, so no IMPORTS edge

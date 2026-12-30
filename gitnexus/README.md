@@ -422,6 +422,48 @@ The list defaults to empty. Aliases match by name across the group for `get`, `p
 `patch` and `delete` calls with a string or template literal. Choose names that are specific
 to HTTP clients to avoid counting unrelated calls. Built-in client detection still applies.
 
+Enable Consul discovery in the group's `group.yaml`. Optionally map a service
+name to a member key under `repos` when registration happens outside the codebase
+or several members register the same name.
+
+```yaml
+detect:
+  consul: true
+consul_services:
+  user-service: users
+```
+
+With `using Consul;`, group sync recognizes C# parameters and fields typed as
+`IConsulClient` or `ConsulClient`. It matches literal names in Health or Catalog
+lookups (`Service` or `ServiceAsync`) with the `Name` in an inline
+`AgentServiceRegistration` passed to `Agent.ServiceRegister`. An explicit mapping
+overrides other registrations for that name. Without a matching registration
+in the mapped member, the link ends at the service with no provider source file.
+The link represents a discovery lookup. Runtime names and HTTP routes are outside this scan.
+
+When Consul detection is enabled, group sync also treats calls such as
+`_serviceDiscovery.GetServiceUrlAsync("user-service")` on an `IServiceDiscovery`
+field or parameter as lookups. This convention works without a local Consul
+import. A matching registration or `consul_services` entry supplies the provider.
+
+For named HTTP clients, group sync pairs
+`services.AddHttpClient("payments").AddServiceDiscovery()` on an `IServiceCollection`
+with `factory.CreateClient("payments")` on an `IHttpClientFactory`. Use typed fields or parameters. The registration and use can be in
+different files within the same group member. Matching assumes each client
+name refers to one service across that member.
+
+Service names can also come from a literal `const string` in the enclosing class
+or block, or a direct `IConfiguration` lookup such as
+`client.Health.Service(config["ServiceUrls:Billing"])`. For example, the nearest
+ancestor `appsettings.json` can contain `{"ServiceUrls":{"Billing":"payments"}}`.
+Only logical service identifiers in this section are used. URLs, environment
+overrides and computed expressions are outside this scan. Settings files over
+1 MiB are skipped.
+
+For Consul KV, `client.KV.Get("services/payments")` counts as a lookup for
+`payments`. This assumes the `services/<name>` convention. Nested keys and
+other prefixes are ignored.
+
 Socket.IO detection is opt-in. In the group's `group.yaml`, map the JavaScript or TypeScript
 server source file (group member path + repo-relative file) to its public origin:
 

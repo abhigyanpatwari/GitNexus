@@ -36,6 +36,7 @@ import { HttpRouteExtractor } from './extractors/http-route-extractor.js';
 import { GraphqlExtractor } from './extractors/graphql-extractor.js';
 import { GrpcExtractor } from './extractors/grpc-extractor.js';
 import { ThriftExtractor } from './extractors/thrift-extractor.js';
+import { ConsulExtractor } from './extractors/consul-extractor.js';
 import { DubboExtractor } from './extractors/dubbo-extractor.js';
 import { TopicExtractor } from './extractors/topic-extractor.js';
 import { SocketIOExtractor } from './extractors/socketio-extractor.js';
@@ -402,6 +403,7 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
         [config.detect.graphql === true, graphqlEx],
         [config.detect.grpc, grpcEx],
         [config.detect.thrift, thriftEx],
+        [config.detect.consul === true, new ConsulExtractor(config.consul_services)],
         [config.detect.dubbo === true, dubboEx],
         [config.detect.topics, topicEx],
         [config.detect.socketio === true, socketioEx],

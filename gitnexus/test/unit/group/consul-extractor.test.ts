@@ -1,0 +1,174 @@
+import { expect, it } from 'vitest';
+import Parser from 'tree-sitter';
+import CSharp from 'tree-sitter-c-sharp';
+import {
+  csharpConsulConfig,
+  csharpConsulEndpoints,
+} from '../../../src/core/ingestion/languages/csharp/consul.js';
+
+const parser = new Parser();
+parser.setLanguage(CSharp);
+
+function endpoints(body: string, type = 'IConsulClient') {
+  const tree = parser.parse(`
+    using Consul;
+    class OrderClient {
+      void Pay(${type} client, string name) {
+        ${body}
+      }
+    }
+  `);
+  expect(tree.rootNode.hasError).toBe(false);
+  return csharpConsulEndpoints(tree);
+}
+
+it.each(['Health.Service', 'Health.ServiceAsync', 'Catalog.Service', 'Catalog.ServiceAsync'])(
+  'recognizes a literal Consul %s lookup',
+  (method) => {
+    expect(endpoints(`client.${method}("payment-service");`)).toEqual([
+      { serviceName: 'payment-service', role: 'consumer' },
+    ]);
+  },
+);
+
+it('ignores an unrelated client with the same method names', () => {
+  expect(endpoints('client.Health.Service("payment-service");', 'OtherClient')).toEqual([]);
+});
+
+it('skips dynamic names, comments and registrations with only an ID', () => {
+  expect(
+    endpoints(`
+    // client.Health.Service("payment-service");
+    client.Health.Service(name);
+    client.Catalog.Service($"payment-{name}");
+    client.Agent.ServiceRegister(new AgentServiceRegistration { ID = "payment-service" });
+  `),
+  ).toEqual([]);
+});
+
+it('resolves fields in their declaring class and respects local shadowing', () => {
+  const tree = parser.parse(`
+    using Consul;
+    class Orders {
+      private readonly IConsulClient _client;
+      public Orders(IConsulClient client) { _client = client; }
+      void Lookup() { _client.Catalog.Service("catalog"); }
+      void Shadow(OtherClient _client) {
+        _client.Health.Service("wrong-parameter");
+        this._client.Health.Service("explicit");
+      }
+      void Local() {
+        var _client = new OtherClient();
+        _client.Health.Service("wrong-local");
+      }
+    }
+    class Unrelated {
+      private OtherClient _client;
+      void Lookup() { _client.Health.Service("wrong-class"); }
+    }
+  `);
+  expect(tree.rootNode.hasError).toBe(false);
+  expect(csharpConsulEndpoints(tree)).toEqual([
+    { serviceName: 'catalog', role: 'consumer' },
+    { serviceName: 'explicit', role: 'consumer' },
+  ]);
+});
+
+it('recognizes a typed discovery parameter and ignores dynamic service names', () => {
+  expect(
+    endpoints(
+      `
+    client.GetServiceUrlAsync("payments");
+    client.GetServiceUrlAsync(name);
+    client.Health.Service("unrelated");
+  `,
+      'IServiceDiscovery',
+    ),
+  ).toEqual([{ serviceName: 'payments', role: 'consumer' }]);
+});
+
+it('keeps discovery fields distinct from shadowing parameters and lookalike APIs', () => {
+  const tree = parser.parse(`
+    class Orders {
+      private readonly IServiceDiscovery _discovery;
+      void Lookup(OtherClient _discovery) {
+        _discovery.GetServiceUrlAsync("wrong");
+        this._discovery.GetServiceUrlAsync("orders");
+      }
+    }
+  `);
+  expect(tree.rootNode.hasError).toBe(false);
+  expect(csharpConsulEndpoints(tree)).toEqual([{ serviceName: 'orders', role: 'consumer' }]);
+  expect(endpoints('client.GetServiceUrlAsync("wrong");')).toEqual([]);
+});
+
+it('collects only typed factory calls and explicitly discovery-enabled clients', () => {
+  const tree = parser.parse(`
+    class Startup {
+      void Configure(IServiceCollection services, Other other, string dynamicName) {
+        services.AddHttpClient("payments").AddServiceDiscovery();
+        services.AddHttpClient("ordinary");
+        services.AddHttpClient(dynamicName).AddServiceDiscovery();
+        other.AddHttpClient("wrong").AddServiceDiscovery();
+      }
+      void Use(IHttpClientFactory factory, Other other, string dynamicName) {
+        factory.CreateClient("payments");
+        factory.CreateClient(dynamicName);
+        other.CreateClient("wrong");
+      }
+    }
+  `);
+  expect(tree.rootNode.hasError).toBe(false);
+  const clients = { registrations: new Set<string>(), lookups: new Set<string>() };
+  expect(csharpConsulEndpoints(tree, clients)).toEqual([]);
+  expect([...clients.registrations]).toEqual(['payments']);
+  expect([...clients.lookups]).toEqual(['payments']);
+});
+
+it('resolves constant fields and block-local strings without leaking shadowed names', () => {
+  const tree = parser.parse(`
+    using Consul;
+    class Orders {
+      private const string ServiceName = "payments";
+      void Load(IConsulClient client) {
+        const string Other = "users";
+        client.Health.Service(ServiceName);
+        client.Catalog.Service(Other);
+        { const string ServiceName = "inventory"; client.Health.Service(ServiceName); }
+      }
+      void Ignore(IConsulClient client, string ServiceName) {
+        client.Health.Service(ServiceName);
+        var other = "dynamic";
+        client.Health.Service(other);
+      }
+    }
+  `);
+  expect(tree.rootNode.hasError).toBe(false);
+  expect(csharpConsulEndpoints(tree).map((e) => e.serviceName)).toEqual([
+    'payments',
+    'users',
+    'inventory',
+  ]);
+});
+
+it('only treats services/<name> keys on Consul KV as discovery', () => {
+  expect(
+    endpoints(`
+    client.KV.Get("services/users");
+    client.KV.Get("services/users/password");
+    client.KV.Get("credentials/users");
+    client.KV.Get("services/");
+    client.KV.Get(name);
+  `),
+  ).toEqual([{ serviceName: 'users', role: 'consumer' }]);
+  expect(endpoints('client.KV.Get("services/wrong");', 'OtherClient')).toEqual([]);
+});
+
+it('reads only service identifiers under ServiceUrls and skips malformed settings', () => {
+  const settings = csharpConsulConfig.readSettings(`{
+    "ServiceUrls": { "Billing": "payments", "External": "https://example.com/pay", "Port": 5000 },
+    "Other": { "Key": "private" }
+  }`);
+  expect([...settings]).toEqual([['serviceurls:billing', 'payments']]);
+  expect(csharpConsulConfig.readSettings('{"ServiceUrls":{"Billing":"payments"}').size).toBe(0);
+});

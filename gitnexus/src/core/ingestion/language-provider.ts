@@ -364,7 +364,21 @@ export interface RouteRetention {
   inheritance(capture: SharedSpringType): SharedSpringType | undefined;
 }
 
+export interface DiscoveryClients {
+  settings?: ReadonlyMap<string, string>;
+  registrations: Set<string>;
+  lookups: Set<string>;
+}
+
 interface LanguageProviderConfig {
+  readonly consulConfig?: {
+    filename: string;
+    readSettings(content: string): ReadonlyMap<string, string>;
+  };
+  readonly consulEndpoints?: (
+    tree: Parser.Tree,
+    clients: DiscoveryClients,
+  ) => Array<{ serviceName: string; role: 'consumer' | 'provider' }>;
   /** Source-level endpoints used by opt-in Socket.IO group contract extraction. */
   readonly socketIoEndpoints?: (
     tree: Parser.Tree,
