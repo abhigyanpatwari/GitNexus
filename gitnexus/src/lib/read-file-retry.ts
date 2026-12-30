@@ -1,4 +1,4 @@
-import fs from 'fs/promises';
+import fs from 'node:fs/promises';
 
 // A file saved just before an analyze run can be briefly locked by a scanner,
 // sync client or editor on Windows. Retry those transient errors before giving
