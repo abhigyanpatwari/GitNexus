@@ -687,6 +687,52 @@ describe('/api/search search-lane degradation', () => {
     },
   );
 
+  it.each([true, false])(
+    'keeps keyword hits and reports a failed semantic search (enrich: %s)',
+    async (enrich) => {
+      const log = _captureLogger();
+      try {
+        mocks.search.mockResolvedValue({
+          results: [{ filePath: 'keyword.ts', score: 2, rank: 1 }],
+          ftsAvailable: true,
+        });
+        mocks.semanticSearch.mockRejectedValueOnce(
+          new Error('VECTOR extension unavailable at private-path', {
+            cause: new Error('private-cause'),
+          }),
+        );
+        const { body } = await invoke('/api/search', {}, { mode: 'hybrid', enrich });
+        expect(body.results).toContainEqual(
+          expect.objectContaining({ filePath: 'keyword.ts', sources: ['bm25'] }),
+        );
+        expect(body.warning).toMatch(/semantic search failed/i);
+        expect(log.records()).toContainEqual(
+          expect.objectContaining({
+            category: 'vector-extension-unavailable',
+            msg: 'HTTP search semantic lane failed',
+          }),
+        );
+        expect(JSON.stringify(body) + log.text()).not.toMatch(/private-path|private-cause/);
+
+        mocks.semanticSearch.mockResolvedValueOnce([]);
+        const healthy = await invoke('/api/search', {}, { mode: 'hybrid', enrich });
+        expect(healthy.body.warning).toBeUndefined();
+      } finally {
+        log.restore();
+      }
+    },
+  );
+
+  it('reports both failed search lanes without promising keyword results', async () => {
+    mocks.search.mockRejectedValueOnce(new Error('connection reset'));
+    mocks.semanticSearch.mockRejectedValueOnce(new Error('vector lookup failed'));
+    const { body } = await invoke('/api/search', {}, { mode: 'hybrid' });
+    expect(body.results).toEqual([]);
+    expect(body.warning).toMatch(/keyword search failed/i);
+    expect(body.warning).toMatch(/semantic search failed/i);
+    expect(body.warning).not.toContain('keyword-only');
+  });
+
   it('reports query failure without exposing the error string or misleading repair advice', async () => {
     const log = _captureLogger();
     try {

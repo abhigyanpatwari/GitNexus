@@ -35,6 +35,7 @@ import {
   searchVectorGeneration,
 } from '../../src/core/embeddings/vector-generation-search.js';
 import { embeddingVectorIdentity } from '../../src/core/embeddings/embedding-job-identity.js';
+import { _captureLogger } from '../../src/core/logger.js';
 import { VECTOR_STORE_SCHEMA } from '../../src/core/lbug/vector-store.js';
 
 const MIB = 1024 * 1024;
@@ -151,18 +152,30 @@ describe('published vector reader (#4807)', () => {
     },
   );
 
-  it('uses the exact fallback when VECTOR cannot load and the index is small', async () => {
-    selectPublication(1);
-    mocks.ensureVectorExtension.mockResolvedValueOnce(false);
-    mocks.executeParameterized.mockResolvedValueOnce([
-      {
-        nodeId: 'Function:app.ts:main',
-        chunkIndex: 0,
-        startLine: 1,
-        endLine: 2,
-        embedding: new Array(1024).fill(0.1),
-      },
-    ]);
-    await expect(search()).resolves.toMatchObject([{ nodeId: 'Function:app.ts:main' }]);
-  });
+  it.each(['unavailable', 'rejected'])(
+    'keeps the exact fallback for a small index when VECTOR is %s',
+    async (state) => {
+      selectPublication(1);
+      if (state === 'unavailable') mocks.ensureVectorExtension.mockResolvedValueOnce(false);
+      else mocks.ensureVectorExtension.mockRejectedValueOnce(new Error('private-load-error'));
+      mocks.executeParameterized.mockResolvedValueOnce([
+        {
+          nodeId: 'Function:app.ts:main',
+          chunkIndex: 0,
+          startLine: 1,
+          endLine: 2,
+          embedding: new Array(1024).fill(0.1),
+        },
+      ]);
+      const log = _captureLogger();
+      try {
+        await expect(search()).resolves.toMatchObject([{ nodeId: 'Function:app.ts:main' }]);
+        const warnings = log.records().filter((r) => r.category === 'vector-extension-unavailable');
+        expect(warnings).toHaveLength(state === 'rejected' ? 1 : 0);
+        expect(log.text()).not.toContain('private-load-error');
+      } finally {
+        log.restore();
+      }
+    },
+  );
 });

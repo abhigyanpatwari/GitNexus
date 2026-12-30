@@ -163,7 +163,16 @@ export async function searchVectorGeneration(
       throw new Error('Published vector identity is unverified');
     const annReady =
       selected.generation.indexKind === 'hnsw' &&
-      (await ensureVectorExtension(dbPath).catch(() => false));
+      (await ensureVectorExtension(dbPath).catch(() => {
+        // The caller reports a failed search. Only a successful fallback hides the rejection.
+        if (selected.generation.chunks <= exactLimit) {
+          logger.warn(
+            { category: 'vector-extension-unavailable' },
+            'Published VECTOR extension could not load. Using bounded exact search.',
+          );
+        }
+        return false;
+      }));
     if (!annReady && selected.generation.chunks > exactLimit) {
       throw new Error(
         'VECTOR extension unavailable and published vectors exceed the exact scan limit',

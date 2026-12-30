@@ -1724,6 +1724,14 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
             ftsAvailable = hybrid.ftsAvailable;
             ftsQueryErrors = hybrid.ftsQueryErrors;
             ftsMissingIndexes = hybrid.ftsMissingIndexes;
+            if (hybrid.semanticErrorCategory) {
+              logger.warn(
+                { category: hybrid.semanticErrorCategory },
+                'HTTP search semantic lane failed',
+              );
+              status.semanticWarning =
+                'Semantic search failed. Results do not include semantic matches.';
+            }
           }
 
           const diagnostics = {
