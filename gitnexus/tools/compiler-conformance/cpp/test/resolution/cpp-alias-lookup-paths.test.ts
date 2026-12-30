@@ -968,6 +968,31 @@ void real() { Real d; d.pick(1); }`,
   });
 });
 
+describe('C++ Unicode identifiers in base overloads', () => {
+  const result = useFixture('cpp-unicode-base-arguments', {
+    'main.cpp': `struct éT {};
+struct Tβ {};
+template<class> struct Box {};
+template<class T> struct B {
+  void first(Box<éT>);
+  void first(int);
+  void last(Box<Tβ>);
+  void last(int);
+};
+using Concrete = B<int>;
+struct D : Concrete {};
+void prefix() { D d; d.first(1); }
+void suffix() { D d; d.last(1); }`,
+  });
+
+  it('selects the integer overload when T is only part of another identifier', () => {
+    expect(callTargets(result())).toEqual([
+      ['prefix', 'Method:main.cpp:B.first#1~int~c:16619u1'],
+      ['suffix', 'Method:main.cpp:B.last#1~int~c:16619u1'],
+    ]);
+  });
+});
+
 describe('C++ forwarding reference factory results', () => {
   const result = useFixture('cpp-forwarding-factory', {
     'main.cpp': `struct Widget { void run() const; };
@@ -1280,6 +1305,35 @@ void pack() { auto x = handle::many<int, double>(); x.m(); }`,
       ['defaults', method],
       ['pack', 'Function:main.cpp:many#0'],
       ['pack', method],
+    ]);
+  });
+});
+
+describe('C++ pointer defaults on factory results', () => {
+  const result = useFixture('cpp-factory-pointer-default', {
+    'main.cpp': `struct Widget { void run(); };
+using Alias = Widget;
+namespace api {
+struct Widget { void run(); };
+template<class T, class U = T*> U make();
+template<class T, class U = T*, class V = U> V chain();
+}
+void direct() { api::make<Widget>()->run(); }
+void stored() { auto x = api::make<Alias>(); x->run(); }
+void nested() { auto x = api::chain<Alias>(); x->run(); }
+void wrong() { auto x = api::make<Alias>(); x.run(); }`,
+  });
+
+  it('keeps the caller’s pointee through aliases and rejects dot access on the pointer', () => {
+    const run = 'Method:main.cpp:Widget.run#0';
+    expect(callTargets(result())).toEqual([
+      ['direct', factory],
+      ['direct', run],
+      ['nested', 'Function:main.cpp:chain#0'],
+      ['nested', run],
+      ['stored', factory],
+      ['stored', run],
+      ['wrong', factory],
     ]);
   });
 });
@@ -1826,6 +1880,80 @@ void root() { auto x = ::api::st::make_shared<Dog>(); x->run(); }
       ['root', dog],
       ['shadow', 'Function:main.cpp:make_shared#0'],
       ['shadow', 'Method:main.cpp:client.api.st.Cat.run#0'],
+    ]);
+  });
+});
+
+describe('C++ grouped non-type arguments in standard factories', () => {
+  const result = useFixture('cpp-factory-grouped-arguments', {
+    'main.cpp': `#include <memory>
+template<int N> struct Box { void run(); };
+void greater() { auto x = std::make_shared<Box<(2 > 1)>>(); x->run(); }
+void less() { auto x = std::make_shared<Box<(2 < 1)>>(); x->run(); }
+void left() { auto x = std::make_unique<Box<(2 << 1)>>(); x->run(); }
+void right() { auto x = std::make_unique<Box<(2 >> 1)>>(); x->run(); }`,
+  });
+
+  it('keeps comparisons and shifts inside the pointee type', () => {
+    const run = 'Method:main.cpp:Box.run#0';
+    expect(callTargets(result())).toEqual([
+      ['greater', run],
+      ['left', run],
+      ['less', run],
+      ['right', run],
+    ]);
+  });
+});
+
+describe('C++ unresolved namespace aliases hiding std', () => {
+  const result = useFixture('cpp-unindexed-std-alias', {
+    'aliases.h': `namespace client {
+namespace std = vendor;
+namespace api = std;
+namespace other = api;
+namespace real = ::std;
+}`,
+    'known.cpp': `#include <memory>
+namespace vendor {
+struct Animal { void run(); };
+template<class T> Animal* make_shared();
+}
+struct Pet {};
+#include "aliases.h"
+void known() { auto x = client::api::make_shared<Pet>(); x->run(); }`,
+    'main.cpp': `#include <memory>
+#include <vendor.hpp>
+namespace api = std;
+struct Dog { void run(); };
+namespace client {
+void before() { auto x = api::make_shared<Dog>(); x->run(); }
+}
+#include "aliases.h"
+namespace client {
+void local() { auto x = std::make_shared<Dog>(); x->run(); }
+void indirect() { auto x = api::make_shared<Dog>(); x->run(); }
+void chained() { auto x = other::make_shared<Dog>(); x->run(); }
+void global() { auto x = ::std::make_shared<Dog>(); x->run(); }
+void absolute() { auto x = real::make_shared<Dog>(); x->run(); }
+}
+void block() {
+  namespace std = vendor;
+  namespace api = std;
+  auto x = api::make_shared<Dog>();
+  x->run();
+}
+void outside() { auto x = api::make_shared<Dog>(); x->run(); }`,
+  });
+
+  it('reserves a nearer name even when the vendor header is unavailable', () => {
+    const run = 'Method:main.cpp:Dog.run#0';
+    expect(callTargets(result())).toEqual([
+      ['absolute', run],
+      ['before', run],
+      ['global', run],
+      ['known', 'Function:known.cpp:make_shared#0'],
+      ['known', 'Method:known.cpp:vendor.Animal.run#0'],
+      ['outside', run],
     ]);
   });
 });

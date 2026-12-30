@@ -773,31 +773,28 @@ function matchesBaseArguments(
   );
 }
 
+function canMatchBaseTemplate(
+  { qualifier, applied, declaring, target }: QualifiedBaseTemplate,
+  written: string | undefined,
+) {
+  if (qualifier === undefined) return true;
+  if (!written && !applied && !declaring) return false;
+  return !!(target.typeParameters?.length || target.templateArguments);
+}
+
 /** Keep the access result for the matched specialization. The primary
  * class alone cannot distinguish Base<int> from Base<float>. */
 export function cppMatchesClassTemplate(
   receiver: SymbolDefinition,
-  {
-    target,
-    qualifier,
-    declaring,
-    candidates,
-    applied,
-    enclosingArguments,
-    method,
-  }: QualifiedBaseTemplate,
+  base: QualifiedBaseTemplate,
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
   resolve: ResolveArgument,
   access: CppAccessContext,
 ): (BaseAccess & { readonly selected?: SymbolDefinition }) | undefined {
+  const { target, qualifier, declaring, candidates, applied, enclosingArguments, method } = base;
   const written = applied || !qualifier ? undefined : templateArgumentsOf(qualifier);
-  if (
-    qualifier !== undefined &&
-    ((!written && !applied && !declaring) ||
-      (!target.typeParameters?.length && !target.templateArguments))
-  )
-    return;
+  if (!canMatchBaseTemplate(base, written)) return;
   // The ordinary access cache suffices for a single, fixed direct base.
   const parents = conversionParents.get(receiver.nodeId);
   if (

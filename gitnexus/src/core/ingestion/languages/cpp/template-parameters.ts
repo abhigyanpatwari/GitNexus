@@ -11,7 +11,7 @@ export function mentionsBaseParameter(argument: string, name: string) {
   let qualified = false;
   // A preprocessing number includes dots, exponents and suffixes. Keep
   // literal prefixes with their quotes even though their contents are opaque.
-  const tokens = /::|->|\.?\d(?:[eEpP][+-]|[\w.'])*|\w+|\S/g;
+  const tokens = /::|->|\.?\d(?:[eEpP][+-]|[\p{XID_Continue}.'])*|\p{XID_Continue}+|\S/gu;
   for (const { 0: token, index } of text.matchAll(tokens)) {
     // syntaxOffsets hides -> so its > cannot close a template list. A
     // member arrow follows an expression, unlike an arrow inside a quote.

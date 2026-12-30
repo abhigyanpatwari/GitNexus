@@ -19,6 +19,8 @@ import {
   splitIntegerLiteral,
 } from '../../../../src/core/ingestion/languages/cpp/integer-literal.js';
 import { emitCppScopeCaptures } from '../../../../src/core/ingestion/languages/cpp/captures.js';
+import { cppFactoryTypeArgument } from '../../../../src/core/ingestion/languages/cpp/ctad.js';
+import { cppStandardFactoryElement } from '../../../../src/core/ingestion/languages/cpp/interpret.js';
 import { mentionsBaseParameter } from '../../../../src/core/ingestion/languages/cpp/template-parameters.js';
 import { decodeReceiverChain } from '../../../../src/core/ingestion/utils/receiver-chain-codec.js';
 import { cppIndexDeclarations } from '../../../../src/core/ingestion/languages/cpp/index-declarations.js';
@@ -48,6 +50,15 @@ function allMatches(src: string, predicate: (tags: string[]) => boolean, filePat
 // ── Scopes ──────────────────────────────────────────────────────────────────
 
 describe('C++ template parameter tokens', () => {
+  it('matches whole Unicode identifiers, including non-ASCII parameter names', () => {
+    for (const argument of ['éT', 'Tβ', 'T\u0301', '𐐀T', '1_éT', 'U"word"_éT']) {
+      expect(mentionsBaseParameter(argument, 'T'), argument).toBe(false);
+    }
+    expect(mentionsBaseParameter('Box<τύπος*>', 'τύπος')).toBe(true);
+    expect(mentionsBaseParameter('Box<q::τύπος>', 'τύπος')).toBe(false);
+    expect(mentionsBaseParameter('Box<τύπος>', 'τύ')).toBe(false);
+  });
+
   it('distinguishes qualified names and literals from actual uses', () => {
     for (const [argument, name] of [
       ['q::template T<int>', 'T'],
@@ -1091,6 +1102,60 @@ describe('C++ pointer parameter — declared spelling', () => {
       ro: { raw: 'User', spelling: 'const User*' },
     });
     expect(bindings).not.toHaveProperty('fn');
+  });
+});
+
+describe('C++ factory template arguments', () => {
+  it('keeps the substituted pointer and its origin through chained defaults', () => {
+    const file = extractParsedFile(
+      cppProvider,
+      `struct Widget {};
+template<class> struct Box {};
+template<class T, class U = T*, class V = U, class W = Box<T*>> V make();
+void f() { make<Widget>(); }`,
+      'defaults.cpp',
+    );
+    const make = file?.localDefs.find((d) => d.qualifiedName === 'make');
+    const site = file?.referenceSites.find((s) => s.name === 'make');
+    if (!file || !make || !site) throw new Error('Missing factory declaration or call');
+    const argument = (rawName: string) =>
+      cppFactoryTypeArgument(
+        make,
+        ['Widget'],
+        { rawName, declaredAtScope: file.moduleScope, source: 'return-annotation' },
+        site,
+      );
+    const pointer = {
+      rawName: 'Widget',
+      declaredSpelling: 'Widget*',
+      declaredAtScope: site.inScope,
+      lookupPosition: site.atRange,
+    };
+    expect(argument('U')).toMatchObject(pointer);
+    expect(argument('V')).toMatchObject(pointer);
+    expect(argument('W')).toMatchObject({
+      rawName: 'Box<Widget*>',
+      declaredAtScope: file.moduleScope,
+      typeArgs: [pointer],
+    });
+  });
+
+  it('accepts grouped expressions only inside a complete factory argument list', () => {
+    const element = (args: string) =>
+      cppStandardFactoryElement('std::make_shared' + args, () => true);
+    expect(element('<Box<(2 > 1)>>')).toBe('Box<(2 > 1)>');
+    expect(element('<Box<(2 << 1), int>, Other>')).toBe('Box<(2 << 1), int>');
+    for (const args of [
+      '<>',
+      '<,Dog>',
+      '<Dog,>',
+      '<Dog,,Cat>',
+      '<Dog>tail',
+      '<Box<(2 > 1)>',
+      '<Box<(2 > 1]>>',
+    ]) {
+      expect(element(args), args).toBeUndefined();
+    }
   });
 });
 

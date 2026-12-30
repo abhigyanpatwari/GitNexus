@@ -105,7 +105,7 @@ interface DeclarationPoint {
 }
 
 interface NamespaceOpening extends DeclarationPoint {
-  readonly target: string;
+  readonly target: string | null;
 }
 
 interface NamespaceFunction extends DeclarationPoint {
@@ -906,7 +906,12 @@ function namespaceOpening(
   let target: string | undefined;
   for (const opening of candidates(openings, use)) {
     if (!visible(opening.file, opening.at, use)) continue;
-    if (!openings.multipleTargets) return opening.target;
+    // A shared header may have no common target across its includers.
+    // Each translation unit has its own binding at the include site,
+    // including a blocker if the alias is unresolved there.
+    if (opening.target === null && use.index.unit && use.index.includedAt.has(opening.file))
+      continue;
+    if (!openings.multipleTargets || opening.target === null) return opening.target;
     // Two inline children may introduce the same alias. They must agree.
     if (target !== undefined && target !== opening.target) return null;
     target = opening.target;

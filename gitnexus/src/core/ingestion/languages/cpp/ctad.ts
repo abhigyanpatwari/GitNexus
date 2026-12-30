@@ -1558,14 +1558,17 @@ function factoryDefaultRef(
 ): TypeRef {
   const normalized = (text: string) => normalizeCppTypeName(text, { preserveGlobal: true });
   const original = normalized(raw);
-  const rawName = normalized(spelling);
+  // The origin supplies the lookup scope, but a default such as U = T*
+  // adds indirection to the expression even when T itself is a value.
+  const declaredSpelling = stripReferenceSuffix(spelling);
+  const rawName = normalized(declaredSpelling);
   const args = typeApplicationArguments(original);
-  if (!args) return { ...(origins.get(original) ?? declared), rawName };
+  if (!args) return { ...(origins.get(original) ?? declared), rawName, declaredSpelling };
   const types = typeApplicationArguments(rawName);
   const typeArgs = args.map((arg, i) =>
     factoryDefaultRef(arg, types?.[i] ?? arg, declared, origins),
   );
-  return { ...declared, rawName, typeArgs };
+  return { ...declared, rawName, declaredSpelling, typeArgs };
 }
 
 function factoryArgumentSpelling(

@@ -282,6 +282,9 @@ function createNamespaceLookup(
 }
 
 type Nominations = Map<string, { target: string; block?: Scope }[]>;
+// Only an absent name (undefined) permits lookup in an outer scope. A
+// visible alias with an unindexed or ambiguous destination hides it (null).
+type AliasLookup = (path: string) => string | null | undefined;
 
 /** Resolve each part of an alias or using-directive where it is declared. Only the
  * first unqualified name can move up to an enclosing scope. A failed
@@ -291,7 +294,7 @@ function aliasDestination(
   owner: Scope,
   { namespacePath, namespaces, inlinePaths }: ReturnType<typeof createNamespaceLookup>,
   visible: (scope: Scope) => boolean,
-  alias: (path: string) => string | undefined,
+  alias: AliasLookup,
   directives: Nominations,
   absolute: boolean,
 ) {
@@ -330,6 +333,12 @@ function aliasDestination(
       }
     }
   };
+  const directTarget = (name: string) => {
+    const bound = alias(name);
+    if (bound === null || bound === 'std') return bound;
+    const target = bound ?? name;
+    if (opened(target)) return target;
+  };
   const lookup = (path: string, part: string, unqualified: boolean) => {
     const pending = new Set([path]);
     if (unqualified) deferred.get(path)?.forEach((target) => pending.add(target));
@@ -338,11 +347,9 @@ function aliasDestination(
       const direct = inlineGroup(scope);
       let found = false;
       for (const current of direct) {
-        const name = child(current, part);
-        const bound = alias(name);
-        const target = bound ?? name;
-        if (bound !== 'std' && !opened(target)) continue;
-        if (selected !== undefined && selected !== target) return null;
+        const target = directTarget(child(current, part));
+        if (target === undefined) continue;
+        if (target === null || (selected !== undefined && selected !== target)) return null;
         selected = target;
         found = true;
       }
@@ -366,13 +373,14 @@ function aliasDestination(
 }
 
 function usingTarget(
-  declaration: CppUsingDeclaration,
+  declaration: CppUsingDeclaration | undefined,
   owner: Scope,
   lookup: ReturnType<typeof createNamespaceLookup>,
   visible: (scope: Scope) => boolean,
-  alias: (path: string) => string | undefined,
+  alias: AliasLookup,
   directives?: Nominations,
 ) {
+  if (!declaration) return;
   const { namespacePath, namespaces } = lookup;
   const spelling = declaration.namespace.trim();
   const parts = spelling
@@ -394,14 +402,17 @@ function usingTarget(
     let path = parent;
     for (const part of parts) {
       const name = path ? path + '.' + part : part;
-      path = alias(name) ?? name;
+      const bound = alias(name);
+      if (bound === null) return null;
+      path = bound ?? name;
     }
     if (namespaces.get(path)?.some(({ scope }) => visible(scope))) return path;
   };
   while (true) {
     const unnamed = prefix ? prefix + '.' + CPP_UNNAMED_NAMESPACE : CPP_UNNAMED_NAMESPACE;
-    const target = opened(prefix) ?? opened(unnamed);
-    if (target !== undefined) return target;
+    const direct = opened(prefix);
+    const target = direct === undefined ? opened(unnamed) : direct;
+    if (target !== undefined) return target ?? undefined;
     if (prefix === '') return;
     prefix = prefix.slice(0, Math.max(0, prefix.lastIndexOf('.')));
   }
@@ -607,7 +618,7 @@ function includedUsingClaims(
 ) {
   const added: NameClaim[] = [];
   const seen = new Set<string>();
-  const prior = new Map<string, string>();
+  const prior = new Map<string, string | null>();
   const alias = (path: string) => prior.get(path);
   for (const { site, at, visible, directives } of includedAliasSites(
     file,
@@ -617,7 +628,7 @@ function includedUsingClaims(
   )) {
     const { owner, declaration, qualifiedName } = site;
     const target = usingTarget(declaration, owner, namespaceLookup, visible, alias, directives);
-    if (qualifiedName && target) prior.set(qualifiedName, target);
+    if (qualifiedName) prior.set(qualifiedName, target ?? null);
     const name = declaration.name;
     if (!name) continue;
     const resolved = membersOfTarget(target, declaration, owner.filePath, visible, namespaceLookup);
@@ -712,7 +723,7 @@ export function populateCppIncludedUsingClaims(
 }
 
 interface NamespaceAliasTarget {
-  readonly target: string;
+  readonly target: string | null;
   readonly availableFrom?: Pick<Range, 'startLine' | 'startCol'>;
 }
 const namespaceAliases = new WeakMap<
@@ -790,7 +801,7 @@ function visibleNamespaceAlias(
   indexes: ScopeResolutionIndexes,
   position?: Pick<Range, 'startLine' | 'startCol'>,
   blocksOnly = false,
-): string | undefined {
+): string | null | undefined {
   if (!namespaceAliases.has(indexes)) return;
   let id: ScopeId | null = inScope;
   const seen = new Set<ScopeId>();
@@ -833,6 +844,7 @@ function aliasContext(
   // Only block aliases need lexical expansion. Let usingTarget search
   // namespace paths from inside out, including previous openings.
   const alias = visibleNamespaceAlias(head, owner, indexes, declaration.range, true);
+  if (alias === null) return;
   return !alias ? declaration : { ...declaration, namespace: `::${[alias, ...rest].join('::')}` };
 }
 
@@ -869,8 +881,8 @@ export function cppQualifiedTypeLookupSpelling(
     indexes,
     ref.lookupPosition ?? ref.bindingRange,
   );
-  const expanded =
-    alias === undefined ? undefined : `${alias}::${ref.rawName.slice(separator + 2)}`;
+  if (alias === null) return null;
+  const expanded = alias?.concat('::', ref.rawName.slice(separator + 2));
   const spelling = expanded ?? ref.rawName;
   const last = spelling.lastIndexOf('::');
   const qualifier = spelling.slice(0, last).replace(/::/g, '.');
@@ -1073,7 +1085,7 @@ function* includedAliasSites(
   root: string,
   events: ReadonlyMap<string, readonly AliasEvent[]>,
   lookup: ReturnType<typeof createNamespaceLookup>,
-  alias: (path: string) => string | undefined,
+  alias: AliasLookup,
   indexes?: ScopeResolutionIndexes,
   resolved?: Map<CppUsingDeclaration, string | undefined>,
 ) {
@@ -1178,8 +1190,8 @@ function indexNamespaceAliases(
     aliases.set(scope, bucket);
   };
   const includeAlias = (site: AliasSite, module: Scope, at: Range | undefined, target?: string) => {
-    if (target && site.name) {
-      const binding = { target, availableFrom: at ? end(at) : site.range };
+    if (site.name) {
+      const binding = { target: target ?? null, availableFrom: at ? end(at) : site.range };
       // A block alias belongs only to its lexical scope. Reopenings of a
       // namespace have distinct scope IDs but share its qualified name.
       if (!at && site.owner.id !== module.id) installAlias(site.owner.id, site.name, binding);
@@ -1191,7 +1203,7 @@ function indexNamespaceAliases(
   };
   const resolveIncludedAliases = (module: Scope, header: boolean) => {
     // Resolve chains against just the preceding declarations in this translation unit.
-    const prior = new Map<string, string>();
+    const prior = new Map<string, string | null>();
     const lookup = (path: string) => prior.get(path);
     for (const { site, at, visible, directives } of includedAliasSites(
       module.filePath,
@@ -1212,7 +1224,7 @@ function indexNamespaceAliases(
         if (!header) rememberImportedFunctions(site, target, module.filePath, at, visible);
         continue;
       }
-      if (target && site.qualifiedName) prior.set(site.qualifiedName, target);
+      if (site.qualifiedName) prior.set(site.qualifiedName, target ?? null);
       includeAlias(site, module, at, target);
     }
   };

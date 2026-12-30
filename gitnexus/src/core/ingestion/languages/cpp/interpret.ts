@@ -1,5 +1,9 @@
-import { typeApplicationArguments } from '../../utils/template-arguments.js';
-import { ungroupedOffsets, withoutTypeComments } from '../../utils/type-parameters.js';
+import {
+  parameterDelimiters,
+  syntaxOffsets,
+  ungroupedOffsets,
+  withoutTypeComments,
+} from '../../utils/type-parameters.js';
 import type { CaptureMatch, ParsedImport, ParsedTypeBinding, TypeRef } from 'gitnexus-shared';
 
 /**
@@ -56,11 +60,36 @@ export function cppStandardFactory(spelling: string) {
   if (ns) return { namespace: ns.replace(/\s/g, ''), text };
 }
 
+// The delimiter scanner skips grouped expressions such as (2 > 1).
+// It counts group depth, so also reject mismatched brackets in broken code.
+function matchingGroups(text: string) {
+  const stack: string[] = [];
+  for (const i of syntaxOffsets(text)) {
+    const ch = text[i];
+    if (ch === '(') stack.push(')');
+    else if (ch === '[') stack.push(']');
+    else if (ch === '{') stack.push('}');
+    else if ((ch === ')' || ch === ']' || ch === '}') && stack.pop() !== ch) return false;
+  }
+  return stack.length === 0;
+}
+
 export function cppStandardFactoryElement(spelling: string, isStandard: (name: string) => boolean) {
   const factory = cppStandardFactory(spelling);
   if (!factory || !isStandard(factory.namespace)) return;
-  const element = typeApplicationArguments(factory.text)?.[0];
-  if (element && !/[*&\]]$/.test(element)) return element;
+  const text = factory.text.trimEnd();
+  let start = text.indexOf('<') + 1;
+  let element: string | undefined;
+  for (const end of parameterDelimiters(text, start)) {
+    const argument = text.slice(start, end).trim();
+    if (!argument || !matchingGroups(argument)) return;
+    element ??= argument;
+    if (text[end] === '>') {
+      if (end === text.length - 1 && !/[*&\]]$/.test(element)) return element;
+      return;
+    }
+    start = end + 1;
+  }
 }
 
 // Extraction can expose a provisional element type. The qualified call
