@@ -18,7 +18,7 @@
     "test:e2e:report": "playwright show-report"
   },
   "dependencies": {
-    "@langchain/anthropic": "^1.6.5",
+    "@langchain/anthropic": "^1.6.12",
     "@langchain/core": "^1.3.5",
     "@langchain/google-genai": "^2.3.11",
     "@langchain/langgraph": "^1.4.20",
