@@ -319,7 +319,13 @@ function callableParameters(def: SymbolDefinition, types: readonly string[]) {
       template,
       def.typeParameters?.length && def.returnType,
     ];
-  const slots = new Map(template.templateParams.map((name, i) => [name, i]));
+  // The constraint payload lists only type parameters. A validated value
+  // parameter list also has positions for N in Array<T, N>.
+  const names =
+    template.parameterListTokens && def.typeParameters
+      ? def.typeParameters.map((param) => param.name)
+      : template.templateParams;
+  const slots = new Map(names.map((name, i) => [name, i]));
   const canonical = (token: string) => slots.get(token) ?? token;
   // Defaults, including expressions such as Box<T>, can be supplied
   // by a different declaration. The default alone is not a constraint.

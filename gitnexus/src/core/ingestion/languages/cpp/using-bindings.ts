@@ -193,9 +193,17 @@ function usingDeclarations(parsed: ParsedFile): readonly CppUsingDeclaration[] {
 export const CPP_UNNAMED_NAMESPACE = '<unnamed>';
 
 /** A nested namespace specifier contributes several segments in one scope. */
-export function cppNamespaceName(scope: Scope): string | undefined {
+export function cppNamespaceName(
+  scope: Scope,
+  purpose: 'lookup' | 'graph' = 'lookup',
+): string | undefined {
   const name = scope.ownedDefs.find((def) => def.type === 'Namespace')?.qualifiedName;
-  return name?.slice(name.lastIndexOf('.') + 1) ?? cppTypeNameAt(scope.filePath, scope.range)?.name;
+  if (name) return name.slice(name.lastIndexOf('.') + 1);
+  // Graph IDs distinguish unnamed blocks by ordinal. C++ lookup sees all
+  // reopenings in the same enclosing namespace as a single scope.
+  const segment = cppTypeNameAt(scope.filePath, scope.range)?.name;
+  if (purpose === 'lookup' && segment?.startsWith('@anon')) return;
+  return segment;
 }
 
 function namespaceSegment(scope: Scope): string | undefined {

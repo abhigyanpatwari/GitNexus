@@ -781,6 +781,20 @@ function forwardTemplate(def: SymbolDefinition) {
   return def.declarationRange && cppTypeNameAt(def.filePath, def.declarationRange)?.templateForward;
 }
 
+function sameTemplateKinds(left: SymbolDefinition, right: SymbolDefinition) {
+  const a = cppTemplateFacts(left)?.parameterKinds;
+  const b = cppTemplateFacts(right)?.parameterKinds;
+  if (a === b) return true;
+  if (!a || a.length !== b?.length) return false;
+  return a.every((kind, i) => {
+    const other = b[i];
+    return (
+      kind === other ||
+      (typeof kind === 'object' && typeof other === 'object' && kind.typeName === other.typeName)
+    );
+  });
+}
+
 // A declaration and a definition of the same primary may be in different
 // namespace openings or files. Never combine two bodies or imported names
 // belonging to different namespaces.
@@ -797,8 +811,7 @@ function mergeTemplateDeclarations(
     other.templateArguments ||
     !other.typeParameters?.length ||
     other.typeParameters.length !== forward.typeParameters?.length ||
-    cppTemplateFacts(other)?.parameterKinds?.join(',') !==
-      cppTemplateFacts(forward)?.parameterKinds?.join(',')
+    !sameTemplateKinds(other, forward)
   )
     return null;
   const a = classScope(forward.nodeId, index.scopes);

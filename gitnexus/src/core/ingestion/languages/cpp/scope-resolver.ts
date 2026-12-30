@@ -244,7 +244,16 @@ export const cppScopeResolver: ScopeResolver = {
     // resolveDefGraphId can map them to the namespace-qualified structure-phase
     // node (`NS.A.Inner`) instead of collapsing same-tail nested bases via the
     // simpleKey fallback. Does NOT change qualifiedName (resolution unaffected).
-    tagNamespacePrefixes(parsed, { namespaceName: cppNamespaceName });
+    tagNamespacePrefixes(parsed, {
+      namespaceName: (scope) => cppNamespaceName(scope, 'graph'),
+      lookupPrefix: (prefix) =>
+        prefix.includes('@anon')
+          ? prefix
+              .split('.')
+              .filter((part) => !part.startsWith('@anon'))
+              .join('.')
+          : prefix,
+    });
     // Resolve inline- and anonymous-namespace ranges (recorded at capture
     // time) to ScopeIds BEFORE `populateCppNonGloballyVisible` runs, so
     // both exemptions see the populated Sets.

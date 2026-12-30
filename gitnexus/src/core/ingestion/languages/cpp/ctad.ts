@@ -1581,7 +1581,7 @@ function factoryArgumentSpelling(
   if (supplied === null) return;
   const raw = supplied ?? defaultType;
   if (!raw) return;
-  const spelling = supplied ?? substituteBindingsInRawType(raw, names, bindings);
+  const spelling = supplied ?? substituteBindingsInRawType(raw, names, bindings, 'source');
   // As in fillTemplateArgs, cap defaults such as Pair<T, T> that double.
   if (spelling && spelling.length <= 4096) return { raw, spelling };
 }
@@ -1684,13 +1684,13 @@ export function cppFactoryTypeArgument(
         }
       : factoryDefaultRef(raw, spelling, context.declared, context.origins);
     if (name === resultType) return ref;
-    const term = parseCppTypeTerm(spelling);
+    const term = parseCppTypeTerm(spelling, 'source');
     if (term) bindings.set(name, term);
     origins.set(name, ref);
   }
   // A return declarator such as const T* adds layers to the caller's T,
   // just like a dependent default. Keep that argument's lookup scope.
-  const result = substituteBindingsInRawType(resultType, names, bindings);
+  const result = substituteBindingsInRawType(resultType, names, bindings, 'source');
   if (result === null) return;
   if (result.length <= 4096) return factoryDefaultRef(resultType, result, declared, origins);
 }
@@ -1728,8 +1728,9 @@ export function substituteBindingsInRawType(
   rawType: string,
   paramSet: ReadonlySet<string>,
   bindings: ReadonlyMap<string, CppTypeTerm>,
+  spelling?: 'source',
 ): string | null {
-  const term = parseCppTypeTerm(rawType);
+  const term = parseCppTypeTerm(rawType, spelling);
   if (term === null) return null;
   const sub = substituteTermBindings(term, paramSet, bindings);
   return sub === null ? null : canonicalCppTypeTerm(sub);

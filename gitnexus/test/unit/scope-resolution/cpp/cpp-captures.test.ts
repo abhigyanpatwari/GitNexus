@@ -1172,6 +1172,31 @@ describe('C++ pointer parameter — declared spelling', () => {
 });
 
 describe('C++ factory template arguments', () => {
+  it.each(['constWidget', 'volatileItem', 'constÉ', 'βconst', 'volatileΩ', 'const Widget'])(
+    'retains the source spelling of %s in a dependent result',
+    (spelling) => {
+      const file = extractParsedFile(
+        cppProvider,
+        `template<class T> Box<T> make();
+void f() { make<${spelling}>(); }`,
+        'spelling.cpp',
+      );
+      const make = file?.localDefs.find((d) => d.qualifiedName === 'make');
+      const site = file?.referenceSites.find((s) => s.name === 'make');
+      if (!file || !make || !site) throw new Error('Missing factory declaration or call');
+      const result = cppFactoryTypeArgument(
+        make,
+        [spelling],
+        { rawName: 'Box<T>', declaredAtScope: file.moduleScope, source: 'return-annotation' },
+        site,
+      );
+      expect(result).toMatchObject({
+        rawName: `Box<${spelling}>`,
+        typeArgs: [{ rawName: spelling === 'const Widget' ? 'Widget' : spelling }],
+      });
+    },
+  );
+
   it('preserves the declaration of a template result without dependent arguments', () => {
     const file = extractParsedFile(
       cppProvider,

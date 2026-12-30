@@ -311,8 +311,10 @@ function cppPointerSpelling(
  *  hook strips exactly the same set before deciding whether a spelling is a
  *  pointer, and a silently diverging copy there would make the two disagree
  *  about what `const T*` is. */
+// A Unicode identifier can contain a complete specifier next to a
+// non-ASCII letter, as in constÉ or βconst.
 const CPP_SPECIFIER_RE =
-  /\b(const|volatile|restrict|static|extern|inline|mutable|constexpr|consteval)\b/g;
+  /(?<!\p{XID_Continue})(?:const|volatile|restrict|static|extern|inline|mutable|constexpr|consteval)(?!\p{XID_Continue})/gu;
 
 /** Remove C++ declaration specifiers from `text` and trim the result. */
 export function stripCppSpecifiers(text: string): string {

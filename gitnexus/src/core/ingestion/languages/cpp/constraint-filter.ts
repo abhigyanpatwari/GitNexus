@@ -32,6 +32,7 @@ import {
   cvConversionCost,
   MAX_CPP_TEMPLATE_ARG_LENGTH,
   normalizeCppTemplateArgType,
+  typeSpelling,
 } from './arity-metadata.js';
 import { CPP_FUNDAMENTAL_POINTEE, stripCppSpecifiers } from './interpret.js';
 import { mentionsBaseParameter } from './template-parameters.js';
@@ -424,6 +425,12 @@ export type CppSameType = (
   right: CppDeduction,
 ) => CppDeduction | null | undefined;
 
+// Integral widths and signedness have several spellings. C++ also allows
+// reordering specifiers such as "double long" and "signed char".
+function fundamentalKey(type: string) {
+  return typeSpelling(type).split(' ').sort().join(' ');
+}
+
 // A contradiction in any slot rules out implicit deduction, even if only T
 // contributes to the result of f(Pair<T, U>, U). Reuse the same comparisons
 // as return-type inference, but keep overloads on inconclusive evidence.
@@ -442,7 +449,7 @@ export function conflictingTemplateArguments(
   let conflict = false;
   const compare: CppSameType = (a, b) => {
     if (CPP_FUNDAMENTAL_POINTEE.test(a.type) && CPP_FUNDAMENTAL_POINTEE.test(b.type)) {
-      if (a.type === b.type) return a;
+      if (a.type === b.type || fundamentalKey(a.type) === fundamentalKey(b.type)) return a;
       conflict = true;
       return null;
     }

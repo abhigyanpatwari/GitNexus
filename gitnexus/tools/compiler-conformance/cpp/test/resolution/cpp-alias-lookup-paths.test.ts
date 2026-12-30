@@ -3629,3 +3629,270 @@ void badOther(Outer<int>::Wrap<char> w) { api::take(w); }`,
     ]);
   });
 });
+
+describe('C++ equivalent fundamental spellings', () => {
+  const result = useFixture('cpp-review-reordered', {
+    'main.cpp': `template<class T, class U> struct Pair {};
+namespace api { template<class T> void take(Pair<T, long>); }
+void first(Pair<int, int long> p) { api::take(p); }
+void second(Pair<int, int signed long> p) { api::take(p); }
+void control(Pair<int, signed long int> p) { api::take(p); }
+void badWidth(Pair<int, long long> p) { api::take(p); }`,
+  });
+
+  it('keeps equivalent fixed slots and rejects a different width', () => {
+    const take = 'Function:main.cpp:take#1';
+    expect(callTargets(result())).toEqual([
+      ['control', take],
+      ['first', take],
+      ['second', take],
+    ]);
+  });
+});
+
+describe('C++ explicit factory arguments that start with const', () => {
+  const result = useFixture('cpp-review-factory-choice', {
+    'main.cpp': `struct Widget {};
+struct constWidget {};
+template<class T> struct Box { void run(); };
+template<> struct Box<constWidget> { void pick(); };
+namespace api { template<class T> Box<T> make(); }
+void first() { api::make<constWidget>().pick(); }
+void control() { api::make<const Widget>().run(); }
+void stored() { auto x=api::make<constWidget>(); x.pick(); }
+void badType() { api::make<constWidget>().run(); }`,
+  });
+
+  it('selects the specialization for the identifier and the primary for the qualifier', () => {
+    const make = 'Function:main.cpp:make#0';
+    const pick = 'Method:main.cpp:Box<constWidget>.pick#0';
+    expect(callTargets(result())).toEqual([
+      ['badType', make],
+      ['control', make],
+      ['control', 'Method:main.cpp:Box.run#0'],
+      ['first', make],
+      ['first', pick],
+      ['stored', make],
+      ['stored', pick],
+    ]);
+  });
+});
+
+describe('C++ factory results with a specifier next to a Unicode letter', () => {
+  const result = useFixture('cpp-factory-identifier', {
+    'main.cpp': `struct É { void wrong(); };
+struct constÉ { void run(); };
+namespace api { template<class T> T make(); }
+void first() { api::make<constÉ>().run(); }
+void stored() { auto x=api::make<constÉ>(); x.run(); }
+void control() { api::make<É>().wrong(); }
+void badType() { api::make<constÉ>().wrong(); }`,
+  });
+
+  it('keeps the complete identifier for chained and stored values', () => {
+    const make = 'Function:main.cpp:make#0';
+    const run = 'Method:main.cpp:constÉ.run#0';
+    expect(callTargets(result())).toEqual([
+      ['badType', make],
+      ['control', make],
+      ['control', 'Method:main.cpp:É.wrong#0'],
+      ['first', make],
+      ['first', run],
+      ['stored', make],
+      ['stored', run],
+    ]);
+  });
+});
+
+describe('C++ non-type parameters in factory return types', () => {
+  const result = useFixture('cpp-review-non-type', {
+    'main.cpp': `template<int I> struct Array { void run(); };
+namespace api {
+ template<int N> Array<N> make();
+ template<int M> Array<M> make() { return {}; }
+ template<int N> Array<N> choose();
+ template<int M> Array<3> choose();
+}
+void badAmbiguous() { api::choose<2>(); }
+void first() { api::make<2>(); }
+void chain() { api::make<2>().run(); }
+void badType() { api::make<int>(); }`,
+  });
+
+  it('links a renamed non-type slot to the definition and keeps distinct returns ambiguous', () => {
+    const body = 'Function:main.cpp:make#0~c:futlg6';
+    expect(callTargets(result())).toEqual([
+      ['chain', body],
+      ['chain', 'Method:main.cpp:Array.run#0'],
+      ['first', body],
+    ]);
+  });
+});
+
+describe('C++ interleaved type and value parameters', () => {
+  const result = useFixture('cpp-review-mixed', {
+    'main.cpp': `template<class U, int I> struct Array { void run(); };
+namespace api {
+ template<class T, int N> Array<T,N> make();
+ template<class V, int M> Array<V,M> make() { return {}; }
+}
+void first() { api::make<int,2>(); }
+void chain() { api::make<int,2>().run(); }
+void badType() { api::make<int,int>(); }`,
+  });
+
+  it('uses the original position of each parameter in the return type', () => {
+    const body = 'Function:main.cpp:make#0~c:7qc6ek';
+    expect(callTargets(result())).toEqual([
+      ['chain', body],
+      ['chain', 'Method:main.cpp:Array.run#0'],
+      ['first', body],
+    ]);
+  });
+});
+
+describe('C++ static double-pointer prototypes', () => {
+  const result = useFixture('cpp-review-storage', {
+    'main.cpp': `struct Widget {};
+namespace api { static Widget** make(), **alt(int); Widget** external(); }
+void first() { api::make(); }
+void second() { api::alt(1); }
+void control() { api::external(); }
+void badShape() { api::make(1); }`,
+  });
+
+  it('keeps storage from the declaration and types from each declarator', () => {
+    const functions = [...result().graph.iterNodes()]
+      .filter((node) => node.label === 'Function' && node.properties.returnType === 'Widget**')
+      .map(({ id, properties }) => [id, properties.isStatic])
+      .sort();
+    expect(functions).toEqual([
+      ['Function:main.cpp:alt#1~int', true],
+      ['Function:main.cpp:external#0', false],
+      ['Function:main.cpp:make#0', true],
+    ]);
+    expect(callTargets(result())).toEqual([
+      ['control', 'Function:main.cpp:external#0'],
+      ['first', 'Function:main.cpp:make#0'],
+      ['second', 'Function:main.cpp:alt#1'],
+    ]);
+  });
+});
+
+describe('C++ unnamed namespace class and a global forward', () => {
+  const result = useFixture('cpp-unnamed-class-forward', {
+    'main.cpp': `template<class T = int> struct X;
+namespace {
+ template<class U> struct X { void run(); };
+ using Local = X<int>;
+ struct Child : Local {};
+ void badLocal() { X<> value; value.run(); }
+}
+void first() { Child c; c.run(); }
+void badMissing(Child& c) { c.other(); }`,
+  });
+
+  it('attaches the base and its method to the local class without the global default', () => {
+    expect(callTargets(result())).toEqual([['first', 'Method:main.cpp:@anon1.X.run#0']]);
+    expect(
+      getRelationships(result(), 'EXTENDS').map(({ rel }) => [rel.sourceId, rel.targetId]),
+    ).toEqual([['Struct:main.cpp:@anon1.Child', 'Struct:main.cpp:@anon1.X']]);
+  });
+});
+
+describe('C++ qualified access into an unnamed namespace', () => {
+  const result = useFixture('cpp-unnamed-outer', {
+    'main.cpp': `namespace outer {
+ template<class T = int> struct X;
+ namespace {
+   template<class U> struct X { void run(U); };
+   using Local = X<int>;
+   struct D : Local {};
+   void badInner() { X<> x; x.run(1); }
+ }
+}
+void first() { outer::D d; d.run(1); }
+void second() { ::outer::D d; d.run(1); }`,
+  });
+
+  it('uses the enclosing name for lookup and the anonymous block for graph identity', () => {
+    const run = 'Method:main.cpp:outer.@anon1.X.run#1';
+    expect(callTargets(result())).toEqual([
+      ['first', run],
+      ['second', run],
+    ]);
+    expect(
+      getRelationships(result(), 'EXTENDS').map(({ rel }) => [rel.sourceId, rel.targetId]),
+    ).toEqual([['Struct:main.cpp:outer.@anon1.D', 'Struct:main.cpp:outer.@anon1.X']]);
+  });
+});
+
+describe('C++ factory defaults that start with const', () => {
+  const result = useFixture('cpp-factory-default-identifier', {
+    'main.cpp': `struct constWidget {};
+struct Widget {};
+template<class T> struct Box { void run(); };
+template<> struct Box<constWidget> { void pick(); };
+namespace api { template<class T = constWidget> Box<T> make(); }
+void first() { api::make<>().pick(); }
+void second() { api::make<constWidget>().pick(); }
+void control() { api::make<const Widget>().run(); }
+void badType() { api::make<>().run(); }`,
+  });
+
+  it('keeps the identifier intact through default substitution', () => {
+    const make = 'Function:main.cpp:make#0';
+    const pick = 'Method:main.cpp:Box<constWidget>.pick#0';
+    expect(callTargets(result())).toEqual([
+      ['badType', make],
+      ['control', make],
+      ['control', 'Method:main.cpp:Box.run#0'],
+      ['first', make],
+      ['first', pick],
+      ['second', make],
+      ['second', pick],
+    ]);
+  });
+});
+
+describe('C++ defaults distributed over several forwards', () => {
+  const result = useFixture('cpp-class-split-defaults', {
+    'main.cpp': `template<class T, class V = int*> struct X;
+template<class T = long, class V> struct X;
+template<class A, class B> struct X { void run(A,B); };
+using Alias=X<>;
+struct D: Alias {};
+void first(D& d, int* p) { d.run(1L,p); }
+void badInt(D& d) { d.run(1L,3); }`,
+  });
+
+  it('combines defaults by position even after the parameter names change', () => {
+    expect(callTargets(result())).toEqual([['first', 'Method:main.cpp:X.run#2']]);
+    expect(getRelationships(result(), 'EXTENDS').map(({ rel }) => rel.targetId)).toEqual([
+      'Struct:main.cpp:X',
+    ]);
+  });
+});
+
+describe('C++ pointer defaults on a forward declaration', () => {
+  const result = useFixture('cpp-review-pointer', {
+    'main.cpp': `template<class T = int*> struct X;
+template<class T> struct X { void run(T); };
+using A = X<>;
+struct Child : A {};
+void first(Child& c, int* p) { c.run(p); }
+void control(X<int*>& c, int* p) { c.run(p); }
+void badInt(Child& c) { c.run(7); }`,
+  });
+
+  it('finds the base through X<> and checks the inherited parameter', () => {
+    const run = 'Method:main.cpp:X.run#1';
+    expect(callTargets(result())).toEqual([
+      ['control', run],
+      ['first', run],
+    ]);
+    expect(getRelationships(result(), 'EXTENDS').map(({ rel }) => rel.targetId)).toEqual([
+      'Struct:main.cpp:X',
+    ]);
+  });
+});

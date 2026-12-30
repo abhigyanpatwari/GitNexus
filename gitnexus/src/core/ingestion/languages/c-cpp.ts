@@ -503,6 +503,13 @@ export const cppProvider = defineLanguage({
   methodExtractor: createMethodExtractor({
     ...cppMethodConfig,
     methodNodeTypes: [...cppMethodConfig.methodNodeTypes, 'pointer_declarator'],
+    isStatic(node, filePath) {
+      const owner =
+        node.type === 'pointer_declarator' && node.parent?.type === 'declaration'
+          ? node.parent
+          : node;
+      return cppMethodConfig.isStatic(owner, filePath);
+    },
     extractReturnType(node) {
       if (node.type === 'pointer_declarator' && node.parent?.type === 'declaration') {
         const type = node.parent.childForFieldName('type');

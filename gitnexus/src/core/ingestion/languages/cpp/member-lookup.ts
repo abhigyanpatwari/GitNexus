@@ -5,6 +5,7 @@ import type {
   SymbolDefinition,
 } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
+import { cppAnonymousNamespaceSegment } from '../../class-extractors/configs/c-cpp.js';
 import {
   AMBIGUOUS_POSITION,
   qualifiedKey,
@@ -55,7 +56,11 @@ import {
   type ResolveArgument,
 } from './base-template-arguments.js';
 import { canonicalCppTypeTerm } from './template-specialization.js';
-import { CPP_FUNDAMENTAL_POINTEE, CPP_VALUE_ARGUMENT_PREFIX } from './interpret.js';
+import {
+  CPP_FUNDAMENTAL_POINTEE,
+  CPP_VALUE_ARGUMENT_PREFIX,
+  stripCppSpecifiers,
+} from './interpret.js';
 import {
   isCppParameterKind,
   valueParameterKind,
@@ -1270,29 +1275,53 @@ function memberPackKinds(template: SyntaxNode, fn: SyntaxNode) {
     return [...params.map(parameterKind), ...placeholders.map(() => 'type' as const)];
 }
 
-// Preserve defaults when the primary is completed with different slot names.
-// A built-in type needs no lookup at the earlier declaration. Avoid moving
-// an unresolved name into the scope of a later definition.
+// The grammar may leave the star in "class T = int*" outside the slot.
+// Prefer the complete spelling in that case, with positional recovery for
+// names the shared list reader cannot represent.
+function earlierClassSlots(list: SyntaxNode, count: number) {
+  if (!list.hasError) return cppParameterSlots(list.namedChildren, true);
+  const parsed = parseTypeParameterList(list.text);
+  return parsed?.length === count ? parsed : recoverTemplateParameters(list)?.parameterSlots;
+}
+
+// Preserve the declarator but move only built-ins and earlier parameters.
+// Other names require lookup in the scope of the forward declaration.
+function inheritedClassDefault(
+  value: string,
+  index: number,
+  before: readonly CppParameterSlot[],
+  after: readonly CppParameterSlot[],
+) {
+  const type = stripCppSpecifiers(value.replaceAll(/[&*]/g, ' '));
+  if (CPP_FUNDAMENTAL_POINTEE.test(type)) return value;
+  const source = before.findIndex((p) => p.name === type);
+  const name = source >= 0 && source < index && after[source].name;
+  if (!name) return;
+  return value.replaceAll(/[_\p{XID_Start}]\p{XID_Continue}*/gu, (word) =>
+    word === type ? name : word,
+  );
+}
+
 function inheritClassDefaults(forward: SyntaxNode, body: SyntaxNode, facts: CapturedTypeName) {
   if (forward.startIndex > body.startIndex || !facts.templateArity) return facts;
   const before = forward.parent?.childForFieldName('parameters');
   const after = body.parent?.childForFieldName('parameters');
   if (!after || !before?.text.includes('=')) return facts;
-  const earlier = cppParameterSlots(before.namedChildren, true);
   const slots = facts.parameterSlots ?? cppParameterSlots(after.namedChildren, true);
-  if (!earlier || !slots || earlier.length !== slots.length) return facts;
+  if (!slots) return facts;
+  const earlier = earlierClassSlots(before, slots.length);
+  if (earlier?.length !== slots.length) return facts;
   const parameterSlots = slots.map((slot, i) => {
     const value = earlier[i].defaultType;
     if (slot.defaultType || !value) return slot;
-    const source = earlier.findIndex((p) => p.name === value);
-    if (source >= 0 && source < i) return { ...slot, defaultType: slots[source].name };
-    return CPP_FUNDAMENTAL_POINTEE.test(value) ? { ...slot, defaultType: value } : slot;
+    const defaultType = inheritedClassDefault(value, i, earlier, slots);
+    return defaultType ? { ...slot, defaultType } : slot;
   });
   let required = slots.length;
   while (required && parameterSlots[required - 1].defaultType) required--;
-  return required === slots.length
-    ? facts
-    : { ...facts, parameterSlots, requiredTemplateArity: required };
+  // A second forward can supply a trailing default. Keep earlier slots
+  // even before they change the number of required arguments.
+  return { ...facts, parameterSlots, requiredTemplateArity: required };
 }
 
 export function captureCppMemberLookupFacts(root: SyntaxNode, filePath: string) {
@@ -1335,11 +1364,12 @@ export function captureCppMemberLookupFacts(root: SyntaxNode, filePath: string) 
       });
     }
     const facts = templateParameterFacts(node.parent, childName);
+    const owner = classQualifiedNameOf(node, true);
     if (!body) {
-      forwards.set(node, qualified);
+      forwards.set(node, owner);
       return record(node, childName, { ...facts, templateForward: true });
     }
-    definitions.set(qualified, { node, index: facts ? typeNames.length : -1 });
+    definitions.set(owner, { node, index: facts ? typeNames.length : -1 });
     if (facts) return record(node, childName, facts);
     // Preserve deduced argument types even for a constrained template.
     const params = node.parent.childForFieldName('parameters');
@@ -1369,6 +1399,8 @@ export function captureCppMemberLookupFacts(root: SyntaxNode, filePath: string) 
 
   function captureTypeName(node: SyntaxNode) {
     const name = node.childForFieldName('name');
+    if (!name && node.type === 'namespace_definition')
+      return record(node, cppAnonymousNamespaceSegment(node));
     if (!name) return;
     if (name.type === 'nested_namespace_specifier') {
       const parts = name.descendantsOfType('namespace_identifier');
@@ -2943,8 +2975,12 @@ function classNameOf(node: SyntaxNode): string {
   return name === null || name === undefined ? '' : trailingIdentifier(name.text);
 }
 
-function classQualifiedNameOf(node: SyntaxNode): string {
-  const parts = [classNameOf(node)];
+// Reopenings of an unnamed namespace in this file share one lexical scope,
+// distinct from the enclosing scope even though lookup exposes both.
+function classQualifiedNameOf(node: SyntaxNode, lexical = false): string {
+  const parts = lexical
+    ? splitQualifiedSegments(node.childForFieldName('name')?.text ?? '')
+    : [classNameOf(node)];
   let current = node.parent;
   while (current !== null) {
     if (
@@ -2952,15 +2988,16 @@ function classQualifiedNameOf(node: SyntaxNode): string {
       current.type === 'struct_specifier' ||
       current.type === 'union_specifier'
     ) {
-      const name = classNameOf(current);
-      if (name !== '') parts.unshift(name);
+      parts.unshift(
+        lexical ? (current.childForFieldName('name')?.text ?? '(anonymous)') : classNameOf(current),
+      );
     } else if (current.type === 'namespace_definition') {
       const name = current.childForFieldName?.('name');
-      if (name !== null && name !== undefined) {
+      if (name) {
         parts.unshift(
           ...splitQualifiedSegments(name.text).map(stripTemplateSuffix).filter(Boolean),
         );
-      }
+      } else if (lexical) parts.unshift('(anonymous)');
     }
     current = current.parent;
   }

@@ -57,6 +57,44 @@ describe('C++ member-lookup capture side-channel', () => {
     clearCppMemberLookupState();
   });
 
+  it('keeps a global forward separate from an unnamed namespace definition', () => {
+    const file = 'lexical.cpp';
+    const parsed = extractParsedFile(
+      cppProvider,
+      `template<class T = int> struct X;
+namespace { template<class U> struct X {}; }`,
+      file,
+    );
+    const classes = parsed?.localDefs.filter((def) => def.qualifiedName === 'X');
+    expect(new Set(classes?.map((def) => def.nodeId)).size).toBe(2);
+    const facts = collectCppMemberLookupSideChannel(file).typeNames;
+    const body = facts?.find((entry) => entry.name === 'X' && entry.startLine === 2);
+    expect(body?.templateArity).toBe(1);
+    expect(body?.requiredTemplateArity).toBeUndefined();
+  });
+
+  it.each([
+    ['int*', 'int*'],
+    ['int**', 'int**'],
+    ['const int*', 'const int*'],
+    ['T*', 'U*'],
+  ])('keeps %s from an earlier opening of the same unnamed namespace', (type, expected) => {
+    const file = 'reopened.cpp';
+    extractParsedFile(
+      cppProvider,
+      `namespace { template<class T, class A = ${type}> struct X; }
+namespace { template<class U, class B> struct X {}; }`,
+      file,
+    );
+    const body = collectCppMemberLookupSideChannel(file).typeNames?.find(
+      (entry) => entry.name === 'X' && entry.startLine === 2,
+    );
+    expect(body).toMatchObject({
+      requiredTemplateArity: 1,
+      parameterSlots: [{ name: 'U' }, { name: 'B', defaultType: expected }],
+    });
+  });
+
   it('preserves source text and offsets after a commented macro pragma', () => {
     const source = [
       'const char* message = R"(#pragma pop_macro(/* text */ "FLAG"))";',

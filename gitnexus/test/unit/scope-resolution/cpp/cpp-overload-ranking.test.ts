@@ -3,7 +3,10 @@ import { parse } from '@babel/parser';
 import { afterEach, describe, expect, expectTypeOf, it } from 'vitest';
 import type { ParameterTypeClass, SymbolDefinition } from 'gitnexus-shared';
 import { classifyCppParameterType } from '../../../../src/core/ingestion/languages/cpp/arity-metadata.js';
-import { cppDeducedTemplateArgument } from '../../../../src/core/ingestion/languages/cpp/constraint-filter.js';
+import {
+  conflictingTemplateArguments,
+  cppDeducedTemplateArgument,
+} from '../../../../src/core/ingestion/languages/cpp/constraint-filter.js';
 import { cppInlineNamespaceNames } from '../../../../src/core/ingestion/languages/cpp/adl.js';
 import {
   clearCppInlineNamespaces,
@@ -91,6 +94,36 @@ const mkDef = (
 
 afterEach(() => {
   clearCppUserDefinedConversions();
+});
+
+it.each([
+  ['unsigned', 'unsigned int', false],
+  ['long', 'int long', false],
+  ['short int', 'signed short', false],
+  ['long double', 'double long', false],
+  ['char signed', 'signed char', false],
+  ['signed char', 'char', true],
+  ['unsigned long', 'long', true],
+  ['long', 'long long', true],
+  ['long double', 'double', true],
+] as const)('checks fixed template slots %s and %s', (fixed, supplied, conflict) => {
+  const file = extractParsedFile(
+    cppProvider,
+    `template<class T> void take(Pair<T, ${fixed}>);`,
+    'fixed.cpp',
+  );
+  const take = file?.localDefs.find((def) => def.qualifiedName === 'take');
+  if (!take) throw new Error('Missing template declaration');
+  const pair = (first: string, second: string) => ({
+    ...value('Pair'),
+    templateArguments: [first, second],
+  });
+  expect(
+    conflictingTemplateArguments(
+      { ...take, parameterTypeClasses: [pair('T', fixed)] },
+      { arity: 1, argumentTypeClasses: [pair('int', supplied)] },
+    ),
+  ).toBe(conflict);
 });
 
 it('declares the exported callable type and its comparator', () => {

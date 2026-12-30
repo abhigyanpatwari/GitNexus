@@ -53,7 +53,7 @@ import {
   stripTemplateArguments,
 } from '../../utils/template-arguments.js';
 import { parameterDelimiters } from '../../utils/type-parameters.js';
-import { definitionIdPosition } from '../utils/definition-id.js';
+import { definitionIdPosition, type DefinitionNamespaces } from '../utils/definition-id.js';
 import { cachedNameClaim, cachedNameLookupStart } from './name-lookup-cache.js';
 
 const EMPTY_BINDINGS: readonly BindingRef[] = Object.freeze([]);
@@ -2525,6 +2525,8 @@ export function tagNamespacePrefixes(
     readonly qualifiedNamesCarryNamespace?: boolean;
     /** A provider can identify a scope that declares several path segments at once. */
     readonly namespaceName?: (scope: ParsedFile['scopes'][number]) => string | undefined;
+    /** Omit transparent segments for lookup while preserving the full graph path. */
+    readonly lookupPrefix?: (graphPrefix: string) => string;
   } = {},
 ): void {
   // Whether a def's `qualifiedName` may ALREADY encode its enclosing namespace.
@@ -2546,6 +2548,12 @@ export function tagNamespacePrefixes(
       const name = scope.ownedDefs.find((d) => d.type === 'Namespace')?.qualifiedName;
       return name?.slice(name.lastIndexOf('.') + 1);
     });
+
+  const tag = (def: DefinitionNamespaces, prefix: string) => {
+    const lookup = options.lookupPrefix?.(prefix) ?? prefix;
+    if (lookup !== prefix) def.graphNamespacePrefix = prefix;
+    if (lookup) def.namespacePrefix = lookup;
+  };
 
   // Enclosing-namespace prefix for a scope: the dotted path of each ancestor
   // Namespace scope's name, outermost-first (`['Outer','Inner'] → 'Outer.Inner'`).
@@ -2572,7 +2580,7 @@ export function tagNamespacePrefixes(
       const q = def.qualifiedName;
       if (q === undefined || q.length === 0) continue;
       if (alreadyQualified && (q === prefix || q.startsWith(`${prefix}.`))) continue;
-      def.namespacePrefix = prefix;
+      tag(def, prefix);
     }
   }
 
@@ -2595,7 +2603,7 @@ export function tagNamespacePrefixes(
       if (q === undefined || q.length === 0) continue;
       if (alreadyQualified && (q === fullPrefix || q.startsWith(`${fullPrefix}.`))) continue;
       if (def.namespacePrefix !== undefined) continue;
-      def.namespacePrefix = fullPrefix;
+      tag(def, fullPrefix);
     }
   }
 }

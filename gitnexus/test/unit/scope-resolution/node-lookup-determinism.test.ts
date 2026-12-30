@@ -332,6 +332,24 @@ describe('resolveDefGraphId memo', () => {
     );
   });
 
+  it('rechecks structural namespace changes that leave the lookup name unchanged', () => {
+    const def = {
+      type: 'Class' as const,
+      qualifiedName: 'Item',
+      namespacePrefix: 'outer',
+      graphNamespacePrefix: 'outer.first',
+    };
+    const lookup = new Map([
+      [qualifiedKey(FILE, 'Class', 'outer.Item'), 'outer'],
+      [qualifiedKey(FILE, 'Class', 'outer.first.Item'), 'first'],
+      [qualifiedKey(FILE, 'Class', 'outer.second.Item'), 'second'],
+    ]);
+
+    expect(resolveDefGraphId(FILE, def, lookup)).toBe('first');
+    def.graphNamespacePrefix = 'outer.second';
+    expect(resolveDefGraphId(FILE, def, lookup)).toBe('second');
+  });
+
   it('rechecks the file and overload when a definition is reused', () => {
     const def = { type: 'Function' as const, qualifiedName: 'pick', parameterTypes: ['int'] };
     const lookup = new Map([
