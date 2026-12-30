@@ -54,6 +54,12 @@ import { chunk } from '../../lib/utils.js';
 import { LBUG_QUERY_BATCH_SIZE } from '../lbug/query-batch.js';
 import { EMBEDDING_TABLE_NAME, EMBEDDING_INDEX_NAME, STALE_HASH_SENTINEL } from '../lbug/schema.js';
 import { loadVectorExtension, createVectorIndex } from '../lbug/lbug-adapter.js';
+import { rethrowSymbolIdentityError } from '../lbug/query-result-integrity.js';
+import {
+  classifySemanticSearchError,
+  isMissingLegacyEmbeddingTable,
+  type SemanticSearchDiagnostics,
+} from '../search/search-errors.js';
 import { escapeCypherString } from 'gitnexus-shared';
 import type { ExtensionInstallPolicy } from '../lbug/extension-loader.js';
 import { getExactScanLimit } from '../platform/capabilities.js';
@@ -1344,6 +1350,7 @@ export const semanticSearch = async (
   maxDistance: number = getVectorMaxDistance(DEFAULT_VECTOR_MAX_DISTANCE),
   snapshot?: VectorSearchSnapshot,
   embedQuery?: (text: string) => Promise<readonly number[]>,
+  diagnostics?: SemanticSearchDiagnostics,
 ): Promise<SemanticSearchResult[]> => {
   const queryVector = async (): Promise<number[]> => {
     if (embedQuery) return [...(await embedQuery(query))];
@@ -1363,11 +1370,14 @@ export const semanticSearch = async (
     if (chunks) bestChunks = new Map(chunks.map(({ nodeId, ...chunk }) => [nodeId, chunk]));
   }
   if (!generationSelected) {
-    // determinism: probe — existence only. Only `exists.length` is read; which
-    // row LIMIT 1 returns cannot change whether the table is empty.
-    const exists = await executeQuery(`MATCH (e:${EMBEDDING_TABLE_NAME}) RETURN 1 AS ok LIMIT 1`);
-    if (!exists.length) {
-      return [];
+    try {
+      // determinism: probe — existence only. Only `exists.length` is read; which
+      // row LIMIT 1 returns cannot change whether the table is empty.
+      const exists = await executeQuery(`MATCH (e:${EMBEDDING_TABLE_NAME}) RETURN 1 AS ok LIMIT 1`);
+      if (!exists.length) return [];
+    } catch (error) {
+      if (isMissingLegacyEmbeddingTable(error)) return [];
+      throw error;
     }
 
     const queryVec = await queryVector();
@@ -1457,6 +1467,7 @@ export const semanticSearch = async (
 
   // Batch-fetch metadata per label
   const results: SemanticSearchResult[] = [];
+  let metadataErrorCategory: string | undefined;
 
   for (const [label, items] of byLabel) {
     const idList = items.map((i) => `'${escapeCypherString(i.nodeId)}'`).join(', ');
@@ -1486,11 +1497,16 @@ export const semanticSearch = async (
           });
         }
       }
-    } catch {
-      // Table might not exist, skip
+    } catch (error) {
+      rethrowSymbolIdentityError(error);
+      metadataErrorCategory ??= classifySemanticSearchError(error);
     }
   }
 
+  if (metadataErrorCategory) {
+    if (diagnostics) diagnostics.metadataErrorCategory = metadataErrorCategory;
+    else logger.warn({ category: metadataErrorCategory }, 'Semantic search metadata lookup failed');
+  }
   results.sort((a, b) => a.distance - b.distance);
 
   return results;

@@ -34,6 +34,7 @@ vi.mock('../../src/core/lbug/lbug-config.js', async (original) => ({
   createLbugDatabase: mocks.create,
 }));
 import {
+  acquireVectorReader,
   closeLbug,
   initLbug,
   isLbugReady,
@@ -196,6 +197,127 @@ describe('adaptive vector reader reservations (#4807)', () => {
   const mib = 1024 * 1024;
   const small = { ...options, bufferPoolBytes: 102 * mib, aggregateBudgetBytes: 512 * mib };
   const large = { ...options, bufferPoolBytes: 204 * mib, aggregateBudgetBytes: 1024 * mib };
+  const single = { ...options, aggregateBudgetBytes: options.bufferPoolBytes };
+
+  it('leases the reopened reader before a competing open can evict it', async () => {
+    const first = await file('first');
+    const next = await file('next');
+    await initLbug(first, first, single);
+    await fs.rename(await file('replacement'), first);
+
+    const opening = acquireVectorReader(first, single);
+    const competing = initLbug(next, next, single);
+    const release = await opening;
+    try {
+      await expect(competing).rejects.toThrow('Vector buffer pool');
+      expect(mocks.create).toHaveBeenCalledTimes(2);
+      expect(mocks.create.mock.results[0].value.close).toHaveBeenCalledOnce();
+      expect(isLbugReady(first)).toBe(true);
+    } finally {
+      release();
+    }
+    await initLbug(next, next, single);
+    expect(isLbugReady(first)).toBe(false);
+  });
+
+  it('defers a second replacement while an embedding still holds the reader', async () => {
+    const first = await file('first');
+    const release = await acquireVectorReader(first, single);
+    try {
+      await fs.rename(await file('replacement'), first);
+      await expect(acquireVectorReader(first, single)).rejects.toThrow('previous generation');
+      expect(mocks.create.mock.results[0].value.close).not.toHaveBeenCalled();
+      expect(isLbugReady(first)).toBe(true);
+    } finally {
+      release();
+    }
+    await expect(initLbug(first, first, single)).resolves.toBe(true);
+    expect(mocks.create.mock.results[0].value.close).toHaveBeenCalledOnce();
+  });
+
+  it('refuses a replaced reader until an outstanding native operation returns', async () => {
+    const first = await file('first');
+    await initLbug(first, first, single);
+    let finish!: (loaded: boolean) => void;
+    mocks.vector.mockReturnValueOnce(
+      new Promise<boolean>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const pending = ensureVectorExtension(first);
+    try {
+      await fs.rename(await file('replacement'), first);
+      await expect(acquireVectorReader(first, single)).rejects.toThrow('previous generation');
+      expect(mocks.create.mock.results[0].value.close).not.toHaveBeenCalled();
+    } finally {
+      finish(true);
+      await pending;
+    }
+    const release = await acquireVectorReader(first, single);
+    release();
+    expect(mocks.create.mock.results[0].value.close).toHaveBeenCalledOnce();
+  });
+
+  it('charges a failed close until it succeeds and never reuses the closing handle', async () => {
+    const first = await file('first');
+    const alias = path.join(directory, 'alias');
+    await fs.link(first, alias);
+    const next = await file('next');
+    await initLbug(first, first, single);
+    const db = mocks.create.mock.results[0].value;
+    db.close
+      .mockRejectedValueOnce(new Error('first failure'))
+      .mockRejectedValueOnce(new Error('retry failed'));
+    await expect(initLbug(next, next, single)).rejects.toThrow('Vector buffer pool');
+    expect(isLbugReady(first)).toBe(false);
+    await expect(initLbug(alias, alias, large)).rejects.toThrow('Vector buffer pool');
+    expect(isLbugReady(alias)).toBe(false);
+    expect(mocks.create).toHaveBeenCalledOnce();
+    await initLbug(next, next, single);
+    expect(db.close).toHaveBeenCalledTimes(3);
+    expect(mocks.create).toHaveBeenCalledTimes(2);
+  });
+
+  it('still counts a failed LRU close against the reader limit before budget admission', async () => {
+    const limit = getMaxResidentRepos();
+    const first = await file('first');
+    const next = await file('next');
+    const ample = { ...options, aggregateBudgetBytes: (limit + 1) * options.bufferPoolBytes };
+    await initLbug(first, first, ample);
+    const db = mocks.create.mock.results[0].value;
+    db.close.mockRejectedValueOnce(new Error('close failed'));
+    const releases = [];
+    try {
+      for (let i = 1; i < limit; i++) {
+        releases.push(await acquireVectorReader(await file(String(i)), ample));
+      }
+      await expect(initLbug(next, next, ample)).rejects.toThrow('Vector buffer pool');
+      expect(db.close).toHaveBeenCalledOnce();
+      expect(mocks.create).toHaveBeenCalledTimes(limit);
+      await initLbug(next, next, ample);
+      expect(db.close).toHaveBeenCalledTimes(2);
+      expect(isLbugReady(next)).toBe(true);
+    } finally {
+      for (const release of releases) release();
+    }
+  });
+
+  it('keeps the reservation if prewarm rollback cannot close the database', async () => {
+    const first = await file('first');
+    const next = await file('next');
+    const close = vi
+      .fn(async () => {})
+      .mockRejectedValueOnce(new Error('close failed'))
+      .mockRejectedValueOnce(new Error('retry failed'));
+    mocks.create.mockReturnValueOnce({ init: vi.fn(async () => {}), close });
+    mocks.threads.mockRejectedValueOnce(new Error('prewarm failed'));
+    await expect(initLbug(first, first, single)).rejects.toThrow('prewarm failed');
+    await expect(initLbug(next, next, single)).rejects.toThrow('Vector buffer pool');
+    expect(mocks.create).toHaveBeenCalledOnce();
+    await initLbug(next, next, single);
+    expect(close).toHaveBeenCalledTimes(3);
+    expect(isLbugReady(next)).toBe(true);
+  });
 
   it('serializes size changes with the first open and retains the reservation until the last link closes', async () => {
     const first = await file('first');
@@ -241,11 +363,13 @@ describe('adaptive vector reader reservations (#4807)', () => {
 
   it('does not charge a failed open or retain its requested size', async () => {
     const target = await file('vectors');
+    const failure = new Error('native open failed');
     mocks.create.mockImplementationOnce(() => ({
       init: async () => {
-        throw new Error('native open failed');
+        throw failure;
       },
-      close: vi.fn(async () => {}),
+      // Ladybug waits on the same rejected initialization promise in close().
+      close: vi.fn().mockRejectedValue(failure),
     }));
     await expect(initLbug(target, target, large)).rejects.toThrow('native open failed');
     await initLbug(target, target, { ...small, aggregateBudgetBytes: small.bufferPoolBytes });

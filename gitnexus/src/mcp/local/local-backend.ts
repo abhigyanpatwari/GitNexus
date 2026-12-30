@@ -158,6 +158,9 @@ import { classifyIndexedImages, loadIndexedFileHashes } from '../../storage/inde
 import {
   classifySemanticSearchError,
   isBenignMissingTableError,
+  isMissingLegacyEmbeddingTable,
+  SEMANTIC_METADATA_WARNING,
+  type SemanticSearchDiagnostics,
 } from '../../core/search/search-errors.js';
 import { PhaseTimer } from '../../core/search/phase-timer.js';
 import { ftsDegradedWarning, ftsQueryFailedWarning } from '../../core/search/fts-indexes.js';
@@ -1396,6 +1399,12 @@ function asSentence(err: unknown): string {
   return /[.!?]$/u.test(message) ? message : `${message}.`;
 }
 
+interface VectorSearchDiagnostics extends SemanticSearchDiagnostics {
+  reason?: string;
+  embeddingDims?: number;
+  semanticFailed?: boolean;
+}
+
 interface RepoHandle {
   id: string; // unique key = repo name (basename)
   name: string;
@@ -2398,6 +2407,7 @@ export class LocalBackend {
    */
   private warnedMissingEmbeddingStack = false;
   private warnedSemanticSearchError = false;
+  private warnedSemanticMetadataError = false;
   private warnedNoEmbeddingVectors = false;
 
   /**
@@ -4245,8 +4255,7 @@ export class LocalBackend {
     // over a single `current` phase slot.
     const searchLimit = processLimit * maxSymbolsPerProcess; // fetch enough raw results
     const ftsDisabledReason = getFtsDisabledReason(meta?.capabilities?.fts);
-    const vectorDegraded: { reason?: string; embeddingDims?: number; semanticFailed?: boolean } =
-      {};
+    const vectorDegraded: VectorSearchDiagnostics = {};
     const [bm25Outcome, semanticOutcome] = await Promise.allSettled([
       timer.time('bm25', this.bm25Search(repo, searchQuery, searchLimit, ftsDisabledReason)),
       timer.time('vector', this.semanticSearch(repo, searchQuery, searchLimit, vectorDegraded)),
@@ -4959,6 +4968,15 @@ export class LocalBackend {
           ? 'Semantic search failed; results are keyword-only. Graph and keyword search remain available.'
           : 'Semantic search failed; graph search remains available.',
       );
+    } else if (vectorDegraded.metadataErrorCategory) {
+      warnings.push(SEMANTIC_METADATA_WARNING);
+      if (!this.warnedSemanticMetadataError) {
+        this.warnedSemanticMetadataError = true;
+        logger.warn(
+          { category: vectorDegraded.metadataErrorCategory },
+          'GitNexus [query:vector]: semantic search metadata lookup failed',
+        );
+      }
     } else if (vectorDegraded.reason) {
       warnings.push(vectorDegraded.reason);
     }
@@ -4979,7 +4997,9 @@ export class LocalBackend {
       timing,
       ...(contentAvailability ? { contentAvailability } : {}),
       ...(warnings.length > 0 && { warning: warnings.join(' ') }),
-      ...((enrichmentDegraded || ftsPartial) && { partial: true }),
+      ...((enrichmentDegraded || ftsPartial || vectorDegraded.metadataErrorCategory) && {
+        partial: true,
+      }),
     };
   }
 
@@ -5187,7 +5207,7 @@ export class LocalBackend {
     repo: RepoHandle,
     query: string,
     limit: number,
-    degraded?: { reason?: string; embeddingDims?: number; semanticFailed?: boolean },
+    degraded?: VectorSearchDiagnostics,
   ): Promise<any[]> {
     try {
       if (repo.generationUnknown) {
@@ -5273,7 +5293,7 @@ export class LocalBackend {
           );
         } catch (err) {
           rethrowSymbolIdentityError(err);
-          if (isBenignMissingTableError(err)) {
+          if (isMissingLegacyEmbeddingTable(err)) {
             this.logKeywordOnlyEmbeddings();
             return [];
           }
@@ -5450,6 +5470,7 @@ export class LocalBackend {
           }
         } catch (err) {
           rethrowSymbolIdentityError(err);
+          if (degraded) degraded.metadataErrorCategory ??= classifySemanticSearchError(err);
         }
       }
 

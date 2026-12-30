@@ -553,7 +553,7 @@ export function registerGroupCommands(program: Command): void {
         try {
           await backend.init();
 
-          console.log(`Searching "${queryText}" across group "${name}"...\n`);
+          if (!opts.json) console.log(`Searching "${queryText}" across group "${name}"...\n`);
 
           const raw = await backend.getGroupService().groupQuery({
             name,
@@ -569,12 +569,15 @@ export function registerGroupCommands(program: Command): void {
 
           const merged = raw as {
             results: Array<Record<string, unknown>>;
-            per_repo: Array<{ repo: string; count: number }>;
+            per_repo: Array<{ repo: string; count: number; warning?: string }>;
           };
 
           if (opts.json) {
             console.log(JSON.stringify(raw, null, 2));
           } else {
+            for (const { repo, warning } of merged.per_repo) {
+              if (warning) console.log(`  Warning [${repo}] ${warning}`);
+            }
             console.log(`Results (top ${merged.results.length}):\n`);
             for (const p of merged.results) {
               const label = (p.summary || p.heuristicLabel || p.name || 'unnamed') as string;

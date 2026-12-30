@@ -29,9 +29,13 @@ const mocks = vi.hoisted(() => ({
   releaseIndexLock: vi.fn(),
   ensurePrivateSharedGraph: vi.fn(),
   runEmbeddingPipeline: vi.fn(),
-  semanticSearch: vi.fn(async () => [
-    { nodeId: 'Function:a.ts:alpha', name: 'alpha', distance: 0 },
-  ]),
+  semanticSearch: vi.fn(
+    async (
+      ..._args: Parameters<
+        typeof import('../../src/core/embeddings/embedding-pipeline.js').semanticSearch
+      >
+    ) => [{ nodeId: 'Function:a.ts:alpha', name: 'alpha', distance: 0 }],
+  ),
   embedQuery: vi.fn(async () => [1, 0, 0, 0]),
   isEmbedderReady: vi.fn(() => false),
   runAnalysisEmbeddingPhase: vi.fn(),
@@ -732,6 +736,34 @@ describe('/api/search search-lane degradation', () => {
     expect(body.warning).toMatch(/semantic search failed/i);
     expect(body.warning).not.toContain('keyword-only');
   });
+
+  it.each(['semantic', 'hybrid'])(
+    'returns surviving %s matches with a warning when semantic metadata fails',
+    async (mode) => {
+      mocks.search.mockResolvedValue({
+        results: [{ filePath: 'keyword.ts', score: 2, rank: 1 }],
+        ftsAvailable: true,
+      });
+      mocks.semanticSearch.mockImplementationOnce(async (...args) => {
+        if (args[6]) args[6].metadataErrorCategory = 'timeout';
+        return [{ nodeId: 'Function:a.ts:alpha', name: 'alpha', distance: 0 }];
+      });
+      const log = _captureLogger();
+      try {
+        const { body } = await invoke('/api/search', {}, { mode, enrich: false });
+        expect(body.results).toContainEqual(expect.objectContaining({ name: 'alpha' }));
+        if (mode === 'hybrid') {
+          expect(body.results).toContainEqual(expect.objectContaining({ filePath: 'keyword.ts' }));
+        }
+        expect(body.warning).toMatch(/semantic search.*metadata/i);
+        expect(log.records()).toContainEqual(expect.objectContaining({ category: 'timeout' }));
+        const healthy = await invoke('/api/search', {}, { mode, enrich: false });
+        expect(healthy.body.warning).toBeUndefined();
+      } finally {
+        log.restore();
+      }
+    },
+  );
 
   it('reports query failure without exposing the error string or misleading repair advice', async () => {
     const log = _captureLogger();

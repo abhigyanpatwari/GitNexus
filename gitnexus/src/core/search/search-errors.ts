@@ -1,3 +1,22 @@
+import { EMBEDDING_TABLE_NAME } from 'gitnexus-shared';
+
+/** Request-scoped diagnostics for lookups that can fail after vector ranking succeeds. */
+export interface SemanticSearchDiagnostics {
+  metadataErrorCategory?: string;
+}
+
+export const SEMANTIC_METADATA_WARNING =
+  'Semantic search is incomplete because a metadata lookup failed. Some matches may be missing.';
+
+/** Only the initial legacy probe can treat a missing embedding table as an empty index. */
+export function isMissingLegacyEmbeddingTable(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : error;
+  if (typeof message !== 'string') return false;
+  // LADYBUGDB-CONTRACT: "Binder exception: Table CodeEmbedding does not exist."
+  const missing = /(?:^|:\s*)Table (\w+) does not exist\b/i.exec(message);
+  return missing?.[1] === EMBEDDING_TABLE_NAME;
+}
+
 /** Preserve a failed checkout's category without passing native error details to HTTP callers. */
 export class VectorExtensionLoadError extends Error {
   readonly category: string;

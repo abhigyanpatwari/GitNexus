@@ -159,6 +159,8 @@ export function addPoolCloseListener(listener: PoolCloseListener): () => void {
  */
 interface SharedDB {
   db: lbug.Database;
+  /** A vector entry left at zero between locked operations failed to close.
+   * Its reservation remains charged, but the handle cannot be reused. */
   refCount: number;
   ftsLoaded: boolean;
   /** VECTOR loaded on this Database. Extension load scope is per-Database
@@ -401,7 +403,25 @@ async function admitVectorReader(bytes: number, budget: number): Promise<void> {
     }
     if (readers < MAX_POOL_SIZE && reserved + bytes <= budget) return;
     if (!(await evictOldest('vector')))
-      throw new Error('Vector buffer pool budget exhausted by active readers');
+      throw new Error('Vector buffer pool budget exhausted by active readers or pending closes');
+  }
+}
+
+/** Called under the pool lock on last release or prewarm rollback. */
+async function closeOwnedDatabase(cacheKey: string, shared: SharedDB): Promise<void> {
+  try {
+    await shared.db.close();
+  } catch {
+    if (shared.artifactOptions) return;
+    // Graph databases retain their existing best-effort close behavior.
+  }
+  dbCache.delete(cacheKey);
+}
+
+/** Retry each uncertain release once per new vector open, never in the eviction loop. */
+async function retryVectorCloses(): Promise<void> {
+  for (const [key, shared] of dbCache) {
+    if (shared.artifactOptions && shared.refCount === 0) await closeOwnedDatabase(key, shared);
   }
 }
 
@@ -484,8 +504,7 @@ async function closeOne(repoId: string): Promise<void> {
         // Database handle whose close() drives the checkpoint that the caller's
         // subsequent reopen (evictLRU / the "idle & changed" path below) must not
         // race. See the awaited call site in evictLRU for the full rationale.
-        await shared.db.close().catch(() => {});
-        dbCache.delete(cacheKey);
+        await closeOwnedDatabase(cacheKey, shared);
       }
     }
   }
@@ -950,11 +969,27 @@ export function ladybugUnavailableError(
  * bookkeeping on "did the pool actually roll over" (LocalBackend) use the
  * return value; callers that only need the pool ready can ignore it.
  */
-export const initLbug = async (
+export const initLbug = (
   repoId: string,
   dbPath: string,
   artifactOptions?: VectorPoolOptions,
-): Promise<boolean> => {
+): Promise<boolean> => openPool(repoId, dbPath, artifactOptions, (reopened) => reopened);
+
+/** Lease the actual opened reader, including after replacement of an old inode.
+ * The lease must be in place before the next queued admission can evict it. */
+export function acquireVectorReader(
+  dbPath: string,
+  options: VectorPoolOptions,
+): Promise<() => void> {
+  return openPool(dbPath, dbPath, options, () => pinRepo(dbPath));
+}
+
+async function openPool<T>(
+  repoId: string,
+  dbPath: string,
+  artifactOptions: VectorPoolOptions | undefined,
+  onReady: (reopened: boolean) => T,
+): Promise<T> {
   if (
     artifactOptions &&
     (artifactOptions.kind !== 'vector' ||
@@ -968,15 +1003,19 @@ export const initLbug = async (
   let lastError: Error | undefined;
   let lastEffectiveDbPath: string | undefined;
   for (let attempt = 1; attempt <= LOCK_RETRY_ATTEMPTS; attempt++) {
-    const result = await withPoolLock(() => initLbugInner(repoId, dbPath, reservation));
-    if (result.status === 'done') return result.reopened;
+    const result = await withPoolLock(async () => {
+      const opened = await initLbugInner(repoId, dbPath, reservation);
+      if (opened.status === 'retry') return opened;
+      return { status: 'done' as const, value: onReady(opened.reopened) };
+    });
+    if (result.status === 'done') return result.value;
     lastError = result.error;
     lastEffectiveDbPath = result.effectiveDbPath;
     if (attempt === LOCK_RETRY_ATTEMPTS) break;
     await sleep(LOCK_RETRY_DELAY_MS * attempt);
   }
   throw ladybugUnavailableError(repoId, lastError, lastEffectiveDbPath ?? dbPath);
-};
+}
 
 const initLbugInner = async (
   repoId: string,
@@ -999,6 +1038,10 @@ const initLbugInner = async (
     if (existing.dbPath === dbPath && !dbIdentityChanged(existing.dbIdentity, current)) {
       return { status: 'done', reopened: false }; // unchanged → reuse
     }
+    // A lease covers the embedding step. A native operation can outlive its
+    // lease after a timeout. Neither can safely serve a different generation.
+    if (existing.artifactOptions && (pinnedRepos.has(repoId) || existing.checkedOut > 0))
+      throw new Error('LadybugDB vector reader is still serving a previous generation');
     // A query is in flight on this entry; closing its connection (and the
     // shared Database at refCount 0) mid-use is a native use-after-free. Serve
     // the current handle for this dispatch — the next initLbug that finds the
@@ -1085,6 +1128,8 @@ async function openVectorReadOnlyDatabase(
     await db.init();
     return db;
   } catch (error) {
+    // No native reader was initialized. Ladybug's close() can rethrow the
+    // rejected init promise forever, so it cannot serve as a release receipt.
     if (db) await db.close().catch(() => {});
     throw error;
   } finally {
@@ -1113,6 +1158,11 @@ async function doInitLbug(
   // share the last resident reference even after a RAM limit reduction.
   const vectorKey = artifactOptions ? await vectorDatabaseKey(dbPath) : undefined;
   const cacheKey = vectorKey ?? dbPath;
+  if (artifactOptions) {
+    await retryVectorCloses();
+    if (dbCache.get(cacheKey)?.refCount === 0)
+      throw new Error('Vector buffer pool release is still pending');
+  }
 
   // Awaited: without this, the connection opened just below could race the
   // checkpoint from the LRU victim's still-in-flight close (see evictLRU /
@@ -1248,8 +1298,8 @@ async function doInitLbug(
     await Promise.allSettled(available.map((connection) => connection.close()));
     shared.refCount--;
     if (shared.refCount === 0) {
-      dbCache.delete(cacheKey);
-      if (!shared.external) await db.close().catch(() => {});
+      if (shared.external) dbCache.delete(cacheKey);
+      else await closeOwnedDatabase(cacheKey, shared);
     }
     throw error;
   } finally {
@@ -1711,6 +1761,7 @@ export const closeLbug = async (repoId?: string): Promise<void> => {
   // to mean "pool is now empty" would find that new entry still resident
   // (review finding on PR #3187).
   await withPoolLock(async () => {
+    await retryVectorCloses();
     for (const id of [...pool.keys()]) {
       await closeOne(id);
     }

@@ -9,8 +9,7 @@ import {
   selectVectorGeneration,
 } from '../../storage/vector-generation.js';
 import {
-  initLbug,
-  pinRepo,
+  acquireVectorReader,
   executeParameterized,
   ensureVectorExtension,
   getMaxResidentRepos,
@@ -124,10 +123,11 @@ export async function searchVectorGeneration(
         path.basename(path.dirname(snapshot.metadataDirectory)) === 'branches'))
       ? snapshot.metadata
       : undefined;
+  let release: (() => void) | undefined;
   const open = async () => {
     await assertOwnedVectorGeneration(snapshot.metadataDirectory, artifactIdentity);
     const memoryBytes = effectiveRamBytes();
-    await initLbug(dbPath, dbPath, {
+    release = await acquireVectorReader(dbPath, {
       kind: 'vector',
       bufferPoolBytes: resolveVectorReaderPoolBytes(
         selected.generation.chunks,
@@ -139,7 +139,6 @@ export async function searchVectorGeneration(
     });
   };
   let unpin: (() => Promise<void>) | undefined;
-  const release = pinRepo(dbPath);
   try {
     if (deferred) {
       unpin = await pinDeferredVector(snapshot.metadataDirectory, deferred, open);
@@ -223,17 +222,14 @@ export async function searchVectorGeneration(
       .slice(0, limit);
   } catch (error) {
     if (deferred && isMissingFilesystemError(error)) {
-      if (await vectorReadIsCurrent(snapshot.metadataDirectory, deferred)) {
-        logger.warn(
-          { err: error },
-          'Deferred vector artifact missing while metadata is still current; treating as unavailable',
-        );
-      }
-      return [];
+      // Retirement can race a read. Only a retired publication is a quiet miss.
+      if (!(await vectorReadIsCurrent(snapshot.metadataDirectory, deferred))) return [];
+      // Once open, a missing file may belong to the embedder instead.
+      if (!unpin) throw new Error('Published vector artifact is unverified: missing file');
     }
     throw error;
   } finally {
-    release();
+    release?.();
     await unpin?.();
   }
 }

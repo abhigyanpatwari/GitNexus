@@ -301,6 +301,42 @@ describe('LocalBackend.semanticSearch — missing-stack warning (#2372)', () => 
     }
   });
 
+  it.each([true, false])(
+    'reports a metadata timeout on every query and keeps surviving hits (other semantic hit: %s)',
+    async (otherHit) => {
+      const query = prepareQuery();
+      const failed = { nodeId: 'Function:src/auth.ts:timeout', distance: 0.1 };
+      const healthy = { nodeId: 'Function:src/token.ts:decode', distance: 0.2 };
+      searchVectorGenerationMock.mockResolvedValue(otherHit ? [failed, healthy] : [failed]);
+      executeParameterizedMock.mockImplementation(async (_db, _sql, params) => {
+        if (params?.nodeId === failed.nodeId) throw new Error('timeout at private-path');
+        if (params?.nodeId === healthy.nodeId)
+          return [{ name: 'decode', filePath: 'src/token.ts' }];
+        return [];
+      });
+
+      const cap = _captureLogger();
+      try {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const result = await query();
+          const names = result.definitions.map((d) => d.name);
+          expect(names).toContain('validateToken');
+          if (otherHit) expect(names).toContain('decode');
+          expect(result).toMatchObject({ partial: true });
+          expect(result.warning).toMatch(/semantic search.*metadata/i);
+          expect(result.warning).not.toMatch(/keyword-only|private-path/);
+        }
+        const logs = cap.records().filter((r) => r.category === 'timeout');
+        expect(logs).toHaveLength(1);
+        expect(cap.text()).not.toContain('private-path');
+        executeParameterizedMock.mockResolvedValue([]);
+        expect((await query()).warning).toBeUndefined();
+      } finally {
+        cap.restore();
+      }
+    },
+  );
+
   it('logs once when the index has no embedding rows (#3372)', async () => {
     executeQueryMock.mockResolvedValue([{ cnt: 0 }]);
     const backend = new LocalBackend();
@@ -359,11 +395,34 @@ describe('LocalBackend.semanticSearch — missing-stack warning (#2372)', () => 
   );
 
   it.each([
-    'Binder exception: Table CodeEmbedding does not exist.',
     'No such rel STEP_IN_PROCESS',
     'No such relation STEP_IN_PROCESS',
     'Relation STEP_IN_PROCESS does not exist',
     'Relationship MEMBER_OF not found',
+  ])('keeps missing optional enrichment relations quiet: %s', async (message) => {
+    const query = prepareQuery();
+    searchVectorGenerationMock.mockResolvedValue([]);
+    executeParameterizedMock.mockRejectedValue(new Error(message));
+    const result = await query();
+    expect(executeParameterizedMock).toHaveBeenCalled();
+    expect(result.warning).toBeUndefined();
+    expect(result).not.toHaveProperty('partial');
+  });
+
+  it.each([
+    'Table RequiredData does not exist during MATCH (e:CodeEmbedding)',
+    'Table CodeEmbeddingBackup does not exist',
+    'Property foo on Table CodeEmbedding does not exist',
+  ])('reports a failed legacy probe for unrelated schema errors: %s', async (message) => {
+    executeQueryMock.mockRejectedValue(new Error(message));
+    const degraded = { semanticFailed: false };
+    expect(await callSemanticSearch(new LocalBackend(), degraded)).toEqual([]);
+    expect(degraded.semanticFailed).toBe(true);
+  });
+
+  it.each([
+    'Binder exception: Table CodeEmbedding does not exist.',
+    'Table CodeEmbedding does not exist',
   ])(
     'logs once for missing optional schema without reporting a failed search (#3372): %s',
     async (message) => {

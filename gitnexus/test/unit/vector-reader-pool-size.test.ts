@@ -1,7 +1,8 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
-  initLbug: vi.fn(),
+  acquireVectorReader: vi.fn(),
+  release: vi.fn(),
   executeParameterized: vi.fn(),
   ensureVectorExtension: vi.fn(),
   selectVectorGeneration: vi.fn(),
@@ -11,8 +12,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('../../src/core/lbug/pool-adapter.js', async (original) => ({
   ...(await original<typeof import('../../src/core/lbug/pool-adapter.js')>()),
-  initLbug: mocks.initLbug,
-  pinRepo: () => () => {},
+  acquireVectorReader: mocks.acquireVectorReader,
   executeParameterized: mocks.executeParameterized,
   ensureVectorExtension: mocks.ensureVectorExtension,
 }));
@@ -96,9 +96,11 @@ describe('published vector reader (#4807)', () => {
     );
 
   beforeEach(() => {
+    // Keep the large fixture above the exact fallback limit on every host.
+    vi.stubEnv('GITNEXUS_SEMANTIC_EXACT_SCAN_LIMIT', '10000');
     vi.clearAllMocks();
     mocks.effectiveRamBytes.mockReturnValue(16 * GIB);
-    mocks.initLbug.mockResolvedValue(true);
+    mocks.acquireVectorReader.mockResolvedValue(mocks.release);
     mocks.assertOwnedVectorGeneration.mockResolvedValue('/tmp/vectors');
     mocks.ensureVectorExtension.mockResolvedValue(true);
     selectPublication(479_364);
@@ -114,6 +116,10 @@ describe('published vector reader (#4807)', () => {
         },
       ])
       .mockResolvedValue([]);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
   });
 
   function selectPublication(chunks: number) {
@@ -132,7 +138,7 @@ describe('published vector reader (#4807)', () => {
 
   it('requests a bounded pool and keeps successful zero-match queries quiet', async () => {
     await expect(search()).resolves.toEqual([]);
-    expect(mocks.initLbug).toHaveBeenCalledWith('/tmp/vectors', '/tmp/vectors', {
+    expect(mocks.acquireVectorReader).toHaveBeenCalledWith('/tmp/vectors', {
       kind: 'vector',
       bufferPoolBytes: 819 * MIB,
       aggregateBudgetBytes: 4 * GIB,
@@ -140,6 +146,16 @@ describe('published vector reader (#4807)', () => {
     });
     expect(embed).toHaveBeenCalledOnce();
     expect(mocks.executeParameterized.mock.calls[1][1]).toContain('QUERY_VECTOR_INDEX');
+    expect(mocks.release).toHaveBeenCalledOnce();
+  });
+
+  it('holds the reader during embedding and releases it on model failure', async () => {
+    embed.mockImplementationOnce(async () => {
+      expect(mocks.release).not.toHaveBeenCalled();
+      throw new Error('Embedding failed');
+    });
+    await expect(search()).rejects.toThrow('Embedding failed');
+    expect(mocks.release).toHaveBeenCalledOnce();
   });
 
   it('preserves a rejected checkout category without exposing its details', async () => {
@@ -154,6 +170,7 @@ describe('published vector reader (#4807)', () => {
     expect((failure as Error).message).not.toContain('private-path');
     expect((failure as Error).cause).toBeUndefined();
     expect(embed).not.toHaveBeenCalled();
+    expect(mocks.release).toHaveBeenCalledOnce();
   });
 
   it.each(['unavailable', 'rejected'])(
