@@ -835,6 +835,13 @@ export const probeBackendStatus = async (): Promise<BackendProbeStatus> => {
  * answers liveness; this goes through `/api/query`, the same path user queries
  * take, so a missing repo or a graph database that cannot be opened reports as
  * unavailable. Never throws.
+ *
+ * A 429 is not evidence the database is unavailable: `/api/query` is
+ * rate-limited per IP (#4612), and the probe shares that budget with user
+ * queries, so an exhausted budget would otherwise mark a healthy database
+ * unavailable and disable the query UI until the window resets. Rate
+ * limiting is transient — report ready and let the actual query surface the
+ * limit if it is still in force when the user runs it.
  */
 export const probeQueryService = async (repo?: string): Promise<boolean> => {
   try {
@@ -843,7 +850,7 @@ export const probeQueryService = async (repo?: string): Promise<boolean> => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ cypher: 'RETURN 1', repo }),
     });
-    return response.ok;
+    return response.ok || response.status === 429;
   } catch {
     return false;
   }

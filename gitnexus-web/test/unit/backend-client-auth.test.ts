@@ -155,6 +155,24 @@ describe('backend-client access token', () => {
       await expect(probeQueryService('missing')).resolves.toBe(false);
     });
 
+    it('treats a rate-limited probe as transient, not an unavailable database', async () => {
+      // /api/query is rate-limited per IP (#4612) and the probe shares that
+      // budget with user queries. A 429 says the budget is exhausted, not
+      // that the repo cannot be queried — reporting unavailable would
+      // disable the query UI on a healthy database until the window resets.
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(
+          async () =>
+            new Response('{"error":"Too many requests, please try again later."}', {
+              status: 429,
+            }),
+        ),
+      );
+
+      await expect(probeQueryService('repo-a')).resolves.toBe(true);
+    });
+
     it('reports a transport failure as unavailable without throwing', async () => {
       vi.stubGlobal(
         'fetch',
