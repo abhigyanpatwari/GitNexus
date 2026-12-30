@@ -11,7 +11,7 @@ import {
   parseTypeScript,
   staticMemberName,
   staticStringValue,
-} from '../helpers/parse-typescript-source.js';
+} from '../../tools/parse-typescript-source.js';
 import { CLI_SPAWN_PREFIX } from '../helpers/cli-entry.js';
 import { localizeCliHelp } from '../../src/cli/help-i18n.js';
 import { setCliLanguage, type SupportedCliLanguage } from '../../src/cli/i18n/index.js';

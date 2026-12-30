@@ -7,7 +7,7 @@
  * - Short content (≤ chunkSize): no chunking
  */
 
-export { type Chunk, characterChunk } from './character-chunk.js';
+export { type Chunk, characterChunk, sliceUtf16Overlap } from './character-chunk.js';
 
 import { iterateCharacterChunks } from './character-chunk.js';
 import type { Chunk } from './character-chunk.js';

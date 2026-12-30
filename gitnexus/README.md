@@ -335,6 +335,7 @@ gitnexus update                  # Install the latest published GitNexus (`npm i
 
 # Direct graph queries — the same tools the MCP server exposes, no MCP daemon needed
 gitnexus query "<concept>"                                    # Process-grouped hybrid search
+gitnexus query "buffer flush" --compact -l 2                  # First two distinct files, one pointer each
 gitnexus context <symbol> [--uid <uid> | --file <path>]       # 360° symbol view; flags disambiguate a shared name
 gitnexus impact <symbol> [--uid <uid> | --file <path> | --kind <kind>]  # Blast radius; flags disambiguate a shared name
 gitnexus trace [from] [to] [--from-uid <uid>] [--to-uid <uid>]  # Shortest directed path; a UID flag replaces its name
@@ -896,6 +897,14 @@ runtime dependencies Windows does not ship by default:
    <https://aka.ms/vs/17/release/vc_redist.x64.exe>
 2. **OpenSSL 3** — install it as a system runtime so `libssl-3-x64.dll` and
    `libcrypto-3-x64.dll` resolve without borrowing them from another application.
+   It must be a **3.x** release: OpenSSL 4 ships `libssl-4-x64.dll` and
+   `libcrypto-4-x64.dll`, which the extension does not load. Check the package
+   version before you install it. For example, `winget install ShiningLight.OpenSSL.Light`
+   installs the latest release, which may be 4.x.
+
+To check, run `where.exe libssl-3-x64.dll libcrypto-3-x64.dll` in a new terminal:
+it should print a path for each file. `gitnexus doctor` runs the same check
+when the extension fails to load, and names any OpenSSL 3 DLL it cannot find.
 
 The redistributable alone is **not** sufficient. Do not prepend a third-party
 application directory (including Git for Windows) to `PATH` to pick up those DLLs.

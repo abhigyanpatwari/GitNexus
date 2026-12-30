@@ -9,10 +9,50 @@
     "edges": 9,
     "declarations": 17
   },
+  "rust-build-child-path": {
+    "path": "compiler-conformance/rust-build-child-path",
+    "edges": 6,
+    "declarations": 8
+  },
+  "rust-build-reexport": {
+    "path": "compiler-conformance/rust-build-reexport",
+    "edges": 4,
+    "declarations": 6
+  },
+  "rust-build-type-alias": {
+    "path": "compiler-conformance/rust-build-type-alias",
+    "edges": 44,
+    "declarations": 76
+  },
+  "rust-dir-build": {
+    "path": "compiler-conformance/rust-dir-build",
+    "edges": 3,
+    "declarations": 4
+  },
+  "rust-dir-build-path": {
+    "path": "compiler-conformance/rust-dir-build-path",
+    "edges": 2,
+    "declarations": 3
+  },
+  "rust-file-build": {
+    "path": "compiler-conformance/rust-file-build",
+    "edges": 2,
+    "declarations": 3
+  },
+  "rust-file-build-path": {
+    "path": "compiler-conformance/rust-file-build-path",
+    "edges": 2,
+    "declarations": 3
+  },
   "rust-calls": {
     "path": "lang-resolution/rust-calls",
     "edges": 1,
     "declarations": 2
+  },
+  "rust-qualified-over-local": {
+    "path": "lang-resolution/qualified-over-local-rust",
+    "edges": 17,
+    "declarations": 11
   },
   "rust-field-chain": {
     "path": "compiler-conformance/rust-field-chain",
