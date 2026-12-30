@@ -117,7 +117,7 @@ The `initialize` response includes the Always Do / Never Do tool-usage policy in
 
 Call `list_repos` on the connected server to identify the repository the policy applies to. A shared filesystem allows a path match. Across mounts or machines, match the Git remote and use the branch or indexed commit to distinguish checkouts. For example, a client at `/client/GitNexus` might match a server entry named `gitnexus-release` at `/srv/gitnexus`. Pass the listed server path or unique name as `repo` in subsequent MCP calls. If the match is unclear, ask which listed entry to use. Git diff scopes use the server checkout.
 
-The server gives MCP tool examples and asks clients to determine the selected repository’s target branch. `gitnexus analyze` uses the same policy renderer in `gitnexus/src/mcp/tool-usage-policy.ts` for the managed blocks in `AGENTS.md` and `CLAUDE.md`. These files also show local shell commands using the checkout’s runner, such as `node .gitnexus/run.cjs`. They include the configured target branch, any enabled PDG or Spring Actuator guidance, symbol counts when enabled, resource links, and the skills table when available.
+The server gives MCP tool examples and asks clients to determine the selected repository’s target branch. `gitnexus analyze` uses the same policy renderer in `gitnexus/src/instructions/tool-usage-policy.ts` for the managed blocks in `AGENTS.md` and `CLAUDE.md`. These files also show local shell commands using the checkout’s runner, such as `node .gitnexus/run.cjs`. They include the configured target branch, any enabled PDG or Spring Actuator guidance, symbol counts when enabled, resource links, and the skills table when available.
 
 The field is always sent. With `GITNEXUS_MCP_READ_ONLY=1`, the server describes `rename` as preview-only.
 
@@ -315,6 +315,8 @@ affected_processes: [LoginFlow, RegistrationFlow, ...]
 ```
 
 When a changed symbol is a registered HTTP handler or its direct callee, `affected_route_consumers` lists matching requests. Each entry identifies the route, HTTP method, handler, changed symbol, requesting file and immediate caller files. Reindex to discover new routes and callers, including Go Kratos registrations and WeChat Mini Programs. A failed lookup sets `partial`. A shortened list sets `truncated`.
+
+`process_coverage` is independent of `partial` and `truncated`. A `complete` result means all six recorded process-detection counters are zero. An `incomplete` result includes the counters and `effective_limits`. Coverage is `unknown` while analysis is in progress or when the metadata is missing, invalid, uncertified, or from another graph generation. The CLI command `detect-changes` exits nonzero for both `incomplete` and `unknown`.
 
 ### Rename (Graph and Semantic Layer)
 

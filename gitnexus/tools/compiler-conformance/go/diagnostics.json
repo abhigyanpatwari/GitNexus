@@ -1,4 +1,178 @@
 {
+  "go-composite-map-key": [
+    {
+      "file": "keys.go",
+      "line": 16,
+      "column": 51,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type BadFunc) as Needs value in map index: BadFunc does not implement Needs (wrong type for method M)\n\t\thave M(func(int) bool, map[string]int)\n\t\twant M(func(int) string, map[string]int)",
+        "cannot use k (variable of int type BadFunc) as Needs value in map index: BadFunc does not implement Needs (wrong type for method M)\n\t\thave M(func(int) bool, map[string]int)\n\t\twant M(func(int) string, map[string]int)"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 16,
+      "column": 69,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type BadFunc) as Needs value in map index: BadFunc does not implement Needs (wrong type for method M)\n\t\thave M(func(int) bool, map[string]int)\n\t\twant M(func(int) string, map[string]int)",
+        "cannot use k (variable of int type BadFunc) as Needs value in map index: BadFunc does not implement Needs (wrong type for method M)\n\t\thave M(func(int) bool, map[string]int)\n\t\twant M(func(int) string, map[string]int)"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 17,
+      "column": 49,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type BadMap) as Needs value in map index: BadMap does not implement Needs (wrong type for method M)\n\t\thave M(func(int) string, map[int]int)\n\t\twant M(func(int) string, map[string]int)",
+        "cannot use k (variable of int type BadMap) as Needs value in map index: BadMap does not implement Needs (wrong type for method M)\n\t\thave M(func(int) string, map[int]int)\n\t\twant M(func(int) string, map[string]int)"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 17,
+      "column": 67,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type BadMap) as Needs value in map index: BadMap does not implement Needs (wrong type for method M)\n\t\thave M(func(int) string, map[int]int)\n\t\twant M(func(int) string, map[string]int)",
+        "cannot use k (variable of int type BadMap) as Needs value in map index: BadMap does not implement Needs (wrong type for method M)\n\t\thave M(func(int) string, map[int]int)\n\t\twant M(func(int) string, map[string]int)"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 19,
+      "column": 62,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type *map[int]int) as *map[string]int value in map index",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 19,
+      "column": 80,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type *map[int]int) as *map[string]int value in map index",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 20,
+      "column": 68,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type *map[string]bool) as *map[string]int value in map index",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 20,
+      "column": 86,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type *map[string]bool) as *map[string]int value in map index",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 22,
+      "column": 71,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type *func(int) bool) as *func(int) string value in map index",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 22,
+      "column": 89,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type *func(int) bool) as *func(int) string value in map index",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 23,
+      "column": 66,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type *func([]int)) as *func(...int) value in map index",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 23,
+      "column": 84,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type *func([]int)) as *func(...int) value in map index",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 25,
+      "column": 59,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type *Different) as *Named value in map index: *Different does not implement *Named (type *Named is pointer to interface, not interface)",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 25,
+      "column": 77,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type *Different) as *Named value in map index: *Different does not implement *Named (type *Named is pointer to interface, not interface)",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 27,
+      "column": 92,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type *interface{Run(string)}) as *interface{Run(int)} value in map index: *interface{Run(string)} does not implement *interface{Run(int)} (type *interface{Run(int)} is pointer to interface, not interface)",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 27,
+      "column": 110,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type *interface{Run(string)}) as *interface{Run(int)} value in map index: *interface{Run(string)} does not implement *interface{Run(int)} (type *interface{Run(int)} is pointer to interface, not interface)",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 28,
+      "column": 84,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type *interface{Stop()}) as *interface{Run()} value in map index: *interface{Stop()} does not implement *interface{Run()} (type *interface{Run()} is pointer to interface, not interface)",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 28,
+      "column": 102,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type *interface{Stop()}) as *interface{Run()} value in map index: *interface{Stop()} does not implement *interface{Run()} (type *interface{Run()} is pointer to interface, not interface)",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 31,
+      "column": 107,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type *interface{Extra(); Run(bool)}) as *interface{Extra(); Runner} value in map index: *interface{Extra(); Run(bool)} does not implement *interface{Extra(); Runner} (type *interface{Extra(); Runner} is pointer to interface, not interface)",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 31,
+      "column": 125,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type *interface{Extra(); Run(bool)}) as *interface{Extra(); Runner} value in map index: *interface{Extra(); Run(bool)} does not implement *interface{Extra(); Runner} (type *interface{Extra(); Runner} is pointer to interface, not interface)",
+      "category": "error"
+    }
+  ],
   "go-constant-initializers": [
     {
       "file": "grouped/grouped.go",
@@ -343,13 +517,1570 @@
       "category": "error"
     }
   ],
+  "go-index-container-types": [
+    {
+      "file": "containers.go",
+      "line": 14,
+      "column": 30,
+      "code": "typecheck",
+      "message": "not enough arguments in call to Many[int]\n\thave ()\n\twant (int, ...int)",
+      "category": "error"
+    },
+    {
+      "file": "containers.go",
+      "line": 14,
+      "column": 57,
+      "code": "typecheck",
+      "message": "not enough arguments in call to Many[int]\n\thave ()\n\twant (int, ...int)",
+      "category": "error"
+    },
+    {
+      "file": "containers.go",
+      "line": 15,
+      "column": 41,
+      "code": "typecheck",
+      "message": [
+        "too many arguments in call to Many[int]\n\thave (number, number, []int)\n\twant (int, ...int)",
+        "too many arguments in call to Many[int]\n\thave (number, number, []int...)\n\twant (int, ...int)"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "containers.go",
+      "line": 15,
+      "column": 77,
+      "code": "typecheck",
+      "message": [
+        "too many arguments in call to Many[int]\n\thave (number, number, []int)\n\twant (int, ...int)",
+        "too many arguments in call to Many[int]\n\thave (number, number, []int...)\n\twant (int, ...int)"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "containers.go",
+      "line": 17,
+      "column": 28,
+      "code": "typecheck",
+      "message": "cannot convert true (untyped bool constant) to type int",
+      "category": "error"
+    },
+    {
+      "file": "containers.go",
+      "line": 17,
+      "column": 48,
+      "code": "typecheck",
+      "message": "cannot convert true (untyped bool constant) to type int",
+      "category": "error"
+    },
+    {
+      "file": "containers.go",
+      "line": 19,
+      "column": 29,
+      "code": "typecheck",
+      "message": "cannot use 0 (untyped int constant) as bool value in map index",
+      "category": "error"
+    },
+    {
+      "file": "containers.go",
+      "line": 19,
+      "column": 46,
+      "code": "typecheck",
+      "message": "cannot use 0 (untyped int constant) as bool value in map index",
+      "category": "error"
+    },
+    {
+      "file": "containers.go",
+      "line": 21,
+      "column": 37,
+      "code": "typecheck",
+      "message": "invalid argument: index 2 out of bounds [0:2]",
+      "category": "error"
+    },
+    {
+      "file": "containers.go",
+      "line": 21,
+      "column": 54,
+      "code": "typecheck",
+      "message": "invalid argument: index 2 out of bounds [0:2]",
+      "category": "error"
+    },
+    {
+      "file": "containers.go",
+      "line": 22,
+      "column": 28,
+      "code": "typecheck",
+      "message": [
+        "invalid operation: cannot index v (variable of type Embeds)",
+        "invalid operation: cannot index v (variable of struct type Embeds)",
+        "cannot index v (variable of struct type Embeds)"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "containers.go",
+      "line": 22,
+      "column": 45,
+      "code": "typecheck",
+      "message": [
+        "invalid operation: cannot index v (variable of type Embeds)",
+        "invalid operation: cannot index v (variable of struct type Embeds)",
+        "cannot index v (variable of struct type Embeds)"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "containers.go",
+      "line": 23,
+      "column": 20,
+      "code": "typecheck",
+      "message": [
+        "invalid operation: cannot index v (variable of type any)",
+        "invalid operation: cannot index v (variable of interface type any)",
+        "cannot index v (variable of interface type any)"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "containers.go",
+      "line": 23,
+      "column": 37,
+      "code": "typecheck",
+      "message": [
+        "invalid operation: cannot index v (variable of type any)",
+        "invalid operation: cannot index v (variable of interface type any)",
+        "cannot index v (variable of interface type any)"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "containers.go",
+      "line": 24,
+      "column": 27,
+      "code": "typecheck",
+      "message": [
+        "invalid operation: cannot index v (variable of type *Entry)",
+        "cannot index v (variable of type *Entry)"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "containers.go",
+      "line": 24,
+      "column": 44,
+      "code": "typecheck",
+      "message": [
+        "invalid operation: cannot index v (variable of type *Entry)",
+        "cannot index v (variable of type *Entry)"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "containers.go",
+      "line": 25,
+      "column": 28,
+      "code": "typecheck",
+      "message": "cannot convert true (untyped bool constant) to type int",
+      "category": "error"
+    },
+    {
+      "file": "containers.go",
+      "line": 25,
+      "column": 34,
+      "code": "typecheck",
+      "message": "v[true].Load undefined (type byte has no field or method Load)",
+      "category": "error"
+    },
+    {
+      "file": "containers.go",
+      "line": 25,
+      "column": 48,
+      "code": "typecheck",
+      "message": "cannot convert true (untyped bool constant) to type int",
+      "category": "error"
+    },
+    {
+      "file": "containers.go",
+      "line": 25,
+      "column": 54,
+      "code": "typecheck",
+      "message": "v[true].Load undefined (type byte has no field or method Load)",
+      "category": "error"
+    },
+    {
+      "file": "containers.go",
+      "line": 27,
+      "column": 42,
+      "code": "typecheck",
+      "message": "cannot convert true (untyped bool constant) to type int",
+      "category": "error"
+    },
+    {
+      "file": "containers.go",
+      "line": 27,
+      "column": 75,
+      "code": "typecheck",
+      "message": "cannot convert true (untyped bool constant) to type int",
+      "category": "error"
+    },
+    {
+      "file": "containers.go",
+      "line": 29,
+      "column": 38,
+      "code": "typecheck",
+      "message": "cannot use Width - 1 (untyped int constant 1) as bool value in map index",
+      "category": "error"
+    },
+    {
+      "file": "containers.go",
+      "line": 29,
+      "column": 61,
+      "code": "typecheck",
+      "message": "cannot use Width - 1 (untyped int constant 1) as bool value in map index",
+      "category": "error"
+    },
+    {
+      "file": "containers.go",
+      "line": 34,
+      "column": 52,
+      "code": "typecheck",
+      "message": "cannot use true (untyped bool constant) as Pair[int] value in map index",
+      "category": "error"
+    },
+    {
+      "file": "containers.go",
+      "line": 34,
+      "column": 79,
+      "code": "typecheck",
+      "message": "cannot use true (untyped bool constant) as Pair[int] value in map index",
+      "category": "error"
+    },
+    {
+      "file": "containers.go",
+      "line": 35,
+      "column": 49,
+      "code": "typecheck",
+      "message": "cannot use \"x\" (untyped string constant) as bool value in map index",
+      "category": "error"
+    },
+    {
+      "file": "containers.go",
+      "line": 35,
+      "column": 75,
+      "code": "typecheck",
+      "message": "cannot use \"x\" (untyped string constant) as bool value in map index",
+      "category": "error"
+    }
+  ],
+  "go-index-expression-evidence": [
+    {
+      "file": "expr.go",
+      "line": 17,
+      "column": 29,
+      "code": "typecheck",
+      "message": "invalid argument: index Flag() (value of type bool) must be integer",
+      "category": "error"
+    },
+    {
+      "file": "expr.go",
+      "line": 20,
+      "column": 33,
+      "code": "typecheck",
+      "message": [
+        "invalid argument: index Tag(\"x\") (constant \"x\" of type Tag) must be integer",
+        "invalid argument: index Tag(\"x\") (constant \"x\" of string type Tag) must be integer"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "expr.go",
+      "line": 21,
+      "column": 30,
+      "code": "typecheck",
+      "message": "invalid argument: index (func() int literal) (value of type func() int) must be integer",
+      "category": "error"
+    },
+    {
+      "file": "expr.go",
+      "line": 24,
+      "column": 30,
+      "code": "typecheck",
+      "message": [
+        "invalid argument: index HasM{} (value of type HasM) must be integer",
+        "invalid argument: index HasM{} (value of struct type HasM) must be integer"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "expr.go",
+      "line": 25,
+      "column": 44,
+      "code": "typecheck",
+      "message": "invalid operation: operator - not defined on k (variable of type bool)",
+      "category": "error"
+    },
+    {
+      "file": "expr.go",
+      "line": 26,
+      "column": 46,
+      "code": "typecheck",
+      "message": "invalid operation: operator - not defined on \"s\" (untyped string constant)",
+      "category": "error"
+    },
+    {
+      "file": "expr.go",
+      "line": 27,
+      "column": 27,
+      "code": "typecheck",
+      "message": "cannot convert Word (untyped string constant \"s\") to type int",
+      "category": "error"
+    },
+    {
+      "file": "expr.go",
+      "line": 29,
+      "column": 39,
+      "code": "typecheck",
+      "message": "cannot use Ordinal (untyped float constant 1) as string value in map index",
+      "category": "error"
+    },
+    {
+      "file": "expr.go",
+      "line": 31,
+      "column": 45,
+      "code": "typecheck",
+      "message": "cannot use -Ordinal (untyped float constant -1) as string value in map index",
+      "category": "error"
+    },
+    {
+      "file": "expr.go",
+      "line": 32,
+      "column": 43,
+      "code": "typecheck",
+      "message": "invalid operation: operator + not defined on Word (untyped string constant \"s\")",
+      "category": "error"
+    },
+    {
+      "file": "expr.go",
+      "line": 33,
+      "column": 36,
+      "code": "typecheck",
+      "message": "invalid argument: index -Ordinal (constant -1 of type int) must not be negative",
+      "category": "error"
+    },
+    {
+      "file": "expr.go",
+      "line": 34,
+      "column": 41,
+      "code": "typecheck",
+      "message": "cannot use -Ordinal (untyped float constant -1) as uint value in map index (truncated)",
+      "category": "error"
+    },
+    {
+      "file": "expr.go",
+      "line": 38,
+      "column": 50,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type NoM) as Spec value in map index: NoM does not implement Spec (missing method M)",
+        "cannot use k (variable of struct type NoM) as Spec value in map index: NoM does not implement Spec (missing method M)"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "expr.go",
+      "line": 40,
+      "column": 51,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type PtrM) as Spec value in map index: PtrM does not implement Spec (method M has pointer receiver)",
+        "cannot use k (variable of struct type PtrM) as Spec value in map index: PtrM does not implement Spec (method M has pointer receiver)"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "expr.go",
+      "line": 42,
+      "column": 48,
+      "code": "typecheck",
+      "message": "cannot use true (untyped bool constant) as T value in map index",
+      "category": "error"
+    },
+    {
+      "file": "expr.go",
+      "line": 44,
+      "column": 51,
+      "code": "typecheck",
+      "message": "invalid argument: index k (variable of type T constrained by comparable) must be integer",
+      "category": "error"
+    }
+  ],
+  "go-index-lexical-keys": [
+    {
+      "file": "shadow/use.go",
+      "line": 6,
+      "column": 50,
+      "code": "typecheck",
+      "message": "cannot use len(s) (value of type bool) as int value in map index",
+      "category": "error"
+    },
+    {
+      "file": "use/use.go",
+      "line": 15,
+      "column": 55,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type foreign.Foreign) as Private value in map index: foreign.Foreign does not implement Private (unexported method match)",
+        "cannot use k (variable of struct type foreign.Foreign) as Private value in map index: foreign.Foreign does not implement Private (unexported method match)"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "use/use.go",
+      "line": 16,
+      "column": 57,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type foreign.ForeignKey) as Private value in map index: foreign.ForeignKey does not implement Private (missing method match)",
+        "cannot use k (variable of interface type foreign.ForeignKey) as Private value in map index: foreign.ForeignKey does not implement Private (missing method match)"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "use/use.go",
+      "line": 17,
+      "column": 80,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type *foreign.PrivateAlias) as *interface{match()} value in map index: *foreign.PrivateAlias does not implement *interface{match()} (type *interface{match()} is pointer to interface, not interface)",
+      "category": "error"
+    },
+    {
+      "file": "use/use.go",
+      "line": 21,
+      "column": 48,
+      "code": "typecheck",
+      "message": "cannot use len(s) (value of type int) as uint8 value in map index",
+      "category": "error"
+    },
+    {
+      "file": "use/use.go",
+      "line": 22,
+      "column": 47,
+      "code": "typecheck",
+      "message": "cannot use cap(s) (value of type int) as Key value in map index",
+      "category": "error"
+    },
+    {
+      "file": "use/use.go",
+      "line": 24,
+      "column": 61,
+      "code": "typecheck",
+      "message": "invalid argument: index 3 out of bounds [0:3]",
+      "category": "error"
+    },
+    {
+      "file": "use/use.go",
+      "line": 26,
+      "column": 64,
+      "code": "typecheck",
+      "message": "invalid argument: index 3 out of bounds [0:3]",
+      "category": "error"
+    },
+    {
+      "file": "use/use.go",
+      "line": 28,
+      "column": 64,
+      "code": "typecheck",
+      "message": "invalid argument: index 3 out of bounds [0:3]",
+      "category": "error"
+    },
+    {
+      "file": "use/use.go",
+      "line": 31,
+      "column": 52,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type int) as Key value in map index",
+      "category": "error"
+    },
+    {
+      "file": "use/use.go",
+      "line": 31,
+      "column": 74,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type int) as Key value in map index",
+      "category": "error"
+    },
+    {
+      "file": "use/use.go",
+      "line": 33,
+      "column": 51,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type int) as Key value in map index",
+      "category": "error"
+    },
+    {
+      "file": "use/use.go",
+      "line": 33,
+      "column": 73,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type int) as Key value in map index",
+      "category": "error"
+    }
+  ],
+  "go-index-long-identifiers": [
+    {
+      "file": "case.go",
+      "line": 5,
+      "column": 1049,
+      "code": "typecheck",
+      "message": "cannot convert true (untyped bool constant) to type int",
+      "category": "error"
+    },
+    {
+      "file": "case.go",
+      "line": 7,
+      "column": 1056,
+      "code": "typecheck",
+      "message": "invalid argument: index k (variable of type bool) must be integer",
+      "category": "error"
+    },
+    {
+      "file": "case.go",
+      "line": 9,
+      "column": 548,
+      "code": "typecheck",
+      "message": "invalid argument: index indexkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk (variable of type bool) must be integer",
+      "category": "error"
+    }
+  ],
+  "go-index-method-values": [
+    {
+      "file": "main.go",
+      "line": 7,
+      "column": 27,
+      "code": "typecheck",
+      "message": "cannot convert true (untyped bool constant) to type int",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 9,
+      "column": 34,
+      "code": "typecheck",
+      "message": "cannot convert true (untyped bool constant) to type int",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 10,
+      "column": 46,
+      "code": "typecheck",
+      "message": "invalid argument: index k (variable of type string) must be integer",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 12,
+      "column": 41,
+      "code": "typecheck",
+      "message": "cannot convert true (untyped bool constant) to type int",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 14,
+      "column": 48,
+      "code": "typecheck",
+      "message": "cannot convert true (untyped bool constant) to type int",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 15,
+      "column": 60,
+      "code": "typecheck",
+      "message": "invalid argument: index k (variable of type string) must be integer",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 20,
+      "column": 45,
+      "code": "typecheck",
+      "message": "cannot convert true (untyped bool constant) to type int",
+      "category": "error"
+    }
+  ],
+  "go-index-multi-name": [
+    {
+      "file": "main.go",
+      "line": 7,
+      "column": 70,
+      "code": "typecheck",
+      "message": "invalid argument: index key (constant true of type bool) must be integer",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 9,
+      "column": 60,
+      "code": "typecheck",
+      "message": "invalid argument: index key (variable of type string) must be integer",
+      "category": "error"
+    }
+  ],
+  "go-index-operands": [
+    {
+      "file": "main.go",
+      "line": 9,
+      "column": 58,
+      "code": "typecheck",
+      "message": "cannot convert true (untyped bool constant) to type int",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 10,
+      "column": 58,
+      "code": "typecheck",
+      "message": "cannot convert true (untyped bool constant) to type int",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 11,
+      "column": 61,
+      "code": "typecheck",
+      "message": "invalid argument: index k (variable of type string) must be integer",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 12,
+      "column": 58,
+      "code": "typecheck",
+      "message": "cannot convert \"bad\" (untyped string constant) to type int",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 13,
+      "column": 58,
+      "code": "typecheck",
+      "message": "cannot convert nil to type int",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 14,
+      "column": 58,
+      "code": "typecheck",
+      "message": "1.25 (untyped float constant) truncated to int",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 15,
+      "column": 58,
+      "code": "typecheck",
+      "message": "invalid argument: index k (variable of type float64) must be integer",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 16,
+      "column": 72,
+      "code": "typecheck",
+      "message": "invalid argument: index k (variable of type string) must be integer",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 17,
+      "column": 58,
+      "code": "typecheck",
+      "message": "invalid argument: index k (variable of type bool) must be integer",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 20,
+      "column": 58,
+      "code": "typecheck",
+      "message": "cannot use 2 (untyped int constant) as string value in map index",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 21,
+      "column": 58,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type string) as int value in map index",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 22,
+      "column": 58,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type int) as int8 value in map index",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 23,
+      "column": 58,
+      "code": "typecheck",
+      "message": "cannot use 0.5 (untyped float constant) as int value in map index (truncated)",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 26,
+      "column": 58,
+      "code": "typecheck",
+      "message": "cannot use 256 (untyped int constant) as byte value in map index (overflows)",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 42,
+      "column": 61,
+      "code": "typecheck",
+      "message": "cannot use 2 (untyped int constant) as string value in map index",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 43,
+      "column": 58,
+      "code": "typecheck",
+      "message": "cannot convert \"1\" (untyped string constant) to type int",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 45,
+      "column": 63,
+      "code": "typecheck",
+      "message": "cannot convert \"bad\" (untyped string constant) to type int",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 49,
+      "column": 80,
+      "code": "typecheck",
+      "message": "invalid argument: index k (variable of type string) must be integer",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 59,
+      "column": 64,
+      "code": "typecheck",
+      "message": "invalid argument: index i (constant 1 of type float64) must be integer",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 61,
+      "column": 60,
+      "code": "typecheck",
+      "message": "cannot use i (constant 1 of type int) as int8 value in map index",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 63,
+      "column": 43,
+      "code": "typecheck",
+      "message": "invalid argument: index 4 out of bounds [0:4]",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 64,
+      "column": 43,
+      "code": "typecheck",
+      "message": "invalid argument: index -1 (constant of type int) must not be negative",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 65,
+      "column": 43,
+      "code": "typecheck",
+      "message": "18446744073709551616 (untyped int constant) overflows int",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 66,
+      "column": 43,
+      "code": "typecheck",
+      "message": "2i (untyped complex constant (0 + 2i)) truncated to int",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 69,
+      "column": 43,
+      "code": "typecheck",
+      "message": "cannot use -1 (untyped int constant) as uint8 value in map index (overflows)",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 70,
+      "column": 43,
+      "code": "typecheck",
+      "message": "invalid argument: index k (variable of type *int) must be integer",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 72,
+      "column": 51,
+      "code": "typecheck",
+      "message": "cannot use true (untyped bool constant) as [2]int value in map index",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 73,
+      "column": 51,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type int) as *int value in map index",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 74,
+      "column": 51,
+      "code": "typecheck",
+      "message": "cannot use nil as [1]int value in map index",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 76,
+      "column": 53,
+      "code": "typecheck",
+      "message": "cannot use 1e50 (untyped float constant 1e+50) as float32 value in map index (overflows)",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 78,
+      "column": 53,
+      "code": "typecheck",
+      "message": "cannot use 1e400 (untyped float constant 1e+400) as float64 value in map index (overflows)",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 79,
+      "column": 53,
+      "code": "typecheck",
+      "message": "cannot use 1e50i (untyped complex constant (0 + 1e+50i)) as complex64 value in map index (overflows)",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 82,
+      "column": 53,
+      "code": "typecheck",
+      "message": "cannot use 340282356779733661637539395458142568448 (untyped int constant) as float32 value in map index (overflows)",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 84,
+      "column": 59,
+      "code": "typecheck",
+      "message": [
+        "invalid argument: index k (variable of type WordChain) must be integer",
+        "invalid argument: index k (variable of string type WordChain) must be integer"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 85,
+      "column": 59,
+      "code": "typecheck",
+      "message": [
+        "invalid argument: index k (variable of type Flag) must be integer",
+        "invalid argument: index k (variable of bool type Flag) must be integer"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 90,
+      "column": 59,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type string) as Key value in map index",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 91,
+      "column": 59,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type AnotherKey) as Key value in map index",
+        "cannot use k (variable of string type AnotherKey) as Key value in map index"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 92,
+      "column": 59,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type int) as Offset value in map index",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 93,
+      "column": 78,
+      "code": "typecheck",
+      "message": [
+        "invalid argument: index k (variable of type Word) must be integer",
+        "invalid argument: index k (variable of string type Word) must be integer"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 98,
+      "column": 71,
+      "code": "typecheck",
+      "message": [
+        "invalid argument: index k (variable of type Word) must be integer",
+        "invalid argument: index k (variable of string type Word) must be integer"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 100,
+      "column": 18,
+      "code": "typecheck",
+      "message": "generic type alias requires go1.23 or later",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 104,
+      "column": 59,
+      "code": "typecheck",
+      "message": "invalid argument: index k (variable of type string) must be integer",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 107,
+      "column": 84,
+      "code": "typecheck",
+      "message": [
+        "invalid argument: index k (variable of type Word) must be integer",
+        "invalid argument: index k (variable of string type Word) must be integer"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 111,
+      "column": 59,
+      "code": "typecheck",
+      "message": "cannot convert true (untyped bool constant) to type int",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 113,
+      "column": 59,
+      "code": "typecheck",
+      "message": "invalid argument: index true (variable of type bool) must be integer",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 127,
+      "column": 58,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type bool) as NestedMethods value in map index: bool does not implement NestedMethods (missing method M)",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 128,
+      "column": 51,
+      "code": "typecheck",
+      "message": "cannot use true (constant of type bool) as RequiredKey value in map index: bool does not implement RequiredKey (missing method M)",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 132,
+      "column": 71,
+      "code": "typecheck",
+      "message": "cannot use true (constant of type bool) as interface{M()} value in map index: bool does not implement interface{M()} (missing method M)",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 133,
+      "column": 71,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type bool) as interface{M()} value in map index: bool does not implement interface{M()} (missing method M)",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 137,
+      "column": 71,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type bool) as MethodKeyInterface value in map index: bool does not implement MethodKeyInterface (missing method M)",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 144,
+      "column": 74,
+      "code": "typecheck",
+      "message": [
+        "invalid argument: index k (variable of type Pair) must be integer",
+        "invalid argument: index k (variable of struct type Pair) must be integer"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 145,
+      "column": 77,
+      "code": "typecheck",
+      "message": [
+        "invalid argument: index k (variable of type Values) must be integer",
+        "invalid argument: index k (variable of slice type Values) must be integer"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 146,
+      "column": 74,
+      "code": "typecheck",
+      "message": [
+        "invalid argument: index k (variable of type MethodKeyInterface) must be integer",
+        "invalid argument: index k (variable of interface type MethodKeyInterface) must be integer"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 147,
+      "column": 74,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type string) as Pair value in map index",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 148,
+      "column": 74,
+      "code": "typecheck",
+      "message": "cannot use true (untyped bool constant) as Pair value in map index",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 149,
+      "column": 74,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type [3]int) as [2]int value in map index",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 153,
+      "column": 74,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type [2]int) as [2]string value in map index",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 154,
+      "column": 74,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type <-chan int) as chan<- int value in map index",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 180,
+      "column": 11,
+      "code": "typecheck",
+      "message": "generic type alias requires go1.23 or later",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 188,
+      "column": 57,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type *int) as interface{M()} value in map index: *int does not implement interface{M()} (missing method M)",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 188,
+      "column": 75,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type *int) as interface{M()} value in map index: *int does not implement interface{M()} (missing method M)",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 189,
+      "column": 53,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type IntPointer) as Required value in map index: *int does not implement Required (missing method M)",
+        "cannot use k (variable of pointer type IntPointer) as Required value in map index: *int does not implement Required (missing method M)"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 189,
+      "column": 71,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type IntPointer) as Required value in map index: *int does not implement Required (missing method M)",
+        "cannot use k (variable of pointer type IntPointer) as Required value in map index: *int does not implement Required (missing method M)"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 190,
+      "column": 59,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type **PtrKey) as Required value in map index: **PtrKey does not implement Required (missing method M)",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 190,
+      "column": 77,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type **PtrKey) as Required value in map index: **PtrKey does not implement Required (missing method M)",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 191,
+      "column": 65,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type *Required) as Required value in map index: *Required does not implement Required (type *Required is pointer to interface, not interface)",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 191,
+      "column": 83,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type *Required) as Required value in map index: *Required does not implement Required (type *Required is pointer to interface, not interface)",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 192,
+      "column": 53,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type chan int) as Required value in map index: chan int does not implement Required (missing method M)",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 192,
+      "column": 71,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type chan int) as Required value in map index: chan int does not implement Required (missing method M)",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 193,
+      "column": 49,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type [2]int) as Required value in map index: [2]int does not implement Required (missing method M)",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 193,
+      "column": 67,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type [2]int) as Required value in map index: [2]int does not implement Required (missing method M)",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 194,
+      "column": 52,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type func()) as Required value in map index: func() does not implement Required (missing method M)",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 194,
+      "column": 70,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type func()) as Required value in map index: func() does not implement Required (missing method M)",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 195,
+      "column": 46,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type any) as Required value in map index: any does not implement Required (missing method M)",
+        "cannot use k (variable of interface type any) as Required value in map index: any does not implement Required (missing method M)",
+        "cannot use k (variable of interface type any) as Required value in map index: interface{} does not implement Required (missing method M)"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 195,
+      "column": 64,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type any) as Required value in map index: any does not implement Required (missing method M)",
+        "cannot use k (variable of interface type any) as Required value in map index: any does not implement Required (missing method M)",
+        "cannot use k (variable of interface type any) as Required value in map index: interface{} does not implement Required (missing method M)"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 198,
+      "column": 54,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type [3]int) as [2]int value in map index",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 198,
+      "column": 72,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type [3]int) as [2]int value in map index",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 199,
+      "column": 56,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type [3]int) as [2]int value in map index",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 199,
+      "column": 74,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type [3]int) as [2]int value in map index",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 200,
+      "column": 41,
+      "code": "typecheck",
+      "message": "invalid argument: index 2 out of bounds [0:2]",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 200,
+      "column": 59,
+      "code": "typecheck",
+      "message": "invalid argument: index 2 out of bounds [0:2]",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 202,
+      "column": 84,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type [3]int) as [2]int value in map index",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 202,
+      "column": 102,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type [3]int) as [2]int value in map index",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 204,
+      "column": 66,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type [2]int) as [3]int value in map index",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 204,
+      "column": 84,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type [2]int) as [3]int value in map index",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 206,
+      "column": 42,
+      "code": "typecheck",
+      "message": "cannot use 1 (untyped int constant) as string value in map index",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 206,
+      "column": 60,
+      "code": "typecheck",
+      "message": "cannot use 1 (untyped int constant) as string value in map index",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 211,
+      "column": 35,
+      "code": "typecheck",
+      "message": "cannot use 0x10000000000000000 (untyped int constant 18446744073709551616) as int value in map index (overflows)",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 211,
+      "column": 71,
+      "code": "typecheck",
+      "message": "cannot use 0x10000000000000000 (untyped int constant 18446744073709551616) as int value in map index (overflows)",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 213,
+      "column": 60,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type [3]int) as [2]int value in map index",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 213,
+      "column": 78,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type [3]int) as [2]int value in map index",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 215,
+      "column": 41,
+      "code": "typecheck",
+      "message": "invalid argument: index 2 out of bounds [0:2]",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 215,
+      "column": 59,
+      "code": "typecheck",
+      "message": "invalid argument: index 2 out of bounds [0:2]",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 216,
+      "column": 94,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type struct{X int \"json:\\\"[\\\"\"}) as struct{X int \"json:\\\"]\\\"\"} value in map index",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 216,
+      "column": 112,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type struct{X int \"json:\\\"[\\\"\"}) as struct{X int \"json:\\\"]\\\"\"} value in map index",
+      "category": "error"
+    },
+    {
+      "file": "siblings.go",
+      "line": 4,
+      "column": 43,
+      "code": "typecheck",
+      "message": "invalid argument: index k (variable of type string) must be integer",
+      "category": "error"
+    },
+    {
+      "file": "siblings.go",
+      "line": 5,
+      "column": 43,
+      "code": "typecheck",
+      "message": "cannot convert true (untyped bool constant) to type int",
+      "category": "error"
+    }
+  ],
+  "go-index-package-fields": [
+    {
+      "file": "b/use.go",
+      "line": 8,
+      "column": 62,
+      "code": "typecheck",
+      "message": [
+        "cannot use key (variable of type a.Hidden) as struct{x int} value in map index",
+        "cannot use key (variable of struct type a.Hidden) as struct{x int} value in map index"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "b/use.go",
+      "line": 11,
+      "column": 43,
+      "code": "typecheck",
+      "message": "cannot use 7 (constant of type int) as ReadKey value in map index: int does not implement ReadKey (missing method Read)",
+      "category": "error"
+    }
+  ],
+  "go-index-terminal-methods": [
+    {
+      "file": "main.go",
+      "line": 5,
+      "column": 38,
+      "code": "typecheck",
+      "message": "v[0].Store undefined (type byte has no field or method Store)",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 6,
+      "column": 46,
+      "code": "typecheck",
+      "message": "v[-n].Store undefined (type byte has no field or method Store)",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 8,
+      "column": 34,
+      "code": "typecheck",
+      "message": "cannot convert true (untyped bool constant) to type int",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 8,
+      "column": 40,
+      "code": "typecheck",
+      "message": "v[true].Store undefined (type byte has no field or method Store)",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 9,
+      "column": 36,
+      "code": "typecheck",
+      "message": "cannot convert true (untyped bool constant) to type int",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 11,
+      "column": 37,
+      "code": "typecheck",
+      "message": "invalid argument: index -1 (constant of type int) must not be negative",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 12,
+      "column": 28,
+      "code": "typecheck",
+      "message": [
+        "invalid operation: cannot index v[0] (variable of type any)",
+        "invalid operation: cannot index v[0] (variable of interface type any)",
+        "cannot index v[0] (variable of interface type any)"
+      ],
+      "category": "error"
+    }
+  ],
+  "go-indexable-map-receivers": [
+    {
+      "file": "main.go",
+      "line": 6,
+      "column": 55,
+      "code": "typecheck",
+      "message": "cannot call pointer method Touch on Item",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 7,
+      "column": 65,
+      "code": "typecheck",
+      "message": "cannot call pointer method Touch on Item",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 8,
+      "column": 64,
+      "code": "typecheck",
+      "message": "cannot call pointer method Touch on Item",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 9,
+      "column": 57,
+      "code": "typecheck",
+      "message": "cannot convert true (untyped bool constant) to type int",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 10,
+      "column": 61,
+      "code": "typecheck",
+      "message": "cannot use 0 (untyped int constant) as string value in map index",
+      "category": "error"
+    }
+  ],
   "go-indexed-pointer-arrays": [
     {
       "file": "index.go",
       "line": 12,
       "column": 32,
       "code": "typecheck",
-      "message": "invalid operation: cannot index p (variable of type *[]User)",
+      "message": [
+        "invalid operation: cannot index p (variable of type *[]User)",
+        "cannot index p (variable of type *[]User)"
+      ],
       "category": "error"
     },
     {
@@ -357,7 +2088,10 @@
       "line": 13,
       "column": 35,
       "code": "typecheck",
-      "message": "invalid operation: cannot index p (variable of type *map[int]User)",
+      "message": [
+        "invalid operation: cannot index p (variable of type *map[int]User)",
+        "cannot index p (variable of type *map[int]User)"
+      ],
       "category": "error"
     },
     {
@@ -365,7 +2099,60 @@
       "line": 14,
       "column": 34,
       "code": "typecheck",
-      "message": "invalid operation: cannot index p (variable of type **[3]User)",
+      "message": [
+        "invalid operation: cannot index p (variable of type **[3]User)",
+        "cannot index p (variable of type **[3]User)"
+      ],
+      "category": "error"
+    }
+  ],
+  "go-instantiated-field-key": [
+    {
+      "file": "keys.go",
+      "line": 11,
+      "column": 44,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type int) as Key value in map index",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 11,
+      "column": 67,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type int) as Key value in map index",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 12,
+      "column": 44,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type int) as Key value in map index",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 12,
+      "column": 67,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type int) as Key value in map index",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 13,
+      "column": 47,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type int) as Key value in map index",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 13,
+      "column": 70,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type int) as Key value in map index",
       "category": "error"
     }
   ],
@@ -429,6 +2216,194 @@
       "category": "error"
     }
   ],
+  "go-method-map-key": [
+    {
+      "file": "main.go",
+      "line": 32,
+      "column": 54,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type WrongArg) as Required value in map index: WrongArg does not implement Required (wrong type for method M)\n\t\thave M(int, string) string\n\t\twant M(int, int) string",
+        "cannot use k (variable of int type WrongArg) as Required value in map index: WrongArg does not implement Required (wrong type for method M)\n\t\thave M(int, string) string\n\t\twant M(int, int) string"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 32,
+      "column": 72,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type WrongArg) as Required value in map index: WrongArg does not implement Required (wrong type for method M)\n\t\thave M(int, string) string\n\t\twant M(int, int) string",
+        "cannot use k (variable of int type WrongArg) as Required value in map index: WrongArg does not implement Required (wrong type for method M)\n\t\thave M(int, string) string\n\t\twant M(int, int) string"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 33,
+      "column": 55,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type WrongResult) as Required value in map index: WrongResult does not implement Required (wrong type for method M)\n\t\thave M(int, int) bool\n\t\twant M(int, int) string",
+        "cannot use k (variable of int type WrongResult) as Required value in map index: WrongResult does not implement Required (wrong type for method M)\n\t\thave M(int, int) bool\n\t\twant M(int, int) string"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 33,
+      "column": 73,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type WrongResult) as Required value in map index: WrongResult does not implement Required (wrong type for method M)\n\t\thave M(int, int) bool\n\t\twant M(int, int) string",
+        "cannot use k (variable of int type WrongResult) as Required value in map index: WrongResult does not implement Required (wrong type for method M)\n\t\thave M(int, int) bool\n\t\twant M(int, int) string"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 34,
+      "column": 53,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type WrongCount) as Required value in map index: WrongCount does not implement Required (wrong type for method M)\n\t\thave M(int) string\n\t\twant M(int, int) string",
+        "cannot use k (variable of struct type WrongCount) as Required value in map index: WrongCount does not implement Required (wrong type for method M)\n\t\thave M(int) string\n\t\twant M(int, int) string"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 34,
+      "column": 71,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type WrongCount) as Required value in map index: WrongCount does not implement Required (wrong type for method M)\n\t\thave M(int) string\n\t\twant M(int, int) string",
+        "cannot use k (variable of struct type WrongCount) as Required value in map index: WrongCount does not implement Required (wrong type for method M)\n\t\thave M(int) string\n\t\twant M(int, int) string"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 35,
+      "column": 55,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type *Variadic) as Required value in map index: *Variadic does not implement Required (wrong type for method M)\n\t\thave M(int, ...int) string\n\t\twant M(int, int) string",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 35,
+      "column": 73,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type *Variadic) as Required value in map index: *Variadic does not implement Required (wrong type for method M)\n\t\thave M(int, ...int) string\n\t\twant M(int, int) string",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 36,
+      "column": 54,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type Distinct) as Required value in map index: Distinct does not implement Required (wrong type for method M)\n\t\thave M(int, OtherInt) string\n\t\twant M(int, int) string",
+        "cannot use k (variable of int type Distinct) as Required value in map index: Distinct does not implement Required (wrong type for method M)\n\t\thave M(int, OtherInt) string\n\t\twant M(int, int) string"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 36,
+      "column": 72,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type Distinct) as Required value in map index: Distinct does not implement Required (wrong type for method M)\n\t\thave M(int, OtherInt) string\n\t\twant M(int, int) string",
+        "cannot use k (variable of int type Distinct) as Required value in map index: Distinct does not implement Required (wrong type for method M)\n\t\thave M(int, OtherInt) string\n\t\twant M(int, int) string"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 37,
+      "column": 54,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type WrongArg) as Embedded value in map index: WrongArg does not implement Embedded (wrong type for method M)\n\t\thave M(int, string) string\n\t\twant M(int, int) string",
+        "cannot use k (variable of int type WrongArg) as Embedded value in map index: WrongArg does not implement Embedded (wrong type for method M)\n\t\thave M(int, string) string\n\t\twant M(int, int) string"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 37,
+      "column": 72,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type WrongArg) as Embedded value in map index: WrongArg does not implement Embedded (wrong type for method M)\n\t\thave M(int, string) string\n\t\twant M(int, int) string",
+        "cannot use k (variable of int type WrongArg) as Embedded value in map index: WrongArg does not implement Embedded (wrong type for method M)\n\t\thave M(int, string) string\n\t\twant M(int, int) string"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 38,
+      "column": 49,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type *HasError) as error value in map index: *HasError does not implement error (wrong type for method Error)\n\t\thave Error() int\n\t\twant Error() string",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 38,
+      "column": 67,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type *HasError) as error value in map index: *HasError does not implement error (wrong type for method Error)\n\t\thave Error() int\n\t\twant Error() string",
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 46,
+      "column": 66,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type OtherRequired) as Required value in map index: OtherRequired does not implement Required (wrong type for method M)\n\t\thave M(string, string) string\n\t\twant M(int, int) string",
+        "cannot use k (variable of interface type OtherRequired) as Required value in map index: OtherRequired does not implement Required (wrong type for method M)\n\t\thave M(string, string) string\n\t\twant M(int, int) string"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 46,
+      "column": 84,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type OtherRequired) as Required value in map index: OtherRequired does not implement Required (wrong type for method M)\n\t\thave M(string, string) string\n\t\twant M(int, int) string",
+        "cannot use k (variable of interface type OtherRequired) as Required value in map index: OtherRequired does not implement Required (wrong type for method M)\n\t\thave M(string, string) string\n\t\twant M(int, int) string"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 47,
+      "column": 63,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type Direct) as Required value in map index: Direct does not implement Required (wrong type for method M)\n\t\thave M(string, int) string\n\t\twant M(int, int) string",
+        "cannot use k (variable of struct type Direct) as Required value in map index: Direct does not implement Required (wrong type for method M)\n\t\thave M(string, int) string\n\t\twant M(int, int) string"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "main.go",
+      "line": 47,
+      "column": 81,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type Direct) as Required value in map index: Direct does not implement Required (wrong type for method M)\n\t\thave M(string, int) string\n\t\twant M(int, int) string",
+        "cannot use k (variable of struct type Direct) as Required value in map index: Direct does not implement Required (wrong type for method M)\n\t\thave M(string, int) string\n\t\twant M(int, int) string"
+      ],
+      "category": "error"
+    }
+  ],
   "go-module-visibility-excluded-importer": [
     {
       "file": "orders/main.go",
@@ -456,6 +2431,48 @@
       "column": 7,
       "code": "go-list",
       "message": "cannot find module providing package example.com/billing/repository: import lookup disabled by -mod=readonly",
+      "category": "error"
+    }
+  ],
+  "go-named-range": [
+    {
+      "file": "invalid/main.go",
+      "line": 13,
+      "column": 8,
+      "code": "typecheck",
+      "message": "k.Count undefined (type int has no field or method Count)",
+      "category": "error"
+    },
+    {
+      "file": "invalid/main.go",
+      "line": 18,
+      "column": 8,
+      "code": "typecheck",
+      "message": "k.Count undefined (type int has no field or method Count)",
+      "category": "error"
+    },
+    {
+      "file": "invalid/main.go",
+      "line": 23,
+      "column": 8,
+      "code": "typecheck",
+      "message": "k.Count undefined (type int has no field or method Count)",
+      "category": "error"
+    },
+    {
+      "file": "invalid/main.go",
+      "line": 28,
+      "column": 8,
+      "code": "typecheck",
+      "message": "r.Count undefined (type rune has no field or method Count)",
+      "category": "error"
+    },
+    {
+      "file": "invalid/main.go",
+      "line": 38,
+      "column": 4,
+      "code": "typecheck",
+      "message": "k.Tick undefined (type int has no field or method Tick)",
       "category": "error"
     }
   ],
@@ -535,6 +2552,186 @@
       "category": "error"
     }
   ],
+  "go-promoted-map-key": [
+    {
+      "file": "keys.go",
+      "line": 36,
+      "column": 47,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type struct{}) as Need value in map index: struct{} does not implement Need (missing method M)",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 36,
+      "column": 65,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type struct{}) as Need value in map index: struct{} does not implement Need (missing method M)",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 37,
+      "column": 55,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type *struct{X int}) as Need value in map index: *struct{X int} does not implement Need (missing method M)",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 37,
+      "column": 73,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type *struct{X int}) as Need value in map index: *struct{X int} does not implement Need (missing method M)",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 38,
+      "column": 54,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type struct{M int}) as Need value in map index: struct{M int} does not implement Need (struct{M int}.M is a field, not a method)",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 38,
+      "column": 72,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type struct{M int}) as Need value in map index: struct{M int} does not implement Need (struct{M int}.M is a field, not a method)",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 39,
+      "column": 59,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type struct{Left; M int}) as Need value in map index: struct{Left; M int} does not implement Need (struct{Left; M int}.M is a field, not a method)",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 39,
+      "column": 77,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type struct{Left; M int}) as Need value in map index: struct{Left; M int} does not implement Need (struct{Left; M int}.M is a field, not a method)",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 40,
+      "column": 52,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type *Fields) as Need value in map index: *Fields does not implement Need (*Fields.M is a field, not a method)",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 40,
+      "column": 70,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type *Fields) as Need value in map index: *Fields does not implement Need (*Fields.M is a field, not a method)",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 41,
+      "column": 47,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type Pair) as Need value in map index: Pair does not implement Need (ambiguous selector Pair.M)",
+        "cannot use k (variable of struct type Pair) as Need value in map index: Pair does not implement Need (ambiguous selector Pair.M)"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 41,
+      "column": 65,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type Pair) as Need value in map index: Pair does not implement Need (ambiguous selector Pair.M)",
+        "cannot use k (variable of struct type Pair) as Need value in map index: Pair does not implement Need (ambiguous selector Pair.M)"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 42,
+      "column": 49,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type *Diamond) as Need value in map index: *Diamond does not implement Need (ambiguous selector *Diamond.M)",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 42,
+      "column": 67,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type *Diamond) as Need value in map index: *Diamond does not implement Need (ambiguous selector *Diamond.M)",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 43,
+      "column": 58,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type struct{TextKey}) as Need value in map index: struct{TextKey} does not implement Need (wrong type for method M)\n\t\thave M() string\n\t\twant M() int",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 43,
+      "column": 76,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type struct{TextKey}) as Need value in map index: struct{TextKey} does not implement Need (wrong type for method M)\n\t\thave M() string\n\t\twant M() int",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 44,
+      "column": 47,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type PValue) as Need value in map index: PValue does not implement Need (method M has pointer receiver)",
+        "cannot use k (variable of struct type PValue) as Need value in map index: PValue does not implement Need (method M has pointer receiver)"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 44,
+      "column": 65,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type PValue) as Need value in map index: PValue does not implement Need (method M has pointer receiver)",
+        "cannot use k (variable of struct type PValue) as Need value in map index: PValue does not implement Need (method M has pointer receiver)"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 45,
+      "column": 51,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type Child) as Need value in map index: Child does not implement Need (method M has pointer receiver)",
+        "cannot use k (variable of struct type Child) as Need value in map index: Child does not implement Need (method M has pointer receiver)"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 45,
+      "column": 69,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type Child) as Need value in map index: Child does not implement Need (method M has pointer receiver)",
+        "cannot use k (variable of struct type Child) as Need value in map index: Child does not implement Need (method M has pointer receiver)"
+      ],
+      "category": "error"
+    }
+  ],
   "go-qualified-declared-types": [
     {
       "file": "services/foreign.go",
@@ -550,6 +2747,24 @@
       "column": 1,
       "code": "go-list",
       "message": "cannot find module providing package example.com/elsewhere/gadgets: import lookup disabled by -mod=readonly",
+      "category": "error"
+    }
+  ],
+  "go-range-assignment": [
+    {
+      "file": "invalid/main.go",
+      "line": 10,
+      "column": 4,
+      "code": "typecheck",
+      "message": "x.OnlyItem undefined (type Action has no field or method OnlyItem)",
+      "category": "error"
+    },
+    {
+      "file": "invalid/main.go",
+      "line": 15,
+      "column": 4,
+      "code": "typecheck",
+      "message": "x.OnlyItem undefined (type interface{Visit()} has no field or method OnlyItem)",
       "category": "error"
     }
   ],
@@ -619,6 +2834,89 @@
       "column": 8,
       "code": "typecheck",
       "message": "value.Mark undefined (type Item has no field or method Mark)",
+      "category": "error"
+    }
+  ],
+  "go-range-iterator": [
+    {
+      "file": "invalid/main.go",
+      "line": 12,
+      "column": 16,
+      "code": "typecheck-soft",
+      "message": [
+        "cannot range over seq (variable of type WrongResult): func must be func(yield func(...) bool): yield func does not return bool",
+        "cannot range over seq (variable of func type WrongResult): func must be func(yield func(...) bool): yield func does not return bool"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "invalid/main.go",
+      "line": 17,
+      "column": 16,
+      "code": "typecheck-soft",
+      "message": [
+        "cannot range over seq (variable of type OuterResult): func must be func(yield func(...) bool): unexpected results",
+        "cannot range over seq (variable of func type OuterResult): func must be func(yield func(...) bool): unexpected results"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "invalid/main.go",
+      "line": 22,
+      "column": 16,
+      "code": "typecheck-soft",
+      "message": [
+        "cannot range over seq (variable of type TooMany): func must be func(yield func(...) bool): yield func has too many parameters",
+        "cannot range over seq (variable of func type TooMany): func must be func(yield func(...) bool): yield func has too many parameters"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "invalid/main.go",
+      "line": 30,
+      "column": 16,
+      "code": "typecheck-soft",
+      "message": [
+        "cannot range over seq (variable of type Seq): func must be func(yield func(...) bool): yield func does not return bool",
+        "cannot range over seq (variable of func type Seq): func must be func(yield func(...) bool): yield func does not return bool"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "scalar/main.go",
+      "line": 8,
+      "column": 4,
+      "code": "typecheck",
+      "message": "n.Visit undefined (type float64 has no field or method Visit)",
+      "category": "error"
+    }
+  ],
+  "go-select-receive": [
+    {
+      "file": "invalid/main.go",
+      "line": 12,
+      "column": 5,
+      "code": "typecheck",
+      "message": "ok.Check undefined (type bool has no field or method Check)",
+      "category": "error"
+    },
+    {
+      "file": "invalid/main.go",
+      "line": 19,
+      "column": 13,
+      "code": "typecheck",
+      "message": [
+        "invalid operation: cannot receive from send-only channel out (variable of type chan<- Item)",
+        "invalid operation: cannot receive from send-only channel chan<- Item out (variable of type chan<- Item)"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "invalid/main.go",
+      "line": 28,
+      "column": 4,
+      "code": "typecheck",
+      "message": "p.Bad undefined (type int has no field or method Bad)",
       "category": "error"
     }
   ],
@@ -833,6 +3131,130 @@
       "column": 39,
       "code": "typecheck",
       "message": "v.private undefined (cannot refer to unexported method private)",
+      "category": "error"
+    }
+  ],
+  "go-struct-map-key": [
+    {
+      "file": "keys.go",
+      "line": 13,
+      "column": 74,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type Local) as struct{Name string \"json:\\\"other\\\"\"} value in map index",
+        "cannot use k (variable of struct type Local) as struct{Name string \"json:\\\"other\\\"\"} value in map index"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 13,
+      "column": 92,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type Local) as struct{Name string \"json:\\\"other\\\"\"} value in map index",
+        "cannot use k (variable of struct type Local) as struct{Name string \"json:\\\"other\\\"\"} value in map index"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 14,
+      "column": 72,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type Local) as struct{Alias string \"json:\\\"]\\\"\"} value in map index",
+        "cannot use k (variable of struct type Local) as struct{Alias string \"json:\\\"]\\\"\"} value in map index"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 14,
+      "column": 90,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type Local) as struct{Alias string \"json:\\\"]\\\"\"} value in map index",
+        "cannot use k (variable of struct type Local) as struct{Alias string \"json:\\\"]\\\"\"} value in map index"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 15,
+      "column": 81,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type struct{B bool; A int}) as struct{A int; B bool} value in map index",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 15,
+      "column": 99,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type struct{B bool; A int}) as struct{A int; B bool} value in map index",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 16,
+      "column": 83,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type struct{Name string}) as struct{Name Identifier} value in map index",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 16,
+      "column": 101,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type struct{Name string}) as struct{Name Identifier} value in map index",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 17,
+      "column": 71,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type Named) as struct{Embedded Embedded} value in map index",
+        "cannot use k (variable of struct type Named) as struct{Embedded Embedded} value in map index"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 17,
+      "column": 89,
+      "code": "typecheck",
+      "message": [
+        "cannot use k (variable of type Named) as struct{Embedded Embedded} value in map index",
+        "cannot use k (variable of struct type Named) as struct{Embedded Embedded} value in map index"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 21,
+      "column": 83,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type struct{K int \"\\xff\"}) as struct{K int \"ÿ\"} value in map index",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 21,
+      "column": 101,
+      "code": "typecheck",
+      "message": "cannot use k (variable of type struct{K int \"\\xff\"}) as struct{K int \"ÿ\"} value in map index",
+      "category": "error"
+    },
+    {
+      "file": "keys.go",
+      "line": 22,
+      "column": 58,
+      "code": "typecheck",
+      "message": "k.Store undefined (type struct{X int \"json:\\\".Item[\\\"\"} has no field or method Store)",
       "category": "error"
     }
   ],

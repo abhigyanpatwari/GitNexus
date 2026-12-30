@@ -9,8 +9,10 @@ import {
 } from '../../src/core/tree-sitter/parser-loader.js';
 import { SupportedLanguages, getLanguageFromFilename } from 'gitnexus-shared';
 import { getProvider } from '../../src/core/ingestion/languages/index.js';
+import { definitionCaptureMap } from '../../src/core/ingestion/utils/ast-helpers.js';
 import Parser from 'tree-sitter';
 import { vendoredGrammarDir } from '../../src/core/tree-sitter/vendored-grammars.js';
+import { failGrammarLoad } from '../helpers/grammar-load-failure.js';
 
 const fixturesDir = path.resolve(__dirname, '..', 'fixtures', 'sample-code');
 
@@ -222,6 +224,16 @@ describe('Tree-sitter multi-language parsing', () => {
   });
 
   describe('C++', () => {
+    function cppFunctionNames(code: string) {
+      const provider = getProvider(SupportedLanguages.CPlusPlus);
+      const { matches } = parseAndQuery(parser, code, provider.treeSitterQueries);
+      // Qualified names need the same declarator walk as the parser worker.
+      return matches
+        .map((match) => definitionCaptureMap(match, provider))
+        .filter((captures) => captures['definition.function'] || captures['definition.method'])
+        .map((captures) => captures.name?.text);
+    }
+
     it('parses class, function, and namespace declarations', async () => {
       await loadLanguage(SupportedLanguages.CPlusPlus);
       const content = readFixture('simple.cpp');
@@ -240,10 +252,7 @@ describe('Tree-sitter multi-language parsing', () => {
     it('captures pointer-returning methods and functions', async () => {
       await loadLanguage(SupportedLanguages.CPlusPlus);
       const code = `int* Factory::create() { return nullptr; }\nchar** getNames() { return 0; }`;
-      const provider = getProvider(SupportedLanguages.CPlusPlus);
-      const { matches } = parseAndQuery(parser, code, provider.treeSitterQueries);
-      const defs = extractDefinitions(matches);
-      const names = defs.map((d) => d.name);
+      const names = cppFunctionNames(code);
       expect(names).toContain('create');
       expect(names).toContain('getNames');
     });
@@ -251,21 +260,13 @@ describe('Tree-sitter multi-language parsing', () => {
     it('captures reference-returning functions', async () => {
       await loadLanguage(SupportedLanguages.CPlusPlus);
       const code = `int& Container::at(int i) { static int x; return x; }`;
-      const provider = getProvider(SupportedLanguages.CPlusPlus);
-      const { matches } = parseAndQuery(parser, code, provider.treeSitterQueries);
-      const defs = extractDefinitions(matches);
-      const names = defs.map((d) => d.name);
-      expect(names).toContain('at');
+      expect(cppFunctionNames(code)).toContain('at');
     });
 
     it('captures destructor definitions', async () => {
       await loadLanguage(SupportedLanguages.CPlusPlus);
       const code = `MyClass::~MyClass() { cleanup(); }`;
-      const provider = getProvider(SupportedLanguages.CPlusPlus);
-      const { matches } = parseAndQuery(parser, code, provider.treeSitterQueries);
-      const defs = extractDefinitions(matches);
-      const names = defs.map((d) => d.name);
-      expect(names).toContain('~MyClass');
+      expect(cppFunctionNames(code)).toContain('~MyClass');
     });
 
     it('captures template declarations', async () => {
@@ -719,10 +720,8 @@ describe('Tree-sitter multi-language parsing', () => {
       // Exercise the loader's real absent-binding branch (the `source.load()`
       // catch in `loadGrammar`), not the `GITNEXUS_SKIP_OPTIONAL_GRAMMARS`
       // opt-out, which is a separate code path with its own test
-      // (parser-loader-skip-optional.test.ts). Zig loads through
-      // `requireVendoredGrammar`, so stand in for that helper and report the
-      // grammar missing. A fresh module copy is needed because the loader
-      // memoizes load results.
+      // (parser-loader-skip-optional.test.ts). A fresh module copy is needed
+      // because the loader memoizes results.
       //
       // The fresh copy also re-reads `GITNEXUS_SKIP_OPTIONAL_GRAMMARS` (parsed
       // lazily once per module). Under `=zig` / `=all` — a supported way to
@@ -733,27 +732,17 @@ describe('Tree-sitter multi-language parsing', () => {
       const SKIP_ENV = 'GITNEXUS_SKIP_OPTIONAL_GRAMMARS';
       const savedSkip = process.env[SKIP_ENV];
       delete process.env[SKIP_ENV];
-      vi.doMock('../../src/core/tree-sitter/vendored-grammars.js', async (importOriginal) => {
-        const actual =
-          await importOriginal<typeof import('../../src/core/tree-sitter/vendored-grammars.js')>();
-        return {
-          ...actual,
-          requireVendoredGrammar: (packageName: string) => {
-            if (packageName === 'tree-sitter-zig') {
-              const err = new Error(`Cannot find module '${packageName}'`) as NodeJS.ErrnoException;
-              err.code = 'MODULE_NOT_FOUND';
-              throw err;
-            }
-            return actual.requireVendoredGrammar(packageName);
-          },
-        };
-      });
       vi.resetModules();
       try {
+        const error = Object.assign(new Error("Cannot find module 'tree-sitter-zig'"), {
+          code: 'MODULE_NOT_FOUND',
+        });
+        const load = await failGrammarLoad(SupportedLanguages.Zig, error);
         const fresh = await import('../../src/core/tree-sitter/parser-loader.js');
         // Not the opt-out path: the variable was cleared above.
         expect(fresh.isGrammarRuntimeSkipped(SupportedLanguages.Zig)).toBe(false);
         expect(fresh.isLanguageAvailable(SupportedLanguages.Zig)).toBe(false);
+        expect(load).toHaveBeenCalledOnce();
         await expect(fresh.loadLanguage(SupportedLanguages.Zig)).rejects.toThrow(
           /Unsupported language/,
         );
@@ -762,7 +751,6 @@ describe('Tree-sitter multi-language parsing', () => {
       } finally {
         if (savedSkip === undefined) delete process.env[SKIP_ENV];
         else process.env[SKIP_ENV] = savedSkip;
-        vi.doUnmock('../../src/core/tree-sitter/vendored-grammars.js');
         vi.resetModules();
       }
     });

@@ -27,14 +27,22 @@
  */
 
 import { dartNominalType } from './nullable-heritage.js';
-import type { ParsedFile } from 'gitnexus-shared';
+import type { ParsedFile, ReferenceSite, Range, SymbolDefinition } from 'gitnexus-shared';
+import type { DartCaptureSideChannel } from './language-version.js';
+import { sourceRangeKey } from '../../utils/ast-helpers.js';
 import { EdgeConfidence, SupportedLanguages } from 'gitnexus-shared';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
-import { populateClassOwnedMembers, isClassLike } from '../../scope-resolution/scope/walkers.js';
+import {
+  populateClassOwnedMembers,
+  isClassLike,
+  lookupNameClaim,
+} from '../../scope-resolution/scope/walkers.js';
+import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import { resolveDefGraphId } from '../../scope-resolution/graph-bridge/ids.js';
 import type { GraphNodeLookup } from '../../scope-resolution/graph-bridge/node-lookup.js';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { generateId } from '../../../../lib/utils.js';
 import { dartProvider } from '../dart.js';
 import { dartArityCompatibility, dartMergeBindings, resolveDartImportTarget } from './index.js';
@@ -46,9 +54,17 @@ import {
   recordDartLocalCallables,
 } from './name-fallback-visibility.js';
 import { captureDartPackageConfig, loadDartPackageConfig } from './package-config.js';
-import { dartElementTypeOf } from './interpret.js';
+import {
+  acceptsDartSubscriptKey,
+  dartElementTypeOf,
+  dartIndexedTypeName,
+  markGuardedDartIndex,
+  resolveDartIndexedType,
+} from './interpret.js';
+import { dartTypeExcludesNull } from './built-ins.js';
 import { emitDartPackageDependencies } from './package-dependencies.js';
 import {
+  dartLibraryModule,
   dartModuleExports,
   populateDartImportNamespaces,
   populateDartLibraryExports,
@@ -56,6 +72,7 @@ import {
 import {
   applyDartPackageLanguageVersions,
   requiresDartPackageSource,
+  usesLegacyNullability,
 } from './package-language-version.js';
 
 interface ClassDefRef {
@@ -209,6 +226,101 @@ function buildDartMro(
   return mro;
 }
 
+const indexedCalls = new WeakMap<ReferenceSite, { name: string; range: Range }>();
+// Recompute per resolution. An unchanged file can switch language version
+// when only the package's SDK lower bound changes.
+const legacyLibraries = new WeakMap<ScopeResolutionIndexes['moduleScopes'], ReadonlySet<string>>();
+
+function bindIndexedCalls(files: readonly ParsedFile[]) {
+  for (const file of files) {
+    const data = file.captureSideChannel as DartCaptureSideChannel | undefined;
+    if (!data?.indexedCalls && !data?.guardedIndexes) continue;
+    for (const site of file.referenceSites) {
+      if (site.kind !== 'call' || !site.receiverChain) continue;
+      // Captures store the consumer identifier. The fold still uses the whole call position.
+      const key = sourceRangeKey(site.nameRange ?? site.atRange);
+      const guards = data.guardedIndexes?.[key];
+      if (guards) markGuardedDartIndex(site.atRange, guards);
+      const producer = data.indexedCalls?.[key];
+      if (producer) indexedCalls.set(site, producer);
+    }
+  }
+}
+
+// Dart gives integer literals a double context. Other primitive mismatches
+// are conclusive only for SDK types in the method's declaring library.
+function incompatibleLiteral(actual: string, formal: string): boolean {
+  if (actual === 'Null') return dartTypeExcludesNull(formal);
+  if (actual === formal) return false;
+  switch (formal) {
+    case 'num':
+      return actual !== 'int' && actual !== 'double';
+    case 'double':
+      return actual !== 'int';
+    case 'int':
+    case 'bool':
+    case 'String':
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Named arguments select their declared slot without consuming a positional
+// slot. Omitted named parameters can leave gaps in declaration order.
+function indexedFormalTypes(def: SymbolDefinition, site: ReferenceSite) {
+  const formals = def.declaredParameterTypes ?? def.parameterTypes;
+  if (!formals?.length || formals.length !== def.parameterCount) return;
+  const labels = site.namedArguments;
+  if (!labels?.length) return formals;
+  const positions = site.namedArgumentPositions;
+  const names = def.parameterNames;
+  if (positions?.length !== labels.length || names?.length !== formals.length) return;
+  const byName = new Map(names.map((name, i) => [name, formals[i]]));
+  let named = 0;
+  return site.argumentTypes?.map((_, i) => {
+    if (positions[named] === i) return byName.get(labels[named++]);
+    return formals[i - named];
+  });
+}
+
+const rejectIndexedArguments: NonNullable<ScopeResolver['invocationRejection']> = (
+  def,
+  site,
+  callerFilePath,
+  scopes,
+) => {
+  if (!site.argumentTypes || !site.receiverChain) return;
+  if (decodeReceiverChain(site.receiverChain)?.steps.at(-1)?.kind !== 'index') return;
+  const formals = indexedFormalTypes(def, site);
+  if (!formals) return;
+  const module = scopes.moduleScopes.get(def.filePath);
+  if (!module) return;
+  const owner = def.ownerId ? scopes.defs.byId.get(def.ownerId) : undefined;
+  // A legacy caller sees imported parameter types as nullable. The same
+  // applies to a null-safe caller importing a legacy declaration.
+  const legacy = legacyLibraries.get(scopes.moduleScopes);
+  const legacyCall = legacy?.has(callerFilePath) || legacy?.has(def.filePath);
+  const rejected = site.argumentTypes.some((actual, i) => {
+    const formal = formals[i];
+    if (!actual || !formal) return false;
+    if (actual === 'Null' && (legacyCall || formal.endsWith('?'))) return false;
+    const expected = formal.replace(/\?$/, '');
+    if (def.typeParameters?.some((p) => p.name === expected)) return false;
+    if (owner?.typeParameters?.some((p) => p.name === expected)) return false;
+    const target = resolveDartIndexedType(
+      expected,
+      module,
+      scopes,
+      def.nameRange,
+      actual === 'Null' ? 'null' : 'literal',
+    );
+    if (typeof target === 'string') return incompatibleLiteral(actual, target);
+    return actual === 'Null' && !!target && isClassLike(target.type);
+  });
+  return rejected ? 'inapplicable' : undefined;
+};
+
 export const dartScopeResolver: ScopeResolver = {
   specializeNullableHeritageFormal: (_owner, _formal, actual) => {
     const nominal = dartNominalType(actual);
@@ -217,6 +329,7 @@ export const dartScopeResolver: ScopeResolver = {
   normalizeNullableHeritageSignature: (type) => dartNominalType(type) ?? type,
   populateWorkspaceReferences: (files, ctx) => {
     applyDartPackageLanguageVersions(files, ctx);
+    bindIndexedCalls(files);
     populateDartLibraryExports(files, ctx);
     // Last: it reads the final scopes, and its spread keeps the library facts.
     recordDartLocalCallables(files);
@@ -249,6 +362,13 @@ export const dartScopeResolver: ScopeResolver = {
   // wildcard import stays one edge per directive. An imported callable's
   // return type is read from the declaration the binding names.
   populateImportNamespaces: populateDartImportNamespaces,
+  populateNamespaceSiblings(files, indexes, ctx) {
+    const legacy = new Set<string>();
+    for (const file of files) {
+      if (usesLegacyNullability(file, ctx.resolutionConfig)) legacy.add(file.filePath);
+    }
+    if (legacy.size) legacyLibraries.set(indexes.moduleScopes, legacy);
+  },
 
   // Dart shadowing: local declarations hide imports.
   mergeBindings: (existing, incoming) => [...dartMergeBindings([...existing, ...incoming])],
@@ -256,6 +376,7 @@ export const dartScopeResolver: ScopeResolver = {
 
   // Adapter: dartArityCompatibility uses (def, callsite); contract is (callsite, def).
   arityCompatibility: (callsite, def) => dartArityCompatibility(def, callsite),
+  invocationRejection: rejectIndexedArguments,
 
   buildMro: (graph, parsedFiles, nodeLookup) => buildDartMro(graph, parsedFiles, nodeLookup),
 
@@ -270,9 +391,51 @@ export const dartScopeResolver: ScopeResolver = {
   emitHeritageEdges: (graph, parsedFiles, nodeLookup, _scopes, recordTypeArguments) =>
     emitDartHeritageEdges(graph, parsedFiles, nodeLookup, recordTypeArguments),
 
-  // The one container route Dart answers (`await`); the same function the
-  // parse-side provider hands the extractor's chain follow. See `dartElementTypeOf`.
+  // Share await and List indexing rules with the parse-side chain walk.
   elementTypeOf: dartElementTypeOf,
+  indexedTypeName: dartIndexedTypeName,
+  subscriptMemberName: '[]',
+  resolveReceiverMember: (owner, name, site, scopes, model) => {
+    if (site.callForm !== 'index') return;
+    // Resolve the formal in the operator's library, the operand at the call.
+    for (const id of [owner.nodeId, ...scopes.methodDispatch.mroFor(owner.nodeId)]) {
+      const methods = model.methods.lookupAllByOwner(id, name);
+      if (!methods.length) continue;
+      if (methods.length !== 1) return;
+      const [definition] = methods;
+      const key = (definition.declaredParameterTypes ?? definition.parameterTypes)?.[0];
+      const module = dartLibraryModule(definition.filePath, scopes);
+      const result = definition.returnType;
+      if (!key || !module || !result) return;
+      const parameters = scopes.defs.byId.get(id)?.typeParameters;
+      if (parameters?.some((p) => key.split(/[<>,?]/).includes(p.name))) return;
+      const formal = { spelling: key, scope: module, position: definition.nameRange };
+      const nullable = result.endsWith('?');
+      if (!acceptsDartSubscriptKey(formal, site, scopes, nullable)) return;
+      return {
+        kind: 'resolved',
+        definition,
+        resultType: { spelling: nullable ? result.slice(0, -1) : result, scope: module },
+      };
+    }
+  },
+  receiverCallSite: (site) => indexedCalls.get(site),
+  suppressReceiverLookup: (type, { site, scopes }) => {
+    if (type.source !== 'return-annotation' || !site.receiverChain) return false;
+    if (decodeReceiverChain(site.receiverChain)?.steps[0]?.kind !== 'index') return false;
+    // An indexed function value is not its result. A method hoisted from an
+    // unrelated class is not a free function, either.
+    const call = indexedCalls.get(site);
+    if (!call) return true;
+    const claim = lookupNameClaim(site.inScope, call.name, scopes, {
+      position: site.atRange,
+      purpose: 'value',
+      callee: true,
+    });
+    return (
+      claim.scope?.kind === 'Module' && claim.bindings.some(({ def }) => def.type === 'Method')
+    );
+  },
 
   // Dart is statically typed — the field-fallback heuristic over-connects.
   fieldFallbackOnMethodLookup: false,

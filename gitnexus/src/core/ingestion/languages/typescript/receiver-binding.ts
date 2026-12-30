@@ -9,6 +9,8 @@
  *
  * Scope coverage:
  *
+ *   - Methods and function expressions on an object literal initialized
+ *     directly by a named variable bind to that value.
  *   - `method_definition` inside `class_declaration`,
  *     `abstract_class_declaration`, or `class_expression` → synthesize
  *     `this` → enclosing class name.
@@ -45,6 +47,8 @@
  */
 
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
+import { CALL_TARGET_TYPES } from '../../model/symbol-table.js';
+import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { nodeToCapture, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 
 /** Node types that define a TypeScript "type with instance members". */
@@ -77,6 +81,18 @@ const CLASS_FIELD_FUNCTION_TYPES = new Set(['arrow_function', 'function_expressi
  * of the scope function nodes the scope query emits.
  */
 export function synthesizeTsReceiverBinding(fnNode: SyntaxNode): CaptureMatch | null {
+  // Object-literal method: `this` is the literal, which a variable declarator
+  // names — type it under that name so `this.m()` resolves to `m` on the same
+  // literal instead of falling through to field-based dispatch.
+  const literalName = objectLiteralOwnerName(fnNode);
+  if (literalName !== null) {
+    const anchor = fnNode.childForFieldName('body') ?? fnNode;
+    return {
+      ...buildThisBinding(anchor, literalName),
+      '@type-binding.value-owner': syntheticCapture('@type-binding.value-owner', anchor, ''),
+    };
+  }
+
   // Classify the function's role.
   const role = classifyFunctionRole(fnNode);
   if (role === null) return null;
@@ -106,6 +122,64 @@ export function synthesizeTsReceiverBinding(fnNode: SyntaxNode): CaptureMatch | 
 
   return buildThisBinding(anchorNode, typeName);
 }
+
+/**
+ * Name of the variable an object-literal method's `this` denotes, or `null`.
+ *
+ * Only `const o = { m() {} }` and `const o = { m: function () {} }` qualify —
+ * the literal must be the direct initializer of an identifier declarator.
+ * Arrows are excluded: they inherit `this` lexically instead of binding it.
+ */
+function objectLiteralOwnerName(fnNode: SyntaxNode): string | null {
+  let obj: SyntaxNode | null = null;
+  if (fnNode.type === 'method_definition') {
+    obj = fnNode.parent;
+  } else if (fnNode.type === 'function_expression') {
+    const pair = fnNode.parent;
+    if (pair?.type !== 'pair') return null;
+    const value = pair.childForFieldName('value');
+    if (value === null || value.startIndex !== fnNode.startIndex) return null;
+    obj = pair.parent;
+  }
+  if (obj?.type !== 'object') return null;
+  const declarator = obj.parent;
+  if (declarator?.type !== 'variable_declarator') return null;
+  // Limit synthesis to module-level declarations, including named exports.
+  const container = declarator.parent?.parent;
+  if (container?.type !== 'program' && container?.type !== 'export_statement') return null;
+  const init = declarator.childForFieldName('value');
+  if (init === null || init.startIndex !== obj.startIndex) return null;
+  const name = declarator.childForFieldName('name');
+  return name?.type === 'identifier' ? name.text : null;
+}
+
+/**
+ * Start at the method that introduced `this`, even for a call in a nested
+ * arrow. The object's own bindings survive shadowing of its variable name.
+ * A function-expression property can have both Property and Function
+ * entries. A stored reference alone still needs property dispatch.
+ */
+export const resolveLiteralReceiverMember: ScopeResolver['resolveDeclaredReceiverMember'] = (
+  receiver,
+  memberName,
+  site,
+  scopes,
+) => {
+  if (site.kind !== 'call' || receiver.source !== 'self' || receiver.lookupPurpose !== 'value')
+    return;
+  const ownerId = scopes.scopeTree.getScope(receiver.declaredAtScope)?.parent;
+  if (!ownerId) return;
+  const owner = scopes.scopeTree.getScope(ownerId);
+  if (owner?.kind !== 'Object') return;
+  const members = owner.bindings
+    .get(memberName)
+    ?.filter(({ def }) => CALL_TARGET_TYPES.has(def.type));
+  if (!members?.length) return;
+  if (members.length > 1) {
+    return { kind: 'ambiguous', candidateIds: members.map(({ def }) => def.nodeId) };
+  }
+  return { kind: 'resolved', definition: members[0].def };
+};
 
 interface FunctionRole {
   /** Node carrying the (possibly `static`) modifier. For method

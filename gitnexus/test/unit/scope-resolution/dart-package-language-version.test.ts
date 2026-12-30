@@ -184,19 +184,19 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Dart))(
       [
         'a _ binder under a legacy file override',
         '// @dart=3.5\nvoid f(Other _) { _.save(); }\n',
-        undefined,
+        { kind: 'dart', languageVersionOverride: '3.5' },
         false,
       ],
       [
         'a _ binder under a modern file override',
         '// @dart = 3.8\nvoid f(Other _) { _.save(); }\n',
-        undefined,
+        { kind: 'dart', languageVersionOverride: '3.8' },
         false,
       ],
       [
         'a _ binder under an override that follows a licence comment',
         '// Copyright\n// @dart=3.5\nvoid f(Other _) { _.save(); }\n',
-        undefined,
+        { kind: 'dart', languageVersionOverride: '3.5' },
         false,
       ],
     ] as const)(

@@ -1,3 +1,4 @@
+import { compilerPath } from '../toolchain.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -5,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { entryOf, fixtureEntries, manifest, pythonBin, runCPythonReport } from './check.mjs';
+import { entryOf, fixtureEntries, manifest, runCPythonReport } from './check.mjs';
 import {
   comparePythonReports,
   pythonProductReport,
@@ -515,7 +516,7 @@ def run():
 
 test('the instruction cache is scoped to the source file lifetime', () => {
   const checks = fileURLToPath(new URL('./test_python_source.py', import.meta.url));
-  const result = spawnSync(pythonBin(), ['-E', '-S', '-B', checks], {
+  const result = spawnSync(compilerPath('python'), ['-E', '-S', '-B', checks], {
     encoding: 'utf8',
     timeout: 30000,
   });
@@ -546,7 +547,7 @@ for (const launch of [
       `def target(): pass\ndef run():\n    target()\n    try: ${launch}\n    except RuntimeError: pass`,
     );
     const result = spawnSync(
-      pythonBin(),
+      compilerPath('python'),
       ['-E', '-S', '-B', pythonReportScript, dir, 'from sample import run; run()'],
       { encoding: 'utf8', timeout: 5000 },
     );
@@ -586,7 +587,7 @@ test('the manifest requires pinned counts, an entry or named product exclusion, 
   );
 });
 
-test('an empty entry or interpreter setting counts as absent everywhere', () => {
+test('an empty entry counts as absent everywhere', () => {
   const driver = 'descriptor-binding.py';
   const config = { driver, sites: 0, edges: 0 };
   for (const entry of ['', '  ']) {
@@ -605,20 +606,6 @@ test('an empty entry or interpreter setting counts as absent everywhere', () => 
     );
   }
   assert.equal(entryOf({ entry: 'import empty' }), 'import empty');
-  const saved = process.env.PYTHON_BIN;
-  try {
-    for (const value of ['', '  ']) {
-      process.env.PYTHON_BIN = value;
-      assert.equal(pythonBin(), 'python3');
-    }
-    process.env.PYTHON_BIN = 'python3.13';
-    assert.equal(pythonBin(), 'python3.13');
-    delete process.env.PYTHON_BIN;
-    assert.equal(pythonBin(), 'python3');
-  } finally {
-    if (saved === undefined) delete process.env.PYTHON_BIN;
-    else process.env.PYTHON_BIN = saved;
-  }
 });
 
 test('callable operands are recorded for positional and keyword arguments only', () => {
@@ -903,11 +890,15 @@ m.free_tool_id(m.PROFILER_ID)
 thread = threading.Thread(target=lambda: None)
 thread.start(); thread.join(2)
 assert not thread.is_alive()`;
-  const result = spawnSync(pythonBin(), ['-E', '-S', '-B', '-c', exercise, pythonReportScript], {
-    cwd: dir,
-    encoding: 'utf8',
-    timeout: 5000,
-  });
+  const result = spawnSync(
+    compilerPath('python'),
+    ['-E', '-S', '-B', '-c', exercise, pythonReportScript],
+    {
+      cwd: dir,
+      encoding: 'utf8',
+      timeout: 5000,
+    },
+  );
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
 });

@@ -335,6 +335,24 @@ describe('cache interning performance gate', () => {
     }
   });
 
+  it('requires exactly the audited timer definitions on their own checkout', async () => {
+    const source = new URL('../../bench/lexical-lookup/reference-migration.mjs', import.meta.url);
+    const { assertReferenceRemovals } = await import(source.href);
+    const manifest = new URL('../../bench/lib/expected-reference-additions.json', import.meta.url);
+    const revision =
+      'checkout-sha256:61900ec0d3b624a7d3c756d6be6dde2facc99c90c8c90809295e88c3ad5709f8';
+    const ids: string[] = JSON.parse(readFileSync(manifest, 'utf8'))[revision]
+      .removedTimerDefinitions;
+    const rows = ids.map((id) => JSON.stringify({ id, type: 'DEFINES' }));
+    expect(rows).toHaveLength(6);
+    assertReferenceRemovals(revision, rows);
+    expect(() => assertReferenceRemovals('other', rows)).toThrow(/non-reference/);
+    expect(() => assertReferenceRemovals(revision, rows.slice(1))).toThrow(/Missing expected/);
+    const extra = JSON.stringify({ id: 'DEFINES:File:x->Function:x:timer', type: 'DEFINES' });
+    expect(() => assertReferenceRemovals(revision, [...rows, extra])).toThrow(/non-reference/);
+    expect(() => assertReferenceRemovals(revision, [...rows, rows[0]])).toThrow(/non-reference/);
+  });
+
   it('loads timing assessment without the reference manifest', async () => {
     const directory = mkdtempSync(path.join(tmpdir(), 'timing-check-'));
     try {

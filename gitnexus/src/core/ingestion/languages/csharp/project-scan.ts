@@ -27,8 +27,9 @@ export interface CSharpNamespaceEvidence {
   /** csproj RootNamespace values plus the top-level segment of each declared
    *  namespace — the anchor set for the parent-namespace gate direction. */
   readonly rootNamespaces?: ReadonlySet<string>;
-  /** True when the BFS hit its dir/depth cap, so the namespace set may be
-   *  incomplete; the gate fails open (allows) in that case. */
+  /** True when scan limits, unreadable inputs or a partially parsed namespace
+   *  may leave the namespace set incomplete. Unmatched usings can then fall
+   *  back to suffix lookup except under known external roots such as System. */
   readonly truncated?: boolean;
 }
 
@@ -43,6 +44,8 @@ export interface CSharpProjectScan {
   readonly declaredNamespaces: ReadonlySet<string>;
   readonly rootNamespaces: ReadonlySet<string>;
   readonly truncated: boolean;
+  /** Files or directories that could hide compiler inputs from constructor lookup. */
+  readonly projectScanTruncated: boolean;
 }
 
 /** Project a workspace scan into the namespace evidence used by import resolution. */
@@ -88,7 +91,8 @@ export async function scanCSharpProject(repoRoot: string): Promise<CSharpProject
   const declaredNamespaces = new Set<string>();
   const rootNamespaces = new Set<string>();
   const queue = [{ dir: repoRoot, depth: 0 }];
-  let truncated = false;
+  let projectScanTruncated = false;
+  let incompleteNamespaces = false;
   let unknownSources = false;
   // Directories are visited breadth-first and strictly in order: `configs` and the shared
   // namespace sets fill in visit order, and each visit appends to `queue`. The generator is
@@ -96,7 +100,7 @@ export async function scanCSharpProject(repoRoot: string): Promise<CSharpProject
   function* pending() {
     for (let i = 0; i < queue.length; i++) {
       if (i >= CSHARP_SCAN_MAX_DIRS) {
-        truncated = true;
+        projectScanTruncated = true;
         return;
       }
       yield queue[i];
@@ -120,22 +124,37 @@ export async function scanCSharpProject(repoRoot: string): Promise<CSharpProject
       (file) => collectDeclaredNamespaces(file, declaredNamespaces, rootNamespaces),
       { concurrency: CSHARP_SCAN_READ_CONCURRENCY },
     );
-    listing.sources.forEach((file, i) =>
-      sources.set(repoPath(repoRoot, file), reads[i] ?? 'unknown'),
-    );
-    unknownSources ||= listing.unknownSources || results.some((value) => !value);
-    truncated ||= listing.incomplete || reads.includes(undefined);
+    listing.sources.forEach((file, i) => {
+      const evidence = reads[i];
+      sources.set(
+        repoPath(repoRoot, file),
+        evidence && evidence !== 'partial-namespace' ? evidence : 'unknown',
+      );
+    });
+    const missingConfig = results.some((value) => !value);
+    unknownSources ||= listing.unknownSources || missingConfig;
+    projectScanTruncated ||= listing.incomplete || missingConfig || reads.includes(undefined);
+    incompleteNamespaces ||= reads.includes('partial-namespace');
   });
-  if (truncated)
+  const truncated = projectScanTruncated || incompleteNamespaces;
+  if (truncated) {
+    const causes = [];
+    if (projectScanTruncated)
+      causes.push(
+        `directory or depth limit (${CSHARP_SCAN_MAX_DIRS} directories, ${CSHARP_SCAN_MAX_DEPTH} levels) or an unreadable or skipped input`,
+      );
+    if (incompleteNamespaces) causes.push('a namespace declaration could not be fully parsed');
     logger.warn(
-      `[csharp] namespace scan of ${repoRoot} truncated (dir cap ${CSHARP_SCAN_MAX_DIRS}, depth cap ${CSHARP_SCAN_MAX_DEPTH}, an unreadable directory, or a skipped or unreadable source); the #1881 suffix-fallback gate fails open for unmatched usings`,
+      `[csharp] namespace scan of ${repoRoot} truncated (${causes.join(', ')}). The #1881 suffix fallback may allow unmatched usings. Known external roots remain gated.`,
     );
+  }
   return {
     configs,
     sources: unknownSources || (await hasEnclosingProject(repoRoot)) ? undefined : sources,
     declaredNamespaces,
     rootNamespaces,
     truncated,
+    projectScanTruncated,
   };
 }
 
@@ -182,7 +201,7 @@ async function scanDirectory(dir: string, depth: number, queue: { dir: string; d
   };
 }
 
-/** Whether a symbolic link may hide sources: a linked `.cs` file, a directory, or a dangling target. */
+/** A linked source or project, directory or dangling target can hide compilation inputs. */
 async function skippedLinks(dir: string, entries: readonly Dirent[]): Promise<boolean> {
   const links = entries.filter(
     (entry) => entry.isSymbolicLink() && !CSHARP_SCAN_SKIP_DIRS.has(entry.name),
@@ -190,7 +209,7 @@ async function skippedLinks(dir: string, entries: readonly Dirent[]): Promise<bo
   const skipped = await mapConcurrent(
     links,
     async ({ name }) => {
-      if (/\.cs$/i.test(name)) return true;
+      if (/\.(?:cs|csproj)$/i.test(name)) return true;
       // A linked directory can supply SDK compile items through its descendants.
       const target = await fs.stat(path.join(dir, name)).catch(() => undefined);
       return target?.isDirectory() ?? true;
@@ -318,7 +337,7 @@ async function collectDeclaredNamespaces(
   filePath: string,
   declaredNamespaces: Set<string>,
   rootNamespaces: Set<string>,
-): Promise<SourceUsingEvidence | undefined> {
+): Promise<SourceUsingEvidence | 'partial-namespace' | undefined> {
   const scanner = createCsharpStructureScanner();
   let conditional = false;
   let hasText = false;
@@ -345,11 +364,10 @@ async function collectDeclaredNamespaces(
     const dot = ns.indexOf('.');
     rootNamespaces.add(dot === -1 ? ns : ns.slice(0, dot));
   }
-  // A declaration the scanner could not fully capture (Codex F3) means the
-  // collected namespaces are an incomplete picture of this file — treat it like
-  // a truncated read so the #1881 gate fails OPEN rather than over-block an
-  // import whose namespace was dropped.
-  if (structure.incomplete && !structure.onlyGlobalUsingsIncomplete) return undefined;
+  // A declaration can share a line with a using. It limits this line scanner's namespace
+  // evidence, while the parser still sees the whole file and its compiler project.
+  if (structure.incomplete && !structure.onlyGlobalUsingsIncomplete)
+    return conditional ? undefined : 'partial-namespace';
   if (conditional || structure.onlyGlobalUsingsIncomplete) return 'unknown';
   if (
     structure.hasGlobalAlias ||

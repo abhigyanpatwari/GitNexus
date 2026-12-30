@@ -6,4 +6,14 @@ class Main {
   void rejected() { local(x -> x.save()); }
   void accepted() { canonical(x -> x.save()); }
   void explicitlyImported() { imported(x -> x.save()); }
+
+  void callbackScopes() {
+    canonical(outer -> {
+      local(inner -> {
+        outer.save();
+        inner.save();
+      });
+      outer.save();
+    });
+  }
 }

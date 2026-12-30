@@ -1,0 +1,13 @@
+[package]
+name = "globs"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+globs_ext = { path = "../globs-ext" }
+inner = { path = "inner" }
+inner_open = { path = "inner_open" }
+inner_private = { path = "inner_private" }
+inner_crate_vis = { path = "inner_crate_vis" }
+inner_hidden = { path = "inner_hidden" }
+inner_open_mod = { path = "inner_open_mod" }

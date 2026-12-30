@@ -843,6 +843,33 @@ export class Alpha { @Get('ping') ping() {} } export class Beta { @Get('ping') p
     ).toEqual(['GET /', 'GET /ping']);
   });
 
+  it('mounts an imported base class under each path of a multi-path controller', () => {
+    // `POST /a/make` and `POST /b/make` answer from the base method. `list`,
+    // which the controller declares again with its own route, answers from the
+    // controller under both paths, so each mount claims it before the join.
+    const files = {
+      'base.ts': `
+        import { Get, Post } from '@nestjs/common';
+        export class Base {
+          @Get('list') list() {}
+          @Post('make') make() {}
+        }
+      `,
+      'x.controller.ts': controller(
+        "import { Base } from './base';",
+        'Base',
+        "@Get('own') own() {} @Get('list') list() {}",
+      ).replace("@Controller('x')", "@Controller(['a', 'b'])"),
+    };
+
+    expect(factsOf('x.controller.ts', files['x.controller.ts'])?.controllers).toMatchObject([
+      { prefix: 'a', claimed: ['GET /a/own', 'GET /a/list'] },
+      { prefix: 'b', claimed: ['GET /b/own', 'GET /b/list'] },
+    ]);
+    expect(inheritedUrls(files)).toEqual(['POST /a/make', 'POST /b/make']);
+    expect(inherited(files).map((route) => route.handlerFilePath)).toEqual(['base.ts', 'base.ts']);
+  });
+
   it('does not inherit a base handler declared under a computed key', () => {
     expect(
       inheritedUrls({
@@ -1450,7 +1477,7 @@ export class Alpha { @Get('ping') ping() {} } export class Beta { @Get('ping') p
             name: 'XController',
             exportedAs: ['XController'],
             base: { local: 'Local' },
-            controllerPrefix: 'x',
+            controllerPrefixes: ['x'],
             names: ['own'],
             routes: [
               {
@@ -1527,7 +1554,7 @@ export class Alpha { @Get('ping') ping() {} } export class Beta { @Get('ping') p
           {
             exportedAs: ['default'],
             base: { source: './base', name: 'Base' },
-            controllerPrefix: 'x',
+            controllerPrefixes: ['x'],
             names: ['own'],
             routes: [
               {

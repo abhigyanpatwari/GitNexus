@@ -8,6 +8,21 @@ import {
 } from '../../src/core/ingestion/vue-sfc-extractor.js';
 
 describe('extractVueScript', () => {
+  it('preserves the starting column of each block after reordering setup scripts', () => {
+    const vue = `<script setup>run()</script>
+  <script>init()
+done()</script>`;
+    const script = extractVueScript(vue);
+    expect(script?.scriptContent).toBe('init()\ndone()\nrun()');
+    expect(script?.sourceLineMap).toEqual([1, 2, 0]);
+    expect(script?.sourceColumnOffsets).toEqual(
+      new Map([
+        [0, 10],
+        [2, 14],
+      ]),
+    );
+  });
+
   it('extracts <script setup lang="ts"> content', () => {
     const vue = `<template>
   <div>Hello</div>

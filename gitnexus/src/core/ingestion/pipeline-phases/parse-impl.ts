@@ -15,9 +15,10 @@
  * @module
  */
 
-import type { LanguageProvider } from '../language-provider.js';
 import type { FetchWrapperCall, FetchWrapperReexport } from '../route-extractors/fetch-wrapper.js';
 import { resolveFetchWrapperTargets } from '../route-extractors/fetch-wrapper-index.js';
+import type { RouteFactContext } from '../route-extractors/framework-route-paths.js';
+import { withoutRouteRegistrations } from '../route-extractors/framework-route-resolver.js';
 import {
   reentrantExports,
   resolveFetchUrlBases,
@@ -101,6 +102,7 @@ import type {
   ExtractedORMQuery,
   ExtractedRoute,
   ExtractedToolDef,
+  ExtractedViewRenderCall,
   FetchWrapperDef,
 } from '../workers/parse-worker.js';
 import type {
@@ -115,8 +117,14 @@ import {
 } from '../route-extractors/fastapi-router-prefixes.js';
 import { normalizeExtractedRoutePath } from '../route-extractors/route-path.js';
 import { resolveOperands } from '../route-extractors/python-const-resolver.js';
-import type { ModuleConstants } from '../route-extractors/constant-resolver.js';
-import { prepareRouteConstantsByProvider, runPostParseHooks } from '../language-provider.js';
+import type { ModuleConstants, RepoConstants } from '../route-extractors/constant-resolver.js';
+import {
+  prepareRouteConstantsByProvider,
+  runPostParseHooks,
+  type ExtractedRouteRequireBinding,
+  type LanguageProvider,
+  type RouteRetention,
+} from '../language-provider.js';
 import {
   resolveInheritedSpringRoutes,
   type SharedSpringType,
@@ -217,6 +225,9 @@ const TARGET_JOBS_PER_WORKER = 3;
 
 /** Floor for a derived sub-batch so jobs don't shrink to per-file IPC churn. */
 const MIN_SUB_BATCH_BYTES = 256 * 1024;
+
+/** For two small edits, starting another parser costs more than parsing both files. */
+const SMALL_EDIT_BYTES = 8 * 1024;
 
 /**
  * Source bytes an open round may HOLD — cache hits and misses alike — before
@@ -471,6 +482,24 @@ export function handleWorkerStartupFailure(err: Error): never {
   );
 }
 
+function resolveDecoratorRoutePath(
+  route: ExtractedDecoratorRoute,
+  constants: RepoConstants,
+): ExtractedDecoratorRoute | null {
+  if (route.routePathExpr === undefined) return route;
+  if (!route.routePathOperands) return null;
+  const fold = getProviderForFile(route.filePath)?.foldRoutePathOperands ?? resolveOperands;
+  const routePath = fold(route.filePath, route.routePathOperands, constants);
+  if (routePath === null || (routePath === '' && route.emptyPathTarget === 'unresolved'))
+    return null;
+  const resolved = { ...route, routePath };
+  if (routePath === '' && route.emptyPathTarget === 'file') {
+    delete resolved.handlerName;
+    delete resolved.handlerRange;
+  }
+  return resolved;
+}
+
 /**
  * Chunked parse + resolve loop.
  *
@@ -504,6 +533,7 @@ export async function runChunkedParseAndResolve(
   selectedRoutes: ReadonlySet<ExtractedRoute | ExtractedDecoratorRoute>;
   mountedRouteCollisions: ReadonlyMap<string, MountedRouteCollision>;
   allToolDefs: ExtractedToolDef[];
+  allViewRenderCalls: ExtractedViewRenderCall[];
   allORMQueries: ExtractedORMQuery[];
   bindingAccumulator: BindingAccumulator;
   /** Route URL → resolved handler symbol UID (Part 2, #2138). Lets the routes
@@ -658,8 +688,7 @@ export async function runChunkedParseAndResolve(
   // should not become the literal thread count. This bounds `--workers` and the
   // env var identically, keeping the parity above intact. Note it does NOT
   // shrink an incremental re-analyze: `totalParseable` counts every parseable
-  // file in the scan, not the changed ones, so a warm run of a large repo still
-  // spawns the full requested pool.
+  // file in the scan. The final round can further limit startup to the work left.
   const workerResources = options?.workerResources;
   if (
     totalParseable > 0 &&
@@ -768,7 +797,7 @@ export async function runChunkedParseAndResolve(
   // env=0 / `skipWorkers`) threw above, so for any repo with parseable files
   // the pool is always the parse path.
   let workerPool: WorkerPool | undefined;
-  const getOrCreateWorkerPool = (): WorkerPool => {
+  const getOrCreateWorkerPool = (size: number): WorkerPool => {
     if (workerPool) return workerPool;
     try {
       // Reuse the exact entry captured before cache lookup. Direct pipeline
@@ -781,7 +810,7 @@ export async function runChunkedParseAndResolve(
       // declared below but this closure only runs from inside the chunk loop,
       // after it is initialized; `undefined` drives the worker no-store
       // fallback (return ParsedFiles in the result).
-      workerPool = createWorkerPool(workerUrl, effectivePoolSize, {
+      workerPool = createWorkerPool(workerUrl, size, {
         ...(workerResources
           ? { heapLimitMb: workerResources.workerHeapMb, requireDrain: true }
           : {}),
@@ -844,7 +873,9 @@ export async function runChunkedParseAndResolve(
   // below, after cross-file aggregation, alongside the include_router prefix pass.
   const allModuleConstants: ExtractedModuleConstants[] = [];
   const allSpringTypes: SharedSpringType[] = [];
+  const allRouteRequireBindings: ExtractedRouteRequireBinding[] = [];
   const allToolDefs: ExtractedToolDef[] = [];
+  const allViewRenderCalls: ExtractedViewRenderCall[] = [];
   const allORMQueries: ExtractedORMQuery[] = [];
   // Aggregated per-file ParsedFile artifacts produced by workers' calls
   // to `extractParsedFile`. Threaded through to the scope-resolution
@@ -1070,9 +1101,15 @@ export async function runChunkedParseAndResolve(
         if (chunkWorkerData.springTypes?.length) {
           for (const item of chunkWorkerData.springTypes) allSpringTypes.push(item);
         }
+        if (chunkWorkerData.routeRequireBindings?.length) {
+          for (const item of chunkWorkerData.routeRequireBindings) {
+            allRouteRequireBindings.push(item);
+          }
+        }
         if (chunkWorkerData.toolDefs?.length) {
           for (const item of chunkWorkerData.toolDefs) allToolDefs.push(item);
         }
+        for (const item of chunkWorkerData.viewRenderCalls ?? []) allViewRenderCalls.push(item);
         if (chunkWorkerData.ormQueries?.length) {
           for (const item of chunkWorkerData.ormQueries) allORMQueries.push(item);
         }
@@ -1194,7 +1231,20 @@ export async function runChunkedParseAndResolve(
           filePath,
         );
       };
-      const activeWorkerPool = getOrCreateWorkerPool();
+      // Only the final round tells us how many misses remain. Earlier rounds
+      // keep full capacity for any additional files queued later.
+      const finalRound = entries.at(-1)?.chunkIdx === numChunks - 1;
+      const smallEditPair =
+        finalRound &&
+        roundFiles === 2 &&
+        parseCacheHitFileCount > 0 &&
+        misses.every(({ chunkFiles }) =>
+          chunkFiles.every((file) => Buffer.byteLength(file.content) <= SMALL_EDIT_BYTES),
+        );
+      const remainingWorkers = finalRound
+        ? Math.min(effectivePoolSize, roundFiles)
+        : effectivePoolSize;
+      const activeWorkerPool = getOrCreateWorkerPool(smallEditPair ? 1 : remainingWorkers);
       if (verboseThroughputLog) {
         logger.info(
           `🚚 round: ${misses.length} chunk(s) ${firstIdx + 1}-${lastIdx + 1}/${numChunks}, ` +
@@ -1482,6 +1532,27 @@ export async function runChunkedParseAndResolve(
         logDeferredProfile(`cross-file routes: +${crossFileRoutes.length}`);
       }
     }
+    if (allRouteRequireBindings.length > 0 && allExtractedRoutes.length > 0) {
+      const byApplier = new Map<
+        NonNullable<LanguageProvider['applyRouteRequireContexts']>,
+        ExtractedRouteRequireBinding[]
+      >();
+      for (const binding of allRouteRequireBindings) {
+        const apply = getProviderForFile(binding.filePath)?.applyRouteRequireContexts;
+        if (!apply) continue;
+        let list = byApplier.get(apply);
+        if (!list) {
+          list = [];
+          byApplier.set(apply, list);
+        }
+        list.push(binding);
+      }
+      for (const [apply, bindings] of byApplier) {
+        const expanded = apply(allExtractedRoutes, allPaths, bindings);
+        allExtractedRoutes.length = 0;
+        for (const route of expanded) allExtractedRoutes.push(route);
+      }
+    }
     if (allExtractedRoutes.length > 0) {
       const tRoutes = startTimer(deferredProfile);
       await processRoutesFromExtracted(graph, allExtractedRoutes, model, (current, total) => {
@@ -1662,16 +1733,32 @@ export async function runChunkedParseAndResolve(
     NonNullable<LanguageProvider['resolveRouteFacts']>,
     (route: ExtractedDecoratorRoute) => readonly ExtractedDecoratorRoute[]
   >();
+  const replacedRoutes = new Map<string, readonly SharedSpringType[]>();
+  const retainFirstPass = new Map<string, RouteRetention>();
+  const registrationSites = new Set<string>();
   for (const [resolve, files] of routeFactGroups) {
-    for (const route of resolve(files, {
+    const context: RouteFactContext = {
       graph,
+      registrationSites,
       resolveImportTargets: resolveRouteModuleTargets,
+      readRouteSource: (file) => {
+        try {
+          return fs.readFileSync(path.join(repoPath, file), 'utf-8');
+        } catch {
+          return undefined;
+        }
+      },
+      replaceFileRoutes: (file, inheritance, retain) => {
+        replacedRoutes.set(file, inheritance ?? []);
+        if (retain) retainFirstPass.set(file, retain);
+      },
       resolutionConfigFor: (file) => {
         const language = getLanguageFromFilename(file);
         return language ? routeResolutionConfigs.get(language) : undefined;
       },
       routeHookConfig,
-    })) {
+    };
+    for (const route of resolve(files, context)) {
       const routes = resolvedRoutesByFile.get(route.filePath) ?? [];
       routes.push(route);
       resolvedRoutesByFile.set(route.filePath, routes);
@@ -1680,6 +1767,9 @@ export async function runChunkedParseAndResolve(
       resolveImportTargets: resolveRouteModuleTargets,
     });
     if (remount) remounts.set(resolve, remount);
+  }
+  if (registrationSites.size) {
+    allFetchCalls = withoutRouteRegistrations(allFetchCalls, registrationSites);
   }
   // Preserve the capture slot across sub-batch, chunk and cache boundaries.
   // Insert before path expansion can change the decorator array's positions.
@@ -1695,7 +1785,13 @@ export async function runChunkedParseAndResolve(
   const withResolvedRoutes: ExtractedDecoratorRoute[] = [];
   for (let index = 0; index <= allDecoratorRoutes.length; index++) {
     for (const route of routesAtPosition.get(index) ?? []) withResolvedRoutes.push(route);
-    if (index < allDecoratorRoutes.length) withResolvedRoutes.push(allDecoratorRoutes[index]);
+    const captured = allDecoratorRoutes[index];
+    if (
+      captured &&
+      (!replacedRoutes.has(captured.filePath) ||
+        retainFirstPass.get(captured.filePath)?.route(captured))
+    )
+      withResolvedRoutes.push(captured);
   }
   allDecoratorRoutes.length = 0;
   // A mount another file declares re-homes routes a file already emitted. Each
@@ -1740,28 +1836,11 @@ export async function runChunkedParseAndResolve(
   }
   if (allDecoratorRoutes.some((dr) => dr.routePathExpr !== undefined)) {
     const resolvedRoutes: ExtractedDecoratorRoute[] = [];
-    let skipped = 0;
-    for (const dr of allDecoratorRoutes) {
-      if (dr.routePathExpr === undefined) {
-        resolvedRoutes.push(dr);
-        continue;
-      }
-      // Provider-driven fold (#2980): languages with qualified-ref semantics
-      // (Java `ApiPaths.X` / `com.example.ApiPaths.X`) fold through their
-      // provider hook; everything else uses the shared language-agnostic
-      // operand fold. No language names in the shared layer.
-      const fold = getProviderForFile(dr.filePath)?.foldRoutePathOperands;
-      const value = dr.routePathOperands
-        ? fold
-          ? fold(dr.filePath, dr.routePathOperands, repoConstants)
-          : resolveOperands(dr.filePath, dr.routePathOperands, repoConstants)
-        : null;
-      if (value === null) {
-        skipped++;
-        continue;
-      }
-      resolvedRoutes.push({ ...dr, routePath: value });
+    for (const route of allDecoratorRoutes) {
+      const resolved = resolveDecoratorRoutePath(route, repoConstants);
+      if (resolved) resolvedRoutes.push(resolved);
     }
+    const skipped = allDecoratorRoutes.length - resolvedRoutes.length;
     allDecoratorRoutes.length = 0;
     for (const dr of resolvedRoutes) allDecoratorRoutes.push(dr);
     if (isDev && skipped > 0) {
@@ -1969,8 +2048,20 @@ export async function runChunkedParseAndResolve(
   // wide, into decorator routes attributed to the implementing controller (the
   // interface's own per-file routes were suppressed at extraction). Mirrors the
   // group layer via the shared `resolveInheritedSpringRoutes` so both agree.
-  if (allSpringTypes.length > 0) {
-    for (const inherited of resolveInheritedSpringRoutes(allSpringTypes)) {
+  const inheritanceTypes = replacedRoutes.size
+    ? allSpringTypes.flatMap((type) => {
+        if (!replacedRoutes.has(type.filePath)) return type;
+        return retainFirstPass.get(type.filePath)?.inheritance(type) ?? [];
+      })
+    : allSpringTypes;
+  for (const types of replacedRoutes.values())
+    for (const type of types) inheritanceTypes.push(type);
+  if (inheritanceTypes.length > 0) {
+    const routes = resolveInheritedSpringRoutes(inheritanceTypes, (filePath, operands) => {
+      const fold = getProviderForFile(filePath)?.foldRoutePathOperands ?? resolveOperands;
+      return fold(filePath, operands, repoConstants);
+    });
+    for (const inherited of routes) {
       allDecoratorRoutes.push({
         filePath: inherited.filePath,
         routePath: inherited.path,
@@ -2100,6 +2191,7 @@ export async function runChunkedParseAndResolve(
     selectedRoutes,
     mountedRouteCollisions,
     allToolDefs,
+    allViewRenderCalls,
     allORMQueries,
     bindingAccumulator,
     routeHandlerSymbols,

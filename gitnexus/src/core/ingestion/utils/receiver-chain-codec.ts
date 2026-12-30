@@ -16,10 +16,10 @@
  * and every chain array as a distinct allocation on every warm load, while a
  * string collapses to one interned instance per distinct chain.
  *
- * ## Wire format (version `2`)
+ * ## Wire format
  *
  * ```
- * 2|<base>|<step>|<step>…[|~]
+ * <version>|<base>|<step>|<step>…[|~]
  * ```
  *
  * - One-character version prefix, then the BASE receiver name, then ordered
@@ -29,12 +29,13 @@
  *   character of the segment and the name follows immediately, so a member
  *   whose name begins with `c` or `f` needs no escaping (`ccount` decodes as a
  *   call to `count`).
- * - `a` = await and `i` = index are NAME-FREE and encode as a BARE sigil: an
- *   awaited call's name already lives on its `c` step, and a subscript's key is
- *   a value rather than an identifier the resolver could look up. The decoder
- *   rejects any trailing characters after `a` or `i`, which is what keeps an
- *   accidentally empty-name `c` or `f` segment refusing instead of decoding as
- *   one of these.
+ * - Chains without an index use version 2. `a` is a bare await step.
+ * - Indexed chains use version 3. `i` carries no evidence, `il<tag>` carries
+ *   a provider-classified literal and `ib<name>` carries a lexical binding.
+ *   `ix` records a subscript its provider proved invalid during capture.
+ *   `ih<digest>` carries a SHA-256 lookup key when the lexical name exceeds
+ *   the segment limit or contains a reserved character.
+ *   Version 2 indexed chains predate operand capture and must be reparsed.
  * - A trailing `|~` segment is the TRUNCATION MARKER: the chain is minted so the
  *   call stays visible, but it must never be used for typing. A provider sets it
  *   for a receiver it can walk but not type structurally (for example a
@@ -53,16 +54,13 @@
  * it is `2|svc|cgetUserAsync|a`.
  */
 
-import type { MixedChainStep } from 'gitnexus-shared';
+import { createHash } from 'node:crypto';
+import type { IndexOperand, MixedChainStep } from 'gitnexus-shared';
 
 import { MAX_CHAIN_DEPTH } from './call-analysis.js';
 
-/** Wire version. Bumped 1 → 2 when the name-free `await` and `index` step kinds
- *  were added: a v1 decoder reading a v2 payload must REFUSE, not decode the
- *  prefix it happens to understand, because a chain missing its await or index
- *  hop decodes cleanly as a different, shorter chain and would type the receiver
- *  against the wrong member. */
 const VERSION = '2';
+const INDEX_VERSION = '3';
 const SEPARATOR = '|';
 const TRUNCATED = '~';
 
@@ -79,19 +77,17 @@ const SIGIL_BY_KIND = {
 
 type StepKind = keyof typeof SIGIL_BY_KIND;
 
-/** Kinds that encode as a BARE sigil, because they have no member name to
- *  carry. Derived from the step union rather than listed twice. */
-const NAME_FREE_KINDS = new Set<StepKind>(['await', 'index']);
-
 const KIND_BY_SIGIL: ReadonlyMap<string, StepKind> = new Map(
   Object.entries(SIGIL_BY_KIND).map(([kind, sigil]) => [sigil, kind as StepKind]),
 );
 
-/** Hard cap on the encoded payload. `MAX_CHAIN_DEPTH` already bounds the step
- *  COUNT; this bounds the total bytes so a pathological identifier cannot grow
- *  a shard without limit. Generous against real identifiers — the encoding for
- *  a full-depth chain of 30-character names is still under 130 bytes. */
+/** Length limit for the receiver, step sigils, and member names. Index
+ * evidence has its own bounded space so it can accompany every existing chain. */
 export const MAX_RECEIVER_CHAIN_BYTES = 512;
+const MAX_INDEX_EVIDENCE_BYTES = 512;
+const BINDING_DIGEST = /^[0-9a-f]{64}$/u;
+const MAX_INDEXED_CHAIN_BYTES =
+  MAX_RECEIVER_CHAIN_BYTES + MAX_CHAIN_DEPTH * MAX_INDEX_EVIDENCE_BYTES;
 
 export interface DecodedReceiverChain {
   readonly baseReceiverName: string;
@@ -117,6 +113,64 @@ function isEncodableSegment(value: string): boolean {
   );
 }
 
+function chainVersion(steps: readonly MixedChainStep[]): string {
+  return steps.some((step) => step.kind === 'index') ? INDEX_VERSION : VERSION;
+}
+
+function fitsReceiverLimit(parts: readonly string[], length: number): boolean {
+  if (length <= MAX_RECEIVER_CHAIN_BYTES) return true;
+  for (const step of parts.slice(2)) {
+    if (step.startsWith(SIGIL_BY_KIND.index)) length -= Buffer.byteLength(step) - 1;
+  }
+  return length <= MAX_RECEIVER_CHAIN_BYTES;
+}
+
+export function indexBindingDigest(name: string): string | undefined {
+  if (name && (Buffer.byteLength(name) >= MAX_INDEX_EVIDENCE_BYTES || !isEncodableSegment(name)))
+    return createHash('sha256').update(name).digest('hex');
+}
+
+function encodeIndexStep(operand?: IndexOperand): string | undefined {
+  const index = SIGIL_BY_KIND.index;
+  if (!operand) return index;
+  if (operand.kind === 'rejected') return index + 'x';
+  const { kind, value } = operand;
+  if (kind === 'binding-digest')
+    return BINDING_DIGEST.test(value) ? index + 'h' + value : undefined;
+  if (kind === 'binding') {
+    if (!value) return index;
+    const digest = indexBindingDigest(value);
+    return digest ? index + 'h' + digest : index + 'b' + value;
+  }
+  if (Buffer.byteLength(value) < MAX_INDEX_EVIDENCE_BYTES && isEncodableSegment(value))
+    return index + 'l' + value;
+}
+
+function encodeStep(step: MixedChainStep): string | undefined {
+  const sigil = SIGIL_BY_KIND[step.kind];
+  if (step.kind === 'await') return sigil;
+  if (step.kind === 'index') return encodeIndexStep(step.operand);
+  return isEncodableSegment(step.name) ? sigil + step.name : undefined;
+}
+
+function decodeStep(part: string): MixedChainStep | undefined {
+  const kind = KIND_BY_SIGIL.get(part.charAt(0));
+  if (kind === undefined) return undefined;
+  const name = part.slice(1);
+  if (kind === 'await') return name.length === 0 ? { kind } : undefined;
+  if (kind !== 'index') return isEncodableSegment(name) ? { kind, name } : undefined;
+  if (name.length === 0) return { kind };
+  if (name === 'x') return { kind, operand: { kind: 'rejected' } };
+  const value = name.slice(1);
+  if (Buffer.byteLength(name) > MAX_INDEX_EVIDENCE_BYTES || !isEncodableSegment(value))
+    return undefined;
+  if (name.startsWith('h') && BINDING_DIGEST.test(value))
+    return { kind, operand: { kind: 'binding-digest', value } };
+  if (name.startsWith('l')) return { kind, operand: { kind: 'literal', value } };
+  if (name.startsWith('b')) return { kind, operand: { kind: 'binding', value } };
+  return undefined;
+}
+
 /**
  * Encode a chain, or `undefined` when it cannot be represented — an empty
  * chain (nothing to fold), an unencodable name, or a payload over the byte
@@ -131,22 +185,16 @@ export function encodeReceiverChain(
   if (steps.length === 0 || steps.length > MAX_CHAIN_DEPTH) return undefined;
   if (!isEncodableSegment(baseReceiverName)) return undefined;
 
-  const parts = [VERSION, baseReceiverName];
+  const parts = [chainVersion(steps), baseReceiverName];
   for (const step of steps) {
-    // Name-free kinds encode as a bare sigil. They are exempt from the
-    // non-empty-name guard because they HAVE no name to check — not because the
-    // guard is relaxed: an empty-name `call` or `field` is still refused below.
-    if (NAME_FREE_KINDS.has(step.kind)) {
-      parts.push(SIGIL_BY_KIND[step.kind]);
-      continue;
-    }
-    if (!isEncodableSegment(step.name)) return undefined;
-    parts.push(`${SIGIL_BY_KIND[step.kind]}${step.name}`);
+    const encoded = encodeStep(step);
+    if (encoded === undefined) return undefined;
+    parts.push(encoded);
   }
   if (options?.truncated === true) parts.push(TRUNCATED);
 
   const encoded = parts.join(SEPARATOR);
-  return encoded.length > MAX_RECEIVER_CHAIN_BYTES ? undefined : encoded;
+  return fitsReceiverLimit(parts, Buffer.byteLength(encoded)) ? encoded : undefined;
 }
 
 /**
@@ -157,11 +205,12 @@ export function encodeReceiverChain(
  */
 export function decodeReceiverChain(value: unknown): DecodedReceiverChain | undefined {
   if (typeof value !== 'string') return undefined;
-  if (value.length === 0 || value.length > MAX_RECEIVER_CHAIN_BYTES) return undefined;
-
+  if (value.length === 0 || value.length > MAX_INDEXED_CHAIN_BYTES) return undefined;
+  const bytes = Buffer.byteLength(value);
+  if (bytes > MAX_INDEXED_CHAIN_BYTES) return undefined;
   const parts = value.split(SEPARATOR);
-  if (parts.length < 3) return undefined; // version + base + at least one step
-  if (parts[0] !== VERSION) return undefined;
+  if (parts.length < 3 || !fitsReceiverLimit(parts, bytes)) return undefined;
+  if (parts[0] !== VERSION && parts[0] !== INDEX_VERSION) return undefined;
 
   // `parts.length < 3` above already proves this element exists.
   const baseReceiverName = parts[1] as string;
@@ -174,23 +223,11 @@ export function decodeReceiverChain(value: unknown): DecodedReceiverChain | unde
 
   const steps: MixedChainStep[] = [];
   for (const part of stepParts) {
-    const sigil = part[0];
-    const name = part.slice(1);
-    // Name-free kinds must be EXACTLY their sigil. Rejecting a trailing tail is
-    // what keeps an accidentally empty-name call or field from decoding as one
-    // of these: `c` alone stays malformed, it does not become an await.
-    const kind = sigil === undefined ? undefined : KIND_BY_SIGIL.get(sigil);
-    if (kind === undefined) return undefined;
-    if (NAME_FREE_KINDS.has(kind)) {
-      // Must be EXACTLY the sigil. Rejecting a trailing tail is what keeps an
-      // accidentally empty-name call or field from decoding as one of these.
-      if (name.length > 0) return undefined;
-      steps.push({ kind: kind as 'await' | 'index' });
-      continue;
-    }
-    if (!isEncodableSegment(name)) return undefined;
-    steps.push({ kind: kind as 'call' | 'field', name });
+    const step = decodeStep(part);
+    if (step === undefined) return undefined;
+    steps.push(step);
   }
+  if (parts[0] !== chainVersion(steps)) return undefined;
 
   return { baseReceiverName, steps, truncated };
 }
@@ -199,4 +236,9 @@ export function decodeReceiverChain(value: unknown): DecodedReceiverChain | unde
  *  wants the predicate, not the decoded value. */
 export function isValidReceiverChain(value: unknown): value is string {
   return decodeReceiverChain(value) !== undefined;
+}
+
+/** Some providers can prove an invalid subscript from the expression itself. */
+export function hasRejectedIndexOperand(chain: DecodedReceiverChain): boolean {
+  return chain.steps.some((step) => step.kind === 'index' && step.operand?.kind === 'rejected');
 }

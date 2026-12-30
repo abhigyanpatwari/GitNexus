@@ -50,6 +50,7 @@ import {
   renameFailureMessage,
   statIfExists,
 } from './sidecar-recovery.js';
+import { getActiveStdoutWrite, realStderrWrite } from '../../lib/stdio-capture.js';
 
 /** Per-repo pool: one Database, many Connections */
 interface PoolEntry {
@@ -225,21 +226,6 @@ function traceRss(event: 'init' | 'close', repoId: string): void {
 }
 
 let idleTimer: ReturnType<typeof setInterval> | null = null;
-
-// Stdout-capture state lives in `gitnexus/src/mcp/stdio-capture.ts` — a leaf
-// module with zero non-`node:` imports. We re-export the same symbols here
-// so the existing test mock seam (`gitnexus/src/mcp/core/lbug-adapter.ts`
-// re-exports * from this file, and 8+ test files use that path with
-// `vi.mock(...)`) continues to work without churn. The source of truth is
-// the leaf module; this re-export is a compatibility shim.
-//
-// Why the leaf module exists: Codex's adversarial review on PR #1383 found
-// that putting this state in pool-adapter.ts pulled `@ladybugdb/core` into
-// `cli/mcp.ts`'s static-import closure (via stdio-context → pool-adapter →
-// @ladybugdb/core), corrupting stdout in the pre-sentinel window. Routing
-// through the leaf breaks that chain.
-export { realStdoutWrite, realStderrWrite, setActiveStdoutWrite } from '../../mcp/stdio-capture.js';
-import { getActiveStdoutWrite, realStderrWrite } from '../../mcp/stdio-capture.js';
 
 let stdoutSilenceCount = 0;
 /** True while pre-warming connections — prevents watchdog from prematurely restoring stdout */

@@ -18,7 +18,7 @@ import {
   parseTypeScript,
   staticStringValue,
   type AstNode,
-} from '../helpers/parse-typescript-source.js';
+} from '../../tools/parse-typescript-source.js';
 
 const root = path.resolve(__dirname, '../../..');
 const languages = Object.values(SupportedLanguages);
@@ -32,6 +32,7 @@ const extensions = collectDescendants(
   .filter((value) => /^\.\w+$/.test(value) && getLanguageFromFilename('file' + value));
 const roots = [
   'gitnexus/src/core/analysis',
+  'gitnexus/src/instructions',
   'gitnexus/src/mcp',
   'gitnexus-web/src/core/llm',
   'gitnexus/src/cli',

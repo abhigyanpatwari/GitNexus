@@ -82,7 +82,7 @@ export function computeCCallArity(node: SyntaxNode): number {
     const child = argList.child(i);
     if (child === null) continue;
     // Skip punctuation (commas, parens)
-    if (child.type !== ',' && child.type !== '(' && child.type !== ')') {
+    if (!child.isExtra && child.type !== ',' && child.type !== '(' && child.type !== ')') {
       count++;
     }
   }

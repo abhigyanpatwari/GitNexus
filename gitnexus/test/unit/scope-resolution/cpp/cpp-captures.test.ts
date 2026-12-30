@@ -12,9 +12,17 @@ import { SupportedLanguages } from 'gitnexus-shared';
 import { getLanguageGrammar } from '../../../../src/core/tree-sitter/parser-loader.js';
 import { createMethodExtractor } from '../../../../src/core/ingestion/method-extractors/generic.js';
 import { cppMethodConfig } from '../../../../src/core/ingestion/method-extractors/configs/c-cpp.js';
-import { splitIntegerLiteral } from '../../../../src/core/ingestion/languages/cpp/integer-literal.js';
+import {
+  canonicalArrayExtent,
+  integerId,
+  splitIntegerArgument,
+  splitIntegerLiteral,
+} from '../../../../src/core/ingestion/languages/cpp/integer-literal.js';
 import { emitCppScopeCaptures } from '../../../../src/core/ingestion/languages/cpp/captures.js';
+import { decodeReceiverChain } from '../../../../src/core/ingestion/utils/receiver-chain-codec.js';
+import { cppIndexDeclarations } from '../../../../src/core/ingestion/languages/cpp/index-declarations.js';
 import { cppProvider } from '../../../../src/core/ingestion/languages/c-cpp.js';
+import { cppTypedefOwner } from '../../../../src/core/ingestion/class-extractors/configs/c-cpp.js';
 import { extractParsedFile } from '../../../../src/core/ingestion/scope-extractor-bridge.js';
 import {
   clearFileLocalNames,
@@ -39,6 +47,41 @@ function allMatches(src: string, predicate: (tags: string[]) => boolean, filePat
 // ── Scopes ──────────────────────────────────────────────────────────────────
 
 describe('C++ integer literal suffixes', () => {
+  it('parses separated template arguments and preserves invalid or negative array bounds', () => {
+    expect(splitIntegerArgument("-0xA'Bu")).toEqual({ digits: '0xAB', suffix: 'u' });
+    expect(splitIntegerArgument("+0B1'00")).toEqual({ digits: '0B100', suffix: '' });
+    expect(canonicalArrayExtent("0xa'b1")).toBe('2737');
+    for (const text of [
+      "0'b1",
+      "-0'B10",
+      "0b'100",
+      "0x'A",
+      "1''2",
+      "1'",
+      "4'u",
+      '0b102',
+      '08',
+      '1lL',
+    ]) {
+      expect(splitIntegerArgument(text)).toBeUndefined();
+      expect(canonicalArrayExtent(text)).toBe(text);
+    }
+    expect(canonicalArrayExtent('-4')).toBe('-4');
+    expect(canonicalArrayExtent('+0x4')).toBe('4');
+    expect(canonicalArrayExtent('true')).toBe('1');
+  });
+
+  it('applies unary minus after selecting the size literal type', () => {
+    // [lex.icon] Non-decimal z can fall back to size_t. The deduced
+    // argument keeps this type even when the result fits in int.
+    expect(integerId('-0xffffffffffffffffz', true)).toBe(integerId('1uz', true));
+    expect(integerId('-0x8000000000000000Z', true)).toBe(integerId('0x8000000000000000uz', true));
+    expect(integerId('-0xffffffffffffffffz', false)).toBe('1');
+    expect(integerId('-0x7fffffffffffffffz', true)).toBe(integerId('-9223372036854775807z', true));
+    // This one wraps only when size_t is 32 bits.
+    expect(integerId('-0xffffffffz', true)).not.toBe(integerId('1uz', true));
+  });
+
   it.each(['lL', 'Ll', 'uLl', 'lLU', 'zZ', 'lz', 'zl', 'zuu', 'zz', 'uLz'])(
     'rejects %s',
     (suffix) => {
@@ -261,6 +304,21 @@ describe('emitCppScopeCaptures — function declarations', () => {
     expect(m!['@type-binding.name'].text).toBe(name);
     expect(m!['@type-binding.type'].text).toBe('User');
   });
+
+  it.each([
+    'const Alias *pointer(), value(), &reference();',
+    'struct Factory { const Alias value(), &reference(), *pointer(); };',
+  ])('uses the matching return declarator in %s', (src) => {
+    const returns = allMatches(src, (tags) => tags.includes('@type-binding.return'));
+    expect(
+      Object.fromEntries(
+        returns.map((m) => [
+          m['@type-binding.name'].text,
+          m['@type-binding.declared-spelling']?.text,
+        ]),
+      ),
+    ).toEqual({ pointer: 'const Alias*', value: 'const Alias', reference: 'const Alias' });
+  });
 });
 
 // ── Declarations — fields ───────────────────────────────────────────────────
@@ -342,16 +400,201 @@ describe('emitCppScopeCaptures — enum declarations', () => {
 // ── Declarations — typedef / alias ──────────────────────────────────────────
 
 describe('emitCppScopeCaptures — typedef/alias declarations', () => {
+  it.each(['struct', 'class', 'union'])(
+    'captures the %s tag once and uses its name as the alias target',
+    (kind) => {
+      const src = `typedef ${kind} Record { int field; } Handle;`;
+      const declarations = allMatches(src, (tags) => tags.includes('@declaration.' + kind));
+      const aliases = allMatches(src, (tags) => tags.includes('@declaration.typedef'));
+      expect(declarations.map((m) => m['@declaration.name'].text)).toEqual(['Record']);
+      expect(aliases).toMatchObject([
+        {
+          '@declaration.name': { text: 'Handle' },
+          '@declaration.field-type': { text: 'Record' },
+        },
+      ]);
+    },
+  );
+
+  it('uses an inline enum tag as the type of each typedef declarator', () => {
+    const file = extractParsedFile(
+      cppProvider,
+      'typedef enum Color { Red } *ColorPtr, Shade, &ColorRef;',
+      'color.cpp',
+    );
+    const enums = file?.localDefs.filter((def) => def.type === 'Enum');
+    expect(enums?.map((def) => def.qualifiedName)).toEqual(['Color']);
+    const aliases = file?.localDefs.filter((def) => def.type === 'Typedef');
+    expect(aliases?.map((def) => [def.qualifiedName, def.declaredType])).toEqual([
+      ['ColorPtr', 'Color*'],
+      ['Shade', 'Color'],
+      ['ColorRef', 'Color&'],
+    ]);
+  });
+
+  it('uses the first direct typedef name for an anonymous enum', () => {
+    const src = 'typedef enum { Blue } *Ptr, Hue, Alias, &Ref;';
+    const file = extractParsedFile(cppProvider, src, 'hue.cpp');
+    const enums = file?.localDefs.filter((def) => def.type === 'Enum');
+    expect(enums?.map((def) => def.qualifiedName)).toEqual(['Hue']);
+    const aliases = file?.localDefs.filter((def) => def.type === 'Typedef');
+    expect(aliases?.map((def) => [def.qualifiedName, def.declaredType])).toEqual([
+      ['Ptr', 'Hue*'],
+      ['Alias', 'Hue'],
+      ['Ref', 'Hue&'],
+    ]);
+  });
+
+  it('keeps union template parameters and partial specialization arguments', () => {
+    const source = `
+      template<class T> union Payload { T value; };
+      template<class T> union Payload<T*> { T* pointer; };
+    `;
+    const file = extractParsedFile(cppProvider, source, 'payload.cpp');
+    const unions = file?.localDefs.filter((def) => def.type === 'Union');
+    expect(unions).toHaveLength(2);
+    expect(unions?.map((def) => def.typeParameters?.map((param) => param.name))).toEqual([
+      ['T'],
+      ['T'],
+    ]);
+    expect(unions?.map((def) => def.templateArguments)).toEqual([undefined, ['T*']]);
+  });
+
+  it('distinguishes lvalue and rvalue references in typedef declarations', () => {
+    const source = 'struct X {}; typedef X& Left; typedef X&& Right;';
+    const file = extractParsedFile(cppProvider, source, 'refs.cpp');
+    const aliases = file?.localDefs.filter((def) => def.type === 'Typedef');
+    expect(aliases?.map((def) => def.declaredType)).toEqual(['X&', 'X&&']);
+  });
+
+  it('shares one owner scan across wrappers and isolates node IDs by tree', () => {
+    const parser = new Parser();
+    const grammar = getLanguageGrammar(SupportedLanguages.CPlusPlus);
+    if (!grammar) throw new Error('C++ grammar unavailable');
+    parser.setLanguage(grammar);
+    for (const owner of ['Alpha', 'Beta']) {
+      const tree = parser.parse(`typedef struct { int x; } *P, ${owner}, Other;`);
+      const [declaration] = tree.rootNode.descendantsOfType('type_definition');
+      const specifier = declaration.childForFieldName('type');
+      if (!specifier) throw new Error('Missing typedef specifier');
+      const children = declaration.namedChildren;
+      let scans = 0;
+      Object.defineProperty(declaration, 'namedChildren', {
+        get() {
+          scans++;
+          return children;
+        },
+      });
+      for (let i = 0; i < 3; i++) {
+        // Separate JS wrappers can refer to a single native node.
+        const wrapper = Object.create(specifier, {
+          id: { value: 1 },
+          tree: { value: tree },
+          parent: { value: declaration },
+          type: { value: specifier.type },
+          childForFieldName: { value: specifier.childForFieldName.bind(specifier) },
+        });
+        expect(cppTypedefOwner(wrapper)?.text).toBe(owner);
+      }
+      expect(scans).toBe(1);
+    }
+  });
+
+  it('keeps each declarator layer in order, including function and array pointers', () => {
+    const source = `
+      struct Item {};
+      typedef const Item **P, *&R, *const& Stable, *volatile *const Q, ***Triple, *&&Move;
+      typedef Item * const * volatile * const & Deep;
+      typedef Item (*Factory)();
+      typedef Item (*Array)[3];
+      typedef Item (*const Create)(int), (&Make)(long);
+    `;
+    const file = extractParsedFile(cppProvider, source, 'layers.cpp');
+    const aliases = file?.localDefs.filter((def) => def.type === 'Typedef');
+    expect(aliases?.map((def) => [def.qualifiedName, def.declaredType])).toEqual([
+      ['P', 'const Item**'],
+      ['R', 'const Item*&'],
+      ['Stable', 'const Item* const&'],
+      ['Q', 'const Item* volatile* const'],
+      ['Triple', 'const Item***'],
+      ['Move', 'const Item*&&'],
+      ['Deep', 'Item* const* volatile* const&'],
+      ['Factory', 'Item (*)()'],
+      ['Array', 'Item (*)[3]'],
+      ['Create', 'Item (*const)(int)'],
+      ['Make', 'Item (&)(long)'],
+    ]);
+  });
+
+  it('keeps the shared base and the individual pointer qualifiers in typedef lists', () => {
+    const source = `
+      struct Value {};
+      typedef Value *const Ptr, *volatile V, *volatile const Both, Plain;
+      typedef const Value *Pointer, Locked, &Ref, *const Fixed;
+      typedef Value volatile Another, *const Also;
+    `;
+    const file = extractParsedFile(cppProvider, source, 'qualifiers.cpp');
+    const aliases = file?.localDefs.filter((def) => def.type === 'Typedef');
+    expect(aliases?.map((def) => [def.qualifiedName, def.declaredType])).toEqual([
+      ['Ptr', 'Value* const'],
+      ['V', 'Value* volatile'],
+      ['Both', 'Value* const volatile'],
+      ['Plain', 'Value'],
+      ['Pointer', 'const Value*'],
+      ['Locked', 'const Value'],
+      ['Ref', 'const Value&'],
+      ['Fixed', 'const Value* const'],
+      ['Another', 'volatile Value'],
+      ['Also', 'volatile Value* const'],
+    ]);
+  });
+
+  it('gives an unnamed typedef union one concrete owner without using its body as a target', () => {
+    const src = 'typedef union { int field; } Handle;';
+    const file = extractParsedFile(cppProvider, src, 'unnamed.cpp');
+    const unions = file?.localDefs.filter((def) => def.type === 'Union');
+    expect(unions?.map((def) => def.qualifiedName)).toEqual(['Handle']);
+    expect(file?.localDefs.filter((def) => def.type === 'Typedef')).toEqual([]);
+    expect(file?.scopes.find((scope) => scope.kind === 'Class')?.ownedDefs).toContainEqual(
+      expect.objectContaining({ type: 'Union', qualifiedName: 'Handle' }),
+    );
+  });
+
+  it.each(['struct', 'union'])('uses the first direct %s name for a list of typedefs', (kind) => {
+    const src = `typedef ${kind} { int field; } *Ptr, Handle, Alias, &Ref;`;
+    const defs = allMatches(src, (tags) => tags.includes(`@declaration.${kind}`));
+    expect(defs.map((def) => def['@declaration.name'].text)).toEqual(['Handle']);
+    const aliases = allMatches(src, (tags) => tags.includes('@declaration.typedef'));
+    expect(
+      aliases.map((m) => [m['@declaration.name'].text, m['@declaration.field-type']?.text]),
+    ).toEqual([
+      ['Ptr', 'Handle*'],
+      ['Alias', 'Handle'],
+      ['Ref', 'Handle&'],
+    ]);
+  });
+
   it('captures typedef as @declaration.typedef', () => {
     const m = findMatch('typedef int MyInt;', (t) => t.includes('@declaration.typedef'));
-    expect(m).toBeDefined();
-    expect(m!['@declaration.name'].text).toBe('MyInt');
+    expect(m).toMatchObject({
+      '@declaration.name': { text: 'MyInt' },
+      '@declaration.field-type': { text: 'int' },
+    });
   });
 
   it('captures using alias as @declaration.typedef', () => {
     const m = findMatch('using MyInt = int;', (t) => t.includes('@declaration.typedef'));
-    expect(m).toBeDefined();
-    expect(m!['@declaration.name'].text).toBe('MyInt');
+    expect(m).toMatchObject({
+      '@declaration.name': { text: 'MyInt' },
+      '@declaration.field-type': { text: 'int' },
+    });
+  });
+
+  it('captures the class target of a type alias', () => {
+    const alias = findMatch('using Alias = Impl;', (t) => t.includes('@declaration.typedef'));
+    const named = findMatch('typedef Impl T;', (t) => t.includes('@declaration.typedef'));
+    expect(alias).toMatchObject({ '@declaration.field-type': { text: 'Impl' } });
+    expect(named).toMatchObject({ '@declaration.field-type': { text: 'Impl' } });
   });
 });
 
@@ -429,11 +672,38 @@ describe('emitCppScopeCaptures — references', () => {
     expect(m!['@reference.name'].text).toBe('method');
   });
 
+  it('keeps the object separate from an explicit member qualifier', () => {
+    const src = 'void f() { ptr->Key::run(); obj.Box::Key::run(); }';
+    const calls = allMatches(src, (tags) => tags.includes('@reference.call.member'));
+    expect(calls).toMatchObject([
+      {
+        '@reference.receiver': { text: 'ptr' },
+        '@reference.qualified-name': { text: 'Key::run' },
+        '@reference.name': { text: 'run' },
+      },
+      {
+        '@reference.receiver': { text: 'obj' },
+        '@reference.qualified-name': { text: 'Box::Key::run' },
+        '@reference.name': { text: 'run' },
+      },
+    ]);
+  });
+
   it('captures qualified call (Namespace::func())', () => {
     const src = 'void f() { Foo::bar(); }';
     const m = findMatch(src, (t) => t.includes('@reference.call.qualified'));
     expect(m).toBeDefined();
     expect(m!['@reference.name'].text).toBe('bar');
+  });
+
+  it('keeps the receiver leaf and full path of a nested qualified call', () => {
+    const src = 'void f() { api::Alias::run(); }';
+    const call = findMatch(src, (tags) => tags.includes('@reference.call.qualified'));
+    expect(call).toMatchObject({
+      '@reference.qualified-name': { text: 'api::Alias::run' },
+      '@reference.receiver': { text: 'Alias' },
+      '@reference.name': { text: 'run' },
+    });
   });
 
   it('captures field read', () => {
@@ -459,6 +729,26 @@ describe('emitCppScopeCaptures — type bindings', () => {
     const m = findMatch(src, (t) => t.includes('@type-binding.parameter'));
     expect(m).toBeDefined();
     expect(m!['@type-binding.name'].text).toBe('x');
+  });
+
+  it('keeps function pointer and reference parameter names without binding the return type', () => {
+    const source = 'void use(int (*fp)(), int (&ref)(), int (*fallback)() = nullptr) {}';
+    const file = extractParsedFile(cppProvider, source, 'callbacks.cpp');
+    const fn = file?.scopes.find((scope) => scope.kind === 'Function');
+    expect(fn?.nameClaims?.map((claim) => claim.name)).toEqual(['fp', 'ref', 'fallback']);
+    expect(fn?.typeBindings.size).toBe(0);
+  });
+
+  it.each([
+    ['Bare& local = source', 'Bare'],
+    ['api::Handle& local{source}', 'api::Handle'],
+    ['Fixed<1>&& local = make()', 'Fixed<1>'],
+  ])('keeps the declared reference type in %s', (declaration, type) => {
+    const src = `void use() { ${declaration}; }`;
+    expect(findMatch(src, (tags) => tags.includes('@type-binding.annotation'))).toMatchObject({
+      '@type-binding.name': { text: 'local' },
+      '@type-binding.type': { text: type },
+    });
   });
 
   it('captures variable type binding', () => {
@@ -640,6 +930,30 @@ describe('emitCppScopeCaptures — callable-flow passing modes (#2522 review, M5
  * entirely on the spelling being reconstructed here.
  */
 describe('C++ pointer parameter — declared spelling', () => {
+  it('checks floating subscripts through assignments while respecting a shadowing block', () => {
+    const source = `struct Item { int save(); };
+      struct Local { Item operator[](double); };
+      void check(Item a[4], int& value) {
+        value = a[1.5].save();
+        value += 2 * a[1.5].save();
+        value = a[1].save();
+        { Local a; value = a[1.5].save(); }
+      }`;
+    const byLine = new Map();
+    for (const match of emitCppScopeCaptures(source, 'assignment.cpp')) {
+      const name = match['@reference.name'];
+      if (name?.text !== 'save') continue;
+      const first = decodeReceiverChain(match['@reference.receiver-chain']?.text)?.steps[0];
+      if (first?.kind === 'index') byLine.set(name.range.startLine, first.operand);
+    }
+    expect([...byLine.values()]).toEqual([
+      { kind: 'rejected' },
+      { kind: 'rejected' },
+      { kind: 'literal', value: 'int' },
+      { kind: 'literal', value: 'double' },
+    ]);
+  });
+
   function bindingsFor(src: string): Record<string, { raw: string; spelling: string | undefined }> {
     const parsed = extractParsedFile(cppProvider, src, 'test.cpp');
     const out: Record<string, { raw: string; spelling: string | undefined }> = {};
@@ -666,21 +980,81 @@ describe('C++ pointer parameter — declared spelling', () => {
     });
   });
 
-  it('reconstructs NOTHING for shapes the exact match rejects', () => {
-    // Each of these is a real pointer-ish declaration whose element type is NOT
-    // the captured type: a reference is not a container at all, and `const T*`
-    // is not the shape being matched. A loose match would claim container
-    // evidence and re-mint the wrong edge.
+  it('keeps cv-qualifiers for member subscripts on objects and references', () => {
+    expect(
+      bindingsFor('struct Index {}; void f(const Index& a, Index const b, volatile Index& c) {}'),
+    ).toMatchObject({
+      a: { raw: 'Index', spelling: 'const Index' },
+      b: { raw: 'Index', spelling: 'const Index' },
+      c: { raw: 'Index', spelling: 'volatile Index' },
+    });
+  });
+
+  it('preserves cv qualifiers on qualified types without changing their lookup names', () => {
+    const bindings = bindingsFor(`
+      namespace ns { struct Index {}; }
+      struct Record { const ns::Index field; };
+      void f(const ns::Index& a, ns::Index const b, volatile ns::Index& c, ns::Index d) {
+        const ns::Index item;
+      }
+    `);
+    expect(bindings).toMatchObject({
+      a: { raw: 'ns::Index', spelling: 'const ns::Index' },
+      b: { raw: 'ns::Index', spelling: 'const ns::Index' },
+      c: { raw: 'ns::Index', spelling: 'volatile ns::Index' },
+      d: { raw: 'ns::Index', spelling: undefined },
+      field: { raw: 'ns::Index', spelling: 'const ns::Index' },
+      item: { raw: 'ns::Index', spelling: 'const ns::Index' },
+    });
+  });
+
+  it('binds pointers and references to written template specializations', () => {
+    expect(
+      bindingsFor(`
+        template<class> struct Box {};
+        extern Box<int>& ref;
+        extern const Box<float>&& named;
+        Box<int>* ptr;
+        const Box<long>* initialized = nullptr;
+      `),
+    ).toMatchObject({
+      ref: { raw: 'Box<int>', spelling: undefined },
+      named: { raw: 'Box<float>', spelling: 'const Box<float>' },
+      ptr: { raw: 'Box<int>', spelling: 'Box<int>*' },
+      initialized: { raw: 'Box<long>', spelling: 'const Box<long>*' },
+    });
+  });
+
+  it('keeps pointer layers on initialized locals, fields and template spellings', () => {
+    expect(
+      bindingsFor(`
+        struct Item {};
+        template<class> using Fixed = Item;
+        struct Holder { Item* field; };
+        void f(Fixed<Item*>* pointer, Fixed<Item*> value) {
+          const Item* local = nullptr;
+        }
+      `),
+    ).toMatchObject({
+      field: { raw: 'Item', spelling: 'Item*' },
+      local: { raw: 'Item', spelling: 'const Item*' },
+      pointer: { raw: 'Fixed<Item*>', spelling: 'Fixed<Item*>*' },
+      value: { raw: 'Fixed<Item*>', spelling: undefined },
+    });
+  });
+
+  it('preserves pointee constness and keeps references and indirect declarators distinct', () => {
+    // The pointer map uses the same qualification that g++ reports for decltype(ro).
     const bindings = bindingsFor(
-      'struct User {};\nvoid f(User** grid, User& one, const User* ro, User (*fn)(int)) {}\n',
+      'struct User {};\nvoid f(User** grid, const User* const* view, User& one, const User* ro, User (*fn)(int)) {}\n',
     );
     expect(bindings).toMatchObject({
+      grid: { raw: 'User', spelling: 'User**' },
+      view: { raw: 'User', spelling: 'const User* const*' },
       one: { spelling: undefined },
-      ro: { spelling: undefined },
+      ro: { raw: 'User', spelling: 'const User*' },
     });
-    // `User**` matches no type-binding pattern at all, so there is no binding to
-    // carry evidence — the same safe outcome by a different route.
-    expect(bindings).not.toHaveProperty('grid');
+    expect(bindings).not.toHaveProperty('fn');
   });
 });
 
@@ -715,8 +1089,39 @@ describe('C++ deduced and prototype type bindings', () => {
     ['D* makeP();', 'makeP', 'D'],
     ['#ifndef G\n#define G\nnamespace rp { C make(); }\n#endif\n', 'make', 'C'],
     ['void f() { E y(); }', 'y', undefined],
+    // An out-of-class member definition must never overwrite a same-name free
+    // function's return binding in the enclosing scope (#4562).
+    [
+      'struct User {}; struct Admin {}; struct Foo { User pick(); };\n' +
+        'Admin pick() { return Admin{}; }\n' +
+        'User Foo::pick() { return User{}; }\n',
+      'pick',
+      'Admin',
+    ],
   ])('%s binds %s to %s', (src, name, expected) => {
     expect(rawTypeOf(src, name)).toBe(expected);
+  });
+
+  it('keeps out-of-class method bindings out of the enclosing module scope (#4562)', () => {
+    const src = `
+      struct User {};
+      struct Admin {};
+      struct Foo { User u; User pick(); };
+      Admin pick() { return Admin{}; }
+      User Foo::pick() { return u; }
+    `;
+    const parsed = extractParsedFile(cppProvider, src, 'main.cpp');
+    const moduleScope = parsed?.scopes.find((s) => s.kind === 'Module');
+    const fooScope = parsed?.scopes.find(
+      (s) => s.kind === 'Class' && s.ownedDefs.some((d) => d.qualifiedName === 'Foo'),
+    );
+
+    expect(moduleScope?.typeBindings.get('pick')?.rawName).toBe('Admin');
+    expect(fooScope?.typeBindings.get('pick')?.rawName).toBe('User');
+    expect(moduleScope?.bindings.get('pick')?.map((b) => b.def.qualifiedName)).toEqual(['pick']);
+    expect(
+      parsed?.localDefs.some((def) => def.type === 'Method' && def.qualifiedName === 'Foo.pick'),
+    ).toBe(true);
   });
 });
 
@@ -737,6 +1142,113 @@ describe('written operator positions', () => {
 });
 
 describe('C++ conversion operators and temporary arg types (#1893 A3)', () => {
+  it('distinguishes unknown explicit specifiers from explicit-only conversions', () => {
+    const file = 'conditional-index.cpp';
+    emitCppScopeCaptures(
+      `
+      struct Uncertain { explicit(sizeof(long) == 8) operator int() const; };
+      struct Shadowed {
+        enum { Flag = true };
+        template<bool Flag = false> explicit(Flag) operator int() const;
+      };
+      struct Explicit { explicit(true) operator int() const; };
+      struct Either { explicit(sizeof(long) == 8) operator int() const; operator short() const; };
+      struct Mixed { explicit(sizeof(long) == 8) operator int() const; explicit operator short() const; };
+      struct Partial { explicit(false && (1 / 0 == 1)) operator int() const; };
+      struct Invalid { explicit(1 / 0 == 1) operator int() const; };
+      struct Masked { explicit(((1 | 2) ^ 3) != 0) operator int() const; };
+      struct Width { explicit(200u * 200u != 40000u) operator int() const; };
+      struct Overflow { explicit(4294967295u * 2u < 1u) operator int() const; };
+    `,
+      file,
+    );
+    const facts = new Map(cppIndexDeclarations(file).map((fact) => [fact.name, fact]));
+    for (const name of ['Uncertain', 'Shadowed', 'Mixed', 'Invalid', 'Overflow']) {
+      const fact = facts.get(name);
+      expect(fact?.explicitConversionsOnly).toBeUndefined();
+      expect(fact?.conditionalExplicit).toBe(true);
+    }
+    expect(facts.get('Explicit')?.explicitConversionsOnly).toBe(true);
+    expect(facts.get('Explicit')?.conditionalExplicit).toBeUndefined();
+    for (const name of ['Either', 'Partial', 'Masked', 'Width']) {
+      expect(facts.get(name)?.arithmeticConversion).toBe(true);
+      expect(facts.get(name)?.conditionalExplicit).toBeUndefined();
+    }
+  });
+
+  it('requires a wide operand before folding sums or products above INT_MAX', () => {
+    const file = 'operand-width.cpp';
+    emitCppScopeCaptures(
+      `
+      struct Product { explicit(2000000000 * 2 > 0) operator int() const; };
+      struct Sum { explicit(2147483647 + 1 > 0) operator int() const; };
+      struct Boolean { explicit(2147483647 + (3LL > 0) > 0) operator int() const; };
+      struct WideProduct { explicit(2000000000LL * 2 > 0) operator int() const; };
+      struct WideSum { explicit(2147483647 + 1ll > 0) operator int() const; };
+      struct WideValue { explicit(2147483648 + 1 > 0) operator int() const; };
+      `,
+      file,
+    );
+    const facts = new Map(cppIndexDeclarations(file).map((fact) => [fact.name, fact]));
+    for (const name of ['Product', 'Sum', 'Boolean'])
+      expect(facts.get(name)?.conditionalExplicit, name).toBe(true);
+    for (const name of ['WideProduct', 'WideSum', 'WideValue'])
+      expect(facts.get(name)?.explicitConversionsOnly, name).toBe(true);
+  });
+
+  it('keeps C++23 size literals exact and width-dependent arithmetic unresolved', () => {
+    const file = 'size-conditions.cpp';
+    emitCppScopeCaptures(
+      `
+      struct Signed { explicit(50000z > 0) operator int() const; };
+      struct False { explicit(50000Z == 0) operator int() const; };
+      struct Unsigned { explicit(70000uz > 0) operator int() const; };
+      struct Hex { explicit(0x10000z == 65536) operator int() const; };
+      struct Upper { explicit(0xffff'ffff'ffff'ffffuZ > 0) operator int() const; };
+      struct Width { explicit(0xffff'ffffuZ + 1uz != 0) operator int() const; };
+      struct Oversized { explicit(18446744073709551616uz != 0) operator int() const; };
+      `,
+      file,
+    );
+    const facts = new Map(cppIndexDeclarations(file).map((fact) => [fact.name, fact]));
+    for (const name of ['Signed', 'Unsigned', 'Hex', 'Upper']) {
+      expect(facts.get(name)?.explicitConversionsOnly, name).toBe(true);
+    }
+    expect(facts.get('False')?.arithmeticConversion).toBe(true);
+    for (const name of ['Width', 'Oversized']) {
+      expect(facts.get(name)?.conditionalExplicit, name).toBe(true);
+    }
+  });
+
+  it('keeps conditional operators that could add a different accessible conversion', () => {
+    const file = 'conditional-family.cpp';
+    emitCppScopeCaptures(
+      `
+      struct Number { operator int() const; explicit(sizeof(long) == 4) operator int*() const; };
+      struct Pointer { explicit(sizeof(long) == 4) operator int() const; operator int*() const; };
+      struct Private { operator int() const; private: explicit(sizeof(long) == 4) operator int*() const; };
+      struct Deleted { operator int() const; explicit(sizeof(long) == 4) operator int*() const = delete; };
+      `,
+      file,
+    );
+    const facts = new Map(cppIndexDeclarations(file).map((fact) => [fact.name, fact]));
+    expect(facts.get('Number')).toMatchObject({
+      arithmeticConversion: true,
+      conditionalExplicit: true,
+    });
+    expect(facts.get('Pointer')).toMatchObject({
+      pointerConversionsOnly: true,
+      conditionalExplicit: true,
+    });
+    expect(facts.get('Private')).toMatchObject({
+      arithmeticConversion: true,
+      memberConditionalExplicit: true,
+    });
+    for (const name of ['Private', 'Deleted']) {
+      expect(facts.get(name)?.conditionalExplicit).toBeUndefined();
+    }
+  });
+
   it('captures inline, prototype, out-of-line, explicit, and deleted conversion operators', () => {
     const matches = emitCppScopeCaptures(
       `

@@ -1,8 +1,10 @@
+import { runResolutionChecks } from '../check-resolution.mjs';
+import { runNode, runTestFiles } from '../test-runner.mjs';
+import { fixturesRoot } from '../fixture-projects.mjs';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { inspect } from 'node:util';
 import { compareCodeUnits, compareReports, relationshipSite } from '../compare.mjs';
 import { goCallReport, runGoOracle } from './go-report.mjs';
@@ -11,10 +13,6 @@ import { resolveDefGraphId } from '../../../dist/core/ingestion/scope-resolution
 import { buildGraphNodeLookup } from '../../../dist/core/ingestion/scope-resolution/graph-bridge/node-lookup.js';
 
 const GO_DIR = path.dirname(fileURLToPath(import.meta.url));
-const REPO_PACKAGE_DIR = path.resolve(GO_DIR, '../../..');
-const CONFORMANCE_FIXTURES_DIR = path.join(REPO_PACKAGE_DIR, 'test/fixtures/compiler-conformance');
-const LANG_RESOLUTION_DIR = path.join(REPO_PACKAGE_DIR, 'test/fixtures/lang-resolution');
-const NATIVE_REPORTER = path.join(GO_DIR, '../java/native-reporter.mjs');
 
 const DECLARATION_KINDS = new Set(['Class', 'Struct', 'Interface', 'Function', 'Method']);
 
@@ -417,7 +415,11 @@ export function compareGoSnapshot(oracle, actual) {
   );
 
   // 4. Heritage (EXTENDS & IMPLEMENTS)
-  const expectedHeritage = oracle.heritage.map((h) => `${h.kind}: ${h.from} -> ${h.to}`);
+  // A recursive *T field is valid Go and remains in the raw embed report.
+  // Inheritance projects distinct owners only. A published self-edge still fails.
+  const expectedHeritage = oracle.heritage
+    .filter((h) => h.kind !== 'EXTENDS' || h.reason !== 'embedded' || h.from !== h.to)
+    .map((h) => `${h.kind}: ${h.from} -> ${h.to}`);
   const actualHeritage = actual.heritage.map((h) => h.key);
   checkStep(() => compareSets('Heritage', expectedHeritage, actualHeritage));
 
@@ -441,11 +443,8 @@ export function compareGoSnapshot(oracle, actual) {
 
 function discoverGoProjects() {
   const dirs = [];
-  for (const base of [
-    CONFORMANCE_FIXTURES_DIR,
-    LANG_RESOLUTION_DIR,
-    path.join(REPO_PACKAGE_DIR, 'test/fixtures/cross-file-binding'),
-  ]) {
+  for (const directory of ['compiler-conformance', 'lang-resolution', 'cross-file-binding']) {
+    const base = path.join(fixturesRoot, directory);
     if (!existsSync(base)) continue;
     for (const entry of readdirSync(base, { withFileTypes: true })) {
       if (entry.isDirectory() && entry.name.startsWith('go-')) {
@@ -461,20 +460,7 @@ function runControls() {
   const controls = ['controls.test.mjs', 'published-sites.test.mjs'].map((file) =>
     path.join(GO_DIR, file),
   );
-  execFileSync(
-    process.execPath,
-    [
-      '--test',
-      '--test-concurrency=1',
-      `--test-reporter=${pathToFileURL(NATIVE_REPORTER).href}`,
-      ...controls,
-    ],
-    {
-      cwd: GO_DIR,
-      env: { ...process.env, GITNEXUS_CONFORMANCE_TEST_FILES: JSON.stringify(controls) },
-      stdio: 'inherit',
-    },
-  );
+  runTestFiles(controls, { cwd: GO_DIR, nodeArgs: [] });
 }
 
 async function evaluateGoProject(projectDir, opts, summary) {
@@ -543,13 +529,9 @@ async function main() {
   if (summary.failures.length > 0) {
     process.exitCode = 1;
   } else if (positional.length === 0 && !auditMode) {
-    for (const args of [
-      ['--test', '../fixture-ownership.test.mjs'],
-      ['../check-fixture-ownership.mjs', 'go'],
-      ['check-products.mjs'],
-    ]) {
-      execFileSync(process.execPath, args, { cwd: GO_DIR, stdio: 'inherit' });
-    }
+    runNode(['--test', '../fixture-ownership.test.mjs'], { cwd: GO_DIR });
+    runNode(['check-products.mjs'], { cwd: GO_DIR });
+    runResolutionChecks(import.meta.url);
   }
 }
 

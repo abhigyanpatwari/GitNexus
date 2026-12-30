@@ -2,7 +2,7 @@ import { runtimeParseIdentity } from '../../bundled-worker.mjs';
 import { compilerReport } from '../compiler-report.mjs';
 import { compareCodeUnits } from '../../../../dist/lib/utils.js';
 import diagnostics from '../diagnostics.json' with { type: 'json' };
-import { SyntaxKind } from 'typescript/unstable/ast';
+import { SyntaxKind } from 'typescript/ast';
 import assert from 'node:assert/strict';
 import { before, describe, it } from 'node:test';
 import path from 'node:path';

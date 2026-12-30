@@ -1,4 +1,6 @@
 import type { ParsedFile, Range, ReferenceSite, TypeRef } from 'gitnexus-shared';
+import { typeBindingTakeoverAt } from 'gitnexus-shared';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { projectGoIndexedResult } from './selector.js';
 import { sourceRangeKey, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 
@@ -67,6 +69,16 @@ export function recordGoReceiverCalls(
   }
 }
 
-export function goReceiverCallSite(site: ReferenceSite): ProducingCall | undefined {
-  return producers.get(site);
+export function goReceiverCallSite(
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+): ProducingCall | undefined {
+  const producer = producers.get(site);
+  const receiver = site.explicitReceiver?.name;
+  if (!producer || !receiver) return producer;
+  // A local function value has a signature even when no function declaration
+  // is selectable. Its invocation fact belongs only to this occurrence.
+  const scope = scopes.scopeTree.getScope(site.inScope);
+  if (scope && typeBindingTakeoverAt(scope, receiver, site.atRange)?.type) return undefined;
+  return producer;
 }

@@ -566,6 +566,7 @@ describe('loadSwiftWorkspaceConfig — nested packages and Xcode projects (#3355
     expect(cfg?.modules?.find((m) => m.key === 'Core/Net/Sources/Net')).toMatchObject({
       name: 'Net',
       importable: true,
+      packageRoot: 'Core/Net',
     });
     expect(cfg?.moduleNamesComplete).toBe(true);
     expect(coerceDeclaredSwiftTargets(cfg)).toBeNull();
@@ -795,6 +796,7 @@ describe('loadSwiftWorkspaceConfig — compiler module names and filters (#3355)
         key: 'Pkgs/Kit/Sources/my-kit',
         name: 'my_kit',
         dir: 'Pkgs/Kit/Sources/my-kit',
+        packageRoot: 'Pkgs/Kit',
         importable: true,
         sources: ['Pkgs/Kit/Sources/my-kit/Core'],
         excluded: ['Pkgs/Kit/Sources/my-kit/Core/Legacy'],

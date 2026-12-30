@@ -1,4 +1,9 @@
-import type { ParsedFile, ReferenceSite, SymbolDefinition } from 'gitnexus-shared';
+import {
+  makeScopeId,
+  type ParsedFile,
+  type ReferenceSite,
+  type SymbolDefinition,
+} from 'gitnexus-shared';
 import type {
   StructuralImplementationResult,
   UndecidedSatisfaction,
@@ -8,6 +13,11 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import { simpleQualifiedName } from '../../scope-resolution/graph-bridge/ids.js';
 import { resolveInheritanceBaseInScope } from '../../scope-resolution/scope/walkers.js';
 import { goPackageDir } from './package-clause.js';
+import { goSignatureAlias } from './method-owners.js';
+import { writtenGoType } from './index-structure.js';
+import { tagBytes } from './index-struct-fields.js';
+import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { selectGoName } from './index-scalar.js';
 import {
   matchingGoDelimiter,
   readGoTypeParameters,
@@ -56,7 +66,10 @@ export type GoStructuralImplementor = {
   readonly receiverForm: GoReceiverForm;
 };
 type SignatureContext = {
+  readonly file: ParsedFile;
+  readonly byFile: ReadonlyMap<string, SignatureContext>;
   readonly packageQualifier: string | undefined;
+  readonly indexes: ScopeResolutionIndexes;
   /** Every token this file may write before a `.`, mapped to the package it
    *  names. Keyed on the token the SOURCE uses, which is the import's local name
    *  except where that had to be recovered from the path (`…/bar/v2` -> `bar`).
@@ -106,6 +119,44 @@ export function detectGoInterfaceImplementations(
   return detectGoInterfaceImplementationsFromIndexes(buildDetectionIndexes(parsedFiles, _indexes));
 }
 
+function collectOwnerScopes(
+  files: readonly ParsedFile[],
+  methodsByOwner: Map<string, MutableMethodSet>,
+  signatures: ReadonlyMap<string, SignatureContext>,
+) {
+  const interfaceIdByScopeId = new Map<string, string>();
+  const structIdByScopeId = new Map<string, string>();
+  for (const parsed of files) {
+    for (const scope of parsed.scopes) {
+      const iface = scope.ownedDefs.find((def) => def.type === 'Interface');
+      if (iface) interfaceIdByScopeId.set(scope.id, iface.nodeId);
+      const struct = scope.ownedDefs.find((def) => def.type === 'Struct');
+      if (!struct) continue;
+      structIdByScopeId.set(scope.id, struct.nodeId);
+      blockPromotedFieldNames(scope.ownedDefs, struct.nodeId, methodsByOwner, signatures);
+    }
+  }
+  return { interfaceIdByScopeId, structIdByScopeId };
+}
+
+/** A field and a method compete at the same promotion depth. Keep a
+ * barrier in the traversal so an outer embedding cannot revive a method. */
+function blockPromotedFieldNames(
+  defs: readonly SymbolDefinition[],
+  owner: string,
+  methodsByOwner: Map<string, MutableMethodSet>,
+  signatures: ReadonlyMap<string, SignatureContext>,
+) {
+  for (const field of defs) {
+    if (field.type !== 'Property') continue;
+    const name = simpleQualifiedName(field);
+    if (!name) continue;
+    const members = methodsByOwner.get(owner) ?? new Map<string, SymbolDefinition[]>();
+    members.set(methodSetKey(name, field, signatures), []);
+    methodsByOwner.set(owner, members);
+  }
+}
+
 function buildDetectionIndexes(
   parsedFiles: readonly ParsedFile[],
   indexes: ScopeResolutionIndexes,
@@ -121,13 +172,11 @@ function buildDetectionIndexes(
   const valueMethodsByStructId = new Map<string, MethodSet>();
   const structIdsByMethodName = new Map<string, Set<string>>();
   const signatureContextByDefId = new Map<string, SignatureContext>();
-  const interfaceIdByScopeId = new Map<string, string>();
-  const structIdByScopeId = new Map<string, string>();
   const typeParametersByInterfaceId = new Map<string, readonly string[]>();
   const signatureContextByFilePath = new Map<string, SignatureContext>();
 
   for (const parsed of parsedFiles) {
-    const signatureContext = signatureContextForFile(parsed, indexes);
+    const signatureContext = signatureContextForFile(parsed, indexes, signatureContextByFilePath);
     signatureContextByFilePath.set(parsed.filePath, signatureContext);
     for (const def of parsed.localDefs) {
       signatureContextByDefId.set(def.nodeId, signatureContext);
@@ -198,14 +247,11 @@ function buildDetectionIndexes(
     interfacesByQualifiedName.set(name, interfacesByQualifiedName.has(name) ? null : iface);
   }
 
-  for (const parsed of parsedFiles) {
-    for (const scope of parsed.scopes) {
-      const iface = scope.ownedDefs.find((def) => def.type === 'Interface');
-      if (iface !== undefined) interfaceIdByScopeId.set(scope.id, iface.nodeId);
-      const struct = scope.ownedDefs.find((def) => def.type === 'Struct');
-      if (struct !== undefined) structIdByScopeId.set(scope.id, struct.nodeId);
-    }
-  }
+  const { interfaceIdByScopeId, structIdByScopeId } = collectOwnerScopes(
+    parsedFiles,
+    methodsByOwner,
+    signatureContextByDefId,
+  );
 
   for (const parsed of parsedFiles) {
     const childScopesByParent = new Map<string, (typeof parsed.scopes)[number][]>();
@@ -251,7 +297,12 @@ function buildDetectionIndexes(
         site.name,
         indexes,
       );
-      if (parent === undefined || parent.type !== 'Struct') continue;
+      if (
+        !parent ||
+        parent.nodeId === structId ||
+        (parent.type !== 'Struct' && parent.type !== 'Class')
+      )
+        continue;
       // `embeddedAsPointer` is the capture-layer record of `*T` vs `T`; the two
       // promote different method sets (go.dev/ref/spec#Struct_types).
       addParentStruct(
@@ -487,15 +538,13 @@ function uniqueInterfaceNamed(
   return exact ?? simple;
 }
 
-/** Once a substituted interface is satisfied, its method names select unique
- * concrete declarations. Report the original contract declarations to the graph. */
+/** Report only methods proven to satisfy a contract. For an instantiated
+ * interface, keep the original declaration as the graph target. */
 function recordInstantiatedMethods(
   actual: MethodSet,
   contracts: MethodSet,
-  instance: MethodSet,
   matches: Map<SymbolDefinition, Set<SymbolDefinition>>,
 ): void {
-  if (instance === contracts) return;
   for (const [name, declarations] of contracts) {
     const candidates = actual.get(name);
     const method = candidates?.length === 1 ? candidates[0] : undefined;
@@ -585,7 +634,7 @@ function detectGoInterfaceImplementationsFromIndexes(
           if (verdict === 'undecided') undecidedStructIds.add(structId);
           continue;
         }
-        recordInstantiatedMethods(pointerSet, required, candidateSet, methodImplementations);
+        recordInstantiatedMethods(pointerSet, required, methodImplementations);
         // Then ask the narrower question separately — does the VALUE type satisfy?
         // This is the distinction `var x I = T{}` turns on, and it is a fact about
         // the program, not a heuristic.
@@ -742,14 +791,13 @@ function substituteMethodSet(
  * normalized. NUL-delimited — the same separator `methodSetKey` already uses,
  * and for the same reason: it cannot occur in Go source.
  *
- * Both halves of that choice are load-bearing. `qualifyGoSignatureTypes` rewrites
- * only tokens matching `[A-Za-z_][A-Za-z0-9_]*`, which can start with neither NUL
- * nor a digit, so the placeholder survives normalization untouched; and
- * `normalizeSignatureType` strips `\s+` FIRST, so a whitespace-delimited
- * placeholder would lose its delimiters and become indistinguishable from an
- * array length (`[5]int`).
+ * This keeps the index separate from identifiers and array lengths even
+ * when the normalized type contains no whitespace.
  */
 const TYPE_PARAMETER_PLACEHOLDER = /\u0000(\d+)\u0000/g;
+// Keep qualified names and field labels whole. Neither p.T nor a field
+// named T should be replaced by a type parameter or alias called T.
+const signatureToken = /[\p{L}_][\p{L}\p{Nd}_]*(?:\.[\p{L}_][\p{L}\p{Nd}_]*|:)?/gu;
 
 /**
  * Substitute type arguments into one signature type, preserving Go's type
@@ -769,16 +817,15 @@ function substituteSignatureType(
   normalizedArgs: readonly string[],
   context: SignatureContext | undefined,
 ): string | undefined {
-  const placeheld = typeName.replace(
-    /[A-Za-z_][A-Za-z0-9_]*/g,
-    (token, offset: number, source: string) => {
-      // `pkg.T` names `T` in package `pkg`, never the type parameter `T`.
-      if (hasPackageQualifierDot(source, offset)) return token;
-      const index = indexByName.get(token);
-      return index === undefined ? token : `\u0000${index}\u0000`;
-    },
-  );
-  const normalized = normalizeSignatureType(placeheld, context);
+  // Parse callback declarations while the spelling is still valid Go.
+  // The internal substitution placeholders contain NULs.
+  const spelling = signatureSpelling(typeName);
+  if (spelling === undefined) return undefined;
+  const placeheld = spelling.replace(/\s+/gu, '').replace(signatureToken, (token) => {
+    const index = indexByName.get(token);
+    return index === undefined ? token : `\u0000${index}\u0000`;
+  });
+  const normalized = qualifySpelling(placeheld, context);
   if (normalized === undefined) return undefined;
   return normalized.replace(TYPE_PARAMETER_PLACEHOLDER, (_match, digits: string) => {
     return normalizedArgs[Number(digits)] ?? _match;
@@ -944,12 +991,9 @@ function collectStructMethodEntries(
  *  and ambiguity rules the selector spec defines. */
 function promoteEntries(target: MutableMethodSetEntries, source: MutableMethodSetEntries): void {
   for (const [methodName, entry] of source) {
-    if (entry.ambiguous) continue;
-    mergePromotedMethodEntry(target, methodName, {
-      overloads: entry.overloads,
-      depth: entry.depth + 1,
-      ambiguous: false,
-    });
+    // A field or a same-depth conflict blocks a sibling method at the next
+    // embedding level too. Discard it only when materializing the final set.
+    mergePromotedMethodEntry(target, methodName, { ...entry, depth: entry.depth + 1 });
   }
 }
 
@@ -961,7 +1005,8 @@ function filterValueReceiverMethods(methods: MethodSet | undefined): MutableMeth
     const valueOnly = overloads.filter(
       (def) => (def as GoMethodDefinition).goReceiverKind !== 'pointer',
     );
-    if (valueOnly.length > 0) out.set(name, valueOnly);
+    // Fields and pointer-only methods still shadow deeper methods of T.
+    out.set(name, valueOnly);
   }
   return out;
 }
@@ -1080,7 +1125,7 @@ function directMethodEntries(methods: MethodSet | undefined): MutableMethodSetEn
   const entries = new Map<string, MethodSetEntry>();
   if (methods === undefined) return entries;
   for (const [name, overloads] of methods) {
-    entries.set(name, { overloads: [...overloads], depth: 0, ambiguous: false });
+    entries.set(name, { overloads: [...overloads], depth: 0, ambiguous: overloads.length === 0 });
   }
   return entries;
 }
@@ -1290,12 +1335,80 @@ function typeVerdict(
  *  its whole signature, re-normalizing both sides once per candidate. */
 const normalizedTypesByContext = new WeakMap<SignatureContext, Map<string, string | undefined>>();
 
+/** Each name in a grouped parameter contributes one occurrence of the
+ * type. Bound expansion when several such groups nest in a callback. */
+function parameterListSpelling(list: SyntaxNode, depth: number): string | undefined {
+  const items: string[] = [];
+  let length = 0;
+  for (const parameter of list.namedChildren) {
+    if (parameter.isExtra) continue;
+    const type = parameter.childForFieldName('type');
+    if (!type) return undefined;
+    const value = signatureSyntax(type, depth + 1);
+    if (value === undefined) return undefined;
+    const spelling = parameter.type === 'variadic_parameter_declaration' ? '...' + value : value;
+    const count = Math.max(1, parameter.childrenForFieldName('name').length);
+    length += count * (spelling.length + 1);
+    if (length > 65536) return undefined;
+    for (let i = 0; i < count; i++) items.push(spelling);
+  }
+  if (items.length < 2 && list.parent?.childForFieldName('result')?.id === list.id)
+    return items[0] ?? '';
+  return '(' + items.join(',') + ')';
+}
+
+function signatureSyntax(node: SyntaxNode, depth: number): string | undefined {
+  if (depth > 64) return undefined;
+  if (node.type === 'parameter_list') return parameterListSpelling(node, depth);
+  // Make the token boundary survive compaction. A channel of T is distinct
+  // from the named type chanT. Field names are labels, never alias uses.
+  if (node.type === 'chan' || node.type === 'field_identifier') return node.text + ':';
+  // Tags compare by byte value. Decimal bytes keep both whitespace and
+  // identifiers out of alias substitution. An empty tag equals no tag.
+  if (node.type === 'raw_string_literal' || node.type === 'interpreted_string_literal') {
+    const bytes = tagBytes(node.text);
+    return bytes && '"' + Buffer.from(bytes, 'hex').join(',') + '"';
+  }
+  if (!node.childCount) return node.text;
+  let spelling = '';
+  for (const child of node.children) {
+    if (child.isExtra) continue;
+    const part = signatureSyntax(child, depth + 1);
+    if (part === undefined) return undefined;
+    spelling += part;
+  }
+  return spelling;
+}
+
+function signatureSpelling(typeName: string): string | undefined {
+  // Parse the entire type once, before whitespace removal can turn x int
+  // into xint. Nested signatures can occur inside containers and results.
+  if (!/\b(?:func|chan|struct|interface)\b|\//u.test(typeName)) return typeName;
+  // A result may be a list of types. Keep the outer variadic marker
+  // separate because it is valid on a parameter, never on a type.
+  const prefix = typeName.startsWith('...') ? '...' : '';
+  const fn = writtenGoType('func() ' + typeName.slice(prefix.length) + '\n', 'function_type');
+  const result = fn?.childForFieldName('result');
+  if (!result) return undefined;
+  const spelling = signatureSyntax(result, 0);
+  return spelling === undefined ? undefined : prefix + spelling;
+}
+
+function qualifySpelling(spelling: string, context?: SignatureContext): string | undefined {
+  const compact = spelling.replace(/\s+/g, '');
+  return context === undefined
+    ? compact
+    : qualifyGoSignatureTypes(compact, context, {
+        active: new Set(),
+        remaining: 65536,
+      });
+}
+
 function normalizeSignatureType(typeName: string, context?: SignatureContext): string | undefined {
   // Go type identity includes pointer/slice/map/variadic shape and package
   // qualifiers. Only erase whitespace and qualify bare local type names; stripping
   // `*`, `[]`, `...`, or `pkg.` would make non-identical signatures compare equal.
-  const compact = typeName.replace(/\s+/g, '');
-  if (context === undefined) return compact;
+  if (context === undefined) return typeName.replace(/\s+/g, '');
   let normalized = normalizedTypesByContext.get(context);
   if (normalized === undefined) {
     normalized = new Map();
@@ -1303,36 +1416,201 @@ function normalizeSignatureType(typeName: string, context?: SignatureContext): s
   }
   // `has`, not a truthiness check: `undefined` — "no agreeable identity" — is
   // itself a result worth caching, and it is the one this file mints most.
-  if (normalized.has(compact)) return normalized.get(compact);
-  const qualified = qualifyGoSignatureTypes(compact, context);
-  normalized.set(compact, qualified);
+  if (normalized.has(typeName)) return normalized.get(typeName);
+  const spelling = signatureSpelling(typeName);
+  const qualified = spelling === undefined ? undefined : qualifySpelling(spelling, context);
+  normalized.set(typeName, qualified);
   return qualified;
 }
 
-function qualifyGoSignatureTypes(typeName: string, context: SignatureContext): string | undefined {
-  let unresolvedQualifier = false;
-  const qualified = typeName.replace(/[A-Za-z_][A-Za-z0-9_]*/g, (token, offset, source) => {
-    if (GO_BUILTIN_TYPES.has(token)) return token;
-    if (hasPackageQualifierDot(source, offset)) return token;
-    if (source[offset + token.length] === '.') {
-      const qualifier = context.importQualifiers.get(token);
-      if (qualifier !== undefined) return qualifier;
-      unresolvedQualifier = true;
-      return token;
-    }
-    if (context.packageQualifier === undefined) return token;
-    return `${context.packageQualifier}.${token}`;
-  });
-  return unresolvedQualifier ? undefined : qualified;
+function universeSignatureName(name: string) {
+  if (name === 'byte') return 'uint8';
+  if (name === 'rune') return 'int32';
+  return GO_BUILTIN_TYPES.has(name) ? name : undefined;
 }
 
-function hasPackageQualifierDot(source: string, offset: number): boolean {
-  return source[offset - 1] === '.' && source[offset - 2] !== '.';
+/** Go aliases are transparent, including inside a composite type. Each
+ * right-hand side uses the imports and scope of its declaration. Bound
+ * both recursion and total work for cyclic or repeated nested aliases. */
+type AliasExpansion = { active: Set<string>; remaining: number };
+
+type SignatureIdentifier = string | SymbolDefinition | undefined;
+type AliasApplication = {
+  readonly context: SignatureContext;
+  readonly expansion: AliasExpansion;
+  readonly parameters?: ReadonlyMap<string, string>;
+  readonly depth: number;
+};
+
+// Generic aliases have their own block. Its captured declarations preserve
+// parameter order, including grouped names such as [K, V any].
+function aliasParameters(
+  definition: SymbolDefinition,
+  context: SignatureContext,
+): readonly string[] {
+  const range = definition.declarationRange;
+  if (!range) return [];
+  const id = makeScopeId({ filePath: definition.filePath, range, kind: 'Block' });
+  const scope = context.indexes.scopeTree.getScope(id);
+  return (
+    scope?.ownedDefs.flatMap((def) =>
+      def.type === 'Typedef' && def.qualifiedName ? [simpleTypeName(def.qualifiedName)] : [],
+    ) ?? []
+  );
+}
+
+function aliasSignature(
+  definition: SymbolDefinition,
+  use: AliasApplication,
+  args: readonly string[],
+): string | undefined {
+  const { context, expansion, depth } = use;
+  const owner = context.byFile.get(definition.filePath);
+  const rhs = definition.declaredType?.trim();
+  const id = definition.nodeId;
+  if (!owner || !rhs || expansion.active.has(id)) return undefined;
+  expansion.remaining -= rhs.length;
+  if (expansion.remaining < 0) return undefined;
+  const names = aliasParameters(definition, context);
+  if (names.length !== args.length) return undefined;
+  const parameters = new Map(names.map((name, i) => [name, args[i]]));
+  const spelling = signatureSpelling(rhs);
+  if (spelling === undefined) return undefined;
+  expansion.active.add(id);
+  const type = qualifyGoSignatureTypes(
+    spelling.replace(/\s+/gu, ''),
+    owner,
+    expansion,
+    parameters,
+    depth + 1,
+  );
+  expansion.active.delete(id);
+  return type;
+}
+
+// Resolve arguments in the use site before entering the alias's package.
+// An application like Identity[Identity[T]] is finite, unlike a cycle in
+// the declaration itself.
+function expandSignatureAlias(
+  definition: SymbolDefinition,
+  spelling: string,
+  end: number,
+  use: AliasApplication,
+): { type: string; end: number } | undefined {
+  const args: string[] = [];
+  if (spelling[end] === '[') {
+    const close = matchingGoDelimiter(spelling, end);
+    if (close === -1) return;
+    const { context, expansion, parameters, depth } = use;
+    for (const arg of splitTopLevelGoList(spelling.slice(end + 1, close))) {
+      const qualified = qualifyGoSignatureTypes(arg, context, expansion, parameters, depth + 1);
+      if (qualified === undefined) return;
+      args.push(qualified);
+    }
+    if (!args.length) return;
+    end = close + 1;
+  }
+  const type = aliasSignature(definition, use, args);
+  if (type !== undefined) return { type, end };
+}
+
+/** A definition without '=' retains its own package-qualified identity. */
+function signatureName(name: string, context: SignatureContext): SignatureIdentifier {
+  // Type constructors are language keywords, independent of the enclosing package.
+  if (
+    name === 'func' ||
+    name === 'map' ||
+    name === 'chan' ||
+    name === 'struct' ||
+    name === 'interface'
+  )
+    return name;
+  const scope = context.file.moduleScope;
+  const selected = context.indexes.scopeTree.getScope(scope)
+    ? selectGoName(name, { scope }, context.indexes, 'type')
+    : 'predeclared';
+  if (selected !== 'predeclared' && selected?.def.type === 'TypeAlias') {
+    return selected.def;
+  }
+  if (selected === 'predeclared' || selected?.def.type === 'Method') {
+    const alias = goSignatureAlias(context.file, name);
+    if (alias === null) return undefined;
+    if (alias) return alias;
+    const builtin = universeSignatureName(name);
+    if (builtin) return builtin;
+  }
+  return context.packageQualifier === undefined ? name : `${context.packageQualifier}.${name}`;
+}
+
+/** Resolve a selected alias in the package that declared it. External
+ * packages and distinct named types keep their qualified identity. */
+function qualifiedSignatureName(token: string, context: SignatureContext): SignatureIdentifier {
+  const [prefix, name] = token.split('.');
+  if (!isExportedGoIdentifier(name)) return undefined;
+  const qualifier = context.importQualifiers.get(prefix);
+  if (qualifier === undefined) return undefined;
+  const identity = qualifier + '.' + name;
+  if (qualifier.startsWith('extern:')) return identity;
+  const target = context.indexes.imports
+    ?.edgesAt(context.file.moduleScope)
+    .find((edge) => edge.kind === 'namespace' && edge.localName === prefix)?.targetFile;
+  const owner = target && context.byFile.get(target);
+  if (!owner) return identity;
+  const alias = goSignatureAlias(owner.file, name);
+  if (alias === null) return undefined;
+  return alias ?? identity;
+}
+
+function signatureWord(token: string, context: SignatureContext): SignatureIdentifier {
+  if (token.includes('.')) return qualifiedSignatureName(token, context);
+  if (!token.endsWith(':')) return signatureName(token, context);
+  if (token === 'chan:' || isExportedGoIdentifier(token) || !context.packageQualifier) return token;
+  return context.packageQualifier + '.' + token;
+}
+
+function signatureNameAt(token: string, use: AliasApplication): SignatureIdentifier {
+  const argument = use.parameters?.get(token);
+  if (argument === undefined) return signatureWord(token, use.context);
+  // Repeated references in nested generic aliases can multiply the output.
+  use.expansion.remaining -= argument.length;
+  return use.expansion.remaining < 0 ? undefined : argument;
+}
+
+function qualifyGoSignatureTypes(
+  typeName: string,
+  context: SignatureContext,
+  expansion: AliasExpansion,
+  parameters?: ReadonlyMap<string, string>,
+  depth = 0,
+): string | undefined {
+  if (depth >= 64) return;
+  const use = { context, expansion, parameters, depth };
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const match of typeName.matchAll(signatureToken)) {
+    if (match.index < cursor) continue;
+    const token = match[0];
+    const local = signatureNameAt(token, use);
+    if (local === undefined) return;
+    parts.push(typeName.slice(cursor, match.index));
+    cursor = match.index + token.length;
+    if (typeof local === 'string') {
+      parts.push(local);
+      continue;
+    }
+    const applied = expandSignatureAlias(local, typeName, cursor, use);
+    if (!applied) return;
+    parts.push(applied.type);
+    cursor = applied.end;
+  }
+  parts.push(typeName.slice(cursor));
+  return parts.join('');
 }
 
 function signatureContextForFile(
   parsed: ParsedFile,
   indexes: ScopeResolutionIndexes,
+  byFile: ReadonlyMap<string, SignatureContext>,
 ): SignatureContext {
   // A key present with an `undefined` value means "in-repo, but no directory to
   // name it by" — a repo-ROOT package, whose own file spells its types bare, so
@@ -1360,7 +1638,10 @@ function signatureContextForFile(
     importQualifiers.set(token, externalPackageQualifier(directive.targetRaw));
   }
   return {
+    file: parsed,
+    byFile,
     packageQualifier: packageQualifierForFile(parsed.filePath),
+    indexes,
     importQualifiers,
   };
 }

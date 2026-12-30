@@ -1,4 +1,4 @@
-import { extractRepoName } from '../../server/git-clone.js';
+import { extractRepoName } from '../git-clone.js';
 import { validateAutoSyncRemoteUrl } from './config.js';
 
 export function extractRepoNameFromRemoteUrl(

@@ -14,7 +14,9 @@
 
 import { assert, describe, it, expect } from 'vitest';
 import type { ParsedFile, ParsedImport, SymbolDefinition } from 'gitnexus-shared';
+import { goProvider } from '../../../src/core/ingestion/languages/go.js';
 import { goIsGlobalNameFallbackPlausible } from '../../../src/core/ingestion/languages/go/name-fallback-visibility.js';
+import { goScopeResolver } from '../../../src/core/ingestion/languages/go/scope-resolver.js';
 import { dartIsGlobalNameFallbackPlausible } from '../../../src/core/ingestion/languages/dart/name-fallback-visibility.js';
 import { rustIsGlobalNameFallbackPlausible } from '../../../src/core/ingestion/languages/rust/name-fallback-visibility.js';
 import { swiftIsGlobalNameFallbackPlausible } from '../../../src/core/ingestion/languages/swift/name-fallback-visibility.js';
@@ -152,6 +154,40 @@ describe('shared path arithmetic', () => {
 });
 
 describe('Go: isGlobalNameFallbackPlausible', () => {
+  it('refuses a function literal bound to a local variable, also in its own file', () => {
+    const source = `package a
+var run func()
+var packageLevel = func() {}
+func declares() {
+	run()
+	run := func() {}
+	_ = run
+}
+`;
+    const parsed = extractParsedFile(goProvider, source, 'a/a.go');
+    assert(parsed);
+    const fallback = goScopeResolver.isGlobalNameFallbackPlausible;
+    assert(fallback);
+    const plausible = (name: string, callerParsed: ParsedFile) => {
+      const candidate = parsed.localDefs.find(
+        (def) => def.type === 'Function' && def.qualifiedName === name,
+      );
+      assert(candidate);
+      return fallback({
+        callerParsed,
+        candidate,
+        site: { name },
+        // The calling file is already available even when absent from the lookup.
+        parsedFileOf: (file) =>
+          file === parsed.filePath && file !== callerParsed.filePath ? parsed : undefined,
+        sourceTextOf: () => 'package a',
+      });
+    };
+    expect(plausible('run', parsed)).toBe(false);
+    expect(plausible('run', mkCaller('a/b.go'))).toBe(false);
+    expect(plausible('packageLevel', mkCaller('a/b.go'))).toBe(true);
+  });
+
   it('allows a qualified pkg.Export() that reached the guess tier', () => {
     expect(
       goIsGlobalNameFallbackPlausible({

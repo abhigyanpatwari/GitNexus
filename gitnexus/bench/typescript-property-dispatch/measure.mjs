@@ -37,7 +37,9 @@ function makeFixture(temporary, shape) {
   );
   const calls = Array.from(
     { length: shape.sites },
-    (_, i) => `export function run${i}(worker: Worker) { worker.execute(); }\n`,
+    (_, i) =>
+      `export function run${i}(worker: Worker) { worker.execute(); }\n` +
+      `export function runDynamic${i}(worker: any) { worker.execute(); }\n`,
   );
   const sources = {
     'worker.ts': owner,
@@ -73,7 +75,9 @@ function expectedTargets(shape, cap) {
     const source = `Function:app.ts:run${i}`;
     expectedExact.push(`${source}->Method:worker.ts:Worker.execute#0`);
     if (shape.registrations <= cap) {
-      for (const plugin of plugins) expectedSpeculative.push(`${source}->${plugin}`);
+      for (const plugin of plugins) {
+        expectedSpeculative.push(`Function:app.ts:runDynamic${i}->${plugin}`);
+      }
     }
   }
   return { plugins, expectedExact, expectedSpeculative };

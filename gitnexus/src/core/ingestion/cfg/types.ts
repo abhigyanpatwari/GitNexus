@@ -244,6 +244,17 @@ export interface BasicBlockData {
   readonly statements?: readonly StatementFacts[];
 }
 
+/** Optional block metadata for expressions whose call targets become known during binding. */
+export type CallSourceRange = readonly [
+  startLine: number,
+  startCol: number,
+  endLine: number,
+  endCol: number,
+];
+export interface BlockWithCallRanges extends BasicBlockData {
+  readonly resolvedCallRanges?: readonly CallSourceRange[];
+}
+
 /**
  * Why one block flows to another — drives the `reason` on the emitted CFG edge.
  *

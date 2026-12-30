@@ -58,10 +58,14 @@ export const PYTHON_SCOPE_QUERY = `
 ;; matches BOTH patterns — has the annotation (stronger source) win over
 ;; the constructor-inferred guess via the scope-extractor's source-
 ;; strength tie-break in pass4CollectTypeBindings.
+;; Keep the inner call of an awaited expression so the provider can
+;; distinguish its result from an ordinary constructor binding.
 (assignment
   left: (identifier) @type-binding.name
-  right: (call
-    function: (identifier) @type-binding.type)) @type-binding.constructor
+  right: [
+    (call function: (identifier) @type-binding.type)
+    (await (call function: (identifier) @type-binding.type) @_awaited-call)
+  ]) @type-binding.constructor
 
 ;; Qualified constructor (\`u = models.User(...)\`). Captures the
 ;; attribute node as the type — its \`.text\` is the full dotted path
@@ -69,8 +73,10 @@ export const PYTHON_SCOPE_QUERY = `
 ;; \`QualifiedNameIndex\` Phase 2.
 (assignment
   left: (identifier) @type-binding.name
-  right: (call
-    function: (attribute) @type-binding.type)) @type-binding.constructor
+  right: [
+    (call function: (attribute) @type-binding.type)
+    (await (call function: (attribute) @type-binding.type) @_awaited-call)
+  ]) @type-binding.constructor
 
 ;; Walrus operator: \`(u := User(...))\`. Python 3.8+ named expression.
 ;; Shares the constructor-inferred shape so the binding lands in the
@@ -78,13 +84,17 @@ export const PYTHON_SCOPE_QUERY = `
 ;; assignment would.
 (named_expression
   name: (identifier) @type-binding.name
-  value: (call
-    function: (identifier) @type-binding.type)) @type-binding.constructor
+  value: [
+    (call function: (identifier) @type-binding.type)
+    (await (call function: (identifier) @type-binding.type) @_awaited-call)
+  ]) @type-binding.constructor
 
 (named_expression
   name: (identifier) @type-binding.name
-  value: (call
-    function: (attribute) @type-binding.type)) @type-binding.constructor
+  value: [
+    (call function: (attribute) @type-binding.type)
+    (await (call function: (attribute) @type-binding.type) @_awaited-call)
+  ]) @type-binding.constructor
 
 ;; Match-case as-pattern: \`case User() as u:\` → \`u: User\`. The
 ;; class_pattern's dotted_name carries the type; the outer as_pattern's
@@ -113,7 +123,10 @@ export const PYTHON_SCOPE_QUERY = `
 (assignment
   left: (identifier) @type-binding.name @call-result-assignment.lhs
   right: (conditional_expression
-    (call function: (identifier) @type-binding.type) @call-result-assignment.call
+    [
+      (call function: (identifier) @type-binding.type) @call-result-assignment.call
+      (await (call function: (identifier) @type-binding.type) @call-result-assignment.call @_awaited-call)
+    ]
     (_)
     (none))) @type-binding.constructor
 
@@ -122,12 +135,18 @@ export const PYTHON_SCOPE_QUERY = `
   right: (conditional_expression
     (none)
     (_)
-    (call function: (identifier) @type-binding.type) @call-result-assignment.call)) @type-binding.constructor
+    [
+      (call function: (identifier) @type-binding.type) @call-result-assignment.call
+      (await (call function: (identifier) @type-binding.type) @call-result-assignment.call @_awaited-call)
+    ])) @type-binding.constructor
 
 (assignment
   left: (identifier) @type-binding.name @call-result-assignment.lhs
   right: (boolean_operator
-    left: (call function: (identifier) @type-binding.type) @call-result-assignment.call
+    left: [
+      (call function: (identifier) @type-binding.type) @call-result-assignment.call
+      (await (call function: (identifier) @type-binding.type) @call-result-assignment.call @_awaited-call)
+    ]
     operator: "or"
     right: (none))) @type-binding.constructor
 
@@ -137,7 +156,10 @@ export const PYTHON_SCOPE_QUERY = `
   right: (boolean_operator
     left: (none)
     operator: "or"
-    right: (call function: (identifier) @type-binding.type) @call-result-assignment.call)) @type-binding.constructor
+    right: [
+      (call function: (identifier) @type-binding.type) @call-result-assignment.call
+      (await (call function: (identifier) @type-binding.type) @call-result-assignment.call @_awaited-call)
+    ])) @type-binding.constructor
 
 ;; For-loop iterable of an already-typed variable:
 ;;   def f(users: list[User]):
@@ -157,8 +179,10 @@ export const PYTHON_SCOPE_QUERY = `
 ;; \`propagateImportedReturnTypes\`, this works cross-file too.
 (for_statement
   left: (identifier) @type-binding.name
-  right: (call
-    function: (identifier) @type-binding.type)) @type-binding.alias
+  right: [
+    (call function: (identifier) @type-binding.type)
+    (await (call function: (identifier) @type-binding.type) @_awaited-call)
+  ]) @type-binding.alias
 
 ;; for (i, u) in enumerate(X) — paren-tuple, bind last element to X's
 ;; element type. \`enumerate(X)\` yields (int, X-element); the second

@@ -1,9 +1,25 @@
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
+import { ALL_CROSS_PLATFORM } from '../../scripts/cross-platform-tests.js';
 import { tsxLoaderUrl } from '../helpers/cli-entry.js';
+
+it('keeps the release Vitest list current when suites move to compiler conformance', () => {
+  const missing = ALL_CROSS_PLATFORM.filter(
+    (file) => !existsSync(new URL('../../' + file, import.meta.url)),
+  );
+  expect(missing).toEqual([]);
+});
 
 it.each([0, 7])('delivers long argument lists intact and reports child status %i', (status) => {
   const root = mkdtempSync(path.join(tmpdir(), 'gitnexus runner & '));

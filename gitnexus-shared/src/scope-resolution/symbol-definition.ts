@@ -133,9 +133,22 @@ export interface SymbolDefinition {
   /** Number of required (non-optional, non-default) parameters.
    *  Enables range-based arity filtering: argCount >= requiredParameterCount && argCount <= parameterCount. */
   requiredParameterCount?: number;
+  /** Required labels in a signature that also contains optional or variadic parameters. */
+  requiredParameterNames?: readonly string[];
+  /** Source position and spelling of a declared variadic parameter. */
+  variadicParameter?: {
+    readonly index: number;
+    readonly name: string;
+    /** A positional argument cannot bind any required parameter after the vararg. */
+    readonly requiredAfter?: readonly string[];
+    /** The final parameter that may receive a lambda outside the argument list. */
+    readonly trailingLambdaName?: string;
+  };
   /** Per-parameter type names for overload disambiguation (e.g. ['int', 'String']).
    *  Populated when parameter types are resolvable from AST (any typed language). */
   parameterTypes?: string[];
+  /** Declared names in formal order for languages with named arguments. */
+  parameterNames?: string[];
   /** Positional overload types, preserving annotations and any provider-inferred implicit types. */
   declaredParameterTypes?: string[];
   /** Additive per-parameter type shape sidecar for languages that need cv/ref/pointer distinctions.
@@ -143,8 +156,18 @@ export interface SymbolDefinition {
   parameterTypeClasses?: ParameterTypeClass[];
   /** Raw return type text extracted from AST (e.g. 'User', 'Promise<User>') */
   returnType?: string;
+  /**
+   * Evidence from a method body. A receiver result follows the invoked instance.
+   * A fresh instance of the declaring type has that fixed owner. Delegation
+   * consults the overridden method. An unknown result stops an ancestor walk.
+   */
+  readonly untypedReturnKind?: 'self' | 'declaring-type' | 'super' | 'unknown';
   /** Declared type for non-callable symbols — fields/properties (e.g. 'Address', 'List<User>') */
   declaredType?: string;
+  /** Known integral constant on a value declaration, as a signed base-ten integer. */
+  constantValue?: string;
+  /** Names of the members declared by a source enumeration. */
+  enumMembers?: string[];
   /** Generic/template specialization arguments for class-like symbols (e.g. ['User'], ['T*']). */
   templateArguments?: string[];
   /**

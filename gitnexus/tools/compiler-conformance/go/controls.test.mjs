@@ -1,3 +1,4 @@
+import { compilerPath } from '../toolchain.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -27,7 +28,7 @@ function makeTempProject(files) {
 }
 
 function goCommand(dir, ...args) {
-  const result = spawnSync(process.env.GO?.trim() || 'go', args, {
+  const result = spawnSync(compilerPath('go'), args, {
     cwd: dir,
     env: {
       ...process.env,

@@ -368,14 +368,13 @@ export class GoRangeSource {
     return type ? this.slots({ node: type, doc: decl.doc }) : undefined;
   }
 
-  bind(doc: Doc, scope: Scope, clause: SyntaxNode): void {
+  bind(doc: Doc, scope: Scope, clause: SyntaxNode, types: Map<string, TypeRef>): void {
     const left = clause.childForFieldName('left');
     const right = clause.childForFieldName('right');
     if (clause.hasError || !left || !right || !clause.children.some((c) => c.type === ':=')) return;
     const values = this.operand(doc, right, scope);
     const names = left.namedChildren.filter((c) => c.type !== 'comment');
     if (!values || names.length > values.types.length) return;
-    const types = scope.typeBindings as Map<string, TypeRef>;
     const projected = this.projected.get(doc) ?? new Map<TypeRef, Written>();
     this.projected.set(doc, projected);
     names.forEach((name, i) => {

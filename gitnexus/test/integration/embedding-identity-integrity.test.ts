@@ -10,6 +10,7 @@ import {
 } from '../../src/core/embeddings/embedding-pipeline.js';
 import { createKnowledgeGraph } from '../../src/core/graph/graph.js';
 import { EMBEDDING_DIMS } from '../../src/core/lbug/schema.js';
+import { LBUG_QUERY_BATCH_SIZE } from '../../src/core/lbug/query-batch.js';
 import * as adapter from '../../src/core/lbug/lbug-adapter.js';
 import { runFullAnalysis } from '../../src/core/run-analyze.js';
 import { getStoragePaths, loadMeta } from '../../src/storage/repo-manager.js';
@@ -105,6 +106,42 @@ describe('embedding identity integrity (#3569)', () => {
       marker += 1;
     }
   }, 180_000);
+
+  it('validates all chunk keys before bounded replacements and preserves siblings on retry', async () => {
+    tmp = await createTempDir('gitnexus-test-embedding-batches-');
+    const dbPath = path.join(tmp.dbPath, 'lbug');
+    await adapter.initLbug(dbPath, { skipFts: true });
+    const write = vi.fn(adapter.executeWithReusedStatement);
+    const rows = Array.from({ length: LBUG_QUERY_BATCH_SIZE + 1 }, (_, i) => ({
+      nodeId: 'Function:source.ts:multi',
+      chunkIndex: i,
+      startLine: i + 1,
+      endLine: i + 2,
+      embedding: Array<number>(EMBEDDING_DIMS).fill(i / 128),
+      contentHash: `hash-${i}`,
+    }));
+    await expect(batchInsertEmbeddings(write, [...rows, rows[0]])).rejects.toThrow(/duplicate/i);
+    expect(write).not.toHaveBeenCalled();
+    await batchInsertEmbeddings(write, rows);
+    // One execution per DELETE or CREATE, including the last single row.
+    expect(write.mock.calls.map(([, params]) => params.length)).toEqual([1, 1, 1, 1]);
+    expect(Object.values(write.mock.calls[1][1][0])).toHaveLength(LBUG_QUERY_BATCH_SIZE);
+    expect(Object.values(write.mock.calls[3][1][0])).toHaveLength(1);
+    const changed = {
+      ...rows[LBUG_QUERY_BATCH_SIZE],
+      contentHash: 'replacement',
+      embedding: Array<number>(EMBEDDING_DIMS).fill(-0.5),
+    };
+    await batchInsertEmbeddings(write, [changed]);
+    await adapter.closeLbug();
+    await adapter.initLbug(dbPath, { skipFts: true });
+    const persisted = await adapter.executeQuery(
+      'MATCH (e:CodeEmbedding) RETURN e.nodeId AS nodeId, e.chunkIndex AS chunkIndex, ' +
+        'e.startLine AS startLine, e.endLine AS endLine, e.embedding AS embedding, ' +
+        'e.contentHash AS contentHash ORDER BY e.chunkIndex',
+    );
+    expect(persisted).toEqual([...rows.slice(0, -1), changed]);
+  });
 
   it.each([
     '',

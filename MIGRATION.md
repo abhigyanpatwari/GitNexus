@@ -1,5 +1,17 @@
 # Migration Guide
 
+## Kotlin and Swift function IDs (#4563)
+
+After upgrading, run `gitnexus analyze` to refresh the index. Kotlin and Swift
+top-level functions now include their signature in the graph ID, even when
+there is only one declaration. For example, `Function:c.kt:useKt` becomes
+`Function:c.kt:useKt#0`. Overloads such as `kfmt(Int)` and `kfmt(String)` now
+have separate IDs, `Function:c.kt:kfmt#1~Int` and `Function:c.kt:kfmt#1~String`.
+
+Old IDs have no aliases. If you store function IDs, look up each function by
+name and file after reindexing (for example, `gitnexus context kfmt --file c.kt`).
+Choose the matching signature from the candidates and save its new UID.
+
 ## Upstream impact risk (#3972)
 
 Upstream `impact` now rates the number of direct dependants. On a complete, nonempty walk, 5 direct dependants trigger MEDIUM, 15 trigger HIGH and 200 trigger CRITICAL. Process membership, module membership and indirect reach remain available in the summary. An edit gate based on HIGH or CRITICAL can therefore fire less often for a symbol with few direct callers on many flows. Downstream thresholds are unchanged.
@@ -263,9 +275,11 @@ and every field in it are identical.
 - `loadMeta` reads `gitnexus.json` first and falls back to `meta.json` when
   the primary file is absent, so a repo indexed by an older version works
   without re-analysis.
-- Each `analyze` run also reconciles the two files (the fresher `indexedAt`
-  wins and is written to both), so even a repo written by a mix of old and
-  new versions converges. Nothing is ever deleted.
+- Each `analyze` run also reconciles the two files in the locked analysis
+  slot. A valid `gitnexus.json` is authoritative; `meta.json` is used only
+  when the primary is absent. Other branch slots reconcile on their own
+  analysis runs, so an unrelated analyze cannot overwrite a concurrent
+  writer's metadata. Reconciliation never deletes either file.
 
 ### What happens on re-index?
 

@@ -27,6 +27,47 @@
 
 import type { CaptureMatch, ParsedImport, ParsedTypeBinding } from 'gitnexus-shared';
 import { interpretTsImport, interpretTsTypeBinding } from '../typescript/interpret.js';
+import { jsDocArrayElement } from './jsdoc-arrays.js';
+import {
+  MAX_UNION_SPELLING_LENGTH,
+  parseJsUnionArms,
+  stripOuterBalancedParens,
+} from './union-receiver.js';
+
+function stripArmQualifier(arm: string): string {
+  const dot = arm.lastIndexOf('.');
+  return dot === -1 ? arm : arm.slice(dot + 1);
+}
+
+/**
+ * Normalize JSDoc union spellings before delegating to `interpretTsTypeBinding`:
+ * - Unwraps balanced outer `(User | Admin)` / `(User | null)`.
+ * - Drops `null` / `undefined` arms when mixed into a multi-arm union.
+ * - Strips qualifiers per arm (`ns.User | ns.Admin` -> `User|Admin`) so
+ *   `interpretTsTypeBinding`'s whole-string `stripQualifier` does not discard
+ *   all arms before the last dot.
+ */
+function normalizeJsUnionTypeText(rawText: string): string | null {
+  const arms = parseJsUnionArms(rawText);
+  if (arms === null) return null;
+  if (arms) return arms.length === 1 ? arms[0] : arms.map(stripArmQualifier).join('|');
+  const unwrapped = stripOuterBalancedParens(rawText);
+  if (/[<>{}:]/.test(unwrapped) || unwrapped.endsWith('[]')) return null;
+  return unwrapped === rawText.trim() ? null : unwrapped;
+}
+
+function jsUnionTypeBinding(
+  binding: ParsedTypeBinding,
+  written: string,
+  normalized: string | null,
+) {
+  // A valid array can retain its element binding for indexed lookup. Other
+  // unsupported unions must survive even if the scope discards declaredSpelling.
+  const element = written.length <= MAX_UNION_SPELLING_LENGTH && jsDocArrayElement(written);
+  const rawTypeName =
+    normalized || (element && parseJsUnionArms(element)) ? binding.rawTypeName : written;
+  return { ...binding, rawTypeName, declaredSpelling: written };
+}
 
 export function interpretJsImport(captures: CaptureMatch): ParsedImport | null {
   return interpretTsImport(captures);
@@ -42,9 +83,25 @@ export function interpretJsTypeBinding(captures: CaptureMatch): ParsedTypeBindin
     const { '@type-binding.class-field': classField, ...rest } = captures;
     tags = { ...rest, '@type-binding.annotation': classField };
   }
-  const binding = interpretTsTypeBinding(tags);
-  // Preserve ordinary type lookup while withholding the spelling used as index evidence.
-  return binding && captures['@jsdoc.shadowed-array']
-    ? { ...binding, declaredSpelling: binding.rawTypeName }
-    : binding;
+
+  const typeCap = tags['@type-binding.type'];
+  const unionText = typeCap === undefined ? null : normalizeJsUnionTypeText(typeCap.text);
+  const resolvedTags =
+    unionText === null || typeCap === undefined
+      ? tags
+      : { ...tags, '@type-binding.type': { ...typeCap, text: unionText } };
+
+  const binding = interpretTsTypeBinding(resolvedTags);
+  if (!binding) return null;
+  const written = typeCap?.text.trim();
+  if (captures['@jsdoc.shadowed-array']) {
+    // A custom container is neither an indexable array nor a receiver of
+    // the methods shared by its element types.
+    if (written?.includes('|')) {
+      const container = written.startsWith('ReadonlyArray') ? 'ReadonlyArray' : 'Array';
+      return { ...binding, rawTypeName: container, declaredSpelling: container };
+    }
+    return { ...binding, declaredSpelling: binding.rawTypeName };
+  }
+  return written?.includes('|') ? jsUnionTypeBinding(binding, written, unionText) : binding;
 }

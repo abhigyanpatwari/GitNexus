@@ -45,9 +45,20 @@
  * parsedfile-store reviver dedups objects keyed on that field name.
  */
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { conditionalAccessResult } from '../../utils/conditional-access.js';
 import type { BindingEntry, StatementFacts } from '../types.js';
 import { CallSiteFactAccumulator } from './call-site-harvest.js';
 import { ScopeTreeHarvester, type Scope, type FactAccumulator } from './scope-tree-harvest.js';
+
+/** The names a `declaration_expression` introduces: `var n`, or every name in
+ *  the deconstruction `var (a, (b, c))`. */
+function declaredNames(node: SyntaxNode): SyntaxNode[] {
+  const name = node.childForFieldName('name');
+  if (name) return [name];
+  return node.namedChildren
+    .filter((child) => child.type === 'parenthesized_variable_designation')
+    .flatMap((designation) => designation.descendantsOfType('identifier'));
+}
 
 /** Node types that own a nested CFG — their subtrees are opaque to harvesting. */
 const NESTED_FUNCTION_TYPES = new Set([
@@ -131,10 +142,10 @@ export class CsharpHarvester extends ScopeTreeHarvester {
         break;
       }
       case 'foreach_statement': {
-        // `foreach (var x in xs)` — the `left` is the loop var (identifier or a
-        // `tuple_pattern` of identifiers); binds in the loop scope.
+        // `foreach (var x in xs)` — the `left` is the loop var; binds in the loop
+        // scope. `foreach (var (k, v) in m)` holds a `declaration_expression`.
         const left = node.childForFieldName('left');
-        if (left) this.declareForeachTarget(left, childScope);
+        if (left?.type === 'identifier') this.declare(left, 'var', childScope);
         break;
       }
       case 'using_statement': {
@@ -158,9 +169,9 @@ export class CsharpHarvester extends ScopeTreeHarvester {
       case 'declaration_expression': {
         // `f(out var n)` / `f(out int n)` — `n` is a fresh out-binding written
         // by the callee; declare it so its def + later uses resolve to a real
-        // local rather than a synthetic module binding.
-        const name = node.childForFieldName('name');
-        if (name) this.declare(name, 'var', childScope);
+        // local rather than a synthetic module binding. Also the target of a
+        // deconstruction, `var (a, b) = …`.
+        for (const name of declaredNames(node)) this.declare(name, 'var', childScope);
         break;
       }
       default:
@@ -179,28 +190,7 @@ export class CsharpHarvester extends ScopeTreeHarvester {
       const d = declNode.namedChild(i);
       if (d?.type !== 'variable_declarator') continue;
       const name = d.childForFieldName('name');
-      if (name) {
-        this.declare(name, 'var', scope);
-      } else {
-        // Deconstruction declaration `var (a, b) = …;` — the declarator's name
-        // slot is a `tuple_pattern`; declare each identifier under it (reusing
-        // the foreach tuple-target logic).
-        const tuple = d.namedChildren.find((c) => c.type === 'tuple_pattern');
-        if (tuple) this.declareForeachTarget(tuple, scope);
-      }
-    }
-  }
-
-  /** Declare a `foreach` target — an identifier or a `tuple_pattern`. */
-  private declareForeachTarget(left: SyntaxNode, scope: Scope): void {
-    if (left.type === 'identifier') {
-      this.declare(left, 'var', scope);
-      return;
-    }
-    // `var (k, v)` deconstruction — declare each identifier under the pattern.
-    for (let i = 0; i < left.namedChildCount; i++) {
-      const c = left.namedChild(i);
-      if (c?.type === 'identifier') this.declare(c, 'var', scope);
+      if (name) this.declare(name, 'var', scope);
     }
   }
 
@@ -295,16 +285,11 @@ export class CsharpHarvester extends ScopeTreeHarvester {
     return n;
   }
 
-  /** Def a `foreach` target (identifier or tuple) in a header fact accumulator. */
+  /** Def a `foreach` target in a header fact accumulator: `x`, or the
+   *  declarations in `var (k, v)` and `(var k, var v)`. */
   private defForeachTarget(left: SyntaxNode, acc: FactAccumulator): void {
-    if (left.type === 'identifier') {
-      this.def(left, acc);
-      return;
-    }
-    for (let i = 0; i < left.namedChildCount; i++) {
-      const c = left.namedChild(i);
-      if (c?.type === 'identifier') this.def(c, acc);
-    }
+    if (left.type === 'identifier') this.def(left, acc);
+    else this.walkValue(left, acc);
   }
 
   /** Value-position walk: collect uses; route def positions to the lvalue handler. */
@@ -327,20 +312,6 @@ export class CsharpHarvester extends ScopeTreeHarvester {
             const d = decl.namedChild(i);
             if (d?.type !== 'variable_declarator') continue;
             const name = d.childForFieldName('name');
-            if (!name) {
-              // Deconstruction declaration `var (a, b) = e;` — def each
-              // identifier in the `tuple_pattern`; the initializer is the
-              // declarator's non-pattern child.
-              const tuple = d.namedChildren.find((c) => c.type === 'tuple_pattern');
-              const tupleInit = d.namedChildren.find((c) => c.type !== 'tuple_pattern');
-              if (tuple) {
-                const snap = acc.defSnapshot();
-                this.defTupleTargets(tuple, acc);
-                if (tupleInit) this.registerResultDefs(tupleInit, acc.defsSince(snap));
-              }
-              if (tupleInit) this.walkValue(tupleInit, acc);
-              continue;
-            }
             // The initializer (if any) is the LAST named child after `name`.
             const init = this.declaratorInit(d);
             if (name && init) {
@@ -356,8 +327,8 @@ export class CsharpHarvester extends ScopeTreeHarvester {
       case 'declaration_expression': {
         // `out var n` / `out int n` — the callee writes `n` (a must-def: C#
         // requires an out parameter to be assigned before the method returns).
-        const name = node.childForFieldName('name');
-        if (name) this.def(name, acc);
+        // `var (a, b) = …` writes every name it declares.
+        for (const name of declaredNames(node)) this.def(name, acc);
         return;
       }
       case 'assignment_expression': {
@@ -373,6 +344,10 @@ export class CsharpHarvester extends ScopeTreeHarvester {
             if (op === '=' && right) this.registerResultDefs(right, acc.defsSince(snap));
           } else if (lv.type === 'tuple_expression') {
             this.defTupleTargets(lv, acc); // `(a, b) = …` deconstruction
+          } else if (lv.type === 'declaration_expression') {
+            const snap = acc.defSnapshot();
+            this.walkValue(lv, acc); // `var (a, b) = …` deconstruction
+            if (right) this.registerResultDefs(right, acc.defsSince(snap));
           } else {
             this.walkValue(lv, acc); // member/element target — uses only
           }
@@ -445,13 +420,14 @@ export class CsharpHarvester extends ScopeTreeHarvester {
   // ── taint-site harvest (#2195 U6) ────────────────────────────────────────
 
   /**
-   * When `value`'s root (after stripping parens) is an invocation/creation
-   * node, remember that its site should carry `resultDefs: defs` — consumed by
-   * {@link visitCall} once the value walk reaches the node.
+   * When `value`'s root (after stripping parens, and `a?` from `a?.B()`) is an
+   * invocation/creation node, remember that its site should carry
+   * `resultDefs: defs` — consumed by {@link visitCall} once the value walk
+   * reaches the node.
    */
   private registerResultDefs(value: SyntaxNode, defs: readonly number[]): void {
     if (defs.length === 0) return;
-    const root = this.unwrapLvalue(value);
+    const root = conditionalAccessResult(this.unwrapLvalue(value));
     if (root.type === 'invocation_expression' || root.type === 'object_creation_expression') {
       this.resultDefTargets.set(root.id, [...defs]);
     }

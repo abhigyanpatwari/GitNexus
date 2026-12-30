@@ -92,6 +92,22 @@ export const staticCallSites: Record<string, Record<string, readonly (readonly s
   'lang-resolution/python-module-factory-return': {
     'Function:callers.py:shadowed_namespace': [['28:11..28:16']],
   },
+  'lang-resolution/python-parameter-flow': {
+    'Function:app.py:skipped_and': [['10:20..10:23', 'Class:app.py:B']],
+    'Function:app.py:skipped_or': [['20:18..20:21', 'Class:app.py:B']],
+    'Function:app.py:zero_imaginary': [['30:17..30:20', 'Class:app.py:B']],
+    'Function:app.py:empty_string': [['35:17..35:20', 'Class:app.py:B']],
+    'Function:app.py:skipped_ternary': [['54:10..54:13', 'Class:app.py:B']],
+  },
+  'lang-resolution/python-parameter-shadowing': {
+    'Function:app.py:except_group_middle_of_three': [
+      ['238:8..238:18', 'Method:app.py:Address.before#0'],
+      ['240:12..240:19', 'Class:app.py:PUser'],
+      ['242:8..242:16'],
+    ],
+    'Function:app.py:try_finally_returns_in_suppress': [['669:4..669:12']],
+    'Function:app.py:suppress_body_returns': [['677:4..677:12']],
+  },
   'lang-resolution/python-union-receiver': {
     'Method:guards.py:Decorated.run#0': [['68:25..68:51']],
     'Function:keywords.py:refused_chain': [['92:46..92:70']],

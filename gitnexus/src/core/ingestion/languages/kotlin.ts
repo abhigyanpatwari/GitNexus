@@ -1,3 +1,5 @@
+import { projectAnnotationRoutes } from '../route-extractors/spring-annotation-project.js';
+import { getKotlinParser as annotationParser } from './kotlin/query.js';
 /**
  * Kotlin language provider.
  *
@@ -11,6 +13,7 @@ import { SupportedLanguages } from 'gitnexus-shared';
 import { kotlinRenameProvider } from './kotlin/rename.js';
 import { kotlinClassIdentity } from '../class-extractors/configs/jvm.js';
 import { defineLanguage } from '../language-provider.js';
+import { shebangClassifier } from '../utils/shebang.js';
 import { createLeadingDocDescriptionExtractor } from '../utils/ast-helpers.js';
 import { assertCloneable } from '../workers/clone-safety.js';
 import { kotlinTypeConfig } from '../type-extractors/jvm.js';
@@ -30,6 +33,7 @@ import { createFieldExtractor } from '../field-extractors/generic.js';
 import { kotlinConfig } from '../field-extractors/configs/jvm.js';
 import { createMethodExtractor } from '../method-extractors/generic.js';
 import { kotlinMethodConfig } from '../method-extractors/configs/jvm.js';
+import { kotlinMethodIdSuffix, kotlinParameters } from './kotlin/arity-metadata.js';
 import { createVariableExtractor } from '../variable-extractors/generic.js';
 import { kotlinVariableConfig } from '../variable-extractors/configs/jvm.js';
 import {
@@ -49,6 +53,7 @@ import {
   kotlinRuntimeSymbolStrategy,
 } from './kotlin/spring-actuator.js';
 import { extractKotlinSpringRoutes } from '../route-extractors/kotlin-spring.js';
+import { kotlinAnnotationBinder, kotlinAnnotationFacts } from './kotlin/spring-annotation-scope.js';
 import {
   extractKotlinModuleConstants,
   foldKotlinOperands,
@@ -144,6 +149,7 @@ const isKotlinPlatformModule = (specifier: string): boolean =>
   /^(?:java|kotlin)(?:\.|$)/.test(specifier);
 
 export const kotlinProvider = defineLanguage({
+  overloadsFreeFunctions: true,
   rename: kotlinRenameProvider,
   id: SupportedLanguages.Kotlin,
   extensions: ['.kt', '.kts'],
@@ -154,6 +160,7 @@ export const kotlinProvider = defineLanguage({
   // package, so the group is the whole language; members are rewritten only
   // when their graph rows change (incremental/file-row-digests.ts).
   incrementalResolutionGroup: () => 'workspace',
+  ...shebangClassifier(/^kotlinc?$/),
   readWorkspaceImports: (source) =>
     Array.from(source.matchAll(/^[\t ]*import\s+([a-zA-Z]\w*(?:\.(?:\w+|\*))+)/gm), (match) => ({
       name: match[1],
@@ -207,7 +214,11 @@ export const kotlinProvider = defineLanguage({
   mroStrategy: 'implements-split',
   callExtractor: createCallExtractor(kotlinCallConfig),
   fieldExtractor: createFieldExtractor(kotlinConfig),
-  methodExtractor: createMethodExtractor(kotlinMethodConfig),
+  methodExtractor: createMethodExtractor({
+    ...kotlinMethodConfig,
+    extractParameters: kotlinParameters,
+    extractGraphIdSuffix: kotlinMethodIdSuffix,
+  }),
   variableExtractor: createVariableExtractor(kotlinVariableConfig),
   classExtractor: kotlinClassIdentity.classExtractor,
   resolveContainerTypeOwner: kotlinClassIdentity.resolveContainerTypeOwner,
@@ -250,7 +261,22 @@ export const kotlinProvider = defineLanguage({
   synthesizeStructureMembers: synthesizeLombokAccessors,
 
   // ── Spring decorator routes + composed path constants (#3130) ──
-  extractDecoratorRoutes: extractKotlinSpringRoutes,
+  extractRouteFacts: (tree, _file, lineOffset) => {
+    const facts = kotlinAnnotationFacts(tree.rootNode, lineOffset);
+    return facts.definitions.length || facts.requests.length ? facts : undefined;
+  },
+  resolveRouteFacts: projectAnnotationRoutes(annotationParser, (tree, file, lookup) => {
+    return {
+      routes: extractKotlinSpringRoutes(
+        tree,
+        file,
+        kotlinAnnotationBinder(tree.rootNode, lookup),
+        0,
+      ),
+    };
+  }),
+  extractDecoratorRoutes: (tree, filePath, lineOffset) =>
+    extractKotlinSpringRoutes(tree, filePath, kotlinAnnotationBinder(tree.rootNode), lineOffset),
   extractModuleConstants: extractKotlinModuleConstants,
   foldRoutePathOperands: foldKotlinOperands,
 

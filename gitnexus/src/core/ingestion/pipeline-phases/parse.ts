@@ -27,6 +27,7 @@ import type {
   ExtractedRoute,
   ExtractedDecoratorRoute,
   ExtractedToolDef,
+  ExtractedViewRenderCall,
   ExtractedORMQuery,
   FetchWrapperDef,
 } from '../workers/parse-worker.js';
@@ -57,6 +58,8 @@ export interface ParseOutput {
   readonly selectedRoutes: ReadonlySet<ExtractedRoute | ExtractedDecoratorRoute>;
   readonly mountedRouteCollisions?: ReadonlyMap<string, MountedRouteCollision>;
   readonly allToolDefs: readonly ExtractedToolDef[];
+  /** View-render call sites (e.g. Laravel `view('x')`), consumed by the template-links phase. */
+  readonly allViewRenderCalls: readonly ExtractedViewRenderCall[];
   readonly allORMQueries: readonly ExtractedORMQuery[];
   /** Route URL → resolved handler symbol UID (Part 2, #2138). Consumed by the
    *  routes phase to stamp `handlerSymbolId` on Route nodes. */

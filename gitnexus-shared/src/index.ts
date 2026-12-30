@@ -59,6 +59,7 @@ export type {
   BindingRef,
   ImportEdge,
   TypeRef,
+  TypeBindingTakeover,
   Scope,
   ResolutionEvidence,
   Resolution,
@@ -107,6 +108,7 @@ export type {
   ReferenceSite,
   ReferenceKind,
   CallForm,
+  IndexOperand,
   MixedChainStep,
 } from './scope-resolution/reference-site.js';
 export type {
@@ -258,6 +260,11 @@ export {
   selectClaimsAtScope,
   rangesOverlap,
 } from './scope-resolution/name-claims.js';
+export {
+  declarationSlotsAt,
+  typeBindingAt,
+  typeBindingTakeoverAt,
+} from './scope-resolution/type-binding-takeovers.js';
 export type {
   NameClaimResult,
   NameClaimSources,

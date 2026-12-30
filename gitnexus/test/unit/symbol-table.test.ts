@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { asciiLowerCase } from '../../src/core/ingestion/languages/php/qualified-function.js';
 import { SymbolTableWriter } from '../../src/core/ingestion/model/symbol-table.js';
 import {
   createSemanticModel,
@@ -46,6 +47,50 @@ describe('SymbolTable', () => {
       expect(table.lookupExact('src/a.ts', 'foo')).toBe('func:foo:1');
       // lookupExactAll returns all overloads
       expect(table.lookupExactAll('src/a.ts', 'foo')).toHaveLength(2);
+    });
+  });
+
+  describe('lookupExactUniqueCaseInsensitive', () => {
+    const owner = { ownerId: 'class:Ctrl' };
+    const ownedMethod = (name: string, fold = asciiLowerCase) =>
+      table.lookupExactUniqueCaseInsensitive('app/Ctrl.php', name, owner.ownerId, fold);
+
+    it('returns the sole case-insensitive match in a file', () => {
+      table.add('app/Ctrl.php', 'getExistAddressTypes', 'method:ctrl.getExist', 'Method', owner);
+      expect(ownedMethod('getexistaddresstypes')?.nodeId).toBe('method:ctrl.getExist');
+    });
+
+    it('returns undefined when multiple symbols differ only by case', () => {
+      table.add('app/Ctrl.php', 'index', 'method:ctrl.index', 'Method', owner);
+      table.add('app/Ctrl.php', 'INDEX', 'method:ctrl.INDEX', 'Method', owner);
+      expect(ownedMethod('index')).toBeUndefined();
+    });
+
+    it('never matches a free function, so it cannot stand in for a controller action', () => {
+      table.add('app/Ctrl.php', 'Helper', 'func:helper', 'Function');
+      expect(ownedMethod('helper')).toBeUndefined();
+    });
+
+    it('uses the requested folding policy even if another policy indexed the same file', () => {
+      table.add('app/Ctrl.php', 'État', 'method:ctrl.Etat', 'Method', owner);
+      expect(ownedMethod('état')).toBeUndefined();
+      expect(ownedMethod('ÉTAT')?.nodeId).toBe('method:ctrl.Etat');
+      expect(ownedMethod('état', (name) => name.toLowerCase())?.nodeId).toBe('method:ctrl.Etat');
+      expect(ownedMethod('état')).toBeUndefined();
+    });
+
+    it('sees a method added after an earlier lookup of the same file', () => {
+      table.add('app/Ctrl.php', 'existing', 'method:ctrl.existing', 'Method', owner);
+      expect(ownedMethod('show')).toBeUndefined();
+      table.add('app/Ctrl.php', 'Show', 'method:ctrl.Show', 'Method', owner);
+      expect(ownedMethod('show')?.nodeId).toBe('method:ctrl.Show');
+    });
+
+    it('ignores a method of another class in the same file', () => {
+      table.add('app/Ctrl.php', 'Show', 'method:helper.Show', 'Method', {
+        ownerId: 'class:Helper',
+      });
+      expect(ownedMethod('show')).toBeUndefined();
     });
   });
 

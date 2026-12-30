@@ -2,6 +2,7 @@ import type { ParsedFile, ReferenceSite, SymbolDefinition } from 'gitnexus-share
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
 import type { ReceiverMemberResolution } from '../../scope-resolution/contract/scope-resolver.js';
+import { producerTypeRef } from '../../scope-resolution/passes/imported-return-types.js';
 import {
   findClassBindingInScope,
   findReceiverTypeBinding,
@@ -426,6 +427,34 @@ function confirmsPropertyDispatch(
       methodInHierarchy(child, memberName, scopes, model)?.nodeId === selected.getter &&
       methodInHierarchy(child, '__call__', scopes, model)?.nodeId === selected.invocation,
   );
+}
+
+/** Indexing calls the type's special method with one positional argument.
+ * Resolve the annotation in the method's scope, even on an imported class. */
+export function resolvePythonSubscript(
+  owner: SymbolDefinition,
+  name: string,
+  scopes: ScopeResolutionIndexes,
+  model: SemanticModel,
+): ReceiverMemberResolution | undefined {
+  const definition = methodInHierarchy(owner.nodeId, name, scopes, model);
+  if (!definition) return;
+  const signature = signatureOf(definition, scopes);
+  if (!signature || signature.receiver === 'property') return;
+  // __getitem__ is looked up on the type. A staticmethod gets only the
+  // key. Instance and class descriptors each bind one extra argument.
+  const injected = signature.receiver === 'none' ? 0 : 1;
+  if (!accepts(signature, { positional: 1, keywords: [] }, injected)) return;
+  const result = producerTypeRef(definition.nodeId, scopes);
+  if (result?.source !== 'return-annotation') return;
+  return {
+    kind: 'resolved',
+    definition,
+    resultType: {
+      spelling: result.declaredSpelling ?? result.rawName,
+      scope: result.declaredAtScope,
+    },
+  };
 }
 
 /** A call through a builtin property invokes its returned object. If a known

@@ -12,7 +12,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { decode } from '@jridgewell/sourcemap-codec';
 import { load } from 'js-yaml';
 import { afterEach, beforeEach, expect, it } from 'vitest';
@@ -170,16 +170,25 @@ it('maps the standalone and bundled worker branches following a rewritten import
   commit('add the TypeScript source');
   const project = path.join(realpathSync(cwd), 'gitnexus');
   const compiled = 'dist/lib/branches.js';
-  const emitted = transformSync(body, {
-    sourcefile: '../../' + sourceFile,
-    loader: 'ts',
-    target: 'esnext',
-    format: 'esm',
-    sourcemap: 'external',
-    minifyWhitespace: true,
-  });
-  write('gitnexus/' + compiled, emitted.code + '//# sourceMappingURL=branches.js.map\n');
-  write('gitnexus/' + compiled + '.map', emitted.map);
+  // Match the conformance build. TypeScript and the worker bundle preserve
+  // source starts but can disagree about the ends of the same ternaries.
+  const tsc = fileURLToPath(new URL('bin/tsc', import.meta.resolve('typescript/package.json')));
+  execFileSync(
+    process.execPath,
+    [
+      tsc,
+      '--noCheck',
+      '--sourceMap',
+      '--rootDir',
+      'src',
+      '--outDir',
+      'dist',
+      '--module',
+      'esnext',
+      sourceFile,
+    ],
+    { cwd: project, env },
+  );
   const sharedSource = 'export const n: number = 1;';
   write('gitnexus-shared/src/index.ts', sharedSource);
   const shared = transformSync(sharedSource, {
@@ -260,6 +269,28 @@ it('maps the standalone and bundled worker branches following a rewritten import
   expect(outcomes.get(body.indexOf('10'))).toBe(true);
   expect(outcomes.get(body.indexOf('20'))).toBe(true);
   expect(outcomes.get(body.indexOf('30'))).toBe(false);
+
+  // Exercise the gate too. The standalone run takes the first true arm, the
+  // worker takes the second, and neither takes the third.
+  const point = (text: string) => ({ start: { line: 1, column: body.indexOf(text) } });
+  const branchMap = [1, 2, 3].map((side) => ({
+    type: 'cond-expr',
+    loc: point(`side === ${side}`),
+    locations: [point(`${side}0`), point(`${side}1`)],
+  }));
+  write(
+    'vitest.json',
+    JSON.stringify({
+      [path.join(project, sourceFile)]: { branchMap, b: branchMap.map(() => [0, 0]) },
+    }),
+  );
+  const misses = branchMap.flatMap((_, id) => [`1,${id},0,0`, `1,${id},1,0`]);
+  write(cliReport, lcov('gitnexus/' + sourceFile, [1], misses));
+  expect(check(true, false, true, ['gitnexus/source.json'])).toMatchObject({
+    status: 0,
+    stdout: expect.stringContaining('6/7 line and branch hits'),
+  });
+
   const fallback = 'dist/core/ingestion/workers/parse-worker.js';
   write('gitnexus/' + fallback, "import '../../../worker.mjs';");
   runWorker(bundled, 'mixed');

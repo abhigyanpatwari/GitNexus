@@ -7,6 +7,7 @@ on:
     paths:
       - '.claude/skills/gitnexus-*/**'
       - '.claude/skills/gitnexus/**'
+      - '.claude/skills/pr-tri-review/**'
       - 'gitnexus/skills/**'
       - 'gitnexus-claude-plugin/skills/**'
       - 'gitnexus-cursor-integration/skills/**'
@@ -20,6 +21,7 @@ on:
     paths:
       - '.claude/skills/gitnexus-*/**'
       - '.claude/skills/gitnexus/**'
+      - '.claude/skills/pr-tri-review/**'
       - 'gitnexus/skills/**'
       - 'gitnexus-claude-plugin/skills/**'
       - 'gitnexus-cursor-integration/skills/**'
@@ -51,6 +53,8 @@ jobs:
           node-version: '22'
           cache: npm
           cache-dependency-path: gitnexus/package-lock.json
+      - name: Test the tri-review helper offline
+        run: node --test .claude/skills/pr-tri-review/scripts/review.test.mjs
       - name: Install gitnexus
         run: npm ci
         working-directory: gitnexus

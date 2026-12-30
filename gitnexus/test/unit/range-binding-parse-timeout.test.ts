@@ -72,6 +72,7 @@ func main() {
 
     const goodParsed = parse(goScopeResolver as unknown as ResolverLike, good, 'good.go');
     const badParsed = parse(goScopeResolver as unknown as ResolverLike, bad, 'bad.go');
+    const indexes = finalizeScopeModel([badParsed, goodParsed]);
     const fileContents = new Map<string, string>([
       ['good.go', good],
       ['bad.go', bad],
@@ -85,7 +86,7 @@ func main() {
     // isolated hook-level test does not run, so it would be undefined either way.
     process.env.GITNEXUS_PARSE_TIMEOUT_MS = '1';
     expect(() =>
-      populateGoRangeBindings([badParsed, goodParsed], finalizeScopeModel([]), { fileContents }),
+      populateGoRangeBindings([badParsed, goodParsed], indexes, { fileContents }),
     ).not.toThrow();
   });
 

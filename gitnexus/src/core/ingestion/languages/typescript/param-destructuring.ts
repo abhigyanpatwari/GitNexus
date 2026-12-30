@@ -248,11 +248,11 @@ function inlineProperty(node: SyntaxNode, key: string) {
   );
 }
 
-function declaredFieldType(
+function declaredFieldAnnotation(
   field: DestructuredParamField,
   annotation: SyntaxNode,
   defaulted: boolean,
-): FieldType | undefined {
+) {
   let node: SyntaxNode | null = annotation;
   let consumed = 0;
   let optional = false;
@@ -267,7 +267,17 @@ function declaredFieldType(
     consumed++;
     if (optional && consumed < field.path.length) return undefined;
   }
-  if (!node) return undefined;
+  return node ? { node, consumed, optional, leafDefaulted } : undefined;
+}
+
+function declaredFieldType(
+  field: DestructuredParamField,
+  annotation: SyntaxNode,
+  defaulted: boolean,
+): FieldType | undefined {
+  const evidence = declaredFieldAnnotation(field, annotation, defaulted);
+  if (!evidence) return;
+  const { node, consumed, optional, leafDefaulted } = evidence;
   const spelling = optional ? node.text + ' | undefined' : node.text;
   const name = normalizeDestructureParamType(
     spelling,
@@ -275,6 +285,42 @@ function declaredFieldType(
     consumed === field.path.length,
   );
   return name ? { name, consumed, anchor: node } : undefined;
+}
+
+/** Count commas in the binding pattern, including elisions. A spread
+ * or optional slot cannot prove a single definite element type. */
+function* tupleParameterElements(pattern: SyntaxNode, tuple: SyntaxNode) {
+  if (tuple.type !== 'tuple_type') return;
+  const elements = tuple.namedChildren.filter((item) => item.type !== 'comment');
+  let index = 0;
+  for (const child of pattern.children) {
+    if (child.type === ',') index++;
+    if (child.type !== 'identifier') continue;
+    const element = elements[index];
+    if (!element || element.type === 'rest_type') return;
+    if (element.type === 'optional_type' || element.type === 'optional_parameter') continue;
+    const type =
+      element.type === 'required_parameter'
+        ? element.childForFieldName('type')?.lastNamedChild
+        : element;
+    if (type) yield { local: child, type };
+  }
+}
+
+/** Keep the declared syntax for assignment narrowing. Never use the name
+ * on the source side of a renamed binding as the local parameter. */
+export function* typedParameterElements(parameter: SyntaxNode) {
+  const pattern = parameter.childForFieldName('pattern');
+  const type = parameter.childForFieldName('type')?.lastNamedChild;
+  if (!pattern || !type) return;
+  if (pattern.type === 'identifier') yield { local: pattern, type };
+  if (pattern.type === 'array_pattern') yield* tupleParameterElements(pattern, type);
+  if (pattern.type !== 'object_pattern') return;
+  for (const field of collectObjectPatternFields(pattern)) {
+    const fact = declaredFieldAnnotation(field, type, false);
+    if (fact && !fact.optional && fact.consumed === field.path.length)
+      yield { local: field.localNode, type: fact.node };
+  }
 }
 
 /** `undefined`, `void 0` and parenthesised forms: a value that takes the binding default. */
@@ -320,9 +366,20 @@ function inferredFieldType(
   return undefined;
 }
 
+function emitDestructuredParams(param: SyntaxNode, out: CaptureMatch[]): void {
+  for (const { local, type } of typedParameterElements(param)) {
+    const name = normalizeDestructureParamType(type.text, false, true);
+    if (name) emitDirectParamBinding(canonicalTypeScriptName(local.text), name, local, out);
+  }
+}
+
 export function synthesizeTsDestructuredParamBindings(root: SyntaxNode, out: CaptureMatch[]): void {
   const emit = createParamFieldEmitter(out);
   for (const param of root.descendantsOfType('required_parameter')) {
+    if (param.childForFieldName('pattern')?.type === 'array_pattern') {
+      emitDestructuredParams(param, out);
+      continue;
+    }
     const pattern = objectPattern(param);
     if (!pattern) continue;
     const type = param.childForFieldName('type')?.lastNamedChild;

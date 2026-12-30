@@ -10,7 +10,15 @@ import {
   warnIfNpm11NpxRisk,
   NPX_REF,
 } from '../../src/cli/resolve-invocation.js';
-import { readFileSync, mkdtempSync, writeFileSync, chmodSync, rmSync } from 'node:fs';
+import {
+  readFileSync,
+  mkdtempSync,
+  writeFileSync,
+  chmodSync,
+  rmSync,
+  mkdirSync,
+  symlinkSync,
+} from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import os from 'node:os';
@@ -365,6 +373,10 @@ describe('resolve-analyze-cmd.cjs (canonical invocation resolver)', () => {
 });
 
 describe('warnIfNpm11NpxRisk (#1939 npm-11 nudge)', () => {
+  beforeEach(() => {
+    vi.stubEnv('PATH', '');
+  });
+
   afterEach(() => {
     vi.clearAllMocks();
     vi.unstubAllEnvs();
@@ -383,6 +395,58 @@ describe('warnIfNpm11NpxRisk (#1939 npm-11 nudge)', () => {
     mockedExec.mockReturnValue('11.5.2\n');
     expect(getNpmMajorVersion()).toBe(11);
   });
+
+  it.skipIf(process.platform === 'win32')(
+    'reads a direct npm installation and probes wrappers or unrecognized packages',
+    () => {
+      const dir = mkdtempSync(path.join(os.tmpdir(), 'npm version '));
+      const manifest = path.join(dir, 'npm', 'package.json');
+      const cli = path.join(dir, 'npm', 'bin', 'npm-cli.js');
+      const bin = path.join(dir, 'npm-bin');
+      const pkg = { name: 'npm', version: '12.1.0', bin: { npm: 'bin/npm-cli.js' } };
+      try {
+        mkdirSync(path.dirname(cli), { recursive: true });
+        mkdirSync(bin);
+        writeFileSync(cli, '#!/usr/bin/env node\n', { mode: 0o755 });
+        symlinkSync(cli, path.join(bin, 'npm'));
+        vi.stubEnv('PATH', bin);
+        mockedExec.mockReturnValue('10.9.0\n');
+        writeFileSync(manifest, JSON.stringify(pkg));
+        expect(getNpmMajorVersion()).toBe(12);
+        expect(mockedExec).not.toHaveBeenCalled();
+
+        // The OS cannot enter the missing directory, even though path.join would remove it.
+        vi.stubEnv('PATH', `${dir}/missing/../npm-bin`);
+        expect(getNpmMajorVersion()).toBe(10);
+        vi.stubEnv('PATH', bin);
+
+        for (const invalid of [
+          '{',
+          JSON.stringify({ ...pkg, name: 'shim' }),
+          JSON.stringify({ ...pkg, version: 'unknown' }),
+          JSON.stringify({ ...pkg, description: 'x'.repeat(64 * 1024) }),
+        ]) {
+          writeFileSync(manifest, invalid);
+          expect(getNpmMajorVersion()).toBe(10);
+        }
+        rmSync(manifest);
+        expect(getNpmMajorVersion()).toBe(10);
+        const linkedManifest = path.join(dir, 'linked.json');
+        writeFileSync(linkedManifest, JSON.stringify(pkg));
+        symlinkSync(linkedManifest, manifest);
+        expect(getNpmMajorVersion()).toBe(10);
+        rmSync(manifest);
+        const shim = path.join(dir, 'shims');
+        mkdirSync(shim);
+        writeFileSync(path.join(shim, 'npm'), '#!/bin/sh\n', { mode: 0o755 });
+        writeFileSync(manifest, JSON.stringify(pkg));
+        vi.stubEnv('PATH', shim + path.delimiter + bin);
+        expect(getNpmMajorVersion()).toBe(10);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 
   it('handles edge npm --version output (pre-release / empty / non-numeric)', () => {
     mockedExec.mockReturnValue('12.0.0-pre\n');

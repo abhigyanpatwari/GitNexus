@@ -20,7 +20,8 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
       ['var items = guests', '[Guest]', 'parameter-annotation'],
       ['let items: [Guest] = guests', '[Guest]', 'annotation'],
       ['let items = Box()', 'Box', 'constructor-inferred'],
-      ['let items = { () -> [Guest] in guests }()', '', 'annotation'],
+      // The unresolved shadow keeps the same sentinel used by indexed array bindings.
+      ['let items = { () -> [Guest] in guests }()', '?', 'annotation'],
     ])('%s binds items only after the declaration', (declaration, shadowType, sourceKind) => {
       const source = `func f(_ items: [Item], _ guests: [Guest]) {\n    ${declaration}\n    items[0].marker()\n}\n`;
       const parsed = extractParsedFile(swiftProvider, source, 'shadow.swift', () => {});

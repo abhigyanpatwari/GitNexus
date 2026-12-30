@@ -12,16 +12,10 @@
  * flags) and `analyze-config.ts` (which maps `.gitnexusrc` keys onto them)
  * need it, and `analyze.ts` already imports the config loader — a type import
  * back the other way put the two files, plus `core/run-analyze.ts`, in an
- * import cycle. `analyze.ts` re-exports the type for existing importers.
+ * import cycle. Import this type directly from this module.
  */
 import type { RouteFrameworkAlias } from '../core/ingestion/language-provider.js';
-
-const instructionFiles = ['AGENTS.md', 'CLAUDE.md'] as const;
-export type InstructionFile = (typeof instructionFiles)[number];
-
-export function selectedInstructionFiles(selected?: InstructionFile): InstructionFile[] {
-  return instructionFiles.filter((name) => selected === undefined || name === selected);
-}
+import type { InstructionFile } from '../instructions/instruction-files.js';
 
 export interface AnalyzeOptions {
   /** Keep this repository current with serialized incremental refreshes. */
@@ -47,6 +41,10 @@ export interface AnalyzeOptions {
    * already present in the index even when `--embeddings` is omitted.
    */
   dropEmbeddings?: boolean;
+  /** Read source files and repository configuration from this linked worktree. */
+  sourceWorktree?: string;
+  /** Publish the graph now and let an independent embedding worker fill it. */
+  deferEmbeddings?: boolean;
   skills?: boolean;
   verbose?: boolean;
   /** Skip AGENTS.md and CLAUDE.md gitnexus block updates. */

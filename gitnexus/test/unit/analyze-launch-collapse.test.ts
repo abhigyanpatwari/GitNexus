@@ -31,7 +31,6 @@ const H = vi.hoisted(() => {
     forkMock: vi.fn(),
     STORAGE_PATH,
     REPO_PATH: '/tmp/gitnexus-test-repo',
-    METADATA_FILE: 'gitnexus.json',
     // When false, the finalization gate sees no fresh index (timeout / lock-hold tests).
     settleOk: true,
     requireStoragePath: vi.fn(async () => STORAGE_PATH),
@@ -53,6 +52,7 @@ vi.mock('../../src/core/analysis-host-resources.js', async () => {
     await import('../../src/core/analysis-resource-budget.js');
   return {
     analysisMayEmbed: async () => false,
+    analysisMayExportLegacyVectors: async () => false,
     analysisSupervisorReservation: () => 192 * 1024 ** 2,
     resolveHostAnalysisResources: () =>
       resolveAnalysisResourceBudget({
@@ -62,10 +62,6 @@ vi.mock('../../src/core/analysis-host-resources.js', async () => {
       }),
   };
 });
-
-vi.mock('../../src/storage/repo-manager.js', () => ({
-  INDEX_METADATA_FILE: H.METADATA_FILE,
-}));
 
 vi.mock('../../src/storage/storage-resolver.js', () => ({
   ANALYZE_STORAGE_REQUIREMENTS: { allowedStates: ['missing', 'empty', 'owned'] },
@@ -95,7 +91,7 @@ import { createLaunchAnalysisWorker } from '../../src/server/analyze-launch.js';
 import { JobManager } from '../../src/server/analyze-job.js';
 import { projectAnalyzeResultForIpc } from '../../src/server/analyze-worker-ipc.js';
 import type { AnalyzeResult } from '../../src/core/run-analyze.js';
-import type { CompleteMessage } from '../../src/server/analyze-worker.js';
+import type { CompleteMessage } from '../../src/core/analyze-worker-protocol.js';
 
 const REPO_NAME = 'collapse-fixture';
 

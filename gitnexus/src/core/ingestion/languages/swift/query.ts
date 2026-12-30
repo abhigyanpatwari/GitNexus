@@ -91,6 +91,10 @@ const SWIFT_SCOPE_QUERY = `
 ;; init has no name field — captures.ts synthesizes @declaration.name = "init".
 (init_declaration) @declaration.constructor
 
+;; subscript (#4461): captures.ts turns the ones a plain \`x[0]\` can select into a
+;; \`subscript\` method def carrying the element type, and drops the rest.
+(subscript_declaration) @declaration.subscript
+
 (property_declaration
   name: (pattern
     bound_identifier: (simple_identifier) @declaration.name)) @declaration.property
@@ -159,8 +163,16 @@ const SWIFT_SCOPE_QUERY = `
     (call_expression
       (simple_identifier) @type-binding.type))) @type-binding.constructor
 
-;; ── Optional binding anchors: if-let / guard-let. In tree-sitter-swift
-;; 0.7.1 these are if_statement / guard_statement with a flat shape — a
+(property_declaration
+  name: (pattern
+    bound_identifier: (simple_identifier) @type-binding.name)
+  value: (try_expression
+    (await_expression
+      (call_expression
+        (simple_identifier) @type-binding.type)))) @type-binding.constructor
+
+;; ── Optional binding anchors for if, guard and while. In tree-sitter-swift
+;; 0.7.1 these statements have a flat shape — a
 ;; \`bound_identifier:\` field for the name plus separate \`condition:\`
 ;; children (one of which is the bound value expression). A static .scm
 ;; pattern can't pair the name with the value across those sibling
@@ -171,6 +183,8 @@ const SWIFT_SCOPE_QUERY = `
 (if_statement
   bound_identifier: (simple_identifier)) @optional.binding
 (guard_statement
+  bound_identifier: (simple_identifier)) @optional.binding
+(while_statement
   bound_identifier: (simple_identifier)) @optional.binding
 
 ;; NOTE: parameter-type bindings (\`func f(u: User)\`) and function
@@ -203,6 +217,12 @@ const SWIFT_SCOPE_QUERY = `
   (additive_expression
     rhs: (simple_identifier) @reference.name)
   (call_suffix)) @reference.additive-call
+
+;; A repeated postfix operator can make the grammar split a member call
+;; after the subscript. The emitter checks the preceding operand and spacing.
+(call_expression
+  (prefix_expression "." target: (simple_identifier) @reference.name)
+  (call_suffix)) @reference.repeated-element
 
 ;; Exact identity for \`let lhs = callee()\`. The call-expression anchor is
 ;; byte-identical to @reference.call.free / member for downstream position join.

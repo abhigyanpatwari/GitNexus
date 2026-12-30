@@ -148,7 +148,10 @@ export class DiskBackedScopeTree implements ScopeTree, ReadonlyMap<ScopeId, Scop
   private readonly maxResidentShards: number;
   /** Decoded shards, most-recently-used last (Map preserves insertion order). */
   private readonly lru = new Map<string, ScopeShard>();
-  private readonly liveTypeBindings = new Map<ScopeId, Scope['typeBindings']>();
+  private readonly liveTypeBindings = new Map<
+    ScopeId,
+    Pick<Scope, 'typeBindings' | 'typeBindingTakeovers'>
+  >();
 
   constructor(
     storagePath: string,
@@ -206,7 +209,13 @@ export class DiskBackedScopeTree implements ScopeTree, ReadonlyMap<ScopeId, Scop
 
   /** Register before the first read so later inference is visible across shard evictions. */
   retainTypeBindings(scope: Scope): void {
-    this.liveTypeBindings.set(scope.id, scope.typeBindings);
+    this.liveTypeBindings.set(scope.id, {
+      typeBindings: scope.typeBindings,
+      // Call-result inference also writes a takeover's fact (#4483).
+      ...(scope.typeBindingTakeovers !== undefined
+        ? { typeBindingTakeovers: scope.typeBindingTakeovers }
+        : {}),
+    });
   }
 
   has(id: ScopeId): boolean {
@@ -262,8 +271,8 @@ export class DiskBackedScopeTree implements ScopeTree, ReadonlyMap<ScopeId, Scop
       const byId = new Map<ScopeId, Scope>();
       for (let i = 0; i < fileScopes.length; i++) {
         const scope = fileScopes[i];
-        const typeBindings = this.liveTypeBindings.get(scope.id);
-        if (typeBindings !== undefined) fileScopes[i] = { ...scope, typeBindings };
+        const live = this.liveTypeBindings.get(scope.id);
+        if (live !== undefined) fileScopes[i] = { ...scope, ...live };
         byId.set(scope.id, fileScopes[i]);
       }
       decoded = { scopes: fileScopes, byId };

@@ -24,10 +24,8 @@ import { resolveAnalysisFeatureVersions } from '../../src/core/analysis-features
 import { ANALYSIS_FEATURES } from '../../src/core/analysis-feature-registry.js';
 import { contentRetentionFromEnvironment } from '../../src/core/content-retention.js';
 import { getSearchFTSCjkSegmentation } from '../../src/core/search/cjk-segmentation.js';
-import {
-  resolveProcessDetectionBudget,
-  toProcessDetectionStamp,
-} from '../../src/core/ingestion/process-detection-budget.js';
+import { resolveProcessDetectionBudget } from '../../src/core/ingestion/process-detection-budget.js';
+import { processCoverageFor } from '../helpers/process-coverage.js';
 
 /** Whether a run may skip the writable probe: the evaluator's verdict is not a known write. */
 const shouldSkipWritablePreflight = (
@@ -53,6 +51,7 @@ const upToDateMeta = (overrides: Record<string, unknown> = {}) => ({
   lastCommit: 'abc123',
   schemaFingerprint: SCHEMA_FINGERPRINT,
   analysisFeatures: resolveAnalysisFeatureVersions(ANALYSIS_FEATURES, []),
+  ...processCoverageFor(),
   ...overrides,
 });
 
@@ -123,6 +122,21 @@ describe('shouldSkipWritablePreflight', () => {
 
   it('skips when commit matches AND schema fingerprint matches the current build', () => {
     expect(shouldSkipWritablePreflight(upToDateMeta(), 'abc123', { force: false })).toBe(true);
+  });
+
+  it('rebuilds legacy indexes with no certified process coverage', () => {
+    const legacy = {
+      ...upToDateMeta(),
+      processDetection: undefined,
+      processGraphGeneration: undefined,
+    };
+    expect(shouldSkipWritablePreflight(legacy, 'abc123', {})).toBe(false);
+
+    const stale = {
+      ...upToDateMeta(),
+      processGraphGeneration: { version: 1 as const, id: 'b'.repeat(32) },
+    };
+    expect(shouldSkipWritablePreflight(stale, 'abc123', {})).toBe(false);
   });
 
   it('probes when --pdg is enabled on a matching commit and schema', () => {
@@ -380,9 +394,7 @@ describe.skipIf(posixRoot)(
         const budget = resolveProcessDetectionBudget({ maxProcessTraceDepth: 4 }, {});
         await fs.writeFile(
           path.join(storageDir, 'gitnexus.json'),
-          JSON.stringify(
-            upToDateMeta({ lastCommit: head, processDetection: toProcessDetectionStamp(budget) }),
-          ),
+          JSON.stringify(upToDateMeta({ lastCommit: head, ...processCoverageFor(budget) })),
         );
         await makeReadOnly(storageDir);
         const preflight = (processDetectionBudget?: typeof budget) =>
@@ -409,10 +421,10 @@ describe.skipIf(posixRoot)(
         const storageDir = path.join(repo, '.gitnexus');
         await fs.mkdir(storageDir);
         const budget = resolveProcessDetectionBudget({}, {});
-        const stamp = toProcessDetectionStamp(budget);
+        const processCoverage = processCoverageFor(budget);
         await fs.writeFile(
           path.join(storageDir, 'gitnexus.json'),
-          JSON.stringify(upToDateMeta({ lastCommit: head, branch, processDetection: stamp })),
+          JSON.stringify(upToDateMeta({ lastCommit: head, branch, ...processCoverage })),
         );
         await makeReadOnly(storageDir);
         const preflight = (label: string) =>
@@ -561,9 +573,47 @@ describe('hasRetainedAnalysisWork', () => {
     await fs.writeFile(path.join(root, 'branches', 'feature', 'analysis-publication.json'), '{}');
     expect(await hasRetainedAnalysisWork(root)).toBe(true);
   });
+
+  it('treats a present source-worktree pin as retained work without shareWith', async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'gx-retained-'));
+    tempRoots.push(root);
+    const branch = path.join(root, 'branches', 'feature');
+    await fs.mkdir(branch, { recursive: true });
+    await fs.writeFile(path.join(branch, 'meta.json'), JSON.stringify({ repoPath: root }));
+    expect(await hasRetainedAnalysisWork(root)).toBe(true);
+    expect(await hasRetainedAnalysisWork(root, { shareWith: 'other' })).toBe(false);
+  });
+
+  it('detects retained embedding metadata on the root slot', async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'gx-retained-'));
+    tempRoots.push(root);
+    await fs.writeFile(path.join(root, 'meta.json'), JSON.stringify({ embeddingDeferred: true }));
+    expect(await hasRetainedAnalysisWork(root)).toBe(true);
+  });
 });
 
 describe('preflightAnalyzeStorage', () => {
+  it('uses the destination commit when an optional source path is empty', async () => {
+    const { repo, head } = commitRepo('gx-empty-source-');
+    const git = await import('../../src/storage/git.js');
+    const readCommit = vi.spyOn(git, 'getCurrentCommit');
+    try {
+      await fs.mkdir(path.join(repo, '.gitnexus'));
+      await fs.writeFile(
+        path.join(repo, '.gitnexus', 'gitnexus.json'),
+        JSON.stringify(upToDateMeta({ lastCommit: head })),
+      );
+      await preflightAnalyzeStorage(
+        repo,
+        { repoHasGit: true, sourceWorktree: '' },
+        { options: {} },
+      );
+      expect(readCommit).toHaveBeenCalledWith(repo);
+    } finally {
+      readCommit.mockRestore();
+    }
+  });
+
   it('probes the branch slot as well as the flat slot when the run writes', async () => {
     const { repo } = commitRepo('gx-branch-probe-');
     // A flat slot owned by another branch places `feature` in its own branch slot.
@@ -579,5 +629,70 @@ describe('preflightAnalyzeStorage', () => {
         { options: { force: true } },
       ),
     ).resolves.toBeUndefined();
+  });
+});
+
+describe('resolveAnalyzePreflightDirs retained local storage', () => {
+  it('keeps previous local storage when shareWith resolves but local has retained work', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'hit231-'));
+    const home = path.join(root, 'home');
+    await fs.mkdir(home, { recursive: true });
+    vi.stubEnv('GITNEXUS_HOME', home);
+    vi.stubEnv('GITNEXUS_STORAGE_PATH', '');
+
+    const repo = path.join(root, 'repo');
+    await fs.mkdir(repo, { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    execFileSync('git', ['config', 'user.email', 't@t.com'], { cwd: repo });
+    execFileSync('git', ['config', 'user.name', 't'], { cwd: repo });
+    await fs.writeFile(path.join(repo, 'a.ts'), 'export const a=1;\n');
+    execFileSync('git', ['add', '.'], { cwd: repo });
+    execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repo });
+
+    const prev = path.join(root, 'prev-storage');
+    await fs.mkdir(prev, { recursive: true });
+    await fs.writeFile(
+      path.join(prev, 'meta.json'),
+      JSON.stringify({
+        repoPath: repo,
+        indexedAt: '',
+        lastCommit: 'x',
+        embeddingDeferred: true,
+        graphGeneration: { version: 1, id: 'a'.repeat(32), coveredContent: 'b'.repeat(64) },
+      }),
+    );
+    vi.stubEnv('GITNEXUS_STORAGE_PATH', prev);
+
+    const storeRoot = path.join(home, 'stores', 'mystore');
+    const targetSlot = path.join(storeRoot, 'checkouts', 'targetslot');
+    await fs.mkdir(targetSlot, { recursive: true });
+    await fs.writeFile(
+      path.join(home, 'registry.json'),
+      JSON.stringify({
+        version: 2,
+        repos: [
+          {
+            name: 'target',
+            repoPath: path.join(root, 'target'),
+            storagePath: targetSlot,
+            lastIndexedAt: '2024-01-01T00:00:00.000Z',
+          },
+        ],
+      }),
+    );
+    const targetRepo = path.join(root, 'target');
+    await fs.mkdir(targetRepo, { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: targetRepo });
+    execFileSync('git', ['config', 'user.email', 't@t.com'], { cwd: targetRepo });
+    execFileSync('git', ['config', 'user.name', 't'], { cwd: targetRepo });
+    await fs.writeFile(path.join(targetRepo, 'a.ts'), 'export const a=1;\n');
+    execFileSync('git', ['add', '.'], { cwd: targetRepo });
+    execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: targetRepo });
+
+    const res = await resolveAnalyzePreflightDirs(repo, { shareWith: 'target' });
+    expect(res.storagePath).toBe(prev);
+    expect(res.sharedStore).toBeUndefined();
+
+    await fs.rm(root, { recursive: true, force: true });
   });
 });

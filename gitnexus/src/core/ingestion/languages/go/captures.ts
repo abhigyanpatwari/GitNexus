@@ -11,12 +11,20 @@ import { computeGoCallArity, computeGoDeclarationArity } from './arity-metadata.
 import { recordGoConstantCaptures } from './constant-captures.js';
 import { splitGoImportStatement } from './import-decomposer.js';
 import { synthesizeGoReceiverBinding } from './receiver-binding.js';
-import { addGoTypeNameClaims, goFunctionTypeNameClaims } from './local-type-claims.js';
-import { synthesizeGoTypeBindings, extractSimpleTypeNameText } from './type-binding.js';
+import { addGoTypeNameClaims } from './local-type-claims.js';
+import {
+  synthesizeGoTypeBindings,
+  extractSimpleTypeNameText,
+  goTypeSwitchClauseNames,
+  goVarInitializers,
+} from './type-binding.js';
+import { collectGoLocalNameClaims } from './local-name-claims.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
+import { goIndexOperand } from './index-operand.js';
+import { captureGoIndexChain } from './index-call-result.js';
 
 /** Range for a capture that marks no source span. */
 const ZERO_RANGE = Object.freeze({ startLine: 0, startCol: 0, endLine: 0, endCol: 0 });
@@ -72,15 +80,21 @@ const GO_CALLABLE_CAPTURE_OPTIONS = {
   // review). A length mismatch (multi-return call RHS) recognizes the node
   // but emits nothing.
   extractAssignment: (node: SyntaxNode) => {
-    if (node.type !== 'short_var_declaration' && node.type !== 'assignment_statement') {
-      return undefined;
+    let destinations: readonly SyntaxNode[];
+    let sources: readonly SyntaxNode[];
+    if (node.type === 'var_spec') {
+      const spec = goVarInitializers(node);
+      destinations = spec.names;
+      sources = spec.values;
+    } else {
+      if (node.type !== 'short_var_declaration' && node.type !== 'assignment_statement')
+        return undefined;
+      const left = node.childForFieldName('left');
+      const right = node.childForFieldName('right');
+      if (left?.type !== 'expression_list' || right?.type !== 'expression_list') return undefined;
+      destinations = left.namedChildren;
+      sources = right.namedChildren;
     }
-    const left = node.childForFieldName('left');
-    const right = node.childForFieldName('right');
-    if (left === null || right === null) return undefined;
-    if (left.type !== 'expression_list' || right.type !== 'expression_list') return undefined;
-    const destinations = left.namedChildren.filter((child): child is SyntaxNode => child !== null);
-    const sources = right.namedChildren.filter((child): child is SyntaxNode => child !== null);
     if (destinations.length <= 1 && sources.length <= 1) return undefined;
     if (destinations.length !== sources.length) return [];
     return destinations.map((destination, index) => ({ destination, source: sources[index]! }));
@@ -123,6 +137,8 @@ export function emitGoScopeCaptures(
 
   const rawMatches = getGoScopeQuery().matches(tree.rootNode);
   const out: CaptureMatch[] = [];
+  const nameClaims = collectGoLocalNameClaims(tree.rootNode);
+  const clauseNames = goTypeSwitchClauseNames(tree.rootNode);
 
   for (const m of rawMatches) {
     const grouped: Record<string, Capture> = {};
@@ -142,6 +158,27 @@ export function emitGoScopeCaptures(
     }
     if (Object.keys(grouped).length === 0) continue;
 
+    // A block's local declarations own their names from the end of their
+    // specs only; see `collectGoLocalNameClaims`.
+    const claimScopeNode =
+      nodeMap['@scope.function'] ??
+      nodeMap['@scope.block'] ??
+      nodeMap['@scope.module'] ??
+      nodeMap['@scope.class'];
+    if (claimScopeNode)
+      addGoTypeNameClaims(grouped, claimScopeNode, nameClaims.get(claimScopeNode.id));
+    // A type-switch clause without a single type declares the switch's name
+    // with the guard's type; see `goTypeSwitchClauseNames`.
+    const clauseNode = nodeMap['@scope.block'];
+    const declared = clauseNode === undefined ? undefined : clauseNames.get(clauseNode.id);
+    if (clauseNode !== undefined && declared !== undefined) {
+      grouped['@scope.lexical-names'] = syntheticCapture(
+        '@scope.lexical-names',
+        clauseNode,
+        JSON.stringify(declared),
+      );
+    }
+
     if (grouped['@import.statement'] !== undefined) {
       // The captured node is the `import_spec`; the original code preferred its
       // enclosing `import_declaration` ONLY when that ancestor shares the exact
@@ -153,15 +190,6 @@ export function emitGoScopeCaptures(
         out.push(...splitGoImportStatement(importNode));
         continue;
       }
-    }
-
-    addGoTypeNameClaims(grouped, nodeMap['@scope.module'] ?? nodeMap['@scope.block']);
-    const typeSpec = nodeMap['@scope.class'];
-    if (typeSpec) {
-      // Type declarations and functions share the type_parameters grammar.
-      // Either can shadow a file import throughout its body.
-      const claims = goFunctionTypeNameClaims(typeSpec);
-      if (claims) grouped[claims.name] = claims;
     }
 
     if (grouped['@scope.function'] !== undefined) {
@@ -176,8 +204,6 @@ export function emitGoScopeCaptures(
           ? scopeNode
           : null;
       if (fnNode !== null) {
-        const claims = goFunctionTypeNameClaims(fnNode);
-        if (claims) grouped[claims.name] = claims;
         const receiver = synthesizeGoReceiverBinding(fnNode);
         if (receiver !== null) out.push(receiver);
       }
@@ -233,7 +259,9 @@ export function emitGoScopeCaptures(
       // instead of re-parsing the receiver's source text. Self-gating: a
       // non-call match, an absent receiver, or a chain with no nameable base
       // all leave `grouped` untouched.
-      synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+      const receiver = nodeMap['@reference.receiver'];
+      captureGoIndexChain(grouped, receiver);
+      synthesizeReceiverChainCapture(grouped, receiver, undefined, goIndexOperand);
       out.push(grouped);
       continue;
     }
@@ -246,13 +274,11 @@ export function emitGoScopeCaptures(
       nodeMap['@reference.call.member'] ??
       nodeMap['@reference.call.constructor'];
     if (callNode !== undefined && grouped['@reference.arity'] === undefined) {
-      if (callNode.type === 'call_expression' || callNode.type === 'composite_literal') {
-        grouped['@reference.arity'] = syntheticCapture(
-          '@reference.arity',
-          callNode,
-          String(computeGoCallArity(callNode)),
-        );
-      }
+      grouped['@reference.arity'] = syntheticCapture(
+        '@reference.arity',
+        callNode,
+        String(computeGoCallArity(callNode)),
+      );
     }
 
     // Mark — do NOT drop — the read site on a member call's callee.
@@ -288,13 +314,15 @@ export function emitGoScopeCaptures(
     // instead of re-parsing the receiver's source text. Self-gating: a
     // non-call match, an absent receiver, or a chain with no nameable base
     // all leave `grouped` untouched.
-    synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+    const receiver = nodeMap['@reference.receiver'];
+    captureGoIndexChain(grouped, receiver);
+    synthesizeReceiverChainCapture(grouped, receiver, undefined, goIndexOperand);
     out.push(grouped);
   }
 
   // Layer on type-binding synthesis (new/make/qualified composite literal)
   recordGoConstantCaptures(_filePath, tree.rootNode);
-  const synthesized = synthesizeGoTypeBindings(tree.rootNode);
+  const synthesized = synthesizeGoTypeBindings(tree.rootNode, _filePath);
   out.push(...synthesized);
 
   // Synthesize typeBindings for struct fields so compound receiver
@@ -533,11 +561,11 @@ function isRawMultiAssignTypeBinding(nodeMap: Record<string, SyntaxNode>): boole
 
   // These tags are captured directly ON the short_var_declaration, so the
   // captured node IS what the original findNodeAtRange(root, range,
-  // 'short_var_declaration') re-derived. The var_declaration (var-form)
-  // variants — @type-binding.assertion (`var x = e.(T)`) and
-  // @type-binding.call-return (`var x = Func()`) — anchor on a var_declaration
-  // instead; the old range+type lookup found no short_var_declaration at that
-  // range and returned null -> false, which this type guard reproduces exactly.
+  // 'short_var_declaration') re-derived. The var-form variants —
+  // @type-binding.assertion (`var x = e.(T)`) and @type-binding.call-return
+  // (`var x = Func()`) — anchor on a var_spec instead; the old range+type
+  // lookup found no short_var_declaration at that range and returned null ->
+  // false, which this type guard reproduces exactly.
   if (anchor.type !== 'short_var_declaration') return false;
   const node = anchor;
   const lhs = node.childForFieldName('left');
