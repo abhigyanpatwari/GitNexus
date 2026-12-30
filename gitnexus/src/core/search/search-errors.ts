@@ -33,7 +33,8 @@ export function classifySemanticSearchError(err: unknown): string {
   ) {
     return 'network-error';
   }
-  if (/unverified|coverage does not match|vector dimensions/i.test(msg)) {
+  if (/query embedding does not match/i.test(msg)) return 'invalid-query-embedding';
+  if (/unverified|coverage does not match/i.test(msg)) {
     return 'publication-unverified';
   }
   if (isBenignMissingTableError(msg)) return 'missing-table';

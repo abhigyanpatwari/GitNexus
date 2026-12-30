@@ -249,6 +249,8 @@ describe('LocalBackend.semanticSearch — missing-stack warning (#2372)', () => 
   it.each([
     ['buffer-pool-exhausted', 'Buffer manager exception: Unable to allocate memory!'],
     ['missing-table', 'Binder exception: Table EmbeddingArtifact does not exist.'],
+    ['invalid-query-embedding', 'Query embedding does not match the published vector dimensions'],
+    ['publication-unverified', 'Published vector identity is unverified'],
     [
       'vector-extension-unavailable',
       'VECTOR extension unavailable and published vectors exceed the exact scan limit',
