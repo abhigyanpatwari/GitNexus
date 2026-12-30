@@ -13,6 +13,7 @@ import path from 'path';
 import { glob, globIterate } from 'glob';
 import { createIgnoreFilter } from '../../config/ignore-service.js';
 import { mapConcurrent } from '../../lib/utils.js';
+import { readFileBufferWithRetry } from '../../lib/read-file-retry.js';
 
 import { logger } from '../logger.js';
 
@@ -325,7 +326,7 @@ export const readFileContents = async (
     relativePaths,
     async (relativePath) => {
       const fullPath = path.join(repoPath, relativePath);
-      const content = await fs.readFile(fullPath, 'utf-8');
+      const content = (await readFileBufferWithRetry(fullPath)).toString('utf-8');
       return { path: relativePath, content };
     },
     { concurrency: READ_CONCURRENCY },
