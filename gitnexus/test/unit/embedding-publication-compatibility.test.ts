@@ -26,7 +26,6 @@ vi.mock('../../src/core/lbug/pool-adapter.js', () => ({
   executeParameterized: mocks.query,
   ensureVectorExtension: vi.fn().mockResolvedValue(false),
   getMaxResidentRepos: () => 5,
-  addPoolCloseListener: () => () => {},
 }));
 vi.mock('../../src/core/lbug/vector-store.js', () => ({ VECTOR_STORE_SCHEMA: 'test-vectors' }));
 vi.mock('../../src/core/platform/capabilities.js', () => ({ getExactScanLimit: () => 100 }));

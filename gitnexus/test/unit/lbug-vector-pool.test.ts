@@ -37,6 +37,8 @@ import {
   closeLbug,
   initLbug,
   isLbugReady,
+  getMaxResidentRepos,
+  pinRepo,
   ensureVectorExtension,
 } from '../../src/core/lbug/pool-adapter.js';
 
@@ -187,5 +189,108 @@ describe('vector pool isolation', () => {
     await expect(initLbug('vectors', target, options)).rejects.toThrow('unfinished native writes');
     expect(mocks.create).not.toHaveBeenCalled();
     expect(await fs.readFile(target + '.wal', 'utf8')).toBe('pending writes');
+  });
+});
+
+describe('adaptive vector reader reservations (#4807)', () => {
+  const mib = 1024 * 1024;
+  const small = { ...options, bufferPoolBytes: 102 * mib, aggregateBudgetBytes: 512 * mib };
+  const large = { ...options, bufferPoolBytes: 204 * mib, aggregateBudgetBytes: 1024 * mib };
+
+  it('serializes size changes with the first open and retains the reservation until the last link closes', async () => {
+    const first = await file('first');
+    const alias = path.join(directory, 'alias');
+    await fs.link(first, alias);
+    let signalStart: () => void;
+    const started = new Promise<void>((resolve) => {
+      signalStart = resolve;
+    });
+    let finish: () => void;
+    const opening = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    mocks.create.mockImplementationOnce(() => ({
+      init: async () => {
+        signalStart();
+        await opening;
+      },
+      close: vi.fn(async () => {}),
+    }));
+    const pending = initLbug(first, first, small);
+    await started;
+    const samePath = initLbug(first, first, large);
+    const otherPath = initLbug(alias, alias, large);
+    finish();
+    await expect(Promise.all([pending, samePath, otherPath])).resolves.toEqual([true, false, true]);
+    expect(mocks.create).toHaveBeenCalledOnce();
+    expect(mocks.create.mock.calls[0][2].bufferPoolBytes).toBe(small.bufferPoolBytes);
+
+    await closeLbug(first);
+    await expect(initLbug(alias, alias, large)).resolves.toBe(false);
+    // The alias must advertise the actual reservation even for strict callers.
+    await expect(
+      initLbug(alias, alias, { ...options, bufferPoolBytes: large.bufferPoolBytes }),
+    ).rejects.toThrow('different resource reservation');
+    await expect(initLbug(alias, alias, { ...large, threads: 3 })).rejects.toThrow(
+      'different resource reservation',
+    );
+    await closeLbug(alias);
+    await initLbug(first, first, large);
+    expect(mocks.create.mock.calls[1][2].bufferPoolBytes).toBe(large.bufferPoolBytes);
+  });
+
+  it('does not charge a failed open or retain its requested size', async () => {
+    const target = await file('vectors');
+    mocks.create.mockImplementationOnce(() => ({
+      init: async () => {
+        throw new Error('native open failed');
+      },
+      close: vi.fn(async () => {}),
+    }));
+    await expect(initLbug(target, target, large)).rejects.toThrow('native open failed');
+    await initLbug(target, target, { ...small, aggregateBudgetBytes: small.bufferPoolBytes });
+    expect(mocks.create.mock.calls[1][2].bufferPoolBytes).toBe(small.bufferPoolBytes);
+  });
+
+  it('counts distinct pinned databases, allows hard links and graph queries, and recovers on release', async () => {
+    const limit = getMaxResidentRepos();
+    const readers = await Promise.all(Array.from({ length: limit }, (_, i) => file(String(i))));
+    const alias = path.join(directory, 'alias');
+    await fs.link(readers[0], alias);
+    const next = await file('next');
+    const releases = [...readers, alias, next].map(pinRepo);
+    try {
+      await Promise.all(readers.map((reader) => initLbug(reader, reader, small)));
+      // The only idle path is the one we need to share. Even after a budget
+      // cut, opening this link requires no additional native reservation.
+      releases[0]();
+      await initLbug(alias, alias, { ...small, aggregateBudgetBytes: small.bufferPoolBytes });
+      await expect(initLbug(next, next, small)).rejects.toThrow('Vector buffer pool');
+      expect(mocks.create).toHaveBeenCalledTimes(limit);
+      await initLbug('graph', await file('graph'));
+      releases[1]();
+      await initLbug(next, next, small);
+      expect(isLbugReady(readers[1])).toBe(false);
+      for (const live of [alias, next, 'graph']) expect(isLbugReady(live)).toBe(true);
+    } finally {
+      for (const release of releases) release();
+    }
+  });
+
+  it('charges actual bytes after a limit reduction and evicts idle readers even below the LRU target', async () => {
+    const first = await file('first');
+    const second = await file('second');
+    const budget = { ...small, aggregateBudgetBytes: large.bufferPoolBytes };
+    const release = pinRepo(first);
+    try {
+      await initLbug(first, first, large);
+      await expect(initLbug(first, first, budget)).resolves.toBe(false);
+      await expect(initLbug(second, second, budget)).rejects.toThrow('Vector buffer pool');
+      expect(mocks.create).toHaveBeenCalledOnce();
+    } finally {
+      release();
+    }
+    await initLbug(second, second, budget);
+    expect(isLbugReady(first)).toBe(false);
   });
 });

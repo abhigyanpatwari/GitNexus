@@ -7,7 +7,6 @@ const mocks = vi.hoisted(() => ({
   selectVectorGeneration: vi.fn(),
   assertOwnedVectorGeneration: vi.fn(),
   effectiveRamBytes: vi.fn(),
-  poolCloseListeners: new Set<(repoId: string) => void>(),
 }));
 
 vi.mock('../../src/core/lbug/pool-adapter.js', async (original) => ({
@@ -16,12 +15,6 @@ vi.mock('../../src/core/lbug/pool-adapter.js', async (original) => ({
   pinRepo: () => () => {},
   executeParameterized: mocks.executeParameterized,
   ensureVectorExtension: mocks.ensureVectorExtension,
-  addPoolCloseListener: (listener: (repoId: string) => void) => {
-    mocks.poolCloseListeners.add(listener);
-    return () => {
-      mocks.poolCloseListeners.delete(listener);
-    };
-  },
 }));
 
 vi.mock('../../src/storage/vector-generation.js', async (original) => ({
@@ -48,14 +41,6 @@ const MIB = 1024 * 1024;
 const GIB = 1024 * MIB;
 
 describe('resolveVectorReaderPoolBytes (#4807)', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    mocks.effectiveRamBytes.mockReturnValue(48 * GIB);
-    mocks.initLbug.mockResolvedValue(true);
-    mocks.assertOwnedVectorGeneration.mockResolvedValue('/tmp/vectors');
-    mocks.ensureVectorExtension.mockResolvedValue(true);
-  });
-
   it('keeps the 64 MiB floor for small indexes', () => {
     expect(resolveVectorReaderPoolBytes(5_000, 384, 16 * GIB)).toBe(MIN_VECTOR_READER_POOL_BYTES);
   });
@@ -93,31 +78,30 @@ describe('resolveVectorReaderPoolBytes (#4807)', () => {
       MIN_VECTOR_READER_POOL_BYTES,
     );
   });
+});
 
-  it('passes dynamically sized bufferPoolBytes bounded by effectiveRamBytes into initLbug', async () => {
-    const identity = {
-      provider: 'http:test',
-      model: 'test-model',
-      dimensions: 1024,
-    };
-    const artifactId = 'a'.repeat(64);
+describe('published vector reader (#4807)', () => {
+  const identity = { provider: 'http:test', model: 'test-model', dimensions: 1024 };
+  const artifactId = 'a'.repeat(64);
+  const embed = vi.fn(async () => new Array(1024).fill(0.1));
+  const search = () =>
+    searchVectorGeneration(
+      { metadataDirectory: '/tmp', metadata: null, graphPath: '/tmp/lbug' },
+      embed,
+      5,
+      2,
+      async () => identity,
+    );
+
+  beforeEach(() => {
+    vi.clearAllMocks();
     mocks.effectiveRamBytes.mockReturnValue(16 * GIB);
-    mocks.selectVectorGeneration.mockReturnValue({
-      kind: 'ready',
-      path: '/tmp/vectors',
-      generation: {
-        version: 1,
-        identity: artifactId,
-        graphGeneration: 'g'.repeat(32),
-        vectorIdentity: embeddingVectorIdentity(identity),
-        inputIdentity: 'i'.repeat(64),
-        dimensions: 1024,
-        nodes: 479_364,
-        chunks: 479_364,
-        indexKind: 'hnsw',
-      },
-    });
+    mocks.initLbug.mockResolvedValue(true);
+    mocks.assertOwnedVectorGeneration.mockResolvedValue('/tmp/vectors');
+    mocks.ensureVectorExtension.mockResolvedValue(true);
+    selectPublication(479_364);
     mocks.executeParameterized
+      .mockReset()
       .mockResolvedValueOnce([
         {
           identity: artifactId,
@@ -127,120 +111,58 @@ describe('resolveVectorReaderPoolBytes (#4807)', () => {
           kind: 'hnsw',
         },
       ])
-      .mockResolvedValueOnce([]);
-
-    const result = await searchVectorGeneration(
-      { metadataDirectory: '/tmp', metadata: null, graphPath: '/tmp/lbug' },
-      async () => new Array(1024).fill(0.1),
-      5,
-      2,
-      async () => identity,
-    );
-
-    expect(result).toEqual([]);
-    expect(mocks.initLbug).toHaveBeenCalledWith('/tmp/vectors', '/tmp/vectors', {
-      kind: 'vector',
-      bufferPoolBytes: 819 * MIB,
-      threads: 2,
-    });
-    for (const listener of mocks.poolCloseListeners) listener('/tmp/vectors');
+      .mockResolvedValue([]);
   });
 
-  it('keeps the vector pool reservation stable across memory-limit increases until the handle closes', async () => {
-    const identity = {
-      provider: 'http:test',
-      model: 'test-model',
-      dimensions: 1024,
-    };
-    const artifactId = 'b'.repeat(64);
-    const dbPath = '/tmp/vectors-stable';
-    const openReservations = new Map<string, number>();
-
-    mocks.initLbug.mockImplementation(
-      async (repoId: string, _dbPath: string, opts?: { bufferPoolBytes: number }) => {
-        const existing = openReservations.get(repoId);
-        if (existing !== undefined && existing !== opts?.bufferPoolBytes) {
-          throw new Error('An open database has a different resource reservation');
-        }
-        if (opts) openReservations.set(repoId, opts.bufferPoolBytes);
-        return existing === undefined;
-      },
-    );
+  function selectPublication(chunks: number) {
     mocks.selectVectorGeneration.mockReturnValue({
       kind: 'ready',
-      path: dbPath,
+      path: '/tmp/vectors',
       generation: {
-        version: 1,
         identity: artifactId,
-        graphGeneration: 'g'.repeat(32),
         vectorIdentity: embeddingVectorIdentity(identity),
-        inputIdentity: 'i'.repeat(64),
         dimensions: 1024,
-        nodes: 479_364,
-        chunks: 479_364,
+        chunks,
         indexKind: 'hnsw',
       },
     });
-    mocks.executeParameterized.mockImplementation(async (_path: string, query: string) => {
-      if (query.includes('EmbeddingArtifact')) {
-        return [
-          {
-            identity: artifactId,
-            schema: VECTOR_STORE_SCHEMA,
-            dimensions: 1024,
-            complete: true,
-            kind: 'hnsw',
-          },
-        ];
-      }
-      return [];
-    });
+  }
 
-    const runSearch = () =>
-      searchVectorGeneration(
-        { metadataDirectory: '/tmp', metadata: null, graphPath: '/tmp/lbug' },
-        async () => new Array(1024).fill(0.1),
-        5,
-        2,
-        async () => identity,
-      );
-
-    // 1. Open at 2 GiB -> 102 MiB reservation.
-    mocks.effectiveRamBytes.mockReturnValue(2 * GIB);
-    await expect(runSearch()).resolves.toEqual([]);
-    expect(mocks.initLbug).toHaveBeenNthCalledWith(1, dbPath, dbPath, {
+  it('requests a bounded pool and keeps successful zero-match queries quiet', async () => {
+    await expect(search()).resolves.toEqual([]);
+    expect(mocks.initLbug).toHaveBeenCalledWith('/tmp/vectors', '/tmp/vectors', {
       kind: 'vector',
-      bufferPoolBytes: 102 * MIB,
+      bufferPoolBytes: 819 * MIB,
+      aggregateBudgetBytes: 4 * GIB,
       threads: 2,
     });
+    expect(embed).toHaveBeenCalledOnce();
+    expect(mocks.executeParameterized.mock.calls[1][1]).toContain('QUERY_VECTOR_INDEX');
+  });
 
-    // 2. Increase memory limit to 4 GiB while handle stays open: next two calls
-    //    must reuse 102 MiB instead of failing with a reservation mismatch.
-    mocks.effectiveRamBytes.mockReturnValue(4 * GIB);
-    await expect(runSearch()).resolves.toEqual([]);
-    await expect(runSearch()).resolves.toEqual([]);
-    expect(mocks.initLbug).toHaveBeenNthCalledWith(2, dbPath, dbPath, {
-      kind: 'vector',
-      bufferPoolBytes: 102 * MIB,
-      threads: 2,
-    });
-    expect(mocks.initLbug).toHaveBeenNthCalledWith(3, dbPath, dbPath, {
-      kind: 'vector',
-      bufferPoolBytes: 102 * MIB,
-      threads: 2,
-    });
+  it.each(['unavailable', 'rejected'])(
+    'reports a VECTOR extension that is %s when exact scan is too large',
+    async (state) => {
+      if (state === 'unavailable') mocks.ensureVectorExtension.mockResolvedValueOnce(false);
+      else mocks.ensureVectorExtension.mockRejectedValueOnce(new Error('load failed'));
+      await expect(search()).rejects.toThrow('VECTOR extension');
+      expect(embed).not.toHaveBeenCalled();
+      expect(mocks.executeParameterized).toHaveBeenCalledOnce();
+    },
+  );
 
-    // 3. Once the pool closes the handle, the next open picks up the 4 GiB (204 MiB) limit.
-    openReservations.delete(dbPath);
-    for (const listener of mocks.poolCloseListeners) listener(dbPath);
-    await expect(runSearch()).resolves.toEqual([]);
-    expect(mocks.initLbug).toHaveBeenNthCalledWith(4, dbPath, dbPath, {
-      kind: 'vector',
-      bufferPoolBytes: 204 * MIB,
-      threads: 2,
-    });
-
-    // Cleanup listener state for subsequent tests.
-    for (const listener of mocks.poolCloseListeners) listener(dbPath);
+  it('uses the exact fallback when VECTOR cannot load and the index is small', async () => {
+    selectPublication(1);
+    mocks.ensureVectorExtension.mockResolvedValueOnce(false);
+    mocks.executeParameterized.mockResolvedValueOnce([
+      {
+        nodeId: 'Function:app.ts:main',
+        chunkIndex: 0,
+        startLine: 1,
+        endLine: 2,
+        embedding: new Array(1024).fill(0.1),
+      },
+    ]);
+    await expect(search()).resolves.toMatchObject([{ nodeId: 'Function:app.ts:main' }]);
   });
 });

@@ -831,6 +831,7 @@ function classifySemanticSearchError(err: unknown): string {
   const name = err instanceof Error ? err.name : '';
   const msg = err instanceof Error ? err.message : '';
   if (/buffer pool|unable to allocate memory/i.test(msg)) return 'buffer-pool-exhausted';
+  if (/VECTOR extension unavailable/i.test(msg)) return 'vector-extension-unavailable';
   if (/different resource reservation/i.test(msg)) return 'resource-reservation-mismatch';
   if (
     name === 'TimeoutError' ||
@@ -5313,10 +5314,9 @@ export class LocalBackend {
         bestChunks = new Map((chunks ?? []).map(({ nodeId, ...chunk }) => [nodeId, chunk]));
       } else {
         // Check if embedding table exists before loading the model (avoids heavy model init when embeddings are off)
-        // determinism: probe — aggregate singleton. COUNT(*) with no grouping key returns exactly one row, and only
-        // the count is read, to decide whether to load the embedding model at all.
-        let tableCheck: any[];
+        let tableCheck: Awaited<ReturnType<typeof executeQuery>>;
         try {
+          // determinism: probe — COUNT(*) without grouping returns a single row.
           tableCheck = await executeQuery(
             repo.lbugPath,
             `MATCH (e:${EMBEDDING_TABLE_NAME}) RETURN COUNT(*) AS cnt LIMIT 1`,

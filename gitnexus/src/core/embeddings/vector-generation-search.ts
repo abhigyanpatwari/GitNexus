@@ -14,7 +14,6 @@ import {
   executeParameterized,
   ensureVectorExtension,
   getMaxResidentRepos,
-  addPoolCloseListener,
 } from '../lbug/pool-adapter.js';
 import { VECTOR_STORE_SCHEMA } from '../lbug/vector-store.js';
 import { getExactScanLimit } from '../platform/capabilities.js';
@@ -28,51 +27,11 @@ const MIB = 1024 * 1024;
 export const MIN_VECTOR_READER_POOL_BYTES = 64 * MIB;
 export const MAX_VECTOR_READER_POOL_BYTES = 2048 * MIB;
 
-interface ActiveVectorReservation {
-  bufferPoolBytes: number;
-  paths: Set<string>;
-}
-
-const activeVectorReservations = new Map<string, ActiveVectorReservation>();
-const activeArtifactByPath = new Map<string, string>();
-let poolCloseListenerRegistered = false;
-
-function releaseActiveVectorReservation(dbPath: string): void {
-  const artifactIdentity = activeArtifactByPath.get(dbPath);
-  if (!artifactIdentity) return;
-  activeArtifactByPath.delete(dbPath);
-  const entry = activeVectorReservations.get(artifactIdentity);
-  if (!entry) return;
-  entry.paths.delete(dbPath);
-  if (entry.paths.size === 0) {
-    activeVectorReservations.delete(artifactIdentity);
-  }
-}
-
-function recordActiveVectorReservation(
-  dbPath: string,
-  artifactIdentity: string,
-  bufferPoolBytes: number,
-): void {
-  const previousArtifact = activeArtifactByPath.get(dbPath);
-  if (previousArtifact && previousArtifact !== artifactIdentity) {
-    releaseActiveVectorReservation(dbPath);
-  }
-  let entry = activeVectorReservations.get(artifactIdentity);
-  if (!entry) {
-    entry = { bufferPoolBytes, paths: new Set() };
-    activeVectorReservations.set(artifactIdentity, entry);
-  }
-  entry.paths.add(dbPath);
-  activeArtifactByPath.set(dbPath, artifactIdentity);
-}
-
-function ensurePoolCloseListener(): void {
-  if (poolCloseListenerRegistered) return;
-  poolCloseListenerRegistered = true;
-  addPoolCloseListener((repoId) => {
-    releaseActiveVectorReservation(repoId);
-  });
+/** Always permit one historical-size reader, even on a very small host. */
+function vectorReaderBudgetBytes(memoryBytes: number): number {
+  return Number.isFinite(memoryBytes)
+    ? Math.max(MIN_VECTOR_READER_POOL_BYTES, Math.floor(memoryBytes / 4))
+    : MIN_VECTOR_READER_POOL_BYTES;
 }
 
 /**
@@ -98,10 +57,9 @@ export function resolveVectorReaderPoolBytes(
   const estimatedMb = Math.ceil((chunks * dimensions * 2) / MIB);
   const residentSlots =
     Number.isSafeInteger(maxResidentPools) && maxResidentPools > 0 ? maxResidentPools : 1;
-  const perReaderRamCapMb =
-    Number.isFinite(effectiveMemoryBytes) && effectiveMemoryBytes > 0
-      ? Math.floor((effectiveMemoryBytes * 0.25) / residentSlots / MIB)
-      : Math.floor(MIN_VECTOR_READER_POOL_BYTES / MIB);
+  const perReaderRamCapMb = Math.floor(
+    vectorReaderBudgetBytes(effectiveMemoryBytes) / residentSlots / MIB,
+  );
   const maxMb = Math.min(Math.floor(MAX_VECTOR_READER_POOL_BYTES / MIB), perReaderRamCapMb);
   const minMb = Math.floor(MIN_VECTOR_READER_POOL_BYTES / MIB);
   return Math.max(minMb, Math.min(estimatedMb, maxMb)) * MIB;
@@ -167,21 +125,17 @@ export async function searchVectorGeneration(
       : undefined;
   const open = async () => {
     await assertOwnedVectorGeneration(snapshot.metadataDirectory, artifactIdentity);
-    ensurePoolCloseListener();
-    // Keep the reservation stable while this artifact handle (or a hard-linked
-    // sibling) remains resident in pool-adapter; dynamic cgroup memory-limit
-    // changes would otherwise fail initLbug's reservation equality check until
-    // the handle closes and reopens cleanly.
-    const existingReservation = activeVectorReservations.get(artifactIdentity);
-    const bufferPoolBytes =
-      existingReservation?.bufferPoolBytes ??
-      resolveVectorReaderPoolBytes(selected.generation.chunks, selected.generation.dimensions);
+    const memoryBytes = effectiveRamBytes();
     await initLbug(dbPath, dbPath, {
       kind: 'vector',
-      bufferPoolBytes,
+      bufferPoolBytes: resolveVectorReaderPoolBytes(
+        selected.generation.chunks,
+        selected.generation.dimensions,
+        memoryBytes,
+      ),
+      aggregateBudgetBytes: vectorReaderBudgetBytes(memoryBytes),
       threads: 2,
     });
-    recordActiveVectorReservation(dbPath, artifactIdentity, bufferPoolBytes);
   };
   let unpin: (() => Promise<void>) | undefined;
   const release = pinRepo(dbPath);
@@ -209,14 +163,12 @@ export async function searchVectorGeneration(
       throw new Error('Published vector identity is unverified');
     const annReady =
       selected.generation.indexKind === 'hnsw' &&
-      (await ensureVectorExtension(dbPath).catch((error: unknown) => {
-        logger.warn(
-          { err: error },
-          'Published VECTOR extension could not load; checking the bounded exact-search fallback',
-        );
-        return false;
-      }));
-    if (!annReady && selected.generation.chunks > exactLimit) return [];
+      (await ensureVectorExtension(dbPath).catch(() => false));
+    if (!annReady && selected.generation.chunks > exactLimit) {
+      throw new Error(
+        'VECTOR extension unavailable and published vectors exceed the exact scan limit',
+      );
+    }
     // Neither a metadata pointer nor a timestamp alone authorizes a model call.
     const query = await embed();
     if (

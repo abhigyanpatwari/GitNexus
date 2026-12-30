@@ -88,6 +88,9 @@ export interface VectorPoolOptions {
   kind: 'vector';
   bufferPoolBytes: number;
   threads: number;
+  /** For adaptive readers only. The requested size applies on a fresh open;
+   * a live handle keeps its original reservation until its last link closes. */
+  aggregateBudgetBytes?: number;
 }
 
 /** Filesystem identity used to detect an index rebuilt/mutated under a live
@@ -353,30 +356,52 @@ export const getMaxResidentRepos = (): number => MAX_POOL_SIZE;
  * entry is pinned, no eviction occurs and the pool transiently exceeds
  * MAX_POOL_SIZE (see the pinnedRepos docstring).
  */
-async function evictLRU(kind?: 'vector'): Promise<void> {
-  // A vector artifact must not halve the existing graph-cache capacity. Each
-  // lane has its own bounded allowance; vector handles reserve only 64 MiB.
+async function evictLRU(kind?: 'vector', incomingKey?: string): Promise<void> {
+  // A vector artifact must not halve the existing graph-cache capacity.
   let residents = 0;
   for (const entry of pool.values()) if (entry.artifactOptions?.kind === kind) residents++;
   if (residents < MAX_POOL_SIZE) return;
+  // Keep the last reference to a handle we are about to share. Other idle
+  // paths to the same inode are still eligible for connection cleanup.
+  const keepKey = incomingKey && dbCache.get(incomingKey)?.refCount === 1 ? incomingKey : undefined;
+  await evictOldest(kind, keepKey);
+}
 
+async function evictOldest(kind?: 'vector', keepKey?: string): Promise<boolean> {
   let oldestId: string | null = null;
   let oldestTime = Infinity;
   for (const [id, entry] of pool) {
     if (entry.artifactOptions?.kind !== kind) continue;
+    if (keepKey !== undefined && entry.dbCacheKey === keepKey) continue;
     if (pinnedRepos.has(id)) continue;
     if (entry.checkedOut === 0 && entry.lastUsed < oldestTime) {
       oldestTime = entry.lastUsed;
       oldestId = id;
     }
   }
-  if (oldestId) {
-    // Awaited: the caller opens a new connection right after evicting one, and
-    // closeOne's db.close() below triggers a checkpoint. A fire-and-forget close
-    // here let that new open race the still-in-flight checkpoint of the evicted
-    // repo, surfacing as "Cannot open database in read-only mode while checkpoint
-    // is in progress" on the read path.
-    await closeOne(oldestId);
+  if (oldestId === null) return false;
+  // Await the checkpoint before opening another database.
+  await closeOne(oldestId);
+  return true;
+}
+
+/** Called under the open lock, only for a new native vector database. A
+ * path eviction can leave another hard link resident, so count actual
+ * reservations again after each close. Never evict a pinned or busy reader. */
+async function admitVectorReader(bytes: number, budget: number): Promise<void> {
+  if (!Number.isSafeInteger(budget) || budget < bytes)
+    throw new Error('Invalid vector reader aggregate budget');
+  for (;;) {
+    let readers = 0;
+    let reserved = 0;
+    for (const { artifactOptions } of dbCache.values()) {
+      if (!artifactOptions) continue;
+      readers++;
+      reserved += artifactOptions.bufferPoolBytes;
+    }
+    if (readers < MAX_POOL_SIZE && reserved + bytes <= budget) return;
+    if (!(await evictOldest('vector')))
+      throw new Error('Vector buffer pool budget exhausted by active readers');
   }
 }
 
@@ -1007,8 +1032,14 @@ const initLbugInner = async (
 };
 
 function sameArtifactOptions(a?: VectorPoolOptions, b?: VectorPoolOptions): boolean {
+  // Both same-path opens and new links run this check under withPoolLock.
+  // Only adaptive callers may reuse a different size. Explicit reservations
+  // and execution thread counts must still match exactly.
+  const adaptive = a?.aggregateBudgetBytes !== undefined && b?.aggregateBudgetBytes !== undefined;
   return (
-    a?.kind === b?.kind && a?.bufferPoolBytes === b?.bufferPoolBytes && a?.threads === b?.threads
+    a?.kind === b?.kind &&
+    a?.threads === b?.threads &&
+    (adaptive || a?.bufferPoolBytes === b?.bufferPoolBytes)
   );
 }
 
@@ -1078,6 +1109,11 @@ async function doInitLbug(
     throw new Error(`LadybugDB not found at ${dbPath}. Run: gitnexus analyze`);
   }
 
+  // Validate the incoming vector path before eviction so a hard link can
+  // share the last resident reference even after a RAM limit reduction.
+  const vectorKey = artifactOptions ? await vectorDatabaseKey(dbPath) : undefined;
+  const cacheKey = vectorKey ?? dbPath;
+
   // Awaited: without this, the connection opened just below could race the
   // checkpoint from the LRU victim's still-in-flight close (see evictLRU /
   // closeOne). The caller holds withPoolLock for this attempt, so this await
@@ -1086,11 +1122,10 @@ async function doInitLbug(
   // evictLRU is a no-op unless the pool is full again (another repo may have
   // taken the slot we freed on a prior attempt). Skipping it on retry would
   // let a 6th native open race a still-resident victim's checkpoint.
-  await evictLRU(artifactOptions?.kind);
+  await evictLRU(artifactOptions?.kind, vectorKey);
 
   // Immutable vector aliases share the reservation even when their checkout
   // paths differ. Graph databases retain their existing path-based lifecycle.
-  const cacheKey = artifactOptions ? await vectorDatabaseKey(dbPath) : dbPath;
   let shared = dbCache.get(cacheKey);
   if (shared && !sameArtifactOptions(shared.artifactOptions, artifactOptions))
     throw new Error('A shared database has a different resource reservation');
@@ -1112,6 +1147,12 @@ async function doInitLbug(
     }
   }
   if (!shared) {
+    if (artifactOptions?.aggregateBudgetBytes !== undefined) {
+      await admitVectorReader(
+        artifactOptions.bufferPoolBytes,
+        artifactOptions.aggregateBudgetBytes,
+      );
+    }
     // Open in read-only mode — MCP server never writes to the database.
     // This allows multiple MCP server instances to read concurrently, and
     // avoids lock conflicts when `gitnexus analyze` is writing. This attempt
@@ -1240,7 +1281,7 @@ async function doInitLbug(
     dbCacheKey: cacheKey,
     dbIdentity,
     closed: false,
-    artifactOptions,
+    artifactOptions: shared.artifactOptions,
   });
   ensureIdleTimer();
   traceRss('init', repoId);
