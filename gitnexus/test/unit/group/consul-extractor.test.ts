@@ -151,6 +151,43 @@ it('resolves constant fields and block-local strings without leaking shadowed na
   ]);
 });
 
+it('resolves a class-qualified constant even when the bare name is shadowed', () => {
+  const tree = parser.parse(`
+    using Consul;
+    class Orders {
+      private const string ServiceName = "payments";
+      void Load(IConsulClient client, string ServiceName) {
+        client.Health.Service(Orders.ServiceName);
+        client.Catalog.Service(@Orders.@ServiceName);
+        client.Health.Service(ServiceName);
+      }
+    }
+  `);
+  expect(tree.rootNode.hasError).toBe(false);
+  expect(csharpConsulEndpoints(tree).map((e) => e.serviceName)).toEqual(['payments', 'payments']);
+});
+
+it('rejects other owners, shadowed class names and nonconstant members', () => {
+  const tree = parser.parse(`
+    using Consul;
+    class Orders {
+      const string ServiceName = "payments";
+      static string Dynamic = "users";
+      void Load(IConsulClient client) {
+        const string LocalName = "inventory";
+        client.Health.Service(Other.ServiceName);
+        client.Health.Service(Orders.Dynamic);
+        client.Health.Service(Orders.LocalName);
+      }
+      void Shadow(IConsulClient client, Other @Orders) {
+        client.Health.Service(Orders.ServiceName);
+      }
+    }
+  `);
+  expect(tree.rootNode.hasError).toBe(false);
+  expect(csharpConsulEndpoints(tree)).toEqual([]);
+});
+
 it('only treats services/<name> keys on Consul KV as discovery', () => {
   expect(
     endpoints(`

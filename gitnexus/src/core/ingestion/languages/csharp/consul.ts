@@ -104,7 +104,7 @@ function bindingResolver(root: Node) {
     }
   }
   const scopes = new Map<number, Map<string, Binding>>();
-  return (reference: Node): Binding | undefined => {
+  return (reference: Node, className?: string): Binding | undefined => {
     const explicit =
       reference.type === 'member_access_expression' &&
       reference.childForFieldName('expression')?.type === 'this';
@@ -113,7 +113,15 @@ function bindingResolver(root: Node) {
     const name = canonicalName(identifier.text);
 
     for (let scope = reference.parent; scope; scope = scope.parent) {
-      if (explicit && scope.type !== 'declaration_list') continue;
+      if ((explicit || className) && scope.type !== 'declaration_list') continue;
+      if (className) {
+        const owner = scope.parent;
+        if (
+          owner?.type !== 'class_declaration' ||
+          canonicalName(owner.childForFieldName('name')?.text ?? '') !== className
+        )
+          return;
+      }
       const pattern = patterns.get(scope.id)?.get(name);
       if (pattern) return pattern;
       if (
@@ -141,7 +149,7 @@ function bindingResolver(root: Node) {
       }
       if (bindings.has(name)) return bindings.get(name);
       if (scope.type === 'declaration_list') {
-        if (explicit) return;
+        if (explicit || className) return;
         // Primary constructor parameters are siblings of the body, not fields.
         const parameters = scope.parent?.namedChildren.find(
           (child) => child.type === 'parameter_list',
@@ -224,6 +232,13 @@ function valueResolver(
         return;
       const key = literalName(subscript.firstNamedChild?.firstNamedChild ?? null);
       return key ? settings?.get(key.toLowerCase()) : undefined;
+    }
+    if (value.type === 'member_access_expression') {
+      const owner = value.childForFieldName('expression');
+      const member = value.childForFieldName('name');
+      // A local named like the class makes this an instance access.
+      if (owner?.type !== 'identifier' || member?.type !== 'identifier' || binding(owner)) return;
+      return binding(member, canonicalName(owner.text))?.constant;
     }
     if (value.type !== 'identifier') return literalName(value);
     return binding(value)?.constant;
