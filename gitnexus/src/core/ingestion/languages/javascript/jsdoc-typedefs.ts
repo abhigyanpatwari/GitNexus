@@ -14,6 +14,7 @@ import { INTERSECTION_LIMIT } from '../typescript/projection-declarations.js';
 import { JS_IDENT_PART } from '../typescript/identifiers.js';
 import { declarationScope } from '../typescript/module-kind.js';
 import type { TypeProjections } from '../typescript/type-projections.js';
+import { parseJsUnionArms, stripOuterBalancedParens } from './union-receiver.js';
 
 // Keep a property tag indivisible. A prefix of a union or property path
 // cannot establish a unique field type.
@@ -50,21 +51,27 @@ function token(name: string, text: string, range: Range): Capture {
   return { name, text, range };
 }
 
+type FieldType = { range: Range; ref?: Capture; additional?: Capture[]; optional?: boolean };
+
 function docTag(
   text: string,
   name: string,
   type: string,
   anchor: Range,
   at: Range,
-  field: Range,
+  field: FieldType,
   path = name,
 ) {
   const ref = TYPE_NAME.exec(type)?.[1] ?? type;
   return {
     path,
     name: token('@declaration.name', name, at),
-    type: token('@declaration.field-type', type, field),
-    ref: token('@reference.name', ref, { ...field, endCol: field.startCol + ref.length }),
+    type: token('@declaration.field-type', type, field.range),
+    ref:
+      field.ref ??
+      token('@reference.name', ref, { ...field.range, endCol: field.range.startCol + ref.length }),
+    ...(field.additional && { additional: field.additional }),
+    ...(field.optional && { optional: true }),
     anchor: token('@declaration.property', text, anchor),
   };
 }
@@ -90,7 +97,15 @@ const RESULT_TAG = new RegExp(String.raw`@returns?\s*\{\s*(${JS_IDENT_PART})\s*\
 type ReadTag = (
   text: string,
   start: number,
-) => { type: string; path: string; end: number; members?: InlineRecordMember[] } | undefined;
+) =>
+  | {
+      type: string;
+      path: string;
+      end: number;
+      optionalEnd?: number;
+      members?: InlineRecordMember[];
+    }
+  | undefined;
 const readCallbackParameter: ReadTag = (text, start) => {
   PARAMETER_TAG.lastIndex = start;
   const tag = PARAMETER_TAG.exec(text);
@@ -116,6 +131,40 @@ function attachProperty(entry: Tag, parents: Tag[], split: number) {
   return true;
 }
 
+const TYPE_TOKEN = new RegExp(JS_IDENT_PART, 'gu');
+
+// Keep the complete annotation and locate each named arm at its own token.
+function docFieldType(
+  type: string,
+  start: number,
+  location: Location,
+  record: boolean,
+  optional = false,
+): FieldType | undefined {
+  const range = location(start, type);
+  if (record || TYPE_NAME.test(type)) return { range, optional };
+  const arms = parseJsUnionArms(type);
+  if (
+    !arms?.length ||
+    arms.length > INTERSECTION_LIMIT ||
+    !arms.every((arm) => TYPE_NAME.test(arm))
+  )
+    return;
+  let ref: Capture | undefined;
+  let additional: Capture[] | undefined;
+  for (const match of type.matchAll(TYPE_TOKEN)) {
+    if (!arms.includes(match[0])) continue;
+    const named = token('@reference.name', match[0], location(start + match.index, match[0]));
+    if (!ref) ref = named;
+    else {
+      additional ??= [];
+      additional.push(named);
+    }
+  }
+  if (ref && 1 + (additional?.length ?? 0) === arms.length)
+    return { range, ref, additional, optional };
+}
+
 function docTags(text: string, start: number, location: Location, readTag: ReadTag) {
   const tags: Tag[] = [];
   const parents: Tag[] = [];
@@ -125,17 +174,18 @@ function docTags(text: string, start: number, location: Location, readTag: ReadT
       continue;
     }
     const tag = readTag(text, start);
-    if (!tag || (!tag.members && !TYPE_NAME.test(tag.type))) return;
+    if (!tag) return;
     const { type, path, end, members } = tag;
     const raw = text.slice(start, end);
     const anchor = location(start, raw.slice(0, raw.indexOf('{')).trimEnd());
     const offset = start + raw.indexOf(type, raw.indexOf('{') + 1);
-    const field = location(offset, type);
+    const field = docFieldType(type, offset, location, !!members, tag.optionalEnd !== undefined);
+    if (!field) return;
     const children = members && inlineFields(type, offset, members, location);
     if (members && !children?.length) return;
     const split = path.lastIndexOf('.');
     const name = path.slice(split + 1);
-    const at = location(end - name.length, name);
+    const at = location((tag.optionalEnd ?? end) - name.length, name);
     const entry = docTag(
       raw,
       name,
@@ -165,13 +215,14 @@ function inlineFields(
     const { path, record } = member;
     const typeStart = record?.start ?? member.typeStart;
     const type = record?.text ?? member.type;
-    if (member.optional || typeStart === undefined || (!record && !TYPE_NAME.test(type))) return;
+    if (typeStart === undefined || (member.optional && record)) return;
     const name = path.at(-1);
     if (name === undefined) return;
     const nameStart = value.lastIndexOf(name, typeStart - 1);
     const at = location(start + nameStart, name);
-    const field = location(start + typeStart, type);
-    const anchor = { ...at, endLine: field.endLine, endCol: field.endCol };
+    const field = docFieldType(type, start + typeStart, location, !!record, member.optional);
+    if (!field) return;
+    const anchor = { ...at, endLine: field.range.endLine, endCol: field.range.endCol };
     fields.push(
       docTag(
         value.slice(nameStart, typeStart + type.length),
@@ -236,7 +287,7 @@ export function localCallback(
   const field = result
     ? location(result.index + result[0].lastIndexOf(result[1]), result[1])
     : signature;
-  const head = docTag(text.slice(0, tail), alias, result?.[1] ?? '', range, at, field);
+  const head = docTag(text.slice(0, tail), alias, result?.[1] ?? '', range, at, { range: field });
   return {
     ...declaration,
     head,
@@ -273,7 +324,7 @@ export function localDocType(
       return;
   } else if (content !== '*' && !TYPE_NAME.test(content)) return;
   if (!object && text.slice(tail).trim()) return;
-  const head = docTag(text.slice(0, tail), alias, content, declaration.range, at, type);
+  const head = docTag(text.slice(0, tail), alias, content, declaration.range, at, { range: type });
   return { ...declaration, head, fields: tagged ?? [] };
 }
 
@@ -320,6 +371,29 @@ function recordAliasType(type: DocType, next: Range | undefined, context: DocTyp
   }
 }
 
+// The same property declaration drives optional reads and guarded writes.
+function recordFieldShape({ range, fields }: DocType, context: DocTypes) {
+  let nonRequired: string[] | undefined;
+  let nullable = false;
+  let members = 0;
+  for (const field of fields) {
+    if (field.path !== field.name.text) continue;
+    members++;
+    if (field.optional) {
+      nonRequired ??= [];
+      nonRequired.push(field.name.text);
+    }
+    if (field.type.text.includes('|')) nullable = true;
+  }
+  if (!nonRequired && !nullable) return;
+  context.projections ??= {};
+  context.projections[range.startLine + ':' + range.startCol] = {
+    kind: 'shape',
+    members,
+    nonRequired,
+  };
+}
+
 export function recordDocTypes(root: SyntaxNode, types: DocType[], context: DocTypes) {
   if (!types.length) return;
   documented.set(root.tree, types);
@@ -353,6 +427,7 @@ export function recordDocTypes(root: SyntaxNode, types: DocType[], context: DocT
     );
     for (const ref of templates?.references ?? []) typeRef(ref, range);
     if (!fields.length) recordAliasType(type, types[i + 1]?.range, context);
+    else recordFieldShape(type, context);
     for (const field of fields)
       recordDocField(field, owner, qualifiedName, templates, range, context);
   }
@@ -370,6 +445,7 @@ function recordDocField(
   const nested = field.path !== field.name.text;
   const record = field.record ?? (field.type.text.startsWith('{') ? field.type.range : undefined);
   const kind = nested ? '@type-binding.annotation' : '@type-binding.class-field';
+  const spelling = field.record ? '{}' : stripOuterBalancedParens(field.type.text);
   out.push(
     {
       '@declaration.property': field.anchor,
@@ -388,10 +464,11 @@ function recordDocField(
       [kind]: token(kind, '1', field.name.range),
       '@type-binding.type': token(
         '@type-binding.type',
-        field.record ? '{}' : field.type.text,
+        field.optional ? spelling + ' | undefined' : spelling,
         field.type.range,
       ),
       ...(!record &&
+        !field.additional &&
         !templates?.parameters.some((p) => p.name === field.ref.text) &&
         context.project?.(field.type, owner)),
     },
@@ -404,7 +481,10 @@ function recordDocField(
       range: record,
     };
     out.push({ '@scope.object': token('@scope.object', field.type.text, record) });
-  } else typeRef(field.ref, range);
+  } else {
+    typeRef(field.ref, range);
+    if (field.additional) for (const ref of field.additional) typeRef(ref, range);
+  }
 }
 
 /** Nested record fields belong to the property declaring the record.

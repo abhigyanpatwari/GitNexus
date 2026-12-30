@@ -47,6 +47,7 @@ describe('JavaScript numeric property keys', () => {
     expect(calls).toEqual([
       ['Function:valid.cjs:bigint', 'Method:valid.cjs:obj.42#0'],
       ['Function:valid.cjs:decimal', 'Method:valid.cjs:obj.8.5#0'],
+      ['Function:valid.cjs:dynamicGroup', 'Method:valid.cjs:grouped.dynamic#0'],
       ['Function:valid.cjs:eight', 'Method:valid.cjs:obj.8#0'],
       ['Function:valid.cjs:equivalent', 'Method:valid.cjs:obj.63#0'],
       ['Function:valid.cjs:negative', 'Method:valid.cjs:obj.-8#0'],
@@ -56,6 +57,12 @@ describe('JavaScript numeric property keys', () => {
       ['Function:valid.cjs:positiveGroup', 'Method:valid.cjs:grouped.63#0'],
       ['Function:valid.cjs:staticGroup', 'Method:valid.cjs:grouped.text#0'],
     ]);
+    // The constant key calls this method. The following expression has no such target.
+    expect(
+      graph.getRelationship(
+        'rel:CALLS:Function:valid.cjs:dynamicGroup->Method:valid.cjs:grouped.dynamic#0:16:26:16:42',
+      )?.targetId,
+    ).toBe('Method:valid.cjs:grouped.dynamic#0');
     expect(
       graph.nodes
         .filter((node) => node.id.startsWith('Method:valid.cjs:grouped.'))
@@ -64,6 +71,7 @@ describe('JavaScript numeric property keys', () => {
     ).toEqual([
       'Method:valid.cjs:grouped.-63#0',
       'Method:valid.cjs:grouped.63#0',
+      'Method:valid.cjs:grouped.dynamic#0',
       'Method:valid.cjs:grouped.text#0',
     ]);
   });

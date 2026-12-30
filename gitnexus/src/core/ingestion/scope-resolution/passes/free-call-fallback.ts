@@ -19,6 +19,7 @@
 
 import { skipsReferenceSite } from '../reference-site-skip.js';
 import { declaredNamespaceValue } from '../scope/published-namespace-member.js';
+import { soleBindingDefinition } from 'gitnexus-shared/scope-resolution/name-claims.js';
 import type {
   DefId,
   NameClaimResult,
@@ -29,7 +30,7 @@ import type {
   ScopeId,
   SymbolDefinition,
 } from 'gitnexus-shared';
-import { EdgeConfidence, soleBindingDefinition } from 'gitnexus-shared';
+import { EdgeConfidence } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
@@ -1839,7 +1840,7 @@ export function pickImplicitThisOverload(
   let classScopeId: ScopeId | undefined;
   while (curId !== null) {
     const sc = scopes.scopeTree.getScope(curId);
-    if (sc === undefined) break;
+    if (sc === undefined || sc.lookupPolicy?.allowImplicitReceiver === false) return undefined;
     if (sc.kind === 'Class') {
       classScopeId = sc.id;
       break;

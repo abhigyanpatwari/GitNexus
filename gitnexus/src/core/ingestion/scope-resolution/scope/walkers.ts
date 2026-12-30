@@ -20,6 +20,7 @@
  * as-is for TypeScript, Java, Kotlin, Ruby, etc.
  */
 
+import { soleBindingDefinition } from 'gitnexus-shared/scope-resolution/name-claims.js';
 import {
   importEdgeFiles,
   importEdgeNamesFiles,
@@ -27,7 +28,6 @@ import {
   importTargetDirectory,
   lookupLexicalName,
   nameClaimsFor,
-  soleBindingDefinition,
 } from 'gitnexus-shared';
 import type {
   NameLookupOptions,

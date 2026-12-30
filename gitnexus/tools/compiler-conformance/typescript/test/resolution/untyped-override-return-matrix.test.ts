@@ -23,7 +23,7 @@ function callersOfRun(calls: readonly RelEdge[]) {
 }
 
 describe('untyped override return-type boundary (#4488)', () => {
-  it('TypeScript: stops at untyped/async overrides, preserves this, alias, else-branch, and super.step()', async () => {
+  it('selects a concrete override result and preserves this, alias, else-branch and super.step()', async () => {
     const { result, calls } = await runCase({
       'app.ts': `class Other {
   step(): Q { return new Q(); }
@@ -99,10 +99,13 @@ function useSubSuper() {
     assert.deepEqual(callersOfRun(calls), [
       'useSubAlias',
       'useSubBranch',
+      'useSubOther',
       'useSubSelf',
       'useSubSuper',
     ]);
-    expectDeclined(result, calls, 'useSubOther');
+    // Other implements Q structurally. The unannotated override constructs
+    // that class directly, so neither Q.run nor SubOther.run is the target.
+    expectCallsClassMethod(result, calls, 'useSubOther', 'Other', 'run');
     expectCallsClassMethod(result, calls, 'useSubSelf', 'SubSelf', 'run');
     expectCallsClassMethod(result, calls, 'useSubAlias', 'SubAlias', 'run');
     expectCallsClassMethod(result, calls, 'useSubBranch', 'SubBranch', 'run');
@@ -369,9 +372,22 @@ class Invalid extends Root {
 function useInvalid() {
   const x = new Invalid();
   return x.step().run();
-}`,
+}
+function saved() { const x = new Invalid(); const r = x.step(); return r.run(); }
+function fresh() { return new Invalid().step().run(); }`,
     });
     assert.deepEqual(callersOfRun(calls), []);
-    expectDeclined(result, calls, 'useInvalid');
+    for (const caller of ['useInvalid', 'fresh']) {
+      expectCallsClassMethod(result, calls, caller, 'Invalid', 'step');
+      expectDeclined(result, calls, caller);
+    }
+    expectCallsClassMethod(result, calls, 'saved', 'Invalid', 'step');
+    assert.deepEqual(
+      calls
+        .filter((edge) => edge.source === 'saved')
+        .map((edge) => edge.target)
+        .sort(compareCodeUnits),
+      ['Invalid', 'step'],
+    );
   });
 });

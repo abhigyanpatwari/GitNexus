@@ -63,6 +63,291 @@ describe('#2723 CommonJS export assignment emits a Function node', () => {
   });
 });
 
+it('resolves prototype methods on constructors bound by declarations', async () => {
+  await assertCachedCalls(
+    {
+      'bound.js': `function work() { return 1; }
+export const Desk = function Build() {};
+Desk.prototype.run = work;
+export function direct() { return new Desk().run(); }
+/** @param {any} Desk */
+export function hidden(Desk) { return new Desk().run(); }
+export var other = 0, Rack = function() {};
+Rack.prototype.run = function() { return work(); };
+export function saved() { const rack = new Rack(); return rack.run(); }
+export let Bench = function() {};
+Bench.prototype.run = work;
+export function stable() { return new Bench()['run'](); }`,
+      'guards.js': `function work() { return 1; }
+function other() { return 2; }
+export const Box = function() {};
+Box.prototype.run = work;
+const Alias = Box;
+if (Math.random() > 0.5) Alias.prototype.run = other;
+export function aliased() { return new Box().run(); }
+/** @this {{ run?: () => number }} @param {boolean} flag */
+export const Own = function(flag) { if (flag) this.run = other; };
+Own.prototype.run = work;
+/** @param {boolean} flag */
+export function own(flag) { return new Own(flag).run(); }`,
+      'shared.js': `function work() {}
+export const Desk=function Build() {};
+Desk.prototype.run = work;
+export function imported(){return new Desk().run();}`,
+      'consumer.js': `import { Desk } from './shared.js';
+if (Math.random() > 0.5) Desk.prototype.run = () => 1;`,
+      'out.cjs': `function work() {}
+var Desk = function() {};
+Desk.prototype.run = work;
+function invoke(){return new Desk().run();}
+exports.invoke=invoke;`,
+    },
+    [
+      'Function:bound.js:direct -> Function:bound.js:Desk',
+      'Function:bound.js:direct -> Function:bound.js:work',
+      'Function:bound.js:saved -> Function:bound.js:Rack',
+      'Function:bound.js:saved -> Method:bound.js:Rack.run',
+      'Function:bound.js:stable -> Function:bound.js:Bench',
+      'Function:bound.js:stable -> Function:bound.js:work',
+      'Function:guards.js:aliased -> Function:guards.js:Box',
+      'Function:guards.js:own -> Function:guards.js:Own',
+      'Function:out.cjs:invoke -> Function:out.cjs:Desk',
+      'Function:out.cjs:invoke -> Function:out.cjs:work',
+      'Function:shared.js:imported -> Function:shared.js:Desk',
+      'Method:bound.js:Rack.run -> Function:bound.js:work',
+    ],
+  );
+});
+
+it('compares escaped prototype owners using their lexical names', async () => {
+  await assertCachedCalls(
+    {
+      'link.js': `class Sink { static hit() { return 1; } }
+function forward() { return 2; }
+export function Desk() {}
+Desk.pr\\u006ftotype.run = () => Sink.hit();
+Desk.\\u{70}rototype.open = forward;
+export function read() { return new Desk().run(); }
+export function relay() { return new Desk().open(); }`,
+      'overwrite.js': `export function Desk() {}
+Desk.prototype.run = () => 1;
+Desk.pr\\u006ftotype.run = () => 2;
+export function read() { return new Desk().run(); }`,
+      'mixed.js': `class Sink { static hit() { return 1; } }
+export function Desk() {}
+D\\u0065sk.prototype.run = () => Sink.hit();
+export function read() { return new Desk().run(); }`,
+      'escaped.js': `class Sink { static hit() { return 1; } }
+export function D\\u0065sk() {}
+D\\u0065sk.prototype.run = function() { return Sink.hit(); };
+export function direct() { return new Desk().run(); }
+/** @param {any} Desk */
+export function change(Desk) { D\\u0065sk.prototype.run = () => Sink.hit(); return new Desk().run(); }`,
+    },
+    [
+      'Function:link.js:read -> Function:link.js:Desk',
+      'Function:link.js:read -> Method:link.js:Desk.run',
+      'Function:link.js:relay -> Function:link.js:Desk',
+      'Function:link.js:relay -> Function:link.js:forward',
+      'Method:link.js:Desk.run -> Method:link.js:Sink.hit#0',
+      'Function:overwrite.js:read -> Function:overwrite.js:Desk',
+      'Function:mixed.js:read -> Function:mixed.js:Desk',
+      'Function:mixed.js:read -> Method:mixed.js:Desk.run',
+      'Method:mixed.js:Desk.run -> Method:mixed.js:Sink.hit#0',
+      'Function:escaped.js:direct -> Function:escaped.js:D\\u0065sk',
+      'Function:escaped.js:direct -> Method:escaped.js:D\\u0065sk.run',
+      'Method:escaped.js:D\\u0065sk.run -> Method:escaped.js:Sink.hit#0',
+      'Method:escaped.js:change.run@5:31 -> Method:escaped.js:Sink.hit#0',
+    ],
+  );
+});
+
+it('resolves literal prototype bodies and rejects changed keys and shadowed receivers', async () => {
+  await assertCachedCalls(
+    {
+      'inline.js': `class Sink { static hit() { return 1; } }
+export function Desk() {}
+Desk.prototype['r\\u0075n'] = function() { return Sink.hit(); };
+Desk.prototype[\`keep\`] = () => Sink.hit();
+Desk.prototype[7] = function*() { yield Sink.hit(); };
+Desk.prototype.s\\u0061ve = () => Sink.hit();
+Desk.prototype['[Symbol.iterator]'] = () => Sink.hit();
+export function text() { return new Desk()['[Symbol.iterator]'](); }
+export function saved() { return new Desk().save(); }
+export function dot() { return new Desk().run(); }
+export function index() { return new Desk()['keep'](); }
+export function number() { return new Desk()[7](); }`,
+      'negative.js': `class Sink { static hit() { return 2; } }
+export function Desk() {}
+Desk.prototype['run'] = function() { return Sink.hit(); };
+Desk.prototype.run = () => Sink.hit();
+export function duplicate() { return new Desk().run(); }
+/** @param {any} Desk */
+export function shadow(Desk) { Desk.prototype['run'] = () => Sink.hit(); return new Desk().run(); }`,
+      'opaque.js': `export function Desk() {}
+Desk.prototype['run'] = () => 1;
+/** @param {any} key */
+export function override(key) { Desk.prototype[key] = () => 2; }
+export function changed() { return new Desk().run(); }`,
+    },
+    [
+      'Function:inline.js:dot -> Function:inline.js:Desk',
+      'Function:inline.js:dot -> Method:inline.js:Desk.run',
+      'Function:inline.js:index -> Function:inline.js:Desk',
+      'Function:inline.js:index -> Method:inline.js:Desk.keep',
+      'Function:inline.js:number -> Function:inline.js:Desk',
+      'Function:inline.js:number -> Method:inline.js:Desk.7',
+      'Function:inline.js:saved -> Function:inline.js:Desk',
+      'Function:inline.js:saved -> Method:inline.js:Desk.save',
+      'Function:inline.js:text -> Function:inline.js:Desk',
+      'Function:inline.js:text -> Method:inline.js:Desk.["[Symbol.iterator]"]',
+      'Function:negative.js:duplicate -> Function:negative.js:Desk',
+      'Function:opaque.js:changed -> Function:opaque.js:Desk',
+      'Method:inline.js:Desk.7 -> Method:inline.js:Sink.hit#0',
+      'Method:inline.js:Desk.keep -> Method:inline.js:Sink.hit#0',
+      'Method:inline.js:Desk.run -> Method:inline.js:Sink.hit#0',
+      'Method:inline.js:Desk.save -> Method:inline.js:Sink.hit#0',
+      'Method:inline.js:Desk.["[Symbol.iterator]"] -> Method:inline.js:Sink.hit#0',
+      'Method:negative.js:Desk.run -> Method:negative.js:Sink.hit#0',
+      'Method:negative.js:Desk.run@3:0 -> Method:negative.js:Sink.hit#0',
+      'Method:negative.js:shadow.run@6:31 -> Method:negative.js:Sink.hit#0',
+    ],
+  );
+});
+
+it('resolves literal prototype keys and withholds dynamic and replaced members', async () => {
+  await assertCachedCalls(
+    {
+      'exact.js': `function work() { return 41; }
+/** @param {number} id */
+export function Desk(id) {}
+Desk.prototype['run'] = work;
+Desk.prototype.keep = () => 3;
+export function direct() { return new Desk(1)['run'](); }
+export function saved() { const desk = new Desk(2); return desk[\`keep\`](); }
+export function escaped() { return new Desk(3)['r\\u0075n'](); }
+export function dot() { return new Desk(4).run(); }
+export function spelling() { return new Desk(5).r\\u0075n(); }
+/** @param {'run'|'keep'} name */
+export function dynamic(name) { return new Desk(6)[name](); }
+/** @param {'run'|'keep'} name */
+export function templated(name) { return new Desk(7)[\`\${name}\`](); }
+/** @param {any} Desk */
+export function shadow(Desk) { return new Desk(8)['run'](); }`,
+      'negative.js': `function work() { return 1; }
+function other() { return 2; }
+export function Duplicate() {}
+Duplicate.prototype.run = work;
+Duplicate.prototype['run'] = other;
+export function conflicting() { return new Duplicate()['run'](); }
+export function Changed() {}
+Changed.prototype.run = work;
+const proto = Changed.prototype;
+if (Math.random() > 0.5) proto['run'] = other;
+export function later() { return new Changed()['run'](); }
+/** @param {unknown} [id] */
+export function Default(id = (Default.prototype.run = other)) {}
+Default.prototype.run = work;
+/** @param {unknown} id */
+export function own(id) { return new Default(id)['run'](); }`,
+    },
+    [
+      'Function:exact.js:direct -> Function:exact.js:Desk',
+      'Function:exact.js:direct -> Function:exact.js:work',
+      'Function:exact.js:dot -> Function:exact.js:Desk',
+      'Function:exact.js:dot -> Function:exact.js:work',
+      'Function:exact.js:dynamic -> Function:exact.js:Desk',
+      'Function:exact.js:escaped -> Function:exact.js:Desk',
+      'Function:exact.js:escaped -> Function:exact.js:work',
+      'Function:exact.js:saved -> Function:exact.js:Desk',
+      'Function:exact.js:saved -> Method:exact.js:Desk.keep',
+      'Function:exact.js:spelling -> Function:exact.js:Desk',
+      'Function:exact.js:spelling -> Function:exact.js:work',
+      'Function:exact.js:templated -> Function:exact.js:Desk',
+      'Function:negative.js:conflicting -> Function:negative.js:Duplicate',
+      'Function:negative.js:later -> Function:negative.js:Changed',
+      'Function:negative.js:own -> Function:negative.js:Default',
+    ],
+  );
+});
+
+it('resolves installed prototype functions from the value at the assignment', async () => {
+  await assertCachedCalls(
+    {
+      'installed.js': `export function Desk() {}
+Desk.prototype.run = work;
+Desk.prototype.keep = () => 1;
+function work() { return 1; }
+export function direct() { return new Desk().run(); }
+export function saved() { const desk = new Desk(); return desk.run(); }
+export function local() { function work() {return 0;} return new Desk().run(); }
+export function stable() { return new Desk().keep(); }
+export function Bench() {}
+const other = () => 2;
+const alias = other;
+Bench.prototype.run = alias;
+export function copied() { return new Bench().run(); }
+export function run() { return 3; }
+export function bare() { return run(); }
+export function Slot() {}
+let action = () => 4;
+Slot.prototype.run = action;
+action = other;
+export function captured() { return new Slot().run(); }`,
+      'blocked.js': `function work() { return 1; }
+function replacement() { return 2; }
+export function Mixed() {}
+Mixed.prototype.run = function() { return work(); };
+Mixed.prototype.run = replacement;
+export function mixed() { return new Mixed().run(); }
+export function Before() {}
+let choose = () => 1;
+choose = replacement;
+Before.prototype.run = choose;
+export function before() { return new Before().run(); }
+export function Unknown() {}
+Unknown.prototype.run = work;
+const proto = Unknown.prototype;
+proto.run = replacement;
+export function changed() { return new Unknown().run(); }
+export function Shadow() {}
+Shadow.prototype.run = work;
+/** @param {any} Shadow */
+export function hidden(Shadow) { return new Shadow().run(); }
+/** @param {any} value */
+export function unresolved(value) { return value.run(); }
+export function Opaque() {}
+Opaque.prototype.run = work;
+Object.assign(Opaque.prototype, { run: replacement });
+export function opaque() { return new Opaque().run(); }
+export function Legacy() {}
+Legacy.prototype.__proto__ = work;
+export function accessor() { return new Legacy().__proto__(); }`,
+    },
+    [
+      'Function:blocked.js:accessor -> Function:blocked.js:Legacy',
+      'Function:blocked.js:before -> Function:blocked.js:Before',
+      'Function:blocked.js:changed -> Function:blocked.js:Unknown',
+      'Function:blocked.js:mixed -> Function:blocked.js:Mixed',
+      'Function:blocked.js:opaque -> Function:blocked.js:Opaque',
+      'Function:installed.js:bare -> Function:installed.js:run',
+      'Function:installed.js:captured -> Function:installed.js:Slot',
+      'Function:installed.js:captured -> Function:installed.js:action',
+      'Function:installed.js:copied -> Function:installed.js:Bench',
+      'Function:installed.js:copied -> Function:installed.js:other',
+      'Function:installed.js:direct -> Function:installed.js:Desk',
+      'Function:installed.js:direct -> Function:installed.js:work',
+      'Function:installed.js:local -> Function:installed.js:Desk',
+      'Function:installed.js:local -> Function:installed.js:work',
+      'Function:installed.js:saved -> Function:installed.js:Desk',
+      'Function:installed.js:saved -> Function:installed.js:work',
+      'Function:installed.js:stable -> Function:installed.js:Desk',
+      'Function:installed.js:stable -> Method:installed.js:Desk.keep',
+      'Method:blocked.js:Mixed.run -> Function:blocked.js:work',
+    ],
+  );
+});
+
 it('dispatches fresh constructions to their own installed prototype methods', async () => {
   await assertCachedCalls(
     {
@@ -221,6 +506,28 @@ describe('#2723 follow-up: callable member assignments', () => {
     expect(owners).toEqual(['Class:src/protocls.js:Ctl -> Method:src/protocls.js:Ctl.run']);
   });
 
+  it('checks literal prototype keys and shadowed owners in embedded scripts', async () => {
+    const { owners } = await nodesFor(
+      'src/embedded.vue',
+      `<script lang="ts">
+function Desk() {}
+Desk.prototype.open = () => {};
+Desk.prototype['save'] = function () {};
+D\\u0065sk.prototype.read = () => {};
+function replace(Desk: any, key: string) {
+  D\\u0065sk.prototype.blocked = () => {};
+  Desk.prototype['load'] = () => {};
+  Desk.prototype[\`save\${key}\`] = () => {};
+}
+</script>`,
+    );
+    expect(owners).toEqual([
+      'Function:src/embedded.vue:Desk -> Method:src/embedded.vue:Desk.open',
+      'Function:src/embedded.vue:Desk -> Method:src/embedded.vue:Desk.read',
+      'Function:src/embedded.vue:Desk -> Method:src/embedded.vue:Desk.save',
+    ]);
+  });
+
   // Two constructors defining the same member name must stay distinct nodes;
   // an unqualified `Method:<file>:bar` would collapse them into one.
   it('same-named prototype members on different owners do not collide', async () => {
@@ -231,6 +538,119 @@ describe('#2723 follow-up: callable member assignments', () => {
     );
     expect(ids).toContain('Method:src/two.js:Foo.bar');
     expect(ids).toContain('Method:src/two.js:Baz.bar');
+  });
+
+  it('keeps assigned methods unowned across conflicting declaration spellings', async () => {
+    const { owners, ids } = await nodesFor(
+      'src/repeated.js',
+      `function D\\u0065sk() {}
+function Desk() {}
+Desk.prototype.run = () => 1;
+var Rack = function() {};
+var R\\u0061ck = function() {};
+Rack.prototype.open = () => 2;
+function B\\u0061g() {}
+function Bag() {}
+B\\u{61}g.prototype.save = () => 3;`,
+    );
+    expect(owners).toEqual([]);
+    expect(ids.filter((id) => id.startsWith('Method:'))).toEqual([
+      'Method:src/repeated.js:open',
+      'Method:src/repeated.js:run',
+      'Method:src/repeated.js:save',
+    ]);
+  });
+
+  it('preserves prototype assignments beside ordinary class and object methods', async () => {
+    const content = `const Rack = function () {};
+Rack.prototype.run = () => {};
+Rack.prototype.run = () => {};
+class Box { run() {} }
+Box.prototype.run = () => {};
+Box.prototype.run = function() {};
+const separate = { run() {} };
+Rack.prototype['save'] = function() {};
+Rack.prototype['__proto__'] = function() {};
+Rack.prototype.__proto__ = function() {};
+Rack.prototype.__pr\\u006fto__ = () => {};
+Box.prototype[\`flush\`] = () => {};
+R\\u0061ck.prototype.close = () => {};
+B\\u006fx.prototype['write'] = () => {};
+Rack.pr\\u006ftotype.send = () => {};
+Box.\\u{70}rototyp\\u0065['open'] = () => {};
+const other = { prototypes: {} };
+other.pr\\u006ftotypes.ignore = () => {};
+function attach(key) {
+  Box.prototype[key] = () => {};
+  Rack.prototype[\`save\${key}\`] = () => {};
+}`;
+    const files = ['js', 'ts', 'cjs', 'cts'].map((extension) => ({
+      path: 'src/assigned.' + extension,
+      content,
+    }));
+    const { graph } = await parseFilesWithWorkers(files);
+    const owners = graph.relationships
+      .filter((edge) => edge.type === 'HAS_METHOD')
+      .map((edge) => edge.sourceId + ' -> ' + edge.targetId);
+    expect(owners.sort()).toEqual(
+      files
+        .flatMap(({ path }) => [
+          `Function:${path}:Rack -> Method:${path}:Rack.run`,
+          `Function:${path}:Rack -> Method:${path}:Rack.run@2:0`,
+          `Function:${path}:Rack -> Method:${path}:Rack.save`,
+          `Function:${path}:Rack -> Method:${path}:Rack.close`,
+          `Function:${path}:Rack -> Method:${path}:Rack.send`,
+          `Class:${path}:Box -> Method:${path}:Box.open`,
+          `Class:${path}:Box -> Method:${path}:Box.write`,
+          `Class:${path}:Box -> Method:${path}:Box.flush`,
+          `Class:${path}:Box -> Method:${path}:Box.run#0`,
+          `Class:${path}:Box -> Method:${path}:Box.run`,
+          `Class:${path}:Box -> Method:${path}:Box.run@5:0`,
+          `Const:${path}:separate -> Method:${path}:separate.run#0`,
+        ])
+        .sort(),
+    );
+    expect(graph.nodes.some((node) => node.properties.name === 'ignore')).toBe(false);
+  });
+
+  it('withholds the module owner when a nearer binding receives the method', async () => {
+    const body = `function Desk() {}
+Desk.prototype.direct = function () {};
+function add() { Desk.prototype.extra = function () {}; }
+function parameter(Desk) { Desk.prototype.byParam = function () {}; }
+function local() { function Desk() { this.inner = () => 1; } Desk.prototype.byLocal = function () {}; }
+function block() { const Desk = function() {}; Desk.prototype.byConst = function () {}; }
+function caught() { try {} catch(Desk) { Desk.prototype.byCatch = function () {}; } }
+function Widget(){ this.keep = function() {}; }
+function declared() { class Desk {} Desk.prototype.byClass = function () {}; }
+function R\\u0061ck() {}
+R\\u0061ck.prototype.direct = () => {};
+Rack.prototype.mixed = () => {};
+function inverse(D\\u0065sk) { Desk.prototype.hidden = () => {}; }
+function escaped(Rack) { R\\u0061ck.prototype.shadow = () => {}; }
+function factory() { function D\\u0065sk() { this.near = () => 3; } }`;
+    const files = ['js', 'ts', 'cjs', 'cts'].map((extension) => ({
+      path: 'src/guard.' + extension,
+      content: body + (extension.startsWith('c') ? '\nexports.Desk = Desk;' : '\nexport { Desk };'),
+    }));
+    const { graph } = await parseFilesWithWorkers(files);
+    const owners = graph.relationships
+      .filter((edge) => edge.type === 'HAS_METHOD')
+      .map((edge) => edge.sourceId + ' -> ' + edge.targetId);
+    expect(owners.sort()).toEqual(
+      files
+        .flatMap(({ path }) => [
+          `Function:${path}:Desk -> Method:${path}:Desk.direct`,
+          `Function:${path}:Desk -> Method:${path}:add.extra@2:17`,
+          `Function:${path}:Widget -> Method:${path}:Widget.keep@7:19`,
+          `Function:${path}:local.Desk@4:19 -> Method:${path}:local.Desk@4:19.inner@4:37`,
+          `Function:${path}:factory.D\\u0065sk@14:21 -> Method:${path}:factory.D\\u0065sk@14:21.near@14:44`,
+          `Function:${path}:R\\u0061ck -> Method:${path}:R\\u0061ck.direct`,
+          `Function:${path}:R\\u0061ck -> Method:${path}:R\\u0061ck.mixed`,
+        ])
+        .sort(),
+    );
+    expect(graph.nodes.filter((node) => node.label === 'Method')).toHaveLength(14 * files.length);
   });
 
   // An owner the file does not declare cannot be resolved to a node, so no

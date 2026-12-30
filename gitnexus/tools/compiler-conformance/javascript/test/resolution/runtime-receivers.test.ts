@@ -11,6 +11,158 @@ import { comparePublishedCalls } from '../../../typescript/check.mjs';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 import { javascriptReport } from '../../compiler-report.mjs';
 
+it('preserves separate callers for repeated prototype bodies', async () => {
+  const sink = 'class Sink { static hit() { return 1; } static again() { return 2; } }';
+  const prelude = sink + '\nexport function Desk() {}';
+  const files = {
+    'twins.js': `${prelude}
+Desk.prototype.run = function() { return Sink.hit(); };
+Desk.prototype.run = function() { return Sink.again(); };`,
+    'literal.js': `${prelude}
+Desk.prototype['r\\u0075n'] = function() { return Sink.hit(); };
+Desk.prototype[\`run\`] = () => Sink.again();`,
+    'escaped.js': `${prelude}
+Desk.prototype.r\\u0075n = function() { return Sink.hit(); };
+Desk.prototype.run = () => Sink.again();`,
+    'mixed.js': `${prelude}
+D\\u0065sk.prototype.run = () => Sink.hit();
+Desk.prototype.run = () => Sink.again();`,
+    'keyword.js': `${prelude}
+Desk.pr\\u006ftotype.run = function() { return Sink.hit(); };
+Desk.\\u{70}rototyp\\u0065['run'] = () => Sink.again();`,
+    'nested-keyword.js': `${prelude}
+export function attach() {
+  Desk.pr\\u006ftotype.run = () => Sink.hit();
+  Desk.\\u0070rototype.run = () => Sink.again();
+}`,
+    'dotted.js': `${prelude}
+Desk.prototype['a.b'] = () => Sink.hit();
+Desk.prototype.b = () => Sink.again();`,
+    'encoded.js': `${prelude}
+Desk.prototype['[Symbol.iterator]'] = () => Sink.hit();
+Desk.prototype['first\\x2elast'] = () => Sink.again();`,
+    'sameLine.js': `${prelude}
+Desk.prototype.run = () => Sink.hit(); Desk.prototype.run = () => Sink.again();`,
+    'ifelse.js': `${prelude}
+if (Math.random()) Desk.prototype.run = () => Sink.hit();
+else Desk.prototype.run = () => Sink.again();`,
+    'nested.js': `${prelude}
+export function attach() {
+  Desk.prototype.run = () => Sink.hit();
+  Desk.prototype.run = () => Sink.again();
+}`,
+    'library.js': 'export class External { run() { return 0; } }',
+    'foreign.js': `${prelude}
+import { External } from './library.js';
+External.prototype.run = () => Sink.hit();
+External.prototype.run = () => Sink.again();`,
+    'field.js': `${sink}
+export class Desk { run = () => Sink.hit(); }
+Desk.prototype.run = () => Sink.again();
+/** @param {Desk} desk */
+export function invoke(desk) { return desk.run(); }`,
+  };
+  const bodies = [
+    ['twins.js', 'Desk.run', 'Desk.run@3:0', 'Function'],
+    ['literal.js', 'Desk.run', 'Desk.run@3:0', 'Function'],
+    ['escaped.js', 'Desk.run', 'Desk.run@3:0', 'Function'],
+    ['mixed.js', 'Desk.run', 'Desk.run@3:0', 'Function'],
+    ['keyword.js', 'Desk.run', 'Desk.run@3:0', 'Function'],
+    ['nested-keyword.js', 'attach.run@3:2', 'attach.run@4:2', 'Function'],
+    ['dotted.js', 'Desk.a.b', 'Desk.b', 'Function'],
+    ['encoded.js', 'Desk.["[Symbol.iterator]"]', 'Desk.first.last', 'Function'],
+    ['sameLine.js', 'Desk.run', 'Desk.run@2:39', 'Function'],
+    ['ifelse.js', 'Desk.run', 'Desk.run@3:5', 'Function'],
+    ['nested.js', 'attach.run@3:2', 'attach.run@4:2', 'Function'],
+    ['foreign.js', 'run', 'run@4:0', undefined],
+    ['field.js', 'Desk.run', 'Desk.run@2:0', 'Class'],
+  ] as const;
+  const calls = bodies.flatMap(([file, first, second]) => [
+    `Method:${file}:${first} -> Method:${file}:Sink.hit#0`,
+    `Method:${file}:${second} -> Method:${file}:Sink.again#0`,
+  ]);
+  calls.push('Function:field.js:invoke -> Method:field.js:Desk.run');
+  await assertCachedCalls(files, calls, ({ repoPath, usedWorkerPool, graph }) => {
+    const owners = Array.from(graph.iterRelationshipsByType('HAS_METHOD'))
+      .filter(
+        (edge) =>
+          edge.sourceId.endsWith(':Desk') || edge.targetId.startsWith('Method:foreign.js:run'),
+      )
+      .map((edge) => edge.sourceId + ' -> ' + edge.targetId);
+    const expected = bodies.flatMap(([file, first, second, owner]) =>
+      owner ? [first, second].map((name) => `${owner}:${file}:Desk -> Method:${file}:${name}`) : [],
+    );
+    assert.deepEqual(owners.sort(), expected.sort());
+    if (!usedWorkerPool) return;
+    const report = javascriptReport({
+      root: repoPath,
+      files: Object.keys(files),
+      names: new Set(['hit', 'again', 'run']),
+    });
+    assert.deepEqual(report.diagnostics, []);
+    assert.equal(report.publishedCalls.length, calls.length);
+    comparePublishedCalls(report.publishedCalls, locatedCalls(graph), []);
+  });
+});
+
+it('attributes calls to the assigned prototype body even without a proven receiver', async () => {
+  const files = {
+    'app.js': `class Sink { static hit() { return 1; } }
+class Decoy { static hit() { return 2; } }
+export function Desk() {}
+Desk.prototype.run = function() { return Sink.hit(); };
+/** @param {{prototype: {run?: () => number}}} Desk */
+export function shadow(Desk) {
+  Desk.prototype.run = () => Sink.hit();
+}
+export function nested() {
+  function Desk() {}
+  Desk.prototype.run = function() { return Sink.hit(); };
+}
+export function attach() {
+  Desk.prototype.extra = () => Sink.hit();
+}
+/** @param {number} id */
+export function Rack(id) {}
+Rack.prototype.run = function() { return Sink.hit(); };
+export class Other { run() { return 3; } }
+Other.prototype.run = function() { return Sink.hit(); };
+export function R\\u006fom() {}
+R\\u006fom.prototype.run = function() { return Sink.hit(); };
+export class B\\u006fx { run() { return 4; } }
+Box.prototype.run = () => Sink.hit();`,
+  };
+  const callers = [
+    'Desk.run',
+    'shadow.run@6:2',
+    'nested.run@10:2',
+    'attach.extra@13:2',
+    'Rack.run',
+    'Other.run',
+    'R\\u006fom.run',
+    'B.u006fx.run',
+  ];
+  await assertCachedCalls(
+    files,
+    callers.map((caller) => `Method:app.js:${caller} -> Method:app.js:Sink.hit#0`),
+    ({ repoPath, usedWorkerPool, graph }) => {
+      const escapedOwners = Array.from(graph.iterRelationshipsByType('HAS_METHOD'))
+        .filter((edge) => edge.targetId === 'Method:app.js:B.u006fx.run')
+        .map((edge) => edge.sourceId);
+      assert.deepEqual(escapedOwners, ['Class:app.js:B.u006fx']);
+      if (!usedWorkerPool) return;
+      const report = javascriptReport({
+        root: repoPath,
+        files: Object.keys(files),
+        names: new Set(['hit']),
+      });
+      assert.deepEqual(report.diagnostics, []);
+      assert.equal(report.publishedCalls.length, callers.length);
+      comparePublishedCalls(report.publishedCalls, locatedCalls(graph), []);
+    },
+  );
+});
+
 it('projects JSDoc template constraints through nested balanced groups', async () => {
   const files = {
     'app.js': `class User { run() {} }

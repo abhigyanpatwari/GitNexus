@@ -2,6 +2,7 @@ import {
   callbackTypeFacts,
   observeCallbackTypes,
   checkSignature,
+  checkChoiceSignature,
   suppliedCallbacks,
 } from './declared-callbacks.mjs';
 import { availableParallelism } from 'node:os';
@@ -424,6 +425,18 @@ function choiceObserver(file, reports) {
 }
 
 function verifyOrigins(choices, observed, origins) {
+  const bySite = new Map(choices.map((choice) => [siteKey(choice.site), choice]));
+  assert.equal(bySite.size, choices.length);
+  const key = (site, status, target) => JSON.stringify([siteKey(site), status, target]);
+  const seen = new Set();
+  const calls = [];
+  for (const site of observed.CALLS.sites) {
+    const binding = key(site, site.status, site.target);
+    assert.ok(!seen.has(binding), 'Duplicate callable binding ' + binding);
+    seen.add(binding);
+    if (bySite.has(siteKey(site))) calls.push(binding);
+  }
+  if (!choices.length) return bySite;
   const rows = (values) =>
     values
       .map(({ site, alias, source, name, kind }) =>
@@ -435,26 +448,27 @@ function verifyOrigins(choices, observed, origins) {
     rows(choices.flatMap((choice) => choice.origins)),
     'Callable origins',
   );
-  const key = (use) => JSON.stringify([siteKey(use), use.target]);
-  const uses = new Set(observed.USES.sites.filter((use) => use.status === 'resolved').map(key));
-  for (const choice of choices) {
-    for (const use of choice.uses)
-      assert.ok(uses.has(key(use)), 'Missing callable signature at ' + siteKey(use));
-  }
+  assert.deepEqual(
+    calls.sort(),
+    choices
+      .flatMap(({ site, targets }) => targets.map((target) => key(site, 'resolved', target)))
+      .sort(),
+    'Callable bindings',
+  );
+  return bySite;
 }
 
 // Keep the selected signatures in the original compiler report. Only the
 // comparison of executable calls needs one record per possible declaration.
 export function executableCallReport(reference, observed, origins, evidence = null) {
-  if (!reference.callableChoices && !reference.declaredCallbacks && !reference.callbackInputs)
-    return reference;
-  const choices = reference.callableChoices ?? [];
-  if (choices.length) verifyOrigins(choices, observed, origins);
+  const signaturesOrInputs =
+    reference.callableChoices || reference.declaredCallbacks || reference.callbackInputs;
+  if (!signaturesOrInputs && !reference.callbacks) return reference;
+  const bySite = verifyOrigins(reference.callableChoices ?? [], observed, origins);
+  if (!signaturesOrInputs) return reference;
   const signatures = reference.declaredCallbacks ?? [];
   const pending = new Map(signatures.map((proof) => [siteKey(proof.site), proof]));
   assert.equal(pending.size, signatures.length, 'Duplicate declaration-only invocation');
-  const bySite = new Map(choices.map((choice) => [siteKey(choice.site), choice]));
-  assert.equal(bySite.size, choices.length);
   const publishedCalls = [];
   const CALLS = { sites: [], edges: [] };
   assert.equal(reference.CALLS.sites.length, reference.publishedCalls.length);
@@ -485,6 +499,7 @@ export function executableCallReport(reference, observed, origins, evidence = nu
     }
     assert.equal(siteKey(call), siteKey(site));
     assert.equal(site.status, 'resolved');
+    checkChoiceSignature(choice, observed, evidence);
     assert.equal(call.target, choice.signature);
     assert.equal(site.target, choice.signature);
     assert.deepEqual(edge, { from: call.caller, to: choice.signature });

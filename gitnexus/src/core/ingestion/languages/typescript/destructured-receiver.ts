@@ -63,7 +63,9 @@ function savedPropertyGuard(
   const selected = binding.bindingRange;
   const call = site.nameRange;
   const before = selected ? guards[selected.startLine + ':' + selected.startCol] : undefined;
-  const current = call ? guards[call.startLine + ':' + call.startCol] : undefined;
+  const at = site.atRange;
+  const root = site.receiverChain && guards[at.startLine + ':' + at.startCol];
+  const current = root || (call ? guards[call.startLine + ':' + call.startCol] : undefined);
   return before && current && before !== current ? true : (before ?? current);
 }
 

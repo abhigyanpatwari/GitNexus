@@ -618,6 +618,51 @@ export function shadow(api${ts ? ':typeof direct' : ''}) {
   });
 }
 
+test('retains a possible method declaration only outside the replacing branch', async () => {
+  const source = `const flag=Math.random()>0.5
+const direct={read(){return 1}}
+const original={peek(){return 2}}
+const prior=direct.read()
+if(flag) {
+ direct.read=()=>3
+ const alias=original
+ alias.peek=()=>4
+ direct.read()
+ original.peek()
+}
+const once=direct.read()+original.peek()
+const definite={run(){return 5}}
+definite.run=()=>6
+const after=definite.run()
+const changed={play(){return 7}}
+if(flag) changed.play=()=>8
+changed.play=()=>9
+const later=changed.play()
+const either={mark(){return 10}}
+if(flag) either.mark=()=>11
+else either.mark=()=>12
+const both=either.mark()
+export {prior,once,after,later,both}`;
+  const decoy = `function foreign(){return 13} export const registry={read:foreign,peek:foreign,run:foreign,play:foreign,mark:foreign}`;
+  const expected: string[] = [];
+  for (const file of ['typed.ts', 'plain.js']) {
+    const prefix = 'File:' + file + ' -> Method:' + file + ':';
+    expected.push(prefix + 'direct.read#0', prefix + 'direct.read#0', prefix + 'original.peek#0');
+  }
+  await assertCachedCalls(
+    { 'typed.ts': source, 'plain.js': source, 'decoy.ts': decoy, 'extra.js': decoy },
+    expected,
+    ({ graph }) => {
+      for (const file of ['typed.ts', 'plain.js']) {
+        const prefix = 'rel:CALLS:File:' + file + '->Method:' + file + ':';
+        assert.ok(graph.getRelationship(prefix + 'direct.read#0:4:12:4:25'));
+        assert.ok(graph.getRelationship(prefix + 'direct.read#0:12:11:12:24'));
+        assert.ok(graph.getRelationship(prefix + 'original.peek#0:12:25:12:40'));
+      }
+    },
+  );
+});
+
 test('checks the arguments of a literal member and of its saved closure separately', async () => {
   const fn = 'Function:app.ts:';
   const member = 'File:app.ts -> Property:app.ts:obj.make';

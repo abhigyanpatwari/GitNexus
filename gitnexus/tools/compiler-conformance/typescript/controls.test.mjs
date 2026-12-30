@@ -444,6 +444,65 @@ export function use() {
   );
 });
 
+test('keeps the key expression distinct from the invoked property', (t) => {
+  const project = mkdtempSync(path.join(tmpdir(), 'gitnexus-ts-callable-property-'));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  writeFileSync(path.join(project, 'library.ts'), 'export function original() {}');
+  writeFileSync(
+    path.join(project, 'app.ts'),
+    `import { original as named } from "./library";
+export function use() {
+  const saved = named;
+  const obj = { "run": named, [42]: saved, named };
+  obj["run"]();
+  obj[42]();
+  (obj.named)();
+  obj.named();
+  const Symbol = { iterator: Math.random() ? "run" as const : "named" as const };
+  obj[Symbol.iterator]();
+}`,
+  );
+  const { CALLABLE_PROPERTIES } = compilerReport(project);
+  // The shadowed Symbol supplies two possible keys. Its own iterator property
+  // belongs to the key expression and cannot identify either registration.
+  assert.deepEqual(
+    CALLABLE_PROPERTIES.sites.map(({ start, target }) => [start, target]),
+    [
+      ['5:2', 'app.ts#4:16'],
+      ['6:2', 'app.ts#4:30'],
+      ['7:2', 'app.ts#4:43'],
+      ['8:2', 'app.ts#4:43'],
+    ],
+  );
+});
+
+test('checks grouped values independently of the property name', (t) => {
+  const project = mkdtempSync(path.join(tmpdir(), 'gitnexus-grouped-values-'));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  writeFileSync(
+    path.join(project, 'app.ts'),
+    `function target() {}
+function other() {}
+export function save() {
+  return {
+    "go": (target),
+    [42]: (((other))),
+    [Symbol.iterator]: (target),
+    dynamic: (Math.random() ? target : other),
+  };
+}`,
+  );
+  const { FUNCTION_VALUES } = compilerReport(project);
+  assert.deepEqual(
+    FUNCTION_VALUES.sites.map(({ start, end, target }) => [start, end, target]),
+    [
+      ['5:11', '5:17', 'app.ts#1:0'],
+      ['6:13', '6:18', 'app.ts#2:0'],
+      ['7:24', '7:30', 'app.ts#1:0'],
+    ],
+  );
+});
+
 test('a substituted call signature cannot identify the implementation of a cast member', async (t) => {
   const project = mkdtempSync(path.join(tmpdir(), 'gitnexus-ts-member-cast-'));
   t.after(() => rmSync(project, { recursive: true, force: true }));
@@ -2138,7 +2197,8 @@ test('selected callable signatures stay separate from every executable branch', 
       reports = report;
     },
   );
-  const { reference, publishedCalls, freeCallSites, observed, callableOrigins } = reports;
+  const { reference, publishedCalls, freeCallSites, observed, callableOrigins, declaredEvidence } =
+    reports;
   assert.equal(counts.CALLS, 9);
   assert.deepEqual(
     reference.CALLS.sites
@@ -2148,7 +2208,9 @@ test('selected callable signatures stay separate from every executable branch', 
   );
   assert.equal(reference.publishedCalls.length, 9);
   assert.equal(publishedCalls.length, 10);
-  const expected = executableCallReport(reference, observed, callableOrigins);
+  const verify = (graph, origins) =>
+    executableCallReport(reference, graph, origins, declaredEvidence);
+  const expected = verify(observed, callableOrigins);
   const calls = publishedCalls.map(({ site, from, to }) => ({ ...site, caller: from, target: to }));
   const check = (list) => comparePublishedCalls(expected.publishedCalls, list, freeCallSites);
   check(calls);
@@ -2176,17 +2238,66 @@ test('selected callable signatures stay separate from every executable branch', 
   const origins = structuredClone(callableOrigins);
   assert.equal(origins.length, 11);
   origins[0].source.start = '22:32';
-  assert.throws(() => executableCallReport(reference, observed, origins), /callable origins/i);
+  assert.throws(() => verify(observed, origins), /callable origins/i);
   const wrongAlias = structuredClone(callableOrigins);
   wrongAlias[0].alias = wrongAlias.at(-1).alias;
-  assert.throws(() => executableCallReport(reference, observed, wrongAlias), /callable origins/i);
-  assert.throws(
-    () => executableCallReport(reference, observed, callableOrigins.slice(1)),
-    /callable origins/i,
-  );
+  assert.throws(() => verify(observed, wrongAlias), /callable origins/i);
+  assert.throws(() => verify(observed, callableOrigins.slice(1)), /callable origins/i);
   const spoof = structuredClone(observed);
   spoof.USES.sites.find((site) => site.start === '21:47').target = 'index.ts#21:7';
-  assert.throws(() => executableCallReport(reference, spoof, callableOrigins), /signature/i);
+  assert.throws(() => verify(spoof, callableOrigins), /signature/i);
+});
+
+test('same-line callable choices require the selected signature and one binding per branch', async (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'gitnexus-callable-alias-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(
+    path.join(dir, 'main.ts'),
+    `export type Handler = (x:number) => number;
+function one(x:number){ return x+1 }
+function two(x:number){ return x+2 }
+export function pair(o:{a?: Handler; b?: Handler}){ const f=o.a ?? one; const g=o.b ?? two; return f(1)+g(2) }`,
+  );
+  let reports;
+  await compareProject(dir, { workerPoolSize: 1 }, [], (value) => {
+    reports = value;
+  });
+  const { reference, observed, callableOrigins, declaredEvidence } = reports;
+  const verify = (graph, facts = declaredEvidence) =>
+    executableCallReport(reference, graph, callableOrigins, facts);
+  assert.deepEqual(
+    verify(observed).CALLS.sites.map(({ start, end, target }) => [start, end, target]),
+    [
+      ['4:99', '4:103', 'main.ts#2:0'],
+      ['4:104', '4:108', 'main.ts#3:0'],
+    ],
+  );
+  assert.deepEqual(
+    reference.callableChoices.map(({ signature, uses }) => [signature, uses[0].start]),
+    [
+      ['main.ts#1:22', '4:28'],
+      ['main.ts#1:22', '4:41'],
+    ],
+  );
+  for (const relation of ['CALLS', 'USES']) {
+    const duplicate = structuredClone(observed);
+    duplicate[relation].sites.push(duplicate[relation].sites[0]);
+    assert.throws(() => verify(duplicate), /callable/i);
+  }
+  assert.throws(() => verify(observed, null), /callable signature evidence/i);
+  const [fn] = declaredEvidence.functions;
+  assert.deepEqual(fn, {
+    range: { file: 'main.ts', start: '1:22', end: '1:42' },
+    parent: { file: 'main.ts', start: '1:7', end: '1:43' },
+  });
+  for (const functions of [
+    [],
+    [fn, fn],
+    [{ ...fn, range: { ...fn.range, end: '1:43' } }],
+    [{ ...fn, parent: { ...fn.parent, start: '1:0' } }],
+  ]) {
+    assert.throws(() => verify(observed, { ...declaredEvidence, functions }), /function type/i);
+  }
 });
 
 test('callable alternatives preserve alias scopes, closure captures and direct call spans', async (t) => {
@@ -2250,6 +2361,9 @@ test('wrapper projections require exact callback declarations, owners and member
   assert.deepEqual(reports, snapshot);
   assert.equal(expected.publishedCalls.length, 63);
   assert.deepEqual(actual.CALLABLE_PROPERTIES, reference.CALLABLE_PROPERTIES);
+  const duplicate = structuredClone(observed);
+  duplicate.CALLS.sites.push(duplicate.CALLS.sites[0]);
+  assert.throws(() => executableCallReport(reference, duplicate, []), /Duplicate callable binding/);
   const calls = publishedCalls.map(({ site, from, to }) => ({ ...site, caller: from, target: to }));
   const check = (values, free = freeCallSites) =>
     comparePublishedCalls(expected.publishedCalls, values, free);
@@ -2597,6 +2711,12 @@ test('declaration-only callbacks require the indexed signature and parameter at 
   const producer = (facts) =>
     facts.parameters.find((p) => p.scope.file === 'src/store.ts' && p.scope.start === '20:23');
   const invoke = (facts) => facts.calls.find((c) => c.name === 'set');
+  rejects((facts) => {
+    invoke(facts).caller.end = '44:4';
+  }, /Callback caller/);
+  rejects((_, result) => {
+    result.CALLS.sites.push(result.CALLS.sites.find(query));
+  }, /Duplicate callable binding/);
   rejects((_, result) => {
     result.CALLS.sites.find((s) => s.target === 'src/query-hook.ts#7:24').target = owner;
   }, /Callback consumer/);

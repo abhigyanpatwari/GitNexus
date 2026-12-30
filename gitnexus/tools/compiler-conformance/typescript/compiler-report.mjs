@@ -1,4 +1,4 @@
-import { callbackArgument, declaredCallback } from './declared-callbacks.mjs';
+import { callbackArgument, declaredCallback, selectedAliasType } from './declared-callbacks.mjs';
 import { compilerPath } from '../toolchain.mjs';
 import { callbackEvidence } from './callback-publication.mjs';
 import assert from 'node:assert/strict';
@@ -7,6 +7,7 @@ import { compareCodeUnits } from '../compare.mjs';
 import {
   callableClassField,
   callableFieldBody,
+  computedLiteralName,
   declarationKey,
   diagnosticKey,
   invocationBase,
@@ -486,7 +487,16 @@ function reportProject(
       }
       if (!targets.size || (!targets.has(signature) && !uses.length)) return;
       result.callableChoices ??= [];
-      result.callableChoices.push({ site, alias, signature, origins, uses, targets: [...targets] });
+      const annotation = selectedAliasType(root, selected);
+      result.callableChoices.push({
+        site,
+        alias,
+        signature,
+        origins,
+        uses,
+        annotation,
+        targets: [...targets],
+      });
     }
 
     const callback = callbackEvidence(root, project, (body) =>
@@ -500,7 +510,14 @@ function reportProject(
         result.callbackInputs.push(input);
       }
       if (signatureCallee && selected.kind === SyntaxKind.FunctionType) {
-        const declaration = declaredCallback(root, project, node, signatureCallee, selected);
+        const declaration = declaredCallback(
+          root,
+          project,
+          node,
+          signatureCallee,
+          selected,
+          caller,
+        );
         if (declaration) {
           result.declaredCallbacks ??= [];
           result.declaredCallbacks.push(declaration);
@@ -529,6 +546,30 @@ function reportProject(
         type && checker.getSignaturesOfType(checker.getNonNullableType(type), SignatureKind.Call);
       const original = signatures?.length === 1 && signatures[0].declaration?.resolve(project);
       if (original && identity(root, original) === identity(root, selected)) return body;
+    }
+
+    // A named function stored on an object has two declarations to check.
+    // Look up a literal key on the receiver. The symbol of a dynamic key can
+    // instead name an unrelated declaration on the object supplying the key.
+    function storedProperty(callee) {
+      const access = unwrapExpression(callee);
+      let symbol;
+      if (access.kind === SyntaxKind.ElementAccessExpression) {
+        const name = computedLiteralName(access, checker);
+        if (name === undefined) return;
+        const type = checker.getTypeAtLocation(access.expression);
+        if (type) symbol = checker.getPropertyOfType(checker.getNonNullableType(type), name);
+      } else if (access.kind === SyntaxKind.PropertyAccessExpression) {
+        symbol = checker.getSymbolAtLocation(access.name);
+      }
+      if (symbol?.declarations.length !== 1) return;
+      const field = symbolDeclaration(symbol, project);
+      if (
+        field?.kind === SyntaxKind.ShorthandPropertyAssignment ||
+        (field?.kind === SyntaxKind.PropertyAssignment &&
+          unwrapExpression(field.initializer).kind === SyntaxKind.Identifier)
+      )
+        return field;
     }
 
     function call(node, callee) {
@@ -566,12 +607,12 @@ function reportProject(
         edge('CALLS', caller, body ?? selected, node);
         recordCallback(node, caller, parameter, selected, property && member, !body && callee);
       }
+      const field = property ? member : storedProperty(callee);
       if (
-        property &&
-        (member?.kind === SyntaxKind.ShorthandPropertyAssignment ||
-          member?.kind === SyntaxKind.PropertyAssignment)
+        field?.kind === SyntaxKind.ShorthandPropertyAssignment ||
+        field?.kind === SyntaxKind.PropertyAssignment
       )
-        edge('CALLABLE_PROPERTIES', caller, member, node);
+        edge('CALLABLE_PROPERTIES', caller, field, node);
       return selected;
     }
 
@@ -627,6 +668,10 @@ function reportProject(
       );
     }
 
+    function isAccessor(node) {
+      return node?.kind === SyntaxKind.GetAccessor || node?.kind === SyntaxKind.SetAccessor;
+    }
+
     function recordInheritedMethodSelection(node, instance, constructorType) {
       const inherited = new Map();
       for (const base of baseHierarchy(checker.getBaseTypes(instance))) {
@@ -635,7 +680,7 @@ function reportProject(
           : base;
         for (const member of checker.getPropertiesOfType(receiver)) {
           const declaration = symbolDeclaration(member, project);
-          if (!isMethod(declaration)) continue;
+          if (!isMethod(declaration) && !isAccessor(declaration)) continue;
           const candidates = inherited.get(member.name) ?? new Set();
           candidates.add(identity(root, declaration));
           inherited.set(member.name, candidates);
@@ -649,7 +694,10 @@ function reportProject(
           propertyBySymbolName(constructorType ?? instance, name),
           project,
         );
-        if (isMethod(selected) && candidates.has(identity(root, selected))) {
+        if (
+          (isMethod(selected) || isAccessor(selected)) &&
+          candidates.has(identity(root, selected))
+        ) {
           edge('METHOD_OVERRIDES', node, selected);
         }
       }
@@ -667,7 +715,7 @@ function reportProject(
       );
       if (!classBase) return;
       for (const method of node.members) {
-        if (!isMethod(method)) continue;
+        if (!isMethod(method) && !isAccessor(method)) continue;
         const receiver = hasModifier(method, SyntaxKind.StaticKeyword)
           ? checker.getTypeAtLocation(base.expression)
           : type;
@@ -675,8 +723,15 @@ function reportProject(
           receiver,
           checker.getSymbolAtLocation(method.name)?.name,
         );
-        const target = symbolDeclaration(member, project);
-        if (isMethod(target)) edge('METHOD_OVERRIDES', node, target);
+        // The checker exposes both accessors as one property. Only a
+        // declaration of the same kind overrides this particular body.
+        if (isAccessor(method)) {
+          const matched = member?.declarations.find(({ kind }) => kind === method.kind);
+          if (matched) edge('METHOD_OVERRIDES', node, matched.resolve(project));
+        } else {
+          const target = symbolDeclaration(member, project);
+          if (isMethod(target)) edge('METHOD_OVERRIDES', node, target);
+        }
       }
     }
 
@@ -830,11 +885,11 @@ function reportProject(
       return symbolDeclaration(target, project);
     }
 
-    function recordFunctionValue(node) {
+    function recordFunctionValue(node, initializer = node.initializer) {
       const shorthand = node.kind === SyntaxKind.ShorthandPropertyAssignment;
-      let value = shorthand ? node.name : node.initializer;
+      let value = shorthand ? node.name : initializer;
       if (
-        node.name.kind === SyntaxKind.Identifier &&
+        node.kind === SyntaxKind.BinaryExpression ||
         value?.kind === SyntaxKind.ParenthesizedExpression
       )
         value = unwrapExpression(value);
@@ -1007,6 +1062,16 @@ function reportProject(
     function visit(node) {
       if (inventory) recordDeclaration(node);
       switch (node.kind) {
+        case SyntaxKind.BinaryExpression: {
+          if (node.operatorToken.kind !== SyntaxKind.EqualsToken) break;
+          const target = unwrapExpression(node.left);
+          if (
+            target.kind === SyntaxKind.PropertyAccessExpression ||
+            target.kind === SyntaxKind.ElementAccessExpression
+          )
+            recordFunctionValue(node, node.right);
+          break;
+        }
         case SyntaxKind.PropertyAssignment:
         case SyntaxKind.ShorthandPropertyAssignment:
           recordFunctionValue(node);

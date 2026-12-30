@@ -76,7 +76,7 @@ import {
   typescriptModuleExports,
 } from '../typescript/module-exports.js';
 import { typescriptArityCompatibility, typescriptMergeBindings } from '../typescript/index.js';
-import { makeVueResolveImportTarget } from './import-target.js';
+import { makeTsResolveImportTarget } from '../typescript/import-target.js';
 import { extractVueTemplateEdgeData } from '../../vue-sfc-extractor.js';
 import { extractParsedFile } from '../../scope-extractor-bridge.js';
 import { indexOnlyElementType } from '../../type-extractors/shared.js';
@@ -128,7 +128,7 @@ const vueScopeResolver: ScopeResolver = {
   importsBindAtLexicalScope: true,
   ownedMembersBindAtModuleScope: false,
 
-  resolveImportTarget: makeVueResolveImportTarget(),
+  resolveImportTarget: makeTsResolveImportTarget(),
   moduleExports: typescriptModuleExports,
   resolveDependentReferences: typescriptScopeResolver.resolveDependentReferences,
   resolveUnqualifiedCall: typescriptScopeResolver.resolveUnqualifiedCall,

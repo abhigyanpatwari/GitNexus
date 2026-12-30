@@ -35,7 +35,6 @@ export const BASELINE_INITIALIZATION_CYCLES: readonly string[] = [
   'core/ingestion/languages/r: import-target.ts > namespace-imports.ts > import-target.ts',
   'core/ingestion/languages/r: import-target.ts > package-config.ts > namespace-imports.ts > import-target.ts',
   'core/ingestion/languages/rust: import-target.ts > simple-hooks.ts > import-target.ts',
-  'core/ingestion/languages/typescript: local-loaders.ts > param-destructuring.ts > module-kind.ts > local-loaders.ts',
 ];
 
 const grammar = (key: string, call = '_require(this.packageName)') =>

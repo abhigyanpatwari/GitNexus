@@ -1,6 +1,6 @@
 # JavaScript Ingestion Gaps
 
-The project audit compares `ea43438b3` and `728944f91` on the same inputs. The [receiver snapshot](receiver-resolution-audit.md) uses the earlier `c35806d24` benchmark. Both measurements cover specific fixtures.
+The project audit compares `ea43438b3` and `d9febe8ef` on the same inputs. The [receiver snapshot](receiver-resolution-audit.md) uses the earlier `c35806d24` benchmark. Both measurements cover specific fixtures.
 
 ## ECMAScript audit
 
@@ -29,6 +29,8 @@ The variants with exact agreement contain 1,416,858 checked spans, up from 1,405
 [Babel's proposal plugins](https://babeljs.io/docs/babel-parser#plugins) parse all 505 valid proposal variants when enabled by the corresponding Test262 feature tags. The provider still needs error recovery on 205 deferred imports, 176 source-phase imports and 16 decorator cases. These 397 variants have reference spans, but the recovered trees cannot prove a match.
 
 The [package tests](../../gitnexus/tools/compiler-conformance/javascript/test/resolution/conditional-modules.test.ts) distinguish an explicit CommonJS package from an unspecified format, an unnamed package boundary from its parent, and Node ESM lookup from compiler-assisted mixed projects. The [member tests](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/class-value-members.test.ts) check both grammars and disk replay. Fields named `static` or `readonly` remain ordinary properties. Opposite-side fields of the same name have position-qualified IDs.
+
+Separate [object method tests](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/direct-literal-calls.test.ts) and [nested call tests](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/nested-literal-calls.test.ts) check which function runs before and after a write, including calls through a saved method. In `button.setup().click()`, a copied `setup` can return the new button even though the original object owns the method declaration. The tests check the owner of each call and the callback selected after a write on fresh and replayed indexes. Conditional returns and repeated writes still need broader verification.
 
 ## Receiver shape snapshot
 

@@ -42,6 +42,19 @@ function iteratorProperty(member: SyntaxNode) {
     : methodPropertyName(member.childForFieldName('index'));
 }
 
+/** Only a yield statement can establish a direct output. A delegated
+ * operand requires an independent check of its iterator elements. */
+export function directYieldValue(statement: SyntaxNode, delegated = false) {
+  if (statement.type !== 'expression_statement') return;
+  const value = unwrapLiteral(statement.namedChildren.find((n) => !n.isExtra) ?? null);
+  if (
+    value?.type !== 'yield_expression' ||
+    value.children.some((c) => c.type === '*') !== delegated
+  )
+    return;
+  return unwrapLiteral(value.namedChildren.find((n) => !n.isExtra) ?? null);
+}
+
 export function emptyInvocation(node: SyntaxNode | null) {
   if (node?.type !== 'call_expression' || node.childForFieldName('type_arguments')) return;
   const args = node.childForFieldName('arguments');

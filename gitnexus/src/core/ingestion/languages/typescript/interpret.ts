@@ -385,10 +385,9 @@ export function interpretTsTypeBinding(captures: CaptureMatch): ParsedTypeBindin
   const isDestructured = captures['@type-binding.destructured'] !== undefined;
   const isMemberAlias = captures['@type-binding.member-alias'] !== undefined;
   const isMapTupleEntry = captures['@type-binding.map-tuple-entry'] !== undefined;
-  const isInstanceofNarrow = captures['@type-binding.instanceof-narrow'] !== undefined;
   const isAlias = captures['@type-binding.alias'] !== undefined;
-  const preserveRawTypeName =
-    isDestructured || isMemberAlias || isMapTupleEntry || isInstanceofNarrow || isAlias;
+  // An instanceof constructor uses the same leaf and published path as an annotation.
+  const preserveRawTypeName = isDestructured || isMemberAlias || isMapTupleEntry || isAlias;
   if (!preserveRawTypeName) {
     rawType = stripQualifier(rawType);
   }
@@ -539,8 +538,12 @@ export function tsQualifiedTypeLookupSpelling(
   typeRef: TypeRef,
   scopes?: ScopeResolutionIndexes,
 ): { spelling: string; scope: ScopeId } | null | undefined {
-  const written = typeRef.declaredSpelling;
+  const self = typeRef.source === 'self';
+  const written = typeRef.declaredSpelling ?? (self ? typeRef.rawName : undefined);
   if (!written?.includes('.') || !scopes) return;
+  // Constructor calls use the static side. Instance-chain folding must not
+  // retry a missed namespace lookup against a local class with the same leaf.
+  if (self && written.startsWith('typeof ')) return null;
   // Index steps retain the complete qualified element. Parameter annotations
   // can also carry a normalized leaf that lost its namespace.
   const exact = written === typeRef.rawName;
@@ -680,7 +683,7 @@ function stripArraySuffix(text: string): string {
 /** `models.User` → `User`. TS doesn't carry a qualified-suffix exception
  *  list today — `.values()` / `.keys()` use method-call syntax and are
  *  resolved via the member-call chain, not via a dotted type. */
-function stripQualifier(text: string): string {
+export function stripQualifier(text: string): string {
   if (!text.includes('.') || text.startsWith('[')) return text;
   const open = text.indexOf('<');
   // A qualifier in an argument belongs to the argument, never to its owner.

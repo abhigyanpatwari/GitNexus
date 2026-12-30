@@ -4,7 +4,7 @@ import { sourceRangeKey, syntheticCapture, type SyntaxNode } from '../../utils/a
 import { assertCloneable } from '../../workers/clone-safety.js';
 import { hasCompilerCommonJsIndicator, isCommonJsModule } from './cjs-export-assignment.js';
 import { canonicalTypeScriptName } from './identifiers.js';
-import { boundNames } from './local-loaders.js';
+import { boundNames } from './write-paths.js';
 import {
   hasEsmSyntax,
   type ConditionalEsmExports,
@@ -84,16 +84,28 @@ function pendingDeclarations(filePath: string): DeclarationScope | undefined {
 
 export function recordAwaitedValue(filePath: string, facts: ReceiverFacts): void {
   if (
+    !facts.declaredReceivers &&
+    !facts.documentedBase &&
     !facts.programImports &&
+    !facts.exportedKeys &&
+    !facts.importedKeys &&
     !facts.exportedConstructors &&
     !facts.importedResults &&
+    !facts.overloadBodies &&
+    !facts.delegatedMethods &&
+    !facts.changedReceivers &&
+    !facts.opaqueMemberWrites &&
+    !facts.memberFallbacks &&
     !facts.awaitedValues &&
     !facts.shadowedPromises &&
     !facts.valueAliases &&
     !facts.literalValues &&
+    !facts.replacedLiteralMembers &&
     !facts.staticMemberBlockers &&
     !facts.nestedLiterals &&
     !facts.changedLiteralCalls &&
+    !facts.initializedMethods &&
+    !facts.firstInstanceCalls &&
     !facts.prototypeCalls &&
     !facts.prototypeEscapes &&
     !facts.wrappedReceiverCalls &&
@@ -460,7 +472,9 @@ export function recordReturnedCallables(filePath: string, facts: ReturnedCallabl
   if (
     !facts.callbackArguments &&
     !facts.callbackInvocations &&
+    !facts.conditionalMembers &&
     !facts.factories &&
+    !facts.getters &&
     !facts.returnedNames &&
     !facts.identityReturns &&
     !facts.calls &&

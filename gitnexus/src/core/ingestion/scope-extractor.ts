@@ -78,6 +78,7 @@
  *   - `ParsedFile.referenceSites` — pre-resolution usage facts.
  */
 
+import { rangesEqual } from 'gitnexus-shared/scope-resolution/scope-tree.js';
 import type {
   BindingRef,
   CallableFlowExpectedSignature,
@@ -104,7 +105,6 @@ import type {
 import {
   buildPositionIndex,
   buildScopeTree,
-  rangesEqual,
   canParentScope,
   lookupLexicalName,
   makeScopeId,
@@ -2439,7 +2439,11 @@ function callableFlowOperand(
 ): CallableFlowOperand | undefined {
   const cap = match[`@callable-flow.${role}`];
   if (cap === undefined || !nonEmpty(cap.text)) return undefined;
-  const inScope = scopeAtCapture(positionIndex, filePath, cap.range);
+  // A captured write can take effect at a call in a different lexical
+  // scope. Retain the activation range for ordering and resolve the
+  // destination where the provider observed its binding.
+  const anchor = role === 'destination' ? match['@callable-flow.destination-scope'] : undefined;
+  const inScope = scopeAtCapture(positionIndex, filePath, anchor?.range ?? cap.range);
   if (inScope === undefined) return undefined;
   const expressionKind = parseCallableOperandKind(match[`@callable-flow.${role}-kind`]?.text);
   const indirection = parseNonNegativeInt(match[`@callable-flow.${role}-indirection`]?.text);

@@ -1,5 +1,5 @@
 import { it } from 'node:test';
-import { assertCachedCalls } from '../../../support/cached-calls.js';
+import { assertCachedCalls, assertCallAt } from '../../../support/cached-calls.js';
 
 for (const extension of ['js', 'ts']) {
   const app = 'app.' + extension;
@@ -142,7 +142,27 @@ export function read() { const x = { run: first }; let y; ({ y = x.run } = {}); 
         call('afterPattern', 'second'),
         call('afterDirect', 'second'),
         call('afterQuoted', 'second'),
+        call('grouped', 'first'),
+        call('grouped', 'second'),
+        call('computed', 'first'),
+        call('computed', 'second'),
       ],
+      ({ graph }) => {
+        // The branch either retains first or installs second before f is saved.
+        for (const [name, span] of [
+          ['grouped', '11:110:11:113'],
+          ['computed', '14:114:14:117'],
+        ] as const) {
+          for (const target of ['first', 'second']) {
+            assertCallAt(
+              graph,
+              'Function:' + app + ':' + name,
+              'Function:' + app + ':' + target,
+              span,
+            );
+          }
+        }
+      },
     );
   });
 

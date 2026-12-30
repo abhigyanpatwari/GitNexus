@@ -1,4 +1,4 @@
-import { assertCachedCalls } from '../../../support/cached-calls.js';
+import { assertCachedCalls, assertCallAt } from '../../../support/cached-calls.js';
 import { expect, it } from '../../../support/fixtures.js';
 import { callableCallSiteLines } from '../../../../../test/helpers/callable-value-flow.js';
 
@@ -303,7 +303,16 @@ export function returned(next){const ui={ expose(){return this}, View(){} }; ui.
       'Function:page.jsx:short -> Method:page.jsx:short.View@3:44#0',
       'Function:page.jsx:saved -> Method:page.jsx:saved.View@4:34#0',
       'Function:page.jsx:saved -> Method:page.jsx:saved.View@4:34#0',
+      // expose runs on the original object before the assignment replaces View.
+      'Function:page.jsx:returned -> Method:page.jsx:returned.expose@6:42#0',
     ],
+    ({ graph }) =>
+      assertCallAt(
+        graph,
+        'Function:page.jsx:returned',
+        'Method:page.jsx:returned.expose@6:42#0',
+        '7:77:7:88',
+      ),
   );
 });
 

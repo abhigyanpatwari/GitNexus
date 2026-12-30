@@ -1,7 +1,7 @@
 import type Parser from 'tree-sitter';
 import { hasEsmSyntax } from '../../ts-js-export-marker.js';
 import { FUNCTION_NODE_TYPES } from '../../utils/ast-helpers.js';
-import { strictBody } from '../typescript/contextual-keywords.js';
+import { strictBody } from '../typescript/script-scope.js';
 import type { Change } from '../typescript/syntax-recovery.js';
 import { jsCachedTreeMatchesGrammar } from './grammar.js';
 

@@ -20,6 +20,7 @@ import type { CaptureMatch } from 'gitnexus-shared';
 import {
   getCallableFlowCaptureStats,
   resetCallableFlowCaptureStats,
+  synthesizeCallableFlowCaptures,
 } from '../../../src/core/ingestion/utils/callable-flow-captures.js';
 import { emitDartScopeCaptures } from '../../../src/core/ingestion/languages/dart/captures.js';
 import { emitKotlinScopeCaptures } from '../../../src/core/ingestion/languages/kotlin/index.js';
@@ -28,7 +29,11 @@ import { emitCppScopeCaptures } from '../../../src/core/ingestion/languages/cpp/
 import { emitPhpScopeCaptures } from '../../../src/core/ingestion/languages/php/index.js';
 import { emitPythonScopeCaptures } from '../../../src/core/ingestion/languages/python/index.js';
 import { emitJsScopeCaptures } from '../../../src/core/ingestion/languages/javascript/index.js';
-import { emitTsScopeCaptures } from '../../../src/core/ingestion/languages/typescript/captures.js';
+import { getJsParser } from '../../../src/core/ingestion/languages/javascript/query.js';
+import {
+  emitTsScopeCaptures,
+  tsJsCallableReference,
+} from '../../../src/core/ingestion/languages/typescript/captures.js';
 import {
   isLanguageAvailable,
   loadLanguage,
@@ -219,12 +224,44 @@ function nestedSubscriptDestination(depth: number, key = '0'): string {
   return `${target} = 1;\n`;
 }
 
+// Exercise the shared destination search independently of the earlier
+// provider check that rejects an unresolvable computed destination.
+function sharedAssignmentCaptures(source: string) {
+  const tree = getJsParser().parse(source);
+  if (!tree) throw new Error('parse failed');
+  const empty = new Set<string>();
+  return synthesizeCallableFlowCaptures(tree.rootNode, {
+    functionNodeTypes: empty,
+    callNodeTypes: empty,
+    parameterListNodeTypes: empty,
+    parameterNodeTypes: empty,
+    bindingNodeTypes: empty,
+    assignmentNodeTypes: new Set(['assignment_expression']),
+    identifierNodeTypes: new Set(['identifier', 'property_identifier']),
+    extractCallableReference: tsJsCallableReference,
+  });
+}
+
 // The second-leaf search answers "more than one identifier leaf?" and must stop
 // at the second leaf it reaches. Finishing the subtree around that leaf first
 // walked the whole receiver of `a.f.f…` and the whole nest under a destination
 // that holds the next assignment: O(depth) per operand, O(depth^2) per nest.
 describe('the second-leaf search stops at the second leaf', () => {
   const depths = [8, 16, 64];
+
+  it.each([
+    { emit: emitJsScopeCaptures, file: 'nest.js' },
+    { emit: emitTsScopeCaptures, file: 'nest.ts' },
+  ])('$file skips unresolved store operands at every depth', ({ emit, file }) => {
+    // Only the innermost literal key has an identifiable destination.
+    // A store under a computed key cannot assign the receiver itself.
+    for (const depth of depths) {
+      expect(emittedOperandNodeVisits(emit, file, nestedSubscriptDestination(depth))).toBe(3);
+      expect(emittedOperandNodeVisits(emit, file, nestedSubscriptDestination(depth, 'this'))).toBe(
+        0,
+      );
+    }
+  });
 
   it.each([
     {
@@ -245,7 +282,7 @@ describe('the second-leaf search stops at the second leaf', () => {
     },
     {
       shape: 'JavaScript: a destination that holds the next assignment',
-      emit: emitJsScopeCaptures,
+      emit: sharedAssignmentCaptures,
       file: 'nest.js',
       // A literal key identifies the destination without a second leaf search.
       source: (depth: number) => nestedSubscriptDestination(depth),
@@ -254,7 +291,7 @@ describe('the second-leaf search stops at the second leaf', () => {
     },
     {
       shape: 'JavaScript: a nested assignment with a runtime key at the innermost store',
-      emit: emitJsScopeCaptures,
+      emit: sharedAssignmentCaptures,
       file: 'nest.js',
       source: (depth: number) => nestedSubscriptDestination(depth, 'this'),
       perLevel: 14,

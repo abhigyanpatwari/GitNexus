@@ -43,6 +43,7 @@ import type {
   BindingRef,
   ImportEdge,
   LookupPurpose,
+  NameClaimResult,
   ParsedFile,
   Scope,
   ScopeId,
@@ -453,6 +454,26 @@ export function typeRefLookupPurpose(binding: TypeRef): LookupPurpose {
   );
 }
 
+function typeBindingDescribesValue(claim: NameClaimResult): boolean {
+  const { typeBinding, bindings, imports } = claim;
+  if (typeBinding?.source === 'return-annotation' || typeBinding?.lookupPurpose === 'value')
+    return true;
+  if (typeBinding?.source !== 'annotation' || bindings.length !== 1 || imports.length !== 1)
+    return false;
+
+  // A named import can carry separate declarations in the two namespaces.
+  // The shared map mirrors the original target's annotation. It does not
+  // describe a distinct type-only declaration selected for this same import.
+  const { def, via } = bindings[0];
+  const source = imports[0];
+  return (
+    via?.typeOnly === true &&
+    via.targetFile === source.targetFile &&
+    source.targetDefId !== undefined &&
+    source.targetDefId !== def.nodeId
+  );
+}
+
 /** Walk `ref.rawName` through the scope chain's typeBindings looking
  *  for a terminal class-like rawName. Mirrors the in-extractor
  *  `followChainedRef` but operates on post-finalize Scope objects so
@@ -505,16 +526,11 @@ export function followChainPostFinalize(
     const purpose = typeRefLookupPurpose(current);
     const lookup = { purpose, position: current.lookupPosition };
     const claim = lookupNameClaim(lookupScope, current.rawName, scopes, lookup);
-    // A TYPE read that finds a type has its answer. A callable's return fact
-    // keyed by the same spelling (typeBindings keep one map for both namespaces)
-    // answers a call of that name, never the type: a function and a struct may
-    // share a name when the language keeps values and types apart.
+    // Values and types share the typeBindings map. A declared type cannot
+    // be replaced by a value assignment or a call result with the same name.
     const namesType =
       purpose === 'type' && claim.bindings.some((binding) => isShapeLike(binding.def.type));
-    let next =
-      namesType && claim.typeBinding?.source === 'return-annotation'
-        ? undefined
-        : claim.typeBinding;
+    let next = namesType && typeBindingDescribesValue(claim) ? undefined : claim.typeBinding;
     if (
       !namesType &&
       claim.bindings.length > 0 &&

@@ -1,8 +1,9 @@
-import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { outerParenthesizedExpression, type SyntaxNode } from '../../utils/ast-helpers.js';
 import {
   canonicalTypeScriptName,
   constAssertionOperand,
   literalMethodName,
+  methodPropertyName,
   numericLiteralValue,
   qualifiedHeritageName,
   signedNumericLiteral,
@@ -167,11 +168,13 @@ export function indexInitializer(value: SyntaxNode | null) {
 // A bare const initialized from Symbol.iterator widens to symbol. A matching
 // typeof annotation retains the exact well-known symbol in TypeScript.
 export function symbolKeyOf(item: SyntaxNode, value: SyntaxNode | null) {
-  if (value?.type !== 'member_expression') return;
+  if (value?.type === 'parenthesized_expression') value = unwrapLiteral(value);
+  if (value?.type !== 'member_expression' && value?.type !== 'subscript_expression') return;
   const annotation = item.childForFieldName('type')?.lastNamedChild;
   if (annotation?.type !== 'type_query') return;
   const declared = wellKnownSymbolMethodName(annotation.lastNamedChild);
-  if (declared && declared === wellKnownSymbolMethodName(value)) return declared;
+  if (declared && declared === wellKnownSymbolMethodName(value, 'typed-initializer'))
+    return declared;
 }
 
 // Keep the original literal for immutable aliases only. A type annotation
@@ -226,17 +229,21 @@ function addLexicalValues(
           : {
               value: constantValue(initializer),
               stringLiteral: constantIndexText(item, initial, out),
+              declaredAt: item.startIndex,
             },
       );
     }
   }
 }
 
-// Tree-sitter may recreate a node wrapper during a walk. The tree owns one
-// program and remains stable throughout capture.
-const moduleValues = new WeakMap<SyntaxNode['tree'], Map<string, ValueFact | undefined>>();
+// A tree has one program. Block-local constants belong only to that block.
+const moduleValues = new WeakMap<
+  SyntaxNode['tree'] | SyntaxNode,
+  Map<string, ValueFact | undefined>
+>();
 function topLevelValues(root: SyntaxNode): Map<string, ValueFact | undefined> {
-  const previous = moduleValues.get(root.tree);
+  const scope = root.type === 'program' ? root.tree : root;
+  const previous = moduleValues.get(scope);
   if (previous) return previous;
   const out = new Map<string, ValueFact | undefined>();
   const aliases = new Map<string, SyntaxNode>();
@@ -267,27 +274,94 @@ function topLevelValues(root: SyntaxNode): Map<string, ValueFact | undefined> {
   }
   // Type aliases can follow the variable that uses them.
   for (const decl of lexical) addLexicalValues(decl, out, aliases);
-  moduleValues.set(root.tree, out);
+  moduleValues.set(scope, out);
   return out;
 }
 
-/** Class keys are evaluated while the class is declared, so a later const
- * cannot supply a key. Inner classes can have different lexical bindings. */
+/** Only erased declarations can use a later const. Runtime keys are
+ * evaluated in their declaration's enclosing scope. */
+function lexicalKeyFact(id: SyntaxNode, owner: SyntaxNode, erased = false) {
+  const declaration = owner.type === 'variable_declarator' ? owner.parent : owner;
+  if (!declaration) return;
+  const statement =
+    declaration.parent?.type === 'export_statement' ? declaration.parent : declaration;
+  const root = statement.parent;
+  if (root?.type !== 'program' && root?.type !== 'statement_block') return;
+  const fact = topLevelValues(root).get(canonicalTypeScriptName(id.text));
+  if (fact?.declaredAt !== undefined && (erased || fact.declaredAt < owner.startIndex)) return fact;
+}
+
+// Object member names are evaluated once. A mutable binding immediately
+// before a data-only initializer has its original value at that point.
+function adjacentKey(
+  id: SyntaxNode,
+  literal: SyntaxNode,
+  declaration: SyntaxNode,
+): ValueFact | undefined {
+  let previous = declaration.previousNamedSibling;
+  while (previous?.isExtra) previous = previous.previousNamedSibling;
+  const binding = previous?.namedChildCount === 1 ? previous.firstNamedChild : null;
+  if (binding?.type !== 'variable_declarator') return;
+  const name = binding.childForFieldName('name');
+  if (
+    name?.type !== 'identifier' ||
+    canonicalTypeScriptName(name.text) !== canonicalTypeScriptName(id.text)
+  )
+    return;
+  const value = indexInitializer(binding.childForFieldName('value'))?.node;
+  if (!value) return;
+  for (const field of literal.namedChildren) {
+    if (field.endIndex > id.startIndex) break;
+    if (field.isExtra || field.type === 'shorthand_property_identifier') continue;
+    if (
+      field.childForFieldName('key')?.type !== 'property_identifier' ||
+      field.childForFieldName('value')?.type !== 'identifier'
+    )
+      return;
+  }
+  if (value.type === 'string' || value.type === 'template_string') return { stringLiteral: value };
+  const numeric = numericIndexLiteral(value);
+  if (typeof numeric === 'number') return { numeric };
+}
+
+// A literal's name is evaluated when its variable is initialized. To cross
+// one block or function, exclude local declarations and parameter shadows.
+function literalKeyFact(id: SyntaxNode, literal: SyntaxNode) {
+  const owner = outerParenthesizedExpression(literal).parent;
+  if (owner?.type !== 'variable_declarator') return;
+  const local = lexicalKeyFact(id, owner);
+  const declaration = owner.parent;
+  if (
+    declaration?.namedChildCount !== 1 ||
+    local?.stringLiteral ||
+    local?.symbolKey ||
+    local?.numeric !== undefined
+  )
+    return local;
+  if (owner.childForFieldName('name')?.type !== 'identifier') return;
+  const block = declaration.parent;
+  if (block?.type !== 'statement_block') return;
+  const initial = adjacentKey(id, literal, declaration);
+  if (initial || local) return initial;
+  const name = canonicalTypeScriptName(id.text);
+  if (!outerAccess(declaration, block, name, {})) return;
+  const parent = block.parent;
+  if (parent?.type === 'statement_block') return lexicalKeyFact(id, block);
+  if (parent?.type === 'function_declaration' && !hasParameter(parent, name))
+    return lexicalKeyFact(id, parent);
+}
+
 function classKeyFact(key: SyntaxNode, includeInterfaces = false) {
   const id = unwrapLiteral(key);
   if (id?.type !== 'identifier') return;
   const owner = key.parent?.parent?.parent;
-  if (
-    owner?.type !== 'class_declaration' &&
-    owner?.type !== 'abstract_class_declaration' &&
-    !(includeInterfaces && owner?.type === 'interface_declaration')
-  )
+  if (!owner) return;
+  const erased =
+    includeInterfaces &&
+    (owner.type === 'interface_declaration' || owner.type === 'type_alias_declaration');
+  if (!erased && owner.type !== 'class_declaration' && owner.type !== 'abstract_class_declaration')
     return;
-  const statement = owner.parent?.type === 'export_statement' ? owner.parent : owner;
-  const root = statement.parent;
-  if (root?.type !== 'program') return;
-  const fact = topLevelValues(root).get(canonicalTypeScriptName(id.text));
-  if (fact?.declaredAt !== undefined && fact.declaredAt < owner.startIndex) return fact;
+  return lexicalKeyFact(id, owner, erased);
 }
 
 export function declaredClassKey(key: SyntaxNode): string | undefined {
@@ -295,18 +369,35 @@ export function declaredClassKey(key: SyntaxNode): string | undefined {
   if (numeric !== undefined) return String(numeric);
 }
 
-export function declaredSymbolKey(key: SyntaxNode | null) {
+// Only literal value flow needs a computed pair's evaluated name. Without a
+// named graph property, publishing it as a declaration can hide a later key.
+export function declaredSymbolKey(key: SyntaxNode | null, includePairs = false) {
   if (key?.type !== 'computed_property_name') return;
   const member = key.parent;
   if (
     member?.type !== 'method_definition' &&
     member?.type !== 'method_signature' &&
-    member?.type !== 'abstract_method_signature'
+    member?.type !== 'abstract_method_signature' &&
+    !(includePairs && member?.type === 'pair')
   )
     return;
   // Calling an accessor's value does not invoke the accessor as a method.
   if (hasMethodModifier(member, 'get') || hasMethodModifier(member, 'set')) return;
-  return classKeyFact(key, true)?.symbolKey;
+  // Keep the alias at its source span and use the resolved property key for dispatch.
+  const literal = member.parent;
+  const id = unwrapLiteral(key);
+  const fact =
+    literal?.type === 'object' && id?.type === 'identifier'
+      ? literalKeyFact(id, literal)
+      : classKeyFact(key, true);
+  if (fact?.stringLiteral) {
+    // TypeScript requires the binding itself at the declaration. A grouped
+    // expression can still supply a key at a call site.
+    if (literal?.type !== 'object' && id?.parent?.id !== key.id) return;
+    return methodPropertyName(fact.stringLiteral);
+  }
+  if (fact?.numeric !== undefined) return String(fact.numeric);
+  return fact?.symbolKey;
 }
 
 const LEADING_PATH = new Set([
@@ -429,7 +520,8 @@ function possibleShadows(block: SyntaxNode) {
   const summary: ModuleBlock = { shadows: [] };
   for (const statement of block.namedChildren) {
     if (statement.type === 'expression_statement' || statement.type === 'return_statement') {
-      const expression = statement.firstNamedChild;
+      let expression = statement.firstNamedChild;
+      while (expression?.isExtra) expression = expression.nextNamedSibling;
       if (simpleReceiver(expression)) {
         if (statement.type === 'expression_statement' && expression?.type === 'call_expression')
           recordKeyCalls(summary, expression);

@@ -14,7 +14,7 @@ import {
   enclosingCallableField,
 } from './callable-fields.js';
 import { canonicalTypeScriptName, primitiveInitializerType, unwrappedType } from './identifiers.js';
-import { returnAfterConst, singleReturnExpression } from './default-factory.js';
+import { directReturnValue, returnAfterConst } from './default-factory.js';
 import { declarationScope, type ParamAccessGuard } from './module-kind.js';
 
 // Strings denote non-callable values. A field can also contribute
@@ -27,7 +27,7 @@ type Shape =
   | 'string'
   | 'boolean'
   | 'bigint'
-  | { min: number; max: number };
+  | { min: number; max: number; target?: Range };
 type InvocationGuard = ParamAccessGuard | 'broken' | 'unavailable';
 
 export interface IndexedInvocations {
@@ -39,8 +39,9 @@ export interface IndexedInvocations {
   /** Exact call below the trailing subscripts in e.g. xs[i].make(1)[j].save(). */
   producers?: Record<string, string>;
   members: Record<string, Shape>;
-  /** Nullish alternatives of a callable member, and exclusions proved at each call. */
-  nullableMembers?: Record<string, ParamAccessGuard>;
+  /** A question mark alone permits omission. An explicit undefined arm
+   * also permits a present field under exactOptionalPropertyTypes. */
+  nullableMembers?: Record<string, ParamAccessGuard | 'optional'>;
   callGuards?: Record<string, InvocationGuard>;
   /** Required class methods with a written union or rest parameter. */
   unionMethods?: Record<string, true>;
@@ -161,7 +162,8 @@ function recordHeritageOperands(owner: SyntaxNode, facts: IndexedInvocations) {
  * function's signature, when it is written or returned directly. */
 function getterShape(member: SyntaxNode): Shape | undefined {
   const annotation = member.childForFieldName('return_type')?.lastNamedChild;
-  const result = annotation ?? singleReturnExpression(member);
+  const value = directReturnValue(member);
+  const result = annotation ?? value;
   if (!result) return;
   if (!annotation && (result.type === 'object' || result.type === 'array')) return 'object';
   if (!functionNodes.has(result.type))
@@ -171,7 +173,14 @@ function getterShape(member: SyntaxNode): Shape | undefined {
   const min = result.childForFieldName('parameter')
     ? 1
     : computeTsArityMetadata(result).requiredParameterCount;
-  if (min !== undefined) return { min, max };
+  if (min === undefined) return;
+  // A written signature supplies arity. Only an actual returned closure
+  // identifies a callee. Retain its scope even for a cross-file receiver.
+  const target =
+    value && functionNodes.has(value.type)
+      ? syntheticCapture('@scope.function', value, '').range
+      : undefined;
+  return { min, max, target };
 }
 
 function invocationShape(member: SyntaxNode): Shape | undefined {
@@ -232,13 +241,16 @@ function hasTypedRest(params: SyntaxNode) {
   );
 }
 
-function nullableMember(member: SyntaxNode, field?: SyntaxNode): ParamAccessGuard | undefined {
+function nullableMember(
+  member: SyntaxNode,
+  field?: SyntaxNode,
+): ParamAccessGuard | 'optional' | undefined {
   if (!field && member.type !== 'method_signature') return;
   const missing = field
     ? nullableCallable(assignedCallableType(field, member))?.missing
     : undefined;
   if (!(field ?? member).children.some((part) => part.type === '?')) return missing;
-  return missing === 'null' ? true : 'undefined';
+  return missing === 'null' ? true : (missing ?? 'optional');
 }
 
 export function recordIndexedInvocationMember(

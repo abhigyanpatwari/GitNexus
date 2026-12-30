@@ -1,5 +1,5 @@
+import { rangesEqual as sameRange } from 'gitnexus-shared/scope-resolution/scope-tree.js';
 import type { ParsedFile, Range, ReferenceSite, ScopeId, SymbolDefinition } from 'gitnexus-shared';
-import { rangesEqual as sameRange } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { sourceRangeKey } from '../../utils/ast-helpers.js';
 

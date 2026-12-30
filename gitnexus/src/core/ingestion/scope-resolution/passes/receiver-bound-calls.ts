@@ -66,6 +66,8 @@ import {
   declaredNamespaceClass,
   declaredNamespaceValue,
 } from '../scope/published-namespace-member.js';
+import { rangesEqual } from 'gitnexus-shared/scope-resolution/scope-tree.js';
+import { soleBindingDefinition } from 'gitnexus-shared/scope-resolution/name-claims.js';
 import type {
   CallResultAssignmentSite,
   ParsedFile,
@@ -81,8 +83,6 @@ import {
   EdgeConfidence,
   importEdgeFiles,
   importEdgeNamesFiles,
-  rangesEqual,
-  soleBindingDefinition,
   typeBindingTakeoverAt,
 } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
@@ -2809,7 +2809,7 @@ function emitReceiverBoundCallsInPass(
           if (suppressProviderResult(languageResolution, site, parsed.filePath)) continue;
           let memberDef =
             languageResolution?.kind === 'resolved' &&
-            !excludeMember?.(languageResolution.definition)
+            !excludeMember?.(languageResolution.dispatchMember ?? languageResolution.definition)
               ? languageResolution.definition
               : undefined;
           providerSelectedMember = memberDef !== undefined;
@@ -4981,7 +4981,8 @@ function resolveClassStaticMember(params: ClassStaticMemberParams): ClassStaticR
       : undefined;
   if (suppressProviderResult(languageResolution, site, filePath)) return { kind: 'handled' };
   const resolvedByProvider =
-    languageResolution?.kind === 'resolved' && !excludeFromClass(languageResolution.definition)
+    languageResolution?.kind === 'resolved' &&
+    !excludeFromClass(languageResolution.dispatchMember ?? languageResolution.definition)
       ? languageResolution.definition
       : undefined;
   if (resolvedByProvider !== undefined) {

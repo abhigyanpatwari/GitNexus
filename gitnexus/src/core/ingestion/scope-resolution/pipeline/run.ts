@@ -465,6 +465,26 @@ function emitInheritanceEdgeDirect(
   });
 }
 
+function refineCallableFlows(
+  files: ParsedFile[],
+  scopes: ScopeResolutionIndexes,
+  provider: ScopeResolver,
+  sourceResolver: RunScopeResolutionInput['sourceResolverForFile'],
+) {
+  if (!provider.refineCallableFlow) return;
+  for (const [i, file] of files.entries()) {
+    if (!file.callableFlowSites?.length) continue;
+    if (
+      scopes.nameFallbackFiles &&
+      !scopes.nameFallbackFiles.has(file.filePath) &&
+      sourceResolver?.(file.filePath)?.refineCallableFlow !== provider.refineCallableFlow
+    )
+      continue;
+    const flow = provider.refineCallableFlow(file, scopes);
+    if (flow) files[i] = { ...file, callableFlowSites: flow };
+  }
+}
+
 function refineImportedReferences(
   files: ParsedFile[],
   scopes: ScopeResolutionIndexes,
@@ -1606,6 +1626,10 @@ export function runScopeResolution(
       ? {}
       : { namespaceExportsByFile: workspaceIndex.namespaceExportsByFile }),
   } satisfies ScopeResolutionIndexes;
+
+  // A stored callback may depend on its receiver's method hierarchy.
+  // Select it before providers index the effective assignment sources.
+  refineCallableFlows(parsedFiles, indexes, provider, sourceResolverForFile);
 
   // Complete implicit namespace visibility and refine provider-owned type facts
   // before return propagation. New bindings use bindingAugmentations; existing

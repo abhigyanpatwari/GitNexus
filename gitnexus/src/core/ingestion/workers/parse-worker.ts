@@ -1664,6 +1664,22 @@ const processFileGroup = (
   }
 };
 
+/** A replacement has a separate caller body. Preserve the first declaration's ID. */
+function assignedMethodName(
+  name: string,
+  label: NodeLabel,
+  assignment: SyntaxNode | undefined,
+  declaredSuffix: string | undefined,
+  claims: Set<string>,
+) {
+  // An explicitly unsuffixed method (e.g. a callable field) also claims the bare ID.
+  if (label !== 'Method' || (!assignment && declaredSuffix !== '')) return name;
+  const key = 'assignment:' + name;
+  if (assignment && claims.has(key)) return localIdentity(assignment, name);
+  claims.add(key);
+  return name;
+}
+
 const processFileGroupFiles = (
   files: ParseWorkerInput[],
   language: SupportedLanguages,
@@ -1809,6 +1825,7 @@ const processFileGroupFiles = (
     // Keyed by in-memory AST identity (never persisted); filled below.
     const classOwnersByNodeId = new Map<number, string>();
     const callableBindings = new Map<number, string>();
+    const memberAssignments = { provider, callableBindings };
 
     // Produce the `ParsedFile` for the scope-resolution pipeline HERE, reusing
     // the tree we just parsed (no second tree-sitter parse). Scope-resolution
@@ -2638,7 +2655,7 @@ const processFileGroupFiles = (
         !enclosingClassId &&
         (nodeLabel === 'Function' || nodeLabel === 'Method' || nodeLabel === 'Property') &&
         definitionNode
-          ? (findMemberAssignmentOwnerInfo(definitionNode, file.path) ??
+          ? (findMemberAssignmentOwnerInfo(definitionNode, file.path, memberAssignments) ??
             objectLiteralBindingInfo ??
             // R3-4: an anonymous literal in return position is owned by the
             // function whose shape it is. Last in the chain so a variable-bound
@@ -2976,7 +2993,13 @@ const processFileGroupFiles = (
           constraintsTag = '';
         }
       }
-      let nameForId = qualifiedName;
+      let nameForId = assignedMethodName(
+        qualifiedName,
+        nodeLabel,
+        captureMap['method.assignment'],
+        defMethodInfo?.graphIdSuffix,
+        processedDefinitionNodes,
+      );
       if (nodeLabel === 'Property' && definitionNode && provider.fieldExtractor && typeEnv) {
         const classNode = findEnclosingClassNodeOrFileOwner(definitionNode, provider, file.path);
         if (classNode) {

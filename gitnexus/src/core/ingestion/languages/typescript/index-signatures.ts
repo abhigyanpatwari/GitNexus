@@ -1,5 +1,6 @@
+import { soleBindingDefinition } from 'gitnexus-shared/scope-resolution/name-claims.js';
+import { isArrayElementIndex } from '../../utils/ecmascript-literals.js';
 import {
-  soleBindingDefinition,
   type BindingRef,
   type SourcePosition,
   type TypeRef,
@@ -38,7 +39,6 @@ import {
   literalMethodName,
   unwrapLiteral,
   unwrappedType,
-  isArrayElementIndex,
   isValueIdentifier,
 } from './identifiers.js';
 import {
@@ -912,7 +912,9 @@ export function uniqueDeclaration(
   const root = dot < 0 ? name : name.slice(0, dot);
   const claim = lookupNameClaim(scope, root, indexes, { purpose: 'type', position });
   if (dot < 0) return soleBindingDefinition(claim.bindings);
-  if (!isNamedType(name) || bindsTypeParameter(scope, root, indexes)) return;
+  // A type parameter occupies the type space, never a module qualifier.
+  const namespace = claim.imports.length === 1 && claim.imports[0].kind === 'namespace';
+  if (!isNamedType(name) || (!namespace && bindsTypeParameter(scope, root, indexes))) return;
   return publishedTypeMember(claim, name.slice(dot + 1).split('.'), indexes);
 }
 

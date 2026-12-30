@@ -39,6 +39,20 @@ const anonymousDefaultClassQuery = `
 (variable_declarator value: (class !name) @definition.class)
 `;
 
+// The provider verifies escaped identifiers and literal keys before publication.
+const prototypeAssignmentQuery = String.raw`
+(assignment_expression
+  left: [
+    (member_expression
+      object: (member_expression object: (identifier) property: (property_identifier) @_proto.kw)
+      property: (property_identifier) @name @name.literal)
+    (subscript_expression
+      object: (member_expression object: (identifier) property: (property_identifier) @_proto.kw)
+      index: ${literalPropertyKeyQuery} @name @name.literal)
+  ]
+  right: [(function_expression) (arrow_function) (generator_function)]
+  (#match? @_proto.kw "^prototype$|\\\\")) @definition.method @method.assignment`;
+
 const wrappedDefinitions = wrappedCallableDeclarationQueries(TS_INITIALIZER_WRAPPERS, {
   name: '@name',
   fn: '',
@@ -537,17 +551,7 @@ ${callableFieldQuery('public_field_definition', 'graph')}
   ]) @definition.function
 
 ; Prototype methods (#2723 follow-up) — see JAVASCRIPT_QUERIES for rationale.
-(assignment_expression
-  left: (member_expression
-    object: (member_expression
-      property: (property_identifier) @_proto.kw)
-    property: (property_identifier) @name)
-  right: [
-    (function_expression)
-    (arrow_function)
-    (generator_function)
-  ]
-  (#eq? @_proto.kw "prototype")) @definition.function
+${prototypeAssignmentQuery}
 
 ; Constructor parameter properties: constructor(public address: Address)
 (required_parameter
@@ -663,20 +667,9 @@ ${boundCallableQuery}
 
 ; Prototype methods (#2723 follow-up): \`Foo.prototype.bar = function () {}\`.
 ; The dominant pre-ES6 method form, and previously invisible — no node at all,
-; so \`impact\` could not reach a single prototype method. Emitted as a MEMBER:
-; \`labelOverride\` reclassifies it to Method and the owner resolves to whatever
-; \`Foo\` names, so \`HAS_METHOD\` makes it reachable the way a class method is.
-(assignment_expression
-  left: (member_expression
-    object: (member_expression
-      property: (property_identifier) @_proto.kw)
-    property: (property_identifier) @name)
-  right: [
-    (function_expression)
-    (arrow_function)
-    (generator_function)
-  ]
-  (#eq? @_proto.kw "prototype")) @definition.function
+; so \`impact\` could not reach a single prototype method. A proven owner
+; receives a \`HAS_METHOD\` edge just as it would for a class method.
+${prototypeAssignmentQuery}
 
 ; Instance members assigned through \`this\` (#2723 follow-up):
 ; \`function Widget() { this.handler = function () {}; }\`. The pre-ES6 sibling

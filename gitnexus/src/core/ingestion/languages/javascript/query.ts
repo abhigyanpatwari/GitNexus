@@ -64,8 +64,6 @@ import {
   wrappedCallableDeclarationQueries,
 } from '../../ts-js-hoc-utils.js';
 
-export { jsCachedTreeMatchesGrammar } from './grammar.js';
-
 /** True when the file should be parsed with the JSX-extended query. */
 function isJsxFile(filePath: string): boolean {
   return filePath.endsWith('.jsx');
@@ -129,7 +127,8 @@ ${unboundCallableQuery('declaration.function')}
   name: (private_property_identifier) @declaration.name) @declaration.method
 
 (method_definition
-  name: [(string) (number) (computed_property_name ${methodPropertyKeyQuery})] @declaration.name @literal.key) @declaration.method
+  name: [(string) (number) (computed_property_name ${methodPropertyKeyQuery})
+    (computed_property_name (identifier))] @declaration.name @literal.key) @declaration.method
 
 ;; Declarations — class fields (JS uses field_definition, not public_field_definition)
 (field_definition
@@ -728,8 +727,8 @@ ${wrappedCallableDeclarationQueries(JS_INITIALIZER_WRAPPERS, { name: '@declarati
     name: (identifier) @call-result-assignment.lhs @call-result-assignment.scope
     value: (call_expression
       function: [(identifier)
-                 (member_expression object: [(super) (identifier) (new_expression) (member_expression) (call_expression) (parenthesized_expression (call_expression))])
-                 (subscript_expression object: (super))]) @call-result-assignment.call))
+                 (member_expression object: [(this) (super) (identifier) (new_expression) (member_expression) (call_expression) (parenthesized_expression (call_expression))])
+                 (subscript_expression object: [(this) (super)])]) @call-result-assignment.call))
 
 ;; Await chain: const u = await getUser() / await svc.getUser()
 ${awaitAliasQuery}

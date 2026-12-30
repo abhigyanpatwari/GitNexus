@@ -1,6 +1,200 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
+import { compareProject } from '../../check.mjs';
+import { writeFixtureRepo } from '../../../support/fixtures.js';
 import { compilerReport } from '../../compiler-report.mjs';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
+
+for (const ext of ['ts', 'js']) {
+  test('distinguishes inherited instance and static factory results in ' + ext, async (t) => {
+    const repo = await mkdtemp(join(tmpdir(), 'gitnexus-result-side-'));
+    t.after(() => rm(repo, { recursive: true, force: true }));
+    writeFixtureRepo(repo, {
+      ['model.' + ext]: `class Data {save(){return 1}}
+class Other {save(){return 2}}
+class Base {
+  run(){return new Data()}
+  static run(){return new Other()}
+}
+export class Service extends Base {
+  run(){return new Data()}
+  static run(){return new Other()}
+  self(){return this.run().save()}
+  stored(){const value=this.run();return value.save()}
+  parent(){return super.run().save()}
+  static self(){return this.run().save()}
+  static stored(){const value=this.run();return value.save()}
+  static parent(){return super.run().save()}
+  static make(){return new Service()}
+}
+export function local(){return Service.make().run().save()}`,
+      ['use.' + ext]: `import {Service as Reader} from './model.js'
+class Data {save(){return 3}}
+class Other {save(){return 4}}
+export function fresh(){return new Reader().run().save()}
+export function stored(){const c=new Reader();return c.run().save()}
+export function shared(){return Reader.run().save()}
+export function factory(){return Reader.make().run().save()}`,
+      'tsconfig.json': JSON.stringify({
+        compilerOptions: {
+          checkJs: true,
+          allowJs: true,
+          strict: true,
+          noEmit: true,
+          target: 'ES2022',
+          module: 'ESNext',
+          types: [],
+        },
+      }),
+    });
+    const { counts } = await compareProject(repo, { workerPoolSize: 1 });
+    t.assert.equal(counts.CALLS, 31);
+  });
+
+  test('a delegated result retains its declaring class and method side in ' + ext, async (t) => {
+    const models = 'models.' + ext;
+    const caller = 'use.' + ext;
+    const api = `const copy = 'read';
+export class Row { save(){ return 1 } }
+export class Item { save(){ return 2 } }
+export class Service {
+  fetch() { return this[copy]() }
+  [copy]() { return new Row() }
+  static fetch() { return this.read() }
+  static read() { return new Item() }
+  '[copy]'() { return new Item() }
+}
+export class Data {
+  get() { return this.load() }
+  ${ext === 'js' ? '/** @returns {Item} */\n  ' : ''}load()${ext === 'ts' ? ': Item' : ''} { return new Item() }
+}`;
+    const files = {
+      [models]: api,
+      [caller]: `import {Service as Reader,Data} from './models.js'
+class Row { save(){ return 3 } }
+class Item { save(){ return 4 } }
+export function direct(){ const x = new Reader(); x.fetch().save() }
+export function stored(){ const x = new Reader(); const row = x.fetch(); row.save() }
+export function bracket(){ const x = new Reader(); x['fetch']().save() }
+export function create(){ new Reader().fetch().save() }
+export function bare(){ Reader.fetch().save() }
+export function staticCopy(){ const y = Reader.fetch(); y.save() }
+export function annotated(){ const x = new Data(); x.get().save() }
+function other() { return new Item() }
+export function sibling(){const x=new Reader(); const b=new Reader(); b.read=other; x.fetch().save()}`,
+    };
+    const repo = await mkdtemp(join(tmpdir(), 'gitnexus-delegated-'));
+    t.after(() => rm(repo, { recursive: true, force: true }));
+    const compilerOptions = {
+      checkJs: true,
+      allowJs: true,
+      strict: true,
+      noEmit: true,
+      target: 'ES2022',
+      module: 'ESNext',
+      types: [],
+    };
+    writeFixtureRepo(repo, { ...files, 'tsconfig.json': JSON.stringify({ compilerOptions }) });
+    const { counts } = await compareProject(repo, { workerPoolSize: 1 });
+    // Two constructions in sibling have distinct sites and one published caller/target pair.
+    t.assert.equal(counts.CALLS, 31);
+    t.assert.equal(counts.FUNCTION_VALUES, 1);
+    const method = 'Method:' + models + ':';
+    const owner = 'Class:' + models + ':';
+    const fn = 'Function:' + caller + ':';
+    const instance = method + 'Service.fetch#0@5:2';
+    const factory = method + 'Service.fetch#0@7:2';
+    const read = method + 'Service.read#0@6:2';
+    const shared = method + 'Service.read#0@8:2';
+    const item = method + 'Item.save#0';
+    await assertCachedCalls(files, [
+      instance + ' -> ' + read,
+      read + ' -> ' + owner + 'Row',
+      factory + ' -> ' + shared,
+      shared + ' -> ' + owner + 'Item',
+      method + 'Service.[copy]#0 -> ' + owner + 'Item',
+      method + 'Data.load#0 -> ' + owner + 'Item',
+      method + 'Data.get#0 -> ' + method + 'Data.load#0',
+      fn + 'annotated -> ' + owner + 'Data',
+      fn + 'annotated -> ' + method + 'Data.get#0',
+      fn + 'annotated -> ' + item,
+      fn + 'other -> Class:' + caller + ':Item',
+      ...['direct', 'bracket', 'create', 'stored', 'sibling'].flatMap((name) => [
+        fn + name + ' -> ' + owner + 'Service',
+        fn + name + ' -> ' + instance,
+        fn + name + ' -> ' + method + 'Row.save#0',
+      ]),
+      ...['bare', 'staticCopy'].flatMap((name) => [
+        fn + name + ' -> ' + factory,
+        fn + name + ' -> ' + item,
+      ]),
+    ]);
+  });
+  test(
+    'a replaced or overridden member cannot propagate the prior implementation in ' + ext,
+    async () => {
+      const file = 'model.' + ext;
+      const fn = 'Function:' + file + ':';
+      const method = 'Method:' + file + ':';
+      const owner = 'Class:' + file + ':';
+      const service = method + 'Original.run#0';
+      const saved = method + 'Row.save#0';
+      const checks = ['base', 'changed', 'alias', 'assign', 'block', 'copied', 'before', 'sibling'];
+      await assertCachedCalls(
+        {
+          [file]: `class Row { save(){ return 1 } }
+class Item { save(){ return 2 } }
+function other(){ return new Item() }
+const key = 'read';
+class Original {
+  read(){ return new Row() }
+  run(){return this[key]()}
+}
+class Inherited extends Original {
+  read(){ return new Item() }
+}
+class Swapped {
+  static read() {return new Row()}
+  static run(){return this[key]()}
+}
+Swapped.read = other;
+export function written(){ Swapped.run().save() }
+export function derived(){ const x=new Inherited(); x.run().save() }
+export function base(){ const x=new Original(); x.run().save() }
+export function changed(){const x=new Original(); x[key]=other; x.run().save()}
+export function alias(){const x=new Original(); const a=x; a.read=other; x.run().save()}
+export function assign(){const x=new Original(); Object.assign(x,{read:other}); x.run().save()}
+export function block(){const x=new Original(); {x.read=other} x.run().save()}
+export function copied(){const x=new Original(); const a=x; x.read=other; a.run().save()}
+export function before(){const x=new Original(); x.run().save(); x.read=other; x.run().save()}
+export function sibling(){const x=new Original(); const b=new Original(); b.read=other; x.run().save()}`,
+        },
+        [
+          fn + 'other -> ' + owner + 'Item',
+          method + 'Original.read#0 -> ' + owner + 'Row',
+          method + 'Inherited.read#0 -> ' + owner + 'Item',
+          method + 'Swapped.read#0 -> ' + owner + 'Row',
+          service + ' -> ' + method + 'Original.read#0',
+          fn + 'written -> ' + method + 'Swapped.run#0',
+          fn + 'derived -> ' + owner + 'Inherited',
+          fn + 'derived -> ' + service,
+          ...checks.flatMap((name) => [
+            fn + name + ' -> ' + service,
+            fn + name + ' -> ' + owner + 'Original',
+          ]),
+          // Unlike method calls, repeated constructions share an aggregate edge.
+          fn + 'before -> ' + service,
+          ...['base', 'sibling', 'before'].map((name) => fn + name + ' -> ' + saved),
+        ],
+        ({ repoPath, usedWorkerPool }) => {
+          if (usedWorkerPool && ext === 'ts') compilerReport(repoPath);
+        },
+      );
+    },
+  );
+}
 
 test('the selected static or instance method supplies the next receiver across imports', async () => {
   const shared = 'Method:models.ts:Portal.create#0@4:2';

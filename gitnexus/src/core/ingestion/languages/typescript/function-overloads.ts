@@ -10,6 +10,7 @@ import {
 } from '../../scope-resolution/scope/walkers.js';
 import {
   isTypedNamespaceFunction,
+  publishedMutator,
   mayCallTsFunctionOverload,
   resolveTsOverloadSet,
 } from './call-arguments.js';
@@ -25,7 +26,7 @@ export function resolveTsNamespaceCall(
 ): ReceiverMemberResolution | undefined {
   const calls = wrappedCallTargets.get(scopes);
   const result = calls?.exports.get(published);
-  if (result === null || isChangedModuleValue(published))
+  if (result === null || isChangedModuleValue(published) || publishedMutator(published, scopes))
     return { kind: 'unknown', candidateIds: [published.nodeId] };
   if (result) {
     if (result.annotation) calls?.direct.set(site, result);

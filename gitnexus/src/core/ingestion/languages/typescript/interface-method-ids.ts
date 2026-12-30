@@ -18,7 +18,7 @@ function symbolAt(owner: SyntaxNode, method: MethodInfo) {
   )
     return;
   const at = { row: method.line - 1, column: method.column };
-  const body = owner.childForFieldName('body');
+  const body = owner.childForFieldName(owner.type === 'type_alias_declaration' ? 'value' : 'body');
   if (!body) return;
   for (let node: SyntaxNode | null = body.descendantForPosition(at); node; node = node.parent) {
     if (node.startPosition.row !== at.row || node.startPosition.column !== at.column) return;
@@ -45,6 +45,20 @@ function interfaceGroups(root: SyntaxNode) {
   return groups.values();
 }
 
+function repeatedSignatures(
+  owner: SyntaxNode,
+  methods: readonly MethodInfo[],
+  seen = new Set<string>(),
+  repeated = new Set<string>(),
+) {
+  for (const method of methods) {
+    const key = signatureKey(method, owner);
+    if (seen.has(key)) repeated.add(key);
+    seen.add(key);
+  }
+  return repeated;
+}
+
 function interfaceSignatureCollisions(
   declarations: SyntaxNode[],
   context: MethodExtractorContext,
@@ -53,11 +67,12 @@ function interfaceSignatureCollisions(
   const seen = new Set<string>();
   const repeated = new Set<string>();
   for (const declaration of declarations) {
-    for (const method of extractor.extract(declaration, context)?.methods ?? []) {
-      const key = signatureKey(method, declaration);
-      if (seen.has(key)) repeated.add(key);
-      seen.add(key);
-    }
+    repeatedSignatures(
+      declaration,
+      extractor.extract(declaration, context)?.methods ?? [],
+      seen,
+      repeated,
+    );
   }
   return repeated;
 }
@@ -158,7 +173,13 @@ function methodCollisions(
 ) {
   if (owner.type === 'interface_declaration')
     return mergedMethodCollisions(owner, context, extractor);
-  if (!['class', 'class_declaration', 'abstract_class_declaration'].includes(owner.type)) return;
+  const literal = owner.type === 'type_alias_declaration';
+  if (literal && methods?.length === 1) return;
+  if (
+    !literal &&
+    !['class', 'class_declaration', 'abstract_class_declaration'].includes(owner.type)
+  )
+    return;
   let owners = classCollisionsByTree.get(owner.tree);
   if (!owners) {
     owners = new Map();
@@ -167,7 +188,9 @@ function methodCollisions(
   const previous = owners.get(owner.id);
   if (previous) return previous;
   const members = methods ?? extractor.extract(owner, context)?.methods ?? [];
-  const collisions = classMethodCollisions(owner, members);
+  const collisions = literal
+    ? repeatedSignatures(owner, members)
+    : classMethodCollisions(owner, members);
   owners.set(owner.id, collisions);
   return collisions;
 }

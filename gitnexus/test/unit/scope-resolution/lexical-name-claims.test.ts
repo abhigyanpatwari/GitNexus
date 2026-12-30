@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
+import { soleBindingDefinition } from 'gitnexus-shared/scope-resolution/name-claims.js';
 import {
   lookupLexicalName,
   nameClaimsFor,
-  soleBindingDefinition,
   rangesOverlap,
   type BindingRef,
   type ImportEdge,

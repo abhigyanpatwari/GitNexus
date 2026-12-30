@@ -101,6 +101,14 @@ describe('pickImplicitThisOverload — uniqueness guard (Codex #1497 finding 2)'
     expect(result?.nodeId).toBe('m:1');
   });
 
+  it('respects an explicit ban on implicit receivers', () => {
+    const sole = mkMethod({ nodeId: 'm:1', parameterCount: 1, requiredParameterCount: 1 });
+    const scopes = mkScopes({ ...mkClassScope(), lookupPolicy: { allowImplicitReceiver: false } });
+    const workspace = mkWorkspaceIndex(new Map([[CLASS_SCOPE_ID, CLASS_DEF_ID]]));
+    const model = mkModel(new Map([['save', [sole]]]));
+    expect(pickImplicitThisOverload(site, scopes, workspace, model)).toBeUndefined();
+  });
+
   it('returns the single survivor when narrowing disambiguates by arity', () => {
     const save1 = mkMethod({ nodeId: 'm:1', parameterCount: 1, requiredParameterCount: 1 });
     const save2 = mkMethod({ nodeId: 'm:2', parameterCount: 2, requiredParameterCount: 2 });

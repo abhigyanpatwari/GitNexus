@@ -636,6 +636,13 @@ interface LanguageProviderConfig {
    * Default: undefined. */
   readonly resolveMemberOwnerNode?: (definitionNode: SyntaxNode) => SyntaxNode | null;
 
+  /** A nearer binding prevents a member assignment from naming a file-level owner. */
+  readonly isAssignmentOwnerShadowed?: (
+    assignment: SyntaxNode,
+    name: string,
+    root: SyntaxNode,
+  ) => boolean;
+
   /**
    * The type a CONTAINER node declares, when the language names it from its
    * context rather than from a name child of the node — a binding wrapper,

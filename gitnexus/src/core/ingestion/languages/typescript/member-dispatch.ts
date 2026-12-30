@@ -6,6 +6,7 @@ import { findClassBindingInScope } from '../../scope-resolution/scope/walkers.js
 import { sourceRangeKey } from '../../utils/ast-helpers.js';
 import {
   expandedSpreadArity,
+  returnedGetterCall,
   primitiveTypes,
   selectTsPrimitiveOverload,
 } from './call-arguments.js';
@@ -29,6 +30,7 @@ import {
   fixedDeclaredParameters,
   guardedOwner,
   simpleUnionArm,
+  unionDeclarations,
 } from './union-receiver.js';
 
 /** Overloaded union members can agree on one concrete positional signature. Equal
@@ -84,10 +86,17 @@ function unionMember(
   }
 }
 
-function unionArmNames(spelling: string) {
+function unionArmNames(spelling: string, receiver: TypeRef, indexes: ScopeResolutionIndexes) {
   if (!spelling.includes('|')) return;
   const names = nonNullableArms(spelling);
-  if (names.length >= 2 && names.every(simpleUnionArm)) return names;
+  if (names.length < 2) return;
+  if (names.every(simpleUnionArm)) return names;
+  if (!spelling.includes('.') || names.length > INTERSECTION_LIMIT) return;
+  return unionDeclarations(names, {
+    scope: receiver.declaredAtScope,
+    position: receiver.lookupPosition,
+    indexes,
+  });
 }
 
 // Type-only imports and dynamic imports can be owned by class, alias or
@@ -273,7 +282,8 @@ export function representativeUnionOwner(
   // order as an unguarded union without looking up their names at the use.
   const names = Array.isArray(narrowed)
     ? narrowed
-    : (shared?.candidates ?? unionArmNames(spelling));
+    : (shared?.candidates ?? unionArmNames(spelling, receiver, indexes));
+  if (names === null) return null;
   if (!names) return;
   const owner = orderedUnionOwner(names, receiver, site, indexes, model, staticOnly);
   if (shared && owner && !shared.agreed.has(owner.nodeId)) return null;
@@ -359,5 +369,6 @@ export const resolveIndexedInvocation: NonNullable<ScopeResolver['resolveReceive
   const min = typeof shape === 'object' ? shape.min : member.requiredParameterCount;
   if (min === undefined || receiverTypeIsOutOfScope(owner, site, indexes)) return;
   if (count < min) return { kind: 'inapplicable', candidateIds: [member.nodeId] };
+  if (typeof shape === 'object') return returnedGetterCall(member, site, indexes, count, shape);
   return { kind: 'resolved', definition: member };
 };

@@ -25,8 +25,6 @@ import { immutableAliasTarget } from './callable-aliases.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { nullablePromiseArm, PROMISE_APPLICATION } from './interpret.js';
 
-export { PROMISE_APPLICATION };
-
 export type CallableAnnotation =
   | 'indirect'
   | 'untyped'
@@ -37,10 +35,23 @@ export type CallableAnnotation =
       returned?: CallableAnnotation;
     };
 
+interface FallbackOperand {
+  name: string;
+  read: ReferenceSite['atRange'];
+  fresh?: true;
+}
+
 export interface ReceiverFacts {
+  /** Explicit receiver annotations, keyed by the binding rather than the class name. */
+  declaredReceivers?: Record<string, true>;
+  /** A runtime extends clause carries matching JSDoc type arguments. */
+  documentedBase?: true;
   callArguments?: import('./argument-evidence.js').CallEvidence;
   /** JavaScript module specifiers used only to order compiler declarations. */
   programImports?: { specifier: string; at: SourcePosition; loader?: 'import' | 'require' }[];
+  /** Immutable property names, indexed by the exported identifier or the consuming call. */
+  exportedKeys?: Record<string, string>;
+  importedKeys?: Record<string, string>;
   /** A direct named export that can be checked against its class shape after import. */
   exportedConstructors?: Record<string, string>;
   /** A direct, argument-free construction whose value declaration is in another file. */
@@ -51,6 +62,23 @@ export interface ReceiverFacts {
     getter?: true;
     iteration?: string;
   }[];
+  /** Method signatures sharing a body but not its arity-specific graph ID. */
+  overloadBodies?: Record<string, SourcePosition>;
+  /** Single return of a zero-argument method on the same instance, by declaration. */
+  delegatedMethods?: Record<string, string>;
+  /** Prior member writes at a receiver use. Null includes multiple or dynamic keys. */
+  changedReceivers?: Record<string, string | null>;
+  /** Opaque writes invalidate callbacks. For Object.assign only the final key can be proven. */
+  opaqueMemberWrites?: Record<string, true | string>;
+  /** Reads guarding the alternative value of a member assignment, by written key. */
+  memberFallbacks?: Record<
+    string,
+    | (FallbackOperand & {
+        mode?: 'keep' | 'assign' | 'assign-binding' | 'stored' | 'opaque';
+      })
+    /** Keep the chosen expression only if each possible input is callable. */
+    | { read: ReferenceSite['atRange']; requires: readonly FallbackOperand[] }
+  >;
   /** A type application is syntax on the call, independent of its value arguments. */
   explicitCallTypes?: Record<string, true | readonly string[]>;
   /** Assignment annotations can expose a different callable signature from the initializer. */
@@ -83,19 +111,47 @@ export interface ReceiverFacts {
     }
   >;
   /** A receiver write displaced the initializer at this call. A null
-   * entry rules out the old target without claiming a replacement. */
+   * entry rules out the old target. A null name retains a verified copy
+   * of this even when the replacement itself is unknown. */
   changedLiteralCalls?: Record<
     string,
-    {
-      name: string;
-      at: ReferenceSite['atRange'];
-      method?: ReferenceSite['atRange'];
-    } | null
+    | {
+        name: string;
+        at: ReferenceSite['atRange'];
+        method?: ReferenceSite['atRange'];
+        /** The value is the method declared at this exact RHS range. */
+        inline?: true;
+        /** The invocation's local receiver is a verified copy of this. */
+        onThis?: true;
+      }
+    | { name: null; onThis: true; inline?: never }
+    | null
   >;
-  /** Direct nested method invocation to the object literal that declares it. */
-  nestedLiterals?: Record<string, ReferenceSite['atRange']>;
-  /** Source identities of a local constructor and the installed method on its prototype. */
-  prototypeCalls?: Record<string, { owner: string; method: string }>;
+  /** A class constructor can install an own method before the instance escapes. */
+  initializedMethods?: {
+    scope: ScopeId;
+    key: string;
+    target: NonNullable<ReceiverFacts['changedLiteralCalls']>[string];
+  }[];
+  /** The first direct call on an unescaped local const, keyed by construction. */
+  firstInstanceCalls?: Record<string, string>;
+  /** A nested literal may supply an exact property where element access is untyped. */
+  nestedLiterals?: Record<
+    string,
+    ReferenceSite['atRange'] & {
+      indexedField?: { base: string; key: string };
+      savedValue?: true;
+      /** A method returned this exact local receiver immediately before the call. */
+      returnedReceiver?: string;
+      /** An immediate call delegates through this to another field of the same object. */
+      delegated?: { receiver: string; name: string; at: ReferenceSite['atRange'] };
+    }
+  >;
+  /** The installation names either an inline method or a value at the assignment site. */
+  prototypeCalls?: Record<
+    string,
+    { owner: string; method: string | { name: string; at: SourcePosition } }
+  >;
   /** A prototype can escape through an alias or a call. Keep a known set
    * of overwritten properties when the source is a plain object. */
   prototypeEscapes?: Record<string, true | { receiver: string; keys: readonly string[] }>;
@@ -103,6 +159,8 @@ export interface ReceiverFacts {
   valueAliases?: Record<string, string>;
   /** Identifier values selected by the source range of a private object and its data key. */
   literalValues?: Record<string, string>;
+  /** A module object lost its initializer for one key or for any runtime key. */
+  replacedLiteralMembers?: Record<string, true>;
   /** An initialization belongs to its class. An indexed write names a
    * receiver whose class can only be known after resolving imports. */
   staticMemberBlockers?: {

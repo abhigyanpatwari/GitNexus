@@ -39,6 +39,7 @@
  * Build cost is O(totalScopes). Read-only after construction.
  */
 
+import { rangesEqual } from 'gitnexus-shared/scope-resolution/scope-tree.js';
 import type {
   ParsedFile,
   Scope,
@@ -47,7 +48,6 @@ import type {
   SymbolDefinition,
   TypeRef,
 } from 'gitnexus-shared';
-import { rangesEqual } from 'gitnexus-shared';
 import type { WorkspaceResolutionIndex } from './workspace-index-types.js';
 import { isClassLike } from './scope/walkers.js';
 

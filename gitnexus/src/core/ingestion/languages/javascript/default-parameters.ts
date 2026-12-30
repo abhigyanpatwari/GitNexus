@@ -1,3 +1,4 @@
+import { rangesEqual } from 'gitnexus-shared/scope-resolution/scope-tree.js';
 import type {
   CallableFlowFormalSite,
   ParsedFile,
@@ -6,7 +7,6 @@ import type {
   TypeRef,
   ReferenceSite,
 } from 'gitnexus-shared';
-import { rangesEqual } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { initialValueReplaced } from '../../scope-resolution/passes/callable-value-flow.js';

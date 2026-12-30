@@ -4,6 +4,7 @@ import {
   callsFrom,
 } from '../../../../../test/helpers/callable-value-flow.js';
 import { runtimeParseIdentity } from '../../../bundled-worker.mjs';
+import { assertCachedCalls } from '../../../support/cached-calls.js';
 import {
   describe,
   expect,
@@ -29,6 +30,83 @@ const parseIdentity = await runtimeParseIdentity();
 const { runSource, runSources } = createCallableFixtures(runPipelineFromRepo);
 
 describe('callable value flow', () => {
+  for (const ext of ['js', 'ts']) {
+    it('respects direct invocation order and keeps captured writes local in ' + ext, async () => {
+      const first = 'early.' + ext;
+      const second = 'write.' + ext;
+      const run = 'Function:' + first + ':run';
+      const changed = 'Function:' + second + ':';
+      // TS2448 on both early reads. Only the last call can see read's initializer.
+      await assertCachedCalls(
+        {
+          [first]: `export function run(n){
+  if(n===1) return (()=>read())()
+  if(n===2) return (function(){return read()})()
+  const read=()=>true
+  return read()
+}`,
+          [second]: `function old(){return 1}
+function replacement(){return 2}
+export function run(){
+  let call=old
+  return (()=>{call=replacement;return call()})()
+}`,
+        },
+        [
+          run + ' -> ' + run + '.fn@1:20',
+          run + ' -> ' + run + '.fn@2:20',
+          run + ' -> ' + run + '.read@3:2',
+          changed + 'run -> ' + changed + 'run.fn@4:10',
+          changed + 'run.fn@4:10 -> ' + changed + 'replacement',
+        ],
+      );
+    });
+
+    it('keeps eager uses separate from later callable initializers in ' + ext, async () => {
+      const first = 'early.' + ext;
+      const second = 'delayed.' + ext;
+      const fn = 'Function:' + second + ':';
+      const read = fn + 'read';
+      // The first module deliberately reads uninitialized bindings
+      // (TS2448). Its hoisted invoke() remains callable at that position.
+      await assertCachedCalls(
+        {
+          [first]: `read()
+invoke(read)
+const saved=read
+saved()
+export class Static { static field=read() }
+export function invoke(cb){return cb()}
+export function shadow(){
+  read()
+  const read=()=>false
+}
+export const read=()=>true`,
+          [second]: `hoisted()
+export function hoisted(){return 1}
+export function delayed(){return read()}
+export function defaulted(value=read()){return value}
+export class Instance { field=read() }
+export class Method { run(){return read()} }
+export const read=()=>true
+const saved=read
+saved()
+new Instance()`,
+        },
+        [
+          'File:' + first + ' -> Function:' + first + ':invoke',
+          'File:' + second + ' -> ' + fn + 'hoisted',
+          'File:' + second + ' -> Class:' + second + ':Instance',
+          'File:' + second + ' -> ' + read,
+          fn + 'delayed -> ' + read,
+          fn + 'defaulted -> ' + read,
+          'Class:' + second + ':Instance -> ' + read,
+          'Method:' + second + ':Method.run#0 -> ' + read,
+        ],
+      );
+    });
+  }
+
   it('resolves TypeScript callable assignment, copy, and actual-to-formal invocation', async () => {
     const result = await runSource(
       'ts',

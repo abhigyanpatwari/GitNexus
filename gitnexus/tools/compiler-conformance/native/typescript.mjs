@@ -104,10 +104,15 @@ export function callableClassField(node) {
 }
 
 // A written function type can supply the signature. Only a checker-selected
-// class field with its own function initializer supplies an executable target.
+// field initializer or a single direct return can supply its executable body.
 export function callableFieldBody(field) {
-  if (field?.kind !== SyntaxKind.PropertyDeclaration) return;
-  const value = unwrapExpression(field.initializer);
+  let expression;
+  if (field?.kind === SyntaxKind.GetAccessor) {
+    const statements = field.body?.statements;
+    if (statements?.length !== 1 || statements[0].kind !== SyntaxKind.ReturnStatement) return;
+    expression = statements[0].expression;
+  } else if (field?.kind === SyntaxKind.PropertyDeclaration) expression = field.initializer;
+  const value = unwrapExpression(expression);
   if (isFunctionValue(value)) return value;
 }
 
@@ -138,9 +143,18 @@ export function computedLiteralName(node, checker) {
 // The TypeScript and checkJs reports identify the same property whether
 // it declares a method or a function-valued class field.
 export function declarationKey(key, checker) {
-  if (key?.kind === SyntaxKind.ComputedPropertyName)
-    return computedLiteralName(key, checker) ?? key.getText();
-  return key?.text ?? key?.getText();
+  const computed = key?.kind === SyntaxKind.ComputedPropertyName;
+  const name = computed ? computedLiteralName(key, checker) : key?.text;
+  // Graph keys distinguish a literal spelling from a private name or
+  // symbol. Only encode strings. An expression or private identifier
+  // retains its declaration spelling and exact source position.
+  if (name === undefined) return key?.getText();
+  if (
+    (computed || key?.kind === SyntaxKind.StringLiteral) &&
+    (name.startsWith('#') || name.startsWith('[Symbol.') || name.startsWith('["'))
+  )
+    return '[' + JSON.stringify(name) + ']';
+  return name;
 }
 
 export function relative(root, source) {

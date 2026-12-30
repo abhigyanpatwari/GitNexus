@@ -76,7 +76,7 @@ import {
 } from '../../utils/ecmascript-literals.js';
 import { localExportSpecifiers } from '../../ts-js-export-marker.js';
 import { emitJsScopeCaptures } from '../javascript/captures.js';
-import { jsCachedTreeMatchesGrammar } from '../javascript/query.js';
+import { jsCachedTreeMatchesGrammar } from '../javascript/grammar.js';
 import { emitTsScopeCaptures } from './captures.js';
 import { tsCachedTreeMatchesGrammar } from './query.js';
 import { extract as extractScopes } from '../../scope-extractor.js';

@@ -5,7 +5,7 @@ import { jsCachedTreeMatchesGrammar } from '../javascript/grammar.js';
 import { isField } from './class-field-asi.js';
 import { importKeywordChanges, validateImportKeyword } from './import-decomposer.js';
 import { afterTrivia, isModuleBinding } from './identifiers.js';
-import { boundNames } from './local-loaders.js';
+import { boundNames } from './write-paths.js';
 import { strictBody } from './script-scope.js';
 import type { Change } from './syntax-recovery.js';
 
@@ -15,8 +15,6 @@ const escapedOf = String.raw`\u006ff`;
 
 const escapedAbstract = String.raw`\u0061bstract`;
 const escapedAccessor = String.raw`\u0061ccessor`;
-
-export { strictBody };
 
 type ScriptContext = {
   directives: boolean;

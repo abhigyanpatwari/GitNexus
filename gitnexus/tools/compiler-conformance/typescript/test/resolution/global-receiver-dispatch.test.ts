@@ -91,6 +91,45 @@ export function viaForEach() { forEach.foo(); }
 
 describe('member reads on host objects', () => {
   for (const extension of ['js', 'ts']) {
+    it(`keeps copied host methods separate from sibling classes in .${extension}`, async () => {
+      const app = 'app.' + extension;
+      const library = 'library.' + extension;
+      const globals = 'globals.' + extension;
+      await assertCachedCalls(
+        {
+          [library]: `export class Date {static now(){return 1}}`,
+          [globals]: `class Clock {static tick(){return 2}}
+class NewClock extends Clock {}`,
+          [app]: `import { Date as LocalDate } from './library.js'
+export function localObject(){ class Object { static assign(a={}, b={}){return b} }; const copy=Object.assign;return copy({},{}) }
+export function copyObject(){ const copy=Object.assign; return copy({},{}) }
+export function localReflect(){ class Reflect { static set(t={}, k='id', v=0){return v} }; return Reflect.set({},'id',0) }
+export function copyReflect(){ const copy=Reflect.set; return copy({},'id',0) }
+export function localArray(){ class Array { static isArray(value=''){return value.length} }; const copy=Array.isArray;return copy('x') }
+export function copyArray(){ const copy=Array.isArray; return copy('x') }
+class Current { static assign(a={}, b={}){ return a } }
+class Derived extends Current {}
+export function inherited(){ const copy=Derived.assign; return copy({},{}) }
+export function imported(){ const copy=LocalDate.now; return copy() }
+export function host(){ const copy=Date.now; return copy() }
+export function script(){ const copy=Clock.tick; return copy() }
+export function child(){ const copy=NewClock.tick; return copy() }
+function invoke(cb=Object.assign){return cb({},{})}
+export function passing(){return invoke(Object.assign)}`,
+        },
+        [
+          `Function:${app}:localObject -> Method:${app}:Object.assign#2`,
+          `Function:${app}:localReflect -> Method:${app}:Reflect.set#3`,
+          `Function:${app}:localArray -> Method:${app}:Array.isArray#1`,
+          `Function:${app}:inherited -> Method:${app}:Current.assign#2`,
+          `Function:${app}:imported -> Method:${library}:Date.now#0`,
+          `Function:${app}:script -> Method:${globals}:Clock.tick#0`,
+          `Function:${app}:child -> Method:${globals}:Clock.tick#0`,
+          `Function:${app}:passing -> Function:${app}:invoke`,
+        ],
+      );
+    });
+
     it(`keeps host keys separate from program declarations in .${extension} (#4216)`, async () => {
       const file = `app.${extension}`;
       const other = `secondary.${extension}`;

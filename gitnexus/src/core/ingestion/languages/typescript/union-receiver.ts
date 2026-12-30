@@ -1,7 +1,7 @@
+import { soleBindingDefinition } from 'gitnexus-shared/scope-resolution/name-claims.js';
 import {
   makeScopeId,
   rangesOverlap,
-  soleBindingDefinition,
   type BindingRef,
   type Range,
   type ReferenceSite,
@@ -21,6 +21,7 @@ import {
   isShapeLike,
   lookupBindingsAt,
   lookupNameClaim,
+  sourcePositionInScope,
 } from '../../scope-resolution/scope/walkers.js';
 import {
   copiedCallableSource,
@@ -30,21 +31,38 @@ import {
 import {
   isAnyOrNever,
   isTypeKeyword,
+  literalValue,
+  literalResultSpelling,
   objectProperty,
   primitiveAlternatives,
 } from './argument-evidence.js';
-import { callStrictNullChecks } from './global-declarations.js';
+import { callNullModes, callStrictNullChecks } from './global-declarations.js';
 import { numericLiteralValue } from './identifiers.js';
-import { classScope, type ReceiverFacts } from './awaited.js';
+import { classMemberSide, classScope, type ReceiverFacts } from './awaited.js';
+import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import {
+  classMemberBindings,
   functionFamily,
+  interfaceSiblings,
   INTERSECTION_LIMIT,
   projectionDeclarations,
 } from './projection-declarations.js';
-import { type declarationScope, memberShape } from './module-kind.js';
+import { type declarationScope, memberShape, type ParamAccessGuard } from './module-kind.js';
 import type { TypeProjections } from './type-projections.js';
-import { arrayElement, boundIndexSignature, uniqueDeclaration } from './index-signatures.js';
-import { nonNullableArms } from './interpret.js';
+import { iterableContainer } from './iteration.js';
+import {
+  arrayElement,
+  boundIndexSignature,
+  builtInContainer,
+  uniqueDeclaration,
+} from './index-signatures.js';
+import {
+  isNamedType,
+  nonNullableArms,
+  PROMISE_APPLICATION,
+  qualifiedTypeHead,
+  tsQualifiedTypeLookupSpelling,
+} from './interpret.js';
 import { unsafeDereference } from './destructured-receiver.js';
 import { combineGuardTests, type Guard } from './receiver-guards.js';
 import {
@@ -69,7 +87,7 @@ export function declaredEarlier({ startLine, startCol }: Range, before?: Range):
   );
 }
 
-function positionKey(range: Range) {
+function positionKey(range: SourcePosition) {
   return range.startLine + ':' + range.startCol;
 }
 
@@ -78,9 +96,16 @@ type TagOwners = Map<string, SymbolDefinition | null>;
 // A restricted member carries its declaring class instead of a structural type.
 type ReceiverConstraint = string | SymbolDefinition | ReadonlyMap<string, string>;
 type MethodInput = { types: readonly string[]; required: number; rest?: true };
-type ReceiverMethod = { receiver?: ReceiverConstraint; input?: MethodInput; signature: string };
+type ReceiverMethod = {
+  overloads?: readonly ReceiverMethod[];
+  receiver?: ReceiverConstraint;
+  input?: MethodInput;
+  signature: string;
+  missing?: 'null' | 'undefined';
+};
 type PredicateMember = string | SymbolDefinition | ReceiverMethod;
 interface GuardIndex {
+  instanceWrites?: Set<string>;
   files: Workspace;
   sites: ReadonlyMap<string, readonly ReferenceSite[]>;
   predicateShapes?: WeakMap<SymbolDefinition, Map<string, PredicateMember>>;
@@ -95,6 +120,14 @@ export function indexReceiverGuards(
   sites: GuardIndex['sites'],
 ) {
   workspaces.set(indexes.scopeTree, { files, sites });
+}
+
+/** A replaced Symbol.hasInstance invalidates a predicate even if its declared type is unchanged. */
+export function registerInstanceWrite(id: string, indexes: ScopeResolutionIndexes) {
+  const state = workspaces.get(indexes.scopeTree);
+  if (!state) return;
+  state.instanceWrites ??= new Set();
+  state.instanceWrites.add(id);
 }
 
 type PredicateUse = { name: string; scope: ScopeId; position: SourcePosition };
@@ -179,28 +212,57 @@ export function assertedIndex(
   return narrowed ?? 'number';
 }
 
+// Follow one closed alias in its own scope. An application, open alias or
+// union needs more evidence than a single declaration.
+function predicateAlias(
+  owner: SymbolDefinition,
+  workspace: Workspace,
+  indexes: ScopeResolutionIndexes,
+) {
+  const { filePath, declarationRange: position } = owner;
+  if (!position || owner.typeParameters?.length) return;
+  const fact = workspace.get(filePath)?.projections?.[positionKey(position)];
+  if (fact?.kind !== 'alias' && fact?.kind !== 'application') return;
+  const name = qualifiedUnionArm(fact.type);
+  if (!name) return;
+  const scope = makeScopeId({ filePath, range: position, kind: 'Class' });
+  if (bindsTypeParameter(scope, name, indexes)) return;
+  const declared = uniqueDeclaration(name, { scope, position, indexes });
+  if (declared?.type === 'Class' || declared?.type === 'Interface')
+    return { owner: declared, name, scope, position };
+}
+
 export function predicateTarget(
   test: Extract<Guard['test'], { kind: 'predicate' }>,
   workspace: Workspace,
   indexes: ScopeResolutionIndexes,
 ) {
-  const fn = predicateSignature(test, workspace, indexes);
+  return predicateDeclarationTarget(
+    predicateSignature(test, workspace, indexes),
+    test.argument,
+    test.assertion,
+    workspace,
+    indexes,
+  );
+}
+
+function predicateDeclarationTarget(
+  fn: ReturnType<typeof predicateSignature>,
+  argument: number,
+  assertion: true | undefined,
+  workspace: Workspace,
+  indexes: ScopeResolutionIndexes,
+) {
   if (!fn) return;
   const target = fn.predicate;
-  if (target?.argument !== test.argument || target.assertion !== test.assertion) return;
+  if (target?.argument !== argument || target.assertion !== assertion) return;
   const scope = makeScopeId({
     filePath: fn.filePath,
     range: fn.declarationRange,
     kind: 'Function',
   });
   if (bindsTypeParameter(scope, target.target, indexes)) return;
-  const owner = target.target.includes('.')
-    ? findClassBindingInScope(scope, target.target, indexes, undefined, {
-        purpose: 'type',
-        position: fn.declarationRange,
-        uniqueQualifiedNameFallback: false,
-      })
-    : uniqueDeclaration(target.target, { scope, indexes, position: fn.declarationRange });
+  const owner = uniqueDeclaration(target.target, { scope, indexes, position: fn.declarationRange });
   if (!owner || !isShapeLike(owner.type)) return;
   if (
     target.inferred &&
@@ -211,14 +273,15 @@ export function predicateTarget(
     })?.nodeId !== owner.nodeId
   )
     return;
+  const alias = owner.type === 'TypeAlias' ? predicateAlias(owner, workspace, indexes) : undefined;
   const type: TypeRef = {
-    rawName: target.target,
-    declaredAtScope: scope,
-    lookupPosition: fn.declarationRange,
+    rawName: alias?.name ?? target.target,
+    declaredAtScope: alias?.scope ?? scope,
+    lookupPosition: alias?.position ?? fn.declarationRange,
     lookupPurpose: 'type',
     source: 'assignment-inferred',
   };
-  return { owner, type };
+  return { owner: alias?.owner ?? owner, type };
 }
 
 /** The guard and payload must be opposite slots of the same pair. Apply the
@@ -314,6 +377,13 @@ export function declaredTag(
     ];
 }
 
+function qualifiedUnionArm(name: string) {
+  if (simpleUnionArm(name)) return name;
+  if (!name.includes('.') || name.includes('<')) return;
+  const qualified = qualifiedTypeHead(name);
+  if (isNamedType(qualified)) return qualified;
+}
+
 function collectTagOwners(
   workspace: Workspace,
   union: string | readonly string[],
@@ -322,8 +392,9 @@ function collectTagOwners(
 ): TagOwners | null | undefined {
   const names = typeof union === 'string' ? nonNullableArms(union) : union;
   const owners: TagOwners = new Map();
-  for (const name of names) {
-    if (!simpleUnionArm(name)) return;
+  for (const raw of names) {
+    const name = qualifiedUnionArm(raw);
+    if (!name) return;
     const owner = uniqueDeclaration(name, context);
     const tag = declaredTag(owner, workspace, key);
     if (
@@ -592,29 +663,76 @@ export function snapshotGuard(
 }
 
 function testedConstructor(type: TypeRef, indexes: ScopeResolutionIndexes, files: Workspace) {
-  const tested = findClassBindingInScope(type.declaredAtScope, type.rawName, indexes, undefined, {
-    purpose: 'value',
-    position: type.lookupPosition,
-    uniqueQualifiedNameFallback: false,
-  });
+  const qualified = type.rawName.includes('.')
+    ? tsQualifiedTypeLookupSpelling(
+        { ...type, declaredSpelling: type.rawName, lookupPurpose: 'value' },
+        indexes,
+      )
+    : undefined;
+  if (qualified === null) return;
+  const tested = findClassBindingInScope(
+    qualified?.scope ?? type.declaredAtScope,
+    qualified?.spelling ?? type.rawName,
+    indexes,
+    undefined,
+    {
+      purpose: 'value',
+      position: sourcePositionInScope(
+        type.lookupPosition,
+        type.declaredAtScope,
+        qualified?.scope,
+        indexes,
+      ),
+      uniqueQualifiedNameFallback: false,
+    },
+  );
   if (tested?.type !== 'Class') return;
-  const id = tested.nodeId;
-  const custom = (key: string) => customInstanceCheck(key, files, indexes);
-  if (!custom(id) && !indexes.methodDispatch.mroFor(id).some(custom)) return tested;
+  const predicate = instancePredicate(tested, indexes, files);
+  if (predicate === undefined) return tested;
+  if (predicate?.type === 'Class') return predicate;
 }
 
-// Direct alias dispatch starts from a declared owner. A positive test can
-// refine it to a descendant, but it cannot replace it with an unrelated class.
+// Undefined means the prototype test is intact. A custom check either
+// supplies a type predicate or leaves both outcomes open.
+export function instancePredicate(
+  owner: SymbolDefinition,
+  indexes: ScopeResolutionIndexes,
+  files = projectionDeclarations(indexes),
+) {
+  const own = customInstanceCheck(owner.nodeId, files, indexes);
+  if (own !== undefined) return own;
+  for (const id of indexes.methodDispatch.mroFor(owner.nodeId)) {
+    const inherited = customInstanceCheck(id, files, indexes);
+    if (inherited !== undefined) return inherited;
+  }
+}
+
+// A positive test can refine a declared owner to a descendant, but it
+// cannot replace it with an unrelated class.
+function instanceOwner(
+  owner: SymbolDefinition,
+  target: SymbolDefinition,
+  indexes: ScopeResolutionIndexes,
+) {
+  if (
+    target.nodeId === owner.nodeId ||
+    indexes.methodDispatch.mroFor(target.nodeId).includes(owner.nodeId)
+  )
+    return target;
+  if (indexes.methodDispatch.mroFor(owner.nodeId).includes(target.nodeId)) return owner;
+}
+
 export function guardedAliasOwner(
   owner: SymbolDefinition,
   receiver: TypeRef | undefined,
-  site: ReferenceSite,
+  site: ReferenceSite | null,
   indexes: ScopeResolutionIndexes,
   current?: TypeRef,
   selected?: readonly Guard[],
 ) {
   const workspace = workspaces.get(indexes.scopeTree)?.files;
-  const guards = selected ?? (workspace && guardsForSite(site, indexes, receiver, workspace));
+  const guards =
+    selected ?? (workspace && site && guardsForSite(site, indexes, receiver, workspace));
   if (!workspace || guards === undefined) return owner;
   if (guards === null) return null;
   for (const { test, negate } of guards) {
@@ -630,12 +748,9 @@ export function guardedAliasOwner(
         ? ((receiver && predicateTarget(test, workspace, indexes))?.owner ?? owner)
         : testedConstructor(test.type, indexes, workspace);
     if (!target) return null;
-    if (
-      target.nodeId === owner.nodeId ||
-      indexes.methodDispatch.mroFor(target.nodeId).includes(owner.nodeId)
-    )
-      owner = target;
-    else if (!indexes.methodDispatch.mroFor(owner.nodeId).includes(target.nodeId)) return null;
+    const narrowed = instanceOwner(owner, target, indexes);
+    if (!narrowed) return null;
+    owner = narrowed;
   }
   return owner;
 }
@@ -644,6 +759,7 @@ type PredicateProjection = Extract<TypeProjections[string], { kind: 'shape' }>;
 
 interface PredicateContext {
   strictNullChecks: boolean | 'mixed';
+  site?: ReferenceSite;
   indexes: ScopeResolutionIndexes;
   state: GuardIndex;
   staticOnly: (member: SymbolDefinition) => boolean;
@@ -741,6 +857,74 @@ function primitiveUnionResult(arms: readonly string[]) {
     return arms.join('|');
 }
 
+function primitiveResultUnion(arms: readonly string[]) {
+  if (arms.length > INTERSECTION_LIMIT) return;
+  const simple = primitiveUnionResult(arms);
+  if (simple) return simple;
+  const result: string[] = [];
+  for (const arm of arms) {
+    if (sequencePrimitive(arm) || arm === 'null' || arm === 'undefined') result.push(arm);
+    else {
+      const literal = literalResultSpelling(arm);
+      if (!literal) return;
+      result.push(literal);
+    }
+  }
+  return result.join('|');
+}
+
+// Only the standard wrappers have the library's structural relationship.
+// Resolve them in the declaring scope, including method type parameters.
+function libraryResultArguments(
+  spelling: string,
+  wrapper: string,
+  member: SymbolDefinition,
+  { indexes }: PredicateContext,
+) {
+  if (spelling.length > 4096) return;
+  const { filePath, declarationRange: range } = member;
+  const declaredAtScope = makeScopeId({ filePath, range, kind: 'Function' });
+  if (!indexes.scopeTree.has(declaredAtScope)) return;
+  const result = { rawName: spelling, declaredAtScope, source: 'annotation' as const };
+  if (builtInContainer(wrapper, result, indexes)) return typeApplicationArguments(spelling);
+}
+
+function scalarResultArgument(argument: string, nullable = false) {
+  const arms = primitiveAlternatives(argument);
+  if (!nullable && arms.some((arm) => arm === 'null' || arm === 'undefined')) return;
+  return arms.length === 1 && isTypeKeyword(arms[0]) ? arms[0] : primitiveResultUnion(arms);
+}
+
+function promisedResult(
+  spelling: string,
+  wrapper: string,
+  member: SymbolDefinition,
+  context: PredicateContext,
+) {
+  const args = libraryResultArguments(spelling, wrapper, member, context);
+  if (args?.length !== 1) return;
+  const [arg] = args;
+  if (arg === '?undefined' && !freeUndefined(member, context)) return;
+  const value = arg === '?null' || arg === '?undefined' ? arg : scalarResultArgument(arg, true);
+  if (value) return wrapper + '<' + value + '>';
+}
+
+// The library defaults the return and next() parameters to any. A method
+// with an inferred generator body records its own concrete defaults.
+function generatorMethodResult(
+  spelling: string,
+  wrapper: string,
+  member: SymbolDefinition,
+  context: PredicateContext,
+) {
+  const args = libraryResultArguments(spelling, wrapper, member, context);
+  if (!args?.length || args.length > 3) return;
+  const yielded = scalarResultArgument(args[0]);
+  const final = scalarResultArgument(args[1] ?? 'any');
+  const next = scalarResultArgument(args[2] ?? 'any');
+  if (yielded && final && next) return wrapper + '<' + yielded + ',' + final + ',' + next + '>';
+}
+
 // Resolve an alias in the signature's scope. A consuming file can have a
 // different declaration of that name, or no binding for the name at all.
 function predicateResultType(
@@ -749,16 +933,27 @@ function predicateResultType(
   context: PredicateContext,
 ) {
   if (isTypeKeyword(spelling)) return spelling;
+  const wrapper = PROMISE_APPLICATION.exec(spelling)?.[1];
+  if (wrapper) return promisedResult(spelling, wrapper, member, context);
+  const iterable = iterableContainer.exec(spelling)?.[1];
+  if (iterable === 'Generator' || iterable === 'AsyncGenerator')
+    return generatorMethodResult(spelling, iterable, member, context);
   // Only an independent result can be inferred solely from the target.
   if (member.parameterCount === 0 && freeMethodParameter(spelling, member)) return '<T>';
   const arms = primitiveAlternatives(spelling);
-  if (arms.length !== 1) return primitiveUnionResult(arms);
+  if (arms.length !== 1) return primitiveResultUnion(arms);
   if (isTypeKeyword(arms[0])) return arms[0];
+  const literal = literalResultSpelling(arms[0]);
+  if (literal) return literal;
   if (arms[0].endsWith('[]') || arms[0].endsWith('>'))
     return predicateArrayResult(arms[0], member, context);
   if (arms[0].endsWith(']') && arms[0].length <= 4096 && isWrittenTuple(arms[0]))
     return predicateTupleResult(tupleElements(arms[0]), isReadonlySequence(arms[0]));
-  const owner = predicateTypeOwner(arms[0], member, context);
+  return aliasResultType(arms[0], member, context);
+}
+
+function aliasResultType(spelling: string, member: SymbolDefinition, context: PredicateContext) {
+  const owner = predicateTypeOwner(spelling, member, context);
   if (owner?.type !== 'TypeAlias') return;
   const facts = context.state.files.get(owner.filePath);
   const at = positionKey(owner.declarationRange);
@@ -769,7 +964,7 @@ function predicateResultType(
   // A file containing only array aliases can be absent from the projection
   // workspace. The bound index signature still checks the exact declaration.
   if (!facts || facts.indexSignatures?.[at])
-    return predicateArrayResult(arms[0], member, context, owner);
+    return predicateArrayResult(spelling, member, context, owner);
 }
 
 function freeMethodParameter(name: string, member: SymbolDefinition) {
@@ -780,19 +975,29 @@ function broadInput(type: string) {
   return type === 'unknown' || type === 'any';
 }
 
-function restInput(type: string): MethodInput | null | undefined {
-  if (type.length > 4096) return;
+function restInput(types: readonly string[], required: number): MethodInput | null | undefined {
+  const type = types.at(-1);
+  if (!type || type.length > 4096) return;
   const tuple = tupleElements(type);
-  if (tuple?.length === 0) return null;
-  if (tuple && tuple.length <= INTERSECTION_LIMIT && tuple.every(sequencePrimitive))
-    return { types: tuple, required: tuple.length };
-  if (type.endsWith('[]') && sequencePrimitive(type.slice(0, -2)))
-    return { types: [type.slice(0, -2)], required: 0, rest: true };
+  const prefix = types.slice(0, -1);
+  if (tuple) {
+    if (tuple.length + prefix.length > INTERSECTION_LIMIT || !tuple.every(sequencePrimitive))
+      return;
+    const fixed = methodInputs([...prefix, ...tuple]);
+    if (fixed) return fixed.length ? { types: fixed, required: required + tuple.length } : null;
+    return;
+  }
+  if (!type.endsWith('[]')) return;
+  const element = type.slice(0, -2);
+  const item = element.startsWith('(') ? primitiveAlternatives(element).join('|') : element;
+  const inputs = methodInputs([...prefix, item]);
+  if (inputs) return { types: inputs, required, rest: true };
 }
 
 function knownMethodInput(type: string) {
   return (
     sequencePrimitive(type) ||
+    type === 'never' ||
     broadInput(type) ||
     (type.endsWith('[]') && sequencePrimitive(type.slice(0, -2)))
   );
@@ -824,18 +1029,23 @@ function predicateInput(member: SymbolDefinition): MethodInput | null | undefine
   const types = member.declaredParameterTypes ?? member.parameterTypes;
   const required = member.requiredParameterCount;
   if (!types?.length || types.length > INTERSECTION_LIMIT || required === undefined) return;
-  if (
-    member.parameterCount === undefined &&
-    types.length === 1 &&
-    member.parameterTypes?.at(-1) === 'params'
-  )
-    return restInput(types[0]);
+  if (member.parameterCount === undefined && member.parameterTypes?.at(-1) === 'params')
+    return restInput(types, required);
   if (member.parameterCount !== types.length) return;
   const inputs = methodInputs(types);
   if (inputs) return { types: inputs, required };
   // A single unconstrained slot can take its type from the matching argument.
   if (types.length === 1 && freeMethodParameter(types[0], member))
     return { types: ['<T>'], required };
+}
+
+function freeUndefined(member: SymbolDefinition, { indexes }: PredicateContext) {
+  const { filePath, declarationRange: position } = member;
+  const scope = makeScopeId({ filePath, range: position, kind: 'Function' });
+  return (
+    indexes.scopeTree.has(scope) &&
+    lookupNameClaim(scope, 'undefined', indexes, { position, purpose: 'value' }).status === 'absent'
+  );
 }
 
 /** A getter and a method can have identical parameter and return metadata.
@@ -849,22 +1059,25 @@ function predicateMethodResult(
 ) {
   if (member.type !== 'Method' || input === undefined) return;
   const at = positionKey(member.declarationRange);
-  let result = member.returnType;
+  const captured = shape.methodResults?.[at];
+  if (captured?.startsWith(':()=>') || captured?.startsWith(':this is '))
+    return predicateField(shape, name, captured, shape.optionalFields?.[at]);
+  const result = member.returnType || (captured?.endsWith('>') && captured);
   if (result) {
     const type = predicateResultType(result, member, context);
     if (!type) return;
-    result = ':' + type;
-  } else {
-    if (member.isOverloadSignature) return;
-    const inferred = shape.methodResults?.[name === 'constructor' ? at : ':' + name];
-    if (inferred === 'void') result = ':void';
-    else if (inferred?.startsWith(':')) result = inferred;
-    else return;
+    return predicateField(shape, name, ':' + type, shape.optionalFields?.[at]);
   }
-  return predicateField(shape, name, result, shape.optionalFields?.[at]);
+  if (member.isOverloadSignature) return;
+  const inferred =
+    captured ?? (name === 'constructor' ? undefined : shape.methodResults?.[':' + name]);
+  if (inferred === ':?undefined' && !freeUndefined(member, context)) return;
+  const signature = inferred === 'void' ? ':void' : inferred;
+  if (signature?.startsWith(':'))
+    return predicateField(shape, name, signature, shape.optionalFields?.[at]);
 }
 
-/** Named receiver constraints use their declaration rather than its spelling.
+/** Named receiver constraints are compared by declaration identity.
  * Keep an inline field in the same representation as a declaration shape. */
 function receiverConstraint(
   receiver: string,
@@ -883,43 +1096,74 @@ function receiverConstraint(
   return predicateTypeOwner(receiver, member, context);
 }
 
+function predicateProperty(
+  owner: SymbolDefinition,
+  member: SymbolDefinition,
+  shape: PredicateProjection,
+  context: PredicateContext,
+  name: string,
+  at: string,
+) {
+  const { files } = context.state;
+  const accessor = shape.accessors?.[at];
+  const tag = accessor ? undefined : declaredTag(owner, files, name);
+  if (tag !== undefined) return predicateField(shape, name, '=' + tag);
+  const callable = shape.methodResults?.[at];
+  if (callable?.startsWith(':')) {
+    if (accessor) return '~' + callable;
+    return predicateField(shape, name, callable, shape.optionalFields?.[at]);
+  }
+  // Mutable initializers widen to primitive types. Keep optional fields
+  // distinct from required ones and from exact literal discriminants.
+  const field = memberShape(member, files.get(owner.filePath)?.indexedInvocations);
+  if (typeof field !== 'string' || field === 'object' || field === 'primitive')
+    return member.nodeId;
+  // A getter without a setter contributes a required, readonly property.
+  if (accessor) return '~#' + field;
+  return predicateField(shape, name, '#' + field, shape.nonRequired?.includes(name));
+}
+
+function explicitAbsence(absent: ParamAccessGuard | 'optional' | undefined) {
+  if (absent === 'optional') return;
+  return absent === true ? 'null' : absent;
+}
+
 function predicateMemberType(
   owner: SymbolDefinition,
   name: string,
   member: SymbolDefinition,
   shape: PredicateProjection,
   context: PredicateContext,
+  multiple = false,
 ) {
   const { files } = context.state;
   const at = positionKey(member.declarationRange);
   if (shape.restrictions?.[at]) return owner;
+  if (member.type === 'Property' || shape.accessors?.[at])
+    return predicateProperty(owner, member, shape, context, name, at);
   const facts = files.get(owner.filePath)?.indexedInvocations;
-  const accessor = shape.accessors?.[at];
-  if (member.type === 'Property' || accessor) {
-    const tag = accessor ? undefined : declaredTag(owner, files, name);
-    if (tag !== undefined) return predicateField(shape, name, '=' + tag);
-    // Mutable initializers widen to primitive types. Keep optional fields
-    // distinct from required ones and from exact literal discriminants.
-    const field = memberShape(member, facts);
-    if (typeof field !== 'string' || field === 'object' || field === 'primitive')
-      return member.nodeId;
-    // A getter without a setter contributes a required, readonly property.
-    if (accessor) return '~#' + field;
-    return predicateField(shape, name, '#' + field, shape.nonRequired?.includes(name));
-  }
   const input = predicateInput(member);
-  const signature =
-    predicateMethodResult(name, member, shape, context, input) ??
-    (member.isOverloadSignature ? predicateMethodSignature(member) : undefined);
+  const erased =
+    multiple &&
+    input !== undefined &&
+    member.returnType &&
+    freeMethodParameter(member.returnType, member);
+  let signature = erased ? ':any' : predicateMethodResult(name, member, shape, context, input);
+  if (!signature && member.isOverloadSignature) signature = predicateMethodSignature(member);
   if (!signature) return member.nodeId;
+  // A question mark is already represented by the signature. Keep the
+  // explicit nullish arm independent of the consuming project's options.
+  const absent = facts?.nullableMembers?.[at];
+  const missing = explicitAbsence(absent);
   const receiver = facts?.contractReceivers?.[at];
   if (receiver && receiver !== 'unknown' && !isAnyOrNever(receiver))
     return {
       receiver: receiverConstraint(receiver, member, context),
       signature,
+      missing,
       input: input ?? undefined,
     };
-  return input ? { signature, input } : signature;
+  return input || missing ? { signature, input: input ?? undefined, missing } : signature;
 }
 
 // Private names denote their declaration. A subclass can introduce a
@@ -1018,6 +1262,57 @@ function collectPredicateParameters(
   return true;
 }
 
+/** The implementation signature is invisible to consumers. Admit only a
+ * complete list of public instance signatures. The containing
+ * shape already bounds the number of declarations by INTERSECTION_LIMIT. */
+function predicateOverloads(
+  owner: SymbolDefinition,
+  name: string,
+  entries: readonly BindingRef[],
+  shape: PredicateProjection,
+  context: PredicateContext,
+): ReceiverMethod | undefined {
+  if (name.startsWith('#') || name === 'constructor' || shape.nonRequired?.includes(name)) return;
+  const overloads: ReceiverMethod[] = [];
+  for (const { def } of entries) {
+    if (def.type !== 'Method' || !def.declarationRange) return;
+    if (!def.isOverloadSignature) {
+      if (def !== entries.at(-1)?.def) return;
+      break;
+    }
+    const type = predicateMemberType(owner, name, def, shape, context, true);
+    const method = typeof type === 'string' ? { signature: type } : type;
+    if (!('signature' in method) || 'receiver' in method || !method.signature.startsWith(':'))
+      return;
+    overloads.push(method);
+  }
+  if (overloads.length > 1) return { signature: overloads[0].signature, overloads };
+}
+
+function recordPredicateBinding(
+  owner: SymbolDefinition,
+  members: Map<string, PredicateMember>,
+  name: string,
+  entries: readonly BindingRef[],
+  shape: PredicateProjection,
+  context: PredicateContext,
+) {
+  const member = predicateBinding(name, entries, shape, owner, context);
+  if (member === null) return true;
+  if (member?.declarationRange) {
+    members.set(
+      predicateMemberKey(name, member),
+      predicateMemberType(owner, name, member, shape, context),
+    );
+    return true;
+  }
+  if (entries.length < 2) return false;
+  const exposed = predicateOverloads(owner, name, entries, shape, context);
+  if (!exposed) return false;
+  members.set(name, exposed);
+  return true;
+}
+
 /** A new instance key can make a subclass strictly narrower, including
  * an optional member. A static member can never change the instance type. */
 function collectPredicateMembers(
@@ -1039,13 +1334,7 @@ function collectPredicateMembers(
     declarations += entries.length;
     if (declarations > shape.members) return;
     if (members.has(name)) continue;
-    const member = predicateBinding(name, entries, shape, owner, context);
-    if (member === null) continue;
-    if (!member?.declarationRange) return;
-    members.set(
-      predicateMemberKey(name, member),
-      predicateMemberType(owner, name, member, shape, context),
-    );
+    if (!recordPredicateBinding(owner, members, name, entries, shape, context)) return;
   }
   return (
     declarations === shape.members &&
@@ -1132,10 +1421,12 @@ function stricterNullableResult(target: string, context: PredicateContext) {
 }
 
 function stricterPrimitiveUnion(target: string, source: string, context: PredicateContext) {
-  const options = new Set(target.slice(1).split('|'));
+  const options = new Set(primitiveAlternatives(target.slice(1)));
   let nullable = false;
-  for (const arm of source.slice(1).split('|')) {
+  for (const arm of primitiveAlternatives(source.slice(1))) {
     if (options.has(arm)) continue;
+    const literal = literalValue(arm);
+    if (literal !== undefined && options.has(typeof literal)) continue;
     if (arm !== 'null' && arm !== 'undefined') return true;
     nullable = true;
   }
@@ -1147,22 +1438,132 @@ function universalMethodResult(result: string) {
   return result === ':never' || result === ':<T>';
 }
 
+// A void callback can discard any return value. A Promise<void> still
+// requires a compatible fulfillment. PromiseLike lacks Promise's methods.
+function comparePromisedResult(target: string, source: string, context: PredicateContext) {
+  if (target === ':object') return false;
+  if (!target.startsWith(':Promise') || !source.startsWith(':Promise')) return true;
+  if (target.startsWith(':Promise<') && source.startsWith(':PromiseLike<')) return true;
+  const want = target.slice(target.indexOf('<') + 1, -1);
+  const got = source.slice(source.indexOf('<') + 1, -1);
+  if (want === 'never') return got !== 'never';
+  if (want === 'void' && got === 'undefined') return false;
+  return compareResultArgument(want, got, context);
+}
+
+function compareResultArgument(want: string, got: string, context: PredicateContext) {
+  if (want === got || got === 'never') return false;
+  if (want === 'unknown' && got === 'any') return 'narrower';
+  if (broadInput(want)) return false;
+  return stricterPrimitiveUnion(':' + want, ':' + got, context);
+}
+
+function generatorSignature(result: string) {
+  return result.startsWith(':Generator<') || result.startsWith(':AsyncGenerator<');
+}
+
+function compareGeneratorResult(target: string, source: string, context: PredicateContext) {
+  if (target === ':object') return false;
+  if (!generatorSignature(target) || !generatorSignature(source) || target[1] !== source[1])
+    return true;
+  const want = typeApplicationArguments(target.slice(1)),
+    got = typeApplicationArguments(source.slice(1));
+  if (!want || !got) return;
+  // next() is a method. Its parameter types can be related in either
+  // direction, unlike the yielded and returned values.
+  if (
+    compareResultArgument(want[2], got[2], context) === true &&
+    compareResultArgument(got[2], want[2], context) === true
+  )
+    return true;
+  const item = compareResultArgument(want[0], got[0], context);
+  const final = compareResultArgument(want[1], got[1], context);
+  if (item === true || final === true) return true;
+  if (item === undefined || final === undefined) return;
+  if (item === 'narrower' && final === 'narrower') return 'narrower';
+  if (want[0] === got[0]) return final;
+  if (want[1] === got[1]) return item;
+  return false;
+}
+
 // A void target discards the result. A method that never returns meets any
 // result contract. Null and undefined also depend on the consuming program.
 function stricterPredicateResult(target: string, source: string, context: PredicateContext) {
+  // A receiver predicate has to match as a predicate, even when the peer
+  // returns never. Outside that contract its observable result is boolean.
+  if (target.startsWith(':this is ')) return source !== ':this is this' && source !== target;
+  if (source.startsWith(':this is ')) {
+    if (target === ':boolean') return false;
+    source = ':boolean';
+  }
+  // Both outer methods return callables. The inner return follows normal
+  // function compatibility, including a consumer that discards it.
+  if (target.startsWith(':()=>') && source.startsWith(':()=>')) {
+    target = ':' + target.slice(5);
+    source = ':' + source.slice(5);
+  }
+  if (target === ':object' && source.startsWith(':()=>')) return false;
+  return compareMethodResult(target, source, context);
+}
+
+// In a loose program consumingResult removes nullish arms from every union
+// with a non-nullish alternative. The remaining nullish values can also
+// satisfy a promise or generator result.
+function looseNullishResult(source: string, context: PredicateContext) {
+  return (
+    context.strictNullChecks === false &&
+    (source.startsWith(':null') || source.startsWith(':undefined'))
+  );
+}
+
+function compareMethodResult(target: string, source: string, context: PredicateContext) {
   if (target === ':void') return source === ':any' || source === ':unknown' ? 'equivalent' : false;
   // For otherwise equivalent shapes, TypeScript prefers unknown over any.
   if (target === ':unknown' && source === ':any') return 'narrower';
   if (target === ':any' || target === ':unknown') return source === ':void' ? 'equivalent' : false;
   if (universalMethodResult(source)) return universalMethodResult(target) ? 'equivalent' : false;
   if (target === ':never') return true;
+  if (looseNullishResult(source, context)) return stricterNullableResult(target, context);
+  if (generatorSignature(source) || generatorSignature(target))
+    return compareGeneratorResult(target, source, context);
+  if (source.startsWith(':Promise') || target.startsWith(':Promise'))
+    return comparePromisedResult(target, source, context);
+  return compareScalarResult(target, source, context);
+}
+
+function compareScalarResult(target: string, source: string, context: PredicateContext) {
   if (source.includes('|') || target.includes('|'))
     return stricterPrimitiveUnion(target, source, context);
   if (source === ':null' || source === ':undefined') return stricterNullableResult(target, context);
+  const value = literalValue(source.slice(1));
+  if (value !== undefined) return target !== ':' + typeof value;
   return !acceptsPredicateArray(target, source);
 }
 
-/** True excludes this peer, false admits it. Missing evidence stays unknown. */
+// The same cached shape can belong to strict and loose programs. Apply
+// null widening and union reduction before comparing readonly modifiers.
+function consumingResult(value: string, context: PredicateContext) {
+  const prefix = value.startsWith('?:') ? '?:' : ':';
+  if (!value.startsWith(prefix)) return value;
+  // Widen only the fulfillment type. An inferred Promise<null> becomes
+  // Promise<any> without strict null checks, while an annotation stays exact.
+  const promised = value.startsWith('Promise', prefix.length);
+  const start = promised ? value.indexOf('<') + 1 : prefix.length;
+  const end = promised ? value.length - 1 : value.length;
+  if (value.startsWith('?', start)) {
+    if (context.strictNullChecks === 'mixed') return;
+    const result = context.strictNullChecks ? value.slice(start + 1, end) : 'any';
+    return value.slice(0, start) + result + value.slice(end);
+  }
+  if (context.strictNullChecks !== false || !value.includes('|')) return value;
+  const arms = primitiveAlternatives(value.slice(start, end));
+  const nonNull = arms.filter((x) => x !== 'null' && x !== 'undefined');
+  return nonNull.length && nonNull.length < arms.length
+    ? value.slice(0, start) + nonNull.join('|') + value.slice(end)
+    : value;
+}
+
+/** True excludes this peer and false admits it. Missing evidence stays unknown. */
 function stricterPredicateMember(
   name: string,
   member: string,
@@ -1319,11 +1720,17 @@ function comparePredicateReceivers(
 }
 
 function inputSlot(input: MethodInput, index: number) {
-  return input.types[input.rest ? 0 : index];
+  return input.types[index] ?? (input.rest ? input.types.at(-1) : undefined);
+}
+
+// Rest positions can be omitted, but a supplied element must satisfy the
+// declared element type. Only optional positional parameters add undefined.
+function optionalInputSlot(input: MethodInput, index: number) {
+  return index >= input.required && (!input.rest || index < input.types.length - 1);
 }
 
 function slotAlternatives(type: string, optional: boolean, strict: boolean) {
-  const arms = type.split('|');
+  const arms = type === 'never' ? [] : type.split('|');
   if (!strict) return arms.filter((arm) => arm !== 'null' && arm !== 'undefined');
   if (optional) arms.push('undefined');
   return arms;
@@ -1336,9 +1743,9 @@ function relatedMethodInputs(
   target: string,
   sourceOptional: boolean,
   targetOptional: boolean,
+  omitted: boolean,
   strictNullChecks: boolean,
 ) {
-  const omitted = sourceOptional && !targetOptional;
   if (
     broadInput(source) ||
     broadInput(target) ||
@@ -1349,7 +1756,8 @@ function relatedMethodInputs(
       ? 'ordinary'
       : 'strict';
   }
-  if (!source.includes('|') && !target.includes('|')) return false;
+  if (source !== 'never' && target !== 'never' && !source.includes('|') && !target.includes('|'))
+    return false;
   const from = slotAlternatives(source, sourceOptional, strictNullChecks);
   const to = slotAlternatives(target, targetOptional, strictNullChecks);
   if (from.every((arm) => to.includes(arm))) return omitted ? 'ordinary' : 'strict';
@@ -1378,8 +1786,9 @@ function inputRelation(source: MethodInput, target: MethodInput, strictNullCheck
     const relation = relatedMethodInputs(
       from,
       to,
-      i >= source.required,
-      i >= target.required,
+      optionalInputSlot(source, i),
+      optionalInputSlot(target, i),
+      i >= source.required && i < target.required,
       strictNullChecks,
     );
     if (!relation) return false;
@@ -1388,17 +1797,155 @@ function inputRelation(source: MethodInput, target: MethodInput, strictNullCheck
   return strict ? 'strict' : 'ordinary';
 }
 
+function methodInputRelation(
+  source: MethodInput | undefined,
+  target: MethodInput | undefined,
+  context: PredicateContext,
+) {
+  if (!source) return 'strict';
+  if (!target) return source.required ? false : 'ordinary';
+  if (context.strictNullChecks !== 'mixed')
+    return inputRelation(source, target, context.strictNullChecks);
+}
+
 function compareMethodInputs(
   target: ReceiverMethod | undefined,
   source: ReceiverMethod | undefined,
   context: PredicateContext,
 ) {
-  if (!source?.input) return target?.input ? false : 'equivalent';
-  if (!target?.input) return source.input.required ? true : 'narrower';
-  if (context.strictNullChecks === 'mixed') return;
-  const forward = inputRelation(source.input, target.input, context.strictNullChecks);
+  const forward = methodInputRelation(source?.input, target?.input, context);
+  if (forward === undefined) return;
   if (!forward) return true;
-  const reverse = inputRelation(target.input, source.input, context.strictNullChecks);
+  const reverse = methodInputRelation(target?.input, source?.input, context);
+  if (reverse !== 'strict') return false;
+  return forward === 'strict' ? 'equivalent' : 'narrower';
+}
+
+// Required and optional properties can expose the same callable
+// signature. Only the consumer determines if a present undefined fits.
+function acceptsMissing(
+  target: string,
+  source: ReceiverMethod['missing'],
+  context: PredicateContext,
+) {
+  if (!source || !context.strictNullChecks) return true;
+  if (context.strictNullChecks === 'mixed') return;
+  if (source !== 'undefined' || !target.startsWith('?')) return false;
+  if (!context.site) return;
+  const modes = callNullModes(context.site, context.indexes);
+  if (!modes.includes('exact')) return true;
+  if (!modes.includes('strict')) return false;
+}
+
+function methodSignatureRelation(
+  name: string,
+  target: string,
+  source: string | undefined,
+  context: PredicateContext,
+  left?: ReceiverMethod,
+  right?: ReceiverMethod,
+) {
+  const readOnly = target.startsWith('~');
+  const peerReadonly = !!source?.startsWith('~');
+  const want = consumingResult(readOnly ? target.slice(1) : target, context);
+  const got = source && consumingResult(peerReadonly ? source.slice(1) : source, context);
+  if (!want || (source && !got)) return;
+  let order: ReturnType<typeof stricterPredicateMember>;
+  if (want !== got) order = stricterPredicateMember(name, want, got, context);
+  else if (readOnly === peerReadonly) order = 'equivalent';
+  else order = peerReadonly ? 'narrower' : false;
+  return compareCallableAbsence(order, want, got, left, right, context);
+}
+
+function compareCallableAbsence(
+  order: ReturnType<typeof stricterPredicateMember>,
+  want: string,
+  got: string | undefined,
+  left: ReceiverMethod | undefined,
+  right: ReceiverMethod | undefined,
+  context: PredicateContext,
+) {
+  if (!got || order === true || order === undefined || left?.missing === right?.missing)
+    return order;
+  const accepts = acceptsMissing(want, right?.missing, context);
+  if (accepts === undefined) return;
+  if (!accepts) return true;
+  // A wider nullish arm prevents an otherwise equivalent signature from
+  // making the tested class more specific.
+  const reverse = acceptsMissing(got, left?.missing, context);
+  if (reverse === undefined && order === 'narrower') return;
+  return reverse ? order : false;
+}
+
+// For overloaded methods the checker erases unconstrained type parameters
+// and requires a matching source signature for every target signature.
+function overloadResult(type: string) {
+  return type === ':<T>' ? ':any' : type;
+}
+
+function overloadInput(method: ReceiverMethod) {
+  const { input } = method;
+  return input?.types[0] === '<T>' ? { types: ['any'], required: input.required } : input;
+}
+
+function overloadMatch(
+  name: string,
+  target: ReceiverMethod,
+  source: ReceiverMethod,
+  context: PredicateContext,
+) {
+  // A return match on a different overload cannot satisfy these inputs.
+  const inputs = methodInputRelation(overloadInput(source), overloadInput(target), context);
+  if (inputs === false) return false;
+  const result = methodSignatureRelation(
+    name,
+    overloadResult(target.signature),
+    overloadResult(source.signature),
+    context,
+    target,
+    source,
+  );
+  if (result === true) return false;
+  if (result === undefined || inputs === undefined) return;
+  return result === 'narrower' ? 'ordinary' : inputs;
+}
+
+function overloadRelation(
+  name: string,
+  targets: readonly ReceiverMethod[],
+  sources: readonly ReceiverMethod[],
+  context: PredicateContext,
+) {
+  let relation: ReturnType<typeof overloadMatch> = 'strict';
+  for (const target of targets) {
+    let best: ReturnType<typeof overloadMatch> = false;
+    for (const source of sources) {
+      const match = overloadMatch(name, target, source, context);
+      if (match === 'strict') {
+        best = match;
+        break;
+      }
+      if (match || best === false) best = match;
+    }
+    if (best === false) return false;
+    if (best === undefined || relation === 'strict') relation = best;
+  }
+  return relation;
+}
+
+function compareOverloads(
+  name: string,
+  left: ReceiverMethod,
+  right: ReceiverMethod,
+  context: PredicateContext,
+) {
+  const required = left.overloads ?? [left];
+  const supplied = right.overloads ?? [right];
+  const forward = overloadRelation(name, required, supplied, context);
+  if (forward === undefined) return;
+  if (!forward) return true;
+  const reverse = overloadRelation(name, supplied, required, context);
+  if (reverse === undefined) return;
   if (reverse !== 'strict') return false;
   return forward === 'strict' ? 'equivalent' : 'narrower';
 }
@@ -1411,11 +1958,17 @@ function comparePredicateMethod(
 ) {
   const target = typeof member === 'string' ? member : member.signature;
   const source = typeof peer === 'object' ? peer.signature : peer;
-  const result =
-    target === source ? 'equivalent' : stricterPredicateMember(name, target, source, context);
-  if (result === true || result === undefined) return result;
   const left = typeof member === 'object' ? member : undefined;
   const right = typeof peer === 'object' ? peer : undefined;
+  if (source && (left?.overloads || right?.overloads))
+    return compareOverloads(
+      name,
+      left ?? { signature: target },
+      right ?? { signature: source },
+      context,
+    );
+  const result = methodSignatureRelation(name, target, source, context, left, right);
+  if (result === true || result === undefined) return result;
   const inputs = compareMethodInputs(left, right, context);
   if (inputs === true) return true;
   const receiver =
@@ -1428,29 +1981,34 @@ function comparePredicateMethod(
   if (inputs !== undefined) return false;
 }
 
+// True excludes the peer. Return no answer for an opaque signature.
+type AssignmentCheck = (
+  name: string,
+  member: SymbolDefinition,
+  peer: SymbolDefinition,
+) => boolean | undefined;
+
 function comparePredicateMember(
   name: string,
   member: PredicateMember,
   peer: PredicateMember | undefined,
   ancestors: readonly string[],
   context: PredicateContext,
+  assignment: AssignmentCheck | undefined,
 ) {
+  if (assignment && !peer && optionalAssignmentKey(member)) return 'omitted';
   // A descendant may widen a protected member to public. A sibling
   // override has its own declaring class, even with the same name.
   if (typeof member === 'object' && 'nodeId' in member) return !ancestors.includes(member.nodeId);
   if (typeof peer === 'object' && 'nodeId' in peer) return true;
   if (typeof member === 'object' || typeof peer === 'object')
     return comparePredicateMethod(name, member, peer, context);
-  if (peer?.startsWith('~')) {
-    peer = peer.slice(1);
-    if (peer === member) return 'narrower';
+  if (assignment && peer) {
+    const left = context.indexes.defs.get(member);
+    const right = left && context.indexes.defs.get(peer);
+    if (left && right) return assignment(name, left, right);
   }
-  return stricterPredicateMember(
-    name,
-    member.startsWith('~') ? member.slice(1) : member,
-    peer,
-    context,
-  );
+  return methodSignatureRelation(name, member, peer, context);
 }
 
 // Bind polymorphic this to the compared instance, including an inherited
@@ -1480,6 +2038,11 @@ function instanceMethod(
   return receiver === 'this' ? { ...member, receiver: owner } : member;
 }
 
+function optionalAssignmentKey(member: PredicateMember) {
+  const value = typeof member === 'string' ? member : 'signature' in member && member.signature;
+  return value && (value.startsWith('?') || value.startsWith('~?'));
+}
+
 /** A candidate may already match the tested shape without naming its class.
  * Distinguish conflicting discriminants from incomplete member evidence. */
 function stricterPredicate(
@@ -1487,6 +2050,7 @@ function stricterPredicate(
   owner: SymbolDefinition,
   context: PredicateContext,
   ancestors: readonly string[],
+  assignment: AssignmentCheck | undefined = undefined,
 ) {
   const child = predicateShape(target, context);
   const base = predicateShape(owner, context);
@@ -1496,6 +2060,7 @@ function stricterPredicate(
   let sameShape = child.size === base.size;
   let narrower = false;
   let unknown = false;
+  let omitted = 0;
   for (const [name, member] of child) {
     const peer = base.get(name);
     if (member === peer) continue;
@@ -1505,13 +2070,60 @@ function stricterPredicate(
       peer && instanceMethod(peer, member, owner, context.indexes),
       ancestors,
       context,
+      assignment,
     );
-    if (result === true) return true;
-    if (result === 'narrower') narrower = true;
-    else if (result !== 'equivalent') sameShape = false;
-    if (result === undefined) unknown = true;
+    switch (result) {
+      case true:
+        return true;
+      case 'omitted':
+        omitted++;
+        break;
+      case 'narrower':
+        narrower = true;
+        break;
+      case false:
+        sameShape = false;
+        break;
+      case undefined:
+        unknown = true;
+        break;
+    }
   }
-  if (!unknown) return sameShape && narrower;
+  if (unknown) return;
+  // Structural assignment ignores readonly preference. A nonempty source
+  // must still share a key with an all-optional destination.
+  if (assignment) return omitted > 0 && omitted === child.size && base.size > 0;
+  return sameShape && narrower;
+}
+
+export function assignmentClassEvidence(
+  target: SymbolDefinition,
+  source: SymbolDefinition,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  input: boolean,
+  check: AssignmentCheck = () => undefined,
+) {
+  const state = workspaces.get(indexes.scopeTree);
+  if (!state) return;
+  const context: PredicateContext = {
+    indexes,
+    state,
+    site,
+    strictNullChecks: callStrictNullChecks(site, indexes),
+    staticOnly: (member) =>
+      !!member.ownerId && classMemberSide(member, member.ownerId, indexes) === 'static',
+  };
+  function accepts(left: SymbolDefinition, right: SymbolDefinition) {
+    const ancestors = indexes.methodDispatch.mroFor(right.nodeId);
+    if (ancestors.includes(left.nodeId)) return true;
+    const mismatch = stricterPredicate(left, right, context, ancestors, check);
+    if (mismatch !== undefined) return !mismatch;
+  }
+  const forward = accepts(target, source);
+  if (!input || forward) return forward;
+  const reverse = accepts(source, target);
+  if (reverse || forward !== undefined) return reverse;
 }
 
 function predicateMembers(
@@ -1576,11 +2188,45 @@ const opaqueStatics = new WeakMap<
   Set<ScopeId>
 >();
 
-function customInstanceCheck(id: string, files: Workspace, indexes: ScopeResolutionIndexes) {
+function customInstanceCheck(
+  id: string,
+  files: Workspace | undefined,
+  indexes: ScopeResolutionIndexes,
+) {
   const body = classScope(indexes, id);
-  if (!body || body.bindings.has('[Symbol.hasInstance]')) return true;
-  const blocked = files.get(body.filePath)?.staticMemberBlockers;
-  if (!blocked) return false;
+  if (!body || workspaces.get(indexes.scopeTree)?.instanceWrites?.has(id)) return null;
+  const blocked = files?.get(body.filePath)?.staticMemberBlockers;
+  if (blocked && hasOpaqueStatic(blocked, body.id)) return null;
+  const entries = body.bindings
+    .get('[Symbol.hasInstance]')
+    ?.filter(({ def }) => classMemberSide(def, id, indexes) !== 'instance');
+  if (!entries?.length) return;
+  const method = entries[0].def;
+  if (
+    !files ||
+    entries.length !== 1 ||
+    method.type !== 'Method' ||
+    !method.declarationRange ||
+    classMemberSide(method, id, indexes) !== 'static'
+  )
+    return null;
+  const { filePath, declarationRange } = method;
+  const predicate =
+    files.get(filePath)?.receiverGuards?.predicates?.[positionKey(declarationRange)];
+  const target = predicateDeclarationTarget(
+    { filePath, declarationRange, predicate },
+    0,
+    undefined,
+    files,
+    indexes,
+  )?.owner;
+  return target?.type === 'Class' || target?.type === 'Interface' ? target : null;
+}
+
+function hasOpaqueStatic(
+  blocked: NonNullable<ReceiverFacts['staticMemberBlockers']>,
+  scope: ScopeId,
+) {
   // A computed static key can be an alias for Symbol.hasInstance. Index it
   // only when testing a class from a file with opaque static declarations.
   let classes = opaqueStatics.get(blocked);
@@ -1589,7 +2235,7 @@ function customInstanceCheck(id: string, files: Workspace, indexes: ScopeResolut
     for (const { scope, key } of blocked) if (key === null) classes.add(scope);
     opaqueStatics.set(blocked, classes);
   }
-  return classes.has(body.id);
+  return classes.has(scope);
 }
 
 // A failed ordinary instanceof check excludes the constructor and its
@@ -1638,7 +2284,9 @@ function sameAliasMember(member: PredicateMember, peer: PredicateMember | undefi
     !('signature' in member) ||
     typeof peer !== 'object' ||
     !('signature' in peer) ||
-    member.signature !== peer.signature
+    member.signature !== peer.signature ||
+    member.overloads !== peer.overloads ||
+    member.missing !== peer.missing
   )
     return false;
   if ('receiver' in member || 'receiver' in peer) {
@@ -1669,22 +2317,173 @@ function equivalentAliasMembers(candidates: SymbolDefinition[], context: Predica
   return candidates;
 }
 
-function unionDeclarations(
+export function unionDeclarations(
   names: readonly string[],
   context: Parameters<typeof uniqueDeclaration>[1],
 ) {
   const owners: SymbolDefinition[] = [];
-  for (const name of names) {
+  for (const raw of names) {
+    const name = qualifiedUnionArm(raw);
+    if (!name) return;
     const owner = uniqueDeclaration(name, context);
     if (
       !owner ||
       !isShapeLike(owner.type) ||
       bindsTypeParameter(context.scope, name, context.indexes)
     )
-      return;
+      return null;
     owners.push(owner);
   }
   return owners;
+}
+
+// A test can refine one arm while retaining another. For example, testing
+// Root | Leaf against an intermediate class still admits both it and Leaf.
+function selectedInstance(
+  owners: SymbolDefinition[],
+  tested: SymbolDefinition,
+  indexes: ScopeResolutionIndexes,
+  negate: boolean,
+) {
+  let selected: SymbolDefinition | undefined;
+  for (const owner of owners) {
+    if (owner.type !== 'Class') return;
+    let candidate = instanceOwner(owner, tested, indexes);
+    if (negate) candidate = candidate?.nodeId === owner.nodeId ? undefined : owner;
+    if (!candidate) continue;
+    if (selected && selected.nodeId !== candidate.nodeId) return;
+    selected = candidate;
+  }
+  return selected;
+}
+
+// A predicate naming a base still preserves the receiver’s own subtype.
+export function positiveInstancePredicate(
+  target: SymbolDefinition,
+  receiver: TypeRef | undefined,
+  indexes: ScopeResolutionIndexes,
+) {
+  if (!receiver) return target;
+  const state = workspaces.get(indexes.scopeTree);
+  if (!state) return null;
+  const context = { scope: receiver.declaredAtScope, position: receiver.lookupPosition, indexes };
+  const spelling = receiver.declaredSpelling ?? receiver.rawName;
+  const alias = spelling.includes('|')
+    ? undefined
+    : guardAliasUnion(spelling, context, state.files);
+  const names = alias?.union ?? nonNullableArms(spelling);
+  if (names.length > INTERSECTION_LIMIT) return null;
+  const owners = unionDeclarations(names, alias?.context ?? context);
+  if (!owners) return null;
+  return selectedInstance(owners, target, indexes, false) ?? null;
+}
+
+/** A guarded field belongs to the declaration where its type was written.
+ * The constructor in the guard belongs to the caller's lexical scope. */
+export function guardedInstanceField(
+  spelling: string,
+  site: Pick<ReferenceSite, 'inScope' | 'nameRange'>,
+  context: Parameters<typeof uniqueDeclaration>[1],
+  field?: TypeRef,
+) {
+  const { indexes } = context;
+  const files = workspaces.get(indexes.scopeTree)?.files;
+  if (!files || !site.nameRange) return;
+  const file = indexes.scopeTree.getScope(site.inScope)?.filePath;
+  const facts = file ? files.get(file)?.receiverGuards : undefined;
+  const key = positionKey(site.nameRange);
+  const at = facts?.directInstanceAccess?.[key];
+  const guards = facts?.uses?.[key];
+  if (!at || guards?.length !== 1) return;
+  const [{ test, negate }] = guards;
+  if (test.kind !== 'instanceof' || test.whenPresent) return;
+  if (!test.type.lookupPosition || positionKey(test.type.lookupPosition) !== at) return;
+  if (field && unsafeUnionAccess(site, indexes, field, files, spelling, guards)) return;
+  const names = nonNullableArms(spelling);
+  if (names.length > INTERSECTION_LIMIT || !names.every(simpleUnionArm)) return;
+  const owners = unionDeclarations(names, context);
+  if (!owners) return;
+  const tested = testedConstructor(test.type, indexes, files);
+  if (tested) return selectedInstance(owners, tested, indexes, negate);
+}
+
+// Opaque and restricted members carry declaration identities instead of
+// signatures. Their optional markers belong to the declaring shape.
+function optionalPresence(
+  member: PredicateMember,
+  key: string,
+  { indexes, state }: PredicateContext,
+) {
+  if (optionalAssignmentKey(member)) return true;
+  const def = typeof member === 'string' ? indexes.defs.get(member) : 'nodeId' in member && member;
+  if (!def) return false;
+  const owner = isShapeLike(def.type) ? def : def.ownerId && indexes.defs.get(def.ownerId);
+  if (!owner || !owner.declarationRange) return false;
+  const shape = state.files.get(owner.filePath)?.projections?.[positionKey(owner.declarationRange)];
+  if (shape?.kind !== 'shape') return false;
+  if (shape.optionalParameterProperties?.[':' + key] !== undefined) return true;
+  if (!shape.nonRequired?.includes(key)) return false;
+  if (owner.type === 'Interface') return true;
+  // Static declarations also appear in nonRequired.
+  const entries = classScope(indexes, owner.nodeId)?.bindings.get(key);
+  return entries?.some(
+    ({ def }) => def.declarationRange && shape.optionalFields?.[positionKey(def.declarationRange)],
+  );
+}
+
+function declaredPresence(owner: SymbolDefinition, key: string, context: PredicateContext) {
+  const members = predicateShape(owner, context);
+  if (members) {
+    const member = members.get(key);
+    if (member === undefined) return 'absent';
+    return optionalPresence(member, key, context) ? 'optional' : 'required';
+  }
+  // A string index admits both branches, unless a named property constrains it.
+  const index =
+    owner.declarationRange &&
+    context.state.files.get(owner.filePath)?.indexSignatures?.[positionKey(owner.declarationRange)];
+  if (
+    index?.key !== 'string' ||
+    index.base ||
+    key.startsWith('[Symbol.') ||
+    index.namedProperties?.some((property) => property.name === key)
+  )
+    return;
+  const body = classMemberBindings(owner.nodeId, context.indexes, 1);
+  if (body && !body.namespace && !body.bindings.has(key)) return 'optional';
+}
+
+function presenceOf(owner: SymbolDefinition, key: string, context: PredicateContext) {
+  const siblings = interfaceSiblings(owner, context.indexes, true);
+  if (!siblings) return declaredPresence(owner, key, context);
+  if (siblings.length > INTERSECTION_LIMIT) return;
+  let presence: 'absent' | 'required' | 'optional' = 'absent';
+  for (const sibling of siblings) {
+    const member = declaredPresence(sibling, key, context);
+    if (!member) return;
+    if (member === 'absent') continue;
+    if (presence !== 'absent' && presence !== member) return;
+    presence = member;
+  }
+  return presence;
+}
+
+// A required member excludes the owner from the absent branch. An optional
+// member permits both outcomes. Missing shape evidence cannot prove absence.
+function presenceMembers(
+  owners: SymbolDefinition[],
+  key: string,
+  negate: boolean,
+  context: PredicateContext,
+) {
+  const selected: SymbolDefinition[] = [];
+  for (const owner of owners) {
+    const presence = presenceOf(owner, key, context);
+    if (!presence) return [];
+    if (presence === 'optional' || (presence === 'absent') === negate) selected.push(owner);
+  }
+  // With no listed key the true branch acquires an unknown property on every arm.
+  return !negate && !selected.length ? owners : selected;
 }
 
 function narrowGuardedMembers(
@@ -1699,31 +2498,29 @@ function narrowGuardedMembers(
   const workspace = state.files;
   if (guards === null) return null;
   if (guards === undefined && names.length > INTERSECTION_LIMIT) return;
-  if (!names.every(simpleUnionArm)) return;
   const owners = unionDeclarations(names, context);
-  if (!owners) return null;
+  if (owners === null) return null;
+  if (!owners) return;
   let candidates = owners;
-  if (guards === undefined)
-    return equivalentAliasMembers(candidates, {
-      indexes,
-      state,
-      staticOnly,
-      strictNullChecks: callStrictNullChecks(site, indexes),
-    });
+  const comparison = {
+    site,
+    indexes,
+    state,
+    staticOnly,
+    strictNullChecks: callStrictNullChecks(site, indexes),
+  };
+  if (guards === undefined) return equivalentAliasMembers(candidates, comparison);
   let narrowed = false;
   let predicate = false;
   let unknownTag = false;
   function applyGuard({ test, negate }: Guard) {
-    if (test.kind === 'predicate') {
+    if (test.kind === 'presence') {
+      candidates = presenceMembers(candidates, test.key, negate, comparison);
+      predicate = true;
+    } else if (test.kind === 'predicate') {
       const target = predicateTarget(test, workspace, indexes)?.owner;
       // An ordinary boolean function contributes no type fact.
       if (!target) return;
-      const comparison = {
-        indexes,
-        state,
-        staticOnly,
-        strictNullChecks: callStrictNullChecks(site, indexes),
-      };
       if (comparison.strictNullChecks === 'mixed' && guards?.length === 1)
         return sharedPredicateMembers(candidates, target, negate, comparison);
       candidates = predicateMembers(candidates, target, negate, comparison);
@@ -1783,7 +2580,7 @@ function possibleReceiverAlias(
 // A negative predicate removes an alternative, but it does not make an
 // optional parameter or a nullable union safe to dereference.
 function unsafeUnionAccess(
-  site: ReferenceSite,
+  site: Pick<ReferenceSite, 'inScope' | 'nameRange'>,
   indexes: ScopeResolutionIndexes,
   receiver: TypeRef,
   workspace: Workspace,
@@ -1876,8 +2673,9 @@ export function guardAliasUnion(
   workspace: Workspace,
 ) {
   const { indexes } = context;
-  if (!simpleUnionArm(spelling) || bindsTypeParameter(context.scope, spelling, indexes)) return;
-  const alias = uniqueDeclaration(spelling, context);
+  const name = qualifiedUnionArm(spelling);
+  if (!name || bindsTypeParameter(context.scope, name, indexes)) return;
+  const alias = uniqueDeclaration(name, context);
   if (alias?.type !== 'TypeAlias' || !alias.declarationRange) return;
   const union = workspace.get(alias.filePath)?.receiverGuards?.aliases?.[
     positionKey(alias.declarationRange)

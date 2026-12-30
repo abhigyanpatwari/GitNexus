@@ -33,6 +33,39 @@ export function projectionDeclarations(indexes: ScopeResolutionIndexes) {
   return projectionWorkspace(indexes)?.files;
 }
 
+/** Keep each merge within its declaring scope. A class contributes instance
+ * properties to a merged interface but never affects interface overload order. */
+export function interfaceSiblings(
+  owner: SymbolDefinition,
+  indexes: ScopeResolutionIndexes,
+  includeClass = false,
+) {
+  if (
+    (owner.type !== 'Interface' && !(includeClass && owner.type === 'Class')) ||
+    !owner.declarationRange ||
+    !owner.qualifiedName
+  )
+    return;
+  const scope = makeScopeId({
+    filePath: owner.filePath,
+    range: owner.declarationRange,
+    kind: 'Class',
+  });
+  const name = owner.qualifiedName.slice(owner.qualifiedName.lastIndexOf('.') + 1);
+  const bindings = indexes.scopeTree.getParent(scope)?.bindings.get(name);
+  if (!bindings || bindings.length < 2) return;
+  const siblings = bindings
+    .map(({ def }) => def)
+    .filter(
+      (def) =>
+        (def.type === 'Interface' || (includeClass && def.type === 'Class')) &&
+        def.filePath === owner.filePath &&
+        def.declarationRange,
+    );
+  if (siblings.length < 2 || !siblings.some((def) => def.nodeId === owner.nodeId)) return;
+  return siblings;
+}
+
 export function functionFamily(def: SymbolDefinition, scopes: ScopeResolutionIndexes) {
   if (def.type !== 'Function' || !def.declarationRange || !def.qualifiedName) return;
   const scope = makeScopeId({

@@ -13,7 +13,6 @@
  *                           `jsReceiverBinding` (all delegate to TS hooks)
  *   - `merge-bindings.ts` — `jsMergeBindings` (delegates to TS function)
  *   - `arity.ts`          — `jsArityCompatibility` (delegates to TS function)
- *   - `import-target.ts`  — `makeJsResolveImportTarget` (TS resolver, JS extensions)
  *
  * See `./index.ts` for the full per-module rationale.
  *
@@ -32,8 +31,10 @@
  * data through the same configuration readers as TypeScript.
  */
 
+import { soleBindingDefinition } from 'gitnexus-shared/scope-resolution/name-claims.js';
+import { makeTsResolveImportTarget } from '../typescript/import-target.js';
 import type { ParsedFile, ReferenceSite } from 'gitnexus-shared';
-import { soleBindingDefinition, SupportedLanguages } from 'gitnexus-shared';
+import { SupportedLanguages } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import {
   decodeReceiverChain,
@@ -77,9 +78,12 @@ import {
   resolveIterationResult,
 } from '../typescript/range-bindings.js';
 import { jsArityCompatibility } from './arity.js';
-import { makeJsResolveImportTarget } from './import-target.js';
 import { loadJsResolutionConfig as loadResolutionConfig } from '../typescript/resolution-config-files.js';
-import { tsAppliedName, tsQualifiedTypeLookupSpelling } from '../typescript/interpret.js';
+import {
+  stripNullableUnion,
+  tsAppliedName,
+  tsQualifiedTypeLookupSpelling,
+} from '../typescript/interpret.js';
 import {
   createGlobalReceiverLookup,
   hasAmbientNamespace,
@@ -103,8 +107,11 @@ import {
   rejectReplacedPrototype,
   rejectsReplacedMember,
   filterChangedLiteralCalls,
+  refineMemberFallbacks,
   refineLiteralConstructions,
   resolveDocumentedClassMember,
+  assignedInvocation,
+  resolveJsGetter,
   memberCallReceivers,
   receiverCallProducer,
   nestedLiteralTargets,
@@ -139,12 +146,14 @@ import {
   appliedImportReceiver,
   bindImportTypeReferences,
   checkedProperty,
-  contractDeclaration,
+  fieldDeclaration,
   documentedMethodRejection,
   guardedReceiverBinding,
+  clearedRecordField,
   indexedAliasReceiver,
   indexTypeProjections,
   projectedFieldType,
+  projectedOwner,
   prototypeMethod,
   testedProperty,
 } from '../typescript/type-projections.js';
@@ -281,12 +290,13 @@ function documentedFieldTarget(
   let spelling = base.declaredSpelling ?? base.rawName;
   let nested: ReturnType<typeof annotatedObjectScope>;
   let container: ReturnType<typeof soleBindingDefinition>;
-  const declaration = () =>
-    contractDeclaration(tsAppliedName(spelling) ?? spelling, {
-      scope: type.declaredAtScope,
-      position: type.lookupPosition,
-      indexes,
-    });
+  const declaration = (atUse?: ReferenceSite) =>
+    fieldDeclaration(
+      spelling,
+      { scope: type.declaredAtScope, position: type.lookupPosition, indexes },
+      atUse,
+      type,
+    );
   function projectedClass() {
     return (
       INLINE_PARAM_IMPORT.test(base.rawName) ||
@@ -310,7 +320,8 @@ function documentedFieldTarget(
     )
       return element;
   }
-  function selectField(name: string) {
+  function selectField(step: { name: string }) {
+    const { name } = step;
     const owner = declaration();
     if (owner?.type !== 'TypeAlias') return;
     const scope = nested ?? classScope(indexes, owner.nodeId);
@@ -322,7 +333,16 @@ function documentedFieldTarget(
       return !!nested;
     }
     nested = undefined;
-    const written = field.declaredSpelling ?? field.rawName;
+    const annotation = field.declaredSpelling ?? field.rawName;
+    const last = steps.at(-1);
+    const selected = last?.kind === 'index' ? steps.at(-2) : last;
+    if (
+      step === selected &&
+      annotation.includes('|') &&
+      clearedRecordField(annotation, site, indexes)
+    )
+      return;
+    const written = stripNullableUnion(annotation);
     const argument = owner.typeParameters && docArgument(owner.typeParameters, spelling, written);
     if (argument === null) return;
     if (!argument || argument.defaulted) type = field;
@@ -336,10 +356,10 @@ function documentedFieldTarget(
       spelling = element;
       continue;
     }
-    if (step.kind !== 'field' || !selectField(step.name)) return;
+    if (step.kind !== 'field' || !selectField(step)) return;
   }
   if (nested) return container && { def: container, declaredSpelling: spelling };
-  const def = !arrayElement() && declaration();
+  const def = !arrayElement() && declaration(site);
   if (def) return { def, declaredSpelling: spelling };
 }
 
@@ -412,7 +432,9 @@ const javascriptScopeResolver: ScopeResolver = {
     return (
       resolveSuperConstructor(owner, _name, site, indexes, model, excludeMember) ??
       rejectReplacedPrototype(owner, _name, site, indexes, model, excludeMember) ??
-      inapplicableFluentResult(owner, _name, site, indexes, model, excludeMember)
+      inapplicableFluentResult(owner, _name, site, indexes, model, excludeMember) ??
+      assignedInvocation(site, indexes) ??
+      resolveJsGetter(owner, _name, site, indexes, model, excludeMember)
     );
   },
   suppressReceiverLookup: (binding, context) =>
@@ -428,7 +450,7 @@ const javascriptScopeResolver: ScopeResolver = {
   importsBindAtLexicalScope: true,
   ownedMembersBindAtModuleScope: false,
 
-  resolveImportTarget: makeJsResolveImportTarget(),
+  resolveImportTarget: makeTsResolveImportTarget(),
   moduleExports: typescriptModuleExports,
 
   /**
@@ -488,12 +510,15 @@ const javascriptScopeResolver: ScopeResolver = {
     // Only an index step can select an element. A direct call on the array
     // cannot use the class name recovered by normalizing its annotation.
     if (receiver.declaredSpelling && jsDocArrayElement(receiver.declaredSpelling)) return null;
-    if (args[1].kind !== 'read' && args[1].kind !== 'write') return;
+    if (site.kind === 'call')
+      return receiver.source === 'parameter-annotation'
+        ? projectedOwner(receiver, site, scopes)
+        : undefined;
     // A template argument changes the property's type, not its declaration.
     const alias = tsAppliedName(receiver.declaredSpelling ?? receiver.rawName);
     return aliasPropertyOwner(
       alias ? { ...receiver, declaredSpelling: alias } : receiver,
-      args[1],
+      site,
       scopes,
     );
   },
@@ -507,6 +532,7 @@ const javascriptScopeResolver: ScopeResolver = {
   },
 
   refineImportedReferences: refineLiteralConstructions,
+  refineCallableFlow: refineMemberFallbacks,
   resolveImplicitInheritanceBase: visibleScriptBase,
   populateImportNamespaces(files, indexes) {
     bindFunctionExpressionNames(files, indexes);

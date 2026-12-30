@@ -1,6 +1,33 @@
-import { localExportSpecifiers } from '../../ts-js-export-marker.js';
+import { collectEsmExportEvidence, localExportSpecifiers } from '../../ts-js-export-marker.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { canonicalModuleExportName } from '../../utils/ecmascript-literals.js';
+import { fixedNodeModuleFormat } from './cjs-export-assignment.js';
+
+/** Export clauses and assignments end implicit publication in an ambient
+ * container. A modifier on a declaration and `export as namespace` do not. */
+function isExplicitExport(statement: SyntaxNode) {
+  if (statement.type !== 'export_statement' || statement.childForFieldName('declaration'))
+    return false;
+  const value = statement.childForFieldName('value');
+  if (value)
+    return (
+      value.type !== 'class' &&
+      value.type !== 'function_expression' &&
+      value.type !== 'generator_function'
+    );
+  return !statement.children.some((token) => token.type === 'namespace');
+}
+
+/** The file and each of its ambient namespaces own independent export lists. */
+export function collectTsExportEvidence(root: SyntaxNode, filePath: string, sourceText: string) {
+  beginNamespaceExports(root.tree, filePath);
+  if (
+    isDeclarationFileTree(root.tree) &&
+    (!sourceText.includes('export') || !root.namedChildren.some(isExplicitExport))
+  )
+    return;
+  return collectEsmExportEvidence(root, sourceText, fixedNodeModuleFormat(filePath));
+}
 
 type NamespaceAliases = Map<string, { values: Set<string>; types: Set<string> }>;
 
@@ -28,8 +55,7 @@ function namespaceExportEvidence(body: SyntaxNode) {
   if (!ambient) return { implicit: false, aliases };
   let implicit = true;
   for (const statement of body.namedChildren) {
-    if (statement.type !== 'export_statement' || statement.childForFieldName('declaration'))
-      continue;
+    if (!isExplicitExport(statement)) continue;
     implicit = false;
     const clause = statement.namedChildren.find((child) => child.type === 'export_clause');
     if (clause && !statement.childForFieldName('source'))

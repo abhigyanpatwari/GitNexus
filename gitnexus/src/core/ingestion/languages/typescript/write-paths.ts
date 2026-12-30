@@ -3,13 +3,49 @@
  * An unproved path yields no evidence for overload or receiver selection. */
 import { outerParenthesizedExpression, type SyntaxNode } from '../../utils/ast-helpers.js';
 import type { ArgumentGuard } from './argument-evidence.js';
+import { singleReturnExpression } from './default-factory.js';
 import {
   canonicalTypeScriptName,
   isValueIdentifier,
+  numericLiteralValue,
   primitiveInitializerType,
 } from './identifiers.js';
 
 type WriteRegion = { readonly consequence: SyntaxNode };
+
+// Neither operator exposes its operand. A call in the operand still runs.
+export function discardedOperand(parent: SyntaxNode | null | undefined) {
+  if (parent?.type !== 'unary_expression') return;
+  const op = parent.firstChild?.type;
+  if (op === 'void' || op === 'typeof') return parent;
+}
+
+// Only wrappers that always evaluate the call, or its own initializer,
+// can establish the order of a receiver write in the enclosing block.
+export function invocationSite(call: SyntaxNode) {
+  call = outerParenthesizedExpression(call);
+  const unary = discardedOperand(call.parent);
+  if (unary) call = outerParenthesizedExpression(unary);
+  const declaration = call.parent;
+  if (
+    declaration?.type === 'variable_declarator' &&
+    declaration.childForFieldName('value')?.id === call.id
+  )
+    return declaration;
+  return call;
+}
+
+export function invocationStatement(site: SyntaxNode) {
+  const statement = site.parent;
+  if (statement?.type === 'expression_statement') return statement;
+  if (
+    site.type === 'variable_declarator' &&
+    site.childForFieldName('name')?.type === 'identifier' &&
+    statement?.namedChildCount === 1 &&
+    (statement.type === 'lexical_declaration' || statement.type === 'variable_declaration')
+  )
+    return statement;
+}
 
 export function unwrapWriteTarget(
   target: SyntaxNode | null,
@@ -29,6 +65,59 @@ export function unwrapWriteTarget(
       ) ?? null;
   }
   return target;
+}
+
+/** Binding patterns, not arbitrary descendants: object keys and default RHSs do not bind. */
+export function boundNames(node: SyntaxNode | null): SyntaxNode[] {
+  return assignmentTargets(node);
+}
+
+export function assignmentTargets(
+  node: SyntaxNode | null,
+  kind: 'binding' | 'write' = 'binding',
+  members?: SyntaxNode[],
+): SyntaxNode[] {
+  const names: SyntaxNode[] = [];
+  const pending = [node];
+  while (pending.length) {
+    const next = pending.pop();
+    const current = kind === 'write' && next ? unwrapWriteTarget(next) : next;
+    if (!current) continue;
+    switch (current.type) {
+      case 'member_expression':
+      case 'subscript_expression':
+        members?.push(current);
+        break;
+      case 'identifier':
+      case 'undefined': // Both grammars use this node for a parameter named undefined.
+      case 'type_identifier':
+      case 'shorthand_property_identifier_pattern':
+        names.push(current);
+        break;
+      case 'required_parameter':
+      case 'optional_parameter':
+        pending.push(current.childForFieldName('pattern'));
+        break;
+      case 'pair_pattern':
+        pending.push(current.childForFieldName('value'));
+        break;
+      case 'assignment_pattern':
+      case 'object_assignment_pattern':
+        pending.push(current.childForFieldName('left'));
+        break;
+      case 'rest_pattern':
+        pending.push(current.namedChildren.find((child) => !child.isExtra) ?? null);
+        break;
+      case 'object_pattern':
+      case 'array_pattern':
+      case 'formal_parameters': {
+        const children = current.namedChildren;
+        for (let i = children.length - 1; i >= 0; i--) pending.push(children[i]);
+        break;
+      }
+    }
+  }
+  return names;
 }
 
 export function firstWriteIndex(writes: readonly SyntaxNode[], start: number): number {
@@ -174,6 +263,726 @@ export function expressionBranch(write: SyntaxNode) {
   return { statement, alternate, branch, opposite: alternate ? other : other?.lastNamedChild };
 }
 
+export function inertDeclaration(
+  statement: SyntaxNode,
+  source: string,
+  receiver?: string,
+  binding?: SyntaxNode,
+): boolean {
+  const kind = statement.childForFieldName('kind')?.type;
+  if (
+    kind !== 'let' &&
+    kind !== 'const' &&
+    !(receiver && statement.type === 'variable_declaration')
+  )
+    return false;
+  return statement.namedChildren.every((item) => {
+    if (item.isExtra || item.id === binding?.id) return true;
+    const name = item.childForFieldName('name');
+    if (name?.type !== 'identifier') return false;
+    const declared = canonicalTypeScriptName(name.text);
+    if (declared === source || declared === receiver) return false;
+    const value = item.childForFieldName('value');
+    if (value?.type === 'identifier') return receiver === canonicalTypeScriptName(value.text);
+    return !value || ['string', 'number', 'true', 'false', 'null'].includes(value.type);
+  });
+}
+
+export function previousWriteStatement(node: SyntaxNode) {
+  let previous = node.previousNamedSibling;
+  while (previous?.isExtra) previous = previous.previousNamedSibling;
+  return previous;
+}
+
+export function nextStatement(node: SyntaxNode) {
+  let next = node.nextNamedSibling;
+  while (next?.isExtra) next = next.nextNamedSibling;
+  return next;
+}
+
+export function conditionName(condition: SyntaxNode | null) {
+  const raw = unwrapWriteTarget(condition);
+  const negated = raw?.type === 'unary_expression' && raw.firstChild?.type === '!';
+  const test = negated ? unwrapWriteTarget(raw.childForFieldName('argument')) : raw;
+  if (test?.type !== 'identifier') return;
+  const name = canonicalTypeScriptName(test.text);
+  return { name, negated };
+}
+
+export function immediateMemberAlias(declaration: SyntaxNode, receiver: string, value: SyntaxNode) {
+  if (declaration.type !== 'lexical_declaration' || declaration.namedChildCount !== 1) return;
+  const binding = declaration.firstNamedChild;
+  const alias = binding?.childForFieldName('name');
+  if (alias?.type !== 'identifier' || value.type !== 'identifier') return;
+  const name = canonicalTypeScriptName(alias.text);
+  if (name === receiver) return;
+  const source = unwrapWriteTarget(binding?.childForFieldName('value') ?? null);
+  if (source?.type !== 'identifier') return;
+  return canonicalTypeScriptName(value.text) === name ? source : value;
+}
+
+type MemberFields = ReadonlyMap<string, SyntaxNode>;
+type FieldsOf = (literal: SyntaxNode) => MemberFields | undefined;
+
+export function priorMemberBinding(node: SyntaxNode) {
+  const statement = previousWriteStatement(node);
+  if (statement?.type !== 'lexical_declaration' || statement.namedChildCount !== 1) return;
+  const binding = statement.firstNamedChild;
+  const id = binding?.childForFieldName('name');
+  const value = binding?.childForFieldName('value');
+  if (id?.type === 'identifier' && value)
+    return { statement, name: canonicalTypeScriptName(id.text), value };
+}
+
+// No initializer or computed name may execute code that changes the
+// preceding object before its first guarded write.
+export function passiveFields(fields: MemberFields) {
+  for (const field of fields.values()) {
+    if (field.type === 'shorthand_property_identifier') continue;
+    if (
+      field.type === 'method_definition' &&
+      field.childForFieldName('name')?.type === 'property_identifier'
+    )
+      continue;
+    if (field.childForFieldName('key')?.type !== 'property_identifier') return false;
+    // Allocating a function leaves its body and parameter defaults deferred.
+    const value = unwrapWriteTarget(field.childForFieldName('value'))?.type;
+    if (value !== 'identifier' && value !== 'arrow_function' && value !== 'function_expression')
+      return false;
+  }
+  return true;
+}
+
+// A spread evaluates a getter once. Only a bare return with no other
+// work exposes the same lexical value as a data initializer.
+function copiedMemberFields(
+  source: NonNullable<ReturnType<typeof priorMemberBinding>>,
+  fieldsOf: FieldsOf,
+  write?: SyntaxNode | null,
+) {
+  const initial = fieldsOf(source.value);
+  if (!initial || !passiveFields(initial)) return;
+  const fields = new Map(initial);
+  for (const [key, field] of fields) {
+    if (field.firstChild?.type === 'set') return;
+    if (field.firstChild?.type !== 'get') continue;
+    const value = singleReturnExpression(field);
+    if (
+      write ||
+      value?.type !== 'identifier' ||
+      canonicalTypeScriptName(value.text) === 'arguments'
+    )
+      return;
+    fields.set(key, value);
+  }
+  if (!write) return fields;
+  const member = write.childForFieldName('left');
+  const receiver = member?.childForFieldName('object');
+  const key = member?.childForFieldName('property');
+  const value = write.childForFieldName('right');
+  if (
+    write.type !== 'assignment_expression' ||
+    receiver?.type !== 'identifier' ||
+    canonicalTypeScriptName(receiver.text) !== source.name ||
+    key?.type !== 'property_identifier' ||
+    value?.type !== 'identifier'
+  )
+    return;
+  const name = canonicalTypeScriptName(key.text);
+  if (fields.has(name)) return fields.set(name, value);
+}
+
+// Only the fresh spread and its alias share subsequent stores. Keep
+// the original field nodes for matching reads, never the source owner.
+export function initialSpreadFields(object: SyntaxNode, fieldsOf: FieldsOf) {
+  const spread = object.firstNamedChild;
+  const id = spread?.firstNamedChild;
+  const statement = object.parent?.parent;
+  if (
+    spread?.type !== 'spread_element' ||
+    id?.type !== 'identifier' ||
+    statement?.type !== 'lexical_declaration' ||
+    statement.namedChildCount !== 1
+  )
+    return;
+  const previous = previousWriteStatement(statement);
+  const write = previous?.type === 'expression_statement' ? previous.firstNamedChild : undefined;
+  const source = priorMemberBinding(write?.parent ?? statement);
+  if (source?.value.type !== 'object' || source.name !== canonicalTypeScriptName(id.text)) return;
+  const fields = copiedMemberFields(source, fieldsOf, write);
+  if (!fields) return;
+  for (let pair = spread.nextNamedSibling; pair; pair = pair.nextNamedSibling) {
+    if (pair.isExtra) continue;
+    const key = pair.childForFieldName('key');
+    if (
+      key?.type !== 'property_identifier' ||
+      pair.childForFieldName('value')?.type !== 'identifier'
+    )
+      return;
+    const name = canonicalTypeScriptName(key.text);
+    if (name === '__proto__') return;
+    fields.set(name, pair);
+  }
+  return fields;
+}
+
+// Bypass only the immutable declaration selected by this exact condition.
+// Its initializer must not invoke code or create a second receiver.
+function guardedStart(node: SyntaxNode, condition: SyntaxNode) {
+  const test = unwrapWriteTarget(condition);
+  if (!isValueIdentifier(test)) return node;
+  const local = priorMemberBinding(node);
+  if (
+    local?.name === canonicalTypeScriptName(test.text) &&
+    local.statement.firstChild?.type === 'const' &&
+    inertOperand(local.value)
+  )
+    return local.statement;
+  return node;
+}
+
+function guardedBindings(node: SyntaxNode, flag: string | undefined, fieldsOf: FieldsOf) {
+  const last = priorMemberBinding(node);
+  if (!last || last.name === flag) return;
+  const prior = priorMemberBinding(last.statement);
+  const owners = new Map<string, MemberFields>();
+  if (last.value.type === 'object') {
+    const fields = fieldsOf(last.value);
+    if (!fields?.size) return;
+    owners.set(last.name, fields);
+    if (prior?.value.type !== 'object' || !passiveFields(fields)) return { owners };
+  } else if (
+    !flag ||
+    prior?.value.type !== 'object' ||
+    !inertDeclaration(last.statement, flag, prior.name)
+  )
+    return;
+  if (prior.name === flag) return { owners };
+  const own = fieldsOf(prior.value);
+  const fields =
+    own ??
+    (last.value.type === 'identifier' ? initialSpreadFields(prior.value, fieldsOf) : undefined);
+  if (!fields?.size) return owners.size ? { owners } : undefined;
+  owners.set(prior.name, fields);
+  if (last.value.type === 'identifier') owners.set(last.name, fields);
+  return { owners, spread: !own, constant: last.value.type === 'string' ? last : undefined };
+}
+
+// An ordinary single slot has one initializer to evaluate. Extra fields,
+// computed names, spreads and getters can expose other writes or calls.
+export function memberInitializer(value: SyntaxNode | null) {
+  value = unwrapWriteTarget(value);
+  if (value?.type !== 'object' && value?.type !== 'array') return value;
+  if (value.namedChildCount !== 1) return;
+  const entry = value.firstNamedChild;
+  if (value.type === 'array') return unwrapWriteTarget(entry);
+  if (entry?.type === 'pair' && entry.childForFieldName('key')?.type === 'property_identifier')
+    return unwrapWriteTarget(entry.childForFieldName('value'));
+}
+
+function counterValue(node: SyntaxNode | null) {
+  const value = node?.type === 'number' ? numericLiteralValue(node.text) : undefined;
+  if (typeof value === 'number' && Math.abs(value) <= Number.MAX_SAFE_INTEGER) return value;
+}
+
+function localCounter(node: SyntaxNode) {
+  const initial = node.childForFieldName('initializer');
+  if (initial?.firstChild?.type !== 'let' || initial.namedChildCount !== 1) return;
+  const binding = initial.firstNamedChild;
+  const name = binding?.childForFieldName('name');
+  const start = counterValue(binding?.childForFieldName('value') ?? null);
+  if (name?.type !== 'identifier' || start === undefined) return;
+  const test = unwrapWriteTarget(node.childForFieldName('condition'));
+  const step = node.childForFieldName('increment');
+  if (test?.type !== 'binary_expression' || step?.type !== 'update_expression') return;
+  const matches = (id: SyntaxNode | null) => id?.type === 'identifier' && id.text === name.text;
+  if (!matches(test.childForFieldName('left')) || !matches(step.childForFieldName('argument')))
+    return;
+  const op = test.childForFieldName('operator')?.type;
+  const update = step.childForFieldName('operator')?.type;
+  if (op === '<' || op === '<=') {
+    if (update !== '++') return;
+  } else if ((op !== '>' && op !== '>=') || update !== '--') return;
+  const bound = unwrapWriteTarget(test.childForFieldName('right'));
+  if (bound) return { name: canonicalTypeScriptName(name.text), start, op, bound };
+}
+
+// A fresh loop counter shadows an outer parameter even in the first test.
+// Later trips can see a different counter, so keep it out of body guards.
+function counterTest(guard: SyntaxNode | null, name: string, start: number) {
+  if (guard?.type === 'true' || guard?.type === 'false') return guard.type === 'true';
+  const parameter = conditionName(guard);
+  if (parameter?.name === name) return Boolean(start) !== parameter.negated;
+  return parameter;
+}
+
+// The body must pass the same checks as an ordinary block. Named data
+// stores repeat unchanged, so their reachability depends on the first test.
+function countedEntry(
+  node: SyntaxNode,
+  owners: ReadonlyMap<string, MemberFields>,
+  constant?: string,
+) {
+  const counter = localCounter(node);
+  const body = node.childForFieldName('body');
+  if (!counter || !body || owners.has(counter.name) || counter.name === constant) return;
+  const { bound, start, op } = counter;
+  const enters = (value: SyntaxNode | null) => {
+    const limit = counterValue(value);
+    if (limit === undefined) return;
+    if (op === '<') return start < limit;
+    if (op === '<=') return start <= limit;
+    if (op === '>') return start > limit;
+    return start >= limit;
+  };
+  const guard = bound.childForFieldName('condition');
+  const yes = enters(guard ? bound.childForFieldName('consequence') : bound);
+  const no = guard ? enters(bound.childForFieldName('alternative')) : yes;
+  if (yes === undefined || no === undefined) return;
+  const selected = counterTest(guard, counter.name, start);
+  if (typeof selected === 'boolean') {
+    const entered = selected ? yes : no;
+    return { body, guard: null, paths: entered ? 3 : 0 };
+  }
+  const truth = selected?.negated ? 2 : 1;
+  return {
+    body,
+    guard,
+    parameter: selected?.name,
+    paths: (yes ? truth : 0) | (no ? 3 ^ truth : 0),
+  };
+}
+
+function nextMemberStatement(node: SyntaxNode) {
+  let next = nextStatement(node);
+  while (next?.type === 'empty_statement') next = nextStatement(next);
+  return next;
+}
+
+function inertOperand(value: SyntaxNode | null) {
+  return (
+    !!value && ['identifier', 'null', 'true', 'false', 'string', 'number'].includes(value.type)
+  );
+}
+
+// An optional element access evaluates its key only on the non-nullish
+// path. Only fresh arrays with inert entries prove that path here.
+function indexedArray(value: SyntaxNode | null, field: SyntaxNode | null) {
+  value = unwrapWriteTarget(value);
+  if (field) {
+    const pair = value?.firstNamedChild;
+    if (
+      value?.type !== 'object' ||
+      value.namedChildCount !== 1 ||
+      pair?.type !== 'pair' ||
+      pair.childForFieldName('key')?.text !== field.text
+    )
+      return false;
+    value = unwrapWriteTarget(pair.childForFieldName('value'));
+  }
+  if (value?.type !== 'array') return false;
+  for (const item of value.namedChildren) if (!item.isExtra && !inertOperand(item)) return false;
+  return true;
+}
+
+function indexedActivation(value: SyntaxNode, field: SyntaxNode | null) {
+  if (value.type !== 'ternary_expression') return;
+  const condition = value.childForFieldName('condition');
+  const flag = conditionName(condition);
+  if (!flag) return;
+  const yes = unwrapWriteTarget(value.childForFieldName('consequence'));
+  const no = unwrapWriteTarget(value.childForFieldName('alternative'));
+  const taken = indexedArray(yes, field);
+  const alternate = indexedArray(no, field);
+  if (!taken && !alternate) return;
+  if (taken && alternate) return { flag: flag.name, paths: 3, absent: undefined };
+  const absent = taken ? no : yes;
+  const voidNumber =
+    absent?.type === 'unary_expression' &&
+    absent.firstChild?.type === 'void' &&
+    absent.childForFieldName('argument')?.type === 'number';
+  if (!voidNumber && absent?.type !== 'null' && absent?.type !== 'undefined') return;
+  return { flag: flag.name, paths: taken === flag.negated ? 2 : 1, absent };
+}
+
+function indexedReceiver(access: SyntaxNode) {
+  const object = unwrapWriteTarget(access.childForFieldName('object'));
+  if (access.childForFieldName('optional_chain')) return { object, field: null };
+  if (object?.type !== 'member_expression' || !object.childForFieldName('optional_chain')) return;
+  const field = object.childForFieldName('property');
+  if (field?.type === 'property_identifier')
+    return { object: unwrapWriteTarget(object.childForFieldName('object')), field };
+}
+
+function keyAssignment(expression: SyntaxNode, write: SyntaxNode) {
+  if (write.type !== 'assignment_expression') return;
+  const left = expression.firstNamedChild;
+  if (!left || unwrapWriteTarget(left)?.id !== write.id) return;
+  if (expression.type === 'member_expression')
+    return expression.childForFieldName('property')?.text === 'length';
+  return (
+    expression.type === 'sequence_expression' &&
+    expression.namedChildCount === 2 &&
+    expression.lastNamedChild?.type === 'number'
+  );
+}
+
+// If a parameter changes between storing the array and reading it, the
+// array still reflects the first test. Replay only a simple reassignment.
+function indexedOrigin(statement: SyntaxNode, object: SyntaxNode) {
+  if (object.type !== 'identifier') return { start: statement, value: object };
+  const name = canonicalTypeScriptName(object.text);
+  const immediate = priorMemberBinding(statement);
+  if (immediate?.name === name && immediate.value.type !== 'identifier')
+    return { start: immediate.statement, value: immediate.value };
+  const change = immediate?.statement ?? previousWriteStatement(statement);
+  if (!change) return;
+  const prior = priorMemberBinding(change);
+  if (!prior) return;
+  if (immediate?.name === name && canonicalTypeScriptName(immediate.value.text) === prior.name)
+    return { start: prior.statement, value: prior.value };
+  if (prior.name !== name || (!immediate && change.type !== 'expression_statement')) return;
+  return { start: prior.statement, value: prior.value, change };
+}
+
+function indexedChoice(
+  test: NonNullable<ReturnType<typeof indexedActivation>>,
+  start: SyntaxNode,
+  field: SyntaxNode | null,
+  change?: SyntaxNode,
+) {
+  if (test.absent?.type === 'undefined') {
+    const prior = priorMemberBinding(start);
+    if (prior?.name === 'undefined' && indexedArray(prior.value, field))
+      return { ...test, start: prior.statement, change, paths: 3, absent: undefined };
+  }
+  const assignment = change?.firstNamedChild;
+  const name = start.firstNamedChild?.childForFieldName('name');
+  const target = assignment?.childForFieldName('left');
+  if (
+    assignment?.type === 'assignment_expression' &&
+    name &&
+    target?.type === 'identifier' &&
+    canonicalTypeScriptName(target.text) === canonicalTypeScriptName(name.text)
+  ) {
+    if (indexedArray(assignment.childForFieldName('right'), field))
+      return { ...test, start, paths: 3 };
+    return;
+  }
+  return { ...test, start, change };
+}
+
+function indexedInput(
+  statement: SyntaxNode,
+  receiver: NonNullable<ReturnType<typeof indexedReceiver>>,
+) {
+  const origin = receiver.object && indexedOrigin(statement, receiver.object);
+  if (!origin) return;
+  const { start, value, change } = origin;
+  const test = indexedActivation(value, receiver.field);
+  if (test) return indexedChoice(test, start, receiver.field, change);
+  if (!indexedArray(value, receiver.field) || change) return;
+  // Reading a different, definitely present array always evaluates the
+  // key, regardless of which arm initialized a preceding optional array.
+  const prior = priorMemberBinding(start);
+  const choice = prior && indexedActivation(prior.value, null);
+  if (choice && prior) return { ...choice, start: prior.statement, paths: 3 };
+  const next = nextMemberStatement(statement);
+  const flag = next?.type === 'if_statement' && conditionName(next.childForFieldName('condition'));
+  return { flag: flag ? flag.name : undefined, start, paths: 3, absent: undefined };
+}
+
+export function optionalKeyStore(expression: SyntaxNode, write: SyntaxNode) {
+  const key = outerParenthesizedExpression(expression);
+  const access = key.parent;
+  if (
+    access?.type !== 'subscript_expression' ||
+    access.childForFieldName('index')?.id !== key.id ||
+    !keyAssignment(expression, write)
+  )
+    return;
+  const receiver = indexedReceiver(access);
+  const statement = invocationStatement(invocationSite(access));
+  if (!receiver || !statement) return;
+  const test = indexedInput(statement, receiver);
+  if (test) return { ...test, statement, write };
+}
+
+/** Track data stores through an enclosed statement or adjacent tests of one binding.
+ * Calls, accessors, dynamic keys and unrelated conditions stop the proof.
+ * The caller checks the parameter and the fresh literal's lexical owner. */
+export function guardedMemberStores(
+  node: SyntaxNode,
+  control:
+    | string
+    | {
+        condition: SyntaxNode;
+        taken: boolean;
+        flag?: string;
+        change?: SyntaxNode;
+        beforeAllocation?: SyntaxNode;
+        followingWriteId?: number;
+        adjacent?: { condition: SyntaxNode; taken: boolean };
+      }
+    | undefined,
+  fieldsOf: FieldsOf,
+  literalMemberSlot: (
+    target: SyntaxNode | null,
+    constant?: { name: string; value: SyntaxNode },
+  ) => { receiver: SyntaxNode; property: SyntaxNode; name: string; key: string } | undefined,
+  indexed?: { write: SyntaxNode; paths: number; statement: SyntaxNode; change?: SyntaxNode },
+) {
+  type Entry = {
+    slot: NonNullable<ReturnType<typeof literalMemberSlot>>;
+    write: SyntaxNode;
+    paths: number;
+    choice?: { value: SyntaxNode; selected: SyntaxNode };
+  };
+  const fixed = typeof control === 'object' ? control : undefined;
+  const flag = typeof control === 'string' ? control : fixed?.flag;
+  const adjacent = fixed?.adjacent;
+  const start = fixed ? guardedStart(fixed.change ?? node, fixed.condition) : node;
+  const bindings = guardedBindings(start, flag, fieldsOf);
+  if (!bindings) return;
+  const { owners, constant, spread } = bindings;
+  if (fixed?.beforeAllocation)
+    for (const fields of owners.values()) if (!passiveFields(fields)) return;
+  const loop =
+    node.type === 'for_statement' ? countedEntry(node, owners, constant?.name) : undefined;
+  const tested = flag ?? loop?.parameter;
+  let exited = 0;
+  // Aliases share a field node. Two objects with the same key do not.
+  const writes = new Map<SyntaxNode, Entry[]>();
+  // Bit one denotes an initially truthy parameter, bit two a falsy
+  // one. A reassignment can make the next test constant on either path.
+  const both = 3;
+  let truth = 1;
+  function predicate(expression: SyntaxNode | null) {
+    if (fixed && expression?.id === fixed.condition.id) return fixed.taken ? both : 0;
+    if (adjacent && expression?.id === adjacent.condition.id) return adjacent.taken ? both : 0;
+    if (expression?.type === 'true') return both;
+    if (expression?.type === 'false') return 0;
+    const guard = conditionName(expression);
+    if (tested && guard?.name === tested) return guard.negated ? both ^ truth : truth;
+  }
+  function input(value: SyntaxNode, paths: number) {
+    if (value.type === 'identifier') return value;
+    if (value.type !== 'ternary_expression') return;
+    const test = predicate(value.childForFieldName('condition'));
+    if (test === undefined || ((test & paths) !== 0 && (test & paths) !== paths)) return;
+    const selected = unwrapWriteTarget(
+      value.childForFieldName(test & paths ? 'consequence' : 'alternative'),
+    );
+    if (selected?.type === 'identifier') return selected;
+  }
+  function dataMember(node: SyntaxNode | null) {
+    const slot = literalMemberSlot(node, constant);
+    if (!slot) return;
+    const field = owners.get(slot.name)?.get(slot.key);
+    if (field && !['get', 'set'].includes(field.firstChild?.type ?? '')) return { ...slot, field };
+  }
+  function store(write: SyntaxNode, paths: number) {
+    paths &= ~exited;
+    const slot = dataMember(write.childForFieldName('left'));
+    if (!slot) return false;
+    const value = unwrapWriteTarget(write.childForFieldName('right'));
+    if (dataMember(value)?.field === slot.field) return true;
+    const previous = write.parent && previousWriteStatement(write.parent);
+    const selected =
+      value &&
+      ((previous && immediateMemberAlias(previous, slot.name, value)) ?? input(value, paths));
+    if (!selected) return false;
+    const entries = writes.get(slot.field) ?? [];
+    entries.push({
+      slot,
+      write,
+      paths,
+      choice: value === selected ? undefined : { value, selected },
+    });
+    writes.set(slot.field, entries);
+    return true;
+  }
+  function logicalStore(node: SyntaxNode, paths: number) {
+    const test = predicate(node.childForFieldName('left'));
+    const op = node.childForFieldName('operator')?.type;
+    if (test === undefined || (op !== '&&' && op !== '||')) return false;
+    const value = unwrapWriteTarget(node.childForFieldName('right'));
+    return (
+      value?.type === 'assignment_expression' && store(value, paths & (op === '&&' ? test : ~test))
+    );
+  }
+  // The preceding store read the alias at its initializer. An assignment
+  // to that local at block exit cannot change the already stored function.
+  function terminalAliasWrite(statement: SyntaxNode, name: string, value: SyntaxNode | null) {
+    if (value?.type !== 'identifier' || nextStatement(statement)) return false;
+    const prior = previousWriteStatement(statement);
+    if (prior?.type !== 'expression_statement') return false;
+    const local = priorMemberBinding(prior);
+    return local?.name === name && local.statement.firstChild?.type === 'let';
+  }
+  function assignment(statement: SyntaxNode, paths: number) {
+    const write = unwrapWriteTarget(statement.firstNamedChild);
+    if (write?.type === 'binary_expression') return logicalStore(write, paths);
+    if (write?.type === 'unary_expression' && write.firstChild?.type === 'void')
+      return !!dataMember(write.childForFieldName('argument'));
+    if (write?.type !== 'assignment_expression') return false;
+    const left = unwrapWriteTarget(write.childForFieldName('left'));
+    if (left?.type !== 'identifier') return store(write, paths);
+    const name = canonicalTypeScriptName(left.text);
+    const right = unwrapWriteTarget(write.childForFieldName('right'));
+    if (name !== flag) return terminalAliasWrite(statement, name, right);
+    const bits = predicate(right);
+    if (bits === undefined) return false;
+    truth = (truth & ~paths) | (bits & paths);
+    return true;
+  }
+  function initializerArm(branch: SyntaxNode | null, paths: number) {
+    const operand = unwrapWriteTarget(branch);
+    if ((operand?.type === 'array' || operand?.type === 'object') && !operand.namedChildCount)
+      return true;
+    const value = memberInitializer(operand);
+    if (value?.type === 'assignment_expression') return store(value, paths);
+    if (value?.type !== 'sequence_expression') return inertOperand(value ?? null);
+    const last = value.lastNamedChild;
+    if (!last || !inertOperand(unwrapWriteTarget(last))) return false;
+    for (
+      let part = value.firstNamedChild;
+      part && part.id !== last.id;
+      part = part.nextNamedSibling
+    ) {
+      if (part.isExtra) continue;
+      const write = unwrapWriteTarget(part);
+      if (write?.type !== 'assignment_expression')
+        return value.namedChildCount === 2 && inertOperand(write);
+      if (!store(write, paths)) return false;
+    }
+    return true;
+  }
+  function initializerStore(source: SyntaxNode | null, paths: number) {
+    const value = memberInitializer(source);
+    if (value?.type === 'assignment_expression') return store(value, paths);
+    if (value?.type === 'binary_expression') return logicalStore(value, paths);
+    if (value?.type !== 'ternary_expression') return false;
+    const test = predicate(value.childForFieldName('condition'));
+    return (
+      test !== undefined &&
+      initializerArm(value.childForFieldName('consequence'), paths & test) &&
+      initializerArm(value.childForFieldName('alternative'), paths & ~test)
+    );
+  }
+  function localBinding(statement: SyntaxNode, paths: number) {
+    const local = statement.firstNamedChild;
+    const id = local?.childForFieldName('name');
+    if (!local || statement.namedChildCount !== 1 || id?.type !== 'identifier') return;
+    const localName = canonicalTypeScriptName(id.text);
+    const value = local.childForFieldName('value');
+    if (localName !== tested) {
+      if (owners.has(localName) || localName === constant?.name) return;
+      if (value?.type === 'identifier' || initializerStore(value, paths)) return 'alias';
+    } else if (value?.type === 'true' || value?.type === 'false') return value.type;
+  }
+  function block(body: SyntaxNode, paths: number, depth: number) {
+    const outer = truth;
+    let shadow = false;
+    for (const statement of body.namedChildren) {
+      if (statement.type !== 'lexical_declaration') {
+        if (!arm(statement, paths, depth)) return false;
+        continue;
+      }
+      const local = localBinding(statement, paths);
+      if (!local) return false;
+      if (local === 'alias') continue;
+      shadow = true;
+      truth = local === 'true' ? both : 0;
+    }
+    if (shadow) truth = outer;
+    return true;
+  }
+  function arm(statement: SyntaxNode | null | undefined, paths: number, depth: number): boolean {
+    if (!statement || statement.isExtra || statement.type === 'empty_statement') return true;
+    // A transfer to the enclosing loop skips subsequent stores on just
+    // those paths. Continue makes the same choice on each proven trip.
+    if (
+      loop &&
+      (statement.type === 'break_statement' || statement.type === 'continue_statement') &&
+      !statement.childForFieldName('label')
+    ) {
+      exited |= paths;
+      return true;
+    }
+    if (statement.type === 'expression_statement') return assignment(statement, paths);
+    if (statement.type === 'lexical_declaration') return localBinding(statement, paths) === 'alias';
+    if (depth === 0) return false;
+    if (statement.type === 'statement_block') return block(statement, paths, depth - 1);
+    if (statement.type !== 'if_statement') return false;
+    const test = predicate(statement.childForFieldName('condition'));
+    if (test === undefined) return false;
+    return (
+      arm(statement.childForFieldName('consequence'), paths & test, depth - 1) &&
+      arm(statement.childForFieldName('alternative')?.lastNamedChild, paths & ~test, depth - 1)
+    );
+  }
+  // An outer test and one nested decision, each with a block. Deeper
+  // control flow needs a separate proof of all paths reaching the call.
+  const depth = 4;
+  function initialArm() {
+    if (node.type === 'for_statement' && !loop) return false;
+    if (fixed?.beforeAllocation && !arm(fixed.beforeAllocation, both, depth)) return false;
+    const change = indexed?.change ?? fixed?.change;
+    if (change?.type === 'lexical_declaration') {
+      if (!dataMember(change.firstNamedChild?.childForFieldName('value') ?? null)) return false;
+    } else if (change && !arm(change, both, depth)) return false;
+    const test = fixed && unwrapWriteTarget(fixed.condition);
+    if (test?.type === 'sequence_expression' && !initializerArm(test, both)) return false;
+    if (!indexed) return arm(loop?.body ?? node, loop?.paths ?? both, depth);
+    return store(indexed.write, indexed.paths);
+  }
+  // Only join adjacent branches when their condition is known.
+  function finalArm() {
+    let next = nextMemberStatement(indexed?.statement ?? node);
+    if (
+      flag &&
+      next &&
+      (next.type === 'expression_statement' || next.id === fixed?.followingWriteId) &&
+      nextStatement(next)?.type === 'if_statement'
+    ) {
+      if (!arm(next, both, depth)) return;
+      next = nextMemberStatement(next);
+    }
+    if ((flag || adjacent) && next?.type === 'if_statement') {
+      if (!arm(next, both, depth)) return;
+      next = nextMemberStatement(next);
+    }
+    if (writes.size) return { writes, next, dataMember, spread, guard: loop?.guard };
+  }
+  if (initialArm()) return finalArm();
+}
+
+/** The caller has established that both paths use the same lexical
+ * scope. Check all three identities before joining their assignments. */
+export function matchesMemberStore(
+  statement: SyntaxNode | null | undefined,
+  name: string,
+  key: string,
+  source: string,
+  keyOf: (node: SyntaxNode | null) => string | null | undefined,
+) {
+  if (statement?.type !== 'expression_statement') return false;
+  const write = statement.firstNamedChild;
+  if (write?.type !== 'assignment_expression') return false;
+  const left = write.childForFieldName('left');
+  const receiver = left?.childForFieldName('object');
+  const right = unwrapWriteTarget(write.childForFieldName('right'));
+  return (
+    receiver?.type === 'identifier' &&
+    canonicalTypeScriptName(receiver.text) === name &&
+    keyOf(left?.childForFieldName('property') ?? left?.childForFieldName('index') ?? null) ===
+      key &&
+    right?.type === 'identifier' &&
+    canonicalTypeScriptName(right.text) === source
+  );
+}
+
 export interface ArgumentPaths {
   /** No reachable predecessor. The compiler uses the declared type at this site. */
   unreachable?: true;
@@ -198,7 +1007,10 @@ export function logicalChain(expression: SyntaxNode, operator: string) {
 }
 
 export function logicalWrite(write: SyntaxNode) {
-  if (!isValueIdentifier(write.childForFieldName('left'))) return;
+  if (isValueIdentifier(write.childForFieldName('left'))) return guardedAssignment(write);
+}
+
+export function guardedAssignment(write: SyntaxNode) {
   const compound = write.type === 'augmented_assignment_expression';
   const expression = compound ? write : outerParenthesizedExpression(write).parent;
   if (!expression || (!compound && expression.type !== 'binary_expression')) return;
@@ -366,7 +1178,6 @@ export function branchEffect(path: NonNullable<ReturnType<typeof expressionBranc
   const constant = condition.type === 'true' || condition.type === 'false';
   if (terminatesBranch(path.branch) || (constant && (condition.type === 'true') === path.alternate))
     return 'prior';
-  if (!singleBranch(path.branch)) return;
   return constant || terminatesBranch(path.opposite ?? null) ? 'written' : 'conditional';
 }
 
@@ -380,6 +1191,7 @@ function branchExit(
   if (!reachesAfterBranch(path.statement, exit)) return;
   const effect = branchEffect(path);
   if (effect === 'prior') return { prior };
+  if (!singleBranch(path.branch)) return;
   if (effect === 'written') return { prior: value };
   if (effect === 'conditional') return { prior, written: value };
 }
@@ -592,7 +1404,7 @@ function booleanArm(
   if (assigned && other) return 'boolean';
 }
 
-function singleBranch(branch: SyntaxNode) {
+export function singleBranch(branch: SyntaxNode) {
   if (branch.type !== 'statement_block') return branch;
   if (branch.namedChildCount === 1) return branch.firstNamedChild;
 }
@@ -706,7 +1518,7 @@ export function assignedPaths(right: SyntaxNode): ArgumentPaths | undefined {
   return { prior: yes, written: no };
 }
 
-function branchTail(node: SyntaxNode | null) {
+export function branchTail(node: SyntaxNode | null) {
   if (node?.type === 'statement_block') node = node.lastNamedChild;
   while (node?.isExtra) node = node.previousNamedSibling;
   return node;

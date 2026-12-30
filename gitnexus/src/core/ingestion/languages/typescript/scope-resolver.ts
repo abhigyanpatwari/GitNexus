@@ -45,7 +45,9 @@ import {
   normalizeTsHeritageArgument,
   rejectsFunctionCall,
   filterTsCallableValues,
+  refineMemberFallbacks,
   resolveTsConstructorCall,
+  resolveDocumentedClassMember,
   resolveTsInlineMethod,
   resolveTsMemberArguments,
   tsCallResultAssignmentApplies,
@@ -57,6 +59,7 @@ import {
   hasGenericAssignment,
   narrowedCallResult,
   assignedUnionOwner,
+  qualifiedAssignedMember,
   appliedClassParameter,
   primitiveMethodArgument,
   selfResult,
@@ -189,6 +192,7 @@ const typescriptScopeResolver: ScopeResolver = {
   populateNamespaceSiblings: indexTsCallArguments,
   normalizeNullableHeritageSignature: normalizeTsHeritageArgument,
   refineImportedReferences: refineGenericResults,
+  refineCallableFlow: refineMemberFallbacks,
   isGlobalNameFallbackPlausible: projectNameFallback,
   resolveConstructorCall: resolveTsConstructorCall,
   isBareClassReceiverCandidate: isQualifiedClassReceiverCandidate,
@@ -235,8 +239,10 @@ const typescriptScopeResolver: ScopeResolver = {
     projectedChainOwner(site, scopes),
   resolveDeclaredReceiverMember: (...args) =>
     resolveTsInlineMethod(...args) ??
+    resolveDocumentedClassMember(...args) ??
     resolveLiteralReceiverMember?.(...args) ??
-    tsGuardedLiteralMember(...args),
+    tsGuardedLiteralMember(...args) ??
+    qualifiedAssignedMember(...args),
   interfaceMembersAreTypeOnly: true,
   suppressReceiverLookup: (binding, context) =>
     suppressDestructuredReceiver(binding, context) ||

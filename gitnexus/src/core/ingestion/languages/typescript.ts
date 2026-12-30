@@ -11,14 +11,21 @@ import { SupportedLanguages } from 'gitnexus-shared';
 import { shebangClassifier } from '../utils/shebang.js';
 import { isBuiltin } from 'node:module';
 import type Parser from 'tree-sitter';
+import { callableKinds } from './typescript/default-factory.js';
+import { emitJsScopeCaptures, extractJsParameters } from './javascript/captures.js';
 import {
   blockCallableIdentity,
-  callableKinds,
   groupedCallableOwner,
   pairKeyName,
   unboundCallableName,
 } from './typescript/unbound-callables.js';
-import { methodPropertyName, unwrapLiteral } from './typescript/identifiers.js';
+import {
+  canonicalTypeScriptName,
+  isSymbolShadowed,
+  literalMethodName,
+  methodPropertyName,
+  unwrapLiteral,
+} from './typescript/identifiers.js';
 import { declaredSymbolKey } from './typescript/index-values.js';
 import { closureFieldInitializer, isClassField } from './typescript/callable-fields.js';
 import { linkMiniProgramCalls } from './typescript/mini-program.js';
@@ -89,7 +96,7 @@ const memberAssignmentLabel = (node: SyntaxNode): NodeLabel | null => {
   // export (top-level `this` is undefined) nor an instance member. Emitting a
   // Method there minted an ownerless node (#2729 review F13).
   if (isModuleLevelThisAssignment(node)) return null;
-  if (isPrototypeMemberAssignmentNode(node)) return 'Method';
+  if (isPrototypeMemberAssignmentNode(node, canonicalTypeScriptName)) return 'Method';
   if (isShadowedCjsExportNode(node)) return null;
 
   const value = node.childForFieldName('right');
@@ -149,8 +156,6 @@ import {
   resolveTsImportTarget,
 } from './typescript/index.js';
 import {
-  emitJsScopeCaptures,
-  extractJsParameters,
   interpretJsImport,
   interpretJsTypeBinding,
   jsBindingScopeFor,
@@ -284,10 +289,20 @@ function unboundIdentity(node: SyntaxNode, name: string) {
 // Publish the written alias, but qualify the graph ID with its proven key.
 // A string named "[key]" must retain a separate ID on the same owner.
 function literalMethod(node: SyntaxNode, filePath?: string) {
+  const label = 'Method' as const;
+  if (node.type === 'assignment_expression') {
+    const left = node.childForFieldName('left');
+    if (!left || !isPrototypeMemberAssignmentNode(node, canonicalTypeScriptName)) return null;
+    const property = left.childForFieldName('property');
+    const funcName = property
+      ? pairKeyName(property)
+      : methodPropertyName(left.childForFieldName('index'), filePath);
+    // An inherited __proto__ setter can change the prototype instead of installing a method.
+    return funcName && funcName !== '__proto__' ? { funcName, label } : null;
+  }
   const key = node.childForFieldName('name') ?? node.childForFieldName('property');
   const identityName = declaredSymbolKey(key);
-  const label = 'Method' as const;
-  if (identityName && key) return { funcName: key.text, identityName, label };
+  if (identityName !== undefined && key) return { funcName: key.text, identityName, label };
   const funcName = methodPropertyName(key, filePath);
   return funcName === undefined ? null : { funcName, label };
 }
@@ -323,6 +338,7 @@ const tsExtractFunctionName = (
   filePath?: string,
 ): { funcName: string | null; label: NodeLabel; identityName?: string | null } | null => {
   if (
+    node.type === 'assignment_expression' ||
     node.type === 'method_definition' ||
     node.type === 'method_signature' ||
     node.type === 'abstract_method_signature' ||
@@ -492,6 +508,8 @@ const skipDuplicateDefinition: NonNullable<LanguageProvider['shouldSkipDefinitio
   const property = captures['definition.property'];
   if (property?.type !== 'pair')
     return !!captures['name.literal'] && !!closureFieldInitializer(property);
+  const literal = captures['name.literal'];
+  if (literal && literalMethodName(literal) === undefined) return true;
   const value = property.childForFieldName('value');
   if (value?.type === 'parenthesized_expression') {
     const fn = unwrapLiteral(value);
@@ -770,6 +788,7 @@ const httpExtraction = {
 };
 
 export const typescriptProvider = defineLanguage({
+  isAssignmentOwnerShadowed: isSymbolShadowed,
   socketIoEndpoints: findTypeScriptEndpoints,
   id: SupportedLanguages.TypeScript,
   recoverParseTree: recoverJsTsSyntax,
@@ -892,6 +911,7 @@ export const typescriptProvider = defineLanguage({
 });
 
 export const javascriptProvider = defineLanguage({
+  isAssignmentOwnerShadowed: isSymbolShadowed,
   synthesizeStructureMembers: synthesizeDocMembers,
   socketIoEndpoints: findTypeScriptEndpoints,
   id: SupportedLanguages.JavaScript,

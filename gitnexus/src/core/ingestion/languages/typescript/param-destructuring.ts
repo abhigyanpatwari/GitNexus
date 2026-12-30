@@ -13,11 +13,11 @@ import {
   qualifiedHeritageName,
   unwrapLiteral,
   JS_IDENT_PART,
-  isArrayElementIndex,
   literalMethodName,
   SIMPLE_IDENT_RE,
 } from './identifiers.js';
-import { decodeStringLiteral } from '../../utils/ecmascript-literals.js';
+import { isArrayElementIndex, decodeStringLiteral } from '../../utils/ecmascript-literals.js';
+import { boundNames } from './write-paths.js';
 import { recordParamGuards, type ParamAccessGuard } from './module-kind.js';
 import { reducesToContainedType } from './interpret.js';
 import {
@@ -37,7 +37,6 @@ import {
 } from './tuple-elements.js';
 
 const MAX_DESTRUCTURE_DEPTH = 6;
-export { JS_IDENT_PART } from './identifiers.js';
 const DOTTED_IDENT_RE = new RegExp(String.raw`^${JS_IDENT_PART}(?:\.${JS_IDENT_PART})*$`, 'u');
 const UNINFORMATIVE_TYPES = new Set([
   'any',
@@ -247,7 +246,6 @@ export function arrayParameterPattern(pattern: SyntaxNode | null) {
 export function captureDestructuredParamNames(
   fn: SyntaxNode,
   match: Record<string, Capture>,
-  boundNames: (pattern: SyntaxNode) => readonly SyntaxNode[],
 ): void {
   const names: string[] = [];
   for (const param of fn.childForFieldName('parameters')?.namedChildren ?? []) {
@@ -890,13 +888,38 @@ export function clearsIndexedRead(previous: SyntaxNode | null | undefined, local
   return !!nullishWrite(previous, local, true);
 }
 
+// Multiple statements can introduce a shadowing declaration or another
+// write. Only a single direct expression can establish this proof.
+function singleBranchExpression(branch: SyntaxNode | null) {
+  if (branch?.type === 'else_clause') branch = branch.lastNamedChild;
+  if (branch?.type === 'statement_block' && branch.namedChildCount === 1)
+    return branch.firstNamedChild;
+  return branch;
+}
+
+function branchFieldClear(statement: SyntaxNode, receiver: SyntaxNode) {
+  const alternative = statement.childForFieldName('alternative');
+  if (!alternative) return;
+  const first = nullishWrite(
+    singleBranchExpression(statement.childForFieldName('consequence')),
+    receiver,
+    false,
+  );
+  if (!first) return;
+  const second = nullishWrite(singleBranchExpression(alternative), receiver, false);
+  if (second) return first === second ? first : 'nullish';
+}
+
 export function recordClearedField(
   previous: SyntaxNode,
   receiver: SyntaxNode,
   callee: SyntaxNode,
   guards: ReceiverGuards,
 ) {
-  const written = nullishWrite(previous, receiver, false);
+  const written =
+    previous.type === 'if_statement'
+      ? branchFieldClear(previous, receiver)
+      : nullishWrite(previous, receiver, false);
   if (!written) return;
   const key = guardUseKey(callee);
   if (!key) return;
@@ -1097,18 +1120,37 @@ function statementGuard(statement: SyntaxNode, previous?: PreviousStatement) {
   return guardClause(previous ? previous(statement) : statement.previousNamedSibling);
 }
 
-function testedMember(test: SyntaxNode | null, object: SyntaxNode, positive: boolean) {
+function testedMember(
+  test: SyntaxNode | null,
+  object: SyntaxNode,
+  positive: boolean,
+  access: SyntaxNode,
+  facts: ReceiverGuards,
+) {
   test = unwrapLiteral(test);
   while (test?.type === 'unary_expression' && test.firstChild?.type === '!') {
     test = unwrapLiteral(test.childForFieldName('argument'));
     positive = !positive;
   }
-  return (
-    positive &&
-    test?.type === 'binary_expression' &&
-    test.childForFieldName('operator')?.type === 'instanceof' &&
-    sameGuardValue(unwrapLiteral(test.childForFieldName('left')), object)
-  );
+  if (
+    test?.type !== 'binary_expression' ||
+    test.childForFieldName('operator')?.type !== 'instanceof' ||
+    !sameGuardValue(unwrapLiteral(test.childForFieldName('left')), object)
+  )
+    return false;
+  const property = access.childForFieldName('property') ?? access.childForFieldName('index');
+  if (!property) return positive;
+  const key = positionOf(property);
+  const constructor = unwrapLiteral(test.childForFieldName('right'));
+  if (constructor) {
+    facts.directInstanceAccess ??= {};
+    facts.directInstanceAccess[key] = positionOf(constructor);
+  }
+  if (positive) {
+    facts.instanceAccess ??= {};
+    facts.instanceAccess[key] = true;
+  }
+  return positive;
 }
 
 function invokedAccess(access: SyntaxNode) {
@@ -1149,14 +1191,13 @@ export function guardedAccess(
   if (!member && object?.type !== 'identifier') return;
   const expression = invokedAccess(access);
   const guard = expressionGuard(expression, previous);
-  if (facts && member && guard && testedMember(guard.condition, object, guard.positive)) {
-    const property = access.childForFieldName('property') ?? access.childForFieldName('index');
-    if (property) {
-      facts.instanceAccess ??= {};
-      facts.instanceAccess[positionOf(property)] = true;
-    }
+  if (
+    facts &&
+    member &&
+    guard &&
+    testedMember(guard.condition, object, guard.positive, access, facts)
+  )
     return true;
-  }
   if (optional) return true;
   if (guard && object.type !== 'subscript_expression')
     return (

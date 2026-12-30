@@ -39,10 +39,12 @@ export function combineGuardTests(saved: Tests, current: Tests) {
 
 /** Keys use source positions, never names shared by unrelated declarations. */
 export interface ReceiverGuards {
+  /** A directly guarded field access maps to the position of its tested constructor. */
+  directInstanceAccess?: Record<string, string>;
   /** The receiver itself was checked for nullishness at this property access. */
   optionalAccess?: Record<string, ParamAccessGuard>;
-  /** True for an instance test, otherwise the value written to the selected member. */
-  instanceAccess?: Record<string, ParamAccessGuard>;
+  /** True for an instance test, otherwise the value(s) written on all continuing paths. */
+  instanceAccess?: Record<string, ParamAccessGuard | 'nullish'>;
   /** An optional parameter may be absent even when its written type excludes undefined. */
   optionalParameters?: Record<string, true>;
   /** A nullable parameter can need a guard even when it is required. */
@@ -96,10 +98,22 @@ function consumeNonOwnerArm(
   return true;
 }
 
+// Only the assignment path resolves these types in their declaration scopes.
+export function namedReceiverArm(arm: SyntaxNode, assigned: boolean) {
+  if (arm.type === 'type_identifier') return true;
+  return (
+    assigned &&
+    (arm.type === 'generic_type' || arm.type === 'nested_type_identifier') &&
+    !arm.hasError &&
+    arm.endIndex - arm.startIndex <= 4096
+  );
+}
+
 export function namedUnion(
   annotation: SyntaxNode | undefined,
   includePrimitives = false,
   nullish?: 'skip' | 'keep',
+  assigned = false,
 ): string[] | undefined {
   // Primitive evidence is serialized at each use. Leave oversized annotations unresolved.
   if (includePrimitives && annotation && annotation.endIndex - annotation.startIndex > 4096) return;
@@ -108,7 +122,7 @@ export function namedUnion(
   const pending = [annotation];
   for (let arm = pending.pop(); arm; arm = pending.pop()) {
     if (consumeNonOwnerArm(arm, nullish, names)) continue;
-    if (arm.type === 'type_identifier') names.push(canonicalTypeScriptName(arm.text));
+    if (namedReceiverArm(arm, assigned)) names.push(canonicalTypeScriptName(arm.text));
     else if (arm.type === 'union_type' || (includePrimitives && arm.type === 'parenthesized_type'))
       pending.push(...arm.namedChildren.reverse());
     else if (includePrimitives && (arm.type === 'literal_type' || arm.type === 'predefined_type'))
@@ -271,6 +285,11 @@ export function recordGuardDeclaration(facts: ReceiverGuards, nodes: Record<stri
   if (alias) recordUnionAlias(facts, alias);
   const property = nodes['@declaration.property'];
   if (property) recordTag(facts, property);
+  const method = nodes['@declaration.method'];
+  if (method && nodes['@declaration.name']?.type === 'computed_property_name') {
+    const result = method.childForFieldName('return_type');
+    if (result?.type === 'type_predicate_annotation') recordPredicate(facts, method, result);
+  }
   const signature = nodes['@scope.function'];
   const fn = signature?.type === 'function_type' ? signature : nodes['@declaration.function'];
   if (!fn) return;

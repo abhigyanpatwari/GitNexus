@@ -1,4 +1,5 @@
-import { makeScopeId, nameClaimsFor, soleBindingDefinition } from 'gitnexus-shared';
+import { soleBindingDefinition } from 'gitnexus-shared/scope-resolution/name-claims.js';
+import { makeScopeId, nameClaimsFor } from 'gitnexus-shared';
 import { sourceRangeKey } from '../../utils/ast-helpers.js';
 import { immutableAliasTarget, literalValueKey } from './callable-aliases.js';
 import type {
@@ -29,8 +30,14 @@ import {
   privateMemberOwner,
   projectedOwner,
 } from './type-projections.js';
-import { projectionDeclarations } from './projection-declarations.js';
-import { isNamedType, tsAppliedName, tsQualifiedTypeLookupSpelling } from './interpret.js';
+import { INTERSECTION_LIMIT, projectionDeclarations } from './projection-declarations.js';
+import { unionDeclarations } from './union-receiver.js';
+import {
+  isNamedType,
+  nonNullableArms,
+  tsAppliedName,
+  tsQualifiedTypeLookupSpelling,
+} from './interpret.js';
 import {
   declaredNamespaceClass,
   publishedImportMember,
@@ -38,6 +45,7 @@ import {
   publishedTypeMember,
 } from '../../scope-resolution/scope/published-namespace-member.js';
 import { classValue } from './global-declarations.js';
+import { isChangedModuleValue } from './module-exports.js';
 
 /** Classes and interfaces both use class scopes. Neither escapes its enclosing block. */
 function hiddenLocalClass(
@@ -133,6 +141,32 @@ export function bindConstructorAliases(
   }
 }
 
+export function namespaceSource(
+  root: ReturnType<typeof lookupNameClaim>,
+  file: ParsedFile,
+  indexes: ScopeResolutionIndexes,
+) {
+  const source = immutableValueSource(root, file, indexes);
+  if (source && !('qualified' in source)) return source;
+}
+
+export function immutableValueSource(
+  root: ReturnType<typeof lookupNameClaim>,
+  file: ParsedFile,
+  indexes: ScopeResolutionIndexes,
+) {
+  const range = root.typeBinding?.bindingRange;
+  if (
+    !range ||
+    root.typeBinding?.source !== 'assignment-inferred' ||
+    root.scope?.filePath !== file.filePath
+  )
+    return root;
+  const aliases = declarationScope(file.captureSideChannel)?.valueAliases;
+  if (!aliases) return root;
+  return immutableAliasTarget(root.scope.id, range, indexes, file.filePath, aliases);
+}
+
 /** For a copied member, require a class published by the namespace at the
  * initializer. A getter or mutable field cannot establish this identity. */
 export function publishedClassValue(
@@ -154,7 +188,20 @@ export function publishedClassValue(
   return target?.type === 'Class' ? target : undefined;
 }
 
-/** Resolve private object members at the data property's declaration. */
+function copiedNamespaceClass(
+  claim: ReturnType<typeof lookupNameClaim>,
+  name: string,
+  file: ParsedFile,
+  indexes: ScopeResolutionIndexes,
+) {
+  const source = namespaceSource(claim, file, indexes);
+  if (!source || source === claim) return;
+  const member = publishedImportMember(source, name, indexes, 'value');
+  return member?.type === 'Class' && !isChangedModuleValue(member) ? member : undefined;
+}
+
+/** Resolve a constructor on a private object or a copied module namespace.
+ * Both forms use the source declaration, even when a nearer name hides it. */
 export function literalConstructorOwner(
   path: string,
   scope: ScopeId,
@@ -164,13 +211,15 @@ export function literalConstructorOwner(
   rootClaim?: ReturnType<typeof lookupNameClaim>,
 ) {
   const facts = declarationScope(file.captureSideChannel);
-  if (!facts?.literalValues) return;
+  if (!facts?.literalValues && !facts?.valueAliases) return;
   const dot = path.indexOf('.');
   if (dot <= 0 || path.includes('.', dot + 1)) return;
   const claim =
     rootClaim ??
     lookupNameClaim(scope, path.slice(0, dot), indexes, { purpose: 'value', position });
-  if (claim.status === 'blocked' || !claim.scope || claim.typeBinding) return;
+  if (claim.status === 'blocked' || !claim.scope) return;
+  if (claim.typeBinding) return copiedNamespaceClass(claim, path.slice(dot + 1), file, indexes);
+  if (!facts.literalValues) return;
   const object = soleBindingDefinition(claim.bindings);
   if (!object?.freshObject || !object.nameRange || object.filePath !== file.filePath) return;
   const name = facts.literalValues[literalValueKey(object.nameRange, path.slice(dot + 1))];
@@ -370,6 +419,7 @@ export const isQualifiedClassReceiverCandidate: ScopeResolver['isBareClassReceiv
 
 export const checkConstructorScope = ((owner, _constructors, site, indexes) => {
   if (
+    isChangedModuleValue(owner) ||
     constructorEvidence(owner, site, indexes) === 'inaccessible' ||
     (!site.rawQualifiedName &&
       owner.qualifiedName === site.name &&
@@ -417,6 +467,30 @@ function hiddenReceiverBinding(
   );
 }
 
+function classValueVisible(
+  receiver: string,
+  owner: SymbolDefinition,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  visibleScript?: ScriptVisibility,
+) {
+  const sameName = receiver === owner.qualifiedName;
+  const constructed = /^new\s+([\p{ID_Start}$_][\p{ID_Continue}$]*)\s*[(<]/u.exec(receiver)?.[1];
+  if (sameName || constructed === owner.qualifiedName) {
+    const visible =
+      visibleScript?.(site.inScope, owner, indexes) ||
+      (sameName &&
+        declaredNamespaceClass(receiver, site.inScope, indexes, site.atRange)?.nodeId ===
+          owner.nodeId) ||
+      findClassBindingInScope(site.inScope, owner.qualifiedName, indexes, undefined, {
+        purpose: 'value',
+        position: site.atRange,
+        uniqueQualifiedNameFallback: false,
+      });
+    if (visible || !sameName) return !!visible;
+  }
+}
+
 /** A unique spelling cannot make an out-of-scope receiver declaration visible. */
 export function receiverTypeIsOutOfScope(
   owner: SymbolDefinition,
@@ -435,12 +509,24 @@ export function receiverTypeIsOutOfScope(
   function visibleProjectedType(binding: TypeRef | undefined) {
     if (binding?.lookupPurpose !== 'type') return false;
     const projected = projectedOwner(binding, site, indexes);
-    if (!sameName || projected !== undefined) return projected?.nodeId === owner.nodeId;
+    if (projected !== undefined) return projected?.nodeId === owner.nodeId;
     // A parameter can hide an imported constructor without hiding its type.
     // The written annotation must select this owner, not an array element.
     if (binding.source !== 'parameter-annotation' && binding.source !== 'annotation') return false;
     const written = binding.declaredSpelling ?? binding.rawName;
     const { declaredAtScope: scope, lookupPosition: position } = binding;
+    // A normalized union can carry the last arm's leaf. Check the selected
+    // declaration at the annotation, independent of unrelated bare names.
+    if (written.includes('|') && written.includes('.')) {
+      const names = nonNullableArms(written);
+      return (
+        names.length <= INTERSECTION_LIMIT &&
+        !!unionDeclarations(names, { scope, position, indexes })?.some(
+          (candidate) => candidate.nodeId === owner.nodeId,
+        )
+      );
+    }
+    if (!sameName) return false;
     const declared = bindsTypeParameter(scope, written, indexes)
       ? findClassBindingInScope(scope, written, indexes, undefined, {
           purpose: 'type',
@@ -451,24 +537,17 @@ export function receiverTypeIsOutOfScope(
     return declared?.nodeId === owner.nodeId;
   }
 
-  const constructed = /^new\s+([\p{ID_Start}$_][\p{ID_Continue}$]*)\s*[(<]/u.exec(receiver)?.[1];
-  if (sameName || constructed === owner.qualifiedName) {
-    const visible =
-      visibleScript?.(site.inScope, owner, indexes) ||
-      (sameName &&
-        declaredNamespaceClass(receiver, site.inScope, indexes, site.atRange)?.nodeId ===
-          owner.nodeId) ||
-      findClassBindingInScope(site.inScope, owner.qualifiedName, indexes, undefined, {
-        purpose: 'value',
-        position: site.atRange,
-        uniqueQualifiedNameFallback: false,
-      });
-    if (visible || !sameName) return !visible;
-  }
+  const changed = isChangedModuleValue(owner);
+  const visible = changed
+    ? undefined
+    : classValueVisible(receiver, owner, site, indexes, visibleScript);
+  if (visible !== undefined) return !visible;
   const binding = findReceiverTypeBinding(site.inScope, receiver, indexes, {
     purpose: 'value',
     position: site.atRange,
   });
+  // An explicit type still names the declared class after a value write.
+  if (changed && binding?.lookupPurpose !== 'type') return true;
   if (site.explicitReceiver.typeId === owner.nodeId && binding?.source === 'constructor-inferred')
     return false;
   if (sameName) return !visibleProjectedType(binding);

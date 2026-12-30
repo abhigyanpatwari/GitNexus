@@ -275,6 +275,47 @@ export function unknown() { dynamic(); pattern(); opaque(); early?.(); uninitial
   );
 });
 
+it('copies the current value of a redeclared var at a default export', async () => {
+  const prefix = 'let f=()=>1; var next; ';
+  const init = 'var next=()=>2; ';
+  const copy = 'f=next; ';
+  const snapshot = 'export default f;';
+  await assertCachedCalls(
+    {
+      'early.mjs': prefix + copy + snapshot + init,
+      'between.mjs': prefix + copy + init + snapshot,
+      'direct.mjs': 'var next; export default next; ' + init,
+      'laterBlock.mjs': 'var next; export default next; {' + init + '}',
+      'skipped.mjs': 'if(false){' + init + '} export default next;',
+      'eagerBlock.mjs': prefix + 'if(true){' + init + '} ' + copy + snapshot,
+      'live.mjs': 'var next; export {next as default}; ' + init,
+      'frozen.mjs': 'var next; const saved=next; ' + init + 'export {saved as default};',
+      'available.mjs':
+        'var next; ' + init + 'const saved=next; export {saved as default}; next=()=>3;',
+      'before.mjs': prefix + init + copy + snapshot,
+      'grouped.mjs': 'var next,next=()=>2; let f=()=>1; f=next; export default f;',
+      'declared.mjs': 'let f=()=>1; f=next; export default f; function next(){return 2}',
+      'main.mjs': `import early from './early.mjs';
+import between from './between.mjs';
+import direct from './direct.mjs';
+import laterBlock from './laterBlock.mjs';
+import skipped from './skipped.mjs';
+import eagerBlock from './eagerBlock.mjs';
+import live from './live.mjs';
+import frozen from './frozen.mjs';
+import available from './available.mjs';
+import before from './before.mjs';
+import grouped from './grouped.mjs';
+import declared from './declared.mjs';
+export function ready(){return before()+grouped()+declared()+eagerBlock()+live()+available()}
+export function absent(){early?.();between?.();direct?.();laterBlock?.();skipped?.();frozen?.()}`,
+    },
+    ['before', 'grouped', 'declared', 'eagerBlock', 'live', 'available'].map(
+      (file) => 'Function:main.mjs:ready -> Function:' + file + '.mjs:next',
+    ),
+  );
+});
+
 it('keeps eager writes after a default snapshot separate from callable bodies', async () => {
   const start = 'let f = () => 1; function next() { return 2; } ';
   const later = 'if (Date.now()) f = next;';

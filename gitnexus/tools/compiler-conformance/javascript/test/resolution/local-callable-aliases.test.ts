@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
-import { assertCachedCalls } from '../../../support/cached-calls.js';
+import { assertCachedCalls, assertCallAt } from '../../../support/cached-calls.js';
 
 for (const file of ['aliases.js', 'aliases.ts']) {
   const fn = (name: string) => 'Function:' + file + ':' + name;
@@ -311,7 +311,14 @@ export function masked(Service) { const f = Service.act.bind(Service); f(); }`,
           fn('byMethod') + ' -> Method:' + file + ':computed.run#0',
           calls('intact', 'selected'),
           calls('before', 'selected'),
+          // The read follows the conditional write. Both paths can reach this call.
+          calls('after', 'selected'),
+          calls('after', 'decoy'),
         ],
+        ({ graph }) => {
+          for (const target of ['selected', 'decoy'])
+            assertCallAt(graph, fn('after'), fn(target), '13:101:13:104');
+        },
       );
     },
   );

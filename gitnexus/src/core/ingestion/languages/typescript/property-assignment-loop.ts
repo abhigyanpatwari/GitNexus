@@ -1,8 +1,11 @@
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
 import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
-import { literalPropertyKeyQuery } from './identifiers.js';
 
 export const propertyAssignmentQuery = `
+(pair
+  key: [(computed_property_name) (string) (number)] @reference.property-key
+  value: [(identifier) @reference.name (parenthesized_expression)] @reference.value-ref)
+
 (assignment_expression
   left: [
     (member_expression
@@ -10,16 +13,16 @@ export const propertyAssignmentQuery = `
       property: (property_identifier) @reference.property-key @reference.value-ref)
     (subscript_expression
       object: (_) @reference.property-owner
-      index: ${literalPropertyKeyQuery} @reference.property-key @reference.value-ref)
+      index: (_) @reference.property-key @reference.value-ref)
+    (parenthesized_expression) @reference.property-owner
   ]
   "=")`;
 
-/** Arithmetic and bitwise assignment compute a new primitive. Logical
- * assignment can actually store the RHS and retains its callable-flow facts. */
-export function callableAssignment(node: SyntaxNode): readonly [] | undefined {
-  if (node.type !== 'augmented_assignment_expression') return undefined;
-  const operator = node.childForFieldName('operator')?.type;
-  return operator === '&&=' || operator === '||=' || operator === '??=' ? undefined : [];
+/** The comma operator evaluates each operand but only the last supplies the value. */
+export function lastOperand(expression: SyntaxNode) {
+  let value = expression.lastNamedChild;
+  while (value?.isExtra) value = value.previousNamedSibling;
+  return value;
 }
 
 export const LOOP_TYPES: ReadonlySet<string> = new Set([
@@ -126,6 +129,26 @@ function isForInitializer(loop: SyntaxNode, owner: SyntaxNode): boolean {
     initializer.startIndex <= owner.startIndex &&
     owner.endIndex <= initializer.endIndex
   );
+}
+
+// A later write can reach a read earlier in the same loop on its
+// next iteration. Stop at the allocation scope and function boundary.
+export function loopWriteBoundary(node: SyntaxNode, owner: SyntaxNode | undefined) {
+  let entry: SyntaxNode | null | undefined;
+  for (let p = node.parent; p && p.id !== owner?.id && !BODY_TYPES.has(p.type); p = p.parent) {
+    if (!LOOP_TYPES.has(p.type) || isForInitializer(p, node)) continue;
+    if (propertyValueNode(p.childForFieldName('condition') ?? undefined)?.type === 'false')
+      continue;
+    const statement = node.parent;
+    if (
+      statement?.type === 'expression_statement' &&
+      statement.parent?.id === p.childForFieldName('body')?.id &&
+      statement.nextNamedSibling?.type === 'break_statement'
+    )
+      continue;
+    entry = p.firstChild;
+  }
+  return entry;
 }
 
 function enclosingPropertyLoops(

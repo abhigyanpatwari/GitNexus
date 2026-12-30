@@ -22,7 +22,8 @@ import {
   primitiveInitializerType,
 } from '../../languages/typescript/identifiers.js';
 import { declaredSymbolKey } from '../../languages/typescript/index-values.js';
-import { callableFlowName, callableKinds } from '../../languages/typescript/unbound-callables.js';
+import { callableKinds } from '../../languages/typescript/default-factory.js';
+import { callableFlowName } from '../../languages/typescript/unbound-callables.js';
 
 // ---------------------------------------------------------------------------
 // TS/JS helpers
@@ -242,9 +243,7 @@ const parameters = memoizeDeclarationFact(extractTsJsParameters);
 // included because the JS grammar never produces these nodes — they are harmless no-ops.
 // This mirrors the field extractor's typescript-javascript.ts shared pattern.
 //
-// Note: TS and JS share a method config but NOT a field extractor because the TS field
-// extractor needs a hand-written class for type_alias_declaration object literals and
-// nested type discovery. Methods have no such requirement.
+// TypeScript adds object type aliases below so overloads share one owner.
 const shared: Omit<MethodExtractionConfig, 'language'> = {
   typeDeclarationNodes: [
     'class',
@@ -279,7 +278,10 @@ const shared: Omit<MethodExtractionConfig, 'language'> = {
   extractLiteralName(node, filePath) {
     if (!isClassField(node)) {
       const key = node.childForFieldName('name');
-      return methodPropertyName(key, filePath) ?? (declaredSymbolKey(key) ? key?.text : undefined);
+      return (
+        methodPropertyName(key, filePath) ??
+        (declaredSymbolKey(key) !== undefined ? key?.text : undefined)
+      );
     }
     if (!closureFieldInitializer(node)) return;
     const key = node.childForFieldName('name') ?? node.childForFieldName('property');
@@ -344,6 +346,8 @@ const shared: Omit<MethodExtractionConfig, 'language'> = {
 
 export const typescriptMethodConfig: MethodExtractionConfig = {
   ...shared,
+  typeDeclarationNodes: [...shared.typeDeclarationNodes, 'type_alias_declaration'],
+  bodyNodeTypes: [...shared.bodyNodeTypes, 'object_type'],
   language: SupportedLanguages.TypeScript,
 };
 

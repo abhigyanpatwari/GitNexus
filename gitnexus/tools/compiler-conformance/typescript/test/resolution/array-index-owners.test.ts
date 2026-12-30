@@ -1016,12 +1016,44 @@ class Dual {static get field():Decoy{throw 1}get field():Base|undefined{throw 1}
 class Reverse {get field():Base|undefined{throw 1}set field(v:Base|undefined){}static get field():Decoy{throw 1}}
 export function staticFirst(x:Dual,c:boolean){if(x.field instanceof Narrow){if(c)x.field=undefined;return x.field?.read()}}
 export function instanceFirst(x:Reverse,c:boolean){if(x.field instanceof Narrow){if(c)x.field=undefined;return x.field?.read()}}
-export function direct(x:Maybe){if(x.field instanceof Narrow)return x.field?.read()}`,
+export function direct(x:Maybe){if(x.field instanceof Narrow)return x.field?.read()}
+export function returned(x:Row,c:boolean,d:boolean,b:Base){if(x.field instanceof Narrow){if(c){x.field=b;return}if(d){x.field=b;return};return x.field?.read()}}
+export function twice(x:Row,c:boolean,d:boolean){if(x.field instanceof Narrow){if(c)x.field=undefined;if(d)x.field=undefined;return x.field?.read()}}
+export function diff(x:Row,c:boolean,d:boolean){if(x.field instanceof Narrow){if(c)x.field=undefined;if(d)delete x.field;return x.field?.read()}}
+export function terminate(x:Row,c:boolean,d:boolean,b:Base){if(x.field instanceof Narrow){if(c){x.field=b;return}if(d)x.field=undefined;return x.field?.read()}}
+export function lastTerm(x:Row,c:boolean,d:boolean,b:Base){if(x.field instanceof Narrow){if(c)x.field=undefined;if(d){x.field=b;return};return x.field?.read()}}
+export function guarded(x:Row,c:boolean,d:boolean,b:Base){if(x.field instanceof Narrow){if(c){x.field=b;return}x.field.read();if(d)x.field=undefined;return x.field?.read()}}
+export function mixedArms(x:Row,c:boolean,d:boolean,b:Base){if(x.field instanceof Narrow){if(c)x.field=undefined;if(d)x.field=b;return x.field?.read()}}
+export function newRoot(x:Row,y:Row,c:boolean,d:boolean){if(x.field instanceof Narrow){if(c)x.field=undefined;if(d)x=y;return x.field?.read()}}
+export function changedRead(x:Row,c:boolean,d:boolean,b:Base){if(x.field instanceof Narrow){if(c)x.field=undefined;if(d){x.field?.read();x.field=b};return x.field?.read()}}
+export function repeatLast(x:Row,c:boolean,d:boolean){if(x.field instanceof Narrow){if(c)x.field=undefined;if(d)x.field=undefined;if(c)x.field=undefined;return x.field?.read()}}
+export function intermediate(x:Row,c:boolean,d:boolean){if(x.field instanceof Narrow){if(c)x.field=undefined;x.field?.read();if(d)x.field=undefined;return x.field?.read()}}
+export function earlyRead(x:Row,c:boolean,d:boolean,b:Base){if(x.field instanceof Narrow){if(c){x.field=b;return}if(d){x.field.read();x.field=b};return x.field?.read()}}
+export function retTrue(x:Row,c:boolean,b:Base){if(x.field instanceof Narrow){if(c){x.field=b;return}if(true)x.field=undefined;return x.field?.read()}}
+export function after(x:Row,c:boolean,b:Base){if(x.field instanceof Narrow){if(c){x.field=b;x.field=undefined};return x.field?.read()}}
+export function afterOther(x:Row,y:Row,c:boolean,b:Base){if(x.field instanceof Narrow){if(c){y.field=b;x.field=undefined};return x.field?.read()}}
+export function afterComment(x:Row,c:boolean){if(x.field instanceof Narrow){if(c){/* check */ x.field=undefined};return x.field?.read()}}
+export function afterEnd(x:Row,c:boolean,b:Base){if(x.field instanceof Narrow){if(c){x.field=b;x.field=undefined;return};return x.field?.read()}}
+export function before(x:Row,c:boolean,b:Base){if(x.field instanceof Narrow){if(c){x.field=undefined;x.field=b};return x.field?.read()}}
+export function either(x:Row,c:boolean){if(x.field instanceof Narrow){if(c)x.field=undefined;else delete x.field;return x.field?.read()}}
+export function eitherGroup(x:Row,c:boolean){if(x.field instanceof Narrow){if(c){x.field=undefined}else{delete x.field};return x.field?.read()}}
+export function fills(x:Row,c:boolean,b:Base){if(x.field instanceof Narrow){if(c)x.field=undefined;else x.field=b;return x.field?.read()}}
+export function fillsRev(x:Row,c:boolean,b:Base){if(x.field instanceof Narrow){if(c)x.field=b;else x.field=undefined;return x.field?.read()}}
+export function otherTerm(x:Row,c:boolean,b:Base){if(x.field instanceof Narrow){if(c)x.field=undefined;else{x.field=b;return};return x.field?.read()}}
+export function termOther(x:Row,c:boolean,b:Base){if(x.field instanceof Narrow){if(c){x.field=b;return}else x.field=undefined;return x.field?.read()}}
+export function bothThen(x:Row,c:boolean,b:Base){if(x.field instanceof Narrow){if(c)x.field=undefined;else delete x.field;x.field=b;return x.field?.read()}}
+export function bothInside(x:Row,c:boolean){if(x.field instanceof Narrow){if(c)x.field=undefined;else {x.field?.read();delete x.field};return x.field?.read()}}
+export function bothAlias(x:Row,y:Row,c:boolean){if(x.field instanceof Narrow){if(c)x.field=undefined;else {const x=y;delete x.field};return x.field?.read()}}
+export function bothChange(x:Row,c:boolean,b:Base){if(x.field instanceof Narrow){if(c){x.field=undefined;x.field=b}else delete x.field;return x.field?.read()}}
+export function constPositive(x:Row,b:Base){if(x.field instanceof Narrow){if(true)x.field=undefined;else x.field=b;return x.field?.read()}}
+export function constNegative(x:Row,b:Base){if(x.field instanceof Narrow){if(false)x.field=b;else x.field=undefined;return x.field?.read()}}
+export function constKnown(x:Row,b:Base){if(x.field instanceof Narrow){if(true)x.field=b;else x.field=undefined;return x.field?.read()}}
+export function constChanged(x:Row,b:Base){if(x.field instanceof Narrow){if(false)x.field=undefined;else x.field=b;return x.field?.read()}}`,
     },
     bundledParseWorker,
   );
   const loose = arrayCallSites(compilerReport(fixture.repo));
-  assert.equal(loose.length, 74);
+  assert.equal(loose.length, 111);
   assert.equal(loose.filter((site) => site.file !== 'branch.ts').length, 40);
   comparePublishedCalls(loose, locatedCalls((await fixture.run('cold')).graph), []);
   const rejected = [
@@ -1046,15 +1078,23 @@ export function direct(x:Maybe){if(x.field instanceof Narrow)return x.field?.rea
     'branch.ts:22:102 TS2339',
     'branch.ts:23:119 TS2339',
     'branch.ts:25:90 TS2339',
+    'branch.ts:51:143 TS2339',
+    'branch.ts:57:129 TS2339',
+    'branch.ts:58:136 TS2339',
+    'branch.ts:61:142 TS2339',
+    'branch.ts:62:142 TS2339',
+    'branch.ts:64:151 TS2339',
+    'branch.ts:67:131 TS2339',
+    'branch.ts:68:132 TS2339',
   ];
   for (const [project, diagnostics, count] of [
-    [config(true), [...rejected, ...nullable, plain, ...determined], 54],
+    [config(true), [...rejected, ...nullable, plain, ...determined], 83],
     [
       config(true, true),
       [...rejected, 'app.ts:29:50 TS2412', ...nullable, plain, ...determined],
-      54,
+      83,
     ],
-    [config(false), [], 74],
+    [config(false), [], 111],
   ] as const) {
     fs.writeFileSync(path.join(fixture.repo, 'tsconfig.json'), project);
     const calls = arrayCallSites(compilerReport(fixture.repo, [...diagnostics]));
@@ -1070,6 +1110,751 @@ export function direct(x:Maybe){if(x.field instanceof Narrow)return x.field?.rea
     comparePublishedCalls(calls, locatedCalls(replay.graph), []);
     comparePublishedCalls(calls, locatedCalls((await fixture.run('cold')).graph), []);
   }
+});
+
+function fieldNullMode(mode: 'loose' | 'strict' | 'exact', checkJs = false) {
+  return JSON.stringify({
+    compilerOptions: {
+      strict: true,
+      ...(checkJs && { allowJs: true, checkJs }),
+      strictNullChecks: mode !== 'loose',
+      exactOptionalPropertyTypes: mode === 'exact',
+      noEmit: true,
+      target: 'ES2023',
+      module: 'ESNext',
+      types: [],
+    },
+  });
+}
+
+it('snapshots nullable fields at a saved read before later writes', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-saved-field-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fixture = await createFileResultsFixture(
+    root,
+    {
+      'tsconfig.json': fieldNullMode('strict', true),
+      'model.ts': `export class Base {read(){return 1}}
+export class Child extends Base {override read(){return 2}}
+export type Entry = {field?:Base|undefined|null;other?:Base}
+export class Leaf extends Child {override read(){return 7}}`,
+      'app.ts': `import { Base, Child as Narrow, Entry, Leaf } from './model.js'
+class Child extends Base {override read(){return 4}}
+
+export function plain(x:Entry,z:Entry,b:Base,c:boolean){const y=x.field;return y?.read()}
+export function inferred(x:Entry,z:Entry,b:Base,c:boolean){const y=x.field;if(y)return y.read()}
+export function entered(x:Entry,z:Entry,b:Base,c:boolean){if(x.field instanceof Narrow){const y=x.field;return y.read()}}
+export function removed(x:Entry,z:Entry,b:Base,c:boolean){delete x.field;const y=x.field;return y?.read()}
+export function none(x:Entry,z:Entry,b:Base,c:boolean){x.field=undefined;const y=x.field;return y?.read()}
+export function nil(x:Entry,z:Entry,b:Base,c:boolean){x.field=null;const y=x.field;return y?.read()}
+export function quoted(x:Entry,z:Entry,b:Base,c:boolean){x["field"]=undefined;const y=x.field;return y?.read()}
+export function optional(x:Entry,z:Entry,b:Base,c:boolean){x.field=undefined;const y=x?.field;return y?.read()}
+export function conditional(x:Entry,z:Entry,b:Base,c:boolean){if(c)x.field=undefined;const y=x.field;return y?.read()}
+export function joined(x:Entry,z:Entry,b:Base,c:boolean){if(c)x.field=undefined;else delete x.field;const y=x.field;return y?.read()}
+export function mixed(x:Entry,z:Entry,b:Base,c:boolean){if(c)x.field=null;else delete x.field;const y=x.field;return y?.read()}
+export function after(x:Entry,z:Entry,b:Base,c:boolean){const y=x.field;x.field=undefined;return y?.read()}
+export function independent(x:Entry,z:Entry,b:Base,c:boolean){x.field=undefined;const y=z.field;return y?.read()}
+export function other(x:Entry,z:Entry,b:Base,c:boolean){x.field=undefined;const y=x.other;return y?.read()}
+export function restored(x:Entry,z:Entry,b:Base,c:boolean){x.field=undefined;x.field=b;const y=x.field;return y?.read()}
+export function gap(x:Entry,z:Entry,b:Base,c:boolean){x.field=undefined;b.read();const y=x.field;return y?.read()}
+export function immediate(x:Entry,z:Entry,b:Base,c:boolean){(()=>{x.field=undefined})();const y=x.field;return y?.read()}
+export function saved(x:Entry,z:Entry,b:Base,c:boolean){x.field=undefined;const a=x.field,b1=z.field;return a?.read()}
+export function lexical(x:Entry,z:Entry,b:Base,c:boolean){x.field=undefined;{const x=z;const y=x.field;return y?.read()}}
+export function deferred(x:Entry,z:Entry,b:Base,c:boolean){const f=()=>{x.field=undefined};const y=x.field;return y?.read()}
+export function afterCopy(x:Entry,z:Entry,b:Base,c:boolean){x.field=undefined;const y=x.field;x.field=b;return y?.read()}
+export function guardedCopy(x:Entry,z:Entry,b:Base,c:boolean){if(x.field instanceof Narrow){if(c)x.field=undefined;const y=x.field;return y?.read()}}
+export function guardedOpposite(x:Entry,z:Entry,b:Base,c:boolean){if(x.field instanceof Narrow){if(c)x.field=null;const y=x.field;if(y)return y.read()}}
+export function savedEarly(x:Entry,z:Entry,b:Base,c:boolean){if(x.field instanceof Narrow){const y=x.field;if(c)x.field=undefined;return y?.read()}}
+export function savedTyped(x:Entry,z:Entry,b:Base,c:boolean){if(x.field instanceof Narrow){const y=x.field;return y?.read()}}
+export function replacement(x:Entry,z:Entry,b:Base,c:boolean){if(x.field instanceof Narrow){x.field=b;const y=x.field;return y?.read()}}
+export function sibling(x:Entry,z:Entry,b:Base,c:boolean){if(z.field instanceof Narrow){const y=x.field;return y?.read()}}
+export function shadowed(x:Entry,z:Entry,b:Base,c:boolean){if(x.field instanceof Narrow){const x=z;const y=x.field;return y?.read()}}
+export function checked(x:Entry){if(x.field instanceof Narrow){const y=x.field;x.field=undefined;return y.read()}}
+export function copied(x:Entry){if(x.field instanceof Narrow){const y=x.field;{class Narrow extends Base{override read(){return 9}}return y?.read()}}}
+export function nested(x:Entry,c:boolean){if(x.field instanceof Narrow){if(c)x.field=undefined;if(x.field instanceof Narrow){const y=x.field;return y?.read()}}}
+export function second(x:Entry,c:boolean){if(x.field instanceof Narrow){if(c)x.field=null;if(x.field instanceof Leaf){const y=x.field;return y?.read()}}}
+export function local(x:Entry,c:boolean){class Narrow extends Base{override read(){return 8}}if(x.field instanceof Narrow){const y=x.field;return y.read()}}
+export function opposite(x:Entry,c:boolean){if(!(x.field instanceof Narrow)){const y=x.field;return y?.read()}}
+export function logical(x:Entry,c:boolean){if(x.field instanceof Narrow&&c){const y=x.field;return y?.read()}}
+export function localLet(x:Entry){if(x.field instanceof Narrow){let y=x.field;return y?.read()}}
+export function directLet(x:Entry){if(x.field instanceof Narrow){let y=x.field;return y.read()}}
+export function clearedLet(x:Entry){x.field=undefined;let y=x.field;return y?.read()}
+export function beforeCall(x:Entry,b:Base){if(x.field instanceof Narrow){b.read();const y=x.field;return y?.read()}}
+export function later(x:Entry){if(x.field instanceof Narrow){const y=x.field;y.read();x.field=undefined;return y.read()}}`,
+      'usage.js': `import { Base, Child as Narrow } from './model.js'
+/** @typedef {{field?:Base|undefined|null}} Entry */
+/** @param {Entry} x */
+export function entered(x){if(x.field instanceof Narrow){const y=x.field;x.field=undefined;return y.read()}}
+/** @param {Entry} x @param {boolean} c */
+export function guarded(x,c){if(x.field instanceof Narrow){if(c)x.field=undefined;const y=x.field;return y?.read()}}
+/** @param {Entry} x */
+export function removed(x){delete x.field;const y=x.field;return y?.read()}
+/** @param {Entry} x */
+export function cleared(x){x.field=null;const y=x.field;return y?.read()}
+/** @param {Entry} x */
+export function before(x){const y=x.field;delete x.field;return y?.read()}`,
+    },
+    bundledParseWorker,
+  );
+  const cleared = [
+    'app.ts:7:99 TS2339',
+    'app.ts:8:99 TS2339',
+    'app.ts:9:93 TS2339',
+    'app.ts:10:104 TS2339',
+    'app.ts:11:104 TS2339',
+    'app.ts:13:126 TS2339',
+    'app.ts:14:120 TS2339',
+    'app.ts:19:107 TS2339',
+    'app.ts:20:114 TS2339',
+    'app.ts:21:111 TS2339',
+    'app.ts:24:114 TS2339',
+    'app.ts:41:78 TS2339',
+    'usage.js:8:68 TS2339',
+    'usage.js:10:66 TS2339',
+  ];
+  const strict = arrayCallSites(compilerReport(fixture.repo, cleared));
+  assert.equal(strict.length, 35);
+  assert.equal(strict.filter((site) => site.target === 'model.ts#2:33').length, 16);
+  assert.equal(strict.filter((site) => site.file === 'usage.js').length, 3);
+  assert.equal(strict.filter((site) => site.target === 'model.ts#4:33').length, 1);
+  assert.equal(strict.filter((site) => site.target === 'app.ts#36:67').length, 1);
+  comparePublishedCalls(strict, locatedCalls((await fixture.run('cold')).graph), []);
+  for (const mode of ['loose', 'exact'] as const) {
+    fs.writeFileSync(path.join(fixture.repo, 'tsconfig.json'), fieldNullMode(mode, true));
+    const calls = arrayCallSites(compilerReport(fixture.repo, mode === 'loose' ? [] : cleared));
+    if (mode === 'exact') assert.deepEqual(calls, strict);
+    else {
+      assert.equal(calls.length, 49);
+      assert.equal(calls.filter((site) => site.target === 'model.ts#2:33').length, 13);
+      assert.equal(calls.filter((site) => site.file === 'usage.js').length, 5);
+    }
+    const replay = await fixture.run('reuse');
+    assert.equal(replay.reparsedFileCount, 0);
+    assert.equal(replay.parseCacheHitFileCount, 3);
+    comparePublishedCalls(calls, locatedCalls(replay.graph), []);
+    comparePublishedCalls(calls, locatedCalls((await fixture.run('cold')).graph), []);
+  }
+});
+
+it('rechecks guarded field reads after a conditional clear under each null mode', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-guarded-read-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fixture = await createFileResultsFixture(
+    root,
+    {
+      'tsconfig.json': fieldNullMode('loose'),
+      'models.ts': `export class Base {read(){return 1}}
+export class Child extends Base {override read(){return 2}}
+export interface Row {field?:Base|undefined|null;other?:Base}`,
+      'app.ts': `import {Base, Child as Narrow, Row} from './models.js'
+class Child extends Base {override read(){return 3}}
+export function nested(x:Row,c:boolean,d:boolean,b:Base){if(x.field instanceof Narrow){if(c)x.field=undefined;if(x.field)return x.field.read()}}
+export function condition(x:Row,c:boolean,d:boolean,b:Base){if(x.field instanceof Narrow){if(c)x.field=undefined;return x.field&&x.field.read()}}
+export function alternate(x:Row,c:boolean,d:boolean,b:Base){if(x.field instanceof Narrow){if(c)x.field=undefined;return x.field?x.field.read():0}}
+export function negative(x:Row,c:boolean,d:boolean,b:Base){if(x.field instanceof Narrow){if(c)x.field=undefined;if(!x.field)return;return x.field.read()}}
+export function optional(x:Row,c:boolean,d:boolean,b:Base){if(x.field instanceof Narrow){if(c)delete x.field;if(x.field!==undefined)return x.field.read()}}
+export function nil(x:Row,c:boolean,d:boolean,b:Base){if(x.field instanceof Narrow){if(c)x.field=null;if(x.field!==null)return x.field.read()}}
+export function nullable(x:Row,c:boolean,d:boolean,b:Base){if(x.field instanceof Narrow){if(c)x.field=null;if(x.field!=null)return x.field.read()}}
+export function opposite(x:Row,c:boolean,d:boolean,b:Base){if(x.field instanceof Narrow){if(c)x.field=undefined;if(d)x.field=b;else if(x.field)return x.field.read()}}
+export function double(x:Row,c:boolean,d:boolean,b:Base){if(x.field instanceof Narrow){if(c)x.field=undefined;if(d)x.field=undefined;if(x.field)return x.field.read()}}
+export function assigned(x:Row,c:boolean,d:boolean,b:Base){if(x.field instanceof Narrow){if(c)x.field=undefined;x.field=b;if(x.field)return x.field.read()}}
+export function different(x:Row,c:boolean,d:boolean,b:Base){if(x.field instanceof Narrow){if(c)x.field=b;if(x.field)return x.field.read()}}
+export function direct(x:Row,c:boolean,d:boolean,b:Base){if(x.field instanceof Narrow){if(c)x.field=undefined;return x.field?.read()}}`,
+    },
+    bundledParseWorker,
+  );
+  const loose = arrayCallSites(compilerReport(fixture.repo));
+  assert.equal(loose.length, 12);
+  assert.ok(loose.every((site) => site.target === 'models.ts#1:19'));
+  comparePublishedCalls(loose, locatedCalls((await fixture.run('cold')).graph), []);
+  for (const mode of ['strict', 'exact', 'loose'] as const) {
+    fs.writeFileSync(path.join(fixture.repo, 'tsconfig.json'), fieldNullMode(mode));
+    const calls = arrayCallSites(compilerReport(fixture.repo));
+    assert.equal(calls.length, 12);
+    if (mode === 'loose') assert.deepEqual(calls, loose);
+    else assert.equal(calls.filter((site) => site.target === 'models.ts#2:33').length, 10);
+    const replay = await fixture.run('reuse');
+    assert.equal(replay.reparsedFileCount, 0);
+    assert.equal(replay.parseCacheHitFileCount, 2);
+    comparePublishedCalls(calls, locatedCalls(replay.graph), []);
+    comparePublishedCalls(calls, locatedCalls((await fixture.run('cold')).graph), []);
+  }
+});
+
+it('preserves earlier clears across calls and both continuing branches', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-prior-clear-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fixture = await createFileResultsFixture(
+    root,
+    {
+      'tsconfig.json': fieldNullMode('strict'),
+      'models.ts': `export class Base {read(){return 1}}
+export class Child extends Base {override read(){return 2}}
+export interface Row {field?:Base|undefined|null;other?:Base}`,
+      'app.ts': `import {Base,Row} from './models.js'
+export function twice(x:Row,y:Row,b:Base,c:boolean){x.field=undefined;x.field?.read();return x.field?.read()}
+export function logged(x:Row,y:Row,b:Base,c:boolean){x.field=undefined;b.read();return x.field?.read()}
+export function joined(x:Row,y:Row,b:Base,c:boolean){if(c)x.field=undefined;else x.field=undefined;return x.field?.read()}
+export function braces(x:Row,y:Row,b:Base,c:boolean){if(c){x.field=undefined}else{delete x.field}return x.field?.read()}
+export function deleted(x:Row,y:Row,b:Base,c:boolean){delete x.field;b.read();return x.field?.read()}
+export function nulled(x:Row,y:Row,b:Base,c:boolean){x.field=null;b.read();return x.field?.read()}
+export function bothNil(x:Row,y:Row,b:Base,c:boolean){if(c)x.field=null;else x.field=null;return x.field?.read()}
+export function prior(x:Row,y:Row,b:Base,c:boolean){x.field=undefined;const z=1;b.read();return x.field?.read()}
+export function later(x:Row,y:Row,b:Base,c:boolean){x.field=undefined;b.read();const z=2;return x.field?.read()}
+export function shadow(x:Row,y:Row,b:Base,c:boolean){if(c)x.field=undefined;else{const x=y;x.field=undefined}return x.field?.read()}
+export function possible(x:Row,y:Row,b:Base,c:boolean){if(c)x.field=undefined;else x.field=b;return x.field?.read()}
+export function replacement(x:Row,y:Row,b:Base,c:boolean){x.field=undefined;x.field=b;return x.field?.read()}
+export function root(x:Row,y:Row,b:Base,c:boolean){x.field=undefined;x=y;return x.field?.read()}
+export function immediate(x:Row,y:Row,b:Base,c:boolean){x.field=undefined;(()=>{x.field=b})();return x.field?.read()}
+export function writer(x:Row,y:Row,b:Base,c:boolean){x.field=undefined;(function(){x.field=b})() ;return x.field?.read()}
+export function literal(x:Row,y:Row,b:Base,c:boolean){x.field=undefined;x["field"]=b;return x.field?.read()}
+export function namedUndefined(x:Row,y:Row,b:Base,c:boolean){x.field=b;b.read();return x.field?.read()}
+export function changed(x:Row,y:Row,b:Base,c:boolean){if(c){x.field=undefined;x.field=b}else delete x.field;return x.field?.read()}
+export function other(x:Row,y:Row,b:Base,c:boolean){x.field=undefined;return y.field?.read()}
+export function otherGuard(x:Row,y:Row,b:Base,c:boolean){if(c)x.field=undefined;else y.field=undefined;return x.field?.read()}
+export function computed(x:Row,y:Row,b:Base,c:boolean){if(c)x.field=undefined;else delete x["field"];return x.field?.read()}
+export function moved(x:Row,y:Row,b:Base,c:boolean){x.field=undefined;let keep=x.field=b;return x.field?.read()}
+export function between(x:Row,y:Row,b:Base,c:boolean){if(c)x.field=undefined;else x.field=b;b.read();return x.field?.read()}
+export function oneSide(x:Row,y:Row,b:Base,c:boolean){if(c)x.field=undefined;b.read();return x.field?.read()}
+export function anew(x:Row,y:Row,b:Base,c:boolean){x.field=undefined;b.read();x.field=b;return x.field?.read()}`,
+    },
+    bundledParseWorker,
+  );
+  const rejected = [
+    'app.ts:2:79 TS2339',
+    'app.ts:2:102 TS2339',
+    'app.ts:3:96 TS2339',
+    'app.ts:4:115 TS2339',
+    'app.ts:5:113 TS2339',
+    'app.ts:6:94 TS2339',
+    'app.ts:7:91 TS2339',
+    'app.ts:8:106 TS2339',
+    'app.ts:9:105 TS2339',
+    'app.ts:10:105 TS2339',
+  ];
+  const strict = arrayCallSites(compilerReport(fixture.repo, rejected));
+  assert.equal(strict.length, 27);
+  comparePublishedCalls(strict, locatedCalls((await fixture.run('cold')).graph), []);
+  for (const mode of ['loose', 'exact'] as const) {
+    fs.writeFileSync(path.join(fixture.repo, 'tsconfig.json'), fieldNullMode(mode));
+    const calls = arrayCallSites(compilerReport(fixture.repo, mode === 'loose' ? [] : rejected));
+    if (mode === 'exact') assert.deepEqual(calls, strict);
+    else assert.equal(calls.length, 37);
+    const replay = await fixture.run('reuse');
+    assert.equal(replay.reparsedFileCount, 0);
+    assert.equal(replay.parseCacheHitFileCount, 2);
+    comparePublishedCalls(calls, locatedCalls(replay.graph), []);
+    comparePublishedCalls(calls, locatedCalls((await fixture.run('cold')).graph), []);
+  }
+});
+
+it('mixed nullish clears must exclude both values in the declared read type', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-mixed-clear-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fixture = await createFileResultsFixture(
+    root,
+    {
+      'tsconfig.json': fieldNullMode('loose'),
+      'models.ts': `export class Base {read(){return 1}}
+export class Child extends Base {override read(){return 2}}
+export interface Row {field?:Base|undefined|null;other?:Base}
+export class Nullable { get field(): Base|null { return null } set field(v:Base|null|undefined){} }
+export class Optional { get field(): Base|undefined { return undefined } set field(v:Base|null|undefined){} }`,
+      'app.ts': `import {Base,Child as Narrow,Row,Nullable,Optional} from './models.js'
+export function mixed(x:Row,y:Row,b:Base,c:boolean){if(c)x.field=null;else x.field=undefined;return x.field?.read()}
+export function reverse(x:Row,y:Row,b:Base,c:boolean){if(c)x.field=undefined;else x.field=null;return x.field?.read()}
+export function removed(x:Row,y:Row,b:Base,c:boolean){if(c)delete x.field;else x.field=null;return x.field?.read()}
+export function dropped(x:Row,y:Row,b:Base,c:boolean){if(c)x.field=null;else delete x.field;return x.field?.read()}
+export function other(x:Row,y:Row,b:Base,c:boolean){if(c)x.field=null;else y.field=undefined;return x.field?.read()}
+export function ordinary(x:Row,y:Row,b:Base,c:boolean){if(c)x.field=null;else x.field=b;return x.field?.read()}
+export function earlier(x:Row,y:Row,b:Base,c:boolean){if(c)x.field=null;else x.field=undefined;b.read();return x.field?.read()}
+export function one(x:Row,y:Row,b:Base,c:boolean){if(c)x.field=undefined;b.read();return x.field?.read()}
+export function restore(x:Row,y:Row,b:Base,c:boolean){if(c)x.field=null;else x.field=undefined;x.field=b;return x.field?.read()}
+export function opposite(x:Row,y:Row,b:Base,c:boolean){if(c)x.field=null;else x.field=b;b.read();return x.field?.read()}
+export function guarded(x:Row,y:Row,b:Base,c:boolean){if(x.field instanceof Narrow){if(c)x.field=null;else x.field=undefined;return x.field?.read()}}
+export function child(x:Row,y:Row,b:Base,c:boolean){if(x.field instanceof Narrow){if(c)x.field=null;b.read();return x.field?.read()}}
+export function getterNull(x:Nullable,c:boolean){if(c)x.field=null;else x.field=undefined;return x.field?.read()}
+export function getterUndefined(x:Optional,c:boolean){if(c)x.field=undefined;else x.field=null;return x.field?.read()}`,
+    },
+    bundledParseWorker,
+  );
+  const rejected = [
+    'app.ts:2:109 TS2339',
+    'app.ts:3:111 TS2339',
+    'app.ts:4:108 TS2339',
+    'app.ts:5:108 TS2339',
+    'app.ts:8:120 TS2339',
+    'app.ts:12:141 TS2339',
+  ];
+  const loose = arrayCallSites(compilerReport(fixture.repo));
+  assert.equal(loose.length, 18);
+  comparePublishedCalls(loose, locatedCalls((await fixture.run('cold')).graph), []);
+  for (const mode of ['strict', 'exact'] as const) {
+    fs.writeFileSync(path.join(fixture.repo, 'tsconfig.json'), fieldNullMode(mode));
+    const calls = arrayCallSites(compilerReport(fixture.repo, rejected));
+    assert.equal(calls.length, 12);
+    assert.deepEqual(
+      calls.filter((site) => site.target === 'models.ts#2:33').map((site) => site.caller),
+      ['app.ts#13:7'],
+    );
+    const replay = await fixture.run('reuse');
+    assert.equal(replay.reparsedFileCount, 0);
+    assert.equal(replay.parseCacheHitFileCount, 2);
+    comparePublishedCalls(calls, locatedCalls(replay.graph), []);
+    comparePublishedCalls(calls, locatedCalls((await fixture.run('cold')).graph), []);
+  }
+});
+
+it('keeps an earlier clear across direct tests and literal calls', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-prior-read-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fixture = await createFileResultsFixture(
+    root,
+    {
+      'tsconfig.json': fieldNullMode('strict'),
+      'models.ts': `export class Base {read(){return 1} mark(value:unknown){return value}}
+export class Child extends Base {override read(){return 2}}
+export interface Row {field?:Base|undefined|null;other?:Base}`,
+      'app.ts': `import {Base,Row} from './models.js'
+export function tested(x:Row,y:Row,b:Base,c:boolean){x.field=undefined;if(x.field)return x.field.read()}
+export function nested(x:Row,y:Row,b:Base,c:boolean){x.field=undefined;if(c)return x.field?.read()}
+export function block(x:Row,y:Row,b:Base,c:boolean){delete x.field;if(c){return x.field?.read()}}
+export function otherArm(x:Row,y:Row,b:Base,c:boolean){x.field=null;if(c)return;else return x.field?.read()}
+export function literal(x:Row,y:Row,b:Base,c:boolean){x.field=undefined;b.mark('x');return x.field?.read()}
+export function again(x:Row,y:Row,b:Base,c:boolean){x.field=undefined;b.mark(1);b.mark(2);return x.field?.read()}
+export function replaced(x:Row,y:Row,b:Base,c:boolean){x.field=undefined;b.mark(x.field=b);return x.field?.read()}
+export function move(x:Row,y:Row,b:Base,c:boolean){x.field=undefined;if(x=y)return x.field?.read()}
+export function same(x:Row,y:Row,b:Base,c:boolean){x.field=undefined;if(c){const x=y;return x.field?.read()}}
+export function side(x:Row,y:Row,b:Base,c:boolean){x.field=undefined;if(c){x.field=b;return x.field?.read()}}
+export function different(x:Row,y:Row,b:Base,c:boolean){x.field=undefined;b.mark('x');return y.field?.read()}
+export function restored(x:Row,y:Row,b:Base,c:boolean){x.field=undefined;b.mark('x');x.field=b;return x.field?.read()}
+export function third(x:Row,y:Row,b:Base,c:boolean){if(c)x.field=null;b.mark(null);return x.field?.read()}
+export function assignment(x:Row,y:Row,b:Base,c:boolean){x.field=undefined;if(x.field=b)return x.field?.read()}`,
+    },
+    bundledParseWorker,
+  );
+  const calls = arrayCallSites(
+    compilerReport(fixture.repo, [
+      'app.ts:2:97 TS2339',
+      'app.ts:3:92 TS2339',
+      'app.ts:4:89 TS2339',
+      'app.ts:5:101 TS2339',
+      'app.ts:6:100 TS2339',
+      'app.ts:7:106 TS2339',
+    ]),
+  );
+  assert.equal(calls.length, 15);
+  comparePublishedCalls(calls, locatedCalls((await fixture.run('cold')).graph), []);
+  fs.writeFileSync(path.join(fixture.repo, 'tsconfig.json'), fieldNullMode('loose'));
+  const loose = arrayCallSites(compilerReport(fixture.repo));
+  assert.equal(loose.length, 21);
+  const replay = await fixture.run('reuse');
+  assert.equal(replay.reparsedFileCount, 0);
+  assert.equal(replay.parseCacheHitFileCount, 2);
+  comparePublishedCalls(loose, locatedCalls(replay.graph), []);
+  comparePublishedCalls(loose, locatedCalls((await fixture.run('cold')).graph), []);
+});
+
+it('replays JavaScript null modes after checked record declarations are cached', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-js-record-modes-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fixture = await createFileResultsFixture(
+    root,
+    {
+      'tsconfig.json': fieldNullMode('loose', true),
+      'model.js': `export class Base { read() { return 1 } }
+export class Child extends Base { read() { return 2 } }
+export class Store {
+  /** @type {Base | undefined} */
+  field
+}`,
+      'app.js': `import { Base, Child as Narrow } from './model.js'
+class Child extends Base { read(){ return 0 } }
+/** @typedef {{field?:Base|null|undefined}} Box */
+/** @typedef {{field?:Base[]}} List */
+/** @typedef {{row:{field?:Base}}} Outer */
+/** @param {Box} x */
+export function direct(x){x.field=undefined;return x.field?.read()}
+/** @param {Box} x @param {boolean} c */
+export function conditional(x,c){if(x.field instanceof Narrow){if(c)x.field=undefined;return x.field?.read()}}
+/** @param {Box} x @param {boolean} c */
+export function present(x,c){if(x.field instanceof Narrow){if(c)x.field=null;if(x.field)return x.field.read()}}
+/** @param {Box} x */
+export function removed(x){delete x.field;return x.field?.read()}
+/** @param {List} x */
+export function indexed(x){delete x.field;return x.field?.[0].read()}
+/** @param {Outer} x */
+export function nested(x){delete x.row.field;return x.row.field?.read()}
+/** @param {Box} x */
+export function normal(x){return x.field?.read()}
+/** @param {Box} x @param {boolean} c */
+export function mixed(x,c){if(c)x.field=null;else delete x.field;return x.field?.read()}
+/** @param {Box} x */
+export function changed(x){if(x.field instanceof Child)return x.field.read()}`,
+    },
+    bundledParseWorker,
+  );
+  const loose = arrayCallSites(compilerReport(fixture.repo));
+  assert.equal(loose.length, 9);
+  assert.equal(loose.filter((site) => site.target === 'model.js#1:20').length, 8);
+  comparePublishedCalls(loose, locatedCalls((await fixture.run('cold')).graph), []);
+  const rejected = [
+    'app.js:7:60 TS2339',
+    'app.js:13:58 TS2339',
+    'app.js:15:62 TS2339',
+    'app.js:17:65 TS2339',
+    'app.js:21:81 TS2339',
+  ];
+  for (const mode of ['strict', 'exact', 'loose'] as const) {
+    fs.writeFileSync(path.join(fixture.repo, 'tsconfig.json'), fieldNullMode(mode, true));
+    const calls = arrayCallSites(compilerReport(fixture.repo, mode === 'loose' ? [] : rejected));
+    if (mode === 'loose') assert.deepEqual(calls, loose);
+    else {
+      assert.equal(calls.length, 4);
+      assert.equal(calls.filter((site) => site.target === 'model.js#2:34').length, 2);
+    }
+    const replay = await fixture.run('reuse');
+    assert.equal(replay.reparsedFileCount, 0);
+    assert.equal(replay.parseCacheHitFileCount, 2);
+    comparePublishedCalls(calls, locatedCalls(replay.graph), []);
+    comparePublishedCalls(calls, locatedCalls((await fixture.run('cold')).graph), []);
+  }
+});
+
+it('preserves type arguments and nullable generic fields at the call site', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-generic-field-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fixture = await createFileResultsFixture(
+    root,
+    {
+      'tsconfig.json': fieldNullMode('strict'),
+      'models.ts': `export class Base {read(){return 1}}
+export class Child extends Base {override read(){return 2}}
+export type Row<T> = {field?:T|undefined|null;other?:T}
+export type Plain<T> = {field:T;other?:T}
+export type Optional<T> = {field?:T}
+export type Mixed<T> = {field?:T|undefined|null; other:Base}
+export type Fixed<T> = {field?:Base;other?:T}
+export interface Handle<T>{field?:T|undefined|null;other?:T}
+export class Generic<T>{field?:T|null|undefined}
+export class Right {read(){return 9}}
+export type Back<T> = {field?:null|undefined|T}
+export type Cell<T> = {field:T}
+export interface Input<T> {field:T}
+export class Held<T> {field!:T}
+export type MixedCell<T> = {field:T|undefined}`,
+      'app.ts': `import { Base, Cell, Input, Held, MixedCell, Back, Child as Narrow, Row, Plain, Optional, Mixed, Fixed, Generic, Handle, Right } from './models.js'
+class Child extends Base {override read(){return 3}}
+class T { read(){return 6} }
+export function direct(x:Plain<Base>){return x.field.read()}
+export function opt(x:Optional<Base>){return x.field?.read()}
+export function req(x:Mixed<Base>){return x.field?.read()}
+export function other(x:Mixed<Right>){return x.other.read()}
+export function generic(x:Generic<Base>){return x.field?.read()}
+export function iface(x:Handle<Base>){return x.field?.read()}
+export function fixed(x:Fixed<Right>){return x.field?.read()}
+export function target(x:Fixed<Right>){return x.other?.read()}
+export function shadow(x:Optional<Base>){class Base{read(){return 0}}return x.field?.read()}
+export function explicit(x:Row<Base>){return x.field?.read()}
+export function nested(x:Row<Base>){if(x.field instanceof Narrow)return x.field.read()}
+export function cond(x:Row<Base>, c:boolean){if(x.field instanceof Narrow){if(c)x.field=undefined;return x.field?.read()}}
+export function clear(x:Row<Base>){x.field=undefined;return x.field?.read()}
+export function absent(x:Row<Base>){delete x.field;return x.field?.read()}
+export function changed(x:Row<Base>, b:Base){if(x.field instanceof Narrow){x.field=b;return x.field?.read()}}
+export function applied(x:Row<Base|undefined>){return x.field?.read()}
+export function reversed(x:Back<Base>){return x.field?.read()}
+export function narrowed(x:Handle<Base>){if(x.field instanceof Narrow)return x.field.read()}
+export function assigned(x:Row<Base>,b:Base, c:boolean){if(x.field instanceof Narrow){if(c)x.field=b;return x.field?.read()}}
+export function object(x:Optional<Right>){return x.field?.read()}
+export function present(x:Row<Base>){if(!x.field)return;return x.field.read()}
+export function stale(x:Row<Base>){x.field=undefined;const y=x.field;return y?.read()}
+export function missing(x:Row<unknown>){return x.field?.read()}
+export function primitive(x:Optional<number>){return x.field?.read()}
+export function shadowType<Base>(x:Optional<Base>){return x.field?.read()}
+export function otherArm(x:Optional<Base|number>){return x.field?.read()}
+export function clearBranch(x:Row<Base>, c:boolean){if(x.field instanceof Narrow){if(c)x.field=undefined;if(x.field)return x.field.read()}}
+export function nullBranch(x:Row<Base>, c:boolean){if(x.field instanceof Narrow){if(c)x.field=null;if(x.field!==null)return x.field.read()}}
+export function hold(x:Cell<Base|null>, c:boolean){if(x.field instanceof Narrow){if(c)x.field=null;return x.field?.read()}}
+export function accept(x:Input<Base|undefined>, c:boolean){if(x.field instanceof Narrow){if(c)x.field=undefined;return x.field?.read()}}
+export function stored(x:Held<Base|null>, c:boolean){if(x.field instanceof Narrow){if(c)x.field=null;return x.field?.read()}}
+export function optionalArgument(x:Optional<Base|null>, c:boolean){if(x.field instanceof Narrow){if(c)x.field=null;return x.field?.read()}}
+export function directClear(x:Cell<Base|null>){x.field=null;return x.field?.read()}
+export function inputClear(x:Input<Base|undefined>){x.field=undefined;return x.field?.read()}
+export function storeClear(x:Held<Base|null>){x.field=null;return x.field?.read()}
+export function mixedClear(x:MixedCell<Base|null>, c:boolean){if(c)x.field=null;else x.field=undefined;return x.field?.read()}
+export function unionClear(x:Cell<Base|null|undefined>, c:boolean){if(c)x.field=null;else x.field=undefined;return x.field?.read()}
+export function optionalClear(x:Optional<Base|null>, c:boolean){if(c)x.field=null;else delete x.field;return x.field?.read()}
+export function saved(x:Row<Base>){const y=x.field;return y?.read()}
+export function kept(x:Row<Base>){if(x.field instanceof Narrow){const y=x.field;return y.read()}}
+export function snap(x:Handle<Base>){if(x.field instanceof Narrow){const y=x.field;x.field=undefined;return y?.read()}}
+export function earlier(x:Generic<Base>){if(x.field instanceof Narrow){const y=x.field;return y?.read()}}
+export function savedMember(x:MixedCell<Base|null>,c:boolean){if(x.field instanceof Narrow){if(c)x.field=null;const y=x.field;return y?.read()}}
+export function savedType(x:Cell<Base|undefined>,c:boolean){if(x.field instanceof Narrow){if(c)x.field=undefined;const y=x.field;return y?.read()}}
+export function savedControl(x:MixedCell<Base|null>){x.field=null;const y=x.field;return y?.read()}
+export function savedAbsent(x:Optional<Base>){delete x.field;const y=x.field;return y?.read()}
+export function savedInput(x:Input<Base|undefined>){x.field=undefined;const y=x.field;return y?.read()}
+export function savedOther(x:Optional<Right>){const y=x.field;return y?.read()}
+export function invalid(x:Row<unknown>){const y=x.field;return y?.read()}
+export function ambiguous(x:Optional<Base|number>){const y=x.field;return y?.read()}`,
+    },
+    bundledParseWorker,
+  );
+  const rejected = [
+    'app.ts:26:56 TS2339',
+    'app.ts:27:62 TS2339',
+    'app.ts:28:67 TS2339',
+    'app.ts:29:66 TS2339',
+    'app.ts:52:66 TS2339',
+    'app.ts:53:77 TS2339',
+  ];
+  const cleared = [
+    'app.ts:16:69 TS2339',
+    'app.ts:17:67 TS2339',
+    'app.ts:25:79 TS2339',
+    ...rejected,
+    'app.ts:36:76 TS2339',
+    'app.ts:37:86 TS2339',
+    'app.ts:38:75 TS2339',
+    'app.ts:39:119 TS2339',
+    'app.ts:40:124 TS2339',
+    'app.ts:41:118 TS2339',
+    'app.ts:48:92 TS2339',
+    'app.ts:49:87 TS2339',
+    'app.ts:50:96 TS2339',
+  ];
+  const strict = arrayCallSites(compilerReport(fixture.repo, cleared));
+  assert.equal(strict.length, 32);
+  assert.equal(strict.filter((site) => site.target === 'models.ts#2:33').length, 14);
+  assert.equal(strict.filter((site) => site.target === 'models.ts#10:20').length, 3);
+  comparePublishedCalls(strict, locatedCalls((await fixture.run('cold')).graph), []);
+  for (const mode of ['loose', 'exact'] as const) {
+    fs.writeFileSync(path.join(fixture.repo, 'tsconfig.json'), fieldNullMode(mode));
+    const calls = arrayCallSites(
+      compilerReport(fixture.repo, mode === 'loose' ? rejected : cleared),
+    );
+    if (mode === 'exact') assert.deepEqual(calls, strict);
+    else {
+      assert.equal(calls.length, 44);
+      assert.equal(calls.filter((site) => site.target === 'models.ts#2:33').length, 5);
+    }
+    const replay = await fixture.run('reuse');
+    assert.equal(replay.reparsedFileCount, 0);
+    assert.equal(replay.parseCacheHitFileCount, 2);
+    comparePublishedCalls(calls, locatedCalls(replay.graph), []);
+    comparePublishedCalls(calls, locatedCalls((await fixture.run('cold')).graph), []);
+  }
+});
+
+it('projects nested generic field arguments to the declared method owner', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-nested-fields-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fixture = await createFileResultsFixture(
+    root,
+    {
+      'tsconfig.json': fieldNullMode('exact'),
+      'models.ts': `export class Base {read(){return 1}}
+export class Child extends Base {override read(){return 2}}
+export class Service<T> {read(){return 3} get(value:T){return value}}
+export class Other<T> {different(){return 4}}
+export type Row<T> = {field?:T|undefined|null}
+export interface Box<T> {field:T}
+export class Fixed<T> {field!:T}
+export type Pair<T> = {field?:T; backup?:T}
+export interface Readable<T> {read():T}`,
+      'app.ts': `import { Base, Child, Service as Container, Other, Row, Box, Fixed, Pair, Readable } from './models.js'
+import * as Model from './models.js'
+class Service<T> {read(){return 5}}
+function read(){return 8}
+export function simple(x:Row<Container<Child>>){return x.field?.read()}
+export function saved(x:Row<Container<Child>>){const y=x.field;return y?.read()}
+export function argument(x:Box<Container<Child>|undefined>){return x.field?.read()}
+export function called(x:Box<Container<Child>|undefined>){const y=x.field;return y?.read()}
+export function known(x:Fixed<Container<Child>|null>){return x.field?.read()}
+export function snapshot(x:Fixed<Container<Child>|null>){const y=x.field;return y?.read()}
+export function qualified(x:Row<Model.Service<Child>>){return x.field?.read()}
+export function other(x:Pair<Model.Service<Child>>){const y=x.backup;return y?.read()}
+export function shadow(x:Row<Service<Child>>){return x.field?.read()}
+export function nested(x:Row<Container<Container<Child>>>){return x.field?.read()}
+export function broad(x:Row<Container<unknown>>){return x.field?.read()}
+export function direct(x:Row<Readable<Child>>){return x.field?.read()}
+export function savedDirect(x:Row<Readable<Child>>){const y=x.field;return y?.read()}
+export function ambiguous(x:Row<Container<Base>|Other<Base>>){return x.field?.read()}
+export function ambiguousSaved(x:Row<Container<Base>|Other<Base>>){const y=x.field;return y?.read()}
+export function unsupported(x:Row<Other<Child>>){return x.field?.read()}
+export function array(x:Row<Container<Child>[]>){return x.field?.read()}
+export function cleared(x:Box<Container<Child>|undefined>){x.field=undefined;return x.field?.read()}
+export function captured(x:Box<Container<Child>|undefined>){const y=x.field;x.field=undefined;return y?.read()}
+export class Primary { use(x:Row<Model.Service<Child>>){return x.field?.read()} }
+export class Secondary { use(x:Row<Service<Child>>){const y=x.field;return y?.read()} }
+export class WithBounds { use(x:Row<Model.Readable<Child>>){const y=x.field;return y?.read()} }
+export class Decoy { read(){return 9} use(x:Row<Model.Service<Child>>){const y=x.field;return y?.read()} }
+export function plainQualified(x:Box<Model.Service<Child>>){const y=x.field;return y.read()}
+export function argumentName(x:Row<Container<Model.Child>>){const y=x.field;return y?.read()}
+export function bothNames(x:Row<Model.Service<Model.Child>>){const y=x.field;return y?.read()}
+export function localShadow(x:Row<Model.Service<Child>>){class Service<T>{read(){return 7}}const y=x.field;return y?.read()}
+export function guarded(x:Row<Model.Service<Child>>){const y=x.field;if(y)return y.read()}
+export function missing(x:Row<Model.Other<Child>>){const y=x.field;return y?.read()}
+export namespace Local {export class Service<T> { read(){return 6} }}
+export function namespaced(x:Row<Local.Service<Child>>){const y=x.field;return y?.read()}
+export function localDirect(x:Row<Local.Service<Child>>){return x.field?.read()}
+export function localDifferent(x:Row<Model.Service<Child>>){type Service<T>=Other<T>;const y=x.field;return y?.read()}
+export function localValue(x:Row<Model.Service<Child>>){const Model={Service};const y=x.field;return y?.read()}
+export function unknown(x:Row<Model.Missing<Child>>){const y=x.field;return y?.read()}`,
+    },
+    bundledParseWorker,
+  );
+  const rejected = [
+    'app.ts:18:78 TS2339',
+    'app.ts:19:93 TS2339',
+    'app.ts:20:65 TS2339',
+    'app.ts:21:65 TS2339',
+    'app.ts:33:77 TS2339',
+    'app.ts:39:36 TS2694',
+  ];
+  for (const mode of ['exact', 'loose'] as const) {
+    const exact = mode === 'exact';
+    if (!exact) fs.writeFileSync(path.join(fixture.repo, 'tsconfig.json'), fieldNullMode(mode));
+    const { counts, pipeline } = await compareProject(
+      fixture.repo,
+      { workerPoolSize: 1 },
+      exact ? [...rejected, 'app.ts:22:93 TS2339'] : rejected,
+    );
+    assert.equal(counts.CALLS, exact ? 27 : 28);
+    assert.equal(counts.REJECTED_CALLS, exact ? 6 : 5);
+    assert.equal(counts.TYPE_PARAMETER_USES, 8);
+    const replay = await fixture.run(exact ? 'cold' : 'reuse');
+    if (!exact) {
+      assert.equal(replay.reparsedFileCount, 0);
+      assert.equal(replay.parseCacheHitFileCount, 2);
+    }
+    comparePublishedCalls(locatedCalls(pipeline.graph), locatedCalls(replay.graph), []);
+    assert.deepEqual(
+      Array.from(replay.graph.iterRelationshipsByType('CALLS'))
+        .filter((edge) => edge.sourceId.startsWith('Method:'))
+        .map((edge) => edge.sourceId + ' -> ' + edge.targetId)
+        .sort(),
+      [
+        'Method:app.ts:Decoy.use#1 -> Method:models.ts:Service.read#0',
+        'Method:app.ts:Primary.use#1 -> Method:models.ts:Service.read#0',
+        'Method:app.ts:Secondary.use#1 -> Method:app.ts:Service.read#0',
+        'Method:app.ts:WithBounds.use#1 -> Method:models.ts:Readable.read#0',
+      ],
+    );
+  }
+});
+
+it('tracks optional calls from saved fields independently of the returned member', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-saved-receiver-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fixture = await createFileResultsFixture(
+    root,
+    {
+      'tsconfig.json': fieldNullMode('strict'),
+      'models.ts': `export class Base { info(){return 1} }
+export class Child extends Base { override info(){return 2} }
+export class Other { info(){return 3} }
+export class Result<T> { result!:T; read():T{return this.result} }
+export interface Reader<T> {read():T}
+export class Unrelated { value!:string }
+export type Row<T> = {field?:T|undefined|null}
+export class Holder { optional?:Result<Child> }`,
+      'app.ts': `import { Base, Child as From, Other, Result, Reader, Unrelated } from './models.js'
+import * as Model from './models.js'
+class Child {info(){return 4}}
+function info(){return 9}
+import { Holder, Row } from './models.js'
+export function saved(x:Row<Result<From>>){const y=x.field;return y?.read().info()}
+export function held(x:Holder){const y=x.optional;return y?.read().info()}
+export function qualified(x:Row<Model.Result<Model.Child>>){const y=x.field;return y?.read().info()}
+export function local(x:Row<Result<Child>>){const y=x.field;return y?.read().info()}
+export function contract(x:Row<Reader<From>>){const y=x.field;return y?.read().info()}
+export function afterWrite(x:Row<Result<From>>){const y=x.field;x.field=null;return y?.read().info()}
+export function bad(x:Row<Result<Unrelated>>){const y=x.field;return y?.read().info()}
+export function both(x:Row<Result<From>>){const y=x.field;return y?.read()?.info()}
+export function spaced(x:Row<Result<From>>){const y=x.field;return y /*a*/ ?. read () . info ()}
+export function wrapped(x:Row<Result<From>>){const y=x.field;return (y)?.read().info()}
+export function nonNull(x:Row<Result<From>>){const y=x.field;return y!.read().info()}
+export class Caller { use(x:Row<Result<From>>){const y=x.field;return y?.read().info()} }
+export class Consumer { use(x:Row<Result<Child>>){const y=x.field;return y?.read().info()} }
+export function wrongPrimitive(x:Row<Result<string>>){const y=x.field;return y?.read().info()}
+export function declared(x:Row<Model.Result<Child>>){const y=x.field;return y?.read().info()}
+export function before(x:Row<Result<From>>){const y=x.field;const a=y?.read().info();return [a,y?.read().info()]}
+export function split(x:Row<Result<From>>){const y=x.field;return y?.read()
+  .info()}
+export function argOptional(x:Row<Result<From>>){const y=x.field;return y?.read?.().info()}
+export function grouped(x:Row<Result<From>>){const y=x.field;return (y?.read())?.info()}`,
+    },
+    bundledParseWorker,
+  );
+  const rejected = ['app.ts:12:79 TS2339', 'app.ts:19:87 TS2339'];
+  for (const mode of ['strict', 'loose'] as const) {
+    if (mode === 'loose')
+      fs.writeFileSync(path.join(fixture.repo, 'tsconfig.json'), fieldNullMode(mode));
+    const { counts, pipeline } = await compareProject(
+      fixture.repo,
+      { workerPoolSize: 1 },
+      rejected,
+    );
+    assert.equal(counts.CALLS, 38);
+    const pass = await fixture.run(mode === 'strict' ? 'cold' : 'reuse');
+    if (mode === 'loose') {
+      assert.equal(pass.parseCacheHitFileCount, 2);
+      assert.equal(pass.reparsedFileCount, 0);
+    }
+    comparePublishedCalls(locatedCalls(pipeline.graph), locatedCalls(pass.graph), []);
+  }
+});
+
+it('selects generic method returns after optional receiver checks', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-generic-receivers-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fixture = await createFileResultsFixture(
+    root,
+    {
+      'tsconfig.json': fieldNullMode('strict'),
+      'models.ts': `export class Base { info(){return 1} }
+export class Child extends Base { override info(){return 2} }
+export class Other { info(){return 3} }
+export class Result<T> { result!:T; read():T{return this.result} }
+export interface Reader<T> {read():T}
+export class Unrelated { value!:string }`,
+      'app.ts': `import { Base, Child as From, Other, Result, Reader, Unrelated } from './models.js'
+import * as Model from './models.js'
+class Child {info(){return 4}}
+function info(){return 9}
+export function plain(x:Result<From>){return x.read().info()}
+export function nullable(x:Result<From>|undefined){return x?.read().info()}
+export function nullOnly(x:Result<From>|null){return x?.read().info()}
+export function both(x:Result<From>|undefined|null){return x?.read().info()}
+export function qualified(x:Model.Result<Model.Child>|null){return x?.read().info()}
+export function local(x:Model.Result<Child>|undefined){return x?.read().info()}
+export function other(x:Result<Other>|undefined){return x?.read().info()}
+export class Caller { use(x:Result<From>|undefined){return x?.read().info()} }
+export class Consumer { use(x:Result<Child>|null){return x?.read().info()} }
+export function contract(x:Reader<From>|null){return x?.read().info()}
+export function member(x:Reader<Model.Child>|undefined){return x?.read().info()}
+export function opposite(x:null|Result<Base>){return x?.read().info()}
+export function wrong(x:Result<Unrelated>|null){return x?.read().info()}
+export function primitive(x:Result<string>|null){return x?.read().info()}
+export function reassigned(x:Result<From>|undefined){x=undefined;return x?.read().info()}`,
+    },
+    bundledParseWorker,
+  );
+  const rejected = ['app.ts:17:65 TS2339', 'app.ts:18:66 TS2339'];
+  const { counts, pipeline } = await compareProject(fixture.repo, { workerPoolSize: 1 }, [
+    ...rejected,
+    'app.ts:19:75 TS2339',
+  ]);
+  assert.equal(counts.CALLS, 26);
+  const cold = await fixture.run('cold');
+  comparePublishedCalls(locatedCalls(pipeline.graph), locatedCalls(cold.graph), []);
+  fs.writeFileSync(path.join(fixture.repo, 'tsconfig.json'), fieldNullMode('loose'));
+  const loose = await compareProject(fixture.repo, { workerPoolSize: 1 }, rejected);
+  assert.equal(loose.counts.CALLS, 28);
+  const replay = await fixture.run('reuse');
+  assert.equal(replay.parseCacheHitFileCount, 2);
+  assert.equal(replay.reparsedFileCount, 0);
+  comparePublishedCalls(locatedCalls(loose.pipeline.graph), locatedCalls(replay.graph), []);
 });
 
 it('rechecks optional mapped tuples when the caller changes strict null checks', async (t) => {

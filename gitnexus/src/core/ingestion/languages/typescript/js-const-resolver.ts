@@ -69,8 +69,6 @@ import {
   type RepoConstants,
 } from '../../route-extractors/constant-resolver.js';
 
-export { dottedNameOf, parseJsConstOperands };
-
 export type {
   ImportBinding,
   ModuleConstants,

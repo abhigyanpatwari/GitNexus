@@ -16,7 +16,8 @@
  * Pure given the input nodes. No I/O, no globals.
  */
 
-import { rangesEqual, type Capture, type CaptureMatch, type NameClaim } from 'gitnexus-shared';
+import { rangesEqual } from 'gitnexus-shared/scope-resolution/scope-tree.js';
+import { type Capture, type CaptureMatch, type NameClaim } from 'gitnexus-shared';
 import type { NamedTree } from '../../utils/named-tree.js';
 import {
   FUNCTION_NODE_TYPES,

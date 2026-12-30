@@ -6,6 +6,7 @@ import { unwrapTransparentReceiver } from '../../utils/call-analysis.js';
 import { decodeStringLiteral } from '../../utils/ecmascript-literals.js';
 import {
   canonicalTypeScriptName,
+  stringMethodName,
   constAssertionOperand,
   templatePieceText,
   unwrapLiteral,
@@ -196,6 +197,8 @@ export type ArgumentEvidence =
   | { deferredTemplate: true }
   | { templateObject: true }
   | { fields: [string, string][] }
+  /** Complete literal keys for a write, with no evidence for overload selection. */
+  | { assignedKeys: string[] }
   | { parameters: number }
   | {
       spread: string | null;
@@ -209,6 +212,33 @@ export type ArgumentCompatibility = boolean | 'assignable' | undefined;
 export type CallEvidence = Record<string, (ArgumentEvidence | null)[]>;
 
 export { sourceRangeKey as callRangeKey } from '../../utils/ast-helpers.js';
+
+function visitFieldWrites(arg: ArgumentEvidence | null, visit: (key: string | null) => void) {
+  if (!arg || typeof arg !== 'object') return false;
+  if ('fields' in arg) {
+    for (const [field] of arg.fields) visit(stringMethodName(field));
+  } else if ('assignedKeys' in arg) {
+    for (const key of arg.assignedKeys) visit(key);
+  } else return false;
+  return true;
+}
+
+/** A spread or unresolved computed key may overwrite any member. */
+export function visitMutatedKeys(
+  name: string,
+  args: CallEvidence[string] | undefined,
+  visit: (key: string | null) => void,
+) {
+  if (name !== 'assign' && name !== 'defineProperties') {
+    const prop = args?.[1];
+    const value = typeof prop === 'string' ? literalValue(prop) : undefined;
+    return visit(typeof value === 'string' ? stringMethodName(value) : null);
+  }
+  if (!args) return visit(null);
+  for (let i = 1; i < args.length; i++) {
+    if (!visitFieldWrites(args[i], visit)) return visit(null);
+  }
+}
 
 /** Only record a fresh object when every key and value type is known. */
 function objectEvidence(
@@ -339,7 +369,7 @@ export function openArraySpread(value: SyntaxNode): ArgumentEvidence | undefined
 
 // An inline array contributes individual positions. Its elements widen
 // unless the source explicitly preserves their literal types.
-function arraySpread(
+export function arraySpread(
   array: SyntaxNode,
   mode: 'inline' | 'const' | 'open',
   asserted?: string,
@@ -458,6 +488,16 @@ export function literalValue(spelling: string): string | number | bigint | boole
     return decodeStringLiteral(spelling) ?? undefined;
   if (spelling === 'true' || spelling === 'false') return spelling === 'true';
   return numericLiteralValue(spelling);
+}
+
+/** Canonical spelling keeps equal numeric and escaped string literals
+ * comparable, while separating the number, bigint and string domains. */
+export function literalResultSpelling(spelling: string) {
+  if (spelling.length > 4096) return;
+  const value = literalValue(spelling);
+  if (value === undefined || (typeof value === 'number' && !Number.isFinite(value))) return;
+  if (typeof value === 'bigint') return String(value) + 'n';
+  return JSON.stringify(value);
 }
 
 export function isLiteralParameter(type: string): boolean {

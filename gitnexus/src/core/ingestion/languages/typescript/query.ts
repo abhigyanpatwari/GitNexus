@@ -1446,8 +1446,8 @@ ${computedMethodKeyQuery}
 ;; patterns — never combined in \`[...]\` (tree-sitter 0.21 drops alternation
 ;; siblings around predicates). Destructuring shorthand is a different node
 ;; (\`shorthand_property_identifier_pattern\`), so \`const { a } = o\` cannot
-;; match; string/computed keys carry no \`property_identifier\` and register
-;; without a dispatch key.
+;; match. The shared property assignment query below captures literal and
+;; computed keys separately, with dispatch limited to a proven receiver.
 (pair
   key: (property_identifier) @reference.property-key
   value: (identifier) @reference.name @reference.value-ref)
@@ -1493,9 +1493,6 @@ ${typeReferencePatterns}
 (type_alias_declaration value: ${namedTypeReference})
 (type_alias_declaration value: (generic_type name: ${namedTypeReference}))
 `;
-
-// Include JSX patterns in the value-reference dispatchability contract.
-export { TSX_JSX_QUERY_SUFFIX };
 
 let _tsParser: Parser | null = null;
 let _tsxParser: Parser | null = null;

@@ -4,8 +4,6 @@ import { isLexicalDeclaration } from '../javascript/lexical-declarations.js';
 import { legacyNumericPropertyValue } from '../javascript/numeric-properties.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 
-export { isArrayElementIndex } from '../../utils/ecmascript-literals.js';
-
 /** Skip only whitespace and comments recognized by the grammar. */
 export function afterTrivia(root: SyntaxNode, source: string, at: number) {
   while (at < source.length) {
@@ -65,6 +63,22 @@ export function primitiveInitializerType(value: SyntaxNode | null) {
   if (value.type === 'true' || value.type === 'false') return 'boolean';
 }
 
+// Both typed grammars can parse the last component of `v as N.T.U` as a
+// value read. Grouping and optional access both end the asserted type.
+export function assertionTypeTail(node: SyntaxNode | null | undefined) {
+  if (node?.type !== 'as_expression' && node?.type !== 'satisfies_expression') return;
+  const member = node.parent;
+  if (
+    member?.type !== 'member_expression' ||
+    member.hasError ||
+    member.childForFieldName('optional_chain') ||
+    node.lastNamedChild?.type !== 'nested_type_identifier'
+  )
+    return;
+  const tail = member.childForFieldName('property');
+  if (tail?.type === 'property_identifier') return tail;
+}
+
 /** Read a qualified name for heritage clauses and value aliases. Decode
  * identifier escapes in each component and ignore trivia around dots. */
 export function qualifiedHeritageName(node: SyntaxNode): string | undefined {
@@ -81,7 +95,9 @@ export function qualifiedHeritageName(node: SyntaxNode): string | undefined {
     current?.type === 'nested_type_identifier' ||
     current?.type === 'nested_identifier'
   ) {
-    const member = current.childForFieldName('property') ?? current.childForFieldName('name');
+    // In a nested type query the property field can point into the object.
+    // The final named child belongs to this segment of the path.
+    const member = current.lastNamedChild;
     if (!member || !['type_identifier', 'property_identifier', 'identifier'].includes(member.type))
       return undefined;
     parts.push(canonicalTypeScriptName(member.text));
@@ -173,13 +189,16 @@ export const literalPropertyKeyQuery = `[${literalKeys}]`;
 
 // Keep one flat choice. Nested choices lose the literal alternatives in the grammar.
 export const methodPropertyKeyQuery = `[${literalKeys}
-  (member_expression object: (identifier) property: (property_identifier))]`;
+  (member_expression object: [(identifier) (parenthesized_expression)] property: (property_identifier))
+  (subscript_expression object: [(identifier) (parenthesized_expression)]
+    index: [(string) (template_string) (parenthesized_expression)])]`;
 
 // A computed call can share the normal member capture once the lexical pass
 // proves the value of its key. Other computed reads stay with index projection.
 const computedMethod = `(subscript_expression
-  object: (identifier) @reference.receiver
-  index: (identifier) @reference.name @computed.key)`;
+  object: [(identifier) (this) (super) (new_expression)] @reference.receiver
+  index: [(identifier) (parenthesized_expression)
+    (member_expression object: (identifier) property: (property_identifier))] @reference.name @computed.key)`;
 export const computedMethodKeyQuery = `(call_expression
   function: [${computedMethod} (parenthesized_expression ${computedMethod})]) @reference.call.member`;
 
@@ -281,6 +300,12 @@ export function unwrapLiteral(node: SyntaxNode | null): SyntaxNode | null {
     node = node.namedChildren.find((child) => child.type !== 'comment') ?? null;
   }
   return node;
+}
+
+/** Reserve only keys that the lexical write pass can evaluate later. */
+export function isLexicalPropertyKey(index: SyntaxNode | null) {
+  const operand = unwrapLiteral(index);
+  return operand?.type === 'identifier' || operand?.type === 'ternary_expression';
 }
 
 /** A leading sign is its own syntax node and can be separated from the operand by trivia. */
@@ -568,12 +593,28 @@ export function isSymbolShadowed(
 }
 
 /** Canonical `[Symbol.<name>]` key for ECMAScript well-known symbols, or undefined. */
-export function wellKnownSymbolMethodName(node: SyntaxNode | null): string | undefined {
-  node = unwrapLiteral(node);
-  if (node?.type !== 'member_expression') return undefined;
-  const object = node.childForFieldName('object');
-  const property = node.childForFieldName('property');
-  const name = property?.type === 'property_identifier' && canonicalTypeScriptName(property.text);
+export function wellKnownSymbolMethodName(
+  node: SyntaxNode | null,
+  context: 'property' | 'typed-initializer' = 'property',
+): string | undefined {
+  const access = unwrapLiteral(node);
+  if (access?.type !== 'member_expression' && access?.type !== 'subscript_expression') return;
+  const receiver = access.childForFieldName('object');
+  // A literal read is precise at the use, on object methods and with an
+  // exact annotation. Class members require the direct Symbol.name spelling.
+  if (
+    (access.type === 'subscript_expression' || receiver?.type === 'parenthesized_expression') &&
+    context === 'property' &&
+    node?.parent?.type !== 'subscript_expression' &&
+    !(node?.type === 'computed_property_name' && node.parent?.parent?.type === 'object')
+  )
+    return;
+  const object = unwrapLiteral(receiver);
+  const property = access.childForFieldName('property');
+  const name =
+    property?.type === 'property_identifier'
+      ? canonicalTypeScriptName(property.text)
+      : literalMethodName(access.childForFieldName('index'));
   if (
     object?.type !== 'identifier' ||
     canonicalTypeScriptName(object.text) !== 'Symbol' ||
@@ -590,7 +631,10 @@ export function methodPropertyName(node: SyntaxNode | null, filePath?: string): 
   if (node?.type === 'property_identifier' || node?.type === 'private_property_identifier')
     return node.text.includes('\\') ? canonicalTypeScriptName(node.text) : undefined;
   const key = literalMethodName(node, filePath);
-  if (key === undefined) return wellKnownSymbolMethodName(node);
+  return key === undefined ? wellKnownSymbolMethodName(node) : stringMethodName(key);
+}
+
+export function stringMethodName(key: string) {
   // String keys can spell a private name or a well-known symbol. Retain bracket
   // notation for those strings, including strings that themselves spell this encoding.
   return key.startsWith('#') || key.startsWith('[Symbol.') || key.startsWith('["')

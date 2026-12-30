@@ -369,6 +369,9 @@ export type ReceiverMemberResolution =
   | {
       readonly kind: 'resolved';
       readonly definition: SymbolDefinition;
+      /** When reading a member produces a different callable, check the
+       * dispatch side on the member and emit the call to the callable. */
+      readonly dispatchMember?: SymbolDefinition;
       /** A selected member's result may be declared outside its receiver's scope. */
       readonly resultType?: { readonly spelling: string; readonly scope: ScopeId };
     }
@@ -1042,6 +1045,13 @@ export interface ScopeResolver {
       readonly resolutionConfig?: unknown;
     },
   ) => void;
+
+  /** Select callable operands once their imported declarations are known.
+   * Replacements belong to this resolution run. Leave cached captures intact. */
+  readonly refineCallableFlow?: (
+    file: ParsedFile,
+    scopes: ScopeResolutionIndexes,
+  ) => ParsedFile['callableFlowSites'];
 
   /** Refine ambiguous expressions once their imported declarations are known.
    * Return replacements for the current resolution run; extraction snapshots stay reusable. */

@@ -848,13 +848,37 @@ export interface ScopeLookupPolicy {
   readonly skipFromChildren?: boolean;
   /** Child execution is deferred, so source order in parents cannot imply a TDZ. */
   readonly deferParentActivation?: boolean;
+  /** Shared construction ranges for receivers proven to denote the same
+   * instance within one execution scope. */
+  readonly callableReceiverAliases?: Readonly<Record<string, Range>>;
+  /** A closure can expose a different assignment on each invocation.
+   * Only the matching local access follows the parent's write order. */
+  readonly callableMemberInvocation?: Readonly<
+    Record<
+      string,
+      readonly {
+        /** Capturing a local copy can change the spelling in the caller. */
+        readonly qualifiedName: string;
+        readonly at: Range;
+        readonly source: Range;
+      }[]
+    >
+  >;
   /** Callable writes in source order, grouped by local binding name. Reads
    *  within an assignment see the prior value. A conditional write invalidates
    *  that value without proving a replacement. Reads inside a deferred scope
    *  follow that scope's own writes. Only an enclosing scope's final write
    *  marked reachesDeferredReads can supply a value across the boundary. */
   readonly callableWrites?: Readonly<
-    Record<string, readonly (Range & { readonly reachesDeferredReads?: true })[]>
+    Record<
+      string,
+      readonly (Range & {
+        readonly reachesDeferredReads?: true;
+        /** Repeated invocations that store the same proven value use one source
+         * for callable propagation while retaining distinct activation ranges. */
+        readonly sameValueAs?: Range;
+      })[]
+    >
   >;
   /** True when this scope owns its receiver as a class-level (static) reference
    *  to its enclosing class rather than an unbound call-site receiver. */

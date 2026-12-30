@@ -1,9 +1,11 @@
+import { soleBindingDefinition } from 'gitnexus-shared/scope-resolution/name-claims.js';
 import type { ParsedFile, ReferenceSite, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
-import { indexTopLevelExportsByName, makeScopeId, soleBindingDefinition } from 'gitnexus-shared';
+import { indexTopLevelExportsByName, makeScopeId } from 'gitnexus-shared';
 import { sourceRangeKey } from '../../utils/ast-helpers.js';
 import { canonicalModuleExportName, canonicalTypeScriptName } from './identifiers.js';
 import { declarationScope } from './module-kind.js';
+import { rememberExportedType } from './merge-bindings.js';
 import type { ReceiverFacts } from './awaited.js';
 import type { ConditionalEsmExports } from '../../ts-js-export-marker.js';
 import {
@@ -50,7 +52,8 @@ function markChangedExports(
 ) {
   const names = writes === 'dynamic' ? undefined : new Set(writes);
   for (const [name, def] of exports) {
-    if (def.type !== 'Function' || def.independentExport === name) continue;
+    if ((def.type !== 'Function' && def.type !== 'Class') || def.independentExport === name)
+      continue;
     if (names && !names.has(canonicalTypeScriptName(def.qualifiedName))) continue;
     // A snapshot and a live export can share the identical declaration ID.
     const live = { ...def };
@@ -248,13 +251,15 @@ export function typescriptModuleExports(parsed: ParsedFile): ReadonlyMap<string,
     ? definitions.filter((def) => !isErasedDeclaration(def))
     : definitions;
   const exports = publishedNames(values, aliases?.values, !!scope?.defaultWrappers);
-  const writes = scope?.returnedCallables?.moduleWrites;
-  if (writes && !scope.commonJs) markChangedExports(exports, writes);
   if (erased.length || aliases?.types.length) {
     for (const [name, def] of publishedNames(erased, aliases?.types)) {
-      if (!exports.has(name)) exports.set(name, { ...def, typeOnlyExports: [name] });
+      const value = exports.get(name);
+      if (!value) exports.set(name, { ...def, typeOnlyExports: [name] });
+      else if (name !== DEFAULT_EXPORT_NAME) rememberExportedType(value, def);
     }
   }
+  const writes = scope?.returnedCallables?.moduleWrites;
+  if (writes && !scope.commonJs) markChangedExports(exports, writes);
   // TS2595 forbids a named import of a class published via "export = ClassName".
   const assigned = scope?.assignedExport;
   if (assigned && exports.get(assigned)?.type === 'Class') exports.delete(assigned);

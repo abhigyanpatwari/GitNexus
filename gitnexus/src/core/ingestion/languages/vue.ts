@@ -131,6 +131,7 @@ export const vueProvider = defineLanguage({
   },
   variableExtractor: createVariableExtractor(typescriptVariableConfig),
   shouldSkipDefinitionCapture: typescriptProvider.shouldSkipDefinitionCapture,
+  isAssignmentOwnerShadowed: typescriptProvider.isAssignmentOwnerShadowed,
   classExtractor: vueClassExtractor,
   resolveContainerTypeOwner: resolveTsJsContainerTypeOwner,
   resolveDetachedOwnerName: typescriptProvider.resolveDetachedOwnerName,

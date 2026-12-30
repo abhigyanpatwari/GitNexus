@@ -1,6 +1,8 @@
+import { rangesEqual } from 'gitnexus-shared/scope-resolution/scope-tree.js';
+import { soleBindingDefinition } from 'gitnexus-shared/scope-resolution/name-claims.js';
 import {
   makeScopeId,
-  soleBindingDefinition,
+  rangesOverlap,
   type BindingRef,
   type CallResultAssignmentSite,
   type CallableFlowSite,
@@ -31,9 +33,11 @@ import {
   inspectOwnedReceiver,
   findReceiverTypeBinding,
   typeParameterAt,
+  lookupBindingsAt,
   lookupNameClaim,
 } from '../../scope-resolution/scope/walkers.js';
 import { assignedMember } from '../../scope-resolution/passes/callable-value-flow.js';
+import { expressionNameBinding } from './unbound-callables.js';
 import { producerTypeRef } from '../../scope-resolution/passes/imported-return-types.js';
 import { narrowOverloadCandidates } from '../../scope-resolution/passes/overload-narrowing.js';
 import {
@@ -51,6 +55,7 @@ import {
 } from '../../heritage-substitutions.js';
 import { isCallableFieldDefinition } from './callable-fields.js';
 import {
+  isGetter,
   recordPrototypeWrite,
   unchangedPrototypePrefix,
   hasPrototypeWrite,
@@ -68,7 +73,11 @@ import {
   publishedImportMember,
   publishedNamespaceMember,
 } from '../../scope-resolution/scope/published-namespace-member.js';
-import { decodeReceiverChain, hasRejectedIndexOperand } from '../../utils/receiver-chain-codec.js';
+import {
+  decodeReceiverChain,
+  encodeReceiverChain,
+  hasRejectedIndexOperand,
+} from '../../utils/receiver-chain-codec.js';
 import { sourceRangeKey } from '../../utils/ast-helpers.js';
 import {
   allowsImplicitAny,
@@ -87,6 +96,8 @@ import {
   receiverTypeIsOutOfScope,
   bindConstructorAliases,
   literalConstructorOwner,
+  namespaceSource,
+  immutableValueSource,
   publishedClassValue,
 } from './class-values.js';
 import {
@@ -97,16 +108,17 @@ import {
   isLiteralParameter,
   isTypeKeyword,
   literalValue,
+  visitMutatedKeys,
   primitiveAlternatives,
   type ArgumentCompatibility,
   type ArgumentEvidence,
   type CallEvidence,
 } from './argument-evidence.js';
-import { declarationScope } from './module-kind.js';
+import { declarationScope, memberShape } from './module-kind.js';
 import { resolveCommonJsMember } from './cjs-export-receiver.js';
-import { immutableAliasTarget, literalValueKey } from './callable-aliases.js';
+import { immutableAliasTarget, literalValueKey, originalCallable } from './callable-aliases.js';
 import { canonicalTypeScriptName, staticGetterKey } from './identifiers.js';
-import { assignmentAt } from './receiver-guards.js';
+import { assignmentAt, MAX_TESTS_PER_RECEIVER } from './receiver-guards.js';
 import { MAX_CHAIN_DEPTH } from '../../utils/call-analysis.js';
 import { syntaxOffsets, withoutTypeComments } from '../../utils/type-parameters.js';
 import {
@@ -118,7 +130,7 @@ import {
   signatureElement,
   uniqueDeclaration,
 } from './index-signatures.js';
-import { constrainedParameterAt } from './index-operand.js';
+import { constrainedParameterAt, indexedPropertyName } from './index-operand.js';
 import { isReadonlySequence, isWrittenTuple, tupleElements } from './tuple-elements.js';
 import {
   ARRAY_APPLICATION,
@@ -136,7 +148,10 @@ import {
   annotatedObjectScope,
   constructorEvidence,
   directReceiverOwner,
+  receiverClassForType,
+  prototypeMethod,
   documentedMethodRejection,
+  guardedCallBinding,
   importedConstructionResults,
   methodAccess,
   isProjectedCall,
@@ -149,9 +164,11 @@ import {
 import {
   INTERSECTION_LIMIT,
   functionFamily,
+  interfaceSiblings,
   projectionDeclarations,
   projectionWorkspace,
 } from './projection-declarations.js';
+import { registerInstanceWrite } from './union-receiver.js';
 import { isChangedModuleValue, wrappedCallTargets } from './module-exports.js';
 import {
   destructuredArgument,
@@ -195,7 +212,7 @@ type AssignmentUse = {
 const usesByAssignment = new WeakMap<CallResultAssignmentSite, AssignmentUse>();
 const freeOverloadNames = new WeakMap<
   ScopeResolutionIndexes['scopeTree'],
-  { names: ReadonlySet<string>; hasSignatures: boolean }
+  { names: ReadonlySet<string>; hasSignatures: boolean; checked?: ReadonlySet<string> }
 >();
 // Receiver substitutions are available after MRO construction. The provider
 // installs this lookup alongside selfResult to avoid a dependency cycle.
@@ -203,14 +220,10 @@ type ClassParameter = typeof import('./generic-results.js').appliedClassParamete
 type MethodArgument = typeof import('./generic-results.js').primitiveMethodArgument;
 const methodOverloads = new WeakMap<
   ScopeResolutionIndexes['scopeTree'],
-  Pick<
-    OverloadFamilies,
-    'methodOwners' | 'constructed' | 'contracts' | 'checkedMethods' | 'symbolMethods'
-  > & {
+  Pick<OverloadFamilies, 'methodOwners' | 'constructed' | 'contracts' | 'checkedMethods'> & {
     classParameter?: ClassParameter;
     methodArgument?: MethodArgument;
     argumentSources?: WeakMap<ReferenceSite, [number, ReferenceSite][]>;
-    assignedSources?: WeakMap<Range, MemberSource | null>;
   }
 >();
 
@@ -234,15 +247,14 @@ function isNullish(type: string): boolean {
 
 type FunctionNames = { functionIds: Set<string>; functionNames: Set<string> };
 type OverloadFamilies = FunctionNames & {
-  // JSDoc overloads need argument evidence. Their result belongs to the
-  // selected comment, not to a same-name function's implementation.
+  // Both JSDoc overloads and unannotated generic factories need the selected
+  // call before a result is known. Include their imported aliases here.
   documented?: FunctionNames;
   namespaceNames?: ReadonlySet<string>;
   methodOwners: Map<string, Set<string>>;
   checkedMethods: Set<string>;
   constructed: Map<string, Set<string>>;
   contracts: Set<SymbolDefinition>;
-  symbolMethods?: SymbolDefinition[];
 };
 
 function registerFunction(family: FunctionNames, def: SymbolDefinition) {
@@ -269,6 +281,10 @@ function typedCallableField(def: SymbolDefinition) {
   return !!def.parameterTypes?.length && isCallableFieldDefinition(def);
 }
 
+function inferredMethodResult(method: SymbolDefinition) {
+  return method.untypedReturnKind === 'unknown' && !!method.returnType;
+}
+
 function collectMethodOwner(
   def: SymbolDefinition,
   firstOwner: Map<string, SymbolDefinition>,
@@ -276,7 +292,7 @@ function collectMethodOwner(
   bodies?: Readonly<Record<string, true>>,
 ): void {
   if (def.type !== 'Method' || !def.qualifiedName || !def.ownerId) return;
-  if ((def.untypedReturnKind === 'unknown' && def.returnType) || typedRestMethod(def)) {
+  if (inferredMethodResult(def) || typedRestMethod(def)) {
     const key = simpleQualifiedName(def);
     if (key) addResultOwner(constructed, key, def.ownerId);
   } else if ((def.returnType || typedCallableField(def)) && checksMethodSignature(def)) {
@@ -319,6 +335,7 @@ function collectLocalOverloads(
   file: ParsedFile,
   families: OverloadFamilies,
   imported: ReturnType<typeof importedConstructionResults>,
+  indexes: ScopeResolutionIndexes,
 ): boolean {
   const firstOwner = new Map<string, SymbolDefinition>();
   const channel = declarationScope(file.captureSideChannel);
@@ -330,13 +347,10 @@ function collectLocalOverloads(
       // Keep declarations with a known return type in the same lookup as
       // overloads. Only the selected declaration can supply a receiver.
       else if (def.returnType || imported?.has(def.nodeId)) registerFunction(families, def);
-      else if (documentedSignatures(def, channel)) {
+      else if (documentedSignatures(def, channel) || fixedFactorySource(def, indexes)) {
         families.documented ??= { functionIds: new Set(), functionNames: new Set() };
         registerFunction(families.documented, def);
       }
-    } else if (def.literalMemberName?.startsWith('[Symbol.')) {
-      families.symbolMethods ??= [];
-      families.symbolMethods.push(def);
     }
     collectMethodOwner(def, firstOwner, families, bodies);
   }
@@ -360,17 +374,20 @@ function indexOverloadFamilies(files: readonly ParsedFile[], indexes: ScopeResol
   const imported = importedConstructionResults(indexes);
   let hasSignatures = false;
   for (const file of files) {
-    if (collectLocalOverloads(file, families, imported)) hasSignatures = true;
+    if (collectLocalOverloads(file, families, imported, indexes)) hasSignatures = true;
   }
   // Plain return annotations need the same result bindings as overloads,
   // but a second callable lookup is useful only if a signature exists.
-  freeOverloadNames.set(indexes.scopeTree, { names: families.functionNames, hasSignatures });
+  freeOverloadNames.set(indexes.scopeTree, {
+    names: families.functionNames,
+    hasSignatures,
+    checked: families.documented?.functionNames,
+  });
   methodOverloads.set(indexes.scopeTree, {
     methodOwners: families.methodOwners,
     checkedMethods: families.checkedMethods,
     constructed: families.constructed,
     contracts: families.contracts,
-    symbolMethods: families.symbolMethods,
   });
   if (families.functionIds.size || families.documented) {
     for (const bindings of indexes.bindings.values()) collectFunctionNames(bindings, families);
@@ -432,7 +449,7 @@ function invalidConstructor(
   const channel = declarationScope(file.captureSideChannel);
   if (!channel || site.explicitReceiver) return false;
   const literal =
-    channel.literalValues && site.rawQualifiedName
+    (channel.literalValues || channel.valueAliases) && site.rawQualifiedName
       ? literalConstructorOwner(site.rawQualifiedName, site.inScope, indexes, site.atRange, file)
       : undefined;
   const owner = literal ?? chainedReceiverOwner(site, indexes);
@@ -451,41 +468,50 @@ function invalidConstructor(
   return true;
 }
 
-/** Only a rejected construction requires another look at the receiver sites.
- * Match a declaration by the end of its initializer, never by a local spelling. */
+/** A stored receiver starts at the declarator, the construction at new.
+ * Match their shared end position in the declaring scope, never by spelling. */
+function constructionSource(
+  file: ParsedFile,
+  calls: ReadonlyMap<string, ReferenceSite>,
+  indexes: ScopeResolutionIndexes,
+) {
+  const channel = declarationScope(file.captureSideChannel);
+  const ends = new Map<string, ReferenceSite>();
+  for (const site of calls.values()) {
+    const { endLine, endCol } = site.atRange;
+    ends.set(site.inScope + '#' + endLine + ':' + endCol, site);
+  }
+  return (site: ReferenceSite) => {
+    if (!calls.size || !site.explicitReceiver) return;
+    const direct = receiverProducer(site, calls, channel?.wrappedReceiverCalls);
+    if (direct) return direct;
+    const binding = findReceiverTypeBinding(site.inScope, site.explicitReceiver.name, indexes, {
+      purpose: 'value',
+      position: site.atRange,
+    });
+    const write = assignmentAt(
+      channel?.receiverGuards,
+      site.nameRange,
+      binding,
+      file.filePath,
+      indexes,
+    );
+    if (write?.construction) return calls.get(callRangeKey(write.construction));
+    if (binding?.source !== 'constructor-inferred' || !binding.bindingRange) return;
+    const { endLine, endCol } = binding.bindingRange;
+    return ends.get(binding.declaredAtScope + '#' + endLine + ':' + endCol);
+  };
+}
+
 function linkInvalidConstructors(
   file: ParsedFile,
   rejected: Map<string, ReferenceSite>,
   indexes: ScopeResolutionIndexes,
 ) {
-  const channel = declarationScope(file.captureSideChannel);
-  const wrapped = channel?.wrappedReceiverCalls;
-  const ends = new Map<string, ReferenceSite>();
-  for (const site of rejected.values()) {
-    const { endLine, endCol } = site.atRange;
-    ends.set(site.inScope + '#' + endLine + ':' + endCol, site);
-  }
+  const source = constructionSource(file, rejected, indexes);
   for (const site of file.referenceSites) {
     if (site.kind !== 'call' || !site.explicitReceiver) continue;
-    let producer = receiverProducer(site, rejected, wrapped);
-    if (!producer) {
-      const binding = findReceiverTypeBinding(site.inScope, site.explicitReceiver.name, indexes, {
-        purpose: 'value',
-        position: site.atRange,
-      });
-      const write = assignmentAt(
-        channel?.receiverGuards,
-        site.nameRange,
-        binding,
-        file.filePath,
-        indexes,
-      );
-      if (write?.construction) producer = rejected.get(callRangeKey(write.construction));
-      else if (binding?.source === 'constructor-inferred' && binding.bindingRange) {
-        const { endLine, endCol } = binding.bindingRange;
-        producer = ends.get(binding.declaredAtScope + '#' + endLine + ':' + endCol);
-      }
-    }
+    const producer = source(site);
     if (producer) receiverCalls.set(site, producer);
   }
 }
@@ -508,7 +534,12 @@ function referenceCallMap(
 }
 
 function recordResultBase(site: ReferenceSite, indexes: ScopeResolutionIndexes) {
-  if (site.kind !== 'inherits' || site.heritageKind !== 'EXTENDS') return;
+  if (site.kind !== 'inherits') return;
+  // JavaScript records arguments on the runtime base only if its spelling
+  // matches @extends or @augments. A standalone tag is not a base.
+  const documented =
+    site.heritageKind === undefined && site.lookupPurpose === 'value' && site.typeArguments?.length;
+  if (site.heritageKind !== 'EXTENDS' && !documented) return;
   const scope = indexes.scopeTree.getScope(site.inScope);
   if (!scope) return;
   const previous = resultBases.get(scope);
@@ -571,20 +602,303 @@ function assignmentScopes(assignments: readonly CallResultAssignmentSite[]): Use
 }
 
 type MemberSource = Extract<CallableFlowSite, { kind: 'seed' | 'copy' }>;
-function recordMemberSource(fact: MemberSource, indexes: ScopeResolutionIndexes) {
+const memberSources = new WeakMap<
+  ScopeResolutionIndexes['scopeTree'],
+  WeakMap<Range, MemberSource | null>
+>();
+
+function memberWrite(fact: MemberSource, indexes: ScopeResolutionIndexes) {
   const target = fact.destination;
-  if (
-    target.expressionKind !== 'bound-member' ||
-    !target.qualifiedName ||
-    (fact.kind === 'seed' && target.qualifiedName === fact.targetQualifiedName)
-  )
+  if (target.expressionKind !== 'bound-member' || !target.qualifiedName) return;
+  return assignedMember(target.inScope, target.qualifiedName, indexes, target.atRange, true);
+}
+
+function memberInput(source: MemberSource) {
+  // A copy can cross lexical scopes. Resolve the value where it was
+  // read, even if the assignment takes effect under a local shadow.
+  const inScope = source.kind === 'seed' ? source.destination.inScope : source.source.inScope;
+  const targetName = source.kind === 'seed' ? source.targetName : source.source.name;
+  const targetQualifiedName =
+    source.kind === 'seed' ? source.targetQualifiedName : source.source.qualifiedName;
+  const targetRange = source.kind === 'seed' ? source.targetRange : source.source.atRange;
+  return { inScope, targetName, targetQualifiedName, targetRange };
+}
+
+// A present function is both truthy and non-nullish. A declared method
+// signature alone cannot rule out either fallback.
+function fallbackSource(source: MemberSource, indexes: ScopeResolutionIndexes) {
+  const { inScope, targetName, targetQualifiedName, targetRange } = memberInput(source);
+  if (!targetQualifiedName)
+    return assignedFunctionBinding(inScope, targetName, targetRange, indexes);
+}
+
+function assignedSource(
+  fact: MemberSource,
+  values: Map<Range, MemberSource | null>,
+  indexes: ScopeResolutionIndexes,
+) {
+  const { inScope, targetQualifiedName, targetRange } = memberInput(fact);
+  if (!targetQualifiedName) return fact;
+  const read = assignedMember(inScope, targetQualifiedName, indexes, targetRange);
+  return read ? (values.get(read) ?? null) : fact;
+}
+
+function mergeMemberSource(
+  fact: MemberSource,
+  write: Range,
+  values: Map<Range, MemberSource | null>,
+  indexes: ScopeResolutionIndexes,
+) {
+  const prior = values.get(write);
+  const source = assignedSource(fact, values, indexes);
+  if (prior === undefined) return source;
+  if (!prior || !source) return null;
+  // Alternatives must agree on the declaration, even for a member copy.
+  const def = fallbackSource(source, indexes);
+  return def && fallbackSource(prior, indexes)?.nodeId === def.nodeId ? prior : null;
+}
+
+function memberAssignments(
+  sites: readonly CallableFlowSite[],
+  guards: NonNullable<ReceiverFacts['memberFallbacks']>,
+  indexes: ScopeResolutionIndexes,
+) {
+  const values = new Map<Range, MemberSource | null>();
+  const guarded = new Map<Range, MemberSource[]>();
+  for (const fact of sites) {
+    if (fact.kind !== 'seed' && fact.kind !== 'copy') continue;
+    const write = memberWrite(fact, indexes);
+    if (!write) continue;
+    if (guards[sourceRangeKey(fact.destination.atRange)]) {
+      const terms = guarded.get(write) ?? [];
+      terms.push(fact);
+      guarded.set(write, terms);
+    } else {
+      values.set(write, mergeMemberSource(fact, write, values, indexes));
+    }
+  }
+  return { values, guarded };
+}
+
+type MemberTest = NonNullable<ReceiverFacts['memberFallbacks']>[string];
+type MemberGuard = Extract<MemberTest, { name: string }>;
+
+function constructionShape(
+  def: SymbolDefinition | undefined,
+  indexes: ScopeResolutionIndexes,
+  root = false,
+) {
+  const at = def?.declarationRange;
+  if (!def || !at) return;
+  const shape = projectionDeclarations(indexes)?.get(def.filePath)?.projections?.[
+    at.startLine + ':' + at.startCol
+  ];
+  // The path must reach a class without a base. An unresolved parent can
+  // still initialize the member or replace the constructed value.
+  if (shape?.kind === 'shape' && (root ? !shape.bases : shape.bases?.length === 1)) return shape;
+}
+
+function initializedFunction(
+  owner: SymbolDefinition,
+  value: string,
+  indexes: ScopeResolutionIndexes,
+) {
+  const scope = classScope(indexes, owner.nodeId)?.parent;
+  if (!scope || !owner.declarationRange || scope !== indexes.moduleScopes.get(owner.filePath))
+    return false;
+  const def = assignedFunctionBinding(scope, value, owner.declarationRange, indexes);
+  if (!def) return false;
+  const writes = projectionDeclarations(indexes)?.get(def.filePath)?.returnedCallables
+    ?.moduleWrites;
+  return writes !== 'dynamic' && !writes?.includes(def.qualifiedName);
+}
+
+function freshCallableMember(path: string[], name: string, indexes: ScopeResolutionIndexes) {
+  let initialized = false;
+  for (const [i, id] of path.entries()) {
+    const owner = indexes.defs.get(id);
+    const shape = constructionShape(owner, indexes, i === path.length - 1);
+    if (shape?.forwardsConstructor) continue;
+    if (!owner || !shape?.fieldInitializers) return false;
+    const value = shape.fieldInitializers[':' + name];
+    if (initialized || !value) continue;
+    if (value !== true && !initializedFunction(owner, value, indexes)) return false;
+    initialized = true;
+  }
+  return initialized || prototypeMethod(path, name, indexes);
+}
+
+function prototypeSource(
+  guard: MemberGuard,
+  destination: MemberSource['destination'],
+  indexes: ScopeResolutionIndexes,
+): MemberSource | undefined {
+  const [receiver, name, extra] = guard.name.split('.');
+  if (!guard.fresh || !receiver || !name || extra || guard.mode === 'stored') return;
+  const type = findReceiverTypeBinding(destination.inScope, receiver, indexes, {
+    purpose: 'value',
+    position: guard.read,
+  });
+  if (type?.source !== 'constructor-inferred') return;
+  const owner = receiverClassForType(type, indexes);
+  if (owner?.type !== 'Class') return;
+  const path = [owner.nodeId, ...indexes.methodDispatch.mroFor(owner.nodeId)];
+  if (path.length > INTERSECTION_LIMIT || !freshCallableMember(path, name, indexes)) return;
+  return {
+    kind: 'copy',
+    destination,
+    source: { ...destination, name, qualifiedName: guard.name, atRange: guard.read },
+  };
+}
+
+function interveningCall(
+  calls: readonly ReferenceSite[],
+  prior: Range,
+  guard: MemberGuard,
+  indexes: ScopeResolutionIndexes,
+) {
+  let low = 0,
+    high = calls.length;
+  const end = { startLine: prior.endLine, startCol: prior.endCol };
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (byPosition(calls[mid].atRange, end) < 0) low = mid + 1;
+    else high = mid;
+  }
+  const key = guard.name.slice(guard.name.indexOf('.'));
+  for (let i = low; i < calls.length; i++) {
+    const call = calls[i];
+    if (byPosition(call.atRange, guard.read) >= 0) break;
+    if (i - low >= MAX_TESTS_PER_RECEIVER) return true;
+    const name = call.explicitReceiver?.name;
+    if (!name || assignedMember(call.inScope, name + key, indexes, call.atRange) === prior)
+      return true;
+  }
+  return false;
+}
+
+function guardedMemberReader(
+  file: ParsedFile,
+  values: Map<Range, MemberSource | null>,
+  indexes: ScopeResolutionIndexes,
+) {
+  let calls: ReferenceSite[] | undefined;
+  return (guard: MemberGuard, dest: MemberSource['destination']) => {
+    const prior = assignedMember(
+      dest.inScope,
+      guard.name,
+      indexes,
+      guard.read,
+      guard.mode === 'stored',
+    );
+    if (!prior) return prototypeSource(guard, dest, indexes) ?? null;
+    const source = values.get(prior);
+    if (!source) return null;
+    if (!fallbackSource(source, indexes)) return;
+    // Check the interval ending at the read, not at a later use of an alias.
+    calls ??= file.referenceSites
+      .filter((s) => s.kind === 'call' && s.callForm !== 'constructor')
+      .sort((a, b) => byPosition(a.atRange, b.atRange));
+    return interveningCall(calls, prior, guard, indexes) ? null : source;
+  };
+}
+
+function selectedFallback(
+  guard: Exclude<MemberTest, MemberGuard>,
+  terms: MemberSource[],
+  member: ReturnType<typeof guardedMemberReader>,
+  indexes: ScopeResolutionIndexes,
+  replacements: Map<CallableFlowSite, MemberSource | null>,
+) {
+  const dest = terms[0].destination;
+  for (const input of guard.requires) {
+    if (!input.name.includes('.')) {
+      if (!assignedFunctionBinding(dest.inScope, input.name, input.read, indexes)) return;
+    } else if (!member(input, dest)) return;
+  }
+  for (const term of terms) {
+    if (!rangesOverlap(memberInput(term).targetRange, guard.read)) replacements.set(term, null);
+  }
+}
+
+function priorMemberSource(
+  guard: MemberGuard,
+  terms: MemberSource[],
+  values: Map<Range, MemberSource | null>,
+  indexes: ScopeResolutionIndexes,
+  member: ReturnType<typeof guardedMemberReader>,
+) {
+  const dest = terms[0].destination;
+  if (guard.mode === 'opaque') return null;
+
+  if (!guard.name.includes('.')) {
+    // Resolve the actual initializer. A later fallback can then prove this
+    // stored member is still callable after the alias has changed.
+    if (assignedFunctionBinding(dest.inScope, guard.name, guard.read, indexes))
+      return {
+        kind: 'seed' as const,
+        destination: dest,
+        targetName: guard.name,
+        targetRange: guard.read,
+      };
     return;
-  const write = assignedMember(target.inScope, target.qualifiedName, indexes, target.atRange, true);
+  }
+  const source = member(guard, dest);
+  if (!source) return source;
+  // A truthy left side of && executes the assignment. A skipped write
+  // preserves the destination even if a different member guarded it.
+  if (guard.mode === 'assign-binding')
+    return terms.length === 1 && fallbackSource(terms[0], indexes) ? terms[0] : undefined;
+  if (guard.mode === 'assign') return;
+  if (guard.mode !== 'keep' || !dest.qualifiedName) return source;
+  const before = assignedMember(dest.inScope, dest.qualifiedName, indexes, dest.atRange);
+  if (before) return values.get(before) ?? null;
+  return guard.fresh && dest.qualifiedName === guard.name ? source : null;
+}
+
+export function refineMemberFallbacks(file: ParsedFile, indexes: ScopeResolutionIndexes) {
+  const guards = declarationScope(file.captureSideChannel)?.memberFallbacks;
+  if (!guards || !file.callableFlowSites) return;
+  const { values, guarded } = memberAssignments(file.callableFlowSites, guards, indexes);
+  const member = guardedMemberReader(file, values, indexes);
+  const replacements = new Map<CallableFlowSite, MemberSource | null>();
+  for (const [write, terms] of guarded) {
+    const dest = terms[0].destination;
+    const guard = guards[sourceRangeKey(dest.atRange)];
+    if ('requires' in guard) {
+      selectedFallback(guard, terms, member, indexes, replacements);
+      continue;
+    }
+    const source = priorMemberSource(guard, terms, values, indexes, member);
+    if (source === undefined) continue;
+    // Remember a proven assignment for later tests without rewriting its flow.
+    if (source === terms[0]) {
+      values.set(write, source);
+      continue;
+    }
+    for (const term of terms) replacements.set(term, null);
+    if (!source || (source.kind === 'seed' && source.destination.inScope !== dest.inScope))
+      continue;
+    const selected = { ...source, destination: dest };
+    values.set(write, selected);
+    replacements.set(terms[0], selected);
+  }
+  if (replacements.size)
+    return file.callableFlowSites.flatMap((site) =>
+      replacements.has(site) ? (replacements.get(site) ?? []) : site,
+    );
+}
+
+function recordMemberSource(fact: MemberSource, indexes: ScopeResolutionIndexes) {
+  if (fact.kind === 'seed' && fact.destination.qualifiedName === fact.targetQualifiedName) return;
+  const write = memberWrite(fact, indexes);
   if (!write) return;
   // A cached range can outlive its canonicalized flow sites. Compare sources only within this run.
-  const families = methodOverloads.get(indexes.scopeTree);
-  if (!families) return;
-  const assignedSources = (families.assignedSources ??= new WeakMap());
+  let assignedSources = memberSources.get(indexes.scopeTree);
+  if (!assignedSources) {
+    assignedSources = new WeakMap();
+    memberSources.set(indexes.scopeTree, assignedSources);
+  }
   // Alternative RHS values share a write. Leave the set to callable flow.
   const prior = assignedSources.get(write);
   assignedSources.set(write, prior === undefined || prior === fact ? fact : null);
@@ -598,7 +912,6 @@ function recordArgumentUse(
   usesByScope: UsesByScope,
   indexes: ScopeResolutionIndexes,
 ): void {
-  if (fact.kind === 'seed' || fact.kind === 'copy') return recordMemberSource(fact, indexes);
   if (
     fact.kind !== 'argument' ||
     (fact.source.expressionKind !== 'binding' && fact.source.expressionKind !== 'bound-member')
@@ -653,6 +966,11 @@ export function isTypedNamespaceFunction(def: SymbolDefinition) {
 }
 
 function publishedNamespaceFunction(site: ReferenceSite, indexes: ScopeResolutionIndexes) {
+  const def = publishedNamespaceValue(site, indexes);
+  if (def?.type === 'Function') return def;
+}
+
+function publishedNamespaceValue(site: ReferenceSite, indexes: ScopeResolutionIndexes) {
   const receiver = site.explicitReceiver?.name;
   if (!receiver || site.callForm !== 'member' || !indexes.moduleExports) return;
   const chain = site.receiverChain ? decodeReceiverChain(site.receiverChain) : undefined;
@@ -679,7 +997,7 @@ function publishedNamespaceFunction(site: ReferenceSite, indexes: ScopeResolutio
   }
   if (!target) return;
   const published = indexes.moduleExports.get(target, site.name);
-  if (!published?.typeOnly && published?.def.type === 'Function') return published.def;
+  if (!published?.typeOnly) return published?.def;
 }
 
 function importedNamespaceFactory(site: ReferenceSite, indexes: ScopeResolutionIndexes) {
@@ -712,8 +1030,85 @@ export const nestedLiteralTargets = new WeakMap<
     owner: { def: SymbolDefinition; declaredSpelling: string };
     /** Overload signatures require the graph's static member flags. */
     member?: ReceiverMemberResolution;
+    /** Captured implementation behind a Property. Null blocks stale registrations. */
+    savedFunction?: SymbolDefinition | null;
   }
 >();
+
+function staticReceiverClass(site: ReferenceSite, indexes: ScopeResolutionIndexes) {
+  const owner = inspectOwnedReceiver(site.inScope, 'this', indexes);
+  if (owner.kind === 'class-static')
+    return indexes.scopeTree.getParent(owner.scope.id)?.ownedDefs.find((d) => d.type === 'Class');
+  if (owner.kind !== 'none') return;
+  const binding = documentedThisReceiver(site, indexes);
+  const receiver = binding && declaredClassReceiver(binding, indexes);
+  if (receiver?.side === 'static') return receiver.owner;
+}
+
+// A named import and a namespace member can lead to the same initializer.
+// Verify the declaration range and exclude reassigned live bindings.
+function publishedHost(def: SymbolDefinition, indexes: ScopeResolutionIndexes) {
+  if (!def.nameRange) return;
+  const id = indexes.moduleScopes.get(def.filePath);
+  if (!id) return;
+  const type = indexes.scopeTree.getScope(id)?.typeBindings.get(def.qualifiedName);
+  if (
+    !type?.bindingRange ||
+    type.declaredAtScope !== id ||
+    !rangesOverlap(type.bindingRange, def.nameRange)
+  )
+    return;
+  const facts = projectionDeclarations(indexes)?.get(def.filePath);
+  const writes = facts?.returnedCallables?.moduleWrites;
+  if (writes === 'dynamic' || writes?.includes(def.qualifiedName)) return;
+  if (facts?.valueAliases?.[sourceRangeKey(type.bindingRange)] === type.rawName) return type;
+}
+
+function globalHost(type: TypeRef, indexes: ScopeResolutionIndexes, suffix = '') {
+  const root = type.rawName.split('.', 1)[0];
+  if (root !== 'Object' && root !== 'Reflect' && root !== 'globalThis') return;
+  const source = lookupNameClaim(type.declaredAtScope, root, indexes, {
+    purpose: 'value',
+    position: type.lookupPosition,
+  });
+  if (source.status === 'absent') return type.rawName.replace(/^globalThis\./u, '') + suffix;
+}
+
+function mutatorMethod(name: string, host?: string) {
+  if (name === 'defineProperty') return true;
+  if (name === 'set' || name === 'deleteProperty') return host !== 'Object';
+  return host !== 'Reflect' && (name === 'assign' || name === 'defineProperties');
+}
+
+function globalMutator(path: string | undefined) {
+  if (!path?.startsWith('Object.') && !path?.startsWith('Reflect.')) return;
+  const dot = path.indexOf('.');
+  const method = path.slice(dot + 1);
+  if (mutatorMethod(method, path.slice(0, dot))) return method;
+}
+
+/** An alias of a built-in has a value declaration but no local call target. */
+export function publishedMutator(def: SymbolDefinition, indexes: ScopeResolutionIndexes) {
+  if (def.type !== 'Variable' && def.type !== 'Const') return;
+  const type = publishedHost(def, indexes);
+  if (
+    type?.source !== 'assignment-inferred' ||
+    type.lookupPurpose !== 'value' ||
+    !type.lookupPosition
+  )
+    return;
+  return globalMutator(globalHost(type, indexes));
+}
+
+function namespaceImports(file: ParsedFile, indexes: ScopeResolutionIndexes) {
+  let namespaceNames: Set<string> | undefined;
+  for (const entry of indexes.imports.statementsAt(file.moduleScope) ?? []) {
+    if (entry.kind !== 'namespace' || entry.typeOnly) continue;
+    namespaceNames ??= new Set();
+    namespaceNames.add(entry.localName);
+  }
+  return namespaceNames;
+}
 
 /** A copied class and its source share static members. Block only the written
  * key, or all static members when a mutator or computed key is ambiguous. */
@@ -746,12 +1141,6 @@ function literalClassWrites(
     mutatedGetters ??= new Set();
     mutatedGetters.add(owner.nodeId);
   }
-  function mutationKey(file: ParsedFile, name: string, key: string) {
-    if (name === 'assign' || name === 'defineProperties') return null;
-    const prop = declarationScope(file.captureSideChannel)?.callArguments?.[key]?.[1];
-    const value = typeof prop === 'string' ? literalValue(prop) : undefined;
-    return typeof value === 'string' ? value : null;
-  }
   function recordMemberWrite(file: ParsedFile, site: ReferenceSite, receiver: string) {
     if (site.receiverChain) return importedClassOwner(site, file, indexes);
     if (receiver !== 'this' && receiver !== 'super')
@@ -763,46 +1152,240 @@ function literalClassWrites(
     if (scope?.lookupPolicy?.deferParentActivation && scope.lookupPolicy.ownsClassStaticReceiver)
       rememberWrite(scope.id, site.name, site.atRange);
   }
+  // The import can be forwarded, and its consumer may not have inherited
+  // a type binding yet. Read the initializer in the declaring module.
+  function importedHost(claim: ReturnType<typeof lookupNameClaim>) {
+    const def = soleBindingDefinition(claim.bindings);
+    if (
+      claim.status !== 'resolved' ||
+      claim.imports.length !== 1 ||
+      claim.imports[0].typeOnly ||
+      !def?.nameRange ||
+      def.nodeId !== claim.imports[0].targetDefId
+    )
+      return;
+    return publishedHost(def, indexes);
+  }
+  // Follow saved value paths where their initializer was evaluated, even
+  // when the use sits under a same-named local declaration.
+  function assignedHost(
+    file: ParsedFile,
+    scope: ScopeId,
+    name: string,
+    position: TypeRef['lookupPosition'],
+  ) {
+    const claim = lookupNameClaim(scope, name, indexes, { purpose: 'value', position });
+    const source =
+      file.parsedImports.length && !claim.imports.length
+        ? namespaceSource(claim, file, indexes)
+        : claim;
+    const type = source?.imports.length ? importedHost(source) : claim.typeBinding;
+    if (
+      type?.source !== 'assignment-inferred' ||
+      type.lookupPurpose !== 'value' ||
+      !type.lookupPosition ||
+      !type.bindingRange ||
+      claim.scope?.filePath !== file.filePath
+    )
+      return;
+    return type;
+  }
+  function copiedMutatorName(path: string) {
+    const dot = path.indexOf('.');
+    if (dot <= 0) return;
+    const method = path.slice(dot + 1);
+    if (mutatorMethod(method)) return method;
+  }
+  function mutationPath(file: ParsedFile, site: ReferenceSite) {
+    const receiver = site.explicitReceiver?.name;
+    let type = assignedHost(file, site.inScope, receiver ?? site.name, site.atRange);
+    if (!type) return;
+    // For a saved method of a copied host, the two initializers can
+    // have different lexical owners. Check each at its own declaration.
+    let suffix = '';
+    const method = copiedMutatorName(type.rawName);
+    if (method && !type.rawName.startsWith('Object.') && !type.rawName.startsWith('Reflect.')) {
+      suffix = '.' + method;
+      const owner = type.rawName.slice(0, -suffix.length);
+      type = assignedHost(file, type.declaredAtScope, owner, type.lookupPosition);
+      if (!type) return;
+    }
+    return globalHost(type, indexes, suffix);
+  }
+  function classMutationTarget(file: ParsedFile, site: ReferenceSite) {
+    if (site.receiverChain) {
+      const chain = decodeReceiverChain(site.receiverChain);
+      if (
+        !chain ||
+        chain.truncated ||
+        chain.baseReceiverName !== 'globalThis' ||
+        chain.steps.length !== 1
+      )
+        return;
+      if (
+        lookupNameClaim(site.inScope, 'globalThis', indexes, {
+          purpose: 'value',
+          position: site.atRange,
+        }).status !== 'absent'
+      )
+        return;
+      const step = chain.steps[0];
+      if (step.kind === 'field') return step.name;
+      if (step.kind === 'index' && step.operand?.kind === 'literal')
+        return indexedPropertyName(step.operand.value);
+      return;
+    }
+    if (site.callForm === 'member') return mutationPath(file, site);
+  }
+  // Common library methods such as Map.set need no lexical lookup. A candidate
+  // still has to resolve to the saved binding at this call's exact position.
+  function mutatorAliases(
+    file: ParsedFile,
+    imported?: (name: string, seen?: ReadonlySet<string>) => boolean,
+  ) {
+    const names = new Set<string>();
+    for (const scope of file.scopes) {
+      for (const [name, value] of scope.typeBindings) {
+        if (
+          value.source === 'assignment-inferred' &&
+          (/^(?:Object|Reflect|globalThis)\b/u.test(value.rawName) ||
+            copiedMutatorName(value.rawName) ||
+            imported?.(value.rawName, names))
+        )
+          names.add(name);
+      }
+      if (scope.typeBindingTakeovers)
+        for (const name of scope.typeBindingTakeovers.keys()) names.add(name);
+    }
+    return names;
+  }
+  function hasMutatorAlias(file: ParsedFile, imported?: (name: string) => boolean) {
+    const values = declarationScope(file.captureSideChannel)?.valueAliases;
+    for (const key in values) {
+      const path = values[key];
+      if (path.startsWith('globalThis.') || copiedMutatorName(path) || imported?.(path))
+        return true;
+    }
+    return false;
+  }
   function recordWrites(file: ParsedFile, classes?: ReadonlySet<string>) {
-    let mutators: Map<string, string | null> | undefined;
+    let aliases: Set<string> | undefined;
+    let copied: boolean | undefined;
+    const namespaces = file.parsedImports.length ? namespaceImports(file, indexes) : undefined;
+    function importedVariable(name: string, seen?: ReadonlySet<string>) {
+      if (namespaces) {
+        const dot = name.indexOf('.');
+        const root = dot < 0 ? name : name.slice(0, dot);
+        if (namespaces.has(root) || seen?.has(root)) return true;
+      }
+      const def = lookupBindingsAt(file.moduleScope, name, indexes)[0]?.def;
+      return (def?.type === 'Variable' || def?.type === 'Const') && def.filePath !== file.filePath;
+    }
+    const incoming = file.parsedImports.length ? importedVariable : undefined;
+    function mutationHost(site: ReferenceSite, receiver: string | undefined) {
+      if (!site.receiverChain && receiver) {
+        if ((receiver === 'Object' || receiver === 'Reflect') && !namespaces?.has(receiver))
+          return true;
+        aliases ??= mutatorAliases(file, incoming);
+        if (!aliases.has(receiver) && !incoming?.(receiver)) return false;
+      }
+      const host = classMutationTarget(file, site);
+      return host === 'Object' || host === 'Reflect';
+    }
+    function savedMutator(name: string) {
+      copied ??= hasMutatorAlias(file, incoming);
+      if (!copied && !mutatorMethod(name)) return false;
+      aliases ??= mutatorAliases(file, incoming);
+      return aliases.has(name);
+    }
+    // A saved namespace or saved member still refers to its original
+    // import. Follow only immutable initializers, at their own positions.
+    function copiedNamespaceValue(site: ReferenceSite, receiver?: string) {
+      const claim = lookupNameClaim(site.inScope, receiver ?? site.name, indexes, {
+        purpose: 'value',
+        position: site.atRange,
+      });
+      const origin = immutableValueSource(claim, file, indexes);
+      if (!origin) return;
+      if (!('qualified' in origin)) {
+        if (receiver) return publishedImportMember(origin, site.name, indexes, 'value');
+        return;
+      }
+      if (receiver) return;
+      const [root, key, nested] = origin.qualified.split('.');
+      if (!key || nested) return;
+      const handle = lookupNameClaim(origin.scope, root, indexes, {
+        purpose: 'value',
+        position: origin.at,
+      });
+      const source = namespaceSource(handle, file, indexes);
+      if (source) return publishedImportMember(source, key, indexes, 'value');
+    }
+    function memberMutation(site: ReferenceSite, receiver: string | undefined) {
+      // A module handle can itself be called Object or Reflect, and its
+      // public keys can be unrelated to the methods on the global object.
+      if (
+        namespaces &&
+        receiver &&
+        site.callForm === 'member' &&
+        (site.arity ?? 0) >= 2 &&
+        !site.argumentTypes?.[0]
+      ) {
+        const def = site.receiverChain
+          ? publishedNamespaceValue(site, indexes)
+          : (namespaces.has(receiver) || savedMutator(receiver)) &&
+            copiedNamespaceValue(site, receiver);
+        if (def) return publishedMutator(def, indexes);
+      }
+      if (mutatorMethod(site.name) && mutationHost(site, receiver)) return site.name;
+    }
+    function mutationMethod(site: ReferenceSite, receiver: string | undefined) {
+      if (site.callForm !== 'free') return memberMutation(site, receiver);
+      if ((site.arity ?? 0) < 2 || site.argumentTypes?.[0]) return;
+      if (!incoming?.(site.name) && !savedMutator(site.name)) return;
+      const target = namespaces && copiedNamespaceValue(site);
+      if (target) return publishedMutator(target, indexes);
+      // A copied function can be renamed. Its original member determines
+      // which arguments supply keys, even under a local namesake.
+      return globalMutator(mutationPath(file, site));
+    }
+    let mutators: Map<string, string> | undefined;
     for (const site of file.referenceSites) {
       const receiver = site.explicitReceiver?.name;
       if (site.kind === 'write' && receiver) {
         const def = recordMemberWrite(file, site, receiver);
         if (def && (!classes || classes.has(def.nodeId))) recordReplacement(def, site.name, site);
-      } else if (
-        site.kind === 'call' &&
-        !site.receiverChain &&
-        (receiver === 'Object' || receiver === 'Reflect') &&
-        /^(?:defineProperty|defineProperties|assign|set|deleteProperty)$/.test(site.name)
-      ) {
+      } else if (site.kind === 'call') {
+        const method = mutationMethod(site, receiver);
+        if (!method) continue;
         blockEnclosingGetter(site);
         mutators ??= new Map();
-        const key = callRangeKey(site.atRange);
-        mutators.set(key, mutationKey(file, site.name, key));
+        mutators.set(callRangeKey(site.atRange), method);
       }
     }
     if (mutators) recordMutators(file, mutators);
   }
-  function recordMutators(file: ParsedFile, mutators: ReadonlyMap<string, string | null>) {
+  function recordMutation(file: ParsedFile, call: string, name: string, def: SymbolDefinition) {
+    const args = declarationScope(file.captureSideChannel)?.callArguments?.[call];
+    visitMutatedKeys(name, args, (key) => recordReplacement(def, key));
+  }
+  function recordMutators(file: ParsedFile, mutators: ReadonlyMap<string, string>) {
     for (const fact of file.callableFlowSites ?? []) {
       if (fact.kind !== 'argument' || fact.parameterIndex !== 0) continue;
-      const key = mutators.get(callRangeKey(fact.callSite));
-      if (key === undefined) continue;
+      const call = callRangeKey(fact.callSite);
+      const name = mutators.get(call);
+      if (name === undefined) continue;
       const { source } = fact;
       let def: SymbolDefinition | undefined;
       if (source.expressionKind === 'binding') {
         def = classValue(source.inScope, source.name, indexes, source.atRange);
       } else if (source.expressionKind === 'bound-member' && source.qualifiedName) {
-        def = literalConstructorOwner(
-          source.qualifiedName,
-          source.inScope,
-          indexes,
-          source.atRange,
-          file,
-        );
+        const { qualifiedName, inScope, atRange } = source;
+        def =
+          literalConstructorOwner(qualifiedName, inScope, indexes, atRange, file) ??
+          publishedClassValue(inScope, qualifiedName, indexes, atRange);
       }
-      if (def) recordReplacement(def, key);
+      if (def) recordMutation(file, call, name, def);
     }
   }
   let imported = staticResults.size ? new Set(staticResults) : undefined;
@@ -864,6 +1447,7 @@ function literalClassWrites(
   }
   function recordReplacement(def: SymbolDefinition, key: string | null, site?: ReferenceSite) {
     const id = def.nodeId;
+    if (key === null || key === '[Symbol.hasInstance]') registerInstanceWrite(id, indexes);
     if (writes?.get(id) === null) return;
     block(id, key);
     const lineage = [id, ...indexes.methodDispatch.mroFor(id)];
@@ -898,14 +1482,7 @@ function literalClassWrites(
     );
   }
   function staticOwner(site: ReferenceSite, receiver: string) {
-    if (receiver === 'this' || receiver === 'super') {
-      const owner = inspectOwnedReceiver(site.inScope, 'this', indexes);
-      if (owner.kind === 'class-static')
-        return indexes.scopeTree
-          .getParent(owner.scope.id)
-          ?.ownedDefs.find((d) => d.type === 'Class');
-      return;
-    }
+    if (receiver === 'this' || receiver === 'super') return staticReceiverClass(site, indexes);
     const def = classValue(site.inScope, receiver, indexes, site.atRange);
     const scope = !def && initializingClass(site);
     if (!scope) return def;
@@ -942,20 +1519,57 @@ function literalClassWrites(
   function indexBlockedMembers(facts: ReturnType<typeof declarationScope>) {
     for (const { scope, key, write, receiver } of facts?.staticMemberBlockers ?? []) {
       if (receiver) {
-        const owner = classValue(scope, receiver, indexes, write);
+        const owner = publishedClassValue(scope, receiver, indexes, write);
         if (owner) recordReplacement(owner, key);
         continue;
       }
       const body = indexes.scopeTree.getScope(scope);
       const def = body?.ownedDefs.find((d) => d.type === 'Class');
       if (!body || !def) continue;
+      if (key === null && write) {
+        recordReplacement(def, null);
+        continue;
+      }
       block(def.nodeId, key);
       if (key && write) rememberWrite(def.nodeId, key, write);
       else if (key) indexGetter(body, def.nodeId, key);
     }
   }
+  type Installation = {
+    file: ParsedFile;
+    target: NonNullable<ReceiverFacts['changedLiteralCalls']>[string];
+  };
+  let installations: Map<string, Map<string, Installation>> | undefined;
+  function recordInstallations(
+    file: ParsedFile,
+    methods: NonNullable<ReceiverFacts['initializedMethods']>,
+  ) {
+    for (const { scope, key, target } of methods) {
+      const body = indexes.scopeTree.getScope(scope);
+      const owner = body?.ownedDefs.find((def) => def.type === 'Class');
+      if (!owner) continue;
+      const field = body?.bindings
+        .get(key)
+        ?.some(
+          ({ def }) =>
+            isCallableFieldDefinition(def) &&
+            classMemberSide(def, owner.nodeId, indexes) === 'instance',
+        );
+      if (
+        !field &&
+        !prototypeMethod([owner.nodeId], key, indexes) &&
+        !prototypeMethod(indexes.methodDispatch.mroFor(owner.nodeId), key, indexes)
+      )
+        continue;
+      installations ??= new Map();
+      const values = installations.get(key) ?? new Map<string, Installation>();
+      values.set(owner.nodeId, { file, target });
+      installations.set(key, values);
+    }
+  }
   for (const file of files) {
     const facts = declarationScope(file.captureSideChannel);
+    if (facts?.initializedMethods) recordInstallations(file, facts.initializedMethods);
     indexBlockedMembers(facts);
     if (facts?.literalValues) recordImports(file, facts.literalValues);
   }
@@ -967,37 +1581,46 @@ function literalClassWrites(
   }
   const priorCalls = initialized && new WeakSet<ReferenceSite>();
   return {
+    installations,
     writes,
     read: getters.size ? readStaticGetter : undefined,
     replacement: initialized ? blockReplacement : undefined,
+    staticOwner,
     priorCalls,
   };
 }
 
 // A documented class refers to its instance. A type query selects the constructor
 // in the signature's value scope without evaluating it at declaration time.
-export const resolveDocumentedClassMember: NonNullable<
-  ScopeResolver['resolveDeclaredReceiverMember']
-> = (receiver, name, site, indexes) => {
+function declaredClassReceiver(receiver: TypeRef, indexes: ScopeResolutionIndexes) {
   if (receiver.source !== 'self') return;
   const spelling = receiver.declaredSpelling ?? receiver.rawName;
   const query = spelling.startsWith('typeof ');
   if (!query && !spelling.includes('.')) return;
   const target = query ? spelling.slice(7) : spelling;
-  const owner = target.includes('.')
-    ? findClassBindingInScope(receiver.declaredAtScope, target, indexes, undefined, {
-        purpose: query ? 'value' : 'type',
-        uniqueQualifiedNameFallback: false,
-      })
-    : classValue(receiver.declaredAtScope, target, indexes);
-  const side = query ? 'static' : 'instance';
+  const owner = query
+    ? publishedClassValue(receiver.declaredAtScope, target, indexes)
+    : receiverClassForType(receiver, indexes);
+  return { owner, side: query ? ('static' as const) : ('instance' as const) };
+}
+
+export const resolveDocumentedClassMember: NonNullable<
+  ScopeResolver['resolveDeclaredReceiverMember']
+> = (receiver, name, site, indexes) => {
+  const declared = declaredClassReceiver(receiver, indexes);
+  if (!declared) return;
+  const replacement = nestedLiteralTargets.get(site)?.member;
+  if (replacement) return replacement;
+  const { owner, side } = declared;
   const selected =
     owner?.type === 'Class' && site.kind === 'call'
       ? methodOnClassSide(owner, name, indexes, side)
       : undefined;
   if (selected?.kind !== 'resolved') return selected ?? { kind: 'unknown', candidateIds: [] };
   const def = selected.definition;
-  const rejection = documentedMethodRejection(def, site, indexes, owner?.nodeId);
+  // A subclass can use a protected static member on its base constructor.
+  const instance = side === 'instance' ? owner?.nodeId : undefined;
+  const rejection = documentedMethodRejection(def, site, indexes, instance);
   if (rejection) return { kind: rejection, candidateIds: [def.nodeId] };
   return resolveTsOverloadSet([def], site, indexes);
 };
@@ -1037,6 +1660,53 @@ function replacedStaticMethod(
   return fields?.[propertyToken(name)] === undefined;
 }
 
+function overloadBodyPosition(def: SymbolDefinition, indexes: ScopeResolutionIndexes) {
+  if (def.graphPosition || !def.declarationRange) return def.graphPosition;
+  return projectionDeclarations(indexes)?.get(def.filePath)?.overloadBodies?.[
+    sourceRangeKey(def.declarationRange)
+  ];
+}
+
+function classMethodBody(
+  id: string,
+  members: readonly BindingRef[],
+  requested: 'static' | 'instance',
+  indexes: ScopeResolutionIndexes,
+  installation?: ReferenceSite,
+) {
+  let method: SymbolDefinition | undefined;
+  for (const { def } of members) {
+    if (installation && def.isOverloadSignature && overloadBodyPosition(def, indexes)) continue;
+    const side = classMemberSide(def, id, indexes);
+    if (side && side !== requested) continue;
+    if (!side || method) return null;
+    method = def;
+  }
+  return method;
+}
+
+// A written function executes in place of the body. Only the signatures
+// linked to that exact body can validate its caller's arguments.
+function installedSlot(
+  body: SymbolDefinition,
+  members: readonly BindingRef[],
+  call: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+): ReceiverMemberResolution {
+  const at = body.declarationRange;
+  if (members.length < 2 || !at) return { kind: 'resolved', definition: body };
+  const signatures: SymbolDefinition[] = [];
+  for (const { def } of members) {
+    if (!def.isOverloadSignature || def.filePath !== body.filePath || def.ownerId !== body.ownerId)
+      continue;
+    const position = overloadBodyPosition(def, indexes);
+    if (position && byPosition(position, at) === 0) signatures.push(def);
+  }
+  if (!signatures.length) return { kind: 'resolved', definition: body };
+  const selected = resolveTsOverloadSet(signatures, call, indexes);
+  return selected.kind === 'resolved' ? { ...selected, dispatchMember: body } : selected;
+}
+
 /** Undefined means absent. Null means a member exists but its side or
  * signature requires more evidence than the method body can provide. */
 export function methodOnClassSide(
@@ -1045,23 +1715,21 @@ export function methodOnClassSide(
   indexes: ScopeResolutionIndexes,
   requested: 'static' | 'instance',
   changes?: ReturnType<typeof literalClassWrites>,
+  installation?: ReferenceSite,
 ): ReceiverMemberResolution | null | undefined {
   let opposite = false;
   for (const id of [owner.nodeId, ...indexes.methodDispatch.mroFor(owner.nodeId)]) {
     if (replacedStaticMethod(id, name, indexes, changes?.writes?.get(id)))
       return { kind: 'inapplicable', candidateIds: [] };
     const members = classScope(indexes, id)?.bindings.get(name);
-    let method: SymbolDefinition | undefined;
-    for (const { def } of members ?? []) {
-      const side = classMemberSide(def, id, indexes);
-      if (side && side !== requested) {
-        opposite = true;
-        continue;
-      }
-      if (!side || method) return null;
-      method = def;
-    }
-    if (method) return { kind: 'resolved', definition: method };
+    if (!members?.length) continue;
+    const method = classMethodBody(id, members, requested, indexes, installation);
+    if (method === null) return null;
+    if (method)
+      return installation
+        ? installedSlot(method, members, installation, indexes)
+        : { kind: 'resolved', definition: method };
+    opposite = true;
   }
   if (opposite) return { kind: 'inapplicable', candidateIds: [] };
 }
@@ -1139,16 +1807,22 @@ function indexLiteralClassReceiver(
 function indexNestedLiteral(
   file: ParsedFile,
   site: ReferenceSite,
-  nested: Readonly<Record<string, Range>> | undefined,
+  nested: ReceiverFacts['nestedLiterals'],
   indexes: ScopeResolutionIndexes,
 ) {
   if (!nested || !site.receiverChain) return;
   const range = nested[sourceRangeKey(site.atRange)];
   if (!range) return;
-  const chain = decodeReceiverChain(site.receiverChain);
-  const field = chain?.steps[0];
-  if (!chain || chain.truncated || chain.steps.length !== 1 || field?.kind !== 'field') return;
-  const target = literalMethodOwner(file, site, range, indexes, chain.baseReceiverName, field.name);
+  // Bracket access can leave a truncated element chain. Use the complete
+  // literal binding captured at the call without interpreting that chain.
+  let field = range.indexedField;
+  if (!field) {
+    const chain = decodeReceiverChain(site.receiverChain);
+    const step = chain?.steps[0];
+    if (!chain || chain.truncated || chain.steps.length !== 1 || step?.kind !== 'field') return;
+    field = { base: chain.baseReceiverName, key: step.name };
+  }
+  const target = literalMethodOwner(file, site, range, indexes, field.base, field.key);
   if (target) nestedLiteralTargets.set(site, target);
 }
 
@@ -1161,24 +1835,119 @@ function localCallableProperty(
   key: string,
   indexes: ScopeResolutionIndexes,
 ) {
-  if (!owner.nameRange) return false;
+  if (!owner.nameRange) return;
   const names = declarationScope(file.captureSideChannel)?.literalValues;
   const value = names?.[literalValueKey(owner.nameRange, key)];
-  if (!value) return false;
+  if (!value) return;
   const claim = lookupNameClaim(scope.id, value, indexes, {
     purpose: 'value',
     position: owner.nameRange,
   });
-  return soleBindingDefinition(claim.bindings)?.type === 'Function';
+  const source = namespaceSource(claim, file, indexes);
+  if (!source) return;
+  const target =
+    soleBindingDefinition(source.bindings) ?? literalFunctionBinding(source.bindings, true);
+  if (target?.type !== 'Function') return;
+  // A snapshot and a live import may share the same declaration ID. The
+  // publication, unlike the local binding, retains evidence of later writes.
+  const edge = source.imports[0];
+  const published =
+    edge?.targetFile && indexes.moduleExports?.get(edge.targetFile, edge.targetExportedName);
+  return {
+    target,
+    copied: source !== claim,
+    changed: isChangedModuleValue(published ? published.def : target),
+  };
+}
+
+function selectLiteralMember(
+  method: SymbolDefinition,
+  file: ParsedFile,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  changed?: boolean,
+): ReceiverMemberResolution {
+  if (method.type !== 'Property') {
+    if (changed) return { kind: 'unknown', candidateIds: [] };
+    // JavaScript permits omitted and extra positional arguments.
+    if (!/\.[cm]?jsx?$/iu.test(file.filePath)) return resolveTsOverloadSet([method], site, indexes);
+  }
+  return { kind: 'resolved', definition: method };
+}
+
+function privateLiteralScope(
+  scope: Scope | undefined,
+  site: ReferenceSite,
+  field?: string,
+  stored = false,
+) {
+  if (field !== undefined || site.callForm !== 'member') return;
+  if (scope?.kind === 'Function' || scope?.kind === 'Block' || (stored && scope?.kind === 'Module'))
+    return scope;
+}
+
+function literalDelegateMember(
+  file: ParsedFile,
+  site: ReferenceSite,
+  range: NonNullable<ReceiverFacts['nestedLiterals']>[string],
+  indexes: ScopeResolutionIndexes,
+) {
+  const active = indexes.scopeTree.getScope(site.inScope);
+  if (
+    !range.delegated ||
+    site.explicitReceiver?.name !== 'this' ||
+    active?.kind !== 'Function' ||
+    active.typeBindings.has('this')
+  )
+    return;
+  const object = makeScopeId({ filePath: file.filePath, kind: 'Object', range });
+  const scope = indexes.scopeTree.getParent(object);
+  if (!scope) return;
+  const def = soleBindingDefinition(scope.bindings.get(range.delegated.receiver) ?? []);
+  if (!def?.freshObject) return;
+  const member = changedLiteralTarget(
+    file,
+    { ...site, inScope: scope.id },
+    range.delegated,
+    indexes,
+  );
+  if (member?.kind !== 'resolved' || isChangedModuleValue(member.definition)) return;
+  // This function has only one statement. Bind its receiver at the
+  // demonstrated invocation, never to a class surrounding the function.
+  const bindings = active.typeBindings as Map<string, TypeRef>;
+  bindings.set('this', {
+    rawName: 'typeof ' + range.delegated.receiver,
+    declaredAtScope: scope.id,
+    lookupPosition: { startLine: range.endLine, startCol: range.endCol },
+    lookupPurpose: 'value',
+    source: 'receiver-propagated',
+  });
+  return { owner: { def, declaredSpelling: range.delegated.receiver }, member };
+}
+
+function ownsLiteralMember(
+  owner: SymbolDefinition,
+  method: SymbolDefinition,
+  scope: Scope | undefined,
+  field?: string,
+  storedKey = false,
+) {
+  if (field !== undefined) return owner.type === 'Property';
+  if (method.ownerId) return false;
+  return (
+    owner.type === 'Const' ||
+    (scope && owner.type === 'Variable' && (method.type === 'Method' || storedKey))
+  );
 }
 
 function literalMethodOwner(
   file: ParsedFile,
   site: ReferenceSite,
-  range: Range,
+  range: NonNullable<ReceiverFacts['nestedLiterals']>[string],
   indexes: ScopeResolutionIndexes,
   name: string,
   field?: string,
+  stored = false,
 ) {
   // A written type or JSDoc binding owns the member even when its
   // initializer supplies an anonymous implementation.
@@ -1196,28 +1965,34 @@ function literalMethodOwner(
       ? binding
       : soleBindingDefinition(indexes.scopeTree.getParent(id)?.bindings.get(field) ?? []);
   const bindings = indexes.scopeTree.getScope(id)?.bindings.get(site.name);
-  const localScope =
-    field === undefined &&
-    site.callForm === 'member' &&
-    (root.scope?.kind === 'Function' || root.scope?.kind === 'Block')
-      ? root.scope
-      : undefined;
+  const localScope = privateLiteralScope(
+    root.scope,
+    site,
+    field,
+    range.savedValue && !bindings?.length,
+  );
+  if (!owner) return;
   const local = localScope && literalFunctionBinding(bindings);
-  const method = local ?? soleBindingDefinition(bindings ?? []);
-  if (!owner || !method) return;
-  const property =
-    method.type === 'Property' &&
-    localScope &&
-    localCallableProperty(file, localScope, owner, site.name, indexes);
-  if (!property && !local && method.type !== 'Method') return;
-  if (field === undefined ? owner.type !== 'Const' || method.ownerId : owner.type !== 'Property')
-    return;
-  // A JavaScript method can accept omitted or extra positional arguments.
-  const member: ReceiverMemberResolution =
-    property || /\.[cm]?jsx?$/iu.test(file.filePath)
-      ? { kind: 'resolved', definition: method }
-      : resolveTsOverloadSet([method], site, indexes);
-  return { owner: { def: owner, declaredSpelling: field ?? name }, member };
+  const declared = local ?? soleBindingDefinition(bindings ?? []);
+  // Computed data keys can lack a Property declaration. Only an immutable
+  // value captured at this exact object can fill that gap.
+  const assigned =
+    localScope && (!bindings?.length || declared?.type === 'Property')
+      ? localCallableProperty(file, localScope, owner, site.name, indexes)
+      : undefined;
+  const method = declared ?? assigned?.target;
+  // An exact local store can supply the implementation separately from
+  // the object key even when the initial registration is no longer live.
+  const storedKey = !!local || (stored && localScope && method?.type === 'Property');
+  const callable = assigned || storedKey || method?.type === 'Method';
+  if (!method || !callable) return;
+  if (!ownsLiteralMember(owner, method, localScope, field, storedKey)) return;
+  const receiver = { def: owner, declaredSpelling: field ?? name };
+  const member = selectLiteralMember(method, file, site, indexes, assigned?.changed);
+  if (assigned?.changed) return { owner: receiver, member, savedFunction: null };
+  if (method.type === 'Property' && assigned && (assigned.copied || range.savedValue))
+    return { owner: receiver, member, savedFunction: assigned.target };
+  return { owner: receiver, member };
 }
 
 /** A class and its prototype can return different types from the same method name.
@@ -1288,6 +2063,54 @@ export function classParameterResult(
   return !!(method.typeParameters?.some(mentions) || parameters?.some(mentions));
 }
 
+// Both providers visit these declarations, including projects without overloads.
+const methodAliases = new WeakMap<ParsedFile, SymbolDefinition[]>();
+
+function constructsMethodResult(method: SymbolDefinition, indexes: ScopeResolutionIndexes) {
+  if (
+    !method.ownerId ||
+    !method.declarationRange ||
+    !inferredMethodResult(method) ||
+    methodOverloads.has(indexes.scopeTree)
+  )
+    return false;
+  // A JSDoc @returns annotation has the same body classification. Only
+  // a captured construction supplies a value binding at this exact method.
+  const body = classScope(indexes, method.ownerId);
+  if (!body) return false;
+  const id = makeScopeId({
+    kind: 'Function',
+    filePath: method.filePath,
+    range: method.declarationRange,
+  });
+  return body.typeBindings.get(id)?.source === 'constructor-inferred';
+}
+
+function indexResultMethod(
+  method: SymbolDefinition,
+  indexes: ScopeResolutionIndexes,
+  names: Set<string>,
+  owners: Map<string, Set<string>>,
+  forwards?: ReceiverFacts['delegatedMethods'],
+) {
+  const parameter = classParameterResult(method, indexes);
+  const self = mentionsSelf(method.returnType) || method.untypedReturnKind === 'self';
+  const forwarded =
+    forwards &&
+    method.declarationRange &&
+    forwards[sourceRangeKey(method.declarationRange)] !== undefined;
+  // JavaScript-only projects can skip overload indexing. Keep the factory
+  // call that produced the instance even when its method also exists statically.
+  const needsOwner =
+    parameter || method.returnType?.startsWith('{') || constructsMethodResult(method, indexes);
+  if (!needsOwner && !self && !forwarded) return;
+  const name = simpleQualifiedName(method);
+  if (!name) return;
+  // Track the producer even when a rejected call cannot supply a result.
+  if (method.ownerId && needsOwner) addResultOwner(owners, name, method.ownerId);
+  if (parameter || self || forwarded) names.add(name);
+}
+
 function collectSelfReturns(
   file: ParsedFile,
   indexes: ScopeResolutionIndexes,
@@ -1295,19 +2118,18 @@ function collectSelfReturns(
   owners: Map<string, Set<string>>,
 ) {
   let unionResults = false;
+  let aliases: SymbolDefinition[] | undefined;
+  const forwarded = declarationScope(file.captureSideChannel)?.delegatedMethods;
   for (const method of file.localDefs) {
     unionResults ||= method.type === 'Function' && method.returnType?.includes('|') === true;
     if (method.type !== 'Method') continue;
-    const parameter = classParameterResult(method, indexes);
-    const self = mentionsSelf(method.returnType) || method.untypedReturnKind === 'self';
-    if (!parameter && !self && !method.returnType?.startsWith('{')) continue;
-    const name = simpleQualifiedName(method);
-    if (!name) continue;
-    // Track the producer even when a rejected call cannot supply a result.
-    if (method.ownerId && (parameter || method.returnType?.startsWith('{')))
-      addResultOwner(owners, name, method.ownerId);
-    if (parameter || self) names.add(name);
+    if (method.literalMemberName !== undefined) {
+      aliases ??= [];
+      aliases.push(method);
+    }
+    indexResultMethod(method, indexes, names, owners, forwarded);
   }
+  if (aliases) methodAliases.set(file, aliases);
   return unionResults;
 }
 
@@ -1413,24 +2235,6 @@ function splitResultOwners(files: readonly ParsedFile[], indexes: ScopeResolutio
   return { owners, self, staticResults, unionResults };
 }
 
-function namespaceSource(
-  root: ReturnType<typeof lookupNameClaim>,
-  file: ParsedFile,
-  indexes: ScopeResolutionIndexes,
-) {
-  const range = root.typeBinding?.bindingRange;
-  if (
-    !range ||
-    root.typeBinding?.source !== 'assignment-inferred' ||
-    root.scope?.filePath !== file.filePath
-  )
-    return root;
-  const aliases = declarationScope(file.captureSideChannel)?.valueAliases;
-  if (!aliases) return root;
-  const source = immutableAliasTarget(root.scope.id, range, indexes, file.filePath, aliases);
-  if (source && !('qualified' in source)) return source;
-}
-
 /** Resolve copied bases where the initializer was written. Keep the original
  * qualified path and spans even when a nearer declaration shadows its source. */
 function inheritedClassAlias(
@@ -1468,9 +2272,35 @@ function collectInheritedAliases(
   if (!file.localDefs.some((def) => def.type === 'Class')) return;
   for (const site of file.referenceSites) {
     if (site.kind !== 'inherits') continue;
+    if (!site.heritageKind) recordResultBase(site, indexes);
     const replacement = inheritedClassAlias(site, file, indexes);
     if (replacement) replacements.set(site, replacement);
   }
+}
+
+function installedFunction(
+  file: ParsedFile,
+  target: { name: string; at: SourcePosition },
+  indexes: ScopeResolutionIndexes,
+) {
+  const claim = lookupNameClaim(file.moduleScope, target.name, indexes, {
+    purpose: 'value',
+    position: target.at,
+  });
+  const source = namespaceSource(claim, file, indexes);
+  if (
+    source?.status !== 'resolved' ||
+    source.scope?.id !== file.moduleScope ||
+    source.imports.length
+  )
+    return;
+  const fn = originalCallable(source.bindings);
+  if (fn?.type !== 'Function' || !fn.qualifiedName || fn.filePath !== file.filePath) return;
+  if (source !== claim) {
+    const writes = declarationScope(file.captureSideChannel)?.returnedCallables?.moduleWrites;
+    if (writes === 'dynamic' || writes?.includes(fn.qualifiedName)) return;
+  }
+  return fn;
 }
 
 function installedMethods(
@@ -1485,10 +2315,20 @@ function installedMethods(
     const call = calls[sourceRangeKey(site.atRange)];
     if (!call) return;
     const owner = defs.get(call.owner);
-    const method = defs.get(call.method);
-    if (owner?.type !== 'Function' || !owner.qualifiedName || method?.type !== 'Method') return;
+    if (owner?.type !== 'Function' || !owner.qualifiedName) return;
     const receiver = site.explicitReceiver?.name;
-    if (!receiver || method.qualifiedName !== owner.qualifiedName + '.' + site.name) return;
+    if (!receiver) return;
+    const ownerName = canonicalTypeScriptName(owner.qualifiedName);
+    const method =
+      typeof call.method === 'string'
+        ? defs.get(call.method)
+        : installedFunction(file, call.method, indexes);
+    if (
+      !method ||
+      (typeof call.method === 'string' &&
+        (method.type !== 'Method' || method.qualifiedName !== ownerName + '.' + site.name))
+    )
+      return;
     // A documented receiver can intentionally expose another declaration.
     if (!receiver.endsWith(')')) {
       const saved = findReceiverTypeBinding(site.inScope, receiver, indexes, {
@@ -1497,11 +2337,11 @@ function installedMethods(
       });
       if (saved?.source !== 'constructor-inferred') return;
     }
-    const claim = lookupNameClaim(site.inScope, owner.qualifiedName, indexes, {
+    const claim = lookupNameClaim(site.inScope, ownerName, indexes, {
       purpose: 'value',
       position: site.atRange,
     });
-    if (soleBindingDefinition(claim.bindings)?.nodeId !== owner.nodeId) return;
+    if (originalCallable(claim.bindings)?.nodeId !== owner.nodeId) return;
     return {
       owner: { def: owner, declaredSpelling: owner.qualifiedName },
       member: { kind: 'resolved' as const, definition: method },
@@ -1509,34 +2349,298 @@ function installedMethods(
   };
 }
 
-function changedLiteralMember(
-  file: ParsedFile,
+// Type arguments belong to the public method. Check their original spelling
+// before testing only the executable's consumed value parameters.
+function rejectsInstalledCall(
+  method: SymbolDefinition,
+  target: SymbolDefinition,
   site: ReferenceSite,
-  name: string,
+  indexes: ScopeResolutionIndexes,
+  caller: string,
+) {
+  if (rejectsFunctionCall(method, site, indexes, caller)) return true;
+  const supplied =
+    projectionDeclarations(indexes)?.get(caller)?.explicitCallTypes?.[callRangeKey(site.atRange)];
+  if (supplied && method.typeParameters?.length) {
+    if (supplied === true) return true;
+    if (!method.isOverloadSignature && !applicableSignatures([method], site, indexes)?.length)
+      return true;
+    if (selectProjectOverload([method], site, indexes, undefined, supplied) !== method) return true;
+  }
+  return rejectsAssignedTarget(
+    target,
+    site,
+    indexes,
+    caller,
+    !!supplied && !method.typeParameters?.length,
+  );
+}
+
+function ownedCallableAt(
+  filePath: string,
+  range: Range,
+  kind: 'Function' | 'Method',
+  indexes: ScopeResolutionIndexes,
+) {
+  const scope = makeScopeId({ filePath, kind: 'Function', range });
+  return indexes.scopeTree
+    .getScope(scope)
+    ?.ownedDefs.find(
+      (def) =>
+        def.type === kind && def.declarationRange && rangesEqual(def.declarationRange, range),
+    );
+}
+
+// The field read belongs to its factory. An earlier copy of a value was
+// read outside that body and cannot see the factory's parameters.
+function installedValueScope(
+  filePath: string,
+  method: Range,
+  at: Range,
+  indexes: ScopeResolutionIndexes,
+) {
+  const scope = makeScopeId({ filePath, kind: 'Function', range: method });
+  if (rangesOverlap(method, at)) return scope;
+  const parent = indexes.scopeTree.getParent(scope);
+  return parent?.kind === 'Object' ? indexes.scopeTree.getParent(parent.id)?.id : parent?.id;
+}
+
+function installedBody(
+  filePath: string,
+  site: ReferenceSite,
   write: NonNullable<NonNullable<ReceiverFacts['changedLiteralCalls']>[string]>,
   indexes: ScopeResolutionIndexes,
 ) {
-  // Direct installations have already proved a shared lexical block.
+  if (write.name === null) return;
+  if (write.inline) {
+    const def = ownedCallableAt(filePath, write.at, 'Method', indexes);
+    if (!def?.ownerId && def?.qualifiedName === site.name) return def;
+    return;
+  }
   const scope = write.method
-    ? makeScopeId({ filePath: file.filePath, kind: 'Function', range: write.method })
+    ? installedValueScope(filePath, write.method, write.at, indexes)
     : site.inScope;
+  if (!scope) return;
   const target = lookupNameClaim(scope, write.name, indexes, {
     purpose: 'value',
     position: write.at,
   });
   const def = soleBindingDefinition(target.bindings);
-  if (def?.type !== 'Function') return;
+  if (def?.type === 'Function') return def;
+  // This refinement runs before populateImportNamespaces installs
+  // expression names. Require the same private binding proof here.
+  if (write.method && target.status === 'blocked' && target.scope?.id === scope) {
+    const self = expressionNameBinding(target.scope);
+    if (self?.name === write.name && self.def.type === 'Function') return self.def;
+  }
+}
+
+function changedLiteralTarget(
+  file: ParsedFile,
+  site: ReferenceSite,
+  write: NonNullable<NonNullable<ReceiverFacts['changedLiteralCalls']>[string]>,
+  indexes: ScopeResolutionIndexes,
+  instance?: {
+    owner: SymbolDefinition;
+    caller: ParsedFile;
+    slot?: Extract<ReceiverMemberResolution, { kind: 'resolved' }>;
+  },
+): ReceiverMemberResolution | undefined {
+  const def = installedBody(file.filePath, site, write, indexes);
+  if (!def || (write.inline && !instance)) return;
+  if (!instance && isTypedSource(file)) return resolveTsOverloadSet([def], site, indexes);
+  if (instance && isTypedSource(instance.caller)) {
+    // An installed callback can ignore arguments. The method declaration
+    // still constrains what a typed caller can pass to that callback.
+    const field =
+      instance.slot ??
+      methodOnClassSide(instance.owner, site.name, indexes, 'instance', undefined, site);
+    if (field?.kind !== 'resolved') return;
+    if (rejectsInstalledCall(field.definition, def, site, indexes, instance.caller.filePath))
+      return { kind: 'inapplicable', candidateIds: [] };
+  }
+  return {
+    kind: 'resolved',
+    definition: def,
+    dispatchMember: instance?.slot?.dispatchMember ?? instance?.slot?.definition,
+  };
+}
+
+// An explicit this parameter can name another instance or its constructor.
+function assignedReceiver(
+  file: ParsedFile,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  id?: SymbolDefinition['nodeId'],
+) {
+  const type = findReceiverTypeBinding(site.inScope, 'this', indexes, {
+    purpose: 'value',
+    position: site.atRange,
+  });
+  if (!type) {
+    const owner = staticReceiverClass(site, indexes);
+    return owner && { owner, side: 'static' as const };
+  }
+  const constructor = type.lookupPurpose === 'value' && type.rawName.startsWith('typeof ');
+  let owner;
+  if (id) owner = indexes.defs.get(id);
+  else if (constructor && type.rawName.includes('.'))
+    owner = declaredClassReceiver(type, indexes)?.owner;
+  else if (constructor) {
+    // Class aliases may not yet have their augmented value binding.
+    const root = lookupNameClaim(type.declaredAtScope, type.rawName.slice(7), indexes, {
+      purpose: 'value',
+    });
+    const source = root.status !== 'blocked' && namespaceSource(root, file, indexes);
+    if (source) owner = soleBindingDefinition(source.bindings);
+  } else owner = receiverClassForType(type, indexes);
+  if (owner?.type === 'Class')
+    return { owner, side: constructor ? ('static' as const) : ('instance' as const) };
+}
+
+// A writer stored in a named property can itself be replaced. Preserve
+// the property at this receiver and select only its active implementation.
+function changedStoredWriter(
+  file: ParsedFile,
+  site: ReferenceSite,
+  name: string,
+  range: NonNullable<ReceiverFacts['nestedLiterals']>[string] | undefined,
+  write: NonNullable<ReceiverFacts['changedLiteralCalls']>[string],
+  indexes: ScopeResolutionIndexes,
+) {
+  if (!range || (!range.savedValue && !(range.returnedReceiver && write)))
+    return changedLiteralMember(file, site, name, write, indexes);
+  const slot = literalMethodOwner(file, site, range, indexes, name, undefined, !!write);
+  if (slot?.member?.kind === 'resolved' && slot.member.definition.type === 'Property') {
+    const implementation = write && changedLiteralTarget(file, site, write, indexes);
+    if (!implementation) return range.savedValue ? { ...slot, savedFunction: null } : undefined;
+    if (implementation.kind === 'resolved')
+      return { ...slot, savedFunction: implementation.definition };
+  }
+  if (write) return changedLiteralMember(file, site, name, write, indexes);
+}
+
+// A literal with methods carries its own inferred value type. A copy may
+// point back to it; require the exact initializer, including its scope.
+function freshLiteralOwner(
+  claim: ReturnType<typeof namespaceSource>,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+) {
+  if (!claim) return;
+  const type = claim.typeBinding;
+  if (!type) return soleBindingDefinition(claim.bindings);
+  if (type.source !== 'self' || type.lookupPurpose !== 'value' || !type.lookupPosition) return;
+  const local = lookupNameClaim(type.declaredAtScope, type.rawName, indexes, {
+    purpose: 'value',
+    position: site.atRange,
+  });
+  const origin = local.typeBinding;
+  if (
+    origin?.source !== 'self' ||
+    origin.lookupPurpose !== 'value' ||
+    origin.declaredAtScope !== type.declaredAtScope ||
+    origin.bindingRange?.startLine !== type.lookupPosition.startLine ||
+    origin.bindingRange.startCol !== type.lookupPosition.startCol
+  )
+    return;
+  return soleBindingDefinition(local.bindings);
+}
+
+function changedLiteralMember(
+  file: ParsedFile,
+  site: ReferenceSite,
+  name: string,
+  write: NonNullable<ReceiverFacts['changedLiteralCalls']>[string],
+  indexes: ScopeResolutionIndexes,
+) {
+  if (write && (write.onThis || name === 'this')) {
+    const receiver = assignedReceiver(file, site, indexes);
+    if (!receiver || (!write.onThis && receiver.side !== 'static')) return;
+    return { owner: { def: receiver.owner, declaredSpelling: receiver.owner.qualifiedName } };
+  }
+  const member = write
+    ? changedLiteralTarget(file, site, write, indexes)
+    : { kind: 'unknown' as const, candidateIds: [] };
+  if (!member) return;
   const root = lookupNameClaim(site.inScope, name, indexes, {
     purpose: 'value',
     position: site.atRange,
   });
   const claim = namespaceSource(root, file, indexes);
-  const owner = claim && soleBindingDefinition(claim.bindings);
-  if (!owner?.freshObject || claim?.typeBinding) return;
-  const member: ReceiverMemberResolution = isTypedSource(file)
-    ? resolveTsOverloadSet([def], site, indexes)
-    : { kind: 'resolved', definition: def };
+  // An inferred self type describes the initializer, not a method that was overwritten.
+  if (!write && claim?.typeBinding?.source !== 'self') return;
+  const owner = freshLiteralOwner(claim, site, indexes);
+  if (!owner?.freshObject) return;
   return { owner: { def: owner, declaredSpelling: name }, member };
+}
+
+/** A pending computed call is distinct from a method whose literal key is ''.
+ * Only the newly selected site can participate in dispatch after import linking. */
+export const unresolvedKeyCalls = new WeakSet<ReferenceSite>();
+
+function importedKeyResolver(files: readonly ParsedFile[], indexes: ScopeResolutionIndexes) {
+  let exports: Map<string, Record<string, string>> | undefined;
+  return (file: ParsedFile, local: string, site: ReferenceSite) => {
+    const [root, property] = local.split('.');
+    const claim = lookupNameClaim(file.moduleScope, root, indexes, {
+      purpose: 'value',
+      position: site.atRange,
+    });
+    if (claim.status === 'blocked') return;
+    const def = property
+      ? publishedImportMember(claim, property, indexes, 'value')
+      : soleBindingDefinition(claim.bindings);
+    if (!def?.nameRange || def.filePath === file.filePath) return;
+    if (!exports) {
+      exports = new Map();
+      for (const producer of files) {
+        const keys = declarationScope(producer.captureSideChannel)?.exportedKeys;
+        if (keys) exports.set(producer.filePath, keys);
+      }
+    }
+    return exports.get(def.filePath)?.[sourceRangeKey(def.nameRange)];
+  };
+}
+
+function refineImportedKeys(
+  file: ParsedFile,
+  keys: ReceiverFacts['importedKeys'],
+  resolve: ReturnType<typeof importedKeyResolver>,
+  replacements: Map<ReferenceSite, ReferenceSite>,
+) {
+  if (!keys) return;
+  const calls = new Map<string, ReferenceSite>();
+  for (const site of file.referenceSites) {
+    if (site.kind !== 'call' || site.callForm !== 'member' || site.name) continue;
+    const local = keys[sourceRangeKey(site.atRange)];
+    if (!local) continue;
+    const name = resolve(file, local, site);
+    if (name === undefined) {
+      unresolvedKeyCalls.add(site);
+      continue;
+    }
+    const selected = { ...site, name };
+    replacements.set(site, selected);
+    calls.set(callRangeKey(site.atRange), selected);
+  }
+  if (calls.size) refineComputedResults(file, calls, replacements);
+}
+
+function refineComputedResults(
+  file: ParsedFile,
+  calls: ReadonlyMap<string, ReferenceSite>,
+  replacements: Map<ReferenceSite, ReferenceSite>,
+) {
+  for (const outer of file.referenceSites) {
+    if (outer.kind !== 'call' || outer.receiverChain) continue;
+    const inner = chainedReceiver(outer, calls)?.inner;
+    if (!inner?.explicitReceiver) continue;
+    const receiverChain = encodeReceiverChain(inner.explicitReceiver.name, [
+      { kind: 'call', name: inner.name },
+    ]);
+    if (receiverChain) replacements.set(outer, { ...outer, receiverChain });
+  }
 }
 
 /** Attach the receiver selected by a literal method or construction.
@@ -1546,17 +2650,20 @@ export function refineLiteralConstructions(
   indexes: ScopeResolutionIndexes,
 ) {
   const replacements = new Map<ReferenceSite, ReferenceSite>();
+  const resolveKey = importedKeyResolver(files, indexes);
   // The binding starts with the declared variable, the call starts at new.
   const end = (r: Range) => r.endLine + ':' + r.endCol;
   for (const file of files) {
     const facts = declarationScope(file.captureSideChannel);
-    if (facts?.valueAliases || facts?.literalValues)
+    refineImportedKeys(file, facts?.importedKeys, resolveKey, replacements);
+    if (facts?.valueAliases || facts?.literalValues || facts?.documentedBase)
       collectInheritedAliases(file, indexes, replacements);
     if (
       !facts?.literalValues &&
       !facts?.nestedLiterals &&
       !facts?.prototypeCalls &&
-      !facts?.changedLiteralCalls
+      !facts?.changedLiteralCalls &&
+      !(facts?.valueAliases && file.parsedImports.some((e) => e.kind === 'namespace'))
     )
       continue;
     const installed = facts.prototypeCalls && installedMethods(file, facts.prototypeCalls, indexes);
@@ -1600,7 +2707,23 @@ export function refineLiteralConstructions(
         );
     }
 
+    function literalReceiverResult(site: ReferenceSite): ReferenceSite {
+      if (!site.receiverChain && site.propertyOwner?.name !== '') return site;
+      const name = facts.nestedLiterals?.[sourceRangeKey(site.atRange)]?.returnedReceiver;
+      if (!name) return site;
+      const result = {
+        ...site,
+        receiverChain: undefined,
+        explicitReceiver: { name },
+        propertyOwner: { name },
+      };
+      replacements.set(site, result);
+      return result;
+    }
+
     function refineLiteralCall(site: ReferenceSite) {
+      const original = site;
+      site = literalReceiverResult(site);
       const receiver = site.explicitReceiver;
       if (site.kind !== 'call' || !receiver?.name) return;
       // A bare receiver has no chain to project. Keep its literal member
@@ -1609,19 +2732,21 @@ export function refineLiteralConstructions(
         !site.receiverChain &&
         (facts.nestedLiterals || facts.changedLiteralCalls) &&
         sourceRangeKey(site.atRange);
-      const range = at && facts.nestedLiterals?.[at];
-      const write = at && facts.changedLiteralCalls?.[at];
-      if (write === null) return;
+      const range = at ? facts.nestedLiterals?.[at] : undefined;
+      const write = at ? facts.changedLiteralCalls?.[at] : undefined;
       let target;
-      if (write) target = changedLiteralMember(file, site, receiver.name, write, indexes);
+      if (write !== undefined)
+        target = changedStoredWriter(file, site, receiver.name, range, write, indexes);
+      else if (range?.delegated) target = literalDelegateMember(file, site, range, indexes);
       else if (range) target = literalMethodOwner(file, site, range, indexes, receiver.name);
       else target = installed?.(site);
       const owner =
-        target?.owner.def ?? (constructors.size ? receiverOwner(site, receiver.name) : undefined);
+        target?.owner.def ??
+        (constructors.size && write !== null ? receiverOwner(site, receiver.name) : undefined);
       if (!owner) return;
       const refined = { ...site, explicitReceiver: { ...receiver, typeId: owner.nodeId } };
       if (target) nestedLiteralTargets.set(refined, target);
-      replacements.set(site, refined);
+      replacements.set(original, refined);
     }
     for (const site of file.referenceSites) refineLiteralCall(site);
   }
@@ -1787,6 +2912,7 @@ function indexResultConsumers(
   indexes: ScopeResolutionIndexes,
   writes: ReturnType<typeof literalClassWrites>,
   namespaces: boolean,
+  constructorSites: () => ReadonlyMap<string, ReferenceSite>,
   record?: (site: ReferenceSite) => void,
 ) {
   const facts = declarationScope(file.captureSideChannel);
@@ -1794,6 +2920,126 @@ function indexResultConsumers(
   const getters = writes.read && !facts?.literalValues && !facts?.valueAliases;
   const awaitedSteps = facts?.generatorValues && new Set<string>();
   let documentedSteps: Set<string> | undefined;
+  let source: ReturnType<typeof constructionSource> | undefined;
+  // A subclass can override the member, run its own initializer or replace
+  // the constructed value. Only an unchanged chain forwards a known write.
+  function inheritedInstallation<T>(
+    owner: SymbolDefinition,
+    site: ReferenceSite,
+    values: ReadonlyMap<string, T>,
+    initializing = false,
+  ) {
+    const name = site.name;
+    const bases = indexes.methodDispatch.mroFor(owner.nodeId);
+    if (!bases.length || bases.length > INTERSECTION_LIMIT) return;
+    const depth = bases.findIndex((id) => values.has(id));
+    if (depth < 0) return;
+    const member = methodOnClassSide(owner, name, indexes, 'instance', undefined, site);
+    if (!member) return;
+    if (member.kind !== 'resolved' || !member.definition.ownerId) return null;
+    // A base constructor's own write shadows a writable method on a derived
+    // prototype. A field initializer on that subclass runs after the write.
+    const declared = member.definition.ownerId;
+    if (declared !== bases[depth] && !prototypeMethod([declared], name, indexes)) return;
+    // The first eager initializer runs after super and before the
+    // constructor body. The remaining ancestor path must still forward.
+    for (let i = initializing ? 1 : 0; i <= depth; i++) {
+      const child = i ? indexes.defs.get(bases[i - 1]) : owner;
+      if (!constructionShape(child, indexes)?.forwardsConstructor) return null;
+    }
+    return { installation: values.get(bases[depth]), slot: member };
+  }
+  function installedBeforeField(site: ReferenceSite) {
+    const scope = indexes.scopeTree.getScope(site.inScope);
+    if (scope?.kind !== 'Block' || scope.typeBindings.get('this')?.source !== 'self') return;
+    const body = indexes.scopeTree.getParent(scope.id);
+    const owner = body?.ownedDefs.find((def) => def.type === 'Class');
+    if (!owner?.qualifiedName) return;
+    const local = body?.bindings
+      .get(site.name)
+      ?.find(({ def }) => bodyFieldBinding(def, owner.nodeId, indexes))?.def;
+    // An instance field is unavailable before its own initializer. A
+    // property alone does not identify an executable declaration.
+    if (
+      local &&
+      (local.type === 'Property' ||
+        (local.declarationRange && byPosition(site.atRange, local.declarationRange) < 0))
+    )
+      return { owner, value: undefined, slot: undefined };
+    const values = writes.installations?.get(site.name);
+    const inherited = values && inheritedInstallation(owner, site, values, true);
+    if (inherited !== undefined)
+      return { owner, value: inherited?.installation, slot: inherited?.slot };
+  }
+  function constructedMethod(site: ReferenceSite) {
+    const values = writes.installations?.get(site.name);
+    const name = site.explicitReceiver?.name;
+    if (!values || !name || name === 'super') return;
+    source ??= constructionSource(file, constructorSites(), indexes);
+    const producer = source(site);
+    if (!producer || rejectedConstructions.has(producer)) return;
+    const owner = argumentReceiverOwner(site, indexes, producer);
+    if (!owner?.qualifiedName) return;
+    const own = values.get(owner.nodeId);
+    const inherited = own ? undefined : inheritedInstallation(owner, site, values);
+    const value = own ?? (inherited && inherited.installation);
+    if (value === undefined || replacedField(site, indexes)) return;
+    const at = sourceRangeKey(site.atRange);
+    const changed = facts?.changedReceivers?.[at];
+    const fresh =
+      name.endsWith(')') || facts?.firstInstanceCalls?.[callRangeKey(producer.atRange)] === at;
+    return {
+      owner,
+      value: fresh && changed !== null && changed !== site.name ? value : undefined,
+      slot: inherited?.slot,
+    };
+  }
+  function installedOnConstruction(site: ReferenceSite) {
+    const current =
+      site.explicitReceiver?.name === 'this' ? installedBeforeField(site) : constructedMethod(site);
+    if (!current) return;
+    const { owner, value, slot } = current;
+    const member =
+      value?.target &&
+      changedLiteralTarget(value.file, site, value.target, indexes, {
+        owner,
+        caller: file,
+        slot,
+      });
+    nestedLiteralTargets.set(site, {
+      owner: { def: owner, declaredSpelling: owner.qualifiedName },
+      member: member ?? { kind: 'unknown', candidateIds: [] },
+      savedFunction: null,
+    });
+  }
+  function assignedInstanceMethod(site: ReferenceSite) {
+    if (!facts?.changedLiteralCalls) return;
+    const write = facts.changedLiteralCalls[sourceRangeKey(site.atRange)];
+    if (write === undefined || (!write?.onThis && site.explicitReceiver?.name !== 'this')) return;
+    // The slot controls the receiver side and typed arguments. Its installed
+    // function supplies the executable target and the result consumed next.
+    const id = write?.onThis && site.explicitReceiver?.typeId;
+    const receiver = assignedReceiver(file, site, indexes, id);
+    if (!receiver?.owner.qualifiedName) return;
+    const { owner, side } = receiver;
+    const slot = methodOnClassSide(owner, site.name, indexes, side, undefined, site);
+    if (
+      slot === undefined ||
+      (slot === null && side !== 'static') ||
+      (slot?.kind === 'resolved' && isGetter(slot.definition, site, indexes))
+    )
+      return;
+    const member =
+      slot?.kind === 'resolved'
+        ? write && changedLiteralTarget(file, site, write, indexes, { owner, caller: file, slot })
+        : slot;
+    nestedLiteralTargets.set(site, {
+      owner: { def: owner, declaredSpelling: owner.qualifiedName },
+      member: member ?? { kind: 'unknown', candidateIds: [] },
+      savedFunction: null,
+    });
+    return true;
+  }
   function recordClassReceiver(site: ReferenceSite) {
     // Bare object literals have already been refined in this pass. Class
     // targets and chained calls can still refer to a previous import.
@@ -1812,7 +3058,12 @@ function indexResultConsumers(
         documentedSteps.add(sourceRangeKey(step.at));
       }
     }
-    if (!site.receiverChain) return writes.replacement?.(site);
+    if (!site.receiverChain) {
+      if (assignedInstanceMethod(site)) return;
+      if (writes.installations || site.explicitReceiver?.name === 'this')
+        installedOnConstruction(site);
+      return writes.replacement?.(site);
+    }
     if (namespaces) indexImportedClassReceiver(site, file, indexes, writes);
     if (getters) indexLiteralClassReceiver(file, site, indexes, writes, true);
   }
@@ -1890,7 +3141,9 @@ function nullableMethod(def: SymbolDefinition, indexes: ScopeResolutionIndexes) 
   const members = projectionDeclarations(indexes)?.get(def.filePath)?.indexedInvocations
     ?.nullableMembers;
   const range = def.declarationRange;
-  if (members && range) return members[range.startLine + ':' + range.startCol];
+  if (!members || !range) return;
+  const missing = members[range.startLine + ':' + range.startCol];
+  return missing === 'optional' ? 'undefined' : missing;
 }
 
 function invocationGuardFor(
@@ -2032,6 +3285,7 @@ function bindSelfResult(
   indexes: ScopeResolutionIndexes,
   uses: readonly (ReferenceSite | CallResultAssignmentSite)[],
   select: SelfResult,
+  writes: ReturnType<typeof literalClassWrites>,
   nested?: ReferenceSite,
   via?: Parameters<SelfResult>[3],
 ) {
@@ -2054,6 +3308,7 @@ function bindSelfResult(
       (selected ? indexes.defs.get(selected) : nested && chainedReceiverOwner(nested, indexes)),
     via ?? (element === 'await' ? 'await' : undefined),
     nested,
+    writes,
   );
   if (owner === undefined) return false;
   for (const use of uses) setSelfReceiver(use, site, owner, via, indexes);
@@ -2107,14 +3362,24 @@ function bindMemberResults(
   const namespaces = !!indexes.imports
     .statementsAt(file.moduleScope)
     ?.some((entry) => entry.kind === 'namespace' && !entry.typeOnly);
-  const consumers = indexResultConsumers(file, indexes, writes, namespaces, elements?.record);
+  let constructors: Map<string, ReferenceSite> | undefined;
+  function constructorSites() {
+    constructors ??= constructorCalls(file);
+    return constructors;
+  }
+  const consumers = indexResultConsumers(
+    file,
+    indexes,
+    writes,
+    namespaces,
+    constructorSites,
+    elements?.record,
+  );
   if (!consumers && !nested && !classAliases && !elements) return;
   const namespaceResult = namespaces ? documentedOverloadResult : undefined;
-  let constructors: Map<string, ReferenceSite> | undefined;
   function constructed(site: ReferenceSite) {
     if (!site.explicitReceiver?.name.endsWith(')')) return;
-    constructors ??= constructorCalls(file);
-    return receiverProducer(site, constructors, facts?.wrappedReceiverCalls);
+    return receiverProducer(site, constructorSites(), facts?.wrappedReceiverCalls);
   }
   function bindStaticResult(
     site: ReferenceSite,
@@ -2151,13 +3416,43 @@ function bindMemberResults(
     for (const use of uses) setSelfReceiver(use, site, target, undefined, indexes);
     return true;
   }
+  function projectsSelf(site: ReferenceSite) {
+    if (split.self.has(site.name) || site.explicitReceiver?.name === 'this') return true;
+    const guards = facts?.receiverGuards;
+    if (!guards?.assignments || !site.explicitReceiver || site.receiverChain) return false;
+    const receiver = guardedCallBinding(site, site.explicitReceiver.name, indexes, true);
+    return assignmentAt(guards, site.nameRange, receiver, file.filePath, indexes) !== undefined;
+  }
+  function hasInstalledMember(
+    site: ReferenceSite,
+    target: ReturnType<typeof nestedLiteralTargets.get>,
+  ) {
+    const member = target?.member;
+    // The actual function (or a rejected replacement) owns the result,
+    // even when a class method with the same name has an inferred type.
+    return (
+      !!member &&
+      (member.kind === 'inapplicable' ||
+        site.explicitReceiver?.name === 'this' ||
+        (target?.savedFunction === null && target.owner.def.type === 'Class'))
+    );
+  }
+  function bindInstalledResult(
+    site: ReferenceSite,
+    member?: ReceiverMemberResolution,
+    uses?: readonly (ReferenceSite | CallResultAssignmentSite)[],
+  ) {
+    if (!uses) return;
+    // An installed function has already passed the member's public signature.
+    const result = member?.kind === 'resolved' && fixedFactoryResult(member.definition, indexes);
+    if (result) return bindCallableUses(uses, site, result, indexes);
+    bindResultUses(uses, site, true);
+  }
   function bindProjectedCall(site: ReferenceSite) {
     const key = callRangeKey(site.atRange);
     const uses = consumers?.get(key);
-    if (writes.replacement && nestedLiteralTargets.get(site)?.member?.kind === 'inapplicable') {
-      if (uses) bindResultUses(uses, site, true);
-      return;
-    }
+    const target = nestedLiteralTargets.get(site);
+    if (hasInstalledMember(site, target)) return bindInstalledResult(site, target?.member, uses);
     indexNestedLiteral(file, site, nested, indexes);
     const literalClass = classAliases && indexLiteralClassReceiver(file, site, indexes, writes);
     const element = elements?.get(site, key);
@@ -2167,6 +3462,7 @@ function bindMemberResults(
         indexes,
         [element.site],
         self,
+        writes,
         constructed(site),
         facts?.indexedResults?.[key] ?? element.via,
       );
@@ -2180,8 +3476,8 @@ function bindMemberResults(
     const inner = constructed(site);
     if (
       !literalClass &&
-      split.self.has(site.name) &&
-      bindSelfResult(site, indexes, uses, self, inner, facts?.indexedResults?.[key])
+      projectsSelf(site) &&
+      bindSelfResult(site, indexes, uses, self, writes, inner, facts?.indexedResults?.[key])
     )
       return;
     // A chain rooted at a construction can omit the encoded receiver. Keep
@@ -2342,7 +3638,13 @@ function publishedResultName(
 
 function documentedOverloadResult(site: ReferenceSite, indexes: ScopeResolutionIndexes) {
   const workspace = projectionWorkspace(indexes);
-  if ((!workspace?.documentedOverloads && !site.explicitReceiver) || site.spreadArguments) return;
+  if (site.spreadArguments) return;
+  if (
+    !workspace?.documentedOverloads &&
+    !site.explicitReceiver &&
+    (site.arity || !freeOverloadNames.get(indexes.scopeTree)?.checked?.has(site.name))
+  )
+    return;
   const def = site.explicitReceiver
     ? publishedNamespaceFunction(site, indexes)
     : documentedFunction(site, indexes);
@@ -2357,6 +3659,7 @@ function documentedOverloadResult(site: ReferenceSite, indexes: ScopeResolutionI
     // The publication identifies the producer, even through a nested barrel.
     const name = site.explicitReceiver && publishedResultName(def, site, indexes);
     if (name) return documentedResultOwner(def, name, indexes);
+    if (!site.arity) return fixedFactoryResult(def, indexes, site);
     return;
   }
   const list = signatures.map((sig) => ({
@@ -2423,6 +3726,42 @@ export function rememberGenericWrite(
     source,
     declaredSpelling: source.declaredSpelling ?? source.rawName,
   });
+}
+
+function fixedFactorySource(fn: SymbolDefinition, indexes: ScopeResolutionIndexes) {
+  if (
+    !fn.typeParameters?.length ||
+    fn.type !== 'Function' ||
+    fn.parameterCount !== 0 ||
+    fn.returnType ||
+    !fn.declarationRange
+  )
+    return;
+  const scope = signatureScope(fn, indexes);
+  const source = scope && indexes.scopeTree.getParent(scope.id)?.typeBindings.get(scope.id);
+  if (
+    source?.source !== 'constructor-inferred' ||
+    !source.bindingRange ||
+    !rangesEqual(source.bindingRange, fn.declarationRange)
+  )
+    return;
+  return source;
+}
+
+function fixedFactoryResult(
+  fn: SymbolDefinition,
+  indexes: ScopeResolutionIndexes,
+  direct?: ReferenceSite,
+) {
+  const source = fixedFactorySource(fn, indexes);
+  if (!source) return;
+  if (
+    direct &&
+    (functionFamily(fn, indexes) || !applicableSignatures([fn], direct, indexes)?.length)
+  )
+    return;
+  const def = classValue(source.declaredAtScope, source.rawName, indexes, source.lookupPosition);
+  if (def) return { def, source, declaredSpelling: source.rawName };
 }
 
 function bindFunctionResult(
@@ -2522,7 +3861,14 @@ export function indexClassReceivers(
   if (families && methodArgument) families.methodArgument = methodArgument;
   const split = splitResultOwners(files, indexes);
   const writes = literalClassWrites(files, indexes, split.staticResults);
-  for (const file of files) bindMemberResults(file, indexes, split, self, writes);
+  for (const file of files) {
+    // A replacement can select a different function even in a file with
+    // no overloads or argument annotations.
+    for (const fact of file.callableFlowSites ?? []) {
+      if (fact.kind === 'seed' || fact.kind === 'copy') recordMemberSource(fact, indexes);
+    }
+    bindMemberResults(file, indexes, split, self, writes);
+  }
 }
 
 export function isMemberResultAssignment(
@@ -2772,12 +4118,7 @@ function indexFileCallArguments(
     return;
   // A barrel can publish a function under a spelling absent from the
   // consumer's bindings. Preserve argument facts for calls through its handle.
-  let namespaceNames: Set<string> | undefined;
-  for (const entry of indexes.imports.statementsAt(file.moduleScope) ?? []) {
-    if (entry.kind !== 'namespace' || entry.typeOnly) continue;
-    namespaceNames ??= new Set();
-    namespaceNames.add(entry.localName);
-  }
+  const namespaceNames = namespaceImports(file, indexes);
   if (namespaceNames) families = { ...families, namespaceNames };
   const calls = indexReferenceCalls(file, indexes, families, fluent.names, argumentFacts);
   if (!calls) return;
@@ -3324,6 +4665,8 @@ function contractOwner(
 export const registerClassConstructors = ((graph, files, lookup) => {
   let excluded = nonInheritableMethods.get(graph);
   for (const file of files) {
+    const aliases = methodAliases.get(file);
+    if (aliases) registerSymbolMethods(graph, lookup, aliases);
     const group = declarationScope(file.captureSideChannel)?.projections?.constructors;
     if (group?.kind !== 'constructor-members') continue;
     for (const key in group.members) {
@@ -3350,7 +4693,7 @@ function registerSymbolMethods(
   for (const method of methods) {
     const at = method.graphPosition ?? method.declarationRange;
     const key = method.literalMemberName;
-    if (!at || !key || method.type !== 'Method') continue;
+    if (!at || key === undefined) continue;
     const id = lookup.get(
       exactPositionKey(method.filePath, 'Method', at.startLine - 1, at.startCol),
     );
@@ -3364,7 +4707,6 @@ function registerSymbolMethods(
  * set is one property, represented by its first declaration. */
 export const registerTsMethodContracts = ((graph, _files, lookup, indexes) => {
   const overloads = methodOverloads.get(indexes.scopeTree);
-  if (overloads?.symbolMethods) registerSymbolMethods(graph, lookup, overloads.symbolMethods);
   if (!overloads?.methodOwners.size) return;
   const groups = new Map<string, MethodGroup>();
   for (const method of overloads.contracts) {
@@ -3465,12 +4807,15 @@ function matchesOverloadOwner(
   let owner = argumentReceiverOwner(call, indexes, inner);
   // A static call names the class value itself, without an instance type binding.
   if (!owner && !inner && !call.receiverChain && call.explicitReceiver?.name) {
-    const claim = lookupNameClaim(call.inScope, call.explicitReceiver.name, indexes, {
-      purpose: 'value',
-      position: call.atRange,
-    });
-    const value = soleBindingDefinition(claim.bindings);
-    if (value?.type === 'Class') owner = value;
+    if (call.explicitReceiver.name === 'this') owner = staticReceiverClass(call, indexes);
+    else {
+      const claim = lookupNameClaim(call.inScope, call.explicitReceiver.name, indexes, {
+        purpose: 'value',
+        position: call.atRange,
+      });
+      const value = soleBindingDefinition(claim.bindings);
+      if (value?.type === 'Class') owner = value;
+    }
   }
   return (
     !!owner &&
@@ -3895,7 +5240,8 @@ function parameterAnnotations(
     );
   if (params.length === signature.parameterCount) return { fixed: params };
   if (
-    formals?.length === signature.parameterCount &&
+    formals &&
+    formals.length === signature.parameterCount &&
     formals.every((p) => isLiteralParameter(p) || p.startsWith('{') || p.includes('=>'))
   )
     return { fixed: formals };
@@ -4685,21 +6031,8 @@ function interfaceDeclarationOrder(
   owner: SymbolDefinition,
   indexes: ScopeResolutionIndexes,
 ): Map<string, number> | undefined {
-  if (owner.type !== 'Interface' || !owner.declarationRange || !owner.qualifiedName) return;
-  const scope = makeScopeId({
-    filePath: owner.filePath,
-    range: owner.declarationRange,
-    kind: 'Class',
-  });
-  const name = owner.qualifiedName.slice(owner.qualifiedName.lastIndexOf('.') + 1);
-  const bindings = indexes.scopeTree.getParent(scope)?.bindings.get(name);
-  if (!bindings || bindings.length < 2) return;
-  const siblings = bindings
-    .map(({ def }) => def)
-    .filter(
-      (def) => def.type === 'Interface' && def.filePath === owner.filePath && def.declarationRange,
-    );
-  if (siblings.length < 2 || !siblings.some((def) => def.nodeId === owner.nodeId)) return;
+  const siblings = interfaceSiblings(owner, indexes);
+  if (!siblings) return;
   siblings.sort((a, b) => byPosition(b.declarationRange!, a.declarationRange!));
   return new Map(siblings.map((def, order) => [def.nodeId, order]));
 }
@@ -4928,6 +6261,100 @@ export const resolveTsMemberArguments: ScopeResolver['resolveReceiverMember'] = 
   return resolveMemberSignatures(owner, name, site, indexes, model, excludeMember);
 };
 
+export function returnedGetterCall(
+  member: SymbolDefinition,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  count: number | undefined,
+  shape: ReturnType<typeof memberShape>,
+): ReceiverMemberResolution | undefined {
+  if (typeof shape !== 'object') return;
+  const file = indexes.scopeTree.getScope(site.inScope)?.filePath;
+  const target = shape.target;
+  if (!target || count === undefined || !file) return { kind: 'unknown', candidateIds: [] };
+  if (count < shape.min || count > shape.max || rejectsAccess(member, site, indexes, file))
+    return { kind: 'inapplicable', candidateIds: [member.nodeId] };
+  return getterBody(member, target, site, indexes);
+}
+
+function getterBody(
+  member: SymbolDefinition,
+  target: Range,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+): ReceiverMemberResolution {
+  const file = indexes.scopeTree.getScope(site.inScope)?.filePath;
+  if (!file) return { kind: 'unknown', candidateIds: [] };
+  const changed =
+    projectionDeclarations(indexes)?.get(file)?.changedReceivers?.[sourceRangeKey(site.atRange)];
+  if (changed === null || changed === site.name) return { kind: 'unknown', candidateIds: [] };
+  const definition = ownedCallableAt(member.filePath, target, 'Function', indexes);
+  return definition
+    ? { kind: 'resolved', definition, dispatchMember: member }
+    : { kind: 'unknown', candidateIds: [] };
+}
+
+// The getter and setter share a key. A call reads the property, even
+// when the argument count would also match the setter.
+function pairedGetter(
+  methods: readonly SymbolDefinition[],
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+) {
+  if (methods.length !== 2) return;
+  const getter = methods[0].parameterCount === 0 ? methods[0] : methods[1];
+  const setter = getter === methods[0] ? methods[1] : methods[0];
+  if (
+    getter.parameterCount === 0 &&
+    setter.parameterCount === 1 &&
+    isGetter(getter, site, indexes) &&
+    isGetter(setter, site, indexes)
+  )
+    return getter;
+}
+
+// An explicit this parameter or JSDoc receiver declares the accepted type.
+// Preserve its dispatch checks before considering a particular getter body.
+function documentedThisReceiver(site: ReferenceSite, indexes: ScopeResolutionIndexes) {
+  if (site.explicitReceiver?.name !== 'this' || site.receiverChain) return;
+  const file = indexes.scopeTree.getScope(site.inScope)?.filePath;
+  const declared = file && projectionDeclarations(indexes)?.get(file)?.declaredReceivers;
+  if (!declared) return;
+  const binding = findReceiverTypeBinding(site.inScope, 'this', indexes, {
+    purpose: 'value',
+    position: site.atRange,
+  });
+  if (binding?.bindingRange && declared[sourceRangeKey(binding.bindingRange)]) return binding;
+}
+
+export const resolveJsGetter: NonNullable<ScopeResolver['resolveReceiverMember']> = (
+  owner,
+  name,
+  site,
+  indexes,
+  model,
+  excludeMember,
+) => {
+  if (owner.type !== 'Class') return;
+  const files = projectionDeclarations(indexes);
+  if (
+    !files?.get(owner.filePath)?.returnedCallables?.getters &&
+    !indexes.methodDispatch.mroFor(owner.nodeId).length
+  )
+    return;
+  const methods = methodsForArguments(owner, name, indexes, model, excludeMember);
+  const member = methods.length === 1 ? methods[0] : pairedGetter(methods, site, indexes);
+  if (!member?.declarationRange) return;
+  const target = files?.get(member.filePath)?.returnedCallables?.getters?.[
+    sourceRangeKey(member.declarationRange)
+  ];
+  if (!target || documentedThisReceiver(site, indexes)) return;
+  const receiver = site.explicitReceiver?.name === 'super' ? undefined : owner.nodeId;
+  if (documentedMethodRejection(member, site, indexes, receiver) === 'inapplicable')
+    return { kind: 'inapplicable', candidateIds: [member.nodeId] };
+  return getterBody(member, target, site, indexes);
+};
+
 function resolveMemberSignatures(
   owner: SymbolDefinition,
   name: string,
@@ -4963,23 +6390,40 @@ function resolveMemberSignatures(
     if (selected?.kind === 'resolved' && checksMethodSignature(selected.definition))
       return resolveTsOverloadSet([selected.definition], site, indexes);
   }
-  // A lone interface or ambient declaration has no implementation
-  // to check later. Generic methods are checked at instantiation.
-  if (
-    methods.length === 1 &&
-    (methods[0].isOverloadSignature
-      ? checksMethodSignature(methods[0])
-      : site.spreadArguments ||
-        typedRestMethod(methods[0]) ||
-        (checksMethodSignature(methods[0]) &&
-          omittedVoidParameters(methods[0], site.arity, indexes)))
-  )
-    return resolveTsOverloadSet([...methods], site, indexes);
-  if (methods.length < 2) return undefined;
+  if (!methods.length) return;
+  const single = methods.length === 1 ? methods[0] : pairedGetter(methods, site, indexes);
+  if (single) return resolveSingleMember(single, site, indexes);
   const signatures = methods.filter((def) => def.isOverloadSignature);
   // Static and instance overload families can share an owner and a spelling.
   if (!signatures.length || methods.length - signatures.length > 1) return undefined;
   return resolveMethodOverloads(signatures, site, indexes);
+}
+
+function resolveSingleMember(
+  member: SymbolDefinition,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+) {
+  // A lone interface or ambient declaration has no implementation
+  // to check later. Generic methods are checked at instantiation.
+  if (member.isOverloadSignature) {
+    if (checksMethodSignature(member)) return resolveTsOverloadSet([member], site, indexes);
+    return;
+  }
+  if (member.parameterCount === 0 && !site.spreadArguments) {
+    const shape = memberShape(
+      member,
+      projectionDeclarations(indexes)?.get(member.filePath)?.indexedInvocations,
+    );
+    const result = returnedGetterCall(member, site, indexes, site.arity, shape);
+    if (result) return result;
+  }
+  if (
+    site.spreadArguments ||
+    typedRestMethod(member) ||
+    (checksMethodSignature(member) && omittedVoidParameters(member, site.arity, indexes))
+  )
+    return resolveTsOverloadSet([member], site, indexes);
 }
 
 function resolveMethodOverloads(
@@ -5914,7 +7358,7 @@ function rejectsAssignedInvocation(
   );
 }
 
-function assignedInvocation(
+export function assignedInvocation(
   site: ReferenceSite,
   indexes: ScopeResolutionIndexes,
 ): ReceiverMemberResolution | undefined {
@@ -5928,28 +7372,37 @@ function assignedInvocation(
   return { kind: 'resolved', definition: target };
 }
 
+function assignedFunctionBinding(
+  inScope: ScopeId,
+  name: string,
+  atRange: Range,
+  indexes: ScopeResolutionIndexes,
+) {
+  const local = findAllCallableBindingsInScope(inScope, name, indexes, {
+    purpose: 'value',
+    callee: true,
+    position: atRange,
+  });
+  if (local.length)
+    return local.length === 1 && local[0].type === 'Function' ? local[0] : undefined;
+  const file = indexes.scopeTree.getScope(inScope)?.filePath;
+  if (!file) return;
+  const facts = projectionDeclarations(indexes)?.get(file);
+  if (facts?.valueAliases)
+    return copiedCallable({ inScope, name, atRange }, file, facts, indexes)?.def;
+}
+
 function replacementTarget(site: ReferenceSite, write: Range, indexes: ScopeResolutionIndexes) {
-  const source = methodOverloads.get(indexes.scopeTree)?.assignedSources?.get(write);
+  const source = memberSources.get(indexes.scopeTree)?.get(write);
   if (!source) return;
-  const { destination } = source;
-  const targetName = source.kind === 'seed' ? source.targetName : source.source.name;
-  const targetQualifiedName =
-    source.kind === 'seed' ? source.targetQualifiedName : source.source.qualifiedName;
-  const targetRange = source.kind === 'seed' ? source.targetRange : source.source.atRange;
-  if (!targetQualifiedName) {
-    const local = findAllCallableBindingsInScope(destination.inScope, targetName, indexes, {
-      purpose: 'value',
-      callee: true,
-      position: targetRange,
-    });
-    if (local.length === 1 && local[0].type === 'Function') return local[0];
-    return;
-  }
+  const { inScope, targetName, targetQualifiedName, targetRange } = memberInput(source);
+  if (!targetQualifiedName)
+    return assignedFunctionBinding(inScope, targetName, targetRange, indexes);
   const [receiver, key, more] = targetQualifiedName.split('.');
   if (!receiver || more || key !== targetName) return;
   const ref = {
     ...site,
-    inScope: destination.inScope,
+    inScope,
     atRange: targetRange,
     name: targetName,
     explicitReceiver: { name: receiver },
@@ -5962,7 +7415,14 @@ function replacedField(site: ReferenceSite, indexes: ScopeResolutionIndexes) {
   const receiver = site.explicitReceiver?.name;
   if (!receiver || site.receiverChain) return;
   const scope = indexes.scopeTree.getScope(site.inScope);
-  if (scope?.kind !== 'Block' && !scope?.lookupPolicy?.callableWrites) return;
+  if (
+    scope?.kind !== 'Block' &&
+    scope?.kind !== 'Object' &&
+    !scope?.lookupPolicy?.callableWrites &&
+    !scope?.lookupPolicy?.callableReceiverAliases &&
+    !scope?.lookupPolicy?.callableMemberInvocation
+  )
+    return;
   return assignedMember(site.inScope, receiver + '.' + site.name, indexes, site.atRange);
 }
 
@@ -5973,7 +7433,13 @@ export function rejectsReplacedMember(
   indexes: ScopeResolutionIndexes,
 ) {
   const write = replacedField(site, indexes);
-  return !!write && replacementTarget(site, write, indexes)?.nodeId !== def.nodeId;
+  if (write) return replacementTarget(site, write, indexes)?.nodeId !== def.nodeId;
+  const receiver = site.explicitReceiver?.name;
+  if (!receiver || site.receiverChain) return false;
+  const local = indexes.scopeTree.getScope(site.inScope);
+  if (!local?.lookupPolicy?.deferParentActivation || local.typeBindings.has(receiver)) return false;
+  const changes = projectionDeclarations(indexes)?.get(local.filePath)?.changedLiteralCalls;
+  return changes?.[sourceRangeKey(site.atRange)] === null;
 }
 
 function rejectsAccess(
@@ -6151,11 +7617,19 @@ function matchingLiteralFunction(
   return literalFunctionBinding(indexes.scopeTree.getScope(id)?.bindings.get(site.name));
 }
 
-function literalFunctionBinding(bindings: readonly BindingRef[] | undefined) {
+function literalFunctionBinding(bindings: readonly BindingRef[] | undefined, variable = false) {
   if (bindings?.length !== 2) return;
   const fn = bindings.find(({ def }) => def.type === 'Function')?.def;
-  const key = bindings.find(({ def }) => def.type === 'Property')?.def.nameRange;
-  if (key && fn?.nameRange && sourceRangeKey(key) === sourceRangeKey(fn.nameRange)) return fn;
+  const key = bindings.find(({ def }) =>
+    variable ? def.type === 'Variable' || def.type === 'Const' : def.type === 'Property',
+  )?.def;
+  if (
+    key?.nameRange &&
+    fn?.nameRange &&
+    key.filePath === fn.filePath &&
+    sourceRangeKey(key.nameRange) === sourceRangeKey(fn.nameRange)
+  )
+    return fn;
 }
 
 type CallableAnnotation = NonNullable<ReceiverFacts['annotatedCallables']>[string];
@@ -6197,7 +7671,7 @@ function invocationSignature(
 /** Resolve an unmodified copy in its own declaration scope. A nearer
  * annotation replaces the source signature, never its graph identity. */
 function copiedCallable(
-  site: ReferenceSite,
+  site: Pick<ReferenceSite, 'inScope' | 'name' | 'atRange'>,
   file: string,
   facts: ReceiverFacts,
   indexes: ScopeResolutionIndexes,
@@ -6228,6 +7702,67 @@ function copiedCallable(
   return def && { def, annotation };
 }
 
+// An inline initializer is a Method. A plain property starts at its name,
+// unlike a static declaration, whose range includes the modifier.
+function bodyFieldBinding(def: SymbolDefinition, id: string, indexes: ScopeResolutionIndexes) {
+  if (isCallableFieldDefinition(def)) return classMemberSide(def, id, indexes) === 'instance';
+  return (
+    def.type === 'Property' &&
+    def.ownerId === id &&
+    !!def.nameRange &&
+    !!def.declarationRange &&
+    byPosition(def.nameRange, def.declarationRange) === 0
+  );
+}
+
+function declaredInstanceField(
+  path: readonly string[],
+  name: string,
+  indexes: ScopeResolutionIndexes,
+) {
+  let field = false;
+  let constructed = false;
+  for (const id of path) {
+    const scope = classScope(indexes, id);
+    constructed ||= !scope || scope.bindings.has('constructor');
+    field ||=
+      scope?.bindings.get(name)?.some(({ def }) => bodyFieldBinding(def, id, indexes)) ?? false;
+  }
+  // An explicit constructor can install an accessor or return a proxy.
+  if (field) return constructed ? 'constructed' : 'plain';
+}
+
+// A setter can consume a write. Intervening statements can replace the new
+// value through another alias before the receiver is read.
+function blocksMemberRegistration(
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  writes: ReceiverFacts['opaqueMemberWrites'],
+) {
+  const receiver = site.explicitReceiver?.name;
+  if (!receiver || site.receiverChain) return false;
+  const scope = indexes.scopeTree.getScope(site.inScope);
+  const local = scope?.typeBindings.get(receiver)?.source === 'constructor-inferred';
+  if (!local && !writes) return false;
+  const write = replacedField(site, indexes);
+  if (!write && !local) return false;
+  const key = write && writes?.[callRangeKey(write)];
+  if (write && key === undefined) return false;
+  if (
+    write &&
+    (key !== site.name ||
+      !site.precedingMemberWrite ||
+      !rangesOverlap(write, site.precedingMemberWrite))
+  )
+    return true;
+  const owner = directReceiverOwner(site, indexes);
+  if (!owner) return !!write;
+  const path = [owner.nodeId, ...indexes.methodDispatch.mroFor(owner.nodeId)];
+  const field = declaredInstanceField(path, site.name, indexes);
+  if (field) return !write || field !== 'plain';
+  return !!write && !prototypeMethod(path, site.name, indexes);
+}
+
 // A dispatch registration represents the initializer. A later write cannot
 // reuse it even when the concrete replacement remains unknown.
 export const filterChangedLiteralCalls: ScopeResolver['callableValueFilter'] = (
@@ -6236,9 +7771,23 @@ export const filterChangedLiteralCalls: ScopeResolver['callableValueFilter'] = (
   indexes,
 ) => {
   if (site.callForm !== 'member') return;
-  if (prototypeReceiverChanged(site, indexes)) return () => false;
-  const changes = projectionDeclarations(indexes)?.get(file)?.changedLiteralCalls;
-  if (changes?.[sourceRangeKey(site.atRange)] !== undefined) return () => false;
+  if (
+    prototypeReceiverChanged(site, indexes) ||
+    nestedLiteralTargets.get(site)?.savedFunction === null
+  )
+    return () => false;
+  const facts = projectionDeclarations(indexes)?.get(file);
+  if (blocksMemberRegistration(site, indexes, facts?.opaqueMemberWrites)) return () => false;
+  const changes = facts?.changedLiteralCalls;
+  if (site.explicitReceiver?.name === 'this') {
+    const type = facts?.declaredReceivers && documentedThisReceiver(site, indexes);
+    if (type?.rawName === 'unknown' || type?.lookupPurpose === 'value') return () => false;
+    if (!nestedLiteralTargets.has(site)) return;
+  }
+  if (changes?.[sourceRangeKey(site.atRange)] !== undefined) {
+    const active = nestedLiteralTargets.get(site)?.savedFunction;
+    return active ? (candidate) => candidate.nodeId === active.nodeId : () => false;
+  }
 };
 
 // The graph target of an assigned function can be its Variable definition.
@@ -6306,9 +7855,57 @@ export function rejectsFunctionCall(
   if (!def) return false;
   if (def === 'untyped') return explicit;
   if (def === 'noncallable') return true;
-  if (site.callForm === 'member' && replacedField(site, indexes))
-    return rejectsAssignedTarget(def, site, indexes, file, explicit);
+  const installed = selectedInstanceCallback(site, target);
+  if (installed || (site.callForm === 'member' && replacedField(site, indexes)))
+    return rejectsAssignedTarget(def, site, indexes, file, explicit && !installed);
   return rejectsSignatureArguments(def, site, indexes, file, explicit);
+}
+
+function selectedInstanceCallback(site: ReferenceSite, target: SymbolDefinition) {
+  if (
+    site.callForm !== 'member' ||
+    (target.type !== 'Function' && (target.type !== 'Method' || target.ownerId))
+  )
+    return false;
+  const nested = nestedLiteralTargets.get(site);
+  return (
+    nested?.owner.def.type === 'Class' &&
+    nested.member?.kind === 'resolved' &&
+    nested.member.definition.nodeId === target.nodeId
+  );
+}
+
+// Check the installed function against just the arguments that it consumes.
+// A tuple may occupy several positions, including all of the ignored suffix.
+function assignedPrefix(site: ReferenceSite, count: number, indexes: ScopeResolutionIndexes) {
+  if (!hasSpreadArguments(site))
+    return count < site.arity
+      ? { ...site, arity: count, argumentTypes: site.argumentTypes?.slice(0, count) }
+      : site;
+  const args = expandSpreadArguments(
+    boundCallArguments(site, site.argumentTypes ?? [], indexes),
+    site,
+    indexes,
+  );
+  if (
+    !args ||
+    args.openSpread !== undefined ||
+    args.types.length <= count ||
+    args.enumArguments?.size
+  )
+    return site;
+  // A nominal argument needs its own lookup position after expansion.
+  const types = args.types.slice(0, count);
+  if (types.some((type) => !primitiveTypes.has(type))) return site;
+  const call = {
+    ...site,
+    arity: count,
+    argumentTypes: types,
+    argumentDetails: undefined,
+    spreadArguments: undefined,
+  };
+  if (count && args.evidence) evidenceByCall.set(call, args.evidence.slice(0, count));
+  return call;
 }
 
 function rejectsAssignedTarget(
@@ -6318,15 +7915,10 @@ function rejectsAssignedTarget(
   file: string,
   explicit: boolean,
 ) {
-  // A callback may ignore trailing arguments accepted by the declared signature.
   const count = def.parameterCount;
   const call =
-    count !== undefined &&
-    count < site.arity &&
-    !def.variadicParameter &&
-    !explicit &&
-    !hasSpreadArguments(site)
-      ? { ...site, arity: count, argumentTypes: site.argumentTypes?.slice(0, count) }
+    count !== undefined && !def.variadicParameter && !explicit
+      ? assignedPrefix(site, count, indexes)
       : site;
   return rejectsSignatureArguments(def, call, indexes, file, explicit);
 }

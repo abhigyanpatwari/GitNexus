@@ -94,7 +94,7 @@ describe('class_static_block scope isolation (#1646)', () => {
       expect(res.calls).toEqual([`Class:${file}:Sub -> Method:${file}:Base.baseSetup#0`]);
     });
 
-    it('resolves own static `this.create()` while suppressing outer `this.leak().foo()` and unmodeled compound tails', async () => {
+    it('resolves the result of the inner static factory without leaking the outer receiver', async () => {
       const factorySig = ext === 'ts' ? 'static create(): Product' : 'static create()';
       const jsdoc = ext === 'js' ? '/** @returns {Product} */' : '';
       const res = await analyzeFiles({
@@ -117,13 +117,12 @@ describe('class_static_block scope isolation (#1646)', () => {
         ].join('\n'),
       });
       expect(res.failures).toBe(0);
-      // `this.create()` resolves to `Outer.Inner.create#0`, `this.leak()` is
-      // suppressed without leaking to `Outer.leak#0`, and chained `.run()` /
-      // `.foo()` fallback edges are suppressed (compound `this` return-type
-      // folding in static blocks is out of scope here).
+      // The inner class supplies create and its result supplies run.
+      // The enclosing instance supplies neither leak nor a receiver for foo.
       expect(res.calls).toEqual(
         [
           `Class:${file}:Outer.Inner -> Method:${file}:Outer.Inner.create#0`,
+          `Class:${file}:Outer.Inner -> Method:${file}:Product.run#0`,
           `Method:${file}:Outer.Inner.create#0 -> Class:${file}:Product`,
           `Method:${file}:Outer.leak#0 -> Class:${file}:Product`,
         ].sort(),

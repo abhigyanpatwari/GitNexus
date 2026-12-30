@@ -14,6 +14,17 @@ function calls({ graph }: PipelineResult) {
   ).sort(compareCodeUnits);
 }
 
+/** Verify the exact call site in addition to the complete list of source and target pairs. */
+export function assertCallAt(
+  graph: PipelineResult['graph'],
+  caller: string,
+  target: string,
+  span: string,
+) {
+  const id = 'rel:CALLS:' + caller + '->' + target + ':' + span;
+  assert.ok(graph.getRelationship(id), id);
+}
+
 /** Replay the worker's per-file packs, which store both parse facts and scopes. */
 export async function assertCachedCalls(
   files: Record<string, string>,

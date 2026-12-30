@@ -23,10 +23,14 @@ import {
   callbackDisplayName,
   isDetachedCallback,
 } from '../../ts-js-hoc-utils.js';
-import { canonicalTypeScriptName, methodPropertyName, unwrapLiteral } from './identifiers.js';
+import {
+  canonicalTypeScriptName,
+  literalPropertyKeyQuery,
+  methodPropertyKeyQuery,
+  methodPropertyName,
+  unwrapLiteral,
+} from './identifiers.js';
 import { callableKinds, directReturnValue } from './default-factory.js';
-
-export { callableKinds };
 
 // Keep the function node so the provider can distinguish file-level blocks
 // and namespace members in both definition and caller identities.
@@ -260,6 +264,11 @@ export const pairKeyName = (keyNode: SyntaxNode | null | undefined): string | nu
     return methodPropertyName(keyNode) ?? keyNode.text;
   }
   if (keyNode.type === 'string') return methodPropertyName(keyNode) ?? null;
+  if (keyNode.type === 'computed_property_name') {
+    const value = keyNode.parent?.childForFieldName('value');
+    if (value?.type === 'arrow_function' || value?.type === 'function_expression')
+      return methodPropertyName(keyNode) ?? null;
+  }
   return null;
 };
 
@@ -281,12 +290,32 @@ export function callableFlowName(node: SyntaxNode): string | undefined {
 export function unboundCallableQuery(
   anchor: 'definition.function' | 'declaration.function',
 ): string {
-  const marker = anchor === 'declaration.function' ? ' @callable.unbound' : '';
-  const argument = anchor === 'declaration.function' ? ' @callable.argument' : '';
+  const declaration = anchor === 'declaration.function';
+  const marker = declaration ? ' @callable.unbound' : '';
+  const argument = declaration ? ' @callable.argument' : '';
   // Use the public ESM name while keeping the body at the callable's own position.
-  const name = anchor === 'declaration.function' ? 'declaration.name' : 'name';
+  const name = declaration ? 'declaration.name' : 'name';
   const anonymous = '[(arrow_function) (function_expression !name) (generator_function !name)]';
   const callable = `[(arrow_function) (function_expression) (generator_function)] @${anchor}${marker}`;
+  // A computed pair has no raw identifier. Only the language's key decoder
+  // can prove its name. The scope keeps both the property and its function.
+  const key =
+    `(computed_property_name ${methodPropertyKeyQuery})` +
+    (declaration ? ' @declaration.name @literal.key' : '');
+  const value = '[(arrow_function) (function_expression)]';
+  const namedProperty = declaration ? 'declaration.property' : 'definition.property';
+  const decoded = declaration ? 'literal.key' : 'name.literal';
+  // Both graph queries already declare plain return-statement fields.
+  // Concise arrows and grouped returns use the same object and key anchors.
+  const returned = `(object [
+    (pair key: (property_identifier) @${name} value: (identifier)) @${namedProperty}
+    (shorthand_property_identifier) @${name} @${namedProperty}
+  ])`;
+  const property = declaration
+    ? `
+(variable_declarator name: (identifier)
+  value: (object (pair key: ${key} value: ${value}) @declaration.property))`
+    : '';
   return `
 (export_statement "default" @${name} value: ${anonymous} @${anchor})
 ; A pair can name a grouped function even when it has a private recursion name.
@@ -295,6 +324,16 @@ export function unboundCallableQuery(
 ; Escape sequences leave it unset so the provider decodes the complete string.
 (pair key: (string . (string_fragment)? @${name} .)
   value: [(arrow_function) (function_expression)] @${anchor})
+(pair key: ${key} value: ${value} @${anchor})
+${property}
+${declaration ? `(return_statement ${returned})` : ''}
+(return_statement (parenthesized_expression ${returned}))
+(arrow_function body: (parenthesized_expression ${returned}))
+; A literal key holding a named value has its own declaration, separate
+; from the value selected at a call.
+(variable_declarator name: (identifier)
+  value: (object (pair key: [(string) (number) (computed_property_name ${literalPropertyKeyQuery})] @${name} @${decoded}
+    value: [(identifier) (parenthesized_expression)]) @${namedProperty}))
 (expression_statement
   (call_expression
     arguments: (arguments ${callable})))
@@ -315,35 +354,41 @@ export function unboundCallableQuery(
 
 /** A named function or class expression binds its private name inside itself.
  * The public binding still names the sole definition. */
+export function expressionNameBinding(scope: Scope) {
+  if ((scope.kind !== 'Function' && scope.kind !== 'Class') || !scope.ownedDefs.length) return;
+  // Local loaders record parameters at the same range. A parameter or
+  // declaration with this spelling shadows the expression's name.
+  const self = scope.nameClaims?.find(
+    (claim) =>
+      claim.kind === 'binding' &&
+      claim.purpose === (scope.kind === 'Class' ? 'both' : 'value') &&
+      claim.hoisted &&
+      !claim.isParameter &&
+      sourceRangeKey(claim.range) === sourceRangeKey(scope.range),
+  );
+  if (!self || scope.bindings.has(self.name) || nameClaimsFor(scope, self.name).length !== 1)
+    return;
+  const defs = scope.ownedDefs.filter(
+    (def) =>
+      def.type === scope.kind &&
+      def.declarationRange &&
+      sourceRangeKey(def.declarationRange) === sourceRangeKey(scope.range),
+  );
+  if (defs.length !== 1) return;
+  return { name: self.name, def: defs[0], range: self.range };
+}
+
 export function bindFunctionExpressionNames(
   files: readonly ParsedFile[],
   indexes: ScopeResolutionIndexes,
 ) {
   const additions = indexes.bindingAugmentations as Map<ScopeId, Map<string, BindingRef[]>>;
   function bind(scope: Scope) {
-    if ((scope.kind !== 'Function' && scope.kind !== 'Class') || !scope.ownedDefs.length) return;
-    // Local loaders record parameters at the same range. A parameter or
-    // declaration with this spelling shadows the expression's name.
-    const self = scope.nameClaims?.find(
-      (claim) =>
-        claim.kind === 'binding' &&
-        claim.purpose === (scope.kind === 'Class' ? 'both' : 'value') &&
-        claim.hoisted &&
-        !claim.isParameter &&
-        sourceRangeKey(claim.range) === sourceRangeKey(scope.range),
-    );
-    if (!self || scope.bindings.has(self.name) || nameClaimsFor(scope, self.name).length !== 1)
-      return;
-    const defs = scope.ownedDefs.filter(
-      (def) =>
-        def.type === scope.kind &&
-        def.declarationRange &&
-        sourceRangeKey(def.declarationRange) === sourceRangeKey(scope.range),
-    );
-    if (defs.length !== 1) return;
+    const self = expressionNameBinding(scope);
+    if (!self) return;
     const bucket = additions.get(scope.id) ?? new Map<string, BindingRef[]>();
     if (bucket.has(self.name)) return;
-    bucket.set(self.name, [{ def: defs[0], origin: 'local', declarationRange: self.range }]);
+    bucket.set(self.name, [{ def: self.def, origin: 'local', declarationRange: self.range }]);
     additions.set(scope.id, bucket);
   }
   for (const file of files) for (const scope of file.scopes) bind(scope);

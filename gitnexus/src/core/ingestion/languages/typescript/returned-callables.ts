@@ -1,12 +1,12 @@
+import { buildRangeLookup } from 'gitnexus-shared/scope-resolution/position-index.js';
+import { rangesEqual } from 'gitnexus-shared/scope-resolution/scope-tree.js';
+import { soleBindingDefinition } from 'gitnexus-shared/scope-resolution/name-claims.js';
 import {
-  buildRangeLookup,
   getLanguageFromFilename,
   makeScopeId,
   SupportedLanguages,
-  rangesEqual,
   rangesOverlap,
   selectClaimsAtScope,
-  soleBindingDefinition,
   type ImportEdge,
   type ParsedFile,
   type Range,
@@ -52,6 +52,7 @@ import { directFactoryReturn, factoryResultUse, outerReference } from './default
 
 import { declarationScope } from './module-kind.js';
 import { beforeEval } from './script-scope.js';
+import { hasMethodModifier } from './callable-fields.js';
 import {
   hasCommonJsWrapper,
   isChangedModuleValue,
@@ -61,7 +62,13 @@ import {
 } from './module-exports.js';
 import { recordCommonJsMember } from './cjs-export-receiver.js';
 import type { ReceiverFacts } from './awaited.js';
-import { rejectsFunctionCall, resolveTsOverloadSet } from './call-arguments.js';
+import {
+  nestedLiteralTargets,
+  rejectsFunctionCall,
+  unresolvedKeyCalls,
+  resolveTsOverloadSet,
+} from './call-arguments.js';
+import { invalidateCallableImport } from '../../scope-resolution/passes/callable-value-flow.js';
 import { functionFamily, projectionDeclarations } from './projection-declarations.js';
 
 interface CallbackArgument {
@@ -75,6 +82,8 @@ interface CallbackArgument {
 /** Store source spans only. The inner call and the returned closure can live in different files. */
 export interface ReturnedCallables {
   callbackArguments?: Record<string, CallbackArgument[]>;
+  /** Possible implementations at an immediate call after a conditional write. */
+  conditionalMembers?: Record<string, CallbackArgument[]>;
   /** A null slot defers the decision about a possible Function receiver to binding. */
   callbackInvocations?: Record<string, number | null>;
   /** Immediately invoked object fields by the installed identifier's range. */
@@ -88,6 +97,8 @@ export interface ReturnedCallables {
   commonJsCalls?: Record<string, { key: string; range: Range; local?: string } | null>;
   /** Literal calls by target range, retaining the caller for a forwarded argument. */
   immediateCalls?: Record<string, Range | { caller: Range; invocation: Range }>;
+  /** A getter returns this single closure. Key by accessor, not spelling. */
+  getters?: Record<string, Range>;
   /** Returned expression to its immutable factory. */
   factories?: Record<string, string>;
   /** Saved calls through stable object fields, indexed by the call's exact range. */
@@ -125,6 +136,14 @@ export function captureFactoryReturn(facts: ReturnedCallables, value: SyntaxNode
   const parent = outerParenthesizedExpression(value).parent;
   const factory = parent?.type === 'return_statement' ? parent.parent?.parent : parent;
   if (!factory) return;
+  if (factory.type === 'method_definition') {
+    if (hasMethodModifier(factory, 'get') && directFactoryReturn(factory)?.id === value.id) {
+      facts.getters ??= {};
+      const member = syntheticCapture('@declaration.method', factory, '').range;
+      facts.getters[sourceRangeKey(member)] = at;
+    }
+    return;
+  }
   if (factory.type !== 'function_declaration') {
     const binding = factory.parent;
     if (
@@ -184,11 +203,24 @@ function requestedCalls(files: readonly ParsedFile[]) {
 export function* returnedCallBindingSites(files: readonly ParsedFile[]): Iterable<ReferenceSite> {
   const { callbacks, factories } = requestedCalls(files);
   for (const file of files) {
-    const facts = declarationScope(file.captureSideChannel)?.returnedCallables;
+    const evidence = declarationScope(file.captureSideChannel);
+    const facts = evidence?.returnedCallables;
     const calls = factories || facts?.identityReturns ? facts?.calls : undefined;
-    const args = callbacks ? facts : undefined;
-    if (!calls && !args?.callbackArguments && !args?.callbackInvocations) continue;
-    for (const site of file.referenceSites) if (needsCallBinding(site, calls, args)) yield site;
+    const args = callbacks || facts?.conditionalMembers ? facts : undefined;
+    const stored = !!(
+      evidence?.nestedLiterals &&
+      (evidence.literalValues || evidence.changedLiteralCalls)
+    );
+    if (
+      !calls &&
+      !args?.callbackArguments &&
+      !args?.callbackInvocations &&
+      !args?.conditionalMembers &&
+      !stored
+    )
+      continue;
+    for (const site of file.referenceSites)
+      if (needsCallBinding(site, calls, args, stored)) yield site;
   }
 }
 
@@ -196,13 +228,17 @@ function needsCallBinding(
   site: ReferenceSite,
   calls: ReturnedCallables['calls'],
   args: ReturnedCallables | undefined,
+  stored: boolean,
 ) {
   if (site.kind !== 'call' || (site.callForm !== 'free' && site.callForm !== 'member'))
     return false;
+  if (stored && nestedLiteralTargets.get(site)?.savedFunction) return true;
+  if (!calls && !args) return false;
   const key = sourceRangeKey(site.atRange);
   return (
     !!calls?.[key] ||
     !!args?.callbackArguments?.[key] ||
+    !!args?.conditionalMembers?.[key] ||
     args?.callbackInvocations?.[key] !== undefined
   );
 }
@@ -568,8 +604,9 @@ function changedImportCalls(
     namespace ||= edge.kind === 'namespace';
     if (!edge.targetFile || !edge.targetDefId) continue;
     const target = exports.get(edge.targetFile, edge.targetExportedName);
-    if (!target || !(isChangedModuleValue(target.def) || wrappers?.exports.has(target.def)))
-      continue;
+    if (!target) continue;
+    if (isChangedModuleValue(target.def)) invalidateCallableImport(indexes, edge);
+    else if (!wrappers?.exports.has(target.def)) continue;
     changed ??= new Map();
     changed.set(edge, target.def);
   }
@@ -622,11 +659,19 @@ function changedImportCalls(
     return true;
   }
   return (site: ReferenceSite) => {
-    if (site.callForm !== 'free') return false;
+    const registration =
+      site.kind === 'value-ref' &&
+      site.propertyKey !== undefined &&
+      (!!site.propertyOwner?.name || indexes.scopeTree.getScope(site.inScope)?.kind === 'Object');
+    if (!registration && site.callForm !== 'free') return false;
     const claim = lookupNameClaim(site.inScope, site.name, indexes, {
       purpose: 'value',
       position: site.atRange,
     });
+    if (registration) {
+      const target = changedValue(claim.imports);
+      return target !== undefined && isChangedModuleValue(target);
+    }
     if (claim.imports.length) return handle(site, changedValue(claim.imports));
     const at = claim.typeBinding?.bindingRange;
     if (!aliases || !at || claim.scope?.filePath !== file.filePath) return false;
@@ -702,18 +747,54 @@ export const blockDynamicCalls: NonNullable<ScopeResolver['resolveDependentRefer
     const pending = uninitializedCommonJsCalls(file, indexes);
     // The filtered files are consumers. Their imports can come from another provider.
     const changed = changedImportCalls(file, indexes, wrappers, declared);
-    if (!lookup && !pending && !changed) continue;
-    const remaining = file.referenceSites.filter(
-      (site) =>
-        site.kind !== 'call' ||
-        (!pending?.(site) &&
-          !(lookup && dynamicLookup(lookup, file, site, indexes)) &&
-          !changed?.(site)),
-    );
-    if (remaining.length !== file.referenceSites.length) replacements.set(file.filePath, remaining);
+    if (!lookup && !pending && !changed && !declarationScope(file.captureSideChannel)?.importedKeys)
+      continue;
+    const remaining = filterChangedReferences(file.referenceSites, (site) => {
+      if (site.kind === 'value-ref') return changed?.(site);
+      if (site.kind === 'call')
+        return (
+          unresolvedKeyCalls.has(site) ||
+          pending?.(site) ||
+          (lookup && dynamicLookup(lookup, file, site, indexes)) ||
+          changed?.(site)
+        );
+    });
+    if (remaining) replacements.set(file.filePath, remaining);
   }
   return replacements;
 };
+
+/** Preserve the source read of a live binding. After a write its declaration
+ * no longer proves which implementation the literal captured. */
+function filterChangedReferences(
+  sites: readonly ReferenceSite[],
+  blocked: (site: ReferenceSite) => boolean | undefined,
+) {
+  let remaining: ReferenceSite[] | undefined;
+  for (let i = 0; i < sites.length; i++) {
+    const site = sites[i];
+    if (!blocked(site)) {
+      remaining?.push(site);
+      continue;
+    }
+    remaining ??= sites.slice(0, i);
+    if (site.kind !== 'value-ref') continue;
+    remaining.push({ ...site, propertyOwner: { name: '' } });
+    // Reading the live binding proves a declaration use. A definite assignment
+    // of its unknown value still displaces the owner's earlier implementation.
+    const owner = site.propertyOwner;
+    if (owner?.straightLine && owner.name)
+      remaining.push({
+        kind: 'value-ref',
+        name: '',
+        atRange: site.atRange,
+        inScope: site.inScope,
+        propertyKey: site.propertyKey,
+        propertyOwner: { ...owner, unknownValue: true },
+      });
+  }
+  return remaining;
+}
 
 // A plain block runs in the current activation. A nested function can run
 // after its enclosing declarations have been initialized.
@@ -1081,13 +1162,15 @@ interface CallbackSupply {
   file: ParsedFile;
   site: ReferenceSite;
   args: CallbackArgument[];
+  /** The caller itself can consume a conditionally replaced member. */
+  member?: CallbackInvocation;
   receiver?: true;
 }
 
 interface CallbackInvocation {
   site: ReferenceSite;
   filePath: string;
-  index: number;
+  index?: number;
   targets: Map<string, SymbolDefinition>;
 }
 
@@ -1114,10 +1197,35 @@ function callbackInvocations(
   const links: Array<{ file: ParsedFile; site: ReferenceSite; index: number }> = [];
   const supplied: CallbackSupply[] = [];
   const indirect: ScopeId[] = [];
+  function collectMemberCall(
+    file: ParsedFile,
+    site: ReferenceSite,
+    facts: ReturnedCallables,
+    binding: SourceBindingResolution,
+    key: string,
+  ) {
+    const args = facts.conditionalMembers?.[key];
+    if (!args || facts.dynamicScopes || facts.moduleWrites === 'dynamic') return;
+    // An immediate const copy blocks fallback by name. The provider
+    // recorded its initializer and both possible writes at this exact call.
+    if (
+      (site.callForm === 'member' && binding.status === 'unresolved') ||
+      (site.callForm === 'free' &&
+        binding.status === 'blocked' &&
+        binding.basis === 'lexical-name-claim')
+    )
+      supplied.push({
+        file,
+        site,
+        args,
+        member: { site, filePath: file.filePath, targets: new Map() },
+      });
+  }
   function collect(file: ParsedFile, site: ReferenceSite, facts: ReturnedCallables) {
     const binding = bindings.get(site);
     if (!binding) return;
     const key = sourceRangeKey(site.atRange);
+    collectMemberCall(file, site, facts, binding, key);
     const args = facts.callbackArguments?.[key];
     const index = facts.callbackInvocations?.[key];
     if (index === null) {
@@ -1136,7 +1244,8 @@ function callbackInvocations(
   }
   for (const file of files) {
     const facts = declarationScope(file.captureSideChannel)?.returnedCallables;
-    if (!facts?.callbackInvocations && !facts?.callbackArguments) continue;
+    if (!facts?.callbackInvocations && !facts?.callbackArguments && !facts?.conditionalMembers)
+      continue;
     for (const site of file.referenceSites) if (site.kind === 'call') collect(file, site, facts);
   }
   if (!supplied.length) return;
@@ -1181,8 +1290,8 @@ function callbackSources({
       dynamic: ReturnType<typeof dynamicScopesAt>;
     }
   >();
-  for (const { file, site, args, receiver } of supplied) {
-    const use = selected(file, site);
+  for (const { file, site, args, receiver, member } of supplied) {
+    const use = member ?? selected(file, site);
     if (!use && !receiver) continue;
     const entry = byFile.get(file.filePath) ?? {
       file,
@@ -1216,6 +1325,30 @@ function selectedConsumer(
   );
 }
 
+/** A copied value has no direct registration on the property. Only join its
+ * implementation once receiver dispatch verifies that exact declaration. */
+function storedFunctionCalls(
+  bindings: ReadonlyMap<ReferenceSite, SourceBindingResolution>,
+  indexes: ScopeResolutionIndexes,
+) {
+  const calls = new Map<ReferenceSite, Map<string, SymbolDefinition>>();
+  for (const [site, binding] of bindings) {
+    const stored = nestedLiteralTargets.get(site);
+    const def = stored?.savedFunction;
+    if (
+      !def ||
+      stored.member?.kind !== 'resolved' ||
+      binding.status !== 'resolved' ||
+      binding.targetDefIds.length !== 1 ||
+      binding.targetDefIds[0] !== stored.member.definition.nodeId
+    )
+      continue;
+    if (selectedInvocation({ def }, site, indexes, stored.owner.def.filePath))
+      calls.set(site, new Map([[def.nodeId, def]]));
+  }
+  return calls;
+}
+
 /** Use the same fan-out cap and all-or-none dispatch as other property calls. */
 export const resolveBoundPropertyCalls: NonNullable<ScopeResolver['resolveBoundPropertyCalls']> = (
   files,
@@ -1224,12 +1357,11 @@ export const resolveBoundPropertyCalls: NonNullable<ScopeResolver['resolveBoundP
 ) => {
   if (!bindings?.size) return;
   const changed = changedExports(files);
+  const calls = storedFunctionCalls(bindings, indexes);
   const selected = callbackInvocations(files, bindings, indexes, changed);
-  if (!selected) return;
   const privateRegistrations = new Map<ReferenceSite, { name: string }>();
-  const calls = new Map<ReferenceSite, Map<string, SymbolDefinition>>();
-  const sources = callbackSources(selected);
-  if (!sources.size) return;
+  const sources = selected && callbackSources(selected);
+  if (!sources?.size && !calls.size) return;
   function add(file: ParsedFile, target: SymbolDefinition, use?: CallbackInvocation) {
     if (!use || use.targets.size > MAX_PROPERTY_DISPATCH_FANOUT || changed(file, target)) return;
     if (selectedInvocation({ def: target }, use.site, indexes, use.filePath)) {
@@ -1237,7 +1369,7 @@ export const resolveBoundPropertyCalls: NonNullable<ScopeResolver['resolveBoundP
       calls.set(use.site, use.targets);
     }
   }
-  for (const { file, needed } of sources.values()) {
+  for (const { file, needed } of sources?.values() ?? []) {
     for (const def of file.localDefs) {
       if ((def.type !== 'Function' && def.type !== 'Method') || !def.declarationRange) continue;
       add(file, def, needed.get(sourceRangeKey(def.declarationRange))?.use);
@@ -1248,7 +1380,7 @@ export const resolveBoundPropertyCalls: NonNullable<ScopeResolver['resolveBoundP
     site: ReferenceSite,
     candidates: readonly { def: SymbolDefinition }[],
   ) {
-    const entry = sources.get(filePath);
+    const entry = sources?.get(filePath);
     if (!entry) return;
     const field = entry.needed.get(sourceRangeKey(site.atRange));
     if (!field) return;

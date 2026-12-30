@@ -50,6 +50,7 @@ describe.each<[string, string, Emitter]>([
       >;
       expect(policy).toEqual({
         nameClaimsComplete: true,
+        allowImplicitReceiver: false,
         ownsClassStaticReceiver: true,
       });
       expect(policy).not.toHaveProperty('deferParentActivation');

@@ -1,8 +1,8 @@
+import { soleBindingDefinition } from 'gitnexus-shared/scope-resolution/name-claims.js';
 import {
   declarationSlotsAt,
   makeScopeId,
   type TypeBindingTakeover,
-  soleBindingDefinition,
   type CallResultAssignmentSite,
   type IndexOperand,
   type MixedChainStep,
@@ -23,7 +23,7 @@ import {
   lookupNameClaim,
 } from '../../scope-resolution/scope/walkers.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
-import { PROMISE_APPLICATION, awaitedBinding } from './awaited.js';
+import { awaitedBinding } from './awaited.js';
 import { sourceRangeKey } from '../../utils/ast-helpers.js';
 import { normalizeDestructureParamType } from './param-destructuring.js';
 import { canonicalTypeScriptName } from './identifiers.js';
@@ -35,8 +35,10 @@ import {
   projectedCollectionAlias,
   projectedFieldType,
   projectedMapAlias,
+  savedFieldGuard,
 } from './type-projections.js';
 import { INTERSECTION_LIMIT, projectionDeclarations } from './projection-declarations.js';
+import type { ReceiverGuards } from './receiver-guards.js';
 import { collectionGuard, guardedObjectMember } from './union-receiver.js';
 import { checksIndexedReads, projectAugmentsArray } from './global-declarations.js';
 import { validateTsIndexElement } from './index-operand.js';
@@ -48,9 +50,11 @@ import {
   uniqueDeclaration,
 } from './index-signatures.js';
 import {
+  PROMISE_APPLICATION,
   isNamedType,
   nonNullableArms,
   stripNullableUnion,
+  stripQualifier,
   tsAppliedName,
   tsQualifiedTypeLookupSpelling,
 } from './interpret.js';
@@ -981,6 +985,7 @@ function savedField(
   aliases: Record<string, string>,
   indexes: ScopeResolutionIndexes,
   projectTuple: (scope: ScopeId, binding: TypeRef, spelling: string) => TypeRef | undefined,
+  guards?: ReceiverGuards,
 ) {
   if (
     binding.source !== 'assignment-inferred' ||
@@ -1005,7 +1010,7 @@ function savedField(
     slot === (source.declaredSpelling ?? source.rawName)
   )
     source = projectTuple(source.declaredAtScope, source, slot);
-  const result =
+  const projected =
     source &&
     projectedFieldType(
       source,
@@ -1015,13 +1020,17 @@ function savedField(
       undefined,
       binding.rawName.includes('?.'),
     );
+  const result = savedFieldGuard(projected, binding, indexes, guards);
   if (!result) return;
   const { declaredSpelling } = result;
-  const rawName = stripNullableUnion(declaredSpelling);
+  const selected = stripNullableUnion(declaredSpelling);
+  // Match annotation lookup without exposing a qualification in a type argument.
+  const rawName = selected.includes('<') ? stripQualifier(selected) : selected;
   return {
     ...binding,
     rawName,
-    ...(rawName !== declaredSpelling ? { declaredSpelling, nullableField: true } : {}),
+    ...(rawName !== declaredSpelling ? { declaredSpelling } : {}),
+    ...(selected !== declaredSpelling ? { nullableField: true } : {}),
     lookupPurpose: 'type' as const,
     declaredAtScope: result.scope,
     lookupPosition: result.position,
@@ -1029,7 +1038,8 @@ function savedField(
 }
 
 function populateFileRangeBindings(file: ParsedFile, indexes: ScopeResolutionIndexes) {
-  const aliases = declarationScope(file.captureSideChannel)?.valueAliases;
+  const declarations = declarationScope(file.captureSideChannel);
+  const aliases = declarations?.valueAliases;
   // Siblings in `const [a, b] = row` read the same written tuple. Share only
   // its syntax within this file. Alias and type parameter lookups depend on scope.
   let inlineTuples: Map<string, readonly string[]> | undefined;
@@ -1051,7 +1061,10 @@ function populateFileRangeBindings(file: ParsedFile, indexes: ScopeResolutionInd
       const spelling = binding.declaredSpelling ?? binding.rawName;
       const sentinel = spelling.startsWith('__');
       let resolved: TypeRef | undefined;
-      if (!sentinel) resolved = aliases && savedField(binding, aliases, indexes, projectTuple);
+      if (!sentinel)
+        resolved =
+          aliases &&
+          savedField(binding, aliases, indexes, projectTuple, declarations?.receiverGuards);
       else if (spelling.startsWith(TUPLE_BINDING_PREFIX))
         resolved = projectTuple(scope.id, binding, spelling);
       else resolved = iteratedBinding(scope.id, binding, indexes);

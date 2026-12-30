@@ -1,6 +1,6 @@
 # TypeScript Ingestion Gaps
 
-The project audit compares `ea43438b3` and `728944f91` on the same inputs. The [receiver snapshot](receiver-resolution-audit.md) uses the earlier `c35806d24` benchmark. Both measurements cover specific fixtures.
+The project audit compares `ea43438b3` and `d9febe8ef` on the same inputs. The [receiver snapshot](receiver-resolution-audit.md) uses the earlier `c35806d24` benchmark. Both measurements cover specific fixtures.
 
 ## Static-analysis audit
 
@@ -8,7 +8,7 @@ The [project matrix](../../gitnexus/tools/compiler-conformance/README.md#javascr
 
 The provider parsed all 205 TypeScript projects and the graph satisfied all 205 contracts, up from 152 at baseline. The strict audit, which also requires a clean parse by the installed grammar, passed 200 projects, up from 151. The five projects requiring recovery are listed below.
 
-Grouping TypeScript 7.1.2 calls by project, file and full span gives 2,672 distinct sites. Of these, 2,645 matched both the caller and target. Ten had a different published caller, twelve had different or multiple targets and five had no matching target. Five additional resolutions through constructors with erased types are outside the compiler count. An aggregate edge counts only with source evidence for its individual sites.
+Grouping TypeScript 7.1.2 calls by project, file and full span gives 2,672 distinct sites. Of these, 2,645 matched both the caller and target. Ten had a different published caller, 13 had different or multiple targets and four had no matching target. Eight other graph sites fall outside this compiler count. Five resolve constructors with erased types and three call parameter values supplied by their callers. An aggregate edge counts only with source evidence for its individual sites.
 
 On the 2,392 calls with unchanged source, caller and expected target, exact matches rose from 1,240 on `ea43438b3` to 2,380. Seven baseline projects lacked complete call reports. The [assigned function tests](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/generic-results.test.ts) check public signatures, aliases, tuple arguments and cache replay independently of these project totals.
 
@@ -27,6 +27,8 @@ The installed grammar needs recovery for [type-only star exports](../../gitnexus
 [Local type identities](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/same-line-types.test.ts) distinguish same-line declarations and namespace-private types. [Reopened namespaces](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/merged-namespace-types.test.ts) check the opposite requirement for exported interfaces and enums. [Configuration replay](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/incremental-resolution-config.test.ts) compares resolved targets after changing project inputs.
 
 Three callback contracts distinguish the compiler’s selected signature from executable targets. Counting only exact matches to the raw signature and caller gives 4 of 9 sites for `typescript-callable-alternatives`, 45 of 60 for `typescript-hoc-wrapped` and 13 of 20 for `typescript-hof-callbacks`. The [callback tests](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/callback-contract.test.ts) independently verify the executable targets, callers and aggregated sites on cold indexing and replay. A signature alone cannot establish an executable declaration.
+
+The [assignment tests](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/qualified-callable-writes.test.ts) and [nested call tests](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/nested-literal-calls.test.ts) separately check saved callbacks and method replacement on fresh and replayed indexes. The [chained call tests](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/direct-literal-calls.test.ts) compare both call spans with the compiler. If `button.click = save` precedes `button.setup().click()` and `setup` returns the button, the signature can still name the original method. The expected graph target is `save`. A conditional assignment alone cannot prove that target. The project totals above exclude these tests. Repeated writes and copies made after a method changes still need broader verification.
 
 ## Receiver shape snapshot
 

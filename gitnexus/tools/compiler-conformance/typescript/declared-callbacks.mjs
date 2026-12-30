@@ -19,6 +19,12 @@ function declaration(at, node) {
   return { ...at(node), start: position(node.getSourceFile(), startOfDeclaration(node)) };
 }
 
+export function selectedAliasType(root, selected) {
+  if (selected.kind !== K.FunctionType) return;
+  const at = (node) => sourceRange(root, node);
+  return { range: at(selected), parent: declaration(at, selected.parent) };
+}
+
 function declarationOf(project, identifier) {
   if (identifier?.kind === K.Identifier)
     return project.checker.getSymbolAtLocation(identifier)?.valueDeclaration?.resolve(project);
@@ -154,7 +160,7 @@ export function callbackArgument(root, project, call, selected, branchFunction) 
 
 // Only declarations without an implementation qualify. Every path starts at
 // a parameter and must end at the exact function type selected by the checker.
-export function declaredCallback(root, project, call, callee, selected) {
+export function declaredCallback(root, project, call, callee, selected, caller) {
   const at = (node) => sourceRange(root, node);
   const member = callee.kind === K.PropertyAccessExpression;
   const returned = callee.kind === K.CallExpression;
@@ -165,7 +171,13 @@ export function declaredCallback(root, project, call, callee, selected) {
   if (param?.kind !== K.Parameter || param.name.kind !== K.Identifier) return;
   const owner = param.parent;
   const name = base.getText();
-  const common = { site: at(call), signature: at(selected), name, scope: at(owner) };
+  const common = {
+    site: at(call),
+    signature: at(selected),
+    name,
+    scope: at(owner),
+    caller: declaration(at, caller),
+  };
   if (member) {
     if (
       selected.parent.kind !== K.PropertySignature ||
@@ -358,7 +370,11 @@ export function observeCallbackTypes(file, indexes, bindingRange, out) {
 }
 
 export function callbackTypeFacts(reference) {
-  if (reference.declaredCallbacks || reference.callbackInputs)
+  if (
+    reference.declaredCallbacks ||
+    reference.callbackInputs ||
+    reference.callableChoices?.some((choice) => choice.uses.length)
+  )
     return {
       calls: [],
       functions: [],
@@ -396,6 +412,24 @@ function checkContextualArgument(proof, observed, facts, parameter) {
   exactUse(observed.CALLS.sites, argument, id(producer), 'Typed callee');
 }
 
+function checkFunctionType(facts, signature, parent) {
+  const selected = oneAt(facts.functions, signature, (fn) => fn.range, 'selected function type');
+  assert.deepEqual(selected.parent, parent, 'Function type parent');
+}
+
+// An optional override selects a function type without proving a body.
+export function checkChoiceSignature(choice, observed, facts) {
+  if (!choice.uses.length) return;
+  assert.ok(choice.annotation && facts, 'Missing callable signature evidence');
+  const { range, parent } = choice.annotation;
+  assert.equal(id(range), choice.signature, 'Callable signature');
+  checkFunctionType(facts, range, parent);
+  for (const use of choice.uses) {
+    assert.equal(use.target, id(parent), 'Callable signature parent');
+    exactUse(observed.USES.sites, use, use.target, 'Callable signature');
+  }
+}
+
 // A function type supplies a signature, never an implementation. Check
 // the complete path to its declaration before comparing executable edges.
 export function checkSignature(proof, observed, facts) {
@@ -410,11 +444,10 @@ export function checkSignature(proof, observed, facts) {
   assert.equal(call.name, name, 'Parameter name');
   assert.equal(call.property, property, 'Callback property');
   assert.deepEqual(call.scope, scope, 'Parameter scope');
-  if (proof.invocation) assert.deepEqual(call.caller, scope, 'Callback caller');
+  assert.deepEqual(call.caller, proof.invocation ? scope : proof.caller, 'Callback caller');
   if (inner) assert.deepEqual(call.returned, site, 'Returned invocation');
 
-  const selected = oneAt(facts.functions, signature, (fn) => fn.range, 'selected function type');
-  assert.deepEqual(selected.parent, slot ?? alias ?? scope, 'Function type parent');
+  checkFunctionType(facts, signature, slot ?? alias ?? scope);
   if (use) {
     const ref = exactUse(observed.USES.sites, use, id(alias), 'Alias reference');
     assert.equal(ref.owner, id(proof.producer ?? scope), 'Annotation owner');

@@ -1,15 +1,20 @@
+import { soleBindingDefinition } from 'gitnexus-shared/scope-resolution/name-claims.js';
 import {
   lookupLexicalName,
-  soleBindingDefinition,
+  type BindingRef,
   type ParsedFile,
   type ScopeId,
   type SymbolDefinition,
 } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
-import { qualifiedNameFallbackIds } from '../../scope-resolution/scope/walkers.js';
+import { lookupNameClaim, qualifiedNameFallbackIds } from '../../scope-resolution/scope/walkers.js';
 import { simpleQualifiedName } from '../../scope-resolution/graph-bridge/ids.js';
-import { declarationPrograms, visiblePrograms } from '../typescript/global-declarations.js';
+import {
+  declarationPrograms,
+  indexScriptNullModes,
+  visiblePrograms,
+} from '../typescript/global-declarations.js';
 import {
   topLevelDeclarationsAreProgramGlobal,
   type ModuleConfig,
@@ -27,13 +32,13 @@ export function rememberJsProjects(files: readonly ParsedFile[], config?: Requir
 }
 
 /** Share project selection between constructor, free-call and receiver checks.
- * Defer the index until a cross-file script name actually needs it. */
+ * In default strict mode, defer the index until a cross-file script lookup. */
 export function indexJsScriptVisibility(
   files: readonly ParsedFile[],
   indexes: ScopeResolutionIndexes,
 ) {
   const config = configs.get(files);
-  let programs: ReturnType<typeof declarationPrograms> | undefined;
+  let programs = indexScriptNullModes(files, indexes, config);
   let sources: Map<string, ParsedFile> | undefined;
   lookups.set(indexes.scopeTree, (caller, candidate) => {
     sources ??= new Map(files.map((file) => [file.filePath, file]));
@@ -70,6 +75,74 @@ export function indexJsScriptVisibility(
       )
     );
   });
+  const classes = scriptClassIds(files, indexes);
+  if (classes) for (const file of files) bindScriptCallableOwners(file, indexes, classes);
+}
+
+// A nested or imported class cannot be a script global. Collect local module
+// bindings once so repeated member names never rescan unrelated declarations.
+function scriptClassIds(files: readonly ParsedFile[], indexes: ScopeResolutionIndexes) {
+  let classes: Map<string, string[]> | undefined;
+  for (const file of files) {
+    if (!declarationScope(file.captureSideChannel)?.scriptUnlessConfigured) continue;
+    if (indexes.nameFallbackFiles?.has(file.filePath) === false) continue;
+    const module = indexes.scopeTree.getScope(file.moduleScope);
+    if (!module) continue;
+    for (const [name, refs] of module.bindings) {
+      const def = soleBindingDefinition(refs);
+      if (def?.type !== 'Class' || def.filePath !== file.filePath || def.qualifiedName !== name)
+        continue;
+      classes ??= new Map();
+      const ids = classes.get(name) ?? [];
+      ids.push(def.nodeId);
+      classes.set(name, ids);
+    }
+  }
+  return classes;
+}
+
+function scriptMemberOwners(file: ParsedFile, classes: ReadonlyMap<string, readonly string[]>) {
+  let names: Set<string> | undefined;
+  for (const fact of file.callableFlowSites ?? []) {
+    let path: string | undefined;
+    if (fact.kind === 'seed') path = fact.targetQualifiedName;
+    else if ('source' in fact) path = fact.source.qualifiedName;
+    if (!path) continue;
+    const dot = path.indexOf('.');
+    if (dot <= 0 || dot !== path.lastIndexOf('.')) continue;
+    const name = path.slice(0, dot);
+    if (!classes.has(name)) continue;
+    names ??= new Set();
+    names.add(name);
+  }
+  return names;
+}
+
+// A saved method or callback argument needs the same script visibility
+// evidence as a direct call. Local bindings retain their own receiver.
+function bindScriptCallableOwners(
+  file: ParsedFile,
+  indexes: ScopeResolutionIndexes,
+  classes: ReadonlyMap<string, readonly string[]>,
+) {
+  if (indexes.nameFallbackFiles?.has(file.filePath) === false) return;
+  const names = scriptMemberOwners(file, classes);
+  if (!names) return;
+  const additions = indexes.bindingAugmentations as Map<ScopeId, Map<string, BindingRef[]>>;
+  for (const name of names) {
+    const claim = lookupNameClaim(file.moduleScope, name, indexes, { purpose: 'value' });
+    if (claim.status !== 'absent' || claim.typeBinding) continue;
+    const def = visibleScriptClass(
+      classes.get(name) ?? [],
+      file.moduleScope,
+      file.filePath,
+      indexes,
+    );
+    if (!def) continue;
+    const bucket = additions.get(file.moduleScope) ?? new Map<string, BindingRef[]>();
+    bucket.set(name, [{ def, origin: 'namespace' }]);
+    additions.set(file.moduleScope, bucket);
+  }
 }
 
 export function jsScriptVisible(
@@ -88,17 +161,31 @@ export const visibleScriptBase: NonNullable<ScopeResolver['resolveImplicitInheri
   scopes,
   site,
 ) => {
-  if (!site) return;
+  if (site)
+    return visibleScriptClass(
+      qualifiedNameFallbackIds(name, site.inScope, scopes),
+      site.inScope,
+      owner.filePath,
+      scopes,
+    );
+};
+
+function visibleScriptClass(
+  ids: readonly string[],
+  caller: ScopeId,
+  file: string,
+  scopes: ScopeResolutionIndexes,
+) {
   let result: SymbolDefinition | undefined;
-  for (const id of qualifiedNameFallbackIds(name, site.inScope, scopes)) {
+  for (const id of ids) {
     const candidate = scopes.defs.get(id);
-    if (candidate?.type !== 'Class' || candidate.filePath === owner.filePath) continue;
-    if (!jsScriptVisible(site.inScope, candidate, scopes)) continue;
+    if (candidate?.type !== 'Class' || candidate.filePath === file) continue;
+    if (!jsScriptVisible(caller, candidate, scopes)) continue;
     if (result) return;
     result = candidate;
   }
   return result;
-};
+}
 
 /** A named expression or nested declaration is callable only from its lexical scope.
  * Cross-file fallback requires a real global binding in a shared classic script. */

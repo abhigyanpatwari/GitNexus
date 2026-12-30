@@ -6,7 +6,7 @@ import {
   TS_INITIALIZER_WRAPPERS,
 } from '../../ts-js-hoc-utils.js';
 import { graphMethodKeyQuery, methodPropertyKeyQuery, unwrappedType } from './identifiers.js';
-import { callableKinds as functions } from './unbound-callables.js';
+import { callableKinds as functions } from './default-factory.js';
 
 type FieldKind = 'public_field_definition' | 'field_definition';
 const wrappers = new Set(TS_INITIALIZER_WRAPPERS.flat());

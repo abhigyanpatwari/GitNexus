@@ -310,6 +310,50 @@ function assignedIdentifier(
   return (right && exportedIdentifier(right)) ?? null;
 }
 
+// A nested var still belongs to the module, but only a statement we know
+// executes can supply a callable for an unconditional default export.
+function eagerVarInitializer(write: SyntaxNode): boolean {
+  let statement = write.parent;
+  while (statement) {
+    const parent = statement.parent;
+    if (!parent) return false;
+    if (parent.type === 'program') return true;
+    if (parent.type === 'statement_block' || parent.type === 'export_statement') {
+      statement = parent;
+      continue;
+    }
+    const alternate = parent.type === 'else_clause';
+    const branch = alternate ? parent.parent : parent;
+    if (branch?.type !== 'if_statement') return false;
+    const test = branch.childForFieldName('condition');
+    if (!test || unwrapTransparentExpression(test).type !== (alternate ? 'false' : 'true'))
+      return false;
+    statement = branch;
+  }
+  return false;
+}
+
+/** A bare var declares a binding without writing it. Reuse the recorded
+ * writes to find its first initializer, including in the same statement. */
+function initializedBinding(
+  declaration: SyntaxNode | undefined,
+  writes: ReturnType<typeof writeTargets>,
+  name: string,
+) {
+  if (
+    declaration &&
+    (declaration.type !== 'variable_declarator' || declaration.childForFieldName('value'))
+  )
+    return declaration;
+  for (const [node, target] of writes) {
+    if (node.type !== 'variable_declarator' || target?.type !== 'identifier') continue;
+    if (decodeIdentifierEscapes(target.text) !== name || isExportReceiverShadowed(node, name, true))
+      continue;
+    return eagerVarInitializer(node) ? node : null;
+  }
+  return declaration;
+}
+
 /** The assignment copies the source just once. A hoisted variable can
  * still be undefined then, and later writes cannot change the copy. */
 function copiedIdentifier(
@@ -317,9 +361,15 @@ function copiedIdentifier(
   name: string,
   write: SyntaxNode,
 ) {
-  const source = topLevelDeclaration(write.tree.rootNode, name, true);
+  const source = initializedBinding(
+    topLevelDeclaration(write.tree.rootNode, name, true),
+    writes,
+    name,
+  );
   if (!source) return null;
-  const start = source.childForFieldName('value')?.endIndex ?? 0;
+  const value = source.childForFieldName('value');
+  if (!value && source.type === 'variable_declarator') return null;
+  const start = value?.endIndex ?? 0;
   if (start > write.startIndex) return null;
   return writes.some(
     (pair) =>
@@ -415,9 +465,12 @@ function resolveLocalComponent(
 ): { name: string | undefined } | undefined {
   if (seen.has(name)) return undefined;
   seen.add(name);
-  const declaration = topLevelDeclaration(root, name, snapshot?.type === 'variable_declarator');
-  if (declaration === undefined) return;
+  const direct = topLevelDeclaration(root, name, snapshot?.type === 'variable_declarator');
+  if (!direct && !root.namedChildren.some((stmt) => TOP_LEVEL_THIS_WALK.has(stmt.type))) return;
   writes ??= writeTargets(root);
+  const declaration = initializedBinding(direct, writes, name);
+  if (declaration === null) return { name: undefined };
+  if (declaration === undefined) return;
   if (!snapshot && writes.some((pair) => isReassigned(pair, name, declaration))) return;
   const replacement = snapshot && snapshotReplacement(writes, name, declaration, snapshot);
   if (replacement !== undefined) return displacedComponent(declaration, replacement);
@@ -431,7 +484,8 @@ function resolveLocalComponent(
     root,
     decodeIdentifierEscapes(target.text),
     wrappers,
-    snapshot && !wrappers.length ? declaration : undefined,
+    // Even a live export of an alias read its source once, at initialization.
+    wrappers.length ? undefined : declaration,
     seen,
     writes,
   );
@@ -638,21 +692,12 @@ export function* localExportSpecifiers(statement: SyntaxNode, clause: SyntaxNode
   }
 }
 
-/**
- * Ambient declarations do not imply private names. Explicit re-exports of
- * imported bindings in a declaration file still describe module forwarding.
- */
+/** Collect top-level declarations and forwarding clauses for an explicit export surface. */
 export function collectEsmExportEvidence(
   root: SyntaxNode,
-  filePath: string,
   sourceText?: string,
   format?: 'commonjs' | 'esm',
-): EsmExportEvidence | undefined {
-  if (
-    filePath.endsWith('.d.ts') &&
-    !(sourceText?.includes('import') && sourceText.includes('export'))
-  )
-    return undefined;
+): EsmExportEvidence {
   const namedLocals = new Set<string>();
   let localSpecifiers: Map<string, LocalExportSpecifier[]> | undefined;
   const addSpecifier = (name: string, specifier: LocalExportSpecifier) => {

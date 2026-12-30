@@ -102,6 +102,10 @@ export function stable(){ return registry.Key.stable() }
 const key='create';
 class Parent { static create(){return 7} }
 class Child extends Parent { static [key](){return 8} }
+const runtimeKey = Math.random() > 0.5 ? 'create' : 'other';
+class DynamicChild extends Parent { static [runtimeKey](){return 10} }
+const fallbackClass = {Key:DynamicChild};
+export function ambiguous(){return fallbackClass.Key.create()}
 function target(){ return 9 }
 class Accessor { static get create(){return target} }
 const dynamicKey={Key:Child};
@@ -125,6 +129,8 @@ export function untyped(){ return new Hidden().run() }`;
         fn + 'saved -> Class:' + app + ':Original',
         fn + 'saved -> ' + method + 'run#0',
         fn + 'stable -> ' + method + 'stable#0',
+        fn + 'shadowed -> Method:' + app + ':Child.create#0',
+        fn + 'shadowedCopy -> Method:' + app + ':Child.create#0',
       ]);
     },
   );

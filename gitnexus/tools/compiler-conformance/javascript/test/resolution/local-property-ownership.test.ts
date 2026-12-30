@@ -6,7 +6,7 @@ import { it } from 'node:test';
 import { writeFixtureRepo } from '../../../support/fixtures.js';
 import { javascriptReport } from '../../compiler-report.mjs';
 import { compilerReport } from '../../../typescript/compiler-report.mjs';
-import { assertCachedCalls } from '../../../support/cached-calls.js';
+import { assertCachedCalls, assertCallAt } from '../../../support/cached-calls.js';
 
 it('excludes replaced static methods and their saved results across modules', async () => {
   const files = {
@@ -263,6 +263,7 @@ export function chained() { Chained.take = installed; return Chained.take().toFi
           fn('retained') + ' -> ' + method('Unchanged.take'),
           fn('keep') + ' -> ' + method('Unchanged.take'),
           fn('self') + ' -> ' + method('Self.install'),
+          method('Self.install') + ' -> ' + fn('installed'),
           call('chained', 'installed'),
         ],
         ({ graph, repoPath, usedWorkerPool }) => {
@@ -276,7 +277,23 @@ export function chained() { Chained.take = installed; return Chained.take().toFi
           assert.ok(ids.has(current + ':23:81:23:95'));
           const shadow = 'rel:CALLS:' + fn('shadow') + '->Property:' + file;
           assert.ok(ids.has(shadow + ':shadow.take@26:43:27:69:27:81'));
+          const install = 'rel:CALLS:' + method('Self.install') + '->';
+          assert.ok(ids.has(install + fn('installed') + ':31:82:31:93'));
           if (!usedWorkerPool) return;
+          // The signature still belongs to Self.take. The preceding write
+          // determines which function runs at this particular call.
+          assert.deepEqual(
+            privateSignatures(files)
+              .filter(({ start }) => start === '31:82')
+              .map(({ end, caller, target }) => [end, caller, target]),
+            [
+              [
+                '31:93',
+                JSON.stringify([file + '#31:0', true, 'install', file + '#31:38']),
+                JSON.stringify([file + '#31:0', true, 'take']),
+              ],
+            ],
+          );
           const report = javascriptReport({
             root: repoPath,
             files: [file],
@@ -753,11 +770,11 @@ export function direct() {
       [
         ...sites.map(([from, to]) => call(from, to)),
         fn('guarded') + ' -> Property:' + file + ':guarded.run@46:17',
+        fn('direct') + ' -> Property:' + file + ':direct.run@59:17',
       ],
       ({ graph }) => {
         for (const [from, to, , start, end] of sites) {
-          const id = 'rel:CALLS:' + fn(from) + '->' + fn(to) + ':' + start + ':' + end;
-          assert.ok(graph.getRelationship(id), id);
+          assertCallAt(graph, fn(from), fn(to), start + ':' + end);
         }
       },
     );
@@ -860,6 +877,7 @@ export function shadow() {
         files,
         [
           ...sites.flatMap(([from, , , , , ...targets]) => targets.map((to) => call(from, to))),
+          fn('deferred') + ' -> Property:' + file + ':deferred.run@28:15',
           fn('shadow') + ' -> Property:' + file + ':shadow.run@40:15',
         ],
         ({ graph }) => {
@@ -869,6 +887,13 @@ export function shadow() {
               assert.ok(graph.getRelationship(id), id);
             }
           }
+          assertCallAt(
+            graph,
+            fn('deferred'),
+            'Property:' + file + ':deferred.run@28:15',
+            '32:9:32:19',
+          );
+          assertCallAt(graph, fn('shadow'), 'Property:' + file + ':shadow.run@40:15', '44:9:44:19');
           const use = 'rel:USES:' + fn('invoke.fn@5:3') + '->' + fn('second') + ':6:21:6:27';
           assert.ok(graph.getRelationship(use), use);
         },
@@ -885,6 +910,9 @@ export function shadow() {
       ['manyCopies', 'second', '32:9', '32:16'],
       ['decoy', 'first', '37:56', '37:63'],
       ['shadow', 'first', '44:9', '44:16'],
+      // The copy and the original still share the same writable slot.
+      ['conditional', 'first', '51:9', '51:16'],
+      ['conditional', 'second', '51:9', '51:16'],
     ] as const;
     await assertCachedCalls(
       {
@@ -1190,8 +1218,7 @@ export function getter(){const box={run:first,get change(){this.run=second;retur
       pairs.map(([from, to]) => from + ' -> ' + to),
       ({ graph }) => {
         for (const [from, to, span] of pairs) {
-          const id = 'rel:CALLS:' + from + '->' + to + ':' + span;
-          assert.ok(graph.getRelationship(id), id);
+          assertCallAt(graph, from, to, span);
         }
       },
     );
@@ -1280,14 +1307,7 @@ export function different(${formal},${parameter('other')}){const view=other;Obje
         call('unreachable', 'firstCallback'),
       ],
       ({ graph }) => {
-        const id =
-          'rel:CALLS:' +
-          fn('typed') +
-          '->' +
-          fn('secondCallback') +
-          ':' +
-          expected[2].slice(1, 3).join(':');
-        assert.ok(graph.getRelationship(id), id);
+        assertCallAt(graph, fn('typed'), fn('secondCallback'), expected[2].slice(1, 3).join(':'));
         const uses = Array.from(graph.iterRelationshipsByType('USES')).filter(
           (e) => e.targetId === fn('shadowed'),
         );
@@ -1341,8 +1361,7 @@ export function method(){const root={run(){return 1}};const view=root;Object.ass
       ],
       ({ graph }) => {
         for (const [from, to, span] of pairs) {
-          const id = 'rel:CALLS:' + fn(from) + '->' + fn(to) + ':' + span;
-          assert.ok(graph.getRelationship(id), id);
+          assertCallAt(graph, fn(from), fn(to), span);
         }
       },
     );
@@ -1453,8 +1472,7 @@ export function replaceDirect(){const root={run:first};const copy=root;copy.run.
         for (const [i, [from, , to]] of cases.entries()) {
           if (!to) continue;
           const [, start, end] = signatures[i];
-          const id = 'rel:CALLS:' + fn(from) + '->' + fn(to) + ':' + start + ':' + end;
-          assert.ok(graph.getRelationship(id), id);
+          assertCallAt(graph, fn(from), fn(to), start + ':' + end);
         }
       },
     );
@@ -1514,8 +1532,7 @@ export function bound(){const root={run:first,change(){this.run=second}};const c
       calls.map(([from, to]) => from + ' -> ' + to),
       ({ graph }) => {
         for (const [from, to, span] of calls) {
-          const id = 'rel:CALLS:' + from + '->' + to + ':' + span;
-          assert.ok(graph.getRelationship(id), id);
+          assertCallAt(graph, from, to, span);
         }
       },
     );
@@ -1547,7 +1564,9 @@ export function outer(){const box={run:first,change(){this.run=second}};Object.a
 export function inner(){const box={run:first,change(){this.run=second}};box.change();Reflect.set(box.valueOf(),'run',third);return box.run()}
 export function wrapped(){const box={run:first,change(){this.run=second}};box.change();Reflect.set((box).valueOf(),'run',third);return box.run()}
 export function bracket(){const box={run:first,change(){this.run=second}};box['change']();return box['run']()}
-export function paren(){const box={run:first,change(){this.run=second}};(box).change();return (box).run()}`,
+export function paren(){const box={run:first,change(){this.run=second}};(box).change();return (box).run()}
+export function runtime(flag=true){const box={run:first,change(){this.run=second},keep(){}};const method=flag?'change':'keep';box[method]();return box.run()}
+export function localKey(){const box={run:first,change(){this.run=second},keep(){}};const method='change';{const method='keep';box[method]()}return box.run()}`,
     };
     const sites = [
       ['plain', 92, 101, 'second'],
@@ -1563,21 +1582,35 @@ export function paren(){const box={run:first,change(){this.run=second}};(box).ch
       ['delegated', 134, 144],
       ['disabled', 139, 148],
       ['accessor', 142, 151],
-      ['opaque', 145, 154],
+      ['opaque', 145, 154, 'third'],
       ['blocked', 145, 154],
       ['delayed', 100, 109],
-      ['dynamic', 117, 126],
+      ['dynamic', 117, 126, 'second'],
       ['outer', 134, 143],
       ['inner', 131, 140],
       ['wrapped', 135, 144],
       ['bracket', 97, 109, 'second'],
       ['paren', 94, 105, 'second'],
+      ['runtime', 147, 156],
+      ['localKey', 148, 157, 'first'],
     ] as const;
     // TypeScript preserves first's signature at every run site. Only a definite
     // assignment determines which implementation that signature invokes.
     const signature = file + '#1:0';
+    const signatures = privateSignatures(files);
+    // A constant key selects change, while the inner declaration selects keep.
+    // The parameter-dependent choice has no single runtime implementation.
     assert.deepEqual(
-      privateSignatures(files)
+      signatures
+        .filter(({ start }) => start === '20:96' || start === '27:127')
+        .map(({ caller, start, end, target }) => [caller, start, end, target]),
+      [
+        [file + '#20:7', '20:96', '20:109', file + '#20:47'],
+        [file + '#27:7', '27:127', '27:140', file + '#27:74'],
+      ],
+    );
+    assert.deepEqual(
+      signatures
         .filter(({ target }) => target === signature)
         .map(({ caller, start, end }) => [caller, start, end]),
       sites.map(([, from, to], i) => [
@@ -1603,7 +1636,10 @@ export function paren(){const box={run:first,change(){this.run=second}};(box).ch
       [11, 60, 110, 123],
       [12, 46, 88, 101],
       [13, 58, 108, 121],
+      [16, 48, 112, 124],
+      [17, 46, 113, 125],
       [19, 47, 80, 92],
+      [20, 47, 96, 109],
       [22, 45, 72, 84],
       [23, 47, 74, 86],
       [24, 47, 74, 89],
@@ -1616,6 +1652,10 @@ export function paren(){const box={run:first,change(){this.run=second}};(box).ch
         line + ':' + start + ':' + line + ':' + end,
       ]);
     }
+    pairs.push([fn('disabled'), method('disabled.disable@14:74#0'), '15:105:15:118']);
+    pairs.push([fn('opaque'), method('opaque.reset@16:72#0'), '17:126:17:137']);
+    pairs.push([fn('localKey'), method('localKey.keep@26:74#0'), '27:127:27:140']);
+    pairs.push([fn('delegated'), method('delegated.reset@13:75#0'), '14:114:14:126']);
     pairs.push([
       method('delegated.reset@13:75#0'),
       method('delegated.change@13:49#0'),
@@ -1626,8 +1666,61 @@ export function paren(){const box={run:first,change(){this.run=second}};(box).ch
       pairs.map(([caller, target]) => caller + ' -> ' + target),
       ({ graph }) => {
         for (const [caller, target, span] of pairs) {
-          const id = 'rel:CALLS:' + caller + '->' + target + ':' + span;
-          assert.ok(graph.getRelationship(id), id);
+          assertCallAt(graph, caller, target, span);
+        }
+      },
+    );
+  });
+
+  it('keeps known computed method calls separate from unresolved keys in ' + file, async () => {
+    const files = {
+      [file]: `const key = "dynamic";
+const grouped = { [(key)](){return 1}, fallback(){return 4} };
+export function alias(){return grouped[(key)]()}
+export function named(){return grouped.dynamic()}
+export function shadow(){const key="fallback";return grouped[key]()}
+export function local(){const key="run";const x={ [key](){return 5} };return x[key]()}
+export function decoy(){const dynamic=()=>3;return dynamic()}
+export function runtime(key="go",call="other"){const x={ [key](){return 0} };return x[call]()}
+export function indirect(condition=false){const candidate=condition?"dynamic":"fallback";return grouped[candidate]()}
+export function changed(){
+  const key = "active";
+  const box = { active(){return 1}, replace(){ this.active = () => 3 } };
+  const name = "replace";
+  box[name]();
+  return box[key]();
+}`,
+    };
+    // The compiler selects the outer method twice and the shadowing key once.
+    const selected = privateSignatures(files).filter(
+      ({ start }) => start === '3:31' || start === '4:31' || start === '5:53' || start === '6:77',
+    );
+    assert.deepEqual(
+      selected.map(({ start, end, target }) => [start, end, target]),
+      [
+        ['3:31', '3:47', file + '#2:18'],
+        ['4:31', '4:48', file + '#2:18'],
+        ['5:53', '5:67', file + '#2:39'],
+        ['6:77', '6:85', file + '#6:50'],
+      ],
+    );
+
+    // Neither an unknown key nor a replaced method proves an original target.
+    const method = (name: string) => 'Method:' + file + ':' + name;
+    const sites = [
+      ['alias', method('grouped.dynamic#0'), '3:31:3:47'],
+      ['named', method('grouped.dynamic#0'), '4:31:4:48'],
+      ['shadow', method('grouped.fallback#0'), '5:53:5:67'],
+      ['local', method('local.run@5:50#0'), '6:77:6:85'],
+      ['decoy', fn('decoy.dynamic@6:24'), '7:51:7:60'],
+      ['changed', method('changed.replace@11:36#0'), '14:2:14:13'],
+    ] as const;
+    await assertCachedCalls(
+      files,
+      sites.map(([caller, target]) => fn(caller) + ' -> ' + target),
+      ({ graph }) => {
+        for (const [caller, target, span] of sites) {
+          assertCallAt(graph, fn(caller), target, span);
         }
       },
     );
@@ -1666,15 +1759,19 @@ export function passed(){
 }`,
       },
       [
+        fn('untouched') + ' -> Property:' + file + ':untouched.cb@3:16',
         call('untouched', 'first'),
         call('hoisted', 'hoisted.set@11:2'),
         call('hoisted', 'second'),
         call('shadow', 'shadow.set@17:4'),
+        fn('shadow') + ' -> Property:' + file + ':shadow.cb@15:16',
         call('shadow', 'first'),
         call('passed', 'passed.set@22:2'),
         call('passed', 'second'),
       ],
       ({ graph }) => {
+        assertCallAt(graph, fn('untouched'), 'Property:' + file + ':untouched.cb@3:16', '7:9:7:18');
+        assertCallAt(graph, fn('shadow'), 'Property:' + file + ':shadow.cb@15:16', '19:9:19:17');
         assert.ok(
           graph.getRelationship(
             'rel:USES:' + fn('untouched.set@5:2') + '->' + fn('second') + ':6:27:6:33',
@@ -1739,6 +1836,7 @@ export function unused(obj${receiver}) {
 }`,
       },
       [
+        fn('original') + ' -> Property:' + file + ':original.cb@8:15',
         call('original', 'first'),
         call('invoked', 'invoked.set@14:2'),
         call('invoked', 'next'),
@@ -1752,6 +1850,7 @@ export function unused(obj${receiver}) {
         call('inner.set@40:2', 'next'),
       ],
       ({ graph }) => {
+        assertCallAt(graph, fn('original'), 'Property:' + file + ':original.cb@8:15', '11:2:11:10');
         const uses = Array.from(graph.iterRelationshipsByType('USES'), (edge) => edge.id);
         assert.ok(
           uses.includes(

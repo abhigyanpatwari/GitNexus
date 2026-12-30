@@ -85,6 +85,7 @@ function lowerBoundPosition(
 }
 
 function simpleDefinitionName(def: SymbolDefinition): string | undefined {
+  if (def.literalMemberName !== undefined) return def.literalMemberName;
   const qualifiedName = def.qualifiedName;
   if (qualifiedName === undefined) return undefined;
   const dot = qualifiedName.lastIndexOf('.');

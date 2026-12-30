@@ -11,7 +11,7 @@ import {
   splitImportStatement,
   typeOnlyModuleElement,
 } from './import-decomposer.js';
-import { boundNames } from './local-loaders.js';
+import { boundNames } from './write-paths.js';
 import { overloadImplementation } from './overload-implementation.js';
 import type { Change } from './syntax-recovery.js';
 

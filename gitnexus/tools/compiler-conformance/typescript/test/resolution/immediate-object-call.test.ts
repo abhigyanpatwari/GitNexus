@@ -107,6 +107,9 @@ export function select() {
       '({ run: ((selected)) }).run()',
       '({ "run": (selected) }).run()',
       "({ ['run']: (selected) }).run()",
+      '({ 0: selected })[0]()',
+      '({ [-1]: ((selected)) })[-1]()',
+      '({ [Symbol.iterator]: (selected) })[Symbol.iterator]()',
     ];
     if (file !== 'app.js')
       values.push('({run: selected!}).run()', '({ run: (selected as () => void) }).run()');

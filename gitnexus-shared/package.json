@@ -11,6 +11,22 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./scope-resolution/name-claims.js": {
+      "types": "./dist/scope-resolution/name-claims.d.ts",
+      "default": "./dist/scope-resolution/name-claims.js"
+    },
+    "./scope-resolution/partition-point.js": {
+      "types": "./dist/scope-resolution/partition-point.d.ts",
+      "default": "./dist/scope-resolution/partition-point.js"
+    },
+    "./scope-resolution/position-index.js": {
+      "types": "./dist/scope-resolution/position-index.d.ts",
+      "default": "./dist/scope-resolution/position-index.js"
+    },
+    "./scope-resolution/scope-tree.js": {
+      "types": "./dist/scope-resolution/scope-tree.d.ts",
+      "default": "./dist/scope-resolution/scope-tree.js"
+    },
     "./test-helpers": {
       "types": "./dist/test-helpers.d.ts",
       "default": "./dist/test-helpers.js"

@@ -7,6 +7,7 @@ import {
   javascriptProvider,
   typescriptProvider,
 } from '../../../../../dist/core/ingestion/languages/typescript.js';
+import { collectTsExportEvidence } from '../../../../../dist/core/ingestion/languages/typescript/namespace-exports.js';
 import { splitImportStatement } from '../../../../../dist/core/ingestion/languages/typescript/import-decomposer.js';
 import { interpretTsImport } from '../../../../../dist/core/ingestion/languages/typescript/interpret.js';
 import {
@@ -15,6 +16,7 @@ import {
   resolveJsMemberPath,
 } from '../../../../../dist/core/ingestion/languages/typescript/js-const-resolver.js';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
+import { compilerReport } from '../../compiler-report.mjs';
 
 const ownership = new URL(
   '../../../../../test/fixtures/compiler-conformance/typescript-module-ownership/',
@@ -187,6 +189,94 @@ test('distinguishes contextual type and as from erased specifiers', async () => 
       assert.ok((typescriptProvider.recoverParseTree?.(raw, text) ?? raw) === raw, text);
     }
   }
+});
+
+test('distinguishes ambient declarations from imported bindings forwarded by a declaration file', async () => {
+  const file = 'entry.d.ts';
+  const parser = await createParserForLanguage(typescriptProvider.id, file);
+  for (const prefix of [
+    '// import and export',
+    "/* import { q } from './q'; export { q }; */",
+    "type Label = 'import export';",
+    "type Item = import('./q').Widget; // export",
+    "declare module 'outer' { import { q } from 'lib'; export { q }; }",
+    "import { q } from './q'; export declare function b(): string;",
+    "export type Item = import('./q').Widget;",
+  ]) {
+    const text = prefix + '\ndeclare function a(): void;';
+    const root = parser.parse(text).rootNode;
+    assert.equal(root.hasError, false, text);
+    assert.equal(collectTsExportEvidence(root, file, text), undefined, text);
+  }
+  const text = "import { q } from './q'; export { q as forwarded };";
+  const root = parser.parse(text).rootNode;
+  assert.equal(root.hasError, false);
+  const evidence = collectTsExportEvidence(root, file, text);
+  assert.equal(
+    evidence?.localSpecifiers?.get('q')?.[0].publicName.startIndex,
+    text.indexOf('forwarded'),
+  );
+});
+
+test('resolves only visible members of declaration files on replay', async () => {
+  const files: Record<string, string> = {};
+  const calls: string[] = [];
+  const declared: string[] = [];
+  for (const [ext, source] of [
+    ['ts', 'js'],
+    ['cts', 'cjs'],
+    ['mts', 'mjs'],
+  ]) {
+    const app = 'caller.' + ext;
+    files['api.d.' + ext] =
+      "import { q } from './lib." +
+      source +
+      "'; export declare function other(): void; declare class Item {save():number}";
+    files['limited.d.' + ext] =
+      "import { q } from './lib." +
+      source +
+      "'; export { q as forwarded }; declare class Item {save():number}";
+    files['lib.d.' + ext] = 'export declare class q {read():number}';
+    files[app] = [
+      "import { Item } from './api." + source + "';",
+      "import { Item as Hidden, forwarded } from './limited." + source + "';",
+      'export function visible(x:Item) { return x.save() }',
+      'export function blocked(x:Hidden) { return x.save() }',
+      'export function alias(x:forwarded) { return x.read() }',
+    ].join('\n');
+    calls.push(
+      'Function:' + app + ':visible -> Method:api.d.' + ext + ':Item.save#0',
+      'Function:' + app + ':alias -> Method:lib.d.' + ext + ':q.read#0',
+    );
+    declared.push(
+      app + '#3:41-3:49 -> api.d.' + ext + '#1:' + files['api.d.' + ext].indexOf('save'),
+      app + '#5:44-5:52 -> lib.d.' + ext + '#1:24',
+    );
+  }
+  await assertCachedCalls(files, calls, ({ repoPath, graph, usedWorkerPool }) => {
+    const published = [...graph.iterRelationshipsByType('CALLS')].map((e) => e.id).sort();
+    assert.deepEqual(
+      published,
+      calls
+        .map(
+          (call) =>
+            'rel:CALLS:' +
+            call.replace(' -> ', '->') +
+            (call.includes(':visible ') ? ':3:41:3:49' : ':5:44:5:52'),
+        )
+        .sort(),
+    );
+    if (!usedWorkerPool) return;
+    const { CALLS } = compilerReport(repoPath, [
+      'caller.cts:2:9 TS2459',
+      'caller.mts:2:9 TS2459',
+      'caller.ts:2:9 TS2459',
+    ]);
+    assert.deepEqual(
+      CALLS.sites.map((s) => s.file + '#' + s.start + '-' + s.end + ' -> ' + s.target).sort(),
+      declared.sort(),
+    );
+  });
 });
 
 test('indexes contextual names separately in string-named ambient modules', async () => {

@@ -4,8 +4,8 @@ import {
   lookupNameClaim,
   typeParameterAt,
 } from '../../scope-resolution/scope/walkers.js';
+import { soleBindingDefinition } from 'gitnexus-shared/scope-resolution/name-claims.js';
 import {
-  soleBindingDefinition,
   type IndexOperand,
   type MixedChainStep,
   type ReferenceSite,
@@ -15,7 +15,7 @@ import {
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 import { indexOnlyElementType } from '../../type-extractors/shared.js';
-import { decodeStringLiteral } from '../../utils/ecmascript-literals.js';
+import { isArrayElementIndex, decodeStringLiteral } from '../../utils/ecmascript-literals.js';
 import {
   splitTopLevelArguments,
   typeApplicationArguments,
@@ -37,12 +37,7 @@ import { tsAwaitedType } from './awaited.js';
 import { isDirectEval } from './script-scope.js';
 import { terminatesBranch } from './write-paths.js';
 import { outerParenthesizedExpression, type SyntaxNode } from '../../utils/ast-helpers.js';
-import {
-  canonicalTypeScriptName,
-  isArrayElementIndex,
-  literalMethodName,
-  unwrapLiteral,
-} from './identifiers.js';
+import { canonicalTypeScriptName, literalMethodName, unwrapLiteral } from './identifiers.js';
 import {
   INDEX_PREDICATE,
   indexInitializer,
@@ -1145,8 +1140,9 @@ function invocationGuard(
   const optional = asserted || (call.childCount > 2 && optionalAccess(call));
   if (callee.type !== 'member_expression' && callee.type !== 'subscript_expression')
     return optional || undefined;
+  const object = callee.childForFieldName('object');
+  recordIndexedClear(receiverWrite, call, callee, object, previous, guards);
   if (!optional) {
-    const object = callee.childForFieldName('object');
     if (object?.type === 'call_expression' || object?.type === 'subscript_expression') return;
     if (uncheckedGroupedReceiver(call, target, callee, object)) return 'unavailable';
   }
@@ -1157,6 +1153,81 @@ function invocationGuard(
   if (!optional) return guardedExpression(group, callee, previous);
   if (broken && !asserted && guardedExpression(group, callee, previous) !== true) return 'broken';
   return true;
+}
+
+// A direct test cannot restore a cleared field. A declaration in the arm
+// can shadow the receiver, so only cross single-statement blocks.
+function priorReadStatement(statement: SyntaxNode) {
+  const block = statement.parent;
+  const branch =
+    block?.type === 'statement_block' && block.namedChildCount === 1 ? block.parent : block;
+  const parent = branch?.type === 'else_clause' ? branch.parent : branch;
+  if (parent?.type !== 'if_statement') return statement;
+  const test = unwrapLiteral(parent.childForFieldName('condition'));
+  if (test?.type === 'identifier' || (test?.type === 'member_expression' && simpleReceiver(test)))
+    return parent;
+  return statement;
+}
+
+// A literal argument cannot replace or expose the tested receiver.
+// An inline writer or an assignment in the argument list can.
+function stableCallStatement(statement: SyntaxNode) {
+  const call = statement.firstNamedChild;
+  if (call?.type !== 'call_expression' || isDirectEval(call)) return false;
+  const args = call.childForFieldName('arguments');
+  if (args?.type !== 'arguments') return false;
+  if (
+    args.namedChildCount &&
+    args.namedChildren.some((arg) => arg.type === 'identifier' || !CONSTANT_ARGUMENTS.has(arg.type))
+  )
+    return false;
+  return simpleReceiver(call.childForFieldName('function'));
+}
+
+function priorFieldClear(statement: SyntaxNode, previous: PreviousStatement, skipCalls: boolean) {
+  let prior = previous(skipCalls ? priorReadStatement(statement) : statement);
+  for (let depth = 0; depth < MAX_CHAIN_DEPTH && prior; depth++) {
+    if (prior.type === 'lexical_declaration') {
+      if (prior.namedChildren.some(mayCaptureLocal)) return;
+    } else if (!skipCalls || prior.type !== 'expression_statement' || !stableCallStatement(prior))
+      break;
+    prior = previous(prior);
+  }
+  return prior;
+}
+
+// The optional subscript reads the array field before selecting an element.
+// A clear of that field excludes the call, independently of the index value.
+function recordIndexedClear(
+  receiverWrite: boolean,
+  call: SyntaxNode,
+  callee: SyntaxNode,
+  indexed: SyntaxNode | null,
+  previous: PreviousStatement,
+  guards: ReceiverGuards,
+) {
+  if (
+    !receiverWrite ||
+    indexed?.type !== 'subscript_expression' ||
+    !indexed.childForFieldName('optional_chain')
+  )
+    return;
+  const field = indexed.childForFieldName('object');
+  if (field?.type !== 'member_expression') return;
+  const use = invocationUse(call);
+  if (use) recordEarlierFieldClear(field, callee, previous, guards, use.group);
+}
+
+export function recordEarlierFieldClear(
+  field: SyntaxNode,
+  use: SyntaxNode,
+  previous: PreviousStatement,
+  guards: ReceiverGuards,
+  group = field,
+) {
+  const statement = leadingStatement(group);
+  const prior = statement && priorFieldClear(statement, previous, true);
+  if (prior) recordClearedField(prior, field, use, guards);
 }
 
 function clearedInvocation(
@@ -1173,15 +1244,15 @@ function clearedInvocation(
   if (optional && guardedExpression(group, callee, previous, true)) return true;
   const statement = leadingStatement(group);
   if (!statement) return false;
-  let prior = previous(statement);
-  for (let depth = 0; depth < MAX_CHAIN_DEPTH && prior?.type === 'lexical_declaration'; depth++) {
-    if (prior.namedChildren.some(mayCaptureLocal)) return false;
-    prior = previous(prior);
-  }
-  if (prior?.type !== 'expression_statement') return false;
+  const receiver = unwrapLiteral(callee.childForFieldName('object'));
+  const prior = priorFieldClear(
+    statement,
+    previous,
+    receiverWrite && receiver?.type === 'member_expression',
+  );
+  if (!prior) return false;
   // A reset of the receiver also invalidates a non-optional method. Do
   // not infer storage semantics from writes through an arbitrary setter.
-  const receiver = unwrapLiteral(callee.childForFieldName('object'));
   if (receiver?.type === 'identifier' && clearsIndexedRead(prior, receiver)) return true;
   if (receiver?.type === 'member_expression') recordClearedField(prior, receiver, callee, guards);
   return optional && clearsIndexedRead(prior, callee);

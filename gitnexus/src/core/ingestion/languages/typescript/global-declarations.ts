@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { compareCodeUnits } from '../../../../lib/utils.js';
-import { lookupLexicalName, makeScopeId, soleBindingDefinition } from 'gitnexus-shared';
+import { soleBindingDefinition } from 'gitnexus-shared/scope-resolution/name-claims.js';
+import { lookupLexicalName, makeScopeId } from 'gitnexus-shared';
 import type {
   BindingRef,
   ParsedFile,
@@ -451,6 +452,30 @@ function projectNullOverrides(indexes: ScopeResolutionIndexes, config: Projects 
   const modes = new Map<string, readonly CallNullMode[]>();
   nullModesByScopeTree.set(indexes.scopeTree, modes);
   return modes;
+}
+
+/** A checked script uses its host's null mode even when no ambient type
+ * names are visible. Keep the same program ownership for script lookups.
+ */
+export function indexScriptNullModes(
+  files: readonly ParsedFile[],
+  indexes: ScopeResolutionIndexes,
+  config: Projects | undefined,
+) {
+  const modes = projectNullOverrides(indexes, config);
+  if (!modes) return;
+  const programs = declarationPrograms(files, indexes, config);
+  const { membership, projectOf, standalone } = programs;
+  for (const file of files) {
+    const members = membership?.get(file);
+    if (membership && !members) continue;
+    recordProjectNullModes(
+      file.filePath,
+      visiblePrograms(projectOf(file), members, standalone),
+      modes,
+    );
+  }
+  return programs;
 }
 
 function recordProjectNullModes(

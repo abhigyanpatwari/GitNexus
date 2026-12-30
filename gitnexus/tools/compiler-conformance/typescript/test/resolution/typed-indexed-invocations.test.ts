@@ -93,18 +93,34 @@ for (const [file, text] of [
         ['validRest', 'rest'],
         ['validSpread', 'save'],
         ['validMerged', 'save'],
-        ['validReader', 'reader'],
-        ['validNestedReader', 'nestedReader'],
-        ['validTupleReader', 'tupleReader'],
-        ['validTypedReader', 'typedReader'],
-        ['validReaderSpread', 'reader'],
-        ['validReadonlySpread', 'reader'],
-        ['validInlineSpread', 'reader'],
-        ['validAssertedSpread', 'reader'],
         ['validObjectSpread', 'pair'],
         ['validMixedSpread', 'pair'],
       ])
         expect.soft(linked(caller, name), caller).toBe(true);
+      // The callable returned by the getter has its own declaration. A
+      // same-name edge to the accessor would hide a wrong target here.
+      const offset = file === 'App.vue' ? 1 : 0;
+      for (const [caller, name, row, column] of [
+        ['validReader', 'reader', 8, 24],
+        ['validNestedReader', 'nestedReader', 9, 30],
+        ['validTupleReader', 'tupleReader', 10, 29],
+        ['validTypedReader', 'typedReader', 11, 52],
+        ['validReaderSpread', 'reader', 8, 24],
+        ['validReadonlySpread', 'reader', 8, 24],
+        ['validInlineSpread', 'reader', 8, 24],
+        ['validAssertedSpread', 'reader', 8, 24],
+      ] as const) {
+        const actual = calls
+          .filter((edge) => edge.source === caller)
+          .map((edge) => edge.rel.targetId);
+        expect(actual).toEqual([
+          'Function:' + file + ':User.' + name + '.fn@' + (row + offset) + ':' + column,
+        ]);
+      }
+      for (const edge of calls)
+        expect
+          .soft(edge.source.startsWith('wrong') || edge.source === 'missingReaderArg', edge.source)
+          .toBe(false);
     });
   });
 }

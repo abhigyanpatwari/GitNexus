@@ -229,7 +229,7 @@ export function buildSuffixIndex(
    * Only `getFilesInDir` reads it, through `languages/{php,csharp}/import-helpers.ts`.
    * Every other consumer of this index — `workspace-file-index.ts`
    * serving Ruby, `languages/typescript/scope-resolver.ts`,
-   * `languages/vue/import-target.ts`, `group/extractors/include-extractor.ts`
+   * `languages/typescript/import-target.ts`, `group/extractors/include-extractor.ts`
    * — asks only suffix questions and was paying the whole footprint for a map
    * it never touched. Since these indexes are now retained for a whole
    * resolution pass rather than rebuilt per import (#2877-#2880), that is

@@ -66,7 +66,9 @@ import {
 import { collectEsmExportEvidence, addEsmExportMarkerCaptures } from '../../ts-js-export-marker.js';
 import { splitImportStatement } from '../typescript/import-decomposer.js';
 import { callRangeKey, tsJsCallArguments } from '../typescript/argument-evidence.js';
-import { getJsParser, getJsScopeQuery, jsCachedTreeMatchesGrammar } from './query.js';
+import { jsCachedTreeMatchesGrammar } from './grammar.js';
+import { isArrayElementIndex } from '../../utils/ecmascript-literals.js';
+import { getJsParser, getJsScopeQuery } from './query.js';
 import { validResourceDeclaration } from '../typescript/resource-declarations.js';
 import { computeTsArityMetadata } from '../typescript/arity-metadata.js';
 import {
@@ -77,7 +79,6 @@ import {
 import { synthesizeTsReceiverBinding } from '../typescript/receiver-binding.js';
 import { recoverJsTsSyntax } from '../typescript/syntax-recovery.js';
 import {
-  JS_IDENT_PART,
   newExprConstructorName,
   collectObjectPatternFields,
   createParamFieldEmitter,
@@ -86,19 +87,21 @@ import {
   recordParamAccessGuards,
   providesObjectDefault,
   type EmitParamField,
+  type PreviousStatement,
   normalizeDestructureParamType,
   synthesizeJsDestructuredParamDefaults,
   type DestructuredParamField,
 } from '../typescript/param-destructuring.js';
 import {
+  JS_IDENT_PART,
   canonicalTypeScriptName,
   SIMPLE_IDENT_RE,
   qualifiedHeritageName,
   isSymbolShadowed,
   methodPropertyName,
-  isArrayElementIndex,
   numericLiteralValue,
 } from '../typescript/identifiers.js';
+import { declaredSymbolKey } from '../typescript/index-values.js';
 import {
   documentationNode,
   isDocFunctionDeclaration,
@@ -121,6 +124,7 @@ import {
   type InlineRecordMember,
 } from './jsdoc-typedefs.js';
 import { parseJsUnionArms, stripOuterBalancedParens } from './union-receiver.js';
+import { createInvocationGuard } from '../typescript/index-operand.js';
 import { captureIteration } from '../typescript/iteration.js';
 import { callableFlowName, unboundCallableName } from '../typescript/unbound-callables.js';
 import { isArrayMethodCallbackArrow } from '../typescript/array-callback.js';
@@ -129,16 +133,20 @@ import {
   findSelfOrAncestorOfTypes,
   isStaticClassFieldBinding,
   synthesizeForOfMapTupleBindings,
+  captureDestructuredAliases,
   capturePropertyOwner,
   previousPropertyStatement,
   recordPropertyGuard,
   captureTsJsMethodReturn,
+  recordTsJsMethodAccess,
   captureTsJsArguments,
+  mayCopyMutator,
   captureTsJsReceiver,
   classifyMemberAccess,
   tsJsCallableParameters,
   tsJsParameterBinding,
   tsJsCallableReference,
+  callableAssignment,
   scopedCallableOptions,
   dropRebindingFacts,
   tsJsScopeCapture,
@@ -148,12 +156,8 @@ import { qualifiedTypeHead, reducesToContainedType } from '../typescript/interpr
 import { JS_CLASS_FIELD_DEFINITION_TYPES } from './class-elements.js';
 import { hasKeyword } from '../../field-extractors/configs/helpers.js';
 import { synthesizeCjsModuleExports } from '../typescript/cjs-module-exports.js';
-import { boundNames, synthesizeTsLocalImports } from '../typescript/local-loaders.js';
-import {
-  recordConstructorMember,
-  recordProjection,
-  type TypeProjections,
-} from '../typescript/type-projections.js';
+import { synthesizeTsLocalImports } from '../typescript/local-loaders.js';
+import { recordProjection, type TypeProjections } from '../typescript/type-projections.js';
 import { INTERSECTION_LIMIT } from '../typescript/projection-declarations.js';
 import { applyCallableAliases, tsJsCallableAlternatives } from '../typescript/callable-aliases.js';
 import {
@@ -173,11 +177,8 @@ import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { jsxCallableSites } from '../typescript/jsx.js';
 import { indexNamedTree } from '../../utils/named-tree.js';
-import { capturePrototypeCalls } from './prototype-methods.js';
-import {
-  callableAssignment,
-  type PropertyLoopContext,
-} from '../typescript/property-assignment-loop.js';
+import { captureNestedPrototypeMethod, capturePrototypeCalls } from './prototype-methods.js';
+import type { PropertyLoopContext } from '../typescript/property-assignment-loop.js';
 import { unwrapTransparentReceiver, type ElementIndexEvidence } from '../../utils/call-analysis.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 import { encodeReceiverChain } from '../../utils/receiver-chain-codec.js';
@@ -579,6 +580,7 @@ interface JsDocHeritageEntry {
   /** Emitted as `@reference.name` (qualified `ns.Base` when present, matching TS). */
   readonly emitName: string;
   readonly typeArguments: string;
+  readonly argumentStart?: number;
 }
 
 const JSDOC_IDENT_PATH_RE = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/;
@@ -594,6 +596,8 @@ function parseSingleJsDocHeritageType(
 
   const lt = trimmed.indexOf('<');
   const fullPath = lt === -1 ? trimmed : trimmed.slice(0, lt).trim();
+  // In an unbraced @extends tag, whitespace starts the description.
+  if (heritageKind === 'EXTENDS' && lt > fullPath.length) return null;
   const typeArguments = lt === -1 ? '' : trimmed.slice(lt).trim();
   if (!JSDOC_IDENT_PATH_RE.test(fullPath)) return null;
   if (
@@ -658,7 +662,7 @@ function parseUnbracedJsDocHeritage(
  * Unions, inline `import(...)`, and structural/record types are declined.
  */
 function parseJsDocHeritage(text: string): readonly JsDocHeritageEntry[] {
-  const body = text.slice(3, text.endsWith('*/') ? -2 : undefined);
+  const body = text.endsWith('*/') ? text.slice(0, -2) : text;
   const results: JsDocHeritageEntry[] = [];
   const tagRe = /@(extends|augments|implements)\b[ \t]+(?:\{([^}]*)\}|([^\r\n@{}]+))/g;
   let m: RegExpExecArray | null;
@@ -668,7 +672,9 @@ function parseJsDocHeritage(text: string): readonly JsDocHeritageEntry[] {
       m[2] !== undefined
         ? parseSingleJsDocHeritageType(m[2], heritageKind)
         : parseUnbracedJsDocHeritage(m[3], heritageKind);
-    if (entry !== null) results.push(entry);
+    if (entry?.typeArguments)
+      results.push({ ...entry, argumentStart: m.index + m[0].indexOf('<') });
+    else if (entry) results.push(entry);
   }
   return results;
 }
@@ -1262,6 +1268,12 @@ function captureReturnedField(grouped: Record<string, Capture>, nodes: Record<st
 /** A JSDoc cast owns a parenthesized call's result even when the call
  * itself has a more specific return type. Only a named type supplies a target. */
 function captureJsDocCallCast(grouped: Record<string, Capture>, nodes: Record<string, SyntaxNode>) {
+  if (nodes['@declaration.const']) {
+    const value = nodes['@declaration.name']?.parent?.childForFieldName('value');
+    if (value?.type !== 'parenthesized_expression') return false;
+    const operand = unwrapTransparentReceiver(value);
+    return operand.type === 'identifier' && !!wrappedJsDocType(operand);
+  }
   const call = nodes['@reference.call.member'];
   const receiver = nodes['@reference.receiver'];
   if (!call || receiver?.type !== 'parenthesized_expression') return false;
@@ -1735,14 +1747,16 @@ function readPropertyTag(text: string, start: number) {
   const name = /^\s+/u.exec(text.slice(group.end));
   if (!name) return;
   const at = group.end + name[0].length;
-  const path = JSDOC_PARAM_PATH_RE.exec(text.slice(at))?.[2];
-  if (!path) return;
+  const tag = JSDOC_PARAM_PATH_RE.exec(text.slice(at));
+  if (!tag) return;
+  const path = tag[1] ?? tag[2];
   const type = group.content;
   const members = type.startsWith('{')
     ? parseJsDocInlineRecord(type, 0, path.split('.'))
     : undefined;
   if (members === null) return;
-  return { type, path, end: at + path.length, members };
+  const optionalEnd = tag[1] ? at + tag[0].indexOf(path) + path.length : undefined;
+  return { type, path, end: at + tag[0].length, optionalEnd, members };
 }
 
 function documentedAlias(doc: SyntaxNode, owner: SyntaxNode, tags: string, first: number) {
@@ -2110,7 +2124,11 @@ function synthesizeJsDocBindings(
 
 // ─── Destructuring / for-of / instanceof (shared with TS captures) ───────
 
-function synthesizeDestructuringBindings(root: SyntaxNode, out: CaptureMatch[]): void {
+function synthesizeDestructuringBindings(
+  root: SyntaxNode,
+  out: CaptureMatch[],
+  facts: ReceiverFacts,
+): void {
   // An earlier destructured slot can be the source of a later pattern.
   for (const node of root.descendantsOfType('variable_declarator')) {
     const nameNode = node.childForFieldName('name');
@@ -2122,45 +2140,7 @@ function synthesizeDestructuringBindings(root: SyntaxNode, out: CaptureMatch[]):
     }
     if (nameNode.type !== 'object_pattern') continue;
     if (valueNode.type !== 'identifier') continue;
-    const rhsName = valueNode.text;
-    for (const fieldNode of nameNode.namedChildren) {
-      if (fieldNode === null) continue;
-      if (fieldNode.type === 'shorthand_property_identifier_pattern') {
-        const localName = fieldNode.text;
-        out.push({
-          '@type-binding.name': syntheticCapture('@type-binding.name', fieldNode, localName),
-          '@type-binding.type': syntheticCapture(
-            '@type-binding.type',
-            fieldNode,
-            `${rhsName}.${localName}`,
-          ),
-          '@type-binding.destructured': syntheticCapture(
-            '@type-binding.destructured',
-            fieldNode,
-            fieldNode.text,
-          ),
-        });
-      } else if (fieldNode.type === 'pair_pattern') {
-        const key = fieldNode.childForFieldName('key');
-        const value = fieldNode.childForFieldName('value');
-        if (key === null || value === null || value.type !== 'identifier') continue;
-        const fieldName = key.text;
-        const localName = value.text;
-        out.push({
-          '@type-binding.name': syntheticCapture('@type-binding.name', value, localName),
-          '@type-binding.type': syntheticCapture(
-            '@type-binding.type',
-            fieldNode,
-            `${rhsName}.${fieldName}`,
-          ),
-          '@type-binding.destructured': syntheticCapture(
-            '@type-binding.destructured',
-            fieldNode,
-            fieldNode.text,
-          ),
-        });
-      }
-    }
+    captureDestructuredAliases(node, nameNode, valueNode.text, facts, out);
   }
 }
 
@@ -2261,16 +2241,34 @@ function synthesizeConstructorFieldBindings(root: SyntaxNode, out: CaptureMatch[
 
 // ─── Inheritance references (EXTENDS and IMPLEMENTS) ──────────────────────
 
-function matchingJsDocTypeArguments(
-  entries: readonly JsDocHeritageEntry[],
-  baseSpelling: string,
-): string {
+function matchingJsDocTypeArguments(entries: readonly JsDocHeritageEntry[], baseSpelling: string) {
   for (const entry of entries) {
-    if (entry.heritageKind === 'EXTENDS' && entry.emitName === baseSpelling) {
-      return entry.typeArguments;
-    }
+    if (entry.heritageKind === 'EXTENDS' && entry.emitName === baseSpelling) return entry;
   }
-  return '';
+}
+
+function emitBaseTypeReferences(
+  entry: JsDocHeritageEntry,
+  comment: SyntaxNode,
+  node: SyntaxNode,
+  filePath: string,
+  out: CaptureMatch[],
+) {
+  if (entry.argumentStart === undefined) return;
+  const names: DocReference[] = [];
+  const start = entry.argumentStart - entry.emitName.length;
+  if (!collectDocReferences(entry.emitName + entry.typeArguments, start, names)) return;
+  const locate = docTypeRange(comment.text, comment.startPosition);
+  const owner = makeScopeId({
+    filePath,
+    kind: 'Class',
+    range: syntheticCapture('', node, '').range,
+  });
+  // The runtime base already owns the inheritance reference.
+  for (const { name, start: offset } of names) {
+    if (offset >= entry.argumentStart && !DOC_INTRINSICS.has(name))
+      out.push(docTypeReference(name, locate(offset, name), owner, true));
+  }
 }
 
 function emitJsDocImplements(
@@ -2310,7 +2308,7 @@ function emitClassHeritageReferences(
   node: SyntaxNode,
   entries: readonly JsDocHeritageEntry[],
   out: CaptureMatch[],
-): void {
+) {
   const heritage = node.namedChildren.find((child) => child?.type === 'class_heritage') ?? null;
   if (heritage === null) return;
   // Emit for `(identifier)` and `(member_expression)` bases — matching the
@@ -2323,7 +2321,7 @@ function emitClassHeritageReferences(
     const nameNode = qualified ? base.childForFieldName('property') : base;
     if (!nameNode) continue;
     const spelling = qualified ?? canonicalTypeScriptName(nameNode.text);
-    const typeArgs = matchingJsDocTypeArguments(entries, spelling);
+    const entry = matchingJsDocTypeArguments(entries, spelling);
     out.push({
       '@reference.inherits': nodeToCapture('@reference.inherits', base),
       '@reference.name': syntheticCapture('@reference.name', nameNode, spelling),
@@ -2331,10 +2329,15 @@ function emitClassHeritageReferences(
       ...(qualified && {
         '@reference.qualified-name': syntheticCapture('@reference.qualified-name', base, qualified),
       }),
-      ...(typeArgs !== '' && {
-        '@reference.type-arguments': syntheticCapture('@reference.type-arguments', base, typeArgs),
+      ...(entry?.typeArguments && {
+        '@reference.type-arguments': syntheticCapture(
+          '@reference.type-arguments',
+          base,
+          entry.typeArguments,
+        ),
       }),
     });
+    if (entry?.typeArguments) return entry;
   }
 }
 
@@ -2346,7 +2349,22 @@ function emitClassHeritageReferences(
  * Call-expression bases such as `extends withFoo(Bar)` stay on the ordinary
  * call-resolution path (#1943, #1951).
  */
-function synthesizeJsInheritanceReferences(root: SyntaxNode, out: CaptureMatch[]): void {
+function synthesizeJsInheritanceReferences(
+  root: SyntaxNode,
+  out: CaptureMatch[],
+  filePath: string,
+  facts: ReceiverFacts,
+): void {
+  function emitFor(node: SyntaxNode) {
+    const doc = documentationNode(node);
+    const entries = doc ? parseJsDocHeritage(jsDocTagText(doc.text)) : [];
+    const base = emitClassHeritageReferences(node, entries, out);
+    if (base && doc) {
+      facts.documentedBase = true;
+      emitBaseTypeReferences(base, doc, node, filePath, out);
+    }
+    if (entries.length > 0) emitJsDocImplements(node, entries, out);
+  }
   const stack: SyntaxNode[] = [root];
   for (;;) {
     const node = stack.pop();
@@ -2355,47 +2373,32 @@ function synthesizeJsInheritanceReferences(root: SyntaxNode, out: CaptureMatch[]
       if (child !== null) stack.push(child);
     }
 
-    const kind = node.type;
-    if (kind !== 'class_declaration' && (kind !== 'class' || !classNameAnchor(node))) continue;
-
-    const docComment = precedingJsDoc(node);
-    const entries = docComment ? parseJsDocHeritage(docComment) : [];
-    emitClassHeritageReferences(node, entries, out);
-
-    if (entries.length > 0) emitJsDocImplements(node, entries, out);
+    if (node.type === 'class_declaration' || (node.type === 'class' && classNameAnchor(node)))
+      emitFor(node);
   }
 }
 
 // ─── Main emitter ──────────────────────────────────────────────────────────
 
-// Keep the narrower JavaScript scan on files with no class guards.
-function jsGuardEvidence(sourceText: string) {
-  if (sourceText.includes('instanceof')) return {};
+// Only a documented record or a class check can narrow a selected field.
+function jsGuardEvidence(sourceText: string, previous: PreviousStatement) {
+  const records = sourceText.includes('@typedef');
+  if (!records && !sourceText.includes('instanceof')) return;
+  const guards = {};
+  return {
+    guards,
+    invocationGuard: records ? createInvocationGuard(sourceText, previous, guards) : undefined,
+  };
 }
 
-// Large classes and complex heritage can lack a shape. Preserve accessor
-// and visibility evidence at the declaration when the shape cannot carry it.
-function documentMethodVisibility(
-  node: SyntaxNode,
-  doc: string | undefined,
-  facts?: TypeProjections,
-) {
-  const body = node.parent;
-  if (body?.type !== 'class_body') return facts;
+function documentMethodVisibility(node: SyntaxNode, doc: string | undefined) {
   const tag =
     doc?.includes('@') &&
+    node.parent?.type === 'class_body' &&
     /(?:^|[\s*])@(private|protected)(?![$\p{ID_Continue}\p{Join_Control}-])/u.exec(
       doc.replace(INLINE_DOCUMENTATION, '#'),
     )?.[1];
-  const access = tag === 'private' || tag === 'protected' ? tag : undefined;
-  const owner = body.parent?.startPosition;
-  if (!access && owner && facts?.[owner.row + 1 + ':' + owner.column]) return facts;
-  const accessor = hasMethodModifier(node, 'get') || hasMethodModifier(node, 'set');
-  if (!access && !accessor) return facts;
-  const { row, column } = node.startPosition;
-  facts ??= {};
-  facts[row + 1 + ':' + column] = { kind: 'method-access', access, accessor };
-  return facts;
+  return tag === 'private' || tag === 'protected' ? tag : undefined;
 }
 
 /** A guarded method and the class it returns may be in different modules. */
@@ -2434,7 +2437,6 @@ export function emitJsScopeCaptures(
   // Export evidence, read once per file (see `ts-js-export-marker.ts`).
   const exportEvidence = collectEsmExportEvidence(
     tree.rootNode,
-    filePath,
     sourceText,
     fixedNodeModuleFormat(filePath),
   );
@@ -2445,16 +2447,23 @@ export function emitJsScopeCaptures(
   const previousStatement = (node: SyntaxNode) =>
     previousPropertyStatement(node, previousStatements);
   const definiteBodies = new Map<number, boolean>();
-  const guards = jsGuardEvidence(sourceText);
+  const evidence = jsGuardEvidence(sourceText, previousStatement);
+  const guards = evidence?.guards;
+  let hasPrototype = false;
   function classifyAccess(
     grouped: Record<string, Capture>,
     groupedNodes: Record<string, SyntaxNode>,
   ) {
-    const memberAccess = guards && groupedNodes['@reference.read.member'];
+    const memberAccess = groupedNodes['@reference.read.member'];
+    // The captured property name already includes decoded identifier escapes.
+    if (memberAccess && grouped['@reference.name']?.text === 'prototype') hasPrototype = true;
     if (!classifyMemberAccess(grouped, groupedNodes, groupedChoices, SUPER_CALL_BOUNDARIES))
       return false;
-    if (guards && memberAccess && groupedNodes['@reference.call.member'])
+    const call = memberAccess && groupedNodes['@reference.call.member'];
+    if (guards && (call || groupedNodes['@type-binding.member-alias'])) {
       recordPropertyGuard(guards, groupedNodes, memberAccess, previousStatement);
+      if (call) evidence?.invocationGuard?.(call);
+    }
     return true;
   }
 
@@ -2467,6 +2476,7 @@ export function emitJsScopeCaptures(
     ? new Map<number, MethodTemplate>()
     : undefined;
   const returnedCallables: ReturnedCallables = {};
+  const copiedMutator = mayCopyMutator(sourceText);
   const receiverFacts: ReceiverFacts = {};
   let lastResource: { id: number; valid: boolean } | undefined;
 
@@ -2502,12 +2512,13 @@ export function emitJsScopeCaptures(
     }
     const literalKey = groupedNodes['@literal.key'];
     if (literalKey) {
-      const key = methodPropertyName(literalKey, filePath);
+      const literal = methodPropertyName(literalKey, filePath);
+      const key = literal ?? declaredSymbolKey(literalKey);
       if (key === undefined) continue;
       const tag = grouped['@declaration.name'] ? '@declaration.name' : '@reference.name';
       grouped[tag] = { ...grouped[tag], text: key };
       delete grouped['@literal.key'];
-      if (tag === '@declaration.name' && key.includes('.')) {
+      if (tag === '@declaration.name' && (literal === undefined || key.includes('.'))) {
         grouped['@declaration.literal-member-name'] = syntheticCapture(
           '@declaration.literal-member-name',
           literalKey,
@@ -2717,9 +2728,13 @@ export function emitJsScopeCaptures(
           if (templates && doc?.includes('@template'))
             templates.set(fnNode.id, { ...templates.get(fnNode.id), declaration: grouped });
           captureTsJsMethodReturn(fnNode, grouped, doc && parseJsDocReturn(doc));
-          projections = documentMethodVisibility(fnNode, doc, projections);
-          if (grouped['@declaration.name']?.text === 'constructor')
-            projections = recordConstructorMember(fnNode, projections);
+          projections = recordTsJsMethodAccess(
+            fnNode,
+            grouped,
+            filePath,
+            projections,
+            documentMethodVisibility(fnNode, doc),
+          );
         }
       }
     }
@@ -2752,6 +2767,7 @@ export function emitJsScopeCaptures(
           callNode,
           returnedCallables,
           hasTypeDocs ? argumentCast : undefined,
+          copiedMutator,
         );
         if (evidence) {
           receiverFacts.callArguments ??= {};
@@ -2801,7 +2817,8 @@ export function emitJsScopeCaptures(
         groupedNodes['@scope.function'],
       );
       if (fnNode !== null) {
-        captureDestructuredParamNames(fnNode, grouped, boundNames);
+        captureDestructuredParamNames(fnNode, grouped);
+        captureNestedPrototypeMethod(hasPrototype, fnNode, out);
         const synth = synthesizeTsReceiverBinding(
           fnNode,
           hasReceiverDocs ? declaredThis(fnNode) : undefined,
@@ -2814,6 +2831,7 @@ export function emitJsScopeCaptures(
   // Post-query synthesis passes.
   const namedTree = indexNamedTree(tree.rootNode);
   const localImports = synthesizeTsLocalImports(namedTree, filePath, out, {
+    exportSpecifiers: exportEvidence?.localSpecifiers,
     cachedTree,
     receiverGuards: guards,
     typeOnlyImports: sourceText.includes('@import') ? jsDocImportNames : undefined,
@@ -2838,7 +2856,13 @@ export function emitJsScopeCaptures(
     returnedCallables,
   });
   synthesizeCjsModuleExports(namedTree, filePath, out, localImports);
-  capturePrototypeCalls(sourceText, namedTree, out, receiverFacts);
+  capturePrototypeCalls(
+    hasPrototype,
+    namedTree,
+    out,
+    receiverFacts,
+    localImports.writtenModuleBindings,
+  );
   const emitField = createParamFieldEmitter(out);
   const bindings = synthesizeJsDocBindings(
     tree.rootNode,
@@ -2863,9 +2887,9 @@ export function emitJsScopeCaptures(
   );
   recordParamAccessGuards(tree.rootNode, filePath, out);
   synthesizeConstructorFieldBindings(tree.rootNode, out);
-  synthesizeDestructuringBindings(tree.rootNode, out);
+  synthesizeDestructuringBindings(tree.rootNode, out, receiverFacts);
   synthesizeForOfMapTupleBindings(tree.rootNode, out);
-  synthesizeJsInheritanceReferences(tree.rootNode, out);
+  synthesizeJsInheritanceReferences(tree.rootNode, out, filePath, receiverFacts);
   out.push(
     ...synthesizeCallableFlowCaptures(
       namedTree,

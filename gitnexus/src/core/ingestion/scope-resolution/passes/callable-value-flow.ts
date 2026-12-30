@@ -10,6 +10,7 @@ import type {
   CallableFlowInvokeSite,
   CallableFlowOperand,
   CallableFlowSite,
+  ImportEdge,
   NodeLabel,
   ParameterTypeClass,
   ParsedFile,
@@ -17,10 +18,11 @@ import type {
   ReferenceSite,
   Scope,
   ScopeId,
+  ScopeLookupPolicy,
   SymbolDefinition,
   TypeRef,
 } from 'gitnexus-shared';
-import { EdgeConfidence, makeScopeId, nameClaimsFor } from 'gitnexus-shared';
+import { EdgeConfidence, makeScopeId, nameClaimsFor, selectClaimsAtScope } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { GraphNodeLookup } from '../graph-bridge/node-lookup.js';
@@ -263,6 +265,37 @@ function flowCellOperand(site: CallableFlowSite): CallableFlowOperand | undefine
   }
 }
 
+// A captured member store can be in a different lexical region from a
+// later copy. Only reclassify a declaration reference when the receiver's
+// write history proves the value was replaced at this source position.
+function copyWrittenMember(
+  site: CallableFlowSite,
+  scopes: ScopeResolutionIndexes,
+): CallableFlowSite {
+  if (
+    site.kind !== 'seed' ||
+    !site.targetQualifiedName ||
+    site.expectedSignature ||
+    site.destination.qualifiedName === site.targetQualifiedName
+  )
+    return site;
+  const { destination, targetRange, targetQualifiedName, targetName } = site;
+  if (!assignedMember(destination.inScope, targetQualifiedName, scopes, targetRange)) return site;
+  return {
+    kind: 'copy',
+    destination,
+    source: {
+      name: targetName,
+      qualifiedName: targetQualifiedName,
+      inScope: destination.inScope,
+      atRange: targetRange,
+      indirection: 0,
+      addressOf: false,
+      expressionKind: 'bound-member',
+    },
+  };
+}
+
 export function emitCallableValueFlow(input: EmitCallableValueFlowInput): CallableValueFlowResult {
   const facts: FileFact[] = [];
   const invokes: FileInvoke[] = [];
@@ -277,7 +310,7 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
         if (canonicalInvokeKeys.has(key)) invokes.push({ filePath: parsed.filePath, site });
         else unmatchedInvokes++;
       } else {
-        facts.push({ filePath: parsed.filePath, site });
+        facts.push({ filePath: parsed.filePath, site: copyWrittenMember(site, input.scopes) });
       }
     }
   }
@@ -1342,7 +1375,9 @@ function callableReceiver(
   if (split <= 0 || split !== qualified.lastIndexOf('.')) return;
   const owner = qualified.slice(0, split);
   const claim = lookupNameClaim(inScope, owner, scopes, { purpose: 'value', position });
-  if (!claim.claims.length) return;
+  // A script class can be visible without a local declaration. An absent
+  // value cannot justify a project-wide match on qualified spelling alone.
+  if (claim.status === 'absent' && !claim.typeBinding) return null;
   const member = publishedImportMember(claim, qualified.slice(split + 1), scopes, 'value');
   if (member !== undefined)
     return member?.type === 'Function' && !member.isOverloadSignature ? member : null;
@@ -1530,6 +1565,8 @@ function memberKey(qualified: string, scopes: ScopeResolutionIndexes, scope: Sco
   if (dot <= 0 || dot !== qualified.lastIndexOf('.')) return;
   const name = qualified.slice(0, dot);
   const claim = lookupNameClaim(scope, name, scopes, { purpose: 'value', position: at });
+  const slot = instanceMemberKey(claim.scope, name, qualified.slice(dot), at);
+  if (slot) return slot;
   const def = claimedClassValue(claim, name, scopes);
   if (def) return def.nodeId + qualified.slice(dot);
 }
@@ -1541,22 +1578,51 @@ function collectClassWrites(scopes: ScopeResolutionIndexes, scope: Scope, cell: 
     for (const range of ranges) {
       const slot = memberKey(name, scopes, scope.id, range);
       if (!slot) continue;
+      const write = range.sameValueAs
+        ? repeatedMemberWrite(scopes, scope.id, name, slot, ranges, range)
+        : range;
       const updates = cell.members.get(slot);
-      if (updates) updates.push(range);
-      else cell.members.set(slot, [range]);
+      if (updates) updates.push(write);
+      else cell.members.set(slot, [write]);
     }
   }
 }
 
-/** Resolve each write in its lexical scope. Plain blocks share one timeline,
- * but a deferred function has independent control flow. */
+// Follow the first activation in the original binding's history, even
+// when a saved alias and a replacement now refer to different instances.
+// Do not rely on object identity surviving serialization of the scopes.
+function repeatedMemberWrite(
+  scopes: ScopeResolutionIndexes,
+  scope: ScopeId,
+  name: string,
+  slot: string,
+  history: readonly Range[],
+  range: CallableWrite,
+): CallableWrite {
+  const at = range.sameValueAs;
+  if (!at) return range;
+  const first = memberKey(name, scopes, scope, at);
+  if (!first || first === slot) return range;
+  const write = assignedAt(history, at, true);
+  return write && posKey(write) === posKey(at)
+    ? { ...range, original: { slot: first, write } }
+    : range;
+}
+
+// An object literal owns its properties, but its initializers evaluate
+// in the same order as expressions in the enclosing block. A method or
+// another deferred scope starts an independent sequence.
+function sharesMemberWrites(scope: Scope) {
+  return scope.kind === 'Block' || scope.kind === 'Object';
+}
+
 function classWriteCell(scopes: ScopeResolutionIndexes, scope: ScopeId) {
   const tree = scopes.scopeTree;
   let cache = classWrites.get(scopes);
   const known = cache?.get(scope);
   if (known) return known;
   let owner = tree.getScope(scope);
-  while (owner?.kind === 'Block' && owner.parent && !owner.lookupPolicy?.deferParentActivation)
+  while (owner?.parent && sharesMemberWrites(owner) && !owner.lookupPolicy?.deferParentActivation)
     owner = tree.getScope(owner.parent);
   if (!owner || (!owner.lookupPolicy?.callableWrites && !tree.getChildren(owner.id).length)) return;
   cache ??= new Map();
@@ -1567,7 +1633,8 @@ function classWriteCell(scopes: ScopeResolutionIndexes, scope: ScopeId) {
     collectClassWrites(scopes, block, cell);
     for (const id of tree.getChildren(block.id)) {
       const child = tree.getScope(id);
-      if (child?.kind === 'Block' && !child.lookupPolicy?.deferParentActivation) blocks.push(child);
+      if (child && sharesMemberWrites(child) && !child.lookupPolicy?.deferParentActivation)
+        blocks.push(child);
     }
   }
   for (const updates of cell.members.values())
@@ -1583,7 +1650,8 @@ function hasMemberAssignment(
   at?: Range,
 ) {
   if (!at) return false;
-  const first = classWriteCell(scopes, inScope)?.members.get(qualified)?.[0];
+  const history = classWriteCell(scopes, inScope)?.members.get(qualified);
+  const first = history && completedWrites(history)[0];
   return (
     first &&
     (first.endLine < at.startLine ||
@@ -1638,6 +1706,19 @@ function resolveBoundMemberCandidates(
   return dedupeTargets(out);
 }
 
+// A provider can prove an import still denotes the declaration but no longer
+// supplies its original callable. Keep that evidence local to this resolution.
+const changedImports = new WeakMap<ScopeResolutionIndexes, Set<ImportEdge>>();
+
+export function invalidateCallableImport(scopes: ScopeResolutionIndexes, edge: ImportEdge) {
+  let imports = changedImports.get(scopes);
+  if (!imports) {
+    imports = new Set();
+    changedImports.set(scopes, imports);
+  }
+  imports.add(edge);
+}
+
 function lexicalCallableLookup(
   operand: CallableFlowOperand,
   scopes: ScopeResolutionIndexes,
@@ -1648,7 +1729,9 @@ function lexicalCallableLookup(
     purpose: 'value',
   });
   const targets = claim.bindings
-    .map((binding) => targetForDef(binding.def, graphTargets))
+    .map(({ def, via }) =>
+      via && changedImports.get(scopes)?.has(via) ? undefined : targetForDef(def, graphTargets),
+    )
     .filter((target): target is Target => target !== undefined);
   return { targets: dedupeTargets(targets), shadowed: claim.status !== 'absent' };
 }
@@ -1677,9 +1760,33 @@ function deferredRead(
   return id === owner ? undefined : null;
 }
 
+type CallableWrite = NonNullable<ScopeLookupPolicy['callableWrites']>[string][number] & {
+  /** An earlier invocation installed this value on a different instance. */
+  readonly original?: { slot: string; write: Range };
+};
+
+// A nested write completes before its containing assignment. Keep source order
+// for destinations and materialize a second order only for overlapping writes.
+const completions = new WeakMap<readonly CallableWrite[], readonly CallableWrite[]>();
+
+function compareWriteEnd(a: Range, b: Range) {
+  return a.endLine - b.endLine || a.endCol - b.endCol;
+}
+
+function completedWrites(writes: readonly CallableWrite[]) {
+  if (writes.length < 2) return writes;
+  const cached = completions.get(writes);
+  if (cached) return cached;
+  const nested = writes.some((item, i) => i > 0 && compareWriteEnd(item, writes[i - 1]) < 0);
+  const ordered = nested ? [...writes].sort(compareWriteEnd) : writes;
+  completions.set(writes, ordered);
+  return ordered;
+}
+
 // A destination belongs to its own write. Its initializer still reads
 // the preceding value, including when the next statement is adjacent.
-function assignedAt(writes: readonly Range[], at: Range, destination = false) {
+function assignedAt(history: readonly CallableWrite[], at: Range, destination = false) {
+  const writes = destination ? history : completedWrites(history);
   let low = 0;
   let high = writes.length;
   while (low < high) {
@@ -1715,7 +1822,7 @@ function assignedValueKey(
   destination: boolean,
 ) {
   const write = assignedAt(writes, operand.atRange, destination);
-  return write ? writeKey(key, write) : key;
+  return write ? writeKey(key, write.sameValueAs ?? write) : key;
 }
 
 function memberWriteScope(
@@ -1725,15 +1832,79 @@ function memberWriteScope(
   position?: Range,
 ) {
   const owner = scopes.scopeTree.getScope(scope);
-  if (owner?.kind !== 'Block') return owner;
+  if (!owner) return;
   const root = qualified.slice(0, qualified.indexOf('.'));
+  if (
+    !sharesMemberWrites(owner) &&
+    (owner.typeBindings.has(root) || !owner.lookupPolicy?.callableWrites)
+  )
+    return owner;
   const claim = lookupNameClaim(scope, root, scopes, { purpose: 'value', position });
-  if (claim.scope && deferredRead(scopes, scope, claim.scope.id) === undefined) return claim.scope;
+  const aliases = claim.scope?.lookupPolicy?.callableReceiverAliases;
+  if (
+    claim.scope &&
+    ((aliases && Object.hasOwn(aliases, root)) ||
+      deferredRead(scopes, scope, claim.scope.id) === undefined)
+  )
+    return claim.scope;
   return owner;
 }
 
-// A parameter annotation describes the signature. A definite write
-// supplies the callable value currently held by its member.
+// An alias can live in a nested block. Its lexical declaration supplies the
+// identity but the enclosing execution scope owns the shared sequence of writes.
+function instanceMemberKey(owner: Scope | undefined, name: string, suffix: string, at?: Range) {
+  const aliases = owner?.lookupPolicy?.callableReceiverAliases;
+  if (!aliases || !at || !Object.hasOwn(aliases, name)) return;
+  const creation = aliases[name];
+  if (
+    creation.endLine > at.startLine ||
+    (creation.endLine === at.startLine && creation.endCol > at.startCol)
+  )
+    return;
+  return writeKey(suffix, receiverReset(owner, name, at) ?? creation);
+}
+
+function receiverReset(owner: Scope | undefined, name: string, at: Range) {
+  const writes = owner?.lookupPolicy?.callableWrites;
+  return writes && Object.hasOwn(writes, name) ? assignedAt(writes[name], at) : undefined;
+}
+
+function memberAtInvocation(
+  scopes: ScopeResolutionIndexes,
+  from: ScopeId,
+  qualified: string,
+  at: Range,
+) {
+  const scope = scopes.scopeTree.getScope(from);
+  const calls = scope?.lookupPolicy?.callableMemberInvocation?.[qualified];
+  if (!calls || !scope?.parent) return;
+  // Only the assignment visible when control returns to the caller
+  // contributes a value. Later writes may follow a suspension.
+  const local = scope.lookupPolicy?.callableWrites?.[qualified];
+  const source = local?.length && assignedAt(local, at, true);
+  for (const call of calls) {
+    if (local?.length && source !== assignedAt(local, call.source, true)) continue;
+    return { inScope: scope.parent, atRange: call.at, qualifiedName: call.qualifiedName };
+  }
+}
+
+// A closure can write and call a captured receiver before returning.
+// The declaration supplies its type while the local writes supply its value.
+function memberReceiverSource(
+  owner: Scope | undefined,
+  name: string,
+  scope: ScopeId,
+  at: Range,
+  scopes: ScopeResolutionIndexes,
+) {
+  const local = owner?.typeBindings.get(name)?.source;
+  if (local || !owner?.lookupPolicy?.deferParentActivation) return local;
+  const claim = lookupNameClaim(scope, name, scopes, { purpose: 'value', position: at });
+  return claim.scope?.typeBindings.get(name)?.source;
+}
+
+// A declared parameter or constructed instance describes the signature.
+// A definite write supplies the callable value currently held by its member.
 export function assignedMember(
   inScope: ScopeId,
   qualified: string,
@@ -1741,12 +1912,23 @@ export function assignedMember(
   at: Range,
   destination = false,
 ) {
+  const call = memberAtInvocation(scopes, inScope, qualified, at);
+  if (call) {
+    inScope = call.inScope;
+    at = call.atRange;
+    qualified = call.qualifiedName;
+  }
   const owner = memberWriteScope(inScope, qualified, scopes, at);
+  const dot = qualified.indexOf('.');
+  const name = qualified.slice(0, dot);
+  const slot = instanceMemberKey(owner, name, qualified.slice(dot), at);
   const writes = owner?.lookupPolicy?.callableWrites;
-  if (!writes || !Object.hasOwn(writes, qualified)) return;
-  const name = qualified.slice(0, qualified.indexOf('.'));
-  if (owner.typeBindings.get(name)?.source !== 'parameter-annotation') return;
-  const value = assignedAt(writes[qualified], at, destination);
+  const local = writes && Object.hasOwn(writes, qualified) ? writes[qualified] : undefined;
+  const updates = slot ? classWriteCell(scopes, inScope)?.members.get(slot) : local;
+  if (!updates) return;
+  const source = memberReceiverSource(owner, name, inScope, at, scopes);
+  if (source !== 'parameter-annotation' && source !== 'constructor-inferred') return;
+  const value = assignedAt(updates, at, destination);
   if (!value) return;
   // An untracked conditional assignment cannot give a previous write
   // its own source. Require the destination to fall inside this write.
@@ -1755,13 +1937,16 @@ export function assignedMember(
     (value.endLine < at.endLine || (value.endLine === at.endLine && value.endCol < at.endCol))
   )
     return;
-  const reset = Object.hasOwn(writes, name) && assignedAt(writes[name], at);
+  const reset = receiverReset(owner, name, at);
   if (
     !reset ||
     reset.endLine < value.startLine ||
     (reset.endLine === value.startLine && reset.endCol <= value.startCol)
   )
-    return value;
+    return (
+      value.original?.write ??
+      (value.sameValueAs ? assignedAt(updates, value.sameValueAs, true) : value)
+    );
 }
 
 function qualifiedBindingKey(
@@ -1787,11 +1972,20 @@ function qualifiedBindingKey(
     (operand.expressionKind !== 'bound-member' || !qualified.endsWith('.' + operand.name))
   )
     return;
+  const call = memberAtInvocation(scopes, operand.inScope, qualified, operand.atRange);
+  if (call) {
+    operand = { ...operand, ...call };
+    position = call.atRange;
+    qualified = call.qualifiedName;
+  }
   const cell = classWriteCell(scopes, operand.inScope);
   const slot = cell?.members.size && memberKey(qualified, scopes, operand.inScope, position);
   const updates = slot && cell.members.get(slot);
-  if (updates)
-    return assignedValueKey(`${filePath}\0${cell.owner}\0${slot}`, updates, operand, destination);
+  if (updates) {
+    const write = assignedAt(updates, operand.atRange, destination);
+    const key = `${filePath}\0${cell.owner}\0${write?.original?.slot ?? slot}`;
+    return write ? writeKey(key, write.sameValueAs ?? write) : key;
+  }
   const owner = memberWriteScope(operand.inScope, qualified, scopes, position);
   const key = `${filePath}\0${owner?.id ?? operand.inScope}\0${qualified}`;
   const writes = owner?.lookupPolicy?.callableWrites;
@@ -1917,10 +2111,23 @@ function lexicalBindingScope(
   scopes: ScopeResolutionIndexes,
   destination: boolean,
 ) {
-  const claim = lookupNameClaim(operand.inScope, operand.name, scopes, {
+  const lookup = {
     position: bindingLookupPosition(operand, scopes, destination),
-    purpose: 'value',
-  });
+    purpose: 'value' as const,
+  };
+  const claim = lookupNameClaim(operand.inScope, operand.name, scopes, lookup);
+  // An inactive declaration still owns the name, but its initializer
+  // cannot supply an earlier read in the same execution.
+  if (
+    !destination &&
+    lookup.position &&
+    claim.status === 'blocked' &&
+    claim.scope &&
+    claim.claims.some((c) => c.kind === 'binding' && c.availableFrom) &&
+    selectClaimsAtScope(claim.scope, operand.name, lookup).status === 'blocked' &&
+    deferredRead(scopes, operand.inScope, claim.scope.id) === undefined
+  )
+    return null;
   if (claim.scope?.kind !== 'Module' || claim.bindings.length !== 1) return claim.scope;
   // A reopened namespace can see a sibling's variable through a module
   // augmentation. Match its declaration, keeping ordinary locals lexical.
@@ -1951,6 +2158,7 @@ function canonicalBindingKey(
     if (member !== undefined) return member;
   }
   const lexical = lexicalBindingScope(filePath, operand, scopes, destination);
+  if (lexical === null) return `${filePath}\0${operand.inScope}\0${operand.name}\0?`;
   if (lexical === undefined) return unresolvedBindingKey(filePath, operand, scopes);
   const key = `${filePath}\0${lexical.id}\0${operand.name}`;
   const byName = lexical.lookupPolicy?.callableWrites;

@@ -38,6 +38,7 @@
  * emits the capture participates) and generic member-call sites.
  */
 
+import { partitionPoint } from 'gitnexus-shared/scope-resolution/partition-point.js';
 import type {
   BindingRef,
   MixedChainStep,
@@ -48,7 +49,7 @@ import type {
   SymbolDefinition,
   TypeRef,
 } from 'gitnexus-shared';
-import { EdgeConfidence, makeScopeId, partitionPoint } from 'gitnexus-shared';
+import { EdgeConfidence, makeScopeId } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
@@ -937,6 +938,14 @@ interface DispatchOrigin {
   readonly declaredAtScope?: ScopeId;
 }
 
+// A binding inferred from a named value can identify itself. It still
+// denotes an explicit local even when that value supplied a self type.
+function implicitSelfType(binding: TypeRef | undefined, name: string) {
+  return (
+    binding?.source === 'self' && (binding.lookupPurpose !== 'value' || binding.rawName !== name)
+  );
+}
+
 /**
  * A computed owner can dispatch through a bound receiver or local factory.
  * Return null for an opaque expression. For an inferred local, check the
@@ -972,13 +981,14 @@ function dispatchOrigin(
     declaresStaticMethod(claim, base, site, model, scopes)
   )
     return null;
-  // An explicitly unbound owner on a bare local has no receiver path
-  // to recover. An implicit receiver can still have a lexical self type.
-  if (name === '' && !chain && base === site.explicitReceiver?.name && binding?.source !== 'self')
+  if (
+    name === '' &&
+    !chain &&
+    base === site.explicitReceiver?.name &&
+    !implicitSelfType(binding, base)
+  )
     return null;
-  // Naming an untyped variable does not identify the object held in its field.
-  if (name === '' && chain?.steps[0]?.kind === 'field' && opaqueFieldBase(claim, scopes))
-    return null;
+  if (unrelatedRegistration(claim, chain?.steps[0], scopes)) return null;
   if (name === '' && !binding && claim.status !== 'resolved') {
     // Host methods can return an application value. Match the qualified
     // result exactly, just as for an assignment of the same expression.
@@ -1030,6 +1040,19 @@ function declaredOrigin(
   if (rawName === null) return null;
   if (rawName) return { rawName };
   if (inferred) return binding;
+}
+
+// A registration requires evidence connecting the receiver to its owner.
+// A fresh allocation or an opaque field cannot supply that by name alone.
+function unrelatedRegistration(
+  claim: ReturnType<typeof lookupNameClaim>,
+  step: MixedChainStep | undefined,
+  scopes: ScopeResolutionIndexes,
+) {
+  if (step?.kind === 'field') return opaqueFieldBase(claim, scopes);
+  return (
+    step?.kind === 'call' && !claim.typeBinding && claim.bindings.some(({ def }) => def.freshObject)
+  );
 }
 
 /** Follow simple aliases only. A cycle or a longer chain carries no identity. */

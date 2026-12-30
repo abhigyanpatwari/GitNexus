@@ -114,6 +114,105 @@ export function invalid() {
   ]);
 });
 
+test('binds inherited JSDoc results in the scope of the declared extends argument', async (t) => {
+  const files = {
+    'model.js': 'export class User {save() {return 1}}',
+    'base.js': `/** @template [T=any] */
+export class Box {
+  /** @param {T} item */
+  constructor(item){this.item=item}
+  /** @returns {T} */
+  get(){return this.item}
+}
+export class Admin {save(){return 2}}`,
+    'app.js': `/** @import {User as Entry} from './model.js' */
+import {Box as Base, Admin} from './base.js';
+/** @extends {Base<Entry>} */
+export class Users extends Base {
+  read() {return this.get().save()}
+}
+/** @param {Users} box */
+export function outside(box){class Entry {save(){return -1}} return box.get().save()}
+/** @param {Users} box */
+export function snapshot(box){const item=box.get();return item.save()}
+/** @augments {Base<Admin>} */
+export class Admins extends Base {}
+/** @extends Base <Admin> */
+export class Spaced extends Base {
+  read(){return this.get().save()}
+}
+export function fresh(){return new Admins(new Admin()).get().save()}`,
+  };
+  const counts = await compareDocumentation(t, files);
+  assert.equal(counts.CALLS, 11);
+  assert.equal(counts.USES, 4);
+  await assertCachedCalls(
+    {
+      ...files,
+      'controls.js': `/** @import {User as Entry} from './model.js' */
+import {Box, Admin} from './base.js';
+export class Unbound extends Box {}
+/** @param {Unbound} x */
+export function bare(x){return x.get().save()}
+/** @extends {Box<Entry>} */
+export class Override extends Box {
+  /** @returns {any} */
+  get(){return undefined}
+  read(){return this.get().save()}
+}
+/** @extends {Other<Entry>} */
+export class Mismatch extends Box {
+  read(){return this.get().save()}
+}
+/** @extends {Box<Missing>} */
+export class Opaque extends Box {
+  read(){return this.get().save()}
+}
+/** @augments {Box <Admin>} */
+export class Gap extends Box {
+  read(){return this.get().save()}
+}
+/** @extends {Box<Entry>} */
+export class Current extends Box {}
+/** @param {Current} x */
+export function changed(x){x.get=()=>new Admin();return x.get().save()}
+/** @extends {Box<Entry>} */
+export class Swapped extends Box {}
+Swapped.prototype.get=function(){return new Admin()};
+/** @param {Swapped} x */
+export function swapped(x){return x.get().save()}`,
+    },
+    [
+      'Method:app.js:Users.read#0 -> Method:base.js:Box.get#0',
+      'Method:app.js:Users.read#0 -> Method:model.js:User.save#0',
+      'Function:app.js:outside -> Method:base.js:Box.get#0',
+      'Function:app.js:outside -> Method:model.js:User.save#0',
+      'Function:app.js:snapshot -> Method:base.js:Box.get#0',
+      'Function:app.js:snapshot -> Method:model.js:User.save#0',
+      'Method:app.js:Spaced.read#0 -> Method:base.js:Box.get#0',
+      'Function:app.js:fresh -> Class:app.js:Admins',
+      'Function:app.js:fresh -> Class:base.js:Admin',
+      'Function:app.js:fresh -> Method:base.js:Box.get#0',
+      'Function:app.js:fresh -> Method:base.js:Admin.save#0',
+      'Function:controls.js:bare -> Method:base.js:Box.get#0',
+      'Method:controls.js:Override.read#0 -> Method:controls.js:Override.get#0',
+      'Method:controls.js:Mismatch.read#0 -> Method:base.js:Box.get#0',
+      'Method:controls.js:Opaque.read#0 -> Method:base.js:Box.get#0',
+      'Method:controls.js:Gap.read#0 -> Method:base.js:Box.get#0',
+      'Function:controls.js:changed -> Class:base.js:Admin',
+      'Method:controls.js:Swapped.get -> Class:base.js:Admin',
+    ],
+    ({ graph }) => {
+      assert.deepEqual(
+        Array.from(graph.iterRelationshipsByType('IMPORTS'))
+          .filter((edge) => edge.targetId === 'File:model.js')
+          .map((edge) => edge.reason),
+        ['javascript-scope: import (type-only)', 'javascript-scope: import (type-only)'],
+      );
+    },
+  );
+});
+
 test('resolves default, namespace and container JSDoc imports without builtin fallbacks', async (t) => {
   const files = {
     'model.js': `export default class Default { save() {} }
@@ -248,6 +347,89 @@ export class Store {
   field
 }`;
 
+for (const ext of ['js', 'ts']) {
+  test('selects named unions at guarded field calls in ' + ext, async (t) => {
+    const js = ext === 'js';
+    const receiver = js ? 'x' : 'x: Box';
+    const doc = js ? '/** @param {Box} x */' : '';
+    const fields = '{field: User|Role, second: Role|User, spare?: Role|User}';
+    const header = `import { User, Admin as Role } from './model.js';
+${js ? '/** @typedef {' + fields + '} Box */' : 'type Box = ' + fields}`;
+    const file = 'app.' + ext;
+    const model = 'model.' + ext;
+    const files = {
+      [model]: `export class User { save(){return 1} inspect(flag=true){return flag} own(){} }
+export class Admin { save(){return 2} inspect(flag=true){return !flag} grant(){} }`,
+      [file]: `${header}
+class Member extends User {save(){return 3} manage(){}}
+${doc}
+export function refined(${receiver}){if(x.field instanceof Member)return x.field.save()}
+${doc}
+export function after(${receiver}){if(x.field instanceof Role)return;return x.field.save()}
+${doc}
+export function direct(${receiver}){if(x.field instanceof Role){return x.field.save()}}
+${doc}
+export function inverse(${receiver}){if(!(x.second instanceof Role))return x.second.save()}
+${doc}
+export function optional(${receiver}){if(x.spare instanceof Role)return;return x.spare?.save()}
+${doc}
+export function beforeArg(${receiver}){if(x.field instanceof Role)return x.field.inspect(Object.is(Object.assign(x,{field:x.second}),x))}
+${doc}
+export function both(${receiver}){return x.field instanceof Role ? x.field.save() : x.field.save()}`,
+    };
+    const counts = await compareDocumentation(t, files);
+    assert.equal(counts.CALLS, 8);
+    assert.equal(counts.USES, 13);
+    const user = 'Method:' + model + ':User.save#0';
+    const admin = 'Method:' + model + ':Admin.save#0';
+    const from = 'Function:' + file + ':';
+    await assertCachedCalls(
+      {
+        ...files,
+        [file]:
+          files[file] +
+          `
+${doc}
+export function unknown(${receiver}){return x.field.save()}
+${doc}
+export function sibling(${receiver}){if(x.second instanceof Role)return;return x.field.save()}
+${doc}
+export function shadow(${receiver}){class Role { save(){} } if(x.field instanceof Role)return;return x.field.save()}
+${doc}
+export function replaced(${receiver}){if(x.field instanceof Role)return;x.field=x.second;return x.field.save()}
+${doc}
+export function viaAlias(${receiver}){const y=x;if(x.field instanceof Role){y.field=x.second;return x.field.save()}}
+${doc}
+export function assigned(${receiver}){if(!(x.field instanceof Role)){Object.assign(x,{field:x.second});return x.field.save()}}
+${doc}
+function replace(${receiver}){x.field=x.second}
+${doc}
+export function passed(${receiver}){if(x.field instanceof Role){replace(x);return x.field.save()}}
+function make(){return User}
+${doc}
+export function changedTest(${receiver}){const y=x;if(x.field instanceof Role){y.field=x.second;if(x.field instanceof make())return x.field.save()}}
+class Editor extends Member {save(){return 4} edit(){}}
+${js ? '/** @typedef {{field:User|Editor}} Branch */\n/** @param {Branch} x */' : 'type Branch = {field:User|Editor}'}
+export function branch(${js ? 'x' : 'x: Branch'}){if(x.field instanceof Member)return x.field.save()}
+${doc}
+export function nested(${receiver}){if(x.field instanceof Role)return Object.is(Object.assign(x,{field:x.second}),x.field.save())}`,
+      },
+      [
+        from + 'refined -> Method:' + file + ':Member.save#0',
+        from + 'after -> ' + user,
+        from + 'direct -> ' + admin,
+        from + 'inverse -> ' + user,
+        from + 'optional -> ' + user,
+        from + 'beforeArg -> Method:' + model + ':Admin.inspect#1',
+        from + 'both -> ' + admin,
+        from + 'both -> ' + user,
+        from + 'passed -> ' + from + 'replace',
+        from + 'changedTest -> ' + from + 'make',
+      ],
+    );
+  });
+}
+
 test('instance checks on JSDoc fields preserve exact constructors, shadows and writes', async (t) => {
   const files = {
     'model.js': instanceModels,
@@ -376,15 +558,193 @@ export function stored(x,c){if(x.field instanceof Narrow){if(c)x.field=undefined
 /** @param {import('./model.js').Store} x @param {boolean} c */
 export function imported(x,c){if(x.field instanceof Narrow){if(c)x.field=undefined;return x.field?.read()}}
 /** @param {Store} x @param {Base} y @param {boolean} c */
-export function changed(x,y,c){if(x.field instanceof Narrow){if(c)x.field=y;return x.field?.read()}}`,
+export function changed(x,y,c){if(x.field instanceof Narrow){if(c)x.field=y;return x.field?.read()}}
+/** @param {Store} x @param {boolean} c @param {boolean} d */
+export function twice(x,c,d){if(x.field instanceof Narrow){if(c)x.field=undefined;if(d)x.field=undefined;return x.field?.read()}}
+/** @param {Store} x @param {boolean} c @param {boolean} d @param {Base} y */
+export function assigned(x,c,d,y){if(x.field instanceof Narrow){if(c)x.field=undefined;if(d)x.field=y;return x.field?.read()}}
+/** @param {Store} x @param {boolean} c @param {boolean} d @param {Base} y */
+export function skipped(x,c,d,y){if(x.field instanceof Narrow){if(c){x.field=y;return}if(d){x.field=y;return}return x.field?.read()}}
+/** @param {Store} x @param {boolean} c @param {Base} y */
+export function cleared(x,c,y){if(x.field instanceof Narrow){if(c){x.field=y;x.field=undefined}return x.field?.read()}}
+/** @param {Store} x @param {boolean} c @param {Base} y */
+export function restored(x,c,y){if(x.field instanceof Narrow){if(c){x.field=undefined;x.field=y}return x.field?.read()}}`,
   };
   const counts = await compareDocumentation(t, files);
-  assert.equal(counts.CALLS, 3);
+  assert.equal(counts.CALLS, 8);
   await assertCachedCalls(files, [
     'Function:app.js:stored -> Method:model.js:Child.read#0',
     'Function:app.js:imported -> Method:model.js:Child.read#0',
     'Function:app.js:changed -> Method:model.js:Base.read#0',
+    'Function:app.js:twice -> Method:model.js:Child.read#0',
+    'Function:app.js:assigned -> Method:model.js:Base.read#0',
+    'Function:app.js:skipped -> Method:model.js:Child.read#0',
+    'Function:app.js:cleared -> Method:model.js:Child.read#0',
+    'Function:app.js:restored -> Method:model.js:Base.read#0',
   ]);
+});
+
+test('binds bracketed JSDoc properties to the documented class across imports', async (t) => {
+  const files = {
+    'widgets.js': 'export class Widget { draw(){return 1} }',
+    'app.js': `import { Widget } from './widgets.js'
+/** @typedef {Object} Options
+ * @property {Widget} [child]
+ * @prop {Widget} [other=undefined] */
+/** @param {Options} options */
+export function render(options){
+  class Widget{draw(){return 2}}
+  return options.child?.draw() ?? options.other?.draw()
+}`,
+  };
+  const counts = await compareDocumentation(t, files);
+  assert.equal(counts.CALLS, 2);
+  const draw = 'Function:app.js:render -> Method:widgets.js:Widget.draw#0';
+  await assertCachedCalls(files, [draw, draw], ({ graph }) => {
+    const fields = [...graph.iterRelationshipsByType('HAS_PROPERTY')].filter(
+      (edge) => edge.sourceId === 'TypeAlias:app.js:Options',
+    );
+    assert.deepEqual(fields.map((edge) => edge.targetId).sort(), [
+      'Property:app.js:Options.child',
+      'Property:app.js:Options.other',
+    ]);
+  });
+});
+
+test('preserves nullable JSDoc typedef fields and their exact type references', async (t) => {
+  const files = {
+    'model.js': instanceModels,
+    'decoy.js': `export class Missing { read(){return 8} }
+export class T{read(){return 9}}
+export class Base{read(){return 0}}`,
+    'app.js': `import { Base, Child as Narrow } from './model.js'
+class Child extends Base { read(){return 99} }
+/** @typedef {{field:Base|undefined}} Box */
+/** @typedef {{field: null | Base}} Nullable */
+/** @typedef {Object} Options
+ * @property {Base | undefined} field */
+/** @typedef {{field?:Base}} Optional */
+/** @typedef {{field:(Base|undefined)}} Wrapped */
+/** @typedef {Object} Maybe
+ * @property {Base} [field] */
+/** @template T @typedef {{field:T|undefined}} Generic */
+/** @param {Box} x */
+export function direct(x){return x.field?.read()}
+/** @param {Box} x @param {boolean} c */
+export function typed(x,c){if(x.field instanceof Narrow){if(c)x.field=undefined;return x.field?.read()}}
+/** @param {Box} x @param {Base} y @param {boolean} c */
+export function changed(x,y,c){if(x.field instanceof Narrow){if(c)x.field=y;return x.field?.read()}}
+/** @param {Nullable} x @param {boolean} c */
+export function nil(x,c){if(x.field instanceof Narrow){if(c)x.field=null;return x.field?.read()}}
+/** @param {Options} x @param {boolean} c */
+export function tagged(x,c){if(x.field instanceof Narrow){if(c)x.field=undefined;return x.field?.read()}}
+/** @param {Optional} x @param {boolean} c */
+export function missing(x,c){if(x.field instanceof Narrow){if(c)delete x.field;return x.field?.read()}}
+/** @param {Wrapped} x */
+export function wrapped(x){return x.field?.read()}
+/** @param {Maybe} x */
+export function maybe(x){return x.field?.read()}
+/** @param {Generic<Base>} x */
+export function slot(x){return x.field?.read()}
+/** @param {Box} x */
+export function nearby(x){if(x.field instanceof Child)return x.field.read()}
+/** @param {Nullable} x */
+export function present(x){if(x.field)return x.field.read()}
+class e { read(){return 10} }
+/** @typedef {{field:undefined | e}} Reversed */
+/** @typedef {{field?:Base[]}} Rows */
+/** @param {Reversed} x */
+export function reversed(x){return x.field?.read()}
+/** @param {Rows} x */
+export function indexed(x){return x.field?.[0].read()}
+/** @param {Wrapped} x @param {boolean} c */
+export function protectedRead(x,c){if(x.field instanceof Narrow){if(c)x.field=undefined;return x.field?.read()}}
+/** @param {Generic<Base>} x @param {boolean} c */
+export function applied(x,c){if(x.field instanceof Narrow){if(c)x.field=undefined;return x.field?.read()}}
+/** @param {Box} x */
+export function decoy(x){class Base { read(){return 7} }return x.field?.read()}`,
+  };
+  const counts = await compareDocumentation(t, files);
+  assert.equal(counts.CALLS, 16);
+  assert.equal(counts.USES, 28);
+  assert.equal(counts.TYPE_PARAMETER_USES, 1);
+  await assertCachedCalls(
+    files,
+    [
+      ...['direct', 'changed', 'wrapped', 'maybe', 'slot', 'present', 'indexed', 'decoy'].map(
+        (name) => 'Function:app.js:' + name + ' -> Method:model.js:Base.read#0',
+      ),
+      ...['typed', 'nil', 'tagged', 'missing', 'protectedRead', 'applied'].map(
+        (name) => 'Function:app.js:' + name + ' -> Method:model.js:Child.read#0',
+      ),
+      'Function:app.js:reversed -> Method:app.js:e.read#0',
+      'Function:app.js:nearby -> Method:app.js:Child.read#0',
+    ],
+    ({ graph }) => {
+      const fields = [...graph.iterRelationshipsByType('HAS_PROPERTY')].filter((edge) =>
+        edge.sourceId.startsWith('TypeAlias:app.js:'),
+      );
+      assert.deepEqual(
+        fields.map((edge) => edge.id).sort(),
+        [
+          'Box',
+          'Generic',
+          'Maybe',
+          'Nullable',
+          'Optional',
+          'Options',
+          'Reversed',
+          'Rows',
+          'Wrapped',
+        ].map(
+          (name) =>
+            'HAS_PROPERTY:TypeAlias:app.js:' + name + '->Property:app.js:' + name + '.field',
+        ),
+      );
+    },
+  );
+});
+
+test('rejects cleared or unresolved nullable JSDoc typedef fields', async (t) => {
+  const files = {
+    'model.js': instanceModels,
+    'decoy.js': `export class Missing { read(){return 8} }
+export class T{read(){return 9}}
+export class Base{read(){return 0}}`,
+    'app.js': `import { Base } from './model.js'
+/** @typedef {{field:Base|undefined}} Box */
+/** @typedef {{field:Base|null}} Nullable */
+/** @typedef {{field?:Base}} Optional */
+/** @typedef {{field:Missing|undefined}} Absent */
+/** @param {Box} x */
+export function cleared(x){x.field=undefined;return x.field?.read()}
+/** @param {Nullable} x */
+export function nil(x){x.field=null;return x.field?.read()}
+/** @param {Optional} x */
+export function removed(x){delete x.field;return x.field?.read()}
+/** @param {Absent} x */
+export function absent(x){return x.field?.read()}
+/** @typedef {{field:unknown|undefined}} Opaque */
+/** @param {Opaque} x */
+export function opaque(x){return x.field?.read()}
+/** @typedef {{field?:Base[]}} Rows */
+/** @param {Rows} x */
+export function unindexed(x){return x.field?.read()}
+/** @template T @typedef {{field:T|undefined}} Generic */
+/** @param {Generic<Base>} x */
+export function alsoEmpty(x){x.field=undefined;return x.field?.read()}`,
+  };
+  const counts = await compareDocumentation(t, files, [
+    'app.js:5:21 TS2304',
+    'app.js:7:61 TS2339',
+    'app.js:9:52 TS2339',
+    'app.js:11:58 TS2339',
+    'app.js:16:42 TS2339',
+    'app.js:19:45 TS2339',
+    'app.js:22:63 TS2339',
+  ]);
+  assert.equal(counts.CALLS, 0);
+  await assertCachedCalls(files, []);
 });
 
 test('instance checks on JSDoc fields reject custom instance predicates', async (t) => {
@@ -780,6 +1140,301 @@ export function described(item) { return item.save(); }`,
     ['direct', 'adjacent', 'nextLine', 'normal'].map(
       (name) => 'Function:app.js:' + name + ' -> Method:app.js:Entry.save#0',
     ),
+  );
+});
+
+test('rechecks guarded JSDoc field reads after a conditional clear', async (t) => {
+  const files = {
+    'model.js': instanceModels,
+    'app.js': `import { Base, Child as Narrow } from './model.js'
+class Child extends Base {read(){return 3}}
+/** @typedef {{field?:Base|undefined|null}} Row */
+/** @param {Row} x @param {boolean} c @param {boolean} d @param {Base} b */
+export function nested(x,c,d,b){if(x.field instanceof Narrow){if(c)x.field=undefined;if(x.field)return x.field.read()}}
+/** @param {Row} x @param {boolean} c @param {boolean} d @param {Base} b */
+export function condition(x,c,d,b){if(x.field instanceof Narrow){if(c)x.field=undefined;return x.field&&x.field.read()}}
+/** @param {Row} x @param {boolean} c @param {boolean} d @param {Base} b */
+export function optional(x,c,d,b){if(x.field instanceof Narrow){if(c)delete x.field;if(x.field!==undefined)return x.field.read()}}
+/** @param {Row} x @param {boolean} c @param {boolean} d @param {Base} b */
+export function nil(x,c,d,b){if(x.field instanceof Narrow){if(c)x.field=null;if(x.field!==null)return x.field.read()}}
+/** @param {Row} x @param {boolean} c @param {boolean} d @param {Base} b */
+export function opposite(x,c,d,b){if(x.field instanceof Narrow){if(c)x.field=undefined;if(d)x.field=b;else if(x.field)return x.field.read()}}
+/** @param {Row} x @param {boolean} c @param {boolean} d @param {Base} b */
+export function assigned(x,c,d,b){if(x.field instanceof Narrow){if(c)x.field=undefined;x.field=b;if(x.field)return x.field.read()}}
+/** @param {Row} x @param {boolean} c @param {boolean} d @param {Base} b */
+export function different(x,c,d,b){if(x.field instanceof Narrow){if(c)x.field=b;if(x.field)return x.field.read()}}`,
+  };
+  const counts = await compareDocumentation(t, files);
+  assert.equal(counts.CALLS, 7);
+  await assertCachedCalls(files, [
+    ...['nested', 'condition', 'optional', 'nil', 'opposite'].map(
+      (name) => 'Function:app.js:' + name + ' -> Method:model.js:Child.read#0',
+    ),
+    ...['assigned', 'different'].map(
+      (name) => 'Function:app.js:' + name + ' -> Method:model.js:Base.read#0',
+    ),
+  ]);
+});
+
+test('preserves earlier clears on JSDoc records without an instance check', async (t) => {
+  const files = {
+    'model.js': instanceModels,
+    'app.js': `import { Base } from './model.js'
+/** @typedef {{field?:Base|undefined|null}} Row */
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function twice(x,y,b,c){x.field=undefined;x.field?.read();return x.field?.read()}
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function logged(x,y,b,c){x.field=undefined;b.read();return x.field?.read()}
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function joined(x,y,b,c){if(c)x.field=undefined;else x.field=undefined;return x.field?.read()}
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function braces(x,y,b,c){if(c){x.field=undefined}else{delete x.field}return x.field?.read()}
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function deleted(x,y,b,c){delete x.field;b.read();return x.field?.read()}
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function nulled(x,y,b,c){x.field=null;b.read();return x.field?.read()}
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function bothNil(x,y,b,c){if(c)x.field=null;else x.field=null;return x.field?.read()}
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function prior(x,y,b,c){x.field=undefined;const z=1;b.read();return x.field?.read()}
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function later(x,y,b,c){x.field=undefined;b.read();const z=2;return x.field?.read()}
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function shadow(x,y,b,c){if(c)x.field=undefined;else{const x=y;x.field=undefined}return x.field?.read()}
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function possible(x,y,b,c){if(c)x.field=undefined;else x.field=b;return x.field?.read()}
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function between(x,y,b,c){if(c)x.field=undefined;else x.field=b;b.read();return x.field?.read()}
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function oneSide(x,y,b,c){if(c)x.field=undefined;b.read();return x.field?.read()}
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function anew(x,y,b,c){x.field=undefined;b.read();x.field=b;return x.field?.read()}`,
+  };
+  const counts = await compareDocumentation(t, files, [
+    'app.js:4:58 TS2339',
+    'app.js:4:81 TS2339',
+    'app.js:6:75 TS2339',
+    'app.js:8:94 TS2339',
+    'app.js:10:92 TS2339',
+    'app.js:12:73 TS2339',
+    'app.js:14:70 TS2339',
+    'app.js:16:85 TS2339',
+    'app.js:18:84 TS2339',
+    'app.js:20:84 TS2339',
+  ]);
+  assert.equal(counts.CALLS, 13);
+  const target = (name: string) => 'Function:app.js:' + name + ' -> Method:model.js:Base.read#0';
+  await assertCachedCalls(files, [
+    ...['logged', 'deleted', 'nulled', 'prior', 'later', 'shadow', 'possible'].map(target),
+    ...['between', 'oneSide', 'anew'].flatMap((name) => [target(name), target(name)]),
+  ]);
+});
+
+test('mixed nullish clears respect continuing JSDoc record writes', async (t) => {
+  const files = {
+    'model.js': instanceModels,
+    'app.js': `import { Base, Child as Narrow } from './model.js'
+/** @typedef {{field?:Base|undefined|null}} Row */
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function mixed(x,y,b,c){if(c)x.field=null;else x.field=undefined;return x.field?.read()}
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function reverse(x,y,b,c){if(c)x.field=undefined;else x.field=null;return x.field?.read()}
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function removed(x,y,b,c){if(c)delete x.field;else x.field=null;return x.field?.read()}
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function dropped(x,y,b,c){if(c)x.field=null;else delete x.field;return x.field?.read()}
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function other(x,y,b,c){if(c)x.field=null;else y.field=undefined;return x.field?.read()}
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function ordinary(x,y,b,c){if(c)x.field=null;else x.field=b;return x.field?.read()}
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function earlier(x,y,b,c){if(c)x.field=null;else x.field=undefined;b.read();return x.field?.read()}
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function one(x,y,b,c){if(c)x.field=undefined;b.read();return x.field?.read()}
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function restore(x,y,b,c){if(c)x.field=null;else x.field=undefined;x.field=b;return x.field?.read()}
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function opposite(x,y,b,c){if(c)x.field=null;else x.field=b;b.read();return x.field?.read()}
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function guarded(x,y,b,c){if(x.field instanceof Narrow){if(c)x.field=null;else x.field=undefined;return x.field?.read()}}
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function child(x,y,b,c){if(x.field instanceof Narrow){if(c)x.field=null;b.read();return x.field?.read()}}`,
+  };
+  const counts = await compareDocumentation(t, files, [
+    'app.js:4:88 TS2339',
+    'app.js:6:90 TS2339',
+    'app.js:8:87 TS2339',
+    'app.js:10:87 TS2339',
+    'app.js:16:99 TS2339',
+    'app.js:24:120 TS2339',
+  ]);
+  assert.equal(counts.CALLS, 10);
+  await assertCachedCalls(files, [
+    ...[
+      'other',
+      'ordinary',
+      'earlier',
+      'restore',
+      'child',
+      'one',
+      'one',
+      'opposite',
+      'opposite',
+    ].map((name) => 'Function:app.js:' + name + ' -> Method:model.js:Base.read#0'),
+    'Function:app.js:child -> Method:model.js:Child.read#0',
+  ]);
+});
+
+test('keeps an earlier clear across direct tests and literal calls in JSDoc', async (t) => {
+  const files = {
+    'model.js': `export class Base { read() { return 1 }
+/** @param {unknown} value */
+mark(value){return value} }
+export class Child extends Base { read() { return 2 } }
+export class Store {
+  /** @type {Base | undefined} */
+  field
+}`,
+    'app.js': `import { Base } from './model.js'
+/** @typedef {{field?:Base|undefined|null}} Row */
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function tested(x,y,b,c){x.field=undefined;if(x.field)return x.field.read()}
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function nested(x,y,b,c){x.field=undefined;if(c)return x.field?.read()}
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function block(x,y,b,c){delete x.field;if(c){return x.field?.read()}}
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function otherArm(x,y,b,c){x.field=null;if(c)return;else return x.field?.read()}
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function literal(x,y,b,c){x.field=undefined;b.mark('x');return x.field?.read()}
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function again(x,y,b,c){x.field=undefined;b.mark(1);b.mark(2);return x.field?.read()}
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function replaced(x,y,b,c){x.field=undefined;b.mark(x.field=b);return x.field?.read()}
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function changed(x,y,b,c){x.field=undefined;if(x.field=b)return x.field.read()}
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function move(x,y,b,c){x.field=undefined;if(x=y)return x.field?.read()}
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function same(x,y,b,c){x.field=undefined;if(c){const x=y;return x.field?.read()}}
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function side(x,y,b,c){x.field=undefined;if(c){x.field=b;return x.field?.read()}}
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function different(x,y,b,c){x.field=undefined;b.mark('x');return y.field?.read()}
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function restored(x,y,b,c){x.field=undefined;b.mark('x');x.field=b;return x.field?.read()}
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function third(x,y,b,c){if(c)x.field=null;b.mark(null);return x.field?.read()}
+/** @param {Row} x @param {Row} y @param {Base} b @param {boolean} c */
+export function assignment(x,y,b,c){x.field=undefined;if(x.field=b)return x.field?.read()}`,
+  };
+  const counts = await compareDocumentation(t, files, [
+    'app.js:4:76 TS2339',
+    'app.js:6:71 TS2339',
+    'app.js:8:68 TS2339',
+    'app.js:10:80 TS2339',
+    'app.js:12:79 TS2339',
+    'app.js:14:85 TS2339',
+  ]);
+  assert.equal(counts.CALLS, 16);
+  await assertCachedCalls(files, [
+    ...['literal', 'again', 'again', 'replaced', 'different', 'restored', 'third'].map(
+      (name) => 'Function:app.js:' + name + ' -> Method:model.js:Base.mark#1',
+    ),
+    ...[
+      'replaced',
+      'changed',
+      'move',
+      'same',
+      'side',
+      'different',
+      'restored',
+      'third',
+      'assignment',
+    ].map((name) => 'Function:app.js:' + name + ' -> Method:model.js:Base.read#0'),
+  ]);
+});
+
+test('nullable record paths retain the exact nested field and array element', async (t) => {
+  const files = {
+    'model.js': instanceModels,
+    'app.js': `import {Base} from './model.js'
+/** @typedef {{field?:Base[],other?:Base[]}} Rows */
+/** @typedef {{row:{field?:Base,other?:Base}}} Outer */
+/** @param {Rows} x @param {Rows} y @param {Base} b @param {boolean} c */
+export function array(x,y,b,c){return x.field?.[0].read()}
+/** @param {Rows} x @param {Rows} y @param {Base} b @param {boolean} c */
+export function cleared(x,y,b,c){x.field=undefined;return x.field?.[0].read()}
+/** @param {Rows} x @param {Rows} y @param {Base} b @param {boolean} c */
+export function deleted(x,y,b,c){delete x.field;return x.field?.[0].read()}
+/** @param {Rows} x @param {Rows} y @param {Base} b @param {boolean} c */
+export function optional(x,y,b,c){delete x.field;return x.field?.[0]?.read?.()}
+/** @param {Rows} x @param {Rows} y @param {Base} b @param {boolean} c */
+export function conditional(x,y,b,c){if(c)delete x.field;return x.field?.[0].read()}
+/** @param {Rows} x @param {Rows} y @param {Base} b @param {boolean} c */
+export function arrayOther(x,y,b,c){delete x.field;return y.field?.[0].read()}
+/** @param {Rows} x @param {Rows} y @param {Base} b @param {boolean} c */
+export function arrayRestore(x,y,b,c){x.field=undefined;x.field=[b];return x.field?.[0].read()}
+/** @param {Rows} x @param {Rows} y @param {Base} b @param {boolean} c */
+export function arrayMove(x,y,b,c){x.field=undefined;x=y;return x.field?.[0].read()}
+/** @param {Rows} x @param {Rows} y @param {Base} b @param {boolean} c */
+export function arrayAlias(x,y,b,c){x.field=undefined;b.read();return x.field?.[0].read()}
+/** @param {Rows} x @param {Rows} y @param {Base} b @param {boolean} c */
+export function arrayNeighbor(x,y,b,c){delete x.field;return x.other?.[0].read()}
+/** @param {Outer} x @param {Outer} y @param {Base} b @param {boolean} c */
+export function nested(x,y,b,c){return x.row.field?.read()}
+/** @param {Outer} x @param {Outer} y @param {Base} b @param {boolean} c */
+export function nestedClear(x,y,b,c){x.row.field=undefined;return x.row.field?.read()}
+/** @param {Outer} x @param {Outer} y @param {Base} b @param {boolean} c */
+export function nestedDelete(x,y,b,c){delete x.row.field;return x.row.field?.read()}
+/** @param {Outer} x @param {Outer} y @param {Base} b @param {boolean} c */
+export function nestedCall(x,y,b,c){x.row.field=undefined;b.read();return x.row.field?.read()}
+/** @param {Outer} x @param {Outer} y @param {Base} b @param {boolean} c */
+export function nestedConditional(x,y,b,c){if(c)delete x.row.field;return x.row.field?.read()}
+/** @param {Outer} x @param {Outer} y @param {Base} b @param {boolean} c */
+export function nestedRestore(x,y,b,c){x.row.field=undefined;x.row.field=b;return x.row.field?.read()}
+/** @param {Outer} x @param {Outer} y @param {Base} b @param {boolean} c */
+export function nestedMove(x,y,b,c){delete x.row.field;x.row=y.row;return x.row.field?.read()}
+/** @param {Outer} x @param {Outer} y @param {Base} b @param {boolean} c */
+export function nestedOther(x,y,b,c){delete x.row.field;return y.row.field?.read()}
+/** @param {Outer} x @param {Outer} y @param {Base} b @param {boolean} c */
+export function nestedNeighbor(x,y,b,c){delete x.row.field;return x.row.other?.read()}
+/** @param {Outer} x @param {Outer} y @param {Base} b @param {boolean} c */
+export function nestedDouble(x,y,b,c){if(c)x.row.field=undefined;else delete x.row.field;return x.row.field?.read()}
+/** @param {Outer} x @param {Outer} y @param {Base} b @param {boolean} c */
+export function nestedRepeated(x,y,b,c){delete x.row.field;x.row.field?.read();return x.row.field?.read()}`,
+  };
+  const counts = await compareDocumentation(t, files, [
+    'app.js:7:71 TS2339',
+    'app.js:9:68 TS2339',
+    'app.js:11:70 TS2339',
+    'app.js:21:83 TS2339',
+    'app.js:27:79 TS2339',
+    'app.js:29:77 TS2339',
+    'app.js:31:87 TS2339',
+    'app.js:43:109 TS2339',
+    'app.js:45:72 TS2339',
+    'app.js:45:99 TS2339',
+  ]);
+  assert.equal(counts.CALLS, 14);
+  await assertCachedCalls(
+    files,
+    [
+      'array',
+      'conditional',
+      'arrayOther',
+      'arrayRestore',
+      'arrayMove',
+      'arrayAlias',
+      'arrayNeighbor',
+      'nested',
+      'nestedCall',
+      'nestedConditional',
+      'nestedRestore',
+      'nestedMove',
+      'nestedOther',
+      'nestedNeighbor',
+    ].map((name) => 'Function:app.js:' + name + ' -> Method:model.js:Base.read#0'),
   );
 });
 
