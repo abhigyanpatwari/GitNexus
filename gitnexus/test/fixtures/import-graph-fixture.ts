@@ -1,9 +1,13 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import type { TestContext } from 'node:test';
 
 const project = {
-  'package.json': JSON.stringify({ type: 'module' }),
+  'package.json': JSON.stringify({
+    type: 'module',
+    optionalDependencies: { 'chokidar-v6': 'npm:chokidar@^6.0.0' },
+  }),
   'tsconfig.json': JSON.stringify({
     compilerOptions: {
       module: 'nodenext',
@@ -87,19 +91,39 @@ const fixture = {
   `,
 };
 
+export function writeTree(dir: string, files: Record<string, string>) {
+  for (const [file, text] of Object.entries(files)) {
+    const full = path.join(dir, file);
+    mkdirSync(path.dirname(full), { recursive: true });
+    writeFileSync(full, text);
+  }
+}
+
+/** The parent owns the checkout and any symlinks created alongside it. */
+export function tempDir(t: TestContext, name = 'case') {
+  const parent = realpathSync.native(mkdtempSync(path.join(os.tmpdir(), 'import-graph-')));
+  t.after(() => rmSync(parent, { recursive: true, force: true }));
+  const dir = path.join(parent, name);
+  mkdirSync(dir);
+  return dir;
+}
+
 /** Create a temporary NodeNext project for import checks. The caller removes it after the tests. */
 export function writeImportGraphFixture(files: Record<string, string> = fixture): string {
   // tsc prints paths as given. Windows temp directories can have 8.3 short names.
   const root = realpathSync.native(mkdtempSync(path.join(os.tmpdir(), 'import-graph-')));
   try {
-    for (const [file, source] of Object.entries({ ...project, ...files })) {
-      const full = path.join(root, file);
-      mkdirSync(path.dirname(full), { recursive: true });
-      writeFileSync(full, source);
-    }
+    writeTree(root, { ...project, ...files });
     return root;
   } catch (error) {
     rmSync(root, { recursive: true, force: true });
     throw error;
   }
+}
+
+/** Register cleanup at suite scope so a filtered RuleTester run also removes the project. */
+export function ruleFixture(after: (cleanup: () => void) => void) {
+  const root = writeImportGraphFixture();
+  after(() => rmSync(root, { recursive: true, force: true }));
+  return { root, options: [{ root }], fixtureFile: (file: string) => path.join(root, file) };
 }

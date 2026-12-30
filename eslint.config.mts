@@ -6,12 +6,16 @@ import reactHooks from 'eslint-plugin-react-hooks';
 import prettierConfig from 'eslint-config-prettier';
 import requireSafeParse from './eslint-rules/require-safe-parse.ts';
 import noInlineConfidence from './eslint-rules/no-inline-confidence.ts';
+import importLayerBoundary from './eslint-rules/import-layer-boundary.ts';
+import noStaticImportCycle from './eslint-rules/no-static-import-cycle.ts';
 
 // Local plugin hosting custom rules that enforce GitNexus-specific invariants.
 const gitnexusLocalPlugin = {
   rules: {
     'require-safe-parse': requireSafeParse,
     'no-inline-confidence': noInlineConfidence,
+    'import-layer-boundary': importLayerBoundary,
+    'no-static-import-cycle': noStaticImportCycle,
   },
 } satisfies ESLint.Plugin;
 
@@ -74,8 +78,11 @@ export default [
       'gitnexus-web/playwright-report/**',
       'gitnexus-web/test-results/**',
       '**/*.d.ts',
+      // Source declarations stay linted: the import boundary rules scan them too.
+      '!gitnexus/src/**/*.d.ts',
       '.claude/**',
       '.history/**',
+      '.worktrees/**',
     ],
   },
 
@@ -148,6 +155,8 @@ export default [
   {
     files: [
       'gitnexus/src/mcp/**/*.ts',
+      'gitnexus/src/lib/stdio-capture.ts',
+      'gitnexus/src/instructions/tool-usage-policy.ts',
       'gitnexus/src/core/lbug/**/*.ts',
       'gitnexus/src/core/embeddings/**/*.ts',
       'gitnexus/src/core/tree-sitter/**/*.ts',
@@ -195,6 +204,22 @@ export default [
     },
     rules: {
       'gitnexus/no-inline-confidence': 'error',
+    },
+  },
+
+  // Check the whole graph for static cycles and paths from core into cli, mcp or server.
+  // eslint-plugin-boundaries misses paths through an intermediate directory.
+  // The editor and full source scan both reject unresolved relative or computed loads.
+  {
+    files: ['gitnexus/src/**/*.{ts,tsx,mts,cts}'],
+    // The base TypeScript block only covers .ts/.tsx; src's .mts/.cts need the parser too.
+    languageOptions: { parser: tsParser },
+    plugins: {
+      gitnexus: gitnexusLocalPlugin,
+    },
+    rules: {
+      'gitnexus/import-layer-boundary': 'error',
+      'gitnexus/no-static-import-cycle': 'error',
     },
   },
 

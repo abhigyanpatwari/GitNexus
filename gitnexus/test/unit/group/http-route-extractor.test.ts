@@ -31,6 +31,26 @@ describe('HttpRouteExtractor', () => {
     storagePath: path.join(repoPath, '.gitnexus'),
   });
 
+  // #4851: glob does not walk `**` into a link.
+  it('finds the same contracts through a linked repository root', async () => {
+    fs.mkdirSync(path.join(tmpDir, 'src'));
+    fs.writeFileSync(
+      path.join(tmpDir, 'src', 'client.py'),
+      'import requests\n\ndef notify():\n    requests.post("http://api.local/api/notify")\n',
+    );
+    const linked = `${tmpDir}-link`;
+    fs.symlinkSync(tmpDir, linked, process.platform === 'win32' ? 'junction' : 'dir');
+    try {
+      const ids = async (root: string) =>
+        (await extractor.extract(null, root, makeRepo(root))).map((c) => c.contractId).sort();
+      const direct = await ids(tmpDir);
+      expect(direct).toEqual(['http::POST::/api/notify']);
+      expect(await ids(linked)).toEqual(direct);
+    } finally {
+      fs.rmSync(linked, { force: true });
+    }
+  });
+
   describe('plugin selection', () => {
     it('does not route Blade templates through the PHP source-scan plugin', () => {
       expect(getPluginForFile('resources/views/welcome.blade.php')).toBeUndefined();

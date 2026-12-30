@@ -15,7 +15,7 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import os from 'node:os';
 import { loadGroupConfig } from '../../../src/core/group/config-parser.js';
-import { INDEX_METADATA_FILE } from '../../../src/storage/repo-meta.js';
+import { INDEX_METADATA_FILE } from '../../../src/storage/storage-constants.js';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(testDir, '../../..');

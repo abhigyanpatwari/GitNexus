@@ -47,7 +47,6 @@ import {
 } from './integer-literal.js';
 import { extractCppVisibility } from './member-visibility.js';
 import { cppUnresolvedQualifiedBase } from './two-phase-lookup.js';
-import { cppConstraintCompatibility } from './constraint-filter.js';
 import { preferCppConstraint } from './constraint-order.js';
 import {
   clearCppImplicitObjects,
@@ -61,7 +60,7 @@ import {
   cppReceiverQualifier,
   type CppImplicitObject,
 } from './implicit-object.js';
-import { CPP_CONVERSION_ONLY_ARG_TYPE_PREFIXES, cppConversionRank } from './conversion-rank.js';
+import type { CPP_NARROWING_HOOKS } from './overload-hooks.js';
 
 interface EnclosingTemplates {
   /** In Outer<T>::Base<U>, T belongs to Outer. Keep it out of Base's arguments. */
@@ -1307,6 +1306,7 @@ export function resolveCppReceiverMember(
   scopes: ScopeResolutionIndexes,
   model: SemanticModel,
   uniqueUsingBase: UniqueUsingBase,
+  narrowing: typeof CPP_NARROWING_HOOKS,
 ): CppMemberSelection | undefined {
   if (callsite.kind !== 'call') return undefined;
   const receiver = cppCallObject(
@@ -1317,7 +1317,7 @@ export function resolveCppReceiverMember(
 
   if (!memberUsingsByDefId.has(ownerDef.nodeId)) {
     const own = model.methods.lookupAllByOwner(ownerDef.nodeId, memberName);
-    if (own.length) return chooseOverload(uniqueDefinitions(own), callsite, receiver);
+    if (own.length) return chooseOverload(uniqueDefinitions(own), callsite, receiver, narrowing);
   }
 
   const walk = templateUsingNames.has(memberName)
@@ -1330,7 +1330,7 @@ export function resolveCppReceiverMember(
   // must not bypass the dependent-base lookup policy (#1634).
   if (ambiguousDependentReceiver(ownerDef, lookup.foundIn, callsite, scopes))
     return { kind: 'ambiguous', candidateIds: lookup.definitions.map((def) => def.nodeId) };
-  const result = chooseOverload(lookup.definitions, callsite, receiver);
+  const result = chooseOverload(lookup.definitions, callsite, receiver, narrowing);
   if (result?.kind !== 'resolved') return result;
   const method = result.definition;
   const foundIn = lookup.foundIn;
@@ -1711,6 +1711,7 @@ function explicitArgumentsNoWorse(
   preferred: SymbolDefinition,
   other: SymbolDefinition,
   site: ReferenceSite,
+  cppConversionRank: typeof CPP_NARROWING_HOOKS.conversionRankFn,
 ): boolean {
   if (site.arity === 0) return true;
   if (site.arity === undefined || site.argumentTypes?.length !== site.arity) return false;
@@ -1735,6 +1736,7 @@ function rankTiedMemberObjects(
   candidates: readonly SymbolDefinition[],
   receiver: CppImplicitObject | undefined,
   site: ReferenceSite,
+  cppConversionRank: typeof CPP_NARROWING_HOOKS.conversionRankFn,
 ): readonly SymbolDefinition[] {
   if (!receiver || candidates.length < 2) return candidates;
   return candidates.filter((candidate) => {
@@ -1744,7 +1746,7 @@ function rankTiedMemberObjects(
       return (
         cppObjectNoWorse(otherObject, object, receiver) &&
         !cppObjectNoWorse(object, otherObject, receiver) &&
-        explicitArgumentsNoWorse(other, candidate, site)
+        explicitArgumentsNoWorse(other, candidate, site, cppConversionRank)
       );
     });
   });
@@ -1795,6 +1797,7 @@ function chooseOverload(
   candidates: readonly SymbolDefinition[],
   callsite: ReferenceSite,
   receiver: CppImplicitObject | undefined,
+  narrowing: typeof CPP_NARROWING_HOOKS,
 ): ReceiverMemberResolution | undefined {
   if (candidates.length === 0) return undefined;
   const eligible = receiver
@@ -1806,9 +1809,7 @@ function chooseOverload(
   const hooks = {
     incompatibleConversionsAreFinal: receiverFiltered,
     argumentTypeClasses: callsite.argumentTypeClasses,
-    conversionRankFn: cppConversionRank,
-    conversionOnlyArgTypePrefixes: CPP_CONVERSION_ONLY_ARG_TYPE_PREFIXES,
-    constraintCompatibility: cppConstraintCompatibility,
+    ...narrowing,
   };
   const acceptsArguments = (candidate: SymbolDefinition) =>
     narrowOverloadCandidates([candidate], callsite.arity, callsite.argumentTypes, {
@@ -1831,7 +1832,7 @@ function chooseOverload(
   );
   if (unresolved)
     return { kind: 'unknown', candidateIds: explicit.map((candidate) => candidate.nodeId) };
-  const narrowed = rankTiedMemberObjects(explicit, receiver, callsite);
+  const narrowed = rankTiedMemberObjects(explicit, receiver, callsite, narrowing.conversionRankFn);
   const selected = narrowed.length === 1 ? narrowed[0] : preferCppConstraint(narrowed, callsite);
   if (selected) {
     return confirmSelectedMember(selected, eligible, receiver, acceptsArguments, callsite);
