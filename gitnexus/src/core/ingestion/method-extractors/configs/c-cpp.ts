@@ -23,7 +23,10 @@ import type { SyntaxNode } from '../../utils/ast-helpers.js';
  * or reference_declarator.
  */
 function findFunctionDeclarator(node: SyntaxNode): SyntaxNode | null {
-  const declarator = node.childForFieldName('declarator');
+  if (node.type === 'function_declarator') return node;
+  // The grammar gives the child of a reference no field name.
+  const declarator =
+    node.type === 'reference_declarator' ? node : node.childForFieldName('declarator');
   if (!declarator) return null;
   if (declarator.type === 'function_declarator') return declarator;
   // Recursively unwrap pointer_declarator / reference_declarator chains

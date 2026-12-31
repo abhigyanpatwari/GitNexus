@@ -5,6 +5,7 @@ import { cppPointerReturns } from './cpp/query.js';
 import { isCppMemberTemplate } from './cpp/template-parameters.js';
 import {
   cppClassOwnerKey,
+  cppDeclarationOf,
   findCppFunctionDeclarator,
   resolveCppDetachedOwnerName,
   unwrapCppQualifiedNameNode,
@@ -464,9 +465,18 @@ export const cppProvider = defineLanguage({
     },
   ] satisfies AstFrameworkPatternConfig[],
   treeSitterQueries: `${CPP_QUERIES}
-    ;; Each pointer declarator owns its own parameter list, even when
-    ;; several prototypes share the declaration's type specifier.
+    ;; Each declarator owns its own parameter list, even when several
+    ;; prototypes share the declaration's type specifier.
     (declaration declarator: ${cppPointerReturns('@name')} @definition.function)
+    (declaration
+      "," declarator: [
+        (function_declarator declarator: [(identifier) (operator_name)] @name)
+        (pointer_declarator declarator: (function_declarator declarator: (identifier) @name))
+        (pointer_declarator declarator:
+          (reference_declarator (function_declarator declarator: (identifier) @name)))
+        (reference_declarator
+          (function_declarator declarator: [(identifier) (operator_name)] @name))
+      ] @definition.function)
     ;; CPP_QUERIES already covers definitions with one or two stars.
     (function_definition declarator: ${cppPointerReturns('@name', 3)}) @definition.function
     (type_definition
@@ -501,18 +511,17 @@ export const cppProvider = defineLanguage({
   fieldExtractor: createFieldExtractor(cppFieldConfig),
   methodExtractor: createMethodExtractor({
     ...cppMethodConfig,
-    methodNodeTypes: [...cppMethodConfig.methodNodeTypes, 'pointer_declarator'],
-    isStatic(node, filePath) {
-      const owner =
-        node.type === 'pointer_declarator' && node.parent?.type === 'declaration'
-          ? node.parent
-          : node;
-      return cppMethodConfig.isStatic(owner, filePath);
-    },
+    methodNodeTypes: [
+      ...cppMethodConfig.methodNodeTypes,
+      'function_declarator',
+      'pointer_declarator',
+      'reference_declarator',
+    ],
+    isStatic: (node, filePath) => cppMethodConfig.isStatic(cppDeclarationOf(node), filePath),
     extractReturnType(node) {
       return (
         cppLayeredReturnType(node, findCppFunctionDeclarator(node)) ??
-        cppMethodConfig.extractReturnType(node)
+        cppMethodConfig.extractReturnType(cppDeclarationOf(node))
       );
     },
     extractGraphIdSuffix: (node) =>
@@ -524,6 +533,12 @@ export const cppProvider = defineLanguage({
   resolveDetachedOwnerName: resolveCppDetachedOwnerName,
   classOwnerKey: cppClassOwnerKey,
   shouldSkipDefinitionCapture(captures, label) {
+    const prototype = captures['definition.function'];
+    if (prototype?.type === 'declaration') {
+      // Every later declarator has a capture with its own parameter list.
+      const first = prototype.childForFieldName('declarator');
+      return !!first && !!captures.name && captures.name.startIndex >= first.endIndex;
+    }
     if (
       label !== 'Union' &&
       label !== 'Class' &&

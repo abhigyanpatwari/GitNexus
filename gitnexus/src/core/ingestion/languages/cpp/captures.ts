@@ -49,7 +49,6 @@ import {
 } from './adl.js';
 import { markCppInlineNamespaceRange, splitCppQualifiedCallee } from './inline-namespaces.js';
 import { extractCppTemplateConstraints } from './constraint-extractor.js';
-import { cppTemplateParameterName } from './template-parameters.js';
 import { captureCppMemberLookupFacts } from './member-lookup.js';
 import {
   combineCppCv,
@@ -612,6 +611,7 @@ export function emitCppScopeCaptures(
         const explicit = hasExplicitSpecifier(fnNode);
         recordCppMethodObject(fnNode, explicit, grouped, objectFacts);
         const matched = selectedFunctionDeclarator(fnNode, nodeMap['@declaration.name']);
+        Object.assign(grouped, laterDeclaratorPosition(fnNode, matched));
         const arity = computeCppDeclarationArity(matched ?? fnNode);
         if (arity.parameterCount !== undefined) {
           grouped['@declaration.parameter-count'] = syntheticCapture(
@@ -1518,79 +1518,6 @@ export function cppLayeredReturnType(node: SyntaxNode, fn: SyntaxNode | null): s
   if (type) return formatMemberOrParamSpelling(owner, type, outer);
 }
 
-interface ReturnAlias {
-  readonly at: number;
-  /** A nearer class or enum hides an alias in an enclosing namespace. */
-  readonly target?: string;
-}
-
-const returnAliases = new WeakMap<object, Map<string, ReturnAlias>>();
-
-// Callable capture and graph IDs are computed separately, before the lookup
-// pass. Share only strings and positions from this file, never syntax nodes.
-function indexReturnAliases(root: SyntaxNode) {
-  const aliases = new Map<string, ReturnAlias>();
-  const kinds = ['alias_declaration', 'type_definition', 'enum_specifier', ...classSpecifiers];
-  for (const node of root.descendantsOfType(kinds)) {
-    const parent = node.parent?.type;
-    if (parent !== 'declaration_list' && parent !== 'translation_unit') continue;
-    const typedef = node.type === 'type_definition';
-    const name = node.childForFieldName(typedef ? 'declarator' : 'name');
-    if (name?.type !== 'type_identifier') continue;
-    const scopes = [...cppScopeVisibility(node).keys()].reverse();
-    const key = scopes[0] + name.text;
-    if (aliases.has(key)) continue;
-    let target: string | undefined;
-    const type = node.childForFieldName('type');
-    if (type && (typedef || node.type === 'alias_declaration')) {
-      target = typedef ? formatMemberOrParamSpelling(node, type, name) : type.text;
-      for (const prefix of scopes) {
-        const previous = aliases.get(prefix + target);
-        if (!previous) continue;
-        target = previous.target ?? target;
-        break;
-      }
-    }
-    aliases.set(key, { at: node.endIndex, target });
-  }
-  return aliases;
-}
-
-function templateReturnAlias(template: SyntaxNode, type: SyntaxNode, spelling: string) {
-  const scopeKind = template.parent?.type;
-  if (
-    type.type !== 'type_identifier' ||
-    (scopeKind !== 'declaration_list' && scopeKind !== 'translation_unit')
-  )
-    return spelling;
-  const name = type.text;
-  const parameters = template.childForFieldName('parameters')?.namedChildren ?? [];
-  const names = parameters.map(cppTemplateParameterName);
-  if (names.includes(name)) return spelling;
-  let aliases = returnAliases.get(template.tree);
-  if (!aliases) {
-    aliases = indexReturnAliases(template.tree.rootNode);
-    returnAliases.set(template.tree, aliases);
-  }
-  for (const [scope, position] of [...cppScopeVisibility(template)].reverse()) {
-    const alias = aliases.get(scope + name);
-    if (!alias || alias.at > position) continue;
-    const target = alias.target;
-    if (!target) break;
-    // A parameter hiding the target must not be rebound to the alias.
-    const tokens = target.match(/[_\p{XID_Start}]\p{XID_Continue}*/gu);
-    if (names.some((param) => param && tokens?.includes(param))) break;
-    if (spelling === name) return target;
-    // A top-level qualifier on a pointer alias qualifies the pointer itself.
-    // Only replace the leaf of a declarator when the target is a plain type.
-    if (/[*&[(]/u.test(target) || tokens?.includes('const') || tokens?.includes('volatile')) break;
-    return spelling.replace(/[_\p{XID_Start}]\p{XID_Continue}*/gu, (token) =>
-      token === name ? target : token,
-    );
-  }
-  return spelling;
-}
-
 export function extractCppDeclarationReturnType(
   fnNode: SyntaxNode,
   funcDeclarator = findFunctionDeclarator(fnNode),
@@ -1604,25 +1531,19 @@ export function extractCppDeclarationReturnType(
   }
   const typeText = typeNode.text.trim();
   const layered = cppLayeredReturnType(fnNode, funcDeclarator);
-  const template = fnNode.parent?.type === 'template_declaration' ? fnNode.parent : undefined;
-  if (typeText !== 'auto' && template) {
+  if (layered) return layered;
+  if (typeText !== 'auto' && fnNode.parent?.type === 'template_declaration') {
     // The type node of both const T and T* is just T. A selected factory
     // needs the complete declarator when substituting its template arguments.
-    const result =
-      layered ??
-      formatMemberOrParamSpelling(fnNode, typeNode, fnNode.childForFieldName('declarator'));
-    return templateReturnAlias(template, typeNode, result);
+    return formatMemberOrParamSpelling(fnNode, typeNode, fnNode.childForFieldName('declarator'));
   }
-  if (layered) return layered;
   if (typeText !== 'auto') return typeText.length > 0 ? typeText : undefined;
   if (funcDeclarator === null) return typeText;
   for (let i = 0; i < funcDeclarator.namedChildCount; i++) {
     const child = funcDeclarator.namedChild(i);
     if (child?.type !== 'trailing_return_type') continue;
     const typeDesc = child.firstNamedChild;
-    const result = typeDesc?.text.trim() || typeText;
-    const type = typeDesc?.childForFieldName('type');
-    return template && type ? templateReturnAlias(template, type, result) : result;
+    return typeDesc?.text.trim() || typeText;
   }
   return typeText;
 }
@@ -1984,6 +1905,18 @@ function selectedFunctionDeclarator(node: SyntaxNode, name?: SyntaxNode) {
   if (node.type !== 'declaration') return;
   const fn = name?.parent;
   return fn?.type === 'function_declarator' ? fn : undefined;
+}
+
+// The graph anchors the first prototype to its declaration and each later
+// one to its own declarator.
+function laterDeclaratorPosition(declaration: SyntaxNode, fn: SyntaxNode | undefined) {
+  if (!fn) return;
+  let outer = fn;
+  while (outer.parent && outer.parent.id !== declaration.id) outer = outer.parent;
+  if (outer.id === declaration.childForFieldName('declarator')?.id) return;
+  return {
+    '@declaration.graph-position': nodeToCapture('@declaration.graph-position', outer),
+  };
 }
 
 /**

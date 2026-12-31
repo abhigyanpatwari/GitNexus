@@ -5,23 +5,22 @@ import { parameterShapeIdTag } from '../../utils/method-props.js';
 import { normalizeCppTemplateArgType } from './arity-metadata.js';
 import { CPP_NAMESPACE_SCOPE_WRAPPERS, extractCppDeclarationReturnType } from './captures.js';
 import { extractCppTemplateConstraints } from './constraint-extractor.js';
-import { findCppFunctionDeclarator } from './detached-member-owner.js';
+import { cppDeclarationOf, findCppFunctionDeclarator } from './detached-member-owner.js';
+import { cppDependentReturnType, cppTemplateParameterName } from './template-parameters.js';
 
 type Qualifier = (node: SyntaxNode, name: string) => string;
 const byTree = new WeakMap<object, ReadonlyMap<number, string>>();
 
-// The query captures each multi-pointer prototype by its outer declarator.
-// Keep that node as the signature and cache key, including in multi-declarations.
+// The query captures multi-pointer prototypes and every later declarator by
+// their own node. Keep that node as the signature and cache key.
 function* namespaceDeclarators(node: SyntaxNode) {
   if (node.type === 'function_definition') yield node;
   if (node.type !== 'declaration') return;
   for (const [i, decl] of node.childrenForFieldName('declarator').entries()) {
-    if (
+    const layered =
       decl.type === 'pointer_declarator' &&
-      decl.childForFieldName('declarator')?.type === 'pointer_declarator'
-    )
-      yield decl;
-    else if (i === 0) yield node;
+      decl.childForFieldName('declarator')?.type === 'pointer_declarator';
+    yield i > 0 || layered ? decl : node;
   }
 }
 
@@ -81,19 +80,23 @@ function sharedSignatures<T>(
   return shared;
 }
 
-// Two function templates can differ solely in their return types. Only
+// Two function templates can differ solely in a dependent return type. Only
 // disambiguate templates whose namespace, parameters and constraint
 // payload would otherwise produce a single graph node.
 function templateOverloadSignature(node: SyntaxNode, ns: string, key: string) {
-  const declaration = node.type === 'pointer_declarator' ? node.parent : node;
-  if (declaration?.parent?.type !== 'template_declaration') return;
+  const declaration = cppDeclarationOf(node);
+  const template = declaration.parent;
+  if (template?.type !== 'template_declaration') return;
   const declarator = findCppFunctionDeclarator(node);
-  const result = extractCppDeclarationReturnType(declaration, declarator);
-  if (!result) return;
-  const constraints = extractCppTemplateConstraints(declaration.parent, declarator);
+  const parameters = template.childForFieldName('parameters')?.namedChildren ?? [];
+  const result = cppDependentReturnType(
+    extractCppDeclarationReturnType(declaration, declarator),
+    parameters.map(cppTemplateParameterName),
+  );
+  const constraints = extractCppTemplateConstraints(template, declarator);
   return {
     key: JSON.stringify([ns, key, constraints]),
-    value: normalizeCppTemplateArgType(result),
+    value: result ? normalizeCppTemplateArgType(result) : '',
   };
 }
 
@@ -114,7 +117,9 @@ function graphOverloads(
   for (const { ns, key, suffix, id, template } of entries) {
     const owner = ns && shared.has(key) ? '~namespace:' + ns : '';
     const result =
-      template && returns.has(template.key) ? '~return:' + encodeURIComponent(template.value) : '';
+      template?.value && returns.has(template.key)
+        ? '~return:' + encodeURIComponent(template.value)
+        : '';
     if (owner || result) suffixes.set(id, suffix + owner + result);
   }
 }
@@ -134,10 +139,10 @@ function namespaceSuffixes(root: SyntaxNode, qualify: Qualifier) {
 /** Keep the ordinary overload ID unless it would merge two different
  * namespaces or template returns. The cached result contains no AST nodes. */
 export function cppNamespaceFunctionSuffix(node: SyntaxNode, qualify?: Qualifier) {
-  const declaration = node.type === 'pointer_declarator' ? node.parent : node;
+  const declaration = cppDeclarationOf(node);
   if (
     !qualify ||
-    (declaration?.type !== 'function_definition' && declaration?.type !== 'declaration')
+    (declaration.type !== 'function_definition' && declaration.type !== 'declaration')
   )
     return;
   const cached = byTree.get(node.tree);

@@ -500,23 +500,29 @@ function repeatedArgument(
   def: SymbolDefinition,
   site: ConstraintContext,
   arity: number,
-  sameType?: CppSameType,
+  sameType: CppSameType = (a, b) => (a.type === b.type ? a : null),
 ): string | null | undefined {
-  let found: CppDeduction | undefined;
+  // Types that could not be shown to be equal. Any two of them can still
+  // contradict one another and rule out this overload.
+  const distinct: CppDeduction[] = [];
   let incomplete = false;
   for (const { type, index } of cppTemplateArgumentUses(name, def, site, arity, sameType)) {
-    // An unknown argument blocks inference, but two later known arguments
-    // can still contradict one another and rule out this overload.
     if (!type) {
       incomplete = true;
       continue;
     }
-    if (!found) found = { type, index };
-    else if (sameType) found = sameType(found, { type, index }) ?? undefined;
-    else if (type !== found.type) return null;
-    if (!found) return null;
+    const next = { type, index };
+    let matched = false;
+    for (const [i, seen] of distinct.entries()) {
+      const common = sameType(seen, next);
+      if (common === null) return null;
+      if (!common) continue;
+      distinct[i] = common;
+      matched = true;
+    }
+    if (!matched) distinct.push(next);
   }
-  return incomplete ? null : found?.type;
+  return incomplete || distinct.length > 1 ? null : distinct[0]?.type;
 }
 
 // A function template must deduce the same type at all occurrences. A class

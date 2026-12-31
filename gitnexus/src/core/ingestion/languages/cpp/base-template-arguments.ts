@@ -422,6 +422,11 @@ export function sameDeducedType(
   }
 }
 
+function cvFlags(spelling: string): ReadonlySet<CvFlag> {
+  const flags: CvFlag[] = ['const', 'volatile'];
+  return new Set(flags.filter((flag) => spelling.includes(flag)));
+}
+
 // Specializations compare interned identities. A base alias can instead
 // request spellings to rebind in the derived class. Bound the walk even
 // for an alias that repeatedly doubles its argument (Pair<T, T>).
@@ -438,20 +443,10 @@ export function argumentTerms(
       return target && { kind: arg.reference, target };
     }
     const shape = shapes.get(arg.id);
-    const cv = new Set<CvFlag>();
-    if (arg.cv.includes('const')) cv.add('const');
-    if (arg.cv.includes('volatile')) cv.add('volatile');
+    const cv = cvFlags(arg.cv);
     if (!shape) return { kind: 'named', name: nameOf?.(arg.id) ?? arg.id, qualifier: '', cv };
     const first = shape.args[0];
-    if (first && shape.member) {
-      // A nested class is one type for deduction. Only expand the owner when
-      // a caller requests a spelling, e.g. Outer<int>::X, never X<Outer<int>>.
-      if (!nameOf) return { kind: 'named', name: arg.id, qualifier: '', cv };
-      const owner = term(first);
-      return (
-        owner && { kind: 'named', name: shape.member, qualifier: canonicalCppTypeTerm(owner), cv }
-      );
-    }
+    if (first && shape.member) return memberTerm(arg.id, first, shape.member, cv);
     if (first && shape.name === '[]') {
       const element = term({ id: first.id, cv: arg.cv });
       return element && { kind: 'array', element, bound: shape.args[1]?.id ?? null };
@@ -470,6 +465,18 @@ export function argumentTerms(
         cv,
       }
     );
+  }
+  // A nested class is one type for deduction. Only expand the owner when
+  // a caller requests a spelling, e.g. Outer<int>::X, never X<Outer<int>>.
+  function memberTerm(
+    id: string,
+    enclosing: Argument,
+    name: string,
+    cv: ReadonlySet<CvFlag>,
+  ): CppTypeTerm | undefined {
+    if (!nameOf) return { kind: 'named', name: id, qualifier: '', cv };
+    const owner = term(enclosing);
+    return owner && { kind: 'named', name, qualifier: canonicalCppTypeTerm(owner), cv };
   }
   function list(items: ArgumentList): CppTypeTerm[] | undefined {
     const terms: CppTypeTerm[] = [];

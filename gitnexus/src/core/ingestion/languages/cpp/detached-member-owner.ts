@@ -133,6 +133,7 @@ function splitCppScopeText(raw: string): string[] {
 
 /** Find the inner `function_declarator` of a C/C++ function declaration/definition. */
 export function findCppFunctionDeclarator(node: SyntaxNode): SyntaxNode | null {
+  if (node.type === 'function_declarator') return node;
   let declarator =
     node.childForFieldName?.('declarator') ?? firstChildOfType(node, CPP_TOP_DECLARATOR_TYPES);
   while (declarator && CPP_WRAPPER_DECLARATOR_TYPES.has(declarator.type)) {
@@ -141,6 +142,13 @@ export function findCppFunctionDeclarator(node: SyntaxNode): SyntaxNode | null {
       firstChildOfType(declarator, CPP_NESTED_DECLARATOR_TYPES);
   }
   return declarator?.type === 'function_declarator' ? declarator : null;
+}
+
+/** The declaration whose specifiers apply to a separately captured declarator. */
+export function cppDeclarationOf(node: SyntaxNode): SyntaxNode {
+  return node.type.endsWith('_declarator') && node.parent?.type === 'declaration'
+    ? node.parent
+    : node;
 }
 
 /** Locate the `qualified_identifier` on an out-of-line function/operator declarator. */

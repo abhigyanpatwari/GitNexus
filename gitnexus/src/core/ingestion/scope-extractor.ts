@@ -667,7 +667,7 @@ function pass2AttachDeclarations(
     const anchor = anchorCaptureFor(match, '@declaration.');
     if (anchor === undefined) continue;
 
-    const def = buildDefFromDeclarationMatch(match, anchor, filePath);
+    const def = buildDefFromDeclarationMatch(match, anchor, filePath, firstDefByNodeId);
     if (def === undefined) continue;
 
     // ── Duplicate-declaration backfill ───────────────────────────────────────
@@ -788,6 +788,7 @@ function buildDefFromDeclarationMatch(
   match: CaptureMatch,
   anchor: { readonly name: string; readonly range: Range; readonly text: string },
   filePath: string,
+  claimed: ReadonlyMap<string, SymbolDefinition>,
 ): SymbolDefinition | undefined {
   // Anchor name pattern: `@declaration.<kind>` where <kind> maps to NodeLabel.
   const kindStr = anchor.name.slice('@declaration.'.length);
@@ -856,7 +857,7 @@ function buildDefFromDeclarationMatch(
   const literalMemberName = match['@declaration.literal-member-name']?.text;
 
   return {
-    nodeId: makeDefId(filePath, anchor.range, type, nameCap.text),
+    nodeId: declarationId(filePath, type, anchor.range, nameCap, graphPosition, claimed),
     nameRange: nameCap.range,
     declarationRange: anchor.range,
     filePath,
@@ -1227,6 +1228,23 @@ export function selectNodeBearingDef(
   const value = group.find((def) => NODE_BEARING_VALUE_LABELS.has(def.type));
   if (value !== undefined) return value;
   return group[0];
+}
+
+/** One declaration can introduce the same name twice, as overloads do. Twin
+ * matches share the name node, whereas a second symbol has its own position. */
+function declarationId(
+  filePath: string,
+  type: SymbolDefinition['type'],
+  range: Range,
+  name: { readonly text: string; readonly range: Range },
+  graphPosition: Range | undefined,
+  claimed: ReadonlyMap<string, SymbolDefinition>,
+): string {
+  const id = makeDefId(filePath, range, type, name.text);
+  const claimedName = claimed.get(id)?.nameRange;
+  return graphPosition && claimedName && !rangesEqual(claimedName, name.range)
+    ? makeDefId(filePath, graphPosition, type, name.text)
+    : id;
 }
 
 function makeDefId(

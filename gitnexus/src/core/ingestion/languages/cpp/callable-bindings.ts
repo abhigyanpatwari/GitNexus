@@ -21,7 +21,7 @@ import {
 import { enclosingNamespaces } from './inline-namespaces.js';
 import { cppHeaderVisibleBefore } from './include-closure.js';
 import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
-import { cppTemplateTokens } from './template-parameters.js';
+import { cppDependentReturnType, cppTemplateTokens } from './template-parameters.js';
 
 /** A literal include exposes every overload declared in the header's module scope. */
 export function populateCppIncludedOverloads(indexes: ScopeResolutionIndexes): void {
@@ -286,12 +286,14 @@ function valueTemplateSlots(def: SymbolDefinition, tokens: readonly string[]) {
   if (start === tokens.length) return kinds;
 }
 
-// A function template's return type participates in its signature. Match
+// A dependent return type participates in the signature of a template. Match
 // renamed template parameters by position while keeping qualified names.
 function templateReturnTypeKey(type: string | undefined, slots: ReadonlyMap<string, number>) {
-  if (!type) return type;
-  return Array.from(cppTemplateTokens(normalizeCppTemplateArgType(type)), ([token, bindable]) =>
-    bindable ? (slots.get(token) ?? token) : token,
+  const dependent = cppDependentReturnType(type, slots.keys());
+  if (!dependent) return;
+  return Array.from(
+    cppTemplateTokens(normalizeCppTemplateArgType(dependent)),
+    ([token, bindable]) => (bindable ? (slots.get(token) ?? token) : token),
   );
 }
 
@@ -312,14 +314,17 @@ function callableParameters(def: SymbolDefinition, types: readonly string[]) {
     def.typeParameters?.some((p) =>
       Object.keys(p).some((key) => key !== 'name' && key !== 'defaultType'),
     )
-  )
+  ) {
+    const names = def.typeParameters?.map((param) => param.name);
+    const result = cppDependentReturnType(def.returnType, names);
     return [
       types,
       def.parameterTypeClasses,
       def.typeParameters,
       template,
-      def.typeParameters?.length && def.returnType && normalizeCppTemplateArgType(def.returnType),
+      result && normalizeCppTemplateArgType(result),
     ];
+  }
   // The constraint payload lists only type parameters. A validated value
   // parameter list also has positions for N in Array<T, N>.
   const names =

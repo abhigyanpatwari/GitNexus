@@ -4554,3 +4554,169 @@ void badOther(D& d, Outer<char>::X x) { d.take(x); }`,
     ]);
   });
 });
+
+describe('C++ template redeclarations with differently spelled concrete returns', () => {
+  const result = useFixture('cpp-template-concrete-returns', {
+    'types.h': `namespace ns { using Result = int; }
+struct Traits { typedef int Value; };
+using Wide = long;`,
+    'main.cpp': `#include "types.h"
+namespace api {
+template<class T> ns::Result qualified(T, int = 0);
+template<class T> int qualified(T, int) { return 0; }
+template<class T> Traits::Value member(T, int = 0);
+template<class T> int member(T, int) { return 0; }
+template<class T> const Wide* included(T, int = 0);
+template<class T> const long* included(T, int) { return nullptr; }
+}
+void shortened() { api::qualified(1); api::member(1); api::included(1); }
+void supplied() { api::qualified(1, 2); api::member(1, 2); api::included(1, 2); }`,
+  });
+
+  it('keeps one callable, since no call can select a template by a concrete return', () => {
+    const names = ['included', 'member', 'qualified'];
+    const targets = names.map((name) => `Function:main.cpp:${name}#2`);
+    const nodes = [...result().graph.iterNodes()].map((node) => node.id.split('~')[0]);
+    expect(nodes.filter((id) => targets.includes(id)).sort()).toEqual(targets);
+    expect(callTargets(result())).toEqual([
+      ...targets.map((target) => ['shortened', target]),
+      ...targets.map((target) => ['supplied', target]),
+    ]);
+  });
+});
+
+describe('C++ overloads sharing one declaration', () => {
+  const result = useFixture('cpp-overloads-in-one-declaration', {
+    'main.cpp': `int f(), f(int);
+int **g(), **g(int);
+extern int counter, *p(int), &r(int, int), /* last */ q(char);
+static int s(), t(int);
+void f0() { f(); }
+void f1() { f(1); }
+void g0() { g(); }
+void g1() { g(1); }
+void others() { p(1); r(1, 2); q('c'); t(1); }`,
+  });
+
+  it('gives every declarator its own parameters, identity and declaration specifiers', () => {
+    const fn = (name: string) => 'Function:main.cpp:' + name;
+    expect(callTargets(result())).toEqual([
+      ['f0', fn('f#0')],
+      ['f1', fn('f#1')],
+      ['g0', fn('g#0')],
+      ['g1', fn('g#1')],
+      ['others', fn('p#1')],
+      ['others', fn('q#1')],
+      ['others', fn('r#2')],
+      ['others', fn('t#1')],
+    ]);
+    const declared = [...result().graph.iterNodes()]
+      .filter((node) => node.label === 'Function' && node.properties.returnType !== 'void')
+      .map(({ id, properties }) => [id, properties.returnType, properties.isStatic])
+      .sort();
+    expect(declared).toEqual([
+      [fn('f#0'), 'int', false],
+      [fn('f#1~int'), 'int', false],
+      [fn('g#0'), 'int**', false],
+      [fn('g#1~int'), 'int**', false],
+      [fn('p#1~int'), 'int', false],
+      [fn('q#1~char'), 'int', false],
+      [fn('r#2~int,int'), 'int', false],
+      [fn('s#0'), 'int', true],
+      [fn('t#1~int'), 'int', true],
+    ]);
+  });
+});
+
+describe('C++ global std beside a nominated namespace of the same name', () => {
+  const result = useFixture('cpp-global-std-precedence', {
+    'main.cpp': `#include <memory>
+struct Dog { void run(); };
+struct Cat { void run(); };
+namespace lib { namespace std { template<class T> Cat* make_shared(); } }
+using namespace lib;
+namespace api = ::std;
+namespace own = lib::std;
+void aliased() { auto x = api::make_shared<Dog>(); x->run(); }
+void direct() { auto x = ::std::make_shared<Dog>(); x->run(); }
+void nested() { auto x = own::make_shared<Dog>(); x->run(); }`,
+  });
+
+  it('prefers the unindexed direct declaration to one found through a directive', () => {
+    expect(callTargets(result())).toEqual([
+      ['aliased', 'Method:main.cpp:Dog.run#0'],
+      ['direct', 'Method:main.cpp:Dog.run#0'],
+      ['nested', 'Function:main.cpp:make_shared#0'],
+      ['nested', 'Method:main.cpp:Cat.run#0'],
+    ]);
+  });
+});
+
+const threeSlotBase = `namespace A {
+template<class T, class U = int, class V = int> struct Base {};
+template<> struct Base<char, long, int> { void hit(); };
+}`;
+const twoSlotBase = 'namespace B { template<class T = int, class U = int> struct Base {}; }';
+describe.each([
+  ['before', [threeSlotBase, twoSlotBase]],
+  ['after', [twoSlotBase, threeSlotBase]],
+] as const)('C++ base defaults declared %s an unrelated template', (order, declarations) => {
+  const result = useFixture('cpp-base-default-arity-' + order, {
+    'main.cpp': `${declarations.join('\n')}
+struct D : A::Base<char, long> {};
+void call(D d) { d.hit(); }`,
+  });
+
+  it('selects the specialization through the omitted default', () => {
+    const hit = 'Method:main.cpp:A.Base<char, long, int>.hit#0';
+    expect(callTargets(result())).toEqual([['call', hit]]);
+  });
+});
+
+describe('C++ repeated deductions around an unindexed type', () => {
+  const result = useFixture('cpp-repeated-unknown-deduction', {
+    'main.cpp': `#include "vendor.h"
+namespace api {
+template<class T> void f(T, T, T) {}
+template<class A, class B, class C> void f(A, B, C) {}
+}
+void first(Vendor v) { api::f(v, 1, 2.0); }
+void middle(Vendor v) { api::f(1, v, 2.0); }
+void last(Vendor v) { api::f(1, 2.0, v); }`,
+  });
+
+  it('rejects the known conflict wherever the unknown argument is written', () => {
+    const calls = getRelationships(result(), 'CALLS').map(({ source, rel }) => [
+      source,
+      rel.targetId.split('~c:')[0],
+    ]);
+    const target = 'Function:main.cpp:f#3~A,B,C';
+    expect(calls.sort()).toEqual([
+      ['first', target],
+      ['last', target],
+      ['middle', target],
+    ]);
+  });
+});
+
+describe('C++ concrete factory results naming a member like the parameter', () => {
+  const result = useFixture('cpp-factory-member-named-parameter', {
+    'main.cpp': `struct Dog {};
+struct X {};
+struct Node { int T; };
+Dog operator+(int, X);
+namespace api {
+template<class A> struct Box { void run(); };
+template<class A> Node* values[2];
+template<class T> Box<decltype(values<Box<int>>[0]->T + X{})> make(T);
+}
+void call() { api::make(1).run(); }`,
+  });
+
+  it('keeps the concrete result when a later operand has braces', () => {
+    expect(callTargets(result())).toEqual([
+      ['call', 'Function:main.cpp:make#1'],
+      ['call', 'Method:main.cpp:api.Box.run#0'],
+    ]);
+  });
+});

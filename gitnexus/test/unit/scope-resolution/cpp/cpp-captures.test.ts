@@ -85,6 +85,18 @@ describe('C++ template parameter tokens', () => {
     }
   });
 
+  it('separates a lambda body after a comparison from braces in a later operand', () => {
+    const member = 'values<Box<int>>[i]->T';
+    for (const rest of [' + X{}', ' * X{}', ' && X{}', ' and X{}', ' == X{}', ' < X{}', ' > X{}']) {
+      expect(mentionsBaseParameter(`decltype(${member}${rest})`, 'T'), rest).toBe(false);
+    }
+    expect(mentionsBaseParameter(`decltype(ok ? ${member} : X{})`, 'T')).toBe(false);
+    for (const type of ['T', 'T* const', 'const T&', 'Box<T, (1 + 2)>', 'T requires (N > 1)']) {
+      const argument = `decltype(1 > []() -> ${type} { return {}; }())`;
+      expect(mentionsBaseParameter(argument, 'T'), type).toBe(true);
+    }
+  });
+
   it('recognizes a lambda after a unary operator without treating subscripts as captures', () => {
     for (const op of ['+', '-', '!', '~', '*', '&', 'not ', 'compl ', 'sizeof ']) {
       const argument = `decltype(${op}[]() -> T { return {}; }())`;

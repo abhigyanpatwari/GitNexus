@@ -346,6 +346,9 @@ function aliasDestination(
     if (bound === null || bound === 'std') return bound;
     const target = bound ?? name;
     if (opened(target)) return target;
+    // An unindexed library header still declares ::std directly. That hides
+    // any std nominated by a using-directive in the global namespace.
+    if (absolute && name === 'std') return name;
   };
   const lookup = (path: string, part: string, unqualified: boolean) => {
     const pending = new Set([path]);

@@ -19,6 +19,17 @@ export function mentionsBaseParameter(argument: string, name: string) {
   return false;
 }
 
+/** Templates that differ only in a concrete return type make every call
+ * ambiguous, so R f(T) and int f(T) can be paired without resolving R.
+ * Return the type only when it depends on one of the parameters. */
+export function cppDependentReturnType(
+  type: string | undefined,
+  names: Iterable<string | undefined> = [],
+) {
+  if (!type) return;
+  for (const name of names) if (name && mentionsBaseParameter(type, name)) return type;
+}
+
 /** Retain literal spelling in signatures, but only rebind unqualified names in code. */
 export function* cppTemplateTokens(argument: string) {
   const { masked: text, spelling } = maskRawStrings(argument);
@@ -74,23 +85,38 @@ function lambdaReturnArrow(text: string, code: ReadonlySet<number>, arrow: numbe
     // Front and back attributes can both intervene before the arrow.
     const inside = text.slice(i + 1, end).trim();
     if (inside.startsWith('[') && inside.endsWith(']')) continue;
-    return lambdaCanStart(text.slice(0, i).trimEnd(), text, arrow);
+    return lambdaCanStart(text.slice(0, i).trimEnd(), text, code, arrow);
   }
   return false;
 }
 
-function lambdaCanStart(prefix: string, text: string, arrow: number) {
+// Only a type can stand between a return arrow and the lambda body. An operator
+// there belongs to an expression, as in items<A>[i]->m + X{}.
+function reachesLambdaBody(text: string, code: ReadonlySet<number>, start: number) {
+  let groups = 0;
+  let pointer = false;
+  const tokens = /::|\p{XID_Continue}+|\S/gu;
+  tokens.lastIndex = start;
+  for (const { 0: token, index } of text.matchAll(tokens)) {
+    if (!code.has(index)) continue;
+    if ('(<['.includes(token)) groups++;
+    else if (')>]'.includes(token)) {
+      if (--groups < 0) return false;
+    } else if (groups) continue;
+    else if (token === '{' || token === 'requires') return true;
+    else if (/^(?:[^\p{XID_Continue}*&]|and|or|xor|bitand|bitor|not_eq)$/u.test(token))
+      return false;
+    // Nothing but cv can follow the * or & of a type. A name makes it a product.
+    else if (pointer && !/^(?:[*&]|const|volatile)$/.test(token)) return false;
+    pointer ||= token === '*' || token === '&';
+  }
+  return false;
+}
+
+function lambdaCanStart(prefix: string, text: string, code: ReadonlySet<number>, arrow: number) {
   // A comparison or shift can precede a lambda. A template-id can also
   // precede a subscript (items<T>[i]->m), but then there is no lambda body.
-  if (prefix.endsWith('>')) {
-    let depth = 0;
-    for (const i of syntaxOffsets(text, arrow + 2)) {
-      if (text[i] === '(') depth++;
-      else if (text[i] === ')' && --depth < 0) return false;
-      else if (!depth && '{};'.includes(text[i])) return text[i] === '{';
-    }
-    return false;
-  }
+  if (prefix.endsWith('>')) return reachesLambdaBody(text, code, arrow + 2);
   // ++[]() -> T& starts with a prefix operator. In p++[0]->T the same
   // token follows an expression and the brackets are a subscript.
   const before = /(?:\+\+|--)$/.test(prefix) ? prefix.slice(0, -2).trimEnd() : prefix;

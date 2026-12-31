@@ -1083,6 +1083,8 @@ function inNamespace(
   // Each enclosing namespace implicitly imports its unnamed namespace.
   // In unqualified lookup both declarations can contribute to ambiguity.
   if (direct !== undefined && !search) return direct;
+  // An unindexed library header still declares ::std directly.
+  if (!path && name === 'std' && !search) return 'std';
   const nested = nominatedNamespace(owners, name, use, search);
   const introduced = mergeQualifiers(imported, search?.outer?.get(path), use);
   const local = mergeQualifiers(direct, nested, use);
@@ -2171,6 +2173,48 @@ function expandForwardedDefaults(
 
 type DirectBaseLookup = 'namespace' | 'default';
 
+function writtenBase(spelling: string, args: readonly string[] | undefined) {
+  return args ? spelling + '<' + args.join(',') + '>' : spelling;
+}
+
+// A namespace qualifier or an omitted default can change the selected
+// declaration even when the base itself is not a type alias.
+function directBaseTarget(
+  base: SymbolDefinition,
+  spelling: string,
+  args: readonly string[] | undefined,
+  from: Scope,
+  point: Position,
+  index: AliasIndex,
+  direct: DirectBaseLookup,
+) {
+  if (!isClassLike(base.type) || !base.qualifiedName) return;
+  if (!args && base.typeParameters?.length) return null;
+  const written = writtenBase(spelling, args);
+  const selected = resolveAlias(written, from.id, point, index, undefined, undefined, true);
+  if (!selected) return direct === 'namespace' ? null : undefined;
+  const id = selected.target.nodeId;
+  return {
+    id,
+    name: aliasLeafName(base.qualifiedName),
+    typeArguments: args,
+    primary: id === base.nodeId ? undefined : base,
+  };
+}
+
+// Select at the base specifier: a specialization can appear between the
+// alias and the derived class. Its injected name starts the inheritance walk.
+function selectedBase(
+  target: SymbolDefinition,
+  written: string,
+  from: Scope,
+  use: Use,
+  index: AliasIndex,
+) {
+  const specialized = visibleSpecializations(target, use.file, use.point, use.index) !== undefined;
+  return specialized ? resolveAlias(written, from.id, use.point, index)?.target : target;
+}
+
 function baseAliasTarget(
   spelling: string,
   args: readonly string[] | undefined,
@@ -2187,21 +2231,8 @@ function baseAliasTarget(
   };
   const alias = lookupType(spelling, from, use);
   if (!alias || 'tag' in alias) return direct === 'namespace' ? null : undefined;
-  // A namespace qualifier or an omitted default can change the selected
-  // declaration even when the base itself is not a type alias.
-  if (!isAlias(alias)) {
-    if (!direct || !isClassLike(alias.type) || !alias.qualifiedName) return;
-    if (!args && alias.typeParameters?.length) return null;
-    const written = args ? spelling + '<' + args.join(',') + '>' : spelling;
-    const selected = resolveAlias(written, from.id, point, index, undefined, undefined, true);
-    if (!selected) return direct === 'namespace' ? null : undefined;
-    return {
-      id: selected.target.nodeId,
-      name: aliasLeafName(alias.qualifiedName),
-      typeArguments: args,
-      primary: selected.target.nodeId === alias.nodeId ? undefined : alias,
-    };
-  }
+  if (!isAlias(alias))
+    return direct && directBaseTarget(alias, spelling, args, from, point, index, direct);
   const primary = chaseAlias(alias, use);
   // A dependent alias chain may need its arguments to identify the primary.
   const instance =
@@ -2216,18 +2247,11 @@ function baseAliasTarget(
     return null;
   const typeArguments = aliasBaseArguments(alias, args, from, use, instance);
   if (typeArguments === null) return null;
-  // Select at the base specifier: a specialization can appear between the
-  // alias and the derived class. Its injected name starts the inheritance walk.
-  let id = target.nodeId;
-  if (
-    typeArguments &&
-    visibleSpecializations(target, use.file, use.point, use.index) !== undefined
-  ) {
-    const written = args ? spelling + '<' + args.join(',') + '>' : spelling;
-    const selected = resolveAlias(written, from.id, point, index);
-    if (!selected) return null;
-    id = selected.target.nodeId;
-  }
+  const selected = typeArguments
+    ? selectedBase(target, writtenBase(spelling, args), from, use, index)
+    : target;
+  if (!selected) return null;
+  const id = selected.nodeId;
   if (id === target.nodeId && forwardTemplate(target)) return null;
   return {
     id,
@@ -2288,6 +2312,46 @@ function resolveCppBaseAlias(
   return { ...site, name, lookupScope, rawQualifiedName: undefined, typeArguments };
 }
 
+/** The largest arity a default can complete for each base name. Unrelated
+ * templates can share the name, so a smaller one must not replace it. */
+function defaultedArities(files: readonly ParsedFile[], names: ReadonlySet<string>) {
+  const arities = new Map<string, number>();
+  let hasAlias = false;
+  const add = (def: SymbolDefinition) => {
+    const alias = isAlias(def);
+    if (!def.qualifiedName || (!def.typeParameters?.length && !alias)) return;
+    const name = aliasLeafName(def.qualifiedName);
+    if (!names.has(name)) return;
+    hasAlias ||= alias;
+    const arity = !alias && isClassLike(def.type) ? templateArityOf(def) : undefined;
+    if (arity && arity.required < arity.total)
+      arities.set(name, Math.max(arity.total, arities.get(name) ?? 0));
+  };
+  for (const file of files) file.localDefs.forEach(add);
+  return { hasAlias, arities };
+}
+
+/** Bases needing the full lookup even though they do not name a type alias. */
+function directBaseLookups(
+  files: readonly ParsedFile[],
+  bases: readonly ReferenceSite[],
+  arities: ReadonlyMap<string, number>,
+) {
+  const qualifiers = new Set<string>();
+  // Only a qualified base can go through a namespace alias.
+  for (const file of bases.some((site) => site.rawQualifiedName) ? files : []) {
+    for (const { alias } of usingDeclarations(file)) if (alias) qualifiers.add(alias);
+  }
+  const direct = new Map<ReferenceSite, DirectBaseLookup>();
+  for (const site of bases) {
+    const parts = site.rawQualifiedName?.split('::').slice(0, -1);
+    if (parts?.some((name) => qualifiers.has(name))) direct.set(site, 'namespace');
+    else if (site.typeArguments && site.typeArguments.length < (arities.get(site.name) ?? 0))
+      direct.set(site, 'default');
+  }
+  return direct;
+}
+
 /** Inheritance runs before namespace siblings and inherited members exist.
  * Only build a temporary view when a base can actually name an alias.
  * Keep using-declaration bindings out of the shared pre-inheritance model. */
@@ -2301,34 +2365,8 @@ export function refineCppAliasBases(
   );
   if (!bases.length) return;
   const names = new Set(bases.map((site) => site.name));
-  const qualifiers = new Set<string>();
-  const qualified = bases.some((site) => site.rawQualifiedName);
-  const defaults = new Map<string, number>();
-  let hasAlias = false;
-  for (const file of files) {
-    if (qualified) {
-      for (const declaration of usingDeclarations(file)) {
-        if (declaration.alias) qualifiers.add(declaration.alias);
-      }
-    }
-    for (const def of file.localDefs) {
-      if (!def.qualifiedName || (!def.typeParameters?.length && !isAlias(def))) continue;
-      const name = aliasLeafName(def.qualifiedName);
-      if (!names.has(name)) continue;
-      if (isAlias(def)) hasAlias = true;
-      else if (isClassLike(def.type)) {
-        const arity = templateArityOf(def);
-        if (arity && arity.required < arity.total) defaults.set(name, arity.total);
-      }
-    }
-  }
-  const direct = new Map<ReferenceSite, DirectBaseLookup>();
-  for (const site of bases) {
-    const parts = site.rawQualifiedName?.split('::');
-    if (parts?.slice(0, -1).some((name) => qualifiers.has(name))) direct.set(site, 'namespace');
-    else if (site.typeArguments && site.typeArguments.length < (defaults.get(site.name) ?? 0))
-      direct.set(site, 'default');
-  }
+  const { hasAlias, arities } = defaultedArities(files, names);
+  const direct = directBaseLookups(files, bases, arities);
   if (!hasAlias && !direct.size) return;
 
   const early = { ...scopes, bindingAugmentations: new Map() };
