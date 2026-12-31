@@ -128,9 +128,8 @@ const PLATFORM_LOGIC = [
   // case finds DLL files written to a temp folder and runs only on Windows.
   'test/unit/windows-openssl-probe.test.ts',
   'test/unit/doctor-openssl-check.test.ts',
-  // The FTS/VECTOR probes put an escaped path in LOAD EXTENSION. Escaping only
-  // changes paths with backslashes, so a wrong expectation passes on POSIX and
-  // fails on Windows.
+  // The FTS and VECTOR probes escape backslashes and single quotes in
+  // LOAD EXTENSION paths. On Windows, path.resolve adds backslashes.
   'test/unit/native-check-probe.test.ts',
   // Vendored-root symlink containment uses realpathSync + path.relative; a
   // prefix-only leak follows a Windows junction / POSIX symlink out of

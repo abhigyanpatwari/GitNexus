@@ -122,7 +122,7 @@ describe('probeFtsExtensionLoad (#2374)', () => {
 
   it('tries a vendored path LOAD before the name-only LOAD', async () => {
     h.query.mockResolvedValue(closeable());
-    const vendoredPath = '/tmp/gn-fts-vendor/libfts.lbug_extension';
+    const vendoredPath = "/tmp/O'Brien/gn-fts-vendor/libfts.lbug_extension";
 
     await expect(
       probeFtsExtensionLoad(undefined, { vendoredPath, policy: 'load-only' }),
@@ -135,7 +135,7 @@ describe('probeFtsExtensionLoad (#2374)', () => {
   });
 
   it('falls back to name-only LOAD when the vendored path LOAD fails', async () => {
-    const vendoredPath = '/tmp/gn-fts-vendor/libfts.lbug_extension';
+    const vendoredPath = "/tmp/O'Brien/gn-fts-vendor/libfts.lbug_extension";
     h.query
       .mockRejectedValueOnce(new Error('IO exception: missing vendored file'))
       .mockResolvedValueOnce(closeable());
