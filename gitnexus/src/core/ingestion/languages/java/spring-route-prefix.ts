@@ -238,22 +238,30 @@ function typeMappings(
   annotations: Parser.SyntaxNode[],
   bind: AnnotationBinder,
 ) {
-  const direct = annotations.filter((ann) => isTypeMapping(ann, bind));
-  if (direct.length || !owner.childForFieldName('superclass')) return direct;
-  if (annotations.some((ann) => isNamed(ann, 'FeignClient', bind))) return [];
+  const read = (items: Parser.SyntaxNode[]) => {
+    const mappings = items.filter((ann) => isTypeMapping(ann, bind));
+    const candidates = mappings.length ? [] : items.map((ann) => bind.mappingPaths?.(ann));
+    return { mappings, candidates, composed: composedPrefix(candidates) };
+  };
+  const own = read(annotations);
+  if (
+    own.mappings.length ||
+    own.composed ||
+    annotations.some((ann) => isNamed(ann, 'FeignClient', bind))
+  )
+    return own;
   const seen = new Set([owner.id]);
-  let type = owner;
-  while (!type.childForFieldName('interfaces')) {
-    if (composedPrefix(annotations.map((ann) => bind.mappingPaths?.(ann)))) break;
-    const parent = localSpringSuperclass(type);
-    if (!parent || seen.has(parent.id)) break;
+  let parent = localSpringSuperclass(owner);
+  while (parent && !seen.has(parent.id)) {
     seen.add(parent.id);
-    annotations = declarationAnnotations(parent);
-    const mappings = annotations.filter((ann) => isTypeMapping(ann, bind));
-    if (mappings.length) return mappings;
-    type = parent;
+    const inherited = read(declarationAnnotations(parent));
+    if (inherited.mappings.length || inherited.composed) {
+      // Only the owner's candidates correspond to its annotation positions.
+      return { ...inherited, candidates: own.candidates };
+    }
+    parent = localSpringSuperclass(parent);
   }
-  return [];
+  return own;
 }
 
 /** Static class/interface-level RequestMapping method constraint, or wildcard by default. */
@@ -261,7 +269,7 @@ export function typeRequestMethods(
   typeNode: Parser.SyntaxNode,
   bind: AnnotationBinder,
 ): readonly string[] {
-  const mappings = typeMappings(typeNode, declarationAnnotations(typeNode), bind);
+  const { mappings } = typeMappings(typeNode, declarationAnnotations(typeNode), bind);
   if (mappings.length === 0) return ['*'];
   if (mappings.length !== 1) return [];
   const mappingName = annotationName(mappings[0]);
@@ -308,10 +316,13 @@ function composedPrefix(
 
 function readTypeMapping(owner: Parser.SyntaxNode, bind: AnnotationBinder) {
   const annotations = declarationAnnotations(owner);
-  const [mvc] = typeMappings(owner, annotations, bind);
+  const {
+    mappings: [mvc],
+    candidates,
+    composed,
+  } = typeMappings(owner, annotations, bind);
   const client = annotations.find((ann) => isNamed(ann, 'FeignClient', bind));
-  const candidates = mvc ? [] : annotations.map((ann) => bind.mappingPaths?.(ann));
-  const prefix = mvc ? readMemberPrefixes(mvc, false) : composedPrefix(candidates);
+  const prefix = mvc ? readMemberPrefixes(mvc, false) : composed;
   const clientPrefix = client && readMemberPrefixes(client, true);
   const inheritsPrefix =
     owner.childForFieldName('superclass') ||

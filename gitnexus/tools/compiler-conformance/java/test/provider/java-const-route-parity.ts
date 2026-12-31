@@ -1147,6 +1147,20 @@ class Foreign {
     assert.deepEqual(await groupProviders(files), expected);
   });
 
+  it('inherits the nearest composed prefix without taking a more distant verb', async () => {
+    const files = filesFor(`@Target(ElementType.TYPE) @Retention(RetentionPolicy.RUNTIME)
+@RequestMapping("/org") @interface OrgPrefix {}
+@RequestMapping(path = "/grand", method = RequestMethod.POST) class Grand {}
+@OrgPrefix class Base extends Grand {}
+@RestController class Child extends Base {
+  @GetMapping(ApiPaths.EMPTY) public void root() {}
+  @RequestMapping("/item") public void item() {}
+}`);
+    const expected = ['* /org/item', 'GET /org'];
+    assert.deepEqual(ingestionRoutes(files), expected);
+    assert.deepEqual(await groupProviders(files), expected);
+  });
+
   it('folds an empty method path under a resolved local superclass mapping (#4541)', async () => {
     const files = filesFor(`@RequestMapping("/super") class RootBase {}
 @RestController class SuperCtl extends RootBase {
