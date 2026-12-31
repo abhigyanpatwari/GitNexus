@@ -133,6 +133,22 @@ describe('detect_changes scope all in a repository with no commits', () => {
     expect(result.summary.changed_files).toBe(1);
   });
 
+  it.each(['before', 'after'])(
+    'is not confused by a file named HEAD %s the first commit',
+    async (when) => {
+      write('app.ts', 'export const a = 1;\n');
+      if (when === 'after') commitAll(repoDir, 'initial');
+      write('app.ts', 'export const a = 2;\n');
+      git('add', 'app.ts');
+      write('HEAD', 'not a revision\n');
+
+      const result = await detect();
+
+      expect(result.error).toBeUndefined();
+      expect(result.summary.changed_files).toBe(1);
+    },
+  );
+
   it.each([
     ['points at a missing commit', '1'.repeat(40)],
     ['cannot be read', 'not a commit id'],

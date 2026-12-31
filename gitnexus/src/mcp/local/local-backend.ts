@@ -98,7 +98,6 @@ import {
   hunksOverlapRange,
   findGitRootByDotGit,
   getCanonicalRepoRoot,
-  getCurrentCommit,
   getGitRoot,
   listUntrackedPaths,
 } from '../../storage/git.js';
@@ -1690,7 +1689,20 @@ function detectChangesBase(
   cwd: string,
   execFileSync: typeof import('node:child_process').execFileSync,
 ): string {
-  if (getCurrentCommit(cwd)) return 'HEAD';
+  // `--verify` reads HEAD as a revision only, never as a file with that name.
+  try {
+    execFileSync('git', ['rev-parse', '--verify', '--quiet', 'HEAD'], {
+      cwd,
+      encoding: 'utf-8',
+      maxBuffer: 1024 * 1024,
+      timeout: 15_000,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    return 'HEAD';
+  } catch {
+    // No commit yet, or a ref Git cannot read.
+  }
   try {
     // Fails when Git cannot read the branch ref, so only a branch without commits goes on.
     execFileSync('git', ['symbolic-ref', '--quiet', 'HEAD'], {
@@ -1744,7 +1756,7 @@ function detectChangesDiffArgs(selection: DetectChangesSelection, base = 'HEAD')
     case 'staged':
       return [...args, '--staged', '-U0'];
     case 'all':
-      return [...args, base, '-U0'];
+      return [...args, '-U0', base, '--'];
     case 'compare':
       return [...args, '-U0', '--end-of-options', selection.baseRef, '--'];
     case 'unstaged':
