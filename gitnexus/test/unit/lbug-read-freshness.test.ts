@@ -120,6 +120,37 @@ describe('withLbugDb read freshness', () => {
     (await tryWrite()).release();
   });
 
+  it.each(['gitnexus.json', 'meta.json'])(
+    'keeps the open connection while %s cannot be read',
+    async (name) => {
+      await read(noop);
+      await fs.writeFile(path.join(root, name), '{ "incrementalInProgress": {');
+      await fs.writeFile(dbPath, 'half written');
+      await read(noop);
+      expect(native.open).toHaveBeenCalledTimes(1);
+
+      await writeMeta({});
+      await read(noop);
+      expect(native.open).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('follows a rewrite on a read-only mount, where no lock file can be made', async () => {
+    vi.resetModules();
+    vi.doMock('../../src/storage/analysis-slot-lock.js', () => ({
+      acquireAnalysisSlotLock: async () => ({ lockFree: true, release: () => {} }),
+    }));
+    try {
+      adapter = await import('../../src/core/lbug/lbug-adapter.js');
+      await read(noop);
+      await fs.writeFile(dbPath, 'second index');
+      await read(noop);
+      expect(native.open).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.doUnmock('../../src/storage/analysis-slot-lock.js');
+    }
+  });
+
   it('keeps the open connection while the file is missing', async () => {
     await read(noop);
     await fs.rm(dbPath);

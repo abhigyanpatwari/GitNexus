@@ -16,7 +16,12 @@ import { type DbIdentity, dbIdentityChanged, statDbIdentity } from './db-identit
 import { isWalDriverActive } from './wal-driver-state.js';
 import { KnowledgeGraph } from '../graph/types.js';
 import { acquireAnalysisSlotLock } from '../../storage/analysis-slot-lock.js';
-import { loadMeta, type ContentRetention } from '../../storage/repo-meta.js';
+import {
+  INDEX_METADATA_FILE,
+  LEGACY_METADATA_FILE,
+  loadMeta,
+  type ContentRetention,
+} from '../../storage/repo-meta.js';
 import { allowsFtsCrashWalPark, hasRecoveredInPlaceFtsAbort } from '../search/fts-crash-marker.js';
 import {
   NODE_TABLES,
@@ -840,6 +845,19 @@ export const initLbug = async (dbPath: string, options: LbugInitOptions = {}) =>
 const readIdentities = new WeakMap<lbug.Connection, DbIdentity | null>();
 
 /**
+ * Whether the last in-place write of the index did not finish. Metadata that is
+ * there but cannot be read may hide that. Without any, as next to a shared
+ * commit graph, nothing writes in place.
+ */
+const mayBeHalfWritten = async (directory: string): Promise<boolean> => {
+  const meta = await loadMeta(directory);
+  if (meta) return Boolean(meta.incrementalInProgress);
+  return [INDEX_METADATA_FILE, LEGACY_METADATA_FILE].some((name) =>
+    existsSync(path.join(directory, name)),
+  );
+};
+
+/**
  * Open `dbPath` for reading, replacing a connection whose file another process
  * has rewritten since (#4874). Call it under the session lock: no query is
  * running then, so closing the old connection is safe.
@@ -865,13 +883,15 @@ const openForReading = async (dbPath: string, skipFts?: boolean): Promise<void> 
     identity &&
     (!readIdentities.has(conn) || dbIdentityChanged(readIdentities.get(conn) ?? null, identity));
   // A failed attempt must not fail the read: the open connection still works.
+  // A read-only mount gives a `lockFree` handle, but only when no writer's lock
+  // file is there. Go on with it: such a server must follow rewrites as well.
   const lock = outdated
     ? await acquireAnalysisSlotLock(directory, { timeoutMs: 1, sweep: false }).catch(
         () => undefined,
       )
     : undefined;
   try {
-    if (lock && !(await loadMeta(directory))?.incrementalInProgress) {
+    if (lock && !(await mayBeHalfWritten(directory))) {
       await safeClose();
       resetOpenConnectionState();
     }
