@@ -88,5 +88,58 @@ describe('scanCSharpProject with a mixed-case source extension', () => {
   it('keeps a scan of lowercase extensions complete', async () => {
     const result = await scan({ 'Program.cs': 'namespace Seen { }', 'App.csproj': '<Project />' });
     expect(result.truncated).toBe(false);
+    expect(result.omittedProjects).toEqual([]);
   });
+});
+
+describe('scanCSharpProject with an omitted project file', () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const scan = async (files: Record<string, string>) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-csharp-scan-'));
+    dirs.push(dir);
+    for (const [name, text] of Object.entries(files)) {
+      const full = path.join(dir, name);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, text);
+    }
+    return { dir, result: await scanCSharpProject(dir) };
+  };
+  const oversized = (body: string) =>
+    `<Project Sdk="Microsoft.NET.Sdk">\n<!--${'x'.repeat(4 * 1024 * 1024 + 64)}-->\n${body}\n</Project>\n`;
+
+  it('reports an oversized project file without marking the namespace scan truncated', async () => {
+    const { result } = await scan({
+      'P1/P1.csproj': oversized('<PropertyGroup><TargetFramework>net11.0</TargetFramework></PropertyGroup>'),
+      'P1/Program.cs': 'namespace Seen { }',
+    });
+    expect(result.configs).toEqual([]);
+    expect(result.omittedProjects).toEqual(['P1/P1.csproj']);
+    expect(result.projectScanTruncated).toBe(true);
+    expect(result.truncated).toBe(false);
+    expect(result.declaredNamespaces.has('Seen')).toBe(true);
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'reports an unreadable project file without marking the namespace scan truncated',
+    async () => {
+      const { dir, result: ignored } = await scan({
+        'App/App.csproj': '<Project Sdk="Microsoft.NET.Sdk" />',
+        'App/Program.cs': 'namespace Seen { }',
+      });
+      void ignored;
+      fs.chmodSync(path.join(dir, 'App/App.csproj'), 0);
+      try {
+        const result = await scanCSharpProject(dir);
+        expect(result.configs).toEqual([]);
+        expect(result.omittedProjects).toEqual(['App/App.csproj']);
+        expect(result.projectScanTruncated).toBe(true);
+        expect(result.truncated).toBe(false);
+      } finally {
+        fs.chmodSync(path.join(dir, 'App/App.csproj'), 0o644);
+      }
+    },
+  );
 });

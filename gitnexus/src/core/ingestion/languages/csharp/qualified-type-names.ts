@@ -841,7 +841,9 @@ class CsharpConstructorNames {
   >();
   private readonly genericTypeNames = new WeakMap<Compilation, Set<string>>();
   /** A file whose project membership is unknown may declare any type a lookup misses. */
-  private readonly unknownMembership: boolean;
+  private unknownMembership: boolean;
+  /** True when some file's owners() result is undefined, so a miss cannot be trusted. */
+  private unknownFileOwners = false;
   private inheritance?: ReturnType<typeof inheritedTypeNames>;
 
   constructor(
@@ -868,7 +870,10 @@ class CsharpConstructorNames {
           this.topLevelTypes.add(scope.def.nodeId);
       }
       const owners = this.ownersOf(file.filePath);
-      if (!owners) this.unknownMembership = true;
+      if (!owners) {
+        this.unknownMembership = true;
+        this.unknownFileOwners = true;
+      }
       for (const owner of owners ?? []) this.add(owner, scopes, file);
     }
     this.sourcesUnknown ||= this.unknownMembership;
@@ -1118,12 +1123,26 @@ class CsharpConstructorNames {
 
   private knownOwners(file: string): readonly Project[] | undefined {
     const owners = this.ownersOf(file);
-    if (
-      !owners?.length ||
-      owners.some((owner) => owner !== undefined && this.projects?.inputsUnknown(owner))
-    )
+    if (!owners?.length) return undefined;
+    if (owners.some((owner) => owner !== undefined && this.projects?.inputsUnknown(owner))) {
+      // An unreadable manifest still leaves same-project sources visible. Other unknown
+      // inputs can add a referenced type, so those lookups defer.
+      if (
+        owners.every(
+          (owner) =>
+            owner === undefined || this.projects?.inputsUnreadableOnly?.(owner) === true,
+        )
+      )
+        return owners;
       return undefined;
+    }
     return owners;
+  }
+
+  private unreadableCompilation(owners: readonly Project[]): boolean {
+    return owners.every(
+      (owner) => owner !== undefined && this.projects?.inputsUnreadableOnly?.(owner) === true,
+    );
   }
 
   /**
@@ -1231,7 +1250,20 @@ class CsharpConstructorNames {
       if (bare && !bound?.viaStaticImport) return undefined;
       if (bound?.types) types.set(bound.types.map((def) => def.nodeId).join('|'), bound.types);
     }
-    return types.size === 0 && this.unknownMembership ? undefined : [...types.values()];
+    if (types.size === 0) {
+      const callerKnown = owners.every(
+        (owner) => owner === undefined || this.projects?.inputsUnknown(owner) !== true,
+      );
+      if (this.unreadableCompilation(owners)) return [];
+      if (
+        !this.unknownFileOwners &&
+        callerKnown &&
+        (this.projects?.opaque !== true || this.projects.unreadableOnly === true)
+      )
+        return [];
+      if (this.unknownMembership) return undefined;
+    }
+    return [...types.values()];
   }
 
   /** A constructed list is invariant. Give its argument a declaration identity

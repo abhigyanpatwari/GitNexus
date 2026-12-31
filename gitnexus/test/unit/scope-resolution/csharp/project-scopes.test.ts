@@ -389,7 +389,7 @@ describe('C# constructor compilation scope', () => {
           '<Project><ItemGroup><Compile Include="a.cs"/></ItemGroup></Project>',
         'P/P.csproj': '',
       },
-      true,
+      false,
     ],
     [
       'a Directory.Build.targets that turns the default items off',
@@ -398,7 +398,7 @@ describe('C# constructor compilation scope', () => {
           '<Project><PropertyGroup><EnableDefaultCompileItems>false</EnableDefaultCompileItems></PropertyGroup></Project>',
         'P/P.csproj': '',
       },
-      true,
+      false,
     ],
     [
       'a Directory.Build.props that imports another file',
@@ -476,14 +476,6 @@ describe('C# constructor compilation scope', () => {
   it.each<[string, Record<string, string>]>([
     ['an import without an SDK', { 'P/P.csproj': '<Import Project="../x.props"/>' }],
     [
-      'a Directory.Build.targets that turns the default items off',
-      {
-        'P/Directory.Build.targets':
-          '<Project><PropertyGroup><EnableDefaultCompileItems>false</EnableDefaultCompileItems></PropertyGroup></Project>',
-        'P/P.csproj': '',
-      },
-    ],
-    [
       'a project without an SDK that imports its targets',
       { 'P/P.csproj': '<Project><Import Project="$(MSBuildToolsPath)/Microsoft.CSharp.targets"/>' },
     ],
@@ -495,6 +487,35 @@ describe('C# constructor compilation scope', () => {
     });
     expect(scope.owners('P/Default.cs')).toBeUndefined();
     expectIds(scope.owners('P/Listed.cs'), ['P/P.csproj']);
+  });
+
+  it('drops default membership when Directory.Build.targets turns the default items off', async () => {
+    const scope = await projects({
+      'P/Directory.Build.targets':
+        '<Project><PropertyGroup><EnableDefaultCompileItems>false</EnableDefaultCompileItems></PropertyGroup></Project>',
+      'P/P.csproj': '<ItemGroup><Compile Include="Listed.cs"/></ItemGroup>',
+    });
+    expectIds(scope.owners('P/Default.cs'), []);
+    expectIds(scope.owners('P/Listed.cs'), ['P/P.csproj']);
+  });
+
+  it('evaluates Directory.Build.props that compile named files and leave the rest out', async () => {
+    const scope = await projects({
+      'App/Directory.Build.props': `<Project>
+        <PropertyGroup><EnableDefaultCompileItems>false</EnableDefaultCompileItems></PropertyGroup>
+        <ItemGroup>
+          <Compile Include="$(MSBuildProjectDirectory)/Probe.cs" />
+          <Compile Include="$(MSBuildThisFileDirectory)../Shared/Widget.cs" />
+        </ItemGroup>
+      </Project>`,
+      'App/App.csproj': '<ItemGroup><ProjectReference Include="../Lib/Lib.csproj"/></ItemGroup>',
+      'Lib/Lib.csproj': '',
+    });
+    expect(scope.opaque).toBe(false);
+    expectIds(scope.owners('App/Skipped.cs'), []);
+    expectIds(scope.owners('App/Probe.cs'), ['App/App.csproj']);
+    expectIds(scope.owners('Shared/Widget.cs'), ['App/App.csproj']);
+    expectIds(scope.owners('Lib/Widget.cs'), ['Lib/Lib.csproj']);
   });
 
   it('reports unknown inputs for an opaque project and for every project that reaches it', async () => {
@@ -522,6 +543,18 @@ describe('C# constructor compilation scope', () => {
     expectIds(scope.owners('P/Default.cs'), ['P/P.csproj']);
   });
 
+  it('treats a nearer empty Directory.Build.props as an empty import, not unknown usings', async () => {
+    await fs.writeFile(
+      path.join(root, 'Directory.Build.props'),
+      '<Project><ItemGroup><Using Include="Vendor.Proto" /></ItemGroup></Project>',
+    );
+    await fs.mkdir(path.join(root, 'src'), { recursive: true });
+    await fs.writeFile(path.join(root, 'src', 'Directory.Build.props'), '<Project/>');
+    const scope = await projects({ 'src/App/App.csproj': '' });
+    expect(scope.opaque).toBe(false);
+    expect(scope.globalUsings(id('src/App/App.csproj'))).toEqual([]);
+  });
+
   it('reports opaque when the shared scan was truncated, even without projects', async () => {
     expect((await projects({ 'P/P.csproj': '' }, { truncated: true })).opaque).toBe(true);
     const empty = await loadCsharpConstructorProjects(root, [], true);
@@ -543,5 +576,27 @@ describe('C# constructor compilation scope', () => {
   it('reports opaque for a Directory.Build file that cannot be read', async () => {
     await fs.mkdir(path.join(root, 'P', 'Directory.Build.props'), { recursive: true });
     expect((await projects({ 'P/P.csproj': '' })).opaque).toBe(true);
+  });
+
+  it('assigns same-project files when omitted project files cannot be read', async () => {
+    const pad = `<!--${'x'.repeat(4 * 1024 * 1024 + 64)}-->`;
+    await fs.mkdir(path.join(root, 'P1'), { recursive: true });
+    await fs.mkdir(path.join(root, 'P2'), { recursive: true });
+    await fs.writeFile(
+      path.join(root, 'P1', 'P1.csproj'),
+      `<Project Sdk="Microsoft.NET.Sdk">${pad}</Project>`,
+    );
+    await fs.writeFile(
+      path.join(root, 'P2', 'P2.csproj'),
+      `<Project Sdk="Microsoft.NET.Sdk">${pad}</Project>`,
+    );
+    const scope = await loadCsharpConstructorProjects(root, [], true, undefined, [
+      'P1/P1.csproj',
+      'P2/P2.csproj',
+    ]);
+    expect(scope?.opaque).toBe(true);
+    expectIds(scope?.owners('P1/Probe.cs'), ['P1/P1.csproj']);
+    expectIds(scope?.owners('P2/Widget.cs'), ['P2/P2.csproj']);
+    expect(scope?.inputsUnreadableOnly?.('P1/P1.csproj')).toBe(true);
   });
 });

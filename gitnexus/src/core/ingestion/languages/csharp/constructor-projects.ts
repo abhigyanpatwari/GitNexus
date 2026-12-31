@@ -19,6 +19,11 @@ export interface CsharpConstructorProjects {
   owners(filePath: string): readonly string[] | undefined;
   /** True when some project's source set cannot be read from its manifest, so any file may belong to it. */
   readonly opaque: boolean;
+  /**
+   * True when `opaque` is only because one or more project files could not be read.
+   * Same-project lookup can still refuse a miss without pooling other projects.
+   */
+  readonly unreadableOnly?: boolean;
   /** Referenced projects exposed under this compiler reference alias, excluding the compiling project. */
   references(owner: string, alias: string): ReadonlySet<string>;
   /**
@@ -26,6 +31,12 @@ export interface CsharpConstructorProjects {
    * compilation can then gain or lose a type, so nothing looked up from it is certain.
    */
   inputsUnknown(owner: string): boolean;
+  /**
+   * True when the only unknown inputs of this project and its references are unreadable
+   * manifests. Same-project source lookup can still run; a miss must not fall back to
+   * another project's type.
+   */
+  inputsUnreadableOnly?(owner: string): boolean;
   /** SDK imports, or undefined when MSBuild or unscanned sources may supply others. */
   globalUsings(owner: string): BuildUsings;
 }
@@ -49,8 +60,11 @@ interface ProjectManifest {
   references: ProjectReference[];
   /** The manifest uses a form this reader does not model, so it may compile or reference more. */
   opaque: boolean;
+  /** The project file could not be read, so membership is unknown. */
+  unreadable: boolean;
   transitive: boolean;
   resolved: Map<string, ReadonlySet<string>>;
+  parsed?: XmlItem;
 }
 
 const noProjects: ReadonlySet<string> = new Set();
@@ -91,6 +105,7 @@ function emptyManifest(): ProjectManifest {
     usings: undefined,
     references: [],
     opaque: false,
+    unreadable: false,
     transitive: false,
     resolved: new Map(),
   };
@@ -421,14 +436,19 @@ async function readManifest(root: string, project: string): Promise<ProjectManif
   const manifest = emptyManifest();
   try {
     const text = await readManifestText(path.join(root, project));
-    if (text === undefined) return manifest;
+    if (text === undefined) {
+      manifest.unreadable = true;
+      return manifest;
+    }
     // eslint-disable-next-line gitnexus/require-safe-parse -- This parser reads MSBuild XML.
     const parsed = xml().parse(text, true).Project;
-    if (typeof parsed === 'object' && parsed !== null)
+    if (typeof parsed === 'object' && parsed !== null) {
+      manifest.parsed = parsed;
       fillManifest(root, project, manifest, parsed);
-    else manifest.defaults = undefined;
+    } else manifest.defaults = undefined;
   } catch {
     manifest.defaults = undefined;
+    manifest.unreadable = true;
     manifest.files.clear();
     manifest.removed.length = 0;
     manifest.references.length = 0;
@@ -481,16 +501,118 @@ const importedCompileInputs = /Compile|EnableDefault|ProjectReference|<Import\b/
 interface DirectoryBuildFile {
   readonly mayCompile: boolean;
   readonly usings: BuildUsings;
+  readonly parsed?: XmlItem;
 }
 
-function directoryBuildUsings(text: string): BuildUsings {
+function parseDirectoryBuild(text: string): XmlItem | undefined {
   try {
     // eslint-disable-next-line gitnexus/require-safe-parse -- This parser reads MSBuild XML.
     const project = xml().parse(text, true).Project;
-    return project === undefined ? undefined : readBuildUsings(project, false);
+    if (project === undefined) return undefined;
+    // `<Project/>` parses as a scalar. It is still an empty project, not an unreadable one.
+    return typeof project === 'object' && project !== null ? project : {};
   } catch {
     return undefined;
   }
+}
+
+function directoryBuildUsings(parsed: XmlItem | undefined): BuildUsings {
+  return parsed === undefined ? undefined : readBuildUsings(parsed, false);
+}
+
+/** Repository-relative directory with the trailing slash MSBuild directory properties carry. */
+function directoryBuildPrefix(dir: string): string {
+  return dir + '/';
+}
+
+/**
+ * Expand the two reserved directory properties; any other computed value stays unknown.
+ * MSBuild evaluates a Directory.Build include in the project context, so a literal path is
+ * relative to the project directory. The reserved properties name a repository directory,
+ * including the repository root, and the result is returned project-relative.
+ */
+function expandDirectoryBuildPath(
+  value: string,
+  project: string,
+  buildFile: string,
+): string | undefined {
+  const projectDir = path.posix.dirname(project);
+  const thisDir = path.posix.dirname(buildFile);
+  const trimmed = value.trim().replaceAll('\\', '/');
+  const rooted = /\$\((?:MSBuildProjectDirectory|MSBuildThisFileDirectory)\)/i.test(trimmed);
+  const expanded = trimmed.replace(
+    /\$\((?:MSBuildProjectDirectory|MSBuildThisFileDirectory)\)/gi,
+    (token) =>
+      /MSBuildThisFileDirectory/i.test(token)
+        ? directoryBuildPrefix(thisDir)
+        : directoryBuildPrefix(projectDir),
+  );
+  if (computedValue.test(expanded) || globCharacters.test(expanded)) return undefined;
+  const fromRoot =
+    rooted || projectDir === '.' ? expanded : path.posix.join(projectDir, expanded);
+  const repoRelative = path.posix.normalize(fromRoot);
+  if (repoRelative.startsWith('../') || path.posix.isAbsolute(repoRelative)) return undefined;
+  return projectDir === '.' ? repoRelative : path.posix.relative(projectDir, repoRelative);
+}
+
+function directoryBuildModel(parsed: XmlItem): boolean {
+  if (parsed.Import || parsed.ImportGroup || parsed.ItemDefinitionGroup || parsed.ProjectReference)
+    return false;
+  if (items(parsed.ItemGroup).some((group) => group.ProjectReference || '@Condition' in group))
+    return false;
+  if (items(parsed.PropertyGroup).some((group) => '@Condition' in group)) return false;
+  for (const group of items(parsed.ItemGroup)) {
+    for (const item of items(group.Compile)) {
+      if ('@Condition' in item || '@Exclude' in item) return false;
+      const included = '@Include' in item;
+      if (!included && !('@Remove' in item)) continue;
+      const source =
+        item[included ? '@Include' : '@Remove'] ?? item[included ? 'Include' : 'Remove'];
+      if (typeof source !== 'string') return false;
+    }
+  }
+  return true;
+}
+
+function applyDirectoryBuildFile(
+  root: string,
+  project: string,
+  manifest: ProjectManifest,
+  buildFile: string,
+  parsed: XmlItem,
+): boolean {
+  if (!directoryBuildModel(parsed)) return false;
+  for (const group of items(parsed.ItemGroup)) {
+    for (const item of items(group.Compile)) {
+      const included = '@Include' in item;
+      if (!included && !('@Remove' in item)) continue;
+      const source =
+        item[included ? '@Include' : '@Remove'] ?? item[included ? 'Include' : 'Remove'];
+      if (typeof source !== 'string') return false;
+      for (const value of source.split(';').filter((part) => part.trim())) {
+        const expanded = expandDirectoryBuildPath(value, project, buildFile);
+        if (expanded === undefined) return false;
+        applyCompileValue(root, project, manifest, expanded, {
+          included,
+          conditional: false,
+        });
+      }
+    }
+  }
+  return true;
+}
+
+function directoryBuildDefaults(
+  project: XmlItem,
+  props: XmlItem | undefined,
+  targets: XmlItem | undefined,
+): boolean | undefined {
+  if (!usesSdk(project)) return false;
+  return defaultCompileItems([
+    ...items(props?.PropertyGroup),
+    ...items(project.PropertyGroup),
+    ...items(targets?.PropertyGroup),
+  ]);
 }
 
 /** Missing files allow the upward search to continue. An unreadable file can hide any inputs. */
@@ -507,8 +629,9 @@ async function readDirectoryBuildFile(
     }
     const text = await readManifestText(absolute);
     if (text !== undefined) {
-      const usings = unmodelledUsingFiles.has(name) ? undefined : directoryBuildUsings(text);
-      return { mayCompile: importedCompileInputs.test(text), usings };
+      const parsed = unmodelledUsingFiles.has(name) ? undefined : parseDirectoryBuild(text);
+      const usings = unmodelledUsingFiles.has(name) ? undefined : directoryBuildUsings(parsed);
+      return { mayCompile: importedCompileInputs.test(text), usings, parsed };
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
@@ -572,17 +695,65 @@ async function markImportedCompileInputs(
   const outside = new Set(propsFiles.filter((_, i) => hasOutside[i]));
   for (const [project, manifest] of manifests) {
     const ancestors = propsFilesFor(project);
-    // Keep the existing conservative membership evidence for qualified constructor resolution.
-    if (ancestors.some((file) => found.get(file)?.mayCompile)) markImportedInputs(manifest);
+    const propsFile = ancestors.find(
+      (file) => path.posix.basename(file) === 'Directory.Build.props' && found.get(file),
+    );
+    const targetsFile = ancestors.find(
+      (file) => path.posix.basename(file) === 'Directory.Build.targets' && found.get(file),
+    );
+    const props = propsFile ? found.get(propsFile) : undefined;
+    const targets = targetsFile ? found.get(targetsFile) : undefined;
+    const compileImports = [propsFile, targetsFile].filter(
+      (file) => file !== undefined && found.get(file)?.mayCompile,
+    );
+    const evaluated =
+      compileImports.length > 0 &&
+      manifest.parsed !== undefined &&
+      !manifest.unreadable &&
+      !manifest.opaque &&
+      compileImports.every((file) => {
+        const parsed = found.get(file!)?.parsed;
+        return parsed !== undefined && directoryBuildModel(parsed);
+      });
+    if (evaluated && manifest.parsed) {
+      manifest.files.clear();
+      manifest.removed.length = 0;
+      manifest.defaults = directoryBuildDefaults(manifest.parsed, props?.parsed, targets?.parsed);
+      const propsApplied =
+        !propsFile ||
+        !props?.mayCompile ||
+        applyDirectoryBuildFile(root, project, manifest, propsFile, props.parsed!);
+      readCompileItems(root, project, manifest, items(manifest.parsed.ItemGroup));
+      const targetsApplied =
+        !targetsFile ||
+        !targets?.mayCompile ||
+        applyDirectoryBuildFile(root, project, manifest, targetsFile, targets.parsed!);
+      if (!propsApplied || !targetsApplied) markImportedInputs(manifest);
+    } else if (ancestors.some((file) => found.get(file)?.mayCompile)) {
+      markImportedInputs(manifest);
+    }
     const imports = directoryImports(ancestors, found, outside);
     manifest.usings = manifest.usings && imports && [...manifest.usings, ...imports];
   }
 }
 
+function omittedProjectDirs(root: string, omittedProjects: readonly string[]): string[] {
+  return omittedProjects.map((project) => repoPath(root, path.posix.dirname(project)));
+}
+
 /** Read only manifest directories found by the shared project/namespace scan, in bounded waves. */
-async function readProjects(root: string, configs: readonly CSharpProjectConfig[]) {
+async function readProjects(
+  root: string,
+  configs: readonly CSharpProjectConfig[],
+  omittedProjects: readonly string[] = [],
+) {
   xml(); // Fail here on a broken install. The readers below treat an error as an unreadable file.
-  const dirs = [...new Set(configs.map(({ projectDir }) => repoPath(root, projectDir)))];
+  const dirs = [
+    ...new Set([
+      ...configs.map(({ projectDir }) => repoPath(root, projectDir)),
+      ...omittedProjectDirs(root, omittedProjects),
+    ]),
+  ];
   const listings = await mapConcurrent(dirs, (dir) => projectsIn(root, dir), {
     concurrency: READ_CONCURRENCY,
   });
@@ -649,6 +820,19 @@ function candidateProjects(
   return candidates;
 }
 
+function projectDirectory(project: string): string {
+  return path.posix.dirname(project);
+}
+
+function fileUnderProject(file: string, project: string): boolean {
+  const directory = projectDirectory(project);
+  return directory === '.' || file === directory || file.startsWith(directory + '/');
+}
+
+function sortProjects(projects: readonly string[]): string[] {
+  return [...projects].sort((a, b) => Number(a > b) - Number(a < b));
+}
+
 /** Every project that certainly compiles the file; undefined when a candidate's membership is unknown. */
 function compilingProjects(
   file: string,
@@ -657,29 +841,49 @@ function compilingProjects(
   linked: Map<string, Set<string>>,
 ): readonly string[] | undefined {
   const found: string[] = [];
+  const provisional: string[] = [];
+  let unknownReadable = false;
   for (const project of candidateProjects(file, directories, linked)) {
-    const included = membership(manifests.get(project), file);
-    if (included === undefined) return undefined;
-    if (included) found.push(project);
+    const manifest = manifests.get(project);
+    if (manifest?.unreadable) {
+      if (fileUnderProject(file, project)) provisional.push(project);
+      continue;
+    }
+    const included = membership(manifest, file);
+    if (included === undefined) unknownReadable = true;
+    else if (included) found.push(project);
   }
-  return found.sort((a, b) => Number(a > b) - Number(a < b));
+  if (unknownReadable) return undefined;
+  if (found.length > 0) return sortProjects(found);
+  return sortProjects(provisional);
 }
 
 /** Whether the project, or any project it reaches through references, has inputs its manifest does not show. */
+function unknownInputKind(
+  manifests: Map<string, ProjectManifest>,
+  owner: string,
+  includeBuildImports = false,
+): 'none' | 'unreadable' | 'other' {
+  const reached = new Set([owner]);
+  let unreadable = false;
+  for (const project of reached) {
+    const manifest = manifests.get(project);
+    if (!manifest) return 'other';
+    if (manifest.unreadable) unreadable = true;
+    else if (manifest.opaque || manifest.defaults === undefined) return 'other';
+    // NuGet buildTransitive assets can contribute Using items to a referencing compilation.
+    if (includeBuildImports && !manifest.usings) return 'other';
+    for (const ref of manifest.references) reached.add(ref.target);
+  }
+  return unreadable ? 'unreadable' : 'none';
+}
+
 function hasUnknownInputs(
   manifests: Map<string, ProjectManifest>,
   owner: string,
   includeBuildImports = false,
 ): boolean {
-  const reached = new Set([owner]);
-  for (const project of reached) {
-    const manifest = manifests.get(project);
-    if (!manifest || manifest.opaque || manifest.defaults === undefined) return true;
-    // NuGet buildTransitive assets can contribute Using items to a referencing compilation.
-    if (includeBuildImports && !manifest.usings) return true;
-    for (const ref of manifest.references) reached.add(ref.target);
-  }
-  return false;
+  return unknownInputKind(manifests, owner, includeBuildImports) !== 'none';
 }
 
 /** SDK transitive references get the global alias even across aliased edges. */
@@ -722,14 +926,31 @@ export async function loadCsharpConstructorProjects(
   configs: readonly CSharpProjectConfig[],
   scanTruncated = false,
   scannedSources?: Pick<ReadonlySet<string>, 'has'>,
+  omittedProjects: readonly string[] = [],
+  namespaceTruncated = scanTruncated,
 ): Promise<CsharpConstructorProjects | undefined> {
-  if (configs.length === 0 && !scanTruncated) return undefined;
-  const { directories, manifests, complete } = await readProjects(root, configs);
+  if (configs.length === 0 && omittedProjects.length === 0 && !scanTruncated) return undefined;
+  const { directories, manifests, complete } = await readProjects(root, configs, omittedProjects);
+  const unknownManifest = [...manifests.values()].some(
+    (manifest) => manifest.opaque || manifest.defaults === undefined,
+  );
+  const unreadableOnly =
+    !unknownManifest ||
+    [...manifests.values()].every(
+      (manifest) => manifest.unreadable || (!manifest.opaque && manifest.defaults !== undefined),
+    );
   const opaque =
     scanTruncated ||
     !complete ||
     referencesUnscannedProject(manifests) ||
-    [...manifests.values()].some((manifest) => manifest.opaque || manifest.defaults === undefined);
+    unknownManifest;
+  const explainedByUnreadable =
+    opaque &&
+    unreadableOnly &&
+    complete &&
+    !referencesUnscannedProject(manifests) &&
+    [...manifests.values()].some((manifest) => manifest.unreadable) &&
+    !namespaceTruncated;
   const linked = linkFiles(manifests);
   if (scannedSources) dropUsingsOutsideScan(manifests, scannedSources);
   const owned = new Map<string, readonly string[] | undefined>();
@@ -737,6 +958,7 @@ export async function loadCsharpConstructorProjects(
   const usings = new Map<string, BuildUsings>();
   return {
     opaque,
+    unreadableOnly: explainedByUnreadable,
     *resolutionSettings() {
       for (const [name, project] of sortedEntries(manifests)) {
         yield [
@@ -744,6 +966,7 @@ export async function loadCsharpConstructorProjects(
           name,
           project.defaults,
           project.opaque,
+          project.unreadable,
           project.transitive,
           project.usings,
           project.references,
@@ -762,6 +985,9 @@ export async function loadCsharpConstructorProjects(
     inputsUnknown(owner) {
       if (!unknownInputs.has(owner)) unknownInputs.set(owner, hasUnknownInputs(manifests, owner));
       return unknownInputs.get(owner) === true;
+    },
+    inputsUnreadableOnly(owner) {
+      return unknownInputKind(manifests, owner) === 'unreadable';
     },
     owners(filePath) {
       const file = repoPath(root, filePath);

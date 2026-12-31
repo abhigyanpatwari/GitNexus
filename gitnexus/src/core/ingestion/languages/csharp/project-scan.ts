@@ -46,6 +46,8 @@ export interface CSharpProjectScan {
   readonly truncated: boolean;
   /** Files or directories that could hide compiler inputs from constructor lookup. */
   readonly projectScanTruncated: boolean;
+  /** Project files the root-namespace scan omitted because they were unreadable or over the cap. */
+  readonly omittedProjects: readonly string[];
 }
 
 /** Project a workspace scan into the namespace evidence used by import resolution. */
@@ -87,11 +89,13 @@ export const CSHARP_ROOT_NAMESPACE_RE = /<RootNamespace>([^<]+)<\/RootNamespace>
  */
 export async function scanCSharpProject(repoRoot: string): Promise<CSharpProjectScan> {
   const configs: CSharpProjectConfig[] = [];
+  const omittedProjects: string[] = [];
   const sources = new Map<string, SourceUsingEvidence>();
   const declaredNamespaces = new Set<string>();
   const rootNamespaces = new Set<string>();
   const queue = [{ dir: repoRoot, depth: 0 }];
   let projectScanTruncated = false;
+  let namespaceScanIncomplete = false;
   let incompleteNamespaces = false;
   let unknownSources = false;
   // Directories are visited breadth-first and strictly in order: `configs` and the shared
@@ -101,6 +105,7 @@ export async function scanCSharpProject(repoRoot: string): Promise<CSharpProject
     for (let i = 0; i < queue.length; i++) {
       if (i >= CSHARP_SCAN_MAX_DIRS) {
         projectScanTruncated = true;
+        namespaceScanIncomplete = true;
         return;
       }
       yield queue[i];
@@ -113,12 +118,14 @@ export async function scanCSharpProject(repoRoot: string): Promise<CSharpProject
       (name) => readCsprojConfig(path.join(dir, name), name, repoRoot, dir),
       { concurrency: CSHARP_SCAN_READ_CONCURRENCY },
     );
-    for (const config of results) {
+    results.forEach((config, index) => {
       if (config) {
         configs.push(config);
         rootNamespaces.add(config.rootNamespace);
+        return;
       }
-    }
+      omittedProjects.push(repoPath(repoRoot, path.join(dir, listing.projects[index]!)));
+    });
     const reads = await mapConcurrent(
       listing.sources,
       (file) => collectDeclaredNamespaces(file, declaredNamespaces, rootNamespaces),
@@ -133,19 +140,29 @@ export async function scanCSharpProject(repoRoot: string): Promise<CSharpProject
     });
     const missingConfig = results.some((value) => !value);
     unknownSources ||= listing.unknownSources || missingConfig;
+    namespaceScanIncomplete ||= listing.incomplete || reads.includes(undefined);
     projectScanTruncated ||= listing.incomplete || missingConfig || reads.includes(undefined);
     incompleteNamespaces ||= reads.includes('partial-namespace');
   });
-  const truncated = projectScanTruncated || incompleteNamespaces;
+  // An omitted .csproj leaves constructor lookup without that project's inputs, but the
+  // `.cs` namespace scan can still be complete. Using resolution must not fail the #1881
+  // gate open solely because a project file could not be read.
+  const truncated = namespaceScanIncomplete || incompleteNamespaces;
   if (truncated) {
     const causes = [];
-    if (projectScanTruncated)
+    if (namespaceScanIncomplete)
       causes.push(
         `directory or depth limit (${CSHARP_SCAN_MAX_DIRS} directories, ${CSHARP_SCAN_MAX_DEPTH} levels) or an unreadable or skipped input`,
       );
     if (incompleteNamespaces) causes.push('a namespace declaration could not be fully parsed');
     logger.warn(
       `[csharp] namespace scan of ${repoRoot} truncated (${causes.join(', ')}). The #1881 suffix fallback may allow unmatched usings. Known external roots remain gated.`,
+    );
+  } else if (omittedProjects.length > 0) {
+    logger.warn(
+      `[csharp] omitted ${omittedProjects.length} unreadable or oversized project file${
+        omittedProjects.length === 1 ? '' : 's'
+      } under ${repoRoot}. Constructor lookup will not pool those compilations.`,
     );
   }
   return {
@@ -155,6 +172,7 @@ export async function scanCSharpProject(repoRoot: string): Promise<CSharpProject
     rootNamespaces,
     truncated,
     projectScanTruncated,
+    omittedProjects,
   };
 }
 
