@@ -59,14 +59,12 @@ def read_member(tar, item, dest):
     finally:
         if f:
             f.close()
-    if dest:
-        dest.chmod(0o600 | (item.mode & 0o100))
     return reader.hash.hexdigest()
 
 
 def read_archive(tar, destination):
     names, aliases, manifest = {}, set(), None
-    times = {}
+    metadata = {}
     for item in tar:
         if manifest is not None:
             raise ValueError("Unexpected member")
@@ -77,15 +75,17 @@ def read_archive(tar, destination):
         dest = None
         if destination:
             path = destination.joinpath(*rel.parts[1:])
-            times[path] = int(Decimal(item.pax_headers.get("mtime", str(item.mtime))).scaleb(9))
+            modified = int(Decimal(item.pax_headers.get("mtime", str(item.mtime))).scaleb(9))
+            metadata[path] = modified, item.mode & 0o700
             if len(rel.parts) > 1:
                 dest = path
         names[item.name] = read_member(tar, item, dest)
     if not manifest or names.get("data", False) is not None or manifest["members"] != names:
         raise ValueError("Manifest verification failed")
-    # Reapply directory times after all children have been created.
-    for path, timestamp in reversed(times.items()):
+    # Keep only original owner permissions. Finalize children before their parent.
+    for path, (timestamp, mode) in reversed(metadata.items()):
         os.utime(path, ns=(timestamp, timestamp), follow_symlinks=False)
+        path.chmod(mode)
     return manifest
 
 
@@ -145,6 +145,14 @@ def archive(base, item, stream):
             json.dump(manifest, f)
             f.flush()
             os.fsync(f.fileno())
+        # Persist the names of both files and the new folder before issuing a receipt.
+        with archive_root(folder) as directory:
+            os.fsync(directory)
+            parent = os.open("..", os.O_RDONLY | os.O_DIRECTORY, dir_fd=directory)
+            try:
+                os.fsync(parent)
+            finally:
+                os.close(parent)
         return folder
     except BaseException:
         # Only our private partial transfer. Never remove the source on this path.
@@ -204,7 +212,12 @@ def restore(folder, dest):
     if not dest.name or ".." in dest.parts:
         raise ValueError("Choose a fresh recovery directory")
     parent = owned_directory(dest.parent)
-    fresh = parent / dest.name
+    canonical = os.path.realpath(parent / dest.name)
+    if not canonical.startswith(str(parent) + os.sep) or canonical != str(parent / dest.name):
+        raise ValueError("Recovery must stay directly under the approved parent")
+    fresh = Path(canonical)
+    if os.path.lexists(fresh):
+        raise FileExistsError("Choose a new recovery directory")
     expected = verified_copy(folder)
     # Publish only a fully verified tree. A failure cleans the private staging
     # directory, leaving the requested recovery path available for a retry.
@@ -214,10 +227,12 @@ def restore(folder, dest):
         if verified_copy(folder, recovered) != expected:
             raise ValueError("Archive changed during recovery")
         fresh.mkdir(mode=0o700, exist_ok=False)
+        reserved = fresh.lstat()
         try:
             recovered.rename(fresh)
         except OSError:
-            fresh.rmdir()
+            if os.path.lexists(fresh) and os.path.samestat(reserved, fresh.lstat()):
+                fresh.rmdir()
             raise
 
 

@@ -60,9 +60,9 @@ python3 -B "$bridge" plan --finished-run "$job" --archive "$copy" > "$review/pla
 python3 -B "$bridge" --archive-to "$mac_folder" apply "$review/plan.json" --approve "$reviewed_id"
 ```
 
-The transfer streams directly into a new private Mac directory. Keep `copy.tar.gz` and `manifest.json` together. The manifest records the original absolute path, fingerprint, members and SHA-256 file hashes. The bridge reads back the gzip stream, checks its integrity, names and contents, and rechecks the source before removal. Missing verification, changed identity or activity means keep the original. Record every verified archive path even when a later step fails.
+The transfer streams directly into a new private Mac directory. Keep `copy.tar.gz` and `manifest.json` together. The manifest records the original absolute path, fingerprint, members and SHA-256 file hashes. The bridge reads back the gzip stream, checks names and contents, syncs the files and both directories and rechecks the source before removal. Keep copies with hard links, incomplete verification, changed identity or activity. Record every verified archive path even when a later step fails.
 
-For recovery, supply the original private archive directory (mode 0700) and a **nonexistent** destination under a private folder. Keep the two archive files private (mode 0600). Recovery restores file and directory modification times. No Docker access is needed. Review recovered contents before copying anything back.
+For recovery, supply the original private archive directory (mode 0700) and a **nonexistent** destination under a private folder. Keep the two archive files private (mode 0600). Recovery restores file and directory modification times and owner permissions, including read-only restrictions. No Docker access is needed. Review recovered contents before copying anything back.
 
 ```sh
 python3 -B "$bridge" restore "$archive_directory" "$fresh_directory"

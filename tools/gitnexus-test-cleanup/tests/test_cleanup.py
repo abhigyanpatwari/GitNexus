@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -19,6 +20,7 @@ import offload as mac
 import probe as p
 
 SYSTEM_PIDS = p.pids
+SYSTEM_MEMORY = p.memory
 
 
 class Fixture(unittest.TestCase):
@@ -38,6 +40,7 @@ class Fixture(unittest.TestCase):
         self.enter(patch.object(c, "NPX", self.base / ".npm/_npx"))
         self.visible = []
         self.enter(patch.object(p, "pids", return_value=self.visible))
+        self.enter(patch.object(p, "memory", return_value={"oom_kill": 0, "group": [1, 1]}))
         self.git("init", "-q")
         self.git("add", "package.json", "gitnexus/package.json")
         self.git("-c", "user.email=tests@invalid", "-c", "user.name=fixture", "commit", "-qm", "base")
@@ -92,6 +95,31 @@ class Fixture(unittest.TestCase):
         self.cache.mkdir()
         self.assertEqual(self.apply(review)["removed_bytes"], 0)
         self.assertTrue(self.cache.exists())
+
+    def test_partial_unlink_even_if_no_blocks_reclaimed(self):
+        unlink = os.unlink
+        calls = []
+        def stop_second(name, **kwargs):
+            if calls:
+                raise OSError("busy")
+            unlink(name, **kwargs)
+            calls.append(name)
+        for kind in ("empty", "hardlink"):
+            calls.clear()
+            cache = self.make(kind + "/node-compile-cache")
+            other = cache / "aaaaabbb"
+            if kind == "empty":
+                (cache / "01b65814").write_bytes(b"")
+                other.touch()
+            else:
+                os.link(cache / "01b65814", other)
+            review = self.plan(cache)
+            with patch.object(os, "unlink", stop_second):
+                result = self.apply(review)["results"][0]
+            self.assertEqual(result["result"], "partial")
+            self.assertEqual(result["removed_names"], 1)
+            self.assertEqual(result["removed_bytes"], 0)
+            self.assertEqual(len(list(cache.iterdir())), 1)
 
     def test_no_provenance_bad_approval_recent_and_edited_plan(self):
         self.assertEqual(c.plan(self.target, [self.cache])["items"][0]["action"], "keep")
@@ -278,6 +306,44 @@ sys.stdin.read()
         mac.restore(folder, dest)
         return dest
 
+    def test_archive_keeps_hard_linked_copies(self):
+        src = self.make("src")
+        os.link(src / "data", src / "shared")
+        review = self.plan(src, archive=[src])
+        self.assertEqual(review["items"][0]["action"], "keep")
+        self.assertIn("hard link", review["items"][0]["reason"])
+        self.assertFalse(self.apply(review)["results"])
+        self.assertTrue((src / "data").samefile(src / "shared"))
+
+    def test_recovery_keeps_owner_write_restrictions(self):
+        src = self.make("src")
+        (src / "data").chmod(0o444)
+        script = src / "runner"
+        script.touch()
+        script.chmod(0o555)
+        dest = self.recover_copy(src)
+        self.assertEqual(stat.S_IMODE((dest / "data").stat().st_mode), 0o400)
+        self.assertEqual(stat.S_IMODE((dest / "runner").stat().st_mode), 0o500)
+
+    def test_archive_requires_syncing_both_directories(self):
+        src = self.make("src")
+        review = self.plan(src, archive=[src])
+        synced = []
+        def sync(fd):
+            st = os.fstat(fd)
+            if stat.S_ISDIR(st.st_mode):
+                synced.append(st.st_ino)
+                if len(synced) == 2:
+                    raise OSError("parent directory sync failed")
+        with patch.object(os, "fsync", sync), self.assertRaises(OSError):
+            self.recover_copy(src)
+        self.assertEqual(len(synced), 2)
+        self.assertEqual(synced[-1], self.base.stat().st_ino)
+        self.assertNotEqual(*synced)
+        self.assertEqual(self.apply(review)["removed_bytes"], 0)
+        self.assertTrue((src / "data").exists())
+        self.assertFalse(list(self.base.glob("gitnexus-offload-*")))
+
     def test_copy_with_names_sorting_before_dot(self):
         src = self.make("src")
         (src / "-result").write_text("kept")
@@ -351,6 +417,27 @@ sys.stdin.read()
         self.assertTrue((folder / "data").is_file())
         self.assertFalse(dest.exists())
 
+    def test_recovery_refuses_redirects_and_preserves_replaced_reservation(self):
+        import receiver
+        destination = self.base / "recover here"
+        destination.symlink_to(self.repo)
+        with patch.object(receiver, "verified_copy", return_value={}):
+            with self.assertRaises(ValueError):
+                mac.restore(self.root, destination)
+            self.assertTrue(destination.is_symlink())
+            destination.unlink()
+            with patch.object(Path, "rename", side_effect=OSError), self.assertRaises(OSError):
+                mac.restore(self.root, destination)
+            self.assertFalse(destination.exists())
+            def replace_then_fail(*args):
+                os.rename(destination, self.base / "reserved")
+                destination.mkdir()
+                raise OSError("replaced")
+            with patch.object(Path, "rename", replace_then_fail), self.assertRaises(OSError):
+                mac.restore(self.root, destination)
+            self.assertTrue(destination.is_dir())
+        self.assertTrue((self.repo / "package.json").is_file())
+
     def test_failed_archive_keeps_original(self):
         src = self.make("src")
         review = self.plan(src, archive=[src])
@@ -416,12 +503,12 @@ sys.stdin.read()
         (mount / "memory.events").write_text("oom_kill 42\n")
         with patch.object(p, "PROC", proc), \
                 patch.object(p, "mounts", return_value={mount: ("3", "cgroup2", "/pool")}):
-            result = p.memory()
+            result = SYSTEM_MEMORY()
             self.assertEqual(result["oom_kill"], 9)
             self.assertEqual(result["cgroup_current"], 400)
             self.assertEqual(result["cgroup_max"], 500)
             (job / "cgroup.procs").write_text("")
-            self.assertIsNone(p.memory()["oom_kill"])
+            self.assertIsNone(SYSTEM_MEMORY()["oom_kill"])
         for after in (None, 1, 4):
             counters = [{"oom_kill": 4, "group": [1, 1]}, {"oom_kill": after, "group": [1, 2]}]
             with patch.object(p, "memory", side_effect=counters):

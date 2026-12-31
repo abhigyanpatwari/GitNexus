@@ -186,6 +186,8 @@ def protected_name(name, kind):
 def blocked(entries, kind, cache, path, repo):
     for rel, stamp in entries.items():
         name = Path(rel).name
+        if kind == "legacy" and not cache and stat.S_ISREG(stamp[4]) and stamp[5] > 1:
+            return "archive cannot preserve hard links"
         if reason := protected_name(name, kind):
             return reason
         if name == "SKILL.md" and (
@@ -449,14 +451,16 @@ def drop(parent, name, rel, entries, unlinked, removed):
             if p.stamp(os.stat(name, dir_fd=parent, follow_symlinks=False))[:2] != expected[:2]:
                 raise ValueError("Directory replaced")
             os.rmdir(name, dir_fd=parent)
+            removed["names"] += 1
         finally:
             os.close(fd)
     else:
         os.unlink(name, dir_fd=parent)
+        removed["names"] += 1
         unlinked[expected[:2]] += 1
         if st.st_nlink > 1:
             return
-    removed[0] += expected[-1]
+    removed["bytes"] += expected[-1]
 
 
 def remove_exact(path, entries, removed):
@@ -492,7 +496,7 @@ def neighbours(target, paths, finished):
 def apply_one(target, plan, item, receipts, instant):
     path = p.absolute(item["path"])
     row = {"path": str(path), "result": "skipped", "reason": "missing, changed, busy or unsafe"}
-    removed = [0]
+    removed = {"names": 0, "bytes": 0}
     try:
         if item["action"] == "archive" and receipts.get(str(path)) != item["fingerprint"]:
             raise RecheckFailed("verified Mac archive missing")
@@ -502,9 +506,9 @@ def apply_one(target, plan, item, receipts, instant):
     except RecheckFailed as exc:
         row["reason"] = str(exc)
     except ERRORS:
-        if removed[0]:
+        if removed["names"]:
             row.update(result="partial", reason="stopped during removal, inspect remaining files")
-    row["removed_bytes"] = removed[0]
+    row.update(removed_bytes=removed["bytes"], removed_names=removed["names"])
     return row
 
 
