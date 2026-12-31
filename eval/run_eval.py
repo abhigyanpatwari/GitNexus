@@ -392,10 +392,14 @@ def matrix(
     output: str = typer.Option(str(DEFAULT_OUTPUT_DIR), "-o", "--output", help="Output directory"),
     redo: bool = typer.Option(False, "--redo", help="Redo existing instances"),
 ):
-    """Run the full evaluation matrix: all models x all modes."""
+    """Run each model/mode pair once in first-seen order, even with --redo."""
     models = [name.strip() for option in models for name in option.split(",")]
     if any(not name for name in models):
         raise typer.BadParameter("Empty model name in list", param_hint="--models")
+
+    # Each pair owns one run directory and one entry in the matrix summary.
+    models = list(dict.fromkeys(models))
+    modes = list(dict.fromkeys(modes))
 
     output_dir = Path(output)
     instances = load_instances(subset, split, slice_spec, filter_spec)

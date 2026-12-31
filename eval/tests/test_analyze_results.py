@@ -4,6 +4,7 @@ import json
 from unittest.mock import Mock
 
 import pytest
+from rich.console import Console
 from typer.testing import CliRunner
 
 from analysis import analyze_results
@@ -128,3 +129,37 @@ def test_empty_summary_still_emits_valid_exports(tmp_path):
     assert json.loads(as_json.stdout) == {}
     (header,) = csv.reader(io.StringIO(as_csv.stdout))
     assert header[:3] == ["run_id", "model", "mode"]
+
+
+@pytest.mark.parametrize(
+    "baseline, native, expected",
+    [
+        ([(0.0008, 1), (0, 0)], [(0.0016, 2), (0, 0)], "cost +100.0%, calls +100.0%"),
+        ([(0.0008, 1), (0, 0)], [(0.0004, 0), (0, 0)], "cost -50.0%, calls -100.0%"),
+        ([(0, 4), (0, 0)], [(1, 2), (0, 0)], "cost n/a, calls -50.0%"),
+        ([(1, 0), (0, 0)], [(2, 1), (0, 0)], "cost +100.0%, calls n/a"),
+        pytest.param(
+            [(0.0008, 1), (0, 0)],
+            [(0.0008, 1)],
+            "cost +100.0%, calls +100.0%",
+            id="equal-totals-different-averages",
+        ),
+    ],
+)
+def test_compare_modes_uses_actual_baseline_averages(tmp_path, monkeypatch, baseline, native, expected):
+    monkeypatch.setattr(analyze_results, "console", Console(width=120, color_system=None))
+    for mode, measurements in [("baseline", baseline), ("native", native)]:
+        run = tmp_path / f"demo_{mode}"
+        run.mkdir()
+        results = [
+            {"instance_id": str(i), "cost": cost, "n_calls": calls}
+            for i, (cost, calls) in enumerate(measurements)
+        ]
+        preds = {result["instance_id"]: {} for result in results}
+        (run / "preds.json").write_text(json.dumps(preds))
+        (run / "summary.json").write_text(json.dumps({"results": results}))
+
+    result = CliRunner().invoke(analyze_results.app, ["compare-modes", str(tmp_path), "-m", "demo"])
+
+    assert result.exit_code == 0, result.output
+    assert f"native vs baseline: {expected}" in result.stdout

@@ -247,6 +247,15 @@ def summary(
     renderers[format](all_metrics)
 
 
+def _format_delta(value: float, baseline: float) -> str:
+    """Show a relative change only when the baseline defines a percentage."""
+    if baseline == 0:
+        return "n/a"
+    delta = (value - baseline) / baseline * 100
+    color = "green" if delta < 0 else "red"
+    return f"[{color}]{delta:+.1f}%[/{color}]"
+
+
 @app.command()
 def compare_modes(
     results_dir: str = typer.Argument(..., help="Path to results directory"),
@@ -322,20 +331,9 @@ def compare_modes(
         for mode in mode_order:
             if mode == "baseline":
                 continue
-            mode_cost = metrics[mode]["avg_cost"]
-            mode_calls = metrics[mode]["avg_api_calls"]
-
-            cost_delta = ((mode_cost - baseline_cost) / max(baseline_cost, 0.001)) * 100
-            calls_delta = ((mode_calls - baseline_calls) / max(baseline_calls, 1)) * 100
-
-            cost_str = f"{cost_delta:+.1f}%"
-            calls_str = f"{calls_delta:+.1f}%"
-
-            # Color-code: negative is good (cheaper/fewer calls)
-            cost_color = "green" if cost_delta < 0 else "red"
-            calls_color = "green" if calls_delta < 0 else "red"
-
-            console.print(f"  {mode} vs baseline: cost [{cost_color}]{cost_str}[/{cost_color}], calls [{calls_color}]{calls_str}[/{calls_color}]")
+            cost = _format_delta(metrics[mode]["avg_cost"], baseline_cost)
+            calls = _format_delta(metrics[mode]["avg_api_calls"], baseline_calls)
+            console.print(f"  {mode} vs baseline: cost {cost}, calls {calls}")
 
     console.print(table)
 
