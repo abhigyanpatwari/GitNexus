@@ -7,6 +7,7 @@ import { createSemanticModel } from '../../../src/core/ingestion/model/semantic-
 import { mergeChunkResults } from '../../../src/core/ingestion/parsing-processor.js';
 import {
   buildGraphNodeLookup,
+  exactPositionKey,
   qualifiedKey,
   simpleKey,
 } from '../../../src/core/ingestion/scope-resolution/graph-bridge/node-lookup.js';
@@ -43,6 +44,47 @@ describe('graph identifier disambiguator parsing', () => {
     graph.addNode({ id, label, properties: { name: qualified, filePath, startLine: 0 } });
     expect(buildGraphNodeLookup(graph).get(qualifiedKey(filePath, label, qualified))).toBe(id);
   });
+});
+
+describe('ambiguous parameter shapes without a source position', () => {
+  it.each(['Method', 'Function'] as const)(
+    'refuses the weaker type key for %s overloads',
+    (type) => {
+      const file = 'overloads.cpp';
+      const name = type === 'Method' ? 'Owner.choose' : 'choose';
+      const classes = [
+        { base: 'T', cv: 'none', indirection: 'lvalue-ref', pointerDepth: 0 },
+      ] as const;
+      const graph = createKnowledgeGraph();
+      for (const [index, suffix] of ['first', 'second'].entries()) {
+        graph.addNode({
+          id: `${type}:${file}:${name}#1~${suffix}`,
+          label: type,
+          properties: {
+            filePath: file,
+            name: 'choose',
+            startLine: index,
+            parameterTypes: ['T'],
+            parameterTypeClasses: classes,
+          },
+        });
+      }
+      const lookup = buildGraphNodeLookup(graph);
+      expect(lookup.get(qualifiedKey(file, type, name + '~T'))).toBeTruthy();
+      expect(
+        resolveDefGraphId(
+          file,
+          {
+            type,
+            qualifiedName: name,
+            parameterTypes: ['T'],
+            parameterTypeClasses: classes,
+          },
+          lookup,
+        ),
+      ).toBeUndefined();
+    },
+  );
 });
 
 interface Candidate {
@@ -270,6 +312,99 @@ describe('resolveDefGraphId memo', () => {
   afterEach(() => {
     if (previousMemoEnv === undefined) delete process.env[MEMO_ENV];
     else process.env[MEMO_ENV] = previousMemoEnv;
+  });
+
+  it('keeps overloads with the same parameter types and different reference shapes distinct', () => {
+    const filePath = 'overloads.hpp';
+    const def = { type: 'Function', qualifiedName: 'pick', parameterTypes: ['T'] } as const;
+    const lvalue = { base: 'T', cv: 'none', indirection: 'lvalue-ref', pointerDepth: 0 } as const;
+    const rvalue = { ...lvalue, indirection: 'rvalue-ref' } as const;
+    const lookup = new Map([
+      [qualifiedKey(filePath, 'Function', 'pick~shape:T:none:lvalue-ref:0'), 'lvalue-overload'],
+      [qualifiedKey(filePath, 'Function', 'pick~shape:T:none:rvalue-ref:0'), 'rvalue-overload'],
+    ]);
+
+    expect(resolveDefGraphId(filePath, { ...def, parameterTypeClasses: [lvalue] }, lookup)).toBe(
+      'lvalue-overload',
+    );
+    expect(resolveDefGraphId(filePath, { ...def, parameterTypeClasses: [rvalue] }, lookup)).toBe(
+      'rvalue-overload',
+    );
+  });
+
+  it('rechecks the file and overload when a definition is reused', () => {
+    const def = { type: 'Function' as const, qualifiedName: 'pick', parameterTypes: ['int'] };
+    const lookup = new Map([
+      [qualifiedKey(FILE, 'Function', 'pick~int'), 'first'],
+      [qualifiedKey(FILE, 'Function', 'pick~string'), 'second'],
+      [qualifiedKey('other.ts', 'Function', 'pick~string'), 'other'],
+    ]);
+
+    expect(resolveDefGraphId(FILE, def, lookup)).toBe('first');
+    def.parameterTypes[0] = 'string';
+    expect(resolveDefGraphId(FILE, def, lookup)).toBe('second');
+    expect(resolveDefGraphId('other.ts', def, lookup)).toBe('other');
+  });
+
+  it.each([
+    ['Function', 'parameterTypes'],
+    ['Class', 'templateArguments'],
+  ] as const)(
+    'distinguishes an empty %s argument list from one unnamed argument',
+    (type, field) => {
+      const args: string[] = [];
+      const def = { type, qualifiedName: 'pick', [field]: args };
+      const lookup = new Map([
+        [qualifiedKey(FILE, type, 'pick'), 'plain'],
+        [qualifiedKey(FILE, type, 'pick~'), 'tagged'],
+      ]);
+
+      expect(resolveDefGraphId(FILE, def, lookup)).toBe('plain');
+      args.push('');
+      expect(resolveDefGraphId(FILE, def, lookup)).toBe('tagged');
+    },
+  );
+
+  it('rechecks overload priority when a constraint is explicitly set to null', () => {
+    const def = { type: 'Function' as const, qualifiedName: 'pick', parameterTypes: ['T'] };
+    const lookup = new Map([
+      [qualifiedKey(FILE, 'Function', 'pick'), 'plain'],
+      [qualifiedKey(FILE, 'Function', 'pick~T'), 'typed'],
+    ]);
+
+    expect(resolveDefGraphId(FILE, def, lookup)).toBe('typed');
+    Object.assign(def, { templateConstraints: null });
+    const cached = resolveDefGraphId(FILE, def, lookup);
+    process.env[MEMO_ENV] = '0';
+    expect(cached).toBe(resolveDefGraphId(FILE, def, new Map(lookup)));
+  });
+
+  it('searches every time for a lookup first used while the memo is off', () => {
+    const def = { type: 'Function' as const, qualifiedName: 'pick' };
+    const counted = countingLookup(new Map([[qualifiedKey(FILE, 'Function', 'pick'), 'plain']]));
+    process.env[MEMO_ENV] = '0';
+
+    expect(resolveDefGraphId(FILE, def, counted.lookup)).toBe('plain');
+    const once = counted.gets();
+    expect(resolveDefGraphId(FILE, def, counted.lookup)).toBe('plain');
+    expect(counted.gets()).toBe(once * 2);
+  });
+
+  it('caches a miss until the declaration position changes in place', () => {
+    const def = {
+      type: 'Method' as const,
+      qualifiedName: 'Service.save',
+      graphPosition: { startLine: 11, startCol: 0 },
+    };
+    const counted = countingLookup(new Map([[exactPositionKey(FILE, 'Method', 10, 4), 'save']]));
+
+    expect(resolveDefGraphId(FILE, def, counted.lookup)).toBeUndefined();
+    const getsAfterMiss = counted.gets();
+    expect(getsAfterMiss).toBeGreaterThan(0);
+    expect(resolveDefGraphId(FILE, def, counted.lookup)).toBeUndefined();
+    expect(counted.gets()).toBe(getsAfterMiss);
+    def.graphPosition.startCol = 4;
+    expect(resolveDefGraphId(FILE, def, counted.lookup)).toBe('save');
   });
 
   it('returns the same id on a repeated lookup and does not leak across rebuilt lookups', () => {

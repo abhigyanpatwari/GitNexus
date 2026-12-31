@@ -237,8 +237,9 @@ function buildMethod(
   context: MethodExtractorContext,
   config: MethodExtractionConfig,
 ): MethodInfo | null {
-  const name = config.extractName(node);
-  if (!name) return null;
+  const name =
+    config.extractLiteralName?.(node, context.filePath) ?? (config.extractName(node) || undefined);
+  if (name === undefined) return null;
 
   const isAbstract = config.isAbstract(node, ownerNode);
   let isFinal = config.isFinal(node);
@@ -250,12 +251,15 @@ function buildMethod(
   const isStatic =
     (config.staticOwnerTypes?.has(ownerNode.type) ?? false) ||
     config.isStatic(node, context.filePath);
+  const parameters = config.extractParameters(node, context.filePath);
+  const graphIdSuffix = config.extractGraphIdSuffix?.(node, parameters.length);
 
   return {
     name,
+    ...(graphIdSuffix === undefined ? {} : { graphIdSuffix }),
     receiverType: config.extractReceiverType?.(node, context.filePath) ?? null,
     returnType: config.extractReturnType(node) ?? null,
-    parameters: config.extractParameters(node, context.filePath),
+    parameters,
     visibility: config.extractVisibility(node),
     isStatic,
     isAbstract,

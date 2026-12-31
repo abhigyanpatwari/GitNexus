@@ -23,7 +23,10 @@ import {
   goMergeBindings,
   goReceiverBinding,
 } from '../../../../src/core/ingestion/languages/go/index.js';
-import { detectGoInterfaceImplementations } from '../../../../src/core/ingestion/languages/go/interface-impls.js';
+import {
+  detectGoInterfaceImplementations,
+  goValueMethodSetContains,
+} from '../../../../src/core/ingestion/languages/go/interface-impls.js';
 import { populateGoOwners } from '../../../../src/core/ingestion/languages/go/method-owners.js';
 
 describe('Go arity compatibility', () => {
@@ -417,6 +420,65 @@ describe('Go structural interface detection', () => {
     expect(implIds(result, iface.nodeId)).toBeUndefined();
   });
 
+  it.each([
+    ['func(func(x int))', 'func(func(int))', true],
+    ['func(func(x, y int))', 'func(func(int, int))', true],
+    ['func([]func(x int) (v string))', 'func([]func(int) string)', true],
+    ['func(func(x int))', 'func(func(string))', false],
+    ['func(func(x ...int))', 'func(func([]int))', false],
+    ['...func(x int)', '...func(int)', true],
+    ['...func(x int)', 'func(int)', false],
+    ['func(x int) ()', 'func(int)', true],
+  ] as const)('compares nested callbacks %s and %s by type', (expected, actual, fits) => {
+    const iface = goDef('iface:Worker', 'Interface', 'Worker');
+    const impl = goDef('struct:Task', 'Struct', 'Task');
+    const method = (owner: SymbolDefinition, param: string) =>
+      goDef(owner.nodeId + '.Do', 'Method', owner.qualifiedName + '.Do', owner.nodeId, {
+        parameterCount: 1,
+        requiredParameterCount: 1,
+        parameterTypes: [param],
+      });
+    const defs = [iface, impl, method(iface, expected), method(impl, actual)];
+    const result = detectGoInterfaceImplementations(
+      parsedGoDefs(defs),
+      scopeIndexes(defs),
+      {} as any,
+    );
+    expect(implIds(result, iface.nodeId)).toEqual(fits ? [impl.nodeId] : undefined);
+  });
+
+  it('substitutes a generic interface in both a callback parameter and a result list', () => {
+    const iface = {
+      ...goDef('iface:Worker', 'Interface', 'Worker'),
+      goTypeParameters: ['T'],
+    };
+    const impl = goDef('struct:Task', 'Struct', 'Task');
+    const defs = [
+      iface,
+      impl,
+      goDef('iface:Worker.Do', 'Method', 'Worker.Do', iface.nodeId, {
+        parameterCount: 1,
+        requiredParameterCount: 1,
+        parameterTypes: ['func(x T)'],
+        returnType: '(func(y T), bool)',
+      }),
+      goDef('struct:Task.Do', 'Method', 'Task.Do', impl.nodeId, {
+        parameterCount: 1,
+        requiredParameterCount: 1,
+        parameterTypes: ['func(int)'],
+        returnType: '(func(int), bool)',
+      }),
+      goDef('func:Use', 'Function', 'Use', undefined, { parameterTypes: ['Worker[int]'] }),
+    ];
+    const scopes = [scope('module' as ScopeId, 'Module', defs)];
+    const result = detectGoInterfaceImplementations(
+      parsedGoDefs(defs, { scopes }),
+      scopeIndexes(defs, scopes),
+      {} as any,
+    );
+    expect(implIds(result, iface.nodeId)).toEqual([impl.nodeId]);
+  });
+
   it('preserves Go parameter type shape when checking signatures', () => {
     const iface = goDef('iface:Repository', 'Interface', 'Repository');
     const struct = goDef('struct:BadRepository', 'Struct', 'BadRepository');
@@ -694,45 +756,55 @@ describe('Go structural interface detection', () => {
     expect(implIds(result, reader.nodeId)).toEqual([base.nodeId]);
   });
 
-  it('does not use ambiguous promoted embedded struct methods for interface matching', () => {
-    const reader = goDef('iface:Reader', 'Interface', 'Reader');
-    const baseA = goDef('struct:BaseA', 'Struct', 'BaseA');
-    const baseB = goDef('struct:BaseB', 'Struct', 'BaseB');
-    const file = goDef('struct:File', 'Struct', 'File');
-    const readerRead = goDef('iface:Reader.Read', 'Method', 'Reader.Read', reader.nodeId, {
-      parameterCount: 0,
-      requiredParameterCount: 0,
-      returnType: 'error',
-    });
-    const baseARead = goDef('struct:BaseA.Read', 'Method', 'BaseA.Read', baseA.nodeId, {
-      parameterCount: 0,
-      requiredParameterCount: 0,
-      returnType: 'error',
-    });
-    const baseBRead = goDef('struct:BaseB.Read', 'Method', 'BaseB.Read', baseB.nodeId, {
-      parameterCount: 0,
-      requiredParameterCount: 0,
-      returnType: 'error',
-    });
-    const defs = [reader, baseA, baseB, file, readerRead, baseARead, baseBRead];
-    const scopes = [
-      scope('scope:module', 'Module', []),
-      scope('scope:BaseA', 'Class', [baseA], 'scope:module', 1),
-      scope('scope:BaseB', 'Class', [baseB], 'scope:module', 2),
-      scope('scope:File', 'Class', [file], 'scope:module', 3),
-    ];
+  it.each(['Method', 'Property'] as const)(
+    'rejects a promoted method competing with an embedded %s at the same depth',
+    (kind) => {
+      const reader = goDef('iface:Reader', 'Interface', 'Reader');
+      const baseA = goDef('struct:BaseA', 'Struct', 'BaseA');
+      const baseB = goDef('struct:BaseB', 'Struct', 'BaseB');
+      const file = goDef('struct:File', 'Struct', 'File');
+      const readerRead = goDef('iface:Reader.Read', 'Method', 'Reader.Read', reader.nodeId, {
+        parameterCount: 0,
+        requiredParameterCount: 0,
+        returnType: 'error',
+      });
+      const baseARead = goDef('struct:BaseA.Read', 'Method', 'BaseA.Read', baseA.nodeId, {
+        parameterCount: 0,
+        requiredParameterCount: 0,
+        returnType: 'error',
+      });
+      const baseBRead = goDef('struct:BaseB.Read', kind, 'BaseB.Read', baseB.nodeId, {
+        parameterCount: 0,
+        requiredParameterCount: 0,
+        returnType: 'error',
+      });
+      const defs = [reader, baseA, baseB, file, readerRead, baseARead, baseBRead];
+      const scopes = [
+        scope('scope:module', 'Module', []),
+        scope('scope:BaseA', 'Class', [baseA], 'scope:module', 1),
+        scope('scope:BaseB', 'Class', [baseB, baseBRead], 'scope:module', 2),
+        scope('scope:File', 'Class', [file], 'scope:module', 3),
+      ];
 
-    const result = detectGoInterfaceImplementations(
-      parsedGoDefs(defs, {
-        scopes,
-        referenceSites: [inheritsSite('BaseA', 'scope:File'), inheritsSite('BaseB', 'scope:File')],
-      }),
-      scopeIndexes(defs, scopes),
-      {} as any,
-    );
+      const indexes = scopeIndexes(defs, scopes);
+      const result = detectGoInterfaceImplementations(
+        parsedGoDefs(defs, {
+          scopes,
+          referenceSites: [
+            inheritsSite('BaseA', 'scope:File'),
+            inheritsSite('BaseB', 'scope:File'),
+          ],
+        }),
+        indexes,
+        {} as any,
+      );
 
-    expect(implIds(result, reader.nodeId)).toEqual([baseA.nodeId, baseB.nodeId]);
-  });
+      expect(implIds(result, reader.nodeId)).toEqual(
+        kind === 'Property' ? [baseA.nodeId] : [baseA.nodeId, baseB.nodeId],
+      );
+      expect(goValueMethodSetContains(indexes, file, baseARead)).toBe(false);
+    },
+  );
 
   it('uses the shallowest promoted embedded struct method when deeper methods share the name', () => {
     const reader = goDef('iface:Reader', 'Interface', 'Reader');

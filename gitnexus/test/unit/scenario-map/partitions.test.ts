@@ -6,7 +6,15 @@
  * copied into a prepared package.
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -184,7 +192,9 @@ describe('copyBuildOutput', () => {
   });
 
   it('gives inventory guards a private index without sharing Git configuration or writes', () => {
-    const base = mkdtempSync(path.join(os.tmpdir(), 'scenario-map-git-inventory-'));
+    // realpath: on macOS os.tmpdir() is a /var symlink to /private/var, and the
+    // prepared index path is compared after Git canonicalizes it.
+    const base = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'scenario-map-git-inventory-')));
     temps.push(base);
     const checkout = path.join(base, 'checkout');
     const prepared = path.join(base, 'prepared');
@@ -206,6 +216,11 @@ describe('copyBuildOutput', () => {
       git(checkout, 'ls-files', '--stage', '--', 'gitnexus/case.ts', 'public-manifest.json'),
     );
     expect(git(prepared, 'remote')).toBe('');
+    expect(git(prepared, 'rev-list', '--count', 'HEAD')).toBe('1');
+    expect(git(prepared, 'show', 'HEAD:gitnexus/case.ts')).toBe('export const value = 1;');
+    expect(git(prepared, 'grep', '--cached', '-l', 'value = 1')).toBe('gitnexus/case.ts');
+    const privateBlob = git(checkout, 'rev-parse', ':.env');
+    expect(() => git(prepared, 'cat-file', '-e', privateBlob)).toThrow();
     expect(existsSync(path.join(prepared, '.env'))).toBe(false);
     expect(readFileSync(path.join(prepared, 'public-manifest.json'), 'utf8')).toBe('{}');
     expect(readFileSync(path.join(prepared, 'gitnexus', 'case.ts'), 'utf8')).toContain('value = 2');

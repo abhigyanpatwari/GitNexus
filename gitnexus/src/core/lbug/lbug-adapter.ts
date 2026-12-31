@@ -8,9 +8,9 @@ import path from 'path';
 import lbug from '@ladybugdb/core';
 import { closeQueryResults } from './query-result-utils.js';
 import { chunk } from '../../lib/utils.js';
-import { warnIfQueryTextUnbounded } from './query-batch.js';
-import { escapeCypherString } from './cypher-escape.js';
-import { MODULE_MEMBERSHIP_REASON } from '../graph/edge-reasons.js';
+import { LBUG_QUERY_BATCH_SIZE, warnIfQueryTextUnbounded } from './query-batch.js';
+import { escapeCypherString } from 'gitnexus-shared';
+import { GLOBAL_NAME_FALLBACK_REASON, MODULE_MEMBERSHIP_REASON } from '../graph/edge-reasons.js';
 import { withConnLock } from './conn-lock.js';
 import { isWalDriverActive } from './wal-driver-state.js';
 import { KnowledgeGraph } from '../graph/types.js';
@@ -33,6 +33,7 @@ import {
 // measured figures live in #2802; they were environment-bound, this is not.
 import { streamAllCSVsToDisk, type StreamedCSVResult } from './csv-generator.js';
 import type { GraphEmitManifest } from './graph-emit-sink.js';
+import { getNodeTableColumnNames } from './node-table-layout.js';
 import type { PdgEmitManifest } from './pdg-emit-sink.js';
 import { PDG_EDGE_TYPES } from './pdg-emit-sink.js';
 import { getNodeLabel as deriveNodeLabel, type WriteStreamFactory } from './rel-pair-routing.js';
@@ -68,6 +69,8 @@ import {
   isWalCorruptionError,
   throwIfStorageVersionMismatch,
   bufferPoolExhaustionRemedy,
+  withReadBufferPoolRemedy,
+  withWritableRecoveryPoolContext,
   openLbugConnection,
   sleep,
   toNativeSafePath,
@@ -714,7 +717,7 @@ const recoverReadOnlyViaWritableOpen = async (
           ' or re-run `gitnexus analyze` on a writable filesystem to rebuild the index.',
       );
     }
-    throw openErr;
+    throw withWritableRecoveryPoolContext(openErr);
   }
   let missingShadowError: unknown;
   let probeSucceeded = false;
@@ -733,7 +736,7 @@ const recoverReadOnlyViaWritableOpen = async (
     if (!probeSucceeded && isMissingShadowSidecarError(err)) {
       missingShadowError = err;
     } else {
-      throw err;
+      throw withWritableRecoveryPoolContext(err);
     }
   } finally {
     await closeLbugConnection(writable);
@@ -859,7 +862,10 @@ export const withLbugDb = async <T>(
       // reopen cycle would only add 4-5s of tail latency without changing
       // the outcome (both layers consult the same isDbBusyError matcher).
       if (!isDbBusyError(err) || isOpenRetryExhausted(err) || attempt === DB_LOCK_RETRY_ATTEMPTS) {
-        throw err;
+        // Read-only opens here are hintless. Exhaustion in writable recovery
+        // or a separately reserved vector pool comes back marked so the
+        // reader-pool remedy is not attached.
+        throw readOnly ? withReadBufferPoolRemedy(err) : err;
       }
       // Close stale connection inside the session lock to prevent race conditions
       // with concurrent operations that might acquire the lock between cleanup steps
@@ -1180,6 +1186,26 @@ const throwIfFtsIndexInconsistent = (error: unknown, context?: string): void => 
   );
 };
 
+// LadybugDB 0.22 can deadlock while bulk-building a string primary-key index
+// for node COPY or the FTS term dictionary (LadybugDB/ladybug#1669). The caller
+// owns the connection lock until the operation drains and the setting is restored.
+const withSingleExecutionThread = async (
+  c: lbug.Connection,
+  operation: () => Promise<void>,
+): Promise<void> => {
+  const [setting] = await readQueryRows(await c.query("CALL CURRENT_SETTING('threads') RETURN *"));
+  const previousThreads = Number(setting?.threads);
+  if (!Number.isSafeInteger(previousThreads) || previousThreads < 1) {
+    throw new Error('Cannot read the LadybugDB thread count before building a string index.');
+  }
+  c.setMaxNumThreadForExec(1);
+  try {
+    await operation();
+  } finally {
+    c.setMaxNumThreadForExec(previousThreads);
+  }
+};
+
 /**
  * Run a COPY, retrying once with IGNORE_ERRORS=true (which skips row-level
  * errors) on a recoverable first failure. Buffer exhaustion and FTS inconsistency
@@ -1192,10 +1218,15 @@ const copyCsvWithRetry = async (
   targetConn: lbug.Connection,
   copyQuery: string,
   onError: (retryErr: unknown) => void,
-  expectedRows?: number,
+  nodeImport?: { expectedRows: number },
 ): Promise<void> => {
+  const expectedRows = nodeImport?.expectedRows;
+  const runAttempt = (operation: () => Promise<void>) => {
+    const run = nodeImport ? () => withSingleExecutionThread(targetConn, operation) : operation;
+    return isSharedSingletonConn(targetConn) ? withConnLock(run) : run();
+  };
   try {
-    await queryAndDrain(targetConn, copyQuery);
+    await runAttempt(async () => drainQueryResult(await targetConn.query(copyQuery)));
   } catch (firstError) {
     throwIfBufferPoolExhausted(firstError);
     // FTS consistency failures describe the index, not a malformed CSV row.
@@ -1261,7 +1292,7 @@ const copyCsvWithRetry = async (
           );
         }
       };
-      await (isSharedSingletonConn(targetConn) ? withConnLock(retry) : retry());
+      await runAttempt(retry);
     } catch (retryErr) {
       const firstMessage = firstError instanceof Error ? firstError.message : String(firstError);
       const retryMessage = retryErr instanceof Error ? retryErr.message : String(retryErr);
@@ -1349,7 +1380,7 @@ const copyNodeCSVs = async (
         const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
         throw new Error(`COPY failed for ${table}: ${retryMsg.slice(0, 200)}`);
       },
-      rows,
+      { expectedRows: rows },
     );
   }
 };
@@ -1575,7 +1606,7 @@ export const loadGraphToLbug = async (
       // COPY, matching the node COPY above — one captured reference for the whole
       // bulk load (#2264 review P3). Same object during analyze (`conn` is only
       // reassigned at open/close under the session lock, never mid-load), so the
-      // queryAndDrain `targetConn === conn` lock gate still engages.
+      // COPY takes the singleton connection lock.
       await copyCsvWithRetry(writeConn, copyQuery, (retryErr) => {
         const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
         warnings.push(`${fromLabel}->${toLabel} (${rows} edges): ${retryMsg.slice(0, 80)}`);
@@ -1795,6 +1826,10 @@ const TABLES_WITH_EXPORTED = new Set<string>([
 
 export const getCopyQuery = (table: NodeTableName, filePath: string): string => {
   const t = escapeTableName(table);
+  const layoutColumns = getNodeTableColumnNames(table);
+  if (layoutColumns) {
+    return `COPY ${t}(${layoutColumns.join(', ')}) FROM "${filePath}" ${COPY_CSV_OPTS}`;
+  }
   if (table === 'File') {
     return `COPY ${t}(id, name, filePath, content) FROM "${filePath}" ${COPY_CSV_OPTS}`;
   }
@@ -1831,14 +1866,8 @@ export const getCopyQuery = (table: NodeTableName, filePath: string): string => 
   if (table === 'Method') {
     return `COPY ${t}(id, name, filePath, startLine, endLine, isExported, content, description, parameterCount, returnType) FROM "${filePath}" ${COPY_CSV_OPTS}`;
   }
-  if (table === 'Function') {
-    return `COPY ${t}(id, name, filePath, startLine, endLine, isExported, content, description, convexEndpointFactory) FROM "${filePath}" ${COPY_CSV_OPTS}`;
-  }
   if (table === 'Property') {
     return `COPY ${t}(id, name, filePath, startLine, endLine, content, description, declaredType, isDetail) FROM "${filePath}" ${COPY_CSV_OPTS}`;
-  }
-  if (table === 'Const') {
-    return `COPY ${t}(id, name, filePath, startLine, endLine, content, description, convexEndpointFactory) FROM "${filePath}" ${COPY_CSV_OPTS}`;
   }
   // TypeScript/JS code element tables have isExported; multi-language tables do not
   if (TABLES_WITH_EXPORTED.has(table)) {
@@ -3399,20 +3428,31 @@ const deleteAllRelationshipsOfType = async (
   duplicateNoun: string,
   exactReasons?: readonly string[],
 ): Promise<{ edgesDeleted: number }> => {
+  const reasonFilter =
+    exactReasons === undefined || exactReasons.length === 0
+      ? ''
+      : ` AND (${exactReasons
+          .map((reason) => `r.reason = '${escapeCypherString(reason)}'`)
+          .join(' OR ')})`;
+  return deleteRelationshipsWhere(
+    `r.type = '${escapeCypherString(relType)}'${reasonFilter}`,
+    relType,
+    logTag,
+    duplicateNoun,
+  );
+};
+
+const deleteRelationshipsWhere = async (
+  predicate: string,
+  edgeDescription: string,
+  logTag: string,
+  duplicateNoun: string,
+): Promise<{ edgesDeleted: number }> => {
   const c = conn;
-  if (!c) {
-    throw new Error('LadybugDB not initialized. Call initLbug first.');
-  }
+  if (!c) throw new Error('LadybugDB not initialized. Call initLbug first.');
   return withConnLock(async () => {
     let edgesDeleted = 0;
     let countResult: lbug.QueryResult | lbug.QueryResult[] | undefined;
-    const reasonFilter =
-      exactReasons === undefined || exactReasons.length === 0
-        ? ''
-        : ` AND (${exactReasons
-            .map((reason) => `r.reason = '${escapeCypherString(reason)}'`)
-            .join(' OR ')})`;
-    const predicate = `r.type = '${escapeCypherString(relType)}'${reasonFilter}`;
     try {
       countResult = await c.query(
         `MATCH ()-[r:CodeRelation]->() WHERE ${predicate} RETURN count(r) AS cnt`,
@@ -3443,7 +3483,7 @@ const deleteAllRelationshipsOfType = async (
       }
       if (countResult) await closeQueryResults(countResult);
       throw new Error(
-        `[${logTag}] failed to clear existing ${relType} edges before incremental ` +
+        `[${logTag}] failed to clear existing ${edgeDescription} edges before incremental ` +
           `re-write (${msg}) — aborting to avoid ${duplicateNoun}; ` +
           `the next run will full-rebuild`,
       );
@@ -3624,6 +3664,39 @@ export const deleteSpringAutoConfigurationDeclarations = async (): Promise<{
     SPRING_AUTO_CONFIGURATION_REASONS,
   );
 
+type RouteConsumerCount = { id: string; count: number };
+
+async function updateRouteConsumerCountBatch(batch: readonly RouteConsumerCount[]): Promise<void> {
+  const [updated] = await executePrepared(
+    'UNWIND range(1, size($ids)) AS i WITH $ids[i] AS id, $counts[i] AS value ' +
+      'MATCH (r:Route {id: id}) SET r.unverifiedConsumers = value RETURN count(r) AS n',
+    { ids: batch.map((row) => row.id), counts: batch.map((row) => row.count) },
+  );
+  if (Number(updated?.n) !== batch.length) {
+    throw new Error('A stored Route disappeared while updating its consumer count');
+  }
+}
+
+/** A route count can change while all the other rows owned by its file stay current. */
+export async function updateRouteConsumerCounts(
+  changes: readonly RouteConsumerCount[],
+): Promise<void> {
+  let completed = Promise.resolve();
+  for (const batch of chunk(changes, LBUG_QUERY_BATCH_SIZE)) {
+    completed = completed.then(() => updateRouteConsumerCountBatch(batch));
+  }
+  await completed;
+}
+
+/** These edge sets are always recomputed together. Scan CodeRelation once. */
+export const deleteGlobalResolutionEdges = () =>
+  deleteRelationshipsWhere(
+    `r.type IN ['INJECTS', 'ADVISED_BY', 'FETCHES'] OR (r.type = 'CALLS' AND r.reason = '${GLOBAL_NAME_FALLBACK_REASON}')`,
+    'global resolution',
+    'incremental',
+    'duplicate resolution edges',
+  );
+
 /**
  * Drop synthetic source-unavailable auto-configuration Class nodes before
  * incremental writeback. The fresh full graph re-emits every still-needed
@@ -3757,7 +3830,8 @@ export const createFTSIndex = async (
   properties: string[],
   stemmer: string = DEFAULT_FTS_STEMMER,
 ): Promise<void> => {
-  if (!conn) {
+  const c = conn;
+  if (!c) {
     throw new Error('LadybugDB not initialized. Call initLbug first.');
   }
 
@@ -3775,7 +3849,9 @@ export const createFTSIndex = async (
   const query = `CALL CREATE_FTS_INDEX('${tableName}', '${indexName}', [${propList}], stemmer := '${stemmer}')`;
 
   try {
-    await queryAndDrain(conn, query);
+    await withConnLock(() =>
+      withSingleExecutionThread(c, async () => drainQueryResult(await c.query(query))),
+    );
     ensuredFTSIndexes.add(key);
   } catch (e: any) {
     if (e.message?.includes('already exists')) {
@@ -4264,7 +4340,7 @@ export const queryFTS = async (
  * lookup miss), so this returns false for it. Anchored to the START of the
  * message (not a bare substring search): every probed LadybugDB error leads
  * with its exception class, and anchoring means a future message that merely
- * mentions "Binder exception" or "Catalog exception" further in in the body
+ * mentions "Binder exception" or "Catalog exception" further in the body
  * of an otherwise-genuine failure can't be misclassified as benign. Pure
  * string logic so it is unit-testable without a native LadybugDB connection.
  */

@@ -15,24 +15,20 @@ import Graph from 'graphology';
 import type { AbstractGraph, Attributes } from 'graphology-types';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
-import { fileURLToPath } from 'node:url';
-import { dirname, resolve } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import type { GraphNode, NodeLabel } from 'gitnexus-shared';
 import { KnowledgeGraph } from '../graph/types.js';
 import { isHeuristicEdgeReason } from '../graph/edge-reasons.js';
+import { spawnWithInheritedHeap } from './workers/worker-heap-limit.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
-// Navigate to package root (works from both src/ and dist/)
-const leidenPath = resolve(__dirname, '..', '..', '..', 'vendor', 'leiden', 'index.cjs');
 const _require = createRequire(import.meta.url);
 /** Graphology Graph instance type (AbstractGraph from graphology-types avoids CJS/ESM interop namespace issue) */
 type GraphInstance = AbstractGraph<Attributes, Attributes, Attributes>;
 
 // The Leiden worker loads its own copy; this load keeps a missing vendor/ asset
 // failing at import time and keeps it visible to dockerfile-runtime-asset-parity.
-_require(leidenPath);
+_require('../../../vendor/leiden/index.cjs');
+const leidenPath = _require.resolve('../../../vendor/leiden/index.cjs');
 
 /** Result returned by leiden.detailed() */
 interface LeidenDetailedResult {
@@ -518,17 +514,23 @@ export const runGraphologyLeiden = async (
 ): Promise<CommunityEngineResult> => {
   try {
     const details = await new Promise<LeidenDetailedResult>((resolve, reject) => {
-      const worker = new Worker(GRAPHOLOGY_WORKER_SOURCE, {
-        eval: true,
-        workerData: {
-          graphologyPath: _require.resolve('graphology'),
-          leidenPath,
-          graph: graph.export(),
-          seed: LEIDEN_SEED,
-          resolution: isLarge ? 2.0 : 1.0,
-          maxIterations: isLarge ? 3 : 0,
-        },
-      });
+      // Keeps the heap the inherited flags give it, and shares the parser
+      // workers' heap lease when one has run (see spawnWithInheritedHeap).
+      const worker = spawnWithInheritedHeap(
+        (resourceLimits) =>
+          new Worker(GRAPHOLOGY_WORKER_SOURCE, {
+            eval: true,
+            resourceLimits,
+            workerData: {
+              graphologyPath: _require.resolve('graphology'),
+              leidenPath,
+              graph: graph.export(),
+              seed: LEIDEN_SEED,
+              resolution: isLarge ? 2.0 : 1.0,
+              maxIterations: isLarge ? 3 : 0,
+            },
+          }),
+      );
       let settled = false;
       const timeout = setTimeout(() => {
         settled = true;
@@ -628,19 +630,25 @@ const runIcebugWorker = (
     throw new Error('optional icebug engine currently requires randomize=false');
   }
 
-  const worker = new Worker(ICEBUG_WORKER_SOURCE, {
-    eval: true,
-    workerData: {
-      nodeCount,
-      indices: csr.indices,
-      indptr: csr.indptr,
-      threads,
-      seed: options.icebug?.seed ?? LEIDEN_SEED,
-      iterations: options.icebug?.iterations ?? 4,
-      gamma: options.icebug?.gamma ?? 1.0,
-      randomize: options.icebug?.randomize ?? false,
-    },
-  });
+  // Keeps the heap the inherited flags give it, and shares the parser workers'
+  // heap lease when one has run (see spawnWithInheritedHeap).
+  const worker = spawnWithInheritedHeap(
+    (resourceLimits) =>
+      new Worker(ICEBUG_WORKER_SOURCE, {
+        eval: true,
+        resourceLimits,
+        workerData: {
+          nodeCount,
+          indices: csr.indices,
+          indptr: csr.indptr,
+          threads,
+          seed: options.icebug?.seed ?? LEIDEN_SEED,
+          iterations: options.icebug?.iterations ?? 4,
+          gamma: options.icebug?.gamma ?? 1.0,
+          randomize: options.icebug?.randomize ?? false,
+        },
+      }),
+  );
 
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -839,50 +847,65 @@ const createCommunityNodes = (
 // HELPER: Generate heuristic label from folder patterns
 // ============================================================================
 
+const GENERIC_FOLDERS = new Set(['src', 'lib', 'core', 'utils', 'common', 'shared', 'helpers']);
+
+/** Most frequent key; count ties go to the smaller key so labels do not depend on member order. */
+const mostCommon = (counts: Map<string, number>): string => {
+  let best = '';
+  let bestCount = 0;
+  counts.forEach((count, key) => {
+    if (count > bestCount || (count === bestCount && key < best)) {
+      best = key;
+      bestCount = count;
+    }
+  });
+  return best;
+};
+
 /**
- * Generate a human-readable label from the most common folder name in the community
+ * Label from member file paths: the most common nearest non-generic folder,
+ * else the most common file stem. Empty string when neither exists.
+ */
+export const labelFromFilePaths = (filePaths: string[]): string => {
+  const folderCounts = new Map<string, number>();
+  const stemCounts = new Map<string, number>();
+
+  filePaths.forEach((filePath) => {
+    const parts = filePath.replaceAll('\\', '/').split('/').filter(Boolean);
+    if (parts.length === 0) return;
+
+    // Walk up from the parent directory to the nearest non-generic folder
+    for (let i = parts.length - 2; i >= 0; i--) {
+      if (!GENERIC_FOLDERS.has(parts[i].toLowerCase())) {
+        folderCounts.set(parts[i], (folderCounts.get(parts[i]) || 0) + 1);
+        break;
+      }
+    }
+
+    const stem = parts.at(-1)?.replace(/\.[^.]*$/, '');
+    if (stem && stem.toLowerCase() !== 'index') {
+      stemCounts.set(stem, (stemCounts.get(stem) || 0) + 1);
+    }
+  });
+
+  const best = mostCommon(folderCounts) || mostCommon(stemCounts);
+  // Capitalize first letter
+  return best ? best.charAt(0).toUpperCase() + best.slice(1) : '';
+};
+
+/**
+ * Generate a human-readable label for a community from its members' file
+ * paths, else their common name prefix, else a stable Cluster_ id.
  */
 const generateHeuristicLabel = (
   memberIds: string[],
   graph: GraphInstance,
   communityId: string,
 ): string => {
-  // Collect folder names from file paths
-  const folderCounts = new Map<string, number>();
-
-  memberIds.forEach((nodeId) => {
-    const filePath: string = graph.getNodeAttribute(nodeId, 'filePath') || '';
-    const parts = filePath.split('/').filter(Boolean);
-
-    // Get the most specific folder (parent directory)
-    if (parts.length >= 2) {
-      const folder = parts[parts.length - 2];
-      // Skip generic folder names
-      if (
-        !['src', 'lib', 'core', 'utils', 'common', 'shared', 'helpers'].includes(
-          folder.toLowerCase(),
-        )
-      ) {
-        folderCounts.set(folder, (folderCounts.get(folder) || 0) + 1);
-      }
-    }
-  });
-
-  // Find most common folder
-  let maxCount = 0;
-  let bestFolder = '';
-
-  folderCounts.forEach((count, folder) => {
-    if (count > maxCount) {
-      maxCount = count;
-      bestFolder = folder;
-    }
-  });
-
-  if (bestFolder) {
-    // Capitalize first letter
-    return bestFolder.charAt(0).toUpperCase() + bestFolder.slice(1);
-  }
+  const pathLabel = labelFromFilePaths(
+    memberIds.map((nodeId) => graph.getNodeAttribute(nodeId, 'filePath') || ''),
+  );
+  if (pathLabel) return pathLabel;
 
   // Fallback: use function names to detect patterns
   const names: string[] = [];

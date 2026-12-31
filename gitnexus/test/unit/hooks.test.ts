@@ -462,8 +462,8 @@ describe('windowsHide regression', () => {
       path.resolve(__dirname, '..', '..', 'src', 'mcp', 'local', 'local-backend.ts'),
     ],
     [
-      'gitnexus/src/server/git-clone.ts',
-      path.resolve(__dirname, '..', '..', 'src', 'server', 'git-clone.ts'),
+      'gitnexus/src/core/git-clone.ts',
+      path.resolve(__dirname, '..', '..', 'src', 'core', 'git-clone.ts'),
     ],
     // New post-upstream-merge (May 2026 sync):
     [
@@ -628,10 +628,20 @@ describe('extractPattern coverage', () => {
       const source = fs.readFileSync(hookPath, 'utf-8');
       expect(source).toContain("toolName === 'Glob'");
     });
+  }
 
-    it(`${label} hook extracts pattern from Bash grep/rg commands`, () => {
+  // Both adapters read shell searches through the shared helper. The commands
+  // themselves are covered in search-command-pattern.test.ts.
+  for (const [label, hookPath, shell] of [
+    ['CJS', CJS_RUNTIME, 'BASH_TOOL_SHELL'],
+    ['Antigravity', ANTIGRAVITY_HOOK, 'SHELL'],
+  ] as const) {
+    it(`${label} hook reads shell searches through the shared helper`, () => {
       const source = fs.readFileSync(hookPath, 'utf-8');
-      expect(source).toMatch(/\\brg\\b.*\\bgrep\\b/);
+      expect(source).toContain("require('./search-command-pattern.cjs')");
+      expect(source).toContain(`searchCommandPatterns(toolInput.command, ${shell})`);
+      expect(source).toContain("['augment', '--', ...patterns]");
+      expect(source).not.toMatch(/\\brg\\b.*\\bgrep\\b/);
     });
   }
 });
@@ -1402,7 +1412,7 @@ describe('PreToolUse source order: tool guard before registry scan', () => {
       expect(end).toBeGreaterThan(start);
       const preBody = source.slice(start, end);
       const grepGuardIdx = preBody.indexOf("toolName !== 'Grep'");
-      const extractIdx = preBody.indexOf('extractPattern(');
+      const extractIdx = preBody.indexOf('extractPatterns(');
       const resolveIdx = preBody.indexOf('resolveHookRepo(');
       expect(grepGuardIdx).toBeGreaterThanOrEqual(0);
       expect(extractIdx).toBeGreaterThan(grepGuardIdx);
@@ -1423,8 +1433,8 @@ describe('Hook slot gates the DB-owner probe (source order, #2163)', () => {
 
   // T1: pin cheap guards → acquireHookSlot → probe. The probe spawns lsof/ps,
   // so it must sit BEHIND the per-repo slot cap; and the acquire must stay
-  // AFTER the cheap gating (extractPattern), or every tool call churns slot
-  // files. The antigravity adapter splits the cheap gating (extractPattern in
+  // AFTER the cheap gating (extractPatterns), or every tool call churns slot
+  // files. The antigravity adapter splits the cheap gating (extractPatterns in
   // buildAfterToolContext) from probe+augment (runAugment), so its slice
   // spans both functions to express the same call-order contract.
   for (const [label, hookPath, sliceStart, sliceEnd] of [
@@ -1436,14 +1446,14 @@ describe('Hook slot gates the DB-owner probe (source order, #2163)', () => {
       'function buildStaleIndexHint',
     ],
   ] as const) {
-    it(`${label}: extractPattern → acquireHookSlot → hasGitNexusServerOwner`, () => {
+    it(`${label}: extractPatterns → acquireHookSlot → hasGitNexusServerOwner`, () => {
       const source = fs.readFileSync(hookPath, 'utf-8');
       const start = source.indexOf(sliceStart);
       const end = source.indexOf(sliceEnd);
       expect(start).toBeGreaterThanOrEqual(0);
       expect(end).toBeGreaterThan(start);
       const slice = source.slice(start, end);
-      const patternIdx = slice.indexOf('extractPattern(');
+      const patternIdx = slice.indexOf('extractPatterns(');
       const acquireIdx = slice.indexOf('acquireHookSlot(');
       const probeIdx = slice.indexOf('hasGitNexusServerOwner(');
       expect(patternIdx).toBeGreaterThanOrEqual(0);
@@ -1452,14 +1462,14 @@ describe('Hook slot gates the DB-owner probe (source order, #2163)', () => {
     });
   }
 
-  it('Antigravity: extractPattern appears before resolveHookRepo', () => {
+  it('Antigravity: extractPatterns appears before resolveHookRepo', () => {
     const source = fs.readFileSync(ANTIGRAVITY_HOOK, 'utf-8');
     const start = source.indexOf('function buildAfterToolContext');
     const end = source.indexOf('function buildMcpQueryHint');
     expect(start).toBeGreaterThanOrEqual(0);
     expect(end).toBeGreaterThan(start);
     const body = source.slice(start, end);
-    const extractIdx = body.indexOf('extractPattern(');
+    const extractIdx = body.indexOf('extractPatterns(');
     const resolveIdx = body.indexOf('resolveHookRepo(');
     expect(extractIdx).toBeGreaterThanOrEqual(0);
     expect(resolveIdx).toBeGreaterThan(extractIdx);
@@ -1588,6 +1598,7 @@ describe.skipIf(process.platform === 'win32')(
         'resolve-analyze-cmd.cjs',
         'registry-query.cjs',
         'git-mutation-command.cjs',
+        'search-command-pattern.cjs',
         'win-rm-list-json.ps1',
       ]) {
         fs.copyFileSync(path.join(claudeHooksDir, helper), path.join(stageDir, helper));
@@ -1915,6 +1926,7 @@ describe.skipIf(process.platform !== 'linux')(
         'resolve-analyze-cmd.cjs',
         'registry-query.cjs',
         'git-mutation-command.cjs',
+        'search-command-pattern.cjs',
       ]) {
         fs.copyFileSync(path.join(hookSrcDir, f), path.join(stagedDir, f));
       }
@@ -2240,6 +2252,70 @@ describe('PreToolUse augmentation filtering (integration)', () => {
         expect(output!.hookEventName).toBe('PreToolUse');
         expect(output!.additionalContext).toContain('[GitNexus] 1 related symbol found');
       } finally {
+        fs.rmSync(binDir, { recursive: true, force: true });
+      }
+    });
+
+    // Every `-e` pattern of a search reaches `gitnexus augment`.
+    it(`${label}: passes every pattern of a Bash search to augment`, () => {
+      const argsPath = path.join(os.tmpdir(), 'gn-hook-bash-args-' + process.pid + '-' + label);
+      const binDir = createHookToolDir({
+        gitnexusStderr: '[GitNexus] 1 related symbol found:\n\nvalidateUser (src/auth.ts)\n',
+        gitnexusArgsPath: argsPath,
+      });
+      try {
+        fs.rmSync(argsPath, { force: true });
+        runHook(
+          hookPath,
+          {
+            hook_event_name: 'PreToolUse',
+            tool_name: 'Bash',
+            tool_input: { command: 'rg -e validateUser -e hashPassword src' },
+            cwd: tmpDir,
+          },
+          undefined,
+          { env: hookEnv(binDir) },
+        );
+        const args = JSON.parse(fs.readFileSync(argsPath, 'utf8')) as string[];
+        expect(args.slice(-4)).toEqual(['augment', '--', 'validateUser', 'hashPassword']);
+      } finally {
+        fs.rmSync(argsPath, { force: true });
+        fs.rmSync(binDir, { recursive: true, force: true });
+      }
+    });
+
+    // #3899: a grep after `&&` counts matches in a file, it is no code search.
+    it(`${label}: queries the graph only for a Bash search that starts the line`, () => {
+      const markerPath = path.join(os.tmpdir(), 'gn-hook-bash-search-' + process.pid + '-' + label);
+      const binDir = createHookToolDir({
+        gitnexusStderr: '[GitNexus] 1 related symbol found:\n\nvalidateUser (src/auth.ts)\n',
+        gitnexusMarkerPath: markerPath,
+      });
+      const run = (command: string) =>
+        runHook(
+          hookPath,
+          {
+            hook_event_name: 'PreToolUse',
+            tool_name: 'Bash',
+            tool_input: { command },
+            cwd: tmpDir,
+          },
+          undefined,
+          { env: hookEnv(binDir) },
+        );
+      try {
+        fs.rmSync(markerPath, { force: true });
+        const filter = run("sed -i '' 's/a/b/' notes.md && grep -c 'validateUser' notes.md");
+        expect(parseHookOutput(filter.stdout)).toBeNull();
+        expect(fs.existsSync(markerPath)).toBe(false);
+
+        const search = run('rg validateUser src');
+        expect(parseHookOutput(search.stdout)!.additionalContext).toContain(
+          '[GitNexus] 1 related symbol found',
+        );
+        expect(fs.existsSync(markerPath)).toBe(true);
+      } finally {
+        fs.rmSync(markerPath, { force: true });
         fs.rmSync(binDir, { recursive: true, force: true });
       }
     });
@@ -3176,7 +3252,7 @@ describe.skipIf(SKIP_LSOF_PATH)(
       // sentinel, NOT a bogus path: an invalid GITNEXUS_HOOK_TIMEOUT_PATH falls
       // through to the real candidate list by design. CI lane note: the sibling
       // wrapped ETIMEDOUT tests above exercise GNU /usr/bin/timeout on the
-      // Linux lane, and on macos-latest hit BSD /usr/bin/timeout (macOS ≥13,
+      // Linux lane, and on macos-26 hit BSD /usr/bin/timeout (macOS ≥13,
       // `-k`-compatible) or Homebrew gtimeout — a de-facto BSD-wrapper
       // regression test.
       it(`${label}: ETIMEDOUT lsof with wrapper disabled → identical fail-closed skip`, () => {
@@ -4215,24 +4291,39 @@ describe('Hook registry resolver compatibility', () => {
     }
   });
 
-  it('reads metadata from the pinned branch slot, not the flat index', () => {
+  it('checks the destination index after a branch switch even when HEAD stays at the same commit', () => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-hook-home-'));
     const repoDir = path.join(homeDir, 'branch-meta-repo');
     const storagePath = path.join(homeDir, 'indexes', 'branch-meta-repo');
     const branch = 'feature/y';
     const branchSlug = `feature_y-${createHash('sha256').update(branch).digest('hex').slice(0, 8)}`;
     const branchDir = path.join(storagePath, 'branches', branchSlug);
+    const pinnedCommit = 'a'.repeat(40);
+    const switchAndRunHook = (target: string) => {
+      runGit(repoDir, ['switch', target]);
+      return runHook(
+        CJS_HOOK,
+        {
+          hook_event_name: 'PostToolUse',
+          tool_name: 'Bash',
+          tool_input: { command: `git switch ${target}` },
+          cwd: repoDir,
+        },
+        repoDir,
+        { registryHome: homeDir },
+      ).stdout;
+    };
     try {
       fs.mkdirSync(repoDir, { recursive: true });
       fs.mkdirSync(branchDir, { recursive: true });
       initRepoWithCommit(repoDir);
-      runGit(repoDir, ['checkout', '-b', branch]);
+      runGit(repoDir, ['branch', branch]);
       fs.writeFileSync(
         path.join(storagePath, 'gitnexus.json'),
         JSON.stringify({
           repoPath: repoDir,
           storagePath,
-          lastCommit: 'flat-commit',
+          lastCommit: runGit(repoDir, ['rev-parse', 'HEAD']).stdout.trim(),
           stats: {},
         }),
       );
@@ -4241,7 +4332,7 @@ describe('Hook registry resolver compatibility', () => {
         JSON.stringify({
           repoPath: repoDir,
           storagePath,
-          lastCommit: 'branch-commit',
+          lastCommit: pinnedCommit,
           stats: {},
         }),
       );
@@ -4254,12 +4345,16 @@ describe('Hook registry resolver compatibility', () => {
         },
       ]);
 
+      expect(parseHookOutput(switchAndRunHook(branch))?.additionalContext).toContain(
+        pinnedCommit.slice(0, 7),
+      );
       withRegistryHome(homeDir, () => {
         expect(findRegisteredRepoForTest(repoDir)).toMatchObject({
           lbugPath: path.join(branchDir, 'lbug'),
-          metadata: { lastCommit: 'branch-commit' },
+          metadata: { lastCommit: pinnedCommit },
         });
       });
+      expect(switchAndRunHook('-').trim()).toBe('');
     } finally {
       fs.rmSync(homeDir, { recursive: true, force: true });
     }

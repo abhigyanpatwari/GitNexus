@@ -49,6 +49,7 @@ import {
   setJavaSpringNonHttpHandlerFacts,
 } from './capture-side-channel.js';
 import { captureJavaPackageFact } from './package-facts.js';
+import { javaClassQualifierCaptures } from './class-identity.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { captureJavaSpringConfigConsumerFacts } from './spring-config-bindings.js';
 import { captureJavaSpringDiClassFact, type JavaSpringDiClassFact } from './spring-di.js';
@@ -56,6 +57,7 @@ import type { SpringDynamicLookupFact } from '../../frameworks/spring/dynamic-lo
 import { captureJavaSpringDynamicLookupFact } from './spring-dynamic-lookup.js';
 import type { SpringMessageProducerFact } from '../../frameworks/spring/message-producers.js';
 import { captureJavaSpringMessageProducerFact } from './spring-message-producers.js';
+import { javaIndexOperand } from './index-operand.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 import { captureJavaSpringAopFacts, type JavaSpringAopFact } from './spring-aop.js';
 import {
@@ -70,7 +72,11 @@ import { synthesizeJavaRecordComponentAccessorCaptures } from './record-componen
 import { collectLombokImports, synthesizeLombokAccessorCaptures } from './lombok-synthesizer.js';
 import { captureJavaOverloadFacts, setJavaOverloadFacts } from './overload-argument-facts.js';
 import { captureJavaImportUses } from './import-use-facts.js';
-import { javaTypeText, javaTrailingDimensions } from './type-spelling.js';
+import {
+  javaTypeText,
+  javaTypeTextWithoutTrivia,
+  javaTrailingDimensions,
+} from './type-spelling.js';
 import { synthesizeJavaLexicalCaptures } from './lexical-captures.js';
 import { synthesizeJavaFactoryAliasCaptures } from './factory-alias-captures.js';
 import { synthesizeJavaDeclaredTypeCaptures } from './declared-type-captures.js';
@@ -124,6 +130,13 @@ function javaLocalTypeVisibilityScope(node: SyntaxNode): CaptureMatch | undefine
       text: node.text,
     },
   };
+}
+
+function bindingDimensions(declaration: SyntaxNode, name: SyntaxNode | undefined): string {
+  const dimensions = javaTrailingDimensions(declaration);
+  if (declaration.type === 'variable_declarator') return dimensions;
+  const declarator = name?.parent?.type === 'variable_declarator' ? name.parent : undefined;
+  return dimensions + javaTrailingDimensions(declarator);
 }
 
 /** Ids of the nodes an assignment writes (its `left`), from one native search.
@@ -198,7 +211,10 @@ export function emitJavaScopeCaptures(
     const nodeMap: Record<string, SyntaxNode> = {};
     for (const c of m.captures) {
       const tag = '@' + c.name;
-      grouped[tag] = nodeToCapture(tag, c.node);
+      grouped[tag] =
+        tag === '@declaration.type-parameters'
+          ? syntheticCapture(tag, c.node, javaTypeTextWithoutTrivia(c.node))
+          : nodeToCapture(tag, c.node);
       nodeMap[tag] = c.node;
     }
     if (Object.keys(grouped).length === 0) continue;
@@ -213,14 +229,11 @@ export function emitJavaScopeCaptures(
       // `o instanceof @Ann User u` and `p.@Ann User` keep only the type.
       nodeMap['@type-binding.pattern'];
     if (bindingType !== undefined && bindingDeclaration !== undefined) {
-      const declarator =
-        bindingName?.parent?.type === 'variable_declarator' ? bindingName.parent : undefined;
       grouped['@type-binding.type'] = syntheticCapture(
         '@type-binding.type',
         bindingType,
         javaTypeText(bindingType) +
-          javaTrailingDimensions(bindingDeclaration) +
-          javaTrailingDimensions(declarator) +
+          bindingDimensions(bindingDeclaration, bindingName) +
           (bindingDeclaration.type === 'spread_parameter' ? '[]' : ''),
       );
     }
@@ -288,6 +301,10 @@ export function emitJavaScopeCaptures(
       const visibilityScope = javaLocalTypeVisibilityScope(typeDeclaration);
       if (visibilityScope !== undefined) out.push(visibilityScope);
     }
+    const typeName = grouped['@declaration.name']?.text;
+    if (typeDeclaration !== undefined && typeName !== undefined) {
+      Object.assign(grouped, javaClassQualifierCaptures(typeDeclaration, typeName));
+    }
 
     // Decompose each `import_declaration`. `@import.statement` is captured
     // directly on the `import_declaration` node.
@@ -305,7 +322,12 @@ export function emitJavaScopeCaptures(
       // instead of re-parsing the receiver's source text. Self-gating: a
       // non-call match, an absent receiver, or a chain with no nameable base
       // all leave `grouped` untouched.
-      synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+      synthesizeReceiverChainCapture(
+        grouped,
+        nodeMap['@reference.receiver'],
+        undefined,
+        javaIndexOperand,
+      );
       out.push(grouped);
       continue;
     }
@@ -364,7 +386,12 @@ export function emitJavaScopeCaptures(
       // instead of re-parsing the receiver's source text. Self-gating: a
       // non-call match, an absent receiver, or a chain with no nameable base
       // all leave `grouped` untouched.
-      synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+      synthesizeReceiverChainCapture(
+        grouped,
+        nodeMap['@reference.receiver'],
+        undefined,
+        javaIndexOperand,
+      );
       out.push(grouped);
       // `@scope.function` is captured directly on the method/constructor node.
       const fnNode = findFunctionNode(nodeMap['@scope.function']);
@@ -518,7 +545,12 @@ export function emitJavaScopeCaptures(
     // non-call match, an absent receiver, or a chain with no nameable base
     // all leave `grouped` untouched.
     synthesizeImplicitArrayReceiverChain(grouped, nodeMap['@reference.receiver']);
-    synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+    synthesizeReceiverChainCapture(
+      grouped,
+      nodeMap['@reference.receiver'],
+      undefined,
+      javaIndexOperand,
+    );
     out.push(grouped);
   }
 
@@ -578,6 +610,7 @@ function synthesizeJavaAnonymousClassDeclarations(
       '@declaration.class': nodeToCapture('@declaration.class', body),
       '@declaration.name': syntheticCapture('@declaration.name', body, identity.name),
       '@declaration.is-synthetic': syntheticCapture('@declaration.is-synthetic', body, 'true'),
+      ...javaClassQualifierCaptures(oce, identity.name),
     });
 
     // Inheritance: the anonymous class extends/implements its constructed
@@ -639,6 +672,7 @@ function synthesizeJavaAnonymousClassDeclarations(
       out.push({
         '@declaration.class': nodeToCapture('@declaration.class', bodyNode),
         '@declaration.name': syntheticCapture('@declaration.name', bodyNode, bodiedIdentity.name),
+        ...javaClassQualifierCaptures(constant, bodiedIdentity.name),
         '@declaration.is-synthetic': syntheticCapture(
           '@declaration.is-synthetic',
           bodyNode,

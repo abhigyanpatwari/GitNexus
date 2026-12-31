@@ -119,6 +119,7 @@ gitnexus/vendor/**/node_modules/
 !.claude/skills/gitnexus-plan/
 !.claude/skills/gitnexus-work/
 !.claude/skills/gitnexus-lfg/
+!.claude/skills/gitnexus-test-cleanup
 !.claude/skills/pr-tri-review/
 
 .history/
@@ -128,10 +129,12 @@ gitnexus/vendor/**/node_modules/
 local_docs/
 
 # Local agent scratch / review prompts (never commit)
-# (.agents/plugins/marketplace.json is the checked-in Codex plugin
-# marketplace registry — the rest of .agents/ stays local scratch.)
+# Track the Codex marketplace registry and the development cleanup skill link.
 .tmp/
 .agents/*
+!.agents/skills/
+.agents/skills/*
+!.agents/skills/gitnexus-test-cleanup
 !.agents/plugins/
 .agents/plugins/*
 !.agents/plugins/marketplace.json
@@ -140,10 +143,12 @@ gitnexus/web/
 
 # Local copies of CI execution receipts.
 gitnexus/benchmarks.json
+gitnexus/java-benchmarks.json
 gitnexus/preflight.json
 gitnexus/test-results.json
 gitnexus/windows-latest-*.json
 gitnexus/macos-latest-*.json
+gitnexus/macos-26-*.json
 gitnexus-web/web-test-results.json
 
 # Machine-local skill-evolution evidence (consumed by eval/workflow_bench/evolve.py)

@@ -69,10 +69,18 @@
  * declared in either file.
  */
 
-import type { ParsedFile, ScopeId, SymbolDefinition } from 'gitnexus-shared';
+import type {
+  ParameterTypeClass,
+  ParsedFile,
+  ReferenceSite,
+  ScopeId,
+  SymbolDefinition,
+} from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { normalizeCppParamType } from './arity-metadata.js';
 import { isCppInlineNamespaceScope } from './inline-namespaces.js';
+import { collapseCppRedeclarations } from './callable-bindings.js';
+import { cppHeaderVisibleBefore } from './include-closure.js';
 
 /**
  * Per-argument shape information collected at capture time. ADL fires for
@@ -84,6 +92,8 @@ export interface CppAdlArgInfo {
   /** Simple class-like type name (last segment of qualified name); empty
    *  for primitives, literals, function pointers, etc. */
   readonly simpleClassName: string;
+  /** A bare type that may come from an earlier literal include. */
+  readonly unresolvedTypeLine?: number;
   /** Template's own simple class-like name (e.g. `vector` for
    *  `std::vector<N::T>`), empty when arg type is not a template spec. */
   readonly templateSimpleClassName: string;
@@ -107,6 +117,86 @@ export interface CppAdlArgInfo {
 const argInfoBySite = new Map<string, readonly CppAdlArgInfo[]>();
 const noAdlSites = new Set<string>();
 const classToNamespaceQualifiedName = new Map<string, string>();
+type HeaderCallbacks = readonly [string, ParameterTypeClass][];
+const headerCallbacks = new Map<string, HeaderCallbacks>();
+
+export function setCppHeaderCallbacks(file: string, callbacks: HeaderCallbacks): void {
+  if (callbacks.length) headerCallbacks.set(file, callbacks);
+  else headerCallbacks.delete(file);
+}
+
+/** Match a callback only when one included header supplies the exact name
+ * before the parameter or variable was declared. Repeated includes of the
+ * same header count once. */
+function includedCallback(
+  arg: CppAdlArgInfo,
+  file: ParsedFile,
+  scopes: ScopeResolutionIndexes,
+  declarations: ReadonlyMap<string, ParameterTypeClass> | undefined,
+): ParameterTypeClass | undefined {
+  if (!declarations || !arg.unresolvedTypeLine) return;
+  let found: ParameterTypeClass | undefined;
+  for (const [header, shape] of declarations) {
+    if (!cppHeaderVisibleBefore(scopes, file.filePath, arg.unresolvedTypeLine, header)) continue;
+    if (found) return;
+    found = shape;
+  }
+  return found;
+}
+
+type CallbackDeclarations = Map<string, Map<string, ParameterTypeClass>>;
+
+function refineCallbackSite(
+  site: ReferenceSite,
+  file: ParsedFile,
+  scopes: ScopeResolutionIndexes,
+  declarations: CallbackDeclarations,
+): ReferenceSite | undefined {
+  if (site.kind !== 'call' || !site.argumentTypeClasses) return;
+  const key = siteKey(file.filePath, site.atRange.startLine, site.atRange.startCol);
+  const args = argInfoBySite.get(key);
+  if (!args) return;
+  let shapes: ParameterTypeClass[] | undefined;
+  let refined: CppAdlArgInfo[] | undefined;
+  for (const [i, arg] of args.entries()) {
+    const original = site.argumentTypeClasses[i];
+    if (!arg.unresolvedTypeLine || original?.indirection !== 'value') continue;
+    const shape = includedCallback(arg, file, scopes, declarations.get(arg.simpleClassName));
+    if (!shape) continue;
+    shapes ??= [...site.argumentTypeClasses];
+    shapes[i] = { ...original, ...shape };
+    refined ??= [...args];
+    refined[i] = { ...arg, simpleClassName: '' };
+  }
+  if (!refined) return;
+  // Never mutate the cached extraction. The include graph may change on replay.
+  argInfoBySite.set(key, refined);
+  return { ...site, argumentTypeClasses: shapes };
+}
+
+export function refineCppImportedCallbacks(
+  files: readonly ParsedFile[],
+  scopes: ScopeResolutionIndexes,
+) {
+  const replacements = new Map<ReferenceSite, ReferenceSite>();
+  if (!headerCallbacks.size) return replacements;
+  const declarations: CallbackDeclarations = new Map();
+  for (const [file, entries] of headerCallbacks) {
+    for (const [name, shape] of entries) {
+      const named = declarations.get(name) ?? new Map<string, ParameterTypeClass>();
+      named.set(file, shape);
+      declarations.set(name, named);
+    }
+  }
+  for (const file of files) {
+    if (!file.parsedImports.length) continue;
+    for (const site of file.referenceSites) {
+      const refined = refineCallbackSite(site, file, scopes, declarations);
+      if (refined) replacements.set(site, refined);
+    }
+  }
+  return replacements;
+}
 
 /**
  * Per-`filePath` index of the site keys this file contributed to
@@ -460,6 +550,7 @@ export function markCppAdlSiteNoAdl(filePath: string, line: number, col: number)
  * `filePath:line:col` key can be reconstructed without parsing.
  */
 export interface CppAdlSideChannel {
+  readonly callbacks?: HeaderCallbacks;
   /** Per-call-site arg info: `[line, col, args]` for sites in this file. */
   readonly argInfoBySite: readonly [number, number, readonly CppAdlArgInfo[]][];
   /** ADL-suppressed sites in this file: `[line, col]`. */
@@ -506,7 +597,8 @@ export function collectCppAdlSideChannel(filePath: string): CppAdlSideChannel {
       noAdl.push([parsed.line, parsed.col]);
     }
   }
-  return { argInfoBySite: args, noAdlSites: noAdl };
+  const callbacks = headerCallbacks.get(filePath);
+  return { argInfoBySite: args, noAdlSites: noAdl, ...(callbacks && { callbacks }) };
 }
 
 /** Restore this file's ADL capture state from the side-channel (no parse).
@@ -514,6 +606,7 @@ export function collectCppAdlSideChannel(filePath: string): CppAdlSideChannel {
  *  `noAdlSites` (first-insert-only) so a later `collectCppAdlSideChannel` on
  *  the same process would still produce a correct, duplicate-free snapshot. */
 export function applyCppAdlSideChannel(filePath: string, data: CppAdlSideChannel): void {
+  setCppHeaderCallbacks(filePath, data.callbacks ?? []);
   for (const [line, col, value] of data.argInfoBySite) {
     const key = siteKey(filePath, line, col);
     if (!argInfoBySite.has(key)) pushFileSiteKey(argInfoSiteKeysByFile, filePath, key);
@@ -530,6 +623,7 @@ export function applyCppAdlSideChannel(filePath: string, data: CppAdlSideChannel
  *  (alongside `clearFileLocalNames`) so all C++ resolver per-pipeline state is
  *  reset together at the start of each resolution pass. */
 export function clearCppAdlState(): void {
+  headerCallbacks.clear();
   argInfoBySite.clear();
   noAdlSites.clear();
   // Lockstep: the per-file site-key indexes mirror argInfoBySite/noAdlSites and
@@ -636,8 +730,9 @@ export function pickCppAdlCandidates(
   //     transparency), AND
   //   - hidden-friend / class-member callables of associated classes
   //     (`friendCandidates`, ISO C++ `[basic.lookup.argdep]` §2).
-  // Dedup by nodeId and sort by visitation sequence so the candidate list is
-  // byte-for-byte identical to the legacy file-major scan order.
+  // Dedup by nodeId and sort by visitation sequence. Prototype and definition
+  // pairs are then collapsed to one callable, so the returned list can be
+  // shorter than the legacy file-major scan.
   const bySeq = new Map<number, SymbolDefinition>();
   const seenKey = new Set<string>();
   const collectFrom = (buckets: Map<string, Map<string, SymbolDefinition[]>>): void => {
@@ -658,7 +753,11 @@ export function pickCppAdlCandidates(
   collectFrom(idx.nsCandidates);
   collectFrom(idx.friendCandidates);
   if (bySeq.size === 0) return undefined;
-  return [...bySeq.entries()].sort((a, b) => a[0] - b[0]).map(([, def]) => def);
+  return collapseCppRedeclarations(
+    [...bySeq.entries()].sort((a, b) => a[0] - b[0]).map(([, def]) => def),
+    scopes,
+    { filePath: callerParsed.filePath, position: site.atRange },
+  );
 }
 
 function collectAssociatedNamespacesForAdlArg(
@@ -734,6 +833,26 @@ function computeEnclosingNamespaceQName(
   return '';
 }
 
+/**
+ * Record the qualified namespace components that a class conversion can omit.
+ * For example, an inline audit::v1 exposes audit::v1::Event as audit::Event.
+ */
+export function cppInlineNamespaceNames(files: readonly ParsedFile[]): Set<string> {
+  const names = new Set<string>();
+  for (const file of files) {
+    const inline = file.scopes.filter(
+      (scope) => scope.kind === 'Namespace' && isCppInlineNamespaceScope(scope.id),
+    );
+    if (!inline.length) continue;
+    const scopes = new Map(file.scopes.map((scope) => [scope.id, scope]));
+    for (const scope of inline) {
+      const qualified = computeNamespaceQName(scope, scopes);
+      if (qualified) names.add(qualified);
+    }
+  }
+  return names;
+}
+
 /** Walk upward from a Namespace scope collecting each enclosing
  *  Namespace's simple name (innermost last). Returns the dot-joined
  *  qualified name (e.g., `outer.inner`). The namespace's own def lives
@@ -756,9 +875,8 @@ function computeNamespaceQName(
   let current:
     | { readonly parent: ScopeId | null; readonly ownedDefs: readonly SymbolDefinition[] }
     | undefined = nsScope;
-  // Outer guard against pathological cycles in malformed scope trees.
-  let safety = 64;
-  while (current !== undefined && safety-- > 0) {
+  const visited = new Set<ScopeId>();
+  while (current !== undefined) {
     const nsDef = findNamespaceDefInScope(current);
     if (nsDef === undefined) {
       // No name found — bail out. Returning a partial QName would risk
@@ -771,6 +889,8 @@ function computeNamespaceQName(
     let nextId: ScopeId | null = currentId;
     let nextNs: typeof current | undefined;
     while (nextId !== null) {
+      if (visited.has(nextId)) return '';
+      visited.add(nextId);
       const nx = scopesById.get(nextId);
       if (nx === undefined) break;
       if (nx.kind === 'Namespace') {

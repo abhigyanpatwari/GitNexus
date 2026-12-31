@@ -103,20 +103,25 @@
  * `Y` carries the pair. A statement is type-only exactly when every specifier
  * it decomposes to is.
  *
- * ## On-demand wildcard imports name no file (#3695)
+ * ## On-demand imports name no file (#3695)
  *
- * `import pkg.*;` resolves to EVERY file declaring `pkg`, because any of them
- * may supply a name. Emitting a pair for each of them is importers × package
- * size: 1,000 files importing a 1,000-file package is a million edges, of which
- * each importer uses a handful. One reported 24,736-file repository produced
- * 3,742,494 IMPORTS edges this way — 81% of its graph — and ran out of heap
- * writing them.
+ * A wildcard, module or package import names no file. `import pkg.*;` resolves
+ * to EVERY file declaring `pkg`, and an import of a multi-file module resolves
+ * to every file of the module, because any of them may supply a name. Emitting
+ * a pair for each of them is importers × package size: 1,000 files importing a
+ * 1,000-file package is a million edges, of which each importer uses a handful.
+ * One reported 24,736-file repository produced 3,742,494 IMPORTS edges this way
+ * — 81% of its graph — and ran out of heap writing them.
  *
- * A provider can resolve AST reference sites against finalized scope bindings
- * and supply the target files used through on-demand imports. This bridge tests
- * target-file membership; it neither scans source text nor guesses by spelling.
- * Type-only uses must be included. Missing capture/binding evidence returns
- * undefined and keeps every wildcard edge. Explicit imports are always kept.
+ * A provider can resolve AST reference sites against finalized scope bindings,
+ * or match the names a file spells against the names each target declares,
+ * and supply the target files used through on-demand imports. The provider
+ * lists which finalized edge kinds are on-demand (`onDemandKinds`; by default
+ * only `wildcard-expanded`). This bridge tests target-file membership; it never
+ * scans source text itself. Type-only uses must be included. Missing
+ * capture/binding evidence returns undefined and keeps every on-demand edge.
+ * Edges of any other kind are always kept, and they keep their pair even when
+ * an on-demand edge to the same file is dropped.
  *
  * Finalized imports remain complete for name resolution. These persisted edges
  * describe direct import dependencies, not every inherited or chained type
@@ -129,38 +134,19 @@
  * pair-key delimiter: partitioning those keys could change collision behavior.
  */
 
+import { EdgeConfidence } from 'gitnexus-shared';
 import type { ImportEdge, ImportVisibility, ScopeId } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { generateId } from '../../../../lib/utils.js';
 import { isDebugHeapEnabled, logHeapProbe } from '../../utils/heap-probe.js';
 
-/**
- * Reason suffix for a pair reachable only through imports that run later —
- * `import()` and function-local imports.
- *
- * `check --cycles` matches this EXACTLY, so a provider that overrides the base
- * reason keeps its deferred edges filterable — the suffix travels with it.
- */
-export const DEFERRED_IMPORT_REASON_SUFFIX = ' (deferred)';
+import {
+  DEFERRED_IMPORT_REASON_SUFFIX,
+  TYPE_ONLY_IMPORT_REASON_SUFFIX,
+} from '../../../graph/edge-reasons.js';
 
-/**
- * Reason suffix for a pair reachable only through imports the compiler erases —
- * TypeScript `import type` / `import { type X }`.
- *
- * A second suffix rather than a reuse of {@link DEFERRED_IMPORT_REASON_SUFFIX}:
- * both are excluded from the cycle query, but "runs later" and "never runs" are
- * opposite answers about the emitted program, and the reason string is the only
- * place the graph records which one this pair is.
- */
-export const TYPE_ONLY_IMPORT_REASON_SUFFIX = ' (type-only)';
-
-/**
- * Dart pubspec identity edges are incremental metadata, not initialization
- * edges. Kept here so the cycle query can name the reason without importing
- * a language provider into MCP startup.
- */
-export const DART_PACKAGE_IDENTITY_REASON = 'dart-scope: package identity dependency';
+export { DEFERRED_IMPORT_REASON_SUFFIX, TYPE_ONLY_IMPORT_REASON_SUFFIX };
 
 /**
  * How much of an import survives to run time. Lower is stronger; a pair takes
@@ -197,12 +183,16 @@ const REASON_SUFFIX_BY_PRESENCE: Readonly<Record<ImportPresence, string>> = {
 /** Resolved on-demand target files. Undefined means incomplete evidence. */
 export type OnDemandImportTargetsOf = (sourceFile: string) => ReadonlySet<string> | undefined;
 
+/** Edge kinds `onDemandTargetsOf` governs when the provider lists none. */
+const WILDCARD_ONLY: ReadonlySet<ImportEdge['kind']> = new Set(['wildcard-expanded']);
+
 export function emitImportEdges(
   graph: KnowledgeGraph,
   imports: ImportVisibility,
   scopeTree: ScopeResolutionIndexes['scopeTree'],
   reason = 'scope-resolution: import',
   onDemandTargetsOf?: OnDemandImportTargetsOf,
+  onDemandKinds: ReadonlySet<ImportEdge['kind']> = WILDCARD_ONLY,
 ): number {
   const debug = isDebugHeapEnabled();
   const started = debug ? Date.now() : 0;
@@ -221,8 +211,8 @@ export function emitImportEdges(
   // Resolve once per source, including interleaved buckets. A missing entry is
   // different from a cached undefined (incomplete AST/binding evidence).
   const targetsBySource = new Map<string, ReadonlySet<string> | undefined>();
-  const isUnusedWildcard = (sourceFile: string, targetFile: string, edge: ImportEdge): boolean => {
-    if (onDemandTargetsOf === undefined || edge.kind !== 'wildcard-expanded') return false;
+  const isUnusedOnDemand = (sourceFile: string, targetFile: string, edge: ImportEdge): boolean => {
+    if (onDemandTargetsOf === undefined || !onDemandKinds.has(edge.kind)) return false;
     if (!targetsBySource.has(sourceFile))
       targetsBySource.set(sourceFile, onDemandTargetsOf(sourceFile));
     const targets = targetsBySource.get(sourceFile);
@@ -267,7 +257,7 @@ export function emitImportEdges(
       sourceId: generateId('File', sourceFile),
       targetId: generateId('File', targetFile),
       type: 'IMPORTS',
-      confidence: 1.0,
+      confidence: EdgeConfidence.resolvedImport,
       reason: reason + REASON_SUFFIX_BY_PRESENCE[presence],
     });
     emitted++;
@@ -292,7 +282,7 @@ export function emitImportEdges(
       imports.forEachTarget(scopeId, (targetFile, edge) => {
         if (debug && ++scanned % 65536 === 0) probe('collect-progress', `pairs=${pairs.size}`);
         if (targetFile === nextFile) return;
-        if (isUnusedWildcard(nextFile, targetFile, edge)) return;
+        if (isUnusedOnDemand(nextFile, targetFile, edge)) return;
         const presence = importPresence(edge);
         const existing = pairs.get(targetFile);
         if (existing === undefined || presence < existing) pairs.set(targetFile, presence);
@@ -317,7 +307,7 @@ export function emitImportEdges(
     imports.forEachTarget(scopeId, (targetFile, edge) => {
       if (debug && ++scanned % 65536 === 0) probe('collect-progress', `pairs=${pairs.size}`);
       if (targetFile === sourceFile) return;
-      if (isUnusedWildcard(sourceFile, targetFile, edge)) return;
+      if (isUnusedOnDemand(sourceFile, targetFile, edge)) return;
 
       const presence = importPresence(edge);
       const dedupKey = `${sourceFile}->${targetFile}`;

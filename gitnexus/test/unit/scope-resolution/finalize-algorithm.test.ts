@@ -794,6 +794,50 @@ describe('finalize', () => {
       expect(edge.targetDefId).toBe('def:c.X');
     });
 
+    it('keeps the exporting file in each wildcard path when modules share a declaration', () => {
+      const shared = def('def:shared.X', 'Class', 'shared.X');
+      const localExports = new Map([['X', shared]]);
+      const reader = file(
+        'reader',
+        [],
+        [named('Left', 'X', 'left-barrel'), named('Right', 'X', 'right-barrel')],
+      );
+      const files = [
+        { ...file('left'), localExports },
+        { ...file('right'), localExports },
+        file('left-barrel', [], [wildcard('left')]),
+        file('right-barrel', [], [wildcard('right')]),
+        reader,
+      ];
+      const out = finalize({ files, workspaceIndex: undefined }, defaultHooks(files));
+      expect(out.imports.get(reader.moduleScope)).toMatchObject([
+        { targetDefId: shared.nodeId, transitiveVia: ['left-barrel', 'left'] },
+        { targetDefId: shared.nodeId, transitiveVia: ['right-barrel', 'right'] },
+      ]);
+    });
+
+    it('keeps a restricted wildcard separate from a public path to the same declaration', () => {
+      const reader = file('reader', [], [named('A', 'X', 'public'), named('B', 'X', 'internal')]);
+      const files = [
+        file('lib', [def('def:lib.X', 'Class', 'lib.X')]),
+        file('public', [], [wildcard('lib')]),
+        file('internal', [], [{ ...wildcard('lib'), restrictedVisibility: 'private' }]),
+        reader,
+      ];
+      const out = finalize(
+        { files, workspaceIndex: undefined },
+        {
+          ...defaultHooks(files),
+          wildcardCollisionNamespaces: () => ['value'],
+          importRestrictionAdmits: (_, declaring, viewer) => declaring === viewer,
+        },
+      );
+      expect(out.imports.get(reader.moduleScope)).toMatchObject([
+        { targetDefId: 'def:lib.X', transitiveVia: ['public', 'lib'] },
+        { linkStatus: 'unresolved' },
+      ]);
+    });
+
     it('resolves arbitrarily deep re-export chains without stack overflow (1000 hops, fully linked)', () => {
       // Build a 1000-link chain a₀ → a₁ → … → a₁₀₀₀, where each
       // intermediate is `export { X } from './aₙ₊₁'`. Only the last

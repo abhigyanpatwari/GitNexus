@@ -18,9 +18,12 @@
  * `referenceIndex` output and its own `nodeLookup`.
  */
 
-import type { Reference, ScopeId } from 'gitnexus-shared';
+import { skipsReferenceSite } from '../reference-site-skip.js';
+import { makeScopeId, type Reference, type ScopeId } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import { CALL_TARGET_TYPES } from '../../model/symbol-table.js';
+import { selectedCallKey } from '../passes/provider-call-outcome.js';
 import { resolveCallerGraphId, resolveDefGraphId } from '../graph-bridge/ids.js';
 import { mapReferenceKindToEdgeType, referenceEdgeKey } from '../graph-bridge/edges.js';
 import type { GraphNodeLookup } from '../graph-bridge/node-lookup.js';
@@ -37,6 +40,8 @@ import { isValueDefinitionLabel } from '../../utils/ast-helpers.js';
 type ReferenceSiteSkipSet = ReadonlySet<string>;
 
 export interface EmitReferencesOptions {
+  /** Full call ranges to exclude from property dispatch. */
+  readonly resolvedCallSites?: Set<string>;
   /** When true, a constructor-form call site's edge gets ` (constructor)`
    *  appended to its reason. See `ScopeResolver.markConstructionSites`. */
   readonly markConstructionSites?: boolean;
@@ -121,10 +126,26 @@ export function emitReferencesViaLookup(
     const fromScopeMeta = scopes.scopeTree.getScope(fromScope);
     const fromFilePath = fromScopeMeta?.filePath;
 
+    // A type alias owns the types in its signature. Runtime references from
+    // the surrounding scope still belong to their executable caller.
+    const alias =
+      fromScopeMeta?.kind === 'Class' &&
+      fromScopeMeta.ownedDefs.find(
+        (def) =>
+          def.type === 'TypeAlias' &&
+          def.declarationRange &&
+          makeScopeId({
+            filePath: def.filePath,
+            range: def.declarationRange,
+            kind: fromScopeMeta.kind,
+          }) === fromScope,
+      );
+    const aliasId = alias ? resolveDefGraphId(alias.filePath, alias, nodeLookup) : undefined;
+
     for (const ref of refs) {
       if (skipSites !== undefined && fromFilePath !== undefined) {
         const siteKey = `${fromFilePath}:${ref.atRange.startLine}:${ref.atRange.startCol}`;
-        if (skipSites.has(siteKey)) {
+        if (skipsReferenceSite(skipSites, siteKey, ref)) {
           skipped++;
           continue;
         }
@@ -165,22 +186,21 @@ export function emitReferencesViaLookup(
       // skipped, and so are value-ref CALLS (#2437) — a property-value
       // reference is not a call site U1 could have stamped. `fromFilePath`
       // is the call-site (caller) file — the same file U1 stamps the site on.
-      if (
-        calleeIdSink !== undefined &&
-        edgeType === 'CALLS' &&
-        ref.kind === 'call' &&
-        fromFilePath !== undefined
-      ) {
-        calleeIdSink.add(fromFilePath, ref.atRange.startLine, ref.atRange.startCol, targetGraphId);
+      if (ref.kind === 'call' && fromFilePath !== undefined) {
+        calleeIdSink?.add(fromFilePath, ref.atRange.startLine, ref.atRange.startCol, targetGraphId);
+        if (options?.resolvedCallSites && CALL_TARGET_TYPES.has(targetDef.type)) {
+          options.resolvedCallSites.add(selectedCallKey(fromFilePath, ref.atRange));
+        }
       }
 
-      const dedupKey = referenceEdgeKey(edgeType, callerGraphId, targetGraphId, ref);
+      const sourceId = ref.kind === 'type-reference' ? (aliasId ?? callerGraphId) : callerGraphId;
+      const dedupKey = referenceEdgeKey(edgeType, sourceId, targetGraphId, ref);
       if (seen.has(dedupKey)) continue;
       seen.add(dedupKey);
 
       graph.addRelationship({
         id: `rel:${dedupKey}`,
-        sourceId: callerGraphId,
+        sourceId,
         targetId: targetGraphId,
         type: edgeType,
         confidence: ref.confidence,

@@ -96,7 +96,8 @@ describe('MCP index generation freshness', () => {
     const text = (result.content as Array<{ type: string; text: string }>).find(
       (item) => item.type === 'text',
     )!.text;
-    const hint = name === 'query' ? '' : getNextStepHint(name, args);
+    // query and context carry their hint inside the JSON as `next`.
+    const hint = name === 'query' || name === 'context' ? '' : getNextStepHint(name, args);
     return JSON.parse(hint ? text.slice(0, -hint.length) : text);
   }
 

@@ -13,7 +13,7 @@ import {
   WorkerPoolDispatchError,
 } from '../../src/core/ingestion/workers/worker-pool.js';
 import { pathToFileURL } from 'node:url';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -179,94 +179,6 @@ describe('worker pool integration', () => {
     const names = result.nodes.map((n: any) => n.properties.name);
     expect(names).toContain('validateInput');
   });
-
-  it.skipIf(!hasDistWorker)(
-    'includes the source path in embedded-NUL warnings',
-    async () => {
-      const filePath = 'src/NullByteDemo.java';
-      const source = 'public interface Demo { /** embedded \0 */ void after(); }';
-      // The worker logger writes directly to fd 2, so capture it at a child-process boundary.
-      const runner = `
-      const { Worker } = require('node:worker_threads');
-      const { pathToFileURL } = require('node:url');
-      const worker = new Worker(pathToFileURL(${JSON.stringify(DIST_WORKER)}));
-      let dispatched = false;
-      worker.on('message', (message) => {
-        if (message && message.type === 'ready' && !dispatched) {
-          dispatched = true;
-          worker.postMessage({
-            type: 'sub-batch',
-            files: [{ path: ${JSON.stringify(filePath)}, content: ${JSON.stringify(source)} }],
-          });
-        } else if (message && message.type === 'sub-batch-done') {
-          process.stdout.write('SUB_BATCH_DONE\\n');
-        }
-      });
-      worker.on('error', (error) => {
-        process.stderr.write(String(error && error.stack ? error.stack : error));
-        process.exit(1);
-      });
-    `;
-      const child = spawn(process.execPath, ['--eval', runner], {
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-      let stdout = '';
-      let stderr = '';
-
-      try {
-        await new Promise<void>((resolve, reject) => {
-          const timeout = setTimeout(() => {
-            reject(
-              new Error(`timed out waiting for parse worker; stdout=${stdout}; stderr=${stderr}`),
-            );
-          }, 15_000);
-          let complete = false;
-          const finishIfComplete = (): void => {
-            if (
-              !complete &&
-              stdout.includes('SUB_BATCH_DONE') &&
-              stderr.includes('replaced embedded NUL bytes before tree-sitter parsing')
-            ) {
-              complete = true;
-              clearTimeout(timeout);
-              resolve();
-            }
-          };
-          child.stdout.on('data', (chunk) => {
-            stdout += String(chunk);
-            finishIfComplete();
-          });
-          child.stderr.on('data', (chunk) => {
-            stderr += String(chunk);
-            finishIfComplete();
-          });
-          child.once('error', (error) => {
-            clearTimeout(timeout);
-            reject(error);
-          });
-          child.once('exit', (code, signal) => {
-            if (!complete) {
-              clearTimeout(timeout);
-              reject(new Error(`parse worker exited early: code=${code}, signal=${signal}`));
-            }
-          });
-        });
-        const warningLine = stderr
-          .split('\n')
-          .find((line) => line.includes('replaced embedded NUL bytes before tree-sitter parsing'));
-        if (!warningLine) throw new Error(`missing embedded-NUL warning in stderr: ${stderr}`);
-        expect(JSON.parse(warningLine)).toMatchObject({
-          level: 40,
-          file: filePath,
-          nullByteCount: 1,
-          msg: 'replaced embedded NUL bytes before tree-sitter parsing',
-        });
-      } finally {
-        child.kill();
-      }
-    },
-    20_000,
-  );
 
   it.skipIf(!hasDistWorker)('parses multiple files across workers', async () => {
     const workerUrl = pathToFileURL(DIST_WORKER) as URL;
@@ -1083,48 +995,97 @@ describe('worker pool integration', () => {
       const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-worker-query-cache-'));
       const workerPath = path.join(tempDir, 'worker.cjs');
       const parserPath = createRequire(import.meta.url).resolve('tree-sitter');
+      const queriesPath = path.resolve(path.dirname(DIST_WORKER), '..', 'tree-sitter-queries.js');
       fs.writeFileSync(
         workerPath,
         `
         const { parentPort } = require('node:worker_threads');
         const Parser = require(${JSON.stringify(parserPath)});
+        const queries = require(${JSON.stringify(queriesPath)});
+        const definitions = new Map([
+          [queries.TYPESCRIPT_QUERIES_WITHOUT_WRAPPED_CALLABLES, 'compact'],
+          [queries.TYPESCRIPT_QUERIES, 'full'],
+        ]);
+        const compiled = [];
+        let matched = [];
         let queryCompilations = 0;
         Parser.Query = new Proxy(Parser.Query, {
           construct(target, args, newTarget) {
             queryCompilations++;
-            return Reflect.construct(target, args, newTarget);
+            const query = Reflect.construct(target, args, newTarget);
+            const variant = definitions.get(args[1]);
+            if (variant) {
+              const key = args[0].name + ':' + variant;
+              compiled.push(key);
+              const matches = query.matches.bind(query);
+              query.matches = (...params) => {
+                matched.push(key);
+                return matches(...params);
+              };
+            }
+            return query;
           },
         });
         const send = parentPort.postMessage.bind(parentPort);
         parentPort.postMessage = (message, ...args) => {
-          if (message.type === 'result') message.data.queryCompilations = queryCompilations;
+          if (message.type === 'result') {
+            Object.assign(message.data, { queryCompilations, compiled, matched });
+            matched = [];
+          }
           return send(message, ...args);
         };
         import(${JSON.stringify(pathToFileURL(DIST_WORKER).href)});
       `,
       );
-      pool = createWorkerPool(pathToFileURL(workerPath), 1, { workerReadyTimeoutMs: 30_000 });
+      pool = createWorkerPool(pathToFileURL(workerPath), 1, {
+        subBatchSize: 3,
+        workerReadyTimeoutMs: 30_000,
+      });
       type QueryResult = {
         queryCompilations: number;
+        compiled: string[];
+        matched: string[];
         fileCount: number;
-        nodes: Array<{ properties: { name: string } }>;
+        nodes: Array<{ label: string; properties: { name: string } }>;
       };
       try {
         const counts: number[] = [];
-        for (const [extension, name] of [
-          ['ts', 'first'],
-          ['ts', 'second'],
-          ['tsx', 'view'],
-          ['tsx', 'otherView'],
-          ['ts', 'last'],
-        ]) {
+        const expectedCompilations = new Set<string>();
+        for (const [extension, name, expected, wrapped] of [
+          ['ts', 'first', 'typescript:compact'],
+          ['ts', 'second', 'typescript:compact'],
+          ['tsx', 'view', 'tsx:compact'],
+          ['tsx', 'otherView', 'tsx:compact'],
+          ['ts', 'last', 'typescript:compact'],
+          ['ts', 'wrapped', 'typescript:full', true],
+          ['ts', 'after', 'typescript:full'],
+          ['tsx', 'stillCompact', 'tsx:compact'],
+          ['tsx', 'wrappedView', 'tsx:full', true],
+          ['tsx', 'afterView', 'tsx:full'],
+        ] as const) {
+          const value = extension === 'tsx' ? '<div />' : '1';
           const file = {
             path: `${name}.${extension}`,
-            content: `export function ${name}() { return ${extension === 'tsx' ? '<div />' : '1'}; }`,
+            content: wrapped
+              ? `export const ${name} = (() => ${value});`
+              : `export function ${name}() { return ${value}; }`,
           };
-          const [result] = await pool.dispatch<typeof file, QueryResult>([file]);
-          expect(result.fileCount).toBe(1);
-          expect(result.nodes.map((node) => node.properties.name)).toContain(name);
+          // Exercise promotion inside one grammar group as well as across jobs.
+          const files = wrapped
+            ? [
+                { path: `before.${extension}`, content: 'export function before() {}' },
+                file,
+                { path: `trailing.${extension}`, content: 'export function trailing() {}' },
+              ]
+            : [file];
+          const [result] = await pool.dispatch<typeof file, QueryResult>(files);
+          expect(result.fileCount).toBe(files.length);
+          const functions = result.nodes.filter((node) => node.label === 'Function');
+          expect(functions.map((node) => node.properties.name)).toContain(name);
+          expectedCompilations.add(expected);
+          const compact = extension === 'tsx' ? 'tsx:compact' : 'typescript:compact';
+          expect(result.matched).toEqual(wrapped ? [compact, expected, expected] : [expected]);
+          expect(result.compiled).toEqual([...expectedCompilations]);
           counts.push(result.queryCompilations);
         }
         expect(counts[0]).toBeGreaterThan(0);

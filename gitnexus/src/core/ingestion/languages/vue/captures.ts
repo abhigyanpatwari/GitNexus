@@ -18,7 +18,7 @@
 import type { CaptureMatch } from 'gitnexus-shared';
 import { extractVueScript } from '../../vue-sfc-extractor.js';
 import { emitTsScopeCaptures } from '../typescript/captures.js';
-import { emitJsScopeCaptures } from '../javascript/captures.js';
+import { emitJsScopeCaptures, jsSubscriptSelectsElement } from '../javascript/captures.js';
 
 const DECLARATION_ANCHORS = [
   '@declaration.function',
@@ -95,7 +95,13 @@ export function emitVueScopeCaptures(
   // preserve cross-file import/type context for `.vue` callers. These are
   // already plain script files, so no SFC extraction is needed.
   if (!filePath.endsWith('.vue')) {
-    return emitTsScopeCaptures(sourceText, filePath, cachedTree);
+    return emitTsScopeCaptures(
+      sourceText,
+      filePath,
+      cachedTree,
+      undefined,
+      jsSubscriptSelectsElement,
+    );
   }
 
   if (sourceMeta?.sourceKind === 'pre-extracted-script') {
@@ -105,7 +111,13 @@ export function emitVueScopeCaptures(
     // getLanguage() cannot prove grammar compatibility, so never give that
     // tree to the JavaScript query. This parse stays inside the worker.
     return withGraphPositions(
-      emit(sourceText, filePath, isJavaScript ? undefined : cachedTree, sourceMeta),
+      emit(
+        sourceText,
+        filePath,
+        isJavaScript ? undefined : cachedTree,
+        sourceMeta,
+        jsSubscriptSelectsElement,
+      ),
       sourceMeta.lineOffset ?? 0,
       sourceMeta.sourceLineMap,
     );
@@ -117,19 +129,16 @@ export function emitVueScopeCaptures(
   // Select captures based on script lang attribute.
   // Use TS grammar unless ALL blocks explicitly request JS/JSX.
   // Mixed-lang: TS handles JS natively; JS grammar chokes on TS syntax.
-  if (extracted.lang === 'js' || extracted.lang === 'jsx') {
-    return withGraphPositions(
-      emitJsScopeCaptures(extracted.scriptContent, filePath, cachedTree, {
-        scriptLanguage: extracted.lang,
-      }),
-      extracted.lineOffset,
-      extracted.sourceLineMap,
-    );
-  }
+  const emit =
+    extracted.lang === 'js' || extracted.lang === 'jsx' ? emitJsScopeCaptures : emitTsScopeCaptures;
   return withGraphPositions(
-    emitTsScopeCaptures(extracted.scriptContent, filePath, cachedTree, {
-      scriptLanguage: extracted.lang,
-    }),
+    emit(
+      extracted.scriptContent,
+      filePath,
+      cachedTree,
+      { scriptLanguage: extracted.lang },
+      jsSubscriptSelectsElement,
+    ),
     extracted.lineOffset,
     extracted.sourceLineMap,
   );

@@ -22,7 +22,7 @@ export const DEFAULT_REAL_CODE_CASES = [
     file_path: 'gitnexus/src/cli/eval-server.ts',
     kind: 'Function',
     direction: 'upstream',
-    line: 208,
+    line: 760,
   },
   {
     name: 'cli-impact-command-downstream',
@@ -30,11 +30,9 @@ export const DEFAULT_REAL_CODE_CASES = [
     file_path: 'gitnexus/src/cli/tool.ts',
     kind: 'Function',
     direction: 'downstream',
-    // Block-start line of the coalesced backend-call statement group. The CFG
-    // coalesces lines 162-192 into one BasicBlock, so an anchor mid-block (e.g.
-    // 173) lands on no block start and degrades to pdg-no-block-at-line. Seed the
-    // block's start line so the intra slice is exercised on a real statement.
-    line: 162,
+    // Anchor the first statement of the backend-call block. Only block starts
+    // seed a statement slice, even when several statements share a block.
+    line: 337,
   },
   {
     name: 'pdg-engine-downstream',
@@ -42,10 +40,8 @@ export const DEFAULT_REAL_CODE_CASES = [
     file_path: 'gitnexus/src/mcp/local/pdg-impact.ts',
     kind: 'Function',
     direction: 'downstream',
-    // Block-start line of the function's opening coalesced statement group
-    // (the destructure + budget setup spanning 912+). Mid-block lines like 952
-    // resolve to no block start; 912 seeds a real, statement-rich intra slice.
-    line: 912,
+    // The opening destructure and budget setup share a block.
+    line: 2463,
   },
   {
     name: 'pdg-dispatch-upstream',
@@ -53,15 +49,15 @@ export const DEFAULT_REAL_CODE_CASES = [
     file_path: 'gitnexus/src/mcp/local/local-backend.ts',
     kind: 'Method',
     direction: 'upstream',
-    line: 4427,
+    line: 8405,
   },
   {
     name: 'pdg-compose-downstream',
     target: 'composeUnifiedPdgImpactResult',
-    file_path: 'gitnexus/src/mcp/local/local-backend.ts',
-    kind: 'Method',
+    file_path: 'gitnexus/src/mcp/local/pdg-impact.ts',
+    kind: 'Function',
     direction: 'downstream',
-    line: 4850,
+    line: 3139,
   },
 ];
 

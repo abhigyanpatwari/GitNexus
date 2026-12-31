@@ -12,6 +12,7 @@ export type JavaPrimitive =
   | 'double';
 export type JavaType =
   | { readonly kind: 'primitive'; readonly name: JavaPrimitive }
+  | { readonly kind: 'variable'; readonly declaration: string }
   | {
       readonly kind: 'reference';
       readonly name: string;
@@ -77,25 +78,37 @@ const unboxes = new Map(
   Object.entries(boxes).map(([primitive, box]) => [box, primitive as JavaPrimitive]),
 );
 
+const comparable = 'java.lang.Comparable';
+const numericBoxParents = ['java.lang.Number', comparable];
+const comparableValueParents = ['java.lang.Object', 'java.io.Serializable', comparable];
+
 /** These summaries are only used after a provider proves qualified JDK type
  * identity. Collection edges preserve their invariant element arguments. */
 const jdkParents: Readonly<Record<string, readonly string[]>> = {
   'java.lang.Object': [],
-  'java.lang.String': ['java.lang.Object', 'java.lang.CharSequence', 'java.io.Serializable'],
+  'java.lang.String': [...comparableValueParents, 'java.lang.CharSequence'],
   'java.lang.Number': ['java.lang.Object', 'java.io.Serializable'],
-  'java.lang.Byte': ['java.lang.Number'],
-  'java.lang.Short': ['java.lang.Number'],
-  'java.lang.Integer': ['java.lang.Number'],
-  'java.lang.Long': ['java.lang.Number'],
-  'java.lang.Float': ['java.lang.Number'],
-  'java.lang.Double': ['java.lang.Number'],
-  'java.lang.Boolean': ['java.lang.Object', 'java.io.Serializable'],
-  'java.lang.Character': ['java.lang.Object', 'java.io.Serializable'],
+  'java.lang.Byte': numericBoxParents,
+  'java.lang.Short': numericBoxParents,
+  'java.lang.Integer': numericBoxParents,
+  'java.lang.Long': numericBoxParents,
+  'java.lang.Float': numericBoxParents,
+  'java.lang.Double': numericBoxParents,
+  'java.lang.Boolean': comparableValueParents,
+  'java.lang.Character': comparableValueParents,
   'java.lang.CharSequence': ['java.lang.Object'],
   'java.lang.Cloneable': ['java.lang.Object'],
   'java.io.Serializable': ['java.lang.Object'],
   'java.lang.Iterable': ['java.lang.Object'],
   'java.lang.Runnable': ['java.lang.Object'],
+  'java.lang.AutoCloseable': ['java.lang.Object'],
+  'java.io.Closeable': ['java.lang.AutoCloseable'],
+  [comparable]: ['java.lang.Object'],
+  'java.lang.Throwable': ['java.lang.Object', 'java.io.Serializable'],
+  'java.lang.Exception': ['java.lang.Throwable'],
+  'java.lang.RuntimeException': ['java.lang.Exception'],
+  'java.lang.Error': ['java.lang.Throwable'],
+  'java.io.IOException': ['java.lang.Exception'],
   'java.util.Collection': ['java.lang.Iterable'],
   'java.util.List': ['java.util.Collection'],
   'java.util.Set': ['java.util.Collection'],
@@ -117,6 +130,10 @@ const parameterizedJdk = new Set([
   'java.util.HashMap',
 ]);
 const finalJdk = new Set(['java.lang.String', ...Object.values(boxes)]);
+/** Platform owners whose static on-demand imports are known to introduce no member types. */
+export const JAVA_PLATFORM_OWNERS_WITHOUT_MEMBER_TYPES: ReadonlySet<string> = new Set([
+  'java.lang.Math',
+]);
 export const KNOWN_JAVA_PLATFORM_TYPES = new Set([
   ...Object.keys(jdkParents),
   'java.util.Arrays',
@@ -132,6 +149,8 @@ export function sameJavaType(left: JavaType, right: JavaType, depth = 0): JavaVe
   if (left.kind === 'unknown' || right.kind === 'unknown') return 'unknown';
   if (left.kind !== right.kind) return 'no';
   if (left.kind === 'null') return 'yes';
+  if (left.kind === 'variable' && right.kind === 'variable')
+    return left.declaration === right.declaration ? 'yes' : 'no';
   if (left.kind === 'primitive' && right.kind === 'primitive')
     return left.name === right.name ? 'yes' : 'no';
   if (left.kind === 'array' && right.kind === 'array')
@@ -146,6 +165,16 @@ export function sameJavaType(left: JavaType, right: JavaType, depth = 0): JavaVe
   return 'no';
 }
 
+function platformParentType(parent: string, from: JavaReferenceType): JavaReferenceType {
+  // String and each boxed primitive implement Comparable of their own class.
+  if (parent === comparable) return { kind: 'reference', name: parent, arguments: [from] };
+  return {
+    kind: 'reference',
+    name: parent,
+    arguments: parameterizedJdk.has(parent) ? from.arguments : [],
+  };
+}
+
 export function javaSubtype(
   from: JavaType,
   to: JavaType,
@@ -155,6 +184,14 @@ export function javaSubtype(
   if (depth >= MAX_JAVA_TYPE_DEPTH) return 'unknown';
   if (from.kind === 'unknown' || to.kind === 'unknown') return 'unknown';
   if (sameJavaType(from, to, depth) === 'yes') return 'yes';
+  if (from.kind === 'variable' || to.kind === 'variable') {
+    if (
+      from.kind === 'null' ||
+      (to.kind === 'reference' && to.name === 'java.lang.Object' && to.sourceId === undefined)
+    )
+      return 'yes';
+    return 'unknown';
+  }
   if (from.kind === 'null') return to.kind === 'reference' || to.kind === 'array' ? 'yes' : 'no';
   if (from.kind === 'primitive' || to.kind === 'primitive') {
     return from.kind === 'primitive' &&
@@ -191,16 +228,7 @@ export function javaSubtype(
   if (parents === undefined) return 'unknown';
   let uncertain = false;
   for (const parent of parents) {
-    const result = javaSubtype(
-      {
-        kind: 'reference',
-        name: parent,
-        arguments: parameterizedJdk.has(parent) ? from.arguments : [],
-      },
-      to,
-      relations,
-      depth + 1,
-    );
+    const result = javaSubtype(platformParentType(parent, from), to, relations, depth + 1);
     if (result === 'yes') return 'yes';
     if (result === 'unknown') uncertain = true;
   }

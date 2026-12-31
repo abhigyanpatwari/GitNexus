@@ -12,6 +12,7 @@ export { structurePhase, type StructureOutput } from './structure.js';
 export { markdownPhase, type MarkdownOutput } from './markdown.js';
 export { cobolPhase, type CobolOutput } from './cobol.js';
 export { parsePhase, type ParseOutput } from './parse.js';
+export { templateLinksPhase, type TemplateLinksOutput } from './template-links.js';
 export { routesPhase, type RoutesOutput, type RouteEntry } from './routes.js';
 export { toolsPhase, type ToolsOutput, type ToolDef } from './tools.js';
 export { ormPhase, type ORMOutput } from './orm.js';
@@ -21,6 +22,7 @@ export {
   type ScopeResolutionOutput,
 } from '../scope-resolution/pipeline/phase.js';
 export { springConfigPhase, type SpringConfigOutput } from './spring-config.js';
+export { symfonyConfigPhase, type SymfonyConfigOutput } from '../languages/index.js';
 export { springDestinationsPhase, type SpringDestinationsOutput } from './spring-destinations.js';
 export {
   springAutoConfigurationPhase,

@@ -7,7 +7,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { builtinModules } from 'node:module';
+import { builtinModules, createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -23,6 +23,12 @@ import { GRAMMAR_SOURCES } from '../../src/core/tree-sitter/grammar-sources.js';
 import { VENDORED_GRAMMAR_PACKAGES } from '../../src/core/tree-sitter/vendored-grammars.js';
 
 const sourceRoot = fileURLToPath(new URL('../../src/', import.meta.url));
+const vendoredImports = new Map(
+  Array.from(VENDORED_GRAMMAR_PACKAGES, (name) => [
+    `#vendor/${name}`,
+    path.resolve(sourceRoot, '../vendor', name, 'bindings/node/index.js'),
+  ]),
+);
 const packageInputs = new Set<string>([
   ...PARSE_CACHE_PACKAGE_INPUTS,
   ...Object.values(GRAMMAR_SOURCES).map((source) => source.packageName),
@@ -34,10 +40,22 @@ const builtins = new Set(builtinModules.flatMap((name) => [name, `node:${name}`]
 // Each exception is non-parser infrastructure reached by the conservative
 // ingestion boundary. New outside inputs must receive an explicit decision.
 const infrastructure: Record<string, string> = {
+  'core/ingestion/community-processor.ts:../vendor/leiden/index.cjs':
+    'Vendored Leiden runs after parsing, independently protected by analyzer freshness.',
+  'core/ingestion/call-compatibility.ts:storage/git.ts':
+    'Type-only diff contract used when checking callers of changed declarations.',
+  'core/ingestion/languages/php/symfony-config.ts:core/group/extractors/fs-utils.ts':
+    'The Symfony phase reads Composer and service files after parsing, including on cache hits.',
+  'core/ingestion/languages/python/signature-changes.ts:storage/git.ts':
+    'Selects Git images for query-time signature comparisons.',
+  'core/ingestion/languages/python/signature-images.ts:core/group/extractors/fs-utils.ts':
+    'Reads bounded caller source for query-time signature comparisons.',
   'config/ignore-service.ts:storage/git.ts':
     'Ignore-file discovery changes the enumerated source inputs, already included in chunk keys.',
   'core/analyzer-identity.ts:storage/repo-manager.ts':
     'Type-only analyzer receipt contract; parser identity uses independent frames.',
+  'core/ingestion/utils/effective-ram.ts:core/analysis-resource-budget.ts':
+    'The minimum graph pool size is used only to report a reservation in heap warnings.',
   'core/ingestion/finalize-orchestrator.ts:storage/scope-index-store.ts':
     'Post-parse scope-tree persistence; not worker results or ParsedFile extraction.',
   'core/ingestion/scope-resolution/pipeline/run.ts:storage/scope-index-store.ts':
@@ -68,20 +86,6 @@ const infrastructurePackages: Record<string, string> = {
     'Community detection runs after parsing and does not produce cached parser facts.',
   'core/ingestion/community-processor.ts:graphology-types': 'Type-only community graph contract.',
 };
-const dynamicBoundaries: Record<string, string> = {
-  'core/ingestion/community-processor.ts:_require(leidenPath)':
-    'Vendored Leiden runs after parsing, independently protected by analyzer freshness.',
-  'core/tree-sitter/grammar-sources.ts:requireVendoredGrammar(this.packageName)':
-    'The single grammar registry selects names from the separately validated vendored inventory.',
-  'core/tree-sitter/grammar-sources.ts:_require(this.packageName)':
-    'The single grammar registry supplies every packageName to dependencyTrees.',
-  "core/tree-sitter/grammar-sources.ts:_require(path.join(root, 'src/node-types.json'))":
-    'The C# package payload includes node-types.json and every native candidate.',
-  'core/tree-sitter/grammar-sources.ts:_require.resolve(`${this.packageName}/package.json`)':
-    'The registry package manifest is hashed alongside its entire native-loader payload.',
-  'core/tree-sitter/vendored-grammars.ts:_require(vendoredGrammarDir(packageName))':
-    'The validated vendored inventory is hashed in dependencyTrees.',
-};
 
 const covered = (relative: string) =>
   relative.startsWith('_shared/') ||
@@ -93,7 +97,8 @@ const sourcePath = (file: string) =>
     .replace(/\.d\.(ts|mts|cts)$/, '.$1')
     .replace(/\.(js|jsx|mjs|cjs)$/, (extension) => extension.replace('js', 'ts'));
 
-function audit(relative: string, source: string): string[] {
+function audit(relative: string, source: string, root = sourceRoot): string[] {
+  const resolve = createRequire(path.join(root, relative)).resolve;
   relative = sourcePath(relative);
   const ast = parse(source, { sourceType: 'module', plugins: ['typescript'] });
   const text = (node: Node) => source.slice(node.start ?? 0, node.end ?? 0);
@@ -112,10 +117,15 @@ function audit(relative: string, source: string): string[] {
   // Logging only: the logger never contributes parser facts.
   const check = (specifier: string) => {
     if (builtins.has(specifier)) return;
+    const expected = vendoredImports.get(specifier);
+    if (expected) {
+      if (resolve(specifier) !== expected)
+        violations.push(`${relative} -> unexpected binding:${specifier}`);
+      return;
+    }
     if (specifier.startsWith('.')) {
-      const target = sourcePath(
-        path.posix.normalize(path.posix.join(path.posix.dirname(relative), specifier)),
-      );
+      const resolved = path.posix.join(path.posix.dirname(relative), specifier);
+      const target = resolved.startsWith('../') ? resolved : sourcePath(resolved);
       if (
         !covered(target) &&
         target !== 'core/logger.ts' &&
@@ -159,8 +169,7 @@ function audit(relative: string, source: string): string[] {
     ) {
       const specifier = node.arguments[0];
       if (specifier?.type === 'StringLiteral') check(specifier.value);
-      else if (!dynamicBoundaries[`${relative}:${text(node)}`])
-        violations.push(`${relative} -> dynamic:${text(node)}`);
+      else violations.push(`${relative} -> dynamic:${text(node)}`);
     } else if (
       node.type === 'NewExpression' &&
       node.callee.type === 'Identifier' &&
@@ -177,22 +186,27 @@ function audit(relative: string, source: string): string[] {
 }
 
 function sourceFiles(directory: string): string[] {
-  return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
-    const candidate = path.join(directory, entry.name);
-    return entry.isDirectory()
-      ? sourceFiles(candidate)
-      : /\.(?:[cm]?[jt]s|[jt]sx)$/.test(entry.name)
-        ? [candidate]
-        : [];
-  });
+  const files: string[] = [];
+  const directories = [directory];
+  for (const dir of directories) {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const file = path.join(dir, entry.name);
+      if (entry.isDirectory()) directories.push(file);
+      else if (/\.(?:[cm]?[jt]s|[jt]sx)$/.test(entry.name)) files.push(file);
+    }
+  }
+  return files;
 }
 
 describe('parse artifact input ownership', () => {
-  it('classifies every local import, re-export, literal dynamic import and runtime asset', () => {
-    const buildRoots = [sourceRoot];
-    const distRoot = path.resolve(sourceRoot, '../dist');
-    if (existsSync(path.join(distRoot, 'core/ingestion'))) buildRoots.push(distRoot);
-    const violations = buildRoots.flatMap((root) => {
+  const distRoot = path.resolve(sourceRoot, '../dist');
+  const builds = [{ name: 'src', root: sourceRoot }];
+  if (existsSync(path.join(distRoot, 'core/ingestion')))
+    builds.push({ name: 'dist', root: distRoot });
+
+  it.each(builds)(
+    'classifies every local import, re-export, literal dynamic import and runtime asset in $name',
+    ({ root }) => {
       const compiled = root === distRoot;
       const files = new Set([
         ...PARSE_CACHE_BASE_ROOTS.flatMap((owned) => sourceFiles(path.join(root, owned))),
@@ -205,14 +219,18 @@ describe('parse artifact input ownership', () => {
           ),
         ),
       ]);
-      return [...files]
+      const violations = [...files]
         .filter(existsSync)
         .flatMap((file) =>
-          audit(path.relative(root, file).split(path.sep).join('/'), readFileSync(file, 'utf8')),
+          audit(
+            path.relative(root, file).split(path.sep).join('/'),
+            readFileSync(file, 'utf8'),
+            root,
+          ),
         );
-    });
-    expect([...new Set(violations)].sort()).toEqual([]);
-  });
+      expect([...new Set(violations)].sort()).toEqual([]);
+    },
+  );
 
   it.each([
     ['ts', 'ts'],
@@ -250,6 +268,7 @@ describe('parse artifact input ownership', () => {
     "const grammar = new URL('../../outside.wasm', import.meta.url);",
     'const parser = import(providerPath);',
     'const parser = require(providerPath);',
+    "const grammar = require('#vendor/tree-sitter-unknown');",
     'const load = createRequire(import.meta.url); const parser = load(providerPath);',
     "const parser = require.resolve('../../outside.js');",
     'const grammar = new URL(grammarPath, import.meta.url);',

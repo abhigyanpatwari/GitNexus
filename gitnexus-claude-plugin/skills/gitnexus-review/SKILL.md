@@ -136,26 +136,25 @@ and do not claim a complete graph-backed review.
 
 ## Expert lenses
 
-Depth comes from matching reviewers to what actually changed, not from one
-generalist pass. After workflow step 2, group the changed files and symbols
-by the functional areas the graph already knows — the index's cluster
-listing; `context` names each symbol's cluster — and give each touched area
-an expert lens: a reviewer charged with that domain's contracts, invariants,
-and failure modes, grounded in the repo's own material (architecture docs,
-agent rules, the domain's tests) before judging the diff. A lens verifies,
-not just reads: when the changed code is a pure function reachable from the
-repo's own toolchain — parsers, extractors, capture emitters, formatters —
-execute it on the candidate failing shape (a scratch probe, deleted
-afterward) and cite the observed output. An empirical probe outranks source
-reading in the evidence hierarchy; role swaps, dead branches, and
-error-recovery-dependent behavior repeatedly pass a reading and fail a
-ten-line probe. The numbered
-workflow runs exactly once; dispatch the lens passes after step 6, handing
-each lens the evidence already collected rather than letting lenses repeat
-the `impact`, `context`, or taint calls. In GitNexus
-itself, for example: shared ingestion-pipeline changes get an ingestion
-expert plus one language expert per changed language extractor; embeddings
-changes an embeddings expert; LadybugDB/storage changes a Ladybug expert.
+After step 2, group changed files and symbols by functional area using the
+diff and the index's cluster listing. `context` identifies each symbol's
+cluster. Use the [specialist briefs](references/specialists.md) from this
+trusted skill to assign the affected contracts. For example, a provider
+change needs a language expert. A change to the shared lookup contract
+also needs a resolution expert to check another provider.
+
+Run the numbered workflow once. Dispatch specialists after step 6 with
+the exact scope, affected callers, existing graph and taint evidence and
+a neutral question. Share results of `impact` and `context` to avoid
+repeating queries. Ground each check in the repository's architecture,
+rules and domain tests.
+
+When the runner permits it, exercise a changed pure function such as a
+parser, extractor or formatter on the suspected failing input and a
+nearby control. Use the project's toolchain, cite the observed output
+and remove any scratch probe. Prefer observed behaviour to predictions.
+If execution is unavailable, trace the input in source. Record the
+checks actually performed and any uncovered contracts in review coverage.
 
 Four cross-cutting lenses run regardless of domain:
 
@@ -210,6 +209,14 @@ this skill or its runner requires. Then dispatch all five finder lanes in
 parallel in a single message. Give each lane the diff, the changed-file
 manifest, the exact base and head identifiers, the checkout paths, and the
 slice of changed files matching its charge.
+
+In CI, honour the runner's lane selection, permissions and output formats.
+Give the selected finders the matching briefs, such as language semantics
+for correctness, caller compatibility for blast radius and test oracles
+for coverage. A bare `NO FINDINGS` tells you only that the lane reported
+no defects. Before claiming a specific check ran, verify the evidence
+yourself or record the gap. Cover unassigned questions within the same
+permissions.
 
 Treat every lane report as an unverified claim: re-anchor each finding to
 the diff, the source, or your own graph queries before it enters the

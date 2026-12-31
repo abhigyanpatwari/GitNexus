@@ -24,9 +24,11 @@ import {
 import { emitDartScopeCaptures } from '../../../src/core/ingestion/languages/dart/captures.js';
 import { emitKotlinScopeCaptures } from '../../../src/core/ingestion/languages/kotlin/index.js';
 import { emitCsharpScopeCaptures } from '../../../src/core/ingestion/languages/csharp/index.js';
+import { emitCppScopeCaptures } from '../../../src/core/ingestion/languages/cpp/captures.js';
 import { emitPhpScopeCaptures } from '../../../src/core/ingestion/languages/php/index.js';
 import { emitPythonScopeCaptures } from '../../../src/core/ingestion/languages/python/index.js';
 import { emitJsScopeCaptures } from '../../../src/core/ingestion/languages/javascript/index.js';
+import { emitTsScopeCaptures } from '../../../src/core/ingestion/languages/typescript/captures.js';
 import {
   isLanguageAvailable,
   loadLanguage,
@@ -123,6 +125,24 @@ describe('a call argument wrapping a function literal is not searched again per 
   it('PHP', () => expectLinear(NESTS.php, 14, 1));
 });
 
+it('skips enclosing local bindings for qualified calls in nested blocks', () => {
+  for (const depth of [8, 64]) {
+    const source =
+      'namespace ns { int target(); auto fp = target; void run() {' +
+      '{ auto fp = target; ns::fp();'.repeat(depth) +
+      '}'.repeat(depth) +
+      '} }';
+    resetCallableFlowCaptureStats(true);
+    try {
+      const captures = emitCppScopeCaptures(source, 'nested.cpp');
+      expect(captures.filter((match) => match['@callable-flow.invoke'])).toHaveLength(depth);
+      expect(getCallableFlowCaptureStats().qualifiedAnchorVisits).toBeLessThanOrEqual(2 * depth);
+    } finally {
+      resetCallableFlowCaptureStats();
+    }
+  }
+});
+
 function pythonOperandNodeVisits(source: string): number {
   resetCallableFlowCaptureStats(true);
   try {
@@ -140,6 +160,21 @@ function pythonOperandNodeVisits(source: string): number {
 // for `a()()...()` (32,767 at depth 128, now 510).
 describe('a nest of calls or assignments is not searched again per level', () => {
   const depths = [8, 16, 64];
+
+  it('bounds the text scanned for unary operators in nested call arguments', () => {
+    const depth = 256;
+    const source = 'f('.repeat(depth) + 'x' + ')'.repeat(depth);
+    resetCallableFlowCaptureStats(true);
+    try {
+      const captures = emitTsScopeCaptures(source, 'nest.ts');
+      expect(captures.filter((m) => m['@reference.call.free'])).toHaveLength(depth);
+      expect(getCallableFlowCaptureStats().operatorScanLength).toBeLessThanOrEqual(
+        4 * source.length,
+      );
+    } finally {
+      resetCallableFlowCaptureStats();
+    }
+  });
 
   it.each([
     {

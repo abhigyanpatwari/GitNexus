@@ -203,6 +203,40 @@ async function validateEmbeddingCheckpoint(
   callbacks.onLog?.(decision.log);
 }
 
+async function readEmbeddingTarget({
+  metadataDirectory,
+  expectedGeneration,
+}: AnalysisEmbeddingPhaseOptions) {
+  const metadata = await loadMeta(metadataDirectory);
+  if (await readPreparedAnalysis(metadataDirectory))
+    throw new Error('A prepared graph awaits publication; run gitnexus analyze before embedding.');
+  if (!metadata || metadata.incrementalInProgress || metadata.graphWriteCollapsed)
+    throw new Error('The graph is incomplete; run gitnexus analyze before embedding.');
+  if (!Number.isSafeInteger(metadata.stats?.nodes) || (metadata.stats?.nodes ?? -1) < 0)
+    throw new Error('The graph node count is unverified; run gitnexus analyze before embedding.');
+  if (expectedGeneration && metadata.graphGeneration?.id !== expectedGeneration)
+    throw new Error('Graph generation changed before embedding; retry analysis.');
+  return metadata;
+}
+
+async function validateEmbeddingCheckpoint(
+  checkpoint: NonNullable<RepoMeta['embeddingCheckpoint']>,
+  callbacks: AnalyzeCallbacks,
+) {
+  const { decideEmbeddingResume } = await import('./embedding-checkpoint.js');
+  const { resolveEmbeddingIdentity } = await import('./embeddings/embedding-identity.js');
+  const identity = resolveEmbeddingIdentity();
+  if (Object.hasOwn(checkpoint, 'recovery'))
+    throw new Error('The checkpoint references staged embeddings; run gitnexus analyze first.');
+  const decision = decideEmbeddingResume(checkpoint, identity);
+  if (decision.action === 'abort') throw new Error(decision.error);
+  if (embeddingIdentityDiffers(checkpoint, identity))
+    throw new Error(
+      'The embedding checkpoint has a different provider, model, width or local runtime validation; run gitnexus analyze --embeddings --force.',
+    );
+  callbacks.onLog?.(decision.log);
+}
+
 export async function runAnalysisEmbeddingPhase(
   options: AnalysisEmbeddingPhaseOptions,
 ): Promise<RepoMeta> {

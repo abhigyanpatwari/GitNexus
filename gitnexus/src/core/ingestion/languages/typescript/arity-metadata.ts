@@ -51,39 +51,53 @@
  */
 
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import type { ParameterInfo } from '../../method-types.js';
 import { typescriptMethodConfig } from '../../method-extractors/configs/typescript-javascript.js';
 import { declarationParameterTypes } from '../../method-extractors/declaration-facts.js';
+import { callableFieldSignature, enclosingCallableField } from './callable-fields.js';
 
 interface TsArityMetadata {
   readonly parameterCount: number | undefined;
   readonly requiredParameterCount: number | undefined;
   readonly parameterTypes: readonly string[] | undefined;
+  readonly declaredParameterTypes?: readonly string[];
 }
 
-export function computeTsArityMetadata(fnNode: SyntaxNode): TsArityMetadata {
-  const params = typescriptMethodConfig.extractParameters?.(fnNode) ?? [];
+function overloadParameterType(parameter: ParameterInfo): string {
+  if (parameter.rawType != null) return parameter.rawType;
+  // An unannotated identifier is implicit any. A binding pattern constrains the
+  // argument's shape, and a rest parameter represents a sequence of arguments.
+  if (parameter.isVariadic || parameter.name.startsWith('{') || parameter.name.startsWith('['))
+    return '';
+  return 'any';
+}
 
-  let hasRest = false;
-  let optionalCount = 0;
-  const sharedTypes = declarationParameterTypes(params);
-  let normalized: string[] | undefined;
-  let index = 0;
-  for (const p of params) {
-    if (p.isVariadic) hasRest = true;
-    else if (p.isOptional) optionalCount++;
-    const t = p.type !== null && p.type !== undefined ? stripGenericsAndArraySuffix(p.type) : '';
-    if (t !== sharedTypes[index]) {
-      normalized ??= sharedTypes.slice();
-      normalized[index] = t;
-    }
-    index++;
+export function computeTsArityMetadata(
+  fnNode: SyntaxNode,
+  isOverloadSignature = false,
+): TsArityMetadata {
+  const field = enclosingCallableField(fnNode);
+  const signature = field ? callableFieldSignature(field, fnNode) : fnNode;
+  if (!signature) {
+    return {
+      parameterCount: undefined,
+      requiredParameterCount: undefined,
+      parameterTypes: undefined,
+    };
   }
-  const types = normalized ?? sharedTypes;
+  if (field && signature.childForFieldName('parameter')) {
+    return { parameterCount: 1, requiredParameterCount: 1, parameterTypes: undefined };
+  }
+  const params = typescriptMethodConfig.extractParameters?.(signature) ?? [];
+  const { hasRest, optionalCount, requiredPrefix, types, needsWrittenTypes } = parameterMetadata(
+    params,
+    isOverloadSignature,
+  );
   const markedTypes = hasRest ? [...types, 'params'] : types;
 
-  const total = params.length;
-  const parameterCount = hasRest ? undefined : total;
-  const requiredParameterCount = hasRest ? undefined : total - optionalCount;
+  // A field has one public signature. A rest tail leaves its required prefix
+  // intact, and a default before the last required parameter still takes a slot.
+  const minimum = hasRest ? undefined : params.length - optionalCount;
 
   // Only emit parameterTypes when at least one param carries a non-
   // empty type name. An array of all empty strings adds noise to the
@@ -93,10 +107,39 @@ export function computeTsArityMetadata(fnNode: SyntaxNode): TsArityMetadata {
   const parameterTypes = hasAnyType || hasRest ? markedTypes : undefined;
 
   return {
-    parameterCount,
-    requiredParameterCount,
+    parameterCount: hasRest ? undefined : params.length,
+    requiredParameterCount: field ? requiredPrefix : minimum,
     parameterTypes,
+    ...(isOverloadSignature && (needsWrittenTypes || hasRest)
+      ? { declaredParameterTypes: params.map(overloadParameterType) }
+      : {}),
   };
+}
+
+/** Collect parameter counts and normalized types together so overload
+ * narrowing and field bounds agree on the same parameter positions. */
+function parameterMetadata(params: readonly ParameterInfo[], isOverloadSignature: boolean) {
+  let hasRest = false;
+  let optionalCount = 0;
+  let requiredPrefix = 0;
+  let needsWrittenTypes = false;
+  const sharedTypes = declarationParameterTypes(params);
+  let normalized: string[] | undefined;
+  let index = 0;
+  for (const p of params) {
+    if (p.isVariadic) hasRest = true;
+    else if (p.isOptional) optionalCount++;
+    else requiredPrefix = index + 1;
+    const t = stripGenericsAndArraySuffix(p.type ?? '');
+    if (isOverloadSignature && overloadParameterType(p) !== t) needsWrittenTypes = true;
+    if (t !== sharedTypes[index]) {
+      normalized ??= sharedTypes.slice();
+      normalized[index] = t;
+    }
+    index++;
+  }
+  const types = normalized ?? sharedTypes;
+  return { hasRest, optionalCount, requiredPrefix, types, needsWrittenTypes };
 }
 
 /**

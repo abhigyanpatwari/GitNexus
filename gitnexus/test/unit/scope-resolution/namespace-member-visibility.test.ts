@@ -12,9 +12,9 @@
  *   3. Go is the ONLY registered provider that implements it, so every other
  *      language keeps seeing every namespace member (the default).
  *
- * The end-to-end behaviour (edges in a real graph, the rename re-resolution
- * pass) lives in `test/integration/resolvers/go-namespace-member-visibility`
- * and `test/unit/rename-go-reresolution`.
+ * End-to-end namespace visibility cases run in
+ * `tools/compiler-conformance/go/product/visibility-and-values.ts`. Rename
+ * re-resolution is covered in `test/unit/rename-go-reresolution.test.ts`.
  */
 
 import { describe, expect, it } from 'vitest';
@@ -146,6 +146,13 @@ describe('goIsNamespaceMemberVisible follows the Go export rule', () => {
   ])('%s', (_label, qualifiedName, expected) => {
     expect(goIsNamespaceMemberVisible({ member: def('def:x', qualifiedName) })).toBe(expected);
   });
+
+  it.each(['Method', 'Property'] as const)(
+    'rejects a receiver %s even with an uppercase name',
+    (type) => {
+      expect(goIsNamespaceMemberVisible({ member: def('def:x', 'Open', type) })).toBe(false);
+    },
+  );
 
   it('does not refuse a declaration that carries no identifier to read', () => {
     expect(

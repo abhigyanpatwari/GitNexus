@@ -1,5 +1,25 @@
 # Migration Guide
 
+## Kotlin and Swift function IDs (#4563)
+
+After upgrading, run `gitnexus analyze` to refresh the index. Kotlin and Swift
+top-level functions now include their signature in the graph ID, even when
+there is only one declaration. For example, `Function:c.kt:useKt` becomes
+`Function:c.kt:useKt#0`. Overloads such as `kfmt(Int)` and `kfmt(String)` now
+have separate IDs, `Function:c.kt:kfmt#1~Int` and `Function:c.kt:kfmt#1~String`.
+
+Old IDs have no aliases. If you store function IDs, look up each function by
+name and file after reindexing (for example, `gitnexus context kfmt --file c.kt`).
+Choose the matching signature from the candidates and save its new UID.
+
+## Upstream impact risk (#3972)
+
+Upstream `impact` now rates the number of direct dependants. On a complete, nonempty walk, 5 direct dependants trigger MEDIUM, 15 trigger HIGH and 200 trigger CRITICAL. Process membership, module membership and indirect reach remain available in the summary. An edit gate based on HIGH or CRITICAL can therefore fire less often for a symbol with few direct callers on many flows. Downstream thresholds are unchanged.
+
+Impact omits calls inferred solely from a unique name. When a walk encounters these calls, the MCP reports `omittedNameOnlyCalls`, marks the counts as a lower bound, and returns UNKNOWN for a provisional LOW or MEDIUM rating. The web impact report also shows the omitted count. Raw graph queries can inspect these edges using `reason = 'global-name-fallback'`.
+
+An explicit `gitnexus analyze` refreshes counts in the managed instruction block, including when the index is current. A tracked instruction file can therefore change on a count-only update. Use `--instruction-file AGENTS.md` or `--instruction-file CLAUDE.md` to update one file, or `--index-only` to skip instruction files.
+
 ## Stable community and process IDs (#3855)
 
 The next analysis after upgrading rebuilds the derived graph with new IDs:
@@ -83,11 +103,18 @@ RAM to preserve independently chosen heap and worker limits. Explicit heap,
 worker and pool overrides that do not fit now fail before work starts. Reduce
 those overrides, reduce concurrent analyses, use an HTTP embedding provider, or
 increase available RAM. `--memory-budget` remains a main-heap limit;
-`--resource-budget` sets the process-family ceiling and cannot exceed RAM.
-Node's process heap flag also overrides parser-worker limits. Admission now
-reserves at least the main-heap allocation for each worker, even when
-`GITNEXUS_WORKER_HEAP_MB` requests less. Automatic concurrency can decrease;
-explicit worker counts must fit those inherited limits.
+`--resource-budget` sets the ceiling for parser and embedding reservations
+and cannot exceed RAM. Community-detection workers have separate heaps.
+Parser workers keep their own heap caps under the numeric old-space and
+semi-space flags set by the CLI. Admission reserves each worker's old-space
+cap plus 128 MiB for its young generation and native allocations. The main heap is
+sized first; automatic worker count fills what remains and may rise compared
+with earlier versions. Explicit worker counts must fit beside the main heap.
+Earlier versions ran parser workers with the main heap limit by accident; they
+now run at their admitted cap. Automatic sizing divides the remaining parser
+budget among workers, with a 512 MiB minimum old-space cap. A file larger
+than roughly 2 MB or a large explicit sub-batch can exceed the cap and
+trigger quarantine. Raise `GITNEXUS_WORKER_HEAP_MB` when raising `--max-file-size`.
 
 If a superseded or unverifiable `analysis-publication.json` blocks recovery,
 stop every reader and writer and back up the complete storage slot first.
@@ -248,9 +275,11 @@ and every field in it are identical.
 - `loadMeta` reads `gitnexus.json` first and falls back to `meta.json` when
   the primary file is absent, so a repo indexed by an older version works
   without re-analysis.
-- Each `analyze` run also reconciles the two files (the fresher `indexedAt`
-  wins and is written to both), so even a repo written by a mix of old and
-  new versions converges. Nothing is ever deleted.
+- Each `analyze` run also reconciles the two files in the locked analysis
+  slot. A valid `gitnexus.json` is authoritative; `meta.json` is used only
+  when the primary is absent. Other branch slots reconcile on their own
+  analysis runs, so an unrelated analyze cannot overwrite a concurrent
+  writer's metadata. Reconciliation never deletes either file.
 
 ### What happens on re-index?
 

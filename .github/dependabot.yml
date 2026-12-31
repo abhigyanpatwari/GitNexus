@@ -11,6 +11,7 @@ updates:
       default-days: 7
     open-pull-requests-limit: 5
     commit-message:
+      # Dependabot appends (deps) or (deps-dev) when scope is included.
       prefix: chore
       include: scope
     labels:
@@ -30,7 +31,7 @@ updates:
       default-days: 7
     open-pull-requests-limit: 5
     commit-message:
-      prefix: chore(deps)
+      prefix: chore
       include: scope
     labels:
       - dependencies
@@ -45,7 +46,7 @@ updates:
       default-days: 7
     open-pull-requests-limit: 5
     commit-message:
-      prefix: chore(deps)
+      prefix: chore
       include: scope
     labels:
       - dependencies
@@ -68,7 +69,7 @@ updates:
       semver-patch-days: 3
     open-pull-requests-limit: 10
     commit-message:
-      prefix: chore(deps)
+      prefix: chore
       include: scope
     labels:
       - dependencies
@@ -81,6 +82,10 @@ updates:
           - tree-sitter
           - tree-sitter-cli
     ignore:
+      # The required watcher supports Node 22.18. Newer Node versions use chokidar-v6.
+      - dependency-name: chokidar
+        update-types:
+          - version-update:semver-major
       # Pin the tree-sitter runtime at 0.21.x until the drift check
       # reports all grammars are peer-dep compatible with 0.25.
       - dependency-name: tree-sitter
@@ -110,7 +115,7 @@ updates:
       semver-patch-days: 3
     open-pull-requests-limit: 5
     commit-message:
-      prefix: chore(deps)
+      prefix: chore
       include: scope
     labels:
       - dependencies
@@ -132,7 +137,7 @@ updates:
       semver-patch-days: 3
     open-pull-requests-limit: 5
     commit-message:
-      prefix: chore(deps)
+      prefix: chore
       include: scope
     labels:
       - dependencies

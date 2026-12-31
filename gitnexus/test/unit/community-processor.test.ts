@@ -87,7 +87,8 @@ describe('stable community identity', () => {
             `fn:${group}${i}`,
             `${group}${i}`,
             'Function',
-            genericLabels ? 'src/flow.ts' : `src/${group}/flow.ts`,
+            // No path, so labels fall through to name prefixes or Cluster_ ids
+            genericLabels ? '' : `src/${group}/flow.ts`,
           ),
         );
       }
@@ -340,6 +341,111 @@ describe('community-processor', () => {
         expect(terminateCalls).toBe(0);
       } finally {
         vi.doUnmock('node:worker_threads');
+        vi.resetModules();
+      }
+    });
+
+    it.each([
+      ['spawns both community workers plainly before any parser worker', false],
+      ['starts both community workers through the heap lease after a parser worker', true],
+    ])('%s', async (_label, parserWorkerStarted) => {
+      const execArgv = process.execArgv;
+      const nodeOptions = process.env.NODE_OPTIONS;
+      process.execArgv = ['--max-old-space-size=3000'];
+      process.env.NODE_OPTIONS = '--max-semi-space-size=64';
+      const limits: Record<string, unknown> = {};
+      // V8 flags are process-wide: record the lease's writes instead of applying them.
+      const flagWrites: string[] = [];
+      const writesAtSpawn: Record<string, string[]> = {};
+      vi.resetModules();
+      vi.doMock('node:v8', async () => {
+        const actual = await vi.importActual<typeof import('node:v8')>('node:v8');
+        const mocked = {
+          ...actual,
+          setFlagsFromString: (flags: string) => void flagWrites.push(flags),
+          // The main heap those flags give: old space plus three 64 MiB semi-spaces.
+          getHeapStatistics: () => ({
+            ...actual.getHeapStatistics(),
+            heap_size_limit: (3000 + 3 * 64) * 1024 * 1024,
+          }),
+        };
+        return { ...mocked, default: mocked };
+      });
+      vi.doMock('node:worker_threads', () => {
+        class MockWorker extends EventEmitter {
+          constructor(
+            _source?: string,
+            options?: { workerData?: { graphologyPath?: string }; resourceLimits?: unknown },
+          ) {
+            super();
+            const graphology = Boolean(options?.workerData?.graphologyPath);
+            limits[graphology ? 'graphology' : 'icebug'] = options?.resourceLimits;
+            writesAtSpawn[graphology ? 'graphology' : 'icebug'] = [...flagWrites];
+            queueMicrotask(() => {
+              if (graphology) {
+                this.emit('message', {
+                  ok: true,
+                  communities: { 'fn:a': 0, 'fn:b': 0 },
+                  count: 1,
+                  modularity: 0,
+                });
+                return;
+              }
+              this.emit('message', { ok: true, partition: [0, 0], modularity: Number.NaN });
+            });
+          }
+
+          terminate(): Promise<number> {
+            return Promise.resolve(0);
+          }
+
+          unref(): void {}
+        }
+
+        return { Worker: MockWorker };
+      });
+
+      try {
+        if (parserWorkerStarted) {
+          // A parser worker has already started under the cleared flags.
+          const { spawnWithOwnHeapLimit } =
+            await import('../../src/core/ingestion/workers/worker-heap-limit.js');
+          spawnWithOwnHeapLimit(() => new EventEmitter() as unknown as Worker).emit('online');
+          flagWrites.length = 0;
+        }
+        const { processCommunities: processCommunitiesWithMockWorker } =
+          await import('../../src/core/ingestion/community-processor.js');
+        const graph = createKnowledgeGraph();
+        graph.addNode(makeNode('fn:a', 'a', 'Function', '/src/group/a.ts'));
+        graph.addNode(makeNode('fn:b', 'b', 'Function', '/src/group/b.ts'));
+        graph.addRelationship(makeRel('rel:ab', 'fn:a', 'fn:b'));
+
+        await processCommunitiesWithMockWorker(graph, undefined, { engine: 'icebug' });
+
+        if (!parserWorkerStarted) {
+          // As before the lease: the inherited flags give these workers their heap.
+          expect(limits).toEqual({ icebug: undefined, graphology: undefined });
+          expect(writesAtSpawn).toEqual({ icebug: [], graphology: [] });
+          expect(flagWrites).toEqual([]);
+          return;
+        }
+        // Old space and three semi-spaces keep these workers' heaps where the
+        // flags put them, although each starts with the flags cleared.
+        const inherited = { maxOldGenerationSizeMb: 3000, maxYoungGenerationSizeMb: 192 };
+        expect(limits).toEqual({ icebug: inherited, graphology: inherited });
+        const cleared = ['--max-old-space-size=0', '--max-semi-space-size=0'];
+        const restored = ['--max-old-space-size=3000', '--max-semi-space-size=64'];
+        expect(writesAtSpawn).toEqual({
+          icebug: cleared,
+          graphology: [...cleared, ...restored, ...cleared],
+        });
+        expect(flagWrites).toEqual([...cleared, ...restored, ...cleared, ...restored]);
+      } finally {
+        process.execArgv = execArgv;
+        if (nodeOptions === undefined) delete process.env.NODE_OPTIONS;
+        else process.env.NODE_OPTIONS = nodeOptions;
+        vi.doUnmock('node:worker_threads');
+        vi.doUnmock('node:v8');
         vi.resetModules();
       }
     });
@@ -632,6 +738,60 @@ module.exports = {
       expect(second.rawMemberships).toEqual(first.rawMemberships);
       expect(second.stats.modularity).toBe(first.stats.modularity);
     });
+  });
+});
+
+describe('community labels', () => {
+  // Fully connected symbols form one community; each entry is a member's filePath.
+  const labelFor = async (filePaths: string[]) => {
+    const graph = createKnowledgeGraph();
+    filePaths.forEach((filePath, i) => {
+      graph.addNode(makeNode(`fn:m${i}`, `m${i}`, 'Function', filePath));
+      for (let j = 0; j < i; j++)
+        graph.addRelationship(makeRel(`r${j}-${i}`, `fn:m${j}`, `fn:m${i}`));
+    });
+    const result = await processCommunities(graph, undefined, { engine: 'graphology' });
+    expect(result.communities).toHaveLength(1);
+    return result.communities[0].label;
+  };
+
+  it.each([
+    ['parent folder', ['src/auth/a.ts', 'src/auth/b.ts', 'src/auth/c.ts'], 'Auth'],
+    [
+      'nearest non-generic ancestor',
+      ['src/auth/utils/a.ts', 'src/auth/utils/b.ts', 'src/pay/c.ts'],
+      'Auth',
+    ],
+    [
+      'file stem when every folder is generic',
+      ['src/core/parser.ts', 'src/core/parser.ts', 'lib/x.ts'],
+      'Parser',
+    ],
+    ['file stem for root-level files', ['billing.ts', 'billing.ts', 'billing.test.ts'], 'Billing'],
+    ['dotted file stem', ['billing.test.ts', 'billing.test.ts', 'billing.ts'], 'Billing.test'],
+    ['folder over a more common stem', ['src/pay/a.ts', 'src/core/b.ts', 'src/core/b.ts'], 'Pay'],
+    [
+      'smaller folder on a count tie',
+      ['src/zeta/a.ts', 'src/alpha/b.ts', 'src/zeta/c.ts', 'src/alpha/d.ts'],
+      'Alpha',
+    ],
+    ['smaller stem on a count tie', ['src/zeta.ts', 'src/alpha.ts', ''], 'Alpha'],
+    ['non-index stem over index', ['src/index.ts', 'src/index.ts', 'src/server.ts'], 'Server'],
+    ['backslash-separated paths', ['src\\auth\\a.ts', 'src\\auth\\b.ts', 'src\\c.ts'], 'Auth'],
+  ])('labels by %s', async (_case, filePaths, expected) => {
+    expect(await labelFor(filePaths)).toBe(expected);
+  });
+
+  it.each([
+    ['no file paths', ['', '', '']],
+    ['only index files', ['src/index.ts', 'index.ts', 'src/core/index.ts']],
+  ])('falls back to a stable Cluster_ label with %s', async (_case, filePaths) => {
+    expect(await labelFor(filePaths)).toMatch(/^Cluster_[0-9a-f]{12}$/);
+  });
+
+  it('gives the same label when members arrive in a different order', async () => {
+    const paths = ['src/zeta.ts', 'src/alpha.ts', 'src/zeta/x.ts', 'src/alpha/y.ts'];
+    expect(await labelFor([...paths].reverse())).toBe(await labelFor(paths));
   });
 });
 

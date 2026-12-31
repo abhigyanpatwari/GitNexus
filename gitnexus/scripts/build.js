@@ -10,6 +10,7 @@
  */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runWebBuild } from './build-web.js';
@@ -80,17 +81,24 @@ if (!fs.existsSync(tscJs)) {
   process.exit(1);
 }
 
-function runTsc(cwd) {
-  execFileSync(process.execPath, [tscJs], { cwd, stdio: 'inherit', timeout: BUILD_TIMEOUT_MS });
+const sourceMaps = process.env.GITNEXUS_BUILD_SOURCE_MAPS === '1';
+const mapFlags = sourceMaps ? ['--sourceMap', '--inlineSources'] : [];
+
+function runTsc(cwd, flags = []) {
+  execFileSync(process.execPath, [tscJs, ...flags], {
+    cwd,
+    stdio: 'inherit',
+    timeout: BUILD_TIMEOUT_MS,
+  });
 }
 
 // ── 1. Build gitnexus-shared ───────────────────────────────────────
 console.log('[build] compiling gitnexus-shared…');
-runTsc(SHARED_ROOT);
+runTsc(SHARED_ROOT, mapFlags);
 
 // ── 2. Build gitnexus ──────────────────────────────────────────────
 console.log('[build] compiling gitnexus…');
-runTsc(ROOT);
+runTsc(ROOT, mapFlags);
 
 // Package the thin launcher from its single authored source. It contains no
 // hook behavior; setup installs it to recover if an npm execution cache moves.
@@ -98,26 +106,30 @@ fs.copyFileSync(HOOK_LAUNCHER_SOURCE, path.join(DIST, 'cli', 'claude-hook-launch
 
 // ── 3. Copy shared dist ────────────────────────────────────────────
 console.log('[build] copying shared module into dist/_shared…');
-fs.cpSync(path.join(SHARED_ROOT, 'dist'), SHARED_DEST, { recursive: true });
+const sharedDist = path.join(SHARED_ROOT, 'dist');
+const { relocateSharedSourceMap, rewriteSharedImports } =
+  await import('./rewrite-shared-imports.js');
+fs.cpSync(sharedDist, SHARED_DEST, { recursive: true });
+if (sourceMaps) {
+  walk(SHARED_DEST, ['.map'], (copy) => {
+    relocateSharedSourceMap(path.join(sharedDist, path.relative(SHARED_DEST, copy)), copy);
+  });
+}
 
 // ── 4. Rewrite imports ─────────────────────────────────────────────
 console.log('[build] rewriting gitnexus-shared imports…');
 let rewritten = 0;
 
 function rewriteFile(filePath) {
-  const content = fs.readFileSync(filePath, 'utf-8');
-  if (!content.includes('gitnexus-shared')) return;
-
-  const relDir = path.relative(path.dirname(filePath), SHARED_DEST);
-  // Always use posix separators and point to the package index
-  const relImport = relDir.split(path.sep).join('/') + '/index.js';
-
-  const updated = content
-    .replace(/from\s+['"]gitnexus-shared['"]/g, `from '${relImport}'`)
-    .replace(/import\(\s*['"]gitnexus-shared['"]\s*\)/g, `import('${relImport}')`);
-
-  if (updated !== content) {
-    fs.writeFileSync(filePath, updated);
+  const target = path.relative(path.dirname(filePath), path.join(SHARED_DEST, 'index.js'));
+  const specifier = target.split(path.sep).join('/');
+  if (
+    rewriteSharedImports(
+      filePath,
+      specifier.startsWith('.') ? specifier : './' + specifier,
+      sourceMaps,
+    )
+  ) {
     rewritten++;
   }
 }
@@ -134,6 +146,65 @@ function walk(dir, extensions, cb) {
 }
 
 walk(DIST, ['.js', '.d.ts'], rewriteFile);
+
+// ── 4b. Bundle worker entries ───────────────────────────────────────
+// Node worker threads share no ESM module cache: every worker isolate
+// re-loads the whole unbundled module graph (measured ~2.0s per worker).
+// Bundle the worker's internal module graph to reduce startup time.
+console.log('[build] bundling worker entries…');
+const parseWorkerIn = path.join(DIST, 'core', 'ingestion', 'workers', 'parse-worker.js');
+const parseWorkerOut = path.join(DIST, 'core', 'ingestion', 'workers', 'parse-worker.bundled.js');
+if (fs.existsSync(parseWorkerIn)) {
+  const { build } = await import('esbuild');
+  const { workerBundleInputs } = await import('./worker-bundle-inputs.js');
+  const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
+  const inputs = new Map();
+  const { outputFiles, metafile } = await build({
+    write: false,
+    metafile: true,
+    sourcemap: sourceMaps ? 'linked' : false,
+    plugins: [
+      {
+        name: 'record-worker-inputs',
+        setup(context) {
+          context.onLoad({ filter: /.*/, namespace: 'file' }, ({ path: input }) => {
+            const contents = fs.readFileSync(input);
+            const relative = path.relative(DIST, input).split(path.sep).join('/');
+            inputs.set(relative, digest(contents));
+            return { contents, loader: 'default', resolveDir: path.dirname(input) };
+          });
+        },
+      },
+    ],
+    absWorkingDir: ROOT,
+    entryPoints: [parseWorkerIn],
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    outfile: parseWorkerOut,
+    // Keep package resolution in the installed runtime. The parent and its workers
+    // share query definitions, and each dynamic loader resolves from its own module.
+    packages: 'external',
+    external: [
+      path.join(DIST, 'core', 'ingestion', 'tree-sitter-queries.js'),
+      path.join(DIST, 'core', 'logger.js'),
+      path.join(DIST, 'core', 'tree-sitter', 'grammar-sources.js'),
+    ],
+    banner: {
+      js: "import{createRequire as __createRequire}from'node:module';const require=__createRequire(import.meta.url);",
+    },
+    logLevel: 'error',
+  });
+  for (const file of outputFiles) fs.writeFileSync(file.path, file.contents);
+  const contents = outputFiles.find((file) => file.path === parseWorkerOut).contents;
+  const receipt = {
+    bundle: digest(contents),
+    inputs: workerBundleInputs(metafile.inputs, inputs, ROOT, DIST),
+  };
+  fs.appendFileSync(parseWorkerOut, '// gitnexus-worker-receipt ' + JSON.stringify(receipt) + '\n');
+} else {
+  console.warn('[build] parse-worker.js missing — skipping worker bundle');
+}
 
 // ── 5. Make CLI entry executable ────────────────────────────────────
 const cliEntry = path.join(DIST, 'cli', 'index.js');

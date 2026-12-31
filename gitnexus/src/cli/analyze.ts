@@ -12,9 +12,11 @@ import path from 'path';
 import os from 'os';
 import { spawn } from 'child_process';
 import v8 from 'v8';
+import { readNodeSizeFlag } from '../lib/node-size-flag.js';
 import cliProgress from 'cli-progress';
 import { formatAnalyzeFtsSkipSummary } from '../core/search/fts-policy.js';
 import { isLbugReady, LbugWipeError } from '../core/lbug/lbug-adapter.js';
+import { isStorageWriteRefusal, preflightAnalyzeStorage } from '../core/analyze-write-preflight.js';
 import { findUndeclaredRelationPairError } from '../core/lbug/rel-pair-routing.js';
 import { causeChain } from '../lib/utils.js';
 import {
@@ -37,6 +39,7 @@ import {
 import {
   getGitRoot,
   hasGitDir,
+  linkedAnalysisSource,
   getDefaultBranch,
   selfCommitContextFiles,
   snapshotSelfCommitSafety,
@@ -50,6 +53,7 @@ import {
   GitNexusRcError,
 } from './analyze-config.js';
 import type { AnalyzeOptions } from './analyze-options.js';
+import { selectedInstructionFiles } from '../instructions/instruction-files.js';
 import {
   parseCliPreparedAnalysis,
   receiveCliAnalysisContinuation,
@@ -59,12 +63,18 @@ import {
 import { AnalysisSupervisorRequired } from '../core/analysis-supervision.js';
 import {
   analysisMayEmbed,
+  analysisMayExportLegacyVectors,
   analysisSupervisorReservation,
   resolveHostAnalysisResources,
 } from '../core/analysis-host-resources.js';
-import type { AnalysisResourceBudget } from '../core/analysis-resource-budget.js';
+import {
+  isConstrainedPdgBuild,
+  type AnalysisResourceBudget,
+} from '../core/analysis-resource-budget.js';
+import { hostGlibcVersion } from '../core/lbug/native-check.js';
 import { getRuntimeFingerprint } from '../core/platform/capabilities.js';
 import { getMaxFileSizeBannerMessage } from '../core/ingestion/utils/max-file-size.js';
+import { resolveGlobRoot } from '../core/ingestion/utils/glob-root.js';
 import {
   formatInvalidProcessDetectionOverride,
   formatProcessDetectionBudgetBanner,
@@ -199,6 +209,15 @@ const STACK_KB = 4096;
 const STACK_FLAG = `--stack-size=${STACK_KB}`;
 const RESPAWN_OUTPUT_TAIL_CHARS = 1024 * 1024;
 const RESPAWN_PROGRESS_ENV = 'GITNEXUS_RESPAWN_PROGRESS_TTY';
+/** How often analyze prints a progress line when stderr is not a terminal. */
+const PLAIN_PROGRESS_INTERVAL_MS = 10_000;
+
+/**
+ * A progress label is one line of text, yet it can carry a file name, and a
+ * file name can carry escapes or line breaks.
+ */
+const toProgressLabel = (label: string): string =>
+  label.replace(/[\r\n]+/g, ' ').replace(/[\x00-\x1f\x7f-\x9f]/g, '');
 
 interface CliProgressTerminal {
   cursorSave(): void;
@@ -376,8 +395,8 @@ const createAnsiPipeTerminal = (stream: NodeJS.WriteStream): CliProgressTerminal
   };
 };
 
-const shouldBridgeRespawnProgressTty = (): boolean =>
-  process.stderr.isTTY === true || process.stdout.isTTY === true;
+// The supervisor forwards the child's progress to its own stderr.
+const shouldBridgeRespawnProgressTty = (): boolean => process.stderr.isTTY === true;
 
 interface RespawnExit {
   prepared?: CliPreparedAnalysisMessage;
@@ -612,8 +631,9 @@ export function usesManualAnalysisHeap(memoryBudget?: string): boolean {
     (process.env.GITNEXUS_ANALYSIS_MANUAL_HEAP === '1' ||
       (process.env.GITNEXUS_ANALYSIS_SUPERVISED !== '1' &&
         (memoryAutopilotDisabled() ||
-          parseMaxOldSpaceMb(process.execArgv.join(' ')) !== null ||
-          (parseMaxOldSpaceMb(process.env.NODE_OPTIONS ?? '') ?? 0) >= RESPAWN_HEAP_MB)))
+          parseMaxOldSpaceMb(process.execArgv) !== null ||
+          (ambientMaxOldSpaceMb(process.execArgv, process.env.NODE_OPTIONS ?? '') ?? 0) >=
+            RESPAWN_HEAP_MB)))
   );
 }
 
@@ -626,8 +646,9 @@ export function usesManualAnalysisHeap(memoryBudget?: string): boolean {
 export function manualHeapAdmission(): { mainHeapMb?: number; mainHeapLimitMb?: number } {
   const limitMb = Math.ceil(v8.getHeapStatistics().heap_size_limit / 1024 ** 2);
   const pinned =
-    parseMaxOldSpaceMb(process.execArgv.join(' ')) !== null ||
-    parseMaxOldSpaceMb(process.env.NODE_OPTIONS ?? '') !== null;
+    (readNodeSizeFlag(process.execArgv, 'max-old-space-size') ??
+      readNodeSizeFlag(process.env.NODE_OPTIONS ?? '', 'max-old-space-size') ??
+      0) > 0;
   return pinned ? { mainHeapMb: limitMb } : { mainHeapLimitMb: limitMb };
 }
 
@@ -636,22 +657,19 @@ export function manualHeapAdmission(): { mainHeapMb?: number; mainHeapLimitMb?: 
  * when absent/unparseable. Last occurrence wins, matching V8's own
  * later-flag-wins semantics when NODE_OPTIONS repeats a flag.
  */
-export function parseMaxOldSpaceMb(nodeOptions: string): number | null {
-  return parseV8SizeFlagMb(nodeOptions, 'max-old-space-size');
+export function parseMaxOldSpaceMb(nodeOptions: string | readonly string[]): number | null {
+  return readNodeSizeFlag(nodeOptions, 'max-old-space-size') || null;
 }
 
 /**
- * Last value (MB) of a V8 `--<name>` size flag in a flag string. V8 accepts
- * `-` and `_` interchangeably in flag names, and Node accepts a
- * space-separated value — honor every spelling instead of silently
- * overriding it (#2649 review).
+ * The NODE_OPTIONS `--max-old-space-size` pin this process runs under: null
+ * when absent or zero, or when the command line sets the flag too (even to 0),
+ * since Node applies the command-line value last.
  */
-function parseV8SizeFlagMb(flags: string, name: string): number | null {
-  const stem = name.split('-').join('[-_]');
-  const matches = [...flags.matchAll(new RegExp(`--${stem}(?:=|\\s+)(\\d+)`, 'g'))];
-  if (matches.length === 0) return null;
-  const mb = Number(matches[matches.length - 1][1]);
-  return Number.isFinite(mb) && mb > 0 ? mb : null;
+function ambientMaxOldSpaceMb(execArgv: readonly string[], nodeOptions: string): number | null {
+  return readNodeSizeFlag(execArgv, 'max-old-space-size') === undefined
+    ? parseMaxOldSpaceMb(nodeOptions)
+    : null;
 }
 
 export function forwardedSignalExitCode(signal: NodeJS.Signals, cleanTermination: boolean): number {
@@ -702,20 +720,22 @@ export interface BudgetHeapDecision {
 /**
  * The `--memory-budget` heap decision (#3137), kept pure so every branch is
  * testable without a process. The effective requested old space is the last
- * `--max-old-space-size` in execArgv, else in NODE_OPTIONS (every spelling
- * `parseMaxOldSpaceMb` accepts). Only the budget-respawned child keeps
- * running; anything else respawns once at the budget. The budget's own flags
- * follow the user's in the child, so the child always resolves to "at the
- * budget".
+ * `--max-old-space-size` in execArgv (an explicit 0 there hides NODE_OPTIONS),
+ * else in NODE_OPTIONS (every spelling `parseMaxOldSpaceMb` accepts). Only the
+ * budget-respawned child keeps running; anything else respawns once at the
+ * budget. The budget's own flags follow the user's in the child, so the child
+ * always resolves to "at the budget".
  */
 export function resolveBudgetHeap(input: BudgetHeapInput): BudgetHeapDecision {
   const { budgetMb, autoCapMb } = input;
   const sizing = budgetHeapSizing(budgetMb);
-  const execFlags = input.execArgv.join(' ');
-  const pinnedMb = parseMaxOldSpaceMb(execFlags) ?? parseMaxOldSpaceMb(input.nodeOptions);
+  const pinnedMb =
+    (readNodeSizeFlag(input.execArgv, 'max-old-space-size') ??
+      readNodeSizeFlag(input.nodeOptions, 'max-old-space-size')) ||
+    null;
   const semiSpaceMb =
-    parseV8SizeFlagMb(execFlags, 'max-semi-space-size') ??
-    parseV8SizeFlagMb(input.nodeOptions, 'max-semi-space-size');
+    readNodeSizeFlag(input.execArgv, 'max-semi-space-size') ??
+    readNodeSizeFlag(input.nodeOptions, 'max-semi-space-size');
   // Only a budget-respawned child carries both the budget's old space and its
   // semi-space, so only it is exactly at the budget. A pin that merely equals
   // the budget leaves V8's young generation on top (a 2000MB pin is a 2048MB
@@ -772,6 +792,7 @@ export async function ensureHeap(
     cleanForwardedTermination?: boolean;
     memoryBudget?: string;
     admittedHeapMb?: number;
+    limitMallocArenas?: boolean;
   } = {},
 ): Promise<boolean> {
   const nodeOpts = process.env.NODE_OPTIONS || '';
@@ -789,7 +810,7 @@ export async function ensureHeap(
       inheritedSource: 'budget',
     });
     if (!decision.respawn) return false;
-    const ambient = parseMaxOldSpaceMb(nodeOpts);
+    const ambient = ambientMaxOldSpaceMb(process.execArgv, nodeOpts);
     if (ambient !== null && process.env.GITNEXUS_ANALYSIS_SUPERVISED !== '1') {
       cliWarn(
         `  NODE_OPTIONS pins the heap to ${ambient}MB. Re-running analyze with the admitted ${options.admittedHeapMb}MB main heap.\n`,
@@ -852,9 +873,9 @@ export async function ensureHeap(
   // (test harnesses, scripts, supervisors that track a single PID) rely on
   // a quiet, single-process run.
   if (memoryAutopilotDisabled()) return false;
-  if (parseMaxOldSpaceMb(process.execArgv.join(' ')) !== null) return false;
+  if (parseMaxOldSpaceMb(process.execArgv) !== null) return false;
 
-  const ambientHeapMb = parseMaxOldSpaceMb(nodeOpts);
+  const ambientHeapMb = ambientMaxOldSpaceMb(process.execArgv, nodeOpts);
   if (ambientHeapMb !== null) {
     if (ambientHeapMb >= RESPAWN_HEAP_MB) return false;
     cliWarn(
@@ -884,59 +905,17 @@ export async function ensureHeap(
   );
 }
 
-/** Run the analyze child with the given heap flags and map its exit onto this process. */
-async function respawnWithHeap(
-  heapFlag: string | undefined,
-  semiFlag: string | undefined,
-  source: HeapLimitSource | undefined,
+function applyRespawnExit(
+  childExit: RespawnExit,
   oomGuidance: string,
-  nodeOpts: string,
   options: { cleanForwardedTermination?: boolean },
-): Promise<boolean> {
-  // --stack-size is a V8 flag not allowed in NODE_OPTIONS on Node 24+, so pass it
-  // only as a direct CLI argument. --max-semi-space-size IS allowed in NODE_OPTIONS.
-  const cliFlags = [heapFlag, semiFlag].filter((flag): flag is string => flag !== undefined);
-  if (!nodeOpts.includes('--stack-size')) cliFlags.push(STACK_FLAG);
-
-  // Preserve the parent's node flags (execArgv) — dropping them breaks any
-  // loader-launched CLI: `node --import tsx src/cli/index.ts` respawned
-  // without `--import tsx` cannot execute TypeScript and dies with a
-  // swallowed exit 1 (#2649 review). Our heap/semi/stack flags come AFTER
-  // execArgv so V8's later-flag-wins semantics resolve duplicates our way.
-  // Inspector flags are the one exception: replaying `--inspect[-brk]` makes
-  // the child fight the parent for the debug port and die with EADDRINUSE.
-  const preservedExecArgv = process.execArgv.filter((a) => !a.startsWith('--inspect'));
-  const childArgs = [...preservedExecArgv, ...cliFlags, ...process.argv.slice(1)];
-  const childEnv = {
-    ...process.env,
-    NODE_OPTIONS: [nodeOpts, heapFlag, semiFlag].filter(Boolean).join(' ').trim(),
-    [HEAP_LIMIT_SOURCE_ENV]: source,
-    GITNEXUS_ANALYSIS_SUPERVISED: '1',
-    GITNEXUS_ANALYSIS_MANUAL_HEAP: heapFlag === undefined ? '1' : '0',
-    GITNEXUS_ANALYSIS_SUPERVISOR_BYTES:
-      process.env.GITNEXUS_ANALYSIS_SUPERVISOR_BYTES ?? String(analysisSupervisorReservation()),
-  };
-  if (shouldBridgeRespawnProgressTty()) childEnv[RESPAWN_PROGRESS_ENV] = '1';
-  let childExit = await runRespawnedAnalyze(childArgs, childEnv);
-  if (
-    childExit.status === 0 &&
-    !childExit.signal &&
-    !childExit.forwardedSignal &&
-    childExit.prepared
-  ) {
-    if (!childExit.writerPid) throw new Error('Graph process did not report its PID');
-    childExit = await runRespawnedAnalyze(
-      childArgs,
-      { ...childEnv, GITNEXUS_ANALYSIS_CONTINUATION: '1' },
-      { type: 'continue-analysis', writerPid: childExit.writerPid, prepared: childExit.prepared },
-    );
-  }
+): void {
   if (childExit.forwardedSignal !== undefined) {
     process.exitCode = forwardedSignalExitCode(
       childExit.forwardedSignal,
       options.cleanForwardedTermination === true,
     );
-    return true;
+    return;
   }
   if (childExit.status !== 0 || childExit.signal) {
     if (childProcessLikelyOom(childExit)) {
@@ -954,6 +933,75 @@ async function respawnWithHeap(
       typeof childExit.status === 'number' && childExit.status !== 0 ? childExit.status : 1;
     process.exitCode = status;
   }
+}
+
+/** Run the analyze child with the given heap flags and map its exit onto this process. */
+export async function respawnWithHeap(
+  heapFlag: string | undefined,
+  semiFlag: string | undefined,
+  source: HeapLimitSource | undefined,
+  oomGuidance: string,
+  nodeOpts: string,
+  options: { cleanForwardedTermination?: boolean; limitMallocArenas?: boolean },
+): Promise<boolean> {
+  // --stack-size is a V8 flag not allowed in NODE_OPTIONS on Node 24+, so pass it
+  // only as a direct CLI argument. --max-semi-space-size IS allowed in NODE_OPTIONS.
+  const cliFlags = [heapFlag, semiFlag].filter((flag): flag is string => flag !== undefined);
+  if (!nodeOpts.includes('--stack-size')) cliFlags.push(STACK_FLAG);
+
+  // Preserve the parent's node flags (execArgv) — dropping them breaks any
+  // loader-launched CLI: `node --import tsx src/cli/index.ts` respawned
+  // without `--import tsx` cannot execute TypeScript and dies with a
+  // swallowed exit 1 (#2649 review). Our heap/semi/stack flags come AFTER
+  // execArgv so V8's later-flag-wins semantics resolve duplicates our way.
+  // Inspector flags are the one exception: replaying `--inspect[-brk]` makes
+  // the child fight the parent for the debug port and die with EADDRINUSE.
+  const preservedExecArgv = process.execArgv.filter((a) => !a.startsWith('--inspect'));
+  const childArgs = [...preservedExecArgv, ...cliFlags, ...process.argv.slice(1)];
+  const childEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    NODE_OPTIONS: [nodeOpts, heapFlag, semiFlag].filter(Boolean).join(' ').trim(),
+    [HEAP_LIMIT_SOURCE_ENV]: source,
+    GITNEXUS_ANALYSIS_SUPERVISED: '1',
+    // The supervised child exits after analysis, so guard reads need no extra process.
+    GITNEXUS_ANALYZER_IDENTITY_IN_PROCESS_GUARDS:
+      process.env.GITNEXUS_ANALYZER_IDENTITY_IN_PROCESS_GUARDS ?? '1',
+    GITNEXUS_ANALYSIS_MANUAL_HEAP: heapFlag === undefined ? '1' : '0',
+    GITNEXUS_ANALYSIS_SUPERVISOR_BYTES:
+      process.env.GITNEXUS_ANALYSIS_SUPERVISOR_BYTES ?? String(analysisSupervisorReservation()),
+  };
+  // glibc reads its arena limit at startup. Apply the default to the first
+  // analyze child, which runs the parser pool and the graph writer, unless the
+  // operator set an arena policy. The publication/embedding child inherits the
+  // caller's policy.
+  const limitWriterArenas =
+    options.limitMallocArenas &&
+    process.platform === 'linux' &&
+    childEnv.MALLOC_ARENA_MAX === undefined &&
+    !/(?:^|:)glibc\.malloc\.arena_max=/.test(childEnv.GLIBC_TUNABLES ?? '') &&
+    hostGlibcVersion() !== null;
+  // An inherited value must not make the child redraw in place into a stream
+  // the supervisor will not forward to a terminal.
+  if (shouldBridgeRespawnProgressTty()) childEnv[RESPAWN_PROGRESS_ENV] = '1';
+  else delete childEnv[RESPAWN_PROGRESS_ENV];
+  let childExit = await runRespawnedAnalyze(
+    childArgs,
+    limitWriterArenas ? { ...childEnv, MALLOC_ARENA_MAX: '2' } : childEnv,
+  );
+  if (
+    childExit.status === 0 &&
+    !childExit.signal &&
+    !childExit.forwardedSignal &&
+    childExit.prepared
+  ) {
+    if (!childExit.writerPid) throw new Error('Graph process did not report its PID');
+    childExit = await runRespawnedAnalyze(
+      childArgs,
+      { ...childEnv, GITNEXUS_ANALYSIS_CONTINUATION: '1' },
+      { type: 'continue-analysis', writerPid: childExit.writerPid, prepared: childExit.prepared },
+    );
+  }
+  applyRespawnExit(childExit, oomGuidance, options);
   return true;
 }
 
@@ -1006,15 +1054,6 @@ const restoreAnalyzeEnv = (snap: AnalyzeEnvSnapshot): void => {
     else process.env[k] = v;
   }
 };
-
-/**
- * CLI `analyze` flag shape. Defined in `./analyze-options.js` so
- * `analyze-config.ts` can reference it without importing this module back —
- * that type import closed a cycle over `analyze` → `analyze-config` and
- * `analyze` → `run-analyze` → `analyze-config`. Re-exported here because this
- * is where callers have always imported it from.
- */
-export type { AnalyzeOptions };
 
 /**
  * Whether the post-index skill step should run.
@@ -1140,7 +1179,7 @@ const analyzeCommandImpl = async (
   // `.gitnexusrc`, which the user may not even have (#1996 tri-review).
   if (cliOptions?.defaultBranch !== undefined) {
     try {
-      validateBranchName(cliOptions.defaultBranch, '--default-branch');
+      cliOptions.defaultBranch = validateBranchName(cliOptions.defaultBranch, '--default-branch');
     } catch (err) {
       cliError(`  ${err instanceof Error ? err.message : String(err)}\n`, {
         recoveryHint: 'default-branch-invalid',
@@ -1165,31 +1204,57 @@ const analyzeCommandImpl = async (
     }
   }
 
+  // A blank `--name` would reach the registry as is, and the registry's strict
+  // reader refuses a row without a name together with the whole file: every
+  // later analyze, remove and query on this machine then fails until
+  // registry.json is edited by hand. `.gitnexusrc` already refuses an empty
+  // `name`; refuse the flag here, before any analysis runs.
+  if (cliOptions?.name?.trim() === '') {
+    cliError('  --name must not be empty.\n');
+    process.exitCode = 1;
+    return;
+  }
+
+  if (cliOptions?.sourceWorktree !== undefined) {
+    try {
+      if (cliOptions.sourceWorktree === '') throw new Error('--source-worktree must not be empty');
+      if (!cliOptions.branch || !cliOptions.indexOnly)
+        throw new Error('--source-worktree requires --branch and --index-only');
+      cliOptions.sourceWorktree = linkedAnalysisSource(repoPath, cliOptions.sourceWorktree);
+    } catch (err) {
+      cliError(
+        `  Invalid --source-worktree: ${err instanceof Error ? err.message : String(err)}\n`,
+      );
+      process.exitCode = 1;
+      return;
+    }
+  }
+
   // ── Load .gitnexusrc and merge: CLI flags override config (#243) ───
   // Parse/validate before the progress bar so a malformed config produces an
   // actionable error and exits before any expensive analysis starts.
   let options: AnalyzeOptions;
   let resolvedDefaultBranch: string;
   try {
-    const fileConfig = loadAnalyzeConfig(repoPath);
+    const fileConfig = loadAnalyzeConfig(cliOptions?.sourceWorktree ?? repoPath);
     options = mergeAnalyzeOptions(cliOptions ?? {}, fileConfig);
 
     // Resolve the default branch threaded into generated context:
     //   CLI --default-branch > .gitnexusrc defaultBranch/branch
     //     > auto-detected origin/HEAD > "main".
-    // Only shell out to git when no branch was configured AND the generated
-    // context will actually use it, keeping the common path free of an extra
-    // git call. Detection is best-effort and never blocks analyze.
+    // Detect only when generated context or an explicit index-only branch
+    // needs the default label to reserve the primary slot.
     const cliBranch = cliOptions?.defaultBranch;
     const configBranch = fileConfig?.defaultBranch;
     const willGenerateContext = !options.indexOnly && !options.skipAgentsMd;
+    const willReservePrimary = options.indexOnly && cliOptions?.branch !== undefined;
     let detectedBranch: string | null = null;
     if (
       cliBranch === undefined &&
       configBranch === undefined &&
       repoHasGit &&
       !cliOptions?.skipGit &&
-      willGenerateContext
+      (willGenerateContext || willReservePrimary)
     ) {
       try {
         detectedBranch = getDefaultBranch(repoPath);
@@ -1208,12 +1273,32 @@ const analyzeCommandImpl = async (
     return;
   }
 
+  if (
+    options.deferEmbeddings &&
+    (cliOptions?.embeddings === true || options.dropEmbeddings || options.repairFts)
+  ) {
+    cliError(
+      '  --defer-embeddings conflicts with bare --embeddings, --drop-embeddings and --repair-fts. Use --embeddings <limit> to cap deferred work.\n',
+    );
+    process.exitCode = 1;
+    return;
+  }
+
   if (options.verbose) {
     process.env.GITNEXUS_VERBOSE = '1';
   }
 
-  if (options.maxFileSize) {
-    process.env.GITNEXUS_MAX_FILE_SIZE = options.maxFileSize;
+  if (options.maxFileSize !== undefined) {
+    try {
+      process.env.GITNEXUS_MAX_FILE_SIZE = String(
+        parseIntegerOption(options.maxFileSize, '--max-file-size', { minimum: 1 }),
+      );
+    } catch (error) {
+      if (!(error instanceof IntegerOptionError)) throw error;
+      cliError(`  ${error.message}.\n`);
+      process.exitCode = 1;
+      return;
+    }
   }
 
   if (options.workerTimeout) {
@@ -1223,8 +1308,9 @@ const analyzeCommandImpl = async (
       process.exitCode = 1;
       return;
     }
+    // Keep finite seconds finite in the environment so the pool can apply its timer limit.
     process.env.GITNEXUS_WORKER_SUB_BATCH_TIMEOUT_MS = String(
-      Math.round(workerTimeoutSeconds * 1000),
+      Math.min(Math.round(workerTimeoutSeconds * 1000), Number.MAX_SAFE_INTEGER),
     );
   }
 
@@ -1236,6 +1322,69 @@ const analyzeCommandImpl = async (
       return;
     }
     process.env.GITNEXUS_WAL_CHECKPOINT_THRESHOLD = String(parsed);
+  }
+
+  const processDetectionFromFlags = parseProcessDetectionBudgetStrings(
+    {
+      maxProcesses: options.maxProcesses,
+      maxProcessBranching: options.maxProcessBranching,
+      maxProcessTraceDepth: options.maxProcessTraceDepth,
+      maxEntryPointCandidates: options.maxEntryPointCandidates,
+    },
+    (flag, raw) => {
+      cliWarn(`  ${formatInvalidProcessDetectionOverride(flag, raw)}\n`);
+    },
+  );
+  // Resolved once: the preflight must compare the index against the budget
+  // this run will use, not the default.
+  const processDetectionBudget = resolveProcessDetectionBudget(processDetectionFromFlags);
+  // The run's publication mode; the preflight judges the index under the same one.
+  const graphPublication = 'auto' as const;
+
+  // Preflight storage writability before heap respawn, globbing, and pipeline
+  // work. A run that may not write skips the probe: on Linux and Windows the
+  // index lock needs no write access, so a read-only up-to-date index still
+  // reaches the `Already up to date` fast path there. The file lock used on
+  // other platforms needs a writable index directory and refuses it.
+  if (process.env.GITNEXUS_ANALYSIS_CONTINUATION !== '1') {
+    try {
+      await preflightAnalyzeStorage(
+        repoPath,
+        {
+          force: options.force,
+          skills: options.skills,
+          useParseCache: options.parseCache !== false,
+          noShare: options.share === false,
+          shareWith: options.shareWith,
+          branch: cliOptions?.branch,
+          sourceWorktree: cliOptions?.sourceWorktree,
+          repoHasGit,
+        },
+        {
+          options: {
+            force: options.force,
+            skills: options.skills,
+            repairFts: options.repairFts,
+            useParseCache: options.parseCache !== false,
+            dropEmbeddings: options.dropEmbeddings,
+            graphPublication,
+            pdg: options.pdg,
+            routeHookConfig: {
+              routeFrameworkAliases: options.routeFrameworkAliases,
+              routeHandlerWrappers: options.routeHandlerWrappers,
+            },
+            springActuatorPath: options.springActuator,
+            asyncApiSpecPath: options.asyncapiSpec,
+          },
+          processDetectionBudget,
+        },
+      );
+    } catch (err) {
+      if (!isStorageWriteRefusal(err)) throw err;
+      cliError(`  ${err.message}\n`);
+      process.exitCode = 1;
+      return;
+    }
   }
 
   // `--workers` is threaded through `runFullAnalysis` options → PipelineOptions
@@ -1260,23 +1409,15 @@ const analyzeCommandImpl = async (
     }
   }
 
-  const processDetectionFromFlags = parseProcessDetectionBudgetStrings(
-    {
-      maxProcesses: options.maxProcesses,
-      maxProcessBranching: options.maxProcessBranching,
-      maxProcessTraceDepth: options.maxProcessTraceDepth,
-      maxEntryPointCandidates: options.maxEntryPointCandidates,
-    },
-    (flag, raw) => {
-      cliWarn(`  ${formatInvalidProcessDetectionOverride(flag, raw)}\n`);
-    },
-  );
-
   // Parse `--embeddings [limit]`: `true` → default cap, string → numeric cap
   // (0 disables the cap entirely). Validated up here so failures match the
   // sibling-validation pattern (exit before bar.start() — otherwise
   // process.exit() leaves the progress bar's hidden cursor uncleared).
   let embeddingsNodeLimit: number | undefined;
+  if (options.deferEmbeddings && options.embeddings === true) {
+    const { DEFAULT_EMBEDDING_NODE_LIMIT } = await import('../core/embedding-mode.js');
+    embeddingsNodeLimit = DEFAULT_EMBEDDING_NODE_LIMIT;
+  }
   if (typeof options.embeddings === 'string') {
     try {
       embeddingsNodeLimit = parseIntegerOption(options.embeddings, '--embeddings', {
@@ -1292,7 +1433,7 @@ const analyzeCommandImpl = async (
       return;
     }
   }
-  const embeddingsEnabled = !!options.embeddings;
+  const embeddingsEnabled = !options.deferEmbeddings && !!options.embeddings;
 
   const setPositiveEnv = (
     optionName: string,
@@ -1419,6 +1560,7 @@ const analyzeCommandImpl = async (
 
   let resources: AnalysisResourceBudget;
   let manualHeap = false;
+  let limitMallocArenas = false;
   try {
     const supervisorBytes =
       process.env.GITNEXUS_ANALYSIS_SUPERVISOR_BYTES === undefined
@@ -1445,6 +1587,11 @@ const analyzeCommandImpl = async (
       includeEmbeddings: await analysisMayEmbed(repoPath, {
         embeddings: embeddingsEnabled,
         force: options.force,
+        deferEmbeddings: options.deferEmbeddings,
+        dropEmbeddings: options.dropEmbeddings,
+        branch: cliOptions?.branch,
+      }),
+      includeVectorExport: await analysisMayExportLegacyVectors(repoPath, {
         dropEmbeddings: options.dropEmbeddings,
         branch: cliOptions?.branch,
       }),
@@ -1455,11 +1602,16 @@ const analyzeCommandImpl = async (
     // a nested heap respawn with a slightly different allocation.
     process.env.GITNEXUS_ANALYSIS_MAIN_HEAP_MB = String(resources.mainHeapMb);
     process.env.GITNEXUS_ANALYSIS_SUPERVISOR_BYTES = String(supervisorBytes);
+    // This child runs the parser pool, then the graph writer. Two glibc arenas
+    // keep its peak RSS under the guard, also when admission fits several
+    // parser workers (see isConstrainedPdgBuild).
+    limitMallocArenas = isConstrainedPdgBuild(options.pdg, resources);
     if (
       !manualHeap &&
       (await ensureHeap({
         memoryBudget: options.memoryBudget,
         admittedHeapMb: resources.mainHeapMb,
+        limitMallocArenas,
       }))
     )
       return;
@@ -1512,6 +1664,20 @@ const analyzeCommandImpl = async (
     );
   }
 
+  // Reject invalid flag combinations before the embedding runtime setup below,
+  // which can download and install packages.
+  if (
+    options.repairFts &&
+    (options.force || options.parseCache === false || options.dropEmbeddings)
+  ) {
+    cliError(
+      '  Cannot combine `--repair-fts` with a full rebuild. ' +
+        'Use `--repair-fts` alone for fast FTS-only repair.\n',
+    );
+    process.exitCode = 1;
+    return;
+  }
+
   // Local embeddings: refuse Intel Mac / unloadable prefix before any registry
   // download, then auto-heal a missing stack. Analyze uses a short install
   // timeout so a blackholed proxy cannot stall the index run.
@@ -1562,15 +1728,6 @@ const analyzeCommandImpl = async (
     }
   }
 
-  if (options.repairFts && (options.force || options.parseCache === false)) {
-    cliError(
-      '  Cannot combine `--repair-fts` with a full rebuild. ' +
-        'Use `--repair-fts` alone for fast FTS-only repair.\n',
-    );
-    process.exitCode = 1;
-    return;
-  }
-
   // `--index-only` is the stronger contract — it suppresses every form of file
   // injection, including community skill writes that `--skills` would normally
   // produce. Surface the override explicitly so users don't wonder why a
@@ -1591,7 +1748,7 @@ const analyzeCommandImpl = async (
   try {
     const optionalGlobs = getOptionalGrammarExtensions().map((e) => `**/*${e}`);
     const matches = await glob(optionalGlobs, {
-      cwd: repoPath,
+      cwd: await resolveGlobRoot(repoPath),
       ignore: ['**/node_modules/**', '**/.git/**', '**/dist/**', '**/build/**'],
       dot: false,
       nodir: true,
@@ -1622,9 +1779,7 @@ const analyzeCommandImpl = async (
   if (maxFileSizeBanner) {
     console.log(`${maxFileSizeBanner}\n`);
   }
-  const processDetectionBanner = formatProcessDetectionBudgetBanner(
-    resolveProcessDetectionBudget(processDetectionFromFlags),
-  );
+  const processDetectionBanner = formatProcessDetectionBudgetBanner(processDetectionBudget);
   if (processDetectionBanner) {
     console.log(`${processDetectionBanner}\n`);
   }
@@ -1640,13 +1795,27 @@ const analyzeCommandImpl = async (
     clearOnComplete: false,
     stopOnComplete: false,
   };
-  if (process.env[RESPAWN_PROGRESS_ENV] === '1' && process.stderr.isTTY !== true) {
+  const bridgesParentTty =
+    process.env[RESPAWN_PROGRESS_ENV] === '1' && process.stderr.isTTY !== true;
+  const redrawsInPlace = bridgesParentTty || process.stderr.isTTY === true;
+  if (bridgesParentTty) {
     // Heap respawn pipes stderr so the parent can classify native/OOM crashes.
     // The parent was a real TTY when it opted into this env var, so forward
     // ANSI cursor controls through the pipe instead of cli-progress' non-TTY
     // newline mode. That keeps one-line redraw UX while retaining stderr tail
     // capture for diagnostics.
     barOptions.terminal = createAnsiPipeTerminal(process.stderr);
+  }
+  if (!redrawsInPlace) {
+    // When neither stdout nor stderr is a terminal (Docker without -t, CI, both
+    // streams redirected), cli-progress prints nothing, so a long run looks
+    // hung. Print a plain line on a schedule instead; the phase's elapsed time
+    // shows it is alive. Without a line to clear, clearOnComplete only keeps
+    // stop() from ending the log on a blank line.
+    barOptions.format = '  {percentage}% | {phase}';
+    barOptions.noTTYOutput = true;
+    barOptions.notTTYSchedule = PLAIN_PROGRESS_INTERVAL_MS;
+    barOptions.clearOnComplete = true;
   }
   const bar = new cliProgress.SingleBar(barOptions, cliProgress.Presets.shades_grey);
 
@@ -1687,7 +1856,7 @@ const analyzeCommandImpl = async (
 
   // Route console output through bar.log() to prevent progress bar corruption.
   // This is a deliberate UI pattern (not a logging concern): analyze runs a
-  // long-lived progress bar on stdout; any concurrent console.* write would
+  // long-lived progress bar on stderr; any concurrent console.* write would
   // overwrite the bar mid-render. We capture originals, swap to barLog for
   // the lifetime of the run, and restore on completion/error/SIGINT.
   const origLog = console.log.bind(console);
@@ -1697,7 +1866,8 @@ const analyzeCommandImpl = async (
   const origError = console.error.bind(console);
   let barCurrentValue = 0;
   const barLog = (...args: unknown[]) => {
-    process.stdout.write('\x1b[2K\r');
+    // Clearing the bar's line only means something where the bar is redrawn.
+    if (redrawsInPlace) process.stdout.write('\x1b[2K\r');
     origLog(args.map((a) => (typeof a === 'string' ? a : String(a))).join(' '));
     bar.update(barCurrentValue);
   };
@@ -1712,7 +1882,8 @@ const analyzeCommandImpl = async (
   let lastPhaseLabel = 'Initializing...';
   let phaseStart = Date.now();
 
-  const updateBar = (value: number, phaseLabel: string) => {
+  const updateBar = (value: number, rawLabel: string) => {
+    const phaseLabel = toProgressLabel(rawLabel);
     barCurrentValue = value;
     if (phaseLabel !== lastPhaseLabel) {
       lastPhaseLabel = phaseLabel;
@@ -1745,7 +1916,7 @@ const analyzeCommandImpl = async (
     const skipAgentsMd = skipAll || options.skipAgentsMd;
     const skipSkills = skipAll || options.skipSkills;
     const runOptions = {
-      graphPublication: 'auto' as const,
+      graphPublication,
       resources,
       // The user's own --force only. --skills (skill generation needs a fresh
       // pipelineResult) and --no-parse-cache (bypassing parser output means
@@ -1758,10 +1929,15 @@ const analyzeCommandImpl = async (
       skipFts: options.skipFts,
       embeddings: embeddingsEnabled,
       embeddingsNodeLimit,
+      primaryWorktreeBranch: options.indexOnly ? resolvedDefaultBranch : undefined,
+      sourceWorktree: cliOptions?.sourceWorktree,
+      deferEmbeddings: options.deferEmbeddings,
       dropEmbeddings: options.dropEmbeddings,
       verbose: options.verbose,
       skipGit: options.skipGit,
       skipAgentsMd,
+      instructionFile: options.instructionFile,
+      refreshCounts: true,
       skipSkills,
       // CFG/PDG substrate opt-in (#2081 M1) — threaded to both sinks downstream.
       pdg: options.pdg === true,
@@ -1829,13 +2005,14 @@ const analyzeCommandImpl = async (
     // further down) writes to them, so selfCommitContextFiles can tell a
     // pre-existing unstaged user edit apart from this run's stats refresh
     // and refuse to sweep the former into the latter's commit.
+    const contextFiles = selectedInstructionFiles(options.instructionFile);
     const selfCommitSafety = continuation?.prepared.selfCommitSafety
       ? new Map([
           ['AGENTS.md', continuation.prepared.selfCommitSafety.agentsMd],
           ['CLAUDE.md', continuation.prepared.selfCommitSafety.claudeMd],
         ])
-      : options.selfCommit === true
-        ? snapshotSelfCommitSafety(repoPath, ['AGENTS.md', 'CLAUDE.md'])
+      : !continuation && options.selfCommit === true
+        ? snapshotSelfCommitSafety(repoPath, contextFiles)
         : undefined;
     const result = continuation
       ? {
@@ -1888,16 +2065,22 @@ const analyzeCommandImpl = async (
       // in-pipeline `if (!placement.branch)` gate around generateAIContextFiles.
       let baseRefRefreshed: string[] = [];
       let statsRefreshed: string[] = [];
-      if (result.isPrimaryBranch !== false) {
+      if (!skipAgentsMd && result.isPrimaryBranch !== false) {
         try {
-          const { refreshBaseRefLine, refreshStatsLine } = await import('./ai-context.js');
+          const { refreshBaseRefLine, refreshStatsLine } =
+            await import('../instructions/ai-context.js');
           baseRefRefreshed = (
-            await refreshBaseRefLine(repoPath, resolvedDefaultBranch, { skipAgentsMd })
+            await refreshBaseRefLine(repoPath, resolvedDefaultBranch, {
+              skipAgentsMd,
+              instructionFile: options.instructionFile,
+            })
           ).files;
           statsRefreshed = (
             await refreshStatsLine(repoPath, result.stats, {
               noStats: options.stats === false,
               skipAgentsMd,
+              instructionFile: options.instructionFile,
+              refreshCounts: true,
             })
           ).files;
         } catch {
@@ -1926,13 +2109,13 @@ const analyzeCommandImpl = async (
       }
       if (statsRefreshed.length > 0) {
         console.log(
-          `  ${options.stats === false ? 'Omitted' : 'Restored'} volatile counts in ${statsRefreshed.join(', ')}\n`,
+          `  ${options.stats === false ? 'Omitted' : 'Updated'} volatile counts in ${statsRefreshed.join(', ')}\n`,
         );
       }
       // #2639: opt-in self-commit of any AGENTS.md/CLAUDE.md churn from this
       // fast path (e.g. a base_ref refresh above). Best-effort — never throws.
       if (options.selfCommit === true && selfCommitSafety) {
-        selfCommitContextFiles(repoPath, ['AGENTS.md', 'CLAUDE.md'], selfCommitSafety);
+        selfCommitContextFiles(repoPath, contextFiles, selfCommitSafety);
       }
       // Safe to return without process.exit(0) — the early-return path in
       // runFullAnalysis never opens LadybugDB, so no native handles prevent exit.
@@ -1968,7 +2151,7 @@ const analyzeCommandImpl = async (
       updateBar(99, 'Generating skill files...');
       try {
         const { generateSkillFiles } = await import('./skill-gen.js');
-        const { generateAIContextFiles } = await import('./ai-context.js');
+        const { generateAIContextFiles } = await import('../instructions/ai-context.js');
         const skillResult = await generateSkillFiles(
           repoPath,
           result.repoName,
@@ -1976,48 +2159,30 @@ const analyzeCommandImpl = async (
         );
         if (skillResult.skills.length > 0) {
           barLog(`  Generated ${skillResult.skills.length} skill files`);
-          // Re-generate AI context files now that we have skill info
-          const s = result.stats;
-          const communityResult = result.pipelineResult?.communityResult;
-          let aggregatedClusterCount = 0;
-          if (communityResult?.communities) {
-            const groups = new Map<string, number>();
-            for (const c of communityResult.communities) {
-              const label = c.heuristicLabel || c.label || 'Unknown';
-              groups.set(label, (groups.get(label) || 0) + c.symbolCount);
-            }
-            aggregatedClusterCount = Array.from(groups.values()).filter(
-              (count: number) => count >= 5,
-            ).length;
-          }
-          await generateAIContextFiles(
-            repoPath,
-            result.storagePath,
-            result.repoName,
-            {
-              files: s.files ?? 0,
-              nodes: s.nodes ?? 0,
-              edges: s.edges ?? 0,
-              communities: s.communities,
-              clusters: aggregatedClusterCount,
-              processes: s.processes,
-            },
-            skillResult.skills,
-            {
-              skipAgentsMd,
-              skipSkills,
-              // Same resolved branch as the main run (#243) so the --skills
-              // re-generation of AGENTS.md/CLAUDE.md does not revert base_ref
-              // to "main".
-              defaultBranch: resolvedDefaultBranch,
-              // Mirror runFullAnalysis `noStats` bridge (#1477) — same expression;
-              // exercised on the `--skills` path by analyze-no-stats-bridge.test.ts.
-              noStats: options.stats === false,
-              hasPdg: options.pdg === true,
-              hasSpringActuator: options.springActuator !== undefined,
-            },
-          );
         }
+        // An empty inventory clears links to previously generated community skills.
+        await generateAIContextFiles(
+          repoPath,
+          result.storagePath,
+          result.repoName,
+          result.stats,
+          skillResult.skills,
+          {
+            skipAgentsMd,
+            instructionFile: options.instructionFile,
+            refreshCounts: true,
+            skipSkills,
+            // Same resolved branch as the main run (#243) so the --skills
+            // re-generation of AGENTS.md/CLAUDE.md does not revert base_ref
+            // to "main".
+            defaultBranch: resolvedDefaultBranch,
+            // Mirror runFullAnalysis `noStats` bridge (#1477) — same expression;
+            // exercised on the `--skills` path by analyze-no-stats-bridge.test.ts.
+            noStats: options.stats === false,
+            hasPdg: options.pdg === true,
+            hasSpringActuator: options.springActuator !== undefined,
+          },
+        );
       } catch {
         /* best-effort */
       }
@@ -2046,7 +2211,7 @@ const analyzeCommandImpl = async (
     // runFullAnalysis, and/or the --skills regeneration above). Best-effort
     // — never throws, so a missing git identity etc. can't fail `analyze`.
     if (options.selfCommit === true && selfCommitSafety) {
-      selfCommitContextFiles(repoPath, ['AGENTS.md', 'CLAUDE.md'], selfCommitSafety);
+      selfCommitContextFiles(repoPath, contextFiles, selfCommitSafety);
     }
 
     const totalTime = ((Date.now() - t0) / 1000).toFixed(1);
@@ -2138,7 +2303,7 @@ const analyzeCommandImpl = async (
         manualHeap ? (process.env[HEAP_LIMIT_SOURCE_ENV] as HeapLimitSource | undefined) : 'auto',
         'Analysis exceeded its resource budget.',
         process.env.NODE_OPTIONS ?? '',
-        {},
+        { limitMallocArenas },
       );
       return;
     }
@@ -2189,12 +2354,19 @@ const analyzeCommandImpl = async (
     // erased by a leftover bar refresh on slow terminals.
     if (err instanceof AnalysisNotFinalizedError) {
       writeFatalToStderr('Analysis did not finalize', err);
+      // For a missing registry entry the message names the way out: a re-run
+      // fails the same way, and there is no aborted write to look for. Keep
+      // only the step for reporting it if that way out fails too.
       realStderrWrite(
-        `\n  Diagnostic checklist:\n` +
-          `    1. Re-run "gitnexus analyze" - transient native errors often clear on retry.\n` +
-          `    2. Inspect ${err.storagePath} - a leftover lbug.wal indicates an aborted write.\n` +
-          `    3. If the failure persists, run with NODE_OPTIONS="--max-old-space-size=8192 --trace-exit"\n` +
-          `       and attach the trace to the GitNexus issue tracker.\n\n`,
+        err.missing === 'registry-entry'
+          ? `\n  If that does not clear it, run with\n` +
+              `  NODE_OPTIONS="--max-old-space-size=8192 --trace-exit" and attach the trace\n` +
+              `  to the GitNexus issue tracker.\n\n`
+          : `\n  Diagnostic checklist:\n` +
+              `    1. Re-run "gitnexus analyze" - transient native errors often clear on retry.\n` +
+              `    2. Inspect ${err.storagePath} - a leftover lbug.wal indicates an aborted write.\n` +
+              `    3. If the failure persists, run with NODE_OPTIONS="--max-old-space-size=8192 --trace-exit"\n` +
+              `       and attach the trace to the GitNexus issue tracker.\n\n`,
       );
       process.exitCode = 1;
       return;
@@ -2372,6 +2544,12 @@ const analyzeCommandImpl = async (
       cliError(`  ${msg.replace(/\n/g, '\n  ')}\n`, {
         recoveryHint: 'embedding-dims-invalid',
       });
+      process.exitCode = 1;
+      return;
+    }
+
+    if (isStorageWriteRefusal(err)) {
+      cliError(`  ${err.message}\n`);
       process.exitCode = 1;
       return;
     }

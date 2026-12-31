@@ -127,7 +127,7 @@ type ConstantMap = ReadonlyMap<string, string>;
 /** Follow `a = b = 'literal'` chains, with a cap so a cycle cannot hang. */
 const MAX_CONSTANT_HOPS = 4;
 
-function buildConstantMap(root: SyntaxNode): ConstantMap {
+function buildConstantMap(nodes: readonly SyntaxNode[]): ConstantMap {
   const direct = new Map<string, string>(); // name -> literal
   const alias = new Map<string, string>(); // name -> other name
   const ambiguous = new Set<string>();
@@ -138,38 +138,35 @@ function buildConstantMap(root: SyntaxNode): ConstantMap {
     else map.set(name, value);
   };
 
-  const visit = (node: SyntaxNode): void => {
-    if (node.type === 'variable_declarator') {
-      const name = node.childForFieldName('name');
-      const value = unparenthesize(node.childForFieldName('value'));
-      if (name !== null && name.type === 'identifier' && value !== null) {
-        if (value.type === 'string' || value.type === 'template_string') {
-          const raw = plainLiteralValue(value);
-          if (raw !== null) record(direct, name.text, raw);
-        } else if (value.type === 'identifier') {
-          record(alias, name.text, value.text);
-        }
-      }
+  for (const node of nodes) {
+    if (node.type !== 'variable_declarator') continue;
+    const name = node.childForFieldName('name');
+    const value = unparenthesize(node.childForFieldName('value'));
+    if (name?.type !== 'identifier' || value === null) continue;
+    if (value.type === 'identifier') record(alias, name.text, value.text);
+    else {
+      const raw = plainLiteralValue(value);
+      if (raw !== null) record(direct, name.text, raw);
     }
-    for (const child of node.namedChildren) visit(child);
-  };
-  visit(root);
+  }
+
+  function resolve(name: string): string | undefined {
+    let current = name;
+    for (let hop = 0; hop < MAX_CONSTANT_HOPS; hop++) {
+      if (ambiguous.has(current)) return undefined;
+      const literal = direct.get(current);
+      if (literal !== undefined) return literal;
+      const next = alias.get(current);
+      if (next === undefined) return undefined;
+      current = next;
+    }
+    return undefined;
+  }
 
   const resolved = new Map<string, string>();
   for (const name of [...direct.keys(), ...alias.keys()]) {
-    if (ambiguous.has(name)) continue;
-    let current = name;
-    for (let hop = 0; hop < MAX_CONSTANT_HOPS; hop++) {
-      if (ambiguous.has(current)) break;
-      const literal = direct.get(current);
-      if (literal !== undefined) {
-        resolved.set(name, literal);
-        break;
-      }
-      const next = alias.get(current);
-      if (next === undefined) break;
-      current = next;
-    }
+    const literal = resolve(name);
+    if (literal !== undefined) resolved.set(name, literal);
   }
   return resolved;
 }
@@ -741,14 +738,24 @@ export function extractDispatchGuardRoutes(
 
   const found: GuardRoute[] = [];
 
-  const constants = buildConstantMap(tree.rootNode);
-  const regexes = buildRegexConstantMap(tree.rootNode);
+  // Collect relevant nodes once in source order. Both constant maps must be
+  // complete before a guard can resolve a reference to a later declaration.
+  const nodes = tree.rootNode.descendantsOfType([
+    'binary_expression',
+    'call_expression',
+    'switch_statement',
+    'variable_declarator',
+    'assignment_expression',
+    'augmented_assignment_expression',
+  ]);
+  const constants = buildConstantMap(nodes);
+  const regexes = buildRegexConstantMap(nodes);
   const matches: MatchBindingState = { bindings: new Map(), declarations: new Map() };
 
   // Declarations and assignments are noted on the SAME walk that records the
   // bindings, and every emission happens after it, so a shadow or a rebinding
   // written below the match still refuses the name it would have poisoned.
-  const visit = (node: SyntaxNode): void => {
+  for (const node of nodes) {
     if (node.type === 'binary_expression') collectFromComparison(node, found, constants);
     else if (node.type === 'call_expression')
       collectFromRegexDispatch(node, found, regexes, matches);
@@ -759,9 +766,7 @@ export function extractDispatchGuardRoutes(
       node.type === 'augmented_assignment_expression'
     )
       noteReassignment(node, matches);
-    for (const child of node.namedChildren) visit(child);
-  };
-  visit(tree.rootNode);
+  }
 
   collectFromMatchBindings(tree.rootNode, matches.bindings, found);
 
@@ -975,48 +980,39 @@ function noteReassignment(node: SyntaxNode, matches: MatchBindingState): void {
  * the doc claims to refuse. A name bound to ANYTHING that is not a regex
  * literal, or assigned at all, is now dropped.
  */
-function buildRegexConstantMap(root: SyntaxNode): ReadonlyMap<string, string> {
+function buildRegexConstantMap(nodes: readonly SyntaxNode[]): ReadonlyMap<string, string> {
   const patterns = new Map<string, string>();
   const ambiguous = new Set<string>();
 
-  const visit = (node: SyntaxNode): void => {
-    if (node.type === 'variable_declarator') {
-      const name = node.childForFieldName('name');
-      const value = unparenthesize(node.childForFieldName('value'));
-      if (name !== null && name.type === 'identifier') {
-        const pattern =
-          value !== null && value.type === 'regex'
-            ? (value.childForFieldName('pattern')?.text ?? null)
-            : null;
-        if (pattern === null) ambiguous.add(name.text);
-        else {
-          const existing = patterns.get(name.text);
-          if (existing !== undefined && existing !== pattern) ambiguous.add(name.text);
-          else patterns.set(name.text, pattern);
-        }
-      }
-    }
+  for (const node of nodes) {
     if (node.type === 'assignment_expression' || node.type === 'augmented_assignment_expression') {
       const left = node.childForFieldName('left');
-      if (left !== null && left.type === 'identifier') ambiguous.add(left.text);
+      if (left?.type === 'identifier') ambiguous.add(left.text);
+      continue;
     }
-    for (const child of node.namedChildren) visit(child);
-  };
-  visit(root);
+    if (node.type !== 'variable_declarator') continue;
+    const name = node.childForFieldName('name');
+    if (name?.type !== 'identifier') continue;
+    const pattern = regexPatternOf(node.childForFieldName('value'));
+    const existing = patterns.get(name.text);
+    if (pattern === null || (existing !== undefined && existing !== pattern))
+      ambiguous.add(name.text);
+    else patterns.set(name.text, pattern);
+  }
 
   for (const name of ambiguous) patterns.delete(name);
   return patterns;
 }
 
-/** The regex pattern this expression denotes — inline literal or named const. */
+/** Resolve a regex literal, or a named constant when the file index is complete. */
 function regexPatternOf(
   node: SyntaxNode | null,
-  regexes: ReadonlyMap<string, string>,
+  regexes?: ReadonlyMap<string, string>,
 ): string | null {
   const expr = unparenthesize(node);
   if (expr === null) return null;
   if (expr.type === 'regex') return expr.childForFieldName('pattern')?.text ?? null;
-  if (expr.type === 'identifier') return regexes.get(expr.text) ?? null;
+  if (expr.type === 'identifier') return regexes?.get(expr.text) ?? null;
   return null;
 }
 

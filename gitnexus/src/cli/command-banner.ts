@@ -59,6 +59,9 @@ export function writeCommandBanner(
   deps: WriteCommandBannerDependencies = {},
 ): void {
   if (SKIP_COMMAND_BANNER.has(command.name())) return;
+  // `analyze` re-runs itself in a child with a sized heap; the parent already
+  // printed the banner, so the supervised child would print it a second time.
+  if (command.name() === 'analyze' && process.env.GITNEXUS_ANALYSIS_SUPERVISED === '1') return;
   const text = formatCommandBanner(
     commandBannerTitle(command),
     deps.version ?? installedCliVersion(),

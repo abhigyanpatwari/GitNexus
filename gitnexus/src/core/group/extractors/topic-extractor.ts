@@ -1,9 +1,12 @@
+import { inSeries } from '../../../lib/utils.js';
 import { glob } from 'glob';
+import { resolveGlobRoot } from '../../ingestion/utils/glob-root.js';
 import Parser from 'tree-sitter';
 import { createIgnoreFilter } from '../../../config/ignore-service.js';
 import type { ContractExtractor, CypherExecutor } from '../contract-extractor.js';
 import type { ExtractedContract, RepoHandle } from '../types.js';
 import { readSafe } from './fs-utils.js';
+import { createTreeReleaser } from '../../tree-sitter/native-tree-release.js';
 import { scanFile, unquoteLiteral } from './tree-sitter-scanner.js';
 import {
   TOPIC_SCAN_GLOB,
@@ -70,7 +73,7 @@ export class TopicExtractor implements ContractExtractor {
       childrenIgnored: (p) => baseFilter.childrenIgnored(p),
     };
     const files = await glob(TOPIC_SCAN_GLOB, {
-      cwd: repoPath,
+      cwd: await resolveGlobRoot(repoPath),
       ignore: ignoreFilter,
       nodir: true,
     });
@@ -79,14 +82,17 @@ export class TopicExtractor implements ContractExtractor {
     // file based on which plugin the registry returns.
     const parser = new Parser();
     const out: ExtractedContract[] = [];
+    const releaseTrees = createTreeReleaser();
 
-    for (const rel of files) {
+    await inSeries(files, async (rel) => {
       const provider = getProviderForFile(rel);
-      if (!provider) continue;
+      if (!provider) return;
 
       const content = readSafe(repoPath, rel);
-      if (!content) continue;
+      if (!content) return;
 
+      // Lets the previous files' dropped trees be freed (see native-tree-release.ts).
+      await releaseTrees();
       const matches = scanFile(parser, provider, content);
       for (const match of matches) {
         const valueNode = match.captures.value;
@@ -95,7 +101,7 @@ export class TopicExtractor implements ContractExtractor {
         if (!topicName) continue;
         out.push(makeContract(topicName, match.meta, rel));
       }
-    }
+    });
 
     return this.dedupe(out);
   }

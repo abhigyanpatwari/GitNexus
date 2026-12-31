@@ -7,6 +7,7 @@
  */
 
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import { boundNames } from '../../../../src/core/ingestion/languages/typescript/identifiers.js';
 import { emitTsScopeCaptures } from '../../../../src/core/ingestion/languages/typescript/captures.js';
 import { splitImportStatement } from '../../../../src/core/ingestion/languages/typescript/import-decomposer.js';
 import { interpretTsImport } from '../../../../src/core/ingestion/languages/typescript/interpret.js';
@@ -15,6 +16,7 @@ import {
   type TsResolveContext,
 } from '../../../../src/core/ingestion/languages/typescript/import-target.js';
 import * as importResolverUtils from '../../../../src/core/ingestion/utils/suffix-index.js';
+import { canonicalModuleExportName } from '../../../../src/core/ingestion/utils/ecmascript-literals.js';
 import { typescriptScopeResolver } from '../../../../src/core/ingestion/languages/typescript/scope-resolver.js';
 import type { SyntaxNode } from '../../../../src/core/ingestion/utils/ast-helpers.js';
 import type { ParsedImport, WorkspaceIndex } from 'gitnexus-shared';
@@ -40,6 +42,7 @@ function mockNode(
     startIndex,
     startPosition: { row: 0, column: startIndex },
     endPosition: { row: 0, column: startIndex + text.length },
+    namedChildren: children,
     get namedChildCount() {
       return children.length;
     },
@@ -48,7 +51,27 @@ function mockNode(
   } as unknown as SyntaxNode;
 }
 
+it('reads deeply nested binding patterns in order, skipping property keys and defaults', () => {
+  const first = mockNode('identifier', 'first');
+  const last = mockNode('identifier', 'last');
+  const ignored = mockNode('identifier', 'ignored');
+  const value = mockNode('assignment_pattern', '', { left: first, right: ignored });
+  const pair = mockNode('pair_pattern', '', { key: ignored, value });
+  let pattern = mockNode('object_pattern', '', {}, [pair]);
+  for (let i = 0; i < 12_000; i++) pattern = mockNode('array_pattern', '', {}, [pattern]);
+  const parameters = mockNode('formal_parameters', '', {}, [pattern, last]);
+  expect(boundNames(parameters).map((node) => node.text)).toEqual(['first', 'last']);
+});
+
 describe('interpretTsImport — static imports', () => {
+  it('rejects malformed and out-of-range escapes in quoted module names', () => {
+    expect([
+      canonicalModuleExportName('"\\u{}"'),
+      canonicalModuleExportName('"\\u{0g}"'),
+      canonicalModuleExportName('"\\u{0110000}"'),
+    ]).toEqual([null, null, null]);
+  });
+
   it('named: `import { X } from "./a"`', () => {
     const [imp, ...rest] = importsFor('import { X } from "./a";');
     expect(rest).toHaveLength(0);
@@ -183,6 +206,7 @@ describe('interpretTsImport — re-exports', () => {
     const [imp] = importsFor('export { X } from "./a";');
     expect(imp).toEqual({
       kind: 'reexport',
+      exportsOnly: true,
       localName: 'X',
       importedName: 'X',
       targetRaw: './a',
@@ -193,6 +217,7 @@ describe('interpretTsImport — re-exports', () => {
     const [imp] = importsFor('export { X as Y } from "./a";');
     expect(imp).toEqual({
       kind: 'reexport',
+      exportsOnly: true,
       localName: 'Y',
       importedName: 'X',
       alias: 'Y',
@@ -202,13 +227,14 @@ describe('interpretTsImport — re-exports', () => {
 
   it('wildcard: `export * from "./a"` emits kind=wildcard', () => {
     const [imp] = importsFor('export * from "./a";');
-    expect(imp).toEqual({ kind: 'wildcard', targetRaw: './a' });
+    expect(imp).toEqual({ kind: 'wildcard', targetRaw: './a', exportsOnly: true });
   });
 
   it('export-namespace: `export * as ns from "./a"` emits namespace', () => {
     const [imp] = importsFor('export * as ns from "./a";');
     expect(imp).toEqual({
       kind: 'namespace',
+      exportsOnly: true,
       localName: 'ns',
       importedName: './a',
       targetRaw: './a',
@@ -219,6 +245,7 @@ describe('interpretTsImport — re-exports', () => {
     const [imp] = importsFor('export type { X } from "./a";');
     expect(imp).toEqual({
       kind: 'reexport',
+      exportsOnly: true,
       localName: 'X',
       importedName: 'X',
       targetRaw: './a',
@@ -369,6 +396,7 @@ describe('interpretTsImport — type-only erasure', () => {
     const [imp] = importsFor('export { type X as Y } from "./a";');
     expect(imp).toEqual({
       kind: 'reexport',
+      exportsOnly: true,
       localName: 'Y',
       importedName: 'X',
       alias: 'Y',
@@ -406,6 +434,7 @@ describe('interpretTsImport — type-only erasure', () => {
     expect(imps).toHaveLength(1);
     expect(imps[0]).toEqual({
       kind: 'reexport',
+      exportsOnly: true,
       localName: 'X',
       importedName: 'X',
       targetRaw: './a',

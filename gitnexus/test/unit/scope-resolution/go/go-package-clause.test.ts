@@ -20,6 +20,10 @@ import { GO_QUERIES } from '../../../../src/core/ingestion/tree-sitter-queries.j
  * real-world header would be a worse bug than the one being fixed.
  */
 describe('inferGoPackageName (#2837)', () => {
+  it.each(['世界', 'café', 'π٢'])('reads the complete Unicode package identifier %s', (name) => {
+    expect(inferGoPackageName(`package ${name}\n`)).toBe(name);
+  });
+
   it('reads a plain package clause', () => {
     expect(inferGoPackageName('package services\n\nfunc f() {}\n')).toBe('services');
   });
@@ -161,7 +165,12 @@ describe('Go type capture anchoring (#2837)', () => {
     expect(defs.map((d) => d.startIndex)).toEqual(classScopes(src).map((s) => s.startIndex));
   });
 
-  it('emits no class scope for an alias or a named non-struct type', () => {
-    expect(classScopes('package p\ntype Alias = Other\ntype Named int\n')).toHaveLength(0);
+  it('defines method owners without a class body and keeps aliases distinct', () => {
+    const src = 'package p\ntype Named int\ntype Alias = Named\ntype Values []Named\n';
+    expect(classScopes(src)).toEqual([]);
+    const definitions = nodesNamed(src, getGoScopeQuery(), 'declaration.class');
+    expect(definitions.map((d) => d.childForFieldName('name')?.text)).toEqual(['Named', 'Values']);
+    const aliases = nodesNamed(src, getGoScopeQuery(), 'declaration.type_alias');
+    expect(aliases.map((d) => d.text)).toEqual(['Alias = Named']);
   });
 });

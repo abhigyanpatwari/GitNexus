@@ -59,7 +59,12 @@
  */
 
 import type { GraphNode } from 'gitnexus-shared';
-import type { DiInjectionMatch, DiProviderMatch, DiResolver } from './types.js';
+import {
+  isProviderMatch,
+  type DiInjectionMatch,
+  type DiProviderMatch,
+  type DiResolver,
+} from './types.js';
 import { isDev } from '../utils/env.js';
 import { logger } from '../../logger.js';
 
@@ -272,18 +277,6 @@ function isInjectionMatch(value: unknown): value is DiInjectionMatch {
         typeof namedSelection.reason === 'string' &&
         (namedSelection.fallbackToType === undefined ||
           typeof namedSelection.fallbackToType === 'boolean')))
-  );
-}
-
-function isProviderMatch(value: unknown): value is DiProviderMatch {
-  if (value === null || typeof value !== 'object') return false;
-  const provider = value as Partial<DiProviderMatch>;
-  return (
-    Array.isArray(provider.names) &&
-    provider.names.every((name) => typeof name === 'string') &&
-    (provider.providedTypeName === undefined || typeof provider.providedTypeName === 'string') &&
-    (provider.declaredByNodeId === undefined || typeof provider.declaredByNodeId === 'string') &&
-    (provider.preferenceReason === undefined || typeof provider.preferenceReason === 'string')
   );
 }
 

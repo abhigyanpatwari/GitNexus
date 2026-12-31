@@ -7,8 +7,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { createHash } from 'node:crypto';
-import { execFileSync, fork } from 'node:child_process';
+import { fork } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { runBenchmarkTool } from '../lib/benchmark-tools.mjs';
+import { checkoutFingerprint } from './corpus-fingerprint.mjs';
 import { assertGraphParity } from './reference-migration.mjs';
 const args = process.argv.slice(2);
 assert(
@@ -43,15 +45,20 @@ const control = 'gitnexus/src/semantic-bench-control.ts';
 const source =
   'export class SemanticBenchStore { save(): void {} load(): void {} }\nexport function semanticBenchUse(s: SemanticBenchStore) { s.save(); }\n';
 const head = (repo) =>
-  execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+  runBenchmarkTool('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
 assert.equal(head(baseline), head(candidate));
 for (const repo of isWorker ? [] : [baseline, candidate]) {
   assert.equal(
-    execFileSync('git', ['status', '--porcelain'], { cwd: repo, encoding: 'utf8' }),
+    runBenchmarkTool('git', ['status', '--porcelain'], { cwd: repo, encoding: 'utf8' }),
     '',
     'Checkout must be clean',
   );
   assert(!fs.existsSync(path.join(repo, control)));
+}
+// Keep the report field readable by existing performance checkers.
+const corpusTrees = isWorker ? undefined : checkoutFingerprint(baseline);
+if (!isWorker) {
+  assert.equal(checkoutFingerprint(candidate), corpusTrees, 'Materialized source corpora differ');
 }
 fs.mkdirSync(output, { recursive: true });
 process.env.GITNEXUS_HOME = path.join(output, 'home');
@@ -88,6 +95,7 @@ function saveResults(repo) {
     JSON.stringify(
       {
         head: head(repo),
+        corpusTrees,
         node: process.version,
         lifecycle,
         pairs,
@@ -106,7 +114,7 @@ function saveResults(repo) {
   );
 }
 function verifyPair(before, after, repo) {
-  const receipt = assertGraphParity(before, after, repo);
+  const receipt = assertGraphParity(before, after, repo, corpusTrees);
   graphParity.push({ baselineName: before.name, candidateName: after.name, ...receipt });
   saveResults(repo);
 }

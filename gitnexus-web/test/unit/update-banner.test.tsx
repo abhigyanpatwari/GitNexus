@@ -7,11 +7,18 @@ import {
   UPDATE_DISMISSED_VERSION_KEY,
   UPDATE_INFO_REFETCH_MS,
 } from '../../src/config/ui-constants';
-import type { ConnectResult, ServerInfo } from '../../src/services/backend-client';
+import {
+  getBackendUrl,
+  setBackendUrl,
+  type ConnectResult,
+  type ServerInfo,
+} from '../../src/services/backend-client';
 
 const appStateConfig = vi.hoisted(() => ({
   initialViewMode: 'onboarding' as 'onboarding' | 'loading' | 'exploring',
 }));
+
+const chatMocks = vi.hoisted(() => ({ restoreChatHistory: vi.fn() }));
 
 const backendMocks = vi.hoisted(() => ({
   fetchServerInfo: vi.fn<() => Promise<ServerInfo>>(),
@@ -40,7 +47,13 @@ vi.mock('../../src/hooks/useAppState', async () => {
         setAvailableRepos: vi.fn(),
         switchRepo: vi.fn(async () => {}),
         setCurrentRepo: vi.fn(),
+        restoreChatHistory: chatMocks.restoreChatHistory,
       }).current;
+      const [serverDisconnected, setServerDisconnected] = React.useState(false);
+      const setQueryServerConnected = React.useCallback(
+        (connected: boolean) => setServerDisconnected(!connected),
+        [],
+      );
 
       return (
         <AppStateContext.Provider
@@ -59,6 +72,8 @@ vi.mock('../../src/hooks/useAppState', async () => {
             isCodePanelOpen: false,
             serverBaseUrl,
             setServerBaseUrl,
+            serverDisconnected,
+            setQueryServerConnected,
             availableRepos: [],
           }}
         >
@@ -82,6 +97,7 @@ const connectResult: ConnectResult = {
     path: '/workspace/demo',
     repoPath: '/workspace/demo',
     indexedAt: '2026-09-04T00:00:00.000Z',
+    branch: 'release',
   },
   graphSkipped: false,
 };
@@ -92,7 +108,7 @@ vi.mock('../../src/components/DropZone', () => ({
   }: {
     onServerConnect: (result: ConnectResult, serverUrl: string) => Promise<void>;
   }) => (
-    <button onClick={() => void onServerConnect(connectResult, 'http://localhost:4747')}>
+    <button onClick={() => void onServerConnect(connectResult, getBackendUrl())}>
       Connect test backend
     </button>
   ),
@@ -344,6 +360,42 @@ describe('update banner', () => {
       expect(backendMocks.fetchServerInfo).toHaveBeenCalledTimes(1);
     } finally {
       vi.useRealTimers();
+    }
+  });
+});
+
+describe('chat history on connect (#432)', () => {
+  beforeEach(async () => {
+    await i18nReady;
+    appStateConfig.initialViewMode = 'onboarding';
+    backendMocks.fetchServerInfo.mockResolvedValue(updateInfo());
+    backendMocks.connectHeartbeat.mockReturnValue(() => {});
+    chatMocks.restoreChatHistory.mockClear();
+  });
+
+  afterEach(() => {
+    cleanup();
+    window.history.replaceState(null, '', '/');
+  });
+
+  it('restores the history of the connected index, branch included (#3199)', async () => {
+    const previousUrl = getBackendUrl();
+    const serverUrl = 'https://index.example.test';
+    // The mock DropZone skips connectToServer, which normally sets this URL.
+    setBackendUrl(serverUrl);
+    try {
+      render(<App />);
+      await connectBackend();
+
+      await waitFor(() =>
+        expect(chatMocks.restoreChatHistory).toHaveBeenCalledWith(
+          serverUrl,
+          '/workspace/demo',
+          'release',
+        ),
+      );
+    } finally {
+      setBackendUrl(previousUrl);
     }
   });
 });

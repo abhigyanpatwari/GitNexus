@@ -1,9 +1,10 @@
 import { describe, it, expect } from 'vitest';
 import { readdirSync, readFileSync, existsSync, writeFileSync, rmSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { VENDOR_ROOT } from '../../src/core/vendor-root.js';
 import {
-  VENDOR_ROOT,
   VENDORED_GRAMMAR_PACKAGES,
   vendoredGrammarDir,
   requireVendoredGrammar,
@@ -13,7 +14,7 @@ import {
  * Regression guard for #2111 / #1728.
  *
  * The seven vendored tree-sitter grammars (c/objc/dart/proto/swift/kotlin/zig) MUST load
- * from `vendor/` by absolute path and MUST NEVER be copied into / required from
+ * from `vendor/` via package imports and MUST NEVER be copied into / required from
  * `node_modules`. An undeclared package under node_modules is "extraneous" to
  * every subsequent npm/npx arborist reify, which prunes/relocates it — on
  * Windows that threw `EPERM: operation not permitted, symlink` during the
@@ -84,11 +85,17 @@ describe('vendored grammars load from vendor/ (#2111)', () => {
     }
   });
 
-  it('loads each vendored grammar by absolute path (committed prebuild, no node_modules copy)', () => {
+  it('loads the exact binding shipped by each vendored package', () => {
+    const require = createRequire(import.meta.url);
     for (const pkg of VENDORED_GRAMMAR_PACKAGES) {
       const grammar = requireVendoredGrammar(pkg);
-      expect(grammar, `${pkg} failed to load from vendor/`).toBeTruthy();
+      expect(grammar, pkg).toBeTruthy();
+      expect(grammar, pkg).toBe(require(vendoredGrammarDir(pkg)));
     }
+  });
+
+  it('rejects unknown packages before trying to load a binding', () => {
+    expect(() => requireVendoredGrammar('tree-sitter-unknown')).toThrow('not a vendored grammar');
   });
 
   it('no src/test file bare-imports/requires a vendored grammar (would force a node_modules copy back)', () => {

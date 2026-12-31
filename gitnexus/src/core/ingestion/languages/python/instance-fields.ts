@@ -1,6 +1,7 @@
 import type { FieldExtractorContext, FieldInfo } from '../../field-types.js';
 import type { LanguageProvider } from '../../language-provider.js';
 import type { CaptureMatch } from 'gitnexus-shared';
+import { EdgeConfidence } from 'gitnexus-shared';
 import { extractSimpleTypeName } from '../../type-extractors/shared.js';
 import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { classifyPythonBoundReceiver } from './receiver-binding.js';
@@ -54,7 +55,7 @@ export const synthesizePythonInstanceFields: NonNullable<
         sourceId: ownerId,
         targetId: id,
         type: 'HAS_PROPERTY',
-        confidence: 1,
+        confidence: EdgeConfidence.memberOwnership,
         reason: '',
       });
     }

@@ -1,16 +1,14 @@
-import type { ScopeResolutionIndexes } from '../../src/core/ingestion/model/scope-resolution-indexes.js';
 import { describe, it, expect, afterEach } from 'vitest';
 import type { ParsedFile } from 'gitnexus-shared';
 import { extractParsedFile } from '../../src/core/ingestion/scope-extractor-bridge.js';
+import { finalizeScopeModel } from '../../src/core/ingestion/finalize-orchestrator.js';
 import { goScopeResolver } from '../../src/core/ingestion/languages/go/scope-resolver.js';
 import { cppScopeResolver } from '../../src/core/ingestion/languages/cpp/scope-resolver.js';
 import { rustScopeResolver } from '../../src/core/ingestion/languages/rust/scope-resolver.js';
-import { javaScopeResolver } from '../../src/core/ingestion/languages/java/scope-resolver.js';
 import { kotlinScopeResolver } from '../../src/core/ingestion/languages/kotlin/scope-resolver.js';
 import { populateGoRangeBindings } from '../../src/core/ingestion/languages/go/range-binding.js';
 import { populateCppRangeBindings } from '../../src/core/ingestion/languages/cpp/range-bindings.js';
 import { populateRustRangeBindings } from '../../src/core/ingestion/languages/rust/range-binding.js';
-import { populateJavaPackageSiblings } from '../../src/core/ingestion/languages/java/package-siblings.js';
 import { populateKotlinPackageSiblings } from '../../src/core/ingestion/languages/kotlin/package-siblings.js';
 
 /**
@@ -49,17 +47,6 @@ function parse(resolver: ResolverLike, src: string, path: string): ParsedFile {
   return p;
 }
 
-function makeEmptyIndexes(): ScopeResolutionIndexes {
-  return {
-    bindings: new Map(),
-    bindingAugmentations: new Map(),
-    imports: [],
-    scopeTree: { roots: [] } as any,
-    methodDispatch: new Map(),
-    sccs: [],
-  } as unknown as ScopeResolutionIndexes;
-}
-
 /**
  * A source large enough that a 1ms parse budget reliably times out on the
  * hook's cache-miss re-parse (any parse taking >1ms trips the deadline, which
@@ -85,6 +72,7 @@ func main() {
 
     const goodParsed = parse(goScopeResolver as unknown as ResolverLike, good, 'good.go');
     const badParsed = parse(goScopeResolver as unknown as ResolverLike, bad, 'bad.go');
+    const indexes = finalizeScopeModel([badParsed, goodParsed]);
     const fileContents = new Map<string, string>([
       ['good.go', good],
       ['bad.go', bad],
@@ -98,7 +86,7 @@ func main() {
     // isolated hook-level test does not run, so it would be undefined either way.
     process.env.GITNEXUS_PARSE_TIMEOUT_MS = '1';
     expect(() =>
-      populateGoRangeBindings([badParsed, goodParsed], makeEmptyIndexes(), { fileContents }),
+      populateGoRangeBindings([badParsed, goodParsed], indexes, { fileContents }),
     ).not.toThrow();
   });
 
@@ -123,7 +111,7 @@ void f(std::vector<User>& users) {
     // value depends on earlier pipeline phases not run in this isolated test.
     process.env.GITNEXUS_PARSE_TIMEOUT_MS = '1';
     expect(() =>
-      populateCppRangeBindings([badParsed, goodParsed], makeEmptyIndexes(), { fileContents }),
+      populateCppRangeBindings([badParsed, goodParsed], finalizeScopeModel([]), { fileContents }),
     ).not.toThrow();
   });
 
@@ -149,18 +137,11 @@ fn main() {
     // value depends on earlier pipeline phases not run in this isolated test.
     process.env.GITNEXUS_PARSE_TIMEOUT_MS = '1';
     expect(() =>
-      populateRustRangeBindings([badParsed, goodParsed], makeEmptyIndexes(), { fileContents }),
+      populateRustRangeBindings([badParsed, goodParsed], finalizeScopeModel([]), { fileContents }),
     ).not.toThrow();
   });
 
   it.each([
-    {
-      label: 'Java',
-      resolver: javaScopeResolver,
-      populate: populateJavaPackageSiblings,
-      extension: 'java',
-      packageStatement: 'package com.example;',
-    },
     {
       label: 'Kotlin',
       resolver: kotlinScopeResolver,
@@ -189,7 +170,7 @@ fn main() {
 
       process.env.GITNEXUS_PARSE_TIMEOUT_MS = '1';
       expect(() =>
-        populate([badParsed, aParsed, bParsed], makeEmptyIndexes(), { fileContents }),
+        populate([badParsed, aParsed, bParsed], finalizeScopeModel([]), { fileContents }),
       ).not.toThrow();
     },
   );

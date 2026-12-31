@@ -13,7 +13,7 @@
  *     to surface text to the agent. Augmentation therefore runs in AfterTool,
  *     where `hookSpecificOutput.additionalContext` is appended to the tool
  *     result the agent sees.
- *   - Stale-index hints after git commit/merge/rebase/cherry-pick/pull are
+ *   - Stale-index hints after Git mutations are
  *     surfaced via the same `additionalContext` channel (so the agent reads
  *     them, not only the user) and mirrored to stderr for terminal users.
  *   - Stdin uses `tool_name`, `tool_input`, and `tool_response`
@@ -29,7 +29,12 @@ const {
   resolveUnixGuardTimeout,
 } = require('./hook-db-lock-probe.cjs');
 const { formatAnalyzeCommand } = require('./resolve-analyze-cmd.cjs');
-const { gitMutationDirectories, readHead } = require('./git-mutation-command.cjs');
+const {
+  gitMutationDirectories,
+  readHead,
+  canSkipMarkdownReindex,
+} = require('./git-mutation-command.cjs');
+const { searchCommandPatterns } = require('./search-command-pattern.cjs');
 const { resolveHookRepo } = (() => {
   // Installed copies get helpers next to this adapter. The in-tree source
   // tree only ships the adapter, so fall back to the Claude helper copies.
@@ -85,67 +90,31 @@ function extractAugmentContext(stderr) {
 }
 
 /**
- * Extract a usable search token from a tool invocation.
+ * Extract the search patterns from a tool invocation.
  *   - search_file_content / glob: top-level `pattern` (sometimes `query`).
- *   - run_shell_command: parse rg/grep argv, returning the first non-flag
- *     positional ≥ 3 chars.
- * Returns null when the tool is not a recognized search or the pattern is
- * too short.
+ *   - run_shell_command: up to three literal patterns from a leading rg,
+ *     grep or git grep search, including supported wrappers such as npx and
+ *     sudo. The shared helper reads the command using this platform's shell rules.
+ * Returns an empty list when the tool is not a recognized search or the
+ * pattern is too short.
  */
-function extractPattern(toolName, toolInput) {
+function extractPatterns(toolName, toolInput) {
   if (toolName === 'search_file_content') {
     const q = toolInput.pattern || toolInput.query || '';
-    return typeof q === 'string' && q.length >= 3 ? q : null;
+    return typeof q === 'string' && q.length >= 3 ? [q] : [];
   }
 
   if (toolName === 'glob') {
     const raw = toolInput.pattern || '';
     const match = raw.match(/[*\/]([a-zA-Z][a-zA-Z0-9_-]{2,})/);
-    return match ? match[1] : null;
+    return match ? [match[1]] : [];
   }
 
   if (toolName === 'run_shell_command') {
-    const cmd = toolInput.command || '';
-    if (!/\brg\b|\bgrep\b/.test(cmd)) return null;
-
-    const tokens = cmd.split(/\s+/);
-    let foundCmd = false;
-    let skipNext = false;
-    const flagsWithValues = new Set([
-      '-e',
-      '-f',
-      '-m',
-      '-A',
-      '-B',
-      '-C',
-      '-g',
-      '--glob',
-      '-t',
-      '--type',
-      '--include',
-      '--exclude',
-    ]);
-
-    for (const token of tokens) {
-      if (skipNext) {
-        skipNext = false;
-        continue;
-      }
-      if (!foundCmd) {
-        if (/\brg$|\bgrep$/.test(token)) foundCmd = true;
-        continue;
-      }
-      if (token.startsWith('-')) {
-        if (flagsWithValues.has(token)) skipNext = true;
-        continue;
-      }
-      const cleaned = token.replace(/['"]/g, '');
-      return cleaned.length >= 3 ? cleaned : null;
-    }
-    return null;
+    return searchCommandPatterns(toolInput.command, SHELL);
   }
 
-  return null;
+  return [];
 }
 
 function resolveCliPath() {
@@ -289,8 +258,7 @@ function toolSucceeded(toolResponse) {
  * Compute the additionalContext for a tool result, if any.
  *   1. Graph augment for search-like tools (search_file_content, glob,
  *      run_shell_command-with-rg/grep) that completed successfully.
- *   2. Stale-index hint after a successful git commit/merge/rebase/cherry-
- *      pick/pull.
+ *   2. Stale-index hint after a successful Git mutation.
  * Returns null when nothing is to be appended.
  */
 function buildAfterToolContext(input) {
@@ -301,7 +269,8 @@ function buildAfterToolContext(input) {
   const toolInput = input.tool_input || {};
   const toolResponse = input.tool_response || {};
   const succeeded = toolSucceeded(toolResponse);
-  const pattern = succeeded ? extractPattern(toolName, toolInput) : null;
+  const patterns = succeeded ? extractPatterns(toolName, toolInput) : [];
+  const pattern = patterns[0] ?? null;
   const command = toolName === 'run_shell_command' ? toolInput.command || '' : '';
   // Where each git mutation ran: the directory of the command, or the one
   // `git -C` names. `dir_path` is relative to the workspace root.
@@ -316,7 +285,7 @@ function buildAfterToolContext(input) {
   const parts = [];
 
   if (pattern && repo) {
-    const augmentText = runAugment(repo.storagePath, repo.lbugPath, cwd, pattern);
+    const augmentText = runAugment(repo.storagePath, repo.lbugPath, cwd, patterns);
     if (augmentText) parts.push(augmentText);
   }
 
@@ -344,15 +313,17 @@ function buildAfterToolContext(input) {
  * lbug DB write lock the CLI `augment` can't run, so point the agent at the MCP
  * `query` tool instead. Phrased conditionally ("if the MCP tools are live") so it
  * stays truthful on every owner path — a confirmed MCP owner, a `serve` owner, or
- * a fail-closed probe where no server is actually confirmed. `pattern` is embedded
- * verbatim; the caller (writeAdditionalContext) JSON-escapes it structurally.
+ * a fail-closed probe where no server is actually confirmed. Every search pattern
+ * is embedded verbatim; the caller (writeAdditionalContext) JSON-escapes them
+ * structurally.
  */
-function buildMcpQueryHint(pattern) {
+function buildMcpQueryHint(patterns) {
+  const queries = patterns.map((pattern) => `search_query "${pattern}"`).join(', then ');
   return (
     `[GitNexus] Local augment was skipped because the graph DB may be held by ` +
     `another GitNexus process. If the GitNexus MCP tools are live in this session, call ` +
     `the GitNexus \`query\` MCP tool (e.g. mcp__gitnexus__query) with ` +
-    `search_query "${pattern}".`
+    `${queries}.`
   );
 }
 
@@ -382,11 +353,11 @@ function shouldEmitMcpHint(storagePath) {
   return true;
 }
 
-function runAugment(storagePath, lbugPath, cwd, pattern) {
+function runAugment(storagePath, lbugPath, cwd, patterns) {
   // Acquire the per-repo slot BEFORE the DB-owner probe (#2163): the probe
   // itself spawns lsof/ps, so it must be bounded by the same ≤3-per-repo cap
   // as the augment, or concurrent sessions fan out unbounded probe
-  // subprocesses. The cheap guards (extractPattern, registry lookup) run in
+  // subprocesses. The cheap guards (extractPatterns, registry lookup) run in
   // buildAfterToolContext before this — moving the acquire any earlier would
   // churn slot files on tool calls that never probe.
   const release = acquireHookSlot(storagePath);
@@ -410,10 +381,10 @@ function runAugment(storagePath, lbugPath, cwd, pattern) {
       if (isDebugEnabled()) {
         process.stderr.write('[GitNexus] augment skipped: MCP server owns DB\n');
       }
-      return shouldEmitMcpHint(storagePath) ? buildMcpQueryHint(pattern) : '';
+      return shouldEmitMcpHint(storagePath) ? buildMcpQueryHint(patterns) : '';
     }
     const cliPath = resolveCliPath();
-    const child = runGitNexusCli(cliPath, ['augment', '--', pattern], cwd, 7000);
+    const child = runGitNexusCli(cliPath, ['augment', '--', ...patterns], cwd, 7000);
     if (!child.error && child.status === 0) {
       return extractAugmentContext(child.stderr || '');
     }
@@ -437,7 +408,11 @@ function buildStaleIndexHint(repo, gitCwd, cwd) {
     hadEmbeddings = meta.stats && meta.stats.embeddings > 0;
   }
 
-  if (currentHead === lastCommit) return '';
+  if (
+    currentHead === lastCommit ||
+    canSkipMarkdownReindex(gitCwd, cwd, lastCommit, currentHead, resolveCliPath)
+  )
+    return '';
 
   const analyzeCmd = formatAnalyzeCommand({ embeddings: hadEmbeddings, indexOnly: true });
   const indexed = !lastCommit

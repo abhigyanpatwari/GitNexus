@@ -2,7 +2,11 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 import lbug from '@ladybugdb/core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { VectorStore, type VectorStoreOptions } from '../../src/core/lbug/vector-store.js';
+import {
+  VectorStore,
+  type VectorNodeReceipt,
+  type VectorStoreOptions,
+} from '../../src/core/lbug/vector-store.js';
 import { resolveAnalysisResourceBudget } from '../../src/core/analysis-resource-budget.js';
 import { openLbugConnection, closeLbugConnection } from '../../src/core/lbug/lbug-config.js';
 import { createTempDir, type TestDBHandle } from '../helpers/test-db.js';
@@ -40,6 +44,17 @@ const chunk = (chunkIndex: number) => ({
   startLine: 1,
   endLine: 2,
   embedding: [0.1, 0.2, 0.3, 0.4],
+});
+/** A reuse source whose unit lookup answers each node independently. */
+const reuseEach = (receipt: (nodeId: string, contentHash: string) => VectorNodeReceipt | null) => ({
+  async reusableNodes(requests: ReadonlyArray<{ nodeId: string; contentHash: string }>) {
+    const found = new Map<string, VectorNodeReceipt>();
+    for (const { nodeId, contentHash } of requests) {
+      const match = receipt(nodeId, contentHash);
+      if (match) found.set(nodeId, match);
+    }
+    return found;
+  },
 });
 async function setup() {
   temporary = await createTempDir();
@@ -172,6 +187,39 @@ describe('rebased pending vector inputs', () => {
     if (!moved) throw new Error('Matching input was not retained');
     expect(await store.readChunks(moved, 0, 1)).toMatchObject([{ startLine: 1, endLine: 1 }]);
     expect((await fs.stat(path.join(f.options.directory, 'vectors'))).ino).toBe(inode);
+  });
+
+  it('revalidates a rebased unit with one relocation commit instead of one per node (#3870)', async () => {
+    const f = await runnerFixture(64);
+    const { contentHashForNode } = await import('../../src/core/embeddings/embedding-pipeline.js');
+    const ids = Array.from(
+      { length: 64 },
+      (_, i) => `Const:source.ts:n${String(i).padStart(5, '0')}`,
+    );
+    const nodes = await f.source.fetch('Const', ids);
+    const config = resolveEmbeddingConfig({ subBatchSize: 8, maxInputChars: 1024 });
+    const stored = nodes.map((node) => ({
+      nodeId: node.id,
+      contentHash: contentHashForNode(node, config),
+      sourceStartLine: 9,
+      sourceEndLine: 9,
+    }));
+    await store.beginNodes(stored);
+    await store.appendBatch(
+      stored.map((node) => ({ ...node, ...chunk(0), startLine: 9, endLine: 9 })),
+    );
+    await store.checkpointUnit(
+      await store.finishNodes(stored.map((node) => ({ ...node, chunks: 1 }))),
+    );
+    const queries = vi.spyOn(lbug.Connection.prototype, 'query');
+    const result = await f.run({ revalidateStoredInputs: true });
+    const commits = queries.mock.calls.filter(([sql]) => sql === 'COMMIT').length;
+    queries.mockRestore();
+    expect(result.state).toMatchObject({ reusedNodes: 64, failedNodes: 0, chunks: 64 });
+    expect(f.provider).not.toHaveBeenCalled();
+    expect(commits).toBeLessThanOrEqual(2);
+    const moved = await store.reusable(ids[63], stored[63].contentHash);
+    expect(moved).toMatchObject({ sourceStartLine: 1, sourceEndLine: 1 });
   });
 
   it('refuses to prune when current-selection coverage is missing', async () => {
@@ -333,9 +381,13 @@ describe('bounded durable embedding runner', () => {
       queueBytes: 512 * 1024,
       reuse: {
         options: { batchBytes: 64 * 1024 },
-        async reusable(nodeId: string, contentHash: string) {
-          return { nodeId, contentHash, chunks: 1, complete: true, sourceStartLine: 1 };
-        },
+        ...reuseEach((nodeId, contentHash) => ({
+          nodeId,
+          contentHash,
+          chunks: 1,
+          complete: true,
+          sourceStartLine: 1,
+        })),
         async readChunks() {
           return [chunk(0)];
         },
@@ -355,11 +407,11 @@ describe('bounded durable embedding runner', () => {
       queueBytes: 512 * 1024,
       reuse: {
         options: { batchBytes: 64 * 1024 },
-        async reusable(nodeId: string, contentHash: string) {
-          return Number(nodeId.slice(-5)) < 33
+        ...reuseEach((nodeId, contentHash) =>
+          Number(nodeId.slice(-5)) < 33
             ? { nodeId, contentHash, chunks: 1, complete: true, sourceStartLine: 1 }
-            : null;
-        },
+            : null,
+        ),
         async readChunks() {
           return [chunk(0)];
         },
@@ -385,9 +437,13 @@ describe('bounded durable embedding runner', () => {
       });
       const reuse = {
         options: { batchBytes: 64 * 1024 },
-        async reusable(nodeId: string, contentHash: string) {
-          return { nodeId, contentHash, chunks: 1, complete: true, sourceStartLine: 1 };
-        },
+        ...reuseEach((nodeId, contentHash) => ({
+          nodeId,
+          contentHash,
+          chunks: 1,
+          complete: true,
+          sourceStartLine: 1,
+        })),
         async readChunks(receipt: { nodeId: string }) {
           if (fail && receipt.nodeId.endsWith('n00055')) {
             if (fault === 'read') throw new Error('injected reuse failure');
@@ -587,6 +643,410 @@ describe('bounded durable embedding runner', () => {
       });
     } finally {
       await previous.close();
+    }
+  });
+
+  it('re-embeds moved nodes when whitespace shifts text across raw chunk boundaries', async () => {
+    const { contentHashForNode } = await import('../../src/core/embeddings/embedding-pipeline.js');
+    const config = resolveEmbeddingConfig({ chunkSize: 80, chunkStrategy: 'fixed', overlap: 0 });
+    const node = (line: number, space: string): EmbeddableNode => ({
+      id: `Function:source.ts:cb@${line}:4`,
+      name: 'cb',
+      label: 'Function',
+      filePath: 'source.ts',
+      content: `function cb() {${space}\n  return "${'abcdef1234'.repeat(10)}";\n}`,
+      startLine: line,
+      endLine: line + 2,
+      isExported: false,
+    });
+    const original = node(10, ' ');
+    const moved = node(40, '');
+    expect(contentHashForNode(original, config)).toBe(contentHashForNode(moved, config));
+    const provider = vi.fn(async (texts: string[]) =>
+      texts.map(() => new Float32Array([0.1, 0.2, 0.3, 0.4])),
+    );
+    const run = async (input: EmbeddableNode, reuse?: VectorStore) => {
+      const { directory, identity } = store.options;
+      const source = {
+        async *scan(label: string) {
+          if (label === input.label)
+            yield { id: input.id, contentBytes: input.content.length, metadataBytes: 1024 };
+        },
+        fetch: async () => [input],
+      };
+      const manifest = await createEmbeddingWorkManifest(directory, 'source', source);
+      const journal = await EmbeddingJobJournal.create(directory, identity, manifest);
+      return runEmbeddingJob({
+        directory,
+        manifest,
+        source,
+        journal,
+        store,
+        reuse,
+        provider,
+        config,
+        queueBytes: 32 * 1024 * 1024,
+      });
+    };
+    const options = await setup();
+    expect((await run(original)).state.chunks).toBe(2);
+    const before = provider.mock.calls.flatMap(([texts]) => texts);
+    provider.mockClear();
+    const previous = store;
+    const directory = path.join(options.directory, 'next-generation');
+    await fs.mkdir(directory);
+    store = await VectorStore.open({ ...options, directory, identity: 'b'.repeat(64) });
+    try {
+      const result = await run(moved, previous);
+      expect(result.state).toMatchObject({ reusedNodes: 0, completedNodes: 1, chunks: 2 });
+      const after = provider.mock.calls.flatMap(([texts]) => texts);
+      expect(after).toHaveLength(2);
+      expect(after[0]).not.toEqual(before[0]);
+      expect(after[1]).not.toEqual(before[1]);
+    } finally {
+      await previous.close();
+    }
+  });
+
+  it.each([
+    { scenario: 'different text within identical ranges', before: [10], after: [60], reused: 0 },
+    { scenario: 'two layouts under one node hash', before: [10, 20], after: [40, 50], reused: 2 },
+  ])(
+    'checks the ordered provider inputs on moves with $scenario',
+    async ({ before, after, reused }) => {
+      // Isolate the split from the whole-node hash. All nodes have the same
+      // body and span. Only the provider inputs or their relative ranges vary.
+      const inputs = await import('../../src/core/embeddings/embedding-inputs.js');
+      vi.spyOn(inputs, 'iterateEmbeddingInputs').mockImplementation(async function* (node) {
+        const line = node.startLine;
+        if (line === undefined) throw new Error('Missing fixture start line');
+        const secondLine = line === 20 || line === 50 ? line + 1 : line;
+        yield { text: line === 60 ? 'ab' : 'a', startLine: line, endLine: line };
+        yield { text: line === 60 ? 'c' : 'bc', startLine: secondLine, endLine: line + 1 };
+      });
+      const provider = vi.fn(async (texts: string[]) =>
+        texts.map((text) => new Float32Array([text.length, 0.2, 0.3, 0.4])),
+      );
+      const run = async (lines: number[], reuse?: VectorStore) => {
+        const nodes = lines.map((line) => ({
+          id: `Function:source.ts:cb@${line}:4`,
+          label: 'Function' as const,
+          name: 'cb',
+          filePath: 'source.ts',
+          content: 'abc',
+          startLine: line,
+          endLine: line + 1,
+        }));
+        const source = {
+          async *scan(label: string) {
+            if (label === 'Function')
+              for (const { id } of nodes) yield { id, contentBytes: 3, metadataBytes: 1024 };
+          },
+          fetch: async () => nodes,
+        };
+        const { directory, identity } = store.options;
+        const manifest = await createEmbeddingWorkManifest(directory, 'source', source);
+        const journal = await EmbeddingJobJournal.create(directory, identity, manifest);
+        return runEmbeddingJob({
+          directory,
+          manifest,
+          journal,
+          source,
+          store,
+          reuse,
+          provider,
+          queueBytes: 32 * 1024 * 1024,
+        });
+      };
+      const options = await setup();
+      await run(before);
+      provider.mockClear();
+      const previous = store;
+      try {
+        const directory = path.join(options.directory, 'next-generation');
+        await fs.mkdir(directory);
+        store = await VectorStore.open({ ...options, directory, identity: 'b'.repeat(64) });
+        const result = await run(after, previous);
+        expect(result.state).toMatchObject({
+          reusedNodes: reused,
+          completedNodes: after.length - reused,
+        });
+        expect(provider.mock.calls.flatMap(([texts]) => texts)).toEqual(reused ? [] : ['ab', 'c']);
+        for (const line of after) {
+          const id = `Function:source.ts:cb@${line}:4`;
+          const receipt = (await store.completedNodes([id])).get(id);
+          if (!receipt) throw new Error(`Missing completed receipt for ${id}`);
+          const chunks = await store.readChunks(receipt, 0, 2);
+          expect(chunks.map((row) => row.embedding[0])).toEqual(reused ? [1, 2] : [2, 1]);
+          expect(chunks[1].startLine).toBe(line === 50 ? 51 : line);
+        }
+      } finally {
+        await previous.close();
+      }
+    },
+  );
+
+  it('reuses moved positional-id vectors by content hash and chunk layout', async () => {
+    const body = 'const x = 1;\n'.repeat(12);
+    const oldId = 'Function:source.ts:cb@10:4';
+    const id = 'Function:source.ts:cb@40:4';
+    const base = {
+      id: oldId,
+      name: 'cb',
+      label: 'Function' as const,
+      filePath: 'source.ts',
+      content: body,
+      startLine: 10,
+      endLine: 10,
+      isExported: false,
+    };
+    const f1 = await runnerFixture(1, body, 'Function');
+    const makeSource = (node: typeof base) => ({
+      async *scan(label: string) {
+        if (label === node.label)
+          yield { id: node.id, contentBytes: node.content.length, metadataBytes: 1024 };
+      },
+      fetch: async () => [node],
+    });
+    const extras: Array<{ store: VectorStore; temp?: TestDBHandle }> = [];
+    const nextSetup = async () => {
+      extras.push({ store, temp: temporary });
+      return setup();
+    };
+    try {
+      const initDir = await nextSetup();
+      const initSource = makeSource(base);
+      const initManifest = await createEmbeddingWorkManifest(initDir.directory, 'init', initSource);
+      const initJournal = await EmbeddingJobJournal.create(
+        initDir.directory,
+        initDir.identity,
+        initManifest,
+      );
+      const first = await f1.run({
+        directory: initDir.directory,
+        manifest: initManifest,
+        journal: initJournal,
+        source: initSource,
+        store,
+        config: { maxInputChars: 120 },
+      });
+      expect(first.state.chunks).toBe(2);
+      const reuse = store;
+      const runMoved = async (
+        reuseSelf: boolean,
+        node: typeof base = { ...base, id, startLine: 40, endLine: 40 },
+      ) => {
+        const { directory, identity } = await nextSetup();
+        const source = makeSource(node);
+        const manifest = await createEmbeddingWorkManifest(directory, 'moved', source);
+        const journal = await EmbeddingJobJournal.create(directory, identity, manifest);
+        f1.provider.mockClear();
+        return f1.run({
+          directory,
+          manifest,
+          journal,
+          source,
+          store,
+          reuse: reuseSelf ? store : reuse,
+          config: { maxInputChars: 120 },
+        });
+      };
+      const exact = await runMoved(false, base);
+      expect(exact.state).toMatchObject({ reusedNodes: 1, completedNodes: 0 });
+      expect(f1.provider).not.toHaveBeenCalled();
+      // An extra blank line changes the terminal range, not the provider text.
+      const longer = await runMoved(false, { ...base, content: body + '\n', endLine: 11 });
+      expect(longer.state).toMatchObject({ reusedNodes: 1, completedNodes: 0 });
+      const adjusted = (await store.completedNodes([oldId])).get(oldId);
+      if (!adjusted) throw new Error('Missing relocated receipt');
+      expect((await store.readChunks(adjusted, 0, 2)).map((row) => row.endLine)).toEqual([11, 11]);
+      expect(f1.provider).not.toHaveBeenCalled();
+      const hit = await runMoved(false);
+      expect(hit.state).toMatchObject({ reusedNodes: 1, completedNodes: 0 });
+      expect(f1.provider).not.toHaveBeenCalled();
+      const copied = (await store.completedNodes([id])).get(id) as VectorNodeReceipt;
+      expect(copied).toMatchObject({ sourceStartLine: 40, chunks: 2 });
+      expect(copied.contentHash).toMatch(/^[a-f0-9]{40}:[a-f0-9]{64}$/);
+      expect(copied.contentHash).toBe(
+        (await reuse.completedNodes([oldId])).get(oldId)?.contentHash,
+      );
+      expect((await store.readChunks(copied, 0, 1))[0].startLine).toBe(40);
+      await expect(
+        (store as unknown as { query: (sql: string) => Promise<unknown> }).query(
+          'MATCH (g:ReuseHashGroup) RETURN count(g) AS n',
+        ),
+      ).rejects.toThrow();
+
+      await nextSetup();
+      const badLayout = await store.reusableByHash(reuse, [
+        {
+          nodeId: id,
+          contentHash: copied.contentHash,
+          sourceStartLine: 40,
+          sourceEndLine: 40,
+          inputs: async function* () {
+            yield { startLine: 40, endLine: 40 };
+            yield { startLine: 40, endLine: 41 };
+          },
+        },
+      ]);
+      expect(badLayout.size).toBe(0);
+
+      const sourceQuerySpy = vi.spyOn(
+        reuse as unknown as {
+          query: (sql: string, params?: Record<string, unknown>) => Promise<unknown[]>;
+        },
+        'query',
+      );
+      const batchRequests = Array.from({ length: 64 }, (_, i) => ({
+        nodeId: `Function:source.ts:cb@${40 + i}:4`,
+        contentHash: copied.contentHash,
+        sourceStartLine: 40 + i,
+        sourceEndLine: 40 + i,
+        inputs: async function* () {
+          yield { startLine: 40 + i, endLine: 40 + i };
+          yield { startLine: 40 + i, endLine: 40 + i };
+        },
+      }));
+      const batchHits = await store.reusableByHash(reuse, batchRequests);
+      expect(batchHits.size).toBe(64);
+      const chunkQueries = sourceQuerySpy.mock.calls.filter(([sql]) =>
+        String(sql).includes('MATCH (e:CodeEmbedding'),
+      );
+      expect(chunkQueries).toHaveLength(1);
+      sourceQuerySpy.mockRestore();
+
+      const sameStore = await runMoved(true, {
+        ...base,
+        id: 'Function:source.ts:cb@44:4',
+        startLine: 44,
+        endLine: 44,
+      });
+      expect(sameStore.state).toMatchObject({ reusedNodes: 0, completedNodes: 1 });
+      expect(f1.provider).toHaveBeenCalledTimes(1);
+
+      // Structural symbols stay on the exact-ID path even when their position is part of the ID.
+      const { contentHashForNode } =
+        await import('../../src/core/embeddings/embedding-pipeline.js');
+      const makeMovedInterface = (line: number, method16: string) => ({
+        id: `Interface:pkg/service.ts:Service@${line}:0`,
+        name: 'Service',
+        label: 'Interface' as const,
+        filePath: 'pkg/service.ts',
+        content:
+          'declare interface Service {\n' +
+          Array.from({ length: 15 }, (_, i) => `  m${i + 1}(): void;`).join('\n') +
+          `\n  ${method16}(): void;\n}`,
+        startLine: line,
+        endLine: line + 17,
+        isExported: true,
+      });
+      const embedInterface = async (
+        node: ReturnType<typeof makeMovedInterface>,
+        reuse?: VectorStore,
+      ) => {
+        const { directory, identity } = await nextSetup();
+        const source = makeSource(node as unknown as typeof base);
+        const manifest = await createEmbeddingWorkManifest(directory, 'iface', source);
+        const journal = await EmbeddingJobJournal.create(directory, identity, manifest);
+        f1.provider.mockClear();
+        const result = await f1.run({ directory, manifest, journal, source, store, reuse });
+        expect(result.state).toMatchObject({ reusedNodes: 0, completedNodes: 1 });
+        expect(f1.provider).toHaveBeenCalledTimes(1);
+        return f1.provider.mock.calls[0]?.[0];
+      };
+      const ifaceOldNode = makeMovedInterface(10, 'oldSixteenthMethod');
+      const originalInputs = await embedInterface(ifaceOldNode);
+      const ifaceReuse = store;
+
+      // Identical text and layout leave only the structural-label guard blocking reuse.
+      const moved = makeMovedInterface(24, 'oldSixteenthMethod');
+      expect(contentHashForNode(moved)).toBe(contentHashForNode(ifaceOldNode));
+      expect(await embedInterface(moved, ifaceReuse)).toEqual(originalInputs);
+
+      // A change beyond the first 15 methods can leave the pre-AST hash unchanged.
+      const renamed = makeMovedInterface(24, 'renamedSixteenthMethod');
+      expect(contentHashForNode(renamed)).toBe(contentHashForNode(ifaceOldNode));
+      const renamedInputs = await embedInterface(renamed, ifaceReuse);
+      expect(renamedInputs?.[0]).toContain('renamedSixteenthMethod');
+
+      // Multi-block (>256 chunks) hash reuse evicts prior blocks while supporting
+      // multiple candidates against the same receipt and rejecting block-2 mismatches.
+      const multiChunks = 260;
+      const multiHash = `${'a'.repeat(40)}:${'b'.repeat(64)}`;
+      const multiSrcSetup = await nextSetup();
+      await store.beginNodes([
+        {
+          nodeId: 'Function:src/big.ts:run@10:0',
+          contentHash: multiHash,
+          sourceStartLine: 10,
+          sourceEndLine: 10 + multiChunks * 2 - 1,
+        },
+      ]);
+      for (let start = 0; start < multiChunks; start += 64) {
+        const len = Math.min(64, multiChunks - start);
+        await store.append(
+          'Function:src/big.ts:run@10:0',
+          multiHash,
+          Array.from({ length: len }, (_, j) => {
+            const i = start + j;
+            return {
+              chunkIndex: i,
+              startLine: 10 + i * 2,
+              endLine: 11 + i * 2,
+              embedding: [0.1, 0.2, 0.3, 0.4],
+            };
+          }),
+        );
+      }
+      await store.finishNode('Function:src/big.ts:run@10:0', multiHash, multiChunks);
+      expect(await store.seal(1, multiChunks)).toBe('exact');
+      await store.close();
+      const multiSrc = await VectorStore.open({ ...multiSrcSetup, mode: 'read' });
+      extras.push({ store: multiSrc });
+      await nextSetup();
+      const makeSpans = (baseLine: number, badIdx?: number) =>
+        async function* () {
+          for (let i = 0; i < multiChunks; i++)
+            yield {
+              startLine: baseLine + i * 2,
+              endLine: baseLine + i * 2 + (i === badIdx ? 2 : 1),
+            };
+        };
+      const multiHits = await store.reusableByHash(multiSrc, [
+        {
+          nodeId: 'Function:src/big.ts:run@20:0',
+          contentHash: multiHash,
+          sourceStartLine: 20,
+          sourceEndLine: 20 + multiChunks * 2 - 1,
+          inputs: makeSpans(20),
+        },
+        {
+          nodeId: 'Function:src/big.ts:run@30:0',
+          contentHash: multiHash,
+          sourceStartLine: 30,
+          sourceEndLine: 30 + multiChunks * 2 - 1,
+          inputs: makeSpans(30),
+        },
+        {
+          nodeId: 'Function:src/big.ts:run@40:0',
+          contentHash: multiHash,
+          sourceStartLine: 40,
+          sourceEndLine: 40 + multiChunks * 2 - 1,
+          inputs: makeSpans(40, 258),
+        },
+      ]);
+      expect([...multiHits.keys()].sort()).toEqual([
+        'Function:src/big.ts:run@20:0',
+        'Function:src/big.ts:run@30:0',
+      ]);
+    } finally {
+      for (const extra of [...extras].reverse()) {
+        await extra.store.close();
+      }
+      for (const extra of [...extras].reverse()) {
+        await extra.temp?.cleanup();
+      }
     }
   });
 
@@ -1216,6 +1676,126 @@ describe('separate durable vector artifacts', () => {
     await store.checkpointUnit(receipts);
   });
 
+  it('verifies complete receipts on resume with bounded native queries, and still catches a missing chunk', async () => {
+    const options = await setup();
+    const nodes = Array.from({ length: 64 }, (_, i) => ({
+      nodeId: `Function:a:resume${i}`,
+      contentHash: `hash${i}`,
+    }));
+    const ids = nodes.map((node) => node.nodeId);
+    await store.beginNodes(nodes);
+    await store.appendBatch(nodes.map((node) => ({ ...node, ...chunk(0) })));
+    await store.checkpointUnit(
+      await store.finishNodes(nodes.map((node) => ({ ...node, chunks: 1 }))),
+    );
+    const execute = vi.spyOn(lbug.Connection.prototype, 'execute');
+    expect((await store.completedNodes(ids)).size).toBe(64);
+    // One receipts read and one chunk read, not one chunk read per node.
+    expect(execute.mock.calls.length).toBeLessThanOrEqual(2);
+    execute.mockRestore();
+    await store.close();
+    store = undefined;
+    const handle = await openLbugConnection(lbug, path.join(options.directory, 'vectors'), {
+      bufferPoolBytes: options.bufferPoolBytes,
+      threads: 1,
+    });
+    try {
+      const result = await handle.conn.query(
+        "MATCH (e:CodeEmbedding {id:'Function:a:resume40:0'}) DELETE e",
+      );
+      for (const part of Array.isArray(result) ? result : [result]) part.close();
+    } finally {
+      await closeLbugConnection(handle);
+    }
+    store = await VectorStore.open({ ...options, mode: 'resume' });
+    await expect(store.completedNodes(ids)).rejects.toThrow('missing chunks');
+  });
+
+  it('relocates a rebased unit with bounded native statements and one commit (#3870)', async () => {
+    await setup();
+    const nodes = Array.from({ length: 64 }, (_, i) => ({
+      nodeId: `Function:a:moved${i}`,
+      contentHash: `hash${i}`,
+      sourceStartLine: 10 + i,
+      sourceEndLine: 11 + i,
+    }));
+    await store.beginNodes(nodes);
+    await store.appendBatch(
+      nodes.flatMap((node) =>
+        [0, 1].map((chunkIndex) => ({
+          ...node,
+          ...chunk(chunkIndex),
+          startLine: node.sourceStartLine + chunkIndex,
+          // An interior chunk moves by the delta; the last follows the new end.
+          endLine: chunkIndex ? node.sourceEndLine : node.sourceStartLine,
+        })),
+      ),
+    );
+    await store.checkpointUnit(
+      await store.finishNodes(nodes.map((node) => ({ ...node, chunks: 2 }))),
+    );
+    const moved = nodes.map((node, i) => ({
+      ...node,
+      // Every other group keeps its lines, so only half the unit relocates.
+      sourceStartLine: node.sourceStartLine + (i % 2 ? 0 : 5),
+      sourceEndLine: node.sourceEndLine + (i % 2 ? 0 : 7),
+    }));
+    const queries = vi.spyOn(lbug.Connection.prototype, 'query');
+    const execute = vi.spyOn(lbug.Connection.prototype, 'execute');
+    const retained = await store.reuseNodes(moved);
+    const commits = queries.mock.calls.filter(([sql]) => sql === 'COMMIT').length;
+    // Receipts, verify, relocate, line check, receipt update — not 5 per node.
+    expect(execute.mock.calls.length).toBeLessThanOrEqual(5);
+    expect(commits).toBe(1);
+    queries.mockRestore();
+    execute.mockRestore();
+    expect(retained.size).toBe(64);
+    for (const [i, node] of moved.entries()) {
+      const receipt = retained.get(node.nodeId);
+      expect(receipt).toMatchObject({
+        sourceStartLine: node.sourceStartLine,
+        sourceEndLine: node.sourceEndLine,
+      });
+      if (!receipt) throw new Error('Group was not retained');
+      const shift = i % 2 ? 0 : 5;
+      expect(await store.readChunks(receipt, 0, 2)).toMatchObject([
+        {
+          startLine: nodes[i].sourceStartLine + shift,
+          endLine: nodes[i].sourceStartLine + shift,
+        },
+        { startLine: nodes[i].sourceStartLine + 1 + shift, endLine: node.sourceEndLine },
+      ]);
+    }
+    expect(await store.reusable(moved[0].nodeId, moved[0].contentHash)).toMatchObject({
+      sourceStartLine: moved[0].sourceStartLine,
+      sourceEndLine: moved[0].sourceEndLine,
+    });
+  });
+
+  it('checks a unit of reusable groups with bounded native statements (#3870)', async () => {
+    await setup();
+    const nodes = Array.from({ length: 64 }, (_, i) => ({
+      nodeId: `Function:a:prior${i}`,
+      contentHash: `hash${i}`,
+    }));
+    await store.beginNodes(nodes);
+    await store.appendBatch(nodes.map((node) => ({ ...node, ...chunk(0) })));
+    await store.checkpointUnit(
+      await store.finishNodes(nodes.map((node) => ({ ...node, chunks: 1 }))),
+    );
+    const execute = vi.spyOn(lbug.Connection.prototype, 'execute');
+    const found = await store.reusableNodes(
+      nodes.map((node, i) => ({
+        nodeId: node.nodeId,
+        contentHash: i === 3 ? 'changed' : node.contentHash,
+      })),
+    );
+    expect(execute.mock.calls.length).toBeLessThanOrEqual(2);
+    execute.mockRestore();
+    expect(found.size).toBe(63);
+    expect(found.has(nodes[3].nodeId)).toBe(false);
+  });
+
   it('wraps only a unit that both updates and creates receipts in a transaction', async () => {
     await setup();
     const node = (i: number) => ({ nodeId: `Function:a:mixed${i}`, contentHash: `hash${i}` });
@@ -1263,6 +1843,48 @@ describe('separate durable vector artifacts', () => {
     expect(query.mock.calls.filter(([sql]) => sql === 'BEGIN TRANSACTION')).toHaveLength(1);
     expect(query.mock.calls.filter(([sql]) => sql === 'COMMIT')).toHaveLength(1);
     query.mockRestore();
+    // Cross a hash-index batch boundary with both a repeated key and a fresh one.
+    const directory = path.join(options.directory, 'source');
+    await fs.mkdir(directory);
+    const source = await VectorStore.open({ ...options, directory, identity: 'e'.repeat(64) });
+    try {
+      const entry = (i: number, column: number) => ({
+        nodeId: `Function:a:plan${i}@1:${column}`,
+        contentHash: `${'a'.repeat(40)}:${'b'.repeat(64)}`,
+        sourceStartLine: 1,
+        sourceEndLine: 2,
+      });
+      const first = Array.from({ length: 64 }, (_, i) => entry(i, 0));
+      for (const batch of [first, [entry(0, 1), entry(64, 0)]]) {
+        await source.beginNodes(batch);
+        await source.appendBatch(batch.map((node) => ({ ...node, ...chunk(0) })));
+        await source.finishNodes(batch.map((node) => ({ ...node, chunks: 1 })));
+      }
+      const requests = [0, 64].map((i) => ({
+        ...entry(i, 2),
+        async *inputs() {
+          yield chunk(0);
+        },
+      }));
+      // A bare hash or an absolute source digest still works for the exact ID only.
+      const legacy = [
+        { ...entry(65, 0), contentHash: 'a'.repeat(40) },
+        { ...entry(66, 0), contentHash: `${'a'.repeat(40)}:${'b'.repeat(40)}` },
+      ];
+      await source.beginNodes(legacy);
+      await source.appendBatch(legacy.map((node) => ({ ...node, ...chunk(0) })));
+      await source.finishNodes(legacy.map((node) => ({ ...node, chunks: 1 })));
+      expect((await source.reusableNodes(legacy)).size).toBe(2);
+      const moved = legacy.map((node, i) => ({
+        ...requests[0],
+        ...node,
+        nodeId: entry(65 + i, 1).nodeId,
+      }));
+      const hits = await store.reusableByHash(source, [...requests, ...moved]);
+      expect(new Set(hits.keys())).toEqual(new Set(requests.map((node) => node.nodeId)));
+    } finally {
+      await source.close();
+    }
     const statements = await Promise.all(prepare.mock.results.map((result) => result.value));
     const captured = prepare.mock.calls.map(([sql], i) => ({
       sql,
@@ -1292,6 +1914,7 @@ describe('separate durable vector artifacts', () => {
     }
     const matching = plans.filter(({ sql }) => sql.includes('MATCH'));
     expect(matching.length).toBeGreaterThanOrEqual(8);
+    expect(matching.some(({ sql }) => sql.includes('ReuseHashGroup'))).toBe(true);
     expect(
       matching
         .filter(({ plan }) => !plan.includes('QUERY_PRIMARY_KEY_LOOKUP'))
@@ -1343,16 +1966,20 @@ describe('separate durable vector artifacts', () => {
       }));
       await store.appendBatch(rows);
     }
+    const digests = ['3'.repeat(40), '4'.repeat(64), undefined];
+    await expect(
+      store.finishNodes([{ ...nodes[1], chunks: 300, inputsDigest: '4'.repeat(63) }]),
+    ).rejects.toThrow('Vector node coverage');
     const receipts = await store.finishNodes(
       nodes.map((node, i) => ({
         ...node,
         chunks: i < 2 ? 300 : 1,
-        inputsDigest: i < 2 ? String(i + 3).repeat(40) : undefined,
+        inputsDigest: digests[i],
       })),
     );
     expect(receipts.map((receipt) => receipt.contentHash)).toEqual([
       `${nodes[0].contentHash}:${'3'.repeat(40)}`,
-      `${nodes[1].contentHash}:${'4'.repeat(40)}`,
+      `${nodes[1].contentHash}:${'4'.repeat(64)}`,
       nodes[2].contentHash,
     ]);
     await store.checkpointUnit(receipts);
@@ -1555,6 +2182,61 @@ describe('published vector readers', () => {
           startLine: start + offset + 1,
           endLine: start + offset + 1,
           embedding: Array.from({ length: 384 }, (_, dimension) =>
+            dimension === 0 ? 1 : ((start + offset + dimension) % 997) / 997,
+          ),
+        })),
+      );
+    }
+    await store.finishNode(nodeId, 'hash', total);
+    const sealed = await store.seal(1, total);
+    expect(sealed).toBe('hnsw');
+    expect(initial.threads).toBe(1);
+    expect(indexThreads.mock.calls).toEqual([[4]]);
+    expect(store.isSealed).toBe(true);
+    const options = store.options;
+    await store.close();
+    store = await VectorStore.open({ ...options, mode: 'read' });
+    expect(await store.seal(1, total)).toBe('hnsw');
+  }, 120_000);
+
+  it('seals a 14434-row 1536-dimensional artifact with a 256 MiB writer pool', async (context) => {
+    const initial = await setup();
+    await store.close();
+    await fs.rm(path.join(initial.directory, 'vectors'), { force: true });
+    vi.stubEnv('GITNEXUS_LBUG_EXTENSION_INSTALL', 'load-only');
+    const loaded = await loadVectorFixture(initial.directory);
+    if (!loaded && process.env.GITNEXUS_REQUIRE_VECTOR !== '1') {
+      context.skip('Optional native VECTOR extension is unavailable');
+      return;
+    }
+    expect(loaded).toBe(true);
+    const resources = resolveAnalysisResourceBudget({
+      effectiveMemoryBytes: 8 * 1024 ** 3,
+      availableCpus: 4,
+      modelMemoryMb: 0,
+    });
+    store = await VectorStore.open({
+      ...initial,
+      dimensions: 1536,
+      batchBytes: 2 * 1024 ** 2,
+      // Exercise high-dimensional vectors under constrained writer memory.
+      bufferPoolBytes: 256 * 1024 ** 2,
+      // Index construction may use the whole CPU allowance (#3870).
+      indexThreads: resources.embedding.indexThreads,
+    });
+    const indexThreads = vi.spyOn(lbug.Connection.prototype, 'setMaxNumThreadForExec');
+    const nodeId = 'Function:source.ts:large';
+    await store.beginNode(nodeId, 'hash');
+    const total = 14434;
+    for (let start = 0; start < total; start += 64) {
+      await store.append(
+        nodeId,
+        'hash',
+        Array.from({ length: Math.min(64, total - start) }, (_, offset) => ({
+          chunkIndex: start + offset,
+          startLine: start + offset + 1,
+          endLine: start + offset + 1,
+          embedding: Array.from({ length: 1536 }, (_, dimension) =>
             dimension === 0 ? 1 : ((start + offset + dimension) % 997) / 997,
           ),
         })),

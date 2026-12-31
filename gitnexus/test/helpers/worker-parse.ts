@@ -15,6 +15,7 @@
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { getLanguageFromFilename, SupportedLanguages } from 'gitnexus-shared';
 import { createWorkerPool } from '../../src/core/ingestion/workers/worker-pool.js';
 import {
   processParsing,
@@ -53,13 +54,20 @@ export const parseFilesWithWorkers = async (
   files: { path: string; content: string }[],
   opts: {
     poolSize?: number;
+    workerUrl?: URL;
     exportedTypeMap?: ExportedTypeMap;
     outRawResults?: ParseWorkerResult[];
   } = {},
 ): Promise<WorkerParseResult> => {
+  if (
+    process.env.VITEST === 'true' &&
+    files.some((file) => getLanguageFromFilename(file.path) === SupportedLanguages.Java)
+  ) {
+    throw new Error('Move this Java source fixture to npm run test:conformance:java.');
+  }
   const graph = createKnowledgeGraph();
   const model = createSemanticModel();
-  const pool = createWorkerPool(DIST_WORKER_URL, opts.poolSize ?? 1);
+  const pool = createWorkerPool(opts.workerUrl ?? DIST_WORKER_URL, opts.poolSize ?? 1);
   try {
     const data = await processParsing(
       graph,

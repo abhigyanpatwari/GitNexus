@@ -176,18 +176,18 @@
     "typeBindings": 10032997
   },
   "python/100/20": {
-    "fingerprint": "f71e8b80147c13f635f0a819be376f92542c05bd41a2aab735e83eb029fbc942",
+    "fingerprint": "3b4ee936f12f0b8469d1c54a479a83e6533c98ba49ed8db83bdb3a8f5d108ccb",
     "nodes": 2299,
-    "edges": 2496,
-    "crossFileCalls": 198,
+    "edges": 2595,
+    "crossFileCalls": 297,
     "moduleTypeBindings": 0,
     "typeBindings": 4099
   },
   "python/1000/20": {
-    "fingerprint": "e2a5d32fa0fe316cb3f4e737d7ed94dcf0fb21a71d71038e5f69aff1a892fd16",
+    "fingerprint": "28a3ae1d366cbfbea61b7f566c69eb5e012dfa41c6317cdaabc55f338fcb507b",
     "nodes": 22999,
-    "edges": 24996,
-    "crossFileCalls": 1998,
+    "edges": 25995,
+    "crossFileCalls": 2997,
     "moduleTypeBindings": 0,
     "typeBindings": 40999
   },
@@ -208,18 +208,18 @@
     "typeBindings": 21998
   },
   "ruby/100/20": {
-    "fingerprint": "a2472fd7ca5b2493d24a354b65cd605946b19a00d65df9d5d9788d44da50865c",
+    "fingerprint": "b1b51014174e8fa480000c3bf08abe077c385359e4f32fbffab04e7b8ab1d86b",
     "nodes": 2299,
-    "edges": 2397,
-    "crossFileCalls": 99,
+    "edges": 2496,
+    "crossFileCalls": 198,
     "moduleTypeBindings": 0,
     "typeBindings": 2099
   },
   "ruby/1000/20": {
-    "fingerprint": "9163eb4d316d339dc2169f9e60262019c4f81d31314b38e44f692e04baebf703",
+    "fingerprint": "977d1a8ccdc99326e4e248dd531c21a90ea095e66964b0963325ec316e32cb39",
     "nodes": 22999,
-    "edges": 23997,
-    "crossFileCalls": 999,
+    "edges": 24996,
+    "crossFileCalls": 1998,
     "moduleTypeBindings": 0,
     "typeBindings": 20999
   },

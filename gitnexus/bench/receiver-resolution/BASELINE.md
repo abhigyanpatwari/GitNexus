@@ -1,5 +1,46 @@
 # Receiver-resolution baseline
 
+## Kotlin collection receivers and package fixtures (2026-12-15)
+
+The receiver keeps its collection type until indexing or iteration. For
+example, `users.forEach` is a call on a list. The `user.save()` inside the
+lambda belongs to the element. The list operations below have no declaration
+in these fixtures, so the resolver now records why they have no edge.
+
+| Files and resolver | Unresolved calls | All unresolved references |
+| --- | ---: | ---: |
+| Original corpus, `96ba9a46f` (main) | 396 | 640 |
+| Original corpus, `c93987d75` | 396 | 640 |
+| Original corpus, `71f6d72f7` | 402 | 649 |
+| Including the 22 files from #4197, `71f6d72f7` | 407 | 655 |
+
+On the original corpus, all 196 Kotlin call edges match `c93987d75`.
+Of these, 194 have a named caller and two have a file as the caller.
+Six calls gained a diagnostic (`first`, `map` and four `forEach` calls), as
+did three reads (`keys` and two uses of `values`). The outer `forEach` after
+`users.map` was already unresolved. Its receiver origin changed from
+`in-program` to `unknown`. Running the affected projects separately confirmed
+that the calls to the elements' methods still resolve.
+
+The new files add five calls (`dependencies`, `sum`, `abs`, `toString` and
+`padStart`) and one read (`size`). Measured against main, the combined
+difference is 11 calls and four reads. Applying just that difference to
+the checked-in counts moves them from 320 and 542 to 331 and 557. This
+preserves the existing discrepancy on main. The only changes among the
+168 receiver cases are the three Dart improvements below.
+
+## Dart compiler conformance (2026-12-14)
+
+Compared with `c2c3b1433`, three of 168 shapes changed. Dart
+`nonNullAssert` and `explicitTypeArgs` moved from VISIBLE-GAP to RESOLVES.
+Dart `indexElement` moved from INVISIBLE-GAP to RESOLVES. All three reach
+the expected method ID. Only these three expectations changed.
+
+Both runs recorded 341 call drops and 579 total drops with identical breakdowns.
+The checked-in counts (320 and 542) already differ on the base revision, with
+additional call drops in Go, Rust, C# and Swift. C# `awaitParen` also reports
+VISIBLE-GAP on both revisions. These differences remain visible in `--check`.
+
 ## Exact-target audit (2026-10-23)
 
 The [audit receipt](../../../docs/languages/receiver-resolution-audit.md) records a
@@ -12,6 +53,25 @@ entries. The count arm remains 138 call drops and 168 total drops.
 
 Earlier entries below retain their original measurement contracts and source pins;
 member-name-only RESOLVES claims in those entries are historical.
+
+## C# array-typed parameters (#4098)
+
+C# `indexElement` (`repos[0].Save()` with a `User[] repos` parameter) moves
+VISIBLE-GAP -> RESOLVES with the exact `User.Save` target. The C# query now
+captures `(array_type)` parameter types, so `repos` binds `User[]`, and the
+existing `elementTypeOf` index route peels it to `User`. Every other shape
+state is unchanged, and the count arm is unchanged.
+
+The capture is limited to scoped owners (method, constructor, local function,
+operator, conversion operator) and to identifier or predefined-type elements.
+Generic elements (`Box<User>[]`, `Cell<User>[,]`) and unscoped owners
+(delegate, indexer, anonymous method, lambda) would otherwise produce
+wrong-owner edges; `csharp-array-parameter-binding.test.ts` pins them as
+no-target rows.
+
+The same change moves `bench/scope-capture`: the C# fingerprint goes from
+`3720a3d2` (2899 groups) to `38c6dc76` (2901 groups), the two `string[] args`
+parameters of `Main`. Both `measure.mjs --check` runs pass.
 
 ## Java receiver and generated dependency ownership (#3955)
 
@@ -1550,3 +1610,53 @@ The validated #3667 head `fb6316b90` is merged normally. Outside the three recei
 The R audit fixes add R fixtures whose untyped receivers end as `receiver-unresolved` drops: a constructor that types a name only when every binding of it agrees, typed private members, dotted class names and `with()` limits. The count arm moves from 141 to 161 call drops and from 175 to 195 across all kinds; reads (34) and writes (0) are unchanged. All 21 added drops are `.R` files (`callDropsByExtension..R` goes from absent to 21), and no other extension moves from the R change (the net is 20 because the merged Dart awaited-call fix, #3876, removed one `.dart` drop: no-chain and unknown each lose one). By shape: chain-field 57 to 64, no-chain 39 to 41, chain-call 31 to 34 and unclassified 13 to 21. By origin: in-program 53 to 60, unknown 64 to 69 and unclassified 2 to 10; external stays 22. The bench counts only `suppressed` outcomes with the reason `receiver-unresolved`, so the movement is that reason alone. No R arm is added to the shape corpora; only the count-arm numbers change. The baseline was refreshed with `--update-baseline` and `--check` passes.
 
 After merging upstream `40c69665e`, the combined fixture tree records 174 unresolved receiver calls and 34 unresolved reads. R accounts for 21 calls. The additional 13 calls come from upstream Java fixtures.
+
+### TypeScript Express fixture calls
+
+The `express-forwarded-registrations` fixture imports Express from outside the corpus.
+The resolver now records an unresolved receiver for `app.get` in `registerWebUI`
+and `mountSSEProgress`. Both calls were absent from the base graph and still have
+no in-repository target. The fixture's three existing call edges are preserved.
+This increases the all-language count from 174 to 176 unresolved calls, with
+34 unresolved reads. The dynamic-import fixture still links `feature.activate()`
+to its imported `Feature.activate` method.
+
+### TypeScript private-field fixture migration
+
+The former `ts-private-members/store.ts` fixture contributed one unresolved
+call to `this.#items.push(item)` in `Store.add`. Removing that duplicate from
+the benchmark corpus reduced TypeScript call drops from 21 to 20 and total
+call drops from 177 to 176. Both resolver versions reported the same 20
+TypeScript sites when run on the updated corpus.
+
+### Swift indexed element (SWIFT-01)
+
+The Swift provider now answers `elementTypeOf` for array sugar: `[User]`, or
+`[User]?` / `[User]!` indexed through `?[` / `![`, yields `User`; a dictionary
+`[K: V]` and every other spelling decline. `indexElement`
+(`repos: [User]`, `repos[0].save()`) moves VISIBLE-GAP -> RESOLVES. No fixture
+under `lang-resolution` changed, and the count arm is identical.
+
+### JavaScript indexed element (JAVASCRIPT-01)
+
+The JavaScript provider now answers `elementTypeOf` for array spellings only
+(`{User[]}`, `{Array<User>}`, `{ReadonlyArray<User>}`), so `indexElement`
+(`@param {User[]} repos`, `repos[0].save()`) moves VISIBLE-GAP -> RESOLVES.
+Other generics (`Map<string, User>`, `Promise<User>`) decline, and only a
+numeric literal with an integral value from 0 through 4,294,967,294 selects
+an element. Named, fractional, out-of-range and variable keys retain their
+unresolved call sites. Lexically shadowed array generics and JSDoc template
+parameters also lack a concrete element target. The
+new `javascript-typed-array-index` fixture adds six intended
+`receiver-unresolved` call drops, all `chain-unwrap` in `.js`: a partial index
+of `User[][]`, an untyped receiver, indexed `Map` and `Promise` receivers, a
+string key and a variable key.
+
+The December 2 `python-self-return-type` and `ts-cast-receiver` fixtures add
+six `no-chain` calls on current main and this branch. Python contributes
+`use_outside_class` (`in-program`). TypeScript contributes `unresolvedTarget`,
+`typeParameter`, `knownField`, `bracketField` and `groupedCall` (`unknown`).
+Current main records 182 calls, with 73 unknown and 62 in-program. The six
+new sites and the previously measured reclassification of one existing drop
+from unknown to in-program account for the change from 69 unknown and 60
+in-program. This branch records 188 calls, with 74 unknown and 67 in-program.

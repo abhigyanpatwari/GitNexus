@@ -18,8 +18,8 @@
  * the symbols come out in, and the label they carry.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { execFileSync } from 'child_process';
-import { mkdirSync, writeFileSync } from 'fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { mkdirSync, rmSync, writeFileSync } from 'fs';
 import path from 'path';
 
 const { lbugMocks } = vi.hoisted(() => ({
@@ -32,9 +32,21 @@ const { lbugMocks } = vi.hoisted(() => ({
   },
 }));
 
-vi.mock('../../src/core/lbug/pool-adapter.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../src/core/lbug/pool-adapter.js')>();
-  return { ...actual, ...lbugMocks };
+vi.mock('../../src/core/lbug/pool-adapter.js', () => ({
+  ...lbugMocks,
+  ensureVectorExtension: vi.fn().mockResolvedValue(false),
+  statDbIdentity: vi.fn().mockResolvedValue(null),
+  dbIdentityChanged: vi.fn().mockReturnValue(false),
+  getLbugDbIdentity: vi.fn().mockReturnValue(null),
+  pinRepo: vi.fn(),
+}));
+
+vi.mock('@ladybugdb/core', () => ({ default: { Database: class {} } }));
+
+// Pass-through, so a test can make one Git subprocess fail.
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return { ...actual, spawn: vi.fn(actual.spawn) };
 });
 
 vi.mock('../../src/storage/repo-manager.js', async (importOriginal) => {
@@ -49,6 +61,7 @@ vi.mock('../../src/storage/repo-manager.js', async (importOriginal) => {
 
 import { LocalBackend } from '../../src/mcp/local/local-backend.js';
 import { listRegisteredRepos, type RegistryEntry } from '../../src/storage/repo-manager.js';
+import type { RepoMeta } from '../../src/storage/repo-meta.js';
 import {
   coalesceHunks,
   coalesceHunksByPath,
@@ -130,6 +143,12 @@ interface DetectChangesResult {
   summary: { changed_count: number; changed_files: number; risk_level: string };
   changed_symbols: { name?: string; type?: string }[];
   affected_processes?: unknown[];
+  process_coverage?: {
+    status: 'complete' | 'incomplete' | 'unknown';
+    reason?: string;
+    truncation?: Record<string, number | boolean>;
+    effective_limits?: Record<string, number>;
+  };
   unmapped_files?: string[];
   truncated?: boolean;
   partial?: boolean;
@@ -143,6 +162,167 @@ async function runDetectChanges(scope = 'unstaged'): Promise<DetectChangesResult
     repo: 'hunk-scale-repo',
   })) as DetectChangesResult;
 }
+
+function writeProcessCoverageMeta(
+  repoDir: string,
+  truncation: {
+    truncated: boolean;
+    entryPointCandidatesDropped: number;
+    entryPointsUnexplored: number;
+    walksCutByBudget: number;
+    tracesDepthCapped: number;
+    calleesDropped: number;
+    processesDropped: number;
+  },
+  incrementalInProgress?: boolean | RepoMeta['incrementalInProgress'],
+  generation = 'a'.repeat(32),
+): void {
+  writeFileSync(
+    path.join(repoDir, '.gitnexus', 'meta.json'),
+    JSON.stringify({
+      repoPath: repoDir,
+      lastCommit: 'abc1234',
+      indexedAt: '2026-08-11T00:00:00Z',
+      incrementalInProgress,
+      processDetection: {
+        maxProcesses: null,
+        maxProcessBranching: 4,
+        maxProcessTraceDepth: 10,
+        maxEntryPointCandidates: 200,
+        coverage: {
+          version: 1,
+          generation,
+          truncation,
+          effectiveLimits: {
+            maxProcesses: 20,
+            maxProcessBranching: 4,
+            maxProcessTraceDepth: 10,
+            maxEntryPointCandidates: 200,
+            maxProcessTraces: 40,
+          },
+        },
+      },
+      processGraphGeneration: { version: 1, id: generation },
+    }),
+  );
+}
+
+describe('process coverage in detect_changes', () => {
+  const zeroTruncation = {
+    truncated: false,
+    entryPointCandidatesDropped: 0,
+    entryPointsUnexplored: 0,
+    walksCutByBudget: 0,
+    tracesDepthCapped: 0,
+    calleesDropped: 0,
+    processesDropped: 0,
+  };
+
+  it('returns certified zero-counter coverage without changing partial/truncated', async () => {
+    const repoDir = makeRepo(['code.py'], 1);
+    writeProcessCoverageMeta(repoDir, zeroTruncation);
+    registerRepo(repoDir);
+
+    const result = await runDetectChanges('all');
+
+    expect(result.process_coverage).toMatchObject({
+      status: 'complete',
+      truncation: zeroTruncation,
+    });
+    expect(result.process_coverage?.effective_limits).toEqual({
+      maxProcesses: 20,
+      maxProcessBranching: 4,
+      maxProcessTraceDepth: 10,
+      maxEntryPointCandidates: 200,
+      maxProcessTraces: 40,
+    });
+    expect(result.partial).toBeUndefined();
+    expect(result.truncated).toBeUndefined();
+  });
+
+  it.each([
+    [false, { status: 'complete' }],
+    [true, { status: 'unknown', reason: 'analysis-in-progress' }],
+    [
+      { startedAt: 1, toWriteCount: 0 },
+      { status: 'unknown', reason: 'analysis-in-progress' },
+    ],
+  ] as const)('checks coverage with incrementalInProgress set to %j', async (marker, expected) => {
+    const repoDir = makeRepo(['code.py'], 1);
+    writeProcessCoverageMeta(repoDir, zeroTruncation, marker);
+    registerRepo(repoDir);
+
+    const result = await runDetectChanges('all');
+    expect(result.process_coverage).toMatchObject(expected);
+  });
+
+  it('withholds a clean receipt if publication replaces the graph before its first open', async () => {
+    const repoDir = makeRepo(['code.py'], 1);
+    writeProcessCoverageMeta(repoDir, zeroTruncation);
+    registerRepo(repoDir);
+    lbugMocks.initLbug.mockImplementationOnce(async () => {
+      writeProcessCoverageMeta(
+        repoDir,
+        { ...zeroTruncation, truncated: true, calleesDropped: 1 },
+        undefined,
+        'b'.repeat(32),
+      );
+    });
+
+    expect((await runDetectChanges()).process_coverage).toEqual({
+      status: 'unknown',
+      reason: 'generation-mismatch',
+    });
+    expect((await runDetectChanges()).process_coverage).toMatchObject({
+      status: 'incomplete',
+      truncation: { calleesDropped: 1 },
+    });
+  });
+
+  it('returns actual counters and ceilings as incomplete process coverage', async () => {
+    const repoDir = makeRepo(['code.py'], 1);
+    writeProcessCoverageMeta(repoDir, {
+      ...zeroTruncation,
+      truncated: true,
+      tracesDepthCapped: 2,
+    });
+    registerRepo(repoDir);
+
+    const result = await runDetectChanges('all');
+
+    expect(result.process_coverage).toMatchObject({
+      status: 'incomplete',
+      truncation: { ...zeroTruncation, truncated: true, tracesDepthCapped: 2 },
+      effective_limits: { maxProcessTraceDepth: 10 },
+    });
+    expect(result.partial).toBeUndefined();
+    expect(result.truncated).toBeUndefined();
+  });
+
+  it('keeps the untracked source warning alongside process coverage on an empty diff', async () => {
+    const repoDir = makeRepo(['code.py'], 1);
+    registerRepo(repoDir);
+    writeFileSync(path.join(repoDir, 'extra.ts'), 'export const extra = 1;\n');
+
+    const result = await runDetectChanges('all');
+
+    expect(result).toMatchObject({
+      omitted_untracked_sources: ['extra.ts'],
+      omitted_untracked_sources_count: 1,
+      process_coverage: { status: 'unknown', reason: 'missing' },
+    });
+    expect(result.partial).toBeUndefined();
+  });
+
+  it('reports legacy process metadata as unknown', async () => {
+    const repoDir = makeRepo(['code.py'], 1);
+    registerRepo(repoDir);
+
+    const result = await runDetectChanges('all');
+
+    expect(result.process_coverage).toEqual({ status: 'unknown', reason: 'missing' });
+  });
+});
 
 /** The label the mocked engine reports for every node it returns. */
 const NODE_LABEL = 'Function';
@@ -236,6 +416,355 @@ async function detectChangesForCodePy(
   return runDetectChanges();
 }
 
+// Use real git snapshots and Python extraction through the public tool entry.
+// Only the DB relation rows are supplied by the fixture.
+function makeKeywordChange(addSeparator = false) {
+  const dir = makeRepo(['model.py', 'use.py'], 1);
+  const original = 'def charge(\n    amount,\n    legacy=None,\n):\n    pass\n';
+  writeFileSync(path.join(dir, 'model.py'), original);
+  writeFileSync(path.join(dir, 'use.py'), 'from model import charge\ncharge(1, legacy=True)\n');
+  commitAll(dir, 'add keyword caller');
+  writeFileSync(
+    path.join(dir, 'model.py'),
+    addSeparator
+      ? original.replace('):', '    /,\n):')
+      : original.replace('    legacy=None,\n', ''),
+  );
+  registerRepo(dir);
+  const id = 'Function:model.py:charge';
+  lbugMocks.executeParameterized.mockImplementation(async (_db, query, params) => {
+    if (String(query).includes('diffPath'))
+      return [
+        {
+          diffPath: 'model.py',
+          startLine: 0,
+          endLine: 4,
+          type: 'Function',
+          name: 'charge',
+          filePath: 'model.py',
+          id,
+        },
+      ];
+    if (
+      String(query).includes('r.type AS relationType') &&
+      params.ids.includes(id) &&
+      params.relationTypes.includes('CALLS')
+    )
+      return [{ target: id, filePath: 'use.py', relationType: 'CALLS' }];
+    return [];
+  });
+  return dir;
+}
+
+describe('provider call compatibility in detect_changes', () => {
+  it('runs each registered checker and keeps findings when a different checker fails', async () => {
+    const dir = makeRepo(['a.ts', 'b.rb', 'c.go'], 2);
+    for (const file of ['a.ts', 'b.rb', 'c.go']) editEveryNthLine(dir, file, 2, 1);
+    registerRepo(dir);
+    mockSymbolRows(
+      ['a.ts', 'b.rb', 'c.go'].map((filePath) => ({
+        filePath,
+        name: 'run',
+        startLine: 0,
+        endLine: 1,
+      })),
+    );
+    const registry = await import('../../src/core/ingestion/languages/query-providers.js');
+    const base = registry.getQueryProviderForFile('a.ts')!;
+    const found = {
+      target: 'Function:a.ts:run',
+      name: 'run',
+      keyword: 'arg',
+      filePath: 'caller.ts',
+      line: 2,
+    };
+    const check = vi.fn().mockResolvedValue({ findings: [found], complete: true, skipped: [] });
+    const failing = vi.fn().mockRejectedValue(new Error('provider check failed'));
+    const capability = { acceptsTarget: () => true, relationTypes: [] as const, check };
+    const resolver = vi
+      .spyOn(registry, 'getQueryProviderForFile')
+      .mockImplementation((file) =>
+        file === 'a.ts'
+          ? { ...base, callCompatibility: capability }
+          : file === 'b.rb'
+            ? { ...base, callCompatibility: { ...capability, check: failing } }
+            : base,
+      );
+    try {
+      expect(await runDetectChanges()).toMatchObject({
+        partial: true,
+        summary: {
+          risk_level: 'high',
+          incompatible_call_count: 1,
+          incompatible_calls_checked: false,
+        },
+        incompatible_calls: [found],
+        incompatible_call_skips: [{ reason: 'signature-check-failed' }],
+      });
+      expect(
+        check.mock.calls.map((args) =>
+          args[3].map((target: { filePath: string }) => target.filePath),
+        ),
+      ).toEqual([['a.ts']]);
+      expect(failing).toHaveBeenCalledTimes(1);
+    } finally {
+      resolver.mockRestore();
+    }
+  });
+
+  it('leaves providers without call compatibility out of the subcheck', async () => {
+    const dir = makeRepo(['a.ts'], 2);
+    editEveryNthLine(dir, 'a.ts', 2, 1);
+    registerRepo(dir);
+    mockSymbolRows([{ filePath: 'a.ts', name: 'run', startLine: 0, endLine: 1 }]);
+    const result = await runDetectChanges();
+    expect(result.summary).not.toHaveProperty('incompatible_calls_checked');
+    expect(result.partial).toBeUndefined();
+  });
+
+  it('maps an edited source rename to the indexed symbol when both paths share a provider', async () => {
+    const dir = makeRepo(['before.ts'], 12);
+    execFileSync('git', ['mv', 'before.ts', 'after.ts'], { cwd: dir });
+    editEveryNthLine(dir, 'after.ts', 12, 12);
+    execFileSync('git', ['add', 'after.ts'], { cwd: dir });
+    registerRepo(dir);
+    mockSymbolRows([{ filePath: 'before.ts', name: 'run', startLine: 0, endLine: 11 }]);
+    const result = await runDetectChanges('staged');
+    expect(result.changed_symbols).toMatchObject([{ name: 'run' }]);
+    expect(result.unmapped_files).toBeUndefined();
+    expect(result.partial).toBeUndefined();
+  });
+
+  it.each([false, true])(
+    'promotes an incompatible call to high risk (addition-only: %s)',
+    async (addSeparator) => {
+      makeKeywordChange(addSeparator);
+      const result = await runDetectChanges();
+      expect(result).toMatchObject({
+        summary: {
+          risk_level: 'high',
+          affected_count: 0,
+          incompatible_call_count: 1,
+          incompatible_calls_checked: true,
+        },
+        incompatible_calls: [{ name: 'charge', keyword: 'legacy', filePath: 'use.py', line: 2 }],
+      });
+      expect(result.partial).toBeUndefined();
+    },
+  );
+
+  it('reports unavailable retained source', async () => {
+    const dir = makeKeywordChange();
+    writeFileSync(
+      path.join(dir, '.gitnexus', 'meta.json'),
+      JSON.stringify({ contentRetention: 'none' }),
+    );
+    expect(await runDetectChanges()).toMatchObject({
+      partial: true,
+      summary: { risk_level: 'unknown', incompatible_calls_checked: false },
+      incompatible_call_skips: [{ reason: 'content-retention' }],
+    });
+  });
+
+  it('does not read unchanged re-export endpoints at reduced retention', async () => {
+    const dir = makeRepo(['api.py', 'previous.py', 'current.py'], 1);
+    writeFileSync(path.join(dir, 'api.py'), 'from previous import charge\n');
+    writeFileSync(path.join(dir, 'previous.py'), 'def charge(legacy=False): pass\n');
+    writeFileSync(path.join(dir, 'current.py'), 'def charge(): pass\n');
+    commitAll(dir, 'publish charge');
+    writeFileSync(path.join(dir, 'api.py'), 'from current import charge\n');
+    registerRepo(dir);
+    writeFileSync(
+      path.join(dir, '.gitnexus', 'meta.json'),
+      JSON.stringify({ contentRetention: 'none' }),
+    );
+    const images = await import('../../src/core/ingestion/languages/python/signature-images.js');
+    const read = vi.spyOn(images, 'readImage');
+    try {
+      const result = await runDetectChanges();
+      expect(result).toMatchObject({
+        partial: true,
+        summary: { incompatible_calls_checked: false },
+      });
+      const paths = read.mock.calls.map((args) => args[2]);
+      expect(paths).not.toContain('previous.py');
+      expect(paths).not.toContain('current.py');
+    } finally {
+      read.mockRestore();
+    }
+  });
+
+  it.each(['symbol', 'none'])(
+    'checks a body-only edit without reading callers at %s retention',
+    async (contentRetention) => {
+      const dir = makeKeywordChange();
+      const original = execFileSync('git', ['show', 'HEAD:model.py'], {
+        cwd: dir,
+        encoding: 'utf8',
+      });
+      writeFileSync(path.join(dir, 'model.py'), original.replace('pass', 'return amount'));
+      writeFileSync(path.join(dir, '.gitnexus', 'meta.json'), JSON.stringify({ contentRetention }));
+      const result = await runDetectChanges();
+      expect(result.partial).toBeUndefined();
+      expect(result.summary).toMatchObject({ risk_level: 'low', incompatible_calls_checked: true });
+    },
+  );
+
+  it('checks a removed keyword when its declaration moved outside the indexed hunk span', async () => {
+    const dir = makeKeywordChange();
+    const preamble = '# setup\n'.repeat(8);
+    const before = 'def charge(amount, legacy=None):\n    return amount\n';
+    writeFileSync(path.join(dir, 'model.py'), preamble + before);
+    commitAll(dir, 'move definition below preamble');
+    writeFileSync(path.join(dir, 'model.py'), before.replace(', legacy=None', ''));
+    execFileSync('git', ['add', 'model.py'], { cwd: dir });
+    const id = 'Function:model.py:charge';
+    lbugMocks.executeParameterized.mockImplementation(async (_db, query, params) => {
+      if (query.includes('r.type AS relationType'))
+        return [{ target: id, filePath: 'use.py', relationType: 'CALLS' }];
+      if (!query.includes('diffPath')) return [];
+      const rows = [
+        {
+          diffPath: 'model.py',
+          filePath: 'model.py',
+          type: 'Function',
+          id,
+          name: 'charge',
+          startLine: 8,
+          endLine: 9,
+        },
+      ];
+      return params.declarationPaths?.includes('model.py') ? rows : [];
+    });
+    expect(await runDetectChanges('staged')).toMatchObject({
+      summary: { risk_level: 'high', incompatible_call_count: 1, changed_count: 1 },
+      changed_symbols: [{ id, name: 'charge' }],
+      incompatible_calls: [{ name: 'charge', filePath: 'use.py', keyword: 'legacy' }],
+    });
+  });
+
+  it('reports a new staged caller even before it has a graph edge', async () => {
+    const dir = makeKeywordChange();
+    writeFileSync(
+      path.join(dir, 'new_use.py'),
+      'from model import charge\ncharge(2, legacy=False)\n',
+    );
+    execFileSync('git', ['add', 'model.py', 'new_use.py'], { cwd: dir });
+    expect(await runDetectChanges('staged')).toMatchObject({
+      summary: { risk_level: 'high', incompatible_call_count: 2 },
+      partial: true,
+      unmapped_files: ['new_use.py'],
+      incompatible_calls: [
+        { filePath: 'new_use.py', line: 2 },
+        { filePath: 'use.py', line: 2 },
+      ],
+    });
+  });
+
+  it('reports a failed check without claiming the indexed caller is safe', async () => {
+    makeKeywordChange();
+    const helper = await import('../../src/core/ingestion/languages/python/signature-changes.js');
+    const spy = vi.spyOn(helper, 'findBrokenKeywordCalls').mockRejectedValue(new Error('fixture'));
+    try {
+      expect(await runDetectChanges()).toMatchObject({
+        partial: true,
+        summary: { risk_level: 'unknown', incompatible_calls_checked: false },
+        incompatible_call_skips: [{ reason: 'signature-check-failed' }],
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('caps the listing while counting every observed incompatible call site', async () => {
+    makeKeywordChange();
+    const helper = await import('../../src/core/ingestion/languages/python/signature-changes.js');
+    const findings = Array.from({ length: 1001 }, (_, i) => ({
+      target: 'Function:model.py:charge',
+      name: 'charge',
+      keyword: 'legacy',
+      filePath: 'use.py',
+      line: i + 1,
+    }));
+    const spy = vi.spyOn(helper, 'findBrokenKeywordCalls').mockResolvedValue({
+      findings,
+      complete: false,
+      skipped: [{ filePath: 'other.py', reason: 'file-too-large' }],
+    });
+    try {
+      const result = await runDetectChanges();
+      expect(result).toMatchObject({
+        partial: true,
+        truncated: true,
+        summary: {
+          risk_level: 'high',
+          incompatible_call_count: 1001,
+          incompatible_calls_checked: false,
+        },
+      });
+      expect(result).toHaveProperty('incompatible_calls.length', 1000);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it.each([
+    { processes: 5, broken: false, risk: 'unknown' },
+    { processes: 6, broken: false, risk: 'high' },
+    { processes: 16, broken: true, risk: 'critical' },
+  ])(
+    'preserves $risk risk for $processes affected processes under incomplete caller coverage',
+    async ({ processes, broken, risk }) => {
+      makeKeywordChange();
+      const answer = lbugMocks.executeParameterized.getMockImplementation()!;
+      lbugMocks.executeParameterized.mockImplementation((db, query, params) =>
+        query.includes('p.id AS pid')
+          ? Promise.resolve(
+              Array.from({ length: processes }, (_, i) => ({
+                nodeId: 'Function:model.py:charge',
+                pid: 'Process:' + i,
+                label: 'process ' + i,
+                processType: 'cross_community',
+                stepCount: 2,
+                step: 1,
+              })),
+            )
+          : answer(db, query, params),
+      );
+      const helper = await import('../../src/core/ingestion/languages/python/signature-changes.js');
+      const spy = vi.spyOn(helper, 'findBrokenKeywordCalls').mockResolvedValue({
+        findings: broken
+          ? [
+              {
+                target: 'Function:model.py:charge',
+                name: 'charge',
+                keyword: 'legacy',
+                filePath: 'use.py',
+                line: 2,
+              },
+            ]
+          : [],
+        complete: false,
+        skipped: Array.from({ length: 1001 }, (_, i) => ({
+          filePath: 'caller' + i,
+          reason: 'unavailable',
+        })),
+      });
+      try {
+        const result = await runDetectChanges();
+        expect(result).toMatchObject({
+          summary: { affected_count: processes, risk_level: risk },
+          partial: true,
+          truncated: true,
+        });
+        expect(result).toHaveProperty('incompatible_call_skips.length', 1000);
+      } finally {
+        spy.mockRestore();
+      }
+    },
+  );
+});
+
 beforeEach(() => {
   lbugMocks.executeParameterized.mockReset();
   lbugMocks.executeParameterized.mockResolvedValue([]);
@@ -249,6 +778,205 @@ describe('#2915 detect_changes hunk scaling', () => {
     expect(result.summary.risk_level).toBe('unknown');
     expect(result.partial).toBe(true);
     expect(result).toHaveProperty('unmapped_files', ['code.py']);
+  });
+
+  it('withholds a clean verdict for an unmapped edit to a shebang script (#2707)', async () => {
+    const repoDir = makeRepo(['scripts/deploy', 'scripts/notes'], 3);
+    writeFileSync(path.join(repoDir, 'scripts/deploy'), '#!/usr/bin/env python3\nline 2\nline 3\n');
+    writeFileSync(path.join(repoDir, 'scripts/notes'), 'line 1\nline 2 changed\nline 3\n');
+    registerRepo(repoDir);
+    mockSymbolRows([]);
+    const result = await runDetectChanges();
+    expect(result.partial).toBe(true);
+    expect(result).toHaveProperty('unmapped_files', ['scripts/deploy']);
+  });
+
+  it.each([
+    ['flags a staged script whose working copy dropped the shebang', 'script', 'plain', true],
+    [
+      'does not flag a staged plain file whose working copy has a shebang',
+      'plain',
+      'script',
+      false,
+    ],
+  ])('%s (#2707)', async (_, staged, working, flagged) => {
+    const contents = {
+      script: '#!/usr/bin/env python3\nline 2\n',
+      plain: 'line 1\nline 2 changed\n',
+    };
+    const repoDir = makeRepo(['scripts/deploy'], 2);
+    const file = path.join(repoDir, 'scripts/deploy');
+    writeFileSync(file, contents[staged as 'script' | 'plain']);
+    execFileSync('git', ['add', 'scripts/deploy'], { cwd: repoDir });
+    writeFileSync(file, contents[working as 'script' | 'plain'] + 'line 3\n');
+    registerRepo(repoDir);
+    mockSymbolRows([]);
+    const result = await runDetectChanges('staged');
+    if (flagged) expect(result).toHaveProperty('unmapped_files', ['scripts/deploy']);
+    else expect(result).not.toHaveProperty('unmapped_files');
+  });
+
+  it.each(['HEAD~1..HEAD', 'HEAD~1...HEAD', 'HEAD^!'])(
+    'classifies compare %s from its commits, not the working tree (#2707)',
+    async (baseRef) => {
+      const repoDir = makeRepo(['scripts/deploy'], 2);
+      writeFileSync(path.join(repoDir, 'scripts/deploy'), '#!/usr/bin/env python3\nline 2\n');
+      commitAll(repoDir, 'make it a script');
+      writeFileSync(path.join(repoDir, 'scripts/deploy'), 'line 1\nline 2\n');
+      registerRepo(repoDir);
+      mockSymbolRows([]);
+      const backend = new LocalBackend();
+      await backend.init();
+      const result = (await backend.callTool('detect_changes', {
+        scope: 'compare',
+        base_ref: baseRef,
+        repo: 'hunk-scale-repo',
+      })) as DetectChangesResult;
+      expect(result).toHaveProperty('unmapped_files', ['scripts/deploy']);
+    },
+  );
+
+  it('flags a shebang script renamed to a non-source name (#2707)', async () => {
+    const repoDir = makeRepo(['scripts/deploy'], 2);
+    writeFileSync(path.join(repoDir, 'scripts/deploy'), '#!/usr/bin/env python3\nline 2\nline 3\n');
+    commitAll(repoDir, 'make it a script');
+    execFileSync('git', ['mv', 'scripts/deploy', 'scripts/deploy.txt'], { cwd: repoDir });
+    writeFileSync(
+      path.join(repoDir, 'scripts/deploy.txt'),
+      '#!/usr/bin/env python3\nline 2\nline 3 changed\n',
+    );
+    execFileSync('git', ['add', '-A'], { cwd: repoDir });
+    registerRepo(repoDir);
+    mockSymbolRows([]);
+    const result = await runDetectChanges('staged');
+    expect(result).toHaveProperty('unmapped_files', ['scripts/deploy.txt']);
+  });
+
+  it('reads large staged blobs in one batch and keeps their order (#2707)', async () => {
+    const repoDir = makeRepo(['README.md'], 1);
+    const filler = 'x'.repeat(200_000) + '\n';
+    writeFileSync(path.join(repoDir, 'big data'), 'plain\n' + filler);
+    writeFileSync(path.join(repoDir, 'my deploy'), '#!/usr/bin/env python3\n' + filler);
+    writeFileSync(path.join(repoDir, 'more data'), 'plain\n' + filler);
+    execFileSync('git', ['add', '-A'], { cwd: repoDir });
+    registerRepo(repoDir);
+    mockSymbolRows([]);
+    const result = await runDetectChanges('staged');
+    expect(result).toHaveProperty('unmapped_files', ['my deploy']);
+  });
+
+  it('does not report a staged script clean when the Git batch read fails (#2707)', async () => {
+    const repoDir = makeRepo(['README.md'], 1);
+    writeFileSync(path.join(repoDir, 'deploy'), '#!/usr/bin/env python3\nline 2\n');
+    execFileSync('git', ['add', '-A'], { cwd: repoDir });
+    registerRepo(repoDir);
+    mockSymbolRows([]);
+    const realSpawn = vi.mocked(spawn).getMockImplementation()!;
+    vi.mocked(spawn).mockImplementation(((command: string, args: string[], options: object) =>
+      args[1] === '--batch'
+        ? realSpawn('git', ['cat-file', '--no-such-option'], options)
+        : realSpawn(command, args, options)) as typeof spawn);
+    try {
+      const result = await runDetectChanges('staged');
+      expect(result.partial).toBe(true);
+      expect(result).toHaveProperty('unmapped_files', ['deploy']);
+    } finally {
+      vi.mocked(spawn).mockImplementation(realSpawn);
+    }
+  });
+
+  it('does not flag a staged submodule bump (#2707)', async () => {
+    const repoDir = makeRepo(['README.md'], 1);
+    const commit = (args: string[]) =>
+      execFileSync('git', args, { cwd: repoDir, encoding: 'utf8' });
+    const first = commit(['rev-parse', 'HEAD']).trim();
+    commit(['update-index', '--add', '--cacheinfo', `160000,${first},vendor/sub`]);
+    commit(['commit', '-q', '-m', 'add submodule']);
+    const second = commit(['rev-parse', 'HEAD']).trim();
+    commit(['update-index', '--cacheinfo', `160000,${second},vendor/sub`]);
+    registerRepo(repoDir);
+    mockSymbolRows([]);
+    const result = await runDetectChanges('staged');
+    expect(result.summary.changed_files).toBe(1);
+    expect(result).not.toHaveProperty('unmapped_files');
+  });
+
+  it('withholds a clean verdict when a shebang script is deleted (#2707)', async () => {
+    const repoDir = makeRepo(['scripts/deploy'], 2);
+    writeFileSync(path.join(repoDir, 'scripts/deploy'), '#!/usr/bin/env python3\nline 2\n');
+    commitAll(repoDir, 'make it a script');
+    rmSync(path.join(repoDir, 'scripts/deploy'));
+    registerRepo(repoDir);
+    mockSymbolRows([]);
+    const result = await runDetectChanges();
+    expect(result.partial).toBe(true);
+    expect(result).toHaveProperty('unmapped_files', ['scripts/deploy']);
+  });
+
+  it('keeps Markdown sections in docs-only reviews and counts them separately beside code', async () => {
+    const dir = makeRepo(['README.MD', 'guide.Mdx', 'code.ts'], 1);
+    registerRepo(dir);
+    lbugMocks.executeParameterized.mockImplementation(async (_db, query, { bounds }) =>
+      String(query).includes('diffPath')
+        ? bounds.map((bound: QueryBound) => ({
+            diffPath: bound.path,
+            filePath: bound.path,
+            startLine: 0,
+            endLine: 0,
+            id: bound.path,
+            name: bound.path,
+            type: bound.path === 'code.ts' ? 'Function' : 'Section',
+          }))
+        : [],
+    );
+    writeFileSync(path.join(dir, 'README.MD'), '# Edited section\n');
+    writeFileSync(path.join(dir, 'guide.Mdx'), '# Edited MDX section\n');
+    const docs = await runDetectChanges();
+    expect(docs.changed_symbols).toMatchObject([{ type: 'Section' }, { type: 'Section' }]);
+    expect(docs.summary).toMatchObject({
+      changed_count: 2,
+      documentation_basis: 'indexed_headings',
+    });
+    writeFileSync(path.join(dir, 'code.ts'), 'function run() {}\n');
+    const mixed = await runDetectChanges();
+    expect(mixed.summary).toMatchObject({
+      documentation_sections: 2,
+      changed_count: 1,
+      changed_files: 3,
+    });
+    expect(mixed.changed_symbols).toMatchObject([{ type: 'Function' }]);
+  });
+
+  it('separates Markdown sections even when the changed code has no mapped symbol', async () => {
+    const dir = makeRepo(['guide.md', 'unindexed.ts'], 1);
+    registerRepo(dir);
+    writeFileSync(path.join(dir, 'guide.md'), '# Changed\n');
+    writeFileSync(path.join(dir, 'unindexed.ts'), 'export const value = 1;\n');
+    lbugMocks.executeParameterized.mockResolvedValue([
+      {
+        diffPath: 'guide.md',
+        filePath: 'guide.md',
+        id: 'Section:guide.md:Changed',
+        name: 'Changed',
+        type: 'Section',
+        startLine: 0,
+        endLine: 0,
+      },
+    ]);
+    expect(await runDetectChanges()).toMatchObject({
+      summary: { documentation_sections: 1, changed_count: 0, risk_level: 'unknown' },
+      changed_symbols: [],
+      unmapped_files: ['unindexed.ts'],
+      partial: true,
+    });
+  });
+
+  it('omits the reindex hint for an unindexed documentation extension', async () => {
+    const file = 'README.markdown';
+    const dir = makeRepo([file], 1);
+    registerRepo(dir);
+    writeFileSync(path.join(dir, file), '# Changed\n');
+    expect((await runDetectChanges()).summary).not.toHaveProperty('documentation_basis');
   });
 
   it.each(['notes.txt', 'README.md', 'config.json', 'config.yaml'])(
@@ -391,6 +1119,33 @@ describe('#2915 detect_changes hunk scaling', () => {
     expect(Object.keys(calls[0].params)).toEqual(['bounds', 'paths', 'suffixes']);
     expect(calls[0].query).not.toContain('$hunk');
   });
+
+  it.each(['local.ts', 'local.py'])(
+    '#2699 maps %s by position and only reports its id',
+    async (file) => {
+      const repoDir = makeRepo([file], 1);
+      writeFileSync(path.join(repoDir, file), 'value = 1\n');
+      registerRepo(repoDir);
+      await runDetectChanges();
+
+      const calls = symbolQueryCalls();
+      expect(calls).toHaveLength(1);
+      const { query } = calls[0];
+      const [predicates, projection] = query.split('RETURN');
+      expect(predicates).toContain('n.startLine IS NOT NULL AND n.endLine IS NOT NULL');
+      expect(predicates).toContain('n.startLine <= b.hi AND n.endLine >= b.lo');
+      expect(predicates).toContain("NOT n.id STARTS WITH 'BasicBlock:'");
+      expect(predicates).not.toMatch(/n\.id\s*(?:=|IN\b)/i);
+      expect(projection).toContain('n.id AS id');
+      if (file === 'local.py') {
+        expect(projection).toMatch(
+          /ORDER BY b\.path, \(n\.filePath = b\.path\) DESC, n\.id LIMIT \d+/,
+        );
+      } else {
+        expect(projection).not.toMatch(/ORDER BY|LIMIT/);
+      }
+    },
+  );
 
   it('bounds each file by its touched span, in the graph 0-based line space', async () => {
     const repoDir = makeRepo(['big.txt'], 100);
@@ -655,6 +1410,35 @@ describe('#2915 detect_changes hunk scaling', () => {
     expect(result.summary.risk_level).toBe('unknown');
   });
 
+  it('keeps the mapped symbol count when only process lookup fails', async () => {
+    const file = 'main.ts';
+    const repoDir = makeRepo([file], 1);
+    editEveryNthLine(repoDir, file, 1, 1);
+    registerRepo(repoDir);
+    lbugMocks.executeParameterized.mockImplementation(async (_db: string, query: string) => {
+      if (query.includes('STEP_IN_PROCESS')) throw new Error('injected process lookup failure');
+      if (!query.includes('diffPath')) return [];
+      return [
+        {
+          id: 'Function:main.ts:main',
+          name: 'main',
+          type: 'Function',
+          diffPath: file,
+          filePath: file,
+          startLine: 0,
+          endLine: 0,
+        },
+      ];
+    });
+
+    expect(await runDetectChanges()).toMatchObject({
+      partial: true,
+      summary: { changed_count: 1, affected_count: 0, risk_level: 'unknown' },
+      changed_symbols: [{ name: 'main' }],
+      affected_processes: [],
+    });
+  });
+
   it('reports a run whose every batch failed as unknown risk, not a clean zero', async () => {
     const repoDir = makeRepo(['code.py'], 4);
     writeFileSync(path.join(repoDir, 'code.py'), 'line 1 changed\nline 2\nline 3\nline 4\n');
@@ -747,6 +1531,51 @@ describe('coalesceHunks', () => {
       hunks.some((h) => h.startLine <= line && h.endLine >= line);
     for (let line = 1; line <= 25; line++) {
       expect(covered(merged, line), `line ${line}`).toBe(covered(raw, line));
+    }
+  });
+
+  // #4136: a pre-image insertion is the empty range {g+1, g}, "between lines g
+  // and g+1". Merging must keep it claiming exactly the symbols that span the
+  // gap: never the one-line symbol beside it.
+  it('keeps empty insertion gaps exact when merged with ranges and each other', () => {
+    const cases = [
+      [{ startLine: 5, endLine: 4 }],
+      [
+        { startLine: 5, endLine: 4 },
+        { startLine: 6, endLine: 7 },
+      ],
+      [
+        { startLine: 6, endLine: 7 },
+        { startLine: 5, endLine: 4 },
+        { startLine: 5, endLine: 4 },
+      ],
+      [
+        { startLine: 5, endLine: 4 },
+        { startLine: 5, endLine: 6 },
+      ],
+      [
+        { startLine: 2, endLine: 4 },
+        { startLine: 5, endLine: 4 },
+        { startLine: 9, endLine: 8 },
+      ],
+      [
+        { startLine: 1, endLine: 2 },
+        { startLine: 4, endLine: 3 },
+        { startLine: 4, endLine: 5 },
+        { startLine: 8, endLine: 7 },
+      ],
+    ];
+    const overlapsRaw = (raw: { startLine: number; endLine: number }[], s: number, e: number) =>
+      raw.some((h) => s <= h.endLine && e >= h.startLine);
+    for (const raw of cases) {
+      const merged = coalesceHunks(raw);
+      for (let s = 0; s <= 10; s++) {
+        for (let e = s; e <= 10; e++) {
+          expect(hunksOverlapRange(merged, s, e), `${JSON.stringify(raw)} [${s},${e}]`).toBe(
+            overlapsRaw(raw, s, e),
+          );
+        }
+      }
     }
   });
 

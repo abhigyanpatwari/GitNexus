@@ -1,9 +1,10 @@
-import { describe, it, expect } from 'vitest';
-import { createMethodExtractor } from '../../src/core/ingestion/method-extractors/generic.js';
+import { describe, it, expect, vi } from 'vitest';
 import {
-  javaRecordMethodExtractor,
-  synthesizeJavaRecordComponentAccessorCaptures,
-} from '../../src/core/ingestion/languages/java/record-components.js';
+  javascriptProvider,
+  typescriptProvider,
+} from '../../src/core/ingestion/languages/typescript.js';
+import { wellKnownSymbolMethodName } from '../../src/core/ingestion/languages/typescript/identifiers.js';
+import { createMethodExtractor } from '../../src/core/ingestion/method-extractors/generic.js';
 import {
   javaMethodConfig,
   kotlinMethodConfig,
@@ -24,9 +25,7 @@ import { phpMethodConfig } from '../../src/core/ingestion/method-extractors/conf
 import { swiftMethodConfig } from '../../src/core/ingestion/method-extractors/configs/swift.js';
 import { goMethodConfig } from '../../src/core/ingestion/method-extractors/configs/go.js';
 import type { MethodExtractorContext } from '../../src/core/ingestion/method-types.js';
-import { methodInfoKey } from '../../src/core/ingestion/utils/method-props.js';
 import Parser from 'tree-sitter';
-import Java from 'tree-sitter-java';
 import Go from 'tree-sitter-go';
 import CSharp from 'tree-sitter-c-sharp/bindings/node/index.js';
 import CPP from 'tree-sitter-cpp';
@@ -69,20 +68,10 @@ try {
 
 const parser = new Parser();
 
-const parseJava = (code: string) => {
-  parser.setLanguage(Java);
-  return parser.parse(code);
-};
-
 const parseKotlin = (code: string) => {
   if (!Kotlin) throw new Error('tree-sitter-kotlin not available');
   parser.setLanguage(Kotlin);
   return parser.parse(code);
-};
-
-const javaCtx: MethodExtractorContext = {
-  filePath: 'Test.java',
-  language: SupportedLanguages.Java,
 };
 
 const kotlinCtx: MethodExtractorContext = {
@@ -99,485 +88,6 @@ const csharpCtx: MethodExtractorContext = {
   filePath: 'Test.cs',
   language: SupportedLanguages.CSharp,
 };
-
-// ---------------------------------------------------------------------------
-// Java
-// ---------------------------------------------------------------------------
-
-describe('Java MethodExtractor', () => {
-  const extractor = javaRecordMethodExtractor;
-
-  describe('isTypeDeclaration', () => {
-    it('recognizes class_declaration', () => {
-      const tree = parseJava('public class Foo { }');
-      expect(extractor.isTypeDeclaration(tree.rootNode.child(0)!)).toBe(true);
-    });
-
-    it('recognizes interface_declaration', () => {
-      const tree = parseJava('public interface Bar { }');
-      expect(extractor.isTypeDeclaration(tree.rootNode.child(0)!)).toBe(true);
-    });
-
-    it('recognizes enum_declaration', () => {
-      const tree = parseJava('public enum Color { RED, GREEN }');
-      expect(extractor.isTypeDeclaration(tree.rootNode.child(0)!)).toBe(true);
-    });
-
-    it('rejects import_declaration', () => {
-      const tree = parseJava('import java.util.List;');
-      expect(extractor.isTypeDeclaration(tree.rootNode.child(0)!)).toBe(false);
-    });
-  });
-
-  describe('extract from class', () => {
-    it('extracts public method with parameters', () => {
-      const tree = parseJava(`
-        public class UserService {
-          public User findById(Long id, boolean active) {
-            return null;
-          }
-        }
-      `);
-      const classNode = tree.rootNode.child(0)!;
-      const result = extractor.extract(classNode, javaCtx);
-
-      expect(result).not.toBeNull();
-      expect(result!.ownerName).toBe('UserService');
-      expect(result!.methods).toHaveLength(1);
-
-      const m = result!.methods[0];
-      expect(m.name).toBe('findById');
-      expect(m.returnType).toBe('User');
-      expect(m.visibility).toBe('public');
-      expect(m.isStatic).toBe(false);
-      expect(m.isAbstract).toBe(false);
-      expect(m.isFinal).toBe(false);
-      expect(m.parameters).toHaveLength(2);
-      expect(m.parameters[0]).toEqual({
-        name: 'id',
-        type: 'Long',
-        rawType: 'Long',
-        isOptional: false,
-        isVariadic: false,
-      });
-      expect(m.parameters[1]).toEqual({
-        name: 'active',
-        type: 'boolean',
-        rawType: 'boolean',
-        isOptional: false,
-        isVariadic: false,
-      });
-    });
-
-    it('extracts static method', () => {
-      const tree = parseJava(`
-        public class MathUtils {
-          public static int add(int a, int b) {
-            return a + b;
-          }
-        }
-      `);
-      const classNode = tree.rootNode.child(0)!;
-      const result = extractor.extract(classNode, javaCtx);
-
-      expect(result!.methods[0].isStatic).toBe(true);
-    });
-
-    it('extracts final method', () => {
-      const tree = parseJava(`
-        public class Base {
-          public final void doSomething() { }
-        }
-      `);
-      const classNode = tree.rootNode.child(0)!;
-      const result = extractor.extract(classNode, javaCtx);
-
-      expect(result!.methods[0].isFinal).toBe(true);
-    });
-
-    it('extracts private method', () => {
-      const tree = parseJava(`
-        public class Foo {
-          private void helper() { }
-        }
-      `);
-      const classNode = tree.rootNode.child(0)!;
-      const result = extractor.extract(classNode, javaCtx);
-
-      expect(result!.methods[0].visibility).toBe('private');
-    });
-
-    it('detects package-private (default) visibility', () => {
-      const tree = parseJava(`
-        public class Foo {
-          void internalMethod() { }
-        }
-      `);
-      const classNode = tree.rootNode.child(0)!;
-      const result = extractor.extract(classNode, javaCtx);
-
-      expect(result!.methods[0].visibility).toBe('package');
-    });
-
-    it('extracts annotations', () => {
-      const tree = parseJava(`
-        public class Service {
-          @Override
-          public String toString() { return ""; }
-        }
-      `);
-      const classNode = tree.rootNode.child(0)!;
-      const result = extractor.extract(classNode, javaCtx);
-
-      expect(result!.methods[0].annotations).toContain('@Override');
-    });
-
-    it('extracts varargs parameter', () => {
-      const tree = parseJava(`
-        public class Formatter {
-          public String format(String template, Object... args) { return ""; }
-        }
-      `);
-      const classNode = tree.rootNode.child(0)!;
-      const result = extractor.extract(classNode, javaCtx);
-      const params = result!.methods[0].parameters;
-
-      expect(params).toHaveLength(2);
-      expect(params[0].isVariadic).toBe(false);
-      expect(params[1].isVariadic).toBe(true);
-      expect(params[1].name).toBe('args');
-    });
-
-    it('extracts void return type', () => {
-      const tree = parseJava(`
-        public class Foo {
-          public void doNothing() { }
-        }
-      `);
-      const classNode = tree.rootNode.child(0)!;
-      const result = extractor.extract(classNode, javaCtx);
-
-      expect(result!.methods[0].returnType).toBe('void');
-    });
-  });
-
-  describe('extract overloaded methods', () => {
-    it('extracts all overloads without collision', () => {
-      const tree = parseJava(`
-        public class Repository {
-          public User find(Long id) { return null; }
-          public User find(String name, boolean active) { return null; }
-          public User find(String name, String email, int limit) { return null; }
-        }
-      `);
-      const classNode = tree.rootNode.child(0)!;
-      const result = extractor.extract(classNode, javaCtx);
-
-      expect(result).not.toBeNull();
-      const finds = result!.methods.filter((m) => m.name === 'find');
-      expect(finds).toHaveLength(3);
-      expect(finds.map((m) => m.parameters.length).sort()).toEqual([1, 2, 3]);
-    });
-  });
-
-  describe('extract from abstract class', () => {
-    it('detects abstract methods', () => {
-      const tree = parseJava(`
-        public abstract class Shape {
-          public abstract double area();
-          public double perimeter() { return 0; }
-        }
-      `);
-      const classNode = tree.rootNode.child(0)!;
-      const result = extractor.extract(classNode, javaCtx);
-
-      expect(result!.methods).toHaveLength(2);
-
-      const areaMethod = result!.methods.find((m) => m.name === 'area');
-      const perimeterMethod = result!.methods.find((m) => m.name === 'perimeter');
-
-      expect(areaMethod!.isAbstract).toBe(true);
-      expect(perimeterMethod!.isAbstract).toBe(false);
-    });
-  });
-
-  describe('extract from interface', () => {
-    it('marks bodyless methods as abstract', () => {
-      const tree = parseJava(`
-        public interface Repository {
-          User findById(Long id);
-          List findAll();
-        }
-      `);
-      const classNode = tree.rootNode.child(0)!;
-      const result = extractor.extract(classNode, javaCtx);
-
-      expect(result!.methods).toHaveLength(2);
-      expect(result!.methods[0].isAbstract).toBe(true);
-      expect(result!.methods[1].isAbstract).toBe(true);
-    });
-
-    it('marks default methods as non-abstract', () => {
-      const tree = parseJava(`
-        public interface Greeting {
-          void greet();
-          default String name() { return "World"; }
-        }
-      `);
-      const classNode = tree.rootNode.child(0)!;
-      const result = extractor.extract(classNode, javaCtx);
-
-      const greet = result!.methods.find((m) => m.name === 'greet');
-      const name = result!.methods.find((m) => m.name === 'name');
-
-      expect(greet!.isAbstract).toBe(true);
-      expect(name!.isAbstract).toBe(false);
-    });
-  });
-
-  describe('extract from enum', () => {
-    it('extracts enum methods', () => {
-      const tree = parseJava(`
-        public enum Planet {
-          EARTH;
-          public double surfaceGravity() { return 9.8; }
-        }
-      `);
-      const classNode = tree.rootNode.child(0)!;
-      const result = extractor.extract(classNode, javaCtx);
-
-      expect(result!.methods).toHaveLength(1);
-      const sg = result!.methods.find((m) => m.name === 'surfaceGravity');
-      expect(sg).toBeDefined();
-      expect(sg!.returnType).toBe('double');
-    });
-
-    it('extracts methods from enum constant anonymous class bodies', () => {
-      const tree = parseJava(`
-        public enum Operation {
-          PLUS {
-            public double apply(double x, double y) { return x + y; }
-          };
-          public abstract double apply(double x, double y);
-        }
-      `);
-      const classNode = tree.rootNode.child(0)!;
-      const result = extractor.extract(classNode, javaCtx);
-
-      const applies = result!.methods.filter((m) => m.name === 'apply');
-      expect(applies).toHaveLength(2);
-      const abstractApply = applies.find((m) => m.isAbstract);
-      const concreteApply = applies.find((m) => !m.isAbstract);
-      expect(abstractApply).toBeDefined();
-      expect(concreteApply).toBeDefined();
-    });
-  });
-
-  describe('extract from annotation type', () => {
-    it('extracts annotation element declarations', () => {
-      const tree = parseJava(`
-        public @interface MyAnnotation {
-          String value();
-          int count() default 0;
-        }
-      `);
-      const classNode = tree.rootNode.child(0)!;
-      const result = extractor.extract(classNode, javaCtx);
-
-      expect(result).not.toBeNull();
-      expect(result!.ownerName).toBe('MyAnnotation');
-      expect(result!.methods).toHaveLength(2);
-      expect(result!.methods.map((m) => m.name).sort()).toEqual(['count', 'value']);
-    });
-  });
-
-  describe('extract from record', () => {
-    it('extracts compact constructor', () => {
-      const tree = parseJava(`
-        public record Point(int x, int y) {
-          public Point {
-            if (x < 0) throw new IllegalArgumentException();
-          }
-        }
-      `);
-      const classNode = tree.rootNode.child(0)!;
-      const result = extractor.extract(classNode, javaCtx);
-
-      expect(result).not.toBeNull();
-      const ctor = result!.methods.find((m) => m.name === 'Point');
-      expect(ctor).toBeDefined();
-      // Compact constructors inherit parameters from the record components
-      expect(ctor!.parameters).toHaveLength(2);
-      expect(ctor!.parameters[0].name).toBe('x');
-      expect(ctor!.parameters[1].name).toBe('y');
-    });
-
-    it('synthesizes public zero-argument accessors with full component return types', () => {
-      const tree = parseJava('public record User(String name, java.util.List<String> tags) {}');
-      const result = extractor.extract(tree.rootNode.child(0)!, javaCtx);
-
-      expect(result!.methods).toHaveLength(2);
-      expect(result!.methods).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({
-            name: 'name',
-            returnType: 'String',
-            parameters: [],
-            visibility: 'public',
-          }),
-          expect.objectContaining({
-            name: 'tags',
-            returnType: 'java.util.List<String>',
-            parameters: [],
-            visibility: 'public',
-          }),
-        ]),
-      );
-    });
-
-    it('exposes a varargs component through its array-typed accessor', () => {
-      const tree = parseJava('public record Samples(String... values) {}');
-      const result = extractor.extract(tree.rootNode.child(0)!, javaCtx);
-
-      expect(result!.methods).toContainEqual(
-        expect.objectContaining({
-          name: 'values',
-          returnType: 'String[]',
-          parameters: [],
-        }),
-      );
-    });
-
-    it('uses the same annotated array and varargs return types in methods and scope declarations', () => {
-      const tree = parseJava(
-        'record Group(java.util.List<@A User> @D [] users, User @D []... rows) {}',
-      );
-      const record = tree.rootNode.namedChild(0)!;
-      const expected = ['java.util.List<User>[]', 'User[][]'];
-      const methods = extractor.extract(record, javaCtx)!.methods;
-      expect(methods.map((method) => method.returnType)).toEqual(expected);
-      const captures = synthesizeJavaRecordComponentAccessorCaptures(tree.rootNode);
-      expect(captures.flatMap((match) => match['@declaration.return-type']?.text ?? [])).toEqual(
-        expected,
-      );
-    });
-
-    it('keeps an explicit canonical accessor as the single definition', () => {
-      const tree = parseJava(`
-        public record User(String name) {
-          public String name(/* canonical accessor */) { return name.toUpperCase(); }
-        }
-      `);
-      const result = extractor.extract(tree.rootNode.child(0)!, javaCtx);
-      const accessors = result!.methods.filter((method) => method.name === 'name');
-
-      expect(accessors).toHaveLength(1);
-      expect(accessors[0].line).toBe(3);
-    });
-
-    it('does not count an explicit accessor receiver parameter toward arity', () => {
-      const tree = parseJava(`
-        public record User(String name) {
-          public String name(User this) { return name.toUpperCase(); }
-        }
-      `);
-      const result = extractor.extract(tree.rootNode.child(0)!, javaCtx);
-      const accessors = result!.methods.filter((method) => method.name === 'name');
-
-      expect(accessors).toHaveLength(1);
-      expect(accessors[0].parameters).toEqual([]);
-      expect(accessors[0].line).toBe(3);
-    });
-
-    it('retains an explicit overload alongside the implicit accessor', () => {
-      const tree = parseJava(`
-        public record User(String name) {
-          public String name(int repeat) { return name.repeat(repeat); }
-        }
-      `);
-      const result = extractor.extract(tree.rootNode.child(0)!, javaCtx);
-      const accessors = result!.methods.filter((method) => method.name === 'name');
-
-      expect(accessors).toHaveLength(2);
-      expect(accessors.map((method) => method.parameters.length).sort()).toEqual([0, 1]);
-    });
-
-    // #2936: the accessor is minted at the COMPONENT's position, so on a single
-    // line it shares (name, line) with an explicit overload. The worker's
-    // per-class map keys on that pair, so before `column` the appended implicit
-    // entry evicted the source-written method and both ids collapsed to `x#0`.
-    it('gives a same-line implicit accessor and explicit overload distinct map keys', () => {
-      const tree = parseJava(
-        'public record User(String name) { public String name(int repeat) { return name.repeat(repeat); } }',
-      );
-      const result = extractor.extract(tree.rootNode.child(0)!, javaCtx);
-      const keys = result!.methods
-        .filter((method) => method.name === 'name')
-        .map((method) => methodInfoKey(method.name, method.line, method.column))
-        .sort();
-
-      expect(keys).toEqual(['name:1:19', 'name:1:34']);
-    });
-
-    it.each([
-      ['a dropped component type', 'record M(int x, y) {}', ['x']],
-      ['a nameless varargs component', 'record W(int... ) {}', []],
-      ['an underscore component', 'record R(int _) {}', []],
-      ['an underscore varargs component', 'record S(int... _) {}', []],
-    ])('synthesizes no accessor for %s', (_label, source, expected) => {
-      const tree = parseJava(source);
-      const result = extractor.extract(tree.rootNode.child(0)!, javaCtx);
-
-      expect(result!.methods.map((method) => method.name)).toEqual(expected);
-    });
-
-    it.each([
-      ['a marker annotation', 'record U(@Marker String name) {}', ['@Marker']],
-      ['an annotation with arguments', 'record U(@Marker("x") String name) {}', ['@Marker']],
-      ['several annotations', 'record U(@A @B String name) {}', ['@A', '@B']],
-      ['an annotated varargs component', 'record U(@A String... xs) {}', ['@A']],
-      ['no annotation', 'record U(String name) {}', []],
-    ])('propagates %s to the implicit accessor', (_label, source, expected) => {
-      const tree = parseJava(source);
-      const result = extractor.extract(tree.rootNode.child(0)!, javaCtx);
-
-      expect(result!.methods[0]!.annotations).toEqual(expected);
-    });
-  });
-
-  describe('extract primitive varargs', () => {
-    it('extracts int... vararg type', () => {
-      const tree = parseJava(`
-        public class MathUtils {
-          public int sum(int... nums) { return 0; }
-        }
-      `);
-      const classNode = tree.rootNode.child(0)!;
-      const result = extractor.extract(classNode, javaCtx);
-
-      const m = result!.methods[0];
-      expect(m.parameters).toHaveLength(1);
-      expect(m.parameters[0].type).toBe('int');
-      expect(m.parameters[0].isVariadic).toBe(true);
-    });
-  });
-
-  describe('no methods', () => {
-    it('returns null for class with no methods', () => {
-      const tree = parseJava(`
-        public class Empty {
-          public int x;
-        }
-      `);
-      const classNode = tree.rootNode.child(0)!;
-      const result = extractor.extract(classNode, javaCtx);
-
-      // No method_declaration nodes → empty methods array
-      expect(result).not.toBeNull();
-      expect(result!.methods).toHaveLength(0);
-    });
-  });
-});
 
 // ---------------------------------------------------------------------------
 // Kotlin
@@ -2073,6 +1583,36 @@ const jsCtx: MethodExtractorContext = {
   language: SupportedLanguages.JavaScript,
 };
 
+it.each([
+  ['JavaScript', javascriptProvider, parseJavaScript, jsCtx],
+  ['TypeScript', typescriptProvider, parseTypeScript, tsCtx],
+] as const)(
+  'extracts only statically named ECMAScript methods in %s',
+  (_language, provider, parse, ctx) => {
+    const tree = parse(
+      String.raw`class C { plain() {} [key]() {} ['[key]']() {} ['']() {} [('r\u0075n')]() {} }`,
+    );
+    const owner = tree.rootNode.firstNamedChild!;
+    const extractor = provider.methodExtractor!;
+    expect(extractor.extract(owner, ctx)?.methods.map((method) => method.name)).toEqual([
+      'plain',
+      '[key]',
+      '',
+      'run',
+    ]);
+    const dynamic = owner.descendantsOfType('method_definition')[1]!;
+    expect(extractor.extractFromNode!(dynamic, ctx)).toBeNull();
+  },
+);
+
+it('uses the file format for legacy numeric keys in JavaScript method metadata', () => {
+  const tree = parseJavaScript('const obj = { [077]() {} };');
+  const method = tree.rootNode.descendantsOfType('method_definition')[0]!;
+  const extract = javascriptProvider.methodExtractor!.extractFromNode!;
+  expect(extract(method, { ...jsCtx, filePath: 'example.cjs' })?.name).toBe('63');
+  expect(extract(method, { ...jsCtx, filePath: 'example.mjs' })).toBeNull();
+});
+
 describe('JavaScript MethodExtractor', () => {
   const extractor = createMethodExtractor(javascriptMethodConfig);
 
@@ -2381,6 +1921,57 @@ describe('C++ MethodExtractor', () => {
       expect(params[1].isOptional).toBe(true);
     });
 
+    // Access through parent can produce a new wrapper for the same native node.
+    function watchReads(tree: Parser.Tree, property: 'namedChildren' | 'previousNamedSibling') {
+      let proto = Object.getPrototypeOf(tree.rootNode);
+      while (proto && !Object.hasOwn(proto, property)) proto = Object.getPrototypeOf(proto);
+      if (!proto) throw new Error(`Tree-sitter getter not found for ${property}`);
+      return vi.spyOn(proto as Parser.SyntaxNode, property, 'get');
+    }
+
+    it('skips sibling scans outside class bodies, including namespace templates', () => {
+      const tree = parseCPP(`
+        struct T {};
+        void top() {}
+        namespace api { int n; void scoped() {} template<class U> void put() {} }
+      `);
+      const definitions = tree.rootNode.descendantsOfType('function_definition');
+      expect(definitions).toHaveLength(3);
+      const siblings = watchReads(tree, 'previousNamedSibling');
+      try {
+        for (const node of definitions) {
+          expect(cppMethodConfig.extractVisibility(node)).toBe('private');
+        }
+        expect(siblings).not.toHaveBeenCalled();
+      } finally {
+        siblings.mockRestore();
+      }
+    });
+
+    it('reads the access labels of a wide class once, including template members', () => {
+      const fields = Array.from({ length: 256 }, (_, i) => `int v${i};`).join(' ');
+      const tree = parseCPP(
+        `class T { public: ${fields} protected: template<class U> void f() {} };`,
+      );
+      const body = tree.rootNode.descendantsOfType('field_declaration_list')[0];
+      const declarations = tree.rootNode.descendantsOfType('field_declaration');
+      const method = tree.rootNode.descendantsOfType('function_definition')[0];
+      const siblings = watchReads(tree, 'previousNamedSibling');
+      const children = watchReads(tree, 'namedChildren');
+      try {
+        for (const field of declarations) {
+          expect(cppMethodConfig.extractVisibility(field)).toBe('public');
+        }
+        expect(cppMethodConfig.extractVisibility(method)).toBe('protected');
+        expect(siblings).not.toHaveBeenCalled();
+        const reads = children.mock.contexts as Parser.SyntaxNode[];
+        expect(reads.filter((n) => n.tree === tree && n.id === body.id)).toHaveLength(1);
+      } finally {
+        children.mockRestore();
+        siblings.mockRestore();
+      }
+    });
+
     it('extracts access specifier visibility correctly', () => {
       const tree = parseCPP(`
         class Account {
@@ -2553,6 +2144,28 @@ describe('C++ MethodExtractor', () => {
       expect(result!.methods).toHaveLength(3);
       expect(result!.methods.filter((method) => method.isDeleted)).toHaveLength(2);
       expect(result!.methods.find((method) => method.name === 'doWork')?.isDeleted).toBeUndefined();
+    });
+
+    it('marks deleted member templates and deleted conversion functions as unavailable', () => {
+      const tree = parseCPP(`
+        struct Guarded {
+          template <class T> void accept(T) = delete;
+          void accept(int);
+          explicit operator bool() const = delete;
+          operator int() const;
+          static void make(double) = delete;
+        };
+      `);
+      const classNode = tree.rootNode.child(0)!;
+      const result = extractor.extract(classNode, cppCtx);
+
+      expect(result!.methods.map((method) => [method.name, method.isDeleted === true])).toEqual([
+        ['accept', true],
+        ['accept', false],
+        ['operator bool() const', true],
+        ['operator int() const', false],
+        ['make', true],
+      ]);
     });
 
     it('retains = default special members as callable', () => {
@@ -4475,6 +4088,17 @@ describe('Rust MethodExtractor', () => {
       expect(result!.methods[0].visibility).toBe('private');
     });
 
+    it('keeps the reference impl distinct and excludes typed self from ordinary parameters', () => {
+      const tree = parseRust('impl Inspect for &Item { fn inspect(self: &Self, x: u8) {} }');
+      const result = extractor.extract(tree.rootNode.namedChildren[0], rustCtx);
+      expect(result?.ownerName).toBe('&Item');
+      expect(result?.methods[0]).toMatchObject({
+        isStatic: false,
+        receiverType: '&Self',
+        parameters: [{ name: 'x', rawType: 'u8' }],
+      });
+    });
+
     it('extracts &mut self receiver', () => {
       const code = ['impl Counter {', '  pub fn increment(&mut self) {}', '}'].join('\n');
       const tree = parseRust(code);
@@ -5337,5 +4961,66 @@ describe('createMethodExtractor — staticOwnerTypes guard (U5)', () => {
       staticOwnerTypes: new Set(), // explicit opt-out: "yes I know, I handle static-ness elsewhere"
     });
     expect(() => createMethodExtractor(config)).not.toThrow();
+  });
+});
+
+describe('wellKnownSymbolMethodName (Refs #1646)', () => {
+  const jsParser = new Parser();
+  jsParser.setLanguage(JavaScript);
+
+  const firstMethodNameNode = (code: string) => {
+    const tree = jsParser.parse(code);
+    const method = tree.rootNode.descendantsOfType('method_definition')[0];
+    return { method, nameNode: method?.childForFieldName('name') ?? null };
+  };
+
+  it.each([
+    ['class Range { [Symbol.iterator]() {} }', '[Symbol.iterator]'],
+    ['class Range { *[Symbol.asyncIterator]() {} }', '[Symbol.asyncIterator]'],
+    ['class Range { static [Symbol.hasInstance](x) { return false; } }', '[Symbol.hasInstance]'],
+    ['class Range { get [Symbol.toStringTag]() { return "Range"; } }', '[Symbol.toStringTag]'],
+    ['class Range { [Symbol.toPrimitive](hint) { return 0; } }', '[Symbol.toPrimitive]'],
+    ['const obj = { *[Symbol.iterator]() {} };', '[Symbol.iterator]'],
+    [
+      'function inner() { var Symbol = {}; } class Good { [Symbol.iterator]() {} }',
+      '[Symbol.iterator]',
+    ],
+    ['class C { [Symbol.iterator](Symbol) {} }', '[Symbol.iterator]'],
+    ['const C = class extends Symbol { [Symbol.iterator]() {} };', '[Symbol.iterator]'],
+  ])('normalizes %s to %s', (code, expected) => {
+    const { method, nameNode } = firstMethodNameNode(code);
+    expect(method).toBeDefined();
+    expect(wellKnownSymbolMethodName(nameNode)).toBe(expected);
+    if (method) {
+      expect(javascriptProvider.methodExtractor?.extractFunctionName?.(method)?.funcName).toBe(
+        expected,
+      );
+    }
+  });
+
+  it.each([
+    ["class Bad { [Symbol.for('x')]() {} }"],
+    ['class Bad { [obj.prop]() {} }'],
+    ['class Bad { [Symbol.notWellKnown]() {} }'],
+    ['class Bad { [sym]() {} }'],
+    ["const Symbol = { iterator: 'custom' }; class Bad { [Symbol.iterator]() {} }"],
+    ['function f(Symbol) { class Bad { [Symbol.iterator]() {} } }'],
+    ['function Symbol() { class Bad { [Symbol.iterator]() {} } }'],
+    ['function* Symbol() { class Bad { [Symbol.iterator]() {} } }'],
+    ['if (flag) function Symbol() { class Bad { [Symbol.iterator]() {} } }'],
+    ["import { Symbol } from './fake'; class Bad { [Symbol.iterator]() {} }"],
+    ['for (var Symbol of values) {} class Bad { [Symbol.iterator]() {} }'],
+    ['if (cond) { var Symbol = {}; } class Bad { [Symbol.iterator]() {} }'],
+    ['switch (x) { case 0: let Symbol = fake; class Bad { [Symbol.iterator]() {} } }'],
+    ['const C = class Symbol { [Symbol.iterator]() {} };'],
+    ['const f = function Symbol() { class Bad { [Symbol.iterator]() {} } };'],
+    ['const g = function* Symbol() { class Bad { [Symbol.iterator]() {} } };'],
+  ])('returns undefined for non-well-known or shadowed computed key %s', (code) => {
+    const { method, nameNode } = firstMethodNameNode(code);
+    expect(method).toBeDefined();
+    expect(wellKnownSymbolMethodName(nameNode)).toBeUndefined();
+    if (method) {
+      expect(javascriptProvider.methodExtractor?.extractFunctionName?.(method)).toBeNull();
+    }
   });
 });

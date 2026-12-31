@@ -9,6 +9,7 @@
  */
 import type Parser from 'tree-sitter';
 import type { SyntaxNode } from 'tree-sitter';
+import { decodeStringLiteral } from '../utils/ecmascript-literals.js';
 import type { ExtractedDecoratorRoute } from '../workers/parse-worker.js';
 
 export const DATA_ROUTE_TABLE_SOURCE = 'data-route-table';
@@ -36,86 +37,6 @@ export interface DataRouteTableRoute {
   line: number;
 }
 
-const SIMPLE_STRING_ESCAPES: Readonly<Record<string, string>> = {
-  b: '\b',
-  f: '\f',
-  n: '\n',
-  r: '\r',
-  t: '\t',
-  v: '\v',
-};
-
-function decodeJavaScriptStringLiteral(raw: string): string | null {
-  if (raw.length < 2) return null;
-  const delimiter = raw[0];
-  if (
-    (delimiter !== "'" && delimiter !== '"' && delimiter !== '`') ||
-    raw[raw.length - 1] !== delimiter
-  ) {
-    return null;
-  }
-
-  const body = raw.slice(1, -1);
-  let decoded = '';
-  for (let index = 0; index < body.length; index++) {
-    const char = body[index];
-    if (char !== '\\') {
-      if (delimiter !== '`' && (char === '\n' || char === '\r')) return null;
-      decoded += char;
-      continue;
-    }
-
-    const escaped = body[++index];
-    if (escaped === undefined) return null;
-    if (escaped === '\n' || escaped === '\u2028' || escaped === '\u2029') continue;
-    if (escaped === '\r') {
-      if (body[index + 1] === '\n') index++;
-      continue;
-    }
-
-    const simple = SIMPLE_STRING_ESCAPES[escaped];
-    if (simple !== undefined) {
-      decoded += simple;
-      continue;
-    }
-    if (escaped === '0') {
-      if (/\d/.test(body[index + 1] ?? '')) return null;
-      decoded += '\0';
-      continue;
-    }
-    if (/[1-9]/.test(escaped)) return null;
-    if (escaped === 'x') {
-      const hex = body.slice(index + 1, index + 3);
-      if (!/^[0-9A-Fa-f]{2}$/.test(hex)) return null;
-      decoded += String.fromCharCode(Number.parseInt(hex, 16));
-      index += 2;
-      continue;
-    }
-    if (escaped === 'u') {
-      if (body[index + 1] === '{') {
-        const close = body.indexOf('}', index + 2);
-        if (close === -1) return null;
-        const hex = body.slice(index + 2, close);
-        if (!/^[0-9A-Fa-f]{1,6}$/.test(hex)) return null;
-        const codePoint = Number.parseInt(hex, 16);
-        if (codePoint > 0x10ffff) return null;
-        decoded += String.fromCodePoint(codePoint);
-        index = close;
-        continue;
-      }
-      const hex = body.slice(index + 1, index + 5);
-      if (!/^[0-9A-Fa-f]{4}$/.test(hex)) return null;
-      decoded += String.fromCharCode(Number.parseInt(hex, 16));
-      index += 4;
-      continue;
-    }
-
-    // JavaScript treats an escaped non-special character as that character.
-    decoded += escaped;
-  }
-  return decoded;
-}
-
 /**
  * A `string`/`template_string` node's decoded value, or `null` when it is not a
  * readable literal (an interpolated template, an unterminated escape). Shared
@@ -124,14 +45,14 @@ function decodeJavaScriptStringLiteral(raw: string): string | null {
  * a literal around every `escape_sequence`.
  */
 export function plainString(node: SyntaxNode): string | null {
-  if (node.type === 'string') return decodeJavaScriptStringLiteral(node.text);
+  if (node.type === 'string') return decodeStringLiteral(node.text);
   if (
     node.type === 'template_string' &&
     node.namedChildren.every(
       (child) => child.type === 'string_fragment' || child.type === 'escape_sequence',
     )
   ) {
-    return decodeJavaScriptStringLiteral(node.text);
+    return decodeStringLiteral(node.text);
   }
   return null;
 }
@@ -884,6 +805,49 @@ function isRouteHandlerDesignatorReference(node: SyntaxNode, routeEntry: SyntaxN
   );
 }
 
+function routeTableCandidate(node: SyntaxNode) {
+  const value = node.childForFieldName('value');
+  if (value?.type !== 'array') return undefined;
+  const name = node.childForFieldName('name');
+  if (name?.type !== 'identifier') return undefined;
+  const table = name.text;
+  if (!ROUTE_BINDING_HINT.test(table) || !isConstDeclarator(node)) return undefined;
+  return { table, value };
+}
+
+function routesFromTable(
+  value: SyntaxNode,
+  bindingCounts: ReadonlyMap<string, number>,
+  handlerReferences: HandlerReferenceIndex,
+  blockedIdentities: Set<string>,
+): DataRouteTableRoute[] | null {
+  const routes: DataRouteTableRoute[] = [];
+  let blocksFollowingCandidates = false;
+  for (const entry of value.namedChildren) {
+    if (entry.type === 'comment') continue;
+    if (entry.type !== 'object') return null;
+    const route = routeFromObject(entry);
+    if (route === null) {
+      const identity = staticRouteIdentity(entry);
+      if (identity === null) blocksFollowingCandidates = true;
+      else blockedIdentities.add(identity);
+      continue;
+    }
+    const handlerRoot = route.handlerDesignator.split('.')[0];
+    if (
+      blocksFollowingCandidates ||
+      handlerRoot === undefined ||
+      (bindingCounts.get(handlerRoot) ?? 0) > 1 ||
+      !hasStableHandlerBinding(handlerReferences, handlerRoot, entry)
+    ) {
+      blockedIdentities.add(`${route.method}\0${route.path}`);
+      continue;
+    }
+    routes.push(route);
+  }
+  return routes;
+}
+
 /** Return static route facts shared by ingestion and group contract extraction. */
 export function scanDataRouteTables(tree: Parser.Tree): DataRouteTableRoute[] {
   const source = tree.rootNode.text;
@@ -891,63 +855,29 @@ export function scanDataRouteTables(tree: Parser.Tree): DataRouteTableRoute[] {
 
   const routes: DataRouteTableRoute[] = [];
   const blockedIdentities = new Set<string>();
-  let hasUnknownTableEntries = false;
-  const bindingCounts = collectBindingCounts(tree.rootNode);
-  const handlerReferences = collectHandlerReferences(tree.rootNode);
-  const visit = (node: SyntaxNode): void => {
-    if (node.type === 'variable_declarator') {
-      const name = node.childForFieldName('name');
-      const value = node.childForFieldName('value');
-      if (
-        name?.type === 'identifier' &&
-        ROUTE_BINDING_HINT.test(name.text) &&
-        bindingCounts.get(name.text) === 1 &&
-        isConstDeclarator(node) &&
-        value?.type === 'array' &&
-        hasOnlyDispatchReferences(lexicalContainer(node), node, name.text) &&
-        hasOnlyIngressReferences(lexicalContainer(node)) &&
-        hasDispatchLoop(lexicalContainer(node), name.text, bindingCounts)
-      ) {
-        const parsedRoutes: DataRouteTableRoute[] = [];
-        let blocksFollowingCandidates = false;
-        for (const entry of value.namedChildren) {
-          if (entry.type === 'comment') continue;
-          if (entry.type !== 'object') {
-            hasUnknownTableEntries = true;
-            continue;
-          }
-          const route = routeFromObject(entry);
-          if (route === null) {
-            const identity = staticRouteIdentity(entry);
-            if (identity !== null) blockedIdentities.add(identity);
-            if (identity === null) {
-              blocksFollowingCandidates = true;
-            }
-            continue;
-          }
-          const identity = `${route.method}\0${route.path}`;
-          if (blocksFollowingCandidates) {
-            blockedIdentities.add(identity);
-            continue;
-          }
-          const handlerRoot = route.handlerDesignator.split('.')[0];
-          if (
-            handlerRoot === undefined ||
-            (bindingCounts.get(handlerRoot) ?? 0) > 1 ||
-            !hasStableHandlerBinding(handlerReferences, handlerRoot, entry)
-          ) {
-            blockedIdentities.add(identity);
-            continue;
-          }
-          parsedRoutes.push(route);
-        }
-        routes.push(...parsedRoutes);
-      }
-    }
-    for (const child of node.namedChildren) visit(child);
-  };
-  visit(tree.rootNode);
-  if (hasUnknownTableEntries) return [];
+  let bindingCounts: ReadonlyMap<string, number> | undefined;
+  let handlerReferences: HandlerReferenceIndex | undefined;
+  for (const node of tree.rootNode.descendantsOfType('variable_declarator')) {
+    const candidate = routeTableCandidate(node);
+    if (!candidate) continue;
+    const { table, value } = candidate;
+    // Build the file-wide indexes only after finding a potential route table.
+    bindingCounts ??= collectBindingCounts(tree.rootNode);
+    if (bindingCounts.get(table) !== 1) continue;
+    const container = lexicalContainer(node);
+    if (
+      !hasOnlyDispatchReferences(container, node, table) ||
+      !hasOnlyIngressReferences(container) ||
+      !hasDispatchLoop(container, table, bindingCounts)
+    )
+      continue;
+
+    handlerReferences ??= collectHandlerReferences(tree.rootNode);
+    const entries = routesFromTable(value, bindingCounts, handlerReferences, blockedIdentities);
+    // An unknown entry could shadow any route in the file.
+    if (!entries) return [];
+    for (const route of entries) routes.push(route);
+  }
   return routes.filter((route) => !blockedIdentities.has(`${route.method}\0${route.path}`));
 }
 

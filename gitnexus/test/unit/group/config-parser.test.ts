@@ -220,6 +220,59 @@ links:
     });
   });
 
+  describe('detect.http_client_aliases', () => {
+    it('defaults to an empty array when omitted', () => {
+      const config = parseGroupConfig(`
+version: 1
+name: test
+repos:
+  app: my-app
+`);
+      expect(config.detect.http_client_aliases).toEqual([]);
+    });
+
+    it('parses an explicit list of client aliases', () => {
+      const config = parseGroupConfig(`
+version: 1
+name: test
+repos:
+  app: my-app
+detect:
+  http_client_aliases:
+    - request
+    - http
+`);
+      expect(config.detect.http_client_aliases).toEqual(['request', 'http']);
+    });
+
+    it('throws when http_client_aliases is not an array', () => {
+      expect(() =>
+        parseGroupConfig(`
+version: 1
+name: test
+repos:
+  app: my-app
+detect:
+  http_client_aliases: request
+`),
+      ).toThrow(/http_client_aliases.*array/i);
+    });
+
+    it('throws when an alias entry is not a string', () => {
+      expect(() =>
+        parseGroupConfig(`
+version: 1
+name: test
+repos:
+  app: my-app
+detect:
+  http_client_aliases:
+    - 123
+`),
+      ).toThrow(/http_client_aliases\[0\].*string/i);
+    });
+  });
+
   it('parses thrift manifest links', () => {
     const yaml = `
 version: 1
@@ -322,4 +375,27 @@ links:
 `;
     expect(() => parseGroupConfig(yaml)).toThrow(/nonexistent/i);
   });
+});
+
+it.each([
+  '[]',
+  '{outside/server.ts: "https://events.example"}',
+  '{hr/hiring/backend/./src/server.ts: "https://events.example"}',
+  '{hr/hiring/backend//src/server.ts: "https://events.example"}',
+  '{hr/hiring/backend/src/: "https://events.example"}',
+  '{hr/hiring/backend/../relay/server.ts: "https://events.example"}',
+  '{hr/hiring/backend/server.ts: "https://events.example/private"}',
+  '{hr/hiring/backend/a.ts: "https://events.example", hr/hiring/backend/b.ts: "https://events.example"}',
+])('rejects ambiguous or invalid Socket.IO server mappings: %s', (mapping) => {
+  expect(() => parseGroupConfig(VALID_YAML + '\nsocketio_servers: ' + mapping)).toThrow(
+    /socketio_servers|Socket.IO server origin/,
+  );
+});
+
+it('preserves valid Socket.IO server paths containing dots', () => {
+  const file = 'hr/hiring/backend/src/server.prod.ts';
+  const config = parseGroupConfig(
+    VALID_YAML + '\nsocketio_servers:\n  ' + file + ': https://events.example',
+  );
+  expect(config.socketio_servers).toEqual({ [file]: 'https://events.example' });
 });

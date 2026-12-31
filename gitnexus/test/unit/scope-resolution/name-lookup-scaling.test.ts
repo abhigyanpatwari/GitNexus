@@ -6,6 +6,7 @@ import {
   buildModuleScopeIndex,
   buildQualifiedNameIndex,
   createEagerImportVisibility,
+  lookupLexicalName,
   type BindingRef,
   type ImportEdge,
   type Scope,
@@ -14,7 +15,10 @@ import {
 import { resolveReferenceSites } from '../../../src/core/ingestion/resolve-references.js';
 import { resolveCallerGraphId } from '../../../src/core/ingestion/scope-resolution/graph-bridge/ids.js';
 import type { ScopeResolutionIndexes } from '../../../src/core/ingestion/model/scope-resolution-indexes.js';
-import { withCachedNameLookups } from '../../../src/core/ingestion/scope-resolution/scope/name-lookup-cache.js';
+import {
+  cachedNameLookupStart,
+  withCachedNameLookups,
+} from '../../../src/core/ingestion/scope-resolution/scope/name-lookup-cache.js';
 import { lookupNameClaim } from '../../../src/core/ingestion/scope-resolution/scope/walkers.js';
 
 function fixture(depth: number) {
@@ -152,6 +156,77 @@ type Run = (scopes: Parameters<typeof withCachedNameLookups>[0], read: () => voi
 const withoutCache: Run = (_scopes, read) => read();
 
 describe('read-only name lookup navigation', () => {
+  it('reuses an identical lookup only in the same read-only pass', () => {
+    const f = fixture(4);
+    const at = { startLine: 5, startCol: 1 };
+    const read = () => lookupNameClaim('scope4', 'items', f.indexes, { position: at });
+    withCachedNameLookups(f.indexes, () => {
+      const expected = read();
+      const before = f.reads();
+      expect(read()).toEqual(expected);
+      expect(f.reads()).toBe(before);
+      at.startCol++;
+      read();
+      expect(f.reads()).toBeGreaterThan(before);
+    });
+    const before = f.reads();
+    read();
+    expect(f.reads()).toBeGreaterThan(before);
+  });
+
+  it('shares implicit and explicit defaults but keeps type lookups separate', () => {
+    const f = fixture(4);
+    withCachedNameLookups(f.indexes, () => {
+      const expected = lookupNameClaim('scope4', 'items', f.indexes);
+      const reads = f.reads();
+      const value = lookupNameClaim('scope4', 'items', f.indexes, {
+        purpose: 'value',
+        callee: false,
+        preservePosition: false,
+        skipEnclosingClasses: false,
+      });
+      expect(value).toEqual(expected);
+      expect(f.reads()).toBe(reads);
+      lookupNameClaim('scope4', 'items', f.indexes, { purpose: 'type' });
+      expect(f.reads()).toBeGreaterThan(reads);
+    });
+  });
+
+  it('reuses interleaved lookups without mixing callees and values', () => {
+    const f = fixture(4);
+    const read = (callee: boolean) =>
+      lookupNameClaim('scope4', 'items', f.indexes, {
+        position: { startLine: 5, startCol: 1 },
+        callee,
+      });
+    withCachedNameLookups(f.indexes, () => {
+      const value = read(false);
+      const valueReads = f.reads();
+      const call = read(true);
+      expect(f.reads()).toBeGreaterThan(valueReads);
+      lookupNameClaim('scope4', 'another', f.indexes);
+      const before = f.reads();
+      expect(read(false)).toEqual(value);
+      expect(read(true)).toEqual(call);
+      expect(f.reads()).toBe(before);
+    });
+  });
+
+  it('always runs caller-supplied filters even when two lookups share a position', () => {
+    const f = fixture(1);
+    const def = { nodeId: 'cls', filePath: 'test.dart', type: 'Class' as const };
+    Object.assign(f.scopes[0], { bindings: new Map([['items', [{ def, origin: 'local' }]]]) });
+    let accept = true;
+    const options = { classCandidateFilter: () => accept };
+    withCachedNameLookups(f.indexes, () => {
+      expect(lookupNameClaim('scope1', 'items', f.indexes).bindings).toHaveLength(1);
+      accept = false;
+      expect(lookupNameClaim('scope1', 'items', f.indexes, options).bindings).toHaveLength(0);
+      accept = true;
+      expect(lookupNameClaim('scope1', 'items', f.indexes, options).bindings).toHaveLength(1);
+    });
+  });
+
   it('does not rescan every empty sibling closure for each call', () => {
     const measure = (count: number, run: Run) => {
       const f = fixture(count);
@@ -249,7 +324,9 @@ describe('read-only name lookup navigation', () => {
       ).toBe(true);
       return f.reads();
     };
-    for (const depth of [24, 96]) expect(measure(depth)).toBe(5 * depth + 1);
+    // Repeated requests for the same claim at a site no longer reread the
+    // outer binder. Keep the exact read count pinned at both depths.
+    for (const depth of [24, 96]) expect(measure(depth)).toBe(3 * depth + 1);
   });
 
   it('scales linearly when every nested closure reads an outer binder', () => {
@@ -267,6 +344,64 @@ describe('read-only name lookup navigation', () => {
       expect(measure(depth, withoutCache)).toBe((depth * (depth + 3)) / 2);
       expect(measure(depth, withCachedNameLookups)).toBe(2 * depth + 1);
     }
+  });
+
+  it('walks nested scopes once for an outer name even with unrelated claims and imports', () => {
+    for (const depth of [24, 96]) {
+      const f = fixture(depth);
+      for (const scope of f.scopes.slice(1)) {
+        const alias: ImportEdge = {
+          kind: 'named',
+          localName: 'other',
+          targetFile: 'other.dart',
+          targetExportedName: 'x',
+        };
+        Object.assign(scope, {
+          nameClaims: [{ name: 'local', kind: 'blocked', range: scope.range }],
+          imports: [alias],
+        });
+        f.imports.set(scope.id, [{ ...alias, localName: 'finalized' }]);
+      }
+      withCachedNameLookups(f.indexes, () => {
+        for (let i = depth; i > 0; i--) {
+          expect(lookupNameClaim(`scope${i}`, 'items', f.indexes).scope?.id).toBe('scope0');
+        }
+      });
+      expect(f.reads()).toBeLessThanOrEqual(2 * depth + 1);
+    }
+  });
+
+  it('leaves the lookup at its original scope when the skipped path contains a cycle', () => {
+    const f = fixture(3);
+    Object.assign(f.scopes[1], { parent: 'scope2' });
+    withCachedNameLookups(f.indexes, () => {
+      expect(cachedNameLookupStart('scope3', 'items', f.indexes)).toBe('scope3');
+      expect(lookupNameClaim('scope3', 'items', f.indexes).status).toBe('blocked');
+    });
+  });
+
+  it('preserves names visible in only one of the raw and finalized import lists', () => {
+    const f = fixture(8);
+    const mid = f.scopes[4]!;
+    const raw: ImportEdge = {
+      kind: 'namespace',
+      localName: 'raw',
+      targetFile: 'raw.dart',
+      targetExportedName: '*',
+    };
+    Object.assign(mid, { imports: [raw] });
+    f.imports.set(mid.id, [{ ...raw, localName: 'finalized', targetFile: 'final.dart' }]);
+    withCachedNameLookups(f.indexes, () => {
+      for (const name of ['raw', 'finalized']) {
+        const start = cachedNameLookupStart('scope8', name, f.indexes);
+        expect(lookupLexicalName(start, name, { scopes: f.indexes.scopeTree }).scope?.id).toBe(
+          name === 'raw' ? mid.id : undefined,
+        );
+        expect(lookupNameClaim('scope8', name, f.indexes).scope?.id).toBe(
+          name === 'finalized' ? mid.id : undefined,
+        );
+      }
+    });
   });
 
   it('stops adding shortcuts at the entry cap and walks the remaining names', () => {
