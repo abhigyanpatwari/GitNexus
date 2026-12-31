@@ -284,6 +284,15 @@ describe('parser identity across real analysis processes', () => {
   it('invalidates source edits before rebuild, rebuilt worker facts, and compiled shared inputs', async () => {
     const f = await fixture();
     try {
+      const rebuild = () =>
+        execFileSync(process.execPath, ['scripts/build.js'], {
+          cwd: f.runtime,
+          stdio: 'pipe',
+          timeout: 120_000,
+        });
+      // TypeScript can emit different declaration imports after a move.
+      // Build the baseline and both revisions in the same runtime directory.
+      rebuild();
       const cold = await f.run();
       expect(cold.error).toBeUndefined();
       expect(cold.reparsed).toBeGreaterThan(0);
@@ -307,12 +316,6 @@ describe('parser identity across real analysis processes', () => {
       // Source edits invalidate immediately; they do not compile the worker.
       expect(oldWorker.facts).toEqual(cold.facts);
 
-      const rebuild = () =>
-        execFileSync(process.execPath, ['scripts/build.js'], {
-          cwd: f.runtime,
-          stdio: 'pipe',
-          timeout: 120_000,
-        });
       rebuild();
       const rebuilt = await f.run();
       expect(rebuilt.error).toBeUndefined();
