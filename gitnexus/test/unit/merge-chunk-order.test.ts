@@ -49,6 +49,7 @@ const LIST_KEYS = [
   'toolDefs',
   'viewRenderCalls',
   'ormQueries',
+  'ormFileFacts',
   'fileScopeBindings',
   'parsedFiles',
 ] as const;
@@ -224,6 +225,7 @@ function workerResult(...files: FileParse[]): ParseWorkerResult {
     toolDefs: list('toolDefs'),
     viewRenderCalls: list('viewRenderCalls'),
     ormQueries: list('ormQueries'),
+    ormFileFacts: list('ormFileFacts'),
     constructorBindings: [],
     fileScopeBindings: list('fileScopeBindings'),
     parsedFiles: list('parsedFiles'),

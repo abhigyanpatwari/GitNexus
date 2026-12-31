@@ -76,6 +76,10 @@ export const mergeResult = (target: ParseWorkerResult, src: ParseWorkerResult): 
     appendAll(target.viewRenderCalls, src.viewRenderCalls);
   }
   appendAll(target.ormQueries, src.ormQueries);
+  if (src.ormFileFacts) {
+    target.ormFileFacts ??= [];
+    appendAll(target.ormFileFacts, src.ormFileFacts);
+  }
   appendAll(target.constructorBindings, src.constructorBindings);
   appendAll(target.fileScopeBindings, src.fileScopeBindings);
   appendAll(target.parsedFiles, src.parsedFiles);

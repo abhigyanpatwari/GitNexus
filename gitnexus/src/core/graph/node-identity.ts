@@ -2,6 +2,9 @@
 // lone surrogates while preserving valid supplementary code points.
 const INVALID_ID_CHARACTER = /[\x00-\x08\x0B-\x1F\x7F\uD800-\uDFFF\uFFFE\uFFFF]/u;
 
+export const hasInvalidGraphNodeIdChar = (value: string): boolean =>
+  INVALID_ID_CHARACTER.test(value);
+
 /** Identity columns must survive CSV encoding and address exactly one node. */
 export function assertValidGraphNodeId(
   id: unknown,

@@ -49,19 +49,24 @@ function processORMQueries(
   let edgesCreated = 0;
 
   for (const q of queries) {
-    const modelKey = `${q.orm}:${q.model}`;
+    const identityForGraph = q.ormTargetKey ?? q.model;
+    const modelKey = `${q.orm}:${identityForGraph}`;
     let modelNodeId = modelNodes.get(modelKey);
     if (!modelNodeId) {
-      const candidateIds = [
-        generateId('Class', `${q.model}`),
-        generateId('Interface', `${q.model}`),
-        generateId('CodeElement', `${q.model}`),
-      ];
+      const candidateIds = q.ormTargetKey
+        ? [generateId('CodeElement', `${q.orm}:${identityForGraph}`)]
+        : [
+            generateId('Class', `${q.model}`),
+            generateId('Interface', `${q.model}`),
+            generateId('CodeElement', `${identityForGraph}`),
+            generateId('CodeElement', `${q.orm}:${identityForGraph}`),
+            generateId('CodeElement', `${q.orm}:${q.model}`),
+          ];
       const existing = candidateIds.find((id) => graph.getNode(id));
       if (existing) {
         modelNodeId = existing;
       } else {
-        modelNodeId = generateId('CodeElement', `${q.orm}:${q.model}`);
+        modelNodeId = generateId('CodeElement', `${q.orm}:${identityForGraph}`);
         graph.addNode({
           id: modelNodeId,
           label: 'CodeElement',
