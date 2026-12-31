@@ -4,7 +4,15 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { afterEach, expect, it, vi } from 'vitest';
 
-const mocks = vi.hoisted(() => ({ analyze: vi.fn(), mayEmbed: vi.fn(async () => false) }));
+const mocks = vi.hoisted(() => ({
+  analyze: vi.fn(),
+  mayEmbed: vi.fn(async () => false),
+  readHeadIdentity: vi.fn<(repo: string, signal: AbortSignal) => Promise<string | null>>(),
+}));
+vi.mock('../../src/storage/git.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/storage/git.js')>()),
+  readHeadIdentity: mocks.readHeadIdentity,
+}));
 vi.mock('../../src/cli/analyze.js', () => ({
   ensureHeap: vi.fn(async () => false),
   usesManualAnalysisHeap: () => false,
@@ -28,9 +36,10 @@ afterEach(() => {
   mocks.analyze.mockReset();
   mocks.mayEmbed.mockReset();
   mocks.mayEmbed.mockResolvedValue(false);
+  mocks.readHeadIdentity.mockReset();
 });
 
-it.each(['preflight', 'analysis'] as const)(
+it.each(['preflight', 'first HEAD read', 'analysis'] as const)(
   'consumes supervisor cancellation during %s and waits for active work',
   async (phase) => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-watch-cancel-'));
@@ -50,6 +59,13 @@ it.each(['preflight', 'analysis'] as const)(
         await held;
         return false;
       });
+    mocks.readHeadIdentity.mockResolvedValue('commit');
+    if (phase === 'first HEAD read')
+      mocks.readHeadIdentity.mockImplementationOnce(async (_repo, signal) => {
+        await new Promise((resolve) => signal.addEventListener('abort', resolve));
+        await held;
+        return null;
+      });
     mocks.analyze.mockImplementation(async () => {
       await held;
       return { alreadyUpToDate: true };
@@ -63,7 +79,13 @@ it.each(['preflight', 'analysis'] as const)(
     });
     try {
       await vi.waitFor(() =>
-        expect(phase === 'preflight' ? mocks.mayEmbed : mocks.analyze).toHaveBeenCalled(),
+        expect(
+          {
+            preflight: mocks.mayEmbed,
+            'first HEAD read': mocks.readHeadIdentity,
+            analysis: mocks.analyze,
+          }[phase],
+        ).toHaveBeenCalled(),
       );
       const control = process
         .listeners('message')
@@ -75,7 +97,7 @@ it.each(['preflight', 'analysis'] as const)(
       finish();
       await run;
       expect(process.listeners('message')).not.toContain(control);
-      expect(mocks.analyze).toHaveBeenCalledTimes(phase === 'preflight' ? 0 : 1);
+      expect(mocks.analyze).toHaveBeenCalledTimes(phase === 'analysis' ? 1 : 0);
     } finally {
       finish();
       await run;

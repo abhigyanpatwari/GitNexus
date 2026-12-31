@@ -44,7 +44,7 @@ it('reads HEAD before the first refresh, so a commit during it is noticed', asyn
 });
 
 it('refreshes when a branch without a commit is seen after a failed first look', async () => {
-  mocks.readHeadIdentity.mockResolvedValueOnce(null).mockResolvedValue('');
+  mocks.readHeadIdentity.mockResolvedValueOnce(null).mockResolvedValue('refs/heads/main\n');
   const refresh = vi.fn(async () => {});
   const loop = await startWatchFileLoop(repo, 10, refresh, () => {});
   try {

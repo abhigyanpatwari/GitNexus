@@ -338,6 +338,8 @@ export async function startWatchFileLoop(
   externalConfigPath?: string,
   /** Use the same Git ignore policy for filtering paths and reloading controls. */
   noGitignore = Boolean(process.env.GITNEXUS_NO_GITIGNORE),
+  /** Cancels the start: the first refresh does not run. The caller still closes the loop. */
+  startSignal?: AbortSignal,
 ): Promise<WatchFileLoop> {
   const watch = await loadWatch();
   const isIgnoreControl = (filePath: string) => isIgnoreControlPath(filePath, noGitignore);
@@ -469,6 +471,7 @@ export async function startWatchFileLoop(
   let head: string | null | undefined;
   let headTimer: NodeJS.Timeout | undefined;
   const headAbort = new AbortController();
+  startSignal?.addEventListener('abort', () => headAbort.abort(), { once: true });
   const pollHead = async (): Promise<void> => {
     const current = await readHeadIdentity(repoPath, headAbort.signal);
     if (closed) return;
@@ -530,7 +533,7 @@ export async function startWatchFileLoop(
     await waitUntilReady(watcher);
     // Before the first refresh, or a commit during it would go unnoticed.
     await firstPoll;
-    await queue.runInitial();
+    if (!startSignal?.aborted) await queue.runInitial();
   } catch (error) {
     await closeAll();
     throw error;
@@ -549,10 +552,10 @@ export async function watchCommandWithRunnerIdentity(
 ): Promise<void> {
   const priorMainHeap = process.env.GITNEXUS_ANALYSIS_MAIN_HEAP_MB;
   const priorSupervisor = process.env.GITNEXUS_ANALYSIS_SUPERVISOR_BYTES;
-  let cancelled = false;
+  const cancellation = new AbortController();
   let stopWatching: (() => void) | undefined;
   const cancel = () => {
-    cancelled = true;
+    cancellation.abort();
     stopWatching?.();
   };
   const onControlMessage = (message: unknown) => {
@@ -597,7 +600,7 @@ export async function watchCommandWithRunnerIdentity(
             ? analysisSupervisorReservation()
             : Number(process.env.GITNEXUS_ANALYSIS_SUPERVISOR_BYTES),
       });
-      if (cancelled) return;
+      if (cancellation.signal.aborted) return;
       process.env.GITNEXUS_ANALYSIS_MAIN_HEAP_MB = String(admission.mainHeapMb);
       process.env.GITNEXUS_ANALYSIS_SUPERVISOR_BYTES = String(admission.supervisorBytes);
       if (
@@ -651,7 +654,7 @@ export async function watchCommandWithRunnerIdentity(
         return;
       }
 
-      if (cancelled) return;
+      if (cancellation.signal.aborted) return;
       const stopped = new Promise<void>((resolve) => {
         stopWatching = resolve;
       });
@@ -750,6 +753,8 @@ export async function watchCommandWithRunnerIdentity(
               stopWatching();
             },
             process.env[GITNEXUS_RC_ENV]?.trim() || undefined,
+            undefined,
+            cancellation.signal,
           );
         } catch (error) {
           cliError(

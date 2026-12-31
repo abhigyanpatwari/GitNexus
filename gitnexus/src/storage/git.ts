@@ -435,9 +435,9 @@ export const getCurrentCommit = (repoPath: string): string => {
 };
 
 /**
- * Commit and branch of `HEAD` as one value, to notice when either changes. Empty
- * when the branch has no commit yet, and `null` when Git fails, takes too long or
- * is canceled through `signal`. Does not block.
+ * Commit and branch of `HEAD` as one value, to notice when either changes. Only
+ * the branch when it has no commit yet, and `null` when Git fails, takes too long
+ * or is canceled through `signal`. Does not block.
  */
 export const readHeadIdentity = async (
   repoPath: string,
@@ -452,9 +452,14 @@ export const readHeadIdentity = async (
     return (await git('rev-parse', 'HEAD', '--abbrev-ref', 'HEAD')).stdout;
   } catch {
     // Exit code 1 means that there is no commit. Other failures have other codes.
-    return git('rev-parse', '-q', '--verify', 'HEAD').then(
+    const noCommit = await git('rev-parse', '-q', '--verify', 'HEAD').then(
+      () => false,
+      (error: { code?: unknown }) => error.code === 1,
+    );
+    if (!noCommit) return null;
+    return git('symbolic-ref', 'HEAD').then(
+      ({ stdout }) => stdout,
       () => null,
-      (error: { code?: unknown }) => (error.code === 1 ? '' : null),
     );
   }
 };
