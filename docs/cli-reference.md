@@ -227,6 +227,7 @@ gitnexus group add <group> <groupPath> <registryName>  # Add a repo. <groupPath>
                                                        # (e.g. hr/hiring/backend); <registryName> is the
                                                        # repo's name from the registry (see `gitnexus list`)
 gitnexus group remove <group> <groupPath>              # Remove a repo by its hierarchy path
+                                                       # If removal would break links or socketio_servers, update group.yaml first.
 gitnexus group list [name]                             # List groups, or show one group's config
 gitnexus group sync <name>                             # Extract contracts and match across repos/services
 gitnexus group contracts <name>                        # Inspect extracted contracts and cross-links
