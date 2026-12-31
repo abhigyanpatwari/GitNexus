@@ -1308,7 +1308,9 @@ function resolvePosixAnalyzePath(
       : onRefusal(`Directory changed while resolving path: ${display}`);
 
   let physical: Buffer | undefined;
-  try {
+  // An unrepresentable path can still have a usable fallback. A directory
+  // mismatch returns null and must stop resolution instead.
+  const preferredPath = (): string | null | undefined => {
     if (lastParent >= 0) {
       // A symlink before .. can change the destination. Keep the caller's
       // alias only when folding .. still reaches the same directory.
@@ -1320,13 +1322,18 @@ function resolvePosixAnalyzePath(
       const parent = realpathSync.native(prefix, 'buffer');
       if (isUtf8(parent))
         return verified(path.join(parent.toString(), parts.slice(lastParent + 1).join('/')));
-    } else if (lossyCwd) {
-      // A relative symlink may escape to a path representable as UTF-8.
-      physical = physicalAnalyzePath(target);
-      if (isUtf8(physical)) return verified(physical.toString());
-    } else {
-      return verified(path.resolve(cwd ?? '/', target));
+      return;
     }
+    if (!lossyCwd) return verified(path.resolve(cwd ?? '/', target));
+
+    // A relative symlink may escape to a path representable as UTF-8.
+    physical = physicalAnalyzePath(target);
+    if (isUtf8(physical)) return verified(physical.toString());
+  };
+
+  try {
+    const preferred = preferredPath();
+    if (preferred !== undefined) return preferred;
   } catch (error) {
     if (!canRetryAnalyzePath(input, error)) throw error;
   }
