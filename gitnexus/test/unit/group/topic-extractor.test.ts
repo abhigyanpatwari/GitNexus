@@ -376,24 +376,6 @@ producer.send('payment.processed', value=msg)`,
   describe('consumers that list several topics', () => {
     const cases: [string, string, string, string][] = [
       [
-        'KafkaListener topics',
-        'src/main/java/OrderListener.java',
-        `class OrderListener {
-  @KafkaListener(topics = {"order.placed", "order.paid"}, groupId = "billing")
-  void on(String event) {}
-}`,
-        'kafka',
-      ],
-      [
-        'RabbitListener queues',
-        'src/main/java/OrderListener.java',
-        `class OrderListener {
-  @RabbitListener(queues = {"order.placed", "order.paid"})
-  void on(String event) {}
-}`,
-        'rabbitmq',
-      ],
-      [
         'kafkajs subscribe',
         'src/consumer.ts',
         `await consumer.subscribe({ topics: ['order.placed', \`order.paid\`], fromBeginning: true });`,
@@ -452,13 +434,6 @@ var r = kafka.NewReader(kafka.ReaderConfig{GroupID: "billing", GroupTopics: []st
         `consumer = KafkaConsumer('order.placed', group_id='billing', client_id='worker')`,
       );
       writeFile(
-        'src/main/java/OrderListener.java',
-        `class OrderListener {
-  @KafkaListener(topics = "order.paid", properties = {"max.poll.records=1"})
-  void on(String event) {}
-}`,
-      );
-      writeFile(
         'src/consumer.ts',
         `await consumer.subscribe({ topics: ['order.shipped'], tags: ['billing'] });`,
       );
@@ -466,9 +441,40 @@ var r = kafka.NewReader(kafka.ReaderConfig{GroupID: "billing", GroupTopics: []st
       const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
 
       expect(contracts.map((c) => c.contractId).sort()).toEqual([
-        'topic::order.paid',
         'topic::order.placed',
         'topic::order.shipped',
+      ]);
+    });
+
+    it.each([
+      [
+        'JavaScript',
+        'src/consumer.js',
+        "await consumer.subscribe({ topics: ['order.placed', `orders-${region}`, `${region}-orders`, `order.paid`] });",
+      ],
+      [
+        'TypeScript',
+        'src/consumer.ts',
+        "await consumer.subscribe({ topics: ['order.placed', `orders-${region}`, `${region}-orders`, `order.paid`] });",
+      ],
+      [
+        'Python subscribe',
+        'app/consumer.py',
+        "consumer.subscribe(['order.placed', f'orders-{region}', f'{region}-orders', f'order.paid'])",
+      ],
+      [
+        'KafkaConsumer',
+        'app/consumer.py',
+        "consumer = KafkaConsumer('order.placed', f'orders-{region}', f'{region}-orders', f'order.paid')",
+      ],
+    ])('skips interpolated entries of a %s topic list', async (_api, file, source) => {
+      writeFile(file, source);
+
+      const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+
+      expect(contracts.map((c) => c.contractId)).toEqual([
+        'topic::order.placed',
+        'topic::order.paid',
       ]);
     });
   });

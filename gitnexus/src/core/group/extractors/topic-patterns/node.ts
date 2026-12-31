@@ -82,7 +82,7 @@ const NODE_TOPIC_PATTERNS: PatternSpec<TopicMeta>[] = [
           (object
             (pair
               key: (property_identifier) @key (#eq? @key "topics")
-              value: (array [(string) (template_string)] @value)))))
+              value: (array [(string) (template_string . (string_fragment) .)] @value)))))
     `,
   },
   {

@@ -2,6 +2,9 @@ import Python from 'tree-sitter-python';
 import { compilePatterns, type LanguagePatterns } from '../tree-sitter-scanner.js';
 import type { TopicMeta } from './types.js';
 
+/** A string without `{…}` fields: the name in an f-string that has them is only known at run time. */
+const STATIC_STRING = '(string (string_start) . (string_content) . (string_end))';
+
 /**
  * Python topic extraction patterns.
  *
@@ -31,7 +34,7 @@ const PYTHON_TOPIC_SPEC: LanguagePatterns<TopicMeta> = {
       query: `
         (call
           function: (identifier) @func (#eq? @func "KafkaConsumer")
-          arguments: (argument_list (string) @value))
+          arguments: (argument_list ${STATIC_STRING} @value))
       `,
     },
     {
@@ -46,7 +49,7 @@ const PYTHON_TOPIC_SPEC: LanguagePatterns<TopicMeta> = {
           function: (attribute
             object: (identifier) @obj (#eq? @obj "consumer")
             attribute: (identifier) @method (#eq? @method "subscribe"))
-          arguments: (argument_list . (list (string) @value)))
+          arguments: (argument_list . (list ${STATIC_STRING} @value)))
       `,
     },
     {
