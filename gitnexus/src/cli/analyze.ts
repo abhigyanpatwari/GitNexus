@@ -1136,7 +1136,11 @@ export async function analyzeOrWatchCommandWithRunnerIdentity(
   options: AnalyzeOptions = {},
 ): Promise<void> {
   if (options.watch) {
-    const target = await resolveAnalyzePath(inputPath);
+    const target = await resolveAnalyzePath(inputPath, (message) => {
+      cliError(`  ${message}`);
+      process.exitCode = 1;
+      return null;
+    });
     if (target === null) return;
     const { watchCommandWithRunnerIdentity } = await import('./analyze-watch.js');
     // Watch always requires Git. Let it report a missing repository at the pinned cwd.
@@ -1155,7 +1159,7 @@ function refuse(message: string): null {
 
 const isDot = (part: string) => part === '.' || part === '..';
 
-function resolveWindowsAnalyzePath(inputPath: string): string | null {
+function resolveWindowsAnalyzePath(inputPath: string, onRefusal: typeof refuse): string | null {
   if (!/^[\\/]{2}/.test(inputPath)) return path.resolve(inputPath);
   // Check the root before Win32 can turn \\host into a local path or
   // collapse empty components in a UNC share or device prefix.
@@ -1164,7 +1168,7 @@ function resolveWindowsAnalyzePath(inputPath: string): string | null {
   // Only the literal \\?\ prefix disables Win32 slash and dot normalization.
   const literal = inputPath.startsWith('\\\\?\\');
   if (literal && (hasDots || inputPath.includes('/')))
-    return refuse(`Cannot use /, . or .. in a Windows namespace path: ${inputPath}`);
+    return onRefusal(`Cannot use /, . or .. in a Windows namespace path: ${inputPath}`);
 
   const device = host === '?' || host === '.';
   const unc = !device || parts[0]?.toUpperCase() === 'UNC';
@@ -1172,11 +1176,11 @@ function resolveWindowsAnalyzePath(inputPath: string): string | null {
     const server = device ? parts[1] : host;
     const share = device ? parts[2] : parts[0];
     if (!server || !share || isDot(server) || isDot(share))
-      return refuse(`Not a directory: ${inputPath}`);
+      return onRefusal(`Not a directory: ${inputPath}`);
     if (!device) return path.resolve(inputPath);
   }
 
-  return resolveWindowsDevicePath(inputPath, parts, { unc, literal, hasDots });
+  return resolveWindowsDevicePath(inputPath, parts, { unc, literal, hasDots }, onRefusal);
 }
 
 // A named DOS device may point to a directory. Require a target after GLOBALROOT.
@@ -1193,6 +1197,7 @@ function resolveWindowsDevicePath(
   inputPath: string,
   parts: string[],
   { unc, literal, hasDots }: { unc: boolean; literal: boolean; hasDots: boolean },
+  onRefusal: typeof refuse,
 ): string | null {
   const drive = /^[a-z]:$/i.test(parts[0]);
   const deviceVolume =
@@ -1201,13 +1206,13 @@ function resolveWindowsDevicePath(
     !!parts[2] &&
     !isDot(parts[2]);
   if (!drive && !unc && !deviceVolume && !validWindowsDeviceName(parts))
-    return refuse(`Not a directory: ${inputPath}`);
+    return onRefusal(`Not a directory: ${inputPath}`);
 
   // \\.\C: opens the volume. \\.\C:\ names its root. Node can strip that
   // separator even in toNamespacedPath, so pass drive roots on as C:\.
   const volume = parts.splice(0, unc || deviceVolume ? 3 : 1);
   if (!unc && !deviceVolume && !parts.some(Boolean)) {
-    if (!parts.length) return refuse(`Not a directory: ${inputPath}`);
+    if (!parts.length) return onRefusal(`Not a directory: ${inputPath}`);
     if (drive) return volume[0] + '\\';
     return '\\\\' + inputPath[2] + '\\' + volume[0] + '\\';
   }
@@ -1242,8 +1247,9 @@ function posixAnalyzePath(target: string) {
 type PosixAnalyzePath = ReturnType<typeof posixAnalyzePath>;
 
 function sameAnalyzeDirectory(directory: string, stat: BigIntStats): boolean {
-  // Looking up . checks traversal with the indexer's effective permissions.
-  const candidate = statSync(directory + '/.', { bigint: true });
+  // Check traversal without opening .git. Use a suffix as long as "/.git" so
+  // ENAMETOOLONG triggers a fallback here, before Git discovery can hide it.
+  const candidate = statSync(directory + '/././', { bigint: true });
   return stat.dev === candidate.dev && stat.ino === candidate.ino;
 }
 
@@ -1274,8 +1280,7 @@ function physicalAnalyzePath(target: string): Buffer {
 }
 
 function matchingAnalyzeAlias(input: PosixAnalyzePath, stat: BigIntStats): string | undefined {
-  const { target, relative, cwd, lastParent, lossyCwd } = input;
-  if (lastParent < 0 && !lossyCwd) return;
+  const { target, relative, cwd } = input;
   // Expanding a symlink can exceed PATH_MAX or reveal a non-UTF-8 parent.
   // Accept a folded .. or decoded cwd only if it reaches the same directory.
   try {
@@ -1291,17 +1296,26 @@ function canRetryAnalyzePath(input: PosixAnalyzePath, error: unknown): boolean {
   return (input.relative || input.lastParent >= 0) && analyzePathDenied(error);
 }
 
-function resolvePosixAnalyzePath(input: PosixAnalyzePath, stat: BigIntStats): string | null {
+function resolvePosixAnalyzePath(
+  input: PosixAnalyzePath,
+  stat: BigIntStats,
+  onRefusal: typeof refuse,
+): string | null {
   const { target, display, parts, lastParent, cwd, lossyCwd } = input;
   const verified = (directory: string) =>
     sameAnalyzeDirectory(directory, stat)
       ? directory
-      : refuse(`Directory changed while resolving path: ${display}`);
+      : onRefusal(`Directory changed while resolving path: ${display}`);
 
   let physical: Buffer | undefined;
   try {
-    // Resolve through the final .. only, preserving a trailing symlink.
     if (lastParent >= 0) {
+      // A symlink before .. can change the destination. Keep the caller's
+      // alias only when folding .. still reaches the same directory.
+      const alias = matchingAnalyzeAlias(input, stat);
+      if (alias) return alias;
+
+      // Resolve through the final .. only, preserving a trailing symlink.
       const prefix = parts.slice(0, lastParent + 1).join('/');
       const parent = realpathSync.native(prefix, 'buffer');
       if (isUtf8(parent))
@@ -1317,12 +1331,14 @@ function resolvePosixAnalyzePath(input: PosixAnalyzePath, stat: BigIntStats): st
     if (!canRetryAnalyzePath(input, error)) throw error;
   }
 
-  const alias = matchingAnalyzeAlias(input, stat);
-  if (alias) return alias;
+  if (lossyCwd) {
+    const alias = matchingAnalyzeAlias(input, stat);
+    if (alias) return alias;
+  }
   physical ??= physicalAnalyzePath(target);
   if (!isUtf8(physical)) {
     const origin = lossyCwd ? 'working directory' : 'resolved parent';
-    return refuse(`Cannot access path (${origin} is not valid UTF-8): ${display}`);
+    return onRefusal(`Cannot access path (${origin} is not valid UTF-8): ${display}`);
   }
   return verified(physical.toString());
 }
@@ -1333,7 +1349,10 @@ async function checkReadableDirectory(target: string): Promise<void> {
   await directory.close();
 }
 
-async function checkPosixAnalyzeDirectory(input: PosixAnalyzePath): Promise<string | null> {
+async function checkPosixAnalyzeDirectory(
+  input: PosixAnalyzePath,
+  onRefusal: typeof refuse,
+): Promise<string | null> {
   const { target, relative, display } = input;
   // Finish relative POSIX lookups before yielding to a caller that can chdir.
   // Prepending cwd could exceed PATH_MAX, and normalizing could hide missing/..
@@ -1341,36 +1360,44 @@ async function checkPosixAnalyzeDirectory(input: PosixAnalyzePath): Promise<stri
   const stat = relative
     ? statSync(target, { bigint: true })
     : await fs.stat(target, { bigint: true });
-  if (!stat.isDirectory()) return refuse(`Not a directory: ${display}`);
+  if (!stat.isDirectory()) return onRefusal(`Not a directory: ${display}`);
   if (relative) opendirSync(target).closeSync();
   else await checkReadableDirectory(target);
-  return resolvePosixAnalyzePath(input, stat);
+  return resolvePosixAnalyzePath(input, stat, onRefusal);
 }
 
-function refuseAnalyzePathError(error: unknown, target: string, display: string): null {
+function refuseAnalyzePathError(
+  error: unknown,
+  target: string,
+  display: string,
+  onRefusal: typeof refuse,
+): null {
   const code = (error as NodeJS.ErrnoException).code;
   // A trailing slash asks stat to require a directory, even for an existing file.
-  if (code === 'ENOTDIR' && target.endsWith('/')) return refuse(`Not a directory: ${target}`);
+  if (code === 'ENOTDIR' && target.endsWith('/')) return onRefusal(`Not a directory: ${target}`);
   const problem =
     code === 'ENOENT' || code === 'ENOTDIR'
       ? 'Path does not exist'
       : `Cannot access path (${code ?? (error as Error).message})`;
-  return refuse(`${problem}: ${display}`);
+  return onRefusal(`${problem}: ${display}`);
 }
 
 // Pin an omitted path before yielding. Callers decide whether to discover a Git root.
-async function resolveAnalyzePath(inputPath?: string): Promise<string | null> {
-  if (inputPath === '') return refuse('Path must not be empty.');
+async function resolveAnalyzePath(
+  inputPath?: string,
+  onRefusal: typeof refuse = refuse,
+): Promise<string | null> {
+  if (inputPath === '') return onRefusal('Path must not be empty.');
   let target = inputPath ?? '.';
   let display = target;
   try {
     if (process.platform === 'win32') {
       if (inputPath === undefined) return process.cwd();
-      const resolved = resolveWindowsAnalyzePath(target);
+      const resolved = resolveWindowsAnalyzePath(target, onRefusal);
       if (resolved === null) return null;
       target = resolved;
       display = resolved;
-      if (!(await fs.stat(resolved)).isDirectory()) return refuse(`Not a directory: ${display}`);
+      if (!(await fs.stat(resolved)).isDirectory()) return onRefusal(`Not a directory: ${display}`);
       await checkReadableDirectory(resolved);
       return resolved;
     }
@@ -1378,9 +1405,9 @@ async function resolveAnalyzePath(inputPath?: string): Promise<string | null> {
     const input = posixAnalyzePath(target);
     display = input.display;
     if (inputPath === undefined && !input.lossyCwd) return input.cwd ?? process.cwd();
-    return await checkPosixAnalyzeDirectory(input);
+    return await checkPosixAnalyzeDirectory(input, onRefusal);
   } catch (error) {
-    return refuseAnalyzePathError(error, target, display);
+    return refuseAnalyzePathError(error, target, display, onRefusal);
   }
 }
 
