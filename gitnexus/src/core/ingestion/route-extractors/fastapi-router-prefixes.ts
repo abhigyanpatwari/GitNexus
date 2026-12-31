@@ -67,8 +67,8 @@ export function mergeMountPrefixes(
  * routers it includes, and resolution is per file rather than per variable:
  * `api_router = APIRouter(); api_router.include_router(x.router)` does not
  * pass through, and a prefixed `api_router.include_router(...)` is treated
- * as a root mount. A router that one app serves both with and without a prefix,
- * directly or through other routers, also gets an empty prefix. Any other
+ * as a root mount. A router that the apps of one file serve both with and without
+ * a prefix, directly or through other routers, also gets an empty prefix. Any other
  * unprefixed include only lets an `APIRouter(prefix=...)` reach the children.
  */
 export function resolveFastAPIRouterPrefixes(
@@ -112,7 +112,8 @@ export function resolveFastAPIRouterPrefixes(
     { target: string; prefix: string; include: ExtractedRouterInclude }[]
   >();
   const bareMounts = new Set<string>();
-  // Direct mounts, grouped by the file's live apps or by any one other host.
+  // Direct mounts by host. All `FastAPI()` apps of a file are one group on purpose:
+  // each may be live, so a path that only one of them serves is kept.
   const mountsByHost = new Map<string, { file: string; prefixed: boolean }[]>();
 
   for (const inc of includes) {
@@ -148,9 +149,9 @@ export function resolveFastAPIRouterPrefixes(
     }
   }
 
-  // A router that the same host serves both with and without a prefix keeps both
-  // paths: record the bare one as an empty prefix. A bare mount on another host,
-  // often a test app, still gives way to the prefixed one.
+  // A router that one group serves both with and without a prefix keeps both
+  // paths: record the bare one as an empty prefix. A bare mount in another group,
+  // such as a test app in another file, still gives way to the prefixed one.
   // Hosts with the same mounts, such as many test apps, need only one walk.
   const distinctMounts = new Map(
     [...mountsByHost.values()].map((mounts) => [
