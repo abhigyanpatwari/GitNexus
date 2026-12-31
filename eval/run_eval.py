@@ -397,6 +397,10 @@ def matrix(
     if any(not name for name in models):
         raise typer.BadParameter("Empty model name in list", param_hint="--models")
 
+    # Each pair owns one run directory and one entry in the matrix summary.
+    models = list(dict.fromkeys(models))
+    modes = list(dict.fromkeys(modes))
+
     output_dir = Path(output)
     instances = load_instances(subset, split, slice_spec, filter_spec)
 
