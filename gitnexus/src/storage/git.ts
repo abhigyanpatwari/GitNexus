@@ -434,6 +434,31 @@ export const getCurrentCommit = (repoPath: string): string => {
 };
 
 /**
+ * Files of which at least one changes when `HEAD` moves to another commit: the
+ * log of `HEAD`, or the table list of a repository that uses reftable. A linked
+ * worktree has its own. Any of them may be missing.
+ */
+export const getHeadChangeFiles = (repoPath: string): string[] => {
+  try {
+    return execFileSync(
+      'git',
+      ['rev-parse', '--git-path', 'logs/HEAD', '--git-path', 'reftable/tables.list'],
+      {
+        cwd: repoPath,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        windowsHide: true,
+        encoding: 'utf8',
+      },
+    )
+      .split('\n')
+      .filter(Boolean)
+      .map((file) => path.resolve(repoPath, file));
+  } catch {
+    return [];
+  }
+};
+
+/**
  * Remove `user[:password]@` userinfo from an http(s) URL.
  *
  * `git config remote.origin.url` returns whatever was configured, and the

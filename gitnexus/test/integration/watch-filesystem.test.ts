@@ -2,12 +2,13 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   EXTERNAL_CONFIG_WATCH_PATH,
   startWatchFileLoop,
   type WatchFileLoop,
 } from '../../src/cli/analyze-watch.js';
+import { WATCH_FULL_REFRESH_PATH } from '../../src/cli/watch-queue.js';
 import { cleanupTempDir } from '../helpers/test-db.js';
 import { linkTestFile } from '../helpers/file-symlink.js';
 
@@ -612,5 +613,56 @@ describe('watch filesystem integration', () => {
     await fs.writeFile(path.join(outside, 'unrelated.json'), '{"x": 1}\n', 'utf8');
     await new Promise((resolve) => setTimeout(resolve, 200));
     expect(batches.flat().filter((entry) => entry !== EXTERNAL_CONFIG_WATCH_PATH)).toEqual([]);
+  });
+
+  describe.each(['files', 'reftable'])('with the %s ref format', (refFormat) => {
+    // Older Git ignores the variable and uses files both times.
+    beforeEach(() => {
+      vi.stubEnv('GIT_DEFAULT_REF_FORMAT', refFormat);
+    });
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    it.each(['repository', 'linked worktree'])(
+      'refreshes when HEAD moves to another commit in a %s',
+      async (kind) => {
+        const main = await makeRepo();
+        const git = (cwd: string, ...args: string[]) =>
+          execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], {
+            cwd,
+            stdio: 'pipe',
+          });
+        const commit = (cwd: string, message: string) =>
+          git(cwd, 'commit', '-q', '--allow-empty', '-m', message);
+        let repo = main;
+        if (kind === 'linked worktree') {
+          commit(main, 'initial');
+          repo = path.join(
+            await fs.mkdtemp(path.join(os.tmpdir(), 'gitnexus-watch-wt-')),
+            'linked',
+          );
+          tempDirs.push(path.dirname(repo));
+          git(main, 'worktree', 'add', '-q', repo);
+        }
+        const { events, loop } = await observeModuleEvents(repo);
+
+        // The first commit of a new repository creates the log.
+        for (const message of ['one', 'two']) {
+          events.length = 0;
+          commit(repo, message);
+          await waitFor(() => events.includes(WATCH_FULL_REFRESH_PATH));
+          await settleWatch(loop);
+          expect(events).toEqual([WATCH_FULL_REFRESH_PATH]);
+        }
+
+        // The log changes here as well, but HEAD names the same commit.
+        events.length = 0;
+        git(repo, 'checkout', '-q', '-b', 'other');
+        await new Promise((resolve) => setTimeout(resolve, 1_500));
+        expect(events).toEqual([]);
+      },
+      60_000,
+    );
   });
 });

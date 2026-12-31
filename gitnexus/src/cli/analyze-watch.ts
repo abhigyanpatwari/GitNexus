@@ -12,7 +12,7 @@ import {
   type AnalyzeResult,
 } from '../core/run-analyze.js';
 import { isIndexLockGuardTimeout } from '../storage/index-lock.js';
-import { getGitRoot, hasGitDir } from '../storage/git.js';
+import { getCurrentCommit, getGitRoot, getHeadChangeFiles, hasGitDir } from '../storage/git.js';
 import type { AnalyzerRunnerIdentity } from '../storage/repo-manager.js';
 import { ANALYZE_STORAGE_REQUIREMENTS, requireStoragePath } from '../storage/storage-resolver.js';
 import { GITNEXUS_DIR } from '../storage/storage-constants.js';
@@ -44,6 +44,7 @@ import {
 } from './watch-queue.js';
 
 const DEFAULT_DEBOUNCE_MS = 300;
+const HEAD_POLL_MS = 500;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 const MAX_FILE_SIZE_KB = 32 * 1024;
 const TRANSIENT_WATCH_ERROR_CODES = new Set(['EACCES', 'ENOENT', 'ENOTDIR', 'EPERM']);
@@ -461,6 +462,21 @@ export async function startWatchFileLoop(
     queue.enqueue(EXTERNAL_CONFIG_WATCH_PATH);
   };
 
+  // A commit changes no source file, but the index records the commit it was
+  // built from and is reported as stale until that is updated.
+  const headFiles = getHeadChangeFiles(repoPath);
+  let head = getCurrentCommit(repoPath);
+  const headChanged = () => {
+    const current = getCurrentCommit(repoPath);
+    if (current === '' || current === head) return;
+    head = current;
+    queue.enqueue(WATCH_FULL_REFRESH_PATH);
+  };
+  const unwatchControlFiles = () => {
+    if (configPath) unwatchFile(configPath, configChanged);
+    for (const file of headFiles) unwatchFile(file, headChanged);
+  };
+
   // Chokidar emits `ready` once per instance and `add()` returns before the
   // rescan it starts has finished, with no signal for that completion. A file
   // an ignore-rule reload has just unignored is therefore still unregistered
@@ -496,12 +512,13 @@ export async function startWatchFileLoop(
 
   try {
     if (configPath) watchFile(configPath, { interval: 100 }, configChanged);
+    for (const file of headFiles) watchFile(file, { interval: HEAD_POLL_MS }, headChanged);
     await waitUntilReady(watcher);
     await queue.runInitial();
   } catch (error) {
     closed = true;
     await watcher.close();
-    if (configPath) unwatchFile(configPath, configChanged);
+    unwatchControlFiles();
     await queue.close();
     throw error;
   }
@@ -511,7 +528,7 @@ export async function startWatchFileLoop(
     close: async () => {
       closed = true;
       await watcher.close();
-      if (configPath) unwatchFile(configPath, configChanged);
+      unwatchControlFiles();
       await queue.close();
     },
   };
