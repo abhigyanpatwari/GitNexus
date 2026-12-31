@@ -81,7 +81,7 @@ function addHits(
 
 function namePriority(name: string, query: string): number {
   if (!query) return 0;
-  if (name === query || name === '`' + query + '`') return 2;
+  if (name === query || name === '`' + query + '`' || query === '`' + name + '`') return 2;
   // Prefer a complete multiword declaration over a single context word from its file.
   return Number(/\s/u.test(name) && (' ' + query + ' ').includes(' ' + name + ' '));
 }

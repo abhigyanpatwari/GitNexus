@@ -165,6 +165,7 @@ describe('compact query against indexed repositories', () => {
         'print.foo <- function(x, ...) x\n' +
         '`foo-bar` <- function(x) x\n',
     );
+    await write(noFts, 'docs/status.md', '# 404\n');
     initGitRepo(noFts);
     execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: noFts });
     commitAll(noFts, 'exact lookup fixture');
@@ -324,6 +325,13 @@ describe('compact query against indexed repositories', () => {
     ['Vector operator double() const', 'operator double() const', 'src/vector.cpp', 3],
     ['find operator, now', 'operator,', 'src/vector.cpp', 4],
     ['find print.foo', 'print.foo', 'src/helpers.R', 1],
+    ['find 404 section', '404', 'docs/status.md', 0],
+    [
+      'find operator new from one two three four five six seven eight',
+      'operator new',
+      'src/vector.cpp',
+      2,
+    ],
     ['find foo-bar', '`foo-bar`', 'src/helpers.R', 2],
     ['where is %+%, please', '`%+%`', 'src/helpers.R', 0],
     ['find `foo-bar`', '`foo-bar`', 'src/helpers.R', 2],

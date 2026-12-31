@@ -1,5 +1,5 @@
 export const COMPACT_CANDIDATE_LIMIT = 50;
-export const COMPACT_IDENTIFIER_LIMIT = 12;
+const COMPACT_IDENTIFIER_LIMIT = 12;
 
 export interface CompactQueryHit {
   id?: string;
@@ -41,7 +41,10 @@ function* identifierSpellings(text: string) {
   for (const raw of tokens) {
     const token = raw.replace(/\.$/u, '');
     const words = token.match(/[\p{L}_$][\p{L}\p{M}\p{N}_$]*/gu) ?? [];
-    if (words.length === 0) continue;
+    if (words.length === 0) {
+      if (/^\p{N}+$/u.test(token)) yield token;
+      continue;
+    }
     // A dotted name is also searchable by its components. Don't join two operands.
     const decorated = words.length === 1 && !/\p{N}/u.test(token.replace(words[0], ''));
     if (decorated || token.includes('.')) yield token;
@@ -83,10 +86,11 @@ function* symbolicSpellings(text: string) {
 function* compoundNames(text: string) {
   yield text;
   const parts = [...text.matchAll(/[^\s:]+/gu)];
-  // Try adjacent spans of two to four words, starting at the end of the query.
-  for (let end = parts.length - 1; end > 0; end--) {
-    const stop = parts[end].index + parts[end][0].length;
-    for (let start = end - 1; start >= Math.max(0, end - 3); start--) {
+  // Visit pairs throughout the query before trying longer names.
+  for (let width = 2; width <= 4; width++) {
+    for (let end = parts.length - 1; end >= width - 1; end--) {
+      const start = end - width + 1;
+      const stop = parts[end].index + parts[end][0].length;
       const phrase = text.slice(parts[start].index, stop);
       yield phrase;
       yield withoutDelimiters(phrase);
@@ -111,13 +115,13 @@ function selectIdentifiers(names: Set<string>): string[] {
     group.push(name);
   }
   const selected = takeFromBothEnds(distinctive, COMPACT_IDENTIFIER_LIMIT);
-  const remaining = COMPACT_IDENTIFIER_LIMIT - selected.length;
-  // Leave room for the whole query and short adjacent names even after a long preamble.
-  const reserved = Math.min(3, Math.floor(remaining / 2));
-  return selected.concat(takeFromBothEnds(plain, remaining - reserved));
+  return selected.concat(takeFromBothEnds(plain, COMPACT_IDENTIFIER_LIMIT - selected.length));
 }
 
-/** Spend the bounded exact lookup on identifiers first, then compound spellings. */
+/**
+ * Keep up to 12 individual spellings. Compound names share the same graph
+ * read, with at most one spelling per available row in the result budget.
+ */
 export function compactQueryIdentifiers(query: string): string[] {
   const text = query.slice(0, 4096).trim();
   const terms = new Set<string>();
@@ -128,7 +132,7 @@ export function compactQueryIdentifiers(query: string): string[] {
   }
   const names = new Set(selectIdentifiers(terms));
   for (const name of compoundNames(text)) {
-    if (names.size >= COMPACT_IDENTIFIER_LIMIT) break;
+    if (names.size >= COMPACT_CANDIDATE_LIMIT) break;
     if (name && name.length <= 128) names.add(name);
   }
   return [...names];
