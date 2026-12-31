@@ -121,7 +121,8 @@
     "lines_few": "{{count}} строки",
     "lines_many": "{{count}} строк",
     "lines_other": "{{count}} строк",
-    "codeNotAvailable": "Код недоступен в памяти для {{path}}"
+    "codeNotAvailable": "Код недоступен в памяти для {{path}}",
+    "sourceUnavailable": "Исходный код недоступен для этого индекса."
   },
   "canvas": {
     "viewModes": {
