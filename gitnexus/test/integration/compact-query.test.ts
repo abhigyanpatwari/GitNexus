@@ -152,7 +152,13 @@ describe('compact query against indexed repositories', () => {
       'struct Vector {\n' +
         '  Vector operator +(Vector rhs) const { return rhs; }\n' +
         '  void* operator new(unsigned long bytes) { return nullptr; }\n' +
+        '  operator double() const { return 1.0; }\n' +
         '};\n',
+    );
+    await write(
+      noFts,
+      'src/helpers.R',
+      '`%+%` <- function(a, b) a + b\nprint.foo <- function(x, ...) x\n',
     );
     initGitRepo(noFts);
     execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: noFts });
@@ -305,12 +311,27 @@ describe('compact query against indexed repositories', () => {
     );
   });
 
-  it.each(['operator +', 'operator new'])('finds %s without keyword search', async (name) => {
-    const { result } = await backend.queryCompact({ repo: noFts, search_query: name });
-    expect(result.compactCandidates?.exactSymbols).toContainEqual(
-      expect.objectContaining({ name, filePath: 'src/vector.cpp' }),
-    );
-  });
+  it.each([
+    ['operator +', 'operator +', 'src/vector.cpp', 1],
+    ['operator new', 'operator new', 'src/vector.cpp', 2],
+    ['Vector operator +', 'operator +', 'src/vector.cpp', 1],
+    ['Vector operator new', 'operator new', 'src/vector.cpp', 2],
+    ['Vector operator double() const', 'operator double() const', 'src/vector.cpp', 3],
+    ['find print.foo', 'print.foo', 'src/helpers.R', 1],
+    ['`%+%`', '`%+%`', 'src/helpers.R', 0],
+    ['%+%', '`%+%`', 'src/helpers.R', 0],
+  ] as const)(
+    'recovers the declaration for %s without keyword search',
+    async (query, name, filePath, startLine) => {
+      const { root, result } = await backend.queryCompact({ repo: noFts, search_query: query });
+      expect(result.compactCandidates?.exactSymbols).toContainEqual(
+        expect.objectContaining({ name, filePath, startLine }),
+      );
+      expect(formatCompactQuery(result, root, 1, noFts, query)).toContain(
+        path.normalize(filePath) + ':' + (startLine + 1) + ' ' + name,
+      );
+    },
+  );
 
   it('retains the FTS warning while recovering an exact identifier in the selected repository', async () => {
     const query = 'flushBuffer';

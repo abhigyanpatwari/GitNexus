@@ -113,6 +113,8 @@ describe('compact query pointers', () => {
       'parse_JSON',
       'input',
       '(~Vec), operator==. parse_JSON(input)',
+      'operator==. parse_JSON(input)',
+      '(~Vec), operator==.',
     ]);
     expect(compactQueryIdentifiers('left==right format=2')).toEqual([
       'left',
@@ -130,6 +132,11 @@ describe('compact query pointers', () => {
       'operator!=',
       'operator->',
       'operator[] operator() operator!= operator->',
+      'operator!= operator->',
+      'operator() operator!= operator->',
+      'operator() operator!=',
+      'operator[] operator() operator!=',
+      'operator[] operator()',
     ]);
   });
 
@@ -148,6 +155,20 @@ describe('compact query pointers', () => {
       );
     },
   );
+
+  it.each([
+    ['Vector operator +', 'operator +'],
+    ['Vector operator new overload', 'operator new'],
+    ['Vector operator double() const', 'operator double() const'],
+    ['find print.foo', 'print.foo'],
+    ['find print.foo(x)', 'print.foo'],
+    ['Vector::operator +', 'operator +'],
+    ['find `odd name` now', '`odd name`'],
+    ['`%+%`', '`%+%`'],
+    ['%+%', '`%+%`'],
+  ])('keeps the name inside %s', (query, expected) => {
+    expect(compactQueryIdentifiers(query)).toContain(expected);
+  });
 
   it('bounds and deduplicates raw identifiers without splitting compound names', () => {
     const identifiers = compactQueryIdentifiers(

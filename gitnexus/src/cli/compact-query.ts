@@ -79,10 +79,17 @@ function addHits(
   }
 }
 
+function namePriority(name: string, query: string): number {
+  if (!query) return 0;
+  if (name === query || name === '`' + query + '`') return 2;
+  // Prefer a complete multiword declaration over a single context word from its file.
+  return Number(/\s/u.test(name) && (' ' + query + ' ').includes(' ' + name + ' '));
+}
+
 function bestPointer(file: RankedFile, queryTerms: readonly string[], identifier: string) {
   let best = { hit: file.fileHit, score: 0, exact: 0 };
   for (const { hit, rankScore } of file.symbols.values()) {
-    const exact = Number(hit.name === identifier);
+    const exact = namePriority(hit.name, identifier);
     const score = termCoverage(queryTerms, terms(hit.name)) + rankScore;
     if (exact > best.exact || (exact === best.exact && score > best.score)) {
       best = { hit, score, exact };
