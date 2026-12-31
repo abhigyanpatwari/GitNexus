@@ -510,12 +510,13 @@ sys.stdin.read()
             self.assertEqual(result["cgroup_max"], 500)
             (job / "cgroup.procs").write_text("")
             self.assertIsNone(SYSTEM_MEMORY()["oom_kill"])
-        for after in (None, 1, 4):
-            counters = [{"oom_kill": 4, "group": [1, 1]}, {"oom_kill": after, "group": [1, 2]}]
+        for after, group in ((None, [1, 1]), (1, [1, 1]), (4, [1, 2])):
+            counters = [{"oom_kill": 4, "group": [1, 1]}, {"oom_kill": after, "group": group}]
             with patch.object(p, "memory", side_effect=counters):
                 info, code = c.run(self.target, self.repo, [sys.executable, "-c", "pass"], True)
             self.assertEqual(code, 0)
-            self.assertNotEqual(info["status"], "passed")
+            self.assertIsNone(info["cgroup_oom_kills"])
+            self.assertEqual(info["status"], "memory counters unavailable")
             self.assertTrue(Path(info["outputs"]).is_dir())
 
     def test_scratch_log_link_must_point_to_an_inventoried_regular_sibling(self):
@@ -882,6 +883,38 @@ else:
         self.assertNotEqual(execute().returncode, 0)
         self.assertTrue(self.cache.exists())
 
+    def test_remote_diagnostics_redact_untrusted_errors_and_keep_test_status(self):
+        target = {k: self.target[k] for k in c.DOCKER_IDENTITY}
+        target.update(id="fixture", context="colima", volumes=[])
+        run = subprocess.run
+
+        def container(cmd, **kwargs):
+            return run([sys.executable, "-I", "-B", "-c", cmd[-1]], cwd=self.repo,
+                       timeout=10, **kwargs)
+
+        def check(args, code, message):
+            error = io.StringIO()
+            with contextlib.redirect_stderr(error):
+                self.assertEqual(mac.remote(target, args, None, dest=subprocess.DEVNULL), code)
+            self.assertNotIn("private-value", error.getvalue())
+            self.assertNotIn("Traceback", error.getvalue())
+            if message:
+                self.assertIn(message, error.getvalue())
+            else:
+                self.assertEqual(error.getvalue(), "")
+
+        with patch.object(subprocess, "run", side_effect=container):
+            check(["plan", "--private-value"], 2, "arguments")
+            target["uid"] += 1
+            check(["plan"], 1, "identity")
+            target["uid"] -= 1
+            with patch.object(mac, "sources", return_value={
+                    **mac.sources(), "cleanup": "def main(**kw): return 17"}):
+                check(["run", "--", "test"], 17, "")
+        failure = SimpleNamespace(returncode=125, stderr=b"docker: private-value\n")
+        with patch.object(subprocess, "run", return_value=failure):
+            check(["plan"], 125, "Docker")
+
     def test_mac_apply_four_private_copies_and_a_truncated_stream(self):
         copies = [self.make(f"job {i}/runtime-{i}") for i in range(4)]
         host = self.base / "Mac archives"
@@ -1220,8 +1253,11 @@ for _ in range(100):
 
     def test_queued_worker_with_attached_short_option(self):
         review = self.plan(self.cache)
+        alias = self.repo / "worker's next"
+        alias.symlink_to(self.cache, target_is_directory=True)
         for value in ("-C" + str(self.root), "-I" + str(self.cache),
-                      "-C" + os.path.relpath(self.root, self.repo)):
+                      "-C" + os.path.relpath(self.root, self.repo),
+                      "--cwd=" + str(alias), alias.name, "-I" + alias.name + "/future/file"):
             with self.subTest(value=value), subprocess.Popen(
                     [sys.executable, "-c", "import sys; print(1,flush=True); sys.stdin.read()", value],
                     cwd=self.repo, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as worker:
@@ -1233,6 +1269,22 @@ for _ in range(100):
                 finally:
                     worker.stdin.close()
             self.assertTrue(self.cache.exists())
+        self.assertTrue(alias.is_symlink())
+
+    def test_unresolvable_queued_alias_prevents_apply(self):
+        review = self.plan(self.cache)
+        alias = self.repo / "circular-link"
+        alias.symlink_to(alias)
+        with subprocess.Popen([sys.executable, "-c", "import sys; print(1,flush=True); sys.stdin.read()",
+                               alias.name], cwd=self.repo, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as worker:
+            self.visible.append(Path("/proc") / str(worker.pid))
+            try:
+                self.assertEqual(worker.stdout.readline(), b"1\n")
+                self.assertIn(c.NO_VISIBILITY, self.plan(self.cache)["items"][0]["reason"])
+                self.assertEqual(self.apply(review)["removed_bytes"], 0)
+            finally:
+                worker.stdin.close()
+        self.assertTrue(self.cache.exists())
 
     def test_queued_shell_with_embedded_relative_path(self):
         import shlex

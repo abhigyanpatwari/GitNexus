@@ -25,11 +25,13 @@ BASES = (HOME / ".gitnexus-test-runs", Path("/") / "tmp", Path("/var") / "tmp")
 NPX = HOME / ".npm/_npx"
 WORKTREES = ".worktrees"
 RECEIPT = "run.json"
+NEXT_RECEIPT = "next.json"
 PACKAGE = "package.json"
 NO_VISIBILITY = "process inspection incomplete"
 SHARED = "other users of mounted volume unknown"
 DOCKER_IDENTITY = ("repo", "uid", "user", "checkout", "namespace", "host")
 QUEUE_SUFFIXES = (".queued", ".pending")
+FAILED_SUFFIX = ".failed"
 PROTECTED = {".git", ".gitnexus", ".codex", ".claude", ".agents", ".ssh", ".npmrc",
              ".gitmodules", WORKTREES, ".gn-queue", ".env", "AGENTS.override.md",
              ".cursor", ".history", ".context", ".claude-mem", ".config", ".local"}
@@ -38,7 +40,7 @@ COPY = re.compile(r"src|source|paired|test-copy(?:-[\w.-]+)?|runtime(?:-[\w.-]+)
 PAYLOAD = re.compile(r"(?:\d+-)?[0-9a-f]{8,128}(?:\.json|\.bin)?|\d+-expiry", re.ASCII)
 CACHE_DIR = re.compile(r"v\d[\w.-]*|[0-9a-f]{2}|(?:index-v|content-v|sha)\d+|tmp", re.ASCII)
 PENDING = {*QUEUE_SUFFIXES, "queued", "pending", ".running", "running", ".retry",
-           "queue.pending", "retry.pending", "failed", ".failed", "oom", "interrupted"}
+           "queue.pending", "retry.pending", "failed", FAILED_SUFFIX, "oom", "interrupted"}
 ERRORS = (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, subprocess.SubprocessError)
 
 
@@ -173,12 +175,15 @@ def gate(path, root, kind, target, archive):
     return "keep", "outside the disposable allowlist"
 
 
-def protected_name(name, kind):
+def protected_name(entry, kind, entries):
+    name = entry.name
     if (name in PROTECTED | PENDING | READY or name.startswith(".env.")
             or name.endswith((*QUEUE_SUFFIXES, ".pem", ".key"))):
         return "protected metadata, queued work or retry markers"
     if kind != "npx" and name in {"node_modules", "handoff", ".npm"}:
         return "skill, handoff, dependency or shared cache"
+    if kind == "legacy" and name == "lbug" and source_folder(str(entry), entries):
+        return None
     if kind == "legacy" and (name in {"lbug", "gitnexus.json", "registry.json", RECEIPT}
             or name.endswith((".log", ".trace", ".har", ".webm", ".zip", ".png", ".exit", ".exitcode"))):
         return "possible failure evidence"
@@ -203,18 +208,19 @@ def cache_entry(path, rel, mode):
     return PAYLOAD.fullmatch(Path(rel).name)
 
 
+def packaged_skill(path, rel, repo):
+    return (rel.startswith("node_modules/gitnexus/skills/")
+            and p.small(path / rel, 524288) == p.small(repo / Path(rel).relative_to("node_modules"), 524288))
+
+
 def blocked(entries, kind, cache, path, repo):
     for rel, stamp in entries.items():
-        name = Path(rel).name
+        entry = Path(rel)
         if kind == "legacy" and not cache and stat.S_ISREG(stamp[4]) and stamp[5] > 1:
             return "archive cannot preserve hard links"
-        if kind == "legacy" and not cache and source_folder(rel, entries):
-            continue
-        if reason := protected_name(name, kind):
+        if reason := protected_name(entry, kind, entries):
             return reason
-        if name == "SKILL.md" and (
-                kind != "npx" or not rel.startswith("node_modules/gitnexus/skills/")
-                or p.small(path / rel, 524288) != p.small(repo / Path(rel).relative_to("node_modules"), 524288)):
+        if entry.name == "SKILL.md" and (kind != "npx" or not packaged_skill(path, rel, repo)):
             return "skill draft or modified package skill"
         if cache and rel != "." and not cache_entry(path, rel, stamp[4]):
             return "unrecognized cache content"
@@ -612,16 +618,16 @@ def run_environment(root, isolated_index):
 
 
 def publish_receipt(fd, run):
-    file = os.open("next.json", os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600, dir_fd=fd)
+    file = os.open(NEXT_RECEIPT, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600, dir_fd=fd)
     owned = os.fstat(file)
     try:
         with os.fdopen(file, "w") as f:
             json.dump(run, f)
-        os.replace("next.json", RECEIPT, src_dir_fd=fd, dst_dir_fd=fd)
+        os.replace(NEXT_RECEIPT, RECEIPT, src_dir_fd=fd, dst_dir_fd=fd)
     except OSError:
         # A transient full disk must not block every later receipt update.
-        if os.path.samestat(owned, os.stat("next.json", dir_fd=fd, follow_symlinks=False)):
-            os.unlink("next.json", dir_fd=fd)
+        if os.path.samestat(owned, os.stat(NEXT_RECEIPT, dir_fd=fd, follow_symlinks=False)):
+            os.unlink(NEXT_RECEIPT, dir_fd=fd)
         raise
 
 
@@ -703,9 +709,10 @@ def observe_children(run):
 def queue_finished(run):
     with p.directory(Path(run["queue"])) as fd:
         entries = os.listdir(fd)
-    if any(name.endswith(".failed") for name in entries):
+    failures = sum(name.endswith(FAILED_SUFFIX) for name in entries)
+    if failures:
         run["queue_failed"] = True
-    return all(name.endswith(".failed") for name in entries)
+    return failures == len(entries)
 
 
 def wait_for_workers(run, child, wait, previous):

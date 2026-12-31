@@ -1,4 +1,5 @@
 """Read-only Linux probes. Never return command lines, file contents or environment."""
+import errno
 import hashlib
 import json
 import os
@@ -233,13 +234,28 @@ class ProcessPaths:
                 self.embedded_paths(value, cwd, proc.name)
 
     def queued_path(self, word, cwd, pid):
-        if not word:
+        if not word or not self.busy:
             return
-        self.record(os.path.normpath(os.path.join(cwd, word)), "queued", pid)
+        self.reference(cwd, word, pid)
         if "=" in word:
-            self.record(os.path.normpath(os.path.join(cwd, word.partition("=")[2])), "queued", pid)
+            self.reference(cwd, word.partition("=")[2], pid)
         if re.match(r"^-[a-zA-Z].", word):
-            self.record(os.path.normpath(os.path.join(cwd, word[2:].removeprefix("="))), "queued", pid)
+            self.reference(cwd, word[2:].removeprefix("="), pid)
+
+    def reference(self, cwd, word, pid):
+        path = os.path.join(cwd, word)
+        self.record(os.path.normpath(path), "queued", pid)
+        # Resolve only for activity, never to choose a deletion target. Keep
+        # symlink/.. ordering and match a queued output that doesn't exist yet.
+        try:
+            resolved = os.path.realpath(path, strict=True)
+        except (FileNotFoundError, NotADirectoryError) as exc:
+            resolved = exc.filename
+        except OSError as exc:
+            if exc.errno == errno.ENAMETOOLONG:  # e.g. an entire shell script
+                return
+            raise  # A loop or permission gap makes inspection incomplete.
+        self.record(resolved, "queued", pid)
 
     def embedded_paths(self, arg, cwd, pid):
         # Match literal references even in a partially quoted script. Then tokenize

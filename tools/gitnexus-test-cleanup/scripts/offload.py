@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Mac entry point. Stream from one identified GitNexus dev container, never stage in it."""
 import argparse
+from contextlib import redirect_stderr
 from decimal import Decimal
 import gzip
 import io
@@ -152,8 +153,26 @@ if 'inspect_repo' in req:
  if sys.platform!='darwin': sys.exit(1)
  print(json.dumps(sys.modules['offload'].discover(repo=req['inspect_repo'])[0]))
  sys.exit(0)
-sys.exit(sys.modules['cleanup'].main(**req))
+sys.exit(sys.modules['offload'].container_main(req))
 """
+
+
+def container_main(req):
+    """Keep arbitrary argparse text and exception details off the bridge."""
+    import cleanup
+    try:
+        with redirect_stderr(io.StringIO()):
+            code = cleanup.main(**req)
+    except SystemExit as exc:
+        if exc.code:
+            print("cleanup:usage", file=sys.stderr)
+        return exc.code
+    except cleanup.ERRORS + (EOFError, tarfile.TarError, StopIteration):
+        print("cleanup:check", file=sys.stderr)
+        return 1
+    if code:
+        print("cleanup:result", file=sys.stderr)
+    return code
 
 
 def sources():
@@ -164,10 +183,21 @@ def sources():
 def remote(target, argv, review, receipts=None, stream=None, dest=None):
     req = {"sources": sources(), "docker": target, "argv": argv, "reviewed": review,
            "receipts": receipts, "stream": stream}
-    return subprocess.run(["docker", "--context", target["context"], "exec", "-i",
-                           "--user", str(target["uid"]), "--workdir", target["repo"],
-                           target["id"], "python3", "-I", "-B", "-c", BOOT],
-                          input=json.dumps(req).encode(), stdout=dest, stderr=subprocess.DEVNULL).returncode
+    command = ["docker", "--context", target["context"], "exec", "-i",
+               "--user", str(target["uid"]), "--workdir", target["repo"],
+               target["id"], "python3", "-I", "-B", "-c", BOOT]
+    result = subprocess.run(command, input=json.dumps(req).encode(), stdout=dest, stderr=subprocess.PIPE)
+    if result.returncode:
+        # Only relay known diagnostics. Docker and Python stderr can contain secrets.
+        tag = result.stderr.strip()
+        messages = {
+            b"cleanup:usage": "Check the container command arguments with --help.",
+            b"cleanup:check": "Check GitNexus identity, inspection access, plan and archive transfer.",
+        }
+        if tag != b"cleanup:result":
+            print(messages.get(tag, "Docker exec failed. Check the context, container, user and worktree."),
+                  file=sys.stderr)
+    return result.returncode
 
 
 # Only this checkout's receiver is sent. The remote command is constant, even
