@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { EMBEDDING_DIMS_ERROR, normalizeEmbeddingDims } from '../../src/cli/embedding-dims.js';
 
@@ -30,5 +30,36 @@ describe('normalizeEmbeddingDims', () => {
 
   it('exposes a positive-integer error message naming the flag', () => {
     expect(EMBEDDING_DIMS_ERROR).toContain('--embedding-dims');
+  });
+});
+
+describe('embedding dimensions across CLI and schema', () => {
+  it.each(['1e3', '384junk', '9007199254740993'])(
+    'rejects %j before constructing schema DDL',
+    async (value) => {
+      vi.resetModules();
+      vi.stubEnv('GITNEXUS_EMBEDDING_DIMS', value);
+      try {
+        expect(normalizeEmbeddingDims(value)).toBeNull();
+        await expect(import('../../src/core/lbug/schema.js')).rejects.toThrow(
+          'GITNEXUS_EMBEDDING_DIMS must be a positive integer',
+        );
+      } finally {
+        vi.unstubAllEnvs();
+        vi.resetModules();
+      }
+    },
+  );
+
+  it('uses the same width for a valid padded value', async () => {
+    vi.resetModules();
+    vi.stubEnv('GITNEXUS_EMBEDDING_DIMS', ' 00384 ');
+    try {
+      const schema = await import('../../src/core/lbug/schema.js');
+      expect(String(schema.EMBEDDING_DIMS)).toBe(normalizeEmbeddingDims(' 00384 '));
+    } finally {
+      vi.unstubAllEnvs();
+      vi.resetModules();
+    }
   });
 });

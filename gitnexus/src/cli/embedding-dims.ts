@@ -10,20 +10,16 @@
  *   2. `analyzeCommandImpl` (direct / programmatic-call path, which bypasses
  *      the commander hook).
  *
- * Keep this module dependency-free. `index.ts` imports it eagerly, so pulling
- * in anything that transitively loads `schema.ts` (e.g. `analyze.ts`) — or
- * even `cli-message.ts`, which drags in the logger + i18n — would defeat the
- * lazy `import('./analyze.js')` the hook exists to enable. Callers print the
- * error themselves (the hook to stderr, the impl via `cliError`).
+ * Only import dependency-free helpers here. `index.ts` imports this module
+ * eagerly; loading `schema.ts` (e.g. through `analyze.ts`) or the logger and
+ * i18n (through `cli-message.ts`) would defeat lazy CLI startup. Callers print
+ * the error themselves (the hook to stderr, the impl via `cliError`).
  *
- * Trim-then-validate, matching the sibling URL/MODEL/TOKEN flags: surrounding
- * whitespace is tolerated, but the remaining value must be all digits and
- * `> 0`. This rejects scientific notation (`1e3`), hex (`0x10`), fractions
- * (`3.5`), signs (`+5`/`-5`), and trailing junk (`4096x`) so the three
- * downstream readers — `schema.ts` (`parseInt`), `http-client.ts` (`/^\d+$/`),
- * and this helper — all agree on one canonical value. Without it, `1e3` parsed
- * to `FLOAT[1]` at module-load but requested 1000-dim vectors at runtime.
+ * The dependency-free parser is shared with the schema and both model
+ * providers so every consumer agrees on the same positive integer.
  */
+
+import { parseEmbeddingDimensions } from '../lib/embedding-dimensions.js';
 
 /** Shared error message so both call sites surface identical wording. */
 export const EMBEDDING_DIMS_ERROR = '--embedding-dims must be a positive integer.';
@@ -33,9 +29,6 @@ export const EMBEDDING_DIMS_ERROR = '--embedding-dims must be a positive integer
  * `null` when the input is not a strict positive integer.
  */
 export const normalizeEmbeddingDims = (raw: string): string | null => {
-  const trimmed = raw.trim();
-  if (!/^\d+$/.test(trimmed) || parseInt(trimmed, 10) <= 0) {
-    return null;
-  }
-  return String(parseInt(trimmed, 10));
+  const dimensions = parseEmbeddingDimensions(raw);
+  return dimensions === null ? null : String(dimensions);
 };

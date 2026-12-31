@@ -10,6 +10,7 @@
  */
 
 import { createHash } from 'crypto';
+import { parseEmbeddingDimensions } from '../../lib/embedding-dimensions.js';
 // Import from shared package (single source of truth) — used in DDL templates below
 import { NODE_TABLES, REL_TABLE_NAME, REL_TYPES, EMBEDDING_TABLE_NAME } from 'gitnexus-shared';
 import type { NodeLabel, NodeTableName } from 'gitnexus-shared';
@@ -677,8 +678,8 @@ ${generatedPairDdl()},
 // ============================================================================
 
 /** Embedding vector dimensions. Default 384 (snowflake-arctic-embed-xs). */
-const _rawDims = parseInt(process.env.GITNEXUS_EMBEDDING_DIMS ?? '384', 10);
-if (Number.isNaN(_rawDims) || _rawDims <= 0) {
+const _rawDims = parseEmbeddingDimensions(process.env.GITNEXUS_EMBEDDING_DIMS ?? '384');
+if (_rawDims === null) {
   throw new Error(
     `GITNEXUS_EMBEDDING_DIMS must be a positive integer, got "${process.env.GITNEXUS_EMBEDDING_DIMS}"`,
   );
