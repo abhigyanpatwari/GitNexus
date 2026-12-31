@@ -51,6 +51,10 @@ jobs:
       - run: npx eslint .
       - run: npm run typecheck:eslint
       - run: node --test eslint-rules/*.test.ts
+      - name: Test the development cleanup skill in isolated fixtures
+        env:
+          GITNEXUS_CLEANUP_NO_SUDO: '1'
+        run: python3 -B -m unittest discover -s tools/gitnexus-test-cleanup/tests
       # CLI coverage already executes this guard against the same first parent.
       - name: Check shared language boundaries and tracked source files
         if: github.event_name == 'pull_request' && !fromJSON(inputs.plan).run.cli
