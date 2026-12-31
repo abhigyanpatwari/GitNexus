@@ -1,4 +1,10 @@
-import type { StoredContract, CrossLink, MatchingConfig } from './types.js';
+import type {
+  ContractRole,
+  CrossLink,
+  CrossLinkEndpoint,
+  MatchingConfig,
+  StoredContract,
+} from './types.js';
 
 export interface MatchResult {
   matched: CrossLink[];
@@ -297,47 +303,62 @@ export function runExactMatch(
 }
 
 /**
- * The contracts at both ends of `links`. A link carries only the id of its
- * consumer, and the provider's can differ (`http::GET::/users` links to
- * `http::*::/users`), so providers are looked up with the rules that matched
- * them. Both ends are compared per repo and service, because matching skips
- * providers in the consumer's own service. A service wildcard says that the
- * service is used, not which method, so it covers no method-level provider:
- * `SyncResult.unmatched` keeps those too.
+ * The contracts at both ends of `links`.
+ *
+ * A matched link records the symbol at each end but only the id of its consumer,
+ * and the provider's id can differ (`http::GET::/users` links to
+ * `http::*::/users`). So a contract is linked when its symbol is at that end and
+ * its id fits; the id matters because one symbol can carry several contracts. A
+ * service wildcard fits no method-level provider: it says that the service is
+ * used, not which method, and `SyncResult.unmatched` keeps those too.
+ *
+ * A manifest link is a statement about two repos and one id. Its symbol is
+ * looked up separately and can be missing, so only repo and id count.
  */
 export function findLinkedContracts(
   contracts: StoredContract[],
   links: CrossLink[],
 ): Set<StoredContract> {
-  const scopeOf = (end: { repo: string; service?: string }) => `${end.repo}\0${end.service ?? ''}`;
-  const linkedConsumers = new Set<string>();
+  const manifestEnds = new Set<string>();
   // Sets, because every consumer of a shared topic has a link to every provider.
-  const idsByProviderScope = new Map<string, Set<string>>();
-  for (const { from, to, contractId } of links) {
-    linkedConsumers.add(`${scopeOf(from)}\0${contractId}`);
-    const ids = idsByProviderScope.get(scopeOf(to)) ?? new Set();
-    idsByProviderScope.set(scopeOf(to), ids.add(contractId));
-  }
-
-  const linked = new Set<StoredContract>();
-  const providersByScope = new Map<string, StoredContract[]>();
-  for (const contract of contracts) {
-    const scope = scopeOf(contract);
-    if (contract.role === 'provider') {
-      const providers = providersByScope.get(scope);
-      if (providers) providers.push(contract);
-      else providersByScope.set(scope, [contract]);
-    } else if (linkedConsumers.has(`${scope}\0${contract.contractId}`)) {
-      linked.add(contract);
+  const idsBySymbol = new Map<string, Set<string>>();
+  for (const { from, to, contractId, matchType } of links) {
+    for (const [role, end] of [
+      ['consumer', from],
+      ['provider', to],
+    ] as const) {
+      if (matchType === 'manifest') {
+        manifestEnds.add(JSON.stringify([role, end.repo, normalizeContractId(contractId)]));
+        continue;
+      }
+      // Deduping links can give an end the uid of a twin that had only a name,
+      // so the name has to find it as well.
+      for (const uid of new Set([end.symbolUid, ''])) {
+        const key = symbolKey(role, { ...end, symbolUid: uid });
+        const ids = idsBySymbol.get(key) ?? new Set();
+        idsBySymbol.set(key, ids.add(contractId));
+      }
     }
   }
-  for (const [scope, ids] of idsByProviderScope) {
-    const index = buildProviderIndex(providersByScope.get(scope) ?? []);
-    for (const id of ids)
-      for (const key of findMatchingKeys(id, index))
-        for (const provider of index.get(key) ?? []) linked.add(provider);
-  }
-  return linked;
+
+  return new Set(
+    contracts.filter((contract) => {
+      const { role, repo, contractId } = contract;
+      const id = normalizeContractId(contractId);
+      if (manifestEnds.has(JSON.stringify([role, repo, id]))) return true;
+      const ids = idsBySymbol.get(symbolKey(role, contract));
+      if (!ids) return false;
+      if (role === 'consumer') return ids.has(contractId);
+      const self = new Map([[id, [contract]]]);
+      return [...ids].some((linkId) => findMatchingKeys(linkId, self).length > 0);
+    }),
+  );
+}
+
+function symbolKey(role: ContractRole, end: CrossLinkEndpoint): string {
+  const { repo, symbolUid, symbolRef } = end;
+  // contracts.json is not checked for the symbol of a link, so it can be missing.
+  return JSON.stringify([role, repo, symbolUid || [symbolRef?.filePath, symbolRef?.name]]);
 }
 
 export function runWildcardMatch(
