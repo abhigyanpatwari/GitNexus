@@ -14,7 +14,13 @@ import { commitAll, initGitRepo } from '../helpers/temp-git-repo.js';
 
 interface Result {
   error?: string;
-  summary: { changed_count: number; changed_files?: number; risk_level: string; message?: string };
+  summary: {
+    changed_count: number;
+    changed_files?: number;
+    incompatible_calls_checked?: boolean;
+    risk_level: string;
+    message?: string;
+  };
   changed_symbols: { name: string }[];
   omitted_untracked_sources?: string[];
   unmapped_files?: string[];
@@ -33,6 +39,9 @@ describe('detect_changes scope all in a repository with no commits', () => {
     (await backend.callTool('detect_changes', { scope, repo: 'no-commits' })) as Result;
 
   beforeEach(async () => {
+    // The broken-branch tests write the branch file, and reftable has none.
+    // Older Git ignores this variable and always uses files.
+    vi.stubEnv('GIT_DEFAULT_REF_FORMAT', 'files');
     repoDir = tempDirs.dir();
     initGitRepo(repoDir);
     const storagePath = path.join(repoDir, '.gitnexus');
@@ -56,6 +65,7 @@ describe('detect_changes scope all in a repository with no commits', () => {
 
   afterEach(async () => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     await backend?.dispose();
   });
 
@@ -111,6 +121,53 @@ describe('detect_changes scope all in a repository with no commits', () => {
     expect(JSON.stringify(result)).not.toContain('NOTES');
   });
 
+  it.each(['all', 'staged'])(
+    'checks the signatures of a staged Python file with scope %s',
+    async (scope) => {
+      write('app.py', 'def greet(name):\n    return name\n');
+      git('add', 'app.py');
+      vi.mocked(pool.executeParameterized).mockImplementation(async (_db, query) =>
+        query.includes('diffPath')
+          ? [
+              {
+                diffPath: 'app.py',
+                id: 'Function:app.py:greet',
+                name: 'greet',
+                type: 'Function',
+                filePath: 'app.py',
+                startLine: 0,
+                endLine: 1,
+              },
+            ]
+          : [],
+      );
+
+      const result = await detect(scope);
+
+      expect(result.error).toBeUndefined();
+      expect(result.changed_symbols).toMatchObject([{ name: 'greet' }]);
+      expect(result.summary.incompatible_calls_checked).toBe(true);
+      // `partial` makes the CLI exit with 1.
+      expect(result.partial).toBeUndefined();
+    },
+  );
+
+  it.each(['all', 'staged'])(
+    'is not confused by a tag named HEAD on an orphan branch with scope %s',
+    async (scope) => {
+      write('app.ts', 'export const a = 1;\n');
+      commitAll(repoDir, 'initial');
+      const start = git('rev-parse', 'HEAD').trim();
+      git('checkout', '-q', '--orphan', 'fresh');
+      git('update-ref', 'refs/tags/HEAD', start);
+
+      const result = await detect(scope);
+
+      expect(result.error).toBeUndefined();
+      expect(result.summary.changed_files).toBeGreaterThan(0);
+    },
+  );
+
   it('works on an orphan branch, which has no commit of its own', async () => {
     write('app.ts', 'export const a = 1;\n');
     commitAll(repoDir, 'initial');
@@ -157,6 +214,14 @@ describe('detect_changes scope all in a repository with no commits', () => {
     commitAll(repoDir, 'initial');
     const branch = git('symbolic-ref', 'HEAD').trim();
     writeFileSync(path.join(repoDir, '.git', branch), `${ref}\n`);
+
+    expect((await detect()).error).toMatch(/Git diff failed/);
+  });
+
+  it('still reports the git error when HEAD points at something other than a branch', async () => {
+    write('app.ts', 'export const a = 1;\n');
+    git('add', 'app.ts');
+    git('symbolic-ref', 'HEAD', 'refs/tags/missing');
 
     expect((await detect()).error).toMatch(/Git diff failed/);
   });
