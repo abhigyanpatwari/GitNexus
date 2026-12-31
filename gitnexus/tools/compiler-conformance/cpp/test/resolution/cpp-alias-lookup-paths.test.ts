@@ -5219,6 +5219,87 @@ void badCopied(Outer<int>::Copied x) { takesCopied(x).run(); }`,
   });
 });
 
+describe('C++ spellings of one enclosing argument', () => {
+  const result = useFixture('cpp-enclosing-argument-spellings', {
+    'main.cpp': `struct Widget { void run(); };
+struct Other {};
+struct Root {};
+struct Cat {};
+struct Dog {};
+namespace n { struct Fox {}; }
+using n::Fox;
+using Arg = int;
+constexpr int four = 4;
+template<class T, class U = void> struct Box { struct In {}; };
+template<int V> struct Num { struct In {}; };
+template<char C> struct Chr { struct In {}; };
+template<bool B> struct Flag { struct In {}; };
+Widget takesInt(Box<int>::In);
+Other takesInt(const char*);
+Widget takesFox(Box<n::Fox>::In);
+Other takesFox(const char*);
+Widget takesCat(Box<Cat>::In);
+Other takesCat(Root);
+Widget takesFour(Num<4>::In);
+Other takesFour(const char*);
+Widget takesChar(Chr<'x'>::In);
+Other takesChar(const char*);
+Widget takesFlag(Flag<true>::In);
+Other takesFlag(const char*);
+Other takesEither(Box<Arg>::In);
+Widget takesEither(Box<Dog>::In);
+void alias(Box<Arg>::In x) { takesInt(x).run(); }
+void filled(Box<int, void>::In x) { takesInt(x).run(); }
+void imported(Box<Fox>::In x) { takesFox(x).run(); }
+void global(Box<::Cat>::In x) { takesCat(x).run(); }
+void constant(Num<four>::In x) { takesFour(x).run(); }
+void suffix(Num<4u>::In x) { takesFour(x).run(); }
+void escape(Chr<'\\x78'>::In x) { takesChar(x).run(); }
+void code(Chr<120>::In x) { takesChar(x).run(); }
+void number(Flag<1>::In x) { takesFlag(x).run(); }
+void exact(Box<Dog>::In x) { takesEither(x).run(); }
+struct Fish {};
+namespace m { using Fish = int; void hidden(Box<Fish>::In x) { takesInt(x).run(); } }
+void badClass(Box<Dog>::In x) { takesCat(x).run(); }
+void badType(Box<char>::In x) { takesInt(x).run(); }
+void badValue(Num<5>::In x) { takesFour(x).run(); }
+void badChar(Chr<'y'>::In x) { takesChar(x).run(); }`,
+  });
+
+  it('rejects a parameter only if its instance certainly differs', () => {
+    const calls = callTargets(result()).filter(([, target]) => /takes\w*#1~/.test(target));
+    expect(calls.map(([caller]) => caller).sort()).toEqual([
+      'alias',
+      'code',
+      'constant',
+      'escape',
+      'exact',
+      'filled',
+      'global',
+      'hidden',
+      'imported',
+      'number',
+      'suffix',
+    ]);
+    expect(calls.find(([caller]) => caller === 'exact')?.[1]).toContain('Dog');
+  });
+});
+
+describe('C++ character escapes in a nested specialization argument', () => {
+  const result = useFixture('cpp-nested-character-escapes', {
+    'main.cpp': `template<char C> struct Box { struct In {}; };
+template<class T> struct Hold { void plain(); };
+template<> struct Hold<Box<'x'>::In> { void letter(); };
+void escape(Hold<Box<'\\x78'>::In>& h) { h.letter(); }
+void other(Hold<Box<'y'>::In>& h) { h.plain(); }`,
+  });
+
+  it('selects the specialization for an escaped character', () => {
+    const calls = callTargets(result()).map(([caller]) => caller);
+    expect(calls.sort()).toEqual(['escape', 'other']);
+  });
+});
+
 describe('C++ raw strings in specialization arguments', () => {
   const result = useFixture('cpp-raw-string-specializations', {
     'main.cpp': `template<int N> struct Holder {};

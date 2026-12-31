@@ -256,9 +256,7 @@ function parseBaseTerm(text: string, knownParamNames?: TemplateSpelling): CppTyp
     return { kind: 'named', name: integerId(tail, true, literal), qualifier: '', cv };
   }
   if (!qualifier && /^(?:u8|[LUu])?'/.test(tail)) {
-    // Keep an ordinary character symbolic. Substituting T in Box<T, 'x'>
-    // does not require knowing the execution encoding of 'x'.
-    const name = /^\w*'\w'$/.test(tail) ? tail : characterId(tail, true);
+    const name = characterId(tail, true);
     return name ? { kind: 'named', name, qualifier, cv } : null;
   }
 

@@ -26,6 +26,7 @@ import {
 import { findReceiverTypeBinding, isClassLike } from '../../scope-resolution/scope/walkers.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { parameterShapeIdTag } from '../../utils/method-props.js';
+import { extractTemplateArguments } from '../../utils/template-arguments.js';
 import {
   parseTypeParameterList,
   syntaxOffsets,
@@ -33,7 +34,12 @@ import {
 } from '../../utils/type-parameters.js';
 import { cppInlineNamespaceNames } from './adl.js';
 import { cppArityCompatibility } from './arity.js';
-import { computeCppDeclarationArity, findFuncDeclarator } from './arity-metadata.js';
+import {
+  computeCppDeclarationArity,
+  findFuncDeclarator,
+  normalizeCppTemplateArgType,
+} from './arity-metadata.js';
+import { integerId } from './integer-literal.js';
 import { conditionalFriends } from './friend-conditions.js';
 import {
   cppParameterSlots,
@@ -302,6 +308,7 @@ const templateUsingNames = new Set<string>();
 let inheritedLookupCache = new Map<string, CachedInheritedLookup>();
 const possibleBaseNames = new Map<string, Set<string>>();
 const conversionClassIds = new Map<string, string>();
+const conversionAliasNames = new Set<string>();
 interface ConversionParent extends EnclosingTemplates {
   readonly id?: string;
   readonly primary?: SymbolDefinition;
@@ -341,10 +348,39 @@ export function cppConversionClass(type: string) {
   return { name: stripTemplateSuffix(nested.name), enclosing: nested.enclosingArguments };
 }
 
-/** A class named inside its template, as in void take(Inner), has no written
- * arguments. Its instance is unknown rather than different. */
+const ARGUMENT_NAME =
+  /(?:::)?[_\p{XID_Start}]\p{XID_Continue}*(?:::[_\p{XID_Start}]\p{XID_Continue}*)*/gu;
+
+/** The value or type of an argument, if its spelling alone decides it. An alias,
+ * a constant, an expression and a class outside the index stay undefined. */
+function certainArgument(arg: string): string | undefined {
+  const text = integerId(normalizeCppTemplateArgType(arg), false);
+  if (/^-?\d+$/.test(text)) return text;
+  let certain = /^[\s\p{XID_Continue}:,*&<>]+$/u.test(text);
+  const type = text.replaceAll(ARGUMENT_NAME, (name) => {
+    if (/^(?:const|volatile)$/.test(name) || CPP_FUNDAMENTAL_POINTEE.test(name)) return name;
+    const id = conversionClassIds.get(name.replace(/^::/, ''));
+    if (id && !conversionAliasNames.has(trailingIdentifier(name))) return id;
+    certain = false;
+    return name;
+  });
+  return certain ? type : undefined;
+}
+
+function certainlyDiffer(left: string, right: string) {
+  if (left === right) return false;
+  const others = extractTemplateArguments(right)?.map(certainArgument) ?? [];
+  return !!extractTemplateArguments(left)?.some((arg, i) => {
+    const type = others[i] && certainArgument(arg);
+    return !!type && type !== others[i];
+  });
+}
+
+/** Different spellings can name one instance. A class named inside its template,
+ * as in void take(Inner), has no written arguments at all. */
 function mayShareInstance(left?: readonly string[], right?: readonly string[]) {
-  return !left || !right || (left.length === right.length && left.every((v, i) => v === right[i]));
+  if (!left || !right) return true;
+  return left.length === right.length && !left.some((list, i) => certainlyDiffer(list, right[i]));
 }
 
 export function cppConversionBaseNames(
@@ -1125,6 +1161,7 @@ export function clearCppMemberLookupState(): void {
   ancestorsByDefId = new Map();
   inheritedConstructorOwners.clear();
   possibleBaseNames.clear();
+  conversionAliasNames.clear();
   conversionClassIds.clear();
   conversionParents.clear();
   accessibleBaseCache.clear();
@@ -2698,6 +2735,15 @@ function indexConversionClasses(
   }
 }
 
+function indexConversionAliases(parsedFiles: readonly ParsedFile[]): void {
+  conversionAliasNames.clear();
+  for (const { localDefs } of parsedFiles) {
+    for (const def of localDefs)
+      if (def.type === 'Typedef' || def.type === 'TypeAlias')
+        conversionAliasNames.add(simpleName(def));
+  }
+}
+
 function indexHierarchyClasses(
   graph: KnowledgeGraph,
   parsedFiles: readonly ParsedFile[],
@@ -2757,6 +2803,7 @@ function populateResolvedHierarchy(
   directParentsByDefId = parents;
   ancestorsByDefId = buildAncestorClosure(parents);
   indexConversionClasses(defById.values(), cppInlineNamespaceNames(parsedFiles));
+  indexConversionAliases(parsedFiles);
   inheritedConstructorOwners.clear();
   possibleBaseNames.clear();
   for (const [id, ancestors] of ancestorsByDefId) {

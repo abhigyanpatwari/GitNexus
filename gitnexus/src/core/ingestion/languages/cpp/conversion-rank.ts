@@ -117,7 +117,23 @@ function compareConversions(
     const order = cppUserDefinedConversionOrder(argument, left, right);
     if (order !== undefined) return order;
   }
-  return compareCppConversions(leftRank, rightRank, argument, left, right);
+  const order = compareCppConversions(leftRank, rightRank, argument, left, right);
+  return order === 0 ? writtenInstanceOrder(argument, left, right) : order;
+}
+
+/** Prefer the parameter that spells the enclosing instance as the argument does.
+ * The other one cannot name the same type, or the two would be one overload. */
+function writtenInstanceOrder(
+  argument?: ParameterTypeClass,
+  left?: ParameterTypeClass,
+  right?: ParameterTypeClass,
+): number {
+  const [wanted, first, second] = [argument, left, right].map((type) => {
+    const name = type?.typeIdentity ?? type?.base;
+    return name?.includes('>::') ? name : undefined;
+  });
+  if (!wanted || !first || !second) return 0;
+  return Number(second === wanted) - Number(first === wanted);
 }
 
 function rankConversion(
