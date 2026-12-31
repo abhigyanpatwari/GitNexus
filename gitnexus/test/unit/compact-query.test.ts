@@ -112,8 +112,14 @@ describe('compact query pointers', () => {
       'operator',
       'parse_JSON',
       'input',
+      '(~Vec), operator==. parse_JSON(input)',
     ]);
-    expect(compactQueryIdentifiers('left==right format=2')).toEqual(['left', 'right', 'format']);
+    expect(compactQueryIdentifiers('left==right format=2')).toEqual([
+      'left',
+      'right',
+      'format',
+      'left==right format=2',
+    ]);
   });
 
   it('keeps paired delimiters and punctuation attached to a symbol name', () => {
@@ -123,8 +129,25 @@ describe('compact query pointers', () => {
       'operator()',
       'operator!=',
       'operator->',
+      'operator[] operator() operator!= operator->',
     ]);
   });
+
+  it.each(['operator +', 'operator new', 'operator new[]', 'operator const char*'])(
+    'looks up and ranks the complete spelling of %s',
+    (name) => {
+      const query = '  ' + name + '  ';
+      expect(compactQueryIdentifiers(query)).toContain(name);
+      const compactCandidates = {
+        filePaths: ['operator_new_const_char.cpp'],
+        symbols: [],
+        exactSymbols: [{ filePath: 'vector.cpp', name, startLine: 3 }],
+      };
+      expect(formatCompactQuery({ compactCandidates }, root, 1, root, query)).toBe(
+        'vector.cpp:4 ' + name,
+      );
+    },
+  );
 
   it('bounds and deduplicates raw identifiers without splitting compound names', () => {
     const identifiers = compactQueryIdentifiers(

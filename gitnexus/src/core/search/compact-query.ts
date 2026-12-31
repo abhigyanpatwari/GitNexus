@@ -32,9 +32,9 @@ export interface CompactQueryPreview {
 
 /** Keep raw case and spelling for exact graph lookups, including compound names. */
 export function compactQueryIdentifiers(query: string): string[] {
+  const text = query.slice(0, 4096).trim();
   // Keep operator punctuation and empty delimiter pairs, but split calls with arguments.
-  const tokens =
-    query.slice(0, 4096).match(/[\p{L}\p{M}\p{N}_\p{S}!%&*/?-]+(?:\[\]|\(\))?/gu) ?? [];
+  const tokens = text.match(/[\p{L}\p{M}\p{N}_\p{S}!%&*/?-]+(?:\[\]|\(\))?/gu) ?? [];
   const names = new Set<string>();
   for (const token of tokens) {
     const words = token.match(/[\p{L}_$][\p{L}\p{M}\p{N}_$]*/gu) ?? [];
@@ -47,5 +47,8 @@ export function compactQueryIdentifiers(query: string): string[] {
       if (names.size === COMPACT_IDENTIFIER_LIMIT) return [...names];
     }
   }
+  // A declaration can contain whitespace or punctuation lost during tokenization.
+  // Try its full spelling in the same lookup without displacing any extracted names.
+  if (names.size > 0 && text.length <= 128) names.add(text);
   return [...names];
 }

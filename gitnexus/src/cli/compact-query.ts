@@ -111,7 +111,6 @@ function rankCandidates(
   addHits(files, symbols, 12);
 
   const text = query.slice(0, 4096).trim();
-  const identifier = /\s/u.test(text) ? '' : text;
   const queryTerms = [...new Set(terms(text))];
   const wantsTests = queryTerms.some((term) => /^(?:tests?|testing|specs?|fixtures?)$/.test(term));
   const wantsDocs = queryTerms.some((term) =>
@@ -124,11 +123,10 @@ function rankCandidates(
       const stemTerms = terms(stem);
       const pathScore =
         termCoverage(queryTerms, terms(filePath)) * 0.5 + termCoverage(queryTerms, stemTerms);
-      const best = bestPointer(file, queryTerms, identifier);
-      const isDoc =
-        isIndexedDocumentationPath(filePath) ||
-        /(?:^|\/)docs?\//i.test(filePath) ||
-        /^readme$/i.test(stem);
+      // An indexed heading can match an entire phrase without being a declaration.
+      const indexedDoc = isIndexedDocumentationPath(filePath);
+      const best = bestPointer(file, queryTerms, indexedDoc ? '' : text);
+      const isDoc = indexedDoc || /(?:^|\/)docs?\//i.test(filePath) || /^readme$/i.test(stem);
       const isTest = isTestFilePath(filePath);
       const penalty = (!wantsTests && isTest) || (!wantsDocs && isDoc) ? 0.5 : 1;
       const intentScore = (wantsTests && isTest) || (wantsDocs && isDoc) ? 0.5 : 0;

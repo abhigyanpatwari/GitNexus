@@ -146,6 +146,14 @@ describe('compact query against indexed repositories', () => {
         'export function message() { return 5; }\n' +
         'export const defaults = { message: 6 };\n',
     );
+    await write(
+      noFts,
+      'src/vector.cpp',
+      'struct Vector {\n' +
+        '  Vector operator +(Vector rhs) const { return rhs; }\n' +
+        '  void* operator new(unsigned long bytes) { return nullptr; }\n' +
+        '};\n',
+    );
     initGitRepo(noFts);
     execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: noFts });
     commitAll(noFts, 'exact lookup fixture');
@@ -294,6 +302,13 @@ describe('compact query against indexed repositories', () => {
     );
     expect(exact).toContainEqual(
       expect.objectContaining({ type: 'Property', filePath: 'src/service.ts', startLine: 3 }),
+    );
+  });
+
+  it.each(['operator +', 'operator new'])('finds %s without keyword search', async (name) => {
+    const { result } = await backend.queryCompact({ repo: noFts, search_query: name });
+    expect(result.compactCandidates?.exactSymbols).toContainEqual(
+      expect.objectContaining({ name, filePath: 'src/vector.cpp' }),
     );
   });
 
