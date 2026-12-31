@@ -10,11 +10,12 @@ Reads evaluation results and generates comparative analysis:
 - Augmentation hit rates
 
 Usage:
-    python -m analysis.analyze_results /path/to/results
-    python -m analysis.analyze_results /path/to/results --format markdown
-    python -m analysis.analyze_results /path/to/results --swebench-eval  # run actual test verification
+    python -m analysis.analyze_results summary /path/to/results
+    python -m analysis.analyze_results summary /path/to/results --format markdown
+    python -m analysis.analyze_results summary /path/to/results --swebench-eval  # run actual test verification
 """
 
+import csv
 import json
 import logging
 import subprocess
@@ -216,11 +217,11 @@ def summary(
         raise typer.Exit(1)
 
     runs = load_run_results(results_path)
-    if not runs:
-        console.print("[yellow]No evaluation results found[/yellow]")
-        raise typer.Exit(0)
-
-    console.print(f"\n[bold]Found {len(runs)} evaluation runs[/bold]\n")
+    if format not in ("json", "csv"):
+        if not runs:
+            console.print("[yellow]No evaluation results found[/yellow]")
+            raise typer.Exit(0)
+        console.print(f"\n[bold]Found {len(runs)} evaluation runs[/bold]\n")
 
     # Compute metrics per run
     all_metrics = {}
@@ -244,7 +245,7 @@ def summary(
     elif format == "markdown":
         _print_markdown(all_metrics)
     elif format == "json":
-        console.print(json.dumps(all_metrics, indent=2))
+        print(json.dumps(all_metrics, indent=2))
     elif format == "csv":
         _print_csv(all_metrics)
 
@@ -431,14 +432,18 @@ def _print_markdown(all_metrics: dict):
 
 def _print_csv(all_metrics: dict):
     """Print CSV output."""
-    print("run_id,model,mode,n_instances,n_with_patch,patch_rate,total_cost,avg_cost,total_api_calls,avg_api_calls,total_gn_tool_calls,total_augment_hits,augment_hit_rate")
+    writer = csv.writer(sys.stdout, lineterminator="\n")
+    writer.writerow([
+        "run_id", "model", "mode", "n_instances", "n_with_patch", "patch_rate", "total_cost",
+        "avg_cost", "total_api_calls", "avg_api_calls", "total_gn_tool_calls", "total_augment_hits", "augment_hit_rate",
+    ])
     for run_id, m in sorted(all_metrics.items()):
-        print(
-            f"{run_id},{m['model']},{m['mode']},{m['n_instances']},{m['n_with_patch']},"
-            f"{m['patch_rate']:.4f},{m['total_cost']:.4f},{m['avg_cost']:.4f},"
-            f"{m['total_api_calls']},{m['avg_api_calls']:.1f},{m['total_gn_tool_calls']},"
-            f"{m['total_augment_hits']},{m['augment_hit_rate']:.4f}"
-        )
+        writer.writerow([
+            run_id, m["model"], m["mode"], m["n_instances"], m["n_with_patch"],
+            f"{m['patch_rate']:.4f}", f"{m['total_cost']:.4f}", f"{m['avg_cost']:.4f}",
+            m["total_api_calls"], f"{m['avg_api_calls']:.1f}", m["total_gn_tool_calls"],
+            m["total_augment_hits"], f"{m['augment_hit_rate']:.4f}",
+        ])
 
 
 if __name__ == "__main__":

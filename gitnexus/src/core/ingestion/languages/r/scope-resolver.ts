@@ -42,7 +42,11 @@ import {
 import { rBareName } from './bare-name.js';
 import { applyRCaptureSideChannel, rResolveSelfMember } from './r6-self.js';
 import { perFileSet } from '../../utils/per-file-set.js';
-import { resolveRImportTarget, rNameDefinedInSeveralFiles } from './import-target.js';
+import {
+  resolveRImportTarget,
+  resolveRNamedImport,
+  rNameDefinedInSeveralFiles,
+} from './import-target.js';
 import { collectRUnindexedSources } from './unindexed-sources.js';
 import {
   isRGlobalNameFallbackPlausible,
@@ -338,7 +342,7 @@ export const rScopeResolver: ScopeResolver = {
     // site), so the config is recorded against the objects as received, before any
     // replacement, and again against the final array.
     recordRPackageConfig(parsedFiles, ctx.resolutionConfig);
-    populateRNamespaceImports(parsedFiles, ctx);
+    populateRNamespaceImports(parsedFiles, ctx, resolveRNamedImport);
     populateRQualifiedCalls(parsedFiles, ctx);
     recordRPackageConfig(parsedFiles, ctx.resolutionConfig);
   },

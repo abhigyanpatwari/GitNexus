@@ -34,12 +34,10 @@ import {
 import type { CppCaptureSideChannel } from './capture-side-channel.js';
 import type { CppConstraintPayload } from './constraint-extractor.js';
 import { cppReceiverUsesArrow } from './implicit-object.js';
-import {
-  CPP_NARROWING_HOOKS,
-  cppQualifiedNamespaceOverloads,
-  enclosingNamespaces,
-} from './inline-namespaces.js';
+import { enclosingNamespaces } from './inline-namespaces.js';
 import { cppHasMemberUsing, cppMayDeriveFrom, sameCppConversionClass } from './member-lookup.js';
+import { CPP_NARROWING_HOOKS } from './overload-hooks.js';
+import { cppQualifiedNamespaceOverloads } from './qualified-namespace-call.js';
 import { isArithmeticType } from './standard-conversions.js';
 import { cppAccessCaller, cppAliasNamed, cppNamespaceAliasCall } from './type-aliases.js';
 

@@ -60,6 +60,43 @@ describe('GraphqlExtractor', () => {
     await Promise.all(tempDirs.splice(0).map((dir) => cleanupTempDir(dir)));
   });
 
+  // #4851: glob does not walk `**` into a link.
+  it('finds the same contracts through a linked repository root', async () => {
+    const { root, repo } = await makeRepo({
+      'src/widget.resolver.ts': `
+import { Resolver, Query } from '@nestjs/graphql';
+@Resolver()
+class WidgetResolver {
+  @Query(() => Widget, { name: 'widget' })
+  fetchWidget() { return null; }
+}`,
+      'src/widget.graphql': 'query LoadWidget { widget { id } }',
+      'src/generated.ts': `export const LoadWidgetDocument = ${generatedDocument('query', 'LoadWidget', ['widget'])};`,
+    });
+    const db = executor({
+      fetchWidget: [{ uid: 'provider', name: 'fetchWidget', filePath: 'src/widget.resolver.ts' }],
+      LoadWidgetDocument: [
+        { uid: 'consumer', name: 'LoadWidgetDocument', filePath: 'src/generated.ts' },
+      ],
+    });
+    const linked = `${root}-link`;
+    await fs.symlink(root, linked, process.platform === 'win32' ? 'junction' : 'dir');
+    try {
+      const ids = async (repoPath: string) =>
+        (await new GraphqlExtractor().extract(db, repoPath, { ...repo, repoPath }))
+          .map((c) => `${c.role} ${c.contractId}`)
+          .sort();
+      const direct = await ids(root);
+      expect(direct).toEqual([
+        'consumer graphql::query::widget',
+        'provider graphql::query::widget',
+      ]);
+      expect(await ids(linked)).toEqual(direct);
+    } finally {
+      await fs.rm(linked, { force: true });
+    }
+  });
+
   it('anchors NestJS providers and document consumers to exact real symbols', async () => {
     const { root, repo } = await makeRepo({
       'src/widget.resolver.ts': `

@@ -19,7 +19,7 @@ vi.mock('@ladybugdb/core', () => ({
   },
 }));
 
-vi.mock('../../src/mcp/stdio-capture.js', () => ({
+vi.mock('../../src/lib/stdio-capture.js', () => ({
   realStdoutWrite: vi.fn(),
   realStderrWrite: stderrWriteMock,
   setActiveStdoutWrite: vi.fn(),

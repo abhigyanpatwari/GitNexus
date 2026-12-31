@@ -69,12 +69,12 @@ If you prefer an isolated environment with Claude Code, OpenAI Codex CLI, and Cu
 ## Branch and pull requests
 
 - Use short-lived branches off the default branch of the repo you are targeting.
-- **PR titles MUST follow the conventional-commit format** — `pr-labeler.yml` enforces this on every PR and auto-applies the matching label so release notes group the change correctly.
+- **PR titles require a type, scope and subject.** The `Validate PR title` check runs on every PR. The labeler applies the matching release-note label.
 - **PR description:** what changed, why, how to verify (commands), and any risk or rollback notes.
 
 ### Pull request titles
 
-Format: `<type>[(scope)][!]: <subject>`
+Use `<type>(<scope>): <subject>`. Choose a short scope that names the component or language, such as `cli`, `scope-resolution` or `python`. For multiple scopes, use one pair of parentheses, as in `fix(python,swift): resolve inherited methods`. Use a space after the colon and a subject of at least three characters.
 
 Allowed types and the release-notes section each one lands in (defined in `.github/release.yml`):
 
@@ -90,19 +90,38 @@ Allowed types and the release-notes section each one lands in (defined in `.gith
 | `docs`             | `documentation` | (grouped under Other Changes unless a Docs section is added) |
 | `chore` / `revert` | `chore`         | (excluded from release notes)                                |
 
-Append `!` to the type (e.g. `feat(api)!: drop /v1 endpoint`) or include `BREAKING CHANGE:` in the PR body to flag a breaking change — the labeler then adds the `breaking` label and the 💥 Breaking Changes section is rendered first.
+Append `!` after the scope (e.g. `feat(api)!: drop /v1 endpoint`) or include `BREAKING CHANGE:` in the PR body to flag a breaking change — the labeler then adds the `breaking` label and the 💥 Breaking Changes section is rendered first.
 
 Examples:
 
 ```text
 feat(web): add smart chat scroll
 fix(extractors): resolve silent contract mis-resolution
-perf: avoid O(n²) traversal in heritage walker
+perf(core): avoid O(n²) traversal in heritage walker
 chore(deps): bump vitest to 3.0.0
-ci: standardize workflow concurrency
+ci(actions): standardize workflow concurrency
 ```
 
 Commits within a PR may use any style — only the **merged PR title** shows up in release notes, so that's the one the convention applies to.
+
+The title check runs on open, edit, reopen and every push. Maintainers should allow `pull_request_target` and `issues` for `.github/workflows/labeler.yml` in the repository's Actions policies. To block merges on failure, require **Validate PR title** from **GitHub Actions** in the [main branch ruleset](https://github.com/abhigyanpatwari/GitNexus/rules/16106945).
+
+### Triage labels for PRs and issues
+
+The [labeler](.github/workflows/labeler.yml) runs when you open, edit or reopen a PR or issue. It uses the PR title and changed paths, and checks the paths again after each push. Dependabot keeps its own labels. For issues, the labeler reads the title, the **Area** selection and the summary or feature request. On a blank issue it also reads the opening paragraph.
+
+For example, a `fix(python)` PR changing the Python scope resolver gets `bug` for release notes and four kinds of triage labels.
+
+| Filter | Example | What it identifies |
+| --- | --- | --- |
+| Area | `area:gitnexus` | Package or part of the repository |
+| Layer | `layer:core` | Architectural layer such as the engine, CLI, MCP server or UI |
+| Topic | `topic:languages`, `topic:scope-resolution` | Features or subsystems involved |
+| Language | `lang:python` | Language provider affected |
+
+If more than four languages match, the labeler keeps `topic:languages` and only adds individual language labels for explicit title scopes.
+
+The [rules and label catalog](.github/scripts/triage-labels.cjs) define the available labels. The workflow creates each label on first use. It respects manual additions and removals, and only removes stale catalog labels last applied by GitHub Actions. Severity, priority and workflow triggers stay under maintainer control.
 
 ## Before you open a PR
 
@@ -110,11 +129,29 @@ Commits within a PR may use any style — only the **merged PR title** shows up 
 - [ ] Run `npx tsc --noEmit` in `gitnexus/` and `npx tsc -b --noEmit` in `gitnexus-web/`. Those commands use TypeScript 7. The web app tsconfig lists `lib` `DOM`/`DOM.Iterable` and `jsx: react-jsx` so React/JSX typecheck on 7. Vite/`vitest` keep `@vitejs/plugin-react` with the automatic JSX runtime. Build `gitnexus-shared/dist` first with a parent `lib/tsc.js` (a `gitnexus` install/`npm run build` does this).
 - [ ] At the repo root, run `npm ci` and `npm run lint`. ESLint uses `jiti` to load `eslint.config.mts` and the local TypeScript rules. The ESLint parser still needs the TypeScript 5.9 compiler API.
 - [ ] Run `npm run typecheck:eslint` to check the config, rules and tests with TypeScript 7. The script selects the `@typescript/native` alias explicitly because both compilers provide `tsc`.
-- [ ] Run `node --test eslint-rules/*.test.ts` on Node 22.18+ or `node --experimental-strip-types --test eslint-rules/*.test.ts` on Node 22.12–22.17. The root install supplies all lint dependencies.
+- [ ] Run `node --test eslint-rules/*.test.ts` on Node 22.18+ or `node --experimental-strip-types --test eslint-rules/*.test.ts` on Node 22.12–22.17. The import rules use the [shared scanner](gitnexus/tools/import-graph/), so run `npm ci` in `gitnexus/` too.
 - [ ] No secrets, tokens, or machine-specific paths committed.
 - [ ] Documentation updated if behavior or public CLI/MCP contract changes.
 - [ ] Every new `GITNEXUS_*` environment variable has a row in the **Environment variables** table in [README.md](README.md) — variable, default, effect, and when to tune it.
 - [ ] Pre-commit hook runs clean (`.husky/pre-commit` — formatting via lint-staged + typecheck for staged packages; tests run in CI only).
+
+### Fixing a static import cycle
+
+The [cycle rule](eslint-rules/no-static-import-cycle.ts) suggests which import to change. When cycles overlap, it favors shared edges and drops redundant suggestions. Run `npx eslint --fix path/to/file.ts` on the suggested importing file, then lint again to check the saved graph. The rule can remove a bare self-import or bypass a module that only re-exports the destination and the caller, in that order. It keeps imports synchronous.
+
+The fixer and extraction preview follow static dependencies before proposing a change. If the change could reorder or skip startup work, such as a top-level `await` or an unknown package import, they leave the cycle for review.
+
+For a cycle that needs a new module, preview one extraction at a time from the repository root.
+
+```bash
+patch=$(mktemp)
+(cd gitnexus && node --import tsx tools/import-graph/extract-cycle.ts) > "$patch"
+if [ -s "$patch" ]; then
+  git apply --check "$patch" && cat "$patch"
+fi
+```
+
+The preview leaves the checkout untouched. It can move an independent exported function, carry its type imports, and re-export it at the original path. An empty patch means there is no supported extraction. Review the diff for initialization order and side effects before applying it with `git apply "$patch"`. Run the affected tests, typecheck, and lint again. Mutually recursive functions need a design decision.
 
 ## Code review
 
@@ -374,11 +411,12 @@ routes between two modes based on the triggering event:
   # then redispatch with force: true
   ```
 
-  **Release PRs.** By default, the RC guard skips a manual request when the
-  selected `main` commit has a subject such as `chore: release v1.2.3`
-  (case-insensitive, with an optional squash-merge ` (#NNNN)` suffix), or
-  its squash-merged PR carries the `release` label. The guard allows an
-  explicit `force: true` or `bump: patch|minor|major` request to proceed.
+  **Release PRs.** Use `chore(release): v1.2.3`. By default, the RC guard
+  skips a manual request when the selected `main` commit matches this format
+  or the legacy `chore: release v1.2.3`. It ignores case and accepts an
+  optional squash-merge ` (#NNNN)` suffix. The `release` label on a
+  squash-merged PR also triggers the skip. An explicit `force: true` or
+  `bump: patch|minor|major` request still proceeds.
 
   **Docker-only partial failure:** if `publish` succeeds (npm tarball + tags
   are live) but the `docker` job subsequently fails (e.g. GHCR flakiness),

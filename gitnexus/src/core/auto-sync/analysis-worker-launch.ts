@@ -8,7 +8,7 @@ import type {
   WorkerMessage,
   ContinueMessage,
   GraphPreparedMessage,
-} from '../../server/analyze-worker-protocol.js';
+} from '../analyze-worker-protocol.js';
 import {
   analysisMayEmbed,
   analysisMayExportLegacyVectors,

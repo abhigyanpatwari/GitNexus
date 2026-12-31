@@ -2,6 +2,10 @@
 from django.http import JsonResponse
 
 
+def index(request):
+    return JsonResponse({'links': ['items']})
+
+
 def item_list(request):
     return JsonResponse({'items': []})
 

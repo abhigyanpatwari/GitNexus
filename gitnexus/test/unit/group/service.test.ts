@@ -8,6 +8,10 @@ import {
   type GroupToolPort,
   type GroupRepoHandle,
 } from '../../../src/core/group/service.js';
+import {
+  SymbolIdentityError,
+  SYMBOL_IDENTITY_RECOVERY_SUGGESTION,
+} from '../../../src/core/lbug/query-result-integrity.js';
 import { writeContractRegistry } from '../../../src/core/group/storage.js';
 import {
   formatIndexStatusCell,
@@ -438,11 +442,107 @@ describe('GroupService', () => {
         expect(result.group).toBe('test-group');
         expect(result.query).toBe('auth flow');
         expect(result.results.length).toBeGreaterThan(0);
-        expect(result.per_repo).toHaveLength(2);
+        expect(result.per_repo).toEqual([
+          { repo: 'app/backend', count: 1 },
+          { repo: 'app/frontend', count: 1 },
+        ]);
+        expect(result).not.toHaveProperty('partial');
       } finally {
         vi.unstubAllEnvs();
         cleanup();
       }
+    });
+
+    async function queryWithMembers(port: GroupToolPort) {
+      const { cleanup, tmpDir } = makeTmpGroup();
+      try {
+        vi.stubEnv('GITNEXUS_HOME', tmpDir);
+        return await new GroupService(port).groupQuery({ name: 'test-group', query: 'auth flow' });
+      } finally {
+        vi.unstubAllEnvs();
+        cleanup();
+      }
+    }
+
+    it('distinguishes a failed semantic search from a healthy empty member', async () => {
+      const warning = 'Semantic search failed; results are keyword-only.';
+      const result = await queryWithMembers(
+        makePort({
+          query: async (repo) =>
+            repo.name === 'test-backend' ? { processes: [], warning } : { processes: [] },
+        }),
+      );
+      expect(result).toMatchObject({
+        partial: true,
+        results: [],
+        per_repo: [
+          { repo: 'app/backend', count: 0, warning },
+          { repo: 'app/frontend', count: 0 },
+        ],
+      });
+      expect(result).not.toHaveProperty('per_repo.1.warning');
+    });
+
+    it('keeps ranked hits from both partial and healthy members', async () => {
+      const result = await queryWithMembers(
+        makePort({
+          query: async (repo) =>
+            repo.name === 'test-backend'
+              ? { processes: [{ name: 'checkToken' }], partial: true }
+              : { processes: [{ name: 'login' }] },
+        }),
+      );
+      expect(result).toMatchObject({
+        partial: true,
+        results: [
+          { _repo: 'app/backend', name: 'checkToken' },
+          { _repo: 'app/frontend', name: 'login' },
+        ],
+        per_repo: [
+          { repo: 'app/backend', count: 1, warning: expect.stringMatching(/incomplete/) },
+          { repo: 'app/frontend', count: 1 },
+        ],
+      });
+    });
+
+    it('reports a member query failure without exposing the raw error', async () => {
+      const result = await queryWithMembers(
+        makePort({
+          query: async (repo) =>
+            repo.name === 'test-backend'
+              ? { error: 'internal database error' }
+              : { processes: [{ name: 'login' }] },
+        }),
+      );
+      expect(result).toMatchObject({
+        partial: true,
+        results: [{ _repo: 'app/frontend', name: 'login' }],
+        per_repo: [
+          { repo: 'app/backend', count: 0, warning: expect.stringMatching(/failed/) },
+          { repo: 'app/frontend', count: 1 },
+        ],
+      });
+      expect(JSON.stringify(result)).not.toContain('internal database error');
+    });
+
+    it.each(['thrown', 'returned'])('preserves a %s symbol integrity error', async (mode) => {
+      const error = new SymbolIdentityError();
+      const recoverySuggestion = SYMBOL_IDENTITY_RECOVERY_SUGGESTION;
+      const result = await queryWithMembers(
+        makePort({
+          query: async (repo) => {
+            if (repo.name !== 'test-backend') return { processes: [{ name: 'login' }] };
+            if (mode === 'thrown') throw error;
+            return { error: error.message, recoverySuggestion };
+          },
+        }),
+      );
+      expect(result).toEqual({
+        group: 'test-group',
+        repo: 'app/backend',
+        error: error.message,
+        recoverySuggestion,
+      });
     });
 
     it('test_groupQuery_handles_failing_repo_gracefully', async () => {
@@ -464,7 +564,9 @@ describe('GroupService', () => {
         };
 
         const backendRepo = result.per_repo.find((r) => r.repo === 'app/backend');
-        expect(backendRepo?.count).toBe(0);
+        expect(backendRepo).toMatchObject({ count: 0, warning: expect.stringMatching(/failed/) });
+        expect(result).toMatchObject({ partial: true, results: [{ _repo: 'app/frontend' }] });
+        expect(JSON.stringify(result)).not.toContain('not indexed');
       } finally {
         vi.unstubAllEnvs();
         cleanup();
