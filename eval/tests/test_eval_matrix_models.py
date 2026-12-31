@@ -48,10 +48,13 @@ def test_matrix_runs_each_selected_pair_once(tmp_path, monkeypatch, redo):
 
     assert result.exit_code == 0, result.output
     assert [call.args[:2] for call in run.call_args_list] == [("second", "native"), ("first", "native")]
+    assert all(call.args[5] is redo for call in run.call_args_list)
     summary = json.loads((tmp_path / "matrix_summary.json").read_text())
     assert summary["models"] == ["second", "first"]
     assert summary["modes"] == ["native"]
+    assert summary["runs"]["second_native"]["total"] == 1
     assert summary["runs"]["second_native"]["cost"] == 2
+    assert summary["runs"]["first_native"]["total"] == 1
     assert summary["runs"]["first_native"]["cost"] == 3
 
 
