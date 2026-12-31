@@ -194,30 +194,39 @@ describe('callable-value-flow dependency worklist', () => {
     { references: [9, 12], invokes: [8], linked: false },
     { references: [9], invokes: [8, 12], linked: false },
     { references: [9, 8], invokes: [8], linked: false },
-  ])('only joins an unambiguous wrapper filter %o', ({ references, invokes, linked }) => {
+    { references: [9, 12], invokes: [8, 12], linked: true },
+    { references: [12, 9], invokes: [12, 8], linked: true },
+  ])('only joins unambiguous wrapper evidence %o', ({ references, invokes, linked }) => {
     const scopes = [scope(MODULE, null, 'Module', [entryDef, targetDef])];
+    const handler = { base: 'Handler', cv: 'none', indirection: 'value', pointerDepth: 0 } as const;
     const parsed: ParsedFile = {
       filePath: FILE,
       moduleScope: MODULE,
       scopes,
       parsedImports: [],
       localDefs: [entryDef, targetDef],
-      referenceSites: references.map((endCol) => ({
+      referenceSites: references.map((endCol, index) => ({
         kind: 'call',
         name: 'target',
         atRange: { ...range(1), endCol },
         inScope: MODULE,
+        arity: endCol === 9 ? 1 : 2,
+        argumentTypes: index === references.lastIndexOf(endCol) ? ['Handler'] : undefined,
+        argumentTypeClasses: index === references.lastIndexOf(endCol) ? [handler] : undefined,
       })),
-      callableFlowSites: invokes.map((endCol) => ({
-        kind: 'invoke',
-        invocationKind: 'indirect',
-        callee: { ...operand('target', 1), inScope: MODULE, indirection: 1 },
-        callSite: { ...range(1), endCol },
-        inScope: MODULE,
-      })),
+      callableFlowSites: [
+        ...invokes.map((endCol) => ({
+          kind: 'invoke' as const,
+          invocationKind: 'indirect' as const,
+          callee: { ...operand('target', 1), inScope: MODULE, indirection: 1 },
+          callSite: { ...range(1), endCol },
+          inScope: MODULE,
+        })),
+        { kind: 'argument', callSite: range(1), parameterIndex: 0, source: operand('entry', 1) },
+      ],
     };
     const reject = () => false;
-    const { invocationFilters } = collectDeferredIndirectCollection(
+    const { invocationFilters, callSignaturesBySite } = collectDeferredIndirectCollection(
       [parsed],
       indexes(scopes),
       (site) => (site.atRange.endCol === 9 ? reject : undefined),
@@ -225,6 +234,136 @@ describe('callable-value-flow dependency worklist', () => {
     expect(invocationFilters?.get(`${FILE}:1:0:1:9`)).toBe(reject);
     expect(invocationFilters?.get(`${FILE}:1:0:1:8`)).toBe(linked ? reject : undefined);
     expect(invocationFilters?.has(`${FILE}:1:0:1:12`)).toBe(false);
+    const count = references.includes(8) ? 2 : 1;
+    const expected =
+      linked || references.includes(8)
+        ? { parameterCount: count, parameterTypes: ['Handler'], parameterTypeClasses: [handler] }
+        : undefined;
+    expect(callSignaturesBySite.get(`${FILE}:1:0:1:8`)).toEqual(expected);
+    expect(callSignaturesBySite.size).toBe(expected ? 1 : 0);
+  });
+
+  it.each([
+    { arity: 1, wrapped: false, precomputed: 'all' },
+    { arity: 2, wrapped: false, precomputed: 'none' },
+    { arity: 2, wrapped: false, precomputed: 'sites' },
+    { arity: 1, wrapped: true, precomputed: 'all' },
+    { arity: 2, wrapped: true, precomputed: 'none' },
+    { arity: 1, wrapped: true, precomputed: 'sites' },
+  ])('passes a callback only to the selected overload %o', ({ arity, wrapped, precomputed }) => {
+    // Both declarations share a graph id. Only the formal belonging to the
+    // overload selected by the reference should receive entry.
+    const owners = [1, 2].map((parameterCount) => ({
+      ...targetDef,
+      nodeId: `def:${FILE}#${parameterCount + 2}:0:Function:target`,
+      parameterCount,
+      requiredParameterCount: parameterCount,
+    }));
+    const localDefs = [entryDef, ...owners];
+    const bindings = new Map<string, readonly BindingRef[]>([
+      ['entry', [{ def: entryDef, origin: 'local' }]],
+    ]);
+    const scopes = [
+      {
+        ...scope(MODULE, null, 'Module', localDefs, bindings),
+        range: { ...range(1), endLine: 12 },
+      },
+      ...owners.map((def, i) => ({
+        ...scope(`scope:target${i}` as ScopeId, MODULE, 'Function', [def]),
+        range: range(i + 3),
+      })),
+    ];
+    const model = {
+      ...indexes(scopes),
+      defs: buildDefIndex(localDefs),
+      qualifiedNames: buildQualifiedNameIndex(localDefs),
+    };
+    const callSite = range(10);
+    const callbacks = scopes
+      .slice(1)
+      .map((s) => ({ ...operand('callback', s.range.startLine), inScope: s.id }));
+    const parsed: ParsedFile = {
+      filePath: FILE,
+      moduleScope: MODULE,
+      scopes,
+      localDefs,
+      parsedImports: [],
+      referenceSites: [
+        {
+          kind: 'call',
+          name: 'dispatch',
+          atRange: wrapped ? { ...callSite, endCol: 9 } : callSite,
+          inScope: MODULE,
+          arity,
+        },
+        ...callbacks.map((callee) => ({
+          kind: 'call' as const,
+          name: 'callback',
+          atRange: callee.atRange,
+          inScope: callee.inScope,
+        })),
+      ],
+      callableFlowSites: [
+        {
+          kind: 'invoke',
+          callSite,
+          inScope: MODULE,
+          invocationKind: 'indirect',
+          callee: { ...operand('dispatch', 10), inScope: MODULE, indirection: 1 },
+        },
+        {
+          kind: 'argument',
+          callSite,
+          parameterIndex: 0,
+          source: { ...operand('entry', 10), inScope: MODULE },
+          directCalleeName: 'target',
+        },
+        ...callbacks.flatMap(
+          (binding): NonNullable<ParsedFile['callableFlowSites']> => [
+            {
+              kind: 'formal',
+              binding,
+              ownerName: 'target',
+              ownerRange: binding.atRange,
+              parameterIndex: 0,
+              passingMode: 'value',
+            },
+            {
+              kind: 'invoke',
+              callSite: binding.atRange,
+              inScope: binding.inScope,
+              callee: binding,
+              invocationKind: 'indirect',
+            },
+          ],
+        ),
+      ],
+    };
+    const graph = createKnowledgeGraph();
+    for (const name of ['entry', 'target']) {
+      graph.addNode({
+        id: `Function:${FILE}:${name}`,
+        label: 'Function',
+        properties: { filePath: FILE, name, qualifiedName: name },
+      });
+    }
+    const calleeIds = createCalleeIdAccumulator();
+    calleeIds.add(FILE, 10, 0, `Function:${FILE}:target`);
+    const collected = collectDeferredIndirectCollection([parsed], model);
+    emitCallableValueFlow({
+      graph,
+      scopes: model,
+      parsedFiles: [parsed],
+      nodeLookup: buildGraphNodeLookup(graph),
+      calleeIds,
+      language: 'typescript',
+      ...(precomputed !== 'none' && { deferredIndirectSites: collected.sites }),
+      ...(precomputed === 'all' && { callSignaturesBySite: collected.callSignaturesBySite }),
+    });
+    const line = arity + 2;
+    expect([...graph.iterRelationshipsByType('CALLS')].map((edge) => edge.id)).toEqual([
+      expect.stringContaining(`:entry:${line}:0:${line}:8`),
+    ]);
   });
 
   it.each([

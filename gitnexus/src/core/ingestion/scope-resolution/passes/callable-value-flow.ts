@@ -129,16 +129,11 @@ function onlyUnmatchedRange(ranges: ReadonlySet<string>, matched: ReadonlySet<st
   return unmatched;
 }
 
-// A wrapper can extend beyond the synthesized invoke. Pair exact spans first,
-// then transfer a filter only when one reference and one invoke remain at this
-// start. A nested call must never inherit another expression's filter.
-function linkInvocationFilters(
-  parsed: ParsedFile,
-  starts: ReadonlySet<string>,
-  filters: Map<string, InvocationFilter> | undefined,
-) {
-  if (!filters || starts.size === 0) return;
-  // Keep the full range sets local to the few starts with provider filters.
+// Full range sets are only needed at starts with a mismatched call.
+// Pair exact spans first, then allow a single unambiguous wrapper.
+function matchCallRanges(parsed: ParsedFile, starts: ReadonlySet<string>) {
+  const wrappers = new Map<string, string>();
+  if (starts.size === 0) return wrappers;
   const ranges = new Map<string, { references: Set<string>; invokes: Set<string> }>();
   for (const start of starts) ranges.set(start, { references: new Set(), invokes: new Set() });
   for (const site of parsed.callableFlowSites ?? []) {
@@ -153,11 +148,77 @@ function linkInvocationFilters(
   }
   for (const { references, invokes } of ranges.values()) {
     const reference = onlyUnmatchedRange(references, invokes);
-    const accepts = reference && filters.get(reference);
-    if (!accepts) continue;
+    if (!reference) continue;
     const invoke = onlyUnmatchedRange(invokes, references);
-    if (invoke) filters.set(invoke, accepts);
+    if (invoke) wrappers.set(reference, invoke);
   }
+  return wrappers;
+}
+
+function callFlowRanges(parsed: ParsedFile) {
+  const invokeStarts = new Set<string>();
+  const invokeKeys = new Set<string>();
+  const argumentKeys = new Set<string>();
+  for (const site of parsed.callableFlowSites ?? []) {
+    if (site.kind === 'argument') argumentKeys.add(selectedCallKey(parsed.filePath, site.callSite));
+    if (site.kind !== 'invoke') continue;
+    invokeStarts.add(callableFlowSiteKey(parsed.filePath, site.callSite));
+    invokeKeys.add(selectedCallKey(parsed.filePath, site.callSite));
+  }
+  const canonical = new Set<string>();
+  const mismatches = new Set<string>();
+  if (invokeStarts.size === 0)
+    return { canonical, argumentKeys, wrappers: new Map<string, string>() };
+  for (const site of parsed.referenceSites) {
+    if (site.kind !== 'call') continue;
+    const start = callableFlowSiteKey(parsed.filePath, site.atRange);
+    if (!invokeStarts.has(start)) continue;
+    canonical.add(start);
+    if (!invokeKeys.has(selectedCallKey(parsed.filePath, site.atRange))) mismatches.add(start);
+  }
+  return { canonical, argumentKeys, wrappers: matchCallRanges(parsed, mismatches) };
+}
+
+function recordCallSignature(
+  signatures: Map<string, CallableFlowExpectedSignature>,
+  key: string,
+  site: ReferenceSite,
+) {
+  const signature: CallableFlowExpectedSignature = {
+    ...(site.arity !== undefined ? { parameterCount: site.arity } : {}),
+    ...(site.argumentTypes !== undefined ? { parameterTypes: site.argumentTypes } : {}),
+    ...(site.argumentTypeClasses !== undefined
+      ? { parameterTypeClasses: site.argumentTypeClasses }
+      : {}),
+  };
+  const previous = signatures.get(key);
+  if (previous === undefined || signatureEvidence(signature) > signatureEvidence(previous)) {
+    signatures.set(key, signature);
+  }
+}
+
+// Use the same reference-to-invoke match for filtering and overload selection,
+// including when the solver has to build its own signature index.
+function collectInvocationEvidence(
+  parsed: ParsedFile,
+  signatures: Map<string, CallableFlowExpectedSignature>,
+  recordFilter?: (site: ReferenceSite, key: string, invoke?: string) => void,
+) {
+  if (!parsed.callableFlowSites?.length) return;
+  const { canonical, argumentKeys, wrappers } = callFlowRanges(parsed);
+  if (canonical.size === 0 && argumentKeys.size === 0) return;
+  for (const site of parsed.referenceSites) {
+    if (site.kind !== 'call') continue;
+    const key = selectedCallKey(parsed.filePath, site.atRange);
+    const argument = argumentKeys.has(key);
+    // Direct calls can pass callbacks without an indirect invoke.
+    if (!argument && !canonical.has(callableFlowSiteKey(parsed.filePath, site.atRange))) continue;
+    const invoke = wrappers.get(key);
+    recordFilter?.(site, key, invoke);
+    if (argument) recordCallSignature(signatures, key, site);
+    if (invoke && argumentKeys.has(invoke)) recordCallSignature(signatures, invoke, site);
+  }
+  return canonical;
 }
 
 export interface DeferredIndirectCollection {
@@ -204,6 +265,33 @@ export function collectDeferredIndirectCollection(
   ) {
     return { sites: out, callSignaturesBySite };
   }
+  const flowCells = collectFlowCells(parsedFiles, scopes);
+  for (const parsed of parsedFiles) {
+    const canonical = collectInvocationEvidence(
+      parsed,
+      callSignaturesBySite,
+      (site, key, invoke) => {
+        const accepts = scopes && filter?.(site, parsed.filePath, scopes);
+        if (!accepts) return;
+        invocationFilters ??= new Map();
+        invocationFilters.set(key, accepts);
+        if (invoke) invocationFilters.set(invoke, accepts);
+      },
+    );
+    if (!canonical?.size) continue;
+    for (const site of parsed.callableFlowSites ?? []) {
+      if (site.kind !== 'invoke') continue;
+      const key = callableFlowSiteKey(parsed.filePath, site.callSite);
+      if (canonical.has(key) && shouldDeferInvoke(parsed.filePath, site, flowCells, scopes)) {
+        out.add(key);
+      }
+    }
+  }
+  if (out.size === 0) callSignaturesBySite.clear();
+  return { sites: out, callSignaturesBySite, ...(invocationFilters && { invocationFilters }) };
+}
+
+function collectFlowCells(parsedFiles: readonly ParsedFile[], scopes?: ScopeResolutionIndexes) {
   const flowCells = new Set<string>();
   if (scopes !== undefined) {
     for (const parsed of parsedFiles) {
@@ -217,81 +305,35 @@ export function collectDeferredIndirectCollection(
       }
     }
   }
-  for (const parsed of parsedFiles) {
-    const invokeKeys = new Set<string>();
-    const argumentKeys = new Set<string>();
-    for (const site of parsed.callableFlowSites ?? []) {
-      if (site.kind === 'invoke')
-        invokeKeys.add(callableFlowSiteKey(parsed.filePath, site.callSite));
-      if (site.kind === 'argument')
-        argumentKeys.add(selectedCallKey(parsed.filePath, site.callSite));
-    }
-    if (invokeKeys.size === 0 && argumentKeys.size === 0) continue;
-    const canonical = new Set<string>();
-    const filteredStarts = new Set<string>();
-    for (const site of parsed.referenceSites) {
-      if (site.kind !== 'call') continue;
-      // A callable wrapper and its synthesized invoke can end at different
-      // columns. Join them at the start, but keep each call's evidence separate.
-      const start = callableFlowSiteKey(parsed.filePath, site.atRange);
-      const invocation = invokeKeys.has(start);
-      const key = selectedCallKey(parsed.filePath, site.atRange);
-      const argument = argumentKeys.has(key);
-      if (!invocation && !argument) continue;
-      if (invocation) canonical.add(start);
-      // A direct function can receive a callback without having an indirect
-      // invocation fact. Its arguments still depend on the same call check.
-      const accepts = scopes && filter?.(site, parsed.filePath, scopes);
-      if (accepts) {
-        invocationFilters ??= new Map();
-        invocationFilters.set(key, accepts);
-        filteredStarts.add(start);
-      }
-      if (!argument) continue;
-      const signature: CallableFlowExpectedSignature = {
-        ...(site.arity !== undefined ? { parameterCount: site.arity } : {}),
-        ...(site.argumentTypes !== undefined ? { parameterTypes: site.argumentTypes } : {}),
-        ...(site.argumentTypeClasses !== undefined
-          ? { parameterTypeClasses: site.argumentTypeClasses }
-          : {}),
-      };
-      const previous = callSignaturesBySite.get(key);
-      if (previous === undefined || signatureEvidence(signature) > signatureEvidence(previous)) {
-        callSignaturesBySite.set(key, signature);
-      }
-    }
-    linkInvocationFilters(parsed, filteredStarts, invocationFilters);
-    for (const site of parsed.callableFlowSites ?? []) {
-      if (site.kind !== 'invoke') continue;
-      const key = callableFlowSiteKey(parsed.filePath, site.callSite);
-      if (!canonical.has(key)) continue;
-      // Published members have an owner. A write to some other receiver's
-      // same-named field cannot redefine this namespace's member.
-      if (
-        scopes &&
-        site.receiver &&
-        site.invocationKind === 'indirect' &&
-        declaredNamespaceValue(
-          site.receiver.qualifiedName ?? site.receiver.name,
-          site.callee.name,
-          site.inScope,
-          scopes,
-          site.callSite,
-        ) !== undefined
-      )
-        continue;
-      if (
-        scopes === undefined ||
-        site.invocationKind === 'member-pointer' ||
-        site.callee.indirection > 0 ||
-        flowCells.has(canonicalBindingKey(parsed.filePath, site.callee, scopes))
-      ) {
-        out.add(key);
-      }
-    }
-  }
-  if (out.size === 0) callSignaturesBySite.clear();
-  return { sites: out, callSignaturesBySite, ...(invocationFilters && { invocationFilters }) };
+  return flowCells;
+}
+
+function shouldDeferInvoke(
+  filePath: string,
+  site: CallableFlowInvokeSite,
+  flowCells: ReadonlySet<string>,
+  scopes?: ScopeResolutionIndexes,
+) {
+  if (!scopes) return true;
+  // Published members have an owner. A write to some other receiver's
+  // same-named field cannot redefine this namespace's member.
+  if (
+    site.receiver &&
+    site.invocationKind === 'indirect' &&
+    declaredNamespaceValue(
+      site.receiver.qualifiedName ?? site.receiver.name,
+      site.callee.name,
+      site.inScope,
+      scopes,
+      site.callSite,
+    ) !== undefined
+  )
+    return false;
+  return (
+    site.invocationKind === 'member-pointer' ||
+    site.callee.indirection > 0 ||
+    flowCells.has(canonicalBindingKey(filePath, site.callee, scopes))
+  );
 }
 
 function flowCellOperand(site: CallableFlowSite): CallableFlowOperand | undefined {
@@ -2398,23 +2440,7 @@ function indexCallSignatures(
   parsedFiles: readonly ParsedFile[],
 ): ReadonlyMap<string, CallableFlowExpectedSignature> {
   const out = new Map<string, CallableFlowExpectedSignature>();
-  for (const parsed of parsedFiles) {
-    for (const site of parsed.referenceSites) {
-      if (site.kind !== 'call') continue;
-      const signature: CallableFlowExpectedSignature = {
-        ...(site.arity !== undefined ? { parameterCount: site.arity } : {}),
-        ...(site.argumentTypes !== undefined ? { parameterTypes: site.argumentTypes } : {}),
-        ...(site.argumentTypeClasses !== undefined
-          ? { parameterTypeClasses: site.argumentTypeClasses }
-          : {}),
-      };
-      const key = selectedCallKey(parsed.filePath, site.atRange);
-      const previous = out.get(key);
-      if (previous === undefined || signatureEvidence(signature) > signatureEvidence(previous)) {
-        out.set(key, signature);
-      }
-    }
-  }
+  for (const parsed of parsedFiles) collectInvocationEvidence(parsed, out);
   return out;
 }
 
