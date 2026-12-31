@@ -7,11 +7,15 @@ import { logger } from '../core/logger.js';
 import { formatIndexStatusCell } from './group-status-format.js';
 import { IntegerOptionError, parseIntegerOption } from './int-option.js';
 
-async function writeGroupConfig(groupDir: string, config: GroupConfig): Promise<void> {
+function dumpGroupConfig(config: GroupConfig): string {
+  const yaml = createRequire(import.meta.url)('js-yaml') as typeof import('js-yaml');
+  return yaml.dump(config);
+}
+
+async function writeGroupConfig(groupDir: string, content: string): Promise<void> {
   const { writeFile } = await import('node:fs/promises');
   const { join } = await import('node:path');
-  const yaml = createRequire(import.meta.url)('js-yaml') as typeof import('js-yaml');
-  await writeFile(join(groupDir, 'group.yaml'), yaml.dump(config), 'utf-8');
+  await writeFile(join(groupDir, 'group.yaml'), content, 'utf-8');
 }
 
 type FlagValue = string | boolean | undefined;
@@ -104,7 +108,7 @@ export function registerGroupCommands(program: Command): void {
       if (!config) return;
       config.repos[groupPath] = registryName;
 
-      await writeGroupConfig(groupDir, config);
+      await writeGroupConfig(groupDir, dumpGroupConfig(config));
       console.log(`Added ${registryName} as "${groupPath}" to group "${groupName}"`);
       console.log(`Run: gitnexus group sync ${groupName}`);
     });
@@ -123,7 +127,19 @@ export function registerGroupCommands(program: Command): void {
         return;
       }
       delete config.repos[repoPath];
-      await writeGroupConfig(groupDir, config);
+      const content = dumpGroupConfig(config);
+      const { parseGroupConfig } = await import('../core/group/config-parser.js');
+      try {
+        parseGroupConfig(content);
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        logger.error(
+          `Cannot remove "${repoPath}" from "${groupName}". Update group.yaml first: ${reason}`,
+        );
+        process.exitCode = 1;
+        return;
+      }
+      await writeGroupConfig(groupDir, content);
       console.log(`Removed "${repoPath}" from group "${groupName}"`);
     });
 

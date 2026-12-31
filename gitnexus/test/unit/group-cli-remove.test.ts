@@ -5,6 +5,7 @@ import { Command } from 'commander';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { registerGroupCommands } from '../../src/cli/group.js';
 import { loadGroupConfig } from '../../src/core/group/config-parser.js';
+import { _captureLogger } from '../../src/core/logger.js';
 
 const manifest = `version: 1
 name: team
@@ -61,5 +62,25 @@ describe('group remove', () => {
       ...before,
       repos: { web: 'frontend', 'services/api': 'backend', 'services/events': 'events' },
     });
+  });
+
+  it.each([
+    ['web', 'links[0].from'],
+    ['services/api', 'links[0].to'],
+    ['services/events', 'socketio_servers entry for services/events/src/main.ts'],
+  ])('refuses to remove %s without rewriting the manifest', async (member, reference) => {
+    const logs = _captureLogger();
+    try {
+      await remove(member);
+
+      expect(fs.readFileSync(path.join(groupDir, 'group.yaml'), 'utf8')).toBe(manifest);
+      expect(process.exitCode).toBe(1);
+      expect(console.log).not.toHaveBeenCalled();
+      expect(logs.records().map((record) => record.msg)).toEqual([
+        expect.stringContaining(reference),
+      ]);
+    } finally {
+      logs.restore();
+    }
   });
 });
