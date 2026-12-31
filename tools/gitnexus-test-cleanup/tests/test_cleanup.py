@@ -1,0 +1,740 @@
+"""Only synthetic repos and disposable directories. Never use the caller's checkout."""
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import cleanup as c
+import offload as mac
+import probe as p
+
+SYSTEM_PIDS = p.pids
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="gn-cleanup-fixture-")
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.repo = self.base / "GitNexus"
+        self.root = self.base / "gitnexus-delivery-4850.fixture"
+        self.root.mkdir(mode=0o700)
+        (self.repo / "gitnexus").mkdir(parents=True)
+        for path, name in [(self.repo, "gitnexus-monorepo"), (self.repo / "gitnexus", "gitnexus")]:
+            (path / "package.json").write_text(json.dumps({"name": name}))
+        self.enter(patch.dict(os.environ, HOME=str(self.base), GIT_CONFIG_NOSYSTEM="1"))
+        self.enter(patch.object(c, "BASES", (self.base,)))
+        self.enter(patch.object(c, "NPX", self.base / ".npm/_npx"))
+        self.visible = []
+        self.enter(patch.object(p, "pids", lambda: self.visible))
+        self.git("init", "-q")
+        self.git("add", "package.json", "gitnexus/package.json")
+        self.git("-c", "user.email=tests@invalid", "-c", "user.name=fixture", "commit", "-qm", "base")
+        self.target = p.identity(self.repo)
+        self.cache = self.make("node-compile-cache")
+        self.now = time.time_ns() + 8 * 86400 * 10**9
+        self.enter(patch.object(time, "time_ns", lambda: self.now))
+
+    def enter(self, cm):
+        cm.start()
+        self.addCleanup(cm.stop)
+
+    def git(self, *args):
+        return p.git(self.repo, "-c", "core.hooksPath=/dev/null", *args)
+
+    def make(self, name):
+        d = self.root / name
+        d.mkdir(parents=True)
+        label = "data"
+        if c.cache_name(d, os.getuid()):
+            label = "101-" + "a" * 40 if d.name.startswith("tsx") else "01b65814"
+        (d / label).write_bytes(b"x" * 10000)
+        return d
+
+    def plan(self, *paths, archive=()):
+        return c.plan(self.target, paths, [self.root], archive)
+
+    def apply(self, review, **kw):
+        return c.apply(self.target, review, review["id"], **kw)
+
+    def test_dry_run_overlap_hard_links_and_repeat(self):
+        other = self.make("worker's copy/only-installed-cache/_cacache")
+        os.link(other / "01b65814", other / "04821a32")
+        before = p.scan(other, p.mounts(), [100])[0]
+        review = self.plan(other, self.cache, other / "missing")
+        self.assertEqual(before, p.scan(other, p.mounts(), [100])[0])
+        self.assertEqual([r["action"] for r in review["items"]].count("remove"), 2)
+        expected = sum(x.stat().st_blocks * 512 for x in (other, other / "01b65814", self.cache,
+                                                         self.cache / "01b65814"))
+        self.assertEqual(review["counted_bytes"], expected)
+        self.assertEqual(self.apply(review)["removed_bytes"], expected)
+        self.assertFalse(other.exists() or self.cache.exists())
+        self.assertEqual(self.apply(review)["removed_bytes"], 0)
+        self.cache.mkdir()
+        self.assertEqual(self.apply(review)["removed_bytes"], 0)
+        self.assertTrue(self.cache.exists())
+
+    def test_no_provenance_bad_approval_recent_and_edited_plan(self):
+        self.assertEqual(c.plan(self.target, [self.cache])["items"][0]["action"], "keep")
+        review = self.plan(self.cache)
+        with self.assertRaises(ValueError):
+            c.apply(self.target, review, "old id")
+        review["items"][0]["path"] = str(self.repo)
+        with self.assertRaises(ValueError):
+            self.apply(review)
+        self.now = int(time.time() * 1e9)
+        self.assertIn("recent", self.plan(self.cache)["items"][0]["reason"])
+        self.assertTrue(self.cache.exists())
+
+    def test_separate_nested_age_decisions(self):
+        eligible = [self.make(f"{i}/tsx-cache-{os.getuid()}") for i in range(14)]
+        fresh = [self.make(f"fresh{i}/node-compile-cache") for i in range(4)]
+        for d in fresh:
+            os.utime(d / "01b65814", ns=(self.now, self.now))
+        review = self.plan(*eligible, *fresh)
+        self.assertEqual(len(self.apply(review)["results"]), 14)
+        self.assertTrue(all(x.exists() for x in fresh))
+        self.assertFalse(any(x.exists() for x in eligible))
+
+    def test_registered_worktrees_and_uncommitted_edits(self):
+        src = self.root / "src"
+        other = self.repo / ".worktrees/ship-6e31a07db-copy"
+        siblings = [other.with_name(f"ship-6e31a07db-{i}") for i in range(6)]
+        siblings.extend(other.with_name(f"deliver-{i}") for i in range(9))
+        for d in (src, other, *siblings):
+            self.git("worktree", "add", "--detach", "-q", str(d))
+        (src / "package.json").write_text("staged")
+        p.git(src, "add", "package.json")
+        (src / "package.json").write_text("unstaged")
+        (src / "untracked").touch()
+        before = p.git(src, "status", "--porcelain", "-z")
+        self.target = p.identity(self.repo)
+        self.assertEqual(len(self.target["worktrees"]), 18)
+        self.assertIn(str(src), self.target["worktrees"])
+        self.assertIn(str(other), self.target["worktrees"])
+        review = self.plan(src, other, archive=[src])
+        self.assertTrue(all(r["action"] == "keep" for r in review["items"]))
+        self.assertEqual(self.apply(review)["removed_bytes"], 0)
+        self.assertEqual(before, p.git(src, "status", "--porcelain", "-z"))
+        self.assertTrue((other / ".git").exists())
+
+    def test_root_and_child_overlap_and_external_link(self):
+        root = self.repo / ".worktrees/deliver-evidence"
+        cache = self.make(root / "ship-6e31a07db/4172/node-compile-cache")
+        review = self.plan(root, cache)
+        self.assertEqual(review["counted_bytes"], review["items"][0]["allocated_bytes"])
+        self.assertIn("overlap", review["items"][1]["reason"])
+        os.link(cache / "01b65814", self.cache / "external-link")
+        self.assertIn("external hard link", self.plan(self.cache)["items"][0]["reason"])
+
+    def test_symlinks_to_shared_dependencies_and_sibling_git(self):
+        main = self.repo / ".worktrees/deliver-4850/gitnexus/node_modules"
+        main.mkdir(parents=True)
+        (main / "valuable").touch()
+        for name in ["gitnexus-test-fixture", "runtime-b"]:
+            d = self.make(name + "/gitnexus")
+            (d / "node_modules").symlink_to(main, target_is_directory=True)
+            (d / ".git").mkdir()
+            self.assertEqual(self.apply(self.plan(d, d / "node_modules"))["removed_bytes"], 0)
+            self.assertTrue((d / ".git").is_dir())
+        (self.cache / "deadbeef").symlink_to(main)
+        review = self.plan(self.cache)
+        self.assertIn("symlink", review["items"][0]["reason"])
+        self.assertEqual(self.apply(review)["removed_bytes"], 0)
+        self.assertTrue((main / "valuable").exists())
+
+    def test_post_plan_replacements_new_files_and_mount(self):
+        for change in ("edit", "new", "mount", "swap", "ancestor"):
+            cache = self.make(change + "/node-compile-cache")
+            review = self.plan(cache)
+            if change == "edit":
+                (cache / "01b65814").write_text("new")
+            if change == "new":
+                (cache / "unexpected").touch()
+            if change == "swap":
+                cache.rename(cache.with_name("moved"))
+                cache.symlink_to(self.cache)
+            if change == "ancestor":
+                parent = cache.parent
+                parent.rename(parent.with_name("original"))
+                parent.symlink_to(parent.with_name("original"))
+            table = p.mounts()
+            if change == "mount":
+                table[cache] = ("new", "ext4", "/")
+            with patch.object(p, "mounts", return_value=table):
+                self.assertEqual(self.apply(review)["removed_bytes"], 0, change)
+            self.assertTrue((cache / "01b65814").exists())
+
+    def test_live_cwd_open_log_mapping_lock_and_waiter(self):
+        review = self.plan(self.cache)
+        worker = """import fcntl, mmap, sys
+f=open("01b65814","r+b")
+m=mmap.mmap(f.fileno(),0)
+fcntl.flock(f,fcntl.LOCK_EX)
+print("ready",flush=True)
+sys.stdin.read()
+"""
+        with subprocess.Popen([sys.executable, "-c", worker], cwd=self.cache,
+                              stdout=subprocess.PIPE, stdin=subprocess.PIPE) as child:
+            self.visible.append(Path("/proc") / str(child.pid))
+            try:
+                self.assertEqual(child.stdout.readline(), b"ready\n")
+                active = " ".join(self.plan(self.cache)["items"][0]["activity"])
+                for field in ("cwd", "open", "map", "lock"):
+                    self.assertIn(field, active)
+                self.assertEqual(self.apply(review)["removed_bytes"], 0)
+            finally:
+                child.stdin.close()
+        self.assertTrue(self.cache.exists())
+
+    def test_queued_or_incomplete_and_retry_units(self):
+        for marker in ("source.ready", "backend.ready", "deps.ready", "queue.pending"):
+            file = self.root / marker
+            file.touch()
+            self.assertEqual(self.apply(self.plan(self.cache))["removed_bytes"], 0)
+            file.unlink()
+        with patch.object(p, "activity", return_value=({str(self.root): set()}, set(), False)):
+            self.assertEqual(self.apply(self.plan(self.cache))["removed_bytes"], 0)
+        self.assertTrue(self.cache.exists())
+
+    def test_npx_dedicated_and_unrelated(self):
+        paths = []
+        for i, name in enumerate(("gitnexus", "gitnexus", "other")):
+            d = c.NPX / (str(i) * 16)
+            pkg = d / "node_modules" / name
+            pkg.mkdir(parents=True)
+            (pkg / "package.json").write_text(json.dumps({"name": name, "version": "1.6.12"}))
+            (d / "package.json").write_text(json.dumps({"dependencies": {name: "^1.6.12"}}))
+            (d / "node_modules/.bin").mkdir()
+            (d / "node_modules/.bin" / name).symlink_to("../" + name + "/cli.js")
+            paths.append(d)
+        shared = c.NPX.parent / "_cacache"
+        shared.mkdir()
+        worker = [sys.executable, "-c", "import sys;print('ready',flush=True);sys.stdin.read()"]
+        with subprocess.Popen(worker, cwd=paths[-1], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+            self.visible.append(Path("/proc") / str(child.pid))
+            try:
+                self.assertEqual(child.stdout.readline(), b"ready\n")
+                review = self.plan(*paths, shared)
+                self.assertEqual(sum(r["action"] == "remove" for r in review["items"]), 2)
+                result = self.apply(review)
+            finally:
+                child.stdin.close()
+        self.assertGreater(result["removed_bytes"], 0)
+        self.assertFalse(paths[0].exists() or paths[1].exists())
+        self.assertTrue(paths[-1].exists() and shared.exists())
+
+    def test_archive_then_restore_and_change_after_verification(self):
+        src = self.make("old copy's/runtime-latest")
+        review = self.plan(src, archive=[src])
+        row = review["items"][0]
+        def send(f):
+            mac.send(str(src), c.recheck(self.target, review, row), row["fingerprint"], f)
+        with patch.object(sys, "platform", "darwin"):
+            folder = mac.archive(self.base, row, send)
+        self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(json.loads((folder / "manifest.json").read_text())["original"], str(src))
+        receipts = {str(src): row["fingerprint"]}
+        self.assertGreater(self.apply(review, receipts=receipts)["removed_bytes"], 0)
+        self.assertFalse(src.exists())
+        restored = self.base / "restored copy"
+        mac.restore(folder, restored)
+        self.assertEqual((restored / "data").read_bytes(), b"x" * 10000)
+        with self.assertRaises(FileExistsError):
+            mac.restore(folder, restored)
+        src.mkdir()
+        (src / "new").touch()
+        self.assertEqual(self.apply(review, receipts=receipts)["removed_bytes"], 0)
+        self.assertTrue((src / "new").exists())
+
+    def test_failed_archive_keeps_original(self):
+        src = self.make("src")
+        review = self.plan(src, archive=[src])
+        self.assertEqual(review["items"][0]["action"], "archive")
+        with patch.object(sys, "platform", "darwin"), self.assertRaises(OSError):
+            mac.archive(self.base, review["items"][0], lambda f: f.write(b"corrupt stream"))
+        self.assertEqual(self.apply(review)["removed_bytes"], 0)
+        self.assertTrue((src / "data").exists())
+
+    def test_result_exit_failure_and_oom(self):
+        for code in (0, 130, 1, 137):
+            command = [sys.executable, "-c", "import os, pathlib, sys; "
+                       "r=pathlib.Path(os.environ['GITNEXUS_TEST_OUTPUT']); "
+                       "(r/'screenshots/test.png').touch(); (r/'inputs/src').touch(); "
+                       "(r/'traces/probe.zip').touch(); print('confidential-test-output'); "
+                       f"sys.exit({code})"]
+            info, returned = c.run(self.target, self.repo, command, True)
+            self.assertEqual(returned, code)
+            self.assertNotIn("confidential-test-output", json.dumps(info))
+            self.assertEqual(json.loads(Path(info["receipt"]).read_bytes())["exit_code"], code)
+            root = Path(info["outputs"])
+            if code:
+                for name in ("screenshots/test.png", "inputs/src", "traces/probe.zip", "test.log"):
+                    self.assertTrue((root / name).exists())
+                self.assertEqual(self.apply(self.plan(root))["removed_bytes"], 0)
+            else:
+                self.assertFalse(root.exists(), info)
+            if code == 137:
+                self.assertEqual(info["status"], "failed")
+        with patch.object(p, "memory", side_effect=[{"oom_kill": 2}, {"oom_kill": 3}]):
+            info, returned = c.run(self.target, self.repo, [sys.executable, "-c", "pass"], True)
+        self.assertEqual(returned, 0)
+        self.assertTrue(Path(info["outputs"]).exists())
+        self.assertEqual(info["cgroup_oom_kills"], 1)
+
+    def test_worker_and_external_queue(self):
+        src = """import os,pathlib,subprocess,sys
+q=pathlib.Path(os.environ['GITNEXUS_TEST_QUEUE'])/'queued'
+q.touch()
+subprocess.Popen([sys.executable, '-c', 'import time,os,sys; time.sleep(.35);os.unlink(sys.argv[1])', str(q)])
+"""
+        start = time.monotonic()
+        info, code = c.run(self.target, self.repo, [sys.executable, "-c", src], True, wait=3)
+        self.assertGreater(time.monotonic() - start, .33)
+        self.assertEqual(code, 0)
+        self.assertFalse(Path(info["outputs"]).exists(), info)
+        pending = "import os,pathlib;(pathlib.Path(os.environ['GITNEXUS_TEST_QUEUE'])/'queued').touch()"
+        info, code = c.run(self.target, self.repo, [sys.executable, "-c", pending], True, wait=0)
+        self.assertEqual(info["status"], "pending")
+        self.assertTrue(Path(info["outputs"]).exists())
+
+    def test_backing_disk_and_new_output(self):
+        table = {Path("/"): ("1", "overlay", "/"), self.repo: ("2", "ext4", "/vol")}
+        fs = SimpleNamespace(f_blocks=157*2**30, f_frsize=1, f_bavail=31*2**30)
+        with patch.object(Path, "stat", side_effect=[SimpleNamespace(st_dev=1), SimpleNamespace(st_dev=2)]), \
+                patch.object(os, "statvfs", return_value=fs):
+            sample = p.disks([Path("/"), self.repo], table)
+        self.assertEqual(len(sample), 1)
+        self.assertEqual(sample[0]["free"], 31*2**30)
+        review = self.plan(self.cache)
+        real = c.remove_exact
+        def regenerate(*args):
+            real(*args)
+            self.make("node-compile-cache")
+        readings = [[{"device": 1, "free": 301}], [{"device": 1, "free": 348}]]
+        with patch.object(c, "remove_exact", regenerate), patch.object(p, "disks", side_effect=readings):
+            result = self.apply(review)
+        self.assertEqual(result["after"][0]["net_free_gain"], 47)
+        self.assertGreater(result["removed_bytes"], 47)
+        self.assertEqual(result["new_or_changed"][0]["path"], str(self.cache))
+        self.assertTrue(self.cache.exists())
+
+    def test_cli_private_plan_quote_safe_and_second_apply(self):
+        def cli(*args):
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                status = c.main(["--repo", str(self.repo), *args])
+            self.assertEqual(status, 0)
+            return json.loads(output.getvalue())
+
+        other = self.make("worker's space\nand newline/node-compile-cache")
+        before = p.scan(self.root, p.mounts(), [100])[0]
+        review = cli("plan", "--finished-run", str(self.root), str(other))
+        self.assertEqual(before, p.scan(self.root, p.mounts(), [100])[0])
+        self.assertEqual(review["items"][0]["path"], str(other))
+        file = self.base / "plan's file"
+        file.write_text(json.dumps(review))
+        for expected in [True, False]:
+            report = cli("apply", str(file), "--approve", review["id"])
+            self.assertEqual(report["removed_bytes"] > 0, expected)
+            self.assertTrue(self.cache.exists())
+
+    def test_retry_evidence_for_partial_and_failed_browsers(self):
+        area = self.repo / ".worktrees/deliver-evidence"
+        for suffix, code in (("4172/verify/web-screen", 130), ("4879/first", 1), ("4879/second", 1)):
+            run = area / suffix
+            src = self.make(run / "src")
+            (run / "deps").mkdir()
+            log = run / "browser.log"
+            log.write_text("sensitive log contents")
+            for step in ("web-types", "web-build", "web-tests"):
+                (run / (step + ".exit")).write_text("0")
+            (run / "browser.exit").write_text(str(code))
+            cache = self.make(run / "node-compile-cache")
+            for ready in c.READY:
+                (run / ready).touch()
+            review = c.plan(self.target, [cache], [run], [src])
+            self.assertTrue(all("retry" in row["reason"] for row in review["items"]))
+            self.assertNotIn("sensitive log contents", json.dumps(review))
+            self.assertEqual(self.apply(review)["removed_bytes"], 0)
+            for ready in c.READY:
+                (run / ready).unlink()
+            self.assertEqual(self.apply(c.plan(self.target, [cache], [run], [src]))["removed_bytes"], 0)
+            self.assertTrue(all(f.exists() for f in (log, src / "data", cache, run / "deps")))
+
+    def test_private_run_receipt_and_changes_after_success(self):
+        command = [sys.executable, "-c", """import os, pathlib, sys
+o = pathlib.Path(os.environ["GITNEXUS_TEST_OUTPUT"])
+for key in ("TMPDIR","NODE_COMPILE_CACHE","GITNEXUS_HOME","GITNEXUS_STORAGE_PATH","PLAYWRIGHT_HTML_OUTPUT_DIR"):
+ assert pathlib.Path(os.environ[key]).is_relative_to(o)
+assert sys.argv[-2:] == ["--output",str(o/"results")]
+"""]
+        info, status = c.run(self.target, self.repo, command, playwright=True, isolated_index=True)
+        self.assertEqual(status, 0)
+        path = Path(info["outputs"])
+        self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(info["owner"], os.getuid())
+        self.assertIn(info["leader"], info["children"])
+        self.assertEqual(info["worktree"], str(self.repo))
+        self.assertEqual(self.plan(path)["items"][0]["action"], "remove")
+        # Large test suites can observe thousands of short-lived workers.
+        receipt = Path(info["receipt"])
+        info["children"] = {n: n + 10000000 for n in range(5000)}
+        receipt.write_text(json.dumps(info))
+        self.assertGreater(receipt.stat().st_size, 65536)
+        self.assertEqual(self.plan(path)["items"][0]["action"], "remove")
+        (path / "user.json").write_text("{}")
+        review = self.plan(path)
+        self.assertIn("changed since", review["items"][0]["reason"])
+        self.assertEqual(self.apply(review)["removed_bytes"], 0)
+        self.assertTrue((path / "user.json").exists())
+
+    def test_real_watcher_outlives_leader(self):
+        source = """import sys,os,subprocess
+subprocess.Popen([sys.executable,'-c','import time; time.sleep(.45)'])
+"""
+        def spawned():
+            paths = []
+            for proc in Path("/proc").iterdir():
+                if proc.name.isdigit():
+                    try:
+                        if str(self.base) in os.readlink(proc / "cwd"):
+                            paths.append(proc)
+                    except OSError:
+                        pass
+            return paths
+        start = time.monotonic()
+        with patch.object(p, "pids", spawned):
+            info, code = c.run(self.target, self.repo, [sys.executable, "-c", source], True, wait=3)
+        self.assertGreaterEqual(time.monotonic() - start, .44)
+        self.assertGreaterEqual(len(info["children"]), 2)
+        self.assertEqual(code, 0)
+        self.assertFalse(Path(info["outputs"]).exists())
+
+    def test_state_drafts_user_files_and_volumes(self):
+        for i, name in enumerate([".git", ".agents", ".claude", ".codex", "SKILL.md", "notes.txt",
+                                  "trace.zip", "evidence.log", ".env.local", "node_modules", "registry.json",
+                                  "resume.json", "notes", "README"]):
+            cache = self.make(str(i) + "/node-compile-cache")
+            (cache / name).touch()
+            review = self.plan(cache)
+            self.assertEqual(self.apply(review)["removed_bytes"], 0, name)
+            self.assertTrue((cache / name).exists())
+        with patch.dict(self.target, volumes=[str(self.root)]):
+            self.assertIn("volume", self.plan(self.cache)["items"][0]["reason"])
+        with patch.object(p, "LIMIT", 1):
+            item = self.plan(self.cache)["items"][0]
+            self.assertEqual(item["action"], "keep")
+            self.assertTrue(item["lower_bound"])
+            self.assertFalse(item["inspected"])
+
+    def test_activity_starts_during_recheck(self):
+        review = self.plan(self.cache)
+        calls = 0
+        def activity(roots):
+            nonlocal calls
+            calls += 1
+            return {str(r): {"queued"} if calls >= 2 else set() for r in roots}, set(), True
+        with patch.object(p, "activity", activity):
+            result = self.apply(review)
+        self.assertEqual(result["removed_bytes"], 0)
+        self.assertIn("activity", result["results"][0]["reason"])
+        with patch.object(p, "activity", return_value=({str(self.root): set()}, set(), False)):
+            result = self.apply(review)
+        self.assertIn("incomplete", result["results"][0]["reason"])
+        self.assertTrue(self.cache.exists())
+
+    def test_fresh_sibling_is_reported_never_removed(self):
+        run = self.repo / ".worktrees/deliver-evidence/ship-6e31a07db/4172/verify/web-screen"
+        cache = self.make(run / "node-compile-cache")
+        review = c.plan(self.target, [cache], [run])
+        real = c.remove_exact
+        def regenerate(*args):
+            real(*args)
+            self.make(run / "src")
+        with patch.object(c, "remove_exact", regenerate):
+            report = self.apply(review)
+        self.assertGreater(report["removed_bytes"], 0)
+        self.assertEqual(report["new_or_changed"][0]["path"], str(run / "src"))
+        self.assertTrue((run / "src/data").exists())
+
+    def test_remote_boot_and_wrong_user(self):
+        target = {k: self.target[k] for k in ("uid", "user", "repo")}
+        target.update(id="test", volumes=[], context="colima")
+        req = dict(argv=["plan", str(self.cache)], docker=target, sources={
+            name: Path(c.__file__).with_name(name + ".py").read_text()
+            for name in ("probe", "receiver", "offload", "cleanup")})
+        def execute():
+            return subprocess.run([sys.executable, "-I", "-B", "-c", mac.BOOT], cwd=self.repo,
+                                  input=json.dumps(req).encode(), capture_output=True, timeout=10)
+        out = execute()
+        self.assertEqual(out.returncode, 0)
+        self.assertEqual(json.loads(out.stdout)["target"]["docker"], target)
+        target["uid"] += 1
+        self.assertNotEqual(execute().returncode, 0)
+        self.assertTrue(self.cache.exists())
+
+    def test_mac_apply_four_private_copies_and_a_truncated_stream(self):
+        copies = [self.make(f"job {i}/runtime-{i}") for i in range(4)]
+        host = self.base / "Mac archives"
+        host.mkdir(mode=0o700)
+        docker = {k: self.target[k] for k in ("repo", "user", "uid")}
+        docker.update(id="fixture", context="colima", started="now", volumes=[])
+        self.target.update(docker=docker, volumes=[])
+        review = self.plan(*copies, archive=copies)
+        file = self.base / "review.json"
+        file.write_text(json.dumps(review))
+        argv = ["offload.py", "--archive-to", str(host), "apply", str(file), "--approve", review["id"]]
+        called = []
+        def remote(target, args, review, receipts=None, stream=None, dest=None):
+            called.append(stream)
+            output = SimpleNamespace(buffer=dest) if dest else result
+            with contextlib.redirect_stdout(output):
+                return c.main(["--repo", str(self.repo), *args], docker=target, reviewed=review,
+                              receipts=receipts, stream=stream)
+        result = io.StringIO()
+        with patch.object(sys, "platform", "darwin"), patch.object(sys, "argv", argv), \
+                patch.object(mac, "discover", return_value=(docker, [])), \
+                contextlib.redirect_stderr(io.StringIO()):
+            with patch.object(mac, "remote", return_value=1), self.assertRaises(ValueError):
+                mac.main()
+            self.assertTrue(all(x.exists() for x in copies))
+            self.assertFalse(list(host.iterdir()))
+            with patch.object(mac, "remote", remote):
+                self.assertEqual(mac.main(), 0)
+        self.assertEqual(len(called), 5)
+        self.assertTrue(all(not x.exists() for x in copies))
+        self.assertEqual(len(list(host.iterdir())), 4)
+        self.assertTrue(all(r["result"] == "removed" for r in json.loads(result.getvalue())["results"]))
+        for folder in host.iterdir():
+            for path in folder.iterdir():
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            mac.restore(folder, self.base / folder.name)
+            self.assertTrue((self.base / folder.name / "data").exists())
+
+    def test_real_signal_and_no_exit_code_masking(self):
+        kill = "import os, signal; os.kill(os.getpid(), signal.SIGTERM)"
+        info, code = c.run(self.target, self.repo, [sys.executable, "-c", kill], True)
+        self.assertEqual(code, 143)
+        self.assertEqual(info["status"], "interrupted")
+        self.assertTrue(Path(info["outputs"], "test.log").is_file())
+        replace = os.replace
+        def disk_full(*args, **kwargs):
+            if (self.base / "trigger").exists():
+                raise OSError("no space left")
+            return replace(*args, **kwargs)
+        with patch.object(os, "replace", disk_full):
+            command = [sys.executable, "-c", "import pathlib,sys; pathlib.Path(sys.argv[1]).touch(); sys.exit(9)",
+                       str(self.base / "trigger")]
+            info, code = c.run(self.target, self.repo, command, True)
+        self.assertTrue(info["incomplete"])
+        self.assertEqual(code, 9)
+        self.assertTrue(Path(info["outputs"]).is_dir())
+
+    def test_job_activity_in_evidence_and_handoff(self):
+        for path in ("cpp-4847-evidence/review-fdee/paired", "deliver-evidence/ship-6e31a07db/4172/runtime-latest"):
+            job = self.repo / ".worktrees" / Path(path).parent
+            item = self.make(self.repo / ".worktrees" / path)
+            logs = job / "handoff"
+            logs.mkdir()
+            worker = "import pathlib,sys; f=pathlib.Path(sys.argv[1]).open('w'); print('ready',flush=True); sys.stdin.read()"
+            with subprocess.Popen([sys.executable, "-c", worker, str(logs / "output.log")], cwd=item,
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+                self.visible.append(Path("/proc") / str(child.pid))
+                try:
+                    self.assertEqual(child.stdout.readline(), b"ready\n")
+                    review = c.plan(self.target, [item], [job], [item])
+                    activity = " ".join(review["items"][0]["activity"])
+                    self.assertIn("cwd", activity)
+                    self.assertIn("open", activity)
+                    self.assertEqual(review["items"][0]["action"], "keep")
+                finally:
+                    child.stdin.close()
+            self.assertTrue(item.exists())
+
+    def test_container_driven_mac_archive_and_recovery_without_network(self):
+        source = self.make("archived job's/src")
+        archive_dir = self.base / "Mac's storage"
+        archive_dir.mkdir(mode=0o700)
+        plan = self.plan(source, archive=[source])
+        file = self.base / "review.json"
+        file.write_text(json.dumps(plan))
+        args = ["--repo", str(self.repo), "apply", str(file), "--approve", plan["id"],
+                "--mac-host", "trusted-fixture", "--archive-to", str(archive_dir)]
+        original = mac.mac_command
+        with self.assertRaises(ValueError):
+            original("-invalid", "receive")
+        platform = "linux"
+        def local_receiver(alias, *argv):
+            cmd = original(alias, *argv)
+            self.assertEqual(cmd[-2], "trusted-fixture")
+            self.assertIn("-oStrictHostKeyChecking=yes", cmd)
+            self.assertIn("-oBatchMode=yes", cmd)
+            # Replace SSH with only a local Python fixture. Keep the actual receiver.
+            python = mac.shlex.split(cmd[-1])
+            python[0] = sys.executable
+            python[4] = "import sys; sys.platform=" + repr(platform) + "\n" + python[4]
+            return python
+        with patch.object(mac, "mac_command", local_receiver), \
+                contextlib.redirect_stderr(io.StringIO()) as receipts, \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            with self.assertRaises(ValueError):
+                c.main(args)
+            self.assertTrue((source / "data").exists())
+            self.assertEqual(list(archive_dir.iterdir()), [])
+            platform = "darwin"
+            self.assertEqual(c.main(args), 0)
+            folder = json.loads(receipts.getvalue())["verified_archive"]
+            self.assertGreater(json.loads(output.getvalue())["removed_bytes"], 0)
+            self.assertFalse(source.exists())
+            dest = archive_dir / "recovered"
+            with patch.object(sys, "argv", ["offload.py", "--mac-host", "trusted-fixture",
+                                            "restore", folder, str(dest)]):
+                self.assertEqual(mac.main(), 0)
+            self.assertEqual((dest / "data").read_bytes(), b"x" * 10000)
+
+    def test_named_workspace_and_npm_leaves_and_foreign_mounts(self):
+        job = self.repo / ".worktrees/cpp-4847-evidence/review-fdee"
+        eligible = self.make(job / f"gitnexus-analyzer-identity-{os.getuid()}")
+        nested = self.make(job / "attached/node-compile-cache")
+        table = p.mounts()
+        mounts = (self.repo, c.NPX.parent, job / "attached")
+        for i, mount in enumerate(mounts):
+            table[mount] = (str(i), "ext4", f"/docker/volumes/fixture{i}/_data")
+        with patch.object(p, "mounts", return_value=table), \
+                patch.dict(self.target, volumes=list(map(str, mounts))):
+            review = c.plan(self.target, [eligible, nested], [job])
+            rows = {x["path"]: x for x in review["items"]}
+            self.assertEqual(rows[str(eligible)]["action"], "remove")
+            self.assertIn("volume", rows[str(nested)]["reason"])
+            self.assertEqual(self.apply(review)["removed_bytes"], rows[str(eligible)]["allocated_bytes"])
+            self.assertTrue(nested.is_dir() and self.repo.is_dir())
+
+    def test_actual_container_process_check_for_private_run(self):
+        with patch.object(p, "pids", SYSTEM_PIDS):
+            info, status = c.run(self.target, self.repo, [sys.executable, "-c", "print(41+1)"], True)
+        self.assertEqual(status, 0)
+        out = Path(info["outputs"])
+        if info.get("retained"):
+            self.assertTrue(out.exists())
+            self.assertIn("process inspection incomplete", info["retained"])
+        else:
+            self.assertFalse(out.exists())
+            self.assertGreater(info["cleanup"]["removed_bytes"], 0)
+
+    def test_container_inspection_fallback_uses_only_numeric_proc_paths(self):
+        proc = Path("/proc/8888")
+        with patch.object(Path, "is_file", return_value=True), \
+                patch.object(Path, "read_bytes", return_value=b"Uid:\t0\t0\t0\t0\n"), \
+                patch.object(subprocess, "check_output", side_effect=[
+                    b"/proc/8888/cwd\0/\0/proc/8888/fd/4\0/path with spaces\0",
+                    b"/proc/8888/maps:/mapped file\n"]) as check, \
+                patch.dict(os.environ, GITNEXUS_CLEANUP_NO_SUDO=""):
+            links, maps = p.container_paths([proc])
+            self.assertEqual(links[proc / "fd/4"], "/path with spaces")
+            self.assertEqual(len(maps), 1)
+            for call, tool in zip(check.call_args_list, ("find", "grep")):
+                self.assertEqual(call.args[0][:5], ["/usr/bin/sudo", "-n", "-k", "--", "/usr/bin/" + tool])
+                self.assertFalse(any(self.root.name in str(x) for x in call.args[0]))
+            for other in (self.root, Path("/proc/other")):
+                with self.assertRaises(PermissionError):
+                    p.container_paths([other])
+            os.environ["GITNEXUS_CLEANUP_NO_SUDO"] = "1"
+            with self.assertRaises(PermissionError):
+                p.container_paths([proc])
+            self.assertEqual(check.call_count, 2)
+
+    def test_idle_flock_waiter_and_live_queue_argument(self):
+        import fcntl
+        review = self.plan(self.cache)
+        source = """import fcntl, sys
+with open(sys.argv[1]) as f:
+ print('queued', flush=True)
+ fcntl.flock(f, fcntl.LOCK_EX)
+"""
+        data = self.cache / "01b65814"
+        with data.open() as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            with subprocess.Popen([sys.executable, "-c", source, str(data)], cwd=self.repo,
+                                  stdout=subprocess.PIPE) as waiter:
+                self.visible.append(Path("/proc") / str(waiter.pid))
+                try:
+                    self.assertEqual(waiter.stdout.readline(), b"queued\n")
+                    self.assertIsNone(waiter.poll())
+                    item = self.plan(self.cache)["items"][0]
+                    self.assertIn("queued", " ".join(item["activity"]))
+                    self.assertEqual(self.apply(review)["removed_bytes"], 0)
+                finally:
+                    fcntl.flock(held, fcntl.LOCK_UN)
+        self.assertTrue(data.is_file())
+
+    def test_modified_or_unrecognized_skills_in_npx_are_kept(self):
+        repo_skill = self.repo / "gitnexus/skills/gitnexus-review/SKILL.md"
+        repo_skill.parent.mkdir(parents=True)
+        repo_skill.write_text("official")
+        items = []
+        for n, text in enumerate(["official", "private work"]):
+            d = c.NPX / (str(n + 3) * 16)
+            (d / "node_modules" / repo_skill.relative_to(self.repo).parent).mkdir(parents=True)
+            (d / "node_modules" / repo_skill.relative_to(self.repo)).write_text(text)
+            (d / "package.json").write_text('{"dependencies":{"gitnexus":"1.6.12"}}')
+            (d / "node_modules/gitnexus/package.json").write_text('{"name":"gitnexus"}')
+            items.append(d)
+        with self.assertRaises(ValueError):
+            c.plan(self.target, [], [self.root])
+        review = c.plan(self.target, [])
+        self.assertNotIn("private work", json.dumps(review))
+        self.assertTrue(all(d.exists() for d in items))
+        self.apply(review)
+        self.assertFalse(items[0].exists())
+        self.assertTrue(items[1].exists())
+
+    def test_real_cache_shapes_and_fresh_receipt_only_second_plan(self):
+        caches = self.make(f"tsx-cache-{os.getuid()}"), self.make(f"gitnexus-analyzer-identity-{os.getuid()}")
+        (caches[0] / "17987-expiry").touch()
+        (caches[1] / ("a" * 64 + ".json")).touch()
+        node = self.cache / "v22.23.3-x64-9ac5647c-1000"
+        node.mkdir()
+        (node / "01b65814").touch()
+        npm = self.make("only-installed-cache/_cacache")
+        content = npm / "content-v2/sha512/ab/cd"
+        content.mkdir(parents=True)
+        (content / ("a" * 124)).touch()
+        result = self.apply(self.plan(*caches, npm, self.cache))
+        self.assertEqual(sum(r["result"] == "removed" for r in result["results"]), 4)
+        info, status = c.run(self.target, self.repo, [sys.executable, "-c", "pass"], True)
+        self.assertEqual(status, 0)
+        self.assertTrue(Path(info["receipt"]).is_file())
+        self.assertNotIn(Path(info["receipt"]).parent, c.discover(self.target))
+        self.assertEqual(self.apply(c.plan(self.target, []))["removed_bytes"], 0)
+
+    def test_colima_identity_and_ambiguity(self):
+        def output(*cmd):
+            if "context" in cmd:
+                return "colima"
+            if "ps" in cmd:
+                self.assertIn("status=running", cmd)
+                return "a\nb"
+            if "inspect" in cmd:
+                name = "/fixture-dev" if cmd[-1] == "a" else "/another"
+                return "\t".join(map(json.dumps, [cmd[-1], name, "started", "/checkout", []]))
+            return json.dumps(["/checkout", 1234, "fixture-owner"])
+        with patch.object(mac, "output", output):
+            with self.assertRaises(ValueError):
+                mac.discover()
+            identity, _ = mac.discover("fixture-dev")
+        self.assertEqual(identity["context"], "colima")
+        self.assertEqual(identity["user"], "fixture-owner")
+        self.assertEqual(identity["repo"], "/checkout")
+
+
+if __name__ == "__main__":
+    unittest.main()

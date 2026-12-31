@@ -1,7 +1,7 @@
-<!-- version: 1.9.0 -->
+<!-- version: 1.10.0 -->
 <!--
   Metadata: version, last reviewed, scope, model policy, reference docs, changelog.
-  Last updated: 2026-10-17
+  Last updated: 2026-12-31
 -->
 
 Last reviewed: 2026-10-17
@@ -13,6 +13,10 @@ Follow **AGENTS.md** for the canonical rules; this file adds Claude Code–speci
 ## Scope
 
 See the **Scope** table in [AGENTS.md](AGENTS.md) for read/write/execute/off-limits boundaries. Cursor-specific workflow notes also live only in AGENTS.md.
+
+## Temporary files and cleanup
+
+For every reproduction, test, build or benchmark, follow [the cleanup steps in AGENTS.md](AGENTS.md#temporary-files-and-cleanup). Read [the shared skill](tools/gitnexus-test-cleanup/SKILL.md) directly and use this checkout's helper inside the dev container, even if `/gitnexus-test-cleanup` resolves to a personal copy. Use `run --cleanup-on-success` for your own disposable output unless asked to keep it. Wait for workers and queues, preserve the exit code and keep failure evidence. Inventory older leftovers first and require an explicit cleanup request and a reviewed plan before removal.
 
 ## Model Configuration
 
@@ -44,6 +48,7 @@ If always-on instructions grow, load deep conventions via conditional reads (e.g
 
 | Date       | Version | Change                                                                                                                                                   |
 | ---------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 2026-12-31 | 1.10.0  | Apply the repository cleanup steps to every run. |
 | 2026-10-17 | 1.9.0   | Require the reviewed preview's `plan_token` when applying semantic rename (#2973). |
 | 2026-07-20 | 1.8.0   | The CI review agent runs `gitnexus-review` as a coordinated swarm — six `ci-personas/` lanes dispatched via the `Agent` tool with a bounded critic gate. |
 | 2026-07-16 | 1.7.0   | `/gitnexus-plan` asks depth up front in interactive runs; `/gitnexus-lfg` gate slimmed to proceed/stop.                                                  |
