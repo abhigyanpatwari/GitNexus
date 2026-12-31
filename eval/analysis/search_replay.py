@@ -23,6 +23,12 @@ def _stock_paths(result: dict) -> list[str]:
     return paths
 
 
+def _validate_stock_paths(paths: list[str], snapshot: set[str], trial_id: str) -> None:
+    for path in paths:
+        if path not in snapshot:
+            raise ValueError(f"{trial_id}: unknown stock pointer: {path!r}")
+
+
 def _display_path(path: str) -> str:
     # Mirror formatPathForTerminal and compact-query's singleLine. A literal
     # filename can look like a JSON string, so decoding the reply is ambiguous.
@@ -105,9 +111,7 @@ def score_search_replay(archive: dict) -> dict:
             raise ValueError(f"{key}: expected stdout as text")
         stock = json.loads(case["stock"])
         stock_paths = _stock_paths(stock)
-        for path in stock_paths:
-            if path not in snapshot:
-                raise ValueError(f"{key}: unknown stock pointer: {path!r}")
+        _validate_stock_paths(stock_paths, snapshot, key)
         ranks = {
             "stock": _rank(stock_paths, reference),
             "compact": _rank(_compact_paths(_pointer_lines(case["compact"], stock), files), reference),
