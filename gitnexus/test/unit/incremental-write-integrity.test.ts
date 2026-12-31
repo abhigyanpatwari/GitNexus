@@ -1,5 +1,14 @@
 import { execFile, type ExecFileException } from 'node:child_process';
-import { appendFile, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import {
+  appendFile,
+  mkdir,
+  readFile,
+  readdir,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises';
 import lbug from '@ladybugdb/core';
 import assert from 'node:assert/strict';
 import path from 'node:path';
@@ -125,6 +134,50 @@ describe('hybrid graph writes (real LadybugDB)', () => {
     },
     120_000,
   );
+
+  it('adds and removes the folders above added and deleted files', async () => {
+    using _connection = useNativeConnection();
+    const repo = await setupMiniRepo('gitnexus-hybrid-folders-');
+    const { lbugPath } = getStoragePaths(repo.dbPath);
+    const readFolders = async () => {
+      await adapter.initLbug(lbugPath);
+      const folders = await adapter.executeQuery(
+        'MATCH (n:Folder) RETURN n.filePath AS path ORDER BY path',
+      );
+      const contained = await adapter.executeQuery(
+        "MATCH (:Folder)-[r:CodeRelation]->(n) WHERE r.type = 'CONTAINS' RETURN n.filePath AS path ORDER BY path",
+      );
+      await adapter.closeLbug();
+      return { folders: folders.map((row) => row.path), contained: contained.map((r) => r.path) };
+    };
+    try {
+      initGitRepo(repo.dbPath);
+      await mkdir(path.join(repo.dbPath, 'docs/guide/old'), { recursive: true });
+      await writeFile(path.join(repo.dbPath, 'docs/keep.ts'), 'export {};\n');
+      await writeFile(path.join(repo.dbPath, 'docs/guide/old/note.ts'), 'export {};\n');
+      commitAll(repo.dbPath, 'nested folders');
+      await runFullAnalysis(repo.dbPath, options, callbacks);
+      const before = await readFolders();
+      expect(before.folders).toEqual(['docs', 'docs/guide', 'docs/guide/old', 'src']);
+
+      // `manual` and `manual/new` hold no file themselves, only folders.
+      await rm(path.join(repo.dbPath, 'docs/guide'), { recursive: true });
+      await mkdir(path.join(repo.dbPath, 'manual/new/deep'), { recursive: true });
+      await writeFile(path.join(repo.dbPath, 'manual/new/deep/note.ts'), 'export {};\n');
+      commitAll(repo.dbPath, 'move nested folders');
+      const result = await runFullAnalysis(repo.dbPath, options, callbacks);
+
+      expect(result.incrementalStats).toMatchObject({ deletedFiles: 1, writeMode: 'incremental' });
+      const after = await readFolders();
+      expect(after.folders).toEqual(['docs', 'manual', 'manual/new', 'manual/new/deep', 'src']);
+      const forced = await runFullAnalysis(repo.dbPath, { ...options, force: true }, callbacks);
+      expect(result.stats).toEqual(forced.stats);
+      expect(after).toEqual(await readFolders());
+    } finally {
+      await adapter.closeLbug();
+      await repo.cleanup();
+    }
+  }, 120_000);
 
   it.each(['corrupt', 'version', 'missing', 'periodic', 'dirty'] as const)(
     'recovers an unreadable old graph without discarding its bytes (%s)',

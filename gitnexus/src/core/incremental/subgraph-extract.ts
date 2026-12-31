@@ -50,6 +50,7 @@
  */
 
 import type { GraphNode, GraphRelationship } from 'gitnexus-shared';
+import { generateId } from '../../lib/utils.js';
 import { createKnowledgeGraph } from '../graph/graph.js';
 import { GLOBAL_NAME_FALLBACK_REASON } from '../graph/edge-reasons.js';
 import type { KnowledgeGraph } from '../graph/types.js';
@@ -213,4 +214,37 @@ export const computeEffectiveWriteSet = (
     else if (targetWritable && !sourceWritable) expanded.add(sourcePath);
   });
   return expanded;
+};
+
+/** Every folder above `filePath`, nearest first. */
+function* foldersAbove(filePath: string): Generator<string> {
+  for (let end = filePath.lastIndexOf('/'); end > 0; end = filePath.lastIndexOf('/', end - 1))
+    yield filePath.slice(0, end);
+}
+
+/**
+ * Folders above `addedFiles`, any of which may be new. `computeEffectiveWriteSet`
+ * reaches only the folder that holds the file. Add these to its result, not to
+ * its input, or it pulls in every other file of these folders.
+ */
+export const collectFoldersAbove = (addedFiles: Iterable<string>): Set<string> =>
+  new Set([...addedFiles].flatMap((filePath) => [...foldersAbove(filePath)]));
+
+/**
+ * Folders that `deletedFiles` leave without any indexed file. A folder has no
+ * file hash of its own, so its row must join the delete set explicitly. A
+ * folder in the new graph keeps its row, and so do all folders above it.
+ */
+export const collectEmptiedFolders = (
+  fullGraph: KnowledgeGraph,
+  deletedFiles: Iterable<string>,
+): Set<string> => {
+  const emptied = new Set<string>();
+  for (const filePath of deletedFiles) {
+    for (const folder of foldersAbove(filePath)) {
+      if (emptied.has(folder) || fullGraph.getNode(generateId('Folder', folder))) break;
+      emptied.add(folder);
+    }
+  }
+  return emptied;
 };
