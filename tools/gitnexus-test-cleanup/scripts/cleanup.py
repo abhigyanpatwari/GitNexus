@@ -358,8 +358,10 @@ def plan(target, paths, finished=(), archives=()):
     if finished and not (paths or archives):
         raise ValueError("Name specific candidates for the finished job")
     paths = sorted(set(paths) | set(archives)) or discover(target)
+    siblings = neighbours(target, paths, finished)
     rows, _ = inspect(target, paths, finished, archives)
     result = {"target": target, "created_ns": time.time_ns(), "finished": sorted(map(str, finished)),
+              "siblings": sorted(map(str, siblings)),
               "items": rows, "disks": p.disks([target["repo"], *paths], p.mounts()), "memory": p.memory(),
               "counted_bytes": sum(x.get("counted_bytes", 0) for x in rows)}
     result["id"] = p.digest(result)
@@ -499,17 +501,24 @@ def remaining_output(current, original, results):
     return fresh, sorted(left, key=lambda r: -r["allocated_bytes"])[:5]
 
 
+def device_readings(disks):
+    for disk in disks:
+        yield disk
+        yield from disk.get("possible_aliases", [])
+
+
 def apply(target, plan, approval, *, receipts=None, instant=None):
     approved(target, plan, approval)
     paths = [p.absolute(i["path"]) for i in plan["items"]]
     finished = list(map(p.absolute, plan["finished"]))
-    siblings = neighbours(target, paths, finished)
+    siblings = set(map(p.absolute, plan.get("siblings", [])))
     before = p.disks([target["repo"], *paths], p.mounts())
     results = [apply_one(target, plan, item, receipts or {}, instant)
                for item in plan["items"] if item["action"] != "keep"]
     after = p.disks([target["repo"], *paths], p.mounts())
-    for disk in after:
-        old = next((d for d in before if d["device"] == disk["device"]), None)
+    previous = {d["device"]: d for d in device_readings(before)}
+    for disk in device_readings(after):
+        old = previous.get(disk["device"])
         disk["net_free_gain"] = disk["free"] - old["free"] if old else None
     added = neighbours(target, paths, finished) - siblings
     current, _ = inspect(target, [*paths, *added], finished, [])
@@ -754,7 +763,14 @@ def arguments(argv):
 def launch_test(target, args):
     if args.command[:1] != ["--"]:
         raise ValueError("Separate the test command with --")
-    receipt, status = run(target, args.repo, args.command[1:], args.cleanup_on_success, args.wait,
+    # The public CLI accepts separate filenames, test labels and switches.
+    # Put multi-step reproductions in a reviewed script in the checkout.
+    command = []
+    for arg in args.command[1:]:
+        if not re.fullmatch(r"[\w@./:+,%=~#' \[\]?*()-]+", arg):
+            raise ValueError("Use plain test arguments or a script in this checkout")
+        command.append(arg)
+    receipt, status = run(target, args.repo, command, args.cleanup_on_success, args.wait,
                           args.playwright, args.isolated_index)
     result = {k: receipt[k] for k in ("id", "owner", "worktree", "outputs", "receipt", "exit_code",
               "status", "cgroup_oom_kills", "allocated_bytes", "lower_bound", "incomplete", "retained")
@@ -776,6 +792,20 @@ def push_archives(target, args, review):
     return receipts
 
 
+def apply_plan(target, args, review, receipts, stream):
+    approved(target, review, args.approve)
+    if args.mac_host or args.archive_to:
+        if "docker" in target or not (args.mac_host and args.archive_to):
+            raise ValueError("Specify both a trusted Mac and its private destination from Linux")
+        receipts = push_archives(target, args, review)
+    if stream:
+        from offload import send
+        item = next(i for i in review["items"] if i["path"] == stream and i["action"] == "archive")
+        send(stream, recheck(target, review, item), item["fingerprint"])
+        return None
+    return apply(target, review, args.approve, receipts=receipts)
+
+
 def main(argv=None, *, docker=None, reviewed=None, receipts=None, stream=None):
     args = arguments(argv)
     target = p.identity(args.repo)
@@ -788,17 +818,9 @@ def main(argv=None, *, docker=None, reviewed=None, receipts=None, stream=None):
         result, status = launch_test(target, args)
     elif args.op == "apply":
         review = reviewed if docker else p.read_plan(args.file)
-        approved(target, review, args.approve)
-        if args.mac_host or args.archive_to:
-            if docker or not (args.mac_host and args.archive_to):
-                raise ValueError("Specify both a trusted Mac and its private destination from Linux")
-            receipts = push_archives(target, args, review)
-        if stream:
-            from offload import send
-            item = next(i for i in review["items"] if i["path"] == stream and i["action"] == "archive")
-            send(stream, recheck(target, review, item), item["fingerprint"])
+        result = apply_plan(target, args, review, receipts, stream)
+        if result is None:
             return 0
-        result = apply(target, review, args.approve, receipts=receipts)
     else:
         result = plan(target, args.paths, args.finished_run, args.archive) if args.op else plan(target, [])
     print(json.dumps(result, indent=2, sort_keys=True))

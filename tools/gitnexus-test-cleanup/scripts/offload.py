@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Mac entry point. Stream from one identified GitNexus dev container, never stage in it."""
 import argparse
+from decimal import Decimal
 import gzip
 import io
 import json
@@ -22,10 +23,12 @@ def send(path, entries, fingerprint, output=None):
     names = {}
     with gzip.GzipFile(fileobj=output or sys.stdout.buffer, mode="wb", compresslevel=1) as gz, \
             tarfile.open(mode="w|", fileobj=gz) as tar:
-        for rel, expected in sorted(entries.items()):
+        # A leading space or dash sorts before ".". Always send the root first.
+        for rel, expected in sorted(entries.items(), key=lambda pair: (pair[0] != ".", pair[0])):
             item = Path(path) / rel
             info = tarfile.TarInfo(str(Path("data") / rel))
             info.mtime, info.mode = expected[7] // 10**9, expected[4] & 0o777
+            info.pax_headers["mtime"] = format(Decimal(expected[7]).scaleb(-9), "f")
             with p.directory(item.parent) as fd:
                 s = os.stat(item.name, dir_fd=fd, follow_symlinks=False)
                 if p.stamp(s) != expected:
@@ -191,6 +194,16 @@ def receive_copy(target, args, review, base, row):
     return folder
 
 
+def receive_approved(target, args, review, destination, binds):
+    if not destination:
+        return {}
+    base = destination.resolve(strict=True)
+    if any(base.is_relative_to(Path(b)) for b in binds):
+        raise ValueError("Cannot archive onto a container bind mount")
+    return {receive_copy(target, args, review, base, row): row
+            for row in review["items"] if row["action"] == "archive"}
+
+
 def mac_apply(opts, args, target, binds):
     if len(args) != 4 or args[2] != "--approve":
         raise ValueError("Supply the reviewed plan and approval ID")
@@ -198,19 +211,12 @@ def mac_apply(opts, args, target, binds):
     if (review["target"].get("docker") != target or review["id"] != args[3]
             or args[3] != p.digest({k: v for k, v in review.items() if k != "id"})):
         raise ValueError("Container, user, plan or project changed")
-    copies = {}
-    if opts.archive_to:
-        base = opts.archive_to.resolve(strict=True)
-        if any(base.is_relative_to(Path(b)) for b in binds):
-            raise ValueError("Cannot archive onto a container bind mount")
-        for row in review["items"]:
-            if row["action"] == "archive":
-                copies[receive_copy(target, args, review, base, row)] = row
+    copies = receive_approved(target, args, review, opts.archive_to, binds)
     if discover(opts.container, opts.repo)[0] != target:
         raise ValueError("Docker target changed")
     receipts = {}
     for folder, row in copies.items():
-        _, manifest = verified_copy(folder)
+        manifest = verified_copy(folder)
         if manifest["fingerprint"] != row["fingerprint"] or manifest["original"] != row["path"]:
             raise ValueError("Archive changed before removal")
         receipts[row["path"]] = row["fingerprint"]

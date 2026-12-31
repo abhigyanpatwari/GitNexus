@@ -1,4 +1,6 @@
 """Private Mac archive receipt and recovery. Also runs over an existing trusted SSH connection."""
+from contextlib import contextmanager
+from decimal import Decimal
 import gzip
 import hashlib
 import json
@@ -64,6 +66,7 @@ def read_member(tar, item, dest):
 
 def read_archive(tar, destination):
     names, aliases, manifest = {}, set(), None
+    times = {}
     for item in tar:
         if manifest is not None:
             raise ValueError("Unexpected member")
@@ -72,11 +75,17 @@ def read_archive(tar, destination):
             continue
         rel = checked_name(item.name, names, aliases)
         dest = None
-        if destination and len(rel.parts) > 1:
-            dest = destination.joinpath(*rel.parts[1:])
+        if destination:
+            path = destination.joinpath(*rel.parts[1:])
+            times[path] = int(Decimal(item.pax_headers.get("mtime", str(item.mtime))).scaleb(9))
+            if len(rel.parts) > 1:
+                dest = path
         names[item.name] = read_member(tar, item, dest)
     if not manifest or names.get("data", False) is not None or manifest["members"] != names:
         raise ValueError("Manifest verification failed")
+    # Reapply directory times after all children have been created.
+    for path, timestamp in reversed(times.items()):
+        os.utime(path, ns=(timestamp, timestamp), follow_symlinks=False)
     return manifest
 
 
@@ -145,19 +154,34 @@ def archive(base, item, stream):
         raise
 
 
-def verified_copy(folder):
-    root = owned_directory(folder)
-    index, blob = root / MANIFEST, root / BLOB
-    for file in (index, blob):
-        st = file.lstat()
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
+@contextmanager
+def private_member(parent, name):
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    except OSError as exc:
+        raise ValueError("Expected a private archive file") from exc
+    with os.fdopen(fd, "rb") as file:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid()
+                or st.st_nlink != 1 or st.st_mode & 0o077):
             raise ValueError("Expected a private archive file")
-    if index.stat().st_size >= MAX_MANIFEST:
-        raise ValueError("Oversized archive manifest")
-    expected = json.loads(index.read_bytes())
-    if verify(blob) != expected:
-        raise ValueError("Wrong manifest")
-    return blob, expected
+        yield file
+
+
+def verified_copy(folder, destination=None):
+    root = os.open(owned_directory(folder), os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+    try:
+        with private_member(root, MANIFEST) as index:
+            data = index.read(MAX_MANIFEST)
+            if len(data) >= MAX_MANIFEST:
+                raise ValueError("Oversized archive manifest")
+            expected = json.loads(data)
+        with private_member(root, BLOB) as blob:
+            if verify(blob, destination) != expected:
+                raise ValueError("Wrong manifest")
+        return expected
+    finally:
+        os.close(root)
 
 
 def restore(folder, dest):
@@ -165,9 +189,9 @@ def restore(folder, dest):
         raise ValueError("Choose a fresh recovery directory")
     parent = owned_directory(dest.parent)
     fresh = parent / dest.name
-    blob, expected = verified_copy(folder)
+    expected = verified_copy(folder)
     fresh.mkdir(mode=0o700, exist_ok=False)
-    if verify(blob, fresh) != expected:
+    if verified_copy(folder, fresh) != expected:
         raise ValueError("Archive changed during recovery")
 
 

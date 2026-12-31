@@ -257,12 +257,56 @@ sys.stdin.read()
         self.assertEqual(self.apply(review, receipts=receipts)["removed_bytes"], 0)
         self.assertTrue((src / "new").exists())
 
+    def recover_copy(self, src):
+        row = self.plan(src, archive=[src])["items"][0]
+        self.assertEqual(row["action"], "archive")
+        entries = p.scan(src, p.mounts(), [100])[0]
+        def send(out):
+            mac.send(str(src), entries, row["fingerprint"], out)
+        with patch.object(sys, "platform", "darwin"):
+            folder = mac.archive(self.base, row, send)
+        dest = self.base / "recovered"
+        mac.restore(folder, dest)
+        return dest
+
+    def test_copy_with_names_sorting_before_dot(self):
+        src = self.make("src")
+        (src / "-result").write_text("kept")
+        (src / " leading space").mkdir()
+        dest = self.recover_copy(src)
+        self.assertEqual((dest / "-result").read_text(), "kept")
+        self.assertTrue((dest / " leading space").is_dir())
+
+    def test_recovery_keeps_build_order_and_directory_times(self):
+        src = self.make("src")
+        (src / "build").mkdir()
+        (src / "build/object").touch()
+        stamps = {"build/object": 1700000000000000000, "data": 1700000000000900000,
+                  "build": 1690000000000000000, ".": 1680000000000000000}
+        for name, value in stamps.items():
+            os.utime(src / name, ns=(value, value))
+        dest = self.recover_copy(src)
+        for name in stamps:
+            self.assertEqual((src / name).stat().st_mtime_ns, (dest / name).stat().st_mtime_ns)
+
     def test_recovery_rejects_linked_member_before_creating_destination(self):
         folder = self.base / "saved"
         folder.mkdir(mode=0o700)
         (folder / "manifest.json").symlink_to(self.repo / "package.json")
         (folder / "copy.tar.gz").touch()
         dest = self.base / "restored"
+        with self.assertRaisesRegex(ValueError, "private archive file"):
+            mac.restore(folder, dest)
+        self.assertFalse(dest.exists())
+
+    def test_recovery_rejects_nonprivate_archive(self):
+        folder = self.base / "private copy"
+        folder.mkdir(mode=0o700)
+        index = folder / "manifest.json"
+        index.write_text("{}")
+        index.chmod(0o644)
+        (folder / "copy.tar.gz").touch(mode=0o600)
+        dest = self.base / "unpacked"
         with self.assertRaisesRegex(ValueError, "private archive file"):
             mac.restore(folder, dest)
         self.assertFalse(dest.exists())
@@ -355,6 +399,30 @@ subprocess.Popen([sys.executable, '-c', 'import time,os,sys; time.sleep(.35);os.
         self.assertEqual(result["new_or_changed"][0]["path"], str(self.cache))
         self.assertTrue(self.cache.exists())
 
+    def test_equal_capacity_preserves_separate_device_readings(self):
+        table = {Path("/"): ("1", "overlay", "/"), self.repo: ("2", "ext4", "/vol")}
+        devices = [SimpleNamespace(st_dev=n) for n in (1, 2)]
+        def space(free):
+            return SimpleNamespace(f_blocks=157 * 2**30, f_frsize=1, f_bavail=free)
+        with patch.object(Path, "stat", side_effect=devices), \
+                patch.object(os, "statvfs", side_effect=[space(301), space(780)]):
+            before = p.disks([Path("/"), self.repo], table)
+        with patch.object(Path, "stat", side_effect=devices), \
+                patch.object(os, "statvfs", side_effect=[space(348), space(770)]):
+            after = p.disks([Path("/"), self.repo], table)
+        self.assertEqual(len(before), 1)
+        self.assertEqual(before[0]["possible_aliases"][0]["free"], 780)
+        review = self.plan(self.cache)
+        with patch.object(p, "disks", side_effect=[before, after]):
+            report = self.apply(review)
+        self.assertEqual(report["after"][0]["net_free_gain"], 47)
+        self.assertEqual(report["after"][0]["possible_aliases"][0]["net_free_gain"], -10)
+        with patch.object(Path, "stat", return_value=devices[0]), \
+                patch.object(os, "statvfs", return_value=space(800)) as read:
+            shared = p.disks([Path("/"), self.repo], table)
+        read.assert_called_once()
+        self.assertEqual(len(shared[0]["mounts"]), 2)
+
     def test_cli_private_plan_quote_safe_and_second_apply(self):
         def cli(*args):
             with contextlib.redirect_stdout(io.StringIO()) as output:
@@ -420,9 +488,10 @@ subprocess.Popen([sys.executable, '-c', 'import time,os,sys; time.sleep(.35);os.
         with self.assertRaises(ValueError):
             c.main([*args, "python3"])
         label = "worker's output with spaces"
-        script = "import sys; sys.exit(7 if sys.argv[1] == " + repr(label) + " else 2)"
+        script = self.repo / "test runner.py"
+        script.write_text("import sys; sys.exit(7 if sys.argv[1] == " + repr(label) + " else 2)")
         with contextlib.redirect_stdout(io.StringIO()) as output:
-            code = c.main([*args, "--", "python3", "-c", script, label])
+            code = c.main([*args, "--", "python3", str(script), label])
         self.assertEqual(code, 7)
         info = json.loads(output.getvalue())
         self.assertNotIn(label, output.getvalue())
@@ -431,6 +500,14 @@ subprocess.Popen([sys.executable, '-c', 'import time,os,sys; time.sleep(.35);os.
         untrusted.touch(mode=0o700)
         with self.assertRaises(ValueError):
             c.test_program([str(untrusted)], self.repo, self.repo)
+
+    def test_cli_rejects_command_strings_before_starting_a_run(self):
+        args = ["--repo", str(self.repo), "run", "--"]
+        with patch.object(c, "run", side_effect=AssertionError("unexpected launch")):
+            for arg in ("two\nlines", "inline; command", "input | output"):
+                with self.subTest(arg=arg), self.assertRaises(ValueError):
+                    c.main([*args, "python3", arg])
+        self.assertFalse(list(self.base.glob("gitnexus-test-*")))
 
     def test_retry_evidence_for_partial_and_failed_browsers(self):
         area = self.repo / ".worktrees/deliver-evidence"
@@ -551,6 +628,15 @@ subprocess.Popen([sys.executable,'-c','import time; time.sleep(.45)'])
         self.assertGreater(report["removed_bytes"], 0)
         self.assertEqual(report["new_or_changed"][0]["path"], str(run / "src"))
         self.assertTrue((run / "src/data").exists())
+
+    def test_new_sibling_before_apply_needs_a_new_review(self):
+        old = self.make("runtime-old")
+        review = self.plan(self.cache)
+        fresh = self.make("runtime-new")
+        result = self.apply(review)
+        self.assertEqual([r["path"] for r in result["new_or_changed"]], [str(fresh)])
+        self.assertFalse(self.cache.exists())
+        self.assertTrue(old.exists() and fresh.exists())
 
     def test_remote_boot_and_wrong_user(self):
         target = {k: self.target[k] for k in ("uid", "user", "repo")}
@@ -787,6 +873,22 @@ for _ in range(100):
             with self.assertRaises(PermissionError):
                 p.container_paths([proc])
             self.assertEqual(check.call_count, 2)
+
+    def test_queued_worker_with_attached_short_option(self):
+        review = self.plan(self.cache)
+        for value in ("-C" + str(self.root), "-I" + str(self.cache),
+                      "-C" + os.path.relpath(self.root, self.repo)):
+            with self.subTest(value=value), subprocess.Popen(
+                    [sys.executable, "-c", "import sys; print(1,flush=True); sys.stdin.read()", value],
+                    cwd=self.repo, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as worker:
+                self.visible.append(Path("/proc") / str(worker.pid))
+                try:
+                    self.assertEqual(worker.stdout.readline(), b"1\n")
+                    self.assertIn("queued", " ".join(self.plan(self.cache)["items"][0]["activity"]))
+                    self.assertEqual(self.apply(review)["removed_bytes"], 0)
+                finally:
+                    worker.stdin.close()
+            self.assertTrue(self.cache.exists())
 
     def test_idle_flock_waiter_and_live_queue_argument(self):
         import fcntl

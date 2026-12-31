@@ -120,7 +120,7 @@ def mount_for(p, table):
 
 
 def disks(paths, table):
-    """One reading per device. Coalesce a possible overlay/bind alias, never sum disks."""
+    """Measure each device once. Preserve uncertain alias readings without summing them."""
     result, seen = [], {}
     for path in sorted({mount_for(Path(x), table) for x in paths}, key=lambda p: (len(p.parts), str(p))):
         dev = path.stat().st_dev
@@ -129,16 +129,15 @@ def disks(paths, table):
             continue
         v = os.statvfs(path)
         size = v.f_blocks * v.f_frsize
+        sample = {"mounts": [str(path)], "device": dev, "capacity": size,
+                  "free": v.f_bavail * v.f_frsize, "overlay": table[path][1] == "overlay"}
+        seen[dev] = sample
         alias = next((d for d in result if d["capacity"] == size and d["overlay"]
                       and table[path][1] not in {"overlay", "tmpfs"}), None)
         if alias:
-            alias["mounts"].append(str(path))
-            alias["possible_alias"] = True
-            seen[dev] = alias
+            alias.setdefault("possible_aliases", []).append(sample)
         else:
-            seen[dev] = {"mounts": [str(path)], "device": dev, "capacity": size,
-                         "free": v.f_bavail * v.f_frsize, "overlay": table[path][1] == "overlay"}
-            result.append(seen[dev])
+            result.append(sample)
     return result
 
 
@@ -150,7 +149,8 @@ def memory():
         except (OSError, ValueError):
             result["cgroup_" + name] = None
     try:
-        fields = {k: v for k, v in map(str.split, Path("/sys/fs/cgroup/memory.events").read_text().splitlines())}
+        events = Path("/sys/fs/cgroup/memory.events").read_text().splitlines()
+        fields = dict(map(str.split, events))
         result["oom_kill"] = int(fields["oom_kill"])
     except (OSError, KeyError, ValueError):
         result["oom_kill"] = None
@@ -209,13 +209,19 @@ class ProcessPaths:
         for raw in (proc / "cmdline").read_bytes().split(b"\0"):
             value = os.fsdecode(raw)
             arg = value.partition("=")[2] if value.startswith("--") else value
-            if "/" not in arg and not arg.startswith("."):
+            if not arg:
                 continue
             self.record(os.path.normpath(os.path.join(cwd, arg)), "queued", proc.name)
-            if " " in arg or "\n" in arg:
-                for root in self.busy:
-                    if root in arg:
-                        self.busy[root].add(f"queued pid {proc.name}")
+            if re.match(r"^-[a-zA-Z].", arg):
+                attached = arg[2:].removeprefix("=")
+                self.record(os.path.normpath(os.path.join(cwd, attached)), "queued", proc.name)
+            if "/" in arg:
+                self.embedded_paths(arg, proc.name)
+
+    def embedded_paths(self, arg, pid):
+        for root, active in self.busy.items():
+            if root in arg:
+                active.add(f"queued pid {pid}")
 
     def process(self, proc):
         fields = (proc / "stat").read_bytes().rsplit(b") ", 1)[1].split()
