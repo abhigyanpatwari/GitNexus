@@ -271,6 +271,123 @@ export const PYTHON_SCOPE_QUERY = `
       attribute: (identifier) @_values))
   (#eq? @_values "values")) @type-binding.alias
 
+;; typing.cast: \`r = cast(User, x)\` / \`r = typing.cast(User, x)\` gives r the
+;; first argument's type, written as a name, a forward reference
+;; (\`"User"\`), a subscript (\`Optional[User]\`) or a union (\`User | None\`),
+;; with or without parentheses around it.
+;; Comments may come before it. The callee is not matched by name, so
+;; \`from typing import cast as narrow\` works too: lexical-bindings keeps
+;; the binding only when the callee is typing's (or typing_extensions') cast
+;; where the call runs. The walrus form \`(r := cast(User, x))\` binds the
+;; same way.
+(assignment
+  left: (identifier) @type-binding.name
+  right: (call
+    function: (identifier) @_typing-cast
+    arguments: (argument_list
+      .
+      (comment)*
+      .
+      [
+        (identifier) @type-binding.type
+        (attribute) @type-binding.type
+        (string) @type-binding.type
+        (subscript) @type-binding.type
+        (binary_operator) @type-binding.type
+        (parenthesized_expression
+          [
+            (identifier)
+            (attribute)
+            (string)
+            (subscript)
+            (binary_operator)
+          ] @type-binding.type)
+      ]
+      .
+      (_)))) @type-binding.constructor
+
+(assignment
+  left: (identifier) @type-binding.name
+  right: (call
+    function: (attribute
+      attribute: (identifier) @_cast-member) @_typing-cast
+    arguments: (argument_list
+      .
+      (comment)*
+      .
+      [
+        (identifier) @type-binding.type
+        (attribute) @type-binding.type
+        (string) @type-binding.type
+        (subscript) @type-binding.type
+        (binary_operator) @type-binding.type
+        (parenthesized_expression
+          [
+            (identifier)
+            (attribute)
+            (string)
+            (subscript)
+            (binary_operator)
+          ] @type-binding.type)
+      ]
+      .
+      (_)))
+  (#eq? @_cast-member "cast")) @type-binding.constructor
+
+(named_expression
+  name: (identifier) @type-binding.name
+  value: (call
+    function: (identifier) @_typing-cast
+    arguments: (argument_list
+      .
+      (comment)*
+      .
+      [
+        (identifier) @type-binding.type
+        (attribute) @type-binding.type
+        (string) @type-binding.type
+        (subscript) @type-binding.type
+        (binary_operator) @type-binding.type
+        (parenthesized_expression
+          [
+            (identifier)
+            (attribute)
+            (string)
+            (subscript)
+            (binary_operator)
+          ] @type-binding.type)
+      ]
+      .
+      (_)))) @type-binding.constructor
+
+(named_expression
+  name: (identifier) @type-binding.name
+  value: (call
+    function: (attribute
+      attribute: (identifier) @_cast-member) @_typing-cast
+    arguments: (argument_list
+      .
+      (comment)*
+      .
+      [
+        (identifier) @type-binding.type
+        (attribute) @type-binding.type
+        (string) @type-binding.type
+        (subscript) @type-binding.type
+        (binary_operator) @type-binding.type
+        (parenthesized_expression
+          [
+            (identifier)
+            (attribute)
+            (string)
+            (subscript)
+            (binary_operator)
+          ] @type-binding.type)
+      ]
+      .
+      (_)))
+  (#eq? @_cast-member "cast")) @type-binding.constructor
+
 ;; Type bindings (variable annotations: \`u: User\` / \`u: User = x\`)
 (assignment
   left: (identifier) @type-binding.name

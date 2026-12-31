@@ -657,14 +657,94 @@ export function applyPythonLexicalBindings(
    *  `def` is read from further out. A function fixes its local names when it
    *  is compiled: a name it binds anywhere is unbound at the `def` until bound
    *  (NameError), and the enclosing binding is never read. */
-  const namesTypingSelf = (from: Environment, written: string, at?: Range): boolean => {
+  /** The bodies of the loops around `node`, up to its function: a binding
+   *  in one of them can run before `node` on a later iteration. A class body
+   *  runs where it stands, so the walk goes on past it. */
+  const loopBodiesAround = (node: SyntaxNode): Range[] => {
+    const bodies: Range[] = [];
+    for (let parent = node.parent; parent; parent = parent.parent) {
+      if (parent.type === 'function_definition') break;
+      const body =
+        parent.type === 'for_statement' || parent.type === 'while_statement'
+          ? parent.childForFieldName('body')
+          : null;
+      if (body && body.startIndex <= node.startIndex && node.endIndex <= body.endIndex)
+        bodies.push(mapRange(range(body)));
+    }
+    return bodies;
+  };
+  const namesTypingSelf = (from: Environment, written: string, at?: Range): boolean =>
+    namesTypingMember(from, written, 'Self', at);
+  /** Is `written` (`cast`, `typing.cast`, or an alias of either) the member
+   *  `name` of typing or typing_extensions as seen from `from`? The same
+   *  import rule as `namesTypingSelf`.
+   *
+   *  With `runtime`, `written` is a name read by running code, such as the
+   *  callee of `cast(...)`, so the lookup follows Python's runtime scoping:
+   *  a method body skips its enclosing class bodies, and a `global` or
+   *  `nonlocal` directive sends the name to the scope it names. Positions
+   *  count only in the code that runs the read: once the walk leaves the
+   *  function or generator expression that holds it, the outer scopes may
+   *  have run on, so every binding there counts. */
+  /** A function or generator expression runs its body when it is called or
+   *  advanced, not where it is written. */
+  const runsLater = (env: Environment): boolean =>
+    env.kind === 'Function' || env.node.type === 'generator_expression';
+  const namesTypingMember = (
+    from: Environment,
+    written: string,
+    name: string,
+    at?: Range,
+    runtime = false,
+    loops: readonly Range[] = [],
+  ): boolean => {
     const [head = '', member] = pythonAnnotationNames(written);
-    const visible = (claim: NameClaim) => at === undefined || availableAt(claim, at);
-    for (let env: Environment | undefined = from; env; env = env.parent) {
+    const within = (inner: Range, outer: Range) =>
+      !after({ startLine: outer.startLine, startCol: outer.startCol }, inner) &&
+      !after(
+        { startLine: inner.endLine, startCol: inner.endCol },
+        {
+          startLine: outer.endLine,
+          startCol: outer.endCol,
+          endLine: outer.endLine,
+          endCol: outer.endCol,
+        },
+      );
+    let position = at;
+    let env: Environment | undefined = from;
+    while (env) {
+      if (runtime) {
+        if (env !== from && env.kind === 'Class') {
+          env = env.parent;
+          continue;
+        }
+        const owner = ownerFor(env, head);
+        if (owner !== env) {
+          if (runsLater(env)) position = undefined;
+          env = owner;
+        }
+      }
+      const visibleAt = position;
+      // At run time a binding later in a loop body that also holds the read
+      // is live on the next iteration, so it counts too. Only loops inside
+      // this scope count: a class body or comprehension around which the loop
+      // runs starts with a fresh namespace on every iteration.
+      const scope = mapRange(range(env.node));
+      const inside = (body: Range) =>
+        within(body, scope) &&
+        (body.startLine > scope.startLine ||
+          (body.startLine === scope.startLine && body.startCol > scope.startCol));
+      const visible = (claim: NameClaim) =>
+        visibleAt === undefined ||
+        availableAt(claim, visibleAt) ||
+        loops.some((body) => inside(body) && within(claim.range, body));
       const named = claimsNamed(env, head);
-      if (named === undefined) continue;
-      const claims = named.filter(visible).length;
-      if (claims === 0 && env.kind !== 'Function') continue;
+      const claims = named?.filter(visible).length ?? 0;
+      if (named === undefined || (claims === 0 && env.kind !== 'Function')) {
+        if (runtime && runsLater(env)) position = undefined;
+        env = env.parent;
+        continue;
+      }
       const imports = (env.imports.get(head) ?? []).filter(({ claim }) => visible(claim));
       return (
         claims > 0 &&
@@ -674,8 +754,8 @@ export function applyPythonLexicalBindings(
           return (
             TYPING_MODULES.has(target ?? '') &&
             (member === undefined
-              ? kind !== 'namespace' && imported === 'Self'
-              : kind === 'namespace' && member === 'Self')
+              ? kind !== 'namespace' && imported === name
+              : kind === 'namespace' && member === name)
           );
         })
       );
@@ -786,6 +866,24 @@ export function applyPythonLexicalBindings(
   };
   const out = [...matches, ...patternFacts, ...deletionFacts]
     .filter((match) => {
+      // `r = cast(User, x)` types r only when `cast` is typing's; a project
+      // function of that name returns whatever it returns.
+      const castCallee = match['@_typing-cast'];
+      if (castCallee !== undefined) {
+        const site = byRange.get(key(castCallee.range));
+        if (
+          !site ||
+          !namesTypingMember(
+            environmentAt(site),
+            castCallee.text,
+            'cast',
+            mapRange(castCallee.range),
+            true,
+            loopBodiesAround(site),
+          )
+        )
+          return false;
+      }
       // Any function may have rebound a `global`-written module variable, so
       // no single assignment proves its value type. Annotations still apply.
       const inferred = match['@type-binding.constructor'] ?? match['@type-binding.alias'];

@@ -5166,6 +5166,24 @@
       }
     ]
   },
+  "lang-resolution/python-typing-cast": {
+    "driver": "typing-cast.py",
+    "sites": 12,
+    "edges": 12,
+    "negativeSites": [
+      { "file": "app.py", "start": "20:8", "end": "20:25", "status": "external" },
+      { "file": "app.py", "start": "25:8", "end": "25:32", "status": "external" },
+      { "file": "app.py", "start": "30:8", "end": "30:27", "status": "external" },
+      { "file": "app.py", "start": "35:8", "end": "35:25", "status": "external" },
+      { "file": "app.py", "start": "44:8", "end": "44:27", "status": "external" },
+      { "file": "app.py", "start": "49:8", "end": "49:27", "status": "external" },
+      { "file": "app.py", "start": "54:8", "end": "54:35", "status": "external" },
+      { "file": "app.py", "start": "60:8", "end": "60:25", "status": "external" },
+      { "file": "app.py", "start": "65:8", "end": "65:32", "status": "external" },
+      { "file": "app.py", "start": "70:8", "end": "74:5", "status": "external" },
+      { "file": "app.py", "start": "79:12", "end": "79:29", "status": "external" }
+    ]
+  },
   "lang-resolution/python-union-receiver": {
     "driver": "union-receiver.py",
     "sites": 133,
