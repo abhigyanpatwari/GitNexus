@@ -21,13 +21,18 @@ def test_matrix_uses_selected_models_for_runs_and_summary(tmp_path, monkeypatch,
     run = Mock(return_value=[])
     monkeypatch.setattr(run_eval, "run_configuration", run)
 
-    result = CliRunner().invoke(run_eval.app, ["matrix", *options, "--modes", "native", "-o", str(tmp_path)])
+    modes = ["native", "baseline"]
+    result = CliRunner().invoke(
+        run_eval.app, ["matrix", *options, "--modes", "native", "--modes", "baseline", "-o", str(tmp_path)]
+    )
 
     assert result.exit_code == 0, result.output
-    assert [call.args[:2] for call in run.call_args_list] == [(model, "native") for model in expected]
+    pairs = [(model, mode) for model in expected for mode in modes]
+    assert [call.args[:2] for call in run.call_args_list] == pairs
     summary = json.loads((tmp_path / "matrix_summary.json").read_text())
     assert summary["models"] == expected
-    assert list(summary["runs"]) == [f"{model}_native" for model in expected]
+    assert summary["modes"] == modes
+    assert list(summary["runs"]) == [f"{model}_{mode}" for model, mode in pairs]
 
 
 @pytest.mark.parametrize("models", [",first", "first, ", "first,,second"])
