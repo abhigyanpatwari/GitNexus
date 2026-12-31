@@ -32,7 +32,8 @@ class Fixture(unittest.TestCase):
         (self.repo / "gitnexus").mkdir(parents=True)
         for path, name in [(self.repo, "gitnexus-monorepo"), (self.repo / "gitnexus", "gitnexus")]:
             (path / "package.json").write_text(json.dumps({"name": name}))
-        self.enter(patch.dict(os.environ, HOME=str(self.base), GIT_CONFIG_NOSYSTEM="1"))
+        self.enter(patch.dict(os.environ, HOME=str(self.base), XDG_CONFIG_HOME=str(self.base / ".config"),
+                              GIT_CONFIG_NOSYSTEM="1"))
         self.enter(patch.object(c, "BASES", (self.base,)))
         self.enter(patch.object(c, "NPX", self.base / ".npm/_npx"))
         self.visible = []
@@ -51,6 +52,14 @@ class Fixture(unittest.TestCase):
 
     def git(self, *args):
         return p.git(self.repo, "-c", "core.hooksPath=/dev/null", *args)
+
+    def test_fixture_git_preserves_only_system_config_isolation(self):
+        with patch.dict(os.environ, GIT_DIR="unrelated", GIT_CONFIG_NOSYSTEM="1"), \
+                patch.object(subprocess, "check_output", return_value=b"") as execute:
+            self.git("status")
+        env = execute.call_args.kwargs["env"]
+        self.assertEqual(env.get("GIT_CONFIG_NOSYSTEM"), "1")
+        self.assertNotIn("GIT_DIR", env)
 
     def make(self, name):
         d = self.root / name
@@ -326,6 +335,22 @@ sys.stdin.read()
             mac.restore(alias, dest)
         self.assertFalse(dest.exists())
 
+    def test_failed_recovery_leaves_no_partial_destination(self):
+        import receiver
+        dest = self.base / "recover"
+        folder = self.make("private backup")
+        before = set(self.base.iterdir())
+        def partial(_folder, destination=None):
+            if destination is None:
+                return {"members": {}}
+            (destination / "partial").touch()
+            raise OSError("out of space")
+        with patch.object(receiver, "verified_copy", partial), self.assertRaises(OSError):
+            mac.restore(folder, dest)
+        self.assertEqual(set(self.base.iterdir()), before)
+        self.assertTrue((folder / "data").is_file())
+        self.assertFalse(dest.exists())
+
     def test_failed_archive_keeps_original(self):
         src = self.make("src")
         review = self.plan(src, archive=[src])
@@ -376,6 +401,51 @@ sys.stdin.read()
         self.assertEqual(returned, 0)
         self.assertTrue(Path(info["outputs"]).exists())
         self.assertEqual(info["cgroup_oom_kills"], 1)
+
+    def test_nested_memory_group_and_lost_counters(self):
+        proc = self.base / "proc"
+        (proc / "self").mkdir(parents=True)
+        (proc / "self/cgroup").write_text("0::/pool/jobs/subgroup\n")
+        mount = self.base / "cgroup"
+        job = mount / "jobs/subgroup"
+        job.mkdir(parents=True)
+        (job / "cgroup.procs").write_text(str(os.getpid()) + "\n")
+        (job / "memory.events").write_text("oom 11\noom_kill 9\n")
+        (job / "memory.current").write_text("400\n")
+        (job / "memory.max").write_text("500\n")
+        (mount / "memory.events").write_text("oom_kill 42\n")
+        with patch.object(p, "PROC", proc), \
+                patch.object(p, "mounts", return_value={mount: ("3", "cgroup2", "/pool")}):
+            result = p.memory()
+            self.assertEqual(result["oom_kill"], 9)
+            self.assertEqual(result["cgroup_current"], 400)
+            self.assertEqual(result["cgroup_max"], 500)
+            (job / "cgroup.procs").write_text("")
+            self.assertIsNone(p.memory()["oom_kill"])
+        for after in (None, 1, 4):
+            counters = [{"oom_kill": 4, "group": [1, 1]}, {"oom_kill": after, "group": [1, 2]}]
+            with patch.object(p, "memory", side_effect=counters):
+                info, code = c.run(self.target, self.repo, [sys.executable, "-c", "pass"], True)
+            self.assertEqual(code, 0)
+            self.assertNotEqual(info["status"], "passed")
+            self.assertTrue(Path(info["outputs"]).is_dir())
+
+    def test_scratch_log_link_must_point_to_an_inventoried_regular_sibling(self):
+        command = """import os, pathlib, sys
+folder = pathlib.Path(os.environ["TMPDIR"]) / "cursor-agent-logs-1000"
+folder.mkdir()
+log = folder / "session.log"
+log.touch()
+link = folder / "latest.log"
+link.symlink_to({"local": log, "external": pathlib.Path(sys.argv[2]), "directory": folder}[sys.argv[1]])
+"""
+        keep = self.repo / "package.json"
+        before = keep.read_bytes()
+        for kind in ("local", "external", "directory"):
+            info, status = c.run(self.target, self.repo, [sys.executable, "-c", command, kind, str(keep)], True)
+            self.assertEqual(status, 0)
+            self.assertEqual(Path(info["outputs"]).exists(), kind != "local")
+            self.assertEqual(keep.read_bytes(), before)
 
     def test_worker_and_external_queue(self):
         src = """import os,pathlib,subprocess,sys
@@ -654,7 +724,7 @@ subprocess.Popen([sys.executable,'-c','import time; time.sleep(.45)'])
         self.assertTrue(old.exists() and fresh.exists())
 
     def test_remote_boot_and_wrong_user(self):
-        target = {k: self.target[k] for k in ("uid", "user", "repo")}
+        target = {k: self.target[k] for k in c.DOCKER_IDENTITY}
         target.update(id="test", volumes=[], context="colima")
         req = dict(argv=["plan", str(self.cache)], docker=target, sources={
             name: Path(c.__file__).with_name(name + ".py").read_text()
@@ -673,7 +743,7 @@ subprocess.Popen([sys.executable,'-c','import time; time.sleep(.45)'])
         copies = [self.make(f"job {i}/runtime-{i}") for i in range(4)]
         host = self.base / "Mac archives"
         host.mkdir(mode=0o700)
-        docker = {k: self.target[k] for k in ("repo", "user", "uid")}
+        docker = {k: self.target[k] for k in c.DOCKER_IDENTITY}
         docker.update(id="fixture", context="colima", started="now", volumes=[])
         self.target.update(docker=docker, volumes=[])
         review = self.plan(*copies, archive=copies)
@@ -838,6 +908,74 @@ for _ in range(100):
                 self.assertEqual(mac.main(), 0)
             self.assertEqual((dest / "data").read_bytes(), b"x" * 10000)
 
+    def test_volume_requires_host_visibility_even_when_local_processes_idle(self):
+        job = self.repo / ".worktrees/deliver-evidence/4172"
+        cache = self.make(job / "node-compile-cache")
+        table = p.mounts()
+        table[self.repo] = ("11", "ext4", "/docker/volumes/dev/_data")
+        with patch.object(p, "mounts", return_value=table):
+            row = c.plan(self.target, [cache], [job])["items"][0]
+            self.assertEqual(row["action"], "keep")
+            self.assertFalse(row["inspected"])
+            self.assertIn("volume", " ".join(row["activity"]))
+            self.assertGreater(row["allocated_bytes"], 0)
+            self.assertTrue(cache.is_dir())
+
+    def test_volume_consumers_include_paused_jobs_and_bind_aliases(self):
+        source = "/docker/volumes/dev/_data"
+        volume = {"Type": "volume", "Source": source, "Name": "dev", "Destination": "/checkout"}
+        others = []
+        def output(*args):
+            if "context" in args:
+                return "colima"
+            if "ps" in args:
+                self.assertIn("status=paused", args)
+                return "dev\nother"
+            if "volume" in args:
+                return "local"
+            if "inspect" in args:
+                mounts = [volume] if args[-1] == "dev" else others
+                return "\t".join(map(json.dumps, [args[-1], "/fixture", "started", "/checkout", mounts]))
+            return json.dumps({"repo": "/checkout", "npm": "/home/test/.npm"})
+        with patch.object(mac, "output", output):
+            self.assertEqual(mac.discover("dev")[0]["exclusive"], ["/checkout"])
+            for other in (volume, {"Type": "bind", "Source": source + "/jobs"},
+                          {"Type": "bind", "Source": "/docker/volumes"}):
+                others[:] = [other]
+                self.assertEqual(mac.discover("dev")[0]["exclusive"], [])
+        with patch.object(mac, "output", return_value=""):
+            self.assertFalse(mac.exclusive_volume(["docker"], volume, [volume]))
+
+    def test_container_mount_recheck_before_apply(self):
+        job = self.repo / ".worktrees/cpp-4847-evidence/paired"
+        cache = self.make(job / "node-compile-cache")
+        table = p.mounts()
+        table[self.repo] = ("12", "ext4", "/docker/volumes/dev/_data")
+        target = {key: self.target[key] for key in c.DOCKER_IDENTITY}
+        target.update(volumes=[str(self.repo)], exclusive=[str(self.repo)], id="dev")
+        args = ["--repo", str(self.repo), "--verify-docker-via", "trusted-fixture"]
+        file = self.base / "verified-review.json"
+        with patch.object(p, "mounts", return_value=table), \
+                patch.object(mac, "host_identity", return_value=target) as host:
+            with contextlib.redirect_stdout(io.StringIO()) as result:
+                c.main([*args, "plan", "--finished-run", str(job), str(cache)])
+            review = json.loads(result.getvalue())
+            self.assertEqual(review["items"][0]["action"], "remove")
+            file.write_text(json.dumps(review))
+            apply = [*args, "apply", str(file), "--approve", review["id"]]
+            host.side_effect = [target, {**target, "exclusive": []}]
+            with self.assertRaisesRegex(ValueError, "volume users"):
+                c.main(apply)
+            self.assertTrue(cache.is_dir())
+            host.side_effect = [{**target, "namespace": "changed"}]
+            with self.assertRaisesRegex(ValueError, "owner or worktree"):
+                c.main(apply)
+            self.assertTrue(cache.is_dir())
+            host.side_effect = [target, target]
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(c.main(apply), 0)
+            self.assertFalse(cache.exists())
+
     def test_named_workspace_and_npm_leaves_and_foreign_mounts(self):
         job = self.repo / ".worktrees/cpp-4847-evidence/review-fdee"
         eligible = self.make(job / f"gitnexus-analyzer-identity-{os.getuid()}")
@@ -846,8 +984,9 @@ for _ in range(100):
         mounts = (self.repo, c.NPX.parent, job / "attached")
         for i, mount in enumerate(mounts):
             table[mount] = (str(i), "ext4", f"/docker/volumes/fixture{i}/_data")
+        docker = {"exclusive": [str(self.repo), str(c.NPX.parent)]}
         with patch.object(p, "mounts", return_value=table), \
-                patch.dict(self.target, volumes=list(map(str, mounts))):
+                patch.dict(self.target, volumes=list(map(str, mounts)), docker=docker):
             review = c.plan(self.target, [eligible, nested], [job])
             rows = {x["path"]: x for x in review["items"]}
             self.assertEqual(rows[str(eligible)]["action"], "remove")
@@ -1002,7 +1141,8 @@ with open(sys.argv[1]) as f:
             if "inspect" in cmd:
                 name = "/fixture-dev" if cmd[-1] == "a" else "/another"
                 return "\t".join(map(json.dumps, [cmd[-1], name, "started", "/checkout", []]))
-            return json.dumps(["/checkout", 1234, "fixture-owner"])
+            return json.dumps({"repo": "/checkout", "uid": 1234, "user": "fixture-owner",
+                               "npm": "/home/fixture-owner/.npm"})
         with patch.object(mac, "output", output):
             with self.assertRaises(ValueError):
                 mac.discover()

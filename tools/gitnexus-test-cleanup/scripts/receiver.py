@@ -206,9 +206,19 @@ def restore(folder, dest):
     parent = owned_directory(dest.parent)
     fresh = parent / dest.name
     expected = verified_copy(folder)
-    fresh.mkdir(mode=0o700, exist_ok=False)
-    if verified_copy(folder, fresh) != expected:
-        raise ValueError("Archive changed during recovery")
+    # Publish only a fully verified tree. A failure cleans the private staging
+    # directory, leaving the requested recovery path available for a retry.
+    with tempfile.TemporaryDirectory(dir=parent) as staging:
+        recovered = Path(staging) / "data"
+        recovered.mkdir(mode=0o700)
+        if verified_copy(folder, recovered) != expected:
+            raise ValueError("Archive changed during recovery")
+        fresh.mkdir(mode=0o700, exist_ok=False)
+        try:
+            recovered.rename(fresh)
+        except OSError:
+            fresh.rmdir()
+            raise
 
 
 if __name__ == "__main__":

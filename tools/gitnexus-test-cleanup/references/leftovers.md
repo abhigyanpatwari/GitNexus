@@ -6,7 +6,7 @@ Check the target owner, namespace, checkout and `git worktree list --porcelain -
 
 Run the helper as the project user. It checks Linux process working directories, descriptors, maps, queued paths and locks. In Docker only, if root-owned processes hide these paths, it can use existing passwordless permission for two fixed read-only `sudo -n -k` queries against their numeric `/proc` entries. It never elevates the helper or file operations. Set `GITNEXUS_CLEANUP_NO_SUDO=1` to disable this fallback. Missing visibility means keep. Never change permissions to get a clean report.
 
-The dev container mounts the checkout and npm home separately. Only verified disposable leaves on those filesystems qualify. Preserve the volumes, mount points, unrelated caches and nested mounts. No Mac session or Docker socket is needed.
+Routine container scratch requires no Docker socket or Mac session. Local `/proc` cannot see other containers' workers. Inventory separately mounted checkout and npm data, then keep it unless [Docker confirms exclusive use](mac.md). Only verified disposable leaves qualify. Preserve the volumes, mount points, unrelated caches and nested mounts.
 
 **Verify the job before using `--finished-run`.** This option is your attestation of ownership and completion. Require a GitNexus runner record or equivalent provenance for that exact private job, terminal success, and an empty scheduler with no watchers, pending handoffs, queued locks or retries. Check the external runner as well as local processes. No evidence means keep. Never supply a shared evidence root as a job. Treat `source.ready`, `deps.ready` and `backend.ready` with their matching sources and dependencies as one retry unit. Earlier green steps cannot override a failed browser step.
 

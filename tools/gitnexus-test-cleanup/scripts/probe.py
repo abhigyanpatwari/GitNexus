@@ -76,6 +76,8 @@ def read_plan(value):
 
 def git(repo, *args):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    if os.environ.get("GIT_CONFIG_NOSYSTEM") == "1":
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
     return subprocess.check_output(["git", "--no-optional-locks", "-C", repo, *args],
                                    env=env, stderr=subprocess.DEVNULL, timeout=25)
 
@@ -142,19 +144,36 @@ def disks(paths, table):
     return result
 
 
+def memory_group():
+    """Resolve our cgroup v2 membership relative to the mount visible in this namespace."""
+    members = (PROC / "self/cgroup").read_text().splitlines()
+    group = absolute(next(line[3:] for line in members if line.startswith("0::")))
+    for mount, (_, kind, root) in mounts().items():
+        if kind != "cgroup2" or not group.is_relative_to(root):
+            continue
+        directory = mount / group.relative_to(root)
+        with (directory / "cgroup.procs").open() as processes:
+            if any(line.strip() == str(os.getpid()) for line in processes):
+                return directory
+    raise ValueError("Unknown memory cgroup")
+
+
 def memory():
-    result = {"oom_kill": None, "available_bytes": None}
-    for name in ("current", "max"):
-        try:
-            result["cgroup_" + name] = int(Path("/sys/fs/cgroup/memory." + name).read_text())
-        except (OSError, ValueError):
-            result["cgroup_" + name] = None
+    result = {"oom_kill": None, "available_bytes": None, "cgroup_current": None, "cgroup_max": None}
     try:
-        events = Path("/sys/fs/cgroup/memory.events").read_text().splitlines()
+        group = memory_group()
+        result["group"] = list(stamp(group.stat())[:2])
+        events = (group / "memory.events").read_text().splitlines()
         fields = dict(map(str.split, events))
         result["oom_kill"] = int(fields["oom_kill"])
-    except (OSError, KeyError, ValueError):
+    except (OSError, KeyError, StopIteration, ValueError):
         result["oom_kill"] = None
+    else:
+        for name in ("current", "max"):
+            try:
+                result["cgroup_" + name] = int((group / ("memory." + name)).read_text())
+            except (OSError, ValueError):
+                continue  # Includes the unlimited "max" value.
     try:
         mem = (PROC / "meminfo").read_text()
         result["available_bytes"] = int(re.search(r"MemAvailable:\s+(\d+)", mem)[1]) * 1024
@@ -311,9 +330,23 @@ def stamp(s):
 
 
 class TreeScan:
-    def __init__(self, path, table, budget, npx):
+    def __init__(self, path, table, budget, npx, recorded):
         self.path, self.mounts, self.budget, self.npx = path, table, budget, npx
         self.entries, self.problems, self.links = {}, set(), {}
+        self.recorded, self.log_targets = recorded, set()
+
+    def link(self, parent, name, rel):
+        raw = os.readlink(name, dir_fd=parent)
+        folder = self.path / rel.parent
+        # Only the link itself is unlinked. Its sibling must appear in this same
+        # scan as an ordinary file, never a directory or a second symlink.
+        if (self.recorded and name == "latest.log" and Path(raw).parent in {Path("."), folder}
+                and Path(raw).name.endswith(".log")):
+            self.log_targets.add(str(rel.parent / Path(raw).name))
+            return
+        dest = Path(os.path.normpath(folder / raw))
+        if not self.npx or os.path.isabs(raw) or not dest.is_relative_to(self.path / "node_modules"):
+            self.problems.add("symlink")
 
     def visit(self, parent, name, rel, device):
         if self.budget[0] <= 0 or len(rel.parts) > 80:
@@ -328,10 +361,7 @@ class TreeScan:
         if st.st_uid != os.getuid():
             self.problems.add("foreign owner")
         if stat.S_ISLNK(st.st_mode):
-            link = os.readlink(name, dir_fd=parent)
-            dest = Path(os.path.normpath(self.path / rel.parent / link))
-            if not self.npx or os.path.isabs(link) or not dest.is_relative_to(self.path / "node_modules"):
-                self.problems.add("symlink")
+            self.link(parent, name, rel)
         elif stat.S_ISREG(st.st_mode):
             key = st.st_dev, st.st_ino
             self.links[key] = self.links.get(key, st.st_nlink) - 1
@@ -356,11 +386,13 @@ class TreeScan:
             os.close(child)
 
 
-def scan(path, table, budget, *, npx=False):
+def scan(path, table, budget, *, npx=False, recorded=False):
     """Metadata only, directory-relative, never descend into mounts or links."""
-    tree = TreeScan(path, table, budget, npx)
+    tree = TreeScan(path, table, budget, npx, recorded)
     with directory(path) as fd:
         tree.visit(fd, ".", Path("."), os.fstat(fd).st_dev)
     if any(tree.links.values()):
         tree.problems.add("external hard link")
+    if any(key not in tree.entries or not stat.S_ISREG(tree.entries[key][4]) for key in tree.log_targets):
+        tree.problems.add("symlink")
     return tree.entries, tree.problems

@@ -66,8 +66,10 @@ try:
  if r.resolve()==r and (r/'.git').exists() and all(f.is_file() and not f.is_symlink() and f.stat().st_size<=65536 for f in (a,b)) and json.loads(a.read_bytes())['name']=='gitnexus-monorepo' and json.loads(b.read_bytes())['name']=='gitnexus':
   uid=b.stat().st_uid
   if a.stat().st_uid==uid and os.getuid() in (0,uid):
-   print(json.dumps([str(r.resolve()),uid,pwd.getpwuid(uid).pw_name]))
-except (OSError,KeyError,ValueError): pass
+   account=pwd.getpwuid(uid)
+   print(json.dumps(dict(repo=str(r),uid=uid,user=account.pw_name,npm=str(Path(account.pw_dir)/'.npm'),
+    checkout=[r.stat().st_dev,r.stat().st_ino],namespace=os.readlink('/proc/self/ns/mnt'),host=os.uname().nodename)))
+except (OSError,KeyError,ValueError): sys.exit(0)
 """
 
 
@@ -82,14 +84,43 @@ def project_roots(cwd, mounts, repo):
     return sorted(candidates - {"", "/"})
 
 
+def containers(docker):
+    # Paused workers can still hold files. Inspect mounts even when an explicit
+    # selection limits which container may execute the project probe.
+    ids = output(*docker, "ps", "--no-trunc", "--quiet", "--filter", "status=running",
+                 "--filter", "status=paused", "--filter", "status=restarting")
+    for cid in ids.splitlines():
+        ident, name, started, cwd, mounts = map(json.loads, output(
+            *docker, "inspect", "--format", FIELDS, cid).split("\t"))
+        if cid != ident:
+            raise ValueError("Container changed during inspection")
+        yield cid, name.lstrip("/"), started, cwd, mounts
+
+
+def exclusive_volume(docker, mount, all_mounts):
+    name = mount.get("Name", "")
+    if (mount["Type"] != "volume" or not re.fullmatch(r"[\w][\w.-]*", name, re.ASCII)
+            or not mount.get("Source")):
+        return False
+    source = p.absolute(mount["Source"])
+    for other in all_mounts:
+        if other is mount or not other.get("Source"):
+            continue
+        path = p.absolute(other["Source"])
+        if path.is_relative_to(source) or source.is_relative_to(path):
+            return False
+    # Reject remote drivers and local bind/NFS options. Never print driver options.
+    fmt = '{{if and (eq .Driver "local") (not .Options)}}local{{end}}'
+    return output(*docker, "volume", "inspect", "--format", fmt, name) == "local"
+
+
 def discover(container=None, repo=None):
     context = output("docker", "context", "show")
     docker = ["docker", "--context", context]
+    fleet = list(containers(docker))
     found = []
-    for cid in output(*docker, "ps", "--no-trunc", "--quiet", "--filter", "status=running").splitlines():
-        ident, name, started, cwd, mounts = map(json.loads, output(
-            *docker, "inspect", "--format", FIELDS, cid).split("\t"))
-        if cid != ident or (container and container not in {cid, name.lstrip("/")}):
+    for cid, name, started, cwd, mounts in fleet:
+        if container and container not in {cid, name}:
             continue
         for path in project_roots(cwd, mounts, repo):
             try:
@@ -97,14 +128,18 @@ def discover(container=None, repo=None):
             except subprocess.CalledProcessError:
                 continue
             if result:
-                root, uid, user = json.loads(result)
-                target = {"context": context, "id": cid, "name": name.lstrip("/"), "started": started,
-                          "repo": root, "uid": uid, "user": user,
-                          "volumes": [m["Destination"] for m in mounts if m["Type"] == "volume"]}
-                found.append((target, [m["Source"] for m in mounts if m["Type"] == "bind"]))
+                target = json.loads(result)
+                target.update(context=context, id=cid, name=name, started=started)
+                found.append((target, mounts))
     if len(found) != 1:
         raise ValueError("Ambiguous target")
-    return found[0]
+    target, mounts = found[0]
+    selected = {target["repo"], target.pop("npm")}
+    attached = [m for entry in fleet for m in entry[-1]]
+    target["volumes"] = sorted(m["Destination"] for m in mounts if m["Type"] == "volume")
+    target["exclusive"] = sorted(m["Destination"] for m in mounts
+                                 if m["Destination"] in selected and exclusive_volume(docker, m, attached))
+    return target, [m["Source"] for m in mounts if m["Type"] == "bind"]
 
 
 # Load only this skill's local source into a fresh interpreter. Send JSON over stdin.
@@ -113,14 +148,21 @@ req=json.load(sys.stdin)
 for key,source in req.pop('sources').items():
  mod=sys.modules[key]=types.ModuleType(key)
  exec(compile(source,key+'.py','exec'),mod.__dict__)
+if 'inspect_repo' in req:
+ if sys.platform!='darwin': sys.exit(1)
+ print(json.dumps(sys.modules['offload'].discover(repo=req['inspect_repo'])[0]))
+ sys.exit(0)
 sys.exit(sys.modules['cleanup'].main(**req))
 """
 
 
+def sources():
+    return {k: Path(__file__).with_name(k + ".py").read_text()
+            for k in ("probe", "receiver", "offload", "cleanup")}
+
+
 def remote(target, argv, review, receipts=None, stream=None, dest=None):
-    sources = {k: Path(__file__).with_name(k + ".py").read_text()
-               for k in ("probe", "receiver", "offload", "cleanup")}
-    req = {"sources": sources, "docker": target, "argv": argv, "reviewed": review,
+    req = {"sources": sources(), "docker": target, "argv": argv, "reviewed": review,
            "receipts": receipts, "stream": stream}
     return subprocess.run(["docker", "--context", target["context"], "exec", "-i",
                            "--user", str(target["uid"]), "--workdir", target["repo"],
@@ -142,14 +184,21 @@ def receiver_request(*args):
     return json.dumps({"receiver": receiver, "args": args}).encode() + b"\n"
 
 
-def mac_command(host):
+def mac_command(host, boot=MAC_BOOT):
     """Use only a supplied, already trusted host. Never discover or configure SSH."""
     if not re.fullmatch(r"[A-Za-z0-9][\w.-]*", host):
         raise ValueError("Use an existing SSH alias")
     return ["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oUpdateHostKeys=no",
             "-oForwardAgent=no", "-oClearAllForwardings=yes", "-oConnectTimeout=10",
             "-oServerAliveInterval=20", "-oServerAliveCountMax=3", host,
-            shlex.join(["python3", "-I", "-B", "-c", MAC_BOOT])]
+            shlex.join(["python3", "-I", "-B", "-c", boot])]
+
+
+def host_identity(host, repo):
+    request = {"sources": sources(), "inspect_repo": repo}
+    result = subprocess.check_output(mac_command(host, BOOT), input=json.dumps(request).encode(),
+                                     stderr=subprocess.DEVNULL, timeout=90)
+    return json.loads(result)
 
 
 def push(host, base, item, entries):
@@ -212,14 +261,14 @@ def mac_apply(opts, args, target, binds):
             or args[3] != p.digest({k: v for k, v in review.items() if k != "id"})):
         raise ValueError("Container, user, plan or project changed")
     copies = receive_approved(target, args, review, opts.archive_to, binds)
-    if discover(opts.container, opts.repo)[0] != target:
-        raise ValueError("Docker target changed")
     receipts = {}
     for folder, row in copies.items():
         manifest = verified_copy(folder)
         if manifest["fingerprint"] != row["fingerprint"] or manifest["original"] != row["path"]:
             raise ValueError("Archive changed before removal")
         receipts[row["path"]] = row["fingerprint"]
+    if discover(opts.container, opts.repo)[0] != target:
+        raise ValueError("Docker target changed")
     return remote(target, args, review, receipts)
 
 

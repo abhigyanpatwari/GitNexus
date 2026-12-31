@@ -25,6 +25,8 @@ WORKTREES = ".worktrees"
 RECEIPT = "run.json"
 PACKAGE = "package.json"
 NO_VISIBILITY = "process inspection incomplete"
+SHARED = "other users of mounted volume unknown"
+DOCKER_IDENTITY = ("repo", "uid", "user", "checkout", "namespace", "host")
 QUEUE_SUFFIXES = (".queued", ".pending")
 PROTECTED = {".git", ".gitnexus", ".codex", ".claude", ".agents", ".ssh", ".npmrc",
              ".gitmodules", WORKTREES, ".gn-queue", ".env", "AGENTS.override.md",
@@ -117,7 +119,8 @@ def run_gate(path, root, target):
     run = p.metadata(root / RECEIPT)
     if (run.get("worktree") != target["repo"] or run.get("owner") != target["uid"]
             or run.get("id") != root.name or run.get("git") != target["git"]
-            or run.get("status") != "passed" or run.get("exit_code") != 0 or run.get("incomplete")):
+            or run.get("status") != "passed" or run.get("exit_code") != 0 or run.get("incomplete")
+            or run.get("cgroup_oom_kills") != 0):
         return "keep", "run incomplete, failed, interrupted, or unverified"
     if path != root / "outputs" or run["output_identity"] != list(p.stamp(path.lstat())[:2]):
         return "keep", "outside recorded output or replaced"
@@ -270,6 +273,8 @@ def measure(row, path, root, mount, entries, seen):
 
 
 def retention_reason(row, root, kind, issues, instant):
+    if SHARED in row["activity"]:
+        return SHARED
     if NO_VISIBILITY in row["activity"]:
         return NO_VISIBILITY
     if row["activity"]:
@@ -301,9 +306,24 @@ def classify(row, path, job, decision, entries, issues, repo, instant):
         row.update(action=action, reason=reason)
 
 
-def record_activity(row, issues, locked):
+def volume_visible(path, target, table):
+    """Local /proc covers private storage. Verify other consumers of separate container mounts."""
+    mount = p.mount_for(path, table)
+    if mount == Path("/"):
+        return True
+    docker = target.get("docker", {})
+    if (docker or "/volumes/" in table[mount][2] or Path("/.dockerenv").exists()
+            or Path("/run/.containerenv").exists()):
+        return str(mount) in docker.get("exclusive", [])
+    return True
+
+
+def record_activity(row, issues, locked, visible):
     if not row["inspected"]:
         row["activity"].append(NO_VISIBILITY)
+    if not visible:
+        row.update(inspected=False)
+        row["activity"].append(SHARED)
     if locked:
         row["activity"].append("file lock or waiter")
     if issues & {"inspection budget reached", "mount boundary"}:
@@ -335,13 +355,13 @@ def inspect(target, paths, finished, archives, *, instant=None):
             decision = gate(path, root, kind, target, archives)
             quota = remaining // (len(ordered) - index)
             budget = [quota]
-            entries, issues = p.scan(path, table, budget, npx=kind == "npx")
+            entries, issues = p.scan(path, table, budget, npx=kind == "npx", recorded=kind == "run")
             remaining -= quota - budget[0]
             if not entries:
                 row.update(inspected=False, reason="inspection budget reached")
                 continue
             keys = measure(row, path, root, table[p.mount_for(path, table)], entries, seen)
-            record_activity(row, issues, locks & keys)
+            record_activity(row, issues, locks & keys, volume_visible(path, target, table))
             if len(paths) == 1:
                 single = entries
             classify(row, path, scopes[path], decision, entries, issues, Path(target["repo"]), instant)
@@ -391,7 +411,10 @@ def recheck(target, plan, item, instant=None):
         raise RecheckFailed(NO_VISIBILITY)
     if busy[str(root)] or any(s[:2] in locks for s in entries.values()):
         raise RecheckFailed("new process activity or file lock")
-    if boundary(path, root, kind, target, p.mounts()):
+    table = p.mounts()
+    if not volume_visible(path, target, table):
+        raise RecheckFailed(SHARED)
+    if boundary(path, root, kind, target, table):
         raise RecheckFailed("mount or Docker volume changed")
     action, reason = gate(path, root, kind, target, archives)
     if action != item["action"]:
@@ -656,6 +679,8 @@ def run_status(run):
         return "failed"
     if run.get("pending") or run.get("incomplete"):
         return "pending"
+    if run["cgroup_oom_kills"] is None:
+        return "memory counters unavailable"
     if run["cgroup_oom_kills"]:
         return "memory event"
     return "passed"
@@ -730,7 +755,8 @@ def run(target, cwd, command, cleanup=False, wait=60, playwright=False, isolated
     code = supervise(run, child, wait)
     run.update(exit_code=code, ended_ns=time.time_ns(), after=p.memory())
     a, b = run["before"]["oom_kill"], run["after"]["oom_kill"]
-    run["cgroup_oom_kills"] = None if a is None or b is None else b - a
+    same_group = run["before"].get("group") == run["after"].get("group")
+    run["cgroup_oom_kills"] = b - a if same_group and a is not None and b is not None and b >= a else None
     run["status"] = run_status(run)
     save_receipt(run)
     finish_outputs(target, run, cleanup)
@@ -741,6 +767,7 @@ def run(target, cwd, command, cleanup=False, wait=60, playwright=False, isolated
 def arguments(argv):
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     cli.add_argument("--repo", type=Path, default=Path.cwd())
+    cli.add_argument("--verify-docker-via", metavar="MAC_SSH_ALIAS")
     subs = cli.add_subparsers(dest="op")
     inspect_cmd = subs.add_parser("plan", allow_abbrev=False, help="read-only, JSON on stdout")
     inspect_cmd.add_argument("--finished-run", type=p.absolute, action="append", default=[])
@@ -795,9 +822,11 @@ def push_archives(target, args, review):
 def apply_plan(target, args, review, receipts, stream):
     approved(target, review, args.approve)
     if args.mac_host or args.archive_to:
-        if "docker" in target or not (args.mac_host and args.archive_to):
+        if not (args.mac_host and args.archive_to) or ("docker" in target and not args.verify_docker_via):
             raise ValueError("Specify both a trusted Mac and its private destination from Linux")
         receipts = push_archives(target, args, review)
+    if args.verify_docker_via and target != identify(args, None):
+        raise ValueError("Container or volume users changed")
     if stream:
         from offload import send
         item = next(i for i in review["items"] if i["path"] == stream and i["action"] == "archive")
@@ -806,13 +835,23 @@ def apply_plan(target, args, review, receipts, stream):
     return apply(target, review, args.approve, receipts=receipts)
 
 
-def main(argv=None, *, docker=None, reviewed=None, receipts=None, stream=None):
-    args = arguments(argv)
+def identify(args, docker):
     target = p.identity(args.repo)
+    if args.verify_docker_via:
+        if docker or args.op not in ("plan", "apply"):
+            raise ValueError("Verify Docker mounts only from the container for a plan or apply")
+        from offload import host_identity
+        docker = host_identity(args.verify_docker_via, target["repo"])
     if docker:
-        if any(target[k] != docker[k] for k in ("repo", "uid", "user")):
+        if any(target[k] != docker[k] for k in DOCKER_IDENTITY):
             raise ValueError("Container owner or worktree changed")
         target.update(docker=docker, volumes=docker["volumes"])
+    return target
+
+
+def main(argv=None, *, docker=None, reviewed=None, receipts=None, stream=None):
+    args = arguments(argv)
+    target = identify(args, docker)
     status = 0
     if args.op == "run":
         result, status = launch_test(target, args)

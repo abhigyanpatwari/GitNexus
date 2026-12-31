@@ -6,7 +6,21 @@ Routine launches and cleanup stay inside the container. For valuable, inactive c
 
 Use only a user-designated, already trusted SSH alias for the Mac with noninteractive access and Python 3.10+. Never discover hosts, set up credentials or change host keys. If the connection or approval is missing, keep these copies and continue with separately authorized disposable items.
 
-Use the [inventory procedure](leftovers.md) with `plan --finished-run "$job" --archive "$copy"`. Review the plan before applying. The helper runs the receiver on the Mac without installing anything, verifies the transfer and rechecks the originals. Choose an existing absolute directory you own. Only you should have write access. The receiver checks for case and Unicode name collisions and tests the member names on the destination volume. If any check fails, keep the original.
+For items on separate Docker mounts, run the following **from the container** with the Docker CLI available to the Mac account. Use a fresh private `review` directory as in [inventory](leftovers.md).
+
+```sh
+python3 -B "$skill/scripts/cleanup.py" --verify-docker-via "$trusted_alias" \
+  plan --finished-run "$job" "$cache" > "$review/plan.json"
+```
+
+Check the Mac context, container ID, owner, namespace, checkout identity and exact items. The helper checks running and paused consumers, including overlapping bind sources. Only default local Docker volumes used exclusively by this container can qualify. Stop on ambiguity. If authorized, apply your reviewed ID with a fresh check.
+
+```sh
+python3 -B "$skill/scripts/cleanup.py" --verify-docker-via "$trusted_alias" \
+  apply "$review/plan.json" --approve "$reviewed_id"
+```
+
+For offloading use the [inventory procedure](leftovers.md) with `plan --finished-run "$job" --archive "$copy"`. For a mounted source also put `--verify-docker-via "$trusted_alias"` before both `plan` and `apply`. Review the plan before applying. The helper runs the receiver on the Mac without installing anything, verifies the transfer and rechecks the originals. Choose an existing absolute directory you own. Only you should have write access. The receiver checks for case and Unicode name collisions and tests the member names on the destination volume. If any check fails, keep the original.
 
 ```sh
 python3 -B "$skill/scripts/cleanup.py" apply "$review/plan.json" --approve "$reviewed_id" \
