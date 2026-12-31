@@ -5,6 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 from rich.console import Console
+from typer import unstyle
 from typer.testing import CliRunner
 
 from analysis import analyze_results
@@ -90,8 +91,9 @@ def test_invalid_summary_format_fails_before_loading_or_evaluating(tmp_path, mon
     result = CliRunner().invoke(analyze_results.app, ["summary", str(tmp_path), "--format", "jsno", "--swebench-eval"])
 
     assert result.exit_code == 2
+    output = unstyle(result.output)
     for expected in ("--format", "jsno", "table", "markdown", "json", "csv"):
-        assert expected in result.output
+        assert expected in output
     load.assert_not_called()
     evaluate.assert_not_called()
 
