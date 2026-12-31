@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   EXTERNAL_CONFIG_WATCH_PATH,
   startWatchFileLoop,
@@ -615,63 +615,51 @@ describe('watch filesystem integration', () => {
     expect(batches.flat().filter((entry) => entry !== EXTERNAL_CONFIG_WATCH_PATH)).toEqual([]);
   });
 
-  describe.each(['files', 'reftable'])('with the %s ref format', (refFormat) => {
-    // Older Git ignores the variable and uses files both times.
-    beforeEach(() => {
-      vi.stubEnv('GIT_DEFAULT_REF_FORMAT', refFormat);
+  it('refreshes when HEAD moves to another commit or branch', async () => {
+    const repo = await makeRepo();
+    const git = (...args: string[]) =>
+      execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], {
+        cwd: repo,
+        stdio: 'pipe',
+      });
+    const commit = (message: string) => git('commit', '-q', '--allow-empty', '-m', message);
+    const { events, loop } = await observeModuleEvents(repo);
+    const expectRefresh = async (change: () => void) => {
+      events.length = 0;
+      change();
+      await waitFor(() => events.includes(WATCH_FULL_REFRESH_PATH));
+      await settleWatch(loop);
+      expect(events).toEqual([WATCH_FULL_REFRESH_PATH]);
+    };
+
+    await expectRefresh(() => commit('first commit of the repository'));
+    await expectRefresh(() => commit('second'));
+    await expectRefresh(() => git('checkout', '-q', '-b', 'same-commit'));
+    await expectRefresh(() => git('checkout', '-q', '--detach'));
+    await expectRefresh(() => git('checkout', '-q', 'same-commit'));
+
+    events.length = 0;
+    git('pack-refs', '--all');
+    git('branch', 'not-checked-out');
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    expect(events).toEqual([]);
+    await expectRefresh(() => git('update-ref', '-d', 'HEAD'));
+  }, 60_000);
+
+  it('refreshes once Git answers when the first look at HEAD failed', async () => {
+    const repo = await makeRepo();
+    const identity = ['-c', 'user.name=t', '-c', 'user.email=t@example.com'];
+    execFileSync('git', [...identity, 'commit', '-q', '--allow-empty', '-m', 'first'], {
+      cwd: repo,
     });
-    afterEach(() => {
+    vi.stubEnv('PATH', '');
+    try {
+      const { events } = await observeModuleEvents(repo);
+      expect(events).toEqual([]);
       vi.unstubAllEnvs();
-    });
-
-    it.each(['repository', 'linked worktree'])(
-      'refreshes when HEAD moves to another commit or branch in a %s',
-      async (kind) => {
-        const main = await makeRepo();
-        const git = (cwd: string, ...args: string[]) =>
-          execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], {
-            cwd,
-            stdio: 'pipe',
-          });
-        const commit = (cwd: string, message: string) =>
-          git(cwd, 'commit', '-q', '--allow-empty', '-m', message);
-        // Without a log, only the branch itself changes.
-        git(main, 'config', 'core.logAllRefUpdates', 'false');
-        let repo = main;
-        if (kind === 'linked worktree') {
-          commit(main, 'initial');
-          repo = path.join(
-            await fs.mkdtemp(path.join(os.tmpdir(), 'gitnexus-watch-wt-')),
-            'linked',
-          );
-          tempDirs.push(path.dirname(repo));
-          git(main, 'worktree', 'add', '-q', repo);
-        }
-        const { events, loop } = await observeModuleEvents(repo);
-
-        const expectRefresh = async (change: () => void) => {
-          events.length = 0;
-          change();
-          await waitFor(() => events.includes(WATCH_FULL_REFRESH_PATH));
-          await settleWatch(loop);
-          expect(events).toEqual([WATCH_FULL_REFRESH_PATH]);
-        };
-
-        // The first commit of a new repository creates the branch.
-        await expectRefresh(() => commit(repo, 'one'));
-        await expectRefresh(() => commit(repo, 'two'));
-        await expectRefresh(() => git(repo, 'checkout', '-q', '-b', 'topic/other'));
-        await expectRefresh(() => commit(repo, 'three'));
-
-        // Packing moves the branch to another file, but HEAD stays the same.
-        events.length = 0;
-        git(repo, 'pack-refs', '--all');
-        await new Promise((resolve) => setTimeout(resolve, 1_500));
-        expect(events).toEqual([]);
-        await expectRefresh(() => commit(repo, 'four'));
-        await expectRefresh(() => git(repo, 'checkout', '-q', '--detach', 'HEAD~1'));
-      },
-      60_000,
-    );
+      await waitFor(() => events.includes(WATCH_FULL_REFRESH_PATH));
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });

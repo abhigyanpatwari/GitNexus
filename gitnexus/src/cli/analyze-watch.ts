@@ -12,7 +12,7 @@ import {
   type AnalyzeResult,
 } from '../core/run-analyze.js';
 import { isIndexLockGuardTimeout } from '../storage/index-lock.js';
-import { getGitRoot, hasGitDir, readHeadState } from '../storage/git.js';
+import { getGitRoot, hasGitDir, readHeadIdentity } from '../storage/git.js';
 import type { AnalyzerRunnerIdentity } from '../storage/repo-manager.js';
 import { ANALYZE_STORAGE_REQUIREMENTS, requireStoragePath } from '../storage/storage-resolver.js';
 import { GITNEXUS_DIR } from '../storage/storage-constants.js';
@@ -44,7 +44,7 @@ import {
 } from './watch-queue.js';
 
 const DEFAULT_DEBOUNCE_MS = 300;
-const HEAD_POLL_MS = 500;
+const HEAD_POLL_MS = 2_000;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 const MAX_FILE_SIZE_KB = 32 * 1024;
 const TRANSIENT_WATCH_ERROR_CODES = new Set(['EACCES', 'ENOENT', 'ENOTDIR', 'EPERM']);
@@ -464,30 +464,27 @@ export async function startWatchFileLoop(
 
   // A commit or a new branch changes no source file, but the index records the
   // commit and branch it was built from and is out of date until both are updated.
-  // The Git commands run in the background, so they do not delay the first analysis.
+  // Ask Git instead of watching its files: which of them change depends on the ref
+  // format, linked worktrees, packed refs and whether the log is on.
   let head: string | undefined;
-  let headFiles: string[] = [];
-  let headCheck = Promise.resolve();
-  const watchHeadFiles = (files: string[]) => {
-    for (const file of headFiles) if (!files.includes(file)) unwatchFile(file, checkHead);
-    for (const file of files)
-      if (!headFiles.includes(file)) watchFile(file, { interval: HEAD_POLL_MS }, checkHead);
-    headFiles = files;
+  let headTimer: NodeJS.Timeout | undefined;
+  const pollHead = async (): Promise<void> => {
+    const current = await readHeadIdentity(repoPath);
+    if (closed) return;
+    // The first poll only sets the value to compare with. If it fails, the next
+    // one that works starts a refresh, because a commit may have been missed.
+    if (head === undefined) head = current ?? '';
+    else if (current !== null && current !== head) {
+      head = current;
+      queue.enqueue(WATCH_FULL_REFRESH_PATH);
+    }
+    headTimer = setTimeout(() => (headPoll = pollHead()), HEAD_POLL_MS);
   };
-  const checkHead = () => {
-    headCheck = headCheck.then(async () => {
-      const state = await readHeadState(repoPath);
-      if (closed || state === null) return;
-      watchHeadFiles(state.files);
-      const previous = head;
-      head = `${state.commit} ${state.branch}`;
-      if (previous !== undefined && previous !== head) queue.enqueue(WATCH_FULL_REFRESH_PATH);
-    });
-  };
+  let headPoll = Promise.resolve();
   const unwatchControlFiles = async () => {
     if (configPath) unwatchFile(configPath, configChanged);
-    watchHeadFiles([]);
-    await headCheck;
+    clearTimeout(headTimer);
+    await headPoll;
   };
 
   // Chokidar emits `ready` once per instance and `add()` returns before the
@@ -525,10 +522,9 @@ export async function startWatchFileLoop(
 
   try {
     if (configPath) watchFile(configPath, { interval: 100 }, configChanged);
-    checkHead();
+    headPoll = pollHead();
     await waitUntilReady(watcher);
     await queue.runInitial();
-    await headCheck;
   } catch (error) {
     closed = true;
     await watcher.close();

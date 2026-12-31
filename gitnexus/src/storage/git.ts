@@ -435,40 +435,17 @@ export const getCurrentCommit = (repoPath: string): string => {
 };
 
 /**
- * What `HEAD` names, and the files of which at least one changes when it moves:
- * `HEAD`, its branch, and the table lists of a repository that uses reftable. A
- * linked worktree has its own `HEAD` and shares the branches. Any file may be
- * missing, and the branch differs after a checkout. `null` when Git cannot tell.
+ * Commit and branch of `HEAD` as one value, to notice when either changes. Empty
+ * when `HEAD` has no commit, and `null` when Git could not run. Does not block.
  */
-export const readHeadState = async (
-  repoPath: string,
-): Promise<{ branch: string; commit: string; files: string[] } | null> => {
-  // With `-q`, exit code 1 means a detached HEAD or a branch without a commit.
-  const git = async (...args: string[]) => {
-    try {
-      const { stdout } = await promisify(execFile)('git', args, {
-        cwd: repoPath,
-        windowsHide: true,
-      });
-      return stdout.trim();
-    } catch (error) {
-      if ((error as { code?: unknown }).code === 1) return '';
-      throw error;
-    }
-  };
-  const tables = 'reftable/tables.list';
+export const readHeadIdentity = async (repoPath: string): Promise<string | null> => {
   try {
-    const [branch, commit, paths] = await Promise.all([
-      git('symbolic-ref', '-q', 'HEAD'),
-      git('rev-parse', '-q', '--verify', 'HEAD'),
-      git('rev-parse', '--git-common-dir', '--git-path', 'HEAD', '--git-path', tables),
-    ]);
-    const [commonDir, ...own] = paths.split('\n');
-    const shared = [tables, ...(branch ? [branch] : [])].map((file) => path.join(commonDir, file));
-    const files = [...own, ...shared].map((file) => path.resolve(repoPath, file));
-    return { branch, commit, files: [...new Set(files)] };
-  } catch {
-    return null;
+    const args = ['rev-parse', 'HEAD', '--abbrev-ref', 'HEAD'];
+    const options = { cwd: repoPath, windowsHide: true };
+    return (await promisify(execFile)('git', args, options)).stdout;
+  } catch (error) {
+    // Git reports an exit code; a failed start has a name such as `EAGAIN`.
+    return typeof (error as { code?: unknown }).code === 'number' ? '' : null;
   }
 };
 
