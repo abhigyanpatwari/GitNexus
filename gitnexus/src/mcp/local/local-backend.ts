@@ -1692,25 +1692,15 @@ function detectChangesBase(
 ): string {
   if (getCurrentCommit(cwd)) return 'HEAD';
   try {
-    // No commit yet, or a branch ref Git cannot read. Only `status` tells them apart.
-    const status = execFileSync(
-      'git',
-      ['status', '--porcelain=v2', '--branch', '--untracked-files=no'],
-      {
-        cwd,
-        encoding: 'utf-8',
-        maxBuffer: 256 * 1024 * 1024,
-        timeout: 15_000,
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'ignore'],
-      },
-    );
-    if (
-      !status.includes('# branch.oid (initial)\n') ||
-      status.includes('# branch.head (unknown)\n')
-    ) {
-      return 'HEAD';
-    }
+    // Fails when Git cannot read the branch ref, so only a branch without commits goes on.
+    execFileSync('git', ['symbolic-ref', '--quiet', 'HEAD'], {
+      cwd,
+      encoding: 'utf-8',
+      maxBuffer: 1024 * 1024,
+      timeout: 15_000,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
     // Ask Git for the id: it differs between SHA-1 and SHA-256 repositories.
     return execFileSync('git', ['hash-object', '-t', 'tree', '--stdin'], {
       cwd,

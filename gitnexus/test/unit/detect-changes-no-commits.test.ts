@@ -15,6 +15,7 @@ import { commitAll, initGitRepo } from '../helpers/temp-git-repo.js';
 interface Result {
   error?: string;
   summary: { changed_count: number; changed_files?: number; risk_level: string; message?: string };
+  changed_symbols: { name: string }[];
   omitted_untracked_sources?: string[];
   unmapped_files?: string[];
   partial?: boolean;
@@ -63,11 +64,28 @@ describe('detect_changes scope all in a repository with no commits', () => {
     write('notes.md', '# notes\n');
     git('add', 'app.ts', 'notes.md');
     write('app.ts', 'export const a = 1;\nexport const b = 2;\n');
+    // Only the unstaged edit has a second line, so `b` is reported only if it is in the diff.
+    vi.mocked(pool.executeParameterized).mockImplementation(async (_db, query) =>
+      query.includes('diffPath')
+        ? [
+            {
+              diffPath: 'app.ts',
+              id: 'Const:app.ts:b',
+              name: 'b',
+              type: 'Const',
+              filePath: 'app.ts',
+              startLine: 1,
+              endLine: 1,
+            },
+          ]
+        : [],
+    );
 
     const result = await detect();
 
     expect(result.error).toBeUndefined();
     expect(result.summary.changed_files).toBe(2);
+    expect(result.changed_symbols).toMatchObject([{ name: 'b' }]);
   });
 
   it('names untracked sources when nothing is staged yet', async () => {
@@ -102,6 +120,17 @@ describe('detect_changes scope all in a repository with no commits', () => {
 
     expect(result.error).toBeUndefined();
     expect(result.summary.changed_files).toBeGreaterThan(0);
+  });
+
+  it('works on a new branch named like the text Git shows for a broken one', async () => {
+    write('app.ts', 'export const a = 1;\n');
+    git('add', 'app.ts');
+    git('symbolic-ref', 'HEAD', 'refs/heads/(unknown)');
+
+    const result = await detect();
+
+    expect(result.error).toBeUndefined();
+    expect(result.summary.changed_files).toBe(1);
   });
 
   it.each([
