@@ -93,7 +93,8 @@ python run_eval.py matrix -m claude-sonnet -m claude-haiku --modes baseline --mo
 # Summary table
 python -m analysis.analyze_results summary results/
 
-# Compare modes for a specific model
+# Compare average cost and API calls per prediction across modes.
+# If a metric's baseline average is zero, its percentage change is undefined (n/a).
 python -m analysis.analyze_results compare-modes results/ -m claude-sonnet
 
 # GitNexus tool usage analysis

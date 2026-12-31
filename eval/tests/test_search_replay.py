@@ -71,6 +71,35 @@ def test_bad_capture_cannot_silently_improve_ranks(arm, value):
         score_search_replay(data)
 
 
+@pytest.mark.parametrize("section", ["process_symbols", "definitions"])
+def test_unknown_stock_file_cannot_shift_ranks(section, monkeypatch, capsys):
+    data = archive()
+    case = data["cases"][0]
+    stock = json.loads(case["stock"])
+    stock[section].insert(0, {"filePath": "outside.py"})
+    case["stock"] = json.dumps(stock)
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(json.dumps(data).encode())))
+    monkeypatch.setattr(sys, "argv", ["search_replay"])
+
+    with pytest.raises(SystemExit) as exc:
+        main()
+
+    assert exc.value.code == 2
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "first" in output.err
+    assert "outside.py" in output.err
+
+
+def test_stock_paths_use_raw_snapshot_names_not_terminal_escapes():
+    data = archive()
+    path = "tab\tname.py"
+    data["files"].append(path)
+    stock = json.dumps({"process_symbols": [{"filePath": path}], "definitions": []})
+    data["cases"][0].update(stock=stock, compact=r'"tab\tname.py":1 name', reference=[path])
+    assert score_search_replay(data)["ranks"]["first"] == {"stock": 1, "compact": 1}
+
+
 def test_ambiguous_compact_location_is_rejected():
     data = archive()
     data["files"].append("f.py:11")

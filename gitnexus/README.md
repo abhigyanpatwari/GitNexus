@@ -349,10 +349,12 @@ gitnexus cypher "<query>"        # Run a raw Cypher query against the knowledge 
 gitnexus group create <name>                                   # Create a repository group
 gitnexus group add <group> <groupPath> <registryName>          # Add a repo to a group. <groupPath> is a hierarchy path (e.g. hr/hiring/backend); <registryName> is the repo's name from the registry (see `gitnexus list`)
 gitnexus group remove <group> <groupPath>                      # Remove a repo from a group by its hierarchy path
+                                                               # If removal would break links or socketio_servers, update group.yaml first.
 gitnexus group list [name]                                     # List groups, or show one group's config
 gitnexus group sync <name>                                     # Extract contracts and match across repos/services
 gitnexus group contracts <name>  # Inspect extracted contracts and cross-links
 gitnexus group query <name> <q>  # Search execution flows across all repos in a group
+                                 # Partial searches still print results and warnings but exit 1, including with --json.
 gitnexus group status <name>     # Check staleness of repos in a group
 gitnexus group impact <name> --target <symbol> --repo <groupPath>  # Cross-repo blast radius
 ```

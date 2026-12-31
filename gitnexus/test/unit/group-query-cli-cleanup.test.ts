@@ -19,23 +19,35 @@ vi.mock('../../src/mcp/local/local-backend.js', () => ({
 
 describe('group query CLI cleanup', () => {
   beforeEach(() => {
+    const originalExitCode = process.exitCode;
+    process.exitCode = undefined;
     initMock.mockReset().mockResolvedValue(true);
     groupQueryMock.mockReset().mockResolvedValue({ results: [], per_repo: [] });
     disconnectMock.mockReset().mockResolvedValue(undefined);
     disposeMock.mockReset().mockResolvedValue(undefined);
     vi.spyOn(console, 'log').mockImplementation(() => {});
+    return () => {
+      process.exitCode = originalExitCode;
+      vi.restoreAllMocks();
+    };
   });
 
-  it('disconnects the backend after a successful query', async () => {
-    const { registerGroupCommands } = await import('../../src/cli/group.js');
-    const program = new Command().exitOverride();
-    registerGroupCommands(program);
+  it.each(['text', 'json'])(
+    'succeeds and disconnects after a complete query with no matches (%s)',
+    async (format) => {
+      const { registerGroupCommands } = await import('../../src/cli/group.js');
+      const program = new Command().exitOverride();
+      registerGroupCommands(program);
 
-    await program.parseAsync(['node', 'gitnexus', 'group', 'query', 'team', 'auth flow']);
+      const args = ['node', 'gitnexus', 'group', 'query', 'team', 'auth flow'];
+      if (format === 'json') args.push('--json');
+      await program.parseAsync(args);
 
-    expect(disconnectMock).toHaveBeenCalledOnce();
-    expect(disposeMock).not.toHaveBeenCalled();
-  });
+      expect(process.exitCode).toBeUndefined();
+      expect(disconnectMock).toHaveBeenCalledOnce();
+      expect(disposeMock).not.toHaveBeenCalled();
+    },
+  );
 
   it('shows member warnings in text output even when no flows matched', async () => {
     const warning = 'Semantic search failed; results are keyword-only.';
@@ -55,29 +67,53 @@ describe('group query CLI cleanup', () => {
 
     expect(console.log).toHaveBeenCalledWith(expect.stringContaining(`[app/backend] ${warning}`));
     expect(console.log).not.toHaveBeenCalledWith(expect.stringContaining('[app/frontend]'));
+    expect(process.exitCode).toBe(1);
     expect(disconnectMock).toHaveBeenCalledOnce();
   });
 
-  it('emits group warnings in a single JSON document with --json', async () => {
-    const result = {
-      partial: true,
-      results: [],
-      per_repo: [{ repo: 'app/backend', count: 0, warning: 'Repository search failed.' }],
-    };
-    groupQueryMock.mockResolvedValue(result);
-    const { registerGroupCommands } = await import('../../src/cli/group.js');
-    const program = new Command().exitOverride();
-    registerGroupCommands(program);
-    vi.mocked(console.log).mockClear();
+  it.each([
+    { results: [], successfulMembers: [] },
+    {
+      results: [{ _repo: 'app/frontend', name: 'login', _rrf_score: 1 / 61 }],
+      successfulMembers: [{ repo: 'app/frontend', count: 1 }],
+    },
+  ])(
+    'preserves warnings and $results.length ranked hits in one JSON document',
+    async ({ results, successfulMembers }) => {
+      const result = {
+        partial: true,
+        results,
+        per_repo: [
+          { repo: 'app/backend', count: 0, warning: 'Repository search failed.' },
+          ...successfulMembers,
+        ],
+      };
+      groupQueryMock.mockResolvedValue(result);
+      const { registerGroupCommands } = await import('../../src/cli/group.js');
+      const program = new Command().exitOverride();
+      registerGroupCommands(program);
+      vi.mocked(console.log).mockClear();
 
-    await program.parseAsync(['node', 'gitnexus', 'group', 'query', 'team', 'auth flow', '--json']);
+      await program.parseAsync([
+        'node',
+        'gitnexus',
+        'group',
+        'query',
+        'team',
+        'auth flow',
+        '--json',
+      ]);
 
-    expect(console.log).toHaveBeenCalledOnce();
-    expect(JSON.parse(vi.mocked(console.log).mock.calls[0][0])).toEqual(result);
-  });
+      expect(console.log).toHaveBeenCalledOnce();
+      expect(JSON.parse(vi.mocked(console.log).mock.calls[0][0])).toEqual(result);
+      expect(process.exitCode).toBe(1);
+      expect(disconnectMock).toHaveBeenCalledOnce();
+    },
+  );
 
   it('prints ranked flows alongside warnings from other members', async () => {
     groupQueryMock.mockResolvedValue({
+      partial: true,
       results: [
         {
           _repo: 'app/frontend',
@@ -102,25 +138,22 @@ describe('group query CLI cleanup', () => {
     expect(console.log).toHaveBeenCalledWith('  Warning [app/backend] Repository search failed.');
     expect(console.log).toHaveBeenCalledWith('  [app/frontend] login (rrf: 0.0164)');
     expect(console.log).toHaveBeenCalledWith('  [app/frontend] unnamed (rrf: 0.0161)');
+    expect(process.exitCode).toBe(1);
+    expect(disconnectMock).toHaveBeenCalledOnce();
   });
 
   it('handles a group query service error and disconnects the backend', async () => {
-    const originalExitCode = process.exitCode;
     groupQueryMock.mockResolvedValue({ error: 'Group "team" not found.' });
 
-    try {
-      const { registerGroupCommands } = await import('../../src/cli/group.js');
-      const program = new Command().exitOverride();
-      registerGroupCommands(program);
+    const { registerGroupCommands } = await import('../../src/cli/group.js');
+    const program = new Command().exitOverride();
+    registerGroupCommands(program);
 
-      await program.parseAsync(['node', 'gitnexus', 'group', 'query', 'team', 'auth flow']);
+    await program.parseAsync(['node', 'gitnexus', 'group', 'query', 'team', 'auth flow']);
 
-      expect(process.exitCode).toBe(1);
-      expect(disconnectMock).toHaveBeenCalledOnce();
-      expect(disposeMock).not.toHaveBeenCalled();
-    } finally {
-      process.exitCode = originalExitCode;
-    }
+    expect(process.exitCode).toBe(1);
+    expect(disconnectMock).toHaveBeenCalledOnce();
+    expect(disposeMock).not.toHaveBeenCalled();
   });
 
   it('disconnects the backend when a group query fails', async () => {
