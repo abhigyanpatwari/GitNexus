@@ -8,6 +8,8 @@
  * skill generation (--skills), summary output, and process.exit().
  */
 
+import { isUtf8 } from 'node:buffer';
+import { opendirSync, realpathSync, statSync } from 'node:fs';
 import path from 'path';
 import os from 'os';
 import { spawn } from 'child_process';
@@ -1125,11 +1127,194 @@ export async function analyzeOrWatchCommandWithRunnerIdentity(
   options: AnalyzeOptions = {},
 ): Promise<void> {
   if (options.watch) {
+    const target = await resolveAnalyzePath(inputPath);
+    if (target === null) return;
     const { watchCommandWithRunnerIdentity } = await import('./analyze-watch.js');
-    await watchCommandWithRunnerIdentity(runnerIdentityAtBootstrap, inputPath, options);
+    // Watch always requires Git. Let it report a missing repository at the pinned cwd.
+    const repoPath = inputPath === undefined ? (getGitRoot(target) ?? target) : target;
+    await watchCommandWithRunnerIdentity(runnerIdentityAtBootstrap, repoPath, options);
     return;
   }
   await analyzeCommandWithRunnerIdentity(runnerIdentityAtBootstrap, inputPath, options);
+}
+
+function resolveWindowsAnalyzePath(
+  inputPath: string,
+  refuse: (message: string) => null,
+): string | null {
+  if (!/^[\\/]{2}/.test(inputPath)) return path.resolve(inputPath);
+  // Check the root before Win32 can turn \\host into a local path or
+  // collapse empty components in a UNC share or device prefix.
+  const [host, ...parts] = inputPath.slice(2).split(/[\\/]/);
+  const isDot = (part: string) => part === '.' || part === '..';
+  const hasDots = parts.some(isDot);
+  // Only the literal \\?\ prefix disables Win32 slash and dot normalization.
+  const literal = inputPath.startsWith('\\\\?\\');
+  if (literal && (hasDots || inputPath.includes('/')))
+    return refuse(`Cannot use /, . or .. in a Windows namespace path: ${inputPath}`);
+
+  const device = host === '?' || host === '.';
+  const unc = !device || parts[0]?.toUpperCase() === 'UNC';
+  if (unc) {
+    const server = device ? parts[1] : host;
+    const share = device ? parts[2] : parts[0];
+    if (!server || !share || isDot(server) || isDot(share))
+      return refuse(`Not a directory: ${inputPath}`);
+    if (!device) return path.resolve(inputPath);
+  }
+
+  const drive = /^[a-z]:$/i.test(parts[0]);
+  const deviceVolume =
+    parts[0]?.toUpperCase() === 'GLOBALROOT' &&
+    parts[1]?.toUpperCase() === 'DEVICE' &&
+    !!parts[2] &&
+    !isDot(parts[2]);
+  if (!drive && !unc && !deviceVolume && !/^Volume\{[\da-f-]+\}$/i.test(parts[0])) {
+    // A named DOS device may point to a directory. Apply the same root
+    // separator rule as for volumes, but require a target after GLOBALROOT.
+    if (
+      !parts[0] ||
+      isDot(parts[0]) ||
+      /[:<>?"|*]/.test(parts[0]) ||
+      (parts[0].toUpperCase() === 'GLOBALROOT' && !parts[1])
+    )
+      return refuse(`Not a directory: ${inputPath}`);
+  }
+
+  // \\.\C: opens the volume. \\.\C:\ names its root. Node can strip that
+  // separator even in toNamespacedPath, so pass drive roots on as C:\.
+  const volume = parts.splice(0, unc || deviceVolume ? 3 : 1);
+  if (!unc && !deviceVolume && !parts.some(Boolean)) {
+    if (!parts.length) return refuse(`Not a directory: ${inputPath}`);
+    if (drive) return volume[0] + '\\';
+    return '\\\\' + inputPath[2] + '\\' + volume[0] + '\\';
+  }
+  if (literal) return inputPath;
+  if (!hasDots) return path.resolve(inputPath);
+
+  // For \\.\ and slash variants, normalize within the device volume.
+  // Resolving the entire string can let .. remove the drive or UNC share.
+  const tail = path.win32.normalize('\\' + parts.filter(Boolean).join('\\'));
+  if (tail === '\\' && drive) return volume[0] + tail;
+  return `\\\\${inputPath[2]}\\${volume.join('\\')}${tail}`;
+}
+
+// Pin an omitted path before yielding. Callers decide whether to discover a Git root.
+async function resolveAnalyzePath(inputPath?: string): Promise<string | null> {
+  const refuse = (message: string) => {
+    console.log(`  ${message}\n`);
+    process.exitCode = 1;
+    return null;
+  };
+  if (inputPath === '') return refuse('Path must not be empty.');
+
+  let target = inputPath ?? '.';
+  const windows = process.platform === 'win32';
+  const parts = windows ? [] : target.split('/');
+  const lastParent = parts.lastIndexOf('..');
+  const relative = !windows && !path.isAbsolute(target);
+  let display = target;
+  let problem: string;
+  try {
+    // process.cwd() can cache the old spelling after a parent is renamed.
+    // Use the kernel's current location and keep undecodable bytes out of paths.
+    const cwdBytes = relative && lastParent < 0 ? realpathSync.native('.', 'buffer') : undefined;
+    const cwd = cwdBytes?.toString();
+    const lossyCwd = cwdBytes !== undefined && !isUtf8(cwdBytes);
+    if (inputPath === undefined && !lossyCwd) return cwd ?? process.cwd();
+    if (windows) {
+      const resolved = resolveWindowsAnalyzePath(target, refuse);
+      if (resolved === null) return null;
+      target = resolved;
+      display = resolved;
+    } else if (lastParent < 0 && !parts.includes('.')) {
+      // Report the original spelling if Node's cached cwd no longer
+      // describes the directory in which this argument was supplied.
+      if (!relative || (!lossyCwd && cwd === process.cwd()))
+        display = path.resolve(cwd ?? '/', target);
+    }
+
+    // Finish relative POSIX lookups before yielding to a caller that can chdir.
+    // Prepending cwd could exceed PATH_MAX, and normalizing could hide missing/..
+    // or shorten an overlong path.
+    const stat = windows
+      ? await fs.stat(target)
+      : relative
+        ? statSync(target, { bigint: true })
+        : await fs.stat(target, { bigint: true });
+    if (!stat.isDirectory()) return refuse(`Not a directory: ${display}`);
+
+    // Opening a directory checks read permission, including ACLs on Windows.
+    if (relative) {
+      opendirSync(target).closeSync();
+    } else {
+      const directory = await fs.opendir(target);
+      await directory.close();
+    }
+    if (windows) return target;
+
+    let physical: Buffer | undefined;
+    try {
+      // Resolve through the final .. only, preserving a trailing symlink.
+      let resolved: string | undefined;
+      if (lastParent >= 0) {
+        const prefix = parts.slice(0, lastParent + 1).join('/');
+        const parent = realpathSync.native(prefix, 'buffer');
+        if (isUtf8(parent))
+          resolved = path.join(parent.toString(), parts.slice(lastParent + 1).join('/'));
+      } else if (lossyCwd) {
+        // A relative symlink may escape to a path representable as UTF-8.
+        physical = realpathSync.native(target, 'buffer');
+        if (isUtf8(physical)) resolved = physical.toString();
+      } else {
+        resolved = path.resolve(cwd ?? '/', target);
+      }
+      if (resolved) {
+        // Looking up . checks traversal with the indexer's effective permissions.
+        const candidate = statSync(resolved + '/.', { bigint: true });
+        if (stat.dev !== candidate.dev || stat.ino !== candidate.ino)
+          return refuse(`Directory changed while resolving path: ${display}`);
+        return resolved;
+      }
+    } catch (error) {
+      // realpath can expand a link through an inaccessible ancestor even
+      // when the kernel can follow the original path directly.
+      const code = (error as NodeJS.ErrnoException).code;
+      const blockedAncestor = lastParent >= 0 && (code === 'EACCES' || code === 'EPERM');
+      if (!blockedAncestor && code !== 'ENAMETOOLONG') throw error;
+    }
+
+    // Expanding a symlink can exceed PATH_MAX or reveal a non-UTF-8 parent.
+    // Accept a folded .. or decoded cwd only if it reaches the same directory.
+    if (lastParent >= 0 || lossyCwd) {
+      try {
+        const alias = path.resolve(relative ? (cwd ?? realpathSync.native('.')) : '/', target);
+        const candidate = statSync(alias + '/.', { bigint: true });
+        if (stat.dev === candidate.dev && stat.ino === candidate.ino) return alias;
+      } catch {
+        // The lexical path may be inaccessible even when the physical one is usable.
+      }
+    }
+    physical ??= realpathSync.native(target, 'buffer');
+    if (!isUtf8(physical)) {
+      const origin = lossyCwd ? 'working directory' : 'resolved parent';
+      return refuse(`Cannot access path (${origin} is not valid UTF-8): ${display}`);
+    }
+    const directory = physical.toString();
+    const candidate = statSync(directory + '/.', { bigint: true });
+    if (stat.dev !== candidate.dev || stat.ino !== candidate.ino)
+      return refuse(`Directory changed while resolving path: ${display}`);
+    return directory;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    // A trailing slash asks stat to require a directory, even for an existing file.
+    if (code === 'ENOTDIR' && target.endsWith('/')) return refuse(`Not a directory: ${target}`);
+    problem =
+      code === 'ENOENT' || code === 'ENOTDIR'
+        ? 'Path does not exist'
+        : `Cannot access path (${code ?? (error as Error).message})`;
+  }
+  return refuse(`${problem}: ${display}`);
 }
 
 const analyzeCommandImpl = async (
@@ -1142,39 +1327,16 @@ const analyzeCommandImpl = async (
   // caller's cwd), and config can set defaults that the validation below
   // consumes. `--skip-git` is a CLI-only flag (never a config key), so the raw
   // CLI options are authoritative for repo-root resolution.
-  let repoPath: string;
-  if (inputPath) {
-    repoPath = path.resolve(inputPath);
-    // A mistyped path must not be indexed: with --skip-git the run used to create
-    // the folder, write context files into it and register an empty repository.
-    let problem: string | undefined;
-    try {
-      if (!(await fs.stat(repoPath)).isDirectory()) problem = 'Not a directory';
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      problem =
-        code === 'ENOENT' || code === 'ENOTDIR'
-          ? 'Path does not exist'
-          : `Cannot access path (${code ?? (error as Error).message})`;
-    }
-    if (problem) {
-      console.log(`  ${problem}: ${repoPath}\n`);
-      process.exitCode = 1;
-      return;
-    }
-  } else if (cliOptions?.skipGit) {
-    // --skip-git: treat cwd as the index root, do not walk up to a parent git repo.
-    repoPath = path.resolve(process.cwd());
-  } else {
-    const gitRoot = getGitRoot(process.cwd());
-    if (!gitRoot) {
-      console.log(
-        '  Not inside a git repository.\n  Tip: pass --skip-git to index any folder without a .git directory.\n',
-      );
-      process.exitCode = 1;
-      return;
-    }
-    repoPath = gitRoot;
+  const target = await resolveAnalyzePath(inputPath);
+  if (target === null) return;
+  // Only an omitted path without --skip-git walks up to a parent repository.
+  const repoPath = inputPath === undefined && !cliOptions?.skipGit ? getGitRoot(target) : target;
+  if (!repoPath) {
+    console.log(
+      '  Not inside a git repository.\n  Tip: pass --skip-git to index any folder without a .git directory.\n',
+    );
+    process.exitCode = 1;
+    return;
   }
 
   const repoHasGit = hasGitDir(repoPath);
