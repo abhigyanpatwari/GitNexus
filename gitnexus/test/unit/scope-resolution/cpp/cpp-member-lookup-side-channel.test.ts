@@ -425,6 +425,8 @@ int many();`;
       'struct Primary<constInt> {};',
       'template<>',
       'struct Primary<const Int> {};',
+      'template<>',
+      'struct Primary<Outer<unsigned int>::X> {};',
     ].join('\n');
     const parsed = extractParsedFile(cppProvider, source, file);
     if (!parsed) throw new Error('Missing C++ captures');
@@ -494,6 +496,7 @@ int many();`;
     expect(cppTypeNameAt(file, at(24))?.specializationArguments).toBeUndefined();
     expect(cppTypeNameAt(file, at(42))?.specializationArguments).toBe('<constInt>');
     expect(cppTypeNameAt(file, at(44))?.specializationArguments).toBe('<const Int>');
+    expect(cppTypeNameAt(file, at(46))?.specializationArguments).toBe('<Outer<unsigned int>::X>');
     expect(cppTypeNameAt(file, at(30))?.parameterKinds).toEqual(['type']);
     expect(cppTypeNameAt(file, at(30))?.templateArity).toBeUndefined();
     expect(cppTypeNameAt(file, at(32))?.parameterKinds).toEqual(['unsigned']);

@@ -2,6 +2,7 @@ import { declarationParameterTypes } from '../../method-extractors/declaration-f
 import { cppMethodConfig } from '../../method-extractors/configs/c-cpp.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { parameterShapeIdTag } from '../../utils/method-props.js';
+import { normalizeCppTemplateArgType } from './arity-metadata.js';
 import { CPP_NAMESPACE_SCOPE_WRAPPERS, extractCppDeclarationReturnType } from './captures.js';
 import { extractCppTemplateConstraints } from './constraint-extractor.js';
 import { findCppFunctionDeclarator } from './detached-member-owner.js';
@@ -9,7 +10,7 @@ import { findCppFunctionDeclarator } from './detached-member-owner.js';
 type Qualifier = (node: SyntaxNode, name: string) => string;
 const byTree = new WeakMap<object, ReadonlyMap<number, string>>();
 
-// The query captures each double-pointer prototype by its outer declarator.
+// The query captures each multi-pointer prototype by its outer declarator.
 // Keep that node as the signature and cache key, including in multi-declarations.
 function* namespaceDeclarators(node: SyntaxNode) {
   if (node.type === 'function_definition') yield node;
@@ -90,7 +91,10 @@ function templateOverloadSignature(node: SyntaxNode, ns: string, key: string) {
   const result = extractCppDeclarationReturnType(declaration, declarator);
   if (!result) return;
   const constraints = extractCppTemplateConstraints(declaration.parent, declarator);
-  return { key: JSON.stringify([ns, key, constraints]), value: result };
+  return {
+    key: JSON.stringify([ns, key, constraints]),
+    value: normalizeCppTemplateArgType(result),
+  };
 }
 
 function graphOverloads(

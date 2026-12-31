@@ -428,7 +428,10 @@ export type CppSameType = (
 // Integral widths and signedness have several spellings. C++ also allows
 // reordering specifiers such as "double long" and "signed char".
 function fundamentalKey(type: string) {
-  return typeSpelling(type).split(' ').sort().join(' ');
+  return typeSpelling(type)
+    .split(' ')
+    .sort((a, b) => a.localeCompare(b))
+    .join(' ');
 }
 
 // A contradiction in any slot rules out implicit deduction, even if only T

@@ -173,6 +173,8 @@ describe('detachedMemberOwner', () => {
   it.each([
     ['Outer<int, bool>', 'Outer<int, bool>', 'Outer<int,bool>.Inner'],
     ['Outer<int, bool>', 'Outer<int,bool>', 'Outer<int,bool>.Inner'],
+    ['Outer<unsigned int>', 'Outer<unsigned  int>', 'Outer<unsigned int>.Inner'],
+    ['Outer<unsignedint>', 'Outer<unsignedint>', 'Outer<unsignedint>.Inner'],
     ['Box<N::T>', 'Box<N::T>', 'Box<N.T>.Inner'],
   ])(
     'names a member of a type nested in %s like its declaration (defined through %s)',
@@ -185,7 +187,7 @@ describe('detachedMemberOwner', () => {
         ].join('\n'),
       );
       const def = last(root, 'function_definition');
-      // The in-class path names enclosing scopes through normalizeQualifiedName.
+      // The in-class and detached paths must agree on the enclosing specialization.
       expect(memberOwnerName(memberInfo(cpp, root, 'field_declaration'))).toBe(owner);
       expect(detachedMemberOwner(cpp, def)).toBe(owner);
       expect(memberInfo(cpp, root, 'call_expression')?.className).toBe(owner);

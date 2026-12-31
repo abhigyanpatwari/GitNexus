@@ -2,7 +2,9 @@ import type { ParsedFile, SymbolDefinition, TypeRef } from 'gitnexus-shared';
 import {
   findClassBindingInScope,
   findEnclosingClassDef,
+  isClassLike,
 } from '../../scope-resolution/scope/walkers.js';
+import { cppEnclosingTypeSegment } from '../../class-extractors/configs/c-cpp.js';
 import { SupportedLanguages } from 'gitnexus-shared';
 import {
   populateClassOwnedMembers,
@@ -82,6 +84,7 @@ import {
   buildCppMemberLookupMro,
   clearCppMemberLookupState,
   cppCanAccessQualifiedMember,
+  cppTemplateFacts,
   cppTypeNameAt,
   resolveCppReceiverMember,
 } from './member-lookup.js';
@@ -143,6 +146,27 @@ const qualifiedLookup = {
   factoryTypeArgument: cppFactoryTypeArgument,
   sameFactoryArgument: cppSameFactoryArgument,
 };
+
+// The injected name of a specialization is still Outer. Only its nested
+// types need the arguments in their path, so that Outer<int>.X and
+// Outer<long>.X map to different base nodes during inheritance resolution.
+function qualifySpecializedNestedTypes(parsed: ParsedFile) {
+  const owners = new Map<string, string>();
+  for (const def of parsed.localDefs) {
+    if (!isClassLike(def.type) || !def.qualifiedName || def.nodeId === def.ownerId) continue;
+    const parent = def.ownerId && owners.get(def.ownerId);
+    if (!parent && !def.templateArguments?.length) continue;
+    const prefix = parent ? parent + '.' : '';
+    const name = parent
+      ? def.qualifiedName.slice(def.qualifiedName.lastIndexOf('.') + 1)
+      : def.qualifiedName;
+    if (parent) def.qualifiedName = prefix + name;
+    const segment = def.templateArguments?.length
+      ? cppEnclosingTypeSegment(name, def.templateArguments)
+      : name;
+    owners.set(def.nodeId, prefix + segment);
+  }
+}
 
 /**
  * C++ `ScopeResolver` registered in `SCOPE_RESOLVERS` and consumed by
@@ -215,7 +239,14 @@ export const cppScopeResolver: ScopeResolver = {
       ? cppTypeNameAt(primary.filePath, primary.declarationRange)?.parameterKinds
       : undefined;
     const bind = primary && cppAliasSpecializationMatcher(primary, candidates, wanted, context);
-    return matchCppTemplateSpecializations(candidates, wanted, context, kinds, bind);
+    return matchCppTemplateSpecializations(
+      candidates,
+      wanted,
+      context,
+      kinds,
+      bind,
+      cppTemplateFacts,
+    );
   },
 
   buildMro: buildCppMemberLookupMro,
@@ -240,6 +271,7 @@ export const cppScopeResolver: ScopeResolver = {
 
   populateOwners: (parsed: ParsedFile) => {
     populateClassOwnedMembers(parsed);
+    qualifySpecializedNestedTypes(parsed);
     // #1982: tag namespace-nested defs with their enclosing-namespace prefix so
     // resolveDefGraphId can map them to the namespace-qualified structure-phase
     // node (`NS.A.Inner`) instead of collapsing same-tail nested bases via the

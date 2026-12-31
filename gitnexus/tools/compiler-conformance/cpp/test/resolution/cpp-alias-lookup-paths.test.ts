@@ -1036,7 +1036,10 @@ template<class U> struct Base<U*> {
 };
 template<class V> using Wrapped = Base<V*>;
 using Parent = Wrapped<Token>;
-struct Child : Parent {};
+struct Child : Parent {
+  void inside(Token t, Token* p) { Parent::take(t); Parent::ptr(p); }
+  void badInside(Token* p, Token** pp) { Parent::take(p); Parent::ptr(pp); }
+};
 void ordinary(Child& d, Token t, Token* p) { d.take(t); d.ptr(p); }
 void qualified(Child& d, Token t, Token* p) { d.Parent::take(t); d.Base<Token*>::ptr(p); }
 void invalid(Child& d, Token* p, Token** pp) { d.take(p); d.ptr(pp); }
@@ -1050,6 +1053,8 @@ void wrong(Child& d, Token* p, Token** pp) { d.Parent::take(p); d.Base<Token*>::
     const ptr = 'Method:main.cpp:Base<U*>.ptr#1';
     const take = 'Method:main.cpp:Base<U*>.take#1';
     expect(callTargets(result())).toEqual([
+      ['inside', ptr],
+      ['inside', take],
       ['ordinary', ptr],
       ['ordinary', take],
       ['qualified', ptr],
@@ -3205,6 +3210,284 @@ void bad() { api::f<1>(); }`,
       ['pointer', run],
       ['supplied', make],
       ['supplied', 'Method:main.cpp:Wrong.run#0'],
+    ]);
+  });
+});
+
+describe('C++ equivalent enclosing specialization arguments', () => {
+  const result = useFixture('cpp-enclosing-specializations', {
+    'main.cpp': `struct unsignedint {};
+template<class T> struct Outer { struct X {}; };
+template<class T> struct Box {};
+template<> struct Box<Outer<unsigned int>::X> { void run(); };
+template<class T> struct Tag {};
+template<> struct Tag<Outer<unsignedint>::X> { void run(); };
+using Handle = Box<Outer<unsigned>::X>;
+using Other = Box<Outer<int>::X>;
+struct Child : Handle {};
+struct Wrong : Other {};
+void inherited(Child& b) { b.run(); }
+void aliased(Handle& b) { b.run(); }
+void first(Box<Outer<unsigned int>::X>& b) { b.run(); }
+void second(Box<Outer<unsigned>::X>& b) { b.run(); }
+void named(Tag<Outer<unsignedint>::X>& t) { t.run(); }
+void badSigned(Box<Outer<int>::X>& b) { b.run(); }
+void badName(Box<Outer<unsignedint>::X>& b) { b.run(); }
+void badOuter(Wrong& b) { b.run(); }
+void badNumber(Tag<Outer<unsigned int>::X>& t) { t.run(); }`,
+  });
+
+  it('preserves the boundary between fundamental specifiers in a qualified pattern', () => {
+    const run = 'Method:main.cpp:Box<Outer<unsigned int>::X>.run#0';
+    expect(callTargets(result())).toEqual([
+      ['aliased', run],
+      ['first', run],
+      ['inherited', run],
+      ['named', 'Method:main.cpp:Tag<Outer<unsignedint>::X>.run#0'],
+      ['second', run],
+    ]);
+  });
+});
+
+describe('C++ specializations with adjacent type names', () => {
+  const result = useFixture('cpp-specialization-identity', {
+    'main.cpp': `struct unsignedint {};
+template<class T> struct Outer { struct X {}; };
+template<class T> struct Box {};
+template<> struct Box<Outer<unsigned int>::X> { void number(); };
+template<> struct Box<Outer<unsignedint>::X> { void named(); };
+using Number = Box<Outer<unsigned>::X>;
+using Named = Box<Outer<unsignedint>::X>;
+struct First : Number {};
+struct Second : Named {};
+void first(First& x) { x.number(); }
+void second(Second& x) { x.named(); }
+void badFirst(First& x) { x.named(); }
+void badSecond(Second& x) { x.number(); }`,
+  });
+
+  it('keeps both base IDs and the methods inherited from each specialization distinct', () => {
+    expect(
+      getRelationships(result(), 'EXTENDS')
+        .map(({ source, rel }) => [source, rel.targetId])
+        .sort(),
+    ).toEqual([
+      ['First', 'Struct:main.cpp:Box~Outer<unsigned int>::X'],
+      ['Second', 'Struct:main.cpp:Box~Outer<unsignedint>::X'],
+    ]);
+    expect(callTargets(result())).toEqual([
+      ['first', 'Method:main.cpp:Box<Outer<unsigned int>::X>.number#0'],
+      ['second', 'Method:main.cpp:Box<Outer<unsignedint>::X>.named#0'],
+    ]);
+  });
+});
+
+describe('C++ types nested in distinct specializations', () => {
+  const result = useFixture('cpp-nested-specialization-identity', {
+    'main.cpp': `struct unsignedint {};
+template<class T> struct Outer {};
+template<> struct Outer<unsigned int> { struct X { void number(); }; };
+template<> struct Outer<unsignedint> { struct X { void named(); }; };
+using One = Outer<unsigned int>::X;
+using Two = Outer<unsignedint>::X;
+struct A : One {};
+struct B : Two {};
+void first(One& a) { a.number(); }
+void second(Two& b) { b.named(); }
+void third(A& a) { a.number(); }
+void fourth(B& b) { b.named(); }
+void badFirst(One& a) { a.named(); }
+void badSecond(Two& b) { b.number(); }
+void badThird(A& a) { a.named(); }
+void badFourth(B& b) { b.number(); }`,
+  });
+
+  it('uses the outer specialization for both nested bases and their methods', () => {
+    expect(
+      getRelationships(result(), 'EXTENDS')
+        .map(({ source, rel }) => [source, rel.targetId])
+        .sort(),
+    ).toEqual([
+      ['A', 'Struct:main.cpp:Outer<unsigned int>.X'],
+      ['B', 'Struct:main.cpp:Outer<unsignedint>.X'],
+    ]);
+    const number = 'Method:main.cpp:Outer<unsigned int>.X.number#0';
+    const named = 'Method:main.cpp:Outer<unsignedint>.X.named#0';
+    expect(callTargets(result())).toEqual([
+      ['first', number],
+      ['fourth', named],
+      ['second', named],
+      ['third', number],
+    ]);
+  });
+});
+
+describe('C++ comparisons inside alias arguments', () => {
+  const result = useFixture('cpp-alias-greater-dot', {
+    'main.cpp': `template<bool T> struct Base { void hit(); };
+template<bool U> using Handle = Base<U>;
+void first(Handle<(2>.5)>& a) { a.hit(); }
+void second(Handle<(2 > .5)>& b) { b.hit(); }
+void bad(Handle<(2>.5)>& c) { c.miss(); }`,
+  });
+
+  it('does not treat a decimal point as a separator after an enclosing specialization', () => {
+    const hit = 'Method:main.cpp:Base.hit#0';
+    expect(callTargets(result())).toEqual([
+      ['first', hit],
+      ['second', hit],
+    ]);
+  });
+});
+
+describe('C++ partial specializations with nested arguments', () => {
+  const result = useFixture('cpp-partial-nested-arguments', {
+    'main.cpp': `template<class T> struct Outer { struct X {}; };
+template<class T, class U> struct Box {};
+template<class U> struct Box<Outer<unsigned int>::X, U*> {
+  void run(U);
+  void run(double);
+  void take(U);
+};
+using Handle = Box<Outer<unsigned>::X, int*>;
+struct Child : Handle {};
+void first(Handle& h) { h.run(1); }
+void second(Handle& h) { h.run(1.0); }
+void direct(Box<Outer<unsigned int>::X, int*>& h) { h.take(1); }
+void inherited(Child& h) { h.take(1); }
+void qualified(Handle& h) { h.Handle::take(1); }
+void badAlias(Handle& h, const char* p) { h.take(p); }
+void badDirect(Box<Outer<unsigned>::X, int*>& h, int* p) { h.take(p); }
+void badQualified(Handle& h, int* p) { h.Handle::take(p); }
+void badChild(Child& h, int* p) { h.take(p); }`,
+  });
+
+  it('deduces U before checking calls and ranking competing overloads', () => {
+    const owner = 'Method:main.cpp:Box<Outer<unsigned int>::X, U*>';
+    expect(callTargets(result())).toEqual([
+      ['direct', owner + '.take#1'],
+      ['first', owner + '.run#1~U~c:75alez'],
+      ['inherited', owner + '.take#1'],
+      ['qualified', owner + '.take#1'],
+      ['second', owner + '.run#1~double~c:1026u4m'],
+    ]);
+  });
+});
+
+describe('C++ nested arguments in a specialized enclosing class', () => {
+  const result = useFixture('cpp-nested-argument-owner', {
+    'main.cpp': `template<class T> struct Outer { struct X {}; };
+template<> struct Outer<unsigned int> { using X = int; };
+template<class T> struct Box { void fallback(); };
+template<> struct Box<Outer<unsigned int>::X> { void run(); };
+using Handle = Box<Outer<unsigned>::X>;
+struct Child : Handle {};
+using Wrong = Box<Outer<int>::X>;
+struct Other : Wrong {};
+void first(Child& b) { b.run(); }
+void second(Other& b) { b.fallback(); }
+void badWrong(Other& b) { b.run(); }`,
+  });
+
+  it('looks up X on the selected owner and keeps its primary separate', () => {
+    expect(callTargets(result())).toEqual([
+      ['first', 'Method:main.cpp:Box<Outer<unsigned int>::X>.run#0'],
+      ['second', 'Method:main.cpp:Box.fallback#0'],
+    ]);
+  });
+});
+
+describe('C++ Unicode identifiers beginning with value keywords', () => {
+  const result = useFixture('cpp-keyword-continuation', {
+    'main.cpp': `struct trueÉ { void run(); };
+struct sizeofΩ { void run(); };
+namespace api { template<class T> T make(); }
+template<class T> struct Box { void take(T); };
+using Handle = Box<trueÉ>;
+struct Child : Handle {};
+void first() { api::make<trueÉ>().run(); }
+void second() { api::make<sizeofΩ>().run(); }
+void inherited(Child& b, trueÉ t) { b.take(t); }
+void badType(Child& b, sizeofΩ x) { b.take(x); }
+void badValue() { api::make<true>(); }
+void badSize() { api::make<sizeof(int)>(); }`,
+  });
+
+  it('accepts type names in both aliases and explicit function arguments', () => {
+    expect(callTargets(result())).toEqual([
+      ['first', factory],
+      ['first', 'Method:main.cpp:trueÉ.run#0'],
+      ['inherited', 'Method:main.cpp:Box.take#1'],
+      ['second', factory],
+      ['second', 'Method:main.cpp:sizeofΩ.run#0'],
+    ]);
+  });
+});
+
+describe('C++ equivalent template return types', () => {
+  const result = useFixture('cpp-equivalent-template-returns', {
+    'main.cpp': `namespace api {
+  template<class T> int f();
+  template<class T> signed int f() { return 0; }
+  template<class T = int> long int* g();
+  template<class T> long signed* g() { return nullptr; }
+}
+void first() { api::f<int>(); }
+void second() { api::g<int>(); }
+void defaults() { api::g(); }`,
+  });
+
+  it('coalesces redeclarations for both graph identity and callable lookup', () => {
+    const targets = [...result().graph.iterNodes()]
+      .map((node) => node.id)
+      .filter((id) => /^Function:main\.cpp:[fg]#/.test(id))
+      .sort();
+    expect(targets).toEqual(['Function:main.cpp:f#0~c:16619u1', 'Function:main.cpp:g#0~c:16619u1']);
+    expect(callTargets(result())).toEqual([
+      ['defaults', 'Function:main.cpp:g#0'],
+      ['first', 'Function:main.cpp:f#0'],
+      ['second', 'Function:main.cpp:g#0'],
+    ]);
+  });
+});
+
+describe('C++ qualified double-pointer prototypes', () => {
+  const result = useFixture('cpp-qualified-pointer-returns', {
+    'main.cpp': `namespace api {
+  int * const *inner(), ** const outer();
+  int * volatile *middle();
+  int * const *defined() { return nullptr; }
+  int * const &ref();
+  int * const **triple(), **object;
+  int ** volatile **deep() { return nullptr; }
+}
+void first() { api::inner(); }
+void second() { api::outer(); }
+void third() { api::middle(); }
+void fourth() { api::triple(); }
+void fifth() { api::deep(); }`,
+  });
+
+  it('attaches each qualifier to the pointer that declares it', () => {
+    const functions = [...result().graph.iterNodes()]
+      .filter((node) => node.label === 'Function' && node.properties.returnType !== 'void')
+      .map(({ id, properties }) => [id, properties.returnType])
+      .sort();
+    expect(functions).toEqual([
+      ['Function:main.cpp:deep#0', 'int** volatile**'],
+      ['Function:main.cpp:defined#0', 'int* const*'],
+      ['Function:main.cpp:inner#0', 'int* const*'],
+      ['Function:main.cpp:middle#0', 'int* volatile*'],
+      ['Function:main.cpp:outer#0', 'int** const'],
+      ['Function:main.cpp:ref#0', 'int* const&'],
+      ['Function:main.cpp:triple#0', 'int* const**'],
+    ]);
+    expect(callTargets(result())).toEqual([
+      ['fifth', 'Function:main.cpp:deep#0'],
+      ['first', 'Function:main.cpp:inner#0'],
+      ['fourth', 'Function:main.cpp:triple#0'],
+      ['second', 'Function:main.cpp:outer#0'],
+      ['third', 'Function:main.cpp:middle#0'],
     ]);
   });
 });

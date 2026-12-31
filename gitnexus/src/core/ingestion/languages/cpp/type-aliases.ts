@@ -52,7 +52,7 @@ import {
   normalizeCppTypeName,
 } from './interpret.js';
 import type { CppParameterKind } from './integer-literal.js';
-import { mayContainCppCv, type CppParameterSlot } from './template-parameters.js';
+import type { CppParameterSlot } from './template-parameters.js';
 import {
   argumentTerms,
   registerPositionalClass,
@@ -60,6 +60,7 @@ import {
   sameTemplateArguments,
   specializedBase,
   templateArgumentKeys,
+  type ArgumentRole,
   type ArgumentShapes,
   type BoundTemplate,
   type CppArgumentSite,
@@ -784,8 +785,8 @@ function forwardTemplate(def: SymbolDefinition) {
 function sameTemplateKinds(left: SymbolDefinition, right: SymbolDefinition) {
   const a = cppTemplateFacts(left)?.parameterKinds;
   const b = cppTemplateFacts(right)?.parameterKinds;
-  if (a === b) return true;
-  if (!a || a.length !== b?.length) return false;
+  if (!a || !b) return a === b;
+  if (a.length !== b.length) return false;
   return a.every((kind, i) => {
     const other = b[i];
     return (
@@ -1568,6 +1569,10 @@ function aliasBaseName(spelling: string, angle: number): string {
 }
 
 function aliasLeafName(spelling: string, angle = spelling.indexOf('<')): string {
+  // In the graph name Outer<T>.Inner the arguments belong to the owner.
+  const end = angle < 0 ? -1 : spelling.lastIndexOf('>');
+  if (end > angle && spelling[end + 1] === '.')
+    return spelling.slice(spelling.lastIndexOf('.') + 1);
   const base = aliasBaseName(spelling, angle);
   return base.slice(Math.max(base.lastIndexOf(':'), base.lastIndexOf('.')) + 1);
 }
@@ -1763,7 +1768,7 @@ export function cppAliasSpecializationMatcher(
     const patternMentionsAlias = (def: SymbolDefinition) => {
       const args = def.templateArguments;
       if (!args) return false;
-      const written = args.some(mayContainCppCv) && cppTemplateFacts(def)?.specializationArguments;
+      const written = cppTemplateFacts(def)?.specializationArguments;
       return written ? mentionsAlias(written) : args.some(mentionsAlias);
     };
     if (!wanted.some(mentionsAlias) && !candidates.some(patternMentionsAlias)) return;
@@ -2409,6 +2414,19 @@ export function resolveCppAliasReceivers(
   return replacements;
 }
 
+// A specialization can redeclare or omit the primary's nested class.
+function nestedArgumentMember(binding: AliasTarget, name: string, from: Scope, use: Use) {
+  const owner = aliasSpecialization(binding, from, use, false)?.target;
+  if (!owner) return;
+  const member = qualified(owner, name, use, from);
+  if (!member || typeof member === 'string' || 'tag' in member) return;
+  if (member.ownerId !== owner.nodeId || member.typeParameters?.length) return;
+  if (!isAlias(member)) return member.nodeId;
+  // A fixed alias has its own declaration scope. A dependent alias would
+  // additionally require the enclosing class's parameter bindings.
+  if (!owner.typeParameters?.length) return member;
+}
+
 /** The base specifier, receiver declaration and written qualifier can each
  * name a different type with the same spelling. Look up each at its source. */
 function templateArgumentName(
@@ -2416,7 +2434,7 @@ function templateArgumentName(
   origin: SymbolDefinition | TypeRef | undefined,
   site: { readonly inScope: ScopeId; readonly atRange?: Position },
   index: AliasIndex,
-  role?: 'receiver' | 'template',
+  role?: ArgumentRole,
 ) {
   if (role === 'receiver' && !index.names.has(aliasLeafName(name))) return;
   const { scopes } = index;
@@ -2443,6 +2461,7 @@ function templateArgumentName(
     declaring,
     templateName: role === 'template',
   };
+  if (typeof role === 'object') return nestedArgumentMember(role, name, from, use);
   const type = lookupType(name, from, use);
   if (!type || 'tag' in type) return;
   if (!isAlias(type)) return type.nodeId;

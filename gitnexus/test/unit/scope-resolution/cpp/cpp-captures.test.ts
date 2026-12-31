@@ -20,7 +20,10 @@ import {
 } from '../../../../src/core/ingestion/languages/cpp/integer-literal.js';
 import { emitCppScopeCaptures } from '../../../../src/core/ingestion/languages/cpp/captures.js';
 import { cppFactoryTypeArgument } from '../../../../src/core/ingestion/languages/cpp/ctad.js';
-import { cppStandardFactoryElement } from '../../../../src/core/ingestion/languages/cpp/interpret.js';
+import {
+  CPP_VALUE_ARGUMENT_PREFIX,
+  cppStandardFactoryElement,
+} from '../../../../src/core/ingestion/languages/cpp/interpret.js';
 import { mentionsBaseParameter } from '../../../../src/core/ingestion/languages/cpp/template-parameters.js';
 import { decodeReceiverChain } from '../../../../src/core/ingestion/utils/receiver-chain-codec.js';
 import { cppIndexDeclarations } from '../../../../src/core/ingestion/languages/cpp/index-declarations.js';
@@ -100,6 +103,7 @@ describe('C++ template parameter tokens', () => {
       '[value = 1](int) mutable noexcept -> T { return {}; }',
       '[]<class U>(U) /* result */ -> T { return {}; }',
       '[]() -> T* { return nullptr; }',
+      'arr[([]() -> T { return {}; }())]',
     ]) {
       expect(mentionsBaseParameter(`decltype(${lambda})`, 'T'), lambda).toBe(true);
     }
@@ -109,10 +113,21 @@ describe('C++ template parameter tokens', () => {
       'get()->T',
       'items[0]->T',
       'items[0]()->T',
+      'arr[items[0]()->T]',
       '[]() { return get()->T; }',
       '[]() { return p; }()->T',
     ]) {
       expect(mentionsBaseParameter(`decltype(${expr})`, 'T'), expr).toBe(false);
+    }
+  });
+
+  it('keeps Unicode identifier continuations attached to value keywords', () => {
+    for (const word of ['true', 'false', 'nullptr', 'sizeof', 'alignof', 'noexcept']) {
+      expect(CPP_VALUE_ARGUMENT_PREFIX.test(word), word).toBe(true);
+      expect(CPP_VALUE_ARGUMENT_PREFIX.test(word + '(x)'), word).toBe(true);
+      for (const suffix of ['É', 'Ω', '\u0301', '𐐀']) {
+        expect(CPP_VALUE_ARGUMENT_PREFIX.test(word + suffix), word + suffix).toBe(false);
+      }
     }
   });
 

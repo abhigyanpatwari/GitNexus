@@ -17,6 +17,7 @@
 import type { ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { bindsTypeParameter } from '../../scope-resolution/scope/walkers.js';
+import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import {
   canonicalArrayExtent,
   characterId,
@@ -25,6 +26,7 @@ import {
   type CppParameterKind,
 } from './integer-literal.js';
 import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
+import type { CppTemplateFacts } from './template-parameters.js';
 
 export type CvFlag = 'const' | 'volatile';
 
@@ -221,6 +223,14 @@ function peelTrailingPointer(text: string): { rest: string; cv: ReadonlySet<CvFl
   return { rest, cv: cv.size === 0 ? EMPTY_CV : cv };
 }
 
+// Normalize specifier order before looking up equivalent fundamental types.
+// Keep the two occurrences of long in long long, and signed in signed char.
+function fundamentalOrder(word: string) {
+  if (word === 'signed' || word === 'unsigned') return 0;
+  if (word === 'short' || word === 'long') return 1;
+  return 2;
+}
+
 function parseBaseTerm(text: string, knownParamNames?: TemplateSpelling): CppTypeTerm | null {
   const { core, cv: baseCv } = extractTopLevelSpecifiers(text, knownParamNames);
   if (core.length === 0) return null;
@@ -241,7 +251,10 @@ function parseBaseTerm(text: string, knownParamNames?: TemplateSpelling): CppTyp
     return name ? { kind: 'named', name, qualifier, cv } : null;
   }
 
-  const normalizedMultiWord = tail.replace(/\s+/g, ' ').trim();
+  const words = tail.split(/\s+/);
+  if (words.length > 1 && CPP_FUNDAMENTAL_POINTEE.test(tail))
+    words.sort((a, b) => fundamentalOrder(a) - fundamentalOrder(b));
+  const normalizedMultiWord = words.join(' ');
   const canonical = FUNDAMENTAL_ALIASES[normalizedMultiWord] ?? normalizedMultiWord;
   if (VALID_SIMPLE_NAME_RE.test(canonical)) {
     return { kind: 'named', name: canonical, qualifier, cv };
@@ -319,8 +332,8 @@ function extractTopLevelSpecifiers(
   }
   flush(text.length);
 
-  // Recover squeezed cv prefixes/suffixes (`constT`, `constint`, `conststd::string`)
-  // emitted by `scope-extractor`'s whitespace-squeezed `templateArguments`.
+  // Older templateArguments can have squeezed cv prefixes or suffixes
+  // (`constT`, `constint`, `conststd::string`).
   let core = kept.join(' ').trim();
   if (knownParamNames !== 'source' && !core.includes(' ')) {
     core = peelSqueezedCv(core, cv, knownParamNames);
@@ -893,7 +906,7 @@ interface ParsedPartialSpec {
 
 export function specializationPatterns(
   rawPatterns: readonly string[],
-  paramNames?: ReadonlySet<string>,
+  paramNames?: TemplateSpelling,
 ): CppTypeTerm[] | undefined {
   const patterns: CppTypeTerm[] = [];
   for (const raw of rawPatterns) {
@@ -956,13 +969,14 @@ export function matchCppTemplateSpecializations(
   context: { readonly scopeId: ScopeId; readonly scopes: ScopeResolutionIndexes },
   kinds?: ParameterKinds,
   bind?: (args: readonly CppTypeTerm[]) => readonly SymbolDefinition[] | 'ambiguous',
+  facts?: (def: SymbolDefinition) => CppTemplateFacts | undefined,
 ): readonly SymbolDefinition[] | 'ambiguous' {
   if (candidates.length === 0 || wantedArgs.length === 0) return [];
 
   const parsedWanted: CppTypeTerm[] = [];
   for (const raw of specializationArguments(wantedArgs, kinds)) {
-    // Alias binding needs the written token: `constInt` may itself be an alias.
-    const parsed = parseCppTypeTerm(raw, bind ? 'source' : undefined);
+    // The lookup supplies written arguments. `constInt` can be a type name.
+    const parsed = parseCppTypeTerm(raw, 'source');
     if (parsed === null) return [];
     if (termReferencesInScopeTypeParameter(parsed, context.scopeId, context.scopes)) {
       // Dependent instantiation inside an enclosing template body (`S<T*>`):
@@ -974,8 +988,15 @@ export function matchCppTemplateSpecializations(
 
   if (bind) return bind(parsedWanted);
   return matchCppSpecializationTerms(candidates, parsedWanted, (def, params) => {
-    if (def.templateArguments?.length !== parsedWanted.length) return;
-    return specializationPatterns(specializationArguments(def.templateArguments, kinds), params);
+    // Prefer the source spelling. Guessing where to split a legacy key like
+    // `unsignedint` would also change a user-defined identifier with that spelling.
+    const written = facts?.(def)?.specializationArguments;
+    const args = written ? typeApplicationArguments(written) : def.templateArguments;
+    if (args?.length !== parsedWanted.length) return;
+    return specializationPatterns(
+      specializationArguments(args, kinds),
+      written ? 'source' : params,
+    );
   });
 }
 

@@ -1,8 +1,8 @@
-import { cppTypedefName, declaredCppMethodObject } from './cpp/captures.js';
+import { cppLayeredReturnType, cppTypedefName, declaredCppMethodObject } from './cpp/captures.js';
 import { cppReceiverQualifier } from './cpp/implicit-object.js';
 import { cppNamespaceFunctionSuffix } from './cpp/namespace-function.js';
+import { cppPointerReturns } from './cpp/query.js';
 import { isCppMemberTemplate } from './cpp/template-parameters.js';
-import { formatMemberOrParamSpelling } from './cpp/ctad.js';
 import {
   cppClassOwnerKey,
   findCppFunctionDeclarator,
@@ -466,10 +466,9 @@ export const cppProvider = defineLanguage({
   treeSitterQueries: `${CPP_QUERIES}
     ;; Each pointer declarator owns its own parameter list, even when
     ;; several prototypes share the declaration's type specifier.
-    (declaration
-      declarator: (pointer_declarator
-        declarator: (pointer_declarator
-          declarator: (function_declarator declarator: (identifier) @name))) @definition.function)
+    (declaration declarator: ${cppPointerReturns('@name')} @definition.function)
+    ;; CPP_QUERIES already covers definitions with one or two stars.
+    (function_definition declarator: ${cppPointerReturns('@name', 3)}) @definition.function
     (type_definition
       type: [
         (union_specifier !name body: (field_declaration_list)) @definition.union
@@ -511,11 +510,10 @@ export const cppProvider = defineLanguage({
       return cppMethodConfig.isStatic(owner, filePath);
     },
     extractReturnType(node) {
-      if (node.type === 'pointer_declarator' && node.parent?.type === 'declaration') {
-        const type = node.parent.childForFieldName('type');
-        if (type) return formatMemberOrParamSpelling(node.parent, type, node);
-      }
-      return cppMethodConfig.extractReturnType(node);
+      return (
+        cppLayeredReturnType(node, findCppFunctionDeclarator(node)) ??
+        cppMethodConfig.extractReturnType(node)
+      );
     },
     extractGraphIdSuffix: (node) =>
       cppNamespaceFunctionSuffix(node, cppClassExtractor.qualifyScopeName),

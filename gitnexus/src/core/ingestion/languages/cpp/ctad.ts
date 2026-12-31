@@ -26,6 +26,7 @@ import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { classifyCppParameterType } from './arity-metadata.js';
 import { cppDeducedTemplateArgument, type CppSameType } from './constraint-filter.js';
 import { normalizeCppTypeName } from './interpret.js';
+import { CPP_DECLARATOR_LAYERS } from './query.js';
 import { compareCppConversions, cppStandardConversionRank } from './standard-conversions.js';
 import { characterLiteralType, stringLiteralElementType } from './string-literal.js';
 import { mentionsBaseParameter } from './template-parameters.js';
@@ -959,17 +960,19 @@ function extractDeclaratorTypeSuffix(decl: SyntaxNode, includeArrayBounds: boole
   // Strip any leaf identifier name from `pointer_declarator` / `reference_declarator` / `array_declarator`
   // while keeping `*`, `const`, `&`, `&&`, and `[N]`.
   let cur: SyntaxNode | null = decl;
+  // Prefix declarators are nested in source order. The first star owns
+  // the const in int * const *f(), even though it is the outer AST node.
   const wrappers: string[] = [];
-  let safety = 8;
+  let safety = CPP_DECLARATOR_LAYERS;
   while (cur !== null && safety-- > 0) {
     if (cur.type === 'pointer_declarator' || cur.type === 'abstract_pointer_declarator') {
-      wrappers.unshift(pointerSpelling(cur));
+      wrappers.push(pointerSpelling(cur));
       cur = cur.childForFieldName('declarator') ?? cur.namedChild(cur.namedChildCount - 1);
       continue;
     }
     if (cur.type === 'reference_declarator' || cur.type === 'abstract_reference_declarator') {
       const refTok = cur.text.trim().startsWith('&&') ? '&&' : '&';
-      wrappers.unshift(refTok);
+      wrappers.push(refTok);
       cur = cur.childForFieldName('declarator') ?? cur.namedChild(0);
       continue;
     }

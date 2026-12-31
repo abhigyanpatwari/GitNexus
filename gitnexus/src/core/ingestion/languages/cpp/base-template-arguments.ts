@@ -16,7 +16,7 @@ import {
   type CppParameterKind,
 } from './integer-literal.js';
 import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
-import { mayContainCppCv, type CppTemplateFacts } from './template-parameters.js';
+import type { CppTemplateFacts } from './template-parameters.js';
 import {
   canUnifyTermSequence,
   matchCppSpecializationTerms,
@@ -34,12 +34,17 @@ function nestedOrigins(origin: Origin) {
   return origin && 'rawName' in origin ? origin.typeArgs : undefined;
 }
 
+export type ArgumentRole =
+  | 'receiver'
+  | 'template'
+  | { readonly target: SymbolDefinition; readonly applied: BoundTemplate };
+
 // A compound alias must be expanded where it was declared, in the same
 // interning table as the written template arguments.
 export type ResolveArgument = (
   name: string,
   origin: Origin,
-  role?: 'receiver' | 'template',
+  role?: ArgumentRole,
 ) => string | SymbolDefinition | undefined;
 interface Argument {
   readonly id: string;
@@ -217,6 +222,28 @@ export function templateArgumentKeys(
       if (!resolved) return;
       return typeof resolved === 'string' ? { id: resolved, cv: 'none' } : aliasArgument(resolved);
     }
+    // Outer<int>::X and Outer<long>::X share the declaration of X. Bind
+    // the enclosing arguments at their origin before comparing the members.
+    function nestedType(term: Extract<CppTypeTerm, { kind: 'named' }>, at: Origin) {
+      if (!term.qualifier.includes('<')) return lookup(qualifiedName(term), at);
+      if (!shapes || --remaining < 0) return;
+      const qualifier = parseCppTypeTerm(term.qualifier, 'source');
+      if (qualifier?.kind !== 'app') return;
+      const instance = key(qualifier, at);
+      if (!instance || expanding?.has(instance.id)) return;
+      const shape = shapes.get(instance.id);
+      if (!shape) return;
+      const owner = scopes.defs.get(shape.name);
+      if (!owner || !validAliasArguments(owner, shape.args, facts(owner))) return;
+      const applied = { wanted: shape.args, argumentsOf, shapes };
+      // An enclosing specialization can refer back to this same type.
+      expanding ??= new Set();
+      expanding.add(instance.id);
+      const member = resolveName(term.name, at, { target: owner, applied });
+      expanding.delete(instance.id);
+      if (typeof member === 'string') return compound(member, [instance]);
+      if (member) return aliasArgument(member);
+    }
     // A factory result can mix names from different scopes at any depth.
     // Bind the template where it was written and each argument at its origin.
     function keys(terms: readonly Term[], at: Origin, refs?: TypeRef['typeArgs']) {
@@ -227,7 +254,7 @@ export function templateArgumentKeys(
         case 'constant':
           return { id: term.text, cv: 'none', isValue: true };
         case 'named':
-          return qualify(lookup(qualifiedName(term), at), term.cv);
+          return qualify(nestedType(term, at), term.cv);
         case 'app': {
           const template = resolveName(qualifiedName(term), at, 'template');
           if (!template) return;
@@ -324,19 +351,20 @@ export function templateArgumentKeys(
     return args;
   }
 
-  return (
+  function argumentsOf(
     owner: SymbolDefinition | undefined,
     list: string | readonly CppTypeTerm[] | undefined,
     origin?: Origin,
     actual?: ArgumentList,
     resolveName?: ResolveArgument,
-  ): ArgumentList | undefined => {
+  ): ArgumentList | undefined {
     if (!list) return;
     // With no owner the list can wrap the receiver itself, <Alias<T>>.
     // Alias belongs to the root reference and only T uses typeArgs[0].
     const args = substitute(list, origin, actual, owner && nestedOrigins(origin), resolveName);
     return args && complete(owner, args);
-  };
+  }
+  return argumentsOf;
 }
 
 // The qualifier and each inherited argument list must use the same
@@ -446,8 +474,7 @@ function specializationTerms(
   facts: (owner: SymbolDefinition) => CppTemplateFacts | undefined,
 ) {
   const args = def.templateArguments;
-  // Plain explicit specializations need no extra declaration lookup.
-  const info = paramNames || args?.some(mayContainCppCv) ? facts(def) : undefined;
+  const info = facts(def);
   // A pattern variable keeps its kind when an alias substitutes it.
   const params = def.typeParameters?.map(({ name }, i): Argument => {
     const kind = info?.parameterKinds?.[i];

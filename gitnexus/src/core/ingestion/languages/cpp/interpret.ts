@@ -255,7 +255,7 @@ export const CPP_FUNDAMENTAL_POINTEE =
 
 /** Unambiguous value expressions in a template argument list. */
 export const CPP_VALUE_ARGUMENT_PREFIX =
-  /^(?:[\d'"(+-]|(?:true|false|nullptr|sizeof|alignof|noexcept)\b)/;
+  /^(?:[\d'"(+-]|(?:true|false|nullptr|sizeof|alignof|noexcept)(?!\p{XID_Continue}))/u;
 
 const squeezeWhitespace = (text: string): string => text.replace(/\s+/g, '');
 

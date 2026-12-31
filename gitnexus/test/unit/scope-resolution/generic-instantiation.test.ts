@@ -13,7 +13,10 @@ import {
   stepHeritageInstantiation,
   type HeritageInstantiationStep,
 } from '../../../src/core/ingestion/scope-resolution/utils/generic-instantiation.js';
-import { typeApplicationArguments } from '../../../src/core/ingestion/utils/template-arguments.js';
+import {
+  extractTemplateArguments,
+  typeApplicationArguments,
+} from '../../../src/core/ingestion/utils/template-arguments.js';
 import { csharpScopeResolver } from '../../../src/core/ingestion/languages/csharp/scope-resolver.js';
 
 /** A step with everything unresolvable and no parameters — the pessimistic
@@ -297,6 +300,23 @@ describe('heritageTypeArgumentsKey', () => {
     expect(heritageTypeArgumentsKey('Class:a b.cs:A', 'Class:c.cs:C')).not.toBe(
       heritageTypeArgumentsKey('Class:a', 'b.cs:A Class:c.cs:C'),
     );
+  });
+});
+
+describe('extractTemplateArguments', () => {
+  it('keeps word boundaries when compacting nested arguments for graph identity', () => {
+    expect(
+      extractTemplateArguments('Map< Pair < A, B >, Outer<Key\n Code>, Outer<KeyCode> >'),
+    ).toEqual(['Pair<A,B>', 'Outer<Key Code>', 'Outer<KeyCode>']);
+    expect(extractTemplateArguments('List< É /* gap */ 𐐀, V  W  X >')).toEqual(['É 𐐀', 'V W X']);
+  });
+
+  it('preserves quoted content and keeps grouped argument expressions intact', () => {
+    expect(extractTemplateArguments('Box<"a  b, c>", (2 > 1), U *>')).toEqual([
+      '"a  b, c>"',
+      '(2>1)',
+      'U*',
+    ]);
   });
 });
 

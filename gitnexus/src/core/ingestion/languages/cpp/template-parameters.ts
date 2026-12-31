@@ -173,7 +173,7 @@ export interface CppParameterSlot {
 export interface CppTemplateFacts {
   readonly parameterKinds?: readonly CppParameterKind[];
   readonly parameterSlots?: readonly CppParameterSlot[];
-  /** Preserve `const Int` versus `constInt` when the shared argument list loses spaces. */
+  /** Preserve token boundaries such as `const Int` and `Outer<unsigned int>::X`. */
   readonly specializationArguments?: string;
 }
 

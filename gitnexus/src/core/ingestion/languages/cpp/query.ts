@@ -1,6 +1,20 @@
 import Parser from 'tree-sitter';
 import CPP from 'tree-sitter-cpp';
 
+export const CPP_DECLARATOR_LAYERS = 8;
+
+// Match an identifier under a function declarator at every supported
+// pointer depth. A pointer variable or function pointer has a different leaf.
+export function cppPointerReturns(name: '@name' | '@declaration.name', start = 2) {
+  let pattern = `(function_declarator declarator: (identifier) ${name})`;
+  const alternatives: string[] = [];
+  for (let depth = 1; depth <= CPP_DECLARATOR_LAYERS; depth++) {
+    pattern = `(pointer_declarator declarator: ${pattern})`;
+    if (depth >= start) alternatives.push(pattern);
+  }
+  return `[${alternatives.join('\n')}]`;
+}
+
 const CPP_SCOPE_QUERY = `
 ;; ─── Scopes ──────────────────────────────────────────────────────────
 (translation_unit) @scope.module
@@ -139,10 +153,10 @@ const CPP_SCOPE_QUERY = `
 ;; Pointer or reference to a pointer: User** data(), User*& slot()
 (function_definition
   declarator: (pointer_declarator
-    declarator: [
-      (reference_declarator (function_declarator declarator: (identifier) @declaration.name))
-      (pointer_declarator declarator: (function_declarator declarator: (identifier) @declaration.name))
-    ])) @declaration.function
+    declarator: (reference_declarator
+      (function_declarator declarator: (identifier) @declaration.name)))) @declaration.function
+(function_definition
+  declarator: ${cppPointerReturns('@declaration.name')}) @declaration.function
 
 ;; Unwrap return-type declarators in the provider. An ordinary function with
 ;; a bare name has its own query above and needs no detached-owner lookup.
@@ -279,10 +293,7 @@ const CPP_SCOPE_QUERY = `
 ;; Match the graph's outer pointer column even when two namespaces share
 ;; a line. Keep the whole declaration for type and parameter extraction.
 (declaration
-  declarator: (pointer_declarator
-    declarator: (pointer_declarator
-      declarator: (function_declarator
-        declarator: (identifier) @declaration.name))) @declaration.graph-position) @declaration.function
+  declarator: ${cppPointerReturns('@declaration.name')} @declaration.graph-position) @declaration.function
 
 ;; Free operator prototype with reference return.
 (declaration

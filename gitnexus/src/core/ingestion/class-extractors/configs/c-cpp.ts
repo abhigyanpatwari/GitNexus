@@ -4,6 +4,7 @@ import { SupportedLanguages } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import type { ClassExtractionConfig } from '../../class-types.js';
 import { localIdentity } from '../../workers/callable-id.js';
+import { normalizeQualifiedName } from '../../utils/qualified-name.js';
 import {
   extractTemplateArguments,
   stripTemplateArguments,
@@ -109,6 +110,17 @@ export function cppTypedefOwner(node: SyntaxNode | null | undefined): SyntaxNode
   return owner;
 }
 
+// Nested declarations and out-of-line definitions share the same enclosing
+// scope key. Keep words separate in template arguments, even as N::T becomes N.T.
+export function cppEnclosingTypeSegment(
+  text: string,
+  args: readonly string[] | undefined = extractTemplateArguments(text),
+): string {
+  if (!args) return normalizeQualifiedName(text);
+  const name = stripTemplateArguments(text).trim();
+  return `${name}<${args.join(',').replaceAll('::', '.')}>`;
+}
+
 export const cppClassConfig: ClassExtractionConfig = {
   language: SupportedLanguages.CPlusPlus,
   typeDeclarationNodes: [
@@ -146,6 +158,8 @@ export const cppClassConfig: ClassExtractionConfig = {
     if (node.type === 'compound_statement') return [localIdentity(node, 'block')];
     const owner = cppTypedefOwner(node);
     if (owner) return [owner.text];
+    const name = node.childForFieldName?.('name');
+    if (name?.type === 'template_type') return [cppEnclosingTypeSegment(name.text)];
     return isCppAnonymousNamespace(node) ? [cppAnonymousNamespaceSegment(node)] : undefined;
   },
   extractName: (node) => {

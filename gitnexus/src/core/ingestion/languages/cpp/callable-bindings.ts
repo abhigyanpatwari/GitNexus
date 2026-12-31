@@ -10,6 +10,7 @@ import type {
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { lookupBindingsAt, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { definitionIdPosition } from '../../scope-resolution/utils/definition-id.js';
+import { normalizeCppTemplateArgType } from './arity-metadata.js';
 import type { CppConstraintPayload } from './constraint-extractor.js';
 import {
   cppCallableNamespace,
@@ -289,7 +290,7 @@ function valueTemplateSlots(def: SymbolDefinition, tokens: readonly string[]) {
 // renamed template parameters by position while keeping qualified names.
 function templateReturnTypeKey(type: string | undefined, slots: ReadonlyMap<string, number>) {
   if (!type) return type;
-  return Array.from(cppTemplateTokens(type), ([token, bindable]) =>
+  return Array.from(cppTemplateTokens(normalizeCppTemplateArgType(type)), ([token, bindable]) =>
     bindable ? (slots.get(token) ?? token) : token,
   );
 }
@@ -317,7 +318,7 @@ function callableParameters(def: SymbolDefinition, types: readonly string[]) {
       def.parameterTypeClasses,
       def.typeParameters,
       template,
-      def.typeParameters?.length && def.returnType,
+      def.typeParameters?.length && def.returnType && normalizeCppTemplateArgType(def.returnType),
     ];
   // The constraint payload lists only type parameters. A validated value
   // parameter list also has positions for N in Array<T, N>.

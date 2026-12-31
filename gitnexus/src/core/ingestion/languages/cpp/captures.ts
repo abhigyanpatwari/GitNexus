@@ -1505,6 +1505,18 @@ function cppFindDescendantOfType(root: SyntaxNode, type: string): SyntaxNode | n
   return null;
 }
 
+// A prototype can contain several declarators. Start at the selected
+// function, then recover every star up to its own declaration.
+export function cppLayeredReturnType(node: SyntaxNode, fn: SyntaxNode | null): string | undefined {
+  let outer = fn?.parent?.parent;
+  if (outer?.type !== 'pointer_declarator') return;
+  while (outer.parent?.type === 'pointer_declarator') outer = outer.parent;
+  const owner = node.type === 'pointer_declarator' ? node.parent : node;
+  if (!owner || outer.parent?.id !== owner.id) return;
+  const type = owner.childForFieldName('type');
+  if (type) return formatMemberOrParamSpelling(owner, type, outer);
+}
+
 export function extractCppDeclarationReturnType(
   fnNode: SyntaxNode,
   funcDeclarator = findFunctionDeclarator(fnNode),
@@ -1517,9 +1529,8 @@ export function extractCppDeclarationReturnType(
     return undefined;
   }
   const typeText = typeNode.text.trim();
-  const outer = funcDeclarator?.parent?.parent;
-  if (outer?.type === 'pointer_declarator' && outer.parent?.id === fnNode.id)
-    return formatMemberOrParamSpelling(fnNode, typeNode, outer);
+  const layered = cppLayeredReturnType(fnNode, funcDeclarator);
+  if (layered) return layered;
   if (typeText !== 'auto' && fnNode.parent?.type === 'template_declaration') {
     // The type node of both const T and T* is just T. A selected factory
     // needs the complete declarator when substituting its template arguments.

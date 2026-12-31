@@ -431,7 +431,7 @@ interface BasePath {
 interface TemplatePath {
   readonly wanted?: ArgumentList;
   readonly injected?: string;
-  readonly initial?: ArgumentList;
+  readonly initial?: Pick<BasePath, 'args' | 'primary'>;
   readonly enclosing?: readonly (ArgumentList | undefined)[];
   readonly scopes: ScopeResolutionIndexes;
   readonly argumentsOf: ReturnType<typeof templateArgumentKeys>;
@@ -454,7 +454,13 @@ function inspectBasePaths(
   template?: TemplatePath,
 ): (BaseAccess & Pick<BasePath, 'args' | 'primary'>) | undefined {
   const pending: BasePath[] = [
-    { id: derived, subobject: derived, accessible: true, args: template?.initial },
+    {
+      id: derived,
+      subobject: derived,
+      accessible: true,
+      args: template?.initial?.args,
+      primary: template?.initial?.primary,
+    },
   ];
   const subobjects = new Set<string>();
   let accessible = false;
@@ -631,6 +637,26 @@ function inheritedTemplateArguments(
   if (base && origin) return template.argumentsOf(base, edge.templateArguments, origin, child.args);
 }
 
+// Parent::take(t) names a type, so it has no object binding. The alias
+// pass has already resolved the qualifier to this class at the call site.
+function templateReceiverSource(
+  receiver: SymbolDefinition,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+) {
+  const object = site.explicitReceiver;
+  if (!object) return;
+  if (site.callForm === 'free' && object.typeId === receiver.nodeId) {
+    const raw = site.rawQualifiedName;
+    const end = raw?.lastIndexOf('::') ?? -1;
+    return { raw: raw && end >= 0 ? raw.slice(0, end).trim() : object.name };
+  }
+  const binding = findReceiverTypeBinding(site.inScope, object.name, scopes, {
+    position: site.atRange,
+  });
+  if (binding) return { raw: binding.rawName, binding };
+}
+
 function receiverTemplateArguments(
   receiver: SymbolDefinition,
   site: ReferenceSite,
@@ -639,25 +665,29 @@ function receiverTemplateArguments(
   argumentsOf: TemplatePath['argumentsOf'],
   shapes: ArgumentShapes | undefined,
 ) {
-  if (!receiver.typeParameters?.length || !site.explicitReceiver) return;
-  const binding = findReceiverTypeBinding(site.inScope, site.explicitReceiver.name, scopes, {
-    position: site.atRange,
-  });
-  if (!binding) return;
-  const raw = binding.rawName;
+  if (!receiver.typeParameters?.length) return;
+  const source = templateReceiverSource(receiver, site, scopes);
+  if (!source) return;
+  const { raw, binding } = source;
   const open = raw.indexOf('<');
   const alias = resolve(open < 0 ? raw : raw.slice(0, open).trimEnd(), binding, 'receiver');
-  if (typeof alias !== 'object') return argumentsOf(receiver, templateArgumentsOf(raw), binding);
+  if (typeof alias !== 'object' && !receiver.templateArguments)
+    return { args: argumentsOf(receiver, templateArgumentsOf(raw), binding) };
 
   // Transform<int> can name Carrier<int*>. Expand it using the same
   // argument identities as the base qualifier. Lookup already checked
   // any indirection after the template-id in a typedef.
-  const type = open < 0 ? alias.declaredType : raw;
+  const origin = open < 0 && typeof alias === 'object' ? alias : binding;
+  const type = origin && 'nodeId' in origin ? origin.declaredType : raw;
   if (!type) return;
   const written = type.slice(0, type.lastIndexOf('>') + 1);
-  const applied = argumentsOf(undefined, '<' + written + '>', open < 0 ? alias : binding)?.[0];
+  const applied = argumentsOf(undefined, '<' + written + '>', origin)?.[0];
   const shape = applied && shapes?.get(applied.id);
-  return shape?.name === receiver.nodeId ? shape.args : undefined;
+  if (!shape) return;
+  if (shape.name === receiver.nodeId) return { args: shape.args };
+  // The receiver names the selected partial specialization. Its written
+  // arguments still belong to the primary, just as on an inheritance edge.
+  if (receiver.templateArguments) return { args: shape.args, primary: scopes.defs.get(shape.name) };
 }
 
 export interface QualifiedBaseTemplate extends EnclosingTemplates {
@@ -688,9 +718,9 @@ function introducedArguments(
   if (declaring.nodeId !== receiver.nodeId && declaring.typeParameters?.length) {
     const parent = inspectBasePaths(receiver.nodeId, declaring.nodeId, undefined, undefined, path);
     if (!parent?.unique) return;
-    initial = parent.args;
+    initial = parent;
   }
-  if (written) return path.argumentsOf(target, written, declaring, initial);
+  if (written) return path.argumentsOf(target, written, declaring, initial?.args);
   // using Via::read can introduce a method inherited from Base<int>.
   const parent = inspectBasePaths(declaring.nodeId, target.nodeId, undefined, undefined, {
     ...path,
@@ -913,7 +943,9 @@ export function cppMatchesClassTemplate(
     argumentsOf,
     wanted,
     injected: target.templateArguments && !declaring ? written : undefined,
-    enclosing: enclosingArguments?.map((args) => argumentsOf(undefined, args, declaring, initial)),
+    enclosing: enclosingArguments?.map((args) =>
+      argumentsOf(undefined, args, declaring, initial?.args),
+    ),
   };
   const selected = candidates
     ? specializedBase(target, candidates, { wanted, argumentsOf, shapes }, cppTemplateFacts)
@@ -921,9 +953,11 @@ export function cppMatchesClassTemplate(
   if (!selected) return;
   // A base introduced through an alias has an edge to the selected
   // declaration. Direct template-ids can still have an edge to the primary.
-  const id = scopes.methodDispatch.mroFor(receiver.nodeId).includes(selected.nodeId)
-    ? selected.nodeId
-    : target.nodeId;
+  const id =
+    receiver.nodeId === selected.nodeId ||
+    scopes.methodDispatch.mroFor(receiver.nodeId).includes(selected.nodeId)
+      ? selected.nodeId
+      : target.nodeId;
   const path = inspectBasePaths(receiver.nodeId, id, access, undefined, template);
   // Qualified lookup starts at the selected class. Retain the arguments
   // of this particular path for ranking its overloads.
@@ -1360,7 +1394,9 @@ export function captureCppMemberLookupFacts(root: SyntaxNode, filePath: string) 
       return record(node, qualifiedTypeName(name), {
         specialization: true,
         parameterKinds,
-        ...(mayContainCppCv(name) && { specializationArguments: templateArgumentsOf(name) }),
+        ...((mayContainCppCv(name) || /\s|\//.test(name)) && {
+          specializationArguments: templateArgumentsOf(name),
+        }),
       });
     }
     const facts = templateParameterFacts(node.parent, childName);
@@ -1748,9 +1784,10 @@ function dependsOnAliasedBase(
   scopes: ScopeResolutionIndexes,
 ) {
   const declaring = method.ownerId;
-  if (!declaring || declaring === owner || !method.parameterTypes?.length) return false;
+  if (!declaring || !method.parameterTypes?.length) return false;
   const target = scopes.defs.get(declaring);
   if (!target) return false;
+  if (declaring === owner && !target.templateArguments) return false;
   const dependent = classParameterSlots(target).some(
     ({ name }) =>
       name &&
@@ -1760,6 +1797,7 @@ function dependsOnAliasedBase(
         )),
   );
   if (!dependent) return false;
+  if (declaring === owner) return true;
 
   const throughAlias = (child: string) => {
     for (const { id } of cppBaseAliases.get(child)?.values() ?? []) {
@@ -1862,7 +1900,8 @@ function chooseBaseOverload(
   choose: (candidates: readonly SymbolDefinition[]) => ReceiverMemberResolution | undefined,
   qualified?: BaseMethodContext,
 ): ReceiverMemberResolution | undefined {
-  if (!cppBaseAliases.size || callsite.arity === 0) return choose(methods);
+  if (callsite.arity === 0 || (!cppBaseAliases.size && !owner.templateArguments))
+    return choose(methods);
   const dependent = (method: SymbolDefinition) => {
     const receiver =
       qualified && qualified.target.nodeId === method.ownerId ? qualified.receiver : owner;
