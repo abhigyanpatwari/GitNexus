@@ -15,6 +15,7 @@ import { withConnLock } from './conn-lock.js';
 import { type DbIdentity, dbIdentityChanged, statDbIdentity } from './db-identity.js';
 import { isWalDriverActive } from './wal-driver-state.js';
 import { KnowledgeGraph } from '../graph/types.js';
+import { acquireAnalysisSlotLock } from '../../storage/analysis-slot-lock.js';
 import { loadMeta, type ContentRetention } from '../../storage/repo-meta.js';
 import { allowsFtsCrashWalPark, hasRecoveredInPlaceFtsAbort } from '../search/fts-crash-marker.js';
 import {
@@ -843,9 +844,11 @@ const readIdentities = new WeakMap<lbug.Connection, DbIdentity | null>();
  * has rewritten since (#4874). Call it under the session lock: no query is
  * running then, so closing the old connection is safe.
  *
- * `analyze` can write the live file in place and marks its metadata
- * `incrementalInProgress` until it is done. Until then the open connection keeps
- * serving the previous graph; a reopen would read a half-written one.
+ * `analyze` can write the live file in place, and a reopen then would read a
+ * half-written graph. So the connection is only replaced under the writer's own
+ * lock, taken without waiting. While a writer has it, or a stopped one left
+ * `incrementalInProgress` behind, the open connection keeps serving the previous
+ * graph and the next read tries again.
  *
  * A connection opened elsewhere, by `initLbug`, has no recorded identity. Its file
  * may have changed since, so it is replaced once too.
@@ -854,22 +857,32 @@ const openForReading = async (dbPath: string, skipFts?: boolean): Promise<void> 
   // Read before opening: a write that lands during the open is seen next time.
   const identity = await statDbIdentity(dbPath);
   const previous = conn;
-  if (
+  const directory = path.dirname(dbPath);
+  const outdated =
     conn &&
     currentDbReadOnly &&
     currentDbPath === dbPath &&
     identity &&
-    (!readIdentities.has(conn) || dbIdentityChanged(readIdentities.get(conn) ?? null, identity)) &&
-    !(await loadMeta(path.dirname(dbPath)))?.incrementalInProgress
-  ) {
-    await safeClose();
-    resetOpenConnectionState();
-  }
-  await ensureLbugInitialized(dbPath, { readOnly: true, skipFts });
-  // Record what a new connection reads. If there was no file at the first `stat`,
-  // ask again. An older connection without a record keeps none until it is replaced.
-  if (conn && (conn !== previous || readIdentities.get(conn) === null)) {
-    readIdentities.set(conn, identity ?? (await statDbIdentity(dbPath)));
+    (!readIdentities.has(conn) || dbIdentityChanged(readIdentities.get(conn) ?? null, identity));
+  // A failed attempt must not fail the read: the open connection still works.
+  const lock = outdated
+    ? await acquireAnalysisSlotLock(directory, { timeoutMs: 1, sweep: false }).catch(
+        () => undefined,
+      )
+    : undefined;
+  try {
+    if (lock && !(await loadMeta(directory))?.incrementalInProgress) {
+      await safeClose();
+      resetOpenConnectionState();
+    }
+    await ensureLbugInitialized(dbPath, { readOnly: true, skipFts });
+    // Record what a new connection reads. If there was no file at the first `stat`,
+    // ask again. An older connection without a record keeps none until it is replaced.
+    if (conn && (conn !== previous || readIdentities.get(conn) === null)) {
+      readIdentities.set(conn, identity ?? (await statDbIdentity(dbPath)));
+    }
+  } finally {
+    lock?.release();
   }
 };
 

@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { acquireAnalysisSlotLock } from '../../src/storage/analysis-slot-lock.js';
 
 const native = vi.hoisted(() => ({ open: vi.fn() }));
 vi.mock('../../src/core/lbug/lbug-config.js', async (original) => ({
@@ -73,6 +74,50 @@ describe('withLbugDb read freshness', () => {
     await writeMeta({});
     await read(noop);
     expect(native.open).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the open connection while a writer holds the index lock', async () => {
+    await read(noop);
+    // A writer takes the lock before it marks the metadata or touches the file.
+    const writer = await acquireAnalysisSlotLock(root, { sweep: false });
+    try {
+      await fs.writeFile(dbPath, 'half written');
+      await read(noop);
+      expect(native.open).toHaveBeenCalledTimes(1);
+    } finally {
+      writer.release();
+    }
+    await read(noop);
+    expect(native.open).toHaveBeenCalledTimes(2);
+  });
+
+  it('lets no writer start while it replaces the connection', async () => {
+    const tryWrite = () => acquireAnalysisSlotLock(root, { sweep: false, timeoutMs: 1 });
+    const startedDuringReopen: boolean[] = [];
+    const startWriter = async () => {
+      const writer = await tryWrite().catch(() => undefined);
+      startedDuringReopen.push(writer !== undefined);
+      writer?.release();
+    };
+    const open = native.open.getMockImplementation()!;
+    await read(noop);
+    const first = await native.open.mock.results[0].value;
+    first.conn.close.mockImplementation(startWriter);
+    native.open.mockImplementationOnce(async () => {
+      await startWriter();
+      return open();
+    });
+    await fs.writeFile(dbPath, 'second index');
+    await read(noop);
+    expect(native.open).toHaveBeenCalledTimes(2);
+    expect(startedDuringReopen).toEqual([false, false]);
+
+    // The lock is free again after the reopen, also after one that failed.
+    (await tryWrite()).release();
+    await fs.writeFile(dbPath, 'the third index');
+    native.open.mockRejectedValueOnce(new Error('cannot open'));
+    await expect(read(noop)).rejects.toThrow('cannot open');
+    (await tryWrite()).release();
   });
 
   it('keeps the open connection while the file is missing', async () => {
