@@ -32,12 +32,16 @@ export interface CompactQueryPreview {
 
 /** Keep raw case and spelling for exact graph lookups, including compound names. */
 export function compactQueryIdentifiers(query: string): string[] {
-  const tokens = query.slice(0, 4096).match(/[\p{L}\p{M}\p{N}_$\p{Sm}]+/gu) ?? [];
+  // Keep operator punctuation and empty delimiter pairs, but split calls with arguments.
+  const tokens =
+    query.slice(0, 4096).match(/[\p{L}\p{M}\p{N}_\p{S}!%&*/?-]+(?:\[\]|\(\))?/gu) ?? [];
   const names = new Set<string>();
   for (const token of tokens) {
     const words = token.match(/[\p{L}_$][\p{L}\p{M}\p{N}_$]*/gu) ?? [];
-    // Preserve adjacent math symbols as part of a name, but don't join two operands.
-    if (words.length === 1 && /^\p{Sm}+$/u.test(token.replace(words[0], ''))) words.unshift(token);
+    // A second word or a numeric operand makes this an expression, not one name.
+    if (words.length === 1 && token !== words[0] && !/\p{N}/u.test(token.replace(words[0], ''))) {
+      words.unshift(token);
+    }
     for (const name of words) {
       if (name.length <= 128) names.add(name);
       if (names.size === COMPACT_IDENTIFIER_LIMIT) return [...names];

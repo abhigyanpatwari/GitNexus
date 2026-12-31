@@ -297,7 +297,8 @@ describe('BM25 search', () => {
         .filter((query) => query.includes('QUERY_FTS_INDEX'));
       expect(searches).toHaveLength(FTS_INDEXES.length);
       for (const query of searches) {
-        expect(query).toContain(query.includes("QUERY_FTS_INDEX('File'") ? 'LIMIT 50' : 'LIMIT 2');
+        const limit = query.trim().split(/\s+/u).slice(-2);
+        expect(limit).toEqual(['LIMIT', query.includes("QUERY_FTS_INDEX('File'") ? '50' : '2']);
       }
     });
 

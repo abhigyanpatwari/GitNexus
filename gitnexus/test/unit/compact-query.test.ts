@@ -116,6 +116,16 @@ describe('compact query pointers', () => {
     expect(compactQueryIdentifiers('left==right format=2')).toEqual(['left', 'right', 'format']);
   });
 
+  it('keeps paired delimiters and punctuation attached to a symbol name', () => {
+    expect(compactQueryIdentifiers('operator[] operator() operator!= operator->')).toEqual([
+      'operator[]',
+      'operator',
+      'operator()',
+      'operator!=',
+      'operator->',
+    ]);
+  });
+
   it('bounds and deduplicates raw identifiers without splitting compound names', () => {
     const identifiers = compactQueryIdentifiers(
       `flushBuffer flushBuffer parse_JSON ${'x'.repeat(129)} ${Array.from({ length: 30 }, (_, i) => `name${i}`).join(' ')}`,
