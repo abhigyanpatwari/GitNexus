@@ -1,0 +1,6 @@
+{
+  "name": "gitnexus/laravel-queue-mini",
+  "require": {
+    "laravel/framework": "^11.0"
+  }
+}

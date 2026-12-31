@@ -78,6 +78,7 @@ const FULL_ORDER = [
   'scopeResolution',
   'springAutoConfiguration',
   'springAop',
+  'laravelDestinations',
   'springDestinations',
   'pruneLocalSymbols',
   'mro',

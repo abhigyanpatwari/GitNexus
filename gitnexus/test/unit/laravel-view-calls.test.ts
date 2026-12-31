@@ -153,6 +153,33 @@ response()->view('a.declared');
 view('a.global-helper');
 `).map((c) => c.viewName),
     ).toEqual(['a.global-helper']);
+    expect(
+      extract(`<?php
+namespace App\\Http;
+if (!function_exists('App\\\\Http\\\\view')) {
+    function view($name) { return $name; }
+}
+class Helper {
+    public function response() { return new Responder(); }
+}
+view('a.conditional-shadow');
+response()->view('a.method-does-not-shadow');
+`).map((c) => c.viewName),
+    ).toEqual(['a.method-does-not-shadow']);
+  });
+
+  it('skips view() and response() shadowed by nested named functions inside a function', () => {
+    expect(
+      extract(`<?php
+namespace App\\Http;
+function setup() {
+    function view($name) { return $name; }
+    function response() { return new Responder(); }
+}
+view('a.nested-view-shadow');
+response()->view('a.nested-response-shadow');
+`).map((c) => c.viewName),
+    ).toEqual([]);
   });
 
   it('names the project functions that could shadow a helper call', () => {

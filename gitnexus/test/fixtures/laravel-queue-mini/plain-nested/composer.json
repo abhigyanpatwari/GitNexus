@@ -1,0 +1,6 @@
+{
+  "name": "gitnexus/plain-nested",
+  "require": {
+    "monolog/monolog": "^3.0"
+  }
+}

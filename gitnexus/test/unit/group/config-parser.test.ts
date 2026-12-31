@@ -399,3 +399,102 @@ it('preserves valid Socket.IO server paths containing dots', () => {
   );
   expect(config.socketio_servers).toEqual({ [file]: 'https://events.example' });
 });
+
+it('rejects manual links of type laravel_queue', () => {
+  const yaml = `
+version: 1
+name: test
+repos:
+  a: repo-a
+  b: repo-b
+links:
+  - from: a
+    to: b
+    type: laravel_queue
+    contract: '["east","Emails"]'
+    role: provider
+`;
+  expect(() => parseGroupConfig(yaml)).toThrow(/laravel_queue/);
+});
+
+it('normalizes laravel_queues appRoot and trims brokerId', () => {
+  const yaml = `
+version: 1
+name: test
+repos:
+  a: repo-a
+laravel_queues:
+  a:
+    "./":
+      redis: "  east-broker  "
+    './apps\\billing/':
+      sqs: "  billing-broker "
+`;
+  const config = parseGroupConfig(yaml);
+  expect(config.laravel_queues).toEqual({
+    a: {
+      '': { redis: 'east-broker' },
+      'apps/billing': { sqs: 'billing-broker' },
+    },
+  });
+});
+
+it('rejects duplicate laravel_queues app roots after normalization', () => {
+  const yaml = `
+version: 1
+name: test
+repos:
+  a: repo-a
+laravel_queues:
+  a:
+    "":
+      redis: east-broker
+    ".":
+      sqs: other-broker
+`;
+  expect(() => parseGroupConfig(yaml)).toThrow(/Duplicate laravel_queues app root/);
+});
+
+it('preserves __proto__ appRoot and connection keys as own enumerable properties', () => {
+  const yaml = `
+version: 1
+name: test
+repos:
+  a: repo-a
+laravel_queues:
+  a:
+    "__proto__":
+      "__proto__": east-broker
+`;
+  const config = parseGroupConfig(yaml);
+  const memberMap = config.laravel_queues?.a;
+  expect(memberMap).toBeDefined();
+  if (memberMap !== undefined) {
+    expect(Object.getPrototypeOf(memberMap)).toBe(Object.prototype);
+    expect(Object.hasOwn(memberMap, '__proto__')).toBe(true);
+    expect(Object.keys(memberMap)).toContain('__proto__');
+    const appRootDesc = Object.getOwnPropertyDescriptor(memberMap, '__proto__');
+    expect(appRootDesc?.enumerable).toBe(true);
+    const connMap = appRootDesc?.value as Record<string, string>;
+    expect(Object.getPrototypeOf(connMap)).toBe(Object.prototype);
+    expect(Object.hasOwn(connMap, '__proto__')).toBe(true);
+    expect(Object.keys(connMap)).toContain('__proto__');
+    const connDesc = Object.getOwnPropertyDescriptor(connMap, '__proto__');
+    expect(connDesc?.enumerable).toBe(true);
+    expect(connDesc?.value).toBe('east-broker');
+  }
+
+  const dupYaml = `
+version: 1
+name: test
+repos:
+  a: repo-a
+laravel_queues:
+  a:
+    "__proto__":
+      redis: east-broker
+    "__proto__/":
+      sqs: other-broker
+`;
+  expect(() => parseGroupConfig(dupYaml)).toThrow(/Duplicate laravel_queues app root/);
+});

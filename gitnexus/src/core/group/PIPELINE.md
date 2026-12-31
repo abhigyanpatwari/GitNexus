@@ -87,6 +87,20 @@ symlink escapes, and bounded-parser overflows are skipped rather than linked
 approximately. `matching.exclude_links_paths` also suppresses configured GraphQL
 root fields from exact cross-linking while retaining their registry entries.
 
+Laravel queue contract matching is opt-in with `detect.laravel_queues: true`.
+Members map each admitted application root (`""` for a repo-root Laravel app) from
+logical `config/queue.php` connection names to a shared **physical broker id**.
+Queue `Destination` nodes persist `broker` as `laravel-queue:["<appRoot>","<connection>"]`
+and `address` as the exact queue name. The graph-backed extractor reads persisted
+`PUBLISHES_TO` / `CONSUMES_FROM` edges where `r.reason STARTS WITH 'laravel-queue:'`
+and `d.broker STARTS WITH 'laravel-queue:'`, parses `[appRoot, connection]` directly from
+`d.broker`, and performs an exact `laravel_queues[member][appRoot][connection]` lookup
+with no path inference or fallback; unmapped app roots or connections emit no contract.
+Contract ids are JSON tuples `laravel-queue::["<physical-broker>","<queueName>"]` with
+**case-sensitive** queue names. Cross-links are exact only — differing broker mapping or
+queue spelling does not link. Manual `links:` entries of type `laravel_queue` are
+rejected during config parsing.
+
 ## Plugin architecture
 
 ```mermaid
