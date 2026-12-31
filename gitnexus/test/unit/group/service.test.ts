@@ -12,6 +12,7 @@ import {
   SymbolIdentityError,
   SYMBOL_IDENTITY_RECOVERY_SUGGESTION,
 } from '../../../src/core/lbug/query-result-integrity.js';
+import { runExactMatch } from '../../../src/core/group/matching.js';
 import { writeContractRegistry } from '../../../src/core/group/storage.js';
 import {
   formatIndexStatusCell,
@@ -241,6 +242,40 @@ describe('GroupService', () => {
         };
         expect(result.contracts).toHaveLength(1);
         expect(result.contracts[0].contractId).toBe('http::GET::/api/health');
+      } finally {
+        vi.unstubAllEnvs();
+        cleanup();
+      }
+    });
+
+    it('test_groupContracts_unmatchedOnly_compares_each_side_with_its_own_id', async () => {
+      const { groupDir, cleanup, tmpDir } = makeTmpGroup();
+      try {
+        vi.stubEnv('GITNEXUS_HOME', tmpDir);
+        // A link carries the id of its consumer. These providers have another one.
+        const contracts = [
+          makeContract('http::GET::/users', 'consumer', 'app/frontend'),
+          makeContract('http::*::/users', 'provider', 'app/backend'),
+          makeContract('thrift::OrderService/Place', 'consumer', 'app/frontend'),
+          makeContract('thrift::shop.OrderService/Place', 'provider', 'app/backend'),
+          makeContract('topic::Orders', 'consumer', 'app/frontend'),
+          makeContract('topic::orders', 'provider', 'app/backend'),
+        ];
+        const unlinked = [
+          makeContract('http::*::/health', 'provider', 'app/backend'),
+          makeContract('http::POST::/users', 'provider', 'app/backend'),
+          // The consumer's repo offers the same route itself, and nobody calls that one.
+          makeContract('http::GET::/users', 'provider', 'app/frontend'),
+        ];
+        const { matched } = runExactMatch([...contracts, ...unlinked]);
+        expect(matched).toHaveLength(3);
+        await writeContractRegistry(groupDir, makeRegistry([...contracts, ...unlinked], matched));
+
+        const svc = new GroupService(makePort());
+        const result = (await svc.groupContracts({ name: 'test-group', unmatchedOnly: true })) as {
+          contracts: StoredContract[];
+        };
+        expect(result.contracts).toEqual(unlinked);
       } finally {
         vi.unstubAllEnvs();
         cleanup();

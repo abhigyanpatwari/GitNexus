@@ -28,6 +28,7 @@ import {
   normalizeServicePrefix,
   repoInSubgroup,
 } from './group-path-utils.js';
+import { findLinkedContracts } from './matching.js';
 import { getDefaultGitnexusDir, getGroupDir, listGroups, readContractRegistry } from './storage.js';
 // `./sync.js` is imported LAZILY in `groupSync` — see the comment at its call
 // site. It statically pulls the six contract extractors and, through them, the
@@ -623,13 +624,8 @@ export class GroupService {
     if (params.type) contracts = contracts.filter((c) => c.type === params.type);
     if (params.repo) contracts = contracts.filter((c) => c.repo === params.repo);
     if (params.unmatchedOnly) {
-      const matchedIds = new Set(
-        registry.crossLinks.flatMap((l) => [
-          `${l.from.repo}::${l.contractId}`,
-          `${l.to.repo}::${l.contractId}`,
-        ]),
-      );
-      contracts = contracts.filter((c) => !matchedIds.has(`${c.repo}::${c.contractId}`));
+      const linked = findLinkedContracts(registry.contracts, registry.crossLinks);
+      contracts = contracts.filter((c) => !linked.has(c));
     }
     // `loadContractRegistryResilient` already applied `recordedRepoList` to
     // both: `undefined` here is "the last sync recorded no opinion" (a registry
