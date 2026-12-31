@@ -468,8 +468,9 @@ export async function startWatchFileLoop(
   // format, linked worktrees, packed refs and whether the log is on.
   let head: string | null | undefined;
   let headTimer: NodeJS.Timeout | undefined;
+  const headAbort = new AbortController();
   const pollHead = async (): Promise<void> => {
-    const current = await readHeadIdentity(repoPath);
+    const current = await readHeadIdentity(repoPath, headAbort.signal);
     if (closed) return;
     // The first poll only sets the value to compare with. If it fails, the next
     // one that works starts a refresh, because a commit may have been missed.
@@ -483,8 +484,9 @@ export async function startWatchFileLoop(
   const closeAll = async () => {
     closed = true;
     if (configPath) unwatchFile(configPath, configChanged);
-    // A poll that is still running sees `closed` and ends there.
+    // Cancel Git too, or a slow command would keep the process alive.
     clearTimeout(headTimer);
+    headAbort.abort();
     // Stop the queue first: waiting for anything else would leave time for a retry.
     await Promise.all([queue.close(), watcher.close()]);
   };

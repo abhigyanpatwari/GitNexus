@@ -132,6 +132,10 @@ describe('getCurrentCheckout', () => {
     expect(await readHeadIdentity(repo)).toBe('');
     const commit = init();
     expect(await readHeadIdentity(repo)).toBe(`${commit}\nfeature/checkout\n`);
+    const poll = new AbortController();
+    const canceled = readHeadIdentity(repo, poll.signal);
+    poll.abort();
+    expect(await canceled).toBeNull();
     fs.appendFileSync(path.join(repo, '.git', 'config'), '[broken\n');
     expect(await readHeadIdentity(repo)).toBeNull();
   });

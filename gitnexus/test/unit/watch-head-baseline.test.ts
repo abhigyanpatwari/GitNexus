@@ -4,7 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
-const mocks = vi.hoisted(() => ({ readHeadIdentity: vi.fn<() => Promise<string | null>>() }));
+const mocks = vi.hoisted(() => ({
+  readHeadIdentity: vi.fn<(repo: string, signal: AbortSignal) => Promise<string | null>>(),
+}));
 vi.mock('../../src/storage/git.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/storage/git.js')>()),
   readHeadIdentity: mocks.readHeadIdentity,
@@ -52,7 +54,7 @@ it('refreshes when a branch without a commit is seen after a failed first look',
   }
 });
 
-it('closes without waiting for Git and without retrying a failed refresh', async () => {
+it('cancels Git when it closes, and closes without waiting for it and without retrying a failed refresh', async () => {
   let answer!: (head: string) => void;
   const pending = new Promise<string>((resolve) => (answer = resolve));
   mocks.readHeadIdentity.mockResolvedValueOnce('commit').mockReturnValue(pending);
@@ -69,6 +71,7 @@ it('closes without waiting for Git and without retrying a failed refresh', async
     await vi.waitFor(() => expect(closing).toBeDefined(), 5_000);
     // Longer than the delay before the first retry.
     await new Promise((resolve) => setTimeout(resolve, 1_000));
+    expect(mocks.readHeadIdentity.mock.lastCall?.[1].aborted).toBe(true);
     await expect(Promise.race([closing, 'still waiting'])).resolves.toBeUndefined();
     expect(refresh).toHaveBeenCalledTimes(2);
   } finally {

@@ -436,12 +436,15 @@ export const getCurrentCommit = (repoPath: string): string => {
 
 /**
  * Commit and branch of `HEAD` as one value, to notice when either changes. Empty
- * when the branch has no commit yet, and `null` when Git fails or takes too long.
- * Does not block.
+ * when the branch has no commit yet, and `null` when Git fails, takes too long or
+ * is canceled through `signal`. Does not block.
  */
-export const readHeadIdentity = async (repoPath: string): Promise<string | null> => {
+export const readHeadIdentity = async (
+  repoPath: string,
+  signal?: AbortSignal,
+): Promise<string | null> => {
   const git = (...args: string[]) =>
-    promisify(execFile)('git', args, { cwd: repoPath, windowsHide: true, timeout: 5_000 });
+    promisify(execFile)('git', args, { cwd: repoPath, windowsHide: true, timeout: 5_000, signal });
   try {
     return (await git('rev-parse', 'HEAD', '--abbrev-ref', 'HEAD')).stdout;
   } catch {
