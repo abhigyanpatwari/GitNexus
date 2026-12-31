@@ -38,6 +38,7 @@ vi.mock('../../src/hooks/useAppState', async () => {
         setGraph: vi.fn(),
         setGraphMode: vi.fn(),
         setChatOnlyNodeCount: vi.fn(),
+        setChatOnlyEdgeCount: vi.fn(),
         setProgress: vi.fn(),
         setProjectName: vi.fn(),
         setSettingsPanelOpen: vi.fn(),

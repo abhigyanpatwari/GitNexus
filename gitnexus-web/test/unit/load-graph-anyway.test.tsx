@@ -40,14 +40,14 @@ afterEach(() => {
   window.history.replaceState(null, '', '/');
 });
 
-const repoInfoResponse = () =>
+const repoInfoResponse = (nodes = 300_000, edges = 600_000) =>
   new Response(
     JSON.stringify({
       name: 'big-repo',
       path: '/r/big-repo',
       repoPath: '/r/big-repo',
       indexedAt: '2026-06-13T00:00:00Z',
-      stats: { nodes: 300_000, edges: 600_000 },
+      stats: { nodes, edges },
     }),
     { status: 200, headers: { 'Content-Type': 'application/json' } },
   );
@@ -316,34 +316,38 @@ describe('switchRepo auto-detect (chat-only, #2178)', () => {
     window.history.replaceState(null, '', '/');
   });
 
-  it('enters chat-only mode and captures the node count for a large repo', async () => {
-    const fetchMock = vi.fn((url: string) => {
-      if (url.includes('/api/repo')) return Promise.resolve(repoInfoResponse());
-      if (url.includes('/api/repos'))
+  it.each([300_000, 500])(
+    'enters chat-only mode and captures both counts for a repo with %i nodes and 600k edges',
+    async (nodes) => {
+      const fetchMock = vi.fn((url: string) => {
+        if (url.includes('/api/repo')) return Promise.resolve(repoInfoResponse(nodes));
+        if (url.includes('/api/repos'))
+          return Promise.resolve(
+            new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } }),
+          );
+        if (url.includes('/api/graph')) return Promise.resolve(graphNdjsonResponse());
         return Promise.resolve(
-          new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } }),
+          new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } }),
         );
-      if (url.includes('/api/graph')) return Promise.resolve(graphNdjsonResponse());
-      return Promise.resolve(
-        new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } }),
-      );
-    });
-    vi.stubGlobal('fetch', fetchMock);
+      });
+      vi.stubGlobal('fetch', fetchMock);
 
-    const { result } = renderHook(() => useAppState(), { wrapper: AppStateProvider });
-    act(() => {
-      result.current.setServerBaseUrl('http://localhost:4747');
-    });
+      const { result } = renderHook(() => useAppState(), { wrapper: AppStateProvider });
+      act(() => {
+        result.current.setServerBaseUrl('http://localhost:4747');
+      });
 
-    await act(async () => {
-      await result.current.switchRepo('big-repo');
-    });
+      await act(async () => {
+        await result.current.switchRepo('big-repo');
+      });
 
-    // 300K nodes > threshold → auto-skip, empty graph, count captured, no graph download.
-    expect(result.current.graphMode).toBe('chatOnly');
-    expect(result.current.graph?.nodeCount).toBe(0);
-    expect(result.current.chatOnlyNodeCount).toBe(300_000);
-    const graphCalls = fetchMock.mock.calls.filter(([u]) => String(u).includes('/api/graph'));
-    expect(graphCalls).toHaveLength(0);
-  });
+      // An edge-heavy graph may skip even if its node count is small.
+      expect(result.current.graphMode).toBe('chatOnly');
+      expect(result.current.graph?.nodeCount).toBe(0);
+      expect(result.current.chatOnlyNodeCount).toBe(nodes);
+      expect(result.current.chatOnlyEdgeCount).toBe(600_000);
+      const graphCalls = fetchMock.mock.calls.filter(([u]) => String(u).includes('/api/graph'));
+      expect(graphCalls).toHaveLength(0);
+    },
+  );
 });

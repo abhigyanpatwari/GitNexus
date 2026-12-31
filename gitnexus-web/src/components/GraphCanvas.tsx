@@ -27,8 +27,8 @@ import type { GraphNode } from 'gitnexus-shared';
 import { QueryFAB } from './QueryFAB';
 import Graph from 'graphology';
 import { useTranslation } from 'react-i18next';
-import { LARGE_GRAPH_NODE_THRESHOLD } from '../config/ui-constants';
-import { shouldConfirmGraphLoad } from '../lib/graph-load-decision';
+import { LARGE_GRAPH_EDGE_THRESHOLD, LARGE_GRAPH_NODE_THRESHOLD } from '../config/ui-constants';
+import { getGraphLoadWarning } from '../lib/graph-load-decision';
 
 export interface GraphCanvasHandle {
   focusNode: (nodeId: string) => void;
@@ -59,6 +59,7 @@ export const GraphCanvas = forwardRef<GraphCanvasHandle>((_, ref) => {
     setGraphViewMode,
     graphMode,
     chatOnlyNodeCount,
+    chatOnlyEdgeCount,
     loadGraphAnyway,
   } = useAppState();
   const [hoveredNodeName, setHoveredNodeName] = useState<string | null>(null);
@@ -252,17 +253,17 @@ export const GraphCanvas = forwardRef<GraphCanvasHandle>((_, ref) => {
     resetZoom();
   }, [setSelectedNode, setSigmaSelectedNode, resetZoom]);
 
-  // Chat-only mode (#2178): the graph download was skipped. `chatOnlyNodeCount`
+  // Chat-only mode (#2178): the graph download was skipped. The size metadata
   // comes from app state (captured at connect time), so it is authoritative and
   // available immediately — not derived from the async `availableRepos` list.
   const handleLoadGraphAnyway = useCallback(() => {
-    // Warn before re-triggering a potentially browser-hanging download. Confirm
-    // whenever the count is large OR unknown — never silently re-load a graph we
-    // can't size, which would risk re-introducing the original #2178 hang. Skip
-    // the prompt only when the count is known to be below the threshold (a small
-    // repo force-skipped via ?skipGraph=1).
-    const needsConfirm = shouldConfirmGraphLoad(chatOnlyNodeCount, LARGE_GRAPH_NODE_THRESHOLD);
-    if (needsConfirm) {
+    const warning = getGraphLoadWarning({
+      nodeCount: chatOnlyNodeCount,
+      threshold: LARGE_GRAPH_NODE_THRESHOLD,
+      edgeCount: chatOnlyEdgeCount,
+      edgeThreshold: LARGE_GRAPH_EDGE_THRESHOLD,
+    });
+    if (warning) {
       // Fail SAFE, not open: if there's no usable confirm dialog (some embedded
       // webviews) or it throws, treat it as declined rather than loading a
       // graph we couldn't warn about (#2178).
@@ -270,18 +271,23 @@ export const GraphCanvas = forwardRef<GraphCanvasHandle>((_, ref) => {
       if (!canPrompt) return;
       let confirmed = false;
       try {
-        confirmed = window.confirm(
-          chatOnlyNodeCount != null
-            ? t('canvas.chatOnly.loadAnywayWarning', { count: chatOnlyNodeCount.toLocaleString() })
-            : t('canvas.chatOnly.loadAnywayWarningUnknown'),
-        );
+        const message =
+          warning.kind === 'unknown'
+            ? t('canvas.chatOnly.loadAnywayWarningUnknown')
+            : t(
+                warning.kind === 'nodes'
+                  ? 'canvas.chatOnly.loadAnywayWarning'
+                  : 'canvas.chatOnly.loadAnywayEdgeWarning',
+                { count: warning.count.toLocaleString() },
+              );
+        confirmed = window.confirm(message);
       } catch {
         return;
       }
       if (!confirmed) return;
     }
     void loadGraphAnyway();
-  }, [chatOnlyNodeCount, loadGraphAnyway, t]);
+  }, [chatOnlyNodeCount, chatOnlyEdgeCount, loadGraphAnyway, t]);
 
   return (
     <div className="relative h-full w-full bg-void">
