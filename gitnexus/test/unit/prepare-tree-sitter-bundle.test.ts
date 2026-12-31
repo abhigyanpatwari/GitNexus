@@ -78,6 +78,15 @@ const write = (file: string, value: unknown) => {
   writeFileSync(file, JSON.stringify(value, null, 2) + '\n');
 };
 
+function writeOverlay(root: string, name: string, version: string, tuple: string) {
+  const file = `${name}@${version}/${tuple}/${name}.node`;
+  const bytes = replacement(tuple);
+  const target = path.join(repairRoot(root), file);
+  mkdirSync(path.dirname(target), { recursive: true });
+  writeFileSync(target, bytes);
+  return { name, version, tuple, file, sha256: sha256(bytes) };
+}
+
 function fixture() {
   const root = mkdtempSync(path.join(tmpdir(), 'gitnexus-parser-bundle-'));
   roots.push(root);
@@ -115,13 +124,9 @@ function fixture() {
       writeFileSync(path.join(dir, `${name}.node`), `original ${name} ${tuple}`);
     }
   }
-  const overlays = repairs.map(([name, version, tuple]) => {
-    const file = `${name}@${version}/${tuple}/${name}.node`;
-    const bytes = replacement(tuple);
-    mkdirSync(path.dirname(path.join(repairRoot(root), file)), { recursive: true });
-    writeFileSync(path.join(repairRoot(root), file), bytes);
-    return { name, version, tuple, file, sha256: sha256(bytes) };
-  });
+  const overlays = repairs.map(([name, version, tuple]) =>
+    writeOverlay(root, name, version, tuple),
+  );
   write(path.join(repairRoot(root), 'manifest.json'), {
     schemaVersion: 2,
     packages: overlays,
@@ -369,12 +374,19 @@ describe('audited Linux bundle repairs', () => {
         last.sha256 = sha256(bytes);
       }
       if (failure === 'version') last.version = '99.0.0';
-      if (failure === 'tuple') last.tuple = 'linux-x64';
+      if (failure === 'tuple') {
+        // Only the audited platform list should reject this otherwise valid x64 overlay.
+        Object.assign(last, writeOverlay(root, last.name, last.version, 'linux-x64'));
+      }
       if (failure === 'duplicate') manifest.packages[0] = last;
       write(manifestFile, manifest);
       const peer = path.join(root, 'node_modules/tree-sitter-c/package.json');
       const before = readFileSync(peer);
-      expect(() => prepareTreeSitterBundle(root)).toThrow();
+      const expectedError =
+        failure === 'tuple'
+          ? 'Unexpected bundled prebuild: tree-sitter-typescript@0.23.2/linux-x64'
+          : undefined;
+      expect(() => prepareTreeSitterBundle(root)).toThrow(expectedError);
       expect(readFileSync(peer)).toEqual(before);
       for (const [name, , tuple] of repairs) {
         expect(

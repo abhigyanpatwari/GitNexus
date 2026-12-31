@@ -85,6 +85,30 @@ function inspectBinary(file, { tuple, elf }) {
   };
 }
 
+function verifyBindings(work, built) {
+  const load = createRequire(path.join(work, 'package.json'));
+  const Parser = load('tree-sitter');
+  for (const { entry, binary } of built) {
+    const isRuntime = entry.name === 'tree-sitter';
+    // PREBUILDS_ONLY can make node-gyp-build bypass build/Release. Check the
+    // parser's identity without loading the expected binary ourselves.
+    if (isRuntime && require.cache[require.resolve(binary)]?.exports.Parser !== Parser) {
+      throw new Error(
+        `tree-sitter did not load the rebuilt runtime: ${binary}. Check PREBUILDS_ONLY and TREE_SITTER_PREBUILD.`,
+      );
+    }
+    // The runtime has no language of its own. Exercise it with an unrepaired grammar.
+    const language = isRuntime ? load('tree-sitter-python') : require(binary);
+    for (const [variant, source] of samples[entry.name]) {
+      const parser = new Parser();
+      parser.setLanguage(variant ? language[variant] : language);
+      const root = parser.parse(source).rootNode;
+      if (root.hasError || root.namedChildCount === 0)
+        throw new Error(`Parse failed: ${entry.name} ${variant ?? ''}`);
+    }
+  }
+}
+
 async function main() {
   if (process.argv.includes('--help')) {
     console.log(
@@ -163,20 +187,7 @@ async function main() {
       const binary = path.join(release, files[0]);
       built.push({ entry, binary, elf: inspectBinary(binary, entry) });
     }
-    // node-gyp-build prefers build/Release, so a rebuilt runtime is the one that
-    // parses here. It has no language of its own; use an unrepaired grammar.
-    const load = createRequire(path.join(work, 'package.json'));
-    const Parser = load('tree-sitter');
-    for (const { entry, binary } of built) {
-      const language = entry.name === 'tree-sitter' ? load('tree-sitter-python') : require(binary);
-      for (const [variant, source] of samples[entry.name]) {
-        const parser = new Parser();
-        parser.setLanguage(variant ? language[variant] : language);
-        const root = parser.parse(source).rootNode;
-        if (root.hasError || root.namedChildCount === 0)
-          throw new Error(`Parse failed: ${entry.name} ${variant ?? ''}`);
-      }
-    }
+    verifyBindings(work, built);
     const version = (command) =>
       execFileSync(command, ['--version'], { env: buildEnv, encoding: 'utf8' }).split('\n')[0];
     const toolchain = {
@@ -209,4 +220,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { buildEnvironment };
+module.exports = { buildEnvironment, verifyBindings };
