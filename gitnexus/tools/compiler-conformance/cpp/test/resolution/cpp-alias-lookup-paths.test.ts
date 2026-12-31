@@ -4589,12 +4589,15 @@ describe('C++ overloads sharing one declaration', () => {
   const result = useFixture('cpp-overloads-in-one-declaration', {
     'main.cpp': `int f(), f(int);
 int **g(), **g(int);
+int h(), **h(int);
 extern int counter, *p(int), &r(int, int), /* last */ q(char);
 static int s(), t(int);
 void f0() { f(); }
 void f1() { f(1); }
 void g0() { g(); }
 void g1() { g(1); }
+void h0() { h(); }
+void h1() { h(1); }
 void others() { p(1); r(1, 2); q('c'); t(1); }`,
   });
 
@@ -4605,6 +4608,8 @@ void others() { p(1); r(1, 2); q('c'); t(1); }`,
       ['f1', fn('f#1')],
       ['g0', fn('g#0')],
       ['g1', fn('g#1')],
+      ['h0', fn('h#0')],
+      ['h1', fn('h#1')],
       ['others', fn('p#1')],
       ['others', fn('q#1')],
       ['others', fn('r#2')],
@@ -4619,6 +4624,8 @@ void others() { p(1); r(1, 2); q('c'); t(1); }`,
       [fn('f#1~int'), 'int', false],
       [fn('g#0'), 'int**', false],
       [fn('g#1~int'), 'int**', false],
+      [fn('h#0'), 'int', false],
+      [fn('h#1~int'), 'int**', false],
       [fn('p#1~int'), 'int', false],
       [fn('q#1~char'), 'int', false],
       [fn('r#2~int,int'), 'int', false],
@@ -4717,6 +4724,109 @@ void call() { api::make(1).run(); }`,
     expect(callTargets(result())).toEqual([
       ['call', 'Function:main.cpp:make#1'],
       ['call', 'Method:main.cpp:api.Box.run#0'],
+    ]);
+  });
+});
+
+describe('C++ fixed member aliases of class templates in deduced arguments', () => {
+  const result = useFixture('cpp-fixed-member-alias-argument', {
+    'main.cpp': `struct Widget { void run(); };
+struct T {};
+template<class A, class B> struct Pair {};
+template<class T> struct Outer {
+  using Fixed = int;
+  using Own = T;
+  using Through = Own;
+  template<class U> struct Inner { using Enclosing = T; };
+  struct Part {};
+  using Held = Part;
+  using Listed = Pair<Part, int>;
+  using ByClass = typename Outer::Part;
+};
+namespace api {
+template<class R> R fixed(Pair<Outer<long>::Fixed, R>);
+template<class R> R own(Pair<Outer<long>::Own, R>);
+template<class R> R through(Pair<Outer<long>::Through, R>);
+template<class R> R enclosing(Pair<Outer<long>::Inner<char>::Enclosing, R>);
+template<class R> R held(Pair<Outer<long>::Held, R>);
+template<class R> R listed(Pair<Outer<long>::Listed, R>);
+template<class R> R byClass(Pair<Outer<long>::ByClass, R>);
+}
+void useFixed(Pair<int, Widget> p) { api::fixed(p).run(); }
+void badFixed(Pair<long, Widget> p) { api::fixed(p).run(); }
+void badOwn(Pair<T, Widget> p) { api::own(p).run(); }
+void badThrough(Pair<T, Widget> p) { api::through(p).run(); }
+void badEnclosing(Pair<T, Widget> p) { api::enclosing(p).run(); }
+void keepHeld(Pair<Outer<long>::Part, Widget> p) { api::held(p); }
+void keepListed(Pair<Pair<Outer<long>::Part, int>, Widget> p) { api::listed(p); }
+void keepByClass(Pair<Outer<long>::Part, Widget> p) { api::byClass(p); }`,
+  });
+
+  it('deduces through an independent alias and never binds a parameter to a global type', () => {
+    const run = 'Method:main.cpp:Widget.run#0';
+    const reached = callTargets(result()).filter(([, target]) => target === run);
+    expect(reached).toEqual([['useFixed', run]]);
+  });
+
+  it('keeps a candidate whose alias names a member of the enclosing instance', () => {
+    const kept = callTargets(result()).filter(([source]) => source.startsWith('keep'));
+    expect(kept).toEqual([
+      ['keepByClass', 'Function:main.cpp:byClass#1'],
+      ['keepHeld', 'Function:main.cpp:held#1'],
+      ['keepListed', 'Function:main.cpp:listed#1'],
+    ]);
+  });
+});
+
+describe('C++ character literals as explicit template arguments', () => {
+  const result = useFixture('cpp-prefixed-character-arguments', {
+    'main.cpp': `struct A { void run(); };
+struct B { void run(); };
+struct L {};
+struct u8 {};
+namespace ns {
+template<class T> A f();
+template<auto N> B f();
+}
+void plain() { ns::f<'x'>().run(); }
+void wide() { ns::f<L'x'>().run(); }
+void utf8() { ns::f<u8'x'>().run(); }
+void utf16() { ns::f<u'x'>().run(); }
+void utf32() { ns::f<U'x'>().run(); }`,
+  });
+
+  it('excludes the type template for every encoding prefix', () => {
+    const run = 'Method:main.cpp:B.run#0';
+    const reached = callTargets(result()).filter(([, target]) => target.includes('.run#'));
+    expect(reached).toEqual(
+      ['plain', 'utf16', 'utf32', 'utf8', 'wide'].map((caller) => [caller, run]),
+    );
+  });
+});
+
+describe('C++ specializations distinguished by a string literal', () => {
+  const result = useFixture('cpp-literal-scope-operator', {
+    'main.cpp': `namespace ns { struct Tag {}; }
+template<char C, class T> struct Box {};
+template<> struct Box<"::"[0], ns::Tag> { struct In { void run(); }; };
+template<> struct Box<"."[0], ns::Tag> { struct In { void run(); }; };
+void colons();
+void dot();
+void Box<"::"[0], ns::Tag>::In::run() { colons(); }
+void Box<"."[0], ns::Tag>::In::run() { dot(); }`,
+  });
+
+  it('keeps the nested members apart', () => {
+    const run = (literal: string) => `Method:main.cpp:Box<"${literal}"[0],ns.Tag>.In.run#0`;
+    const methods = [...result().graph.iterNodes()].filter((node) => node.label === 'Method');
+    expect(methods.map((node) => node.id).sort()).toEqual([run('.'), run('::')]);
+    const calls = getRelationships(result(), 'CALLS').map(({ rel, target }) => [
+      target,
+      rel.sourceId,
+    ]);
+    expect(calls.sort()).toEqual([
+      ['colons', run('::')],
+      ['dot', run('.')],
     ]);
   });
 });

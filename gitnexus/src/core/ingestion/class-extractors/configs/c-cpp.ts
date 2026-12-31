@@ -5,6 +5,7 @@ import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import type { ClassExtractionConfig } from '../../class-types.js';
 import { localIdentity } from '../../workers/callable-id.js';
 import { normalizeQualifiedName } from '../../utils/qualified-name.js';
+import { syntaxOffsets } from '../../utils/type-parameters.js';
 import {
   extractTemplateArguments,
   stripTemplateArguments,
@@ -112,13 +113,22 @@ export function cppTypedefOwner(node: SyntaxNode | null | undefined): SyntaxNode
 
 // Nested declarations and out-of-line definitions share the same enclosing
 // scope key. Keep words separate in template arguments, even as N::T becomes N.T.
+// A literal argument keeps its own ::, so Box<"::"[0]> differs from Box<"."[0]>.
 export function cppEnclosingTypeSegment(
   text: string,
   args: readonly string[] | undefined = extractTemplateArguments(text),
 ): string {
   if (!args) return normalizeQualifiedName(text);
   const name = stripTemplateArguments(text).trim();
-  return `${name}<${args.join(',').replaceAll('::', '.')}>`;
+  const written = args.join(',');
+  let segment = '';
+  let end = 0;
+  for (const i of syntaxOffsets(written)) {
+    if (i < end || !written.startsWith('::', i)) continue;
+    segment += written.slice(end, i) + '.';
+    end = i + 2;
+  }
+  return `${name}<${segment}${written.slice(end)}>`;
 }
 
 export const cppClassConfig: ClassExtractionConfig = {

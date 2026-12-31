@@ -53,7 +53,7 @@ import {
   normalizeCppTypeName,
 } from './interpret.js';
 import type { CppParameterKind } from './integer-literal.js';
-import type { CppParameterSlot } from './template-parameters.js';
+import { cppTemplateTokens, type CppParameterSlot } from './template-parameters.js';
 import {
   argumentTerms,
   registerPositionalClass,
@@ -2520,6 +2520,24 @@ export function resolveCppAliasReceivers(
   return replacements;
 }
 
+/** A nested class is a different type in each instance of its template, so an
+ * alias of it needs the enclosing arguments. Lookup of the target already
+ * rejects template parameters. */
+function namesTemplateMember(alias: SymbolDefinition, owner: SymbolDefinition, use: Use) {
+  const { scopes } = use.index;
+  const tokens = [...cppTemplateTokens(alias.declaredType ?? '')];
+  let member = false;
+  let scope = classScope(owner.nodeId, scopes);
+  while (scope?.kind === 'Class') {
+    const { bindings, ownedDefs, parent } = scope;
+    member ||= tokens.some(([token, bindable]) => bindable && bindings.has(token));
+    const type = ownedDefs.find((def) => isClassLike(def.type));
+    if (member && type?.typeParameters?.length) return true;
+    scope = parent ? scopes.scopeTree.getScope(parent) : undefined;
+  }
+  return false;
+}
+
 // A specialization can redeclare or omit the primary's nested class.
 function nestedArgumentMember(binding: AliasTarget, name: string, from: Scope, use: Use) {
   const owner = aliasSpecialization(binding, from, use, false)?.target;
@@ -2530,7 +2548,7 @@ function nestedArgumentMember(binding: AliasTarget, name: string, from: Scope, u
   if (!isAlias(member)) return member.nodeId;
   // A fixed alias has its own declaration scope. A dependent alias would
   // additionally require the enclosing class's parameter bindings.
-  if (!owner.typeParameters?.length) return member;
+  if (!namesTemplateMember(member, owner, use)) return member;
 }
 
 /** The base specifier, receiver declaration and written qualifier can each
