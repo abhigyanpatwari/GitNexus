@@ -1,8 +1,9 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { formatCompactQuery } from '../../src/cli/compact-query.js';
+import { resolveAnalyzeInstallPolicy } from '../../src/core/lbug/extension-loader.js';
 import { closeLbug, initLbug, loadFTSExtension } from '../../src/core/lbug/lbug-adapter.js';
 import { runFullAnalysis } from '../../src/core/run-analyze.js';
 import { LocalBackend } from '../../src/mcp/local/local-backend.js';
@@ -13,11 +14,13 @@ describe('compact query against indexed repositories', () => {
   let temp: Awaited<ReturnType<typeof createTempDir>>;
   let repo: string;
   let sibling: string;
+  let noFts: string;
   let ftsLoaded: boolean;
   const backend = new LocalBackend();
   const policyQuery = 'cold chain escalation';
   const mainPolicy = 'config/cold-chain-escalation.json';
   const releasePolicy = 'config/release-cold-chain-escalation.json';
+  const siblingPolicy = 'config/sibling-cold-chain-escalation.json';
 
   async function write(root: string, file: string, content: string) {
     const absolute = path.join(root, file);
@@ -37,7 +40,7 @@ describe('compact query against indexed repositories', () => {
     vi.stubEnv('GITNEXUS_LANG', 'en');
     await initLbug(path.join(root, 'fts-probe'));
     try {
-      ftsLoaded = await loadFTSExtension();
+      ftsLoaded = await loadFTSExtension(undefined, { policy: resolveAnalyzeInstallPolicy() });
       if (!ftsLoaded && process.env.GITNEXUS_REQUIRE_FTS === '1') {
         throw new Error('FTS is required for compact query integration tests');
       }
@@ -47,6 +50,7 @@ describe('compact query against indexed repositories', () => {
 
     repo = path.join(root, 'warehouse');
     sibling = path.join(root, 'sibling');
+    noFts = path.join(root, 'no-fts');
     const policy = JSON.stringify({ policy: policyQuery, threshold: 8, notify: 'supervisor' });
     await write(repo, mainPolicy, policy);
     await write(
@@ -69,6 +73,12 @@ describe('compact query against indexed repositories', () => {
       'docs/queue-buffer.md',
       '# Queue buffer\n\nThe queue can flush buffer data.\n',
     );
+    await write(repo, 'src/payments.ts', '\nexport function resolveInvoice() { return 1; }\n');
+    await write(
+      repo,
+      'src/resolve_invoice.ts',
+      "export function label() { return 'resolveInvoice'; }\n",
+    );
     await write(repo, '.gitnexusignore', '!**/*.test.ts\n');
     for (const carrier of [
       'alpine',
@@ -87,7 +97,12 @@ describe('compact query against indexed repositories', () => {
       );
     }
 
-    const options = { skipAgentsMd: true, skipSkills: true, skipFts: !ftsLoaded };
+    const options = {
+      skipAgentsMd: true,
+      skipSkills: true,
+      skipFts: !ftsLoaded,
+      workerPoolSize: 1,
+    };
     const callbacks = { onProgress() {} };
     initGitRepo(repo);
     execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: repo });
@@ -105,17 +120,43 @@ describe('compact query against indexed repositories', () => {
     await runFullAnalysis(repo, { ...options, branch: 'pinned-release' }, callbacks);
     execFileSync('git', ['checkout', '-q', branch], { cwd: repo });
 
-    await write(sibling, 'config/sibling-cold-chain-escalation.json', policy);
+    await write(sibling, siblingPolicy, policy);
     await write(sibling, 'src/sibling.ts', 'export function flushBuffer() { return 2; }\n');
     initGitRepo(sibling);
     execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: sibling });
     commitAll(sibling, 'sibling fixture');
-    await runFullAnalysis(sibling, { ...options, skipFts: true }, callbacks);
+    await runFullAnalysis(sibling, options, callbacks);
+
+    // Both sets sort before the wanted declarations and can fill the entire exact lookup.
+    await write(
+      noFts,
+      'src/caches.ts',
+      Array.from(
+        { length: 50 },
+        (_, i) =>
+          `export class Cache${i} { get() { return ${i}; } }\n` +
+          `export function payload${i}() { return { message: ${i} }; }\n`,
+      ).join(''),
+    );
+    await write(
+      noFts,
+      'src/service.ts',
+      'export function flushBuffer() { return 3; }\n' +
+        'export function zUnique() { return 4; }\n' +
+        'export function message() { return 5; }\n' +
+        'export const defaults = { message: 6 };\n',
+    );
+    initGitRepo(noFts);
+    execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: noFts });
+    commitAll(noFts, 'exact lookup fixture');
+    await runFullAnalysis(noFts, { ...options, skipFts: true }, callbacks);
     expect(await backend.init()).toBe(true);
   }, 180_000);
 
+  // Release native reader pools before the next checkout or branch is opened.
+  afterEach(() => backend.dispose());
+
   afterAll(async () => {
-    await backend.dispose();
     await closeLbug();
     vi.unstubAllEnvs();
     await temp?.cleanup();
@@ -124,9 +165,14 @@ describe('compact query against indexed repositories', () => {
   async function compact(query: string, branch?: string) {
     const { root, result } = await backend.queryCompact({ repo, branch, search_query: query });
     expect(result.error).toBeUndefined();
+    const lines = (limit: number) =>
+      formatCompactQuery(result, root, limit, repo, query).split('\n');
     return {
       result,
-      output: (limit: number) => formatCompactQuery(result, root, limit, repo, query),
+      lines,
+      // Branch and provenance notices precede the file pointers and do not count against the cap.
+      pointers: (limit: number) =>
+        lines(limit).filter((line) => /^(?:config|docs|src)[/\\]/.test(line)),
     };
   }
 
@@ -138,17 +184,31 @@ describe('compact query against indexed repositories', () => {
     expect(
       [...stock.process_symbols, ...stock.definitions].map((hit) => hit.filePath),
     ).not.toContain(mainPolicy);
-    const { result, output } = await compact(policyQuery);
+    const { result, pointers } = await compact(policyQuery);
     expect(result.definitions).toEqual(stock.definitions);
     expect(result.process_symbols).toEqual(stock.process_symbols);
     expect(result.compactCandidates?.filePaths).toContain(mainPolicy);
-    expect(output(1)).toBe(path.normalize(mainPolicy));
-    expect(output(5).split('\n')[0]).toBe(output(1));
+    expect(pointers(1)).toEqual([path.normalize(mainPolicy)]);
+    expect(pointers(5)[0]).toBe(pointers(1)[0]);
+  });
+
+  it('ranks an exact definition ahead of a matching filename that only mentions it', async (ctx) => {
+    if (!ftsLoaded) ctx.skip('FTS unavailable');
+    const { result, pointers } = await compact('resolveInvoice');
+    expect(result.compactCandidates?.filePaths).toContain('src/resolve_invoice.ts');
+    expect(result.compactCandidates?.exactSymbols).toEqual([
+      expect.objectContaining({
+        name: 'resolveInvoice',
+        filePath: 'src/payments.ts',
+        startLine: 1,
+      }),
+    ]);
+    expect(pointers(1)).toEqual([path.normalize('src/payments.ts') + ':2 resolveInvoice']);
   });
 
   it('ranks colliding and compound symbols, and respects documentation and test intent', async (ctx) => {
     if (!ftsLoaded) ctx.skip('FTS unavailable');
-    const { result, output } = await compact('queue flushBuffer');
+    const { result, pointers } = await compact('queue flushBuffer');
     expect(result.compactCandidates?.exactSymbols).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -163,28 +223,33 @@ describe('compact query against indexed repositories', () => {
         }),
       ]),
     );
-    expect(output(1)).toBe(path.normalize('src/queue/worker.ts') + ':1 flushBuffer');
-    expect((await compact('queue flush buffer')).output(1)).toBe(output(1));
-    expect((await compact('queue flush buffer docs')).output(1)).toContain(
+    expect(pointers(1)).toEqual([path.normalize('src/queue/worker.ts') + ':1 flushBuffer']);
+    expect((await compact('queue flush buffer')).pointers(1)).toEqual(pointers(1));
+    expect((await compact('queue flush buffer docs')).pointers(1)[0]).toContain(
       path.normalize('docs/queue-buffer.md'),
     );
-    expect((await compact('queue flush buffer tests')).output(1)).toContain(
+    expect((await compact('queue flush buffer tests')).pointers(1)[0]).toContain(
       path.normalize('src/queue/buffer.test.ts'),
     );
   });
 
-  it('keeps both supplemental searches on the selected branch', async (ctx) => {
+  it('keeps File FTS hits on the selected branch even with a searchable sibling', async (ctx) => {
     if (!ftsLoaded) ctx.skip('FTS unavailable');
+    const control = await backend.queryCompact({ repo: sibling, search_query: policyQuery });
+    expect(control.result.compactCandidates?.filePaths).toContain(siblingPolicy);
     const { result } = await compact(policyQuery, 'pinned-release');
     expect(result.staleness).toMatchObject({ branch: 'pinned-release' });
     expect(result.compactCandidates?.filePaths).toContain(releasePolicy);
     expect(result.compactCandidates?.filePaths).not.toContain(mainPolicy);
-    expect(result.compactCandidates?.filePaths).not.toContain(
-      'config/sibling-cold-chain-escalation.json',
-    );
+    expect(result.compactCandidates?.filePaths).not.toContain(siblingPolicy);
+  });
 
-    const exact = (await compact('flushBuffer', 'pinned-release')).result.compactCandidates
-      ?.exactSymbols;
+  it('labels a release-only exact hit while the checkout is on the original branch', async () => {
+    await expect(fs.access(path.join(repo, 'src/release.ts'))).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+    const { result, lines } = await compact('flushBuffer', 'pinned-release');
+    const exact = result.compactCandidates?.exactSymbols;
     expect(exact).toContainEqual(
       expect.objectContaining({ filePath: 'src/release.ts', startLine: 1 }),
     );
@@ -194,18 +259,54 @@ describe('compact query against indexed repositories', () => {
         (hit) => hit.filePath,
       ),
     ).not.toContain('src/release.ts');
+    expect(lines(5)).toContain(path.normalize('src/release.ts') + ':2 flushBuffer');
+    expect(lines(5)).toContain('Indexed branch: pinned-release');
+  });
+
+  it('retains a rarer identifier in either order when one name can fill the lookup', async () => {
+    const methods = await backend.executeCypher(
+      noFts,
+      "MATCH (m:Method {name: 'get'}) RETURN m.id",
+    );
+    expect(methods).toHaveLength(50);
+    for (const query of ['get zUnique', 'zUnique get']) {
+      const { result } = await backend.queryCompact({ repo: noFts, search_query: query });
+      const exact = result.compactCandidates?.exactSymbols;
+      expect(exact?.length).toBeLessThanOrEqual(50);
+      expect(exact).toContainEqual(expect.objectContaining({ name: 'get', type: 'Method' }));
+      expect(exact).toContainEqual(
+        expect.objectContaining({ name: 'zUnique', filePath: 'src/service.ts', startLine: 1 }),
+      );
+    }
+  });
+
+  it('filters anonymous return keys before the cap and keeps declared properties and functions', async () => {
+    const details = await backend.executeCypher(
+      noFts,
+      "MATCH (p:Property {name: 'message'}) WHERE p.isDetail = true RETURN p.id",
+    );
+    expect(details).toHaveLength(50);
+    const { result } = await backend.queryCompact({ repo: noFts, search_query: 'message' });
+    const exact = result.compactCandidates?.exactSymbols;
+    expect(exact).toHaveLength(2);
+    expect(exact).toContainEqual(
+      expect.objectContaining({ type: 'Function', filePath: 'src/service.ts', startLine: 2 }),
+    );
+    expect(exact).toContainEqual(
+      expect.objectContaining({ type: 'Property', filePath: 'src/service.ts', startLine: 3 }),
+    );
   });
 
   it('retains the FTS warning while recovering an exact identifier in the selected repository', async () => {
     const query = 'flushBuffer';
-    const { root, result } = await backend.queryCompact({ repo: sibling, search_query: query });
+    const { root, result } = await backend.queryCompact({ repo: noFts, search_query: query });
     expect(result.warning).toContain('FTS disabled for this index');
     expect(result.compactCandidates?.filePaths).toEqual([]);
     expect(result.compactCandidates?.exactSymbols).toEqual([
-      expect.objectContaining({ filePath: 'src/sibling.ts', startLine: 0 }),
+      expect.objectContaining({ filePath: 'src/service.ts', startLine: 0 }),
     ]);
-    expect(formatCompactQuery(result, root, 1, sibling, query)).toContain(
-      path.normalize('src/sibling.ts') + ':1 flushBuffer',
+    expect(formatCompactQuery(result, root, 1, noFts, query)).toContain(
+      path.normalize('src/service.ts') + ':1 flushBuffer',
     );
   });
 });

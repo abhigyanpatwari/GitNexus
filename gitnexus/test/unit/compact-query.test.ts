@@ -28,7 +28,10 @@ describe('compact query pointers', () => {
 
   it('can rank a file found only in the lexical results first', () => {
     const result = {
-      definitions: [{ filePath: 'src/carrier.ts', name: 'buildAlert', startLine: 5 }],
+      definitions: [
+        { filePath: 'src/carrier.ts', name: 'buildAlert', startLine: 5 },
+        { filePath: 'docs/guide.md', name: 'cold chain escalation', startLine: 7 },
+      ],
       compactCandidates: {
         filePaths: ['src/carrier.ts', 'config/cold-chain-escalation.json'],
         symbols: [],
@@ -40,10 +43,24 @@ describe('compact query pointers', () => {
     );
   });
 
-  it('merges graph and display coordinates before choosing a compound identifier pointer', () => {
+  it('counts a path shared by both lexical lists only once and retains merged-only paths', () => {
+    const result = {
+      compactCandidates: {
+        filePaths: ['first.ts', 'shared.ts'],
+        mergedFilePaths: ['first.ts', 'shared.ts', 'extra.ts'],
+        symbols: [],
+        exactSymbols: [],
+      },
+    };
+    expect(formatCompactQuery(result, root, 3, root)).toBe('first.ts\nshared.ts\nextra.ts');
+    result.compactCandidates.mergedFilePaths = ['shared.ts', 'extra.ts'];
+    expect(formatCompactQuery(result, root, 1, root)).toBe('first.ts');
+  });
+
+  it('merges graph and display coordinates to break a tie between same-name declarations', () => {
     const result = {
       process_symbols: [
-        { filePath: 'queue.ts', name: 'flushBuffered', startLine: 4 },
+        { filePath: 'queue.ts', name: 'flushBuffer', startLine: 4 },
         { filePath: 'queue.ts', name: 'flushBuffer', startLine: 1 },
       ],
       compactCandidates: {
@@ -52,9 +69,51 @@ describe('compact query pointers', () => {
         exactSymbols: [],
       },
     };
-    expect(formatCompactQuery(result, root, 5, root, 'flush buffer')).toBe(
-      'queue.ts:1 flushBuffer',
+    const pointer = () => formatCompactQuery(result, root, 1, root, 'flush buffer');
+    expect(pointer()).toBe('queue.ts:1 flushBuffer');
+    result.compactCandidates.symbols = [];
+    expect(pointer()).toBe('queue.ts:4 flushBuffer');
+  });
+
+  it('prefers a valid exact declaration over a semantic chunk for the same node', () => {
+    const hit = { id: 'fn', name: 'flushBuffer', filePath: 'queue.ts' };
+    const result = {
+      definitions: [{ ...hit, startLine: 41 }],
+      compactCandidates: {
+        filePaths: [],
+        symbols: [{ ...hit, startLine: 40 }],
+        exactSymbols: [{ ...hit, startLine: 0 }],
+      },
+    };
+    const pointer = () => formatCompactQuery(result, root, 1, root, hit.name);
+    expect(pointer()).toBe('queue.ts:1 flushBuffer');
+    result.compactCandidates.exactSymbols[0].startLine = -1;
+    expect(pointer()).toBe('queue.ts:41 flushBuffer');
+  });
+
+  it('ranks the exact whole identifier above a filename that covers the same terms', () => {
+    const result = {
+      compactCandidates: {
+        filePaths: ['resolve_invoice.ts'],
+        symbols: [],
+        exactSymbols: [{ filePath: 'payments.ts', name: 'resolveInvoice', startLine: 2 }],
+      },
+    };
+    expect(formatCompactQuery(result, root, 1, root, 'resolveInvoice')).toBe(
+      'payments.ts:3 resolveInvoice',
     );
+  });
+
+  it('keeps symbol punctuation and bare fallbacks separate from prose delimiters', () => {
+    expect(compactQueryIdentifiers('(~Vec), operator==. parse_JSON(input)')).toEqual([
+      '~Vec',
+      'Vec',
+      'operator==',
+      'operator',
+      'parse_JSON',
+      'input',
+    ]);
+    expect(compactQueryIdentifiers('left==right format=2')).toEqual(['left', 'right', 'format']);
   });
 
   it('bounds and deduplicates raw identifiers without splitting compound names', () => {
@@ -79,9 +138,24 @@ describe('compact query pointers', () => {
 
   it('localizes partial and empty previews in Simplified Chinese', () => {
     vi.stubEnv('GITNEXUS_LANG', 'zh-CN');
-    expect(formatCompactQuery({ partial: true }, root, 5, root)).toBe(
-      '结果不完整\n未找到文件位置。',
+    expect(formatCompactQuery({ partial: true, indexedBranch: 'release' }, root, 5, root)).toBe(
+      '索引分支：release\n结果不完整\n未找到文件位置。',
     );
+  });
+
+  it('escapes pinned branch and unverified provenance, omitting verified receipts', () => {
+    const graph_integrity = { status: 'unverified', note: 'Missing\nreceipt\u2028' };
+    expect(
+      formatCompactQuery({ ...fixture, indexedBranch: 'r\u2029', graph_integrity }, root, 1, root),
+    ).toBe('Indexed branch: r\\u2029\n"Missing\\nreceipt\\u2028"\nframe.ts:1 FrameReader');
+    expect(
+      formatCompactQuery(
+        { ...fixture, graph_integrity: { ...graph_integrity, status: 'verified' } },
+        root,
+        1,
+        root,
+      ),
+    ).toBe('frame.ts:1 FrameReader');
   });
 
   it('collects no files at a zero cap even when called directly', () => {

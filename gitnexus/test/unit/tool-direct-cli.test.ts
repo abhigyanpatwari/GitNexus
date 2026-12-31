@@ -118,6 +118,13 @@ describe('direct CLI tool commands', () => {
       >;
       await tool[command](...args, { repo: '.', cycles: true });
       expect(callToolMock.mock.calls[0][1]).toMatchObject({ repo: '/work/shop' });
+      if (command === 'queryCommand') {
+        queryCompactMock.mockResolvedValueOnce({ root: '/work/shop', result: {} });
+        await tool[command](...args, { repo: '.', compact: true });
+        expect(queryCompactMock).toHaveBeenCalledWith(
+          expect.objectContaining({ repo: '/work/shop' }),
+        );
+      }
     } finally {
       vi.doUnmock('../../src/cli/repo-option.js');
     }
@@ -330,8 +337,11 @@ describe('direct CLI tool commands', () => {
     await queryCommand('buffer', { repo, branch: 'dev' });
     expect(JSON.parse(writeSyncMock.mock.calls[0][1])).toEqual(payload);
     expect(queryCompactMock).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(1);
     process.exitCode = undefined;
     await queryCommand('buffer', { repo: 'example', branch: 'dev', compact: true, limit: '1' });
+    expect(process.exitCode).toBe(1);
+    process.exitCode = undefined;
     await queryCommand('buffer', { repo: 'example', branch: 'dev', compact: true, limit: '20' });
     expect(queryCompactMock).toHaveBeenCalledWith({
       search_query: 'buffer',

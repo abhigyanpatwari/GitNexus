@@ -79,6 +79,112 @@ function makeBackend(ftsUsed = true, nonBenignErrors?: string[]) {
 const runQuery = (b: any, params: any = { query: 'x' }) =>
   (b.backend as any).query(b.repoHandle, params);
 
+describe('compact query: supplemental lookups', () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it('keeps the branch, warning and hits when only exact lookup fails', async () => {
+    const { backend, repoHandle } = makeBackend(false);
+    const release = { ...repoHandle, branch: 'release', lbugPath: '/tmp/release/lbug' };
+    const select = vi.spyOn(backend, 'selectToolRepository').mockResolvedValue(release);
+    Object.assign(backend, { stalenessForTool: vi.fn().mockResolvedValue(undefined) });
+    executeParameterizedMock.mockImplementation(async (_repo, _cypher, { names }) => {
+      if (names) throw new Error('exact lookup timed out');
+      return [];
+    });
+    const params = { repo: repoHandle.name, branch: release.branch, search_query: 'x' };
+    const { result } = await backend.queryCompact(params);
+
+    expect(select).toHaveBeenCalledTimes(1);
+    expect(executeParameterizedMock).toHaveBeenCalledWith(release.lbugPath, expect.any(String), {
+      names: ['x'],
+    });
+    expect(result.indexedBranch).toBe('release');
+    expect(result.partial).toBe(true);
+    expect(result.warning).toContain('FTS indexes missing');
+    expect(result.warning).toContain('identifier lookup failed');
+    expect(result.compactCandidates?.exactSymbols).toEqual([]);
+    expect(result.definitions).toContainEqual(expect.objectContaining({ id: 'func:x' }));
+
+    executeParameterizedMock.mockClear();
+    const stock = await backend.callTool('query', params);
+    expect(stock.definitions).toEqual(result.definitions);
+    expect(stock).not.toHaveProperty('compactCandidates');
+    expect(stock).not.toHaveProperty('indexedBranch');
+    expect(stock.warning).not.toContain('identifier lookup failed');
+    expect(executeParameterizedMock.mock.calls.some(([, , params]) => params.names)).toBe(false);
+  });
+
+  it.each(['succeeds', 'fails'])('keeps each name when recovery %s', async (status) => {
+    const b = makeBackend();
+    const rows = Array.from({ length: 50 }, (_, i) => ({
+      id: 'func:' + i,
+      name: i === 49 ? 'set' : 'get',
+      type: 'Function',
+      filePath: i + '.ts',
+      startLine: 0,
+    }));
+    const unique = { ...rows[0], id: 'func:50', name: 'zUnique', filePath: '50.ts' };
+    const lookups: string[][] = [];
+    executeParameterizedMock.mockImplementation(async (_repo, _cypher, { names }) => {
+      if (!names) return [];
+      lookups.push(names);
+      if (lookups.length === 1) return rows;
+      if (status === 'fails') throw new Error('recovery timed out');
+      return [unique];
+    });
+    vi.spyOn(b.backend, 'selectToolRepository').mockResolvedValue(b.repoHandle);
+    const { result } = await b.backend.queryCompact({ search_query: 'get set zUnique' });
+
+    expect(lookups).toEqual([['get', 'set', 'zUnique'], ['zUnique']]);
+    const hits = result.compactCandidates.exactSymbols;
+    if (status === 'fails') {
+      expect(hits).toEqual(rows);
+      expect(result.partial).toBe(true);
+      expect(result.warning).toContain('identifier lookup failed');
+    } else {
+      expect(hits).toHaveLength(50);
+      expect(hits).toEqual(expect.arrayContaining([rows[0], rows[49], unique]));
+      expect(result.partial).toBeUndefined();
+    }
+  });
+
+  it('retains the first 50 merged paths before symbol expansion in the same FTS pass', async () => {
+    const b = makeBackend();
+    // Restore the real keyword search, mocking only the underlying FTS rows.
+    delete b.backend['bm25Search'];
+    vi.spyOn(b.backend, 'selectToolRepository').mockResolvedValue(b.repoHandle);
+    const paths = Array.from({ length: 51 }, (_, i) => i + '.ts');
+    const search = await import('../../src/core/search/bm25-index.js');
+    const spy = vi.spyOn(search, 'searchFTSFromLbug').mockResolvedValue({
+      ftsAvailable: true,
+      filePaths: ['raw.json'],
+      results: paths.map((filePath, rank) => ({ filePath, rank, score: 100 - rank })),
+    });
+    executeParameterizedMock.mockImplementation(async (_repo, _cypher, { filePath }) =>
+      filePath
+        ? [0, 1, 2].map((i) => ({
+            id: filePath + ':' + i,
+            name: 'x',
+            type: 'Function',
+            filePath,
+            startLine: i,
+          }))
+        : [],
+    );
+    try {
+      const {
+        result: { compactCandidates },
+      } = await b.backend.queryCompact({ search_query: 'x' });
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(compactCandidates.filePaths).toEqual(['raw.json']);
+      expect(compactCandidates.mergedFilePaths).toEqual(paths.slice(0, 50));
+      expect(compactCandidates.symbols.map((hit) => hit.filePath)).not.toContain(paths[17]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
 describe('query: degraded-enrichment signal', () => {
   beforeEach(() => vi.clearAllMocks());
   afterEach(() => vi.unstubAllEnvs());

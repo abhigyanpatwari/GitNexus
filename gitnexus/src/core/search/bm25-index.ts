@@ -64,6 +64,13 @@ export interface FTSSearchResponse {
   missingIndexes?: string[];
 }
 
+interface FTSHit {
+  filePath: string;
+  name?: string;
+  score: number;
+  nodeId: string;
+}
+
 /**
  * Optional-field shape rather than a discriminated union: this project builds
  * with `strict: false` (no `strictNullChecks`), under which TypeScript's
@@ -72,13 +79,6 @@ export interface FTSSearchResponse {
  * fails under `strict: false`). `rows` present means success; `rows` absent
  * means failure, with `benign`/`message` describing why.
  */
-interface FTSHit {
-  filePath: string;
-  name?: string;
-  score: number;
-  nodeId: string;
-}
-
 interface FTSQueryOutcome {
   rows?: FTSHit[];
   benign?: boolean;
@@ -166,6 +166,7 @@ export const searchFTSFromLbug = async (
       ? applyCjkSegmentationIfEnabled(query)
       : query,
   );
+  const tableLimit = (table: string) => (table === 'File' ? Math.max(limit, filePathLimit) : limit);
   const resultsByIndex = new Map<string, FTSHit[]>();
   let queriesSucceeded = 0;
   let allTablesEmpty = false;
@@ -199,7 +200,13 @@ export const searchFTSFromLbug = async (
 
     for (const { table, indexName } of FTS_INDEXES) {
       if (emptyTables.has(table)) continue;
-      const outcome = await queryFTSViaExecutor(executor, table, indexName, searchQuery, limit);
+      const outcome = await queryFTSViaExecutor(
+        executor,
+        table,
+        indexName,
+        searchQuery,
+        tableLimit(table),
+      );
       if (outcome.rows) {
         queriesSucceeded++;
         resultsByIndex.set(table, outcome.rows);
@@ -218,7 +225,14 @@ export const searchFTSFromLbug = async (
     for (const { table, indexName } of FTS_INDEXES) {
       if (emptyTables.has(table)) continue;
       try {
-        const result = await queryFTS(table, indexName, searchQuery, limit, false, 'throw');
+        const result = await queryFTS(
+          table,
+          indexName,
+          searchQuery,
+          tableLimit(table),
+          false,
+          'throw',
+        );
         queriesSucceeded++;
         resultsByIndex.set(table, result);
       } catch (e) {
@@ -246,7 +260,10 @@ export const searchFTSFromLbug = async (
     }
   };
 
-  for (const results of resultsByIndex.values()) addResults(results);
+  // Extra File rows supply compact pointers only. Keep stock aggregation unchanged.
+  for (const [table, results] of resultsByIndex) {
+    addResults(table === 'File' && filePathLimit > limit ? results.slice(0, limit) : results);
+  }
 
   // Sum the top-3 highest-scoring nodes per file and collect their nodeIds.
   // Summing all nodes naively inflates scores for files with many mediocre
