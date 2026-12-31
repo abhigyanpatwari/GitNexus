@@ -18,7 +18,12 @@ import {
   formatIndexStatusCell,
   type GroupRepoIndexRow,
 } from '../../../src/cli/group-status-format.js';
-import type { ContractRegistry, StoredContract, CrossLink } from '../../../src/core/group/types.js';
+import type {
+  ContractRegistry,
+  ContractType,
+  StoredContract,
+  CrossLink,
+} from '../../../src/core/group/types.js';
 
 function makeTmpGroup(): { tmpDir: string; groupDir: string; cleanup: () => void } {
   const tmpDir = path.join(os.tmpdir(), `gitnexus-svc-${Date.now()}`);
@@ -65,7 +70,7 @@ function makePort(overrides: Partial<GroupToolPort> = {}): GroupToolPort {
 function makeContract(id: string, role: 'provider' | 'consumer', repo: string): StoredContract {
   return {
     contractId: id,
-    type: 'http',
+    type: id.slice(0, id.indexOf('::')) as ContractType,
     role,
     symbolUid: `uid-${repo}-${id}`,
     symbolRef: { filePath: `src/${repo}.ts`, name: `fn-${id}` },
@@ -276,6 +281,42 @@ describe('GroupService', () => {
           contracts: StoredContract[];
         };
         expect(result.contracts).toEqual(unlinked);
+      } finally {
+        vi.unstubAllEnvs();
+        cleanup();
+      }
+    });
+
+    it('test_groupContracts_unmatchedOnly_compares_contracts_per_service', async () => {
+      const { groupDir, cleanup, tmpDir } = makeTmpGroup();
+      try {
+        vi.stubEnv('GITNEXUS_HOME', tmpDir);
+        // One repo with three services. A service does not link to itself, so
+        // service a's own provider and service b's own consumer stay unlinked.
+        const at = (service: string, id: string, role: 'provider' | 'consumer') => ({
+          ...makeContract(id, role, 'app/mono'),
+          service,
+        });
+        const users = [
+          at('services/a', 'http::GET::/users', 'consumer'),
+          at('services/b', 'http::*::/users', 'provider'),
+        ];
+        const ownProvider = at('services/a', 'http::*::/users', 'provider');
+        const orders = [
+          at('services/c', 'http::GET::/orders', 'consumer'),
+          at('services/b', 'http::*::/orders', 'provider'),
+        ];
+        const ownConsumer = at('services/b', 'http::GET::/orders', 'consumer');
+        const contracts = [...users, ownProvider, ...orders, ownConsumer];
+        const { matched } = runExactMatch(contracts);
+        expect(matched).toHaveLength(2);
+        await writeContractRegistry(groupDir, makeRegistry(contracts, matched));
+
+        const svc = new GroupService(makePort());
+        const result = (await svc.groupContracts({ name: 'test-group', unmatchedOnly: true })) as {
+          contracts: StoredContract[];
+        };
+        expect(result.contracts).toEqual([ownProvider, ownConsumer]);
       } finally {
         vi.unstubAllEnvs();
         cleanup();

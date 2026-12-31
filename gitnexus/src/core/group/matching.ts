@@ -300,28 +300,42 @@ export function runExactMatch(
  * The contracts at both ends of `links`. A link carries only the id of its
  * consumer, and the provider's can differ (`http::GET::/users` links to
  * `http::*::/users`), so providers are looked up with the rules that matched
- * them. A service wildcard says that the service is used, not which method, so
- * it covers no method-level provider: `SyncResult.unmatched` keeps those too.
+ * them. Both ends are compared per repo and service, because matching skips
+ * providers in the consumer's own service. A service wildcard says that the
+ * service is used, not which method, so it covers no method-level provider:
+ * `SyncResult.unmatched` keeps those too.
  */
 export function findLinkedContracts(
   contracts: StoredContract[],
   links: CrossLink[],
 ): Set<StoredContract> {
-  const linkedConsumers = new Set(links.map((l) => `${l.from.repo}::${l.contractId}`));
-  const linked = new Set(
-    contracts.filter(
-      (c) => c.role === 'consumer' && linkedConsumers.has(`${c.repo}::${c.contractId}`),
-    ),
-  );
-  const providerIndexes = new Map<string, Map<string, StoredContract[]>>();
-  for (const { to, contractId } of links) {
-    let index = providerIndexes.get(to.repo);
-    if (!index) {
-      index = buildProviderIndex(contracts.filter((c) => c.repo === to.repo));
-      providerIndexes.set(to.repo, index);
+  const scopeOf = (end: { repo: string; service?: string }) => `${end.repo}\0${end.service ?? ''}`;
+  const linkedConsumers = new Set<string>();
+  // Sets, because every consumer of a shared topic has a link to every provider.
+  const idsByProviderScope = new Map<string, Set<string>>();
+  for (const { from, to, contractId } of links) {
+    linkedConsumers.add(`${scopeOf(from)}\0${contractId}`);
+    const ids = idsByProviderScope.get(scopeOf(to)) ?? new Set();
+    idsByProviderScope.set(scopeOf(to), ids.add(contractId));
+  }
+
+  const linked = new Set<StoredContract>();
+  const providersByScope = new Map<string, StoredContract[]>();
+  for (const contract of contracts) {
+    const scope = scopeOf(contract);
+    if (contract.role === 'provider') {
+      const providers = providersByScope.get(scope);
+      if (providers) providers.push(contract);
+      else providersByScope.set(scope, [contract]);
+    } else if (linkedConsumers.has(`${scope}\0${contract.contractId}`)) {
+      linked.add(contract);
     }
-    for (const key of findMatchingKeys(contractId, index))
-      for (const provider of index.get(key) ?? []) linked.add(provider);
+  }
+  for (const [scope, ids] of idsByProviderScope) {
+    const index = buildProviderIndex(providersByScope.get(scope) ?? []);
+    for (const id of ids)
+      for (const key of findMatchingKeys(id, index))
+        for (const provider of index.get(key) ?? []) linked.add(provider);
   }
   return linked;
 }
