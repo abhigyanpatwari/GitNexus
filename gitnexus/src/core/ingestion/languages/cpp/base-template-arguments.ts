@@ -19,6 +19,7 @@ import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
 import type { CppTemplateFacts } from './template-parameters.js';
 import {
   canUnifyTermSequence,
+  canonicalCppTypeTerm,
   matchCppSpecializationTerms,
   parseCppTypeTerm,
   specializationPatterns,
@@ -53,7 +54,7 @@ interface Argument {
   readonly isValue?: true;
 }
 export type ArgumentList = readonly (Argument | undefined)[];
-export type ArgumentShapes = Map<string, { name: string; args: ArgumentList }>;
+export type ArgumentShapes = Map<string, { name: string; args: ArgumentList; member?: string }>;
 type Term = CppTypeTerm | { readonly kind: 'constant'; readonly text: string };
 const VALUE_ARGUMENT = /^(?:[+-]?\d|'|(?:true|false|nullptr)$|sizeof\()/;
 // One lookup can alternate between defaults and aliases in incomplete code.
@@ -160,15 +161,15 @@ export function templateArgumentKeys(
   let remaining = MAX_DECLARATION_EXPANSIONS;
   const positional = positionalClasses.get(scopes);
 
-  function compound(name: string, args: ArgumentList): Argument | undefined {
+  function compound(name: string, args: ArgumentList, member?: string): Argument | undefined {
     if (args.includes(undefined)) return;
     compounds ??= new Map();
-    const key = JSON.stringify([name, args]);
+    const key = JSON.stringify([name, args, member]);
     let id = compounds.get(key);
     if (!id) {
       id = '#' + compounds.size;
       compounds.set(key, id);
-      shapes?.set(id, { name, args });
+      shapes?.set(id, { name, args, member });
     }
     return { id, cv: 'none' };
   }
@@ -241,7 +242,7 @@ export function templateArgumentKeys(
       expanding.add(instance.id);
       const member = resolveName(term.name, at, { target: owner, applied });
       expanding.delete(instance.id);
-      if (typeof member === 'string') return compound(member, [instance]);
+      if (typeof member === 'string') return compound(member, [instance], term.name);
       if (member) return aliasArgument(member);
     }
     // A factory result can mix names from different scopes at any depth.
@@ -427,7 +428,7 @@ export function sameDeducedType(
 export function argumentTerms(
   args: ArgumentList,
   shapes: ArgumentShapes,
-  nameOf: (id: string) => string = (id) => id,
+  nameOf?: (id: string) => string,
 ) {
   let remaining = MAX_DECLARATION_EXPANSIONS;
   function term(arg: Argument): CppTypeTerm | undefined {
@@ -440,8 +441,17 @@ export function argumentTerms(
     const cv = new Set<CvFlag>();
     if (arg.cv.includes('const')) cv.add('const');
     if (arg.cv.includes('volatile')) cv.add('volatile');
-    if (!shape) return { kind: 'named', name: nameOf(arg.id), qualifier: '', cv };
+    if (!shape) return { kind: 'named', name: nameOf?.(arg.id) ?? arg.id, qualifier: '', cv };
     const first = shape.args[0];
+    if (first && shape.member) {
+      // A nested class is one type for deduction. Only expand the owner when
+      // a caller requests a spelling, e.g. Outer<int>::X, never X<Outer<int>>.
+      if (!nameOf) return { kind: 'named', name: arg.id, qualifier: '', cv };
+      const owner = term(first);
+      return (
+        owner && { kind: 'named', name: shape.member, qualifier: canonicalCppTypeTerm(owner), cv }
+      );
+    }
     if (first && shape.name === '[]') {
       const element = term({ id: first.id, cv: arg.cv });
       return element && { kind: 'array', element, bound: shape.args[1]?.id ?? null };
@@ -451,7 +461,15 @@ export function argumentTerms(
       return pointee && { kind: 'pointer', pointee, cv };
     }
     const nested = list(shape.args);
-    return nested && { kind: 'app', name: nameOf(shape.name), qualifier: '', args: nested, cv };
+    return (
+      nested && {
+        kind: 'app',
+        name: nameOf?.(shape.name) ?? shape.name,
+        qualifier: '',
+        args: nested,
+        cv,
+      }
+    );
   }
   function list(items: ArgumentList): CppTypeTerm[] | undefined {
     const terms: CppTypeTerm[] = [];

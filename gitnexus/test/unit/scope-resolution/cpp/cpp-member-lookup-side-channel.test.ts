@@ -95,6 +95,52 @@ namespace { template<class U, class B> struct X {}; }`,
     });
   });
 
+  it('keeps unrelated worker facts when a forward default needs lexical lookup', () => {
+    const file = 'unsupported-default.cpp';
+    extractParsedFile(
+      cppProvider,
+      `struct Widget {};
+template<class T = Widget> struct Box;
+template<class U> struct Box {};
+struct Base { void read(); };
+struct Child : Base { using Base::read; friend struct Peer; };`,
+      file,
+    );
+    const facts = collectCppMemberLookupSideChannel(file);
+    const body = facts.typeNames?.find((entry) => entry.name === 'Box' && entry.startLine === 3);
+    expect(body?.templateArity).toBe(1);
+    expect(body?.requiredTemplateArity).toBeUndefined();
+    expect(facts.memberUsings).toHaveLength(1);
+    expect(facts.baseEdges).toHaveLength(1);
+    expect(facts.classFriends).toHaveLength(1);
+    clearCppMemberLookupState();
+    applyCppMemberLookupSideChannel(file, structuredClone(facts));
+    expect(collectCppMemberLookupSideChannel(file)).toEqual(facts);
+  });
+
+  it.each(['42', '-7', '0x2aU', 'true', "'x'", 'nullptr'])(
+    'retains a non-type default of %s on the completed class',
+    (value) => {
+      const file = 'forward-value.cpp';
+      extractParsedFile(
+        cppProvider,
+        `template<auto N = ${value}, class T = int> struct Box;
+template<auto M, class U> struct Box {};`,
+        file,
+      );
+      const body = collectCppMemberLookupSideChannel(file).typeNames?.find(
+        (entry) => entry.name === 'Box' && entry.startLine === 2,
+      );
+      expect(body).toMatchObject({
+        requiredTemplateArity: 0,
+        parameterSlots: [
+          { name: 'M', defaultType: value },
+          { name: 'U', defaultType: 'int' },
+        ],
+      });
+    },
+  );
+
   it('preserves source text and offsets after a commented macro pragma', () => {
     const source = [
       'const char* message = R"(#pragma pop_macro(/* text */ "FLAG"))";',
@@ -536,6 +582,7 @@ int many();`;
     [{ name: 'X', startLine: 1, startCol: 0, templateArity: '1' }],
     [{ name: 'X', startLine: 1, startCol: 0, requiredTemplateArity: 0 }],
     [{ name: 'X', startLine: 1, startCol: 0, templateArity: 1, requiredTemplateArity: -1 }],
+    [{ name: 'X', startLine: 1, startCol: 0, templateArity: 1, requiredTemplateArity: 1 }],
     [{ name: 'X', startLine: 1, startCol: 0, templateArity: 2, requiredTemplateArity: 3 }],
     [{ name: 'X', startLine: 1, startCol: 0, templateArity: 1, parameterKinds: ['bad'] }],
     [{ name: 'X', startLine: 1, startCol: 0, templateArity: 1, parameterKinds: [{ typeName: 1 }] }],

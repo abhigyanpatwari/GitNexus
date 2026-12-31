@@ -30,6 +30,7 @@ import { preferCppConstraint } from './constraint-order.js';
 import {
   callableRedeclarationSignature,
   collapseCppRedeclarations,
+  findCallableBindingsAndAdlBlocker,
   visiblePrototypes,
 } from './callable-bindings.js';
 import { cppArityCompatibility } from './arity.js';
@@ -284,8 +285,12 @@ export function populateCppQualifiedProducers(
   const calls = new Map<string, ReferenceSite>();
   const byScope = new Map<ScopeId, ReferenceSite[]>();
   for (const site of scopes.referenceSites) {
-    if (site.kind !== 'call' || site.callForm !== 'free' || !site.explicitReceiver) continue;
+    if (site.kind !== 'call' || site.callForm !== 'free') continue;
+    // An unqualified zero-argument call has no associated arguments for
+    // ADL. Keep its exact site for an immediately chained member access.
+    if (!site.explicitReceiver && site.arity !== 0) continue;
     calls.set(producerKey(site.inScope, site.atRange), site);
+    if (!site.explicitReceiver) continue;
     const group = byScope.get(site.inScope);
     if (group) group.push(site);
     else byScope.set(site.inScope, [site]);
@@ -308,6 +313,48 @@ export function cppQualifiedResultAt(site: ReferenceSite, scopes: ScopeResolutio
   return qualifiedProducers.get(scopes)?.results.get(site.atRange);
 }
 
+/** For make<T>()->run(), the free call and the member access start at
+ * the same position. A name-only return binding still contains T. */
+export function cppUnqualifiedFactoryResult(
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  lookup: QualifiedLookup,
+) {
+  const expression = site.explicitReceiver?.name;
+  if (site.callForm !== 'member' || !expression?.endsWith(')')) return;
+  const pass = qualifiedProducers.get(scopes);
+  const call = pass?.calls.get(producerKey(site.inScope, site.atRange));
+  if (!call || call.explicitReceiver || call.arity !== 0) return;
+  const member = expression.replace(/\(\s*\)$/, '').trimEnd();
+  const template =
+    member.startsWith(call.name) && member.slice(call.name.length).trimStart().startsWith('<');
+  if (member !== call.name && !(template && member.endsWith('>'))) return;
+  const ordinary = findCallableBindingsAndAdlBlocker(call.inScope, call.name, scopes, {
+    position: call.atRange,
+  });
+  if (ordinary.nonCallableFound || ordinary.blockScopeDeclFound) return;
+  const explicit = template ? qualifiedTemplateArguments(member) : undefined;
+  const caller = scopes.scopeTree.getScope(call.inScope);
+  const { declarations } = eligibleMemberDeclarations(
+    ordinary.callables,
+    explicit,
+    call,
+    caller,
+    scopes,
+    lookup,
+  );
+  const selected = narrowQualifiedCall([...declarations], call, false);
+  if (!selected || selected === 'ambiguous' || selected.ownerId || !selected.typeParameters?.length)
+    return;
+  const owner =
+    pass.index.ownerScopeByDefId.get(selected.nodeId) ??
+    scopes.moduleScopes.byFilePath.get(selected.filePath);
+  if (!owner) return;
+  const result = factoryResult(selected, owner, member, call, lookup, scopes)?.returnAnnotation;
+  if (result) pass.results.set(site.atRange, result);
+  return result;
+}
+
 export function cppIndexedFactory(
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
@@ -328,7 +375,7 @@ export function cppIndexedFactory(
     const producer = qualifiedProducers
       .get(scopes)
       ?.calls.get(producerKey(site.inScope, site.atRange));
-    if (!producer || producer.name !== chain.steps[0].name) return;
+    if (!producer?.explicitReceiver || producer.name !== chain.steps[0].name) return;
     const callee =
       producer.rawQualifiedName ?? producer.explicitReceiver?.name + '::' + producer.name;
     type = resolveCppQualifiedCallee(
@@ -393,7 +440,7 @@ function factoryResult(
   site: ReferenceSite,
   lookup: QualifiedLookup,
   scopes: ScopeResolutionIndexes,
-) {
+): QualifiedCallee | undefined {
   if (!producer.returnType || producer.returnType === 'auto') return producer;
   const declared: TypeRef = {
     rawName: normalizeCppTypeName(producer.returnType, { preserveGlobal: true }),

@@ -182,7 +182,7 @@ function validUsingDeclaration(declaration: CppUsingDeclaration): boolean {
   );
 }
 
-function usingDeclarations(parsed: ParsedFile): readonly CppUsingDeclaration[] {
+export function usingDeclarations(parsed: ParsedFile): readonly CppUsingDeclaration[] {
   const raw = (parsed.captureSideChannel as { usingDeclarations?: unknown } | undefined)
     ?.usingDeclarations;
   if (raw === undefined) return collectCppUsingDeclarations(parsed.filePath);

@@ -55,6 +55,7 @@ import {
   clearCppQualifiedProducers,
   cppIndexedFactory,
   cppQualifiedResultAt,
+  cppUnqualifiedFactoryResult,
   populateCppQualifiedProducers,
   explicitMemberArguments,
   resolveCppQualifiedCallee,
@@ -310,7 +311,10 @@ export const cppScopeResolver: ScopeResolver = {
     refineCppAliasBases(files, scopes, replacements);
     return replacements;
   },
-  resolveDependentReferences: resolveCppAliasReceivers,
+  resolveDependentReferences: (files, scopes) =>
+    resolveCppAliasReceivers(files, scopes, (site) =>
+      cppUnqualifiedFactoryResult(site, scopes, qualifiedLookup),
+    ),
 
   populateWorkspaceReferences: (parsedFiles, context) => {
     // All owners are known. Refine relative base names before the shared

@@ -67,6 +67,30 @@ describe('C++ direct and aliased lookup paths (#1892)', () => {
   });
 });
 
+describe.each([['Left'], ['Right']] as const)(
+  'C++ namespace alias selecting a direct base in %s',
+  (choice) => {
+    const result = useFixture('cpp-namespace-base-' + choice, {
+      'Left.hpp': 'namespace Left { template<class T> struct Base { int read(); }; }',
+      'Right.hpp': 'namespace Right { template<class T> struct Base { int read(); }; }',
+      'Choice.hpp': `#include "Left.hpp"
+#include "Right.hpp"
+namespace chosen = ${choice};`,
+      'main.cpp': `#include "Choice.hpp"
+struct Single : chosen::Base<int> {};
+int viaNamespace(Single& d) { return d.read(); }`,
+    });
+
+    it('binds the base and its inherited method to the same header without a type alias', () => {
+      const base = `${choice}.hpp:${choice}.Base`;
+      expect(getRelationships(result(), 'EXTENDS').map(({ rel }) => rel.targetId)).toEqual([
+        'Struct:' + base,
+      ]);
+      expect(callTargets(result())).toEqual([['viaNamespace', 'Method:' + base + '.read#0']]);
+    });
+  },
+);
+
 describe('C++ nested namespaces without aliases', () => {
   const result = useFixture('cpp-nested-namespace', {
     'lib.h': 'namespace a::b { void process(); }',
@@ -459,6 +483,31 @@ void bad() { api::make<sizeof(R"(a"//b)"), 1>().run(); }`,
       ['block', run],
       ['quoted', factory],
       ['quoted', run],
+    ]);
+  });
+});
+
+describe('C++ indexing ordinary factory results without aliases', () => {
+  const result = useFixture('cpp-factory-multiple-pointer-results', {
+    'main.cpp': `struct Item { void run(); };
+namespace api { Item **one(int), **two(double,double); }
+void first() { api::one(1)[0]->run(); }
+void second() { api::two(1., 2.)[0]->run(); }
+void badArity() { api::two(1); }
+void badArrow() { api::one(1)->run(); }
+void badDot() { api::one(1)[0].run(); }`,
+  });
+
+  it('uses both declarators and consumes one pointer per operation', () => {
+    const one = 'Function:main.cpp:one#1';
+    const run = 'Method:main.cpp:Item.run#0';
+    expect(callTargets(result())).toEqual([
+      ['badArrow', one],
+      ['badDot', one],
+      ['first', one],
+      ['first', run],
+      ['second', 'Function:main.cpp:two#2'],
+      ['second', run],
     ]);
   });
 });
@@ -4176,6 +4225,332 @@ void badInt(Child& c) { c.run(7); }`,
     ]);
     expect(getRelationships(result(), 'EXTENDS').map(({ rel }) => rel.targetId)).toEqual([
       'Struct:main.cpp:X',
+    ]);
+  });
+});
+
+describe('C++ unqualified nullary template factories', () => {
+  const result = useFixture('cpp-nullary-unqualified-factories', {
+    'main.cpp': `struct Widget { void run(); };
+struct Other { void run(); };
+template<class T = Widget> T* make();
+void direct() { make<Widget>()->run(); }
+void empty() { make<>()->run(); }
+void omitted() { make()->run(); }
+void overrideType() { make<Other>()->run(); }
+void stored() { auto x = make<Widget>(); x->run(); }
+void badDot() { make<Widget>().run(); }`,
+  });
+
+  it('applies explicit arguments and defaults at the call without changing stored results', () => {
+    const run = 'Method:main.cpp:Widget.run#0';
+    expect(callTargets(result())).toEqual([
+      ['badDot', factory],
+      ['direct', factory],
+      ['direct', run],
+      ['empty', factory],
+      ['empty', run],
+      ['omitted', factory],
+      ['omitted', run],
+      ['overrideType', factory],
+      ['overrideType', 'Method:main.cpp:Other.run#0'],
+      ['stored', factory],
+      ['stored', run],
+    ]);
+  });
+});
+
+describe('C++ unqualified nullary factory ambiguity', () => {
+  const result = useFixture('cpp-ambiguous-nullary-factories', {
+    'main.cpp': `struct A { void run(); };
+struct B { void other(); };
+template<class T = A> T* make();
+template<class T = B> T* make(int = 0);
+void ambiguous() { make()->run(); }
+void empty() { make<>()->other(); }`,
+  });
+
+  it('requires a unique producer before attaching a chained method', () => {
+    expect(callTargets(result())).toEqual([]);
+  });
+});
+
+describe('C++ dependent direct bases', () => {
+  const result = useFixture('cpp-dependent-direct-base', {
+    'main.cpp': `template<class T> struct Base { void run(T); };
+template<class T> struct Box : Base<T> { void go(T x) { this->run(x); } };
+template<class T> void unknown(Box<T>& b, T x) { b.run(x); }
+void good(Box<int>& b) { b.run(1); }
+void bad(Box<int>& b, int* p) { b.run(p); }`,
+  });
+
+  it('checks fixed arguments while keeping calls in the uninstantiated template', () => {
+    const run = 'Method:main.cpp:Base.run#1';
+    expect(callTargets(result())).toEqual([
+      ['go', run],
+      ['good', run],
+      ['unknown', run],
+    ]);
+  });
+});
+
+describe('C++ invisible namespace aliases in direct bases', () => {
+  const result = useFixture('cpp-invisible-base-alias', {
+    'main.cpp': `namespace A { template<class T> struct Base { void read(); }; }
+namespace Hidden { namespace chosen = A; }
+struct D : chosen::Base<int> {};
+void bad(D& d) { d.read(); }`,
+  });
+
+  it('does not fall back to a unique leaf from an inaccessible namespace', () => {
+    expect(getRelationships(result(), 'EXTENDS')).toHaveLength(0);
+    expect(callTargets(result())).toEqual([]);
+  });
+});
+
+describe('C++ fixed parameters on direct instantiations without aliases', () => {
+  const result = useFixture('cpp-direct-pointer-parameters', {
+    'main.cpp': `template<class T> struct Box { void run(T); };
+void good(Box<int*>& b, int* p) { b.run(p); }
+void badValue(Box<int*>& b, int n) { b.run(n); }
+void badPointer(Box<int>& b, int* p) { b.run(p); }`,
+  });
+
+  it('binds the parameter without requiring an alias elsewhere in the file', () => {
+    expect(callTargets(result())).toEqual([['good', 'Method:main.cpp:Box.run#1']]);
+  });
+});
+
+describe('C++ fixed parameters on primary class templates', () => {
+  const result = useFixture('cpp-bound-direct-parameters', {
+    'main.cpp': `template<class T> struct Box { void run(T); };
+using Alias = Box<int>;
+void direct(Box<int>& b) { b.run(1); }
+void alias(Alias& b) { b.run(1); }
+void convert(Alias& b, short n) { b.run(n); }
+void badAlias(Alias& b, int* p) { b.run(p); }
+void badDirect(Box<int>& b, int* p) { b.run(p); }`,
+  });
+
+  it('checks the substituted parameter and permits a promotion', () => {
+    const run = 'Method:main.cpp:Box.run#1';
+    expect(callTargets(result())).toEqual([
+      ['alias', run],
+      ['convert', run],
+      ['direct', run],
+    ]);
+  });
+});
+
+describe('C++ fixed parameters on a factory result', () => {
+  const result = useFixture('cpp-bound-factory-parameters', {
+    'main.cpp': `struct Widget {};
+struct constWidget {};
+template<class T> struct Box { void run(T); };
+namespace api { template<class T> Box<T> make(); }
+void first(constWidget w) { api::make<constWidget>().run(w); }
+void control(Widget w) { api::make<const Widget>().run(w); }
+void badType(Widget w) { api::make<constWidget>().run(w); }`,
+  });
+
+  it('keeps the producer call and checks the actual class template argument', () => {
+    const run = 'Method:main.cpp:Box.run#1';
+    expect(callTargets(result())).toEqual([
+      ['badType', factory],
+      ['control', factory],
+      ['control', run],
+      ['first', factory],
+      ['first', run],
+    ]);
+  });
+});
+
+describe('C++ class defaults supplied by a forward declaration', () => {
+  const result = useFixture('cpp-forward-literal', {
+    'main.cpp': `template<int N = 42, class T = int> struct X;
+template<int M, class U> struct X { void ordinary(); };
+template<> struct X<42, int> { void hit(); };
+using A = X<>;
+struct D : A {};
+void inherited(D& d) { d.hit(); }
+void direct(X<>& d) { d.hit(); }
+void partial(X<42>& d) { d.hit(); }
+void other(X<4>& d) { d.ordinary(); }
+void badPrimary(D& d) { d.ordinary(); }
+void badValue(X<4>& d) { d.hit(); }`,
+  });
+
+  it('matches the same specialization with either or both defaults omitted', () => {
+    const hit = 'Method:main.cpp:X<42, int>.hit#0';
+    expect(callTargets(result())).toEqual([
+      ['direct', hit],
+      ['inherited', hit],
+      ['other', 'Method:main.cpp:X.ordinary#0'],
+      ['partial', hit],
+    ]);
+    expect(getRelationships(result(), 'EXTENDS').map(({ rel }) => rel.targetId)).toEqual([
+      'Struct:main.cpp:X~42,int',
+    ]);
+  });
+});
+
+describe('C++ forward value defaults in direct bases', () => {
+  const result = useFixture('cpp-direct-defaulted-base', {
+    'main.cpp': `template<int N = 42, class T = int> struct Base;
+template<int N, class T> struct Base { void ordinary(); };
+template<> struct Base<42, int> { void hit(); };
+struct Empty : Base<> {};
+struct Short : Base<42> {};
+struct Other : Base<4> {};
+void one(Empty& d) { d.hit(); }
+void two(Short& d) { d.hit(); }
+void other(Other& d) { d.ordinary(); }
+void bad(Empty& d) { d.ordinary(); }`,
+  });
+
+  it('selects the specialization before matching inherited methods', () => {
+    const hit = 'Method:main.cpp:Base<42, int>.hit#0';
+    expect(callTargets(result())).toEqual([
+      ['one', hit],
+      ['other', 'Method:main.cpp:Base.ordinary#0'],
+      ['two', hit],
+    ]);
+    const base = 'Struct:main.cpp:Base~42,int';
+    expect(
+      getRelationships(result(), 'EXTENDS')
+        .map(({ source, rel }) => [source, rel.targetId])
+        .sort(),
+    ).toEqual([
+      ['Empty', base],
+      ['Other', 'Struct:main.cpp:Base'],
+      ['Short', base],
+    ]);
+  });
+});
+
+describe('C++ repeated deduction after an unknown argument', () => {
+  const result = useFixture('cpp-partial-deduction-conflict', {
+    'main.cpp': `namespace api { template<class T> void f(T,T,T) {} }
+void first(int* a) { api::f(a[0], 1, 2); }
+void second(int* a) { api::f(1, a[0], 2); }
+void third(int* a) { api::f(1, 2, a[0]); }
+void badFirst(int* a) { api::f(a[0], 1, 2.0); }
+void badSecond(int* a) { api::f(1, a[0], 2.0); }
+void badThird(int* a) { api::f(1, 2.0, a[0]); }`,
+  });
+
+  it('rejects a known conflict in any pair and keeps consistent candidates', () => {
+    const f = 'Function:main.cpp:f#3';
+    expect(callTargets(result())).toEqual([
+      ['first', f],
+      ['second', f],
+      ['third', f],
+    ]);
+  });
+});
+
+describe('C++ return aliases on template redeclarations', () => {
+  const result = useFixture('cpp-template-return-alias', {
+    'main.cpp': `namespace api {
+int marker() { return 1; }
+using R = int;
+template<class T> R f(T, int = 0);
+template<class T> int f(T, int) { return marker(); }
+}
+void shortened() { api::f(1); }
+void supplied() { api::f(1, 2); }`,
+  });
+
+  it('keeps one callable with the prototype default and the implementation', () => {
+    const f = 'Function:main.cpp:f#2';
+    expect([...result().graph.iterNodes()].filter((node) => node.id.startsWith(f))).toHaveLength(1);
+    expect(callTargets(result())).toEqual([
+      ['f', 'Function:main.cpp:marker#0'],
+      ['shortened', f],
+      ['supplied', f],
+    ]);
+  });
+});
+
+describe('C++ return aliases on qualified and trailing return types', () => {
+  const result = useFixture('cpp-template-return-lookup', {
+    'main.cpp': `using Count = int;
+namespace api { using Value = long; }
+namespace api {
+template<class T> const Count* first(T, int = 0);
+template<class T> const int* first(T, int) { return nullptr; }
+template<class T> auto second(T, int = 0) -> Value;
+template<class T> long second(T, int) { return 1; }
+}
+void shortened() { api::first(1); api::second(1); }
+void supplied() { api::first(1,2); api::second(1,2); }`,
+  });
+
+  it('looks through enclosing and reopened namespaces and preserves the pointer', () => {
+    const first = 'Function:main.cpp:first#2';
+    const second = 'Function:main.cpp:second#2';
+    expect(callTargets(result())).toEqual([
+      ['shortened', first],
+      ['shortened', second],
+      ['supplied', first],
+      ['supplied', second],
+    ]);
+  });
+});
+
+describe('C++ return aliases on chained and shadowed declarations', () => {
+  const result = useFixture('cpp-template-return-shadowing', {
+    'main.cpp': `namespace api {
+typedef signed int Base;
+using R = Base;
+template<class T> R next(T, int = 0);
+template<class T> int next(T, int) { return 1; }
+template<class R> R choose();
+template<class R> int choose();
+}
+void shortened() { api::next(1); }
+void supplied() { api::next(1, 2); }
+void ambiguous() { api::choose<double>(); }`,
+  });
+
+  it('follows the typedef but never substitutes a template parameter with the same name', () => {
+    const next = 'Function:main.cpp:next#2';
+    expect(callTargets(result())).toEqual([
+      ['shortened', next],
+      ['supplied', next],
+    ]);
+    const choices = [...result().graph.iterNodes()].filter((node) =>
+      node.id.startsWith('Function:main.cpp:choose#'),
+    );
+    expect(choices).toHaveLength(2);
+  });
+});
+
+describe.each([
+  ['direct', 'void take(T); void take(Outer<double>::X);', 'Base<Outer<int>::X>'],
+  ['alias', 'void take(Outer<double>::X); void take(T);', 'Alias'],
+] as const)('C++ nested types in %s base arguments', (kind, overloads, base) => {
+  const result = useFixture('cpp-nested-base-argument-' + kind, {
+    'main.cpp': `template<class T> struct Outer { struct X {}; };
+template<class T> struct Base { ${overloads} void only(T); };
+using Alias = Base<Outer<int>::X>;
+struct D : ${base} {};
+void first(D& d, Outer<int>::X x) { d.take(x); }
+void second(D& d, Outer<double>::X x) { d.take(x); }
+void third(D& d, Outer<int>::X x) { d.only(x); }
+void badWrong(D& d, Outer<double>::X x) { d.only(x); }
+void badOther(D& d, Outer<char>::X x) { d.take(x); }`,
+  });
+
+  it('keeps the template arguments on the enclosing type during overload ranking', () => {
+    const take = 'Method:main.cpp:Base.take#1';
+    expect(callTargets(result())).toEqual([
+      ['first', take + '~T~c:132qlr3'],
+      [
+        'second',
+        take + '~Outer<double>::X~shape:Outer::X:none:value:0:Outer%3Cdouble%3E%3A%3AX~c:16619u1',
+      ],
+      ['third', 'Method:main.cpp:Base.only#1'],
     ]);
   });
 });

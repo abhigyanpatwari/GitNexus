@@ -45,6 +45,7 @@ import {
 import type { CppDeduction } from './constraint-filter.js';
 import { cppConversionRank } from './conversion-rank.js';
 import { isCppInlineNamespaceScope } from './inline-namespaces.js';
+import { cppQualifiedResultAt } from './qualified-namespace-call.js';
 import {
   CPP_FUNDAMENTAL_POINTEE,
   CPP_VALUE_ARGUMENT_PREFIX,
@@ -99,6 +100,7 @@ import {
   type CppNamespaceDirective,
   cppNamespaceName,
   populateCppUsingBindings,
+  usingDeclarations,
 } from './using-bindings.js';
 
 type Position = Pick<Range, 'startLine' | 'startCol'>;
@@ -473,6 +475,14 @@ function namespaceEntries<T>(
 }
 
 function needsCallClassLookup(site: ReferenceSite): boolean {
+  // Indexing an ordinary factory result also needs the declaring scope of
+  // the pointee, even in a file with no aliases or function templates.
+  if (
+    site.callForm === 'member' &&
+    site.receiverChain &&
+    decodeReceiverChain(site.receiverChain)?.steps.at(-1)?.kind === 'index'
+  )
+    return true;
   const name = site.rawQualifiedName;
   if (
     name &&
@@ -500,7 +510,7 @@ function needsResultLookup(type: string | undefined) {
   );
 }
 
-function needsClassLookup(file: ParsedFile): boolean {
+function needsClassLookup(file: ParsedFile, scopes: ScopeResolutionIndexes): boolean {
   return (
     file.referenceSites.some(needsCallClassLookup) ||
     file.localDefs.some(
@@ -509,6 +519,11 @@ function needsClassLookup(file: ParsedFile): boolean {
         GLOBAL_TYPE.test(def.returnType ?? '') ||
         (def.typeParameters?.length &&
           (needsResultLookup(def.returnType) || forwardTemplate(def))) ||
+        // A direct Box<int>::run(T) needs bindings even without an alias.
+        (def.type === 'Method' &&
+          def.ownerId &&
+          def.parameterTypes?.length &&
+          scopes.defs.get(def.ownerId)?.typeParameters?.length) ||
         def.typeParameters?.some((p) => needsResultLookup(p.defaultType)) ||
         (def.type === 'Method' && !def.ownerId && def.qualifiedName?.includes('.')),
     )
@@ -610,7 +625,7 @@ export function populateCppTypeAliasScopes(
     !index.namespaceAliasNames.size &&
     !cppHasQualifiedFriends() &&
     !cppNeedsTemplateLookup() &&
-    !parsedFiles.some(needsClassLookup)
+    !parsedFiles.some((file) => needsClassLookup(file, scopes))
   )
     return;
   // Index only the scopes contributing each name, including reopenings.
@@ -1760,7 +1775,8 @@ export function cppAliasSpecializationMatcher(
   const index = byPass.get(scopes);
   if (!index) return;
   const body = completedPrimary(candidates, index);
-  const missingDefault = primary.typeParameters?.[wanted.length]?.defaultType !== undefined;
+  const slots = cppTemplateFacts(primary)?.parameterSlots ?? primary.typeParameters;
+  const missingDefault = slots?.[wanted.length]?.defaultType !== undefined;
   if (!missingDefault && !body) {
     if (!index.names.size) return;
     const mentionsAlias = (arg: string) =>
@@ -2153,12 +2169,15 @@ function expandForwardedDefaults(
   return fixedDefaults;
 }
 
+type DirectBaseLookup = 'namespace' | 'default';
+
 function baseAliasTarget(
   spelling: string,
   args: readonly string[] | undefined,
   from: Scope,
   point: Position,
   index: AliasIndex,
+  direct?: DirectBaseLookup,
 ) {
   const use = {
     file: from.filePath,
@@ -2167,7 +2186,22 @@ function baseAliasTarget(
     index: indexForTranslationUnit(index, from.filePath),
   };
   const alias = lookupType(spelling, from, use);
-  if (!alias || 'tag' in alias || !isAlias(alias)) return;
+  if (!alias || 'tag' in alias) return direct === 'namespace' ? null : undefined;
+  // A namespace qualifier or an omitted default can change the selected
+  // declaration even when the base itself is not a type alias.
+  if (!isAlias(alias)) {
+    if (!direct || !isClassLike(alias.type) || !alias.qualifiedName) return;
+    if (!args && alias.typeParameters?.length) return null;
+    const written = args ? spelling + '<' + args.join(',') + '>' : spelling;
+    const selected = resolveAlias(written, from.id, point, index, undefined, undefined, true);
+    if (!selected) return direct === 'namespace' ? null : undefined;
+    return {
+      id: selected.target.nodeId,
+      name: aliasLeafName(alias.qualifiedName),
+      typeArguments: args,
+      primary: selected.target.nodeId === alias.nodeId ? undefined : alias,
+    };
+  }
   const primary = chaseAlias(alias, use);
   // A dependent alias chain may need its arguments to identify the primary.
   const instance =
@@ -2225,6 +2259,7 @@ function resolveCppBaseAlias(
   site: ReferenceSite,
   index: AliasIndex,
   scopes: ScopeResolutionIndexes,
+  direct?: DirectBaseLookup,
 ) {
   const from = scopes.scopeTree.getScope(site.inScope);
   if (!from) return;
@@ -2234,6 +2269,7 @@ function resolveCppBaseAlias(
     from,
     site.atRange,
     index,
+    direct,
   );
   if (base === undefined) return;
   if (base === null) return null;
@@ -2265,22 +2301,44 @@ export function refineCppAliasBases(
   );
   if (!bases.length) return;
   const names = new Set(bases.map((site) => site.name));
-  if (
-    !files.some((file) =>
-      file.localDefs.some(
-        (def) => def.qualifiedName && isAlias(def) && names.has(aliasLeafName(def.qualifiedName)),
-      ),
-    )
-  )
-    return;
+  const qualifiers = new Set<string>();
+  const qualified = bases.some((site) => site.rawQualifiedName);
+  const defaults = new Map<string, number>();
+  let hasAlias = false;
+  for (const file of files) {
+    if (qualified) {
+      for (const declaration of usingDeclarations(file)) {
+        if (declaration.alias) qualifiers.add(declaration.alias);
+      }
+    }
+    for (const def of file.localDefs) {
+      if (!def.qualifiedName || (!def.typeParameters?.length && !isAlias(def))) continue;
+      const name = aliasLeafName(def.qualifiedName);
+      if (!names.has(name)) continue;
+      if (isAlias(def)) hasAlias = true;
+      else if (isClassLike(def.type)) {
+        const arity = templateArityOf(def);
+        if (arity && arity.required < arity.total) defaults.set(name, arity.total);
+      }
+    }
+  }
+  const direct = new Map<ReferenceSite, DirectBaseLookup>();
+  for (const site of bases) {
+    const parts = site.rawQualifiedName?.split('::');
+    if (parts?.slice(0, -1).some((name) => qualifiers.has(name))) direct.set(site, 'namespace');
+    else if (site.typeArguments && site.typeArguments.length < (defaults.get(site.name) ?? 0))
+      direct.set(site, 'default');
+  }
+  if (!hasAlias && !direct.size) return;
+
   const early = { ...scopes, bindingAugmentations: new Map() };
   populateCppUsingBindings(files, early);
   populateCppTypeAliasScopes(files, early);
   const index = byPass.get(early);
   if (!index) return;
   for (const site of bases) {
-    if (!index.names.has(site.name)) continue;
-    const base = resolveCppBaseAlias(site, index, scopes);
+    if (!direct.has(site) && !index.names.has(site.name)) continue;
+    const base = resolveCppBaseAlias(site, index, scopes, direct.get(site));
     if (base !== undefined)
       replacements.set(site, base ?? { ...site, unresolvedInheritanceBase: true });
   }
@@ -2381,15 +2439,24 @@ function implicitObject(
   if (object && !object.isStatic) return { cv: object.cv, category: 'lvalue' };
 }
 
-function resolveFileReceivers(file: ParsedFile, index: AliasIndex): ReferenceSite[] | undefined {
+type FactoryResult = (site: ReferenceSite) => TypeRef | undefined;
+
+function resolveFileReceivers(
+  file: ParsedFile,
+  index: AliasIndex,
+  factory: FactoryResult,
+): ReferenceSite[] | undefined {
   let sites: ReferenceSite[] | undefined;
   for (let i = 0; i < file.referenceSites.length; i++) {
     const site = file.referenceSites[i];
     const receiver = site.explicitReceiver;
     if (!receiver || receiver.typeId !== undefined) continue;
-    const owner = cppQualifiedAliasOwner(receiver.name, site, index);
+    const result = factory(site);
+    const owner = result
+      ? cppAliasReceiverOwner(result, index.scopes, site)
+      : cppQualifiedAliasOwner(receiver.name, site, index);
     if (owner === undefined) continue;
-    const object = owner && implicitObject(site, owner.nodeId, index.scopes);
+    const object = owner && !result && implicitObject(site, owner.nodeId, index.scopes);
     if (object) recordCppAliasObject(index.scopes, site.atRange, object);
     sites ??= file.referenceSites.slice();
     sites[i] = { ...site, explicitReceiver: { ...receiver, typeId: owner?.nodeId ?? null } };
@@ -2403,12 +2470,13 @@ function resolveFileReceivers(file: ParsedFile, index: AliasIndex): ReferenceSit
 export function resolveCppAliasReceivers(
   files: readonly ParsedFile[],
   scopes: ScopeResolutionIndexes,
+  factory: FactoryResult,
 ): ReadonlyMap<string, readonly ReferenceSite[]> {
   const replacements = new Map<string, readonly ReferenceSite[]>();
   const index = byPass.get(scopes);
   if (!index) return replacements;
   for (const file of files) {
-    const sites = resolveFileReceivers(file, index);
+    const sites = resolveFileReceivers(file, index, factory);
     if (sites) replacements.set(file.filePath, sites);
   }
   return replacements;
@@ -2564,7 +2632,7 @@ export function cppUniqueUsingBase(
   if (candidates === null) return;
   return cppMatchesClassTemplate(
     receiver,
-    { ...base, candidates },
+    { ...base, candidates, receiverType: cppQualifiedResultAt(site, scopes) },
     site,
     scopes,
     (name, origin, role) => templateArgumentName(name, origin, site, index, role),
@@ -2613,6 +2681,7 @@ export function cppQualifiedMemberOwner(
         qualifier: name,
         candidates: specs,
         applied: alias.applied,
+        receiverType: cppQualifiedResultAt(site, scopes),
         enclosingArguments: nested?.enclosingArguments,
       },
       site,

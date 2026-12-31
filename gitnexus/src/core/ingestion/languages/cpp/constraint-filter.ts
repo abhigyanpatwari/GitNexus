@@ -503,14 +503,20 @@ function repeatedArgument(
   sameType?: CppSameType,
 ): string | null | undefined {
   let found: CppDeduction | undefined;
+  let incomplete = false;
   for (const { type, index } of cppTemplateArgumentUses(name, def, site, arity, sameType)) {
-    if (!type) return null;
+    // An unknown argument blocks inference, but two later known arguments
+    // can still contradict one another and rule out this overload.
+    if (!type) {
+      incomplete = true;
+      continue;
+    }
     if (!found) found = { type, index };
     else if (sameType) found = sameType(found, { type, index }) ?? undefined;
     else if (type !== found.type) return null;
     if (!found) return null;
   }
-  return found?.type;
+  return incomplete ? null : found?.type;
 }
 
 // A function template must deduce the same type at all occurrences. A class

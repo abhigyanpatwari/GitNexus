@@ -3,6 +3,7 @@ import type {
   ParsedFile,
   ReferenceSite,
   SymbolDefinition,
+  TypeRef,
 } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import { cppAnonymousNamespaceSegment } from '../../class-extractors/configs/c-cpp.js';
@@ -63,6 +64,7 @@ import {
 } from './interpret.js';
 import {
   isCppParameterKind,
+  splitIntegerArgument,
   valueParameterKind,
   type CppParameterKind,
 } from './integer-literal.js';
@@ -313,15 +315,11 @@ interface ConversionParent extends EnclosingTemplates {
 const conversionParents = new Map<string, ConversionParent[]>();
 
 // A named using can select a specialization even if no call spells it.
-// Ordinary lookup needs the same binder only where inheritance paths join.
+// An ordinary base can also fix the parameter types of inherited overloads.
 export function cppNeedsTemplateLookup() {
   if (pendingMemberUsings.length || templateUsingNames.size) return true;
-  let joins = false;
-  let templates = false;
   for (const edges of conversionParents.values()) {
-    joins ||= edges.length > 1;
-    templates ||= edges.some((edge) => !!edge.templateArguments);
-    if (joins && templates) return true;
+    if (edges.some((edge) => !!edge.templateArguments)) return true;
   }
   return false;
 }
@@ -664,9 +662,12 @@ function receiverTemplateArguments(
   resolve: ResolveArgument,
   argumentsOf: TemplatePath['argumentsOf'],
   shapes: ArgumentShapes | undefined,
+  result?: TypeRef,
 ) {
   if (!receiver.typeParameters?.length) return;
-  const source = templateReceiverSource(receiver, site, scopes);
+  const source = result
+    ? { raw: result.rawName, binding: result }
+    : templateReceiverSource(receiver, site, scopes);
   if (!source) return;
   const { raw, binding } = source;
   const open = raw.indexOf('<');
@@ -692,6 +693,8 @@ function receiverTemplateArguments(
 
 export interface QualifiedBaseTemplate extends EnclosingTemplates {
   readonly target: SymbolDefinition;
+  /** The concrete factory result can differ from the declared template return. */
+  readonly receiverType?: TypeRef;
   /** Absent for ordinary lookup through more than one base path. */
   readonly qualifier?: string;
   /** A using-declaration binds arguments in the introducing class. */
@@ -747,7 +750,9 @@ function boundTypeName(id: string, scopes: ScopeResolutionIndexes, shapes: Argum
     return name ?? key;
   });
   const term = terms?.[0];
-  return !ambiguous && term?.kind === 'app' ? canonicalCppTypeTerm(term) : undefined;
+  return !ambiguous && (term?.kind === 'app' || term?.kind === 'named')
+    ? canonicalCppTypeTerm(term)
+    : undefined;
 }
 
 // A fixed T can itself be a reference. Qualifying a reference has no
@@ -922,7 +927,15 @@ export function cppMatchesClassTemplate(
   const shapes: ArgumentShapes = applied?.shapes ?? new Map();
   const argumentsOf =
     applied?.argumentsOf ?? templateArgumentKeys(scopes, resolve, cppTemplateFacts, shapes);
-  const initial = receiverTemplateArguments(receiver, site, scopes, resolve, argumentsOf, shapes);
+  const initial = receiverTemplateArguments(
+    receiver,
+    site,
+    scopes,
+    resolve,
+    argumentsOf,
+    shapes,
+    base.receiverType,
+  );
   const context = { initial, scopes, argumentsOf, shapes, conversionRankFn };
   if (qualifier === undefined) {
     const path = inspectBasePaths(receiver.nodeId, target.nodeId, access, undefined, context);
@@ -1318,7 +1331,8 @@ function earlierClassSlots(list: SyntaxNode, count: number) {
   return parsed?.length === count ? parsed : recoverTemplateParameters(list)?.parameterSlots;
 }
 
-// Preserve the declarator but move only built-ins and earlier parameters.
+// Literals, built-ins and earlier parameters are independent of the
+// declaration's location. Preserve the whole declarator when rebinding.
 // Other names require lookup in the scope of the forward declaration.
 function inheritedClassDefault(
   value: string,
@@ -1326,6 +1340,8 @@ function inheritedClassDefault(
   before: readonly CppParameterSlot[],
   after: readonly CppParameterSlot[],
 ) {
+  if (splitIntegerArgument(value) || /^(?:true|false|nullptr|'(?:[^'\\\r\n]|\\.)+')$/u.test(value))
+    return value;
   const type = stripCppSpecifiers(value.replaceAll(/[&*]/g, ' '));
   if (CPP_FUNDAMENTAL_POINTEE.test(type)) return value;
   const source = before.findIndex((p) => p.name === type);
@@ -1355,7 +1371,11 @@ function inheritClassDefaults(forward: SyntaxNode, body: SyntaxNode, facts: Capt
   while (required && parameterSlots[required - 1].defaultType) required--;
   // A second forward can supply a trailing default. Keep earlier slots
   // even before they change the number of required arguments.
-  return { ...facts, parameterSlots, requiredTemplateArity: required };
+  return {
+    ...facts,
+    parameterSlots,
+    requiredTemplateArity: required < slots.length ? required : undefined,
+  };
 }
 
 export function captureCppMemberLookupFacts(root: SyntaxNode, filePath: string) {
@@ -1787,7 +1807,6 @@ function dependsOnAliasedBase(
   if (!declaring || !method.parameterTypes?.length) return false;
   const target = scopes.defs.get(declaring);
   if (!target) return false;
-  if (declaring === owner && !target.templateArguments) return false;
   const dependent = classParameterSlots(target).some(
     ({ name }) =>
       name &&
@@ -1800,6 +1819,11 @@ function dependsOnAliasedBase(
   if (declaring === owner) return true;
 
   const throughAlias = (child: string) => {
+    // A written template-id fixes the same slots as a type alias for it.
+    if (
+      conversionParents.get(child)?.some((edge) => edge.id === declaring && edge.templateArguments)
+    )
+      return true;
     for (const { id } of cppBaseAliases.get(child)?.values() ?? []) {
       if (id === declaring || isAncestor(declaring, id)) return true;
     }
@@ -1900,12 +1924,21 @@ function chooseBaseOverload(
   choose: (candidates: readonly SymbolDefinition[]) => ReceiverMemberResolution | undefined,
   qualified?: BaseMethodContext,
 ): ReceiverMemberResolution | undefined {
-  if (callsite.arity === 0 || (!cppBaseAliases.size && !owner.templateArguments))
+  if (
+    callsite.arity === 0 ||
+    (!qualified && !conversionParents.has(owner.nodeId) && !owner.typeParameters?.length)
+  )
     return choose(methods);
+  const contextFor = baseMethodContexts(owner, callsite, scopes, select, qualified);
   const dependent = (method: SymbolDefinition) => {
     const receiver =
       qualified && qualified.target.nodeId === method.ownerId ? qualified.receiver : owner;
-    return needsBaseSubstitution(method, receiver, callsite, scopes);
+    if (!needsBaseSubstitution(method, receiver, callsite, scopes)) return false;
+    if (!receiver.typeParameters?.length || receiver.templateArguments) return true;
+    // An uninstantiated primary (e.g. this->f inside the class template)
+    // has no fixed argument to enforce. Keep ordinary deduction in that case.
+    const actual = contextFor(method)?.bindings;
+    return !!actual?.length && !actual.includes(undefined);
   };
   const first = methods.find(dependent);
   if (!first) return choose(methods);
@@ -1913,7 +1946,6 @@ function chooseBaseOverload(
     (other) => other !== first && cppArityCompatibility(other, callsite) !== 'incompatible',
   );
   const unknown = () => ({ kind: 'unknown' as const, candidateIds: methods.map((m) => m.nodeId) });
-  const contextFor = baseMethodContexts(owner, callsite, scopes, select, qualified);
   // A lone candidate can be checked directly, even for a nested Box<T>.
   const ranked = [...methods];
   for (const [i, method] of methods.entries()) {
