@@ -65,6 +65,21 @@ def test_partial_trajectory_uses_summary_only_for_missing_measurements():
     assert metrics["total_gn_tool_calls"] == 2
 
 
+@pytest.mark.parametrize(
+    ("options", "heading"),
+    [([], "Evaluation Results"), (["--format", "table"], "Evaluation Results"), (["--format", "markdown"], "| Run |")],
+)
+def test_summary_human_readable_formats(tmp_path, options, heading):
+    run = tmp_path / "demo_baseline"
+    run.mkdir()
+    (run / "preds.json").write_text(json.dumps({"one": {}}))
+
+    result = CliRunner().invoke(analyze_results.app, ["summary", str(tmp_path), *options])
+
+    assert result.exit_code == 0, result.output
+    assert heading in result.stdout
+
+
 @pytest.mark.parametrize("output_format", ["json", "csv"])
 def test_summary_stdout_is_parseable_when_redirected(tmp_path, output_format):
     model = "demo,[bold]model"
