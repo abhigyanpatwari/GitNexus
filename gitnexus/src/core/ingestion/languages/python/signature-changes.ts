@@ -85,7 +85,7 @@ async function diffImages(
   base?: string,
 ): Promise<[string, string | undefined]> {
   if (scope === 'unstaged') return ['', undefined];
-  if (scope !== 'compare') return ['HEAD', scope === 'staged' ? '' : undefined];
+  if (scope !== 'compare') return [base ?? 'HEAD', scope === 'staged' ? '' : undefined];
   if (!base) throw new Error('Missing base revision for Python signature comparison');
   const resolve = async (ref: string) =>
     (
