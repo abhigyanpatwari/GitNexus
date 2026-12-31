@@ -263,7 +263,9 @@ function repeatedScopeCount(enclosing: readonly string[], qualifier: readonly st
 function joinOwnerSegments(segments: readonly string[]): string {
   const last = segments.length - 1;
   return segments
-    .map((segment, i) => (i < last ? cppEnclosingTypeSegment(segment) : segment))
+    .map((segment, i) =>
+      i < last ? cppEnclosingTypeSegment(segment, undefined, i === 0) : segment,
+    )
     .join('.');
 }
 

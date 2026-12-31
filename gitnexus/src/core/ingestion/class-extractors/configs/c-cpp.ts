@@ -11,6 +11,14 @@ import {
   stripTemplateArguments,
 } from '../../utils/template-arguments.js';
 
+const cppScopeNodeTypes = [
+  'namespace_definition',
+  'compound_statement',
+  'class_specifier',
+  'struct_specifier',
+  'union_specifier',
+];
+
 const anonNsOrdinalByTree = new WeakMap<object, Map<number, number>>();
 
 /** An unnamed `namespace { ... }` block. */
@@ -111,12 +119,28 @@ export function cppTypedefOwner(node: SyntaxNode | null | undefined): SyntaxNode
   return owner;
 }
 
+// A leading :: follows a delimiter or a cv qualifier rather than a name.
+function globalSeparator(before: string) {
+  if (/(?<!\p{XID_Continue})(?:const|volatile)$/u.test(before)) return ' ';
+  return /[\p{XID_Continue}>]$/u.test(before) ? '.' : '';
+}
+
+function isAtGlobalScope(node: SyntaxNode) {
+  for (let scope = node.parent; scope; scope = scope.parent) {
+    if (cppScopeNodeTypes.includes(scope.type)) return false;
+  }
+  return true;
+}
+
 // Nested declarations and out-of-line definitions share the same enclosing
 // scope key. Keep words separate in template arguments, even as N::T becomes N.T.
 // A literal argument keeps its own ::, so Box<"::"[0]> differs from Box<"."[0]>.
+// For a template at global scope, ::ns::Tag and ns::Tag name the same type.
+// Inside a namespace a nearer ns can hide the global one, so keep them apart.
 export function cppEnclosingTypeSegment(
   text: string,
   args: readonly string[] | undefined = extractTemplateArguments(text),
+  atGlobalScope = false,
 ): string {
   if (!args) return normalizeQualifiedName(text);
   const name = stripTemplateArguments(text).trim();
@@ -125,7 +149,8 @@ export function cppEnclosingTypeSegment(
   let end = 0;
   for (const i of syntaxOffsets(written)) {
     if (i < end || !written.startsWith('::', i)) continue;
-    segment += written.slice(end, i) + '.';
+    const before = written.slice(end, i);
+    segment += before + (atGlobalScope ? globalSeparator(before) : '.');
     end = i + 2;
   }
   return `${name}<${segment}${written.slice(end)}>`;
@@ -145,13 +170,7 @@ export const cppClassConfig: ClassExtractionConfig = {
   // also name a union. Anonymous unions without a typedef still inject
   // their members into the enclosing scope. C uses the
   // separate cClassConfig (no qualifiedNodeId), so it is intentionally untouched.
-  ancestorScopeNodeTypes: [
-    'namespace_definition',
-    'compound_statement',
-    'class_specifier',
-    'struct_specifier',
-    'union_specifier',
-  ],
+  ancestorScopeNodeTypes: cppScopeNodeTypes,
   // #1978: key nested-type nodes by their fully-qualified path (Outer.Inner) so
   // same-tail nested types in one TU stay distinct instead of silently merging.
   qualifiedNodeId: true,
@@ -169,7 +188,8 @@ export const cppClassConfig: ClassExtractionConfig = {
     const owner = cppTypedefOwner(node);
     if (owner) return [owner.text];
     const name = node.childForFieldName?.('name');
-    if (name?.type === 'template_type') return [cppEnclosingTypeSegment(name.text)];
+    if (name?.type === 'template_type')
+      return [cppEnclosingTypeSegment(name.text, undefined, isAtGlobalScope(node))];
     return isCppAnonymousNamespace(node) ? [cppAnonymousNamespaceSegment(node)] : undefined;
   },
   extractName: (node) => {

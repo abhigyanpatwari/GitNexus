@@ -33,8 +33,7 @@ import type { ParsedFile, ScopeId, SymbolDefinition, TypeRef } from 'gitnexus-sh
 import { isCppNamespaceQualifierShadowed } from './qualified-name-claims.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { isOverloadableCallable } from '../../utils/callable-labels.js';
-import { syntaxOffsets } from '../../utils/type-parameters.js';
-import { maskRawStrings } from './template-parameters.js';
+import { syntaxOffsets, withoutTypeComments } from '../../utils/type-parameters.js';
 import { isSemanticModelValidatorEnabled } from '../../utils/env.js';
 import { cppHeaderVisibleBefore } from './include-closure.js';
 
@@ -547,8 +546,7 @@ export function splitCppQualifiedCallee(
 ): { readonly receiver: string; readonly member: string } | undefined {
   // A comment can separate the name from its explicit arguments, or
   // contain a misleading separator. Both call and result use this split.
-  const { spelling, masked } = maskRawStrings(callee);
-  callee = spelling;
+  callee = withoutTypeComments(callee);
   if (callerScope !== undefined && scopes !== undefined && !/^\s*::/.test(callee)) {
     const root = callee.trim().split('::')[0]?.trim();
     if (root !== undefined) {
@@ -557,7 +555,7 @@ export function splitCppQualifiedCallee(
   }
   const separators: number[] = [];
   let angleDepth = 0;
-  for (const i of syntaxOffsets(masked)) {
+  for (const i of syntaxOffsets(callee)) {
     const ch = callee[i];
     if (ch === '<') angleDepth++;
     else if (ch === '>') {

@@ -1305,21 +1305,28 @@ function isTemplatePack(param: SyntaxNode): boolean {
 
 // Explicit arguments after the fixed prefix all belong to the first pack.
 // A placeholder function parameter contributes an invented template slot.
-function memberPackKinds(template: SyntaxNode, fn: SyntaxNode) {
+function memberTemplateSlots(
+  template: SyntaxNode,
+  fn: SyntaxNode,
+): Pick<CapturedTypeName, 'templatePack' | 'parameterKinds'> | undefined {
   if (!isCppMemberTemplate(template)) return;
   const params = template
     .childForFieldName('parameters')
     ?.namedChildren.filter((p) => p.type !== 'comment');
   if (!params) return;
   const pack = params.findIndex(isTemplatePack);
-  if (pack >= 0) return params.slice(0, pack + 1).map(parameterKind);
+  if (pack >= 0)
+    return { templatePack: true, parameterKinds: params.slice(0, pack + 1).map(parameterKind) };
   const placeholders = fn
     .childForFieldName('parameters')
     ?.namedChildren.filter(
       (p) => p.childForFieldName('type')?.type === 'placeholder_type_specifier',
     );
-  if (placeholders?.some(isTemplatePack))
-    return [...params.map(parameterKind), ...placeholders.map(() => 'type' as const)];
+  if (!placeholders?.length) return;
+  return {
+    ...(placeholders.some(isTemplatePack) && { templatePack: true }),
+    parameterKinds: [...params.map(parameterKind), ...placeholders.map(() => 'type' as const)],
+  };
 }
 
 // The grammar may leave the star in "class T = int*" outside the slot.
@@ -1340,7 +1347,10 @@ function inheritedClassDefault(
   before: readonly CppParameterSlot[],
   after: readonly CppParameterSlot[],
 ) {
-  if (splitIntegerArgument(value) || /^(?:true|false|nullptr|'(?:[^'\\\r\n]|\\.)+')$/u.test(value))
+  if (
+    splitIntegerArgument(value) ||
+    /^(?:true|false|nullptr|(?:u8|[LUu])?'(?:[^'\\\r\n]|\\.)+')$/u.test(value)
+  )
     return value;
   const type = stripCppSpecifiers(value.replaceAll(/[&*]/g, ' '));
   if (CPP_FUNDAMENTAL_POINTEE.test(type)) return value;
@@ -1447,8 +1457,8 @@ export function captureCppMemberLookupFacts(root: SyntaxNode, filePath: string) 
     if (!fn) return;
     const name = fn.childForFieldName('declarator');
     if (name?.type !== 'identifier') return;
-    const kinds = memberPackKinds(template, fn);
-    if (kinds) return record(node, name.text, { templatePack: true, parameterKinds: kinds });
+    const slots = memberTemplateSlots(template, fn);
+    if (slots) return record(node, name.text, slots);
     const facts = templateParameterFacts(template, '');
     if (facts) record(node, name.text, facts);
   }
@@ -2530,11 +2540,9 @@ function acceptsMemberTemplateArguments(method: SymbolDefinition, supplied?: rea
   const at = method.declarationRange;
   const facts = at && cppTypeNameAt(method.filePath, at);
   const kinds = facts?.parameterKinds;
-  if (
-    !facts?.templatePack &&
-    (!method.typeParameters?.length || supplied.length > method.typeParameters.length)
-  )
-    return false;
+  // The written list omits the slots invented for placeholder parameters.
+  const slots = kinds?.length ?? method.typeParameters?.length ?? 0;
+  if (!facts?.templatePack && (!slots || supplied.length > slots)) return false;
   if (!kinds?.length) return true;
   return supplied.every((arg, i) =>
     (kinds[i] ?? kinds.at(-1)) === 'type'

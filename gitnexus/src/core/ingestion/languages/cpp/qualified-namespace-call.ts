@@ -15,7 +15,6 @@ import {
   type OverloadNarrowingHookCtx,
 } from '../../scope-resolution/passes/overload-narrowing.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
-import { maskRawStrings } from './template-parameters.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import { findReceiverTypeBinding } from '../../scope-resolution/scope/walkers.js';
 import {
@@ -101,20 +100,6 @@ interface QualifiedLookup {
   readonly sameFactoryArgument: typeof cppSameFactoryArgument;
 }
 
-// Split on the masked spelling but look up each argument using the exact
-// literal. An embedded quote must not expose a comma or comment to the
-// shared scanner, and distinct raw strings can have the same length.
-function qualifiedTemplateArguments(member: string) {
-  if (!member.includes('R"')) return typeApplicationArguments(member) ?? [];
-  const { spelling, masked } = maskRawStrings(member);
-  let start = masked.indexOf('<') + 1;
-  return (typeApplicationArguments(masked) ?? []).map((argument) => {
-    const offset = masked.indexOf(argument, start);
-    start = offset + argument.length;
-    return spelling.slice(offset, start);
-  });
-}
-
 // A class qualifier can have a list of its own. Only the terminal list
 // supplies member arguments. Keep the qualifier intact for base lookup.
 export function explicitMemberArguments(site: ReferenceSite, name: string) {
@@ -124,7 +109,7 @@ export function explicitMemberArguments(site: ReferenceSite, name: string) {
   const member = parts?.member ?? raw;
   if (!member.startsWith(name) || !member.slice(name.length).trimStart().startsWith('<')) return;
   return {
-    supplied: qualifiedTemplateArguments(member),
+    supplied: typeApplicationArguments(member) ?? [],
     site: { ...site, rawQualifiedName: parts ? parts.receiver + '::' + name : undefined },
   };
 }
@@ -139,7 +124,7 @@ function qualifiedCallSpelling(receiver: string, member: string, raw?: string) {
     written.member.slice(member.length).trimStart().startsWith('<');
   return {
     receiver: written.member === member || explicit ? written.receiver : receiver,
-    explicit: explicit ? qualifiedTemplateArguments(written.member) : undefined,
+    explicit: explicit ? (typeApplicationArguments(written.member) ?? []) : undefined,
   };
 }
 
@@ -331,11 +316,12 @@ export function cppUnqualifiedFactoryResult(
   if (member !== call.name && !(template && member.endsWith('>'))) return;
   const ordinary = findCallableBindingsAndAdlBlocker(call.inScope, call.name, scopes, {
     position: call.atRange,
+    keepRedeclarations: true,
   });
   if (ordinary.nonCallableFound || ordinary.blockScopeDeclFound) return;
-  const explicit = template ? qualifiedTemplateArguments(member) : undefined;
+  const explicit = template ? (typeApplicationArguments(member) ?? []) : undefined;
   const caller = scopes.scopeTree.getScope(call.inScope);
-  const { declarations } = eligibleMemberDeclarations(
+  const eligible = eligibleMemberDeclarations(
     ordinary.callables,
     explicit,
     call,
@@ -343,9 +329,14 @@ export function cppUnqualifiedFactoryResult(
     scopes,
     lookup,
   );
-  const selected = narrowQualifiedCall([...declarations], call, false);
-  if (!selected || selected === 'ambiguous' || selected.ownerId || !selected.typeParameters?.length)
-    return;
+  const callables = admittedCallables(
+    eligible,
+    scopes,
+    caller && { filePath: caller.filePath, position: call.atRange },
+  );
+  const target = narrowQualifiedCall(callables, call, false);
+  if (!target || target === 'ambiguous' || target.ownerId || !target.typeParameters?.length) return;
+  const selected = visibleReturnDeclaration(eligible.declarations, target, call.inScope, scopes);
   const owner =
     pass.index.ownerScopeByDefId.get(selected.nodeId) ??
     scopes.moduleScopes.byFilePath.get(selected.filePath);
@@ -453,7 +444,7 @@ function factoryResult(
   };
   const returnAnnotation = lookup.factoryTypeArgument(
     producer,
-    qualifiedTemplateArguments(member),
+    typeApplicationArguments(member) ?? [],
     declared,
     site,
     (a, b) => lookup.sameFactoryArgument(a, b, site, scopes),
@@ -500,6 +491,25 @@ function eligibleMemberDeclarations(
   return { members, declarations };
 }
 
+// Check defaults on the visible prototype without discarding its body.
+// A single eligible declaration admits its whole redeclaration group.
+function admittedCallables(
+  { members, declarations }: ReturnType<typeof eligibleMemberDeclarations>,
+  scopes: ScopeResolutionIndexes,
+  caller: Parameters<typeof collapseCppRedeclarations>[2],
+  visible?: (def: SymbolDefinition) => boolean,
+) {
+  if (declarations.length === members.length)
+    return collapseCppRedeclarations(members, scopes, caller, visible);
+  const accepted = new Set(declarations);
+  return collapseCppRedeclarations(
+    members,
+    scopes,
+    caller,
+    (def) => accepted.has(def) && (!visible || visible(def)),
+  );
+}
+
 export function resolveCppQualifiedNamespaceMember(
   receiverName: string,
   memberName: string,
@@ -542,14 +552,11 @@ export function resolveCppQualifiedNamespaceMember(
     lookup,
   );
   if (declarations.length === 0) return alias ? 'ambiguous' : undefined;
-  // Check defaults on the visible prototype without discarding its body.
-  // A single eligible declaration admits its whole redeclaration group.
-  const accepted = declarations.length === members.length ? undefined : new Set(declarations);
-  const allHits = collapseCppRedeclarations(
-    members,
+  const allHits = admittedCallables(
+    { members, declarations },
     scopes,
     caller && { filePath: caller.filePath, position: callsite?.atRange },
-    accepted ? (def) => accepted.has(def) && (!alias || alias.visible(def)) : alias?.visible,
+    alias?.visible,
   );
   const viable = deductionCandidates(allHits, callsite, explicit, lookup, scopes);
   if (!viable.length) return 'ambiguous';

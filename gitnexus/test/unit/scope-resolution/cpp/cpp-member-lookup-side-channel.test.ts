@@ -118,7 +118,7 @@ struct Child : Base { using Base::read; friend struct Peer; };`,
     expect(collectCppMemberLookupSideChannel(file)).toEqual(facts);
   });
 
-  it.each(['42', '-7', '0x2aU', 'true', "'x'", 'nullptr'])(
+  it.each(['42', '-7', '0x2aU', 'true', "'x'", "L'x'", "u'x'", "U'x'", "u8'x'", 'nullptr'])(
     'retains a non-type default of %s on the completed class',
     (value) => {
       const file = 'forward-value.cpp';

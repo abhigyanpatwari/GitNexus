@@ -32,7 +32,7 @@ export function cppDependentReturnType(
 
 /** Retain literal spelling in signatures, but only rebind unqualified names in code. */
 export function* cppTemplateTokens(argument: string) {
-  const { masked: text, spelling } = maskRawStrings(argument);
+  const text = withoutTypeComments(argument);
   const code = new Set(syntaxOffsets(text));
   let qualified = false;
   // A preprocessing number includes dots, exponents and suffixes. Keep
@@ -42,7 +42,7 @@ export function* cppTemplateTokens(argument: string) {
     // syntaxOffsets hides -> so its > cannot close a template list.
     const arrow = token === '->' && code.has(index - 1);
     if (!arrow && !code.has(index)) {
-      yield [spelling.slice(index, index + token.length), false] as const;
+      yield [token, false] as const;
       continue;
     }
     if (!token.trim()) continue;
@@ -132,39 +132,6 @@ function lambdaCanStart(prefix: string, text: string, code: ReadonlySet<number>,
 function literalAffix(text: string, index: number, token: string) {
   if (/["']/.test(text[index - 1])) return true;
   return /["']/.test(text[index + token.length]) && /^(?:u8|[uUL])?R?$/.test(token);
-}
-
-// Raw text can contain quotes and comment markers. Locate the opener in
-// code, then resume the ordinary scanner after the matching )delimiter".
-function nextRawString(text: string, start: number) {
-  const opener = /R"([^\s()\\]{0,16})\(/y;
-  for (const i of syntaxOffsets(text, start)) {
-    if (text[i] !== 'R') continue;
-    opener.lastIndex = i;
-    const match = opener.exec(text);
-    if (!match) continue;
-    const closing = ')' + match[1] + '"';
-    const end = text.indexOf(closing, opener.lastIndex);
-    if (end !== -1) return { quote: i + 1, end: end + closing.length };
-  }
-}
-
-/** Remove comments outside raw strings. Keep offsets in the masked text
- * aligned with the spelling so a qualified name can retain its literals. */
-export function maskRawStrings(text: string) {
-  let start = 0;
-  let spelling = '';
-  let masked = '';
-  if (text.includes('R"')) {
-    for (let raw = nextRawString(text, start); raw; raw = nextRawString(text, start)) {
-      const before = withoutTypeComments(text.slice(start, raw.quote));
-      spelling += before + text.slice(raw.quote, raw.end);
-      masked += before + '"' + ' '.repeat(raw.end - raw.quote - 2) + '"';
-      start = raw.end;
-    }
-  }
-  const tail = withoutTypeComments(text.slice(start));
-  return { spelling: spelling + tail, masked: masked + tail };
 }
 
 // A non-type parameter may itself have a parameter list or an array bound.

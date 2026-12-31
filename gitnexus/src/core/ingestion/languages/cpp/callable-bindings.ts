@@ -124,12 +124,15 @@ function includedNamespaceFunctions(
  *
  * One pass, one stop — no divergence between callable collection and blocker
  * detection.
+ *
+ * `keepRedeclarations` returns every declaration, for a caller that still has
+ * to read the template defaults of each prototype.
  */
 export function findCallableBindingsAndAdlBlocker(
   startScope: ScopeId,
   name: string,
   scopes: ScopeResolutionIndexes,
-  options?: NameLookupOptions,
+  options?: NameLookupOptions & { readonly keepRedeclarations?: true },
 ): {
   callables: readonly SymbolDefinition[];
   nonCallableFound: boolean;
@@ -173,11 +176,13 @@ export function findCallableBindingsAndAdlBlocker(
   addClaimedConstructors(claim, name, scopes, callables);
   const caller = claim.scope ?? scopes.scopeTree.getScope(startScope);
   return {
-    callables: collapseCppRedeclarations(
-      [...callables.values()],
-      scopes,
-      caller && { filePath: caller.filePath, position: options?.position },
-    ),
+    callables: options?.keepRedeclarations
+      ? [...callables.values()]
+      : collapseCppRedeclarations(
+          [...callables.values()],
+          scopes,
+          caller && { filePath: caller.filePath, position: options?.position },
+        ),
     nonCallableFound:
       claim.status === 'blocked' || claim.bindings.some((binding) => !isCallable(binding)),
     // Imported functions introduced by using declarations do not suppress ADL.

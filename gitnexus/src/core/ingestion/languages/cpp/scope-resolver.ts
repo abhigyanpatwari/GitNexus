@@ -4,6 +4,7 @@ import {
   findEnclosingClassDef,
   isClassLike,
 } from '../../scope-resolution/scope/walkers.js';
+import type { DefinitionNamespaces } from '../../scope-resolution/utils/definition-id.js';
 import { cppEnclosingTypeSegment } from '../../class-extractors/configs/c-cpp.js';
 import { SupportedLanguages } from 'gitnexus-shared';
 import {
@@ -148,6 +149,11 @@ const qualifiedLookup = {
   sameFactoryArgument: cppSameFactoryArgument,
 };
 
+function isDeclaredGlobally(def: SymbolDefinition) {
+  const { namespacePrefix, graphNamespacePrefix }: DefinitionNamespaces = def;
+  return !def.qualifiedName?.includes('.') && !namespacePrefix && !graphNamespacePrefix;
+}
+
 // The injected name of a specialization is still Outer. Only its nested
 // types need the arguments in their path, so that Outer<int>.X and
 // Outer<long>.X map to different base nodes during inheritance resolution.
@@ -163,7 +169,7 @@ function qualifySpecializedNestedTypes(parsed: ParsedFile) {
       : def.qualifiedName;
     if (parent) def.qualifiedName = prefix + name;
     const segment = def.templateArguments?.length
-      ? cppEnclosingTypeSegment(name, def.templateArguments)
+      ? cppEnclosingTypeSegment(name, def.templateArguments, isDeclaredGlobally(def))
       : name;
     owners.set(def.nodeId, prefix + segment);
   }
@@ -272,7 +278,6 @@ export const cppScopeResolver: ScopeResolver = {
 
   populateOwners: (parsed: ParsedFile) => {
     populateClassOwnedMembers(parsed);
-    qualifySpecializedNestedTypes(parsed);
     // #1982: tag namespace-nested defs with their enclosing-namespace prefix so
     // resolveDefGraphId can map them to the namespace-qualified structure-phase
     // node (`NS.A.Inner`) instead of collapsing same-tail nested bases via the
@@ -287,6 +292,8 @@ export const cppScopeResolver: ScopeResolver = {
               .join('.')
           : prefix,
     });
+    // The enclosing namespace decides how to spell a global qualifier.
+    qualifySpecializedNestedTypes(parsed);
     // Resolve inline- and anonymous-namespace ranges (recorded at capture
     // time) to ScopeIds BEFORE `populateCppNonGloballyVisible` runs, so
     // both exemptions see the populated Sets.

@@ -53,7 +53,11 @@ import {
   normalizeCppTypeName,
 } from './interpret.js';
 import type { CppParameterKind } from './integer-literal.js';
-import { cppTemplateTokens, type CppParameterSlot } from './template-parameters.js';
+import {
+  cppDependentReturnType,
+  cppTemplateTokens,
+  type CppParameterSlot,
+} from './template-parameters.js';
 import {
   argumentTerms,
   registerPositionalClass,
@@ -502,6 +506,19 @@ function needsCallClassLookup(site: ReferenceSite): boolean {
   );
 }
 
+// make<T>() has no arguments to deduce from. Only the selected declaration
+// tells what a member access on its result designates.
+function isNullaryFactory({ type, typeParameters, ...def }: SymbolDefinition) {
+  return (
+    type === 'Function' &&
+    !(def.requiredParameterCount ?? def.parameterCount) &&
+    !!cppDependentReturnType(
+      def.returnType,
+      typeParameters?.map((p) => p.name),
+    )
+  );
+}
+
 // Factory results need declaration lookup for ::Name and for the pointee
 // of T* (including a dependent default) even without any aliases.
 function needsResultLookup(type: string | undefined) {
@@ -518,7 +535,7 @@ function needsClassLookup(file: ParsedFile, scopes: ScopeResolutionIndexes): boo
         !!def.templateArguments ||
         GLOBAL_TYPE.test(def.returnType ?? '') ||
         (def.typeParameters?.length &&
-          (needsResultLookup(def.returnType) || forwardTemplate(def))) ||
+          (needsResultLookup(def.returnType) || forwardTemplate(def) || isNullaryFactory(def))) ||
         // A direct Box<int>::run(T) needs bindings even without an alias.
         (def.type === 'Method' &&
           def.ownerId &&
@@ -2538,8 +2555,19 @@ function namesTemplateMember(alias: SymbolDefinition, owner: SymbolDefinition, u
   return false;
 }
 
+/** template<> struct Outer<int>::Inner replaces the members of Inner in one
+ * instance. It is recorded by its path from the enclosing namespace. */
+function isSpecializedMember(member: SymbolDefinition, index: AliasIndex) {
+  let scope = classScope(member.nodeId, index.scopes);
+  while (scope?.kind === 'Class' && scope.parent)
+    scope = index.scopes.scopeTree.getScope(scope.parent);
+  const path = scope && key(index.paths.get(scope.id) ?? scope.id, member.qualifiedName ?? '');
+  return !!path && index.specializations.has(path);
+}
+
 // A specialization can redeclare or omit the primary's nested class.
 function nestedArgumentMember(binding: AliasTarget, name: string, from: Scope, use: Use) {
+  if (!binding.applied && isSpecializedMember(binding.target, use.index)) return;
   const owner = aliasSpecialization(binding, from, use, false)?.target;
   if (!owner) return;
   const member = qualified(owner, name, use, from);

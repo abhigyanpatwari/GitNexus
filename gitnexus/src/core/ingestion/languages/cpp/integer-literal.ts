@@ -41,14 +41,17 @@ export function integerLiteralValue(digits: string): bigint | undefined {
   return BigInt(/^0[0-7]+$/.test(digits) ? `0o${digits.slice(1)}` : digits);
 }
 
-// Ordinary numeric escapes in the non-negative range of every char.
-// Other characters depend on the execution encoding or signedness.
+// A fixed parameter converts 'x', L'x' and 120 to one value. The type deduced
+// for auto still differs, so keep the spelling and its prefix there. Escapes
+// past 127 depend on the signedness of char.
 export function characterId(text: string, deduced: boolean): string | undefined {
-  const escape = /^'\\(?:x([\da-fA-F]+)|([0-7]{1,3}))'$/.exec(text);
-  if (!escape) return;
-  const value = escape[1] ? Number.parseInt(escape[1], 16) : Number.parseInt(escape[2], 8);
+  const match = /^(u8|[LUu])?'(?:\\x([\da-fA-F]+)|\\([0-7]{1,3})|(\w))'$/.exec(text);
+  if (!match) return;
+  const [, prefix = '', hex, octal, plain] = match;
+  if (plain) return deduced ? undefined : String(plain.charCodeAt(0));
+  const value = hex ? Number.parseInt(hex, 16) : Number.parseInt(octal, 8);
   if (value > 127) return;
-  return deduced ? String.raw`'\x${value.toString(16)}'` : String(value);
+  return deduced ? String.raw`${prefix}'\x${value.toString(16)}'` : String(value);
 }
 
 const UINT32_MAX = 0xffffffffn;

@@ -4830,3 +4830,252 @@ void Box<"."[0], ns::Tag>::In::run() { dot(); }`,
     ]);
   });
 });
+
+describe('C++ unqualified factories without an alias in the code', () => {
+  const result = useFixture('cpp-unqualified-factory-gate', {
+    'main.cpp': `struct Widget { void run(); };
+struct Other { void run(); };
+template<class T> T single() { return T(); }
+template<class T> T twice();
+template<class T> T twice() { return T(); }
+template<class T = Widget> T defaulted();
+template<class U> U defaulted() { return U(); }
+void one() { single<Widget>().run(); }
+void redeclared() { twice<Widget>().run(); }
+void omitted() { defaulted().run(); }
+void overridden() { defaulted<Other>().run(); }
+template<class T> T later();
+void early() { later().run(); }
+template<class T = Widget> T later();`,
+  });
+
+  it('merges declarations and keeps a default supplied only by the prototype', () => {
+    const run = 'Method:main.cpp:Widget.run#0';
+    const reached = callTargets(result()).filter(([, target]) => target.includes('.run#'));
+    expect(reached).toEqual([
+      ['omitted', run],
+      ['one', run],
+      ['overridden', 'Method:main.cpp:Other.run#0'],
+      ['redeclared', run],
+    ]);
+  });
+});
+
+describe('C++ explicit arguments for placeholder parameters', () => {
+  const result = useFixture('cpp-explicit-placeholder-arguments', {
+    'main.cpp': `struct S {
+  template<class T> void one(T, auto);
+  template<class T> void two(T, auto, const auto&);
+  template<int N> void value(auto);
+};
+void all(S& s) { s.one<int, double>(1, 2.0); }
+void partly(S& s) { s.one<int>(1, 2.0); }
+void both(S& s) { s.two<int, long, char>(1, 2L, 'c'); }
+void afterValue(S& s) { s.value<1, int>(2); }
+void tooMany(S& s) { s.one<int, double, char>(1, 2.0); }
+void wrongKind(S& s) { s.one<int, 3>(1, 2.0); }`,
+  });
+
+  it('counts the invented template parameters and checks their kind', () => {
+    expect(callTargets(result())).toEqual([
+      ['afterValue', 'Method:main.cpp:S.value#1'],
+      ['all', 'Method:main.cpp:S.one#2'],
+      ['both', 'Method:main.cpp:S.two#3'],
+      ['partly', 'Method:main.cpp:S.one#2'],
+    ]);
+  });
+});
+
+describe('C++ types nested several levels below a template instance', () => {
+  const result = useFixture('cpp-deep-nested-arguments', {
+    'main.cpp': `struct Widget { void run(); };
+template<class A, class B> struct Pair {};
+template<class T> struct Outer {
+  struct Inner {
+    struct Leaf { struct Tip {}; };
+    using Fixed = int;
+    using Held = Leaf;
+  };
+};
+namespace api {
+template<class R> R leaf(Pair<Outer<int>::Inner::Leaf, R>);
+template<class R> R tip(Pair<Outer<int>::Inner::Leaf::Tip, R>);
+template<class R> R fixed(Pair<Outer<int>::Inner::Fixed, R>);
+template<class R> R held(Pair<Outer<int>::Inner::Held, R>);
+}
+void useLeaf(Pair<Outer<int>::Inner::Leaf, Widget> p) { api::leaf(p).run(); }
+void useTip(Pair<Outer<int>::Inner::Leaf::Tip, Widget> p) { api::tip(p).run(); }
+void useFixed(Pair<int, Widget> p) { api::fixed(p).run(); }
+void keepHeld(Pair<Outer<int>::Inner::Leaf, Widget> p) { api::held(p); }
+void badInstance(Pair<Outer<long>::Inner::Leaf, Widget> p) { api::leaf(p).run(); }
+void badLevel(Pair<Outer<int>::Inner, Widget> p) { api::leaf(p).run(); }`,
+  });
+
+  it('compares every enclosing instance', () => {
+    const run = 'Method:main.cpp:Widget.run#0';
+    const reached = callTargets(result()).filter(([, target]) => target === run);
+    expect(reached).toEqual([
+      ['useFixed', run],
+      ['useLeaf', run],
+      ['useTip', run],
+    ]);
+  });
+
+  it('keeps a candidate whose alias names a member of the enclosing instance', () => {
+    const kept = callTargets(result()).filter(([source]) => source === 'keepHeld');
+    expect(kept).toEqual([['keepHeld', 'Function:main.cpp:held#1']]);
+  });
+});
+
+describe('C++ explicitly specialized members of a template instance', () => {
+  const result = useFixture('cpp-specialized-nested-member', {
+    'main.cpp': `struct Widget { void run(); };
+template<class A, class B> struct Pair {};
+template<class T> struct Outer { struct Inner { using Fixed = int; }; };
+template<> struct Outer<int>::Inner { using Fixed = long; };
+namespace app {
+template<class T> struct Outer { struct Inner { using Fixed = int; }; };
+template<> struct Outer<int>::Inner { using Fixed = long; };
+}
+namespace api {
+template<class R> R fixed(Pair<Outer<int>::Inner::Fixed, R>);
+template<class R> R nested(Pair<app::Outer<int>::Inner::Fixed, R>);
+}
+void keep(Pair<long, Widget> p) { api::fixed(p); }
+void bad(Pair<int, Widget> p) { api::fixed(p).run(); }
+void badNested(Pair<int, Widget> p) { api::nested(p).run(); }`,
+  });
+
+  it('does not read the primary member of a specialized class', () => {
+    const calls = callTargets(result());
+    expect(calls.filter(([, target]) => target.includes('.run#'))).toEqual([]);
+    expect(calls).toContainEqual(['keep', 'Function:main.cpp:fixed#1']);
+  });
+});
+
+describe('C++ encoded character literals in template values', () => {
+  const result = useFixture('cpp-encoded-character-values', {
+    'main.cpp': `struct Widget { void run(); };
+template<class A, class B> struct Pair {};
+template<class T, auto C> struct Box { void run(); };
+template<class T, auto C = L'x'> struct Later;
+template<class T, auto C> struct Later { void run(); };
+template<wchar_t C> struct Wide {};
+template<class T, wchar_t C> struct Typed { void run(); };
+using Short = Later<int>;
+namespace api {
+template<class T> Box<T, L'x'> wide();
+template<class T> Box<T, u8'x'> utf8();
+template<class T> Box<T, u'x'> utf16();
+template<class T> Box<T, U'x'> utf32();
+template<class T> Typed<T, L'x'> typed();
+template<class R> R same(Pair<Wide<L'x'>, R>);
+template<class R> R other(Pair<Wide<L'y'>, R>);
+}
+void fromWide() { api::wide<Widget>().run(); }
+void fromUtf8() { api::utf8<Widget>().run(); }
+void fromUtf16() { api::utf16<Widget>().run(); }
+void fromUtf32() { api::utf32<Widget>().run(); }
+void fromTyped() { api::typed<Widget>().run(); }
+void fromDefault(Short s) { s.run(); }
+void fromConverted(Pair<Wide<'x'>, Widget> p) { api::same(p).run(); }
+void fromNumeric(Pair<Wide<120>, Widget> p) { api::same(p).run(); }
+void badValue(Pair<Wide<'x'>, Widget> p) { api::other(p).run(); }`,
+  });
+
+  it('substitutes a factory result and compares values rather than spellings', () => {
+    const reached = callTargets(result()).filter(([, target]) => target.includes('.run#'));
+    const box = 'Method:main.cpp:Box.run#0';
+    const widget = 'Method:main.cpp:Widget.run#0';
+    expect(reached).toEqual([
+      ['fromConverted', widget],
+      ['fromDefault', 'Method:main.cpp:Later.run#0'],
+      ['fromNumeric', widget],
+      ['fromTyped', 'Method:main.cpp:Typed.run#0'],
+      ['fromUtf16', box],
+      ['fromUtf32', box],
+      ['fromUtf8', box],
+      ['fromWide', box],
+    ]);
+  });
+});
+
+describe('C++ raw strings in specialization arguments', () => {
+  const result = useFixture('cpp-raw-string-specializations', {
+    'main.cpp': `template<int N> struct Holder {};
+template<> struct Holder<sizeof(R"(a"//b)")> { void run(); };
+template<> struct Holder<sizeof("a//b")> { void run(); };
+void raw(Holder<sizeof(R"(a"//b)")>& h) { h.run(); }
+void ordinary(Holder<sizeof("a//b")>& h) { h.run(); }
+template<char C> struct Box {};
+template<> struct Box<R"tag(a"::b)tag"[2]> { struct In { void go(); }; };
+template<> struct Box<R"tag(a".b)tag"[2]> { struct In { void go(); }; };
+void colons();
+void dot();
+void Box<R"tag(a"::b)tag"[2]>::In::go() { colons(); }
+void Box<R"tag(a".b)tag"[2]>::In::go() { dot(); }`,
+  });
+
+  it('selects the specialization behind an embedded quote and comment marker', () => {
+    const reached = callTargets(result()).filter(([, target]) => target.includes('.run#'));
+    expect(reached).toEqual([
+      ['ordinary', 'Method:main.cpp:Holder<sizeof("a//b")>.run#0'],
+      ['raw', 'Method:main.cpp:Holder<sizeof(R"(a"//b)")>.run#0'],
+    ]);
+  });
+
+  it('keeps nested members of different literals apart', () => {
+    const go = (literal: string) => `Method:main.cpp:Box<R"tag(${literal})tag"[2]>.In.go#0`;
+    const calls = getRelationships(result(), 'CALLS')
+      .filter(({ target }) => target === 'colons' || target === 'dot')
+      .map(({ rel, target }) => [target, rel.sourceId]);
+    expect(calls.sort()).toEqual([
+      ['colons', go('a"::b')],
+      ['dot', go('a".b')],
+    ]);
+  });
+});
+
+describe('C++ global qualifiers in the scope of a specialization', () => {
+  const result = useFixture('cpp-global-specialization-scope', {
+    'main.cpp': `namespace ns { struct Tag {}; }
+template<class A, class B> struct Pair {};
+template<class T> struct Box {};
+template<> struct Box< ::ns::Tag> { struct In { void run(); }; };
+template<> struct Box<Pair<int, ::ns::Tag>> { struct In { void run(); }; };
+template<> struct Box<const ::ns::Tag> { struct In { void run(); }; };
+void direct();
+void nested();
+void constant();
+void Box<ns::Tag>::In::run() { direct(); }
+void Box<Pair<int, ns::Tag>>::In::run() { nested(); }
+void Box<const ns::Tag>::In::run() { constant(); }
+namespace app {
+namespace ns { struct Tag {}; }
+template<class T> struct Box {};
+template<> struct Box< ::ns::Tag> { struct In { void run(); }; };
+template<> struct Box<ns::Tag> { struct In { void run(); }; };
+void outer();
+void inner();
+void Box< ::ns::Tag>::In::run() { outer(); }
+void Box<ns::Tag>::In::run() { inner(); }
+}`,
+  });
+
+  it('joins equal spellings at global scope and separates a shadowed namespace', () => {
+    const calls = getRelationships(result(), 'CALLS').map(({ rel, target }) => [
+      target,
+      rel.sourceId,
+    ]);
+    const run = (owner: string) => `Method:main.cpp:${owner}.In.run#0`;
+    expect(calls.sort()).toEqual([
+      ['constant', run('Box<const ns.Tag>')],
+      ['direct', run('Box<ns.Tag>')],
+      ['inner', run('app.Box<ns.Tag>')],
+      ['nested', run('Box<Pair<int,ns.Tag>>')],
+      ['outer', run('app.Box<.ns.Tag>')],
+    ]);
+    const methods = [...result().graph.iterNodes()].filter((node) => node.label === 'Method');
+    expect(methods.map((node) => node.id).sort()).toEqual(calls.map(([, id]) => id).sort());
+  });
+});

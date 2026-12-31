@@ -221,6 +221,25 @@ function numericLiteralEnd(text: string, start: number): number {
   return start + 1;
 }
 
+// A raw string such as R"tag(a"b)tag" ends at its own delimiter, not at the
+// next quote. Its contents have no escapes.
+const rawOpener = /(?<=(?<!\p{ID_Continue})(?:u8|[LUu])?R)"([^\s()\\]{0,16})\(/uy;
+
+function rawStringScanner(text: string) {
+  let possible = text.includes('R"');
+  return (quote: number): number | undefined => {
+    if (!possible || text[quote] !== '"') return;
+    rawOpener.lastIndex = quote;
+    const match = rawOpener.exec(text);
+    if (!match) return;
+    const closing = ')' + match[1] + '"';
+    const end = text.indexOf(closing, rawOpener.lastIndex);
+    // Search for a missing delimiter once, not again at every later quote.
+    possible = end >= 0;
+    if (possible) return end + closing.length;
+  };
+}
+
 function quotedEnd(text: string, start: number, lastCommentEnd: number): number | undefined {
   let end = start + 1;
   while (end < text.length && text[end] !== text[start]) {
@@ -236,10 +255,15 @@ function angleOperatorEnd(text: string, i: number): number | undefined {
   if ((ch === '=' || ch === '-') && text[i + 1] === '>') return i + 2;
 }
 
+function tokenEnd(text: string, i: number, lastCommentEnd: number): number | undefined {
+  return '"\'`'.includes(text[i]) ? quotedEnd(text, i, lastCommentEnd) : angleOperatorEnd(text, i);
+}
+
 /** Comments and quoted strings are opaque even when they contain each other's delimiters. */
 function* opaqueSpans(text: string, start: number) {
   let lastCommentEnd = start;
   const hasApostrophe = text.includes("'");
+  const rawStringEnd = rawStringScanner(text);
   let cursor = start;
   while (cursor < text.length) {
     const i = cursor++;
@@ -255,10 +279,7 @@ function* opaqueSpans(text: string, start: number) {
       yield { start: i, end: cursor, comment: true };
       continue;
     }
-    const end =
-      ch === '"' || ch === "'" || ch === '`'
-        ? quotedEnd(text, i, lastCommentEnd)
-        : angleOperatorEnd(text, i);
+    const end = rawStringEnd(i) ?? tokenEnd(text, i, lastCommentEnd);
     if (end !== undefined) {
       cursor = end;
       yield { start: i, end, comment: false };

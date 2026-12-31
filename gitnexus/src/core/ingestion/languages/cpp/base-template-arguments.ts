@@ -38,7 +38,7 @@ function nestedOrigins(origin: Origin) {
 export type ArgumentRole =
   | 'receiver'
   | 'template'
-  | { readonly target: SymbolDefinition; readonly applied: BoundTemplate };
+  | { readonly target: SymbolDefinition; readonly applied?: BoundTemplate };
 
 // A compound alias must be expanded where it was declared, in the same
 // interning table as the written template arguments.
@@ -62,9 +62,11 @@ const MAX_DECLARATION_EXPANSIONS = 128;
 
 function constantTerm(text: string): Term | undefined {
   if (!splitIntegerArgument(text)) {
-    const code = Array.from(syntaxOffsets(text), (i) => text[i]).join('');
-    const names = code.match(/[A-Za-z_]\w*/g) ?? [];
-    if (names.some((name) => name !== 'sizeof' && !CPP_FUNDAMENTAL_POINTEE.test(name))) return;
+    const code = new Set(syntaxOffsets(text));
+    // The prefix of a literal such as R"(text)" or L'x' is not a name.
+    for (const { 0: name, index } of text.matchAll(/[A-Za-z_]\w*(?![\w"'])/g)) {
+      if (code.has(index) && name !== 'sizeof' && !CPP_FUNDAMENTAL_POINTEE.test(name)) return;
+    }
   }
   return { kind: 'constant', text };
 }
@@ -229,14 +231,18 @@ export function templateArgumentKeys(
       if (!term.qualifier.includes('<')) return lookup(qualifiedName(term), at);
       if (!shapes || --remaining < 0) return;
       const qualifier = parseCppTypeTerm(term.qualifier, 'source');
-      if (qualifier?.kind !== 'app') return;
+      if (qualifier?.kind !== 'app' && qualifier?.kind !== 'named') return;
       const instance = key(qualifier, at);
       if (!instance || expanding?.has(instance.id)) return;
       const shape = shapes.get(instance.id);
       if (!shape) return;
       const owner = scopes.defs.get(shape.name);
-      if (!owner || !validAliasArguments(owner, shape.args, facts(owner))) return;
-      const applied = { wanted: shape.args, argumentsOf, shapes };
+      if (!owner) return;
+      // The shape of a member such as Outer<int>::Inner holds its enclosing
+      // instance. The member itself has no arguments to select by.
+      const inside = shape.member !== undefined;
+      if (!inside && !validAliasArguments(owner, shape.args, facts(owner))) return;
+      const applied = inside ? undefined : { wanted: shape.args, argumentsOf, shapes };
       // An enclosing specialization can refer back to this same type.
       expanding ??= new Set();
       expanding.add(instance.id);
