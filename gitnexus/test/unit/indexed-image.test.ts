@@ -270,6 +270,28 @@ describe('classifyIndexedImages', () => {
     writeFileSync(path.join(dir, 'f.ts'), AFTER.replace(/\n/g, '\r\n'));
     expect((await classify(dir, 'unstaged', { 'f.ts': sha256(analyzed) })).pre).toEqual(['f.ts']);
   });
+
+  // An editor can save other line endings than a checkout writes.
+  const crlf = (text: string) => text.replaceAll('\n', '\r\n');
+  it.each([
+    { analyzed: 'LF', autocrlf: 'true', before: BEFORE, after: AFTER },
+    { analyzed: 'CRLF', autocrlf: 'input', before: crlf(BEFORE), after: crlf(AFTER) },
+  ])(
+    'matches a file analyzed with $analyzed under core.autocrlf=$autocrlf',
+    async ({ autocrlf, before, after }) => {
+      const dir = editedRepo((d) =>
+        execFileSync('git', ['config', 'core.autocrlf', autocrlf], { cwd: d }),
+      );
+      const oldSide = { pre: ['f.ts'], neither: [] };
+      expect(await classify(dir, 'unstaged', { 'f.ts': sha256(before) })).toEqual(oldSide);
+      execFileSync('git', ['add', 'f.ts'], { cwd: dir, stdio: 'pipe' });
+      expect(await classify(dir, 'staged', { 'f.ts': sha256(before) })).toEqual(oldSide);
+      expect(await classify(dir, 'staged', { 'f.ts': sha256(after) })).toEqual({
+        pre: [],
+        neither: [],
+      });
+    },
+  );
 });
 
 describe('stagedRangeToHead', () => {
