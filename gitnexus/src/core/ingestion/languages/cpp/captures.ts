@@ -16,6 +16,7 @@ import {
   syntheticCapture,
   type SyntaxNode,
 } from '../../utils/ast-helpers.js';
+import { climbAncestors } from '../../utils/ancestor-climb.js';
 import { cppTypedefOwner } from '../../class-extractors/configs/c-cpp.js';
 import { getCppParser, getCppScopeQuery } from './query.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
@@ -382,19 +383,20 @@ function recoverAliasComparison(
 
 // A template-id can appear in a type or requirement without calling the
 // method. The grammar parses the noexcept operator as a call expression.
-function unevaluatedMember(call: SyntaxNode) {
-  for (let at = call.parent; at && at.type !== 'compound_statement'; at = at.parent) {
-    switch (at.type) {
-      case 'decltype':
-      case 'sizeof_expression':
-      case 'noexcept':
-      case 'requires_expression':
-        return true;
-      case 'call_expression':
-        if (at.childForFieldName('function')?.text === 'noexcept') return true;
-    }
+function unevaluatedAt(ancestor: SyntaxNode): boolean | undefined {
+  switch (ancestor.type) {
+    case 'compound_statement':
+      return false;
+    case 'decltype':
+    case 'sizeof_expression':
+    case 'noexcept':
+    case 'requires_expression':
+      return true;
+    case 'call_expression':
+      return ancestor.childForFieldName('function')?.text === 'noexcept' || undefined;
+    default:
+      return undefined;
   }
-  return false;
 }
 
 /** Keep the written path for namespace lookup and the terminal receiver
@@ -402,6 +404,7 @@ function unevaluatedMember(call: SyntaxNode) {
 function captureCppQualifiedName(
   nodeMap: Record<string, SyntaxNode>,
   grouped: Record<string, Capture>,
+  unevaluated: Map<number, boolean>,
 ): boolean {
   const callee = nodeMap['@reference.qualified-name'];
   if (callee) {
@@ -411,7 +414,7 @@ function captureCppQualifiedName(
         ? terminal.childForFieldName('name')
         : terminal;
     const member = nodeMap['@reference.call.member'];
-    if (member && unevaluatedMember(member)) return false;
+    if (member && climbAncestors(member, unevaluated, unevaluatedAt, false)) return false;
     if (name?.type !== (member ? 'field_identifier' : 'identifier')) return false;
     nodeMap['@reference.name'] = name;
     grouped['@reference.name'] = nodeToCapture('@reference.name', name);
@@ -495,6 +498,7 @@ export function emitCppScopeCaptures(
   resetCppFileLookupIndex(ctad.templates);
 
   const typedefBases = new Map<number, string>();
+  const unevaluated = new Map<number, boolean>();
 
   // #2432: per-file deadline for the loop below (see cppCaptureBudgetMs).
   // Checked every 64 matches — post-index a single iteration is microseconds,
@@ -531,7 +535,7 @@ export function emitCppScopeCaptures(
     }
     recordCppIndexDeclaration(nodeMap, filePath);
     recordCppIndexSpecialization(nodeMap['@scope.class'], filePath);
-    if (!captureCppQualifiedName(nodeMap, grouped)) continue;
+    if (!captureCppQualifiedName(nodeMap, grouped, unevaluated)) continue;
     recoverAliasComparison(nodeMap, grouped);
 
     if (Object.keys(grouped).length === 0) continue;

@@ -28,6 +28,7 @@ import { conflictingTemplateArguments, type CppSameType } from './constraint-fil
 import { preferCppConstraint } from './constraint-order.js';
 import {
   callableRedeclarationSignature,
+  comparePositions,
   collapseCppRedeclarations,
   findCallableBindingsAndAdlBlocker,
   visiblePrototypes,
@@ -38,7 +39,7 @@ import type { cppTypeNameAt } from './member-lookup.js';
 import type { cppFactoryTypeArgument, CppDefaultSource } from './ctad.js';
 import {
   CPP_FUNDAMENTAL_POINTEE,
-  CPP_VALUE_ARGUMENT_PREFIX,
+  cppArgumentFitsKind,
   normalizeCppTypeName,
   cppStandardFactory,
 } from './interpret.js';
@@ -107,7 +108,7 @@ export function explicitMemberArguments(site: ReferenceSite, name: string) {
   if (site.callForm !== 'member' || name !== site.name || !raw?.includes('<')) return;
   const parts = splitCppQualifiedCallee(raw);
   const member = parts?.member ?? raw;
-  if (!member.startsWith(name) || !member.slice(name.length).trimStart().startsWith('<')) return;
+  if (!hasExplicitArguments(member, name)) return;
   return {
     supplied: typeApplicationArguments(member) ?? [],
     site: { ...site, rawQualifiedName: parts ? parts.receiver + '::' + name : undefined },
@@ -119,9 +120,7 @@ export function explicitMemberArguments(site: ReferenceSite, name: string) {
 function qualifiedCallSpelling(receiver: string, member: string, raw?: string) {
   const written = raw ? splitCppQualifiedCallee(raw) : undefined;
   if (!written) return { receiver };
-  const explicit =
-    written.member.startsWith(member) &&
-    written.member.slice(member.length).trimStart().startsWith('<');
+  const explicit = hasExplicitArguments(written.member, member);
   return {
     receiver: written.member === member || explicit ? written.receiver : receiver,
     explicit: explicit ? (typeApplicationArguments(written.member) ?? []) : undefined,
@@ -172,7 +171,7 @@ function templateDefaultsVisible(
 ) {
   const at = def.declarationRange;
   if (!caller || !site?.atRange || !at) return true;
-  if (caller.filePath === def.filePath) return compareStart(at, site.atRange) <= 0;
+  if (caller.filePath === def.filePath) return comparePositions(at, site.atRange) <= 0;
   return cppHeaderVisibleBefore(scopes, caller.filePath, site.atRange.startLine, def.filePath);
 }
 
@@ -206,19 +205,19 @@ function acceptsExplicitArguments(
       return false;
     if (!templateDefaultsVisible(def, site, caller, scopes)) return false;
   }
-  return args.every((arg, i) =>
-    facts.parameterKinds?.[i] === 'type'
-      ? !CPP_VALUE_ARGUMENT_PREFIX.test(arg)
-      : !CPP_FUNDAMENTAL_POINTEE.test(arg),
-  );
+  return args.every((arg, i) => cppArgumentFitsKind(arg, facts.parameterKinds?.[i]));
+}
+
+function hasExplicitArguments(spelling: string, name: string) {
+  return spelling.startsWith(name) && spelling.slice(name.length).trimStart().startsWith('<');
+}
+
+function writtenCallee(site: ReferenceSite) {
+  return site.rawQualifiedName ?? site.explicitReceiver?.name + '::' + site.name;
 }
 
 function producerKey(scope: ScopeId, point: NonNullable<TypeRef['lookupPosition']>) {
   return `${scope}\0${point.startLine}:${point.startCol}`;
-}
-
-function compareStart(a: Range, b: Range) {
-  return a.startLine - b.startLine || a.startCol - b.startCol;
 }
 
 // Find the outer call of an initializer without scanning all the calls
@@ -228,7 +227,7 @@ function producerSite(sites: readonly ReferenceSite[], binding: Range) {
   let hi = sites.length;
   while (lo < hi) {
     const mid = (lo + hi) >>> 1;
-    if (compareStart(sites[mid].atRange, binding) < 0) lo = mid + 1;
+    if (comparePositions(sites[mid].atRange, binding) < 0) lo = mid + 1;
     else hi = mid;
   }
   const site = sites[lo];
@@ -248,7 +247,7 @@ function indexBoundProducers(
   calls: Map<string, ReferenceSite>,
 ) {
   if (!scope.typeBindings.size) return;
-  sites.sort((a, b) => compareStart(a.atRange, b.atRange));
+  sites.sort((a, b) => comparePositions(a.atRange, b.atRange));
   for (const [name, ref] of scope.typeBindings) {
     if (!ref.bindingRange || !ref.lookupPosition || ref.lookupPurpose !== 'value') continue;
     // Extraction cannot distinguish std from client::std. Give a visible
@@ -311,9 +310,8 @@ export function cppUnqualifiedFactoryResult(
   const call = pass?.calls.get(producerKey(site.inScope, site.atRange));
   if (!call || call.explicitReceiver || call.arity !== 0) return;
   const member = expression.replace(/\(\s*\)$/, '').trimEnd();
-  const template =
-    member.startsWith(call.name) && member.slice(call.name.length).trimStart().startsWith('<');
-  if (member !== call.name && !(template && member.endsWith('>'))) return;
+  const template = hasExplicitArguments(member, call.name) && member.endsWith('>');
+  if (member !== call.name && !template) return;
   const ordinary = findCallableBindingsAndAdlBlocker(call.inScope, call.name, scopes, {
     position: call.atRange,
     keepRedeclarations: true,
@@ -367,10 +365,8 @@ export function cppIndexedFactory(
       .get(scopes)
       ?.calls.get(producerKey(site.inScope, site.atRange));
     if (!producer?.explicitReceiver || producer.name !== chain.steps[0].name) return;
-    const callee =
-      producer.rawQualifiedName ?? producer.explicitReceiver?.name + '::' + producer.name;
     type = resolveCppQualifiedCallee(
-      callee,
+      writtenCallee(producer),
       site.inScope,
       scopes,
       producer.atRange,
@@ -394,7 +390,7 @@ export function resolveCppQualifiedCallee(
   if (!pass || !site) return;
   // A binding can enclose several calls. Check the whole spelling, keeping
   // any leading global qualifier that type normalization stripped.
-  const written = site.rawQualifiedName ?? site.explicitReceiver?.name + '::' + site.name;
+  const written = writtenCallee(site);
   if (
     written !== callee &&
     written.replace(/^::/, '').replace(/\s/g, '') !== callee.replace(/\s/g, '')
@@ -585,7 +581,7 @@ function declarationAnchor(
       member.filePath === selected.filePath &&
       member.declarationRange &&
       first.declarationRange &&
-      compareStart(member.declarationRange, first.declarationRange) < 0 &&
+      comparePositions(member.declarationRange, first.declarationRange) < 0 &&
       callableRedeclarationSignature(member, scopes) === signature
     )
       first = member;

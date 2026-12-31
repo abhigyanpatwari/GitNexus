@@ -6,7 +6,7 @@
  */
 
 import { readFileSync } from 'node:fs';
-import { describe, it, expect, beforeEach } from 'vitest';
+import { afterEach, describe, it, expect, beforeEach, vi } from 'vitest';
 import Parser from 'tree-sitter';
 import { SupportedLanguages } from 'gitnexus-shared';
 import { getLanguageGrammar } from '../../../../src/core/tree-sitter/parser-loader.js';
@@ -858,6 +858,46 @@ describe('emitCppScopeCaptures — references', () => {
     const m = findMatch(src, (t) => t.includes('@reference.write'));
     expect(m).toBeDefined();
     expect(m!['@reference.name'].text).toBe('val');
+  });
+});
+
+describe('emitCppScopeCaptures — explicit member template arguments', () => {
+  const memberCalls = (src: string) =>
+    allMatches(src, (tags) => tags.includes('@reference.call.member')).map(
+      (match) => match['@reference.name'].text,
+    );
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    ['a chain that is called', 'void f(B b) { b.add<A>().get<int>(); }', ['add', 'get']],
+    ['an operand of decltype', 'void f(B b) { decltype(b.add<A>().get<int>()) x; }', []],
+    ['an operand of noexcept', 'void f(B b) { bool x = noexcept(b.add<A>().get<int>()); }', []],
+    [
+      'an operand next to a call',
+      'void f(B b) { use(sizeof(b.add<A>()), b.get<int>()); }',
+      ['get'],
+    ],
+    [
+      'a lambda body inside an operand',
+      'void f(B b) { bool x = noexcept(b.add<A>([&] { b.get<int>(); })); }',
+      ['get'],
+    ],
+  ])('handles %s', (_, src, expected) => {
+    expect(memberCalls(src).sort()).toEqual(expected);
+  });
+
+  it('climbs the ancestors of a long chain once, not once per call', () => {
+    const { SyntaxNode } = Parser as unknown as { SyntaxNode: { prototype: Parser.SyntaxNode } };
+    const parent = vi.spyOn(SyntaxNode.prototype, 'parent', 'get');
+    const lookups = (length: number) => {
+      parent.mockClear();
+      expect(memberCalls(`void f(B b) { b${'.add<A>()'.repeat(length)}; }`)).toHaveLength(length);
+      return parent.mock.calls.length;
+    };
+    expect(lookups(80)).toBeLessThan(lookups(40) * 2.5);
   });
 });
 

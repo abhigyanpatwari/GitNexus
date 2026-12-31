@@ -5,6 +5,7 @@ import {
   withoutTypeComments,
 } from '../../utils/type-parameters.js';
 import type { CaptureMatch, ParsedImport, ParsedTypeBinding, TypeRef } from 'gitnexus-shared';
+import type { CppParameterKind } from './integer-literal.js';
 
 /**
  * Interpret a C++ import capture into a ParsedImport.
@@ -256,6 +257,11 @@ export const CPP_FUNDAMENTAL_POINTEE =
 /** Unambiguous value expressions in a template argument list. */
 export const CPP_VALUE_ARGUMENT_PREFIX =
   /^(?:[\d(+-]|(?:u8|[LUu])?R?['"]|(?:true|false|nullptr|sizeof|alignof|noexcept)(?!\p{XID_Continue}))/u;
+
+/** Whether an explicit template argument can fill a parameter of this kind. */
+export function cppArgumentFitsKind(arg: string, kind: CppParameterKind | undefined) {
+  return !(kind === 'type' ? CPP_VALUE_ARGUMENT_PREFIX : CPP_FUNDAMENTAL_POINTEE).test(arg);
+}
 
 const squeezeWhitespace = (text: string): string => text.replace(/\s+/g, '');
 

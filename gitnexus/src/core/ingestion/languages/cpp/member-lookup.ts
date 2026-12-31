@@ -57,11 +57,7 @@ import {
   type ResolveArgument,
 } from './base-template-arguments.js';
 import { canonicalCppTypeTerm } from './template-specialization.js';
-import {
-  CPP_FUNDAMENTAL_POINTEE,
-  CPP_VALUE_ARGUMENT_PREFIX,
-  stripCppSpecifiers,
-} from './interpret.js';
+import { CPP_FUNDAMENTAL_POINTEE, cppArgumentFitsKind, stripCppSpecifiers } from './interpret.js';
 import {
   isCppParameterKind,
   splitIntegerArgument,
@@ -842,7 +838,7 @@ function acceptsFixedParameter(
   return rank < 5;
 }
 
-function classParameterSlots(target: SymbolDefinition) {
+export function classParameterSlots(target: SymbolDefinition) {
   return cppTemplateFacts(target)?.parameterSlots ?? target.typeParameters ?? [];
 }
 
@@ -2544,11 +2540,7 @@ function acceptsMemberTemplateArguments(method: SymbolDefinition, supplied?: rea
   const slots = kinds?.length ?? method.typeParameters?.length ?? 0;
   if (!facts?.templatePack && (!slots || supplied.length > slots)) return false;
   if (!kinds?.length) return true;
-  return supplied.every((arg, i) =>
-    (kinds[i] ?? kinds.at(-1)) === 'type'
-      ? !CPP_VALUE_ARGUMENT_PREFIX.test(arg)
-      : !CPP_FUNDAMENTAL_POINTEE.test(arg),
-  );
+  return supplied.every((arg, i) => cppArgumentFitsKind(arg, kinds[i] ?? kinds.at(-1)));
 }
 
 function chooseOverload(

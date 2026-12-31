@@ -77,6 +77,7 @@ import {
 } from './template-specialization.js';
 import { substituteBindingsInRawType } from './ctad.js';
 import {
+  classParameterSlots,
   bindCppClassFriends,
   bindCppMemberUsings,
   type CppAccessContext,
@@ -1794,8 +1795,7 @@ export function cppAliasSpecializationMatcher(
   const index = byPass.get(scopes);
   if (!index) return;
   const body = completedPrimary(candidates, index);
-  const slots = cppTemplateFacts(primary)?.parameterSlots ?? primary.typeParameters;
-  const missingDefault = slots?.[wanted.length]?.defaultType !== undefined;
+  const missingDefault = classParameterSlots(primary)[wanted.length]?.defaultType !== undefined;
   if (!missingDefault && !body) {
     if (!index.names.size) return;
     const mentionsAlias = (arg: string) =>
@@ -2094,12 +2094,12 @@ function canForwardBaseArguments(
     if (!sameTemplateArguments(written, argumentsOf(undefined, defaults, def))) return false;
   }
   const facts = cppTemplateFacts(child);
-  const params = facts?.parameterSlots ?? child.typeParameters;
+  const params = classParameterSlots(child);
   return supplied.every((name, i) => {
     const key = keys[i];
     if (key) return !!key.isValue === (kinds[i] !== 'type');
     const forwarded = kinds[i] === 'type' ? forwardedParameterName(name) : name;
-    const slot = forwarded ? (params?.findIndex((param) => param.name === forwarded) ?? -1) : -1;
+    const slot = forwarded ? params.findIndex((param) => param.name === forwarded) : -1;
     const kind = slot >= 0 ? facts?.parameterKinds?.[slot] : undefined;
     if (kind) return (kind === 'type') === (kinds[i] === 'type');
     // Named values are not interned as integer literals by the type binder.
@@ -2134,7 +2134,7 @@ function aliasBaseArguments(
   instance?: AliasTarget,
 ) {
   const template = instance ? def : use.index.templateAliases.get(def.nodeId);
-  const params = cppTemplateFacts(def)?.parameterSlots ?? def.typeParameters ?? [];
+  const params = classParameterSlots(def);
   const isTemplate = params.length > 0;
   if (isTemplate !== (typeArguments !== undefined)) return null;
   const suffix = typeArguments && '<' + typeArguments.join(',') + '>';

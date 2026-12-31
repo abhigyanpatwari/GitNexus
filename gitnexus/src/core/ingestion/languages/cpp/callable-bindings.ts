@@ -400,7 +400,7 @@ interface LookupSite {
   readonly position?: SourcePosition;
 }
 
-function comparePositions(a: SourcePosition, b: SourcePosition) {
+export function comparePositions(a: SourcePosition, b: SourcePosition) {
   return a.startLine - b.startLine || a.startCol - b.startCol;
 }
 
