@@ -60,10 +60,11 @@ it.each(['preflight', 'first HEAD read', 'analysis'] as const)(
         return false;
       });
     mocks.readHeadIdentity.mockResolvedValue('commit');
+    let abortedBeforeRelease: boolean | undefined;
     if (phase === 'first HEAD read')
       mocks.readHeadIdentity.mockImplementationOnce(async (_repo, signal) => {
-        await new Promise((resolve) => signal.addEventListener('abort', resolve));
         await held;
+        abortedBeforeRelease = signal.aborted;
         return null;
       });
     mocks.analyze.mockImplementation(async () => {
@@ -98,7 +99,11 @@ it.each(['preflight', 'first HEAD read', 'analysis'] as const)(
       await run;
       expect(process.listeners('message')).not.toContain(control);
       expect(mocks.analyze).toHaveBeenCalledTimes(phase === 'analysis' ? 1 : 0);
+      if (phase === 'first HEAD read') expect(abortedBeforeRelease).toBe(true);
     } finally {
+      // After a failed check the watcher may still run: stop it, or `run` never ends.
+      for (const listener of process.listeners('message'))
+        if (!listeners.includes(listener)) listener({ type: 'cancel' }, undefined);
       finish();
       await run;
       await fs.rm(root, { recursive: true, force: true });
