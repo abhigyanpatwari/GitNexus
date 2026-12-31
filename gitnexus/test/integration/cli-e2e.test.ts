@@ -1248,8 +1248,9 @@ describe('CLI end-to-end', () => {
               } catch (error) {
                 settled = true;
                 clearTimeout(timer);
+                // The caller deletes the repository, so let the watcher end first.
+                child.once('close', () => reject(error));
                 child.kill('SIGTERM');
-                reject(error);
               }
             }, 200);
           };

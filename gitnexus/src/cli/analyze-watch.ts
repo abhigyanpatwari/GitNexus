@@ -336,10 +336,15 @@ export async function startWatchFileLoop(
   onWatcherError: (error: unknown) => void = (error) => onError(error, []),
   /** Absolute `GITNEXUS_RC` path; its edits, replacements and removal reload config. */
   externalConfigPath?: string,
-  /** Use the same Git ignore policy for filtering paths and reloading controls. */
-  noGitignore = Boolean(process.env.GITNEXUS_NO_GITIGNORE),
-  /** Cancels the start: the first refresh does not run. The caller still closes the loop. */
-  startSignal?: AbortSignal,
+  {
+    noGitignore = Boolean(process.env.GITNEXUS_NO_GITIGNORE),
+    startSignal,
+  }: {
+    /** Use the same Git ignore policy for filtering paths and reloading controls. */
+    noGitignore?: boolean;
+    /** Cancels the start: the first refresh does not run. The caller still closes the loop. */
+    startSignal?: AbortSignal;
+  } = {},
 ): Promise<WatchFileLoop> {
   const watch = await loadWatch();
   const isIgnoreControl = (filePath: string) => isIgnoreControlPath(filePath, noGitignore);
@@ -471,9 +476,11 @@ export async function startWatchFileLoop(
   let head: string | null | undefined;
   let headTimer: NodeJS.Timeout | undefined;
   const headAbort = new AbortController();
-  startSignal?.addEventListener('abort', () => headAbort.abort(), { once: true });
+  const headSignal = startSignal
+    ? AbortSignal.any([startSignal, headAbort.signal])
+    : headAbort.signal;
   const pollHead = async (): Promise<void> => {
-    const current = await readHeadIdentity(repoPath, headAbort.signal);
+    const current = await readHeadIdentity(repoPath, headSignal);
     if (closed) return;
     // The first poll only sets the value to compare with. If it fails, the next
     // one that works starts a refresh, because a commit may have been missed.
@@ -753,8 +760,7 @@ export async function watchCommandWithRunnerIdentity(
               stopWatching();
             },
             process.env[GITNEXUS_RC_ENV]?.trim() || undefined,
-            undefined,
-            cancellation.signal,
+            { startSignal: cancellation.signal },
           );
         } catch (error) {
           cliError(

@@ -426,7 +426,7 @@ describe('watch filesystem integration', () => {
         recordRefreshError,
         undefined,
         undefined,
-        noGitignore,
+        { noGitignore },
       );
       loops.push(loop);
 

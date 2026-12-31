@@ -54,6 +54,22 @@ it('refreshes when a branch without a commit is seen after a failed first look',
   }
 });
 
+it('cancels Git and skips the first refresh when the start is already canceled', async () => {
+  const abortedAtCall: boolean[] = [];
+  mocks.readHeadIdentity.mockImplementation(async (_repo, signal) => {
+    abortedAtCall.push(signal.aborted);
+    return null;
+  });
+  const refresh = vi.fn(async () => {});
+  const canceled = AbortSignal.abort();
+  const loop = await startWatchFileLoop(repo, 10, refresh, () => {}, undefined, undefined, {
+    startSignal: canceled,
+  });
+  await loop.close();
+  expect(abortedAtCall).toEqual([true]);
+  expect(refresh).not.toHaveBeenCalled();
+});
+
 it('cancels Git when it closes, and closes without waiting for it and without retrying a failed refresh', async () => {
   let answer!: (head: string) => void;
   const pending = new Promise<string>((resolve) => (answer = resolve));
