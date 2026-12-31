@@ -382,8 +382,15 @@ describe('automatic re-check', () => {
     });
     expect(probeQueryService).toHaveBeenCalledTimes(1);
 
+    // Still throttled 1 ms before the Retry-After (+250 ms buffer) expires:
+    // no early re-probe.
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(45_250);
+      await vi.advanceTimersByTimeAsync(45_249 - QUERY_READINESS_RETRY_DELAYS_MS[0]);
+    });
+    expect(probeQueryService).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
     });
 
     // The re-probe verifies for real: this repo cannot be queried.
