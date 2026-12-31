@@ -80,6 +80,20 @@ def test_summary_human_readable_formats(tmp_path, options, heading):
     assert heading in result.stdout
 
 
+def test_invalid_summary_format_fails_before_loading_or_evaluating(tmp_path, monkeypatch):
+    load = Mock(return_value={"demo_baseline": {"preds": {"one": {}}}})
+    evaluate = Mock(return_value={})
+    monkeypatch.setattr(analyze_results, "load_run_results", load)
+    monkeypatch.setattr(analyze_results, "run_swebench_evaluation", evaluate)
+
+    result = CliRunner().invoke(analyze_results.app, ["summary", str(tmp_path), "--format", "jsno", "--swebench-eval"])
+
+    assert result.exit_code == 2
+    assert "jsno" in result.output
+    load.assert_not_called()
+    evaluate.assert_not_called()
+
+
 @pytest.mark.parametrize("output_format", ["json", "csv"])
 def test_summary_stdout_is_parseable_when_redirected(tmp_path, output_format):
     model = "demo,[bold]model"
