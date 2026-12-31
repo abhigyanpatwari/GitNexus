@@ -57,6 +57,22 @@ def metadata(path):
     return obj
 
 
+def read_plan(value):
+    """Read a regular, bounded plan from the reviewer's own private directory."""
+    path = absolute(Path.cwd() / value)
+    if path.parent.is_symlink():
+        raise ValueError("Choose the original review directory")
+    parent = Path(os.path.realpath(path.parent, strict=True))
+    with directory(parent) as fd:
+        st = os.fstat(fd)
+        if st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise ValueError("Keep the plan in a private directory")
+        source = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+        if source.st_uid != os.getuid() or source.st_nlink != 1 or not stat.S_ISREG(source.st_mode):
+            raise ValueError("Expected an owned review file")
+    return json.loads(small(parent / path.name, 16 * 1024 * 1024))
+
+
 def git(repo, *args):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     return subprocess.check_output(["git", "--no-optional-locks", "-C", repo, *args],
@@ -78,11 +94,11 @@ def identity(repo):
         raise ValueError("Incomplete worktree list")
     with directory(common) as fd:
         st = os.fstat(fd)
-    return dict(repo=str(root), checkout=list(stamp(root.lstat())[:2]),
-                uid=os.getuid(), user=pwd.getpwuid(os.getuid()).pw_name,
-                git=[str(common), st.st_dev, st.st_ino], registry=hashlib.sha256(data).hexdigest(),
-                worktrees=trees, namespace=os.readlink("/proc/self/ns/mnt"),
-                host=os.uname().nodename)
+    return {"repo": str(root), "checkout": list(stamp(root.lstat())[:2]),
+            "uid": os.getuid(), "user": pwd.getpwuid(os.getuid()).pw_name,
+            "git": [str(common), st.st_dev, st.st_ino], "registry": hashlib.sha256(data).hexdigest(),
+            "worktrees": trees, "namespace": os.readlink("/proc/self/ns/mnt"),
+            "host": os.uname().nodename}
 
 
 def mounts():
@@ -120,8 +136,8 @@ def disks(paths, table):
             alias["possible_alias"] = True
             seen[dev] = alias
         else:
-            seen[dev] = dict(mounts=[str(path)], device=dev, capacity=size,
-                             free=v.f_bavail * v.f_frsize, overlay=table[path][1] == "overlay")
+            seen[dev] = {"mounts": [str(path)], "device": dev, "capacity": size,
+                         "free": v.f_bavail * v.f_frsize, "overlay": table[path][1] == "overlay"}
             result.append(seen[dev])
     return result
 
@@ -134,15 +150,15 @@ def memory():
         except (OSError, ValueError):
             result["cgroup_" + name] = None
     try:
-        fields = dict(line.split() for line in Path("/sys/fs/cgroup/memory.events").read_text().splitlines())
+        fields = {k: v for k, v in map(str.split, Path("/sys/fs/cgroup/memory.events").read_text().splitlines())}
         result["oom_kill"] = int(fields["oom_kill"])
     except (OSError, KeyError, ValueError):
-        pass
+        result["oom_kill"] = None
     try:
         mem = (PROC / "meminfo").read_text()
         result["available_bytes"] = int(re.search(r"MemAvailable:\s+(\d+)", mem)[1]) * 1024
     except (TypeError, OSError):
-        pass
+        result["available_bytes"] = None
     return result
 
 
@@ -161,8 +177,8 @@ def container_paths(procs):
                    for proc in procs)):
         raise PermissionError
     sudo = ["/usr/bin/sudo", "-n", "-k", "--"]
-    opts = dict(cwd="/", env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
-                stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
+    opts = {"cwd": "/", "env": {"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+            "stdin": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "timeout": 4}
     files = subprocess.check_output([*sudo, "/usr/bin/find",
         *(proc / key for proc in procs for key in ("cwd", "fd")),
         "-maxdepth", "1", "-type", "l", "-printf", r"%p\0%l\0"], **opts).split(b"\0")
@@ -174,52 +190,84 @@ def container_paths(procs):
     return links, maps.splitlines()
 
 
-def activity(roots):
-    """Probe even sleeping processes. A permission gap invalidates a negative result."""
-    busy, locks = {str(r): set() for r in roots}, set()
-    complete = (PROC / "self").is_dir() and not re.search(
-        rb"\bhidepid=(?!0\b|off\b)", (PROC / "mounts").read_bytes())
-    prefixes = tuple(r + "/" for r in busy)
+class ProcessPaths:
+    """Keep only the type of match and PID. Never retain raw process arguments."""
 
-    def record(path, kind, pid):
+    def __init__(self, roots):
+        self.busy = {str(r): set() for r in roots}
+        self.prefixes = tuple(r + "/" for r in self.busy)
+
+    def record(self, path, kind, pid):
         path = path.removesuffix(" (deleted)")
-        if path in busy or path.startswith(prefixes):
+        if path in self.busy or path.startswith(self.prefixes):
             while path:
-                if path in busy:
-                    busy[path].add(f"{kind} pid {pid}")
+                if path in self.busy:
+                    self.busy[path].add(f"{kind} pid {pid}")
                 path = path.rpartition("/")[0]
 
-    def arguments(proc, cwd):
-        # Match queued programs without returning arguments or reading environments.
-        for arg in (proc / "cmdline").read_bytes().split(b"\0"):
-            value = os.fsdecode(arg)
+    def arguments(self, proc, cwd):
+        for raw in (proc / "cmdline").read_bytes().split(b"\0"):
+            value = os.fsdecode(raw)
             arg = value.partition("=")[2] if value.startswith("--") else value
-            if "/" in arg or arg.startswith("."):
-                record(os.path.normpath(os.path.join(cwd, arg)), "queued", proc.name)
-                if " " in arg or "\n" in arg:
-                    for root in busy:
-                        if root in arg:
-                            busy[root].add(f"queued pid {proc.name}")
+            if "/" not in arg and not arg.startswith("."):
+                continue
+            self.record(os.path.normpath(os.path.join(cwd, arg)), "queued", proc.name)
+            if " " in arg or "\n" in arg:
+                for root in self.busy:
+                    if root in arg:
+                        self.busy[root].add(f"queued pid {proc.name}")
 
+    def process(self, proc):
+        fields = (proc / "stat").read_bytes().rsplit(b") ", 1)[1].split()
+        if fields[0] == b"Z":
+            return
+        cwd = os.readlink(proc / "cwd")
+        self.record(cwd, "cwd", proc.name)
+        for f in (proc / "fd").iterdir():
+            try:
+                self.record(os.readlink(f), "open", proc.name)
+            except FileNotFoundError:
+                continue  # Descriptor closed.
+        with (proc / "maps").open("rb") as lines:
+            for line in lines:
+                cols = line.split(None, 5)
+                if len(cols) == 6 and cols[5].startswith(b"/"):
+                    path = os.fsdecode(cols[5].rstrip(b"\n")).replace(r"\012", "\n")
+                    self.record(path, "map", proc.name)
+        self.arguments(proc, cwd)
+
+    def container_processes(self, gaps):
+        links, maps = container_paths(gaps)
+        for proc in gaps:
+            self.arguments(proc, links[proc / "cwd"])
+        for key, path in links.items():
+            if not path:
+                raise ValueError("Unreadable descriptor")
+            self.record(path, "cwd" if key.name == "cwd" else "open", key.parts[2])
+        for line in maps:
+            key, path = line.split(b":", 1)
+            self.record(os.fsdecode(path).replace(r"\012", "\n"), "map", Path(os.fsdecode(key)).parts[2])
+
+
+def locked_inodes():
+    locks = set()
+    for line in (PROC / "locks").read_bytes().splitlines():
+        match = re.search(rb"\b([0-9a-fA-F]+):([0-9a-fA-F]+):(\d+)\b", line)
+        if not match:
+            return locks, False
+        locks.add((os.makedev(int(match[1], 16), int(match[2], 16)), int(match[3])))
+    return locks, True
+
+
+def activity(roots):
+    """Probe even sleeping processes. A permission gap invalidates a negative result."""
+    paths = ProcessPaths(roots)
+    complete = (PROC / "self").is_dir() and not re.search(
+        rb"\bhidepid=(?!0\b|off\b)", (PROC / "mounts").read_bytes())
     gaps = []
     for proc in pids():
         try:
-            fields = (proc / "stat").read_bytes().rsplit(b") ", 1)[1].split()
-            if fields[0] == b"Z":
-                continue
-            cwd = os.readlink(proc / "cwd")
-            record(cwd, "cwd", proc.name)
-            for f in (proc / "fd").iterdir():
-                try:
-                    record(os.readlink(f), "open", proc.name)
-                except FileNotFoundError:  # descriptor closed
-                    continue
-            with (proc / "maps").open("rb") as lines:
-                for line in lines:
-                    cols = line.split(None, 5)
-                    if len(cols) == 6 and cols[5].startswith(b"/"):
-                        record(os.fsdecode(cols[5].rstrip(b"\n")).replace(r"\012", "\n"), "map", proc.name)
-            arguments(proc, cwd)
+            paths.process(proc)
         except PermissionError:
             gaps.append(proc)
         except (OSError, IndexError):
@@ -227,25 +275,11 @@ def activity(roots):
                 complete = False
     if gaps:
         try:
-            links, maps = container_paths(gaps)
-            for proc in gaps:
-                arguments(proc, links[proc / "cwd"])
-            for key, path in links.items():
-                if not path:
-                    raise ValueError("Unreadable descriptor")
-                record(path, "cwd" if key.name == "cwd" else "open", key.parts[2])
-            for line in maps:
-                key, path = line.split(b":", 1)
-                record(os.fsdecode(path).replace(r"\012", "\n"), "map", Path(os.fsdecode(key)).parts[2])
+            paths.container_processes(gaps)
         except (OSError, IndexError, ValueError, KeyError, subprocess.SubprocessError):
             complete = False
-    for line in (PROC / "locks").read_bytes().splitlines():
-        match = re.search(rb"\b([0-9a-fA-F]+):([0-9a-fA-F]+):(\d+)\b", line)
-        if not match:
-            complete = False
-        else:
-            locks.add((os.makedev(int(match[1], 16), int(match[2], 16)), int(match[3])))
-    return busy, locks, complete
+    locks, known = locked_inodes()
+    return paths.busy, locks, complete and known
 
 
 def stamp(s):
@@ -253,49 +287,57 @@ def stamp(s):
             s.st_size, s.st_mtime_ns, s.st_ctime_ns, s.st_blocks * 512)
 
 
+class TreeScan:
+    def __init__(self, path, table, budget, npx):
+        self.path, self.mounts, self.budget, self.npx = path, table, budget, npx
+        self.entries, self.problems, self.links = {}, set(), {}
+
+    def visit(self, parent, name, rel, device):
+        if self.budget[0] <= 0 or len(rel.parts) > 80:
+            self.problems.add("inspection budget reached")
+            return
+        self.budget[0] -= 1
+        st = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if (self.path / rel) in self.mounts or st.st_dev != device:
+            self.problems.add("mount boundary")
+            return
+        self.entries[str(rel)] = stamp(st)
+        if st.st_uid != os.getuid():
+            self.problems.add("foreign owner")
+        if stat.S_ISLNK(st.st_mode):
+            link = os.readlink(name, dir_fd=parent)
+            dest = Path(os.path.normpath(self.path / rel.parent / link))
+            if not self.npx or os.path.isabs(link) or not dest.is_relative_to(self.path / "node_modules"):
+                self.problems.add("symlink")
+        elif stat.S_ISREG(st.st_mode):
+            key = st.st_dev, st.st_ino
+            self.links[key] = self.links.get(key, st.st_nlink) - 1
+        elif stat.S_ISDIR(st.st_mode):
+            self.children(parent, name, rel, st)
+        else:
+            self.problems.add("special file")
+
+    def children(self, parent, name, rel, st):
+        child = os.open(name, DIR, dir_fd=parent)
+        try:
+            if stamp(os.fstat(child)) != stamp(st):
+                raise ValueError("Changed while inspecting")
+            with os.scandir(child) as items:
+                for item in items:
+                    self.visit(child, item.name, rel / item.name, st.st_dev)
+                    if "inspection budget reached" in self.problems:
+                        break
+            if stamp(os.fstat(child)) != stamp(st):
+                raise ValueError("Changed while inspecting")
+        finally:
+            os.close(child)
+
+
 def scan(path, table, budget, *, npx=False):
     """Metadata only, directory-relative, never descend into mounts or links."""
-    entries, problems, links = {}, set(), {}
+    tree = TreeScan(path, table, budget, npx)
     with directory(path) as fd:
-        device = os.fstat(fd).st_dev
-
-        def visit(parent, name, rel):
-            if budget[0] <= 0 or len(rel.parts) > 80:
-                problems.add("inspection budget reached")
-                return
-            budget[0] -= 1
-            s = os.stat(name, dir_fd=parent, follow_symlinks=False)
-            if (path / rel) in table or s.st_dev != device:
-                problems.add("mount boundary")
-                return
-            entries[str(rel)] = stamp(s)
-            if s.st_uid != os.getuid():
-                problems.add("foreign owner")
-            if stat.S_ISLNK(s.st_mode):
-                link = os.readlink(name, dir_fd=parent)
-                dest = Path(os.path.normpath(path / rel.parent / link))
-                if not npx or os.path.isabs(link) or not dest.is_relative_to(path / "node_modules"):
-                    problems.add("symlink")
-            elif stat.S_ISREG(s.st_mode):
-                key = s.st_dev, s.st_ino
-                links[key] = links.get(key, s.st_nlink) - 1
-            elif stat.S_ISDIR(s.st_mode):
-                child = os.open(name, DIR, dir_fd=parent)
-                try:
-                    if stamp(os.fstat(child)) != stamp(s):
-                        raise ValueError("Changed while inspecting")
-                    with os.scandir(child) as items:
-                        for item in items:
-                            visit(child, item.name, rel / item.name)
-                            if "inspection budget reached" in problems:
-                                break
-                    if stamp(os.fstat(child)) != stamp(s):
-                        raise ValueError("Changed while inspecting")
-                finally:
-                    os.close(child)
-            else:
-                problems.add("special file")
-        visit(fd, ".", Path("."))
-    if any(links.values()):
-        problems.add("external hard link")
-    return entries, problems
+        tree.visit(fd, ".", Path("."), os.fstat(fd).st_dev)
+    if any(tree.links.values()):
+        tree.problems.add("external hard link")
+    return tree.entries, tree.problems

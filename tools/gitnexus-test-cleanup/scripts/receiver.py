@@ -5,9 +5,16 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import shutil
+import stat
 import sys
 import tarfile
 import tempfile
+import unicodedata
+
+MANIFEST = "manifest.json"
+BLOB = "copy.tar.gz"
+BUFFER = 1024 * 1024
+MAX_MANIFEST = 64 * BUFFER
 
 
 class Reader:
@@ -20,55 +27,99 @@ class Reader:
         return block
 
 
-def verify(blob, destination=None):
-    """Read the entire gzip including its CRC. Never follow archive-controlled links."""
-    names, manifest = {}, None
-    with gzip.open(blob, "rb") as src:
-        with tarfile.open(mode="r|", fileobj=src) as tar:
-            for item in tar:
-                name = item.name
-                rel = PurePosixPath(name)
-                if manifest is not None:
-                    raise ValueError("Unexpected member")
-                if name == "manifest.json" and item.isfile() and item.size < 64 * 1024 * 1024:
-                    manifest = json.load(tar.extractfile(item))
-                    continue
-                if (not rel.parts or rel.parts[0] != "data" or ".." in rel.parts
-                        or str(rel) != name or name in names or len(names) >= 120_000):
-                    raise ValueError("Invalid archive path")
-                dest = destination.joinpath(*rel.parts[1:]) if destination else None
-                if item.isdir():
-                    if dest and name != "data":
-                        dest.mkdir(mode=0o700)
-                    names[name] = None
-                elif item.isfile():
-                    reader = Reader(tar.extractfile(item))
-                    f = dest.open("xb") if dest else None
-                    try:
-                        while block := reader.read(1024 * 1024):
-                            if f:
-                                f.write(block)
-                    finally:
-                        if f:
-                            f.close()
-                    if dest:
-                        dest.chmod(0o600 | (item.mode & 0o100))
-                    names[name] = reader.hash.hexdigest()
-                else:
-                    raise ValueError("Unsafe archive member")
-        while src.read(1024 * 1024):
-            pass
+def checked_name(name, names, aliases):
+    rel = PurePosixPath(name)
+    if (not rel.parts or rel.parts[0] != "data" or ".." in rel.parts
+            or str(rel) != name or len(names) >= 120_000):
+        raise ValueError("Invalid archive path")
+    key = unicodedata.normalize("NFD", name).casefold()
+    if key in aliases:
+        raise ValueError("Conflicting Mac filenames")
+    aliases.add(key)
+    if name != "data" and names.get(str(rel.parent), False) is not None:
+        raise ValueError("Missing parent directory")
+    return rel
+
+
+def read_member(tar, item, dest):
+    if item.isdir():
+        if dest:
+            dest.mkdir(mode=0o700)
+        return None
+    if not item.isfile():
+        raise ValueError("Unsafe archive member")
+    reader = Reader(tar.extractfile(item))
+    f = dest.open("xb") if dest else None
+    try:
+        while block := reader.read(BUFFER):
+            if f:
+                f.write(block)
+    finally:
+        if f:
+            f.close()
+    if dest:
+        dest.chmod(0o600 | (item.mode & 0o100))
+    return reader.hash.hexdigest()
+
+
+def read_archive(tar, destination):
+    names, aliases, manifest = {}, set(), None
+    for item in tar:
+        if manifest is not None:
+            raise ValueError("Unexpected member")
+        if item.name == MANIFEST and item.isfile() and item.size < MAX_MANIFEST:
+            manifest = json.load(tar.extractfile(item))
+            continue
+        rel = checked_name(item.name, names, aliases)
+        dest = None
+        if destination and len(rel.parts) > 1:
+            dest = destination.joinpath(*rel.parts[1:])
+        names[item.name] = read_member(tar, item, dest)
     if not manifest or names.get("data", False) is not None or manifest["members"] != names:
         raise ValueError("Manifest verification failed")
     return manifest
 
 
+def verify(blob, destination=None):
+    """Hash every regular file, require exact member names and read through the gzip CRC."""
+    with gzip.open(blob, "rb") as src:
+        with tarfile.open(mode="r|", fileobj=src) as tar:
+            manifest = read_archive(tar, destination)
+        while block := src.read(BUFFER):
+            if block.strip(b"\0"):
+                raise ValueError("Unexpected bytes after archive")
+    return manifest
+
+
+def check_volume(folder, members):
+    """Try every actual name on the target filesystem, with empty file placeholders."""
+    with tempfile.TemporaryDirectory(dir=folder) as tmp:
+        for name, digest in members.items():
+            if name == "data":
+                continue
+            dest = Path(tmp).joinpath(*PurePosixPath(name).parts[1:])
+            if digest is None:
+                dest.mkdir(mode=0o700)
+            else:
+                dest.touch(mode=0o600, exist_ok=False)
+
+
+def owned_directory(path):
+    if not path.is_absolute() or ".." in path.parts or path.is_symlink():
+        raise ValueError("Choose an absolute, owned directory")
+    folder = Path(os.path.realpath(path, strict=True))
+    st = folder.stat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
+        raise ValueError("Directory must be owned by the current user and protected from other writers")
+    return folder
+
+
 def archive(base, item, stream):
     if sys.platform != "darwin":
         raise ValueError("Choose a private local destination on the Mac")
-    folder = Path(tempfile.mkdtemp(dir=base, prefix="gitnexus-offload-"))
-    blob = folder / "copy.tar.gz"
-    index = folder / "manifest.json"
+    folder = Path(tempfile.mkdtemp(dir=owned_directory(base), prefix="gitnexus-offload-"))
+    blob = folder / BLOB
+    index = folder / MANIFEST
     try:
         with blob.open("xb") as f:
             os.fchmod(f.fileno(), 0o600)
@@ -79,6 +130,7 @@ def archive(base, item, stream):
         if (manifest["original"] != item["path"] or manifest["fingerprint"] != item["fingerprint"]
                 or len(manifest["members"]) != item["entries"]):
             raise ValueError("Archive does not match reviewed directory")
+        check_volume(folder, manifest["members"])
         with index.open("x") as f:
             os.fchmod(f.fileno(), 0o600)
             json.dump(manifest, f)
@@ -93,13 +145,29 @@ def archive(base, item, stream):
         raise
 
 
-def restore(folder, dest):
-    blob = folder / "copy.tar.gz"
-    expected = json.loads((folder / "manifest.json").read_bytes())
+def verified_copy(folder):
+    root = owned_directory(folder)
+    index, blob = root / MANIFEST, root / BLOB
+    for file in (index, blob):
+        st = file.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
+            raise ValueError("Expected a private archive file")
+    if index.stat().st_size >= MAX_MANIFEST:
+        raise ValueError("Oversized archive manifest")
+    expected = json.loads(index.read_bytes())
     if verify(blob) != expected:
         raise ValueError("Wrong manifest")
-    dest.mkdir(mode=0o700, exist_ok=False)
-    if verify(blob, dest) != expected:
+    return blob, expected
+
+
+def restore(folder, dest):
+    if not dest.name or ".." in dest.parts:
+        raise ValueError("Choose a fresh recovery directory")
+    parent = owned_directory(dest.parent)
+    fresh = parent / dest.name
+    blob, expected = verified_copy(folder)
+    fresh.mkdir(mode=0o700, exist_ok=False)
+    if verify(blob, fresh) != expected:
         raise ValueError("Archive changed during recovery")
 
 
@@ -114,7 +182,7 @@ if __name__ == "__main__":
             shutil.copyfileobj(sys.stdin.buffer, f, 1024 * 1024)
 
         item = json.loads(sys.argv[3])
-        folder = archive(Path(sys.argv[2]).resolve(strict=True), item, copy)
+        folder = archive(Path(sys.argv[2]), item, copy)
         print(json.dumps([str(folder), item["fingerprint"]]))
     else:
         sys.exit(1)

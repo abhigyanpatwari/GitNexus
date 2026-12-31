@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -35,14 +36,14 @@ class Fixture(unittest.TestCase):
         self.enter(patch.object(c, "BASES", (self.base,)))
         self.enter(patch.object(c, "NPX", self.base / ".npm/_npx"))
         self.visible = []
-        self.enter(patch.object(p, "pids", lambda: self.visible))
+        self.enter(patch.object(p, "pids", return_value=self.visible))
         self.git("init", "-q")
         self.git("add", "package.json", "gitnexus/package.json")
         self.git("-c", "user.email=tests@invalid", "-c", "user.name=fixture", "commit", "-qm", "base")
         self.target = p.identity(self.repo)
         self.cache = self.make("node-compile-cache")
         self.now = time.time_ns() + 8 * 86400 * 10**9
-        self.enter(patch.object(time, "time_ns", lambda: self.now))
+        self.enter(patch.object(time, "time_ns", return_value=self.now))
 
     def enter(self, cm):
         cm.start()
@@ -91,7 +92,7 @@ class Fixture(unittest.TestCase):
         review["items"][0]["path"] = str(self.repo)
         with self.assertRaises(ValueError):
             self.apply(review)
-        self.now = int(time.time() * 1e9)
+        time.time_ns.return_value = int(time.time() * 1e9)
         self.assertIn("recent", self.plan(self.cache)["items"][0]["reason"])
         self.assertTrue(self.cache.exists())
 
@@ -256,6 +257,16 @@ sys.stdin.read()
         self.assertEqual(self.apply(review, receipts=receipts)["removed_bytes"], 0)
         self.assertTrue((src / "new").exists())
 
+    def test_recovery_rejects_linked_member_before_creating_destination(self):
+        folder = self.base / "saved"
+        folder.mkdir(mode=0o700)
+        (folder / "manifest.json").symlink_to(self.repo / "package.json")
+        (folder / "copy.tar.gz").touch()
+        dest = self.base / "restored"
+        with self.assertRaisesRegex(ValueError, "private archive file"):
+            mac.restore(folder, dest)
+        self.assertFalse(dest.exists())
+
     def test_failed_archive_keeps_original(self):
         src = self.make("src")
         review = self.plan(src, archive=[src])
@@ -264,6 +275,22 @@ sys.stdin.read()
             mac.archive(self.base, review["items"][0], lambda f: f.write(b"corrupt stream"))
         self.assertEqual(self.apply(review)["removed_bytes"], 0)
         self.assertTrue((src / "data").exists())
+
+    def test_mac_collisions_block_archive_receipt(self):
+        for i, pair in enumerate([("Foo", "foo"), ("Caf\u00e9", "Cafe\u0301")]):
+            src = self.make(f"copy{i}/src")
+            for name in pair:
+                (src / name).write_text(name)
+            review = self.plan(src, archive=[src])
+            row = review["items"][0]
+            entries = c.recheck(self.target, review, row)
+            def stream(out, source=src, files=entries, stamp=row["fingerprint"]):
+                mac.send(str(source), files, stamp, out)
+            with patch.object(sys, "platform", "darwin"), self.assertRaises(ValueError):
+                mac.archive(self.base, row, stream)
+            self.assertEqual(self.apply(review)["removed_bytes"], 0)
+            self.assertEqual([name for name in pair if (src / name).exists()], list(pair))
+            self.assertFalse(list(self.base.glob("gitnexus-offload-*")))
 
     def test_result_exit_failure_and_oom(self):
         for code in (0, 130, 1, 137):
@@ -347,6 +374,64 @@ subprocess.Popen([sys.executable, '-c', 'import time,os,sys; time.sleep(.35);os.
             self.assertEqual(report["removed_bytes"] > 0, expected)
             self.assertTrue(self.cache.exists())
 
+    def test_review_plan_requires_private_directory_and_single_regular_file(self):
+        folder = self.base / "review"
+        folder.mkdir(mode=0o700)
+        path = folder / "plan"
+        review = self.plan(self.cache)
+        path.write_text(json.dumps(review))
+        self.assertEqual(p.read_plan(path), review)
+        alias = self.base / "alias"
+        alias.symlink_to(folder)
+        with self.assertRaises(ValueError):
+            p.read_plan(alias / path.name)
+        link = folder / "link"
+        link.symlink_to(path)
+        with self.assertRaises(ValueError):
+            p.read_plan(link)
+        folder.chmod(0o750)
+        with self.assertRaises(ValueError):
+            p.read_plan(path)
+        folder.chmod(0o700)
+        os.link(path, folder / "second")
+        with self.assertRaises(ValueError):
+            p.read_plan(path)
+        self.assertTrue(self.cache.is_dir())
+
+    def test_scratch_must_be_private_unlinked_and_outside_worktrees(self):
+        shared = self.base / "shared"
+        shared.mkdir()
+        shared.chmod(0o750)
+        alias = self.base / "alias"
+        alias.symlink_to(self.root)
+        for parent in (shared, alias, self.repo / "scratch"):
+            with self.subTest(parent=parent), patch.object(c, "BASES", (parent,)):
+                with self.assertRaises((ValueError, OSError)):
+                    c.private_scratch(self.target)
+        self.assertFalse((self.repo / "scratch").exists())
+        self.assertFalse(list(self.root.glob("gitnexus-test-*")))
+        parent = self.base / "private"
+        with patch.object(c, "BASES", (parent,)):
+            self.assertEqual(c.private_scratch(self.target).parent, parent)
+        self.assertEqual(parent.stat().st_mode & 0o777, 0o700)
+
+    def test_launch_requires_explicit_program_and_preserves_arguments(self):
+        args = ["--repo", str(self.repo), "run", "--cleanup-on-success"]
+        with self.assertRaises(ValueError):
+            c.main([*args, "python3"])
+        label = "worker's output with spaces"
+        script = "import sys; sys.exit(7 if sys.argv[1] == " + repr(label) + " else 2)"
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            code = c.main([*args, "--", "python3", "-c", script, label])
+        self.assertEqual(code, 7)
+        info = json.loads(output.getvalue())
+        self.assertNotIn(label, output.getvalue())
+        self.assertTrue(Path(info["outputs"]).is_dir())
+        untrusted = self.base / "unsafe"
+        untrusted.touch(mode=0o700)
+        with self.assertRaises(ValueError):
+            c.test_program([str(untrusted)], self.repo, self.repo)
+
     def test_retry_evidence_for_partial_and_failed_browsers(self):
         area = self.repo / ".worktrees/deliver-evidence"
         for suffix, code in (("4172/verify/web-screen", 130), ("4879/first", 1), ("4879/second", 1)):
@@ -373,7 +458,8 @@ subprocess.Popen([sys.executable, '-c', 'import time,os,sys; time.sleep(.35);os.
     def test_private_run_receipt_and_changes_after_success(self):
         command = [sys.executable, "-c", """import os, pathlib, sys
 o = pathlib.Path(os.environ["GITNEXUS_TEST_OUTPUT"])
-for key in ("TMPDIR","NODE_COMPILE_CACHE","GITNEXUS_HOME","GITNEXUS_STORAGE_PATH","PLAYWRIGHT_HTML_OUTPUT_DIR"):
+for key in ("TMPDIR","NODE_COMPILE_CACHE","GITNEXUS_HOME","GITNEXUS_STORAGE_PATH",
+            "GITNEXUS_EMBEDDING_RUNTIME_DIR","PLAYWRIGHT_HTML_OUTPUT_DIR"):
  assert pathlib.Path(os.environ[key]).is_relative_to(o)
 assert sys.argv[-2:] == ["--output",str(o/"results")]
 """]
@@ -409,7 +495,7 @@ subprocess.Popen([sys.executable,'-c','import time; time.sleep(.45)'])
                         if str(self.base) in os.readlink(proc / "cwd"):
                             paths.append(proc)
                     except OSError:
-                        pass
+                        continue  # The process exited or belongs to another account.
             return paths
         start = time.monotonic()
         with patch.object(p, "pids", spawned):
@@ -539,6 +625,55 @@ subprocess.Popen([sys.executable,'-c','import time; time.sleep(.45)'])
         self.assertEqual(code, 9)
         self.assertTrue(Path(info["outputs"]).is_dir())
 
+    def check_cancel(self, sig, after_leader):
+        # The queue keeps the launcher waiting even after the process leader exits.
+        worker = """import os, pathlib, signal, sys, time
+token = pathlib.Path(os.environ["GITNEXUS_TEST_QUEUE"]) / "waiting"
+def done(sig, frame):
+    pathlib.Path("caught").write_text(str(sig))
+    token.unlink()
+    sys.exit(0)
+signal.signal(signal.SIGINT, done)
+signal.signal(signal.SIGTERM, done)
+token.touch()
+pathlib.Path("ready").touch()
+time.sleep(2)
+token.unlink()
+"""
+        command = [sys.executable, "-c", worker]
+        if after_leader:
+            leader = """import pathlib, subprocess, sys, time
+subprocess.Popen([sys.executable, "-c", sys.argv[1]])
+for _ in range(100):
+    if pathlib.Path("ready").exists():
+        break
+    time.sleep(.01)
+"""
+            command = [sys.executable, "-c", leader, worker]
+        sent = False
+        def interrupt_when_ready():
+            nonlocal sent
+            if not sent and (self.repo / "ready").is_file():
+                receipt = next(self.base.glob("gitnexus-test-*/run.json"))
+                pid = json.loads(receipt.read_bytes())["leader"]
+                if not after_leader or not Path(f"/proc/{pid}").exists():
+                    sent = True
+                    signal.raise_signal(sig)
+            return []
+        with patch.object(p, "pids", interrupt_when_ready):
+            info, status = c.run(self.target, self.repo, command, True, wait=4)
+        self.assertTrue(sent)
+        self.assertEqual(status, 128 + sig)
+        self.assertEqual(info["status"], "interrupted")
+        self.assertEqual((self.repo / "caught").read_text(), str(int(sig)))
+        self.assertTrue(Path(info["outputs"], "test.log").is_file())
+
+    def test_leader_handles_signal_and_exits_zero(self):
+        self.check_cancel(signal.SIGINT, False)
+
+    def test_signal_reaches_worker_after_leader_exit(self):
+        self.check_cancel(signal.SIGTERM, True)
+
     def test_job_activity_in_evidence_and_handoff(self):
         for path in ("cpp-4847-evidence/review-fdee/paired", "deliver-evidence/ship-6e31a07db/4172/runtime-latest"):
             job = self.repo / ".worktrees" / Path(path).parent
@@ -571,13 +706,14 @@ subprocess.Popen([sys.executable,'-c','import time; time.sleep(.45)'])
                 "--mac-host", "trusted-fixture", "--archive-to", str(archive_dir)]
         original = mac.mac_command
         with self.assertRaises(ValueError):
-            original("-invalid", "receive")
+            original("-invalid")
         platform = "linux"
-        def local_receiver(alias, *argv):
-            cmd = original(alias, *argv)
+        def local_receiver(alias):
+            cmd = original(alias)
             self.assertEqual(cmd[-2], "trusted-fixture")
             self.assertIn("-oStrictHostKeyChecking=yes", cmd)
             self.assertIn("-oBatchMode=yes", cmd)
+            self.assertNotIn(str(archive_dir), cmd[-1])
             # Replace SSH with only a local Python fixture. Keep the actual receiver.
             python = mac.shlex.split(cmd[-1])
             python[0] = sys.executable

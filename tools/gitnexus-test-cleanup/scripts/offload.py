@@ -14,7 +14,7 @@ import sys
 import tarfile
 
 import probe as p
-from receiver import Reader, archive, restore, verify
+from receiver import Reader, archive, restore, verified_copy
 
 
 def send(path, entries, fingerprint, output=None):
@@ -47,7 +47,7 @@ def send(path, entries, fingerprint, output=None):
                         names[info.name] = reader.hash.hexdigest()
                 else:
                     raise ValueError("Links and special files cannot be archived")
-        manifest = json.dumps(dict(original=path, fingerprint=fingerprint, members=names)).encode()
+        manifest = json.dumps({"original": path, "fingerprint": fingerprint, "members": names}).encode()
         info = tarfile.TarInfo("manifest.json")
         info.size = len(manifest)
         tar.addfile(info, io.BytesIO(manifest))
@@ -72,6 +72,13 @@ def output(*argv):
     return subprocess.check_output(argv, stderr=subprocess.DEVNULL, timeout=15).decode().strip()
 
 
+def project_roots(cwd, mounts, repo):
+    candidates = {repo} if repo else {cwd, *(m["Destination"] for m in mounts)}
+    if not repo and Path(cwd).name in {"gitnexus", "gitnexus-web"}:
+        candidates.add(str(Path(cwd).parent))
+    return sorted(candidates - {"", "/"})
+
+
 def discover(container=None, repo=None):
     context = output("docker", "context", "show")
     docker = ["docker", "--context", context]
@@ -81,20 +88,17 @@ def discover(container=None, repo=None):
             *docker, "inspect", "--format", FIELDS, cid).split("\t"))
         if cid != ident or (container and container not in {cid, name.lstrip("/")}):
             continue
-        candidates = {repo} if repo else {cwd, *(m["Destination"] for m in mounts)}
-        if not repo and Path(cwd).name in {"gitnexus", "gitnexus-web"}:
-            candidates.add(str(Path(cwd).parent))
-        for path in sorted(candidates - {"", "/"}):
+        for path in project_roots(cwd, mounts, repo):
             try:
                 result = output(*docker, "exec", cid, "python3", "-I", "-B", "-c", CHECK, path)
             except subprocess.CalledProcessError:
                 continue
             if result:
                 root, uid, user = json.loads(result)
-                found.append((dict(context=context, id=cid, name=name.lstrip("/"), started=started,
-                                   repo=root, uid=uid, user=user,
-                                   volumes=[m["Destination"] for m in mounts if m["Type"] == "volume"]),
-                              [m["Source"] for m in mounts if m["Type"] == "bind"]))
+                target = {"context": context, "id": cid, "name": name.lstrip("/"), "started": started,
+                          "repo": root, "uid": uid, "user": user,
+                          "volumes": [m["Destination"] for m in mounts if m["Type"] == "volume"]}
+                found.append((target, [m["Source"] for m in mounts if m["Type"] == "bind"]))
     if len(found) != 1:
         raise ValueError("Ambiguous target")
     return found[0]
@@ -113,29 +117,45 @@ sys.exit(sys.modules['cleanup'].main(**req))
 def remote(target, argv, review, receipts=None, stream=None, dest=None):
     sources = {k: Path(__file__).with_name(k + ".py").read_text()
                for k in ("probe", "receiver", "offload", "cleanup")}
-    req = dict(sources=sources, docker=target, argv=argv, reviewed=review, receipts=receipts, stream=stream)
+    req = {"sources": sources, "docker": target, "argv": argv, "reviewed": review,
+           "receipts": receipts, "stream": stream}
     return subprocess.run(["docker", "--context", target["context"], "exec", "-i",
                            "--user", str(target["uid"]), "--workdir", target["repo"],
                            target["id"], "python3", "-I", "-B", "-c", BOOT],
                           input=json.dumps(req).encode(), stdout=dest, stderr=subprocess.DEVNULL).returncode
 
 
-def mac_command(host, *args):
+# Only this checkout's receiver is sent. The remote command is constant, even
+# when an approved path contains quotes. Metadata stays off the command line.
+MAC_BOOT = """import json,sys
+req=json.loads(sys.stdin.buffer.readline(131072))
+sys.argv=['receiver.py',*req['args']]
+exec(compile(req['receiver'],'receiver.py','exec'))
+"""
+
+
+def receiver_request(*args):
+    receiver = p.small(Path(__file__).resolve().with_name("receiver.py")).decode()
+    return json.dumps({"receiver": receiver, "args": args}).encode() + b"\n"
+
+
+def mac_command(host):
     """Use only a supplied, already trusted host. Never discover or configure SSH."""
     if not re.fullmatch(r"[A-Za-z0-9][\w.-]*", host):
         raise ValueError("Use an existing SSH alias")
-    receiver = Path(__file__).with_name("receiver.py").read_text()
     return ["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oUpdateHostKeys=no",
             "-oForwardAgent=no", "-oClearAllForwardings=yes", "-oConnectTimeout=10",
             "-oServerAliveInterval=20", "-oServerAliveCountMax=3", host,
-            shlex.join(["python3", "-I", "-B", "-c", receiver, *args])]
+            shlex.join(["python3", "-I", "-B", "-c", MAC_BOOT])]
 
 
 def push(host, base, item, entries):
     proof = {key: item[key] for key in ("path", "entries", "fingerprint")}
-    cmd = mac_command(host, "receive", str(p.absolute(base)), json.dumps(proof))
-    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    request = receiver_request("receive", str(p.absolute(base)), json.dumps(proof))
+    with subprocess.Popen(mac_command(host), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL) as peer:
+        peer.stdin.write(request)
+        peer.stdin.flush()
         if peer.stdout.readline(16) != b"ready\n":
             raise ValueError("Mac receiver unavailable")
         send(item["path"], entries, item["fingerprint"], peer.stdin)
@@ -149,52 +169,71 @@ def push(host, base, item, entries):
     return str(p.absolute(folder))
 
 
+def restore_command(opts, args):
+    if len(args) != 3:
+        raise ValueError("Supply the archive and a fresh recovery directory")
+    folder, dest = map(p.absolute, args[1:])
+    if opts.mac_host:
+        subprocess.run(mac_command(opts.mac_host), check=True,
+                       input=receiver_request("restore", str(folder), str(dest)),
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        restore(folder, dest)
+    return 0
+
+
+def receive_copy(target, args, review, base, row):
+    def stream(f):
+        if remote(target, args, review, stream=row["path"], dest=f):
+            raise ValueError("Incomplete stream")
+    folder = archive(base, row, stream)
+    print(json.dumps({"verified_archive": str(folder), "original": row["path"]}), file=sys.stderr)
+    return folder
+
+
+def mac_apply(opts, args, target, binds):
+    if len(args) != 4 or args[2] != "--approve":
+        raise ValueError("Supply the reviewed plan and approval ID")
+    review = p.read_plan(args[1])
+    if (review["target"].get("docker") != target or review["id"] != args[3]
+            or args[3] != p.digest({k: v for k, v in review.items() if k != "id"})):
+        raise ValueError("Container, user, plan or project changed")
+    copies = {}
+    if opts.archive_to:
+        base = opts.archive_to.resolve(strict=True)
+        if any(base.is_relative_to(Path(b)) for b in binds):
+            raise ValueError("Cannot archive onto a container bind mount")
+        for row in review["items"]:
+            if row["action"] == "archive":
+                copies[receive_copy(target, args, review, base, row)] = row
+    if discover(opts.container, opts.repo)[0] != target:
+        raise ValueError("Docker target changed")
+    receipts = {}
+    for folder, row in copies.items():
+        _, manifest = verified_copy(folder)
+        if manifest["fingerprint"] != row["fingerprint"] or manifest["original"] != row["path"]:
+            raise ValueError("Archive changed before removal")
+        receipts[row["path"]] = row["fingerprint"]
+    return remote(target, args, review, receipts)
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     cli.add_argument("--container")
     cli.add_argument("--repo")
-    cli.add_argument("--archive-to", type=Path)
+    cli.add_argument("--archive-to", type=p.absolute)
     cli.add_argument("--mac-host")
     cli.add_argument("args", nargs=argparse.REMAINDER)
     opts = cli.parse_args()
     args = opts.args or ["plan"]
     if args[0] == "restore":
-        if opts.mac_host:
-            subprocess.run(mac_command(opts.mac_host, *args), check=True, stdin=subprocess.DEVNULL,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            return 0
-        restore(Path(args[1]), Path(args[2]))
-        return 0
+        return restore_command(opts, args)
     if opts.mac_host:
         raise ValueError("Use cleanup.py inside the container")
     target, binds = discover(opts.container, opts.repo)
-    review, receipts = None, {}
     if args[0] == "apply":
-        review = json.loads(Path(args[1]).read_bytes())
-        if (len(args) != 4 or args[2] != "--approve" or review["target"].get("docker") != target
-                or review["id"] != args[3] or args[3] != p.digest({k:v for k,v in review.items() if k != "id"})):
-            raise ValueError("Container, user, plan or project changed")
-        copies = {}
-        for row in review["items"]:
-            if row["action"] == "archive" and opts.archive_to:
-                base = opts.archive_to.resolve(strict=True)
-                if any(base.is_relative_to(Path(b)) for b in binds):
-                    raise ValueError("Cannot archive onto a container bind mount")
-                def stream(f):
-                    if remote(target, args, review, stream=row["path"], dest=f):
-                        raise ValueError("Incomplete stream")
-                folder = archive(base, row, stream)
-                print(json.dumps({"verified_archive": str(folder), "original": row["path"]}), file=sys.stderr)
-                copies[folder] = row
-        if discover(opts.container, opts.repo)[0] != target:
-            raise ValueError("Docker target changed")
-        for folder, row in copies.items():
-            manifest = json.loads((folder / "manifest.json").read_bytes())
-            if (manifest["fingerprint"] != row["fingerprint"] or manifest["original"] != row["path"]
-                    or verify(folder / "copy.tar.gz") != manifest):
-                raise ValueError("Archive changed before removal")
-            receipts[row["path"]] = row["fingerprint"]
-    return remote(target, args, review, receipts)
+        return mac_apply(opts, args, target, binds)
+    return remote(target, args, None)
 
 
 if __name__ == "__main__":

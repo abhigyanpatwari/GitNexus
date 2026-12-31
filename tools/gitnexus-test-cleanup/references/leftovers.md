@@ -16,7 +16,7 @@ review=$(mktemp -d) || exit 1
 python3 -B "$skill/scripts/cleanup.py" plan --finished-run "$job" "$cache" > "$review/plan.json"
 ```
 
-Read the private JSON. Check each action, path, UID, newest nested change, allocated bytes and activity. Use `counted_bytes` to avoid double counting. When a budget or mount limits inspection, values marked `lower_bound` are partial. Unknown sizes are not zero. Check one narrower directory at a time. A hidden process, inaccessible queue or unresolved identity blocks disposal.
+Keep the plan as a regular file with no other links in your own private directory. Read the private JSON. Check each action, path, UID, newest nested change, allocated bytes and activity. Use `counted_bytes` to avoid double counting. When a budget or mount limits inspection, values marked `lower_bound` are partial. Unknown sizes are not zero. Check one narrower directory at a time. A hidden process, inaccessible queue or unresolved identity blocks disposal.
 
 - Legacy jobs can be specific GitNexus temp runs or jobs under `.worktrees/deliver-evidence` and `.worktrees/cpp-<number>-evidence`. Only per-run `tsx-cache-<uid>`, `gitnexus-analyzer-identity-<uid>`, `node-compile-cache` and `only-installed-cache/_cacache` qualify for direct deletion. Require at least one quiet hour for leftovers, including nested changes.
 - Inspect each `~/.npm/_npx/<16 hex digits>` separately. Only a dedicated GitNexus install idle for at least seven days qualifies. Keep unrelated tools, shared npm content, Bun and uv caches. Age alone never authorizes removal.

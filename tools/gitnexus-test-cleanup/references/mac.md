@@ -6,7 +6,7 @@ Routine launches and cleanup stay inside the container. For valuable, inactive c
 
 Use only a user-designated, already trusted SSH alias for the Mac with noninteractive access and Python 3.10+. Never discover hosts, set up credentials or change host keys. If the connection or approval is missing, keep these copies and continue with separately authorized disposable items.
 
-Use the [inventory procedure](leftovers.md) with `plan --finished-run "$job" --archive "$copy"`. Review the plan before applying. The helper runs the receiver on the Mac without installing anything, verifies the transfer and rechecks the originals. The destination is an existing absolute Mac directory.
+Use the [inventory procedure](leftovers.md) with `plan --finished-run "$job" --archive "$copy"`. Review the plan before applying. The helper runs the receiver on the Mac without installing anything, verifies the transfer and rechecks the originals. Choose an existing absolute directory you own. Only you should have write access. The receiver checks for case and Unicode name collisions and tests the member names on the destination volume. If any check fails, keep the original.
 
 ```sh
 python3 -B "$skill/scripts/cleanup.py" apply "$review/plan.json" --approve "$reviewed_id" \
