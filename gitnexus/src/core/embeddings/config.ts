@@ -48,11 +48,18 @@ export const getVectorMaxDistance = (fallback: number = DEFAULT_VECTOR_MAX_DISTA
   return parsed;
 };
 
+export class InvalidEmbeddingConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'InvalidEmbeddingConfigError';
+  }
+}
+
 const parsePositiveInt = (name: string, value: string | undefined, fallback: number): number => {
   if (value === undefined) return fallback;
   const parsed = Number(value);
   if (!Number.isInteger(parsed) || parsed <= 0) {
-    throw new Error(`${name} must be a positive integer, got "${value}"`);
+    throw new InvalidEmbeddingConfigError(`${name} must be a positive integer, got "${value}"`);
   }
   return parsed;
 };
@@ -68,7 +75,9 @@ const parseDevice = (value: string | undefined): EmbeddingConfig['device'] | und
   ) {
     return value;
   }
-  throw new Error(`embedding device must be one of auto, dml, cuda, cpu, wasm; got "${value}"`);
+  throw new InvalidEmbeddingConfigError(
+    `GITNEXUS_EMBEDDING_DEVICE must be one of auto, dml, cuda, cpu, wasm; got "${value}"`,
+  );
 };
 
 /**
@@ -129,15 +138,17 @@ export const resolveEmbeddingConfig = (
   const chunkStrategy =
     strategyValue || (overrides.chunkStrategy ?? DEFAULT_EMBEDDING_CONFIG.chunkStrategy);
   if (!Number.isSafeInteger(chunkSize) || chunkSize < 2) {
-    throw new Error('GITNEXUS_EMBEDDING_CHUNK_SIZE must be a safe integer of at least 2');
+    throw new InvalidEmbeddingConfigError(
+      'GITNEXUS_EMBEDDING_CHUNK_SIZE must be a safe integer of at least 2',
+    );
   }
   if (!Number.isSafeInteger(overlap) || overlap < 0 || overlap >= chunkSize) {
-    throw new Error(
+    throw new InvalidEmbeddingConfigError(
       'GITNEXUS_EMBEDDING_CHUNK_OVERLAP must be a safe integer from 0 to chunkSize - 1',
     );
   }
   if (chunkStrategy !== 'ast' && chunkStrategy !== 'fixed') {
-    throw new Error('GITNEXUS_EMBEDDING_CHUNK_STRATEGY must be ast or fixed');
+    throw new InvalidEmbeddingConfigError('GITNEXUS_EMBEDDING_CHUNK_STRATEGY must be ast or fixed');
   }
   const maxInputChars = parsePositiveInt(
     'GITNEXUS_EMBEDDING_MAX_INPUT_CHARS',
@@ -145,7 +156,9 @@ export const resolveEmbeddingConfig = (
     overrides.maxInputChars ?? DEFAULT_EMBEDDING_CONFIG.maxInputChars,
   );
   if (!Number.isSafeInteger(maxInputChars) || maxInputChars < 2) {
-    throw new Error('GITNEXUS_EMBEDDING_MAX_INPUT_CHARS must be a safe integer of at least 2');
+    throw new InvalidEmbeddingConfigError(
+      'GITNEXUS_EMBEDDING_MAX_INPUT_CHARS must be a safe integer of at least 2',
+    );
   }
   return {
     ...DEFAULT_EMBEDDING_CONFIG,

@@ -151,6 +151,31 @@ describe('doctor FTS policy claims (U12)', () => {
   });
 });
 
+describe('doctor invalid embedding configuration', () => {
+  it.each([
+    ['GITNEXUS_EMBEDDING_CHUNK_SIZE', '1', 'must be a safe integer of at least 2'],
+    ['GITNEXUS_EMBEDDING_DEVICE', 'gpu', 'must be one of auto, dml, cuda, cpu, wasm'],
+  ])('keeps reporting after invalid %s', async (setting, value, reason) => {
+    const previousExitCode = process.exitCode;
+    vi.stubEnv(setting, value);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      await doctorCommand();
+      const output = log.mock.calls.map((args) => args.map(String).join(' ')).join('\n');
+      expect(output).toContain('VECTOR extension: available');
+      expect(output).toContain('Support:');
+      expect(output).not.toMatch(/Device:\s+(?:auto|cpu|cuda|wasm|dml)/);
+      expect(stderr.mock.calls.flat().join('')).toContain(`${setting} ${reason}`);
+      expect(process.exitCode).toBe(1);
+    } finally {
+      process.exitCode = previousExitCode;
+      vi.unstubAllEnvs();
+      vi.restoreAllMocks();
+    }
+  });
+});
+
 describe('doctor embedding-runtime support status', () => {
   it('flags local embeddings as unavailable on macOS Intel (darwin/x64)', () => {
     const { status, detail } = localEmbeddingDoctorStatus({
