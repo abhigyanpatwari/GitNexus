@@ -1,10 +1,11 @@
 import path from 'node:path';
 import { isIndexedDocumentationPath } from '../core/ingestion/utils/documentation-path.js';
 import { isTestFilePath } from '../core/ingestion/utils/test-file-path.js';
-import type {
-  CompactQueryCandidates,
-  CompactQueryHit,
-  CompactQueryPreview,
+import {
+  compactQueryIdentifiers,
+  type CompactQueryCandidates,
+  type CompactQueryHit,
+  type CompactQueryPreview,
 } from '../core/search/compact-query.js';
 import { compareCodeUnits } from '../lib/utils.js';
 import { toDisplayLine } from '../mcp/local/line-display.js';
@@ -53,7 +54,8 @@ function addHits(
     const { filePath, name, startLine } = hit;
     if (!filePath) continue;
     const line = validDisplayLine(displayLines ? startLine : toDisplayLine(startLine));
-    const isFile = !name || hit.type === 'File';
+    // A File node or an unlocated hit can name a file, never a declaration.
+    const isFile = !name || hit.type === 'File' || line === undefined;
     const symbolKey = hit.id ?? JSON.stringify([name, line]);
     const key = JSON.stringify([filePath, isFile ? null : symbolKey]);
     if (seen.has(key)) continue;
@@ -79,10 +81,14 @@ function addHits(
   }
 }
 
-function bestPointer(file: RankedFile, queryTerms: readonly string[], identifier: string) {
+function bestPointer(
+  file: RankedFile,
+  queryTerms: readonly string[],
+  exactNames?: ReadonlyMap<string, number>,
+) {
   let best = { hit: file.fileHit, score: 0, exact: 0 };
   for (const { hit, rankScore } of file.symbols.values()) {
-    const exact = Number(hit.name === identifier);
+    const exact = exactNames?.get(hit.name) ?? 0;
     const score = termCoverage(queryTerms, terms(hit.name)) + rankScore;
     if (exact > best.exact || (exact === best.exact && score > best.score)) {
       best = { hit, score, exact };
@@ -117,6 +123,13 @@ function rankCandidates(
     /^(?:docs?|documentation|readme|guides?|markdown|mdx?)$/.test(term),
   );
 
+  // A complete declaration name takes precedence over a compound name within it.
+  const exactNames = new Map<string, number>();
+  for (const name of compactQueryIdentifiers(text)) {
+    if (name === text) exactNames.set(name, 2);
+    else if (!wantsDocs && !wantsTests && terms(name).length > 1) exactNames.set(name, 1);
+  }
+
   return [...files]
     .map(([filePath, file]) => {
       const stem = path.posix.basename(filePath, path.posix.extname(filePath));
@@ -125,7 +138,7 @@ function rankCandidates(
         termCoverage(queryTerms, terms(filePath)) * 0.5 + termCoverage(queryTerms, stemTerms);
       // An indexed heading can match an entire phrase without being a declaration.
       const indexedDoc = isIndexedDocumentationPath(filePath);
-      const best = bestPointer(file, queryTerms, indexedDoc ? '' : text);
+      const best = bestPointer(file, queryTerms, indexedDoc ? undefined : exactNames);
       const isDoc = indexedDoc || /(?:^|\/)docs?\//i.test(filePath) || /^readme$/i.test(stem);
       const isTest = isTestFilePath(filePath);
       const penalty = (!wantsTests && isTest) || (!wantsDocs && isDoc) ? 0.5 : 1;
