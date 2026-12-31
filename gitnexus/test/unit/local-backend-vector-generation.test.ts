@@ -49,7 +49,7 @@ const metadata: RepoMeta = {
 };
 interface Reader {
   semanticSearch(
-    repo: { lbugPath: string; generationUnknown?: boolean },
+    repo: { lbugPath: string; generationUnknown?: boolean; storagePath?: string },
     query: string,
     limit: number,
     degraded?: { reason?: string; embeddingDims?: number },
@@ -73,6 +73,36 @@ beforeEach(() => {
 });
 
 describe('MCP generation gate', () => {
+  it('uses checkout-owned deferred status for an immutable shared graph', async () => {
+    const home = path.resolve('test-shared-home');
+    vi.stubEnv('GITNEXUS_HOME', home);
+    try {
+      const root = path.join(home, 'stores', 'shared');
+      const storagePath = path.join(root, 'checkouts', 'member');
+      const lbugPath = path.join(root, 'commits', 'abc-feature', 'lbug');
+      mocks.metadata
+        .mockResolvedValueOnce({ ...metadata, graphPath: undefined, embeddingJob: undefined })
+        .mockResolvedValueOnce({
+          ...metadata,
+          graphPath: lbugPath,
+          embeddingJob: undefined,
+          embeddingDeferred: true,
+        });
+      const backend = new LocalBackend() as unknown as Reader;
+      const degraded: { reason?: string } = {};
+      expect(await backend.semanticSearch({ storagePath, lbugPath }, 'hello', 5, degraded)).toEqual(
+        [],
+      );
+      expect(degraded.reason).toBe(
+        'Embeddings are pending for this graph. Graph and keyword search remain available.',
+      );
+      expect(mocks.metadata).toHaveBeenCalledWith(storagePath);
+      expect(mocks.embed).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('routes a ready pre-validation publication through the shared identity gate before inference', async () => {
     const backend = new LocalBackend() as unknown as Reader;
     const oldVectorIdentity = createHash('sha256')

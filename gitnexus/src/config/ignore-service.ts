@@ -12,6 +12,7 @@ import fs from 'fs/promises';
 import nodePath from 'path';
 import type { Path } from 'path-scurry';
 import { readRepoControlFile } from './repo-control-file.js';
+import { resolveGlobRoot } from '../core/ingestion/utils/glob-root.js';
 import { createDeclaredSourcePaths } from './declared-source-paths.js';
 import { logger } from '../core/logger.js';
 import { getCoreExcludesFilePath, getGitInfoExcludePath } from '../storage/git.js';
@@ -399,6 +400,7 @@ export const isHardcodedIgnoredDirectory = (name: string): boolean => {
 export const isHardcodedIgnoredDirectoryAtPath = (
   repoRoot: string,
   directoryPath: string,
+  watchPresence?: (relativePath: string) => void,
 ): boolean => {
   const name = nodePath.basename(directoryPath);
   if (isHardcodedIgnoredDirectory(name)) return true;
@@ -406,7 +408,9 @@ export const isHardcodedIgnoredDirectoryAtPath = (
   const relative = nodePath.relative(repoRoot, directoryPath).replace(/\\/g, '/');
   if (isRootArtifactDirectory(relative, name)) return true;
 
-  return name === 'env' && existsSync(nodePath.join(directoryPath, 'pyvenv.cfg'));
+  if (name !== 'env') return false;
+  watchPresence?.(relative + '/pyvenv.cfg');
+  return existsSync(nodePath.join(directoryPath, 'pyvenv.cfg'));
 };
 
 /**
@@ -420,6 +424,8 @@ export interface IgnoreOptions {
   noGlobalIgnore?: boolean;
   /** Fail repository-control reloads closed so long-lived watchers keep their prior predicate. */
   strictRepoControlFiles?: boolean;
+  /** Use the same byte limit for declaration sources as for the enclosing scan. */
+  maxFileSizeBytes?: number;
 }
 
 export const loadIgnoreRules = async (
@@ -513,10 +519,13 @@ export const createWatchIgnorePredicate = async (repoPath: string, options?: Ign
   };
   return Object.assign(predicate, {
     declarationCoverageChanged: policy.declarationCoverageChanged,
+    watchesDeclarationPresence: policy.watchesDeclarationPresence,
   });
 };
 
-async function createPathPolicy(repoPath: string, options?: IgnoreOptions) {
+async function createPathPolicy(givenPath: string, options?: IgnoreOptions) {
+  // Declared-source checks reject linked directories, but the root may be one.
+  const repoPath = await resolveGlobRoot(givenPath);
   const ig = await loadIgnoreRules(repoPath, options);
   const skipGitignore = options?.noGitignore ?? !!process.env.GITNEXUS_NO_GITIGNORE;
   const nestedIgnores = skipGitignore ? null : createNestedGitignoreMatcher(repoPath, ig);
@@ -538,15 +547,21 @@ async function createPathPolicy(repoPath: string, options?: IgnoreOptions) {
   const declarations = createDeclaredSourcePaths(
     repoPath,
     declaredSourceDirectories,
-    (rel, dir) =>
-      userRule(rel, dir) ??
-      (dir
-        ? isHardcodedIgnoredDirectoryAtPath(repoPath, nodePath.join(repoPath, rel))
-        : shouldIgnorePath(rel)),
+    (rel, dir, defaultPath, watchPresence) => {
+      const decided = userRule(rel, dir);
+      if (decided !== undefined) return decided;
+      // The provider's directory has already been removed from defaultPath.
+      // An ignored ancestor still excludes the source of a declaration.
+      return dir
+        ? isHardcodedIgnoredDirectoryAtPath(repoPath, nodePath.join(repoPath, rel), watchPresence)
+        : shouldIgnorePath(defaultPath ?? rel);
+    },
     shouldIgnorePath,
+    options?.maxFileSizeBytes,
   );
   return {
     declarationCoverageChanged: declarations.coverageChanged,
+    watchesDeclarationPresence: declarations.watchesPresence,
     ignored(rel: string, directory: boolean, watching = false): boolean {
       if (!rel) return false;
       const decision = userRule(rel, directory);

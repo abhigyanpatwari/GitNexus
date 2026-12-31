@@ -12,6 +12,7 @@ import { searchFTSFromLbug, type BM25SearchResult, type FTSSearchResponse } from
 import type { SemanticSearchResult } from '../embeddings/types.js';
 import type { FtsDisabledReason } from './fts-policy.js';
 import { redactPaths } from './fts-indexes.js';
+import { classifySemanticSearchError } from './search-errors.js';
 import { rethrowSymbolIdentityError } from '../lbug/query-result-integrity.js';
 
 /**
@@ -168,7 +169,7 @@ export const formatHybridResults = (results: HybridSearchResult[]): string => {
  * explicitly disabled for this index (`disabledReason`, #3091), falls back to
  * semantic-only results instead of crashing (#1489). In the disabled case no
  * BM25 query is issued at all.
- * Returns merged results along with keyword-lane availability and diagnostics.
+ * Returns merged results and diagnostics for both search lanes.
  */
 export const hybridSearch = async (
   query: string,
@@ -185,6 +186,7 @@ export const hybridSearch = async (
   ftsAvailable: boolean;
   ftsQueryErrors: readonly string[];
   ftsMissingIndexes: readonly string[];
+  semanticErrorCategory?: string;
 }> => {
   // Use LadybugDB FTS for fresh BM25 results — skipped entirely when this
   // index recorded an explicit FTS opt-out (`disabledReason`, #3091).
@@ -210,16 +212,20 @@ export const hybridSearch = async (
         };
       }
     })(),
-    semanticSearch(executeQuery, query, limit).catch((error) => {
-      rethrowSymbolIdentityError(error);
-      return [];
-    }),
+    semanticSearch(executeQuery, query, limit),
   ]);
   if (keyword.status === 'rejected') throw keyword.reason;
-  if (semantic.status === 'rejected') throw semantic.reason;
+  if (semantic.status === 'rejected') rethrowSymbolIdentityError(semantic.reason);
   const fts = keyword.value;
   return {
-    results: mergeWithRRF(fts.results, semantic.value, limit),
+    results: mergeWithRRF(
+      fts.results,
+      semantic.status === 'fulfilled' ? semantic.value : [],
+      limit,
+    ),
+    ...(semantic.status === 'rejected' && {
+      semanticErrorCategory: classifySemanticSearchError(semantic.reason),
+    }),
     ftsAvailable: fts.ftsAvailable,
     ftsQueryErrors: fts.nonBenignErrors ?? [],
     ftsMissingIndexes: fts.missingIndexes ?? [],

@@ -1,3 +1,6 @@
+import path from 'node:path';
+import { pinDeferredVector, vectorReadIsCurrent } from '../../storage/deferred-vector-readers.js';
+import { isMissingFilesystemError } from '../../storage/repo-meta.js';
 import type { RepoMeta } from '../../storage/repo-meta.js';
 import type { EmbeddingIdentity } from './embedding-identity.js';
 import { embeddingVectorIdentity, legacyVectorsServable } from './embedding-job-identity.js';
@@ -6,17 +9,61 @@ import {
   selectVectorGeneration,
 } from '../../storage/vector-generation.js';
 import {
-  initLbug,
-  pinRepo,
+  acquireVectorReader,
   executeParameterized,
   ensureVectorExtension,
+  getMaxResidentRepos,
 } from '../lbug/pool-adapter.js';
 import { VECTOR_STORE_SCHEMA } from '../lbug/vector-store.js';
 import { getExactScanLimit } from '../platform/capabilities.js';
 import { collectBestChunks } from './types.js';
 import { rankExactEmbeddingRows, type ExactSearchChunk } from './exact-search.js';
 import { assertQueryIdentity, rethrowSymbolIdentityError } from '../lbug/query-result-integrity.js';
+import { effectiveRamBytes } from '../ingestion/utils/effective-ram.js';
 import { logger } from '../logger.js';
+import { VectorExtensionLoadError } from '../search/search-errors.js';
+
+const MIB = 1024 * 1024;
+export const MIN_VECTOR_READER_POOL_BYTES = 64 * MIB;
+export const MAX_VECTOR_READER_POOL_BYTES = 2048 * MIB;
+
+/** Always permit one historical-size reader, even on a very small host. */
+function vectorReaderBudgetBytes(memoryBytes: number): number {
+  return Number.isFinite(memoryBytes)
+    ? Math.max(MIN_VECTOR_READER_POOL_BYTES, Math.floor(memoryBytes / 4))
+    : MIN_VECTOR_READER_POOL_BYTES;
+}
+
+/**
+ * Size the read-only LadybugDB vector buffer pool for a published generation.
+ * Scales from the artifact's float32 footprint (chunks * dimensions) so large
+ * HNSW stores (e.g. ~480k x 1024-d) do not exhaust the historical 64 MiB pool,
+ * while dividing the 25%-of-RAM aggregate vector allowance across all resident
+ * vector slots (`maxResidentPools`, default `getMaxResidentRepos()`), capped at
+ * 2 GiB per reader and floored at 64 MiB.
+ */
+export function resolveVectorReaderPoolBytes(
+  chunks: number,
+  dimensions: number,
+  effectiveMemoryBytes: number = effectiveRamBytes(),
+  maxResidentPools: number = getMaxResidentRepos(),
+): number {
+  if (!Number.isFinite(chunks) || chunks <= 0 || !Number.isFinite(dimensions) || dimensions <= 0) {
+    return MIN_VECTOR_READER_POOL_BYTES;
+  }
+  // 0.5x raw float32 footprint (2 bytes/dim) covers HNSW traversal working set
+  // (~937 MiB for 479k x 1024-d, well above the 512 MiB verified floor) without
+  // reserving the entire dense matrix on small or medium repos.
+  const estimatedMb = Math.ceil((chunks * dimensions * 2) / MIB);
+  const residentSlots =
+    Number.isSafeInteger(maxResidentPools) && maxResidentPools > 0 ? maxResidentPools : 1;
+  const perReaderRamCapMb = Math.floor(
+    vectorReaderBudgetBytes(effectiveMemoryBytes) / residentSlots / MIB,
+  );
+  const maxMb = Math.min(Math.floor(MAX_VECTOR_READER_POOL_BYTES / MIB), perReaderRamCapMb);
+  const minMb = Math.floor(MIN_VECTOR_READER_POOL_BYTES / MIB);
+  return Math.max(minMb, Math.min(estimatedMb, maxMb)) * MIB;
+}
 
 export interface VectorSearchSnapshot {
   metadataDirectory: string;
@@ -66,14 +113,39 @@ export async function searchVectorGeneration(
   }
   const dbPath = selected.path;
   const artifactIdentity = selected.generation.artifactIdentity ?? selected.generation.identity;
-  const release = pinRepo(dbPath);
-  try {
+  // Deferred workers publish a private artifact incarnation. Older completed
+  // receipts also carried the deferred model stamp after publication.
+  const deferred =
+    snapshot.metadata &&
+    (snapshot.metadata.deferredVectorIdentity ||
+      artifactIdentity !== selected.generation.identity ||
+      (snapshot.metadata.vectorGeneration &&
+        path.basename(path.dirname(snapshot.metadataDirectory)) === 'branches'))
+      ? snapshot.metadata
+      : undefined;
+  let release: (() => void) | undefined;
+  const open = async () => {
     await assertOwnedVectorGeneration(snapshot.metadataDirectory, artifactIdentity);
-    await initLbug(dbPath, dbPath, {
+    const memoryBytes = effectiveRamBytes();
+    release = await acquireVectorReader(dbPath, {
       kind: 'vector',
-      bufferPoolBytes: 64 * 1024 * 1024,
+      bufferPoolBytes: resolveVectorReaderPoolBytes(
+        selected.generation.chunks,
+        selected.generation.dimensions,
+        memoryBytes,
+      ),
+      aggregateBudgetBytes: vectorReaderBudgetBytes(memoryBytes),
       threads: 2,
     });
+  };
+  let unpin: (() => Promise<void>) | undefined;
+  try {
+    if (deferred) {
+      unpin = await pinDeferredVector(snapshot.metadataDirectory, deferred, open);
+      if (!unpin) return [];
+    } else {
+      await open();
+    }
     const execute = (query: string, parameters: Record<string, unknown> = {}) =>
       executeParameterized(dbPath, query, parameters);
     const artifact = await execute(
@@ -92,13 +164,19 @@ export async function searchVectorGeneration(
     const annReady =
       selected.generation.indexKind === 'hnsw' &&
       (await ensureVectorExtension(dbPath).catch((error: unknown) => {
+        const failure = new VectorExtensionLoadError(error);
+        if (selected.generation.chunks > exactLimit) throw failure;
         logger.warn(
-          { err: error },
-          'Published VECTOR extension could not load; checking the bounded exact-search fallback',
+          { category: failure.category },
+          'Published VECTOR extension could not load. Using bounded exact search.',
         );
         return false;
       }));
-    if (!annReady && selected.generation.chunks > exactLimit) return [];
+    if (!annReady && selected.generation.chunks > exactLimit) {
+      throw new Error(
+        'VECTOR extension unavailable and published vectors exceed the exact scan limit',
+      );
+    }
     // Neither a metadata pointer nor a timestamp alone authorizes a model call.
     const query = await embed();
     if (
@@ -142,7 +220,16 @@ export async function searchVectorGeneration(
         return true;
       })
       .slice(0, limit);
+  } catch (error) {
+    if (deferred && isMissingFilesystemError(error)) {
+      // Retirement can race a read. Only a retired publication is a quiet miss.
+      if (!(await vectorReadIsCurrent(snapshot.metadataDirectory, deferred))) return [];
+      // Once open, a missing file may belong to the embedder instead.
+      if (!unpin) throw new Error('Published vector artifact is unverified: missing file');
+    }
+    throw error;
   } finally {
-    release();
+    release?.();
+    await unpin?.();
   }
 }

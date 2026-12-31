@@ -9,7 +9,7 @@ import type {
 } from 'gitnexus-shared';
 import type { ImportResolutionWorkspace } from '../../scope-resolution/contract/scope-resolver.js';
 import { rustCargoTargetRoots, rustFilesShareCargoTarget } from './cargo-targets.js';
-import { rustNearestLayoutCrateRoot, rustInlineScopePath } from './import-target.js';
+import { rustNearestLayoutCrateRoot, rustInlineScopePath } from './module-layout.js';
 import { rustLogicalVisibility } from './module-tree.js';
 
 const RUST_TYPE_NAMESPACE: ReadonlySet<string> = new Set([

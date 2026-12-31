@@ -21,10 +21,10 @@ vi.mock('../../src/storage/vector-generation.js', () => ({
   assertOwnedVectorGeneration: mocks.owned,
 }));
 vi.mock('../../src/core/lbug/pool-adapter.js', () => ({
-  pinRepo: () => mocks.release,
-  initLbug: mocks.init,
+  acquireVectorReader: mocks.init,
   executeParameterized: mocks.query,
   ensureVectorExtension: vi.fn().mockResolvedValue(false),
+  getMaxResidentRepos: () => 5,
 }));
 vi.mock('../../src/core/lbug/vector-store.js', () => ({ VECTOR_STORE_SCHEMA: 'test-vectors' }));
 vi.mock('../../src/core/platform/capabilities.js', () => ({ getExactScanLimit: () => 100 }));
@@ -32,6 +32,7 @@ vi.mock('../../src/core/logger.js', () => ({ logger: { warn: mocks.warn } }));
 vi.mock('../../src/core/embeddings/embedder.js', () => ({ getEmbeddingDimensions: () => 3 }));
 vi.mock('../../src/core/embeddings/config.js', () => ({
   resolveEmbeddingConfig: () => ({ modelId: 'model' }),
+  resolveLocalEmbeddingModelId: () => 'model',
 }));
 vi.mock('../../src/core/embeddings/http-client.js', () => ({
   isHttpMode: () => false,
@@ -55,7 +56,7 @@ const snapshot: VectorSearchSnapshot = {
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.owned.mockResolvedValue(undefined);
-  mocks.init.mockResolvedValue(undefined);
+  mocks.init.mockResolvedValue(mocks.release);
   mocks.query.mockReset();
 });
 

@@ -354,3 +354,43 @@ export function wellKnownSymbolMethodName(node: SyntaxNode | null): string | und
 export function methodPropertyName(node: SyntaxNode | null, filePath?: string): string | undefined {
   return literalMethodName(node, filePath) ?? wellKnownSymbolMethodName(node);
 }
+
+/** Walk binding patterns in source order. Property keys and default values do not bind names. */
+export function boundNames(node: SyntaxNode | null): SyntaxNode[] {
+  const names: SyntaxNode[] = [];
+  const pending = [node];
+  while (pending.length) {
+    const current = pending.pop();
+    if (!current) continue;
+    switch (current.type) {
+      case 'identifier':
+      case 'undefined': // Both grammars use this node for a parameter named undefined.
+      case 'type_identifier':
+      case 'shorthand_property_identifier_pattern':
+        names.push(current);
+        break;
+      case 'required_parameter':
+      case 'optional_parameter':
+        pending.push(current.childForFieldName('pattern'));
+        break;
+      case 'pair_pattern':
+        pending.push(current.childForFieldName('value'));
+        break;
+      case 'assignment_pattern':
+      case 'object_assignment_pattern':
+        pending.push(current.childForFieldName('left'));
+        break;
+      case 'rest_pattern':
+        pending.push(current.firstNamedChild);
+        break;
+      case 'object_pattern':
+      case 'array_pattern':
+      case 'formal_parameters': {
+        const children = current.namedChildren;
+        for (let i = children.length - 1; i >= 0; i--) pending.push(children[i]);
+        break;
+      }
+    }
+  }
+  return names;
+}

@@ -109,6 +109,14 @@ program
       'Optional [limit] overrides the 50,000-node safety cap; pass 0 to disable the cap entirely.',
   )
   .option(
+    '--source-worktree <path>',
+    'Read a linked worktree and publish into the destination branch slot (requires --branch and --index-only)',
+  )
+  .option(
+    '--defer-embeddings',
+    'Publish the graph now and run gitnexus embeddings sync later. Above the node limit set by --embeddings <limit>, only embedding generation is skipped. Use --embeddings 0 to disable the limit.',
+  )
+  .option(
     '--drop-embeddings',
     'Drop existing embeddings on rebuild. By default, an `analyze` without `--embeddings` ' +
       'preserves any embeddings already present in the index.',
@@ -181,8 +189,9 @@ program
   .option(
     '--no-share',
     'Clones only: leave the shared index store, index into <repo>/.gitnexus again, and stop ' +
-      'joining sibling clones automatically until --share-with (linked worktrees always share; ' +
-      'set GITNEXUS_SHARED_STORE=off instead)',
+      'joining sibling clones automatically until --share-with. To disable sharing for linked worktrees, ' +
+      'set GITNEXUS_SHARED_STORE=off. A worktree locked with reason "gitnexus temporary index source" ' +
+      'does not trigger automatic sharing by itself.',
   )
   .option('-v, --verbose', 'Enable verbose ingestion warnings (default: false)')
   .option(
@@ -405,8 +414,9 @@ program
   .description('Show index status for the current repo or a registered index')
   .option('-r, --repo <name>', 'Registered repository alias or path (works after checkout removal)')
   .option('--json', 'Emit machine-readable index and analyzer provenance')
+  .option('--compact', 'Preview index commit, search capabilities and runner state')
   .addHelpText('after', () => t('help.identityCache.environment'))
-  .action(createLazyAction(() => import('./status.js'), 'statusCommand'));
+  .action(createLazyAction(() => import('./compact-status.js'), 'statusCliCommand'));
 
 program
   .command('doctor')
@@ -436,6 +446,12 @@ embeddings
 embeddings
   .command('sync [path]')
   .description(t('help.command.embeddings.sync.description'))
+  .option('--branch <name>', 'Select the published index for this branch')
+  .option('--generation <id>', 'Sync only this published graph generation')
+  .option(
+    '--node-limit <n>',
+    'Apply the node cap to the pinned deferred generation (0 is unlimited)',
+  )
   .addHelpText('after', () => t('help.analyze.environment'))
   .action(createLbugLazyAction(() => import('./embeddings-sync.js'), 'embeddingsSyncCommand'));
 
@@ -543,6 +559,10 @@ program
   .option('-g, --goal <text>', 'What you want to find')
   .option('-l, --limit <n>', 'Max processes to return (default: 5)')
   .option(
+    '--compact',
+    'Show one pointer per file (default 5, --limit 1–20). Groups keep full JSON.',
+  )
+  .option(
     '--content',
     'Include retained symbol source text (reports availability when disabled by retention)',
   )
@@ -556,6 +576,7 @@ program
   .option('-u, --uid <uid>', 'Direct symbol UID (zero-ambiguity lookup)')
   .option('-f, --file <path>', 'File path to disambiguate common names')
   .option('-l, --limit <n>', 'Max callers/callees/processes to return')
+  .option('--compact', 'Preview context with omitted counts (default 3 per group)')
   .option(
     '--content',
     'Include retained symbol source text (reports availability when disabled by retention)',

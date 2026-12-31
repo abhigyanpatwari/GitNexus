@@ -43,6 +43,15 @@ query: shared `--http` ran the batch in 7.7 s at a flat 517 MB, versus 30.0 s an
 
 You can also query the graph directly from the terminal — `gitnexus query`, `context`, `impact`, `trace`, `cypher`, `detect-changes`, and `check` mirror the MCP tools of the same names, and `gitnexus doctor` prints runtime platform capabilities. `detect-changes` reports process coverage separately from listing truncation and exits nonzero when coverage is unknown or incomplete.
 
+`gitnexus query "buffer flush" --compact` shows the first hit per file, such as
+`src/frame.ts:19 flushBuffer`. It reads process symbols first and then definitions,
+in the same order as the default search. Lines are one-based when known. Paths are
+relative to your working directory inside the repo and absolute outside it.
+Use `--compact -l 2` for two files (default 5, range 1–20). This limits the
+display only. Omit `--compact` for the full JSON or to use `--content`.
+Group targets keep their full response. Warnings and partial results still matter
+even if the command prints no pointers.
+
 `gitnexus impact <symbol> --max-tokens 1000` budgets compact JSON at four UTF-8 bytes per token. Single-repo callgraph results retain the nearest dependants first. Counts and risk remain complete; `pagination.trimmedForBudget` describes omitted symbols. Group and PDG results must fit intact. If required content cannot fit, the command returns a JSON error and exits nonzero. Extremely small budgets return JSON `null` with the same failure status. Budgeted output is compact even on a terminal; other direct tool output is compact when piped and indented on a terminal.
 
 Impact defaults to 30 symbols per depth when pagination is omitted. Use `--limit` and `--offset` for explicit pages, or `GITNEXUS_IMPACT_DEFAULT_LIMIT=0` for all symbols. `--summary-only`, group queries and PDG mode bypass this default. Symbols list at most three processes, with `processCount` preserving the full count when shortened. `--max-tokens` is explicit on the CLI; `GITNEXUS_MCP_DEFAULT_MAX_TOKENS` applies only to MCP.
@@ -70,6 +79,33 @@ the live index stops the watcher. Watch mode does not pull remotes. Running MCP
 and `serve` processes reopen a newly published index automatically; MCP observes
 the replacement on its next tool call, typically within five seconds, so no
 restart is required.
+
+## Compact context and status
+
+```sh
+gitnexus context FrameReader --compact --file frame.ts
+gitnexus context FrameReader.flushBuffer --compact --file frame.ts -l 2
+gitnexus context FrameReader.flushBuffer --file frame.ts
+gitnexus status --compact --repo example
+gitnexus status --json --repo example
+```
+
+Compact context shows the symbol location, incoming and outgoing relationships,
+typed properties, HTTP routes, process IDs and step positions. Each group
+reports how many returned entries the preview omitted. The default is three
+per group. Omit both `--compact` and `--limit` for full context. Explicit
+`--content` requests keep the full response.
+The CLI tries literal names first. Only a miss can resolve `Class.method`
+through a unique ownership edge in the selected index and file. An explicit
+`--uid` bypasses that fallback.
+
+Parsing a flag doesn't select an index. Outside a checkout, run `gitnexus list`
+and replace `example` with a registered name. Compact status compares commits
+and reports indexed search capabilities and runner state. A matching commit
+doesn't check local edits or guarantee a search hit. Run `gitnexus status --json`
+inside the checkout for working-tree freshness and provenance. `--json` takes
+precedence over `--compact`. Check for `status: "found"` in the context reply
+before using a location.
 
 ## Authenticated eval-server binding
 

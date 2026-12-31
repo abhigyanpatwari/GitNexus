@@ -57,6 +57,7 @@ vi.mock('../../src/core/analysis-host-resources.js', async (importOriginal) => (
   // the embedding reservations and change every admitted heap below.
   analysisMayEmbed: async (_repoPath: string, options: { embeddings?: boolean }) =>
     Boolean(options.embeddings),
+  analysisMayExportLegacyVectors: async () => false,
 }));
 
 // The admission expectations below describe a host with 4 KiB pages.

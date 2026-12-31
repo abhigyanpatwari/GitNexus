@@ -185,6 +185,12 @@ costs; compare complete-source candidates separately from older capped inputs.
 npx gitnexus analyze
 ```
 
+For a graph-first workflow, use `gitnexus analyze --defer-embeddings`. When a new graph is published, this command exits with its vectors pending, including on a forced rebuild. CLI and MCP queries use the current graph's keywords. HTTP semantic search returns `{"results":[],"vectorStatus":"pending"}` while waiting. Use the `branch` parameter on `/api/search` to select a pinned branch.
+
+Set a deferred node limit with `gitnexus analyze --defer-embeddings --embeddings 50000`. Above that limit, the graph remains queryable and the service sends no embedding requests. HTTP semantic search returns `vectorStatus: "skipped"` and a `vectorSkip` object with `reason: "node-limit"`, `nodeCount` and `nodeLimit`. Run the same command with a higher limit or `--embeddings 0` (unlimited) to enable deferred work for the same commit. A worker whose graph is superseded finishes its in-flight request and checks the published generation before sending another batch or HTTP retry.
+
+If a deferred embedding attempt fails, GitNexus records the outcome in the generation's own snapshot. HTTP semantic search returns an empty result with `vectorStatus: "failed"` and a `vectorError` with resume guidance; hybrid search returns keyword matches alongside the same vector status. An admitted retry resets the status to pending until the vectors are published. This failure state is resumable, applies only to the matching graph generation and model, and never marks the graph incomplete. Retry via `gitnexus embeddings sync <repo> --branch <branch> --generation <id>` or `POST /api/embed`; both use the same durable journal and worker lease.
+
 No `--embeddings` flag is needed for a retained job. `npx gitnexus embeddings sync` also resumes work against an already published graph. Compatible acknowledged units do not call the provider again; a unit interrupted before acknowledgement may replay. A source or embedding-configuration change revalidates reuse, and changing worker counts or memory budgets does not invalidate paid vectors. `--drop-embeddings` deliberately abandons retained vectors. `--force` rebuilds the graph while retaining compatible paid work for reuse.
 
 Older indexes may instead carry an `embeddingCheckpoint` and report `embedding-checkpoint-pending`. Plain analyze recovers that checkpoint, including any explicitly referenced staging data, before migrating it. Historical vectors without verified provider/model provenance are retained without being relabeled as output from the current model.
@@ -354,7 +360,12 @@ memory outside the pool. A read through MCP, the CLI or serve's REST routes
 retry after concurrent reads finish, or raise
 `GITNEXUS_LBUG_BUFFER_POOL_SIZE` and keep it and `GITNEXUS_QUERY_MAX_RSS_MB`
 below the container memory limit.
-Vector search uses a fixed pool reservation that this setting does not change.
+Published vector readers reserve 64 MiB to 2 GiB each, based on the chunk
+count, dimensions and available memory. They share a separate budget of 25%
+of effective RAM across five reader slots, with a minimum total of 64 MiB.
+`GITNEXUS_LBUG_BUFFER_POOL_SIZE` does not change that budget. If active readers
+or databases awaiting close consume it, retry after concurrent searches finish.
+Check the search warning for partial results and the affected group members.
 An exhausted writer pool during WAL recovery is identified separately as a
 writable recovery failure.
 

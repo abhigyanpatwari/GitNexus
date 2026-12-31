@@ -42,6 +42,8 @@ describe('Django cross-file route extraction — ingestion pipeline', () => {
     // Included app routes inherit the parent `api/` prefix — proves the
     // cross-file include() walk and prefix accumulation end-to-end.
     expect(names).toContain('/api/items');
+    // `path('', ...)` in the app serves the include() prefix itself.
+    expect(names).toContain('/api');
     expect(names).toContain('/api/items/<int:pk>');
   });
 });
