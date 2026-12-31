@@ -618,6 +618,38 @@ describe('nested FastAPI router prefix resolution — edge cases', () => {
     expect(resolved.prefixesByFile.size).toBe(0);
   });
 
+  it.each([
+    'router, other = load_routers()',
+    '(other, [router, *rest]) = load_routers()',
+    'other, *router = load_routers()',
+    'with load_router() as router: pass',
+    'if (router := load_router()): pass',
+    'import router',
+    'import shared.routers as router',
+    'def router(): pass',
+    'class router: pass',
+  ])('does not claim a router replaced by `%s`', (line) => {
+    const source = [
+      'from fastapi import APIRouter, FastAPI',
+      'app = FastAPI()',
+      'router = APIRouter()',
+      line,
+      'app.include_router(router, prefix="/v1")',
+    ];
+    expect(run('/repo/main.py', source.join('\n')).includes[0].definedInFile).toBeUndefined();
+  });
+
+  it('keeps a router that an assignment only reads', () => {
+    const source = [
+      'from fastapi import APIRouter, FastAPI',
+      'app = FastAPI()',
+      'router = APIRouter()',
+      'by_router[router], other = load_routers()',
+      'app.include_router(router, prefix="/v1")',
+    ];
+    expect(run('/repo/main.py', source.join('\n')).includes[0].definedInFile).toBe(true);
+  });
+
   it('gives a nonlocal router to the function that has the name', () => {
     const resolved = resolveSources({
       'main.py': [

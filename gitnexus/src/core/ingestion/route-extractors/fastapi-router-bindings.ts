@@ -214,7 +214,14 @@ function visibleScopes(node: Parser.SyntaxNode): (number | undefined)[] {
   return [...scopes, undefined];
 }
 
-/** Every import, assignment, parameter and `for` name in the file, by name and in source order. */
+/** Names that a target sets: `router`, `self.app`, `router, (a, *b)`. `routers[0]` sets none. */
+function targetNames(target: Parser.SyntaxNode | null): string[] {
+  if (!target) return [];
+  if (target.type === 'identifier' || target.type === 'attribute') return [target.text];
+  return target.type === 'subscript' ? [] : target.namedChildren.flatMap(targetNames);
+}
+
+/** Every name the file binds, by name and in source order. */
 function collectBindings(root: Parser.SyntaxNode): Map<string, Binding[]> {
   const bindings = new Map<string, Binding[]>();
   // Scope that a name belongs to after `global` or `nonlocal`, by scope and name.
@@ -231,7 +238,12 @@ function collectBindings(root: Parser.SyntaxNode): Map<string, Binding[]> {
   };
   for (const node of root.descendantsOfType([
     'import_from_statement',
+    'import_statement',
     'assignment',
+    'named_expression',
+    'as_pattern_target',
+    'function_definition',
+    'class_definition',
     'parameters',
     'for_statement',
     'global_statement',
@@ -250,9 +262,19 @@ function collectBindings(root: Parser.SyntaxNode): Map<string, Binding[]> {
     } else if (node.type === 'assignment') {
       const router = constructorCall(node, 'APIRouter');
       const isApp = constructorCall(node, 'FastAPI') !== undefined;
-      bind(node.childForFieldName('left')?.text, node, { router, isApp });
+      for (const name of targetNames(node.childForFieldName('left')))
+        bind(name, node, { router, isApp });
     } else if (node.type === 'for_statement') {
-      for (const name of node.childForFieldName('left')?.text.match(/\w+/g) ?? []) bind(name, node);
+      for (const name of targetNames(node.childForFieldName('left'))) bind(name, node);
+    } else if (node.type === 'as_pattern_target') {
+      for (const name of targetNames(node)) bind(name, node);
+    } else if (node.type === 'import_statement') {
+      // `import a.b` gives the name `a`.
+      for (const child of node.namedChildren)
+        bind(child.childForFieldName('alias')?.text ?? child.text.split('.')[0], node);
+    } else if (node.type !== 'parameters' && node.type !== 'import_from_statement') {
+      // `(router := x)`, `def router():` and `class router:`
+      bind(node.childForFieldName('name')?.text, node);
     } else if (node.type === 'parameters') {
       for (const child of node.namedChildren) bind(/^\w+/.exec(child.text)?.[0], node);
     } else {
