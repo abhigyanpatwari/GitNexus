@@ -16,7 +16,6 @@ import { emitPythonLifetimes, pythonLifetimeBindingSites } from './resource-life
 import type { ParsedFile, ReferenceSite, SymbolDefinition, TypeRef } from 'gitnexus-shared';
 import { SupportedLanguages } from 'gitnexus-shared';
 import { stripTrailingCallSuffix } from '../../utils/template-arguments.js';
-import { extractElementTypeFromString } from '../../type-extractors/shared.js';
 import {
   pythonInvocationRejection,
   registerInvocationFacts,
@@ -40,6 +39,11 @@ import {
 } from './index-declarations.js';
 import { pythonProvider } from '../python.js';
 import { pythonResultType } from './interpret.js';
+import {
+  isUnresolvedIteration,
+  populatePythonIterationBindings,
+  pythonItemType,
+} from './iteration-bindings.js';
 import { expandPythonWildcardNames, pythonModuleExports } from './expand-wildcards.js';
 import { pythonUnionClasses } from './union-receiver.js';
 import {
@@ -113,7 +117,8 @@ const pythonScopeResolver: ScopeResolver = {
   namespaceSkipsEnclosingClasses: true,
   createReceiverNamespaceResolver: createPythonReceiverNamespaceResolver,
   ownedMembersBindAtModuleScope: false,
-  suppressReceiverLookup: (typeRef) => typeRef.source === 'decorator-unknown',
+  suppressReceiverLookup: (typeRef) =>
+    typeRef.source === 'decorator-unknown' || isUnresolvedIteration(typeRef),
   // Only awaited sites need the exact callee's return. Leave ordinary
   // constructors and module accessors on their existing resolution paths.
   callResultAssignmentApplies: ({ element }) =>
@@ -126,30 +131,9 @@ const pythonScopeResolver: ScopeResolver = {
         ? { ...returned, rawName: name, declaredSpelling: spelling }
         : { ...returned, rawName: spelling };
     }
-    // Iterating a mapping yields its keys. Indexing still selects its values.
-    if (route !== 'await-iteration' || !name) return;
-    const container = pythonStandardContainer(
-      name,
-      {
-        indexes,
-        scope: returned.declaredAtScope,
-        position: returned.lookupPosition,
-      },
-      'iteration',
-    );
-    if (!container) return;
-    // A fixed tuple can yield different types at different positions.
-    if (
-      /(?:^|\.)[Tt]uple$/.test(container) &&
-      spelling.includes(',') &&
-      !/,\s*\.\.\.\s*\]$/.test(spelling)
-    )
-      return;
-    const rawName = extractElementTypeFromString(spelling, 'first');
-    if (!rawName) return;
-    const { declaredSpelling: _container, ...element } = returned;
-    return { ...element, rawName };
+    return route === 'await-iteration' ? pythonItemType(returned, 'items', indexes) : undefined;
   },
+  populateRangeBindings: populatePythonIterationBindings,
   languageProvider: pythonProvider,
   populateNamespaceSiblings(files, scopes) {
     registerPythonImplicitMethodResults(files, scopes);
@@ -244,8 +228,7 @@ const pythonScopeResolver: ScopeResolver = {
   // (`.values()`), which the compound resolver's call branch already handles.
   //
   // The hook receives the annotation AS WRITTEN (`List[User]`, `Dict[str, User]`),
-  // not the name `interpret.ts`'s `stripGeneric` reduced it to, so `undefined`
-  // here means "this spelling is not a container" — which is what stops
+  // so `undefined` here means "this spelling is not a container" — which is what stops
   // `cfg['k'].run()` on a `__getitem__`-bearing class from folding onto the
   // class itself. Answering the route at all is what keeps `repos[0].save()`
   // resolving.

@@ -11,7 +11,12 @@ import {
 } from 'gitnexus-shared';
 import { nodeToCapture, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { splitImportStatement } from './import-decomposer.js';
-import { interpretPythonImport, interpretPythonTypeBinding, PY_NAME } from './interpret.js';
+import {
+  interpretPythonImport,
+  interpretPythonTypeBinding,
+  PY_NAME,
+  pythonReceiverTypeName,
+} from './interpret.js';
 import { reconcilePythonImportClaims, type PythonImportClaim } from './import-claims.js';
 import { pythonAnnotationNames, pythonSelfReturnClassName } from './receiver-binding.js';
 import { guardedCapture } from './branch-flow.js';
@@ -36,9 +41,13 @@ const isQuoted = (text: string): boolean => /^(["']).*\1$/s.test(text);
 
 const DEFERRED_NAME_RE = new RegExp(PY_NAME, 'gu');
 
-/** Deferred unions look up their arms and any enclosing typing constructors. */
-function deferredUnionNames(spelling: string): readonly string[] {
-  if (!spelling.includes('|') && !spelling.includes(',')) return [];
+/**
+ * Deferred unions look up their arms and any enclosing typing constructors, and
+ * containers their items. A user generic looks up its base alone.
+ */
+function deferredTypeNames(spelling: string): readonly string[] {
+  const hasSeveralTypes = spelling.includes('|') || spelling.includes(',');
+  if (!hasSeveralTypes && !pythonReceiverTypeName(spelling).includes('[')) return [];
   return Array.from(spelling.matchAll(DEFERRED_NAME_RE), (found) => found[0]);
 }
 
@@ -956,7 +965,7 @@ export function applyPythonLexicalBindings(
           const at = mapRange(range(node));
           if (
             boundAfter(lookupEnv, head.trim(), at) ||
-            deferredUnionNames(written).some((name) => boundAfter(lookupEnv, name, at))
+            deferredTypeNames(written).some((name) => boundAfter(lookupEnv, name, at))
           ) {
             extra['@type.lookup-deferred'] = syntheticCapture('@type.lookup-deferred', node, '');
           }
@@ -991,7 +1000,7 @@ export function applyPythonLexicalBindings(
           const at = mapRange(range(node));
           if (
             boundAfter(lookupEnv, head.trim(), at) ||
-            deferredUnionNames(written).some((name) => boundAfter(lookupEnv, name, at))
+            deferredTypeNames(written).some((name) => boundAfter(lookupEnv, name, at))
           ) {
             extra['@type.lookup-deferred'] = syntheticCapture('@type.lookup-deferred', node, '');
           }

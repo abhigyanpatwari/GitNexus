@@ -170,9 +170,8 @@ function stripNullable(text: string): string {
 
 /**
  * Unwrap a single-arg generic collection wrapper — `List<User>`,
- * `IEnumerable<User>`, `Task<User>` — to its element type. Mirrors
- * Python's `stripGeneric` behavior so for-loop and chain propagation
- * work on the element type.
+ * `IEnumerable<User>`, `Task<User>` — to its element type, so
+ * for-loop and chain propagation work on the element type.
  *
  * Multi-arg generics (`Dictionary<string, User>`, `Func<int, User>`)
  * are left alone — element semantics aren't unambiguous.

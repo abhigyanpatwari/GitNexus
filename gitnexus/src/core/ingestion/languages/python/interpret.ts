@@ -110,6 +110,16 @@ export function pythonResultType(spelling: string): string {
   return stripNullable(stripForwardRefQuotes(spelling.trim()));
 }
 
+/**
+ * The type a method call on a value of this annotation looks its method up on:
+ * `"User"`, `User | None` and `Optional[User]` name `User`, and `Repo[User]`
+ * names `Repo`. A container (`list[User]`) stays whole, since its methods are
+ * its own and never those of its items (#4803).
+ */
+export function pythonReceiverTypeName(spelling: string): string {
+  return stripUserGenericArguments(pythonResultType(spelling));
+}
+
 export function interpretPythonTypeBinding(captures: CaptureMatch): ParsedTypeBinding | null {
   // Synthesized `self` / `cls` captures carry `@type-binding.name` and
   // `@type-binding.type` directly — same shape as parameter annotations,
@@ -118,14 +128,18 @@ export function interpretPythonTypeBinding(captures: CaptureMatch): ParsedTypeBi
   const typeCap = captures['@type-binding.type'];
   if (nameCap === undefined || typeCap === undefined) return null;
 
-  // Strip surrounding quotes for PEP 484 forward references:
-  // `def f(x: "User")`.  Then unwrap nullable unions — `User | None`,
-  // `None | User`, `Optional[User]` — to the concrete class name so
-  // receiver-typed resolution treats nullable receivers identically to
-  // non-nullable ones.  Finally strip single-arg generic wrappers so
-  // `list[User]` / `Iterable[User]` behave like `User` for iterable
-  // for-loop chain propagation.
-  const rawType = stripGeneric(pythonResultType(typeCap.text));
+  // A for-loop target holds an item of the captured name. Its type is read off
+  // that name's annotation once imports are resolved (`iteration-bindings.ts`).
+  const iterated = captures['@type-binding.iterated']?.text;
+  if (iterated !== undefined)
+    return {
+      boundName: nameCap.text,
+      rawTypeName: iterated,
+      declaredSpelling: iterated,
+      source: 'assignment-inferred',
+    };
+
+  const rawType = pythonReceiverTypeName(typeCap.text);
 
   // Order matters: more specific anchor captures take precedence. `self`
   // and `cls` are synthesized with their own marker captures; the SCM
@@ -301,11 +315,10 @@ function stripForwardRefQuotes(text: string): string {
 /**
  * Container bases whose SINGLE type argument is the element type.
  *
- * The single source of truth for both the matcher below and the property test
- * that asserts every one of them is also declined as a user generic — the two
- * lists drifting apart is the defect this arrangement exists to make
- * impossible. Order is significant only in that it is the regex alternation
- * order; keep additions grouped with their family.
+ * Shared by the containers a loop reads (`index-declarations.ts` adds more) and
+ * the property test that asserts every one of them is also declined as a user
+ * generic, so the two cannot drift apart. Keep additions grouped with their
+ * family.
  */
 export const SINGLE_ARG_CONTAINERS: readonly string[] = [
   'list',
@@ -332,54 +345,16 @@ export const MAPPING_CONTAINERS: readonly string[] = [
   'DefaultDict',
 ];
 
-const QUALIFIER = '(?:[A-Za-z_][A-Za-z0-9_]*\\.)?';
-
-const SINGLE_ARG_CONTAINER_RE = new RegExp(
-  `^${QUALIFIER}(?:${SINGLE_ARG_CONTAINERS.join('|')})\\[([^,\\]]+)\\]$`,
-);
-
-const MAPPING_CONTAINER_RE = new RegExp(
-  `^${QUALIFIER}(?:${MAPPING_CONTAINERS.join('|')})\\[[^,\\]]+,\\s*([^\\]]+)\\]$`,
-);
-
-/**
- * Unwrap a single-arg generic collection wrapper — `list[User]`,
- * `set[User]`, `Iterable[User]`, `Sequence[User]`, `Iterator[User]`,
- * `Generator[User, ...]` — to its element type.
- *
- * Point: for-loop and cross-file chain propagation need the element
- * type, not the container. Multi-arg generics (`dict[str, User]`,
- * `Callable[[int], User]`) are left alone — the element semantics
- * aren't unambiguous and the scope-chain fallback handles them at
- * resolution time.
- */
-function stripGeneric(text: string): string {
-  const single = text.match(SINGLE_ARG_CONTAINER_RE);
-  if (single !== null) return single[1].trim();
-  // dict[K, V] / Dict[K, V] / Mapping[K, V] — strip to value type V.
-  // For-loop destructuring of `for k, v in d.items()` binds `v` to
-  // `d`; the chain-follow then unwraps the dict annotation to V.
-  // Single-key dict `dict[K]` is not legal Python, so two args is the
-  // only shape worth handling. Match a top-level K up to the first
-  // comma and a V to the closing bracket; nested generics in V (e.g.
-  // `dict[str, list[User]]`) are left for a downstream strip pass.
-  const dict = text.match(MAPPING_CONTAINER_RE);
-  if (dict !== null) return dict[1].trim();
-
-  // A subscripted type the two allow-lists above did NOT claim is a
-  // user-defined GENERIC, not a container: `Repo[User]`, `Handler[Req, Res]`.
+function stripUserGenericArguments(text: string): string {
+  // A subscripted type is reduced only when it is a user-defined GENERIC:
+  // `Repo[User]`, `Handler[Req, Res]`.
   // Its base names one declaration — `Repo[User]` and `Repo[Order]` are the
   // same `class Repo(Generic[T])` — so reduce to that base, exactly as Java's
   // and Swift's interpreters already do for their `<…>` spelling (#2833).
   //
-  // Guarded by a DENY set rather than reached by fallthrough, because "the two
-  // rules above did not match" is NOT the same as "not a container". Two
-  // measured counterexamples, both of which this branch got wrong before the
-  // guard existed:
-  //   - `dict[str, list[User]]` — the dict rule's value group cannot span a
-  //     nested `]`, so it declines and the shape falls through. Reducing it to
-  //     `dict` destroys the value type the dict rule explicitly leaves "for a
-  //     downstream strip pass"; the annotation must survive intact instead.
+  // Guarded by a DENY set, for two kinds of annotation that must survive intact:
+  //   - `list[User]`, `dict[str, User]` — CONTAINERS. A loop or an index reads
+  //     the item type off the written arguments.
   //   - `Callable[[int], User]`, `Literal["a"]`, `Annotated[int, F()]`,
   //     `Union[A, B]`, `tuple[int, ...]` — typing SPECIAL FORMS, not classes.
   //     Reducing them yields a bare `Callable`/`Literal`/`Union`, which binds
@@ -448,10 +423,8 @@ function isNotAUserGenericBase(base: string): boolean {
  * answer this parse-time pass cannot give and no longer has to.
  *
  * Two distinct reasons to decline, both always-correct at this layer:
- *   - CONTAINERS, including ones the two rules above do not own. Reducing
- *     `deque[User]` to `deque` types a receiver as the container and retargets
- *     every call in a for-loop chain, and reducing `dict[str, list[User]]` to
- *     `dict` destroys the value type the dict rule leaves for a downstream pass.
+ *   - CONTAINERS. Reducing `deque[User]` to `deque` could bind a workspace class
+ *     of that name, and it destroys the item type that loops and indexing read.
  *   - `typing` SPECIAL FORMS, which are not classes at all. `Callable`,
  *     `Literal`, `Union` reduce to a bare name that binds to a workspace class
  *     of that name if one exists — a fabricated edge.

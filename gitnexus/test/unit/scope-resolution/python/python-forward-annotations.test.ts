@@ -81,6 +81,11 @@ describe('Python forward-annotation deferral', () => {
       expected: false,
     },
     {
+      label: 'a quoted container whose item type is declared later',
+      source: 'def read(x: "list[Later]"): return x\n\nclass Later:\n    pass\n',
+      expected: true,
+    },
+    {
       label: 'a quoted annotation whose import is rebound after the def',
       source:
         'from settings import Config\n\ndef read(x: "Config"): return x\n\nclass Config:\n    pass\n',

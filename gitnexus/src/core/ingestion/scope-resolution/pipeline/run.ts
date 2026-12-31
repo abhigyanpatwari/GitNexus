@@ -1754,6 +1754,7 @@ export function runScopeResolution(
   if (provider.populateRangeBindings !== undefined) {
     provider.populateRangeBindings(parsedFiles, indexes, {
       model: input.model,
+      workspaceIndex,
       fileContents: getFileContents(),
       treeCache,
     });

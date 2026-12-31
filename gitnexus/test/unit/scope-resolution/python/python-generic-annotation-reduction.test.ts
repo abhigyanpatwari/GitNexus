@@ -2,25 +2,20 @@
  * `interpretPythonTypeBinding` annotation reduction (#2833, #2855).
  *
  * Python spells type application with SQUARE brackets, so the reduction that
- * makes `Repo[User]` usable as a receiver type shares its syntax with three
- * other things that must NOT be reduced the same way:
+ * makes `Repo[User]` usable as a receiver type shares its syntax with two
+ * other things that must NOT be reduced:
  *
- *   - a CONTAINER, which reduces to its ELEMENT (`list[User]` -> `User`), never
- *     to its base — reducing to `list` would type a receiver as the container
- *     and retarget every call in a for-loop chain;
- *   - a container shape the container rules decline, notably a nested value
- *     (`dict[str, list[User]]`): the dict rule's value group cannot span a
- *     nested `]`, so it falls through, and the annotation must survive INTACT
- *     for the downstream strip pass rather than collapsing to `dict`;
+ *   - a CONTAINER (`list[User]`, `dict[str, list[User]]`), whose methods are
+ *     its own (#4803) and whose item type loops and indexing read off the
+ *     written arguments;
  *   - a `typing` SPECIAL FORM (`Callable`, `Literal`, `Annotated`, `Union`),
  *     which is not a class at all. Reducing one yields a bare `Callable` or
  *     `Literal`, which binds to a workspace class of that name if the codebase
  *     declares one — a fabricated edge, and those names are ordinary enough to
  *     collide for real.
  *
- * Every row below was measured against the implementation; the three groups
- * exist because the first cut of #2833 reduced by fallthrough alone and got the
- * last two wrong.
+ * Both groups exist because the first cut of #2833 reduced by fallthrough alone
+ * and got them wrong.
  *
  * ── The #2855 lesson ──────────────────────────────────────────────────────
  * The first cut of that guard was a hand-written deny set checked by EXACT
@@ -37,8 +32,8 @@
  *     implementation;
  *   - the case-fold closure derives spellings mechanically from every listed
  *     name, so a half-listed pair fails;
- *   - the container coverage derives from the two container-matcher name
- *     arrays, so adding a container without declining it fails.
+ *   - the container coverage derives from the two container name arrays, so
+ *     adding a container without declining it fails.
  */
 import { describe, it, expect } from 'vitest';
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
@@ -66,16 +61,13 @@ function reduce(typeText: string): string | null {
 }
 
 /**
- * A subscripted shape BOTH container rules decline: the single-arg rule's
- * element group cannot span a comma, and the mapping rule's value group cannot
- * span the nested `]`. So every name reaches the last-resort user-generic
- * branch, and the only thing that can stop it collapsing to the bare base is
- * being declined as a non-user-generic. One probe, uniform across every name,
- * whatever that name's real arity.
+ * A subscripted shape that collapses to its bare base unless that base is
+ * declined as a non-user-generic. One probe, uniform across every name, whatever
+ * that name's real arity.
  */
 const probe = (base: string): string | null => reduce(`${base}[str, list[User]]`);
 
-/** The names from `names` that the last-resort branch collapsed to a bare base. */
+/** The names from `names` that were collapsed to a bare base. */
 const collapsing = (names: readonly string[]): readonly string[] =>
   names.filter((name) => probe(name) === name);
 
@@ -99,24 +91,26 @@ describe('Python annotation reduction (#2833)', () => {
     });
   });
 
-  it('still reduces a container to its ELEMENT, never to its base', () => {
+  // Reduced to its item, `users.remove(x)` would call `User.remove` (#4803).
+  // Reduced to its base, it would lose the item type that loops read.
+  it('leaves a container intact', () => {
     expect({
       list: reduce('list[User]'),
-      List: reduce('List[User]'),
-      sequence: reduce('Sequence[User]'),
+      qualified: reduce('typing.List[User]'),
+      quoted: reduce('"list[User]"'),
+      optional: reduce('Optional[list[User]]'),
+      nullable: reduce('list[User] | None'),
       dict: reduce('dict[str, User]'),
-    }).toEqual({ list: 'User', List: 'User', sequence: 'User', dict: 'User' });
-  });
-
-  // The regression the deny set exists for. Without it these collapse to the
-  // CONTAINER name, destroying the value type the dict rule deliberately leaves
-  // for a downstream pass.
-  it('leaves a container shape its own rules declined completely intact', () => {
-    expect({
       nestedValue: reduce('dict[str, list[User]]'),
       nestedGenericValue: reduce('Dict[str, Repo[User]]'),
       variadicTuple: reduce('tuple[int, ...]'),
     }).toEqual({
+      list: 'list[User]',
+      qualified: 'typing.List[User]',
+      quoted: 'list[User]',
+      optional: 'list[User]',
+      nullable: 'list[User]',
+      dict: 'dict[str, User]',
       nestedValue: 'dict[str, list[User]]',
       nestedGenericValue: 'Dict[str, Repo[User]]',
       variadicTuple: 'tuple[int, ...]',
@@ -213,13 +207,12 @@ describe('Python annotation reduction — non-user-generic bases (#2855)', () =>
   });
 
   /**
-   * The other direction: a container the matchers OWN must also be declined as
-   * a user generic, because a shape those matchers decline (a nested value)
-   * falls through to the last-resort branch. Derived from the matcher's own
-   * name arrays, so adding a container to the matcher without declining it
-   * fails here rather than silently destroying its element type.
+   * The other direction: a container that loops read must also be declined as a
+   * user generic. Derived from the containers' own name arrays, so adding a
+   * container without declining it fails here rather than silently destroying
+   * its element type.
    */
-  it('declines every container its own matchers name', () => {
+  it('declines every container the arrays name', () => {
     expect(collapsing([...SINGLE_ARG_CONTAINERS, ...MAPPING_CONTAINERS])).toEqual([]);
   });
 
