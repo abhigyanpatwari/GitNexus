@@ -89,7 +89,8 @@ def test_invalid_summary_format_fails_before_loading_or_evaluating(tmp_path, mon
     result = CliRunner().invoke(analyze_results.app, ["summary", str(tmp_path), "--format", "jsno", "--swebench-eval"])
 
     assert result.exit_code == 2
-    assert "jsno" in result.output
+    for expected in ("--format", "jsno", "table", "markdown", "json", "csv"):
+        assert expected in result.output
     load.assert_not_called()
     evaluate.assert_not_called()
 
