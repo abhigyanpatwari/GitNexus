@@ -1,0 +1,12 @@
+{
+  "files": ["src/main.ts", "src/reader.ts"],
+  "cases": [
+    {
+      "id": "reader-1",
+      "query": "read frame",
+      "reference": ["src/reader.ts"],
+      "stock": "{\"process_symbols\":[{\"filePath\":\"src/main.ts\",\"name\":\"main\",\"startLine\":1}],\"definitions\":[{\"filePath\":\"src/reader.ts\",\"name\":\"readFrame\",\"startLine\":9}]}\n",
+      "compact": "src/main.ts:1 main\nsrc/reader.ts:9 readFrame\n"
+    }
+  ]
+}

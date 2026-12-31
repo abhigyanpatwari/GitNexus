@@ -1,0 +1,152 @@
+import io
+import json
+import sys
+
+import pytest
+
+from analysis.search_replay import main, score_search_replay
+
+
+def archive():
+    stock = json.dumps(
+        {
+            "process_symbols": [{"filePath": "a.py"}, {"filePath": "a.py"}, {}],
+            "definitions": [{"filePath": f"{char}.py"} for char in "bcdef"],
+        }
+    )
+    return {
+        "files": [f"{char}.py" for char in "abcdef"] + ["src/two words.py"],
+        "cases": [
+            {"id": "first", "reference": ["e.py", "f.py"], "stock": stock, "compact": "f.py:11 café\ne.py:8 other\n"},
+            {
+                "id": "repeat",
+                "reference": ["f.py"],
+                "stock": stock,
+                "compact": "src/two words.py:4 name\na.py\na.py:2 bar\nf.py:7\n",
+            },
+            {"id": "unpaired", "reference": ["a.py"], "stock": stock},
+        ],
+    }
+
+
+def test_score_distinct_files_in_display_order_and_only_paired_bytes(monkeypatch, capsys):
+    data = archive()
+    raw = json.dumps(data, ensure_ascii=False).encode()
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(raw)))
+    monkeypatch.setattr(sys, "argv", ["search_replay"])
+    main()
+    report = json.loads(capsys.readouterr().out)
+    assert report["pairs"] == 2
+    assert report["missing"] == {"unpaired": ["compact"]}
+    assert report["ranks"] == {"first": {"stock": 5, "compact": 1}, "repeat": {"stock": 6, "compact": 3}}
+    first, repeat, _ = data["cases"]
+    assert report["totals"] == {
+        "stock": {"top1": 0, "top5": 1, "stdout_bytes": 2 * len(first["stock"].encode())},
+        "compact": {"top1": 1, "top5": 2, "stdout_bytes": len((first["compact"] + repeat["compact"]).encode())},
+    }
+
+
+def test_empty_results_are_misses_not_missing_trials():
+    data = archive()
+    case = data["cases"][0]
+    case.update(stock='{"process_symbols":[],"definitions":[]}', compact="No file pointers found.\n")
+    assert score_search_replay(data)["ranks"]["first"] == {"stock": None, "compact": None}
+
+
+@pytest.mark.parametrize(
+    "arm, value",
+    [
+        ("stock", '{"partial": true, "process_symbols": [], "definitions": []}'),
+        ("stock", '{"error":"no index"}'),
+        ("compact", "Partial results\na.py:3\n"),
+        ("compact", ""),
+        ("compact", "unknown.py:1 foo"),
+        ("id", "repeat"),
+    ],
+)
+def test_bad_capture_cannot_silently_improve_ranks(arm, value):
+    data = archive()
+    data["cases"][0][arm] = value
+    with pytest.raises(ValueError):
+        score_search_replay(data)
+
+
+def test_ambiguous_compact_location_is_rejected():
+    data = archive()
+    data["files"].append("f.py:11")
+    with pytest.raises(ValueError, match="ambiguous"):
+        score_search_replay(data)
+
+
+@pytest.mark.parametrize(
+    "raw, displayed",
+    [
+        ("a\nb.ts", r'"a\nb.ts"'),
+        ('a\t"b".ts', r'"a\t\"b\".ts"'),
+        ("x\x85 y.ts", r'"x\u0085 y.ts"'),
+        ("a\u2028b.ts", r"a\u2028b.ts"),
+    ],
+)
+def test_compact_terminal_escapes_resolve_to_raw_paths(raw, displayed):
+    data = archive()
+    data["files"].append(raw)
+    data["cases"][0].update(reference=[raw], compact=f"{displayed}:3 name\n")
+    assert score_search_replay(data)["ranks"]["first"]["compact"] == 1
+
+
+def test_escaped_and_literal_file_name_collision_is_ambiguous():
+    data = archive()
+    data["files"].extend(["a\nb.ts", r'"a\nb.ts"'])
+    data["cases"][0]["compact"] = r'"a\nb.ts":3'
+    with pytest.raises(ValueError, match="ambiguous"):
+        score_search_replay(data)
+
+
+@pytest.mark.parametrize(
+    "stdout, path",
+    [
+        ("Partial results\nf.py:11\n", "Partial"),
+        ("Partial results\r\nf.py:11\r\n", "Partial results"),
+        ("No file pointers found.\n", "No file pointers found."),
+        ("No file pointers found.", "No"),
+    ],
+)
+def test_compact_status_cannot_be_scored_as_a_file(stdout, path):
+    data = archive()
+    data["files"].append(path)
+    data["cases"][0]["compact"] = stdout
+    with pytest.raises(ValueError):
+        score_search_replay(data)
+
+
+def test_paired_notices_count_toward_bytes_but_not_rank():
+    data = archive()
+    data["files"].extend(["Warning", "Reindex"])
+    case = data["cases"][0]
+    data["cases"] = [case]
+    stock = json.loads(case["stock"])
+    stock.update(warning="Warning from CLI", staleness={"status": "behind", "hint": "Reindex"})
+    case.update(stock=json.dumps(stock), compact="Warning from CLI\nReindex\nf.py:11\n")
+    report = score_search_replay(data)
+    assert report["ranks"]["first"]["compact"] == 1
+    assert report["totals"]["compact"]["stdout_bytes"] == len(case["compact"].encode())
+
+
+@pytest.mark.parametrize("reply", ["a.py:2\n", "behind\n"])
+def test_mismatched_or_incomplete_compact_notices_are_rejected(reply):
+    data = archive()
+    case = data["cases"][0]
+    stock = json.loads(case["stock"])
+    stock.update(staleness={"status": "behind"})
+    case.update(stock=json.dumps(stock), compact=reply)
+    with pytest.raises(ValueError):
+        score_search_replay(data)
+
+
+def test_invalid_archive_exits_without_a_report(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"{}")))
+    monkeypatch.setattr(sys, "argv", ["search_replay"])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2
+    assert capsys.readouterr().out == ""

@@ -1,12 +1,8 @@
 import path from 'node:path';
 import { stat } from 'node:fs/promises';
-import type { RepoMeta } from '../../storage/repo-meta.js';
-import {
-  INDEX_METADATA_FILE,
-  isMissingFilesystemError,
-  loadMeta,
-  saveMeta,
-} from '../../storage/repo-manager.js';
+import { isMissingFilesystemError, loadMeta, type RepoMeta } from '../../storage/repo-meta.js';
+import { INDEX_METADATA_FILE } from '../../storage/storage-constants.js';
+import { saveMeta } from '../../storage/repo-manager.js';
 import { acquireAnalysisSlotLock } from '../../storage/analysis-slot-lock.js';
 import {
   acquireIndexLock,

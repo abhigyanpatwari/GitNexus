@@ -21,8 +21,11 @@ import { csharpMethodConfig } from '../../method-extractors/configs/csharp.js';
 import { withoutTypeComments } from '../../utils/type-parameters.js';
 import { declarationParameterTypes } from '../../method-extractors/declaration-facts.js';
 
-import { csharpParameterMode } from './nullable-heritage.js';
-import { csharpScalarType, renderCsharpHeritageType } from './heritage-type-shape.js';
+import {
+  csharpParameterMode,
+  csharpScalarType,
+  renderCsharpHeritageType,
+} from './heritage-type-shape.js';
 
 interface CsharpArityMetadata {
   readonly parameterNames?: readonly string[];

@@ -256,7 +256,7 @@ describe('staleness status (#3256)', () => {
 
 describe('branch-pinned serve clone once git prunes the indexed commit (#3256)', () => {
   // The pinned update is `fetch --depth 1` + `checkout -B`
-  // (fetchAndCheckoutRequestedBranch in server/git-clone.ts). It re-shallows at
+  // (fetchAndCheckoutRequestedBranch in core/git-clone.ts). It re-shallows at
   // the new tip, which orphans the indexed commit. While the HEAD reflog holds
   // that commit, rev-list still counts; once the reflog entry expires and gc
   // prunes it, rev-list cannot answer at all.

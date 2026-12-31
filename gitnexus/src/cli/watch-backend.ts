@@ -1,7 +1,7 @@
 import type { ChokidarOptions, FSWatcher as ChokidarWatcher } from 'chokidar';
 
 export type FSWatcher = Pick<ChokidarWatcher, 'on' | 'once' | 'off' | 'close'>;
-type Watch = (path: string, options: ChokidarOptions) => FSWatcher;
+export type Watch = (path: string, options: ChokidarOptions) => FSWatcher;
 
 export async function loadWatch(): Promise<Watch> {
   // A node_modules tree installed on a newer Node can also run on the CLI's 22.18 floor.
@@ -14,7 +14,7 @@ export async function loadWatch(): Promise<Watch> {
       if ((error as NodeJS.ErrnoException).code !== 'ERR_MODULE_NOT_FOUND') throw error;
     }
     // Load outside the catch so a broken installed backend reports its own error.
-    if (entry) return (await import(entry)).watch;
+    if (entry) return (await import('chokidar-v6')).watch;
   }
   return (await import('chokidar')).watch;
 }

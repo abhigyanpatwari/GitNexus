@@ -33,7 +33,6 @@ const H = vi.hoisted(() => ({
   mayEmbed: vi.fn(async () => false),
   STORAGE_PATH: '/tmp/gitnexus-settle-storage',
   REPO_PATH: '/tmp/gitnexus-settle-repo',
-  METADATA_FILE: 'gitnexus.json',
   // Set per-test: the only directory the fake filesystem reports as freshly
   // written. Anything else looks stale, exactly like a slot this job skipped.
   settledDir: '',
@@ -62,10 +61,6 @@ vi.mock('../../src/core/analysis-host-resources.js', async () => {
   };
 });
 
-vi.mock('../../src/storage/repo-manager.js', () => ({
-  INDEX_METADATA_FILE: H.METADATA_FILE,
-}));
-
 vi.mock('../../src/storage/storage-resolver.js', () => ({
   ANALYZE_STORAGE_REQUIREMENTS: { allowedStates: ['missing', 'empty', 'owned'] },
   ANALYZE_FORCE_STORAGE_REQUIREMENTS: {
@@ -90,7 +85,7 @@ vi.mock('node:fs', async () => {
       const file = String(p);
       const dir = file.slice(0, Math.max(file.lastIndexOf('/'), file.lastIndexOf('\\')));
       if (H.settledDir && dir === H.settledDir) {
-        if (!file.endsWith(H.METADATA_FILE) && !file.endsWith(H.graphFile))
+        if (!file.endsWith(INDEX_METADATA_FILE) && !file.endsWith(H.graphFile))
           throw Object.assign(new Error('Retired graph name'), { code: 'ENOENT' });
         return { mtimeMs: Number.MAX_SAFE_INTEGER };
       }
@@ -105,7 +100,8 @@ import { JobManager } from '../../src/server/analyze-job.js';
 import { projectAnalyzeResultForIpc } from '../../src/server/analyze-worker-ipc.js';
 import { BRANCHES_DIR, branchSlug } from '../../src/storage/branch-index.js';
 import type { AnalyzeResult } from '../../src/core/run-analyze.js';
-import type { CompleteMessage } from '../../src/server/analyze-worker.js';
+import type { CompleteMessage } from '../../src/core/analyze-worker-protocol.js';
+import { INDEX_METADATA_FILE } from '../../src/storage/storage-constants.js';
 
 const BRANCH = 'feature/settle';
 
