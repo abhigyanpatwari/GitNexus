@@ -1730,6 +1730,7 @@
             "keeps alias properties and longer calls at the same start on worker and cache replay",
             "keeps alias reads off opaque array slots and unrelated callable fields",
             "rechecks optional mapped tuples when the caller changes strict null checks",
+            "saved indexed calls through optional parameters use the project null mode on replay",
             "saved indices use only the guard at the selected read or its use",
             "snapshots nullable fields at a saved read before later writes",
             "rechecks guarded field reads after a conditional clear under each null mode",

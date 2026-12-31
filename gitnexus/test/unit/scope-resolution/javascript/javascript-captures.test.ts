@@ -33,6 +33,24 @@ function countTag(src: string, tag: string): number {
   return matchesFor(src).filter((m) => m[tag] !== undefined).length;
 }
 
+it('records immutable array aliases alongside their positional bindings', () => {
+  const captures = matchesFor(`const [item, , [nested], fallback = x, ...rest] = source;
+let [mutable] = source;
+const [computed] = get();
+const { field: named } = source;`);
+  const channel = declarationScope(collectCommonJsModuleKind('test.js'));
+  expect(channel?.valueAliases).toEqual({
+    '1:7-1:11': '__ts_tuple_:0:source',
+    '1:16-1:22': '__ts_tuple_:2,0:source',
+    '4:8-4:20': 'source.field',
+  });
+  expect(
+    captures
+      .filter((match) => match['@type-binding.destructured'])
+      .map((match) => match['@type-binding.name'].text),
+  ).toEqual(['item', 'nested', 'fallback', 'rest', 'mutable', 'named']);
+});
+
 it('keeps adjacent JSDoc declarations inside their own source spans', () => {
   const source =
     "/** @import {Item, Other} from './model.js' @typedef {Item} Row @typedef {Other} Pair */\nexport const value=0;";

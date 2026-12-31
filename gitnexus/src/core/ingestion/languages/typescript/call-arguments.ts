@@ -130,7 +130,11 @@ import {
   signatureElement,
   uniqueDeclaration,
 } from './index-signatures.js';
-import { constrainedParameterAt, indexedPropertyName } from './index-operand.js';
+import {
+  constrainedParameterAt,
+  indexedPropertyName,
+  resolveSavedIndexRoute,
+} from './index-operand.js';
 import { isReadonlySequence, isWrittenTuple, tupleElements } from './tuple-elements.js';
 import {
   ARRAY_APPLICATION,
@@ -3348,7 +3352,9 @@ function bindSelfResult(
   const element = use && 'callSite' in use ? use.element : undefined;
   if (element?.startsWith('index')) {
     if (!Array.isArray(via)) return false;
-    via = { saved: via, optional: element === 'index-call' };
+    const route = resolveSavedIndexRoute(element, site, indexes);
+    if (!route) return false;
+    via = { saved: via, optional: route === 'index-call' };
   }
   if (
     (nested && rejectedConstructions.has(nested)) ||

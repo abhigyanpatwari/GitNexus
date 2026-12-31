@@ -1420,11 +1420,23 @@ export function savedIndexRoute(producer: SyntaxNode, statement: SyntaxNode) {
     if (optionalAccess(node)) return guardedElement(receiver) ? 'index-call' : undefined;
     node = receiver;
   }
-  if (uncheckedParameterRead(node, statement)) return;
   const access = followingAccess(outerParenthesizedExpression(producer));
-  if (access && optionalAccess(access))
-    return guardedElement(producer) ? 'index-access' : undefined;
-  return 'index';
+  const optional = access && optionalAccess(access);
+  if (optional && !guardedElement(producer)) return;
+  const route = optional ? 'index-access' : 'index';
+  return uncheckedParameterRead(node, statement) ? `${route}-loose` : route;
+}
+
+// Parsed assignments survive config changes. Only a project that allows
+// unchecked receiver reads can use these routes, including on cache replay.
+export function resolveSavedIndexRoute(
+  route: string,
+  site: Pick<ReferenceSite, 'inScope'>,
+  indexes: ScopeResolutionIndexes,
+) {
+  if (route !== 'index-loose' && route !== 'index-access-loose') return route;
+  if (callStrictNullChecks(site, indexes) !== false) return;
+  return route === 'index-loose' ? 'index' : 'index-access';
 }
 
 function literalIndexBinding(value: string | undefined): IndexOperand | undefined {

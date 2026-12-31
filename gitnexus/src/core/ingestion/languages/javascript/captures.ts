@@ -2138,13 +2138,10 @@ function synthesizeDestructuringBindings(
     const nameNode = node.childForFieldName('name');
     const valueNode = node.childForFieldName('value');
     if (nameNode === null || valueNode === null) continue;
-    if (nameNode.type === 'array_pattern') {
-      emitDestructuredParams(node, nameNode, out);
-      continue;
-    }
-    if (nameNode.type !== 'object_pattern') continue;
-    if (valueNode.type !== 'identifier') continue;
-    captureDestructuredAliases(node, nameNode, valueNode.text, facts, out);
+    if (nameNode.type === 'array_pattern') emitDestructuredParams(node, nameNode, out);
+    else if (nameNode.type !== 'object_pattern') continue;
+    if (valueNode.type === 'identifier')
+      captureDestructuredAliases(node, nameNode, valueNode.text, facts, out);
   }
 }
 

@@ -30,7 +30,11 @@ import {
 } from '../../utils/template-arguments.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import { indexAccessRoute } from '../../scope-resolution/passes/index-access.js';
-import { savedIndexElement, validateTsIndexElement } from './index-operand.js';
+import {
+  resolveSavedIndexRoute,
+  savedIndexElement,
+  validateTsIndexElement,
+} from './index-operand.js';
 import { atSource, indexedOwners, uniqueDeclaration } from './index-signatures.js';
 import {
   awaitedBinding,
@@ -1035,6 +1039,8 @@ export const tsIndexedResult: NonNullable<ScopeResolver['callResultElementType']
   assignment,
 ) => {
   if (!assignment || !route.startsWith('index')) return;
+  const resolved = resolveSavedIndexRoute(route, assignment, indexes);
+  if (!resolved) return;
   const file = indexes.scopeTree.getScope(assignment.inScope)?.filePath;
   const operands =
     file &&
@@ -1043,8 +1049,8 @@ export const tsIndexedResult: NonNullable<ScopeResolver['callResultElementType']
     ];
   if (!operands) return;
   const rawName = stripNullableUnion(returned.rawName);
-  if (rawName !== returned.rawName && route !== 'index-access') return;
-  const optional = route === 'index-call' || rawName !== returned.rawName;
+  if (rawName !== returned.rawName && resolved !== 'index-access') return;
+  const optional = resolved === 'index-call' || rawName !== returned.rawName;
   const source = rawName === returned.rawName ? returned : { ...returned, rawName };
   const type = selectedIndexType(source, operands, assignment, indexes);
   if (!type) return;

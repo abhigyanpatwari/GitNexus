@@ -3028,6 +3028,78 @@ export function asserted(xs: [Entry]) { const i = 2 as number; xs[i]?.save() }`,
   );
 });
 
+it('saved indexed calls through optional parameters use the project null mode on replay', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-saved-index-mode-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const config = (strictNullChecks: boolean) =>
+    JSON.stringify({
+      compilerOptions: { strict: true, strictNullChecks, noEmit: true, types: [] },
+      files: ['app.ts'],
+    });
+  const fixture = await createFileResultsFixture(
+    root,
+    {
+      'tsconfig.json': config(true),
+      'app.ts': `class Item { run() {} }
+class Service {
+  get(): Item[] { return []; }
+  maybe(): Item[] | undefined { return []; }
+  self(): [this] { return [this]; }
+  run() {}
+}
+class Generic<T> { pair(): [T] { throw new Error(); } }
+export function optional(service?: Service) { const item = service.get()[0]; item.run() }
+export function nullable(service: Service | null) { const item = service.get()[0]; item.run() }
+export function generic(service?: Generic<Item>) { const item = service.pair()[0]; item.run() }
+export function self(service?: Service) { const item = service.self()[0]; item.run() }
+export function access(service?: Service) { const item = service.maybe()?.[0]; item?.run() }
+export function guarded(service?: Service) { if (!service) return; const item = service.get()[0]; item.run() }
+export function chain(service?: Service) { const item = service?.get()[0]; item?.run() }`,
+    },
+    bundledParseWorker,
+  );
+
+  const strict = arrayCallSites(
+    compilerReport(fixture.repo, [
+      'app.ts:9:59 TS18048',
+      'app.ts:10:65 TS18047',
+      'app.ts:11:64 TS18048',
+      'app.ts:12:55 TS18048',
+      'app.ts:13:57 TS18048',
+    ]),
+  );
+  // TypeScript recovers the five downstream run() signatures even
+  // after reporting the invalid receiver reads.
+  const recovery = new Set(['9:77', '10:83', '11:83', '12:74', '13:79']);
+  const safe = strict.filter(({ start }) => !recovery.has(start));
+  assert.equal(strict.length - safe.length, recovery.size);
+  comparePublishedCalls(safe, locatedCalls((await fixture.run('cold')).graph), []);
+
+  const project = path.join(fixture.repo, 'tsconfig.json');
+  for (const strictNullChecks of [false, true]) {
+    fs.writeFileSync(project, config(strictNullChecks));
+    const expected = strictNullChecks ? safe : arrayCallSites(compilerReport(fixture.repo));
+    const replay = await fixture.run('reuse');
+    assert.equal(replay.reparsedFileCount, 0);
+    assert.equal(replay.parseCacheHitFileCount, 1);
+    comparePublishedCalls(expected, locatedCalls(replay.graph), []);
+  }
+
+  // Another project admits the unchecked reads. Only the common targets are safe.
+  const other = path.join(fixture.repo, 'loose');
+  fs.mkdirSync(other);
+  fs.writeFileSync(
+    path.join(other, 'tsconfig.json'),
+    JSON.stringify({
+      compilerOptions: { strictNullChecks: false, rootDir: '..' },
+      files: ['../app.ts'],
+    }),
+  );
+  const shared = await fixture.run('reuse');
+  assert.equal(shared.parseCacheHitFileCount, 1);
+  comparePublishedCalls(safe, locatedCalls(shared.graph), []);
+});
+
 it('saved indices use only the guard at the selected read or its use', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-saved-index-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
