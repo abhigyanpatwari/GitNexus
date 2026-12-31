@@ -50,6 +50,7 @@ import {
   callSummariesPhase,
   mroPhase,
   symfonyConfigPhase,
+  laravelConfigPhase,
   diPhase,
   communitiesPhase,
   processesPhase,
@@ -353,6 +354,7 @@ export interface PipelineOptions {
  *       springDestinations] → pruneLocalSymbols
  *     → mro → springAopInheritance → di → communities → processes
  *   parse → symfonyConfig
+ *   [parse, scopeResolution, symfonyConfig] → laravelConfig
  *
  * To add a new phase: create a file in pipeline-phases/, export the phase
  * object, and `.register()` it at the appropriate position below. Opt-in
@@ -395,6 +397,7 @@ export function buildPhaseList(options?: PipelineOptions): PipelinePhase[] {
       .register(springAopInheritancePhase, { enabledWhen: (o) => !o.skipGraphPhases })
       // Symfony services.yaml aliases → preferred providers for PHP INJECTS (#1857).
       .register(symfonyConfigPhase, { enabledWhen: (o) => !o.skipGraphPhases })
+      .register(laravelConfigPhase, { enabledWhen: (o) => !o.skipGraphPhases })
       .register(diPhase, { enabledWhen: (o) => !o.skipGraphPhases })
       .register(communitiesPhase, {
         enabledWhen: (o) => !o.skipGraphPhases && o.skipDerivedGraphPhases !== true,

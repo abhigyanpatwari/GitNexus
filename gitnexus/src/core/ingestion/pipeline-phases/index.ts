@@ -23,6 +23,7 @@ export {
 } from '../scope-resolution/pipeline/phase.js';
 export { springConfigPhase, type SpringConfigOutput } from './spring-config.js';
 export { symfonyConfigPhase, type SymfonyConfigOutput } from '../languages/index.js';
+export { laravelConfigPhase, type LaravelConfigOutput } from '../languages/index.js';
 export { springDestinationsPhase, type SpringDestinationsOutput } from './spring-destinations.js';
 export {
   springAutoConfigurationPhase,

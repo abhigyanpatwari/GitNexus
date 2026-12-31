@@ -1,11 +1,6 @@
-import { SupportedLanguages, type GraphNode } from 'gitnexus-shared';
-import { asciiLowerCase, phpTypeFqn, type PhpNameContext } from './qualified-function.js';
-import {
-  isProviderMatch,
-  type DiInjectionMatch,
-  type DiProviderMatch,
-  type DiResolver,
-} from '../../di-extractors/types.js';
+import { type GraphNode } from 'gitnexus-shared';
+import { phpTypeFqn, type PhpNameContext } from './qualified-function.js';
+import { type DiInjectionMatch, type DiProviderMatch } from '../../di-extractors/types.js';
 import { normalizeQualifiedName } from '../../utils/qualified-name.js';
 
 export const SYMFONY_DI_PROVIDER_PROPERTY = 'symfonyDiProvider';
@@ -113,17 +108,3 @@ export function defaultSymfonyProvider(node: GraphNode): DiProviderMatch | null 
     declaredByNodeId: node.id,
   };
 }
-
-export const symfonyDiResolver: DiResolver & { readonly language: SupportedLanguages } = {
-  language: SupportedLanguages.PHP,
-  typeNameKey: (name) => asciiLowerCase(normalizeQualifiedName(name)),
-  matchInjectionSites(node): readonly DiInjectionMatch[] {
-    if (node.properties[SYMFONY_DI_CONSTRUCTOR_ENABLED_PROPERTY] !== true) return [];
-    return matchSymfonyConstructorInjections(node);
-  },
-
-  matchProvider(node): DiProviderMatch | null {
-    const attached = node.properties[SYMFONY_DI_PROVIDER_PROPERTY];
-    return isProviderMatch(attached) ? attached : null;
-  },
-};

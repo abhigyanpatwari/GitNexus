@@ -83,6 +83,7 @@ const FULL_ORDER = [
   'mro',
   'springAopInheritance',
   'symfonyConfig',
+  'laravelConfig',
   'di',
   'communities',
   'processes',
@@ -93,6 +94,7 @@ const WITHOUT_GRAPH_PHASES = FULL_ORDER.filter(
     n !== 'mro' &&
     n !== 'springAopInheritance' &&
     n !== 'symfonyConfig' &&
+    n !== 'laravelConfig' &&
     n !== 'di' &&
     n !== 'communities' &&
     n !== 'processes',

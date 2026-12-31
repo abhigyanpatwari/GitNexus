@@ -51,6 +51,26 @@ export function readCallTargets(repoPath: string, caller: string): Promise<strin
   return readRelationTargets(repoPath, caller, 'CALLS');
 }
 
+/** Sorted INJECTS target class names for one consumer Class. */
+export async function readInjectTargetNames(
+  repoPath: string,
+  consumerFilePath: string,
+  consumerName: string,
+): Promise<string[]> {
+  const adapter = await import('../../src/core/lbug/lbug-adapter.js');
+  await adapter.initLbug(getStoragePaths(repoPath).lbugPath, { skipFts: true });
+  try {
+    const rows = await adapter.executePrepared(
+      'MATCH (a)-[r:CodeRelation]->(b) WHERE r.type = $type AND a.filePath = $file AND a.name = $name ' +
+        'RETURN b.name AS target ORDER BY target',
+      { type: 'INJECTS', file: consumerFilePath, name: consumerName },
+    );
+    return rows.map((row) => String(row.target));
+  } finally {
+    await adapter.closeLbug();
+  }
+}
+
 export async function readRelationTargets(
   repoPath: string,
   caller: string,

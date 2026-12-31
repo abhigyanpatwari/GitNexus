@@ -255,7 +255,7 @@ const stringPartValue = (part: SyntaxNode): string | null => {
  * `"{$x}.nav"` has a variable part, and `'a' . $b` is a binary expression,
  * so both fail. An unknown escape such as `\q` stays in the text, as in PHP.
  */
-const staticString = (node: SyntaxNode | undefined): string | null => {
+export const staticPhpString = (node: SyntaxNode | undefined): string | null => {
   if (!node || (node.type !== 'string' && node.type !== 'encapsed_string')) return null;
   let value = '';
   for (const part of node.namedChildren) {
@@ -265,6 +265,7 @@ const staticString = (node: SyntaxNode | undefined): string | null => {
   }
   return value;
 };
+const staticString = staticPhpString;
 
 /** Which argument names the view for this call, and what kind of call it is. */
 type CallMatch = { kind: LaravelViewCallKind; argIndex: number; shadowedBy?: string[] } | null;
