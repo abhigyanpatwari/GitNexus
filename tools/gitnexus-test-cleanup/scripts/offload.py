@@ -14,9 +14,10 @@ import stat
 import subprocess
 import sys
 import tarfile
+import unicodedata
 
 import probe as p
-from receiver import Reader, archive, restore, verified_copy
+from receiver import Reader, archive, owned_directory, restore, verified_copy
 
 
 def send(path, entries, fingerprint, output=None):
@@ -140,7 +141,29 @@ def discover(container=None, repo=None):
     target["volumes"] = sorted(m["Destination"] for m in mounts if m["Type"] == "volume")
     target["exclusive"] = sorted(m["Destination"] for m in mounts
                                  if m["Destination"] in selected and exclusive_volume(docker, m, attached))
-    return target, [m["Source"] for m in mounts if m["Type"] == "bind"]
+    return target, [m["Source"] for m in attached if m["Type"] == "bind"]
+
+
+def mac_path(path):
+    # Conservatively treat case and Unicode aliases as the same Mac path.
+    return Path(unicodedata.normalize("NFC", str(path)).casefold())
+
+
+def archive_base(directory, binds):
+    base = owned_directory(p.absolute(directory))
+    location = mac_path(base)
+    for source in binds:
+        mount = mac_path(p.absolute(source).resolve())
+        if location.is_relative_to(mount) or mount.is_relative_to(location):
+            raise ValueError("Cannot archive onto a container bind mount")
+    return base
+
+
+def checked_host(repo, destinations):
+    target, binds = discover(repo=repo)
+    for directory in destinations:
+        archive_base(directory, binds)
+    return target
 
 
 # Load only this skill's local source into a fresh interpreter. Send JSON over stdin.
@@ -151,22 +174,21 @@ for key,source in req.pop('sources').items():
  exec(compile(source,key+'.py','exec'),mod.__dict__)
 if 'inspect_repo' in req:
  if sys.platform!='darwin': sys.exit(1)
- print(json.dumps(sys.modules['offload'].discover(repo=req['inspect_repo'])[0]))
+ print(json.dumps(sys.modules['offload'].checked_host(req['inspect_repo'],req['destinations'])))
  sys.exit(0)
-sys.exit(sys.modules['offload'].container_main(req))
+sys.exit(sys.modules['offload'].container_main(req,sys.modules['cleanup']))
 """
 
 
-def container_main(req):
+def container_main(req, cleanup):
     """Keep arbitrary argparse text and exception details off the bridge."""
-    import cleanup
     try:
         with redirect_stderr(io.StringIO()):
             code = cleanup.main(**req)
     except SystemExit as exc:
         if exc.code:
             print("cleanup:usage", file=sys.stderr)
-        return exc.code
+        raise
     except cleanup.ERRORS + (EOFError, tarfile.TarError, StopIteration):
         print("cleanup:check", file=sys.stderr)
         return 1
@@ -224,8 +246,8 @@ def mac_command(host, boot=MAC_BOOT):
             shlex.join(["python3", "-I", "-B", "-c", boot])]
 
 
-def host_identity(host, repo):
-    request = {"sources": sources(), "inspect_repo": repo}
+def host_identity(host, repo, destinations=()):
+    request = {"sources": sources(), "inspect_repo": repo, "destinations": list(map(str, destinations))}
     result = subprocess.check_output(mac_command(host, BOOT), input=json.dumps(request).encode(),
                                      stderr=subprocess.DEVNULL, timeout=90)
     return json.loads(result)
@@ -279,9 +301,7 @@ def receive_copy(target, args, review, base, row):
 def receive_approved(target, args, review, destination, binds):
     if not destination:
         return {}
-    base = destination.resolve(strict=True)
-    if any(base.is_relative_to(Path(b)) for b in binds):
-        raise ValueError("Cannot archive onto a container bind mount")
+    base = archive_base(destination, binds)
     return {receive_copy(target, args, review, base, row): row
             for row in review["items"] if row["action"] == "archive"}
 
@@ -300,8 +320,11 @@ def mac_apply(opts, args, target, binds):
         if manifest["fingerprint"] != row["fingerprint"] or manifest["original"] != row["path"]:
             raise ValueError("Archive changed before removal")
         receipts[row["path"]] = row["fingerprint"]
-    if discover(opts.container, opts.repo)[0] != target:
+    current, binds = discover(opts.container, opts.repo)
+    if current != target:
         raise ValueError("Docker target changed")
+    for folder in copies:
+        archive_base(folder, binds)
     return remote(target, args, review, receipts)
 
 

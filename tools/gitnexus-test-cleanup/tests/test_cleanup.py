@@ -887,6 +887,9 @@ else:
         target = {k: self.target[k] for k in c.DOCKER_IDENTITY}
         target.update(id="fixture", context="colima", volumes=[])
         run = subprocess.run
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as help_exit:
+            mac.container_main({"argv": ["plan", "--help"]}, c)
+        self.assertEqual(help_exit.exception.code, 0)
 
         def container(cmd, **kwargs):
             return run([sys.executable, "-I", "-B", "-c", cmd[-1]], cwd=self.repo,
@@ -952,6 +955,31 @@ else:
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600)
             mac.restore(folder, self.base / folder.name)
             self.assertTrue((self.base / folder.name / "data").exists())
+
+    def test_bind_appearing_during_mac_transfer_keeps_original(self):
+        source = self.make("job/src")
+        host = self.base / "private archives"
+        host.mkdir(mode=0o700)
+        docker = {k: self.target[k] for k in c.DOCKER_IDENTITY}
+        docker.update(id="fixture", context="colima", volumes=[])
+        self.target.update(docker=docker, volumes=[])
+        review = self.plan(source, archive=[source])
+        file = self.base / "approved.json"
+        file.write_text(json.dumps(review))
+        opts = SimpleNamespace(container=None, repo=None, archive_to=host)
+
+        def stream(target, args, reviewed, **kwargs):
+            self.assertEqual(kwargs["stream"], str(source))
+            mac.send(str(source), c.recheck(self.target, reviewed, review["items"][0]),
+                     review["items"][0]["fingerprint"], kwargs["dest"])
+            return 0
+
+        with patch.object(sys, "platform", "darwin"), patch.object(mac, "remote", side_effect=stream), \
+                patch.object(mac, "discover", return_value=(docker, [str(host)])), \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(ValueError, "bind mount"):
+            mac.mac_apply(opts, ["apply", str(file), "--approve", review["id"]], docker, [])
+        self.assertTrue((source / "data").exists())
+        self.assertEqual(len(list(host.iterdir())), 1)
 
     def test_real_signal_and_no_exit_code_masking(self):
         kill = "import os, signal; os.kill(os.getpid(), signal.SIGTERM)"
@@ -1102,8 +1130,13 @@ for _ in range(100):
             python[4] = "import sys; sys.platform=" + repr(platform) + "\n" + python[4]
             return python
         with patch.object(mac, "mac_command", local_receiver), \
+                patch.object(mac, "host_identity", return_value=self.target) as host, \
                 contextlib.redirect_stderr(io.StringIO()) as receipts, \
                 contextlib.redirect_stdout(io.StringIO()) as output:
+            host.side_effect = ValueError("bind mount")
+            with self.assertRaisesRegex(ValueError, "bind mount"):
+                c.main(args)
+            host.side_effect = None
             with self.assertRaises(ValueError):
                 c.main(args)
             self.assertTrue((source / "data").exists())
@@ -1119,6 +1152,14 @@ for _ in range(100):
             pending = json.loads(receipts.getvalue())["unconfirmed_archive"]
             self.assertEqual(mac.verified_copy(Path(pending))["original"], str(source))
             self.assertTrue((source / "data").is_file())
+            receipts.seek(0)
+            receipts.truncate()
+            host.side_effect = [self.target, ValueError("bind mount")]
+            with self.assertRaisesRegex(ValueError, "bind mount"):
+                c.main(args)
+            self.assertTrue((source / "data").exists())
+            self.assertEqual(host.call_args.args[2], [json.loads(receipts.getvalue())["verified_archive"]])
+            host.side_effect = None
             receipts.seek(0)
             receipts.truncate()
             self.assertEqual(c.main(args), 0)
@@ -1162,6 +1203,19 @@ for _ in range(100):
             return json.dumps({"repo": "/checkout", "npm": "/home/test/.npm"})
         with patch.object(mac, "output", output):
             self.assertEqual(mac.discover("dev")[0]["exclusive"], ["/checkout"])
+            base = self.base / "private archives"
+            base.mkdir(mode=0o700)
+            alias = self.base / "alias"
+            alias.symlink_to(base)
+            for bind in (self.base, alias, base / "nested"):
+                others[:] = [{"Type": "bind", "Source": str(bind)}]
+                target, binds = mac.discover("dev")
+                self.assertEqual(binds, [str(bind)])
+                with self.assertRaisesRegex(ValueError, "bind mount"):
+                    mac.receive_approved(target, [], {"items": []}, base, binds)
+                with patch.object(mac, "discover", return_value=(target, binds)), \
+                        self.assertRaisesRegex(ValueError, "bind mount"):
+                    mac.checked_host("/checkout", [str(base)])
             for other in (volume, {"Type": "bind", "Source": source + "/jobs"},
                           {"Type": "bind", "Source": "/docker/volumes"}):
                 others[:] = [other]

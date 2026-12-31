@@ -4,7 +4,7 @@ Routine launches and cleanup stay inside the container. For valuable, inactive c
 
 ## Prefer the container
 
-Use only a user-designated, already trusted SSH alias for the Mac with noninteractive access and Python 3.10+. Never discover hosts, set up credentials or change host keys. If the connection or approval is missing, keep these copies and continue with separately authorized disposable items.
+Use only a user-designated, already trusted SSH alias for the Mac with noninteractive access and Python 3.10+. For offloading the Mac account needs the Docker CLI in the context hosting this checkout. Both entry points check all running, paused and restarting containers for bind mounts before transfer and recheck the archive directories before removal. Never discover hosts, set up credentials or change host keys. If inspection, the connection or approval is missing, keep these copies and continue with separately authorized disposable items.
 
 For items on separate Docker mounts, run the following **from the container** with the Docker CLI available to the Mac account. Use a fresh private `review` directory as in [inventory](leftovers.md).
 

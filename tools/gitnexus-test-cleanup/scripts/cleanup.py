@@ -901,13 +901,22 @@ def launch_test(target, args):
 
 
 def push_archives(target, args, review):
-    from offload import push
+    from offload import host_identity, push
+    copies = [row for row in review["items"] if row["action"] == "archive"]
+    if not copies:
+        return {}
+    host = host_identity(args.mac_host, target["repo"], [args.archive_to])
+    if any(host[k] != target[k] for k in DOCKER_IDENTITY) or target.get("docker", host) != host:
+        raise ValueError("Archive host cannot confirm the GitNexus container")
     receipts = {}
-    for row in review["items"]:
-        if row["action"] == "archive":
-            folder = push(args.mac_host, args.archive_to, row, recheck(target, review, row))
-            print(json.dumps({"verified_archive": folder, "original": row["path"]}), file=sys.stderr)
-            receipts[row["path"]] = row["fingerprint"]
+    folders = []
+    for row in copies:
+        folder = push(args.mac_host, args.archive_to, row, recheck(target, review, row))
+        print(json.dumps({"verified_archive": folder, "original": row["path"]}), file=sys.stderr)
+        folders.append(folder)
+        receipts[row["path"]] = row["fingerprint"]
+    if host_identity(args.mac_host, target["repo"], folders) != host:
+        raise ValueError("Archive host changed during transfer")
     return receipts
 
 
