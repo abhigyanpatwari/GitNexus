@@ -155,6 +155,14 @@ import {
   deferredFailure,
 } from '../../storage/vector-generation.js';
 import { classifyIndexedImages, loadIndexedFileHashes } from '../../storage/indexed-image.js';
+import {
+  checkEmptyLegacyEmbeddings,
+  classifySemanticSearchError,
+  isBenignMissingTableError,
+  isMissingLegacyEmbeddingTable,
+  SEMANTIC_METADATA_WARNING,
+  type SemanticSearchDiagnostics,
+} from '../../core/search/search-errors.js';
 import { PhaseTimer } from '../../core/search/phase-timer.js';
 import { ftsDegradedWarning, ftsQueryFailedWarning } from '../../core/search/fts-indexes.js';
 import { getFtsDisabledReason, type FtsDisabledReason } from '../../core/search/fts-policy.js';
@@ -827,26 +835,6 @@ function logQueryError(context: string, err: unknown): void {
   logger.warn({ context, err: msg }, 'GitNexus query failed (degraded)');
 }
 
-/**
- * A "missing table/label/relation" prepare error is benign for the query tool's
- * best-effort enrichment: a repo analyzed without processes or communities simply
- * has no `Process`/`Community` tables, so the `STEP_IN_PROCESS` / `MEMBER_OF`
- * enrichment queries fail to prepare. That is a normal configuration, NOT a
- * degraded result — it must not raise the `partial` flag (which callers would
- * then learn to ignore). Real failures (timeouts, locks, native faults) do.
- */
-function isBenignMissingTableError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err ?? '');
-  // The `not (defined|found)` arm is scoped to a schema object (table/label/
-  // rel/column/property), mirroring lbug-adapter's isMissingColumnError
-  // (`/(table|column|property).*not found/i`): an unscoped "not found" matched
-  // operation failures like `rg: not found` (ripgrep absent) or `Symbol not
-  // found`, which this helper would then silently demote to `debug` (#2283).
-  return /does not exist|no such (table|label|rel)|unknown (table|label)|(table|label|rel|column|property)[^\n]*\bnot (defined|found)\b/i.test(
-    msg,
-  );
-}
-
 const isReadOnlyDbError = (err: unknown): boolean => {
   // Walk the `cause` chain (bounded) so a wrapped read-only error (e.g. the
   // pool adapter's `{ cause }` wrapper) is still detected here — this is the
@@ -1410,6 +1398,12 @@ export interface McpToolCallContext {
 function asSentence(err: unknown): string {
   const message = (err instanceof Error ? err.message : String(err)).trim();
   return /[.!?]$/u.test(message) ? message : `${message}.`;
+}
+
+interface VectorSearchDiagnostics extends SemanticSearchDiagnostics {
+  reason?: string;
+  embeddingDims?: number;
+  semanticFailed?: boolean;
 }
 
 interface RepoHandle {
@@ -2413,6 +2407,8 @@ export class LocalBackend {
    * degradation is visible once instead of silent.
    */
   private warnedMissingEmbeddingStack = false;
+  private warnedSemanticSearchError = false;
+  private warnedSemanticMetadataError = false;
   private warnedNoEmbeddingVectors = false;
 
   /**
@@ -4259,7 +4255,7 @@ export class LocalBackend {
     // over a single `current` phase slot.
     const searchLimit = processLimit * maxSymbolsPerProcess; // fetch enough raw results
     const ftsDisabledReason = getFtsDisabledReason(meta?.capabilities?.fts);
-    const vectorDegraded: { reason?: string; embeddingDims?: number } = {};
+    const vectorDegraded: VectorSearchDiagnostics = {};
     const [bm25Outcome, semanticOutcome] = await Promise.allSettled([
       timer.time('bm25', this.bm25Search(repo, searchQuery, searchLimit, ftsDisabledReason)),
       timer.time('vector', this.semanticSearch(repo, searchQuery, searchLimit, vectorDegraded)),
@@ -4286,8 +4282,7 @@ export class LocalBackend {
     if (ftsQueryErrors) {
       // tri-review NEW-5: these strings are already classified non-benign by
       // classifyFtsQueryError — do NOT route them through logQueryError,
-      // whose own broader, unanchored isBenignMissingTableError regex (any
-      // "does not exist" substring, anywhere) could disagree and silently
+      // whose isBenignMissingTableError check could disagree and silently
       // demote an already-flagged real error to debug, undercutting the
       // severity signal this classification exists to preserve.
       for (const err of ftsQueryErrors) {
@@ -4967,7 +4962,22 @@ export class LocalBackend {
           'Keyword results are unaffected.',
       );
     }
-    if (vectorDegraded.reason) {
+    if (vectorDegraded.semanticFailed) {
+      warnings.push(
+        ftsUsed
+          ? 'Semantic search failed; results are keyword-only. Graph and keyword search remain available.'
+          : 'Semantic search failed; graph search remains available.',
+      );
+    } else if (vectorDegraded.metadataErrorCategory) {
+      warnings.push(SEMANTIC_METADATA_WARNING);
+      if (!this.warnedSemanticMetadataError) {
+        this.warnedSemanticMetadataError = true;
+        logger.warn(
+          { category: vectorDegraded.metadataErrorCategory },
+          'GitNexus [query:vector]: semantic search metadata lookup failed',
+        );
+      }
+    } else if (vectorDegraded.reason) {
       warnings.push(vectorDegraded.reason);
     }
     if (enrichmentDegraded) {
@@ -4987,7 +4997,12 @@ export class LocalBackend {
       timing,
       ...(contentAvailability ? { contentAvailability } : {}),
       ...(warnings.length > 0 && { warning: warnings.join(' ') }),
-      ...((enrichmentDegraded || ftsPartial) && { partial: true }),
+      ...((enrichmentDegraded ||
+        ftsPartial ||
+        vectorDegraded.semanticFailed ||
+        vectorDegraded.metadataErrorCategory) && {
+        partial: true,
+      }),
     };
   }
 
@@ -5195,7 +5210,7 @@ export class LocalBackend {
     repo: RepoHandle,
     query: string,
     limit: number,
-    degraded?: { reason?: string; embeddingDims?: number },
+    degraded?: VectorSearchDiagnostics,
   ): Promise<any[]> {
     try {
       if (repo.generationUnknown) {
@@ -5272,13 +5287,21 @@ export class LocalBackend {
         bestChunks = new Map((chunks ?? []).map(({ nodeId, ...chunk }) => [nodeId, chunk]));
       } else {
         // Check if embedding table exists before loading the model (avoids heavy model init when embeddings are off)
-        // determinism: probe — aggregate singleton. COUNT(*) with no grouping key returns exactly one row, and only
-        // the count is read, to decide whether to load the embedding model at all.
-        const tableCheck = await executeQuery(
-          repo.lbugPath,
-          `MATCH (e:${EMBEDDING_TABLE_NAME}) RETURN COUNT(*) AS cnt LIMIT 1`,
-        );
-        if (!tableCheck.length || (tableCheck[0].cnt ?? tableCheck[0][0]) === 0) {
+        let tableCheck: Awaited<ReturnType<typeof executeQuery>>;
+        try {
+          // determinism: probe — COUNT(*) without grouping returns a single row.
+          tableCheck = await executeQuery(
+            repo.lbugPath,
+            `MATCH (e:${EMBEDDING_TABLE_NAME}) RETURN COUNT(*) AS cnt LIMIT 1`,
+          );
+        } catch (err) {
+          rethrowSymbolIdentityError(err);
+          if (!isMissingLegacyEmbeddingTable(err)) throw err;
+          tableCheck = [];
+        }
+        const count = tableCheck[0]?.cnt ?? tableCheck[0]?.[0];
+        if (count == null || count === 0 || count === 0n) {
+          checkEmptyLegacyEmbeddings(metadata?.stats?.embeddings);
           this.logKeywordOnlyEmbeddings();
           return [];
         }
@@ -5449,18 +5472,18 @@ export class LocalBackend {
           }
         } catch (err) {
           rethrowSymbolIdentityError(err);
+          if (degraded) degraded.metadataErrorCategory ??= classifySemanticSearchError(err);
         }
       }
 
       return results;
     } catch (err) {
       rethrowSymbolIdentityError(err);
-      // Embeddings disabled is the common, silent case. But a missing or
-      // Node-unloadable local stack (#2370/#2372) also lands here — surface it
-      // once so semantic search doesn't silently degrade to BM25 with no hint
-      // (the exact silent-degradation mode #2370 exists to fix). Emitted once per
-      // LocalBackend instance to keep stderr quiet on hot paths (like the VECTOR
-      // fallback above). All other errors stay silent, as before.
+      // Embeddings disabled is the common, silent case. Missing/unloadable
+      // local stacks (#2370/#2372) surface their actionable message; any other
+      // unexpected vector failure (#4807) also reports degraded keyword-only
+      // mode and logs once per LocalBackend instance so silent vector failures
+      // cannot masquerade as healthy empty matches.
       const message = err instanceof Error ? err.message : '';
       const isDegradedVectorError =
         isMissingLocalEmbeddingStackMessage(message) ||
@@ -5468,12 +5491,25 @@ export class LocalBackend {
         isLocalEmbeddingSidecarAbortMessage(message);
       if (isDegradedVectorError) {
         if (degraded) degraded.reason = message;
-      } else if (isBenignMissingTableError(err)) {
-        this.logKeywordOnlyEmbeddings();
-      }
-      if (!this.warnedMissingEmbeddingStack && isDegradedVectorError) {
-        this.warnedMissingEmbeddingStack = true;
-        logger.warn(`GitNexus [query:vector]: ${message}`);
+        if (!this.warnedMissingEmbeddingStack) {
+          this.warnedMissingEmbeddingStack = true;
+          logger.warn(`GitNexus [query:vector]: ${message}`);
+        }
+      } else {
+        if (degraded) {
+          degraded.reason = 'Semantic search failed.';
+          degraded.semanticFailed = true;
+        }
+        if (!this.warnedSemanticSearchError) {
+          this.warnedSemanticSearchError = true;
+          // Log only a safe error category (never the raw Error, message, or
+          // `.cause`) so private mirror URLs (e.g. HF_ENDPOINT with query
+          // strings) or HTTP response bodies cannot leak into logs.
+          logger.warn(
+            { category: classifySemanticSearchError(err) },
+            'GitNexus [query:vector]: semantic search failed',
+          );
+        }
       }
       return [];
     }
