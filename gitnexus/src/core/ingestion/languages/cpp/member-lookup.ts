@@ -309,6 +309,8 @@ interface ConversionParent extends EnclosingTemplates {
   readonly isVirtual: boolean;
   readonly isPublic: boolean;
   readonly isProtected?: true;
+  /** Both classes are members of one class. */
+  readonly sharesOwner: boolean;
 }
 const conversionParents = new Map<string, ConversionParent[]>();
 
@@ -332,23 +334,43 @@ const accessibleBaseCache = new Map<string, BaseAccess>();
 
 const inheritedConstructorOwners = new Set<string>();
 
+/** The conversion indexes list Outer<int>::Inner by its plain name. */
+export function cppConversionClass(type: string) {
+  const nested = cppNestedTemplatePath(type);
+  if (!nested) return { name: type };
+  return { name: stripTemplateSuffix(nested.name), enclosing: nested.enclosingArguments };
+}
+
+/** A class named inside its template, as in void take(Inner), has no written
+ * arguments. Its instance is unknown rather than different. */
+function mayShareInstance(left?: readonly string[], right?: readonly string[]) {
+  return !left || !right || (left.length === right.length && left.every((v, i) => v === right[i]));
+}
+
 export function cppConversionBaseNames(
   type: string,
   constructors = false,
 ): ReadonlySet<string> | undefined {
-  if (constructors && !inheritedConstructorOwners.has(type)) return undefined;
-  return possibleBaseNames.get(type);
+  const { name } = cppConversionClass(type);
+  if (constructors && !inheritedConstructorOwners.has(name)) return undefined;
+  return possibleBaseNames.get(name);
 }
 
 /** An unqualified class spelling is usable here only when the workspace index
  * maps it and the qualified spelling to the same unambiguous declaration. */
 export function sameCppConversionClass(left: string, right: string): boolean {
   if (left === right || !(left.includes('::') || right.includes('::'))) return false;
-  const id = conversionClassIds.get(left);
-  return !!id && id === conversionClassIds.get(right);
+  const a = cppConversionClass(left);
+  const b = cppConversionClass(right);
+  const id = conversionClassIds.get(a.name);
+  return (
+    !!id && id === conversionClassIds.get(b.name) && mayShareInstance(a.enclosing, b.enclosing)
+  );
 }
 
 export function cppMayDeriveFrom(derived: string, base: string): boolean {
+  derived = cppConversionClass(derived).name;
+  base = cppConversionClass(base).name;
   const child = conversionClassIds.get(derived);
   const parent = conversionClassIds.get(base);
   if (child && parent) return isAncestor(parent, child);
@@ -1045,10 +1067,36 @@ export function cppCanNameInheritedAlias(
 }
 
 export function cppBaseConversionRank(derived: string, base: string): number {
-  const source = conversionClassIds.get(derived);
-  const target = conversionClassIds.get(base);
-  if (!source || !target) return Number.NaN;
-  return cppHasPublicBase(source, target) ? 2 : Number.NaN;
+  const from = cppConversionClass(derived);
+  const to = cppConversionClass(base);
+  const source = conversionClassIds.get(from.name);
+  const target = conversionClassIds.get(to.name);
+  if (!source || !target || !cppHasPublicBase(source, target)) return Number.NaN;
+  if (!to.enclosing) return 2;
+  return inheritsInstance(source, target, from.enclosing, to.enclosing) ? 2 : Number.NaN;
+}
+
+/** Compare the arguments written on the way to the base. Inside a template,
+ * struct D : B names the B of the same instance. An alias hides the arguments. */
+function inheritsInstance(
+  source: string,
+  target: string,
+  enclosing: readonly string[] | undefined,
+  wanted: readonly string[],
+): boolean {
+  const pending = [{ id: source, enclosing }];
+  let visits = 0;
+  for (let current = pending.pop(); current; current = pending.pop()) {
+    if (++visits > MAX_INHERITANCE_VISITS) return false;
+    for (const parent of conversionParents.get(current.id) ?? []) {
+      if (!parent.id) return false;
+      const shared = parent.sharesOwner ? current.enclosing : [];
+      const actual = parent.enclosingArguments ?? shared;
+      if (parent.id !== target) pending.push({ id: parent.id, enclosing: actual });
+      else if (!mayShareInstance(actual, wanted)) return false;
+    }
+  }
+  return true;
 }
 
 const unaddressableMemberDefs = new Set<string>();
@@ -2777,6 +2825,7 @@ function attachHierarchyAccess(
       isVirtual: edge.isVirtual === true,
       isPublic: edge.isPublic === true,
       isProtected: edge.isProtected,
+      sharesOwner: !!child.ownerId && child.ownerId === parent?.ownerId,
     });
     conversionParents.set(child.nodeId, links);
     if (parent && edge.isVirtual === true)

@@ -3,7 +3,11 @@ import type { CppConstraintPayload } from './constraint-extractor.js';
 import { sourceRangeKey } from '../../utils/ast-helpers.js';
 import { classifyCppParameterType, normalizeCppParamType, typeSpelling } from './arity-metadata.js';
 import { cppMethodObject, cppObjectCanBind, type CppImplicitObject } from './implicit-object.js';
-import { cppConversionBaseNames } from './member-lookup.js';
+import {
+  cppConversionBaseNames,
+  cppConversionClass,
+  sameCppConversionClass,
+} from './member-lookup.js';
 import {
   compareCppConversions,
   cppStandardConversionRank,
@@ -41,12 +45,23 @@ export function clearCppUserDefinedConversions(): void {
 }
 
 function lookupConversionTargets(argType: string, paramType: string): CppConversion[] | undefined {
+  argType = cppConversionClass(argType).name;
+  paramType = cppConversionClass(paramType).name;
   const exact = userDefinedConversions.get(conversionKey(argType, paramType));
   if (exact !== undefined) return exact;
   if (!argType.includes('::')) return undefined;
   const simpleArgType = argType.split('::').pop() ?? '';
   if (simpleArgType === '' || isAmbiguousClassName(simpleArgType)) return undefined;
   return userDefinedConversions.get(conversionKey(simpleArgType, paramType));
+}
+
+function constructorAccepts(conversion: CppConversion, arg: ParameterTypeClass): boolean {
+  const source = conversion.constructorParameter;
+  if (!source || conversion.deducedPackSource) return true;
+  const own = conversion.targetTypeClass?.base;
+  // [over.best.ics] A copy or move constructor is no user-defined conversion.
+  if (own && (own === source.base || sameCppConversionClass(own, source.base))) return false;
+  return Number.isFinite(cppStandardConversionRank(arg.base, source.base, arg, source));
 }
 
 function conversionTargetMatchesParam(
@@ -65,15 +80,7 @@ function conversionTargetMatchesParam(
     )
       return false;
   }
-  if (argTypeClass && conversion.constructorParameter && !conversion.deducedPackSource) {
-    const source = conversion.constructorParameter;
-    if (
-      !Number.isFinite(
-        cppStandardConversionRank(argTypeClass.base, source.base, argTypeClass, source),
-      )
-    )
-      return false;
-  }
+  if (argTypeClass && !constructorAccepts(conversion, argTypeClass)) return false;
   const result = conversion.targetTypeClass;
   if (!result || !paramTypeClass) return true;
   if (paramTypeClass.indirection === 'unknown') return true;

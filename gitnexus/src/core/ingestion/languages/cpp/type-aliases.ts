@@ -2607,8 +2607,8 @@ function namesInstance({ name, from, at }: SpecializedMember, enclosing: BoundTe
  * known to precede the use. */
 function specializedBodies(member: SymbolDefinition, instance: BoundTemplate, use: Use) {
   const { scopes, specializedMembers } = use.index;
-  const owner = member.ownerId && scopes.defs.get(member.ownerId);
-  if (!owner || !owner.qualifiedName || !member.qualifiedName) return null;
+  const owner = member.ownerId ? scopes.defs.get(member.ownerId) : undefined;
+  if (!owner?.qualifiedName || !member.qualifiedName) return null;
   const template = aliasLeafName(owner.qualifiedName);
   const group = specializedMembers.get(aliasLeafName(member.qualifiedName));
   const bodies: Scope[] = [];

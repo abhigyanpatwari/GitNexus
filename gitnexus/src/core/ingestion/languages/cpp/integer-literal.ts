@@ -230,7 +230,8 @@ export function boundIntegerId(text: string, kind: (CppParameterKind & string) |
 /** Equivalent literal extents denote one array type in declarations and calls. */
 export function canonicalArrayExtent(text: string): string {
   if (text === 'true') return '1';
-  if (text.startsWith("'")) return characterId(text, false) ?? text;
+  const character = characterId(text, false);
+  if (character) return character;
   if (text.startsWith('-') || text.includes('\0')) return integerId(text, false);
   const literal = splitIntegerArgument(text);
   return (literal && integerLiteralValue(literal.digits)?.toString()) ?? text;

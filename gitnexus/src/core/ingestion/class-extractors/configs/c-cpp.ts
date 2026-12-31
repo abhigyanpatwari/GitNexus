@@ -137,6 +137,7 @@ function isAtGlobalScope(node: SyntaxNode) {
 // A literal argument keeps its own ::, so Box<"::"[0]> differs from Box<"."[0]>.
 // For a template at global scope, ::ns::Tag and ns::Tag name the same type.
 // Inside a namespace a nearer ns can hide the global one, so keep them apart.
+// A member access keeps a space, so Box<X.value> differs from Box<X::value>.
 export function cppEnclosingTypeSegment(
   text: string,
   args: readonly string[] | undefined = extractTemplateArguments(text),
@@ -148,10 +149,13 @@ export function cppEnclosingTypeSegment(
   let segment = '';
   let end = 0;
   for (const i of syntaxOffsets(written)) {
-    if (i < end || !written.startsWith('::', i)) continue;
+    if (i < end) continue;
+    const [separator] = /^(?:::|\.(?=[_\p{XID_Start}]))/u.exec(written.slice(i, i + 3)) ?? [];
+    if (!separator) continue;
     const before = written.slice(end, i);
-    segment += before + (atGlobalScope ? globalSeparator(before) : '.');
-    end = i + 2;
+    const scope = atGlobalScope ? globalSeparator(before) : '.';
+    segment += before + (separator === '.' ? ' .' : scope);
+    end = i + separator.length;
   }
   return `${name}<${segment}${written.slice(end)}>`;
 }

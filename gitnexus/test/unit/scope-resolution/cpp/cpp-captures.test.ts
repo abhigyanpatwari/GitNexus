@@ -28,7 +28,10 @@ import { mentionsBaseParameter } from '../../../../src/core/ingestion/languages/
 import { decodeReceiverChain } from '../../../../src/core/ingestion/utils/receiver-chain-codec.js';
 import { cppIndexDeclarations } from '../../../../src/core/ingestion/languages/cpp/index-declarations.js';
 import { cppProvider } from '../../../../src/core/ingestion/languages/c-cpp.js';
-import { cppTypedefOwner } from '../../../../src/core/ingestion/class-extractors/configs/c-cpp.js';
+import {
+  cppEnclosingTypeSegment,
+  cppTypedefOwner,
+} from '../../../../src/core/ingestion/class-extractors/configs/c-cpp.js';
 import { extractParsedFile } from '../../../../src/core/ingestion/scope-extractor-bridge.js';
 import {
   clearFileLocalNames,
@@ -186,6 +189,16 @@ describe('C++ template parameter tokens', () => {
   });
 });
 
+describe('C++ enclosing type names', () => {
+  it('keeps a member access apart from a scope separator', () => {
+    const name = (text: string) => cppEnclosingTypeSegment(text, undefined, true);
+    expect(name('Box<::X::value>')).toBe(name('Box<X::value>'));
+    expect(name('Box<X.value>')).toBe(name('Box<X . value>'));
+    expect(name('Box<X.value>')).not.toBe(name('Box<X::value>'));
+    expect(name('Box<Ts...>')).toBe('Box<Ts...>');
+  });
+});
+
 describe('C++ integer literal suffixes', () => {
   it('parses separated template arguments and preserves invalid or negative array bounds', () => {
     expect(splitIntegerArgument("-0xA'Bu")).toEqual({ digits: '0xAB', suffix: 'u' });
@@ -210,6 +223,13 @@ describe('C++ integer literal suffixes', () => {
     expect(canonicalArrayExtent('+0x4')).toBe('4');
     expect(canonicalArrayExtent('true')).toBe('1');
   });
+
+  it.each(["'x'", "L'x'", "u8'x'", "u'x'", "U'x'", String.raw`L'\x78'`])(
+    'gives the array bound %s the value 120',
+    (bound) => {
+      expect(canonicalArrayExtent(bound)).toBe('120');
+    },
+  );
 
   it('applies unary minus after selecting the size literal type', () => {
     // [lex.icon] Non-decimal z can fall back to size_t. The deduced

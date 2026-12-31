@@ -5151,6 +5151,74 @@ void badValue(Pair<Mark<'A', 'B'>, Widget> p) { api::plain(p).run(); }`,
   });
 });
 
+describe('C++ conversions of types nested in a template instance', () => {
+  const result = useFixture('cpp-nested-instance-conversions', {
+    'main.cpp': `struct Widget { void run(); };
+struct Other {};
+struct Root {};
+template<class T> struct Outer {
+  struct Plain { Plain(int); };
+  template<class U> struct Deep { Deep(int); };
+  struct Item : Root {};
+  struct Base {};
+  struct Middle : Base {};
+  struct Leaf : Middle {};
+  struct Copied { Copied(); Copied(const Copied&); };
+  Widget take(Base);
+  Other take(const char*);
+};
+struct Derived : Outer<int>::Base {};
+struct Second : Derived {};
+struct FromDeep : Outer<int>::Deep<char> {};
+Widget takesPlain(Outer<int>::Plain);
+Other takesPlain(const char*);
+Widget takesDeep(Outer<int>::Deep<char>);
+Other takesDeep(const char*);
+Widget takesRoot(Root);
+Other takesRoot(const char*);
+Widget takesBase(Outer<int>::Base);
+Other takesBase(const char*);
+Widget takesPointer(Outer<int>::Base*);
+Other takesPointer(int);
+Widget takesChar(Outer<char>::Base);
+Other takesChar(Root);
+Widget takesCharPointer(Outer<char>::Base*);
+Other takesCharPointer(int);
+Widget takesCopied(Outer<char>::Copied);
+Other takesCopied(Root);
+void plain() { takesPlain(1).run(); }
+void deep() { takesDeep(1).run(); }
+void root(Outer<int>::Item x) { takesRoot(x).run(); }
+void derived(Derived x) { takesBase(x).run(); }
+void second(Second x) { takesBase(x).run(); }
+void nested(Outer<int>::Leaf x) { takesBase(x).run(); }
+void fromDeep(FromDeep x) { takesDeep(x).run(); }
+void pointer(Derived* x) { takesPointer(x).run(); }
+void member(Outer<int> o, Outer<int>::Base x) { o.take(x).run(); }
+void badDerived(Derived x) { takesChar(x).run(); }
+void badNested(Outer<int>::Leaf x) { takesChar(x).run(); }
+void badPointer(Derived* x) { takesCharPointer(x).run(); }
+void badCopied(Outer<int>::Copied x) { takesCopied(x).run(); }`,
+  });
+
+  it('converts through the enclosing instance that each base names', () => {
+    const callers = callTargets(result())
+      .filter(([, target]) => /takes?\w*#1~/.test(target))
+      .map(([caller]) => caller);
+    expect(callers.sort()).toEqual([
+      'deep',
+      'derived',
+      'fromDeep',
+      'member',
+      'nested',
+      'plain',
+      'pointer',
+      'root',
+      'second',
+    ]);
+  });
+});
+
 describe('C++ raw strings in specialization arguments', () => {
   const result = useFixture('cpp-raw-string-specializations', {
     'main.cpp': `template<int N> struct Holder {};
