@@ -87,7 +87,8 @@ def _display_index(paths: set[str]) -> dict[str, list[str]]:
 
 
 def score_search_replay(archive: dict) -> dict:
-    files = _display_index(_file_set(archive["files"]))
+    snapshot = _file_set(archive["files"])
+    files = _display_index(snapshot)
     totals = {arm: {"top1": 0, "top5": 0, "stdout_bytes": 0} for arm in ("stock", "compact")}
     paired = {}
     missing = {}
@@ -103,8 +104,12 @@ def score_search_replay(archive: dict) -> dict:
         if not all(isinstance(case[arm], str) for arm in totals):
             raise ValueError(f"{key}: expected stdout as text")
         stock = json.loads(case["stock"])
+        stock_paths = _stock_paths(stock)
+        for path in stock_paths:
+            if path not in snapshot:
+                raise ValueError(f"{key}: unknown stock pointer: {path!r}")
         ranks = {
-            "stock": _rank(_stock_paths(stock), reference),
+            "stock": _rank(stock_paths, reference),
             "compact": _rank(_compact_paths(_pointer_lines(case["compact"], stock), files), reference),
         }
         for arm, rank in ranks.items():
