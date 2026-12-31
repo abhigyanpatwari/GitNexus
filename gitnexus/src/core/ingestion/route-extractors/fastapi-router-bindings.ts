@@ -172,9 +172,17 @@ function argumentsOf(call: Parser.SyntaxNode): Parser.SyntaxNode[] {
 }
 
 /** Value of a `prefix=` string. An f-string counts when it has no braces or escapes. */
-export function routerPrefixLiteral(node: Parser.SyntaxNode): string | undefined {
+function routerPrefixLiteral(node: Parser.SyntaxNode): string | undefined {
   const plain = pythonStringLiteral(node);
-  if (plain !== undefined || node.type !== 'string') return plain;
+  if (plain !== undefined) return plain;
+  if (node.type === 'concatenated_string') {
+    // `f"/api" "/v1"`: known when every part is.
+    const parts = node.namedChildren
+      .filter((part) => part.type !== 'comment')
+      .map(routerPrefixLiteral);
+    return parts.includes(undefined) ? undefined : parts.join('');
+  }
+  if (node.type !== 'string') return undefined;
   return /^(?:f|fr|rf)("""|'''|"|')([^\\{}]*)\1$/i.exec(node.text)?.[2];
 }
 

@@ -4977,6 +4977,31 @@ async def assistant(req):
       expect(providers).toEqual(['http::GET::/v1/users/me']);
     });
 
+    it.each([
+      ['a router passed by keyword', 'import users', 'router=users.router, prefix="/v1"'],
+      ['a prefix in two parts', 'import users', 'users.router, prefix="/v" "1"'],
+      ['a prefix before the router', 'from users import router', 'prefix="/v1", router=router'],
+    ])('keeps an unresolved mount with %s', async (label, imports, args) => {
+      const dir = path.join(tmpDir, `fastapi-unresolved-${label.replaceAll(' ', '-')}`);
+      // Two files named `users.py`, so the import does not identify one of them.
+      for (const folder of ['a', 'b']) {
+        fs.mkdirSync(path.join(dir, folder), { recursive: true });
+        fs.writeFileSync(
+          path.join(dir, folder, 'users.py'),
+          `from fastapi import APIRouter\nrouter = APIRouter()\n\n@router.get("/${folder}")\ndef me():\n    return 1\n`,
+        );
+      }
+      fs.writeFileSync(
+        path.join(dir, 'main.py'),
+        `from fastapi import FastAPI\n${imports}\napp = FastAPI()\napp.include_router(${args})\n`,
+      );
+
+      const contracts = await extractor.extract(null, dir, makeRepo(dir));
+      const providers = contracts.filter((c) => c.role === 'provider').map((c) => c.contractId);
+
+      expect(providers.sort()).toEqual(['http::GET::/v1/a', 'http::GET::/v1/b']);
+    });
+
     it('reads an escaped prefix once', async () => {
       const dir = path.join(tmpDir, 'fastapi-router-escaped-prefix');
       fs.mkdirSync(path.join(dir, 'api'), { recursive: true });

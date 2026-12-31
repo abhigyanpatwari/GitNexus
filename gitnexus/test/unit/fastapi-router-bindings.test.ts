@@ -761,6 +761,9 @@ describe('nested FastAPI router prefix resolution — edge cases', () => {
     ["rf'/api'", ['/api']],
     ['f"/team\'s"', ["/team's"]],
     ['f"""/api"""', ['/api']],
+    ['f"/api" "/v1"', ['/api/v1']],
+    ['"/api" f"/v1"', ['/api/v1']],
+    ['f"/api" f"/{name}"', []],
     ['f"/{name}"', []],
   ])('reads the constructor prefix %s only when it is fixed', (prefix, expected) => {
     const { constructorPrefixes } = runFull('main.py', `router = APIRouter(prefix=${prefix})`);
