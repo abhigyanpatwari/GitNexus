@@ -681,6 +681,26 @@ function directoryImports(
   return imports;
 }
 
+/** MSBuild imports only the nearest Directory.Build.props and nearest Directory.Build.targets. */
+function nearestBuildFile(
+  ancestors: readonly string[],
+  found: ReadonlyMap<string, DirectoryBuildFile | undefined>,
+  name: string,
+): string | undefined {
+  return ancestors.find((file) => path.posix.basename(file) === name && found.get(file));
+}
+
+/** Packages.props and response files still apply from every ancestor, as today. */
+function ancestorUnmodelledMayCompile(
+  ancestors: readonly string[],
+  found: ReadonlyMap<string, DirectoryBuildFile | undefined>,
+): boolean {
+  return ancestors.some((file) => {
+    const name = path.posix.basename(file);
+    return unmodelledUsingFiles.has(name) && found.get(file)?.mayCompile === true;
+  });
+}
+
 /** Mark projects opaque when an applicable Directory.Build file may change their Compile items or references. */
 async function markImportedCompileInputs(
   root: string,
@@ -695,12 +715,8 @@ async function markImportedCompileInputs(
   const outside = new Set(propsFiles.filter((_, i) => hasOutside[i]));
   for (const [project, manifest] of manifests) {
     const ancestors = propsFilesFor(project);
-    const propsFile = ancestors.find(
-      (file) => path.posix.basename(file) === 'Directory.Build.props' && found.get(file),
-    );
-    const targetsFile = ancestors.find(
-      (file) => path.posix.basename(file) === 'Directory.Build.targets' && found.get(file),
-    );
+    const propsFile = nearestBuildFile(ancestors, found, 'Directory.Build.props');
+    const targetsFile = nearestBuildFile(ancestors, found, 'Directory.Build.targets');
     const props = propsFile ? found.get(propsFile) : undefined;
     const targets = targetsFile ? found.get(targetsFile) : undefined;
     const compileImports = [propsFile, targetsFile].filter(
@@ -729,7 +745,7 @@ async function markImportedCompileInputs(
         !targets?.mayCompile ||
         applyDirectoryBuildFile(root, project, manifest, targetsFile, targets.parsed!);
       if (!propsApplied || !targetsApplied) markImportedInputs(manifest);
-    } else if (ancestors.some((file) => found.get(file)?.mayCompile)) {
+    } else if (compileImports.length > 0 || ancestorUnmodelledMayCompile(ancestors, found)) {
       markImportedInputs(manifest);
     }
     const imports = directoryImports(ancestors, found, outside);

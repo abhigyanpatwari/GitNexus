@@ -185,6 +185,54 @@ describe('C# qualified constructors when project files cannot be read', () => {
     expect(config.constructorProjects?.owners('Probe.cs')).toEqual([]);
   });
 
+  it('keeps SDK defaults when a nearer empty props file hides a farther Compile props file', async () => {
+    const files = {
+      'P/P.csproj': `<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+  </PropertyGroup>
+  <ItemGroup><ProjectReference Include="../Lib/Lib.csproj" /></ItemGroup>
+</Project>`,
+      'P/Directory.Build.props': '<Project/>',
+      'P/Skipped.cs': widget('P/Skipped.cs'),
+      'P/Probe.cs': probe,
+      'Lib/Lib.csproj': readable('Library'),
+      'Lib/Widget.cs': widget('Lib/Widget.cs'),
+      'Directory.Build.props': `<Project>
+  <PropertyGroup><EnableDefaultCompileItems>false</EnableDefaultCompileItems></PropertyGroup>
+  <ItemGroup>
+    <Compile Include="RootOnly.cs" />
+  </ItemGroup>
+</Project>`,
+      'RootOnly.cs': 'public class RootOnly {}',
+    };
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'gitnexus-csharp-unreadable-'));
+    dirs.push(root);
+    for (const [name, text] of Object.entries(files)) {
+      const full = path.join(root, name);
+      await fs.mkdir(path.dirname(full), { recursive: true });
+      await fs.writeFile(full, text);
+    }
+    const config = await loadCsharpResolutionConfig(root);
+    expect(config.constructorProjects?.opaque).toBe(false);
+    expect(config.constructorProjects?.owners('P/Skipped.cs')).toEqual(
+      expect.arrayContaining(['P/P.csproj']),
+    );
+    const parsedFiles = Object.entries(files)
+      .filter(([name]) => name.endsWith('.cs'))
+      .map(([name, text]) => parse(text, name));
+    const caller = parsedFiles.find((file) => file.filePath === 'P/Probe.cs')!;
+    const result = resolveCsharpQualifiedConstructor({
+      callerParsed: caller,
+      callerScope: classScope(caller, 'Probe'),
+      workspaceParsedFiles: parsedFiles,
+      rawQualifiedName: 'Lib.Widget',
+      resolutionConfig: config,
+    });
+    expect(boundFile(result)).toEqual(['P/Skipped.cs']);
+  });
+
   it('owns a root project file included through $(MSBuildProjectDirectory) in Directory.Build.props', async () => {
     const files = {
       'Directory.Build.props': `<Project>

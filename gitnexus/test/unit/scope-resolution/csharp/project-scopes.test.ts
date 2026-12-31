@@ -543,6 +543,62 @@ describe('C# constructor compilation scope', () => {
     expectIds(scope.owners('P/Default.cs'), ['P/P.csproj']);
   });
 
+  it('keeps default membership when a nearer empty props file hides a farther Compile props file', async () => {
+    await fs.writeFile(
+      path.join(root, 'Directory.Build.props'),
+      '<Project><PropertyGroup><EnableDefaultCompileItems>false</EnableDefaultCompileItems></PropertyGroup><ItemGroup><Compile Include="RootOnly.cs"/></ItemGroup></Project>',
+    );
+    await fs.mkdir(path.join(root, 'P'), { recursive: true });
+    await fs.writeFile(path.join(root, 'P', 'Directory.Build.props'), '<Project/>');
+    const scope = await projects({ 'P/P.csproj': '' });
+    expect(scope.opaque).toBe(false);
+    expectIds(scope.owners('P/Default.cs'), ['P/P.csproj']);
+    expectIds(scope.owners('RootOnly.cs'), []);
+  });
+
+  it('lets a nearer empty props file hide farther props without hiding the nearest targets file', async () => {
+    await fs.writeFile(
+      path.join(root, 'Directory.Build.props'),
+      '<Project><ItemGroup><Compile Include="RootOnly.cs"/></ItemGroup></Project>',
+    );
+    await fs.mkdir(path.join(root, 'P'), { recursive: true });
+    await fs.writeFile(path.join(root, 'P', 'Directory.Build.props'), '<Project/>');
+    await fs.writeFile(
+      path.join(root, 'P', 'Directory.Build.targets'),
+      '<Project><PropertyGroup><EnableDefaultCompileItems>false</EnableDefaultCompileItems></PropertyGroup></Project>',
+    );
+    const scope = await projects({
+      'P/P.csproj': '<ItemGroup><Compile Include="Listed.cs"/></ItemGroup>',
+    });
+    expect(scope.opaque).toBe(false);
+    expectIds(scope.owners('P/Default.cs'), []);
+    expectIds(scope.owners('P/Listed.cs'), ['P/P.csproj']);
+  });
+
+  it('keeps a farther unmodelled compile import opaque when nearer props are compile-neutral', async () => {
+    await fs.writeFile(
+      path.join(root, 'Directory.Packages.props'),
+      '<Project><ItemGroup><Compile Include="Shared.cs"/></ItemGroup></Project>',
+    );
+    await fs.mkdir(path.join(root, 'P'), { recursive: true });
+    await fs.writeFile(path.join(root, 'P', 'Directory.Build.props'), '<Project/>');
+    const scope = await projects({ 'P/P.csproj': '' });
+    expect(scope.opaque).toBe(true);
+    expect(scope.owners('P/Default.cs')).toBeUndefined();
+  });
+
+  it('fails closed when the nearest props file may compile and is not modelable', async () => {
+    await fs.writeFile(path.join(root, 'Directory.Build.props'), '<Project/>');
+    await fs.mkdir(path.join(root, 'P'), { recursive: true });
+    await fs.writeFile(
+      path.join(root, 'P', 'Directory.Build.props'),
+      '<Project><Import Project="more.props"/></Project>',
+    );
+    const scope = await projects({ 'P/P.csproj': '' });
+    expect(scope.opaque).toBe(true);
+    expect(scope.owners('P/Default.cs')).toBeUndefined();
+  });
+
   it('treats a nearer empty Directory.Build.props as an empty import, not unknown usings', async () => {
     await fs.writeFile(
       path.join(root, 'Directory.Build.props'),
