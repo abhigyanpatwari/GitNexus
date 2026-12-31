@@ -625,7 +625,7 @@ describe('watch filesystem integration', () => {
     });
 
     it.each(['repository', 'linked worktree'])(
-      'refreshes when HEAD moves to another commit in a %s',
+      'refreshes when HEAD moves to another commit or branch in a %s',
       async (kind) => {
         const main = await makeRepo();
         const git = (cwd: string, ...args: string[]) =>
@@ -635,6 +635,8 @@ describe('watch filesystem integration', () => {
           });
         const commit = (cwd: string, message: string) =>
           git(cwd, 'commit', '-q', '--allow-empty', '-m', message);
+        // Without a log, only the branch itself changes.
+        git(main, 'config', 'core.logAllRefUpdates', 'false');
         let repo = main;
         if (kind === 'linked worktree') {
           commit(main, 'initial');
@@ -647,20 +649,27 @@ describe('watch filesystem integration', () => {
         }
         const { events, loop } = await observeModuleEvents(repo);
 
-        // The first commit of a new repository creates the log.
-        for (const message of ['one', 'two']) {
+        const expectRefresh = async (change: () => void) => {
           events.length = 0;
-          commit(repo, message);
+          change();
           await waitFor(() => events.includes(WATCH_FULL_REFRESH_PATH));
           await settleWatch(loop);
           expect(events).toEqual([WATCH_FULL_REFRESH_PATH]);
-        }
+        };
 
-        // The log changes here as well, but HEAD names the same commit.
+        // The first commit of a new repository creates the branch.
+        await expectRefresh(() => commit(repo, 'one'));
+        await expectRefresh(() => commit(repo, 'two'));
+        await expectRefresh(() => git(repo, 'checkout', '-q', '-b', 'topic/other'));
+        await expectRefresh(() => commit(repo, 'three'));
+
+        // Packing moves the branch to another file, but HEAD stays the same.
         events.length = 0;
-        git(repo, 'checkout', '-q', '-b', 'other');
+        git(repo, 'pack-refs', '--all');
         await new Promise((resolve) => setTimeout(resolve, 1_500));
         expect(events).toEqual([]);
+        await expectRefresh(() => commit(repo, 'four'));
+        await expectRefresh(() => git(repo, 'checkout', '-q', '--detach', 'HEAD~1'));
       },
       60_000,
     );

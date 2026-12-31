@@ -12,7 +12,7 @@ import {
   type AnalyzeResult,
 } from '../core/run-analyze.js';
 import { isIndexLockGuardTimeout } from '../storage/index-lock.js';
-import { getCurrentCommit, getGitRoot, getHeadChangeFiles, hasGitDir } from '../storage/git.js';
+import { getGitRoot, hasGitDir, readHeadState } from '../storage/git.js';
 import type { AnalyzerRunnerIdentity } from '../storage/repo-manager.js';
 import { ANALYZE_STORAGE_REQUIREMENTS, requireStoragePath } from '../storage/storage-resolver.js';
 import { GITNEXUS_DIR } from '../storage/storage-constants.js';
@@ -462,19 +462,32 @@ export async function startWatchFileLoop(
     queue.enqueue(EXTERNAL_CONFIG_WATCH_PATH);
   };
 
-  // A commit changes no source file, but the index records the commit it was
-  // built from and is reported as stale until that is updated.
-  const headFiles = getHeadChangeFiles(repoPath);
-  let head = getCurrentCommit(repoPath);
-  const headChanged = () => {
-    const current = getCurrentCommit(repoPath);
-    if (current === '' || current === head) return;
-    head = current;
-    queue.enqueue(WATCH_FULL_REFRESH_PATH);
+  // A commit or a new branch changes no source file, but the index records the
+  // commit and branch it was built from and is out of date until both are updated.
+  // The Git commands run in the background, so they do not delay the first analysis.
+  let head: string | undefined;
+  let headFiles: string[] = [];
+  let headCheck = Promise.resolve();
+  const watchHeadFiles = (files: string[]) => {
+    for (const file of headFiles) if (!files.includes(file)) unwatchFile(file, checkHead);
+    for (const file of files)
+      if (!headFiles.includes(file)) watchFile(file, { interval: HEAD_POLL_MS }, checkHead);
+    headFiles = files;
   };
-  const unwatchControlFiles = () => {
+  const checkHead = () => {
+    headCheck = headCheck.then(async () => {
+      const state = await readHeadState(repoPath);
+      if (closed || state === null) return;
+      watchHeadFiles(state.files);
+      const previous = head;
+      head = `${state.commit} ${state.branch}`;
+      if (previous !== undefined && previous !== head) queue.enqueue(WATCH_FULL_REFRESH_PATH);
+    });
+  };
+  const unwatchControlFiles = async () => {
     if (configPath) unwatchFile(configPath, configChanged);
-    for (const file of headFiles) unwatchFile(file, headChanged);
+    watchHeadFiles([]);
+    await headCheck;
   };
 
   // Chokidar emits `ready` once per instance and `add()` returns before the
@@ -512,13 +525,14 @@ export async function startWatchFileLoop(
 
   try {
     if (configPath) watchFile(configPath, { interval: 100 }, configChanged);
-    for (const file of headFiles) watchFile(file, { interval: HEAD_POLL_MS }, headChanged);
+    checkHead();
     await waitUntilReady(watcher);
     await queue.runInitial();
+    await headCheck;
   } catch (error) {
     closed = true;
     await watcher.close();
-    unwatchControlFiles();
+    await unwatchControlFiles();
     await queue.close();
     throw error;
   }
@@ -528,7 +542,7 @@ export async function startWatchFileLoop(
     close: async () => {
       closed = true;
       await watcher.close();
-      unwatchControlFiles();
+      await unwatchControlFiles();
       await queue.close();
     },
   };

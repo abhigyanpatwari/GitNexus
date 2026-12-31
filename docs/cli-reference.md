@@ -61,7 +61,7 @@ analysis, then debounces scanner-admitted working-tree changes for 300 ms by
 default and applies serialized incremental refreshes. Events arriving during a
 refresh remain queued, and retryable failures retain the same batch with bounded
 backoff. A new commit or a checkout also starts a refresh, so the index stays current
-with `HEAD`. Changes to root or nested `.gitignore` files refresh watch coverage
+with `HEAD` and its branch. Changes to root or nested `.gitignore` files refresh watch coverage
 unless Git ignore handling is disabled. Invalid `.gitnexusrc` or root ignore-file
 reloads pause ordinary refreshes until the control file is fixed. Stop the watcher with Ctrl+C.
 

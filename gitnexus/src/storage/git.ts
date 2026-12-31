@@ -1,4 +1,4 @@
-import { execFileSync, execSync, spawnSync } from 'child_process';
+import { execFile, execFileSync, execSync, spawnSync } from 'child_process';
 import {
   accessSync,
   constants as fsConstants,
@@ -8,6 +8,7 @@ import {
   realpathSync,
 } from 'node:fs';
 import path from 'path';
+import { promisify } from 'util';
 import os from 'os';
 import { logger } from '../core/logger.js';
 import { toZeroBasedLine } from '../core/ingestion/utils/line-base.js';
@@ -434,27 +435,40 @@ export const getCurrentCommit = (repoPath: string): string => {
 };
 
 /**
- * Files of which at least one changes when `HEAD` moves to another commit: the
- * log of `HEAD`, or the table list of a repository that uses reftable. A linked
- * worktree has its own. Any of them may be missing.
+ * What `HEAD` names, and the files of which at least one changes when it moves:
+ * `HEAD`, its branch, and the table lists of a repository that uses reftable. A
+ * linked worktree has its own `HEAD` and shares the branches. Any file may be
+ * missing, and the branch differs after a checkout. `null` when Git cannot tell.
  */
-export const getHeadChangeFiles = (repoPath: string): string[] => {
-  try {
-    return execFileSync(
-      'git',
-      ['rev-parse', '--git-path', 'logs/HEAD', '--git-path', 'reftable/tables.list'],
-      {
+export const readHeadState = async (
+  repoPath: string,
+): Promise<{ branch: string; commit: string; files: string[] } | null> => {
+  // With `-q`, exit code 1 means a detached HEAD or a branch without a commit.
+  const git = async (...args: string[]) => {
+    try {
+      const { stdout } = await promisify(execFile)('git', args, {
         cwd: repoPath,
-        stdio: ['ignore', 'pipe', 'ignore'],
         windowsHide: true,
-        encoding: 'utf8',
-      },
-    )
-      .split('\n')
-      .filter(Boolean)
-      .map((file) => path.resolve(repoPath, file));
+      });
+      return stdout.trim();
+    } catch (error) {
+      if ((error as { code?: unknown }).code === 1) return '';
+      throw error;
+    }
+  };
+  const tables = 'reftable/tables.list';
+  try {
+    const [branch, commit, paths] = await Promise.all([
+      git('symbolic-ref', '-q', 'HEAD'),
+      git('rev-parse', '-q', '--verify', 'HEAD'),
+      git('rev-parse', '--git-common-dir', '--git-path', 'HEAD', '--git-path', tables),
+    ]);
+    const [commonDir, ...own] = paths.split('\n');
+    const shared = [tables, ...(branch ? [branch] : [])].map((file) => path.join(commonDir, file));
+    const files = [...own, ...shared].map((file) => path.resolve(repoPath, file));
+    return { branch, commit, files: [...new Set(files)] };
   } catch {
-    return [];
+    return null;
   }
 };
 
