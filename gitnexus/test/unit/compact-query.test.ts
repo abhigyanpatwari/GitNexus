@@ -57,6 +57,38 @@ describe('compact query pointers', () => {
     expect(formatCompactQuery(result, root, 1, root)).toBe('first.ts');
   });
 
+  it.each([
+    ['session.md', 'docs'],
+    ['testing/session.ts', 'tests'],
+  ])('prefers source to %s unless requested', (filePath, intent) => {
+    const result = {
+      compactCandidates: { filePaths: [filePath, 'src/session.ts'], symbols: [], exactSymbols: [] },
+    };
+    expect(formatCompactQuery(result, root, 1, root, 'session')).toBe(
+      path.normalize('src/session.ts'),
+    );
+    expect(formatCompactQuery(result, root, 1, root, 'session ' + intent)).toBe(
+      path.normalize(filePath),
+    );
+  });
+
+  it('does not give unlocated rows another symbol vote or multiply repeated symbols', () => {
+    const hit = { filePath: 'a.ts', name: 'needle' };
+    const result = {
+      compactCandidates: {
+        filePaths: ['z.ts', 'a.ts'],
+        symbols: Array(50).fill(hit),
+        exactSymbols: [],
+      },
+    };
+    expect(formatCompactQuery(result, root, 1, root, 'needle')).toBe('z.ts');
+    result.compactCandidates.symbols = [
+      { ...hit, filePath: 'z.ts', startLine: 0 },
+      ...Array(50).fill({ ...hit, startLine: 0 }),
+    ];
+    expect(formatCompactQuery(result, root, 1, root, 'needle')).toBe('z.ts:1 needle');
+  });
+
   it('merges graph and display coordinates to break a tie between same-name declarations', () => {
     const result = {
       process_symbols: [
@@ -101,6 +133,35 @@ describe('compact query pointers', () => {
     };
     expect(formatCompactQuery(result, root, 1, root, 'resolveInvoice')).toBe(
       'payments.ts:3 resolveInvoice',
+    );
+  });
+
+  it('keeps an explicit compound name in a longer query without overriding docs intent', () => {
+    const result = {
+      compactCandidates: {
+        filePaths: ['query.ts', 'resolve_query.md'],
+        symbols: [{ filePath: 'query.ts', name: 'query', startLine: 1 }],
+        exactSymbols: [{ filePath: 'worker.ts', name: 'resolve_query', startLine: 3 }],
+      },
+    };
+    const first = (text: string) => formatCompactQuery(result, root, 1, root, text);
+    expect(first('query handler resolve_query')).toBe('worker.ts:4 resolve_query');
+    expect(first('resolve_query docs')).toBe('resolve_query.md');
+  });
+
+  it('prefers a complete declaration over a compound name within it or a matching heading', () => {
+    const query = 'operator CustomValue';
+    const compactCandidates = {
+      filePaths: ['operator_custom_value.md', 'operator_custom_value.cpp'],
+      symbols: [],
+      exactSymbols: [
+        { filePath: 'operator_custom_value.md', name: query, startLine: 0 },
+        { filePath: 'operator_custom_value.cpp', name: 'CustomValue', startLine: 1 },
+        { filePath: 'vector.cpp', name: query, startLine: 3 },
+      ],
+    };
+    expect(formatCompactQuery({ compactCandidates }, root, 1, root, query)).toBe(
+      'vector.cpp:4 ' + query,
     );
   });
 
