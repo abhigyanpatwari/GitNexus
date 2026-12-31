@@ -252,7 +252,7 @@ import { parseTruthyEnv, parsePositiveIntEnv } from './ingestion/utils/env.js';
 import { computeFileHashes, diffFileHashes } from '../storage/file-hash.js';
 import {
   collectEmptiedFolders,
-  collectFoldersAbove,
+  collectNewFolders,
   extractChangedSubgraph,
   computeEffectiveWriteSet,
 } from './incremental/subgraph-extract.js';
@@ -4688,7 +4688,12 @@ async function runFullAnalysisInner(
           );
         }
       }
-      for (const folder of collectFoldersAbove(hashDiff.added)) effectiveWriteSet.add(folder);
+      if (hashDiff.added.length > 0) {
+        const folderRows = await executeQuery('MATCH (f:Folder) RETURN f.filePath AS filePath');
+        const persistedFolders = new Set(folderRows.map(({ filePath }) => String(filePath)));
+        for (const folder of collectNewFolders(hashDiff.added, persistedFolders))
+          effectiveWriteSet.add(folder);
+      }
       // Deduped: deleted entries may already appear via importer-BFS
       // expansion (the importer BFS can return a now-deleted path), which
       // would otherwise hand deleteNodesForFiles the same path twice in one

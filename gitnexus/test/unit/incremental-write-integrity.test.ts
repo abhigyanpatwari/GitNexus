@@ -145,10 +145,13 @@ describe('hybrid graph writes (real LadybugDB)', () => {
         'MATCH (n:Folder) RETURN n.filePath AS path ORDER BY path',
       );
       const contained = await adapter.executeQuery(
-        "MATCH (:Folder)-[r:CodeRelation]->(n) WHERE r.type = 'CONTAINS' RETURN n.filePath AS path ORDER BY path",
+        "MATCH (f:Folder)-[r:CodeRelation]->(n) WHERE r.type = 'CONTAINS' RETURN f.id AS parent, n.id AS child ORDER BY parent, child",
       );
       await adapter.closeLbug();
-      return { folders: folders.map((row) => row.path), contained: contained.map((r) => r.path) };
+      return {
+        folders: folders.map((row) => row.path),
+        contained: contained.map(({ parent, child }) => [parent, child]),
+      };
     };
     try {
       initGitRepo(repo.dbPath);
@@ -170,9 +173,49 @@ describe('hybrid graph writes (real LadybugDB)', () => {
       expect(result.incrementalStats).toMatchObject({ deletedFiles: 1, writeMode: 'incremental' });
       const after = await readFolders();
       expect(after.folders).toEqual(['docs', 'manual', 'manual/new', 'manual/new/deep', 'src']);
+      expect(after.contained).toContainEqual(['Folder:manual/new', 'Folder:manual/new/deep']);
       const forced = await runFullAnalysis(repo.dbPath, { ...options, force: true }, callbacks);
       expect(result.stats).toEqual(forced.stats);
       expect(after).toEqual(await readFolders());
+    } finally {
+      await adapter.closeLbug();
+      await repo.cleanup();
+    }
+  }, 120_000);
+
+  it('stays incremental when a file is added below a large folder', async () => {
+    using _connection = useNativeConnection();
+    const repo = await setupMiniRepo('gitnexus-hybrid-large-folder-');
+    const skipFts = { ...options, skipFts: true };
+    try {
+      initGitRepo(repo.dbPath);
+      await mkdir(path.join(repo.dbPath, 'src/lib'));
+      await writeFile(path.join(repo.dbPath, 'src/lib/keep.ts'), 'export {};\n');
+      // Rewriting `src` would count the link to each of these files.
+      await Promise.all(
+        Array.from({ length: MAX_INCREMENTAL_MUTATION_ROWS }, (_, i) =>
+          writeFile(path.join(repo.dbPath, `src/note${i}.txt`), ''),
+        ),
+      );
+      commitAll(repo.dbPath, 'large folder');
+      await runFullAnalysis(repo.dbPath, skipFts, callbacks);
+
+      await writeFile(path.join(repo.dbPath, 'src/lib/new.ts'), 'export {};\n');
+      await mkdir(path.join(repo.dbPath, 'src/other/deep'), { recursive: true });
+      await writeFile(path.join(repo.dbPath, 'src/other/deep/new.ts'), 'export {};\n');
+      commitAll(repo.dbPath, 'add files below it');
+      const result = await runFullAnalysis(repo.dbPath, skipFts, callbacks);
+
+      expect(result.incrementalStats?.writeMode).toBe('incremental');
+      await adapter.initLbug(getStoragePaths(repo.dbPath).lbugPath);
+      const parents = await adapter.executeQuery(
+        "MATCH (f:Folder)-[r:CodeRelation]->(n:Folder) WHERE r.type = 'CONTAINS' RETURN f.id AS parent, n.id AS child ORDER BY child",
+      );
+      expect(parents.map(({ parent, child }) => [parent, child])).toEqual([
+        ['Folder:src', 'Folder:src/lib'],
+        ['Folder:src', 'Folder:src/other'],
+        ['Folder:src/other', 'Folder:src/other/deep'],
+      ]);
     } finally {
       await adapter.closeLbug();
       await repo.cleanup();

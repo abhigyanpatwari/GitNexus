@@ -223,12 +223,21 @@ function* foldersAbove(filePath: string): Generator<string> {
 }
 
 /**
- * Folders above `addedFiles`, any of which may be new. `computeEffectiveWriteSet`
- * reaches only the folder that holds the file. Add these to its result, not to
- * its input, or it pulls in every other file of these folders.
+ * Folders above `addedFiles` that the database does not have yet.
+ * `computeEffectiveWriteSet` reaches only the folder that holds the file. Add
+ * these to its result, not to its input, or it pulls in every other file of
+ * these folders. A folder that exists stays out: rewriting it rewrites the link
+ * to everything in it.
  */
-export const collectFoldersAbove = (addedFiles: Iterable<string>): Set<string> =>
-  new Set([...addedFiles].flatMap((filePath) => [...foldersAbove(filePath)]));
+export const collectNewFolders = (
+  addedFiles: Iterable<string>,
+  persistedFolders: ReadonlySet<string>,
+): Set<string> =>
+  new Set(
+    [...addedFiles]
+      .flatMap((filePath) => [...foldersAbove(filePath)])
+      .filter((folder) => !persistedFolders.has(folder)),
+  );
 
 /**
  * Folders that `deletedFiles` leave without any indexed file. A folder has no

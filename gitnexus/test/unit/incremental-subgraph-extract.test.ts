@@ -15,7 +15,7 @@ import type { GraphNode, GraphRelationship } from 'gitnexus-shared';
 import { createKnowledgeGraph } from '../../src/core/graph/graph.js';
 import {
   collectEmptiedFolders,
-  collectFoldersAbove,
+  collectNewFolders,
   extractChangedSubgraph,
   computeEffectiveWriteSet,
 } from '../../src/core/incremental/subgraph-extract.js';
@@ -413,10 +413,16 @@ describe('computeEffectiveWriteSet (Finding 1)', () => {
   });
 });
 
-describe('collectFoldersAbove', () => {
-  it('returns every folder above the files once, and none for a file at the root', () => {
-    const folders = collectFoldersAbove(['README.md', 'src/api/v1/a.ts', 'src/b.ts']);
-    expect([...folders].sort()).toEqual(['src', 'src/api', 'src/api/v1']);
+describe('collectNewFolders', () => {
+  it('returns every missing folder above the files once, and none for a file at the root', () => {
+    const added = ['README.md', 'src/api/v1/a.ts', 'src/api/b.ts', 'src/c.ts'];
+    const sorted = (persisted: string[]) =>
+      [...collectNewFolders(added, new Set(persisted))].sort();
+
+    expect(sorted([])).toEqual(['src', 'src/api', 'src/api/v1']);
+    expect(sorted(['src'])).toEqual(['src/api', 'src/api/v1']);
+    // An index from an older version can lack a folder between two others.
+    expect(sorted(['src', 'src/api/v1'])).toEqual(['src/api']);
   });
 });
 
