@@ -36,6 +36,8 @@ describe('compact query against indexed repositories', () => {
     vi.stubEnv('GITNEXUS_STORAGE_ROOT', undefined);
     vi.stubEnv('GITNEXUS_SHARED_STORE', 'off');
     vi.stubEnv('GITNEXUS_CONTENT_RETENTION', 'full');
+    // Use the same offline policy for the probe and every analysis in this fixture.
+    vi.stubEnv('GITNEXUS_LBUG_EXTENSION_INSTALL', 'load-only');
     vi.stubEnv('GITNEXUS_SKIP_FTS', undefined);
     vi.stubEnv('GITNEXUS_LANG', 'en');
     await initLbug(path.join(root, 'fts-probe'));
@@ -158,7 +160,9 @@ describe('compact query against indexed repositories', () => {
     await write(
       noFts,
       'src/helpers.R',
-      '`%+%` <- function(a, b) a + b\nprint.foo <- function(x, ...) x\n',
+      '`%+%` <- function(a, b) a + b\n' +
+        'print.foo <- function(x, ...) x\n' +
+        '`foo-bar` <- function(x) x\n',
     );
     initGitRepo(noFts);
     execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: noFts });
@@ -318,8 +322,16 @@ describe('compact query against indexed repositories', () => {
     ['Vector operator new', 'operator new', 'src/vector.cpp', 2],
     ['Vector operator double() const', 'operator double() const', 'src/vector.cpp', 3],
     ['find print.foo', 'print.foo', 'src/helpers.R', 1],
+    ['find `foo-bar`', '`foo-bar`', 'src/helpers.R', 2],
+    [
+      'where is the function that handles all requests for our new internal api flushBuffer',
+      'flushBuffer',
+      'src/service.ts',
+      0,
+    ],
     ['`%+%`', '`%+%`', 'src/helpers.R', 0],
     ['%+%', '`%+%`', 'src/helpers.R', 0],
+    ['where is %+% used in the API and where is it used in the CLI', '`%+%`', 'src/helpers.R', 0],
   ] as const)(
     'recovers the declaration for %s without keyword search',
     async (query, name, filePath, startLine) => {

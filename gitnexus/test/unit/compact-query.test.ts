@@ -161,13 +161,36 @@ describe('compact query pointers', () => {
     ['Vector operator new overload', 'operator new'],
     ['Vector operator double() const', 'operator double() const'],
     ['find print.foo', 'print.foo'],
+    ['find %in%', '`%in%`'],
+    ['where is %+% used in the API and where is it used in the CLI', '`%+%`'],
+    [
+      'where is the function that handles all requests for our new internal api Vector operator +',
+      'operator +',
+    ],
     ['find print.foo(x)', 'print.foo'],
     ['Vector::operator +', 'operator +'],
     ['find `odd name` now', '`odd name`'],
+    ['find `foo-bar`', '`foo-bar`'],
+    ['find `foo-bar`', 'foo-bar'],
     ['`%+%`', '`%+%`'],
     ['%+%', '`%+%`'],
   ])('keeps the name inside %s', (query, expected) => {
     expect(compactQueryIdentifiers(query)).toContain(expected);
+  });
+
+  it('retains every distinct identifier when the query exactly fills the budget', () => {
+    const query = 'one two three four five six seven eight nine ten eleven twelve';
+    expect(compactQueryIdentifiers(query)).toEqual(query.split(' '));
+  });
+
+  it('keeps distinctive names and both ends of a long query within the lookup budget', () => {
+    const names = compactQueryIdentifiers(
+      'first where is the function that handles all our flushBuffer requests for an internal api with many other words last',
+    );
+    expect(names).toHaveLength(12);
+    expect(names).toContain('flushBuffer');
+    expect(names).toContain('first');
+    expect(names).toContain('last');
   });
 
   it('bounds and deduplicates raw identifiers without splitting compound names', () => {

@@ -31,6 +31,11 @@ export interface CompactQueryPreview {
 }
 
 function* identifierSpellings(text: string) {
+  // Graph names can include the quotes themselves or just the enclosed spelling.
+  for (const [quoted, inner] of text.matchAll(/`([^`\r\n]+)`/gu)) {
+    yield quoted;
+    yield inner;
+  }
   // Keep operator punctuation and empty delimiter pairs, but split calls with arguments.
   const tokens = text.match(/[\p{L}\p{M}\p{N}_\p{S}!%&*/?.-]+(?:\[\]|\(\))?/gu) ?? [];
   for (const raw of tokens) {
@@ -44,16 +49,20 @@ function* identifierSpellings(text: string) {
   }
 }
 
-// Indexed names may retain delimiters, quoting and the exact whitespace between words.
-function* compoundNames(text: string) {
-  yield text;
-  const parts = [...text.matchAll(/[^\s:]+/gu)].slice(0, COMPACT_IDENTIFIER_LIMIT);
-  for (const [part] of parts) {
-    if (!/^[\p{S}\p{P}]+$/u.test(part)) continue;
+// Some symbols are written without the quotes used in their declarations.
+function* symbolicSpellings(text: string) {
+  for (const [part] of text.matchAll(/[^\s:]+/gu)) {
+    if (!/^[\p{S}\p{P}]/u.test(part)) continue;
+    if (part[0] !== part.at(-1) && !/^[\p{S}\p{P}]+$/u.test(part)) continue;
     yield part;
     if (!part.includes('`')) yield '`' + part + '`';
   }
+}
 
+// Indexed names may retain delimiters and the exact whitespace between words.
+function* compoundNames(text: string) {
+  yield text;
+  const parts = [...text.matchAll(/[^\s:]+/gu)];
   // Try adjacent spans of two to four words, starting at the end of the query.
   for (let end = parts.length - 1; end > 0; end--) {
     const stop = parts[end].index + parts[end][0].length;
@@ -63,15 +72,42 @@ function* compoundNames(text: string) {
   }
 }
 
+function takeFromBothEnds(names: string[], limit: number): string[] {
+  if (names.length <= limit) return names;
+  const tail = Math.floor(limit / 2);
+  return [...names.slice(0, limit - tail), ...names.slice(names.length - tail)];
+}
+
+// When prose fills the budget, keep distinctive spellings first and sample
+// both ends of each group so a long prefix cannot hide the target.
+function selectIdentifiers(names: Set<string>): string[] {
+  if (names.size <= COMPACT_IDENTIFIER_LIMIT) return [...names];
+  const distinctive: string[] = [];
+  const plain: string[] = [];
+  for (const name of names) {
+    const group = /[\p{Lu}\p{N}\p{P}\p{S}]/u.test(name) ? distinctive : plain;
+    group.push(name);
+  }
+  const selected = takeFromBothEnds(distinctive, COMPACT_IDENTIFIER_LIMIT);
+  const remaining = COMPACT_IDENTIFIER_LIMIT - selected.length;
+  // Leave room for the whole query and short adjacent names even after a long preamble.
+  const reserved = Math.min(3, Math.floor(remaining / 2));
+  return selected.concat(takeFromBothEnds(plain, remaining - reserved));
+}
+
 /** Spend the bounded exact lookup on identifiers first, then compound spellings. */
 export function compactQueryIdentifiers(query: string): string[] {
   const text = query.slice(0, 4096).trim();
-  const names = new Set<string>();
-  for (const candidates of [identifierSpellings(text), compoundNames(text)]) {
-    for (const name of candidates) {
-      if (name && name.length <= 128) names.add(name);
-      if (names.size === COMPACT_IDENTIFIER_LIMIT) return [...names];
+  const terms = new Set<string>();
+  for (const group of [identifierSpellings(text), symbolicSpellings(text)]) {
+    for (const name of group) {
+      if (name.length <= 128) terms.add(name);
     }
+  }
+  const names = new Set(selectIdentifiers(terms));
+  for (const name of compoundNames(text)) {
+    if (names.size >= COMPACT_IDENTIFIER_LIMIT) break;
+    if (name && name.length <= 128) names.add(name);
   }
   return [...names];
 }
