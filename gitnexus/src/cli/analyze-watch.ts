@@ -486,6 +486,11 @@ export async function startWatchFileLoop(
     clearTimeout(headTimer);
     await headPoll;
   };
+  // Stop the queue first: waiting for anything else would leave time for a retry.
+  const closeAll = async () => {
+    closed = true;
+    await Promise.all([queue.close(), watcher.close(), unwatchControlFiles()]);
+  };
 
   // Chokidar emits `ready` once per instance and `add()` returns before the
   // rescan it starts has finished, with no signal for that completion. A file
@@ -528,21 +533,13 @@ export async function startWatchFileLoop(
     await headPoll;
     await queue.runInitial();
   } catch (error) {
-    closed = true;
-    await watcher.close();
-    await unwatchControlFiles();
-    await queue.close();
+    await closeAll();
     throw error;
   }
 
   return {
     waitForIdle: () => queue.waitForIdle(),
-    close: async () => {
-      closed = true;
-      await watcher.close();
-      await unwatchControlFiles();
-      await queue.close();
-    },
+    close: closeAll,
   };
 }
 

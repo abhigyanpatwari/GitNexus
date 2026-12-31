@@ -8,6 +8,7 @@ import {
   getCurrentCheckout,
   getCurrentCommit,
   linkedAnalysisSource,
+  readHeadIdentity,
 } from '../../src/storage/git.js';
 
 describe('getCurrentCheckout', () => {
@@ -124,5 +125,14 @@ describe('getCurrentCheckout', () => {
     init();
     vi.stubEnv('PATH', path.join(root, 'missing-bin'));
     expect(getCurrentCheckout(repo)).toEqual({ commit: '', branch: null });
+  });
+
+  it('tells a branch without a commit from a repository that Git cannot read', async () => {
+    git('init', '--initial-branch=feature/checkout');
+    expect(await readHeadIdentity(repo)).toBe('');
+    const commit = init();
+    expect(await readHeadIdentity(repo)).toBe(`${commit}\nfeature/checkout\n`);
+    fs.appendFileSync(path.join(repo, '.git', 'config'), '[broken\n');
+    expect(await readHeadIdentity(repo)).toBeNull();
   });
 });

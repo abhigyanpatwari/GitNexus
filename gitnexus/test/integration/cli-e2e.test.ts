@@ -9,7 +9,7 @@
  * Accepts status === null (timeout) as valid on slow CI runners.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { spawnSync, spawn } from 'child_process';
+import { execFileSync, spawnSync, spawn } from 'child_process';
 import path from 'path';
 import fs from 'fs';
 import os from 'os';
@@ -1214,6 +1214,7 @@ describe('CLI end-to-end', () => {
           JSON.stringify({ workers: '1', maxFileSize: '1' }),
           'utf8',
         );
+        let committed: string | undefined;
         await new Promise<void>((resolve, reject) => {
           const child = spawn(
             process.execPath,
@@ -1323,6 +1324,30 @@ describe('CLI end-to-end', () => {
               stage === 'recovered-config' &&
               /Refresh complete: [2-9][0-9]* changed, [1-9][0-9]* re-parsed,/.test(output)
             ) {
+              // The watcher has indexed this file, so only HEAD changes.
+              advance('commit', () => {
+                const git = (...args: string[]) =>
+                  execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+                git('add', 'watch-proof.ts');
+                git(
+                  '-c',
+                  'user.name=t',
+                  '-c',
+                  'user.email=t@example.com',
+                  'commit',
+                  '-qm',
+                  'proof',
+                );
+                committed = git('rev-parse', 'HEAD');
+              });
+              return;
+            }
+            if (stage === 'commit' && committed && output.includes('Refresh complete:')) {
+              // A refresh that started before the commit can also end here.
+              const meta = JSON.parse(
+                fs.readFileSync(path.join(repo, '.gitnexus', 'gitnexus.json'), 'utf8'),
+              );
+              if (meta.lastCommit !== committed) return;
               stage = 'stopping';
               setTimeout(() => child.kill('SIGTERM'), 100);
             }
@@ -1365,6 +1390,14 @@ describe('CLI end-to-end', () => {
             );
             resolve();
           });
+        });
+
+        const status = runCliWithEnv(['status', '--json'], repo, { GITNEXUS_HOME: home }, 30_000);
+        expect(committed).toBeDefined();
+        expect(JSON.parse(status.stdout)).toMatchObject({
+          index: { commit: committed },
+          current: { commit: committed },
+          status: 'up-to-date',
         });
 
         for (const [symbol, file] of [
