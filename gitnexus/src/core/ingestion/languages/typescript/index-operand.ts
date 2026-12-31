@@ -1112,13 +1112,19 @@ function optionalAccess(node: SyntaxNode) {
   return node.children.some((child) => child.type === 'optional_chain' || child.type === '?.');
 }
 
+// A comment or parenthesis can precede the actual right-hand side. The
+// syntax tree decides whether the assignment really clears the receiver.
+export function mayClearReceiver(text: string) {
+  return /\bdelete\b|=\s*(?:\(|\/[*/]|null\b|undefined\b|void\b)/u.test(text);
+}
+
 // Skip the receiver walk in files with no guard, assertion or possible nullish write.
 export function createInvocationGuard(
   text: string,
   previous: PreviousStatement,
   guards: ReceiverGuards,
 ) {
-  const receiverWrite = /\bdelete\b|=\s*(?:[(/]|null\b|undefined\b|void\b)/u.test(text);
+  const receiverWrite = mayClearReceiver(text);
   if (!receiverWrite && !/[?!]|\bif\b|&&|\|\|/u.test(text)) return;
   // Optional chains alone cannot clear a field. Only inspect earlier
   // statements when there is a possible test, deletion or nullish write.

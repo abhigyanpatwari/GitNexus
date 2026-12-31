@@ -255,6 +255,7 @@ export function chained() { Chained.take = installed; return Chained.take().toFi
           fn('ordered') + ' -> ' + method('Local.take'),
           call('ordered', 'installed'),
           call('indexed', 'installed'),
+          call('assigned', 'installed'),
           fn('clean') + ' -> ' + method('Clean.take'),
           fn('split') + ' -> Class:' + file + ':Split',
           fn('split') + ' -> ' + method('Split.take') + '@11:42',
@@ -275,6 +276,7 @@ export function chained() { Chained.take = installed; return Chained.take().toFi
           assert.ok(ids.has(ordered + fn('installed') + ':20:18:20:30'));
           const current = 'rel:CALLS:' + fn('indexed') + '->' + fn('installed');
           assert.ok(ids.has(current + ':23:81:23:95'));
+          assertCallAt(graph, fn('assigned'), fn('installed'), '24:81:24:95');
           const shadow = 'rel:CALLS:' + fn('shadow') + '->Property:' + file;
           assert.ok(ids.has(shadow + ':shadow.take@26:43:27:69:27:81'));
           const install = 'rel:CALLS:' + method('Self.install') + '->';

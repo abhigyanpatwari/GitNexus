@@ -119,6 +119,47 @@ export interface EmitCallableValueFlowInput {
 
 type InvocationFilter = (definition: SymbolDefinition) => boolean;
 
+function onlyUnmatchedRange(ranges: ReadonlySet<string>, matched: ReadonlySet<string>) {
+  let unmatched: string | undefined;
+  for (const key of ranges) {
+    if (matched.has(key)) continue;
+    if (unmatched !== undefined) return;
+    unmatched = key;
+  }
+  return unmatched;
+}
+
+// A wrapper can extend beyond the synthesized invoke. Pair exact spans first,
+// then transfer a filter only when one reference and one invoke remain at this
+// start. A nested call must never inherit another expression's filter.
+function linkInvocationFilters(
+  parsed: ParsedFile,
+  starts: ReadonlySet<string>,
+  filters: Map<string, InvocationFilter> | undefined,
+) {
+  if (!filters || starts.size === 0) return;
+  // Keep the full range sets local to the few starts with provider filters.
+  const ranges = new Map<string, { references: Set<string>; invokes: Set<string> }>();
+  for (const start of starts) ranges.set(start, { references: new Set(), invokes: new Set() });
+  for (const site of parsed.callableFlowSites ?? []) {
+    if (site.kind !== 'invoke') continue;
+    const start = callableFlowSiteKey(parsed.filePath, site.callSite);
+    ranges.get(start)?.invokes.add(selectedCallKey(parsed.filePath, site.callSite));
+  }
+  for (const site of parsed.referenceSites) {
+    if (site.kind !== 'call') continue;
+    const start = callableFlowSiteKey(parsed.filePath, site.atRange);
+    ranges.get(start)?.references.add(selectedCallKey(parsed.filePath, site.atRange));
+  }
+  for (const { references, invokes } of ranges.values()) {
+    const reference = onlyUnmatchedRange(references, invokes);
+    const accepts = reference && filters.get(reference);
+    if (!accepts) continue;
+    const invoke = onlyUnmatchedRange(invokes, references);
+    if (invoke) filters.set(invoke, accepts);
+  }
+}
+
 export interface DeferredIndirectCollection {
   /** The free/reference skip set uses start positions. Call evidence below
    * belongs to a single expression, including its end position. */
@@ -187,6 +228,7 @@ export function collectDeferredIndirectCollection(
     }
     if (invokeKeys.size === 0 && argumentKeys.size === 0) continue;
     const canonical = new Set<string>();
+    const filteredStarts = new Set<string>();
     for (const site of parsed.referenceSites) {
       if (site.kind !== 'call') continue;
       // A callable wrapper and its synthesized invoke can end at different
@@ -203,6 +245,7 @@ export function collectDeferredIndirectCollection(
       if (accepts) {
         invocationFilters ??= new Map();
         invocationFilters.set(key, accepts);
+        filteredStarts.add(start);
       }
       if (!argument) continue;
       const signature: CallableFlowExpectedSignature = {
@@ -217,6 +260,7 @@ export function collectDeferredIndirectCollection(
         callSignaturesBySite.set(key, signature);
       }
     }
+    linkInvocationFilters(parsed, filteredStarts, invocationFilters);
     for (const site of parsed.callableFlowSites ?? []) {
       if (site.kind !== 'invoke') continue;
       const key = callableFlowSiteKey(parsed.filePath, site.callSite);

@@ -32,6 +32,7 @@ import { setTreeParseContext } from '../../file-parse-context.js';
 import {
   recordCommonJsModuleKind,
   recordReceiverGuards,
+  recordIndexedInvocationFacts,
   recordConditionalEsmExports,
   recordReturnedCallables,
   recordAwaitedValue,
@@ -125,7 +126,8 @@ import {
   type InlineRecordMember,
 } from './jsdoc-typedefs.js';
 import { parseJsUnionArms, stripOuterBalancedParens } from './union-receiver.js';
-import { createInvocationGuard } from '../typescript/index-operand.js';
+import { createInvocationGuard, mayClearReceiver } from '../typescript/index-operand.js';
+import type { IndexedInvocations } from '../typescript/indexed-invocations.js';
 import { captureIteration } from '../typescript/iteration.js';
 import { callableFlowName, unboundCallableName } from '../typescript/unbound-callables.js';
 import { isArrayMethodCallbackArrow } from '../typescript/array-callback.js';
@@ -2390,8 +2392,9 @@ function jsGuardEvidence(
   hasParameterDocs: boolean,
 ) {
   const records = sourceText.includes('@typedef');
+  const checkCalls = records || mayClearReceiver(sourceText);
   if (
-    !records &&
+    !checkCalls &&
     !sourceText.includes('instanceof') &&
     !(hasParameterDocs && /\bif\b|&&|\|\||\?/.test(sourceText))
   )
@@ -2399,7 +2402,7 @@ function jsGuardEvidence(
   const guards = {};
   return {
     guards,
-    invocationGuard: records ? createInvocationGuard(sourceText, previous, guards) : undefined,
+    invocationGuard: checkCalls ? createInvocationGuard(sourceText, previous, guards) : undefined,
   };
 }
 
@@ -2462,6 +2465,7 @@ export function emitJsScopeCaptures(
   const hasParameterDocs = hasDocParams(sourceText);
   const evidence = jsGuardEvidence(sourceText, previousStatement, hasParameterDocs);
   const guards = evidence?.guards;
+  const invocations: IndexedInvocations = { calls: {}, members: {} };
   let hasPrototype = false;
   function classifyAccess(
     grouped: Record<string, Capture>,
@@ -2475,7 +2479,11 @@ export function emitJsScopeCaptures(
     const call = memberAccess && groupedNodes['@reference.call.member'];
     if (guards && (call || groupedNodes['@type-binding.member-alias'])) {
       recordPropertyGuard(guards, groupedNodes, memberAccess, previousStatement);
-      if (call) evidence?.invocationGuard?.(call);
+      if (call && evidence?.invocationGuard?.(call) === 'unavailable') {
+        invocations.callGuards ??= {};
+        invocations.callGuards[sourceRangeKey(grouped['@reference.call.member'].range)] =
+          'unavailable';
+      }
     }
     return true;
   }
@@ -2922,5 +2930,6 @@ export function emitJsScopeCaptures(
   preservePromiseShadows(out, tree.rootNode, localImports, receiverFacts);
   recordAwaitedValue(filePath, receiverFacts);
   recordReceiverGuards(filePath, guards, bindings.projections);
+  recordIndexedInvocationFacts(filePath, invocations);
   return out;
 }

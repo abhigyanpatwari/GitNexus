@@ -1308,11 +1308,15 @@ export function emitPropertyDispatchCalls(
     if (!targets) {
       targets = new Map();
       for (const { site: write, def } of group.writes) {
-        if (def) targets.set(selectedCallKey(write.inScope, write.atRange), def);
+        // A literal's value runs in the enclosing body, even when its
+        // reference belongs to the literal's own lexical scope.
+        if (def) targets.set(selectedCallKey(executionScope(write.inScope), write.atRange), def);
       }
       classWrites.set(group, targets);
     }
-    const direct = targets.get(selectedCallKey(site.inScope, site.precedingMemberWrite));
+    const direct = targets.get(
+      selectedCallKey(executionScope(site.inScope), site.precedingMemberWrite),
+    );
     if (direct) return [direct];
   }
 

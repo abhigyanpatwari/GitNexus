@@ -107,6 +107,7 @@ import {
   rejectReplacedPrototype,
   rejectsReplacedMember,
   filterChangedLiteralCalls,
+  invocationGuardFor,
   refineMemberFallbacks,
   refineLiteralConstructions,
   resolveDocumentedClassMember,
@@ -568,6 +569,8 @@ const javascriptScopeResolver: ScopeResolver = {
   castsAreTypeAssertions: true,
   isSuperReceiver: (text) => text.trim() === 'super',
   invocationRejection(def, site, file, indexes) {
+    if (site.callForm === 'member' && invocationGuardFor(site, indexes, file) === 'unavailable')
+      return 'inapplicable';
     if (def.type === 'Method' && def.ownerId && rejectsReplacedMember(def, site, indexes))
       return 'inapplicable';
     if (def.type === 'Method' && def.ownerId && site.explicitReceiver?.name === 'this') {

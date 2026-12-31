@@ -3201,7 +3201,7 @@ function nullableMethod(def: SymbolDefinition, indexes: ScopeResolutionIndexes) 
   return missing === 'optional' ? 'undefined' : missing;
 }
 
-function invocationGuardFor(
+export function invocationGuardFor(
   site: ReferenceSite,
   indexes: ScopeResolutionIndexes,
   file = indexes.scopeTree.getScope(site.inScope)?.filePath,
@@ -7847,6 +7847,8 @@ export const filterChangedLiteralCalls: ScopeResolver['callableValueFilter'] = (
   )
     return () => false;
   const facts = projectionDeclarations(indexes)?.get(file);
+  if (facts?.indexedInvocations?.callGuards?.[sourceRangeKey(site.atRange)] === 'unavailable')
+    return () => false;
   if (blocksMemberRegistration(site, indexes, facts?.opaqueMemberWrites)) return () => false;
   const changes = facts?.changedLiteralCalls;
   if (site.explicitReceiver?.name === 'this') {

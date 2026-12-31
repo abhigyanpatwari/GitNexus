@@ -561,6 +561,25 @@
       "contract": "Preserve class and instance ownership, lexical this and inherited receivers. Exclude stale static methods and their return values after a proven replacement.",
       "tests": [
         {
+          "test": "typescript/test/resolution/receiver-invocations.test.ts",
+          "cases": [
+            "binds this in an instance initializer and keeps bare calls lexical in receiver.js",
+            "matches each static call to its preceding object assignment in receiver.js",
+            "checks the receiver after a write with plain undefined in receiver.js",
+            "checks the receiver after a write with commented undefined in receiver.js",
+            "checks the receiver after a write with line comment before null in receiver.js",
+            "checks the receiver after a write with commented void in receiver.js",
+            "checks the receiver after a write with live receiver in receiver.js",
+            "binds this in an instance initializer and keeps bare calls lexical in receiver.ts",
+            "matches each static call to its preceding object assignment in receiver.ts",
+            "checks the receiver after a write with plain undefined in receiver.ts",
+            "checks the receiver after a write with commented undefined in receiver.ts",
+            "checks the receiver after a write with line comment before null in receiver.ts",
+            "checks the receiver after a write with commented void in receiver.ts",
+            "checks the receiver after a write with live receiver in receiver.ts"
+          ]
+        },
+        {
           "test": "typescript/test/resolution/class-prototype.test.ts",
           "cases": [
             "requires an unchanged instance method for a prototype call in app.js",

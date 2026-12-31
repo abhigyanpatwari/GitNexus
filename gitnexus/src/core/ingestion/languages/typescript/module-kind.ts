@@ -451,7 +451,12 @@ export function memberShape(
 }
 
 export function recordIndexedInvocationFacts(filePath: string, facts: IndexedInvocations): void {
-  if (/\.[cm]?jsx?$/iu.test(filePath)) return;
+  // JavaScript has no indexed type contracts, but an explicit reset still
+  // rules out an invocation on the former receiver.
+  if (/\.[cm]?jsx?$/iu.test(filePath)) {
+    if (!facts.callGuards) return;
+    facts = { calls: {}, members: {}, callGuards: facts.callGuards };
+  }
   if (
     !facts.constructionSources &&
     !facts.receiverTypes &&

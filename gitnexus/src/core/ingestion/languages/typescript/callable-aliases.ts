@@ -7215,8 +7215,8 @@ export function localCallableAliases<Scope>(
     // A spread can be the last outstanding read of a private alias group.
     // Its writes are collected under the original allocation, whichever
     // name performed the store.
-    const group = spread && pending?.get(root.id);
-    const aliased = group && group.remaining === occurrences;
+    const group = spread ? pending?.get(root.id) : undefined;
+    const aliased = group?.remaining === occurrences;
     if (!aliased && !privateRead(change, source, occurrences, spread)) return;
     const declaration = unannotatedLiteral(root, hasDeclaredType);
     const original = declaration?.childForFieldName('name');
@@ -7391,9 +7391,9 @@ export function localCallableAliases<Scope>(
     writes?: MemberWrites,
     parts = spreadFields(scope, name, value),
   ) {
-    if (!parts?.sources.length) return;
-    const { sources, own } = parts;
-    const last = sources[sources.length - 1];
+    const { sources = [], own } = parts ?? {};
+    const last = sources.at(-1);
+    if (!last) return;
     const entries = spreadOverlay(name, sources, own ?? last.entries, own);
     // Calls between declarations can change fields even without an explicit store.
     const adjacent =

@@ -189,14 +189,58 @@ function runReverseChain(length: number) {
 
 describe('callable-value-flow dependency worklist', () => {
   it.each([
+    { references: [9], invokes: [8], linked: true },
+    { references: [9, 9], invokes: [8, 8], linked: true },
+    { references: [9, 12], invokes: [8], linked: false },
+    { references: [9], invokes: [8, 12], linked: false },
+    { references: [9, 8], invokes: [8], linked: false },
+  ])('only joins an unambiguous wrapper filter %o', ({ references, invokes, linked }) => {
+    const scopes = [scope(MODULE, null, 'Module', [entryDef, targetDef])];
+    const parsed: ParsedFile = {
+      filePath: FILE,
+      moduleScope: MODULE,
+      scopes,
+      parsedImports: [],
+      localDefs: [entryDef, targetDef],
+      referenceSites: references.map((endCol) => ({
+        kind: 'call',
+        name: 'target',
+        atRange: { ...range(1), endCol },
+        inScope: MODULE,
+      })),
+      callableFlowSites: invokes.map((endCol) => ({
+        kind: 'invoke',
+        invocationKind: 'indirect',
+        callee: { ...operand('target', 1), inScope: MODULE, indirection: 1 },
+        callSite: { ...range(1), endCol },
+        inScope: MODULE,
+      })),
+    };
+    const reject = () => false;
+    const { invocationFilters } = collectDeferredIndirectCollection(
+      [parsed],
+      indexes(scopes),
+      (site) => (site.atRange.endCol === 9 ? reject : undefined),
+    );
+    expect(invocationFilters?.get(`${FILE}:1:0:1:9`)).toBe(reject);
+    expect(invocationFilters?.get(`${FILE}:1:0:1:8`)).toBe(linked ? reject : undefined);
+    expect(invocationFilters?.has(`${FILE}:1:0:1:12`)).toBe(false);
+  });
+
+  it.each([
     { outerFirst: false, acceptInner: false, direct: false },
     { outerFirst: true, acceptInner: false, direct: true },
     { outerFirst: false, acceptInner: true, direct: false },
     { outerFirst: true, acceptInner: true, direct: false },
+    { outerFirst: false, acceptInner: false, direct: true, synthesized: true },
+    { outerFirst: true, acceptInner: false, direct: false, synthesized: true },
+    { outerFirst: true, acceptInner: true, direct: true, synthesized: true },
   ])(
     'isolates nested invocations and callback arguments %o',
-    ({ outerFirst, acceptInner, direct }) => {
+    ({ outerFirst, acceptInner, direct, synthesized }) => {
       const inner = range(10);
+      // The wrapper capture includes a closing token outside the synthesized call.
+      const wrapper = synthesized ? { ...inner, endCol: inner.endCol + 1 } : inner;
       const outer = { ...inner, endLine: 11 };
       const target = { ...targetDef, parameterCount: 1 };
       const owner = 'scope:target' as ScopeId;
@@ -229,7 +273,7 @@ describe('callable-value-flow dependency worklist', () => {
         parsedImports: [],
         localDefs,
         referenceSites: [
-          ...(outerFirst ? [outer, inner] : [inner, outer]).map((atRange) => ({
+          ...(outerFirst ? [outer, wrapper] : [wrapper, outer]).map((atRange) => ({
             name: 'dispatch',
             kind: 'call' as const,
             atRange,
