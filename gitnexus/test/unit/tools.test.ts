@@ -2,7 +2,7 @@
  * Unit Tests: MCP Tool Definitions
  *
  * Tests: GITNEXUS_TOOLS from tools.ts
- * - All 19 tools are defined (per-repo + group_list/group_sync)
+ * - All 20 tools are defined (per-repo + group_list/group_sync)
  * - Each tool has valid name, description, inputSchema
  * - Required fields are correct
  * - Optional repo parameter is present on tools that need it
@@ -29,8 +29,8 @@ describe('GITNEXUS_TOOLS', () => {
     expect(Buffer.byteLength(JSON.stringify(GITNEXUS_TOOLS), 'utf8')).toBeLessThanOrEqual(70_000);
   });
 
-  it('exports all tools (8 base + 1 explain + 1 pdg_query + 3 route/tool/shape + 1 api_impact + 1 trace + 2 group + read_file + grep)', () => {
-    expect(GITNEXUS_TOOLS).toHaveLength(19);
+  it('exports all tools (8 base + 1 explain + 1 pdg_query + 3 route/tool/shape + 1 api_impact + 1 trace + 2 group + read_file + grep + search_commits)', () => {
+    expect(GITNEXUS_TOOLS).toHaveLength(20);
   });
 
   it('exposes one rename tool; there is no separate rename_preview (use dry_run)', () => {
@@ -52,6 +52,7 @@ describe('GITNEXUS_TOOLS', () => {
       expect.arrayContaining([
         'list_repos',
         'query',
+        'search_commits',
         'cypher',
         'context',
         'detect_changes',
@@ -359,7 +360,7 @@ describe('GITNEXUS_TOOLS', () => {
       if (tool.name === 'list_repos') continue;
       if (GROUP_TOOLS.has(tool.name)) continue;
       expect(tool.inputSchema.properties.repo).toBeDefined();
-      if (tool.name === 'query') {
+      if (tool.name === 'query' || tool.name === 'search_commits') {
         expect(tool.inputSchema.properties.repo).toMatchObject({
           type: ['string', 'array'],
           items: { type: 'string', minLength: 1 },

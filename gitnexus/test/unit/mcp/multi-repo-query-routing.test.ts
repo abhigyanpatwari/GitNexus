@@ -246,7 +246,7 @@ describe('MCP array query policy and wire contract', () => {
       });
       const dispatch = vi.spyOn(h.backend, 'callTool');
       await expect(policy.scopeBackend(h.backend).callTool(tool, { repo })).rejects.toThrow(
-        'Repository arrays are supported only by query (and legacy search).',
+        'Repository arrays are supported only by query, search_commits and legacy search.',
       );
       expect(dispatch).not.toHaveBeenCalled();
       expect(h.selection).not.toHaveBeenCalled();
@@ -330,6 +330,12 @@ describe('MCP array query policy and wire contract', () => {
     const scoped = policy.scopeBackend(h.backend);
     await expect(
       scoped.callTool('query', { repo: ['alpha', '/hidden/secret'], search_query: 'auth' }),
+    ).rejects.toThrow('Repository is not available through this MCP server.');
+    await expect(
+      scoped.callTool('search_commits', {
+        repo: ['alpha', '/hidden/secret'],
+        search_query: 'auth',
+      }),
     ).rejects.toThrow('Repository is not available through this MCP server.');
     expect(raw).not.toHaveBeenCalled();
     expect(h.query).not.toHaveBeenCalled();

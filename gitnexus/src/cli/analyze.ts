@@ -1273,6 +1273,12 @@ const analyzeCommandImpl = async (
     return;
   }
 
+  if (options.repairFts && options.indexCommits) {
+    cliError('  Cannot combine --repair-fts with --index-commits. Run them separately.\n');
+    process.exitCode = 1;
+    return;
+  }
+
   if (
     options.deferEmbeddings &&
     (cliOptions?.embeddings === true || options.dropEmbeddings || options.repairFts)
@@ -2044,6 +2050,20 @@ const analyzeCommandImpl = async (
       requireCliAnalysisSupervisor();
       // Validate identity before skill/context writes use the registered name.
       preparedMessage = projectCliPreparedAnalysis(result, repoPath, t0, selfCommitSafety);
+    }
+
+    // Run only after publication, including first opt-in on an unchanged graph.
+    if (options.indexCommits && !preparedMessage) {
+      const { indexCommitMessages } = await import('../core/history/commit-history.js');
+      // Read Git history from the analyzed checkout, but publish to the target slot.
+      await indexCommitMessages(
+        result.storagePath,
+        cliOptions?.sourceWorktree ?? repoPath,
+        result.isPrimaryBranch === false ? options.branch : undefined,
+        barLog,
+        cancellation.signal,
+      );
+      cancellation.signal.throwIfAborted();
     }
 
     if (result.alreadyUpToDate) {

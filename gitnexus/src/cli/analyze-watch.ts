@@ -126,6 +126,7 @@ function validateWatchCliOptions(cli: WatchCliOptions): void {
     ['--force', cli.force],
     ['--no-parse-cache', cli.parseCache === false],
     ['--repair-fts', cli.repairFts],
+    ['--index-commits', cli.indexCommits],
     ['--embeddings', cli.embeddings],
     ['--source-worktree', cli.sourceWorktree],
     ['--defer-embeddings', cli.deferEmbeddings],

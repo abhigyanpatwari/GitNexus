@@ -278,6 +278,7 @@ describe('watch path selection', () => {
     ]);
 
     const unsupportedCliOptions: Array<[Parameters<typeof resolveWatchOptions>[1], string]> = [
+      [{ indexCommits: true }, '--index-commits'],
       [{ embeddings: true }, '--embeddings'],
       [{ dropEmbeddings: true }, '--drop-embeddings'],
       [{ sourceWorktree: '/linked' }, '--source-worktree'],

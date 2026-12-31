@@ -466,6 +466,13 @@ describe('CLI help surface', () => {
     expect(result.stdout).toContain('UNDERSTAND_QUICKLY_TOKEN');
   });
 
+  it('localizes the commit indexing option in Chinese analyze help', () => {
+    const result = runHelp('analyze', { GITNEXUS_LANG: 'zh-CN' });
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).toMatch(/--index-commits\s+为可达的 Git 提交消息建立索引/);
+  });
+
   it('analyze help includes the FTS repair option', () => {
     const result = runHelp('analyze');
 
