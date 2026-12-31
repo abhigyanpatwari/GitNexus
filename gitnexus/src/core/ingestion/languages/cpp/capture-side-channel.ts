@@ -63,6 +63,11 @@ import {
   collectCppCtadSideChannel,
   type CppCtadSideChannel,
 } from './ctad.js';
+import {
+  applyCppMacroSideChannel,
+  collectCppMacroSideChannel,
+  type CppMacroDirective,
+} from './macro-expansion.js';
 
 /**
  * Plain JSON-serializable composite of every C++ capture-time side-channel
@@ -89,6 +94,7 @@ export interface CppCaptureSideChannel {
   readonly indexDeclarations?: readonly CppIndexDeclaration[];
   readonly indexSpecializations?: readonly CppIndexSpecialization[];
   readonly ctad?: CppCtadSideChannel;
+  readonly macros?: readonly CppMacroDirective[];
 }
 
 /**
@@ -109,6 +115,7 @@ export function collectCppCaptureSideChannel(filePath: string): CppCaptureSideCh
   const ctad = collectCppCtadSideChannel(filePath);
   const hasCtad =
     ctad.sites.length > 0 || ctad.classShapes.length > 0 || ctad.deductionGuides.length > 0;
+  const macros = collectCppMacroSideChannel(filePath);
 
   const isEmpty =
     !adl.callbacks &&
@@ -125,7 +132,8 @@ export function collectCppCaptureSideChannel(filePath: string): CppCaptureSideCh
     !memberLookup.classFriends?.length &&
     usingDeclarations.length + indexSpecializations.length + indexDeclarations.length === 0 &&
     implicitObjects === undefined &&
-    !hasCtad;
+    !hasCtad &&
+    macros.length === 0;
   if (isEmpty) return undefined;
 
   return {
@@ -140,6 +148,7 @@ export function collectCppCaptureSideChannel(filePath: string): CppCaptureSideCh
     ...(indexDeclarations.length ? { indexDeclarations } : {}),
     ...(indexSpecializations.length ? { indexSpecializations } : {}),
     ...(hasCtad ? { ctad } : {}),
+    ...(macros.length ? { macros } : {}),
   };
 }
 
@@ -166,4 +175,5 @@ export function applyCppCaptureSideChannel(parsed: ParsedFile): void {
   if (data.twoPhase !== undefined) applyCppTwoPhaseSideChannel(parsed.filePath, data.twoPhase);
   applyCppMemberLookupSideChannel(parsed.filePath, data.memberLookup);
   applyCppCtadSideChannel(parsed.filePath, data.ctad);
+  if (data.macros !== undefined) applyCppMacroSideChannel(parsed.filePath, data.macros);
 }

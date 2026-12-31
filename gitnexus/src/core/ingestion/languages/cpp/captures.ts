@@ -71,6 +71,7 @@ import {
 } from './using-bindings.js';
 import { logger } from '../../../logger.js';
 import { recordCppIndexDeclaration } from './index-declarations.js';
+import { recordCppMacroDirectives, resetCppMacroDirectives } from './macro-expansion.js';
 import {
   cppIndexOperand,
   recordCppIndexSpecialization,
@@ -449,6 +450,8 @@ export function emitCppScopeCaptures(
   const objectFacts: CppImplicitObjectFacts = { methods: {}, receivers: {} };
   resetCppUsingDeclarations(filePath);
   resetCppIndexSpecializations(filePath);
+  resetCppMacroDirectives(filePath);
+  recordCppMacroDirectives(tree.rootNode, filePath);
 
   // #2432: reset the per-file lookup index. The identifier-argument type
   // lookups below used to re-walk the AST per identifier (full-tree DFS in
